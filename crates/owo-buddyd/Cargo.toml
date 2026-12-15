@@ -14,6 +14,10 @@ path = "src/lib.rs"
 name = "owo-buddyd"
 path = "src/main.rs"
 
+[[bin]]
+name = "owo-buddy-app"
+path = "src/bin/owo-buddy-app.rs"
+
 [dependencies]
 candle-core = { version = "0.11.1", default-features = false }
 candle-transformers = { version = "0.11.1", default-features = false }

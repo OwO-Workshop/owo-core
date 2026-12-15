@@ -17,6 +17,8 @@ struct CliArgs {
     display_mode: String,
     brain: BrainKind,
     self_check: bool,
+    app_mode: bool,
+    open_window: bool,
     validate_buddy_dir: Option<PathBuf>,
     show_version: bool,
     show_help: bool,
@@ -30,6 +32,8 @@ fn parse_args() -> Result<CliArgs, BuddyError> {
         display_mode: "fun".to_owned(),
         brain: BrainKind::Code,
         self_check: false,
+        app_mode: false,
+        open_window: false,
         validate_buddy_dir: None,
         show_version: false,
         show_help: false,
@@ -67,6 +71,11 @@ fn parse_args() -> Result<CliArgs, BuddyError> {
                 out.brain = BrainKind::parse(&val)?;
             }
             "--self-check" => out.self_check = true,
+            "--app" => out.app_mode = true,
+            "--window" | "--open-window" => {
+                out.app_mode = true;
+                out.open_window = true;
+            }
             "--validate-buddy" => {
                 let val = args.next().ok_or_else(|| {
                     BuddyError::InvalidParams("--validate-buddy requires a directory path".into())
@@ -94,6 +103,8 @@ fn print_help() {
            --display-mode <mode>     Initial display.mode: fun | boring\n\
            --brain <kind>            Initial brain: code | local_llm | off\n\
            --self-check              Initialize buddy.db + pack scan, print JSON status, and exit\n\
+           --app                     Launch macOS menu-bar OwO Buddy.app Studio UI\n\
+           --window                  Launch menu-bar UI and open the Studio window immediately\n\
            --validate-buddy <dir>    Validate a single-file buddy directory fail-closed\n\
            --version                 Print version\n\
            --help                    Print this help",
@@ -171,6 +182,26 @@ fn run() -> Result<(), BuddyError> {
         Some(p) => p,
         None => resolve_socket_path()?,
     };
+
+    if cli.app_mode {
+        #[cfg(target_os = "macos")]
+        {
+            return owo_buddyd::macos_ui::run_buddy_app(owo_buddyd::macos_ui::BuddyAppLaunchConfig {
+                socket_path,
+                buddy_root: cfg.buddy_root,
+                display_mode: cfg.display_mode,
+                initial_brain: cfg.initial_brain,
+                open_window_on_launch: cli.open_window,
+            });
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (socket_path, cli.open_window);
+            return Err(BuddyError::InvalidParams(
+                "--app / --window Studio UI requires macOS".into(),
+            ));
+        }
+    }
 
     #[cfg(target_os = "macos")]
     let svc = BuddyService::new_live(cfg)?;

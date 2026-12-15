@@ -1,0 +1,890 @@
+//! Pure headless-testable state, layout, pixel-head menu-bar glyph renderer, and
+//! `owod.sock` Control-plane client backing `OwO Buddy.app` Studio UI.
+//!
+//! Every read and mutation routes strictly through `owod.sock` (`service.call("buddy", ...)`,
+//! `state.get`, `config.get`, `config.set`) with zero GUI-only backdoors (Tier 5 parity).
+
+use std::collections::BTreeMap;
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use owo_ctl::{
+    ClientIdentity, CtlClient, HelloParams, PeerAuthPolicy, PeerRole, ServiceCallParams,
+    FEATURE_RPC_CANCEL, FEATURE_SCM_RIGHTS, MAX_FRAME_BYTES, MIN_PROTOCOL_VERSION, PROTOCOL_NAME,
+    PROTOCOL_VERSION, PROTOCOL_VERSION_STR,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Map, Value};
+
+use crate::brain::{BrainKind, BUDDY_SERVICE_ID};
+use crate::care::{CareAction, TamagotchiStats};
+use crate::error::BuddyError;
+use crate::service::{AmbientBuddyState, FALLBACK_BUDDY_ID, STATE_KEY_AMBIENT};
+
+/// Canonical macOS `.app` bundle name for the optional Option A Buddy companion app.
+pub const BUDDY_APP_BUNDLE_NAME: &str = "OwO Buddy.app";
+
+/// Canonical `NSWindowLevel` for unpinned Studio windows (`NSNormalWindowLevel`).
+pub const WINDOW_LEVEL_NORMAL: i64 = 0;
+
+/// Canonical `NSWindowLevel` for pinned floating Studio windows (`NSFloatingWindowLevel`).
+pub const WINDOW_LEVEL_FLOATING: i64 = 3;
+
+/// Default connect/RPC timeout for Studio UI Control requests against `owod.sock`.
+const STUDIO_RPC_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Minimal 3-tab navigation matching `OwO Speak` and `OwO Macros` Variant C Studio Window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BuddyStudioTab {
+    Buddy,
+    Gear,
+    Settings,
+}
+
+impl BuddyStudioTab {
+    pub const ALL: [Self; 3] = [Self::Buddy, Self::Gear, Self::Settings];
+
+    #[must_use]
+    pub const fn title(self) -> &'static str {
+        match self {
+            Self::Buddy => "Buddy",
+            Self::Gear => "Hat & Gear",
+            Self::Settings => "Settings",
+        }
+    }
+
+    #[must_use]
+    pub const fn from_index(index: usize) -> Option<Self> {
+        match index {
+            0 => Some(Self::Buddy),
+            1 => Some(Self::Gear),
+            2 => Some(Self::Settings),
+            _ => None,
+        }
+    }
+}
+
+/// Logical point rectangle (top-left origin, flipped coordinate space matching AppKit Studio views).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct StudioRect {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+impl StudioRect {
+    #[must_use]
+    pub const fn new(x: f64, y: f64, width: f64, height: f64) -> Self {
+        Self {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+}
+
+/// Exact Variant C Pinnable Studio Window layout matching `OwO Speak` and `OwO Macros` (`660x462`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BuddyStudioLayout {
+    pub width: f64,
+    pub height: f64,
+    pub left_rail_width: f64,
+    pub top_header_height: f64,
+}
+
+impl Default for BuddyStudioLayout {
+    fn default() -> Self {
+        Self {
+            width: 660.0,
+            height: 462.0,
+            left_rail_width: 172.0,
+            top_header_height: 42.0,
+        }
+    }
+}
+
+impl BuddyStudioLayout {
+    #[must_use]
+    pub fn left_rail(&self) -> StudioRect {
+        StudioRect::new(0.0, 0.0, self.left_rail_width, self.height)
+    }
+
+    #[must_use]
+    pub fn top_header(&self) -> StudioRect {
+        StudioRect::new(
+            self.left_rail_width,
+            0.0,
+            self.width - self.left_rail_width,
+            self.top_header_height,
+        )
+    }
+
+    #[must_use]
+    pub fn content_pane(&self) -> StudioRect {
+        StudioRect::new(
+            self.left_rail_width,
+            self.top_header_height,
+            self.width - self.left_rail_width,
+            self.height - self.top_header_height,
+        )
+    }
+
+    #[must_use]
+    pub fn brand_header(&self) -> StudioRect {
+        StudioRect::new(14.0, 14.0, self.left_rail_width - 28.0, 38.0)
+    }
+
+    #[must_use]
+    pub fn nav_items(&self) -> [StudioRect; 3] {
+        [
+            StudioRect::new(10.0, 68.0, self.left_rail_width - 20.0, 30.0),
+            StudioRect::new(10.0, 102.0, self.left_rail_width - 20.0, 30.0),
+            StudioRect::new(10.0, 136.0, self.left_rail_width - 20.0, 30.0),
+        ]
+    }
+
+    #[must_use]
+    pub fn dock_pet_button(&self) -> StudioRect {
+        StudioRect::new(12.0, self.height - 76.0, self.left_rail_width - 24.0, 30.0)
+    }
+
+    #[must_use]
+    pub fn dock_reload_button(&self) -> StudioRect {
+        StudioRect::new(12.0, self.height - 40.0, self.left_rail_width - 24.0, 30.0)
+    }
+
+    #[must_use]
+    pub fn pin_button(&self) -> StudioRect {
+        StudioRect::new(self.width - 92.0, 8.0, 54.0, 26.0)
+    }
+
+    #[must_use]
+    pub fn close_button(&self) -> StudioRect {
+        StudioRect::new(self.width - 32.0, 8.0, 24.0, 26.0)
+    }
+}
+
+/// Pure presentation snapshot for the macOS top-bar `NSStatusItem`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BuddyStatusBarPresentation {
+    pub active_buddy_label: String,
+    pub pose: String,
+    pub is_pinned: bool,
+    pub connected: bool,
+}
+
+impl BuddyStatusBarPresentation {
+    #[must_use]
+    pub const fn window_level(is_pinned: bool) -> i64 {
+        if is_pinned {
+            WINDOW_LEVEL_FLOATING
+        } else {
+            WINDOW_LEVEL_NORMAL
+        }
+    }
+
+    #[must_use]
+    pub fn tooltip(&self) -> String {
+        if self.connected {
+            format!("OwO Buddy — {} ({})", self.active_buddy_label, self.pose)
+        } else {
+            "OwO Buddy (Connecting…)".to_owned()
+        }
+    }
+
+    #[must_use]
+    pub const fn rescue_menu_titles(&self) -> [&'static str; 4] {
+        [
+            "Open OwO Buddy",
+            if self.is_pinned {
+                "Unpin Window"
+            } else {
+                "Pin Window"
+            },
+            "Pet Buddy",
+            "Quit",
+        ]
+    }
+}
+
+/// Renders the official OwO Workshop 16×16 pixel-head silhouette as a monochrome template RGBA8
+/// bitmap (`scale >= 1`, e.g., `scale = 2` -> `32×32` px for 2× Retina `16×16` pt `NSStatusItem`).
+///
+/// Solid pixels are premultiplied black `(0, 0, 0, 255)`; cutout eyes, calm mouth, and exterior
+/// stay transparent `(0, 0, 0, 0)` so AppKit `image.isTemplate = true` automatically tints the
+/// glyph cleanly on both Light and Dark macOS menu bars.
+#[must_use]
+pub fn render_pixel_head_template_rgba(scale: usize) -> (usize, usize, Vec<u8>) {
+    let s = scale.max(1);
+    let width = 16 * s;
+    let height = 16 * s;
+    let mut buf = vec![0_u8; width * height * 4];
+
+    let fill_grid = |buf: &mut [u8], gx: usize, gy: usize, gw: usize, gh: usize, alpha: u8| {
+        for row in (gy * s)..((gy + gh) * s) {
+            for col in (gx * s)..((gx + gw) * s) {
+                let idx = (row * width + col) * 4;
+                buf[idx] = 0;
+                buf[idx + 1] = 0;
+                buf[idx + 2] = 0;
+                buf[idx + 3] = alpha;
+            }
+        }
+    };
+
+    // Official OwO Workshop 16×16 pixel-head geometry (matching SpeakAppIcon & MacrosAppIcon).
+    fill_grid(&mut buf, 3, 3, 2, 2, 255); // left ear
+    fill_grid(&mut buf, 11, 3, 2, 2, 255); // right ear
+    fill_grid(&mut buf, 3, 5, 10, 8, 255); // head silhouette
+    fill_grid(&mut buf, 5, 7, 2, 2, 0); // cutout left eye
+    fill_grid(&mut buf, 9, 7, 2, 2, 0); // cutout right eye
+    fill_grid(&mut buf, 7, 10, 2, 1, 0); // cutout calm mouth
+
+    (width, height, buf)
+}
+
+/// Loaded buddy summary projected from `buddy.list`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BuddyListItem {
+    pub id: String,
+    pub label: String,
+    pub trait_label: String,
+    pub bio: String,
+    pub active: bool,
+    pub stats: TamagotchiStats,
+    pub equipped_gear: BTreeMap<String, String>,
+}
+
+/// Loaded gear pack summary projected from `buddy.list`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GearPackItem {
+    pub id: String,
+    pub label: String,
+    pub slot: String,
+    pub socket: String,
+}
+
+/// Read-only Studio UI snapshot projected exclusively from `owod` Control responses.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BuddyStudioSnapshot {
+    pub connected: bool,
+    pub display_mode: String,
+    pub display_biome: String,
+    pub buddy_enabled: bool,
+    pub display_audio: bool,
+    pub active_buddy_id: String,
+    pub active_buddy_label: String,
+    pub pose: String,
+    pub animation: String,
+    pub quip: Option<String>,
+    pub marker: Option<String>,
+    pub sleeping: bool,
+    pub brain: BrainKind,
+    pub model_loaded: bool,
+    pub model_name: Option<String>,
+    pub inference_device: String,
+    pub fallback_reason: Option<String>,
+    pub stats: TamagotchiStats,
+    pub buddies: Vec<BuddyListItem>,
+    pub gear: Vec<GearPackItem>,
+    pub equipped_gear: BTreeMap<String, String>,
+    pub available_biomes: Vec<String>,
+    pub pack_rev: u64,
+}
+
+impl Default for BuddyStudioSnapshot {
+    fn default() -> Self {
+        Self {
+            connected: false,
+            display_mode: "fun".to_owned(),
+            display_biome: "clean-studio".to_owned(),
+            buddy_enabled: true,
+            display_audio: false,
+            active_buddy_id: FALLBACK_BUDDY_ID.to_owned(),
+            active_buddy_label: "OwO Bot".to_owned(),
+            pose: "cozy".to_owned(),
+            animation: "idle".to_owned(),
+            quip: None,
+            marker: None,
+            sleeping: false,
+            brain: BrainKind::Code,
+            model_loaded: false,
+            model_name: None,
+            inference_device: "none".to_owned(),
+            fallback_reason: None,
+            stats: TamagotchiStats::default(),
+            buddies: Vec::new(),
+            gear: Vec::new(),
+            equipped_gear: BTreeMap::new(),
+            available_biomes: vec!["clean-studio".to_owned(), "pixel-biome".to_owned()],
+            pack_rev: 0,
+        }
+    }
+}
+
+/// Control-plane transport seam used by [`BuddyStudioViewModel`].
+pub trait StudioControlTransport {
+    fn is_buddy_registered(&self) -> Result<bool, BuddyError>;
+    fn read_display_mode(&self) -> Result<Option<String>, BuddyError>;
+    fn fetch_snapshot(&self) -> Result<BuddyStudioSnapshot, BuddyError>;
+    fn select_buddy(&self, buddy_id: &str) -> Result<(), BuddyError>;
+    fn equip_gear(&self, slot: &str, gear_id: Option<&str>) -> Result<(), BuddyError>;
+    fn set_brain(&self, brain: BrainKind) -> Result<(), BuddyError>;
+    fn send_care(&self, action: CareAction) -> Result<(), BuddyError>;
+    fn pack_reload(&self) -> Result<(), BuddyError>;
+    fn set_config(&self, key: &str, value: Value) -> Result<(), BuddyError>;
+}
+
+/// Outbound-only `owod.sock` Control-plane client for `OwO Buddy.app`.
+#[derive(Debug, Clone)]
+pub struct OwodStudioClient {
+    socket_path: PathBuf,
+}
+
+impl OwodStudioClient {
+    #[must_use]
+    pub fn new(socket_path: PathBuf) -> Self {
+        Self { socket_path }
+    }
+
+    #[must_use]
+    pub fn socket_path(&self) -> &Path {
+        &self.socket_path
+    }
+
+    fn connect(&self) -> Result<CtlClient<UnixStream>, BuddyError> {
+        let mut client = CtlClient::connect_with_policy(
+            &self.socket_path,
+            STUDIO_RPC_TIMEOUT,
+            &PeerAuthPolicy::default(),
+        )?;
+        let pid = std::process::id().max(1);
+        let _ = client.handshake(&HelloParams {
+            protocol: PROTOCOL_NAME.to_owned(),
+            protocol_version: PROTOCOL_VERSION,
+            min_protocol_version: MIN_PROTOCOL_VERSION,
+            spec_version: Some(PROTOCOL_VERSION_STR.to_owned()),
+            max_frame_bytes: MAX_FRAME_BYTES as u32,
+            role: PeerRole::Client,
+            client: ClientIdentity {
+                service_id: None,
+                version: env!("CARGO_PKG_VERSION").to_owned(),
+                pid,
+                instance_id: format!("owo-buddy-app-{pid}"),
+            },
+            capabilities: vec![
+                "commands".into(),
+                "state".into(),
+                "events".into(),
+                "config.set".into(),
+            ],
+            features: vec![FEATURE_RPC_CANCEL.into(), FEATURE_SCM_RIGHTS.into()],
+            required_features: Vec::new(),
+        })?;
+        Ok(client)
+    }
+
+    fn call_buddy(
+        client: &mut CtlClient<UnixStream>,
+        action: &str,
+        arguments: Map<String, Value>,
+    ) -> Result<Map<String, Value>, BuddyError> {
+        let params = ServiceCallParams {
+            service_id: BUDDY_SERVICE_ID.to_owned(),
+            action: action.to_owned(),
+            arguments,
+            timeout_ms: Some(3_000),
+            call_stack: Vec::new(),
+            deadline_unix_ms: None,
+            idempotency_key: None,
+            target_host: None,
+            approval_token: None,
+        };
+        let map = match serde_json::to_value(&params)
+            .map_err(|err| BuddyError::json("serialize service.call", err))?
+        {
+            Value::Object(m) => m,
+            _ => {
+                return Err(BuddyError::InvalidParams(
+                    "service.call params must serialize as JSON object".into(),
+                ));
+            }
+        };
+        Ok(client.call("service.call", map)?)
+    }
+}
+
+impl StudioControlTransport for OwodStudioClient {
+    fn is_buddy_registered(&self) -> Result<bool, BuddyError> {
+        let mut client = self.connect()?;
+        let res = client.call("service.discover", Map::new())?;
+        let found = res
+            .get("products")
+            .and_then(Value::as_array)
+            .is_some_and(|arr| {
+                arr.iter().any(|entry| {
+                    entry.get("service_id").and_then(Value::as_str) == Some(BUDDY_SERVICE_ID)
+                })
+            });
+        Ok(found)
+    }
+
+    fn read_display_mode(&self) -> Result<Option<String>, BuddyError> {
+        let mut client = self.connect()?;
+        let res = client.call("config.get", Map::new())?;
+        Ok(res
+            .get("config")
+            .and_then(|c| c.get("display.mode"))
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned))
+    }
+
+    fn fetch_snapshot(&self) -> Result<BuddyStudioSnapshot, BuddyError> {
+        let mut client = self.connect()?;
+        let status = Self::call_buddy(&mut client, "status", Map::new())?;
+        let list = Self::call_buddy(&mut client, "list", Map::new())?;
+        let cfg = client.call("config.get", Map::new()).ok();
+
+        let mut state_params = Map::new();
+        state_params.insert("service_id".into(), Value::String(BUDDY_SERVICE_ID.into()));
+        state_params.insert("key".into(), Value::String(STATE_KEY_AMBIENT.into()));
+        let ambient: Option<AmbientBuddyState> = client
+            .call("state.get", state_params)
+            .ok()
+            .and_then(|res| {
+                res.get("entries")
+                    .and_then(Value::as_array)
+                    .and_then(|arr| arr.first())
+                    .and_then(|e| e.get("payload"))
+                    .cloned()
+            })
+            .and_then(|payload| serde_json::from_value(payload).ok());
+
+        let mut snap = BuddyStudioSnapshot {
+            connected: true,
+            ..BuddyStudioSnapshot::default()
+        };
+
+        if let Some(mode) = status.get("display_mode").and_then(Value::as_str) {
+            snap.display_mode = mode.to_owned();
+        }
+        if let Some(biome) = status.get("display_biome").and_then(Value::as_str) {
+            snap.display_biome = biome.to_owned();
+        }
+        if let Some(enabled) = status.get("buddy_enabled").and_then(Value::as_bool) {
+            snap.buddy_enabled = enabled;
+        }
+        if let Some(audio) = status
+            .get("audio")
+            .and_then(|a| a.get("display_audio_enabled"))
+            .and_then(Value::as_bool)
+        {
+            snap.display_audio = audio;
+        }
+        if let Some(id) = status.get("active_buddy_id").and_then(Value::as_str) {
+            snap.active_buddy_id = id.to_owned();
+        }
+        if let Some(brain_val) = status.get("brain").and_then(Value::as_str) {
+            if let Ok(parsed) = BrainKind::parse(brain_val) {
+                snap.brain = parsed;
+            }
+        }
+        if let Some(loaded) = status.get("model_loaded").and_then(Value::as_bool) {
+            snap.model_loaded = loaded;
+        }
+        snap.model_name = status
+            .get("model_name")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned);
+        if let Some(dev) = status.get("inference_device").and_then(Value::as_str) {
+            snap.inference_device = dev.to_owned();
+        }
+        snap.fallback_reason = status
+            .get("fallback_reason")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned);
+        if let Some(stats_val) = status.get("stats") {
+            if let Ok(parsed_stats) = serde_json::from_value::<TamagotchiStats>(stats_val.clone()) {
+                snap.stats = parsed_stats;
+            }
+        }
+        if let Some(pack_idx) = status.get("pack_index") {
+            if let Some(rev) = pack_idx.get("pack_rev").and_then(Value::as_u64) {
+                snap.pack_rev = rev;
+            }
+            if let Some(biomes) = pack_idx.get("biome_ids").and_then(Value::as_array) {
+                let mut merged = vec!["clean-studio".to_owned(), "pixel-biome".to_owned()];
+                for item in biomes {
+                    if let Some(id) = item.as_str() {
+                        if !merged.iter().any(|existing| existing == id) {
+                            merged.push(id.to_owned());
+                        }
+                    }
+                }
+                snap.available_biomes = merged;
+            }
+        }
+
+        if let Some(amb) = ambient {
+            snap.active_buddy_label = amb.active_buddy_label;
+            snap.pose = amb.pose;
+            snap.animation = amb.animation;
+            snap.quip = amb.quip;
+            snap.marker = amb.marker;
+            snap.sleeping = amb.sleeping;
+            snap.stats = amb.stats;
+        }
+
+        if let Some(arr) = list.get("buddies").and_then(Value::as_array) {
+            for entry in arr {
+                let id = entry
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned();
+                if id.is_empty() {
+                    continue;
+                }
+                let label = entry
+                    .get("label")
+                    .and_then(Value::as_str)
+                    .unwrap_or(&id)
+                    .to_owned();
+                let trait_label = entry
+                    .get("trait")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned();
+                let bio = entry
+                    .get("bio")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned();
+                let active = entry
+                    .get("active")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let stats = entry
+                    .get("stats")
+                    .and_then(|v| serde_json::from_value::<TamagotchiStats>(v.clone()).ok())
+                    .unwrap_or_default();
+                let equipped_gear = entry
+                    .get("equipped_gear")
+                    .and_then(|v| {
+                        serde_json::from_value::<BTreeMap<String, String>>(v.clone()).ok()
+                    })
+                    .unwrap_or_default();
+                if active {
+                    snap.active_buddy_label.clone_from(&label);
+                }
+                snap.buddies.push(BuddyListItem {
+                    id,
+                    label,
+                    trait_label,
+                    bio,
+                    active,
+                    stats,
+                    equipped_gear,
+                });
+            }
+        }
+
+        if let Some(eq) = list.get("equipped_gear") {
+            if let Ok(parsed) = serde_json::from_value::<BTreeMap<String, String>>(eq.clone()) {
+                snap.equipped_gear = parsed;
+            }
+        }
+
+        if let Some(arr) = list.get("gear").and_then(Value::as_array) {
+            for entry in arr {
+                let id = entry
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned();
+                if id.is_empty() {
+                    continue;
+                }
+                snap.gear.push(GearPackItem {
+                    id: id.clone(),
+                    label: entry
+                        .get("label")
+                        .and_then(Value::as_str)
+                        .unwrap_or(&id)
+                        .to_owned(),
+                    slot: entry
+                        .get("slot")
+                        .and_then(Value::as_str)
+                        .unwrap_or("hat")
+                        .to_owned(),
+                    socket: entry
+                        .get("socket")
+                        .and_then(Value::as_str)
+                        .unwrap_or("head_top")
+                        .to_owned(),
+                });
+            }
+        }
+
+        if let Some(cfg_map) = cfg.as_ref().and_then(|c| c.get("config")) {
+            if let Some(mode) = cfg_map.get("display.mode").and_then(Value::as_str) {
+                snap.display_mode = mode.to_owned();
+            }
+            if let Some(biome) = cfg_map.get("display.biome").and_then(Value::as_str) {
+                snap.display_biome = biome.to_owned();
+            }
+            if let Some(audio) = cfg_map.get("display.audio").and_then(Value::as_bool) {
+                snap.display_audio = audio;
+            }
+            if let Some(enabled) = cfg_map.get("buddy.enabled").and_then(Value::as_bool) {
+                snap.buddy_enabled = enabled;
+            }
+        }
+
+        Ok(snap)
+    }
+
+    fn select_buddy(&self, buddy_id: &str) -> Result<(), BuddyError> {
+        let mut client = self.connect()?;
+        let mut args = Map::new();
+        args.insert("buddy_id".into(), Value::String(buddy_id.to_owned()));
+        let _ = Self::call_buddy(&mut client, "select", args)?;
+        Ok(())
+    }
+
+    fn equip_gear(&self, slot: &str, gear_id: Option<&str>) -> Result<(), BuddyError> {
+        let mut client = self.connect()?;
+        let mut args = Map::new();
+        args.insert("slot".into(), Value::String(slot.to_owned()));
+        args.insert(
+            "gear_id".into(),
+            gear_id.map_or(Value::Null, |id| Value::String(id.to_owned())),
+        );
+        let _ = Self::call_buddy(&mut client, "equip", args)?;
+        Ok(())
+    }
+
+    fn set_brain(&self, brain: BrainKind) -> Result<(), BuddyError> {
+        let mut client = self.connect()?;
+        let mut args = Map::new();
+        args.insert("brain".into(), Value::String(brain.as_str().to_owned()));
+        let _ = Self::call_buddy(&mut client, "set_brain", args)?;
+        let mut cfg = Map::new();
+        cfg.insert(
+            "entries".into(),
+            json!([{ "key": "buddy.brain", "value": brain.as_str() }]),
+        );
+        let _ = client.call("config.set", cfg)?;
+        Ok(())
+    }
+
+    fn send_care(&self, action: CareAction) -> Result<(), BuddyError> {
+        let mut client = self.connect()?;
+        let action_val = serde_json::to_value(action)
+            .map_err(|err| BuddyError::json("serialize CareAction", err))?;
+        let mut args = Map::new();
+        args.insert("action".into(), action_val);
+        let _ = Self::call_buddy(&mut client, "care", args)?;
+        Ok(())
+    }
+
+    fn pack_reload(&self) -> Result<(), BuddyError> {
+        let mut client = self.connect()?;
+        let _ = Self::call_buddy(&mut client, "pack_reload", Map::new())?;
+        Ok(())
+    }
+
+    fn set_config(&self, key: &str, value: Value) -> Result<(), BuddyError> {
+        let mut client = self.connect()?;
+        let mut cfg = Map::new();
+        cfg.insert("entries".into(), json!([{ "key": key, "value": value }]));
+        let _ = client.call("config.set", cfg)?;
+        Ok(())
+    }
+}
+
+/// Pure, testable ViewModel backing `OwO Buddy.app` Studio Window.
+#[derive(Debug, Clone)]
+pub struct BuddyStudioViewModel {
+    pub selected_tab: BuddyStudioTab,
+    pub is_pinned: bool,
+    pub is_visible: bool,
+    pub snapshot: BuddyStudioSnapshot,
+    pub last_feedback: Option<String>,
+    pub last_error: Option<String>,
+    pub buddy_root_display: String,
+}
+
+impl BuddyStudioViewModel {
+    #[must_use]
+    pub fn new(buddy_root_display: String) -> Self {
+        Self {
+            selected_tab: BuddyStudioTab::Buddy,
+            is_pinned: false,
+            is_visible: false,
+            snapshot: BuddyStudioSnapshot::default(),
+            last_feedback: None,
+            last_error: None,
+            buddy_root_display,
+        }
+    }
+
+    #[must_use]
+    pub fn window_level(&self) -> i64 {
+        BuddyStatusBarPresentation::window_level(self.is_pinned)
+    }
+
+    pub fn toggle_pin(&mut self) -> i64 {
+        self.is_pinned = !self.is_pinned;
+        self.last_feedback = Some(if self.is_pinned {
+            "Pinned above windows".to_owned()
+        } else {
+            "Unpinned".to_owned()
+        });
+        self.window_level()
+    }
+
+    pub fn select_tab(&mut self, tab: BuddyStudioTab) {
+        self.selected_tab = tab;
+        self.last_error = None;
+    }
+
+    #[must_use]
+    pub fn status_bar_presentation(&self) -> BuddyStatusBarPresentation {
+        BuddyStatusBarPresentation {
+            active_buddy_label: self.snapshot.active_buddy_label.clone(),
+            pose: self.snapshot.pose.clone(),
+            is_pinned: self.is_pinned,
+            connected: self.snapshot.connected,
+        }
+    }
+
+    pub fn refresh(&mut self, transport: &dyn StudioControlTransport) -> Result<(), BuddyError> {
+        match transport.fetch_snapshot() {
+            Ok(snap) => {
+                self.snapshot = snap;
+                self.last_error = None;
+                Ok(())
+            }
+            Err(err) => {
+                self.snapshot.connected = false;
+                self.last_error = Some(err.to_string());
+                Err(err)
+            }
+        }
+    }
+
+    pub fn select_buddy(
+        &mut self,
+        transport: &dyn StudioControlTransport,
+        buddy_id: &str,
+    ) -> Result<(), BuddyError> {
+        transport.select_buddy(buddy_id)?;
+        self.last_feedback = Some(format!("Selected {buddy_id}"));
+        self.refresh(transport)
+    }
+
+    pub fn equip_gear(
+        &mut self,
+        transport: &dyn StudioControlTransport,
+        slot: &str,
+        gear_id: Option<&str>,
+    ) -> Result<(), BuddyError> {
+        transport.equip_gear(slot, gear_id)?;
+        self.last_feedback = Some(match gear_id {
+            Some(id) => format!("Equipped {id} ({slot})"),
+            None => format!("Cleared {slot}"),
+        });
+        self.refresh(transport)
+    }
+
+    pub fn set_brain(
+        &mut self,
+        transport: &dyn StudioControlTransport,
+        brain: BrainKind,
+    ) -> Result<(), BuddyError> {
+        transport.set_brain(brain)?;
+        self.last_feedback = Some(format!("Brain: {}", brain.as_str()));
+        self.refresh(transport)
+    }
+
+    pub fn care(
+        &mut self,
+        transport: &dyn StudioControlTransport,
+        action: CareAction,
+    ) -> Result<(), BuddyError> {
+        transport.send_care(action)?;
+        let label = match action {
+            CareAction::Pet => "Petted buddy",
+            CareAction::Feed => "Fed buddy",
+            CareAction::Play => "Played with buddy",
+            CareAction::Nap => "Tucked buddy in",
+            CareAction::Wake => "Woke buddy up",
+        };
+        self.last_feedback = Some(label.to_owned());
+        self.refresh(transport)
+    }
+
+    pub fn pack_reload(&mut self, transport: &dyn StudioControlTransport) -> Result<(), BuddyError> {
+        transport.pack_reload()?;
+        self.last_feedback = Some("Reloaded ~/.owo/buddy packs".to_owned());
+        self.refresh(transport)
+    }
+
+    pub fn set_buddy_enabled(
+        &mut self,
+        transport: &dyn StudioControlTransport,
+        enabled: bool,
+    ) -> Result<(), BuddyError> {
+        transport.set_config("buddy.enabled", Value::Bool(enabled))?;
+        self.last_feedback = Some(if enabled {
+            "Buddy enabled".to_owned()
+        } else {
+            "Buddy hidden".to_owned()
+        });
+        self.refresh(transport)
+    }
+
+    pub fn set_display_audio(
+        &mut self,
+        transport: &dyn StudioControlTransport,
+        enabled: bool,
+    ) -> Result<(), BuddyError> {
+        transport.set_config("display.audio", Value::Bool(enabled))?;
+        self.last_feedback = Some(if enabled {
+            "Buddy audio on".to_owned()
+        } else {
+            "Buddy audio muted".to_owned()
+        });
+        self.refresh(transport)
+    }
+
+    pub fn set_display_biome(
+        &mut self,
+        transport: &dyn StudioControlTransport,
+        biome: &str,
+    ) -> Result<(), BuddyError> {
+        transport.set_config("display.biome", Value::String(biome.to_owned()))?;
+        self.last_feedback = Some(format!("Biome: {biome}"));
+        self.refresh(transport)
+    }
+}
+
+/// Formats a filesystem path with `~` prefix when under `$HOME` (pure display helper).
+#[must_use]
+pub fn display_buddy_root(path: &Path) -> String {
+    if let Ok(home) = std::env::var("HOME") {
+        let path_str = path.to_string_lossy();
+        if path_str == home {
+            return "~".to_owned();
+        }
+        if let Some(rest) = path_str.strip_prefix(&format!("{home}/")) {
+            return format!("~/{rest}");
+        }
+    }
+    path.to_string_lossy().into_owned()
+}

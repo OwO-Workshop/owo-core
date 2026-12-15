@@ -22,9 +22,12 @@ pub mod error;
 pub mod hash;
 pub mod hw_push;
 pub mod llm_worker;
+#[cfg(target_os = "macos")]
+pub mod macos_ui;
 pub mod minigame;
 pub mod props;
 pub mod service;
+pub mod studio;
 pub mod watcher;
 
 pub use audio::{AudioController, AudioStatus};
@@ -74,6 +77,12 @@ pub use service::{
     FALLBACK_BUDDY_ID, MAX_SHM_STREAMS, MiniGameStateProjection, PackIndexSummary,
     STATE_KEY_AMBIENT, STATE_KEY_MINIGAME, STATE_KEY_PACK_INDEX, build_ability_manifest,
     run_owod_service_loop, should_self_exit,
+};
+pub use studio::{
+    BUDDY_APP_BUNDLE_NAME, BuddyListItem, BuddyStatusBarPresentation, BuddyStudioLayout,
+    BuddyStudioSnapshot, BuddyStudioTab, BuddyStudioViewModel, GearPackItem, OwodStudioClient,
+    StudioControlTransport, StudioRect, WINDOW_LEVEL_FLOATING, WINDOW_LEVEL_NORMAL,
+    display_buddy_root, render_pixel_head_template_rgba,
 };
 pub use watcher::{
     AssetIndexEntry, DEBOUNCE_STAGE1_MS, DEBOUNCE_STAGE2_MS, DEBOUNCE_TOTAL_MS, FsEventSource,
