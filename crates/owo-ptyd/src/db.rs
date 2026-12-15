@@ -1771,6 +1771,45 @@ impl PtydStore {
         Ok(())
     }
 
+    /// Persists a batch of coalesced `(session_id, cols, rows)` updates in a single
+    /// `IMMEDIATE` transaction so debounced resize flushes pay at most one `F_FULLFSYNC`.
+    /// Sessions already closed/deleted before flush are skipped cleanly.
+    pub fn update_session_sizes_batch(
+        &mut self,
+        updates: &[(String, u16, u16)],
+    ) -> Result<usize, DbError> {
+        if updates.is_empty() {
+            return Ok(0);
+        }
+        let now_i64 = i64::try_from(now_unix_ms()).unwrap_or(i64::MAX);
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|err| DbError::sqlite("begin update_session_sizes_batch", err))?;
+        let mut updated_total = 0usize;
+        {
+            let mut stmt = tx
+                .prepare(
+                    "UPDATE sessions SET cols = ?1, rows = ?2, updated_ts_ms = ?3 WHERE session_id = ?4",
+                )
+                .map_err(|err| DbError::sqlite("prepare update_session_sizes_batch", err))?;
+            for (session_id, cols, rows) in updates {
+                let n = stmt
+                    .execute(params![
+                        i64::from((*cols).max(1)),
+                        i64::from((*rows).max(1)),
+                        now_i64,
+                        session_id
+                    ])
+                    .map_err(|err| DbError::sqlite("execute update_session_sizes_batch", err))?;
+                updated_total = updated_total.saturating_add(n);
+            }
+        }
+        tx.commit()
+            .map_err(|err| DbError::sqlite("commit update_session_sizes_batch", err))?;
+        Ok(updated_total)
+    }
+
     /// Updates a session's status (`running` | `exited` | `detached`).
     pub fn update_session_status(&self, session_id: &str, status: &str) -> Result<(), DbError> {
         validate_session_status(status)?;
@@ -2001,6 +2040,53 @@ mod tests {
             default_ssh_control_dir_with(Some(Path::new("relative/tmp"))),
             fallback
         );
+
+        let _ = fs::remove_dir_all(&base);
+        Ok(())
+    }
+
+    #[test]
+    fn update_session_sizes_batch_commits_existing_and_skips_deleted(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let base = PathBuf::from(format!("/tmp/oc345-batch-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base)?;
+        fs::set_permissions(&base, fs::Permissions::from_mode(0o700))?;
+        let db_path = base.join("ptyd.db");
+        let (mut store, _) = PtydStore::open(&db_path)?;
+
+        assert_eq!(store.update_session_sizes_batch(&[])?, 0);
+
+        for sid in ["s1", "s2"] {
+            let _ = store.create_session(&NewSessionRecord {
+                session_id: sid.to_owned(),
+                title: sid.to_owned(),
+                folder_id: None,
+                host_id: "local".to_owned(),
+                transport: "local".to_owned(),
+                command: "/bin/sh".to_owned(),
+                cwd: None,
+                cols: 80,
+                rows: 24,
+                provider: None,
+                auth_profile: None,
+                ssh_target: None,
+                program: Some("/bin/sh".to_owned()),
+                args: Some(Vec::new()),
+            })?;
+        }
+
+        let updated = store.update_session_sizes_batch(&[
+            ("s1".to_owned(), 132, 42),
+            ("missing".to_owned(), 100, 30),
+            ("s2".to_owned(), 0, 0),
+        ])?;
+        assert_eq!(updated, 2);
+
+        let s1 = store.get_session("s1")?.ok_or("s1 missing")?;
+        assert_eq!((s1.cols, s1.rows), (132, 42));
+        let s2 = store.get_session("s2")?.ok_or("s2 missing")?;
+        assert_eq!((s2.cols, s2.rows), (1, 1));
 
         let _ = fs::remove_dir_all(&base);
         Ok(())

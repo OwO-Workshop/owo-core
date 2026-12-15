@@ -46,7 +46,8 @@ use crate::multibox::{
     TransportKind,
 };
 use crate::pty::{
-    LivePtySession, PtyError, PtyLogChunk, PtySpawnConfig, DEFAULT_PTY_LOG_QUEUE_CAPACITY,
+    AttachStreamInfo, LivePtySession, PtyError, PtyLogChunk, PtySpawnConfig, ReplayFraming,
+    DEFAULT_PTY_LOG_QUEUE_CAPACITY,
 };
 use crate::ring::{
     count_logical_lines, tail_lines_slice, DEFAULT_MAX_RING_BYTES, DEFAULT_MAX_RING_LINES,
@@ -57,6 +58,16 @@ pub const SERVICE_ID: &str = "ptyd";
 
 /// Default `stream.open` purpose prefix targeting a specific PTY session (`pty.<session_id>`).
 pub const PTY_STREAM_PURPOSE_PREFIX: &str = "pty.";
+
+/// `stream.open` purpose prefix opting into the 16-byte `OWOR` replay-end boundary header
+/// (`pty-framed.<session_id>`), leaving legacy `pty.<session_id>` clients raw-byte compatible.
+pub const PTY_FRAMED_STREAM_PURPOSE_PREFIX: &str = "pty-framed.";
+
+/// Quiescence debounce before coalesced `session_resize` dimensions flush to `ptyd.db`.
+const RESIZE_PERSIST_DEBOUNCE: Duration = Duration::from_millis(250);
+
+/// Maximum age a dirty session geometry remains unflushed during continuous resizing.
+const RESIZE_PERSIST_MAX_DELAY: Duration = Duration::from_secs(2);
 
 /// Maximum UTF-8 byte budget returned inline over JSON `session_scrollback` RPC so replies
 /// stay safely inside `owo_ctl::MAX_FRAME_BYTES` (`256 KiB`). Callers needing full `4 MiB`
@@ -648,6 +659,10 @@ struct SessionResizeParams {
     session_id: String,
     cols: u16,
     rows: u16,
+    #[serde(default)]
+    xpixel: Option<u16>,
+    #[serde(default)]
+    ypixel: Option<u16>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -889,6 +904,8 @@ pub fn build_ability_manifest() -> AbilityManifest {
                         ("session_id", "string"),
                         ("cols", "integer"),
                         ("rows", "integer"),
+                        ("xpixel", "integer"),
+                        ("ypixel", "integer"),
                     ],
                 ),
             ),
@@ -1104,6 +1121,9 @@ pub struct PtydService {
     helpers: crate::helper::Helpers,
     live_ptys: HashMap<String, LivePtySession>,
     spawn_configs: HashMap<String, PtySpawnConfig>,
+    dirty_sizes: HashMap<String, (u16, u16)>,
+    dirty_sizes_first_at: Option<Instant>,
+    dirty_sizes_last_at: Option<Instant>,
     boxes: BoxLinkTracker,
     puller: ArtifactPuller,
     log_tx: SyncSender<PtyLogChunk>,
@@ -1153,6 +1173,9 @@ impl PtydService {
             helpers: Default::default(),
             live_ptys: HashMap::new(),
             spawn_configs: HashMap::new(),
+            dirty_sizes: HashMap::new(),
+            dirty_sizes_first_at: None,
+            dirty_sizes_last_at: None,
             boxes,
             puller,
             log_tx,
@@ -1333,9 +1356,13 @@ impl PtydService {
 
     fn build_session_view(
         &mut self,
-        record: SessionRecord,
+        mut record: SessionRecord,
         saved_scrollback_len: usize,
     ) -> Result<SessionView, PtydError> {
+        if let Some(&(cols, rows)) = self.dirty_sizes.get(&record.session_id) {
+            record.cols = cols;
+            record.rows = rows;
+        }
         let link_state = self
             .boxes
             .get(&record.host_id)
@@ -1461,25 +1488,82 @@ impl PtydService {
         Ok(pty.write_input(bytes)?)
     }
 
-    /// Resizes a live PTY session, updates cached spawn geometry, and persists `(cols, rows)`.
+    /// Resizes a live PTY session, updates cached spawn geometry, and queues debounced
+    /// persistence of `(cols, rows)` without blocking on synchronous `F_FULLFSYNC`.
     pub fn resize_session(
         &mut self,
         session_id: &str,
         cols: u16,
         rows: u16,
     ) -> Result<(), PtydError> {
+        self.resize_session_with_pixels(session_id, cols, rows, 0, 0)
+    }
+
+    /// Resizes a live PTY session (including pixel dimensions for `TIOCSWINSZ`), updates cached
+    /// spawn geometry, and coalesces `(cols, rows)` persistence off the hot path.
+    pub fn resize_session_with_pixels(
+        &mut self,
+        session_id: &str,
+        cols: u16,
+        rows: u16,
+        xpixel: u16,
+        ypixel: u16,
+    ) -> Result<(), PtydError> {
         let sid = session_id.trim();
         let cols = cols.max(1);
         let rows = rows.max(1);
         if let Some(pty) = self.live_ptys.get(sid) {
-            pty.resize(cols, rows)?;
+            pty.resize_with_pixels(cols, rows, xpixel, ypixel)?;
+        } else if !self.spawn_configs.contains_key(sid) && self.store.get_session(sid)?.is_none() {
+            return Err(PtydError::NotFound(format!("session '{sid}' not found")));
         }
         if let Some(cfg) = self.spawn_configs.get_mut(sid) {
             cfg.cols = cols;
             cfg.rows = rows;
         }
-        self.store.update_session_size(sid, cols, rows)?;
+        let now = Instant::now();
+        self.dirty_sizes.insert(sid.to_owned(), (cols, rows));
+        if self.dirty_sizes_first_at.is_none() {
+            self.dirty_sizes_first_at = Some(now);
+        }
+        self.dirty_sizes_last_at = Some(now);
         Ok(())
+    }
+
+    /// Flushes all pending debounced `(cols, rows)` updates to `ptyd.db` in a single transaction.
+    pub fn flush_dirty_sizes(&mut self) -> Result<usize, PtydError> {
+        if self.dirty_sizes.is_empty() {
+            self.dirty_sizes_first_at = None;
+            self.dirty_sizes_last_at = None;
+            return Ok(0);
+        }
+        let batch: Vec<(String, u16, u16)> = self
+            .dirty_sizes
+            .iter()
+            .map(|(sid, &(cols, rows))| (sid.clone(), cols, rows))
+            .collect();
+        let updated = self.store.update_session_sizes_batch(&batch)?;
+        self.dirty_sizes.clear();
+        self.dirty_sizes_first_at = None;
+        self.dirty_sizes_last_at = None;
+        Ok(updated)
+    }
+
+    fn flush_dirty_sizes_if_due(&mut self, now: Instant) -> Result<usize, PtydError> {
+        if self.dirty_sizes.is_empty() {
+            return Ok(0);
+        }
+        let quiescent = self
+            .dirty_sizes_last_at
+            .is_some_and(|t| now.saturating_duration_since(t) >= RESIZE_PERSIST_DEBOUNCE);
+        let max_aged = self
+            .dirty_sizes_first_at
+            .is_some_and(|t| now.saturating_duration_since(t) >= RESIZE_PERSIST_MAX_DELAY);
+        if quiescent || max_aged {
+            self.flush_dirty_sizes()
+        } else {
+            Ok(0)
+        }
     }
 
     /// Reads bounded scrollback bytes for a live or persisted session (strictly read-only:
@@ -1555,13 +1639,18 @@ impl PtydService {
             Some(raw) => Some(PathBuf::from(raw)),
             None => None,
         };
+        let (cols, rows) = self
+            .dirty_sizes
+            .get(&rec.session_id)
+            .copied()
+            .unwrap_or((rec.cols, rec.rows));
         Ok(PtySpawnConfig {
             program,
             args,
             cwd,
             env: Vec::new(),
-            cols: rec.cols.max(1),
-            rows: rec.rows.max(1),
+            cols: cols.max(1),
+            rows: rows.max(1),
             max_ring_bytes: self.config.max_ring_bytes,
             max_ring_lines: self.config.max_ring_lines,
             initial_scrollback: Vec::new(),
@@ -1588,14 +1677,25 @@ impl PtydService {
         replay_scrollback: bool,
         close_notify: Option<(u32, mpsc::Sender<u32>)>,
     ) -> Result<u64, PtydError> {
-        let session_id = purpose
-            .strip_prefix(PTY_STREAM_PURPOSE_PREFIX)
-            .unwrap_or(purpose);
+        self.attach_stream_fd_info(purpose, stream_fd, replay_scrollback, close_notify)
+            .map(|info| info.viewer_id)
+    }
+
+    /// Attaches a `stream.open` `socketpair` FD (selecting raw `pty.<id>` or framed
+    /// `pty-framed.<id>` replay framing) and returns [`AttachStreamInfo`].
+    pub fn attach_stream_fd_info(
+        &self,
+        purpose: &str,
+        stream_fd: OwnedFd,
+        replay_scrollback: bool,
+        close_notify: Option<(u32, mpsc::Sender<u32>)>,
+    ) -> Result<AttachStreamInfo, PtydError> {
+        let (session_id, framing) = parse_stream_purpose(purpose);
         let pty = self
             .live_ptys
             .get(session_id)
             .ok_or_else(|| PtydError::NotFound(format!("live PTY '{session_id}' not found")))?;
-        Ok(pty.attach_stream_with_close(stream_fd, replay_scrollback, close_notify)?)
+        Ok(pty.attach_stream_with_options(stream_fd, replay_scrollback, framing, close_notify)?)
     }
 
     /// Terminates a live PTY session and removes its persisted record from `ptyd.db`.
@@ -1605,6 +1705,11 @@ impl PtydService {
             pty.terminate();
         }
         self.spawn_configs.remove(sid);
+        self.dirty_sizes.remove(sid);
+        if self.dirty_sizes.is_empty() {
+            self.dirty_sizes_first_at = None;
+            self.dirty_sizes_last_at = None;
+        }
         Ok(self.store.delete_session(sid)?)
     }
 
@@ -2114,10 +2219,18 @@ impl PtydService {
             }
             "session_resize" => {
                 let params: SessionResizeParams = parse_args(val, action)?;
-                self.resize_session(&params.session_id, params.cols, params.rows)?;
-                to_map(
-                    &json!({ "session_id": params.session_id, "cols": params.cols, "rows": params.rows }),
-                )
+                let cols = params.cols.max(1);
+                let rows = params.rows.max(1);
+                let xpixel = params.xpixel.unwrap_or(0);
+                let ypixel = params.ypixel.unwrap_or(0);
+                self.resize_session_with_pixels(&params.session_id, cols, rows, xpixel, ypixel)?;
+                to_map(&json!({
+                    "session_id": params.session_id,
+                    "cols": cols,
+                    "rows": rows,
+                    "xpixel": xpixel,
+                    "ypixel": ypixel
+                }))
             }
             "session_scrollback" => {
                 let params: SessionScrollbackParams = parse_args(val, action)?;
@@ -2405,6 +2518,22 @@ impl PtydService {
     }
 }
 
+impl Drop for PtydService {
+    fn drop(&mut self) {
+        let _ = self.flush_dirty_sizes();
+    }
+}
+
+fn parse_stream_purpose(purpose: &str) -> (&str, ReplayFraming) {
+    if let Some(sid) = purpose.strip_prefix(PTY_FRAMED_STREAM_PURPOSE_PREFIX) {
+        (sid, ReplayFraming::Framed)
+    } else if let Some(sid) = purpose.strip_prefix(PTY_STREAM_PURPOSE_PREFIX) {
+        (sid, ReplayFraming::Raw)
+    } else {
+        (purpose, ReplayFraming::Raw)
+    }
+}
+
 fn remove_stale_sockets_in_dir(dir: &Path) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
@@ -2662,7 +2791,8 @@ impl PtydDaemon {
         self.shutdown.store(true, Ordering::Release);
         if let Some(handle) = self.worker.take() {
             let _ = handle.join();
-            if let Ok(guard) = self.service.lock() {
+            if let Ok(mut guard) = self.service.lock() {
+                let _ = guard.flush_dirty_sizes();
                 guard.checkpoint_all_live_scrollbacks();
             }
         }
@@ -2825,6 +2955,9 @@ fn serve_control_loop(
     let raw_fd = stream.as_raw_fd();
     let (close_tx, close_rx) = mpsc::channel::<u32>();
     while !shutdown.load(Ordering::Acquire) {
+        if let Ok(mut guard) = service.lock() {
+            let _ = guard.flush_dirty_sizes_if_due(Instant::now());
+        }
         if !drain_and_emit_stream_closes(stream, &close_rx) {
             return SessionExit::Disconnected;
         }

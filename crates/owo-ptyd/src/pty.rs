@@ -25,12 +25,64 @@ use crate::ring::{
     redact_log_chunk, ScrollbackRing, DEFAULT_MAX_RING_BYTES, DEFAULT_MAX_RING_LINES,
 };
 
-/// Maximum buffered bytes per attached viewer before applying backpressure (`4 MiB`).
+/// Maximum buffered bytes per attached viewer before evicting the stalled viewer (`4 MiB`).
 const VIEWER_QUEUE_MAX_BYTES: usize = 4 * 1024 * 1024;
 
-/// Maximum time `pty_reader_loop` waits for a full viewer queue to drain before
-/// disconnecting the stalled viewer so `ScrollbackRing` and sibling viewers never wedge.
-const VIEWER_STALL_TIMEOUT: Duration = Duration::from_secs(5);
+/// 4-byte magic prefix for replay-framed PTY `stream.open` socketpairs (`pty-framed.<session_id>`).
+pub const PTY_REPLAY_HEADER_MAGIC: &[u8; 4] = b"OWOR";
+
+/// Protocol version encoded in the 16-byte replay-framed PTY stream header.
+pub const PTY_REPLAY_HEADER_VERSION: u32 = 1;
+
+/// Fixed byte length of the replay-framed PTY stream header (`magic[4] || version_be[4] || replay_bytes_be[8]`).
+pub const PTY_REPLAY_HEADER_LEN: usize = 16;
+
+/// Attach framing mode for a `stream.open` PTY `socketpair`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ReplayFraming {
+    /// Raw VT100 bytes: historical scrollback snapshot followed immediately by live bytes.
+    #[default]
+    Raw,
+    /// Fixed 16-byte `OWOR` header declaring exact `replay_bytes: u64`, followed by those
+    /// `replay_bytes` of historical scrollback and then raw unframed live PTY bytes.
+    Framed,
+}
+
+/// Metadata returned when attaching a `stream.open` viewer to a [`LivePtySession`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AttachStreamInfo {
+    pub viewer_id: u64,
+    pub replay_bytes: u64,
+}
+
+/// Encodes the 16-byte big-endian `OWOR` replay-boundary header for `pty-framed.<session_id>`.
+#[must_use]
+pub fn encode_replay_header(replay_bytes: u64) -> [u8; PTY_REPLAY_HEADER_LEN] {
+    let mut out = [0u8; PTY_REPLAY_HEADER_LEN];
+    out[0..4].copy_from_slice(PTY_REPLAY_HEADER_MAGIC);
+    out[4..8].copy_from_slice(&PTY_REPLAY_HEADER_VERSION.to_be_bytes());
+    out[8..16].copy_from_slice(&replay_bytes.to_be_bytes());
+    out
+}
+
+/// Decodes and validates a 16-byte `OWOR` replay-boundary header, failing closed on bad magic/version.
+pub fn decode_replay_header(header: &[u8; PTY_REPLAY_HEADER_LEN]) -> Result<u64, PtyError> {
+    if &header[0..4] != PTY_REPLAY_HEADER_MAGIC {
+        return Err(PtyError::InvalidParams(
+            "invalid PTY replay header magic".into(),
+        ));
+    }
+    let version = u32::from_be_bytes([header[4], header[5], header[6], header[7]]);
+    if version != PTY_REPLAY_HEADER_VERSION {
+        return Err(PtyError::InvalidParams(format!(
+            "unsupported PTY replay header version {version}"
+        )));
+    }
+    Ok(u64::from_be_bytes([
+        header[8], header[9], header[10], header[11], header[12], header[13], header[14],
+        header[15],
+    ]))
+}
 
 /// Steady-state retained capacity cap for each viewer's drain scratch buffer (`64 KiB`).
 const VIEWER_DRAIN_RETAIN_BYTES: usize = 64 * 1024;
@@ -200,6 +252,7 @@ struct ViewerQueueState {
     buf: Vec<u8>,
     closed: bool,
     aborted: bool,
+    abort_socket: Option<Arc<UnixStream>>,
 }
 
 enum ViewerTake {
@@ -211,69 +264,57 @@ enum ViewerTake {
 struct ViewerQueue {
     state: Mutex<ViewerQueueState>,
     not_empty: Condvar,
-    not_full: Condvar,
 }
 
 impl ViewerQueue {
+    #[cfg(test)]
     fn new() -> Self {
+        Self::with_abort_socket(None)
+    }
+
+    fn with_abort_socket(abort_socket: Option<Arc<UnixStream>>) -> Self {
         Self {
             state: Mutex::new(ViewerQueueState {
                 buf: Vec::new(),
                 closed: false,
                 aborted: false,
+                abort_socket,
             }),
             not_empty: Condvar::new(),
-            not_full: Condvar::new(),
         }
     }
 
-    fn push_blocking(
-        &self,
-        chunk: &[u8],
-        shutdown: &AtomicBool,
-        max_bytes: usize,
-        stall_timeout: Duration,
-    ) -> bool {
+    /// Non-blocking bounded enqueue for `pty_reader_loop`. Never waits on a slow viewer:
+    /// if appending `chunk` would exceed `max_bytes`, aborts and shuts down the stalled
+    /// viewer immediately so `ScrollbackRing` and sibling viewers never stall.
+    fn try_push(&self, chunk: &[u8], shutdown: &AtomicBool, max_bytes: usize) -> bool {
         if chunk.is_empty() {
             return true;
         }
-        let Ok(mut state) = self.state.lock() else {
-            return false;
-        };
-        if state.closed || state.aborted || shutdown.load(Ordering::Acquire) {
-            return false;
-        }
-        if !state.buf.is_empty() && state.buf.len().saturating_add(chunk.len()) > max_bytes {
-            let deadline = Instant::now() + stall_timeout;
-            while !state.closed
-                && !state.aborted
-                && !shutdown.load(Ordering::Acquire)
-                && !state.buf.is_empty()
-                && state.buf.len().saturating_add(chunk.len()) > max_bytes
-            {
-                let now = Instant::now();
-                if now >= deadline {
-                    state.closed = true;
-                    state.aborted = true;
-                    state.buf.clear();
-                    self.not_empty.notify_all();
-                    return false;
-                }
-                let wait = deadline
-                    .saturating_duration_since(now)
-                    .min(Duration::from_millis(50));
-                match self.not_full.wait_timeout(state, wait) {
-                    Ok((guard, _)) => state = guard,
-                    Err(_) => return false,
-                }
-            }
+        let abort_sock = {
+            let Ok(mut state) = self.state.lock() else {
+                return false;
+            };
             if state.closed || state.aborted || shutdown.load(Ordering::Acquire) {
                 return false;
             }
+            if !state.buf.is_empty() && state.buf.len().saturating_add(chunk.len()) > max_bytes {
+                state.closed = true;
+                state.aborted = true;
+                state.buf.clear();
+                let sock = state.abort_socket.take();
+                self.not_empty.notify_all();
+                sock
+            } else {
+                state.buf.extend_from_slice(chunk);
+                self.not_empty.notify_one();
+                return true;
+            }
+        };
+        if let Some(sock) = abort_sock {
+            shutdown_fd_both(sock.as_raw_fd());
         }
-        state.buf.extend_from_slice(chunk);
-        self.not_empty.notify_one();
-        true
+        false
     }
 
     fn take_into(&self, dst: &mut Vec<u8>) -> ViewerTake {
@@ -290,7 +331,6 @@ impl ViewerQueue {
             }
             if !state.buf.is_empty() {
                 std::mem::swap(&mut state.buf, dst);
-                self.not_full.notify_one();
                 return ViewerTake::Data;
             }
             if state.closed {
@@ -304,20 +344,24 @@ impl ViewerQueue {
     }
 
     fn finish(&self) {
-        if let Ok(mut state) = self.state.lock() {
+        let sock = self.state.lock().ok().and_then(|mut state| {
             state.closed = true;
             self.not_empty.notify_all();
-            self.not_full.notify_all();
-        }
+            state.abort_socket.take()
+        });
+        drop(sock);
     }
 
     fn abort(&self) {
-        if let Ok(mut state) = self.state.lock() {
+        let sock = self.state.lock().ok().and_then(|mut state| {
             state.closed = true;
             state.aborted = true;
             state.buf.clear();
             self.not_empty.notify_all();
-            self.not_full.notify_all();
+            state.abort_socket.take()
+        });
+        if let Some(sock) = sock {
+            shutdown_fd_both(sock.as_raw_fd());
         }
     }
 }
@@ -893,15 +937,26 @@ impl LivePtySession {
         Ok(bytes.len())
     }
 
-    /// Updates the PTY terminal window size via `ioctl(TIOCSWINSZ)`.
+    /// Updates the PTY terminal window size via `ioctl(TIOCSWINSZ)` with zero pixel dimensions.
     pub fn resize(&self, cols: u16, rows: u16) -> Result<(), PtyError> {
+        self.resize_with_pixels(cols, rows, 0, 0)
+    }
+
+    /// Updates the PTY terminal window size and pixel dimensions via `ioctl(TIOCSWINSZ)`.
+    pub fn resize_with_pixels(
+        &self,
+        cols: u16,
+        rows: u16,
+        xpixel: u16,
+        ypixel: u16,
+    ) -> Result<(), PtyError> {
         let cols = cols.max(1);
         let rows = rows.max(1);
         let guard = self
             .master_writer
             .lock()
             .map_err(|_| PtyError::LockPoisoned)?;
-        apply_winsize(guard.as_raw_fd(), cols, rows)?;
+        apply_winsize(guard.as_raw_fd(), cols, rows, xpixel, ypixel)?;
         if let Ok(mut sz) = self.size.lock() {
             *sz = (cols, rows);
         }
@@ -961,6 +1016,25 @@ impl LivePtySession {
         replay_scrollback: bool,
         close_notify: Option<(u32, std::sync::mpsc::Sender<u32>)>,
     ) -> Result<u64, PtyError> {
+        self.attach_stream_with_options(
+            stream_fd,
+            replay_scrollback,
+            ReplayFraming::Raw,
+            close_notify,
+        )
+        .map(|info| info.viewer_id)
+    }
+
+    /// Attaches a `stream.open` `socketpair` FD with explicit [`ReplayFraming`] and returns
+    /// [`AttachStreamInfo`] containing the exact `replay_bytes` snapshot length written before
+    /// live PTY bytes begin.
+    pub fn attach_stream_with_options(
+        &self,
+        stream_fd: OwnedFd,
+        replay_scrollback: bool,
+        framing: ReplayFraming,
+        close_notify: Option<(u32, std::sync::mpsc::Sender<u32>)>,
+    ) -> Result<AttachStreamInfo, PtyError> {
         struct StreamCloseGuard {
             stream_id: u32,
             tx: std::sync::mpsc::Sender<u32>,
@@ -976,13 +1050,17 @@ impl LivePtySession {
         let _ = set_nosigpipe(stream_fd.as_raw_fd());
 
         let viewer_reader = UnixStream::from(stream_fd);
-        let mut viewer_writer = viewer_reader
-            .try_clone()
-            .map_err(|err| PtyError::io("clone stream socketpair fd", err))?;
+        let viewer_writer = Arc::new(
+            viewer_reader
+                .try_clone()
+                .map_err(|err| PtyError::io("clone stream socketpair fd", err))?,
+        );
         let _ = viewer_writer.set_write_timeout(Some(Duration::from_secs(2)));
 
         let viewer_id = self.next_viewer_id.fetch_add(1, Ordering::AcqRel);
-        let queue = Arc::new(ViewerQueue::new());
+        let queue = Arc::new(ViewerQueue::with_abort_socket(Some(Arc::clone(
+            &viewer_writer,
+        ))));
         let close_guard = close_notify
             .map(|(stream_id, tx)| Arc::new(StreamCloseGuard { stream_id, tx }));
 
@@ -999,6 +1077,7 @@ impl LivePtySession {
             });
             snap
         };
+        let replay_bytes = initial_snapshot.len() as u64;
 
         let output_for_out = Arc::clone(&self.output);
         let queue_for_out = Arc::clone(&queue);
@@ -1007,9 +1086,17 @@ impl LivePtySession {
             .name(format!("ptyd-vout-{viewer_id}"))
             .spawn(move || {
                 let _close_guard = close_for_out;
+                let mut writer_ref = &*viewer_writer;
                 let mut write_failed = false;
-                if !initial_snapshot.is_empty()
-                    && viewer_writer.write_all(&initial_snapshot).is_err()
+                if framing == ReplayFraming::Framed {
+                    let header = encode_replay_header(replay_bytes);
+                    if writer_ref.write_all(&header).is_err() {
+                        write_failed = true;
+                    }
+                }
+                if !write_failed
+                    && !initial_snapshot.is_empty()
+                    && writer_ref.write_all(&initial_snapshot).is_err()
                 {
                     write_failed = true;
                 }
@@ -1018,7 +1105,7 @@ impl LivePtySession {
                     loop {
                         match queue_for_out.take_into(&mut drain_buf) {
                             ViewerTake::Data => {
-                                if viewer_writer.write_all(&drain_buf).is_err() {
+                                if writer_ref.write_all(&drain_buf).is_err() {
                                     write_failed = true;
                                     break;
                                 }
@@ -1040,6 +1127,7 @@ impl LivePtySession {
             }) {
             Ok(h) => h,
             Err(err) => {
+                queue.abort();
                 remove_viewer(&self.output, viewer_id);
                 return Err(PtyError::io("spawn viewer outbound thread", err));
             }
@@ -1059,6 +1147,7 @@ impl LivePtySession {
             }) {
             Ok(h) => h,
             Err(err) => {
+                queue.abort();
                 remove_viewer(&self.output, viewer_id);
                 let _ = out_thread.join();
                 return Err(PtyError::io("spawn viewer inbound thread", err));
@@ -1073,7 +1162,10 @@ impl LivePtySession {
             });
         }
 
-        Ok(viewer_id)
+        Ok(AttachStreamInfo {
+            viewer_id,
+            replay_bytes,
+        })
     }
 
     /// Cleanly terminates the PTY process group and joins I/O threads.
@@ -1211,12 +1303,7 @@ fn pty_reader_loop(
             }
             dead_viewers.clear();
             for (viewer_id, queue) in active_viewers.drain(..) {
-                if !queue.push_blocking(
-                    chunk,
-                    &shutdown,
-                    VIEWER_QUEUE_MAX_BYTES,
-                    VIEWER_STALL_TIMEOUT,
-                ) {
+                if !queue.try_push(chunk, &shutdown, VIEWER_QUEUE_MAX_BYTES) {
                     dead_viewers.push(viewer_id);
                 }
             }
@@ -1387,12 +1474,18 @@ fn dup_fd_cloexec(fd: RawFd) -> Result<OwnedFd, PtyError> {
     Ok(unsafe { OwnedFd::from_raw_fd(raw) })
 }
 
-fn apply_winsize(master_fd: RawFd, cols: u16, rows: u16) -> Result<(), PtyError> {
+fn apply_winsize(
+    master_fd: RawFd,
+    cols: u16,
+    rows: u16,
+    xpixel: u16,
+    ypixel: u16,
+) -> Result<(), PtyError> {
     let ws = libc::winsize {
         ws_row: rows,
         ws_col: cols,
-        ws_xpixel: 0,
-        ws_ypixel: 0,
+        ws_xpixel: xpixel,
+        ws_ypixel: ypixel,
     };
     // SAFETY: `ws` is a valid initialized `libc::winsize` passed to `TIOCSWINSZ`.
     let rc = unsafe { libc::ioctl(master_fd, libc::TIOCSWINSZ, &ws) };
@@ -1429,7 +1522,7 @@ fn open_pty_pair(cols: u16, rows: u16) -> Result<(OwnedFd, OwnedFd), PtyError> {
     }
 
     let slave = open_pty_slave(&master)?;
-    apply_winsize(master.as_raw_fd(), cols, rows)?;
+    apply_winsize(master.as_raw_fd(), cols, rows, 0, 0)?;
     Ok((master, slave))
 }
 
@@ -1656,10 +1749,10 @@ mod teardown {
     }
 
     #[test]
-    fn viewer_queue_delivers_losslessly_under_backpressure_and_evicts_stalled()
+    fn viewer_queue_delivers_losslessly_and_evicts_stalled_without_blocking()
     -> Result<(), Box<dyn std::error::Error>> {
-        // 1. Backpressure under a tiny 64-byte cap delivers every byte in exact order and flushes
-        //    remaining bytes on `finish()`.
+        // 1. Non-blocking bounded queue delivers every byte in exact order and flushes
+        //    remaining bytes on `finish()` while staying below `max_bytes`.
         let queue = Arc::new(ViewerQueue::new());
         let shutdown = Arc::new(AtomicBool::new(false));
         let q_prod = Arc::clone(&queue);
@@ -1667,12 +1760,7 @@ mod teardown {
         let producer = thread::spawn(move || {
             for i in 0u32..500 {
                 let line = format!("{i:04}\n");
-                assert!(q_prod.push_blocking(
-                    line.as_bytes(),
-                    &s_prod,
-                    64,
-                    Duration::from_secs(2)
-                ));
+                assert!(q_prod.try_push(line.as_bytes(), &s_prod, 4096));
             }
             q_prod.finish();
         });
@@ -1693,33 +1781,40 @@ mod teardown {
         let expected: String = (0u32..500).map(|i| format!("{i:04}\n")).collect();
         assert_eq!(String::from_utf8(received)?, expected);
 
-        // 2. Stalled consumer past `stall_timeout` returns `false` and aborts cleanly.
+        // 2. Overflow past `max_bytes` evicts a stalled consumer immediately (zero blocking).
         let stalled = ViewerQueue::new();
         let no_shutdown = AtomicBool::new(false);
-        assert!(stalled.push_blocking(&[b'a'; 64], &no_shutdown, 64, Duration::from_millis(60)));
+        assert!(stalled.try_push(&[b'a'; 64], &no_shutdown, 64));
         let started = Instant::now();
-        assert!(!stalled.push_blocking(&[b'b'; 16], &no_shutdown, 64, Duration::from_millis(60)));
-        assert!(started.elapsed() < Duration::from_secs(1));
+        assert!(!stalled.try_push(&[b'b'; 16], &no_shutdown, 64));
+        assert!(
+            started.elapsed() < Duration::from_millis(50),
+            "try_push must never block on a full stalled viewer queue"
+        );
         assert!(matches!(stalled.take_into(&mut drain), ViewerTake::Aborted));
 
-        // 3. Shutdown unblocks a backpressured producer immediately.
-        let waking = Arc::new(ViewerQueue::new());
-        let flag = Arc::new(AtomicBool::new(false));
-        assert!(waking.push_blocking(&[b'x'; 64], &flag, 64, Duration::from_secs(5)));
-        let w_clone = Arc::clone(&waking);
-        let f_clone = Arc::clone(&flag);
-        let waiter = thread::spawn(move || {
-            let t0 = Instant::now();
-            let ok = w_clone.push_blocking(&[b'y'; 16], &f_clone, 64, Duration::from_secs(5));
-            (ok, t0.elapsed())
-        });
-        thread::sleep(Duration::from_millis(20));
-        flag.store(true, Ordering::Release);
-        waking.abort();
-        let (ok, elapsed) = waiter.join().map_err(|_| "waiter panicked")?;
-        assert!(!ok);
-        assert!(elapsed < Duration::from_secs(1));
+        // 3. Shutdown rejects new pushes immediately without blocking.
+        let shutting_down = ViewerQueue::new();
+        let flag = AtomicBool::new(true);
+        assert!(!shutting_down.try_push(b"ignored", &flag, 64));
 
+        Ok(())
+    }
+
+    #[test]
+    fn replay_header_round_trips_and_rejects_bad_magic_or_version()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for len in [0u64, 1, 4096, 4 * 1024 * 1024, u64::MAX] {
+            let hdr = encode_replay_header(len);
+            assert_eq!(decode_replay_header(&hdr)?, len);
+        }
+        let mut bad_magic = encode_replay_header(128);
+        bad_magic[0] = b'X';
+        assert!(decode_replay_header(&bad_magic).is_err());
+
+        let mut bad_ver = encode_replay_header(128);
+        bad_ver[7] = 99;
+        assert!(decode_replay_header(&bad_ver).is_err());
         Ok(())
     }
 
