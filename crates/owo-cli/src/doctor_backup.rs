@@ -606,10 +606,24 @@ pub fn run_doctor_with_options(
     socket_path: &Path,
     options: DoctorOptions,
 ) -> Result<DoctorReport, RpcError> {
+    let discovery_roots = default_manifest_discovery_roots(owo_home, options.prefix.as_deref())?;
+    run_doctor_with_roots(&discovery_roots, socket_path, options.fix, options.strict)
+}
+
+/// Runs [`run_doctor`] against explicit [`ManifestDiscoveryRoots`] for deterministic testing.
+pub fn run_doctor_with_roots(
+    discovery_roots: &ManifestDiscoveryRoots,
+    socket_path: &Path,
+    fix: bool,
+    strict: bool,
+) -> Result<DoctorReport, RpcError> {
+    let owo_home = &discovery_roots.owo_home;
     reject_traversal(owo_home, "OWO_HOME")?;
-    let fix = options.fix;
-    let strict = options.strict;
-    let install_prefix = resolve_install_prefix(owo_home, options.prefix.as_deref())?;
+    for apps_dir in &discovery_roots.app_bundle_dirs {
+        reject_traversal(apps_dir, "app_bundle_dir")?;
+    }
+    let install_prefix =
+        resolve_install_prefix(owo_home, discovery_roots.install_prefix.as_deref())?;
     let mut checks = Vec::new();
 
     // 1. Validate root and canonical layout directories (0700, zero intermediate or leaf symlinks).
@@ -627,7 +641,6 @@ pub fn run_doctor_with_options(
     let mut components_scanned = 0usize;
     let mut checked_dbs: BTreeSet<PathBuf> = BTreeSet::new();
     let expected_uid = owo_ctl::transport::current_euid();
-    let discovery_roots = default_manifest_discovery_roots(owo_home, options.prefix.as_deref())?;
     let mut seen_services: BTreeSet<String> = BTreeSet::new();
 
     let mut flat_roots: Vec<(PathBuf, PathBuf, bool)> = Vec::new();
@@ -691,7 +704,7 @@ pub fn run_doctor_with_options(
                                 });
                                 run_component_checks(
                                     owo_home,
-                                    &manifest.owning_root,
+                                    &discovery_roots.app_bundle_dirs,
                                     socket_path,
                                     &manifest,
                                     fix,
@@ -768,7 +781,7 @@ pub fn run_doctor_with_options(
                     });
                     run_component_checks(
                         owo_home,
-                        &manifest.owning_root,
+                        &discovery_roots.app_bundle_dirs,
                         socket_path,
                         &manifest,
                         fix,
@@ -1750,11 +1763,23 @@ fn load_component_manifest(
         .get("on_demand")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    let bundle_name = obj
+    let raw_bundle = obj
         .get("bundle_name")
-        .or_else(|| launch_obj.get("bundle_name"))
-        .and_then(Value::as_str)
-        .map(ToOwned::to_owned);
+        .filter(|v| !v.is_null())
+        .or_else(|| launch_obj.get("bundle_name").filter(|v| !v.is_null()));
+    let bundle_name = match raw_bundle {
+        None => None,
+        Some(Value::String(s)) => {
+            validate_bundle_name(s)?;
+            Some(s.clone())
+        }
+        Some(_) => {
+            return Err(RpcError::InvalidArgument(format!(
+                "component manifest '{}' field 'bundle_name' must be a string",
+                path.display()
+            )));
+        }
+    };
 
     let sqlite_dbs = parse_storage_sqlite_dbs(&obj, path)?;
     let (doctor_bin_rel, doctor_checks) = parse_doctor_section(&obj, path)?;
@@ -2353,9 +2378,142 @@ fn is_prefix_relative_probe_target(manifest: &ComponentManifest, rel: &str) -> b
         || manifest.launch_executable_rel.as_deref() == Some(rel)
 }
 
+fn validate_bundle_name(bundle: &str) -> Result<(), RpcError> {
+    let bytes = bundle.as_bytes();
+    if bundle.len() < 5
+        || bundle.len() > 68
+        || !bundle.ends_with(".app")
+        || !bytes[0].is_ascii_alphanumeric()
+        || bundle.contains('/')
+        || bundle.contains('\\')
+        || bundle.contains("..")
+        || bundle.contains('\0')
+        || !bytes.iter().all(|&b| {
+            b.is_ascii_alphanumeric() || matches!(b, b' ' | b'.' | b'_' | b'(' | b')' | b'-')
+        })
+    {
+        return Err(RpcError::InvalidArgument(format!(
+            "invalid component bundle_name '{bundle}'"
+        )));
+    }
+    Ok(())
+}
+
+fn bundle_probe_candidates(
+    install_prefix: &Path,
+    app_bundle_dirs: &[PathBuf],
+    bundle_name: &str,
+    rel: &str,
+) -> Vec<(PathBuf, PathBuf)> {
+    let mut out = Vec::with_capacity(app_bundle_dirs.len() + 2);
+    let mut push_unique = |root: PathBuf, target: PathBuf| {
+        if !out.iter().any(|(_, existing)| existing == &target) {
+            out.push((root, target));
+        }
+    };
+    push_unique(
+        install_prefix.to_path_buf(),
+        install_prefix.join(bundle_name).join(rel),
+    );
+    push_unique(
+        install_prefix.to_path_buf(),
+        install_prefix
+            .join("Applications")
+            .join(bundle_name)
+            .join(rel),
+    );
+    for apps_dir in app_bundle_dirs {
+        push_unique(apps_dir.clone(), apps_dir.join(bundle_name).join(rel));
+    }
+    out
+}
+
+fn check_path_exists_probe(
+    check_id: String,
+    owo_home: &Path,
+    app_bundle_dirs: &[PathBuf],
+    base_dir: &Path,
+    manifest: &ComponentManifest,
+    probe: &ComponentDoctorCheckSpec,
+) -> DoctorCheckResult {
+    let Some(ref rel) = probe.target_rel else {
+        return DoctorCheckResult {
+            id: check_id,
+            status: "failed".to_owned(),
+            target: None,
+            message: "path_exists probe missing target_rel".to_owned(),
+            fix_hint: probe.fix_hint.clone(),
+        };
+    };
+
+    let owning_root = &manifest.owning_root;
+    let (candidates, missing_target) =
+        if manifest.app_bundle_path.is_none() && rel.starts_with("Contents/") {
+            if let Some(ref bundle_name) = manifest.bundle_name {
+                let candidates =
+                    bundle_probe_candidates(owning_root, app_bundle_dirs, bundle_name, rel);
+                let missing = app_bundle_dirs
+                    .last()
+                    .map(|dir| dir.join(bundle_name).join(rel))
+                    .unwrap_or_else(|| owning_root.join(bundle_name).join(rel));
+                (candidates, missing)
+            } else {
+                let target = owning_root.join(rel);
+                (vec![(owning_root.clone(), target.clone())], target)
+            }
+        } else if is_prefix_relative_probe_target(manifest, rel) {
+            let target = owning_root.join(rel);
+            (vec![(owning_root.clone(), target.clone())], target)
+        } else {
+            let target = base_dir.join(rel);
+            (vec![(owo_home.to_path_buf(), target.clone())], target)
+        };
+
+    for (check_root, target) in &candidates {
+        if let Err(err) = check_no_symlink_components_under(check_root, target) {
+            return DoctorCheckResult {
+                id: check_id,
+                status: "failed".to_owned(),
+                target: Some(target.display().to_string()),
+                message: format!("target path symlink rejected: {err}"),
+                fix_hint: probe.fix_hint.clone(),
+            };
+        }
+        match check_not_symlink(target) {
+            Ok(Some(_)) => {
+                return DoctorCheckResult {
+                    id: check_id,
+                    status: "ok".to_owned(),
+                    target: Some(target.display().to_string()),
+                    message: "target path exists".to_owned(),
+                    fix_hint: None,
+                };
+            }
+            Ok(None) => {}
+            Err(err) => {
+                return DoctorCheckResult {
+                    id: check_id,
+                    status: "failed".to_owned(),
+                    target: Some(target.display().to_string()),
+                    message: format!("target path rejected: {err}"),
+                    fix_hint: probe.fix_hint.clone(),
+                };
+            }
+        }
+    }
+
+    DoctorCheckResult {
+        id: check_id,
+        status: "failed".to_owned(),
+        target: Some(missing_target.display().to_string()),
+        message: "expected target path does not exist".to_owned(),
+        fix_hint: probe.fix_hint.clone(),
+    }
+}
+
 fn run_component_checks(
     owo_home: &Path,
-    install_prefix: &Path,
+    app_bundle_dirs: &[PathBuf],
     socket_path: &Path,
     manifest: &ComponentManifest,
     fix: bool,
@@ -2411,54 +2569,14 @@ fn run_component_checks(
         let check_id = format!("component.{}.probe.{}", manifest.service_id, probe.id);
         match probe.kind.as_str() {
             "path_exists" => {
-                let Some(ref rel) = probe.target_rel else {
-                    checks.push(DoctorCheckResult {
-                        id: check_id,
-                        status: "failed".to_owned(),
-                        target: None,
-                        message: "path_exists probe missing target_rel".to_owned(),
-                        fix_hint: probe.fix_hint.clone(),
-                    });
-                    continue;
-                };
-                let (check_root, target) = if is_prefix_relative_probe_target(manifest, rel) {
-                    (install_prefix, install_prefix.join(rel))
-                } else {
-                    (owo_home, base_dir.join(rel))
-                };
-                if let Err(err) = check_no_symlink_components_under(check_root, &target) {
-                    checks.push(DoctorCheckResult {
-                        id: check_id,
-                        status: "failed".to_owned(),
-                        target: Some(target.display().to_string()),
-                        message: format!("target path symlink rejected: {err}"),
-                        fix_hint: probe.fix_hint.clone(),
-                    });
-                    continue;
-                }
-                match check_not_symlink(&target) {
-                    Ok(Some(_)) => checks.push(DoctorCheckResult {
-                        id: check_id,
-                        status: "ok".to_owned(),
-                        target: Some(target.display().to_string()),
-                        message: "target path exists".to_owned(),
-                        fix_hint: None,
-                    }),
-                    Ok(None) => checks.push(DoctorCheckResult {
-                        id: check_id,
-                        status: "failed".to_owned(),
-                        target: Some(target.display().to_string()),
-                        message: "expected target path does not exist".to_owned(),
-                        fix_hint: probe.fix_hint.clone(),
-                    }),
-                    Err(err) => checks.push(DoctorCheckResult {
-                        id: check_id,
-                        status: "failed".to_owned(),
-                        target: Some(target.display().to_string()),
-                        message: format!("target path rejected: {err}"),
-                        fix_hint: probe.fix_hint.clone(),
-                    }),
-                }
+                checks.push(check_path_exists_probe(
+                    check_id,
+                    owo_home,
+                    app_bundle_dirs,
+                    &base_dir,
+                    manifest,
+                    probe,
+                ));
             }
             "mode_check" => {
                 let Some(ref rel) = probe.target_rel else {
@@ -2958,7 +3076,7 @@ mod tests {
         let mut checks = Vec::new();
         run_component_checks(
             &owo_home,
-            &manifest.owning_root,
+            &[],
             &owo_home.join("global/run/owod.sock"),
             &manifest,
             false,
@@ -2976,5 +3094,16 @@ mod tests {
         );
 
         Ok(())
+    }
+
+    #[test]
+    fn validate_bundle_name_accepts_valid_and_rejects_traversal() {
+        assert!(validate_bundle_name("OwO Mux.app").is_ok());
+        assert!(validate_bundle_name("OwO Buddy (Dev).app").is_ok());
+        assert!(validate_bundle_name("../OwO Mux.app").is_err());
+        assert!(validate_bundle_name("sub/OwO Mux.app").is_err());
+        assert!(validate_bundle_name("OwO Mux").is_err());
+        assert!(validate_bundle_name(".app").is_err());
+        assert!(validate_bundle_name("OwO\0Mux.app").is_err());
     }
 }

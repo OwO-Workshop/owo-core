@@ -20,8 +20,8 @@
       {
         "id": "mux-bin",
         "kind": "path_exists",
-        "target_rel": "libexec/owo-mux",
-        "fix_hint": "Install or rebuild libexec/owo-mux from owo-core."
+        "target_rel": "Contents/MacOS/owo-mux",
+        "fix_hint": "Install or rebuild OwO Mux.app via scripts/package-mux-app.sh."
       }
     ]
   },
