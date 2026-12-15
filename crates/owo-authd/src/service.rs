@@ -1005,9 +1005,10 @@ impl<K: KeychainBackend> AuthService<K> {
                                     target.expires_at_unix_ms,
                                 ) {
                                     eprintln!(
-                                        "owo-authd: failed to mark '{}'/'{}' needs_login after switch failure: {db_err}",
+                                        "owo-authd: failed to mark '{}'/'{}' needs_login after switch failure (code={})",
                                         req.provider.as_str(),
-                                        req.profile
+                                        req.profile,
+                                        db_err.error_code().as_str()
                                     );
                                 }
                                 return Err(AuthError::CommandFailed {
@@ -1251,8 +1252,9 @@ impl<K: KeychainBackend> AuthService<K> {
             reason: detail.to_owned(),
         }) {
             eprintln!(
-                "owo-authd: failed to record tunnel reconnect failure for '{}': {err}",
-                ctx.provider.as_str()
+                "owo-authd: failed to record tunnel reconnect failure for '{}' (code={})",
+                ctx.provider.as_str(),
+                err.error_code().as_str()
             );
             first_err = Some(err);
         }
@@ -1289,8 +1291,9 @@ impl<K: KeychainBackend> AuthService<K> {
                     Some(&restored_tunnel),
                 ) {
                     eprintln!(
-                        "owo-authd: failed to roll back '{}' tunnel to prior profile '{prev}': {err}",
-                        ctx.provider.as_str()
+                        "owo-authd: failed to roll back '{}' tunnel to prior profile '{prev}' (code={})",
+                        ctx.provider.as_str(),
+                        err.error_code().as_str()
                     );
                     if first_err.is_none() {
                         first_err = Some(err);
