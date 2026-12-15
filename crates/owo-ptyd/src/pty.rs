@@ -9,11 +9,11 @@ use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{self, SyncSender, TrySendError};
-use std::sync::{Arc, Mutex};
+use std::sync::mpsc::SyncSender;
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -24,8 +24,21 @@ use crate::ring::{
     redact_log_chunk, ScrollbackRing, DEFAULT_MAX_RING_BYTES, DEFAULT_MAX_RING_LINES,
 };
 
-/// Bounded per-viewer outbound chunk queue so a stalled viewer never blocks PTY output.
-const VIEWER_QUEUE_CAPACITY: usize = 256;
+/// Maximum buffered bytes per attached viewer before applying backpressure (`4 MiB`).
+const VIEWER_QUEUE_MAX_BYTES: usize = 4 * 1024 * 1024;
+
+/// Maximum time `pty_reader_loop` waits for a full viewer queue to drain before
+/// disconnecting the stalled viewer so `ScrollbackRing` and sibling viewers never wedge.
+const VIEWER_STALL_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Steady-state retained capacity cap for each viewer's drain scratch buffer (`64 KiB`).
+const VIEWER_DRAIN_RETAIN_BYTES: usize = 64 * 1024;
+
+/// Terminal program name advertised to spawned PTY child processes.
+const DEFAULT_TERM_PROGRAM: &str = "OwO-Mux";
+
+/// Fallback UTF-8 locale applied only when neither `LANG` nor `LC_ALL` is configured.
+const DEFAULT_UTF8_LANG: &str = "en_US.UTF-8";
 
 /// Bounded `pty_in`/`pty_out` log capture queue capacity (`try_send`, never blocks PTY I/O).
 pub const DEFAULT_PTY_LOG_QUEUE_CAPACITY: usize = 256;
@@ -163,9 +176,166 @@ pub struct PtyMetrics {
     pub dropped_log_chunks: u64,
 }
 
+struct ViewerQueueState {
+    buf: Vec<u8>,
+    closed: bool,
+    aborted: bool,
+}
+
+enum ViewerTake {
+    Data,
+    Finished,
+    Aborted,
+}
+
+struct ViewerQueue {
+    state: Mutex<ViewerQueueState>,
+    not_empty: Condvar,
+    not_full: Condvar,
+}
+
+impl ViewerQueue {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(ViewerQueueState {
+                buf: Vec::new(),
+                closed: false,
+                aborted: false,
+            }),
+            not_empty: Condvar::new(),
+            not_full: Condvar::new(),
+        }
+    }
+
+    fn push_blocking(
+        &self,
+        chunk: &[u8],
+        shutdown: &AtomicBool,
+        max_bytes: usize,
+        stall_timeout: Duration,
+    ) -> bool {
+        if chunk.is_empty() {
+            return true;
+        }
+        let Ok(mut state) = self.state.lock() else {
+            return false;
+        };
+        if state.closed || state.aborted || shutdown.load(Ordering::Acquire) {
+            return false;
+        }
+        if !state.buf.is_empty() && state.buf.len().saturating_add(chunk.len()) > max_bytes {
+            let deadline = Instant::now() + stall_timeout;
+            while !state.closed
+                && !state.aborted
+                && !shutdown.load(Ordering::Acquire)
+                && !state.buf.is_empty()
+                && state.buf.len().saturating_add(chunk.len()) > max_bytes
+            {
+                let now = Instant::now();
+                if now >= deadline {
+                    state.closed = true;
+                    state.aborted = true;
+                    state.buf.clear();
+                    self.not_empty.notify_all();
+                    return false;
+                }
+                let wait = deadline
+                    .saturating_duration_since(now)
+                    .min(Duration::from_millis(50));
+                match self.not_full.wait_timeout(state, wait) {
+                    Ok((guard, _)) => state = guard,
+                    Err(_) => return false,
+                }
+            }
+            if state.closed || state.aborted || shutdown.load(Ordering::Acquire) {
+                return false;
+            }
+        }
+        state.buf.extend_from_slice(chunk);
+        self.not_empty.notify_one();
+        true
+    }
+
+    fn take_into(&self, dst: &mut Vec<u8>) -> ViewerTake {
+        dst.clear();
+        if dst.capacity() > VIEWER_DRAIN_RETAIN_BYTES {
+            dst.shrink_to(VIEWER_DRAIN_RETAIN_BYTES);
+        }
+        let Ok(mut state) = self.state.lock() else {
+            return ViewerTake::Aborted;
+        };
+        loop {
+            if state.aborted {
+                return ViewerTake::Aborted;
+            }
+            if !state.buf.is_empty() {
+                std::mem::swap(&mut state.buf, dst);
+                self.not_full.notify_one();
+                return ViewerTake::Data;
+            }
+            if state.closed {
+                return ViewerTake::Finished;
+            }
+            match self.not_empty.wait(state) {
+                Ok(guard) => state = guard,
+                Err(_) => return ViewerTake::Aborted,
+            }
+        }
+    }
+
+    fn finish(&self) {
+        if let Ok(mut state) = self.state.lock() {
+            state.closed = true;
+            self.not_empty.notify_all();
+            self.not_full.notify_all();
+        }
+    }
+
+    fn abort(&self) {
+        if let Ok(mut state) = self.state.lock() {
+            state.closed = true;
+            state.aborted = true;
+            state.buf.clear();
+            self.not_empty.notify_all();
+            self.not_full.notify_all();
+        }
+    }
+}
+
 struct ViewerChannel {
     id: u64,
-    tx: SyncSender<Vec<u8>>,
+    queue: Arc<ViewerQueue>,
+}
+
+fn is_non_empty_env(val: Option<&std::ffi::OsStr>) -> bool {
+    val.is_some_and(|v| !v.is_empty())
+}
+
+fn build_default_pty_env(
+    parent_lang: Option<&std::ffi::OsStr>,
+    parent_lc_all: Option<&std::ffi::OsStr>,
+    caller_env: &[(String, String)],
+) -> Vec<(&'static str, &'static str)> {
+    let mut defaults = vec![
+        ("TERM", "xterm-256color"),
+        ("COLORTERM", "truecolor"),
+        ("TERM_PROGRAM", DEFAULT_TERM_PROGRAM),
+        ("TERM_PROGRAM_VERSION", env!("CARGO_PKG_VERSION")),
+    ];
+    let caller_sets_locale = caller_env
+        .iter()
+        .any(|(k, _)| k == "LANG" || k == "LC_ALL");
+    if !is_non_empty_env(parent_lang) && !is_non_empty_env(parent_lc_all) && !caller_sets_locale {
+        defaults.push(("LANG", DEFAULT_UTF8_LANG));
+    }
+    defaults
+}
+
+fn is_login_shell_program(program: &str) -> bool {
+    matches!(
+        Path::new(program).file_name().and_then(|name| name.to_str()),
+        Some("zsh" | "bash" | "fish" | "ksh" | "tcsh")
+    )
 }
 
 struct PtyLogSink {
@@ -242,11 +412,23 @@ impl LivePtySession {
         let master_read_fd = dup_fd_cloexec(master_fd.as_raw_fd())?;
 
         let mut cmd = Command::new(&config.program);
-        cmd.args(&config.args);
+        if config.args.is_empty() && is_login_shell_program(&config.program) {
+            cmd.arg("-l");
+        } else {
+            cmd.args(&config.args);
+        }
         if let Some(ref cwd) = config.cwd {
             cmd.current_dir(cwd);
         }
-        cmd.env("TERM", "xterm-256color");
+        let parent_lang = std::env::var_os("LANG");
+        let parent_lc_all = std::env::var_os("LC_ALL");
+        for (k, v) in build_default_pty_env(
+            parent_lang.as_deref(),
+            parent_lc_all.as_deref(),
+            &config.env,
+        ) {
+            cmd.env(k, v);
+        }
         for (k, v) in &config.env {
             cmd.env(k, v);
         }
@@ -495,7 +677,7 @@ impl LivePtySession {
         let _ = viewer_writer.set_write_timeout(Some(Duration::from_secs(2)));
 
         let viewer_id = self.next_viewer_id.fetch_add(1, Ordering::AcqRel);
-        let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(VIEWER_QUEUE_CAPACITY);
+        let queue = Arc::new(ViewerQueue::new());
 
         let initial_snapshot = {
             let mut guard = self.output.lock().map_err(|_| PtyError::LockPoisoned)?;
@@ -504,11 +686,15 @@ impl LivePtySession {
             } else {
                 Vec::new()
             };
-            guard.viewers.push(ViewerChannel { id: viewer_id, tx });
+            guard.viewers.push(ViewerChannel {
+                id: viewer_id,
+                queue: Arc::clone(&queue),
+            });
             snap
         };
 
         let output_for_out = Arc::clone(&self.output);
+        let queue_for_out = Arc::clone(&queue);
         let out_thread = match thread::Builder::new()
             .name(format!("ptyd-vout-{viewer_id}"))
             .spawn(move || {
@@ -519,14 +705,25 @@ impl LivePtySession {
                     write_failed = true;
                 }
                 if !write_failed {
-                    while let Ok(chunk) = rx.recv() {
-                        if viewer_writer.write_all(&chunk).is_err() {
-                            write_failed = true;
-                            break;
+                    let mut drain_buf = Vec::new();
+                    loop {
+                        match queue_for_out.take_into(&mut drain_buf) {
+                            ViewerTake::Data => {
+                                if viewer_writer.write_all(&drain_buf).is_err() {
+                                    write_failed = true;
+                                    break;
+                                }
+                            }
+                            ViewerTake::Finished => break,
+                            ViewerTake::Aborted => {
+                                write_failed = true;
+                                break;
+                            }
                         }
                     }
                 }
                 if write_failed {
+                    queue_for_out.abort();
                     // Wake the paired inbound reader thread so stalled viewers never leak threads/FDs.
                     shutdown_fd_both(viewer_writer.as_raw_fd());
                 }
@@ -586,9 +783,11 @@ impl LivePtySession {
         }
         self.alive.store(false, Ordering::Release);
 
-        // Drop all viewer outbound channels so outbound writer threads exit immediately.
+        // Abort all viewer outbound queues so writer threads and reader backpressure exit immediately.
         if let Ok(mut guard) = self.output.lock() {
-            guard.viewers.clear();
+            for viewer in guard.viewers.drain(..) {
+                viewer.queue.abort();
+            }
         }
 
         let mut escalated = false;
@@ -659,7 +858,14 @@ fn shutdown_fd_both(fd: RawFd) {
 
 fn remove_viewer(output: &Arc<Mutex<OutputState>>, viewer_id: u64) {
     if let Ok(mut guard) = output.lock() {
-        guard.viewers.retain(|v| v.id != viewer_id);
+        guard.viewers.retain(|v| {
+            if v.id == viewer_id {
+                v.queue.finish();
+                false
+            } else {
+                true
+            }
+        });
     }
 }
 
@@ -704,6 +910,8 @@ fn pty_reader_loop(
 ) {
     let mut buf = [0u8; PTY_READ_BUF_BYTES];
     let raw_fd = master_read_fd.as_raw_fd();
+    let mut active_viewers: Vec<(u64, Arc<ViewerQueue>)> = Vec::new();
+    let mut dead_viewers: Vec<u64> = Vec::new();
 
     while !shutdown.load(Ordering::Acquire) {
         match wait_ready(raw_fd, PollInterest::Readable, Duration::from_millis(50)) {
@@ -716,15 +924,28 @@ fn pty_reader_loop(
         let n = unsafe { libc::read(raw_fd, buf.as_mut_ptr().cast::<libc::c_void>(), buf.len()) };
         if n > 0 {
             let chunk = &buf[..(n as usize)];
+            active_viewers.clear();
             if let Ok(mut guard) = output.lock() {
                 guard.ring.push(chunk);
-                guard
-                    .viewers
-                    .retain(|viewer| match viewer.tx.try_send(chunk.to_vec()) {
-                        Ok(()) => true,
-                        Err(TrySendError::Full(_)) => true,
-                        Err(TrySendError::Disconnected(_)) => false,
-                    });
+                for viewer in &guard.viewers {
+                    active_viewers.push((viewer.id, Arc::clone(&viewer.queue)));
+                }
+            }
+            dead_viewers.clear();
+            for (viewer_id, queue) in active_viewers.drain(..) {
+                if !queue.push_blocking(
+                    chunk,
+                    &shutdown,
+                    VIEWER_QUEUE_MAX_BYTES,
+                    VIEWER_STALL_TIMEOUT,
+                ) {
+                    dead_viewers.push(viewer_id);
+                }
+            }
+            if !dead_viewers.is_empty() {
+                if let Ok(mut guard) = output.lock() {
+                    guard.viewers.retain(|v| !dead_viewers.contains(&v.id));
+                }
             }
             log_sink.emit(PtyLogDirection::PtyOut, chunk);
         } else if n == 0 {
@@ -745,7 +966,9 @@ fn pty_reader_loop(
         let _ = ch.try_wait();
     }
     if let Ok(mut guard) = output.lock() {
-        guard.viewers.clear();
+        for viewer in guard.viewers.drain(..) {
+            viewer.queue.finish();
+        }
     }
 }
 
@@ -1072,6 +1295,128 @@ mod teardown {
             io::Error::last_os_error().raw_os_error(),
             Some(libc::ECHILD)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn default_pty_env_applies_lang_only_when_locale_unset() {
+        use std::ffi::OsStr;
+
+        let unset = build_default_pty_env(None, None, &[]);
+        assert!(unset.contains(&("TERM", "xterm-256color")));
+        assert!(unset.contains(&("COLORTERM", "truecolor")));
+        assert!(unset.contains(&("TERM_PROGRAM", "OwO-Mux")));
+        assert!(unset.contains(&("TERM_PROGRAM_VERSION", env!("CARGO_PKG_VERSION"))));
+        assert!(unset.contains(&("LANG", "en_US.UTF-8")));
+
+        let empty_parent = build_default_pty_env(Some(OsStr::new("")), Some(OsStr::new("")), &[]);
+        assert!(empty_parent.contains(&("LANG", "en_US.UTF-8")));
+
+        let parent_lang = build_default_pty_env(Some(OsStr::new("fr_FR.UTF-8")), None, &[]);
+        assert!(!parent_lang.iter().any(|(k, _)| *k == "LANG"));
+
+        let parent_lc_all = build_default_pty_env(None, Some(OsStr::new("C.UTF-8")), &[]);
+        assert!(!parent_lc_all.iter().any(|(k, _)| *k == "LANG"));
+
+        let caller_lang = build_default_pty_env(None, None, &[("LANG".into(), "de_DE.UTF-8".into())]);
+        assert!(!caller_lang.iter().any(|(k, _)| *k == "LANG"));
+
+        let caller_lc_all = build_default_pty_env(None, None, &[("LC_ALL".into(), "C".into())]);
+        assert!(!caller_lc_all.iter().any(|(k, _)| *k == "LANG"));
+    }
+
+    #[test]
+    fn login_shell_detection_matches_only_standard_login_shells() {
+        for prog in [
+            "zsh",
+            "/bin/zsh",
+            "bash",
+            "/bin/bash",
+            "fish",
+            "/usr/local/bin/fish",
+            "ksh",
+            "/bin/ksh",
+            "tcsh",
+            "/bin/tcsh",
+        ] {
+            assert!(
+                is_login_shell_program(prog),
+                "expected '{prog}' to be treated as a login shell"
+            );
+        }
+        for prog in ["", "/bin/sh", "sh", "/bin/cat", "claude", "/usr/bin/env"] {
+            assert!(
+                !is_login_shell_program(prog),
+                "expected '{prog}' NOT to be treated as a login shell"
+            );
+        }
+    }
+
+    #[test]
+    fn viewer_queue_delivers_losslessly_under_backpressure_and_evicts_stalled()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // 1. Backpressure under a tiny 64-byte cap delivers every byte in exact order and flushes
+        //    remaining bytes on `finish()`.
+        let queue = Arc::new(ViewerQueue::new());
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let q_prod = Arc::clone(&queue);
+        let s_prod = Arc::clone(&shutdown);
+        let producer = thread::spawn(move || {
+            for i in 0u32..500 {
+                let line = format!("{i:04}\n");
+                assert!(q_prod.push_blocking(
+                    line.as_bytes(),
+                    &s_prod,
+                    64,
+                    Duration::from_secs(2)
+                ));
+            }
+            q_prod.finish();
+        });
+
+        let mut received = Vec::new();
+        let mut drain = Vec::new();
+        loop {
+            match queue.take_into(&mut drain) {
+                ViewerTake::Data => received.extend_from_slice(&drain),
+                ViewerTake::Finished => break,
+                ViewerTake::Aborted => return Err("unexpected abort during active drain".into()),
+            }
+        }
+        producer
+            .join()
+            .map_err(|_| "producer thread panicked")?;
+
+        let expected: String = (0u32..500).map(|i| format!("{i:04}\n")).collect();
+        assert_eq!(String::from_utf8(received)?, expected);
+
+        // 2. Stalled consumer past `stall_timeout` returns `false` and aborts cleanly.
+        let stalled = ViewerQueue::new();
+        let no_shutdown = AtomicBool::new(false);
+        assert!(stalled.push_blocking(&[b'a'; 64], &no_shutdown, 64, Duration::from_millis(60)));
+        let started = Instant::now();
+        assert!(!stalled.push_blocking(&[b'b'; 16], &no_shutdown, 64, Duration::from_millis(60)));
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert!(matches!(stalled.take_into(&mut drain), ViewerTake::Aborted));
+
+        // 3. Shutdown unblocks a backpressured producer immediately.
+        let waking = Arc::new(ViewerQueue::new());
+        let flag = Arc::new(AtomicBool::new(false));
+        assert!(waking.push_blocking(&[b'x'; 64], &flag, 64, Duration::from_secs(5)));
+        let w_clone = Arc::clone(&waking);
+        let f_clone = Arc::clone(&flag);
+        let waiter = thread::spawn(move || {
+            let t0 = Instant::now();
+            let ok = w_clone.push_blocking(&[b'y'; 16], &f_clone, 64, Duration::from_secs(5));
+            (ok, t0.elapsed())
+        });
+        thread::sleep(Duration::from_millis(20));
+        flag.store(true, Ordering::Release);
+        waking.abort();
+        let (ok, elapsed) = waiter.join().map_err(|_| "waiter panicked")?;
+        assert!(!ok);
+        assert!(elapsed < Duration::from_secs(1));
+
         Ok(())
     }
 }
