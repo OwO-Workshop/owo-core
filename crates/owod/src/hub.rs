@@ -4,6 +4,7 @@
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::ffi::OsStr;
 use std::fs;
 use std::io::{self, Cursor, Read, Write};
 use std::os::fd::{AsFd, AsRawFd, OwnedFd, RawFd};
@@ -148,6 +149,26 @@ impl SpawnedProcess {
     }
 }
 
+/// Environment variable gating live `/bin/launchctl` calls in `SystemComponentLauncher` (#309, #343).
+const OWO_LAUNCHCTL_ENV: &str = "OWO_LAUNCHCTL";
+
+/// Validates the `OWO_LAUNCHCTL` policy env var fail-closed.
+///
+/// Unset or empty allows live `/bin/launchctl`; `"forbid"` or any unrecognized value refuses.
+fn check_launchctl_env(launchctl_env: Option<&OsStr>) -> Result<(), String> {
+    match launchctl_env {
+        None => Ok(()),
+        Some(val) if val.is_empty() => Ok(()),
+        Some(val) if val == OsStr::new("forbid") => Err(format!(
+            "refusing launchd operation: {OWO_LAUNCHCTL_ENV}=forbid is set"
+        )),
+        Some(other) => Err(format!(
+            "refusing launchd operation: unsupported {OWO_LAUNCHCTL_ENV} value '{}' (expected unset/empty or 'forbid')",
+            other.to_string_lossy()
+        )),
+    }
+}
+
 /// Production [`ComponentLauncher`] dispatching `.app` bundles via `/usr/bin/open -g -a`,
 /// LaunchAgents via `/bin/launchctl kickstart`, and verified prefix-relative binaries directly.
 #[derive(Default)]
@@ -256,25 +277,13 @@ impl SystemComponentLauncher {
             detail: None,
         })
     }
-}
 
-impl Drop for SystemComponentLauncher {
-    fn drop(&mut self) {
-        if let Ok(mut map) = self.spawned.lock() {
-            for (_, mut proc_rec) in map.drain() {
-                let _ = proc_rec.child.kill();
-                let _ = proc_rec.child.wait();
-            }
-        }
-    }
-}
-
-impl ComponentLauncher for SystemComponentLauncher {
-    fn start_component(
+    fn start_component_with_launchctl_env(
         &self,
         service_id: &str,
         spec: &ComponentLaunchSpec,
         socket_path: Option<&Path>,
+        launchctl_env: Option<&OsStr>,
     ) -> Result<LaunchOutcome, LaunchFailure> {
         if let Some(bundle_path) = spec.resolved_bundle_path() {
             verify_launch_bundle(&bundle_path).map_err(|msg| LaunchFailure {
@@ -313,6 +322,11 @@ impl ComponentLauncher for SystemComponentLauncher {
         }
 
         if let Some(ref label) = spec.label {
+            check_launchctl_env(launchctl_env).map_err(|message| LaunchFailure {
+                message,
+                stderr_tail: None,
+                recovery_cmd: format!("unset {OWO_LAUNCHCTL_ENV} or inject a mock launcher"),
+            })?;
             // SAFETY: `geteuid()` is thread-safe and infallible.
             let uid = unsafe { libc::geteuid() };
             let target = format!("gui/{uid}/{label}");
@@ -370,11 +384,12 @@ impl ComponentLauncher for SystemComponentLauncher {
         })
     }
 
-    fn stop_component(
+    fn stop_component_with_launchctl_env(
         &self,
         service_id: &str,
         spec: Option<&ComponentLaunchSpec>,
         running_pid: Option<i32>,
+        launchctl_env: Option<&OsStr>,
     ) -> Result<String, LaunchFailure> {
         if let Ok(mut map) = self.spawned.lock() {
             if let Some(mut proc_rec) = map.remove(service_id) {
@@ -385,6 +400,11 @@ impl ComponentLauncher for SystemComponentLauncher {
         }
 
         if let Some(label) = spec.and_then(|s| s.label.as_deref()) {
+            check_launchctl_env(launchctl_env).map_err(|message| LaunchFailure {
+                message,
+                stderr_tail: None,
+                recovery_cmd: format!("unset {OWO_LAUNCHCTL_ENV} or inject a mock launcher"),
+            })?;
             // SAFETY: `geteuid()` is thread-safe and infallible.
             let uid = unsafe { libc::geteuid() };
             let target = format!("gui/{uid}/{label}");
@@ -410,6 +430,39 @@ impl ComponentLauncher for SystemComponentLauncher {
         }
 
         Ok("stop signal dispatched".to_owned())
+    }
+}
+
+impl Drop for SystemComponentLauncher {
+    fn drop(&mut self) {
+        if let Ok(mut map) = self.spawned.lock() {
+            for (_, mut proc_rec) in map.drain() {
+                let _ = proc_rec.child.kill();
+                let _ = proc_rec.child.wait();
+            }
+        }
+    }
+}
+
+impl ComponentLauncher for SystemComponentLauncher {
+    fn start_component(
+        &self,
+        service_id: &str,
+        spec: &ComponentLaunchSpec,
+        socket_path: Option<&Path>,
+    ) -> Result<LaunchOutcome, LaunchFailure> {
+        let env = std::env::var_os(OWO_LAUNCHCTL_ENV);
+        self.start_component_with_launchctl_env(service_id, spec, socket_path, env.as_deref())
+    }
+
+    fn stop_component(
+        &self,
+        service_id: &str,
+        spec: Option<&ComponentLaunchSpec>,
+        running_pid: Option<i32>,
+    ) -> Result<String, LaunchFailure> {
+        let env = std::env::var_os(OWO_LAUNCHCTL_ENV);
+        self.stop_component_with_launchctl_env(service_id, spec, running_pid, env.as_deref())
     }
 
     fn recent_stderr_tail(&self, service_id: &str) -> Option<String> {
@@ -865,6 +918,8 @@ struct ServiceStartWireParams {
 #[derive(Debug, Deserialize)]
 struct ServiceStopWireParams {
     service_id: String,
+    #[serde(default)]
+    self_stop: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1103,11 +1158,11 @@ impl MicrokernelHub {
 
     fn sync_supervisor_components(&mut self) {
         let now_mono = self.clock.now_ms();
-        let supervised_ids = self.registry.supervised_service_ids();
+        let components = self.registry.supervisable_components();
         let registry = &self.registry;
         if let Some(ref mut sup) = self.supervisor {
-            sup.sync_supervised(
-                supervised_ids,
+            sup.sync_components(
+                components,
                 |id| registry.get(id).is_some_and(|svc| svc.online),
                 now_mono,
             );
@@ -1116,17 +1171,13 @@ impl MicrokernelHub {
 
     fn mark_supervisor_stopped(&mut self, service_id: &str) {
         if let Some(ref mut sup) = self.supervisor {
-            if sup.is_supervised(service_id) {
-                sup.on_stop(service_id);
-            }
+            sup.on_stop(service_id);
         }
     }
 
     fn mark_supervisor_started(&mut self, service_id: &str, now_mono_ms: u64) {
         if let Some(ref mut sup) = self.supervisor {
-            if sup.is_supervised(service_id) {
-                sup.on_start(service_id, now_mono_ms);
-            }
+            sup.on_start(service_id, now_mono_ms);
         }
     }
 
@@ -1838,19 +1889,26 @@ impl MicrokernelHub {
                         "owo doctor",
                     ));
                 }
-                let detail = self
-                    .launcher
-                    .stop_component(&parsed.service_id, spec.as_ref(), running_pid)
-                    .map_err(|failure| {
-                        cold_start_error(
-                            ErrorCode::Unavailable,
-                            &parsed.service_id,
-                            "stop_failed",
-                            &failure.message,
-                            failure.stderr_tail.as_deref(),
-                            &failure.recovery_cmd,
-                        )
-                    })?;
+                let is_clean_self_stop = match running_pid {
+                    Some(_) => ctx.service_id.as_deref() == Some(parsed.service_id.as_str()),
+                    None => parsed.self_stop && ctx.role == PeerRole::Product,
+                };
+                let detail = if is_clean_self_stop {
+                    "clean self-stop".to_owned()
+                } else {
+                    self.launcher
+                        .stop_component(&parsed.service_id, spec.as_ref(), running_pid)
+                        .map_err(|failure| {
+                            cold_start_error(
+                                ErrorCode::Unavailable,
+                                &parsed.service_id,
+                                "stop_failed",
+                                &failure.message,
+                                failure.stderr_tail.as_deref(),
+                                &failure.recovery_cmd,
+                            )
+                        })?
+                };
                 let now_mono = self.clock.now_ms();
                 self.mark_supervisor_stopped(&parsed.service_id);
                 let was_running = self
@@ -4024,8 +4082,11 @@ impl ReactorRuntime {
                             }
                         }
                     }
-                    if start_buddy_for_fun {
-                        self.try_enqueue_supervisor_launch("buddy");
+                    if start_buddy_for_fun && self.try_enqueue_supervisor_launch("buddy") {
+                        if let Ok(mut guard) = self.hub.lock() {
+                            let now_mono = guard.now_mono_ms();
+                            guard.mark_supervisor_started("buddy", now_mono);
+                        }
                     }
                     match result {
                         Ok(ok_map) => self.finish_peer_request_ok(peer_token, req_id, ok_map),
@@ -5022,6 +5083,19 @@ impl ReactorRuntime {
             return;
         }
 
+        let (caller_session_id, caller_role, caller_hello_service) = self
+            .peers
+            .get(&caller_token)
+            .and_then(|peer| match &peer.phase {
+                PeerPhase::Active(active) => Some((
+                    Some(active.ctx.session_id.clone()),
+                    Some(active.ctx.role),
+                    active.registered_service.clone(),
+                )),
+                PeerPhase::Handshaking { .. } => None,
+            })
+            .unwrap_or((None, None, None));
+
         let stop_plan = {
             let Ok(mut guard) = self.hub.lock() else {
                 self.finish_peer_request_err(
@@ -5094,23 +5168,34 @@ impl ReactorRuntime {
             }
         };
 
+        let is_clean_self_stop = match running_info.as_ref() {
+            Some((_, running_sid)) => caller_session_id.as_deref() == Some(running_sid.as_str()),
+            None => {
+                parsed.self_stop
+                    && caller_role == Some(PeerRole::Product)
+                    && caller_hello_service.as_deref() == Some(parsed.service_id.as_str())
+            }
+        };
+
         if let Some((_pid, ref session_id)) = running_info {
             if let Some(&target_token) = self.session_to_token.get(session_id) {
-                let mut quit_params = Map::new();
-                quit_params.insert(
-                    "service_id".into(),
-                    Value::String(parsed.service_id.clone()),
-                );
-                quit_params.insert("reason".into(), Value::String("service.stop".to_owned()));
-                self.enqueue_envelope(
-                    target_token,
-                    &Envelope::Notify {
-                        method: "lifecycle.quit".to_owned(),
-                        seq: None,
-                        ts_ms: Some(now_unix_ms()),
-                        params: quit_params,
-                    },
-                );
+                if !is_clean_self_stop {
+                    let mut quit_params = Map::new();
+                    quit_params.insert(
+                        "service_id".into(),
+                        Value::String(parsed.service_id.clone()),
+                    );
+                    quit_params.insert("reason".into(), Value::String("service.stop".to_owned()));
+                    self.enqueue_envelope(
+                        target_token,
+                        &Envelope::Notify {
+                            method: "lifecycle.quit".to_owned(),
+                            seq: None,
+                            ts_ms: Some(now_unix_ms()),
+                            params: quit_params,
+                        },
+                    );
+                }
                 self.fail_all_waiters(target_token, &parsed.service_id, "stopped");
             }
         }
@@ -5135,6 +5220,16 @@ impl ReactorRuntime {
                     err.to_error_object(),
                 );
             }
+        }
+
+        if is_clean_self_stop {
+            let mut out = Map::new();
+            out.insert("stopped".into(), Value::Bool(true));
+            out.insert("was_running".into(), Value::Bool(evicted.is_some()));
+            out.insert("service_id".into(), Value::String(parsed.service_id));
+            out.insert("detail".into(), Value::String("clean self-stop".to_owned()));
+            self.finish_peer_request_ok(caller_token, req_id, out);
+            return;
         }
 
         let job = WorkerJob::StopComponent {
@@ -5237,23 +5332,23 @@ impl ReactorRuntime {
     /// Launches a supervised component through the shared `inflight_cold_starts` singleflight
     /// table (waiter-less entry) so concurrent `service.start`/`service.call` coalesce instead of
     /// spawning a duplicate process.
-    fn try_enqueue_supervisor_launch(&mut self, service_id: &str) {
+    fn try_enqueue_supervisor_launch(&mut self, service_id: &str) -> bool {
         if self.inflight_cold_starts.contains_key(service_id) {
-            return;
+            return false;
         }
         let lookup = {
             let Ok(guard) = self.hub.lock() else {
-                return;
+                return false;
             };
             if guard.is_draining() {
-                return;
+                return false;
             }
             if guard
                 .registry()
                 .get(service_id)
                 .is_some_and(|svc| svc.online)
             {
-                return;
+                return false;
             }
             let Some(spec) = guard
                 .registry()
@@ -5261,7 +5356,7 @@ impl ReactorRuntime {
                 .filter(|s| s.is_launchable())
                 .cloned()
             else {
-                return;
+                return false;
             };
             (
                 spec,
@@ -5282,7 +5377,7 @@ impl ReactorRuntime {
             socket_path,
         };
         if self.worker_pool.try_submit(job).is_err() {
-            return;
+            return false;
         }
         self.inflight_cold_starts.insert(
             service_id.to_owned(),
@@ -5295,6 +5390,7 @@ impl ReactorRuntime {
                 supervisor_initiated: true,
             },
         );
+        true
     }
 
     fn resume_cold_start_waiters(&mut self, service_id: &str) {
@@ -6720,5 +6816,63 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
+    }
+
+    #[test]
+    fn check_launchctl_env_and_system_launcher_forbid_launchctl() {
+        assert!(check_launchctl_env(None).is_ok());
+        assert!(check_launchctl_env(Some(OsStr::new(""))).is_ok());
+        let forbid_err = check_launchctl_env(Some(OsStr::new("forbid")));
+        assert!(forbid_err.is_err());
+        assert!(forbid_err
+            .err()
+            .unwrap_or_default()
+            .contains("OWO_LAUNCHCTL=forbid"));
+        assert!(check_launchctl_env(Some(OsStr::new("bogus"))).is_err());
+
+        let launcher = SystemComponentLauncher::new();
+        let spec = ComponentLaunchSpec {
+            label: Some("dev.owo.buddyd".to_owned()),
+            bin_rel: None,
+            executable_rel: None,
+            bundle_name: None,
+            args: Vec::new(),
+            env: BTreeMap::new(),
+            keep_alive: true,
+            run_at_load: false,
+            on_demand: true,
+            owning_root: PathBuf::from("/tmp"),
+            app_bundle_path: None,
+        };
+        let start_res = launcher.start_component_with_launchctl_env(
+            "buddy",
+            &spec,
+            None,
+            Some(OsStr::new("forbid")),
+        );
+        assert!(
+            matches!(&start_res, Err(f) if f.message.contains("OWO_LAUNCHCTL=forbid")),
+            "expected OWO_LAUNCHCTL=forbid to block start_component, got {start_res:?}"
+        );
+        let stop_res = launcher.stop_component_with_launchctl_env(
+            "buddy",
+            Some(&spec),
+            None,
+            Some(OsStr::new("forbid")),
+        );
+        assert!(
+            matches!(&stop_res, Err(f) if f.message.contains("OWO_LAUNCHCTL=forbid")),
+            "expected OWO_LAUNCHCTL=forbid to block stop_component, got {stop_res:?}"
+        );
+        let bogus_res = launcher.start_component_with_launchctl_env(
+            "buddy",
+            &spec,
+            None,
+            Some(OsStr::new("bogus")),
+        );
+        assert!(
+            matches!(&bogus_res, Err(f) if f.message.contains("unsupported OWO_LAUNCHCTL")),
+            "expected unrecognized OWO_LAUNCHCTL value to fail closed, got {bogus_res:?}"
+        );
     }
 }

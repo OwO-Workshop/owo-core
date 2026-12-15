@@ -314,10 +314,10 @@ fn run_serve(
                 .map(PathBuf::from)
                 .unwrap_or_else(|| PathBuf::from("."));
             HubConfig::in_global_root(&global_root)
+                .with_supervisor(owod::supervisor::SupervisorConfig::default())
         }
     };
     cfg.apply_signing_policy(&resolved_auth);
-    cfg.supervisor = Some(owod::supervisor::SupervisorConfig::default());
 
     let log_level = if DEBUG_METRICS_ENABLED {
         LogLevel::Debug

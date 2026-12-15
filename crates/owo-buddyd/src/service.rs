@@ -10,7 +10,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use owo_ctl::{
     recv_stream_fd, wait_ready, write_frame, AbilityManifest, AudioCmd, ClientIdentity, Clock,
@@ -2984,6 +2984,15 @@ fn connect_buddy_session(
         if effects.boring_exit {
             let mut guard = service.lock().map_err(|_| BuddyError::LockPoisoned)?;
             let _ = guard.shutdown_for_boring_mode()?;
+            drop(guard);
+            // Notify `owod` of intentional Boring-mode self-stop so the supervisor clears any
+            // pending launch without invoking `launchctl bootout` or counting a crash.
+            let mut stop_params = Map::new();
+            stop_params.insert("service_id".into(), Value::String(BUDDY_SERVICE_ID.to_owned()));
+            stop_params.insert("self_stop".into(), Value::Bool(true));
+            if let Err(err) = client.call("service.stop", stop_params) {
+                eprintln!("owo-buddyd: Boring-mode clean service.stop failed (continuing exit): {err}");
+            }
             return Ok(None);
         }
     }
@@ -3100,6 +3109,104 @@ fn serve_buddy_session(
     }
 }
 
+fn send_clean_self_stop(
+    stream: &mut std::os::unix::net::UnixStream,
+    next_req_id: &mut u64,
+    max_frame_bytes: usize,
+) {
+    let req_id = *next_req_id;
+    *next_req_id = next_req_id.saturating_add(2);
+    let mut params = Map::new();
+    params.insert("service_id".into(), Value::String(BUDDY_SERVICE_ID.to_owned()));
+    params.insert("self_stop".into(), Value::Bool(true));
+    if let Err(err) = write_frame(
+        stream,
+        &Envelope::Req {
+            id: req_id,
+            method: "service.stop".to_owned(),
+            params,
+        },
+        max_frame_bytes,
+    ) {
+        if !err.is_peer_closed() {
+            eprintln!("owo-buddyd: clean service.stop write failed (continuing exit): {err}");
+        }
+        return;
+    }
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
+        if remaining.is_zero() {
+            break;
+        }
+        match wait_ready(stream.as_raw_fd(), PollInterest::Readable, remaining) {
+            Ok(ready) if ready.readable => {
+                let _ = stream.set_read_timeout(Some(remaining));
+                match owo_ctl::read_frame(stream, max_frame_bytes) {
+                    Ok(Envelope::ResOk { id, .. }) if id == req_id => break,
+                    Ok(Envelope::ResErr { id, error }) if id == req_id => {
+                        eprintln!(
+                            "owo-buddyd: clean service.stop rejected (continuing exit): {}",
+                            error.message
+                        );
+                        break;
+                    }
+                    Ok(Envelope::Notify { method, params, .. }) if method == "stream.open" => {
+                        // Drain trailing 4-byte stream_id tag + SCM_RIGHTS FD so framing stays synced.
+                        let kind = match params.get("fd_kind").and_then(Value::as_str) {
+                            Some("socket") => StreamFdKind::Socket,
+                            Some("blob") => StreamFdKind::Blob,
+                            _ => StreamFdKind::Shm,
+                        };
+                        let mut tag = [0u8; 4];
+                        if recv_stream_fd(stream.as_raw_fd(), &mut tag, kind).is_err() {
+                            break;
+                        }
+                    }
+                    Ok(_) => continue,
+                    Err(err) => {
+                        if !err.is_peer_closed() {
+                            eprintln!(
+                                "owo-buddyd: clean service.stop read failed (continuing exit): {err}"
+                            );
+                        }
+                        break;
+                    }
+                }
+            }
+            Ok(_) => break,
+            Err(err) => {
+                eprintln!("owo-buddyd: clean service.stop wait failed (continuing exit): {err}");
+                break;
+            }
+        }
+    }
+}
+
+fn perform_boring_mode_clean_exit(
+    stream: &mut std::os::unix::net::UnixStream,
+    service: &Arc<Mutex<BuddyService>>,
+    next_req_id: &mut u64,
+    pending_reqs: &mut HashMap<u64, PendingOutboundReq>,
+    max_frame_bytes: usize,
+    exit_reason: &mut DaemonExitReason,
+) -> Result<owo_ctl::SessionExit, BuddyError> {
+    let (_, shut_effects) = {
+        let mut guard = service.lock().map_err(|_| BuddyError::LockPoisoned)?;
+        guard.shutdown_for_boring_mode()?
+    };
+    flush_effects(
+        stream,
+        service,
+        &shut_effects,
+        next_req_id,
+        pending_reqs,
+        max_frame_bytes,
+    )?;
+    send_clean_self_stop(stream, next_req_id, max_frame_bytes);
+    *exit_reason = DaemonExitReason::BoringMode;
+    Ok(owo_ctl::SessionExit::Shutdown)
+}
+
 fn serve_buddy_session_inner(
     stream: &mut std::os::unix::net::UnixStream,
     max_frame_bytes: usize,
@@ -3115,20 +3222,14 @@ fn serve_buddy_session_inner(
             guard.tick()?
         };
         if tick_effects.boring_exit {
-            let (_, shut_effects) = {
-                let mut guard = service.lock().map_err(|_| BuddyError::LockPoisoned)?;
-                guard.shutdown_for_boring_mode()?
-            };
-            flush_effects(
+            return perform_boring_mode_clean_exit(
                 stream,
                 service,
-                &shut_effects,
                 next_req_id,
                 pending_reqs,
                 max_frame_bytes,
-            )?;
-            *exit_reason = DaemonExitReason::BoringMode;
-            return Ok(owo_ctl::SessionExit::Shutdown);
+                exit_reason,
+            );
         }
         flush_effects(
             stream,
@@ -3197,20 +3298,14 @@ fn serve_buddy_session_inner(
                         });
                     }
                     if effects.boring_exit {
-                        let (_, shut_effects) = {
-                            let mut guard = service.lock().map_err(|_| BuddyError::LockPoisoned)?;
-                            guard.shutdown_for_boring_mode()?
-                        };
-                        flush_effects(
+                        return perform_boring_mode_clean_exit(
                             stream,
                             service,
-                            &shut_effects,
                             next_req_id,
                             pending_reqs,
                             max_frame_bytes,
-                        )?;
-                        *exit_reason = DaemonExitReason::BoringMode;
-                        return Ok(owo_ctl::SessionExit::Shutdown);
+                            exit_reason,
+                        );
                     }
                     flush_effects(
                         stream,
@@ -3264,21 +3359,14 @@ fn serve_buddy_session_inner(
                                 max_frame_bytes,
                             )?;
                             if outcome.effects.boring_exit {
-                                let (_, shut_effects) = {
-                                    let mut guard =
-                                        service.lock().map_err(|_| BuddyError::LockPoisoned)?;
-                                    guard.shutdown_for_boring_mode()?
-                                };
-                                flush_effects(
+                                return perform_boring_mode_clean_exit(
                                     stream,
                                     service,
-                                    &shut_effects,
                                     next_req_id,
                                     pending_reqs,
                                     max_frame_bytes,
-                                )?;
-                                *exit_reason = DaemonExitReason::BoringMode;
-                                return Ok(owo_ctl::SessionExit::Shutdown);
+                                    exit_reason,
+                                );
                             }
                             flush_effects(
                                 stream,
@@ -3322,21 +3410,14 @@ fn serve_buddy_session_inner(
                             guard.apply_config_map(cfg_map)?
                         };
                         if effects.boring_exit {
-                            let (_, shut_effects) = {
-                                let mut guard =
-                                    service.lock().map_err(|_| BuddyError::LockPoisoned)?;
-                                guard.shutdown_for_boring_mode()?
-                            };
-                            flush_effects(
+                            return perform_boring_mode_clean_exit(
                                 stream,
                                 service,
-                                &shut_effects,
                                 next_req_id,
                                 pending_reqs,
                                 max_frame_bytes,
-                            )?;
-                            *exit_reason = DaemonExitReason::BoringMode;
-                            return Ok(owo_ctl::SessionExit::Shutdown);
+                                exit_reason,
+                            );
                         }
                         flush_effects(
                             stream,
@@ -3396,6 +3477,7 @@ fn serve_buddy_session_inner(
         }
     }
 
+    send_clean_self_stop(stream, next_req_id, max_frame_bytes);
     *exit_reason = DaemonExitReason::ShutdownSignal;
     Ok(owo_ctl::SessionExit::Shutdown)
 }
