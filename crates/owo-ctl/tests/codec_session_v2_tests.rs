@@ -26,12 +26,12 @@ use owo_ctl::{
     MAX_INFLIGHT_REQUESTS, MAX_JSON_DEPTH, MAX_NOTIFICATION_HOP_COUNT, MAX_STATE_KEYS_PER_SERVICE,
     METHOD_STREAM_CLOSE, METHOD_STREAM_CREDIT, PROTOCOL_NAME, PROTOCOL_VERSION, PeerAuthPolicy,
     PeerCodeSigningIdentity, PeerReverifyFn, PeerRole, RawEnvelope, RawWireFrame, RpcCancelParams,
-    RpcCancelResult, ServerConfig, ServiceCallParams, StateDeltaParams, StreamCloseParams,
+    RpcCancelResult, ServerConfig, ServiceCallParams, StreamCloseParams,
     StreamCreditParams, StreamOpenParams, ThemePreset, VerifiedPeer, WireFrame, decode_borrowed_raw_payload, decode_frame,
     decode_raw_frame, decode_raw_wire_frame, decode_wire_frame, encode_borrowed_raw_frame,
     encode_frame, encode_raw_frame, encode_wire_frame, enforce_call_deadline,
-    event_topic_matches_service, is_async_op_worker_crashed, is_canonical_noop_config_value,
-    is_circuit_breaker_fault, is_valid_event_topic, is_valid_job_progress_topic,
+    event_topic_matches_service, is_canonical_noop_config_value,
+    is_circuit_breaker_fault, is_valid_event_topic,
     is_valid_method_name, is_valid_topic_pattern, negotiate_features, negotiate_hello,
     read_raw_frame, read_raw_wire_frame, read_wire_frame, validate_call_stack, validate_frame_len,
     validate_peering_notification, validate_product_write_scope, validate_secret_config_write,
@@ -1251,26 +1251,6 @@ fn red_team_invariants_all_nine_enforced() -> TestResult {
     ));
     assert!(!is_canonical_noop_config_value(&json!({"a": 1}), &json!({"a": 2})));
 
-    // --- Invariant #4: AsyncOp non-terminal removed => WORKER_CRASHED (rejects bare "op.") ---
-    let mut crashed_delta = StateDeltaParams {
-        service_id: "owo-print".into(),
-        key: "op.job_1234".into(),
-        removed: true,
-        summary_state: None,
-        payload: None,
-        updated_at_unix_ms: 1_765_000_000_000,
-        host_id: None,
-        hub_epoch: Some(1),
-        seq: Some(10),
-        origin_client_id: None,
-        origin_host: None,
-        hop_count: None,
-    };
-    assert!(is_async_op_worker_crashed(&crashed_delta, false));
-    assert!(!is_async_op_worker_crashed(&crashed_delta, true));
-    crashed_delta.key = "op.".into();
-    assert!(!is_async_op_worker_crashed(&crashed_delta, false));
-
     // --- Invariant #5: Forward-tolerant notifications vs strict target requests ---
     let future_ev: EventEmitParams = serde_json::from_value(json!({
         "topic": "synth-pro.ready",
@@ -1342,15 +1322,12 @@ fn red_team_invariants_all_nine_enforced() -> TestResult {
         Some(ErrorCode::InvalidParams)
     );
 
-    // Wave 2 #17 note: hyphenated service_id event & job progress topics.
+    // Wave 2 #17 note: hyphenated service_id event topics.
     assert!(is_valid_event_topic("synth-pro.state.changed"));
     assert!(is_valid_event_topic("owo-print.job.progress"));
     assert!(is_valid_topic_pattern("synth-pro.*"));
-    assert!(is_valid_job_progress_topic("owo-print.job.progress"));
     assert!(is_valid_method_name("owo-print.job.progress"));
     assert!(event_topic_matches_service("synth-pro.state.changed", "synth-pro"));
-    assert!(!is_valid_job_progress_topic("0svc.job.progress"));
-    assert!(!is_valid_job_progress_topic("bad_svc.job.progress"));
     assert!(!is_valid_event_topic("1num.topic"));
     assert!(!is_valid_event_topic("synth.bad-seg"));
 

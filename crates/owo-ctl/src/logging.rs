@@ -439,6 +439,14 @@ const MIN_JWT_PAYLOAD_LEN: usize = 4;
 /// URL scheme-to-authority separator scanned for embedded `user:pass@` credentials.
 const URL_SCHEME_SEPARATOR: &str = "://";
 
+/// Minimum suffix length after generic `sk-` to classify a token as an API key
+/// (avoids false positives on short hyphenated identifiers while catching real & synthetic keys).
+const MIN_SK_SUFFIX_LEN: usize = 12;
+
+/// Google API key prefix (`AIza` followed by 35 `[A-Za-z0-9_-]` chars; `>= 12` catches synthetic keys).
+const GOOGLE_API_KEY_PREFIX: &str = "AIza";
+const MIN_GOOGLE_KEY_SUFFIX_LEN: usize = 12;
+
 /// Case-insensitive HTTP Bearer authorization scheme prefix (`RFC 6750` / `RFC 9110`).
 const BEARER_SCHEME_PREFIX: &[u8] = b"bearer ";
 
@@ -631,6 +639,213 @@ fn is_sensitive_key(key: &str) -> bool {
 }
 
 pub(crate) fn is_sensitive_value(val: &str) -> bool {
+    contains_raw_secret_clean(val)
+}
+
+/// Returns `true` if `input` (after stripping ANSI escapes) contains any raw secret token:
+/// PEM private key blocks, JWT `eyJ...`, `sk-ant-`, `sk-proj-`, generic `sk-`, `github_pat_`,
+/// `ghp_`, `gho_`, `xox[baprs]-`, `tskey-`, `AIza`, AWS `AKIA`, `Bearer <token>`, or URL
+/// userinfo credentials (`scheme://user:pass@host`).
+#[must_use]
+pub fn contains_raw_secret(input: &str) -> bool {
+    let clean = strip_ansi_cow(input);
+    contains_raw_secret_clean(&clean)
+}
+
+/// Strips ANSI escape sequences and redacts inline secrets in free-form text while preserving
+/// surrounding non-secret prose and whitespace. Fails closed (`!contains_raw_secret(&out)`).
+#[must_use]
+pub fn redact_text(input: &str) -> String {
+    let clean = strip_ansi_cow(input);
+    if !contains_raw_secret_clean(&clean) {
+        return clean.into_owned();
+    }
+
+    let after_pem = redact_pem_blocks(&clean);
+    if !contains_raw_secret_clean(&after_pem) {
+        return after_pem;
+    }
+
+    let mut out = String::with_capacity(after_pem.len());
+    let bytes = after_pem.as_bytes();
+    let mut i = 0usize;
+    let mut expect_bearer_token = false;
+    let mut pending_ws: Option<&str> = None;
+
+    while i < bytes.len() {
+        if bytes[i].is_ascii_whitespace() {
+            let ws_start = i;
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if let Some(ws) = after_pem.get(ws_start..i) {
+                if expect_bearer_token {
+                    if ws.contains('\n') || ws.contains('\r') {
+                        // Do not swallow tokens across line breaks.
+                        expect_bearer_token = false;
+                        out.push_str(ws);
+                    } else {
+                        pending_ws = Some(ws);
+                    }
+                } else {
+                    out.push_str(ws);
+                }
+            }
+            continue;
+        }
+
+        let tok_start = i;
+        while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let Some(token) = after_pem.get(tok_start..i) else {
+            continue;
+        };
+
+        if expect_bearer_token {
+            expect_bearer_token = false;
+            pending_ws = None;
+            // Already emitted `[REDACTED]` for the `Bearer <token>` pair.
+            continue;
+        }
+
+        if token.eq_ignore_ascii_case("bearer")
+            && has_same_line_following_token(bytes, i)
+        {
+            out.push_str(REDACTED);
+            expect_bearer_token = true;
+            continue;
+        }
+
+        let candidate = if has_url_credentials(token) {
+            Cow::Owned(redact_url_credentials_in_token(token))
+        } else {
+            Cow::Borrowed(token)
+        };
+
+        if contains_raw_secret_clean(&candidate) {
+            if let Some((lhs, rhs)) = candidate.split_once('=')
+                && !lhs.is_empty()
+                && !contains_raw_secret_clean(lhs)
+                && contains_raw_secret_clean(rhs)
+            {
+                out.push_str(lhs);
+                out.push('=');
+                out.push_str(REDACTED);
+            } else {
+                out.push_str(REDACTED);
+            }
+        } else {
+            out.push_str(&candidate);
+        }
+    }
+
+    if let Some(ws) = pending_ws {
+        out.push_str(ws);
+    }
+
+    // Final fail-closed backstop guarantees no secret survives tokenization edge cases.
+    if contains_raw_secret_clean(&out) {
+        REDACTED.to_owned()
+    } else {
+        out
+    }
+}
+
+fn has_same_line_following_token(bytes: &[u8], mut idx: usize) -> bool {
+    let mut saw_space = false;
+    while let Some(&b) = bytes.get(idx) {
+        if b == b' ' || b == b'\t' {
+            saw_space = true;
+            idx += 1;
+        } else {
+            return saw_space && b != b'\n' && b != b'\r';
+        }
+    }
+    false
+}
+
+fn redact_pem_blocks(input: &str) -> String {
+    const BEGIN_MARKER: &str = "-----BEGIN ";
+    const END_MARKER: &str = "-----END ";
+    const DASHES: &str = "-----";
+
+    if !input.contains(BEGIN_MARKER) {
+        return input.to_owned();
+    }
+    let mut out = String::with_capacity(input.len());
+    let mut cursor = 0usize;
+    while let Some(rel) = input.get(cursor..).and_then(|s| s.find(BEGIN_MARKER)) {
+        let start = cursor + rel;
+        if let Some(prefix) = input.get(cursor..start) {
+            out.push_str(prefix);
+        }
+        out.push_str(REDACTED);
+        let search_from = start + BEGIN_MARKER.len();
+        if let Some(end_rel) = input.get(search_from..).and_then(|s| s.find(END_MARKER)) {
+            let end_start = search_from + end_rel + END_MARKER.len();
+            if let Some(close_rel) = input.get(end_start..).and_then(|s| s.find(DASHES)) {
+                cursor = end_start + close_rel + DASHES.len();
+                continue;
+            }
+        }
+        // Unterminated PEM block: redact to end of input fail-closed.
+        cursor = input.len();
+        break;
+    }
+    if let Some(tail) = input.get(cursor..) {
+        out.push_str(tail);
+    }
+    out
+}
+
+fn redact_url_credentials_in_token(token: &str) -> String {
+    let bytes = token.as_bytes();
+    let sep_len = URL_SCHEME_SEPARATOR.len();
+    let mut out = String::with_capacity(token.len());
+    let mut cursor = 0usize;
+    let mut search = 0usize;
+    while let Some(rel) = token
+        .get(search..)
+        .and_then(|s| s.find(URL_SCHEME_SEPARATOR))
+    {
+        let sep = search + rel;
+        let has_scheme = sep
+            .checked_sub(1)
+            .and_then(|idx| bytes.get(idx))
+            .is_some_and(|&b| is_url_scheme_char(b));
+        let auth_start = sep + sep_len;
+        if has_scheme && let Some(after_scheme) = token.get(auth_start..) {
+            let auth_end_rel = after_scheme
+                .bytes()
+                .position(is_authority_terminator)
+                .unwrap_or(after_scheme.len());
+            if let Some(authority) = after_scheme.get(..auth_end_rel)
+                && let Some((userinfo, host)) = authority.rsplit_once('@')
+                && !host.is_empty()
+                && let Some((_user, pass)) = userinfo.split_once(':')
+                && !pass.is_empty()
+            {
+                if let Some(prefix) = token.get(cursor..auth_start) {
+                    out.push_str(prefix);
+                }
+                out.push_str(REDACTED);
+                out.push('@');
+                out.push_str(host);
+                cursor = auth_start + auth_end_rel;
+                search = cursor;
+                continue;
+            }
+        }
+        search = auth_start;
+    }
+    if let Some(tail) = token.get(cursor..) {
+        out.push_str(tail);
+    }
+    out
+}
+
+fn contains_raw_secret_clean(val: &str) -> bool {
     const SENSITIVE_PREFIXES: &[&str] = &[
         "-----BEGIN ",
         "ghp_",
@@ -643,19 +858,99 @@ pub(crate) fn is_sensitive_value(val: &str) -> bool {
         "xoxa-",
         "xoxr-",
         "xoxs-",
+        "tskey-",
     ];
     SENSITIVE_PREFIXES.iter().any(|needle| val.contains(needle))
-        || contains_ascii_case_insensitive(val, BEARER_SCHEME_PREFIX)
+        || contains_bearer_secret(val)
+        || contains_sk_secret(val)
+        || contains_google_api_key(val)
         || contains_aws_access_key(val)
         || contains_jwt(val)
         || has_url_credentials(val)
 }
 
-fn contains_ascii_case_insensitive(haystack: &str, needle: &[u8]) -> bool {
-    haystack
-        .as_bytes()
-        .windows(needle.len())
-        .any(|window| window.eq_ignore_ascii_case(needle))
+fn contains_bearer_secret(val: &str) -> bool {
+    let bytes = val.as_bytes();
+    let needle = BEARER_SCHEME_PREFIX;
+    if bytes.len() <= needle.len() {
+        return false;
+    }
+    for start in 0..=(bytes.len() - needle.len()) {
+        if let Some(window) = bytes.get(start..start + needle.len())
+            && window.eq_ignore_ascii_case(needle)
+        {
+            let prev_is_alnum = start
+                .checked_sub(1)
+                .and_then(|idx| bytes.get(idx))
+                .is_some_and(u8::is_ascii_alphanumeric);
+            if prev_is_alnum {
+                continue;
+            }
+            if let Some(rest) = val.get(start + needle.len()..) {
+                let tok = rest.trim_start_matches([' ', '\t']);
+                let tok_end = tok
+                    .find(char::is_whitespace)
+                    .unwrap_or(tok.len());
+                let token = &tok[..tok_end];
+                if !token.is_empty() && token != REDACTED {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn contains_sk_secret(val: &str) -> bool {
+    let bytes = val.as_bytes();
+    let mut offset = 0usize;
+    while let Some(rel) = val.get(offset..).and_then(|s| s.find("sk-")) {
+        let start = offset + rel;
+        let prev_is_alnum = start
+            .checked_sub(1)
+            .and_then(|idx| bytes.get(idx))
+            .is_some_and(u8::is_ascii_alphanumeric);
+        if !prev_is_alnum {
+            let suffix_len = bytes.get(start + 3..).map_or(0, |tail| {
+                tail.iter()
+                    .take_while(|&&b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+                    .count()
+            });
+            if suffix_len >= MIN_SK_SUFFIX_LEN {
+                return true;
+            }
+        }
+        offset = start + 3;
+    }
+    false
+}
+
+fn contains_google_api_key(val: &str) -> bool {
+    let bytes = val.as_bytes();
+    let prefix_len = GOOGLE_API_KEY_PREFIX.len();
+    let mut offset = 0usize;
+    while let Some(rel) = val
+        .get(offset..)
+        .and_then(|s| s.find(GOOGLE_API_KEY_PREFIX))
+    {
+        let start = offset + rel;
+        let prev_is_alnum = start
+            .checked_sub(1)
+            .and_then(|idx| bytes.get(idx))
+            .is_some_and(u8::is_ascii_alphanumeric);
+        if !prev_is_alnum {
+            let suffix_len = bytes.get(start + prefix_len..).map_or(0, |tail| {
+                tail.iter()
+                    .take_while(|&&b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+                    .count()
+            });
+            if suffix_len >= MIN_GOOGLE_KEY_SUFFIX_LEN {
+                return true;
+            }
+        }
+        offset = start + prefix_len;
+    }
+    false
 }
 
 fn contains_aws_access_key(val: &str) -> bool {
@@ -1481,6 +1776,111 @@ mod tests {
                 !text.contains("Library/Logs/OwO"),
                 "default_log_dir must never resolve to Library/Logs/OwO, got {text}"
             );
+        }
+    }
+
+    #[test]
+    fn canonical_redact_text_and_contains_raw_secret_cover_all_families() {
+        let pem = [
+            "before\n-----BEGIN ",
+            "RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEAtest\n-----END ",
+            "RSA PRIVATE KEY-----\nafter",
+        ]
+        .concat();
+        assert!(contains_raw_secret(&pem));
+        let pem_redacted = redact_text(&pem);
+        assert_eq!(pem_redacted, format!("before\n{REDACTED}\nafter"));
+        assert!(!contains_raw_secret(&pem_redacted));
+
+        let unclosed_pem = ["prefix -----BEGIN ", "PRIVATE KEY-----\nMIIEsecret"].concat();
+        assert_eq!(redact_text(&unclosed_pem), format!("prefix {REDACTED}"));
+        assert!(!contains_raw_secret(&redact_text(&unclosed_pem)));
+
+        let cases: Vec<(String, &str)> = vec![
+            (["sk-ant-", "api03-secret123456"].concat(), "sk-ant-"),
+            (["sk-proj-", "projectSecret987654"].concat(), "sk-proj-"),
+            (["sk-", "live1234567890abcdef"].concat(), "sk-"),
+            (["github", "_pat_11ABCDEF0123456789_secret"].concat(), "github_pat_"),
+            (["ghp", "_12345678901234567890abcd"].concat(), "ghp_"),
+            (["gho", "_12345678901234567890abcd"].concat(), "gho_"),
+            (["xoxb-", "1234-5678-secret"].concat(), "xoxb-"),
+            (["xoxa-", "1234-5678-secret"].concat(), "xoxa-"),
+            (["xoxp-", "1234-5678-secret"].concat(), "xoxp-"),
+            (["xoxr-", "1234-5678-secret"].concat(), "xoxr-"),
+            (["xoxs-", "1234-5678-secret"].concat(), "xoxs-"),
+            (["tskey-", "auth-k1234567890abcdef"].concat(), "tskey-"),
+            (["AIza", "SyAbCdEfGhIjKlMnOpQrStUvWx"].concat(), "AIza"),
+            (["AKIA", "IOSFODNN7EXAMPLE"].concat(), "AKIA"),
+            (
+                [
+                    "eyJ",
+                    "hbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.",
+                    "eyJzdWIiOiIxMjM0NTY3ODkwIn0.",
+                    "dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U",
+                ]
+                .concat(),
+                "jwt",
+            ),
+            (["Bearer", " super-secret-token-42"].concat(), "bearer"),
+            (["https://", "alice", ":", "s3cr3t", "@api.example.com/v1"].concat(), "url"),
+        ];
+
+        for (secret, label) in cases {
+            assert!(
+                contains_raw_secret(&secret),
+                "contains_raw_secret missed {label}"
+            );
+            let wrapped = format!("prefix {secret} suffix");
+            let redacted = redact_text(&wrapped);
+            assert!(
+                !contains_raw_secret(&redacted),
+                "redact_text left raw secret for {label}: {redacted}"
+            );
+            assert!(
+                redacted.starts_with("prefix ") && redacted.ends_with(" suffix"),
+                "redact_text must preserve surrounding prose for {label}: {redacted}"
+            );
+            assert!(
+                redacted.contains(REDACTED),
+                "redact_text must emit {REDACTED} for {label}: {redacted}"
+            );
+        }
+
+        // Attached KEY=secret preserves key name while scrubbing secret value.
+        let env_line = format!("OPENAI_API_KEY={} ok", ["sk-", "live1234567890abcdef"].concat());
+        assert_eq!(redact_text(&env_line), format!("OPENAI_API_KEY={REDACTED} ok"));
+
+        // URL userinfo redaction preserves scheme + host while scrubbing user:pass.
+        let url_line = format!(
+            "db={}",
+            ["postgres://", "admin", ":", "p@ss", "@db.internal:5432/app"].concat()
+        );
+        let url_redacted = redact_text(&url_line);
+        assert_eq!(url_redacted, format!("db=postgres://{REDACTED}@db.internal:5432/app"));
+        assert!(!contains_raw_secret(&url_redacted));
+
+        // ANSI-split secret is caught by both contains_raw_secret and redact_text.
+        let ansi_split = ["\x1b[31mghp", "\x1b[0m_secretToken999999"].concat();
+        assert!(contains_raw_secret(&ansi_split));
+        assert_eq!(redact_text(&ansi_split), REDACTED);
+
+        // Benign strings MUST NOT trigger false positives.
+        for benign in [
+            "hello world",
+            "disk-usage-report-1234567890",
+            "task-1234567890abcdef",
+            "sk-short",
+            "AIzaShort",
+            "SLOVAKIA",
+            "ssh://git@example.com/org/repo.git",
+            "https://example.com:8443/path?email=alice@example.com",
+            "Bearer [REDACTED]",
+        ] {
+            assert!(
+                !contains_raw_secret(benign),
+                "false positive on benign text: {benign}"
+            );
+            assert_eq!(redact_text(benign), benign);
         }
     }
 }

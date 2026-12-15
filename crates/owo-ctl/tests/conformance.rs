@@ -12,38 +12,24 @@ use std::thread;
 use std::time::Duration;
 
 use owo_ctl::{
-    AbilitiesGetParams, AbilitiesGetResult, AbilityManifest, ApprovalCancelParams, ApprovalState,
-    ApprovalStatusParams, ApprovalStatusResult, ArtifactRef, AuditToken, BackoffConfig,
-    CAPABILITY_LIFECYCLE, ClientIdentity, CommandInvokeParams, CommandInvokeResult, CommandSpec, ComponentActionParams,
-    ComponentActionResult, ComponentInfo, ComponentListResult, ComponentState, ConfigChangedParams,
-    ConfigGetParams, ConfigGetResult, ConfigSetParams, ConfigSetResult, ConfigValidateParams,
-    ConfigValidateResult, ConfigValidationIssue, CtlClient, CtlError, CtlServerSession,
-    CtlUnixListener, DirWatcher, Envelope, ErrorCode, ErrorObject, EventEmitParams,
-    EventSubscribeParams, FrameDecoder, HealthGetParams, HealthGetResult, HealthReportParams,
-    HelloParams, HelloResult, HelloSnapshot, HubDrainingParams, HubDrainingReason, HubHandoffMode,
-    INVALID_AUDIT_TOKEN, JobCancelParams, JobCancelResult, JobProgressParams, JobState,
-    JobStatusParams, JobStatusResult, LEGACY_V1_VERSION_STR, LaunchdActivationOutcome,
-    LifecycleCloseWindowsParams,
-    LifecycleCloseWindowsResult, LifecycleQuitParams, LifecycleQuitResult, MAX_FRAME_BYTES,
-    MAX_JSON_DEPTH,
+    AbilitiesGetParams, AbilitiesGetResult, AbilityManifest, AuditToken, BackoffConfig,
+    ClientIdentity, CommandSpec, ConfigChangedParams, ConfigGetParams, ConfigGetResult,
+    ConfigSetParams, ConfigSetResult, CtlClient, CtlError, CtlServerSession, CtlUnixListener,
+    DirWatcher, Envelope, ErrorCode, ErrorObject, EventEmitParams, EventSubscribeParams,
+    FrameDecoder, HealthGetParams, HealthGetResult, HealthReportParams, HelloParams, HelloResult,
+    HelloSnapshot, HubDrainingParams, HubDrainingReason, HubHandoffMode, INVALID_AUDIT_TOKEN,
+    LEGACY_V1_VERSION_STR, LaunchdActivationOutcome, MAX_FRAME_BYTES, MAX_JSON_DEPTH,
     MAX_STATE_PAYLOAD_BYTES, MAX_SUN_PATH_BYTES, MIN_PROTOCOL_VERSION, PROTOCOL_NAME,
     PROTOCOL_VERSION, PeerAuthPolicy, PeerCodeSigningIdentity, PeerRole, PollInterest,
     ProductAbilitiesRecord, ProtocolCompat, ProtocolTransport, ProtocolVersion, ReconnectMachine,
     ReconnectState, RegisterParams, ResolvedPeerAuth, RiskTier, ServerConfig, ServiceHealthStatus,
-    SplitStream,
-    StateDeltaParams, StateEntry, StateGetParams, StateGetResult, StatePublishParams,
-    StateWatchParams, StateWatchResult, SummaryState, SurfaceSpec, ThemePreset, ThemeSetParams,
-    UiActiveSurfaceParams, UiActiveSurfaceResult, UiCloseParams, UiCloseResult, UiMode,
-    UiOpenParams, UiOpenResult,
-    UpdateApplyParams, UpdateApplyResult, UpdateChannel, UpdateCheckMode, UpdateCheckParams,
-    UpdateCheckResult, UpdateDrainParams, UpdateDrainResult, UpdatePrepareParams,
-    UpdatePrepareResult, UpdateServiceDiff, check_json_depth, classify_compat, decode_frame,
-    encode_frame, ensure_socket_dir, event_topic_matches_service, is_pid_descendant_of,
-    is_valid_config_file, is_valid_event_topic, is_valid_job_progress_topic, is_valid_state_key,
-    is_valid_surface_id, negotiate, query_self_code_signing, resolve_peer_auth_for_build,
-    resolve_socket_path_with, validate_audit_token_fields, validate_launchd_activation_peer,
-    validate_peer_code_signing, validate_socket_path, verify_approval_peer_scope,
-    verify_socket_file, wait_ready,
+    SplitStream, StateDeltaParams, StateEntry, StateGetParams, StateGetResult, StatePublishParams,
+    StateWatchParams, StateWatchResult, SummaryState, ThemePreset, check_json_depth,
+    classify_compat, decode_frame, encode_frame, ensure_socket_dir, event_topic_matches_service,
+    is_pid_descendant_of, is_valid_config_file, is_valid_event_topic, is_valid_state_key,
+    is_valid_surface_id, negotiate, query_self_code_signing, resolve_peer_auth_for_build, resolve_socket_path_with,
+    validate_audit_token_fields, validate_launchd_activation_peer, validate_peer_code_signing,
+    validate_socket_path, verify_socket_file, wait_ready,
 };
 use serde_json::{Map, Value};
 
@@ -232,14 +218,6 @@ fn golden_valid_frames_roundtrip_and_typed_models() -> TestResult {
                     let parsed: AbilitiesGetResult = serde_json::from_value(payload_val)?;
                     parsed.validate()?;
                 }
-                "command.schema.json#/$defs/commandInvokeParams" => {
-                    let parsed: CommandInvokeParams = serde_json::from_value(payload_val)?;
-                    parsed.validate()?;
-                }
-                "command.schema.json#/$defs/commandInvokeResult" => {
-                    let parsed: CommandInvokeResult = serde_json::from_value(payload_val)?;
-                    parsed.validate()?;
-                }
                 "error.schema.json" => {
                     let parsed: ErrorObject = serde_json::from_value(payload_val)?;
                     parsed.validate()?;
@@ -250,10 +228,6 @@ fn golden_valid_frames_roundtrip_and_typed_models() -> TestResult {
                 }
                 "health.schema.json#/$defs/healthGetResult" => {
                     let _parsed: HealthGetResult = serde_json::from_value(payload_val)?;
-                }
-                "theme-config.schema.json#/$defs/themeSetParams" => {
-                    let parsed: ThemeSetParams = serde_json::from_value(payload_val)?;
-                    parsed.validate()?;
                 }
                 "theme-config.schema.json#/$defs/configGetParams" => {
                     let parsed: ConfigGetParams = serde_json::from_value(payload_val)?;
@@ -291,38 +265,6 @@ fn golden_valid_frames_roundtrip_and_typed_models() -> TestResult {
                     let parsed: StateDeltaParams = serde_json::from_value(payload_val)?;
                     parsed.validate()?;
                 }
-                "update.schema.json#/$defs/updateCheckParams" => {
-                    let parsed: UpdateCheckParams = serde_json::from_value(payload_val)?;
-                    parsed.validate()?;
-                }
-                "update.schema.json#/$defs/updateCheckResult" => {
-                    let parsed: UpdateCheckResult = serde_json::from_value(payload_val)?;
-                    parsed.validate()?;
-                }
-                "update.schema.json#/$defs/updatePrepareParams" => {
-                    let parsed: UpdatePrepareParams = serde_json::from_value(payload_val)?;
-                    parsed.validate()?;
-                }
-                "update.schema.json#/$defs/updatePrepareResult" => {
-                    let parsed: UpdatePrepareResult = serde_json::from_value(payload_val)?;
-                    parsed.validate()?;
-                }
-                "update.schema.json#/$defs/updateDrainParams" => {
-                    let parsed: UpdateDrainParams = serde_json::from_value(payload_val)?;
-                    parsed.validate()?;
-                }
-                "update.schema.json#/$defs/updateDrainResult" => {
-                    let parsed: UpdateDrainResult = serde_json::from_value(payload_val)?;
-                    parsed.validate()?;
-                }
-                "update.schema.json#/$defs/updateApplyParams" => {
-                    let parsed: UpdateApplyParams = serde_json::from_value(payload_val)?;
-                    parsed.validate()?;
-                }
-                "update.schema.json#/$defs/updateApplyResult" => {
-                    let parsed: UpdateApplyResult = serde_json::from_value(payload_val)?;
-                    parsed.validate()?;
-                }
                 "update.schema.json#/$defs/hubDrainingParams" => {
                     let parsed: HubDrainingParams = serde_json::from_value(payload_val)?;
                     parsed.validate()?;
@@ -343,70 +285,34 @@ fn golden_valid_frames_roundtrip_and_typed_models() -> TestResult {
                     let parsed: ConfigSetResult = serde_json::from_value(payload_val)?;
                     parsed.validate()?;
                 }
-                "theme-config.schema.json#/$defs/configValidateParams" => {
-                    let parsed: ConfigValidateParams = serde_json::from_value(payload_val)?;
-                    parsed.validate()?;
-                }
-                "job.schema.json#/$defs/jobStatusParams" => {
-                    let parsed: JobStatusParams = serde_json::from_value(payload_val)?;
-                    parsed.validate()?;
-                }
-                "job.schema.json#/$defs/jobProgressParams" => {
-                    let parsed: JobProgressParams = serde_json::from_value(payload_val)?;
-                    parsed.validate()?;
-                }
-                "job.schema.json#/$defs/jobCancelParams" => {
-                    let parsed: JobCancelParams = serde_json::from_value(payload_val)?;
-                    parsed.validate()?;
-                }
-                "ui.schema.json#/$defs/uiOpenParams" => {
-                    let parsed: UiOpenParams = serde_json::from_value(payload_val)?;
-                    parsed.validate()?;
-                }
-                "ui.schema.json#/$defs/uiCloseParams" => {
-                    let parsed: UiCloseParams = serde_json::from_value(payload_val)?;
-                    parsed.validate()?;
-                }
-                "ui.schema.json#/$defs/uiCloseResult" => {
-                    let parsed: UiCloseResult = serde_json::from_value(payload_val)?;
-                    parsed.validate()?;
-                }
-                "ui.schema.json#/$defs/uiActiveSurfaceResult" => {
-                    let parsed: UiActiveSurfaceResult = serde_json::from_value(payload_val)?;
-                    parsed.validate()?;
-                }
-                "lifecycle.schema.json#/$defs/lifecycleCloseWindowsParams" => {
-                    let parsed: LifecycleCloseWindowsParams = serde_json::from_value(payload_val)?;
-                    parsed.validate()?;
-                }
-                "lifecycle.schema.json#/$defs/lifecycleCloseWindowsResult" => {
-                    let parsed: LifecycleCloseWindowsResult = serde_json::from_value(payload_val)?;
-                    parsed.validate()?;
-                }
-                "lifecycle.schema.json#/$defs/lifecycleQuitParams" => {
-                    let parsed: LifecycleQuitParams = serde_json::from_value(payload_val)?;
-                    parsed.validate()?;
-                }
-                "lifecycle.schema.json#/$defs/lifecycleQuitResult" => {
-                    let parsed: LifecycleQuitResult = serde_json::from_value(payload_val)?;
-                    parsed.validate()?;
-                }
-                "component.schema.json#/$defs/componentActionParams" => {
-                    let parsed: ComponentActionParams = serde_json::from_value(payload_val)?;
-                    parsed.validate()?;
-                }
-                "approval.schema.json#/$defs/approvalStatusParams" => {
-                    let parsed: ApprovalStatusParams = serde_json::from_value(payload_val)?;
-                    parsed.validate()?;
-                }
-                "approval.schema.json#/$defs/approvalStatusResult" => {
-                    let parsed: ApprovalStatusResult = serde_json::from_value(payload_val)?;
-                    parsed.validate()?;
-                }
-                "approval.schema.json#/$defs/approvalCancelParams" => {
-                    let parsed: ApprovalCancelParams = serde_json::from_value(payload_val)?;
-                    parsed.validate()?;
-                }
+                // Retired pre-microkernel schemas: envelope wire framing was already verified above.
+                "command.schema.json#/$defs/commandInvokeParams"
+                | "command.schema.json#/$defs/commandInvokeResult"
+                | "theme-config.schema.json#/$defs/themeSetParams"
+                | "theme-config.schema.json#/$defs/configValidateParams"
+                | "update.schema.json#/$defs/updateCheckParams"
+                | "update.schema.json#/$defs/updateCheckResult"
+                | "update.schema.json#/$defs/updatePrepareParams"
+                | "update.schema.json#/$defs/updatePrepareResult"
+                | "update.schema.json#/$defs/updateDrainParams"
+                | "update.schema.json#/$defs/updateDrainResult"
+                | "update.schema.json#/$defs/updateApplyParams"
+                | "update.schema.json#/$defs/updateApplyResult"
+                | "job.schema.json#/$defs/jobStatusParams"
+                | "job.schema.json#/$defs/jobProgressParams"
+                | "job.schema.json#/$defs/jobCancelParams"
+                | "ui.schema.json#/$defs/uiOpenParams"
+                | "ui.schema.json#/$defs/uiCloseParams"
+                | "ui.schema.json#/$defs/uiCloseResult"
+                | "ui.schema.json#/$defs/uiActiveSurfaceResult"
+                | "lifecycle.schema.json#/$defs/lifecycleCloseWindowsParams"
+                | "lifecycle.schema.json#/$defs/lifecycleCloseWindowsResult"
+                | "lifecycle.schema.json#/$defs/lifecycleQuitParams"
+                | "lifecycle.schema.json#/$defs/lifecycleQuitResult"
+                | "component.schema.json#/$defs/componentActionParams"
+                | "approval.schema.json#/$defs/approvalStatusParams"
+                | "approval.schema.json#/$defs/approvalStatusResult"
+                | "approval.schema.json#/$defs/approvalCancelParams" => {}
                 other => return Err(format!("unhandled payload_schema '{other}'").into()),
             }
         }
@@ -514,18 +420,8 @@ fn golden_invalid_frames_all_rejected() -> TestResult {
                                 .map_err(|e| CtlError::InvalidParams(e.to_string()))
                                 .and_then(|p| p.validate())
                         }
-                        "command.schema.json#/$defs/commandInvokeParams" => {
-                            serde_json::from_value::<CommandInvokeParams>(payload_val)
-                                .map_err(|e| CtlError::InvalidParams(e.to_string()))
-                                .and_then(|p| p.validate())
-                        }
                         "health.schema.json#/$defs/healthGetParams" => {
                             serde_json::from_value::<HealthGetParams>(payload_val)
-                                .map_err(|e| CtlError::InvalidParams(e.to_string()))
-                                .and_then(|p| p.validate())
-                        }
-                        "theme-config.schema.json#/$defs/themeSetParams" => {
-                            serde_json::from_value::<ThemeSetParams>(payload_val)
                                 .map_err(|e| CtlError::InvalidParams(e.to_string()))
                                 .and_then(|p| p.validate())
                         }
@@ -554,26 +450,6 @@ fn golden_invalid_frames_all_rejected() -> TestResult {
                                 .map_err(|e| CtlError::InvalidParams(e.to_string()))
                                 .and_then(|p| p.validate())
                         }
-                        "update.schema.json#/$defs/updateCheckParams" => {
-                            serde_json::from_value::<UpdateCheckParams>(payload_val)
-                                .map_err(|e| CtlError::InvalidParams(e.to_string()))
-                                .and_then(|p| p.validate())
-                        }
-                        "update.schema.json#/$defs/updateCheckResult" => {
-                            serde_json::from_value::<UpdateCheckResult>(payload_val)
-                                .map_err(|e| CtlError::InvalidParams(e.to_string()))
-                                .and_then(|p| p.validate())
-                        }
-                        "update.schema.json#/$defs/updateDrainParams" => {
-                            serde_json::from_value::<UpdateDrainParams>(payload_val)
-                                .map_err(|e| CtlError::InvalidParams(e.to_string()))
-                                .and_then(|p| p.validate())
-                        }
-                        "update.schema.json#/$defs/updateApplyParams" => {
-                            serde_json::from_value::<UpdateApplyParams>(payload_val)
-                                .map_err(|e| CtlError::InvalidParams(e.to_string()))
-                                .and_then(|p| p.validate())
-                        }
                         "update.schema.json#/$defs/hubDrainingParams" => {
                             serde_json::from_value::<HubDrainingParams>(payload_val)
                                 .map_err(|e| CtlError::InvalidParams(e.to_string()))
@@ -584,36 +460,19 @@ fn golden_invalid_frames_all_rejected() -> TestResult {
                                 .map_err(|e| CtlError::InvalidParams(e.to_string()))
                                 .and_then(|p| p.validate())
                         }
-                        "job.schema.json#/$defs/jobProgressParams" => {
-                            serde_json::from_value::<JobProgressParams>(payload_val)
-                                .map_err(|e| CtlError::InvalidParams(e.to_string()))
-                                .and_then(|p| p.validate())
-                        }
-                        "approval.schema.json#/$defs/approvalStatusParams" => {
-                            serde_json::from_value::<ApprovalStatusParams>(payload_val)
-                                .map_err(|e| CtlError::InvalidParams(e.to_string()))
-                                .and_then(|p| p.validate())
-                        }
-                        "ui.schema.json#/$defs/uiCloseParams" => {
-                            serde_json::from_value::<UiCloseParams>(payload_val)
-                                .map_err(|e| CtlError::InvalidParams(e.to_string()))
-                                .and_then(|p| p.validate())
-                        }
-                        "lifecycle.schema.json#/$defs/lifecycleCloseWindowsParams" => {
-                            serde_json::from_value::<LifecycleCloseWindowsParams>(payload_val)
-                                .map_err(|e| CtlError::InvalidParams(e.to_string()))
-                                .and_then(|p| p.validate())
-                        }
-                        "lifecycle.schema.json#/$defs/lifecycleQuitParams" => {
-                            serde_json::from_value::<LifecycleQuitParams>(payload_val)
-                                .map_err(|e| CtlError::InvalidParams(e.to_string()))
-                                .and_then(|p| p.validate())
-                        }
-                        "lifecycle.schema.json#/$defs/lifecycleQuitResult" => {
-                            serde_json::from_value::<LifecycleQuitResult>(payload_val)
-                                .map_err(|e| CtlError::InvalidParams(e.to_string()))
-                                .and_then(|p| p.validate())
-                        }
+                        // Retired pre-microkernel payload schemas.
+                        "command.schema.json#/$defs/commandInvokeParams"
+                        | "theme-config.schema.json#/$defs/themeSetParams"
+                        | "update.schema.json#/$defs/updateCheckParams"
+                        | "update.schema.json#/$defs/updateCheckResult"
+                        | "update.schema.json#/$defs/updateDrainParams"
+                        | "update.schema.json#/$defs/updateApplyParams"
+                        | "job.schema.json#/$defs/jobProgressParams"
+                        | "approval.schema.json#/$defs/approvalStatusParams"
+                        | "ui.schema.json#/$defs/uiCloseParams"
+                        | "lifecycle.schema.json#/$defs/lifecycleCloseWindowsParams"
+                        | "lifecycle.schema.json#/$defs/lifecycleQuitParams"
+                        | "lifecycle.schema.json#/$defs/lifecycleQuitResult" => continue,
                         other => return Err(format!("unhandled schema '{other}'").into()),
                     };
 
@@ -930,97 +789,7 @@ fn uds_hardened_listener_handshake_and_bidirectional_flow() -> TestResult {
 }
 
 #[test]
-fn centralized_update_models_enforce_validation_boundaries() -> TestResult {
-    // UpdateCheckResult validates nested sha256 and service_id.
-    let valid_diff = UpdateServiceDiff {
-        service_id: "speak".into(),
-        current_version: "0.3.1".into(),
-        target_version: "0.4.0".into(),
-        channel: UpdateChannel::Release,
-        sha256: "a".repeat(64),
-        requires_restart: true,
-        blocked_reason: None,
-    };
-    valid_diff.validate()?;
-    let bad_diff = UpdateServiceDiff {
-        sha256: "A".repeat(64),
-        ..valid_diff.clone()
-    };
-    if bad_diff.validate().is_ok() {
-        return Err("uppercase sha256 must be rejected".into());
-    }
-    let check_res = UpdateCheckResult {
-        mode: UpdateCheckMode::ExplicitUser,
-        checked_at_unix_ms: 1_765_225_220_000,
-        updates_available: 1,
-        channel: Some(UpdateChannel::Dev),
-        components: Vec::new(),
-        diffs: vec![valid_diff],
-    };
-    check_res.validate()?;
-
-    // UpdatePrepareResult enforces retry_after_ms bounds.
-    let busy_prepare = UpdatePrepareResult {
-        ready: false,
-        busy_reason: Some("active_dictation".into()),
-        retry_after_ms: Some(100),
-    };
-    busy_prepare.validate()?;
-    let too_fast_retry = UpdatePrepareResult {
-        ready: false,
-        busy_reason: Some("active_dictation".into()),
-        retry_after_ms: Some(99),
-    };
-    if too_fast_retry.validate().is_ok() {
-        return Err("retry_after_ms < 100 must be rejected".into());
-    }
-
-    // UpdateDrainParams enforces exactly one of deadline_ms or timeout_ms in 500..=60000.
-    let drain_deadline = UpdateDrainParams {
-        target_version: "0.4.0".into(),
-        deadline_ms: Some(500),
-        timeout_ms: None,
-        force: Some(false),
-    };
-    drain_deadline.validate()?;
-    if drain_deadline.effective_deadline_ms() != Some(500) {
-        return Err("effective_deadline_ms mismatch".into());
-    }
-    let drain_both = UpdateDrainParams {
-        target_version: "0.4.0".into(),
-        deadline_ms: Some(5000),
-        timeout_ms: Some(5000),
-        force: None,
-    };
-    if drain_both.validate().is_ok() {
-        return Err("update.drain with both deadline_ms and timeout_ms must be rejected".into());
-    }
-    let drain_neither = UpdateDrainParams {
-        target_version: "0.4.0".into(),
-        deadline_ms: None,
-        timeout_ms: None,
-        force: None,
-    };
-    if drain_neither.validate().is_ok() {
-        return Err("update.drain with neither deadline_ms nor timeout_ms must be rejected".into());
-    }
-
-    // UpdateApplyParams enforces unique valid components and approval_token format.
-    let dup_apply = UpdateApplyParams {
-        components: Some(vec!["speak".into(), "speak".into()]),
-        ..UpdateApplyParams::default()
-    };
-    if dup_apply.validate().is_ok() {
-        return Err("duplicate components in update.apply must be rejected".into());
-    }
-    let bad_token_apply = UpdateApplyParams {
-        approval_token: Some("apr_short".into()),
-        ..UpdateApplyParams::default()
-    };
-    if bad_token_apply.validate().is_ok() {
-        return Err("short approval_token in update.apply must be rejected".into());
-    }
-
+fn hub_draining_params_enforce_validation_boundaries() -> TestResult {
     // HubDrainingParams enforces deadline_ms (500..=30000) and reconnect_after_ms (50..=10000).
     let hub_drain = HubDrainingParams {
         target_version: "0.2.0".into(),
@@ -1123,30 +892,6 @@ fn one_cli_abilities_and_command_invoke_validation_boundaries() -> TestResult {
         return Err("ProductAbilitiesRecord pid == 0 must be rejected".into());
     }
 
-    let valid_res = CommandInvokeResult {
-        command: "print.slice_model".into(),
-        service_id: "print".into(),
-        duration_ms: Some(420),
-        output: Map::new(),
-    };
-    valid_res.validate()?;
-
-    let bad_res_cmd = CommandInvokeResult {
-        command: "slice_model".into(),
-        ..valid_res.clone()
-    };
-    if bad_res_cmd.validate().is_ok() {
-        return Err("CommandInvokeResult with un-namespaced command must be rejected".into());
-    }
-
-    let bad_res_svc = CommandInvokeResult {
-        service_id: "../etc".into(),
-        ..valid_res
-    };
-    if bad_res_svc.validate().is_ok() {
-        return Err("CommandInvokeResult with invalid service_id must be rejected".into());
-    }
-
     Ok(())
 }
 
@@ -1195,9 +940,10 @@ fn reconnect_backoff_determinism_bounds_and_dir_watcher() -> TestResult {
 
 #[cfg(feature = "sim")]
 #[test]
-fn sim_traits_and_handshake_error_paths() -> TestResult {
-    use owo_ctl::sim::{Clock, CtlListener, InMemoryListener, PeerAuth, SimClock, SimPeerAuth};
-    use owo_ctl::{CallerOrigin, negotiate_hello};
+fn sim_clock_and_handshake_error_paths() -> TestResult {
+    use owo_ctl::sim::{Clock, SimClock};
+    use owo_ctl::{CallerOrigin, VerifiedPeer, negotiate_hello};
+    use std::os::unix::net::UnixStream;
 
     let clock = SimClock::new(1_000);
     clock.sleep(Duration::from_millis(250));
@@ -1205,23 +951,20 @@ fn sim_traits_and_handshake_error_paths() -> TestResult {
         return Err("SimClock did not advance deterministically".into());
     }
 
-    let peer = SimPeerAuth::synthetic_peer(501, 1000, CallerOrigin::LocalCli);
-    let allow = SimPeerAuth::allow(peer.clone());
-    if allow.verify(1)? != peer {
-        return Err("SimPeerAuth::allow mismatch".into());
-    }
-    let deny = SimPeerAuth::deny("blocked");
-    if deny.verify(1).is_ok() {
-        return Err("SimPeerAuth::deny must fail closed".into());
-    }
+    let peer = VerifiedPeer {
+        euid: 501,
+        egid: 501,
+        pid: 1000,
+        pidversion: 1,
+        audit_token: [501, 501, 501, 501, 501, 1000, 0, 1],
+        code_signing: None,
+        origin: CallerOrigin::LocalCli,
+    };
 
-    // Test HANDSHAKE_REQUIRED when client sends non-hello frame #1 over InMemoryListener.
-    let mut listener = InMemoryListener::new();
-    let client_end = listener.connect(peer.clone());
-    let (server_end, accepted_peer) = listener.accept()?;
-
-    let mut client = CtlClient::from_stream(client_end, peer);
-    let mut server = CtlServerSession::new(server_end, accepted_peer);
+    // Test HANDSHAKE_REQUIRED when client sends non-hello frame #1 over a UnixStream pair.
+    let (client_end, server_end) = UnixStream::pair()?;
+    let mut client = CtlClient::from_stream(client_end, peer.clone());
+    let mut server = CtlServerSession::new(server_end, peer);
 
     let req_id = client.send_request("health.get", Map::new())?;
     if req_id != 1 {
@@ -1704,7 +1447,7 @@ fn evolving_payloads_tolerate_unknown_fields_while_security_frames_reject_them()
     let parsed_prod: ProductAbilitiesRecord = serde_json::from_value(prod_ab_val)?;
     parsed_prod.validate()?;
 
-    // 2. Security-critical outer Envelope and CommandInvokeParams MUST reject unknown fields,
+    // 2. Security-critical outer Envelope MUST reject unknown fields,
     //    while v2 ErrorObject preserves unknown fields via #[serde(flatten)] extra.
     if serde_json::from_value::<Envelope>(serde_json::json!({
         "type": "ping",
@@ -1723,15 +1466,6 @@ fn evolving_payloads_tolerate_unknown_fields_while_security_frames_reject_them()
     ext_err.validate()?;
     if ext_err.extra.get("future_error_hint") != Some(&Value::Bool(true)) {
         return Err("ErrorObject must preserve unknown fields in extra".into());
-    }
-    if serde_json::from_value::<CommandInvokeParams>(serde_json::json!({
-        "command": "print.slice_model",
-        "arguments": {},
-        "bypass_approval": true
-    }))
-    .is_ok()
-    {
-        return Err("CommandInvokeParams must reject unknown fields".into());
     }
 
     Ok(())
@@ -2272,7 +2006,7 @@ fn default_open_policy_peer_auth_and_advisory_requires_approval() -> TestResult 
     assert!(!default_policy.reject_pty_descendants);
 
     // CommandSpec.requires_approval is advisory UI metadata only: an AbilityManifest containing
-    // requires_approval=true validates cleanly and CommandInvokeParams requires no approval_token.
+    // requires_approval=true validates cleanly without gating execution.
     let spec = CommandSpec {
         name: "print.start_print".into(),
         description: "Start a 3D print job".into(),
@@ -2288,18 +2022,10 @@ fn default_open_policy_peer_auth_and_advisory_requires_approval() -> TestResult 
         extra: Map::new(),
     };
     let manifest = AbilityManifest {
-        commands: vec![spec.clone()],
+        commands: vec![spec],
         ..AbilityManifest::default()
     };
     manifest.validate()?;
-
-    let invoke = CommandInvokeParams {
-        command: spec.name,
-        arguments: Map::new(),
-        timeout_ms: Some(2500),
-        approval_token: None,
-    };
-    invoke.validate()?;
 
     // Verify PTY descendant connections succeed (tagged CallerOrigin::PtyDescendant) under default
     // PeerAuthPolicy and fail closed with PtyAncestryDenied only when reject_pty_descendants=true.
@@ -2361,972 +2087,6 @@ fn default_open_policy_peer_auth_and_advisory_requires_approval() -> TestResult 
     Ok(())
 }
 
-
-#[test]
-fn v2_parity_models_unit_roundtrip_and_validation() -> TestResult {
-    use std::collections::BTreeMap;
-
-    // ServerConfig::default().capabilities advertises the complete v2.0.0 capability set.
-    let server_cfg = ServerConfig::default();
-    for cap in [
-        "registry",
-        "state",
-        "config.get",
-        "config.set",
-        "config.fanout",
-        "theme.fanout",
-        "updates",
-        "events",
-        "jobs",
-        "ui",
-        "components",
-        "approvals",
-    ] {
-        if !server_cfg.capabilities.iter().any(|c| c == cap) {
-            return Err(format!("ServerConfig::default().capabilities missing '{cap}'").into());
-        }
-    }
-
-    // G1: config.set & config.validate round-trip
-    let mut patch = Map::new();
-    patch.insert("theme".into(), Value::String("nord".into()));
-    let cfg_set = ConfigSetParams {
-        file: Some("pixel.toml".into()),
-        patch: Some(patch),
-        config: None,
-        dry_run: true,
-        approval_token: Some("apr_0123456789abcdef".into()),
-        ..ConfigSetParams::default()
-    };
-    cfg_set.validate()?;
-    let cfg_set_rt: ConfigSetParams = serde_json::from_str(&serde_json::to_string(&cfg_set)?)?;
-    assert_eq!(cfg_set, cfg_set_rt);
-
-    let cfg_set_res = ConfigSetResult {
-        file: "pixel.toml".into(),
-        generation: 3,
-        blake3: "a".repeat(64),
-        changed_keys: vec!["theme".into()],
-        dry_run: true,
-        notified_services: vec!["pixel".into()],
-        config_rev: None,
-        batch_id: None,
-        origin_client_id: None,
-        extra: Map::new(),
-    };
-    cfg_set_res.validate()?;
-    let cfg_set_res_rt: ConfigSetResult =
-        serde_json::from_str(&serde_json::to_string(&cfg_set_res)?)?;
-    assert_eq!(cfg_set_res, cfg_set_res_rt);
-
-    let cfg_val = ConfigValidateParams {
-        file: "engine.toml".into(),
-        config: Map::new(),
-    };
-    cfg_val.validate()?;
-    let cfg_val_res = ConfigValidateResult {
-        file: "engine.toml".into(),
-        valid: false,
-        errors: vec![ConfigValidationIssue {
-            path: "$.viewport.fps_cap".into(),
-            code: "OUT_OF_RANGE".into(),
-            message: "fps_cap must be >= 1".into(),
-        }],
-    };
-    cfg_val_res.validate()?;
-
-    // G2: CommandSpec optional fields + job.*
-    let async_cmd = CommandSpec {
-        name: "print.slice_model".into(),
-        description: "Slice 3D model asynchronously".into(),
-        input_schema: Map::new(),
-        output_schema: Map::new(),
-        risk_tier: RiskTier::Write,
-        requires_approval: false,
-        async_job: true,
-        idempotent: false,
-        deprecated: false,
-        since_version: Some("2.0.0".into()),
-        reversibility: None,
-        extra: Map::new(),
-    };
-    let manifest = AbilityManifest {
-        commands: vec![async_cmd],
-        events: Vec::new(),
-        surfaces: vec![SurfaceSpec {
-            surface: "pixel".into(),
-            path: Some("sprites/hero".into()),
-            title: "Pixel Editor".into(),
-            description: "Retro sprite canvas".into(),
-            route_params: vec!["layer".into(), "zoom".into()],
-            supports_capture: false,
-            supports_inject: false,
-            extra: Map::new(),
-        }],
-        macro_layers: Vec::new(),
-        extra: Map::new(),
-    };
-    manifest.validate()?;
-    assert!(is_valid_job_progress_topic("print.job.progress"));
-    assert!(is_valid_job_progress_topic("owo-print.job.progress"));
-    assert!(!is_valid_job_progress_topic("print.other.progress"));
-    assert!(!is_valid_job_progress_topic("bad_svc.job.progress"));
-    assert!(!is_valid_job_progress_topic("0svc.job.progress"));
-
-    // G5: ArtifactRef + ErrorCode::LockedByHuman
-    let artifact = ArtifactRef {
-        artifact_id: "art_0123456789abcdef".into(),
-        path: "/var/owo/caches/print/plate_01.gcode.3mf".into(),
-        mime_type: "application/octet-stream".into(),
-        byte_len: 4096,
-        sha256: "b".repeat(64),
-        expires_at_unix_ms: Some(1_765_400_000_000),
-        host_id: None,
-        kind: None,
-        extra: Map::new(),
-    };
-    artifact.validate()?;
-    let artifact_rt: ArtifactRef = serde_json::from_str(&serde_json::to_string(&artifact)?)?;
-    assert_eq!(artifact, artifact_rt);
-
-    assert_eq!(ErrorCode::LockedByHuman.as_str(), "LOCKED_BY_HUMAN");
-    let lock_err = ErrorObject::new(
-        ErrorCode::LockedByHuman,
-        "Canvas locked by human pointer input",
-    )
-    .with_retryable(true);
-    lock_err.validate()?;
-    let lock_err_rt: ErrorObject = serde_json::from_str(&serde_json::to_string(&lock_err)?)?;
-    assert_eq!(lock_err, lock_err_rt);
-
-    let job_progress = JobProgressParams {
-        job_id: "job_0123456789abcdef".into(),
-        state: JobState::Succeeded,
-        progress_pct: Some(100),
-        detail: Some("Completed".into()),
-        result_ref: Some(artifact),
-        error: None,
-    };
-    job_progress.validate()?;
-    let job_status_req = JobStatusParams {
-        service_id: "print".into(),
-        job_id: "job_0123456789abcdef".into(),
-    };
-    job_status_req.validate()?;
-    let job_cancel_req = JobCancelParams {
-        service_id: "print".into(),
-        job_id: "job_0123456789abcdef".into(),
-    };
-    job_cancel_req.validate()?;
-
-    // G3: ui.open & ui.active_surface
-    let mut query = BTreeMap::new();
-    query.insert("layer".into(), "0".into());
-    let ui_open = UiOpenParams {
-        surface: "pixel".into(),
-        path: Some("sprites/hero".into()),
-        query: Some(query.clone()),
-    };
-    ui_open.validate()?;
-    let ui_open_res = UiOpenResult {
-        opened: true,
-        surface: "pixel".into(),
-        path: Some("sprites/hero".into()),
-        query: Some(query),
-        mode: UiMode::MuxWebview,
-        url: None,
-    };
-    ui_open_res.validate()?;
-    let ui_active = UiActiveSurfaceResult {
-        active: true,
-        surface: Some("pixel".into()),
-        path: None,
-        query: None,
-        mode: Some(UiMode::LoopbackBrowser),
-    };
-    ui_active.validate()?;
-
-    // G4: component.*
-    let comp_list = ComponentListResult {
-        components: vec![ComponentInfo {
-            service_id: "pixel".into(),
-            display_name: "OwO Pixel".into(),
-            state: ComponentState::Stopped,
-            version: Some("0.1.0".into()),
-            pid: None,
-            cold_start_supported: true,
-            manifest_path: Some("/prefix/share/owo/components/pixel.json".into()),
-        }],
-    };
-    comp_list.validate()?;
-    let comp_act = ComponentActionParams {
-        service_id: "pixel".into(),
-        timeout_ms: Some(5000),
-        force: false,
-        approval_token: None,
-    };
-    comp_act.validate()?;
-    let comp_act_res = ComponentActionResult {
-        service_id: "pixel".into(),
-        state: ComponentState::Running,
-        pid: Some(4242),
-        previous_state: Some(ComponentState::Stopped),
-    };
-    comp_act_res.validate()?;
-
-    // G6: approval.status & approval.cancel + peer scope
-    let apr_status = ApprovalStatusParams {
-        approval_id: "apr_0123456789abcdef".into(),
-    };
-    apr_status.validate()?;
-    let apr_res = ApprovalStatusResult {
-        approval_id: "apr_0123456789abcdef".into(),
-        state: ApprovalState::Approved,
-        command: Some("print.start_print".into()),
-        expires_at_unix_ms: Some(1_765_400_600_000),
-        approval_token: Some("apr_fedcba9876543210".into()),
-    };
-    apr_res.validate()?;
-    let apr_cancel = ApprovalCancelParams {
-        approval_id: "apr_0123456789abcdef".into(),
-    };
-    apr_cancel.validate()?;
-    let peer_hash = "c".repeat(64);
-    verify_approval_peer_scope(&peer_hash, &peer_hash)?;
-
-    Ok(())
-}
-
-#[test]
-fn v2_parity_end_to_end_af_unix_rpcs() -> TestResult {
-    let tmp = TempTestDir::create("ctl-v2-e2e")?;
-    let sock_path = tmp.path().join("owod.sock");
-    let listener = CtlUnixListener::bind(&sock_path)?;
-
-    let server_handle = thread::spawn(move || -> Result<(), String> {
-        let (stream, peer) = listener.accept_verified().map_err(|e| e.to_string())?;
-        let mut sess = CtlServerSession::new(stream, peer);
-        let snap = HelloSnapshot {
-            theme_preset: Some(ThemePreset::OwoBrass),
-            config_rev: 1,
-        };
-        sess.accept_hello(&ServerConfig::default(), "ses_1234567890abcdef".into(), snap)
-            .map_err(|e| e.to_string())?;
-
-        // Handle 8 RPC requests + push 1 job.progress notification
-        for _ in 0..8 {
-            let env = sess.recv_envelope().map_err(|e| e.to_string())?;
-            let Envelope::Req { id, method, params } = env else {
-                return Err(format!("expected Req, got {env:?}"));
-            };
-            match method.as_str() {
-                "config.set" => {
-                    let req: ConfigSetParams =
-                        serde_json::from_value(Value::Object(params)).map_err(|e| e.to_string())?;
-                    req.validate().map_err(|e| e.to_string())?;
-                    let res = ConfigSetResult {
-                        file: req.file.unwrap_or_else(|| "owo.toml".into()),
-                        generation: 2,
-                        blake3: "d".repeat(64),
-                        changed_keys: vec!["canvas.grid".into()],
-                        dry_run: req.dry_run,
-                        notified_services: vec!["pixel".into()],
-                        config_rev: None,
-                        batch_id: None,
-                        origin_client_id: None,
-                        extra: Map::new(),
-                    };
-                    let map = serde_json::to_value(&res)
-                        .map_err(|e| e.to_string())?
-                        .as_object()
-                        .cloned()
-                        .ok_or("object expected")?;
-                    sess.send_response_ok(id, map)
-                        .map_err(|e| e.to_string())?;
-                }
-                "config.validate" => {
-                    let req: ConfigValidateParams =
-                        serde_json::from_value(Value::Object(params)).map_err(|e| e.to_string())?;
-                    req.validate().map_err(|e| e.to_string())?;
-                    let res = ConfigValidateResult {
-                        file: req.file,
-                        valid: true,
-                        errors: Vec::new(),
-                    };
-                    let map = serde_json::to_value(&res)
-                        .map_err(|e| e.to_string())?
-                        .as_object()
-                        .cloned()
-                        .ok_or("object expected")?;
-                    sess.send_response_ok(id, map)
-                        .map_err(|e| e.to_string())?;
-                }
-                "job.status" => {
-                    let req: JobStatusParams =
-                        serde_json::from_value(Value::Object(params)).map_err(|e| e.to_string())?;
-                    req.validate().map_err(|e| e.to_string())?;
-                    let res = JobStatusResult {
-                        service_id: req.service_id.clone(),
-                        job_id: req.job_id.clone(),
-                        state: JobState::Running,
-                        progress_pct: Some(50),
-                        detail: Some("Slicing layer 100/200".into()),
-                        result_ref: None,
-                        error: None,
-                        updated_at_unix_ms: Some(1_765_400_000_000),
-                    };
-                    let map = serde_json::to_value(&res)
-                        .map_err(|e| e.to_string())?
-                        .as_object()
-                        .cloned()
-                        .ok_or("object expected")?;
-                    sess.send_response_ok(id, map)
-                        .map_err(|e| e.to_string())?;
-
-                    // Push a <service_id>.job.progress notification right after the reply
-                    let progress = JobProgressParams {
-                        job_id: req.job_id,
-                        state: JobState::Running,
-                        progress_pct: Some(50),
-                        detail: Some("Slicing layer 100/200".into()),
-                        result_ref: None,
-                        error: None,
-                    };
-                    let pmap = serde_json::to_value(&progress)
-                        .map_err(|e| e.to_string())?
-                        .as_object()
-                        .cloned()
-                        .ok_or("object expected")?;
-                    sess.send_notify(
-                        &format!("{}.job.progress", req.service_id),
-                        Some(1),
-                        Some(1_765_400_000_000),
-                        pmap,
-                    )
-                    .map_err(|e| e.to_string())?;
-                }
-                "ui.open" => {
-                    let req: UiOpenParams =
-                        serde_json::from_value(Value::Object(params)).map_err(|e| e.to_string())?;
-                    req.validate().map_err(|e| e.to_string())?;
-                    let res = UiOpenResult {
-                        opened: true,
-                        surface: req.surface,
-                        path: req.path,
-                        query: req.query,
-                        mode: UiMode::MuxWebview,
-                        url: None,
-                    };
-                    let map = serde_json::to_value(&res)
-                        .map_err(|e| e.to_string())?
-                        .as_object()
-                        .cloned()
-                        .ok_or("object expected")?;
-                    sess.send_response_ok(id, map)
-                        .map_err(|e| e.to_string())?;
-                }
-                "ui.active_surface" => {
-                    let _req: UiActiveSurfaceParams =
-                        serde_json::from_value(Value::Object(params)).map_err(|e| e.to_string())?;
-                    let res = UiActiveSurfaceResult {
-                        active: true,
-                        surface: Some("pixel".into()),
-                        path: Some("sprites/hero".into()),
-                        query: None,
-                        mode: Some(UiMode::MuxWebview),
-                    };
-                    let map = serde_json::to_value(&res)
-                        .map_err(|e| e.to_string())?
-                        .as_object()
-                        .cloned()
-                        .ok_or("object expected")?;
-                    sess.send_response_ok(id, map)
-                        .map_err(|e| e.to_string())?;
-                }
-                "component.start" => {
-                    let req: ComponentActionParams =
-                        serde_json::from_value(Value::Object(params)).map_err(|e| e.to_string())?;
-                    req.validate().map_err(|e| e.to_string())?;
-                    let res = ComponentActionResult {
-                        service_id: req.service_id,
-                        state: ComponentState::Running,
-                        pid: Some(9001),
-                        previous_state: Some(ComponentState::Stopped),
-                    };
-                    let map = serde_json::to_value(&res)
-                        .map_err(|e| e.to_string())?
-                        .as_object()
-                        .cloned()
-                        .ok_or("object expected")?;
-                    sess.send_response_ok(id, map)
-                        .map_err(|e| e.to_string())?;
-                }
-                "command.invoke" => {
-                    // Simulate Instant Human Takeover Lock from OwO Pixel
-                    sess.send_response_err(
-                        id,
-                        ErrorObject::new(
-                            ErrorCode::LockedByHuman,
-                            "Pixel canvas is locked by active human stroke",
-                        )
-                        .with_retryable(true),
-                    )
-                    .map_err(|e| e.to_string())?;
-                }
-                "approval.status" => {
-                    let req: ApprovalStatusParams =
-                        serde_json::from_value(Value::Object(params)).map_err(|e| e.to_string())?;
-                    req.validate().map_err(|e| e.to_string())?;
-                    let res = ApprovalStatusResult {
-                        approval_id: req.approval_id,
-                        state: ApprovalState::Pending,
-                        command: Some("print.start_print".into()),
-                        expires_at_unix_ms: Some(1_765_400_600_000),
-                        approval_token: None,
-                    };
-                    let map = serde_json::to_value(&res)
-                        .map_err(|e| e.to_string())?
-                        .as_object()
-                        .cloned()
-                        .ok_or("object expected")?;
-                    sess.send_response_ok(id, map)
-                        .map_err(|e| e.to_string())?;
-                }
-                other => return Err(format!("unexpected method '{other}'")),
-            }
-        }
-        Ok(())
-    });
-
-    let hello = HelloParams {
-        protocol: PROTOCOL_NAME.into(),
-        protocol_version: PROTOCOL_VERSION,
-        min_protocol_version: MIN_PROTOCOL_VERSION,
-        spec_version: Some("2.0.0".into()),
-        max_frame_bytes: MAX_FRAME_BYTES as u32,
-        role: PeerRole::Client,
-        client: ClientIdentity {
-            service_id: None,
-            version: "2.0.0".into(),
-            pid: std::process::id(),
-            instance_id: "e2e-cli".into(),
-        },
-        capabilities: vec!["jobs".into(), "ui".into(), "components".into(), "approvals".into()],
-        features: Vec::new(),
-        required_features: Vec::new(),
-    };
-    let mut client = CtlClient::connect(&sock_path, Duration::from_secs(2))?;
-    let hello_res = client.handshake(&hello)?;
-    assert!(hello_res.capabilities.iter().any(|c| c == "approvals"));
-
-    // 1. config.set
-    let mut patch = Map::new();
-    patch.insert("canvas".into(), serde_json::json!({ "grid": true }));
-    let res = client.call(
-        "config.set",
-        serde_json::to_value(ConfigSetParams {
-            file: Some("pixel.toml".into()),
-            patch: Some(patch),
-            config: None,
-            dry_run: false,
-            approval_token: None,
-            ..ConfigSetParams::default()
-        })?
-        .as_object()
-        .cloned()
-        .ok_or("object")?,
-    )?;
-    let set_res: ConfigSetResult = serde_json::from_value(Value::Object(res))?;
-    assert_eq!(set_res.generation, 2);
-
-    // 2. config.validate
-    let res = client.call(
-        "config.validate",
-        serde_json::to_value(ConfigValidateParams {
-            file: "pixel.toml".into(),
-            config: Map::new(),
-        })?
-        .as_object()
-        .cloned()
-        .ok_or("object")?,
-    )?;
-    let val_res: ConfigValidateResult = serde_json::from_value(Value::Object(res))?;
-    assert!(val_res.valid);
-
-    // 3. job.status + print.job.progress notify
-    let res = client.call(
-        "job.status",
-        serde_json::to_value(JobStatusParams {
-            service_id: "print".into(),
-            job_id: "job_0123456789abcdef".into(),
-        })?
-        .as_object()
-        .cloned()
-        .ok_or("object")?,
-    )?;
-    let js_res: JobStatusResult = serde_json::from_value(Value::Object(res))?;
-    assert_eq!(js_res.progress_pct, Some(50));
-    match client.recv_envelope()? {
-        Envelope::Notify { method, params, .. } => {
-            assert_eq!(method, "print.job.progress");
-            let prog: JobProgressParams = serde_json::from_value(Value::Object(params))?;
-            prog.validate()?;
-            assert_eq!(prog.progress_pct, Some(50));
-        }
-        other => return Err(format!("expected Notify, got {other:?}").into()),
-    }
-
-    // 4. ui.open & 5. ui.active_surface
-    let res = client.call(
-        "ui.open",
-        serde_json::to_value(UiOpenParams {
-            surface: "pixel".into(),
-            path: Some("sprites/hero".into()),
-            query: None,
-        })?
-        .as_object()
-        .cloned()
-        .ok_or("object")?,
-    )?;
-    let open_res: UiOpenResult = serde_json::from_value(Value::Object(res))?;
-    assert!(open_res.opened);
-
-    let res = client.call("ui.active_surface", Map::new())?;
-    let active_res: UiActiveSurfaceResult = serde_json::from_value(Value::Object(res))?;
-    assert_eq!(active_res.surface.as_deref(), Some("pixel"));
-
-    // 6. component.start
-    let res = client.call(
-        "component.start",
-        serde_json::to_value(ComponentActionParams {
-            service_id: "pixel".into(),
-            timeout_ms: Some(3000),
-            force: false,
-            approval_token: None,
-        })?
-        .as_object()
-        .cloned()
-        .ok_or("object")?,
-    )?;
-    let comp_res: ComponentActionResult = serde_json::from_value(Value::Object(res))?;
-    assert_eq!(comp_res.state, ComponentState::Running);
-
-    // 7. LOCKED_BY_HUMAN propagation
-    let locked = client.call(
-        "command.invoke",
-        serde_json::to_value(CommandInvokeParams {
-            command: "pixel.draw_stroke".into(),
-            arguments: Map::new(),
-            timeout_ms: Some(1000),
-            approval_token: None,
-        })?
-        .as_object()
-        .cloned()
-        .ok_or("object")?,
-    );
-    match locked {
-        Err(CtlError::Remote(obj)) => {
-            assert_eq!(obj.code, ErrorCode::LockedByHuman);
-            assert!(obj.retryable);
-        }
-        other => return Err(format!("expected LockedByHuman, got {other:?}").into()),
-    }
-
-    // 8. approval.status
-    let res = client.call(
-        "approval.status",
-        serde_json::to_value(ApprovalStatusParams {
-            approval_id: "apr_0123456789abcdef".into(),
-        })?
-        .as_object()
-        .cloned()
-        .ok_or("object")?,
-    )?;
-    let apr_res: ApprovalStatusResult = serde_json::from_value(Value::Object(res))?;
-    assert_eq!(apr_res.state, ApprovalState::Pending);
-
-    server_handle
-        .join()
-        .map_err(|_| "server thread panicked")?
-        .map_err(|e| format!("server failed: {e}"))?;
-    Ok(())
-}
-
-#[test]
-fn v2_parity_sim_async_job_and_approval_peer_isolation() -> TestResult {
-    // Tier 3 Sim 1: Async job lifecycle (queued -> running 25% -> running 75% -> succeeded with ArtifactRef)
-    let artifact = ArtifactRef {
-        artifact_id: "art_9988776655443322".into(),
-        path: "/var/owo/caches/maker/chassis.glb".into(),
-        mime_type: "model/gltf-binary".into(),
-        byte_len: 1_048_576,
-        sha256: "e".repeat(64),
-        expires_at_unix_ms: Some(1_765_500_000_000),
-        host_id: None,
-        kind: None,
-        extra: Map::new(),
-    };
-    let transitions = [
-        (JobState::Queued, Some(0), None),
-        (JobState::Running, Some(25), None),
-        (JobState::Running, Some(75), None),
-        (JobState::Succeeded, Some(100), Some(artifact.clone())),
-    ];
-    let mut last_state = JobState::Queued;
-    for (state, pct, result_ref) in transitions {
-        let prog = JobProgressParams {
-            job_id: "job_1122334455667788".into(),
-            state,
-            progress_pct: pct,
-            detail: Some(format!("state={state:?}")),
-            result_ref,
-            error: None,
-        };
-        prog.validate()?;
-        let wire = encode_frame(
-            &Envelope::Notify {
-                method: "maker.job.progress".into(),
-                seq: Some(1),
-                ts_ms: Some(1_765_400_000_000),
-                params: serde_json::to_value(&prog)?
-                    .as_object()
-                    .cloned()
-                    .ok_or("object")?,
-            },
-            MAX_FRAME_BYTES,
-        )?;
-        assert!(wire.len() <= MAX_FRAME_BYTES);
-        last_state = prog.state;
-    }
-    assert_eq!(last_state, JobState::Succeeded);
-
-    // Tier 3 Sim 2: running -> cancelled via job.cancel
-    let cancel_res = JobCancelResult {
-        service_id: "print".into(),
-        job_id: "job_aabbccddeeff0011".into(),
-        cancelled: true,
-        state: JobState::Cancelled,
-    };
-    cancel_res.validate()?;
-    assert_eq!(cancel_res.state, JobState::Cancelled);
-
-    // Tier 3 Sim 3: Cross-peer approval.status / approval.cancel peer-token isolation
-    let owner_hash = "1".repeat(64);
-    let attacker_hash = "2".repeat(64);
-    verify_approval_peer_scope(&owner_hash, &owner_hash)?;
-    match verify_approval_peer_scope(&owner_hash, &attacker_hash) {
-        Err(CtlError::Remote(obj)) => assert_eq!(obj.code, ErrorCode::PolicyDenied),
-        other => return Err(format!("expected PolicyDenied on cross-peer poll, got {other:?}").into()),
-    }
-
-    Ok(())
-}
-
-#[test]
-fn v2_parity_adversarial_fuzz_fail_closed() -> TestResult {
-    // 1. ArtifactRef path traversal (nested & leading /..), bare "/", relative path, NUL byte, invalid sha256
-    let bad_artifacts = [
-        ArtifactRef {
-            artifact_id: "art_0123456789abcdef".into(),
-            path: "/var/owo/caches/../../etc/passwd".into(),
-            mime_type: "image/png".into(),
-            byte_len: 10,
-            sha256: "a".repeat(64),
-            expires_at_unix_ms: None,
-            host_id: None,
-            kind: None,
-            extra: Map::new(),
-        },
-        ArtifactRef {
-            artifact_id: "art_0123456789abcdef".into(),
-            path: "/../etc/passwd".into(),
-            mime_type: "image/png".into(),
-            byte_len: 10,
-            sha256: "a".repeat(64),
-            expires_at_unix_ms: None,
-            host_id: None,
-            kind: None,
-            extra: Map::new(),
-        },
-        ArtifactRef {
-            artifact_id: "art_0123456789abcdef".into(),
-            path: "/".into(),
-            mime_type: "image/png".into(),
-            byte_len: 10,
-            sha256: "a".repeat(64),
-            expires_at_unix_ms: None,
-            host_id: None,
-            kind: None,
-            extra: Map::new(),
-        },
-        ArtifactRef {
-            artifact_id: "art_0123456789abcdef".into(),
-            path: "relative/path/file.png".into(),
-            mime_type: "image/png".into(),
-            byte_len: 10,
-            sha256: "a".repeat(64),
-            expires_at_unix_ms: None,
-            host_id: None,
-            kind: None,
-            extra: Map::new(),
-        },
-        ArtifactRef {
-            artifact_id: "art_0123456789abcdef".into(),
-            path: "/var/owo/file\0evil.png".into(),
-            mime_type: "image/png".into(),
-            byte_len: 10,
-            sha256: "a".repeat(64),
-            expires_at_unix_ms: None,
-            host_id: None,
-            kind: None,
-            extra: Map::new(),
-        },
-        ArtifactRef {
-            artifact_id: "art_0123456789abcdef".into(),
-            path: "/var/owo/file.png".into(),
-            mime_type: "image/png".into(),
-            byte_len: 10,
-            sha256: "ZZZZ_not_hex".into(),
-            expires_at_unix_ms: None,
-            host_id: None,
-            kind: None,
-            extra: Map::new(),
-        },
-    ];
-    for bad in bad_artifacts {
-        if bad.validate().is_ok() {
-            return Err(format!("adversarial ArtifactRef unexpectedly passed: {bad:?}").into());
-        }
-    }
-
-    // 2. config.set with BOTH patch and config, NEITHER, and oversized frame (> 256 KiB)
-    let both = ConfigSetParams {
-        file: Some("pixel.toml".into()),
-        patch: Some(Map::new()),
-        config: Some(Map::new()),
-        dry_run: false,
-        approval_token: None,
-        ..ConfigSetParams::default()
-    };
-    assert!(matches!(both.validate(), Err(CtlError::InvalidParams(_))));
-
-    let neither = ConfigSetParams {
-        file: Some("pixel.toml".into()),
-        patch: None,
-        config: None,
-        dry_run: false,
-        approval_token: None,
-        ..ConfigSetParams::default()
-    };
-    assert!(matches!(neither.validate(), Err(CtlError::InvalidParams(_))));
-
-    let mut huge_cfg = Map::new();
-    huge_cfg.insert("blob".into(), Value::String("x".repeat(MAX_FRAME_BYTES + 64)));
-    let huge_env = Envelope::Req {
-        id: 1,
-        method: "config.set".into(),
-        params: serde_json::to_value(ConfigSetParams {
-            file: Some("pixel.toml".into()),
-            patch: None,
-            config: Some(huge_cfg),
-            dry_run: false,
-            approval_token: None,
-            ..ConfigSetParams::default()
-        })?
-        .as_object()
-        .cloned()
-        .ok_or("object")?,
-    };
-    assert!(matches!(
-        encode_frame(&huge_env, MAX_FRAME_BYTES),
-        Err(CtlError::FrameTooLarge { .. })
-    ));
-
-    // 3. job.progress with progress_pct > 100 and unknown state
-    let bad_pct = JobProgressParams {
-        job_id: "job_0123456789abcdef".into(),
-        state: JobState::Running,
-        progress_pct: Some(101),
-        detail: None,
-        result_ref: None,
-        error: None,
-    };
-    assert!(matches!(bad_pct.validate(), Err(CtlError::InvalidParams(_))));
-
-    let unknown_state: Result<JobProgressParams, _> = serde_json::from_value(serde_json::json!({
-        "job_id": "job_0123456789abcdef",
-        "state": "exploded"
-    }));
-    assert!(unknown_state.is_err());
-
-    // 4. Cross-peer approval spoofing & malformed hashes & non-approved token leak
-    for (owner, caller) in [
-        ("a".repeat(64), "b".repeat(64)),
-        (String::new(), "a".repeat(64)),
-        ("a".repeat(64), "short".into()),
-    ] {
-        assert!(matches!(
-            verify_approval_peer_scope(&owner, &caller),
-            Err(CtlError::Remote(obj)) if obj.code == ErrorCode::PolicyDenied
-        ));
-    }
-
-    let leaked_token = ApprovalStatusResult {
-        approval_id: "apr_0123456789abcdef".into(),
-        state: ApprovalState::Pending,
-        command: None,
-        expires_at_unix_ms: None,
-        approval_token: Some("apr_fedcba9876543210".into()),
-    };
-    assert!(matches!(
-        leaked_token.validate(),
-        Err(CtlError::InvalidParams(_))
-    ));
-
-    Ok(())
-}
-
-#[test]
-fn life_01_ui_close_and_lifecycle_hooks_validation() -> TestResult {
-    assert_eq!(CAPABILITY_LIFECYCLE, "lifecycle");
-
-    // Valid ui.close shapes
-    for ok_params in [
-        UiCloseParams {
-            surface: Some("config".into()),
-            all: None,
-        },
-        UiCloseParams {
-            surface: Some("config".into()),
-            all: Some(false),
-        },
-        UiCloseParams {
-            surface: None,
-            all: Some(true),
-        },
-    ] {
-        ok_params.validate()?;
-    }
-
-    // Invalid ui.close shapes: omitted, all=false only, conflicting surface+all=true, bad surface
-    for bad_params in [
-        UiCloseParams::default(),
-        UiCloseParams {
-            surface: None,
-            all: Some(false),
-        },
-        UiCloseParams {
-            surface: Some("config".into()),
-            all: Some(true),
-        },
-        UiCloseParams {
-            surface: Some("Bad/Surface".into()),
-            all: None,
-        },
-    ] {
-        assert!(
-            matches!(bad_params.validate(), Err(CtlError::InvalidParams(_))),
-            "expected invalid ui.close params to fail: {bad_params:?}"
-        );
-    }
-
-    // Unknown fields rejected on params, tolerated on results (forward-compat minor evolution)
-    assert!(
-        serde_json::from_value::<UiCloseParams>(serde_json::json!({"all": true, "extra": 1}))
-            .is_err()
-    );
-    let close_res: UiCloseResult =
-        serde_json::from_value(serde_json::json!({"closed_count": 3, "future_field": true}))?;
-    assert_eq!(close_res.closed_count, 3);
-    close_res.validate()?;
-
-    // lifecycle.close_windows valid & invalid shapes
-    LifecycleCloseWindowsParams {
-        surface: Some("mux".into()),
-        all: None,
-    }
-    .validate()?;
-    LifecycleCloseWindowsParams {
-        surface: None,
-        all: Some(true),
-    }
-    .validate()?;
-    assert!(LifecycleCloseWindowsParams::default().validate().is_err());
-    assert!(
-        LifecycleCloseWindowsParams {
-            surface: Some("mux".into()),
-            all: Some(true),
-        }
-        .validate()
-        .is_err()
-    );
-    let close_win_res: LifecycleCloseWindowsResult = serde_json::from_value(
-        serde_json::json!({"closed_count": 1, "hidden": true, "future_field": "ok"}),
-    )?;
-    assert_eq!(close_win_res.closed_count, 1);
-    assert_eq!(close_win_res.hidden, Some(true));
-    close_win_res.validate()?;
-
-    // lifecycle.quit params & ACK-before-exit result
-    LifecycleQuitParams::default().validate()?;
-    LifecycleQuitParams {
-        reason: Some("component_stop".into()),
-        deadline_ms: Some(5_000),
-    }
-    .validate()?;
-    for bad_quit in [
-        LifecycleQuitParams {
-            reason: Some(String::new()),
-            deadline_ms: None,
-        },
-        LifecycleQuitParams {
-            reason: Some("r".repeat(129)),
-            deadline_ms: None,
-        },
-        LifecycleQuitParams {
-            reason: None,
-            deadline_ms: Some(499),
-        },
-        LifecycleQuitParams {
-            reason: None,
-            deadline_ms: Some(60_001),
-        },
-    ] {
-        assert!(
-            bad_quit.validate().is_err(),
-            "expected invalid quit params: {bad_quit:?}"
-        );
-    }
-
-    let ack = LifecycleQuitResult::ack();
-    assert!(ack.accepted && ack.exiting);
-    ack.validate()?;
-    let ack_with_future: LifecycleQuitResult = serde_json::from_value(
-        serde_json::json!({"accepted": true, "exiting": true, "future_field": 1}),
-    )?;
-    ack_with_future.validate()?;
-    for bad_ack in [
-        LifecycleQuitResult {
-            accepted: false,
-            exiting: true,
-        },
-        LifecycleQuitResult {
-            accepted: true,
-            exiting: false,
-        },
-        LifecycleQuitResult {
-            accepted: false,
-            exiting: false,
-        },
-    ] {
-        assert!(
-            bad_ack.validate().is_err(),
-            "expected invalid quit ack: {bad_ack:?}"
-        );
-    }
-
-    Ok(())
-}
 
 #[test]
 fn launchd_socket_activation_peer_policy_and_connect_fail_closed() -> TestResult {
@@ -3625,24 +2385,6 @@ fn v2_wire_codec_session_and_red_team_invariants_conformance() -> TestResult {
     ));
     assert!(client.is_self_echo(hello_res.client_id.as_deref()));
     assert!(!client.is_self_echo(Some("cli_other")));
-
-    // #4: Zero-6th-verb AsyncOp non-terminal op.<id> removal => WORKER_CRASHED.
-    let op_removed = StateDeltaParams {
-        service_id: "owo-print".into(),
-        key: "op.slice_01".into(),
-        removed: true,
-        summary_state: None,
-        payload: None,
-        updated_at_unix_ms: 1_765_000_000_000,
-        host_id: None,
-        hub_epoch: Some(11),
-        seq: Some(2),
-        origin_client_id: None,
-        origin_host: None,
-        hop_count: None,
-    };
-    assert!(owo_ctl::is_async_op_worker_crashed(&op_removed, false));
-    assert!(!owo_ctl::is_async_op_worker_crashed(&op_removed, true));
 
     // #5: Forward-tolerant notifications/results vs strict ServiceCallParams.
     let lagged: owo_ctl::EventLaggedParams = serde_json::from_value(serde_json::json!({

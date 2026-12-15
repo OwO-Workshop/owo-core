@@ -1014,10 +1014,10 @@ impl FrameDecoder {
 
 fn read_json_payload<R: Read>(reader: &mut R, max_frame_bytes: usize) -> Result<Vec<u8>, CtlError> {
     let mut header = [0u8; FRAME_HEADER_LEN];
-    read_exact_frame(reader, &mut header, "frame header")?;
+    read_exact_frame(reader, &mut header, "frame header", true)?;
     let len = validate_frame_len(u32::from_be_bytes(header), max_frame_bytes)?;
     let mut payload = vec![0u8; len];
-    read_exact_frame(reader, &mut payload, "frame payload")?;
+    read_exact_frame(reader, &mut payload, "frame payload", false)?;
     Ok(payload)
 }
 
@@ -1032,17 +1032,17 @@ where
     FI: FnOnce(&[u8]) -> Result<T, CtlError>,
 {
     let mut header = [0u8; FRAME_HEADER_LEN];
-    read_exact_frame(reader, &mut header, "wire frame header")?;
+    read_exact_frame(reader, &mut header, "wire frame header", true)?;
     let kind = parse_multiplexed_header(u32::from_be_bytes(header), max_frame_bytes)?;
     match kind {
         FrameHeaderKind::Json { payload_len } => {
             let mut payload = vec![0u8; payload_len];
-            read_exact_frame(reader, &mut payload, "frame payload")?;
+            read_exact_frame(reader, &mut payload, "frame payload", false)?;
             decode_json(&payload)
         }
         FrameHeaderKind::Inband { payload_len } => {
             let mut body = vec![0u8; payload_len];
-            read_exact_frame(reader, &mut body, "inband payload")?;
+            read_exact_frame(reader, &mut body, "inband payload", false)?;
             decode_inband(&body)
         }
     }
@@ -1135,15 +1135,25 @@ fn write_all_and_flush<W: Write>(
     Ok(())
 }
 
-fn read_exact_frame<R: Read>(
+pub(crate) fn read_exact_frame<R: Read>(
     reader: &mut R,
     buf: &mut [u8],
     what: &str,
+    allow_clean_eof: bool,
 ) -> Result<(), CtlError> {
     let mut filled = 0;
     while filled < buf.len() {
         match reader.read(&mut buf[filled..]) {
             Ok(0) => {
+                if allow_clean_eof && filled == 0 {
+                    return Err(CtlError::io(
+                        format!("read {what}"),
+                        std::io::Error::new(
+                            std::io::ErrorKind::UnexpectedEof,
+                            "peer closed connection",
+                        ),
+                    ));
+                }
                 return Err(CtlError::InvalidFrame(format!(
                     "unexpected EOF while reading {what} ({filled}/{} bytes)",
                     buf.len()
@@ -1165,4 +1175,51 @@ fn read_exact_frame<R: Read>(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod eof_tests {
+    use super::*;
+    use std::io::Cursor;
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    #[test]
+    fn clean_zero_byte_header_eof_is_peer_closed_not_invalid_frame() -> TestResult {
+        let mut empty = Cursor::new(Vec::<u8>::new());
+        let Err(err) = read_frame(&mut empty, crate::MAX_FRAME_BYTES) else {
+            return Err("empty reader must fail".into());
+        };
+        assert!(err.is_peer_closed(), "expected is_peer_closed, got {err:?}");
+        assert!(matches!(
+            err,
+            CtlError::Io { ref source, .. } if source.kind() == std::io::ErrorKind::UnexpectedEof
+        ));
+
+        let mut empty_wire = Cursor::new(Vec::<u8>::new());
+        let Err(wire_err) = read_wire_frame(&mut empty_wire, crate::MAX_FRAME_BYTES) else {
+            return Err("empty wire reader must fail".into());
+        };
+        assert!(wire_err.is_peer_closed());
+        Ok(())
+    }
+
+    #[test]
+    fn partial_header_or_truncated_payload_remains_invalid_frame() -> TestResult {
+        let mut partial_hdr = Cursor::new(vec![0u8, 0u8]);
+        let Err(err) = read_frame(&mut partial_hdr, crate::MAX_FRAME_BYTES) else {
+            return Err("partial header must fail".into());
+        };
+        assert!(!err.is_peer_closed());
+        assert!(matches!(err, CtlError::InvalidFrame(_)));
+
+        // Valid 4-byte header claiming 16 bytes, followed by 0 payload bytes -> truncated frame.
+        let mut empty_payload = Cursor::new(16u32.to_be_bytes().to_vec());
+        let Err(payload_err) = read_frame(&mut empty_payload, crate::MAX_FRAME_BYTES) else {
+            return Err("truncated payload must fail".into());
+        };
+        assert!(!payload_err.is_peer_closed());
+        assert!(matches!(payload_err, CtlError::InvalidFrame(_)));
+        Ok(())
+    }
 }
