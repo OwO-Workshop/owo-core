@@ -215,6 +215,7 @@ fn right_panel_tickets_tab_and_overgrown_ticket_detail_modal() -> TestResult {
 fn right_panel_speak_pill_waveforms_and_4_transcripts_with_insert_targets() -> TestResult {
     let mut target = SceneRasterTarget::new()?;
     let reg = common::registry_with_shipped_biomes();
+    let catalog = common::catalog_with_shipped_buddies();
     let fun = reg.resolve(DisplayMode::Fun, "slate-dark", "ancient-temple", true);
     let boring = reg.resolve(DisplayMode::Boring, "slate-dark", "slate-dark", false);
 
@@ -231,7 +232,16 @@ fn right_panel_speak_pill_waveforms_and_4_transcripts_with_insert_targets() -> T
         DisplayMode::Fun,
     );
     let mut fun_hits = Vec::new();
-    panel.append_right_panel_scene(8.0, 8.0, 316.0, 820.0, &fun, &mut fun_scene, &mut fun_hits);
+    panel.append_right_panel_scene_with_catalog(
+        8.0,
+        8.0,
+        316.0,
+        820.0,
+        &fun,
+        &catalog,
+        &mut fun_scene,
+        &mut fun_hits,
+    );
 
     assert!(fun_scene
         .texts
