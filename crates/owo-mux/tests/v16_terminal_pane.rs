@@ -4,13 +4,15 @@
 //! native terminal viewport, 6-gauge agent vs 3-gauge shell telemetry bars, §3.4
 //! Boring/Fun layout invariance, and real `0xProto` CoreText PNG rendering (`#75`).
 
+mod common;
+
 use std::io::Read;
 use std::os::unix::net::UnixStream;
 
 use owo_ctl::LayoutRect;
 use owo_mux::headless::encode_rgba_png;
 use owo_mux::left_rail::SessionLinkState;
-use owo_mux::palette::{PaletteRegistry, DEFAULT_BORING_PALETTE, DEFAULT_FUN_BIOME};
+use owo_mux::palette::{DEFAULT_BORING_PALETTE, DEFAULT_FUN_BIOME};
 use owo_mux::raster::SceneRasterTarget;
 use owo_mux::render_target::{
     ColorRgba, MuxRenderTarget, Rect, RenderScene, RenderedFrame, TextAlign, Z_PANEL,
@@ -118,7 +120,7 @@ fn vt100_sgr_16_256_truecolor_and_inverse_preserved_in_cells() -> TestResult {
 
     // Pending-wrap at end of 4-col row ("abcd" leaves cursor_col == 4) must clamp to col 3
     // inside flush frame (2px border inset + 16px left padding = 18px).
-    let registry = PaletteRegistry::new();
+    let registry = common::registry_with_shipped_biomes();
     let theme = registry.resolve(
         DisplayMode::Boring,
         DEFAULT_BORING_PALETTE,
@@ -199,7 +201,7 @@ fn vt100_scrollback_offset_navigation_and_clamping() -> TestResult {
 
 #[test]
 fn flush_main_frame_eight_px_telemetry_gap_and_v16_frame_chrome() -> TestResult {
-    let registry = PaletteRegistry::new();
+    let registry = common::registry_with_shipped_biomes();
     let fun_theme = registry.resolve(
         DisplayMode::Fun,
         DEFAULT_BORING_PALETTE,
@@ -383,7 +385,7 @@ fn flush_main_frame_eight_px_telemetry_gap_and_v16_frame_chrome() -> TestResult 
 
 #[test]
 fn telemetry_strip_six_agent_gauges_vs_three_shell_gauges_and_thresholds() -> TestResult {
-    let registry = PaletteRegistry::new();
+    let registry = common::registry_with_shipped_biomes();
     let fun_theme = registry.resolve(
         DisplayMode::Fun,
         DEFAULT_BORING_PALETTE,
@@ -698,7 +700,7 @@ fn telemetry_strip_six_agent_gauges_vs_three_shell_gauges_and_thresholds() -> Te
 
 #[test]
 fn degenerate_and_non_finite_pane_dimensions_never_overflow_bounds() -> TestResult {
-    let registry = PaletteRegistry::new();
+    let registry = common::registry_with_shipped_biomes();
     let theme = registry.resolve(
         DisplayMode::Fun,
         DEFAULT_BORING_PALETTE,
@@ -789,7 +791,7 @@ fn degenerate_and_non_finite_pane_dimensions_never_overflow_bounds() -> TestResu
 #[test]
 fn full_height_terminal_viewport_reclaims_main_frame_and_preserves_layout_invariance() -> TestResult
 {
-    let registry = PaletteRegistry::new();
+    let registry = common::registry_with_shipped_biomes();
     let boring_theme = registry.resolve(
         DisplayMode::Boring,
         DEFAULT_BORING_PALETTE,
@@ -876,7 +878,7 @@ fn full_height_terminal_viewport_reclaims_main_frame_and_preserves_layout_invari
 
 #[test]
 fn append_terminal_scene_renders_ansi_grid_offline_banner_and_real_png() -> TestResult {
-    let registry = PaletteRegistry::new();
+    let registry = common::registry_with_shipped_biomes();
     let fun_theme = registry.resolve(
         DisplayMode::Fun,
         DEFAULT_BORING_PALETTE,
@@ -1023,7 +1025,7 @@ fn append_terminal_scene_renders_ansi_grid_offline_banner_and_real_png() -> Test
 
 #[test]
 fn empty_terminal_welcome_scrollback_cursor_hide_and_tab_expansion() -> TestResult {
-    let registry = PaletteRegistry::new();
+    let registry = common::registry_with_shipped_biomes();
     let theme = registry.resolve(
         DisplayMode::Boring,
         DEFAULT_BORING_PALETTE,
@@ -1110,7 +1112,7 @@ fn empty_terminal_welcome_scrollback_cursor_hide_and_tab_expansion() -> TestResu
 
 #[test]
 fn vt100_alternate_screen_save_restore_scrollback_isolation_and_resize() -> TestResult {
-    let registry = PaletteRegistry::new();
+    let registry = common::registry_with_shipped_biomes();
     let theme = registry.resolve(
         DisplayMode::Boring,
         DEFAULT_BORING_PALETTE,
@@ -1212,7 +1214,7 @@ fn vt100_alternate_screen_save_restore_scrollback_isolation_and_resize() -> Test
 
 #[test]
 fn vt100_cursor_visibility_dec_25_suppresses_and_restores_cursor_quad() -> TestResult {
-    let registry = PaletteRegistry::new();
+    let registry = common::registry_with_shipped_biomes();
     let theme = registry.resolve(
         DisplayMode::Boring,
         DEFAULT_BORING_PALETTE,

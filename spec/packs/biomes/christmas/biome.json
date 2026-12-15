@@ -1,0 +1,262 @@
+{
+  "schema": "owo.biome-pack.v2",
+  "id": "christmas",
+  "name": "Christmas",
+  "short_label": "Xmas",
+  "tag": "SNOW + PINE",
+  "mode": "pixel",
+  "biome_auto_hat": "santa",
+  "palette": {
+    "bg": "#121714",
+    "surface": "#241914",
+    "chrome": "#312119",
+    "panel2": "#312119",
+    "term_bg": "#120e0c",
+    "border": "#6b442e",
+    "border_hi": "#a16643",
+    "text": "#fdf6ec",
+    "muted": "#c8ad98",
+    "accent": "#f87171",
+    "accent2": "#4ade80",
+    "ok": "#4ade80",
+    "warn": "#fbbf24",
+    "err": "#f87171",
+    "idle": "#94a3b8",
+    "glow": "#f871717a"
+  },
+  "frame_style": {
+    "border_width": 2,
+    "border_radius": 0,
+    "texture": {
+      "kind": "h_lines",
+      "id_prefix": "ftex_xmas",
+      "step_x": 12.0,
+      "step_y": 12.0,
+      "offset_x": 0.0,
+      "offset_y": 10.0,
+      "width": 2.0,
+      "height": 2.0,
+      "color": "#0000000f"
+    }
+  },
+  "backdrop_fx": {
+    "preset": "snow",
+    "density": 30,
+    "color": "#f8fafc",
+    "speed": 1.0,
+    "layers": {
+      "glows": [
+        {
+          "id": "bg_xmas_hearth",
+          "x_pct": 0.5,
+          "y_pct": 1.0,
+          "radius_pct": 0.54,
+          "stops": [
+            "#fb923c2e",
+            "#fb923c12",
+            "#fb923c00"
+          ]
+        },
+        {
+          "id": "bg_xmas_pine",
+          "x_pct": 0.2,
+          "y_pct": 0.1,
+          "radius_pct": 0.4,
+          "stops": [
+            "#4ade8014",
+            "#4ade8008",
+            "#4ade8000"
+          ]
+        }
+      ],
+      "bands": {
+        "id_prefix": "bg_xmas_plank",
+        "axis": "horizontal",
+        "step": 22.0,
+        "thickness": 2.0,
+        "offset": 20.0,
+        "color": "#00000012"
+      },
+      "particles": {
+        "kind": "snow",
+        "id_prefix": "bg_xmas_flake",
+        "seed_prefix": "xmas_flake",
+        "color": "#f8fafcd1",
+        "cols": [
+          4,
+          12,
+          20,
+          29,
+          37,
+          46,
+          55,
+          64,
+          73,
+          82,
+          90,
+          16,
+          42,
+          68,
+          86
+        ],
+        "base_period_ms": 5800,
+        "step_period_ms": 1300
+      }
+    }
+  },
+  "rooms": {
+    "hallway": "assets/helper_hallway.png",
+    "dressing_room": "assets/dressing_room.png",
+    "habitat_diorama": {
+      "sky_stops": [
+        "#0d1624",
+        "#152236",
+        "#1d2d44"
+      ],
+      "ground_asset": "assets/habitat_ground.png",
+      "prop_left_frames": [
+        "assets/prop_left_a.png",
+        "assets/prop_left_b.png"
+      ],
+      "prop_right_frames": [
+        "assets/prop_right_a.png",
+        "assets/prop_right_b.png"
+      ],
+      "accent_color": "#ef4444",
+      "sub_color": "#e0f2fe"
+    },
+    "hallway_sconces": {
+      "color": "#ef4444",
+      "x_positions": [
+        39.5,
+        111.5,
+        211.5,
+        283.5
+      ],
+      "y_norm": 0.25,
+      "radius": 18.0,
+      "period_ms": 600
+    }
+  },
+  "ornaments": {
+    "primary": [
+      {
+        "id": "orn_xmas_garland",
+        "target": "top_bar",
+        "anchor": "bottom_span",
+        "dx": 0.0,
+        "dy": -9.0,
+        "spec": {
+          "kind": "tiled_banner",
+          "asset": "assets/pine_garland_swag.png",
+          "swag_w": 64.0,
+          "swag_h": 24.0,
+          "bulb_colors": [
+            "#f87171",
+            "#fbbf24",
+            "#4ade80",
+            "#60a5fa",
+            "#f472b6"
+          ],
+          "bulb_period_ms": 1300
+        }
+      },
+      {
+        "id": "orn_xmas_snow_left",
+        "target": "left_rail",
+        "anchor": "top_span",
+        "dx": -2.0,
+        "dy": -4.0,
+        "spec": {
+          "kind": "sprite",
+          "frames": [
+            "assets/snow_cap.png"
+          ],
+          "draw_w": 120.0,
+          "draw_h": 14.0,
+          "stretch_to_width": true,
+          "width_pad": 4.0
+        }
+      },
+      {
+        "id": "orn_xmas_snow_main",
+        "target": "main_term",
+        "anchor": "top_span",
+        "dx": -2.0,
+        "dy": -4.0,
+        "spec": {
+          "kind": "sprite",
+          "frames": [
+            "assets/snow_cap.png"
+          ],
+          "draw_w": 120.0,
+          "draw_h": 14.0,
+          "stretch_to_width": true,
+          "width_pad": 4.0
+        }
+      },
+      {
+        "id": "orn_xmas_snow_right",
+        "target": "right_panel",
+        "anchor": "top_span",
+        "dx": -2.0,
+        "dy": -4.0,
+        "spec": {
+          "kind": "sprite",
+          "frames": [
+            "assets/snow_cap.png"
+          ],
+          "draw_w": 120.0,
+          "draw_h": 14.0,
+          "stretch_to_width": true,
+          "width_pad": 4.0
+        }
+      }
+    ],
+    "modal": [
+      {
+        "id": "morn_snow",
+        "target": "modal",
+        "anchor": "top_span",
+        "dx": -2.0,
+        "dy": -4.0,
+        "spec": {
+          "kind": "sprite",
+          "frames": [
+            "assets/snow_cap.png"
+          ],
+          "draw_w": 120.0,
+          "draw_h": 14.0,
+          "stretch_to_width": true,
+          "width_pad": 4.0
+        }
+      },
+      {
+        "id": "morn_garland",
+        "target": "modal",
+        "anchor": "bottom_span",
+        "dx": 0.0,
+        "dy": -8.0,
+        "spec": {
+          "kind": "tiled_banner",
+          "asset": "assets/pine_garland_swag.png",
+          "swag_w": 64.0,
+          "swag_h": 24.0,
+          "bulb_colors": [
+            "#f87171",
+            "#fbbf24",
+            "#4ade80",
+            "#60a5fa",
+            "#f472b6"
+          ],
+          "bulb_period_ms": 1300
+        }
+      }
+    ]
+  },
+  "delete_fx": {
+    "preset": "frost_freeze",
+    "hold_ms": 1600,
+    "easing": "ease_out"
+  }
+}

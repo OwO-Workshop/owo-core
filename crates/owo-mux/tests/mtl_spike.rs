@@ -3,6 +3,8 @@
 //! atomic `0600` PNG output, `mux.inject`, `MuxSlotBridge`, and deterministic `Clock`
 //! (`OwO-Workshop/owo-core-v2#7`, `CHARTER.md` §9).
 
+mod common;
+
 use std::fs;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
@@ -359,6 +361,7 @@ fn mux_inject_and_deterministic_clock_drive_visual_state_and_layout_invariant()
         boring_cap.skin
     );
 
+    common::load_shipped_packs_into_shell(&mut shell);
     shell.set_buddy_installed(true);
     shell.set_display_mode(DisplayMode::Fun);
     assert_eq!(shell.effective_display_mode(), DisplayMode::Fun);

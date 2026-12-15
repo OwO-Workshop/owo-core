@@ -44,20 +44,35 @@ python3 scripts/validate-schemas.py
 echo "==> [4/8] Micro-benchmark smoke gate (buddy_sprites_bench --test)"
 cargo test -p owo-mux --locked --all-features --bench buddy_sprites_bench -- --test
 
-echo "==> [5/8] OwO Mux & OwO Buddy .app bundle layout & embedded-biomes checks"
+echo "==> [5/8] OwO Mux & OwO Buddy .app bundle layout & runtime biome pack checks"
 bash scripts/package-mux-app.sh --check
 bash scripts/package-buddy-app.sh --check
-# Until #297 ships runtime biome packs, release/install build scripts must keep
-# owo-mux/embedded-fun-assets enabled by default so installed OwO Mux ships all 10 biomes (#316).
-if ! grep -Eq '^embedded_fun_assets=1$' scripts/dev-swap.sh; then
-  echo "ERROR: scripts/dev-swap.sh must default embedded_fun_assets=1 until #297 ships biome packs (#316)" >&2
-  exit 1
-fi
-for build_script in scripts/dev-swap.sh scripts/cutting_edge.py; do
-  if ! grep -Fq 'owo-mux/embedded-fun-assets' "$build_script"; then
-    echo "ERROR: $build_script must enable owo-mux/embedded-fun-assets until #297 ships biome packs (#316)" >&2
+# #297: embedded-fun-assets must stay deleted and all 10 built-in biome packs must validate strictly.
+for check_file in crates/owo-mux/Cargo.toml scripts/dev-swap.sh scripts/dev-watch.sh scripts/cutting_edge.py; do
+  if grep -Fq 'embedded-fun-assets' "$check_file"; then
+    echo "ERROR: $check_file must not reference deleted embedded-fun-assets feature (#297)" >&2
     exit 1
   fi
+done
+SHIPPED_BIOMES=(
+  ancient-temple
+  space
+  christmas
+  cozy-studio
+  deep-ocean
+  sakura-shrine
+  cyber-arcade
+  enchanted-forest
+  fourth-of-july
+  halloween
+)
+for biome_id in "${SHIPPED_BIOMES[@]}"; do
+  biome_dir="spec/packs/biomes/$biome_id"
+  if [ ! -f "$biome_dir/biome.json" ]; then
+    echo "ERROR: missing shipped biome pack $biome_dir/biome.json" >&2
+    exit 1
+  fi
+  cargo run -q --locked -p owo-cli -- pack validate "$biome_dir" --strict >/dev/null
 done
 
 echo "==> [6/8] Boundary check: zero rusqlite in crates/owo-cli"

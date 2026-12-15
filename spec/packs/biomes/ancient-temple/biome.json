@@ -1,0 +1,485 @@
+{
+  "schema": "owo.biome-pack.v2",
+  "id": "ancient-temple",
+  "name": "Ancient Temple",
+  "short_label": "Temple",
+  "tag": "TORCH + MOSS",
+  "mode": "pixel",
+  "palette": {
+    "bg": "#14100d",
+    "surface": "#1f1915",
+    "chrome": "#2a211b",
+    "panel2": "#2a211b",
+    "term_bg": "#110d0a",
+    "border": "#634d39",
+    "border_hi": "#a37f59",
+    "text": "#f6eedc",
+    "muted": "#b8a38b",
+    "accent": "#ff9f1c",
+    "accent2": "#84cc16",
+    "ok": "#84cc16",
+    "warn": "#ff9f1c",
+    "err": "#f87171",
+    "idle": "#9c8f80",
+    "glow": "#ff9f1c7a"
+  },
+  "frame_style": {
+    "border_width": 2,
+    "border_radius": 0
+  },
+  "backdrop_fx": {
+    "preset": "embers",
+    "density": 24,
+    "color": "#fbbf24",
+    "speed": 1.0,
+    "layers": {
+      "glows": [
+        {
+          "id": "bg_temple_glow_l",
+          "x_pct": 0.08,
+          "y_pct": 0.12,
+          "radius_pct": 0.36,
+          "stops": [
+            "#ff912429",
+            "#ff912410",
+            "#ff912400"
+          ]
+        },
+        {
+          "id": "bg_temple_glow_r",
+          "x_pct": 0.92,
+          "y_pct": 0.12,
+          "radius_pct": 0.36,
+          "stops": [
+            "#ff912424",
+            "#ff91240e",
+            "#ff912400"
+          ]
+        }
+      ],
+      "bands": {
+        "id_prefix": "bg_temple_course",
+        "axis": "horizontal",
+        "step": 32.0,
+        "thickness": 16.0,
+        "color": "#ffffff04"
+      },
+      "particles": {
+        "kind": "embers",
+        "id_prefix": "bg_temple_ember",
+        "seed_prefix": "ember",
+        "period_ms": 4600,
+        "steps": 12,
+        "size": 4.0,
+        "color": "#fbbf24f0",
+        "glow_color": "#f59e0b78",
+        "glow_radius": 10.0,
+        "fade_edges": true,
+        "points": [
+          [
+            0.07,
+            0.22
+          ],
+          [
+            0.19,
+            0.68
+          ],
+          [
+            0.31,
+            0.4
+          ],
+          [
+            0.46,
+            0.78
+          ],
+          [
+            0.62,
+            0.26
+          ],
+          [
+            0.75,
+            0.62
+          ],
+          [
+            0.88,
+            0.3
+          ],
+          [
+            0.93,
+            0.74
+          ]
+        ]
+      }
+    }
+  },
+  "rooms": {
+    "hallway": "assets/helper_hallway.png",
+    "dressing_room": "assets/dressing_room.png",
+    "habitat_diorama": {
+      "sky_stops": [
+        "#17110d",
+        "#241911",
+        "#2f2014"
+      ],
+      "ground_asset": "assets/habitat_ground.png",
+      "prop_left_frames": [
+        "assets/prop_left_a.png",
+        "assets/prop_left_b.png"
+      ],
+      "prop_right_frames": [
+        "assets/prop_right_a.png",
+        "assets/prop_right_b.png"
+      ],
+      "accent_color": "#f59e0b",
+      "sub_color": "#4ade80"
+    },
+    "hallway_sconces": {
+      "color": "#f59e0b",
+      "x_positions": [
+        39.5,
+        111.5,
+        211.5,
+        283.5
+      ],
+      "y_norm": 0.25,
+      "radius": 18.0,
+      "period_ms": 600
+    }
+  },
+  "ornaments": {
+    "primary": [
+      {
+        "id": "orn_torch_top_l",
+        "target": "top_bar",
+        "anchor": "tl",
+        "dx": -8.0,
+        "dy": -10.0,
+        "spec": {
+          "kind": "sprite",
+          "frames": [
+            "assets/torch_a.png",
+            "assets/torch_b.png"
+          ],
+          "draw_w": 24.0,
+          "draw_h": 40.0,
+          "period_ms": 360,
+          "glow": {
+            "dx": 12.0,
+            "dy": 16.0,
+            "radius": 26.0,
+            "stops": [
+              "#ffa62b8c",
+              "#ff73002e",
+              "#ff730000"
+            ],
+            "pulse_period_ms": 450,
+            "pulse_mode": "step3",
+            "min_scale": 0.92,
+            "amp_scale": 0.16,
+            "min_alpha": 0.72,
+            "amp_alpha": 0.28
+          }
+        }
+      },
+      {
+        "id": "orn_torch_top_r",
+        "target": "top_bar",
+        "anchor": "tr",
+        "dx": -16.0,
+        "dy": -10.0,
+        "spec": {
+          "kind": "sprite",
+          "frames": [
+            "assets/torch_a.png",
+            "assets/torch_b.png"
+          ],
+          "draw_w": 24.0,
+          "draw_h": 40.0,
+          "period_ms": 360,
+          "glow": {
+            "dx": 12.0,
+            "dy": 16.0,
+            "radius": 26.0,
+            "stops": [
+              "#ffa62b8c",
+              "#ff73002e",
+              "#ff730000"
+            ],
+            "pulse_period_ms": 450,
+            "pulse_mode": "step3",
+            "min_scale": 0.92,
+            "amp_scale": 0.16,
+            "min_alpha": 0.72,
+            "amp_alpha": 0.28
+          }
+        }
+      },
+      {
+        "id": "orn_torch_left_tr",
+        "target": "left_rail",
+        "anchor": "tr",
+        "dx": -30.0,
+        "dy": -4.0,
+        "spec": {
+          "kind": "sprite",
+          "frames": [
+            "assets/torch_a.png",
+            "assets/torch_b.png"
+          ],
+          "draw_w": 24.0,
+          "draw_h": 40.0,
+          "period_ms": 360,
+          "glow": {
+            "dx": 12.0,
+            "dy": 16.0,
+            "radius": 26.0,
+            "stops": [
+              "#ffa62b8c",
+              "#ff73002e",
+              "#ff730000"
+            ],
+            "pulse_period_ms": 450,
+            "pulse_mode": "step3",
+            "min_scale": 0.92,
+            "amp_scale": 0.16,
+            "min_alpha": 0.72,
+            "amp_alpha": 0.28
+          }
+        }
+      },
+      {
+        "id": "orn_vine_left_tl",
+        "target": "left_rail",
+        "anchor": "tl",
+        "dx": -2.0,
+        "dy": -2.0,
+        "flip_x": false,
+        "spec": {
+          "kind": "sprite",
+          "frames": [
+            "assets/vine_corner.png"
+          ],
+          "draw_w": 44.0,
+          "draw_h": 44.0
+        }
+      },
+      {
+        "id": "orn_vine_left_side",
+        "target": "left_rail",
+        "anchor": "tl",
+        "dx": -4.0,
+        "dy": 56.0,
+        "flip_x": false,
+        "spec": {
+          "kind": "sprite",
+          "frames": [
+            "assets/side_vine.png"
+          ],
+          "draw_w": 16.0,
+          "draw_h": 96.0
+        }
+      },
+      {
+        "id": "orn_vine_main_tl",
+        "target": "main_term",
+        "anchor": "tl",
+        "dx": -2.0,
+        "dy": -2.0,
+        "flip_x": false,
+        "spec": {
+          "kind": "sprite",
+          "frames": [
+            "assets/vine_corner.png"
+          ],
+          "draw_w": 44.0,
+          "draw_h": 44.0
+        }
+      },
+      {
+        "id": "orn_vine_main_tr",
+        "target": "main_term",
+        "anchor": "tr",
+        "dx": -42.0,
+        "dy": -2.0,
+        "flip_x": true,
+        "spec": {
+          "kind": "sprite",
+          "frames": [
+            "assets/vine_corner.png"
+          ],
+          "draw_w": 44.0,
+          "draw_h": 44.0
+        }
+      },
+      {
+        "id": "orn_vine_right_tr",
+        "target": "right_panel",
+        "anchor": "tr",
+        "dx": -42.0,
+        "dy": -2.0,
+        "flip_x": true,
+        "spec": {
+          "kind": "sprite",
+          "frames": [
+            "assets/vine_corner.png"
+          ],
+          "draw_w": 44.0,
+          "draw_h": 44.0
+        }
+      },
+      {
+        "id": "orn_vine_right_side",
+        "target": "right_panel",
+        "anchor": "br",
+        "dx": -12.0,
+        "dy": -128.0,
+        "flip_x": true,
+        "spec": {
+          "kind": "sprite",
+          "frames": [
+            "assets/side_vine.png"
+          ],
+          "draw_w": 16.0,
+          "draw_h": 96.0
+        }
+      }
+    ],
+    "modal": [
+      {
+        "id": "morn_torch_l",
+        "target": "modal",
+        "anchor": "tl",
+        "dx": -8.0,
+        "dy": -10.0,
+        "spec": {
+          "kind": "sprite",
+          "frames": [
+            "assets/torch_a.png",
+            "assets/torch_b.png"
+          ],
+          "draw_w": 24.0,
+          "draw_h": 40.0,
+          "period_ms": 360,
+          "glow": {
+            "dx": 12.0,
+            "dy": 16.0,
+            "radius": 26.0,
+            "stops": [
+              "#ffa62b8c",
+              "#ff73002e",
+              "#ff730000"
+            ],
+            "pulse_period_ms": 450,
+            "pulse_mode": "step3",
+            "min_scale": 0.92,
+            "amp_scale": 0.16,
+            "min_alpha": 0.72,
+            "amp_alpha": 0.28
+          }
+        }
+      },
+      {
+        "id": "morn_torch_r",
+        "target": "modal",
+        "anchor": "tr",
+        "dx": -16.0,
+        "dy": -10.0,
+        "spec": {
+          "kind": "sprite",
+          "frames": [
+            "assets/torch_a.png",
+            "assets/torch_b.png"
+          ],
+          "draw_w": 24.0,
+          "draw_h": 40.0,
+          "period_ms": 360,
+          "glow": {
+            "dx": 12.0,
+            "dy": 16.0,
+            "radius": 26.0,
+            "stops": [
+              "#ffa62b8c",
+              "#ff73002e",
+              "#ff730000"
+            ],
+            "pulse_period_ms": 450,
+            "pulse_mode": "step3",
+            "min_scale": 0.92,
+            "amp_scale": 0.16,
+            "min_alpha": 0.72,
+            "amp_alpha": 0.28
+          }
+        }
+      },
+      {
+        "id": "morn_vine_tl",
+        "target": "modal",
+        "anchor": "tl",
+        "dx": -2.0,
+        "dy": -2.0,
+        "flip_x": false,
+        "spec": {
+          "kind": "sprite",
+          "frames": [
+            "assets/vine_corner.png"
+          ],
+          "draw_w": 44.0,
+          "draw_h": 44.0
+        }
+      },
+      {
+        "id": "morn_vine_tr",
+        "target": "modal",
+        "anchor": "tr",
+        "dx": -42.0,
+        "dy": -2.0,
+        "flip_x": true,
+        "spec": {
+          "kind": "sprite",
+          "frames": [
+            "assets/vine_corner.png"
+          ],
+          "draw_w": 44.0,
+          "draw_h": 44.0
+        }
+      },
+      {
+        "id": "morn_vine_side_l",
+        "target": "modal",
+        "anchor": "tl",
+        "dx": -4.0,
+        "dy": 56.0,
+        "flip_x": false,
+        "spec": {
+          "kind": "sprite",
+          "frames": [
+            "assets/side_vine.png"
+          ],
+          "draw_w": 16.0,
+          "draw_h": 96.0
+        }
+      },
+      {
+        "id": "morn_vine_side_r",
+        "target": "modal",
+        "anchor": "br",
+        "dx": -12.0,
+        "dy": -128.0,
+        "flip_x": true,
+        "spec": {
+          "kind": "sprite",
+          "frames": [
+            "assets/side_vine.png"
+          ],
+          "draw_w": 16.0,
+          "draw_h": 96.0
+        }
+      }
+    ]
+  },
+  "delete_fx": {
+    "preset": "powder_fuse",
+    "hold_ms": 1600,
+    "easing": "ease_out"
+  }
+}

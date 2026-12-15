@@ -110,6 +110,99 @@ def stage_manifests(source, destination):
         target.chmod(0o600)
 
 
+def _ensure_safe_dir(base, parts):
+    base_resolved = base.resolve()
+    cur = base
+    for part in parts:
+        cur = cur / part
+        if cur.is_symlink() or cur.resolve() != base_resolved / cur.relative_to(base):
+            raise RuntimeError('unsupported linked pack directory')
+        if cur.exists() and not cur.is_dir():
+            raise RuntimeError('unsupported pack directory')
+        cur.mkdir(mode=0o700, exist_ok=True)
+    return cur
+
+
+def _copy_pack_tree(src, dst):
+    if dst.is_symlink():
+        raise RuntimeError('unsupported linked pack entry')
+    tmp_dir = Path(tempfile.mkdtemp(prefix=f'.{dst.name}.tmp.', dir=dst.parent))
+    tmp_dir.chmod(0o700)
+    backup_dir = None
+    try:
+        for dirpath, dirnames, filenames in os.walk(src, followlinks=False):
+            rel = Path(dirpath).relative_to(src)
+            cur = tmp_dir / rel
+            cur.mkdir(mode=0o700, exist_ok=True)
+            for d in dirnames:
+                sub = Path(dirpath) / d
+                if sub.is_symlink():
+                    raise RuntimeError('symlink disallowed in pack source')
+                (cur / d).mkdir(mode=0o700, exist_ok=True)
+            for f in filenames:
+                fp = Path(dirpath) / f
+                if fp.is_symlink():
+                    raise RuntimeError('symlink disallowed in pack source')
+                target = cur / f
+                shutil.copyfile(fp, target)
+                target.chmod(0o600)
+        if dst.exists():
+            backup_dir = Path(tempfile.mkdtemp(prefix=f'.{dst.name}.old.', dir=dst.parent))
+            backup_dir.rmdir()
+            os.replace(dst, backup_dir)
+        os.replace(tmp_dir, dst)
+        tmp_dir = None
+        if backup_dir is not None and backup_dir.exists():
+            shutil.rmtree(backup_dir, ignore_errors=True)
+    except Exception:
+        if backup_dir is not None and backup_dir.exists() and not dst.exists():
+            try:
+                os.replace(backup_dir, dst)
+            except OSError:
+                pass
+        if tmp_dir is not None and tmp_dir.exists():
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+        raise
+
+
+def stage_packs(source, destination):
+    """Stage shipped runtime biome and buddy packs into destination/share/owo/."""
+    src_biomes = source / 'spec' / 'packs' / 'biomes'
+    if src_biomes.is_dir():
+        rel_biomes = _ensure_safe_dir(destination, ('share', 'owo', 'packs', 'biomes'))
+        for entry in sorted(src_biomes.iterdir()):
+            if not entry.is_dir() or entry.is_symlink() or entry.name == 'starter-temple':
+                continue
+            if not (entry / 'biome.json').is_file():
+                continue
+            _copy_pack_tree(entry, rel_biomes / entry.name)
+
+    src_buddies = source / 'spec' / 'buddies'
+    if src_buddies.is_dir():
+        rel_buddies = _ensure_safe_dir(destination, ('share', 'owo', 'buddies'))
+        for entry in sorted(src_buddies.iterdir()):
+            if not entry.is_dir() or entry.is_symlink() or not (entry / 'buddy.json').is_file():
+                continue
+            _copy_pack_tree(entry, rel_buddies / entry.name)
+
+
+def sync_live_packs(release_dir, owo_home):
+    """Sync staged biome and buddy packs from a release into $OWO_HOME."""
+    staged_biomes = release_dir / 'share' / 'owo' / 'packs' / 'biomes'
+    if staged_biomes.is_dir():
+        live_biomes = _ensure_safe_dir(owo_home, ('packs', 'biomes'))
+        for entry in sorted(staged_biomes.iterdir()):
+            if entry.is_dir() and not entry.is_symlink() and (entry / 'biome.json').is_file():
+                _copy_pack_tree(entry, live_biomes / entry.name)
+
+    staged_buddies = release_dir / 'share' / 'owo' / 'buddies'
+    if staged_buddies.is_dir():
+        live_buddies = _ensure_safe_dir(owo_home, ('buddy', 'global', 'buddies'))
+        for entry in sorted(staged_buddies.iterdir()):
+            if entry.is_dir() and not entry.is_symlink() and (entry / 'buddy.json').is_file():
+                _copy_pack_tree(entry, live_buddies / entry.name)
+
+
 def stage(product, source, destination):
     """Build entirely inside the disposable checkout and private release copy."""
     def run(*args):
@@ -131,8 +224,7 @@ def stage(product, source, destination):
             shutil.rmtree(app)
 
     if product == 'core':
-        run('cargo', 'build', '--workspace', '--locked', '--release', '--bins',
-            '--features', 'owo-mux/embedded-fun-assets')
+        run('cargo', 'build', '--workspace', '--locked', '--release', '--bins')
         for path in (source / 'target/release').iterdir():
             if path.is_file() and os.access(path, os.X_OK) and re.fullmatch('owo[a-z0-9-]*', path.name):
                 target = destination / path.name
@@ -150,6 +242,7 @@ def stage(product, source, destination):
             shutil.copyfile(source / 'scripts' / name, target)
             target.chmod(0o700)
         stage_manifests(source, destination)
+        stage_packs(source, destination)
         run('bash', 'scripts/package-mux-app.sh', '--binary', destination / 'owo-mux', '--out', destination)
         sign(destination / 'OwO Mux.app')
         run('bash', 'scripts/package-buddy-app.sh', '--no-sign', '--binary', destination / 'owo-buddy-app', '--out', destination)
@@ -396,6 +489,9 @@ def update(root):
 
             phase = 'activating'
             restart(product, old, candidate)
+            if product == 'core' and root.name == 'releases' and root.parent.name == 'global':
+                phase = 'syncing runtime packs'
+                sync_live_packs(candidate, root.parent.parent)
             phase = 'recording verified revision'
             (candidate / marker).write_text(revision + '\n')
             print(product, 'updated', revision[:12])

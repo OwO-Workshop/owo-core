@@ -4040,8 +4040,6 @@ mod tests {
                     && o.capture_state.modal == Some(CaptureModal::Buddy)
                     && o.capture_state.collapse_right
         ));
-        #[cfg(feature = "embedded-fun-assets")]
-        assert!(parse_args(&["--biome".into(), "invalid-biome".into()]).is_err());
         assert!(parse_args(&["--biome".into(), "../traversal".into()]).is_err());
         assert!(parse_args(&["--palette".into(), "invalid-pal".into()]).is_err());
         assert!(parse_args(&["--popover".into(), "bogus".into()]).is_err());

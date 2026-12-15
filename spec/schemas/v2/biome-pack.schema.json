@@ -1,8 +1,8 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://owo-workshop.github.io/owo-spec/schemas/v2/biome-pack.schema.json",
-  "title": "OwO Biome Pack (owo.biome-pack.v1)",
-  "description": "Declarative Fun skin and Boring palette manifest contract (owo.biome-pack.v1) with zero layout mutation, zero external URLs, and optional rooms, ornaments, backdrop_fx, delete_fx, and audio.",
+  "title": "OwO Biome Pack (owo.biome-pack.v1 / v2)",
+  "description": "Declarative Fun skin and Boring palette manifest contract (owo.biome-pack.v1 and v2) with zero layout mutation, zero external URLs, and optional frame textures, ornaments, rooms/habitat dioramas, backdrop_fx, delete_fx, and audio.",
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -39,7 +39,11 @@
   },
   "properties": {
     "schema": {
-      "const": "owo.biome-pack.v1"
+      "type": "string",
+      "enum": [
+        "owo.biome-pack.v1",
+        "owo.biome-pack.v2"
+      ]
     },
     "id": {
       "type": "string",
@@ -49,6 +53,16 @@
       "type": "string",
       "minLength": 1,
       "maxLength": 48
+    },
+    "short_label": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 24
+    },
+    "tag": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 32
     },
     "mode": {
       "type": "string",
@@ -81,6 +95,12 @@
           "$ref": "#/$defs/colorValue"
         },
         "border": {
+          "$ref": "#/$defs/colorValue"
+        },
+        "border_hi": {
+          "$ref": "#/$defs/colorValue"
+        },
+        "term_bg": {
           "$ref": "#/$defs/colorValue"
         },
         "accent": {
@@ -150,6 +170,9 @@
         },
         "pattern": {
           "$ref": "#/$defs/safeVisualAssetPath"
+        },
+        "texture": {
+          "$ref": "#/$defs/frameTexture"
         }
       }
     },
@@ -157,98 +180,66 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
-        "status_lamp": {
-          "$ref": "#/$defs/visualSlotOrSprite"
-        },
-        "status_lamp_ok": {
-          "$ref": "#/$defs/visualSlotOrSprite"
-        },
-        "status_lamp_warn": {
-          "$ref": "#/$defs/visualSlotOrSprite"
-        },
-        "status_lamp_err": {
-          "$ref": "#/$defs/visualSlotOrSprite"
-        },
-        "status_lamp_idle": {
-          "$ref": "#/$defs/visualSlotOrSprite"
-        },
-        "folder_closed": {
-          "$ref": "#/$defs/visualSlotOrSprite"
-        },
-        "folder_open": {
-          "$ref": "#/$defs/visualSlotOrSprite"
-        },
-        "terminal": {
-          "$ref": "#/$defs/visualSlotOrSprite"
-        },
-        "tickets": {
-          "$ref": "#/$defs/visualSlotOrSprite"
-        },
-        "speak": {
-          "$ref": "#/$defs/visualSlotOrSprite"
-        },
-        "files": {
-          "$ref": "#/$defs/visualSlotOrSprite"
-        },
-        "settings": {
-          "$ref": "#/$defs/visualSlotOrSprite"
-        },
-        "close": {
-          "$ref": "#/$defs/visualSlotOrSprite"
-        },
-        "dpad": {
-          "$ref": "#/$defs/visualSlotOrSprite"
-        },
-        "product_mux": {
-          "$ref": "#/$defs/visualSlotOrSprite"
-        },
-        "product_speak": {
-          "$ref": "#/$defs/visualSlotOrSprite"
-        },
-        "product_hardware": {
-          "$ref": "#/$defs/visualSlotOrSprite"
-        },
-        "product_macros": {
-          "$ref": "#/$defs/visualSlotOrSprite"
-        },
-        "product_control": {
-          "$ref": "#/$defs/visualSlotOrSprite"
-        }
+        "status_lamp": { "$ref": "#/$defs/visualSlotOrSprite" },
+        "status_lamp_ok": { "$ref": "#/$defs/visualSlotOrSprite" },
+        "status_lamp_warn": { "$ref": "#/$defs/visualSlotOrSprite" },
+        "status_lamp_err": { "$ref": "#/$defs/visualSlotOrSprite" },
+        "status_lamp_idle": { "$ref": "#/$defs/visualSlotOrSprite" },
+        "folder_closed": { "$ref": "#/$defs/visualSlotOrSprite" },
+        "folder_open": { "$ref": "#/$defs/visualSlotOrSprite" },
+        "terminal": { "$ref": "#/$defs/visualSlotOrSprite" },
+        "tickets": { "$ref": "#/$defs/visualSlotOrSprite" },
+        "speak": { "$ref": "#/$defs/visualSlotOrSprite" },
+        "files": { "$ref": "#/$defs/visualSlotOrSprite" },
+        "settings": { "$ref": "#/$defs/visualSlotOrSprite" },
+        "close": { "$ref": "#/$defs/visualSlotOrSprite" },
+        "dpad": { "$ref": "#/$defs/visualSlotOrSprite" },
+        "product_mux": { "$ref": "#/$defs/visualSlotOrSprite" },
+        "product_speak": { "$ref": "#/$defs/visualSlotOrSprite" },
+        "product_hardware": { "$ref": "#/$defs/visualSlotOrSprite" },
+        "product_macros": { "$ref": "#/$defs/visualSlotOrSprite" },
+        "product_control": { "$ref": "#/$defs/visualSlotOrSprite" }
       }
     },
     "corner_ornaments": {
       "type": "object",
       "additionalProperties": false,
       "properties": {
-        "tl": {
-          "$ref": "#/$defs/visualSlotOrSprite"
-        },
-        "tr": {
-          "$ref": "#/$defs/visualSlotOrSprite"
-        },
-        "bl": {
-          "$ref": "#/$defs/visualSlotOrSprite"
-        },
-        "br": {
-          "$ref": "#/$defs/visualSlotOrSprite"
-        }
+        "tl": { "$ref": "#/$defs/visualSlotOrSprite" },
+        "tr": { "$ref": "#/$defs/visualSlotOrSprite" },
+        "bl": { "$ref": "#/$defs/visualSlotOrSprite" },
+        "br": { "$ref": "#/$defs/visualSlotOrSprite" }
       }
     },
     "edge_decor": {
       "type": "object",
       "additionalProperties": false,
       "properties": {
-        "top": {
-          "$ref": "#/$defs/visualSlotOrSprite"
+        "top": { "$ref": "#/$defs/visualSlotOrSprite" },
+        "bottom": { "$ref": "#/$defs/visualSlotOrSprite" },
+        "left": { "$ref": "#/$defs/visualSlotOrSprite" },
+        "right": { "$ref": "#/$defs/visualSlotOrSprite" }
+      }
+    },
+    "ornaments": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Declarative chrome, modal, and top-bar underlay ornaments (pointer-events: none).",
+      "properties": {
+        "top_bar_underlay": {
+          "type": "array",
+          "maxItems": 16,
+          "items": { "$ref": "#/$defs/ornamentPlacement" }
         },
-        "bottom": {
-          "$ref": "#/$defs/visualSlotOrSprite"
+        "primary": {
+          "type": "array",
+          "maxItems": 32,
+          "items": { "$ref": "#/$defs/ornamentPlacement" }
         },
-        "left": {
-          "$ref": "#/$defs/visualSlotOrSprite"
-        },
-        "right": {
-          "$ref": "#/$defs/visualSlotOrSprite"
+        "modal": {
+          "type": "array",
+          "maxItems": 32,
+          "items": { "$ref": "#/$defs/ornamentPlacement" }
         }
       }
     },
@@ -256,29 +247,19 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
-        "habitat": {
-          "$ref": "#/$defs/visualSlotOrSprite"
-        },
-        "alcove": {
-          "$ref": "#/$defs/visualSlotOrSprite"
-        },
-        "hallway": {
-          "$ref": "#/$defs/visualSlotOrSprite"
-        },
-        "dressing_room": {
-          "$ref": "#/$defs/visualSlotOrSprite"
-        },
+        "habitat": { "$ref": "#/$defs/visualSlotOrSprite" },
+        "alcove": { "$ref": "#/$defs/visualSlotOrSprite" },
+        "hallway": { "$ref": "#/$defs/visualSlotOrSprite" },
+        "dressing_room": { "$ref": "#/$defs/visualSlotOrSprite" },
+        "habitat_diorama": { "$ref": "#/$defs/habitatDiorama" },
+        "hallway_sconces": { "$ref": "#/$defs/hallwaySconces" },
         "props": {
           "type": "array",
           "maxItems": 8,
           "items": {
             "oneOf": [
-              {
-                "$ref": "#/$defs/safeJsonRelPath"
-              },
-              {
-                "$ref": "prop-pack.schema.json"
-              }
+              { "$ref": "#/$defs/safeJsonRelPath" },
+              { "$ref": "prop-pack.schema.json" }
             ]
           }
         }
@@ -303,6 +284,9 @@
             "fireflies",
             "bats",
             "spores",
+            "arcade",
+            "fireworks",
+            "pegboard",
             "none",
             "custom"
           ]
@@ -319,6 +303,9 @@
           "type": "number",
           "minimum": 0.1,
           "maximum": 5.0
+        },
+        "layers": {
+          "$ref": "#/$defs/backdropLayers"
         }
       }
     },
@@ -356,12 +343,8 @@
     },
     "audio": {
       "oneOf": [
-        {
-          "$ref": "#/$defs/safeJsonRelPath"
-        },
-        {
-          "$ref": "audio-pack.schema.json"
-        }
+        { "$ref": "#/$defs/safeJsonRelPath" },
+        { "$ref": "audio-pack.schema.json" }
       ]
     },
     "biome_auto_hat": {
@@ -389,6 +372,12 @@
       "type": "string",
       "pattern": "^(#[0-9A-Fa-f]{6}([0-9A-Fa-f]{2})?|rgba?\\(\\s*(25[0-5]|2[0-4][0-9]|1?[0-9]{1,2})\\s*,\\s*(25[0-5]|2[0-4][0-9]|1?[0-9]{1,2})\\s*,\\s*(25[0-5]|2[0-4][0-9]|1?[0-9]{1,2})(\\s*,\\s*(1(\\.0+)?|0(\\.[0-9]+)?|\\.[0-9]+))?\\s*\\))$"
     },
+    "colorStops3": {
+      "type": "array",
+      "minItems": 3,
+      "maxItems": 3,
+      "items": { "$ref": "#/$defs/colorValue" }
+    },
     "shadowValue": {
       "type": "string",
       "pattern": "^(-?[0-9]+px\\s+-?[0-9]+px\\s+[0-9]+(px)?\\s+(#[0-9A-Fa-f]{6}([0-9A-Fa-f]{2})?|rgba?\\(\\s*(25[0-5]|2[0-4][0-9]|1?[0-9]{1,2})\\s*,\\s*(25[0-5]|2[0-4][0-9]|1?[0-9]{1,2})\\s*,\\s*(25[0-5]|2[0-4][0-9]|1?[0-9]{1,2})(\\s*,\\s*(1(\\.0+)?|0(\\.[0-9]+)?|\\.[0-9]+))?\\s*\\))|none)$"
@@ -398,6 +387,15 @@
       "minLength": 5,
       "maxLength": 256,
       "pattern": "^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*\\.(svg|png|json)$",
+      "not": {
+        "pattern": "(^|/)\\.\\.?(/|$)"
+      }
+    },
+    "safePngRelPath": {
+      "type": "string",
+      "minLength": 5,
+      "maxLength": 256,
+      "pattern": "^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*\\.png$",
       "not": {
         "pattern": "(^|/)\\.\\.?(/|$)"
       }
@@ -413,13 +411,627 @@
     },
     "visualSlotOrSprite": {
       "oneOf": [
+        { "$ref": "#/$defs/safeVisualAssetPath" },
+        { "$ref": "sprite.schema.json" }
+      ]
+    },
+    "frameTexture": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "id_prefix", "step_x", "step_y", "width", "height", "color"],
+      "properties": {
+        "kind": { "type": "string", "enum": ["dots", "h_lines", "v_lines", "grid"] },
+        "id_prefix": { "type": "string", "minLength": 1, "maxLength": 32 },
+        "step_x": { "type": "number", "minimum": 1, "maximum": 256 },
+        "step_y": { "type": "number", "minimum": 1, "maximum": 256 },
+        "offset_x": { "type": "number", "minimum": 0, "maximum": 256 },
+        "offset_y": { "type": "number", "minimum": 0, "maximum": 256 },
+        "width": { "type": "number", "minimum": 1, "maximum": 64 },
+        "height": { "type": "number", "minimum": 1, "maximum": 64 },
+        "color": { "$ref": "#/$defs/colorValue" }
+      }
+    },
+    "backdropGlow": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "x_pct", "y_pct", "stops"],
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 48 },
+        "x_pct": { "type": "number", "minimum": 0, "maximum": 1 },
+        "y_pct": { "type": "number", "minimum": 0, "maximum": 1 },
+        "y_px": { "type": "number", "minimum": 0, "maximum": 4096 },
+        "radius_pct": { "type": "number", "minimum": 0.01, "maximum": 2 },
+        "radius_px": { "type": "number", "minimum": 1, "maximum": 4096 },
+        "stops": { "$ref": "#/$defs/colorStops3" }
+      }
+    },
+    "backdropBands": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id_prefix", "axis", "step", "thickness", "color"],
+      "properties": {
+        "id_prefix": { "type": "string", "minLength": 1, "maxLength": 32 },
+        "axis": { "type": "string", "enum": ["horizontal", "vertical"] },
+        "step": { "type": "number", "minimum": 1, "maximum": 256 },
+        "thickness": { "type": "number", "minimum": 1, "maximum": 256 },
+        "offset": { "type": "number", "minimum": 0, "maximum": 256 },
+        "color": { "$ref": "#/$defs/colorValue" }
+      }
+    },
+    "backdropGrid": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id_prefix", "step", "h_color", "v_color"],
+      "properties": {
+        "id_prefix": { "type": "string", "minLength": 1, "maxLength": 32 },
+        "step": { "type": "number", "minimum": 2, "maximum": 256 },
+        "h_color": { "$ref": "#/$defs/colorValue" },
+        "v_color": { "$ref": "#/$defs/colorValue" }
+      }
+    },
+    "backdropTileSprite": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id_prefix", "asset", "tile_w", "tile_h"],
+      "properties": {
+        "id_prefix": { "type": "string", "minLength": 1, "maxLength": 32 },
+        "asset": { "$ref": "#/$defs/safePngRelPath" },
+        "tile_w": { "type": "integer", "minimum": 8, "maximum": 512 },
+        "tile_h": { "type": "integer", "minimum": 8, "maximum": 512 }
+      }
+    },
+    "backdropScanlines": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id_prefix", "step", "thickness", "period_ms", "min_shimmer", "amp_shimmer", "base_alpha"],
+      "properties": {
+        "id_prefix": { "type": "string", "minLength": 1, "maxLength": 32 },
+        "step": { "type": "number", "minimum": 2, "maximum": 64 },
+        "thickness": { "type": "number", "minimum": 1, "maximum": 32 },
+        "period_ms": { "type": "integer", "minimum": 100, "maximum": 60000 },
+        "min_shimmer": { "type": "number", "minimum": 0, "maximum": 1 },
+        "amp_shimmer": { "type": "number", "minimum": 0, "maximum": 1 },
+        "base_alpha": { "type": "number", "minimum": 0, "maximum": 255 }
+      }
+    },
+    "backdropParticles": {
+      "oneOf": [
         {
-          "$ref": "#/$defs/safeVisualAssetPath"
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "id_prefix", "seed_prefix", "period_ms", "steps", "size", "color", "glow_color", "glow_radius", "points"],
+          "properties": {
+            "kind": { "const": "embers" },
+            "id_prefix": { "type": "string", "minLength": 1, "maxLength": 32 },
+            "seed_prefix": { "type": "string", "minLength": 1, "maxLength": 32 },
+            "period_ms": { "type": "integer", "minimum": 100, "maximum": 60000 },
+            "steps": { "type": "integer", "minimum": 1, "maximum": 64 },
+            "size": { "type": "number", "minimum": 1, "maximum": 32 },
+            "color": { "$ref": "#/$defs/colorValue" },
+            "glow_color": { "$ref": "#/$defs/colorValue" },
+            "glow_radius": { "type": "number", "minimum": 1, "maximum": 64 },
+            "alternate_color": { "$ref": "#/$defs/colorValue" },
+            "alternate_glow_color": { "$ref": "#/$defs/colorValue" },
+            "fade_edges": { "type": "boolean" },
+            "points": {
+              "type": "array",
+              "minItems": 1,
+              "maxItems": 32,
+              "items": {
+                "type": "array",
+                "minItems": 2,
+                "maxItems": 2,
+                "items": { "type": "number", "minimum": 0, "maximum": 1 }
+              }
+            }
+          }
         },
         {
-          "$ref": "sprite.schema.json"
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "id_prefix", "seed_prefix", "period_ms", "color", "points"],
+          "properties": {
+            "kind": { "const": "stars" },
+            "id_prefix": { "type": "string", "minLength": 1, "maxLength": 32 },
+            "seed_prefix": { "type": "string", "minLength": 1, "maxLength": 32 },
+            "period_ms": { "type": "integer", "minimum": 100, "maximum": 60000 },
+            "color": { "$ref": "#/$defs/colorValue" },
+            "points": {
+              "type": "array",
+              "minItems": 1,
+              "maxItems": 32,
+              "items": {
+                "type": "array",
+                "minItems": 3,
+                "maxItems": 3,
+                "items": { "type": "number", "minimum": 0, "maximum": 16 }
+              }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "id_prefix", "seed_prefix", "color", "cols", "base_period_ms", "step_period_ms"],
+          "properties": {
+            "kind": { "const": "snow" },
+            "id_prefix": { "type": "string", "minLength": 1, "maxLength": 32 },
+            "seed_prefix": { "type": "string", "minLength": 1, "maxLength": 32 },
+            "color": { "$ref": "#/$defs/colorValue" },
+            "cols": {
+              "type": "array",
+              "minItems": 1,
+              "maxItems": 32,
+              "items": { "type": "integer", "minimum": 0, "maximum": 100 }
+            },
+            "base_period_ms": { "type": "integer", "minimum": 500, "maximum": 60000 },
+            "step_period_ms": { "type": "integer", "minimum": 0, "maximum": 10000 }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "id_prefix", "seed_prefix", "fill_color", "border_color", "cols", "base_period_ms", "step_period_ms"],
+          "properties": {
+            "kind": { "const": "bubbles" },
+            "id_prefix": { "type": "string", "minLength": 1, "maxLength": 32 },
+            "seed_prefix": { "type": "string", "minLength": 1, "maxLength": 32 },
+            "fill_color": { "$ref": "#/$defs/colorValue" },
+            "border_color": { "$ref": "#/$defs/colorValue" },
+            "cols": {
+              "type": "array",
+              "minItems": 1,
+              "maxItems": 32,
+              "items": { "type": "integer", "minimum": 0, "maximum": 100 }
+            },
+            "base_period_ms": { "type": "integer", "minimum": 500, "maximum": 60000 },
+            "step_period_ms": { "type": "integer", "minimum": 0, "maximum": 10000 }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "id_prefix", "seed_prefix", "color", "shadow_color", "cols", "base_period_ms", "step_period_ms"],
+          "properties": {
+            "kind": { "const": "petals" },
+            "id_prefix": { "type": "string", "minLength": 1, "maxLength": 32 },
+            "seed_prefix": { "type": "string", "minLength": 1, "maxLength": 32 },
+            "color": { "$ref": "#/$defs/colorValue" },
+            "shadow_color": { "$ref": "#/$defs/colorValue" },
+            "cols": {
+              "type": "array",
+              "minItems": 1,
+              "maxItems": 32,
+              "items": { "type": "integer", "minimum": 0, "maximum": 100 }
+            },
+            "base_period_ms": { "type": "integer", "minimum": 500, "maximum": 60000 },
+            "step_period_ms": { "type": "integer", "minimum": 0, "maximum": 10000 }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "id_prefix", "seed_prefix", "period_ms", "bursts"],
+          "properties": {
+            "kind": { "const": "fireworks" },
+            "id_prefix": { "type": "string", "minLength": 1, "maxLength": 32 },
+            "seed_prefix": { "type": "string", "minLength": 1, "maxLength": 32 },
+            "period_ms": { "type": "integer", "minimum": 500, "maximum": 60000 },
+            "bursts": {
+              "type": "array",
+              "minItems": 1,
+              "maxItems": 16,
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["x_pct", "y_pct", "c1", "c2"],
+                "properties": {
+                  "x_pct": { "type": "number", "minimum": 0, "maximum": 1 },
+                  "y_pct": { "type": "number", "minimum": 0, "maximum": 1 },
+                  "c1": { "$ref": "#/$defs/colorValue" },
+                  "c2": { "$ref": "#/$defs/colorValue" }
+                }
+              }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "id_prefix", "seed_prefix", "asset", "draw_w", "draw_h", "lanes"],
+          "properties": {
+            "kind": { "const": "bats" },
+            "id_prefix": { "type": "string", "minLength": 1, "maxLength": 32 },
+            "seed_prefix": { "type": "string", "minLength": 1, "maxLength": 32 },
+            "asset": { "$ref": "#/$defs/safePngRelPath" },
+            "draw_w": { "type": "number", "minimum": 4, "maximum": 128 },
+            "draw_h": { "type": "number", "minimum": 4, "maximum": 128 },
+            "lanes": {
+              "type": "array",
+              "minItems": 1,
+              "maxItems": 16,
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["y_pct", "period_ms"],
+                "properties": {
+                  "y_pct": { "type": "number", "minimum": 0, "maximum": 1 },
+                  "period_ms": { "type": "integer", "minimum": 1000, "maximum": 60000 }
+                }
+              }
+            }
+          }
         }
       ]
+    },
+    "backdropCreature": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "kind", "frames", "draw_w", "draw_h"],
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 48 },
+        "kind": { "type": "string", "enum": ["jellyfish", "backdrop_fish", "manta"] },
+        "frames": {
+          "type": "array",
+          "minItems": 2,
+          "maxItems": 2,
+          "items": { "$ref": "#/$defs/safePngRelPath" }
+        },
+        "draw_w": { "type": "number", "minimum": 4, "maximum": 128 },
+        "draw_h": { "type": "number", "minimum": 4, "maximum": 128 },
+        "glow_stops": { "$ref": "#/$defs/colorStops3" },
+        "glow_dx": { "type": "number", "minimum": -64, "maximum": 64 },
+        "glow_dy": { "type": "number", "minimum": -64, "maximum": 64 },
+        "glow_radius": { "type": "number", "minimum": 1, "maximum": 128 }
+      }
+    },
+    "backdropLayers": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "glows": {
+          "type": "array",
+          "maxItems": 8,
+          "items": { "$ref": "#/$defs/backdropGlow" }
+        },
+        "bands": { "$ref": "#/$defs/backdropBands" },
+        "grid": { "$ref": "#/$defs/backdropGrid" },
+        "tile_sprite": { "$ref": "#/$defs/backdropTileSprite" },
+        "scanlines": { "$ref": "#/$defs/backdropScanlines" },
+        "particles": { "$ref": "#/$defs/backdropParticles" },
+        "extra_particles": { "$ref": "#/$defs/backdropParticles" },
+        "creatures": {
+          "type": "array",
+          "maxItems": 8,
+          "items": { "$ref": "#/$defs/backdropCreature" }
+        }
+      }
+    },
+    "habitatExtra": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "id", "anchor", "dx", "dy_from_bottom", "flip_x", "draw_w", "draw_h", "frames", "period_ms"],
+          "properties": {
+            "kind": { "const": "swaying_kelp" },
+            "id": { "type": "string", "minLength": 1, "maxLength": 48 },
+            "anchor": { "type": "string", "enum": ["left", "right"] },
+            "dx": { "type": "number", "minimum": -256, "maximum": 256 },
+            "dy_from_bottom": { "type": "number", "minimum": 0, "maximum": 256 },
+            "flip_x": { "type": "boolean" },
+            "draw_w": { "type": "number", "minimum": 4, "maximum": 128 },
+            "draw_h": { "type": "number", "minimum": 4, "maximum": 128 },
+            "frames": {
+              "type": "array",
+              "minItems": 1,
+              "maxItems": 16,
+              "items": { "$ref": "#/$defs/safePngRelPath" }
+            },
+            "period_ms": { "type": "integer", "minimum": 100, "maximum": 60000 }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "id", "frames", "draw_w", "draw_h"],
+          "properties": {
+            "kind": { "const": "swimming_fish" },
+            "id": { "type": "string", "minLength": 1, "maxLength": 48 },
+            "frames": {
+              "type": "array",
+              "minItems": 2,
+              "maxItems": 2,
+              "items": { "$ref": "#/$defs/safePngRelPath" }
+            },
+            "draw_w": { "type": "number", "minimum": 4, "maximum": 128 },
+            "draw_h": { "type": "number", "minimum": 4, "maximum": 128 }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "web_id", "web_asset", "spider_id", "spider_frames", "silk_color"],
+          "properties": {
+            "kind": { "const": "corner_spider" },
+            "web_id": { "type": "string", "minLength": 1, "maxLength": 48 },
+            "web_asset": { "$ref": "#/$defs/safePngRelPath" },
+            "spider_id": { "type": "string", "minLength": 1, "maxLength": 48 },
+            "spider_frames": {
+              "type": "array",
+              "minItems": 2,
+              "maxItems": 2,
+              "items": { "$ref": "#/$defs/safePngRelPath" }
+            },
+            "silk_color": { "$ref": "#/$defs/colorValue" }
+          }
+        }
+      ]
+    },
+    "habitatDiorama": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["sky_stops", "ground_asset", "prop_left_frames", "prop_right_frames", "accent_color", "sub_color"],
+      "properties": {
+        "sky_stops": { "$ref": "#/$defs/colorStops3" },
+        "ground_asset": { "$ref": "#/$defs/safePngRelPath" },
+        "prop_left_frames": {
+          "type": "array",
+          "minItems": 2,
+          "maxItems": 2,
+          "items": { "$ref": "#/$defs/safePngRelPath" }
+        },
+        "prop_right_frames": {
+          "type": "array",
+          "minItems": 2,
+          "maxItems": 2,
+          "items": { "$ref": "#/$defs/safePngRelPath" }
+        },
+        "prop_left_period_ms": { "type": "integer", "minimum": 50, "maximum": 60000 },
+        "prop_right_period_ms": { "type": "integer", "minimum": 50, "maximum": 60000 },
+        "accent_color": { "$ref": "#/$defs/colorValue" },
+        "sub_color": { "$ref": "#/$defs/colorValue" },
+        "extras": {
+          "type": "array",
+          "maxItems": 8,
+          "items": { "$ref": "#/$defs/habitatExtra" }
+        }
+      }
+    },
+    "hallwaySconces": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["color", "x_positions", "y_norm", "radius", "period_ms"],
+      "properties": {
+        "color": { "$ref": "#/$defs/colorValue" },
+        "x_positions": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 8,
+          "items": { "type": "number", "minimum": 0, "maximum": 300 }
+        },
+        "y_norm": { "type": "number", "minimum": 0, "maximum": 1 },
+        "radius": { "type": "number", "minimum": 1, "maximum": 64 },
+        "period_ms": { "type": "integer", "minimum": 100, "maximum": 60000 }
+      }
+    },
+    "ornamentGlow": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["dx", "dy", "radius", "stops"],
+      "properties": {
+        "dx": { "type": "number", "minimum": -128, "maximum": 128 },
+        "dy": { "type": "number", "minimum": -128, "maximum": 128 },
+        "radius": { "type": "number", "minimum": 1, "maximum": 128 },
+        "stops": { "$ref": "#/$defs/colorStops3" },
+        "pulse_period_ms": { "type": "integer", "minimum": 100, "maximum": 60000 },
+        "pulse_mode": { "type": "string", "enum": ["static", "step3", "sine", "wave6"] },
+        "min_scale": { "type": "number", "minimum": 0.1, "maximum": 2.0 },
+        "amp_scale": { "type": "number", "minimum": 0.0, "maximum": 2.0 },
+        "min_alpha": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+        "amp_alpha": { "type": "number", "minimum": 0.0, "maximum": 1.0 }
+      }
+    },
+    "ornamentKind": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "frames", "draw_w", "draw_h"],
+          "properties": {
+            "kind": { "const": "sprite" },
+            "frames": {
+              "type": "array",
+              "minItems": 1,
+              "maxItems": 16,
+              "items": { "$ref": "#/$defs/safePngRelPath" }
+            },
+            "draw_w": { "type": "number", "minimum": 1, "maximum": 512 },
+            "draw_h": { "type": "number", "minimum": 1, "maximum": 512 },
+            "stretch_to_width": { "type": "boolean" },
+            "width_pad": { "type": "number", "minimum": -64, "maximum": 64 },
+            "period_ms": { "type": "integer", "minimum": 50, "maximum": 60000 },
+            "jitter_pct": { "type": "integer", "minimum": 0, "maximum": 50 },
+            "sway_px": { "type": "number", "minimum": 0, "maximum": 32 },
+            "sway_period_ms": { "type": "integer", "minimum": 100, "maximum": 60000 },
+            "glow": { "$ref": "#/$defs/ornamentGlow" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "asset", "draw_w", "draw_h", "inset"],
+          "properties": {
+            "kind": { "const": "four_corners_sprite" },
+            "asset": { "$ref": "#/$defs/safePngRelPath" },
+            "draw_w": { "type": "number", "minimum": 1, "maximum": 64 },
+            "draw_h": { "type": "number", "minimum": 1, "maximum": 64 },
+            "inset": { "type": "number", "minimum": 0, "maximum": 64 }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "asset", "swag_w", "swag_h"],
+          "properties": {
+            "kind": { "const": "tiled_banner" },
+            "asset": { "$ref": "#/$defs/safePngRelPath" },
+            "swag_w": { "type": "number", "minimum": 8, "maximum": 256 },
+            "swag_h": { "type": "number", "minimum": 4, "maximum": 128 },
+            "bulb_colors": {
+              "type": "array",
+              "minItems": 1,
+              "maxItems": 8,
+              "items": { "$ref": "#/$defs/colorValue" }
+            },
+            "bulb_period_ms": { "type": "integer", "minimum": 100, "maximum": 60000 },
+            "star_color": { "$ref": "#/$defs/colorValue" },
+            "star_period_ms": { "type": "integer", "minimum": 100, "maximum": 60000 }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "bg", "border", "leds"],
+          "properties": {
+            "kind": { "const": "led_bank" },
+            "bg": { "$ref": "#/$defs/colorValue" },
+            "border": { "$ref": "#/$defs/colorValue" },
+            "leds": {
+              "type": "array",
+              "minItems": 1,
+              "maxItems": 8,
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["color", "period_ms"],
+                "properties": {
+                  "color": { "$ref": "#/$defs/colorValue" },
+                  "period_ms": { "type": "integer", "minimum": 100, "maximum": 60000 }
+                }
+              }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "pin_color", "border_color", "charms"],
+          "properties": {
+            "kind": { "const": "keycap_charms" },
+            "pin_color": { "$ref": "#/$defs/colorValue" },
+            "border_color": { "$ref": "#/$defs/colorValue" },
+            "charms": {
+              "type": "array",
+              "minItems": 1,
+              "maxItems": 8,
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["bg", "fg"],
+                "properties": {
+                  "label": { "type": "string", "minLength": 1, "maxLength": 4 },
+                  "icon": { "type": "string", "enum": ["cmd"] },
+                  "bg": { "$ref": "#/$defs/colorValue" },
+                  "fg": { "$ref": "#/$defs/colorValue" }
+                }
+              }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "color", "period_ms"],
+          "properties": {
+            "kind": { "const": "sonar_beacon" },
+            "color": { "$ref": "#/$defs/colorValue" },
+            "period_ms": { "type": "integer", "minimum": 100, "maximum": 60000 }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "bg", "border", "heart_asset", "coin_asset", "led_color", "led_period_ms"],
+          "properties": {
+            "kind": { "const": "arcade_hud" },
+            "bg": { "$ref": "#/$defs/colorValue" },
+            "border": { "$ref": "#/$defs/colorValue" },
+            "heart_asset": { "$ref": "#/$defs/safePngRelPath" },
+            "coin_asset": { "$ref": "#/$defs/safePngRelPath" },
+            "led_color": { "$ref": "#/$defs/colorValue" },
+            "led_period_ms": { "type": "integer", "minimum": 100, "maximum": 60000 }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "frames", "corner_flip_x", "span_x_mode", "span_x_param", "span_x_max", "drop_y", "sprite_w", "sprite_h", "silk_color"],
+          "properties": {
+            "kind": { "const": "roaming_spider" },
+            "frames": {
+              "type": "array",
+              "minItems": 2,
+              "maxItems": 2,
+              "items": { "$ref": "#/$defs/safePngRelPath" }
+            },
+            "corner_flip_x": { "type": "boolean" },
+            "span_x_mode": { "type": "string", "enum": ["width_minus", "width_frac"] },
+            "span_x_param": { "type": "number", "minimum": 0, "maximum": 512 },
+            "span_x_max": { "type": "number", "minimum": 0, "maximum": 512 },
+            "drop_y": { "type": "number", "minimum": 0, "maximum": 256 },
+            "sprite_w": { "type": "number", "minimum": 4, "maximum": 128 },
+            "sprite_h": { "type": "number", "minimum": 4, "maximum": 128 },
+            "silk_color": { "$ref": "#/$defs/colorValue" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "color", "shadow_color"],
+          "properties": {
+            "kind": { "const": "gutter_petals" },
+            "color": { "$ref": "#/$defs/colorValue" },
+            "shadow_color": { "$ref": "#/$defs/colorValue" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "color", "period_ms", "x_fracs"],
+          "properties": {
+            "kind": { "const": "modal_petals" },
+            "color": { "$ref": "#/$defs/colorValue" },
+            "period_ms": { "type": "integer", "minimum": 100, "maximum": 60000 },
+            "x_fracs": {
+              "type": "array",
+              "minItems": 1,
+              "maxItems": 16,
+              "items": { "type": "number", "minimum": 0, "maximum": 1 }
+            }
+          }
+        }
+      ]
+    },
+    "ornamentPlacement": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "target", "anchor", "spec"],
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 48 },
+        "target": {
+          "type": "string",
+          "enum": ["top_bar", "left_rail", "main_term", "right_panel", "modal"]
+        },
+        "anchor": {
+          "type": "string",
+          "enum": ["tl", "tr", "bl", "br", "top_span", "bottom_span", "rect"]
+        },
+        "dx": { "type": "number", "minimum": -1024, "maximum": 1024 },
+        "dy": { "type": "number", "minimum": -1024, "maximum": 1024 },
+        "flip_x": { "type": "boolean" },
+        "spec": { "$ref": "#/$defs/ornamentKind" }
+      }
     }
   }
 }

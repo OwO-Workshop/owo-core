@@ -186,7 +186,7 @@ class Activation(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             edge.link_binary(bad, 'owo-mux', bad_exe)
 
-    def test_stage_core_builds_embedded_assets_packages_both_apps_and_refreshes_manifests(self):
+    def test_stage_core_stages_runtime_packs_without_embedded_assets_and_refreshes_manifests(self):
         with tempfile.TemporaryDirectory(dir=self.root) as tmp:
             source = Path(tmp) / 'source'
             release_bins = source / 'target/release'
@@ -219,6 +219,14 @@ class Activation(unittest.TestCase):
             (dest / 'OwO Buddy.app/Contents').mkdir(parents=True)
             (dest / 'OwO Buddy.app/Contents/stale').write_text('old')
 
+            for biome_id in ('ancient-temple', 'space'):
+                bdir = source / 'spec/packs/biomes' / biome_id
+                (bdir / 'assets').mkdir(parents=True)
+                (bdir / 'biome.json').write_text(json.dumps({'schema': 'owo.biome-pack.v2', 'id': biome_id}))
+                (bdir / 'assets/ground.png').write_bytes(b'\x89PNG\r\n\x1a\n')
+            live_home = self.root / 'owo-home'
+            live_home.mkdir()
+
             commands = []
 
             def fake_run(args, **kwargs):
@@ -230,7 +238,20 @@ class Activation(unittest.TestCase):
 
             cargo_cmds = [c for c in commands if c[0] == 'cargo']
             self.assertEqual(len(cargo_cmds), 1)
-            self.assertIn('owo-mux/embedded-fun-assets', cargo_cmds[0])
+            self.assertNotIn('owo-mux/embedded-fun-assets', cargo_cmds[0])
+            self.assertTrue((dest / 'share/owo/packs/biomes/ancient-temple/biome.json').is_file())
+            edge.sync_live_packs(dest, live_home)
+            self.assertTrue((live_home / 'packs/biomes/ancient-temple/biome.json').is_file())
+            self.assertTrue((live_home / 'packs/biomes/space/assets/ground.png').is_file())
+            # Reject symlinked parent packs directory fail-closed without leaving temp dirs.
+            bad_home = self.root / 'bad-owo-home'
+            bad_home.mkdir()
+            outside = self.root / 'outside-packs'
+            outside.mkdir()
+            (bad_home / 'packs').symlink_to(outside)
+            with self.assertRaises(RuntimeError):
+                edge.sync_live_packs(dest, bad_home)
+            self.assertFalse(any(outside.iterdir()))
             self.assertTrue((dest / 'libexec/owo-buddy-app').samefile(dest / 'owo-buddy-app'))
             self.assertTrue((dest / 'libexec/owo-mux').samefile(dest / 'owo-mux'))
             self.assertFalse((dest / 'OwO Buddy.app/Contents/stale').exists())

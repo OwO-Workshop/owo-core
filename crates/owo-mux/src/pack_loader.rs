@@ -111,6 +111,56 @@ pub fn load_runtime_packs(
     report
 }
 
+/// Validates and registers a single biome pack directory (`biome.json` + PNG assets) into
+/// `palette_registry` and [`crate::biome_art`]. Fails closed without mutating LKG on error.
+pub fn load_biome_pack_dir(
+    dir: &Path,
+    palette_registry: &mut PaletteRegistry,
+) -> Result<String, String> {
+    let validated = owo_packs::load_pack(dir).map_err(|e| {
+        let msg = format!("{}: {e}", dir.display());
+        eprintln!("owo-mux: failed to load biome pack ({msg})");
+        msg
+    })?;
+    let PackManifest::Biome(biome) = validated.manifest else {
+        let msg = format!("{}: expected biome pack manifest", dir.display());
+        eprintln!("owo-mux: failed to load biome pack ({msg})");
+        return Err(msg);
+    };
+    let desc = biome_pack_to_descriptor(&biome).map_err(|e| {
+        let msg = format!("{}: palette conversion failed ({e})", dir.display());
+        eprintln!("owo-mux: failed to load biome pack ({msg})");
+        msg
+    })?;
+    crate::biome_art::register_runtime_biome(dir, &biome, desc.clone()).map_err(|e| {
+        let msg = format!("{}: artwork load failed ({e})", dir.display());
+        eprintln!("owo-mux: failed to load biome pack ({msg})");
+        msg
+    })?;
+    let id = desc.id.clone();
+    palette_registry.register_descriptor(desc);
+    Ok(id)
+}
+
+/// Loads all valid buddy packs found directly under `buddies_root` (e.g. `spec/buddies/` or
+/// `$OWO_HOME/buddy/global/buddies/`) into `buddy_catalog`. Returns count loaded.
+pub fn load_buddy_packs_from_dir(
+    buddies_root: &Path,
+    pack_rev: u64,
+    buddy_catalog: &mut BuddyCatalog,
+) -> usize {
+    let mut dummy_reg = PaletteRegistry::new();
+    let mut report = RuntimePackLoadReport::default();
+    for dir in collect_pack_dirs(buddies_root, 1, &mut report.notices) {
+        if has_any_manifest(&dir) {
+            load_validated_pack_dir(&dir, pack_rev, &mut dummy_reg, buddy_catalog, &mut report);
+        } else {
+            load_legacy_buddy_sheet_dir(&dir, pack_rev, buddy_catalog, &mut report);
+        }
+    }
+    report.buddies_loaded
+}
+
 /// Loads a single validated buddy sprite sheet for `buddy_id` from `$OWO_HOME/packs/` or
 /// `$OWO_HOME/buddy/global/buddies/<buddy_id>/` using fail-closed `O_NOFOLLOW` I/O.
 #[must_use]
@@ -254,7 +304,9 @@ fn load_validated_pack_dir(
     let validated = match owo_packs::load_pack(dir) {
         Ok(v) => v,
         Err(err) => {
-            report.notices.push(format!("{}: {err}", dir.display()));
+            let notice = format!("{}: {err}", dir.display());
+            eprintln!("owo-mux: rejecting invalid runtime pack ({notice})");
+            report.notices.push(notice);
             return;
         }
     };
@@ -262,6 +314,12 @@ fn load_validated_pack_dir(
     match validated.manifest {
         PackManifest::Biome(biome) => match biome_pack_to_descriptor(&biome) {
             Ok(desc) => {
+                if let Err(err) = crate::biome_art::register_runtime_biome(dir, &biome, desc.clone()) {
+                    let notice = format!("{}: artwork load failed ({err})", dir.display());
+                    eprintln!("owo-mux: rejecting biome pack ({notice})");
+                    report.notices.push(notice);
+                    return;
+                }
                 let kind = desc.kind;
                 palette_registry.register_descriptor(desc);
                 match kind {
@@ -275,10 +333,9 @@ fn load_validated_pack_dir(
                 }
             }
             Err(err) => {
-                report.notices.push(format!(
-                    "{}: palette conversion failed ({err})",
-                    dir.display()
-                ));
+                let notice = format!("{}: palette conversion failed ({err})", dir.display());
+                eprintln!("owo-mux: rejecting biome pack ({notice})");
+                report.notices.push(notice);
             }
         },
         PackManifest::Buddy(buddy) => {
@@ -469,9 +526,9 @@ fn biome_pack_to_descriptor(biome: &BiomePack) -> Result<PaletteDescriptor, Pale
         bg,
         panel: surface,
         panel_2: opt_color(&p.panel2, chrome)?,
-        term_bg: bg,
+        term_bg: opt_color(&p.term_bg, bg)?,
         border,
-        border_hi: accent,
+        border_hi: opt_color(&p.border_hi, accent)?,
         text,
         muted,
         accent,
@@ -480,7 +537,7 @@ fn biome_pack_to_descriptor(biome: &BiomePack) -> Result<PaletteDescriptor, Pale
         warn: opt_color(&p.warn, base.warn)?,
         err: opt_color(&p.err, base.err)?,
         idle: opt_color(&p.idle, muted)?,
-        surface,
+        surface: if kind == PaletteKind::Fun { bg } else { surface },
         chrome,
         swatch: accent,
         glow,
@@ -490,21 +547,28 @@ fn biome_pack_to_descriptor(biome: &BiomePack) -> Result<PaletteDescriptor, Pale
         shadow_alpha,
     };
 
-    let tag = biome
-        .backdrop_fx
-        .as_ref()
-        .map(|fx| format!("{:?}", fx.preset).to_ascii_uppercase())
-        .unwrap_or_else(|| {
-            if kind == PaletteKind::Fun {
-                "CUSTOM BIOME".to_owned()
-            } else {
-                "CUSTOM BORING".to_owned()
-            }
-        });
+    let tag = biome.tag.clone().unwrap_or_else(|| {
+        biome
+            .backdrop_fx
+            .as_ref()
+            .map(|fx| format!("{:?}", fx.preset).to_ascii_uppercase())
+            .unwrap_or_else(|| {
+                if kind == PaletteKind::Fun {
+                    "CUSTOM BIOME".to_owned()
+                } else {
+                    "CUSTOM BORING".to_owned()
+                }
+            })
+    });
+
+    let short_label = biome
+        .short_label
+        .clone()
+        .unwrap_or_else(|| biome.name.clone());
 
     Ok(PaletteDescriptor {
         id: biome.id.clone(),
-        short_label: biome.name.clone(),
+        short_label,
         label: biome.name.clone(),
         tag,
         kind,
@@ -513,7 +577,7 @@ fn biome_pack_to_descriptor(biome: &BiomePack) -> Result<PaletteDescriptor, Pale
 }
 
 /// Parses `#RRGGBB`, `#RRGGBBAA`, or CSS `rgba(r, g, b, a)` (supported by `owo-packs`).
-fn parse_pack_color(raw: &str) -> Result<ColorRgba, PaletteError> {
+pub(crate) fn parse_pack_color(raw: &str) -> Result<ColorRgba, PaletteError> {
     let trimmed = raw.trim();
     if trimmed.starts_with('#') {
         return parse_hex_rgba(trimmed);
@@ -679,13 +743,18 @@ fn parse_safe_rel_components(rel: &str) -> Result<Vec<CString>, String> {
 
 /// Walks `rel` under `root` component-by-component with `openat(..., O_NOFOLLOW)` so neither
 /// the root, intermediate directories, nor leaf file can traverse a symlink (TOCTOU-safe).
-fn read_rel_regular_file_nofollow(
+pub(crate) fn read_rel_regular_file_nofollow(
     root: &Path,
     rel: &str,
     max_bytes: usize,
 ) -> Result<Vec<u8>, String> {
     let segs = parse_safe_rel_components(rel)?;
-    let c_root = CString::new(root.as_os_str().as_bytes())
+    // Strip trailing `/` bytes so POSIX/macOS `O_NOFOLLOW` never follows a symlinked root dir.
+    let mut root_bytes = root.as_os_str().as_bytes();
+    while root_bytes.len() > 1 && root_bytes.ends_with(b"/") {
+        root_bytes = &root_bytes[..root_bytes.len() - 1];
+    }
+    let c_root = CString::new(root_bytes)
         .map_err(|_| "root path contains interior NUL byte".to_owned())?;
     // SAFETY: `c_root` is a valid NUL-terminated path passed to POSIX `open(2)`.
     let root_fd = unsafe {
@@ -706,7 +775,7 @@ fn read_rel_regular_file_nofollow(
     for (idx, seg) in segs.iter().enumerate() {
         let is_last = idx == last_idx;
         let flags = if is_last {
-            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK
         } else {
             libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC
         };
@@ -734,7 +803,7 @@ fn read_rel_regular_file_nofollow(
     Err(format!("asset path '{rel}' did not resolve to a file"))
 }
 
-/// Opens a regular file fail-closed with `O_RDONLY | O_NOFOLLOW` and enforces `max_bytes`.
+/// Opens a regular file fail-closed with `O_RDONLY | O_NOFOLLOW | O_NONBLOCK` and enforces `max_bytes`.
 pub(crate) fn read_regular_file_nofollow(path: &Path, max_bytes: usize) -> Result<Vec<u8>, String> {
     let c_path = CString::new(path.as_os_str().as_bytes())
         .map_err(|_| "path contains interior NUL byte".to_owned())?;
@@ -742,7 +811,7 @@ pub(crate) fn read_regular_file_nofollow(path: &Path, max_bytes: usize) -> Resul
     let fd = unsafe {
         libc::open(
             c_path.as_ptr(),
-            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
         )
     };
     if fd < 0 {
@@ -754,7 +823,7 @@ pub(crate) fn read_regular_file_nofollow(path: &Path, max_bytes: usize) -> Resul
     read_bounded_regular_file(file, max_bytes)
 }
 
-fn read_bounded_regular_file(mut file: File, max_bytes: usize) -> Result<Vec<u8>, String> {
+fn read_bounded_regular_file(file: File, max_bytes: usize) -> Result<Vec<u8>, String> {
     let meta = file.metadata().map_err(|e| format!("fstat failed: {e}"))?;
     if !meta.is_file() {
         return Err("not a regular file".to_owned());
@@ -765,8 +834,10 @@ fn read_bounded_regular_file(mut file: File, max_bytes: usize) -> Result<Vec<u8>
             meta.len()
         ));
     }
-    let mut buf = Vec::with_capacity(meta.len() as usize);
-    file.read_to_end(&mut buf)
+    let cap = (max_bytes as u64).saturating_add(1);
+    let mut buf = Vec::with_capacity((meta.len() as usize).min(max_bytes));
+    file.take(cap)
+        .read_to_end(&mut buf)
         .map_err(|e| format!("read failed: {e}"))?;
     if buf.len() > max_bytes {
         return Err(format!("file size {} exceeds limit {max_bytes}", buf.len()));

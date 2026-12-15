@@ -494,7 +494,7 @@ impl HabitatBridgeState {
         };
         let mut canvas = SlotCanvas::new(MuxSlotId::HabitatStrip.as_str(), bounds);
         let active_buddy_id = "owo_bot".to_owned();
-        if owo_home.is_some() || cfg!(feature = "embedded-fun-assets") {
+        if owo_home.is_some() {
             let _ = load_habitat_atlas(&mut canvas, owo_home.as_deref(), &active_buddy_id, 1);
         }
         Self {
@@ -2102,7 +2102,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                     return;
                 }
             }
-            let loaded = if self.owo_home.is_some() || cfg!(feature = "embedded-fun-assets") {
+            let loaded = if self.owo_home.is_some() {
                 load_buddy_sprite_sheet(self.owo_home.as_deref(), &buddy_id, rev).ok()
             } else {
                 self.shell.buddy_catalog().sheet_for_id(&buddy_id)
@@ -8998,6 +8998,10 @@ mod tests {
             "Boring boot must emit 0 backdrop/ornament quads and 0 glows"
         );
 
+        let _ = crate::pack_loader::load_biome_pack_dir(
+            &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../spec/packs/biomes/deep-ocean"),
+            rt.shell_mut().palette_registry_mut(),
+        )?;
         let _ = rt.apply_config_map(
             json!({ "display.mode": "fun", "display.biome": "deep-ocean", "display.audio": true })
                 .as_object()
@@ -9012,15 +9016,6 @@ mod tests {
             fun_scene.quads.iter().any(|q| q.kind == "habitat_ambient"),
             "Fun mode must render SlotCanvas ambient descriptor inside HabitatStrip"
         );
-        #[cfg(feature = "embedded-fun-assets")]
-        assert!(
-            fun_scene
-                .sprites
-                .iter()
-                .any(|s| s.tex_w == 64 && s.tex_h == 64),
-            "Fun mode must emit real 64x64 buddy sprites decoded from 512x256 PNG-32 sheets"
-        );
-        #[cfg(not(feature = "embedded-fun-assets"))]
         assert!(
             !fun_scene
                 .sprites
@@ -9733,6 +9728,10 @@ mod tests {
         )?
         .with_owo_home(tmp_home.clone());
 
+        let _ = crate::pack_loader::load_biome_pack_dir(
+            &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../spec/packs/biomes/ancient-temple"),
+            rt.shell_mut().palette_registry_mut(),
+        )?;
         let fun_cfg = json!({
             "display.mode": "fun",
             "display.biome": "ancient-temple",

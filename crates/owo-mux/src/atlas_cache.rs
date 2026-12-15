@@ -1181,26 +1181,6 @@ impl<'a> BuddyStyle<'a> {
     }
 }
 
-#[cfg(feature = "embedded-fun-assets")]
-const EMBEDDED_BUDDY_SHEETS: [&[u8]; 16] = [
-    include_bytes!("../../../spec/buddies/pincer/sheet.png"),
-    include_bytes!("../../../spec/buddies/owo_bot/sheet.png"),
-    include_bytes!("../../../spec/buddies/neko/sheet.png"),
-    include_bytes!("../../../spec/buddies/clack/sheet.png"),
-    include_bytes!("../../../spec/buddies/pip/sheet.png"),
-    include_bytes!("../../../spec/buddies/hex/sheet.png"),
-    include_bytes!("../../../spec/buddies/spark/sheet.png"),
-    include_bytes!("../../../spec/buddies/wisp/sheet.png"),
-    include_bytes!("../../../spec/buddies/hoot/sheet.png"),
-    include_bytes!("../../../spec/buddies/squid/sheet.png"),
-    include_bytes!("../../../spec/buddies/sprout/sheet.png"),
-    include_bytes!("../../../spec/buddies/byte/sheet.png"),
-    include_bytes!("../../../spec/buddies/moth/sheet.png"),
-    include_bytes!("../../../spec/buddies/bolt/sheet.png"),
-    include_bytes!("../../../spec/buddies/shell/sheet.png"),
-    include_bytes!("../../../spec/buddies/cloud/sheet.png"),
-];
-
 /// Owned metadata for a canonical or runtime-loaded buddy entry.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BuddyEntryMeta {
@@ -1220,12 +1200,8 @@ type RuntimeFrameMap = HashMap<(String, u32), (u32, u32, Arc<Vec<u8>>)>;
 
 /// Fast cached catalog of OwO Buddy RGBA8 PNG-32 sprite sheets.
 ///
-/// - Supports dynamically registered runtime buddies from `$OWO_HOME/packs/` and
-///   `$OWO_HOME/buddy/global/buddies/` (always taking precedence over built-in fallbacks).
-/// - In default Boring builds (`not(feature = "embedded-fun-assets")`), ships ZERO embedded
-///   PNG bytes and starts empty until runtime packs are loaded from disk (`CHARTER.md` §5).
-/// - When `feature = "embedded-fun-assets"` is enabled, falls back to the 16 embedded
-///   `spec/buddies/<id>/sheet.png` sheets for showcase/dev builds.
+/// - Loads runtime buddy packs from `$OWO_HOME/packs/` and `$OWO_HOME/buddy/global/buddies/`.
+/// - Ships ZERO embedded PNG bytes and starts empty until runtime packs are loaded from disk (`CHARTER.md` §5).
 #[derive(Debug)]
 pub struct BuddyCatalog {
     owo_home: Option<PathBuf>,
@@ -1253,16 +1229,15 @@ impl BuddyCatalog {
 
     /// Constructs an empty [`BuddyCatalog`] with no pre-configured disk root.
     ///
-    /// In default Boring builds (`not(feature = "embedded-fun-assets")`), [`Self::is_empty`] is
-    /// `true` until runtime packs are registered via [`Self::register_runtime_buddy`].
+    /// [`Self::is_empty`] is `true` until runtime packs are registered via
+    /// [`Self::register_runtime_buddy`].
     #[must_use]
     pub fn new_empty() -> Self {
         Self::load_from_dir(None)
     }
 
     /// Constructs a [`BuddyCatalog`] that checks `owo_home/buddy/global/buddies/<id>/sheet.png`
-    /// (strictly `O_NOFOLLOW`), falling back to embedded sheets only when
-    /// `feature = "embedded-fun-assets"` is enabled.
+    /// (strictly `O_NOFOLLOW`), with zero embedded PNG fallbacks.
     #[must_use]
     pub fn load_from_dir(owo_home: Option<&Path>) -> Self {
         Self {
@@ -1326,7 +1301,7 @@ impl BuddyCatalog {
         self.runtime.read().map_or(0, |g| g.len())
     }
 
-    /// Returns `true` when zero buddies are available (no runtime packs and no embedded sheets).
+    /// Returns `true` when zero runtime buddy packs are loaded.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.len() == 0
@@ -1335,46 +1310,22 @@ impl BuddyCatalog {
     /// Number of buddies currently available in this catalog.
     #[must_use]
     pub fn len(&self) -> usize {
-        #[cfg(feature = "embedded-fun-assets")]
-        {
-            let extra = self.runtime.read().map_or(0, |g| {
-                g.iter()
-                    .filter(|r| Self::spec(&r.meta.id).is_none())
-                    .count()
-            });
-            ALL_BUDDIES.len() + extra
-        }
-        #[cfg(not(feature = "embedded-fun-assets"))]
-        {
-            self.runtime_buddy_count()
-        }
+        self.runtime_buddy_count()
     }
 
-    /// Returns `true` if `buddy_id` is registered (either as a runtime pack or embedded buddy).
+    /// Returns `true` if `buddy_id` is registered as a runtime pack.
     #[must_use]
     pub fn has_buddy(&self, buddy_id: &str) -> bool {
-        let in_runtime = self
-            .runtime
+        self.runtime
             .read()
             .ok()
-            .is_some_and(|g| g.iter().any(|r| r.meta.id == buddy_id));
-        in_runtime || (cfg!(feature = "embedded-fun-assets") && Self::spec(buddy_id).is_some())
+            .is_some_and(|g| g.iter().any(|r| r.meta.id == buddy_id))
     }
 
-    /// Returns ordered metadata for all currently available buddies (embedded + runtime packs).
+    /// Returns ordered metadata for all currently available runtime buddies.
     #[must_use]
     pub fn all_entries(&self) -> Vec<BuddyEntryMeta> {
         let mut out: Vec<BuddyEntryMeta> = Vec::new();
-        #[cfg(feature = "embedded-fun-assets")]
-        {
-            for spec in ALL_BUDDIES {
-                out.push(BuddyEntryMeta {
-                    id: spec.id.to_owned(),
-                    title: spec.title.to_owned(),
-                    tagline: spec.tagline.to_owned(),
-                });
-            }
-        }
         if let Ok(guard) = self.runtime.read() {
             for rec in guard.iter() {
                 if let Some(existing) = out.iter_mut().find(|e| e.id == rec.meta.id) {
@@ -1387,7 +1338,7 @@ impl BuddyCatalog {
         out
     }
 
-    /// Looks up metadata for `buddy_id` across runtime packs and (when enabled) embedded buddies.
+    /// Looks up metadata for `buddy_id` across loaded runtime buddy packs (falling back to spec defaults).
     #[must_use]
     pub fn entry_meta(&self, buddy_id: &str) -> Option<BuddyEntryMeta> {
         if let Ok(guard) = self.runtime.read() {
@@ -1440,16 +1391,7 @@ impl BuddyCatalog {
                     }
                 }
             }
-            #[cfg(feature = "embedded-fun-assets")]
-            {
-                let embedded = EMBEDDED_BUDDY_SHEETS.get(idx)?;
-                let (w, h, rgba) = decode_png_rgba(embedded).ok()?;
-                AtlasSpriteSheet::new_grid(spec.id, 0, w, h, 8, 4, rgba).ok()
-            }
-            #[cfg(not(feature = "embedded-fun-assets"))]
-            {
-                None
-            }
+            None
         })
         .as_ref()
     }

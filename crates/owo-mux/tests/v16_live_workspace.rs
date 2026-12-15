@@ -2,6 +2,8 @@
 //! (`OwO-Workshop/owo-core-v2#95`, Pillar 6 Truthful Omission) while preserving
 //! `with_v16_demo_workspace()` visual regression parity.
 
+mod common;
+
 use std::fs;
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
@@ -2538,7 +2540,6 @@ fn ticket_118_close_session_emits_pty_close_action_on_both_hold_paths() -> TestR
     Ok(())
 }
 
-#[cfg(feature = "embedded-fun-assets")]
 #[test]
 fn ticket_118_workspace_snapshot_roundtrip_and_live_merge_drops_closed_sessions() -> TestResult {
     use owo_mux::px_icon::{BuddyAccessory, BuddyHat};
@@ -2552,6 +2553,7 @@ fn ticket_118_workspace_snapshot_roundtrip_and_live_merge_drops_closed_sessions(
         true,
         None,
     )?;
+    common::load_shipped_packs_into_shell(rt.shell_mut());
 
     // Configure display + workspace state.
     let _ = rt.apply_config_map(
@@ -2720,7 +2722,6 @@ fn ticket_118_workspace_snapshot_roundtrip_and_live_merge_drops_closed_sessions(
     Ok(())
 }
 
-#[cfg(feature = "embedded-fun-assets")]
 #[test]
 fn ticket_118_e2e_hub_server_and_ptyd_persist_restore_and_close_pty() -> TestResult {
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -2740,6 +2741,7 @@ fn ticket_118_e2e_hub_server_and_ptyd_persist_restore_and_close_pty() -> TestRes
     use owod::hub::{HubConfig, HubServer, MicrokernelHub};
 
     let tmp = make_temp_dir("owo-118-e2e")?;
+    common::stage_shipped_packs_in_owo_home(&tmp)?;
     let sock_path = tmp.join("owod.sock");
 
     // 1. Start real `owod` HubServer backed by SQLite `owo.db` and real `owo-ptyd` daemon.
@@ -4186,6 +4188,7 @@ fn ticket_197_fun_startup_seeds_missing_display_config_and_broadcasts_changed() 
     );
 
     // 1. Boot Mux #1 with `--fun` (`display.mode = "fun"`) against an empty owod config_kv.
+    common::stage_shipped_packs_in_owo_home(&tmp)?;
     let mut rt1_raw = MuxRuntime::new_live(
         UptimeClock::new(),
         MetalOffscreenTarget::new()?,
@@ -4256,11 +4259,7 @@ fn ticket_197_fun_startup_seeds_missing_display_config_and_broadcasts_changed() 
     assert!(loop1_res.is_ok(), "Mux #1 loop failed: {loop1_res:?}");
 
     // 2. Explicit `--fun` overrides stored `display.mode = "boring"` while preserving persisted palette/biome.
-    let persisted_biome = if cfg!(feature = "embedded-fun-assets") {
-        "sakura-shrine"
-    } else {
-        DEFAULT_FUN_BIOME
-    };
+    let persisted_biome = "sakura-shrine";
     let _ = write_owod_global_config(
         &sock_path,
         "owo-197-setup",
@@ -5553,6 +5552,7 @@ fn ticket_212_buddy_ambient_projects_quips_ttl_markers_sleeping_stats_and_brain_
         true,
         None,
     )?;
+    common::load_shipped_packs_into_shell(rt.shell_mut());
     let mut fun_cfg = Map::new();
     fun_cfg.insert("display.mode".into(), Value::String("fun".into()));
     let _ = rt.apply_config_map(&fun_cfg)?;
@@ -5780,6 +5780,7 @@ fn ticket_212_buddy_brain_syncs_via_config_set_and_restores_on_startup() -> Test
     use owod::hub::{HubConfig, HubServer, MicrokernelHub};
 
     let tmp = make_temp_dir("owo-212-brain")?;
+    common::stage_shipped_packs_in_owo_home(&tmp)?;
     let sock_path = tmp.join("owod.sock");
     let hub_dir = tmp.join("hub");
     fs::create_dir_all(&hub_dir)?;
@@ -5993,6 +5994,7 @@ fn ticket_212_real_buddy_rpcs_select_equip_care_animate_dispatch_over_owod() -> 
 
     // 2. End-to-end dispatch over real owod HubServer to a mock `buddy` service peer.
     let tmp = make_temp_dir("owo-212-rpcs")?;
+    common::stage_shipped_packs_in_owo_home(&tmp)?;
     // Base builds have no embedded buddies. Install the picker target in this test's home.
     let neko = tmp.join("buddy/global/buddies/neko");
     fs::create_dir_all(&neko)?;
@@ -7065,6 +7067,7 @@ fn ticket_224_mux_buddy_reactions_prompt_output_actions_right_panel_and_owod_loo
         true,
         Some(tmp.clone()),
     )?;
+    common::load_shipped_packs_into_shell(mux_rt.shell_mut());
     mux_rt.shell_mut().set_buddy_installed(true);
     mux_rt.shell_mut().set_display_mode(DisplayMode::Fun);
     mux_rt.shell_mut().right_panel_mut().is_open = true;
@@ -7808,7 +7811,6 @@ fn ticket_243_ui_session_and_folder_crud_emits_exact_ptyd_actions() -> TestResul
     Ok(())
 }
 
-#[cfg(feature = "embedded-fun-assets")]
 #[test]
 fn ticket_243_ptyd_authoritative_sync_beats_persisted_workspace_and_prev_names() -> TestResult {
     use owo_mux::px_icon::{BuddyAccessory, BuddyHat};
@@ -7821,6 +7823,7 @@ fn ticket_243_ptyd_authoritative_sync_beats_persisted_workspace_and_prev_names()
         true,
         None,
     )?;
+    common::load_shipped_packs_into_shell(rt.shell_mut());
 
     // Seed stale PersistedMuxWorkspace with conflicting names/folders plus UI presentation metadata.
     let _ = rt.apply_config_map(
@@ -7968,7 +7971,6 @@ fn ticket_243_ptyd_authoritative_sync_beats_persisted_workspace_and_prev_names()
     Ok(())
 }
 
-#[cfg(feature = "embedded-fun-assets")]
 #[test]
 fn ticket_243_e2e_external_rename_folder_sync_and_close_all_never_respawns_zsh() -> TestResult {
     use std::sync::atomic::{AtomicBool, Ordering};

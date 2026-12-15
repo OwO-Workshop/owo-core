@@ -26,34 +26,14 @@ pub const BUDDY_SERVICE_ID: &str = "buddy";
 /// Hard upper bound on `voice_prompt` character length (`v2-master.md` §4.4).
 pub const MAX_VOICE_PROMPT_CHARS: usize = 280;
 
-/// Canonical 10 built-in Variant `#16` Fun biome slugs always available in `buddy.ask`.
-pub const BUILTIN_BIOME_IDS: &[&str] = &[
-    "ancient-temple",
-    "space",
-    "christmas",
-    "cozy-studio",
-    "deep-ocean",
-    "sakura-shrine",
-    "cyber-arcade",
-    "enchanted-forest",
-    "fourth-of-july",
-    "halloween",
-];
-
-/// Backwards-compatible alias for [`BUILTIN_BIOME_IDS`].
-pub const KNOWN_BIOMES: &[&str] = BUILTIN_BIOME_IDS;
-
-/// Unions [`BUILTIN_BIOME_IDS`] with installed disk biome pack IDs (trimmed, lowercased,
-/// deduplicated, sorted) for `buddy.ask` prompting and fail-closed action validation.
+/// Normalizes installed disk biome pack IDs (trimmed, lowercased, deduplicated, sorted)
+/// for `buddy.ask` prompting and fail-closed action validation (zero hardcoded biome IDs).
 #[must_use]
 pub fn resolve_available_biomes<'a, I>(disk_biome_ids: I) -> Vec<String>
 where
     I: IntoIterator<Item = &'a str>,
 {
     let mut merged = BTreeSet::new();
-    for &id in BUILTIN_BIOME_IDS {
-        merged.insert(id.to_owned());
-    }
     for id in disk_biome_ids {
         let norm = id.trim().to_ascii_lowercase();
         if !norm.is_empty() {
@@ -1108,8 +1088,10 @@ pub fn validate_workspace_action(
     match action {
         WorkspaceAction::SetBiome { biome } => {
             let norm = biome.trim().to_ascii_lowercase();
-            let valid = BUILTIN_BIOME_IDS.contains(&norm.as_str())
-                || available_biomes.iter().any(|b| b.eq_ignore_ascii_case(&norm));
+            let valid = !norm.is_empty()
+                && available_biomes
+                    .iter()
+                    .any(|b| b.eq_ignore_ascii_case(&norm));
             valid.then_some(WorkspaceAction::SetBiome { biome: norm })
         }
         WorkspaceAction::SetMode { mode } => {
@@ -1252,6 +1234,12 @@ fn match_biome_intent(lower: &str, words: &[&str], available_biomes: &[String]) 
     ];
 
     for (biome_id, synonyms) in BIOME_SYNONYMS {
+        if !available_biomes
+            .iter()
+            .any(|b| b.eq_ignore_ascii_case(biome_id))
+        {
+            continue;
+        }
         if words.iter().any(|w| matches_fuzzy(w, synonyms)) {
             return Some((*biome_id).to_owned());
         }
@@ -1443,4 +1431,37 @@ fn is_valid_slug(slug: &str) -> bool {
         && bytes
             .iter()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-'))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn code_brain_never_emits_uninstalled_biome_from_synonyms() {
+        let ctx_empty = BuddyAskContext {
+            buddy_id: "pincer".to_owned(),
+            buddy_label: "Pincer".to_owned(),
+            available_biomes: Vec::new(),
+            available_buddies: vec!["pincer".to_owned()],
+            ..BuddyAskContext::default()
+        };
+        let reply = CodeBrain::ask("make it spooky halloween", None, &ctx_empty, 1);
+        assert_eq!(
+            reply.action, None,
+            "CodeBrain::ask must not emit SetBiome when no biome packs are installed"
+        );
+
+        let ctx_installed = BuddyAskContext {
+            available_biomes: vec!["halloween".to_owned()],
+            ..ctx_empty
+        };
+        let installed_reply = CodeBrain::ask("make it spooky halloween", None, &ctx_installed, 1);
+        assert_eq!(
+            installed_reply.action,
+            Some(WorkspaceAction::SetBiome {
+                biome: "halloween".to_owned()
+            })
+        );
+    }
 }

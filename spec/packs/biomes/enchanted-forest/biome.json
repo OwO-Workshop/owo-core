@@ -1,0 +1,511 @@
+{
+  "schema": "owo.biome-pack.v2",
+  "id": "enchanted-forest",
+  "name": "Enchanted Forest",
+  "short_label": "Forest",
+  "tag": "SHROOMS + SPORE",
+  "mode": "pixel",
+  "palette": {
+    "bg": "#0b130e",
+    "surface": "#152118",
+    "chrome": "#1d2e22",
+    "panel2": "#1d2e22",
+    "term_bg": "#09100b",
+    "border": "#4d6b3c",
+    "border_hi": "#a3e635",
+    "text": "#effae9",
+    "muted": "#9eb896",
+    "accent": "#a3e635",
+    "accent2": "#c084fc",
+    "ok": "#4ade80",
+    "warn": "#fde047",
+    "err": "#f87171",
+    "idle": "#768c72",
+    "glow": "#a3e63580"
+  },
+  "frame_style": {
+    "border_width": 2,
+    "border_radius": 0,
+    "texture": {
+      "kind": "v_lines",
+      "id_prefix": "ftex_forest",
+      "step_x": 10.0,
+      "step_y": 10.0,
+      "offset_x": 8.0,
+      "offset_y": 0.0,
+      "width": 2.0,
+      "height": 2.0,
+      "color": "#00000014"
+    }
+  },
+  "backdrop_fx": {
+    "preset": "spores",
+    "density": 20,
+    "color": "#a3e635",
+    "speed": 1.0,
+    "layers": {
+      "glows": [
+        {
+          "id": "bg_forest_bl",
+          "x_pct": 0.16,
+          "y_pct": 0.84,
+          "radius_pct": 0.46,
+          "stops": [
+            "#a3e63524",
+            "#a3e6350e",
+            "#a3e63500"
+          ]
+        },
+        {
+          "id": "bg_forest_tr",
+          "x_pct": 0.86,
+          "y_pct": 0.18,
+          "radius_pct": 0.44,
+          "stops": [
+            "#c084fc24",
+            "#c084fc0e",
+            "#c084fc00"
+          ]
+        }
+      ],
+      "bands": {
+        "id_prefix": "bg_forest_canopy",
+        "axis": "vertical",
+        "step": 36.0,
+        "thickness": 18.0,
+        "color": "#ffffff03"
+      },
+      "particles": {
+        "kind": "embers",
+        "id_prefix": "bg_forest_spore",
+        "seed_prefix": "forest_spore",
+        "period_ms": 5200,
+        "steps": 12,
+        "size": 4.0,
+        "color": "#fde047",
+        "glow_color": "#a3e63578",
+        "alternate_color": "#e9d5ff",
+        "alternate_glow_color": "#c084fc78",
+        "glow_radius": 10.0,
+        "fade_edges": false,
+        "points": [
+          [
+            0.08,
+            0.2
+          ],
+          [
+            0.17,
+            0.72
+          ],
+          [
+            0.28,
+            0.36
+          ],
+          [
+            0.41,
+            0.82
+          ],
+          [
+            0.53,
+            0.28
+          ],
+          [
+            0.66,
+            0.64
+          ],
+          [
+            0.77,
+            0.22
+          ],
+          [
+            0.89,
+            0.58
+          ],
+          [
+            0.94,
+            0.8
+          ],
+          [
+            0.22,
+            0.54
+          ]
+        ]
+      }
+    }
+  },
+  "rooms": {
+    "hallway": "assets/helper_hallway.png",
+    "dressing_room": "assets/dressing_room.png",
+    "habitat_diorama": {
+      "sky_stops": [
+        "#0b1610",
+        "#122419",
+        "#193122"
+      ],
+      "ground_asset": "assets/habitat_ground.png",
+      "prop_left_frames": [
+        "assets/prop_left_a.png",
+        "assets/prop_left_b.png"
+      ],
+      "prop_right_frames": [
+        "assets/prop_right_a.png",
+        "assets/prop_right_b.png"
+      ],
+      "accent_color": "#4ade80",
+      "sub_color": "#c084fc"
+    },
+    "hallway_sconces": {
+      "color": "#4ade80",
+      "x_positions": [
+        39.5,
+        111.5,
+        211.5,
+        283.5
+      ],
+      "y_norm": 0.25,
+      "radius": 18.0,
+      "period_ms": 600
+    }
+  },
+  "ornaments": {
+    "primary": [
+      {
+        "id": "orn_shroom_top_l",
+        "target": "top_bar",
+        "anchor": "tl",
+        "dx": 6.0,
+        "dy": -18.0,
+        "flip_x": false,
+        "spec": {
+          "kind": "sprite",
+          "frames": [
+            "assets/mushroom_cluster.png"
+          ],
+          "draw_w": 44.0,
+          "draw_h": 36.0,
+          "glow": {
+            "dx": 22.0,
+            "dy": 14.0,
+            "radius": 24.0,
+            "stops": [
+              "#a3e6356b",
+              "#c084fc29",
+              "#c084fc00"
+            ],
+            "pulse_period_ms": 1800,
+            "pulse_mode": "sine",
+            "min_alpha": 0.78,
+            "amp_alpha": 0.22
+          }
+        }
+      },
+      {
+        "id": "orn_shroom_top_r",
+        "target": "top_bar",
+        "anchor": "tr",
+        "dx": -52.0,
+        "dy": -18.0,
+        "flip_x": true,
+        "spec": {
+          "kind": "sprite",
+          "frames": [
+            "assets/mushroom_cluster.png"
+          ],
+          "draw_w": 44.0,
+          "draw_h": 36.0,
+          "glow": {
+            "dx": 22.0,
+            "dy": 14.0,
+            "radius": 24.0,
+            "stops": [
+              "#a3e6356b",
+              "#c084fc29",
+              "#c084fc00"
+            ],
+            "pulse_period_ms": 1800,
+            "pulse_mode": "sine",
+            "min_alpha": 0.78,
+            "amp_alpha": 0.22
+          }
+        }
+      },
+      {
+        "id": "orn_shroom_left_tr",
+        "target": "left_rail",
+        "anchor": "tr",
+        "dx": -50.0,
+        "dy": -18.0,
+        "flip_x": true,
+        "spec": {
+          "kind": "sprite",
+          "frames": [
+            "assets/mushroom_cluster.png"
+          ],
+          "draw_w": 44.0,
+          "draw_h": 36.0,
+          "glow": {
+            "dx": 22.0,
+            "dy": 14.0,
+            "radius": 24.0,
+            "stops": [
+              "#a3e6356b",
+              "#c084fc29",
+              "#c084fc00"
+            ],
+            "pulse_period_ms": 1800,
+            "pulse_mode": "sine",
+            "min_alpha": 0.78,
+            "amp_alpha": 0.22
+          }
+        }
+      },
+      {
+        "id": "orn_roots_left",
+        "target": "left_rail",
+        "anchor": "tl",
+        "dx": -4.0,
+        "dy": 56.0,
+        "flip_x": false,
+        "spec": {
+          "kind": "sprite",
+          "frames": [
+            "assets/forest_roots.png"
+          ],
+          "draw_w": 18.0,
+          "draw_h": 90.0,
+          "glow": {
+            "dx": 9.0,
+            "dy": 42.0,
+            "radius": 18.0,
+            "stops": [
+              "#a3e63538",
+              "#4ade801c",
+              "#4ade8000"
+            ],
+            "pulse_period_ms": 2600,
+            "pulse_mode": "wave6",
+            "min_alpha": 0.3214,
+            "amp_alpha": 0.6786
+          }
+        }
+      },
+      {
+        "id": "orn_shroom_main_tl",
+        "target": "main_term",
+        "anchor": "tl",
+        "dx": 6.0,
+        "dy": -18.0,
+        "flip_x": false,
+        "spec": {
+          "kind": "sprite",
+          "frames": [
+            "assets/mushroom_cluster.png"
+          ],
+          "draw_w": 44.0,
+          "draw_h": 36.0,
+          "glow": {
+            "dx": 22.0,
+            "dy": 14.0,
+            "radius": 24.0,
+            "stops": [
+              "#a3e6356b",
+              "#c084fc29",
+              "#c084fc00"
+            ],
+            "pulse_period_ms": 1800,
+            "pulse_mode": "sine",
+            "min_alpha": 0.78,
+            "amp_alpha": 0.22
+          }
+        }
+      },
+      {
+        "id": "orn_shroom_right_tr",
+        "target": "right_panel",
+        "anchor": "tr",
+        "dx": -52.0,
+        "dy": -18.0,
+        "flip_x": true,
+        "spec": {
+          "kind": "sprite",
+          "frames": [
+            "assets/mushroom_cluster.png"
+          ],
+          "draw_w": 44.0,
+          "draw_h": 36.0,
+          "glow": {
+            "dx": 22.0,
+            "dy": 14.0,
+            "radius": 24.0,
+            "stops": [
+              "#a3e6356b",
+              "#c084fc29",
+              "#c084fc00"
+            ],
+            "pulse_period_ms": 1800,
+            "pulse_mode": "sine",
+            "min_alpha": 0.78,
+            "amp_alpha": 0.22
+          }
+        }
+      },
+      {
+        "id": "orn_roots_right",
+        "target": "right_panel",
+        "anchor": "br",
+        "dx": -14.0,
+        "dy": -122.0,
+        "flip_x": true,
+        "spec": {
+          "kind": "sprite",
+          "frames": [
+            "assets/forest_roots.png"
+          ],
+          "draw_w": 18.0,
+          "draw_h": 90.0,
+          "glow": {
+            "dx": 9.0,
+            "dy": 42.0,
+            "radius": 18.0,
+            "stops": [
+              "#a3e63538",
+              "#4ade801c",
+              "#4ade8000"
+            ],
+            "pulse_period_ms": 2600,
+            "pulse_mode": "wave6",
+            "min_alpha": 0.3214,
+            "amp_alpha": 0.6786
+          }
+        }
+      }
+    ],
+    "modal": [
+      {
+        "id": "morn_shroom_tl",
+        "target": "modal",
+        "anchor": "tl",
+        "dx": 6.0,
+        "dy": -18.0,
+        "flip_x": false,
+        "spec": {
+          "kind": "sprite",
+          "frames": [
+            "assets/mushroom_cluster.png"
+          ],
+          "draw_w": 44.0,
+          "draw_h": 36.0,
+          "glow": {
+            "dx": 22.0,
+            "dy": 14.0,
+            "radius": 24.0,
+            "stops": [
+              "#a3e6356b",
+              "#c084fc29",
+              "#c084fc00"
+            ],
+            "pulse_period_ms": 1800,
+            "pulse_mode": "sine",
+            "min_alpha": 0.78,
+            "amp_alpha": 0.22
+          }
+        }
+      },
+      {
+        "id": "morn_shroom_tr",
+        "target": "modal",
+        "anchor": "tr",
+        "dx": -52.0,
+        "dy": -18.0,
+        "flip_x": true,
+        "spec": {
+          "kind": "sprite",
+          "frames": [
+            "assets/mushroom_cluster.png"
+          ],
+          "draw_w": 44.0,
+          "draw_h": 36.0,
+          "glow": {
+            "dx": 22.0,
+            "dy": 14.0,
+            "radius": 24.0,
+            "stops": [
+              "#a3e6356b",
+              "#c084fc29",
+              "#c084fc00"
+            ],
+            "pulse_period_ms": 1800,
+            "pulse_mode": "sine",
+            "min_alpha": 0.78,
+            "amp_alpha": 0.22
+          }
+        }
+      },
+      {
+        "id": "morn_roots_l",
+        "target": "modal",
+        "anchor": "tl",
+        "dx": -4.0,
+        "dy": 56.0,
+        "flip_x": false,
+        "spec": {
+          "kind": "sprite",
+          "frames": [
+            "assets/forest_roots.png"
+          ],
+          "draw_w": 18.0,
+          "draw_h": 90.0,
+          "glow": {
+            "dx": 9.0,
+            "dy": 42.0,
+            "radius": 18.0,
+            "stops": [
+              "#a3e63538",
+              "#4ade801c",
+              "#4ade8000"
+            ],
+            "pulse_period_ms": 2600,
+            "pulse_mode": "wave6",
+            "min_alpha": 0.3214,
+            "amp_alpha": 0.6786
+          }
+        }
+      },
+      {
+        "id": "morn_roots_r",
+        "target": "modal",
+        "anchor": "br",
+        "dx": -14.0,
+        "dy": -122.0,
+        "flip_x": true,
+        "spec": {
+          "kind": "sprite",
+          "frames": [
+            "assets/forest_roots.png"
+          ],
+          "draw_w": 18.0,
+          "draw_h": 90.0,
+          "glow": {
+            "dx": 9.0,
+            "dy": 42.0,
+            "radius": 18.0,
+            "stops": [
+              "#a3e63538",
+              "#4ade801c",
+              "#4ade8000"
+            ],
+            "pulse_period_ms": 2600,
+            "pulse_mode": "wave6",
+            "min_alpha": 0.3214,
+            "amp_alpha": 0.6786
+          }
+        }
+      }
+    ]
+  },
+  "delete_fx": {
+    "preset": "moss_overgrow",
+    "hold_ms": 1600,
+    "easing": "ease_out"
+  }
+}

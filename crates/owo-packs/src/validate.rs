@@ -8,9 +8,12 @@ use crate::fs_safe::{
     validate_safe_rel_path,
 };
 use crate::model::{
-    AudioPack, AudioRef, BiomeMode, BiomePack, BuddyPersonality, DeleteFx, DeleteFxSpec, GearPack,
-    PackManifest, PropPack, PropRef, SkinMode, SkinPack, SpriteDescriptor, ToneStep, VisualSlot,
-    SCHEMA_AUDIO, SCHEMA_BIOME, SCHEMA_BUDDY, SCHEMA_GEAR, SCHEMA_PROP, SCHEMA_SKIN, SCHEMA_SPRITE,
+    AudioPack, AudioRef, BackdropCreatureSpec, BackdropLayersSpec, BackdropParticlesSpec,
+    BiomeMode, BiomeOrnaments, BiomePack, BuddyPersonality, DeleteFx, DeleteFxSpec,
+    FrameTextureSpec, GearPack, HabitatDioramaSpec, HabitatExtraSpec, HallwaySconcesSpec,
+    OrnamentPlacement, OrnamentSpec, PackManifest, PropPack, PropRef, SkinMode, SkinPack,
+    SpriteDescriptor, ToneStep, VisualSlot, SCHEMA_AUDIO, SCHEMA_BIOME, SCHEMA_BIOME_V2,
+    SCHEMA_BUDDY, SCHEMA_GEAR, SCHEMA_PROP, SCHEMA_SKIN, SCHEMA_SPRITE,
 };
 use crate::png::{validate_png_bytes_named, validate_sprite_png_named};
 use crate::svg::{validate_svg_named, MAX_SVG_BYTES};
@@ -191,7 +194,7 @@ fn parse_manifest_named(path: &str, json: &str, strict: bool) -> Result<PackMani
     };
 
     let manifest = match schema {
-        Some(SCHEMA_BIOME) => {
+        Some(SCHEMA_BIOME | SCHEMA_BIOME_V2) => {
             let parsed: BiomePack = decode_json_value(path, val)?;
             validate_biome_manifest(&parsed, strict)?;
             PackManifest::Biome(Box::new(parsed))
@@ -385,6 +388,10 @@ fn validate_biome_disk(
             read_clean_json_rel_file(root_fd, skin, MAX_MANIFEST_BYTES, strict)?;
             count += 1;
         }
+    }
+    for rel in biome.referenced_v2_png_assets() {
+        validate_visual_asset_disk(root_fd, rel)?;
+        count += 1;
     }
     Ok(count)
 }
@@ -687,6 +694,24 @@ fn validate_biome_manifest(biome: &BiomePack, strict: bool) -> Result<(), PackEr
             reason: "length must be 1..=48".to_owned(),
         });
     }
+    if let Some(short_label) = &biome.short_label {
+        let len = short_label.chars().count();
+        if len == 0 || len > 24 {
+            return Err(PackError::SchemaViolation {
+                field: "biome.short_label".to_owned(),
+                reason: "length must be 1..=24".to_owned(),
+            });
+        }
+    }
+    if let Some(tag) = &biome.tag {
+        let len = tag.chars().count();
+        if len == 0 || len > 32 {
+            return Err(PackError::SchemaViolation {
+                field: "biome.tag".to_owned(),
+                reason: "length must be 1..=32".to_owned(),
+            });
+        }
+    }
 
     let p = &biome.palette;
     check_no_extra("biome.palette", &p.extra, strict)?;
@@ -703,6 +728,8 @@ fn validate_biome_manifest(biome: &BiomePack, strict: bool) -> Result<(), PackEr
         parse_color(field, val)?;
     }
     for (field, opt) in [
+        ("palette.border_hi", &p.border_hi),
+        ("palette.term_bg", &p.term_bg),
         ("palette.accent2", &p.accent2),
         ("palette.panel2", &p.panel2),
         ("palette.ok", &p.ok),
@@ -753,6 +780,9 @@ fn validate_biome_manifest(biome: &BiomePack, strict: bool) -> Result<(), PackEr
         if let Some(pattern) = &fs_cfg.pattern {
             validate_visual_or_json_path("frame_style.pattern", pattern)?;
         }
+        if let Some(tex) = &fs_cfg.texture {
+            validate_frame_texture(tex, strict)?;
+        }
     }
 
     if let Some(icons) = &biome.icons {
@@ -779,12 +809,21 @@ fn validate_biome_manifest(biome: &BiomePack, strict: bool) -> Result<(), PackEr
             }
         }
     }
+    if let Some(ornaments) = &biome.ornaments {
+        validate_biome_ornaments(ornaments, strict)?;
+    }
     if let Some(rooms) = &biome.rooms {
         check_no_extra("biome.rooms", &rooms.extra, strict)?;
         for (field, slot_opt) in rooms.named_slots() {
             if let Some(slot) = slot_opt {
                 validate_visual_slot(field, slot, strict)?;
             }
+        }
+        if let Some(diorama) = &rooms.habitat_diorama {
+            validate_habitat_diorama(diorama, strict)?;
+        }
+        if let Some(sconces) = &rooms.hallway_sconces {
+            validate_hallway_sconces(sconces, strict)?;
         }
         if let Some(props) = &rooms.props {
             if props.len() > MAX_BIOME_PROPS {
@@ -823,6 +862,9 @@ fn validate_biome_manifest(biome: &BiomePack, strict: bool) -> Result<(), PackEr
                 });
             }
         }
+        if let Some(layers) = &fx.layers {
+            validate_backdrop_layers(layers, strict)?;
+        }
     }
 
     if let Some(dfx) = &biome.delete_fx {
@@ -854,6 +896,699 @@ fn validate_biome_manifest(biome: &BiomePack, strict: bool) -> Result<(), PackEr
         }
     }
 
+    Ok(())
+}
+
+fn validate_png_rel_path(field: &str, rel: &str) -> Result<(), PackError> {
+    validate_safe_rel_path(field, rel)?;
+    if !has_nonempty_stem_with_ext(rel, ".png") {
+        return Err(PackError::SchemaViolation {
+            field: field.to_owned(),
+            reason: "must be a safe relative .png path".to_owned(),
+        });
+    }
+    Ok(())
+}
+
+fn validate_finite_range(field: &str, val: f64, min: f64, max: f64) -> Result<(), PackError> {
+    if !val.is_finite() || !(min..=max).contains(&val) {
+        return Err(PackError::SchemaViolation {
+            field: field.to_owned(),
+            reason: format!("value {val} must be finite and within {min}..={max}"),
+        });
+    }
+    Ok(())
+}
+
+fn validate_color_stops3(field: &str, stops: &[String; 3]) -> Result<(), PackError> {
+    for (idx, c) in stops.iter().enumerate() {
+        parse_color(&format!("{field}[{idx}]"), c)?;
+    }
+    Ok(())
+}
+
+fn validate_frame_texture(tex: &FrameTextureSpec, strict: bool) -> Result<(), PackError> {
+    check_no_extra("frame_style.texture", &tex.extra, strict)?;
+    if tex.id_prefix.is_empty() || tex.id_prefix.chars().count() > 32 {
+        return Err(PackError::SchemaViolation {
+            field: "frame_style.texture.id_prefix".to_owned(),
+            reason: "length must be 1..=32".to_owned(),
+        });
+    }
+    validate_finite_range("frame_style.texture.step_x", tex.step_x, 1.0, 256.0)?;
+    validate_finite_range("frame_style.texture.step_y", tex.step_y, 1.0, 256.0)?;
+    validate_finite_range("frame_style.texture.offset_x", tex.offset_x, 0.0, 256.0)?;
+    validate_finite_range("frame_style.texture.offset_y", tex.offset_y, 0.0, 256.0)?;
+    validate_finite_range("frame_style.texture.width", tex.width, 1.0, 64.0)?;
+    validate_finite_range("frame_style.texture.height", tex.height, 1.0, 64.0)?;
+    parse_color("frame_style.texture.color", &tex.color)?;
+    Ok(())
+}
+
+fn validate_backdrop_layers(layers: &BackdropLayersSpec, strict: bool) -> Result<(), PackError> {
+    check_no_extra("backdrop_fx.layers", &layers.extra, strict)?;
+    if layers.glows.len() > 8 {
+        return Err(PackError::SchemaViolation {
+            field: "backdrop_fx.layers.glows".to_owned(),
+            reason: "cannot exceed 8 glows".to_owned(),
+        });
+    }
+    for (i, g) in layers.glows.iter().enumerate() {
+        let p = format!("backdrop_fx.layers.glows[{i}]");
+        check_no_extra(&p, &g.extra, strict)?;
+        validate_finite_range(&format!("{p}.x_pct"), g.x_pct, 0.0, 1.0)?;
+        validate_finite_range(&format!("{p}.y_pct"), g.y_pct, 0.0, 1.0)?;
+        if let Some(y_px) = g.y_px {
+            validate_finite_range(&format!("{p}.y_px"), y_px, 0.0, 4096.0)?;
+        }
+        if let Some(rp) = g.radius_pct {
+            validate_finite_range(&format!("{p}.radius_pct"), rp, 0.01, 2.0)?;
+        }
+        if let Some(rpx) = g.radius_px {
+            validate_finite_range(&format!("{p}.radius_px"), rpx, 1.0, 4096.0)?;
+        }
+        validate_color_stops3(&format!("{p}.stops"), &g.stops)?;
+    }
+    if let Some(b) = &layers.bands {
+        check_no_extra("backdrop_fx.layers.bands", &b.extra, strict)?;
+        validate_finite_range("backdrop_fx.layers.bands.step", b.step, 1.0, 256.0)?;
+        validate_finite_range("backdrop_fx.layers.bands.thickness", b.thickness, 1.0, 256.0)?;
+        validate_finite_range("backdrop_fx.layers.bands.offset", b.offset, 0.0, 256.0)?;
+        parse_color("backdrop_fx.layers.bands.color", &b.color)?;
+    }
+    if let Some(g) = &layers.grid {
+        check_no_extra("backdrop_fx.layers.grid", &g.extra, strict)?;
+        validate_finite_range("backdrop_fx.layers.grid.step", g.step, 2.0, 256.0)?;
+        parse_color("backdrop_fx.layers.grid.h_color", &g.h_color)?;
+        parse_color("backdrop_fx.layers.grid.v_color", &g.v_color)?;
+    }
+    if let Some(tile) = &layers.tile_sprite {
+        check_no_extra("backdrop_fx.layers.tile_sprite", &tile.extra, strict)?;
+        validate_png_rel_path("backdrop_fx.layers.tile_sprite.asset", &tile.asset)?;
+        if !(8..=512).contains(&tile.tile_w) || !(8..=512).contains(&tile.tile_h) {
+            return Err(PackError::SchemaViolation {
+                field: "backdrop_fx.layers.tile_sprite".to_owned(),
+                reason: "tile_w/tile_h must be 8..=512".to_owned(),
+            });
+        }
+    }
+    if let Some(s) = &layers.scanlines {
+        check_no_extra("backdrop_fx.layers.scanlines", &s.extra, strict)?;
+        validate_finite_range("backdrop_fx.layers.scanlines.step", s.step, 2.0, 64.0)?;
+        validate_finite_range("backdrop_fx.layers.scanlines.thickness", s.thickness, 1.0, 32.0)?;
+        if !(100..=60_000).contains(&s.period_ms) {
+            return Err(PackError::SchemaViolation {
+                field: "backdrop_fx.layers.scanlines.period_ms".to_owned(),
+                reason: "must be 100..=60000".to_owned(),
+            });
+        }
+        validate_finite_range("backdrop_fx.layers.scanlines.min_shimmer", s.min_shimmer, 0.0, 1.0)?;
+        validate_finite_range("backdrop_fx.layers.scanlines.amp_shimmer", s.amp_shimmer, 0.0, 1.0)?;
+        validate_finite_range("backdrop_fx.layers.scanlines.base_alpha", s.base_alpha, 0.0, 255.0)?;
+    }
+    if let Some(p) = &layers.particles {
+        validate_backdrop_particles("backdrop_fx.layers.particles", p, strict)?;
+    }
+    if let Some(p) = &layers.extra_particles {
+        validate_backdrop_particles("backdrop_fx.layers.extra_particles", p, strict)?;
+    }
+    if layers.creatures.len() > 8 {
+        return Err(PackError::SchemaViolation {
+            field: "backdrop_fx.layers.creatures".to_owned(),
+            reason: "cannot exceed 8 creatures".to_owned(),
+        });
+    }
+    for (i, c) in layers.creatures.iter().enumerate() {
+        validate_backdrop_creature(&format!("backdrop_fx.layers.creatures[{i}]"), c, strict)?;
+    }
+    Ok(())
+}
+
+fn validate_backdrop_particles(
+    prefix: &str,
+    particles: &BackdropParticlesSpec,
+    strict: bool,
+) -> Result<(), PackError> {
+    match particles {
+        BackdropParticlesSpec::Embers {
+            color,
+            glow_color,
+            alternate_color,
+            alternate_glow_color,
+            points,
+            size,
+            glow_radius,
+            extra,
+            ..
+        } => {
+            check_no_extra(prefix, extra, strict)?;
+            parse_color(&format!("{prefix}.color"), color)?;
+            parse_color(&format!("{prefix}.glow_color"), glow_color)?;
+            if let Some(c) = alternate_color {
+                parse_color(&format!("{prefix}.alternate_color"), c)?;
+            }
+            if let Some(c) = alternate_glow_color {
+                parse_color(&format!("{prefix}.alternate_glow_color"), c)?;
+            }
+            validate_finite_range(&format!("{prefix}.size"), *size, 1.0, 32.0)?;
+            validate_finite_range(&format!("{prefix}.glow_radius"), *glow_radius, 1.0, 64.0)?;
+            if points.is_empty() || points.len() > 32 {
+                return Err(PackError::SchemaViolation {
+                    field: format!("{prefix}.points"),
+                    reason: "length must be 1..=32".to_owned(),
+                });
+            }
+            for (i, &[x, y]) in points.iter().enumerate() {
+                validate_finite_range(&format!("{prefix}.points[{i}][0]"), x, 0.0, 1.0)?;
+                validate_finite_range(&format!("{prefix}.points[{i}][1]"), y, 0.0, 1.0)?;
+            }
+        }
+        BackdropParticlesSpec::Stars {
+            color,
+            points,
+            extra,
+            ..
+        } => {
+            check_no_extra(prefix, extra, strict)?;
+            parse_color(&format!("{prefix}.color"), color)?;
+            if points.is_empty() || points.len() > 32 {
+                return Err(PackError::SchemaViolation {
+                    field: format!("{prefix}.points"),
+                    reason: "length must be 1..=32".to_owned(),
+                });
+            }
+            for (i, &[x, y, sz]) in points.iter().enumerate() {
+                validate_finite_range(&format!("{prefix}.points[{i}][0]"), x, 0.0, 1.0)?;
+                validate_finite_range(&format!("{prefix}.points[{i}][1]"), y, 0.0, 1.0)?;
+                validate_finite_range(&format!("{prefix}.points[{i}][2]"), sz, 0.5, 32.0)?;
+            }
+        }
+        BackdropParticlesSpec::Snow {
+            color, cols, extra, ..
+        } => {
+            check_no_extra(prefix, extra, strict)?;
+            parse_color(&format!("{prefix}.color"), color)?;
+            if cols.is_empty() || cols.len() > 32 {
+                return Err(PackError::SchemaViolation {
+                    field: format!("{prefix}.cols"),
+                    reason: "length must be 1..=32".to_owned(),
+                });
+            }
+            for (i, &c) in cols.iter().enumerate() {
+                if c > 100 {
+                    return Err(PackError::SchemaViolation {
+                        field: format!("{prefix}.cols[{i}]"),
+                        reason: "col percent must be 0..=100".to_owned(),
+                    });
+                }
+            }
+        }
+        BackdropParticlesSpec::Bubbles {
+            fill_color,
+            border_color,
+            cols,
+            extra,
+            ..
+        } => {
+            check_no_extra(prefix, extra, strict)?;
+            parse_color(&format!("{prefix}.fill_color"), fill_color)?;
+            parse_color(&format!("{prefix}.border_color"), border_color)?;
+            if cols.is_empty() || cols.len() > 32 {
+                return Err(PackError::SchemaViolation {
+                    field: format!("{prefix}.cols"),
+                    reason: "length must be 1..=32".to_owned(),
+                });
+            }
+            for (i, &c) in cols.iter().enumerate() {
+                if c > 100 {
+                    return Err(PackError::SchemaViolation {
+                        field: format!("{prefix}.cols[{i}]"),
+                        reason: "col percent must be 0..=100".to_owned(),
+                    });
+                }
+            }
+        }
+        BackdropParticlesSpec::Petals {
+            color,
+            shadow_color,
+            cols,
+            extra,
+            ..
+        } => {
+            check_no_extra(prefix, extra, strict)?;
+            parse_color(&format!("{prefix}.color"), color)?;
+            parse_color(&format!("{prefix}.shadow_color"), shadow_color)?;
+            if cols.is_empty() || cols.len() > 32 {
+                return Err(PackError::SchemaViolation {
+                    field: format!("{prefix}.cols"),
+                    reason: "length must be 1..=32".to_owned(),
+                });
+            }
+            for (i, &c) in cols.iter().enumerate() {
+                if c > 100 {
+                    return Err(PackError::SchemaViolation {
+                        field: format!("{prefix}.cols[{i}]"),
+                        reason: "col percent must be 0..=100".to_owned(),
+                    });
+                }
+            }
+        }
+        BackdropParticlesSpec::Fireworks { bursts, extra, .. } => {
+            check_no_extra(prefix, extra, strict)?;
+            if bursts.is_empty() || bursts.len() > 16 {
+                return Err(PackError::SchemaViolation {
+                    field: format!("{prefix}.bursts"),
+                    reason: "length must be 1..=16".to_owned(),
+                });
+            }
+            for (i, b) in bursts.iter().enumerate() {
+                let bp = format!("{prefix}.bursts[{i}]");
+                check_no_extra(&bp, &b.extra, strict)?;
+                validate_finite_range(&format!("{bp}.x_pct"), b.x_pct, 0.0, 1.0)?;
+                validate_finite_range(&format!("{bp}.y_pct"), b.y_pct, 0.0, 1.0)?;
+                parse_color(&format!("{bp}.c1"), &b.c1)?;
+                parse_color(&format!("{bp}.c2"), &b.c2)?;
+            }
+        }
+        BackdropParticlesSpec::Bats {
+            asset,
+            draw_w,
+            draw_h,
+            lanes,
+            extra,
+            ..
+        } => {
+            check_no_extra(prefix, extra, strict)?;
+            validate_png_rel_path(&format!("{prefix}.asset"), asset)?;
+            validate_finite_range(&format!("{prefix}.draw_w"), *draw_w, 4.0, 128.0)?;
+            validate_finite_range(&format!("{prefix}.draw_h"), *draw_h, 4.0, 128.0)?;
+            if lanes.is_empty() || lanes.len() > 16 {
+                return Err(PackError::SchemaViolation {
+                    field: format!("{prefix}.lanes"),
+                    reason: "length must be 1..=16".to_owned(),
+                });
+            }
+            for (i, l) in lanes.iter().enumerate() {
+                let lp = format!("{prefix}.lanes[{i}]");
+                check_no_extra(&lp, &l.extra, strict)?;
+                validate_finite_range(&format!("{lp}.y_pct"), l.y_pct, 0.0, 1.0)?;
+                if !(100..=120_000).contains(&l.period_ms) {
+                    return Err(PackError::SchemaViolation {
+                        field: format!("{lp}.period_ms"),
+                        reason: "period_ms must be 100..=120000".to_owned(),
+                    });
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_backdrop_creature(
+    prefix: &str,
+    creature: &BackdropCreatureSpec,
+    strict: bool,
+) -> Result<(), PackError> {
+    check_no_extra(prefix, &creature.extra, strict)?;
+    for (i, f) in creature.frames.iter().enumerate() {
+        validate_png_rel_path(&format!("{prefix}.frames[{i}]"), f)?;
+    }
+    validate_finite_range(&format!("{prefix}.draw_w"), creature.draw_w, 4.0, 128.0)?;
+    validate_finite_range(&format!("{prefix}.draw_h"), creature.draw_h, 4.0, 128.0)?;
+    validate_finite_range(&format!("{prefix}.glow_dx"), creature.glow_dx, -256.0, 256.0)?;
+    validate_finite_range(&format!("{prefix}.glow_dy"), creature.glow_dy, -256.0, 256.0)?;
+    if let Some(r) = creature.glow_radius {
+        validate_finite_range(&format!("{prefix}.glow_radius"), r, 0.0, 128.0)?;
+    }
+    if let Some(stops) = &creature.glow_stops {
+        validate_color_stops3(&format!("{prefix}.glow_stops"), stops)?;
+    }
+    Ok(())
+}
+
+fn validate_habitat_diorama(diorama: &HabitatDioramaSpec, strict: bool) -> Result<(), PackError> {
+    check_no_extra("rooms.habitat_diorama", &diorama.extra, strict)?;
+    validate_color_stops3("rooms.habitat_diorama.sky_stops", &diorama.sky_stops)?;
+    validate_png_rel_path("rooms.habitat_diorama.ground_asset", &diorama.ground_asset)?;
+    for (i, f) in diorama.prop_left_frames.iter().enumerate() {
+        validate_png_rel_path(&format!("rooms.habitat_diorama.prop_left_frames[{i}]"), f)?;
+    }
+    for (i, f) in diorama.prop_right_frames.iter().enumerate() {
+        validate_png_rel_path(&format!("rooms.habitat_diorama.prop_right_frames[{i}]"), f)?;
+    }
+    parse_color("rooms.habitat_diorama.accent_color", &diorama.accent_color)?;
+    parse_color("rooms.habitat_diorama.sub_color", &diorama.sub_color)?;
+    if diorama.extras.len() > 8 {
+        return Err(PackError::SchemaViolation {
+            field: "rooms.habitat_diorama.extras".to_owned(),
+            reason: "cannot exceed 8 extras".to_owned(),
+        });
+    }
+    for (i, ex) in diorama.extras.iter().enumerate() {
+        let ep = format!("rooms.habitat_diorama.extras[{i}]");
+        match ex {
+            HabitatExtraSpec::SwayingKelp {
+                frames,
+                draw_w,
+                draw_h,
+                extra,
+                ..
+            } => {
+                check_no_extra(&ep, extra, strict)?;
+                if frames.is_empty() || frames.len() > 16 {
+                    return Err(PackError::SchemaViolation {
+                        field: format!("{ep}.frames"),
+                        reason: "length must be 1..=16".to_owned(),
+                    });
+                }
+                for (fi, f) in frames.iter().enumerate() {
+                    validate_png_rel_path(&format!("{ep}.frames[{fi}]"), f)?;
+                }
+                validate_finite_range(&format!("{ep}.draw_w"), *draw_w, 4.0, 128.0)?;
+                validate_finite_range(&format!("{ep}.draw_h"), *draw_h, 4.0, 128.0)?;
+            }
+            HabitatExtraSpec::SwimmingFish {
+                frames,
+                draw_w,
+                draw_h,
+                extra,
+                ..
+            } => {
+                check_no_extra(&ep, extra, strict)?;
+                for (fi, f) in frames.iter().enumerate() {
+                    validate_png_rel_path(&format!("{ep}.frames[{fi}]"), f)?;
+                }
+                validate_finite_range(&format!("{ep}.draw_w"), *draw_w, 4.0, 128.0)?;
+                validate_finite_range(&format!("{ep}.draw_h"), *draw_h, 4.0, 128.0)?;
+            }
+            HabitatExtraSpec::CornerSpider {
+                web_asset,
+                spider_frames,
+                silk_color,
+                extra,
+                ..
+            } => {
+                check_no_extra(&ep, extra, strict)?;
+                validate_png_rel_path(&format!("{ep}.web_asset"), web_asset)?;
+                for (fi, f) in spider_frames.iter().enumerate() {
+                    validate_png_rel_path(&format!("{ep}.spider_frames[{fi}]"), f)?;
+                }
+                parse_color(&format!("{ep}.silk_color"), silk_color)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_hallway_sconces(sconces: &HallwaySconcesSpec, strict: bool) -> Result<(), PackError> {
+    check_no_extra("rooms.hallway_sconces", &sconces.extra, strict)?;
+    parse_color("rooms.hallway_sconces.color", &sconces.color)?;
+    if sconces.x_positions.is_empty() || sconces.x_positions.len() > 8 {
+        return Err(PackError::SchemaViolation {
+            field: "rooms.hallway_sconces.x_positions".to_owned(),
+            reason: "length must be 1..=8".to_owned(),
+        });
+    }
+    for (i, &x) in sconces.x_positions.iter().enumerate() {
+        validate_finite_range(
+            &format!("rooms.hallway_sconces.x_positions[{i}]"),
+            x,
+            0.0,
+            512.0,
+        )?;
+    }
+    validate_finite_range("rooms.hallway_sconces.y_norm", sconces.y_norm, 0.0, 1.0)?;
+    validate_finite_range("rooms.hallway_sconces.radius", sconces.radius, 1.0, 64.0)?;
+    if !(100..=60_000).contains(&sconces.period_ms) {
+        return Err(PackError::SchemaViolation {
+            field: "rooms.hallway_sconces.period_ms".to_owned(),
+            reason: "period_ms must be 100..=60000".to_owned(),
+        });
+    }
+    Ok(())
+}
+
+fn validate_biome_ornaments(ornaments: &BiomeOrnaments, strict: bool) -> Result<(), PackError> {
+    check_no_extra("biome.ornaments", &ornaments.extra, strict)?;
+    if ornaments.top_bar_underlay.len() > 16 {
+        return Err(PackError::SchemaViolation {
+            field: "ornaments.top_bar_underlay".to_owned(),
+            reason: "cannot exceed 16 placements".to_owned(),
+        });
+    }
+    if ornaments.primary.len() > 32 {
+        return Err(PackError::SchemaViolation {
+            field: "ornaments.primary".to_owned(),
+            reason: "cannot exceed 32 placements".to_owned(),
+        });
+    }
+    if ornaments.modal.len() > 32 {
+        return Err(PackError::SchemaViolation {
+            field: "ornaments.modal".to_owned(),
+            reason: "cannot exceed 32 placements".to_owned(),
+        });
+    }
+    for (group, list) in [
+        ("ornaments.top_bar_underlay", &ornaments.top_bar_underlay),
+        ("ornaments.primary", &ornaments.primary),
+        ("ornaments.modal", &ornaments.modal),
+    ] {
+        for (i, p) in list.iter().enumerate() {
+            validate_ornament_placement(&format!("{group}[{i}]"), p, strict)?;
+        }
+    }
+    Ok(())
+}
+
+fn validate_ornament_placement(
+    prefix: &str,
+    p: &OrnamentPlacement,
+    strict: bool,
+) -> Result<(), PackError> {
+    check_no_extra(prefix, &p.extra, strict)?;
+    validate_finite_range(&format!("{prefix}.dx"), p.dx, -1024.0, 1024.0)?;
+    validate_finite_range(&format!("{prefix}.dy"), p.dy, -1024.0, 1024.0)?;
+    let sp = format!("{prefix}.spec");
+    match &p.spec {
+        OrnamentSpec::Sprite {
+            frames,
+            draw_w,
+            draw_h,
+            width_pad,
+            period_ms,
+            sway_px,
+            glow,
+            extra,
+            ..
+        } => {
+            check_no_extra(&sp, extra, strict)?;
+            if frames.is_empty() || frames.len() > 16 {
+                return Err(PackError::SchemaViolation {
+                    field: format!("{sp}.frames"),
+                    reason: "length must be 1..=16".to_owned(),
+                });
+            }
+            for (fi, f) in frames.iter().enumerate() {
+                validate_png_rel_path(&format!("{sp}.frames[{fi}]"), f)?;
+            }
+            validate_finite_range(&format!("{sp}.draw_w"), *draw_w, 1.0, 512.0)?;
+            validate_finite_range(&format!("{sp}.draw_h"), *draw_h, 1.0, 512.0)?;
+            validate_finite_range(&format!("{sp}.width_pad"), *width_pad, -64.0, 64.0)?;
+            if let Some(pm) = period_ms {
+                if !(100..=60_000).contains(pm) {
+                    return Err(PackError::SchemaViolation {
+                        field: format!("{sp}.period_ms"),
+                        reason: "period_ms must be 100..=60000".to_owned(),
+                    });
+                }
+            }
+            if let Some(sw) = sway_px {
+                validate_finite_range(&format!("{sp}.sway_px"), *sw, 0.0, 32.0)?;
+            }
+            if let Some(g) = glow {
+                check_no_extra(&format!("{sp}.glow"), &g.extra, strict)?;
+                validate_color_stops3(&format!("{sp}.glow.stops"), &g.stops)?;
+                validate_finite_range(&format!("{sp}.glow.dx"), g.dx, -256.0, 256.0)?;
+                validate_finite_range(&format!("{sp}.glow.dy"), g.dy, -256.0, 256.0)?;
+                validate_finite_range(&format!("{sp}.glow.radius"), g.radius, 1.0, 128.0)?;
+                if let Some(v) = g.min_scale {
+                    validate_finite_range(&format!("{sp}.glow.min_scale"), v, 0.0, 4.0)?;
+                }
+                if let Some(v) = g.amp_scale {
+                    validate_finite_range(&format!("{sp}.glow.amp_scale"), v, 0.0, 4.0)?;
+                }
+                if let Some(v) = g.min_alpha {
+                    validate_finite_range(&format!("{sp}.glow.min_alpha"), v, 0.0, 1.0)?;
+                }
+                if let Some(v) = g.amp_alpha {
+                    validate_finite_range(&format!("{sp}.glow.amp_alpha"), v, 0.0, 1.0)?;
+                }
+                if let Some(pm) = g.pulse_period_ms {
+                    if !(100..=60_000).contains(&pm) {
+                        return Err(PackError::SchemaViolation {
+                            field: format!("{sp}.glow.pulse_period_ms"),
+                            reason: "pulse_period_ms must be 100..=60000".to_owned(),
+                        });
+                    }
+                }
+            }
+        }
+        OrnamentSpec::FourCornersSprite {
+            asset,
+            draw_w,
+            draw_h,
+            inset,
+            extra,
+        } => {
+            check_no_extra(&sp, extra, strict)?;
+            validate_png_rel_path(&format!("{sp}.asset"), asset)?;
+            validate_finite_range(&format!("{sp}.draw_w"), *draw_w, 1.0, 64.0)?;
+            validate_finite_range(&format!("{sp}.draw_h"), *draw_h, 1.0, 64.0)?;
+            validate_finite_range(&format!("{sp}.inset"), *inset, 0.0, 64.0)?;
+        }
+        OrnamentSpec::TiledBanner {
+            asset,
+            swag_w,
+            swag_h,
+            bulb_colors,
+            star_color,
+            extra,
+            ..
+        } => {
+            check_no_extra(&sp, extra, strict)?;
+            validate_png_rel_path(&format!("{sp}.asset"), asset)?;
+            validate_finite_range(&format!("{sp}.swag_w"), *swag_w, 8.0, 256.0)?;
+            validate_finite_range(&format!("{sp}.swag_h"), *swag_h, 4.0, 128.0)?;
+            if bulb_colors.len() > 8 {
+                return Err(PackError::SchemaViolation {
+                    field: format!("{sp}.bulb_colors"),
+                    reason: "cannot exceed 8 bulb_colors".to_owned(),
+                });
+            }
+            for (ci, c) in bulb_colors.iter().enumerate() {
+                parse_color(&format!("{sp}.bulb_colors[{ci}]"), c)?;
+            }
+            if let Some(sc) = star_color {
+                parse_color(&format!("{sp}.star_color"), sc)?;
+            }
+        }
+        OrnamentSpec::LedBank {
+            bg,
+            border,
+            leds,
+            extra,
+        } => {
+            check_no_extra(&sp, extra, strict)?;
+            parse_color(&format!("{sp}.bg"), bg)?;
+            parse_color(&format!("{sp}.border"), border)?;
+            if leds.is_empty() || leds.len() > 8 {
+                return Err(PackError::SchemaViolation {
+                    field: format!("{sp}.leds"),
+                    reason: "length must be 1..=8".to_owned(),
+                });
+            }
+            for (li, led) in leds.iter().enumerate() {
+                check_no_extra(&format!("{sp}.leds[{li}]"), &led.extra, strict)?;
+                parse_color(&format!("{sp}.leds[{li}].color"), &led.color)?;
+                if !(100..=60_000).contains(&led.period_ms) {
+                    return Err(PackError::SchemaViolation {
+                        field: format!("{sp}.leds[{li}].period_ms"),
+                        reason: "period_ms must be 100..=60000".to_owned(),
+                    });
+                }
+            }
+        }
+        OrnamentSpec::KeycapCharms {
+            pin_color,
+            border_color,
+            charms,
+            extra,
+        } => {
+            check_no_extra(&sp, extra, strict)?;
+            parse_color(&format!("{sp}.pin_color"), pin_color)?;
+            parse_color(&format!("{sp}.border_color"), border_color)?;
+            if charms.is_empty() || charms.len() > 8 {
+                return Err(PackError::SchemaViolation {
+                    field: format!("{sp}.charms"),
+                    reason: "length must be 1..=8".to_owned(),
+                });
+            }
+            for (ci, ch) in charms.iter().enumerate() {
+                check_no_extra(&format!("{sp}.charms[{ci}]"), &ch.extra, strict)?;
+                parse_color(&format!("{sp}.charms[{ci}].bg"), &ch.bg)?;
+                parse_color(&format!("{sp}.charms[{ci}].fg"), &ch.fg)?;
+            }
+        }
+        OrnamentSpec::SonarBeacon { color, extra, .. } => {
+            check_no_extra(&sp, extra, strict)?;
+            parse_color(&format!("{sp}.color"), color)?;
+        }
+        OrnamentSpec::ArcadeHud {
+            bg,
+            border,
+            heart_asset,
+            coin_asset,
+            led_color,
+            extra,
+            ..
+        } => {
+            check_no_extra(&sp, extra, strict)?;
+            parse_color(&format!("{sp}.bg"), bg)?;
+            parse_color(&format!("{sp}.border"), border)?;
+            validate_png_rel_path(&format!("{sp}.heart_asset"), heart_asset)?;
+            validate_png_rel_path(&format!("{sp}.coin_asset"), coin_asset)?;
+            parse_color(&format!("{sp}.led_color"), led_color)?;
+        }
+        OrnamentSpec::RoamingSpider {
+            frames,
+            silk_color,
+            span_x_param,
+            span_x_max,
+            drop_y,
+            sprite_w,
+            sprite_h,
+            extra,
+            ..
+        } => {
+            check_no_extra(&sp, extra, strict)?;
+            for (fi, f) in frames.iter().enumerate() {
+                validate_png_rel_path(&format!("{sp}.frames[{fi}]"), f)?;
+            }
+            parse_color(&format!("{sp}.silk_color"), silk_color)?;
+            validate_finite_range(&format!("{sp}.span_x_param"), *span_x_param, 0.0, 512.0)?;
+            validate_finite_range(&format!("{sp}.span_x_max"), *span_x_max, 0.0, 512.0)?;
+            validate_finite_range(&format!("{sp}.drop_y"), *drop_y, 0.0, 256.0)?;
+            validate_finite_range(&format!("{sp}.sprite_w"), *sprite_w, 4.0, 128.0)?;
+            validate_finite_range(&format!("{sp}.sprite_h"), *sprite_h, 4.0, 128.0)?;
+        }
+        OrnamentSpec::GutterPetals {
+            color,
+            shadow_color,
+            extra,
+        } => {
+            check_no_extra(&sp, extra, strict)?;
+            parse_color(&format!("{sp}.color"), color)?;
+            parse_color(&format!("{sp}.shadow_color"), shadow_color)?;
+        }
+        OrnamentSpec::ModalPetals {
+            color,
+            x_fracs,
+            extra,
+            ..
+        } => {
+            check_no_extra(&sp, extra, strict)?;
+            parse_color(&format!("{sp}.color"), color)?;
+            if x_fracs.is_empty() || x_fracs.len() > 16 {
+                return Err(PackError::SchemaViolation {
+                    field: format!("{sp}.x_fracs"),
+                    reason: "length must be 1..=16".to_owned(),
+                });
+            }
+            for (fi, &xf) in x_fracs.iter().enumerate() {
+                validate_finite_range(&format!("{sp}.x_fracs[{fi}]"), xf, 0.0, 1.0)?;
+            }
+        }
+    }
     Ok(())
 }
 

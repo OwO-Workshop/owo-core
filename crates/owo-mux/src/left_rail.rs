@@ -268,12 +268,17 @@ pub struct HabitatPropFsmView {
 #[must_use]
 pub fn resolve_habitat_hat(hat: BuddyHat, biome_id: &str, buddy_gear_enabled: bool) -> BuddyHat {
     match hat {
-        BuddyHat::Auto if buddy_gear_enabled => match biome_id {
-            "christmas" => BuddyHat::Santa,
-            "deep-ocean" => BuddyHat::Scuba,
-            "halloween" => BuddyHat::Witch,
-            _ => BuddyHat::None,
-        },
+        BuddyHat::Auto if buddy_gear_enabled => {
+            if let Some(slug) = crate::biome_art::biome_auto_hat_slug(biome_id) {
+                return BuddyHat::from_id(&slug);
+            }
+            match biome_id {
+                "christmas" => BuddyHat::Santa,
+                "deep-ocean" => BuddyHat::Scuba,
+                "halloween" => BuddyHat::Witch,
+                _ => BuddyHat::None,
+            }
+        }
         BuddyHat::Auto => BuddyHat::None,
         other => other,
     }
@@ -4957,20 +4962,8 @@ fn resolve_prop_side_for_biome(biome_id: &str, prop_id: &str) -> HabitatPropSide
     if prop_id == cur_r.prop_id {
         return HabitatPropSide::Right;
     }
-    const KNOWN_BIOMES: [&str; 10] = [
-        "ancient-temple",
-        "space",
-        "christmas",
-        "cozy-studio",
-        "deep-ocean",
-        "sakura-shrine",
-        "cyber-arcade",
-        "enchanted-forest",
-        "fourth-of-july",
-        "halloween",
-    ];
-    for id in KNOWN_BIOMES {
-        let (l, r) = HabitatState::biome_props(id);
+    for id in crate::biome_art::loaded_biome_ids() {
+        let (l, r) = HabitatState::biome_props(&id);
         if prop_id == l.prop_id {
             return HabitatPropSide::Left;
         }
@@ -5129,12 +5122,14 @@ mod habitat_bubble_marquee_tests {
         rail.habitat_mut().bubble.text = Some(short.to_owned());
         assert!(!rail.habitat().is_moving());
 
-        let theme = PaletteRegistry::new().resolve(
-            DisplayMode::Fun,
-            "slate-dark",
-            "ancient-temple",
-            true,
+        let mut reg = PaletteRegistry::new();
+        let _ = crate::pack_loader::load_biome_pack_dir(
+            &std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../spec/packs/biomes/ancient-temple"),
+            &mut reg,
         );
+        let theme = reg.resolve(DisplayMode::Fun, "slate-dark", "ancient-temple", true);
+        assert_eq!(theme.mode, DisplayMode::Fun);
         let mut scene = RenderScene::new(
             288,
             760,
@@ -5238,12 +5233,14 @@ mod habitat_bubble_marquee_tests {
             "overflowing habitat bubble should keep animation loop active"
         );
 
-        let theme = PaletteRegistry::new().resolve(
-            DisplayMode::Fun,
-            "slate-dark",
-            "ancient-temple",
-            true,
+        let mut reg = PaletteRegistry::new();
+        let _ = crate::pack_loader::load_biome_pack_dir(
+            &std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../spec/packs/biomes/ancient-temple"),
+            &mut reg,
         );
+        let theme = reg.resolve(DisplayMode::Fun, "slate-dark", "ancient-temple", true);
+        assert_eq!(theme.mode, DisplayMode::Fun);
 
         let render_v16 = |now_ms: u64, reduce_motion: bool| -> Result<SceneText, &'static str> {
             let mut scene = RenderScene::new(
@@ -5302,7 +5299,12 @@ mod v16_session_card_layout_tests {
         }
         rail.replace_sessions(rail.folders().to_vec(), sessions, Some("mux-dev"));
 
-        let reg = PaletteRegistry::new();
+        let mut reg = PaletteRegistry::new();
+        let _ = crate::pack_loader::load_biome_pack_dir(
+            &std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../spec/packs/biomes/ancient-temple"),
+            &mut reg,
+        );
         let modes = [
             (DisplayMode::Fun, true, "slate-dark", "ancient-temple"),
             (DisplayMode::Boring, false, "slate-dark", "ancient-temple"),
@@ -5310,6 +5312,7 @@ mod v16_session_card_layout_tests {
 
         for (mode, buddy_installed, palette, biome) in modes {
             let theme = reg.resolve(mode, palette, biome, buddy_installed);
+            assert_eq!(theme.mode, mode);
             let mut scene = RenderScene::new(288, 760, 1.0, theme.tokens.bg, biome, mode);
             let mut hits = Vec::new();
             rail.append_v16_left_rail_scene(

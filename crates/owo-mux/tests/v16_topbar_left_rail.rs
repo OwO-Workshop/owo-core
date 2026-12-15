@@ -1,40 +1,30 @@
 //! TDD & visual rasterization tests for Variant `#16` Top Bar, Auth/Biome Popovers,
 //! Habitat Diorama, Folders, Session Cards, and `4x2` Keybar (`OwO-Workshop/owo-core-v2#62`).
 
-#[cfg(feature = "embedded-fun-assets")]
+mod common;
+
 use std::fs;
-#[cfg(feature = "embedded-fun-assets")]
 use std::path::PathBuf;
 
-use owo_ctl::{InjectBatchParams, InjectEvent};
-#[cfg(feature = "embedded-fun-assets")]
-use owo_ctl::LayoutRect;
-#[cfg(feature = "embedded-fun-assets")]
+use owo_ctl::{InjectBatchParams, InjectEvent, LayoutRect};
 use owo_mux::atlas_cache::decode_png_rgba;
 use owo_mux::clock::ManualClock;
-#[cfg(feature = "embedded-fun-assets")]
 use owo_mux::headless::encode_rgba_png;
-use owo_mux::palette::PaletteRegistry;
-#[cfg(feature = "embedded-fun-assets")]
 use owo_mux::raster::SceneRasterTarget;
-use owo_mux::render_target::RenderScene;
-#[cfg(feature = "embedded-fun-assets")]
-use owo_mux::render_target::{ColorRgba, MuxRenderTarget, RenderedFrame, Z_PANEL, Z_POPOVER};
+use owo_mux::render_target::{
+    ColorRgba, MuxRenderTarget, RenderScene, RenderedFrame, Z_PANEL, Z_POPOVER,
+};
 use owo_mux::shell::BoringShell;
-#[cfg(feature = "embedded-fun-assets")]
-use owo_mux::top_bar::AuthProviderSummary;
-use owo_mux::top_bar::{AuthFocusItem, AuthProviderStatus, TopBarState};
+use owo_mux::top_bar::{AuthFocusItem, AuthProviderStatus, AuthProviderSummary, TopBarState};
 use owo_mux::DisplayMode;
 use serde_json::{json, Map};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
-#[cfg(feature = "embedded-fun-assets")]
 fn find_hit<'a>(rects: &'a [LayoutRect], id: &str) -> Option<&'a LayoutRect> {
     rects.iter().find(|r| r.id == id)
 }
 
-#[cfg(feature = "embedded-fun-assets")]
 fn count_matching_pixels<F>(
     frame: &RenderedFrame,
     lx: f64,
@@ -64,7 +54,6 @@ where
     hits
 }
 
-#[cfg(feature = "embedded-fun-assets")]
 fn save_and_roundtrip_png(
     name: &str,
     frame: &RenderedFrame,
@@ -78,11 +67,10 @@ fn save_and_roundtrip_png(
     Ok(out_path)
 }
 
-#[cfg(feature = "embedded-fun-assets")]
 #[test]
 fn top_bar_scene_renders_fun_and_boring_with_0xproto_text_borders_and_shadows() -> TestResult {
     let mut target = SceneRasterTarget::new()?;
-    let reg = PaletteRegistry::new();
+    let reg = common::registry_with_shipped_biomes();
     let mut top_bar = TopBarState::default_boring();
 
     // Test Fun mode (ancient-temple): 46px height, 2px border, 4x4 pixel shadow.
@@ -315,11 +303,10 @@ fn top_bar_scene_renders_fun_and_boring_with_0xproto_text_borders_and_shadows() 
     Ok(())
 }
 
-#[cfg(feature = "embedded-fun-assets")]
 #[test]
 fn popovers_render_all_providers_handoff_preview_and_biomes_grid_to_png() -> TestResult {
     let mut target = SceneRasterTarget::new()?;
-    let reg = PaletteRegistry::new();
+    let reg = common::registry_with_shipped_biomes();
     let fun_theme = reg.resolve(DisplayMode::Fun, "slate-dark", "cyber-arcade", true);
 
     let mut top_bar = TopBarState::default_boring();
@@ -697,7 +684,7 @@ fn popovers_render_all_providers_handoff_preview_and_biomes_grid_to_png() -> Tes
 
 #[test]
 fn ticket_139_empty_auth_pill_is_neutral_not_green_ok() -> TestResult {
-    let reg = PaletteRegistry::new();
+    let reg = common::registry_with_shipped_biomes();
     let boring_theme = reg.resolve(DisplayMode::Boring, "slate-dark", "ancient-temple", true);
     let fun_theme = reg.resolve(DisplayMode::Fun, "slate-dark", "ancient-temple", true);
 

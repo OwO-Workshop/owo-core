@@ -1,0 +1,579 @@
+{
+  "schema": "owo.biome-pack.v2",
+  "id": "halloween",
+  "name": "Halloween",
+  "short_label": "Spooky",
+  "tag": "PUMPKINS + BATS",
+  "mode": "pixel",
+  "biome_auto_hat": "witch",
+  "palette": {
+    "bg": "#120c1a",
+    "surface": "#1d132b",
+    "chrome": "#281a3b",
+    "panel2": "#281a3b",
+    "term_bg": "#0d0814",
+    "border": "#5b2d7a",
+    "border_hi": "#fb923c",
+    "text": "#fbf4ff",
+    "muted": "#bba0cf",
+    "accent": "#fb923c",
+    "accent2": "#a3e635",
+    "ok": "#a3e635",
+    "warn": "#fb923c",
+    "err": "#f87171",
+    "idle": "#876f9e",
+    "glow": "#fb923c8a"
+  },
+  "frame_style": {
+    "border_width": 2,
+    "border_radius": 0
+  },
+  "backdrop_fx": {
+    "preset": "bats",
+    "density": 20,
+    "color": "#fb923c",
+    "speed": 1.0,
+    "layers": {
+      "glows": [
+        {
+          "id": "bg_hw_orange",
+          "x_pct": 0.14,
+          "y_pct": 0.12,
+          "radius_pct": 0.42,
+          "stops": [
+            "#fb923c29",
+            "#fb923c0e",
+            "#fb923c00"
+          ]
+        },
+        {
+          "id": "bg_hw_lime",
+          "x_pct": 0.86,
+          "y_pct": 0.84,
+          "radius_pct": 0.44,
+          "stops": [
+            "#a3e6351a",
+            "#a3e6350a",
+            "#a3e63500"
+          ]
+        },
+        {
+          "id": "bg_hw_purple_moon",
+          "x_pct": 0.52,
+          "y_pct": 0.24,
+          "radius_pct": 0.48,
+          "stops": [
+            "#a855f724",
+            "#a855f70e",
+            "#a855f700"
+          ]
+        }
+      ],
+      "particles": {
+        "kind": "bats",
+        "id_prefix": "bg_hw_bat",
+        "seed_prefix": "hw_bat",
+        "asset": "assets/bat.png",
+        "draw_w": 22.0,
+        "draw_h": 11.0,
+        "lanes": [
+          {
+            "y_pct": 0.14,
+            "period_ms": 11000
+          },
+          {
+            "y_pct": 0.28,
+            "period_ms": 14000
+          },
+          {
+            "y_pct": 0.46,
+            "period_ms": 12500
+          },
+          {
+            "y_pct": 0.68,
+            "period_ms": 15000
+          },
+          {
+            "y_pct": 0.22,
+            "period_ms": 13000
+          }
+        ]
+      },
+      "extra_particles": {
+        "kind": "embers",
+        "id_prefix": "bg_hw_wisp",
+        "seed_prefix": "hw_wisp",
+        "period_ms": 5600,
+        "steps": 12,
+        "size": 6.0,
+        "color": "#a3e635a6",
+        "glow_color": "#a3e6358c",
+        "glow_radius": 12.0,
+        "fade_edges": false,
+        "points": [
+          [
+            0.14,
+            0.78
+          ],
+          [
+            0.34,
+            0.64
+          ],
+          [
+            0.58,
+            0.82
+          ],
+          [
+            0.82,
+            0.7
+          ],
+          [
+            0.9,
+            0.42
+          ]
+        ]
+      }
+    }
+  },
+  "rooms": {
+    "hallway": "assets/helper_hallway.png",
+    "dressing_room": "assets/dressing_room.png",
+    "habitat_diorama": {
+      "sky_stops": [
+        "#0c0714",
+        "#170e26",
+        "#231438"
+      ],
+      "ground_asset": "assets/habitat_ground.png",
+      "prop_left_frames": [
+        "assets/prop_left_a.png",
+        "assets/prop_left_b.png"
+      ],
+      "prop_right_frames": [
+        "assets/prop_right_a.png",
+        "assets/prop_right_b.png"
+      ],
+      "accent_color": "#fb923c",
+      "sub_color": "#a3e635",
+      "extras": [
+        {
+          "kind": "corner_spider",
+          "web_id": "hab_hw_web",
+          "web_asset": "assets/spiderweb_corner.png",
+          "spider_id": "hab_hw_spider",
+          "spider_frames": [
+            "assets/spider_0.png",
+            "assets/spider_1.png"
+          ],
+          "silk_color": "#e2e8f0"
+        }
+      ]
+    },
+    "hallway_sconces": {
+      "color": "#fb923c",
+      "x_positions": [
+        39.5,
+        111.5,
+        211.5,
+        283.5
+      ],
+      "y_norm": 0.25,
+      "radius": 18.0,
+      "period_ms": 600
+    }
+  },
+  "ornaments": {
+    "primary": [
+      {
+        "id": "orn_pumpkin_top_l",
+        "target": "top_bar",
+        "anchor": "tl",
+        "dx": -8.0,
+        "dy": -10.0,
+        "spec": {
+          "kind": "sprite",
+          "frames": [
+            "assets/jack_o_lantern_a.png",
+            "assets/jack_o_lantern_b.png"
+          ],
+          "draw_w": 30.0,
+          "draw_h": 30.0,
+          "period_ms": 360,
+          "glow": {
+            "dx": 15.0,
+            "dy": 16.0,
+            "radius": 23.0,
+            "stops": [
+              "#fb923c8c",
+              "#ea580c2e",
+              "#ea580c00"
+            ],
+            "pulse_period_ms": 520,
+            "pulse_mode": "step3",
+            "min_alpha": 0.75,
+            "amp_alpha": 0.25
+          }
+        }
+      },
+      {
+        "id": "orn_pumpkin_top_r",
+        "target": "top_bar",
+        "anchor": "tr",
+        "dx": -22.0,
+        "dy": -10.0,
+        "spec": {
+          "kind": "sprite",
+          "frames": [
+            "assets/jack_o_lantern_a.png",
+            "assets/jack_o_lantern_b.png"
+          ],
+          "draw_w": 30.0,
+          "draw_h": 30.0,
+          "period_ms": 360,
+          "glow": {
+            "dx": 15.0,
+            "dy": 16.0,
+            "radius": 23.0,
+            "stops": [
+              "#fb923c8c",
+              "#ea580c2e",
+              "#ea580c00"
+            ],
+            "pulse_period_ms": 520,
+            "pulse_mode": "step3",
+            "min_alpha": 0.75,
+            "amp_alpha": 0.25
+          }
+        }
+      },
+      {
+        "id": "orn_web_left_tl",
+        "target": "left_rail",
+        "anchor": "tl",
+        "dx": -2.0,
+        "dy": -2.0,
+        "flip_x": false,
+        "spec": {
+          "kind": "sprite",
+          "frames": [
+            "assets/spiderweb_corner.png"
+          ],
+          "draw_w": 44.0,
+          "draw_h": 44.0
+        }
+      },
+      {
+        "id": "orn_spider_left_tl",
+        "target": "left_rail",
+        "anchor": "tl",
+        "dx": 26.0,
+        "dy": 0.0,
+        "spec": {
+          "kind": "roaming_spider",
+          "frames": [
+            "assets/spider_0.png",
+            "assets/spider_1.png"
+          ],
+          "corner_flip_x": false,
+          "span_x_mode": "width_minus",
+          "span_x_param": 96.0,
+          "span_x_max": 92.0,
+          "drop_y": 34.0,
+          "sprite_w": 18.0,
+          "sprite_h": 14.0,
+          "silk_color": "#e2e8f0"
+        }
+      },
+      {
+        "id": "orn_pumpkin_left",
+        "target": "left_rail",
+        "anchor": "tr",
+        "dx": -36.0,
+        "dy": -12.0,
+        "spec": {
+          "kind": "sprite",
+          "frames": [
+            "assets/jack_o_lantern_a.png",
+            "assets/jack_o_lantern_b.png"
+          ],
+          "draw_w": 30.0,
+          "draw_h": 30.0,
+          "period_ms": 360,
+          "glow": {
+            "dx": 15.0,
+            "dy": 16.0,
+            "radius": 23.0,
+            "stops": [
+              "#fb923c8c",
+              "#ea580c2e",
+              "#ea580c00"
+            ],
+            "pulse_period_ms": 520,
+            "pulse_mode": "step3",
+            "min_alpha": 0.75,
+            "amp_alpha": 0.25
+          }
+        }
+      },
+      {
+        "id": "orn_web_main_tl",
+        "target": "main_term",
+        "anchor": "tl",
+        "dx": -2.0,
+        "dy": -2.0,
+        "flip_x": false,
+        "spec": {
+          "kind": "sprite",
+          "frames": [
+            "assets/spiderweb_corner.png"
+          ],
+          "draw_w": 44.0,
+          "draw_h": 44.0
+        }
+      },
+      {
+        "id": "orn_spider_main_tl",
+        "target": "main_term",
+        "anchor": "tl",
+        "dx": 26.0,
+        "dy": 0.0,
+        "spec": {
+          "kind": "roaming_spider",
+          "frames": [
+            "assets/spider_0.png",
+            "assets/spider_1.png"
+          ],
+          "corner_flip_x": false,
+          "span_x_mode": "width_frac",
+          "span_x_param": 0.25,
+          "span_x_max": 110.0,
+          "drop_y": 42.0,
+          "sprite_w": 18.0,
+          "sprite_h": 14.0,
+          "silk_color": "#e2e8f0"
+        }
+      },
+      {
+        "id": "orn_web_main_tr",
+        "target": "main_term",
+        "anchor": "tr",
+        "dx": -42.0,
+        "dy": -2.0,
+        "flip_x": true,
+        "spec": {
+          "kind": "sprite",
+          "frames": [
+            "assets/spiderweb_corner.png"
+          ],
+          "draw_w": 44.0,
+          "draw_h": 44.0
+        }
+      },
+      {
+        "id": "orn_spider_main_tr",
+        "target": "main_term",
+        "anchor": "tr",
+        "dx": -26.0,
+        "dy": 0.0,
+        "spec": {
+          "kind": "roaming_spider",
+          "frames": [
+            "assets/spider_0.png",
+            "assets/spider_1.png"
+          ],
+          "corner_flip_x": true,
+          "span_x_mode": "width_frac",
+          "span_x_param": 0.25,
+          "span_x_max": 102.0,
+          "drop_y": 32.0,
+          "sprite_w": 18.0,
+          "sprite_h": 14.0,
+          "silk_color": "#e2e8f0"
+        }
+      },
+      {
+        "id": "orn_web_right_tr",
+        "target": "right_panel",
+        "anchor": "tr",
+        "dx": -42.0,
+        "dy": -2.0,
+        "flip_x": true,
+        "spec": {
+          "kind": "sprite",
+          "frames": [
+            "assets/spiderweb_corner.png"
+          ],
+          "draw_w": 44.0,
+          "draw_h": 44.0
+        }
+      },
+      {
+        "id": "orn_spider_right_tr",
+        "target": "right_panel",
+        "anchor": "tr",
+        "dx": -26.0,
+        "dy": 0.0,
+        "spec": {
+          "kind": "roaming_spider",
+          "frames": [
+            "assets/spider_0.png",
+            "assets/spider_1.png"
+          ],
+          "corner_flip_x": true,
+          "span_x_mode": "width_minus",
+          "span_x_param": 96.0,
+          "span_x_max": 96.0,
+          "drop_y": 38.0,
+          "sprite_w": 18.0,
+          "sprite_h": 14.0,
+          "silk_color": "#e2e8f0"
+        }
+      }
+    ],
+    "modal": [
+      {
+        "id": "morn_pumpkin_l",
+        "target": "modal",
+        "anchor": "tl",
+        "dx": -8.0,
+        "dy": -10.0,
+        "spec": {
+          "kind": "sprite",
+          "frames": [
+            "assets/jack_o_lantern_a.png",
+            "assets/jack_o_lantern_b.png"
+          ],
+          "draw_w": 30.0,
+          "draw_h": 30.0,
+          "period_ms": 360,
+          "glow": {
+            "dx": 15.0,
+            "dy": 16.0,
+            "radius": 23.0,
+            "stops": [
+              "#fb923c8c",
+              "#ea580c2e",
+              "#ea580c00"
+            ],
+            "pulse_period_ms": 520,
+            "pulse_mode": "step3",
+            "min_alpha": 0.75,
+            "amp_alpha": 0.25
+          }
+        }
+      },
+      {
+        "id": "morn_pumpkin_r",
+        "target": "modal",
+        "anchor": "tr",
+        "dx": -22.0,
+        "dy": -10.0,
+        "spec": {
+          "kind": "sprite",
+          "frames": [
+            "assets/jack_o_lantern_a.png",
+            "assets/jack_o_lantern_b.png"
+          ],
+          "draw_w": 30.0,
+          "draw_h": 30.0,
+          "period_ms": 360,
+          "glow": {
+            "dx": 15.0,
+            "dy": 16.0,
+            "radius": 23.0,
+            "stops": [
+              "#fb923c8c",
+              "#ea580c2e",
+              "#ea580c00"
+            ],
+            "pulse_period_ms": 520,
+            "pulse_mode": "step3",
+            "min_alpha": 0.75,
+            "amp_alpha": 0.25
+          }
+        }
+      },
+      {
+        "id": "morn_web_tl",
+        "target": "modal",
+        "anchor": "tl",
+        "dx": -2.0,
+        "dy": -2.0,
+        "flip_x": false,
+        "spec": {
+          "kind": "sprite",
+          "frames": [
+            "assets/spiderweb_corner.png"
+          ],
+          "draw_w": 44.0,
+          "draw_h": 44.0
+        }
+      },
+      {
+        "id": "morn_spider_tl",
+        "target": "modal",
+        "anchor": "tl",
+        "dx": 26.0,
+        "dy": 0.0,
+        "spec": {
+          "kind": "roaming_spider",
+          "frames": [
+            "assets/spider_0.png",
+            "assets/spider_1.png"
+          ],
+          "corner_flip_x": false,
+          "span_x_mode": "width_frac",
+          "span_x_param": 0.22,
+          "span_x_max": 76.0,
+          "drop_y": 28.0,
+          "sprite_w": 16.0,
+          "sprite_h": 12.5,
+          "silk_color": "#e2e8f0"
+        }
+      },
+      {
+        "id": "morn_web_tr",
+        "target": "modal",
+        "anchor": "tr",
+        "dx": -42.0,
+        "dy": -2.0,
+        "flip_x": true,
+        "spec": {
+          "kind": "sprite",
+          "frames": [
+            "assets/spiderweb_corner.png"
+          ],
+          "draw_w": 44.0,
+          "draw_h": 44.0
+        }
+      },
+      {
+        "id": "morn_spider_tr",
+        "target": "modal",
+        "anchor": "tr",
+        "dx": -26.0,
+        "dy": 0.0,
+        "spec": {
+          "kind": "roaming_spider",
+          "frames": [
+            "assets/spider_0.png",
+            "assets/spider_1.png"
+          ],
+          "corner_flip_x": true,
+          "span_x_mode": "width_frac",
+          "span_x_param": 0.22,
+          "span_x_max": 76.0,
+          "drop_y": 36.0,
+          "sprite_w": 16.0,
+          "sprite_h": 12.5,
+          "silk_color": "#e2e8f0"
+        }
+      }
+    ]
+  },
+  "delete_fx": {
+    "preset": "bat_swarm",
+    "hold_ms": 1600,
+    "easing": "ease_out"
+  }
+}

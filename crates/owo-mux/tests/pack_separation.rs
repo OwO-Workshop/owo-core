@@ -1,6 +1,9 @@
 //! Option A separation & runtime `$OWO_HOME/packs/` loader TDD suite
 //! (`OwO-Workshop/owo-core-v2#135`, `CHARTER.md` §§4–5).
 
+mod common;
+
+use std::collections::HashSet;
 use std::error::Error;
 use std::fs;
 use std::os::unix::fs::symlink;
@@ -10,18 +13,22 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use owo_ctl::Clock;
 use owo_mux::atlas_cache::{decode_png_rgba, BuddyCatalog, BuddyPose};
 use owo_mux::audio_queue::MockAudioBackend;
+use owo_mux::biome_art::{
+    append_biome_backdrop, append_dressing_room_scene, append_habitat_room_scene,
+    append_helper_hallway_scene, append_modal_ornaments, append_primary_frame_ornaments,
+    build_delete_fx_overlay, PrimaryFrameRects,
+};
 use owo_mux::clock::ManualClock;
 use owo_mux::headless::encode_rgba_png;
 use owo_mux::pack_loader::load_runtime_packs;
-#[cfg(not(feature = "embedded-fun-assets"))]
-use owo_mux::palette::DEFAULT_BORING_PALETTE;
-use owo_mux::palette::{PaletteKind, PaletteRegistry};
+use owo_mux::palette::{PaletteKind, PaletteRegistry, DEFAULT_BORING_PALETTE};
 use owo_mux::raster::SceneRasterTarget;
-use owo_mux::render_target::{ColorRgba, DEFAULT_CAPTURE_HEIGHT, DEFAULT_CAPTURE_WIDTH};
+use owo_mux::render_target::{
+    ColorRgba, MuxRenderTarget, Rect, RenderScene, DEFAULT_CAPTURE_HEIGHT, DEFAULT_CAPTURE_WIDTH,
+    Z_MODAL,
+};
 use owo_mux::runtime_bridge::MuxRuntime;
-#[cfg(not(feature = "embedded-fun-assets"))]
-use owo_mux::shell::load_buddy_sprite_sheet;
-use owo_mux::shell::BoringShell;
+use owo_mux::shell::{load_buddy_sprite_sheet, BoringShell};
 use owo_mux::DisplayMode;
 use serde_json::json;
 
@@ -148,51 +155,142 @@ fn base_boring_build_has_zero_embedded_pngs_and_empty_catalog() -> TestResult {
     assert_eq!(shell.fun_assets_loaded(), 0);
     assert_eq!(shell.palette_registry().boring_palettes().len(), 4);
 
-    #[cfg(not(feature = "embedded-fun-assets"))]
-    {
+    assert!(
+        shell.buddy_catalog().is_empty(),
+        "base Boring build must boot with an empty BuddyCatalog"
+    );
+    assert!(
+        shell.palette_registry().fun_biomes().is_empty(),
+        "base Boring build must ship 0 hardcoded Fun biomes"
+    );
+    assert!(
+        owo_mux::biome_art::ALL_BIOME_IDS.is_empty(),
+        "base Boring build must compile 0 hardcoded Fun biome IDs"
+    );
+    assert!(
+        !shell.has_fun_packs(),
+        "base Boring build without disk packs must report has_fun_packs() == false"
+    );
+    assert!(
+        load_buddy_sprite_sheet(Some(tmp.path()), "owo_bot", 1).is_err(),
+        "base Boring build must NOT fall back to embedded buddy PNGs"
+    );
+    assert!(
+        load_buddy_sprite_sheet(Some(tmp.path()), "pincer", 1).is_err(),
+        "base Boring build must NOT fall back to embedded pincer PNG"
+    );
+    // Requesting Fun mode for a missing biome pack falls back cleanly to Boring mode (never panics).
+    let resolved = shell.palette_registry().resolve(
+        DisplayMode::Fun,
+        DEFAULT_BORING_PALETTE,
+        "nonexistent-biome",
+        true,
+    );
+    assert_eq!(resolved.mode, DisplayMode::Boring);
+    assert_eq!(resolved.palette_id, DEFAULT_BORING_PALETTE);
+    assert_eq!(resolved.fun_assets_loaded, 0);
+
+    Ok(())
+}
+
+#[test]
+fn all_10_shipped_biome_packs_load_from_disk_and_missing_falls_back_to_boring() -> TestResult {
+    assert!(
+        owo_mux::biome_art::ALL_BIOME_IDS.is_empty(),
+        "release/default build must compile 0 biome IDs"
+    );
+
+    let tmp = TempDir::new("shipped-10-biomes")?;
+    common::stage_shipped_packs_in_owo_home(tmp.path())?;
+
+    let mut shell = BoringShell::new();
+    shell.set_buddy_installed(true);
+    let report = shell.load_runtime_packs_from(tmp.path());
+    assert!(
+        report.notices.is_empty(),
+        "all 10 shipped biome packs + 16 buddy packs must load with 0 notices, got: {:?}",
+        report.notices
+    );
+    assert_eq!(report.fun_biomes_loaded, 10);
+    assert_eq!(shell.palette_registry().fun_biomes().len(), 10);
+
+    let mut target = SceneRasterTarget::new()?;
+    let mut hashes = HashSet::new();
+    for biome_id in common::SHIPPED_BIOME_IDS {
         assert!(
-            shell.buddy_catalog().is_empty(),
-            "base Boring build must boot with an empty BuddyCatalog"
+            shell
+                .palette_registry()
+                .get(PaletteKind::Fun, biome_id)
+                .is_some(),
+            "missing loaded biome '{biome_id}' in PaletteRegistry"
         );
         assert!(
-            shell.palette_registry().fun_biomes().is_empty(),
-            "base Boring build must ship 0 hardcoded Fun biomes"
+            owo_mux::biome_art::has_runtime_biome(biome_id),
+            "missing loaded biome '{biome_id}' in biome_art"
         );
-        assert!(
-            owo_mux::biome_art::ALL_BIOME_IDS.is_empty(),
-            "base Boring build must compile 0 hardcoded Fun biome IDs"
-        );
-        assert!(
-            !shell.has_fun_packs(),
-            "base Boring build without disk packs must report has_fun_packs() == false"
-        );
-        assert!(
-            load_buddy_sprite_sheet(Some(tmp.path()), "owo_bot", 1).is_err(),
-            "base Boring build must NOT fall back to embedded buddy PNGs"
-        );
-        assert!(
-            load_buddy_sprite_sheet(Some(tmp.path()), "pincer", 1).is_err(),
-            "base Boring build must NOT fall back to embedded pincer PNG"
-        );
-        // Even if Fun is requested with buddy_installed=true but zero Fun packs exist,
-        // PaletteRegistry falls back cleanly to slate-dark Boring tokens without panicking.
-        let resolved = shell.palette_registry().resolve(
+        let theme = shell.palette_registry().resolve(
             DisplayMode::Fun,
             DEFAULT_BORING_PALETTE,
-            "nonexistent-biome",
+            biome_id,
             true,
         );
-        assert_eq!(resolved.palette_id, DEFAULT_BORING_PALETTE);
-        assert_eq!(resolved.fun_assets_loaded, 0);
-    }
+        assert_eq!(theme.mode, DisplayMode::Fun);
+        assert_eq!(theme.palette_id, biome_id);
 
-    #[cfg(feature = "embedded-fun-assets")]
-    {
-        let _ = tmp;
-        assert_eq!(shell.buddy_catalog().len(), 16);
-        assert_eq!(shell.palette_registry().fun_biomes().len(), 10);
+        let mut scene = RenderScene::new(
+            400,
+            300,
+            1.0,
+            theme.tokens.bg,
+            "pixel-biome",
+            DisplayMode::Fun,
+        );
+        append_biome_backdrop(&mut scene, biome_id, 400.0, 300.0, 500, false);
+        append_habitat_room_scene(&mut scene, biome_id, Rect::new(10.0, 60.0, 268.0, 92.0), 500, false);
+        append_primary_frame_ornaments(
+            &mut scene,
+            biome_id,
+            PrimaryFrameRects::new(
+                Rect::new(8.0, 8.0, 384.0, 44.0),
+                Rect::new(8.0, 58.0, 120.0, 230.0),
+                Rect::new(134.0, 58.0, 140.0, 230.0),
+                Some(Rect::new(280.0, 58.0, 112.0, 230.0)),
+            ),
+            500,
+            false,
+        );
+        append_modal_ornaments(&mut scene, biome_id, Rect::new(60.0, 60.0, 280.0, 180.0), 500, false);
+        append_helper_hallway_scene(&mut scene, biome_id, Rect::new(50.0, 160.0, 300.0, 44.0), 500, false);
+        append_dressing_room_scene(&mut scene, biome_id, Rect::new(80.0, 210.0, 220.0, 40.0), Z_MODAL);
+        let fx = build_delete_fx_overlay(
+            "sess",
+            biome_id,
+            DisplayMode::Fun,
+            false,
+            900,
+            Rect::new(10.0, 10.0, 140.0, 31.0),
+            42,
+        );
+        assert!(fx.sprite.rgba_pixels.iter().any(|&b| b != 0));
+        let frame = target.render_frame(&scene)?;
+        hashes.insert(frame.rgba_pixels);
     }
+    assert_eq!(
+        hashes.len(),
+        10,
+        "all 10 runtime biome packs must render distinct frames"
+    );
 
+    // Missing biome falls back cleanly to Boring mode without panicking.
+    let missing = shell.palette_registry().resolve(
+        DisplayMode::Fun,
+        DEFAULT_BORING_PALETTE,
+        "does-not-exist",
+        true,
+    );
+    assert_eq!(missing.mode, DisplayMode::Boring);
+    assert_eq!(missing.palette_id, DEFAULT_BORING_PALETTE);
+    assert_eq!(missing.fun_assets_loaded, 0);
     Ok(())
 }
 

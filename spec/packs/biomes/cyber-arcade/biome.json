@@ -1,0 +1,256 @@
+{
+  "schema": "owo.biome-pack.v2",
+  "id": "cyber-arcade",
+  "name": "Cyber Arcade",
+  "short_label": "Arcade",
+  "tag": "CRT + NEON",
+  "mode": "pixel",
+  "palette": {
+    "bg": "#0b0614",
+    "surface": "#150c26",
+    "chrome": "#201238",
+    "panel2": "#201238",
+    "term_bg": "#080410",
+    "border": "#6d28d9",
+    "border_hi": "#e879f9",
+    "text": "#f5f3ff",
+    "muted": "#b79ced",
+    "accent": "#e879f9",
+    "accent2": "#22d3ee",
+    "ok": "#a3e635",
+    "warn": "#fde047",
+    "err": "#f87171",
+    "idle": "#7c6ca6",
+    "glow": "#e879f98c"
+  },
+  "frame_style": {
+    "border_width": 3,
+    "border_radius": 0
+  },
+  "backdrop_fx": {
+    "preset": "arcade",
+    "density": 25,
+    "color": "#e879f9",
+    "speed": 1.0,
+    "layers": {
+      "glows": [
+        {
+          "id": "bg_arcade_tl",
+          "x_pct": 0.18,
+          "y_pct": 0.12,
+          "radius_pct": 0.44,
+          "stops": [
+            "#e879f92e",
+            "#e879f912",
+            "#e879f900"
+          ]
+        },
+        {
+          "id": "bg_arcade_br",
+          "x_pct": 0.84,
+          "y_pct": 0.88,
+          "radius_pct": 0.46,
+          "stops": [
+            "#22d3ee29",
+            "#22d3ee10",
+            "#22d3ee00"
+          ]
+        }
+      ],
+      "grid": {
+        "id_prefix": "bg_arcade",
+        "step": 20.0,
+        "h_color": "#e879f90a",
+        "v_color": "#22d3ee0a"
+      },
+      "scanlines": {
+        "id_prefix": "bg_arcade_scan",
+        "step": 4.0,
+        "thickness": 2.0,
+        "period_ms": 4000,
+        "min_shimmer": 0.45,
+        "amp_shimmer": 0.35,
+        "base_alpha": 41.0
+      }
+    }
+  },
+  "rooms": {
+    "hallway": "assets/helper_hallway.png",
+    "dressing_room": "assets/dressing_room.png",
+    "habitat_diorama": {
+      "sky_stops": [
+        "#0b0618",
+        "#150a2c",
+        "#200e40"
+      ],
+      "ground_asset": "assets/habitat_ground.png",
+      "prop_left_frames": [
+        "assets/prop_left_a.png",
+        "assets/prop_left_b.png"
+      ],
+      "prop_right_frames": [
+        "assets/prop_right_a.png",
+        "assets/prop_right_b.png"
+      ],
+      "accent_color": "#e879f9",
+      "sub_color": "#22d3ee"
+    },
+    "hallway_sconces": {
+      "color": "#e879f9",
+      "x_positions": [
+        39.5,
+        111.5,
+        211.5,
+        283.5
+      ],
+      "y_norm": 0.25,
+      "radius": 18.0,
+      "period_ms": 600
+    }
+  },
+  "ornaments": {
+    "primary": [
+      {
+        "id": "orn_arcade_top",
+        "target": "top_bar",
+        "anchor": "top_span",
+        "dx": 0.0,
+        "dy": -3.0,
+        "spec": {
+          "kind": "sprite",
+          "frames": [
+            "assets/arcade_strip.png"
+          ],
+          "draw_w": 120.0,
+          "draw_h": 6.0,
+          "stretch_to_width": true,
+          "width_pad": 0.0
+        }
+      },
+      {
+        "id": "orn_arcade_left",
+        "target": "left_rail",
+        "anchor": "top_span",
+        "dx": 0.0,
+        "dy": -3.0,
+        "spec": {
+          "kind": "sprite",
+          "frames": [
+            "assets/arcade_strip.png"
+          ],
+          "draw_w": 120.0,
+          "draw_h": 6.0,
+          "stretch_to_width": true,
+          "width_pad": 0.0
+        }
+      },
+      {
+        "id": "orn_arcade_main",
+        "target": "main_term",
+        "anchor": "top_span",
+        "dx": 0.0,
+        "dy": -3.0,
+        "spec": {
+          "kind": "sprite",
+          "frames": [
+            "assets/arcade_strip.png"
+          ],
+          "draw_w": 120.0,
+          "draw_h": 6.0,
+          "stretch_to_width": true,
+          "width_pad": 0.0
+        }
+      },
+      {
+        "id": "orn_arcade_hud_main",
+        "target": "main_term",
+        "anchor": "tr",
+        "dx": -62.0,
+        "dy": 7.0,
+        "spec": {
+          "kind": "arcade_hud",
+          "bg": "#080410",
+          "border": "#e879f9",
+          "heart_asset": "assets/arcade_heart.png",
+          "coin_asset": "assets/arcade_coin.png",
+          "led_color": "#4ade80",
+          "led_period_ms": 1200
+        }
+      },
+      {
+        "id": "orn_arcade_right",
+        "target": "right_panel",
+        "anchor": "top_span",
+        "dx": 0.0,
+        "dy": -3.0,
+        "spec": {
+          "kind": "sprite",
+          "frames": [
+            "assets/arcade_strip.png"
+          ],
+          "draw_w": 120.0,
+          "draw_h": 6.0,
+          "stretch_to_width": true,
+          "width_pad": 0.0
+        }
+      }
+    ],
+    "modal": [
+      {
+        "id": "morn_arcade_top",
+        "target": "modal",
+        "anchor": "top_span",
+        "dx": 0.0,
+        "dy": -3.0,
+        "spec": {
+          "kind": "sprite",
+          "frames": [
+            "assets/arcade_strip.png"
+          ],
+          "draw_w": 120.0,
+          "draw_h": 6.0,
+          "stretch_to_width": true,
+          "width_pad": 0.0
+        }
+      },
+      {
+        "id": "morn_arcade_bot",
+        "target": "modal",
+        "anchor": "bottom_span",
+        "dx": 0.0,
+        "dy": -3.0,
+        "spec": {
+          "kind": "sprite",
+          "frames": [
+            "assets/arcade_strip.png"
+          ],
+          "draw_w": 120.0,
+          "draw_h": 6.0,
+          "stretch_to_width": true,
+          "width_pad": 0.0
+        }
+      },
+      {
+        "id": "morn_arcade_hud",
+        "target": "modal",
+        "anchor": "tr",
+        "dx": -88.0,
+        "dy": -13.0,
+        "spec": {
+          "kind": "arcade_hud",
+          "bg": "#080410",
+          "border": "#e879f9",
+          "heart_asset": "assets/arcade_heart.png",
+          "coin_asset": "assets/arcade_coin.png",
+          "led_color": "#4ade80",
+          "led_period_ms": 1200
+        }
+      }
+    ]
+  },
+  "delete_fx": {
+    "preset": "neon_ko",
+    "hold_ms": 1600,
+    "easing": "ease_out"
+  }
+}

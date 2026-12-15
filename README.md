@@ -15,7 +15,7 @@ Unified Rust Cargo workspace for **The OwO Line v2 ("Playfully Powerful")** — 
 120Hz Apple Silicon **Metal GPU** (`MetalSceneRenderer` + `CAMetalLayer`, with CPU `SceneRasterTarget` fallback) multi-agent terminal cockpit:
 
 - **4 Boring Enterprise Palettes:** `slate-dark`, `graphite`, `paper-light`, and `nord-clean` — shipped 100% Boring by default with zero Fun assets on disk.
-- **10 Fun Biomes:** Loaded dynamically from runtime packs under `~/.owo/buddy/` (or compiled in with `--features embedded-fun-assets`).
+- **10 Fun Biomes:** Loaded dynamically from runtime packs under `~/.owo/packs/biomes/` and `~/.owo/buddy/`.
 - **Unified Top-5+1 `AgentProfile` Registry:** First-class support for `agy`, `claude`, `codex`, `gemini`, `opencode`, and `aider` (plus `kimi`, `grok`, and `generic_shell`), driving live `CTX`, `5H`, `7D`, and `PACE` telemetry with strict Pillar 6 silent omission when a metric is unavailable.
 - **Fast Multi-Session Workflow:** `Tab` session cycling across live `owo-ptyd` PTYs, `⌘M` Monitor / `⌘M ×2` Wire Inspector, headless `--headless` capture/inject parity, and a double-click `OwO Mux.app` macOS bundle (`scripts/package-mux-app.sh`).
 

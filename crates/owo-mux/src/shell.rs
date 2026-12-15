@@ -2,7 +2,7 @@
 //!
 //! Unifies [`PaletteRegistry`], [`TopBarState`], [`LeftRailState`], [`PtyStreamTerminal`]
 //! (multi-session live PTY map), [`RightPanelState`], [`MonitorWireState`], [`SettingsViewState`],
-//! runtime pack-loaded (or opt-in `embedded-fun-assets`) biomes (`biome_art`) and buddy sprite
+//! runtime pack-loaded biomes (`biome_art`) and buddy sprite
 //! sheets (`BuddyCatalog`), all overgrown core v2 modals (Command Palette, Master OwO Helper Hallway,
 //! New OwO Session Picker, 456px Buddy Customizer, Ticket Detail, System Monitor, Wire Inspector,
 //! Unified Settings), 300 ms double-tap chords, keyboard panel focus ring, and the 6
@@ -23,8 +23,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::anim::{derive_anim_seed, OrganicAnim, SeededAnimation};
-#[cfg(feature = "embedded-fun-assets")]
-use crate::atlas_cache::decode_png_rgba;
 use crate::atlas_cache::{
     AtlasError, AtlasSpriteSheet, BuddyBadge, BuddyCatalog, BuddyEntryMeta, BuddyPose, BuddyStyle,
     ALL_BUDDIES,
@@ -124,10 +122,6 @@ pub struct ClickBounce {
     pub duration_ms: u64,
 }
 
-#[cfg(feature = "embedded-fun-assets")]
-const EMBEDDED_OWO_BOT_SHEET: &[u8] = include_bytes!("../../../spec/buddies/owo_bot/sheet.png");
-#[cfg(feature = "embedded-fun-assets")]
-const EMBEDDED_PINCER_SHEET: &[u8] = include_bytes!("../../../spec/buddies/pincer/sheet.png");
 const V16_DEMO_TERMINAL_BYTES: &[u8] =
     b"\x1b[2J\x1b[H\x1b[1;33m$ cargo test -p owo-mux-core\x1b[0m\r\n\
       \x1b[32mrunning 42 tests ... ok (0.18s)\x1b[0m\r\n\
@@ -147,11 +141,8 @@ const HELPER_REPLY_WRAP_COLS: usize = 76;
 const HELPER_REPLY_MAX_LINES: usize = 24;
 const HELPER_THINKING_LINE: &str = "[...] thinking...";
 
-/// Loads a real RGBA8 PNG-32 buddy sprite sheet (`8x4` `64x64` frames or custom pack grid).
-///
-/// Lookup order:
-/// 1. `<owo_home>/buddy/global/buddies/<buddy_id>/` and `<owo_home>/packs/` (fail-closed `O_NOFOLLOW`)
-/// 2. Embedded workspace fallback ONLY when `feature = "embedded-fun-assets"` is enabled.
+/// Loads a real RGBA8 PNG-32 buddy sprite sheet (`8x4` `64x64` frames or custom pack grid)
+/// from `<owo_home>/buddy/global/buddies/<buddy_id>/` or `<owo_home>/packs/` (fail-closed `O_NOFOLLOW`).
 pub fn load_buddy_sprite_sheet(
     owo_home: Option<&Path>,
     buddy_id: &str,
@@ -174,30 +165,9 @@ pub fn load_buddy_sprite_sheet(
         }
     }
 
-    #[cfg(feature = "embedded-fun-assets")]
-    {
-        let fallback_bytes = if safe_id == "pincer" {
-            EMBEDDED_PINCER_SHEET
-        } else {
-            EMBEDDED_OWO_BOT_SHEET
-        };
-        let (w, h, rgba) = decode_png_rgba(fallback_bytes)?;
-        AtlasSpriteSheet::new_grid(
-            safe_id,
-            pack_rev,
-            w,
-            h,
-            BUDDY_SHEET_COLS,
-            BUDDY_SHEET_ROWS,
-            rgba,
-        )
-    }
-    #[cfg(not(feature = "embedded-fun-assets"))]
-    {
-        Err(AtlasError::InvalidPng(format!(
-            "buddy sheet '{safe_id}' not found in runtime packs"
-        )))
-    }
+    Err(AtlasError::InvalidPng(format!(
+        "buddy sheet '{safe_id}' not found in runtime packs"
+    )))
 }
 
 /// Exact Variant `#16` shell pane rectangles (`12px` top/bottom, `14px` left/right, `10px`/`12px` gaps).
@@ -4227,7 +4197,7 @@ impl BoringShell {
         &self.pack_load_notices
     }
 
-    /// Returns `true` when at least one Fun biome or buddy pack is available (runtime or embedded).
+    /// Returns `true` when at least one runtime Fun biome or buddy pack is loaded.
     #[must_use]
     pub fn has_fun_packs(&self) -> bool {
         !self.palette_registry.fun_biomes().is_empty() || !self.buddy_catalog.is_empty()
@@ -15777,11 +15747,6 @@ mod helper_intent_tests {
         assert_eq!(shell.buddy_picker_target(), Some(&BuddyPickerTarget::Helper));
         assert_eq!(shell.left_rail.habitat().helper_buddy_id(), before_id);
         assert_eq!(shell.buddy_picker_idx, expected_idx);
-        #[cfg(feature = "embedded-fun-assets")]
-        assert_eq!(
-            shell.buddy_picker_idx,
-            shell.left_rail.habitat().helper_buddy_idx
-        );
     }
 
     #[test]

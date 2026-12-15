@@ -1,13 +1,13 @@
 //! Wave 2B TDD integration suite: Living Habitat Diorama, 16-Buddy Session Cards,
 //! Folders, Inline Rename, Drag-Drop & 4x2 Keybar (`OwO-Workshop/owo-core-v2#74`).
 
+mod common;
+
 use std::collections::HashSet;
 use std::error::Error;
 
 use owo_mux::atlas_cache::{BuddyBadge, BuddyPose, ALL_BUDDIES};
-use owo_mux::biome_art::ALL_BIOME_IDS;
 use owo_mux::headless::SESSION_TILE_HEIGHT;
-#[cfg(feature = "embedded-fun-assets")]
 use owo_mux::left_rail::SessionKind;
 use owo_mux::left_rail::{
     InlineRenameTarget, LeftRailRenderOptions, LeftRailState, RenameOutcome, SessionLinkState,
@@ -162,10 +162,11 @@ fn habitat_click_buddy_cycles_all_16_and_bubble_jumps_without_local_quip_synthes
 #[test]
 fn all_10_biome_habitat_dioramas_render_distinct_scenes_and_christmas_auto_santa() -> TestResult {
     let mut target = SceneRasterTarget::new()?;
-    let reg = PaletteRegistry::new();
+    let reg = common::registry_with_shipped_biomes();
+    let catalog = common::catalog_with_shipped_buddies();
     let mut hashes = HashSet::new();
 
-    for biome_id in ALL_BIOME_IDS {
+    for biome_id in common::SHIPPED_BIOME_IDS {
         let mut rail = LeftRailState::with_v16_demo_sessions();
         rail.set_habitat_biome(biome_id);
         rail.habitat_mut().hat = BuddyHat::Auto;
@@ -184,7 +185,8 @@ fn all_10_biome_habitat_dioramas_render_distinct_scenes_and_christmas_auto_santa
         let mut hits = Vec::new();
         let opts = LeftRailRenderOptions::new(DisplayMode::Fun, true)
             .with_clock(360, false)
-            .with_pack_rev(12);
+            .with_pack_rev(12)
+            .with_buddy_catalog(&catalog);
 
         rail.append_v16_left_rail_scene(
             Rect::new(10.0, 10.0, 288.0, 740.0),
@@ -278,18 +280,18 @@ fn all_10_biome_habitat_dioramas_render_distinct_scenes_and_christmas_auto_santa
 
     assert_eq!(
         hashes.len(),
-        ALL_BIOME_IDS.len(),
+        common::SHIPPED_BIOME_IDS.len(),
         "every single one of the 10 biome dioramas must produce a visually distinct framebuffer"
     );
 
     Ok(())
 }
 
-#[cfg(feature = "embedded-fun-assets")]
 #[test]
 fn v16_demo_sessions_render_distinct_buddies_badges_disconnected_pill_and_unique_creation(
 ) -> TestResult {
-    let reg = PaletteRegistry::new();
+    let reg = common::registry_with_shipped_biomes();
+    let catalog = common::catalog_with_shipped_buddies();
     let mut rail = LeftRailState::with_v16_demo_sessions();
 
     // Verify exact V16 seeded folders & 6 sessions.
@@ -325,7 +327,9 @@ fn v16_demo_sessions_render_distinct_buddies_badges_disconnected_pill_and_unique
     rail.append_v16_left_rail_scene(
         Rect::new(10.0, 10.0, 288.0, 860.0),
         &theme,
-        LeftRailRenderOptions::new(DisplayMode::Fun, true).with_clock(500, false),
+        LeftRailRenderOptions::new(DisplayMode::Fun, true)
+            .with_clock(500, false)
+            .with_buddy_catalog(&catalog),
         &mut scene,
         &mut hits,
     );

@@ -7,7 +7,8 @@
 //! - Real `512x256` PNG-32 buddy sheet loading (`owo_bot`, `pincer`, and `$OWO_HOME` override).
 //! - Live `owo-ptyd` `zsh` PTY stream + `owod` `log.subscribe` (`metric.*` -> `MonitorWireState`) integration.
 
-#[cfg(feature = "embedded-fun-assets")]
+mod common;
+
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -21,36 +22,29 @@ use owo_ctl::{
     PeerAuthPolicy, PeerRole, UptimeClock, FEATURE_SCM_RIGHTS, MAX_FRAME_BYTES,
     MIN_PROTOCOL_VERSION, PROTOCOL_NAME, PROTOCOL_VERSION, PROTOCOL_VERSION_STR,
 };
-#[cfg(feature = "embedded-fun-assets")]
 use owo_mux::atlas_cache::{decode_png_rgba, ALL_BUDDIES};
 use owo_mux::audio_queue::MockAudioBackend;
 use owo_mux::clock::ManualClock;
 use owo_mux::headless::DOUBLE_TAP_WINDOW_MS;
-#[cfg(feature = "embedded-fun-assets")]
 use owo_mux::headless::{
     CaptureModal, CapturePopover, HeadlessCaptureState, HeadlessMuxHost, LEFT_RAIL_WIDTH,
     RIGHT_PANEL_WIDTH, SHELL_GAP_X, SHELL_GAP_Y, SHELL_PAD_X, SHELL_PAD_Y, STATUS_STRIP_HEIGHT,
     TOP_BAR_HEIGHT,
 };
-#[cfg(feature = "embedded-fun-assets")]
-use owo_mux::palette::PaletteRegistry;
-#[cfg(feature = "embedded-fun-assets")]
 use owo_mux::px_icon::{BuddyAccessory, BuddyHat};
 use owo_mux::raster::SceneRasterTarget;
-#[cfg(feature = "embedded-fun-assets")]
 use owo_mux::render_target::{
     MuxRenderTarget, DEFAULT_CAPTURE_HEIGHT, DEFAULT_CAPTURE_WIDTH, Z_BACKDROP, Z_CHROME_ORNAMENT,
     Z_MODAL, Z_MODAL_ORNAMENT,
 };
 use owo_mux::right_panel::RightPanelTab;
 use owo_mux::runtime_bridge::{run_owod_mux_loop, MuxRuntime};
-use owo_mux::shell::{compute_v16_layout, terminal_grid_for_viewport, BoringShell, PanelFocus};
-#[cfg(feature = "embedded-fun-assets")]
-use owo_mux::shell::{load_buddy_sprite_sheet, BuddyPickerTab};
-#[cfg(feature = "embedded-fun-assets")]
+use owo_mux::shell::{
+    compute_v16_layout, load_buddy_sprite_sheet, terminal_grid_for_viewport, BoringShell,
+    BuddyPickerTab, PanelFocus,
+};
 use owo_mux::terminal_pane::TelemetryStripData;
 use owo_mux::DisplayMode;
-#[cfg(feature = "embedded-fun-assets")]
 use owo_mux::MonitorOverlay;
 use owo_ptyd::{PtydConfig, PtydDaemon, PtydService};
 use owod::hub::{HubConfig, HubServer, MicrokernelHub};
@@ -115,7 +109,6 @@ fn find_rect<'a>(rects: &'a [LayoutRect], id: &str) -> Option<&'a LayoutRect> {
 }
 
 /// Computes `(distinct_rgb_count, horizontal_edge_transitions)` inside a region of decoded RGBA pixels.
-#[cfg(feature = "embedded-fun-assets")]
 fn region_richness(
     rgba: &[u8],
     img_w: u32,
@@ -147,7 +140,6 @@ fn region_richness(
     (colors.len(), edges)
 }
 
-#[cfg(feature = "embedded-fun-assets")]
 #[test]
 fn v16_layout_geometry_and_strict_boring_fun_invariance() -> TestResult {
     let layout_open = compute_v16_layout(DEFAULT_CAPTURE_WIDTH, DEFAULT_CAPTURE_HEIGHT, true);
@@ -208,6 +200,7 @@ fn v16_layout_geometry_and_strict_boring_fun_invariance() -> TestResult {
 
     // Verify §3.4 Strict Layout Invariance on BoringShell::build_scene across Boring & Fun.
     let mut shell = BoringShell::new();
+    common::load_shipped_packs_into_shell(&mut shell);
     let (boring_scene, boring_rects) = shell.build_scene(1_440, 900, 1.0, 1_000)?;
     assert!(
         !boring_scene.sprites.iter().any(|s| {
@@ -282,7 +275,6 @@ fn v16_layout_geometry_and_strict_boring_fun_invariance() -> TestResult {
     Ok(())
 }
 
-#[cfg(feature = "embedded-fun-assets")]
 #[test]
 fn headless_capture_png_renders_non_flat_rich_pixels_in_boring_fun_and_modals() -> TestResult {
     let mut host = HeadlessMuxHost::new_raster(ManualClock::new(2_000))?;
@@ -332,6 +324,7 @@ fn headless_capture_png_renders_non_flat_rich_pixels_in_boring_fun_and_modals() 
     }
 
     // 2. Fun mode capture_png pixel richness including real 64x64 buddy sprites in habitat + session tiles.
+    common::load_shipped_packs_into_shell(&mut shell);
     shell.set_buddy_installed(true);
     shell.set_display_mode(DisplayMode::Fun);
     let (fun_scene, _) = shell.build_scene(1_440, 900, 1.0, 2_180)?;
@@ -381,11 +374,11 @@ fn headless_capture_png_renders_non_flat_rich_pixels_in_boring_fun_and_modals() 
     Ok(())
 }
 
-#[cfg(feature = "embedded-fun-assets")]
 #[test]
 fn interactive_clicks_chords_cmd_held_and_scrollback_routing() -> TestResult {
     let clock = ManualClock::new(10_000);
     let mut shell = BoringShell::new();
+    common::load_shipped_packs_into_shell(&mut shell);
     shell.set_buddy_installed(true);
 
     // Seed enough terminal lines to populate scrollback history.
@@ -595,13 +588,16 @@ fn interactive_clicks_chords_cmd_held_and_scrollback_routing() -> TestResult {
 
     // 10. WiredHabitatSlotBridge in Fun mode renders real 64x64 buddy sprite with zero fallback quad
     //     and zero duplicate `habitat_buddy_sprite`.
+    let tmp = TempDir::new("interactive-wired-habitat")?;
+    common::stage_shipped_packs_in_owo_home(tmp.path())?;
     let target = SceneRasterTarget::new()?;
     let mut rt = MuxRuntime::new(
         ManualClock::new(1_000),
         target,
         MockAudioBackend::new(),
         true,
-    )?;
+    )?
+    .with_owo_home(tmp.path().to_path_buf());
     let _ = rt.apply_config_map(json!({ "display.mode": "fun" }).as_object().ok_or("obj")?)?;
     let (rt_fun_scene, _) = rt.build_scene(1_440, 900, 1.0)?;
     assert!(
@@ -625,10 +621,12 @@ fn interactive_clicks_chords_cmd_held_and_scrollback_routing() -> TestResult {
     Ok(())
 }
 
-#[cfg(feature = "embedded-fun-assets")]
 #[test]
 fn real_512x256_png32_buddy_sheet_loads_embedded_and_owo_home_override() -> TestResult {
-    let owo_bot = load_buddy_sprite_sheet(None, "owo_bot", 1)?;
+    let tmp = TempDir::new("buddy-sheet")?;
+    common::stage_shipped_packs_in_owo_home(tmp.path())?;
+
+    let owo_bot = load_buddy_sprite_sheet(Some(tmp.path()), "owo_bot", 1)?;
     assert_eq!((owo_bot.width(), owo_bot.height()), (512, 256));
     assert_eq!((owo_bot.cols(), owo_bot.rows()), (8, 4));
     let frame0 = owo_bot.extract_frame_rgba(0);
@@ -638,12 +636,11 @@ fn real_512x256_png32_buddy_sheet_loads_embedded_and_owo_home_override() -> Test
         "owo_bot frame 0 must contain visible non-transparent pixel-art pixels"
     );
 
-    let pincer = load_buddy_sprite_sheet(None, "pincer", 2)?;
+    let pincer = load_buddy_sprite_sheet(Some(tmp.path()), "pincer", 2)?;
     assert_eq!((pincer.width(), pincer.height()), (512, 256));
     assert_ne!(owo_bot.extract_frame_rgba(0), pincer.extract_frame_rgba(0));
 
     // Verify `$OWO_HOME/buddy/global/buddies/<id>/sheet.png` override takes precedence cleanly.
-    let tmp = TempDir::new("buddy-sheet")?;
     let override_dir = tmp
         .path()
         .join("buddy")
@@ -827,12 +824,12 @@ fn live_ptyd_zsh_shell_and_owod_log_subscribe_metric_stream() -> TestResult {
     Ok(())
 }
 
-#[cfg(feature = "embedded-fun-assets")]
 #[test]
 fn wave3_overgrown_modals_helper_hallway_session_picker_buddy_customizer_and_ticket_detail(
 ) -> TestResult {
     let clock = ManualClock::new(50_000);
     let mut shell = BoringShell::with_v16_demo_workspace();
+    common::load_shipped_packs_into_shell(&mut shell);
     shell.set_buddy_installed(true);
     shell.set_display_mode_recorded(DisplayMode::Fun, clock.now_ms());
 
@@ -1093,6 +1090,7 @@ fn wave3_double_tap_260ms_chords_pending_cmd_n_cancel_and_panel_focus_ring() -> 
 fn wave3_habitat_settings_bidirectional_sync_pty_speak_and_drag_to_folder() -> TestResult {
     let clock = ManualClock::new(90_000);
     let mut shell = BoringShell::with_v16_demo_workspace();
+    common::load_shipped_packs_into_shell(&mut shell);
     shell.set_buddy_installed(true);
     shell.set_display_mode_recorded(DisplayMode::Fun, clock.now_ms());
 
@@ -1229,7 +1227,6 @@ fn wave3_habitat_settings_bidirectional_sync_pty_speak_and_drag_to_folder() -> T
     Ok(())
 }
 
-#[cfg(feature = "embedded-fun-assets")]
 #[test]
 fn wave3_headless_capture_state_presets_and_multi_session_live_pty_map() -> TestResult {
     use std::io::Write;
@@ -1237,6 +1234,7 @@ fn wave3_headless_capture_state_presets_and_multi_session_live_pty_map() -> Test
 
     // 1. Multi-session live PTY map preserves independent VT100 screens across switches.
     let mut shell = BoringShell::with_v16_demo_workspace();
+    common::load_shipped_packs_into_shell(&mut shell);
     let (mux_a, mut pty_a) = UnixStream::pair()?;
     let (mux_b, mut pty_b) = UnixStream::pair()?;
     shell.attach_pty_stream_for_session("mux-dev", mux_a)?;
@@ -1292,7 +1290,6 @@ fn wave3_headless_capture_state_presets_and_multi_session_live_pty_map() -> Test
     Ok(())
 }
 
-#[cfg(feature = "embedded-fun-assets")]
 #[test]
 fn round2_polish_hats_wire_scrub_buddy_focus_cmd_b_resize_and_biome_chrome() -> TestResult {
     use owo_mux::left_rail::HabitatState;
@@ -1348,6 +1345,7 @@ fn round2_polish_hats_wire_scrub_buddy_focus_cmd_b_resize_and_biome_chrome() -> 
         MockAudioBackend::new(),
         true,
     )?;
+    common::load_shipped_packs_into_shell(rt.shell_mut());
     for biome in ["christmas", "deep-ocean"] {
         let _ = rt.apply_config_map(
             json!({ "display.mode": "fun", "display.biome": biome })
@@ -1501,6 +1499,7 @@ fn round2_polish_hats_wire_scrub_buddy_focus_cmd_b_resize_and_biome_chrome() -> 
     let _ = shell.inject_batch(&batch(vec![key_tap("Escape", &[], 1)]), &clock)?;
 
     // 6. Buddy Customizer keyboard focus ring moves cleanly on ArrowRight across Buddy/Hat/Accessory tabs.
+    common::load_shipped_packs_into_shell(&mut shell);
     shell.set_buddy_installed(true);
     let _ = shell.set_display_mode(DisplayMode::Fun);
     let _ = shell.inject_batch(&batch(vec![click_target("session_avatar_mux-dev")]), &clock)?;
@@ -1526,11 +1525,13 @@ fn round2_polish_hats_wire_scrub_buddy_focus_cmd_b_resize_and_biome_chrome() -> 
     Ok(())
 }
 
-#[cfg(feature = "embedded-fun-assets")]
 #[test]
 fn ticket_86_wired_habitat_roams_cycles_customizes_and_helper_hallway_walks() -> TestResult {
+    let tmp = TempDir::new("ticket-86-wired-habitat")?;
+    common::stage_shipped_packs_in_owo_home(tmp.path())?;
     let target = SceneRasterTarget::new()?;
-    let mut rt = MuxRuntime::new_demo(ManualClock::new(0), target, MockAudioBackend::new(), true)?;
+    let mut rt = MuxRuntime::new_demo(ManualClock::new(0), target, MockAudioBackend::new(), true)?
+        .with_owo_home(tmp.path().to_path_buf());
     let _ = rt.apply_config_map(json!({ "display.mode": "fun" }).as_object().ok_or("obj")?)?;
 
     // 1. Even with WiredHabitatSlotBridge mounted, autonomous roaming moves `buddy_ambient_sprite.x`!
@@ -1703,11 +1704,11 @@ fn ticket_86_wired_habitat_roams_cycles_customizes_and_helper_hallway_walks() ->
     Ok(())
 }
 
-#[cfg(feature = "embedded-fun-assets")]
 #[test]
 fn ticket_86_universal_cmd_arrow_enter_and_double_tap_intra_menu_navigation() -> TestResult {
     let clock = ManualClock::new(10_000);
     let mut shell = BoringShell::with_v16_demo_workspace();
+    common::load_shipped_packs_into_shell(&mut shell);
     shell.set_buddy_installed(true);
     let _ = shell.set_display_mode(DisplayMode::Fun);
 
@@ -2080,7 +2081,8 @@ fn ticket_87_all_10_biomes_hold_to_delete_cancel_complete_and_reduce_motion() ->
     //    and Boring / reduce_motion produces static linear bar with zero shake!
     let mut biome_buffers: Vec<(&str, Vec<u8>)> = Vec::new();
     let card_rect = owo_mux::render_target::Rect::new(24.0, 180.0, 268.0, 62.0);
-    for &biome_id in &owo_mux::biome_art::ALL_BIOME_IDS {
+    let _reg = common::registry_with_shipped_biomes();
+    for &biome_id in &common::SHIPPED_BIOME_IDS {
         let fx = owo_mux::biome_art::build_delete_fx_overlay(
             "mini-shell",
             biome_id,
@@ -2485,7 +2487,6 @@ fn ticket_87_drag_to_reorder_within_folder_and_across_folders_respects_6px_thres
     Ok(())
 }
 
-#[cfg(feature = "embedded-fun-assets")]
 #[test]
 fn ticket_87_seeded_animation_desynchronizes_elements_and_freezes_on_reduce_motion() -> TestResult {
     use owo_mux::anim::{derive_anim_seed, OrganicAnim, SeededAnimation};
@@ -2506,6 +2507,7 @@ fn ticket_87_seeded_animation_desynchronizes_elements_and_freezes_on_reduce_moti
 
     // Verify live Fun scene torches desynchronize across time samples and freeze on reduce_motion.
     let mut shell = BoringShell::with_v16_demo_workspace();
+    common::load_shipped_packs_into_shell(&mut shell);
     shell.set_buddy_installed(true);
     let _ = shell.set_display_mode(DisplayMode::Fun);
     shell.set_anim_boot_seed(0xCAFE_BABE);
@@ -2553,11 +2555,11 @@ fn ticket_87_seeded_animation_desynchronizes_elements_and_freezes_on_reduce_moti
     Ok(())
 }
 
-#[cfg(feature = "embedded-fun-assets")]
 #[test]
 fn ticket_107_single_click_habitat_buddy_opens_buddy_picker_in_fun_mode_only() -> TestResult {
     let clock = ManualClock::new(107_000);
     let mut shell = BoringShell::with_v16_demo_workspace();
+    common::load_shipped_packs_into_shell(&mut shell);
     shell.set_buddy_installed(true);
 
     // 1. In Boring mode (Pillar 6), habitat_buddy and session_avatar_* hit targets do not exist,
@@ -2925,10 +2927,9 @@ fn ticket_114_apple_style_drag_to_group_edge_reorder_and_dissolve() -> TestResul
     Ok(())
 }
 
-#[cfg(feature = "embedded-fun-assets")]
 #[test]
 fn top_bar_and_layout_rects_invariant_across_all_ten_fun_biomes() -> TestResult {
-    let registry = PaletteRegistry::new();
+    let registry = common::registry_with_shipped_biomes();
     let fun_biomes = registry.fun_biomes();
     assert_eq!(
         fun_biomes.len(),
@@ -2951,6 +2952,7 @@ fn top_bar_and_layout_rects_invariant_across_all_ten_fun_biomes() -> TestResult 
     // Check both desktop (1440x900) and narrow boundary (460x900) viewports.
     for (viewport_w, viewport_h) in [(1_440_u32, 900_u32), (460_u32, 900_u32)] {
         let mut shell = BoringShell::new();
+        common::load_shipped_packs_into_shell(&mut shell);
         shell.set_buddy_installed(true);
         assert_eq!(
             shell.set_display_mode(DisplayMode::Boring),
@@ -5101,10 +5103,10 @@ fn ticket_188_helper_executes_slash_commands_nl_intents_and_truthful_fallback() 
     Ok(())
 }
 
-#[cfg(feature = "embedded-fun-assets")]
 #[test]
 fn ticket_188_helper_embedded_biomes_buddy_and_quick_chips() -> TestResult {
     let mut shell = BoringShell::with_v16_demo_workspace();
+    common::load_shipped_packs_into_shell(&mut shell);
     let clock = ManualClock::new(20_000);
     shell.set_buddy_installed(true);
     shell.set_display_mode(DisplayMode::Fun);
@@ -5798,7 +5800,6 @@ fn ticket_149_six_state_semantic_lamps_distinct_buffers_and_reduce_motion() -> T
     use std::collections::HashSet;
 
     use owo_mux::left_rail::{LeftRailRenderOptions, LeftRailState, SessionStatus};
-    use owo_mux::palette::PaletteRegistry;
     use owo_mux::px_icon::{status_pip_sprite, StatusPipKind};
     use owo_mux::render_target::{ColorRgba, Rect, RenderScene, Z_PANEL};
     use owo_mux::right_panel::{RightPanelState, RightPanelTab, TicketEntry};
@@ -5841,7 +5842,7 @@ fn ticket_149_six_state_semantic_lamps_distinct_buffers_and_reduce_motion() -> T
     assert_eq!(max_sleep_alpha, 158);
 
     // Left Rail maps all 6 semantic states and reduce_motion freezes Thinking/Warn deterministically.
-    let reg = PaletteRegistry::new();
+    let reg = common::registry_with_shipped_biomes();
     let theme = reg.resolve(DisplayMode::Boring, "slate-dark", "ancient-temple", false);
     let mut rail = LeftRailState::with_v16_demo_sessions();
     let mut sessions = rail.sessions().to_vec();
@@ -5994,6 +5995,7 @@ fn ticket_149_all_seven_modals_render_8px_shadows_in_fun_and_clean_boring_shadow
     };
 
     let mut fun_shell = BoringShell::with_v16_demo_workspace();
+    common::load_shipped_packs_into_shell(&mut fun_shell);
     fun_shell.set_buddy_installed(true);
     let _ = fun_shell.set_display_mode(DisplayMode::Fun);
 
@@ -6041,12 +6043,11 @@ fn ticket_149_all_seven_modals_render_8px_shadows_in_fun_and_clean_boring_shadow
 
 #[test]
 fn ticket_149_settings_and_terminal_6px_scrollbars_on_overflow_and_omitted_when_fit() -> TestResult {
-    use owo_mux::palette::PaletteRegistry;
     use owo_mux::render_target::{Rect, RenderScene, PIXEL_SCROLLBAR_WIDTH};
     use owo_mux::settings_view::SettingsViewState;
     use owo_mux::terminal_pane::PtyStreamTerminal;
 
-    let reg = PaletteRegistry::new();
+    let reg = common::registry_with_shipped_biomes();
     let theme = reg.resolve(DisplayMode::Boring, "slate-dark", "ancient-temple", false);
 
     // 1. Settings View: filtered to 1 item fits (no scrollbar); full category overflows (6px scrollbar).
@@ -6153,14 +6154,13 @@ fn ticket_149_settings_and_terminal_6px_scrollbars_on_overflow_and_omitted_when_
     Ok(())
 }
 
-#[cfg(feature = "embedded-fun-assets")]
 #[test]
 fn ticket_149_pose_synced_hat_bob_and_sprite_shading_in_habitat_and_buddy_picker() -> TestResult {
-    use owo_mux::atlas_cache::{BuddyBadge, BuddyCatalog, BuddyPose, BuddyStyle};
+    use owo_mux::atlas_cache::{BuddyBadge, BuddyPose, BuddyStyle};
     use owo_mux::px_icon::{BuddyAccessory, BuddyHat};
     use owo_mux::render_target::{ColorRgba, Rect, RenderScene, Z_PANEL};
 
-    let catalog = BuddyCatalog::global();
+    let catalog = common::catalog_with_shipped_buddies();
     let rect = Rect::new(40.0, 40.0, 40.0, 40.0);
 
     // 1. Unit verification of push_buddy_composite: pose-synced hat/acc (dx, dy) + 2px shadow + rim glow.
@@ -6254,6 +6254,7 @@ fn ticket_149_pose_synced_hat_bob_and_sprite_shading_in_habitat_and_buddy_picker
     // 2. Live shell integration: BOTH Habitat AND Buddy Picker hat bob cleanly across timestamps!
     let clock = ManualClock::new(1_000);
     let mut shell = BoringShell::with_v16_demo_workspace();
+    common::load_shipped_packs_into_shell(&mut shell);
     shell.set_buddy_installed(true);
     let _ = shell.set_display_mode(DisplayMode::Fun);
     let _ = shell.select_fun_biome("cyber-arcade");
@@ -6426,12 +6427,12 @@ fn ticket_149_pose_synced_hat_bob_and_sprite_shading_in_habitat_and_buddy_picker
     Ok(())
 }
 
-#[cfg(feature = "embedded-fun-assets")]
 #[test]
 fn ticket_148_buddy_hat_none_gear_roaming_and_prop_fsm_end_to_end() -> TestResult {
     let clock = ManualClock::new(148_000);
     let target = SceneRasterTarget::new()?;
     let mut rt = MuxRuntime::new_demo(clock.clone(), target, MockAudioBackend::new(), true)?;
+    common::load_shipped_packs_into_shell(rt.shell_mut());
 
     // 1. BuddyHat::Auto respects mux.buddy_gear in both habitat and Buddy Picker spotlight;
     //    BuddyHat::None NEVER renders a hat in christmas or deep-ocean.
@@ -7257,6 +7258,7 @@ fn ticket_230_tab_and_shift_tab_cycle_sessions_and_preserve_modal_slash_pty() ->
     );
 
     // 2. Buddy Picker open: Tab cycles buddy picker tab and does NOT switch session.
+    common::load_shipped_packs_into_shell(&mut shell);
     shell.set_buddy_installed(true);
     shell.set_display_mode(DisplayMode::Fun);
     let _ = shell.build_scene(1_440, 900, 1.0, clock.now_ms())?;
