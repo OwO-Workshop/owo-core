@@ -57,6 +57,9 @@ use crate::state_bus::{
     LeaseRecord, StateDelivery, StateTable, StateWatchOutcome, DEFAULT_SUBSCRIBER_RING_CAPACITY,
 };
 use crate::stream_broker::{dup_fd_cloexec, BrokeredStream, StreamBroker, StreamPeerContext};
+use crate::supervisor::{
+    SupervisedComponentHealth, Supervisor, SupervisorAction, SupervisorConfig,
+};
 
 /// Frozen 5-primitive microkernel verb families enforced by `owod` (`CHARTER.md` §3).
 pub const KERNEL_PRIMITIVES: [&str; 5] = [
@@ -512,6 +515,7 @@ pub struct HubConfig {
     pub boot_reconcile_window_ms: u64,
     pub hung_eviction_ms: u64,
     pub cold_start_timeout_ms: u64,
+    pub supervisor: Option<SupervisorConfig>,
 }
 
 impl HubConfig {
@@ -535,6 +539,7 @@ impl HubConfig {
             boot_reconcile_window_ms: DEFAULT_BOOT_RECONCILE_WINDOW_MS,
             hung_eviction_ms: DEFAULT_HUNG_EVICTION_MS,
             cold_start_timeout_ms: DEFAULT_COLD_START_TIMEOUT_MS,
+            supervisor: None,
         }
     }
 
@@ -579,6 +584,13 @@ impl HubConfig {
     #[must_use]
     pub fn with_signing_policy(mut self, resolved: &ResolvedPeerAuth) -> Self {
         self.apply_signing_policy(resolved);
+        self
+    }
+
+    /// Enables component supervision with the given [`SupervisorConfig`].
+    #[must_use]
+    pub const fn with_supervisor(mut self, supervisor: SupervisorConfig) -> Self {
+        self.supervisor = Some(supervisor);
         self
     }
 
@@ -732,6 +744,8 @@ pub struct HubHealthSnapshot {
     pub config_rev: u64,
     pub registry_rev: u64,
     pub services: Vec<ServiceHealthRecord>,
+    #[serde(default)]
+    pub supervised: Vec<SupervisedComponentHealth>,
 }
 
 /// Summary of a lifecycle maintenance sweep (`EVFILT_PROC` exits, TTL expiries, hung evictions).
@@ -874,6 +888,7 @@ pub struct MicrokernelHub {
     stream_broker: StreamBroker,
     proc_watcher: ProcExitWatcher,
     launcher: Arc<dyn ComponentLauncher>,
+    supervisor: Option<Supervisor>,
     socket_path: Option<PathBuf>,
     draining: Option<HubDrainingParams>,
     enforce_live_pid_watch: bool,
@@ -940,6 +955,7 @@ impl MicrokernelHub {
         }
         let stream_broker = StreamBroker::new();
         let proc_watcher = ProcExitWatcher::new()?;
+        let supervisor = config.supervisor.map(Supervisor::new);
 
         Ok(Self {
             config,
@@ -955,6 +971,7 @@ impl MicrokernelHub {
             stream_broker,
             proc_watcher,
             launcher: Arc::new(SystemComponentLauncher::new()),
+            supervisor,
             socket_path: None,
             draining: None,
             enforce_live_pid_watch: false,
@@ -1067,16 +1084,132 @@ impl MicrokernelHub {
     }
 
     /// Returns the earliest monotonic maintenance deadline (`CLOCK_UPTIME_RAW` state/lease TTL
-    /// expiry or `2s` hung-daemon eviction probe), or `None` when nothing is scheduled.
+    /// expiry, `2s` hung-daemon eviction probe, or supervisor timer), or `None` when idle.
     #[must_use]
     pub fn next_maintenance_deadline_ms(&self) -> Option<u64> {
         let state_dl = self.state_table.next_expiry_mono_ms();
         let hung_dl = self.registry.next_hung_eviction_deadline_ms();
-        match (state_dl, hung_dl) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (Some(a), None) | (None, Some(a)) => Some(a),
-            (None, None) => None,
+        let sup_dl = if self.is_draining() {
+            None
+        } else {
+            self.supervisor.as_ref().and_then(Supervisor::next_deadline_ms)
+        };
+        [state_dl, hung_dl, sup_dl].into_iter().flatten().min()
+    }
+
+    fn arm_supervisor_on_boot(&mut self) {
+        self.sync_supervisor_components();
+    }
+
+    fn sync_supervisor_components(&mut self) {
+        let now_mono = self.clock.now_ms();
+        let supervised_ids = self.registry.supervised_service_ids();
+        let registry = &self.registry;
+        if let Some(ref mut sup) = self.supervisor {
+            sup.sync_supervised(
+                supervised_ids,
+                |id| registry.get(id).is_some_and(|svc| svc.online),
+                now_mono,
+            );
         }
+    }
+
+    fn mark_supervisor_stopped(&mut self, service_id: &str) {
+        if let Some(ref mut sup) = self.supervisor {
+            if sup.is_supervised(service_id) {
+                sup.on_stop(service_id);
+            }
+        }
+    }
+
+    fn mark_supervisor_started(&mut self, service_id: &str, now_mono_ms: u64) {
+        if let Some(ref mut sup) = self.supervisor {
+            if sup.is_supervised(service_id) {
+                sup.on_start(service_id, now_mono_ms);
+            }
+        }
+    }
+
+    fn supervisor_boot_grace_ms(&self) -> u64 {
+        self.supervisor
+            .as_ref()
+            .map_or(self.config.cold_start_timeout_ms, |s| s.config().boot_grace_ms)
+    }
+
+    fn notify_supervisor_evictions(&mut self, evicted: &[EvictedService], now_mono_ms: u64) {
+        if self.draining.is_some() {
+            return;
+        }
+        let mut degraded_alerts = Vec::new();
+        if let Some(ref mut sup) = self.supervisor {
+            for ev in evicted {
+                if ev.reason == EvictionReason::ExplicitUnregister {
+                    continue;
+                }
+                if let Some(SupervisorAction::Degraded {
+                    service_id,
+                    recent_launches,
+                }) = sup.on_crash(&ev.service_id, now_mono_ms)
+                {
+                    degraded_alerts.push((service_id, recent_launches));
+                }
+            }
+        }
+        for (service_id, recent_launches) in degraded_alerts {
+            self.emit_supervisor_degraded_log(&service_id, recent_launches, now_mono_ms);
+        }
+    }
+
+    fn poll_supervisor_due(&mut self) -> Vec<String> {
+        if self.is_draining() {
+            return Vec::new();
+        }
+        let now_mono = self.clock.now_ms();
+        let actions = {
+            let registry = &self.registry;
+            let Some(ref mut sup) = self.supervisor else {
+                return Vec::new();
+            };
+            sup.poll_due(now_mono, |id| {
+                registry.get(id).is_some_and(|svc| svc.online)
+            })
+        };
+        let mut launches = Vec::new();
+        for action in actions {
+            match action {
+                SupervisorAction::Launch { service_id, .. } => launches.push(service_id),
+                SupervisorAction::Degraded {
+                    service_id,
+                    recent_launches,
+                } => self.emit_supervisor_degraded_log(&service_id, recent_launches, now_mono),
+            }
+        }
+        launches
+    }
+
+    fn emit_supervisor_degraded_log(
+        &self,
+        service_id: &str,
+        recent_launches: usize,
+        now_mono_ms: u64,
+    ) {
+        let mut payload = Map::new();
+        payload.insert("service_id".into(), Value::String(service_id.to_owned()));
+        payload.insert(
+            "recent_launches".into(),
+            Value::from(recent_launches as u64),
+        );
+        let _ = self.log_store.emit(LogEmitInput {
+            ts_ms: None,
+            ts_mono_ns: Some(now_mono_ms.saturating_mul(1_000_000)),
+            level: LogLevel::Warn,
+            service: "owod".to_owned(),
+            session_id: None,
+            op_id: None,
+            kind: LogKind::Event,
+            message: "component.degraded".to_owned(),
+            payload: Value::Object(payload),
+        });
     }
 
     fn config_store_handles(&self) -> (Arc<Mutex<ConfigStore>>, Arc<AtomicU64>) {
@@ -1143,6 +1276,7 @@ impl MicrokernelHub {
 
         // 3. `2s` on-demand hung-daemon eviction.
         let hung = self.registry.evict_hung_services(now_mono_ms);
+        self.notify_supervisor_evictions(&hung, now_mono_ms);
         for ev in hung {
             let cleanup = self.state_table.cleanup_owner(ev.owner, now_unix);
             let streams = self.stream_broker.cleanup_owner(ev.owner);
@@ -1165,6 +1299,7 @@ impl MicrokernelHub {
         let now_mono_ms = self.clock.now_ms();
         let now_unix = now_unix_ms();
         let evicted_services = self.registry.handle_owner_exit(owner, now_mono_ms);
+        self.notify_supervisor_evictions(&evicted_services, now_mono_ms);
         let CleanupSummary {
             removed_state_deltas,
             released_leases,
@@ -1193,6 +1328,7 @@ impl MicrokernelHub {
             now_mono_ms,
             EvictionReason::PeerDisconnected,
         );
+        self.notify_supervisor_evictions(&evicted_services, now_mono_ms);
         let CleanupSummary {
             removed_state_deltas,
             released_leases,
@@ -1255,6 +1391,15 @@ impl MicrokernelHub {
     pub fn health_snapshot(&self) -> Result<HubHealthSnapshot, CtlError> {
         let now_mono_ms = self.clock.now_ms();
         let config_rev = self.config_rev.load(Ordering::Acquire);
+        let supervised = self
+            .supervisor
+            .as_ref()
+            .map(|sup| {
+                sup.snapshot(now_mono_ms, |id| {
+                    self.registry.get(id).is_some_and(|svc| svc.online)
+                })
+            })
+            .unwrap_or_default();
         Ok(HubHealthSnapshot {
             service: "owod".to_owned(),
             version: env!("CARGO_PKG_VERSION").to_owned(),
@@ -1266,6 +1411,7 @@ impl MicrokernelHub {
             config_rev,
             registry_rev: self.registry.registry_rev(),
             services: self.registry.health_snapshot(),
+            supervised,
         })
     }
 
@@ -1557,6 +1703,9 @@ impl MicrokernelHub {
                         format!("registering process {} already exited", ctx.owner.pid),
                     ));
                 }
+                if let Some(ref mut sup) = self.supervisor {
+                    sup.on_online(&parsed.service_id);
+                }
                 ctx.service_id = Some(parsed.service_id);
                 to_result_map(&res)
             }
@@ -1588,6 +1737,7 @@ impl MicrokernelHub {
             "service.component.rescan" | "component.rescan" => {
                 let roots = self.config.component_scan_roots();
                 let res = self.registry.rescan_component_roots(&roots)?;
+                self.sync_supervisor_components();
                 to_result_map(&res)
             }
             "service.component.list" | "component.list" => {
@@ -1620,6 +1770,8 @@ impl MicrokernelHub {
                     }
                 }
                 let spec = resolve_launchable_spec(&self.registry, &parsed.service_id)?;
+                let now_mono = self.clock.now_ms();
+                self.mark_supervisor_started(&parsed.service_id, now_mono);
                 let outcome = self
                     .launcher
                     .start_component(&parsed.service_id, &spec, self.socket_path.as_deref())
@@ -1700,6 +1852,7 @@ impl MicrokernelHub {
                         )
                     })?;
                 let now_mono = self.clock.now_ms();
+                self.mark_supervisor_stopped(&parsed.service_id);
                 let was_running = self
                     .registry
                     .mark_service_stopped(&parsed.service_id, now_mono)
@@ -3148,6 +3301,7 @@ impl HubServer {
         listener.set_nonblocking(true)?;
         hub.enforce_live_pid_watch = true;
         hub.socket_path = Some(listener.path().to_path_buf());
+        hub.arm_supervisor_on_boot();
         let launchd_managed = listener.is_launchd_managed();
         let proc_watcher_fd = hub.proc_watcher_fd();
 
@@ -3285,6 +3439,7 @@ struct InflightColdStart {
     launch_detail: Option<String>,
     recovery_cmd: String,
     waiters: Vec<ColdStartWaiter>,
+    supervisor_initiated: bool,
 }
 
 struct ReactorRuntime {
@@ -3671,7 +3826,7 @@ impl ReactorRuntime {
                 }
             }
             inflight.waiters = remaining;
-            if group_expired || inflight.waiters.is_empty() {
+            if group_expired || (!inflight.supervisor_initiated && inflight.waiters.is_empty()) {
                 empty_cold_starts.push(service_id.clone());
             }
         }
@@ -3719,6 +3874,17 @@ impl ReactorRuntime {
             }
         }
 
+        // 5. Supervisor due launches (coalesced into inflight_cold_starts; skipped while draining).
+        let due_launches = self
+            .hub
+            .lock()
+            .ok()
+            .map(|mut g| g.poll_supervisor_due())
+            .unwrap_or_default();
+        for service_id in due_launches {
+            self.try_enqueue_supervisor_launch(&service_id);
+        }
+
         self.flush_hub_subscriptions();
     }
 
@@ -3740,6 +3906,7 @@ impl ReactorRuntime {
                     let reply = result.and_then(|discovered| {
                         let mut guard = self.hub.lock().map_err(|_| CtlError::LockPoisoned)?;
                         let res = guard.registry_mut().apply_discovered_components(discovered);
+                        guard.sync_supervisor_components();
                         to_result_map(&res)
                     });
                     match reply {
@@ -4787,13 +4954,18 @@ impl ReactorRuntime {
                 let requested_timeout = parsed
                     .timeout_ms
                     .map(|ms| ms.clamp(100, DEFAULT_COLD_START_TIMEOUT_MS));
-                if !self.try_enqueue_cold_start(
+                if self.try_enqueue_cold_start(
                     &parsed.service_id,
                     caller_token,
                     req_id,
                     requested_timeout,
                     ColdStartWaiterKind::ServiceStart,
                 ) {
+                    if let Ok(mut guard) = self.hub.lock() {
+                        let now_mono = guard.now_mono_ms();
+                        guard.mark_supervisor_started(&parsed.service_id, now_mono);
+                    }
+                } else {
                     let err = cold_start_error(
                         ErrorCode::Unavailable,
                         &parsed.service_id,
@@ -4886,6 +5058,7 @@ impl ReactorRuntime {
                     ))
                 } else {
                     let now_mono = guard.now_mono_ms();
+                    guard.mark_supervisor_stopped(&parsed.service_id);
                     let evicted = guard
                         .registry_mut()
                         .mark_service_stopped(&parsed.service_id, now_mono);
@@ -5013,6 +5186,7 @@ impl ReactorRuntime {
         };
 
         if let Some(existing) = self.inflight_cold_starts.get_mut(service_id) {
+            existing.deadline_mono_ms = existing.deadline_mono_ms.max(waiter_deadline);
             existing.waiters.push(waiter);
             return true;
         }
@@ -5035,9 +5209,73 @@ impl ReactorRuntime {
                 launch_detail: None,
                 recovery_cmd,
                 waiters: vec![waiter],
+                supervisor_initiated: false,
             },
         );
         true
+    }
+
+    /// Launches a supervised component through the shared `inflight_cold_starts` singleflight
+    /// table (waiter-less entry) so concurrent `service.start`/`service.call` coalesce instead of
+    /// spawning a duplicate process.
+    fn try_enqueue_supervisor_launch(&mut self, service_id: &str) {
+        if self.inflight_cold_starts.contains_key(service_id) {
+            return;
+        }
+        let lookup = {
+            let Ok(guard) = self.hub.lock() else {
+                return;
+            };
+            if guard.is_draining() {
+                return;
+            }
+            if guard
+                .registry()
+                .get(service_id)
+                .is_some_and(|svc| svc.online)
+            {
+                return;
+            }
+            let Some(spec) = guard
+                .registry()
+                .launch_spec(service_id)
+                .filter(|s| s.is_launchable())
+                .cloned()
+            else {
+                return;
+            };
+            (
+                spec,
+                guard.launcher(),
+                guard.socket_path_clone(),
+                guard.now_mono_ms(),
+                guard.cold_start_timeout_ms(),
+                guard.supervisor_boot_grace_ms(),
+            )
+        };
+        let (spec, launcher, socket_path, now_mono, cold_start_timeout_ms, supervisor_grace_ms) =
+            lookup;
+        let group_budget_ms = cold_start_timeout_ms.min(supervisor_grace_ms).max(50);
+        let job = WorkerJob::ColdStartLaunch {
+            service_id: service_id.to_owned(),
+            spec,
+            launcher,
+            socket_path,
+        };
+        if self.worker_pool.try_submit(job).is_err() {
+            return;
+        }
+        self.inflight_cold_starts.insert(
+            service_id.to_owned(),
+            InflightColdStart {
+                deadline_mono_ms: now_mono.saturating_add(group_budget_ms),
+                timeout_budget_ms: group_budget_ms,
+                launch_detail: None,
+                recovery_cmd: format!("owo component restart {service_id}"),
+                waiters: Vec::new(),
+                supervisor_initiated: true,
+            },
+        );
     }
 
     fn resume_cold_start_waiters(&mut self, service_id: &str) {
