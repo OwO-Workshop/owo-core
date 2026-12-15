@@ -5,13 +5,16 @@ use std::time::Duration;
 use owo_ctl::agent_profile::AgentActivitySignal;
 use owo_ctl::{InjectBatchParams, InjectEvent};
 use owo_mux::clock::ManualClock;
+use owo_mux::left_rail::SessionLinkState;
 use owo_mux::palette::{PaletteRegistry, DEFAULT_BORING_PALETTE, DEFAULT_FUN_BIOME};
+use owo_mux::pty_transport::{PtyTransport, PTY_MAX_POLL_READ_BYTES};
 use owo_mux::render_target::{Rect, RenderScene};
 use owo_mux::shell::{BoringShell, PtyShellAction};
 use owo_mux::terminal_input::{
     encode_key_event, TerminalKey, TerminalKeyEventKind, TerminalModifiers,
 };
 use owo_mux::terminal_pane::{PtyStreamTerminal, TerminalColor, Vt100Screen};
+use owo_mux::terminal_vt::{UnderlineStyle, VtDamage};
 use owo_mux::DisplayMode;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -154,7 +157,7 @@ fn vt_features_charset_bce_colon_sgr_dim_strikethrough_cursor_shapes_and_reflow(
     term.screen_mut().feed_bytes(b"\r\n\x1b[41mA\x1b[K\x1b[0m");
     let row1 = term
         .screen()
-        .viewport_row(1)
+        .viewport_row_cells(1)
         .ok_or("missing row 1")?;
     assert_eq!(row1[0].ch, 'A');
     assert_eq!(row1[0].bg, Some(TerminalColor::Indexed(1)));
@@ -168,7 +171,7 @@ fn vt_features_charset_bce_colon_sgr_dim_strikethrough_cursor_shapes_and_reflow(
     // and DECSCUSR beam cursor (CSI 6 SP q).
     term.screen_mut()
         .feed_bytes(b"\r\n\x1b[2;3;9;38:2::12:34:56mstyled\x1b[0m\x1b[6 q");
-    let row2 = term.screen().viewport_row(2).ok_or("missing row 2")?;
+    let row2 = term.screen().viewport_row_cells(2).ok_or("missing row 2")?;
     assert_eq!(row2[0].fg, Some(TerminalColor::Rgb(12, 34, 56)));
     assert!(row2[0].dim);
     assert!(row2[0].italic);
@@ -566,7 +569,7 @@ fn passive_osc_hooks_title_cwd_agent_signal_and_osc8_past_1024_links() -> TestRe
     }
     let last_row = screen.cursor().0.saturating_sub(1);
     assert_eq!(
-        screen.cell_hyperlink(last_row, 0),
+        screen.cell_hyperlink(last_row, 0).as_deref(),
         Some("https://example.com/link-1099"),
         "OSC-8 hyperlink resolution must not saturate after 1,024 historical links"
     );
@@ -895,5 +898,209 @@ fn alternate_scroll_enabled_and_same_link_target_helpers() -> TestResult {
     assert!(screen.same_link_target((5, 0), (5, 14)));
     assert!(screen.same_link_target((5, 14), (5, 15)));
     assert!(!screen.same_link_target((5, 14), (5, 16)));
+    Ok(())
+}
+
+#[test]
+fn seam1_underline_styles_and_colors_preserved_in_cell_view_and_terminal_cell() -> TestResult {
+    let mut screen = Vt100Screen::new(60, 6)?;
+    screen.feed_bytes(
+        concat!(
+            "\x1b[4:1mS\x1b[4:2mD\x1b[4:3mC\x1b[4:4mT\x1b[4:5mH\x1b[4:0mN",
+            "\x1b[4:3;58:2::255:128:64mR",
+            "\x1b[4:2;58:5:196mI",
+            "\x1b[59mZ",
+            "\x1b[0m",
+            " 你",
+        )
+        .as_bytes(),
+    );
+
+    let mut styles = Vec::new();
+    let mut widths = Vec::new();
+    let mut colors = Vec::new();
+    screen.visit_visible_row(0, &mut |cell| {
+        if cell.col < 12 {
+            styles.push((cell.col, cell.ch, cell.attrs.underline));
+            widths.push((cell.col, cell.width));
+            colors.push((cell.col, cell.attrs.underline_color));
+        }
+    });
+
+    assert_eq!(styles[0], (0, 'S', UnderlineStyle::Single));
+    assert_eq!(styles[1], (1, 'D', UnderlineStyle::Double));
+    assert_eq!(styles[2], (2, 'C', UnderlineStyle::Curly));
+    assert_eq!(styles[3], (3, 'T', UnderlineStyle::Dotted));
+    assert_eq!(styles[4], (4, 'H', UnderlineStyle::Dashed));
+    assert_eq!(styles[5], (5, 'N', UnderlineStyle::None));
+    assert_eq!(styles[6], (6, 'R', UnderlineStyle::Curly));
+    assert_eq!(colors[6], (6, Some(TerminalColor::Rgb(255, 128, 64))));
+    assert_eq!(styles[7], (7, 'I', UnderlineStyle::Double));
+    assert_eq!(colors[7], (7, Some(TerminalColor::Indexed(196))));
+    assert_eq!(styles[8], (8, 'Z', UnderlineStyle::Double));
+    assert_eq!(colors[8], (8, None));
+    // Authoritative width: ' ' (col 9) = 1, '你' (col 10) = 2, spacer (col 11) = 0.
+    assert_eq!(widths[9], (9, 1));
+    assert_eq!(widths[10], (10, 2));
+    assert_eq!(widths[11], (11, 0));
+
+    let row0 = screen.viewport_row_cells(0).ok_or("missing row 0")?;
+    assert_eq!(row0[2].underline_style, UnderlineStyle::Curly);
+    assert!(row0[2].underline);
+    assert_eq!(row0[5].underline_style, UnderlineStyle::None);
+    assert!(!row0[5].underline);
+    assert_eq!(row0[6].underline_color, Some(TerminalColor::Rgb(255, 128, 64)));
+    assert_eq!(row0[7].underline_color, Some(TerminalColor::Indexed(196)));
+    assert_eq!(row0[8].underline_color, None);
+    Ok(())
+}
+
+#[test]
+fn seam1_burst_coalescing_single_generation_bump_damage_and_scrollback_tail() -> TestResult {
+    let (mux_stream, mut peer) = UnixStream::pair()?;
+    let mut term = PtyStreamTerminal::new_empty("burst-coalesce", 80, 24)?;
+    term.attach_stream(mux_stream)?;
+    let _ = term.screen_mut().take_damage();
+    let gen_before = term.screen().generation();
+
+    // Write >256 KiB across a background writer thread so each poll_output drains many 4 KiB
+    // chunks (up to 256 KiB) in one coalesced feed_bytes call -> generation bumps strictly once per poll.
+    let mut payload = Vec::with_capacity(280 * 1024);
+    for i in 0..4_200u32 {
+        payload.extend_from_slice(
+            format!(
+                "BURST-LINE-{i:04}-0123456789abcdef0123456789abcdef0123456789abcdef\r\n"
+            )
+            .as_bytes(),
+        );
+    }
+    let expected_total = payload.len();
+    assert!(expected_total > 256 * 1024);
+    let writer = std::thread::spawn(move || -> Result<(), std::io::Error> {
+        peer.write_all(&payload)?;
+        peer.flush()?;
+        Ok(())
+    });
+
+    // Give the writer thread a brief head-start so the kernel socket buffer fills with multiple
+    // 4 KiB chunks before the first poll_output() call.
+    std::thread::sleep(Duration::from_millis(5));
+
+    let mut total_read = 0usize;
+    let mut poll_calls_with_data = 0u64;
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while total_read < expected_total && std::time::Instant::now() < deadline {
+        let n = term.poll_output()?;
+        if n > 0 {
+            total_read = total_read.saturating_add(n);
+            poll_calls_with_data = poll_calls_with_data.saturating_add(1);
+        } else {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+    writer
+        .join()
+        .map_err(|_| "writer thread panicked")??;
+    assert_eq!(total_read, expected_total);
+
+    // Every poll_output() call that drained bytes (even 16..64 x 4 KiB chunks) MUST bump
+    // generation() strictly ONCE — zero 64x per-chunk amplification.
+    let gen_delta = term.screen().generation() - gen_before;
+    assert_eq!(
+        gen_delta, poll_calls_with_data,
+        "expected exactly 1 generation bump per coalesced poll_output (polls={poll_calls_with_data}, gen_delta={gen_delta})"
+    );
+    assert!(
+        gen_delta < (expected_total / 4_096) as u64,
+        "burst coalescing must avoid per-4KiB chunk generation amplification"
+    );
+
+    // Damage is non-empty after burst, then clears cleanly on the following take_damage().
+    let dmg = term.screen_mut().take_damage();
+    assert!(
+        !matches!(dmg, VtDamage::Partial(ref lines) if lines.is_empty()),
+        "expected non-empty damage after burst, got {dmg:?}"
+    );
+    assert_eq!(term.screen_mut().take_damage(), VtDamage::Partial(Vec::new()));
+
+    // On-demand scrollback tail returns the exact last 8 scrolled lines without maintaining a full mirror.
+    let tail = term.screen().recent_scrollback_tail(8);
+    assert_eq!(tail.len(), 8);
+    assert!(
+        tail.last().is_some_and(|l| l.starts_with("BURST-LINE-")),
+        "expected recent scrollback tail to carry burst lines, got {tail:?}"
+    );
+    assert!(term.screen().vt().scrollback_len() >= 1_000);
+    Ok(())
+}
+
+#[test]
+fn seam1_pty_transport_lossless_wouldblock_coalesced_drain_and_eof() -> TestResult {
+    let (mux_stream, mut peer) = UnixStream::pair()?;
+    peer.set_nonblocking(true)?;
+    let mut transport = PtyTransport::new();
+    assert!(!transport.is_attached());
+    assert!(transport.send(b"nope").is_err());
+
+    transport.attach(mux_stream)?;
+    assert!(transport.is_attached());
+    assert!(transport.attached_fd().is_some());
+    assert_eq!(transport.link_state(), SessionLinkState::Connected);
+
+    // Lossless outbound queue under WouldBlock.
+    let big = vec![b'Z'; 256 * 1024];
+    let accepted = transport.send(&big)?;
+    assert_eq!(accepted, big.len());
+    let mut got = Vec::with_capacity(big.len());
+    for _ in 0..2_000 {
+        got.extend_from_slice(&read_available(&mut peer)?);
+        let _ = transport.flush_outbound()?;
+        if got.len() >= big.len() && transport.pending_outbound_len() == 0 {
+            break;
+        }
+    }
+    got.extend_from_slice(&read_available(&mut peer)?);
+    assert_eq!(got, big);
+    assert_eq!(transport.pending_outbound_len(), 0);
+
+    // Coalesced drain of peer bytes followed by EOF disconnect.
+    peer.write_all(b"chunk-a")?;
+    peer.write_all(b"chunk-b")?;
+    drop(peer);
+    let mut buf = Vec::new();
+    let drained = transport.drain_readable(&mut buf, PTY_MAX_POLL_READ_BYTES)?;
+    assert_eq!(drained, 14);
+    assert_eq!(buf, b"chunk-achunk-b");
+    assert!(!transport.is_attached());
+    assert_eq!(transport.link_state(), SessionLinkState::Disconnected);
+    Ok(())
+}
+
+#[test]
+fn seam1_selected_text_scrollback_clear_mid_sync_and_1col_resize_damage() -> TestResult {
+    use owo_mux::terminal_pane::TerminalSelection;
+
+    // 1. Multi-row selection with start_col > end_col must never panic if scrollback clears
+    // immediately before ?2026h enters in the same chunk.
+    let mut screen = Vt100Screen::new(20, 4)?;
+    for i in 0..8 {
+        screen.feed_bytes(format!("line-{i:02}-abcdefghij\r\n").as_bytes());
+    }
+    assert!(screen.scrollback_len() >= 4);
+    screen.set_selection(TerminalSelection {
+        anchor: (0, 12),
+        focus: (6, 2),
+    });
+    screen.feed_bytes(b"\x1b[3J\x1b[?2026h");
+    assert_eq!(screen.selected_text(), None);
+
+    // 2. Resizing between 1 and 2 columns forces VtDamage::Full even when underlying MIN_COLUMNS clamps.
+    let mut narrow = Vt100Screen::new(2, 4)?;
+    let _ = narrow.take_damage();
+    narrow.resize(1, 4)?;
+    assert_eq!(narrow.take_damage(), VtDamage::Full);
+    assert_eq!(narrow.take_damage(), VtDamage::Partial(Vec::new()));
+    narrow.resize(2, 4)?;
+    assert_eq!(narrow.take_damage(), VtDamage::Full);
     Ok(())
 }
