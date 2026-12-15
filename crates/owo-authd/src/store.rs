@@ -1123,6 +1123,88 @@ impl AuthStore {
             .ok_or_else(|| AuthError::NotFound("profile vanished after probe".to_owned()))
     }
 
+    /// Records a logged-in Tier 1 CLI account (`gh`, `aws`, `tailscale`) seen by the probe, in one
+    /// `IMMEDIATE` transaction:
+    /// - inserts a metadata-only row (`account_label = profile`, no keychain ref) or updates
+    ///   status/expiry on an existing one;
+    /// - deletes this provider's `default` placeholder when it has no keychain ref, no expiry and
+    ///   was never logged in (`needs_login`/`unknown`);
+    /// - claims the active slot when `cli_active` and no other row holds it, so it never
+    ///   bypasses `auth.switch`.
+    pub fn record_discovered_profile(
+        &mut self,
+        host_id: &str,
+        provider: AuthProvider,
+        profile: &str,
+        status: ProfileStatus,
+        expires_at_unix_ms: Option<u64>,
+        cli_active: bool,
+    ) -> Result<ProfileRecord, AuthError> {
+        let host = validate_concrete_host_id(Some(host_id))?;
+        validate_slug("profile", profile)?;
+        validate_metadata_text("account_label", profile, 128)?;
+        let expires_i64 = expires_at_unix_ms
+            .map(i64::try_from)
+            .transpose()
+            .map_err(|_| AuthError::InvalidParams("expires_at_unix_ms out of range".to_owned()))?;
+        let now_i64 = i64::try_from(now_unix_ms())
+            .map_err(|_| AuthError::InvalidParams("timestamp overflow".to_owned()))?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|err| AuthError::sqlite("begin record_discovered_profile", err))?;
+        tx.execute(
+            r#"
+            DELETE FROM auth_profiles
+            WHERE host_id = ?1 AND provider = ?2 AND profile = 'default' AND ?3 != 'default'
+              AND keychain_ref IS NULL AND expires_at_unix_ms IS NULL
+              AND status IN ('needs_login', 'unknown')
+            "#,
+            params![host, provider.as_str(), profile],
+        )
+        .map_err(|err| AuthError::sqlite("delete placeholder profile", err))?;
+        tx.execute(
+            r#"
+            INSERT INTO auth_profiles (
+                host_id, provider, profile, account_label, status,
+                expires_at_unix_ms, config_dir, keychain_ref, is_active, updated_at_unix_ms
+            ) VALUES (?1, ?2, ?3, ?3, ?4, ?5, NULL, NULL, 0, ?6)
+            ON CONFLICT(host_id, provider, profile) DO UPDATE SET
+                status = excluded.status,
+                expires_at_unix_ms = excluded.expires_at_unix_ms,
+                updated_at_unix_ms = excluded.updated_at_unix_ms
+            "#,
+            params![
+                host,
+                provider.as_str(),
+                profile,
+                status.as_str(),
+                expires_i64,
+                now_i64
+            ],
+        )
+        .map_err(|err| AuthError::sqlite("upsert discovered profile", err))?;
+        if cli_active {
+            tx.execute(
+                r#"
+                UPDATE auth_profiles SET is_active = 1
+                WHERE host_id = ?1 AND provider = ?2 AND profile = ?3
+                  AND NOT EXISTS (
+                      SELECT 1 FROM auth_profiles
+                      WHERE host_id = ?1 AND provider = ?2 AND is_active = 1
+                  )
+                "#,
+                params![host, provider.as_str(), profile],
+            )
+            .map_err(|err| AuthError::sqlite("claim free active slot", err))?;
+        }
+        let record = query_profile_conn(&tx, &host, provider, profile)?
+            .ok_or_else(|| AuthError::NotFound("discovered profile vanished".to_owned()))?;
+        tx.commit()
+            .map_err(|err| AuthError::sqlite("commit record_discovered_profile", err))?;
+        Ok(record)
+    }
+
     /// Looks up a single metadata profile row.
     pub fn get_profile(
         &self,

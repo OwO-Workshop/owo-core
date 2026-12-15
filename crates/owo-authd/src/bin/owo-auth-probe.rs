@@ -196,7 +196,8 @@ fn run() -> Result<(), String> {
     };
     let timeout = Duration::from_secs(2);
     let discovered =
-        fetch_auth_targets_from_owod(&sock, timeout, &cli.host_id).unwrap_or_else(|_| {
+        fetch_auth_targets_from_owod(&sock, timeout, &cli.host_id).unwrap_or_else(|err| {
+            eprintln!("owo-auth-probe warning: auth.list failed, probing all providers: {err}");
             AuthProbeTargets {
                 enabled_providers: ALL_PROVIDERS.to_vec(),
                 profiles_by_provider: BTreeMap::new(),
@@ -218,13 +219,26 @@ fn run() -> Result<(), String> {
         &discovered.profiles_by_provider,
         now_ms,
     );
-    let submitted = submit_probe_reports_to_owod(&sock, timeout, &cli.host_id, &obs)
+    let outcome = submit_probe_reports_to_owod(&sock, timeout, &cli.host_id, &obs)
         .map_err(|e| e.to_string())?;
     println!(
-        "probed {} profile(s), submitted {submitted} report(s)",
-        obs.len()
+        "probed {} profile(s), submitted {} report(s)",
+        obs.len(),
+        outcome.submitted
     );
-    Ok(())
+    rejected_reports_error(&outcome.failures)
+}
+
+/// Prints each rejected report to stderr and fails the run when any report was rejected.
+fn rejected_reports_error(failures: &[String]) -> Result<(), String> {
+    for failure in failures {
+        eprintln!("owo-auth-probe rejected report: {failure}");
+    }
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(format!("{} report(s) rejected", failures.len()))
+    }
 }
 
 fn main() -> ExitCode {
@@ -395,6 +409,15 @@ mod tests {
             assert!(!serialized.contains("AuthURL"));
         }
         Ok(())
+    }
+
+    #[test]
+    fn rejected_reports_fail_the_run() {
+        assert_eq!(rejected_reports_error(&[]), Ok(()));
+        assert_eq!(
+            rejected_reports_error(&["claude/ghost: NOT_FOUND".to_owned()]),
+            Err("1 report(s) rejected".to_owned())
+        );
     }
 
     #[test]
