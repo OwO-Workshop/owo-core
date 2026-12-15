@@ -1136,10 +1136,12 @@ pub fn write_lkg_checkpoint(conn: &Connection, db_path: &Path) -> Result<PathBuf
 /// Quarantines a corrupt database to `<db>.corrupt.<ts_ms>` and atomically restores verified `<db>.lkg`.
 pub fn recover_from_lkg(db_path: &Path) -> Result<RecoveryReport, DbError> {
     let source = lkg_path(db_path);
-    restore_verified_snapshot(db_path, &source, true)
+    restore_verified_snapshot(db_path, &source, true, false)
 }
 
-/// Validates `<db>.pre-v<target_version>.bak` header bytes `[60..64]` and atomically restores it.
+/// Validates `<db>.pre-v<target_version>.bak` header bytes `[60..64]`, atomically restores it,
+/// and refreshes `<db>.lkg` to the restored version so a subsequent LKG recovery never leaps
+/// forward to an incompatible higher schema version.
 pub fn restore_pre_migration_backup(
     db_path: &Path,
     target_version: u32,
@@ -1157,13 +1159,14 @@ pub fn restore_pre_migration_backup(
             ),
         });
     }
-    restore_verified_snapshot(db_path, &source, false)
+    restore_verified_snapshot(db_path, &source, false, true)
 }
 
 fn restore_verified_snapshot(
     db_path: &Path,
     source_path: &Path,
     quarantine_existing: bool,
+    refresh_lkg: bool,
 ) -> Result<RecoveryReport, DbError> {
     let parent = ensure_hardened_parent_dir(db_path)?;
     let Some(src_meta) = ensure_not_symlink(source_path)? else {
@@ -1229,6 +1232,33 @@ fn restore_verified_snapshot(
     })?;
     tmp.disarm();
     fsync_dir(&parent)?;
+
+    if refresh_lkg {
+        let lkg_dest = lkg_path(db_path);
+        let _ = ensure_not_symlink(&lkg_dest)?;
+        let mut lkg_tmp = stage_0600_file(&lkg_dest, "lkg-refresh", |dst| {
+            let mut src = OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(db_path)
+                .map_err(|err| DbError::io("open restored db for lkg refresh", err))?;
+            io::copy(&mut src, dst)
+                .map_err(|err| DbError::io("copy restored db into lkg staging", err))?;
+            Ok(())
+        })?;
+        fs::rename(lkg_tmp.path(), &lkg_dest).map_err(|err| {
+            DbError::io(
+                format!(
+                    "refresh lkg '{}' -> '{}'",
+                    lkg_tmp.path().display(),
+                    lkg_dest.display()
+                ),
+                err,
+            )
+        })?;
+        lkg_tmp.disarm();
+        fsync_dir(&parent)?;
+    }
 
     update_db_versions_json(db_path, restored_version, None)?;
 

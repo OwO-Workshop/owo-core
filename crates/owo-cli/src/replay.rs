@@ -493,13 +493,8 @@ fn scrub_string_value(s: String) -> Value {
     if s.starts_with("keychain://") || s.starts_with("x-owo-secret-ref://") {
         return Value::String(s);
     }
-    let lower = s.to_ascii_lowercase();
-    if lower.starts_with("bearer ")
-        || s.starts_with("ghp_")
-        || s.starts_with("gho_")
-        || s.starts_with("AKIA")
-    {
-        return Value::String("[REDACTED]".to_owned());
+    if owo_ctl::contains_raw_secret(&s) {
+        return Value::String(owo_ctl::REDACTED.to_owned());
     }
     Value::String(s)
 }

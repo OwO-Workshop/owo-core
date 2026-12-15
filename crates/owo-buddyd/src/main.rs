@@ -2,14 +2,34 @@
 
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use owo_buddyd::{
     BrainKind, BuddyError, BuddyService, BuddyServiceConfig, resolve_default_buddy_root,
-    run_owod_service_loop, should_self_exit, validate_single_file_buddy_dir,
+    run_owod_service_loop_with_stop, should_self_exit, validate_single_file_buddy_dir,
 };
 use owo_ctl::{UptimeClock, resolve_socket_path};
+
+static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn handle_termination_signal(_sig: libc::c_int) {
+    STOP_REQUESTED.store(true, Ordering::SeqCst);
+}
+
+fn install_signal_handlers() {
+    // SAFETY: `handle_termination_signal` only stores to a lock-free `AtomicBool` (async-signal-safe).
+    unsafe {
+        let _ = libc::signal(
+            libc::SIGTERM,
+            handle_termination_signal as *const () as libc::sighandler_t,
+        );
+        let _ = libc::signal(
+            libc::SIGINT,
+            handle_termination_signal as *const () as libc::sighandler_t,
+        );
+    }
+}
 
 struct CliArgs {
     socket_path: Option<PathBuf>,
@@ -208,9 +228,10 @@ fn run() -> Result<(), BuddyError> {
     #[cfg(not(target_os = "macos"))]
     let (svc, _) = BuddyService::new_manual(cfg, Arc::new(UptimeClock::new()))?;
 
+    STOP_REQUESTED.store(false, Ordering::SeqCst);
+    install_signal_handlers();
     let shared = Arc::new(Mutex::new(svc));
-    let shutdown = Arc::new(AtomicBool::new(false));
-    let _exit_reason = run_owod_service_loop(&socket_path, shared, shutdown)?;
+    let _exit_reason = run_owod_service_loop_with_stop(&socket_path, shared, &STOP_REQUESTED)?;
     Ok(())
 }
 

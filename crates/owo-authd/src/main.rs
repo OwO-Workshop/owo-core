@@ -1,7 +1,6 @@
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::sync::atomic::AtomicBool;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use owo_authd::{
@@ -10,6 +9,26 @@ use owo_authd::{
     MacOsKeychainBackend, ProbeSchedule, SystemSwitchExecutor, COMPONENT_MANIFEST_JSON,
     DEFAULT_PROBE_HELPER_TIMEOUT, DEFAULT_PROBE_INTERVAL,
 };
+
+static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn handle_termination_signal(_sig: libc::c_int) {
+    STOP_REQUESTED.store(true, Ordering::SeqCst);
+}
+
+fn install_signal_handlers() {
+    // SAFETY: `handle_termination_signal` only stores to a lock-free `AtomicBool` (async-signal-safe).
+    unsafe {
+        let _ = libc::signal(
+            libc::SIGTERM,
+            handle_termination_signal as *const () as libc::sighandler_t,
+        );
+        let _ = libc::signal(
+            libc::SIGINT,
+            handle_termination_signal as *const () as libc::sighandler_t,
+        );
+    }
+}
 
 fn main() -> ExitCode {
     match run() {
@@ -130,17 +149,16 @@ fn run() -> Result<(), String> {
                 None => HelperProbeRunner::new(),
             };
             service.set_probe_runner(Box::new(probe_runner));
-            let mut daemon = AuthDaemon::connect(&sock, Duration::from_secs(2), service)
-                .map_err(|e| e.to_string())?;
             let schedule = match probe_helper {
                 Some(helper) => {
                     ProbeSchedule::with_helper(probe_interval, helper, DEFAULT_PROBE_HELPER_TIMEOUT)
                 }
                 None => ProbeSchedule::new(probe_interval),
             };
-            daemon.set_probe_schedule(schedule);
-            let shutdown = Arc::new(AtomicBool::new(false));
-            daemon.run_until(&shutdown).map_err(|e| e.to_string())
+            STOP_REQUESTED.store(false, Ordering::SeqCst);
+            install_signal_handlers();
+            AuthDaemon::run_reconnecting(&sock, service, Some(schedule), &STOP_REQUESTED)
+                .map_err(|e| e.to_string())
         }
         other => Err(format!("unknown argument '{other}'")),
     }

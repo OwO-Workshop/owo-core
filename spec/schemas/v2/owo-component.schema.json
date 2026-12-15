@@ -120,7 +120,23 @@
           }
         },
         "keep_alive": {
-          "type": "boolean"
+          "oneOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "SuccessfulExit"
+              ],
+              "properties": {
+                "SuccessfulExit": {
+                  "type": "boolean"
+                }
+              }
+            }
+          ]
         },
         "run_at_load": {
           "type": "boolean"

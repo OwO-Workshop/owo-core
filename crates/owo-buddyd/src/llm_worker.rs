@@ -652,17 +652,19 @@ pub fn detect_low_battery(threshold_pct: u8) -> bool {
     }
 }
 
-/// Redacts token/key/password/env-assignment substrings before any text enters an LLM prompt.
+/// Redacts raw secrets (via canonical `owo_ctl::redact_text`) plus sensitive env assignments
+/// and long opaque credential-like blobs before any text enters an LLM prompt.
 #[must_use]
 pub fn redact_sensitive_text(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
+    let base = owo_ctl::redact_text(raw);
+    let mut out = String::with_capacity(base.len());
     let mut redact_next = false;
-    for (idx, tok) in raw.split_whitespace().enumerate() {
+    for (idx, tok) in base.split_whitespace().enumerate() {
         if idx > 0 {
             out.push(' ');
         }
         if redact_next {
-            out.push_str("[redacted]");
+            out.push_str(owo_ctl::REDACTED);
             redact_next = false;
             continue;
         }
@@ -673,14 +675,15 @@ pub fn redact_sensitive_text(raw: &str) -> String {
             continue;
         }
         if let Some((k, v)) = tok.split_once('=') {
-            if !v.is_empty() && (env_key_looks_sensitive(k) || token_looks_secret(v)) {
+            if !v.is_empty() && (env_key_looks_sensitive(k) || token_looks_opaque_secret(v)) {
                 out.push_str(k);
-                out.push_str("=[redacted]");
+                out.push('=');
+                out.push_str(owo_ctl::REDACTED);
                 continue;
             }
         }
-        if token_looks_secret(tok) {
-            out.push_str("[redacted]");
+        if token_looks_opaque_secret(tok) {
+            out.push_str(owo_ctl::REDACTED);
         } else {
             out.push_str(tok);
         }
@@ -715,36 +718,12 @@ fn env_key_looks_sensitive(key: &str) -> bool {
         || upper == "KEY"
 }
 
-fn token_looks_secret(tok: &str) -> bool {
+fn token_looks_opaque_secret(tok: &str) -> bool {
     let trimmed = tok.trim_matches(|c: char| matches!(c, '"' | '\'' | ',' | ';' | ')' | '(' | '[' | ']'));
-    if trimmed.is_empty() {
+    if trimmed.is_empty() || trimmed == owo_ctl::REDACTED {
         return false;
     }
-    const PREFIXES: &[&str] = &[
-        "sk-",
-        "pk_live_",
-        "rk_live_",
-        "ghp_",
-        "gho_",
-        "ghu_",
-        "ghs_",
-        "ghr_",
-        "github_pat_",
-        "glpat-",
-        "xoxb-",
-        "xoxp-",
-        "xoxa-",
-        "xoxr-",
-        "AIza",
-        "AKIA",
-        "ASIA",
-        "eyJ",
-        "npm_",
-        "hf_",
-        "whsec_",
-        "pypi-",
-    ];
-    if PREFIXES.iter().any(|p| trimmed.starts_with(p)) {
+    if owo_ctl::contains_raw_secret(trimmed) {
         return true;
     }
     // Redact long opaque credential-like blobs without path separators.

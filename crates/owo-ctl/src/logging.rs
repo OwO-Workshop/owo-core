@@ -709,10 +709,18 @@ pub fn redact_text(input: &str) -> String {
             continue;
         }
 
-        if token.eq_ignore_ascii_case("bearer")
-            && has_same_line_following_token(bytes, i)
-        {
-            out.push_str(REDACTED);
+        if ends_with_bearer_keyword(token) && has_same_line_following_token(bytes, i) {
+            let split_at = token.len().saturating_sub(6);
+            let prefix = &token[..split_at];
+            let keyword = &token[split_at..];
+            if contains_raw_secret_clean(prefix) {
+                out.push_str(REDACTED);
+            } else {
+                out.push_str(prefix);
+                out.push_str(keyword);
+                out.push(' ');
+                out.push_str(REDACTED);
+            }
             expect_bearer_token = true;
             continue;
         }
@@ -750,6 +758,20 @@ pub fn redact_text(input: &str) -> String {
     } else {
         out
     }
+}
+
+fn ends_with_bearer_keyword(token: &str) -> bool {
+    const BEARER: &[u8] = b"bearer";
+    let bytes = token.as_bytes();
+    if bytes.len() < BEARER.len() {
+        return false;
+    }
+    let start = bytes.len() - BEARER.len();
+    let prev_is_alnum = start
+        .checked_sub(1)
+        .and_then(|idx| bytes.get(idx))
+        .is_some_and(u8::is_ascii_alphanumeric);
+    !prev_is_alnum && bytes[start..].eq_ignore_ascii_case(BEARER)
 }
 
 fn has_same_line_following_token(bytes: &[u8], mut idx: usize) -> bool {
@@ -1849,6 +1871,14 @@ mod tests {
         // Attached KEY=secret preserves key name while scrubbing secret value.
         let env_line = format!("OPENAI_API_KEY={} ok", ["sk-", "live1234567890abcdef"].concat());
         assert_eq!(redact_text(&env_line), format!("OPENAI_API_KEY={REDACTED} ok"));
+
+        // Quoted/attached `Bearer <val>` preserves surrounding prose while scrubbing value.
+        let quoted_bearer = format!("─── auth='Bearer {}' done", ["opaque", "-val-99"].concat());
+        let quoted_redacted = redact_text(&quoted_bearer);
+        assert!(quoted_redacted.contains("───"));
+        assert!(quoted_redacted.contains("Bearer [REDACTED]"));
+        assert!(quoted_redacted.ends_with(" done"));
+        assert!(!contains_raw_secret(&quoted_redacted));
 
         // URL userinfo redaction preserves scheme + host while scrubbing user:pass.
         let url_line = format!(

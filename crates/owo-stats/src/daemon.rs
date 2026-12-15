@@ -15,16 +15,16 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::thread;
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::time::Duration;
 
 use owo_ctl::{
-    ClientIdentity, Clock, CtlClient, CtlError, Envelope, ErrorCode, ErrorObject,
+    BackoffConfig, ClientIdentity, Clock, CtlClient, CtlError, Envelope, ErrorCode, ErrorObject,
     FEATURE_RPC_CANCEL, HelloParams, MAX_FRAME_BYTES, MIN_PROTOCOL_VERSION, PROTOCOL_NAME,
-    PROTOCOL_VERSION, PROTOCOL_VERSION_STR, PeerAuthPolicy, PeerRole, RegisterParams,
-    ServiceCallParams, StateDeltaParams, StateEntry, StateGetParams, StateGetResult,
-    StateWatchParams, StateWatchResult, read_frame, set_fd_cloexec, write_frame,
+    PROTOCOL_VERSION, PROTOCOL_VERSION_STR, PeerAuthPolicy, PeerRole, ProductDaemonRunner,
+    RegisterParams, RunnerExit, ServiceCallParams, SessionExit, StateDeltaParams, StateEntry,
+    StateGetParams, StateGetResult, StateWatchParams, StateWatchResult,
+    parse_hub_draining_reconnect_ms, read_frame, set_fd_cloexec, write_frame,
 };
 use serde_json::{Map, Value, json};
 
@@ -471,7 +471,9 @@ impl<M: MetricsSampler> StatsDaemon<M> {
             features: vec![FEATURE_RPC_CANCEL.into()],
             required_features: Vec::new(),
         };
-        let mut client = connect_and_handshake(socket_path, connect_timeout, &hello)?;
+        let mut client =
+            CtlClient::connect_with_policy(socket_path, connect_timeout, &PeerAuthPolicy::default())?;
+        let _ = client.handshake(&hello)?;
 
         let mut pending_inbound = VecDeque::new();
         // Subscribe to `StateTable` BEFORE `service.register`, buffering any async `state.delta`
@@ -551,15 +553,23 @@ impl<M: MetricsSampler> StatsDaemon<M> {
         Ok((daemon, external_handle))
     }
 
-    /// Runs the single-threaded event loop until shutdown, `hub.draining`, or EOF.
+    /// Runs the single-threaded event loop until shutdown, `lifecycle.quit`, `hub.draining`,
+    /// or hub disconnect.
     ///
     /// Strictly parks with `WaitTimeout::Indefinite` (`0` timer wakeups) whenever
     /// `hw.display_active == false` or Tier 0 is hidden.
     pub fn run(&mut self) -> Result<(), StatsError> {
+        let _ = self.run_session()?;
+        Ok(())
+    }
+
+    /// Runs one connected session and returns a [`SessionExit`] suitable for
+    /// [`owo_ctl::ProductDaemonRunner`].
+    pub fn run_session(&mut self) -> Result<SessionExit, StatsError> {
         while !self.wake_handle.is_shutdown() {
             if let Some(env) = self.pending_inbound.pop_front() {
-                if !self.handle_envelope(env)? {
-                    break;
+                if let Some(exit) = self.handle_envelope(env)? {
+                    return Ok(exit);
                 }
                 continue;
             }
@@ -576,36 +586,20 @@ impl<M: MetricsSampler> StatsDaemon<M> {
             let ready = self.reactor.wait(timeout)?;
 
             if ready.woken || self.wake_handle.is_shutdown() {
-                break;
+                return Ok(SessionExit::Shutdown);
             }
 
             if ready.socket_readable {
                 let env = match read_frame(&mut self.stream, self.max_frame_bytes) {
                     Ok(e) => e,
-                    Err(CtlError::Io { ref source, .. })
-                        if matches!(
-                            source.kind(),
-                            io::ErrorKind::UnexpectedEof
-                                | io::ErrorKind::ConnectionReset
-                                | io::ErrorKind::BrokenPipe
-                        ) =>
-                    {
-                        break;
-                    }
-                    // `read_frame` reports clean peer closure at a 0/4 frame header boundary as
-                    // `InvalidFrame("unexpected EOF while reading frame header (0/...")`.
-                    Err(CtlError::InvalidFrame(ref msg))
-                        if msg.starts_with("unexpected EOF while reading frame header (0/") =>
-                    {
-                        break;
-                    }
-                    Err(err) => return Err(StatsError::Ctl(err)),
+                    Err(err) if err.is_peer_closed() => return Ok(SessionExit::Disconnected),
+                    Err(err) => return Ok(SessionExit::Error(err)),
                 };
-                if !self.handle_envelope(env)? {
-                    break;
+                if let Some(exit) = self.handle_envelope(env)? {
+                    return Ok(exit);
                 }
             } else if ready.socket_hangup {
-                break;
+                return Ok(SessionExit::Disconnected);
             }
 
             if ready.timed_out {
@@ -614,6 +608,95 @@ impl<M: MetricsSampler> StatsDaemon<M> {
                     self.publish_state_notify()?;
                 }
             }
+        }
+        Ok(SessionExit::Shutdown)
+    }
+
+    /// Runs `owo-stats` with automatic hub reconnection via [`owo_ctl::ProductDaemonRunner`],
+    /// preserving the zero-wakeup parked kqueue loop while connected and exiting cleanly only on
+    /// `shutdown` / `lifecycle.quit` (or returning `Err` on fatal/security errors).
+    pub fn run_reconnecting(
+        socket_path: &Path,
+        config: StatsConfig,
+        sync_cadence_from_hub: bool,
+        mut sampler_factory: impl FnMut() -> M,
+        clock: Arc<dyn Clock + Send + Sync>,
+        shutdown: &AtomicBool,
+        signal_wake_fd: Option<&AtomicI32>,
+    ) -> Result<(), StatsError> {
+        let fatal_error: std::cell::RefCell<Option<StatsError>> = std::cell::RefCell::new(None);
+        let mut last_logged_err: Option<String> = None;
+        let mut runner = ProductDaemonRunner::new_uptime(
+            BackoffConfig::default(),
+            0x5354_4154_u64 ^ u64::from(std::process::id()),
+        )
+        .with_socket_path(socket_path);
+
+        let exit = runner.run(
+            shutdown,
+            || {
+                match Self::connect_with_cadence_sync(
+                    socket_path,
+                    Duration::from_secs(5),
+                    config,
+                    sync_cadence_from_hub,
+                    sampler_factory(),
+                    Arc::clone(&clock),
+                ) {
+                    Ok(pair) => {
+                        last_logged_err = None;
+                        Ok(Some(pair))
+                    }
+                    Err(StatsError::Ctl(err)) => {
+                        let msg = err.to_string();
+                        if last_logged_err.as_deref() != Some(msg.as_str()) {
+                            eprintln!("owo-stats: hub connect/register failed (will retry): {msg}");
+                            last_logged_err = Some(msg);
+                        }
+                        Err(err)
+                    }
+                    Err(err) => {
+                        *fatal_error.borrow_mut() = Some(err);
+                        Ok(None)
+                    }
+                }
+            },
+            |maybe_pair| {
+                let Some((mut daemon, wake_handle)) = maybe_pair else {
+                    return SessionExit::Shutdown;
+                };
+                if let Some(slot) = signal_wake_fd {
+                    slot.store(wake_handle.raw_write_fd(), Ordering::Release);
+                    if shutdown.load(Ordering::Acquire) {
+                        wake_handle.wake();
+                    }
+                }
+                let outcome = match daemon.run_session() {
+                    Ok(exit) => exit,
+                    Err(StatsError::Ctl(err)) if err.is_peer_closed() => SessionExit::Disconnected,
+                    Err(StatsError::Ctl(err)) => SessionExit::Error(err),
+                    Err(err) => {
+                        *fatal_error.borrow_mut() = Some(err);
+                        SessionExit::Shutdown
+                    }
+                };
+                if let Some(slot) = signal_wake_fd {
+                    slot.store(-1, Ordering::Release);
+                }
+                drop(wake_handle);
+                outcome
+            },
+        );
+
+        if let Some(err) = fatal_error.into_inner() {
+            return Err(err);
+        }
+        if exit == RunnerExit::SecurityHalted {
+            return Err(StatsError::Ctl(CtlError::PeerAuth(
+                runner
+                    .last_error()
+                    .map_or_else(|| "hub peer security check failed".to_owned(), ToString::to_string),
+            )));
         }
         Ok(())
     }
@@ -657,7 +740,7 @@ impl<M: MetricsSampler> StatsDaemon<M> {
             .tick_if_due(now_mono_ms, &mut self.sampler, &mut sink)
     }
 
-    fn handle_envelope(&mut self, env: Envelope) -> Result<bool, StatsError> {
+    fn handle_envelope(&mut self, env: Envelope) -> Result<Option<SessionExit>, StatsError> {
         match env {
             Envelope::Ping { ts_ms } => {
                 write_frame(
@@ -665,12 +748,17 @@ impl<M: MetricsSampler> StatsDaemon<M> {
                     &Envelope::Pong { ts_ms },
                     self.max_frame_bytes,
                 )?;
-                Ok(true)
+                Ok(None)
             }
-            Envelope::Pong { .. } => Ok(true),
+            Envelope::Pong { .. } => Ok(None),
             Envelope::Notify { method, params, .. } => {
                 if method == "hub.draining" {
-                    return Ok(false);
+                    return Ok(Some(SessionExit::Draining {
+                        reconnect_after_ms: parse_hub_draining_reconnect_ms(&params),
+                    }));
+                }
+                if method == "lifecycle.quit" {
+                    return Ok(Some(SessionExit::Shutdown));
                 }
                 if method == "state.delta" {
                     if let Ok(delta) =
@@ -682,7 +770,7 @@ impl<M: MetricsSampler> StatsDaemon<M> {
                         }
                     }
                 }
-                Ok(true)
+                Ok(None)
             }
             Envelope::Req { id, method, params } => {
                 if method == "service.call" {
@@ -700,17 +788,17 @@ impl<M: MetricsSampler> StatsDaemon<M> {
                         self.max_frame_bytes,
                     )?;
                 }
-                Ok(true)
+                Ok(None)
             }
             Envelope::ResOk { id, result } => {
                 self.handle_rpc_ok(id, result)?;
-                Ok(true)
+                Ok(None)
             }
             Envelope::ResErr { id, error } => {
                 self.handle_rpc_err(id, error)?;
-                Ok(true)
+                Ok(None)
             }
-            _ => Ok(true),
+            _ => Ok(None),
         }
     }
 
@@ -943,63 +1031,6 @@ impl<M: MetricsSampler> StatsDaemon<M> {
         write_frame(&mut self.stream, &notify, self.max_frame_bytes)?;
         Ok(())
     }
-}
-
-fn is_transient_handshake_err(err: &CtlError) -> bool {
-    match err {
-        CtlError::Io { source, .. } => matches!(
-            source.kind(),
-            io::ErrorKind::BrokenPipe
-                | io::ErrorKind::ConnectionReset
-                | io::ErrorKind::UnexpectedEof
-                | io::ErrorKind::WouldBlock
-        ),
-        CtlError::InvalidFrame(msg) => msg.contains("unexpected EOF"),
-        _ => false,
-    }
-}
-
-fn connect_and_handshake(
-    socket_path: &Path,
-    connect_timeout: Duration,
-    hello: &HelloParams,
-) -> Result<CtlClient<UnixStream>, StatsError> {
-    let deadline = Instant::now().checked_add(connect_timeout);
-    let mut last_err: Option<CtlError> = None;
-    for attempt in 0..5 {
-        let mut client = match CtlClient::connect_with_policy(
-            socket_path,
-            connect_timeout,
-            &PeerAuthPolicy::default(),
-        ) {
-            Ok(c) => c,
-            Err(err)
-                if is_transient_handshake_err(&err)
-                    && attempt < 4
-                    && deadline.is_none_or(|d| Instant::now() < d) =>
-            {
-                last_err = Some(err);
-                thread::sleep(Duration::from_millis(10));
-                continue;
-            }
-            Err(err) => return Err(StatsError::Ctl(err)),
-        };
-        match client.handshake(hello) {
-            Ok(_) => return Ok(client),
-            Err(err)
-                if is_transient_handshake_err(&err)
-                    && attempt < 4
-                    && deadline.is_none_or(|d| Instant::now() < d) =>
-            {
-                last_err = Some(err);
-                thread::sleep(Duration::from_millis(10));
-            }
-            Err(err) => return Err(StatsError::Ctl(err)),
-        }
-    }
-    Err(StatsError::Ctl(last_err.unwrap_or_else(|| {
-        CtlError::InvalidFrame("handshake retry limit exhausted".into())
-    })))
 }
 
 fn call_buffering_async(

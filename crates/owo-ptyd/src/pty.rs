@@ -159,7 +159,6 @@ impl Default for PtySpawnConfig {
 /// `Event` records instead.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PtyLogDirection {
-    PtyOut,
     Event,
 }
 
@@ -168,7 +167,6 @@ impl PtyLogDirection {
     #[must_use]
     pub const fn as_log_kind(self) -> &'static str {
         match self {
-            Self::PtyOut => "pty_out",
             Self::Event => "event",
         }
     }
@@ -951,6 +949,28 @@ impl LivePtySession {
         stream_fd: OwnedFd,
         replay_scrollback: bool,
     ) -> Result<u64, PtyError> {
+        self.attach_stream_with_close(stream_fd, replay_scrollback, None)
+    }
+
+    /// Attaches a `stream.open` `socketpair` FD and invokes `close_notify` (`stream_id` over
+    /// `tx`) once both viewer I/O threads finish so `owo-ptyd` can emit `stream.close` to `owod`
+    /// and release its per-peer stream quota slot (`A2.2`).
+    pub fn attach_stream_with_close(
+        &self,
+        stream_fd: OwnedFd,
+        replay_scrollback: bool,
+        close_notify: Option<(u32, std::sync::mpsc::Sender<u32>)>,
+    ) -> Result<u64, PtyError> {
+        struct StreamCloseGuard {
+            stream_id: u32,
+            tx: std::sync::mpsc::Sender<u32>,
+        }
+        impl Drop for StreamCloseGuard {
+            fn drop(&mut self) {
+                let _ = self.tx.send(self.stream_id);
+            }
+        }
+
         set_fd_cloexec(stream_fd.as_raw_fd())
             .map_err(|err| PtyError::InvalidParams(format!("set FD_CLOEXEC on stream: {err}")))?;
         let _ = set_nosigpipe(stream_fd.as_raw_fd());
@@ -963,6 +983,8 @@ impl LivePtySession {
 
         let viewer_id = self.next_viewer_id.fetch_add(1, Ordering::AcqRel);
         let queue = Arc::new(ViewerQueue::new());
+        let close_guard = close_notify
+            .map(|(stream_id, tx)| Arc::new(StreamCloseGuard { stream_id, tx }));
 
         let initial_snapshot = {
             let mut guard = self.output.lock().map_err(|_| PtyError::LockPoisoned)?;
@@ -980,9 +1002,11 @@ impl LivePtySession {
 
         let output_for_out = Arc::clone(&self.output);
         let queue_for_out = Arc::clone(&queue);
+        let close_for_out = close_guard.clone();
         let out_thread = match thread::Builder::new()
             .name(format!("ptyd-vout-{viewer_id}"))
             .spawn(move || {
+                let _close_guard = close_for_out;
                 let mut write_failed = false;
                 if !initial_snapshot.is_empty()
                     && viewer_writer.write_all(&initial_snapshot).is_err()
@@ -1025,9 +1049,11 @@ impl LivePtySession {
         let shutdown_for_in = Arc::clone(&self.shutdown);
         let alive_for_in = Arc::clone(&self.alive);
         let output_for_in = Arc::clone(&self.output);
+        let close_for_in = close_guard;
         let in_thread = match thread::Builder::new()
             .name(format!("ptyd-vin-{viewer_id}"))
             .spawn(move || {
+                let _close_guard = close_for_in;
                 viewer_input_loop(viewer_reader, master_for_in, shutdown_for_in, alive_for_in);
                 remove_viewer(&output_for_in, viewer_id);
             }) {

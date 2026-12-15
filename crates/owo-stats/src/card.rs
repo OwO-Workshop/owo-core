@@ -18,13 +18,7 @@ pub const FALLBACK_TIER: u8 = 0;
 pub const FALLBACK_TIER_NAME: &str = "fallback";
 
 /// Encodes 8-bit RGB channels into little-endian RGB565 (`5-6-5`).
-#[must_use]
-pub const fn rgb8_to_rgb565(r: u8, g: u8, b: u8) -> u16 {
-    let r5 = (r as u16) >> 3;
-    let g6 = (g as u16) >> 2;
-    let b5 = (b as u16) >> 3;
-    (r5 << 11) | (g6 << 5) | b5
-}
+pub use owo_ctl::rgb8_to_rgb565;
 
 // Clean Boring graphite/slate palette (high contrast, zero Fun ornaments).
 const COLOR_BG: u16 = rgb8_to_rgb565(15, 18, 24);

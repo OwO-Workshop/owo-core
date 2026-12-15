@@ -12,7 +12,7 @@
       "--socket",
       "${OWO_HOME}/global/run/owod.sock"
     ],
-    "keep_alive": false,
+    "keep_alive": { "SuccessfulExit": false },
     "on_demand": true
   },
   "doctor": {

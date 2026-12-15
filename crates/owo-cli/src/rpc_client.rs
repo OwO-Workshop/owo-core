@@ -209,7 +209,38 @@ impl<S: Read + Write> RpcClient<S> {
 
     /// Sends a synchronous RPC request, answering interleaved `Ping` frames and buffering
     /// valid monotonic `Notify` methods until the matching response arrives.
+    ///
+    /// If `owod` is inside its cold-boot `boot_reconciling` window, retries once cleanly after
+    /// the advertised `retry_after_ms` backoff (`A6.8`).
     pub fn call_raw(
+        &mut self,
+        method: &str,
+        params: Map<String, Value>,
+    ) -> Result<Map<String, Value>, RpcError> {
+        self.call_raw_with_sleep(method, params, std::thread::sleep)
+    }
+
+    /// Testable variant of [`Self::call_raw`] with an injectable backoff sleep hook.
+    pub fn call_raw_with_sleep<F>(
+        &mut self,
+        method: &str,
+        params: Map<String, Value>,
+        mut sleep_fn: F,
+    ) -> Result<Map<String, Value>, RpcError>
+    where
+        F: FnMut(Duration),
+    {
+        match self.call_raw_once(method, params.clone()) {
+            Err(RpcError::Ctl(CtlError::Remote(ref err))) if is_boot_reconciling_error(err) => {
+                let wait = boot_reconciling_retry_delay(err);
+                sleep_fn(wait);
+                self.call_raw_once(method, params)
+            }
+            other => other,
+        }
+    }
+
+    fn call_raw_once(
         &mut self,
         method: &str,
         params: Map<String, Value>,
@@ -713,4 +744,34 @@ fn collect_enabled_plugin_list(val: &Value, out: &mut BTreeSet<String>) {
             }
         }
     }
+}
+
+fn is_boot_reconciling_error(err: &owo_ctl::ErrorObject) -> bool {
+    if err.code != ErrorCode::Unavailable {
+        return false;
+    }
+    if err
+        .data
+        .as_ref()
+        .and_then(|d| d.get("reason"))
+        .and_then(Value::as_str)
+        == Some("boot_reconciling")
+    {
+        return true;
+    }
+    err.message.contains("boot_reconciling")
+}
+
+fn boot_reconciling_retry_delay(err: &owo_ctl::ErrorObject) -> Duration {
+    const DEFAULT_MS: u64 = 250;
+    const MIN_MS: u64 = 50;
+    const MAX_MS: u64 = 2_000;
+    let ms = err
+        .data
+        .as_ref()
+        .and_then(|d| d.get("retry_after_ms"))
+        .and_then(Value::as_u64)
+        .unwrap_or(DEFAULT_MS)
+        .clamp(MIN_MS, MAX_MS);
+    Duration::from_millis(ms)
 }

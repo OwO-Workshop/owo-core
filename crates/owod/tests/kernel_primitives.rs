@@ -3017,3 +3017,148 @@ fn ticket_147_hello_snapshot_omits_legacy_theme_preset_and_open_stream_transport
 
     Ok(())
 }
+
+/// Regression for #318 / A6.4: release builds with `enforce_team_id_for_owo = true` and
+/// `required_team_id = None` (ad-hoc/local signed) must allow same-UID `stream.open(shm)`,
+/// reject invalid signatures, and still enforce Team ID when `required_team_id = Some(...)`.
+#[test]
+fn a6_4_release_shm_allows_same_uid_when_team_id_unconfigured_and_enforces_when_set(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let tmp = TempDir::new()?;
+    let shm_dir = tmp.path().join("shm");
+    fs::create_dir_all(&shm_dir)?;
+    fs::set_permissions(&shm_dir, fs::Permissions::from_mode(0o700))?;
+
+    // 1. `enforce_team_id_for_owo = true` with `required_team_id = None`:
+    //    valid ad-hoc or unsigned same-UID peers succeed; invalid signature fails closed.
+    let mut local_cfg = HubConfig::in_dir(&tmp.path().join("local-release"));
+    local_cfg.shm_dir = Some(shm_dir.clone());
+    local_cfg.server.enforce_team_id_for_owo = true;
+    local_cfg.server.required_team_id = None;
+    let mut local_hub = MicrokernelHub::open(local_cfg)?;
+
+    let mut adhoc_ctx = make_session("adhoc-mux", PeerRole::Client, None, 7201, 1, 1, true);
+    adhoc_ctx.peer_code_signing = Some(PeerCodeSigningIdentity {
+        signing_identifier: Some("dev.owo.mux".into()),
+        team_identifier: None,
+        is_adhoc: true,
+        is_valid: true,
+    });
+    let opened_adhoc = local_hub.dispatch_request(
+        &mut adhoc_ctx,
+        "stream.open",
+        to_map(json!({
+            "service_id": "buddy",
+            "purpose": "frames.v1",
+            "transports": ["shm"],
+            "max_bytes": 4096
+        }))?,
+    )?;
+    assert_eq!(opened_adhoc["transport"], json!("shm"));
+
+    let mut nosig_ctx = make_session("nosig-mux", PeerRole::Client, None, 7202, 1, 2, true);
+    nosig_ctx.peer_code_signing = None;
+    let opened_nosig = local_hub.dispatch_request(
+        &mut nosig_ctx,
+        "stream.open",
+        to_map(json!({
+            "service_id": "buddy",
+            "purpose": "frames.v1",
+            "transports": ["shm"],
+            "max_bytes": 4096
+        }))?,
+    )?;
+    assert_eq!(opened_nosig["transport"], json!("shm"));
+
+    let mut invalid_sig_ctx = make_session("bad-sig", PeerRole::Client, None, 7203, 1, 3, true);
+    invalid_sig_ctx.peer_code_signing = Some(PeerCodeSigningIdentity {
+        signing_identifier: Some("dev.owo.mux".into()),
+        team_identifier: None,
+        is_adhoc: true,
+        is_valid: false,
+    });
+    let bad_err = local_hub
+        .dispatch_request(
+            &mut invalid_sig_ctx,
+            "stream.open",
+            to_map(json!({
+                "service_id": "buddy",
+                "purpose": "frames.v1",
+                "transports": ["shm"],
+                "max_bytes": 4096
+            }))?,
+        )
+        .err()
+        .ok_or("expected invalid signature to be rejected for shm")?;
+    assert_eq!(bad_err.error_code(), ErrorCode::UnsupportedTransport);
+
+    // 2. `required_team_id = Some("TEAM123456")`: ad-hoc is rejected, matching Team ID succeeds.
+    let mut signed_cfg = HubConfig::in_dir(&tmp.path().join("signed-release"));
+    signed_cfg.shm_dir = Some(shm_dir);
+    signed_cfg.server.enforce_team_id_for_owo = true;
+    signed_cfg.server.required_team_id = Some("TEAM123456".to_owned());
+    let mut signed_hub = MicrokernelHub::open(signed_cfg)?;
+
+    let adhoc_rejected = signed_hub
+        .dispatch_request(
+            &mut adhoc_ctx,
+            "stream.open",
+            to_map(json!({
+                "service_id": "buddy",
+                "purpose": "frames.v1",
+                "transports": ["shm"],
+                "max_bytes": 4096
+            }))?,
+        )
+        .err()
+        .ok_or("expected ad-hoc peer rejected when required_team_id is configured")?;
+    assert_eq!(adhoc_rejected.error_code(), ErrorCode::UnsupportedTransport);
+
+    let mut team_ctx = make_session("team-mux", PeerRole::Client, None, 7204, 1, 4, true);
+    team_ctx.peer_code_signing = Some(PeerCodeSigningIdentity {
+        signing_identifier: Some("dev.owo.mux".into()),
+        team_identifier: Some("TEAM123456".into()),
+        is_adhoc: false,
+        is_valid: true,
+    });
+    let opened_team = signed_hub.dispatch_request(
+        &mut team_ctx,
+        "stream.open",
+        to_map(json!({
+            "service_id": "buddy",
+            "purpose": "frames.v1",
+            "transports": ["shm"],
+            "max_bytes": 4096
+        }))?,
+    )?;
+    assert_eq!(opened_team["transport"], json!("shm"));
+    Ok(())
+}
+
+/// A5.8: the 6 zero-caller legacy RPC aliases are deleted and return `MethodNotFound`.
+#[test]
+fn a5_8_deleted_dead_rpc_aliases_return_method_not_found() -> Result<(), Box<dyn std::error::Error>>
+{
+    let tmp = TempDir::new()?;
+    let mut hub = MicrokernelHub::open(HubConfig::in_dir(tmp.path()))?;
+    let mut ctx = make_session("alias-check", PeerRole::Client, None, 7301, 1, 1, true);
+    for dead_alias in [
+        "register",
+        "health.report",
+        "component.rescan",
+        "component.list",
+        "event.subscribe",
+        "event.unsubscribe",
+    ] {
+        let err = hub
+            .dispatch_request(&mut ctx, dead_alias, Map::new())
+            .err()
+            .ok_or_else(|| format!("expected MethodNotFound for deleted alias '{dead_alias}'"))?;
+        assert_eq!(
+            err.error_code(),
+            ErrorCode::MethodNotFound,
+            "deleted alias '{dead_alias}' must return MethodNotFound"
+        );
+    }
+    Ok(())
+}

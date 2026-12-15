@@ -1,7 +1,31 @@
 use owo_updater::{Result, Updater};
-use std::{env, path::PathBuf, thread, time::Duration};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::{env, path::PathBuf};
+
+static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn handle_termination_signal(_sig: libc::c_int) {
+    STOP_REQUESTED.store(true, Ordering::SeqCst);
+}
+
+fn install_signal_handlers() {
+    // SAFETY: `handle_termination_signal` only stores to a lock-free `AtomicBool` (async-signal-safe).
+    unsafe {
+        let _ = libc::signal(
+            libc::SIGTERM,
+            handle_termination_signal as *const () as libc::sighandler_t,
+        );
+        let _ = libc::signal(
+            libc::SIGINT,
+            handle_termination_signal as *const () as libc::sighandler_t,
+        );
+    }
+}
 
 fn main() -> Result<()> {
+    STOP_REQUESTED.store(false, Ordering::SeqCst);
+    install_signal_handlers();
+
     let executable = env::current_exe()?.canonicalize()?;
     let worker = executable.with_file_name("cutting-edge-worker.sh");
     let mut updater = Updater::new(worker);
@@ -9,12 +33,5 @@ fn main() -> Result<()> {
         updater.follow_release(executable, PathBuf::from(current))?;
     }
     let socket = owo_ctl::resolve_socket_path()?;
-    loop {
-        if let Err(error) = updater.serve(&socket) {
-            eprintln!(
-                "OwO Updater lost Control. Cause: {error}. Check owod. Retrying in 5 seconds."
-            );
-        }
-        thread::sleep(Duration::from_secs(5));
-    }
+    updater.serve_reconnecting(&socket, &STOP_REQUESTED)
 }

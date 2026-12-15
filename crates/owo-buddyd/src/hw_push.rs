@@ -5,7 +5,6 @@
 //! `0` hardware RPC calls (`0%` HW CPU).
 
 use std::collections::BTreeSet;
-use std::ffi::{c_int, c_ulong};
 
 use owo_ctl::DrawCmd;
 use serde::{Deserialize, Serialize};
@@ -175,150 +174,14 @@ pub fn resolve_oled_biome_palette(biome_id: &str) -> OledBiomePalette {
     }
 }
 
-#[link(name = "z")]
-unsafe extern "C" {
-    fn uncompress(
-        dest: *mut u8,
-        dest_len: *mut c_ulong,
-        source: *const u8,
-        source_len: c_ulong,
-    ) -> c_int;
-}
-
 /// Decoded RGBA8 PNG image produced by [`decode_png_rgba8`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DecodedPng {
-    pub width: u32,
-    pub height: u32,
-    pub rgba: Vec<u8>,
-}
+pub use owo_packs::DecodedPng;
 
 /// Decodes an 8-bit non-interlaced PNG (color types `6` RGBA8 or `2` RGB8, all 5 scanline
-/// filters) into RGBA8 pixels using `owo_packs::validate_png_bytes` and system `libz`.
+/// filters) into RGBA8 pixels via canonical `owo_packs::decode_png_rgba_bounded`.
 pub fn decode_png_rgba8(bytes: &[u8]) -> Result<DecodedPng, BuddyError> {
-    let info = owo_packs::validate_png_bytes(bytes)?;
-    if info.bit_depth != 8 || !matches!(info.color_type, 2 | 6) {
-        return Err(BuddyError::PackValidation(format!(
-            "unsupported PNG bit_depth={} color_type={}",
-            info.bit_depth, info.color_type
-        )));
-    }
-    if bytes.get(28).copied() != Some(0) {
-        return Err(BuddyError::PackValidation(
-            "interlaced PNGs are not supported".into(),
-        ));
-    }
-
-    let mut pos = 8usize;
-    let mut idat = Vec::new();
-    while pos + 12 <= bytes.len() {
-        let len = u32::from_be_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]])
-            as usize;
-        let chunk_type = &bytes[pos + 4..pos + 8];
-        let data_start = pos + 8;
-        let data_end = data_start.saturating_add(len);
-        if chunk_type == b"IDAT" {
-            if idat.len().saturating_add(len) > MAX_PNG_RAW_BYTES {
-                return Err(BuddyError::PackValidation("PNG IDAT exceeds limit".into()));
-            }
-            if let Some(slice) = bytes.get(data_start..data_end) {
-                idat.extend_from_slice(slice);
-            }
-        } else if chunk_type == b"IEND" {
-            break;
-        }
-        pos = data_end.saturating_add(4);
-    }
-
-    let width = info.width;
-    let height = info.height;
-    let color_type = info.color_type;
-
-    let bpp = if color_type == 6 { 4usize } else { 3usize };
-    let stride = (width as usize)
-        .checked_mul(bpp)
-        .ok_or_else(|| BuddyError::PackValidation("PNG stride overflow".into()))?;
-    let expected_raw_len = stride
-        .checked_add(1)
-        .and_then(|r| r.checked_mul(height as usize))
-        .filter(|&n| n <= MAX_PNG_RAW_BYTES)
-        .ok_or_else(|| BuddyError::PackValidation("PNG scanline size overflow".into()))?;
-
-    let mut raw = vec![0u8; expected_raw_len];
-    let mut dest_len = c_ulong::try_from(expected_raw_len)
-        .map_err(|_| BuddyError::PackValidation("PNG exceeds zlib buffer limit".into()))?;
-    let src_len = c_ulong::try_from(idat.len())
-        .map_err(|_| BuddyError::PackValidation("PNG IDAT exceeds zlib length".into()))?;
-    // SAFETY: `raw` is writable for `dest_len` bytes and `idat` is readable for `src_len` bytes.
-    let rc = unsafe { uncompress(raw.as_mut_ptr(), &raw mut dest_len, idat.as_ptr(), src_len) };
-    if rc != 0 || usize::try_from(dest_len) != Ok(expected_raw_len) {
-        return Err(BuddyError::PackValidation(format!(
-            "zlib uncompress failed (rc={rc})"
-        )));
-    }
-
-    let rgba_len = (width as usize)
-        .checked_mul(height as usize)
-        .and_then(|n| n.checked_mul(4))
-        .ok_or_else(|| BuddyError::PackValidation("PNG RGBA size overflow".into()))?;
-    let mut rgba = Vec::with_capacity(rgba_len);
-    let mut prev_scanline = vec![0u8; stride];
-    let mut curr_scanline = vec![0u8; stride];
-
-    for y in 0..(height as usize) {
-        let row_start = y * (stride + 1);
-        let filter = raw[row_start];
-        let src_row = &raw[row_start + 1..row_start + 1 + stride];
-        for x in 0..stride {
-            let left = if x >= bpp { curr_scanline[x - bpp] } else { 0 };
-            let up = prev_scanline[x];
-            let up_left = if x >= bpp { prev_scanline[x - bpp] } else { 0 };
-            let recon = match filter {
-                0 => src_row[x],
-                1 => src_row[x].wrapping_add(left),
-                2 => src_row[x].wrapping_add(up),
-                3 => src_row[x].wrapping_add(((u16::from(left) + u16::from(up)) >> 1) as u8),
-                4 => src_row[x].wrapping_add(paeth_predictor(left, up, up_left)),
-                other => {
-                    return Err(BuddyError::PackValidation(format!(
-                        "unsupported PNG scanline filter {other}"
-                    )));
-                }
-            };
-            curr_scanline[x] = recon;
-        }
-        if color_type == 6 {
-            rgba.extend_from_slice(&curr_scanline);
-        } else {
-            for px in curr_scanline.as_chunks::<3>().0 {
-                rgba.extend_from_slice(&[px[0], px[1], px[2], 255]);
-            }
-        }
-        std::mem::swap(&mut prev_scanline, &mut curr_scanline);
-    }
-
-    Ok(DecodedPng {
-        width,
-        height,
-        rgba,
-    })
-}
-
-const fn paeth_predictor(a: u8, b: u8, c: u8) -> u8 {
-    let ai = a as i32;
-    let bi = b as i32;
-    let ci = c as i32;
-    let p = ai + bi - ci;
-    let pa = (p - ai).abs();
-    let pb = (p - bi).abs();
-    let pc = (p - ci).abs();
-    if pa <= pb && pa <= pc {
-        a
-    } else if pb <= pc {
-        b
-    } else {
-        c
-    }
+    owo_packs::decode_png_rgba_bounded(bytes, MAX_PNG_RAW_BYTES)
+        .map_err(|err| BuddyError::PackValidation(err.to_string()))
 }
 
 /// Maps a buddy `pose` / `animation` slug to its canonical sprite-sheet row (`0..=3`).
@@ -1038,6 +901,19 @@ mod tests {
             source_len: c_ulong,
             level: c_int,
         ) -> c_int;
+    }
+
+    fn paeth_predictor(a: u8, b: u8, c: u8) -> u8 {
+        let (ai, bi, ci) = (i32::from(a), i32::from(b), i32::from(c));
+        let p = ai + bi - ci;
+        let (pa, pb, pc) = ((p - ai).abs(), (p - bi).abs(), (p - ci).abs());
+        if pa <= pb && pa <= pc {
+            a
+        } else if pb <= pc {
+            b
+        } else {
+            c
+        }
     }
 
     fn push_chunk(out: &mut Vec<u8>, tag: [u8; 4], data: &[u8]) {

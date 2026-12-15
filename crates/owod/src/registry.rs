@@ -266,11 +266,11 @@ impl ComponentLaunchSpec {
             || self.bundle_name.is_some()
     }
 
-    /// Returns `true` when this component is launchable and requests supervision
-    /// (`keep_alive` or `run_at_load`).
+    /// Returns `true` when this component is launchable, not marked `on_demand`, and requests
+    /// supervision (`keep_alive` or `run_at_load`).
     #[must_use]
     pub fn is_supervised(&self) -> bool {
-        self.is_launchable() && (self.keep_alive || self.run_at_load)
+        self.is_launchable() && !self.on_demand && (self.keep_alive || self.run_at_load)
     }
 
     /// Resolves the prefix-relative binary path (`launch.bin_rel`, `launch.executable_rel`, or
@@ -331,13 +331,21 @@ pub fn derive_install_prefix() -> Option<PathBuf> {
     derive_install_prefix_from_exe(&exe)
 }
 
-/// Pure helper walking up `bin/` or `libexec/` from an executable path to derive `<install_prefix>`.
+/// Pure helper walking up `bin/` or `libexec/`, or recognizing `releases/<rev>/owod`,
+/// from an executable path to derive `<install_prefix>`.
 #[must_use]
 pub fn derive_install_prefix_from_exe(exe: &Path) -> Option<PathBuf> {
     let parent = exe.parent()?;
     let dir_name = parent.file_name().and_then(|n| n.to_str())?;
     if matches!(dir_name, "bin" | "libexec") {
         return parent.parent().map(Path::to_path_buf);
+    }
+    let grandparent_name = parent
+        .parent()
+        .and_then(Path::file_name)
+        .and_then(|n| n.to_str());
+    if grandparent_name == Some("releases") {
+        return Some(parent.to_path_buf());
     }
     None
 }
@@ -359,6 +367,33 @@ pub fn default_app_bundle_dirs() -> Vec<PathBuf> {
     dirs
 }
 
+/// Manifest `launch.keep_alive` representation accepting either a boolean or
+/// `launchd`-style `{"SuccessfulExit": false}` semantics.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(untagged)]
+enum DiskKeepAlive {
+    Bool(bool),
+    Dict {
+        #[serde(rename = "SuccessfulExit")]
+        successful_exit: bool,
+    },
+}
+
+impl Default for DiskKeepAlive {
+    fn default() -> Self {
+        Self::Bool(false)
+    }
+}
+
+impl DiskKeepAlive {
+    const fn is_enabled(&self) -> bool {
+        match *self {
+            Self::Bool(b) => b,
+            Self::Dict { successful_exit } => !successful_exit,
+        }
+    }
+}
+
 /// Subset of prefix-relative `owo-component.json` `launch` fields validated during `component.rescan`.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 struct DiskLaunchSpec {
@@ -375,7 +410,7 @@ struct DiskLaunchSpec {
     #[serde(default)]
     pub env: BTreeMap<String, String>,
     #[serde(default)]
-    pub keep_alive: bool,
+    pub keep_alive: DiskKeepAlive,
     #[serde(default)]
     pub run_at_load: bool,
     #[serde(default)]
@@ -1552,7 +1587,7 @@ fn load_verified_component_manifest(
                 bundle_name,
                 args: launch.args,
                 env: launch.env,
-                keep_alive: launch.keep_alive,
+                keep_alive: launch.keep_alive.is_enabled(),
                 run_at_load: launch.run_at_load,
                 on_demand: launch.on_demand,
                 owning_root: owning_root.to_path_buf(),

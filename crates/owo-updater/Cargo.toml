@@ -7,6 +7,7 @@ description = "Opt-in development channel service for the OwO Line"
 publish = false
 
 [dependencies]
+libc.workspace = true
 owo-ctl.workspace = true
 serde_json.workspace = true
 

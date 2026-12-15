@@ -1,8 +1,7 @@
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicI32, Ordering};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 
 use owo_ctl::{Clock, UptimeClock, resolve_socket_path};
 use owo_stats::{
@@ -11,10 +10,12 @@ use owo_stats::{
     current_memory_footprint, validate_cadence_ms,
 };
 
-/// Async-signal-safe self-pipe write descriptor for `SIGINT`/`SIGTERM` zero-timer wakeup.
+/// Async-signal-safe shutdown flag + self-pipe write descriptor for `SIGINT`/`SIGTERM`.
+static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
 static SIGNAL_WAKE_FD: AtomicI32 = AtomicI32::new(-1);
 
 extern "C" fn handle_shutdown_signal(_sig: libc::c_int) {
+    STOP_REQUESTED.store(true, Ordering::SeqCst);
     let fd = SIGNAL_WAKE_FD.load(Ordering::Acquire);
     if fd >= 0 {
         let byte: [u8; 1] = [1];
@@ -164,24 +165,9 @@ fn main() -> ExitCode {
         },
     };
 
-    let clock = Arc::new(UptimeClock::new());
-    let (mut daemon, wake_handle) = match StatsDaemon::connect_with_cadence_sync(
-        &socket_path,
-        Duration::from_secs(5),
-        config,
-        opts.cadence_ms.is_none(),
-        MacosMetricsSampler::new(),
-        clock,
-    ) {
-        Ok(pair) => pair,
-        Err(err) => {
-            eprintln!("owo-stats connect error: {err}");
-            return ExitCode::FAILURE;
-        }
-    };
-
-    SIGNAL_WAKE_FD.store(wake_handle.raw_write_fd(), Ordering::Release);
-    // SAFETY: `handle_shutdown_signal` only performs an atomic load and async-signal-safe `write(2)`.
+    STOP_REQUESTED.store(false, Ordering::SeqCst);
+    SIGNAL_WAKE_FD.store(-1, Ordering::Release);
+    // SAFETY: `handle_shutdown_signal` only performs atomic operations and async-signal-safe `write(2)`.
     unsafe {
         libc::signal(
             libc::SIGINT,
@@ -193,9 +179,17 @@ fn main() -> ExitCode {
         );
     }
 
-    let res = daemon.run();
+    let clock = Arc::new(UptimeClock::new());
+    let res = StatsDaemon::run_reconnecting(
+        &socket_path,
+        config,
+        opts.cadence_ms.is_none(),
+        MacosMetricsSampler::new,
+        clock,
+        &STOP_REQUESTED,
+        Some(&SIGNAL_WAKE_FD),
+    );
     SIGNAL_WAKE_FD.store(-1, Ordering::Release);
-    drop(wake_handle);
 
     match res {
         Ok(()) => ExitCode::SUCCESS,

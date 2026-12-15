@@ -10,7 +10,7 @@
     "bin_rel": "owo-updater",
     "label": "dev.owo.updater",
     "args": [],
-    "keep_alive": true,
+    "keep_alive": { "SuccessfulExit": false },
     "on_demand": false
   },
   "settings_meta": {
