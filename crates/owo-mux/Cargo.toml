@@ -19,6 +19,7 @@ serde.workspace = true
 serde_json.workspace = true
 
 [dev-dependencies]
+owo-updater = { path = "../owo-updater" }
 owo-ctl = { workspace = true, features = ["sim"] }
 owo-cli = { path = "../owo-cli" }
 owo-stats = { path = "../owo-stats" }

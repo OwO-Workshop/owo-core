@@ -18,7 +18,7 @@ The first CI gate also prints this audit and verifies the historical debt checks
 - **blocked** records a missing prerequisite or unavailable replay.
 - **non-action** requires a reason explaining why there is no product intent.
 
-The six compiled Core manifests must exactly match the Core action inventory. Component IDs under `crates/*/owo-component.json` must match the inventoried Core services. The 68 unverified actions in [the frozen list](debt-ed089b7.txt) were present at ed089b7. Never add entries. An additional action requires an executable case in `CASES`, even after inventory updates. Register new service manifests in the [runner](../../crates/owo-mux/tests/control_parity.rs) too. Remove retired routes from current inventory and case registration.
+The seven compiled Core manifests must exactly match the Core action inventory. Component IDs under `crates/*/owo-component.json` must match the inventoried Core services. The 68 unverified actions in [the frozen list](debt-ed089b7.txt) were present at ed089b7. Never add entries. An additional action requires an executable case in `CASES`, even after inventory updates. Register new service manifests in the [runner](../../crates/owo-mux/tests/control_parity.rs) too. Remove retired routes from current inventory and case registration.
 
 Manifest comparison cannot discover a new UI-only bypass, changed semantics of an existing verb or a new use of a historical name. Review the diff against every button, shortcut, preference, file action and alternate entry point. Require a new replay for every changed intent, including legacy routes. Add unresolved gaps explicitly. Keep approval pending on missing or blocked product evidence.
 
@@ -29,6 +29,8 @@ The reference case presses K1 through the production simulator event bridge and 
 Success requires one delivery and one emitted key event, an active display and matching CLI/MCP typed results. A transport conflict requires one delivery, zero emitted events, unchanged retained state and equivalent CLI/MCP errors. The simulator has no returned RPC body. Its observable outcome comes from the owner state and transport. The comparator must reject a synthetic extra effect. The inventory test also rejects an extra command and a missing case.
 
 The session tile cases start a Mux bridge and a real PTY owner with one attached session per client. They use the production Mux save handler, read the visible catalog and inject picker actions for delete and launch. A separate subscriber checks catalog changes and retained session counts. A child process writes a marker to the selected directory so a duplicate launch or split argument is observable. A resolver returns a timeout on the launch after resolving the seed session. The replay waits past the bootstrap retry interval and checks that no second launch attempt or effect occurred. These tests cover the current-folder preset, without native window hit testing or packet loss.
+
+The updater replay uses the terminal as the human surface. Both the scheduled command and the terminal run the same CLI action. Launchd configuration and bootstrap rollback are tested separately with disposable jobs. Each isolated CLI and MCP sequence compares the config revision and retained status. Duplicate enable or disable writes cost zero additional revisions. The check fixture rejects disabled, malformed and overlapping checks, then verifies one worker start and the final failure report. No live builds, launchd jobs or GUI controls are exercised in this replay.
 
 ## Adding a product or action
 

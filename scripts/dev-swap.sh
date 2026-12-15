@@ -175,6 +175,10 @@ for bin_path in "${bin_paths[@]}"; do
   fi
 done
 
+for helper in cutting-edge-worker.sh cutting_edge.py; do
+  install -m 0700 "$ROOT_DIR/scripts/$helper" "$staging_dir/$helper"
+done
+
 rev_dir="$releases_dir/$rev"
 mv "$staging_dir" "$rev_dir"
 staging_dir=""
