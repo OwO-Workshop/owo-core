@@ -266,6 +266,13 @@ impl ComponentLaunchSpec {
             || self.bundle_name.is_some()
     }
 
+    /// Returns `true` when this component is launchable and requests supervision
+    /// (`keep_alive` or `run_at_load`).
+    #[must_use]
+    pub fn is_supervised(&self) -> bool {
+        self.is_launchable() && (self.keep_alive || self.run_at_load)
+    }
+
     /// Resolves the prefix-relative binary path (`launch.bin_rel`, `launch.executable_rel`, or
     /// top-level `executable_rel`) against `owning_root`.
     #[must_use]
@@ -1114,6 +1121,17 @@ impl ServiceRegistry {
     #[must_use]
     pub fn launch_spec(&self, service_id: &str) -> Option<&ComponentLaunchSpec> {
         self.launch_specs.get(service_id)
+    }
+
+    /// Returns the sorted service IDs of all discovered components that request supervision
+    /// (`is_launchable()` and `keep_alive || run_at_load`).
+    #[must_use]
+    pub fn supervised_service_ids(&self) -> Vec<String> {
+        self.launch_specs
+            .iter()
+            .filter(|(_, spec)| spec.is_supervised())
+            .map(|(id, _)| id.clone())
+            .collect()
     }
 
     /// Marks `service_id` offline on an explicit `service.stop`, returning its eviction record if

@@ -317,6 +317,7 @@ fn run_serve(
         }
     };
     cfg.apply_signing_policy(&resolved_auth);
+    cfg.supervisor = Some(owod::supervisor::SupervisorConfig::default());
 
     let log_level = if DEBUG_METRICS_ENABLED {
         LogLevel::Debug

@@ -40,6 +40,12 @@ const MAX_LEGACY_TOML_BYTES: u64 = 256 * 1024;
 /// RPC timeout for `config.import_batch` during `owo doctor --fix` legacy `owo.toml` migration.
 const LEGACY_MIGRATION_RPC_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Bounded read timeout when probing `service.health` from `owo doctor`.
+const DOCTOR_HEALTH_RPC_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Extended RPC timeout used only when `owo doctor --fix` invokes `service.start`.
+const DOCTOR_START_RPC_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// Maximum `archive_rel_path` length (`"dbs/"` + `service_id` (<=32) + `"/"` + `rel_path` (<=256)).
 const MAX_ARCHIVE_REL_PATH_BYTES: usize = 320;
 
@@ -852,6 +858,10 @@ pub fn run_doctor_with_roots(
         check_or_migrate_legacy_owo_toml(&legacy_path, socket_path, fix, &mut checks);
     }
 
+    // 6. Inspect supervised components via `service.health` (and with `--fix`, restart
+    //    `degraded`/`missing` ones via `service.start`, never racing `pending`).
+    check_or_fix_supervision(socket_path, fix, &mut checks);
+
     let mut report = DoctorReport {
         ok: true,
         fix_mode: fix,
@@ -871,6 +881,169 @@ fn default_legacy_owo_toml_path() -> Option<PathBuf> {
     let home_path = PathBuf::from(home);
     reject_traversal(&home_path, "HOME").ok()?;
     Some(home_path.join(".config").join("owo").join("owo.toml"))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SupervisedHealthEntry {
+    service_id: String,
+    status: String,
+    recent_launches: usize,
+}
+
+fn parse_supervised_health(health: &Map<String, Value>) -> Vec<SupervisedHealthEntry> {
+    let Some(Value::Array(items)) = health.get("supervised") else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter_map(|item| {
+            let obj = item.as_object()?;
+            let service_id = obj.get("service_id")?.as_str()?.to_owned();
+            let status = obj.get("status")?.as_str()?.to_owned();
+            let recent_launches = obj
+                .get("recent_launches")
+                .and_then(Value::as_u64)
+                .and_then(|n| usize::try_from(n).ok())
+                .unwrap_or(0);
+            Some(SupervisedHealthEntry {
+                service_id,
+                status,
+                recent_launches,
+            })
+        })
+        .collect()
+}
+
+fn supervision_checks<F>(
+    health: &Map<String, Value>,
+    fix: bool,
+    mut start_service: F,
+) -> Vec<DoctorCheckResult>
+where
+    F: FnMut(&str) -> Result<(), String>,
+{
+    let mut checks = Vec::new();
+    for entry in parse_supervised_health(health) {
+        let check_id = format!("supervision.{}", entry.service_id);
+        match entry.status.as_str() {
+            "online" => checks.push(DoctorCheckResult {
+                id: check_id,
+                status: "ok".to_owned(),
+                target: Some(entry.service_id),
+                message: "supervised component is online".to_owned(),
+                fix_hint: None,
+            }),
+            "stopped" => checks.push(DoctorCheckResult {
+                id: check_id,
+                status: "ok".to_owned(),
+                target: Some(entry.service_id),
+                message: "supervised component is intentionally stopped".to_owned(),
+                fix_hint: None,
+            }),
+            "pending" => checks.push(DoctorCheckResult {
+                id: check_id,
+                status: "warn".to_owned(),
+                target: Some(entry.service_id),
+                message: format!(
+                    "supervised component relaunch is pending ({} recent launch(es))",
+                    entry.recent_launches
+                ),
+                fix_hint: Some(
+                    "Wait for owod's grace/backoff timer or inspect `owod` logs".to_owned(),
+                ),
+            }),
+            "degraded" | "missing" => {
+                let state = entry.status.as_str();
+                if fix {
+                    match start_service(&entry.service_id) {
+                        Ok(()) => checks.push(DoctorCheckResult {
+                            id: check_id,
+                            status: "fixed".to_owned(),
+                            target: Some(entry.service_id),
+                            message: format!(
+                                "restarted {state} supervised component via service.start"
+                            ),
+                            fix_hint: None,
+                        }),
+                        Err(err) => checks.push(DoctorCheckResult {
+                            id: check_id,
+                            status: "failed".to_owned(),
+                            target: Some(entry.service_id.clone()),
+                            message: format!(
+                                "failed to restart {state} supervised component: {err}"
+                            ),
+                            fix_hint: Some(format!(
+                                "Inspect owod logs and try `owo component start {}`",
+                                entry.service_id
+                            )),
+                        }),
+                    }
+                } else {
+                    checks.push(DoctorCheckResult {
+                        id: check_id,
+                        status: "failed".to_owned(),
+                        target: Some(entry.service_id.clone()),
+                        message: format!(
+                            "supervised component is {state} ({} recent launch(es))",
+                            entry.recent_launches
+                        ),
+                        fix_hint: Some(format!(
+                            "Run `owo doctor --fix` or `owo component start {}`",
+                            entry.service_id
+                        )),
+                    });
+                }
+            }
+            other => checks.push(DoctorCheckResult {
+                id: check_id,
+                status: "warn".to_owned(),
+                target: Some(entry.service_id),
+                message: format!("supervised component reported unknown status '{other}'"),
+                fix_hint: None,
+            }),
+        }
+    }
+    checks
+}
+
+fn check_or_fix_supervision(
+    socket_path: &Path,
+    fix: bool,
+    checks: &mut Vec<DoctorCheckResult>,
+) {
+    let socket_listening = checks
+        .iter()
+        .any(|c| c.id == "socket.owod" && c.status == "ok");
+    if !socket_listening {
+        return;
+    }
+    let Ok(mut health_rpc) = RpcClient::connect(socket_path, DOCTOR_HEALTH_RPC_TIMEOUT) else {
+        return;
+    };
+    let Ok(health) = health_rpc.call_raw("service.health", Map::new()) else {
+        return;
+    };
+    drop(health_rpc);
+
+    let mut start_rpc: Option<RpcClient<UnixStream>> = None;
+    let results = supervision_checks(&health, fix, |service_id| {
+        let client = match start_rpc.as_mut() {
+            Some(c) => c,
+            None => {
+                let c = RpcClient::connect(socket_path, DOCTOR_START_RPC_TIMEOUT)
+                    .map_err(|err| err.to_string())?;
+                start_rpc.insert(c)
+            }
+        };
+        let mut params = Map::new();
+        params.insert("service_id".to_owned(), Value::String(service_id.to_owned()));
+        let res = client.call_raw("service.start", params);
+        if res.is_err() {
+            start_rpc = None;
+        }
+        res.map(|_| ()).map_err(|err| err.to_string())
+    });
+    checks.extend(results);
 }
 
 /// Validates and (when `fix = true`) migrates a legacy v1 `~/.config/owo/owo.toml` file into
@@ -3110,5 +3283,88 @@ mod tests {
         assert!(validate_bundle_name("OwO Mux").is_err());
         assert!(validate_bundle_name(".app").is_err());
         assert!(validate_bundle_name("OwO\0Mux.app").is_err());
+    }
+
+    #[test]
+    fn supervision_checks_reports_degraded_missing_pending_and_healthy() -> Result<(), &'static str> {
+        let health = json!({
+            "supervised": [
+                { "service_id": "ptyd", "status": "online", "recent_launches": 0 },
+                { "service_id": "buddy", "status": "stopped", "recent_launches": 0 },
+                { "service_id": "booting", "status": "pending", "recent_launches": 1 },
+                { "service_id": "flaky", "status": "degraded", "recent_launches": 5 },
+                { "service_id": "gone", "status": "missing", "recent_launches": 0 }
+            ]
+        });
+        let health_map = health.as_object().ok_or("expected JSON object")?;
+        let mut started = Vec::new();
+        let checks = supervision_checks(health_map, false, |id| {
+            started.push(id.to_owned());
+            Ok(())
+        });
+
+        assert!(started.is_empty(), "non-fix mode must never start services");
+        let statuses: Vec<(&str, &str)> = checks
+            .iter()
+            .map(|c| (c.id.as_str(), c.status.as_str()))
+            .collect();
+        assert_eq!(
+            statuses,
+            vec![
+                ("supervision.ptyd", "ok"),
+                ("supervision.buddy", "ok"),
+                ("supervision.booting", "warn"),
+                ("supervision.flaky", "failed"),
+                ("supervision.gone", "failed"),
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn supervision_checks_fix_restarts_degraded_and_missing_only() -> Result<(), &'static str> {
+        let health = json!({
+            "supervised": [
+                { "service_id": "ptyd", "status": "online", "recent_launches": 0 },
+                { "service_id": "buddy", "status": "stopped", "recent_launches": 0 },
+                { "service_id": "booting", "status": "pending", "recent_launches": 2 },
+                { "service_id": "flaky", "status": "degraded", "recent_launches": 5 },
+                { "service_id": "gone", "status": "missing", "recent_launches": 0 }
+            ]
+        });
+        let health_map = health.as_object().ok_or("expected JSON object")?;
+        let mut started = Vec::new();
+        let checks = supervision_checks(health_map, true, |id| {
+            started.push(id.to_owned());
+            if id == "gone" {
+                Err("start failed".to_owned())
+            } else {
+                Ok(())
+            }
+        });
+
+        assert_eq!(started, vec!["flaky".to_owned(), "gone".to_owned()]);
+        let statuses: Vec<(&str, &str)> = checks
+            .iter()
+            .map(|c| (c.id.as_str(), c.status.as_str()))
+            .collect();
+        assert_eq!(
+            statuses,
+            vec![
+                ("supervision.ptyd", "ok"),
+                ("supervision.buddy", "ok"),
+                ("supervision.booting", "warn"),
+                ("supervision.flaky", "fixed"),
+                ("supervision.gone", "failed"),
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn supervision_checks_handles_missing_field_for_older_owod() {
+        let health = Map::new();
+        let checks = supervision_checks(&health, true, |_| Ok(()));
+        assert!(checks.is_empty());
     }
 }
