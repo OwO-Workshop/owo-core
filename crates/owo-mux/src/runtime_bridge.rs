@@ -873,6 +873,8 @@ pub struct MuxRuntime<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> {
     bridge: WiredHabitatSlotBridge,
     skin: MuxSkin,
     custom_skin_override: bool,
+    /// Last `display.mode` requested through `owod` config, before the `buddy_installed` gate.
+    config_display_mode: DisplayMode,
     audio: MuxAudioEngine<B>,
     pacer: FramePacer,
     host: HeadlessMuxHost<T, ArcClock<C>>,
@@ -1061,6 +1063,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             bridge,
             skin: MuxSkin::boring_default(),
             custom_skin_override: false,
+            config_display_mode: DisplayMode::Boring,
             audio,
             pacer: FramePacer::new_promotion(),
             host,
@@ -1175,7 +1178,13 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
     #[must_use]
     pub fn persisted_display_state(&self) -> PersistedDisplayState {
         PersistedDisplayState {
-            mode: self.display_mode().as_str().to_owned(),
+            mode: if self.shell.buddy_installed() {
+                self.display_mode()
+            } else {
+                self.config_display_mode
+            }
+            .as_str()
+            .to_owned(),
             palette: self.shell.boring_palette_id().to_owned(),
             biome: self.shell.fun_biome_id().to_owned(),
             audio: self.audio.display_audio_enabled(),
@@ -1799,6 +1808,38 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             self.bridge.detach_shm();
         } else if !was_installed {
             let _ = self.reload_runtime_packs();
+            if self.config_display_mode == DisplayMode::Fun {
+                let now = self.clock.now_ms();
+                self.apply_requested_display_mode(DisplayMode::Fun, now);
+            }
+        }
+    }
+
+    /// Applies a `display.mode` request from `owod` config. The shell renders fail-closed Boring
+    /// until `owo-buddyd` connects; `config_display_mode` keeps the request so Mux neither
+    /// persists Boring over it nor forgets it when the buddy arrives.
+    fn apply_requested_display_mode(&mut self, requested: DisplayMode, now: u64) {
+        self.config_display_mode = requested;
+        let effective = self.shell.set_display_mode_recorded(requested, now);
+        self.audio.set_display_mode(effective);
+        self.custom_skin_override = false;
+        if effective == DisplayMode::Boring {
+            self.skin = MuxSkin::boring_default();
+            self.skin_fallback_notice = None;
+            self.refresh_buddy_sheet_if_fun();
+        } else {
+            let palette_id = self.shell.palette_id().to_owned();
+            self.skin = MuxSkin::from_registry(
+                self.shell.palette_registry(),
+                effective,
+                &palette_id,
+                &palette_id,
+                self.shell.buddy_installed(),
+            );
+            if self.shell.buddy_enabled() {
+                let _ = self.bridge.seed_fun_ambient_if_idle();
+            }
+            self.refresh_buddy_sheet_if_fun();
         }
     }
 
@@ -3337,27 +3378,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                     ))));
                 }
             };
-            let effective = self.shell.set_display_mode_recorded(requested, now);
-            self.audio.set_display_mode(effective);
-            self.custom_skin_override = false;
-            if effective == DisplayMode::Boring {
-                self.skin = MuxSkin::boring_default();
-                self.skin_fallback_notice = None;
-                self.refresh_buddy_sheet_if_fun();
-            } else {
-                let palette_id = self.shell.palette_id().to_owned();
-                self.skin = MuxSkin::from_registry(
-                    self.shell.palette_registry(),
-                    effective,
-                    &palette_id,
-                    &palette_id,
-                    self.shell.buddy_installed(),
-                );
-                if self.shell.buddy_enabled() {
-                    let _ = self.bridge.seed_fun_ambient_if_idle();
-                }
-                self.refresh_buddy_sheet_if_fun();
-            }
+            self.apply_requested_display_mode(requested, now);
         }
 
         if let Some(palette) = cfg.get("display.palette").and_then(Value::as_str) {
@@ -9165,6 +9186,29 @@ mod tests {
         assert_eq!(std::fs::read_dir(&parent_dir)?.count(), 0);
 
         let _ = std::fs::remove_dir_all(&parent_dir);
+        Ok(())
+    }
+
+    #[test]
+    fn fun_request_survives_startup_before_buddy_connects() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let target = crate::raster::SceneRasterTarget::new()?;
+        let mut rt = MuxRuntime::new_demo(
+            crate::clock::ManualClock::new(1_000),
+            target,
+            crate::audio_queue::MockAudioBackend::new(),
+            false,
+        )?;
+        let cfg = json!({ "display.mode": "fun" });
+        let _ = rt.apply_config_map(cfg.as_object().ok_or("cfg obj")?)?;
+
+        // Renders Boring until owo-buddyd connects, but never writes Boring back over the request.
+        assert_eq!(rt.display_mode(), DisplayMode::Boring);
+        assert_eq!(rt.persisted_display_state().mode, "fun");
+
+        let ambient = json!({ "buddy_enabled": true });
+        rt.apply_state_delta(Some("buddy"), "buddy.ambient", false, ambient.as_object());
+        assert_eq!(rt.display_mode(), DisplayMode::Fun);
         Ok(())
     }
 }
