@@ -48,13 +48,6 @@ pub enum ReplayFraming {
     Framed,
 }
 
-/// Metadata returned when attaching a `stream.open` viewer to a [`LivePtySession`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct AttachStreamInfo {
-    pub viewer_id: u64,
-    pub replay_bytes: u64,
-}
-
 /// Encodes the 16-byte big-endian `OWOR` replay-boundary header for `pty-framed.<session_id>`.
 #[must_use]
 pub fn encode_replay_header(replay_bytes: u64) -> [u8; PTY_REPLAY_HEADER_LEN] {
@@ -1022,19 +1015,16 @@ impl LivePtySession {
             ReplayFraming::Raw,
             close_notify,
         )
-        .map(|info| info.viewer_id)
     }
 
-    /// Attaches a `stream.open` `socketpair` FD with explicit [`ReplayFraming`] and returns
-    /// [`AttachStreamInfo`] containing the exact `replay_bytes` snapshot length written before
-    /// live PTY bytes begin.
-    pub fn attach_stream_with_options(
+    /// Attaches a `stream.open` `socketpair` FD with explicit [`ReplayFraming`].
+    pub(crate) fn attach_stream_with_options(
         &self,
         stream_fd: OwnedFd,
         replay_scrollback: bool,
         framing: ReplayFraming,
         close_notify: Option<(u32, std::sync::mpsc::Sender<u32>)>,
-    ) -> Result<AttachStreamInfo, PtyError> {
+    ) -> Result<u64, PtyError> {
         struct StreamCloseGuard {
             stream_id: u32,
             tx: std::sync::mpsc::Sender<u32>,
@@ -1162,10 +1152,7 @@ impl LivePtySession {
             });
         }
 
-        Ok(AttachStreamInfo {
-            viewer_id,
-            replay_bytes,
-        })
+        Ok(viewer_id)
     }
 
     /// Cleanly terminates the PTY process group and joins I/O threads.

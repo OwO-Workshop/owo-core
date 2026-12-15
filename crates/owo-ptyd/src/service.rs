@@ -46,7 +46,7 @@ use crate::multibox::{
     TransportKind,
 };
 use crate::pty::{
-    AttachStreamInfo, LivePtySession, PtyError, PtyLogChunk, PtySpawnConfig, ReplayFraming,
+    LivePtySession, PtyError, PtyLogChunk, PtySpawnConfig, ReplayFraming,
     DEFAULT_PTY_LOG_QUEUE_CAPACITY,
 };
 use crate::ring::{
@@ -1549,18 +1549,25 @@ impl PtydService {
         Ok(updated)
     }
 
-    fn flush_dirty_sizes_if_due(&mut self, now: Instant) -> Result<usize, PtydError> {
+    fn flush_dirty_sizes_if_due(&mut self, now: Instant, idle_tick: bool) -> Result<usize, PtydError> {
         if self.dirty_sizes.is_empty() {
             return Ok(0);
         }
-        let quiescent = self
-            .dirty_sizes_last_at
-            .is_some_and(|t| now.saturating_duration_since(t) >= RESIZE_PERSIST_DEBOUNCE);
+        let quiescent = idle_tick
+            && self
+                .dirty_sizes_last_at
+                .is_some_and(|t| now.saturating_duration_since(t) >= RESIZE_PERSIST_DEBOUNCE);
         let max_aged = self
             .dirty_sizes_first_at
             .is_some_and(|t| now.saturating_duration_since(t) >= RESIZE_PERSIST_MAX_DELAY);
         if quiescent || max_aged {
-            self.flush_dirty_sizes()
+            let res = self.flush_dirty_sizes();
+            if res.is_err() {
+                // Back off retries so transient SQLite errors never hot-spin the control loop.
+                self.dirty_sizes_first_at = Some(now);
+                self.dirty_sizes_last_at = Some(now);
+            }
+            res
         } else {
             Ok(0)
         }
@@ -1604,7 +1611,8 @@ impl PtydService {
     }
 
     /// Checkpoints every live session's bounded scrollback ring into `ptyd.db` (called on
-    /// clean daemon shutdown so terminal history survives `owo-ptyd` restarts).
+    /// clean daemon shutdown after [`Self::flush_dirty_sizes`] so terminal history and geometry
+    /// survive `owo-ptyd` restarts).
     pub fn checkpoint_all_live_scrollbacks(&self) {
         for (sid, pty) in &self.live_ptys {
             if let Ok(snap) = pty.scrollback_snapshot() {
@@ -1669,7 +1677,8 @@ impl PtydService {
         self.attach_stream_fd_with_close(purpose, stream_fd, replay_scrollback, None)
     }
 
-    /// Attaches a `stream.open` `socketpair` FD and registers an optional `stream.close` notifier.
+    /// Attaches a `stream.open` `socketpair` FD (selecting raw `pty.<id>` or framed
+    /// `pty-framed.<id>` replay framing) and registers an optional `stream.close` notifier.
     pub fn attach_stream_fd_with_close(
         &self,
         purpose: &str,
@@ -1677,19 +1686,6 @@ impl PtydService {
         replay_scrollback: bool,
         close_notify: Option<(u32, mpsc::Sender<u32>)>,
     ) -> Result<u64, PtydError> {
-        self.attach_stream_fd_info(purpose, stream_fd, replay_scrollback, close_notify)
-            .map(|info| info.viewer_id)
-    }
-
-    /// Attaches a `stream.open` `socketpair` FD (selecting raw `pty.<id>` or framed
-    /// `pty-framed.<id>` replay framing) and returns [`AttachStreamInfo`].
-    pub fn attach_stream_fd_info(
-        &self,
-        purpose: &str,
-        stream_fd: OwnedFd,
-        replay_scrollback: bool,
-        close_notify: Option<(u32, mpsc::Sender<u32>)>,
-    ) -> Result<AttachStreamInfo, PtydError> {
         let (session_id, framing) = parse_stream_purpose(purpose);
         let pty = self
             .live_ptys
@@ -2520,7 +2516,9 @@ impl PtydService {
 
 impl Drop for PtydService {
     fn drop(&mut self) {
-        let _ = self.flush_dirty_sizes();
+        if let Err(err) = self.flush_dirty_sizes() {
+            eprintln!("owo-ptyd: failed to flush dirty session sizes on drop: {err}");
+        }
     }
 }
 
@@ -2792,7 +2790,9 @@ impl PtydDaemon {
         if let Some(handle) = self.worker.take() {
             let _ = handle.join();
             if let Ok(mut guard) = self.service.lock() {
-                let _ = guard.flush_dirty_sizes();
+                if let Err(err) = guard.flush_dirty_sizes() {
+                    eprintln!("owo-ptyd: failed to flush dirty session sizes on stop: {err}");
+                }
                 guard.checkpoint_all_live_scrollbacks();
             }
         }
@@ -2850,6 +2850,13 @@ fn daemon_reconnect_loop(ctx: DaemonLoopCtx) {
             let outcome = serve_control_loop(&mut stream, &service, &log_rx, &shutdown);
             connected.store(false, Ordering::Release);
             drop(stream);
+            if let Ok(mut guard) = service.lock() {
+                if let Err(err) = guard.flush_dirty_sizes() {
+                    eprintln!(
+                        "owo-ptyd: failed to flush dirty session sizes after disconnect: {err}"
+                    );
+                }
+            }
             outcome
         },
     );
@@ -2955,18 +2962,27 @@ fn serve_control_loop(
     let raw_fd = stream.as_raw_fd();
     let (close_tx, close_rx) = mpsc::channel::<u32>();
     while !shutdown.load(Ordering::Acquire) {
-        if let Ok(mut guard) = service.lock() {
-            let _ = guard.flush_dirty_sizes_if_due(Instant::now());
-        }
         if !drain_and_emit_stream_closes(stream, &close_rx) {
             return SessionExit::Disconnected;
         }
         if !drain_and_emit_pty_logs(stream, log_rx) {
             return SessionExit::Disconnected;
         }
+        if let Ok(mut guard) = service.lock() {
+            if let Err(err) = guard.flush_dirty_sizes_if_due(Instant::now(), false) {
+                eprintln!("owo-ptyd: failed to flush aged dirty session sizes: {err}");
+            }
+        }
         match wait_ready(raw_fd, PollInterest::Readable, Duration::from_millis(20)) {
             Ok(ready) if ready.readable || ready.hangup => {}
-            Ok(_) => continue,
+            Ok(_) => {
+                if let Ok(mut guard) = service.lock() {
+                    if let Err(err) = guard.flush_dirty_sizes_if_due(Instant::now(), true) {
+                        eprintln!("owo-ptyd: failed to flush debounced dirty session sizes: {err}");
+                    }
+                }
+                continue;
+            }
             Err(err) => {
                 return if err.is_peer_closed() {
                     SessionExit::Disconnected

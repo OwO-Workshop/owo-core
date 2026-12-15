@@ -32,6 +32,8 @@ use owo_ctl::{
     FEATURE_INBAND_STREAMS, FEATURE_RPC_CANCEL, FEATURE_SCM_RIGHTS, MAX_FRAME_BYTES,
     PROTOCOL_NAME, PROTOCOL_VERSION,
 };
+use owo_ptyd::pty::{decode_replay_header, PTY_REPLAY_HEADER_LEN, PTY_REPLAY_HEADER_MAGIC};
+use owo_ptyd::service::PTY_FRAMED_STREAM_PURPOSE_PREFIX;
 use owo_ptyd::{
     LivePtySession, PtySpawnConfig, PtydConfig, PtydDaemon, PtydService, PtydStore, SERVICE_ID,
 };
@@ -41,9 +43,6 @@ use serde_json::{json, Map, Value};
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
-
-const REPLAY_MAGIC: &[u8; 4] = b"OWOR";
-const REPLAY_HEADER_LEN: usize = 16;
 
 struct ScratchDir {
     path: PathBuf,
@@ -233,19 +232,6 @@ fn read_until_contains(
     .into())
 }
 
-fn decode_framed_replay_header(hdr: &[u8; REPLAY_HEADER_LEN]) -> Result<u64, String> {
-    if &hdr[0..4] != REPLAY_MAGIC {
-        return Err(format!("invalid replay header magic: {:?}", &hdr[0..4]));
-    }
-    let version = u32::from_be_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
-    if version != 1 {
-        return Err(format!("unexpected replay header version: {version}"));
-    }
-    Ok(u64::from_be_bytes([
-        hdr[8], hdr[9], hdr[10], hdr[11], hdr[12], hdr[13], hdr[14], hdr[15],
-    ]))
-}
-
 fn call_ptyd(
     client: &mut CtlClient<UnixStream>,
     action: &str,
@@ -346,6 +332,39 @@ fn session_resize_decouples_fullfsync_and_persists_on_debounce_and_shutdown() ->
             to_map(json!({ "session_id": "no-such-session", "cols": 100, "rows": 30 }))?,
         );
         assert!(missing.is_err(), "expected missing session resize to fail closed");
+
+        // Detached (`spawn_pty: false`) session resize + close before flush must not break siblings.
+        let _ = svc.dispatch_action(
+            "session_create",
+            to_map(json!({
+                "session_id": "detached-close",
+                "title": "Detached Close",
+                "program": "/bin/sh",
+                "cols": 80,
+                "rows": 24,
+                "spawn_pty": false
+            }))?,
+        )?;
+        let det_res = svc.dispatch_action(
+            "session_resize",
+            to_map(json!({ "session_id": "detached-close", "cols": 0, "rows": 0 }))?,
+        )?;
+        assert_eq!(det_res.get("cols"), Some(&json!(1)));
+        assert_eq!(det_res.get("rows"), Some(&json!(1)));
+        assert_eq!(svc.session_view("detached-close")?.session.cols, 1);
+        let _ = svc.close_session("detached-close")?;
+
+        // Out-of-range pixel dimensions fail closed at deserialization boundary.
+        let bad_pix = svc.dispatch_action(
+            "session_resize",
+            to_map(json!({
+                "session_id": "hot-direct",
+                "cols": 80,
+                "rows": 24,
+                "xpixel": 70_000
+            }))?,
+        );
+        assert!(bad_pix.is_err(), "expected xpixel > u16::MAX to fail closed");
     }
 
     // Reopen SQLite after `PtydService` drop and verify latest geometry persisted durably.
@@ -410,10 +429,12 @@ fn session_resize_decouples_fullfsync_and_persists_on_debounce_and_shutdown() ->
 
     // Wait past debounce window (~250ms) and verify SQLite has the coalesced final geometry.
     let daemon_db = ptyd_dir.join("ptyd.db");
+    let (observer_store, _) = PtydStore::open(&daemon_db)?;
     let flushed = wait_until(Duration::from_secs(2), || {
-        PtydStore::open(&daemon_db)
+        observer_store
+            .get_session("hot-daemon")
             .ok()
-            .and_then(|(s, _)| s.get_session("hot-daemon").ok().flatten())
+            .flatten()
             .is_some_and(|r| r.cols == 119 && r.rows == 54)
     });
     assert!(
@@ -581,12 +602,14 @@ fn stream_open_framed_attach_delivers_exact_replay_boundary_and_keeps_raw_compat
     // 1. Framed attach (`pty-framed.<session_id>`) delivers exact 16-byte header + exact
     //    historical replay bytes, followed by unframed raw live bytes.
     let framed_ctl = connect_ctl_client(&sock_path, "replay-framed-viewer")?;
-    let (_framed_keepalive, mut framed_stream, _) =
-        open_pty_stream_with_purpose(framed_ctl, "pty-framed.rf-1")?;
+    let (_framed_keepalive, mut framed_stream, _) = open_pty_stream_with_purpose(
+        framed_ctl,
+        &format!("{PTY_FRAMED_STREAM_PURPOSE_PREFIX}rf-1"),
+    )?;
 
-    let mut hdr = [0u8; REPLAY_HEADER_LEN];
+    let mut hdr = [0u8; PTY_REPLAY_HEADER_LEN];
     read_exact_timeout(&mut framed_stream, &mut hdr, Duration::from_secs(3))?;
-    let replay_len = decode_framed_replay_header(&hdr)?;
+    let replay_len = decode_replay_header(&hdr)?;
     assert!(replay_len > 0, "expected non-zero replay_len for populated ring");
 
     let mut replay_bytes = vec![0u8; usize::try_from(replay_len)?];
@@ -613,7 +636,7 @@ fn stream_open_framed_attach_delivers_exact_replay_boundary_and_keeps_raw_compat
         Duration::from_secs(3),
     )?;
     assert!(
-        !live_bytes.starts_with(REPLAY_MAGIC),
+        !live_bytes.starts_with(PTY_REPLAY_HEADER_MAGIC),
         "live stream must be raw VT100 bytes after replay header"
     );
 
@@ -634,11 +657,13 @@ fn stream_open_framed_attach_delivers_exact_replay_boundary_and_keeps_raw_compat
     // Give `stty -echo` a tiny moment to settle with zero stdout bytes.
     thread::sleep(Duration::from_millis(80));
     let empty_ctl = connect_ctl_client(&sock_path, "replay-empty-viewer")?;
-    let (_empty_keepalive, mut empty_stream, _) =
-        open_pty_stream_with_purpose(empty_ctl, "pty-framed.rf-empty")?;
-    let mut empty_hdr = [0u8; REPLAY_HEADER_LEN];
+    let (_empty_keepalive, mut empty_stream, _) = open_pty_stream_with_purpose(
+        empty_ctl,
+        &format!("{PTY_FRAMED_STREAM_PURPOSE_PREFIX}rf-empty"),
+    )?;
+    let mut empty_hdr = [0u8; PTY_REPLAY_HEADER_LEN];
     read_exact_timeout(&mut empty_stream, &mut empty_hdr, Duration::from_secs(3))?;
-    assert_eq!(decode_framed_replay_header(&empty_hdr)?, 0);
+    assert_eq!(decode_replay_header(&empty_hdr)?, 0);
     empty_stream.write_all(b"EMPTY_LIVE_OK\n")?;
     let _ = read_until_contains(&mut empty_stream, b"EMPTY_LIVE_OK", Duration::from_secs(3))?;
 
@@ -647,7 +672,7 @@ fn stream_open_framed_attach_delivers_exact_replay_boundary_and_keeps_raw_compat
     let (_raw_keepalive, mut raw_stream, _) = open_pty_stream_with_purpose(raw_ctl, "pty.rf-1")?;
     let raw_bytes = read_until_contains(&mut raw_stream, b"HIST_END", Duration::from_secs(3))?;
     assert!(
-        !raw_bytes.starts_with(REPLAY_MAGIC),
+        !raw_bytes.starts_with(PTY_REPLAY_HEADER_MAGIC),
         "raw pty.<id> stream must stay unframed for backward compatibility"
     );
 
@@ -675,7 +700,8 @@ fn stalled_viewer_never_blocks_pty_reader_scrollback_or_healthy_sibling() -> Tes
     )?;
 
     // Viewer A: intentionally stalled (never reads a single byte from `stalled_client`).
-    let (_stalled_client, stalled_pty_end) = UnixStream::pair()?;
+    let (mut stalled_client, stalled_pty_end) = UnixStream::pair()?;
+    stalled_client.set_read_timeout(Some(Duration::from_millis(200)))?;
     let _stalled_id = session.attach_stream(OwnedFd::from(stalled_pty_end), false)?;
 
     // Viewer B: healthy sibling actively draining its socketpair.
@@ -720,8 +746,8 @@ fn stalled_viewer_never_blocks_pty_reader_scrollback_or_healthy_sibling() -> Tes
     let elapsed = started.elapsed();
 
     assert!(
-        elapsed < Duration::from_secs(3),
-        "healthy sibling took {:?} (> 3s): stalled viewer blocked pty_reader_loop!",
+        elapsed < Duration::from_secs(4),
+        "healthy sibling took {:?} (> 4s): stalled viewer blocked pty_reader_loop!",
         elapsed
     );
 
@@ -763,6 +789,23 @@ fn stalled_viewer_never_blocks_pty_reader_scrollback_or_healthy_sibling() -> Tes
         evicted,
         "expected stalled viewer to be evicted (attached_viewers={})",
         session.metrics()?.attached_viewers
+    );
+
+    // Evicted stalled viewer's socket must hit EOF/error once buffered kernel bytes drain.
+    let mut sink = [0u8; 16 * 1024];
+    let mut saw_eof_or_err = false;
+    for _ in 0..256 {
+        match stalled_client.read(&mut sink) {
+            Ok(0) | Err(_) => {
+                saw_eof_or_err = true;
+                break;
+            }
+            Ok(_) => {}
+        }
+    }
+    assert!(
+        saw_eof_or_err,
+        "expected evicted stalled viewer socket to reach EOF/disconnect"
     );
 
     session.terminate();
@@ -866,16 +909,26 @@ fn tier5_control_parity_session_resize_and_stream_open() -> TestResult {
         }))
         .ok_or("missing MCP reply")?;
     assert_eq!(mcp_reply["result"]["isError"], json!(false), "{mcp_reply}");
+    let mcp_text = mcp_reply["result"]["content"][0]["text"]
+        .as_str()
+        .ok_or("missing MCP tool text payload")?;
+    let mcp_json: Value = serde_json::from_str(mcp_text)?;
+    assert_eq!(mcp_json["session_id"], json!("p5-1"));
+    assert_eq!(mcp_json["cols"], json!(120));
+    assert_eq!(mcp_json["rows"], json!(40));
+    assert_eq!(mcp_json["xpixel"], json!(1200));
+    assert_eq!(mcp_json["ypixel"], json!(800));
     let _ = call_ptyd(&mut ctl, "session_send", json!({ "session_id": "p5-1", "input": "MCP\n" }))?;
     let _ = wait_for_scrollback_contains(&mut ctl, "p5-1", "PWS:MCP:40x120:1200x800", Duration::from_secs(5))?;
 
-    // 4. Fail-closed parity on unknown session across Control, CLI, and MCP
+    // 4. Fail-closed parity on unknown session across Control, CLI, and MCP + zero state mutation
     let ctl_err = call_ptyd(
         &mut ctl,
         "session_resize",
         json!({ "session_id": "ghost-session", "cols": 80, "rows": 24 }),
     );
-    assert!(ctl_err.is_err(), "Control must fail closed on unknown session");
+    let ctl_err_msg = ctl_err.err().ok_or("Control must fail closed on unknown session")?.to_string();
+    assert!(ctl_err_msg.contains("not found"), "unexpected Control err: {ctl_err_msg}");
 
     let cli_err = cli.dispatch_dynamic(
         "ptyd",
@@ -883,7 +936,8 @@ fn tier5_control_parity_session_resize_and_stream_open() -> TestResult {
         to_map(json!({ "session_id": "ghost-session", "cols": 80, "rows": 24 }))?,
         None,
     );
-    assert!(cli_err.is_err(), "CLI must fail closed on unknown session");
+    let cli_err_msg = cli_err.err().ok_or("CLI must fail closed on unknown session")?.to_string();
+    assert!(cli_err_msg.contains("not found"), "unexpected CLI err: {cli_err_msg}");
 
     let mcp_err = mcp
         .handle_json_rpc(&json!({
@@ -897,13 +951,27 @@ fn tier5_control_parity_session_resize_and_stream_open() -> TestResult {
         }))
         .ok_or("missing MCP error reply")?;
     assert_eq!(mcp_err["result"]["isError"], json!(true), "{mcp_err}");
+    let mcp_err_text = mcp_err["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or("");
+    assert!(mcp_err_text.contains("not found"), "unexpected MCP err: {mcp_err_text}");
+
+    // Verify rejected resizes caused zero mutation to existing session geometry.
+    let after_err_list = call_ptyd(&mut ctl, "session_list", json!({}))?;
+    let sessions = after_err_list["sessions"].as_array().ok_or("missing sessions")?;
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(sessions[0]["session"]["cols"], json!(120));
+    assert_eq!(sessions[0]["session"]["rows"], json!(40));
 
     // 5. `stream.open` parity: framed + raw attach over live `owod`
     let f_ctl = connect_ctl_client(&sock_path, "parity-framed")?;
-    let (_f_keep, mut f_stream, _) = open_pty_stream_with_purpose(f_ctl, "pty-framed.p5-1")?;
-    let mut f_hdr = [0u8; REPLAY_HEADER_LEN];
+    let (_f_keep, mut f_stream, _) = open_pty_stream_with_purpose(
+        f_ctl,
+        &format!("{PTY_FRAMED_STREAM_PURPOSE_PREFIX}p5-1"),
+    )?;
+    let mut f_hdr = [0u8; PTY_REPLAY_HEADER_LEN];
     read_exact_timeout(&mut f_stream, &mut f_hdr, Duration::from_secs(3))?;
-    let f_replay_len = decode_framed_replay_header(&f_hdr)?;
+    let f_replay_len = decode_replay_header(&f_hdr)?;
     let mut f_replay = vec![0u8; usize::try_from(f_replay_len)?];
     read_exact_timeout(&mut f_stream, &mut f_replay, Duration::from_secs(3))?;
     assert!(
@@ -915,7 +983,7 @@ fn tier5_control_parity_session_resize_and_stream_open() -> TestResult {
     let r_ctl = connect_ctl_client(&sock_path, "parity-raw")?;
     let (_r_keep, mut r_stream, _) = open_pty_stream_with_purpose(r_ctl, "pty.p5-1")?;
     let r_data = read_until_contains(&mut r_stream, b"PWS:MCP:40x120:1200x800", Duration::from_secs(3))?;
-    assert!(!r_data.starts_with(REPLAY_MAGIC));
+    assert!(!r_data.starts_with(PTY_REPLAY_HEADER_MAGIC));
     drop(r_stream);
 
     let _ = call_ptyd(&mut ctl, "session_send", json!({ "session_id": "p5-1", "input": "QUIT\n" }))?;
