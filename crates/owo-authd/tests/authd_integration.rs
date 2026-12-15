@@ -2576,10 +2576,10 @@ fn issue_303_scheduled_probe_runs_at_startup_and_interval_and_tracks_switch_fail
     );
 
     shutdown.store(true, Ordering::Release);
-    server.stop();
     daemon_handle
         .join()
         .map_err(|_| "auth daemon thread panicked")??;
+    server.stop();
 
     // Verify changes persisted durably in `authd.db`.
     let (reopened, _) = AuthStore::open(&db_path)?;
@@ -2698,10 +2698,10 @@ fn issue_303_auth_probe_invokes_helper_for_tier1_and_reports_failures_and_timeou
     );
 
     shutdown.store(true, Ordering::Release);
-    server.stop();
     daemon_handle
         .join()
         .map_err(|_| "auth daemon thread panicked")??;
+    server.stop();
 
     // 4. Failing helper returns sanitized CommandFailed (never leaks secret stderr or clobbers DB).
     let (store_err, _) = AuthStore::open(&db_path)?;
@@ -2710,11 +2710,11 @@ fn issue_303_auth_probe_invokes_helper_for_tier1_and_reports_failures_and_timeou
         MemoryKeychainBackend::new(),
         AuthConfig::from_provider_names(["gh"], true)?,
     );
-    let secret_tok = synthetic_bearer_fixture("ProbeStderr");
+    let redaction_marker = synthetic_bearer_fixture("ProbeStderr");
     let failing_helper = tmp.path().join("failing-probe");
     write_executable(
         &failing_helper,
-        &format!("#!/bin/sh\necho 'boom {secret_tok}' >&2\nexit 1\n"),
+        &format!("#!/bin/sh\necho 'boom {redaction_marker}' >&2\nexit 1\n"),
     )?;
     err_svc.set_probe_runner(Box::new(HelperProbeRunner::with_helper(
         failing_helper,
@@ -2728,9 +2728,22 @@ fn issue_303_auth_probe_invokes_helper_for_tier1_and_reports_failures_and_timeou
     match fail_res {
         Err(AuthError::CommandFailed { command, details }) => {
             assert_eq!(command, "owo-auth-probe");
-            assert!(!details.contains(&secret_tok), "secret leaked: {details}");
+            assert!(
+                !details.contains(&redaction_marker),
+                "probe stderr marker leaked into CommandFailed details"
+            );
+            assert!(
+                details.contains("redacted"),
+                "expected redacted marker in CommandFailed details"
+            );
         }
-        other => return Err(format!("expected CommandFailed, got {other:?}").into()),
+        other => {
+            return Err(format!(
+                "expected CommandFailed, got {:?}",
+                other.err().map(|e| e.error_code())
+            )
+            .into());
+        }
     }
     let hubot_preserved = err_svc
         .store()
@@ -2760,10 +2773,16 @@ fn issue_303_auth_probe_invokes_helper_for_tier1_and_reports_failures_and_timeou
         Err(AuthError::CommandFailed { details, .. }) => {
             assert!(
                 details.to_ascii_lowercase().contains("timed out"),
-                "expected timeout detail, got: {details}"
+                "expected timeout detail from hanging probe helper"
             );
         }
-        other => return Err(format!("expected timeout CommandFailed, got {other:?}").into()),
+        other => {
+            return Err(format!(
+                "expected timeout CommandFailed, got {:?}",
+                other.err().map(|e| e.error_code())
+            )
+            .into());
+        }
     }
     Ok(())
 }
