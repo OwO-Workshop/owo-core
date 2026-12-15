@@ -1527,7 +1527,7 @@ mod tests {
             buddy_id: "pincer".to_owned(),
             buddy_label: "Pincer".to_owned(),
             voice_prompt: Some("Snappy crab companion.".to_owned()),
-            available_biomes: crate::brain::resolve_available_biomes(std::iter::empty()),
+            available_biomes: crate::brain::resolve_available_biomes(["halloween"]),
             available_buddies: vec!["pincer".to_owned(), "owo_bot".to_owned()],
         };
         let prompt = build_ask_prompt(&ask_req);

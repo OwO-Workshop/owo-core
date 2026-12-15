@@ -1234,6 +1234,12 @@ fn match_biome_intent(lower: &str, words: &[&str], available_biomes: &[String]) 
     ];
 
     for (biome_id, synonyms) in BIOME_SYNONYMS {
+        if !available_biomes
+            .iter()
+            .any(|b| b.eq_ignore_ascii_case(biome_id))
+        {
+            continue;
+        }
         if words.iter().any(|w| matches_fuzzy(w, synonyms)) {
             return Some((*biome_id).to_owned());
         }
@@ -1425,4 +1431,37 @@ fn is_valid_slug(slug: &str) -> bool {
         && bytes
             .iter()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-'))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn code_brain_never_emits_uninstalled_biome_from_synonyms() {
+        let ctx_empty = BuddyAskContext {
+            buddy_id: "pincer".to_owned(),
+            buddy_label: "Pincer".to_owned(),
+            available_biomes: Vec::new(),
+            available_buddies: vec!["pincer".to_owned()],
+            ..BuddyAskContext::default()
+        };
+        let reply = CodeBrain::ask("make it spooky halloween", None, &ctx_empty, 1);
+        assert_eq!(
+            reply.action, None,
+            "CodeBrain::ask must not emit SetBiome when no biome packs are installed"
+        );
+
+        let ctx_installed = BuddyAskContext {
+            available_biomes: vec!["halloween".to_owned()],
+            ..ctx_empty
+        };
+        let installed_reply = CodeBrain::ask("make it spooky halloween", None, &ctx_installed, 1);
+        assert_eq!(
+            installed_reply.action,
+            Some(WorkspaceAction::SetBiome {
+                biome: "halloween".to_owned()
+            })
+        );
+    }
 }

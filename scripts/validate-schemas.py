@@ -509,7 +509,7 @@ def validate_semantic_invariants(stem: str, instance: dict[str, Any]) -> list[st
         if isinstance(sprite, dict):
             errors.extend(validate_semantic_invariants("sprite", sprite))
     elif stem == "biome-pack":
-        for group_key in ("icons", "corner_ornaments", "edge_decor", "rooms"):
+        for group_key in ("icons", "corner_ornaments", "edge_decor"):
             group = instance.get(group_key)
             if not isinstance(group, dict):
                 continue
@@ -517,6 +517,11 @@ def validate_semantic_invariants(stem: str, instance: dict[str, Any]) -> list[st
                 if isinstance(slot_val, dict):
                     errors.extend(validate_semantic_invariants("sprite", slot_val))
         rooms = instance.get("rooms")
+        if isinstance(rooms, dict):
+            for slot_key in ("habitat", "alcove", "hallway", "dressing_room"):
+                slot_val = rooms.get(slot_key)
+                if isinstance(slot_val, dict):
+                    errors.extend(validate_semantic_invariants("sprite", slot_val))
         props = rooms.get("props") if isinstance(rooms, dict) else None
         if isinstance(props, list):
             for prop in props:
@@ -768,7 +773,8 @@ def main(argv: list[str] | None = None) -> int:
             f"ok: validated {summary['schemas']} schemas, "
             f"{summary['valid_fixtures']} valid fixtures, "
             f"{summary['invalid_fixtures']} invalid fixtures rejected, "
-            f"{summary['workspace_manifests']} workspace component manifests."
+            f"{summary['workspace_manifests']} workspace component manifests, "
+            f"{summary['biome_packs']} biome packs."
         )
     return 0
 

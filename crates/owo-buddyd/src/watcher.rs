@@ -290,19 +290,42 @@ unsafe extern "C" fn fsevents_callback(
     }
 }
 
+/// Returns the roots watched by `FSEvents` for a given `buddy_root`: `buddy_root` itself plus
+/// sibling `$OWO_HOME/packs/biomes` when `buddy_root` is `$OWO_HOME/buddy`.
+#[must_use]
+pub fn watch_roots_for_buddy_root(buddy_root: &Path) -> Vec<PathBuf> {
+    let mut roots = vec![buddy_root.to_path_buf()];
+    if buddy_root.file_name().and_then(|s| s.to_str()) == Some("buddy") {
+        if let Some(owo_home) = buddy_root.parent() {
+            roots.push(owo_home.join("packs").join("biomes"));
+        }
+    }
+    roots
+}
+
+fn is_non_symlink_dir(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
+}
+
 #[cfg(target_os = "macos")]
 impl MacOsFsEventsSource {
-    /// Starts a real macOS `FSEvents` watcher rooted at `buddy_root`.
+    /// Starts a real macOS `FSEvents` watcher rooted at `buddy_root` (and sibling
+    /// `$OWO_HOME/packs/biomes` when `buddy_root` ends with `buddy`).
     pub fn start(buddy_root: &Path) -> Result<Self, BuddyError> {
         use std::ffi::CString;
         use std::ptr::{NonNull, null};
 
-        let root_str = buddy_root.to_str().ok_or_else(|| {
-            BuddyError::InvalidParams(format!(
-                "buddy root '{}' is not valid UTF-8 for FSEvents",
-                buddy_root.display()
-            ))
-        })?;
+        let watch_roots = watch_roots_for_buddy_root(buddy_root);
+        let mut root_strs = Vec::with_capacity(watch_roots.len());
+        for wr in &watch_roots {
+            let s = wr.to_str().ok_or_else(|| {
+                BuddyError::InvalidParams(format!(
+                    "watch root '{}' is not valid UTF-8 for FSEvents",
+                    wr.display()
+                ))
+            })?;
+            root_strs.push(s);
+        }
         let channel = Arc::new(FsEventChannel {
             root: buddy_root.to_path_buf(),
             events: Mutex::new(Vec::new()),
@@ -319,39 +342,49 @@ impl MacOsFsEventsSource {
             });
         };
 
-        // SAFETY: `root_str` bytes are valid UTF-8 for the duration of `CFStringCreateWithBytes`.
-        let cf_str = unsafe {
-            fsevents_ffi::CFStringCreateWithBytes(
-                null(),
-                root_str.as_ptr(),
-                root_str.len() as std::ffi::c_long,
-                fsevents_ffi::CF_STRING_ENCODING_UTF8,
-                0,
-            )
-        };
-        if cf_str.is_null() {
-            // SAFETY: `queue_nn` was created above and has not yet been released.
-            unsafe { fsevents_ffi::dispatch_release(queue_nn.as_ptr()) };
-            return Err(BuddyError::Io {
-                context: "CFStringCreateWithBytes".into(),
-                source: std::io::Error::other("failed to allocate CFString for FSEvents"),
-            });
+        let mut cf_strs: Vec<*const std::ffi::c_void> = Vec::with_capacity(root_strs.len());
+        for s in root_strs {
+            // SAFETY: `s` bytes are valid UTF-8 for the duration of `CFStringCreateWithBytes`.
+            let cf_str = unsafe {
+                fsevents_ffi::CFStringCreateWithBytes(
+                    null(),
+                    s.as_ptr(),
+                    s.len() as std::ffi::c_long,
+                    fsevents_ffi::CF_STRING_ENCODING_UTF8,
+                    0,
+                )
+            };
+            if cf_str.is_null() {
+                // SAFETY: Release any already-allocated CFStrings and queue on error path.
+                unsafe {
+                    for prev in &cf_strs {
+                        fsevents_ffi::CFRelease(*prev);
+                    }
+                    fsevents_ffi::dispatch_release(queue_nn.as_ptr());
+                }
+                return Err(BuddyError::Io {
+                    context: "CFStringCreateWithBytes".into(),
+                    source: std::io::Error::other("failed to allocate CFString for FSEvents"),
+                });
+            }
+            cf_strs.push(cf_str);
         }
 
-        let values = [cf_str];
-        // SAFETY: `values` holds 1 valid `CFStringRef`; `&kCFTypeArrayCallBacks` retains/releases CF objects.
+        // SAFETY: `cf_strs` holds valid `CFStringRef`s; `&kCFTypeArrayCallBacks` retains/releases CF objects.
         let cf_arr = unsafe {
             fsevents_ffi::CFArrayCreate(
                 null(),
-                values.as_ptr(),
-                1,
+                cf_strs.as_ptr(),
+                cf_strs.len() as std::ffi::c_long,
                 &raw const fsevents_ffi::kCFTypeArrayCallBacks,
             )
         };
         if cf_arr.is_null() {
-            // SAFETY: Cleaning up `cf_str` and `queue_nn` on error path.
+            // SAFETY: Cleaning up `cf_strs` and `queue_nn` on error path.
             unsafe {
-                fsevents_ffi::CFRelease(cf_str);
+                for s in &cf_strs {
+                    fsevents_ffi::CFRelease(*s);
+                }
                 fsevents_ffi::dispatch_release(queue_nn.as_ptr());
             }
             return Err(BuddyError::Io {
@@ -390,7 +423,9 @@ impl MacOsFsEventsSource {
         unsafe {
             let _ = Arc::from_raw(info_ptr.cast::<FsEventChannel>());
             fsevents_ffi::CFRelease(cf_arr);
-            fsevents_ffi::CFRelease(cf_str);
+            for s in &cf_strs {
+                fsevents_ffi::CFRelease(*s);
+            }
         }
 
         let Some(stream_nn) = NonNull::new(stream_raw) else {
@@ -888,8 +923,9 @@ fn scan_buddy_root(root: &Path, prev_lkg: &PackIndexSnapshot) -> Result<ScanAccu
     let mut biome_dirs = list_nested_pack_dirs(&root.join("products").join("mux"), 2)?;
     if root.file_name().and_then(|s| s.to_str()) == Some("buddy") {
         if let Some(owo_home) = root.parent() {
-            let shared_biomes = owo_home.join("packs").join("biomes");
-            if shared_biomes.is_dir() {
+            let packs_dir = owo_home.join("packs");
+            let shared_biomes = packs_dir.join("biomes");
+            if is_non_symlink_dir(&packs_dir) && is_non_symlink_dir(&shared_biomes) {
                 biome_dirs.extend(list_nested_pack_dirs(&shared_biomes, 1)?);
             }
         }
@@ -1200,8 +1236,52 @@ fn has_ext_ignore_ascii_case(path: &Path, ext: &str) -> bool {
 }
 
 fn rel_display(root: &Path, path: &Path) -> String {
-    path.strip_prefix(root)
-        .unwrap_or(path)
-        .to_string_lossy()
-        .replace('\\', "/")
+    if let Ok(rel) = path.strip_prefix(root) {
+        return rel.to_string_lossy().replace('\\', "/");
+    }
+    if root.file_name().and_then(|s| s.to_str()) == Some("buddy") {
+        if let Some(owo_home) = root.parent() {
+            if let Ok(rel) = path.strip_prefix(owo_home) {
+                return rel.to_string_lossy().replace('\\', "/");
+            }
+        }
+    }
+    path.file_name()
+        .map_or_else(String::new, |n| n.to_string_lossy().into_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn watcher_includes_shared_biomes_and_rejects_symlinked_packs_dir() {
+        let base = std::env::temp_dir().join(format!(
+            "owo-buddyd-watcher-symlink-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let buddy_root = base.join("buddy");
+        let outside = base.join("outside-biomes");
+        let packs_dir = base.join("packs");
+        let _ = fs::create_dir_all(&buddy_root);
+        let _ = fs::create_dir_all(&outside);
+        let _ = fs::create_dir_all(&packs_dir);
+
+        let watch_roots = watch_roots_for_buddy_root(&buddy_root);
+        assert_eq!(watch_roots.len(), 2);
+        assert_eq!(watch_roots[1], base.join("packs").join("biomes"));
+
+        // rel_display normalizes sibling packs/biomes paths without leaking absolute paths.
+        let sample_biome = base.join("packs").join("biomes").join("space");
+        assert_eq!(rel_display(&buddy_root, &sample_biome), "packs/biomes/space");
+
+        // Symlinked $OWO_HOME/packs/biomes must be rejected fail-closed.
+        let link_biomes = packs_dir.join("biomes");
+        let _ = symlink(&outside, &link_biomes);
+        assert!(!is_non_symlink_dir(&link_biomes));
+
+        let _ = fs::remove_dir_all(&base);
+    }
 }

@@ -186,7 +186,7 @@ class Activation(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             edge.link_binary(bad, 'owo-mux', bad_exe)
 
-    def test_stage_core_builds_embedded_assets_packages_both_apps_and_refreshes_manifests(self):
+    def test_stage_core_stages_runtime_packs_without_embedded_assets_and_refreshes_manifests(self):
         with tempfile.TemporaryDirectory(dir=self.root) as tmp:
             source = Path(tmp) / 'source'
             release_bins = source / 'target/release'
@@ -243,6 +243,15 @@ class Activation(unittest.TestCase):
             edge.sync_live_packs(dest, live_home)
             self.assertTrue((live_home / 'packs/biomes/ancient-temple/biome.json').is_file())
             self.assertTrue((live_home / 'packs/biomes/space/assets/ground.png').is_file())
+            # Reject symlinked parent packs directory fail-closed without leaving temp dirs.
+            bad_home = self.root / 'bad-owo-home'
+            bad_home.mkdir()
+            outside = self.root / 'outside-packs'
+            outside.mkdir()
+            (bad_home / 'packs').symlink_to(outside)
+            with self.assertRaises(RuntimeError):
+                edge.sync_live_packs(dest, bad_home)
+            self.assertFalse(any(outside.iterdir()))
             self.assertTrue((dest / 'libexec/owo-buddy-app').samefile(dest / 'owo-buddy-app'))
             self.assertTrue((dest / 'libexec/owo-mux').samefile(dest / 'owo-mux'))
             self.assertFalse((dest / 'OwO Buddy.app/Contents/stale').exists())

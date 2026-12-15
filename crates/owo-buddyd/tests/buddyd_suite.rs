@@ -1611,6 +1611,10 @@ fn non_blocking_llm_worker_coalescing_timeout_battery_and_instant_zero_mb_unload
     let models_dir = buddy_root.join("models");
     let _ = write_stub_model_files(&models_dir)?;
     let _ = write_pincer_buddy(&buddy_root, 9)?;
+    copy_dir_recursive(
+        &workspace_root().join("spec/packs/biomes/halloween"),
+        &tmp.path().join("packs/biomes/halloween"),
+    )?;
 
     // 1. Verify macOS `pmset -g batt` low-battery parser.
     assert!(parse_pmset_low_battery(
@@ -1973,6 +1977,10 @@ fn local_llm_startup_activation_config_preservation_prefill_prompt_and_fallback_
     let models_dir = buddy_root.join("models");
     let _ = write_stub_model_files(&models_dir)?;
     let _ = write_pincer_buddy(&buddy_root, 15)?;
+    copy_dir_recursive(
+        &workspace_root().join("spec/packs/biomes/halloween"),
+        &tmp.path().join("packs/biomes/halloween"),
+    )?;
 
     let clock = FakeClock::new(30_000);
     let mut cfg = BuddyServiceConfig::new(buddy_root.clone());

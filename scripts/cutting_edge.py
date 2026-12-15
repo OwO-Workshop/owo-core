@@ -126,25 +126,43 @@ def _ensure_safe_dir(base, parts):
 def _copy_pack_tree(src, dst):
     if dst.is_symlink():
         raise RuntimeError('unsupported linked pack entry')
-    if dst.exists():
-        shutil.rmtree(dst)
-    dst.mkdir(mode=0o700, exist_ok=True)
-    for dirpath, dirnames, filenames in os.walk(src, followlinks=False):
-        rel = Path(dirpath).relative_to(src)
-        cur = dst / rel
-        cur.mkdir(mode=0o700, exist_ok=True)
-        for d in dirnames:
-            sub = Path(dirpath) / d
-            if sub.is_symlink():
-                raise RuntimeError('symlink disallowed in pack source')
-            (cur / d).mkdir(mode=0o700, exist_ok=True)
-        for f in filenames:
-            fp = Path(dirpath) / f
-            if fp.is_symlink():
-                raise RuntimeError('symlink disallowed in pack source')
-            target = cur / f
-            shutil.copyfile(fp, target)
-            target.chmod(0o600)
+    tmp_dir = Path(tempfile.mkdtemp(prefix=f'.{dst.name}.tmp.', dir=dst.parent))
+    tmp_dir.chmod(0o700)
+    backup_dir = None
+    try:
+        for dirpath, dirnames, filenames in os.walk(src, followlinks=False):
+            rel = Path(dirpath).relative_to(src)
+            cur = tmp_dir / rel
+            cur.mkdir(mode=0o700, exist_ok=True)
+            for d in dirnames:
+                sub = Path(dirpath) / d
+                if sub.is_symlink():
+                    raise RuntimeError('symlink disallowed in pack source')
+                (cur / d).mkdir(mode=0o700, exist_ok=True)
+            for f in filenames:
+                fp = Path(dirpath) / f
+                if fp.is_symlink():
+                    raise RuntimeError('symlink disallowed in pack source')
+                target = cur / f
+                shutil.copyfile(fp, target)
+                target.chmod(0o600)
+        if dst.exists():
+            backup_dir = Path(tempfile.mkdtemp(prefix=f'.{dst.name}.old.', dir=dst.parent))
+            backup_dir.rmdir()
+            os.replace(dst, backup_dir)
+        os.replace(tmp_dir, dst)
+        tmp_dir = None
+        if backup_dir is not None and backup_dir.exists():
+            shutil.rmtree(backup_dir, ignore_errors=True)
+    except Exception:
+        if backup_dir is not None and backup_dir.exists() and not dst.exists():
+            try:
+                os.replace(backup_dir, dst)
+            except OSError:
+                pass
+        if tmp_dir is not None and tmp_dir.exists():
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+        raise
 
 
 def stage_packs(source, destination):
@@ -467,12 +485,13 @@ def update(root):
                 candidate = Path(tempfile.mkdtemp(prefix=f'edge-{product}-{revision[:12]}-', dir=root))
                 shutil.copytree(old, candidate, symlinks=True, dirs_exist_ok=True)
                 stage(product, source, candidate)
-                if product == 'core' and root.name == 'releases' and root.parent.name == 'global':
-                    sync_live_packs(candidate, root.parent.parent)
                 (candidate / marker).unlink(missing_ok=True)
 
             phase = 'activating'
             restart(product, old, candidate)
+            if product == 'core' and root.name == 'releases' and root.parent.name == 'global':
+                phase = 'syncing runtime packs'
+                sync_live_packs(candidate, root.parent.parent)
             phase = 'recording verified revision'
             (candidate / marker).write_text(revision + '\n')
             print(product, 'updated', revision[:12])

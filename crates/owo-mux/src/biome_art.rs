@@ -18,7 +18,6 @@ use owo_packs::{
 };
 
 use crate::anim::{derive_anim_seed, splitmix64, OrganicAnim, SeededAnimation};
-use crate::atlas_cache::decode_png_rgba;
 use crate::pack_loader::{parse_pack_color, read_rel_regular_file_nofollow};
 use crate::palette::{PaletteDescriptor, PaletteKind};
 use crate::px_icon::{px_icon_sprite, PixelCanvas, PxIcon};
@@ -154,13 +153,6 @@ pub fn loaded_fun_biomes() -> Vec<PaletteDescriptor> {
     entries
 }
 
-/// Clears all runtime-loaded biome artwork (intended for isolated tests).
-pub fn clear_runtime_biomes() {
-    if let Ok(mut map) = biome_store().write() {
-        map.clear();
-    }
-}
-
 /// Returns the optional auto-hat slug declared by a loaded biome pack (e.g. `"santa"`).
 #[must_use]
 pub fn biome_auto_hat_slug(biome_id: &str) -> Option<String> {
@@ -212,112 +204,21 @@ pub fn register_runtime_biome(
         asset_paths.push(p.as_str());
     }
 
-    if let Some(layers) = biome.backdrop_fx.as_ref().and_then(|fx| fx.layers.as_ref()) {
-        if let Some(tile) = &layers.tile_sprite {
-            asset_paths.push(tile.asset.as_str());
-        }
-        for particles in layers
-            .particles
-            .iter()
-            .chain(layers.extra_particles.as_deref())
-        {
-            if let BackdropParticlesSpec::Bats { asset, .. } = particles {
-                asset_paths.push(asset.as_str());
-            }
-        }
-        for creature in &layers.creatures {
-            for f in &creature.frames {
-                asset_paths.push(f.as_str());
-            }
-        }
-    }
-
-    if let Some(diorama) = biome.rooms.as_ref().and_then(|r| r.habitat_diorama.as_ref()) {
-        asset_paths.push(diorama.ground_asset.as_str());
-        for f in &diorama.prop_left_frames {
-            asset_paths.push(f.as_str());
-        }
-        for f in &diorama.prop_right_frames {
-            asset_paths.push(f.as_str());
-        }
-        for extra in &diorama.extras {
-            match extra {
-                HabitatExtraSpec::SwayingKelp { frames, .. } => {
-                    for f in frames {
-                        asset_paths.push(f.as_str());
-                    }
-                }
-                HabitatExtraSpec::SwimmingFish { frames, .. } => {
-                    for f in frames {
-                        asset_paths.push(f.as_str());
-                    }
-                }
-                HabitatExtraSpec::CornerSpider {
-                    web_asset,
-                    spider_frames,
-                    ..
-                } => {
-                    asset_paths.push(web_asset.as_str());
-                    for f in spider_frames {
-                        asset_paths.push(f.as_str());
-                    }
-                }
-            }
-        }
-    }
-
-    if let Some(ornaments) = &biome.ornaments {
-        for p in ornaments
-            .top_bar_underlay
-            .iter()
-            .chain(ornaments.primary.iter())
-            .chain(ornaments.modal.iter())
-        {
-            match &p.spec {
-                OrnamentSpec::Sprite { frames, .. } => {
-                    for f in frames {
-                        asset_paths.push(f.as_str());
-                    }
-                }
-                OrnamentSpec::FourCornersSprite { asset, .. }
-                | OrnamentSpec::TiledBanner { asset, .. } => {
-                    asset_paths.push(asset.as_str());
-                }
-                OrnamentSpec::ArcadeHud {
-                    heart_asset,
-                    coin_asset,
-                    ..
-                } => {
-                    asset_paths.push(heart_asset.as_str());
-                    asset_paths.push(coin_asset.as_str());
-                }
-                OrnamentSpec::RoamingSpider { frames, .. } => {
-                    for f in frames {
-                        asset_paths.push(f.as_str());
-                    }
-                }
-                OrnamentSpec::LedBank { .. }
-                | OrnamentSpec::KeycapCharms { .. }
-                | OrnamentSpec::SonarBeacon { .. }
-                | OrnamentSpec::GutterPetals { .. }
-                | OrnamentSpec::ModalPetals { .. } => {}
-            }
-        }
-    }
+    asset_paths.extend(biome.referenced_v2_png_assets());
 
     for rel in asset_paths {
         if sprites.contains_key(rel) {
             continue;
         }
         let bytes = read_rel_regular_file_nofollow(pack_dir, rel, MAX_BIOME_PNG_BYTES)?;
-        let (width, height, rgba) =
-            decode_png_rgba(&bytes).map_err(|e| format!("{rel}: PNG decode failed ({e})"))?;
+        let decoded = owo_packs::decode_png_rgba(&bytes)
+            .map_err(|e| format!("{rel}: PNG decode failed ({e})"))?;
         sprites.insert(
             rel.to_owned(),
             DecodedSprite {
-                width,
-                height,
-                rgba: Arc::new(rgba),
+                width: decoded.width,
+                height: decoded.height,
+                rgba: Arc::new(decoded.rgba),
             },
         );
     }
@@ -347,9 +248,10 @@ pub fn register_runtime_biome(
         biome_auto_hat: biome.biome_auto_hat.clone(),
     });
 
-    if let Ok(mut map) = biome_store().write() {
-        map.insert(biome.id.clone(), art);
-    }
+    let mut map = biome_store()
+        .write()
+        .map_err(|_| "runtime biome store lock poisoned".to_owned())?;
+    map.insert(biome.id.clone(), art);
     Ok(())
 }
 
@@ -541,30 +443,32 @@ pub fn append_biome_backdrop(
     }
 
     if let Some(tile) = &layers.tile_sprite {
-        if let Some(spr) = biome.sprites.get(&tile.asset) {
-            let tw = f64::from(tile.tile_w);
-            let th = f64::from(tile.tile_h);
-            let mut ty = 0.0;
-            let mut row = 0usize;
-            while ty < height {
-                let mut tx = 0.0;
-                let mut col = 0usize;
-                while tx < width {
-                    scene.push_sprite(
-                        SceneSprite::new(
-                            format!("{}_{row}_{col}", tile.id_prefix),
-                            Rect::new(tx, ty, tw, th),
-                            spr.width,
-                            spr.height,
-                            Arc::clone(&spr.rgba),
-                        )
-                        .with_z_layer(Z_BACKDROP),
-                    );
-                    tx += tw;
-                    col += 1;
+        if tile.tile_w > 0 && tile.tile_h > 0 {
+            if let Some(spr) = biome.sprites.get(&tile.asset) {
+                let tw = f64::from(tile.tile_w);
+                let th = f64::from(tile.tile_h);
+                let mut ty = 0.0;
+                let mut row = 0usize;
+                while ty < height {
+                    let mut tx = 0.0;
+                    let mut col = 0usize;
+                    while tx < width {
+                        scene.push_sprite(
+                            SceneSprite::new(
+                                format!("{}_{row}_{col}", tile.id_prefix),
+                                Rect::new(tx, ty, tw, th),
+                                spr.width,
+                                spr.height,
+                                Arc::clone(&spr.rgba),
+                            )
+                            .with_z_layer(Z_BACKDROP),
+                        );
+                        tx += tw;
+                        col += 1;
+                    }
+                    ty += th;
+                    row += 1;
                 }
-                ty += th;
-                row += 1;
             }
         }
     }
@@ -1790,9 +1694,14 @@ fn render_ornament_placement(
             silk_color,
             ..
         } => {
+            let max_span = if span_x_max.is_finite() {
+                span_x_max.max(0.0)
+            } else {
+                0.0
+            };
             let span_x = match span_x_mode {
-                SpanXMode::WidthMinus => (rect.width - *span_x_param).clamp(0.0, *span_x_max),
-                SpanXMode::WidthFrac => (rect.width * *span_x_param).clamp(0.0, *span_x_max),
+                SpanXMode::WidthMinus => (rect.width - *span_x_param).clamp(0.0, max_span),
+                SpanXMode::WidthFrac => (rect.width * *span_x_param).clamp(0.0, max_span),
             };
             push_roaming_spider(
                 scene,

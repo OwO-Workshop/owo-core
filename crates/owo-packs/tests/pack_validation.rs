@@ -1229,3 +1229,121 @@ fn validates_all_on_disk_starter_packs_strict() -> TestResult {
     }
     Ok(())
 }
+
+#[test]
+fn rejects_out_of_bounds_biome_v2_ornaments_and_accepts_all_10_shipped_biomes() -> TestResult {
+    // Positive: all 10 shipped built-in biome packs pass strict validation on disk.
+    let biomes_root = repo_root().join("spec/packs/biomes");
+    for id in [
+        "ancient-temple",
+        "space",
+        "christmas",
+        "cozy-studio",
+        "deep-ocean",
+        "sakura-shrine",
+        "cyber-arcade",
+        "enchanted-forest",
+        "fourth-of-july",
+        "halloween",
+    ] {
+        let validated = validate_pack(&biomes_root.join(id), true)?;
+        assert_eq!(validated.kind, PackKind::Biome);
+        assert_eq!(validated.manifest.pack_id(), Some(id));
+    }
+
+    // Negative: adversarial v2 ornament bounds (negative span_x_max, oversized leds/charms/bulb_colors).
+    let base_palette = r##"
+        "bg": "#111827", "surface": "#1f2937", "chrome": "#273449", "border": "#4b5563",
+        "accent": "#38bdf8", "glow": "rgba(56, 189, 248, 0.4)", "text": "#f9fafb", "muted": "#9ca3af"
+    "##;
+
+    let bad_spider = format!(
+        r##"{{
+            "schema": "owo.biome-pack.v2", "id": "bad-spider", "name": "Bad Spider", "mode": "pixel",
+            "palette": {{ {base_palette} }},
+            "ornaments": {{
+                "primary": [{{
+                    "id": "sp", "target": "top_bar", "anchor": "tl",
+                    "spec": {{
+                        "kind": "roaming_spider",
+                        "frames": ["assets/a.png", "assets/b.png"],
+                        "corner_flip_x": false,
+                        "span_x_mode": "width_minus",
+                        "silk_color": "#ffffff",
+                        "span_x_param": 10.0,
+                        "span_x_max": -1.0,
+                        "drop_y": 8.0,
+                        "sprite_w": 16.0,
+                        "sprite_h": 16.0
+                    }}
+                }}]
+            }}
+        }}"##
+    );
+    assert!(
+        parse_manifest_str(&bad_spider, false).is_err(),
+        "negative span_x_max must be rejected before biome_art clamp"
+    );
+
+    let nine_leds = (0..9)
+        .map(|_| r##"{ "color": "#ff0000", "period_ms": 1000 }"##)
+        .collect::<Vec<_>>()
+        .join(",");
+    let bad_leds = format!(
+        r##"{{
+            "schema": "owo.biome-pack.v2", "id": "bad-leds", "name": "Bad LEDs", "mode": "pixel",
+            "palette": {{ {base_palette} }},
+            "ornaments": {{
+                "primary": [{{
+                    "id": "lb", "target": "top_bar", "anchor": "tr",
+                    "spec": {{ "kind": "led_bank", "bg": "#000000", "border": "#ffffff", "leds": [{nine_leds}] }}
+                }}]
+            }}
+        }}"##
+    );
+    assert!(
+        parse_manifest_str(&bad_leds, false).is_err(),
+        "led_bank with >8 leds must be rejected"
+    );
+
+    let nine_charms = (0..9)
+        .map(|i| format!(r##"{{ "label": "K{i}", "bg": "#000000", "fg": "#ffffff" }}"##))
+        .collect::<Vec<_>>()
+        .join(",");
+    let bad_charms = format!(
+        r##"{{
+            "schema": "owo.biome-pack.v2", "id": "bad-charms", "name": "Bad Charms", "mode": "pixel",
+            "palette": {{ {base_palette} }},
+            "ornaments": {{
+                "primary": [{{
+                    "id": "kc", "target": "top_bar", "anchor": "tr",
+                    "spec": {{ "kind": "keycap_charms", "pin_color": "#ffffff", "border_color": "#ffffff", "charms": [{nine_charms}] }}
+                }}]
+            }}
+        }}"##
+    );
+    assert!(
+        parse_manifest_str(&bad_charms, false).is_err(),
+        "keycap_charms with >8 charms must be rejected"
+    );
+
+    let nine_bulbs = (0..9).map(|_| r##""#ff0000""##).collect::<Vec<_>>().join(",");
+    let bad_banner = format!(
+        r##"{{
+            "schema": "owo.biome-pack.v2", "id": "bad-banner", "name": "Bad Banner", "mode": "pixel",
+            "palette": {{ {base_palette} }},
+            "ornaments": {{
+                "primary": [{{
+                    "id": "tb", "target": "top_bar", "anchor": "tl",
+                    "spec": {{ "kind": "tiled_banner", "asset": "assets/a.png", "swag_w": 32.0, "swag_h": 16.0, "bulb_colors": [{nine_bulbs}] }}
+                }}]
+            }}
+        }}"##
+    );
+    assert!(
+        parse_manifest_str(&bad_banner, false).is_err(),
+        "tiled_banner with >8 bulb_colors must be rejected"
+    );
+
+    Ok(())
+}

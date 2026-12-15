@@ -1301,7 +1301,7 @@ impl BuddyCatalog {
         self.runtime.read().map_or(0, |g| g.len())
     }
 
-    /// Returns `true` when zero buddies are available (no runtime packs and no embedded sheets).
+    /// Returns `true` when zero runtime buddy packs are loaded.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.len() == 0
@@ -1338,7 +1338,7 @@ impl BuddyCatalog {
         out
     }
 
-    /// Looks up metadata for `buddy_id` across runtime packs and (when enabled) embedded buddies.
+    /// Looks up metadata for `buddy_id` across loaded runtime buddy packs (falling back to spec defaults).
     #[must_use]
     pub fn entry_meta(&self, buddy_id: &str) -> Option<BuddyEntryMeta> {
         if let Ok(guard) = self.runtime.read() {

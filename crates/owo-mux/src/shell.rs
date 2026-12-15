@@ -4196,7 +4196,7 @@ impl BoringShell {
         &self.pack_load_notices
     }
 
-    /// Returns `true` when at least one Fun biome or buddy pack is available (runtime or embedded).
+    /// Returns `true` when at least one runtime Fun biome or buddy pack is loaded.
     #[must_use]
     pub fn has_fun_packs(&self) -> bool {
         !self.palette_registry.fun_biomes().is_empty() || !self.buddy_catalog.is_empty()

@@ -111,23 +111,6 @@ pub fn load_runtime_packs(
     report
 }
 
-/// Loads and registers all valid biome packs found directly under `biomes_root` (e.g.
-/// `spec/packs/biomes/` or `$OWO_HOME/packs/biomes/`), skipping `starter-temple` only if
-/// caller filters or loading all valid biome directories present. Returns count loaded.
-pub fn load_biome_packs_from_dir(
-    biomes_root: &Path,
-    palette_registry: &mut PaletteRegistry,
-) -> usize {
-    let mut notices = Vec::new();
-    let mut loaded = 0usize;
-    for dir in collect_pack_dirs(biomes_root, 1, &mut notices) {
-        if load_biome_pack_dir(&dir, palette_registry).is_ok() {
-            loaded = loaded.saturating_add(1);
-        }
-    }
-    loaded
-}
-
 /// Validates and registers a single biome pack directory (`biome.json` + PNG assets) into
 /// `palette_registry` and [`crate::biome_art`]. Fails closed without mutating LKG on error.
 pub fn load_biome_pack_dir(
@@ -766,7 +749,12 @@ pub(crate) fn read_rel_regular_file_nofollow(
     max_bytes: usize,
 ) -> Result<Vec<u8>, String> {
     let segs = parse_safe_rel_components(rel)?;
-    let c_root = CString::new(root.as_os_str().as_bytes())
+    // Strip trailing `/` bytes so POSIX/macOS `O_NOFOLLOW` never follows a symlinked root dir.
+    let mut root_bytes = root.as_os_str().as_bytes();
+    while root_bytes.len() > 1 && root_bytes.ends_with(b"/") {
+        root_bytes = &root_bytes[..root_bytes.len() - 1];
+    }
+    let c_root = CString::new(root_bytes)
         .map_err(|_| "root path contains interior NUL byte".to_owned())?;
     // SAFETY: `c_root` is a valid NUL-terminated path passed to POSIX `open(2)`.
     let root_fd = unsafe {
@@ -787,7 +775,7 @@ pub(crate) fn read_rel_regular_file_nofollow(
     for (idx, seg) in segs.iter().enumerate() {
         let is_last = idx == last_idx;
         let flags = if is_last {
-            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK
         } else {
             libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC
         };
@@ -815,7 +803,7 @@ pub(crate) fn read_rel_regular_file_nofollow(
     Err(format!("asset path '{rel}' did not resolve to a file"))
 }
 
-/// Opens a regular file fail-closed with `O_RDONLY | O_NOFOLLOW` and enforces `max_bytes`.
+/// Opens a regular file fail-closed with `O_RDONLY | O_NOFOLLOW | O_NONBLOCK` and enforces `max_bytes`.
 pub(crate) fn read_regular_file_nofollow(path: &Path, max_bytes: usize) -> Result<Vec<u8>, String> {
     let c_path = CString::new(path.as_os_str().as_bytes())
         .map_err(|_| "path contains interior NUL byte".to_owned())?;
@@ -823,7 +811,7 @@ pub(crate) fn read_regular_file_nofollow(path: &Path, max_bytes: usize) -> Resul
     let fd = unsafe {
         libc::open(
             c_path.as_ptr(),
-            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
         )
     };
     if fd < 0 {
@@ -835,7 +823,7 @@ pub(crate) fn read_regular_file_nofollow(path: &Path, max_bytes: usize) -> Resul
     read_bounded_regular_file(file, max_bytes)
 }
 
-fn read_bounded_regular_file(mut file: File, max_bytes: usize) -> Result<Vec<u8>, String> {
+fn read_bounded_regular_file(file: File, max_bytes: usize) -> Result<Vec<u8>, String> {
     let meta = file.metadata().map_err(|e| format!("fstat failed: {e}"))?;
     if !meta.is_file() {
         return Err("not a regular file".to_owned());
@@ -846,8 +834,10 @@ fn read_bounded_regular_file(mut file: File, max_bytes: usize) -> Result<Vec<u8>
             meta.len()
         ));
     }
-    let mut buf = Vec::with_capacity(meta.len() as usize);
-    file.read_to_end(&mut buf)
+    let cap = (max_bytes as u64).saturating_add(1);
+    let mut buf = Vec::with_capacity((meta.len() as usize).min(max_bytes));
+    file.take(cap)
+        .read_to_end(&mut buf)
         .map_err(|e| format!("read failed: {e}"))?;
     if buf.len() > max_bytes {
         return Err(format!("file size {} exceeds limit {max_bytes}", buf.len()));

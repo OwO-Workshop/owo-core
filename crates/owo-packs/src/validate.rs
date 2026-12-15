@@ -389,106 +389,11 @@ fn validate_biome_disk(
             count += 1;
         }
     }
-    for rel in collect_biome_v2_png_assets(biome) {
+    for rel in biome.referenced_v2_png_assets() {
         validate_visual_asset_disk(root_fd, rel)?;
         count += 1;
     }
     Ok(count)
-}
-
-fn collect_biome_v2_png_assets(biome: &BiomePack) -> Vec<&str> {
-    let mut out = Vec::new();
-    if let Some(layers) = biome.backdrop_fx.as_ref().and_then(|fx| fx.layers.as_ref()) {
-        if let Some(tile) = &layers.tile_sprite {
-            out.push(tile.asset.as_str());
-        }
-        for particles in layers
-            .particles
-            .iter()
-            .chain(layers.extra_particles.as_deref())
-        {
-            if let BackdropParticlesSpec::Bats { asset, .. } = particles {
-                out.push(asset.as_str());
-            }
-        }
-        for creature in &layers.creatures {
-            for f in &creature.frames {
-                out.push(f.as_str());
-            }
-        }
-    }
-    if let Some(diorama) = biome.rooms.as_ref().and_then(|r| r.habitat_diorama.as_ref()) {
-        out.push(diorama.ground_asset.as_str());
-        for f in &diorama.prop_left_frames {
-            out.push(f.as_str());
-        }
-        for f in &diorama.prop_right_frames {
-            out.push(f.as_str());
-        }
-        for extra in &diorama.extras {
-            match extra {
-                HabitatExtraSpec::SwayingKelp { frames, .. } => {
-                    for f in frames {
-                        out.push(f.as_str());
-                    }
-                }
-                HabitatExtraSpec::SwimmingFish { frames, .. } => {
-                    for f in frames {
-                        out.push(f.as_str());
-                    }
-                }
-                HabitatExtraSpec::CornerSpider {
-                    web_asset,
-                    spider_frames,
-                    ..
-                } => {
-                    out.push(web_asset.as_str());
-                    for f in spider_frames {
-                        out.push(f.as_str());
-                    }
-                }
-            }
-        }
-    }
-    if let Some(ornaments) = &biome.ornaments {
-        for p in ornaments
-            .top_bar_underlay
-            .iter()
-            .chain(ornaments.primary.iter())
-            .chain(ornaments.modal.iter())
-        {
-            match &p.spec {
-                OrnamentSpec::Sprite { frames, .. } => {
-                    for f in frames {
-                        out.push(f.as_str());
-                    }
-                }
-                OrnamentSpec::FourCornersSprite { asset, .. }
-                | OrnamentSpec::TiledBanner { asset, .. } => {
-                    out.push(asset.as_str());
-                }
-                OrnamentSpec::ArcadeHud {
-                    heart_asset,
-                    coin_asset,
-                    ..
-                } => {
-                    out.push(heart_asset.as_str());
-                    out.push(coin_asset.as_str());
-                }
-                OrnamentSpec::RoamingSpider { frames, .. } => {
-                    for f in frames {
-                        out.push(f.as_str());
-                    }
-                }
-                OrnamentSpec::LedBank { .. }
-                | OrnamentSpec::KeycapCharms { .. }
-                | OrnamentSpec::SonarBeacon { .. }
-                | OrnamentSpec::GutterPetals { .. }
-                | OrnamentSpec::ModalPetals { .. } => {}
-            }
-        }
-    }
-    out
 }
 
 fn validate_visual_slot_disk(
@@ -1153,6 +1058,10 @@ fn validate_backdrop_particles(
                     reason: "length must be 1..=32".to_owned(),
                 });
             }
+            for (i, &[x, y]) in points.iter().enumerate() {
+                validate_finite_range(&format!("{prefix}.points[{i}][0]"), x, 0.0, 1.0)?;
+                validate_finite_range(&format!("{prefix}.points[{i}][1]"), y, 0.0, 1.0)?;
+            }
         }
         BackdropParticlesSpec::Stars {
             color,
@@ -1168,6 +1077,11 @@ fn validate_backdrop_particles(
                     reason: "length must be 1..=32".to_owned(),
                 });
             }
+            for (i, &[x, y, sz]) in points.iter().enumerate() {
+                validate_finite_range(&format!("{prefix}.points[{i}][0]"), x, 0.0, 1.0)?;
+                validate_finite_range(&format!("{prefix}.points[{i}][1]"), y, 0.0, 1.0)?;
+                validate_finite_range(&format!("{prefix}.points[{i}][2]"), sz, 0.5, 32.0)?;
+            }
         }
         BackdropParticlesSpec::Snow {
             color, cols, extra, ..
@@ -1179,6 +1093,14 @@ fn validate_backdrop_particles(
                     field: format!("{prefix}.cols"),
                     reason: "length must be 1..=32".to_owned(),
                 });
+            }
+            for (i, &c) in cols.iter().enumerate() {
+                if c > 100 {
+                    return Err(PackError::SchemaViolation {
+                        field: format!("{prefix}.cols[{i}]"),
+                        reason: "col percent must be 0..=100".to_owned(),
+                    });
+                }
             }
         }
         BackdropParticlesSpec::Bubbles {
@@ -1197,6 +1119,14 @@ fn validate_backdrop_particles(
                     reason: "length must be 1..=32".to_owned(),
                 });
             }
+            for (i, &c) in cols.iter().enumerate() {
+                if c > 100 {
+                    return Err(PackError::SchemaViolation {
+                        field: format!("{prefix}.cols[{i}]"),
+                        reason: "col percent must be 0..=100".to_owned(),
+                    });
+                }
+            }
         }
         BackdropParticlesSpec::Petals {
             color,
@@ -1214,6 +1144,14 @@ fn validate_backdrop_particles(
                     reason: "length must be 1..=32".to_owned(),
                 });
             }
+            for (i, &c) in cols.iter().enumerate() {
+                if c > 100 {
+                    return Err(PackError::SchemaViolation {
+                        field: format!("{prefix}.cols[{i}]"),
+                        reason: "col percent must be 0..=100".to_owned(),
+                    });
+                }
+            }
         }
         BackdropParticlesSpec::Fireworks { bursts, extra, .. } => {
             check_no_extra(prefix, extra, strict)?;
@@ -1226,6 +1164,8 @@ fn validate_backdrop_particles(
             for (i, b) in bursts.iter().enumerate() {
                 let bp = format!("{prefix}.bursts[{i}]");
                 check_no_extra(&bp, &b.extra, strict)?;
+                validate_finite_range(&format!("{bp}.x_pct"), b.x_pct, 0.0, 1.0)?;
+                validate_finite_range(&format!("{bp}.y_pct"), b.y_pct, 0.0, 1.0)?;
                 parse_color(&format!("{bp}.c1"), &b.c1)?;
                 parse_color(&format!("{bp}.c2"), &b.c2)?;
             }
@@ -1249,7 +1189,15 @@ fn validate_backdrop_particles(
                 });
             }
             for (i, l) in lanes.iter().enumerate() {
-                check_no_extra(&format!("{prefix}.lanes[{i}]"), &l.extra, strict)?;
+                let lp = format!("{prefix}.lanes[{i}]");
+                check_no_extra(&lp, &l.extra, strict)?;
+                validate_finite_range(&format!("{lp}.y_pct"), l.y_pct, 0.0, 1.0)?;
+                if !(100..=120_000).contains(&l.period_ms) {
+                    return Err(PackError::SchemaViolation {
+                        field: format!("{lp}.period_ms"),
+                        reason: "period_ms must be 100..=120000".to_owned(),
+                    });
+                }
             }
         }
     }
@@ -1267,6 +1215,11 @@ fn validate_backdrop_creature(
     }
     validate_finite_range(&format!("{prefix}.draw_w"), creature.draw_w, 4.0, 128.0)?;
     validate_finite_range(&format!("{prefix}.draw_h"), creature.draw_h, 4.0, 128.0)?;
+    validate_finite_range(&format!("{prefix}.glow_dx"), creature.glow_dx, -256.0, 256.0)?;
+    validate_finite_range(&format!("{prefix}.glow_dy"), creature.glow_dy, -256.0, 256.0)?;
+    if let Some(r) = creature.glow_radius {
+        validate_finite_range(&format!("{prefix}.glow_radius"), r, 0.0, 128.0)?;
+    }
     if let Some(stops) = &creature.glow_stops {
         validate_color_stops3(&format!("{prefix}.glow_stops"), stops)?;
     }
@@ -1356,8 +1309,22 @@ fn validate_hallway_sconces(sconces: &HallwaySconcesSpec, strict: bool) -> Resul
             reason: "length must be 1..=8".to_owned(),
         });
     }
+    for (i, &x) in sconces.x_positions.iter().enumerate() {
+        validate_finite_range(
+            &format!("rooms.hallway_sconces.x_positions[{i}]"),
+            x,
+            0.0,
+            512.0,
+        )?;
+    }
     validate_finite_range("rooms.hallway_sconces.y_norm", sconces.y_norm, 0.0, 1.0)?;
     validate_finite_range("rooms.hallway_sconces.radius", sconces.radius, 1.0, 64.0)?;
+    if !(100..=60_000).contains(&sconces.period_ms) {
+        return Err(PackError::SchemaViolation {
+            field: "rooms.hallway_sconces.period_ms".to_owned(),
+            reason: "period_ms must be 100..=60000".to_owned(),
+        });
+    }
     Ok(())
 }
 
@@ -1407,6 +1374,9 @@ fn validate_ornament_placement(
             frames,
             draw_w,
             draw_h,
+            width_pad,
+            period_ms,
+            sway_px,
             glow,
             extra,
             ..
@@ -1423,10 +1393,44 @@ fn validate_ornament_placement(
             }
             validate_finite_range(&format!("{sp}.draw_w"), *draw_w, 1.0, 512.0)?;
             validate_finite_range(&format!("{sp}.draw_h"), *draw_h, 1.0, 512.0)?;
+            validate_finite_range(&format!("{sp}.width_pad"), *width_pad, -64.0, 64.0)?;
+            if let Some(pm) = period_ms {
+                if !(100..=60_000).contains(pm) {
+                    return Err(PackError::SchemaViolation {
+                        field: format!("{sp}.period_ms"),
+                        reason: "period_ms must be 100..=60000".to_owned(),
+                    });
+                }
+            }
+            if let Some(sw) = sway_px {
+                validate_finite_range(&format!("{sp}.sway_px"), *sw, 0.0, 32.0)?;
+            }
             if let Some(g) = glow {
                 check_no_extra(&format!("{sp}.glow"), &g.extra, strict)?;
                 validate_color_stops3(&format!("{sp}.glow.stops"), &g.stops)?;
+                validate_finite_range(&format!("{sp}.glow.dx"), g.dx, -256.0, 256.0)?;
+                validate_finite_range(&format!("{sp}.glow.dy"), g.dy, -256.0, 256.0)?;
                 validate_finite_range(&format!("{sp}.glow.radius"), g.radius, 1.0, 128.0)?;
+                if let Some(v) = g.min_scale {
+                    validate_finite_range(&format!("{sp}.glow.min_scale"), v, 0.0, 4.0)?;
+                }
+                if let Some(v) = g.amp_scale {
+                    validate_finite_range(&format!("{sp}.glow.amp_scale"), v, 0.0, 4.0)?;
+                }
+                if let Some(v) = g.min_alpha {
+                    validate_finite_range(&format!("{sp}.glow.min_alpha"), v, 0.0, 1.0)?;
+                }
+                if let Some(v) = g.amp_alpha {
+                    validate_finite_range(&format!("{sp}.glow.amp_alpha"), v, 0.0, 1.0)?;
+                }
+                if let Some(pm) = g.pulse_period_ms {
+                    if !(100..=60_000).contains(&pm) {
+                        return Err(PackError::SchemaViolation {
+                            field: format!("{sp}.glow.pulse_period_ms"),
+                            reason: "pulse_period_ms must be 100..=60000".to_owned(),
+                        });
+                    }
+                }
             }
         }
         OrnamentSpec::FourCornersSprite {
@@ -1455,6 +1459,12 @@ fn validate_ornament_placement(
             validate_png_rel_path(&format!("{sp}.asset"), asset)?;
             validate_finite_range(&format!("{sp}.swag_w"), *swag_w, 8.0, 256.0)?;
             validate_finite_range(&format!("{sp}.swag_h"), *swag_h, 4.0, 128.0)?;
+            if bulb_colors.len() > 8 {
+                return Err(PackError::SchemaViolation {
+                    field: format!("{sp}.bulb_colors"),
+                    reason: "cannot exceed 8 bulb_colors".to_owned(),
+                });
+            }
             for (ci, c) in bulb_colors.iter().enumerate() {
                 parse_color(&format!("{sp}.bulb_colors[{ci}]"), c)?;
             }
@@ -1471,9 +1481,21 @@ fn validate_ornament_placement(
             check_no_extra(&sp, extra, strict)?;
             parse_color(&format!("{sp}.bg"), bg)?;
             parse_color(&format!("{sp}.border"), border)?;
+            if leds.is_empty() || leds.len() > 8 {
+                return Err(PackError::SchemaViolation {
+                    field: format!("{sp}.leds"),
+                    reason: "length must be 1..=8".to_owned(),
+                });
+            }
             for (li, led) in leds.iter().enumerate() {
                 check_no_extra(&format!("{sp}.leds[{li}]"), &led.extra, strict)?;
                 parse_color(&format!("{sp}.leds[{li}].color"), &led.color)?;
+                if !(100..=60_000).contains(&led.period_ms) {
+                    return Err(PackError::SchemaViolation {
+                        field: format!("{sp}.leds[{li}].period_ms"),
+                        reason: "period_ms must be 100..=60000".to_owned(),
+                    });
+                }
             }
         }
         OrnamentSpec::KeycapCharms {
@@ -1485,6 +1507,12 @@ fn validate_ornament_placement(
             check_no_extra(&sp, extra, strict)?;
             parse_color(&format!("{sp}.pin_color"), pin_color)?;
             parse_color(&format!("{sp}.border_color"), border_color)?;
+            if charms.is_empty() || charms.len() > 8 {
+                return Err(PackError::SchemaViolation {
+                    field: format!("{sp}.charms"),
+                    reason: "length must be 1..=8".to_owned(),
+                });
+            }
             for (ci, ch) in charms.iter().enumerate() {
                 check_no_extra(&format!("{sp}.charms[{ci}]"), &ch.extra, strict)?;
                 parse_color(&format!("{sp}.charms[{ci}].bg"), &ch.bg)?;
@@ -1514,6 +1542,11 @@ fn validate_ornament_placement(
         OrnamentSpec::RoamingSpider {
             frames,
             silk_color,
+            span_x_param,
+            span_x_max,
+            drop_y,
+            sprite_w,
+            sprite_h,
             extra,
             ..
         } => {
@@ -1522,6 +1555,11 @@ fn validate_ornament_placement(
                 validate_png_rel_path(&format!("{sp}.frames[{fi}]"), f)?;
             }
             parse_color(&format!("{sp}.silk_color"), silk_color)?;
+            validate_finite_range(&format!("{sp}.span_x_param"), *span_x_param, 0.0, 512.0)?;
+            validate_finite_range(&format!("{sp}.span_x_max"), *span_x_max, 0.0, 512.0)?;
+            validate_finite_range(&format!("{sp}.drop_y"), *drop_y, 0.0, 256.0)?;
+            validate_finite_range(&format!("{sp}.sprite_w"), *sprite_w, 4.0, 128.0)?;
+            validate_finite_range(&format!("{sp}.sprite_h"), *sprite_h, 4.0, 128.0)?;
         }
         OrnamentSpec::GutterPetals {
             color,
@@ -1545,6 +1583,9 @@ fn validate_ornament_placement(
                     field: format!("{sp}.x_fracs"),
                     reason: "length must be 1..=16".to_owned(),
                 });
+            }
+            for (fi, &xf) in x_fracs.iter().enumerate() {
+                validate_finite_range(&format!("{sp}.x_fracs[{fi}]"), xf, 0.0, 1.0)?;
             }
         }
     }

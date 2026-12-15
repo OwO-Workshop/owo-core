@@ -273,10 +273,13 @@ impl PaletteRegistry {
 
     #[must_use]
     pub fn fun_biomes(&self) -> Vec<&PaletteDescriptor> {
-        self.entries
+        let mut biomes: Vec<&PaletteDescriptor> = self
+            .entries
             .iter()
             .filter(|e| e.kind == PaletteKind::Fun)
-            .collect()
+            .collect();
+        biomes.sort_by(|a, b| a.id.cmp(&b.id));
+        biomes
     }
 
     #[must_use]

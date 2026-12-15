@@ -227,6 +227,7 @@ staged_packs="$(
 import os
 import shutil
 import sys
+import tempfile
 from pathlib import Path
 
 root_dir = Path(sys.argv[1])
@@ -236,35 +237,65 @@ src_biomes = root_dir / "spec" / "packs" / "biomes"
 src_buddies = root_dir / "spec" / "buddies"
 
 
+def ensure_safe_dir(base: Path, parts: tuple[str, ...]) -> Path:
+    base_resolved = base.resolve()
+    cur = base
+    for part in parts:
+        cur = cur / part
+        if cur.is_symlink() or cur.resolve() != base_resolved / cur.relative_to(base):
+            raise SystemExit(f"refusing to traverse symlink pack parent dir: {cur}")
+        if cur.exists() and not cur.is_dir():
+            raise SystemExit(f"non-directory pack parent: {cur}")
+        cur.mkdir(mode=0o700, exist_ok=True)
+    return cur
+
+
 def copy_pack_tree(src: Path, dst: Path) -> None:
     if dst.is_symlink():
         raise SystemExit(f"refusing to overwrite symlink pack dir: {dst}")
-    if dst.exists():
-        shutil.rmtree(dst)
-    dst.mkdir(parents=True, mode=0o700, exist_ok=True)
-    for dirpath, dirnames, filenames in os.walk(src, followlinks=False):
-        rel = Path(dirpath).relative_to(src)
-        cur_dst = dst / rel
-        cur_dst.mkdir(mode=0o700, exist_ok=True)
-        for d in dirnames:
-            sub_src = Path(dirpath) / d
-            if sub_src.is_symlink():
-                raise SystemExit(f"symlink disallowed in pack source: {sub_src}")
-            (cur_dst / d).mkdir(mode=0o700, exist_ok=True)
-        for f in filenames:
-            fp_src = Path(dirpath) / f
-            if fp_src.is_symlink():
-                raise SystemExit(f"symlink disallowed in pack source: {fp_src}")
-            fp_dst = cur_dst / f
-            shutil.copyfile(fp_src, fp_dst)
-            fp_dst.chmod(0o600)
+    tmp_dir = Path(tempfile.mkdtemp(prefix=f".{dst.name}.tmp.", dir=dst.parent))
+    tmp_dir.chmod(0o700)
+    backup_dir = None
+    try:
+        for dirpath, dirnames, filenames in os.walk(src, followlinks=False):
+            rel = Path(dirpath).relative_to(src)
+            cur_dst = tmp_dir / rel
+            cur_dst.mkdir(mode=0o700, exist_ok=True)
+            for d in dirnames:
+                sub_src = Path(dirpath) / d
+                if sub_src.is_symlink():
+                    raise SystemExit(f"symlink disallowed in pack source: {sub_src}")
+                (cur_dst / d).mkdir(mode=0o700, exist_ok=True)
+            for f in filenames:
+                fp_src = Path(dirpath) / f
+                if fp_src.is_symlink():
+                    raise SystemExit(f"symlink disallowed in pack source: {fp_src}")
+                fp_dst = cur_dst / f
+                shutil.copyfile(fp_src, fp_dst)
+                fp_dst.chmod(0o600)
+        if dst.exists():
+            backup_dir = Path(tempfile.mkdtemp(prefix=f".{dst.name}.old.", dir=dst.parent))
+            backup_dir.rmdir()
+            os.replace(dst, backup_dir)
+        os.replace(tmp_dir, dst)
+        tmp_dir = None
+        if backup_dir is not None and backup_dir.exists():
+            shutil.rmtree(backup_dir, ignore_errors=True)
+    except Exception:
+        if backup_dir is not None and backup_dir.exists() and not dst.exists():
+            try:
+                os.replace(backup_dir, dst)
+            except OSError:
+                pass
+        if tmp_dir is not None and tmp_dir.exists():
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+        raise
 
 
 biome_count = 0
 if src_biomes.is_dir():
     release_biomes.mkdir(parents=True, mode=0o700, exist_ok=True)
-    live_biomes = owo_home / "packs" / "biomes"
-    live_biomes.mkdir(parents=True, mode=0o700, exist_ok=True)
+    live_biomes = ensure_safe_dir(owo_home, ("packs", "biomes"))
     for entry in sorted(src_biomes.iterdir()):
         if not entry.is_dir() or entry.is_symlink() or entry.name == "starter-temple":
             continue
@@ -275,8 +306,7 @@ if src_biomes.is_dir():
         biome_count += 1
 
 if src_buddies.is_dir():
-    live_buddies = owo_home / "buddy" / "global" / "buddies"
-    live_buddies.mkdir(parents=True, mode=0o700, exist_ok=True)
+    live_buddies = ensure_safe_dir(owo_home, ("buddy", "global", "buddies"))
     for entry in sorted(src_buddies.iterdir()):
         if not entry.is_dir() or entry.is_symlink():
             continue

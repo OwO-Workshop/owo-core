@@ -155,6 +155,106 @@ pub struct BiomePack {
     pub extra: BTreeMap<String, Value>,
 }
 
+impl BiomePack {
+    /// Collects all relative PNG asset paths referenced by `owo.biome-pack.v2` visual trees
+    /// (`backdrop_fx.layers`, `rooms.habitat_diorama`, `ornaments`).
+    #[must_use]
+    pub fn referenced_v2_png_assets(&self) -> Vec<&str> {
+        let mut out = Vec::new();
+        if let Some(layers) = self.backdrop_fx.as_ref().and_then(|fx| fx.layers.as_ref()) {
+            if let Some(tile) = &layers.tile_sprite {
+                out.push(tile.asset.as_str());
+            }
+            for particles in layers
+                .particles
+                .iter()
+                .chain(layers.extra_particles.as_deref())
+            {
+                if let BackdropParticlesSpec::Bats { asset, .. } = particles {
+                    out.push(asset.as_str());
+                }
+            }
+            for creature in &layers.creatures {
+                for f in &creature.frames {
+                    out.push(f.as_str());
+                }
+            }
+        }
+        if let Some(diorama) = self.rooms.as_ref().and_then(|r| r.habitat_diorama.as_ref()) {
+            out.push(diorama.ground_asset.as_str());
+            for f in &diorama.prop_left_frames {
+                out.push(f.as_str());
+            }
+            for f in &diorama.prop_right_frames {
+                out.push(f.as_str());
+            }
+            for extra in &diorama.extras {
+                match extra {
+                    HabitatExtraSpec::SwayingKelp { frames, .. } => {
+                        for f in frames {
+                            out.push(f.as_str());
+                        }
+                    }
+                    HabitatExtraSpec::SwimmingFish { frames, .. } => {
+                        for f in frames {
+                            out.push(f.as_str());
+                        }
+                    }
+                    HabitatExtraSpec::CornerSpider {
+                        web_asset,
+                        spider_frames,
+                        ..
+                    } => {
+                        out.push(web_asset.as_str());
+                        for f in spider_frames {
+                            out.push(f.as_str());
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(ornaments) = &self.ornaments {
+            for p in ornaments
+                .top_bar_underlay
+                .iter()
+                .chain(ornaments.primary.iter())
+                .chain(ornaments.modal.iter())
+            {
+                match &p.spec {
+                    OrnamentSpec::Sprite { frames, .. } => {
+                        for f in frames {
+                            out.push(f.as_str());
+                        }
+                    }
+                    OrnamentSpec::FourCornersSprite { asset, .. }
+                    | OrnamentSpec::TiledBanner { asset, .. } => {
+                        out.push(asset.as_str());
+                    }
+                    OrnamentSpec::ArcadeHud {
+                        heart_asset,
+                        coin_asset,
+                        ..
+                    } => {
+                        out.push(heart_asset.as_str());
+                        out.push(coin_asset.as_str());
+                    }
+                    OrnamentSpec::RoamingSpider { frames, .. } => {
+                        for f in frames {
+                            out.push(f.as_str());
+                        }
+                    }
+                    OrnamentSpec::LedBank { .. }
+                    | OrnamentSpec::KeycapCharms { .. }
+                    | OrnamentSpec::SonarBeacon { .. }
+                    | OrnamentSpec::GutterPetals { .. }
+                    | OrnamentSpec::ModalPetals { .. } => {}
+                }
+            }
+        }
+        out
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BiomeMode {
