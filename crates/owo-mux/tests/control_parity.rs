@@ -332,6 +332,8 @@ fn compare_actions(declared: &BTreeSet<String>, compiled: &BTreeSet<String>) -> 
     Ok(())
 }
 
+#[path = "control_parity/probe_report.rs"]
+mod probe_report;
 #[path = "control_parity/workspace.rs"]
 mod workspace;
 #[path = "control_parity/updater.rs"]
@@ -350,6 +352,7 @@ const CASES: &[Case] = &[
     ("hw.inject", hw_inject_k1_parity),
     ("auth.workspace_status", workspace::status),
     ("auth.workspace_refresh", workspace::refresh),
+    ("auth.probe_report", probe_report::replay),
     ("ptyd.preset", presets::catalog),
     ("ptyd.helper", helper::replay),
     ("ptyd.session_create", presets::launch),

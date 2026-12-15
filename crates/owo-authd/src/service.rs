@@ -360,6 +360,8 @@ struct ProbeReportArgs {
     status: ProfileStatus,
     #[serde(default)]
     expires_at_unix_ms: Option<u64>,
+    #[serde(default)]
+    is_active: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1075,6 +1077,10 @@ impl<K: KeychainBackend> AuthService<K> {
 
     /// Applies an online expiry probe report from Zone B2 `owo-auth-probe` (disabled providers
     /// fail closed with [`AuthError::ProviderDisabled`]).
+    ///
+    /// Tier 1 CLIs hold their own credentials, so a logged-in (`fresh`/`expiring`) Tier 1 report
+    /// upserts the discovered profile via [`AuthStore::record_discovered_profile`]. Every other
+    /// report only updates an existing row and returns [`AuthError::NotFound`] otherwise.
     pub fn report_probe(
         &mut self,
         host_id: Option<&str>,
@@ -1082,12 +1088,24 @@ impl<K: KeychainBackend> AuthService<K> {
         profile: &str,
         status: ProfileStatus,
         expires_at_unix_ms: Option<u64>,
+        cli_active: Option<bool>,
     ) -> Result<ProfileRecord, AuthError> {
         let host = validate_concrete_host_id(host_id)?;
         if !self.config.is_provider_enabled(provider) {
             return Err(AuthError::ProviderDisabled {
                 provider: provider.as_str().to_owned(),
             });
+        }
+        let logged_in = matches!(status, ProfileStatus::Fresh | ProfileStatus::Expiring);
+        if logged_in && !provider.switch_tier().requires_handoff() {
+            return self.store.record_discovered_profile(
+                &host,
+                provider,
+                profile,
+                status,
+                expires_at_unix_ms,
+                cli_active == Some(true),
+            );
         }
         self.store
             .update_profile_probe(&host, provider, profile, status, expires_at_unix_ms)
@@ -1688,6 +1706,7 @@ impl<K: KeychainBackend> AuthService<K> {
                     &args.profile,
                     args.status,
                     args.expires_at_unix_ms,
+                    args.is_active,
                 )?;
                 Ok((to_json_map(&res)?, true))
             }
@@ -1849,7 +1868,7 @@ pub fn auth_ability_manifest() -> Result<AbilityManifest, AuthError> {
             ),
             cmd_spec(
                 "auth.probe_report",
-                "Record Zone B2 auth expiry probe metadata without storing raw credentials",
+                "Record Zone B2 auth expiry probe metadata without storing raw credentials; adds logged-in Tier 1 CLI accounts",
                 RiskTier::Write,
                 false,
                 true,

@@ -14,7 +14,7 @@ use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
-use owo_authd::probe::{submit_probe_reports_to_owod, ProbeObservation};
+use owo_authd::probe::{parse_gh_status, submit_probe_reports_to_owod, ProbeObservation};
 use owo_authd::{
     auth_ability_manifest, authd_db_migrations, build_tier1_switch_command, lkg_path,
     pre_migration_backup_path, read_sqlite_header_user_version, reject_raw_credentials,
@@ -457,6 +457,7 @@ fn enabled_providers_filters_active_providers_and_rejects_disabled_switches(
         AuthProvider::Grok,
         "main",
         ProfileStatus::Expiring,
+        None,
         None,
     );
     assert!(matches!(
@@ -2010,9 +2011,11 @@ fn live_owod_auth_switch_dispatches_ptyd_auth_handoff_and_accepts_probe_reports(
             profile: "team-pro".into(),
             status: ProfileStatus::Expiring,
             expires_at_unix_ms: Some(1_900_000_000_000),
+            is_active: None,
         }],
     )?;
-    assert_eq!(submitted, 1);
+    assert_eq!(submitted.submitted, 1);
+    assert!(submitted.failures.is_empty(), "{:?}", submitted.failures);
 
     let list_after = cli.call(
         "service.call",
@@ -2098,5 +2101,224 @@ fn issue_231_claude_json_probe_and_ephemeral_auth_quota_state_publication(
         Some(21)
     );
 
+    Ok(())
+}
+
+fn placeholder_profile(provider: AuthProvider, keychain_ref: Option<&str>) -> UpsertProfileInput {
+    UpsertProfileInput {
+        host_id: "local".to_owned(),
+        provider,
+        profile: "default".to_owned(),
+        account_label: format!("{}-default", provider.as_str()),
+        status: ProfileStatus::NeedsLogin,
+        expires_at_unix_ms: None,
+        config_dir: None,
+        keychain_ref: keychain_ref.map(str::to_owned),
+        set_active: true,
+    }
+}
+
+#[test]
+fn issue_301_tier1_probe_report_upserts_discovered_profiles_and_drops_placeholder(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let tmp = TempDir::new()?;
+    let (store, _) = AuthStore::open(&tmp.path().join("authd.db"))?;
+    let mut svc = AuthService::new(store, MemoryKeychainBackend::new(), AuthConfig::default());
+    svc.upsert_profile(&placeholder_profile(AuthProvider::Gh, None))?;
+
+    // Inactive account first: it must not take the active slot the CLI gives to `octocat`.
+    let hubot = svc.report_probe(
+        Some("local"),
+        AuthProvider::Gh,
+        "hubot",
+        ProfileStatus::Fresh,
+        None,
+        Some(false),
+    )?;
+    assert_eq!(
+        (
+            hubot.account_label.as_str(),
+            hubot.is_active,
+            hubot.keychain_ref.as_deref()
+        ),
+        ("hubot", false, None)
+    );
+    let octocat = svc.report_probe(
+        Some("local"),
+        AuthProvider::Gh,
+        "octocat",
+        ProfileStatus::Fresh,
+        None,
+        Some(true),
+    )?;
+    assert!(octocat.is_active);
+
+    let gh: Vec<_> = svc
+        .list(Some("local"), false)?
+        .profiles
+        .into_iter()
+        .filter(|p| p.provider == AuthProvider::Gh)
+        .map(|p| (p.profile, p.status, p.is_active))
+        .collect();
+    assert_eq!(
+        gh,
+        vec![
+            ("hubot".to_owned(), ProfileStatus::Fresh, false),
+            ("octocat".to_owned(), ProfileStatus::Fresh, true),
+        ]
+    );
+
+    // A repeat report is an in-place update, and the CLI never steals a taken active slot.
+    let again = svc.report_probe(
+        Some("local"),
+        AuthProvider::Gh,
+        "hubot",
+        ProfileStatus::Expiring,
+        Some(1_900_000_000_000),
+        Some(true),
+    )?;
+    assert_eq!(
+        (again.status, again.is_active),
+        (ProfileStatus::Expiring, false)
+    );
+
+    // Logged-out CLI output discovers nothing: unknown Tier 1 profiles keep NOT_FOUND.
+    let logged_out = svc.report_probe(
+        Some("local"),
+        AuthProvider::Tailscale,
+        "dev-mac",
+        ProfileStatus::NeedsLogin,
+        None,
+        None,
+    );
+    assert!(
+        matches!(logged_out, Err(AuthError::NotFound(_))),
+        "{logged_out:?}"
+    );
+    // Tier 2/3 providers keep NOT_FOUND for unknown profiles.
+    let tier2 = svc.report_probe(
+        Some("local"),
+        AuthProvider::Claude,
+        "ghost",
+        ProfileStatus::Fresh,
+        None,
+        Some(true),
+    );
+    assert!(matches!(tier2, Err(AuthError::NotFound(_))), "{tier2:?}");
+
+    // A `default` row holding a credential is a real profile and survives discovery.
+    svc.upsert_profile(&placeholder_profile(
+        AuthProvider::Aws,
+        Some("keychain://owo-auth/local-aws-default"),
+    ))?;
+    let prod = svc.report_probe(
+        Some("local"),
+        AuthProvider::Aws,
+        "prod",
+        ProfileStatus::Fresh,
+        None,
+        None,
+    )?;
+    assert!(!prod.is_active);
+    let aws: Vec<_> = svc
+        .list(Some("local"), false)?
+        .profiles
+        .into_iter()
+        .filter(|p| p.provider == AuthProvider::Aws)
+        .map(|p| (p.profile, p.is_active))
+        .collect();
+    assert_eq!(
+        aws,
+        vec![("default".to_owned(), true), ("prod".to_owned(), false)]
+    );
+    Ok(())
+}
+
+#[test]
+fn issue_301_parse_gh_status_reports_each_account_with_cli_active_flag() {
+    let out = "github.com\n  \u{2713} Logged in to github.com account octocat (keyring)\n  - Active account: false\n  - Git operations protocol: https\n  \u{2713} Logged in to github.com account hubot (keyring)\n  - Active account: true\n";
+    let obs: Vec<_> = parse_gh_status(true, out, 0, Some("default"))
+        .into_iter()
+        .map(|o| (o.profile, o.status, o.is_active))
+        .collect();
+    assert_eq!(
+        obs,
+        vec![
+            ("octocat".to_owned(), ProfileStatus::Fresh, Some(false)),
+            ("hubot".to_owned(), ProfileStatus::Fresh, Some(true)),
+        ]
+    );
+}
+
+#[test]
+fn issue_301_live_probe_lands_gh_accounts_and_returns_rejected_reports(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let tmp = TempDir::new()?;
+    let sock_path = tmp.path().join("owod.sock");
+    let hub = MicrokernelHub::open(HubConfig::in_dir(&tmp.path().join("hub")))?;
+    let mut server = HubServer::bind(&sock_path, hub)?;
+    let (store, _) = AuthStore::open(&tmp.path().join("authd").join("authd.db"))?;
+    let mut svc = AuthService::new(store, MemoryKeychainBackend::new(), AuthConfig::default());
+    svc.upsert_profile(&placeholder_profile(AuthProvider::Gh, None))?;
+    let mut daemon = AuthDaemon::connect(&sock_path, Duration::from_secs(2), svc)?;
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let daemon_stop = Arc::clone(&shutdown);
+    let daemon_handle = thread::spawn(move || daemon.run_until(&daemon_stop));
+
+    let gh_out = "github.com\n  \u{2713} Logged in to github.com account octocat (keyring)\n  - Active account: true\n  \u{2713} Logged in to github.com account hubot (keyring)\n  - Active account: false\n";
+    let mut obs = parse_gh_status(true, gh_out, 0, Some("default"));
+    obs.push(ProbeObservation {
+        provider: AuthProvider::Claude,
+        profile: "ghost".into(),
+        status: ProfileStatus::Fresh,
+        expires_at_unix_ms: None,
+        is_active: None,
+    });
+    let outcome = submit_probe_reports_to_owod(&sock_path, Duration::from_secs(2), "local", &obs)?;
+    assert_eq!(outcome.submitted, 2);
+    assert_eq!(outcome.failures.len(), 1, "{:?}", outcome.failures);
+    assert!(
+        outcome.failures[0].starts_with("claude/ghost: "),
+        "{:?}",
+        outcome.failures
+    );
+    assert!(
+        outcome.failures[0].contains("not found"),
+        "{:?}",
+        outcome.failures
+    );
+
+    let mut cli = connect_client(&sock_path, PeerRole::Client, "cli-301", None)?;
+    let list = cli.call(
+        "service.call",
+        to_map(json!({ "service_id": AUTH_SERVICE_ID, "action": "list", "arguments": { "host_id": "local" } }))?,
+    )?;
+    let gh: Vec<_> = list
+        .get("profiles")
+        .and_then(Value::as_array)
+        .ok_or("profiles array")?
+        .iter()
+        .filter(|p| p["provider"] == "gh")
+        .map(|p| {
+            (
+                p["profile"].clone(),
+                p["status"].clone(),
+                p["is_active"].clone(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        gh,
+        vec![
+            (json!("hubot"), json!("fresh"), json!(false)),
+            (json!("octocat"), json!("fresh"), json!(true)),
+        ]
+    );
+
+    shutdown.store(true, Ordering::Release);
+    server.stop();
+    daemon_handle
+        .join()
+        .map_err(|_| "auth daemon thread panicked")??;
     Ok(())
 }

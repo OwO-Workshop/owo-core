@@ -33,6 +33,9 @@ pub struct ProbeObservation {
     pub status: ProfileStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_at_unix_ms: Option<u64>,
+    /// Whether the CLI itself marks this account active (`None` when the CLI doesn't say).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_active: Option<bool>,
 }
 
 /// Captured output from a read-only CLI probe command.
@@ -298,6 +301,7 @@ pub fn parse_gh_status(
                                     ProfileStatus::NeedsLogin
                                 },
                                 expires_at_unix_ms: None,
+                                is_active: None,
                             });
                             last_idx = Some(observations.len() - 1);
                         }
@@ -308,6 +312,8 @@ pub fn parse_gh_status(
             if let Some(obs) = observations.get_mut(idx) {
                 if lower.contains("failed to log in") || lower.contains("token is invalid") {
                     obs.status = ProfileStatus::NeedsLogin;
+                } else if let Some(flag) = lower.strip_prefix("- active account:") {
+                    obs.is_active = Some(flag.trim() == "true");
                 } else if let Some(exp) = extract_expiry_from_line(trimmed, now_ms) {
                     obs.expires_at_unix_ms = Some(exp);
                     obs.status = status_for_expiry(
@@ -331,6 +337,7 @@ pub fn parse_gh_status(
             profile: default_prof,
             status,
             expires_at_unix_ms: None,
+            is_active: None,
         });
     }
     observations
@@ -355,6 +362,7 @@ pub fn parse_tailscale_status(
             profile: default_prof,
             status: ProfileStatus::NeedsLogin,
             expires_at_unix_ms: None,
+            is_active: None,
         }];
     }
 
@@ -364,6 +372,7 @@ pub fn parse_tailscale_status(
             profile: default_prof,
             status: ProfileStatus::Unknown,
             expires_at_unix_ms: None,
+            is_active: None,
         }];
     };
 
@@ -401,6 +410,7 @@ pub fn parse_tailscale_status(
         profile,
         status,
         expires_at_unix_ms,
+        is_active: None,
     }]
 }
 
@@ -446,6 +456,7 @@ pub fn parse_agy_status(
             profile,
             status,
             expires_at_unix_ms,
+            is_active: None,
         }];
     }
 
@@ -496,6 +507,7 @@ pub fn parse_agy_status(
         profile,
         status,
         expires_at_unix_ms,
+        is_active: None,
     }]
 }
 
@@ -544,6 +556,7 @@ pub fn parse_claude_auth_status(
             profile,
             status,
             expires_at_unix_ms,
+            is_active: None,
         };
     }
 
@@ -582,6 +595,7 @@ pub fn parse_generic_cli_status(
         profile: slug,
         status,
         expires_at_unix_ms,
+        is_active: None,
     }
 }
 
@@ -724,6 +738,9 @@ pub fn build_probe_report_payload(
     if let Some(exp) = obs.expires_at_unix_ms {
         payload.insert("expires_at_unix_ms".to_owned(), Value::from(exp));
     }
+    if let Some(active) = obs.is_active {
+        payload.insert("is_active".to_owned(), Value::Bool(active));
+    }
 
     let serialized = serde_json::to_string(&payload)
         .map_err(|err| AuthError::json("serialize probe_report payload", err))?;
@@ -731,14 +748,21 @@ pub fn build_probe_report_payload(
     Ok(payload)
 }
 
+/// Accepted count and one `provider/profile: error` line per report `owod` did not accept.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ProbeSubmitOutcome {
+    pub submitted: usize,
+    pub failures: Vec<String>,
+}
+
 /// Connects to `owod.sock` (`PeerRole::Client`) and submits validated `auth.probe_report` RPCs
-/// to `service_id = "auth"`. Returns the number of accepted reports.
+/// to `service_id = "auth"`. Connection errors abort; per-report errors land in `failures`.
 pub fn submit_probe_reports_to_owod(
     socket_path: &Path,
     timeout: Duration,
     host_id: &str,
     observations: &[ProbeObservation],
-) -> Result<usize, AuthError> {
+) -> Result<ProbeSubmitOutcome, AuthError> {
     let mut client = CtlClient::connect(socket_path, timeout)?;
     let hello = HelloParams {
         protocol: PROTOCOL_NAME.to_owned(),
@@ -759,24 +783,31 @@ pub fn submit_probe_reports_to_owod(
     };
     let _ = client.handshake(&hello)?;
 
-    let mut submitted = 0usize;
+    let mut outcome = ProbeSubmitOutcome::default();
     for obs in observations {
-        let args = build_probe_report_payload(host_id, obs)?;
-        let mut params = Map::new();
-        params.insert(
-            "service_id".to_owned(),
-            Value::String(AUTH_SERVICE_ID.to_owned()),
-        );
-        params.insert(
-            "action".to_owned(),
-            Value::String("probe_report".to_owned()),
-        );
-        params.insert("arguments".to_owned(), Value::Object(args));
-        if client.call("service.call", params).is_ok() {
-            submitted = submitted.saturating_add(1);
+        let sent = build_probe_report_payload(host_id, obs).and_then(|args| {
+            let mut params = Map::new();
+            params.insert(
+                "service_id".to_owned(),
+                Value::String(AUTH_SERVICE_ID.to_owned()),
+            );
+            params.insert(
+                "action".to_owned(),
+                Value::String("probe_report".to_owned()),
+            );
+            params.insert("arguments".to_owned(), Value::Object(args));
+            Ok(client.call("service.call", params)?)
+        });
+        match sent {
+            Ok(_) => outcome.submitted = outcome.submitted.saturating_add(1),
+            Err(err) => {
+                outcome
+                    .failures
+                    .push(format!("{}/{}: {err}", obs.provider.as_str(), obs.profile))
+            }
         }
     }
-    Ok(submitted)
+    Ok(outcome)
 }
 
 /// Discovered enabled providers and known profiles fetched from `owo-authd` (`auth.list`).

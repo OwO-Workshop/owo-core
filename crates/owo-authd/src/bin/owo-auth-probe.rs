@@ -15,7 +15,7 @@ use owo_authd::probe::{
     submit_probe_reports_to_owod, AuthProbeTargets, CliProbeExecutor, ProbeObservation,
     SystemCliProbeExecutor,
 };
-use owo_authd::{validate_concrete_host_id, AuthProvider, ALL_PROVIDERS};
+use owo_authd::{validate_concrete_host_id, AuthProvider, ProfileStatus, ALL_PROVIDERS};
 use owo_ctl::RESERVED_HOST_LOCAL;
 use serde_json::Value;
 
@@ -196,7 +196,8 @@ fn run() -> Result<(), String> {
     };
     let timeout = Duration::from_secs(2);
     let discovered =
-        fetch_auth_targets_from_owod(&sock, timeout, &cli.host_id).unwrap_or_else(|_| {
+        fetch_auth_targets_from_owod(&sock, timeout, &cli.host_id).unwrap_or_else(|err| {
+            eprintln!("owo-auth-probe warning: auth.list failed, probing all providers: {err}");
             AuthProbeTargets {
                 enabled_providers: ALL_PROVIDERS.to_vec(),
                 profiles_by_provider: BTreeMap::new(),
@@ -218,13 +219,41 @@ fn run() -> Result<(), String> {
         &discovered.profiles_by_provider,
         now_ms,
     );
-    let submitted = submit_probe_reports_to_owod(&sock, timeout, &cli.host_id, &obs)
+    let (reportable, skipped): (Vec<_>, Vec<_>) = obs
+        .into_iter()
+        .partition(|o| is_reportable(o, &discovered.profiles_by_provider));
+    let outcome = submit_probe_reports_to_owod(&sock, timeout, &cli.host_id, &reportable)
         .map_err(|e| e.to_string())?;
     println!(
-        "probed {} profile(s), submitted {submitted} report(s)",
-        obs.len()
+        "probed {} profile(s), submitted {} report(s), skipped {} unregistered",
+        reportable.len() + skipped.len(),
+        outcome.submitted,
+        skipped.len()
     );
-    Ok(())
+    rejected_reports_error(&outcome.failures)
+}
+
+/// A report is worth sending when `owo-authd` knows the profile, or when it is a logged-in Tier 1
+/// CLI account that `auth.probe_report` upserts. Anything else would only come back NOT_FOUND.
+fn is_reportable(obs: &ProbeObservation, known: &BTreeMap<AuthProvider, Vec<String>>) -> bool {
+    let registered = known
+        .get(&obs.provider)
+        .is_some_and(|profiles| profiles.contains(&obs.profile));
+    let discoverable = !obs.provider.switch_tier().requires_handoff()
+        && matches!(obs.status, ProfileStatus::Fresh | ProfileStatus::Expiring);
+    registered || discoverable
+}
+
+/// Prints each rejected report to stderr and fails the run when any report was rejected.
+fn rejected_reports_error(failures: &[String]) -> Result<(), String> {
+    for failure in failures {
+        eprintln!("owo-auth-probe rejected report: {failure}");
+    }
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(format!("{} report(s) rejected", failures.len()))
+    }
 }
 
 fn main() -> ExitCode {
@@ -395,6 +424,47 @@ mod tests {
             assert!(!serialized.contains("AuthURL"));
         }
         Ok(())
+    }
+
+    #[test]
+    fn only_registered_or_discoverable_observations_are_reported() {
+        let obs = |provider, profile: &str, status| ProbeObservation {
+            provider,
+            profile: profile.to_owned(),
+            status,
+            expires_at_unix_ms: None,
+            is_active: None,
+        };
+        let known = BTreeMap::from([(AuthProvider::Claude, vec!["personal".to_owned()])]);
+        assert!(is_reportable(
+            &obs(AuthProvider::Gh, "octocat", ProfileStatus::Fresh),
+            &known
+        ));
+        assert!(is_reportable(
+            &obs(AuthProvider::Claude, "personal", ProfileStatus::NeedsLogin),
+            &known
+        ));
+        assert!(!is_reportable(
+            &obs(AuthProvider::Claude, "default", ProfileStatus::Fresh),
+            &known
+        ));
+        assert!(!is_reportable(
+            &obs(
+                AuthProvider::Tailscale,
+                "dev-mac",
+                ProfileStatus::NeedsLogin
+            ),
+            &known
+        ));
+    }
+
+    #[test]
+    fn rejected_reports_fail_the_run() {
+        assert_eq!(rejected_reports_error(&[]), Ok(()));
+        assert_eq!(
+            rejected_reports_error(&["claude/ghost: NOT_FOUND".to_owned()]),
+            Err("1 report(s) rejected".to_owned())
+        );
     }
 
     #[test]
