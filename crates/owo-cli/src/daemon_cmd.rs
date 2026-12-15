@@ -35,6 +35,12 @@ const LEGACY_COM_OWO_PREFIX: &str = "com.owo.";
 /// Maximum size inspected when scanning existing plists for conflicting socket claims (`64 KiB`).
 const MAX_PLIST_INSPECT_BYTES: u64 = 64 * 1024;
 
+/// Bootstrap attempts after a reload's `bootout`, which can return before the old job is gone.
+const RELOAD_BOOTSTRAP_ATTEMPTS: u32 = 5;
+
+/// Delay between those attempts.
+const RELOAD_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(200);
+
 /// Decimal equivalent of `0600` octal permissions for `launchd` `SockPathMode`.
 const SOCK_PATH_MODE_0600_DEC: u32 = 0o600;
 
@@ -154,6 +160,7 @@ pub fn resolve_launchd_path(
         .into_iter()
         .filter(|p| p.is_absolute())
         .filter_map(|p| p.to_str().map(str::to_owned))
+        .filter(|p| !p.chars().any(char::is_control))
         .filter(|p| seen.insert(p.clone()))
         .collect::<Vec<_>>()
         .join(":")
@@ -722,16 +729,24 @@ fn bootstrap_or_reload(
             bootout.stderr.trim()
         )));
     }
-    let retry = invoke(runner, &args, commands_run)?;
-    if !retry.success() {
-        return Err(RpcError::Protocol(format!(
-            "launchctl bootstrap {} failed after bootout (exit {}): {}",
-            plist_path.display(),
-            retry.exit_code,
-            retry.stderr.trim()
-        )));
+    let mut last = None;
+    for attempt in 0..RELOAD_BOOTSTRAP_ATTEMPTS {
+        if attempt > 0 {
+            std::thread::sleep(RELOAD_RETRY_DELAY);
+        }
+        let retry = invoke(runner, &args, commands_run)?;
+        if retry.success() {
+            return Ok(());
+        }
+        last = Some(retry);
     }
-    Ok(())
+    let (code, stderr) = last.map_or((0, String::new()), |o| (o.exit_code, o.stderr));
+    Err(RpcError::Protocol(format!(
+        "launchctl bootstrap {} failed after bootout (exit {code}): {}; {service_target} is now \
+         unloaded, rerun `owo daemon install` to load it",
+        plist_path.display(),
+        stderr.trim()
+    )))
 }
 
 /// Renders `(label, plist path, xml)` for every discovered daemon component LaunchAgent.
@@ -827,7 +842,7 @@ pub fn check_system_launch_agent_paths(fix: bool) -> Vec<DoctorCheckResult> {
     checks.unwrap_or_else(|err| {
         vec![DoctorCheckResult {
             id: "launchd.env".to_owned(),
-            status: "failed".to_owned(),
+            status: "warn".to_owned(),
             target: None,
             message: format!("could not resolve the LaunchAgent environment: {err}"),
             fix_hint: Some("Check HOME and OWO_HOME, then rerun `owo doctor`".to_owned()),
@@ -997,8 +1012,9 @@ fn invoke(
 }
 
 fn is_launchd_not_loaded(out: &CommandOutput) -> bool {
-    out.exit_code == 3
+    matches!(out.exit_code, 3 | 113)
         || out.stderr.contains("Could not find service")
+        || out.stderr.contains("Could not find specified service")
         || out.stderr.contains("No such process")
 }
 

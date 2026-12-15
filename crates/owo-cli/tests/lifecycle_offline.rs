@@ -137,10 +137,18 @@ fn assert_test_root(path: &Path) -> TestResult {
     }
 }
 
-/// The only way tests spawn the `owo` binary: HOME is pinned to a test temp dir, so the
-/// binary's LaunchAgents dir and `launchctl` targets never resolve to the live user's.
+/// The only way tests spawn the `owo` binary. HOME is pinned to a test temp dir with no
+/// `Library/LaunchAgents`, so the binary finds no plist to rewrite. Its `launchctl` calls would
+/// still target the live uid, so a spawned binary must never see an installed plist.
 fn owo_cmd(home: &Path) -> Result<std::process::Command, Box<dyn std::error::Error>> {
     assert_test_root(home)?;
+    if home.join("Library").join("LaunchAgents").exists() {
+        return Err(format!(
+            "'{}' has Library/LaunchAgents; a spawned owo would run real launchctl against it",
+            home.display()
+        )
+        .into());
+    }
     let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_owo"));
     cmd.env("HOME", home);
     Ok(cmd)
@@ -2587,9 +2595,8 @@ api_key = "sk-ant-plaintext-secret-must-not-migrate"
         Ok(captured)
     });
 
-    let first = owo_cmd(tmp.path())?
+    let first = owo_cmd(&fake_home)?
         .args(["doctor", "--fix"])
-        .env("HOME", &fake_home)
         .env("OWO_HOME", &owo_home)
         .env("OWO_CTL_SOCK", &sock_path)
         .output()?;
@@ -2648,9 +2655,8 @@ api_key = "sk-ant-plaintext-secret-must-not-migrate"
     assert!(!entries_json.contains("sk-ant-plaintext-secret"));
 
     // Second run is idempotent (no legacy.owo_toml check fires once archived).
-    let second = owo_cmd(tmp.path())?
+    let second = owo_cmd(&fake_home)?
         .args(["doctor", "--fix"])
-        .env("HOME", &fake_home)
         .env("OWO_HOME", &owo_home)
         .env("OWO_CTL_SOCK", &sock_path)
         .output()?;
@@ -2767,6 +2773,11 @@ fn launchd_path_keeps_absolute_unique_user_entries_and_falls_back() {
         ),
         fallback
     );
+    // Entries with control characters would break the plist XML.
+    assert_eq!(
+        resolve_launchd_path(Some(OsStr::new("/bad\nbin:/usr/bin")), None, home),
+        "/usr/bin"
+    );
     // A relative or empty HOMEBREW_PREFIX is ignored.
     for prefix in ["", "opt/brew"] {
         assert_eq!(
@@ -2850,7 +2861,45 @@ fn install_reloads_an_already_loaded_agent_so_the_new_plist_applies() -> TestRes
         ]
     );
 
-    // A reload whose second bootstrap also fails is an error, not a silent success.
+    // A bootout that races the old job is retried until bootstrap succeeds.
+    let ok = CommandOutput {
+        exit_code: 0,
+        stdout: String::new(),
+        stderr: String::new(),
+    };
+    let busy = CommandOutput {
+        exit_code: 5,
+        stdout: String::new(),
+        stderr: "Bootstrap failed: 5: Input/output error".to_owned(),
+    };
+    let mut racing = FakeLaunchctl::new(vec![busy.clone(), ok.clone(), busy.clone()]);
+    execute_daemon_with_roots(
+        &DaemonAction::Install { dry_run: false },
+        &env,
+        &roots,
+        &mut racing,
+    )?;
+    assert_eq!(racing.calls.len(), 4);
+
+    // When every retry fails, the error says the agent is unloaded and how to recover.
+    let mut stuck = FakeLaunchctl::new(
+        std::iter::once(busy.clone())
+            .chain(std::iter::once(ok))
+            .chain(std::iter::repeat(busy).take(5))
+            .collect(),
+    );
+    let err = execute_daemon_with_roots(
+        &DaemonAction::Install { dry_run: false },
+        &env,
+        &roots,
+        &mut stuck,
+    )
+    .err()
+    .ok_or("install must fail when bootstrap never succeeds")?;
+    assert!(err.to_string().contains("owo daemon install"), "{err}");
+    assert_eq!(stuck.calls.len(), 7);
+
+    // A reload whose bootout fails outright is an error, not a silent success.
     let fail = CommandOutput {
         exit_code: 5,
         stdout: String::new(),
@@ -2981,6 +3030,9 @@ fn every_owo_binary_spawn_goes_through_the_temp_home_guard() -> TestResult {
         "spawn owo via owo_cmd(tmp.path())"
     );
     assert!(owo_cmd(Path::new("/")).is_err());
+    let tmp = TempTestDir::new("guard")?;
+    fs::create_dir_all(tmp.path().join("Library/LaunchAgents"))?;
+    assert!(owo_cmd(tmp.path()).is_err());
     assert!(owo_cmd(Path::new("/tmp/owolife-x/../../Users")).is_err());
     Ok(())
 }
