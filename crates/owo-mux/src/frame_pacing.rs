@@ -13,6 +13,9 @@ pub const PROMOTION_MAX_HZ: u32 = TARGET_REFRESH_HZ;
 /// Standard non-ProMotion macOS display refresh rate in Hz.
 pub const STANDARD_REFRESH_HZ: u32 = 60;
 
+/// Default cap for decorative animation frames (`mux.animation_fps`, `owo-core#307`).
+pub const DEFAULT_ANIMATION_FPS: u32 = 30;
+
 /// AppKit `NSWindowOcclusionStateVisible` bit (`1UL << 1`).
 pub const NS_WINDOW_OCCLUSION_STATE_VISIBLE: usize = 1 << 1;
 
@@ -416,8 +419,9 @@ impl FramePacer {
 
 /// Resolves per-tick render cadence for the live window loop (`OwO-Workshop/owo-core-v2#103`).
 ///
-/// - Minigames, fast animations, and visible Fun mode without `Reduce Motion` target full
-///   `display_hz` (60–120 Hz ProMotion) on the Metal GPU renderer.
+/// - Minigames target full `display_hz` (60–120 Hz ProMotion) on the Metal GPU renderer.
+/// - Fast animations and visible Fun mode without `Reduce Motion` target `animation_max_hz`
+///   (`mux.animation_fps`, default [`DEFAULT_ANIMATION_FPS`]), never above `display_hz`.
 /// - Blinking status pips without `Reduce Motion` wake at `2 Hz`.
 /// - Boring mode and `Reduce Motion` remain strictly event-driven (`DiscreteDirty` or `0 FPS` `Idle`).
 #[must_use]
@@ -429,6 +433,7 @@ pub const fn compute_frame_demand(
     fast_motion: bool,
     has_blinking_pip: bool,
     dirty: bool,
+    animation_max_hz: u32,
 ) -> ActivityDemand {
     let clamped_hz = if display_hz < STANDARD_REFRESH_HZ {
         STANDARD_REFRESH_HZ
@@ -437,13 +442,22 @@ pub const fn compute_frame_demand(
     } else {
         display_hz
     };
-    if minigame_active || fast_motion {
+    let animation_hz = if animation_max_hz < clamped_hz {
+        animation_max_hz
+    } else {
+        clamped_hz
+    };
+    if minigame_active {
         ActivityDemand::InteractiveStream {
             desired_hz: clamped_hz,
         }
+    } else if fast_motion {
+        ActivityDemand::InteractiveStream {
+            desired_hz: animation_hz,
+        }
     } else if matches!(display_mode, crate::DisplayMode::Fun) && !reduce_motion {
         ActivityDemand::AmbientAnimation {
-            desired_hz: clamped_hz,
+            desired_hz: animation_hz,
         }
     } else if !reduce_motion && has_blinking_pip {
         ActivityDemand::InteractiveStream { desired_hz: 2 }
@@ -470,13 +484,13 @@ mod tests {
     fn compute_frame_demand_keeps_fun_ambient_smooth_and_preserves_boring_and_occlusion_idle() {
         // Fun ambient without Reduce Motion scales up to full display refresh (60 Hz or 120 Hz ProMotion).
         let fun_ambient_60 =
-            compute_frame_demand(DisplayMode::Fun, 60, false, false, false, false, false);
+            compute_frame_demand(DisplayMode::Fun, 60, false, false, false, false, false, u32::MAX);
         assert_eq!(
             fun_ambient_60,
             ActivityDemand::AmbientAnimation { desired_hz: 60 }
         );
         let fun_ambient_120 =
-            compute_frame_demand(DisplayMode::Fun, 120, false, false, false, false, false);
+            compute_frame_demand(DisplayMode::Fun, 120, false, false, false, false, false, u32::MAX);
         assert_eq!(
             fun_ambient_120,
             ActivityDemand::AmbientAnimation { desired_hz: 120 }
@@ -484,37 +498,37 @@ mod tests {
 
         // Fast motion and minigames scale up to display refresh (60 Hz or 120 Hz ProMotion).
         assert_eq!(
-            compute_frame_demand(DisplayMode::Fun, 120, false, false, true, false, false),
+            compute_frame_demand(DisplayMode::Fun, 120, false, false, true, false, false, u32::MAX),
             ActivityDemand::InteractiveStream { desired_hz: 120 }
         );
         assert_eq!(
-            compute_frame_demand(DisplayMode::Fun, 120, false, true, false, false, false),
+            compute_frame_demand(DisplayMode::Fun, 120, false, true, false, false, false, u32::MAX),
             ActivityDemand::InteractiveStream { desired_hz: 120 }
         );
         assert_eq!(
-            compute_frame_demand(DisplayMode::Fun, 60, false, false, true, false, false),
+            compute_frame_demand(DisplayMode::Fun, 60, false, false, true, false, false, u32::MAX),
             ActivityDemand::InteractiveStream { desired_hz: 60 }
         );
 
         // Boring mode and Reduce Motion stay event-driven (Idle when clean, DiscreteDirty when dirty).
         assert_eq!(
-            compute_frame_demand(DisplayMode::Boring, 120, false, false, false, false, false),
+            compute_frame_demand(DisplayMode::Boring, 120, false, false, false, false, false, u32::MAX),
             ActivityDemand::Idle
         );
         assert_eq!(
-            compute_frame_demand(DisplayMode::Boring, 120, false, false, false, false, true),
+            compute_frame_demand(DisplayMode::Boring, 120, false, false, false, false, true, u32::MAX),
             ActivityDemand::DiscreteDirty
         );
         assert_eq!(
-            compute_frame_demand(DisplayMode::Boring, 120, false, false, false, true, false),
+            compute_frame_demand(DisplayMode::Boring, 120, false, false, false, true, false, u32::MAX),
             ActivityDemand::InteractiveStream { desired_hz: 2 }
         );
         assert_eq!(
-            compute_frame_demand(DisplayMode::Fun, 120, true, false, false, true, false),
+            compute_frame_demand(DisplayMode::Fun, 120, true, false, false, true, false, u32::MAX),
             ActivityDemand::Idle
         );
         assert_eq!(
-            compute_frame_demand(DisplayMode::Fun, 120, true, false, false, false, true),
+            compute_frame_demand(DisplayMode::Fun, 120, true, false, false, false, true, u32::MAX),
             ActivityDemand::DiscreteDirty
         );
 
@@ -539,6 +553,36 @@ mod tests {
             ),
             FrameAction::PausedOccluded
         );
+    }
+
+    /// `owo-core#307`: decorative animation renders at the `mux.animation_fps` cap, not 120 Hz.
+    #[test]
+    fn animation_cap_limits_ambient_and_fast_motion_but_not_minigames() {
+        let cap = DEFAULT_ANIMATION_FPS;
+        let demand = |fast, minigame| {
+            compute_frame_demand(DisplayMode::Fun, 120, false, minigame, fast, false, false, cap)
+        };
+        assert_eq!(demand(false, false), ActivityDemand::AmbientAnimation { desired_hz: 30 });
+        assert_eq!(demand(true, false), ActivityDemand::InteractiveStream { desired_hz: 30 });
+        assert_eq!(demand(false, true), ActivityDemand::InteractiveStream { desired_hz: 120 });
+        // A cap above the display rate never exceeds the display.
+        assert_eq!(
+            compute_frame_demand(DisplayMode::Fun, 60, false, false, false, false, false, 120),
+            ActivityDemand::AmbientAnimation { desired_hz: 60 }
+        );
+
+        // One simulated second of 120 Hz timer ticks presents exactly `cap` frames.
+        let mut pacer = FramePacer::new(120, false);
+        let tick_ns = NS_PER_SEC / 120;
+        let rendered = (0..120u64)
+            .filter(|i| {
+                matches!(
+                    pacer.poll_frame(i * tick_ns, demand(false, false)),
+                    FrameAction::RenderNow { .. }
+                )
+            })
+            .count();
+        assert!((28..=30).contains(&rendered), "rendered {rendered} frames");
     }
 
     #[cfg(target_os = "macos")]

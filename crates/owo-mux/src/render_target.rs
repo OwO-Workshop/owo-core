@@ -701,6 +701,37 @@ impl RenderScene {
         }
     }
 
+    /// True when `other` draws the same pixels. Renderers ignore `frame_time_ms`, so a frame whose
+    /// only change is the clock can skip the GPU present (`owo-core#307`).
+    #[must_use]
+    pub fn same_pixels(&self, other: &Self) -> bool {
+        let Self {
+            logical_width,
+            logical_height,
+            scale,
+            clear_color,
+            skin,
+            display_mode,
+            frame_time_ms: _,
+            anim_seed,
+            glows,
+            quads,
+            texts,
+            sprites,
+        } = self;
+        *logical_width == other.logical_width
+            && *logical_height == other.logical_height
+            && *scale == other.scale
+            && *clear_color == other.clear_color
+            && *skin == other.skin
+            && *display_mode == other.display_mode
+            && *anim_seed == other.anim_seed
+            && *glows == other.glows
+            && *quads == other.quads
+            && *texts == other.texts
+            && *sprites == other.sprites
+    }
+
     pub fn push_glow(&mut self, glow: SceneGlow) {
         self.glows.push(glow);
     }
@@ -2320,6 +2351,20 @@ pub fn render_glyph_fallback(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn same_pixels_ignores_only_frame_time() {
+        let mut a = RenderScene::new(100, 80, 2.0, ColorRgba::rgb(0, 0, 0), "s", DisplayMode::Fun);
+        a.push_quad(SceneQuad::new("q", "chrome", 0.0, 0.0, 10.0, 10.0, ColorRgba::rgb(1, 2, 3)));
+        let mut b = a.clone();
+        b.frame_time_ms = 999;
+        assert!(a.same_pixels(&b));
+        b.quads[0].x = 1.0;
+        assert!(!a.same_pixels(&b));
+        let mut c = a.clone();
+        c.scale = 1.0;
+        assert!(!a.same_pixels(&c));
+    }
 
     #[test]
     fn metal_vertex_matches_msl_32_byte_16_aligned_layout() {

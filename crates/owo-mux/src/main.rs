@@ -726,6 +726,8 @@ mod macos_window {
         fps_history: FpsHistory,
         process_usage: ProcessUsageSampler,
         last_frame_at: Option<Instant>,
+        /// Last scene the GPU presented; an identical next frame skips the present (#307).
+        last_presented: Option<RenderScene>,
         logical_w: u32,
         logical_h: u32,
         scale: f64,
@@ -963,6 +965,14 @@ mod macos_window {
         }
 
         fn present_scene(&mut self, scene: &RenderScene) -> Result<(), RenderError> {
+            if !self.show_fps_overlay
+                && self
+                    .last_presented
+                    .as_ref()
+                    .is_some_and(|prev| prev.same_pixels(scene))
+            {
+                return Ok(());
+            }
             // Measure entire end-to-end main-thread present path (overlay + GPU encode + commit).
             let present_started = Instant::now();
             let debug_scene_opt = if self.show_fps_overlay {
@@ -1032,6 +1042,7 @@ mod macos_window {
                 }
             };
 
+            self.last_presented = presented.then(|| scene.clone());
             if presented {
                 let now = Instant::now();
                 let elapsed = now.saturating_duration_since(present_started);
@@ -2204,10 +2215,27 @@ mod macos_window {
         }
     }
 
+    /// Seconds between frame-timer wakes while the window is occluded (`owo-core#307`).
+    const OCCLUDED_TICK_SECS: f64 = 0.25;
+
+    /// Pushes a repeating `NSTimer`'s next fire `secs` out; later fires resume its interval.
+    fn defer_timer(timer: NonNull<c_void>, secs: f64) -> Result<(), RenderError> {
+        let date_cls = get_class(c"NSDate")?;
+        let sel_date = get_sel(c"dateWithTimeIntervalSinceNow:")?;
+        let sel_fire = get_sel(c"setFireDate:")?;
+        // SAFETY: main-thread `NSTimer*` from the timer callback; the timer retains the autoreleased `NSDate*`.
+        unsafe {
+            let date = msg_send!(date_cls, sel_date, (secs, f64) => Option<NonNull<c_void>>)
+                .ok_or_else(|| RenderError::CommandExecution("NSDate alloc failed".into()))?;
+            msg_send!(timer, sel_fire, (date, NonNull<c_void>) => ());
+        }
+        Ok(())
+    }
+
     unsafe extern "C" fn on_frame_timer(
         _this: NonNull<c_void>,
         _cmd: NonNull<c_void>,
-        _timer: Option<NonNull<c_void>>,
+        timer: Option<NonNull<c_void>>,
     ) {
         let _pool = AutoreleasePool::push();
         let should_stop = ACTIVE_MUX_UI
@@ -2222,11 +2250,13 @@ mod macos_window {
             return;
         }
         let mut reload_triggered = false;
+        let mut occluded = false;
         if let Some(slot) = ACTIVE_MUX_UI.get() {
             if let Ok(mut guard) = slot.lock() {
                 if let Some(ref mut ui) = *guard {
                     let resized = ui.surface.sync_bounds_and_scale();
                     let occ = ui.surface.query_occlusion();
+                    occluded = occ == WindowOcclusionState::Occluded;
                     let (w, h) = ui.surface.logical_size();
                     let now_ns =
                         u64::try_from(ui.started_at.elapsed().as_nanos()).unwrap_or(u64::MAX);
@@ -2279,6 +2309,7 @@ mod macos_window {
                                 fast_motion,
                                 rt.shell().has_blinking_status_pip(),
                                 ui.dirty,
+                                rt.shell().settings().animation_max_hz(),
                             );
                             let should_render = ui.dirty
                                 || matches!(
@@ -2301,6 +2332,12 @@ mod macos_window {
         }
         if reload_triggered {
             request_window_shutdown();
+        }
+        // Nothing renders while occluded, so wake rarely; un-occlusion resumes within one deferral.
+        if let (true, Some(t)) = (occluded, timer) {
+            if let Err(err) = defer_timer(t, OCCLUDED_TICK_SECS) {
+                eprintln!("owo-mux occluded timer warning: {err}");
+            }
         }
     }
 
@@ -2863,6 +2900,7 @@ mod macos_window {
             fps_history: FpsHistory::new(),
             process_usage: ProcessUsageSampler::new(),
             last_frame_at: None,
+            last_presented: None,
             logical_w: w,
             logical_h: h,
             scale,

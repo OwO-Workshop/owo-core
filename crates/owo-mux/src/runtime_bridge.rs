@@ -388,6 +388,7 @@ pub struct PersistedDisplayState {
     pub audio: bool,
     pub reduce_motion: bool,
     pub mux_buddy_gear: bool,
+    pub animation_fps: String,
     pub buddy_roaming: bool,
     pub buddy_enabled: bool,
     pub buddy_brain: String,
@@ -1181,6 +1182,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             audio: self.audio.display_audio_enabled(),
             reduce_motion: self.shell.reduce_motion(),
             mux_buddy_gear: self.shell.mux_buddy_gear(),
+            animation_fps: self.shell.settings().animation_fps().to_owned(),
             buddy_roaming: self.shell.buddy_roaming(),
             buddy_enabled: self.shell.buddy_enabled(),
             buddy_brain: self.shell.buddy_brain().to_owned(),
@@ -3527,9 +3529,11 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                     self.sync_helper_agent_badge();
                 }
             } else if key == "buddy.pack_index" {
+                // buddyd republishes this on every state change; rescan only on a new pack_rev.
                 if let Some(rev) = payload
                     .and_then(|p| p.get("pack_rev"))
                     .and_then(Value::as_u64)
+                    .filter(|rev| *rev > self.shell.pack_rev())
                 {
                     self.notify_pack_rev(rev);
                 }
@@ -4440,6 +4444,12 @@ fn diff_persisted_entries(
             out.push((
                 "mux.buddy_gear".to_owned(),
                 Value::Bool(cur_display.mux_buddy_gear),
+            ));
+        }
+        if cur_display.animation_fps != prev.animation_fps {
+            out.push((
+                crate::settings_view::ANIMATION_FPS_KEY.to_owned(),
+                Value::String(cur_display.animation_fps.clone()),
             ));
         }
         if cur_display.buddy_roaming != prev.buddy_roaming {
@@ -8103,6 +8113,82 @@ mod tests {
         Ok(())
     }
 
+    /// `owo-core#307`: `mux.animation_fps` defaults to 30, hydrates from config, and persists.
+    #[test]
+    fn animation_fps_setting_defaults_to_30_and_round_trips_through_config(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let mut rt = MuxRuntime::new(
+            ManualClock::new(1_000),
+            MetalOffscreenTarget::new()?,
+            MockAudioBackend::new(),
+            true,
+        )?;
+        assert_eq!(rt.shell().settings().animation_max_hz(), 30);
+        for (value, hz) in [("60", 60), ("Display", u32::MAX), ("30", 30)] {
+            let cfg = json!({ "mux.animation_fps": value });
+            let _ = rt.apply_config_map(cfg.as_object().ok_or("cfg")?)?;
+            assert_eq!(rt.shell().settings().animation_max_hz(), hz);
+            assert_eq!(rt.persisted_display_state().animation_fps, value);
+        }
+        Ok(())
+    }
+
+    /// `owo-core#307`: buddyd republishes `buddy.pack_index` on every state change; an unchanged
+    /// `pack_rev` must not rescan packs from disk (it cost ~13% of a core and stalled frames).
+    #[test]
+    fn pack_index_delta_rescans_packs_only_when_pack_rev_advances(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        struct TempDirGuard(PathBuf);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let unique = format!(
+            "owo-mux-307-pack-index-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_nanos()
+        );
+        let root = std::env::temp_dir().join(unique);
+        let _guard = TempDirGuard(root.clone());
+        std::fs::create_dir_all(root.join("global"))?;
+
+        let mut rt = MuxRuntime::new(
+            ManualClock::new(1_000),
+            MetalOffscreenTarget::new()?,
+            MockAudioBackend::new(),
+            true,
+        )?
+        .with_owo_home(root.clone());
+        assert!(rt.shell().pack_load_notices().is_empty());
+
+        // A rescan now would report the bogus palettes root; its notice proves a rescan ran.
+        let palettes = root.join("global").join("palettes");
+        std::fs::write(&palettes, b"not a dir")?;
+        let index = |rev: u64| json!({ "pack_rev": rev });
+        let rev = rt.shell().pack_rev();
+        for _ in 0..3 {
+            rt.apply_state_delta(Some("buddy"), "buddy.pack_index", false, index(rev).as_object());
+        }
+        assert!(
+            rt.shell().pack_load_notices().is_empty(),
+            "unchanged pack_rev must not rescan packs"
+        );
+
+        rt.apply_state_delta(Some("buddy"), "buddy.pack_index", false, index(rev + 1).as_object());
+        assert!(
+            rt.shell()
+                .pack_load_notices()
+                .iter()
+                .any(|n| n.contains("rejected non-directory")),
+            "advanced pack_rev must rescan packs: {:?}",
+            rt.shell().pack_load_notices()
+        );
+        Ok(())
+    }
+
     #[test]
     fn buddy_sprite_sheet_cache_skips_redundant_loads_and_reloads_on_key_change(
     ) -> Result<(), Box<dyn std::error::Error>> {
@@ -8238,6 +8324,7 @@ mod tests {
             audio: false,
             reduce_motion: false,
             mux_buddy_gear: true,
+            animation_fps: "30".to_owned(),
             buddy_roaming: true,
             buddy_enabled: true,
             buddy_brain: "code".into(),
@@ -8310,6 +8397,7 @@ mod tests {
             audio: false,
             reduce_motion: false,
             mux_buddy_gear: true,
+            animation_fps: "30".to_owned(),
             buddy_roaming: true,
             buddy_enabled: true,
             buddy_brain: "code".into(),
@@ -8371,6 +8459,7 @@ mod tests {
             audio: false,
             reduce_motion: false,
             mux_buddy_gear: true,
+            animation_fps: "30".to_owned(),
             buddy_roaming: true,
             buddy_enabled: true,
             buddy_brain: "code".into(),
@@ -8396,6 +8485,7 @@ mod tests {
             audio: false,
             reduce_motion: false,
             mux_buddy_gear: true,
+            animation_fps: "30".to_owned(),
             buddy_roaming: true,
             buddy_enabled: true,
             buddy_brain: "code".into(),
@@ -8418,6 +8508,7 @@ mod tests {
             audio: false,
             reduce_motion: false,
             mux_buddy_gear: true,
+            animation_fps: "30".to_owned(),
             buddy_roaming: true,
             buddy_enabled: true,
             buddy_brain: "code".into(),

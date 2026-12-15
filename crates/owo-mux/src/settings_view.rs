@@ -198,6 +198,9 @@ impl fmt::Display for SettingsError {
 
 impl Error for SettingsError {}
 
+/// Built-in Mux setting capping decorative animation frames (`owo-core#307`).
+pub const ANIMATION_FPS_KEY: &str = "mux.animation_fps";
+
 const BORING_PALETTE_BUTTONS: [(&str, &str); 4] = [
     ("slate-dark", "Slate Dark"),
     ("graphite", "Graphite"),
@@ -349,6 +352,13 @@ impl SettingsViewState {
                     "description": "Keep your Mac awake while Mux runs. Uses more battery."
                 },
                 {
+                    "key": ANIMATION_FPS_KEY,
+                    "title": "Animation Frame Rate",
+                    "value_type": { "enum": ["30", "60", "Display"] },
+                    "default_value": "30",
+                    "description": "Cap for Fun-mode biome and buddy animation. Higher rates use more CPU."
+                },
+                {
                     "key": "mux.buddy_gear",
                     "title": "Biome Auto Buddy Gear",
                     "value_type": "bool",
@@ -492,6 +502,29 @@ impl SettingsViewState {
             .find(|e| e.key == "mux.buddy_gear")
             .and_then(|e| e.current_value.as_bool())
             .unwrap_or(true)
+    }
+
+    /// Returns the raw `mux.animation_fps` choice (`"30"`, `"60"` or `"Display"`).
+    #[must_use]
+    pub fn animation_fps(&self) -> &str {
+        self.entries
+            .iter()
+            .find(|e| e.key == ANIMATION_FPS_KEY)
+            .and_then(|e| e.current_value.as_str())
+            .unwrap_or("30")
+    }
+
+    /// Returns the `mux.animation_fps` cap in Hz; `"Display"` maps to `u32::MAX` (the display rate).
+    #[must_use]
+    pub fn animation_max_hz(&self) -> u32 {
+        match self.animation_fps() {
+            "Display" => u32::MAX,
+            v => v
+                .parse()
+                .ok()
+                .filter(|hz| *hz > 0)
+                .unwrap_or(crate::frame_pacing::DEFAULT_ANIMATION_FPS),
+        }
     }
 
     /// Returns the active `mux.default_session_preset` ID (defaults to `"shell"`).
