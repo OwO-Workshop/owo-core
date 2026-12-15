@@ -1,4 +1,4 @@
-//! Cached workspace data. Only an explicit refresh starts the separate probe binary.
+//! Cached workspace data and shared bounded process-group runner for `owo-auth-probe`.
 use crate::{probe::ProbeObservation, store::now_unix_ms, AuthConfig, AuthError, AuthProvider};
 use owo_ctl::agent_profile::{
     parse_usage_txt, read_tail_bounded_nofollow, ProviderQuotaReading,

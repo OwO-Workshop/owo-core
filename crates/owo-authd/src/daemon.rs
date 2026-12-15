@@ -273,7 +273,10 @@ impl<K: KeychainBackend> AuthDaemon<K> {
                         if !(cancel_bg.load(Ordering::Acquire)
                             && err.kind() == ErrorKind::Interrupted)
                         {
-                            eprintln!("owo-authd: {phase} probe failed: {err}");
+                            eprintln!(
+                                "owo-authd: {phase} probe failed ({}): {err}",
+                                helper.display()
+                            );
                         }
                     }
                 };

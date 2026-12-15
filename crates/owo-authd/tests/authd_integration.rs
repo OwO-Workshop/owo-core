@@ -2263,9 +2263,11 @@ fn issue_303_parse_gh_status_reports_single_account_failure_without_poisoning_he
         "  \u{2713} Logged in to github.com account octocat (keyring)\n",
         "  - Active account: true\n",
         "  - Git operations protocol: https\n",
+        "\n",
         "  X Failed to log in to github.com account hubot (keyring)\n",
         "  - Active account: false\n",
         "  - The token in keyring is invalid.\n",
+        "  X Failed to log in to ghe.example.com using token (default)\n",
     );
     let obs: Vec<_> = parse_gh_status(false, out, 0, Some("default"))
         .into_iter()

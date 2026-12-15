@@ -299,6 +299,10 @@ fn parse_gh_status_accounts(
 
     for raw_line in combined.lines() {
         let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            last_idx = None;
+            continue;
+        }
         let lower = trimmed.to_ascii_lowercase();
         if lower.contains("token:") {
             continue;
@@ -321,6 +325,9 @@ fn parse_gh_status_accounts(
                     last_idx = Some(observations.len() - 1);
                 }
             }
+        } else if lower.contains("failed to log in to ") {
+            // Unparsed failure block for another account/host must not poison the previous account.
+            last_idx = None;
         } else if let Some(idx) = last_idx {
             if let Some(obs) = observations.get_mut(idx) {
                 if lower.contains("failed to log in")
