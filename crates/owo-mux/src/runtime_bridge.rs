@@ -1868,7 +1868,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                     let _ = self.sync_live_session_statuses(0);
                     Ok(())
                 } else {
-                    Err(format!("Unknown Mux session '{session_id}'"))
+                    Err("Unknown Mux session".to_owned())
                 }
             }
             crate::shell::SessionControl::Connected(sender) => sender
@@ -8259,7 +8259,7 @@ fn run_owod_mux_connected_session<T: MuxRenderTarget, C: Clock, B: AudioOutputBa
                         let mut attached_key: Option<String> = None;
                         if transport != Some("fd") {
                             eprintln!(
-                                "owo-mux pty stream.open failed for '{ui_session_id}': unexpected transport {transport:?}"
+                                "owo-mux pty stream.open failed: unexpected transport {transport:?}"
                             );
                         } else if let Some(sid) = stream_id {
                             let mut tag = [0u8; 4];
@@ -8300,32 +8300,32 @@ fn run_owod_mux_connected_session<T: MuxRenderTarget, C: Clock, B: AudioOutputBa
                                                     }
                                                     Err(err) => {
                                                         eprintln!(
-                                                            "owo-mux attach_live_pty_for_session('{ui_session_id}') failed: {err}"
+                                                            "owo-mux attach_live_pty_for_session(stream_id={sid}) failed: {err}"
                                                         );
                                                     }
                                                 }
                                             }
                                             Err(_) => {
                                                 eprintln!(
-                                                    "owo-mux runtime lock poisoned during pty attach('{ui_session_id}')"
+                                                    "owo-mux runtime lock poisoned during pty attach(stream_id={sid})"
                                                 );
                                             }
                                         }
                                     } else {
                                         eprintln!(
-                                            "owo-mux pty stream.open tag mismatch for '{ui_session_id}' (stream_id={sid}, n={n}, got={got_tag})"
+                                            "owo-mux pty stream.open tag mismatch (stream_id={sid}, n={n}, got={got_tag})"
                                         );
                                     }
                                 }
                                 Err(err) => {
                                     eprintln!(
-                                        "owo-mux pty recv_stream_fd(stream_id={sid}) failed for '{ui_session_id}': {err}"
+                                        "owo-mux pty recv_stream_fd(stream_id={sid}) failed: {err}"
                                     );
                                 }
                             }
                         } else {
                             eprintln!(
-                                "owo-mux pty stream.open failed for '{ui_session_id}': missing stream_id"
+                                "owo-mux pty stream.open failed: missing stream_id"
                             );
                         }
                         if attached {
