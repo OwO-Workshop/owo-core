@@ -5,6 +5,7 @@
 //! (`0%` hub CPU on the data path, strictly zero IP networking for Zone B1 compliance).
 
 use std::collections::VecDeque;
+use std::io;
 use std::os::unix::net::UnixStream;
 
 use owo_ctl::agent_profile::AgentActivitySignal;
@@ -14,18 +15,20 @@ use crate::left_rail::SessionLinkState;
 use crate::palette::ResolvedTheme;
 use crate::pty_transport::{PtyTransport, PTY_MAX_POLL_READ_BYTES};
 use crate::render_target::{
-    classify_glyph_fallback, push_pixel_scrollbar, render_glyph_fallback, CellGridStyle, ColorRgba,
-    GlyphFallback, PixelScrollbarParams, Rect, RenderScene, SceneQuad, SceneText, TextAlign,
-    Z_PANEL, PIXEL_SCROLLBAR_WIDTH,
+    push_pixel_scrollbar, ColorRgba, PixelScrollbarParams, Rect, RenderScene, SceneQuad,
+    SceneText, TextAlign, Z_PANEL, PIXEL_SCROLLBAR_WIDTH,
 };
 pub use crate::terminal_input::{TerminalModifiers, TerminalMouseAction, TerminalMouseButton};
+use crate::terminal_surface::{
+    OwOMetalSurface, TerminalSurface, TERM_CELL_WIDTH, TERM_LINE_HEIGHT, TERM_PAD_X, TERM_PAD_Y,
+};
 pub use crate::terminal_vt::{
     parse_osc7_cwd, validate_hyperlink_uri, TerminalColor, TerminalError,
     MAX_VIEWER_SCROLLBACK_BYTES, MAX_VIEWER_SCROLLBACK_LINES,
 };
 use crate::terminal_vt::{
-    resolve_terminal_color, AlacrittyVt, CellView, CursorShape, CursorState, FeedMode,
-    HyperlinkTarget, TermModes, TerminalVt, UnderlineStyle, VtDamage, VtEvent, VtPaletteRgb,
+    AlacrittyVt, CellView, CursorShape, CursorState, FeedMode, TermModes, TerminalVt,
+    UnderlineStyle, VtDamage, VtEvent, VtPaletteRgb,
 };
 use crate::DisplayMode;
 
@@ -160,12 +163,127 @@ impl TerminalCell {
     }
 }
 
+/// 4-byte magic prefix for `#345` replay-framed PTY `stream.open` streams (`pty-framed.<id>`).
+pub const PTY_REPLAY_HEADER_MAGIC: &[u8; 4] = b"OWOR";
+/// Protocol version encoded in the 16-byte `OWOR` replay-boundary header.
+pub const PTY_REPLAY_HEADER_VERSION: u32 = 1;
+/// Fixed byte length of the `OWOR` replay header (`magic[4] || version_be[4] || replay_bytes_be[8]`).
+pub const PTY_REPLAY_HEADER_LEN: usize = 16;
+/// Fail-closed upper bound on declared `OWOR` replay byte count (`16 MiB`).
+pub const MAX_FRAMED_REPLAY_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Incremental decoder splitting `owo-ptyd`'s `pty-framed.<session_id>` `OWOR` v1 stream into exact
+/// historical replay bytes (`FeedMode::Replay`) followed by raw live bytes (`FeedMode::Live`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum ReplayFrameDecoder {
+    /// Unframed raw stream (legacy `pty.<session_id>`): every byte is live.
+    #[default]
+    Live,
+    /// Accumulating the initial 16-byte `OWOR` v1 header across arbitrary socket reads.
+    ReadingHeader {
+        buf: [u8; PTY_REPLAY_HEADER_LEN],
+        filled: usize,
+    },
+    /// Consuming exact historical `ScrollbackRing` snapshot bytes before transitioning to `Live`.
+    ReadingReplay { remaining: u64 },
+}
+
+impl ReplayFrameDecoder {
+    /// Creates a decoder expecting a 16-byte `OWOR` v1 header at stream byte `0`.
+    #[must_use]
+    pub const fn new_framed() -> Self {
+        Self::ReadingHeader {
+            buf: [0u8; PTY_REPLAY_HEADER_LEN],
+            filled: 0,
+        }
+    }
+
+    /// Feeds incoming socket bytes, dispatching replay chunks (`FeedMode::Replay`) and live chunks
+    /// (`FeedMode::Live`) to `on_chunk`. Fails closed on invalid `OWOR` magic, version, or length.
+    pub fn feed(
+        &mut self,
+        mut bytes: &[u8],
+        on_chunk: &mut dyn FnMut(FeedMode, &[u8]),
+    ) -> Result<(), TerminalError> {
+        while !bytes.is_empty() {
+            match self {
+                Self::Live => {
+                    on_chunk(FeedMode::Live, bytes);
+                    break;
+                }
+                Self::ReadingHeader { buf, filled } => {
+                    let need = PTY_REPLAY_HEADER_LEN.saturating_sub(*filled);
+                    let take = need.min(bytes.len());
+                    buf[*filled..(*filled + take)].copy_from_slice(&bytes[..take]);
+                    *filled += take;
+                    bytes = &bytes[take..];
+                    if *filled == PTY_REPLAY_HEADER_LEN {
+                        if &buf[0..4] != PTY_REPLAY_HEADER_MAGIC {
+                            return Err(TerminalError::Io(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "invalid OWOR PTY replay header magic",
+                            )));
+                        }
+                        let version = u32::from_be_bytes([buf[4], buf[5], buf[6], buf[7]]);
+                        if version != PTY_REPLAY_HEADER_VERSION {
+                            return Err(TerminalError::Io(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                format!("unsupported OWOR PTY replay header version {version}"),
+                            )));
+                        }
+                        let replay_bytes = u64::from_be_bytes([
+                            buf[8], buf[9], buf[10], buf[11], buf[12], buf[13], buf[14], buf[15],
+                        ]);
+                        if replay_bytes > MAX_FRAMED_REPLAY_BYTES {
+                            return Err(TerminalError::Io(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                format!("OWOR replay_bytes {replay_bytes} exceeds cap"),
+                            )));
+                        }
+                        *self = if replay_bytes == 0 {
+                            Self::Live
+                        } else {
+                            Self::ReadingReplay {
+                                remaining: replay_bytes,
+                            }
+                        };
+                    }
+                }
+                Self::ReadingReplay { remaining } => {
+                    let take = (*remaining).min(bytes.len() as u64) as usize;
+                    if take > 0 {
+                        on_chunk(FeedMode::Replay, &bytes[..take]);
+                        *remaining -= take as u64;
+                        bytes = &bytes[take..];
+                    }
+                    if *remaining == 0 {
+                        *self = Self::Live;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Computes pixel dimensions `(xpixel, ypixel)` for `TIOCSWINSZ` from `(cols, rows)`.
+#[must_use]
+pub fn terminal_pixel_dims(cols: u16, rows: u16) -> (u16, u16) {
+    let xpixel =
+        ((f64::from(cols) * TERM_CELL_WIDTH).round() as u32).min(u32::from(u16::MAX)) as u16;
+    let ypixel =
+        ((f64::from(rows) * TERM_LINE_HEIGHT).round() as u32).min(u32::from(u16::MAX)) as u16;
+    (xpixel, ypixel)
+}
+
 /// Structured PTY resize request ready for `service.call("ptyd", "session_resize", ...)`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResizeRequest {
     pub session_id: String,
     pub cols: u16,
     pub rows: u16,
+    pub xpixel: u16,
+    pub ypixel: u16,
 }
 
 const BRACKETED_PASTE_START: &str = "\x1b[200~";
@@ -227,14 +345,13 @@ impl TerminalSelection {
     }
 }
 
-/// Terminal screen buffer facade backed by a Seam 1 [`TerminalVt`] engine (`AlacrittyVt`),
+/// Terminal screen buffer facade backed by a Seam 2 [`OwOMetalSurface<AlacrittyVt>`],
 /// reading visible cells and scrollback on demand directly from the VT grid.
 #[derive(Debug)]
 pub struct Vt100Screen {
-    vt: AlacrittyVt,
+    surface: OwOMetalSurface<AlacrittyVt>,
     pending_pty_writes: VecDeque<u8>,
     pending_clipboard_store: Option<String>,
-    selection: Option<TerminalSelection>,
 }
 
 impl Vt100Screen {
@@ -242,113 +359,118 @@ impl Vt100Screen {
     #[must_use]
     pub fn default_80x24() -> Self {
         Self {
-            vt: AlacrittyVt::default_80x24(),
+            surface: OwOMetalSurface::new(AlacrittyVt::default_80x24()),
             pending_pty_writes: VecDeque::new(),
             pending_clipboard_store: None,
-            selection: None,
         }
     }
 
     /// Creates a blank VT100 screen grid (`cols >= 1`, `rows >= 1`).
     pub fn new(cols: u16, rows: u16) -> Result<Self, TerminalError> {
         Ok(Self {
-            vt: AlacrittyVt::new(cols, rows)?,
+            surface: OwOMetalSurface::new(AlacrittyVt::new(cols, rows)?),
             pending_pty_writes: VecDeque::new(),
             pending_clipboard_store: None,
-            selection: None,
         })
+    }
+
+    /// Borrows the Seam 2 [`OwOMetalSurface<AlacrittyVt>`] owning viewport interaction state.
+    #[must_use]
+    pub const fn surface(&self) -> &OwOMetalSurface<AlacrittyVt> {
+        &self.surface
+    }
+
+    /// Mutably borrows the Seam 2 [`OwOMetalSurface<AlacrittyVt>`].
+    pub fn surface_mut(&mut self) -> &mut OwOMetalSurface<AlacrittyVt> {
+        &mut self.surface
     }
 
     /// Borrow the underlying Seam 1 [`TerminalVt`] implementation.
     #[must_use]
     pub fn vt(&self) -> &dyn TerminalVt {
-        &self.vt
+        self.surface.vt()
     }
 
     #[must_use]
     pub fn cols(&self) -> u16 {
-        self.vt.cols()
+        self.surface.vt_ref().cols()
     }
 
     /// Returns the latest native OSC `21337`/`7501` agent status notification observed on this PTY.
     #[must_use]
     pub fn osc_agent_signal(&self) -> Option<AgentActivitySignal> {
-        self.vt.osc_agent_signal()
+        self.surface.vt_ref().osc_agent_signal()
     }
 
     #[must_use]
     pub fn rows(&self) -> u16 {
-        self.vt.rows()
+        self.surface.vt_ref().rows()
     }
 
     /// Monotonic generation bumped once per committed grid/viewport mutation.
     #[must_use]
     pub fn generation(&self) -> u64 {
-        self.vt.generation()
+        self.surface.vt_ref().generation()
     }
 
     /// Drains and resets accumulated viewport damage from the VT engine.
     pub fn take_damage(&mut self) -> VtDamage {
-        self.vt.take_damage()
+        self.surface.vt_mut().take_damage()
     }
 
     #[must_use]
     pub fn cursor(&self) -> (u16, u16) {
-        let cur = self.vt.cursor();
+        let cur = self.surface.vt_ref().cursor();
         (cur.row, cur.col)
     }
 
     /// Full OwO-owned cursor snapshot (position, shape, visibility, wide-cell span).
     #[must_use]
     pub fn cursor_state(&self) -> CursorState {
-        self.vt.cursor()
+        self.surface.vt_ref().cursor()
     }
 
     /// Active OwO-owned terminal mode bitflags (`APP_CURSOR`, `ALT_SCREEN`, `KITTY_KEYBOARD_PROTOCOL`,
     /// `FOCUS_IN_OUT`, `MOUSE_MODE`, `SGR_MOUSE`, `BRACKETED_PASTE`, etc.).
     #[must_use]
     pub fn term_mode(&self) -> TermModes {
-        self.vt.modes()
+        self.surface.vt_ref().modes()
     }
 
     /// Active DECSCUSR cursor shape (`Block`, `Beam`, `Underline`, `HollowBlock`, `Hidden`).
     #[must_use]
     pub fn cursor_shape(&self) -> CursorShape {
-        self.vt.cursor().shape
+        self.surface.vt_ref().cursor().shape
     }
 
     /// Updates the RGB color palette used to answer OSC 10/11/12/4 color queries.
     pub fn set_theme_colors(&mut self, theme: &ResolvedTheme) {
-        self.vt.set_palette(VtPaletteRgb::from_theme(theme));
+        self.surface
+            .vt_mut()
+            .set_palette(VtPaletteRgb::from_theme(theme));
     }
 
     /// Returns `true` while a `?2026h` synchronized update frame is actively buffered.
     #[must_use]
     pub fn is_synchronized_update_active(&self) -> bool {
-        self.vt.is_synchronized_update_active()
+        self.surface.vt_ref().is_synchronized_update_active()
     }
 
     /// Flushes a `?2026h` synchronized update if its safety deadline (`150ms`) has elapsed.
     pub fn flush_expired_sync_update(&mut self) -> bool {
-        let was_alt = self.in_alternate_screen();
-        let prev_history = self.scrollback_len();
         let mut events = Vec::new();
-        let flushed = self.vt.flush_expired_sync_update(&mut events);
+        let flushed = self.surface.flush_expired_sync_update(&mut events);
         if flushed {
             self.apply_vt_events(events);
-            self.reconcile_selection_after_mutation(was_alt, prev_history);
         }
         flushed
     }
 
     /// Immediately flushes any buffered `?2026h` synchronized update bytes to the screen grid.
     pub fn force_flush_sync_update(&mut self) {
-        let was_alt = self.in_alternate_screen();
-        let prev_history = self.scrollback_len();
         let mut events = Vec::new();
-        self.vt.force_flush_sync_update(&mut events);
+        self.surface.force_flush_sync_update(&mut events);
         self.apply_vt_events(events);
-        self.reconcile_selection_after_mutation(was_alt, prev_history);
     }
 
     /// Drains all outbound terminal query replies (`PtyWrite`, OSC 10/11, `CSI 14/18 t`)
@@ -370,17 +492,17 @@ impl Vt100Screen {
 
     #[must_use]
     pub fn title(&self) -> Option<&str> {
-        self.vt.title()
+        self.surface.vt_ref().title()
     }
 
     pub(crate) fn cwd_host(&self) -> &str {
-        self.vt.cwd_host()
+        self.surface.vt_ref().cwd_host()
     }
 
     /// Current working directory reported via `OSC 7;file://host/path`.
     #[must_use]
     pub fn cwd(&self) -> Option<&str> {
-        self.vt.cwd()
+        self.surface.vt_ref().cwd()
     }
 
     /// Returns the validated OSC-8 hyperlink URI attached to active grid cell `(row, col)`.
@@ -390,71 +512,75 @@ impl Vt100Screen {
             return None;
         }
         let abs_row = self
-            .vt
+            .surface
+            .vt_ref()
             .total_row_count()
             .saturating_sub(usize::from(self.rows()))
             + usize::from(row);
-        self.vt
+        self.surface
+            .vt_ref()
             .hyperlink_at_abs(abs_row, usize::from(col))
             .map(|h| h.uri)
     }
 
-    /// Returns the validated OSC-8 hyperlink identity at absolute row `abs_row` and column `col`
-    /// (including scrollback rows outside the viewport).
-    pub(crate) fn cell_hyperlink_at_abs(
-        &self,
-        abs_row: usize,
-        col: usize,
-    ) -> Option<HyperlinkTarget> {
-        self.vt.hyperlink_at_abs(abs_row, col)
-    }
-
     #[must_use]
     pub fn bell_count(&self) -> u64 {
-        self.vt.bell_count()
+        self.surface.vt_ref().bell_count()
     }
 
     /// Returns `true` while the VT100 alternate screen buffer (`?1049h`/`?1047h`/`?47h`) is active.
     #[must_use]
     pub fn in_alternate_screen(&self) -> bool {
-        self.vt.modes().contains(TermModes::ALT_SCREEN)
+        self.surface.vt_ref().modes().contains(TermModes::ALT_SCREEN)
     }
 
     /// Returns `true` when DEC private cursor visibility (`?25h`) is enabled.
     #[must_use]
     pub fn cursor_visible(&self) -> bool {
-        self.vt.modes().contains(TermModes::SHOW_CURSOR)
+        self.surface
+            .vt_ref()
+            .modes()
+            .contains(TermModes::SHOW_CURSOR)
     }
 
     /// Returns `true` when DEC bracketed paste mode (`?2004h`) is enabled.
     #[must_use]
     pub fn bracketed_paste(&self) -> bool {
-        self.vt.modes().contains(TermModes::BRACKETED_PASTE)
+        self.surface
+            .vt_ref()
+            .modes()
+            .contains(TermModes::BRACKETED_PASTE)
     }
 
     /// Returns `true` when X10/VT200 mouse click reporting (`?1000h`) is enabled.
     #[must_use]
     pub fn mouse_x10(&self) -> bool {
-        self.vt.modes().contains(TermModes::MOUSE_REPORT_CLICK)
+        self.surface
+            .vt_ref()
+            .modes()
+            .contains(TermModes::MOUSE_REPORT_CLICK)
     }
 
     /// Returns `true` when SGR extended mouse coordinate encoding (`?1006h`) is enabled.
     #[must_use]
     pub fn mouse_sgr(&self) -> bool {
-        self.vt.modes().contains(TermModes::SGR_MOUSE)
+        self.surface.vt_ref().modes().contains(TermModes::SGR_MOUSE)
     }
 
     /// Returns `true` when any TUI mouse reporting mode (`?1000`/`?1002`/`?1003`) is enabled.
     #[must_use]
     pub fn mouse_reporting_enabled(&self) -> bool {
-        self.vt.modes().intersects(TermModes::MOUSE_MODE)
+        self.surface
+            .vt_ref()
+            .modes()
+            .intersects(TermModes::MOUSE_MODE)
     }
 
     /// Returns `true` when alternate-screen mouse-wheel translation (`?1007h`) should emit
     /// cursor keys (`ArrowUp`/`ArrowDown`) instead of scrolling local scrollback.
     #[must_use]
     pub fn alternate_scroll_enabled(&self) -> bool {
-        let modes = self.vt.modes();
+        let modes = self.surface.vt_ref().modes();
         modes.contains(TermModes::ALT_SCREEN)
             && !modes.intersects(TermModes::MOUSE_MODE)
             && modes.contains(TermModes::ALTERNATE_SCROLL)
@@ -463,7 +589,7 @@ impl Vt100Screen {
     /// Active 0-based inclusive DECSTBM scroll region `(top, bottom)`.
     #[must_use]
     pub fn scroll_region(&self) -> (u16, u16) {
-        self.vt.scroll_region()
+        self.surface.vt_ref().scroll_region()
     }
 
     /// Encodes a mouse event at 0-based grid `(col_0, row_0)` for the PTY when mouse reporting is active.
@@ -508,176 +634,86 @@ impl Vt100Screen {
 
     /// Returns the active viewport cell selection, if any.
     #[must_use]
-    pub const fn selection(&self) -> Option<TerminalSelection> {
-        self.selection
+    pub fn selection(&self) -> Option<TerminalSelection> {
+        self.surface.selection()
     }
 
     /// Sets the active viewport cell selection, clamping endpoints to valid coordinates.
     pub fn set_selection(&mut self, selection: TerminalSelection) {
-        let max_row = self.vt.total_row_count().saturating_sub(1);
-        let max_col = self.cols().saturating_sub(1);
-        self.selection = Some(TerminalSelection {
-            anchor: (
-                selection.anchor.0.min(max_row),
-                selection.anchor.1.min(max_col),
-            ),
-            focus: (
-                selection.focus.0.min(max_row),
-                selection.focus.1.min(max_col),
-            ),
-        });
+        self.surface.set_selection(selection);
     }
 
     /// Clears the active viewport cell selection.
     pub fn clear_selection(&mut self) {
-        self.selection = None;
+        self.surface.clear_selection();
     }
 
     /// Maps a visible viewport row (`0..self.rows()`) to its absolute buffer row index.
     #[must_use]
     pub fn visible_row_to_abs(&self, row_idx: usize) -> Option<usize> {
-        self.vt.visible_row_to_abs(row_idx)
+        self.surface.vt_ref().visible_row_to_abs(row_idx)
     }
 
     /// Zero-copy visitation of every cell in 0-based visible row `vis_row`.
     pub fn visit_visible_row(&self, vis_row: usize, f: &mut dyn FnMut(CellView<'_>)) {
-        self.vt.visit_visible_row(vis_row, f);
-    }
-
-    /// Zero-copy visitation of every cell in absolute row `abs_row`.
-    pub(crate) fn visit_abs_row(&self, abs_row: usize, f: &mut dyn FnMut(CellView<'_>)) -> bool {
-        self.vt.visit_abs_row(abs_row, f)
+        self.surface.vt_ref().visit_visible_row(vis_row, f);
     }
 
     /// Extracts trimmed lines for the active viewport selection, joined by `\n`.
     #[must_use]
     pub fn selected_text(&self) -> Option<String> {
-        let sel = self.selection?;
-        let ((start_row, start_col), (end_row, end_col)) = sel.normalized();
-        let total_rows = self.vt.total_row_count();
-        if total_rows == 0 {
-            return None;
-        }
-        let max_row = total_rows - 1;
-        if start_row > max_row {
-            return None;
-        }
-        let first_row = start_row;
-        let last_row = end_row.min(max_row);
-        let cols = usize::from(self.cols());
-        if cols == 0 {
-            return None;
-        }
-        let mut out = String::new();
-        let mut content = false;
-
-        for abs_row in first_row..=last_row {
-            let c0 = if abs_row == first_row {
-                usize::from(start_col).min(cols.saturating_sub(1))
-            } else {
-                0
-            };
-            let c1 = if abs_row == last_row {
-                usize::from(end_col).min(cols.saturating_sub(1))
-            } else {
-                cols.saturating_sub(1)
-            };
-            let mut row_chars: Vec<(u8, char, Vec<char>, bool)> = Vec::with_capacity(cols);
-            if !self.vt.visit_abs_row(abs_row, &mut |cell| {
-                row_chars.push((
-                    cell.width,
-                    cell.ch,
-                    cell.zerowidth.to_vec(),
-                    cell.attrs.soft_wrap,
-                ));
-            }) || row_chars.is_empty()
-            {
-                continue;
-            }
-            let row_len = row_chars.len();
-            let c0 = c0.min(row_len.saturating_sub(1));
-            let c1 = c1.min(row_len.saturating_sub(1));
-            let wrapped = abs_row < last_row && row_chars[row_len - 1].3;
-            let start = if row_chars[c0].0 == 0 && c0 > 0 && row_chars[c0 - 1].0 == 2 {
-                c0 - 1
-            } else {
-                c0
-            };
-            if start > c1 {
-                continue;
-            }
-            let mut raw = String::new();
-            for item in &row_chars[start..=c1] {
-                if item.0 == 0 {
-                    continue;
-                }
-                raw.push(item.1);
-                for &zch in &item.2 {
-                    raw.push(zch);
-                }
-            }
-            content |= !raw.trim_end().is_empty();
-            out.push_str(if wrapped { &raw } else { raw.trim_end() });
-            if !wrapped && abs_row < last_row {
-                out.push('\n');
-            }
-        }
-        content.then_some(out)
+        self.surface.selected_text()
     }
 
     /// Returns up to `max_lines` most recent primary scrollback lines (oldest to newest),
     /// computed on demand directly from the VT grid.
     #[must_use]
     pub fn recent_scrollback_tail(&self, max_lines: usize) -> Vec<String> {
-        self.vt.recent_scrollback_tail(max_lines)
+        self.surface.vt_ref().recent_scrollback_tail(max_lines)
     }
 
     /// Materializes primary scrollback lines on demand from the VT grid.
     #[must_use]
     pub fn scrollback(&self) -> VecDeque<String> {
-        let len = self.vt.scrollback_len();
+        let len = self.surface.vt_ref().scrollback_len();
         if len == 0 {
             return VecDeque::new();
         }
-        self.vt.recent_scrollback_tail(len).into()
+        self.surface.vt_ref().recent_scrollback_tail(len).into()
     }
 
     /// Number of retained scrollback lines in the primary history buffer.
     #[must_use]
     pub fn scrollback_len(&self) -> usize {
-        self.vt.scrollback_len()
+        self.surface.vt_ref().scrollback_len()
     }
 
     /// Approximate retained scrollback memory footprint in bytes (capped at `MAX_VIEWER_SCROLLBACK_BYTES`).
     #[must_use]
     pub fn scrollback_bytes(&self) -> usize {
-        self.vt.scrollback_bytes()
+        self.surface.vt_ref().scrollback_bytes()
     }
 
     /// Current scrollback viewport offset (`0` = pinned to live bottom, `> 0` = scrolled up).
     #[must_use]
     pub fn scroll_offset(&self) -> usize {
-        self.vt.scroll_offset()
+        self.surface.vt_ref().scroll_offset()
     }
 
     /// Scrolls the viewport up (`delta > 0`) into scrollback or down (`delta < 0`) toward live bottom.
     pub fn scroll_lines(&mut self, delta: isize) {
-        self.vt.scroll_lines(delta);
+        self.surface.vt_mut().scroll_lines(delta);
     }
 
     /// Pins the terminal viewport back to the live bottom (`scroll_offset = 0`).
     pub fn scroll_to_bottom(&mut self) {
-        self.vt.scroll_to_bottom();
+        self.surface.vt_mut().scroll_to_bottom();
     }
 
     /// Clears visible grid contents, saved scrollback history, and selection on the primary
     /// screen, resetting DECSTBM and cursor to `(0, 0)`. No-op while alternate screen is active.
     pub fn clear_scrollback(&mut self) {
-        if self.in_alternate_screen() {
-            return;
-        }
-        self.vt.clear_scrollback();
-        self.selection = None;
+        self.surface.clear_scrollback();
     }
 
     /// Materializes visible row `row_idx` (`0..self.rows()`) on demand via [`Self::visit_visible_row`].
@@ -687,7 +723,7 @@ impl Vt100Screen {
             return None;
         }
         let mut out = Vec::with_capacity(usize::from(self.cols()));
-        self.vt.visit_visible_row(row_idx, &mut |view| {
+        self.surface.vt_ref().visit_visible_row(row_idx, &mut |view| {
             out.push(TerminalCell::from_view(view));
         });
         Some(out)
@@ -708,22 +744,18 @@ impl Vt100Screen {
 
     #[must_use]
     pub fn line_text(&self, row: u16) -> Option<String> {
-        self.vt.line_text(row)
+        self.surface.vt_ref().line_text(row)
     }
 
     /// Returns visible screen lines with trailing spaces preserved up to the cursor on the active line.
     #[must_use]
     pub fn visible_lines(&self) -> Vec<String> {
-        self.vt.visible_lines()
+        self.surface.vt_ref().visible_lines()
     }
 
     /// Resizes the VT100 grid with full reflow and scrollback preservation.
     pub fn resize(&mut self, cols: u16, rows: u16) -> Result<(), TerminalError> {
-        self.vt.resize(cols, rows)?;
-        if let Some(sel) = self.selection {
-            self.set_selection(sel);
-        }
-        Ok(())
+        self.surface.resize(cols, rows)
     }
 
     /// Feeds raw VT100/UTF-8 bytes from a PTY `socketpair` into the VT engine.
@@ -739,12 +771,9 @@ impl Vt100Screen {
     }
 
     fn feed_bytes_with_mode(&mut self, data: &[u8], mode: FeedMode) {
-        let was_alt = self.in_alternate_screen();
-        let prev_history = self.scrollback_len();
         let mut events = Vec::new();
-        self.vt.feed_bytes(data, mode, &mut events);
+        self.surface.feed_bytes(data, mode, &mut events);
         self.apply_vt_events(events);
-        self.reconcile_selection_after_mutation(was_alt, prev_history);
     }
 
     fn push_pty_reply(&mut self, bytes: &[u8]) {
@@ -767,13 +796,6 @@ impl Vt100Screen {
             }
         }
     }
-
-    fn reconcile_selection_after_mutation(&mut self, was_alt: bool, prev_history: usize) {
-        let now_alt = self.in_alternate_screen();
-        if was_alt != now_alt || (!now_alt && self.scrollback_len() < prev_history) {
-            self.selection = None;
-        }
-    }
 }
 
 /// Interactive VT100 terminal pane backed by an `owod` `stream.open` `AF_UNIX` `socketpair`.
@@ -783,6 +805,7 @@ pub struct PtyStreamTerminal {
     session_name: String,
     screen: Vt100Screen,
     transport: PtyTransport,
+    replay_decoder: ReplayFrameDecoder,
     last_resize: Option<ResizeRequest>,
     telemetry: TelemetryStripData,
     show_agent_gauges: bool,
@@ -805,6 +828,7 @@ impl PtyStreamTerminal {
             session_id,
             screen,
             transport: PtyTransport::new(),
+            replay_decoder: ReplayFrameDecoder::Live,
             last_resize: None,
             telemetry: TelemetryStripData::default(),
             show_agent_gauges: false,
@@ -825,6 +849,7 @@ impl PtyStreamTerminal {
             session_id,
             screen,
             transport: PtyTransport::new(),
+            replay_decoder: ReplayFrameDecoder::Live,
             last_resize: None,
             telemetry: TelemetryStripData::default(),
             show_agent_gauges: false,
@@ -841,6 +866,7 @@ impl PtyStreamTerminal {
             session_id,
             screen: Vt100Screen::default_80x24(),
             transport: PtyTransport::new(),
+            replay_decoder: ReplayFrameDecoder::Live,
             last_resize: None,
             telemetry: TelemetryStripData::default(),
             show_agent_gauges: false,
@@ -859,6 +885,7 @@ impl PtyStreamTerminal {
             session_id,
             screen: Vt100Screen::new(cols, rows)?,
             transport: PtyTransport::new(),
+            replay_decoder: ReplayFrameDecoder::Live,
             last_resize: None,
             telemetry: TelemetryStripData::default(),
             show_agent_gauges: false,
@@ -895,17 +922,67 @@ impl PtyStreamTerminal {
 
     /// Attaches a `stream.open` `socketpair` `UnixStream` in non-blocking mode for raw VT100 I/O.
     pub fn attach_stream(&mut self, stream: UnixStream) -> Result<(), TerminalError> {
+        self.attach_stream_with_decoder(stream, ReplayFrameDecoder::Live)
+    }
+
+    /// Attaches a `stream.open` `socketpair` `UnixStream` with an explicit [`ReplayFrameDecoder`]
+    /// (`pty-framed.<session_id>` `OWOR` v1 replay boundary or legacy raw stream).
+    pub fn attach_stream_with_decoder(
+        &mut self,
+        stream: UnixStream,
+        decoder: ReplayFrameDecoder,
+    ) -> Result<(), TerminalError> {
         self.transport.attach(stream)?;
-        let palette = self.screen.vt.palette();
+        let palette = self.screen.surface().vt_ref().palette();
+        let grid_rect = self.screen.surface().grid_content_rect();
         let mut fresh = Vt100Screen::new(self.screen.cols(), self.screen.rows())?;
-        fresh.vt.set_palette(palette);
+        fresh.surface_mut().vt_mut().set_palette(palette);
+        fresh.surface_mut().set_grid_content_rect(grid_rect);
         self.screen = fresh;
+        self.replay_decoder = decoder;
         Ok(())
     }
 
     pub fn detach_stream(&mut self) {
         self.transport.detach();
+        self.replay_decoder = ReplayFrameDecoder::Live;
         self.screen.clear_selection();
+    }
+
+    /// Borrows the Seam 2 [`OwOMetalSurface<AlacrittyVt>`] owning viewport interaction state.
+    #[must_use]
+    pub const fn surface(&self) -> &OwOMetalSurface<AlacrittyVt> {
+        self.screen.surface()
+    }
+
+    /// Mutably borrows the Seam 2 [`OwOMetalSurface<AlacrittyVt>`].
+    pub fn surface_mut(&mut self) -> &mut OwOMetalSurface<AlacrittyVt> {
+        self.screen.surface_mut()
+    }
+
+    /// Returns the exact `grid_content_rect` for `pane` given current offline-banner visibility.
+    #[must_use]
+    pub fn grid_content_rect(&self, pane: Rect) -> Rect {
+        let pane = sanitize_pane(pane);
+        terminal_viewport_layout(pane, self.is_offline_banner_visible()).grid_content_rect
+    }
+
+    /// Returns the exact logical cursor rectangle inside `pane` for IME candidate positioning.
+    #[must_use]
+    pub fn cursor_viewport_rect(&self, pane: Rect) -> Option<Rect> {
+        self.screen
+            .surface()
+            .cursor_viewport_rect_in_rect(self.grid_content_rect(pane))
+    }
+
+    /// Feeds raw bytes from a `pty-framed.<session_id>` stream through the active `OWOR` decoder,
+    /// routing the exact replay prefix into `FeedMode::Replay` and trailing live bytes into `FeedMode::Live`.
+    pub fn feed_framed_bytes(&mut self, data: &[u8]) -> Result<(), TerminalError> {
+        let screen = &mut self.screen;
+        self.replay_decoder.feed(data, &mut |mode, chunk| match mode {
+            FeedMode::Replay => screen.feed_replay_bytes(chunk),
+            FeedMode::Live => screen.feed_bytes(chunk),
+        })
     }
 
     /// Updates the RGB palette used by OSC 10/11/12/4 terminal color queries.
@@ -1033,7 +1110,7 @@ impl PtyStreamTerminal {
     }
 
     #[must_use]
-    pub const fn selection(&self) -> Option<TerminalSelection> {
+    pub fn selection(&self) -> Option<TerminalSelection> {
         self.screen.selection()
     }
 
@@ -1051,43 +1128,12 @@ impl PtyStreamTerminal {
     }
 
     /// Maps a logical viewport point inside `pane` to 0-based visible `(row, col)` grid coordinates
-    /// using the exact cell geometry of [`append_vt100_grid`].
+    /// using the exact cell geometry of [`OwOMetalSurface`].
     #[must_use]
     pub fn viewport_point_to_grid_cell(&self, pane: Rect, pt: (f64, f64)) -> Option<(u16, u16)> {
-        if !pt.0.is_finite() || !pt.1.is_finite() {
-            return None;
-        }
-        let pane = sanitize_pane(pane);
-        let vp = terminal_viewport_layout(pane, self.is_offline_banner_visible());
-        let content = vp.grid_content_rect;
-        let grid_x = content.x + TERM_PAD_X;
-        let grid_y = content.y + TERM_PAD_Y;
-        let grid_w = (content.width - TERM_PAD_X * 2.0).max(0.0);
-        let grid_bottom = content.y + content.height - TERM_PAD_Y;
-        let grid_h = (grid_bottom - grid_y).max(0.0);
-        if grid_w < TERM_CELL_WIDTH || grid_h < TERM_LINE_HEIGHT {
-            return None;
-        }
-
-        let vis_cols =
-            ((grid_w / TERM_CELL_WIDTH).floor() as usize).min(usize::from(self.screen.cols()));
-        let vis_rows =
-            ((grid_h / TERM_LINE_HEIGHT).floor() as usize).min(usize::from(self.screen.rows()));
-        if vis_cols == 0 || vis_rows == 0 {
-            return None;
-        }
-
-        let vis_row = if pt.1 <= grid_y {
-            0
-        } else {
-            (((pt.1 - grid_y) / TERM_LINE_HEIGHT).floor() as usize).min(vis_rows - 1) as u16
-        };
-        let col = if pt.0 <= grid_x {
-            0
-        } else {
-            (((pt.0 - grid_x) / TERM_CELL_WIDTH).floor() as usize).min(vis_cols - 1) as u16
-        };
-        Some((vis_row, col))
+        self.screen
+            .surface()
+            .point_to_grid_cell_in_rect(self.grid_content_rect(pane), pt)
     }
 
     /// Maps a logical viewport point inside `pane` to `(abs_row, col)` using the exact
@@ -1175,11 +1221,19 @@ impl PtyStreamTerminal {
             .transport
             .drain_readable(&mut coalesced, PTY_MAX_POLL_READ_BYTES);
         let total = coalesced.len();
+        let mut decode_err = None;
         if !coalesced.is_empty() {
-            self.screen.feed_bytes(&coalesced);
+            if let Err(err) = self.feed_framed_bytes(&coalesced) {
+                self.transport.detach();
+                self.replay_decoder = ReplayFrameDecoder::Live;
+                decode_err = Some(err);
+            }
         }
         let flushed_sync = self.screen.flush_expired_sync_update();
 
+        if let Some(err) = decode_err {
+            return Err(err);
+        }
         drain_res?;
         if self.transport.is_attached() {
             self.enqueue_screen_pty_replies();
@@ -1190,13 +1244,16 @@ impl PtyStreamTerminal {
         Ok(total.max(usize::from(flushed_sync)))
     }
 
-    /// Resizes the VT100 screen grid and records a [`ResizeRequest`] for `owo-ptyd`.
+    /// Resizes the VT100 screen grid and records a [`ResizeRequest`] (including pixel dims) for `owo-ptyd`.
     pub fn resize(&mut self, cols: u16, rows: u16) -> Result<ResizeRequest, TerminalError> {
         self.screen.resize(cols, rows)?;
+        let (xpixel, ypixel) = terminal_pixel_dims(cols, rows);
         let req = ResizeRequest {
             session_id: self.session_id.clone(),
             cols,
             rows,
+            xpixel,
+            ypixel,
         };
         self.last_resize = Some(req.clone());
         Ok(req)
@@ -1357,8 +1414,7 @@ impl PtyStreamTerminal {
             }
 
             if vp.grid_content_rect.width > 0.0 {
-                append_vt100_grid(
-                    &self.screen,
+                self.screen.surface().append_surface_scene_in_rect(
                     vp.grid_content_rect,
                     viewport_focused,
                     theme,
@@ -1407,12 +1463,6 @@ impl PtyStreamTerminal {
     }
 }
 
-const TERM_FONT_SIZE: f64 = 13.0;
-const TERM_LINE_HEIGHT: f64 = 21.0;
-// Exact `0xProto` monospace advance (`620 / 1000` em * `13.0px`) so cell bg quads and cursor align with CoreText glyphs.
-const TERM_CELL_WIDTH: f64 = 8.06;
-const TERM_PAD_X: f64 = 16.0;
-const TERM_PAD_Y: f64 = 14.0;
 // Fixed 2px inset keeps `terminal_reconnect` hit rect identical across Boring & Fun (§3.4).
 const FRAME_CONTENT_INSET: f64 = 2.0;
 const OFFLINE_BANNER_HEIGHT: f64 = 28.0;
@@ -1596,518 +1646,6 @@ fn append_offline_banner(
         align: TextAlign::Center,
         z_layer: Z_PANEL,
     });
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct ResolvedCellStyle {
-    fg: ColorRgba,
-    bg: Option<ColorRgba>,
-    bold: bool,
-    dim: bool,
-    italic: bool,
-    underline: bool,
-    strikethrough: bool,
-    has_hyperlink: bool,
-}
-
-fn effective_cell_style(
-    view: &CellView<'_>,
-    is_solid_block_cursor: bool,
-    theme: &ResolvedTheme,
-) -> ResolvedCellStyle {
-    let t = &theme.tokens;
-    let attrs = &view.attrs;
-    let underline = attrs.underline.is_underlined();
-    let has_hyperlink = view.hyperlink_uri.is_some();
-    if is_solid_block_cursor {
-        return ResolvedCellStyle {
-            fg: contrast_on(t.accent),
-            bg: None,
-            bold: attrs.bold,
-            dim: false,
-            italic: attrs.italic,
-            underline,
-            strikethrough: attrs.strikethrough,
-            has_hyperlink,
-        };
-    }
-    let default_fg = if has_hyperlink { t.accent } else { t.text };
-    let base_fg = attrs
-        .fg
-        .map_or(default_fg, |c| resolve_terminal_color(c, theme));
-    let base_bg = attrs.bg.map(|c| resolve_terminal_color(c, theme));
-    if attrs.inverse {
-        ResolvedCellStyle {
-            fg: base_bg.unwrap_or(t.term_bg),
-            bg: Some(base_fg),
-            bold: attrs.bold,
-            dim: attrs.dim,
-            italic: attrs.italic,
-            underline,
-            strikethrough: attrs.strikethrough,
-            has_hyperlink,
-        }
-    } else {
-        ResolvedCellStyle {
-            fg: base_fg,
-            bg: base_bg,
-            bold: attrs.bold,
-            dim: attrs.dim,
-            italic: attrs.italic,
-            underline,
-            strikethrough: attrs.strikethrough,
-            has_hyperlink,
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn push_cursor_quad(
-    scene: &mut RenderScene,
-    cursor_x: f64,
-    cursor_y: f64,
-    cursor_cols: f64,
-    grid_right: f64,
-    grid_bottom: f64,
-    accent: ColorRgba,
-    viewport_focused: bool,
-    shape: CursorShape,
-) {
-    if shape == CursorShape::Hidden {
-        return;
-    }
-    let cursor_w = (TERM_CELL_WIDTH * cursor_cols).min((grid_right - cursor_x).max(0.0));
-    if cursor_x + TERM_CELL_WIDTH <= grid_right
-        && cursor_w > 0.0
-        && cursor_y + TERM_LINE_HEIGHT <= grid_bottom
-    {
-        let effective_shape = if !viewport_focused && shape == CursorShape::Block {
-            CursorShape::HollowBlock
-        } else {
-            shape
-        };
-        let quad = match effective_shape {
-            CursorShape::Block => SceneQuad::new(
-                "terminal_cursor",
-                "decoration",
-                cursor_x,
-                cursor_y,
-                cursor_w,
-                TERM_LINE_HEIGHT,
-                accent,
-            )
-            .with_z_layer(Z_PANEL),
-            CursorShape::HollowBlock => SceneQuad::new(
-                "terminal_cursor",
-                "decoration",
-                cursor_x,
-                cursor_y,
-                cursor_w,
-                TERM_LINE_HEIGHT,
-                ColorRgba::rgba(0, 0, 0, 0),
-            )
-            .with_border(accent, 1.5)
-            .with_z_layer(Z_PANEL),
-            CursorShape::Beam => {
-                let color = if viewport_focused {
-                    accent
-                } else {
-                    ColorRgba::rgba(accent.r, accent.g, accent.b, 140)
-                };
-                SceneQuad::new(
-                    "terminal_cursor",
-                    "decoration",
-                    cursor_x,
-                    cursor_y,
-                    2.0,
-                    TERM_LINE_HEIGHT,
-                    color,
-                )
-                .with_z_layer(Z_PANEL)
-            }
-            CursorShape::Underline => {
-                let color = if viewport_focused {
-                    accent
-                } else {
-                    ColorRgba::rgba(accent.r, accent.g, accent.b, 140)
-                };
-                SceneQuad::new(
-                    "terminal_cursor",
-                    "decoration",
-                    cursor_x,
-                    cursor_y + TERM_LINE_HEIGHT - 2.0,
-                    cursor_w,
-                    2.0,
-                    color,
-                )
-                .with_z_layer(Z_PANEL)
-            }
-            CursorShape::Hidden => return,
-        };
-        scene.push_quad(quad);
-    }
-}
-
-struct ActiveRun {
-    start_col: usize,
-    end_col: usize,
-    style: ResolvedCellStyle,
-    hyperlink_uri: Option<String>,
-    text: String,
-    fallback_quad_cols: Vec<(usize, char)>,
-    /// Tracks the byte length and end column of the last non-blank character in a plain run
-    /// so trailing unstyled spaces are trimmed without allocating a shadow row buffer.
-    trimmed_text_len: usize,
-    trimmed_end_col: usize,
-}
-
-impl ActiveRun {
-    fn flush(
-        self,
-        row_idx: usize,
-        row_y: f64,
-        grid_x: f64,
-        grid_right: f64,
-        scene: &mut RenderScene,
-        hit_rects: &mut Vec<LayoutRect>,
-    ) {
-        let has_underline = self.style.underline || self.hyperlink_uri.is_some();
-        let preserve_trailing_spaces = self.style.bg.is_some()
-            || has_underline
-            || self.style.strikethrough
-            || self.hyperlink_uri.is_some();
-        let effective_end_col = if preserve_trailing_spaces {
-            self.end_col
-        } else {
-            self.trimmed_end_col
-        };
-        if effective_end_col <= self.start_col {
-            return;
-        }
-        let run_x = grid_x + (self.start_col as f64) * TERM_CELL_WIDTH;
-        let raw_w = ((effective_end_col - self.start_col) as f64) * TERM_CELL_WIDTH;
-        let clipped_w = raw_w.min((grid_right - run_x).max(0.0));
-
-        if let Some(bg_color) = self.style.bg {
-            if clipped_w > 0.0 {
-                scene.push_quad(
-                    SceneQuad::new(
-                        format!("term_bg_{row_idx}_{}", self.start_col),
-                        "decoration",
-                        run_x,
-                        row_y,
-                        clipped_w,
-                        TERM_LINE_HEIGHT,
-                        bg_color,
-                    )
-                    .with_z_layer(Z_PANEL),
-                );
-            }
-        }
-
-        for (fcol, fch) in self.fallback_quad_cols {
-            let fx = grid_x + (fcol as f64) * TERM_CELL_WIDTH;
-            let fw = TERM_CELL_WIDTH.min((grid_right - fx).max(0.0));
-            if fw > 0.0 {
-                let _ = render_glyph_fallback(
-                    fch,
-                    Rect::new(fx, row_y, fw, TERM_LINE_HEIGHT),
-                    self.style.fg,
-                    &format!("term_glyph_{row_idx}_{fcol}"),
-                    Z_PANEL,
-                    scene,
-                );
-            }
-        }
-
-        let mut text = self.text;
-        if !preserve_trailing_spaces && self.trimmed_text_len < text.len() {
-            text.truncate(self.trimmed_text_len);
-        }
-        if text.chars().any(|c| c != ' ') || has_underline || self.style.strikethrough {
-            let grid_style = CellGridStyle::new(TERM_CELL_WIDTH as f32)
-                .with_italic(self.style.italic)
-                .with_dim(self.style.dim)
-                .with_underline(has_underline)
-                .with_strikethrough(self.style.strikethrough);
-            scene.push_text(
-                SceneText::cell_grid(
-                    format!("term_run_{row_idx}_{}", self.start_col),
-                    Rect::new(run_x, row_y, clipped_w.max(1.0), TERM_LINE_HEIGHT),
-                    text,
-                    TERM_FONT_SIZE,
-                    self.style.bold,
-                    self.style.fg,
-                    grid_style,
-                )
-                .with_z_layer(Z_PANEL),
-            );
-        }
-
-        if let Some(uri) = self.hyperlink_uri {
-            if clipped_w > 0.0 {
-                let mut extra = serde_json::Map::new();
-                extra.insert("uri".into(), serde_json::Value::String(uri));
-                hit_rects.push(LayoutRect {
-                    id: format!("term_link_{row_idx}_{}", self.start_col),
-                    x: run_x,
-                    y: row_y,
-                    width: clipped_w,
-                    height: TERM_LINE_HEIGHT,
-                    kind: Some("hyperlink".into()),
-                    extra,
-                });
-            }
-        }
-    }
-}
-
-fn append_vt100_grid(
-    screen: &Vt100Screen,
-    rect: Rect,
-    viewport_focused: bool,
-    theme: &ResolvedTheme,
-    scene: &mut RenderScene,
-    hit_rects: &mut Vec<LayoutRect>,
-) {
-    let Rect {
-        x: inner_x,
-        y: content_y,
-        width: inner_w,
-        height: content_h,
-    } = rect;
-    let t = &theme.tokens;
-    let grid_x = inner_x + TERM_PAD_X;
-    let grid_y = content_y + TERM_PAD_Y;
-    let grid_w = inner_w - TERM_PAD_X * 2.0;
-    let grid_right = grid_x + grid_w;
-    let grid_bottom = content_y + content_h - TERM_PAD_Y;
-    if grid_w < TERM_CELL_WIDTH || grid_y + TERM_LINE_HEIGHT > grid_bottom {
-        return;
-    }
-
-    let row_count = usize::from(screen.rows());
-    let cur_state = screen.cursor_state();
-    let cur_row = cur_state.row.min(screen.rows().saturating_sub(1));
-    let cur_col = cur_state.col.min(screen.cols().saturating_sub(1));
-    let live_cursor = screen.scroll_offset() == 0;
-    let cursor_shape = cur_state.shape;
-    let show_cursor = live_cursor && cur_state.visible && cursor_shape != CursorShape::Hidden;
-    let solid_block_cursor = viewport_focused && cursor_shape == CursorShape::Block;
-
-    let is_empty_buffer = live_cursor
-        && !screen.in_alternate_screen()
-        && screen.scrollback_len() == 0
-        && {
-            let mut empty = true;
-            for idx in 0..row_count {
-                screen.visit_visible_row(idx, &mut |c| {
-                    if empty
-                        && (c.ch != ' '
-                            || !c.zerowidth.is_empty()
-                            || c.attrs.fg.is_some()
-                            || c.attrs.bg.is_some()
-                            || c.attrs.bold
-                            || c.attrs.dim
-                            || c.attrs.italic
-                            || c.attrs.underline.is_underlined()
-                            || c.attrs.strikethrough
-                            || c.attrs.inverse
-                            || c.hyperlink_uri.is_some())
-                    {
-                        empty = false;
-                    }
-                });
-                if !empty {
-                    break;
-                }
-            }
-            empty
-        };
-
-    if is_empty_buffer {
-        scene.push_text(SceneText {
-            id: "term_welcome_line".into(),
-            x: grid_x,
-            y: grid_y,
-            width: grid_w,
-            height: TERM_LINE_HEIGHT,
-            text: "$ waiting for owo-ptyd shell...".into(),
-            font_size: TERM_FONT_SIZE,
-            bold: false,
-            color: t.muted,
-            align: TextAlign::Left,
-            z_layer: Z_PANEL,
-        });
-        if show_cursor {
-            // Place the empty-state cursor on row 1 so it never collides with muted `$` on row 0.
-            push_cursor_quad(
-                scene,
-                grid_x,
-                grid_y + TERM_LINE_HEIGHT,
-                1.0,
-                grid_right,
-                grid_bottom,
-                t.accent,
-                viewport_focused,
-                cursor_shape,
-            );
-        }
-        return;
-    }
-
-    let normalized_sel = screen.selection().map(TerminalSelection::normalized);
-    let sel_color = ColorRgba::rgba(t.accent.r, t.accent.g, t.accent.b, 96);
-
-    for row_idx in 0..row_count {
-        let row_y = grid_y + (row_idx as f64) * TERM_LINE_HEIGHT;
-        if row_y + TERM_LINE_HEIGHT > grid_bottom {
-            break;
-        }
-
-        let is_cursor_row = show_cursor && row_idx == usize::from(cur_row);
-        let cursor_col_idx = usize::from(cur_col);
-        let cursor_is_wide = is_cursor_row && cur_state.wide;
-
-        let mut active_run: Option<ActiveRun> = None;
-        screen.visit_visible_row(row_idx, &mut |cell| {
-            let col = usize::from(cell.col);
-            let cell_x = grid_x + (col as f64) * TERM_CELL_WIDTH;
-            if cell_x >= grid_right {
-                return;
-            }
-            let is_cur = solid_block_cursor
-                && is_cursor_row
-                && (col == cursor_col_idx || (cursor_is_wide && col == cursor_col_idx + 1));
-            let style = effective_cell_style(&cell, is_cur, theme);
-
-            let style_matches = active_run.as_ref().is_some_and(|run| {
-                run.style == style && run.hyperlink_uri.as_deref() == cell.hyperlink_uri
-            });
-            if !style_matches {
-                if let Some(prev) = active_run.take() {
-                    prev.flush(row_idx, row_y, grid_x, grid_right, scene, hit_rects);
-                }
-                // Never start a text run on an orphaned wide continuation spacer or plain blank cell.
-                if cell.width == 0 {
-                    return;
-                }
-                let is_plain_blank = cell.ch == ' '
-                    && cell.zerowidth.is_empty()
-                    && !cell.attrs.hidden
-                    && style.bg.is_none()
-                    && !style.underline
-                    && !style.strikethrough
-                    && cell.hyperlink_uri.is_none()
-                    && !is_cur;
-                if is_plain_blank {
-                    return;
-                }
-                active_run = Some(ActiveRun {
-                    start_col: col,
-                    end_col: col,
-                    style,
-                    hyperlink_uri: cell.hyperlink_uri.map(str::to_owned),
-                    text: String::new(),
-                    fallback_quad_cols: Vec::new(),
-                    trimmed_text_len: 0,
-                    trimmed_end_col: col,
-                });
-            }
-
-            if let Some(run) = active_run.as_mut() {
-                run.end_col = col + 1;
-                if cell.width == 0 {
-                    return;
-                }
-                if cell.attrs.hidden {
-                    run.text.push(' ');
-                    if cell.width == 2 {
-                        run.text.push(' ');
-                    }
-                    return;
-                }
-                match classify_glyph_fallback(cell.ch) {
-                    GlyphFallback::RenderedQuads => {
-                        run.fallback_quad_cols.push((col, cell.ch));
-                        run.text.push(' ');
-                        run.trimmed_text_len = run.text.len();
-                        run.trimmed_end_col = col + usize::from(cell.width.max(1));
-                    }
-                    GlyphFallback::Substitute(sub) => {
-                        run.text.push(sub);
-                        if sub != ' ' {
-                            run.trimmed_text_len = run.text.len();
-                            run.trimmed_end_col = col + usize::from(cell.width.max(1));
-                        }
-                    }
-                    GlyphFallback::Native => {
-                        run.text.push(cell.ch);
-                        for &zch in cell.zerowidth {
-                            run.text.push(zch);
-                        }
-                        if cell.ch != ' ' || !cell.zerowidth.is_empty() {
-                            run.trimmed_text_len = run.text.len();
-                            run.trimmed_end_col = col + usize::from(cell.width.max(1));
-                        }
-                    }
-                }
-            }
-        });
-        if let Some(prev) = active_run.take() {
-            prev.flush(row_idx, row_y, grid_x, grid_right, scene, hit_rects);
-        }
-
-        if let Some(((s_row, s_col), (e_row, e_col))) = normalized_sel {
-            if let Some(abs_row) = screen.visible_row_to_abs(row_idx) {
-                if abs_row >= s_row && abs_row <= e_row {
-                    let c0 = if abs_row == s_row {
-                        usize::from(s_col)
-                    } else {
-                        0
-                    };
-                    let c1 = if abs_row == e_row {
-                        usize::from(e_col)
-                    } else {
-                        usize::from(screen.cols()).saturating_sub(1)
-                    };
-                    if c0 <= c1 {
-                        let sel_x = grid_x + (c0 as f64) * TERM_CELL_WIDTH;
-                        let sel_w = (((c1 - c0 + 1) as f64) * TERM_CELL_WIDTH)
-                            .min((grid_right - sel_x).max(0.0));
-                        if sel_x < grid_right && sel_w > 0.0 {
-                            scene.push_quad(
-                                SceneQuad::new(
-                                    format!("terminal_sel_{row_idx}"),
-                                    "decoration",
-                                    sel_x,
-                                    row_y,
-                                    sel_w,
-                                    TERM_LINE_HEIGHT,
-                                    sel_color,
-                                )
-                                .with_z_layer(Z_PANEL),
-                            );
-                        }
-                    }
-                }
-            }
-        }
-
-        if is_cursor_row {
-            push_cursor_quad(
-                scene,
-                grid_x + (cursor_col_idx as f64) * TERM_CELL_WIDTH,
-                row_y,
-                if cursor_is_wide { 2.0 } else { 1.0 },
-                grid_right,
-                grid_bottom,
-                t.accent,
-                viewport_focused,
-                cursor_shape,
-            );
-        }
-    }
 }
 
 #[derive(Clone, Copy)]
@@ -2378,7 +1916,7 @@ fn telemetry_gauge_color(pct: u8, base_tone: TelemetryTone, theme: &ResolvedThem
     }
 }
 
-fn contrast_on(bg: ColorRgba) -> ColorRgba {
+pub(crate) fn contrast_on(bg: ColorRgba) -> ColorRgba {
     let luma = 0.299 * f64::from(bg.r) + 0.587 * f64::from(bg.g) + 0.114 * f64::from(bg.b);
     if luma > 140.0 {
         ColorRgba::rgb(0x10, 0x14, 0x1c)

@@ -29,6 +29,7 @@ pub mod slot_canvas;
 pub mod terminal_input;
 mod terminal_link;
 pub mod terminal_pane;
+pub mod terminal_surface;
 pub mod terminal_vt;
 pub mod text_editor;
 pub mod top_bar;

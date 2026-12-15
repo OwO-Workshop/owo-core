@@ -638,25 +638,37 @@ fn wide_char_block_cursor_hidden_wide_and_visible_lines_alignment() -> TestResul
         cell_w
     );
 
+    let row0_wide_spans: Vec<_> = row0_wide
+        .iter_cell_grid_spans()
+        .ok_or("expected VT-authoritative CellGridSpans on wide glyph run")?
+        .collect();
+    assert_eq!(row0_wide_spans.len(), 1);
+    assert_eq!((row0_wide_spans[0].0.col, row0_wide_spans[0].0.width), (0, 2));
+
     let row0_a = scene
         .texts
         .iter()
         .find(|t| t.id == "term_run_0_2")
         .ok_or("row 0 trailing 'a' must start at col 2 (term_run_0_2), not shift left")?;
-    assert_eq!(row0_a.text, "a");
+    assert_eq!(row0_a.display_text(), "a");
     assert!(
         (row0_a.x - (row0_wide.x + cell_w * 2.0)).abs() < 0.5,
         "row 0 'a' must align at col 2"
     );
 
-    // Row 1: hidden wide glyph occupies 2 cells, so 'a' aligns at col 2.
+    // Row 1: hidden wide glyph occupies 2 cells, so 'a' aligns at col 2 via authoritative CellGridSpan.
     let row1_run = scene
         .texts
         .iter()
-        .find(|t| t.id.starts_with("term_run_1_") && t.text.contains('a'))
+        .find(|t| t.id.starts_with("term_run_1_") && t.display_text().contains('a'))
         .ok_or("missing row 1 run containing 'a'")?;
     let a_offset_cols = if row1_run.id == "term_run_1_0" {
-        row1_run.text.find('a').ok_or("missing 'a'")? as f64
+        let span = row1_run
+            .iter_cell_grid_spans()
+            .ok_or("expected authoritative spans on row 1")?
+            .find(|(_, g)| *g == "a")
+            .ok_or("missing 'a' span")?;
+        f64::from(span.0.col)
     } else {
         (row1_run.x - row0_wide.x) / cell_w
     };
@@ -1102,5 +1114,336 @@ fn seam1_selected_text_scrollback_clear_mid_sync_and_1col_resize_damage() -> Tes
     assert_eq!(narrow.take_damage(), VtDamage::Partial(Vec::new()));
     narrow.resize(2, 4)?;
     assert_eq!(narrow.take_damage(), VtDamage::Full);
+    Ok(())
+}
+
+#[test]
+fn seam2_owor_framed_replay_boundary_split_reads_and_invalid_header_fail_closed() -> TestResult {
+    use owo_mux::terminal_pane::{
+        ReplayFrameDecoder, PTY_REPLAY_HEADER_MAGIC, PTY_REPLAY_HEADER_VERSION,
+    };
+
+    let (client, mut peer) = UnixStream::pair()?;
+    peer.set_nonblocking(true)?;
+    let mut term = PtyStreamTerminal::new_empty("framed-1", 40, 8)?;
+    term.attach_stream_with_decoder(client, ReplayFrameDecoder::new_framed())?;
+
+    // Historical replay contains DA1, DSR, and stale OSC-52 clipboard write.
+    let replay_payload = b"old-line\r\n\x1b[c\x1b[6n\x1b]52;c;c3RhbGU=\x07";
+    let mut header = [0u8; 16];
+    header[0..4].copy_from_slice(PTY_REPLAY_HEADER_MAGIC);
+    header[4..8].copy_from_slice(&PTY_REPLAY_HEADER_VERSION.to_be_bytes());
+    header[8..16].copy_from_slice(&(replay_payload.len() as u64).to_be_bytes());
+
+    // Write header split across two reads to verify incremental OWOR framing.
+    peer.write_all(&header[..7])?;
+    let _ = term.poll_output()?;
+    peer.write_all(&header[7..])?;
+    peer.write_all(&replay_payload[..12])?;
+    let _ = term.poll_output()?;
+    peer.write_all(&replay_payload[12..])?;
+    let _ = term.poll_output()?;
+
+    assert_eq!(term.screen().line_text(0).as_deref(), Some("old-line"));
+    assert_eq!(term.take_pending_clipboard_store(), None);
+    assert!(
+        read_available(&mut peer)?.is_empty(),
+        "OWOR replay prefix must suppress DA1/DSR replies into live PTY"
+    );
+
+    // Byte replay_bytes + 1 is live: DSR MUST emit a reply!
+    peer.write_all(b"live\x1b[6n")?;
+    let _ = term.poll_output()?;
+    let live_reply = read_available(&mut peer)?;
+    assert!(
+        live_reply.starts_with(b"\x1b[") && live_reply.ends_with(b"R"),
+        "expected live DSR reply after replay boundary, got {live_reply:?}"
+    );
+
+    // Invalid OWOR magic, unsupported version, and oversized replay_bytes all fail closed; 0-byte replay enters Live directly.
+    for (label, hdr) in [
+        (
+            "bad-magic",
+            b"NOPE\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x04".to_vec(),
+        ),
+        (
+            "bad-version",
+            b"OWOR\x00\x00\x00\x02\x00\x00\x00\x00\x00\x00\x00\x04".to_vec(),
+        ),
+        (
+            "oversized-replay",
+            b"OWOR\x00\x00\x00\x01\x00\x00\x00\x00\x02\x00\x00\x00".to_vec(),
+        ),
+    ] {
+        let (bad_client, mut bad_peer) = UnixStream::pair()?;
+        let mut bad_term = PtyStreamTerminal::new_empty(label, 40, 8)?;
+        bad_term.attach_stream_with_decoder(bad_client, ReplayFrameDecoder::new_framed())?;
+        bad_peer.write_all(&hdr)?;
+        assert!(
+            bad_term.poll_output().is_err(),
+            "{label} OWOR header must fail closed"
+        );
+        assert!(!bad_term.is_attached());
+    }
+
+    let (zero_client, mut zero_peer) = UnixStream::pair()?;
+    zero_peer.set_nonblocking(true)?;
+    let mut zero_term = PtyStreamTerminal::new_empty("framed-zero", 40, 8)?;
+    zero_term.attach_stream_with_decoder(zero_client, ReplayFrameDecoder::new_framed())?;
+    zero_peer.write_all(b"OWOR\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x1b[6n")?;
+    let _ = zero_term.poll_output()?;
+    let zero_reply = read_available(&mut zero_peer)?;
+    assert!(
+        zero_reply.starts_with(b"\x1b[") && zero_reply.ends_with(b"R"),
+        "0-byte OWOR replay must enter Live immediately"
+    );
+    Ok(())
+}
+
+#[test]
+fn seam2_pixel_dims_styled_underlines_and_shell_ux_shortcuts() -> TestResult {
+    use owo_ctl::Clock;
+    use owo_mux::render_target::{ColorRgba, UnderlineStyle as RenderUnderlineStyle};
+    use owo_mux::terminal_pane::terminal_pixel_dims;
+    use owo_mux::terminal_surface::TerminalSurface;
+
+    // 1. ResizeRequest carries exact pixel dimensions for TIOCSWINSZ.
+    let mut term = PtyStreamTerminal::new_empty("px-1", 80, 24)?;
+    let req = term.resize(100, 30)?;
+    let (want_x, want_y) = terminal_pixel_dims(100, 30);
+    assert_eq!((req.xpixel, req.ypixel), (want_x, want_y));
+    assert!(req.xpixel > 700 && req.ypixel > 600);
+
+    // 2. Shell Cmd+F search (Cmd+G / Shift+Cmd+G / Esc), Cmd+A select-all, Cmd+Option+K clear,
+    //    hover URL underline, cursor_viewport_rect, and inline IME preedit.
+    let clock = ManualClock::new(10_000);
+    let mut shell = BoringShell::with_v16_demo_workspace();
+    shell
+        .terminal_mut()
+        .screen_mut()
+        .feed_bytes(
+            "\x1b[2J\x1b[H\x1b[4:3;58:2:220:60:90mwarn界\x1b[0m needle\r\nvisit https://owo.dev/mux\r\nneedle two"
+                .as_bytes(),
+        );
+
+    let (scene0, _) = shell.build_scene(1_440, 900, 1.0, clock.now_ms())?;
+    let warn_run = scene0
+        .texts
+        .iter()
+        .find(|t| t.id == "term_run_0_0")
+        .ok_or("missing styled term_run_0_0")?;
+    let cg = warn_run
+        .cell_grid_style()
+        .ok_or("missing CellGridStyle on term_run_0_0")?;
+    assert_eq!(cg.underline_style, RenderUnderlineStyle::Curly);
+    assert_eq!(cg.underline_color, Some(ColorRgba::rgb(220, 60, 90)));
+    assert!(warn_run.iter_cell_grid_spans().is_some());
+
+    // Hover over URL on row 1 -> emits term_link_hover_1_* underline quad.
+    let row1_run = scene0
+        .texts
+        .iter()
+        .find(|t| t.id.starts_with("term_run_1_"))
+        .ok_or("missing row 1 URL run")?;
+    let _ = shell.inject_batch(
+        &InjectBatchParams {
+            surface: Some("mux".into()),
+            events: vec![InjectEvent::PointerMove {
+                x: row1_run.x + 8.06 * 8.0,
+                y: row1_run.y + 10.0,
+            }],
+            extra: Default::default(),
+        },
+        &clock,
+    )?;
+    let (hover_scene, _) = shell.build_scene(1_440, 900, 1.0, clock.now_ms())?;
+    assert!(
+        hover_scene
+            .quads
+            .iter()
+            .any(|q| q.id.starts_with("term_link_hover_1_")),
+        "hovering URL must emit visible underline preview quad"
+    );
+
+    // Cmd+F opens search bar, typing finds both matches, Cmd+G cycles, Esc closes.
+    let _ = shell.inject_batch(
+        &InjectBatchParams {
+            surface: Some("mux".into()),
+            events: vec![
+                InjectEvent::KeyTap {
+                    key: "f".into(),
+                    modifiers: vec!["cmd".into()],
+                    count: 1,
+                },
+                InjectEvent::Text {
+                    text: "needle".into(),
+                },
+            ],
+            extra: Default::default(),
+        },
+        &clock,
+    )?;
+    assert!(shell.is_terminal_search_open());
+    assert_eq!(shell.terminal_search_query(), "needle");
+    assert_eq!(shell.terminal_search_match_summary(), (2, 2));
+
+    let _ = shell.inject_batch(
+        &InjectBatchParams {
+            surface: Some("mux".into()),
+            events: vec![InjectEvent::KeyTap {
+                key: "g".into(),
+                modifiers: vec!["cmd".into()],
+                count: 1,
+            }],
+            extra: Default::default(),
+        },
+        &clock,
+    )?;
+    assert_eq!(shell.terminal_search_match_summary(), (1, 2));
+
+    let _ = shell.inject_batch(
+        &InjectBatchParams {
+            surface: Some("mux".into()),
+            events: vec![InjectEvent::KeyTap {
+                key: "g".into(),
+                modifiers: vec!["cmd".into(), "shift".into()],
+                count: 1,
+            }],
+            extra: Default::default(),
+        },
+        &clock,
+    )?;
+    assert_eq!(shell.terminal_search_match_summary(), (2, 2));
+
+    let (search_scene, _) = shell.build_scene(1_440, 900, 1.0, clock.now_ms())?;
+    assert!(search_scene.quads.iter().any(|q| q.id == "term_search_bar"));
+    assert!(search_scene
+        .quads
+        .iter()
+        .any(|q| q.id.starts_with("term_search_active_")));
+
+    let _ = shell.inject_batch(
+        &InjectBatchParams {
+            surface: Some("mux".into()),
+            events: vec![InjectEvent::KeyTap {
+                key: "escape".into(),
+                modifiers: vec![],
+                count: 1,
+            }],
+            extra: Default::default(),
+        },
+        &clock,
+    )?;
+    assert!(!shell.is_terminal_search_open());
+
+    // Tab while search bar is open must NOT switch sessions; opening Command Palette closes search cleanly.
+    let sid_before = shell.left_rail().active_session_id().to_owned();
+    let _ = shell.inject_batch(
+        &InjectBatchParams {
+            surface: Some("mux".into()),
+            events: vec![
+                InjectEvent::KeyTap {
+                    key: "f".into(),
+                    modifiers: vec!["cmd".into()],
+                    count: 1,
+                },
+                InjectEvent::KeyTap {
+                    key: "tab".into(),
+                    modifiers: vec![],
+                    count: 1,
+                },
+                InjectEvent::KeyTap {
+                    key: "backspace".into(),
+                    modifiers: vec![],
+                    count: 1,
+                },
+            ],
+            extra: Default::default(),
+        },
+        &clock,
+    )?;
+    assert_eq!(shell.left_rail().active_session_id(), sid_before);
+    assert_eq!(shell.terminal_search_query(), "needl");
+    let _ = shell.inject_batch(
+        &InjectBatchParams {
+            surface: Some("mux".into()),
+            events: vec![InjectEvent::KeyTap {
+                key: "k".into(),
+                modifiers: vec!["cmd".into()],
+                count: 1,
+            }],
+            extra: Default::default(),
+        },
+        &clock,
+    )?;
+    assert!(!shell.is_terminal_search_open());
+    let _ = shell.inject_batch(
+        &InjectBatchParams {
+            surface: Some("mux".into()),
+            events: vec![InjectEvent::KeyTap {
+                key: "escape".into(),
+                modifiers: vec![],
+                count: 1,
+            }],
+            extra: Default::default(),
+        },
+        &clock,
+    )?;
+
+    // clear_hover() clears terminal link hover state and reports true.
+    let _ = shell.inject_batch(
+        &InjectBatchParams {
+            surface: Some("mux".into()),
+            events: vec![InjectEvent::PointerMove {
+                x: row1_run.x + 8.06 * 8.0,
+                y: row1_run.y + 10.0,
+            }],
+            extra: Default::default(),
+        },
+        &clock,
+    )?;
+    assert!(shell.clear_hover());
+    assert!(shell.terminal().surface().hovered_link().is_none());
+
+    // cursor_viewport_rect & inline IME preedit.
+    assert!(shell.cursor_viewport_rect().is_some());
+    shell.set_ime_preedit(Some("にほん".into()));
+    let (ime_scene, _) = shell.build_scene(1_440, 900, 1.0, clock.now_ms())?;
+    assert!(ime_scene
+        .texts
+        .iter()
+        .any(|t| t.id == "term_ime_preedit_text" && t.text == "にほん"));
+    shell.set_ime_preedit(None);
+
+    // Cmd+A selects all retained terminal text; Cmd+Option+K clears primary scrollback.
+    let _ = shell.inject_batch(
+        &InjectBatchParams {
+            surface: Some("mux".into()),
+            events: vec![InjectEvent::KeyTap {
+                key: "a".into(),
+                modifiers: vec!["cmd".into()],
+                count: 1,
+            }],
+            extra: Default::default(),
+        },
+        &clock,
+    )?;
+    let all = shell.copy_selection().ok_or("Cmd+A must select terminal text")?;
+    assert!(all.contains("warn界 needle") && all.contains("needle two"));
+
+    let _ = shell.inject_batch(
+        &InjectBatchParams {
+            surface: Some("mux".into()),
+            events: vec![InjectEvent::KeyTap {
+                key: "k".into(),
+                modifiers: vec!["cmd".into(), "alt".into()],
+                count: 1,
+            }],
+            extra: Default::default(),
+        },
+        &clock,
+    )?;
+    assert_eq!(shell.terminal().screen().scrollback_len(), 0);
+    assert_eq!(shell.copy_selection(), None);
     Ok(())
 }
