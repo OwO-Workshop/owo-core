@@ -165,7 +165,7 @@
     },
     {
       "service": "macros",
-      "source": "06d6d44fad3a44b1b4ab74cecc627b0d61e07196",
+      "source": "9c544668e8413a0374c007ee6870cacf9a2630b4",
       "human": "Macros Studio",
       "observable": "Bindings, pause state, default preset and emitted input",
       "actions": [
