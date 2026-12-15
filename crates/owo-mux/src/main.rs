@@ -1457,6 +1457,7 @@ mod macos_window {
             .lock()
         {
             guard.marked_text.clear();
+            guard.handled_keydown = true;
         }
     }
 
@@ -1520,9 +1521,15 @@ mod macos_window {
     unsafe extern "C" fn view_first_rect_for_character_range(
         this: NonNull<c_void>,
         _cmd: NonNull<c_void>,
-        _range: NSRange,
-        _actual_range: *mut NSRange,
+        range: NSRange,
+        actual_range: *mut NSRange,
     ) -> NSRect {
+        if !actual_range.is_null() {
+            // SAFETY: Valid nullable out-parameter provided by AppKit `NSTextInputClient`.
+            unsafe {
+                *actual_range = range;
+            }
+        }
         let zero = NSRect {
             origin: NSPoint { x: 0.0, y: 0.0 },
             size: NSSize {
@@ -1910,7 +1917,7 @@ mod macos_window {
                 .get()
                 .and_then(|s| s.lock().ok())
                 .is_some_and(|g| g.handled_keydown);
-            if handled {
+            if handled || has_marked {
                 return;
             }
         }
@@ -2132,6 +2139,12 @@ mod macos_window {
         );
     }
 
+    fn is_middle_mouse_button(ev: NonNull<c_void>) -> bool {
+        get_sel(c"buttonNumber")
+            .ok()
+            .is_some_and(|sel| unsafe { msg_send!(ev, sel => isize) } == 2)
+    }
+
     unsafe extern "C" fn view_other_mouse_down(
         this: NonNull<c_void>,
         _cmd: NonNull<c_void>,
@@ -2140,6 +2153,9 @@ mod macos_window {
         let Some(ev) = event else {
             return;
         };
+        if !is_middle_mouse_button(ev) {
+            return;
+        }
         let Some(pt) = convert_event_point(this, ev) else {
             return;
         };
@@ -2163,6 +2179,9 @@ mod macos_window {
         let Some(ev) = event else {
             return;
         };
+        if !is_middle_mouse_button(ev) {
+            return;
+        }
         let Some(pt) = convert_event_point(this, ev) else {
             return;
         };
@@ -2178,6 +2197,9 @@ mod macos_window {
         let Some(ev) = event else {
             return;
         };
+        if !is_middle_mouse_button(ev) {
+            return;
+        }
         let Some(pt) = convert_event_point(this, ev) else {
             return;
         };
@@ -2203,6 +2225,7 @@ mod macos_window {
         let Some(pt) = convert_event_point(this, ev) else {
             return;
         };
+        sync_shell_modifiers_from_event(ev);
         let Some(slot) = ACTIVE_MUX_UI.get() else {
             return;
         };
@@ -2610,6 +2633,12 @@ mod macos_window {
         _notif: Option<NonNull<c_void>>,
     ) {
         let _pool = AutoreleasePool::push();
+        if let Some(ime) = IME_STATE.get() {
+            if let Ok(mut guard) = ime.lock() {
+                guard.marked_text.clear();
+                guard.handled_keydown = false;
+            }
+        }
         if let Some(slot) = ACTIVE_MUX_UI.get() {
             if let Ok(mut guard) = slot.lock() {
                 if let Some(ref mut ui) = *guard {
@@ -2670,13 +2699,8 @@ mod macos_window {
                     let _ = ui.surface.sync_bounds_and_scale();
                     let (w, h) = ui.surface.logical_size();
                     if let Ok(mut rt) = ui.runtime.lock() {
-                        let (cols, rows) = ui
-                            .pending_resize
-                            .take()
-                            .map(|(c, r, _)| (c, r))
-                            .unwrap_or_else(|| {
-                                terminal_grid_for_viewport(w, h, rt.shell().right_panel().is_open)
-                            });
+                        ui.pending_resize = None;
+                        let (cols, rows) = rt.shell().terminal_grid_for_current_state(w, h);
                         if let Err(err) = rt.resize_active_terminal(cols, rows) {
                             eprintln!("owo-mux end-live-resize warning: {err}");
                         }
@@ -2759,9 +2783,19 @@ mod macos_window {
                                     ui.dirty = true;
                                 }
                             }
-                            if let Ok(bytes_read) = rt.poll_active_terminal() {
-                                if bytes_read > 0 {
-                                    ui.dirty = true;
+                            let was_attached = rt.shell().terminal().is_attached();
+                            match rt.poll_active_terminal() {
+                                Ok(bytes_read) => {
+                                    if bytes_read > 0
+                                        || rt.shell().terminal().is_attached() != was_attached
+                                    {
+                                        ui.dirty = true;
+                                    }
+                                }
+                                Err(_) => {
+                                    if rt.shell().terminal().is_attached() != was_attached {
+                                        ui.dirty = true;
+                                    }
                                 }
                             }
                             if let Some(clip_text) = rt.shell_mut().take_pending_clipboard_copy() {

@@ -2,6 +2,7 @@ use std::io::{ErrorKind, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::time::Duration;
 
+use owo_ctl::agent_profile::AgentActivitySignal;
 use owo_ctl::{InjectBatchParams, InjectEvent};
 use owo_mux::clock::ManualClock;
 use owo_mux::palette::{PaletteRegistry, DEFAULT_BORING_PALETTE, DEFAULT_FUN_BIOME};
@@ -445,5 +446,217 @@ fn shell_keyboard_focus_mouse_osc52_and_background_resize_sync() -> TestResult {
         );
     }
 
+    Ok(())
+}
+
+#[test]
+fn keyup_preserves_held_modifiers_emits_kitty_release_and_modal_blocks_ctrl() -> TestResult {
+    let clock = ManualClock::new(100);
+    let mut shell = BoringShell::default();
+    let (mux_stream, mut peer) = UnixStream::pair()?;
+    peer.set_nonblocking(true)?;
+    shell.attach_active_pty_stream(mux_stream)?;
+
+    // Enable Kitty DISAMBIGUATE_ESC_CODES (1) + REPORT_EVENT_TYPES (2) = flags 3.
+    shell.terminal_mut().screen_mut().feed_bytes(b"\x1b[>3u");
+
+    // Hold Shift, press + release 'a', verify Shift remains held after KeyUp('a'), then release Shift.
+    shell.inject_batch(
+        &batch(vec![
+            InjectEvent::KeyDown {
+                key: "Shift".into(),
+                modifiers: Vec::new(),
+            },
+            InjectEvent::KeyUp {
+                key: "a".into(),
+                modifiers: Vec::new(),
+            },
+        ]),
+        &clock,
+    )?;
+    assert!(
+        shell.shift_held(),
+        "KeyUp('a') must NOT clear held Shift modifier"
+    );
+    let wire = String::from_utf8(read_available(&mut peer)?)?;
+    assert!(
+        wire.contains("\x1b[97;2:3u"),
+        "expected Kitty REPORT_EVENT_TYPES Shift+'a' release (\\x1b[97;2:3u), got {wire:?}"
+    );
+    shell.inject_batch(
+        &batch(vec![InjectEvent::KeyUp {
+            key: "Shift".into(),
+            modifiers: Vec::new(),
+        }]),
+        &clock,
+    )?;
+    assert!(!shell.shift_held(), "KeyUp('Shift') must clear held Shift");
+
+    // Open Command Palette overlay via Cmd+K, then send Ctrl+C: must NOT leak 0x03 to the PTY.
+    shell.inject_batch(
+        &batch(vec![
+            InjectEvent::KeyTap {
+                key: "k".into(),
+                modifiers: vec!["cmd".into()],
+                count: 1,
+            },
+            InjectEvent::KeyTap {
+                key: "c".into(),
+                modifiers: vec!["ctrl".into()],
+                count: 1,
+            },
+        ]),
+        &clock,
+    )?;
+    assert_eq!(
+        read_available(&mut peer)?,
+        Vec::<u8>::new(),
+        "Ctrl+C while Command Palette modal is open must NOT leak to PTY"
+    );
+    Ok(())
+}
+
+#[test]
+fn synchronized_output_timeout_in_poll_output_marks_dirty() -> TestResult {
+    let (mux_stream, mut peer) = UnixStream::pair()?;
+    peer.set_nonblocking(true)?;
+    let mut term = PtyStreamTerminal::new_empty("sync-timeout-test", 40, 6)?;
+    term.attach_stream(mux_stream)?;
+
+    peer.write_all(b"\x1b[?2026h\x1b[2J\x1b[HAFTER_TIMEOUT")?;
+    assert!(term.poll_output()? > 0);
+    assert!(term.screen().is_synchronized_update_active());
+    assert_eq!(term.screen().line_text(0).as_deref(), Some(""));
+
+    // Wait past the 150ms safety timeout and poll with zero new socket bytes.
+    std::thread::sleep(Duration::from_millis(170));
+    let dirty_bytes = term.poll_output()?;
+    assert!(
+        dirty_bytes > 0,
+        "expired ?2026h safety flush in poll_output must return >0 so UI repaints"
+    );
+    assert!(!term.screen().is_synchronized_update_active());
+    assert_eq!(term.screen().line_text(0).as_deref(), Some("AFTER_TIMEOUT"));
+    Ok(())
+}
+
+#[test]
+fn passive_osc_hooks_title_cwd_agent_signal_and_osc8_past_1024_links() -> TestResult {
+    let mut screen = Vt100Screen::new(80, 12)?;
+    screen.feed_bytes(
+        b"\x1b]2;owo-pane-title\x07\x1b]7;file://localhost/tmp/owo-cwd\x07\x1b]21337;status=working\x07",
+    );
+    assert_eq!(screen.title(), Some("owo-pane-title"));
+    assert_eq!(screen.cwd(), Some("/tmp/owo-cwd"));
+    assert_eq!(screen.osc_agent_signal(), Some(AgentActivitySignal::Busy));
+
+    screen.feed_bytes(b"\x1b]7501;state=idle\x07");
+    assert_eq!(
+        screen.osc_agent_signal(),
+        Some(AgentActivitySignal::IdlePrompt)
+    );
+
+    // Emit 1,100 distinct OSC-8 hyperlinks (> 1,024 legacy cap) scrolling earlier ones off.
+    for i in 0..1_100usize {
+        let seq = format!("\x1b]8;;https://example.com/link-{i}\x07L{i}\x1b]8;;\x07\r\n");
+        screen.feed_bytes(seq.as_bytes());
+    }
+    let last_row = screen.cursor().0.saturating_sub(1);
+    assert_eq!(
+        screen.cell_hyperlink(last_row, 0),
+        Some("https://example.com/link-1099"),
+        "OSC-8 hyperlink resolution must not saturate after 1,024 historical links"
+    );
+    Ok(())
+}
+
+#[test]
+fn wide_char_block_cursor_hidden_wide_and_visible_lines_alignment() -> TestResult {
+    let registry = PaletteRegistry::new();
+    let theme = registry.resolve(
+        DisplayMode::Boring,
+        DEFAULT_BORING_PALETTE,
+        DEFAULT_FUN_BIOME,
+        false,
+    );
+    let mut term = PtyStreamTerminal::new_empty("wide-cursor", 40, 6)?;
+    // Row 0: wide '你' + 'a'; Row 1: hidden wide '你' + visible 'a'; Row 2: "界界x".
+    // Put solid block cursor back on (0, 0) over '你'.
+    term.screen_mut()
+        .feed_bytes("你a\r\n\x1b[8m你\x1b[28ma\r\n界界x\x1b[1;1H".as_bytes());
+
+    let visible = term.screen().visible_lines();
+    assert_eq!(
+        visible.get(2).map(String::as_str),
+        Some("界界x"),
+        "visible_lines must not truncate trailing ASCII after wide chars"
+    );
+
+    let mut scene = RenderScene::new(
+        1_440,
+        900,
+        1.0,
+        theme.tokens.bg,
+        theme.skin.clone(),
+        theme.mode,
+    );
+    let mut hits = Vec::new();
+    term.append_terminal_scene_with_focus(
+        Rect::new(304.0, 68.0, 784.0, 820.0),
+        &theme,
+        true,
+        &mut scene,
+        &mut hits,
+    );
+
+    let row0_wide = scene
+        .texts
+        .iter()
+        .find(|t| t.id == "term_run_0_0")
+        .ok_or("missing row 0 wide run")?;
+    let cell_w = f64::from(
+        row0_wide
+            .cell_grid_style()
+            .ok_or("expected CellGridStyle")?
+            .cell_advance(),
+    );
+    let cursor = scene
+        .quads
+        .iter()
+        .find(|q| q.id == "terminal_cursor")
+        .ok_or("missing terminal_cursor quad")?;
+    assert!(
+        cursor.width >= cell_w * 1.8,
+        "block cursor on wide glyph must span 2 cells (cursor.width={}, cell_w={})",
+        cursor.width,
+        cell_w
+    );
+
+    let row0_a = scene
+        .texts
+        .iter()
+        .find(|t| t.id == "term_run_0_2")
+        .ok_or("row 0 trailing 'a' must start at col 2 (term_run_0_2), not shift left")?;
+    assert_eq!(row0_a.text, "a");
+    assert!(
+        (row0_a.x - (row0_wide.x + cell_w * 2.0)).abs() < 0.5,
+        "row 0 'a' must align at col 2"
+    );
+
+    // Row 1: hidden wide glyph occupies 2 cells, so 'a' aligns at col 2.
+    let row1_run = scene
+        .texts
+        .iter()
+        .find(|t| t.id.starts_with("term_run_1_") && t.text.contains('a'))
+        .ok_or("missing row 1 run containing 'a'")?;
+    let a_offset_cols = if row1_run.id == "term_run_1_0" {
+        row1_run.text.find('a').ok_or("missing 'a'")? as f64
+    } else {
+        (row1_run.x - row0_wide.x) / cell_w
+    };
+    assert!(
+        (a_offset_cols - 2.0).abs() < 0.5,
+        "hidden wide glyph on row 1 must reserve 2 cells before 'a' (got {a_offset_cols})"
+    );
     Ok(())
 }

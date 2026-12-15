@@ -86,6 +86,9 @@ impl Vt100Screen {
     pub(crate) fn link_at(&self, row: u16, col: u16) -> Option<String> {
         let row = self.visible_row_to_abs(usize::from(row))?;
         let col = usize::from(col);
+        if let Some(uri) = self.cell_hyperlink_at_abs(row, col) {
+            return Some(uri);
+        }
         let row_cells = self.row_cells_at_abs(row)?;
         let cell = row_cells.get(col)?;
         if let Some(id) = cell.hyperlink_id {

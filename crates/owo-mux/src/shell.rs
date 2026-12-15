@@ -5058,18 +5058,20 @@ impl BoringShell {
     }
 
     pub fn poll_active_terminal(&mut self) -> Result<usize, TerminalError> {
-        let mut total = self.terminal.poll_output()?;
+        let active_res = self.terminal.poll_output();
         if let Some(clip) = self.terminal.take_pending_clipboard_store() {
             self.pending_clipboard_copy = Some(clip);
         }
+        let mut bg_total = 0usize;
         for term in self.session_terminals.values_mut() {
             if term.is_attached() {
                 if let Ok(n) = term.poll_output() {
-                    total = total.saturating_add(n);
+                    bg_total = bg_total.saturating_add(n);
                 }
+                let _ = term.take_pending_clipboard_store();
             }
         }
-        Ok(total)
+        active_res.map(|n| n.saturating_add(bg_total))
     }
 
     pub fn send_terminal_input(&mut self, bytes: &[u8]) -> Result<usize, TerminalError> {
@@ -10423,22 +10425,16 @@ impl BoringShell {
                 let norm = normalize_mods(modifiers);
                 let key_lower = key.to_ascii_lowercase();
                 let now = clock.now_ms();
-                if norm.iter().any(|m| m == "cmd") || key_lower == "cmd" {
+                if key_lower == "cmd" {
                     self.left_rail.cmd_held = false;
                 }
-                if norm.iter().any(|m| m == "shift") || key_lower == "shift" {
+                if key_lower == "shift" {
                     self.shift_held = false;
                 }
-                if norm.iter().any(|m| m == "alt")
-                    || key_lower == "alt"
-                    || key_lower == "option"
-                {
+                if matches!(key_lower.as_str(), "alt" | "option") {
                     self.alt_held = false;
                 }
-                if norm.iter().any(|m| m == "ctrl" || m == "control")
-                    || key_lower == "ctrl"
-                    || key_lower == "control"
-                {
+                if matches!(key_lower.as_str(), "ctrl" | "control") {
                     self.ctrl_held = false;
                 }
                 if self.terminal_pty_input_active()
@@ -10449,7 +10445,10 @@ impl BoringShell {
                         .term_mode()
                         .contains(TermMode::REPORT_EVENT_TYPES)
                 {
-                    let mods = TerminalModifiers::from_names(&norm);
+                    let mut mods = TerminalModifiers::from_names(&norm);
+                    mods.shift |= self.shift_held;
+                    mods.alt |= self.alt_held;
+                    mods.ctrl |= self.ctrl_held;
                     if let Some(tkey) = TerminalKey::from_name(&key_lower, mods.shift) {
                         if let Some(seq) = encode_key_event(
                             tkey,
@@ -11774,7 +11773,8 @@ impl BoringShell {
         self.terminal.set_theme_colors(&theme);
         if self.terminal_grid_for_current_state(vp_w, vp_h) != grid_before {
             let _ = self.sync_terminal_grid_for_current_viewport();
-        } else if self.terminal.is_attached() {
+        }
+        if self.terminal.is_attached() {
             let target_cols = self.terminal.screen().cols();
             let target_rows = self.terminal.screen().rows();
             if self.synced_pty_dims.get(&active).copied() != Some((target_cols, target_rows)) {
@@ -12757,7 +12757,7 @@ impl BoringShell {
                 ctrl: true,
                 super_key: false,
             };
-            if self.terminal.is_attached() {
+            if self.terminal_pty_input_active() {
                 if let Some(tkey) = TerminalKey::from_name(key, has_shift) {
                     if let Some(seq) = encode_key_event(
                         tkey,

@@ -55,6 +55,10 @@ const MAX_HYPERLINKS: usize = 1_024;
 /// Maximum OSC payload byte length accepted by the passive OSC observer and URI validator.
 const MAX_OSC_PAYLOAD_LEN: usize = 2_048;
 
+/// Cap on queued automated terminal query replies (`Event::PtyWrite` / color / size) to prevent
+/// unbounded memory growth if a noisy/detached PTY spams DSR/OSC queries.
+const MAX_PENDING_PTY_WRITES: usize = 64 * 1024;
+
 /// Fail-closed OSC-8 hyperlink URI validator.
 ///
 /// Permits only `http://`, `https://`, and `file://` URIs with safe RFC 3986 characters
@@ -133,88 +137,6 @@ pub fn parse_osc7_cwd(uri: &str) -> Option<String> {
     let slash_idx = after_scheme.find('/')?;
     let raw_path = after_scheme.get(slash_idx..)?;
     percent_decode_path(raw_path)
-}
-
-/// Returns the terminal grid column width (`0`, `1`, or `2`) for a Unicode scalar value
-/// without requiring external crate dependencies.
-#[must_use]
-pub const fn char_display_width(ch: char) -> u16 {
-    let cp = ch as u32;
-    if matches!(
-        cp,
-        0x0300..=0x036F
-            | 0x1AB0..=0x1AFF
-            | 0x1DC0..=0x1DFF
-            | 0x200B..=0x200F
-            | 0x20D0..=0x20FF
-            | 0xFE00..=0xFE0F
-            | 0xFE20..=0xFE2F
-            | 0x000E_0100..=0x000E_01EF
-    ) {
-        return 0;
-    }
-    if matches!(
-        cp,
-        0x1100..=0x115F
-            | 0x231A..=0x231B
-            | 0x2329..=0x232A
-            | 0x23E9..=0x23F3
-            | 0x23F8..=0x23FA
-            | 0x25FD..=0x25FE
-            | 0x2614..=0x2615
-            | 0x2648..=0x2653
-            | 0x267F
-            | 0x2693
-            | 0x26A1
-            | 0x26AA..=0x26AB
-            | 0x26BD..=0x26BE
-            | 0x26C4..=0x26C5
-            | 0x26CE
-            | 0x26D4
-            | 0x26EA
-            | 0x26F2..=0x26F3
-            | 0x26F5
-            | 0x26FA
-            | 0x26FD
-            | 0x2705
-            | 0x270A..=0x270B
-            | 0x2728
-            | 0x274C
-            | 0x274E
-            | 0x2753..=0x2755
-            | 0x2757
-            | 0x2795..=0x2797
-            | 0x27B0
-            | 0x27BF
-            | 0x2B1B..=0x2B1C
-            | 0x2B50
-            | 0x2B55
-            | 0x2E80..=0x303E
-            | 0x3041..=0x33FF
-            | 0x3400..=0x4DBF
-            | 0x4E00..=0xA4CF
-            | 0xA960..=0xA97F
-            | 0xAC00..=0xD7A3
-            | 0xF900..=0xFAFF
-            | 0xFE10..=0xFE19
-            | 0xFE30..=0xFE6F
-            | 0xFF01..=0xFF60
-            | 0xFFE0..=0xFFE6
-            | 0x0001_F004
-            | 0x0001_F0CF
-            | 0x0001_F18E
-            | 0x0001_F191..=0x0001_F19A
-            | 0x0001_F200..=0x0001_F2FF
-            | 0x0001_F300..=0x0001_F64F
-            | 0x0001_F680..=0x0001_F6FF
-            | 0x0001_F900..=0x0001_F9FF
-            | 0x0001_FA70..=0x0001_FAFF
-            | 0x0002_0000..=0x0002_FFFD
-            | 0x0003_0000..=0x0003_FFFD
-    ) {
-        return 2;
-    }
-    1
 }
 
 fn finite_or_zero(v: f64) -> f64 {
@@ -492,60 +414,12 @@ impl PaletteRgbSnapshot {
 
     fn from_theme(theme: &ResolvedTheme) -> Self {
         let t = &theme.tokens;
-        let ansi = [
-            Rgb {
-                r: 0x18,
-                g: 0x1c,
-                b: 0x24,
-            },
-            Self::rgba_to_rgb(t.err),
-            Self::rgba_to_rgb(t.ok),
-            Self::rgba_to_rgb(t.warn),
-            Self::rgba_to_rgb(t.accent),
-            Rgb {
-                r: 0xc0,
-                g: 0x84,
-                b: 0xfc,
-            },
-            Self::rgba_to_rgb(t.accent_2),
-            Self::rgba_to_rgb(t.text),
-            Self::rgba_to_rgb(t.muted),
-            Rgb {
-                r: 0xff,
-                g: 0x8a,
-                b: 0x8a,
-            },
-            Rgb {
-                r: 0x6e,
-                g: 0xe7,
-                b: 0xb7,
-            },
-            Rgb {
-                r: 0xfd,
-                g: 0xe0,
-                b: 0x47,
-            },
-            Rgb {
-                r: 0x7d,
-                g: 0xa8,
-                b: 0xf8,
-            },
-            Rgb {
-                r: 0xd8,
-                g: 0xb4,
-                b: 0xfe,
-            },
-            Rgb {
-                r: 0x67,
-                g: 0xe8,
-                b: 0xf9,
-            },
-            Rgb {
-                r: 0xff,
-                g: 0xff,
-                b: 0xff,
-            },
-        ];
+        let ansi = std::array::from_fn(|i| {
+            Self::rgba_to_rgb(resolve_terminal_color(
+                TerminalColor::Indexed(i as u8),
+                theme,
+            ))
+        });
         Self {
             fg: Self::rgba_to_rgb(t.text),
             bg: Self::rgba_to_rgb(t.term_bg),
@@ -562,19 +436,7 @@ impl PaletteRgbSnapshot {
         }
         match index {
             0..=15 => self.ansi[index],
-            16..=231 => {
-                let n = (index - 16) as u8;
-                let cube = |v: u8| if v == 0 { 0 } else { 55 + v * 40 };
-                Rgb {
-                    r: cube(n / 36),
-                    g: cube((n % 36) / 6),
-                    b: cube(n % 6),
-                }
-            }
-            232..=255 => {
-                let v = 8 + ((index - 232) as u8) * 10;
-                Rgb { r: v, g: v, b: v }
-            }
+            16..=255 => Self::rgba_to_rgb(resolve_xterm_256_color(index as u8)),
             256 => self.fg,
             257 => self.bg,
             258 => self.cursor,
@@ -1154,6 +1016,8 @@ impl Vt100Screen {
     /// Immediately flushes any buffered `?2026h` synchronized update bytes to the screen grid.
     pub fn force_flush_sync_update(&mut self) {
         if self.processor.sync_timeout().sync_timeout().is_some() {
+            let was_alt = self.in_alternate_screen();
+            let prev_history = self.term.grid().history_size();
             let mut handler = MuxTermHandler {
                 term: &mut self.term,
                 scroll_top: &mut self.scroll_top,
@@ -1162,7 +1026,16 @@ impl Vt100Screen {
             };
             self.processor.stop_sync(&mut handler);
             self.drain_term_events();
-            self.sync_caches(false);
+            let now_alt = self.in_alternate_screen();
+            let mut force_full_sb = false;
+            if was_alt != now_alt {
+                self.selection = None;
+                force_full_sb = !now_alt;
+            } else if !now_alt && self.term.grid().history_size() < prev_history {
+                self.selection = None;
+                force_full_sb = true;
+            }
+            self.sync_caches(force_full_sb);
         }
     }
 
@@ -1217,6 +1090,19 @@ impl Vt100Screen {
             .iter()
             .find(|u| u.as_str() == link.uri())
             .map(String::as_str)
+    }
+
+    /// Returns the validated OSC-8 hyperlink URI directly from `alacritty_terminal`'s cell at
+    /// absolute row `abs_row` and column `col` (including scrollback rows outside the viewport).
+    pub(crate) fn cell_hyperlink_at_abs(&self, abs_row: usize, col: usize) -> Option<String> {
+        let line = self.grid_line_for_abs(abs_row)?;
+        let grid_row = &self.term.grid()[line];
+        if col >= usize::from(self.cols).min(grid_row.len()) {
+            return None;
+        }
+        grid_row[Column(col)]
+            .hyperlink()
+            .map(|link| link.uri().to_owned())
     }
 
     /// Returns the validated OSC-8 hyperlink URI attached to visible viewport cell `(vis_row, col)`.
@@ -1554,15 +1440,11 @@ impl Vt100Screen {
         self.viewport_cache.clone()
     }
 
-    #[must_use]
-    pub fn line_text(&self, row: u16) -> Option<String> {
-        if row >= self.rows {
-            return None;
-        }
-        let grid_row = &self.term.grid()[Line(i32::from(row))];
-        let cols = usize::from(self.cols).min(grid_row.len());
+    fn format_grid_line_range(&self, line: Line, end_col: usize) -> String {
+        let grid_row = &self.term.grid()[line];
+        let limit = end_col.min(usize::from(self.cols)).min(grid_row.len());
         let mut raw = String::new();
-        for c in 0..cols {
+        for c in 0..limit {
             let cell = &grid_row[Column(c)];
             if cell
                 .flags
@@ -1577,7 +1459,19 @@ impl Vt100Screen {
                 }
             }
         }
-        Some(raw.trim_end().to_owned())
+        raw
+    }
+
+    #[must_use]
+    pub fn line_text(&self, row: u16) -> Option<String> {
+        if row >= self.rows {
+            return None;
+        }
+        Some(
+            self.format_grid_line_range(Line(i32::from(row)), usize::from(self.cols))
+                .trim_end()
+                .to_owned(),
+        )
     }
 
     /// Returns visible screen lines with trailing spaces preserved up to the cursor on the active line.
@@ -1587,48 +1481,31 @@ impl Vt100Screen {
         let cols = usize::from(self.cols);
         (0..usize::from(self.rows))
             .map(|row_idx| {
-                let grid_row = &self.term.grid()[Line(row_idx as i32)];
-                let row_len = cols.min(grid_row.len());
-                let mut raw = String::new();
-                for c in 0..row_len {
-                    let cell = &grid_row[Column(c)];
-                    if cell.flags.intersects(
-                        AlacFlags::WIDE_CHAR_SPACER | AlacFlags::LEADING_WIDE_CHAR_SPACER,
-                    ) {
-                        continue;
-                    }
-                    raw.push(cell.c);
-                    if let Some(zw) = cell.zerowidth() {
-                        for &zch in zw {
-                            raw.push(zch);
-                        }
-                    }
-                }
+                let line = Line(row_idx as i32);
                 if row_idx == usize::from(cur_row) {
-                    let trimmed = raw.trim_end();
-                    let min_len = usize::from(cur_col).min(row_len);
-                    if trimmed.chars().count() >= min_len {
-                        trimmed.to_owned()
-                    } else {
-                        let mut up_to_cursor = String::new();
-                        for c in 0..min_len {
+                    let grid_row = &self.term.grid()[line];
+                    let row_len = cols.min(grid_row.len());
+                    let last_non_space_col = (0..row_len)
+                        .rev()
+                        .find(|&c| {
                             let cell = &grid_row[Column(c)];
-                            if cell.flags.intersects(
+                            !cell.flags.intersects(
                                 AlacFlags::WIDE_CHAR_SPACER | AlacFlags::LEADING_WIDE_CHAR_SPACER,
-                            ) {
-                                continue;
-                            }
-                            up_to_cursor.push(cell.c);
-                            if let Some(zw) = cell.zerowidth() {
-                                for &zch in zw {
-                                    up_to_cursor.push(zch);
-                                }
-                            }
-                        }
-                        up_to_cursor
+                            ) && (cell.c != ' ' || cell.zerowidth().is_some_and(|z| !z.is_empty()))
+                        })
+                        .map_or(0, |c| c + 1);
+                    let min_col = usize::from(cur_col).min(row_len);
+                    if last_non_space_col >= min_col {
+                        self.format_grid_line_range(line, row_len)
+                            .trim_end()
+                            .to_owned()
+                    } else {
+                        self.format_grid_line_range(line, min_col)
                     }
                 } else {
-                    raw.trim_end().to_owned()
+                    self.format_grid_line_range(line, cols)
+                        .trim_end()
+                        .to_owned()
                 }
             })
             .collect()
@@ -1707,6 +1584,12 @@ impl Vt100Screen {
         }
     }
 
+    fn push_pty_reply(&mut self, bytes: &[u8]) {
+        if self.pending_pty_writes.len().saturating_add(bytes.len()) <= MAX_PENDING_PTY_WRITES {
+            self.pending_pty_writes.extend(bytes);
+        }
+    }
+
     fn drain_term_events(&mut self) {
         let drained: Vec<AlacEvent> = match self.events.lock() {
             Ok(mut guard) => guard.drain(..).collect(),
@@ -1715,12 +1598,12 @@ impl Vt100Screen {
         for event in drained {
             match event {
                 AlacEvent::PtyWrite(text) => {
-                    self.pending_pty_writes.extend(text.into_bytes());
+                    self.push_pty_reply(text.as_bytes());
                 }
                 AlacEvent::ColorRequest(index, formatter) => {
                     let rgb = self.palette.resolve_index(index, self.term.colors());
                     let reply = formatter(rgb);
-                    self.pending_pty_writes.extend(reply.into_bytes());
+                    self.push_pty_reply(reply.as_bytes());
                 }
                 AlacEvent::TextAreaSizeRequest(formatter) => {
                     let ws = AlacWindowSize {
@@ -1730,7 +1613,7 @@ impl Vt100Screen {
                         cell_height: TERM_LINE_HEIGHT.round() as u16,
                     };
                     let reply = formatter(ws);
-                    self.pending_pty_writes.extend(reply.into_bytes());
+                    self.push_pty_reply(reply.as_bytes());
                 }
                 AlacEvent::Title(title) => {
                     self.title = Some(title);
@@ -1809,52 +1692,57 @@ impl Vt100Screen {
         } else {
             self.term.grid().display_offset()
         };
-        let mut next_vp = Vec::with_capacity(rows);
+        // Rebuild the visible hyperlink intern table per viewport sync so long sessions
+        // with >1,024 distinct historical URIs never permanently saturate.
+        self.hyperlinks.clear();
+        if self.viewport_cache.len() != rows {
+            self.viewport_cache
+                .resize_with(rows, || vec![TerminalCell::default(); cols]);
+        }
         let mut uris_to_intern: Vec<(usize, usize, String)> = Vec::new();
         for vis_row in 0..rows {
             let line = Line(vis_row as i32 - offset as i32);
             let grid_row = &self.term.grid()[line];
             let row_len = cols.min(grid_row.len());
-            let mut out_row = vec![TerminalCell::default(); cols];
             for c in 0..row_len {
                 let cell = &grid_row[Column(c)];
                 if let Some(link) = cell.hyperlink() {
                     uris_to_intern.push((vis_row, c, link.uri().to_owned()));
                 }
-                out_row[c] = self.convert_cell(cell, None);
+                let converted = self.convert_cell(cell, None);
+                if let Some(out_row) = self.viewport_cache.get_mut(vis_row) {
+                    if out_row.len() != cols {
+                        out_row.resize(cols, TerminalCell::default());
+                    }
+                    if let Some(slot) = out_row.get_mut(c) {
+                        *slot = converted;
+                    }
+                }
             }
-            next_vp.push(out_row);
+            if row_len < cols {
+                if let Some(out_row) = self.viewport_cache.get_mut(vis_row) {
+                    if out_row.len() != cols {
+                        out_row.resize(cols, TerminalCell::default());
+                    }
+                    for slot in out_row.iter_mut().skip(row_len) {
+                        *slot = TerminalCell::default();
+                    }
+                }
+            }
         }
         for (r, c, uri) in uris_to_intern {
             if let Some(id) = self.intern_hyperlink(&uri) {
-                if let Some(cell) = next_vp.get_mut(r).and_then(|row| row.get_mut(c)) {
+                if let Some(cell) = self.viewport_cache.get_mut(r).and_then(|row| row.get_mut(c)) {
                     cell.hyperlink_id = Some(id);
                 }
             }
         }
-        self.viewport_cache = next_vp;
     }
 
     fn format_grid_line_text(&self, line: Line) -> String {
-        let grid_row = &self.term.grid()[line];
-        let cols = usize::from(self.cols).min(grid_row.len());
-        let mut raw = String::new();
-        for c in 0..cols {
-            let cell = &grid_row[Column(c)];
-            if cell
-                .flags
-                .intersects(AlacFlags::WIDE_CHAR_SPACER | AlacFlags::LEADING_WIDE_CHAR_SPACER)
-            {
-                continue;
-            }
-            raw.push(cell.c);
-            if let Some(zw) = cell.zerowidth() {
-                for &zch in zw {
-                    raw.push(zch);
-                }
-            }
-        }
-        raw.trim_end().to_owned()
+        self.format_grid_line_range(line, usize::from(self.cols))
+            .trim_end()
+            .to_owned()
     }
 
     fn sync_caches(&mut self, force_full_scrollback: bool) {
@@ -2337,8 +2225,8 @@ impl PtyStreamTerminal {
     /// `Event::PtyWrite` terminal query replies.
     pub fn poll_output(&mut self) -> Result<usize, TerminalError> {
         if self.stream.is_none() {
-            let _ = self.screen.flush_expired_sync_update();
-            return Ok(0);
+            let flushed_sync = self.screen.flush_expired_sync_update();
+            return Ok(usize::from(flushed_sync));
         }
         self.enqueue_screen_pty_replies();
         if !self.outbound_queue.is_empty() {
@@ -2375,7 +2263,7 @@ impl PtyStreamTerminal {
                 }
             }
         }
-        let _ = self.screen.flush_expired_sync_update();
+        let flushed_sync = self.screen.flush_expired_sync_update();
 
         if eof {
             self.stream = None;
@@ -2391,7 +2279,7 @@ impl PtyStreamTerminal {
                 let _ = self.flush_outbound()?;
             }
         }
-        Ok(total)
+        Ok(total.max(usize::from(flushed_sync)))
     }
 
     /// Resizes the VT100 screen grid and records a [`ResizeRequest`] for `owo-ptyd`.
@@ -2923,6 +2811,7 @@ fn push_cursor_quad(
     scene: &mut RenderScene,
     cursor_x: f64,
     cursor_y: f64,
+    cursor_cols: f64,
     grid_right: f64,
     grid_bottom: f64,
     accent: ColorRgba,
@@ -2932,7 +2821,11 @@ fn push_cursor_quad(
     if shape == CursorShape::Hidden {
         return;
     }
-    if cursor_x + TERM_CELL_WIDTH <= grid_right && cursor_y + TERM_LINE_HEIGHT <= grid_bottom {
+    let cursor_w = (TERM_CELL_WIDTH * cursor_cols).min((grid_right - cursor_x).max(0.0));
+    if cursor_x + TERM_CELL_WIDTH <= grid_right
+        && cursor_w > 0.0
+        && cursor_y + TERM_LINE_HEIGHT <= grid_bottom
+    {
         let effective_shape = if !viewport_focused && shape == CursorShape::Block {
             CursorShape::HollowBlock
         } else {
@@ -2944,7 +2837,7 @@ fn push_cursor_quad(
                 "decoration",
                 cursor_x,
                 cursor_y,
-                TERM_CELL_WIDTH,
+                cursor_w,
                 TERM_LINE_HEIGHT,
                 accent,
             )
@@ -2954,7 +2847,7 @@ fn push_cursor_quad(
                 "decoration",
                 cursor_x,
                 cursor_y,
-                TERM_CELL_WIDTH,
+                cursor_w,
                 TERM_LINE_HEIGHT,
                 ColorRgba::rgba(0, 0, 0, 0),
             )
@@ -2988,7 +2881,7 @@ fn push_cursor_quad(
                     "decoration",
                     cursor_x,
                     cursor_y + TERM_LINE_HEIGHT - 2.0,
-                    TERM_CELL_WIDTH,
+                    cursor_w,
                     2.0,
                     color,
                 )
@@ -3074,6 +2967,7 @@ fn append_vt100_grid(
                 scene,
                 grid_x,
                 grid_y + TERM_LINE_HEIGHT,
+                1.0,
                 grid_right,
                 grid_bottom,
                 t.accent,
@@ -3098,6 +2992,9 @@ fn append_vt100_grid(
 
         let is_cursor_row = show_cursor && row_idx == usize::from(cur_row);
         let cursor_col_idx = usize::from(cur_col);
+        let cursor_is_wide = is_cursor_row
+            && cursor_col_idx + 1 < row_cells.len()
+            && row_cells[cursor_col_idx + 1].wide_continuation;
         let last_non_trivial = row_cells
             .iter()
             .rposition(|c| {
@@ -3113,11 +3010,18 @@ fn append_vt100_grid(
 
         let mut col = 0usize;
         while col < last_non_trivial {
+            // Never start a text run on an orphaned wide continuation spacer.
+            if row_cells[col].wide_continuation {
+                col += 1;
+                continue;
+            }
             let run_x = grid_x + (col as f64) * TERM_CELL_WIDTH;
             if run_x >= grid_right {
                 break;
             }
-            let first_cursor = solid_block_cursor && is_cursor_row && col == cursor_col_idx;
+            let first_cursor = solid_block_cursor
+                && is_cursor_row
+                && (col == cursor_col_idx || (cursor_is_wide && col == cursor_col_idx + 1));
             let first_alac = screen.viewport_alac_cell(row_idx, col);
             let style = effective_cell_style(
                 &row_cells[col],
@@ -3135,7 +3039,9 @@ fn append_vt100_grid(
                 if cell_x >= grid_right {
                     break;
                 }
-                let is_cur = solid_block_cursor && is_cursor_row && col == cursor_col_idx;
+                let is_cur = solid_block_cursor
+                    && is_cursor_row
+                    && (col == cursor_col_idx || (cursor_is_wide && col == cursor_col_idx + 1));
                 let cell = &row_cells[col];
                 let alac_cell = screen.viewport_alac_cell(row_idx, col);
                 if col > start_col
@@ -3149,6 +3055,9 @@ fn append_vt100_grid(
                 }
                 if cell.hidden {
                     text.push(' ');
+                    if col + 1 < row_cells.len() && row_cells[col + 1].wide_continuation {
+                        text.push(' ');
+                    }
                     col += 1;
                     continue;
                 }
@@ -3291,6 +3200,7 @@ fn append_vt100_grid(
                 scene,
                 grid_x + (cursor_col_idx as f64) * TERM_CELL_WIDTH,
                 row_y,
+                if cursor_is_wide { 2.0 } else { 1.0 },
                 grid_right,
                 grid_bottom,
                 t.accent,
@@ -3775,6 +3685,21 @@ fn contrast_on(bg: ColorRgba) -> ColorRgba {
     }
 }
 
+fn resolve_xterm_256_color(idx: u8) -> ColorRgba {
+    match idx {
+        16..=231 => {
+            let n = idx - 16;
+            let cube = |v: u8| if v == 0 { 0 } else { 55 + v * 40 };
+            ColorRgba::rgb(cube(n / 36), cube((n % 36) / 6), cube(n % 6))
+        }
+        232..=255 => {
+            let v = 8 + (idx - 232) * 10;
+            ColorRgba::rgb(v, v, v)
+        }
+        _ => ColorRgba::rgb(0x18, 0x1c, 0x24),
+    }
+}
+
 fn resolve_terminal_color(color: TerminalColor, theme: &ResolvedTheme) -> ColorRgba {
     let t = &theme.tokens;
     match color {
@@ -3796,15 +3721,7 @@ fn resolve_terminal_color(color: TerminalColor, theme: &ResolvedTheme) -> ColorR
             13 => ColorRgba::rgb(0xd8, 0xb4, 0xfe),
             14 => ColorRgba::rgb(0x67, 0xe8, 0xf9),
             15 => ColorRgba::rgb(0xff, 0xff, 0xff),
-            16..=231 => {
-                let n = idx - 16;
-                let cube = |v: u8| if v == 0 { 0 } else { 55 + v * 40 };
-                ColorRgba::rgb(cube(n / 36), cube((n % 36) / 6), cube(n % 6))
-            }
-            232..=255 => {
-                let v = 8 + (idx - 232) * 10;
-                ColorRgba::rgb(v, v, v)
-            }
+            16..=255 => resolve_xterm_256_color(idx),
         },
     }
 }
