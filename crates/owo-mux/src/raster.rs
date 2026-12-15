@@ -14,8 +14,7 @@ use std::collections::HashMap;
 use std::time::Instant;
 
 use crate::render_target::{
-    compute_cell_decoration_rects, effective_cell_color, iter_cell_grid_clusters, ActivationPolicy,
-    CellDecorationParams, ColorRgba, MuxRenderTarget, RenderBackendInfo, RenderError, RenderScene,
+    ActivationPolicy, ColorRgba, MuxRenderTarget, RenderBackendInfo, RenderError, RenderScene,
     RenderedFrame, SceneGlow, SceneQuad, SceneSprite, SceneText, TextAlign, Z_BACKDROP,
 };
 
@@ -1516,10 +1515,14 @@ mod macos_text {
     use std::ptr::{null, null_mut, NonNull};
     use std::sync::OnceLock;
 
+    use crate::render_target::{
+        compute_cell_decoration_rects, effective_cell_color, iter_cell_grid_clusters,
+        CellDecorationParams,
+    };
+
     use super::{
-        blend_premul_span, compute_cell_decoration_rects, effective_cell_color, fill_rect_solid,
-        iter_cell_grid_clusters, pack_rgba, CellDecorationParams, FrameSurface, RenderError,
-        SceneText, TextAlign, FONT_BOLD_BYTES, FONT_ITALIC_BYTES, FONT_REGULAR_BYTES,
+        blend_premul_span, fill_rect_solid, pack_rgba, FrameSurface, RenderError, SceneText,
+        TextAlign, FONT_BOLD_BYTES, FONT_ITALIC_BYTES, FONT_REGULAR_BYTES,
     };
 
     const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
