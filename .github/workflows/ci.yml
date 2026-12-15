@@ -28,5 +28,14 @@ jobs:
       - name: Rust cache
         uses: Swatinem/rust-cache@v2
 
+      - name: Cache libghostty-vt v1.1.0
+        uses: actions/cache@v4
+        with:
+          path: ~/.owo/cache/libghostty-vt/1.1.0
+          key: libghostty-vt-1.1.0-b73904a976fb
+
+      - name: Stage libghostty-vt v1.1.0
+        run: bash scripts/fetch-libghostty-vt.sh
+
       - name: Run scripts/ci.sh
         run: bash scripts/ci.sh

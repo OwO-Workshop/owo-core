@@ -1,0 +1,17 @@
+[package]
+name = "owo-ghostty-vt"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Safe Rust FFI wrapper over static libghostty-vt v1.1.0 for OwO Mux (Zone B1 zero-network)"
+publish = false
+
+[dependencies]
+libc.workspace = true
+owo-ctl.workspace = true
+
+[dev-dependencies]
+alacritty_terminal = "0.26.0"
+
+[lints]
+workspace = true
