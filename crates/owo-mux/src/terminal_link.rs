@@ -88,10 +88,7 @@ fn token(line: &str, offset: usize) -> Option<String> {
 
 #[derive(Debug, PartialEq, Eq)]
 enum LinkSpan {
-    Osc8 {
-        run_start: (usize, usize),
-        uri: String,
-    },
+    Osc8(alacritty_terminal::term::cell::Hyperlink),
     Token {
         first_abs_row: usize,
         start: usize,
@@ -103,7 +100,7 @@ enum LinkSpan {
 impl LinkSpan {
     fn into_text(self) -> String {
         match self {
-            Self::Osc8 { uri, .. } => uri,
+            Self::Osc8(link) => link.uri().to_owned(),
             Self::Token { text, .. } => text,
         }
     }
@@ -116,45 +113,11 @@ impl Vt100Screen {
             .is_some_and(|c| c.soft_wrap)
     }
 
-    fn osc8_uri_at_abs(&self, abs_row: usize, col: usize) -> Option<String> {
-        if let Some(uri) = self.cell_hyperlink_at_abs(abs_row, col) {
-            return Some(uri);
-        }
-        let row_cells = self.row_cells_at_abs(abs_row)?;
-        let id = row_cells.get(col)?.hyperlink_id?;
-        self.hyperlink_uri(id).map(str::to_owned)
-    }
-
     fn link_span_at(&self, row: u16, col: u16) -> Option<LinkSpan> {
         let row = self.visible_row_to_abs(usize::from(row))?;
         let col = usize::from(col);
-        if let Some(uri) = self.osc8_uri_at_abs(row, col) {
-            let mut r = row;
-            let mut c = col;
-            let mut steps = 0usize;
-            while steps < 16_384 {
-                let prev = if c > 0 {
-                    Some((r, c - 1))
-                } else if r > 0 && row - (r - 1) <= 256 && self.row_soft_wraps(r - 1) {
-                    let prev_len = self.row_cells_at_abs(r - 1)?.len();
-                    prev_len.checked_sub(1).map(|last_col| (r - 1, last_col))
-                } else {
-                    None
-                };
-                let Some((pr, pc)) = prev else {
-                    break;
-                };
-                if self.osc8_uri_at_abs(pr, pc).as_deref() != Some(uri.as_str()) {
-                    break;
-                }
-                r = pr;
-                c = pc;
-                steps += 1;
-            }
-            return Some(LinkSpan::Osc8 {
-                run_start: (r, c),
-                uri,
-            });
+        if let Some(link) = self.cell_hyperlink_at_abs(row, col) {
+            return Some(LinkSpan::Osc8(link));
         }
         let mut first = row;
         while first > 0 && self.row_soft_wraps(first - 1) {
@@ -165,12 +128,18 @@ impl Vt100Screen {
         }
         let mut line = String::new();
         let mut offset = None;
+        let mut last_char_offset = 0usize;
         for r in first..=first + 256 {
             for (i, c) in self.row_cells_at_abs(r)?.iter().enumerate() {
                 if r == row && i == col {
-                    offset = Some(line.len());
+                    offset = Some(if c.wide_continuation {
+                        last_char_offset
+                    } else {
+                        line.len()
+                    });
                 }
                 if !c.wide_continuation {
+                    last_char_offset = line.len();
                     line.push(c.ch);
                 }
             }
@@ -197,17 +166,12 @@ impl Vt100Screen {
     }
 
     /// Returns `true` when visible cells `a` and `b` land on the same link target
-    /// (same contiguous OSC-8 hyperlink or same token span on the same soft-wrapped line),
+    /// (same OSC-8 hyperlink identity or same token span on the same soft-wrapped line),
     /// enabling tolerant `Cmd+Click` hit testing without matching distinct links.
     #[must_use]
     pub fn same_link_target(&self, a: (u16, u16), b: (u16, u16)) -> bool {
-        let Some(left) = self.link_span_at(a.0, a.1) else {
-            return false;
-        };
-        let Some(right) = self.link_span_at(b.0, b.1) else {
-            return false;
-        };
-        left == right
+        self.link_span_at(a.0, a.1)
+            .is_some_and(|left| self.link_span_at(b.0, b.1).as_ref() == Some(&left))
     }
 }
 

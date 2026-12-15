@@ -725,17 +725,27 @@ fn feed_replay_bytes_suppresses_queries_and_osc52_while_rendering_text() -> Test
         "live PTY peer must receive zero bytes from historical scrollback replay"
     );
 
-    // Clear scrollback resets saved history + visible grid + cursor to (0, 0).
+    // Clear scrollback resets saved history, DECSTBM + DECOM, visible grid, and cursor to (0, 0).
     for i in 0..15 {
         term.screen_mut()
             .feed_bytes(format!("hist-{i}\r\n").as_bytes());
     }
+    term.screen_mut().feed_bytes(b"\x1b[2;6r\x1b[?6h");
     assert!(term.screen().scrollback_len() > 0);
+    // In alternate screen, clear_scrollback is a no-op that preserves alt-screen content and primary scrollback.
+    term.screen_mut().feed_bytes(b"\x1b[?1049hALT_TUI");
+    let alt_row = term.screen().cursor().0;
+    term.clear_scrollback();
+    assert_eq!(term.screen().line_text(alt_row).as_deref(), Some("ALT_TUI"));
+    term.screen_mut().feed_bytes(b"\x1b[?1049l");
+    assert!(term.screen().scrollback_len() > 0);
+
     term.clear_scrollback();
     assert_eq!(term.screen().scrollback_len(), 0);
     assert!(term.screen().scrollback().is_empty());
     assert_eq!(term.screen().scrollback_bytes(), 0);
     assert_eq!(term.screen().scroll_offset(), 0);
+    assert_eq!(term.screen().scroll_region(), (0, 9));
     assert_eq!(term.screen().cursor(), (0, 0));
     assert_eq!(term.screen().line_text(0).as_deref(), Some(""));
     Ok(())
@@ -752,42 +762,10 @@ fn kitty_csi_3u_suppresses_plain_release_while_flag_8_enables_it() -> TestResult
     // CSI > 3 u enables DISAMBIGUATE_ESC_CODES | REPORT_EVENT_TYPES without REPORT_ALL_KEYS_AS_ESC.
     shell.terminal_mut().screen_mut().feed_bytes(b"\x1b[>3u");
     let csi_3u = shell.terminal().screen().term_mode();
-    let none = TerminalModifiers::default();
     let shift = TerminalModifiers {
         shift: true,
         ..Default::default()
     };
-    let h_key = TerminalKey::Char {
-        base: 'h',
-        shifted: Some('H'),
-        text: Some('h'),
-    };
-
-    assert_eq!(
-        encode_key_event(h_key, none, TerminalKeyEventKind::Release, csi_3u),
-        None
-    );
-    assert_eq!(
-        encode_key_event(TerminalKey::Enter, none, TerminalKeyEventKind::Release, csi_3u),
-        None
-    );
-    assert_eq!(
-        encode_key_event(TerminalKey::Tab, none, TerminalKeyEventKind::Release, csi_3u),
-        None
-    );
-    assert_eq!(
-        encode_key_event(
-            TerminalKey::Backspace,
-            none,
-            TerminalKeyEventKind::Release,
-            csi_3u,
-        ),
-        None
-    );
-    assert_eq!(
-        encode_key_event(TerminalKey::Enter, shift, TerminalKeyEventKind::Release, csi_3u),
-        Some(b"\x1b[13;2:3u".to_vec())
-    );
 
     // End-to-end via BoringShell KeyUp: releasing plain 'h', Enter, Tab, Backspace emits zero bytes.
     shell.inject_batch(
@@ -816,39 +794,38 @@ fn kitty_csi_3u_suppresses_plain_release_while_flag_8_enables_it() -> TestResult
         Vec::<u8>::new(),
         "CSI > 3 u without REPORT_ALL_KEYS_AS_ESC must NOT emit :3 release for plain keys"
     );
+    assert_eq!(
+        encode_key_event(TerminalKey::Tab, shift, TerminalKeyEventKind::Release, csi_3u),
+        Some(b"\x1b[9;2:3u".to_vec())
+    );
 
-    // Enabling REPORT_ALL_KEYS_AS_ESC (CSI > 11 u) DOES emit :3 release sequences.
+    // Enabling REPORT_ALL_KEYS_AS_ESC (CSI > 11 u) DOES emit :3 release sequences end-to-end.
     shell.terminal_mut().screen_mut().feed_bytes(b"\x1b[>11u");
-    let csi_11u = shell.terminal().screen().term_mode();
-    assert_eq!(
-        encode_key_event(h_key, none, TerminalKeyEventKind::Release, csi_11u),
-        Some(b"\x1b[104;1:3u".to_vec())
-    );
-    assert_eq!(
-        encode_key_event(TerminalKey::Enter, none, TerminalKeyEventKind::Release, csi_11u),
-        Some(b"\x1b[13;1:3u".to_vec())
-    );
-    assert_eq!(
-        encode_key_event(TerminalKey::Tab, none, TerminalKeyEventKind::Release, csi_11u),
-        Some(b"\x1b[9;1:3u".to_vec())
-    );
-    assert_eq!(
-        encode_key_event(
-            TerminalKey::Backspace,
-            none,
-            TerminalKeyEventKind::Release,
-            csi_11u,
-        ),
-        Some(b"\x1b[127;1:3u".to_vec())
-    );
     shell.inject_batch(
-        &batch(vec![InjectEvent::KeyUp {
-            key: "h".into(),
-            modifiers: Vec::new(),
-        }]),
+        &batch(vec![
+            InjectEvent::KeyUp {
+                key: "h".into(),
+                modifiers: Vec::new(),
+            },
+            InjectEvent::KeyUp {
+                key: "Enter".into(),
+                modifiers: Vec::new(),
+            },
+            InjectEvent::KeyUp {
+                key: "Tab".into(),
+                modifiers: Vec::new(),
+            },
+            InjectEvent::KeyUp {
+                key: "Backspace".into(),
+                modifiers: Vec::new(),
+            },
+        ]),
         &clock,
     )?;
-    assert_eq!(read_available(&mut peer)?, b"\x1b[104;1:3u");
+    assert_eq!(
+        read_available(&mut peer)?,
+        b"\x1b[104;1:3u\x1b[13;1:3u\x1b[9;1:3u\x1b[127;1:3u"
+    );
     Ok(())
 }
 
@@ -888,12 +865,13 @@ fn alternate_scroll_enabled_and_same_link_target_helpers() -> TestResult {
     assert!(!term.alternate_scroll_enabled());
 
     // Tolerant Cmd+Click link identity checks:
-    let mut screen = Vt100Screen::new(20, 6)?;
+    let mut screen = Vt100Screen::new(20, 7)?;
     screen.feed_bytes(
         concat!(
             "https://a.org/1234567890\r\n",
             "https://b.org https://b.org\r\n",
-            "\x1b]8;;https://c.org\x07click\x1b]8;;\x07 \x1b]8;;https://c.org\x07again\x1b]8;;\x07",
+            "\x1b]8;;https://c.org\x07click\x1b]8;;\x07\x1b]8;;https://c.org\x07again\x1b]8;;\x07\r\n",
+            "https://d.org/🐾 end",
         )
         .as_bytes(),
     );
@@ -902,15 +880,20 @@ fn alternate_scroll_enabled_and_same_link_target_helpers() -> TestResult {
     assert!(screen.same_link_target((0, 4), (1, 2)));
     assert!(!screen.same_link_target((0, 4), (1, 10)));
 
-    // Two identical URLs on the same line (row 2) are distinct targets.
+    // Two identical URLs on the same line (row 2..3) are distinct targets.
     assert!(screen.same_link_target((2, 0), (2, 10)));
-    assert!(screen.same_link_target((2, 14), (2, 19)));
+    assert!(screen.same_link_target((2, 14), (3, 2)));
     assert!(!screen.same_link_target((2, 2), (2, 16)));
 
-    // Same OSC-8 link matches across cells, but separate OSC-8 spans with the same URI do not.
+    // Same OSC-8 link matches across cells, while immediately-adjacent distinct OSC-8 spans
+    // with the same URI do NOT merge.
     assert!(screen.same_link_target((4, 0), (4, 4)));
-    assert!(screen.same_link_target((4, 6), (4, 10)));
-    assert!(!screen.same_link_target((4, 1), (4, 7)));
-    assert!(!screen.same_link_target((4, 1), (4, 5)));
+    assert!(screen.same_link_target((4, 5), (4, 9)));
+    assert!(!screen.same_link_target((4, 4), (4, 5)));
+
+    // Clicking the right half (wide continuation cell) of a trailing wide char matches the link.
+    assert!(screen.same_link_target((5, 0), (5, 14)));
+    assert!(screen.same_link_target((5, 14), (5, 15)));
+    assert!(!screen.same_link_target((5, 14), (5, 16)));
     Ok(())
 }

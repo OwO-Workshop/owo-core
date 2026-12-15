@@ -1092,17 +1092,19 @@ impl Vt100Screen {
             .map(String::as_str)
     }
 
-    /// Returns the validated OSC-8 hyperlink URI directly from `alacritty_terminal`'s cell at
+    /// Returns the validated OSC-8 hyperlink directly from `alacritty_terminal`'s cell at
     /// absolute row `abs_row` and column `col` (including scrollback rows outside the viewport).
-    pub(crate) fn cell_hyperlink_at_abs(&self, abs_row: usize, col: usize) -> Option<String> {
+    pub(crate) fn cell_hyperlink_at_abs(
+        &self,
+        abs_row: usize,
+        col: usize,
+    ) -> Option<alacritty_terminal::term::cell::Hyperlink> {
         let line = self.grid_line_for_abs(abs_row)?;
         let grid_row = &self.term.grid()[line];
         if col >= usize::from(self.cols).min(grid_row.len()) {
             return None;
         }
-        grid_row[Column(col)]
-            .hyperlink()
-            .map(|link| link.uri().to_owned())
+        grid_row[Column(col)].hyperlink()
     }
 
     /// Returns the validated OSC-8 hyperlink URI attached to visible viewport cell `(vis_row, col)`.
@@ -1437,19 +1439,22 @@ impl Vt100Screen {
         }
     }
 
-    /// Clears visible grid contents, saved scrollback history, and selection, resetting cursor to `(0, 0)`.
+    /// Clears visible grid contents, saved scrollback history, and selection on the primary
+    /// screen, resetting DECSTBM and cursor to `(0, 0)`. No-op while alternate screen is active.
     pub fn clear_scrollback(&mut self) {
+        if self.in_alternate_screen() {
+            return;
+        }
         self.force_flush_sync_update();
         // Clear viewport first (which pushes viewport lines into primary history), then clear saved history.
         self.term.clear_screen(ClearMode::All);
         self.term.clear_screen(ClearMode::Saved);
-        self.term.goto(0, 0);
-        self.term.scroll_display(Scroll::Bottom);
+        self.term.set_scrolling_region(1, None);
         self.scroll_top = 0;
         self.scroll_bottom = self.rows.saturating_sub(1);
+        self.term.goto(0, 0);
+        self.term.scroll_display(Scroll::Bottom);
         self.selection = None;
-        self.scrollback_cache.clear();
-        self.scrollback_bytes = 0;
         self.sync_caches(true);
     }
 
@@ -1572,14 +1577,11 @@ impl Vt100Screen {
     }
 
     fn feed_bytes_inner(&mut self, data: &[u8], replay: bool) {
-        if data.is_empty() {
-            if !replay {
-                let _ = self.flush_expired_sync_update();
-            }
-            return;
-        }
         if !replay {
             let _ = self.flush_expired_sync_update();
+        }
+        if data.is_empty() {
+            return;
         }
 
         // Observe passive metadata hooks (OSC 7 CWD, OSC 21337/7501 agent status).
@@ -1609,10 +1611,6 @@ impl Vt100Screen {
             }
         }
         self.drain_term_events(replay);
-        if replay {
-            self.pending_pty_writes.clear();
-            self.pending_clipboard_store = None;
-        }
 
         // Only refresh visible caches when not paused inside a `?2026h` synchronized update.
         if !self.is_synchronized_update_active() {
@@ -1645,45 +1643,36 @@ impl Vt100Screen {
         };
         for event in drained {
             match event {
-                AlacEvent::PtyWrite(text) => {
-                    if !suppress_side_effects {
-                        self.push_pty_reply(text.as_bytes());
-                    }
-                }
-                AlacEvent::ColorRequest(index, formatter) => {
-                    if !suppress_side_effects {
-                        let rgb = self.palette.resolve_index(index, self.term.colors());
-                        let reply = formatter(rgb);
-                        self.push_pty_reply(reply.as_bytes());
-                    }
-                }
-                AlacEvent::TextAreaSizeRequest(formatter) => {
-                    if !suppress_side_effects {
-                        let ws = AlacWindowSize {
-                            num_lines: self.rows,
-                            num_cols: self.cols,
-                            cell_width: TERM_CELL_WIDTH.round() as u16,
-                            cell_height: TERM_LINE_HEIGHT.round() as u16,
-                        };
-                        let reply = formatter(ws);
-                        self.push_pty_reply(reply.as_bytes());
-                    }
-                }
                 AlacEvent::Title(title) => {
                     self.title = Some(title);
                 }
                 AlacEvent::ResetTitle => {
                     self.title = None;
                 }
+                _ if suppress_side_effects => {}
+                AlacEvent::PtyWrite(text) => {
+                    self.push_pty_reply(text.as_bytes());
+                }
+                AlacEvent::ColorRequest(index, formatter) => {
+                    let rgb = self.palette.resolve_index(index, self.term.colors());
+                    let reply = formatter(rgb);
+                    self.push_pty_reply(reply.as_bytes());
+                }
+                AlacEvent::TextAreaSizeRequest(formatter) => {
+                    let ws = AlacWindowSize {
+                        num_lines: self.rows,
+                        num_cols: self.cols,
+                        cell_width: TERM_CELL_WIDTH.round() as u16,
+                        cell_height: TERM_LINE_HEIGHT.round() as u16,
+                    };
+                    let reply = formatter(ws);
+                    self.push_pty_reply(reply.as_bytes());
+                }
                 AlacEvent::Bell => {
-                    if !suppress_side_effects {
-                        self.bell_count = self.bell_count.saturating_add(1);
-                    }
+                    self.bell_count = self.bell_count.saturating_add(1);
                 }
                 AlacEvent::ClipboardStore(_ty, text) => {
-                    if !suppress_side_effects {
-                        self.pending_clipboard_store = Some(text);
-                    }
+                    self.pending_clipboard_store = Some(text);
                 }
                 AlacEvent::MouseCursorDirty
                 | AlacEvent::ClipboardLoad(_, _)
