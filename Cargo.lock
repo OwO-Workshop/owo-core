@@ -1084,7 +1084,6 @@ name = "owo-ghostty-vt"
 version = "2.0.0"
 dependencies = [
  "alacritty_terminal",
- "libc",
  "owo-ctl",
 ]
 

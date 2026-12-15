@@ -3,13 +3,13 @@
 //! Security boundary (`#344`, `CHARTER.md` Pillar 2):
 //! - `KITTY_IMAGE_MEDIUM_FILE`, `KITTY_IMAGE_MEDIUM_TEMP_FILE`, and
 //!   `KITTY_IMAGE_MEDIUM_SHARED_MEM` remain permanently disabled (no enable API is exposed).
-//! - Optional PNG decoding is registered at most once via `OnceLock` + `Once` because
+//! - Optional PNG decoding is registered through a single `OnceLock::get_or_init` barrier because
 //!   `ghostty_sys_set` is process-global and not thread-safe.
 
 use std::ffi::c_void;
 use std::marker::PhantomData;
 use std::ptr;
-use std::sync::{Once, OnceLock};
+use std::sync::OnceLock;
 
 use crate::sys;
 use crate::terminal::GhosttyTerminal;
@@ -28,7 +28,6 @@ pub struct DecodedPng {
 pub type PngDecoderFn = fn(&[u8]) -> Option<DecodedPng>;
 
 static PNG_DECODER: OnceLock<PngDecoderFn> = OnceLock::new();
-static PNG_REGISTER_ONCE: Once = Once::new();
 static PNG_REGISTER_RESULT: OnceLock<Result<(), VtError>> = OnceLock::new();
 
 unsafe extern "C" fn decode_png_trampoline(
@@ -84,34 +83,24 @@ unsafe extern "C" fn decode_png_trampoline(
 
 /// Registers a process-global PNG decoder for Kitty graphics `f=100` payloads.
 ///
-/// Guarded by `OnceLock` + `Once` so `ghostty_sys_set` is invoked at most once. Call at startup
-/// before feeding PNG Kitty graphics sequences.
+/// Serialized by a single `OnceLock::get_or_init` barrier so concurrent callers block until
+/// `ghostty_sys_set` finishes. Call at startup before feeding PNG Kitty graphics sequences.
 ///
 /// Returns `Ok(true)` if this call installed the decoder, or `Ok(false)` if a decoder was already
 /// registered earlier in this process.
 pub fn register_png_decoder(decoder: PngDecoderFn) -> Result<bool, VtError> {
-    if PNG_DECODER.set(decoder).is_err() {
-        return match PNG_REGISTER_RESULT.get() {
-            Some(Ok(())) | None => Ok(false),
-            Some(Err(err)) => Err(*err),
-        };
-    }
-
-    PNG_REGISTER_ONCE.call_once(|| {
+    let mut installed = false;
+    let res = *PNG_REGISTER_RESULT.get_or_init(|| {
+        let _ = PNG_DECODER.set(decoder);
+        installed = true;
         let cb: sys::GhosttySysDecodePngFn = decode_png_trampoline;
         // SAFETY: `GHOSTTY_SYS_OPT_DECODE_PNG` takes the function pointer directly as `*const c_void`.
-        // Guarded by `Once` so it is never mutated concurrently.
-        let res = check_result(unsafe {
+        // Executed inside `OnceLock::get_or_init` so concurrent callers wait until completion.
+        check_result(unsafe {
             sys::ghostty_sys_set(sys::GHOSTTY_SYS_OPT_DECODE_PNG, cb as *const c_void)
-        });
-        let _ = PNG_REGISTER_RESULT.set(res);
+        })
     });
-
-    match PNG_REGISTER_RESULT.get() {
-        Some(Ok(())) => Ok(true),
-        Some(Err(err)) => Err(*err),
-        None => Ok(false),
-    }
+    res.map(|()| installed)
 }
 
 /// Decoded pixel format reported by [`KittyGraphicsImage::format`].
@@ -304,85 +293,41 @@ impl<'a> KittyGraphics<'a> {
             )
         })?;
 
+        fn get<T: Default>(
+            iter: sys::GhosttyKittyGraphicsPlacementIterator,
+            key: sys::GhosttyKittyGraphicsPlacementData,
+        ) -> T {
+            let mut val = T::default();
+            // SAFETY: Caller passes the exact Rust type matching `key` in `<ghostty/vt/kitty_graphics.h>`.
+            let _ = unsafe {
+                sys::ghostty_kitty_graphics_placement_get(iter, key, (&raw mut val).cast::<c_void>())
+            };
+            val
+        }
+
         let mut out = Vec::new();
         // SAFETY: `guard.0` is initialized and `self.raw` is immutable for `'a`.
         while unsafe { sys::ghostty_kitty_graphics_placement_next(guard.0) } {
-            let mut image_id = 0u32;
-            let mut placement_id = 0u32;
-            let mut is_virtual = false;
-            let mut x_offset = 0u32;
-            let mut y_offset = 0u32;
-            let mut source_x = 0u32;
-            let mut source_y = 0u32;
-            let mut source_width = 0u32;
-            let mut source_height = 0u32;
-            let mut columns = 0u32;
-            let mut rows = 0u32;
-            let mut z_index = 0i32;
-
-            // SAFETY: Iterator is positioned on a valid placement; each out-pointer matches C header type.
-            unsafe {
-                let _ = sys::ghostty_kitty_graphics_placement_get(
-                    guard.0,
-                    sys::GHOSTTY_KITTY_GRAPHICS_PLACEMENT_DATA_IMAGE_ID,
-                    (&raw mut image_id).cast::<c_void>(),
-                );
-                let _ = sys::ghostty_kitty_graphics_placement_get(
-                    guard.0,
-                    sys::GHOSTTY_KITTY_GRAPHICS_PLACEMENT_DATA_PLACEMENT_ID,
-                    (&raw mut placement_id).cast::<c_void>(),
-                );
-                let _ = sys::ghostty_kitty_graphics_placement_get(
-                    guard.0,
-                    sys::GHOSTTY_KITTY_GRAPHICS_PLACEMENT_DATA_IS_VIRTUAL,
-                    (&raw mut is_virtual).cast::<c_void>(),
-                );
-                let _ = sys::ghostty_kitty_graphics_placement_get(
-                    guard.0,
-                    sys::GHOSTTY_KITTY_GRAPHICS_PLACEMENT_DATA_X_OFFSET,
-                    (&raw mut x_offset).cast::<c_void>(),
-                );
-                let _ = sys::ghostty_kitty_graphics_placement_get(
-                    guard.0,
-                    sys::GHOSTTY_KITTY_GRAPHICS_PLACEMENT_DATA_Y_OFFSET,
-                    (&raw mut y_offset).cast::<c_void>(),
-                );
-                let _ = sys::ghostty_kitty_graphics_placement_get(
-                    guard.0,
-                    sys::GHOSTTY_KITTY_GRAPHICS_PLACEMENT_DATA_SOURCE_X,
-                    (&raw mut source_x).cast::<c_void>(),
-                );
-                let _ = sys::ghostty_kitty_graphics_placement_get(
-                    guard.0,
-                    sys::GHOSTTY_KITTY_GRAPHICS_PLACEMENT_DATA_SOURCE_Y,
-                    (&raw mut source_y).cast::<c_void>(),
-                );
-                let _ = sys::ghostty_kitty_graphics_placement_get(
-                    guard.0,
-                    sys::GHOSTTY_KITTY_GRAPHICS_PLACEMENT_DATA_SOURCE_WIDTH,
-                    (&raw mut source_width).cast::<c_void>(),
-                );
-                let _ = sys::ghostty_kitty_graphics_placement_get(
-                    guard.0,
-                    sys::GHOSTTY_KITTY_GRAPHICS_PLACEMENT_DATA_SOURCE_HEIGHT,
-                    (&raw mut source_height).cast::<c_void>(),
-                );
-                let _ = sys::ghostty_kitty_graphics_placement_get(
-                    guard.0,
-                    sys::GHOSTTY_KITTY_GRAPHICS_PLACEMENT_DATA_COLUMNS,
-                    (&raw mut columns).cast::<c_void>(),
-                );
-                let _ = sys::ghostty_kitty_graphics_placement_get(
-                    guard.0,
-                    sys::GHOSTTY_KITTY_GRAPHICS_PLACEMENT_DATA_ROWS,
-                    (&raw mut rows).cast::<c_void>(),
-                );
-                let _ = sys::ghostty_kitty_graphics_placement_get(
-                    guard.0,
-                    sys::GHOSTTY_KITTY_GRAPHICS_PLACEMENT_DATA_Z,
-                    (&raw mut z_index).cast::<c_void>(),
-                );
-            }
+            let image_id: u32 = get(guard.0, sys::GHOSTTY_KITTY_GRAPHICS_PLACEMENT_DATA_IMAGE_ID);
+            let placement_id: u32 =
+                get(guard.0, sys::GHOSTTY_KITTY_GRAPHICS_PLACEMENT_DATA_PLACEMENT_ID);
+            let is_virtual: bool =
+                get(guard.0, sys::GHOSTTY_KITTY_GRAPHICS_PLACEMENT_DATA_IS_VIRTUAL);
+            let x_offset: u32 = get(guard.0, sys::GHOSTTY_KITTY_GRAPHICS_PLACEMENT_DATA_X_OFFSET);
+            let y_offset: u32 = get(guard.0, sys::GHOSTTY_KITTY_GRAPHICS_PLACEMENT_DATA_Y_OFFSET);
+            let mut source_x: u32 =
+                get(guard.0, sys::GHOSTTY_KITTY_GRAPHICS_PLACEMENT_DATA_SOURCE_X);
+            let mut source_y: u32 =
+                get(guard.0, sys::GHOSTTY_KITTY_GRAPHICS_PLACEMENT_DATA_SOURCE_Y);
+            let mut source_width: u32 =
+                get(guard.0, sys::GHOSTTY_KITTY_GRAPHICS_PLACEMENT_DATA_SOURCE_WIDTH);
+            let mut source_height: u32 = get(
+                guard.0,
+                sys::GHOSTTY_KITTY_GRAPHICS_PLACEMENT_DATA_SOURCE_HEIGHT,
+            );
+            let columns: u32 = get(guard.0, sys::GHOSTTY_KITTY_GRAPHICS_PLACEMENT_DATA_COLUMNS);
+            let rows: u32 = get(guard.0, sys::GHOSTTY_KITTY_GRAPHICS_PLACEMENT_DATA_ROWS);
+            let z_index: i32 = get(guard.0, sys::GHOSTTY_KITTY_GRAPHICS_PLACEMENT_DATA_Z);
 
             let mut info = sys::GhosttyKittyGraphicsPlacementRenderInfo::default();
             if let Some(img) = self.image(image_id) {
@@ -440,91 +385,46 @@ pub struct KittyGraphicsImage<'a> {
 impl<'a> KittyGraphicsImage<'a> {
     #[must_use]
     pub fn id(&self) -> u32 {
-        self.get_u32(sys::GHOSTTY_KITTY_GRAPHICS_IMAGE_DATA_ID)
-    }
-
-    #[must_use]
-    pub fn number(&self) -> u32 {
-        self.get_u32(sys::GHOSTTY_KITTY_GRAPHICS_IMAGE_DATA_NUMBER)
+        self.get_val(sys::GHOSTTY_KITTY_GRAPHICS_IMAGE_DATA_ID)
+            .unwrap_or(0)
     }
 
     #[must_use]
     pub fn width(&self) -> u32 {
-        self.get_u32(sys::GHOSTTY_KITTY_GRAPHICS_IMAGE_DATA_WIDTH)
+        self.get_val(sys::GHOSTTY_KITTY_GRAPHICS_IMAGE_DATA_WIDTH)
+            .unwrap_or(0)
     }
 
     #[must_use]
     pub fn height(&self) -> u32 {
-        self.get_u32(sys::GHOSTTY_KITTY_GRAPHICS_IMAGE_DATA_HEIGHT)
+        self.get_val(sys::GHOSTTY_KITTY_GRAPHICS_IMAGE_DATA_HEIGHT)
+            .unwrap_or(0)
     }
 
     #[must_use]
     pub fn format(&self) -> Option<KittyImageFormat> {
-        let mut raw_fmt: sys::GhosttyKittyImageFormat = 0;
-        // SAFETY: `self.raw` is valid for `'a`; out-pointer matches `GhosttyKittyImageFormat*`.
-        let rc = unsafe {
-            sys::ghostty_kitty_graphics_image_get(
-                self.raw,
-                sys::GHOSTTY_KITTY_GRAPHICS_IMAGE_DATA_FORMAT,
-                (&raw mut raw_fmt).cast::<c_void>(),
-            )
-        };
-        if rc == sys::GHOSTTY_SUCCESS {
-            KittyImageFormat::from_raw(raw_fmt)
-        } else {
-            None
-        }
+        let raw_fmt: sys::GhosttyKittyImageFormat =
+            self.get_val(sys::GHOSTTY_KITTY_GRAPHICS_IMAGE_DATA_FORMAT)?;
+        KittyImageFormat::from_raw(raw_fmt)
     }
 
     #[must_use]
     pub fn generation(&self) -> u64 {
-        let mut gen = 0u64;
-        // SAFETY: `self.raw` is valid for `'a`; out-pointer matches `uint64_t*`.
-        let rc = unsafe {
-            sys::ghostty_kitty_graphics_image_get(
-                self.raw,
-                sys::GHOSTTY_KITTY_GRAPHICS_IMAGE_DATA_GENERATION,
-                (&raw mut gen).cast::<c_void>(),
-            )
-        };
-        if rc == sys::GHOSTTY_SUCCESS {
-            gen
-        } else {
-            0
-        }
+        self.get_val(sys::GHOSTTY_KITTY_GRAPHICS_IMAGE_DATA_GENERATION)
+            .unwrap_or(0)
     }
 
     #[must_use]
     pub fn expected_len(&self) -> usize {
-        let mut len = 0usize;
-        // SAFETY: `self.raw` is valid for `'a`; out-pointer matches `size_t*`.
-        let rc = unsafe {
-            sys::ghostty_kitty_graphics_image_get(
-                self.raw,
-                sys::GHOSTTY_KITTY_GRAPHICS_IMAGE_DATA_EXPECTED_LEN,
-                (&raw mut len).cast::<c_void>(),
-            )
-        };
-        if rc == sys::GHOSTTY_SUCCESS {
-            len
-        } else {
-            0
-        }
+        self.get_val(sys::GHOSTTY_KITTY_GRAPHICS_IMAGE_DATA_EXPECTED_LEN)
+            .unwrap_or(0)
     }
 
     /// Zero-copy borrowed decoded pixel buffer valid for `'a` (`None` if transmission is still in progress).
     #[must_use]
     pub fn pixels(&self) -> Option<&'a [u8]> {
-        let mut s = sys::GhosttyString::default();
-        // SAFETY: `self.raw` is valid for `'a`; returned `GhosttyString` points into terminal memory for `'a`.
-        let rc = unsafe {
-            sys::ghostty_kitty_graphics_image_get(
-                self.raw,
-                sys::GHOSTTY_KITTY_GRAPHICS_IMAGE_DATA_PIXELS,
-                (&raw mut s).cast::<c_void>(),
-            )
-        };
-        if rc != sys::GHOSTTY_SUCCESS || (s.ptr.is_null() && s.len > 0) {
+        let s: sys::GhosttyString = self.get_val(sys::GHOSTTY_KITTY_GRAPHICS_IMAGE_DATA_PIXELS)?;
+        if s.ptr.is_null() && s.len > 0 {
             return None;
         }
         if s.len == 0 {
@@ -567,16 +467,12 @@ impl<'a> KittyGraphicsImage<'a> {
         }
     }
 
-    fn get_u32(&self, data: sys::GhosttyKittyGraphicsImageData) -> u32 {
-        let mut val = 0u32;
-        // SAFETY: `self.raw` is valid for `'a`; out-pointer matches `uint32_t*`.
+    fn get_val<T: Default>(&self, data: sys::GhosttyKittyGraphicsImageData) -> Option<T> {
+        let mut val = T::default();
+        // SAFETY: `self.raw` is valid for `'a`; caller matches `T` to `data` per `kitty_graphics.h`.
         let rc = unsafe {
             sys::ghostty_kitty_graphics_image_get(self.raw, data, (&raw mut val).cast::<c_void>())
         };
-        if rc == sys::GHOSTTY_SUCCESS {
-            val
-        } else {
-            0
-        }
+        (rc == sys::GHOSTTY_SUCCESS).then_some(val)
     }
 }

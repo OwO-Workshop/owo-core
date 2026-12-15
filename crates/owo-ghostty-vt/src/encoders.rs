@@ -11,7 +11,7 @@ use std::ptr;
 
 use crate::sys;
 use crate::terminal::GhosttyTerminal;
-use crate::{check_result, VtError};
+use crate::{check_result, encode_with_retry, VtError};
 
 /// Physical key code matching W3C UI Events `KeyboardEvent.code` values in `<ghostty/vt/key/event.h>`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -263,88 +263,42 @@ impl KeyEncoder {
     }
 
     pub fn set_kitty_flags(&mut self, flags: KittyKeyFlags) -> Result<(), VtError> {
-        let val = flags.0;
-        // SAFETY: `GHOSTTY_KEY_ENCODER_OPT_KITTY_FLAGS` expects `*const u8`.
-        check_result(unsafe {
-            sys::ghostty_key_encoder_set(
-                self.encoder,
-                sys::GHOSTTY_KEY_ENCODER_OPT_KITTY_FLAGS,
-                (&raw const val).cast::<c_void>(),
-            )
-        })
-    }
-
-    pub fn set_cursor_key_application(&mut self, enabled: bool) -> Result<(), VtError> {
-        // SAFETY: Option expects `*const bool`.
-        check_result(unsafe {
-            sys::ghostty_key_encoder_set(
-                self.encoder,
-                sys::GHOSTTY_KEY_ENCODER_OPT_CURSOR_KEY_APPLICATION,
-                (&raw const enabled).cast::<c_void>(),
-            )
-        })
-    }
-
-    pub fn set_keypad_application(&mut self, enabled: bool) -> Result<(), VtError> {
-        // SAFETY: Option expects `*const bool`.
-        check_result(unsafe {
-            sys::ghostty_key_encoder_set(
-                self.encoder,
-                sys::GHOSTTY_KEY_ENCODER_OPT_KEYPAD_KEY_APPLICATION,
-                (&raw const enabled).cast::<c_void>(),
-            )
-        })
+        self.set_opt(sys::GHOSTTY_KEY_ENCODER_OPT_KITTY_FLAGS, &flags.0)
     }
 
     pub fn set_modify_other_keys_state_2(&mut self, enabled: bool) -> Result<(), VtError> {
-        // SAFETY: Option expects `*const bool`.
-        check_result(unsafe {
-            sys::ghostty_key_encoder_set(
-                self.encoder,
-                sys::GHOSTTY_KEY_ENCODER_OPT_MODIFY_OTHER_KEYS_STATE_2,
-                (&raw const enabled).cast::<c_void>(),
-            )
-        })
+        self.set_opt(sys::GHOSTTY_KEY_ENCODER_OPT_MODIFY_OTHER_KEYS_STATE_2, &enabled)
     }
 
     pub fn set_alt_esc_prefix(&mut self, enabled: bool) -> Result<(), VtError> {
-        // SAFETY: Option expects `*const bool`.
-        check_result(unsafe {
-            sys::ghostty_key_encoder_set(
-                self.encoder,
-                sys::GHOSTTY_KEY_ENCODER_OPT_ALT_ESC_PREFIX,
-                (&raw const enabled).cast::<c_void>(),
-            )
-        })
+        self.set_opt(sys::GHOSTTY_KEY_ENCODER_OPT_ALT_ESC_PREFIX, &enabled)
     }
 
     pub fn set_macos_option_as_alt(&mut self, mode: OptionAsAlt) -> Result<(), VtError> {
         let val: c_int = mode.to_raw();
-        // SAFETY: Option expects `*const GhosttyOptionAsAlt` (`*const c_int`).
-        check_result(unsafe {
-            sys::ghostty_key_encoder_set(
-                self.encoder,
-                sys::GHOSTTY_KEY_ENCODER_OPT_MACOS_OPTION_AS_ALT,
-                (&raw const val).cast::<c_void>(),
-            )
-        })
+        self.set_opt(sys::GHOSTTY_KEY_ENCODER_OPT_MACOS_OPTION_AS_ALT, &val)
     }
 
-    pub fn set_backarrow_key_mode(&mut self, enabled: bool) -> Result<(), VtError> {
-        // SAFETY: Option expects `*const bool`.
+    fn set_opt<T>(&mut self, opt: sys::GhosttyKeyEncoderOption, value: &T) -> Result<(), VtError> {
+        // SAFETY: Caller matches `T` to `opt` per `<ghostty/vt/key/encoder.h>`.
         check_result(unsafe {
-            sys::ghostty_key_encoder_set(
-                self.encoder,
-                sys::GHOSTTY_KEY_ENCODER_OPT_BACKARROW_KEY_MODE,
-                (&raw const enabled).cast::<c_void>(),
-            )
+            sys::ghostty_key_encoder_set(self.encoder, opt, ptr::from_ref(value).cast::<c_void>())
         })
     }
 
     /// Encodes `input` into terminal escape bytes (empty `Vec` when the event produces no output).
     pub fn encode(&mut self, input: &KeyEventInput<'_>) -> Result<Vec<u8>, VtError> {
-        // SAFETY: `self.event` is owned exclusively by `&mut self`. We clear the borrowed
-        // `utf8` pointer immediately after encoding so no dangling pointer can survive this call.
+        struct Utf8ClearGuard(sys::GhosttyKeyEvent);
+        impl Drop for Utf8ClearGuard {
+            fn drop(&mut self) {
+                // SAFETY: Clears borrowed UTF-8 pointer even if encoding unwinds.
+                let _ = unsafe {
+                    sys::ghostty_key_event_set_utf8(self.0, sys::GhosttyString::default())
+                };
+            }
+        }
+
+        // SAFETY: `self.event` is owned exclusively by `&mut self`.
         unsafe {
             check_result(sys::ghostty_key_event_set_action(
                 self.event,
@@ -374,51 +328,12 @@ impl KeyEncoder {
             };
             check_result(sys::ghostty_key_event_set_utf8(self.event, utf8))?;
         }
+        let _clear_guard = Utf8ClearGuard(self.event);
 
-        let encode_result = self.encode_prepared_event();
-
-        // Clear borrowed UTF-8 pointer before returning so `self.event` never retains dangling refs.
-        // SAFETY: Setting an empty `GhosttyString` clears the non-owning slice pointer.
-        let _ = unsafe {
-            sys::ghostty_key_event_set_utf8(self.event, sys::GhosttyString::default())
-        };
-
-        encode_result
-    }
-
-    fn encode_prepared_event(&self) -> Result<Vec<u8>, VtError> {
-        let mut stack = [0u8; 128];
-        let mut written = 0usize;
-        // SAFETY: `stack` is valid writable storage of `stack.len()` bytes.
-        let rc = unsafe {
-            sys::ghostty_key_encoder_encode(
-                self.encoder,
-                self.event,
-                stack.as_mut_ptr(),
-                stack.len(),
-                &mut written,
-            )
-        };
-        if rc == sys::GHOSTTY_SUCCESS {
-            return Ok(stack[..written.min(stack.len())].to_vec());
-        }
-        if rc == sys::GHOSTTY_OUT_OF_SPACE {
-            let mut buf = vec![0u8; written];
-            let mut written2 = 0usize;
-            // SAFETY: `buf` has exact `written` capacity requested by Ghostty.
-            check_result(unsafe {
-                sys::ghostty_key_encoder_encode(
-                    self.encoder,
-                    self.event,
-                    buf.as_mut_ptr(),
-                    buf.len(),
-                    &mut written2,
-                )
-            })?;
-            buf.truncate(written2);
-            return Ok(buf);
-        }
-        Err(VtError::from_code(rc))
+        encode_with_retry::<128>(|buf, cap, written| {
+            // SAFETY: `self.encoder` and `self.event` are live; `buf` is valid for `cap` bytes.
+            unsafe { sys::ghostty_key_encoder_encode(self.encoder, self.event, buf, cap, written) }
+        })
     }
 }
 
@@ -513,13 +428,9 @@ pub enum MouseButton {
     Left,
     Right,
     Middle,
-    /// Mouse wheel up (`GHOSTTY_MOUSE_BUTTON_FOUR`).
     WheelUp,
-    /// Mouse wheel down (`GHOSTTY_MOUSE_BUTTON_FIVE`).
     WheelDown,
-    /// Mouse wheel left (`GHOSTTY_MOUSE_BUTTON_SIX`).
     WheelLeft,
-    /// Mouse wheel right (`GHOSTTY_MOUSE_BUTTON_SEVEN`).
     WheelRight,
 }
 
@@ -586,26 +497,12 @@ impl MouseEncoder {
 
     pub fn set_tracking(&mut self, mode: MouseTrackingMode) -> Result<(), VtError> {
         let raw = mode.to_raw();
-        // SAFETY: Option expects `*const GhosttyMouseTrackingMode`.
-        check_result(unsafe {
-            sys::ghostty_mouse_encoder_set(
-                self.encoder,
-                sys::GHOSTTY_MOUSE_ENCODER_OPT_EVENT,
-                (&raw const raw).cast::<c_void>(),
-            )
-        })
+        self.set_opt(sys::GHOSTTY_MOUSE_ENCODER_OPT_EVENT, &raw)
     }
 
     pub fn set_format(&mut self, format: MouseFormat) -> Result<(), VtError> {
         let raw = format.to_raw();
-        // SAFETY: Option expects `*const GhosttyMouseFormat`.
-        check_result(unsafe {
-            sys::ghostty_mouse_encoder_set(
-                self.encoder,
-                sys::GHOSTTY_MOUSE_ENCODER_OPT_FORMAT,
-                (&raw const raw).cast::<c_void>(),
-            )
-        })
+        self.set_opt(sys::GHOSTTY_MOUSE_ENCODER_OPT_FORMAT, &raw)
     }
 
     pub fn set_size(&mut self, size: MouseEncoderSize) -> Result<(), VtError> {
@@ -620,35 +517,21 @@ impl MouseEncoder {
             padding_right: size.padding_right,
             padding_left: size.padding_left,
         };
-        // SAFETY: Sized struct initialized with exact `size_of::<GhosttyMouseEncoderSize>()`.
-        check_result(unsafe {
-            sys::ghostty_mouse_encoder_set(
-                self.encoder,
-                sys::GHOSTTY_MOUSE_ENCODER_OPT_SIZE,
-                (&raw const raw).cast::<c_void>(),
-            )
-        })
+        self.set_opt(sys::GHOSTTY_MOUSE_ENCODER_OPT_SIZE, &raw)
     }
 
     pub fn set_any_button_pressed(&mut self, pressed: bool) -> Result<(), VtError> {
-        // SAFETY: Option expects `*const bool`.
-        check_result(unsafe {
-            sys::ghostty_mouse_encoder_set(
-                self.encoder,
-                sys::GHOSTTY_MOUSE_ENCODER_OPT_ANY_BUTTON_PRESSED,
-                (&raw const pressed).cast::<c_void>(),
-            )
-        })
+        self.set_opt(sys::GHOSTTY_MOUSE_ENCODER_OPT_ANY_BUTTON_PRESSED, &pressed)
     }
 
     pub fn set_track_last_cell(&mut self, enabled: bool) -> Result<(), VtError> {
-        // SAFETY: Option expects `*const bool`.
+        self.set_opt(sys::GHOSTTY_MOUSE_ENCODER_OPT_TRACK_LAST_CELL, &enabled)
+    }
+
+    fn set_opt<T>(&mut self, opt: sys::GhosttyMouseEncoderOption, value: &T) -> Result<(), VtError> {
+        // SAFETY: Caller matches `T` to `opt` per `<ghostty/vt/mouse/encoder.h>`.
         check_result(unsafe {
-            sys::ghostty_mouse_encoder_set(
-                self.encoder,
-                sys::GHOSTTY_MOUSE_ENCODER_OPT_TRACK_LAST_CELL,
-                (&raw const enabled).cast::<c_void>(),
-            )
+            sys::ghostty_mouse_encoder_set(self.encoder, opt, ptr::from_ref(value).cast::<c_void>())
         })
     }
 
@@ -681,38 +564,12 @@ impl MouseEncoder {
             ))?;
         }
 
-        let mut stack = [0u8; 128];
-        let mut written = 0usize;
-        // SAFETY: `stack` is valid writable storage of `stack.len()` bytes.
-        let rc = unsafe {
-            sys::ghostty_mouse_encoder_encode(
-                self.encoder,
-                self.event,
-                stack.as_mut_ptr(),
-                stack.len(),
-                &mut written,
-            )
-        };
-        if rc == sys::GHOSTTY_SUCCESS {
-            return Ok(stack[..written.min(stack.len())].to_vec());
-        }
-        if rc == sys::GHOSTTY_OUT_OF_SPACE {
-            let mut buf = vec![0u8; written];
-            let mut written2 = 0usize;
-            // SAFETY: `buf` has exact `written` capacity requested by Ghostty.
-            check_result(unsafe {
-                sys::ghostty_mouse_encoder_encode(
-                    self.encoder,
-                    self.event,
-                    buf.as_mut_ptr(),
-                    buf.len(),
-                    &mut written2,
-                )
-            })?;
-            buf.truncate(written2);
-            return Ok(buf);
-        }
-        Err(VtError::from_code(rc))
+        encode_with_retry::<128>(|buf, cap, written| {
+            // SAFETY: `self.encoder` and `self.event` are live; `buf` is valid for `cap` bytes.
+            unsafe {
+                sys::ghostty_mouse_encoder_encode(self.encoder, self.event, buf, cap, written)
+            }
+        })
     }
 }
 
@@ -737,40 +594,19 @@ pub fn paste_is_safe(data: &str) -> bool {
 /// newlines when unbracketed, and framing with `\x1b[200~` / `\x1b[201~` when `bracketed` is true).
 pub fn encode_paste(data: &str, bracketed: bool) -> Result<Vec<u8>, VtError> {
     let mut scratch = data.as_bytes().to_vec();
-    let mut needed = 0usize;
-    // SAFETY: `ghostty_paste_encode` mutates `scratch` in place and writes required size into `needed`.
-    let rc = unsafe {
-        sys::ghostty_paste_encode(
-            scratch.as_mut_ptr().cast::<c_char>(),
-            scratch.len(),
-            bracketed,
-            ptr::null_mut(),
-            0,
-            &mut needed,
-        )
-    };
-    if rc == sys::GHOSTTY_SUCCESS && needed == 0 {
-        return Ok(Vec::new());
-    }
-    if rc != sys::GHOSTTY_OUT_OF_SPACE {
-        return Err(VtError::from_code(rc));
-    }
-
-    let mut out = vec![0u8; needed];
-    let mut written = 0usize;
-    // SAFETY: `out` has capacity `needed`; retrying with mutated `scratch` is documented idempotent.
-    check_result(unsafe {
-        sys::ghostty_paste_encode(
-            scratch.as_mut_ptr().cast::<c_char>(),
-            scratch.len(),
-            bracketed,
-            out.as_mut_ptr(),
-            out.len(),
-            &mut written,
-        )
-    })?;
-    out.truncate(written);
-    Ok(out)
+    encode_with_retry::<0>(|buf, cap, written| {
+        // SAFETY: `scratch` is valid writable storage; retrying with mutated `scratch` is idempotent.
+        unsafe {
+            sys::ghostty_paste_encode(
+                scratch.as_mut_ptr().cast::<c_char>(),
+                scratch.len(),
+                bracketed,
+                buf,
+                cap,
+                written,
+            )
+        }
+    })
 }
 
 /// Encodes a DEC `?1004h` focus event (`\x1b[I` when focused, `\x1b[O` when unfocused).
@@ -780,11 +616,10 @@ pub fn encode_focus(focused: bool) -> Result<Vec<u8>, VtError> {
     } else {
         sys::GHOSTTY_FOCUS_LOST
     };
-    let mut buf = [0u8; 16];
-    let mut written = 0usize;
-    // SAFETY: `buf` is 16 bytes (focus sequences are 3 bytes).
-    check_result(unsafe { sys::ghostty_focus_encode(ev, buf.as_mut_ptr(), buf.len(), &mut written) })?;
-    Ok(buf[..written.min(buf.len())].to_vec())
+    encode_with_retry::<16>(|buf, cap, written| {
+        // SAFETY: `buf` is valid writable storage of `cap` bytes.
+        unsafe { sys::ghostty_focus_encode(ev, buf, cap, written) }
+    })
 }
 
 /// Format style for [`encode_size_report`].
@@ -826,30 +661,8 @@ pub fn encode_size_report(style: SizeReportStyle, size: SizeReportSize) -> Resul
         cell_width: size.cell_width,
         cell_height: size.cell_height,
     };
-    let mut buf = [0u8; 64];
-    let mut written = 0usize;
-    // SAFETY: `raw` is valid for the call; `buf` holds 64 bytes (sufficient for any size report).
-    let rc = unsafe {
-        sys::ghostty_size_report_encode(style.to_raw(), &raw, buf.as_mut_ptr(), buf.len(), &mut written)
-    };
-    if rc == sys::GHOSTTY_SUCCESS {
-        return Ok(buf[..written.min(buf.len())].to_vec());
-    }
-    if rc == sys::GHOSTTY_OUT_OF_SPACE {
-        let mut heap = vec![0u8; written];
-        let mut written2 = 0usize;
-        // SAFETY: `heap` has exact `written` capacity.
-        check_result(unsafe {
-            sys::ghostty_size_report_encode(
-                style.to_raw(),
-                &raw,
-                heap.as_mut_ptr(),
-                heap.len(),
-                &mut written2,
-            )
-        })?;
-        heap.truncate(written2);
-        return Ok(heap);
-    }
-    Err(VtError::from_code(rc))
+    encode_with_retry::<64>(|buf, cap, written| {
+        // SAFETY: `raw` is valid for the call; `buf` is valid writable storage of `cap` bytes.
+        unsafe { sys::ghostty_size_report_encode(style.to_raw(), &raw, buf, cap, written) }
+    })
 }

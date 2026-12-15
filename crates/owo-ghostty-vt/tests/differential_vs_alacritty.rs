@@ -107,6 +107,8 @@ impl DifferentialHarness {
 
     fn alac_visible_lines(&self) -> Vec<String> {
         let grid = self.alac.grid();
+        let cursor_row = grid.cursor.point.line.0;
+        let cursor_col = grid.cursor.point.column.0;
         (0..usize::from(self.rows))
             .map(|r| {
                 let row = &grid[Line(r as i32)];
@@ -126,7 +128,13 @@ impl DifferentialHarness {
                         }
                     }
                 }
-                s.trim_end().to_owned()
+                let trimmed = s.trim_end();
+                if r as i32 == cursor_row && cursor_col > trimmed.chars().count() {
+                    let target = cursor_col.min(usize::from(self.cols));
+                    s.chars().take(target).collect()
+                } else {
+                    trimmed.to_owned()
+                }
             })
             .collect()
     }
@@ -247,5 +255,10 @@ fn differential_modes_kitty_keyboard_mouse_alt_screen_and_osc52()
     h.assert_screen_and_cursor_equal("alt_screen_active");
     let _ = h.feed(b"\x1b[?1049l");
     h.assert_screen_and_cursor_equal("alt_screen_restored");
+
+    // Cursor-row trailing space preservation (matches AlacrittyVt contract in boring_shell).
+    let _ = h.feed("\x1b[2J\x1b[H\u{2713} ".as_bytes());
+    h.assert_screen_and_cursor_equal("cursor_row_trailing_space");
+    assert_eq!(h.ghostty.visible_lines()[0], "\u{2713} ");
     Ok(())
 }

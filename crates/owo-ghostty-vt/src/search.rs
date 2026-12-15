@@ -1,8 +1,10 @@
 //! Safe `!Send + !Sync` RAII terminal search wrapper (`<ghostty/vt/search.h>`).
 //!
-//! Supports both one-shot search (`run`) and incremental non-blocking find-bar search
-//! (`feed` + `tick`) across active viewport and scrollback history, converting every match to
-//! owned coordinate ranges so untracked `GhosttyGridRef` pointers never escape.
+//! Safety invariants:
+//! - Bound by process-unique `GhosttyTerminal::id()` (immune to heap-address ABA reuse).
+//! - Tracks `GhosttyTerminal::mutation_epoch()` (bumped on every mutating C call, including
+//!   during DEC 2026 sync hold) so stale untracked `GhosttyGridRef` snapshots can never be
+//!   passed to `ghostty_terminal_point_from_grid_ref` after scrollback eviction, resize, or reset.
 
 use std::ffi::c_void;
 use std::marker::PhantomData;
@@ -57,24 +59,37 @@ pub struct SearchMatch {
 /// Safe `!Send + !Sync` RAII handle to a `GhosttySearch` bound to a specific [`GhosttyTerminal`].
 pub struct TerminalSearch {
     raw: sys::GhosttySearch,
-    bound_terminal: sys::GhosttyTerminal,
+    bound_terminal_id: u64,
+    synced_mutation_epoch: Option<u64>,
     _not_send_sync: PhantomData<*mut ()>,
 }
 
 impl TerminalSearch {
-    pub fn new(terminal: &GhosttyTerminal) -> Result<Self, VtError> {
+    /// Creates a new search registered on `terminal` (requires `&mut GhosttyTerminal` because
+    /// `ghostty_search_new` mutates the terminal's internal search registry).
+    pub fn new(terminal: &mut GhosttyTerminal) -> Result<Self, VtError> {
         let mut raw: sys::GhosttySearch = ptr::null_mut();
-        // SAFETY: `terminal.raw()` is live; NULL selects Ghostty's default allocator.
+        // SAFETY: `&mut GhosttyTerminal` guarantees exclusive serialized access during registration.
         check_result(unsafe { sys::ghostty_search_new(ptr::null(), &mut raw, terminal.raw()) })?;
         Ok(Self {
             raw,
-            bound_terminal: terminal.raw(),
+            bound_terminal_id: terminal.id(),
+            synced_mutation_epoch: None,
             _not_send_sync: PhantomData,
         })
     }
 
     fn verify_terminal(&self, terminal: &GhosttyTerminal) -> Result<(), VtError> {
-        if self.bound_terminal == terminal.raw() {
+        if self.bound_terminal_id == terminal.id() {
+            Ok(())
+        } else {
+            Err(VtError::InvalidValue)
+        }
+    }
+
+    fn verify_synced(&self, terminal: &GhosttyTerminal) -> Result<(), VtError> {
+        self.verify_terminal(terminal)?;
+        if self.synced_mutation_epoch == Some(terminal.mutation_epoch()) {
             Ok(())
         } else {
             Err(VtError::InvalidValue)
@@ -89,6 +104,7 @@ impl TerminalSearch {
         needle: &str,
     ) -> Result<(), VtError> {
         self.verify_terminal(terminal)?;
+        self.synced_mutation_epoch = None;
         if needle.is_empty() {
             // SAFETY: NULL clears the needle; `&mut GhosttyTerminal` serializes terminal access.
             return check_result(unsafe {
@@ -121,11 +137,13 @@ impl TerminalSearch {
         })
     }
 
-    /// Performs a single bounded terminal feed step.
+    /// Performs a single bounded terminal feed step, reconciling cached matches with `terminal`.
     pub fn feed(&mut self, terminal: &mut GhosttyTerminal) -> Result<(), VtError> {
         self.verify_terminal(terminal)?;
         // SAFETY: `&mut GhosttyTerminal` guarantees exclusive access to the bound terminal.
-        check_result(unsafe { sys::ghostty_search_feed(self.raw) })
+        check_result(unsafe { sys::ghostty_search_feed(self.raw) })?;
+        self.synced_mutation_epoch = Some(terminal.mutation_epoch());
+        Ok(())
     }
 
     /// Advances search work on copied pages without touching the terminal.
@@ -140,98 +158,69 @@ impl TerminalSearch {
     pub fn run(&mut self, terminal: &mut GhosttyTerminal) -> Result<(), VtError> {
         self.verify_terminal(terminal)?;
         // SAFETY: `&mut GhosttyTerminal` guarantees exclusive access to the bound terminal.
-        check_result(unsafe { sys::ghostty_search_run(self.raw) })
+        check_result(unsafe { sys::ghostty_search_run(self.raw) })?;
+        self.synced_mutation_epoch = Some(terminal.mutation_epoch());
+        Ok(())
     }
 
     /// Selects the next match (moving upward into older scrollback; wraps around).
     /// Returns `Ok(true)` if a match is selected, or `Ok(false)` if there are no matches.
     pub fn select_next(&mut self, terminal: &mut GhosttyTerminal) -> Result<bool, VtError> {
-        self.verify_terminal(terminal)?;
-        // SAFETY: `&mut GhosttyTerminal` serializes terminal reads and optional viewport scrolling.
-        let rc = unsafe { sys::ghostty_search_select_next(self.raw) };
-        if rc == sys::GHOSTTY_NO_VALUE {
-            return Ok(false);
-        }
-        check_result(rc)?;
-        terminal.bump_generation();
-        Ok(true)
+        self.select_step(terminal, sys::ghostty_search_select_next)
     }
 
     /// Selects the previous match (moving downward toward newer output; wraps around).
     pub fn select_prev(&mut self, terminal: &mut GhosttyTerminal) -> Result<bool, VtError> {
+        self.select_step(terminal, sys::ghostty_search_select_prev)
+    }
+
+    fn select_step(
+        &mut self,
+        terminal: &mut GhosttyTerminal,
+        step_fn: unsafe extern "C" fn(sys::GhosttySearch) -> sys::GhosttyResult,
+    ) -> Result<bool, VtError> {
         self.verify_terminal(terminal)?;
         // SAFETY: `&mut GhosttyTerminal` serializes terminal reads and optional viewport scrolling.
-        let rc = unsafe { sys::ghostty_search_select_prev(self.raw) };
+        let rc = unsafe { step_fn(self.raw) };
         if rc == sys::GHOSTTY_NO_VALUE {
+            self.synced_mutation_epoch = Some(terminal.mutation_epoch());
             return Ok(false);
         }
         check_result(rc)?;
+        // Viewport scrolling does not invalidate page-list GridRefs; record current epoch.
         terminal.bump_generation();
+        self.synced_mutation_epoch = Some(terminal.mutation_epoch());
         Ok(true)
     }
 
     #[must_use]
     pub fn status(&self) -> SearchStatus {
-        let mut status: sys::GhosttySearchStatus = sys::GHOSTTY_SEARCH_STATUS_COMPLETE;
-        // SAFETY: `self.raw` is live; out-pointer matches `GhosttySearchStatus*`.
-        let rc = unsafe {
-            sys::ghostty_search_get(
-                self.raw,
-                sys::GHOSTTY_SEARCH_DATA_STATUS,
-                (&raw mut status).cast::<c_void>(),
-            )
-        };
-        if rc == sys::GHOSTTY_SUCCESS {
-            SearchStatus::from_raw(status)
-        } else {
-            SearchStatus::Complete
-        }
+        self.get_val::<sys::GhosttySearchStatus>(sys::GHOSTTY_SEARCH_DATA_STATUS)
+            .map_or(SearchStatus::Complete, SearchStatus::from_raw)
     }
 
     #[must_use]
     pub fn total_matches(&self) -> usize {
-        let mut total = 0usize;
-        // SAFETY: Out-pointer matches `size_t*`.
-        let rc = unsafe {
-            sys::ghostty_search_get(
-                self.raw,
-                sys::GHOSTTY_SEARCH_DATA_TOTAL_MATCHES,
-                (&raw mut total).cast::<c_void>(),
-            )
-        };
-        if rc == sys::GHOSTTY_SUCCESS {
-            total
-        } else {
-            0
-        }
+        self.get_val::<usize>(sys::GHOSTTY_SEARCH_DATA_TOTAL_MATCHES)
+            .unwrap_or(0)
     }
 
     #[must_use]
     pub fn selected_index(&self) -> Option<usize> {
-        let mut idx = 0usize;
-        // SAFETY: Out-pointer matches `size_t*`.
-        let rc = unsafe {
-            sys::ghostty_search_get(
-                self.raw,
-                sys::GHOSTTY_SEARCH_DATA_SELECTED_INDEX,
-                (&raw mut idx).cast::<c_void>(),
-            )
-        };
-        if rc == sys::GHOSTTY_SUCCESS {
-            Some(idx)
-        } else {
-            None
-        }
+        self.get_val::<usize>(sys::GHOSTTY_SEARCH_DATA_SELECTED_INDEX)
     }
 
     /// Returns the currently selected match in screen/viewport coordinates.
+    ///
+    /// Fails with [`VtError::InvalidValue`] if `terminal` was mutated since the last `feed`/`run`
+    /// or is a different terminal instance.
     pub fn selected_match(
         &self,
         terminal: &GhosttyTerminal,
     ) -> Result<Option<SearchMatch>, VtError> {
-        self.verify_terminal(terminal)?;
+        self.verify_synced(terminal)?;
         let mut raw_sel = sys::GhosttySelection::default();
-        // SAFETY: Out-pointer matches `GhosttySelection*`.
+        // SAFETY: Out-pointer matches `GhosttySelection*`; `verify_synced` guarantees GridRefs are live.
         let rc = unsafe {
             sys::ghostty_search_get(
                 self.raw,
@@ -247,11 +236,15 @@ impl TerminalSearch {
     }
 
     /// Collects all matches on the active screen (ordered newest to oldest) in owned coordinates.
+    ///
+    /// Fails with [`VtError::InvalidValue`] if `terminal` was mutated since the last `feed`/`run`.
     pub fn matches(&self, terminal: &GhosttyTerminal) -> Result<Vec<SearchMatch>, VtError> {
         self.collect_matches(terminal, sys::GHOSTTY_SEARCH_DATA_MATCHES)
     }
 
     /// Collects all currently visible viewport matches in owned coordinates (clipped to the viewport).
+    ///
+    /// Fails with [`VtError::InvalidValue`] if `terminal` was mutated since the last `feed`/`run`.
     pub fn viewport_matches(
         &self,
         terminal: &GhosttyTerminal,
@@ -270,16 +263,15 @@ impl TerminalSearch {
         terminal: &GhosttyTerminal,
         key: sys::GhosttySearchData,
     ) -> Result<Vec<SearchMatch>, VtError> {
-        self.verify_terminal(terminal)?;
+        self.verify_synced(terminal)?;
         let mut query = sys::GhosttySelectionBuffer {
             ptr: ptr::null_mut(),
             cap: 0,
             len: 0,
         };
         // SAFETY: NULL + cap 0 queries the required entry capacity.
-        let rc = unsafe {
-            sys::ghostty_search_get(self.raw, key, (&raw mut query).cast::<c_void>())
-        };
+        let rc =
+            unsafe { sys::ghostty_search_get(self.raw, key, (&raw mut query).cast::<c_void>()) };
         if rc == sys::GHOSTTY_SUCCESS && query.len == 0 {
             return Ok(Vec::new());
         }
@@ -293,7 +285,7 @@ impl TerminalSearch {
             cap: buf.len(),
             len: 0,
         };
-        // SAFETY: `buf` has exact `query.len` capacity.
+        // SAFETY: `buf` has exact `query.len` capacity; `verify_synced` guarantees GridRefs are live.
         check_result(unsafe {
             sys::ghostty_search_get(self.raw, key, (&raw mut fill).cast::<c_void>())
         })?;
@@ -303,6 +295,13 @@ impl TerminalSearch {
             .into_iter()
             .filter_map(|raw_sel| selection_to_search_match(terminal, raw_sel))
             .collect())
+    }
+
+    fn get_val<T: Default>(&self, key: sys::GhosttySearchData) -> Option<T> {
+        let mut val = T::default();
+        // SAFETY: Caller matches `T` to `key` per `<ghostty/vt/search.h>`.
+        let rc = unsafe { sys::ghostty_search_get(self.raw, key, (&raw mut val).cast::<c_void>()) };
+        (rc == sys::GHOSTTY_SUCCESS).then_some(val)
     }
 }
 

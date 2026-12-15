@@ -9,7 +9,7 @@ use std::ptr;
 
 use crate::sys;
 use crate::terminal::GhosttyTerminal;
-use crate::{check_result, GridPoint, GridPointSpace, VtError};
+use crate::{check_result, encode_with_retry, GridPoint, GridPointSpace, VtError};
 
 /// Resolved coordinates of a selection's start and end endpoints in a chosen coordinate space.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -100,16 +100,13 @@ impl<'a> Selection<'a> {
 
     /// Formats the selected text as unwrapped, trimmed UTF-8 plain text (matching Ghostty clipboard copy).
     pub fn text(&self) -> Result<String, VtError> {
-        format_terminal_text(self.terminal.raw(), Some(&self.raw), true, true)
+        format_selection_plain(self.terminal.raw(), &self.raw)
     }
 }
 
-/// Formats either the full active screen (`selection = None`) or a specific selection as plain UTF-8 text.
-pub(crate) fn format_terminal_text(
+fn format_selection_plain(
     terminal: sys::GhosttyTerminal,
-    selection: Option<&sys::GhosttySelection>,
-    unwrap: bool,
-    trim: bool,
+    selection: &sys::GhosttySelection,
 ) -> Result<String, VtError> {
     let mut formatter: sys::GhosttyFormatter = ptr::null_mut();
     // SAFETY: `terminal` is live; NULL selects Ghostty's default allocator.
@@ -127,6 +124,7 @@ pub(crate) fn format_terminal_text(
     let guard = FormatterGuard(formatter);
 
     let emit = sys::GHOSTTY_FORMATTER_FORMAT_PLAIN;
+    let flag_true = true;
     // SAFETY: Each option pointer matches the C type documented in `<ghostty/vt/formatter.h>`.
     unsafe {
         check_result(sys::ghostty_formatter_set(
@@ -137,38 +135,23 @@ pub(crate) fn format_terminal_text(
         check_result(sys::ghostty_formatter_set(
             guard.0,
             sys::GHOSTTY_FORMATTER_OPT_UNWRAP,
-            (&raw const unwrap).cast::<c_void>(),
+            (&raw const flag_true).cast::<c_void>(),
         ))?;
         check_result(sys::ghostty_formatter_set(
             guard.0,
             sys::GHOSTTY_FORMATTER_OPT_TRIM,
-            (&raw const trim).cast::<c_void>(),
+            (&raw const flag_true).cast::<c_void>(),
         ))?;
-        if let Some(sel) = selection {
-            check_result(sys::ghostty_formatter_set(
-                guard.0,
-                sys::GHOSTTY_FORMATTER_OPT_SELECTION,
-                ptr::from_ref(sel).cast::<c_void>(),
-            ))?;
-        }
+        check_result(sys::ghostty_formatter_set(
+            guard.0,
+            sys::GHOSTTY_FORMATTER_OPT_SELECTION,
+            ptr::from_ref(selection).cast::<c_void>(),
+        ))?;
     }
 
-    let mut needed = 0usize;
-    // SAFETY: NULL + cap 0 queries the exact byte length without writing.
-    let rc = unsafe { sys::ghostty_formatter_format_buf(guard.0, ptr::null_mut(), 0, &mut needed) };
-    if rc == sys::GHOSTTY_SUCCESS && needed == 0 {
-        return Ok(String::new());
-    }
-    if rc != sys::GHOSTTY_OUT_OF_SPACE {
-        return Err(VtError::from_code(rc));
-    }
-
-    let mut buf = vec![0u8; needed];
-    let mut written = 0usize;
-    // SAFETY: `buf` has exact `needed` capacity.
-    check_result(unsafe {
-        sys::ghostty_formatter_format_buf(guard.0, buf.as_mut_ptr(), buf.len(), &mut written)
+    let bytes = encode_with_retry::<0>(|buf, cap, written| {
+        // SAFETY: `guard.0` is live; `buf`/`cap` follow `GhosttyFormatter` query/fill contract.
+        unsafe { sys::ghostty_formatter_format_buf(guard.0, buf, cap, written) }
     })?;
-    buf.truncate(written);
-    Ok(String::from_utf8_lossy(&buf).into_owned())
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
 }

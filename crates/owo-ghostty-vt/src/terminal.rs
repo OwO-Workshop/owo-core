@@ -7,25 +7,26 @@
 use std::ffi::c_void;
 use std::marker::PhantomData;
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::ptr;
+use std::ptr::{self, NonNull};
+use std::sync::atomic::{AtomicU64, Ordering};
 
-use owo_ctl::agent_profile::AgentActivitySignal;
+use owo_ctl::agent_profile::{parse_osc_agent_payload, AgentActivitySignal};
 
 use crate::kitty_graphics::{KittyGraphics, KittySandboxStatus};
 use crate::osc::{
-    parse_osc7_cwd, parse_unknown_osc_agent_signal, DesktopNotification, ProgramStatus,
-    ProgramStatusKind, ProgramStatusState, ProgressReport, ProgressState, SemanticPromptEvent,
-    SemanticPromptKind, SemanticPromptStyle, MAX_OSC_PAYLOAD_BYTES,
+    parse_osc7_cwd, DesktopNotification, ProgramStatus, ProgramStatusKind, ProgramStatusState,
+    ProgressReport, ProgressState, SemanticPromptEvent, SemanticPromptKind, SemanticPromptStyle,
+    MAX_OSC_PAYLOAD_BYTES,
 };
 use crate::render_state::{
-    cell_width_from_raw, decode_cell_attrs, read_validated_hyperlink, GhosttyRenderState,
+    cell_width_from_raw, decode_cell_attrs, read_graphemes_with, read_validated_hyperlink,
+    GhosttyRenderState,
 };
-use crate::selection::{format_terminal_text, Selection};
+use crate::selection::Selection;
 use crate::sys;
 use crate::{
     check_result, resolve_xterm_256_color, CellAttrs, CellView, CursorShape, CursorState, FeedMode,
-    GridPoint, GridPointSpace, HyperlinkTarget, Rgb, TermModes, VtColor, VtDamage, VtError,
-    VtEvent, VtPalette,
+    GridPoint, HyperlinkTarget, Rgb, TermModes, VtColor, VtDamage, VtError, VtEvent, VtPalette,
 };
 
 /// Default scrollback memory ceiling per terminal session (`4 MiB`, `CHARTER.md` §10.6).
@@ -38,12 +39,18 @@ pub const DEFAULT_CELL_HEIGHT_PX: u32 = 21;
 /// Default DEC 2026 synchronized-output watchdog hold timeout (ms) on caller-supplied `Clock`.
 pub const DEFAULT_SYNC_UPDATE_TIMEOUT_MS: u64 = 150;
 
-/// Heap-allocated callback state pinned at a stable address for `GHOSTTY_TERMINAL_OPT_USERDATA`.
+static NEXT_TERMINAL_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Heap-allocated callback state owned via raw `NonNull<CallbackState>` (`Box::into_raw`) so
+/// `GHOSTTY_TERMINAL_OPT_USERDATA` never aliases a live Rust `Box<T>` (`noalias` / Stacked Borrows
+/// sound across C FFI).
 ///
 /// Safety invariants:
-/// - Never re-enters `ghostty_terminal_vt_write` from any callback.
-/// - Every `extern "C"` trampoline catches panics before crossing the FFI boundary.
-/// - `GhosttyTerminal::drop` clears `USERDATA` and frees `GhosttyTerminal` before this `Box` drops.
+/// - References `&CallbackState` / `&mut CallbackState` are formed strictly outside C FFI calls.
+/// - No callback ever re-enters `ghostty_terminal_vt_write`.
+/// - Every `extern "C"` trampoline traps panics with `catch_unwind`.
+/// - `GhosttyTerminal::drop` clears `USERDATA` and calls `ghostty_terminal_free` before freeing
+///   this allocation via `Box::from_raw`.
 struct CallbackState {
     replay_mode: bool,
     current_now_ms: u64,
@@ -57,9 +64,9 @@ struct CallbackState {
     osc_agent_signal: Option<AgentActivitySignal>,
     last_program_status: Option<ProgramStatus>,
     last_progress: Option<ProgressReport>,
-    prompt_events: Vec<SemanticPromptEvent>,
     bell_count: u64,
     sync_hold_started_ms: Option<u64>,
+    cursor_shape: CursorShape,
     pending_events: Vec<VtEvent>,
 }
 
@@ -78,27 +85,250 @@ impl CallbackState {
             osc_agent_signal: None,
             last_program_status: None,
             last_progress: None,
-            prompt_events: Vec::new(),
             bell_count: 0,
             sync_hold_started_ms: None,
+            cursor_shape: CursorShape::Block,
             pending_events: Vec::new(),
         }
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VtParseState {
+    Ground,
+    Escape,
+    Csi,
+    String,
+    StringEsc,
+}
+
+/// Zero-allocation VT-state-aware CSI observer tracking `DECSCUSR` (`CSI Ps SP q`), `DECSTBM`
+/// (`CSI Pt ; Pb r`), `DECSTR` (`CSI ! p`), and `RIS` (`ESC c`) without being spoofed by
+/// OSC/DCS/APC string payloads or touching Ghostty's dirty bits.
+struct CsiObserver {
+    state: VtParseState,
+    buf: [u8; 32],
+    len: usize,
+    overflow: bool,
+    primary_scroll_region: (u16, u16),
+    alt_scroll_region: (u16, u16),
+    in_alt: bool,
+}
+
+impl CsiObserver {
+    fn new(rows: u16) -> Self {
+        let full = (0, rows.saturating_sub(1));
+        Self {
+            state: VtParseState::Ground,
+            buf: [0; 32],
+            len: 0,
+            overflow: false,
+            primary_scroll_region: full,
+            alt_scroll_region: full,
+            in_alt: false,
+        }
+    }
+
+    fn reset_regions(&mut self, rows: u16) {
+        let full = (0, rows.saturating_sub(1));
+        self.primary_scroll_region = full;
+        self.alt_scroll_region = full;
+    }
+
+    fn reset_all(&mut self, rows: u16) {
+        self.state = VtParseState::Ground;
+        self.len = 0;
+        self.overflow = false;
+        self.in_alt = false;
+        self.reset_regions(rows);
+    }
+
+    fn scroll_region(&self, in_alt: bool) -> (u16, u16) {
+        if in_alt {
+            self.alt_scroll_region
+        } else {
+            self.primary_scroll_region
+        }
+    }
+
+    fn observe(&mut self, data: &[u8], rows: u16, cursor_shape: &mut CursorShape) {
+        // Fast path: plain stdout at ground with no ESC or 8-bit C1 controls.
+        if self.state == VtParseState::Ground
+            && !data
+                .iter()
+                .any(|&b| b == 0x1b || matches!(b, 0x90 | 0x98 | 0x9b | 0x9d..=0x9f))
+        {
+            return;
+        }
+
+        for &b in data {
+            match self.state {
+                VtParseState::Ground => match b {
+                    0x1b => self.state = VtParseState::Escape,
+                    0x9b => {
+                        self.len = 0;
+                        self.overflow = false;
+                        self.state = VtParseState::Csi;
+                    }
+                    0x90 | 0x98 | 0x9d..=0x9f => self.state = VtParseState::String,
+                    _ => {}
+                },
+                VtParseState::Escape => match b {
+                    b'[' => {
+                        self.len = 0;
+                        self.overflow = false;
+                        self.state = VtParseState::Csi;
+                    }
+                    b']' | b'P' | b'_' | b'X' | b'^' => self.state = VtParseState::String,
+                    b'c' => {
+                        *cursor_shape = CursorShape::Block;
+                        self.reset_all(rows);
+                    }
+                    0x1b => {}
+                    _ => self.state = VtParseState::Ground,
+                },
+                VtParseState::String => match b {
+                    0x07 | 0x18 | 0x1a | 0x9c => self.state = VtParseState::Ground,
+                    0x1b => self.state = VtParseState::StringEsc,
+                    _ => {}
+                },
+                VtParseState::StringEsc => match b {
+                    b'\\' | 0x18 | 0x1a => self.state = VtParseState::Ground,
+                    0x1b => {}
+                    _ => self.state = VtParseState::String,
+                },
+                VtParseState::Csi => match b {
+                    0x18 | 0x1a => self.state = VtParseState::Ground,
+                    0x1b => self.state = VtParseState::Escape,
+                    0x40..=0x7e => {
+                        if !self.overflow {
+                            self.dispatch_csi(b, rows, cursor_shape);
+                        }
+                        self.state = VtParseState::Ground;
+                    }
+                    _ => {
+                        if self.len < self.buf.len() {
+                            self.buf[self.len] = b;
+                            self.len += 1;
+                        } else {
+                            self.overflow = true;
+                        }
+                    }
+                },
+            }
+        }
+    }
+
+    fn dispatch_csi(&mut self, final_byte: u8, rows: u16, cursor_shape: &mut CursorShape) {
+        let body = &self.buf[..self.len];
+        match final_byte {
+            // DECSCUSR: `CSI Ps SP q`
+            b'q' => {
+                if let Some(params) = body.strip_suffix(b" ") {
+                    if params.iter().all(u8::is_ascii_digit) {
+                        let code = if params.is_empty() {
+                            0u32
+                        } else {
+                            parse_u32(params).unwrap_or(u32::MAX)
+                        };
+                        match code {
+                            0..=2 => *cursor_shape = CursorShape::Block,
+                            3 | 4 => *cursor_shape = CursorShape::Underline,
+                            5 | 6 => *cursor_shape = CursorShape::Beam,
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            // DECSTBM: `CSI Pt ; Pb r`
+            b'r' => {
+                if body.iter().all(|&c| c.is_ascii_digit() || c == b';') {
+                    let mut parts = body.split(|&c| c == b';');
+                    let top_raw = parts.next().unwrap_or(&[]);
+                    let bot_raw = parts.next().unwrap_or(&[]);
+                    if parts.next().is_none() {
+                        let top_1 = if top_raw.is_empty() {
+                            1u16
+                        } else {
+                            parse_u16(top_raw).unwrap_or(0)
+                        };
+                        let bot_1 = if bot_raw.is_empty() {
+                            rows
+                        } else {
+                            parse_u16(bot_raw).unwrap_or(0).min(rows)
+                        };
+                        let top_clamped = top_1.max(1);
+                        let bot_clamped = if bot_1 == 0 { rows } else { bot_1 };
+                        if top_clamped < bot_clamped && bot_clamped <= rows {
+                            let region = (top_clamped - 1, bot_clamped - 1);
+                            if self.in_alt {
+                                self.alt_scroll_region = region;
+                            } else {
+                                self.primary_scroll_region = region;
+                            }
+                        }
+                    }
+                }
+            }
+            // DECSTR: `CSI ! p`
+            b'p' if body == b"!" => {
+                *cursor_shape = CursorShape::Block;
+                let full = (0, rows.saturating_sub(1));
+                if self.in_alt {
+                    self.alt_scroll_region = full;
+                } else {
+                    self.primary_scroll_region = full;
+                }
+            }
+            // Track alt screen enter/exit (`?1049h/l`, `?1047h/l`, `?47h/l`) for scroll region split.
+            b'h' | b'l' => {
+                if let Some(params) = body.strip_prefix(b"?") {
+                    for part in params.split(|&c| c == b';') {
+                        if matches!(part, b"47" | b"1047" | b"1049") {
+                            let entering = final_byte == b'h';
+                            self.in_alt = entering;
+                            if entering {
+                                self.alt_scroll_region = (0, rows.saturating_sub(1));
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn parse_u32(bytes: &[u8]) -> Option<u32> {
+    let mut acc = 0u32;
+    for &b in bytes {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        acc = acc.checked_mul(10)?.checked_add(u32::from(b - b'0'))?;
+    }
+    Some(acc)
+}
+
+fn parse_u16(bytes: &[u8]) -> Option<u16> {
+    u16::try_from(parse_u32(bytes)?).ok()
+}
+
 /// Safe `!Send + !Sync` RAII terminal emulator handle backed by static `libghostty-vt` v1.1.0.
 pub struct GhosttyTerminal {
+    id: u64,
     raw: sys::GhosttyTerminal,
-    callbacks: Box<CallbackState>,
+    callbacks: NonNull<CallbackState>,
     internal_render_state: GhosttyRenderState,
     palette: VtPalette,
     scrollback_max_bytes: usize,
     generation: u64,
+    mutation_epoch: u64,
+    last_damage_generation: Option<u64>,
     force_full_damage: bool,
-    cursor_shape: CursorShape,
-    decscusr_buf: Vec<u8>,
+    csi_observer: CsiObserver,
     primary_scrollback_len: usize,
-    primary_scrollback_bytes: usize,
+    primary_resident_bytes: usize,
     _not_send_sync: PhantomData<*mut ()>,
 }
 
@@ -127,26 +357,35 @@ impl GhosttyTerminal {
             }
         };
 
-        let callbacks = Box::new(CallbackState::new(cols, rows));
+        // Allocate callback state as raw pointer (never held as `Box` across C FFI calls).
+        let cb_ptr = Box::into_raw(Box::new(CallbackState::new(cols, rows)));
+        let Some(callbacks) = NonNull::new(cb_ptr) else {
+            // SAFETY: Free terminal if allocation pointer were null.
+            unsafe { sys::ghostty_terminal_free(raw) };
+            return Err(VtError::OutOfMemory);
+        };
+
         let mut term = Self {
+            id: NEXT_TERMINAL_ID.fetch_add(1, Ordering::Relaxed),
             raw,
             callbacks,
             internal_render_state,
             palette: VtPalette::default(),
             scrollback_max_bytes: DEFAULT_SCROLLBACK_MAX_BYTES,
             generation: 0,
+            mutation_epoch: 0,
+            last_damage_generation: None,
             force_full_damage: true,
-            cursor_shape: CursorShape::Block,
-            decscusr_buf: Vec::new(),
+            csi_observer: CsiObserver::new(rows),
             primary_scrollback_len: 0,
-            primary_scrollback_bytes: 0,
+            primary_resident_bytes: 0,
             _not_send_sync: PhantomData,
         };
 
         term.install_options()?;
         term.apply_palette_to_c(term.palette)?;
         // Set initial cell pixel geometry so Kitty graphics and XTWINOPS size reports work out of the box.
-        // SAFETY: `self.raw` is live; dimensions are validated non-zero.
+        // SAFETY: `term.raw` is live; dimensions are validated non-zero.
         check_result(unsafe {
             sys::ghostty_terminal_resize(
                 term.raw,
@@ -159,14 +398,41 @@ impl GhosttyTerminal {
         Ok(term)
     }
 
+    fn cb(&self) -> &CallbackState {
+        // SAFETY: `self.callbacks` is owned by `self` and no C FFI call is executing during `&self`.
+        unsafe { self.callbacks.as_ref() }
+    }
+
+    fn cb_mut(&mut self) -> &mut CallbackState {
+        // SAFETY: `self.callbacks` is exclusively owned by `&mut self` outside C FFI calls.
+        unsafe { self.callbacks.as_mut() }
+    }
+
     fn install_options(&mut self) -> Result<(), VtError> {
-        let userdata_ptr = ptr::from_mut(self.callbacks.as_mut()).cast::<c_void>();
+        let userdata_ptr = self.callbacks.as_ptr().cast::<c_void>();
         let scrollback_cap = self.scrollback_max_bytes;
         let unknown_max = MAX_OSC_PAYLOAD_BYTES;
 
-        // SAFETY: `userdata_ptr` points to heap-allocated `Box<CallbackState>` which stays at a
-        // stable address until `Drop` clears `USERDATA` and frees `self.raw`. Function-pointer
-        // options pass the function pointer itself as `*const c_void` per `<ghostty/vt/types.h>`.
+        let callbacks: [(sys::GhosttyTerminalOption, *const c_void); 15] = [
+            (sys::GHOSTTY_TERMINAL_OPT_WRITE_PTY, (cb_write_pty as sys::GhosttyTerminalWritePtyFn) as *const c_void),
+            (sys::GHOSTTY_TERMINAL_OPT_BELL, (cb_bell as sys::GhosttyTerminalBellFn) as *const c_void),
+            (sys::GHOSTTY_TERMINAL_OPT_TITLE_CHANGED, (cb_title_changed as sys::GhosttyTerminalTitleChangedFn) as *const c_void),
+            (sys::GHOSTTY_TERMINAL_OPT_PWD_CHANGED, (cb_pwd_changed as sys::GhosttyTerminalPwdChangedFn) as *const c_void),
+            (sys::GHOSTTY_TERMINAL_OPT_SIZE, (cb_size as sys::GhosttyTerminalSizeFn) as *const c_void),
+            (sys::GHOSTTY_TERMINAL_OPT_UNKNOWN_SEQUENCE, (cb_unknown_sequence as sys::GhosttyTerminalUnknownSequenceFn) as *const c_void),
+            (sys::GHOSTTY_TERMINAL_OPT_CLIPBOARD_WRITE, (cb_clipboard_write as sys::GhosttyTerminalClipboardWriteFn) as *const c_void),
+            (sys::GHOSTTY_TERMINAL_OPT_CLIPBOARD_READ, (cb_clipboard_read as sys::GhosttyTerminalClipboardReadFn) as *const c_void),
+            (sys::GHOSTTY_TERMINAL_OPT_DESKTOP_NOTIFICATION, (cb_desktop_notification as sys::GhosttyTerminalDesktopNotificationFn) as *const c_void),
+            (sys::GHOSTTY_TERMINAL_OPT_PROGRESS_REPORT, (cb_progress_report as sys::GhosttyTerminalProgressReportFn) as *const c_void),
+            (sys::GHOSTTY_TERMINAL_OPT_PROGRAM_STATUS, (cb_program_status as sys::GhosttyTerminalProgramStatusFn) as *const c_void),
+            (sys::GHOSTTY_TERMINAL_OPT_SEMANTIC_PROMPT, (cb_semantic_prompt as sys::GhosttyTerminalSemanticPromptFn) as *const c_void),
+            (sys::GHOSTTY_TERMINAL_OPT_RENDER_HOLD, (cb_render_hold as sys::GhosttyTerminalRenderHoldFn) as *const c_void),
+            (sys::GHOSTTY_TERMINAL_OPT_RESET, (cb_reset as sys::GhosttyTerminalResetFn) as *const c_void),
+            (sys::GHOSTTY_TERMINAL_OPT_RESIZE_WINDOW, (cb_resize_window as sys::GhosttyTerminalResizeWindowFn) as *const c_void),
+        ];
+
+        // SAFETY: `userdata_ptr` is a `NonNull<CallbackState>` allocated with `Box::into_raw`
+        // that stays at a stable address until `Drop` clears `USERDATA` and frees `self.raw`.
         unsafe {
             check_result(sys::ghostty_terminal_set(
                 self.raw,
@@ -183,137 +449,64 @@ impl GhosttyTerminal {
                 sys::GHOSTTY_TERMINAL_OPT_UNKNOWN_MAX_BYTES,
                 (&raw const unknown_max).cast::<c_void>(),
             ))?;
+            for (opt, fn_ptr) in callbacks {
+                check_result(sys::ghostty_terminal_set(self.raw, opt, fn_ptr))?;
+            }
 
-            let on_write_pty: sys::GhosttyTerminalWritePtyFn = cb_write_pty;
-            let on_bell: sys::GhosttyTerminalBellFn = cb_bell;
-            let on_title: sys::GhosttyTerminalTitleChangedFn = cb_title_changed;
-            let on_pwd: sys::GhosttyTerminalPwdChangedFn = cb_pwd_changed;
-            let on_size: sys::GhosttyTerminalSizeFn = cb_size;
-            let on_unknown: sys::GhosttyTerminalUnknownSequenceFn = cb_unknown_sequence;
-            let on_clip_w: sys::GhosttyTerminalClipboardWriteFn = cb_clipboard_write;
-            let on_clip_r: sys::GhosttyTerminalClipboardReadFn = cb_clipboard_read;
-            let on_notif: sys::GhosttyTerminalDesktopNotificationFn = cb_desktop_notification;
-            let on_progress: sys::GhosttyTerminalProgressReportFn = cb_progress_report;
-            let on_prog_status: sys::GhosttyTerminalProgramStatusFn = cb_program_status;
-            let on_prompt: sys::GhosttyTerminalSemanticPromptFn = cb_semantic_prompt;
-            let on_render_hold: sys::GhosttyTerminalRenderHoldFn = cb_render_hold;
-            let on_reset: sys::GhosttyTerminalResetFn = cb_reset;
-            let on_resize_win: sys::GhosttyTerminalResizeWindowFn = cb_resize_window;
-
-            check_result(sys::ghostty_terminal_set(
-                self.raw,
-                sys::GHOSTTY_TERMINAL_OPT_WRITE_PTY,
-                on_write_pty as *const c_void,
-            ))?;
-            check_result(sys::ghostty_terminal_set(
-                self.raw,
-                sys::GHOSTTY_TERMINAL_OPT_BELL,
-                on_bell as *const c_void,
-            ))?;
-            check_result(sys::ghostty_terminal_set(
-                self.raw,
-                sys::GHOSTTY_TERMINAL_OPT_TITLE_CHANGED,
-                on_title as *const c_void,
-            ))?;
-            check_result(sys::ghostty_terminal_set(
-                self.raw,
-                sys::GHOSTTY_TERMINAL_OPT_PWD_CHANGED,
-                on_pwd as *const c_void,
-            ))?;
-            check_result(sys::ghostty_terminal_set(
-                self.raw,
-                sys::GHOSTTY_TERMINAL_OPT_SIZE,
-                on_size as *const c_void,
-            ))?;
-            check_result(sys::ghostty_terminal_set(
-                self.raw,
-                sys::GHOSTTY_TERMINAL_OPT_UNKNOWN_SEQUENCE,
-                on_unknown as *const c_void,
-            ))?;
-            check_result(sys::ghostty_terminal_set(
-                self.raw,
-                sys::GHOSTTY_TERMINAL_OPT_CLIPBOARD_WRITE,
-                on_clip_w as *const c_void,
-            ))?;
-            check_result(sys::ghostty_terminal_set(
-                self.raw,
-                sys::GHOSTTY_TERMINAL_OPT_CLIPBOARD_READ,
-                on_clip_r as *const c_void,
-            ))?;
-            check_result(sys::ghostty_terminal_set(
-                self.raw,
-                sys::GHOSTTY_TERMINAL_OPT_DESKTOP_NOTIFICATION,
-                on_notif as *const c_void,
-            ))?;
-            check_result(sys::ghostty_terminal_set(
-                self.raw,
-                sys::GHOSTTY_TERMINAL_OPT_PROGRESS_REPORT,
-                on_progress as *const c_void,
-            ))?;
-            check_result(sys::ghostty_terminal_set(
-                self.raw,
-                sys::GHOSTTY_TERMINAL_OPT_PROGRAM_STATUS,
-                on_prog_status as *const c_void,
-            ))?;
-            check_result(sys::ghostty_terminal_set(
-                self.raw,
-                sys::GHOSTTY_TERMINAL_OPT_SEMANTIC_PROMPT,
-                on_prompt as *const c_void,
-            ))?;
-            check_result(sys::ghostty_terminal_set(
-                self.raw,
-                sys::GHOSTTY_TERMINAL_OPT_RENDER_HOLD,
-                on_render_hold as *const c_void,
-            ))?;
-            check_result(sys::ghostty_terminal_set(
-                self.raw,
-                sys::GHOSTTY_TERMINAL_OPT_RESET,
-                on_reset as *const c_void,
-            ))?;
-            check_result(sys::ghostty_terminal_set(
-                self.raw,
-                sys::GHOSTTY_TERMINAL_OPT_RESIZE_WINDOW,
-                on_resize_win as *const c_void,
-            ))?;
-
-            // Enforce Kitty graphics sandbox explicitly (file/temp-file/shm mediums off).
+            // Enforce Kitty graphics sandbox fail-closed (accept only SUCCESS or UNSUPPORTED).
             let off = false;
-            let _ = sys::ghostty_terminal_set(
-                self.raw,
-                sys::GHOSTTY_TERMINAL_OPT_KITTY_IMAGE_MEDIUM_FILE,
-                (&raw const off).cast::<c_void>(),
-            );
-            let _ = sys::ghostty_terminal_set(
-                self.raw,
-                sys::GHOSTTY_TERMINAL_OPT_KITTY_IMAGE_MEDIUM_TEMP_FILE,
-                ptr::null(),
-            );
-            let _ = sys::ghostty_terminal_set(
-                self.raw,
-                sys::GHOSTTY_TERMINAL_OPT_KITTY_IMAGE_MEDIUM_SHARED_MEM,
-                (&raw const off).cast::<c_void>(),
-            );
+            for (opt, val) in [
+                (
+                    sys::GHOSTTY_TERMINAL_OPT_KITTY_IMAGE_MEDIUM_FILE,
+                    (&raw const off).cast::<c_void>(),
+                ),
+                (
+                    sys::GHOSTTY_TERMINAL_OPT_KITTY_IMAGE_MEDIUM_TEMP_FILE,
+                    ptr::null(),
+                ),
+                (
+                    sys::GHOSTTY_TERMINAL_OPT_KITTY_IMAGE_MEDIUM_SHARED_MEM,
+                    (&raw const off).cast::<c_void>(),
+                ),
+            ] {
+                let rc = sys::ghostty_terminal_set(self.raw, opt, val);
+                if rc != sys::GHOSTTY_SUCCESS && rc != sys::GHOSTTY_UNSUPPORTED {
+                    return Err(VtError::from_code(rc));
+                }
+            }
         }
 
         Ok(())
+    }
+
+    pub(crate) fn id(&self) -> u64 {
+        self.id
     }
 
     pub(crate) fn raw(&self) -> sys::GhosttyTerminal {
         self.raw
     }
 
+    pub(crate) fn mutation_epoch(&self) -> u64 {
+        self.mutation_epoch
+    }
+
     pub(crate) fn bump_generation(&mut self) {
         self.generation = self.generation.saturating_add(1);
     }
 
+    fn bump_mutation_epoch(&mut self) {
+        self.mutation_epoch = self.mutation_epoch.saturating_add(1);
+    }
+
     #[must_use]
     pub fn cols(&self) -> u16 {
-        self.callbacks.cols
+        self.cb().cols
     }
 
     #[must_use]
     pub fn rows(&self) -> u16 {
-        self.callbacks.rows
+        self.cb().rows
     }
 
     #[must_use]
@@ -321,14 +514,17 @@ impl GhosttyTerminal {
         self.generation
     }
 
+    /// Returns the active screen's inclusive 0-based `(top, bottom)` scroll region (`DECSTBM`).
+    #[must_use]
+    pub fn scroll_region(&self) -> (u16, u16) {
+        self.csi_observer.scroll_region(self.in_alt())
+    }
+
     /// Resizes the terminal grid using the current cell pixel geometry.
     pub fn resize(&mut self, cols: u16, rows: u16) -> Result<(), VtError> {
-        self.resize_with_cell_px(
-            cols,
-            rows,
-            self.callbacks.cell_width_px,
-            self.callbacks.cell_height_px,
-        )
+        let cell_w = self.cb().cell_width_px;
+        let cell_h = self.cb().cell_height_px;
+        self.resize_with_cell_px(cols, rows, cell_w, cell_h)
     }
 
     /// Resizes the terminal grid and updates cell pixel dimensions (for Kitty graphics & XTWINOPS).
@@ -344,33 +540,59 @@ impl GhosttyTerminal {
         }
         let cell_w = cell_width_px.max(1);
         let cell_h = cell_height_px.max(1);
-        self.callbacks.cols = cols;
-        self.callbacks.rows = rows;
-        self.callbacks.cell_width_px = cell_w;
-        self.callbacks.cell_height_px = cell_h;
 
-        // SAFETY: `self.raw` is live and dimensions are validated non-zero.
-        check_result(unsafe { sys::ghostty_terminal_resize(self.raw, cols, rows, cell_w, cell_h) })?;
+        let prev = {
+            let cb = self.cb_mut();
+            let prev = (cb.cols, cb.rows, cb.cell_width_px, cb.cell_height_px);
+            cb.cols = cols;
+            cb.rows = rows;
+            cb.cell_width_px = cell_w;
+            cb.cell_height_px = cell_h;
+            prev
+        };
+
+        // SAFETY: `self.raw` is live, dimensions are validated non-zero, and no `CallbackState`
+        // reference is held across the FFI call.
+        let rc = unsafe { sys::ghostty_terminal_resize(self.raw, cols, rows, cell_w, cell_h) };
+        if let Err(err) = check_result(rc) {
+            let cb = self.cb_mut();
+            (cb.cols, cb.rows, cb.cell_width_px, cb.cell_height_px) = prev;
+            return Err(err);
+        }
+
+        self.csi_observer.reset_regions(rows);
+        self.bump_mutation_epoch();
         self.refresh_primary_scrollback_stats();
         self.force_full_damage = true;
         self.bump_generation();
         Ok(())
     }
 
+    /// Drains any pending events emitted outside `feed_bytes` (e.g. DEC mode `2048` in-band size
+    /// report emitted during [`Self::resize`]).
+    pub fn drain_pending_events(&mut self, out_events: &mut Vec<VtEvent>) {
+        out_events.append(&mut self.cb_mut().pending_events);
+    }
+
     /// Performs a full terminal reset (RIS), clearing screen, scrollback, modes, title, and CWD.
     pub fn reset(&mut self) {
-        // SAFETY: `self.raw` is live.
+        // SAFETY: `self.raw` is live; no `CallbackState` reference held across FFI.
         unsafe { sys::ghostty_terminal_reset(self.raw) };
-        self.callbacks.title = None;
-        self.callbacks.cwd = None;
-        self.callbacks.cwd_host.clear();
-        self.callbacks.osc_agent_signal = None;
-        self.callbacks.last_program_status = None;
-        self.callbacks.last_progress = None;
-        self.callbacks.prompt_events.clear();
-        self.callbacks.sync_hold_started_ms = None;
-        self.cursor_shape = CursorShape::Block;
-        self.decscusr_buf.clear();
+        let rows = self.cb().rows;
+        {
+            let cb = self.cb_mut();
+            cb.title = None;
+            cb.cwd = None;
+            cb.cwd_host.clear();
+            cb.osc_agent_signal = None;
+            cb.last_program_status = None;
+            cb.last_progress = None;
+            cb.sync_hold_started_ms = None;
+            cb.cursor_shape = CursorShape::Block;
+            cb.pending_events.clear();
+        }
+        self.csi_observer.reset_all(rows);
+        self.bump_mutation_epoch();
         self.refresh_primary_scrollback_stats();
         self.force_full_damage = true;
         self.bump_generation();
@@ -395,30 +617,38 @@ impl GhosttyTerminal {
         out_events: &mut Vec<VtEvent>,
     ) {
         let replay = matches!(mode, FeedMode::Replay);
-        if !replay && now_ms > 0 {
-            let _ = self.flush_expired_sync_update(now_ms, DEFAULT_SYNC_UPDATE_TIMEOUT_MS, out_events);
+        if !replay {
+            let _ = self.flush_expired_sync_update(now_ms, DEFAULT_SYNC_UPDATE_TIMEOUT_MS);
         }
         if data.is_empty() {
+            out_events.append(&mut self.cb_mut().pending_events);
             return;
         }
 
-        self.callbacks.replay_mode = replay;
-        self.callbacks.current_now_ms = now_ms;
-        self.callbacks.pending_events.clear();
+        let (mut shape, rows) = {
+            let cb = self.cb_mut();
+            cb.replay_mode = replay;
+            cb.current_now_ms = now_ms;
+            (cb.cursor_shape, cb.rows)
+        };
+        self.csi_observer.observe(data, rows, &mut shape);
+        self.cb_mut().cursor_shape = shape;
 
-        self.observe_decscusr(data);
-
-        // SAFETY: `self.raw` is live; `data` is valid for `data.len()` bytes; callbacks never
-        // re-enter `ghostty_terminal_vt_write`.
+        // SAFETY: `self.raw` is live; `data` is valid for `data.len()` bytes; no `CallbackState`
+        // reference is held across FFI; callbacks never re-enter `ghostty_terminal_vt_write`.
         unsafe { sys::ghostty_terminal_vt_write(self.raw, data.as_ptr(), data.len()) };
 
         if replay && self.is_synchronized_update_active() {
             self.clear_sync_mode();
         }
 
-        out_events.append(&mut self.callbacks.pending_events);
-        self.callbacks.replay_mode = false;
+        {
+            let cb = self.cb_mut();
+            out_events.append(&mut cb.pending_events);
+            cb.replay_mode = false;
+        }
 
+        self.bump_mutation_epoch();
         self.refresh_primary_scrollback_stats();
         if !self.is_synchronized_update_active() {
             self.bump_generation();
@@ -428,29 +658,24 @@ impl GhosttyTerminal {
     /// Returns whether DEC mode 2026 synchronized output hold is currently active.
     #[must_use]
     pub fn is_synchronized_update_active(&self) -> bool {
-        self.callbacks.sync_hold_started_ms.is_some()
+        self.cb().sync_hold_started_ms.is_some()
             || self.get_mode(sys::GHOSTTY_MODE_SYNCHRONIZED_OUTPUT)
     }
 
     /// Flushes a held DEC 2026 synchronized update if `now_ms - started_ms >= timeout_ms`.
-    pub fn flush_expired_sync_update(
-        &mut self,
-        now_ms: u64,
-        timeout_ms: u64,
-        out_events: &mut Vec<VtEvent>,
-    ) -> bool {
-        let Some(started_ms) = self.callbacks.sync_hold_started_ms else {
+    pub fn flush_expired_sync_update(&mut self, now_ms: u64, timeout_ms: u64) -> bool {
+        let Some(started_ms) = self.cb().sync_hold_started_ms else {
             return false;
         };
         if now_ms.saturating_sub(started_ms) >= timeout_ms {
-            self.force_flush_sync_update(out_events);
+            self.force_flush_sync_update();
             return true;
         }
         false
     }
 
     /// Unconditionally ends any active DEC 2026 synchronized update hold.
-    pub fn force_flush_sync_update(&mut self, _out_events: &mut Vec<VtEvent>) {
+    pub fn force_flush_sync_update(&mut self) {
         if self.is_synchronized_update_active() {
             self.clear_sync_mode();
             self.force_full_damage = true;
@@ -459,7 +684,7 @@ impl GhosttyTerminal {
     }
 
     fn clear_sync_mode(&mut self) {
-        self.callbacks.sync_hold_started_ms = None;
+        self.cb_mut().sync_hold_started_ms = None;
         let cfg = sys::GhosttyTerminalModeConfig {
             mode: sys::GHOSTTY_MODE_SYNCHRONIZED_OUTPUT,
             value: false,
@@ -478,55 +703,31 @@ impl GhosttyTerminal {
     #[must_use]
     pub fn modes(&self) -> TermModes {
         let mut out = TermModes::empty();
-        if self.get_mode(sys::GHOSTTY_MODE_CURSOR_KEYS) {
-            out |= TermModes::APP_CURSOR;
-        }
-        if self.get_mode(sys::GHOSTTY_MODE_KEYPAD_KEYS) {
-            out |= TermModes::APP_KEYPAD;
-        }
-        if self.get_mode(sys::GHOSTTY_MODE_CURSOR_VISIBLE) {
-            out |= TermModes::SHOW_CURSOR;
+        let mode_map = [
+            (sys::GHOSTTY_MODE_CURSOR_KEYS, TermModes::APP_CURSOR),
+            (sys::GHOSTTY_MODE_KEYPAD_KEYS, TermModes::APP_KEYPAD),
+            (sys::GHOSTTY_MODE_CURSOR_VISIBLE, TermModes::SHOW_CURSOR),
+            (sys::GHOSTTY_MODE_BRACKETED_PASTE, TermModes::BRACKETED_PASTE),
+            (sys::GHOSTTY_MODE_FOCUS_EVENT, TermModes::FOCUS_IN_OUT),
+            (sys::GHOSTTY_MODE_MOUSE_EVENT_NORMAL, TermModes::MOUSE_REPORT_CLICK),
+            (sys::GHOSTTY_MODE_MOUSE_EVENT_X10, TermModes::MOUSE_REPORT_CLICK),
+            (sys::GHOSTTY_MODE_MOUSE_EVENT_BUTTON, TermModes::MOUSE_DRAG),
+            (sys::GHOSTTY_MODE_MOUSE_EVENT_ANY, TermModes::MOUSE_MOTION),
+            (sys::GHOSTTY_MODE_MOUSE_FORMAT_SGR, TermModes::SGR_MOUSE),
+            (sys::GHOSTTY_MODE_MOUSE_ALTERNATE_SCROLL, TermModes::ALTERNATE_SCROLL),
+            (sys::GHOSTTY_MODE_WRAPAROUND, TermModes::LINE_WRAP),
+            (sys::GHOSTTY_MODE_ORIGIN, TermModes::ORIGIN),
+            (sys::GHOSTTY_MODE_INSERT, TermModes::INSERT),
+            (sys::GHOSTTY_MODE_SYNCHRONIZED_OUTPUT, TermModes::SYNCHRONIZED_OUTPUT),
+            (sys::GHOSTTY_MODE_GRAPHEME_CLUSTER, TermModes::GRAPHEME_CLUSTER),
+        ];
+        for (raw_mode, flag) in mode_map {
+            if self.get_mode(raw_mode) {
+                out |= flag;
+            }
         }
         if self.in_alt() {
             out |= TermModes::ALT_SCREEN;
-        }
-        if self.get_mode(sys::GHOSTTY_MODE_BRACKETED_PASTE) {
-            out |= TermModes::BRACKETED_PASTE;
-        }
-        if self.get_mode(sys::GHOSTTY_MODE_FOCUS_EVENT) {
-            out |= TermModes::FOCUS_IN_OUT;
-        }
-        if self.get_mode(sys::GHOSTTY_MODE_MOUSE_EVENT_NORMAL)
-            || self.get_mode(sys::GHOSTTY_MODE_MOUSE_EVENT_X10)
-        {
-            out |= TermModes::MOUSE_REPORT_CLICK;
-        }
-        if self.get_mode(sys::GHOSTTY_MODE_MOUSE_EVENT_BUTTON) {
-            out |= TermModes::MOUSE_DRAG;
-        }
-        if self.get_mode(sys::GHOSTTY_MODE_MOUSE_EVENT_ANY) {
-            out |= TermModes::MOUSE_MOTION;
-        }
-        if self.get_mode(sys::GHOSTTY_MODE_MOUSE_FORMAT_SGR) {
-            out |= TermModes::SGR_MOUSE;
-        }
-        if self.get_mode(sys::GHOSTTY_MODE_MOUSE_ALTERNATE_SCROLL) {
-            out |= TermModes::ALTERNATE_SCROLL;
-        }
-        if self.get_mode(sys::GHOSTTY_MODE_WRAPAROUND) {
-            out |= TermModes::LINE_WRAP;
-        }
-        if self.get_mode(sys::GHOSTTY_MODE_ORIGIN) {
-            out |= TermModes::ORIGIN;
-        }
-        if self.get_mode(sys::GHOSTTY_MODE_INSERT) {
-            out |= TermModes::INSERT;
-        }
-        if self.get_mode(sys::GHOSTTY_MODE_SYNCHRONIZED_OUTPUT) {
-            out |= TermModes::SYNCHRONIZED_OUTPUT;
-        }
-        if self.get_mode(sys::GHOSTTY_MODE_GRAPHEME_CLUSTER) {
-            out |= TermModes::GRAPHEME_CLUSTER;
         }
 
         let kitty = self.kitty_keyboard_flags();
@@ -550,78 +751,39 @@ impl GhosttyTerminal {
 
     #[must_use]
     pub fn kitty_keyboard_flags(&self) -> u8 {
-        let mut flags: sys::GhosttyKittyKeyFlags = 0;
-        // SAFETY: Out-pointer matches `uint8_t*`.
-        let rc = unsafe {
-            sys::ghostty_terminal_get(
-                self.raw,
-                sys::GHOSTTY_TERMINAL_DATA_KITTY_KEYBOARD_FLAGS,
-                (&raw mut flags).cast::<c_void>(),
-            )
-        };
-        if rc == sys::GHOSTTY_SUCCESS {
-            flags
-        } else {
-            0
-        }
+        self.get_val::<sys::GhosttyKittyKeyFlags>(sys::GHOSTTY_TERMINAL_DATA_KITTY_KEYBOARD_FLAGS)
+            .unwrap_or(0)
     }
 
     #[must_use]
     pub fn modify_other_keys_state_2(&self) -> bool {
-        let mut active = false;
-        // SAFETY: Out-pointer matches `bool*`.
-        let rc = unsafe {
-            sys::ghostty_terminal_get(
-                self.raw,
-                sys::GHOSTTY_TERMINAL_DATA_MODIFY_OTHER_KEYS_STATE_2,
-                (&raw mut active).cast::<c_void>(),
-            )
-        };
-        rc == sys::GHOSTTY_SUCCESS && active
+        self.get_val::<bool>(sys::GHOSTTY_TERMINAL_DATA_MODIFY_OTHER_KEYS_STATE_2)
+            .unwrap_or(false)
     }
 
     #[must_use]
     pub fn cursor_at_prompt(&self) -> bool {
-        let mut at_prompt = false;
-        // SAFETY: Out-pointer matches `bool*`.
-        let rc = unsafe {
-            sys::ghostty_terminal_get(
-                self.raw,
-                sys::GHOSTTY_TERMINAL_DATA_CURSOR_AT_PROMPT,
-                (&raw mut at_prompt).cast::<c_void>(),
-            )
-        };
-        rc == sys::GHOSTTY_SUCCESS && at_prompt
+        self.get_val::<bool>(sys::GHOSTTY_TERMINAL_DATA_CURSOR_AT_PROMPT)
+            .unwrap_or(false)
     }
 
     /// Returns the current cursor snapshot (position, visibility, DECSCUSR shape, wide-cell flag).
     #[must_use]
     pub fn cursor(&self) -> CursorState {
-        let mut col = 0u16;
-        let mut row = 0u16;
-        let mut visible = true;
-        // SAFETY: Output pointers match C types documented in `<ghostty/vt/terminal.h>`.
-        unsafe {
-            let _ = sys::ghostty_terminal_get(
-                self.raw,
-                sys::GHOSTTY_TERMINAL_DATA_CURSOR_X,
-                (&raw mut col).cast::<c_void>(),
-            );
-            let _ = sys::ghostty_terminal_get(
-                self.raw,
-                sys::GHOSTTY_TERMINAL_DATA_CURSOR_Y,
-                (&raw mut row).cast::<c_void>(),
-            );
-            let _ = sys::ghostty_terminal_get(
-                self.raw,
-                sys::GHOSTTY_TERMINAL_DATA_CURSOR_VISIBLE,
-                (&raw mut visible).cast::<c_void>(),
-            );
-        }
-        let col = col.min(self.callbacks.cols.saturating_sub(1));
-        let row = row.min(self.callbacks.rows.saturating_sub(1));
+        let cb = self.cb();
+        let col = self
+            .get_val::<u16>(sys::GHOSTTY_TERMINAL_DATA_CURSOR_X)
+            .unwrap_or(0)
+            .min(cb.cols.saturating_sub(1));
+        let row = self
+            .get_val::<u16>(sys::GHOSTTY_TERMINAL_DATA_CURSOR_Y)
+            .unwrap_or(0)
+            .min(cb.rows.saturating_sub(1));
+        let visible = self
+            .get_val::<bool>(sys::GHOSTTY_TERMINAL_DATA_CURSOR_VISIBLE)
+            .unwrap_or(true);
+        let shape = cb.cursor_shape;
         let wide = self.is_active_cell_wide(col, row);
-        let shape = self.cursor_shape;
         CursorState {
             row,
             col,
@@ -649,27 +811,28 @@ impl GhosttyTerminal {
         if self.in_alt() {
             self.primary_scrollback_len
         } else {
-            let mut sb_rows = 0usize;
-            // SAFETY: Out-pointer matches `size_t*`.
-            let rc = unsafe {
-                sys::ghostty_terminal_get(
-                    self.raw,
-                    sys::GHOSTTY_TERMINAL_DATA_SCROLLBACK_ROWS,
-                    (&raw mut sb_rows).cast::<c_void>(),
-                )
-            };
-            if rc == sys::GHOSTTY_SUCCESS {
-                sb_rows
-            } else {
-                0
-            }
+            self.get_val::<usize>(sys::GHOSTTY_TERMINAL_DATA_SCROLLBACK_ROWS)
+                .unwrap_or(0)
         }
     }
 
-    /// Resident byte footprint of primary screen pages (bounded by `4 MiB` + ~1 page granularity).
+    /// Scrollback byte usage (`0` when no scrollback lines are retained, matching Seam 1 contract).
+    ///
+    /// For total Ghostty primary page resident memory (including the active screen page), see
+    /// [`Self::primary_resident_bytes`].
     #[must_use]
     pub fn scrollback_bytes(&self) -> usize {
-        self.primary_scrollback_bytes
+        if self.scrollback_len() == 0 {
+            0
+        } else {
+            self.primary_resident_bytes
+        }
+    }
+
+    /// Total resident byte footprint of primary screen pages (bounded by `4 MiB` + ~1 page granularity).
+    #[must_use]
+    pub fn primary_resident_bytes(&self) -> usize {
+        self.primary_resident_bytes
     }
 
     /// Configured scrollback byte ceiling (defaults to `4 MiB`).
@@ -684,37 +847,13 @@ impl GhosttyTerminal {
         if self.in_alt() || delta == 0 {
             return;
         }
-        let prev = self.scroll_offset();
-        // Ghostty uses negative delta = up, positive delta = down.
-        let ghostty_delta = delta.saturating_neg();
         let behavior = sys::GhosttyTerminalScrollViewport {
             tag: sys::GHOSTTY_TERMINAL_SCROLL_VIEWPORT_DELTA,
             value: sys::GhosttyTerminalScrollViewportValue {
-                delta: ghostty_delta,
+                delta: delta.saturating_neg(),
             },
         };
-        // SAFETY: `self.raw` is live; `behavior` is initialized for `DELTA`.
-        let _ = unsafe { sys::ghostty_terminal_scroll_viewport(self.raw, behavior) };
-        if self.scroll_offset() != prev {
-            self.bump_generation();
-        }
-    }
-
-    /// Scrolls directly to the top of scrollback history.
-    pub fn scroll_to_top(&mut self) {
-        if self.in_alt() {
-            return;
-        }
-        let prev = self.scroll_offset();
-        let behavior = sys::GhosttyTerminalScrollViewport {
-            tag: sys::GHOSTTY_TERMINAL_SCROLL_VIEWPORT_TOP,
-            value: sys::GhosttyTerminalScrollViewportValue { delta: 0 },
-        };
-        // SAFETY: `self.raw` is live.
-        let _ = unsafe { sys::ghostty_terminal_scroll_viewport(self.raw, behavior) };
-        if self.scroll_offset() != prev {
-            self.bump_generation();
-        }
+        self.scroll_viewport(behavior);
     }
 
     /// Pins the viewport back to the bottom (live active area).
@@ -726,9 +865,7 @@ impl GhosttyTerminal {
             tag: sys::GHOSTTY_TERMINAL_SCROLL_VIEWPORT_BOTTOM,
             value: sys::GhosttyTerminalScrollViewportValue { delta: 0 },
         };
-        // SAFETY: `self.raw` is live.
-        let _ = unsafe { sys::ghostty_terminal_scroll_viewport(self.raw, behavior) };
-        self.bump_generation();
+        self.scroll_viewport(behavior);
     }
 
     /// Jumps across semantic `OSC 133` prompt marks (negative = previous prompt, positive = next prompt).
@@ -736,14 +873,18 @@ impl GhosttyTerminal {
         if self.in_alt() || delta_prompts == 0 {
             return;
         }
-        let prev = self.scroll_offset();
         let behavior = sys::GhosttyTerminalScrollViewport {
             tag: sys::GHOSTTY_TERMINAL_SCROLL_VIEWPORT_DELTA_PROMPT,
             value: sys::GhosttyTerminalScrollViewportValue {
                 delta_prompt: delta_prompts,
             },
         };
-        // SAFETY: `self.raw` is live.
+        self.scroll_viewport(behavior);
+    }
+
+    fn scroll_viewport(&mut self, behavior: sys::GhosttyTerminalScrollViewport) {
+        let prev = self.scroll_offset();
+        // SAFETY: `self.raw` is live; `behavior` is initialized for its tag.
         let _ = unsafe { sys::ghostty_terminal_scroll_viewport(self.raw, behavior) };
         if self.scroll_offset() != prev {
             self.bump_generation();
@@ -754,57 +895,93 @@ impl GhosttyTerminal {
     ///
     /// Parser-state-safe: toggles `GHOSTTY_TERMINAL_OPT_SCROLLBACK_MAX_BYTES` to `0` and restores
     /// the configured cap without injecting escape bytes into an in-flight VT stream.
-    pub fn clear_scrollback(&mut self) {
+    pub fn clear_scrollback(&mut self) -> Result<(), VtError> {
         if self.in_alt() {
-            return;
+            return Ok(());
         }
         let zero = 0usize;
         let restore = self.scrollback_max_bytes;
         // SAFETY: `SCROLLBACK_MAX_BYTES` expects `*const size_t`.
         unsafe {
-            let _ = sys::ghostty_terminal_set(
+            check_result(sys::ghostty_terminal_set(
                 self.raw,
                 sys::GHOSTTY_TERMINAL_OPT_SCROLLBACK_MAX_BYTES,
                 (&raw const zero).cast::<c_void>(),
-            );
-            let _ = sys::ghostty_terminal_set(
+            ))?;
+            check_result(sys::ghostty_terminal_set(
                 self.raw,
                 sys::GHOSTTY_TERMINAL_OPT_SCROLLBACK_MAX_BYTES,
                 (&raw const restore).cast::<c_void>(),
-            );
+            ))?;
         }
         self.scroll_to_bottom();
+        self.bump_mutation_epoch();
         self.refresh_primary_scrollback_stats();
         self.force_full_damage = true;
         self.bump_generation();
+        Ok(())
     }
 
-    /// Clears both retained scrollback history and the active screen (matching `Cmd+K` clear).
-    pub fn clear_screen_and_scrollback(&mut self) {
+    /// Clears scrollback, resets `DECOM`/`DECSTBM`, erases the active screen, and homes the cursor
+    /// to `(0, 0)` (matching Seam 1 `TerminalVt::clear_scrollback` / `Cmd+K` clear).
+    ///
+    /// Parser-state-safe: checks `GHOSTTY_TERMINAL_DATA_VT_GROUND` and cancels any unfinished
+    /// control sequence with `CAN` (`0x18`) under `replay_mode = true` before resetting margins
+    /// and erasing the display.
+    pub fn clear_screen_and_scrollback(&mut self) -> Result<(), VtError> {
         if self.in_alt() {
-            return;
+            return Ok(());
         }
-        let mut discarded = Vec::new();
-        self.force_flush_sync_update(&mut discarded);
-        self.clear_scrollback();
-        // SAFETY: `self.raw` is live; erase active display + home cursor.
-        let clear_seq = b"\x1b[2J\x1b[H";
+        self.force_flush_sync_update();
+        if self.in_alt() {
+            return Ok(());
+        }
+        self.clear_scrollback()?;
+
+        let at_ground = self
+            .get_val::<bool>(sys::GHOSTTY_TERMINAL_DATA_VT_GROUND)
+            .unwrap_or(true);
+        let prev_replay = {
+            let cb = self.cb_mut();
+            let prev = cb.replay_mode;
+            cb.replay_mode = true;
+            prev
+        };
+
+        let clear_seq: &[u8] = if at_ground {
+            b"\x1b[?6l\x1b[r\x1b[2J\x1b[H"
+        } else {
+            b"\x18\x1b[?6l\x1b[r\x1b[2J\x1b[H"
+        };
+        // SAFETY: `self.raw` is live; no `CallbackState` ref held across FFI; `replay_mode` suppresses side effects.
         unsafe { sys::ghostty_terminal_vt_write(self.raw, clear_seq.as_ptr(), clear_seq.len()) };
+
+        let rows = {
+            let cb = self.cb_mut();
+            cb.replay_mode = prev_replay;
+            cb.pending_events.clear();
+            cb.rows
+        };
+        self.csi_observer.state = VtParseState::Ground;
+        self.csi_observer.primary_scroll_region = (0, rows.saturating_sub(1));
+        self.bump_mutation_epoch();
         self.refresh_primary_scrollback_stats();
         self.force_full_damage = true;
         self.bump_generation();
+        Ok(())
     }
 
     /// Updates the default foreground, background, cursor, and 16-color ANSI palette (also used
     /// by Ghostty when answering `OSC 10/11/12/4` color queries).
-    pub fn set_palette(&mut self, palette: VtPalette) {
+    pub fn set_palette(&mut self, palette: VtPalette) -> Result<(), VtError> {
         if self.palette == palette {
-            return;
+            return Ok(());
         }
+        self.apply_palette_to_c(palette)?;
         self.palette = palette;
-        let _ = self.apply_palette_to_c(palette);
         self.force_full_damage = true;
         self.bump_generation();
+        Ok(())
     }
 
     #[must_use]
@@ -851,51 +1028,54 @@ impl GhosttyTerminal {
 
     #[must_use]
     pub fn title(&self) -> Option<&str> {
-        self.callbacks.title.as_deref()
+        self.cb().title.as_deref()
     }
 
     #[must_use]
     pub fn cwd(&self) -> Option<&str> {
-        self.callbacks.cwd.as_deref()
+        self.cb().cwd.as_deref()
     }
 
     #[must_use]
     pub fn cwd_host(&self) -> &str {
-        &self.callbacks.cwd_host
+        &self.cb().cwd_host
     }
 
     #[must_use]
     pub fn osc_agent_signal(&self) -> Option<AgentActivitySignal> {
-        self.callbacks.osc_agent_signal
+        self.cb().osc_agent_signal
     }
 
     #[must_use]
     pub fn last_program_status(&self) -> Option<&ProgramStatus> {
-        self.callbacks.last_program_status.as_ref()
+        self.cb().last_program_status.as_ref()
     }
 
     #[must_use]
     pub fn last_progress(&self) -> Option<ProgressReport> {
-        self.callbacks.last_progress
-    }
-
-    #[must_use]
-    pub fn semantic_prompt_events(&self) -> &[SemanticPromptEvent] {
-        &self.callbacks.prompt_events
+        self.cb().last_progress
     }
 
     #[must_use]
     pub fn bell_count(&self) -> u64 {
-        self.callbacks.bell_count
+        self.cb().bell_count
     }
 
     /// Drains and resets accumulated viewport damage via the internal [`GhosttyRenderState`].
+    ///
+    /// While DEC 2026 synchronized output hold is active, returns empty partial damage without
+    /// draining Ghostty's dirty bits so dirty rows remain intact once `\x1b[?2026l` arrives.
     pub fn take_damage(&mut self) -> VtDamage {
-        // SAFETY: `self.internal_render_state` and `self.raw` are owned by `&mut self`.
+        if self.is_synchronized_update_active() {
+            return VtDamage::Partial(Vec::new());
+        }
+        if !self.force_full_damage && self.last_damage_generation == Some(self.generation) {
+            return VtDamage::Partial(Vec::new());
+        }
         let update_ok = self.internal_render_state.update_raw(self.raw).is_ok();
         if update_ok {
             if let Ok(cur) = self.internal_render_state.cursor() {
-                self.cursor_shape = cur.shape;
+                self.cb_mut().cursor_shape = cur.shape;
             }
         }
         let damage = if self.force_full_damage || !update_ok {
@@ -907,15 +1087,19 @@ impl GhosttyTerminal {
                 .unwrap_or(VtDamage::Full)
         };
         let _ = self.internal_render_state.clean();
+        self.last_damage_generation = Some(self.generation);
         damage
     }
 
     /// Zero-copy visitation of every cell in 0-based visible row `vis_row`.
     pub fn visit_visible_row(&self, vis_row: usize, f: &mut dyn FnMut(CellView<'_>)) {
-        if vis_row >= usize::from(self.callbacks.rows) {
+        if vis_row >= usize::from(self.cb().rows) {
             return;
         }
-        self.visit_grid_row(sys::GHOSTTY_POINT_TAG_VIEWPORT, vis_row as u32, f);
+        let Ok(row_u32) = u32::try_from(vis_row) else {
+            return;
+        };
+        self.visit_grid_row(sys::GHOSTTY_POINT_TAG_VIEWPORT, row_u32, f);
     }
 
     /// Zero-copy visitation of every cell in absolute row `abs_row` (`0..total_row_count()`).
@@ -923,18 +1107,21 @@ impl GhosttyTerminal {
         if abs_row >= self.total_row_count() {
             return false;
         }
+        let Ok(row_u32) = u32::try_from(abs_row) else {
+            return false;
+        };
         let tag = if self.in_alt() {
             sys::GHOSTTY_POINT_TAG_ACTIVE
         } else {
             sys::GHOSTTY_POINT_TAG_SCREEN
         };
-        self.visit_grid_row(tag, abs_row as u32, f);
+        self.visit_grid_row(tag, row_u32, f);
         true
     }
 
     #[must_use]
     pub fn visible_row_to_abs(&self, vis_row: usize) -> Option<usize> {
-        if vis_row >= usize::from(self.callbacks.rows) {
+        if vis_row >= usize::from(self.cb().rows) {
             return None;
         }
         if self.in_alt() {
@@ -948,38 +1135,32 @@ impl GhosttyTerminal {
     #[must_use]
     pub fn total_row_count(&self) -> usize {
         if self.in_alt() {
-            usize::from(self.callbacks.rows)
+            usize::from(self.cb().rows)
         } else {
-            let mut total = 0usize;
-            // SAFETY: Out-pointer matches `size_t*`.
-            let rc = unsafe {
-                sys::ghostty_terminal_get(
-                    self.raw,
-                    sys::GHOSTTY_TERMINAL_DATA_TOTAL_ROWS,
-                    (&raw mut total).cast::<c_void>(),
-                )
-            };
-            if rc == sys::GHOSTTY_SUCCESS {
-                total
-            } else {
-                usize::from(self.callbacks.rows)
-            }
+            self.get_val::<usize>(sys::GHOSTTY_TERMINAL_DATA_TOTAL_ROWS)
+                .unwrap_or_else(|| usize::from(self.cb().rows))
         }
     }
 
     /// Returns the validated OSC-8 hyperlink at absolute row `abs_row` and column `col`.
+    ///
+    /// ABI note (`<ghostty/vt/grid_ref.h>` v1.1.0): `libghostty-vt` v1.1.0 exposes the hyperlink
+    /// URI (`ghostty_grid_ref_hyperlink_uri`) without a separate OSC-8 `id=` getter, so `id`
+    /// mirrors `uri`.
     #[must_use]
     pub fn hyperlink_at_abs(&self, abs_row: usize, col: usize) -> Option<HyperlinkTarget> {
-        if abs_row >= self.total_row_count() || col >= usize::from(self.callbacks.cols) {
+        if abs_row >= self.total_row_count() || col >= usize::from(self.cb().cols) {
             return None;
         }
+        let row_u32 = u32::try_from(abs_row).ok()?;
+        let col_u16 = u16::try_from(col).ok()?;
         let tag = if self.in_alt() {
             sys::GHOSTTY_POINT_TAG_ACTIVE
         } else {
             sys::GHOSTTY_POINT_TAG_SCREEN
         };
         let mut gref = sys::GhosttyGridRef::default();
-        let pt = sys::GhosttyPoint::new(tag, col as u16, abs_row as u32);
+        let pt = sys::GhosttyPoint::new(tag, col_u16, row_u32);
         // SAFETY: `self.raw` is live; `gref` does not outlive this call.
         if unsafe { sys::ghostty_terminal_grid_ref(self.raw, pt, &mut gref) }
             != sys::GHOSTTY_SUCCESS
@@ -1005,7 +1186,9 @@ impl GhosttyTerminal {
         let start_row = sb.saturating_sub(count);
         let mut out = Vec::with_capacity(count);
         for row in start_row..sb {
-            out.push(self.format_grid_row(sys::GHOSTTY_POINT_TAG_SCREEN, row as u32));
+            if let Ok(row_u32) = u32::try_from(row) {
+                out.push(self.format_grid_row(sys::GHOSTTY_POINT_TAG_SCREEN, row_u32, None));
+            }
         }
         out
     }
@@ -1013,23 +1196,24 @@ impl GhosttyTerminal {
     /// Returns trimmed text of 0-based active row `row`.
     #[must_use]
     pub fn line_text(&self, row: u16) -> Option<String> {
-        if row >= self.callbacks.rows {
+        if row >= self.cb().rows {
             return None;
         }
-        Some(self.format_grid_row(sys::GHOSTTY_POINT_TAG_ACTIVE, u32::from(row)))
+        Some(self.format_grid_row(sys::GHOSTTY_POINT_TAG_ACTIVE, u32::from(row), None))
     }
 
-    /// Returns trimmed text lines of the active screen area.
+    /// Returns active screen lines, preserving trailing spaces up to `cursor().col` on the cursor
+    /// row (matching Seam 1 `TerminalVt::visible_lines` contract).
     #[must_use]
     pub fn visible_lines(&self) -> Vec<String> {
-        (0..self.callbacks.rows)
-            .map(|r| self.format_grid_row(sys::GHOSTTY_POINT_TAG_ACTIVE, u32::from(r)))
+        let cur = self.cursor();
+        let rows = self.cb().rows;
+        (0..rows)
+            .map(|r| {
+                let min_cursor_col = (r == cur.row).then_some(usize::from(cur.col));
+                self.format_grid_row(sys::GHOSTTY_POINT_TAG_ACTIVE, u32::from(r), min_cursor_col)
+            })
             .collect()
-    }
-
-    /// Formats the active screen as plain UTF-8 text via Ghostty's formatter.
-    pub fn format_plain(&self, unwrap: bool, trim: bool) -> Result<String, VtError> {
-        format_terminal_text(self.raw, None, unwrap, trim)
     }
 
     // ---- Selection APIs (`selection.h`) ----
@@ -1185,16 +1369,9 @@ impl GhosttyTerminal {
     /// Returns the active selection as a lifetime-checked [`Selection<'_>`], if any.
     #[must_use]
     pub fn active_selection(&self) -> Option<Selection<'_>> {
-        let mut raw_sel = sys::GhosttySelection::default();
-        // SAFETY: Out-pointer matches `GhosttySelection*`.
-        let rc = unsafe {
-            sys::ghostty_terminal_get(
-                self.raw,
-                sys::GHOSTTY_TERMINAL_DATA_SELECTION,
-                (&raw mut raw_sel).cast::<c_void>(),
-            )
-        };
-        (rc == sys::GHOSTTY_SUCCESS).then(|| Selection::new(self, raw_sel))
+        let raw_sel: sys::GhosttySelection =
+            self.get_val(sys::GHOSTTY_TERMINAL_DATA_SELECTION)?;
+        Some(Selection::new(self, raw_sel))
     }
 
     // ---- Kitty Graphics APIs (`kitty_graphics.h`) ----
@@ -1219,9 +1396,6 @@ impl GhosttyTerminal {
     }
 
     /// Advances playing Kitty graphics animations to caller-provided deterministic `now_ms`.
-    ///
-    /// Returns `Some(next_ms)` when an animation is playing and needs a future redraw at `next_ms`,
-    /// or `None` when no animation is active.
     pub fn kitty_graphics_animation_tick(&mut self, now_ms: u64) -> Option<u64> {
         let mut raw_kg: sys::GhosttyKittyGraphics = ptr::null_mut();
         // SAFETY: `&mut self` guarantees no `KittyGraphicsImage<'a>` borrows are alive during mutation.
@@ -1250,27 +1424,15 @@ impl GhosttyTerminal {
     /// Queries the Kitty graphics host-file/shm medium sandbox posture (must always be sandboxed).
     #[must_use]
     pub fn kitty_graphics_sandbox_status(&self) -> KittySandboxStatus {
-        let mut file_enabled = false;
-        let mut shm_enabled = false;
-        let mut temp_dir = sys::GhosttyString::default();
-        // SAFETY: Output pointers match C types documented in `<ghostty/vt/terminal.h>`.
-        unsafe {
-            let _ = sys::ghostty_terminal_get(
-                self.raw,
-                sys::GHOSTTY_TERMINAL_DATA_KITTY_IMAGE_MEDIUM_FILE,
-                (&raw mut file_enabled).cast::<c_void>(),
-            );
-            let _ = sys::ghostty_terminal_get(
-                self.raw,
-                sys::GHOSTTY_TERMINAL_DATA_KITTY_IMAGE_MEDIUM_TEMP_FILE,
-                (&raw mut temp_dir).cast::<c_void>(),
-            );
-            let _ = sys::ghostty_terminal_get(
-                self.raw,
-                sys::GHOSTTY_TERMINAL_DATA_KITTY_IMAGE_MEDIUM_SHARED_MEM,
-                (&raw mut shm_enabled).cast::<c_void>(),
-            );
-        }
+        let file_enabled = self
+            .get_val::<bool>(sys::GHOSTTY_TERMINAL_DATA_KITTY_IMAGE_MEDIUM_FILE)
+            .unwrap_or(false);
+        let temp_dir = self
+            .get_val::<sys::GhosttyString>(sys::GHOSTTY_TERMINAL_DATA_KITTY_IMAGE_MEDIUM_TEMP_FILE)
+            .unwrap_or_default();
+        let shm_enabled = self
+            .get_val::<bool>(sys::GHOSTTY_TERMINAL_DATA_KITTY_IMAGE_MEDIUM_SHARED_MEM)
+            .unwrap_or(false);
         KittySandboxStatus {
             file_medium_enabled: file_enabled,
             temp_file_medium_enabled: temp_dir.len > 0,
@@ -1280,20 +1442,8 @@ impl GhosttyTerminal {
 
     #[must_use]
     pub fn kitty_graphics_storage_limit(&self) -> u64 {
-        let mut limit = 0u64;
-        // SAFETY: Out-pointer matches `uint64_t*`.
-        let rc = unsafe {
-            sys::ghostty_terminal_get(
-                self.raw,
-                sys::GHOSTTY_TERMINAL_DATA_KITTY_IMAGE_STORAGE_LIMIT,
-                (&raw mut limit).cast::<c_void>(),
-            )
-        };
-        if rc == sys::GHOSTTY_SUCCESS {
-            limit
-        } else {
-            0
-        }
+        self.get_val::<u64>(sys::GHOSTTY_TERMINAL_DATA_KITTY_IMAGE_STORAGE_LIMIT)
+            .unwrap_or(0)
     }
 
     pub fn set_kitty_graphics_storage_limit(&mut self, limit_bytes: u64) -> Result<(), VtError> {
@@ -1307,45 +1457,19 @@ impl GhosttyTerminal {
         })
     }
 
-    /// Resolves a cell's screen/viewport coordinates for diagnostics and tests.
-    #[must_use]
-    pub fn convert_point(
-        &self,
-        point: GridPoint,
-        target: GridPointSpace,
-    ) -> Option<(u16, u32)> {
-        let mut gref = sys::GhosttyGridRef::default();
-        // SAFETY: `self.raw` is live.
-        if unsafe { sys::ghostty_terminal_grid_ref(self.raw, point.to_raw(), &mut gref) }
-            != sys::GHOSTTY_SUCCESS
-        {
-            return None;
-        }
-        let mut coord = sys::GhosttyPointCoordinate::default();
-        // SAFETY: `gref` was just resolved on `self.raw`.
-        if unsafe {
-            sys::ghostty_terminal_point_from_grid_ref(self.raw, &gref, target.to_raw(), &mut coord)
-        } == sys::GHOSTTY_SUCCESS
-        {
-            Some((coord.x, coord.y))
-        } else {
-            None
-        }
-    }
-
     // ---- Internal helpers ----
 
+    fn get_val<T: Default>(&self, key: sys::GhosttyTerminalData) -> Option<T> {
+        let mut val = T::default();
+        // SAFETY: Caller matches `T` to `key` per `<ghostty/vt/terminal.h>`.
+        let rc =
+            unsafe { sys::ghostty_terminal_get(self.raw, key, (&raw mut val).cast::<c_void>()) };
+        (rc == sys::GHOSTTY_SUCCESS).then_some(val)
+    }
+
     fn in_alt(&self) -> bool {
-        let mut screen: sys::GhosttyTerminalScreen = sys::GHOSTTY_TERMINAL_SCREEN_PRIMARY;
-        // SAFETY: Out-pointer matches `GhosttyTerminalScreen*`.
-        let rc = unsafe {
-            sys::ghostty_terminal_get(
-                self.raw,
-                sys::GHOSTTY_TERMINAL_DATA_ACTIVE_SCREEN,
-                (&raw mut screen).cast::<c_void>(),
-            )
-        };
-        rc == sys::GHOSTTY_SUCCESS && screen == sys::GHOSTTY_TERMINAL_SCREEN_ALTERNATE
+        self.get_val::<sys::GhosttyTerminalScreen>(sys::GHOSTTY_TERMINAL_DATA_ACTIVE_SCREEN)
+            .is_some_and(|s| s == sys::GHOSTTY_TERMINAL_SCREEN_ALTERNATE)
     }
 
     fn get_mode(&self, mode: sys::GhosttyMode) -> bool {
@@ -1362,29 +1486,37 @@ impl GhosttyTerminal {
     }
 
     fn scrollbar(&self) -> sys::GhosttyTerminalScrollbar {
-        let mut sb = sys::GhosttyTerminalScrollbar::default();
-        // SAFETY: Out-pointer matches `GhosttyTerminalScrollbar*`.
-        let _ = unsafe {
+        self.get_val(sys::GHOSTTY_TERMINAL_DATA_SCROLLBAR)
+            .unwrap_or_default()
+    }
+
+    fn live_palette_256(&self) -> [sys::GhosttyColorRgb; 256] {
+        let mut pal = [sys::GhosttyColorRgb::default(); 256];
+        // SAFETY: `GHOSTTY_TERMINAL_DATA_COLOR_PALETTE` writes `[GhosttyColorRgb; 256]`.
+        let rc = unsafe {
             sys::ghostty_terminal_get(
                 self.raw,
-                sys::GHOSTTY_TERMINAL_DATA_SCROLLBAR,
-                (&raw mut sb).cast::<c_void>(),
+                sys::GHOSTTY_TERMINAL_DATA_COLOR_PALETTE,
+                pal.as_mut_ptr().cast::<c_void>(),
             )
         };
-        sb
+        if rc == sys::GHOSTTY_SUCCESS {
+            pal
+        } else {
+            std::array::from_fn(|i| {
+                if i < 16 {
+                    self.palette.ansi[i].to_raw()
+                } else {
+                    resolve_xterm_256_color(i as u8).to_raw()
+                }
+            })
+        }
     }
 
     fn refresh_primary_scrollback_stats(&mut self) {
         if !self.in_alt() {
-            let mut sb_rows = 0usize;
-            // SAFETY: Out-pointer matches `size_t*`.
-            if unsafe {
-                sys::ghostty_terminal_get(
-                    self.raw,
-                    sys::GHOSTTY_TERMINAL_DATA_SCROLLBACK_ROWS,
-                    (&raw mut sb_rows).cast::<c_void>(),
-                )
-            } == sys::GHOSTTY_SUCCESS
+            if let Some(sb_rows) =
+                self.get_val::<usize>(sys::GHOSTTY_TERMINAL_DATA_SCROLLBACK_ROWS)
             {
                 self.primary_scrollback_len = sb_rows;
             }
@@ -1399,7 +1531,7 @@ impl GhosttyTerminal {
             )
         } == sys::GHOSTTY_SUCCESS
         {
-            self.primary_scrollback_bytes = mem.primary_resident_bytes as usize;
+            self.primary_resident_bytes = mem.primary_resident_bytes as usize;
         }
     }
 
@@ -1426,13 +1558,12 @@ impl GhosttyTerminal {
         row_y: u32,
         f: &mut dyn FnMut(CellView<'_>),
     ) {
-        let cols = usize::from(self.callbacks.cols);
+        let cols = usize::from(self.cb().cols);
         let mut stack_cps = [0u32; 16];
         let mut heap_cps: Vec<u32> = Vec::new();
         let mut zw_buf: Vec<char> = Vec::new();
         let mut uri_buf: Vec<u8> = Vec::new();
 
-        // Check row soft-wrap once via column 0.
         let mut row_wrapped = false;
         let mut row_has_hyperlinks = false;
         let mut first_ref = sys::GhosttyGridRef::default();
@@ -1464,6 +1595,7 @@ impl GhosttyTerminal {
             return;
         }
 
+        let live_pal = self.live_palette_256();
         let active_sel = self.active_selection();
 
         for col_idx in 0..cols {
@@ -1500,11 +1632,14 @@ impl GhosttyTerminal {
             let soft_wrap = row_wrapped && (col_idx + 1 == cols);
             let attrs = decode_cell_attrs(raw_cell, &style, soft_wrap);
 
-            let resolved_fg = attrs.fg.map(|c| resolve_vt_color(c, &self.palette));
-            let resolved_bg = attrs.bg.map(|c| resolve_vt_color(c, &self.palette));
+            let resolved_fg = attrs.fg.map(|c| resolve_vt_color(c, &live_pal));
+            let resolved_bg = attrs.bg.map(|c| resolve_vt_color(c, &live_pal));
 
             let (ch, zw_slice) =
-                read_grid_ref_graphemes(&gref, &mut stack_cps, &mut heap_cps, &mut zw_buf);
+                read_graphemes_with(&mut stack_cps, &mut heap_cps, &mut zw_buf, |ptr, cap, len| {
+                    // SAFETY: `gref` is valid; `ptr` holds `cap` `u32` elements.
+                    unsafe { sys::ghostty_grid_ref_graphemes(&gref, ptr, cap, len) }
+                });
 
             let hyperlink_uri = if row_has_hyperlinks {
                 let mut has_link = false;
@@ -1553,82 +1688,56 @@ impl GhosttyTerminal {
         }
     }
 
-    fn format_grid_row(&self, tag: sys::GhosttyPointTag, row_y: u32) -> String {
-        let mut line = String::new();
+    fn format_grid_row(
+        &self,
+        tag: sys::GhosttyPointTag,
+        row_y: u32,
+        preserve_up_to_col: Option<usize>,
+    ) -> String {
+        let mut cells_text: Vec<(usize, String)> = Vec::new();
+        let mut last_non_space_end = 0usize;
         self.visit_grid_row(tag, row_y, &mut |cell| {
             if cell.width == 0 {
                 return;
             }
-            line.push(cell.ch);
+            let col = usize::from(cell.col);
+            let mut cluster = String::new();
+            cluster.push(cell.ch);
             for &z in cell.zerowidth {
-                line.push(z);
+                cluster.push(z);
             }
+            if cell.ch != ' ' || !cell.zerowidth.is_empty() {
+                last_non_space_end = col.saturating_add(usize::from(cell.width));
+            }
+            cells_text.push((col, cluster));
         });
-        line.trim_end().to_owned()
-    }
 
-    /// Tracks DECSCUSR (`CSI Ps SP q`) across chunk boundaries without touching Ghostty dirty bits.
-    fn observe_decscusr(&mut self, data: &[u8]) {
-        for &b in data {
-            if self.decscusr_buf.is_empty() {
-                if b == 0x1b {
-                    self.decscusr_buf.push(b);
+        let target_col = match preserve_up_to_col {
+            Some(min_col) if min_col > last_non_space_end => min_col,
+            _ => {
+                let mut full = String::new();
+                for (_, cluster) in cells_text {
+                    full.push_str(&cluster);
                 }
-                continue;
+                return full.trim_end().to_owned();
             }
-            if self.decscusr_buf.len() == 1 {
-                if b == b'[' {
-                    self.decscusr_buf.push(b);
-                } else if b == b'c' {
-                    self.cursor_shape = CursorShape::Block;
-                    self.decscusr_buf.clear();
-                } else if b == 0x1b {
-                    self.decscusr_buf.clear();
-                    self.decscusr_buf.push(0x1b);
-                } else {
-                    self.decscusr_buf.clear();
-                }
-                continue;
+        };
+
+        let mut out = String::new();
+        for (col, cluster) in cells_text {
+            if col >= target_col {
+                break;
             }
-            if self.decscusr_buf.len() >= 12 {
-                self.decscusr_buf.clear();
-                continue;
-            }
-            self.decscusr_buf.push(b);
-            if b == b'q' {
-                let len = self.decscusr_buf.len();
-                if len >= 4 && self.decscusr_buf[len - 2] == b' ' {
-                    let param = &self.decscusr_buf[2..len - 2];
-                    let ps = if param.is_empty() {
-                        Some(0u8)
-                    } else if param.len() == 1 && param[0].is_ascii_digit() {
-                        Some(param[0] - b'0')
-                    } else {
-                        None
-                    };
-                    if let Some(code) = ps {
-                        self.cursor_shape = match code {
-                            0..=2 => CursorShape::Block,
-                            3 | 4 => CursorShape::Underline,
-                            5 | 6 => CursorShape::Beam,
-                            _ => self.cursor_shape,
-                        };
-                    }
-                }
-                self.decscusr_buf.clear();
-            } else if !b.is_ascii_digit() && b != b' ' {
-                self.decscusr_buf.clear();
-                if b == 0x1b {
-                    self.decscusr_buf.push(0x1b);
-                }
-            }
+            out.push_str(&cluster);
         }
+        out
     }
 }
 
 impl Drop for GhosttyTerminal {
     fn drop(&mut self) {
-        // SAFETY: Clear userdata and free `GhosttyTerminal` before `self.callbacks` Box drops.
+        // SAFETY: Clear `USERDATA` and free `GhosttyTerminal` strictly before reclaiming the
+        // `NonNull<CallbackState>` allocation created by `Box::into_raw`.
         unsafe {
             let _ = sys::ghostty_terminal_set(
                 self.raw,
@@ -1636,54 +1745,16 @@ impl Drop for GhosttyTerminal {
                 ptr::null(),
             );
             sys::ghostty_terminal_free(self.raw);
+            drop(Box::from_raw(self.callbacks.as_ptr()));
         }
     }
 }
 
-fn resolve_vt_color(color: VtColor, palette: &VtPalette) -> Rgb {
+fn resolve_vt_color(color: VtColor, live_palette: &[sys::GhosttyColorRgb; 256]) -> Rgb {
     match color {
         VtColor::Rgb(rgb) => rgb,
-        VtColor::Indexed(idx) if idx < 16 => palette.ansi[usize::from(idx)],
-        VtColor::Indexed(idx) => resolve_xterm_256_color(idx),
+        VtColor::Indexed(idx) => Rgb::from_raw(live_palette[usize::from(idx)]),
     }
-}
-
-fn read_grid_ref_graphemes<'b>(
-    gref: &sys::GhosttyGridRef,
-    stack_cps: &mut [u32; 16],
-    heap_cps: &mut Vec<u32>,
-    zw_buf: &'b mut Vec<char>,
-) -> (char, &'b [char]) {
-    zw_buf.clear();
-    let mut written = 0usize;
-    // SAFETY: `stack_cps` is valid for `stack_cps.len()` `u32` elements.
-    let rc = unsafe {
-        sys::ghostty_grid_ref_graphemes(gref, stack_cps.as_mut_ptr(), stack_cps.len(), &mut written)
-    };
-    let slice: &[u32] = if rc == sys::GHOSTTY_SUCCESS {
-        &stack_cps[..written.min(stack_cps.len())]
-    } else if rc == sys::GHOSTTY_OUT_OF_SPACE && written > 0 {
-        heap_cps.resize(written, 0);
-        let mut written2 = 0usize;
-        // SAFETY: `heap_cps` has exact `written` capacity.
-        let rc2 = unsafe {
-            sys::ghostty_grid_ref_graphemes(gref, heap_cps.as_mut_ptr(), heap_cps.len(), &mut written2)
-        };
-        if rc2 == sys::GHOSTTY_SUCCESS {
-            &heap_cps[..written2.min(heap_cps.len())]
-        } else {
-            &[]
-        }
-    } else {
-        &[]
-    };
-
-    let mut chars = slice.iter().filter_map(|&cp| char::from_u32(cp));
-    let Some(first) = chars.next() else {
-        return (' ', &[]);
-    };
-    zw_buf.extend(chars);
-    (first, zw_buf.as_slice())
 }
 
 // ---- FFI Callback Trampolines (non-reentrant, panic-trapped) ----
@@ -1701,8 +1772,8 @@ unsafe fn with_state(userdata: *mut c_void, f: impl FnOnce(&mut CallbackState)) 
     if userdata.is_null() {
         return;
     }
-    // SAFETY: `userdata` is a valid `&mut CallbackState` owned by `GhosttyTerminal` for the
-    // synchronous duration of `ghostty_terminal_vt_write`.
+    // SAFETY: `userdata` is the `NonNull<CallbackState>` pointer owned by `GhosttyTerminal`,
+    // with no Rust references alive across the synchronous C FFI call.
     let state = unsafe { &mut *userdata.cast::<CallbackState>() };
     let _ = catch_unwind(AssertUnwindSafe(|| f(state)));
 }
@@ -1801,19 +1872,22 @@ unsafe extern "C" fn cb_size(
     if userdata.is_null() || out_size.is_null() {
         return false;
     }
-    // SAFETY: `userdata` is `CallbackState` and `out_size` is valid writable storage.
-    let state = unsafe { &*userdata.cast::<CallbackState>() };
-    if state.replay_mode {
-        return false;
-    }
-    // SAFETY: `out_size` is non-null.
-    unsafe {
-        (*out_size).rows = state.rows;
-        (*out_size).columns = state.cols;
-        (*out_size).cell_width = state.cell_width_px;
-        (*out_size).cell_height = state.cell_height_px;
-    }
-    true
+    catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: `userdata` is `CallbackState` and `out_size` is valid writable storage.
+        let state = unsafe { &*userdata.cast::<CallbackState>() };
+        if state.replay_mode {
+            return false;
+        }
+        // SAFETY: `out_size` is non-null.
+        unsafe {
+            (*out_size).rows = state.rows;
+            (*out_size).columns = state.cols;
+            (*out_size).cell_width = state.cell_width_px;
+            (*out_size).cell_height = state.cell_height_px;
+        }
+        true
+    }))
+    .unwrap_or(false)
 }
 
 unsafe extern "C" fn cb_unknown_sequence(
@@ -1836,7 +1910,7 @@ unsafe extern "C" fn cb_unknown_sequence(
                 return;
             }
             let payload = ghostty_string_to_str(osc.content);
-            if let Some(sig) = parse_unknown_osc_agent_signal(payload) {
+            if let Some(sig) = parse_osc_agent_payload(payload) {
                 state.osc_agent_signal = Some(sig);
                 state.pending_events.push(VtEvent::AgentActivity(sig));
             }
@@ -1858,12 +1932,11 @@ unsafe extern "C" fn cb_clipboard_write(
         let mut allowed = false;
         with_state(userdata, |state| {
             if state.replay_mode {
-                allowed = false;
                 return;
             }
-            allowed = true;
             if req.contents.is_null() || req.contents_len == 0 {
                 state.pending_events.push(VtEvent::ClipboardStore(String::new()));
+                allowed = true;
                 return;
             }
             let items = std::slice::from_raw_parts(req.contents, req.contents_len);
@@ -1880,19 +1953,22 @@ unsafe extern "C" fn cb_clipboard_write(
                 };
                 state.pending_events.push(VtEvent::ClipboardStore(text));
             }
+            allowed = true;
         });
 
         if let Some(reply_fn) = req.reply {
-            let reply = sys::GhosttyClipboardWriteReply {
-                size: std::mem::size_of::<sys::GhosttyClipboardWriteReply>(),
-                result: if allowed {
-                    sys::GHOSTTY_CLIPBOARD_WRITE_RESULT_SUCCESS
-                } else {
-                    sys::GHOSTTY_CLIPBOARD_WRITE_RESULT_DENIED
-                },
-                remember: false,
-            };
-            reply_fn(write, &reply);
+            let _ = catch_unwind(AssertUnwindSafe(|| {
+                let reply = sys::GhosttyClipboardWriteReply {
+                    size: std::mem::size_of::<sys::GhosttyClipboardWriteReply>(),
+                    result: if allowed {
+                        sys::GHOSTTY_CLIPBOARD_WRITE_RESULT_SUCCESS
+                    } else {
+                        sys::GHOSTTY_CLIPBOARD_WRITE_RESULT_DENIED
+                    },
+                    remember: false,
+                };
+                reply_fn(write, &reply);
+            }));
         }
     }
 }
@@ -1906,21 +1982,23 @@ unsafe extern "C" fn cb_clipboard_read(
         return;
     }
     // Fail-closed on OSC 52 `?` / OSC 5522 clipboard reads (matches OwO Mux `Osc52::OnlyCopy`).
-    // SAFETY: `read` is valid for the callback duration; sized reply struct has exact size.
-    unsafe {
-        if let Some(reply_fn) = (*read).reply {
-            let reply = sys::GhosttyClipboardReadReply {
-                size: std::mem::size_of::<sys::GhosttyClipboardReadReply>(),
-                result: sys::GHOSTTY_CLIPBOARD_READ_RESULT_DENIED,
-                contents: ptr::null(),
-                contents_len: 0,
-                available: ptr::null(),
-                available_len: 0,
-                remember: false,
-            };
-            reply_fn(read, &reply);
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: `read` is valid for the callback duration; sized reply struct has exact size.
+        unsafe {
+            if let Some(reply_fn) = (*read).reply {
+                let reply = sys::GhosttyClipboardReadReply {
+                    size: std::mem::size_of::<sys::GhosttyClipboardReadReply>(),
+                    result: sys::GHOSTTY_CLIPBOARD_READ_RESULT_DENIED,
+                    contents: ptr::null(),
+                    contents_len: 0,
+                    available: ptr::null(),
+                    available_len: 0,
+                    remember: false,
+                };
+                reply_fn(read, &reply);
+            }
         }
-    }
+    }));
 }
 
 unsafe extern "C" fn cb_desktop_notification(
@@ -2043,10 +2121,6 @@ unsafe extern "C" fn cb_semantic_prompt(
                 command: (!cmd.is_empty()).then(|| cmd.to_owned()),
                 error: (!err.is_empty()).then(|| err.to_owned()),
             };
-            if state.prompt_events.len() >= 256 {
-                state.prompt_events.remove(0);
-            }
-            state.prompt_events.push(parsed.clone());
             state.pending_events.push(VtEvent::SemanticPrompt(parsed));
         });
     }
@@ -2061,7 +2135,7 @@ unsafe extern "C" fn cb_render_hold(
     unsafe {
         with_state(userdata, |state| {
             if held {
-                state.sync_hold_started_ms = Some(state.current_now_ms);
+                let _ = state.sync_hold_started_ms.get_or_insert(state.current_now_ms);
             } else {
                 state.sync_hold_started_ms = None;
             }
@@ -2080,6 +2154,7 @@ unsafe extern "C" fn cb_reset(_terminal: sys::GhosttyTerminal, userdata: *mut c_
             state.last_program_status = None;
             state.last_progress = None;
             state.sync_hold_started_ms = None;
+            state.cursor_shape = CursorShape::Block;
             state.pending_events.push(VtEvent::TitleChanged(None));
         });
     }

@@ -24,18 +24,24 @@ static archive + C headers) into a deterministic local cache directory so
 Options:
   --dir <path>  Destination directory
                 (default: ${OWO_LIBGHOSTTY_VT_DIR:-${OWO_HOME:-$HOME/.owo}/cache/libghostty-vt/1.1.0})
-  --check       Verify staged libghostty-vt.a checksum and headers without downloading
+  --check       Verify staged libghostty-vt.a checksum, VERSION, and headers without downloading
   --force       Re-download and re-extract even if already verified
   -h, --help    Show this help
 EOF
 }
 
+fail3() {
+  echo "Error: $1" >&2
+  echo "Cause: $2" >&2
+  echo "Fix:   $3" >&2
+  exit "${4:-1}"
+}
+
 while [ $# -gt 0 ]; do
   case "$1" in
     --dir)
-      if [ $# -lt 2 ]; then
-        echo "ERROR: --dir requires a path argument" >&2
-        exit 2
+      if [ $# -lt 2 ] || [ -z "$2" ]; then
+        fail3 "missing destination path for --dir" "empty or omitted path argument" "pass a non-empty directory path after --dir" 2
       fi
       DEST_DIR="$2"
       shift 2
@@ -53,11 +59,31 @@ while [ $# -gt 0 ]; do
       exit 0
       ;;
     *)
-      echo "ERROR: unknown argument '$1' (run with --help)" >&2
-      exit 2
+      fail3 "unknown argument '$1'" "unrecognized CLI flag" "run 'bash scripts/fetch-libghostty-vt.sh --help'" 2
       ;;
   esac
 done
+
+# Strip trailing slashes (preserving root "/") so `[ -L "$DEST_DIR" ]` cannot be bypassed.
+while [ "$DEST_DIR" != "/" ] && [ "${DEST_DIR%/}" != "$DEST_DIR" ]; do
+  DEST_DIR="${DEST_DIR%/}"
+done
+
+if [ -z "$DEST_DIR" ] || [ "$DEST_DIR" = "/" ]; then
+  fail3 "invalid destination directory '$DEST_DIR'" "destination must be a dedicated cache subdirectory" "set OWO_LIBGHOSTTY_VT_DIR or --dir to a non-root cache path" 2
+fi
+
+if [ -L "$DEST_DIR" ]; then
+  fail3 "refusing symlinked destination directory '$DEST_DIR'" "staging into a symlink is blocked for host safety" "pass a real non-symlink directory path" 1
+fi
+
+if [ -e "$DEST_DIR" ] && [ ! -d "$DEST_DIR" ]; then
+  fail3 "destination '$DEST_DIR' exists and is not a directory" "a regular file or special node occupies the cache path" "remove '$DEST_DIR' or pass a different --dir path" 1
+fi
+
+if ! command -v shasum >/dev/null 2>&1; then
+  fail3 "'shasum' is required to verify libghostty-vt v${VERSION}" "shasum was not found on PATH" "ensure standard macOS /usr/bin tools are on PATH" 1
+fi
 
 sha256_file() {
   shasum -a 256 "$1" | awk '{print $1}'
@@ -66,23 +92,25 @@ sha256_file() {
 is_staged_valid() {
   [ -f "$DEST_DIR/libghostty-vt.a" ] \
     && [ ! -L "$DEST_DIR/libghostty-vt.a" ] \
+    && [ -d "$DEST_DIR/Headers" ] \
+    && [ ! -L "$DEST_DIR/Headers" ] \
     && [ -f "$DEST_DIR/Headers/ghostty/vt.h" ] \
+    && [ ! -L "$DEST_DIR/Headers/ghostty/vt.h" ] \
+    && [ -f "$DEST_DIR/VERSION" ] \
+    && [ ! -L "$DEST_DIR/VERSION" ] \
+    && [ "$(cat "$DEST_DIR/VERSION")" = "$VERSION" ] \
     && [ "$(sha256_file "$DEST_DIR/libghostty-vt.a")" = "$LIB_SHA256" ]
 }
-
-if [ -L "$DEST_DIR" ]; then
-  echo "ERROR: refusing symlinked destination directory '$DEST_DIR'" >&2
-  exit 1
-fi
 
 if [ "$CHECK_ONLY" -eq 1 ]; then
   if is_staged_valid; then
     echo "==> Verified staged libghostty-vt v${VERSION} at $DEST_DIR"
     exit 0
   fi
-  echo "ERROR: libghostty-vt v${VERSION} is missing or failed SHA-256 check at $DEST_DIR" >&2
-  echo "Fix:   bash scripts/fetch-libghostty-vt.sh" >&2
-  exit 1
+  fail3 \
+    "libghostty-vt v${VERSION} is missing or failed integrity check at $DEST_DIR" \
+    "archive, headers, VERSION, or SHA-256 did not match pinned release ${VERSION}" \
+    "run 'bash scripts/fetch-libghostty-vt.sh'" 1
 fi
 
 if [ "$FORCE" -eq 0 ] && is_staged_valid; then
@@ -90,53 +118,89 @@ if [ "$FORCE" -eq 0 ] && is_staged_valid; then
   exit 0
 fi
 
-for tool in curl unzip shasum; do
+for tool in curl unzip; do
   if ! command -v "$tool" >/dev/null 2>&1; then
-    echo "ERROR: '$tool' is required to stage libghostty-vt v${VERSION}" >&2
-    exit 1
+    fail3 "'$tool' is required to stage libghostty-vt v${VERSION}" "'$tool' was not found on PATH" "install '$tool' and re-run 'bash scripts/fetch-libghostty-vt.sh'" 1
   fi
 done
 
 umask 077
 PARENT_DIR="$(dirname "$DEST_DIR")"
 mkdir -p "$PARENT_DIR"
-WORK_DIR="$(mktemp -d "${PARENT_DIR}/.libghostty-vt-stage.XXXXXX")"
+LOCK_DIR="${PARENT_DIR}/.libghostty-vt-stage.lock"
+LOCK_ACQUIRED=0
+WORK_DIR=""
 
 cleanup() {
-  rm -rf "$WORK_DIR"
+  if [ -n "$WORK_DIR" ] && [ -d "$WORK_DIR" ]; then
+    rm -rf "$WORK_DIR"
+  fi
+  if [ "$LOCK_ACQUIRED" -eq 1 ]; then
+    rmdir "$LOCK_DIR" 2>/dev/null || true
+  fi
 }
-trap cleanup EXIT
+trap cleanup EXIT INT TERM
 
+# Serialize concurrent invocations with an atomic mkdir lock (up to 30s).
+LOCK_ATTEMPTS=0
+while ! mkdir "$LOCK_DIR" 2>/dev/null; do
+  LOCK_ATTEMPTS=$((LOCK_ATTEMPTS + 1))
+  if [ "$LOCK_ATTEMPTS" -ge 300 ]; then
+    fail3 "timed out waiting for staging lock $LOCK_DIR" "another staging process held the lock for >30s" "check for stuck processes or remove stale lock directory $LOCK_DIR" 1
+  fi
+  sleep 0.1
+done
+LOCK_ACQUIRED=1
+
+# Re-check cache after acquiring the lock (a sibling process may have just finished staging).
+if [ "$FORCE" -eq 0 ] && is_staged_valid; then
+  echo "==> Using verified cached libghostty-vt v${VERSION} at $DEST_DIR"
+  exit 0
+fi
+
+WORK_DIR="$(mktemp -d "${PARENT_DIR}/.libghostty-vt-stage.XXXXXX")"
 ZIP_PATH="${WORK_DIR}/${ARCHIVE_NAME}"
 UNPACK_DIR="${WORK_DIR}/unpack"
 STAGE_DIR="${WORK_DIR}/stage"
 mkdir -p "$UNPACK_DIR" "$STAGE_DIR"
 
 echo "==> Fetching ${ARCHIVE_NAME} (${ARCHIVE_URL})"
-curl -fL --retry 3 --retry-delay 2 --silent --show-error "$ARCHIVE_URL" -o "$ZIP_PATH"
+curl -fL \
+  --proto '=https' \
+  --tlsv1.2 \
+  --connect-timeout 15 \
+  --max-time 300 \
+  --retry 3 \
+  --retry-delay 2 \
+  --silent \
+  --show-error \
+  "$ARCHIVE_URL" \
+  -o "$ZIP_PATH"
 
 ACTUAL_ZIP_SHA="$(sha256_file "$ZIP_PATH")"
 if [ "$ACTUAL_ZIP_SHA" != "$ARCHIVE_SHA256" ]; then
-  echo "ERROR: SHA-256 mismatch for ${ARCHIVE_NAME}" >&2
-  echo "  expected: ${ARCHIVE_SHA256}" >&2
-  echo "  actual:   ${ACTUAL_ZIP_SHA}" >&2
-  exit 1
+  fail3 \
+    "SHA-256 mismatch for ${ARCHIVE_NAME}" \
+    "expected ${ARCHIVE_SHA256}, got ${ACTUAL_ZIP_SHA}" \
+    "retry 'bash scripts/fetch-libghostty-vt.sh --force' on a trusted network" 1
 fi
 
 unzip -q "$ZIP_PATH" -d "$UNPACK_DIR"
 
 SLICE_DIR="${UNPACK_DIR}/ghostty-vt.xcframework/macos-arm64_x86_64"
 if [ ! -f "${SLICE_DIR}/libghostty-vt.a" ] || [ ! -f "${SLICE_DIR}/Headers/ghostty/vt.h" ]; then
-  echo "ERROR: expected macos-arm64_x86_64 slice not found inside ${ARCHIVE_NAME}" >&2
-  exit 1
+  fail3 \
+    "expected macos-arm64_x86_64 slice not found inside ${ARCHIVE_NAME}" \
+    "archive layout does not match libghostty-vt v${VERSION}" \
+    "verify upstream archive URL and checksum in scripts/fetch-libghostty-vt.sh" 1
 fi
 
 ACTUAL_LIB_SHA="$(sha256_file "${SLICE_DIR}/libghostty-vt.a")"
 if [ "$ACTUAL_LIB_SHA" != "$LIB_SHA256" ]; then
-  echo "ERROR: SHA-256 mismatch for macos-arm64_x86_64/libghostty-vt.a" >&2
-  echo "  expected: ${LIB_SHA256}" >&2
-  echo "  actual:   ${ACTUAL_LIB_SHA}" >&2
-  exit 1
+  fail3 \
+    "SHA-256 mismatch for macos-arm64_x86_64/libghostty-vt.a" \
+    "expected ${LIB_SHA256}, got ${ACTUAL_LIB_SHA}" \
+    "retry 'bash scripts/fetch-libghostty-vt.sh --force'" 1
 fi
 
 cp "${SLICE_DIR}/libghostty-vt.a" "${STAGE_DIR}/libghostty-vt.a"
@@ -149,11 +213,21 @@ chmod 600 "${STAGE_DIR}/libghostty-vt.a" "${STAGE_DIR}/VERSION" "${STAGE_DIR}/SH
 find "${STAGE_DIR}/Headers" -type d -exec chmod 700 {} +
 find "${STAGE_DIR}/Headers" -type f -exec chmod 600 {} +
 
+OLD_BACKUP=""
 if [ -d "$DEST_DIR" ]; then
   OLD_BACKUP="${WORK_DIR}/old"
   mv "$DEST_DIR" "$OLD_BACKUP"
 fi
-mv "$STAGE_DIR" "$DEST_DIR"
+
+if ! mv "$STAGE_DIR" "$DEST_DIR"; then
+  if [ -n "$OLD_BACKUP" ] && [ -d "$OLD_BACKUP" ]; then
+    mv "$OLD_BACKUP" "$DEST_DIR" 2>/dev/null || true
+  fi
+  fail3 \
+    "failed to move staged libghostty-vt v${VERSION} into $DEST_DIR" \
+    "atomic directory swap failed (previous cache restored if present)" \
+    "check permissions on $(dirname "$DEST_DIR") and retry" 1
+fi
 
 echo "==> Staged libghostty-vt v${VERSION} successfully:"
 echo "    Dir:     $DEST_DIR"

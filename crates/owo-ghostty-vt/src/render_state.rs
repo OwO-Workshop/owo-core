@@ -93,7 +93,10 @@ impl GhosttyRenderState {
     }
 
     /// Updates this render state snapshot from `terminal`, consuming terminal dirty state.
-    pub fn update(&mut self, terminal: &GhosttyTerminal) -> Result<(), VtError> {
+    ///
+    /// Requires `&mut GhosttyTerminal` because `ghostty_render_state_update` mutates `terminal`'s
+    /// internal dirty bits and may decompress scrollback pages.
+    pub fn update(&mut self, terminal: &mut GhosttyTerminal) -> Result<(), VtError> {
         self.update_raw(terminal.raw())
     }
 
@@ -111,74 +114,26 @@ impl GhosttyRenderState {
 
     #[must_use]
     pub fn cols(&self) -> u16 {
-        let mut cols = 0u16;
-        // SAFETY: Out-pointer matches `uint16_t*`.
-        let rc = unsafe {
-            sys::ghostty_render_state_get(
-                self.raw,
-                sys::GHOSTTY_RENDER_STATE_DATA_COLS,
-                (&raw mut cols).cast::<c_void>(),
-            )
-        };
-        if rc == sys::GHOSTTY_SUCCESS {
-            cols
-        } else {
-            0
-        }
+        self.get_val(sys::GHOSTTY_RENDER_STATE_DATA_COLS)
+            .unwrap_or(0)
     }
 
     #[must_use]
     pub fn rows(&self) -> u16 {
-        let mut rows = 0u16;
-        // SAFETY: Out-pointer matches `uint16_t*`.
-        let rc = unsafe {
-            sys::ghostty_render_state_get(
-                self.raw,
-                sys::GHOSTTY_RENDER_STATE_DATA_ROWS,
-                (&raw mut rows).cast::<c_void>(),
-            )
-        };
-        if rc == sys::GHOSTTY_SUCCESS {
-            rows
-        } else {
-            0
-        }
+        self.get_val(sys::GHOSTTY_RENDER_STATE_DATA_ROWS)
+            .unwrap_or(0)
     }
 
     #[must_use]
     pub fn dirty(&self) -> RenderDirty {
-        let mut raw: sys::GhosttyRenderStateDirty = sys::GHOSTTY_RENDER_STATE_DIRTY_FALSE;
-        // SAFETY: Out-pointer matches `GhosttyRenderStateDirty*`.
-        let rc = unsafe {
-            sys::ghostty_render_state_get(
-                self.raw,
-                sys::GHOSTTY_RENDER_STATE_DATA_DIRTY,
-                (&raw mut raw).cast::<c_void>(),
-            )
-        };
-        if rc == sys::GHOSTTY_SUCCESS {
-            RenderDirty::from_raw(raw)
-        } else {
-            RenderDirty::Full
-        }
+        self.get_val::<sys::GhosttyRenderStateDirty>(sys::GHOSTTY_RENDER_STATE_DATA_DIRTY)
+            .map_or(RenderDirty::Full, RenderDirty::from_raw)
     }
 
     #[must_use]
     pub fn image_placements_generation(&self) -> u64 {
-        let mut gen = 0u64;
-        // SAFETY: Out-pointer matches `uint64_t*`.
-        let rc = unsafe {
-            sys::ghostty_render_state_get(
-                self.raw,
-                sys::GHOSTTY_RENDER_STATE_DATA_IMAGE_PLACEMENTS_GENERATION,
-                (&raw mut gen).cast::<c_void>(),
-            )
-        };
-        if rc == sys::GHOSTTY_SUCCESS {
-            gen
-        } else {
-            0
-        }
+        self.get_val(sys::GHOSTTY_RENDER_STATE_DATA_IMAGE_PLACEMENTS_GENERATION)
+            .unwrap_or(0)
     }
 
     /// Reads the render state's active foreground, background, optional cursor, and 256-color palette.
@@ -202,6 +157,9 @@ impl GhosttyRenderState {
     }
 
     /// Reads the cursor snapshot captured in the most recent [`Self::update`].
+    ///
+    /// Aligns `CursorState::wide` with [`GhosttyTerminal::cursor`] (`true` when the cell under
+    /// the cursor is a 2-column wide character head).
     pub fn cursor(&self) -> Result<CursorState, VtError> {
         let mut raw = sys::GhosttyRenderStateCursor::default();
         // SAFETY: Sized struct initialized with exact `size_of::<GhosttyRenderStateCursor>()`.
@@ -214,21 +172,56 @@ impl GhosttyRenderState {
         })?;
         let shape = cursor_style_to_owo(raw.visual_style);
         let visible = raw.visible && raw.viewport_has_value && shape != CursorShape::Hidden;
+        let row = if raw.viewport_has_value {
+            raw.viewport_y
+        } else {
+            0
+        };
+        let col = if raw.viewport_has_value {
+            raw.viewport_x
+        } else {
+            0
+        };
+        let wide = raw.viewport_has_value && self.is_viewport_cell_wide(col, row);
         Ok(CursorState {
-            row: if raw.viewport_has_value {
-                raw.viewport_y
-            } else {
-                0
-            },
-            col: if raw.viewport_has_value {
-                raw.viewport_x
-            } else {
-                0
-            },
+            row,
+            col,
             shape,
             visible,
-            wide: raw.viewport_has_value && raw.wide_tail,
+            wide,
         })
+    }
+
+    fn is_viewport_cell_wide(&self, col: u16, row: u16) -> bool {
+        let Ok(mut riter) = self.row_iterator() else {
+            return false;
+        };
+        let mut cur_y = 0u16;
+        while riter.advance() {
+            if cur_y == row {
+                let Ok(cells) = riter.cells() else {
+                    return false;
+                };
+                // SAFETY: `cells.raw` is populated; selects `col` directly in O(1).
+                if unsafe { sys::ghostty_render_state_row_cells_select(cells.raw, col) }
+                    != sys::GHOSTTY_SUCCESS
+                {
+                    return false;
+                }
+                let mut raw_cell: sys::GhosttyCell = 0;
+                // SAFETY: Positioned on `col`; out-pointer matches `GhosttyCell*`.
+                let rc = unsafe {
+                    sys::ghostty_render_state_row_cells_get(
+                        cells.raw,
+                        sys::GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_RAW,
+                        (&raw mut raw_cell).cast::<c_void>(),
+                    )
+                };
+                return rc == sys::GHOSTTY_SUCCESS && cell_width_from_raw(raw_cell) == 2;
+            }
+            cur_y = cur_y.saturating_add(1);
+        }
+        false
     }
 
     /// Creates a lifetime-checked [`RowIterator<'_>`] over every captured viewport row.
@@ -258,10 +251,33 @@ impl GhosttyRenderState {
         }
     }
 
-    /// Visits every cell in 0-based visible row `vis_row` with zero-copy borrowed slices.
+    /// Single-pass `O(rows * cols)` visitor over every captured viewport row and cell.
     ///
-    /// Pass `terminal: Some(term)` to resolve validated OSC-8 hyperlink URIs on cells where
-    /// `has_hyperlink` is set; pass `None` if hyperlinks are not needed.
+    /// Prefer this (or [`Self::row_iterator`]) for full-frame rendering over repeated calls to
+    /// [`Self::visit_visible_row`].
+    pub fn visit_visible_rows(
+        &self,
+        terminal: Option<&GhosttyTerminal>,
+        f: &mut dyn FnMut(usize, CellView<'_>),
+    ) -> Result<(), VtError> {
+        let cols = usize::from(self.cols());
+        let mut row_iter = self.row_iterator()?;
+        let mut vis_row = 0usize;
+        while row_iter.advance() {
+            let wrapped = row_iter.is_wrapped();
+            let mut cell_iter = row_iter.cells()?;
+            cell_iter.visit_all(cols, wrapped, vis_row as u32, terminal, &mut |cell| {
+                f(vis_row, cell);
+            });
+            vis_row += 1;
+        }
+        Ok(())
+    }
+
+    /// Visits every cell in a single 0-based visible row `vis_row` with zero-copy borrowed slices.
+    ///
+    /// Note: walks rows `0..=vis_row` per call (`O(rows^2)` if called inside a `0..rows` loop);
+    /// use [`Self::visit_visible_rows`] or [`Self::row_iterator`] for full-frame rendering.
     pub fn visit_visible_row(
         &self,
         vis_row: usize,
@@ -302,6 +318,15 @@ impl GhosttyRenderState {
         }
         out.sort_by_key(|p| (p.layer, p.z_index));
         Ok(out)
+    }
+
+    fn get_val<T: Default>(&self, key: sys::GhosttyRenderStateData) -> Option<T> {
+        let mut val = T::default();
+        // SAFETY: Caller matches `T` to `key` per `<ghostty/vt/render.h>`.
+        let rc = unsafe {
+            sys::ghostty_render_state_get(self.raw, key, (&raw mut val).cast::<c_void>())
+        };
+        (rc == sys::GHOSTTY_SUCCESS).then_some(val)
     }
 }
 
@@ -345,13 +370,11 @@ impl<'a> RowIterator<'a> {
         })
     }
 
-    /// Advances to the next row in viewport order (`false` at end).
     pub fn advance(&mut self) -> bool {
         // SAFETY: `self.raw` is populated and `state` is immutably borrowed for `'a`.
         unsafe { sys::ghostty_render_state_row_iterator_next(self.raw) }
     }
 
-    /// Advances to the next dirty row, returning its 0-based viewport row index.
     pub fn next_dirty(&mut self) -> Option<u16> {
         let mut y = 0u16;
         // SAFETY: `self.raw` is populated and out-pointer is valid.
@@ -362,64 +385,36 @@ impl<'a> RowIterator<'a> {
         }
     }
 
-    /// Returns whether the current row is marked dirty.
     #[must_use]
     pub fn is_dirty(&self) -> bool {
-        let mut dirty = false;
-        // SAFETY: Out-pointer matches `bool*`.
-        let rc = unsafe {
-            sys::ghostty_render_state_row_get(
-                self.raw,
-                sys::GHOSTTY_RENDER_STATE_ROW_DATA_DIRTY,
-                (&raw mut dirty).cast::<c_void>(),
-            )
-        };
-        rc == sys::GHOSTTY_SUCCESS && dirty
+        self.get_val(sys::GHOSTTY_RENDER_STATE_ROW_DATA_DIRTY)
+            .unwrap_or(false)
     }
 
-    /// Returns whether the current row soft-wraps onto the following row.
     #[must_use]
     pub fn is_wrapped(&self) -> bool {
-        let mut raw_row: sys::GhosttyRow = 0;
-        // SAFETY: Out-pointer matches `GhosttyRow*`.
-        let rc = unsafe {
-            sys::ghostty_render_state_row_get(
-                self.raw,
-                sys::GHOSTTY_RENDER_STATE_ROW_DATA_RAW,
-                (&raw mut raw_row).cast::<c_void>(),
-            )
-        };
-        if rc != sys::GHOSTTY_SUCCESS {
+        let Some(raw_row): Option<sys::GhosttyRow> =
+            self.get_val(sys::GHOSTTY_RENDER_STATE_ROW_DATA_RAW)
+        else {
             return false;
-        }
+        };
         let mut wrapped = false;
         // SAFETY: Out-pointer matches `bool*`.
-        let rc2 = unsafe {
+        let rc = unsafe {
             sys::ghostty_row_get(
                 raw_row,
                 sys::GHOSTTY_ROW_DATA_WRAP,
                 (&raw mut wrapped).cast::<c_void>(),
             )
         };
-        rc2 == sys::GHOSTTY_SUCCESS && wrapped
+        rc == sys::GHOSTTY_SUCCESS && wrapped
     }
 
-    /// Returns the row's 0-based viewport y coordinate (may be negative with overscan).
     #[must_use]
     pub fn viewport_y(&self) -> Option<i32> {
-        let mut y = 0i32;
-        // SAFETY: Out-pointer matches `int32_t*`.
-        let rc = unsafe {
-            sys::ghostty_render_state_row_get(
-                self.raw,
-                sys::GHOSTTY_RENDER_STATE_ROW_DATA_VIEWPORT_Y,
-                (&raw mut y).cast::<c_void>(),
-            )
-        };
-        (rc == sys::GHOSTTY_SUCCESS).then_some(y)
+        self.get_val(sys::GHOSTTY_RENDER_STATE_ROW_DATA_VIEWPORT_Y)
     }
 
-    /// Returns the row-local selection column span if this row intersects the active selection.
     #[must_use]
     pub fn selection(&self) -> Option<RowSelectionRange> {
         let mut sel = sys::GhosttyRenderStateRowSelection::default();
@@ -437,9 +432,17 @@ impl<'a> RowIterator<'a> {
         })
     }
 
-    /// Creates a lifetime-checked [`CellIterator<'_>`] over the current row's cells.
     pub fn cells(&self) -> Result<CellIterator<'_>, VtError> {
         CellIterator::new(self)
+    }
+
+    fn get_val<T: Default>(&self, key: sys::GhosttyRenderStateRowData) -> Option<T> {
+        let mut val = T::default();
+        // SAFETY: Caller matches `T` to `key` per `<ghostty/vt/render.h>`.
+        let rc = unsafe {
+            sys::ghostty_render_state_row_get(self.raw, key, (&raw mut val).cast::<c_void>())
+        };
+        (rc == sys::GHOSTTY_SUCCESS).then_some(val)
     }
 }
 
@@ -488,9 +491,13 @@ impl<'a> CellIterator<'a> {
         unsafe { sys::ghostty_render_state_row_cells_next(self.raw) }
     }
 
-    pub fn select_col(&mut self, col: u16) -> Result<(), VtError> {
-        // SAFETY: `self.raw` is populated.
-        check_result(unsafe { sys::ghostty_render_state_row_cells_select(self.raw, col) })
+    fn get_val<T: Default>(&self, key: sys::GhosttyRenderStateRowCellsData) -> Option<T> {
+        let mut val = T::default();
+        // SAFETY: Caller matches `T` to `key` per `<ghostty/vt/render.h>`.
+        let rc = unsafe {
+            sys::ghostty_render_state_row_cells_get(self.raw, key, (&raw mut val).cast::<c_void>())
+        };
+        (rc == sys::GHOSTTY_SUCCESS).then_some(val)
     }
 
     /// Visits every cell in the row sequentially, invoking `f` with zero-copy slices.
@@ -509,82 +516,43 @@ impl<'a> CellIterator<'a> {
         let mut uri_buf: Vec<u8> = Vec::new();
 
         while self.advance() {
-            let mut raw_cell: sys::GhosttyCell = 0;
-            // SAFETY: Positioned on a valid cell; out-pointer matches `GhosttyCell*`.
-            let _ = unsafe {
-                sys::ghostty_render_state_row_cells_get(
-                    self.raw,
-                    sys::GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_RAW,
-                    (&raw mut raw_cell).cast::<c_void>(),
-                )
-            };
-
+            let raw_cell: sys::GhosttyCell = self
+                .get_val(sys::GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_RAW)
+                .unwrap_or(0);
             let width = cell_width_from_raw(raw_cell);
-            let mut style = sys::GhosttyStyle::default();
-            // SAFETY: Out-pointer matches `GhosttyStyle*`.
-            let _ = unsafe {
-                sys::ghostty_render_state_row_cells_get(
-                    self.raw,
-                    sys::GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_STYLE,
-                    (&raw mut style).cast::<c_void>(),
-                )
-            };
+            let style: sys::GhosttyStyle = self
+                .get_val(sys::GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_STYLE)
+                .unwrap_or_default();
+            let resolved_fg = self
+                .get_val::<sys::GhosttyColorRgb>(sys::GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_FG_COLOR)
+                .map(Rgb::from_raw);
+            let resolved_bg = self
+                .get_val::<sys::GhosttyColorRgb>(sys::GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_BG_COLOR)
+                .map(Rgb::from_raw);
+            let selected = self
+                .get_val::<bool>(sys::GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_SELECTED)
+                .unwrap_or(false);
 
-            let mut resolved_fg_raw = sys::GhosttyColorRgb::default();
-            let resolved_fg = if unsafe {
-                sys::ghostty_render_state_row_cells_get(
-                    self.raw,
-                    sys::GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_FG_COLOR,
-                    (&raw mut resolved_fg_raw).cast::<c_void>(),
-                )
-            } == sys::GHOSTTY_SUCCESS
-            {
-                Some(Rgb::from_raw(resolved_fg_raw))
-            } else {
-                None
-            };
-
-            let mut resolved_bg_raw = sys::GhosttyColorRgb::default();
-            let resolved_bg = if unsafe {
-                sys::ghostty_render_state_row_cells_get(
-                    self.raw,
-                    sys::GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_BG_COLOR,
-                    (&raw mut resolved_bg_raw).cast::<c_void>(),
-                )
-            } == sys::GHOSTTY_SUCCESS
-            {
-                Some(Rgb::from_raw(resolved_bg_raw))
-            } else {
-                None
-            };
-
-            let mut selected = false;
-            // SAFETY: Out-pointer matches `bool*`.
-            let _ = unsafe {
-                sys::ghostty_render_state_row_cells_get(
-                    self.raw,
-                    sys::GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_SELECTED,
-                    (&raw mut selected).cast::<c_void>(),
-                )
-            };
-
-            let (ch, zw_slice) = read_cell_graphemes(
-                self.raw,
-                &mut stack_cps,
-                &mut heap_cps,
-                &mut zw_buf,
-            );
+            let cells_raw = self.raw;
+            let (ch, zw_slice) =
+                read_graphemes_with(&mut stack_cps, &mut heap_cps, &mut zw_buf, |ptr, cap, len| {
+                    let mut cp_buf = sys::GhosttyCodepointBuffer { ptr, cap, len: 0 };
+                    // SAFETY: `cells_raw` is positioned on a cell; `ptr` holds `cap` `u32` elements.
+                    let rc = unsafe {
+                        sys::ghostty_render_state_row_cells_get(
+                            cells_raw,
+                            sys::GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_GRAPHEMES_BUF,
+                            (&raw mut cp_buf).cast::<c_void>(),
+                        )
+                    };
+                    *len = cp_buf.len;
+                    rc
+                });
 
             let soft_wrap = row_wrapped && (usize::from(col) + 1 == cols);
             let attrs = decode_cell_attrs(raw_cell, &style, soft_wrap);
-
-            let hyperlink_uri = resolve_cell_hyperlink(
-                raw_cell,
-                terminal,
-                col,
-                viewport_row,
-                &mut uri_buf,
-            );
+            let hyperlink_uri =
+                resolve_cell_hyperlink(raw_cell, terminal, col, viewport_row, &mut uri_buf);
 
             f(CellView {
                 col,
@@ -644,158 +612,83 @@ impl<'a> RenderImageIterator<'a> {
         })
     }
 
+    fn get_val<T: Default>(&self, key: sys::GhosttyRenderStateImageData) -> Option<T> {
+        let mut val = T::default();
+        // SAFETY: Caller matches `T` to `key` per `<ghostty/vt/render.h>`.
+        let rc = unsafe {
+            sys::ghostty_render_state_image_get(self.raw, key, (&raw mut val).cast::<c_void>())
+        };
+        (rc == sys::GHOSTTY_SUCCESS).then_some(val)
+    }
+
     /// Advances to the next supported image placement.
     pub fn next_placement(&mut self) -> Option<RenderImagePlacement> {
         // SAFETY: `self.raw` is populated and `state` is borrowed for `'a`.
         while unsafe { sys::ghostty_render_state_image_iterator_next(self.raw) } {
-            let mut protocol: sys::GhosttyImageProtocol = -1;
-            // SAFETY: Out-pointer matches `GhosttyImageProtocol*`.
-            let rc = unsafe {
-                sys::ghostty_render_state_image_get(
-                    self.raw,
-                    sys::GHOSTTY_RENDER_STATE_IMAGE_DATA_PROTOCOL,
-                    (&raw mut protocol).cast::<c_void>(),
-                )
-            };
-            if rc != sys::GHOSTTY_SUCCESS || protocol != sys::GHOSTTY_IMAGE_PROTOCOL_KITTY {
+            let protocol: sys::GhosttyImageProtocol =
+                self.get_val(sys::GHOSTTY_RENDER_STATE_IMAGE_DATA_PROTOCOL)?;
+            if protocol != sys::GHOSTTY_IMAGE_PROTOCOL_KITTY {
                 continue;
             }
 
-            let mut image_id = 0u32;
-            let mut image_generation = 0u64;
-            let mut placement_id = 0u32;
-            let mut raw_kind: sys::GhosttyRenderStateKittyPlacementKind =
-                sys::GHOSTTY_RENDER_STATE_KITTY_PLACEMENT_KIND_FIXED;
-            let mut raw_layer: sys::GhosttyImageLayer = sys::GHOSTTY_IMAGE_LAYER_ABOVE_TEXT;
-            let mut z_index = 0i32;
-            let mut viewport_col = 0i32;
-            let mut viewport_row = 0i32;
-            let mut grid_cols = 0u32;
-            let mut grid_rows = 0u32;
-            let mut cell_offset_x = 0u32;
-            let mut cell_offset_y = 0u32;
-            let mut pixel_width = 0u32;
-            let mut pixel_height = 0u32;
-            let mut source_x = 0u32;
-            let mut source_y = 0u32;
-            let mut source_width = 0u32;
-            let mut source_height = 0u32;
+            let raw_kind: sys::GhosttyRenderStateKittyPlacementKind = self
+                .get_val(sys::GHOSTTY_RENDER_STATE_IMAGE_DATA_KITTY_KIND)
+                .unwrap_or(sys::GHOSTTY_RENDER_STATE_KITTY_PLACEMENT_KIND_FIXED);
+            let raw_layer: sys::GhosttyImageLayer = self
+                .get_val(sys::GHOSTTY_RENDER_STATE_IMAGE_DATA_LAYER)
+                .unwrap_or(sys::GHOSTTY_IMAGE_LAYER_ABOVE_TEXT);
 
-            // SAFETY: Iterator is positioned on a valid Kitty placement; out-pointers match C header types.
-            unsafe {
-                let _ = sys::ghostty_render_state_image_get(
-                    self.raw,
-                    sys::GHOSTTY_RENDER_STATE_IMAGE_DATA_IMAGE_ID,
-                    (&raw mut image_id).cast::<c_void>(),
-                );
-                let _ = sys::ghostty_render_state_image_get(
-                    self.raw,
-                    sys::GHOSTTY_RENDER_STATE_IMAGE_DATA_IMAGE_GENERATION,
-                    (&raw mut image_generation).cast::<c_void>(),
-                );
-                let _ = sys::ghostty_render_state_image_get(
-                    self.raw,
-                    sys::GHOSTTY_RENDER_STATE_IMAGE_DATA_KITTY_PLACEMENT_ID,
-                    (&raw mut placement_id).cast::<c_void>(),
-                );
-                let _ = sys::ghostty_render_state_image_get(
-                    self.raw,
-                    sys::GHOSTTY_RENDER_STATE_IMAGE_DATA_KITTY_KIND,
-                    (&raw mut raw_kind).cast::<c_void>(),
-                );
-                let _ = sys::ghostty_render_state_image_get(
-                    self.raw,
-                    sys::GHOSTTY_RENDER_STATE_IMAGE_DATA_LAYER,
-                    (&raw mut raw_layer).cast::<c_void>(),
-                );
-                let _ = sys::ghostty_render_state_image_get(
-                    self.raw,
-                    sys::GHOSTTY_RENDER_STATE_IMAGE_DATA_Z,
-                    (&raw mut z_index).cast::<c_void>(),
-                );
-                let _ = sys::ghostty_render_state_image_get(
-                    self.raw,
-                    sys::GHOSTTY_RENDER_STATE_IMAGE_DATA_VIEWPORT_COL,
-                    (&raw mut viewport_col).cast::<c_void>(),
-                );
-                let _ = sys::ghostty_render_state_image_get(
-                    self.raw,
-                    sys::GHOSTTY_RENDER_STATE_IMAGE_DATA_VIEWPORT_ROW,
-                    (&raw mut viewport_row).cast::<c_void>(),
-                );
-                let _ = sys::ghostty_render_state_image_get(
-                    self.raw,
-                    sys::GHOSTTY_RENDER_STATE_IMAGE_DATA_GRID_COLS,
-                    (&raw mut grid_cols).cast::<c_void>(),
-                );
-                let _ = sys::ghostty_render_state_image_get(
-                    self.raw,
-                    sys::GHOSTTY_RENDER_STATE_IMAGE_DATA_GRID_ROWS,
-                    (&raw mut grid_rows).cast::<c_void>(),
-                );
-                let _ = sys::ghostty_render_state_image_get(
-                    self.raw,
-                    sys::GHOSTTY_RENDER_STATE_IMAGE_DATA_CELL_OFFSET_X,
-                    (&raw mut cell_offset_x).cast::<c_void>(),
-                );
-                let _ = sys::ghostty_render_state_image_get(
-                    self.raw,
-                    sys::GHOSTTY_RENDER_STATE_IMAGE_DATA_CELL_OFFSET_Y,
-                    (&raw mut cell_offset_y).cast::<c_void>(),
-                );
-                let _ = sys::ghostty_render_state_image_get(
-                    self.raw,
-                    sys::GHOSTTY_RENDER_STATE_IMAGE_DATA_PIXEL_WIDTH,
-                    (&raw mut pixel_width).cast::<c_void>(),
-                );
-                let _ = sys::ghostty_render_state_image_get(
-                    self.raw,
-                    sys::GHOSTTY_RENDER_STATE_IMAGE_DATA_PIXEL_HEIGHT,
-                    (&raw mut pixel_height).cast::<c_void>(),
-                );
-                let _ = sys::ghostty_render_state_image_get(
-                    self.raw,
-                    sys::GHOSTTY_RENDER_STATE_IMAGE_DATA_SOURCE_X,
-                    (&raw mut source_x).cast::<c_void>(),
-                );
-                let _ = sys::ghostty_render_state_image_get(
-                    self.raw,
-                    sys::GHOSTTY_RENDER_STATE_IMAGE_DATA_SOURCE_Y,
-                    (&raw mut source_y).cast::<c_void>(),
-                );
-                let _ = sys::ghostty_render_state_image_get(
-                    self.raw,
-                    sys::GHOSTTY_RENDER_STATE_IMAGE_DATA_SOURCE_WIDTH,
-                    (&raw mut source_width).cast::<c_void>(),
-                );
-                let _ = sys::ghostty_render_state_image_get(
-                    self.raw,
-                    sys::GHOSTTY_RENDER_STATE_IMAGE_DATA_SOURCE_HEIGHT,
-                    (&raw mut source_height).cast::<c_void>(),
-                );
-            }
-
-            let kind = KittyPlacementKind::from_raw(raw_kind).unwrap_or(KittyPlacementKind::Fixed);
-            let layer = ImageLayer::from_raw(raw_layer).unwrap_or(ImageLayer::AboveText);
             return Some(RenderImagePlacement {
-                image_id,
-                image_generation,
-                placement_id,
-                kind,
-                layer,
-                z_index,
-                viewport_col,
-                viewport_row,
-                grid_cols,
-                grid_rows,
-                cell_offset_x,
-                cell_offset_y,
-                pixel_width,
-                pixel_height,
-                source_x,
-                source_y,
-                source_width,
-                source_height,
+                image_id: self
+                    .get_val(sys::GHOSTTY_RENDER_STATE_IMAGE_DATA_IMAGE_ID)
+                    .unwrap_or(0),
+                image_generation: self
+                    .get_val(sys::GHOSTTY_RENDER_STATE_IMAGE_DATA_IMAGE_GENERATION)
+                    .unwrap_or(0),
+                placement_id: self
+                    .get_val(sys::GHOSTTY_RENDER_STATE_IMAGE_DATA_KITTY_PLACEMENT_ID)
+                    .unwrap_or(0),
+                kind: KittyPlacementKind::from_raw(raw_kind).unwrap_or(KittyPlacementKind::Fixed),
+                layer: ImageLayer::from_raw(raw_layer).unwrap_or(ImageLayer::AboveText),
+                z_index: self
+                    .get_val(sys::GHOSTTY_RENDER_STATE_IMAGE_DATA_Z)
+                    .unwrap_or(0),
+                viewport_col: self
+                    .get_val(sys::GHOSTTY_RENDER_STATE_IMAGE_DATA_VIEWPORT_COL)
+                    .unwrap_or(0),
+                viewport_row: self
+                    .get_val(sys::GHOSTTY_RENDER_STATE_IMAGE_DATA_VIEWPORT_ROW)
+                    .unwrap_or(0),
+                grid_cols: self
+                    .get_val(sys::GHOSTTY_RENDER_STATE_IMAGE_DATA_GRID_COLS)
+                    .unwrap_or(0),
+                grid_rows: self
+                    .get_val(sys::GHOSTTY_RENDER_STATE_IMAGE_DATA_GRID_ROWS)
+                    .unwrap_or(0),
+                cell_offset_x: self
+                    .get_val(sys::GHOSTTY_RENDER_STATE_IMAGE_DATA_CELL_OFFSET_X)
+                    .unwrap_or(0),
+                cell_offset_y: self
+                    .get_val(sys::GHOSTTY_RENDER_STATE_IMAGE_DATA_CELL_OFFSET_Y)
+                    .unwrap_or(0),
+                pixel_width: self
+                    .get_val(sys::GHOSTTY_RENDER_STATE_IMAGE_DATA_PIXEL_WIDTH)
+                    .unwrap_or(0),
+                pixel_height: self
+                    .get_val(sys::GHOSTTY_RENDER_STATE_IMAGE_DATA_PIXEL_HEIGHT)
+                    .unwrap_or(0),
+                source_x: self
+                    .get_val(sys::GHOSTTY_RENDER_STATE_IMAGE_DATA_SOURCE_X)
+                    .unwrap_or(0),
+                source_y: self
+                    .get_val(sys::GHOSTTY_RENDER_STATE_IMAGE_DATA_SOURCE_Y)
+                    .unwrap_or(0),
+                source_width: self
+                    .get_val(sys::GHOSTTY_RENDER_STATE_IMAGE_DATA_SOURCE_WIDTH)
+                    .unwrap_or(0),
+                source_height: self
+                    .get_val(sys::GHOSTTY_RENDER_STATE_IMAGE_DATA_SOURCE_HEIGHT)
+                    .unwrap_or(0),
             });
         }
         None
@@ -935,45 +828,23 @@ pub(crate) fn decode_cell_attrs(
     }
 }
 
-fn read_cell_graphemes<'b>(
-    cells: sys::GhosttyRenderStateRowCells,
+pub(crate) fn read_graphemes_with<'b>(
     stack_cps: &mut [u32; 16],
     heap_cps: &mut Vec<u32>,
     zw_buf: &'b mut Vec<char>,
+    mut fill: impl FnMut(*mut u32, usize, &mut usize) -> sys::GhosttyResult,
 ) -> (char, &'b [char]) {
     zw_buf.clear();
-    let mut cp_buf = sys::GhosttyCodepointBuffer {
-        ptr: stack_cps.as_mut_ptr(),
-        cap: stack_cps.len(),
-        len: 0,
-    };
-    // SAFETY: `stack_cps` is valid for `stack_cps.len()` `u32` entries.
-    let rc = unsafe {
-        sys::ghostty_render_state_row_cells_get(
-            cells,
-            sys::GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_GRAPHEMES_BUF,
-            (&raw mut cp_buf).cast::<c_void>(),
-        )
-    };
+    let mut written = 0usize;
+    let rc = fill(stack_cps.as_mut_ptr(), stack_cps.len(), &mut written);
     let slice: &[u32] = if rc == sys::GHOSTTY_SUCCESS {
-        &stack_cps[..cp_buf.len.min(stack_cps.len())]
-    } else if rc == sys::GHOSTTY_OUT_OF_SPACE && cp_buf.len > 0 {
-        heap_cps.resize(cp_buf.len, 0);
-        let mut heap_buf = sys::GhosttyCodepointBuffer {
-            ptr: heap_cps.as_mut_ptr(),
-            cap: heap_cps.len(),
-            len: 0,
-        };
-        // SAFETY: `heap_cps` has exact `cp_buf.len` capacity.
-        let rc2 = unsafe {
-            sys::ghostty_render_state_row_cells_get(
-                cells,
-                sys::GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_GRAPHEMES_BUF,
-                (&raw mut heap_buf).cast::<c_void>(),
-            )
-        };
+        &stack_cps[..written.min(stack_cps.len())]
+    } else if rc == sys::GHOSTTY_OUT_OF_SPACE && written > 0 {
+        heap_cps.resize(written, 0);
+        let mut written2 = 0usize;
+        let rc2 = fill(heap_cps.as_mut_ptr(), heap_cps.len(), &mut written2);
         if rc2 == sys::GHOSTTY_SUCCESS {
-            &heap_cps[..heap_buf.len.min(heap_cps.len())]
+            &heap_cps[..written2.min(heap_cps.len())]
         } else {
             &[]
         }
@@ -1042,9 +913,5 @@ pub(crate) fn read_validated_hyperlink<'b>(
     }
     uri_buf.truncate(written);
     let raw_str = std::str::from_utf8(uri_buf.as_slice()).ok()?;
-    if validate_hyperlink_uri(raw_str).is_some() {
-        Some(raw_str)
-    } else {
-        None
-    }
+    validate_hyperlink_uri(raw_str)
 }

@@ -32,7 +32,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.owo/cache/libghostty-vt/1.1.0
-          key: libghostty-vt-1.1.0-b73904a976fb
+          key: libghostty-vt-${{ runner.os }}-${{ hashFiles('scripts/fetch-libghostty-vt.sh') }}
 
       - name: Stage libghostty-vt v1.1.0
         run: bash scripts/fetch-libghostty-vt.sh

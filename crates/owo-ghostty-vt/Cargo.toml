@@ -7,7 +7,6 @@ description = "Safe Rust FFI wrapper over static libghostty-vt v1.1.0 for OwO Mu
 publish = false
 
 [dependencies]
-libc.workspace = true
 owo-ctl.workspace = true
 
 [dev-dependencies]

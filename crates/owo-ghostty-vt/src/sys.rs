@@ -8,7 +8,7 @@
 //! - Function-pointer options (`GHOSTTY_TERMINAL_OPT_*`, `GHOSTTY_SYS_OPT_*`) pass the function
 //!   pointer itself as `*const c_void` (not a pointer to the function pointer).
 
-#![allow(non_camel_case_types, dead_code)]
+#![allow(non_camel_case_types)]
 
 use std::ffi::{c_char, c_int, c_void};
 
@@ -112,6 +112,7 @@ pub struct GhosttyFormatterImpl {
 pub type GhosttyFormatter = *mut GhosttyFormatterImpl;
 
 #[repr(C)]
+#[allow(dead_code)]
 pub struct GhosttyAllocator {
     pub ctx: *mut c_void,
     pub vtable: *const c_void,
@@ -145,14 +146,6 @@ impl Default for GhosttyString {
 
 #[repr(C)]
 #[derive(Clone, Copy)]
-pub struct GhosttyBuffer {
-    pub ptr: *mut u8,
-    pub cap: usize,
-    pub len: usize,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
 pub struct GhosttyCodepointBuffer {
     pub ptr: *mut u32,
     pub cap: usize,
@@ -163,7 +156,6 @@ pub struct GhosttyCodepointBuffer {
 
 pub type GhosttyCell = u64;
 pub type GhosttyRow = u64;
-pub type GhosttyStyleId = u16;
 pub type GhosttyStyleFlags = u16;
 pub type GhosttyColorPaletteIndex = u8;
 
@@ -188,15 +180,12 @@ pub struct GhosttyStyleColor {
 pub const GHOSTTY_STYLE_FLAG_BOLD: u16 = 1 << 0;
 pub const GHOSTTY_STYLE_FLAG_ITALIC: u16 = 1 << 1;
 pub const GHOSTTY_STYLE_FLAG_FAINT: u16 = 1 << 2;
-pub const GHOSTTY_STYLE_FLAG_BLINK: u16 = 1 << 3;
 pub const GHOSTTY_STYLE_FLAG_INVERSE: u16 = 1 << 4;
 pub const GHOSTTY_STYLE_FLAG_INVISIBLE: u16 = 1 << 5;
 pub const GHOSTTY_STYLE_FLAG_STRIKETHROUGH: u16 = 1 << 6;
-pub const GHOSTTY_STYLE_FLAG_OVERLINE: u16 = 1 << 7;
 pub const GHOSTTY_STYLE_UNDERLINE_SHIFT: u16 = 8;
 pub const GHOSTTY_STYLE_UNDERLINE_MASK: u16 = 0x7 << 8;
 
-pub const GHOSTTY_SGR_UNDERLINE_NONE: c_int = 0;
 pub const GHOSTTY_SGR_UNDERLINE_SINGLE: c_int = 1;
 pub const GHOSTTY_SGR_UNDERLINE_DOUBLE: c_int = 2;
 pub const GHOSTTY_SGR_UNDERLINE_CURLY: c_int = 3;
@@ -233,7 +222,6 @@ impl Default for GhosttyStyle {
 
 pub type GhosttyCellContentTag = c_int;
 pub const GHOSTTY_CELL_CONTENT_CODEPOINT: GhosttyCellContentTag = 0;
-pub const GHOSTTY_CELL_CONTENT_CODEPOINT_GRAPHEME: GhosttyCellContentTag = 1;
 pub const GHOSTTY_CELL_CONTENT_BG_COLOR_PALETTE: GhosttyCellContentTag = 2;
 pub const GHOSTTY_CELL_CONTENT_BG_COLOR_RGB: GhosttyCellContentTag = 3;
 
@@ -243,38 +231,16 @@ pub const GHOSTTY_CELL_WIDE_WIDE: GhosttyCellWide = 1;
 pub const GHOSTTY_CELL_WIDE_SPACER_TAIL: GhosttyCellWide = 2;
 pub const GHOSTTY_CELL_WIDE_SPACER_HEAD: GhosttyCellWide = 3;
 
-pub type GhosttyCellSemanticContent = c_int;
-pub const GHOSTTY_CELL_SEMANTIC_OUTPUT: GhosttyCellSemanticContent = 0;
-pub const GHOSTTY_CELL_SEMANTIC_INPUT: GhosttyCellSemanticContent = 1;
-pub const GHOSTTY_CELL_SEMANTIC_PROMPT: GhosttyCellSemanticContent = 2;
-
 pub type GhosttyCellData = c_int;
-pub const GHOSTTY_CELL_DATA_CODEPOINT: GhosttyCellData = 1;
 pub const GHOSTTY_CELL_DATA_CONTENT_TAG: GhosttyCellData = 2;
 pub const GHOSTTY_CELL_DATA_WIDE: GhosttyCellData = 3;
-pub const GHOSTTY_CELL_DATA_HAS_TEXT: GhosttyCellData = 4;
-pub const GHOSTTY_CELL_DATA_HAS_STYLING: GhosttyCellData = 5;
-pub const GHOSTTY_CELL_DATA_STYLE_ID: GhosttyCellData = 6;
 pub const GHOSTTY_CELL_DATA_HAS_HYPERLINK: GhosttyCellData = 7;
-pub const GHOSTTY_CELL_DATA_PROTECTED: GhosttyCellData = 8;
-pub const GHOSTTY_CELL_DATA_SEMANTIC_CONTENT: GhosttyCellData = 9;
 pub const GHOSTTY_CELL_DATA_COLOR_PALETTE: GhosttyCellData = 10;
 pub const GHOSTTY_CELL_DATA_COLOR_RGB: GhosttyCellData = 11;
 
-pub type GhosttyRowSemanticPrompt = c_int;
-pub const GHOSTTY_ROW_SEMANTIC_NONE: GhosttyRowSemanticPrompt = 0;
-pub const GHOSTTY_ROW_SEMANTIC_PROMPT: GhosttyRowSemanticPrompt = 1;
-pub const GHOSTTY_ROW_SEMANTIC_PROMPT_CONTINUATION: GhosttyRowSemanticPrompt = 2;
-
 pub type GhosttyRowData = c_int;
 pub const GHOSTTY_ROW_DATA_WRAP: GhosttyRowData = 1;
-pub const GHOSTTY_ROW_DATA_WRAP_CONTINUATION: GhosttyRowData = 2;
-pub const GHOSTTY_ROW_DATA_GRAPHEME: GhosttyRowData = 3;
-pub const GHOSTTY_ROW_DATA_STYLED: GhosttyRowData = 4;
 pub const GHOSTTY_ROW_DATA_HYPERLINK: GhosttyRowData = 5;
-pub const GHOSTTY_ROW_DATA_SEMANTIC_PROMPT: GhosttyRowData = 6;
-pub const GHOSTTY_ROW_DATA_KITTY_VIRTUAL_PLACEHOLDER: GhosttyRowData = 7;
-pub const GHOSTTY_ROW_DATA_DIRTY: GhosttyRowData = 8;
 
 // ---- Modes ----
 
@@ -298,9 +264,6 @@ pub const GHOSTTY_MODE_MOUSE_EVENT_ANY: GhosttyMode = ghostty_mode_new(1003, fal
 pub const GHOSTTY_MODE_FOCUS_EVENT: GhosttyMode = ghostty_mode_new(1004, false);
 pub const GHOSTTY_MODE_MOUSE_FORMAT_SGR: GhosttyMode = ghostty_mode_new(1006, false);
 pub const GHOSTTY_MODE_MOUSE_ALTERNATE_SCROLL: GhosttyMode = ghostty_mode_new(1007, false);
-pub const GHOSTTY_MODE_ALT_SCREEN: GhosttyMode = ghostty_mode_new(1047, false);
-pub const GHOSTTY_MODE_ALT_SCREEN_SAVE_CURSOR_CLEAR_ENTER: GhosttyMode =
-    ghostty_mode_new(1049, false);
 pub const GHOSTTY_MODE_BRACKETED_PASTE: GhosttyMode = ghostty_mode_new(2004, false);
 pub const GHOSTTY_MODE_SYNCHRONIZED_OUTPUT: GhosttyMode = ghostty_mode_new(2026, false);
 pub const GHOSTTY_MODE_GRAPHEME_CLUSTER: GhosttyMode = ghostty_mode_new(2027, false);
@@ -334,6 +297,7 @@ pub const GHOSTTY_POINT_TAG_SCREEN: GhosttyPointTag = 2;
 pub const GHOSTTY_POINT_TAG_HISTORY: GhosttyPointTag = 3;
 
 #[repr(C)]
+#[allow(dead_code)]
 #[derive(Clone, Copy)]
 pub union GhosttyPointValue {
     pub coordinate: GhosttyPointCoordinate,
@@ -380,17 +344,15 @@ impl Default for GhosttyGridRef {
 // ---- Terminal scrolling, scrollbar, screen, memory ----
 
 pub type GhosttyTerminalScreen = c_int;
-pub const GHOSTTY_TERMINAL_SCREEN_PRIMARY: GhosttyTerminalScreen = 0;
 pub const GHOSTTY_TERMINAL_SCREEN_ALTERNATE: GhosttyTerminalScreen = 1;
 
 pub type GhosttyTerminalScrollViewportTag = c_int;
-pub const GHOSTTY_TERMINAL_SCROLL_VIEWPORT_TOP: GhosttyTerminalScrollViewportTag = 0;
 pub const GHOSTTY_TERMINAL_SCROLL_VIEWPORT_BOTTOM: GhosttyTerminalScrollViewportTag = 1;
 pub const GHOSTTY_TERMINAL_SCROLL_VIEWPORT_DELTA: GhosttyTerminalScrollViewportTag = 2;
-pub const GHOSTTY_TERMINAL_SCROLL_VIEWPORT_ROW: GhosttyTerminalScrollViewportTag = 3;
 pub const GHOSTTY_TERMINAL_SCROLL_VIEWPORT_DELTA_PROMPT: GhosttyTerminalScrollViewportTag = 4;
 
 #[repr(C)]
+#[allow(dead_code)]
 #[derive(Clone, Copy)]
 pub union GhosttyTerminalScrollViewportValue {
     pub delta: isize,
@@ -415,6 +377,7 @@ pub struct GhosttyTerminalScrollbar {
 }
 
 #[repr(C)]
+#[allow(dead_code)]
 #[derive(Debug, Clone, Copy)]
 pub struct GhosttyTerminalMemoryUsage {
     pub size: usize,
@@ -457,14 +420,11 @@ impl Default for GhosttyTerminalMemoryUsage {
 // ---- Terminal effect structs & callbacks ----
 
 pub type GhosttyOscTerminator = c_int;
-pub const GHOSTTY_OSC_TERMINATOR_ST: GhosttyOscTerminator = 0;
-pub const GHOSTTY_OSC_TERMINATOR_BEL: GhosttyOscTerminator = 1;
-
 pub type GhosttyTerminalUnknownSequenceTag = c_int;
-pub const GHOSTTY_TERMINAL_UNKNOWN_SEQUENCE_APC: GhosttyTerminalUnknownSequenceTag = 0;
 pub const GHOSTTY_TERMINAL_UNKNOWN_SEQUENCE_OSC: GhosttyTerminalUnknownSequenceTag = 1;
 
 #[repr(C)]
+#[allow(dead_code)]
 #[derive(Clone, Copy)]
 pub struct GhosttyTerminalUnknownStringSequence {
     pub truncated: bool,
@@ -472,6 +432,7 @@ pub struct GhosttyTerminalUnknownStringSequence {
 }
 
 #[repr(C)]
+#[allow(dead_code)]
 #[derive(Clone, Copy)]
 pub struct GhosttyTerminalUnknownOscSequence {
     pub truncated: bool,
@@ -480,6 +441,7 @@ pub struct GhosttyTerminalUnknownOscSequence {
 }
 
 #[repr(C)]
+#[allow(dead_code)]
 #[derive(Clone, Copy)]
 pub union GhosttyTerminalUnknownSequenceValue {
     pub apc: GhosttyTerminalUnknownStringSequence,
@@ -495,9 +457,6 @@ pub struct GhosttyTerminalUnknownSequence {
 }
 
 pub type GhosttyClipboardLocation = c_int;
-pub const GHOSTTY_CLIPBOARD_LOCATION_STANDARD: GhosttyClipboardLocation = 0;
-pub const GHOSTTY_CLIPBOARD_LOCATION_SELECTION: GhosttyClipboardLocation = 1;
-pub const GHOSTTY_CLIPBOARD_LOCATION_PRIMARY: GhosttyClipboardLocation = 2;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -522,6 +481,7 @@ pub type GhosttyClipboardWriteReplyFn =
     unsafe extern "C" fn(write: *const GhosttyClipboardWrite, reply: *const GhosttyClipboardWriteReply);
 
 #[repr(C)]
+#[allow(dead_code)]
 pub struct GhosttyClipboardWrite {
     pub location: GhosttyClipboardLocation,
     pub contents: *const GhosttyClipboardContent,
@@ -534,7 +494,6 @@ pub struct GhosttyClipboardWrite {
 }
 
 pub type GhosttyClipboardReadResult = c_int;
-pub const GHOSTTY_CLIPBOARD_READ_RESULT_SUCCESS: GhosttyClipboardReadResult = 0;
 pub const GHOSTTY_CLIPBOARD_READ_RESULT_DENIED: GhosttyClipboardReadResult = 1;
 
 #[repr(C)]
@@ -553,6 +512,7 @@ pub type GhosttyClipboardReadReplyFn =
     unsafe extern "C" fn(read: *const GhosttyClipboardRead, reply: *const GhosttyClipboardReadReply);
 
 #[repr(C)]
+#[allow(dead_code)]
 pub struct GhosttyClipboardRead {
     pub location: GhosttyClipboardLocation,
     pub mimes: *const GhosttyString,
@@ -595,7 +555,6 @@ pub const GHOSTTY_PROGRAM_STATUS_STATE_ERROR: GhosttyProgramStatusState = 4;
 pub const GHOSTTY_PROGRAM_STATUS_STATE_CLEAR: GhosttyProgramStatusState = 5;
 
 pub type GhosttyProgramStatusKind = c_int;
-pub const GHOSTTY_PROGRAM_STATUS_KIND_NONE: GhosttyProgramStatusKind = 0;
 pub const GHOSTTY_PROGRAM_STATUS_KIND_PERMISSION: GhosttyProgramStatusKind = 1;
 pub const GHOSTTY_PROGRAM_STATUS_KIND_QUESTION: GhosttyProgramStatusKind = 2;
 pub const GHOSTTY_PROGRAM_STATUS_KIND_AUTH: GhosttyProgramStatusKind = 3;
@@ -613,14 +572,12 @@ pub struct GhosttyTerminalProgramStatus {
 }
 
 pub type GhosttySemanticPromptKind = c_int;
-pub const GHOSTTY_SEMANTIC_PROMPT_INVALID: GhosttySemanticPromptKind = 0;
 pub const GHOSTTY_SEMANTIC_PROMPT_PROMPT_START: GhosttySemanticPromptKind = 1;
 pub const GHOSTTY_SEMANTIC_PROMPT_INPUT_START: GhosttySemanticPromptKind = 2;
 pub const GHOSTTY_SEMANTIC_PROMPT_OUTPUT_START: GhosttySemanticPromptKind = 3;
 pub const GHOSTTY_SEMANTIC_PROMPT_COMMAND_END: GhosttySemanticPromptKind = 4;
 
 pub type GhosttySemanticPromptPromptKind = c_int;
-pub const GHOSTTY_SEMANTIC_PROMPT_PROMPT_PRIMARY: GhosttySemanticPromptPromptKind = 0;
 pub const GHOSTTY_SEMANTIC_PROMPT_PROMPT_RIGHT: GhosttySemanticPromptPromptKind = 1;
 pub const GHOSTTY_SEMANTIC_PROMPT_PROMPT_CONTINUATION: GhosttySemanticPromptPromptKind = 2;
 pub const GHOSTTY_SEMANTIC_PROMPT_PROMPT_SECONDARY: GhosttySemanticPromptPromptKind = 3;
@@ -647,6 +604,7 @@ pub struct GhosttyTerminalResizeWindowGrid {
 }
 
 #[repr(C)]
+#[allow(dead_code)]
 #[derive(Clone, Copy)]
 pub union GhosttyTerminalResizeWindowValue {
     pub grid: GhosttyTerminalResizeWindowGrid,
@@ -758,10 +716,8 @@ pub const GHOSTTY_TERMINAL_OPT_SELECTION: GhosttyTerminalOption = 22;
 pub const GHOSTTY_TERMINAL_OPT_PWD_CHANGED: GhosttyTerminalOption = 26;
 pub const GHOSTTY_TERMINAL_OPT_CLIPBOARD_WRITE: GhosttyTerminalOption = 27;
 pub const GHOSTTY_TERMINAL_OPT_SCROLLBACK_MAX_BYTES: GhosttyTerminalOption = 28;
-pub const GHOSTTY_TERMINAL_OPT_SCROLLBACK_MAX_LINES: GhosttyTerminalOption = 29;
 pub const GHOSTTY_TERMINAL_OPT_DESKTOP_NOTIFICATION: GhosttyTerminalOption = 30;
 pub const GHOSTTY_TERMINAL_OPT_PROGRESS_REPORT: GhosttyTerminalOption = 31;
-pub const GHOSTTY_TERMINAL_OPT_MODE_DEFAULT: GhosttyTerminalOption = 34;
 pub const GHOSTTY_TERMINAL_OPT_MODE: GhosttyTerminalOption = 35;
 pub const GHOSTTY_TERMINAL_OPT_UNKNOWN_SEQUENCE: GhosttyTerminalOption = 36;
 pub const GHOSTTY_TERMINAL_OPT_UNKNOWN_MAX_BYTES: GhosttyTerminalOption = 37;
@@ -773,28 +729,25 @@ pub const GHOSTTY_TERMINAL_OPT_PROGRAM_STATUS: GhosttyTerminalOption = 47;
 pub const GHOSTTY_TERMINAL_OPT_RESIZE_WINDOW: GhosttyTerminalOption = 48;
 
 pub type GhosttyTerminalData = c_int;
-pub const GHOSTTY_TERMINAL_DATA_COLS: GhosttyTerminalData = 1;
-pub const GHOSTTY_TERMINAL_DATA_ROWS: GhosttyTerminalData = 2;
 pub const GHOSTTY_TERMINAL_DATA_CURSOR_X: GhosttyTerminalData = 3;
 pub const GHOSTTY_TERMINAL_DATA_CURSOR_Y: GhosttyTerminalData = 4;
 pub const GHOSTTY_TERMINAL_DATA_ACTIVE_SCREEN: GhosttyTerminalData = 6;
 pub const GHOSTTY_TERMINAL_DATA_CURSOR_VISIBLE: GhosttyTerminalData = 7;
 pub const GHOSTTY_TERMINAL_DATA_KITTY_KEYBOARD_FLAGS: GhosttyTerminalData = 8;
 pub const GHOSTTY_TERMINAL_DATA_SCROLLBAR: GhosttyTerminalData = 9;
-pub const GHOSTTY_TERMINAL_DATA_MOUSE_TRACKING: GhosttyTerminalData = 11;
 pub const GHOSTTY_TERMINAL_DATA_TITLE: GhosttyTerminalData = 12;
 pub const GHOSTTY_TERMINAL_DATA_PWD: GhosttyTerminalData = 13;
 pub const GHOSTTY_TERMINAL_DATA_TOTAL_ROWS: GhosttyTerminalData = 14;
 pub const GHOSTTY_TERMINAL_DATA_SCROLLBACK_ROWS: GhosttyTerminalData = 15;
+pub const GHOSTTY_TERMINAL_DATA_COLOR_PALETTE: GhosttyTerminalData = 21;
 pub const GHOSTTY_TERMINAL_DATA_KITTY_IMAGE_STORAGE_LIMIT: GhosttyTerminalData = 26;
 pub const GHOSTTY_TERMINAL_DATA_KITTY_IMAGE_MEDIUM_FILE: GhosttyTerminalData = 27;
 pub const GHOSTTY_TERMINAL_DATA_KITTY_IMAGE_MEDIUM_TEMP_FILE: GhosttyTerminalData = 28;
 pub const GHOSTTY_TERMINAL_DATA_KITTY_IMAGE_MEDIUM_SHARED_MEM: GhosttyTerminalData = 29;
 pub const GHOSTTY_TERMINAL_DATA_KITTY_GRAPHICS: GhosttyTerminalData = 30;
 pub const GHOSTTY_TERMINAL_DATA_SELECTION: GhosttyTerminalData = 31;
-pub const GHOSTTY_TERMINAL_DATA_VIEWPORT_ACTIVE: GhosttyTerminalData = 32;
-pub const GHOSTTY_TERMINAL_DATA_SCROLLBACK_MAX_BYTES: GhosttyTerminalData = 34;
 pub const GHOSTTY_TERMINAL_DATA_MODE: GhosttyTerminalData = 37;
+pub const GHOSTTY_TERMINAL_DATA_VT_GROUND: GhosttyTerminalData = 38;
 pub const GHOSTTY_TERMINAL_DATA_CURSOR_AT_PROMPT: GhosttyTerminalData = 39;
 pub const GHOSTTY_TERMINAL_DATA_MEMORY_USAGE: GhosttyTerminalData = 42;
 pub const GHOSTTY_TERMINAL_DATA_MODIFY_OTHER_KEYS_STATE_2: GhosttyTerminalData = 44;
@@ -804,26 +757,16 @@ pub const GHOSTTY_TERMINAL_DATA_MODIFY_OTHER_KEYS_STATE_2: GhosttyTerminalData =
 pub type GhosttyRenderStateDirty = c_int;
 pub const GHOSTTY_RENDER_STATE_DIRTY_FALSE: GhosttyRenderStateDirty = 0;
 pub const GHOSTTY_RENDER_STATE_DIRTY_PARTIAL: GhosttyRenderStateDirty = 1;
-pub const GHOSTTY_RENDER_STATE_DIRTY_FULL: GhosttyRenderStateDirty = 2;
 
 pub type GhosttyRenderStateData = c_int;
 pub const GHOSTTY_RENDER_STATE_DATA_COLS: GhosttyRenderStateData = 1;
 pub const GHOSTTY_RENDER_STATE_DATA_ROWS: GhosttyRenderStateData = 2;
 pub const GHOSTTY_RENDER_STATE_DATA_DIRTY: GhosttyRenderStateData = 3;
 pub const GHOSTTY_RENDER_STATE_DATA_ROW_ITERATOR: GhosttyRenderStateData = 4;
-pub const GHOSTTY_RENDER_STATE_DATA_COLOR_BACKGROUND: GhosttyRenderStateData = 5;
-pub const GHOSTTY_RENDER_STATE_DATA_COLOR_FOREGROUND: GhosttyRenderStateData = 6;
-pub const GHOSTTY_RENDER_STATE_DATA_COLOR_CURSOR: GhosttyRenderStateData = 7;
-pub const GHOSTTY_RENDER_STATE_DATA_COLOR_CURSOR_HAS_VALUE: GhosttyRenderStateData = 8;
-pub const GHOSTTY_RENDER_STATE_DATA_COLOR_PALETTE: GhosttyRenderStateData = 9;
 pub const GHOSTTY_RENDER_STATE_DATA_CURSOR: GhosttyRenderStateData = 18;
 pub const GHOSTTY_RENDER_STATE_DATA_COLORS: GhosttyRenderStateData = 19;
 pub const GHOSTTY_RENDER_STATE_DATA_IMAGE_ITERATOR: GhosttyRenderStateData = 22;
 pub const GHOSTTY_RENDER_STATE_DATA_IMAGE_PLACEMENTS_GENERATION: GhosttyRenderStateData = 23;
-
-pub type GhosttyRenderStateOption = c_int;
-pub const GHOSTTY_RENDER_STATE_OPT_DIRTY: GhosttyRenderStateOption = 1;
-pub const GHOSTTY_RENDER_STATE_OPT_OVERSCAN: GhosttyRenderStateOption = 2;
 
 pub type GhosttyRenderStateRowData = c_int;
 pub const GHOSTTY_RENDER_STATE_ROW_DATA_DIRTY: GhosttyRenderStateRowData = 1;
@@ -831,18 +774,14 @@ pub const GHOSTTY_RENDER_STATE_ROW_DATA_RAW: GhosttyRenderStateRowData = 2;
 pub const GHOSTTY_RENDER_STATE_ROW_DATA_CELLS: GhosttyRenderStateRowData = 3;
 pub const GHOSTTY_RENDER_STATE_ROW_DATA_SELECTION: GhosttyRenderStateRowData = 4;
 pub const GHOSTTY_RENDER_STATE_ROW_DATA_VIEWPORT_Y: GhosttyRenderStateRowData = 6;
-pub const GHOSTTY_RENDER_STATE_ROW_DATA_ID: GhosttyRenderStateRowData = 7;
 
 pub type GhosttyRenderStateRowCellsData = c_int;
 pub const GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_RAW: GhosttyRenderStateRowCellsData = 1;
 pub const GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_STYLE: GhosttyRenderStateRowCellsData = 2;
-pub const GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_GRAPHEMES_LEN: GhosttyRenderStateRowCellsData = 3;
 pub const GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_GRAPHEMES_BUF: GhosttyRenderStateRowCellsData = 4;
 pub const GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_BG_COLOR: GhosttyRenderStateRowCellsData = 5;
 pub const GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_FG_COLOR: GhosttyRenderStateRowCellsData = 6;
 pub const GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_SELECTED: GhosttyRenderStateRowCellsData = 7;
-pub const GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_HAS_STYLING: GhosttyRenderStateRowCellsData = 8;
-pub const GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_GRAPHEMES_UTF8: GhosttyRenderStateRowCellsData = 9;
 
 pub type GhosttyImageLayer = c_int;
 pub const GHOSTTY_IMAGE_LAYER_BELOW_BACKGROUND: GhosttyImageLayer = 0;
@@ -897,6 +836,7 @@ impl Default for GhosttyRenderStateRowSelection {
 }
 
 #[repr(C)]
+#[allow(dead_code)]
 #[derive(Debug, Clone, Copy)]
 pub struct GhosttyRenderStateCursor {
     pub size: usize,
@@ -987,8 +927,6 @@ pub struct GhosttyTerminalSelectLineOptions {
 
 pub type GhosttyFormatterFormat = c_int;
 pub const GHOSTTY_FORMATTER_FORMAT_PLAIN: GhosttyFormatterFormat = 0;
-pub const GHOSTTY_FORMATTER_FORMAT_VT: GhosttyFormatterFormat = 1;
-pub const GHOSTTY_FORMATTER_FORMAT_HTML: GhosttyFormatterFormat = 2;
 
 pub type GhosttyFormatterOption = c_int;
 pub const GHOSTTY_FORMATTER_OPT_EMIT: GhosttyFormatterOption = 1;
@@ -1034,14 +972,10 @@ pub const GHOSTTY_OPTION_AS_ALT_LEFT: GhosttyOptionAsAlt = 2;
 pub const GHOSTTY_OPTION_AS_ALT_RIGHT: GhosttyOptionAsAlt = 3;
 
 pub type GhosttyKeyEncoderOption = c_int;
-pub const GHOSTTY_KEY_ENCODER_OPT_CURSOR_KEY_APPLICATION: GhosttyKeyEncoderOption = 1;
-pub const GHOSTTY_KEY_ENCODER_OPT_KEYPAD_KEY_APPLICATION: GhosttyKeyEncoderOption = 2;
-pub const GHOSTTY_KEY_ENCODER_OPT_IGNORE_KEYPAD_WITH_NUMLOCK: GhosttyKeyEncoderOption = 3;
 pub const GHOSTTY_KEY_ENCODER_OPT_ALT_ESC_PREFIX: GhosttyKeyEncoderOption = 4;
 pub const GHOSTTY_KEY_ENCODER_OPT_MODIFY_OTHER_KEYS_STATE_2: GhosttyKeyEncoderOption = 5;
 pub const GHOSTTY_KEY_ENCODER_OPT_KITTY_FLAGS: GhosttyKeyEncoderOption = 6;
 pub const GHOSTTY_KEY_ENCODER_OPT_MACOS_OPTION_AS_ALT: GhosttyKeyEncoderOption = 7;
-pub const GHOSTTY_KEY_ENCODER_OPT_BACKARROW_KEY_MODE: GhosttyKeyEncoderOption = 8;
 
 pub type GhosttyKeyAction = c_int;
 pub const GHOSTTY_KEY_ACTION_RELEASE: GhosttyKeyAction = 0;
@@ -1055,10 +989,6 @@ pub const GHOSTTY_MODS_ALT: GhosttyMods = 1 << 2;
 pub const GHOSTTY_MODS_SUPER: GhosttyMods = 1 << 3;
 pub const GHOSTTY_MODS_CAPS_LOCK: GhosttyMods = 1 << 4;
 pub const GHOSTTY_MODS_NUM_LOCK: GhosttyMods = 1 << 5;
-pub const GHOSTTY_MODS_SHIFT_SIDE: GhosttyMods = 1 << 6;
-pub const GHOSTTY_MODS_CTRL_SIDE: GhosttyMods = 1 << 7;
-pub const GHOSTTY_MODS_ALT_SIDE: GhosttyMods = 1 << 8;
-pub const GHOSTTY_MODS_SUPER_SIDE: GhosttyMods = 1 << 9;
 
 pub type GhosttyKey = c_int;
 
@@ -1103,7 +1033,6 @@ pub const GHOSTTY_MOUSE_ACTION_RELEASE: GhosttyMouseAction = 1;
 pub const GHOSTTY_MOUSE_ACTION_MOTION: GhosttyMouseAction = 2;
 
 pub type GhosttyMouseButton = c_int;
-pub const GHOSTTY_MOUSE_BUTTON_UNKNOWN: GhosttyMouseButton = 0;
 pub const GHOSTTY_MOUSE_BUTTON_LEFT: GhosttyMouseButton = 1;
 pub const GHOSTTY_MOUSE_BUTTON_RIGHT: GhosttyMouseButton = 2;
 pub const GHOSTTY_MOUSE_BUTTON_MIDDLE: GhosttyMouseButton = 3;
@@ -1132,13 +1061,11 @@ pub const GHOSTTY_KITTY_GRAPHICS_DATA_GENERATION: GhosttyKittyGraphicsData = 2;
 pub type GhosttyKittyImageFormat = c_int;
 pub const GHOSTTY_KITTY_IMAGE_FORMAT_RGB: GhosttyKittyImageFormat = 0;
 pub const GHOSTTY_KITTY_IMAGE_FORMAT_RGBA: GhosttyKittyImageFormat = 1;
-pub const GHOSTTY_KITTY_IMAGE_FORMAT_PNG: GhosttyKittyImageFormat = 2;
 pub const GHOSTTY_KITTY_IMAGE_FORMAT_GRAY_ALPHA: GhosttyKittyImageFormat = 3;
 pub const GHOSTTY_KITTY_IMAGE_FORMAT_GRAY: GhosttyKittyImageFormat = 4;
 
 pub type GhosttyKittyGraphicsImageData = c_int;
 pub const GHOSTTY_KITTY_GRAPHICS_IMAGE_DATA_ID: GhosttyKittyGraphicsImageData = 1;
-pub const GHOSTTY_KITTY_GRAPHICS_IMAGE_DATA_NUMBER: GhosttyKittyGraphicsImageData = 2;
 pub const GHOSTTY_KITTY_GRAPHICS_IMAGE_DATA_WIDTH: GhosttyKittyGraphicsImageData = 3;
 pub const GHOSTTY_KITTY_GRAPHICS_IMAGE_DATA_HEIGHT: GhosttyKittyGraphicsImageData = 4;
 pub const GHOSTTY_KITTY_GRAPHICS_IMAGE_DATA_FORMAT: GhosttyKittyGraphicsImageData = 5;
@@ -1227,19 +1154,14 @@ pub const GHOSTTY_BUILD_INFO_FEATURE_INPUT_ENCODE: GhosttyBuildInfo = 16;
 // ---- Extern C Functions ----
 
 extern "C" {
-    // Build info & version
     pub fn ghostty_version() -> *const c_char;
     pub fn ghostty_build_info(data: GhosttyBuildInfo, out: *mut c_void) -> GhosttyResult;
+    #[cfg(test)]
+    pub fn ghostty_type_json() -> *const c_char;
 
-    // Allocator & Sys
     pub fn ghostty_alloc(allocator: *const GhosttyAllocator, len: usize) -> *mut u8;
-    pub fn ghostty_free(allocator: *const GhosttyAllocator, ptr: *mut u8, len: usize);
     pub fn ghostty_sys_set(option: GhosttySysOption, value: *const c_void) -> GhosttyResult;
 
-    // Color
-    pub fn ghostty_color_palette_default(out: *mut GhosttyColorRgb);
-
-    // Terminal
     pub fn ghostty_terminal_new(
         allocator: *const GhosttyAllocator,
         terminal: *mut GhosttyTerminal,
@@ -1282,7 +1204,6 @@ extern "C" {
         out: *mut GhosttyPointCoordinate,
     ) -> GhosttyResult;
 
-    // GridRef, Cell, Row
     pub fn ghostty_grid_ref_cell(
         ref_: *const GhosttyGridRef,
         out_cell: *mut GhosttyCell,
@@ -1318,7 +1239,6 @@ extern "C" {
         out: *mut c_void,
     ) -> GhosttyResult;
 
-    // RenderState
     pub fn ghostty_render_state_new(
         allocator: *const GhosttyAllocator,
         state: *mut GhosttyRenderState,
@@ -1333,11 +1253,6 @@ extern "C" {
         state: GhosttyRenderState,
         data: GhosttyRenderStateData,
         out: *mut c_void,
-    ) -> GhosttyResult;
-    pub fn ghostty_render_state_set(
-        state: GhosttyRenderState,
-        option: GhosttyRenderStateOption,
-        value: *const c_void,
     ) -> GhosttyResult;
     pub fn ghostty_render_state_row_iterator_new(
         allocator: *const GhosttyAllocator,
@@ -1383,7 +1298,6 @@ extern "C" {
         out: *mut c_void,
     ) -> GhosttyResult;
 
-    // Selection & Formatter
     pub fn ghostty_terminal_select_word(
         terminal: GhosttyTerminal,
         options: *const GhosttyTerminalSelectWordOptions,
@@ -1428,7 +1342,6 @@ extern "C" {
     ) -> GhosttyResult;
     pub fn ghostty_formatter_free(formatter: GhosttyFormatter);
 
-    // Search
     pub fn ghostty_search_new(
         allocator: *const GhosttyAllocator,
         out_search: *mut GhosttySearch,
@@ -1454,7 +1367,6 @@ extern "C" {
         value: *mut c_void,
     ) -> GhosttyResult;
 
-    // Key & Mouse & Paste & Focus & SizeReport
     pub fn ghostty_key_encoder_new(
         allocator: *const GhosttyAllocator,
         encoder: *mut GhosttyKeyEncoder,
@@ -1576,7 +1488,6 @@ extern "C" {
         out_written: *mut usize,
     ) -> GhosttyResult;
 
-    // Kitty Graphics
     pub fn ghostty_kitty_graphics_get(
         graphics: GhosttyKittyGraphics,
         data: GhosttyKittyGraphicsData,
@@ -1622,18 +1533,50 @@ extern "C" {
 #[cfg(all(test, target_pointer_width = "64"))]
 mod abi_layout_tests {
     use super::*;
-    use std::mem::size_of;
+    use std::ffi::CStr;
+    use std::mem::{align_of, size_of};
 
     #[test]
-    fn frozen_c_struct_sizes_match_v1_1_headers() {
-        assert_eq!(size_of::<GhosttyStyle>(), 16);
-        assert_eq!(size_of::<GhosttyGridRef>(), 16);
-        assert_eq!(size_of::<GhosttySelection>(), 40);
-        assert_eq!(size_of::<GhosttyClipboardWrite>(), 64);
-        assert_eq!(size_of::<GhosttyClipboardRead>(), 72);
-        assert_eq!(size_of::<GhosttyTerminalDesktopNotification>(), 32);
-        assert_eq!(size_of::<GhosttyTerminalProgressReport>(), 8);
-        assert_eq!(size_of::<GhosttyTerminalProgramStatus>(), 80);
-        assert_eq!(size_of::<GhosttyTerminalSemanticPrompt>(), 48);
+    fn all_c_struct_layouts_match_ghostty_type_json_manifest() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let raw_ptr = unsafe { ghostty_type_json() };
+        assert!(!raw_ptr.is_null());
+        let json_str = unsafe { CStr::from_ptr(raw_ptr) }.to_str()?;
+
+        // Check every #[repr(C)] struct size & alignment against the linked archive's manifest.
+        let checks: &[(&str, usize, usize)] = &[
+            ("GhosttyStyle", size_of::<GhosttyStyle>(), align_of::<GhosttyStyle>()),
+            ("GhosttyGridRef", size_of::<GhosttyGridRef>(), align_of::<GhosttyGridRef>()),
+            ("GhosttySelection", size_of::<GhosttySelection>(), align_of::<GhosttySelection>()),
+            ("GhosttyClipboardWrite", size_of::<GhosttyClipboardWrite>(), align_of::<GhosttyClipboardWrite>()),
+            ("GhosttyClipboardRead", size_of::<GhosttyClipboardRead>(), align_of::<GhosttyClipboardRead>()),
+            ("GhosttyTerminalDesktopNotification", size_of::<GhosttyTerminalDesktopNotification>(), align_of::<GhosttyTerminalDesktopNotification>()),
+            ("GhosttyTerminalProgressReport", size_of::<GhosttyTerminalProgressReport>(), align_of::<GhosttyTerminalProgressReport>()),
+            ("GhosttyTerminalProgramStatus", size_of::<GhosttyTerminalProgramStatus>(), align_of::<GhosttyTerminalProgramStatus>()),
+            ("GhosttyTerminalSemanticPrompt", size_of::<GhosttyTerminalSemanticPrompt>(), align_of::<GhosttyTerminalSemanticPrompt>()),
+            ("GhosttyRenderStateCursor", size_of::<GhosttyRenderStateCursor>(), align_of::<GhosttyRenderStateCursor>()),
+            ("GhosttyRenderStateColors", size_of::<GhosttyRenderStateColors>(), align_of::<GhosttyRenderStateColors>()),
+            ("GhosttyRenderStateRowSelection", size_of::<GhosttyRenderStateRowSelection>(), align_of::<GhosttyRenderStateRowSelection>()),
+            ("GhosttyTerminalMemoryUsage", size_of::<GhosttyTerminalMemoryUsage>(), align_of::<GhosttyTerminalMemoryUsage>()),
+            ("GhosttyMouseEncoderSize", size_of::<GhosttyMouseEncoderSize>(), align_of::<GhosttyMouseEncoderSize>()),
+            ("GhosttyKittyGraphicsPlacementRenderInfo", size_of::<GhosttyKittyGraphicsPlacementRenderInfo>(), align_of::<GhosttyKittyGraphicsPlacementRenderInfo>()),
+            ("GhosttyTerminalSelectWordOptions", size_of::<GhosttyTerminalSelectWordOptions>(), align_of::<GhosttyTerminalSelectWordOptions>()),
+            ("GhosttyTerminalSelectLineOptions", size_of::<GhosttyTerminalSelectLineOptions>(), align_of::<GhosttyTerminalSelectLineOptions>()),
+        ];
+
+        for &(name, rust_size, rust_align) in checks {
+            let needle = format!("\"{name}\":{{");
+            let start = json_str
+                .find(&needle)
+                .ok_or_else(|| format!("missing {name} in ghostty_type_json()"))?;
+            let snippet = &json_str[start..(start + 160).min(json_str.len())];
+            let expected_size = format!("\"size\":{rust_size},");
+            let expected_align = format!("\"align\":{rust_align},");
+            assert!(
+                snippet.contains(&expected_size) && snippet.contains(&expected_align),
+                "ABI mismatch for {name}: Rust size={rust_size}, align={rust_align}, manifest={snippet}"
+            );
+        }
+        Ok(())
     }
 }

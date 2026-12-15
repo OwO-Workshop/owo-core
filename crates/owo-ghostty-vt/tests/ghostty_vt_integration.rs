@@ -11,7 +11,7 @@ use owo_ghostty_vt::{
     MouseButton, MouseEncoder, MouseEncoderSize, MouseEventInput, MouseFormat, MouseTrackingMode,
     OptionAsAlt, ProgramStatusKind, ProgramStatusState, ProgressState, RenderDirty, Rgb,
     SearchScrollPolicy, SearchStatus, SemanticPromptKind, SizeReportSize, SizeReportStyle,
-    TermModes, TerminalSearch, UnderlineStyle, VtColor, VtDamage, VtEvent, VtPalette,
+    TermModes, TerminalSearch, UnderlineStyle, VtColor, VtDamage, VtError, VtEvent, VtPalette,
     DEFAULT_SCROLLBACK_MAX_BYTES,
 };
 
@@ -151,7 +151,7 @@ fn ansi_vt100_sgr_underlines_colors_cursor_and_alt_screen() -> Result<(), Box<dy
         bg: Rgb::new(0x44, 0x55, 0x66),
         ..VtPalette::default()
     };
-    term.set_palette(custom);
+    term.set_palette(custom)?;
     events.clear();
     term.feed_bytes(b"\x1b]10;?\x07\x1b]11;?\x07", FeedMode::Live, &mut events);
     let replies: String = events
@@ -180,7 +180,7 @@ fn render_state_dirty_row_tracking_and_zero_copy_iterators() -> Result<(), Box<d
     let mut events = Vec::new();
 
     term.feed_bytes(b"line0\r\nline1\r\nline2", FeedMode::Live, &mut events);
-    rs.update(&term)?;
+    rs.update(&mut term)?;
     assert_eq!(rs.cols(), 30);
     assert_eq!(rs.rows(), 8);
     assert_eq!(rs.dirty(), RenderDirty::Full);
@@ -189,7 +189,7 @@ fn render_state_dirty_row_tracking_and_zero_copy_iterators() -> Result<(), Box<d
 
     // Mutate only row 4 (cursor moves from row 2 -> row 4, so Ghostty marks old cursor row 2 and edited row 4 dirty).
     term.feed_bytes(b"\x1b[5;1Honly_row4", FeedMode::Live, &mut events);
-    rs.update(&term)?;
+    rs.update(&mut term)?;
     assert_eq!(rs.dirty(), RenderDirty::Partial);
 
     let mut dirty_rows = Vec::new();
@@ -248,7 +248,7 @@ fn mode_2027_grapheme_clusters_zwj_flags_and_cjk() -> Result<(), Box<dyn std::er
     term.feed_bytes(stream.as_bytes(), FeedMode::Live, &mut events);
 
     let mut rs = GhosttyRenderState::new()?;
-    rs.update(&term)?;
+    rs.update(&mut term)?;
 
     let mut cells: Vec<(u16, u8, String)> = Vec::new();
     rs.visit_visible_row(0, Some(&term), &mut |cell| {
@@ -304,11 +304,11 @@ fn dec_2026_synchronized_output_uses_deterministic_clock() -> Result<(), Box<dyn
     );
 
     // Not expired yet at 1_100 ms (timeout = 150 ms).
-    assert!(!term.flush_expired_sync_update(1_100, 150, &mut events));
+    assert!(!term.flush_expired_sync_update(1_100, 150));
     assert!(term.is_synchronized_update_active());
 
     // Expires deterministically at 1_150 ms.
-    assert!(term.flush_expired_sync_update(1_150, 150, &mut events));
+    assert!(term.flush_expired_sync_update(1_150, 150));
     assert!(!term.is_synchronized_update_active());
     assert!(term.generation() > gen_before);
     assert_eq!(term.line_text(0).as_deref(), Some("frame_in_progress"));
@@ -731,8 +731,9 @@ fn reflow_scrollback_navigation_and_4mib_cap() -> Result<(), Box<dyn std::error:
     assert_eq!(big.scroll_offset(), 0);
 
     // clear_scrollback removes history while preserving active screen.
-    big.clear_scrollback();
+    big.clear_scrollback()?;
     assert_eq!(big.scrollback_len(), 0);
+    assert_eq!(big.scrollback_bytes(), 0);
 
     // 4 MiB scrollback cap verification: pump > 5 MiB of unique text and confirm resident memory
     // stays bounded near 4 MiB (+ ~1 page granularity, well below 6 MiB).
@@ -741,11 +742,12 @@ fn reflow_scrollback_navigation_and_4mib_cap() -> Result<(), Box<dyn std::error:
     for _ in 0..600 {
         capped.feed_bytes(chunk.as_bytes(), FeedMode::Live, &mut events);
     }
-    let resident = capped.scrollback_bytes();
+    let resident = capped.primary_resident_bytes();
     assert!(
         resident <= DEFAULT_SCROLLBACK_MAX_BYTES + 2 * 1024 * 1024,
         "scrollback resident bytes ({resident}) exceeded bounded 4 MiB + page slack"
     );
+    assert!(capped.scrollback_bytes() > 0);
     Ok(())
 }
 
@@ -798,7 +800,7 @@ fn selection_and_search_across_viewport_and_scrollback() -> Result<(), Box<dyn s
         false,
     )?;
     let mut rs = GhosttyRenderState::new()?;
-    rs.update(&term)?;
+    rs.update(&mut term)?;
     {
         let mut riter = rs.row_iterator()?;
         let mut found_sel = None;
@@ -817,7 +819,7 @@ fn selection_and_search_across_viewport_and_scrollback() -> Result<(), Box<dyn s
     assert!(term.active_selection().is_none());
 
     // Search across BOTH scrollback and viewport (case-insensitive ASCII).
-    let mut search = TerminalSearch::new(&term)?;
+    let mut search = TerminalSearch::new(&mut term)?;
     search.set_scroll_policy(SearchScrollPolicy::IfNeeded)?;
     search.set_needle(&mut term, "ALPHA_NEEDLE")?;
     search.run(&mut term)?;
@@ -943,7 +945,7 @@ fn kitty_graphics_rgba_png_placements_placeholders_animation_and_sandbox()
 
     // Verify RenderState image placements expose layers, z-order, crops, and virtual placeholders.
     let mut rs = GhosttyRenderState::new()?;
-    rs.update(&term)?;
+    rs.update(&mut term)?;
     assert!(rs.image_placements_generation() > 0);
     let render_imgs = rs.image_placements()?;
     assert!(
@@ -1007,7 +1009,7 @@ fn kitty_graphics_rgba_png_placements_placeholders_animation_and_sandbox()
 fn adversarial_random_vt_stream_stress_is_crash_free() -> Result<(), Box<dyn std::error::Error>> {
     let mut term = GhosttyTerminal::new(64, 16)?;
     let mut rs = GhosttyRenderState::new()?;
-    let mut search = TerminalSearch::new(&term)?;
+    let mut search = TerminalSearch::new(&mut term)?;
     let mut events = Vec::new();
 
     // Deterministic xorshift64 stream mixing escape introducers, UTF-8, CSI/OSC/APC fragments.
@@ -1061,7 +1063,7 @@ fn adversarial_random_vt_stream_stress_is_crash_free() -> Result<(), Box<dyn std
             let cols = 40 + ((round as u16 * 7) % 60);
             let rows = 8 + ((round as u16 * 3) % 24);
             term.resize(cols, rows)?;
-            rs.update(&term)?;
+            rs.update(&mut term)?;
             rs.clean()?;
             search.set_needle(&mut term, "test")?;
             search.run(&mut term)?;
@@ -1069,5 +1071,305 @@ fn adversarial_random_vt_stream_stress_is_crash_free() -> Result<(), Box<dyn std
     }
     assert!(term.cols() >= 40 && term.rows() >= 8);
     assert!(term.kitty_graphics_sandbox_status().is_sandboxed());
+    Ok(())
+}
+
+#[test]
+fn search_rejects_stale_snapshot_and_foreign_terminal() -> Result<(), Box<dyn std::error::Error>> {
+    let mut term = GhosttyTerminal::new(40, 6)?;
+    let mut events = Vec::new();
+    term.feed_bytes(b"hello needle world\r\n", FeedMode::Live, &mut events);
+
+    let mut search = TerminalSearch::new(&mut term)?;
+    search.set_needle(&mut term, "needle")?;
+    search.run(&mut term)?;
+    assert_eq!(search.matches(&term)?.len(), 1);
+
+    // Mutating the terminal advances mutation_epoch -> cached matches must fail closed!
+    term.feed_bytes(b"more text\r\n", FeedMode::Live, &mut events);
+    assert_eq!(search.matches(&term), Err(VtError::InvalidValue));
+    assert_eq!(search.viewport_matches(&term), Err(VtError::InvalidValue));
+    assert_eq!(search.selected_match(&term), Err(VtError::InvalidValue));
+
+    // Re-running search refreshes the mutation_epoch and succeeds again.
+    search.run(&mut term)?;
+    assert_eq!(search.matches(&term)?.len(), 1);
+
+    // Reset also invalidates the search snapshot.
+    term.reset();
+    assert_eq!(search.matches(&term), Err(VtError::InvalidValue));
+
+    // A distinct terminal instance (even if allocated at a reused address) must be rejected.
+    let mut other = GhosttyTerminal::new(40, 6)?;
+    assert_eq!(search.set_needle(&mut other, "x"), Err(VtError::InvalidValue));
+    assert_eq!(search.matches(&other), Err(VtError::InvalidValue));
+    Ok(())
+}
+
+#[test]
+fn concurrent_png_decoder_registration_barrier() -> Result<(), Box<dyn std::error::Error>> {
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(4));
+    let mut handles = Vec::new();
+    for _ in 0..4 {
+        let b = std::sync::Arc::clone(&barrier);
+        handles.push(std::thread::spawn(move || -> Result<(), VtError> {
+            b.wait();
+            let _ = register_png_decoder(test_png_decoder)?;
+            let mut term = GhosttyTerminal::new(20, 6)?;
+            let mut events = Vec::new();
+            let b64_png = b64_encode(b"TESTPNG2X2");
+            let cmd = format!("\x1b_Ga=T,f=100,i=42;{b64_png}\x1b\\");
+            term.feed_bytes(cmd.as_bytes(), FeedMode::Live, &mut events);
+            let ok = term
+                .kitty_graphics()
+                .and_then(|kg| kg.image(42))
+                .is_some_and(|img| img.width() == 2 && img.height() == 2);
+            if ok {
+                Ok(())
+            } else {
+                Err(VtError::NoValue)
+            }
+        }));
+    }
+    for h in handles {
+        let res = h.join().map_err(|_| "worker thread panicked")?;
+        res?;
+    }
+    Ok(())
+}
+
+#[test]
+fn scroll_region_csi_observer_resists_osc_spoofing() -> Result<(), Box<dyn std::error::Error>> {
+    let mut term = GhosttyTerminal::new(40, 10)?;
+    let mut events = Vec::new();
+
+    // Initial full scroll region (0..=9) and default Block cursor.
+    assert_eq!(term.scroll_region(), (0, 9));
+    assert_eq!(term.cursor().shape, CursorShape::Block);
+
+    // DECSTBM sets 1-based rows 2..=6 -> 0-based (1, 5).
+    term.feed_bytes(b"\x1b[2;6r", FeedMode::Live, &mut events);
+    assert_eq!(term.scroll_region(), (1, 5));
+
+    // Leading-zero DECSCUSR `\x1b[06 q` -> Beam.
+    term.feed_bytes(b"\x1b[06 q", FeedMode::Live, &mut events);
+    assert_eq!(term.cursor().shape, CursorShape::Beam);
+
+    // OSC title containing fake CSI sequences must NOT spoof cursor_shape or scroll_region!
+    term.feed_bytes(
+        b"\x1b]2;spoof \x1b[4 q \x1b[3;7r title\x07",
+        FeedMode::Live,
+        &mut events,
+    );
+    assert_eq!(term.cursor().shape, CursorShape::Beam);
+    assert_eq!(term.scroll_region(), (1, 5));
+
+    // DECSTR soft reset (`\x1b[!p`) resets both scroll region and cursor shape.
+    term.feed_bytes(b"\x1b[!p", FeedMode::Live, &mut events);
+    assert_eq!(term.scroll_region(), (0, 9));
+    assert_eq!(term.cursor().shape, CursorShape::Block);
+    Ok(())
+}
+
+#[test]
+fn clear_screen_and_scrollback_resets_decom_decstbm_and_unfinished_osc()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut term = GhosttyTerminal::new(40, 8)?;
+    let mut events = Vec::new();
+
+    for i in 0..20 {
+        term.feed_bytes(format!("hist-{i:02}\r\n").as_bytes(), FeedMode::Live, &mut events);
+    }
+    assert!(term.scrollback_len() > 0);
+    assert!(term.scrollback_bytes() > 0);
+
+    // Activate DECSTBM + DECOM and leave an unfinished OSC string open.
+    term.feed_bytes(b"\x1b[2;6r\x1b[?6h\x1b]2;unterminated", FeedMode::Live, &mut events);
+    assert_eq!(term.scroll_region(), (1, 5));
+    assert!(term.modes().contains(TermModes::ORIGIN));
+
+    term.clear_screen_and_scrollback()?;
+
+    assert_eq!(term.scrollback_len(), 0);
+    assert_eq!(term.scrollback_bytes(), 0);
+    assert_eq!(term.scroll_region(), (0, 7));
+    assert!(!term.modes().contains(TermModes::ORIGIN));
+    assert_eq!((term.cursor().col, term.cursor().row), (0, 0));
+    assert!(term.visible_lines().iter().all(String::is_empty));
+
+    // No stray events queued from internal clear sequences.
+    let mut drained = Vec::new();
+    term.drain_pending_events(&mut drained);
+    assert!(drained.is_empty());
+
+    // Subsequent text lands cleanly at (0, 0) because unfinished OSC was cancelled.
+    term.feed_bytes(b"fresh", FeedMode::Live, &mut events);
+    assert_eq!(term.line_text(0).as_deref(), Some("fresh"));
+    Ok(())
+}
+
+#[test]
+fn dec_2026_take_damage_preserves_dirty_rows_across_hold() -> Result<(), Box<dyn std::error::Error>>
+{
+    let mut term = GhosttyTerminal::new(30, 6)?;
+    let mut events = Vec::new();
+
+    // Drain initial full damage.
+    assert_eq!(term.take_damage(), VtDamage::Full);
+    assert_eq!(term.take_damage(), VtDamage::Partial(Vec::new()));
+
+    // Enter DEC 2026 sync hold and write to row 3.
+    term.feed_bytes_at(
+        b"\x1b[?2026h\x1b[4;1Hheld_row3",
+        FeedMode::Live,
+        1_000,
+        &mut events,
+    );
+    assert!(term.is_synchronized_update_active());
+
+    // Calling take_damage during hold must NOT drain Ghostty's dirty bits.
+    assert_eq!(term.take_damage(), VtDamage::Partial(Vec::new()));
+
+    // End hold -> take_damage must now report the dirty row!
+    term.feed_bytes_at(b"\x1b[?2026l", FeedMode::Live, 1_010, &mut events);
+    assert!(!term.is_synchronized_update_active());
+    match term.take_damage() {
+        VtDamage::Partial(lines) => {
+            assert!(
+                lines.iter().any(|l| l.row == 3),
+                "expected row 3 damage after sync hold ended, got {lines:?}"
+            );
+        }
+        VtDamage::Full => {}
+    }
+    Ok(())
+}
+
+#[test]
+fn osc4_palette_override_and_single_pass_render_rows() -> Result<(), Box<dyn std::error::Error>> {
+    let mut term = GhosttyTerminal::new(20, 4)?;
+    let mut events = Vec::new();
+
+    // Override ANSI color 1 via OSC 4 to #123456 and print a red-indexed cell.
+    term.feed_bytes(
+        b"\x1b]4;1;rgb:12/34/56\x07\x1b[31mA\x1b[0m\r\nsecond",
+        FeedMode::Live,
+        &mut events,
+    );
+
+    let mut direct_fg = None;
+    term.visit_visible_row(0, &mut |cell| {
+        if cell.col == 0 {
+            direct_fg = cell.resolved_fg;
+        }
+    });
+    assert_eq!(direct_fg, Some(Rgb::new(0x12, 0x34, 0x56)));
+
+    // Single-pass GhosttyRenderState::visit_visible_rows visits all rows cleanly.
+    let mut rs = GhosttyRenderState::new()?;
+    rs.update(&mut term)?;
+    let mut collected = vec![String::new(); 4];
+    rs.visit_visible_rows(Some(&term), &mut |row, cell| {
+        if cell.width > 0 {
+            collected[row].push(cell.ch);
+        }
+    })?;
+    assert_eq!(collected[0].trim_end(), "A");
+    assert_eq!(collected[1].trim_end(), "second");
+    Ok(())
+}
+
+#[test]
+fn static_archive_nm_symbol_audit_zone_b1() -> Result<(), Box<dyn std::error::Error>> {
+    let archive_dir = if let Ok(explicit) = std::env::var("OWO_LIBGHOSTTY_VT_DIR") {
+        std::path::PathBuf::from(explicit)
+    } else if let Ok(home) = std::env::var("HOME") {
+        std::path::PathBuf::from(home).join(".owo/cache/libghostty-vt/1.1.0")
+    } else {
+        return Err("unable to locate staged libghostty-vt.a".into());
+    };
+    let archive = archive_dir.join("libghostty-vt.a");
+    assert!(archive.is_file(), "missing archive at {}", archive.display());
+
+    let output = Command::new("nm").arg("-u").arg(&archive).output()?;
+    assert!(output.status.success(), "nm -u failed");
+    let stdout = String::from_utf8(output.stdout)?;
+
+    let forbidden = [
+        "_socket",
+        "_connect",
+        "_getaddrinfo",
+        "_SSL_",
+        "_clock_gettime",
+        "_gettimeofday",
+        "_mach_absolute_time",
+        "_pthread_create",
+        "_execve",
+        "_posix_spawn",
+        "_fork",
+        "_system",
+        "__cxa_",
+    ];
+    for sym in forbidden {
+        for line in stdout.lines() {
+            let trimmed = line.trim();
+            assert!(
+                !trimmed.contains(sym),
+                "Zone B1 / static-link symbol audit failed: found `{sym}` in `{trimmed}`"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn fetch_script_hardening_rejects_symlink_and_bad_version() -> Result<(), Box<dyn std::error::Error>>
+{
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let script = manifest_dir.join("../../scripts/fetch-libghostty-vt.sh");
+    assert!(script.is_file(), "missing fetch script at {}", script.display());
+
+    // 1. --check on default staged cache succeeds.
+    let ok_check = Command::new("bash").arg(&script).arg("--check").output()?;
+    assert!(
+        ok_check.status.success(),
+        "fetch-libghostty-vt.sh --check failed:\n{}",
+        String::from_utf8_lossy(&ok_check.stderr)
+    );
+
+    // 2. Refuses symlink target EVEN with trailing slash!
+    let tmp = std::env::temp_dir().join(format!(
+        "owo-fetch-test-{}",
+        std::process::id()
+    ));
+    let real_dir = tmp.join("real");
+    let link_dir = tmp.join("link");
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&real_dir)?;
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&real_dir, &link_dir)?;
+
+    let link_with_slash = format!("{}/", link_dir.display());
+    let bad_symlink = Command::new("bash")
+        .arg(&script)
+        .arg("--check")
+        .arg("--dir")
+        .arg(&link_with_slash)
+        .output()?;
+    assert!(
+        !bad_symlink.status.success(),
+        "fetch script must reject symlink with trailing slash"
+    );
+
+    // 3. Rejects empty --dir.
+    let bad_empty = Command::new("bash")
+        .arg(&script)
+        .arg("--check")
+        .arg("--dir")
+        .arg("")
+        .output()?;
+    assert!(!bad_empty.status.success(), "fetch script must reject empty --dir");
+
+    let _ = std::fs::remove_dir_all(&tmp);
     Ok(())
 }

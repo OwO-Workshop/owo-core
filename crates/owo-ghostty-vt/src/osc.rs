@@ -1,7 +1,7 @@
 //! OSC parsing helpers and structured shell/agent signal types (`OSC 7`, `OSC 8`, `OSC 9`,
 //! `OSC 133`, `OSC 7501`, and OwO custom `OSC 21337`).
 
-use owo_ctl::agent_profile::{parse_osc_agent_payload, AgentActivitySignal};
+use owo_ctl::agent_profile::AgentActivitySignal;
 
 use crate::sys;
 
@@ -10,12 +10,12 @@ use crate::sys;
 /// Matches `GHOSTTY_TERMINAL_OPT_UNKNOWN_MAX_BYTES = 2048` (zero heap allocation in Ghostty).
 pub const MAX_OSC_PAYLOAD_BYTES: usize = 2_048;
 
-/// Fail-closed OSC-8 hyperlink URI validator.
+/// Zero-allocation fail-closed OSC-8 hyperlink URI validator.
 ///
 /// Permits only `http://`, `https://`, and `file://` URIs with safe RFC 3986 characters
 /// (zero control characters, whitespace, quotes, backticks, or shell metacharacters).
 #[must_use]
-pub fn validate_hyperlink_uri(uri: &str) -> Option<String> {
+pub fn validate_hyperlink_uri(uri: &str) -> Option<&str> {
     if uri.is_empty() || uri.len() > MAX_OSC_PAYLOAD_BYTES {
         return None;
     }
@@ -26,22 +26,30 @@ pub fn validate_hyperlink_uri(uri: &str) -> Option<String> {
     }) {
         return None;
     }
-    let lower = uri.to_ascii_lowercase();
-    if let Some(rest) = lower
-        .strip_prefix("http://")
-        .or_else(|| lower.strip_prefix("https://"))
+    if let Some(rest) = strip_ascii_prefix(uri, "http://")
+        .or_else(|| strip_ascii_prefix(uri, "https://"))
     {
         let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
         if authority.is_empty() {
             return None;
         }
-        return Some(uri.to_owned());
+        return Some(uri);
     }
-    if let Some(rest) = lower.strip_prefix("file://") {
+    if let Some(rest) = strip_ascii_prefix(uri, "file://") {
         if !rest.contains('/') || rest.contains("%00") {
             return None;
         }
-        return Some(uri.to_owned());
+        return Some(uri);
+    }
+    None
+}
+
+fn strip_ascii_prefix<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    if s.len() >= prefix.len() && s.is_char_boundary(prefix.len()) {
+        let (head, tail) = s.split_at(prefix.len());
+        if head.eq_ignore_ascii_case(prefix) {
+            return Some(tail);
+        }
     }
     None
 }
@@ -84,8 +92,7 @@ pub fn parse_osc7_cwd(raw: &str) -> Option<(String, String)> {
     if raw.is_empty() || raw.len() > MAX_OSC_PAYLOAD_BYTES {
         return None;
     }
-    if raw.len() >= 8 && raw.get(..7).is_some_and(|s| s.eq_ignore_ascii_case("file://")) {
-        let after_scheme = raw.get(7..)?;
+    if let Some(after_scheme) = strip_ascii_prefix(raw, "file://") {
         let slash_idx = after_scheme.find('/')?;
         let host = after_scheme.get(..slash_idx)?;
         if host.bytes().any(|b| b < 0x20 || b == 0x7f) {
@@ -177,22 +184,12 @@ impl ProgramStatus {
     }
 }
 
-/// Parses an unsupported raw OSC payload (e.g. `21337;status=busy`) into an OwO agent signal.
-#[must_use]
-pub fn parse_unknown_osc_agent_signal(payload: &str) -> Option<AgentActivitySignal> {
-    parse_osc_agent_payload(payload)
-}
-
 /// Semantic prompt step (`OSC 133 A/B/C/D`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SemanticPromptKind {
-    /// `OSC 133;A` — prompt start.
     PromptStart,
-    /// `OSC 133;B` — command input start.
     InputStart,
-    /// `OSC 133;C` — command output start.
     OutputStart,
-    /// `OSC 133;D` — command finished.
     CommandEnd,
 }
 

@@ -1,8 +1,8 @@
 //! Safe Rust FFI wrapper over static `libghostty-vt` v1.1.0 for The OwO Line v2.
 //!
 //! Architecture & safety guarantees:
-//! - **Zone B1 zero-network:** zero HTTP/network crates, zero `std::net::`, zero network calls in
-//!   `build.rs`, zero `-lc++` dynamic linkage.
+//! - **Zone B1 zero-network:** zero HTTP/network crates, zero standard-library networking, zero
+//!   network calls in `build.rs`, zero `-lc++` dynamic linkage.
 //! - **No Cargo cycle with `owo-mux`:** standalone crate whose public types align 1:1 with
 //!   `crates/owo-mux/src/terminal_vt.rs` (Seam 1) so Wave 3 (`#351`) implements `TerminalVt`
 //!   in a thin adapter.
@@ -23,6 +23,7 @@ use std::error::Error;
 use std::ffi::{c_void, CStr};
 use std::fmt;
 use std::ops::{BitOr, BitOrAssign};
+use std::ptr;
 
 pub use owo_ctl::agent_profile::AgentActivitySignal;
 
@@ -37,9 +38,9 @@ pub use kitty_graphics::{
     KittyImageFormat, KittyPlacementKind, KittySandboxStatus, KittyStoragePlacement, PngDecoderFn,
 };
 pub use osc::{
-    parse_osc7_cwd, parse_unknown_osc_agent_signal, validate_hyperlink_uri, DesktopNotification,
-    ProgramStatus, ProgramStatusKind, ProgramStatusState, ProgressReport, ProgressState,
-    SemanticPromptEvent, SemanticPromptKind, SemanticPromptStyle, MAX_OSC_PAYLOAD_BYTES,
+    parse_osc7_cwd, validate_hyperlink_uri, DesktopNotification, ProgramStatus, ProgramStatusKind,
+    ProgramStatusState, ProgressReport, ProgressState, SemanticPromptEvent, SemanticPromptKind,
+    SemanticPromptStyle, MAX_OSC_PAYLOAD_BYTES,
 };
 pub use render_state::{
     CellIterator, GhosttyRenderState, RenderColors, RenderDirty, RenderImageIterator,
@@ -110,6 +111,38 @@ pub(crate) const fn check_result(code: sys::GhosttyResult) -> Result<(), VtError
     } else {
         Err(VtError::from_code(code))
     }
+}
+
+/// Centralized stack-first (or query-first when `N == 0`) byte-buffer retry for `libghostty-vt`
+/// functions using the `GHOSTTY_OUT_OF_SPACE` required-capacity protocol.
+pub(crate) fn encode_with_retry<const N: usize>(
+    mut f: impl FnMut(*mut u8, usize, &mut usize) -> sys::GhosttyResult,
+) -> Result<Vec<u8>, VtError> {
+    let mut needed = 0usize;
+    if N > 0 {
+        let mut stack = [0u8; N];
+        let rc = f(stack.as_mut_ptr(), stack.len(), &mut needed);
+        if rc == sys::GHOSTTY_SUCCESS {
+            return Ok(stack[..needed.min(stack.len())].to_vec());
+        }
+        if rc != sys::GHOSTTY_OUT_OF_SPACE {
+            return Err(VtError::from_code(rc));
+        }
+    } else {
+        let rc = f(ptr::null_mut(), 0, &mut needed);
+        if rc == sys::GHOSTTY_SUCCESS && needed == 0 {
+            return Ok(Vec::new());
+        }
+        if rc != sys::GHOSTTY_OUT_OF_SPACE {
+            return Err(VtError::from_code(rc));
+        }
+    }
+
+    let mut out = vec![0u8; needed];
+    let mut written = 0usize;
+    check_result(f(out.as_mut_ptr(), out.len(), &mut written))?;
+    out.truncate(written);
+    Ok(out)
 }
 
 /// Compile-time feature flags reported by the statically linked `libghostty-vt` binary.
