@@ -1378,40 +1378,13 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         stream: UnixStream,
         initial_bytes: Vec<u8>,
     ) -> Result<bool, RenderError> {
-        let key = if ui_session_id.is_empty() {
-            pty_session_id.clone()
-        } else {
-            ui_session_id.to_owned()
-        };
-        if self.shell.is_live_workspace()
-            && !self.shell.left_rail().sessions().iter().any(|s| s.id == key)
-        {
-            drop(stream);
-            return Ok(false);
-        }
-        self.pty_id_by_session
-            .insert(key.clone(), pty_session_id.clone());
-        self.live_pty_session_id = Some(pty_session_id);
-        self.pending_replay_bytes.remove(&key);
-        self.shell
-            .attach_pty_stream_for_session_with_decoder(
-                &key,
-                stream,
-                ReplayFrameDecoder::new_framed(),
-            )
-            .map_err(|err| RenderError::CommandExecution(err.to_string()))?;
-        if !initial_bytes.is_empty() {
-            if let Some(term) = self.shell.terminal_for_session_mut(&key) {
-                if let Err(err) = term.feed_framed_bytes(&initial_bytes) {
-                    term.detach_stream();
-                    return Err(RenderError::CommandExecution(err.to_string()));
-                }
-            }
-            self.pending_terminal_dirty = true;
-            self.pending_session_status_dirty = true;
-        }
-        self.finalize_pty_attach_activity(key);
-        Ok(true)
+        self.attach_live_pty_for_session_inner(
+            ui_session_id,
+            pty_session_id,
+            stream,
+            initial_bytes,
+            true,
+        )
     }
 
     /// Attaches a live PTY `socketpair` stream and feeds any pre-drained initial scrollback bytes
@@ -1423,6 +1396,23 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         pty_session_id: String,
         stream: UnixStream,
         replay_bytes: Vec<u8>,
+    ) -> Result<bool, RenderError> {
+        self.attach_live_pty_for_session_inner(
+            ui_session_id,
+            pty_session_id,
+            stream,
+            replay_bytes,
+            false,
+        )
+    }
+
+    fn attach_live_pty_for_session_inner(
+        &mut self,
+        ui_session_id: &str,
+        pty_session_id: String,
+        stream: UnixStream,
+        initial_bytes: Vec<u8>,
+        framed: bool,
     ) -> Result<bool, RenderError> {
         let key = if ui_session_id.is_empty() {
             pty_session_id.clone()
@@ -1436,22 +1426,37 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             drop(stream);
             return Ok(false);
         }
-        self.pty_id_by_session
-            .insert(key.clone(), pty_session_id.clone());
-        self.live_pty_session_id = Some(pty_session_id);
+        let decoder = if framed {
+            ReplayFrameDecoder::new_framed()
+        } else {
+            ReplayFrameDecoder::Live
+        };
         self.shell
-            .attach_pty_stream_for_session(&key, stream)
+            .attach_pty_stream_for_session_with_decoder(&key, stream, decoder)
             .map_err(|err| RenderError::CommandExecution(err.to_string()))?;
-        if !replay_bytes.is_empty() {
-            if self.shell.terminal().session_id() == key || key.is_empty() {
-                self.shell.terminal_mut().feed_replay_bytes(&replay_bytes);
+        if !initial_bytes.is_empty() {
+            if framed {
+                self.pending_replay_bytes.remove(&key);
+                if let Some(term) = self.shell.terminal_for_session_mut(&key) {
+                    if let Err(err) = term.feed_framed_bytes(&initial_bytes) {
+                        term.detach_stream();
+                        return Err(RenderError::CommandExecution(err.to_string()));
+                    }
+                }
+            } else if self.shell.terminal().session_id() == key || key.is_empty() {
+                self.shell.terminal_mut().feed_replay_bytes(&initial_bytes);
                 self.pending_replay_bytes.remove(&key);
             } else {
-                self.pending_replay_bytes.insert(key.clone(), replay_bytes);
+                self.pending_replay_bytes.insert(key.clone(), initial_bytes);
             }
             self.pending_terminal_dirty = true;
             self.pending_session_status_dirty = true;
+        } else if framed {
+            self.pending_replay_bytes.remove(&key);
         }
+        self.pty_id_by_session
+            .insert(key.clone(), pty_session_id.clone());
+        self.live_pty_session_id = Some(pty_session_id);
         self.finalize_pty_attach_activity(key);
         Ok(true)
     }
@@ -4761,15 +4766,12 @@ fn drain_initial_replay_bytes(stream: &mut UnixStream, wait_first: Duration) -> 
     }
     let mut buf = [0u8; 8_192];
     while out.len() < INITIAL_REPLAY_MAX_BYTES {
-        match stream.read(&mut buf) {
+        let remaining = INITIAL_REPLAY_MAX_BYTES.saturating_sub(out.len());
+        let to_read = buf.len().min(remaining);
+        match stream.read(&mut buf[..to_read]) {
             Ok(0) => break,
             Ok(n) => {
-                let remaining = INITIAL_REPLAY_MAX_BYTES.saturating_sub(out.len());
-                let take = n.min(remaining);
-                out.extend_from_slice(&buf[..take]);
-                if take < n {
-                    break;
-                }
+                out.extend_from_slice(&buf[..n]);
             }
             Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
             Err(err) if err.kind() == io::ErrorKind::WouldBlock => {

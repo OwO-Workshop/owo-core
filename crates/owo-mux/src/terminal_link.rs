@@ -113,7 +113,7 @@ impl LinkSpan {
     }
 }
 
-fn vt_row_soft_wraps(vt: &dyn TerminalVt, abs_row: usize) -> bool {
+pub(crate) fn vt_row_soft_wraps(vt: &dyn TerminalVt, abs_row: usize) -> bool {
     let mut last_soft_wrap = false;
     if !vt.visit_abs_row(abs_row, &mut |cell| {
         last_soft_wrap = cell.attrs.soft_wrap;
@@ -189,7 +189,6 @@ pub(crate) fn hovered_link_span_in_vt(
 ) -> Option<HoveredLinkSpan> {
     let span = link_span_in_vt(vt, row, col)?;
     let vis_rows = usize::from(vt.rows());
-    let cols = usize::from(vt.cols());
     let mut segments = Vec::new();
     match span {
         LinkSpan::Osc8(target) => {
@@ -198,20 +197,26 @@ pub(crate) fn hovered_link_span_in_vt(
                     continue;
                 };
                 let mut seg_start: Option<u16> = None;
-                for c in 0..cols {
-                    let matches = vt
-                        .hyperlink_at_abs(abs_r, c)
-                        .is_some_and(|h| h == target);
+                let mut seg_end: u16 = 0;
+                vt.visit_visible_row(vr, &mut |cell| {
+                    let matches = cell.hyperlink_uri == Some(target.uri.as_str())
+                        && vt
+                            .hyperlink_at_abs(abs_r, usize::from(cell.col))
+                            .is_some_and(|h| h == target);
                     if matches {
+                        let cell_end = cell
+                            .col
+                            .saturating_add(u16::from(cell.width.saturating_sub(1)));
                         if seg_start.is_none() {
-                            seg_start = Some(c as u16);
+                            seg_start = Some(cell.col);
                         }
+                        seg_end = seg_end.max(cell_end);
                     } else if let Some(s) = seg_start.take() {
-                        segments.push((vr as u16, s, (c - 1) as u16));
+                        segments.push((vr as u16, s, seg_end));
                     }
-                }
+                });
                 if let Some(s) = seg_start.take() {
-                    segments.push((vr as u16, s, cols.saturating_sub(1) as u16));
+                    segments.push((vr as u16, s, seg_end));
                 }
             }
             (!segments.is_empty()).then_some(HoveredLinkSpan {
@@ -261,10 +266,11 @@ pub(crate) fn hovered_link_span_in_vt(
                     break;
                 }
             }
-            (!segments.is_empty()).then_some(HoveredLinkSpan {
+            let hovered = HoveredLinkSpan {
                 target: text,
                 segments,
-            })
+            };
+            (!hovered.segments.is_empty() && hovered.contains_cell(row, col)).then_some(hovered)
         }
     }
 }

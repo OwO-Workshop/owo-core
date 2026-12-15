@@ -1160,16 +1160,43 @@ fn seam2_owor_framed_replay_boundary_split_reads_and_invalid_header_fail_closed(
         "expected live DSR reply after replay boundary, got {live_reply:?}"
     );
 
-    // Invalid OWOR magic fails closed and detaches stream cleanly.
-    let (bad_client, mut bad_peer) = UnixStream::pair()?;
-    let mut bad_term = PtyStreamTerminal::new_empty("framed-bad", 40, 8)?;
-    bad_term.attach_stream_with_decoder(bad_client, ReplayFrameDecoder::new_framed())?;
-    bad_peer.write_all(b"NOPE\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x04test")?;
+    // Invalid OWOR magic, unsupported version, and oversized replay_bytes all fail closed; 0-byte replay enters Live directly.
+    for (label, hdr) in [
+        (
+            "bad-magic",
+            b"NOPE\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x04".to_vec(),
+        ),
+        (
+            "bad-version",
+            b"OWOR\x00\x00\x00\x02\x00\x00\x00\x00\x00\x00\x00\x04".to_vec(),
+        ),
+        (
+            "oversized-replay",
+            b"OWOR\x00\x00\x00\x01\x00\x00\x00\x00\x02\x00\x00\x00".to_vec(),
+        ),
+    ] {
+        let (bad_client, mut bad_peer) = UnixStream::pair()?;
+        let mut bad_term = PtyStreamTerminal::new_empty(label, 40, 8)?;
+        bad_term.attach_stream_with_decoder(bad_client, ReplayFrameDecoder::new_framed())?;
+        bad_peer.write_all(&hdr)?;
+        assert!(
+            bad_term.poll_output().is_err(),
+            "{label} OWOR header must fail closed"
+        );
+        assert!(!bad_term.is_attached());
+    }
+
+    let (zero_client, mut zero_peer) = UnixStream::pair()?;
+    zero_peer.set_nonblocking(true)?;
+    let mut zero_term = PtyStreamTerminal::new_empty("framed-zero", 40, 8)?;
+    zero_term.attach_stream_with_decoder(zero_client, ReplayFrameDecoder::new_framed())?;
+    zero_peer.write_all(b"OWOR\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x1b[6n")?;
+    let _ = zero_term.poll_output()?;
+    let zero_reply = read_available(&mut zero_peer)?;
     assert!(
-        bad_term.poll_output().is_err(),
-        "invalid OWOR header magic must fail closed"
+        zero_reply.starts_with(b"\x1b[") && zero_reply.ends_with(b"R"),
+        "0-byte OWOR replay must enter Live immediately"
     );
-    assert!(!bad_term.is_attached());
     Ok(())
 }
 
@@ -1178,6 +1205,7 @@ fn seam2_pixel_dims_styled_underlines_and_shell_ux_shortcuts() -> TestResult {
     use owo_ctl::Clock;
     use owo_mux::render_target::{ColorRgba, UnderlineStyle as RenderUnderlineStyle};
     use owo_mux::terminal_pane::terminal_pixel_dims;
+    use owo_mux::terminal_surface::TerminalSurface;
 
     // 1. ResizeRequest carries exact pixel dimensions for TIOCSWINSZ.
     let mut term = PtyStreamTerminal::new_empty("px-1", 80, 24)?;
@@ -1307,6 +1335,75 @@ fn seam2_pixel_dims_styled_underlines_and_shell_ux_shortcuts() -> TestResult {
         &clock,
     )?;
     assert!(!shell.is_terminal_search_open());
+
+    // Tab while search bar is open must NOT switch sessions; opening Command Palette closes search cleanly.
+    let sid_before = shell.left_rail().active_session_id().to_owned();
+    let _ = shell.inject_batch(
+        &InjectBatchParams {
+            surface: Some("mux".into()),
+            events: vec![
+                InjectEvent::KeyTap {
+                    key: "f".into(),
+                    modifiers: vec!["cmd".into()],
+                    count: 1,
+                },
+                InjectEvent::KeyTap {
+                    key: "tab".into(),
+                    modifiers: vec![],
+                    count: 1,
+                },
+                InjectEvent::KeyTap {
+                    key: "backspace".into(),
+                    modifiers: vec![],
+                    count: 1,
+                },
+            ],
+            extra: Default::default(),
+        },
+        &clock,
+    )?;
+    assert_eq!(shell.left_rail().active_session_id(), sid_before);
+    assert_eq!(shell.terminal_search_query(), "needl");
+    let _ = shell.inject_batch(
+        &InjectBatchParams {
+            surface: Some("mux".into()),
+            events: vec![InjectEvent::KeyTap {
+                key: "k".into(),
+                modifiers: vec!["cmd".into()],
+                count: 1,
+            }],
+            extra: Default::default(),
+        },
+        &clock,
+    )?;
+    assert!(!shell.is_terminal_search_open());
+    let _ = shell.inject_batch(
+        &InjectBatchParams {
+            surface: Some("mux".into()),
+            events: vec![InjectEvent::KeyTap {
+                key: "escape".into(),
+                modifiers: vec![],
+                count: 1,
+            }],
+            extra: Default::default(),
+        },
+        &clock,
+    )?;
+
+    // clear_hover() clears terminal link hover state and reports true.
+    let _ = shell.inject_batch(
+        &InjectBatchParams {
+            surface: Some("mux".into()),
+            events: vec![InjectEvent::PointerMove {
+                x: row1_run.x + 8.06 * 8.0,
+                y: row1_run.y + 10.0,
+            }],
+            extra: Default::default(),
+        },
+        &clock,
+    )?;
+    assert!(shell.clear_hover());
+    assert!(shell.terminal().surface().hovered_link().is_none());
 
     // cursor_viewport_rect & inline IME preedit.
     assert!(shell.cursor_viewport_rect().is_some());

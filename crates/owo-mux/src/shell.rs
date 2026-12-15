@@ -2388,6 +2388,13 @@ impl BoringShell {
         self.terminal.surface().search_state().match_summary()
     }
 
+    /// Lightweight fingerprint of interactive terminal surface overlays (selection, hover link,
+    /// search highlights, IME preedit) for redraw dirty checks without busting hit-rect caches.
+    #[must_use]
+    pub fn terminal_overlay_fingerprint(&self) -> u64 {
+        self.terminal.surface().overlay_fingerprint()
+    }
+
     fn sync_terminal_surface_rect(&mut self, viewport: (u32, u32)) {
         let pane = self.terminal_pane_rect(viewport);
         let grid_rect = self.terminal.grid_content_rect(pane);
@@ -2517,7 +2524,7 @@ impl BoringShell {
             next.push_str(text);
             self.monitor_wire.set_wire_filter(next);
             Ok(format!("{prefix}:wire_filter"))
-        } else if self.is_terminal_search_open() {
+        } else if self.is_terminal_search_open() && !self.any_overlay_open() {
             let clean = sanitize_single_line_text(text);
             let mut next = self.terminal.surface().search_state().query.clone();
             next.push_str(&clean);
@@ -2958,16 +2965,18 @@ impl BoringShell {
         self.hovered_id.as_deref()
     }
 
-    /// Clears pointer hover state across shell panels; returns `true` if hover or close-hold changed.
+    /// Clears pointer hover state across shell panels and terminal links; returns `true` if hover or close-hold changed.
     pub fn clear_hover(&mut self) -> bool {
         let changed = self.hovered_id.take().is_some();
+        let term_hover = self.terminal.surface().hovered_link().is_some();
+        self.terminal.surface_mut().clear_hover();
         self.right_panel.hovered_id = None;
         let cancelled = self
             .active_hold_delete
             .as_ref()
             .is_some_and(|h| h.trigger == HoldDeleteTrigger::CloseButton)
             && self.cancel_hold_delete();
-        changed || cancelled
+        changed || term_hover || cancelled
     }
 
     #[must_use]
@@ -10310,7 +10319,7 @@ impl BoringShell {
         h.u64(self.terminal.scroll_offset() as u64);
         h.u64(u64::from(screen.in_alternate_screen()));
         h.u64(u64::from(self.terminal.is_attached()));
-        h.u64(self.terminal.surface().overlay_fingerprint());
+        h.u64(u64::from(self.is_terminal_search_open()));
         h.0
     }
 
@@ -10979,8 +10988,7 @@ impl BoringShell {
                     });
                     if over_term_vp {
                         self.sync_terminal_surface_rect((logical_width, logical_height));
-                        let cmd = self.cmd_held();
-                        let _ = self.terminal.surface_mut().handle_hover((*x, *y), cmd);
+                        let _ = self.terminal.surface_mut().handle_hover((*x, *y));
                     } else {
                         self.terminal.surface_mut().clear_hover();
                     }
@@ -11528,6 +11536,7 @@ impl BoringShell {
         self.active_overlay = ActiveOverlay::None;
         self.top_bar.close_popovers();
         self.settings.close();
+        self.terminal.surface_mut().close_search();
         self.command_palette_query.clear();
         self.command_palette_selected_idx = 0;
         self.command_palette_scroll = 0;
@@ -12855,16 +12864,19 @@ impl BoringShell {
                     return "key_tap:escape->close_overlays".to_owned();
                 }
                 "enter" | "return" => {
-                    if self.is_terminal_search_open() {
+                    if let Some(action) = self.handle_menu_enter(false, has_shift, now_ms) {
+                        return action;
+                    }
+                    if self.is_terminal_search_open()
+                        && !self.any_overlay_open()
+                        && self.left_rail.inline_edit().is_none()
+                    {
                         if has_shift {
                             let _ = self.terminal.surface_mut().search_prev();
                             return "key_tap:shift+enter->terminal_search_prev".to_owned();
                         }
                         let _ = self.terminal.surface_mut().search_next();
                         return "key_tap:enter->terminal_search_next".to_owned();
-                    }
-                    if let Some(action) = self.handle_menu_enter(false, has_shift, now_ms) {
-                        return action;
                     }
                     if self.terminal_pty_input_active() {
                         self.terminal.scroll_to_bottom();
@@ -12942,7 +12954,10 @@ impl BoringShell {
                         self.monitor_wire.pop_wire_filter_char();
                         return "key_tap:backspace->wire_filter".to_owned();
                     }
-                    if self.is_terminal_search_open() {
+                    if self.is_terminal_search_open()
+                        && !self.any_overlay_open()
+                        && self.left_rail.inline_edit().is_none()
+                    {
                         let mut next = self.terminal.surface().search_state().query.clone();
                         next.pop();
                         self.terminal.surface_mut().set_search_query(next);
@@ -13108,7 +13123,10 @@ impl BoringShell {
                             "key_tap:tab->pty".to_owned()
                         };
                     }
-                    if !self.any_overlay_open() && self.left_rail.inline_edit().is_none() {
+                    if !self.any_overlay_open()
+                        && self.left_rail.inline_edit().is_none()
+                        && !self.is_terminal_search_open()
+                    {
                         let delta = if has_shift { -1 } else { 1 };
                         self.request_cycle(delta);
                         return if has_shift {
@@ -14315,30 +14333,7 @@ impl BoringShell {
                 "click:helper_input".to_owned()
             }
             "terminal_viewport" | "terminal_pane" => {
-                self.set_focused_panel(None);
-                let _ = self.left_rail.cancel_inline_edit();
-                self.focused_id = Some("terminal_viewport".to_owned());
-                if !self.any_overlay_open() {
-                    self.sync_terminal_surface_rect((logical_width, logical_height));
-                    let mods = self.current_terminal_modifiers();
-                    if count >= 2 {
-                        let _ = self.terminal.surface_mut().handle_click_count(
-                            pt,
-                            u32::from(count),
-                            mods,
-                        );
-                        return format!("click:{target_id}:x{count}");
-                    }
-                    if self.shift_held && self.terminal.selection().is_some() {
-                        let _ = self
-                            .terminal
-                            .surface_mut()
-                            .handle_click_count(pt, 1, mods);
-                        return format!("click:{target_id}:shift_extend");
-                    }
-                }
-                self.terminal.clear_selection();
-                format!("click:{target_id}")
+                self.handle_terminal_viewport_click(target_id, count, pt, (logical_width, logical_height))
             }
             "term_search_bar" => "click:term_search_bar".to_owned(),
             "term_search_prev" => {
@@ -14508,20 +14503,62 @@ impl BoringShell {
                 let id = self.spawn_quick_session(now_ms);
                 format!("click:session_picker_new:{id}")
             }
-            other if other.starts_with("term_link_") && count >= 2 && !self.cmd_held() && !self.any_overlay_open() => {
-                self.set_focused_panel(None);
-                let _ = self.left_rail.cancel_inline_edit();
-                self.focused_id = Some("terminal_viewport".to_owned());
-                self.sync_terminal_surface_rect((logical_width, logical_height));
-                let mods = self.current_terminal_modifiers();
+            other
+                if other.starts_with("term_link_")
+                    && !self.cmd_held()
+                    && (count >= 2 || (self.shift_held && self.terminal.selection().is_some())) =>
+            {
+                self.handle_terminal_viewport_click(
+                    other,
+                    count,
+                    pt,
+                    (logical_width, logical_height),
+                )
+            }
+            other => self.apply_prefixed_click(other, count, now_ms),
+        }
+    }
+
+    fn handle_terminal_viewport_click(
+        &mut self,
+        target_id: &str,
+        count: u8,
+        pt: (f64, f64),
+        viewport: (u32, u32),
+    ) -> String {
+        self.set_focused_panel(None);
+        let _ = self.left_rail.cancel_inline_edit();
+        self.focused_id = Some("terminal_viewport".to_owned());
+        let pty_mouse_active = self.terminal.is_attached()
+            && !self.shift_held
+            && self.terminal.screen().mouse_reporting_enabled();
+        if !self.any_overlay_open() && !self.cmd_held() && !pty_mouse_active {
+            self.sync_terminal_surface_rect(viewport);
+            let mods = self.current_terminal_modifiers();
+            let was_selecting = self.terminal.surface().is_selecting();
+            if count >= 2 {
                 let _ = self
                     .terminal
                     .surface_mut()
                     .handle_click_count(pt, u32::from(count), mods);
-                format!("click:{other}:x{count}")
+                if !was_selecting {
+                    self.terminal.surface_mut().handle_pointer_up();
+                }
+                return format!("click:{target_id}:x{count}");
             }
-            other => self.apply_prefixed_click(other, count, now_ms),
+            if self.shift_held && self.terminal.selection().is_some() {
+                let _ = self
+                    .terminal
+                    .surface_mut()
+                    .handle_click_count(pt, 1, mods);
+                if !was_selecting {
+                    self.terminal.surface_mut().handle_pointer_up();
+                }
+                return format!("click:{target_id}:shift_extend");
+            }
         }
+        self.terminal.clear_selection();
+        format!("click:{target_id}")
     }
 
     fn apply_prefixed_click(&mut self, other: &str, count: u8, now_ms: u64) -> String {

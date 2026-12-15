@@ -22,11 +22,11 @@ use crate::terminal_input::{
     encode_key_event, encode_mouse_event, TerminalKey, TerminalKeyEventKind, TerminalModifiers,
     TerminalMouseAction, TerminalMouseButton,
 };
-use crate::terminal_link::hovered_link_span_in_vt;
-use crate::terminal_pane::TerminalSelection;
+use crate::terminal_link::{hovered_link_span_in_vt, vt_row_soft_wraps};
+use crate::terminal_pane::{contrast_on, TerminalSelection};
 use crate::terminal_vt::{
     resolve_terminal_color, CellView, CursorShape, FeedMode, TermModes, TerminalError, TerminalVt,
-    UnderlineStyle as VtUnderlineStyle, VtEvent, MAX_VIEWER_SCROLLBACK_LINES,
+    UnderlineStyle as VtUnderlineStyle, VtEvent,
 };
 
 /// Monospace terminal font size in logical points (`Variant #16`).
@@ -173,7 +173,7 @@ pub trait TerminalSurface {
     fn handle_pointer_up(&mut self);
 
     /// Updates hovered URL/OSC-8 link highlight state for `pt` inside `grid_content_rect`.
-    fn handle_hover(&mut self, pt: (f64, f64), cmd_held: bool) -> Option<&str>;
+    fn handle_hover(&mut self, pt: (f64, f64)) -> Option<&str>;
 
     /// Returns the currently hovered link span, if any.
     fn hovered_link(&self) -> Option<&HoveredLinkSpan>;
@@ -275,19 +275,14 @@ impl<E: TerminalVt> OwOMetalSurface<E> {
         &mut self.vt
     }
 
-    /// Consumes the surface and returns the inner VT engine.
-    #[must_use]
-    pub fn into_inner(self) -> E {
-        self.vt
-    }
-
-    /// Resets transient pointer/scroll gestures (e.g. on session switch or focus loss).
+    /// Resets transient pointer/scroll/IME gestures (e.g. on session switch or focus loss).
     pub fn reset_transient_gestures(&mut self) {
         self.select_anchor = None;
         self.word_anchor_span = None;
         self.scroll_accum_y = 0.0;
         self.scroll_accum_x = 0.0;
         self.hovered_link = None;
+        self.ime_preedit = None;
     }
 
     /// Sets a selection explicitly (preserving backwards compatibility with `Vt100Screen::set_selection`).
@@ -335,20 +330,66 @@ impl<E: TerminalVt> OwOMetalSurface<E> {
         } else {
             None
         };
+        let sync_was_active = self.vt.is_synchronized_update_active();
 
         self.vt.feed_bytes(data, mode, out_events);
+        let may_have_scrolled = sync_was_active
+            || data
+                .iter()
+                .any(|&b| matches!(b, b'\n' | 0x0b | 0x0c | b'\x1b'));
+        self.finish_vt_mutation(was_alt, prev_history, eviction_probe, may_have_scrolled);
+    }
 
+    /// Flushes an expired `?2026h` synchronized update while keeping selection, hover, and search
+    /// state consistent with the committed mutation.
+    pub fn flush_expired_sync_update(&mut self, out_events: &mut Vec<VtEvent>) -> bool {
+        let was_alt = self.vt.modes().contains(TermModes::ALT_SCREEN);
+        let prev_history = self.vt.scrollback_len();
+        let eviction_probe = if !was_alt && self.selection.is_some() {
+            self.capture_selection_eviction_probe()
+        } else {
+            None
+        };
+        let flushed = self.vt.flush_expired_sync_update(out_events);
+        if flushed {
+            self.finish_vt_mutation(was_alt, prev_history, eviction_probe, true);
+        }
+        flushed
+    }
+
+    /// Immediately flushes any buffered `?2026h` synchronized update while keeping selection, hover,
+    /// and search state consistent with the committed mutation.
+    pub fn force_flush_sync_update(&mut self, out_events: &mut Vec<VtEvent>) {
+        let was_alt = self.vt.modes().contains(TermModes::ALT_SCREEN);
+        let prev_history = self.vt.scrollback_len();
+        let eviction_probe = if !was_alt && self.selection.is_some() {
+            self.capture_selection_eviction_probe()
+        } else {
+            None
+        };
+        self.vt.force_flush_sync_update(out_events);
+        self.finish_vt_mutation(was_alt, prev_history, eviction_probe, true);
+    }
+
+    fn finish_vt_mutation(
+        &mut self,
+        was_alt: bool,
+        prev_history: usize,
+        eviction_probe: Option<SelectionEvictionProbe>,
+        may_have_scrolled: bool,
+    ) {
         let now_alt = self.vt.modes().contains(TermModes::ALT_SCREEN);
         let after_history = self.vt.scrollback_len();
         if was_alt != now_alt || (!now_alt && after_history < prev_history) {
-            self.clear_selection();
             self.select_anchor = None;
             self.word_anchor_span = None;
+            self.clear_selection();
             self.hovered_link = None;
         } else if let Some(probe) = eviction_probe {
-            self.adjust_selection_for_eviction(probe, prev_history, after_history, data);
+            self.adjust_selection_for_eviction(probe, may_have_scrolled);
         }
 
+        // shortcut: rescans open search matches on PTY feed, upgrade to dirty-flag/incremental scan if streaming heavy output with Cmd+F open.
         if self.search.open && !self.search.query.is_empty() {
             self.recompute_search_matches(false);
         }
@@ -471,19 +512,9 @@ impl<E: TerminalVt> OwOMetalSurface<E> {
     fn adjust_selection_for_eviction(
         &mut self,
         probe: SelectionEvictionProbe,
-        prev_history: usize,
-        after_history: usize,
-        data: &[u8],
+        may_have_scrolled: bool,
     ) {
-        // Eviction only happens when scrollback reaches the ring cap.
-        if prev_history < MAX_VIEWER_SCROLLBACK_LINES && after_history < MAX_VIEWER_SCROLLBACK_LINES
-        {
-            return;
-        }
-        if !data
-            .iter()
-            .any(|&b| matches!(b, b'\n' | 0x0b | 0x0c | b'\x1b'))
-        {
+        if !may_have_scrolled {
             return;
         }
         // Fast O(1) path: if row 0 and the selection start row are unchanged, nothing evicted.
@@ -500,7 +531,9 @@ impl<E: TerminalVt> OwOMetalSurface<E> {
                 continue;
             }
             if let Some(expected_next) = probe.next_hash {
-                if candidate + 1 >= total || hash_abs_row(&self.vt, candidate + 1) != Some(expected_next) {
+                if candidate + 1 >= total
+                    || hash_abs_row(&self.vt, candidate + 1) != Some(expected_next)
+                {
                     continue;
                 }
             }
@@ -513,6 +546,8 @@ impl<E: TerminalVt> OwOMetalSurface<E> {
                 if shift > 0 {
                     if let Some(ref mut sel) = self.selection {
                         if sel.anchor.0 < shift || sel.focus.0 < shift {
+                            self.select_anchor = None;
+                            self.word_anchor_span = None;
                             self.clear_selection();
                             return;
                         }
@@ -530,6 +565,8 @@ impl<E: TerminalVt> OwOMetalSurface<E> {
             }
             None => {
                 // Selected row was evicted past the top of the scrollback ring.
+                self.select_anchor = None;
+                self.word_anchor_span = None;
                 self.clear_selection();
             }
         }
@@ -587,7 +624,37 @@ impl<E: TerminalVt> OwOMetalSurface<E> {
         let delta = desired_offset as isize - cur_offset as isize;
         if delta != 0 {
             self.vt.scroll_lines(delta);
+            self.hovered_link = None;
         }
+    }
+
+    fn step_search_match(&mut self, forward: bool) -> Option<SearchMatch> {
+        if self.search.query.is_empty() {
+            return None;
+        }
+        if !self.search.open || self.search.matches.is_empty() {
+            self.search.open = true;
+            self.recompute_search_matches(false);
+        }
+        let len = self.search.matches.len();
+        if len == 0 {
+            return None;
+        }
+        let next_idx = if forward {
+            match self.search.active_match_idx {
+                Some(i) => (i + 1) % len,
+                None => 0,
+            }
+        } else {
+            match self.search.active_match_idx {
+                Some(0) | None => len - 1,
+                Some(i) => i - 1,
+            }
+        };
+        self.search.active_match_idx = Some(next_idx);
+        let matched = self.search.matches[next_idx];
+        self.scroll_abs_row_into_view(matched.abs_row);
+        Some(matched)
     }
 }
 
@@ -684,20 +751,22 @@ impl<E: TerminalVt> TerminalSurface for OwOMetalSurface<E> {
             return true;
         }
 
-        // Single click: Shift+Click extends existing selection; Option+Drag starts rectangular block.
         if mods.shift {
             if let Some(existing) = self.selection {
+                let (s, e) = existing.normalized();
+                let clicked = (abs_row, col);
+                let anchor = if clicked < s { e } else { s };
                 let mode = if mods.alt {
                     SelectionMode::Block
                 } else {
-                    self.selection_mode
+                    SelectionMode::Normal
                 };
-                self.select_anchor = Some(existing.anchor);
+                self.select_anchor = Some(anchor);
                 self.word_anchor_span = None;
                 self.set_selection_with_mode(
                     TerminalSelection {
-                        anchor: existing.anchor,
-                        focus: (abs_row, col),
+                        anchor,
+                        focus: clicked,
                     },
                     mode,
                 );
@@ -720,11 +789,11 @@ impl<E: TerminalVt> TerminalSurface for OwOMetalSurface<E> {
         let Some(anchor) = self.select_anchor else {
             return false;
         };
-        // Viewport-edge drag auto-scroll on primary screen.
         if !self.vt.modes().contains(TermModes::ALT_SCREEN) {
             let overshoot = edge_overshoot_lines(self.grid_content_rect, pt.1);
             if overshoot != 0 {
                 self.vt.scroll_lines(overshoot);
+                self.hovered_link = None;
             }
         }
         let Some(focus) = self.point_to_abs_cell_in_rect(self.grid_content_rect, pt) else {
@@ -795,7 +864,7 @@ impl<E: TerminalVt> TerminalSurface for OwOMetalSurface<E> {
         self.word_anchor_span = None;
     }
 
-    fn handle_hover(&mut self, pt: (f64, f64), _cmd_held: bool) -> Option<&str> {
+    fn handle_hover(&mut self, pt: (f64, f64)) -> Option<&str> {
         let Some((vis_row, col)) = self.point_to_grid_cell_in_rect(self.grid_content_rect, pt)
         else {
             self.hovered_link = None;
@@ -934,6 +1003,7 @@ impl<E: TerminalVt> TerminalSurface for OwOMetalSurface<E> {
 
         if whole_y != 0 {
             self.vt.scroll_lines(whole_y);
+            self.hovered_link = None;
             return SurfaceScrollAction::Scrollback {
                 offset: self.vt.scroll_offset(),
             };
@@ -970,45 +1040,11 @@ impl<E: TerminalVt> TerminalSurface for OwOMetalSurface<E> {
     }
 
     fn search_next(&mut self) -> Option<SearchMatch> {
-        if self.search.query.is_empty() {
-            return None;
-        }
-        if self.search.matches.is_empty() {
-            self.recompute_search_matches(false);
-        }
-        let len = self.search.matches.len();
-        if len == 0 {
-            return None;
-        }
-        let next_idx = match self.search.active_match_idx {
-            Some(i) => (i + 1) % len,
-            None => 0,
-        };
-        self.search.active_match_idx = Some(next_idx);
-        let matched = self.search.matches[next_idx];
-        self.scroll_abs_row_into_view(matched.abs_row);
-        Some(matched)
+        self.step_search_match(true)
     }
 
     fn search_prev(&mut self) -> Option<SearchMatch> {
-        if self.search.query.is_empty() {
-            return None;
-        }
-        if self.search.matches.is_empty() {
-            self.recompute_search_matches(false);
-        }
-        let len = self.search.matches.len();
-        if len == 0 {
-            return None;
-        }
-        let prev_idx = match self.search.active_match_idx {
-            Some(0) | None => len - 1,
-            Some(i) => i - 1,
-        };
-        self.search.active_match_idx = Some(prev_idx);
-        let matched = self.search.matches[prev_idx];
-        self.scroll_abs_row_into_view(matched.abs_row);
-        Some(matched)
+        self.step_search_match(false)
     }
 
     fn select_all(&mut self) -> bool {
@@ -1107,15 +1143,29 @@ fn encode_horizontal_wheel_mouse(
     }
     if mode.contains(TermModes::SGR_MOUSE) {
         Some(format!("\x1b[<{cb};{col};{row}M").into_bytes())
+    } else if col <= 223 && row <= 223 {
+        Some(vec![
+            0x1b,
+            b'[',
+            b'M',
+            cb.saturating_add(32),
+            (col as u8) + 32,
+            (row as u8) + 32,
+        ])
     } else {
-        let cx = col.min(223) as u8;
-        let cy = row.min(223) as u8;
-        Some(vec![0x1b, b'[', b'M', cb.saturating_add(32), cx + 32, cy + 32])
+        None
     }
+}
+
+fn rect_is_finite(rect: Rect) -> bool {
+    rect.x.is_finite() && rect.y.is_finite() && rect.width.is_finite() && rect.height.is_finite()
 }
 
 /// Computes drawable grid origin/bounds and visible `(cols, rows)` inside `grid_content_rect`.
 fn grid_geometry(rect: Rect, cols: u16, rows: u16) -> Option<(f64, f64, f64, f64, usize, usize)> {
+    if !rect_is_finite(rect) || rect.width <= 0.0 || rect.height <= 0.0 {
+        return None;
+    }
     let grid_x = rect.x + TERM_PAD_X;
     let grid_y = rect.y + TERM_PAD_Y;
     let grid_w = (rect.width - TERM_PAD_X * 2.0).max(0.0);
@@ -1129,7 +1179,14 @@ fn grid_geometry(rect: Rect, cols: u16, rows: u16) -> Option<(f64, f64, f64, f64
     if vis_cols == 0 || vis_rows == 0 {
         return None;
     }
-    Some((grid_x, grid_y, grid_x + grid_w, grid_bottom, vis_cols, vis_rows))
+    Some((
+        grid_x,
+        grid_y,
+        grid_x + grid_w,
+        grid_bottom,
+        vis_cols,
+        vis_rows,
+    ))
 }
 
 /// Maps a logical viewport point inside `grid_content_rect` to clamped 0-based visible `(row, col)`.
@@ -1153,7 +1210,10 @@ pub fn point_to_grid_cell(rect: Rect, cols: u16, rows: u16, pt: (f64, f64)) -> O
 }
 
 fn point_strictly_inside_grid(rect: Rect, pt: (f64, f64)) -> bool {
-    pt.0 >= rect.x
+    rect_is_finite(rect)
+        && pt.0.is_finite()
+        && pt.1.is_finite()
+        && pt.0 >= rect.x
         && pt.0 <= rect.x + rect.width
         && pt.1 >= rect.y
         && pt.1 <= rect.y + rect.height
@@ -1164,7 +1224,7 @@ fn point_strictly_inside_grid(rect: Rect, pt: (f64, f64)) -> bool {
 /// or `0` while the pointer stays inside `grid_content_rect`.
 #[must_use]
 pub fn edge_overshoot_lines(rect: Rect, pt_y: f64) -> isize {
-    if !pt_y.is_finite() || rect.height <= 0.0 {
+    if !rect_is_finite(rect) || !pt_y.is_finite() || rect.height <= 0.0 {
         return 0;
     }
     let top = rect.y;
@@ -1270,16 +1330,6 @@ fn word_span_at(vt: &dyn TerminalVt, abs_row: usize, col: u16) -> (u16, u16) {
     (start as u16, end as u16)
 }
 
-fn row_soft_wraps(vt: &dyn TerminalVt, abs_row: usize) -> bool {
-    let mut soft = false;
-    if !vt.visit_abs_row(abs_row, &mut |cell| {
-        soft = cell.attrs.soft_wrap;
-    }) {
-        return false;
-    }
-    soft
-}
-
 /// Computes the inclusive logical line `((first_row, 0), (last_row, cols - 1))` across soft wraps.
 fn logical_line_span_at(vt: &dyn TerminalVt, abs_row: usize) -> ((usize, u16), (usize, u16)) {
     let total = vt.total_row_count();
@@ -1289,13 +1339,13 @@ fn logical_line_span_at(vt: &dyn TerminalVt, abs_row: usize) -> ((usize, u16), (
 
     let mut first = clamped;
     let mut walked = 0usize;
-    while first > 0 && walked < MAX_SOFT_WRAP_WALK && row_soft_wraps(vt, first - 1) {
+    while first > 0 && walked < MAX_SOFT_WRAP_WALK && vt_row_soft_wraps(vt, first - 1) {
         first -= 1;
         walked += 1;
     }
     let mut last = clamped;
     walked = 0;
-    while last < max_row && walked < MAX_SOFT_WRAP_WALK && row_soft_wraps(vt, last) {
+    while last < max_row && walked < MAX_SOFT_WRAP_WALK && vt_row_soft_wraps(vt, last) {
         last += 1;
         walked += 1;
     }
@@ -1321,6 +1371,49 @@ fn hash_abs_row(vt: &dyn TerminalVt, abs_row: usize) -> Option<u64> {
     saw_any.then_some(h)
 }
 
+fn extract_row_slice(
+    vt: &dyn TerminalVt,
+    abs_row: usize,
+    c0: usize,
+    c1: usize,
+    cols: usize,
+) -> Option<(String, bool)> {
+    let mut row_chars: Vec<(u8, char, Vec<char>, bool)> = Vec::with_capacity(cols);
+    if !vt.visit_abs_row(abs_row, &mut |cell| {
+        row_chars.push((
+            cell.width,
+            cell.ch,
+            cell.zerowidth.to_vec(),
+            cell.attrs.soft_wrap,
+        ));
+    }) || row_chars.is_empty()
+    {
+        return None;
+    }
+    let row_len = row_chars.len();
+    let c0 = c0.min(row_len - 1);
+    let c1 = c1.min(row_len - 1);
+    let soft_wrapped = row_chars[row_len - 1].3;
+    let start = if row_chars[c0].0 == 0 && c0 > 0 && row_chars[c0 - 1].0 == 2 {
+        c0 - 1
+    } else {
+        c0
+    };
+    let mut raw = String::new();
+    if start <= c1 {
+        for item in &row_chars[start..=c1] {
+            if item.0 == 0 {
+                continue;
+            }
+            raw.push(item.1);
+            for &zch in &item.2 {
+                raw.push(zch);
+            }
+        }
+    }
+    Some((raw, soft_wrapped))
+}
+
 /// Extracts selected text for Normal/Word/Line (soft-wrap joining) or Block (rectangular columns).
 #[must_use]
 pub fn extract_selected_text(
@@ -1334,111 +1427,44 @@ pub fn extract_selected_text(
         return None;
     }
     let max_row = total_rows - 1;
-    let mut out = String::new();
-    let mut content = false;
-
-    if mode == SelectionMode::Block {
-        let first_row = sel.anchor.0.min(sel.focus.0);
-        let last_row = sel.anchor.0.max(sel.focus.0).min(max_row);
-        if first_row > max_row {
-            return None;
-        }
-        let col_lo = usize::from(sel.anchor.1.min(sel.focus.1)).min(cols - 1);
-        let col_hi = usize::from(sel.anchor.1.max(sel.focus.1)).min(cols - 1);
-
-        for abs_row in first_row..=last_row {
-            let mut row_chars: Vec<(u8, char, Vec<char>)> = Vec::with_capacity(cols);
-            if !vt.visit_abs_row(abs_row, &mut |cell| {
-                row_chars.push((cell.width, cell.ch, cell.zerowidth.to_vec()));
-            }) || row_chars.is_empty()
-            {
-                if abs_row < last_row {
-                    out.push('\n');
-                }
-                continue;
-            }
-            let row_len = row_chars.len();
-            let c0 = col_lo.min(row_len - 1);
-            let c1 = col_hi.min(row_len - 1);
-            let start = if row_chars[c0].0 == 0 && c0 > 0 && row_chars[c0 - 1].0 == 2 {
-                c0 - 1
-            } else {
-                c0
-            };
-            let mut raw = String::new();
-            if start <= c1 {
-                for item in &row_chars[start..=c1] {
-                    if item.0 == 0 {
-                        continue;
-                    }
-                    raw.push(item.1);
-                    for &zch in &item.2 {
-                        raw.push(zch);
-                    }
-                }
-            }
-            let trimmed = raw.trim_end();
-            content |= !trimmed.is_empty();
-            out.push_str(trimmed);
-            if abs_row < last_row {
-                out.push('\n');
-            }
-        }
-        return content.then_some(out);
-    }
-
     let ((start_row, start_col), (end_row, end_col)) = sel.normalized();
-    if start_row > max_row {
+    let (first_row, last_row) = if mode == SelectionMode::Block {
+        (sel.anchor.0.min(sel.focus.0), sel.anchor.0.max(sel.focus.0).min(max_row))
+    } else {
+        (start_row, end_row.min(max_row))
+    };
+    if first_row > max_row {
         return None;
     }
-    let first_row = start_row;
-    let last_row = end_row.min(max_row);
+    let block_lo = usize::from(sel.anchor.1.min(sel.focus.1)).min(cols - 1);
+    let block_hi = usize::from(sel.anchor.1.max(sel.focus.1)).min(cols - 1);
 
+    let mut out = String::new();
+    let mut content = false;
     for abs_row in first_row..=last_row {
-        let c0 = if abs_row == first_row {
-            usize::from(start_col).min(cols - 1)
+        let (c0, c1) = if mode == SelectionMode::Block {
+            (block_lo, block_hi)
         } else {
-            0
+            (
+                if abs_row == first_row {
+                    usize::from(start_col).min(cols - 1)
+                } else {
+                    0
+                },
+                if abs_row == last_row {
+                    usize::from(end_col).min(cols - 1)
+                } else {
+                    cols - 1
+                },
+            )
         };
-        let c1 = if abs_row == last_row {
-            usize::from(end_col).min(cols - 1)
-        } else {
-            cols - 1
-        };
-        let mut row_chars: Vec<(u8, char, Vec<char>, bool)> = Vec::with_capacity(cols);
-        if !vt.visit_abs_row(abs_row, &mut |cell| {
-            row_chars.push((
-                cell.width,
-                cell.ch,
-                cell.zerowidth.to_vec(),
-                cell.attrs.soft_wrap,
-            ));
-        }) || row_chars.is_empty()
-        {
-            continue;
-        }
-        let row_len = row_chars.len();
-        let c0 = c0.min(row_len - 1);
-        let c1 = c1.min(row_len - 1);
-        let wrapped = abs_row < last_row && row_chars[row_len - 1].3;
-        let start = if row_chars[c0].0 == 0 && c0 > 0 && row_chars[c0 - 1].0 == 2 {
-            c0 - 1
-        } else {
-            c0
-        };
-        if start > c1 {
-            continue;
-        }
-        let mut raw = String::new();
-        for item in &row_chars[start..=c1] {
-            if item.0 == 0 {
-                continue;
+        let Some((raw, soft_wrapped)) = extract_row_slice(vt, abs_row, c0, c1, cols) else {
+            if mode == SelectionMode::Block && abs_row < last_row {
+                out.push('\n');
             }
-            raw.push(item.1);
-            for &zch in &item.2 {
-                raw.push(zch);
-            }
-        }
+            continue;
+        };
+        let wrapped = mode != SelectionMode::Block && abs_row < last_row && soft_wrapped;
         content |= !raw.trim_end().is_empty();
         out.push_str(if wrapped { &raw } else { raw.trim_end() });
         if !wrapped && abs_row < last_row {
@@ -1527,15 +1553,6 @@ struct SurfaceRenderOverlay<'a> {
     ime_preedit: Option<&'a str>,
 }
 
-fn contrast_on(bg: ColorRgba) -> ColorRgba {
-    let luma = (u32::from(bg.r) * 299 + u32::from(bg.g) * 587 + u32::from(bg.b) * 114) / 1000;
-    if luma >= 140 {
-        ColorRgba::rgb(0x10, 0x14, 0x1c)
-    } else {
-        ColorRgba::rgb(0xf8, 0xfa, 0xfc)
-    }
-}
-
 const fn map_underline_style(style: VtUnderlineStyle) -> UnderlineStyle {
     match style {
         VtUnderlineStyle::None => UnderlineStyle::None,
@@ -1570,14 +1587,12 @@ fn effective_cell_style(
     let attrs = &view.attrs;
     let has_hyperlink = view.hyperlink_uri.is_some() || is_hovered_link;
     let mut underline_style = map_underline_style(attrs.underline);
-    let mut underline_color = attrs
+    let underline_color = attrs
         .underline_color
         .map(|c| resolve_terminal_color(c, theme));
-    if has_hyperlink && matches!(underline_style, UnderlineStyle::None) {
+    // Explicit OSC-8 hyperlinks draw cell underline; hovered links draw a dedicated single `term_link_hover_*` underline quad.
+    if view.hyperlink_uri.is_some() && matches!(underline_style, UnderlineStyle::None) {
         underline_style = UnderlineStyle::Single;
-    }
-    if is_hovered_link && underline_color.is_none() {
-        underline_color = Some(t.accent);
     }
 
     if is_solid_block_cursor {
@@ -1594,13 +1609,9 @@ fn effective_cell_style(
         };
     }
     let default_fg = if has_hyperlink { t.accent } else { t.text };
-    let base_fg = if is_hovered_link && attrs.fg.is_none() {
-        t.accent
-    } else {
-        attrs
-            .fg
-            .map_or(default_fg, |c| resolve_terminal_color(c, theme))
-    };
+    let base_fg = attrs
+        .fg
+        .map_or(default_fg, |c| resolve_terminal_color(c, theme));
     let base_bg = attrs.bg.map(|c| resolve_terminal_color(c, theme));
     if attrs.inverse {
         ResolvedCellStyle {
@@ -1749,13 +1760,8 @@ impl ActiveRun {
         scene: &mut RenderScene,
         hit_rects: &mut Vec<LayoutRect>,
     ) {
-        let has_underline =
-            !matches!(self.style.underline_style, UnderlineStyle::None) || self.hyperlink_uri.is_some();
-        let effective_underline = if has_underline && matches!(self.style.underline_style, UnderlineStyle::None) {
-            UnderlineStyle::Single
-        } else {
-            self.style.underline_style
-        };
+        let has_underline = !matches!(self.style.underline_style, UnderlineStyle::None);
+        let effective_underline = self.style.underline_style;
         let preserve_trailing_spaces = self.style.bg.is_some()
             || has_underline
             || self.style.strikethrough
@@ -1869,6 +1875,9 @@ fn append_vt_surface_grid(
     scene: &mut RenderScene,
     hit_rects: &mut Vec<LayoutRect>,
 ) {
+    if !rect_is_finite(rect) || rect.width <= 0.0 || rect.height <= 0.0 {
+        return;
+    }
     let t = &theme.tokens;
     let grid_x = rect.x + TERM_PAD_X;
     let grid_y = rect.y + TERM_PAD_Y;
@@ -2030,7 +2039,7 @@ fn append_vt_surface_grid(
             }
 
             if let Some(run) = active_run.as_mut() {
-                run.end_col = col + 1;
+                run.end_col = run.end_col.max(col + usize::from(cell.width.max(1)));
                 if cell.width == 0 {
                     return;
                 }
@@ -2104,12 +2113,11 @@ fn append_vt_surface_grid(
             prev.flush(row_idx, row_y, grid_x, grid_right, scene, hit_rects);
         }
 
-        // Hovered link underline indicator quads (explicitly visible & testable in RenderScene).
         if let Some(hov) = overlay.hovered_link {
             for &(seg_row, c0, c1) in &hov.segments {
                 if seg_row == vis_row_u16 && c0 <= c1 {
                     let hx = grid_x + f64::from(c0) * TERM_CELL_WIDTH;
-                    let hw = (f64::from(c1 - c0 + 1) * TERM_CELL_WIDTH)
+                    let hw = (f64::from(u32::from(c1 - c0) + 1) * TERM_CELL_WIDTH)
                         .min((grid_right - hx).max(0.0));
                     if hx < grid_right && hw > 0.0 {
                         scene.push_quad(
@@ -2129,15 +2137,18 @@ fn append_vt_surface_grid(
             }
         }
 
-        // Search match highlight quads on this visible row.
         if let Some(abs_row) = vt.visible_row_to_abs(row_idx) {
-            if !overlay.search.matches.is_empty() {
-                for m in &overlay.search.matches {
+            if overlay.search.open && !overlay.search.matches.is_empty() {
+                let start_idx = overlay
+                    .search
+                    .matches
+                    .partition_point(|m| m.abs_row < abs_row);
+                for m in &overlay.search.matches[start_idx..] {
                     if m.abs_row != abs_row {
-                        continue;
+                        break;
                     }
                     let mx = grid_x + f64::from(m.start_col) * TERM_CELL_WIDTH;
-                    let mw = (f64::from(m.end_col.saturating_sub(m.start_col) + 1)
+                    let mw = (f64::from(u32::from(m.end_col.saturating_sub(m.start_col)) + 1)
                         * TERM_CELL_WIDTH)
                         .min((grid_right - mx).max(0.0));
                     if mx < grid_right && mw > 0.0 {
@@ -2168,7 +2179,6 @@ fn append_vt_surface_grid(
                 }
             }
 
-            // Selection highlight quads (rectangular Block or line-spanning Normal/Word/Line).
             if let Some(sel) = overlay.selection {
                 let col_bounds = if overlay.selection_mode == SelectionMode::Block {
                     let r0 = sel.anchor.0.min(sel.focus.0);
@@ -2237,7 +2247,11 @@ fn append_vt_surface_grid(
                     shape: cursor_shape,
                 },
             );
+        }
+        // Render inline IME preedit even when a TUI hides the hardware cursor (`?25l`).
+        if live_cursor && row_idx == usize::from(cur_row) {
             if let Some(preedit) = overlay.ime_preedit {
+                let cx = grid_x + (cursor_col_idx as f64) * TERM_CELL_WIDTH;
                 append_ime_preedit(scene, preedit, cx, row_y, grid_right, theme);
             }
         }
@@ -2405,7 +2419,7 @@ fn append_search_bar(
 mod tests {
     use super::*;
     use crate::palette::{PaletteRegistry, DEFAULT_BORING_PALETTE};
-    use crate::terminal_vt::AlacrittyVt;
+    use crate::terminal_vt::{AlacrittyVt, MAX_VIEWER_SCROLLBACK_LINES};
     use crate::DisplayMode;
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -2640,7 +2654,7 @@ mod tests {
         assert_eq!(surface.ime_preedit(), Some("かな"));
 
         // Hover over the URL on row 1.
-        let hovered = surface.handle_hover(cell_center(1, 5), false);
+        let hovered = surface.handle_hover(cell_center(1, 5));
         assert_eq!(hovered, Some("https://owo.dev/docs"));
 
         // Open search and search for "findme" (2 matches).
@@ -2689,6 +2703,121 @@ mod tests {
             .any(|q| q.id.starts_with("term_search_active_")));
         assert!(scene.quads.iter().any(|q| q.id == "term_ime_preedit_bg"));
         assert!(scene.texts.iter().any(|t| t.id == "term_ime_preedit_text"));
+        Ok(())
+    }
+
+    #[test]
+    fn review_fixes_80col_eviction_backward_shift_extend_osc8_hover_and_hidden_cursor_ime()
+    -> TestResult {
+        // 1. Eviction tracking works on an 80-column terminal capped by 4 MiB (< 4,000 lines).
+        let mut wide = OwOMetalSurface::new(AlacrittyVt::new(80, 10)?);
+        wide.set_grid_content_rect(Rect::new(0.0, 0.0, 720.0, 260.0));
+        let mut events = Vec::new();
+        let mut fill = String::new();
+        for i in 0..2_400 {
+            use std::fmt::Write;
+            let _ = writeln!(&mut fill, "wide-evict-{i:05}\r");
+        }
+        wide.feed_bytes(fill.as_bytes(), FeedMode::Live, &mut events);
+        let cap = wide.vt().scrollback_len();
+        assert!(cap > 100 && cap < 4_000, "expected 80-col byte cap < 4000, got {cap}");
+        wide.set_selection(TerminalSelection {
+            anchor: (15, 0),
+            focus: (15, 15),
+        });
+        let pinned = wide.selected_text().ok_or("expected selected row")?;
+        let mut more = String::new();
+        for i in 2_400..2_410 {
+            use std::fmt::Write;
+            let _ = writeln!(&mut more, "wide-evict-{i:05}\r");
+        }
+        wide.feed_bytes(more.as_bytes(), FeedMode::Live, &mut events);
+        assert_eq!(wide.selected_text().as_deref(), Some(pinned.as_str()));
+
+        // 2. Backward Shift+Click after double-click word keeps the original word included.
+        let mut s = surface_80x24()?;
+        s.feed_bytes(b"one two three\r\nfour five", FeedMode::Live, &mut events);
+        assert!(s.handle_click_count(cell_center(0, 5), 2, TerminalModifiers::default()));
+        assert_eq!(s.selected_text().as_deref(), Some("two"));
+        s.handle_pointer_up();
+        let shift = TerminalModifiers {
+            shift: true,
+            ..Default::default()
+        };
+        assert!(s.handle_click_count(cell_center(0, 0), 1, shift));
+        assert_eq!(s.selected_text().as_deref(), Some("one two"));
+        s.handle_pointer_up();
+
+        // 3. Soft-wrapped URL + OSC-8 hover spans clear on scroll; delimiter does not trigger hover.
+        let mut link_s = OwOMetalSurface::new(AlacrittyVt::new(16, 6)?);
+        link_s.set_grid_content_rect(Rect::new(0.0, 0.0, 200.0, 180.0));
+        link_s.feed_bytes(
+            b"(https://example.org/path).\r\n\x1b]8;;https://osc8.dev\x07click\x1b]8;;\x07\r\n\r\n\r\n\r\n\r\n\r\n",
+            FeedMode::Live,
+            &mut events,
+        );
+        link_s.vt_mut().scroll_lines(4);
+        assert_eq!(link_s.handle_hover(cell_center(0, 0)), None); // outer '(' delimiter
+        assert_eq!(
+            link_s.handle_hover(cell_center(0, 2)),
+            Some("https://example.org/path")
+        );
+        assert_eq!(
+            link_s.hovered_link().map(|h| h.segments.len()),
+            Some(2),
+            "soft-wrapped URL must emit two visible segments"
+        );
+        assert_eq!(
+            link_s.handle_hover(cell_center(2, 1)),
+            Some("https://osc8.dev")
+        );
+        let _ = link_s.handle_scroll_precise(
+            cell_center(1, 1),
+            0.0,
+            -1.0,
+            TerminalModifiers::default(),
+            false,
+        );
+        assert!(link_s.hovered_link().is_none(), "scroll must clear hovered link");
+
+        // 4. Hidden hardware cursor (?25l) still renders inline IME preedit; non-finite Rect is safe.
+        let mut ime_s = surface_80x24()?;
+        ime_s.feed_bytes(b"\x1b[?25lprompt> ", FeedMode::Live, &mut events);
+        ime_s.set_ime_preedit(Some("漢".into()));
+        let theme = PaletteRegistry::new().resolve(
+            DisplayMode::Boring,
+            DEFAULT_BORING_PALETTE,
+            "pixel-biome",
+            false,
+        );
+        let mut scene = RenderScene::new(400, 260, 1.0, theme.tokens.bg, &theme.skin, theme.mode);
+        let mut hits = Vec::new();
+        ime_s.append_surface_scene(true, &theme, &mut scene, &mut hits);
+        assert!(scene.texts.iter().any(|t| t.id == "term_ime_preedit_text"));
+
+        ime_s.set_grid_content_rect(Rect::new(f64::NAN, 0.0, 200.0, 200.0));
+        assert_eq!(ime_s.cursor_viewport_rect(), None);
+        assert_eq!(edge_overshoot_lines(Rect::new(0.0, f64::INFINITY, 200.0, 200.0), 10.0), 0);
+
+        // 5. Off-screen scrollback search jumps into view; Cmd+G after close reopens search cleanly.
+        let mut search_s = surface_80x24()?;
+        search_s.feed_bytes(b"ancient-needle\r\n", FeedMode::Live, &mut events);
+        for i in 0..25 {
+            search_s.feed_bytes(format!("filler-{i:02}\r\n").as_bytes(), FeedMode::Live, &mut events);
+        }
+        search_s.open_search();
+        search_s.set_search_query("ancient-needle".into());
+        assert!(
+            search_s.vt().scroll_offset() > 0,
+            "search must scroll off-screen scrollback match into view"
+        );
+        search_s.close_search();
+        assert!(!search_s.search_state().open);
+        assert!(search_s.search_next().is_some());
+        assert!(
+            search_s.search_state().open,
+            "Cmd+G after close must reopen search bar so highlights remain dismissable"
+        );
         Ok(())
     }
 }

@@ -198,18 +198,6 @@ impl ReplayFrameDecoder {
         }
     }
 
-    /// Creates a pass-through decoder for legacy unframed `pty.<session_id>` streams.
-    #[must_use]
-    pub const fn new_raw() -> Self {
-        Self::Live
-    }
-
-    /// Returns `true` once the header and all declared replay bytes have been consumed.
-    #[must_use]
-    pub const fn is_live(&self) -> bool {
-        matches!(self, Self::Live)
-    }
-
     /// Feeds incoming socket bytes, dispatching replay chunks (`FeedMode::Replay`) and live chunks
     /// (`FeedMode::Live`) to `on_chunk`. Fails closed on invalid `OWOR` magic, version, or length.
     pub fn feed(
@@ -470,25 +458,19 @@ impl Vt100Screen {
 
     /// Flushes a `?2026h` synchronized update if its safety deadline (`150ms`) has elapsed.
     pub fn flush_expired_sync_update(&mut self) -> bool {
-        let was_alt = self.in_alternate_screen();
-        let prev_history = self.scrollback_len();
         let mut events = Vec::new();
-        let flushed = self.surface.vt_mut().flush_expired_sync_update(&mut events);
+        let flushed = self.surface.flush_expired_sync_update(&mut events);
         if flushed {
             self.apply_vt_events(events);
-            self.reconcile_selection_after_mutation(was_alt, prev_history);
         }
         flushed
     }
 
     /// Immediately flushes any buffered `?2026h` synchronized update bytes to the screen grid.
     pub fn force_flush_sync_update(&mut self) {
-        let was_alt = self.in_alternate_screen();
-        let prev_history = self.scrollback_len();
         let mut events = Vec::new();
-        self.surface.vt_mut().force_flush_sync_update(&mut events);
+        self.surface.force_flush_sync_update(&mut events);
         self.apply_vt_events(events);
-        self.reconcile_selection_after_mutation(was_alt, prev_history);
     }
 
     /// Drains all outbound terminal query replies (`PtyWrite`, OSC 10/11, `CSI 14/18 t`)
@@ -812,13 +794,6 @@ impl Vt100Screen {
                 | VtEvent::Bell
                 | VtEvent::AgentActivity(_) => {}
             }
-        }
-    }
-
-    fn reconcile_selection_after_mutation(&mut self, was_alt: bool, prev_history: usize) {
-        let now_alt = self.in_alternate_screen();
-        if was_alt != now_alt || (!now_alt && self.scrollback_len() < prev_history) {
-            self.surface.clear_selection();
         }
     }
 }
@@ -1248,11 +1223,7 @@ impl PtyStreamTerminal {
         let total = coalesced.len();
         let mut decode_err = None;
         if !coalesced.is_empty() {
-            let screen = &mut self.screen;
-            if let Err(err) = self.replay_decoder.feed(&coalesced, &mut |mode, chunk| match mode {
-                FeedMode::Replay => screen.feed_replay_bytes(chunk),
-                FeedMode::Live => screen.feed_bytes(chunk),
-            }) {
+            if let Err(err) = self.feed_framed_bytes(&coalesced) {
                 self.transport.detach();
                 self.replay_decoder = ReplayFrameDecoder::Live;
                 decode_err = Some(err);
@@ -1945,7 +1916,7 @@ fn telemetry_gauge_color(pct: u8, base_tone: TelemetryTone, theme: &ResolvedThem
     }
 }
 
-fn contrast_on(bg: ColorRgba) -> ColorRgba {
+pub(crate) fn contrast_on(bg: ColorRgba) -> ColorRgba {
     let luma = 0.299 * f64::from(bg.r) + 0.587 * f64::from(bg.g) + 0.114 * f64::from(bg.b);
     if luma > 140.0 {
         ColorRgba::rgb(0x10, 0x14, 0x1c)

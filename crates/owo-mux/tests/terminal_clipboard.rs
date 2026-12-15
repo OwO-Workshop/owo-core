@@ -382,5 +382,35 @@ fn double_click_triple_click_shift_extend_option_block_and_edge_autoscroll() -> 
         &clock,
     )?;
     assert_eq!(shell.copy_selection().as_deref(), Some("beta\n8901\nyyyy"));
+
+    // 5. Viewport-edge drag auto-scrolls scrollback through BoringShell::inject_batch.
+    for i in 0..45 {
+        shell
+            .terminal_mut()
+            .screen_mut()
+            .feed_bytes(format!("edge-row-{i:02}\r\n").as_bytes());
+    }
+    assert_eq!(shell.terminal().scroll_offset(), 0);
+    shell.inject_batch(
+        &batch(vec![
+            InjectEvent::PointerDown {
+                x: b_x0,
+                y: row1.y + 10.0,
+                button: None,
+                target_id: None,
+            },
+            InjectEvent::PointerMove { x: b_x0, y: 0.0 },
+            InjectEvent::PointerUp {
+                x: b_x0,
+                y: 0.0,
+                button: None,
+            },
+        ]),
+        &clock,
+    )?;
+    assert!(
+        shell.terminal().scroll_offset() > 0,
+        "dragging past top viewport edge must auto-scroll scrollback in BoringShell"
+    );
     Ok(())
 }
