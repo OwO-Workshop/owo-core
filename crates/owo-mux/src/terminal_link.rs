@@ -86,14 +86,15 @@ impl Vt100Screen {
     pub(crate) fn link_at(&self, row: u16, col: u16) -> Option<String> {
         let row = self.visible_row_to_abs(usize::from(row))?;
         let col = usize::from(col);
-        let cell = self.row_cells_at_abs(row)?.get(col)?;
+        let row_cells = self.row_cells_at_abs(row)?;
+        let cell = row_cells.get(col)?;
         if let Some(id) = cell.hyperlink_id {
             return self.hyperlink_uri(id).map(str::to_owned);
         }
         let mut first = row;
         let wraps = |r| {
             self.row_cells_at_abs(r)
-                .and_then(|line| line.last())
+                .and_then(|line| line.last().copied())
                 .is_some_and(|c| c.soft_wrap)
         };
         while first > 0 && wraps(first - 1) {
