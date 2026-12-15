@@ -16,9 +16,9 @@ use owo_ctl::{
 };
 use owo_ssh_bridge::{
     build_ssh_bridge_args, connect_authenticated_owod, pump_fd_stream_to_inband, run_stdio_bridge,
-    run_stdio_bridge_on_socket, sanitize_host_id_slug, verify_bridge_peer,
-    verify_post_launchd_peer, BridgeAuthConfig, BridgeConfig, BridgeEngine, BridgeError,
-    CreditFlowController, SshBridgeSpec, StreamCreditParams, DEFAULT_CONNECT_TIMEOUT,
+    run_stdio_bridge_on_socket, sanitize_host_id_slug, spawn_and_run_bridge_command,
+    verify_bridge_peer, verify_post_launchd_peer, BridgeAuthConfig, BridgeConfig, BridgeEngine,
+    BridgeError, CreditFlowController, SshBridgeSpec, StreamCreditParams, DEFAULT_CONNECT_TIMEOUT,
     FEATURE_STREAM_CREDIT, METHOD_STREAM_CLOSE, METHOD_STREAM_CREDIT,
 };
 use serde_json::{json, Map, Value};
@@ -200,6 +200,10 @@ fn ssh_command_builder_hardens_args_and_rejects_injection() -> TestResult {
     let args = build_ssh_bridge_args(&spec)?;
     assert_eq!(args[0], "-T");
     assert!(args.contains(&"BatchMode=yes".to_owned()));
+    assert!(args.contains(&"ConnectTimeout=5".to_owned()));
+    assert!(args.contains(&"ServerAliveInterval=10".to_owned()));
+    assert!(args.contains(&"ServerAliveCountMax=3".to_owned()));
+    assert!(args.contains(&"ControlMaster=no".to_owned()));
     assert!(args.contains(&"ClearAllForwardings=yes".to_owned()));
     assert!(args.contains(&"ForwardAgent=no".to_owned()));
     assert!(args.contains(&"ForwardX11=no".to_owned()));
@@ -1213,5 +1217,49 @@ fn review_ratchet_cold_launchd_hello_subset_duplicate_id_and_credit_edge_cases()
         .last()
         .is_some_and(|cmd| cmd.contains("--max-frame-bytes 16384")));
 
+    Ok(())
+}
+
+/// A8.2: when the local `owod.sock` closes and the remote SSH child keeps stdout open without
+/// hitting EOF, the bridge watchdog kills and reaps the child within the bounded grace window.
+#[test]
+fn a8_2_ssh_bridge_kills_hung_child_when_local_socket_closes() -> TestResult {
+    let dir = unique_test_dir("hung-eof")?;
+    let sock_path = dir.join("owod.sock");
+    let listener = CtlUnixListener::bind(&sock_path)?;
+
+    let server = thread::spawn(move || -> Result<(), String> {
+        let (stream, _peer) = listener.accept_verified().map_err(|e| e.to_string())?;
+        // Close the local socket immediately to trigger remote stdout EOF teardown.
+        drop(stream);
+        Ok(())
+    });
+
+    let cfg = BridgeConfig::new("box-a")?.with_peer_host_id("box-b")?;
+    let started = std::time::Instant::now();
+    let res = spawn_and_run_bridge_command(
+        &sock_path,
+        DEFAULT_CONNECT_TIMEOUT,
+        cfg,
+        "/bin/sh",
+        &["-c".to_owned(), "exec /bin/sleep 30".to_owned()],
+        Duration::from_millis(150),
+    );
+    let elapsed = started.elapsed();
+
+    server
+        .join()
+        .map_err(|_| "server thread panicked")?
+        .map_err(|e| format!("server failed: {e}"))?;
+    let _ = std::fs::remove_dir_all(&dir);
+
+    assert!(
+        res.is_err(),
+        "hung child killed after EOF grace should report an abnormal termination error"
+    );
+    assert!(
+        elapsed < Duration::from_secs(3),
+        "bridge hung waiting for remote stdout EOF ({elapsed:?})"
+    );
     Ok(())
 }

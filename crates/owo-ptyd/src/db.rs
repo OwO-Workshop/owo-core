@@ -33,7 +33,7 @@ pub const PTYD_DB_FILENAME: &str = "ptyd.db";
 pub const DB_VERSIONS_FILENAME: &str = "db-versions.json";
 
 /// Current `PRAGMA user_version` schema version for `ptyd.db`.
-pub const PTYD_DB_SCHEMA_VERSION: u32 = 1;
+pub const PTYD_DB_SCHEMA_VERSION: u32 = 2;
 
 /// SQLite 3 file header magic bytes (`[0..16]`).
 pub const SQLITE_MAGIC: &[u8; 16] = b"SQLite format 3\0";
@@ -260,6 +260,12 @@ pub struct SessionRecord {
     pub provider: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auth_profile: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssh_target: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub program: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub args: Option<Vec<String>>,
     pub status: String,
     pub created_ts_ms: u64,
     pub updated_ts_ms: u64,
@@ -279,6 +285,9 @@ pub struct NewSessionRecord {
     pub rows: u16,
     pub provider: Option<String>,
     pub auth_profile: Option<String>,
+    pub ssh_target: Option<String>,
+    pub program: Option<String>,
+    pub args: Option<Vec<String>>,
 }
 
 /// Persisted `(host_id, sha256)` cache entry for pulled remote [`owo_ctl::ArtifactRef`] files.
@@ -294,11 +303,12 @@ pub struct CachedArtifactRecord {
     pub cached_ts_ms: u64,
 }
 
-/// Genesis (`v1`) schema for `~/.owo/products/ptyd/ptyd.db`.
-const PTYD_DB_MIGRATIONS: [Migration; 1] = [Migration {
-    version: PTYD_DB_SCHEMA_VERSION,
-    name: "genesis_ptyd_sessions_folders_cache",
-    sql: r#"
+/// Forward-only schema migrations for `~/.owo/products/ptyd/ptyd.db`.
+const PTYD_DB_MIGRATIONS: [Migration; 2] = [
+    Migration {
+        version: 1,
+        name: "genesis_ptyd_sessions_folders_cache",
+        sql: r#"
 CREATE TABLE IF NOT EXISTS folders (
     folder_id TEXT PRIMARY KEY NOT NULL,
     name TEXT NOT NULL,
@@ -340,7 +350,17 @@ CREATE TABLE IF NOT EXISTS artifact_cache (
     PRIMARY KEY (host_id, sha256)
 );
 "#,
-}];
+    },
+    Migration {
+        version: PTYD_DB_SCHEMA_VERSION,
+        name: "persist_session_spawn_metadata",
+        sql: r#"
+ALTER TABLE sessions ADD COLUMN ssh_target TEXT;
+ALTER TABLE sessions ADD COLUMN program TEXT;
+ALTER TABLE sessions ADD COLUMN args_json TEXT;
+"#,
+    },
+];
 
 /// Returns the canonical forward-only migration table for `ptyd.db`.
 #[must_use]
@@ -364,16 +384,25 @@ pub fn default_ptyd_data_dir() -> Result<PathBuf, DbError> {
     Ok(root.join("products").join("ptyd"))
 }
 
+/// Resolves the canonical short SSH ControlMaster socket directory path from an optional
+/// `DARWIN_USER_TEMP_DIR` value (falling back to `std::env::temp_dir()`) + `owo-ctl`,
+/// keeping `%C`-expanded Unix domain socket paths safely below macOS's `104`-byte `SUN_LEN`.
+#[must_use]
+pub fn default_ssh_control_dir_with(darwin_tmp: Option<&Path>) -> PathBuf {
+    let base = match darwin_tmp {
+        Some(dir) if !dir.as_os_str().is_empty() && dir.is_absolute() => dir.to_path_buf(),
+        _ => std::env::temp_dir(),
+    };
+    base.join("owo-ctl")
+}
+
 /// Resolves the canonical short SSH ControlMaster socket directory path from
 /// `$DARWIN_USER_TEMP_DIR` (falling back to `std::env::temp_dir()`) + `owo-ctl`,
 /// keeping `%C`-expanded Unix domain socket paths safely below macOS's `104`-byte `SUN_LEN`.
 #[must_use]
 pub fn default_ssh_control_dir_path() -> PathBuf {
-    let base = match std::env::var_os("DARWIN_USER_TEMP_DIR") {
-        Some(dir) if !dir.is_empty() && Path::new(&dir).is_absolute() => PathBuf::from(dir),
-        _ => std::env::temp_dir(),
-    };
-    base.join("owo-ctl")
+    let env_dir = std::env::var_os("DARWIN_USER_TEMP_DIR").map(PathBuf::from);
+    default_ssh_control_dir_with(env_dir.as_deref())
 }
 
 /// Resolves and hardens (`0700`, `O_NOFOLLOW`, UID-verified) the canonical SSH ControlMaster
@@ -1505,11 +1534,23 @@ impl PtydStore {
         let cols = input.cols.max(1);
         let rows = input.rows.max(1);
 
+        let args_json = input
+            .args
+            .as_ref()
+            .map(|a| {
+                serde_json::to_string(a).map_err(|source| DbError::Json {
+                    context: "serialize session args".into(),
+                    source,
+                })
+            })
+            .transpose()?;
+
         let inserted = self.conn.execute(
             "INSERT INTO sessions (
                 session_id, title, folder_id, host_id, transport, command, cwd,
-                cols, rows, provider, auth_profile, status, scrollback, created_ts_ms, updated_ts_ms
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 'running', x'', ?12, ?13)",
+                cols, rows, provider, auth_profile, status, scrollback,
+                created_ts_ms, updated_ts_ms, ssh_target, program, args_json
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 'running', x'', ?12, ?13, ?14, ?15, ?16)",
             params![
                 session_id,
                 title,
@@ -1523,7 +1564,10 @@ impl PtydStore {
                 input.provider,
                 input.auth_profile,
                 now_i64,
-                now_i64
+                now_i64,
+                input.ssh_target,
+                input.program,
+                args_json
             ],
         );
 
@@ -1540,6 +1584,9 @@ impl PtydStore {
                 rows,
                 provider: input.provider.clone(),
                 auth_profile: input.auth_profile.clone(),
+                ssh_target: input.ssh_target.clone(),
+                program: input.program.clone(),
+                args: input.args.clone(),
                 status: "running".to_owned(),
                 created_ts_ms: now,
                 updated_ts_ms: now,
@@ -1565,7 +1612,8 @@ impl PtydStore {
         self.conn
             .query_row(
                 "SELECT session_id, title, folder_id, host_id, transport, command, cwd,
-                        cols, rows, provider, auth_profile, status, created_ts_ms, updated_ts_ms
+                        cols, rows, provider, auth_profile, status, created_ts_ms, updated_ts_ms,
+                        ssh_target, program, args_json
                  FROM sessions WHERE session_id = ?1",
                 params![session_id],
                 row_to_session,
@@ -1580,7 +1628,8 @@ impl PtydStore {
             .conn
             .prepare(
                 "SELECT session_id, title, folder_id, host_id, transport, command, cwd,
-                        cols, rows, provider, auth_profile, status, created_ts_ms, updated_ts_ms
+                        cols, rows, provider, auth_profile, status, created_ts_ms, updated_ts_ms,
+                        ssh_target, program, args_json
                  FROM sessions
                  ORDER BY created_ts_ms ASC, session_id ASC",
             )
@@ -1603,7 +1652,7 @@ impl PtydStore {
             .prepare(
                 "SELECT session_id, title, folder_id, host_id, transport, command, cwd,
                         cols, rows, provider, auth_profile, status, created_ts_ms, updated_ts_ms,
-                        length(scrollback)
+                        ssh_target, program, args_json, length(scrollback)
                  FROM sessions
                  ORDER BY created_ts_ms ASC, session_id ASC",
             )
@@ -1611,7 +1660,7 @@ impl PtydStore {
         let rows = stmt
             .query_map([], |row| {
                 let rec = row_to_session(row)?;
-                let len_raw: i64 = row.get(14)?;
+                let len_raw: i64 = row.get(17)?;
                 Ok((rec, usize::try_from(len_raw).unwrap_or(0)))
             })
             .map_err(|err| DbError::sqlite("query list_sessions_with_scrollback_len", err))?;
@@ -1896,6 +1945,10 @@ fn row_to_session(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionRecord> {
     let rows_raw: i64 = row.get(8)?;
     let created: i64 = row.get(12)?;
     let updated: i64 = row.get(13)?;
+    let ssh_target: Option<String> = row.get(14)?;
+    let program: Option<String> = row.get(15)?;
+    let args_json: Option<String> = row.get(16)?;
+    let args = args_json.and_then(|raw| serde_json::from_str::<Vec<String>>(&raw).ok());
     Ok(SessionRecord {
         session_id: row.get(0)?,
         title: row.get(1)?,
@@ -1908,6 +1961,9 @@ fn row_to_session(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionRecord> {
         rows: u16::try_from(rows_raw).unwrap_or(24),
         provider: row.get(9)?,
         auth_profile: row.get(10)?,
+        ssh_target,
+        program,
+        args,
         status: row.get(11)?,
         created_ts_ms: u64::try_from(created).unwrap_or(0),
         updated_ts_ms: u64::try_from(updated).unwrap_or(0),
@@ -1919,38 +1975,15 @@ mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
 
-    struct EnvVarGuard {
-        key: &'static str,
-        prev: Option<std::ffi::OsString>,
-    }
-
-    impl EnvVarGuard {
-        fn set(key: &'static str, val: &Path) -> Self {
-            let prev = std::env::var_os(key);
-            std::env::set_var(key, val);
-            Self { key, prev }
-        }
-    }
-
-    impl Drop for EnvVarGuard {
-        fn drop(&mut self) {
-            match &self.prev {
-                Some(v) => std::env::set_var(self.key, v),
-                None => std::env::remove_var(self.key),
-            }
-        }
-    }
-
     #[test]
-    fn default_ssh_control_dir_uses_darwin_user_temp_dir_and_hardens_0700(
+    fn default_ssh_control_dir_with_uses_darwin_tmp_and_falls_back_cleanly(
     ) -> Result<(), Box<dyn std::error::Error>> {
         let base = PathBuf::from(format!("/tmp/oc150u-{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
         fs::create_dir_all(&base)?;
         fs::set_permissions(&base, fs::Permissions::from_mode(0o700))?;
-        let _guard = EnvVarGuard::set("DARWIN_USER_TEMP_DIR", &base);
 
-        let ctl_dir = default_ssh_control_dir()?;
+        let ctl_dir = ensure_hardened_dir(&default_ssh_control_dir_with(Some(&base)))?;
         assert_eq!(ctl_dir, base.join("owo-ctl"));
         let meta = fs::symlink_metadata(&ctl_dir)?;
         assert!(meta.is_dir());
@@ -1959,6 +1992,14 @@ mod tests {
         assert!(
             crate::multibox::validate_control_path_str(&ctl_dir.join("%C")).is_ok(),
             "default_ssh_control_dir/%C must fit under SUN_LEN"
+        );
+
+        let fallback = std::env::temp_dir().join("owo-ctl");
+        assert_eq!(default_ssh_control_dir_with(None), fallback);
+        assert_eq!(default_ssh_control_dir_with(Some(Path::new(""))), fallback);
+        assert_eq!(
+            default_ssh_control_dir_with(Some(Path::new("relative/tmp"))),
+            fallback
         );
 
         let _ = fs::remove_dir_all(&base);

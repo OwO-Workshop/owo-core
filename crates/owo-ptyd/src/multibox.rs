@@ -7,10 +7,13 @@ use std::fmt;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use owo_ctl::{
     is_valid_host_id, ArtifactRef, Clock, ErrorCode, UptimeClock, RESERVED_HOST_ALL,
@@ -31,6 +34,12 @@ pub const OFFLINE_FAILURE_THRESHOLD: u32 = 3;
 
 /// Hard upper bound on a pulled or locally verified artifact (`64 MiB`).
 pub const MAX_ARTIFACT_PULL_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Default bounded deadline for helper subprocesses (`ssh -O check`, `scp`, `/usr/bin/open`).
+pub const DEFAULT_COMMAND_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Maximum stdout/stderr bytes captured from a helper subprocess (`4 MiB`).
+const MAX_COMMAND_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
 
 /// Maximum NUL-terminated Unix socket path bytes on macOS (`sockaddr_un.sun_path` is 104 bytes).
 pub const MAX_SSH_CONTROL_PATH_BYTES: usize = 103;
@@ -272,6 +281,53 @@ impl BoxLinkTracker {
                 host_id: host_id.to_owned(),
                 transport,
                 link_state: LinkState::Connected,
+                ssh_target: ssh_target.clone(),
+                grace_until_mono_ms: None,
+                pending_grace_failure: None,
+                reconnect_attempts: 0,
+                last_error: None,
+            });
+        entry.transport = transport;
+        if ssh_target.is_some() {
+            entry.ssh_target = ssh_target;
+        }
+        Ok(snapshot_entry(entry, now))
+    }
+
+    /// Registers a persisted host box restored on daemon startup; remote boxes start
+    /// `Disconnected` until an active ControlMaster or live PTY confirms connectivity.
+    pub fn register_restored_box(
+        &mut self,
+        host_id: &str,
+        transport: TransportKind,
+        ssh_target: Option<String>,
+    ) -> Result<BoxLinkSnapshot, MultiBoxError> {
+        validate_box_host_id(host_id)?;
+        if host_id == RESERVED_HOST_LOCAL && transport != TransportKind::Local {
+            return Err(MultiBoxError::InvalidInput(
+                "reserved host_id 'local' must use transport 'local'".into(),
+            ));
+        }
+        if let Some(ref target) = ssh_target {
+            match transport {
+                TransportKind::Ssm => validate_ssm_target(target)?,
+                TransportKind::Ssh => validate_ssh_target(target)?,
+                TransportKind::Local => {}
+            }
+        }
+        let now = self.clock.now_ms();
+        let initial_state = if transport == TransportKind::Local {
+            LinkState::Connected
+        } else {
+            LinkState::Disconnected
+        };
+        let entry = self
+            .boxes
+            .entry(host_id.to_owned())
+            .or_insert_with(|| BoxLinkEntry {
+                host_id: host_id.to_owned(),
+                transport,
+                link_state: initial_state,
                 ssh_target: ssh_target.clone(),
                 grace_until_mono_ms: None,
                 pending_grace_failure: None,
@@ -657,21 +713,124 @@ pub trait CommandRunner: Send + Sync {
     fn run(&self, program: &str, args: &[String]) -> Result<CommandOutput, MultiBoxError>;
 }
 
-/// Production [`CommandRunner`] backed by `std::process::Command`.
+/// Production [`CommandRunner`] backed by `std::process::Command` with a bounded deadline
+/// and process-group `killpg(SIGKILL)` cleanup so hung `ssh`/`scp` children never wedge `ptyd`.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct SystemCommandRunner;
 
+impl SystemCommandRunner {
+    /// Runs `program` with `args` in its own process group and enforces `timeout`, killing the
+    /// entire child process group (`killpg(SIGKILL)`) and returning `io::ErrorKind::TimedOut`
+    /// if the deadline expires.
+    pub fn run_with_timeout(
+        program: &str,
+        args: &[String],
+        timeout: Duration,
+    ) -> Result<CommandOutput, MultiBoxError> {
+        let mut cmd = Command::new(program);
+        cmd.args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        // SAFETY: `setpgid(0, 0)` is async-signal-safe and isolates the child in its own
+        // process group so `killpg(SIGKILL)` reaps the child and any grandchildren on timeout.
+        unsafe {
+            cmd.pre_exec(|| {
+                if libc::setpgid(0, 0) < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let mut child = cmd
+            .spawn()
+            .map_err(|err| MultiBoxError::io(format!("spawn '{program}'"), err))?;
+        let pid = child.id();
+
+        let stdout_handle = child.stdout.take().map(|mut reader| {
+            thread::spawn(move || {
+                let mut buf = Vec::new();
+                let _ = reader
+                    .by_ref()
+                    .take(MAX_COMMAND_OUTPUT_BYTES as u64)
+                    .read_to_end(&mut buf);
+                buf
+            })
+        });
+        let stderr_handle = child.stderr.take().map(|mut reader| {
+            thread::spawn(move || {
+                let mut buf = Vec::new();
+                let _ = reader
+                    .by_ref()
+                    .take(MAX_COMMAND_OUTPUT_BYTES as u64)
+                    .read_to_end(&mut buf);
+                buf
+            })
+        });
+
+        let deadline = Instant::now() + timeout;
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(st)) => break Some(st),
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        break None;
+                    }
+                    let rem = deadline.saturating_duration_since(Instant::now());
+                    thread::sleep(rem.min(Duration::from_millis(10)));
+                }
+                Err(err) => {
+                    kill_child_process_group(pid, &mut child);
+                    let _ = stdout_handle.map(thread::JoinHandle::join);
+                    let _ = stderr_handle.map(thread::JoinHandle::join);
+                    return Err(MultiBoxError::io(format!("wait '{program}'"), err));
+                }
+            }
+        };
+
+        let Some(status) = status else {
+            kill_child_process_group(pid, &mut child);
+            let _ = stdout_handle.map(thread::JoinHandle::join);
+            let _ = stderr_handle.map(thread::JoinHandle::join);
+            return Err(MultiBoxError::io(
+                format!("command '{program}' timed out after {}ms", timeout.as_millis()),
+                io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!("command '{program}' exceeded timeout"),
+                ),
+            ));
+        };
+
+        let stdout = stdout_handle
+            .and_then(|h| h.join().ok())
+            .unwrap_or_default();
+        let stderr = stderr_handle
+            .and_then(|h| h.join().ok())
+            .unwrap_or_default();
+        Ok(CommandOutput {
+            status_code: status.code().unwrap_or(-1),
+            stdout,
+            stderr,
+        })
+    }
+}
+
+fn kill_child_process_group(pid: u32, child: &mut std::process::Child) {
+    if let Ok(pgid) = i32::try_from(pid) {
+        if pgid > 1 {
+            // SAFETY: `pgid > 1` is the child's own process group created via `setpgid(0, 0)`.
+            unsafe {
+                let _ = libc::killpg(pgid, libc::SIGKILL);
+            }
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
 impl CommandRunner for SystemCommandRunner {
     fn run(&self, program: &str, args: &[String]) -> Result<CommandOutput, MultiBoxError> {
-        let out = Command::new(program)
-            .args(args)
-            .output()
-            .map_err(|err| MultiBoxError::io(format!("spawn '{program}'"), err))?;
-        Ok(CommandOutput {
-            status_code: out.status.code().unwrap_or(-1),
-            stdout: out.stdout,
-            stderr: out.stderr,
-        })
+        Self::run_with_timeout(program, args, DEFAULT_COMMAND_TIMEOUT)
     }
 }
 
@@ -825,7 +984,11 @@ impl ArtifactPuller {
         // 3. Pull into a `0700` host cache dir staging file via SFTP `scp` over the live ControlMaster.
         let cache_root = ensure_hardened_dir(&self.cache_root)?;
         let host_cache_dir = ensure_hardened_dir(&cache_root.join(host_id))?;
-        let final_path = host_cache_dir.join(&expected_sha);
+        let final_name = match validated_artifact_extension(&artifact.path) {
+            Some(ext) => format!("{expected_sha}.{ext}"),
+            None => expected_sha.clone(),
+        };
+        let final_path = host_cache_dir.join(final_name);
         let tmp_seq = PULL_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let staging_path = host_cache_dir.join(format!(
             ".pull-{}.{}.{tmp_seq}.tmp",
@@ -1025,6 +1188,13 @@ impl ArtifactPuller {
             control_master_checked: true,
         })
     }
+}
+
+fn validated_artifact_extension(remote_path: &str) -> Option<String> {
+    let path = Path::new(remote_path);
+    owo_ctl::artifacts::artifact_kind_from_path(path)?;
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    (!ext.is_empty() && ext.bytes().all(|b| b.is_ascii_lowercase())).then_some(ext)
 }
 
 fn validate_local_upload_file(path: &Path) -> Result<(String, u64, String), MultiBoxError> {

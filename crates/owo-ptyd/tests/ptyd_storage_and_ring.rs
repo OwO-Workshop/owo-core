@@ -50,55 +50,62 @@ fn ptyd_db_enforces_0600_wal_fullfsync_migrations_bak_and_rollback() -> TestResu
     let dir = ScratchDir::new("db-mig")?;
     let db_path = dir.path().join("ptyd.db");
 
-    // 1. Fresh genesis open enforces 0600, WAL, fullfsync=ON, header user_version=1, db-versions.json.
-    let (store_v1, out_v1) = PtydStore::open(&db_path)?;
-    assert_eq!(out_v1.previous_version, 0);
-    assert_eq!(out_v1.current_version, PTYD_DB_SCHEMA_VERSION);
-    assert_eq!(out_v1.applied_versions, vec![1]);
-    assert!(out_v1.pre_migration_backup.is_none());
-    assert!(out_v1.lkg_path.as_ref().is_some_and(|p| p.exists()));
+    // 1. Fresh genesis open enforces 0600, WAL, fullfsync=ON, header user_version=PTYD_DB_SCHEMA_VERSION, db-versions.json.
+    let (store_cur, out_cur) = PtydStore::open(&db_path)?;
+    assert_eq!(out_cur.previous_version, 0);
+    assert_eq!(out_cur.current_version, PTYD_DB_SCHEMA_VERSION);
+    assert_eq!(out_cur.applied_versions, vec![1, 2]);
+    assert!(out_cur.pre_migration_backup.is_none());
+    assert!(out_cur.lkg_path.as_ref().is_some_and(|p| p.exists()));
 
     let db_mode = fs::symlink_metadata(&db_path)?.permissions().mode() & 0o777;
     assert_eq!(db_mode, 0o600, "ptyd.db must be 0600");
 
     let journal: String =
-        store_v1
+        store_cur
             .connection()
             .pragma_query_value(None, "journal_mode", |r| r.get(0))?;
     assert!(journal.eq_ignore_ascii_case("wal"));
     let fullfsync: i64 =
-        store_v1
+        store_cur
             .connection()
             .pragma_query_value(None, "fullfsync", |r| r.get(0))?;
     assert_eq!(fullfsync, 1, "fullfsync must be ON");
-    assert_eq!(read_sqlite_header_user_version(&db_path)?, 1);
+    assert_eq!(
+        read_sqlite_header_user_version(&db_path)?,
+        PTYD_DB_SCHEMA_VERSION
+    );
 
-    let folder = store_v1.create_folder("f-work", "Work", 1)?;
+    let folder = store_cur.create_folder("f-work", "Work", 1)?;
     assert_eq!(folder.name, "Work");
-    drop(store_v1);
+    drop(store_cur);
 
-    // 2. Upgrade v1 -> v2 creates 0600 VACUUM INTO .pre-v2.bak & updates db-versions.json.
-    let v1 = ptyd_db_migrations()[0];
-    let v2_migrations = [
-        v1,
-        Migration {
-            version: 2,
-            name: "add_session_notes_col",
-            sql: "ALTER TABLE sessions ADD COLUMN notes TEXT;",
-        },
-    ];
-    let (store_v2, out_v2) = PtydStore::open_with_migrations(&db_path, &v2_migrations)?;
-    assert_eq!(out_v2.previous_version, 1);
-    assert_eq!(out_v2.current_version, 2);
-    assert_eq!(out_v2.applied_versions, vec![2]);
+    // 2. Upgrade current -> next creates 0600 VACUUM INTO .pre-v<next>.bak & updates db-versions.json.
+    let next_ver = PTYD_DB_SCHEMA_VERSION + 1;
+    let mut next_migrations = ptyd_db_migrations().to_vec();
+    next_migrations.push(Migration {
+        version: next_ver,
+        name: "add_session_notes_col",
+        sql: "ALTER TABLE sessions ADD COLUMN notes TEXT;",
+    });
+    let (store_next, out_next) = PtydStore::open_with_migrations(&db_path, &next_migrations)?;
+    assert_eq!(out_next.previous_version, PTYD_DB_SCHEMA_VERSION);
+    assert_eq!(out_next.current_version, next_ver);
+    assert_eq!(out_next.applied_versions, vec![next_ver]);
 
-    let expected_bak = pre_migration_backup_path(&db_path, 2);
-    assert_eq!(out_v2.pre_migration_backup.as_deref(), Some(expected_bak.as_path()));
+    let expected_bak = pre_migration_backup_path(&db_path, next_ver);
+    assert_eq!(
+        out_next.pre_migration_backup.as_deref(),
+        Some(expected_bak.as_path())
+    );
     assert!(expected_bak.exists());
     let bak_mode = fs::symlink_metadata(&expected_bak)?.permissions().mode() & 0o777;
     assert_eq!(bak_mode, 0o600, "pre-migration .bak must be 0600");
-    assert_eq!(read_sqlite_header_user_version(&expected_bak)?, 1);
-    assert_eq!(read_sqlite_header_user_version(&db_path)?, 2);
+    assert_eq!(
+        read_sqlite_header_user_version(&expected_bak)?,
+        PTYD_DB_SCHEMA_VERSION
+    );
+    assert_eq!(read_sqlite_header_user_version(&db_path)?, next_ver);
 
     let versions_path = dir.path().join(DB_VERSIONS_FILENAME);
     let versions_mode = fs::symlink_metadata(&versions_path)?.permissions().mode() & 0o777;
@@ -106,44 +113,73 @@ fn ptyd_db_enforces_0600_wal_fullfsync_migrations_bak_and_rollback() -> TestResu
     let ledger: BTreeMap<String, DbVersionRecord> =
         serde_json::from_str(&fs::read_to_string(&versions_path)?)?;
     let rec = ledger.get("ptyd.db").ok_or("missing ptyd.db entry")?;
-    assert_eq!(rec.user_version, 2);
+    assert_eq!(rec.user_version, next_ver);
     assert_eq!(
         rec.pre_migration_backup.as_deref(),
-        Some("ptyd.db.pre-v2.bak")
+        Some(format!("ptyd.db.pre-v{next_ver}.bak").as_str())
     );
-    drop(store_v2);
+    drop(store_next);
 
-    // 3. Opening a v2 DB with a v1 binary MUST fail closed with SchemaDowngrade.
+    // 3. Opening a newer DB with an older binary MUST fail closed with SchemaDowngrade.
     let downgrade_err = PtydStore::open(&db_path)
         .err()
-        .ok_or("expected SchemaDowngrade when v1 opens v2 DB")?;
+        .ok_or("expected SchemaDowngrade when current binary opens next_ver DB")?;
     assert!(matches!(
         downgrade_err,
         DbError::SchemaDowngrade {
-            current_version: 2,
-            supported_version: 1,
+            current_version,
+            supported_version,
             ..
-        }
+        } if current_version == next_ver && supported_version == PTYD_DB_SCHEMA_VERSION
     ));
     assert_eq!(downgrade_err.error_code(), ErrorCode::UnsupportedVersion);
 
-    // 4. Restore pre-migration v1 backup and verify data, header, and refreshed v1 `.lkg`.
-    let restored = restore_pre_migration_backup(&db_path, 2)?;
-    assert_eq!(restored.restored_version, 1);
-    assert_eq!(read_sqlite_header_user_version(&db_path)?, 1);
+    // 4. Restore pre-migration backup and verify data, header, and refreshed `.lkg`.
+    let restored = restore_pre_migration_backup(&db_path, next_ver)?;
+    assert_eq!(restored.restored_version, PTYD_DB_SCHEMA_VERSION);
+    assert_eq!(
+        read_sqlite_header_user_version(&db_path)?,
+        PTYD_DB_SCHEMA_VERSION
+    );
     let (reopened, _) = PtydStore::open(&db_path)?;
     assert_eq!(reopened.list_folders()?.len(), 1);
     drop(reopened);
 
-    // 5. Corrupt ptyd.db and verify .lkg recovery quarantines bad file and restores v1 DB
-    // (NOT stale v2, so a rolled-back v1 binary can reopen without SchemaDowngrade).
+    // 5. Corrupt ptyd.db and verify .lkg recovery quarantines bad file and restores current DB
+    // (NOT stale next_ver, so a rolled-back binary can reopen without SchemaDowngrade).
     fs::write(&db_path, b"not-a-valid-sqlite-database")?;
     let lkg_report = recover_from_lkg(&db_path)?;
-    assert_eq!(lkg_report.restored_version, 1);
+    assert_eq!(lkg_report.restored_version, PTYD_DB_SCHEMA_VERSION);
     assert!(lkg_report.quarantine_path.as_ref().is_some_and(|p| p.exists()));
     let (after_lkg, _) = PtydStore::open(&db_path)?;
     assert_eq!(after_lkg.list_folders()?.len(), 1);
     drop(after_lkg);
+
+    // 5b. Verify real v1 -> v2 upgrade creates .pre-v2.bak and preserves legacy rows.
+    let v1_path = dir.path().join("legacy-v1.db");
+    let (v1_store, v1_out) = PtydStore::open_with_migrations(&v1_path, &ptyd_db_migrations()[..1])?;
+    assert_eq!(v1_out.current_version, 1);
+    v1_store.connection().execute(
+        "INSERT INTO sessions (
+            session_id, title, host_id, transport, command, cols, rows, status,
+            scrollback, created_ts_ms, updated_ts_ms
+         ) VALUES ('legacy-1', 'Legacy', 'local', 'local', '/bin/sh -l', 80, 24, 'running', x'', 1, 1)",
+        [],
+    )?;
+    drop(v1_store);
+    let (upgraded, up_out) = PtydStore::open(&v1_path)?;
+    assert_eq!(up_out.previous_version, 1);
+    assert_eq!(up_out.current_version, 2);
+    assert_eq!(up_out.applied_versions, vec![2]);
+    assert!(pre_migration_backup_path(&v1_path, 2).exists());
+    let legacy = upgraded
+        .get_session("legacy-1")?
+        .ok_or("legacy session missing after v1->v2 migration")?;
+    assert_eq!(legacy.command, "/bin/sh -l");
+    assert_eq!(legacy.ssh_target, None);
+    assert_eq!(legacy.program, None);
+    assert_eq!(legacy.args, None);
+    drop(upgraded);
 
     // 6. Symlink refusal on DB path.
     let real_target = dir.path().join("target.db");
@@ -183,6 +219,9 @@ fn folders_inline_rename_and_safe_ungroup_deletion_preserve_sessions() -> TestRe
         rows: 40,
         provider: Some("claude".into()),
         auth_profile: Some("work".into()),
+        ssh_target: None,
+        program: Some("/bin/sh".into()),
+        args: Some(Vec::new()),
     })?;
     let s2 = store.create_session(&NewSessionRecord {
         session_id: "s-2".into(),
@@ -196,6 +235,9 @@ fn folders_inline_rename_and_safe_ungroup_deletion_preserve_sessions() -> TestRe
         rows: 24,
         provider: None,
         auth_profile: None,
+        ssh_target: Some("dev@mini".into()),
+        program: Some("ssh".into()),
+        args: Some(vec!["dev@mini".into()]),
     })?;
     let _s3 = store.create_session(&NewSessionRecord {
         session_id: "s-3".into(),
@@ -209,6 +251,9 @@ fn folders_inline_rename_and_safe_ungroup_deletion_preserve_sessions() -> TestRe
         rows: 24,
         provider: None,
         auth_profile: None,
+        ssh_target: None,
+        program: Some("/bin/sh".into()),
+        args: Some(Vec::new()),
     })?;
     assert_eq!(s1.folder_id.as_deref(), Some("grp-1"));
     assert_eq!(s2.folder_id.as_deref(), Some("grp-1"));

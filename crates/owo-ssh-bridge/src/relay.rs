@@ -5,9 +5,15 @@ use std::net::Shutdown;
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
-use std::process::{ChildStdin, Command, Stdio};
-use std::sync::Mutex;
-use std::time::Duration;
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Condvar, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+/// Bounded grace period to wait for remote SSH stdout EOF after the local `owod.sock`
+/// closes before terminating the SSH child cleanly so the relay never hangs.
+pub const DEFAULT_SSH_CHILD_EOF_GRACE: Duration = Duration::from_secs(2);
 
 use owo_ctl::{
     is_launchd_socket_activation_peer, read_wire_frame, verify_client_peer_with_policy,
@@ -99,7 +105,14 @@ where
     let policy = config.auth.to_peer_auth_policy()?;
     let (stream, peer) = connect_authenticated_owod(socket_path, connect_timeout, &config.auth)?;
     clear_stream_timeouts(&stream)?;
-    run_stdio_bridge_internal(config, stream, Some((peer, policy)), stdio_in, stdio_out)
+    run_stdio_bridge_internal(
+        config,
+        stream,
+        Some((peer, policy)),
+        stdio_in,
+        stdio_out,
+        None,
+    )
 }
 
 /// Runs a full-duplex concurrent bridge between an already-authenticated local `owod.sock`
@@ -114,7 +127,13 @@ where
     R: Read + Send,
     W: StdioWriter,
 {
-    run_stdio_bridge_internal(config, local_stream, None, stdio_in, stdio_out)
+    run_stdio_bridge_internal(config, local_stream, None, stdio_in, stdio_out, None)
+}
+
+struct ChildEofWatchdog<'a> {
+    child: &'a Mutex<Child>,
+    grace: Duration,
+    killed: &'a AtomicBool,
 }
 
 fn run_stdio_bridge_internal<R, W>(
@@ -123,6 +142,7 @@ fn run_stdio_bridge_internal<R, W>(
     launchd_check: Option<(VerifiedPeer, PeerAuthPolicy)>,
     mut stdio_in: R,
     stdio_out: W,
+    child_watchdog: Option<ChildEofWatchdog<'_>>,
 ) -> Result<BridgeStats, BridgeError>
 where
     R: Read + Send,
@@ -134,6 +154,7 @@ where
     let mut local_reader = split.reader;
     let local_writer = Mutex::new(split.writer);
     let stdio_writer = Mutex::new(Some(stdio_out));
+    let stdio_done = (Mutex::new(false), Condvar::new());
 
     let mut pending_launchd_policy = launchd_check.and_then(|(peer, policy)| {
         is_launchd_socket_activation_peer(peer.euid, peer.pid).then_some(policy)
@@ -141,97 +162,126 @@ where
 
     let (stdio_res, local_res) = std::thread::scope(|scope| {
         let h_stdio = scope.spawn(|| -> Result<(), BridgeError> {
-            loop {
-                let frame = match read_wire_frame_or_eof(&mut stdio_in, max_frame_bytes) {
-                    Ok(Some(frame)) => frame,
-                    Ok(None) => {
-                        shutdown_local(&local_writer, Shutdown::Write);
-                        return Ok(());
-                    }
-                    Err(err) => {
-                        abort_both(&local_writer, &stdio_writer);
-                        return Err(BridgeError::from(err));
-                    }
-                };
+            let result = (|| -> Result<(), BridgeError> {
+                loop {
+                    let frame = match read_wire_frame_or_eof(&mut stdio_in, max_frame_bytes) {
+                        Ok(Some(frame)) => frame,
+                        Ok(None) => {
+                            shutdown_local(&local_writer, Shutdown::Write);
+                            return Ok(());
+                        }
+                        Err(err) => {
+                            abort_both(&local_writer, &stdio_writer);
+                            return Err(BridgeError::from(err));
+                        }
+                    };
 
-                let actions = {
-                    let mut guard = engine
-                        .lock()
-                        .map_err(|_| BridgeError::Ctl(CtlError::LockPoisoned))?;
-                    guard.on_from_stdio(frame)
-                };
+                    let actions = {
+                        let mut guard = engine
+                            .lock()
+                            .map_err(|_| BridgeError::Ctl(CtlError::LockPoisoned))?;
+                        guard.on_from_stdio(frame)
+                    };
 
-                match actions {
-                    Ok(acts) => {
-                        if let Err(err) =
-                            dispatch_actions(acts, &local_writer, &stdio_writer, max_frame_bytes)
-                        {
+                    match actions {
+                        Ok(acts) => {
+                            if let Err(err) =
+                                dispatch_actions(acts, &local_writer, &stdio_writer, max_frame_bytes)
+                            {
+                                abort_both(&local_writer, &stdio_writer);
+                                return Err(err);
+                            }
+                        }
+                        Err(err) => {
                             abort_both(&local_writer, &stdio_writer);
                             return Err(err);
                         }
                     }
-                    Err(err) => {
-                        abort_both(&local_writer, &stdio_writer);
-                        return Err(err);
-                    }
                 }
+            })();
+            if let Ok(mut done) = stdio_done.0.lock() {
+                *done = true;
+                stdio_done.1.notify_all();
             }
+            result
         });
 
         let h_local = scope.spawn(|| -> Result<(), BridgeError> {
-            loop {
-                let frame = match read_wire_frame_or_eof(&mut local_reader, max_frame_bytes) {
-                    Ok(Some(frame)) => frame,
-                    Ok(None) => {
-                        close_stdio_writer(&stdio_writer);
-                        return Ok(());
-                    }
-                    Err(err) => {
-                        abort_both(&local_writer, &stdio_writer);
-                        return Err(BridgeError::from(err));
-                    }
-                };
+            let result = (|| -> Result<(), BridgeError> {
+                loop {
+                    let frame = match read_wire_frame_or_eof(&mut local_reader, max_frame_bytes) {
+                        Ok(Some(frame)) => frame,
+                        Ok(None) => {
+                            close_stdio_writer(&stdio_writer);
+                            return Ok(());
+                        }
+                        Err(err) => {
+                            abort_both(&local_writer, &stdio_writer);
+                            return Err(BridgeError::from(err));
+                        }
+                    };
 
-                // Cold `launchd` (`uid=0, pid=1`) post-handshake re-verification: once `owod`
-                // emits frame #1 (`hello` response), verify the spawned daemon's real
-                // `LOCAL_PEERTOKEN` + `Team-ID` BEFORE forwarding anything to stdio.
-                if let Some(policy) = pending_launchd_policy.take() {
-                    let refreshed =
-                        match verify_client_peer_with_policy(local_reader.as_raw_fd(), &policy) {
-                            Ok(peer) => peer,
-                            Err(err) => {
-                                abort_both(&local_writer, &stdio_writer);
-                                return Err(BridgeError::from(err));
-                            }
-                        };
-                    if let Err(err) = verify_post_launchd_peer(&refreshed, &policy) {
-                        abort_both(&local_writer, &stdio_writer);
-                        return Err(err);
-                    }
-                }
-
-                let actions = {
-                    let mut guard = engine
-                        .lock()
-                        .map_err(|_| BridgeError::Ctl(CtlError::LockPoisoned))?;
-                    guard.on_from_local(frame)
-                };
-
-                match actions {
-                    Ok(acts) => {
-                        if let Err(err) =
-                            dispatch_actions(acts, &local_writer, &stdio_writer, max_frame_bytes)
-                        {
+                    // Cold `launchd` (`uid=0, pid=1`) post-handshake re-verification: once `owod`
+                    // emits frame #1 (`hello` response), verify the spawned daemon's real
+                    // `LOCAL_PEERTOKEN` + `Team-ID` BEFORE forwarding anything to stdio.
+                    if let Some(policy) = pending_launchd_policy.take() {
+                        let refreshed =
+                            match verify_client_peer_with_policy(local_reader.as_raw_fd(), &policy)
+                            {
+                                Ok(peer) => peer,
+                                Err(err) => {
+                                    abort_both(&local_writer, &stdio_writer);
+                                    return Err(BridgeError::from(err));
+                                }
+                            };
+                        if let Err(err) = verify_post_launchd_peer(&refreshed, &policy) {
                             abort_both(&local_writer, &stdio_writer);
                             return Err(err);
                         }
                     }
-                    Err(err) => {
-                        abort_both(&local_writer, &stdio_writer);
-                        return Err(err);
+
+                    let actions = {
+                        let mut guard = engine
+                            .lock()
+                            .map_err(|_| BridgeError::Ctl(CtlError::LockPoisoned))?;
+                        guard.on_from_local(frame)
+                    };
+
+                    match actions {
+                        Ok(acts) => {
+                            if let Err(err) =
+                                dispatch_actions(acts, &local_writer, &stdio_writer, max_frame_bytes)
+                            {
+                                abort_both(&local_writer, &stdio_writer);
+                                return Err(err);
+                            }
+                        }
+                        Err(err) => {
+                            abort_both(&local_writer, &stdio_writer);
+                            return Err(err);
+                        }
+                    }
+                }
+            })();
+
+            // If the local socket closed or errored and remote stdout does not hit EOF within
+            // `grace`, terminate the SSH child cleanly so `h_stdio` never wedges forever.
+            if let Some(ref wd) = child_watchdog {
+                let hung = match stdio_done.0.lock() {
+                    Ok(guard) => stdio_done
+                        .1
+                        .wait_timeout_while(guard, wd.grace, |done| !*done)
+                        .map_or(true, |(g, _)| !*g),
+                    Err(_) => true,
+                };
+                if hung {
+                    wd.killed.store(true, Ordering::Release);
+                    if let Ok(mut child) = wd.child.lock() {
+                        let _ = child.kill();
                     }
                 }
             }
+            result
         });
 
         let r1 = h_stdio.join().unwrap_or_else(|_| {
@@ -277,13 +327,34 @@ pub fn spawn_and_run_ssh_bridge(
 ) -> Result<BridgeStats, BridgeError> {
     config.validate()?;
     let args = build_ssh_bridge_args(ssh_spec)?;
+    spawn_and_run_bridge_command(
+        local_socket_path,
+        connect_timeout,
+        config,
+        "ssh",
+        &args,
+        DEFAULT_SSH_CHILD_EOF_GRACE,
+    )
+}
+
+/// Spawns `program` with `args`, verifies `local_socket_path`, and relays full-duplex wire frames
+/// while enforcing a bounded `eof_grace` deadline to kill hung children when the local socket closes.
+pub fn spawn_and_run_bridge_command(
+    local_socket_path: &Path,
+    connect_timeout: Duration,
+    config: BridgeConfig,
+    program: &str,
+    args: &[String],
+    eof_grace: Duration,
+) -> Result<BridgeStats, BridgeError> {
+    config.validate()?;
     let policy = config.auth.to_peer_auth_policy()?;
     let (local_stream, peer) =
         connect_authenticated_owod(local_socket_path, connect_timeout, &config.auth)?;
     clear_stream_timeouts(&local_stream)?;
 
-    let mut child = Command::new("ssh")
-        .args(&args)
+    let mut child = Command::new(program)
+        .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
@@ -305,19 +376,36 @@ pub fn spawn_and_run_ssh_bridge(
         ));
     };
 
+    let child_mutex = Mutex::new(child);
+    let killed_by_watchdog = AtomicBool::new(false);
     let relay_res = run_stdio_bridge_internal(
         config,
         local_stream,
         Some((peer, policy)),
         child_stdout,
         child_stdin,
+        Some(ChildEofWatchdog {
+            child: &child_mutex,
+            grace: eof_grace,
+            killed: &killed_by_watchdog,
+        }),
     );
+
+    let mut child = child_mutex
+        .into_inner()
+        .map_err(|_| BridgeError::Ctl(CtlError::LockPoisoned))?;
 
     match relay_res {
         Ok(stats) => {
-            let status = child.wait().map_err(|err| {
-                BridgeError::Process(format!("failed waiting on ssh child: {err}"))
-            })?;
+            if killed_by_watchdog.load(Ordering::Acquire) {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(BridgeError::Process(
+                    "ssh bridge child did not close stdout after local disconnect; terminated"
+                        .into(),
+                ));
+            }
+            let status = wait_child_bounded(&mut child, eof_grace)?;
             if !status.success() {
                 return Err(BridgeError::Process(format!(
                     "ssh bridge child exited with status {status}"
@@ -329,6 +417,33 @@ pub fn spawn_and_run_ssh_bridge(
             let _ = child.kill();
             let _ = child.wait();
             Err(relay_err)
+        }
+    }
+}
+
+fn wait_child_bounded(
+    child: &mut Child,
+    grace: Duration,
+) -> Result<std::process::ExitStatus, BridgeError> {
+    let deadline = Instant::now() + grace;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Ok(status),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    return child.wait().map_err(|err| {
+                        BridgeError::Process(format!("failed reaping killed ssh child: {err}"))
+                    });
+                }
+                let rem = deadline.saturating_duration_since(Instant::now());
+                thread::sleep(rem.min(Duration::from_millis(10)));
+            }
+            Err(err) => {
+                return Err(BridgeError::Process(format!(
+                    "failed waiting on ssh child: {err}"
+                )));
+            }
         }
     }
 }
