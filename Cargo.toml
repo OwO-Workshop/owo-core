@@ -12,6 +12,7 @@ members = [
     "crates/owo-stats",
     "crates/owo-updater",
     "crates/owo-mux",
+    "crates/owo-ghostty-vt",
     "crates/owo-ssh-bridge",
 ]
 

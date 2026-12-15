@@ -1080,6 +1080,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "owo-ghostty-vt"
+version = "2.0.0"
+dependencies = [
+ "alacritty_terminal",
+ "owo-ctl",
+]
+
+[[package]]
 name = "owo-hw-broker"
 version = "2.0.0"
 dependencies = [
