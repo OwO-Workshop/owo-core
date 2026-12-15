@@ -10,6 +10,9 @@
 
 use std::ops::Range;
 
+use crate::palette::ResolvedTheme;
+use crate::render_target::{ColorRgba, Rect, RenderScene, SceneQuad, SceneText, TextAlign};
+
 /// Clamps `idx` to a valid UTF-8 character boundary within `0..=s.len()`.
 #[must_use]
 pub fn clamp_utf8_cursor(s: &str, idx: usize) -> usize {
@@ -1165,6 +1168,203 @@ pub fn format_dropped_file_paths(paths: &[String]) -> String {
         }
     }
     out
+}
+
+/// Layout parameters for rendering a reusable [`TextEditor`] inside modals or side panels.
+#[derive(Debug, Clone, Copy)]
+pub struct TextEditorRenderSpec<'a> {
+    pub id_prefix: &'a str,
+    pub placeholder: &'a str,
+    pub rect: Rect,
+    pub font_size: f64,
+    pub line_height: f64,
+    pub cell_width: f64,
+    pub max_visible_lines: usize,
+    pub focused: bool,
+    pub z_layer: u8,
+}
+
+/// Computes `(layout, start_row, end_row, max_cols)` for a [`TextEditor`] inside `text_w`.
+#[must_use]
+pub fn text_editor_visible_window(
+    editor: &TextEditor,
+    text_w: f64,
+    cell_width: f64,
+    max_visible_lines: usize,
+) -> (WrappedLayout, usize, usize, usize) {
+    let max_cols = ((text_w.max(0.0) / cell_width.max(1.0)).floor() as usize).max(1);
+    let max_lines = max_visible_lines.max(1);
+    let layout = editor.layout(max_cols);
+    let total = layout.line_count();
+    let (caret_row, _) = layout.byte_to_visual(editor.cursor());
+    let end_row = if total <= max_lines {
+        total
+    } else {
+        (caret_row + 1).max(max_lines).min(total)
+    };
+    let start_row = end_row.saturating_sub(max_lines);
+    (layout, start_row, end_row, max_cols)
+}
+
+/// Maps a logical viewport point inside `text_rect` to `(visual_row, visual_col, max_cols)`.
+#[must_use]
+pub fn text_editor_point_to_visual(
+    editor: &TextEditor,
+    text_rect: Rect,
+    line_height: f64,
+    cell_width: f64,
+    max_visible_lines: usize,
+    pt: (f64, f64),
+) -> (usize, usize, usize) {
+    let (layout, start_row, _end_row, max_cols) =
+        text_editor_visible_window(editor, text_rect.width, cell_width, max_visible_lines);
+    let rel_row = if pt.1 <= text_rect.y || line_height <= 0.0 {
+        0
+    } else {
+        ((pt.1 - text_rect.y) / line_height).floor() as usize
+    };
+    let vis_row = (start_row + rel_row).min(layout.line_count().saturating_sub(1));
+    let vis_col = if pt.0 <= text_rect.x || cell_width <= 0.0 {
+        0
+    } else {
+        ((pt.0 - text_rect.x) / cell_width).round() as usize
+    };
+    (vis_row, vis_col, max_cols)
+}
+
+/// Renders wrapped multi-line text, selection highlights, placeholder, and caret for any
+/// [`TextEditor`] (shared by Helper modal and Contextual Agent inputs).
+pub fn append_text_editor_visuals(
+    editor: &TextEditor,
+    spec: &TextEditorRenderSpec<'_>,
+    theme: &ResolvedTheme,
+    scene: &mut RenderScene,
+) {
+    let t = &theme.tokens;
+    let text_x = spec.rect.x;
+    let text_y = spec.rect.y;
+    let text_w = spec.rect.width;
+    let text_bottom = spec.rect.bottom();
+    let text_right = spec.rect.right();
+    if text_w < 8.0 || spec.rect.height < 8.0 {
+        return;
+    }
+
+    if editor.is_empty() {
+        scene.push_text(SceneText {
+            id: spec.id_prefix.to_owned(),
+            x: text_x,
+            y: text_y,
+            width: text_w,
+            height: spec.line_height.min(spec.rect.height),
+            text: spec.placeholder.to_owned(),
+            font_size: spec.font_size,
+            bold: false,
+            color: t.muted,
+            align: TextAlign::Left,
+            z_layer: spec.z_layer,
+        });
+        if spec.focused {
+            let caret_h = (spec.line_height - 3.0).clamp(8.0, spec.rect.height);
+            scene.push_quad(
+                SceneQuad::new(
+                    format!("{}_caret", spec.id_prefix),
+                    "decoration",
+                    text_x,
+                    text_y + 1.5,
+                    2.0,
+                    caret_h,
+                    t.accent,
+                )
+                .with_z_layer(spec.z_layer),
+            );
+        }
+        return;
+    }
+
+    let (layout, start_row, end_row, _max_cols) =
+        text_editor_visible_window(editor, text_w, spec.cell_width, spec.max_visible_lines);
+
+    if let Some(sel_range) = editor.selection_range() {
+        let sel_color = ColorRgba::rgba(t.accent.r, t.accent.g, t.accent.b, 90);
+        for (vrow, start_col, end_col) in layout.selection_spans(sel_range) {
+            if vrow < start_row || vrow >= end_row || end_col <= start_col {
+                continue;
+            }
+            let vis_idx = vrow - start_row;
+            let sel_y = text_y + (vis_idx as f64) * spec.line_height + 1.0;
+            if sel_y + 6.0 > text_bottom {
+                break;
+            }
+            let sel_x = text_x + (start_col as f64) * spec.cell_width;
+            let sel_w = (((end_col - start_col) as f64) * spec.cell_width)
+                .min((text_right - sel_x).max(0.0));
+            let sel_h = (spec.line_height - 2.0).min((text_bottom - sel_y).max(0.0));
+            if sel_w > 0.0 && sel_h > 0.0 {
+                scene.push_quad(
+                    SceneQuad::new(
+                        format!("{}_sel_{vis_idx}", spec.id_prefix),
+                        "decoration",
+                        sel_x,
+                        sel_y,
+                        sel_w,
+                        sel_h,
+                        sel_color,
+                    )
+                    .with_z_layer(spec.z_layer),
+                );
+            }
+        }
+    }
+
+    let visible = layout.lines().get(start_row..end_row).unwrap_or_default();
+    for (idx, line) in visible.iter().enumerate() {
+        let line_y = text_y + (idx as f64) * spec.line_height;
+        if line_y + 6.0 > text_bottom {
+            break;
+        }
+        scene.push_text(SceneText {
+            id: if idx == 0 {
+                spec.id_prefix.to_owned()
+            } else {
+                format!("{}_{idx}", spec.id_prefix)
+            },
+            x: text_x,
+            y: line_y,
+            width: text_w,
+            height: spec.line_height,
+            text: line.display.clone(),
+            font_size: spec.font_size,
+            bold: false,
+            color: t.text,
+            align: TextAlign::Left,
+            z_layer: spec.z_layer,
+        });
+    }
+
+    if spec.focused {
+        let (caret_row, caret_col) = layout.byte_to_visual(editor.cursor());
+        let max_vis_idx = spec.max_visible_lines.saturating_sub(1);
+        let vis_row = caret_row.saturating_sub(start_row).min(max_vis_idx);
+        let caret_x =
+            (text_x + (caret_col as f64) * spec.cell_width).min((text_right - 2.0).max(text_x));
+        let caret_y = text_y + (vis_row as f64) * spec.line_height + 1.5;
+        let caret_h = (spec.line_height - 3.0).clamp(8.0, (text_bottom - caret_y).max(0.0));
+        if caret_y + 6.0 <= text_bottom && caret_h > 0.0 {
+            scene.push_quad(
+                SceneQuad::new(
+                    format!("{}_caret", spec.id_prefix),
+                    "decoration",
+                    caret_x,
+                    caret_y,
+                    2.0,
+                    caret_h,
+                    t.accent,
+                )
+                .with_z_layer(spec.z_layer),
+            );
+        }
+    }
 }
 
 #[cfg(test)]

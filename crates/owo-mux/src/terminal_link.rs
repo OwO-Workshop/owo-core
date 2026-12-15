@@ -1,6 +1,7 @@
 //! Terminal link recognition is passive. Only the Control owner resolves a file or launches an app.
 use crate::shell::BoringShell;
 use crate::terminal_pane::{parse_osc7_cwd, validate_hyperlink_uri, Vt100Screen};
+use crate::terminal_vt::HyperlinkTarget;
 use std::path::Path;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -88,7 +89,7 @@ fn token(line: &str, offset: usize) -> Option<String> {
 
 #[derive(Debug, PartialEq, Eq)]
 enum LinkSpan {
-    Osc8(alacritty_terminal::term::cell::Hyperlink),
+    Osc8(HyperlinkTarget),
     Token {
         first_abs_row: usize,
         start: usize,
@@ -100,7 +101,7 @@ enum LinkSpan {
 impl LinkSpan {
     fn into_text(self) -> String {
         match self {
-            Self::Osc8(link) => link.uri().to_owned(),
+            Self::Osc8(link) => link.uri,
             Self::Token { text, .. } => text,
         }
     }
@@ -108,9 +109,13 @@ impl LinkSpan {
 
 impl Vt100Screen {
     fn row_soft_wraps(&self, abs_row: usize) -> bool {
-        self.row_cells_at_abs(abs_row)
-            .and_then(|line| line.last().copied())
-            .is_some_and(|c| c.soft_wrap)
+        let mut last_soft_wrap = false;
+        if !self.visit_abs_row(abs_row, &mut |cell| {
+            last_soft_wrap = cell.attrs.soft_wrap;
+        }) {
+            return false;
+        }
+        last_soft_wrap
     }
 
     fn link_span_at(&self, row: u16, col: u16) -> Option<LinkSpan> {
@@ -130,23 +135,30 @@ impl Vt100Screen {
         let mut offset = None;
         let mut last_char_offset = 0usize;
         for r in first..=first + 256 {
-            for (i, c) in self.row_cells_at_abs(r)?.iter().enumerate() {
+            let mut soft_wrapped = false;
+            let found = self.visit_abs_row(r, &mut |cell| {
+                let i = usize::from(cell.col);
+                let is_spacer = cell.width == 0;
                 if r == row && i == col {
-                    offset = Some(if c.wide_continuation {
+                    offset = Some(if is_spacer {
                         last_char_offset
                     } else {
                         line.len()
                     });
                 }
-                if !c.wide_continuation {
+                if !is_spacer {
                     last_char_offset = line.len();
-                    line.push(c.ch);
+                    line.push(cell.ch);
                 }
+                soft_wrapped = cell.attrs.soft_wrap;
+            });
+            if !found {
+                return None;
             }
             if line.len() > 16384 {
                 return None;
             }
-            if !self.row_soft_wraps(r) {
+            if !soft_wrapped {
                 let (start, end, text) = token_span(&line, offset?)?;
                 return Some(LinkSpan::Token {
                     first_abs_row: first,

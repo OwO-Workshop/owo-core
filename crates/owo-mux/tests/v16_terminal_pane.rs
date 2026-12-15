@@ -184,7 +184,7 @@ fn vt100_scrollback_offset_navigation_and_clamping() -> TestResult {
     // Clamp at max scrollback and scroll down past 0
     screen.scroll_lines(10_000);
     let max_offset = screen.scroll_offset();
-    assert_eq!(max_offset, screen.scrollback().len());
+    assert_eq!(max_offset, screen.scrollback_len());
     let top_rows = screen.visible_viewport_rows();
     let top_text: String = top_rows[0].iter().map(|c| c.ch).collect();
     assert!(top_text.starts_with("line-01"), "got '{top_text}'");
@@ -1122,7 +1122,7 @@ fn vt100_alternate_screen_save_restore_scrollback_isolation_and_resize() -> Test
     term.screen_mut()
         .feed_bytes(b"sb-0\r\nsb-1\r\nmain-0\r\n\x1b[32mmain-1\x1b[0m\r\nmain-2");
     assert!(!term.screen().in_alternate_screen());
-    let sb_before = term.screen().scrollback().len();
+    let sb_before = term.screen().scrollback_len();
     assert_eq!(sb_before, 2);
     let main_lines_before = term.screen().visible_lines();
     let main_cursor_before = term.screen().cursor();
@@ -1162,7 +1162,7 @@ fn vt100_alternate_screen_save_restore_scrollback_isolation_and_resize() -> Test
     // Heavy TUI line feeds inside alt screen must NEVER pollute primary scrollback.
     term.screen_mut()
         .feed_bytes(b"\r\ntui-1\r\ntui-2\r\ntui-3\r\ntui-4\r\ntui-5\r\n");
-    assert_eq!(term.screen().scrollback().len(), sb_before);
+    assert_eq!(term.screen().scrollback_len(), sb_before);
     term.scroll_lines(5);
     assert_eq!(
         term.scroll_offset(),
@@ -1175,7 +1175,7 @@ fn vt100_alternate_screen_save_restore_scrollback_isolation_and_resize() -> Test
     let _ = term.resize(24, 4)?;
     term.screen_mut().feed_bytes(b"\x1b[?1049l");
     assert!(!term.screen().in_alternate_screen());
-    assert_eq!(term.screen().scrollback().len(), sb_before - 1);
+    assert_eq!(term.screen().scrollback_len(), sb_before - 1);
     assert_eq!(term.screen().cursor(), (3, main_cursor_before.1));
     assert_eq!(term.screen().line_text(0).as_deref(), Some("sb-1"));
     assert_eq!(
@@ -1192,7 +1192,7 @@ fn vt100_alternate_screen_save_restore_scrollback_isolation_and_resize() -> Test
     );
 
     // Also verify ?1047h/l and ?47h/l enter/leave alt screen cleanly without polluting scrollback.
-    let sb_after_reflow = term.screen().scrollback().len();
+    let sb_after_reflow = term.screen().scrollback_len();
     for (enter, leave) in [
         (b"\x1b[?1047h".as_slice(), b"\x1b[?1047l".as_slice()),
         (b"\x1b[?47h".as_slice(), b"\x1b[?47l".as_slice()),
@@ -1201,7 +1201,7 @@ fn vt100_alternate_screen_save_restore_scrollback_isolation_and_resize() -> Test
         assert!(term.screen().in_alternate_screen());
         term.screen_mut()
             .feed_bytes(b"alt-a\r\nalt-b\r\nalt-c\r\nalt-d\r\nalt-e\r\n");
-        assert_eq!(term.screen().scrollback().len(), sb_after_reflow);
+        assert_eq!(term.screen().scrollback_len(), sb_after_reflow);
         term.screen_mut().feed_bytes(leave);
         assert!(!term.screen().in_alternate_screen());
         assert_eq!(term.screen().line_text(0).as_deref(), Some("sb-1"));

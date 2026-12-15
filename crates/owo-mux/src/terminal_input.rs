@@ -1,9 +1,9 @@
 //! Ghostty/iTerm2-compatible terminal keyboard, mouse, and focus sequence encoder.
 //!
 //! Translates logical key, focus, and pointer events into VT/xterm/Kitty escape sequences
-//! based on the active `alacritty_terminal::term::TermMode` flags.
+//! based on the active OwO [`TermModes`] flags.
 
-use alacritty_terminal::term::TermMode;
+use crate::terminal_vt::TermModes;
 
 /// Modifier bitmask carried by keyboard and mouse events routed to a PTY.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -184,11 +184,11 @@ fn format_csi_u(
     mods: TerminalModifiers,
     kind: TerminalKeyEventKind,
     text_cp: Option<u32>,
-    mode: TermMode,
+    mode: TermModes,
 ) -> Vec<u8> {
-    let kitty_events = mode.contains(TermMode::REPORT_EVENT_TYPES);
-    let kitty_alternates = mode.contains(TermMode::REPORT_ALTERNATE_KEYS);
-    let kitty_text = mode.contains(TermMode::REPORT_ASSOCIATED_TEXT);
+    let kitty_events = mode.contains(TermModes::REPORT_EVENT_TYPES);
+    let kitty_alternates = mode.contains(TermModes::REPORT_ALTERNATE_KEYS);
+    let kitty_text = mode.contains(TermModes::REPORT_ASSOCIATED_TEXT);
 
     let mut out = format!("\x1b[{codepoint}");
     if kitty_alternates && mods.shift {
@@ -234,9 +234,9 @@ fn format_csi_tilde(
     num: u8,
     mods: TerminalModifiers,
     kind: TerminalKeyEventKind,
-    mode: TermMode,
+    mode: TermModes,
 ) -> Vec<u8> {
-    let kitty_events = mode.contains(TermMode::REPORT_EVENT_TYPES);
+    let kitty_events = mode.contains(TermModes::REPORT_EVENT_TYPES);
     let mod_param = mods.csi_param();
     let event_suffix = if kitty_events && kind != TerminalKeyEventKind::Press {
         Some(match kind {
@@ -261,9 +261,9 @@ fn format_csi_letter(
     ss3_when_plain: bool,
     mods: TerminalModifiers,
     kind: TerminalKeyEventKind,
-    mode: TermMode,
+    mode: TermModes,
 ) -> Vec<u8> {
-    let kitty_events = mode.contains(TermMode::REPORT_EVENT_TYPES);
+    let kitty_events = mode.contains(TermModes::REPORT_EVENT_TYPES);
     let mod_param = mods.csi_param();
     let event_suffix = if kitty_events && kind != TerminalKeyEventKind::Press {
         Some(match kind {
@@ -302,18 +302,18 @@ fn legacy_ctrl_byte(base: char) -> Option<u8> {
     }
 }
 
-/// Encodes a logical key event into PTY bytes respecting `TermMode` (Kitty keyboard protocol,
+/// Encodes a logical key event into PTY bytes respecting `TermModes` (Kitty keyboard protocol,
 /// `DECCKM` application cursor mode `?1h`, and Ghostty/iTerm2-compatible legacy xterm sequences).
 #[must_use]
 pub fn encode_key_event(
     key: TerminalKey,
     mods: TerminalModifiers,
     kind: TerminalKeyEventKind,
-    mode: TermMode,
+    mode: TermModes,
 ) -> Option<Vec<u8>> {
-    let kitty_disambiguate = mode.contains(TermMode::DISAMBIGUATE_ESC_CODES);
-    let kitty_events = mode.contains(TermMode::REPORT_EVENT_TYPES);
-    let kitty_all = mode.contains(TermMode::REPORT_ALL_KEYS_AS_ESC);
+    let kitty_disambiguate = mode.contains(TermModes::DISAMBIGUATE_ESC_CODES);
+    let kitty_events = mode.contains(TermModes::REPORT_EVENT_TYPES);
+    let kitty_all = mode.contains(TermModes::REPORT_ALL_KEYS_AS_ESC);
 
     if kind == TerminalKeyEventKind::Release && !kitty_events {
         return None;
@@ -334,7 +334,7 @@ pub fn encode_key_event(
                     mods,
                     TerminalKeyEventKind::Press,
                     None,
-                    TermMode::empty(),
+                    TermModes::empty(),
                 ))
             } else {
                 // Shift+Enter and Alt/Option+Enter send ESC+CR in legacy mode so Claude Code,
@@ -358,7 +358,7 @@ pub fn encode_key_event(
                     mods,
                     TerminalKeyEventKind::Press,
                     None,
-                    TermMode::empty(),
+                    TermModes::empty(),
                 ))
             } else {
                 Some(b"\x1b\t".to_vec())
@@ -392,42 +392,42 @@ pub fn encode_key_event(
         }
         TerminalKey::ArrowUp => Some(format_csi_letter(
             'A',
-            mode.contains(TermMode::APP_CURSOR),
+            mode.contains(TermModes::APP_CURSOR),
             mods,
             kind,
             mode,
         )),
         TerminalKey::ArrowDown => Some(format_csi_letter(
             'B',
-            mode.contains(TermMode::APP_CURSOR),
+            mode.contains(TermModes::APP_CURSOR),
             mods,
             kind,
             mode,
         )),
         TerminalKey::ArrowRight => Some(format_csi_letter(
             'C',
-            mode.contains(TermMode::APP_CURSOR),
+            mode.contains(TermModes::APP_CURSOR),
             mods,
             kind,
             mode,
         )),
         TerminalKey::ArrowLeft => Some(format_csi_letter(
             'D',
-            mode.contains(TermMode::APP_CURSOR),
+            mode.contains(TermModes::APP_CURSOR),
             mods,
             kind,
             mode,
         )),
         TerminalKey::Home => Some(format_csi_letter(
             'H',
-            mode.contains(TermMode::APP_CURSOR),
+            mode.contains(TermModes::APP_CURSOR),
             mods,
             kind,
             mode,
         )),
         TerminalKey::End => Some(format_csi_letter(
             'F',
-            mode.contains(TermMode::APP_CURSOR),
+            mode.contains(TermModes::APP_CURSOR),
             mods,
             kind,
             mode,
@@ -504,10 +504,10 @@ pub fn encode_key_event(
     }
 }
 
-/// Encodes terminal window focus gain/loss (`?1004h` `TermMode::FOCUS_IN_OUT`).
+/// Encodes terminal window focus gain/loss (`?1004h` `TermModes::FOCUS_IN_OUT`).
 #[must_use]
-pub const fn encode_focus_event(focused: bool, mode: TermMode) -> Option<&'static [u8]> {
-    if !mode.contains(TermMode::FOCUS_IN_OUT) {
+pub const fn encode_focus_event(focused: bool, mode: TermModes) -> Option<&'static [u8]> {
+    if !mode.contains(TermModes::FOCUS_IN_OUT) {
         return None;
     }
     if focused {
@@ -538,7 +538,7 @@ pub enum TerminalMouseAction {
 }
 
 /// Encodes a mouse press, release, drag, hover, or wheel event at 0-based grid `(col_0, row_0)`
-/// respecting `TermMode` (`?1000`, `?1002`, `?1003`, `?1006`) and modifier bits (`Shift`/`Alt`/`Ctrl`).
+/// respecting `TermModes` (`?1000`, `?1002`, `?1003`, `?1006`) and modifier bits (`Shift`/`Alt`/`Ctrl`).
 #[allow(clippy::too_many_arguments)]
 #[must_use]
 pub fn encode_mouse_event(
@@ -549,22 +549,22 @@ pub fn encode_mouse_event(
     row_0: u16,
     cols: u16,
     rows: u16,
-    mode: TermMode,
+    mode: TermModes,
 ) -> Option<Vec<u8>> {
-    if !mode.intersects(TermMode::MOUSE_MODE) {
+    if !mode.intersects(TermModes::MOUSE_MODE) {
         return None;
     }
     match action {
         TerminalMouseAction::Move => match button {
             TerminalMouseButton::None => {
-                if !mode.contains(TermMode::MOUSE_MOTION) {
+                if !mode.contains(TermModes::MOUSE_MOTION) {
                     return None;
                 }
             }
             TerminalMouseButton::Left
             | TerminalMouseButton::Middle
             | TerminalMouseButton::Right => {
-                if !mode.intersects(TermMode::MOUSE_DRAG | TermMode::MOUSE_MOTION) {
+                if !mode.intersects(TermModes::MOUSE_DRAG | TermModes::MOUSE_MOTION) {
                     return None;
                 }
             }
@@ -595,7 +595,7 @@ pub fn encode_mouse_event(
     };
     let mod_bits = mods.mouse_bits();
 
-    if mode.contains(TermMode::SGR_MOUSE) {
+    if mode.contains(TermModes::SGR_MOUSE) {
         let cb = base_code | motion_bit | mod_bits;
         let suffix = match (button, action) {
             (TerminalMouseButton::WheelUp | TerminalMouseButton::WheelDown, _) => 'M',
@@ -632,7 +632,7 @@ mod tests {
 
     #[test]
     fn legacy_keys_shift_enter_shift_tab_ctrl_alt_fkeys_and_decckm() {
-        let legacy = TermMode::default();
+        let legacy = TermModes::default();
         let shift = TerminalModifiers {
             shift: true,
             ..Default::default()
@@ -755,7 +755,7 @@ mod tests {
         );
 
         // DECCKM (?1h) switches plain arrows and Home/End to SS3.
-        let app_cursor = legacy | TermMode::APP_CURSOR;
+        let app_cursor = legacy | TermModes::APP_CURSOR;
         assert_eq!(
             encode_key_event(
                 TerminalKey::ArrowUp,
@@ -844,7 +844,7 @@ mod tests {
 
     #[test]
     fn kitty_keyboard_protocol_modes() {
-        let disambig = TermMode::DISAMBIGUATE_ESC_CODES;
+        let disambig = TermModes::DISAMBIGUATE_ESC_CODES;
         let shift = TerminalModifiers {
             shift: true,
             ..Default::default()
@@ -889,11 +889,11 @@ mod tests {
             Some(b"\x1b[99;5u".to_vec())
         );
 
-        let full_kitty = TermMode::DISAMBIGUATE_ESC_CODES
-            | TermMode::REPORT_EVENT_TYPES
-            | TermMode::REPORT_ALTERNATE_KEYS
-            | TermMode::REPORT_ALL_KEYS_AS_ESC
-            | TermMode::REPORT_ASSOCIATED_TEXT;
+        let full_kitty = TermModes::DISAMBIGUATE_ESC_CODES
+            | TermModes::REPORT_EVENT_TYPES
+            | TermModes::REPORT_ALTERNATE_KEYS
+            | TermModes::REPORT_ALL_KEYS_AS_ESC
+            | TermModes::REPORT_ASSOCIATED_TEXT;
         assert_eq!(
             encode_key_event(
                 TerminalKey::Char {
@@ -924,8 +924,8 @@ mod tests {
 
     #[test]
     fn kitty_csi_3u_suppresses_plain_text_and_unmodified_key_releases() {
-        let csi_3u = TermMode::DISAMBIGUATE_ESC_CODES | TermMode::REPORT_EVENT_TYPES;
-        let csi_11u = csi_3u | TermMode::REPORT_ALL_KEYS_AS_ESC;
+        let csi_3u = TermModes::DISAMBIGUATE_ESC_CODES | TermModes::REPORT_EVENT_TYPES;
+        let csi_11u = csi_3u | TermModes::REPORT_ALL_KEYS_AS_ESC;
         let none = TerminalModifiers::default();
         let shift = TerminalModifiers {
             shift: true,
@@ -1004,7 +1004,7 @@ mod tests {
             Some(b"\x1b[9;2:3u".to_vec())
         );
         assert_eq!(
-            encode_key_event(TerminalKey::Tab, shift, TerminalKeyEventKind::Release, TermMode::REPORT_EVENT_TYPES),
+            encode_key_event(TerminalKey::Tab, shift, TerminalKeyEventKind::Release, TermModes::REPORT_EVENT_TYPES),
             None
         );
         assert_eq!(
@@ -1041,17 +1041,17 @@ mod tests {
 
     #[test]
     fn focus_and_mouse_drag_hover_modifiers() {
-        assert_eq!(encode_focus_event(true, TermMode::default()), None);
+        assert_eq!(encode_focus_event(true, TermModes::default()), None);
         assert_eq!(
-            encode_focus_event(true, TermMode::FOCUS_IN_OUT),
+            encode_focus_event(true, TermModes::FOCUS_IN_OUT),
             Some(b"\x1b[I".as_slice())
         );
         assert_eq!(
-            encode_focus_event(false, TermMode::FOCUS_IN_OUT),
+            encode_focus_event(false, TermModes::FOCUS_IN_OUT),
             Some(b"\x1b[O".as_slice())
         );
 
-        let drag_sgr = TermMode::MOUSE_DRAG | TermMode::SGR_MOUSE;
+        let drag_sgr = TermModes::MOUSE_DRAG | TermModes::SGR_MOUSE;
         let mods = TerminalModifiers {
             ctrl: true,
             ..Default::default()
@@ -1083,7 +1083,7 @@ mod tests {
             None
         );
 
-        let hover_sgr = TermMode::MOUSE_MOTION | TermMode::SGR_MOUSE;
+        let hover_sgr = TermModes::MOUSE_MOTION | TermModes::SGR_MOUSE;
         assert_eq!(
             encode_mouse_event(
                 TerminalMouseButton::None,

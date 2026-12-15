@@ -67,19 +67,20 @@ use crate::session_presets::{
     is_builtin_preset_id, is_valid_agent_kind, sanitize_folder_prefix, slugify_preset_id,
     split_command_args, validate_preset_list,
 };
-use alacritty_terminal::term::TermMode;
 use crate::settings_view::SettingsViewState;
 use crate::terminal_input::{
     encode_focus_event, encode_key_event, is_appkit_function_pua, TerminalKey,
     TerminalKeyEventKind, TerminalModifiers,
 };
 use crate::terminal_pane::{
-    append_text_editor_visuals, main_frame_rect, terminal_grid_for_pane,
-    text_editor_point_to_visual, PtyStreamTerminal, ResizeRequest, TelemetryStripData,
+    main_frame_rect, terminal_grid_for_pane, PtyStreamTerminal, ResizeRequest, TelemetryStripData,
     TerminalError, TerminalMouseAction, TerminalMouseButton, TerminalSelection,
-    TextEditorRenderSpec,
 };
-use crate::text_editor::{format_dropped_payload, DroppedPayload, FormattedDrop, TextEditor};
+use crate::terminal_vt::TermModes;
+use crate::text_editor::{
+    append_text_editor_visuals, format_dropped_payload, text_editor_point_to_visual,
+    DroppedPayload, FormattedDrop, TextEditor, TextEditorRenderSpec,
+};
 use crate::top_bar::{AuthFocusItem, TopBarState};
 use crate::{resolve_display_mode, DisplayMode, MonitorOverlay};
 
@@ -2531,7 +2532,7 @@ impl BoringShell {
                     } else {
                         let mode = self.terminal.screen().term_mode();
                         let mut chars = filtered.chars();
-                        if mode.contains(TermMode::REPORT_ALL_KEYS_AS_ESC) {
+                        if mode.contains(TermModes::REPORT_ALL_KEYS_AS_ESC) {
                             if let (Some(ch), None) = (chars.next(), chars.next()) {
                                 let base = if ch.is_ascii_uppercase() {
                                     ch.to_ascii_lowercase()
@@ -10441,7 +10442,7 @@ impl BoringShell {
                         .terminal
                         .screen()
                         .term_mode()
-                        .contains(TermMode::REPORT_EVENT_TYPES)
+                        .contains(TermModes::REPORT_EVENT_TYPES)
                 {
                     let mut mods = TerminalModifiers::from_names(&norm);
                     mods.shift |= self.shift_held;
@@ -10917,12 +10918,12 @@ impl BoringShell {
                             || tid.starts_with("term_link_")
                     });
                     let motion_btn = if let Some(btn) = self.terminal_mouse_button_down {
-                        if mode.intersects(TermMode::MOUSE_DRAG | TermMode::MOUSE_MOTION) {
+                        if mode.intersects(TermModes::MOUSE_DRAG | TermModes::MOUSE_MOTION) {
                             Some(btn)
                         } else {
                             None
                         }
-                    } else if over_term_vp && mode.contains(TermMode::MOUSE_MOTION) {
+                    } else if over_term_vp && mode.contains(TermModes::MOUSE_MOTION) {
                         Some(TerminalMouseButton::None)
                     } else {
                         None

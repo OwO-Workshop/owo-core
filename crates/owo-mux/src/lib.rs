@@ -16,6 +16,7 @@ pub mod monitor_wire;
 pub mod mux_skin;
 pub mod pack_loader;
 pub mod palette;
+pub mod pty_transport;
 pub mod px_icon;
 pub mod raster;
 pub mod render_target;
@@ -28,6 +29,7 @@ pub mod slot_canvas;
 pub mod terminal_input;
 mod terminal_link;
 pub mod terminal_pane;
+pub mod terminal_vt;
 pub mod text_editor;
 pub mod top_bar;
 
