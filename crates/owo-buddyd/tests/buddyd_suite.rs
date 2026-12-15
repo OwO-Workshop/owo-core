@@ -2827,3 +2827,223 @@ fn ticket_321_mux_event_burst_respects_min_dwell_except_alerts(
     assert!(alerted.2.is_some());
     Ok(())
 }
+
+/// `#343` item 2: `owo-buddyd` sends a clean `service.stop` before exiting in Boring mode so
+/// `owod`'s supervisor marks it `Stopped` without relaunching, without calling `stop_component`,
+/// and without counting toward `CRASH_LOOP_THRESHOLD` across repeated Fun -> Boring cycles.
+#[test]
+fn buddyd_boring_mode_exit_sends_clean_stop_without_relaunch_or_crash_count(
+) -> Result<(), Box<dyn std::error::Error>> {
+    use std::sync::atomic::AtomicUsize;
+
+    use owo_ctl::ServiceHealthStatus;
+    use owod::hub::{ComponentLauncher, HubHealthSnapshot, LaunchFailure, LaunchOutcome};
+    use owod::registry::ComponentLaunchSpec;
+    use owod::supervisor::{SupervisedStatus, SupervisorConfig};
+
+    struct CountingLauncher {
+        start_calls: Arc<AtomicUsize>,
+        stop_calls: Arc<AtomicUsize>,
+    }
+
+    impl ComponentLauncher for CountingLauncher {
+        fn start_component(
+            &self,
+            _service_id: &str,
+            _spec: &ComponentLaunchSpec,
+            _socket_path: Option<&Path>,
+        ) -> Result<LaunchOutcome, LaunchFailure> {
+            self.start_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(LaunchOutcome {
+                pid: Some(std::process::id()),
+                method: "mock".to_owned(),
+                detail: None,
+            })
+        }
+
+        fn stop_component(
+            &self,
+            service_id: &str,
+            _spec: Option<&ComponentLaunchSpec>,
+            _running_pid: Option<i32>,
+        ) -> Result<String, LaunchFailure> {
+            self.stop_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(format!("mock stopped {service_id}"))
+        }
+    }
+
+    let tmp = TempDir::new("b343");
+    fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o700))?;
+    let hub_root = tmp.path().join("hub");
+    let comps_dir = hub_root.join("components");
+    fs::create_dir_all(&comps_dir)?;
+    fs::set_permissions(&comps_dir, fs::Permissions::from_mode(0o700))?;
+    let buddy_manifest = comps_dir.join("buddy.json");
+    fs::write(
+        &buddy_manifest,
+        serde_json::to_vec_pretty(&json!({
+            "schema_version": 2,
+            "service_id": "buddy",
+            "display_name": "OwO Buddy",
+            "version": "2.0.0",
+            "launch": {
+                "bin_rel": "libexec/owo-buddyd",
+                "keep_alive": { "SuccessfulExit": false },
+                "on_demand": true
+            }
+        }))?,
+    )?;
+    fs::set_permissions(&buddy_manifest, fs::Permissions::from_mode(0o600))?;
+
+    let buddy_root = tmp.path().join("buddy");
+    let _ = write_pincer_buddy(&buddy_root, 11)?;
+
+    let start_calls = Arc::new(AtomicUsize::new(0));
+    let stop_calls = Arc::new(AtomicUsize::new(0));
+    let launcher = Arc::new(CountingLauncher {
+        start_calls: Arc::clone(&start_calls),
+        stop_calls: Arc::clone(&stop_calls),
+    });
+
+    let sock_path = tmp.path().join("owod.sock");
+    let mut hub_cfg = HubConfig::in_dir(&hub_root).with_supervisor(SupervisorConfig {
+        boot_grace_ms: 40,
+        base_backoff_ms: 25,
+        max_backoff_ms: 100,
+        crash_loop_threshold: 3,
+        crash_loop_window_ms: 60_000,
+    });
+    hub_cfg.boot_reconcile_window_ms = 0;
+    let hub = MicrokernelHub::open(hub_cfg)?
+        .with_launcher(Arc::clone(&launcher) as Arc<dyn ComponentLauncher>);
+    let mut hub_server = HubServer::bind(&sock_path, hub)?;
+    let hub_handle = hub_server.hub_handle();
+
+    let mut client = CtlClient::connect_with_policy(
+        &sock_path,
+        Duration::from_secs(5),
+        &PeerAuthPolicy::default(),
+    )?;
+    let pid = std::process::id().max(1);
+    let _ = client.handshake(&HelloParams {
+        protocol: PROTOCOL_NAME.to_owned(),
+        protocol_version: PROTOCOL_VERSION,
+        min_protocol_version: MIN_PROTOCOL_VERSION,
+        spec_version: Some(PROTOCOL_VERSION_STR.to_owned()),
+        max_frame_bytes: MAX_FRAME_BYTES as u32,
+        role: PeerRole::Client,
+        client: ClientIdentity {
+            service_id: None,
+            version: env!("CARGO_PKG_VERSION").to_owned(),
+            pid,
+            instance_id: format!("buddyd-boring-test-{pid}"),
+        },
+        capabilities: vec!["commands".into(), "state".into(), "events".into()],
+        features: vec![FEATURE_RPC_CANCEL.into()],
+        required_features: Vec::new(),
+    })?;
+
+    // Repeat 4 Fun -> Boring cycles (> crash_loop_threshold of 3) to prove clean Boring exits
+    // neither relaunch nor accumulate crash counts in Supervisor or ServiceRegistry.
+    for cycle in 0..4usize {
+        let mut fun_params = Map::new();
+        fun_params.insert(
+            "entries".into(),
+            json!([{ "key": "display.mode", "value": "fun" }]),
+        );
+        let _ = client.call("config.set", fun_params)?;
+
+        let clock = FakeClock::new(50_000 + (cycle as u64) * 1_000);
+        let cfg = BuddyServiceConfig::new(buddy_root.clone());
+        let (svc, _) =
+            BuddyService::new_manual(cfg, Arc::clone(&clock) as Arc<dyn Clock + Send + Sync>)?;
+        let shared_svc = Arc::new(Mutex::new(svc));
+        let shutdown = Arc::new(AtomicBool::new(false));
+
+        let sock_clone = sock_path.clone();
+        let svc_clone = Arc::clone(&shared_svc);
+        let shut_clone = Arc::clone(&shutdown);
+        let daemon_handle =
+            thread::spawn(move || run_owod_service_loop(&sock_clone, svc_clone, shut_clone));
+
+        // Wait until `buddy` registers online and is Healthy + SupervisedStatus::Online.
+        let mut online_healthy = false;
+        for _ in 0..100 {
+            let map = client.call("service.health", Map::new())?;
+            let health: HubHealthSnapshot = serde_json::from_value(Value::Object(map))?;
+            let svc_ok = health.services.iter().any(|s| {
+                s.service_id == BUDDY_SERVICE_ID
+                    && s.online
+                    && s.status == ServiceHealthStatus::Healthy
+            });
+            let sup_ok = health.supervised.iter().any(|s| {
+                s.service_id == BUDDY_SERVICE_ID
+                    && s.status == SupervisedStatus::Online
+                    && s.recent_launches == 0
+            });
+            if svc_ok && sup_ok {
+                online_healthy = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+        assert!(
+            online_healthy,
+            "cycle {cycle}: buddy should register Healthy and Online with 0 recent_launches"
+        );
+
+        let launches_before_boring = start_calls.load(Ordering::SeqCst);
+
+        // Flip `display.mode` -> "boring" via `owod` config.set.
+        let mut boring_params = Map::new();
+        boring_params.insert(
+            "entries".into(),
+            json!([{ "key": "display.mode", "value": "boring" }]),
+        );
+        let _ = client.call("config.set", boring_params)?;
+
+        let exit_reason = daemon_handle
+            .join()
+            .map_err(|_| "buddy daemon thread panicked")??;
+        assert_eq!(exit_reason, DaemonExitReason::BoringMode);
+
+        // Wait well past backoff + boot grace: supervisor MUST NOT relaunch or increment crashes.
+        thread::sleep(Duration::from_millis(160));
+        assert_eq!(
+            start_calls.load(Ordering::SeqCst),
+            launches_before_boring,
+            "cycle {cycle}: Boring-mode exit must not trigger supervisor relaunch"
+        );
+        assert_eq!(
+            stop_calls.load(Ordering::SeqCst),
+            0,
+            "cycle {cycle}: clean self-stop must not invoke stop_component / launchctl bootout"
+        );
+
+        let map = client.call("service.health", Map::new())?;
+        let health: HubHealthSnapshot = serde_json::from_value(Value::Object(map))?;
+        assert!(
+            health.supervised.iter().any(|s| {
+                s.service_id == BUDDY_SERVICE_ID
+                    && s.status == SupervisedStatus::Stopped
+                    && s.recent_launches == 0
+            }),
+            "cycle {cycle}: expected Stopped with recent_launches=0, got {:?}",
+            health.supervised
+        );
+        if let Ok(guard) = hub_handle.lock() {
+            let crash_len = guard
+                .registry()
+                .get(BUDDY_SERVICE_ID)
+                .map_or(0, |s| s.crash_timestamps_ms.len());
+            assert_eq!(
+                crash_len, 0,
+                "cycle {cycle}: Boring-mode exit must not increment registry crash count"
+            );
+        }
+    }
+
+    drop(client);
+    hub_server.stop();
+    Ok(())
+}

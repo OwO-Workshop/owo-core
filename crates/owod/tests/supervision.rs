@@ -834,3 +834,224 @@ fn keep_alive_successful_exit_false_semantics_for_supervised_and_on_demand() -> 
     }
     Ok(())
 }
+
+/// `#343` item 1: Killing a running on-demand component (`buddyd`-like, `keep_alive:
+/// {"SuccessfulExit": false}, on_demand: true`) triggers backoff relaunches up to `Degraded`,
+/// while a never-started on-demand sibling stays lazy (0 launches, absent from `health.supervised`).
+#[test]
+fn running_on_demand_component_relaunches_with_backoff_while_unstarted_stays_lazy() -> TestResult {
+    let tmp = TempDir::new("ondemand-crash")?;
+    let comps = tmp.path().join("components");
+    for service_id in ["buddyd-like", "never-started"] {
+        write_json_0600(
+            &comps.join(format!("{service_id}.json")),
+            &json!({
+                "schema_version": 2,
+                "service_id": service_id,
+                "display_name": format!("Test {service_id}"),
+                "version": "2.0.0",
+                "launch": {
+                    "bin_rel": format!("libexec/owo-{service_id}"),
+                    "keep_alive": { "SuccessfulExit": false },
+                    "on_demand": true
+                }
+            }),
+        )?;
+    }
+
+    let sock = tmp.path().join("owod.sock");
+    let sock_cb = sock.clone();
+    let handles: Arc<Mutex<Vec<thread::JoinHandle<()>>>> = Arc::new(Mutex::new(Vec::new()));
+    let handles_cb = Arc::clone(&handles);
+
+    let launcher = Arc::new(MockLauncher::new(move |service_id, _spec, _sock| {
+        let sid = service_id.to_owned();
+        let sock_c = sock_cb.clone();
+        let h = thread::spawn(move || {
+            if let Ok(mut c) = connect_client(&sock_c, PeerRole::Product, "od-relaunch", Some(&sid))
+            {
+                let _ = register_service(&mut c, &sid);
+                thread::sleep(Duration::from_millis(10));
+                drop(c);
+            }
+        });
+        if let Ok(mut list) = handles_cb.lock() {
+            list.push(h);
+        }
+        Ok(LaunchOutcome {
+            method: "mock".into(),
+            pid: Some(std::process::id()),
+            detail: None,
+        })
+    }));
+
+    let mut cfg = HubConfig::in_dir(tmp.path()).with_supervisor(SupervisorConfig {
+        boot_grace_ms: 40,
+        base_backoff_ms: 25,
+        max_backoff_ms: 200,
+        crash_loop_threshold: 4,
+        crash_loop_window_ms: 60_000,
+    });
+    cfg.boot_reconcile_window_ms = 0;
+
+    let hub = MicrokernelHub::open(cfg)?
+        .with_launcher(Arc::clone(&launcher) as Arc<dyn ComponentLauncher>);
+    let mut server = HubServer::bind(&sock, hub)?;
+    let mut cli = connect_client(&sock, PeerRole::Client, "cli-od", None)?;
+
+    // Neither on-demand component is eagerly launched at boot.
+    thread::sleep(Duration::from_millis(120));
+    assert_eq!(launcher.start_calls.load(Ordering::SeqCst), 0);
+    assert!(fetch_health(&mut cli)?.supervised.is_empty());
+
+    // Start `buddyd-like`, register it online, then kill/drop it without `service.stop`.
+    let mut initial = connect_client(&sock, PeerRole::Product, "od-init", Some("buddyd-like"))?;
+    register_service(&mut initial, "buddyd-like")?;
+    assert!(fetch_health(&mut cli)?.supervised.iter().any(|s| {
+        s.service_id == "buddyd-like" && s.status == SupervisedStatus::Online
+    }));
+    drop(initial);
+
+    // Wait for backoff relaunches until crash-loop degradation (4 relaunches).
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            fetch_health(&mut cli).is_ok_and(|h| {
+                h.supervised.iter().any(|s| {
+                    s.service_id == "buddyd-like"
+                        && s.status == SupervisedStatus::Degraded
+                        && s.recent_launches == 4
+                })
+            })
+        }),
+        "running on-demand component must relaunch with backoff and degrade at threshold"
+    );
+
+    // Verify exponential backoff grew between early and late relaunches, and `never-started`
+    // remained completely lazy.
+    let launches: Vec<(String, Instant)> = launcher
+        .launch_times
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default();
+    assert_eq!(launches.len(), 4);
+    assert!(launches.iter().all(|(id, _)| id == "buddyd-like"));
+    let first_gap = launches[1].1.saturating_duration_since(launches[0].1);
+    let last_gap = launches[3].1.saturating_duration_since(launches[2].1);
+    assert!(
+        last_gap > first_gap,
+        "expected growing backoff for on-demand relaunches: first={first_gap:?}, last={last_gap:?}"
+    );
+    let health = fetch_health(&mut cli)?;
+    assert!(
+        health
+            .supervised
+            .iter()
+            .all(|s| s.service_id != "never-started"),
+        "never-started on-demand component must stay absent from supervised health"
+    );
+
+    drop(cli);
+    server.stop();
+    if let Ok(mut list) = handles.lock() {
+        for h in list.drain(..) {
+            let _ = h.join();
+        }
+    }
+    Ok(())
+}
+
+/// `#343` item 3: A `--data-dir` hub spawned without an injected launcher disables default
+/// supervision (never invokes `launchctl`), and `OWO_LAUNCHCTL=forbid` blocks
+/// `SystemComponentLauncher` fail-closed on explicit `service.start`/`service.stop`.
+#[test]
+fn sandbox_data_dir_hub_disables_supervision_and_forbids_launchctl() -> TestResult {
+    struct ChildGuard(std::process::Child);
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    let tmp = TempDir::new("sandbox-datadir")?;
+    let comps = tmp.path().join("components");
+    write_json_0600(
+        &comps.join("sandbox-svc.json"),
+        &json!({
+            "schema_version": 2,
+            "service_id": "sandbox-svc",
+            "display_name": "Sandbox Test Service",
+            "version": "2.0.0",
+            "launch": {
+                "label": "dev.owo.sandbox-never-kickstart",
+                "keep_alive": { "SuccessfulExit": false },
+                "run_at_load": true,
+                "on_demand": false
+            }
+        }),
+    )?;
+
+    let sock = tmp.path().join("owod.sock");
+    let child = std::process::Command::new(env!("CARGO_BIN_EXE_owod"))
+        .args(["serve", "--data-dir"])
+        .arg(tmp.path())
+        .arg("--socket")
+        .arg(&sock)
+        .env("OWO_LAUNCHCTL", "forbid")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()?;
+    let _guard = ChildGuard(child);
+
+    assert!(
+        wait_until(Duration::from_secs(5), || sock.exists()),
+        "sandbox owod binary did not bind {}",
+        sock.display()
+    );
+
+    let mut cli = connect_client(&sock, PeerRole::Client, "cli-sandbox", None)?;
+
+    // 1. Default supervision MUST be disabled on `--data-dir` hubs.
+    let health = fetch_health(&mut cli)?;
+    assert!(
+        health.supervised.is_empty(),
+        "expected no default supervision on --data-dir hub, got {:?}",
+        health.supervised
+    );
+
+    // Wait until the real `owod` binary exits its 1.5s boot-reconcile window so `service.start`
+    // reaches `SystemComponentLauncher` instead of being deferred by boot-reconcile.
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            fetch_health(&mut cli).is_ok_and(|h| !h.boot_reconciling)
+        }),
+        "sandbox owod binary did not exit boot-reconcile window"
+    );
+    assert!(
+        fetch_health(&mut cli)?.supervised.is_empty(),
+        "supervision must remain disabled after boot-reconcile on --data-dir hub"
+    );
+
+    // 2. Explicit `service.start` and `service.stop` hitting `SystemComponentLauncher` with a
+    // launchd label MUST fail closed under `OWO_LAUNCHCTL=forbid` without calling `/bin/launchctl`.
+    let start_err = cli
+        .call("service.start", to_map(json!({ "service_id": "sandbox-svc" }))?)
+        .err()
+        .ok_or("expected service.start to fail closed under OWO_LAUNCHCTL=forbid")?;
+    assert!(
+        start_err.to_string().contains("OWO_LAUNCHCTL=forbid"),
+        "expected OWO_LAUNCHCTL=forbid in start error, got: {start_err}"
+    );
+
+    let stop_err = cli
+        .call("service.stop", to_map(json!({ "service_id": "sandbox-svc" }))?)
+        .err()
+        .ok_or("expected service.stop to fail closed under OWO_LAUNCHCTL=forbid")?;
+    assert!(
+        stop_err.to_string().contains("OWO_LAUNCHCTL=forbid"),
+        "expected OWO_LAUNCHCTL=forbid in stop error, got: {stop_err}"
+    );
+
+    Ok(())
+}

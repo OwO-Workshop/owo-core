@@ -4,7 +4,7 @@
 //! launches, exponential backoff relaunches on unexpected exits, and crash-loop degradation
 //! without performing any I/O or wall-clock reads.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 
 use serde::{Deserialize, Serialize};
 
@@ -73,8 +73,20 @@ pub enum SupervisorAction {
     },
 }
 
+/// Supervision activation policy for a launchable component.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SupervisionMode {
+    /// Launch after `boot_grace_ms` if offline at boot, and relaunch on unexpected disconnect.
+    Eager,
+    /// Stay lazy until the component registers online or is explicitly started; once active,
+    /// relaunch on unexpected disconnect until cleanly stopped.
+    OnDemand,
+}
+
 #[derive(Debug, Clone, Default)]
 struct ComponentEntry {
+    on_demand: bool,
+    active: bool,
     next_due_ms: Option<u64>,
     recent_launches_ms: VecDeque<u64>,
     stopped: bool,
@@ -110,26 +122,66 @@ impl Supervisor {
         self.entries.contains_key(service_id)
     }
 
-    /// Reconciles the tracked supervised set against discovered manifests, removing retired
+    /// Reconciles the tracked eager supervised set against discovered manifests, removing retired
     /// components and arming newly discovered offline components at `now_ms + boot_grace_ms`.
     pub fn sync_supervised<I, F>(&mut self, supervised_ids: I, is_online: F, now_ms: u64)
     where
         I: IntoIterator<Item = String>,
         F: Fn(&str) -> bool,
     {
-        let desired: BTreeSet<String> = supervised_ids.into_iter().collect();
-        self.entries.retain(|id, _| desired.contains(id));
+        self.sync_components(
+            supervised_ids
+                .into_iter()
+                .map(|id| (id, SupervisionMode::Eager)),
+            is_online,
+            now_ms,
+        );
+    }
+
+    /// Reconciles both eager and on-demand supervisable components against discovered manifests.
+    ///
+    /// Eager components missing at boot are armed at `now_ms + boot_grace_ms`. On-demand
+    /// components stay lazy (`active = false`, `next_due_ms = None`) unless already online, and
+    /// become crash-supervised once they register online or are explicitly started.
+    pub fn sync_components<I, F>(&mut self, components: I, is_online: F, now_ms: u64)
+    where
+        I: IntoIterator<Item = (String, SupervisionMode)>,
+        F: Fn(&str) -> bool,
+    {
+        let desired: BTreeMap<String, SupervisionMode> = components.into_iter().collect();
+        self.entries.retain(|id, _| desired.contains_key(id));
         let boot_due = now_ms.saturating_add(self.config.boot_grace_ms);
-        for id in desired {
-            self.entries.entry(id).or_insert_with_key(|service_id| {
-                let next_due_ms = (!is_online(service_id)).then_some(boot_due);
-                ComponentEntry {
-                    next_due_ms,
-                    recent_launches_ms: VecDeque::new(),
-                    stopped: false,
-                    degraded: false,
+        for (id, mode) in desired {
+            let on_demand = mode == SupervisionMode::OnDemand;
+            match self.entries.get_mut(&id) {
+                Some(entry) => {
+                    entry.on_demand = on_demand;
+                    if !on_demand && !entry.active {
+                        entry.active = true;
+                        if !entry.stopped && !entry.degraded && !is_online(&id) {
+                            entry.next_due_ms = Some(boot_due);
+                        }
+                    } else if on_demand && !entry.active && is_online(&id) {
+                        entry.active = true;
+                    }
                 }
-            });
+                None => {
+                    let online = is_online(&id);
+                    let active = !on_demand || online;
+                    let next_due_ms = (!on_demand && !online).then_some(boot_due);
+                    self.entries.insert(
+                        id,
+                        ComponentEntry {
+                            on_demand,
+                            active,
+                            next_due_ms,
+                            recent_launches_ms: VecDeque::new(),
+                            stopped: false,
+                            degraded: false,
+                        },
+                    );
+                }
+            }
         }
     }
 
@@ -147,12 +199,13 @@ impl Supervisor {
             .min(self.config.max_backoff_ms)
     }
 
-    /// Records that `service_id` registered online, cancelling any pending launch timer and
-    /// clearing stopped/degraded flags.
+    /// Records that `service_id` registered online, activating crash supervision for on-demand
+    /// components, cancelling any pending launch timer, and clearing stopped/degraded flags.
     pub fn on_online(&mut self, service_id: &str) {
         let Some(entry) = self.entries.get_mut(service_id) else {
             return;
         };
+        entry.active = true;
         entry.next_due_ms = None;
         entry.stopped = false;
         entry.degraded = false;
@@ -169,13 +222,15 @@ impl Supervisor {
         entry.next_due_ms = None;
     }
 
-    /// Records an explicit `service.start` on a supervised component, clearing stopped/degraded
-    /// state and the prior launch window while arming a re-check at `now_ms + boot_grace_ms` so a
-    /// failed manual start does not silently end supervision.
+    /// Records an explicit `service.start` on a supervised component, activating on-demand
+    /// supervision and clearing stopped/degraded state and the prior launch window while arming
+    /// a re-check at `now_ms + boot_grace_ms` so a failed manual start does not silently end
+    /// supervision.
     pub fn on_start(&mut self, service_id: &str, now_ms: u64) {
         let Some(entry) = self.entries.get_mut(service_id) else {
             return;
         };
+        entry.active = true;
         entry.stopped = false;
         entry.degraded = false;
         entry.recent_launches_ms.clear();
@@ -184,15 +239,16 @@ impl Supervisor {
 
     /// Records an unexpected disconnect, exit, or hung eviction of `service_id`.
     ///
-    /// Schedules a backoff relaunch unless the component is unsupervised, intentionally stopped,
-    /// already degraded, or has reached `crash_loop_threshold` launches within the window (in
-    /// which case it transitions to `Degraded` and returns [`SupervisorAction::Degraded`]).
+    /// Schedules a backoff relaunch unless the component is unsupervised, inactive (never-started
+    /// on-demand), intentionally stopped, already degraded, or has reached `crash_loop_threshold`
+    /// launches within the window (in which case it transitions to `Degraded` and returns
+    /// [`SupervisorAction::Degraded`]).
     pub fn on_crash(&mut self, service_id: &str, now_ms: u64) -> Option<SupervisorAction> {
         let window_ms = self.config.crash_loop_window_ms;
         let threshold = self.config.crash_loop_threshold;
         let prior_launches = {
             let entry = self.entries.get_mut(service_id)?;
-            if entry.stopped || entry.degraded {
+            if !entry.active || entry.stopped || entry.degraded {
                 return None;
             }
             prune_old_launches(&mut entry.recent_launches_ms, now_ms, window_ms);
@@ -242,7 +298,7 @@ impl Supervisor {
                 let Some(entry) = self.entries.get_mut(&service_id) else {
                     continue;
                 };
-                if entry.stopped || entry.degraded {
+                if !entry.active || entry.stopped || entry.degraded {
                     entry.next_due_ms = None;
                     continue;
                 }
@@ -277,12 +333,14 @@ impl Supervisor {
     pub fn next_deadline_ms(&self) -> Option<u64> {
         self.entries
             .values()
-            .filter(|entry| !entry.stopped && !entry.degraded)
+            .filter(|entry| entry.active && !entry.stopped && !entry.degraded)
             .filter_map(|entry| entry.next_due_ms)
             .min()
     }
 
     /// Returns sorted supervision health snapshots for `service.health`.
+    ///
+    /// Never-started on-demand components remain lazy and are omitted until active.
     #[must_use]
     pub fn snapshot<F>(&self, now_ms: u64, is_online: F) -> Vec<SupervisedComponentHealth>
     where
@@ -291,6 +349,7 @@ impl Supervisor {
         let window_ms = self.config.crash_loop_window_ms;
         self.entries
             .iter()
+            .filter(|(_, entry)| !entry.on_demand || entry.active)
             .map(|(service_id, entry)| {
                 let recent_launches = entry
                     .recent_launches_ms
@@ -531,6 +590,67 @@ mod tests {
             vec![SupervisorAction::Launch {
                 service_id: "svc".into(),
                 attempt: 1,
+            }]
+        );
+    }
+
+    #[test]
+    fn on_demand_stays_lazy_until_online_then_relaunches_on_crash_and_respects_stop() {
+        let mut sup = Supervisor::new(test_config());
+        sup.sync_components(
+            vec![
+                ("buddy".into(), SupervisionMode::OnDemand),
+                ("never-run".into(), SupervisionMode::OnDemand),
+            ],
+            |_| false,
+            1_000,
+        );
+
+        // Neither on-demand component is boot-launched or reported Missing while lazy.
+        assert_eq!(sup.next_deadline_ms(), None);
+        assert!(sup.poll_due(100_000, |_| false).is_empty());
+        assert!(sup.snapshot(100_000, |_| false).is_empty());
+        assert_eq!(sup.on_crash("never-run", 100_000), None);
+        assert_eq!(sup.next_deadline_ms(), None);
+
+        // Once `buddy` registers online, an unclean disconnect triggers backoff relaunch.
+        sup.on_online("buddy");
+        assert_eq!(
+            sup.snapshot(100_000, |id| id == "buddy"),
+            vec![SupervisedComponentHealth {
+                service_id: "buddy".into(),
+                status: SupervisedStatus::Online,
+                recent_launches: 0,
+            }]
+        );
+        assert_eq!(sup.on_crash("buddy", 101_000), None);
+        assert_eq!(sup.next_deadline_ms(), Some(102_000));
+        let actions = sup.poll_due(102_000, |_| false);
+        assert_eq!(
+            actions,
+            vec![SupervisorAction::Launch {
+                service_id: "buddy".into(),
+                attempt: 1,
+            }]
+        );
+        // `never-run` remains completely lazy.
+        assert!(sup
+            .snapshot(102_000, |_| false)
+            .iter()
+            .all(|s| s.service_id != "never-run"));
+
+        // Clean stop (e.g. Boring-mode exit) suppresses relaunch and does not count as crash.
+        sup.on_online("buddy");
+        sup.on_stop("buddy");
+        assert_eq!(sup.on_crash("buddy", 103_000), None);
+        assert_eq!(sup.next_deadline_ms(), None);
+        assert!(sup.poll_due(200_000, |_| false).is_empty());
+        assert_eq!(
+            sup.snapshot(103_000, |_| false),
+            vec![SupervisedComponentHealth {
+                service_id: "buddy".into(),
+                status: SupervisedStatus::Stopped,
+                recent_launches: 1,
             }]
         );
     }

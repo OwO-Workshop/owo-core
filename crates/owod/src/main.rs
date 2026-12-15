@@ -240,6 +240,10 @@ fn try_adopt_launchd_socket(socket_name: &str) -> Result<Option<OwnedFd>, String
     }
 }
 
+fn should_enable_default_supervisor(data_dir: Option<&std::path::Path>) -> bool {
+    data_dir.is_none()
+}
+
 fn run_serve(
     socket_path: Option<PathBuf>,
     data_dir: Option<PathBuf>,
@@ -301,6 +305,7 @@ fn run_serve(
         },
     };
 
+    let enable_default_supervisor = should_enable_default_supervisor(data_dir.as_deref());
     let mut cfg = match data_dir {
         Some(dir) => HubConfig::in_dir(&dir),
         None => {
@@ -317,7 +322,9 @@ fn run_serve(
         }
     };
     cfg.apply_signing_policy(&resolved_auth);
-    cfg.supervisor = Some(owod::supervisor::SupervisorConfig::default());
+    if enable_default_supervisor {
+        cfg.supervisor = Some(owod::supervisor::SupervisorConfig::default());
+    }
 
     let log_level = if DEBUG_METRICS_ENABLED {
         LogLevel::Debug
@@ -473,5 +480,13 @@ mod tests {
             "1".into()
         ])
         .is_err());
+    }
+
+    #[test]
+    fn sandbox_data_dir_disables_default_supervisor() {
+        assert!(should_enable_default_supervisor(None));
+        assert!(!should_enable_default_supervisor(Some(
+            std::path::Path::new("/tmp/owod-sandbox")
+        )));
     }
 }
