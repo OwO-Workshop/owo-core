@@ -24,6 +24,11 @@ root = Path(os.environ.get('OWO_HOME') or (home / '.owo')).resolve() / 'global/r
 current = root / 'current'
 prefix = current / 'owo-updater'
 env = {k: os.environ[k] for k in ('OWO_HOME','OWO_CTL_SOCK','OWO_DEV_CERT','OWO_CODESIGN_IDENTITY','CARGO_HOME','RUSTUP_HOME') if os.environ.get(k)}
+env['OWO_CODESIGN_IDENTITY'] = (
+    os.environ.get('OWO_CODESIGN_IDENTITY')
+    or os.environ.get('OWO_DEV_CERT')
+    or 'Apple Development'
+)
 # Preserve absolute developer tool directories but never persist a relative PATH.
 env['PATH'] = os.pathsep.join(dict.fromkeys([str(home / '.cargo/bin'),
     *(p for p in os.get_exec_path() if os.path.isabs(p)), '/usr/bin','/bin','/usr/sbin','/sbin']))
@@ -69,9 +74,10 @@ if args.build:
             shutil.copyfile((args.build if name in binaries else scripts) / name, path)
             path.chmod(0o700)
             mirror = candidate / 'libexec'
-            if mirror.is_dir() and name in binaries:
-                if mirror.is_symlink():
+            if name in binaries:
+                if mirror.is_symlink() or (mirror.exists() and not mirror.is_dir()):
                     sys.exit('Expected a local libexec directory.')
+                mirror.mkdir(mode=0o700, exist_ok=True)
                 (mirror / name).unlink(missing_ok=True)
                 os.link(path, mirror / name)
         verify(candidate)

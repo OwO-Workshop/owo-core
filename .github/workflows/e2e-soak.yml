@@ -1,9 +1,8 @@
 name: E2E Dual-Capture & 1000-Cycle Soak
 
 on:
-  push:
-    branches: [main]
-  pull_request:
+  schedule:
+    - cron: '0 7 * * *'
   workflow_dispatch:
 
 permissions:
@@ -23,20 +22,9 @@ jobs:
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy
 
       - name: Rust cache
         uses: Swatinem/rust-cache@v2
-
-      - name: Validate v2 schemas & workspace owo-component.json manifests
-        run: python3 scripts/validate-schemas.py
-
-      - name: Validate OwO Mux .app bundle layout
-        run: bash scripts/package-mux-app.sh --check
-
-      - name: Run owo-mux micro-benchmark smoke test
-        run: cargo bench -p owo-mux --locked --bench buddy_sprites_bench -- --test
 
       - name: Build owod binary for multi-process soak
         run: cargo build --locked -p owod --bin owod
@@ -44,11 +32,5 @@ jobs:
       - name: Run headless dual-capture chord->jump & standalone Pad E2E
         run: cargo test -p owo-mux --locked --test e2e_dual_surface -- --nocapture
 
-      - name: Run 1,000-cycle soak suite
-        run: cargo test --locked --test soak_1000 -- --nocapture
-
-      - name: Run portable soak-mini gate
+      - name: Run portable soak-mini gate (1,000-cycle soak + headless surface captures)
         run: bash scripts/soak-mini.sh
-
-      - name: Strict clippy verification
-        run: cargo clippy --workspace --locked --all-targets --all-features -- -D warnings

@@ -1,4 +1,5 @@
 """Offline development installs only. No test invokes the user's services."""
+import json
 import os
 import shutil
 import threading
@@ -6,7 +7,7 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, call, patch
 
 import cutting_edge as edge
 
@@ -155,6 +156,242 @@ class Activation(unittest.TestCase):
         self.assertEqual([p.exists() for p in releases], [True, False, False, True, True, True])
         self.assertTrue(unrelated.exists())
         self.assertTrue(self.current.exists())
+
+    def test_codesign_identity_resolution(self):
+        self.assertEqual(
+            edge.resolve_identity({'OWO_CODESIGN_IDENTITY': 'Custom ID', 'OWO_DEV_CERT': 'OwO Dev'}),
+            'Custom ID',
+        )
+        self.assertEqual(
+            edge.resolve_identity({'OWO_CODESIGN_IDENTITY': '', 'OWO_DEV_CERT': 'OwO Dev'}),
+            'OwO Dev',
+        )
+        self.assertEqual(edge.resolve_identity({}), 'Apple Development')
+
+    def test_link_binary_creates_libexec_and_rejects_symlink(self):
+        dest = self.root / 'stage-link'
+        dest.mkdir()
+        exe = dest / 'owo-mux'
+        exe.write_text('bin')
+        edge.link_binary(dest, 'owo-mux', exe)
+        self.assertTrue((dest / 'libexec/owo-mux').samefile(exe))
+
+        bad = self.root / 'stage-symlink'
+        bad.mkdir()
+        outside = self.root / 'outside'
+        outside.mkdir()
+        (bad / 'libexec').symlink_to(outside)
+        bad_exe = bad / 'owo-mux'
+        bad_exe.write_text('bin')
+        with self.assertRaises(RuntimeError):
+            edge.link_binary(bad, 'owo-mux', bad_exe)
+
+    def test_stage_core_builds_embedded_assets_packages_both_apps_and_refreshes_manifests(self):
+        with tempfile.TemporaryDirectory(dir=self.root) as tmp:
+            source = Path(tmp) / 'source'
+            release_bins = source / 'target/release'
+            release_bins.mkdir(parents=True)
+            for name in ('owo', 'owod', 'owo-updater', 'owo-mux', 'owo-ptyd', 'owo-buddy-app'):
+                p = release_bins / name
+                p.write_text(f'bin-{name}')
+                p.chmod(0o755)
+            scripts_dir = source / 'scripts'
+            scripts_dir.mkdir()
+            for helper in ('cutting-edge-worker.sh', 'cutting_edge.py'):
+                h = scripts_dir / helper
+                h.write_text('#!/bin/sh\n')
+                h.chmod(0o755)
+            for crate, sid, ver in (('owo-mux', 'mux', '2.1.0'), ('owo-authd', 'auth', '2.1.0')):
+                cdir = source / 'crates' / crate
+                cdir.mkdir(parents=True)
+                (cdir / 'owo-component.json').write_text(json.dumps({
+                    'schema_version': 2,
+                    'service_id': sid,
+                    'version': ver,
+                }))
+
+            dest = self.root / 'staged-core'
+            dest.mkdir()
+            comps = dest / 'share/owo/components'
+            comps.mkdir(parents=True)
+            (comps / 'mux.json').write_text(json.dumps({'schema_version': 2, 'service_id': 'mux', 'version': '1.0.0'}))
+            (comps / 'speak.json').write_text(json.dumps({'schema_version': 2, 'service_id': 'speak', 'version': '2.0.0'}))
+            (dest / 'OwO Buddy.app/Contents').mkdir(parents=True)
+            (dest / 'OwO Buddy.app/Contents/stale').write_text('old')
+
+            commands = []
+
+            def fake_run(args, **kwargs):
+                commands.append(tuple(str(a) for a in args))
+                return MagicMock(returncode=0)
+
+            with patch.object(edge.subprocess, 'run', side_effect=fake_run):
+                edge.stage('core', source, dest)
+
+            cargo_cmds = [c for c in commands if c[0] == 'cargo']
+            self.assertEqual(len(cargo_cmds), 1)
+            self.assertIn('owo-mux/embedded-fun-assets', cargo_cmds[0])
+            self.assertTrue((dest / 'libexec/owo-buddy-app').samefile(dest / 'owo-buddy-app'))
+            self.assertTrue((dest / 'libexec/owo-mux').samefile(dest / 'owo-mux'))
+            self.assertFalse((dest / 'OwO Buddy.app/Contents/stale').exists())
+
+            pkg_mux = [c for c in commands if len(c) > 1 and c[1] == 'scripts/package-mux-app.sh']
+            pkg_buddy = [c for c in commands if len(c) > 1 and c[1] == 'scripts/package-buddy-app.sh']
+            self.assertEqual(len(pkg_mux), 1)
+            self.assertEqual(len(pkg_buddy), 1)
+            signed_targets = [c[-1] for c in commands if c[:2] == ('codesign', '--force')]
+            self.assertIn(str(dest / 'OwO Mux.app'), signed_targets)
+            self.assertIn(str(dest / 'OwO Buddy.app'), signed_targets)
+
+            self.assertEqual(json.loads((comps / 'mux.json').read_text())['version'], '2.1.0')
+            self.assertEqual(json.loads((comps / 'auth.json').read_text())['version'], '2.1.0')
+            self.assertEqual(json.loads((comps / 'speak.json').read_text())['version'], '2.0.0')
+
+            (release_bins / 'owo-buddy-app').unlink()
+            with patch.object(edge.subprocess, 'run', side_effect=fake_run):
+                with self.assertRaisesRegex(RuntimeError, 'missing core executable'):
+                    edge.stage('core', source, dest)
+
+    def test_running_tracks_buddy_app_bundle(self):
+        owod_path = str(self.old / 'owod')
+        buddy_path = str(self.old / 'OwO Buddy.app/Contents/MacOS/owo-buddy-app')
+
+        def fake_query(*args, **kwargs):
+            if '-o' in args and 'pid=,comm=' in args:
+                return f'101 {owod_path}\n202 {buddy_path}\n'
+            if '-p' in args and '101' in args:
+                return f'{owod_path} serve'
+            if '-p' in args and '202' in args:
+                return f'{buddy_path} --window'
+            raise AssertionError(f'unexpected query: {args}')
+
+        with patch.object(edge, 'query', side_effect=fake_query):
+            found = edge.running(self.root, edge.CORE_SERVICES)
+        self.assertIn('owod', found)
+        self.assertIn('owo-buddy-app', found)
+        self.assertEqual(found['owo-buddy-app'][0], 202)
+        self.assertEqual(found['owo-buddy-app'][2], 'OwO Buddy.app/Contents/MacOS/owo-buddy-app')
+        self.assertEqual(found['owo-buddy-app'][3], ['--window'])
+
+    def test_restart_kickstarts_launchd_managed_authd_without_sigterm_or_popen(self):
+        uid = os.getuid()
+        owod_exe = self.old / 'owod'
+        auth_exe = self.old / 'libexec/owo-authd'
+        stats_exe = self.old / 'libexec/owo-stats'
+        buddy_exe = self.old / 'OwO Buddy.app/Contents/MacOS/owo-buddy-app'
+        active = {
+            'owod': (100, owod_exe, 'owod', ['serve']),
+            'owo-authd': (200, auth_exe, 'libexec/owo-authd', ['--serve']),
+            'owo-stats': (300, stats_exe, 'libexec/owo-stats', []),
+            'owo-buddy-app': (400, buddy_exe, 'OwO Buddy.app/Contents/MacOS/owo-buddy-app', ['--window']),
+        }
+
+        def fake_launchctl_print(cmd, **kwargs):
+            target = cmd[2]
+            if target.endswith('/dev.owo.owod'):
+                return MagicMock(returncode=0, stdout=f'\tprogram = {self.root}/current/owod\n\tpid = 100\n')
+            if target.endswith('/dev.owo.authd'):
+                return MagicMock(returncode=0, stdout=f'\tprogram = {self.root}/current/libexec/owo-authd\n\tpid = 200\n')
+            return MagicMock(returncode=113, stdout='')
+
+        with patch.object(edge, 'running', return_value=active), \
+                patch.object(edge, 'control', return_value={'services': [
+                    {'service_id': 'auth'}, {'service_id': 'stats'}, {'service_id': 'buddy'}
+                ]}), \
+                patch.object(edge.subprocess, 'run', side_effect=fake_launchctl_print), \
+                patch.object(edge, 'query') as query, \
+                patch.object(edge, 'stop') as stop, \
+                patch.object(edge, 'start') as start, \
+                patch.object(edge, 'ready') as ready:
+            start.return_value.poll.return_value = None
+            edge.restart('core', self.old, self.new)
+
+            self.assertEqual(self.current.resolve(), self.new)
+            stop.assert_has_calls([call(400, buddy_exe), call(300, stats_exe)])
+            self.assertEqual(stop.call_count, 2)
+            query.assert_has_calls([
+                call('launchctl', 'kickstart', '-k', f'gui/{uid}/dev.owo.owod'),
+                call('launchctl', 'kickstart', '-k', f'gui/{uid}/dev.owo.authd'),
+            ])
+            start.assert_has_calls([
+                call(self.new / 'libexec/owo-stats', []),
+                call(self.new / 'OwO Buddy.app/Contents/MacOS/owo-buddy-app', ['--window']),
+            ])
+            self.assertEqual(start.call_count, 2)
+            self.assertEqual(ready.call_args_list[-1], call(self.new, {'auth', 'stats', 'buddy'}))
+
+    def test_restart_rollback_kickstarts_launchd_managed_authd_back_to_old(self):
+        uid = os.getuid()
+        owod_exe = self.old / 'owod'
+        auth_exe = self.old / 'libexec/owo-authd'
+        stats_exe = self.old / 'libexec/owo-stats'
+        active = {
+            'owod': (100, owod_exe, 'owod', ['serve']),
+            'owo-authd': (200, auth_exe, 'libexec/owo-authd', ['--serve']),
+            'owo-stats': (300, stats_exe, 'libexec/owo-stats', []),
+        }
+
+        def fake_launchctl_print(cmd, **kwargs):
+            target = cmd[2]
+            if target.endswith('/dev.owo.owod'):
+                return MagicMock(returncode=0, stdout=f'\tprogram = {self.root}/current/owod\n\tpid = 100\n')
+            if target.endswith('/dev.owo.authd'):
+                return MagicMock(returncode=0, stdout=f'\tprogram = {self.root}/current/libexec/owo-authd\n\tpid = 200\n')
+            return MagicMock(returncode=113, stdout='')
+
+        kick_targets_seen = []
+
+        def fake_query(*args, **kwargs):
+            kick_targets_seen.append((self.current.resolve(), args))
+            return ''
+
+        with patch.object(edge, 'running', return_value=active), \
+                patch.object(edge, 'control', return_value={'services': [
+                    {'service_id': 'auth'}, {'service_id': 'stats'}
+                ]}), \
+                patch.object(edge.subprocess, 'run', side_effect=fake_launchctl_print), \
+                patch.object(edge, 'query', side_effect=fake_query), \
+                patch.object(edge, 'stop'), \
+                patch.object(edge, 'start') as start, \
+                patch.object(edge, 'ready', side_effect=[None, RuntimeError('auth offline'), None]):
+            start.return_value.poll.return_value = None
+            with self.assertRaisesRegex(RuntimeError, 'auth offline'):
+                edge.restart('core', self.old, self.new)
+
+            self.assertEqual(self.current.resolve(), self.old)
+            self.assertEqual(kick_targets_seen, [
+                (self.new, ('launchctl', 'kickstart', '-k', f'gui/{uid}/dev.owo.owod')),
+                (self.new, ('launchctl', 'kickstart', '-k', f'gui/{uid}/dev.owo.authd')),
+                (self.old, ('launchctl', 'kickstart', '-k', f'gui/{uid}/dev.owo.owod')),
+                (self.old, ('launchctl', 'kickstart', '-k', f'gui/{uid}/dev.owo.authd')),
+            ])
+            start.return_value.terminate.assert_called_once()
+            self.assertEqual(start.call_args_list[-1], call(stats_exe, []))
+
+    def test_restart_rejects_mismatched_launchd_authd_pid(self):
+        owod_exe = self.old / 'owod'
+        auth_exe = self.old / 'libexec/owo-authd'
+        active = {
+            'owod': (100, owod_exe, 'owod', ['serve']),
+            'owo-authd': (200, auth_exe, 'libexec/owo-authd', ['--serve']),
+        }
+
+        def fake_launchctl_print(cmd, **kwargs):
+            target = cmd[2]
+            if target.endswith('/dev.owo.owod'):
+                return MagicMock(returncode=0, stdout=f'\tprogram = {self.root}/current/owod\n\tpid = 100\n')
+            if target.endswith('/dev.owo.authd'):
+                return MagicMock(returncode=0, stdout=f'\tprogram = {self.root}/current/libexec/owo-authd\n\tpid = 999\n')
+            return MagicMock(returncode=113, stdout='')
+
+        with patch.object(edge, 'running', return_value=active), \
+                patch.object(edge, 'control', return_value={'services': [{'service_id': 'auth'}]}), \
+                patch.object(edge.subprocess, 'run', side_effect=fake_launchctl_print), \
+                patch.object(edge, 'stop') as stop:
+            with self.assertRaisesRegex(RuntimeError, 'different launchd owo-authd'):
+                edge.restart('core', self.old, self.new)
+            stop.assert_not_called()
+            self.assertEqual(self.current.resolve(), self.old)
 
     @unittest.skipUnless(os.environ.get('OWO_TEST_BIN_DIR'), 'optional isolated local hub smoke')
     def test_real_hub_restart_preserves_pty_host(self):
