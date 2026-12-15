@@ -253,7 +253,7 @@ impl Default for SettingsViewState {
 }
 
 impl SettingsViewState {
-    /// Seeds Unified Settings with all 23 Variant `#16` OwO v2 core schema keys across all 8
+    /// Seeds Unified Settings with all 25 Variant `#16` OwO v2 core schema keys across all 8
     /// canonical categories (`Display & Identity` through `Control Plane / owod`).
     #[must_use]
     pub fn with_core_defaults() -> Self {
@@ -351,6 +351,20 @@ impl SettingsViewState {
                     "value_type": "bool",
                     "default_value": true,
                     "description": "Automatically equip biome-matched hats on the habitat helper buddy in Fun mode."
+                },
+                {
+                    "key": "mux.left_option_as_alt",
+                    "title": "Left Option as Alt/Meta",
+                    "value_type": "bool",
+                    "default_value": false,
+                    "description": "Send Escape/Alt sequences for Left Option in the terminal instead of macOS composed symbols & dead keys."
+                },
+                {
+                    "key": "mux.right_option_as_alt",
+                    "title": "Right Option as Alt/Meta",
+                    "value_type": "bool",
+                    "default_value": false,
+                    "description": "Send Escape/Alt sequences for Right Option in the terminal instead of macOS composed symbols & dead keys."
                 },
                 {
                     "key": "mux.default_session_preset",
@@ -489,6 +503,28 @@ impl SettingsViewState {
             .find(|e| e.key == "mux.buddy_gear")
             .and_then(|e| e.current_value.as_bool())
             .unwrap_or(true)
+    }
+
+    /// Returns whether `mux.left_option_as_alt` is enabled (default `false` so non-US composed
+    /// characters and dead keys work natively out of the box).
+    #[must_use]
+    pub fn left_option_as_alt(&self) -> bool {
+        self.entries
+            .iter()
+            .find(|e| e.key == "mux.left_option_as_alt")
+            .and_then(|e| e.current_value.as_bool())
+            .unwrap_or(false)
+    }
+
+    /// Returns whether `mux.right_option_as_alt` is enabled (default `false` so non-US composed
+    /// characters and dead keys work natively out of the box).
+    #[must_use]
+    pub fn right_option_as_alt(&self) -> bool {
+        self.entries
+            .iter()
+            .find(|e| e.key == "mux.right_option_as_alt")
+            .and_then(|e| e.current_value.as_bool())
+            .unwrap_or(false)
     }
 
     /// Returns the active `mux.default_session_preset` ID (defaults to `"shell"`).

@@ -480,10 +480,42 @@ impl FramePacer {
         pending_resize_ms: Option<u64>,
         has_pending_chords: bool,
     ) -> Option<Duration> {
+        self.next_timer_delay_with_fd_wakeup(
+            now_ns,
+            post_demand,
+            pty_burst_active,
+            pending_resize_ms,
+            has_pending_chords,
+            false,
+        )
+    }
+
+    /// Computes the next one-shot run-loop timer delay, parking at `None` (`0.0%` idle CPU) when
+    /// completely idle and `pty_fd_wakeup_armed` is `true` (so spontaneous PTY bytes wake via
+    /// `kqueue` instead of a `1 Hz` fallback timer).
+    #[must_use]
+    pub fn next_timer_delay_with_fd_wakeup(
+        &self,
+        now_ns: u64,
+        post_demand: ActivityDemand,
+        pty_burst_active: bool,
+        pending_resize_ms: Option<u64>,
+        has_pending_chords: bool,
+        pty_fd_wakeup_armed: bool,
+    ) -> Option<Duration> {
         if self.is_occluded() {
             return None;
         }
-        let mut delay_ns = match self.next_wake_ns(now_ns, post_demand) {
+        let wake_ns = self.next_wake_ns(now_ns, post_demand);
+        if wake_ns.is_none()
+            && !pty_burst_active
+            && pending_resize_ms.is_none()
+            && !has_pending_chords
+            && pty_fd_wakeup_armed
+        {
+            return None;
+        }
+        let mut delay_ns = match wake_ns {
             Some(wake_ns) => wake_ns.saturating_sub(now_ns),
             None => IDLE_POLL_INTERVAL_NS,
         };
@@ -501,12 +533,399 @@ impl FramePacer {
         Some(Duration::from_nanos(delay_ns))
     }
 
+    /// Selects the active presentation driver for the live macOS window host (`#350`).
+    ///
+    /// - Returns [`PresentDriver::Parked`] when occluded (`0 fps`) or completely idle with `kqueue`
+    ///   PTY FD wakeup armed (`0.0%` idle CPU, `CVDisplayLink` stopped, zero timers).
+    /// - Returns [`PresentDriver::DisplayLink`] for vblank-locked high-rate presentation (dirty
+    ///   commits, active PTY bursts, live resize drags, minigames, and >8 Hz motion).
+    /// - Returns [`PresentDriver::OneShotTimer`] for low-rate periodic wakes (Fun 8 Hz / 2 Hz
+    ///   ambient, 2 Hz blinking pips, resize debounce, chord timeouts, or detached 1 Hz fallback).
+    #[must_use]
+    pub fn select_present_driver(
+        &self,
+        now_ns: u64,
+        post_demand: ActivityDemand,
+        ctx: PresentWakeContext,
+    ) -> PresentDriver {
+        if self.is_occluded() {
+            return PresentDriver::Parked;
+        }
+        let needs_display_link = ctx.live_resizing
+            || ctx.pty_burst_active
+            || matches!(post_demand, ActivityDemand::DiscreteDirty)
+            || matches!(
+                post_demand,
+                ActivityDemand::InteractiveStream { desired_hz }
+                    if desired_hz > FUN_AMBIENT_ACTIVE_HZ
+            );
+        if needs_display_link {
+            return PresentDriver::DisplayLink;
+        }
+        match self.next_timer_delay_with_fd_wakeup(
+            now_ns,
+            post_demand,
+            false,
+            ctx.pending_resize_ms,
+            ctx.has_pending_chords,
+            ctx.pty_fd_wakeup_armed,
+        ) {
+            Some(delay) => PresentDriver::OneShotTimer(delay),
+            None => PresentDriver::Parked,
+        }
+    }
+
     #[must_use]
     pub const fn metrics(&self) -> FramePacingMetrics {
         FramePacingMetrics {
             presented_frames: self.presented_frames,
             skipped_occluded_frames: self.skipped_occluded_frames,
             missed_deadlines: self.missed_deadlines,
+        }
+    }
+}
+
+/// Host wake conditions evaluated by [`FramePacer::select_present_driver`] (`#350`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PresentWakeContext {
+    pub pty_burst_active: bool,
+    pub pending_resize_ms: Option<u64>,
+    pub has_pending_chords: bool,
+    pub live_resizing: bool,
+    pub pty_fd_wakeup_armed: bool,
+}
+
+/// Active presentation driver selected for the macOS window host (`#350`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PresentDriver {
+    /// `CVDisplayLink` stopped and zero timers armed (`0.0%` idle CPU / `0 fps` occluded).
+    Parked,
+    /// VSync-locked `CVDisplayLink` driving active presentation frames.
+    DisplayLink,
+    /// `CVDisplayLink` stopped; a single non-repeating one-shot timer handles the next low-rate wake.
+    OneShotTimer(Duration),
+}
+
+/// Kernel `kqueue` (`EVFILT_READ` + `EV_DISPATCH`) PTY FD readiness watcher (`#350`).
+///
+/// Sleeps at `0.0%` CPU inside blocking `kevent()` until spontaneous bytes arrive on any watched
+/// `owo-ptyd` `socketpair` FD, then invokes its wake callback in `< 1 frame` without spin loops.
+/// Uses `EV_DISPATCH` so each readable FD fires once until the main thread drains and calls
+/// [`Self::rearm`], and pauses delivery while occluded (`0 fps`).
+#[cfg(target_os = "macos")]
+pub struct PtyFdWakeup {
+    kq_fd: i32,
+    shared: std::sync::Arc<std::sync::Mutex<PtyWakeupShared>>,
+    needs_rearm: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    watching_any: std::sync::atomic::AtomicBool,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+#[cfg(target_os = "macos")]
+struct PtyWakeupShared {
+    desired_fds: Vec<i32>,
+    paused: bool,
+    shutdown: bool,
+    generation: u64,
+}
+
+#[cfg(target_os = "macos")]
+impl PtyFdWakeup {
+    const USER_WAKE_IDENT: usize = 1;
+
+    /// Starts the kernel `kqueue` watcher thread. `on_ready` is invoked from the watcher thread
+    /// whenever one or more watched PTY FDs become readable.
+    pub fn new<F>(on_ready: F) -> std::io::Result<Self>
+    where
+        F: Fn() + Send + 'static,
+    {
+        // SAFETY: `kqueue()` takes no arguments and returns a new owned fd or `-1` on error.
+        let kq_fd = unsafe { libc::kqueue() };
+        if kq_fd < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // Prevent child processes from inheriting our internal kqueue descriptor.
+        // SAFETY: `kq_fd` is a valid open kqueue descriptor owned by this struct.
+        let _ = unsafe { libc::fcntl(kq_fd, libc::F_SETFD, libc::FD_CLOEXEC) };
+
+        let user_ev = libc::kevent {
+            ident: Self::USER_WAKE_IDENT,
+            filter: libc::EVFILT_USER,
+            flags: libc::EV_ADD | libc::EV_CLEAR,
+            fflags: 0,
+            data: 0,
+            udata: std::ptr::null_mut(),
+        };
+        // SAFETY: Registers our `EVFILT_USER` control event on the valid `kq_fd`.
+        let rc = unsafe {
+            libc::kevent(
+                kq_fd,
+                &user_ev,
+                1,
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null(),
+            )
+        };
+        if rc < 0 {
+            let err = std::io::Error::last_os_error();
+            // SAFETY: Closing our newly created `kq_fd` on setup failure.
+            unsafe { libc::close(kq_fd) };
+            return Err(err);
+        }
+
+        let shared = std::sync::Arc::new(std::sync::Mutex::new(PtyWakeupShared {
+            desired_fds: Vec::new(),
+            paused: false,
+            shutdown: false,
+            generation: 0,
+        }));
+        let needs_rearm = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let shared_bg = std::sync::Arc::clone(&shared);
+        let rearm_bg = std::sync::Arc::clone(&needs_rearm);
+
+        let worker = std::thread::Builder::new()
+            .name("owo-mux-pty-wake".into())
+            .spawn(move || {
+                Self::run_loop(kq_fd, shared_bg, rearm_bg, on_ready);
+            })
+            .inspect_err(|_| {
+                // SAFETY: Thread spawn failed; close owned `kq_fd`.
+                unsafe { libc::close(kq_fd) };
+            })?;
+
+        Ok(Self {
+            kq_fd,
+            shared,
+            needs_rearm,
+            watching_any: std::sync::atomic::AtomicBool::new(false),
+            worker: Some(worker),
+        })
+    }
+
+    fn trigger_control_wake(&self) {
+        let trig = libc::kevent {
+            ident: Self::USER_WAKE_IDENT,
+            filter: libc::EVFILT_USER,
+            flags: 0,
+            fflags: libc::NOTE_TRIGGER,
+            data: 0,
+            udata: std::ptr::null_mut(),
+        };
+        // SAFETY: `self.kq_fd` stays open until `Drop` joins `self.worker` and closes it.
+        let _ = unsafe {
+            libc::kevent(
+                self.kq_fd,
+                &trig,
+                1,
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null(),
+            )
+        };
+    }
+
+    /// Synchronizes the watched raw PTY FDs (non-owning; `PtyTransport` retains ownership).
+    pub fn sync_fds(&self, raw_fds: &[i32]) {
+        let mut next: Vec<i32> = raw_fds.iter().copied().filter(|&fd| fd >= 0).collect();
+        next.sort_unstable();
+        next.dedup();
+        let has_any = !next.is_empty();
+        self.watching_any
+            .store(has_any, std::sync::atomic::Ordering::Release);
+
+        let should_wake = if let Ok(mut guard) = self.shared.lock() {
+            if guard.desired_fds != next {
+                guard.desired_fds = next;
+                guard.generation = guard.generation.wrapping_add(1);
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if should_wake {
+            self.needs_rearm
+                .store(false, std::sync::atomic::Ordering::Release);
+            self.trigger_control_wake();
+        }
+    }
+
+    /// Re-enables `EV_DISPATCH` filters after the main thread drains ready PTY sockets.
+    /// No-op unless a readiness wakeup actually fired since the last sync/rearm.
+    pub fn rearm(&self) {
+        if !self
+            .needs_rearm
+            .swap(false, std::sync::atomic::Ordering::AcqRel)
+        {
+            return;
+        }
+        if let Ok(mut guard) = self.shared.lock() {
+            if guard.paused || guard.desired_fds.is_empty() {
+                return;
+            }
+            guard.generation = guard.generation.wrapping_add(1);
+        }
+        self.trigger_control_wake();
+    }
+
+    /// Pauses or resumes readiness delivery (e.g. while occluded at `0 fps`).
+    pub fn set_paused(&self, paused: bool) {
+        let changed = if let Ok(mut guard) = self.shared.lock() {
+            if guard.paused != paused {
+                guard.paused = paused;
+                guard.generation = guard.generation.wrapping_add(1);
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if changed {
+            if !paused {
+                self.needs_rearm
+                    .store(false, std::sync::atomic::Ordering::Release);
+            }
+            self.trigger_control_wake();
+        }
+    }
+
+    /// Returns `true` when at least one valid PTY FD is currently registered.
+    #[must_use]
+    pub fn is_watching_any(&self) -> bool {
+        self.watching_any
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    fn apply_kqueue_filter(kq_fd: i32, fd: i32, flags: u16) {
+        let ev = libc::kevent {
+            ident: fd as usize,
+            filter: libc::EVFILT_READ,
+            flags,
+            fflags: 0,
+            data: 0,
+            udata: std::ptr::null_mut(),
+        };
+        // SAFETY: Individual registration/deletion on valid `kq_fd`; closed FDs (`EBADF`/`ENOENT`)
+        // are safely ignored by kernel without affecting sibling FDs.
+        let _ = unsafe {
+            libc::kevent(
+                kq_fd,
+                &ev,
+                1,
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null(),
+            )
+        };
+    }
+
+    fn run_loop<F>(
+        kq_fd: i32,
+        shared: std::sync::Arc<std::sync::Mutex<PtyWakeupShared>>,
+        needs_rearm: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        on_ready: F,
+    ) where
+        F: Fn() + Send + 'static,
+    {
+        let mut registered_fds: Vec<i32> = Vec::new();
+        let mut applied_gen: u64 = u64::MAX;
+        let mut events: [libc::kevent; 16] = [libc::kevent {
+            ident: 0,
+            filter: 0,
+            flags: 0,
+            fflags: 0,
+            data: 0,
+            udata: std::ptr::null_mut(),
+        }; 16];
+
+        loop {
+            let (desired, paused, shutdown, cur_gen) = match shared.lock() {
+                Ok(guard) => (
+                    guard.desired_fds.clone(),
+                    guard.paused,
+                    guard.shutdown,
+                    guard.generation,
+                ),
+                Err(_) => break,
+            };
+            if shutdown {
+                break;
+            }
+            if cur_gen != applied_gen {
+                // Remove any FDs no longer desired (or all FDs while paused).
+                for &fd in &registered_fds {
+                    if paused || !desired.contains(&fd) {
+                        Self::apply_kqueue_filter(kq_fd, fd, libc::EV_DELETE);
+                    }
+                }
+                registered_fds.clear();
+                if !paused {
+                    for &fd in &desired {
+                        Self::apply_kqueue_filter(
+                            kq_fd,
+                            fd,
+                            libc::EV_ADD | libc::EV_ENABLE | libc::EV_DISPATCH,
+                        );
+                        registered_fds.push(fd);
+                    }
+                }
+                applied_gen = cur_gen;
+            }
+
+            // SAFETY: Blocks cleanly at 0.0% CPU until a watched PTY FD or `EVFILT_USER` fires.
+            let n = unsafe {
+                libc::kevent(
+                    kq_fd,
+                    std::ptr::null(),
+                    0,
+                    events.as_mut_ptr(),
+                    events.len() as i32,
+                    std::ptr::null(),
+                )
+            };
+            if n < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                break;
+            }
+            let count = (n as usize).min(events.len());
+            let mut pty_ready = false;
+            for ev in &events[..count] {
+                if ev.filter == libc::EVFILT_READ {
+                    pty_ready = true;
+                }
+            }
+            if pty_ready {
+                let still_paused = shared.lock().map_or(true, |g| g.paused || g.shutdown);
+                if !still_paused {
+                    needs_rearm.store(true, std::sync::atomic::Ordering::Release);
+                    on_ready();
+                }
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for PtyFdWakeup {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.shared.lock() {
+            guard.shutdown = true;
+            guard.generation = guard.generation.wrapping_add(1);
+        }
+        self.trigger_control_wake();
+        if let Some(handle) = self.worker.take() {
+            let _ = handle.join();
+        }
+        if self.kq_fd >= 0 {
+            // SAFETY: Worker thread has exited; closing our owned `kq_fd`.
+            unsafe { libc::close(self.kq_fd) };
+            self.kq_fd = -1;
         }
     }
 }

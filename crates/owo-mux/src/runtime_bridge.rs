@@ -414,6 +414,8 @@ pub struct PersistedDisplayState {
     pub audio: bool,
     pub reduce_motion: bool,
     pub mux_buddy_gear: bool,
+    pub mux_left_option_as_alt: bool,
+    pub mux_right_option_as_alt: bool,
     pub buddy_roaming: bool,
     pub buddy_enabled: bool,
     pub buddy_brain: String,
@@ -1230,6 +1232,8 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             audio: self.audio.display_audio_enabled(),
             reduce_motion: self.shell.reduce_motion(),
             mux_buddy_gear: self.shell.mux_buddy_gear(),
+            mux_left_option_as_alt: self.shell.left_option_as_alt(),
+            mux_right_option_as_alt: self.shell.right_option_as_alt(),
             buddy_roaming: self.shell.buddy_roaming(),
             buddy_enabled: self.shell.buddy_enabled(),
             buddy_brain: self.shell.buddy_brain().to_owned(),
@@ -3724,6 +3728,22 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                 .set_value("mux.buddy_gear", Value::Bool(gear), now);
         }
 
+        if let Some(left_opt) = cfg.get("mux.left_option_as_alt").and_then(Value::as_bool) {
+            let _ = self.shell.settings_mut().set_value(
+                "mux.left_option_as_alt",
+                Value::Bool(left_opt),
+                now,
+            );
+        }
+
+        if let Some(right_opt) = cfg.get("mux.right_option_as_alt").and_then(Value::as_bool) {
+            let _ = self.shell.settings_mut().set_value(
+                "mux.right_option_as_alt",
+                Value::Bool(right_opt),
+                now,
+            );
+        }
+
         if let Some(roaming) = cfg.get("buddy.roaming").and_then(Value::as_bool) {
             let _ = self
                 .shell
@@ -4133,8 +4153,38 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         Ok(outcome)
     }
 
+    /// Returns raw Unix FDs for all currently attached PTY `socketpair` streams (`#350`).
+    #[must_use]
+    pub fn attached_pty_fds(&self) -> Vec<i32> {
+        self.shell.attached_pty_fds()
+    }
+
+    /// Exact logical cursor rectangle inside the active terminal viewport for IME candidate placement.
+    #[must_use]
+    pub fn cursor_viewport_rect(&self) -> Option<crate::render_target::Rect> {
+        self.shell.cursor_viewport_rect()
+    }
+
+    /// Sets or clears inline IME composition preedit text rendered at the live terminal cursor cell.
+    pub fn set_ime_preedit(&mut self, preedit: Option<String>) {
+        self.shell.set_ime_preedit(preedit);
+    }
+
+    /// Returns whether `mux.left_option_as_alt` is enabled.
+    #[must_use]
+    pub fn left_option_as_alt(&self) -> bool {
+        self.shell.left_option_as_alt()
+    }
+
+    /// Returns whether `mux.right_option_as_alt` is enabled.
+    #[must_use]
+    pub fn right_option_as_alt(&self) -> bool {
+        self.shell.right_option_as_alt()
+    }
+
     /// Preserve native key repeat inside terminals and editors. A held shortcut
-    /// must not authorize a second session switch.
+    /// must not authorize a second session switch, while Kitty `:2` repeat events
+    /// propagate through `shell.set_key_repeat(auto_repeat)`.
     pub fn inject_window_input(
         &mut self,
         batch: &InjectBatchParams,
@@ -4143,14 +4193,39 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         auto_repeat: bool,
     ) -> Result<ShellInjectOutcome, RenderError> {
         if !auto_repeat {
+            self.shell.set_key_repeat(false);
             return self.inject_in_viewport(batch, width, height);
         }
         let original = std::mem::replace(
             &mut self.shell.session_control,
             crate::shell::SessionControl::AutoRepeat,
         );
+        self.shell.set_key_repeat(true);
         let result = self.inject_in_viewport(batch, width, height);
+        self.shell.set_key_repeat(false);
         self.shell.session_control = original;
+        result
+    }
+
+    /// Routes native macOS hover-scroll events over the live window even when unfocused,
+    /// without altering `window_active` focus state (`#350`).
+    pub fn inject_window_scroll(
+        &mut self,
+        x: f64,
+        y: f64,
+        dx: f64,
+        dy: f64,
+        width: u32,
+        height: u32,
+    ) -> Result<ShellInjectOutcome, RenderError> {
+        let batch = InjectBatchParams {
+            surface: Some("mux".into()),
+            events: vec![owo_ctl::InjectEvent::Scroll { x, y, dx, dy }],
+            extra: Map::new(),
+        };
+        self.shell.set_allow_inactive_scroll(true);
+        let result = self.inject_in_viewport(&batch, width, height);
+        self.shell.set_allow_inactive_scroll(false);
         result
     }
 
@@ -4208,6 +4283,14 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
     pub fn status(&self) -> Map<String, Value> {
         let mut out = Map::new();
         out.insert("caffeine".into(), self.caffeine.status());
+        out.insert(
+            "left_option_as_alt".into(),
+            Value::Bool(self.left_option_as_alt()),
+        );
+        out.insert(
+            "right_option_as_alt".into(),
+            Value::Bool(self.right_option_as_alt()),
+        );
         out.insert(
             "service_id".into(),
             Value::String(MUX_SERVICE_ID.to_owned()),
@@ -4963,6 +5046,18 @@ fn diff_persisted_entries(
             out.push((
                 "mux.buddy_gear".to_owned(),
                 Value::Bool(cur_display.mux_buddy_gear),
+            ));
+        }
+        if cur_display.mux_left_option_as_alt != prev.mux_left_option_as_alt {
+            out.push((
+                "mux.left_option_as_alt".to_owned(),
+                Value::Bool(cur_display.mux_left_option_as_alt),
+            ));
+        }
+        if cur_display.mux_right_option_as_alt != prev.mux_right_option_as_alt {
+            out.push((
+                "mux.right_option_as_alt".to_owned(),
+                Value::Bool(cur_display.mux_right_option_as_alt),
             ));
         }
         if cur_display.buddy_roaming != prev.buddy_roaming {
@@ -9290,6 +9385,8 @@ mod tests {
             audio: false,
             reduce_motion: false,
             mux_buddy_gear: true,
+            mux_left_option_as_alt: false,
+            mux_right_option_as_alt: false,
             buddy_roaming: true,
             buddy_enabled: true,
             buddy_brain: "code".into(),
@@ -9362,6 +9459,8 @@ mod tests {
             audio: false,
             reduce_motion: false,
             mux_buddy_gear: true,
+            mux_left_option_as_alt: false,
+            mux_right_option_as_alt: false,
             buddy_roaming: true,
             buddy_enabled: true,
             buddy_brain: "code".into(),
@@ -9423,6 +9522,8 @@ mod tests {
             audio: false,
             reduce_motion: false,
             mux_buddy_gear: true,
+            mux_left_option_as_alt: false,
+            mux_right_option_as_alt: false,
             buddy_roaming: true,
             buddy_enabled: true,
             buddy_brain: "code".into(),
@@ -9448,6 +9549,8 @@ mod tests {
             audio: false,
             reduce_motion: false,
             mux_buddy_gear: true,
+            mux_left_option_as_alt: false,
+            mux_right_option_as_alt: false,
             buddy_roaming: true,
             buddy_enabled: true,
             buddy_brain: "code".into(),
@@ -9470,6 +9573,8 @@ mod tests {
             audio: false,
             reduce_motion: false,
             mux_buddy_gear: true,
+            mux_left_option_as_alt: false,
+            mux_right_option_as_alt: false,
             buddy_roaming: true,
             buddy_enabled: true,
             buddy_brain: "code".into(),
