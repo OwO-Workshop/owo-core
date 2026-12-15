@@ -848,8 +848,10 @@ pub fn run_doctor_with_options(
     })
 }
 
-/// RPC timeout for supervision checks; `service.start` waits up to owod's 5s cold-start budget.
-const SUPERVISION_RPC_TIMEOUT: Duration = Duration::from_secs(10);
+/// Timeout for reading supervision state from owod.
+const SUPERVISION_READ_TIMEOUT: Duration = Duration::from_secs(2);
+/// `service.start` waits up to owod's 5s cold-start budget.
+const SUPERVISION_START_TIMEOUT: Duration = Duration::from_secs(10);
 
 fn check_or_fix_supervised_components(
     socket_path: &Path,
@@ -857,7 +859,7 @@ fn check_or_fix_supervised_components(
     checks: &mut Vec<DoctorCheckResult>,
 ) {
     // owod being offline is already reported by the socket check; nothing to supervise then.
-    let Ok(mut rpc) = RpcClient::connect(socket_path, SUPERVISION_RPC_TIMEOUT) else {
+    let Ok(mut rpc) = RpcClient::connect(socket_path, SUPERVISION_READ_TIMEOUT) else {
         return;
     };
     let health = match rpc.call_raw("service.health", Map::new()) {
@@ -879,7 +881,8 @@ fn check_or_fix_supervised_components(
             "service_id".to_owned(),
             Value::String(service_id.to_owned()),
         );
-        rpc.call_raw("service.start", params)
+        RpcClient::connect(socket_path, SUPERVISION_START_TIMEOUT)
+            .and_then(|mut rpc| rpc.call_raw("service.start", params))
             .map(|_| ())
             .map_err(|err| err.to_string())
     }));
@@ -904,7 +907,8 @@ fn supervision_checks(
             let status = entry.get("status")?.as_str()?;
             let failing = match status {
                 "degraded" => "failed",
-                "missing" | "pending" => "warn",
+                // `pending` is already being relaunched by owod; starting it again would race.
+                "missing" => "warn",
                 _ => return None,
             };
             let id = format!("component.{service_id}.supervision");

@@ -1113,14 +1113,18 @@ impl MicrokernelHub {
     }
 
     fn supervise_stop(&mut self, service_id: &str) {
+        if !self.registry.is_supervised(service_id) {
+            return;
+        }
         if let Some(sup) = self.supervisor.as_mut() {
             sup.on_stop(service_id);
         }
     }
 
     fn supervise_start(&mut self, service_id: &str) {
+        let now_mono_ms = self.clock.now_ms();
         if let Some(sup) = self.supervisor.as_mut() {
-            sup.on_start(service_id);
+            sup.on_start(service_id, now_mono_ms);
         }
     }
 
@@ -1132,18 +1136,13 @@ impl MicrokernelHub {
         };
         let now_mono_ms = self.clock.now_ms();
         let registry = &self.registry;
-        let actions = sup.take_due(
-            now_mono_ms,
-            |id| registry.get(id).is_some_and(|s| s.online),
-            |id| {
-                registry
-                    .get(id)
-                    .is_some_and(|s| s.health_status == ServiceHealthStatus::Degraded)
-            },
-        );
+        let actions = sup.take_due(now_mono_ms, |id| registry.get(id).is_some_and(|s| s.online));
+        if self.draining.is_some() {
+            // The successor owod re-arms supervision at its own boot.
+            return Vec::new();
+        }
         for id in &actions.degraded {
             self.log_supervisor_event(
-                LogLevel::Warn,
                 "component.degraded",
                 id,
                 "crash loop: owod stopped relaunching; run `owo doctor --fix`",
@@ -1168,14 +1167,14 @@ impl MicrokernelHub {
             .collect()
     }
 
-    fn log_supervisor_event(&self, level: LogLevel, message: &str, service_id: &str, detail: &str) {
+    fn log_supervisor_event(&self, message: &str, service_id: &str, detail: &str) {
         let mut payload = Map::new();
         payload.insert("service_id".into(), Value::String(service_id.to_owned()));
         payload.insert("detail".into(), Value::String(detail.to_owned()));
         if let Err(err) = self.log_store.emit(LogEmitInput {
             ts_ms: None,
             ts_mono_ns: Some(self.clock.now_ms().saturating_mul(1_000_000)),
-            level,
+            level: LogLevel::Warn,
             service: "owod".to_owned(),
             session_id: None,
             op_id: None,
@@ -3788,7 +3787,9 @@ impl ReactorRuntime {
                 }
             }
             inflight.waiters = remaining;
-            if group_expired || inflight.waiters.is_empty() {
+            // Waiter-less entries (supervisor launches) live until the group deadline so
+            // callers coalesce onto them instead of launching a second copy.
+            if group_expired {
                 empty_cold_starts.push(service_id.clone());
             }
         }
@@ -3837,11 +3838,15 @@ impl ReactorRuntime {
         }
 
         // 5. Supervised launches (boot grace, crash backoff) on the worker pool.
-        let jobs = self
-            .hub
-            .lock()
-            .map(|mut g| g.take_supervised_launches())
-            .unwrap_or_default();
+        let (jobs, budget_ms) = self.hub.lock().map_or_else(
+            |_| (Vec::new(), 0),
+            |mut g| {
+                (
+                    g.take_supervised_launches(),
+                    g.cold_start_timeout_ms().max(50),
+                )
+            },
+        );
         for job in jobs {
             let WorkerJob::ColdStartLaunch { ref service_id, .. } = job else {
                 continue;
@@ -3851,14 +3856,27 @@ impl ReactorRuntime {
                 continue;
             }
             let service_id = service_id.clone();
-            if let Err(err) = self.worker_pool.try_submit(job) {
-                if let Ok(g) = self.hub.lock() {
-                    g.log_supervisor_event(
-                        LogLevel::Warn,
-                        "component.relaunch_failed",
-                        &service_id,
-                        &format!("could not queue relaunch: {err}"),
+            match self.worker_pool.try_submit(job) {
+                Ok(()) => {
+                    self.inflight_cold_starts.insert(
+                        service_id.clone(),
+                        InflightColdStart {
+                            deadline_mono_ms: now_mono_ms.saturating_add(budget_ms),
+                            timeout_budget_ms: budget_ms,
+                            launch_detail: None,
+                            recovery_cmd: format!("owo component restart {service_id}"),
+                            waiters: Vec::new(),
+                        },
                     );
+                }
+                Err(err) => {
+                    if let Ok(g) = self.hub.lock() {
+                        g.log_supervisor_event(
+                            "component.relaunch_failed",
+                            &service_id,
+                            &format!("could not queue relaunch: {err}"),
+                        );
+                    }
                 }
             }
         }
@@ -3914,18 +3932,18 @@ impl ReactorRuntime {
                         });
                         if already_online {
                             self.resume_cold_start_waiters(&service_id);
-                        } else if !self.inflight_cold_starts.contains_key(&service_id) {
-                            // Supervisor launch: no caller waits, so record it for `log.query`.
-                            if let Ok(g) = self.hub.lock() {
-                                g.log_supervisor_event(
-                                    LogLevel::Warn,
-                                    "component.relaunch_failed",
-                                    &service_id,
-                                    &failure.message,
-                                );
-                            }
                         } else if let Some(inflight) = self.inflight_cold_starts.remove(&service_id)
                         {
+                            if inflight.waiters.is_empty() {
+                                // Supervisor launch: no caller waits, so record it for `log.query`.
+                                if let Ok(g) = self.hub.lock() {
+                                    g.log_supervisor_event(
+                                        "component.relaunch_failed",
+                                        &service_id,
+                                        &failure.message,
+                                    );
+                                }
+                            }
                             let err = cold_start_error(
                                 ErrorCode::Unavailable,
                                 &service_id,

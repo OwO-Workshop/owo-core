@@ -118,10 +118,14 @@ impl Supervisor {
         entry.due_ms = None;
     }
 
-    /// Clears stopped/degraded state after an explicit `service.start`.
-    pub fn on_start(&mut self, service_id: &str) {
+    /// Clears stopped/degraded state after an explicit `service.start` and re-checks after the
+    /// grace period, so a start that fails is still retried.
+    pub fn on_start(&mut self, service_id: &str, now_ms: u64) {
         if let Some(entry) = self.entries.get_mut(service_id) {
-            *entry = Entry::default();
+            *entry = Entry {
+                due_ms: Some(now_ms.saturating_add(self.config.grace_ms)),
+                ..Entry::default()
+            };
         }
     }
 
@@ -131,14 +135,8 @@ impl Supervisor {
         self.entries.values().filter_map(|e| e.due_ms).min()
     }
 
-    /// Resolves every check due at `now_ms`. `is_online` reports live registration and
-    /// `registry_degraded` reports the registry's own crash-loop verdict.
-    pub fn take_due(
-        &mut self,
-        now_ms: u64,
-        is_online: impl Fn(&str) -> bool,
-        registry_degraded: impl Fn(&str) -> bool,
-    ) -> DueActions {
+    /// Resolves every check due at `now_ms`; `is_online` reports live registration.
+    pub fn take_due(&mut self, now_ms: u64, is_online: impl Fn(&str) -> bool) -> DueActions {
         let config = self.config;
         let mut out = DueActions::default();
         for (id, entry) in &mut self.entries {
@@ -150,7 +148,7 @@ impl Supervisor {
                 continue;
             }
             prune(&mut entry.launches, now_ms);
-            if entry.launches.len() >= CRASH_LOOP_THRESHOLD || registry_degraded(id) {
+            if entry.launches.len() >= CRASH_LOOP_THRESHOLD {
                 entry.degraded = true;
                 out.degraded.push(id.clone());
                 continue;
@@ -225,15 +223,15 @@ mod tests {
     fn boot_launches_missing_component_after_grace_only() {
         let mut sup = Supervisor::new(CFG);
         sup.arm_boot(["auth".to_owned()], 0);
-        assert!(sup.take_due(99, offline, offline).launch.is_empty());
-        assert_eq!(sup.take_due(100, offline, offline).launch, vec!["auth"]);
+        assert!(sup.take_due(99, offline).launch.is_empty());
+        assert_eq!(sup.take_due(100, offline).launch, vec!["auth"]);
     }
 
     #[test]
     fn boot_skips_component_that_registered_within_grace() {
         let mut sup = Supervisor::new(CFG);
         sup.arm_boot(["auth".to_owned()], 0);
-        assert_eq!(sup.take_due(100, |_| true, offline), DueActions::default());
+        assert_eq!(sup.take_due(100, |_| true), DueActions::default());
         assert_eq!(sup.next_due_ms(), None);
     }
 
@@ -247,12 +245,12 @@ mod tests {
             let due = sup.next_due_ms().unwrap_or(u64::MAX);
             delays.push(due - now);
             now = due;
-            assert_eq!(sup.take_due(now, offline, offline).launch, vec!["auth"]);
+            assert_eq!(sup.take_due(now, offline).launch, vec!["auth"]);
         }
         assert_eq!(delays, vec![10, 20, 40, 80, 160]);
         sup.on_crash("auth", now);
         let due = sup.next_due_ms().unwrap_or(u64::MAX);
-        let acts = sup.take_due(due, offline, offline);
+        let acts = sup.take_due(due, offline);
         assert!(acts.launch.is_empty());
         assert_eq!(acts.degraded, vec!["auth"]);
         sup.on_crash("auth", due);
@@ -265,21 +263,13 @@ mod tests {
     }
 
     #[test]
-    fn registry_degraded_verdict_stops_relaunch() {
-        let mut sup = Supervisor::new(CFG);
-        sup.on_crash("auth", 0);
-        let acts = sup.take_due(10, offline, |_| true);
-        assert_eq!(acts.degraded, vec!["auth"]);
-    }
-
-    #[test]
     fn launch_that_never_registers_is_retried_and_bounded() {
         let mut sup = Supervisor::new(CFG);
         sup.arm_boot(["auth".to_owned()], 0);
         let mut launches = 0;
         let mut degraded = Vec::new();
         while let Some(due) = sup.next_due_ms() {
-            let acts = sup.take_due(due, offline, offline);
+            let acts = sup.take_due(due, offline);
             launches += acts.launch.len();
             degraded.extend(acts.degraded);
         }
@@ -295,16 +285,17 @@ mod tests {
         sup.on_crash("auth", 1);
         assert_eq!(sup.next_due_ms(), None);
         assert_eq!(sup.statuses(offline)[0].status, SupervisionStatus::Stopped);
-        sup.on_start("auth");
-        sup.on_crash("auth", 2);
-        assert_eq!(sup.next_due_ms(), Some(12));
+        sup.on_start("auth", 2);
+        assert_eq!(sup.next_due_ms(), Some(102), "start re-checks after grace");
+        sup.on_crash("auth", 3);
+        assert_eq!(sup.next_due_ms(), Some(13));
     }
 
     #[test]
     fn launches_outside_crash_window_are_forgotten() {
         let mut sup = Supervisor::new(CFG);
         sup.on_crash("auth", 0);
-        let _ = sup.take_due(10, offline, offline);
+        let _ = sup.take_due(10, offline);
         sup.on_crash("auth", 10 + CRASH_LOOP_WINDOW_MS + 1);
         assert_eq!(sup.next_due_ms(), Some(10 + CRASH_LOOP_WINDOW_MS + 1 + 10));
     }
