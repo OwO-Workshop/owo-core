@@ -6,7 +6,6 @@
 //! route strictly through `owod.sock` via [`OwodStudioClient`].
 
 #![cfg(target_os = "macos")]
-#![allow(unsafe_code)]
 
 use std::cell::RefCell;
 use std::ffi::{c_char, c_void, CStr, CString};
@@ -769,6 +768,7 @@ fn render_buddy_tab(state: &MainThreadUiState, content_w: f64) -> Result<(), Bud
             )?,
         )?;
     } else {
+        // shortcut: caps visible picker rows to fit fixed 462px panel, add NSScrollView if pack counts exceed 6
         for (idx, buddy) in snap.buddies.iter().take(6).enumerate() {
             let y = 170.0 + (idx as f64) * 36.0;
             let title = if buddy.active {
@@ -819,6 +819,7 @@ fn render_gear_tab(state: &MainThreadUiState, content_w: f64) -> Result<(), Budd
         return Ok(());
     }
 
+    // shortcut: caps visible gear rows to fit fixed 462px panel, add NSScrollView if gear counts exceed 9
     for (idx, gear) in snap.gear.iter().take(9).enumerate() {
         let y = 44.0 + (idx as f64) * 36.0;
         let equipped = snap
@@ -1331,12 +1332,7 @@ fn maybe_spawn_embedded_service(
 ) -> Option<JoinHandle<()>> {
     // Only host an in-process `BuddyService` if `owod` is reachable and no `buddy` daemon is
     // registered yet. Even then, all Studio UI actions still go strictly through `owod.sock`!
-    let registered = match transport.is_buddy_registered() {
-        Ok(true) => return None,
-        Ok(false) => false,
-        Err(_) => return None,
-    };
-    if registered {
+    if !matches!(transport.is_buddy_registered(), Ok(false)) {
         return None;
     }
 
@@ -1471,9 +1467,22 @@ pub fn run_buddy_app(config: BuddyAppLaunchConfig) -> Result<(), BuddyError> {
     let _owned_panel = OwnedObjc::from_owned(panel_ptr);
 
     let clear_color = ns_color_srgb(0, 0, 0, 0.0)?;
+    // Force Dark Aqua appearance so NSButton titles stay legible on dark-studio surfaces even when
+    // macOS system appearance is set to Light Mode.
+    let appearance_cls = get_class(c"NSAppearance")?;
+    let dark_aqua = unsafe {
+        msg_send!(
+            appearance_cls,
+            get_sel(c"appearanceNamed:")?,
+            (ns_string("NSAppearanceNameDarkAqua")?, NonNull<c_void>) => Option<NonNull<c_void>>
+        )
+    };
     // NSWindowCollectionBehaviorMoveToActiveSpace (2) | FullScreenAuxiliary (256)
     let collection_behavior: usize = 2 | 256;
     unsafe {
+        if let Some(app_dark) = dark_aqua {
+            msg_send!(panel_ptr, get_sel(c"setAppearance:")?, (app_dark, NonNull<c_void>) => ());
+        }
         msg_send!(panel_ptr, get_sel(c"setOpaque:")?, (0_i8, i8) => ());
         msg_send!(panel_ptr, get_sel(c"setBackgroundColor:")?, (clear_color, NonNull<c_void>) => ());
         msg_send!(panel_ptr, get_sel(c"setHasShadow:")?, (1_i8, i8) => ());
