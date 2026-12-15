@@ -43,8 +43,10 @@ mod macos_gpu {
 
     use crate::raster::{CoreTextCache, MAX_PHYS_FONT_SIZE};
     use crate::render_target::{
-        ActivationPolicy, ColorRgba, MuxRenderTarget, RenderBackendInfo, RenderError, RenderScene,
-        RenderedFrame, SceneGlow, SceneQuad, SceneSprite, SceneText, TextAlign,
+        compute_cell_decoration_rects, effective_cell_color, iter_cell_grid_clusters,
+        ActivationPolicy, CellDecorationParams, CellStrokeRect, ColorRgba, MuxRenderTarget,
+        RenderBackendInfo, RenderError, RenderScene, RenderedFrame, SceneGlow, SceneQuad,
+        SceneSprite, SceneText, TextAlign,
     };
 
     use super::{MetalRendererStats, OffscreenGpuTimings};
@@ -826,6 +828,7 @@ fragment float4 text_frag(
     struct TextMaskStyleKey {
         phys_size_tenths: u32,
         bold: bool,
+        italic: bool,
     }
 
     #[derive(Debug, Clone, Copy)]
@@ -841,6 +844,9 @@ fragment float4 text_frag(
         descent: f64,
     }
 
+    /// Reserved solid `255` alpha patch size at `(0, 0)` in `TextGlyphAtlas` for underline/strikethrough.
+    const SOLID_PATCH_DIM: u32 = 2;
+
     struct TextGlyphAtlas {
         texture: OwnedObjc,
         packer: ShelfPacker,
@@ -851,7 +857,10 @@ fragment float4 text_frag(
     }
 
     impl TextGlyphAtlas {
-        fn new(device: NonNull<c_void>) -> Result<Self, RenderError> {
+        fn new(
+            device: NonNull<c_void>,
+            sel_replace_region: NonNull<c_void>,
+        ) -> Result<Self, RenderError> {
             let texture = create_2d_texture(
                 device,
                 MTL_PIXEL_FORMAT_R8_UNORM,
@@ -860,9 +869,26 @@ fragment float4 text_frag(
                 MTL_TEXTURE_USAGE_SHADER_READ,
             )?;
             let coretext = CoreTextCache::new()?;
+            let mut packer = ShelfPacker::new(ATLAS_DIM, ATLAS_DIM, ATLAS_GUTTER);
+            // Permanently reserve `(0, 0)..(2, 2)` as a solid `255` mask patch for cell-grid
+            // underline/strikethrough strokes so they batch inside `DrawBatch::Texts`.
+            let _ = packer.allocate(SOLID_PATCH_DIM, SOLID_PATCH_DIM);
+            let solid = [255u8; (SOLID_PATCH_DIM * SOLID_PATCH_DIM) as usize];
+            upload_texture_region(
+                texture.as_non_null(),
+                sel_replace_region,
+                TextureUploadRect {
+                    x: 0,
+                    y: 0,
+                    width: SOLID_PATCH_DIM,
+                    height: SOLID_PATCH_DIM,
+                },
+                &solid,
+                SOLID_PATCH_DIM as usize,
+            );
             Ok(Self {
                 texture,
-                packer: ShelfPacker::new(ATLAS_DIM, ATLAS_DIM, ATLAS_GUTTER),
+                packer,
                 coretext,
                 entries: HashMap::new(),
                 entry_count: 0,
@@ -874,7 +900,14 @@ fragment float4 text_frag(
             self.entries.clear();
             self.entry_count = 0;
             self.packer.reset();
+            // Re-reserve `(0, 0)..(2, 2)` so the initial solid mask texels are never overwritten.
+            let _ = self.packer.allocate(SOLID_PATCH_DIM, SOLID_PATCH_DIM);
             self.resets = self.resets.saturating_add(1);
+        }
+
+        fn font_metrics(&mut self, style: TextMaskStyleKey) -> Result<(f64, f64), RenderError> {
+            self.coretext
+                .font_metrics(style.bold, style.italic, style.phys_size_tenths)
         }
 
         /// Looks up or rasterizes and uploads a text run. Returns `(tile, did_reset_atlas)`.
@@ -889,9 +922,12 @@ fragment float4 text_frag(
                 return Ok((tile, false));
             }
 
-            let mask =
-                self.coretext
-                    .rasterize_alpha_mask(style.bold, style.phys_size_tenths, text)?;
+            let mask = self.coretext.rasterize_alpha_mask(
+                style.bold,
+                style.italic,
+                style.phys_size_tenths,
+                text,
+            )?;
             if mask.width == 0 || mask.height == 0 {
                 let empty_tile = CachedGlyphTile {
                     atlas_x: 0,
@@ -1367,9 +1403,10 @@ fragment float4 text_frag(
                 MTL_PIXEL_FORMAT_BGRA8_UNORM,
             )?;
             let nearest_sampler = create_nearest_sampler(device.as_non_null())?;
-            let text_atlas = TextGlyphAtlas::new(device.as_non_null())?;
-            let sprite_cache = SpriteTextureCache::new(device.as_non_null())?;
             let selectors = MetalSelectors::resolve()?;
+            let text_atlas =
+                TextGlyphAtlas::new(device.as_non_null(), selectors.sel_replace_region)?;
+            let sprite_cache = SpriteTextureCache::new(device.as_non_null())?;
 
             Ok(Self {
                 device,
@@ -1606,6 +1643,87 @@ fragment float4 text_frag(
                         else {
                             continue;
                         };
+                        if let TextAlign::CellGrid(grid_style) = item.align {
+                            let cell_advance_px = f64::from(grid_style.cell_advance()) * scale;
+                            if !cell_advance_px.is_finite() || cell_advance_px <= 0.0 {
+                                continue;
+                            }
+                            let fg = effective_cell_color(item.color, grid_style.dim);
+                            if fg.a == 0 {
+                                continue;
+                            }
+                            let fg_f32 = fg.to_f32_array();
+                            let (ascent, descent) = self.text_atlas.font_metrics(style)?;
+                            let line_h = ascent + descent;
+                            let y_top_baseline = if text_box.rh > line_h {
+                                text_box.ry + (text_box.rh - line_h) * 0.5 + ascent
+                            } else {
+                                text_box.ry + ascent
+                            };
+                            let clip_x0_f = (text_box.rx.floor() as i64)
+                                .clamp(0, i64::from(text_box.phys_w))
+                                as f64;
+                            let clip_x1_f = ((text_box.rx + text_box.rw).ceil() as i64)
+                                .clamp(0, i64::from(text_box.phys_w))
+                                as f64;
+                            let mut total_cols = 0usize;
+
+                            for cluster in iter_cell_grid_clusters(&item.text) {
+                                total_cols =
+                                    cluster.col.saturating_add(usize::from(cluster.width));
+                                if cluster.grapheme == " " {
+                                    continue;
+                                }
+                                let cell_x = text_box.rx + (cluster.col as f64) * cell_advance_px;
+                                let span_w = f64::from(cluster.width) * cell_advance_px;
+                                if cell_x + span_w + text_box.phys_font_size < clip_x0_f
+                                    || cell_x - text_box.phys_font_size > clip_x1_f
+                                {
+                                    continue;
+                                }
+                                let (tile, reset) = self.text_atlas.get_or_upload(
+                                    style,
+                                    cluster.grapheme,
+                                    self.selectors.sel_replace_region,
+                                    &mut drain_in_flight,
+                                )?;
+                                if reset {
+                                    atlas_reset = true;
+                                }
+                                if let Some(inst) = build_cell_glyph_instance(
+                                    &tile,
+                                    cell_x,
+                                    y_top_baseline,
+                                    text_box,
+                                    fg_f32,
+                                ) {
+                                    self.prepared.texts.push(inst);
+                                }
+                            }
+
+                            let (underline_rect, strike_rect) =
+                                compute_cell_decoration_rects(CellDecorationParams {
+                                    rx: text_box.rx,
+                                    ry: text_box.ry,
+                                    rw: text_box.rw,
+                                    rh: text_box.rh,
+                                    phys_w: text_box.phys_w,
+                                    phys_h: text_box.phys_h,
+                                    scale,
+                                    ascent,
+                                    descent,
+                                    total_cols,
+                                    cell_advance_px,
+                                    style: grid_style,
+                                });
+                            for stroke in [underline_rect, strike_rect].into_iter().flatten() {
+                                self.prepared
+                                    .texts
+                                    .push(build_solid_text_stroke_instance(stroke, fg_f32));
+                            }
+                            continue;
+                        }
+
                         let (tile, reset) = self.text_atlas.get_or_upload(
                             style,
                             &item.text,
@@ -2580,6 +2698,7 @@ fragment float4 text_frag(
         ry: f64,
         rw: f64,
         rh: f64,
+        phys_font_size: f64,
         phys_w: u32,
         phys_h: u32,
     }
@@ -2623,9 +2742,11 @@ fragment float4 text_frag(
         {
             return None;
         }
+        let italic = matches!(item.align, TextAlign::CellGrid(s) if s.italic);
         let style = TextMaskStyleKey {
             phys_size_tenths: (phys_font_size * 10.0).round().max(10.0) as u32,
             bold: item.bold,
+            italic,
         };
         Some((
             style,
@@ -2634,10 +2755,69 @@ fragment float4 text_frag(
                 ry,
                 rw,
                 rh,
+                phys_font_size,
                 phys_w,
                 phys_h,
             },
         ))
+    }
+
+    fn build_cell_glyph_instance(
+        tile: &CachedGlyphTile,
+        cell_x: f64,
+        y_top_baseline: f64,
+        box_px: TextBoxPx,
+        color: [f32; 4],
+    ) -> Option<TextInstance> {
+        if tile.width == 0 || tile.height == 0 {
+            return None;
+        }
+        let dst_origin_x = (cell_x.round() as i64) - i64::from(tile.pad_x);
+        let dst_origin_y = (y_top_baseline.round() as i64) - i64::from(tile.baseline_from_top);
+
+        let clip_x0 = (box_px.rx.floor() as i64).clamp(0, i64::from(box_px.phys_w));
+        let clip_y0 = (box_px.ry.floor() as i64).clamp(0, i64::from(box_px.phys_h));
+        let clip_x1 = ((box_px.rx + box_px.rw).ceil() as i64).clamp(0, i64::from(box_px.phys_w));
+        let clip_y1 = ((box_px.ry + box_px.rh).ceil() as i64).clamp(0, i64::from(box_px.phys_h));
+
+        let x_start = dst_origin_x.max(clip_x0);
+        let x_end = (dst_origin_x + i64::from(tile.width)).min(clip_x1);
+        let y_start = dst_origin_y.max(clip_y0);
+        let y_end = (dst_origin_y + i64::from(tile.height)).min(clip_y1);
+        if x_end <= x_start || y_end <= y_start {
+            return None;
+        }
+
+        let inv = 1.0 / (ATLAS_DIM as f32);
+        let sx0 = (x_start - dst_origin_x) as f32;
+        let sy0 = (y_start - dst_origin_y) as f32;
+        let sx1 = (x_end - dst_origin_x) as f32;
+        let sy1 = (y_end - dst_origin_y) as f32;
+
+        Some(TextInstance {
+            dst_rect: [x_start as f32, y_start as f32, x_end as f32, y_end as f32],
+            uv_rect: [
+                (tile.atlas_x as f32 + sx0) * inv,
+                (tile.atlas_y as f32 + sy0) * inv,
+                (tile.atlas_x as f32 + sx1) * inv,
+                (tile.atlas_y as f32 + sy1) * inv,
+            ],
+            color,
+        })
+    }
+
+    fn build_solid_text_stroke_instance(stroke: CellStrokeRect, color: [f32; 4]) -> TextInstance {
+        let center_uv = 0.5 / (ATLAS_DIM as f32);
+        TextInstance {
+            dst_rect: [
+                stroke.x0 as f32,
+                stroke.y0 as f32,
+                stroke.x1 as f32,
+                stroke.y1 as f32,
+            ],
+            uv_rect: [center_uv, center_uv, center_uv, center_uv],
+            color,
+        }
     }
 
     fn build_text_instance(
@@ -2655,7 +2835,7 @@ fragment float4 text_frag(
             box_px.ry + tile.ascent
         };
         let cg_x = match item.align {
-            TextAlign::Left => box_px.rx,
+            TextAlign::Left | TextAlign::CellGrid(_) => box_px.rx,
             TextAlign::Center => box_px.rx + (box_px.rw - tile.line_width) * 0.5,
             TextAlign::Right => box_px.rx + box_px.rw - tile.line_width,
         };
