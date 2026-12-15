@@ -1763,23 +1763,10 @@ fn load_component_manifest(
         .get("on_demand")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    let raw_bundle = obj
-        .get("bundle_name")
-        .filter(|v| !v.is_null())
-        .or_else(|| launch_obj.get("bundle_name").filter(|v| !v.is_null()));
-    let bundle_name = match raw_bundle {
-        None => None,
-        Some(Value::String(s)) => {
-            validate_bundle_name(s)?;
-            Some(s.clone())
-        }
-        Some(_) => {
-            return Err(RpcError::InvalidArgument(format!(
-                "component manifest '{}' field 'bundle_name' must be a string",
-                path.display()
-            )));
-        }
-    };
+    let top_bundle = parse_optional_bundle_name(obj.get("bundle_name"), "bundle_name", path)?;
+    let launch_bundle =
+        parse_optional_bundle_name(launch_obj.get("bundle_name"), "launch.bundle_name", path)?;
+    let bundle_name = top_bundle.or(launch_bundle);
 
     let sqlite_dbs = parse_storage_sqlite_dbs(&obj, path)?;
     let (doctor_bin_rel, doctor_checks) = parse_doctor_section(&obj, path)?;
@@ -2376,6 +2363,24 @@ fn is_prefix_relative_probe_target(manifest: &ComponentManifest, rel: &str) -> b
         || manifest.executable_rel.as_deref() == Some(rel)
         || manifest.launch_bin_rel.as_deref() == Some(rel)
         || manifest.launch_executable_rel.as_deref() == Some(rel)
+}
+
+fn parse_optional_bundle_name(
+    raw: Option<&Value>,
+    field: &str,
+    path: &Path,
+) -> Result<Option<String>, RpcError> {
+    match raw {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => {
+            validate_bundle_name(s)?;
+            Ok(Some(s.clone()))
+        }
+        Some(_) => Err(RpcError::InvalidArgument(format!(
+            "component manifest '{}' field '{field}' must be a string",
+            path.display()
+        ))),
+    }
 }
 
 fn validate_bundle_name(bundle: &str) -> Result<(), RpcError> {
