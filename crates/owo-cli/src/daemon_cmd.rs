@@ -1075,6 +1075,9 @@ fn plist_claims_owo_socket(xml: &str) -> bool {
         let Some(open_idx) = rest.find("<string>") else {
             break;
         };
+        if rest[..open_idx].contains("<key>") {
+            continue;
+        }
         let after_open = &rest[open_idx + "<string>".len()..];
         let Some(close_idx) = after_open.find("</string>") else {
             break;

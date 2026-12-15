@@ -70,20 +70,21 @@ pub fn isolated_roots(
 pub fn find_unsandboxed_owo_spawns(source: &str) -> Vec<(usize, String)> {
     let mut violations = Vec::new();
     for (idx, raw_line) in source.lines().enumerate() {
-        let code = raw_line.split("//").next().unwrap_or("").trim();
-        let Some(pos) = code.find("Command::new(") else {
-            continue;
-        };
-        let arg = code[pos + "Command::new(".len()..].trim();
-        let is_safe_non_owo_literal = arg.starts_with('"')
-            && !arg.starts_with("\"owo\"")
-            && !arg.starts_with("\"owod\"")
-            && !arg.starts_with("\"owo-")
-            && !arg.contains("/owo\"")
-            && !arg.contains("/owod\"")
-            && !arg.contains("/owo-");
-        if !is_safe_non_owo_literal {
-            violations.push((idx + 1, raw_line.trim().to_owned()));
+        let mut cursor = raw_line.split("//").next().unwrap_or("");
+        while let Some(pos) = cursor.find("Command::new(") {
+            let arg = cursor[pos + "Command::new(".len()..].trim();
+            let is_safe_non_owo_literal = arg.starts_with('"')
+                && !arg.starts_with("\"owo\"")
+                && !arg.starts_with("\"owod\"")
+                && !arg.starts_with("\"owo-")
+                && !arg.contains("/owo\"")
+                && !arg.contains("/owod\"")
+                && !arg.contains("/owo-");
+            if !is_safe_non_owo_literal {
+                violations.push((idx + 1, raw_line.trim().to_owned()));
+                break;
+            }
+            cursor = &cursor[pos + "Command::new(".len()..];
         }
     }
     violations
