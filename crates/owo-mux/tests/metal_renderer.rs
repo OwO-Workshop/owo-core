@@ -273,11 +273,17 @@ fn metal_renderer_renders_all_four_primitives_with_crisp_fidelity() -> TestResul
         }
     }
 
-    // Color-independent R8Unorm text atlas reuse: 3 text items with 2 unique strings -> 2 entries!
+    // Color-independent per-grapheme R8Unorm text atlas reuse (`A4.3`):
+    // - "OwO METAL" (13pt bold, rendered twice in different colors) -> 8 unique graphemes ('O','w',' ','M','E','T','A','L')
+    // - "WWWWWWWWWW" (14pt regular, clipped to 24px) -> 1 unique grapheme ('W')
     let stats = gpu.stats();
     assert_eq!(
-        stats.text_atlas_entries, 2,
-        "identical text in different colors must reuse one R8Unorm atlas entry"
+        stats.text_atlas_entries, 9,
+        "per-grapheme R8Unorm atlas must reuse graphemes across colors and repeated characters"
+    );
+    assert_eq!(
+        stats.text_atlas_resets, 0,
+        "steady per-grapheme UI text must trigger zero atlas resets"
     );
     assert_eq!(
         stats.sprite_atlas_entries, 1,
@@ -475,7 +481,7 @@ fn metal_renderer_handles_120_frames_resizes_and_bounded_atlas_eviction() -> Tes
         let _ = gpu.render_to_offscreen_texture_no_readback(&scene)?;
     }
 
-    // 2. Bounded text atlas eviction (> 2048 unique strings must trigger clean reset and stay bounded).
+    // 2. Dynamic numeric UI strings must reuse cached per-grapheme tiles with ZERO atlas resets (`A4.3`).
     for batch in 0..24u32 {
         let mut scene = RenderScene::new(
             640,
@@ -500,10 +506,46 @@ fn metal_renderer_handles_120_frames_resizes_and_bounded_atlas_eviction() -> Tes
         let _ = gpu.render_to_offscreen_texture_no_readback(&scene)?;
     }
 
+    let steady_stats = gpu.stats();
+    assert_eq!(
+        steady_stats.text_atlas_resets, 0,
+        "2,400 dynamic numeric UI strings must reuse cached graphemes with 0 atlas resets"
+    );
+    assert!(
+        steady_stats.text_atlas_entries < 128,
+        "expected <128 cached grapheme tiles after 2,400 dynamic numeric strings, got {}",
+        steady_stats.text_atlas_entries
+    );
+
+    // 3. Bounded text atlas eviction (> 2048 unique (style, grapheme) pairs triggers clean reset).
+    // Use a wide unclipped rect so every grapheme in `alphabet` (78 chars) enters the atlas
+    // across 36 distinct font sizes (78 * 36 = 2,808 > 2,048).
+    let alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789!@#$%^&*()-_=+[]{}";
+    for size_step in 0..36u32 {
+        let mut scene = RenderScene::new(
+            1600,
+            400,
+            1.0,
+            ColorRgba::rgb(10, 12, 16),
+            "slate-dark",
+            DisplayMode::Boring,
+        );
+        scene.push_text(SceneText::new(
+            format!("sz{size_step}"),
+            Rect::new(8.0, 8.0, 1580.0, 48.0),
+            alphabet,
+            10.0 + f64::from(size_step) * 0.5,
+            size_step % 2 == 1,
+            ColorRgba::rgb(230, 230, 230),
+            TextAlign::Left,
+        ));
+        let _ = gpu.render_to_offscreen_texture_no_readback(&scene)?;
+    }
+
     let stats = gpu.stats();
     assert!(
         stats.text_atlas_resets > 0,
-        "expected bounded text atlas to reset cleanly after >2048 unique runs"
+        "expected bounded text atlas to reset cleanly after >2048 unique (style, grapheme) tiles"
     );
     assert!(
         stats.text_atlas_entries <= 2048,
@@ -613,7 +655,10 @@ fn headless_mux_host_metal_target_renders_capture_and_matches_raster_parity() ->
         host_id: None,
         extra: Map::new(),
     };
-    let cap = metal_host.capture(&req)?;
+    let mut shell = BoringShell::new();
+    let (scene, rects) =
+        shell.build_scene(DEFAULT_CAPTURE_WIDTH, DEFAULT_CAPTURE_HEIGHT, 2.0, 1_000)?;
+    let cap = metal_host.capture_scene(&req, &scene, &rects)?;
     assert_eq!((cap.width, cap.height), (2880, 1800));
     assert_eq!(
         cap.extra.get("renderer").and_then(Value::as_str),
@@ -625,7 +670,6 @@ fn headless_mux_host_metal_target_renders_capture_and_matches_raster_parity() ->
         "expected valid non-empty PNG written by Metal HeadlessMuxHost"
     );
 
-    let (scene, _) = metal_host.build_scene(DEFAULT_CAPTURE_WIDTH, DEFAULT_CAPTURE_HEIGHT, 2.0)?;
     let png_bytes = metal_host.capture_png(&scene)?;
     assert!(png_bytes.starts_with(b"\x89PNG\r\n\x1a\n") && png_bytes.len() > 256);
 
@@ -642,14 +686,105 @@ fn headless_mux_host_metal_target_renders_capture_and_matches_raster_parity() ->
 }
 
 #[test]
+fn metal_renderer_dynamic_ui_readouts_reuse_glyphs_with_zero_resets_and_aligned_parity()
+-> TestResult {
+    let mut gpu = MetalSceneRenderer::new()?;
+    let mut cpu = SceneRasterTarget::new()?;
+    let bg = ColorRgba::rgb(14, 16, 22);
+
+    // Warm up with one dynamic HUD frame covering Left, Center, and Right alignment.
+    let build_hud_scene = |tick: u32| {
+        let mut scene = RenderScene::new(360, 120, 2.0, bg, "slate-dark", DisplayMode::Boring);
+        scene.push_text(SceneText::new(
+            "left-fps",
+            Rect::new(12.0, 12.0, 140.0, 20.0),
+            format!("{} FPS", 60 + (tick % 61)),
+            11.0,
+            true,
+            ColorRgba::rgb(74, 222, 128),
+            TextAlign::Left,
+        ));
+        scene.push_text(SceneText::new(
+            "center-timer",
+            Rect::new(12.0, 44.0, 336.0, 20.0),
+            format!("{:02}:{:02}.{}", (tick / 60) % 60, tick % 60, tick % 10),
+            11.0,
+            false,
+            ColorRgba::rgb(246, 238, 220),
+            TextAlign::Center,
+        ));
+        scene.push_text(SceneText::new(
+            "right-stats",
+            Rect::new(12.0, 76.0, 336.0, 20.0),
+            format!(
+                "CPU {:02}%  RAM {:03}M  GPU {:02}%",
+                tick % 100,
+                80 + (tick % 40),
+                tick % 30
+            ),
+            10.0,
+            false,
+            ColorRgba::rgb(203, 213, 225),
+            TextAlign::Right,
+        ));
+        scene
+    };
+
+    // Prime all digits 0-9 across the three styles.
+    for tick in 0..10u32 {
+        let _ = gpu.render_to_offscreen_texture_no_readback(&build_hud_scene(tick * 11))?;
+    }
+    let after_warmup = gpu.stats();
+
+    // Render 250 distinct changing telemetry frames: ZERO new atlas entries and ZERO resets!
+    for tick in 10..260u32 {
+        let _ = gpu.render_to_offscreen_texture_no_readback(&build_hud_scene(tick))?;
+    }
+    let after_stream = gpu.stats();
+    assert_eq!(
+        after_stream.text_atlas_resets, 0,
+        "live numeric UI readouts must trigger zero GPU text atlas resets"
+    );
+    assert_eq!(
+        after_stream.text_atlas_entries, after_warmup.text_atlas_entries,
+        "once digits/labels are cached, 250 changing numeric frames must add 0 new atlas entries"
+    );
+
+    // Verify Left, Center, and Right alignment parity against CPU CoreText rasterizer.
+    let parity_scene = build_hud_scene(123);
+    let (gpu_frame, _) = gpu.render_to_offscreen_texture(&parity_scene)?;
+    let cpu_frame = cpu.render_frame(&parity_scene)?;
+    let mad = mean_abs_channel_diff(&gpu_frame.rgba_pixels, &cpu_frame.rgba_pixels);
+    assert!(
+        mad < 2.5,
+        "per-grapheme Left/Center/Right UI text parity MAD too high: {mad:.3}"
+    );
+    Ok(())
+}
+
+#[test]
 fn cli_headless_capture_renderer_selection_and_verify_parity() -> TestResult {
     let tmp = TempCaptureDir::new("cli")?;
+    let fake_home = tmp.0.join("home");
+    let owo_home = tmp.0.join("owo-home");
+    fs::create_dir_all(&fake_home)?;
+    fs::create_dir_all(&owo_home)?;
     let mux_bin = env!("CARGO_BIN_EXE_owo-mux");
     let expected_device = MetalSceneRenderer::new()?.device_name().to_owned();
 
+    let mux_cmd = || {
+        let mut cmd = Command::new(mux_bin);
+        cmd.arg("--owo-home")
+            .arg(&owo_home)
+            .env("HOME", &fake_home)
+            .env("OWO_HOME", &owo_home)
+            .env_remove("OWO_CTL_SOCK");
+        cmd
+    };
+
     // 1. Default (`--renderer auto`): uses live MetalSceneRenderer on Apple Silicon.
     let auto_png = tmp.0.join("auto.png");
-    let auto_out = Command::new(mux_bin)
+    let auto_out = mux_cmd()
         .arg("--headless-capture")
         .arg(&auto_png)
         .output()?;
@@ -667,7 +802,7 @@ fn cli_headless_capture_renderer_selection_and_verify_parity() -> TestResult {
 
     // 2. Explicit `--renderer metal --verify-parity`: runs Metal GPU + CPU parity check.
     let metal_png = tmp.0.join("metal.png");
-    let metal_out = Command::new(mux_bin)
+    let metal_out = mux_cmd()
         .arg("--headless-capture")
         .arg(&metal_png)
         .arg("--renderer")
@@ -698,7 +833,7 @@ fn cli_headless_capture_renderer_selection_and_verify_parity() -> TestResult {
 
     // 3. Explicit `--renderer raster` and `--renderer=cpu`: forces CPU SceneRasterTarget.
     let raster_png = tmp.0.join("raster.png");
-    let raster_out = Command::new(mux_bin)
+    let raster_out = mux_cmd()
         .arg("--headless-capture")
         .arg(&raster_png)
         .arg("--renderer")
@@ -716,7 +851,7 @@ fn cli_headless_capture_renderer_selection_and_verify_parity() -> TestResult {
     );
 
     let cpu_png = tmp.0.join("cpu.png");
-    let cpu_out = Command::new(mux_bin)
+    let cpu_out = mux_cmd()
         .arg("--headless-capture")
         .arg(&cpu_png)
         .arg("--renderer=cpu")
@@ -733,7 +868,7 @@ fn cli_headless_capture_renderer_selection_and_verify_parity() -> TestResult {
     );
 
     // 4. Invalid `--renderer` and conflicting `--verify-parity --renderer=cpu` fail cleanly.
-    let bad_renderer = Command::new(mux_bin)
+    let bad_renderer = mux_cmd()
         .arg("--headless-capture")
         .arg(tmp.0.join("bad.png"))
         .arg("--renderer")
@@ -746,7 +881,7 @@ fn cli_headless_capture_renderer_selection_and_verify_parity() -> TestResult {
         "expected clean --renderer parse error, got: {bad_stderr}"
     );
 
-    let bad_parity = Command::new(mux_bin)
+    let bad_parity = mux_cmd()
         .arg("--headless-capture")
         .arg(tmp.0.join("bad-parity.png"))
         .arg("--renderer=cpu")

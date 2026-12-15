@@ -1751,8 +1751,6 @@ mod macos_text {
         pub pad_x: i32,
         pub baseline_from_top: i32,
         pub line_width: f64,
-        pub ascent: f64,
-        pub descent: f64,
         pub alpha: Vec<u8>,
     }
 
@@ -1814,8 +1812,6 @@ mod macos_text {
                 pad_x: run.pad_x,
                 baseline_from_top: run.baseline_from_top,
                 line_width: run.line_width,
-                ascent: run.ascent,
-                descent: run.descent,
                 alpha,
             })
         }

@@ -1,12 +1,13 @@
-//! Offscreen Metal render target and slot-bridge seams for `owo-mux` (`CHARTER.md` §9).
+//! Render scene primitives, offscreen activation-policy guard, and slot-bridge seams for
+//! `owo-mux` (`CHARTER.md` §9).
 //!
 //! Provides:
-//! - [`MuxRenderTarget`]: render target seam (Adapter B offscreen `MTLTexture` here;
-//!   Adapter A live `NSWindow`/`CAMetalLayer` Metal surface via `MetalSceneRenderer`).
-//! - [`MuxSlotBridge`] & [`BoringSlotBridge`]: display-only bridge seam for Wave 5/6
-//!   `SlotCanvas` integration without embedding Fun domain logic in base `owo-mux`.
-//! - [`MetalOffscreenTarget`]: Apple Silicon offscreen `MTLTexture` GPU renderer running
-//!   under `NSApplicationActivationPolicyProhibited` with CPU pixel readback via `getBytes`.
+//! - [`MuxRenderTarget`]: render target seam implemented by [`crate::metal_renderer::MetalSceneRenderer`]
+//!   and [`crate::raster::SceneRasterTarget`].
+//! - [`MuxSlotBridge`] & [`BoringSlotBridge`]: display-only bridge seam for `SlotCanvas`
+//!   integration without embedding Fun domain logic in base `owo-mux`.
+//! - [`ensure_prohibited_activation_policy`]: macOS `NSApplicationActivationPolicyProhibited`
+//!   guard for headless capture runs.
 
 use std::error::Error;
 use std::fmt;
@@ -1342,179 +1343,28 @@ impl MuxSlotBridge for BoringSlotBridge {
     }
 }
 
-/// Metal vertex layout matching `struct VertexIn` in the embedded MSL shader (`32` bytes,
-/// `16`-byte aligned to match MSL `float4`).
-#[repr(C, align(16))]
-#[derive(Debug, Clone, Copy, PartialEq)]
-struct MetalVertex {
-    pos: [f32; 2],
-    _pad: [f32; 2],
-    color: [f32; 4],
-}
-
-fn build_ndc_vertices(scene: &RenderScene) -> Vec<MetalVertex> {
-    let w = f64::from(scene.logical_width);
-    let h = f64::from(scene.logical_height);
-    if w <= 0.0 || h <= 0.0 {
-        return Vec::new();
-    }
-
-    let mut order: Vec<usize> = (0..scene.quads.len()).collect();
-    order.sort_by_key(|&idx| scene.quads[idx].z_layer);
-
-    let mut verts = Vec::with_capacity(scene.quads.len().saturating_mul(6));
-    for idx in order {
-        let quad = &scene.quads[idx];
-        if !quad.x.is_finite()
-            || !quad.y.is_finite()
-            || !quad.width.is_finite()
-            || !quad.height.is_finite()
-            || quad.width <= 0.0
-            || quad.height <= 0.0
-        {
-            continue;
-        }
-        // Logical origin is top-left `(0, 0)`; Metal NDC is `[-1, 1]` X and `[1, -1]` Y.
-        let x0 = ((quad.x / w) * 2.0 - 1.0) as f32;
-        let x1 = (((quad.x + quad.width) / w) * 2.0 - 1.0) as f32;
-        let y0 = (1.0 - (quad.y / h) * 2.0) as f32;
-        let y1 = (1.0 - ((quad.y + quad.height) / h) * 2.0) as f32;
-        let color = quad.color.to_f32_array();
-        let v = |px: f32, py: f32| MetalVertex {
-            pos: [px, py],
-            _pad: [0.0, 0.0],
-            color,
-        };
-        verts.push(v(x0, y0));
-        verts.push(v(x1, y0));
-        verts.push(v(x0, y1));
-        verts.push(v(x1, y0));
-        verts.push(v(x1, y1));
-        verts.push(v(x0, y1));
-    }
-    verts
-}
-
 #[cfg(target_os = "macos")]
-mod macos_metal {
-    use std::ffi::{c_char, c_void, CStr, CString};
+mod macos_activation {
+    use std::ffi::{c_char, c_void, CStr};
     use std::ptr::NonNull;
     use std::sync::OnceLock;
-    use std::time::Instant;
 
-    use super::{
-        build_ndc_vertices, ActivationPolicy, MetalVertex, MuxRenderTarget, RenderBackendInfo,
-        RenderError, RenderScene, RenderedFrame,
-    };
+    use super::{ActivationPolicy, RenderError};
 
     const NS_APPLICATION_ACTIVATION_POLICY_PROHIBITED: isize = 2;
-    const MTL_PIXEL_FORMAT_RGBA8_UNORM: usize = 70;
-    const MTL_TEXTURE_USAGE_SHADER_READ: usize = 0x0001;
-    const MTL_TEXTURE_USAGE_RENDER_TARGET: usize = 0x0004;
-    const MTL_STORAGE_MODE_SHARED: usize = 0;
-    const MTL_RESOURCE_STORAGE_MODE_SHARED: usize = 0;
-    const MTL_LOAD_ACTION_CLEAR: usize = 2;
-    const MTL_STORE_ACTION_STORE: usize = 1;
-    const MTL_PRIMITIVE_TYPE_TRIANGLE: usize = 3;
-    const MTL_COMMAND_BUFFER_STATUS_COMPLETED: usize = 4;
-    const MTL_BLEND_OPERATION_ADD: usize = 0;
-    const MTL_BLEND_FACTOR_ONE: usize = 1;
-    const MTL_BLEND_FACTOR_SOURCE_ALPHA: usize = 4;
-    const MTL_BLEND_FACTOR_ONE_MINUS_SOURCE_ALPHA: usize = 5;
-
-    const QUAD_MSL_SOURCE: &str = r#"
-#include <metal_stdlib>
-using namespace metal;
-
-struct VertexIn {
-    float2 position;
-    float2 _pad;
-    float4 color;
-};
-
-struct VertexOut {
-    float4 position [[position]];
-    float4 color;
-};
-
-vertex VertexOut vertex_main(const device VertexIn* vertices [[buffer(0)]],
-                             uint vid [[vertex_id]]) {
-    VertexOut out;
-    out.position = float4(vertices[vid].position, 0.0, 1.0);
-    out.color = vertices[vid].color;
-    return out;
-}
-
-fragment float4 fragment_main(VertexOut in [[stage_in]]) {
-    return in.color;
-}
-"#;
-
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct MtlClearColor {
-        red: f64,
-        green: f64,
-        blue: f64,
-        alpha: f64,
-    }
-
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct MtlViewport {
-        origin_x: f64,
-        origin_y: f64,
-        width: f64,
-        height: f64,
-        znear: f64,
-        zfar: f64,
-    }
-
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct MtlOrigin {
-        x: usize,
-        y: usize,
-        z: usize,
-    }
-
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct MtlSize {
-        width: usize,
-        height: usize,
-        depth: usize,
-    }
-
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct MtlRegion {
-        origin: MtlOrigin,
-        size: MtlSize,
-    }
 
     #[link(name = "objc")]
     unsafe extern "C" {
         fn objc_autoreleasePoolPush() -> Option<NonNull<c_void>>;
         fn objc_autoreleasePoolPop(pool: NonNull<c_void>);
-        fn objc_release(obj: NonNull<c_void>);
         fn objc_getClass(name: *const c_char) -> Option<NonNull<c_void>>;
         fn sel_registerName(name: *const c_char) -> Option<NonNull<c_void>>;
         fn objc_msgSend();
     }
 
-    #[link(name = "Foundation", kind = "framework")]
-    unsafe extern "C" {}
-
     #[link(name = "AppKit", kind = "framework")]
     unsafe extern "C" {}
 
-    #[link(name = "Metal", kind = "framework")]
-    unsafe extern "C" {
-        fn MTLCreateSystemDefaultDevice() -> Option<NonNull<c_void>>;
-    }
-
-    /// Invokes `objc_msgSend` cast to the exact non-variadic C ABI signature required on arm64.
     macro_rules! msg_send {
         ($target:expr, $sel:expr $(, ($arg:expr, $arg_ty:ty))* => $ret:ty) => {{
             let f: unsafe extern "C" fn(
@@ -1526,7 +1376,6 @@ fragment float4 fragment_main(VertexOut in [[stage_in]]) {
         }};
     }
 
-    /// RAII guard for an Objective-C autorelease pool.
     struct AutoreleasePool {
         token: Option<NonNull<c_void>>,
     }
@@ -1545,70 +1394,6 @@ fragment float4 fragment_main(VertexOut in [[stage_in]]) {
             if let Some(token) = self.token.take() {
                 // SAFETY: `token` came from `objc_autoreleasePoolPush` on this thread.
                 unsafe { objc_autoreleasePoolPop(token) };
-            }
-        }
-    }
-
-    /// RAII owner of a +1 retained Objective-C object (`NonNull`, never raw null).
-    struct OwnedObjc {
-        ptr: NonNull<c_void>,
-    }
-
-    impl OwnedObjc {
-        const fn from_owned(ptr: NonNull<c_void>) -> Self {
-            Self { ptr }
-        }
-
-        const fn as_non_null(&self) -> NonNull<c_void> {
-            self.ptr
-        }
-    }
-
-    impl Drop for OwnedObjc {
-        fn drop(&mut self) {
-            // SAFETY: `self.ptr` holds an owned +1 retain count from an ObjC `new`/`MTLCreate*` call.
-            unsafe { objc_release(self.ptr) };
-        }
-    }
-
-    // SAFETY: Apple documents `MTLDevice`, `MTLCommandQueue`, and `MTLRenderPipelineState`
-    // as thread-safe and safe to send across threads.
-    unsafe impl Send for OwnedObjc {}
-
-    /// RAII guard guaranteeing `-[MTLRenderCommandEncoder endEncoding]` runs even on early error,
-    /// preventing Metal's fatal `NSInternalInconsistencyException` on un-ended encoder dealloc.
-    struct RenderEncoderGuard {
-        encoder: NonNull<c_void>,
-        sel_end: NonNull<c_void>,
-        ended: bool,
-    }
-
-    impl RenderEncoderGuard {
-        const fn new(encoder: NonNull<c_void>, sel_end: NonNull<c_void>) -> Self {
-            Self {
-                encoder,
-                sel_end,
-                ended: false,
-            }
-        }
-
-        const fn as_non_null(&self) -> NonNull<c_void> {
-            self.encoder
-        }
-
-        fn finish(mut self) {
-            // SAFETY: Ends encoding exactly once while the encoder is active.
-            unsafe { msg_send!(self.encoder, self.sel_end => ()) };
-            self.ended = true;
-        }
-    }
-
-    impl Drop for RenderEncoderGuard {
-        fn drop(&mut self) {
-            if !self.ended {
-                // SAFETY: Ensures Metal never deallocates an active un-ended command encoder.
-                unsafe { msg_send!(self.encoder, self.sel_end => ()) };
-                self.ended = true;
             }
         }
     }
@@ -1633,46 +1418,6 @@ fragment float4 fragment_main(VertexOut in [[stage_in]]) {
         })
     }
 
-    fn nsstring_to_rust(ns_str: NonNull<c_void>) -> Result<String, RenderError> {
-        let sel_utf8 = get_sel(c"UTF8String")?;
-        // SAFETY: `ns_str` is a valid `NSString*`.
-        let c_ptr = unsafe { msg_send!(ns_str, sel_utf8 => *const c_char) };
-        if c_ptr.is_null() {
-            return Ok(String::new());
-        }
-        // SAFETY: `UTF8String` returns a NUL-terminated UTF-8 string valid for the pool lifetime.
-        Ok(unsafe { CStr::from_ptr(c_ptr) }
-            .to_string_lossy()
-            .into_owned())
-    }
-
-    fn rust_to_nsstring(text: &str) -> Result<NonNull<c_void>, RenderError> {
-        let c_text = CString::new(text).map_err(|_| {
-            RenderError::ShaderCompilation("string contains interior NUL byte".into())
-        })?;
-        let cls = get_class(c"NSString")?;
-        let sel = get_sel(c"stringWithUTF8String:")?;
-        // SAFETY: `cls` is `NSString`, `c_text` is valid NUL-terminated UTF-8.
-        unsafe { msg_send!(cls, sel, (c_text.as_ptr(), *const c_char) => Option<NonNull<c_void>>) }
-            .ok_or_else(|| {
-                RenderError::MetalUnavailable("NSString stringWithUTF8String: returned nil".into())
-            })
-    }
-
-    fn describe_nserror(err: Option<NonNull<c_void>>) -> String {
-        let Some(err_ptr) = err else {
-            return "unknown Metal error".to_owned();
-        };
-        let Ok(sel_desc) = get_sel(c"localizedDescription") else {
-            return "unknown Metal error".to_owned();
-        };
-        // SAFETY: `err_ptr` is an `NSError*` returned by Metal.
-        let desc = unsafe { msg_send!(err_ptr, sel_desc => Option<NonNull<c_void>>) };
-        desc.and_then(|ns| nsstring_to_rust(ns).ok())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "unknown Metal error".to_owned())
-    }
-
     /// Enforces `NSApplicationActivationPolicyProhibited` once per process (zero dock icon,
     /// zero window, zero focus steal) and verifies the active policy equals `Prohibited`.
     ///
@@ -1690,7 +1435,6 @@ fragment float4 fragment_main(VertexOut in [[stage_in]]) {
             let app = unsafe { msg_send!(cls, sel_shared => Option<NonNull<c_void>>) }
                 .ok_or_else(|| "NSApplication.sharedApplication returned nil".to_owned())?;
 
-            // ObjC `BOOL` is `i8` on x86_64 and `_Bool` (1 byte) on arm64; read as `i8` for portability.
             // SAFETY: `app` is the valid `NSApplication` singleton.
             let _ok: i8 = unsafe {
                 msg_send!(app, sel_set, (NS_APPLICATION_ACTIVATION_POLICY_PROHIBITED, isize) => i8)
@@ -1710,511 +1454,24 @@ fragment float4 fragment_main(VertexOut in [[stage_in]]) {
             Err(msg) => Err(RenderError::ActivationPolicyFailed(msg.clone())),
         }
     }
-
-    /// Real Apple Silicon Metal offscreen `MTLTexture` renderer running under
-    /// `NSApplicationActivationPolicyProhibited`.
-    pub struct MetalOffscreenTarget {
-        device: OwnedObjc,
-        command_queue: OwnedObjc,
-        pipeline_state: OwnedObjc,
-        device_name: String,
-        activation_policy: ActivationPolicy,
-    }
-
-    impl std::fmt::Debug for MetalOffscreenTarget {
-        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            f.debug_struct("MetalOffscreenTarget")
-                .field("device_name", &self.device_name)
-                .field("activation_policy", &self.activation_policy)
-                .finish()
-        }
-    }
-
-    impl MetalOffscreenTarget {
-        pub fn new() -> Result<Self, RenderError> {
-            let activation_policy = ensure_prohibited_activation_policy()?;
-            let _pool = AutoreleasePool::push();
-
-            // SAFETY: Returns an owned (+1) `id<MTLDevice>` or `None` if no Metal GPU exists.
-            let device_ptr = unsafe { MTLCreateSystemDefaultDevice() }.ok_or_else(|| {
-                RenderError::MetalUnavailable("MTLCreateSystemDefaultDevice returned nil".into())
-            })?;
-            let device = OwnedObjc::from_owned(device_ptr);
-
-            let sel_name = get_sel(c"name")?;
-            // SAFETY: `-[id<MTLDevice> name]` returns an autoreleased `NSString*`.
-            let device_name =
-                unsafe { msg_send!(device.as_non_null(), sel_name => Option<NonNull<c_void>>) }
-                    .map(nsstring_to_rust)
-                    .transpose()?
-                    .unwrap_or_else(|| "Apple Metal Device".to_owned());
-
-            let sel_queue = get_sel(c"newCommandQueue")?;
-            // SAFETY: `newCommandQueue` returns an owned (+1) `id<MTLCommandQueue>`.
-            let queue_ptr =
-                unsafe { msg_send!(device.as_non_null(), sel_queue => Option<NonNull<c_void>>) }
-                    .ok_or_else(|| {
-                        RenderError::MetalUnavailable(
-                            "MTLDevice newCommandQueue returned nil".into(),
-                        )
-                    })?;
-            let command_queue = OwnedObjc::from_owned(queue_ptr);
-            let pipeline_state = compile_quad_pipeline(device.as_non_null())?;
-
-            Ok(Self {
-                device,
-                command_queue,
-                pipeline_state,
-                device_name,
-                activation_policy,
-            })
-        }
-
-        #[must_use]
-        pub const fn activation_policy(&self) -> ActivationPolicy {
-            self.activation_policy
-        }
-
-        fn create_offscreen_texture(
-            &self,
-            phys_w: u32,
-            phys_h: u32,
-        ) -> Result<OwnedObjc, RenderError> {
-            let tex_desc_cls = get_class(c"MTLTextureDescriptor")?;
-            let sel_tex_2d =
-                get_sel(c"texture2DDescriptorWithPixelFormat:width:height:mipmapped:")?;
-            let sel_set_usage = get_sel(c"setUsage:")?;
-            let sel_set_storage = get_sel(c"setStorageMode:")?;
-            let sel_new_tex = get_sel(c"newTextureWithDescriptor:")?;
-
-            // SAFETY: Valid class and non-zero texture dimensions.
-            let tex_desc = unsafe {
-                msg_send!(
-                    tex_desc_cls,
-                    sel_tex_2d,
-                    (MTL_PIXEL_FORMAT_RGBA8_UNORM, usize),
-                    (phys_w as usize, usize),
-                    (phys_h as usize, usize),
-                    (0i8, i8)
-                    => Option<NonNull<c_void>>
-                )
-            }
-            .ok_or_else(|| {
-                RenderError::CommandExecution("MTLTextureDescriptor factory returned nil".into())
-            })?;
-
-            // SAFETY: Configures render-target + CPU-readable `MTLStorageModeShared` Unified Memory texture.
-            unsafe {
-                msg_send!(
-                    tex_desc,
-                    sel_set_usage,
-                    (MTL_TEXTURE_USAGE_RENDER_TARGET | MTL_TEXTURE_USAGE_SHADER_READ, usize)
-                    => ()
-                );
-                msg_send!(tex_desc, sel_set_storage, (MTL_STORAGE_MODE_SHARED, usize) => ());
-            }
-
-            // SAFETY: `newTextureWithDescriptor:` returns an owned (+1) `id<MTLTexture>`.
-            let tex_ptr = unsafe {
-                msg_send!(
-                    self.device.as_non_null(),
-                    sel_new_tex,
-                    (tex_desc, NonNull<c_void>)
-                    => Option<NonNull<c_void>>
-                )
-            }
-            .ok_or_else(|| {
-                RenderError::CommandExecution("MTLDevice newTextureWithDescriptor failed".into())
-            })?;
-            Ok(OwnedObjc::from_owned(tex_ptr))
-        }
-
-        fn encode_and_submit_pass(
-            &self,
-            texture: &OwnedObjc,
-            phys_w: u32,
-            phys_h: u32,
-            scene: &RenderScene,
-        ) -> Result<(), RenderError> {
-            // Allocate vertex buffer and resolve every selector BEFORE opening the encoder so
-            // no fallible operation can short-circuit between encoder creation and `endEncoding`.
-            let vertices = build_ndc_vertices(scene);
-            let vertex_buffer = if !vertices.is_empty() {
-                let byte_len = vertices
-                    .len()
-                    .checked_mul(std::mem::size_of::<MetalVertex>())
-                    .ok_or_else(|| {
-                        RenderError::CommandExecution("vertex buffer size overflow".into())
-                    })?;
-                let sel_new_buf = get_sel(c"newBufferWithBytes:length:options:")?;
-                // SAFETY: `vertices` is valid for `byte_len` bytes; returns owned (+1) `id<MTLBuffer>`.
-                let vbuf_ptr = unsafe {
-                    msg_send!(
-                        self.device.as_non_null(),
-                        sel_new_buf,
-                        (vertices.as_ptr().cast::<c_void>(), *const c_void),
-                        (byte_len, usize),
-                        (MTL_RESOURCE_STORAGE_MODE_SHARED, usize)
-                        => Option<NonNull<c_void>>
-                    )
-                }
-                .ok_or_else(|| {
-                    RenderError::CommandExecution("MTLDevice newBufferWithBytes failed".into())
-                })?;
-                Some(OwnedObjc::from_owned(vbuf_ptr))
-            } else {
-                None
-            };
-
-            let pass_cls = get_class(c"MTLRenderPassDescriptor")?;
-            let sel_pass_desc = get_sel(c"renderPassDescriptor")?;
-            let sel_color_atts = get_sel(c"colorAttachments")?;
-            let sel_subscript = get_sel(c"objectAtIndexedSubscript:")?;
-            let sel_set_tex = get_sel(c"setTexture:")?;
-            let sel_set_load = get_sel(c"setLoadAction:")?;
-            let sel_set_store = get_sel(c"setStoreAction:")?;
-            let sel_set_clear = get_sel(c"setClearColor:")?;
-            let sel_cmd_buf = get_sel(c"commandBuffer")?;
-            let sel_encoder = get_sel(c"renderCommandEncoderWithDescriptor:")?;
-            let sel_set_viewport = get_sel(c"setViewport:")?;
-            let sel_set_pso = get_sel(c"setRenderPipelineState:")?;
-            let sel_set_vbuf = get_sel(c"setVertexBuffer:offset:atIndex:")?;
-            let sel_draw = get_sel(c"drawPrimitives:vertexStart:vertexCount:")?;
-            let sel_end = get_sel(c"endEncoding")?;
-            let sel_commit = get_sel(c"commit")?;
-            let sel_wait = get_sel(c"waitUntilCompleted")?;
-            let sel_status = get_sel(c"status")?;
-            let sel_error = get_sel(c"error")?;
-
-            // SAFETY: Autoreleased render pass descriptor and color attachment 0.
-            let pass_desc =
-                unsafe { msg_send!(pass_cls, sel_pass_desc => Option<NonNull<c_void>>) }
-                    .ok_or_else(|| {
-                        RenderError::CommandExecution("MTLRenderPassDescriptor returned nil".into())
-                    })?;
-            let pass_atts =
-                unsafe { msg_send!(pass_desc, sel_color_atts => Option<NonNull<c_void>>) }
-                    .ok_or_else(|| {
-                        RenderError::CommandExecution(
-                            "render pass colorAttachments returned nil".into(),
-                        )
-                    })?;
-            let pass_att0 = unsafe {
-                msg_send!(pass_atts, sel_subscript, (0usize, usize) => Option<NonNull<c_void>>)
-            }
-            .ok_or_else(|| {
-                RenderError::CommandExecution("render pass colorAttachments[0] returned nil".into())
-            })?;
-
-            let clear = MtlClearColor {
-                red: f64::from(scene.clear_color.r) / 255.0,
-                green: f64::from(scene.clear_color.g) / 255.0,
-                blue: f64::from(scene.clear_color.b) / 255.0,
-                alpha: f64::from(scene.clear_color.a) / 255.0,
-            };
-            // SAFETY: Valid color attachment descriptor and offscreen texture.
-            unsafe {
-                msg_send!(pass_att0, sel_set_tex, (texture.as_non_null(), NonNull<c_void>) => ());
-                msg_send!(pass_att0, sel_set_load, (MTL_LOAD_ACTION_CLEAR, usize) => ());
-                msg_send!(pass_att0, sel_set_store, (MTL_STORE_ACTION_STORE, usize) => ());
-                msg_send!(pass_att0, sel_set_clear, (clear, MtlClearColor) => ());
-            }
-
-            // SAFETY: Creates autoreleased command buffer and render command encoder.
-            let cmd_buf = unsafe {
-                msg_send!(self.command_queue.as_non_null(), sel_cmd_buf => Option<NonNull<c_void>>)
-            }
-            .ok_or_else(|| {
-                RenderError::CommandExecution("MTLCommandQueue commandBuffer returned nil".into())
-            })?;
-            let encoder_ptr = unsafe {
-                msg_send!(cmd_buf, sel_encoder, (pass_desc, NonNull<c_void>) => Option<NonNull<c_void>>)
-            }
-            .ok_or_else(|| {
-                RenderError::CommandExecution("renderCommandEncoderWithDescriptor returned nil".into())
-            })?;
-
-            // Guard guarantees `endEncoding` runs even if future changes add a `?` inside this block.
-            let encoder = RenderEncoderGuard::new(encoder_ptr, sel_end);
-            let viewport = MtlViewport {
-                origin_x: 0.0,
-                origin_y: 0.0,
-                width: f64::from(phys_w),
-                height: f64::from(phys_h),
-                znear: 0.0,
-                zfar: 1.0,
-            };
-            // SAFETY: Valid encoder, pipeline state, and vertex buffer (kept alive through waitUntilCompleted).
-            unsafe {
-                msg_send!(encoder.as_non_null(), sel_set_viewport, (viewport, MtlViewport) => ());
-                msg_send!(
-                    encoder.as_non_null(),
-                    sel_set_pso,
-                    (self.pipeline_state.as_non_null(), NonNull<c_void>)
-                    => ()
-                );
-                if let Some(ref vbuf) = vertex_buffer {
-                    msg_send!(
-                        encoder.as_non_null(),
-                        sel_set_vbuf,
-                        (vbuf.as_non_null(), NonNull<c_void>),
-                        (0usize, usize),
-                        (0usize, usize)
-                        => ()
-                    );
-                    msg_send!(
-                        encoder.as_non_null(),
-                        sel_draw,
-                        (MTL_PRIMITIVE_TYPE_TRIANGLE, usize),
-                        (0usize, usize),
-                        (vertices.len(), usize)
-                        => ()
-                    );
-                }
-            }
-            encoder.finish();
-
-            // SAFETY: Commits command buffer and blocks until GPU execution finishes.
-            unsafe {
-                msg_send!(cmd_buf, sel_commit => ());
-                msg_send!(cmd_buf, sel_wait => ());
-            }
-            // SAFETY: Reads terminal status of completed command buffer.
-            let status = unsafe { msg_send!(cmd_buf, sel_status => usize) };
-            if status != MTL_COMMAND_BUFFER_STATUS_COMPLETED {
-                // SAFETY: Reads optional `NSError*` from failed command buffer.
-                let err = unsafe { msg_send!(cmd_buf, sel_error => Option<NonNull<c_void>>) };
-                return Err(RenderError::CommandExecution(format!(
-                    "command buffer status {status}: {}",
-                    describe_nserror(err)
-                )));
-            }
-            Ok(())
-        }
-
-        fn readback_rgba(
-            texture: &OwnedObjc,
-            phys_w: u32,
-            phys_h: u32,
-        ) -> Result<Vec<u8>, RenderError> {
-            // `scene.physical_dimensions()` already checked `phys_w * phys_h * 4 <= MAX_FRAMEBUFFER_BYTES`.
-            let bytes_per_row = (phys_w as usize).saturating_mul(4);
-            let total_bytes = bytes_per_row.saturating_mul(phys_h as usize);
-            let mut rgba_pixels = vec![0u8; total_bytes];
-
-            let sel_get_bytes = get_sel(c"getBytes:bytesPerRow:fromRegion:mipmapLevel:")?;
-            let region = MtlRegion {
-                origin: MtlOrigin { x: 0, y: 0, z: 0 },
-                size: MtlSize {
-                    width: phys_w as usize,
-                    height: phys_h as usize,
-                    depth: 1,
-                },
-            };
-            // SAFETY: `rgba_pixels` has length `bytes_per_row * phys_h`, matching `region`.
-            unsafe {
-                msg_send!(
-                    texture.as_non_null(),
-                    sel_get_bytes,
-                    (rgba_pixels.as_mut_ptr().cast::<c_void>(), *mut c_void),
-                    (bytes_per_row, usize),
-                    (region, MtlRegion),
-                    (0usize, usize)
-                    => ()
-                );
-            }
-            Ok(rgba_pixels)
-        }
-    }
-
-    fn compile_quad_pipeline(device: NonNull<c_void>) -> Result<OwnedObjc, RenderError> {
-        let source_ns = rust_to_nsstring(QUAD_MSL_SOURCE)?;
-        let sel_new_lib = get_sel(c"newLibraryWithSource:options:error:")?;
-        let mut lib_err: Option<NonNull<c_void>> = None;
-        // SAFETY: `device` is a valid `MTLDevice`, `source_ns` is an `NSString*`.
-        let lib_ptr = unsafe {
-            msg_send!(
-                device,
-                sel_new_lib,
-                (source_ns, NonNull<c_void>),
-                (None, Option<NonNull<c_void>>),
-                (&raw mut lib_err, *mut Option<NonNull<c_void>>)
-                => Option<NonNull<c_void>>
-            )
-        }
-        .ok_or_else(|| RenderError::ShaderCompilation(describe_nserror(lib_err)))?;
-        let library = OwnedObjc::from_owned(lib_ptr);
-
-        let sel_new_fn = get_sel(c"newFunctionWithName:")?;
-        let vert_name = rust_to_nsstring("vertex_main")?;
-        let frag_name = rust_to_nsstring("fragment_main")?;
-
-        // SAFETY: `newFunctionWithName:` returns owned (+1) `id<MTLFunction>`.
-        let vert_ptr = unsafe {
-            msg_send!(
-                library.as_non_null(),
-                sel_new_fn,
-                (vert_name, NonNull<c_void>)
-                => Option<NonNull<c_void>>
-            )
-        }
-        .ok_or_else(|| RenderError::ShaderCompilation("missing vertex_main function".into()))?;
-        let vert_fn = OwnedObjc::from_owned(vert_ptr);
-
-        // SAFETY: `newFunctionWithName:` returns owned (+1) `id<MTLFunction>`.
-        let frag_ptr = unsafe {
-            msg_send!(
-                library.as_non_null(),
-                sel_new_fn,
-                (frag_name, NonNull<c_void>)
-                => Option<NonNull<c_void>>
-            )
-        }
-        .ok_or_else(|| RenderError::ShaderCompilation("missing fragment_main function".into()))?;
-        let frag_fn = OwnedObjc::from_owned(frag_ptr);
-
-        let desc_cls = get_class(c"MTLRenderPipelineDescriptor")?;
-        let sel_new = get_sel(c"new")?;
-        // SAFETY: `+[MTLRenderPipelineDescriptor new]` returns an owned (+1) descriptor.
-        let desc_ptr = unsafe { msg_send!(desc_cls, sel_new => Option<NonNull<c_void>>) }
-            .ok_or_else(|| {
-                RenderError::ShaderCompilation(
-                    "MTLRenderPipelineDescriptor new returned nil".into(),
-                )
-            })?;
-        let desc = OwnedObjc::from_owned(desc_ptr);
-
-        let sel_set_vert = get_sel(c"setVertexFunction:")?;
-        let sel_set_frag = get_sel(c"setFragmentFunction:")?;
-        let sel_color_atts = get_sel(c"colorAttachments")?;
-        let sel_subscript = get_sel(c"objectAtIndexedSubscript:")?;
-        let sel_set_pf = get_sel(c"setPixelFormat:")?;
-        let sel_set_blend = get_sel(c"setBlendingEnabled:")?;
-        let sel_rgb_op = get_sel(c"setRgbBlendOperation:")?;
-        let sel_alpha_op = get_sel(c"setAlphaBlendOperation:")?;
-        let sel_src_rgb = get_sel(c"setSourceRGBBlendFactor:")?;
-        let sel_src_alpha = get_sel(c"setSourceAlphaBlendFactor:")?;
-        let sel_dst_rgb = get_sel(c"setDestinationRGBBlendFactor:")?;
-        let sel_dst_alpha = get_sel(c"setDestinationAlphaBlendFactor:")?;
-        let sel_new_pso = get_sel(c"newRenderPipelineStateWithDescriptor:error:")?;
-
-        // SAFETY: Configures vertex/fragment shaders and RGBA8Unorm alpha blending on attachment 0.
-        let att0 = unsafe {
-            msg_send!(desc.as_non_null(), sel_set_vert, (vert_fn.as_non_null(), NonNull<c_void>) => ());
-            msg_send!(desc.as_non_null(), sel_set_frag, (frag_fn.as_non_null(), NonNull<c_void>) => ());
-            let atts = msg_send!(desc.as_non_null(), sel_color_atts => Option<NonNull<c_void>>)
-                .ok_or_else(|| {
-                    RenderError::ShaderCompilation("pipeline colorAttachments returned nil".into())
-                })?;
-            msg_send!(atts, sel_subscript, (0usize, usize) => Option<NonNull<c_void>>).ok_or_else(
-                || {
-                    RenderError::ShaderCompilation(
-                        "pipeline colorAttachments[0] returned nil".into(),
-                    )
-                },
-            )?
-        };
-
-        // SAFETY: Valid `MTLRenderPipelineColorAttachmentDescriptor`.
-        unsafe {
-            msg_send!(att0, sel_set_pf, (MTL_PIXEL_FORMAT_RGBA8_UNORM, usize) => ());
-            msg_send!(att0, sel_set_blend, (1i8, i8) => ());
-            msg_send!(att0, sel_rgb_op, (MTL_BLEND_OPERATION_ADD, usize) => ());
-            msg_send!(att0, sel_alpha_op, (MTL_BLEND_OPERATION_ADD, usize) => ());
-            msg_send!(att0, sel_src_rgb, (MTL_BLEND_FACTOR_SOURCE_ALPHA, usize) => ());
-            msg_send!(att0, sel_src_alpha, (MTL_BLEND_FACTOR_ONE, usize) => ());
-            msg_send!(att0, sel_dst_rgb, (MTL_BLEND_FACTOR_ONE_MINUS_SOURCE_ALPHA, usize) => ());
-            msg_send!(att0, sel_dst_alpha, (MTL_BLEND_FACTOR_ONE_MINUS_SOURCE_ALPHA, usize) => ());
-        }
-
-        let mut pso_err: Option<NonNull<c_void>> = None;
-        // SAFETY: Valid device and descriptor; returns owned (+1) `id<MTLRenderPipelineState>`.
-        let pso_ptr = unsafe {
-            msg_send!(
-                device,
-                sel_new_pso,
-                (desc.as_non_null(), NonNull<c_void>),
-                (&raw mut pso_err, *mut Option<NonNull<c_void>>)
-                => Option<NonNull<c_void>>
-            )
-        }
-        .ok_or_else(|| RenderError::ShaderCompilation(describe_nserror(pso_err)))?;
-
-        Ok(OwnedObjc::from_owned(pso_ptr))
-    }
-
-    impl MuxRenderTarget for MetalOffscreenTarget {
-        fn render_frame(&mut self, scene: &RenderScene) -> Result<RenderedFrame, RenderError> {
-            let started = Instant::now();
-            let (phys_w, phys_h) = scene.physical_dimensions()?;
-            let _pool = AutoreleasePool::push();
-
-            let texture = self.create_offscreen_texture(phys_w, phys_h)?;
-            self.encode_and_submit_pass(&texture, phys_w, phys_h, scene)?;
-            let rgba_pixels = Self::readback_rgba(&texture, phys_w, phys_h)?;
-            let render_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-
-            Ok(RenderedFrame {
-                width: phys_w,
-                height: phys_h,
-                logical_width: scene.logical_width,
-                logical_height: scene.logical_height,
-                scale: scene.scale,
-                rgba_pixels,
-                render_ms,
-                backend: RenderBackendInfo {
-                    device_name: self.device_name.clone(),
-                    activation_policy: self.activation_policy,
-                },
-            })
-        }
-
-        fn backend_name(&self) -> &str {
-            &self.device_name
-        }
-    }
 }
 
 #[cfg(not(target_os = "macos"))]
-mod macos_metal {
-    use super::{ActivationPolicy, MuxRenderTarget, RenderError, RenderScene, RenderedFrame};
+mod macos_activation {
+    use super::{ActivationPolicy, RenderError};
 
     pub fn ensure_prohibited_activation_policy() -> Result<ActivationPolicy, RenderError> {
         Err(RenderError::MetalUnavailable(
             "NSApplicationActivationPolicyProhibited requires macOS".into(),
         ))
     }
-
-    #[derive(Debug)]
-    pub struct MetalOffscreenTarget;
-
-    impl MetalOffscreenTarget {
-        pub fn new() -> Result<Self, RenderError> {
-            Err(RenderError::MetalUnavailable(
-                "Metal offscreen rendering requires macOS Apple Silicon".into(),
-            ))
-        }
-
-        #[must_use]
-        pub const fn activation_policy(&self) -> ActivationPolicy {
-            ActivationPolicy::Prohibited
-        }
-    }
-
-    impl MuxRenderTarget for MetalOffscreenTarget {
-        fn render_frame(&mut self, _scene: &RenderScene) -> Result<RenderedFrame, RenderError> {
-            Err(RenderError::MetalUnavailable(
-                "Metal offscreen rendering requires macOS Apple Silicon".into(),
-            ))
-        }
-
-        fn backend_name(&self) -> &str {
-            "unavailable"
-        }
-    }
 }
 
-pub use macos_metal::{ensure_prohibited_activation_policy, MetalOffscreenTarget};
+pub use macos_activation::ensure_prohibited_activation_policy;
+
+/// Compatibility alias routing legacy `MetalOffscreenTarget` callers to the unified
+/// [`crate::metal_renderer::MetalSceneRenderer`] GPU pipeline (`A4.4`).
+pub type MetalOffscreenTarget = crate::metal_renderer::MetalSceneRenderer;
 
 /// Classification for characters needing geometric quad fallbacks or safe glyph substitution
 /// when the embedded `0xProto` font lacks native coverage (box-drawing, block elements,
@@ -2718,12 +1975,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn metal_vertex_matches_msl_32_byte_16_aligned_layout() {
-        assert_eq!(std::mem::size_of::<MetalVertex>(), 32);
-        assert_eq!(std::mem::align_of::<MetalVertex>(), 16);
-    }
-
-    #[test]
     fn validate_dimensions_enforces_bounds_and_oom_cap() {
         assert_eq!(validate_dimensions(1440, 900, 2.0).ok(), Some((2880, 1800)));
         assert!(validate_dimensions(0, 900, 1.0).is_err());
@@ -2733,37 +1984,6 @@ mod tests {
         assert!(validate_dimensions(1440, 900, 9.0).is_err());
         // 16384 * 16384 * 4 = 1 GiB > 256 MiB framebuffer cap.
         assert!(validate_dimensions(16_384, 16_384, 1.0).is_err());
-    }
-
-    #[test]
-    fn build_ndc_vertices_maps_top_left_quad_to_metal_ndc() {
-        let scene = RenderScene {
-            logical_width: 100,
-            logical_height: 100,
-            scale: 1.0,
-            clear_color: ColorRgba::rgb(0, 0, 0),
-            skin: "clean-studio".into(),
-            display_mode: DisplayMode::Boring,
-            frame_time_ms: 0,
-            anim_seed: 0,
-            glows: Vec::new(),
-            quads: vec![SceneQuad::new(
-                "top_left",
-                "chrome",
-                0.0,
-                0.0,
-                50.0,
-                50.0,
-                ColorRgba::rgb(255, 0, 0),
-            )],
-            texts: Vec::new(),
-            sprites: Vec::new(),
-        };
-        let verts = build_ndc_vertices(&scene);
-        assert_eq!(verts.len(), 6);
-        assert_eq!(verts[0].pos, [-1.0, 1.0]);
-        assert_eq!(verts[1].pos, [0.0, 1.0]);
-        assert_eq!(verts[2].pos, [-1.0, 0.0]);
     }
 
     #[test]
