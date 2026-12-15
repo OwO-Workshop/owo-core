@@ -3,11 +3,12 @@ use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use owo_ctl::session_presets::{
-    CustomSessionPreset, SessionPresetError, SessionWorkspaceMode, build_launch_program_and_args,
-    expand_tilde_path, sanitize_folder_prefix, validate_folder_prefix, validate_preset_list,
+    CustomSessionPreset, SessionPresetError, SessionWorkspaceMode, expand_tilde_path,
+    sanitize_folder_prefix, validate_folder_prefix, validate_preset_list,
 };
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -15,6 +16,7 @@ use serde_json::{Map, Value, json};
 use crate::service::{CreateSessionParams, PtydError};
 
 const MAX_BYTES: usize = owo_ctl::MAX_FRAME_BYTES - 4096;
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
@@ -88,11 +90,15 @@ impl Catalog {
         if data.len() > MAX_BYTES {
             return Err(invalid("catalog exceeds frame budget"));
         }
-        let temp = self.0.with_extension(format!("{}.tmp", std::process::id()));
+        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let temp = self
+            .0
+            .with_extension(format!("{}.{seq}.tmp", std::process::id()));
         let mut file = OpenOptions::new()
             .write(true)
             .create_new(true)
             .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
             .open(&temp)
             .map_err(storage)?;
         if let Err(err) = file
@@ -176,11 +182,50 @@ impl Catalog {
                 created = Some(dir);
             }
         }
-        (params.program, params.args) =
-            build_launch_program_and_args(&preset.command, &preset.args, &preset.setup_commands);
+        (params.program, params.args) = build_preset_launch_program_and_args(
+            &preset.command,
+            &preset.args,
+            &preset.setup_commands,
+        );
         params.provider = (preset.agent_kind != "shell").then(|| preset.agent_kind.clone());
         Ok(created)
     }
+}
+
+fn shell_single_quote(arg: &str) -> String {
+    let mut out = String::with_capacity(arg.len() + 2);
+    out.push('\'');
+    for ch in arg.chars() {
+        if ch == '\'' {
+            out.push_str("'\\''");
+        } else {
+            out.push(ch);
+        }
+    }
+    out.push('\'');
+    out
+}
+
+fn build_preset_launch_program_and_args(
+    command: &str,
+    args: &[String],
+    setup_commands: &[String],
+) -> (String, Vec<String>) {
+    let clean_setup: Vec<&str> = setup_commands
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if clean_setup.is_empty() {
+        return (command.trim().to_owned(), args.to_vec());
+    }
+    let mut exec_parts = Vec::with_capacity(1 + args.len());
+    exec_parts.push(shell_single_quote(command.trim()));
+    for arg in args {
+        exec_parts.push(shell_single_quote(arg));
+    }
+    let script = format!("{} && exec {}", clean_setup.join(" && "), exec_parts.join(" "));
+    ("/bin/zsh".to_owned(), vec!["-ilc".to_owned(), script])
 }
 
 fn lookup<'a>(
@@ -224,31 +269,35 @@ fn utc_stamp_from_ms(now_ms: u64) -> String {
 
 /// Atomically creates a unique non-symlink workspace directory under `parent_dir`.
 ///
-/// - Creates `parent_dir` if absent, then canonicalizes it and verifies it is a directory.
-/// - Refuses symlinks at the final parent leaf (`symlink_metadata` check when `parent_dir`
-///   already existed as a symlink).
-/// - Uses atomic `fs::create_dir` (`mkdir(2)`) so existing directories or symlinks are never
-///   clobbered, appending `-2`, `-3`, ... on collision.
+/// - Creates `parent_dir` if absent, then canonicalizes it (allowing symlinked parent roots
+///   such as macOS `/tmp` -> `/private/tmp` while rejecting dangling symlinks and non-directories).
+/// - Uses atomic `fs::create_dir` (`mkdir(2)`) so existing directories or symlink traps at the
+///   candidate leaf are never clobbered, appending `-2`, `-3`, ... on collision.
 pub fn create_unique_workspace_dir(
     parent_dir: &Path,
     prefix: &str,
     now_ms: u64,
 ) -> Result<PathBuf, SessionPresetError> {
     let clean_prefix = validate_folder_prefix(prefix)?;
-    if let Ok(meta) = fs::symlink_metadata(parent_dir) {
-        if meta.file_type().is_symlink() {
-            return Err(SessionPresetError::PathRejected(
-                "parent workspace directory cannot be a symlink".into(),
-            ));
+    match fs::metadata(parent_dir) {
+        Ok(meta) => {
+            if !meta.is_dir() {
+                return Err(SessionPresetError::PathRejected(
+                    "parent workspace path exists and is not a directory".into(),
+                ));
+            }
         }
-        if !meta.is_dir() {
-            return Err(SessionPresetError::PathRejected(
-                "parent workspace path exists and is not a directory".into(),
-            ));
+        Err(_) => {
+            if let Ok(sym_meta) = fs::symlink_metadata(parent_dir) {
+                if sym_meta.file_type().is_symlink() {
+                    return Err(SessionPresetError::PathRejected(
+                        "parent workspace directory is a dangling symlink".into(),
+                    ));
+                }
+            }
+            fs::create_dir_all(parent_dir)
+                .map_err(|err| SessionPresetError::IoFailed(format!("create parent dir: {err}")))?;
         }
-    } else {
-        fs::create_dir_all(parent_dir)
-            .map_err(|err| SessionPresetError::IoFailed(format!("create parent dir: {err}")))?;
     }
 
     let canon_parent = fs::canonicalize(parent_dir)
@@ -346,12 +395,19 @@ mod tests {
         assert!(d2.is_dir());
         assert_ne!(d1, d2);
 
-        // Pre-existing symlink as parent_dir is rejected.
+        // Symlinked parent directory (e.g. macOS `/tmp` -> `/private/tmp`) canonicalizes cleanly.
         let link_parent = root.join("symlink-parent");
         #[cfg(unix)]
         {
             std::os::unix::fs::symlink(&d1, &link_parent)?;
-            assert!(create_unique_workspace_dir(&link_parent, "agy-ws", ts_ms).is_err());
+            let d_via_link = create_unique_workspace_dir(&link_parent, "agy-ws", ts_ms)?;
+            assert!(d_via_link.is_dir());
+            assert!(d_via_link.starts_with(fs::canonicalize(&d1)?));
+
+            // Dangling symlink as parent_dir is rejected fail-closed.
+            let dangling = root.join("dangling-parent");
+            std::os::unix::fs::symlink(root.join("does-not-exist"), &dangling)?;
+            assert!(create_unique_workspace_dir(&dangling, "agy-ws", ts_ms).is_err());
 
             // Pre-existing symlink at the next candidate leaf is never followed/clobbered.
             let next_stamp = utc_stamp_from_ms(ts_ms + 5_000);
@@ -362,6 +418,20 @@ mod tests {
             assert!(d3.is_dir());
             assert!(!fs::symlink_metadata(&d3)?.file_type().is_symlink());
         }
+
+        // `setup_commands` join with `&&` so failing setup aborts before `exec`.
+        let (prog, args) = build_preset_launch_program_and_args(
+            "claude",
+            &["--model".into(), "sonnet".into()],
+            &["mkdir -p .work".into(), "cd .work".into()],
+        );
+        assert_eq!(prog, "/bin/zsh");
+        assert_eq!(args.len(), 2);
+        assert_eq!(args[0], "-ilc");
+        assert_eq!(
+            args[1],
+            "mkdir -p .work && cd .work && exec 'claude' '--model' 'sonnet'"
+        );
 
         let _ = fs::remove_dir_all(&root);
         Ok(())

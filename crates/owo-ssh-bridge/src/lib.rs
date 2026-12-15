@@ -43,8 +43,8 @@ pub use credit::{
 };
 pub use engine::{BridgeActions, BridgeEngine, BridgeStats};
 pub use relay::{
-    run_stdio_bridge, run_stdio_bridge_on_socket, spawn_and_run_ssh_bridge, ProcessStdoutWriter,
-    StdioWriter,
+    run_stdio_bridge, run_stdio_bridge_on_socket, spawn_and_run_bridge_command,
+    spawn_and_run_ssh_bridge, ProcessStdoutWriter, StdioWriter, DEFAULT_SSH_CHILD_EOF_GRACE,
 };
 
 /// Environment variable enforcing a default Apple Developer ID Team ID on local `owod.sock`

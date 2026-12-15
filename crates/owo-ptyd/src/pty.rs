@@ -18,6 +18,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use owo_ctl::{set_fd_cloexec, set_nosigpipe, wait_ready, ErrorCode, PollInterest};
+use serde_json::{json, Value};
 
 use crate::agent_profile::probe_foreground_process_name;
 use crate::ring::{
@@ -40,11 +41,27 @@ const DEFAULT_TERM_PROGRAM: &str = "OwO-Mux";
 /// Fallback UTF-8 locale applied only when neither `LANG` nor `LC_ALL` is configured.
 const DEFAULT_UTF8_LANG: &str = "en_US.UTF-8";
 
-/// Bounded `pty_out` log capture queue capacity (`try_send`, never blocks PTY I/O).
+/// Bounded semantic PTY log queue capacity (`try_send`, never blocks PTY I/O).
 pub const DEFAULT_PTY_LOG_QUEUE_CAPACITY: usize = 256;
 
-/// Hard byte cap per emitted `pty_out` log chunk message so `log.emit` frames stay small.
+/// Hard byte cap per emitted PTY log message so `log.emit` frames stay small.
 pub const MAX_PTY_LOG_CHUNK_BYTES: usize = 16 * 1024;
+
+/// Minimum interval between rate-limited semantic events (`bell`, `title_changed`, `agent_state`).
+const SEMANTIC_EVENT_MIN_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Quiescence duration after last output before transitioning `agent_state` from `busy` to `idle`.
+const IDLE_QUIESCENCE: Duration = Duration::from_secs(2);
+
+/// Maximum OSC payload bytes buffered across PTY read chunks while scanning for OSC 0/2/133.
+const MAX_OSC_BUF_BYTES: usize = 256;
+
+/// Maximum characters preserved in a redacted `title_changed` semantic event.
+const MAX_SEMANTIC_TITLE_CHARS: usize = 128;
+
+/// Burst allowance for OSC 133 `command_started` / `command_finished` edge events before
+/// steady-state 1/s rate-limiting engages.
+const COMMAND_EVENT_BURST_CAP: u32 = 8;
 
 /// PTY master read buffer size (`16 KiB`).
 const PTY_READ_BUF_BYTES: usize = 16 * 1024;
@@ -135,11 +152,15 @@ impl Default for PtySpawnConfig {
     }
 }
 
-/// Direction of captured PTY I/O mapped to `owod` `log.emit` `kind`. Output only: input is
-/// never logged because it carries passwords typed at no-echo prompts (#314).
+/// Canonical `owod` `log.emit` `kind` produced by PTY sessions.
+///
+/// Raw terminal input and raw terminal output (`pty_out`) are never streamed into `owo-log.db`
+/// (#314, #315); `ScrollbackRing` owns raw replay while `owo-ptyd` emits bounded semantic
+/// `Event` records instead.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PtyLogDirection {
     PtyOut,
+    Event,
 }
 
 impl PtyLogDirection {
@@ -148,16 +169,18 @@ impl PtyLogDirection {
     pub const fn as_log_kind(self) -> &'static str {
         match self {
             Self::PtyOut => "pty_out",
+            Self::Event => "event",
         }
     }
 }
 
-/// Edge-scrubbed PTY I/O chunk queued for non-blocking `owod` `log.emit` delivery.
+/// Semantic PTY lifecycle/activity record queued for non-blocking `owod` `log.emit` delivery.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PtyLogChunk {
     pub session_id: String,
     pub direction: PtyLogDirection,
     pub message: String,
+    pub payload: Value,
 }
 
 /// Snapshot of live PTY metrics (scrollback bounds, attached viewers, dropped log count).
@@ -344,14 +367,287 @@ struct PtyLogSink {
 }
 
 impl PtyLogSink {
-    fn emit(&self, direction: PtyLogDirection, raw_bytes: &[u8]) {
-        enqueue_pty_log(
-            self.tx.as_ref(),
-            &self.dropped,
-            &self.session_id,
-            direction,
-            raw_bytes,
-        );
+    fn emit_event(&self, event_name: &'static str, payload: Value) {
+        let Some(tx) = self.tx.as_ref() else {
+            return;
+        };
+        let chunk = PtyLogChunk {
+            session_id: self.session_id.clone(),
+            direction: PtyLogDirection::Event,
+            message: event_name.to_owned(),
+            payload,
+        };
+        if tx.try_send(chunk).is_err() {
+            self.dropped.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OscState {
+    Normal,
+    Esc,
+    Osc,
+    OscEsc,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AgentState {
+    Unknown,
+    Idle,
+    Busy,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SemanticEvent {
+    name: &'static str,
+    payload: Value,
+}
+
+/// Streaming parser turning raw PTY output chunks into rate-limited semantic session events
+/// (`command_started`, `command_finished`, `bell`, `title_changed`, `agent_state`) with zero
+/// raw terminal byte payloads emitted into `owo-log.db` (#315).
+struct SemanticEventExtractor {
+    osc_state: OscState,
+    osc_buf: Vec<u8>,
+    osc_overflow: bool,
+    agent_state: AgentState,
+    last_output_at: Option<Instant>,
+    last_state_emit_at: Option<Instant>,
+    last_bell_emit_at: Option<Instant>,
+    last_title_emit_at: Option<Instant>,
+    last_title: Option<String>,
+    cmd_tokens: u32,
+    cmd_last_refill: Option<Instant>,
+}
+
+impl SemanticEventExtractor {
+    fn new() -> Self {
+        Self {
+            osc_state: OscState::Normal,
+            osc_buf: Vec::with_capacity(64),
+            osc_overflow: false,
+            agent_state: AgentState::Unknown,
+            last_output_at: None,
+            last_state_emit_at: None,
+            last_bell_emit_at: None,
+            last_title_emit_at: None,
+            last_title: None,
+            cmd_tokens: COMMAND_EVENT_BURST_CAP,
+            cmd_last_refill: None,
+        }
+    }
+
+    fn feed_chunk(&mut self, chunk: &[u8], now: Instant, out: &mut Vec<SemanticEvent>) {
+        let mut saw_non_osc_visible = false;
+
+        for &b in chunk {
+            match self.osc_state {
+                OscState::Normal => match b {
+                    0x1b => self.osc_state = OscState::Esc,
+                    0x07 => self.maybe_emit_bell(now, out),
+                    b if b >= 0x20 || b == b'\n' || b == b'\r' || b == b'\t' => {
+                        saw_non_osc_visible = true;
+                    }
+                    _ => {}
+                },
+                OscState::Esc => {
+                    if b == b']' {
+                        self.osc_buf.clear();
+                        self.osc_overflow = false;
+                        self.osc_state = OscState::Osc;
+                    } else {
+                        self.osc_state = OscState::Normal;
+                        if b == 0x07 {
+                            self.maybe_emit_bell(now, out);
+                        }
+                    }
+                }
+                OscState::Osc => match b {
+                    0x07 => {
+                        self.finish_osc(now, out);
+                        self.osc_state = OscState::Normal;
+                    }
+                    0x1b => {
+                        self.osc_state = OscState::OscEsc;
+                    }
+                    _ => {
+                        if self.osc_buf.len() < MAX_OSC_BUF_BYTES {
+                            self.osc_buf.push(b);
+                        } else {
+                            self.osc_overflow = true;
+                        }
+                    }
+                },
+                OscState::OscEsc => {
+                    if b == b'\\' {
+                        self.finish_osc(now, out);
+                        self.osc_state = OscState::Normal;
+                    } else {
+                        self.osc_buf.clear();
+                        self.osc_overflow = false;
+                        self.osc_state = if b == b']' {
+                            OscState::Osc
+                        } else {
+                            OscState::Normal
+                        };
+                    }
+                }
+            }
+        }
+
+        if saw_non_osc_visible {
+            self.last_output_at = Some(now);
+            if self.agent_state != AgentState::Busy {
+                self.transition_agent_state(AgentState::Busy, now, out);
+            }
+        }
+    }
+
+    fn on_tick(&mut self, now: Instant, out: &mut Vec<SemanticEvent>) {
+        if self.agent_state == AgentState::Busy
+            && self
+                .last_output_at
+                .is_some_and(|last| now.saturating_duration_since(last) >= IDLE_QUIESCENCE)
+        {
+            self.transition_agent_state(AgentState::Idle, now, out);
+        }
+    }
+
+    fn take_cmd_token(&mut self, now: Instant) -> bool {
+        let last = self.cmd_last_refill.get_or_insert(now);
+        let elapsed_secs = now.saturating_duration_since(*last).as_secs();
+        if elapsed_secs > 0 {
+            let add = u32::try_from(elapsed_secs).unwrap_or(u32::MAX);
+            self.cmd_tokens = self
+                .cmd_tokens
+                .saturating_add(add)
+                .min(COMMAND_EVENT_BURST_CAP);
+            *last = now;
+        }
+        if self.cmd_tokens > 0 {
+            self.cmd_tokens -= 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn transition_agent_state(
+        &mut self,
+        next: AgentState,
+        now: Instant,
+        out: &mut Vec<SemanticEvent>,
+    ) {
+        if self.agent_state == next {
+            return;
+        }
+        self.agent_state = next;
+        let state_str = match next {
+            AgentState::Busy => "busy",
+            AgentState::Idle => "idle",
+            AgentState::Unknown => return,
+        };
+        if self
+            .last_state_emit_at
+            .is_none_or(|t| now.saturating_duration_since(t) >= SEMANTIC_EVENT_MIN_INTERVAL)
+        {
+            self.last_state_emit_at = Some(now);
+            out.push(SemanticEvent {
+                name: "agent_state",
+                payload: json!({ "event": "agent_state", "state": state_str }),
+            });
+        }
+    }
+
+    fn maybe_emit_bell(&mut self, now: Instant, out: &mut Vec<SemanticEvent>) {
+        if self
+            .last_bell_emit_at
+            .is_none_or(|t| now.saturating_duration_since(t) >= SEMANTIC_EVENT_MIN_INTERVAL)
+        {
+            self.last_bell_emit_at = Some(now);
+            out.push(SemanticEvent {
+                name: "bell",
+                payload: json!({ "event": "bell" }),
+            });
+        }
+    }
+
+    fn finish_osc(&mut self, now: Instant, out: &mut Vec<SemanticEvent>) {
+        if self.osc_overflow || self.osc_buf.is_empty() {
+            self.osc_buf.clear();
+            self.osc_overflow = false;
+            return;
+        }
+        let raw = String::from_utf8_lossy(&self.osc_buf).into_owned();
+        self.osc_buf.clear();
+        let Some((code, body)) = raw.split_once(';') else {
+            return;
+        };
+        match code {
+            "133" => {
+                let mut parts = body.split(';');
+                match parts.next() {
+                    Some("A") => {
+                        if self.agent_state == AgentState::Busy {
+                            self.transition_agent_state(AgentState::Idle, now, out);
+                        }
+                    }
+                    Some("C") => {
+                        self.last_output_at = Some(now);
+                        self.agent_state = AgentState::Busy;
+                        if self.take_cmd_token(now) {
+                            out.push(SemanticEvent {
+                                name: "command_started",
+                                payload: json!({ "event": "command_started" }),
+                            });
+                        }
+                    }
+                    Some("D") => {
+                        let exit_code = parts
+                            .next()
+                            .filter(|s| !s.is_empty())
+                            .and_then(|s| s.parse::<i32>().ok());
+                        if self.take_cmd_token(now) {
+                            let payload = match exit_code {
+                                Some(code) => {
+                                    json!({ "event": "command_finished", "exit_code": code })
+                                }
+                                None => json!({ "event": "command_finished" }),
+                            };
+                            out.push(SemanticEvent {
+                                name: "command_finished",
+                                payload,
+                            });
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            "0" | "2" => {
+                let redacted = redact_log_chunk(body.as_bytes());
+                let clean: String = redacted
+                    .chars()
+                    .filter(|c| !c.is_control())
+                    .take(MAX_SEMANTIC_TITLE_CHARS)
+                    .collect();
+                let trimmed = clean.trim();
+                if trimmed.is_empty() || self.last_title.as_deref() == Some(trimmed) {
+                    return;
+                }
+                if self.last_title_emit_at.is_none_or(|t| {
+                    now.saturating_duration_since(t) >= SEMANTIC_EVENT_MIN_INTERVAL
+                }) {
+                    self.last_title = Some(trimmed.to_owned());
+                    self.last_title_emit_at = Some(now);
+                    out.push(SemanticEvent {
+                        name: "title_changed",
+                        payload: json!({ "event": "title_changed", "title": trimmed }),
+                    });
+                }
+            }
+            _ => {}
+        }
     }
 }
 
@@ -390,8 +686,8 @@ impl LivePtySession {
         Self::spawn_with_log_sink(session_id, config, None)
     }
 
-    /// Spawns a new real POSIX PTY child process and optionally streams edge-scrubbed
-    /// `pty_out` chunks to a bounded non-blocking [`SyncSender<PtyLogChunk>`].
+    /// Spawns a new real POSIX PTY child process and optionally streams rate-limited semantic
+    /// session events (`kind = "event"`) to a bounded non-blocking [`SyncSender<PtyLogChunk>`].
     pub fn spawn_with_log_sink(
         session_id: impl Into<String>,
         config: &PtySpawnConfig,
@@ -847,37 +1143,6 @@ fn remove_viewer(output: &Arc<Mutex<OutputState>>, viewer_id: u64) {
     }
 }
 
-fn enqueue_pty_log(
-    log_tx: Option<&SyncSender<PtyLogChunk>>,
-    dropped_counter: &AtomicU64,
-    session_id: &str,
-    direction: PtyLogDirection,
-    raw_bytes: &[u8],
-) {
-    let Some(tx) = log_tx else {
-        return;
-    };
-    let mut message = redact_log_chunk(raw_bytes);
-    if message.is_empty() {
-        return;
-    }
-    if message.len() > MAX_PTY_LOG_CHUNK_BYTES {
-        let mut end = MAX_PTY_LOG_CHUNK_BYTES;
-        while end > 0 && !message.is_char_boundary(end) {
-            end -= 1;
-        }
-        message.truncate(end);
-    }
-    let chunk = PtyLogChunk {
-        session_id: session_id.to_owned(),
-        direction,
-        message,
-    };
-    if tx.try_send(chunk).is_err() {
-        dropped_counter.fetch_add(1, Ordering::Relaxed);
-    }
-}
-
 fn pty_reader_loop(
     master_read_fd: OwnedFd,
     output: Arc<Mutex<OutputState>>,
@@ -890,11 +1155,20 @@ fn pty_reader_loop(
     let raw_fd = master_read_fd.as_raw_fd();
     let mut active_viewers: Vec<(u64, Arc<ViewerQueue>)> = Vec::new();
     let mut dead_viewers: Vec<u64> = Vec::new();
+    let mut extractor = SemanticEventExtractor::new();
+    let mut semantic_events: Vec<SemanticEvent> = Vec::new();
 
     while !shutdown.load(Ordering::Acquire) {
         match wait_ready(raw_fd, PollInterest::Readable, Duration::from_millis(50)) {
             Ok(ready) if ready.readable || ready.hangup => {}
-            Ok(_) => continue,
+            Ok(_) => {
+                semantic_events.clear();
+                extractor.on_tick(Instant::now(), &mut semantic_events);
+                for ev in semantic_events.drain(..) {
+                    log_sink.emit_event(ev.name, ev.payload);
+                }
+                continue;
+            }
             Err(_) => break,
         }
 
@@ -925,7 +1199,11 @@ fn pty_reader_loop(
                     guard.viewers.retain(|v| !dead_viewers.contains(&v.id));
                 }
             }
-            log_sink.emit(PtyLogDirection::PtyOut, chunk);
+            semantic_events.clear();
+            extractor.feed_chunk(chunk, Instant::now(), &mut semantic_events);
+            for ev in semantic_events.drain(..) {
+                log_sink.emit_event(ev.name, ev.payload);
+            }
         } else if n == 0 {
             break;
         } else {
@@ -939,9 +1217,32 @@ fn pty_reader_loop(
     }
 
     alive.store(false, Ordering::Release);
-    // Reap naturally exited children immediately so no `<defunct>` zombies accumulate.
-    if let Ok(mut ch) = child.lock() {
-        let _ = ch.try_wait();
+    // Reap naturally exited children promptly so no `<defunct>` zombies accumulate and
+    // emit a semantic `session_exited` event (never on explicit daemon shutdown).
+    let mut exit_code: Option<i32> = None;
+    let natural_exit = !shutdown.load(Ordering::Acquire);
+    let reap_deadline = Instant::now() + Duration::from_millis(50);
+    loop {
+        if let Ok(mut ch) = child.lock() {
+            match ch.try_wait() {
+                Ok(Some(status)) => {
+                    exit_code = status.code();
+                    break;
+                }
+                Ok(None) if natural_exit && Instant::now() < reap_deadline => {}
+                _ => break,
+            }
+        } else {
+            break;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    if natural_exit {
+        let payload = match exit_code {
+            Some(code) => json!({ "event": "session_exited", "exit_code": code }),
+            None => json!({ "event": "session_exited" }),
+        };
+        log_sink.emit_event("session_exited", payload);
     }
     if let Ok(mut guard) = output.lock() {
         for viewer in guard.viewers.drain(..) {
@@ -1394,5 +1695,62 @@ mod teardown {
         assert!(elapsed < Duration::from_secs(1));
 
         Ok(())
+    }
+
+    #[test]
+    fn semantic_event_extractor_parses_osc133_rate_limits_spinners_and_redacts_titles() {
+        let mut ex = SemanticEventExtractor::new();
+        let mut events = Vec::new();
+        let t0 = Instant::now();
+
+        // 50 spinner redraws emit only the first `agent_state` (`busy`) transition.
+        for i in 0..50u32 {
+            ex.feed_chunk(
+                format!("\r·{i} Thinking…").as_bytes(),
+                t0 + Duration::from_millis(u64::from(i) * 40),
+                &mut events,
+            );
+        }
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].name, "agent_state");
+        assert_eq!(events[0].payload["state"], "busy");
+
+        // After idle quiescence, transitions once to `idle`.
+        events.clear();
+        ex.on_tick(t0 + Duration::from_secs(5), &mut events);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].name, "agent_state");
+        assert_eq!(events[0].payload["state"], "idle");
+
+        // OSC 133;C and 133;D;1 split across chunks emit `command_started` + `command_finished(1)`.
+        events.clear();
+        let t1 = t0 + Duration::from_secs(7);
+        ex.feed_chunk(b"\x1b]133;", t1, &mut events);
+        ex.feed_chunk(b"C\x07\x1b]133;D;1\x1b\\", t1, &mut events);
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].name, "command_started");
+        assert_eq!(events[1].name, "command_finished");
+        assert_eq!(events[1].payload["exit_code"], 1);
+
+        // Standalone bells in a burst are rate-limited to 1/s.
+        events.clear();
+        ex.feed_chunk(b"\x07\x07\x07\x07", t1, &mut events);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].name, "bell");
+
+        // Title change redacts secrets and deduplicates identical titles.
+        events.clear();
+        let t2 = t1 + Duration::from_secs(2);
+        ex.feed_chunk(b"\x1b]2;deploy sk-secret1234567890\x07", t2, &mut events);
+        ex.feed_chunk(
+            b"\x1b]2;deploy sk-secret1234567890\x07",
+            t2 + Duration::from_secs(2),
+            &mut events,
+        );
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].name, "title_changed");
+        let title = events[0].payload["title"].as_str().unwrap_or("");
+        assert!(!title.contains("sk-secret1234567890"));
+        assert!(title.contains("[REDACTED]"));
     }
 }

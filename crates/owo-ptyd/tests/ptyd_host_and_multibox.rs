@@ -140,7 +140,7 @@ fn connect_mux_client(
         .into())
 }
 
-fn wait_until<F: Fn() -> bool>(timeout: Duration, cond: F) -> bool {
+fn wait_until<F: FnMut() -> bool>(timeout: Duration, mut cond: F) -> bool {
     let start = Instant::now();
     while start.elapsed() < timeout {
         if cond() {
@@ -504,6 +504,13 @@ impl CommandRunner for MockRunner {
                 context: "mock scp write".into(),
                 source,
             })?;
+            return Ok(CommandOutput {
+                status_code: 0,
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+            });
+        }
+        if program == "/usr/bin/open" || program == "xdg-open" {
             return Ok(CommandOutput {
                 status_code: 0,
                 stdout: Vec::new(),
@@ -1108,13 +1115,36 @@ fn agent_profile_pty_log_capture_and_workspace_uri_end_to_end() -> TestResult {
     pty_sock.write_all(b"echo STREAM_IN_MARKER sk-viewerkey987654321\n")?;
     pty_sock.flush()?;
 
-    // 5. Query `owo-log.db` via `owod` `log.query` until `pty_out` lands; input is never logged (#314).
-    let log_deadline = Instant::now() + Duration::from_secs(4);
-    let mut saw_pty_out_secret_redacted = false;
+    // 5. Verify resolved workspace subdir via ScrollbackRing (which owns raw replay), and verify
+    // `owo-log.db` receives semantic `event` records with ZERO raw `pty_out`/`pty_in` chunks or
+    // secret/path leaks (#314, #315).
+    let scroll_deadline = Instant::now() + Duration::from_secs(4);
     let mut saw_sub_dir = false;
+    while Instant::now() < scroll_deadline && !saw_sub_dir {
+        let sb = admin.call(
+            "service.call",
+            to_map(json!({
+                "service_id": SERVICE_ID,
+                "action": "session_scrollback",
+                "arguments": { "session_id": "ses-live-log", "strip_ansi": true }
+            }))?,
+        )?;
+        if sb["text"].as_str().is_some_and(|t| t.contains("sub")) {
+            saw_sub_dir = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(40));
+    }
+    assert!(
+        saw_sub_dir,
+        "expected PTY to spawn inside resolved workspace subdirectory 'sub'"
+    );
+
+    let log_deadline = Instant::now() + Duration::from_secs(4);
+    let mut saw_semantic_activity = false;
     let ws_root_str = ws_root.display().to_string();
 
-    while Instant::now() < log_deadline && !(saw_pty_out_secret_redacted && saw_sub_dir) {
+    while Instant::now() < log_deadline && !saw_semantic_activity {
         let log_res = admin.call(
             "log.query",
             to_map(json!({
@@ -1142,11 +1172,9 @@ fn agent_profile_pty_log_capture_and_workspace_uri_end_to_end() -> TestResult {
                     "raw OS workspace root leaked into owo-log.db ({kind}): {msg}"
                 );
                 assert_ne!(kind, "pty_in", "ptyd must never log input: {msg}");
-                if kind == "pty_out" && msg.contains("OUT_MARKER") && msg.contains("[REDACTED]") {
-                    saw_pty_out_secret_redacted = true;
-                }
-                if kind == "pty_out" && msg.contains("sub") {
-                    saw_sub_dir = true;
+                assert_ne!(kind, "pty_out", "ptyd must never flood raw pty_out: {msg}");
+                if kind == "event" && msg == "agent_state" {
+                    saw_semantic_activity = true;
                 }
             }
         }
@@ -1154,12 +1182,8 @@ fn agent_profile_pty_log_capture_and_workspace_uri_end_to_end() -> TestResult {
     }
 
     assert!(
-        saw_pty_out_secret_redacted,
-        "expected redacted pty_out record in owo-log.db"
-    );
-    assert!(
-        saw_sub_dir,
-        "expected PTY to spawn inside resolved workspace subdirectory 'sub'"
+        saw_semantic_activity,
+        "expected semantic agent_state event record in owo-log.db"
     );
 
     drop(pty_sock);
@@ -1201,7 +1225,8 @@ fn pty_log_bounded_queue_never_blocks_when_owod_disconnected() -> TestResult {
     assert!(view.live);
     assert_eq!(view.session.cwd.as_deref(), Some("local:scratch"));
 
-    // Pump far more chunks than `log_queue_capacity = 4` with nobody draining `log_rx`.
+    // 1. Burst 40 plain output lines: semantic event extraction must NOT flood the queue
+    //    (at most 1 `agent_state` event emitted, zero raw `pty_out`).
     let started = Instant::now();
     for i in 0..40u32 {
         let line = format!("echo line-{i}\n");
@@ -1212,13 +1237,35 @@ fn pty_log_bounded_queue_never_blocks_when_owod_disconnected() -> TestResult {
         "PTY I/O must never block when bounded log queue is full and owod is disconnected"
     );
 
-    // Wait briefly for PTY reader output to push additional chunks against the full queue.
-    thread::sleep(Duration::from_millis(120));
+    assert!(wait_until(Duration::from_secs(2), || {
+        svc.read_scrollback("ses-offline-q", None)
+            .is_ok_and(|b| String::from_utf8_lossy(&b).contains("line-39"))
+    }));
+    let burst_events = svc.drain_pty_logs(16);
+    assert!(
+        burst_events.len() <= 1,
+        "40 echo lines must emit at most 1 semantic event, got {}",
+        burst_events.len()
+    );
+    assert!(burst_events
+        .iter()
+        .all(|e| e.direction.as_log_kind() == "event"));
+
+    // 2. Overflow the capacity=4 bounded queue with >4 distinct OSC 133 command events while
+    //    disconnected: PTY I/O must never block and the queue retains at most capacity=4.
+    let _ = svc.send_input(
+        "ses-offline-q",
+        b"printf '\\033]133;D;0\\007\\033]133;D;1\\007\\033]133;D;2\\007\\033]133;D;3\\007\\033]133;D;4\\007\\033]133;D;5\\007'; echo OSC_DONE\n",
+    )?;
+    assert!(wait_until(Duration::from_secs(2), || {
+        svc.read_scrollback("ses-offline-q", None)
+            .is_ok_and(|b| String::from_utf8_lossy(&b).contains("OSC_DONE"))
+    }));
     let drained = svc.drain_pty_logs(16);
     assert_eq!(
         drained.len(),
         4,
-        "bounded queue should retain at most capacity=4 chunks while disconnected"
+        "bounded queue should retain at most capacity=4 semantic events while disconnected"
     );
 
     let _ = svc.close_session("ses-offline-q")?;
@@ -2113,25 +2160,24 @@ fn issue_314_typed_password_never_reaches_owo_log() -> TestResult {
     read_until_contains(&mut pty, streamed_marker.as_bytes(), Duration::from_secs(5))
         .map_err(|e| format!("wait streamed marker: {e}"))?;
 
-    // ptyd emits log chunks in order, so once the last `pty_out` marker is queryable every
-    // earlier input chunk would be too.
-    let query = to_map(json!({"session_id": "ses-keylog", "kind": "pty_out", "limit": 1000}))?;
+    // Emit an OSC 133 command_finished sentinel as an ordering barrier in `owo-log.db`:
+    // once it is queryable, any earlier log records would also have landed.
+    pty.write_all(b"printf '\\033]133;D;0\\007'\n")
+        .map_err(|e| format!("viewer write osc sentinel: {e}"))?;
+    let query = to_map(json!({"session_id": "ses-keylog", "kind": "event", "limit": 1000}))?;
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         let res = admin.call("log.query", query.clone())?;
         let seen = res["records"].as_array().is_some_and(|recs| {
-            recs.iter().any(|r| {
-                r["message"]
-                    .as_str()
-                    .is_some_and(|m| m.contains(&streamed_marker))
-            })
+            recs.iter()
+                .any(|r| r["message"].as_str() == Some("command_finished"))
         });
         if seen {
             break;
         }
         assert!(
             Instant::now() < deadline,
-            "pty_out marker never reached owo-log.db"
+            "semantic command_finished sentinel never reached owo-log.db"
         );
         thread::sleep(Duration::from_millis(40));
     }
@@ -2141,6 +2187,16 @@ fn issue_314_typed_password_never_reaches_owo_log() -> TestResult {
         to_map(json!({"session_id": "ses-keylog", "kind": "pty_in", "limit": 1000}))?,
     )?;
     assert_eq!(pty_in["records"], json!([]), "ptyd must not log input");
+
+    let pty_out = admin.call(
+        "log.query",
+        to_map(json!({"session_id": "ses-keylog", "kind": "pty_out", "limit": 1000}))?,
+    )?;
+    assert_eq!(
+        pty_out["records"],
+        json!([]),
+        "ptyd must not flood raw pty_out chunks into owo-log.db"
+    );
 
     let mut rpc = RpcClient::connect(&sock_path, Duration::from_secs(2))?;
     for secret in [&sent_secret, &streamed_secret] {
@@ -2180,5 +2236,469 @@ fn issue_314_typed_password_never_reaches_owo_log() -> TestResult {
             );
         }
     }
+    Ok(())
+}
+
+/// Issue #315 / A7.1: running `false` emits one `command_finished` with `exit_code: 1`,
+/// while a spinner redrawing 50 times emits zero `pty_out` rows and no extra `agent_state`
+/// events after the first transition.
+#[test]
+fn issue_315_semantic_events_emit_command_finished_and_suppress_spinner_flood() -> TestResult {
+    let scratch = ScratchDir::new("issue-315-sem")?;
+    let hub_dir = scratch.path().join("hub");
+    let ptyd_dir = scratch.path().join("ptyd");
+    let sock_path = scratch.path().join("owod.sock");
+
+    let hub = MicrokernelHub::open(HubConfig::in_dir(&hub_dir))?;
+    let mut server = HubServer::bind(&sock_path, hub)?;
+    let mut daemon = PtydDaemon::start(
+        sock_path.clone(),
+        PtydService::open(PtydConfig::in_dir(&ptyd_dir))?,
+    )?;
+    assert!(wait_until(Duration::from_secs(3), || daemon.is_connected()));
+
+    let mut admin = connect_mux_client(&sock_path, "admin-315")?;
+    let _ = admin.call(
+        "service.call",
+        to_map(json!({
+            "service_id": SERVICE_ID,
+            "action": "session_create",
+            "arguments": {
+                "session_id": "ses-315",
+                "title": "Semantic Events",
+                "program": "/bin/sh",
+                "spawn_pty": true
+            }
+        }))?,
+    )?;
+
+    // Run `false` with OSC 133 shell integration markers and then 50 spinner redraws.
+    let script = concat!(
+        "printf '\\033]133;C\\007'; false; rc=$?; printf '\\033]133;D;%d\\007' \"$rc\"; ",
+        "i=1; while [ \"$i\" -le 50 ]; do printf '\\r.%d Thinking...' \"$i\"; i=$((i+1)); done; ",
+        "printf '\\nSPIN_DONE\\n'\n"
+    );
+    let _ = admin.call(
+        "service.call",
+        to_map(json!({
+            "service_id": SERVICE_ID,
+            "action": "session_send",
+            "arguments": { "session_id": "ses-315", "input": script }
+        }))?,
+    )?;
+
+    // Wait for spinner output to complete in ScrollbackRing.
+    assert!(wait_until(Duration::from_secs(5), || {
+        admin
+            .call(
+                "service.call",
+                to_map(json!({
+                    "service_id": SERVICE_ID,
+                    "action": "session_scrollback",
+                    "arguments": { "session_id": "ses-315", "strip_ansi": true }
+                }))
+                .unwrap_or_default(),
+            )
+            .ok()
+            .and_then(|m| m["text"].as_str().map(|t| t.contains("SPIN_DONE")))
+            .unwrap_or(false)
+    }));
+
+    // Wait for `command_finished` with `exit_code == 1` to land in `owo-log.db`.
+    let mut records = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < deadline {
+        let res = admin.call(
+            "log.query",
+            to_map(json!({ "service": SERVICE_ID, "session_id": "ses-315", "limit": 200 }))?,
+        )?;
+        records = res["records"].as_array().cloned().unwrap_or_default();
+        let has_cmd_finished = records.iter().any(|r| {
+            r["kind"].as_str() == Some("event")
+                && r["message"].as_str() == Some("command_finished")
+                && r["payload"]["exit_code"].as_i64() == Some(1)
+        });
+        if has_cmd_finished {
+            break;
+        }
+        thread::sleep(Duration::from_millis(40));
+    }
+
+    assert!(
+        records.iter().all(|r| r["kind"].as_str() != Some("pty_out")),
+        "zero raw pty_out rows may be emitted: {records:?}"
+    );
+    let finished: Vec<&Value> = records
+        .iter()
+        .filter(|r| r["message"].as_str() == Some("command_finished"))
+        .collect();
+    assert_eq!(finished.len(), 1, "expected exactly one command_finished");
+    assert_eq!(finished[0]["payload"]["exit_code"].as_i64(), Some(1));
+
+    let busy_states: Vec<&Value> = records
+        .iter()
+        .filter(|r| {
+            r["message"].as_str() == Some("agent_state")
+                && r["payload"]["state"].as_str() == Some("busy")
+        })
+        .collect();
+    assert!(
+        busy_states.len() <= 1,
+        "50 spinner redraws must emit at most one busy agent_state, got {}",
+        busy_states.len()
+    );
+
+    drop(admin);
+    daemon.stop();
+    server.stop();
+    Ok(())
+}
+
+/// A8.1: `owo-ptyd` persists `ssh_target` + structured `program`/`args_json`, checkpoints live
+/// scrollbacks in `PtydDaemon::stop`, restores remote boxes as `Disconnected`, and respawns
+/// sessions across `auth_handoff` and `reconnect` after a daemon restart.
+#[test]
+fn a8_1_ptyd_restart_persists_spawn_metadata_disconnects_boxes_and_checkpoints_scrollback(
+) -> TestResult {
+    let scratch = ScratchDir::new("a81-restart")?;
+    let hub_dir = scratch.path().join("hub");
+    let ptyd_dir = scratch.path().join("ptyd");
+    let sock_path = scratch.path().join("owod.sock");
+
+    let hub = MicrokernelHub::open(HubConfig::in_dir(&hub_dir))?;
+    let mut server = HubServer::bind(&sock_path, hub)?;
+    let mut daemon = PtydDaemon::start(
+        sock_path.clone(),
+        PtydService::open(PtydConfig::in_dir(&ptyd_dir))?,
+    )?;
+    assert!(wait_until(Duration::from_secs(3), || daemon.is_connected()));
+
+    let mut admin = connect_mux_client(&sock_path, "admin-a81")?;
+    let _ = admin.call(
+        "service.call",
+        to_map(json!({
+            "service_id": SERVICE_ID,
+            "action": "session_create",
+            "arguments": {
+                "session_id": "ses-claude-restart",
+                "title": "Claude Restart",
+                "program": "/bin/sh",
+                "args": ["-c", "echo RESTART_MARKER_A81; exec /bin/cat"],
+                "provider": "claude",
+                "auth_profile": "personal",
+                "spawn_pty": true
+            }
+        }))?,
+    )?;
+    let _ = admin.call(
+        "service.call",
+        to_map(json!({
+            "service_id": SERVICE_ID,
+            "action": "session_create",
+            "arguments": {
+                "session_id": "ses-remote-restart",
+                "title": "Remote Box",
+                "host_id": "gpu-box",
+                "transport": "ssh",
+                "ssh_target": "dev@gpu-box.local",
+                "program": "/bin/cat",
+                "args": [],
+                "spawn_pty": true
+            }
+        }))?,
+    )?;
+
+    assert!(wait_until(Duration::from_secs(3), || {
+        admin
+            .call(
+                "service.call",
+                to_map(json!({
+                    "service_id": SERVICE_ID,
+                    "action": "session_scrollback",
+                    "arguments": { "session_id": "ses-claude-restart" }
+                }))
+                .unwrap_or_default(),
+            )
+            .ok()
+            .and_then(|m| m["text"].as_str().map(|t| t.contains("RESTART_MARKER_A81")))
+            .unwrap_or(false)
+    }));
+
+    // Stopping daemon must checkpoint live scrollbacks into `ptyd.db` before terminating PTYs.
+    drop(admin);
+    daemon.stop();
+    server.stop();
+
+    // Restart `PtydService` with empty in-memory `spawn_configs` and a mocked SSH runner.
+    let runner = Arc::new(RecordingRunner::new(true, true));
+    let mut cfg = PtydConfig::in_dir(&ptyd_dir);
+    cfg.command_runner = Arc::clone(&runner) as Arc<dyn CommandRunner>;
+    let mut restarted = PtydService::open(cfg)?;
+
+    // 1. Scrollback checkpoint survived restart.
+    let saved_sb = String::from_utf8_lossy(&restarted.read_scrollback("ses-claude-restart", None)?)
+        .into_owned();
+    assert!(
+        saved_sb.contains("RESTART_MARKER_A81"),
+        "expected checkpointed scrollback after PtydDaemon::stop, got: {saved_sb:?}"
+    );
+
+    // 2. Restored remote box initializes as Disconnected (not Connected with 0 live PTYs)
+    //    and preserves its persisted `ssh_target`.
+    let gpu_snap = restarted
+        .boxes_mut()
+        .get("gpu-box")
+        .ok_or("restored gpu-box missing")?;
+    assert_eq!(gpu_snap.link_state, LinkState::Disconnected);
+    assert_eq!(gpu_snap.ssh_target.as_deref(), Some("dev@gpu-box.local"));
+
+    // 3. `auth_handoff` after restart reconstructs `PtySpawnConfig` from `ptyd.db` and respawns.
+    let handoff = restarted.execute_auth_handoff("claude", "work", None)?;
+    assert_eq!(handoff.restarted_sessions, vec!["ses-claude-restart"]);
+    let claude_view = restarted.session_view("ses-claude-restart")?;
+    assert!(claude_view.live);
+    assert_eq!(claude_view.session.auth_profile.as_deref(), Some("work"));
+
+    // 4. `reconnect_box` after restart reconstructs `PtySpawnConfig` and respawns the remote PTY.
+    let reconn = restarted.reconnect_box("gpu-box")?;
+    assert_eq!(reconn.link_state, LinkState::Connected);
+    let remote_view = restarted.session_view("ses-remote-restart")?;
+    assert!(remote_view.live);
+
+    Ok(())
+}
+
+struct FlakyCheckRunner {
+    fail_first_n_checks: std::sync::atomic::AtomicUsize,
+    check_calls: std::sync::atomic::AtomicUsize,
+}
+
+impl CommandRunner for FlakyCheckRunner {
+    fn run(&self, program: &str, args: &[String]) -> Result<CommandOutput, MultiBoxError> {
+        if program == "ssh" && args.windows(2).any(|w| w == ["-O", "check"]) {
+            let n = self.check_calls.fetch_add(1, Ordering::AcqRel);
+            let fail_n = self.fail_first_n_checks.load(Ordering::Acquire);
+            let ok = n >= fail_n;
+            return Ok(CommandOutput {
+                status_code: if ok { 0 } else { 255 },
+                stdout: Vec::new(),
+                stderr: if ok {
+                    Vec::new()
+                } else {
+                    b"Control socket connect: No such file or directory\n".to_vec()
+                },
+            });
+        }
+        Ok(CommandOutput {
+            status_code: 0,
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+        })
+    }
+}
+
+/// A8.2 & A8.4: `SystemCommandRunner` enforces a bounded timeout + `killpg(SIGKILL)` on hung
+/// subprocess trees, and `reconnect_box` terminates stale live SSH PTYs and polls `ssh -O check`
+/// until the respawned ControlMaster comes up.
+#[test]
+fn a8_2_and_a8_4_command_timeout_killpg_and_reconnect_polls_and_replaces_stale_ssh_pty(
+) -> TestResult {
+    // 1. Bounded subprocess timeout kills child + grandchild process group promptly.
+    let started = Instant::now();
+    let err = owo_ptyd::SystemCommandRunner::run_with_timeout(
+        "/bin/sh",
+        &["-c".into(), "sleep 30 & wait".into()],
+        Duration::from_millis(150),
+    )
+    .err()
+    .ok_or("expected hung command to time out")?;
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "timed-out subprocess took too long: {:?}",
+        started.elapsed()
+    );
+    assert!(matches!(
+        err,
+        MultiBoxError::Io { ref source, .. } if source.kind() == std::io::ErrorKind::TimedOut
+    ));
+
+    // 2. `reconnect_box` terminates stale live SSH PTY and polls `ssh -O check` until ready.
+    let dir = ScratchDir::new("a84-reconn")?;
+    // Fail initial check (call 0) + first 2 post-respawn polls (calls 1, 2), succeed on call 3.
+    let runner = Arc::new(FlakyCheckRunner {
+        fail_first_n_checks: std::sync::atomic::AtomicUsize::new(3),
+        check_calls: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let mut cfg = PtydConfig::in_dir(dir.path());
+    cfg.command_runner = Arc::clone(&runner) as Arc<dyn CommandRunner>;
+    cfg.ssh_reconnect_timeout_ms = 2_000;
+    let mut svc = PtydService::open(cfg)?;
+
+    let before = svc.create_session(CreateSessionParams {
+        session_id: Some("ssh-stale".into()),
+        title: "Stale SSH".into(),
+        folder_id: None,
+        host_id: Some("mini".into()),
+        transport: Some(TransportKind::Ssh),
+        ssh_target: Some("dev@mini".into()),
+        program: "/bin/cat".into(),
+        args: Vec::new(),
+        cwd: None,
+        env: Vec::new(),
+        cols: 80,
+        rows: 24,
+        provider: None,
+        auth_profile: None,
+        spawn_pty: true,
+    })?;
+    assert!(before.live);
+    let old_pid = before.child_pid;
+
+    let snap = svc.reconnect_box("mini")?;
+    assert_eq!(snap.link_state, LinkState::Connected);
+    assert!(
+        runner.check_calls.load(Ordering::Acquire) >= 4,
+        "expected initial check + bounded polling until ControlMaster succeeded"
+    );
+    let after = svc.session_view("ssh-stale")?;
+    assert!(after.live);
+    assert_ne!(
+        after.child_pid, old_pid,
+        "stale SSH PTY attached to dead ControlMaster must be replaced with a fresh PID"
+    );
+
+    Ok(())
+}
+
+/// A8.5: pulled remote `.html`/`.pdf`/`.png` artifacts preserve validated lowercase extensions
+/// in the local cache so `ptyd.artifact_open` opens them externally via `/usr/bin/open`.
+#[test]
+fn a8_5_pulled_remote_html_preserves_extension_and_opens_externally() -> TestResult {
+    let dir = ScratchDir::new("a85-art")?;
+    let payload = b"<html><body><h1>Report</h1></body></html>".to_vec();
+    let expected_sha = sha256_bytes(&payload);
+
+    let runner = Arc::new(MockRunner::new(true, payload.clone()));
+    let mut cfg = PtydConfig::in_dir(dir.path());
+    cfg.command_runner = Arc::clone(&runner) as Arc<dyn CommandRunner>;
+    let mut svc = PtydService::open(cfg)?;
+    let _ = svc
+        .boxes_mut()
+        .register_box("mini", TransportKind::Ssh, Some("dev@mini".into()))?;
+
+    let art = ArtifactRef {
+        artifact_id: "art_html_1".into(),
+        path: "/var/tmp/REPORT.HTML".into(),
+        mime_type: "text/html".into(),
+        byte_len: payload.len() as u64,
+        sha256: expected_sha.clone(),
+        expires_at_unix_ms: None,
+        host_id: Some("mini".into()),
+        kind: Some(ArtifactKind::Blob),
+        extra: Map::new(),
+    };
+
+    let pulled = svc.pull_artifact(&art, None)?;
+    assert_eq!(
+        pulled.local_path.extension().and_then(|e| e.to_str()),
+        Some("html"),
+        "cached remote artifact must preserve validated lowercase extension: {:?}",
+        pulled.local_path
+    );
+
+    let open_res = svc.dispatch_action(
+        "artifact_open",
+        to_map(json!({ "path": pulled.local_path }))?,
+    )?;
+    assert_eq!(open_res["opened"], json!(true));
+    let calls = runner.recorded_calls();
+    assert!(
+        calls
+            .iter()
+            .any(|(prog, args)| prog == "/usr/bin/open" && args.iter().any(|a| a.ends_with(".html"))),
+        "expected /usr/bin/open invocation for pulled .html artifact, got: {calls:?}"
+    );
+    Ok(())
+}
+
+/// A8.6: `session_create` accepts `"preset_id": null` and empty `session_id` cleanly,
+/// canonicalizes symlinked `NewFolder.parent_dir` (e.g. macOS `/tmp`), and joins
+/// `setup_commands` with `&&` so failing setup aborts before subsequent commands or `exec`.
+#[test]
+fn a8_6_presets_null_preset_id_empty_session_id_symlink_parent_and_setup_and_chain() -> TestResult {
+    let dir = ScratchDir::new("a86-presets")?;
+    let mut svc = PtydService::open(PtydConfig::in_dir(dir.path()))?;
+
+    // 1. `"preset_id": null` is accepted cleanly.
+    let null_res = svc.dispatch_action(
+        "session_create",
+        to_map(json!({
+            "title": "Null Preset",
+            "preset_id": null,
+            "spawn_pty": false
+        }))?,
+    )?;
+    assert_eq!(null_res["session"]["title"], json!("Null Preset"));
+
+    // 2. Symlinked parent_dir (modeling macOS `/tmp` -> `/private/tmp`) canonicalizes cleanly,
+    //    empty `session_id` auto-generates an ID, and `setup_commands` join with `&&`.
+    let real_parent = dir.path().join("real-workspaces");
+    fs::create_dir_all(&real_parent)?;
+    let link_parent = dir.path().join("link-workspaces");
+    symlink(&real_parent, &link_parent)?;
+
+    let marker = dir.path().join("should-not-exist");
+    let preset = json!({
+        "id": "chain-check",
+        "name": "Chain Check",
+        "command": "/bin/sh",
+        "args": ["-c", format!("touch '{}'", marker.display())],
+        "setup_commands": ["false", format!("touch '{}'", marker.display())],
+        "workspace_mode": {
+            "new_folder": {
+                "parent_dir": link_parent,
+                "prefix": "ws"
+            }
+        }
+    });
+    svc.dispatch_action("preset", to_map(json!({"op": "upsert", "preset": preset}))?)?;
+
+    let created = svc.dispatch_action(
+        "session_create",
+        to_map(json!({
+            "session_id": "",
+            "title": "Chain Check",
+            "preset_id": "chain-check",
+            "spawn_pty": true
+        }))?,
+    )?;
+    let generated_id = created["session"]["session_id"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .ok_or("expected auto-generated session_id for empty session_id with preset")?
+        .to_owned();
+    let cwd_str = created["session"]["cwd"]
+        .as_str()
+        .ok_or("expected created workspace cwd")?;
+    assert!(
+        Path::new(cwd_str).starts_with(fs::canonicalize(&real_parent)?),
+        "workspace dir should resolve inside canonical parent: {cwd_str}"
+    );
+    let cmd = created["session"]["command"].as_str().unwrap_or("");
+    assert!(
+        cmd.contains("false && touch") && cmd.contains("&& exec '/bin/sh'"),
+        "setup_commands must join with &&, got: {cmd}"
+    );
+
+    // Wait for the failing setup shell to exit and confirm the second command never ran.
+    assert!(wait_until(Duration::from_secs(3), || {
+        svc.session_view(&generated_id)
+            .is_ok_and(|v| !v.live)
+    }));
+    assert!(
+        !marker.exists(),
+        "failing first setup command must prevent subsequent setup commands and exec from running"
+    );
+
     Ok(())
 }

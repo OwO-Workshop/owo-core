@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::io;
-use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::FileTypeExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Component, Path, PathBuf};
@@ -15,12 +15,12 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use owo_ctl::{
-    is_valid_host_id, read_frame, recv_stream_fd, wait_ready, write_frame, AbilityManifest,
-    ArtifactRef, BackoffConfig, ClientIdentity, Clock, CommandSpec, CtlClient, CtlError,
-    DirWatcher, Envelope, ErrorCode, ErrorObject, EventSpec, HelloParams, HubDrainingParams,
-    PeerRole, PollInterest, ReconnectMachine, ReconnectState, RegisterParams, Reversibility,
-    RiskTier, StreamFdKind, SummaryState, UptimeClock, FEATURE_SCM_RIGHTS, MAX_FRAME_BYTES,
-    MAX_STATE_PAYLOAD_BYTES, PROTOCOL_NAME, PROTOCOL_VERSION, RESERVED_HOST_ALL,
+    is_valid_host_id, read_frame, recv_stream_fd, set_fd_cloexec, wait_ready, write_frame,
+    AbilityManifest, ArtifactRef, BackoffConfig, ClientIdentity, Clock, CommandSpec, CtlClient,
+    CtlError, DirWatcher, Envelope, ErrorCode, ErrorObject, EventSpec, HelloParams,
+    HubDrainingParams, PeerRole, PollInterest, ReconnectMachine, ReconnectState, RegisterParams,
+    Reversibility, RiskTier, StreamFdKind, SummaryState, UptimeClock, FEATURE_SCM_RIGHTS,
+    MAX_FRAME_BYTES, MAX_STATE_PAYLOAD_BYTES, PROTOCOL_NAME, PROTOCOL_VERSION, RESERVED_HOST_ALL,
     RESERVED_HOST_LOCAL,
 };
 use serde::{Deserialize, Serialize};
@@ -65,6 +65,12 @@ pub const MAX_RPC_SCROLLBACK_BYTES: usize = 192 * 1024;
 
 /// Default bounded grace wait after injecting a Tier 2/3 handoff write prompt before stopping.
 const DEFAULT_HANDOFF_GRACE_MS: u64 = 100;
+
+/// Default bounded deadline when polling `ssh -O check` after respawning SSH PTYs during reconnect.
+const DEFAULT_SSH_RECONNECT_TIMEOUT_MS: u64 = 5_000;
+
+/// Poll interval between `ssh -O check` attempts while waiting for a respawned ControlMaster.
+const SSH_RECONNECT_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
 static SESSION_ID_SEQ: AtomicU64 = AtomicU64::new(1);
 static FOLDER_ID_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -496,6 +502,7 @@ pub struct PtydConfig {
     pub max_ring_bytes: usize,
     pub max_ring_lines: usize,
     pub handoff_grace_ms: u64,
+    pub ssh_reconnect_timeout_ms: u64,
     pub log_queue_capacity: usize,
     pub clock: Arc<dyn Clock + Send + Sync>,
     pub command_runner: Arc<dyn CommandRunner>,
@@ -524,6 +531,7 @@ impl PtydConfig {
             max_ring_bytes: DEFAULT_MAX_RING_BYTES,
             max_ring_lines: DEFAULT_MAX_RING_LINES,
             handoff_grace_ms: DEFAULT_HANDOFF_GRACE_MS,
+            ssh_reconnect_timeout_ms: DEFAULT_SSH_RECONNECT_TIMEOUT_MS,
             log_queue_capacity: DEFAULT_PTY_LOG_QUEUE_CAPACITY,
             clock: Arc::new(UptimeClock::new()),
             command_runner: Arc::new(SystemCommandRunner),
@@ -1124,7 +1132,11 @@ impl PtydService {
                     "ssm" => TransportKind::Ssm,
                     _ => TransportKind::Ssh,
                 };
-                let _ = boxes.register_box(&rec.host_id, transport, None);
+                let _ = boxes.register_restored_box(
+                    &rec.host_id,
+                    transport,
+                    rec.ssh_target.clone(),
+                );
             }
         }
 
@@ -1156,7 +1168,7 @@ impl PtydService {
         self.has_custom_workspace_resolver = true;
     }
 
-    /// Shared receiver for non-blocking edge-scrubbed PTY `pty_out` log chunks.
+    /// Shared receiver for non-blocking semantic PTY lifecycle/activity events (`kind = "event"`).
     #[must_use]
     pub fn log_receiver(&self) -> Arc<Mutex<Receiver<PtyLogChunk>>> {
         Arc::clone(&self.log_rx)
@@ -1260,6 +1272,13 @@ impl PtydService {
             _ => None,
         };
 
+        let persisted_ssh_target = params.ssh_target.clone().or_else(|| {
+            if transport == TransportKind::Local {
+                None
+            } else {
+                self.boxes.get(&host_id).and_then(|b| b.ssh_target)
+            }
+        });
         let record = self.store.create_session(&NewSessionRecord {
             session_id: raw_session_id,
             title: params.title,
@@ -1272,6 +1291,9 @@ impl PtydService {
             rows: params.rows,
             provider: params.provider,
             auth_profile: params.auth_profile,
+            ssh_target: persisted_ssh_target,
+            program: Some(program.clone()),
+            args: Some(args.clone()),
         })?;
         // Always key live maps and views by the canonical trimmed `record.session_id`.
         let canonical_id = record.session_id.clone();
@@ -1320,6 +1342,8 @@ impl PtydService {
             .map_or(LinkState::Connected, |b| b.link_state);
         let (program, args) = if let Some(cfg) = self.spawn_configs.get(&record.session_id) {
             (cfg.program.clone(), cfg.args.clone())
+        } else if let Some(ref prog) = record.program {
+            (prog.clone(), record.args.clone().unwrap_or_default())
         } else {
             split_command_line(&record.command)
         };
@@ -1495,6 +1519,55 @@ impl PtydService {
         Ok(snap.len())
     }
 
+    /// Checkpoints every live session's bounded scrollback ring into `ptyd.db` (called on
+    /// clean daemon shutdown so terminal history survives `owo-ptyd` restarts).
+    pub fn checkpoint_all_live_scrollbacks(&self) {
+        for (sid, pty) in &self.live_ptys {
+            if let Ok(snap) = pty.scrollback_snapshot() {
+                if !snap.is_empty() {
+                    let _ = self.store.save_session_scrollback(sid, &snap);
+                }
+            }
+        }
+    }
+
+    fn spawn_config_for_record(&self, rec: &SessionRecord) -> Result<PtySpawnConfig, PtydError> {
+        if let Some(cfg) = self.spawn_configs.get(&rec.session_id) {
+            return Ok(cfg.clone());
+        }
+        let (program, args) = match rec.program.as_deref().map(str::trim) {
+            Some(prog) if !prog.is_empty() => {
+                (prog.to_owned(), rec.args.clone().unwrap_or_default())
+            }
+            _ => split_command_line(&rec.command),
+        };
+        if program.trim().is_empty() {
+            return Err(PtydError::InvalidParams(format!(
+                "session '{}' has no spawnable program",
+                rec.session_id
+            )));
+        }
+        let cwd = match rec.cwd.as_deref() {
+            Some(raw) if raw.contains(':') && !raw.starts_with('/') => {
+                let parsed = parse_workspace_uri(raw)?;
+                Some(self.config.workspace_resolver.resolve_workspace_uri(&parsed)?)
+            }
+            Some(raw) => Some(PathBuf::from(raw)),
+            None => None,
+        };
+        Ok(PtySpawnConfig {
+            program,
+            args,
+            cwd,
+            env: Vec::new(),
+            cols: rec.cols.max(1),
+            rows: rec.rows.max(1),
+            max_ring_bytes: self.config.max_ring_bytes,
+            max_ring_lines: self.config.max_ring_lines,
+            initial_scrollback: Vec::new(),
+        })
+    }
+
     /// Attaches a `stream.open` `socketpair` FD directly to a live PTY session (`pty.<session_id>`),
     /// replaying its bounded scrollback ring so re-attaching after `Mux` or `owod` restarts
     /// restores terminal output seamlessly.
@@ -1606,7 +1679,7 @@ impl PtydService {
                 let check_args = build_ssh_control_check_args(&target, &control_path)?;
                 let first_err = match self.config.command_runner.run("ssh", &check_args) {
                     Ok(out) if out.success() => {
-                        let _ = self.respawn_dead_sessions_for_host(host_id);
+                        let _ = self.respawn_sessions_for_host(host_id, false);
                         return Ok(self.boxes.record_probe_success(host_id)?);
                     }
                     Ok(out) => {
@@ -1620,23 +1693,34 @@ impl PtydService {
                     Err(err) => err.to_string(),
                 };
 
-                // Clear any stale ControlMaster before failing or respawning detached PTYs.
+                // Clear any stale ControlMaster before terminating stale SSH PTYs and respawning.
                 if let Ok(exit_args) = build_ssh_control_exit_args(&target, &control_path) {
                     let _ = self.config.command_runner.run("ssh", &exit_args);
                 }
                 remove_stale_sockets_in_dir(&control_dir);
 
-                if self.respawn_dead_sessions_for_host(host_id) > 0 {
-                    if let Ok(out) = self.config.command_runner.run("ssh", &check_args) {
-                        if out.success() {
-                            return Ok(self.boxes.record_probe_success(host_id)?);
+                if self.respawn_sessions_for_host(host_id, true) > 0 {
+                    let poll_deadline = Instant::now()
+                        + Duration::from_millis(self.config.ssh_reconnect_timeout_ms);
+                    loop {
+                        if let Ok(out) = self.config.command_runner.run("ssh", &check_args) {
+                            if out.success() {
+                                return Ok(self.boxes.record_probe_success(host_id)?);
+                            }
                         }
+                        if Instant::now() >= poll_deadline
+                            || !self.has_live_session_for_host(host_id)?
+                        {
+                            break;
+                        }
+                        let rem = poll_deadline.saturating_duration_since(Instant::now());
+                        thread::sleep(rem.min(SSH_RECONNECT_POLL_INTERVAL));
                     }
                 }
                 Ok(self.boxes.record_probe_failure(host_id, first_err, false)?)
             }
             TransportKind::Ssm => {
-                let _ = self.respawn_dead_sessions_for_host(host_id);
+                let _ = self.respawn_sessions_for_host(host_id, false);
                 let has_live = self.has_live_session_for_host(host_id)?;
                 if has_live {
                     Ok(self.boxes.record_probe_success(host_id)?)
@@ -1664,7 +1748,7 @@ impl PtydService {
         Ok(false)
     }
 
-    fn respawn_dead_sessions_for_host(&mut self, host_id: &str) -> usize {
+    fn respawn_sessions_for_host(&mut self, host_id: &str, force_respawn_live: bool) -> usize {
         let Ok(records) = self.store.list_sessions() else {
             return 0;
         };
@@ -1673,23 +1757,23 @@ impl PtydService {
             if rec.host_id != host_id {
                 continue;
             }
-            let sid = rec.session_id;
+            let sid = rec.session_id.clone();
             let already_alive = self
                 .live_ptys
                 .get(&sid)
                 .is_some_and(|pty| pty.metrics().is_ok_and(|m| m.alive));
-            if already_alive {
+            if already_alive && !force_respawn_live {
                 continue;
             }
-            let Some(mut cfg) = self.spawn_configs.get(&sid).cloned() else {
+            let Ok(mut cfg) = self.spawn_config_for_record(&rec) else {
                 continue;
             };
-            if let Some(mut dead) = self.live_ptys.remove(&sid) {
-                if let Ok(snap) = dead.scrollback_snapshot() {
+            if let Some(mut prev) = self.live_ptys.remove(&sid) {
+                if let Ok(snap) = prev.scrollback_snapshot() {
                     let _ = self.store.save_session_scrollback(&sid, &snap);
                     cfg.initial_scrollback = snap;
                 }
-                dead.terminate();
+                prev.terminate();
             } else if let Ok(Some(saved)) = self.store.load_session_scrollback(&sid) {
                 cfg.initial_scrollback = saved;
             }
@@ -1699,7 +1783,9 @@ impl PtydService {
                 Some(self.log_tx.clone()),
             ) {
                 Ok(live) => {
+                    cfg.initial_scrollback.clear();
                     self.live_ptys.insert(sid.clone(), live);
+                    self.spawn_configs.insert(sid.clone(), cfg);
                     let _ = self.store.update_session_status(&sid, "running");
                     respawned = respawned.saturating_add(1);
                 }
@@ -1783,9 +1869,11 @@ impl PtydService {
                     .resolve_spawn_env(&provider, &target_profile, tier)?,
                 provider_profile_env_vars(&provider, &target_profile, config_dir),
             );
-            for sid in &affected_ids {
-                if let Some(cfg) = self.spawn_configs.get_mut(sid) {
+            for rec in &matching {
+                let sid = &rec.session_id;
+                if let Ok(mut cfg) = self.spawn_config_for_record(rec) {
                     apply_env_overrides(&mut cfg.env, &extra_env);
+                    self.spawn_configs.insert(sid.clone(), cfg);
                 }
                 self.store
                     .update_session_auth_profile(sid, Some(&target_profile))?;
@@ -1871,14 +1959,26 @@ impl PtydService {
             provider_profile_env_vars(&provider, &target_profile, config_dir),
         );
 
-        // (d) Respawn each session under the new profile (without duplicating env vars) and
-        // update `auth_profile` per session without aborting sibling respawns.
+        // (d) Respawn each session under the new profile (reconstructing spawn config from
+        // `ptyd.db` when `owo-ptyd` restarted) without duplicating env vars or aborting siblings.
+        let matching_by_id: HashMap<&str, &SessionRecord> = matching
+            .iter()
+            .map(|r| (r.session_id.as_str(), r))
+            .collect();
         let mut restarted_sessions = Vec::new();
         let mut first_spawn_err: Option<PtydError> = None;
         for (sid, handoff_path) in &handoff_paths {
-            if let Some(base_cfg) = self.spawn_configs.get(sid).cloned() {
-                let mut next_cfg = base_cfg;
-                next_cfg.initial_scrollback = preserved_scrollbacks.remove(sid).unwrap_or_default();
+            let reconstructed = matching_by_id
+                .get(sid.as_str())
+                .and_then(|rec| self.spawn_config_for_record(rec).ok());
+            if let Some(mut next_cfg) = reconstructed {
+                next_cfg.initial_scrollback = match preserved_scrollbacks.remove(sid) {
+                    Some(snap) => snap,
+                    None => self
+                        .store
+                        .load_session_scrollback(sid)?
+                        .unwrap_or_default(),
+                };
                 next_cfg.env.retain(|(k, _)| {
                     k != "OWO_AUTH_PROVIDER" && k != "OWO_AUTH_PROFILE" && k != "OWO_HANDOFF_FILE"
                 });
@@ -1902,8 +2002,10 @@ impl PtydService {
                     Ok(live) => {
                         let resume = build_handoff_resume_prompt(handoff_path, &target_profile);
                         let _ = live.write_input(resume.as_bytes());
+                        next_cfg.initial_scrollback.clear();
                         self.live_ptys.insert(sid.clone(), live);
                         self.spawn_configs.insert(sid.clone(), next_cfg);
+                        let _ = self.store.update_session_status(sid, "running");
                         self.store
                             .update_session_auth_profile(sid, Some(&target_profile))?;
                         restarted_sessions.push(sid.clone());
@@ -1950,14 +2052,19 @@ impl PtydService {
             "helper" => self.helpers.dispatch(val),
             "preset" => Catalog::beside(&self.config.db_path).dispatch(val),
             "session_create" => {
-                let preset_id = val.get("preset_id").cloned();
+                let preset_id = val.get("preset_id").filter(|v| !v.is_null()).cloned();
                 let mut params: CreateSessionParams = parse_args(val, action)?;
                 let mut created = None;
                 if let Some(id) = preset_id {
                     let id = id.as_str().ok_or_else(|| PtydError::InvalidParams("expected string preset_id".into()))?;
-                    if let Some(sid) = params.session_id.as_deref() {
-                        if sid.trim().is_empty() || self.store.get_session(sid.trim())?.is_some() {
-                            return Err(PtydError::InvalidParams("missing or duplicate session_id".into()));
+                    if let Some(sid) = params
+                        .session_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        if self.store.get_session(sid)?.is_some() {
+                            return Err(PtydError::InvalidParams("duplicate session_id".into()));
                         }
                     }
                     created = Catalog::beside(&self.config.db_path).prepare(id, &mut params)?;
@@ -2291,7 +2398,11 @@ fn remove_stale_sockets_in_dir(dir: &Path) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
+    let dir_deadline = Instant::now() + Duration::from_secs(1);
     for entry in entries.flatten() {
+        if Instant::now() >= dir_deadline {
+            break;
+        }
         let path = entry.path();
         let Ok(meta) = std::fs::symlink_metadata(&path) else {
             continue;
@@ -2299,14 +2410,84 @@ fn remove_stale_sockets_in_dir(dir: &Path) {
         if !meta.file_type().is_socket() {
             continue;
         }
-        if let Err(err) = UnixStream::connect(&path) {
-            if matches!(
-                err.kind(),
-                io::ErrorKind::ConnectionRefused | io::ErrorKind::NotFound
-            ) {
-                let _ = std::fs::remove_file(&path);
-            }
+        let probe_budget = dir_deadline
+            .saturating_duration_since(Instant::now())
+            .min(Duration::from_millis(100));
+        if is_unix_socket_stale_nonblocking(&path, probe_budget) {
+            let _ = std::fs::remove_file(&path);
         }
+    }
+}
+
+/// Probes an `AF_UNIX` socket non-blockingly with a bounded timeout so a hung ControlMaster
+/// with a full listen backlog can never wedge `owo-ptyd`. Returns `true` only when the socket
+/// is confirmed unconnectable (`ECONNREFUSED` / `ENOENT`).
+fn is_unix_socket_stale_nonblocking(path: &Path, timeout: Duration) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+
+    let raw_bytes = path.as_os_str().as_bytes();
+    // SAFETY: zeroed `sockaddr_un` is valid; check length before copying path bytes.
+    let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    if raw_bytes.is_empty() || raw_bytes.len() >= addr.sun_path.len() || raw_bytes.contains(&0) {
+        return false;
+    }
+    addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+    for (dst, &src) in addr.sun_path.iter_mut().zip(raw_bytes.iter()) {
+        *dst = src as libc::c_char;
+    }
+
+    // SAFETY: opening a local `AF_UNIX` stream socket requires no network entitlement.
+    let raw_fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0) };
+    if raw_fd < 0 {
+        return false;
+    }
+    // SAFETY: `raw_fd` is a freshly created valid file descriptor.
+    let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+    if set_fd_cloexec(fd.as_raw_fd()).is_err() {
+        return false;
+    }
+    // SAFETY: set `O_NONBLOCK` on our freshly created probe socket.
+    let flags = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFL) };
+    if flags < 0 || unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+        return false;
+    }
+
+    let addr_len = std::mem::size_of::<libc::sockaddr_un>() as libc::socklen_t;
+    // SAFETY: `addr` is a properly populated `sockaddr_un` valid for the duration of `connect`.
+    let rc = unsafe {
+        libc::connect(
+            fd.as_raw_fd(),
+            (&addr as *const libc::sockaddr_un).cast::<libc::sockaddr>(),
+            addr_len,
+        )
+    };
+    if rc == 0 {
+        return false;
+    }
+    let err = io::Error::last_os_error();
+    match err.raw_os_error() {
+        Some(libc::ECONNREFUSED | libc::ENOENT) => true,
+        Some(libc::EINPROGRESS | libc::EAGAIN) => {
+            if let Ok(ready) = wait_ready(fd.as_raw_fd(), PollInterest::Writable, timeout) {
+                if ready.writable || ready.hangup {
+                    let mut so_err: libc::c_int = 0;
+                    let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+                    // SAFETY: `so_err` is writable `c_int` matching `len`.
+                    let g_rc = unsafe {
+                        libc::getsockopt(
+                            fd.as_raw_fd(),
+                            libc::SOL_SOCKET,
+                            libc::SO_ERROR,
+                            (&mut so_err as *mut libc::c_int).cast::<libc::c_void>(),
+                            &mut len,
+                        )
+                    };
+                    return g_rc == 0 && matches!(so_err, libc::ECONNREFUSED | libc::ENOENT);
+                }
+            }
+            false
+        }
+        _ => false,
     }
 }
 
@@ -2359,6 +2540,7 @@ struct DaemonLoopCtx {
 /// Independent LaunchAgent daemon host connecting outbound-only to `owod.sock`, surviving
 /// `owod` and `OwO Mux` restarts without dropping active PTYs or scrollback.
 pub struct PtydDaemon {
+    service: Arc<Mutex<PtydService>>,
     shutdown: Arc<AtomicBool>,
     connected: Arc<AtomicBool>,
     halted: Arc<AtomicBool>,
@@ -2413,6 +2595,7 @@ impl PtydDaemon {
             })?;
 
         Ok(Self {
+            service,
             shutdown,
             connected,
             halted,
@@ -2447,11 +2630,15 @@ impl PtydDaemon {
         self.registrations.load(Ordering::Acquire)
     }
 
-    /// Requests clean shutdown of the `owod` loop and terminates live PTYs on drop.
+    /// Requests clean shutdown of the `owod` loop, checkpoints all live session scrollbacks
+    /// into `ptyd.db`, and terminates live PTYs on drop.
     pub fn stop(&mut self) {
         self.shutdown.store(true, Ordering::Release);
         if let Some(handle) = self.worker.take() {
             let _ = handle.join();
+            if let Ok(guard) = self.service.lock() {
+                guard.checkpoint_all_live_scrollbacks();
+            }
         }
     }
 }
@@ -2672,7 +2859,7 @@ fn connect_and_register(
 
 /// Processes incoming `service.call`, `stream.open` (+ `SCM_RIGHTS` FD), `ping`, and
 /// `hub.draining` frames from `owod` without ever touching or killing live PTYs on disconnect,
-/// while draining queued edge-scrubbed `pty_out` chunks as non-blocking `log.emit` frames.
+/// while draining queued semantic PTY events as non-blocking `log.emit` frames.
 fn serve_control_loop(
     stream: &mut UnixStream,
     service: &Arc<Mutex<PtydService>>,
@@ -2875,6 +3062,9 @@ fn drain_and_emit_pty_logs(
         );
         params.insert("level".into(), Value::String("info".to_owned()));
         params.insert("message".into(), Value::String(chunk.message));
+        if !chunk.payload.is_null() {
+            params.insert("payload".into(), chunk.payload);
+        }
         if write_frame(
             stream,
             &Envelope::Notify {

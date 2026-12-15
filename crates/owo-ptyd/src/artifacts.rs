@@ -223,8 +223,9 @@ pub(crate) fn open(
     runner: &dyn CommandRunner,
     store: &crate::db::PtydStore,
 ) -> Result<Value, PtydError> {
-    if path.extension().is_none() {
-        // A pulled file is stored under host/sha256 without its original extension.
+    let external_open = if path.extension().is_none() {
+        // Legacy pulled files may be stored under host/sha256 without an extension;
+        // check `cached.remote_path` for supported external-open classification.
         validate_file(path).map_err(PtydError::InvalidParams)?;
         let host = path
             .parent()
@@ -235,14 +236,23 @@ pub(crate) fn open(
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or_default();
-        let cached = store.get_cached_artifact(host, sha)?;
-        if !cached.is_some_and(|c| Path::new(&c.local_path) == path) {
+        let Some(cached) = store
+            .get_cached_artifact(host, sha)?
+            .filter(|c| Path::new(&c.local_path) == path)
+        else {
             return Err(PtydError::InvalidParams("Unknown cached artifact".into()));
+        };
+        let remote = Path::new(&cached.remote_path);
+        if artifact_kind_from_path(remote).is_some() {
+            is_external_open_artifact(remote)
+        } else {
+            false
         }
     } else {
         validate_artifact_path(path).map_err(PtydError::InvalidParams)?;
-    }
-    if !is_external_open_artifact(path) {
+        is_external_open_artifact(path)
+    };
+    if !external_open {
         return Ok(json!({"opened":false,"path":path,"preview":read_file_preview(path, 6*1024)}));
     }
     let file = path
