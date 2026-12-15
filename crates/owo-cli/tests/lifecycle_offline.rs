@@ -2885,7 +2885,7 @@ fn install_reloads_an_already_loaded_agent_so_the_new_plist_applies() -> TestRes
     let mut stuck = FakeLaunchctl::new(
         std::iter::once(busy.clone())
             .chain(std::iter::once(ok))
-            .chain(std::iter::repeat(busy).take(5))
+            .chain(std::iter::repeat_n(busy, 5))
             .collect(),
     );
     let err = execute_daemon_with_roots(
