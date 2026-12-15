@@ -93,6 +93,10 @@ fn exercise(entry: Entry, root: &Path) -> Result<Vec<Value>> {
             let result = match entry {
                 Entry::Simulator => {
                     let events = vec![
+                        InjectEvent::KeyDown {
+                            key: "cmd".into(),
+                            modifiers: vec!["cmd".into()],
+                        },
                         InjectEvent::PointerDown {
                             x,
                             y,
@@ -107,6 +111,10 @@ fn exercise(entry: Entry, root: &Path) -> Result<Vec<Value>> {
                             target_id: None,
                         },
                         InjectEvent::PointerUp { x, y, button: None },
+                        InjectEvent::KeyUp {
+                            key: "cmd".into(),
+                            modifiers: Vec::new(),
+                        },
                     ];
                     let request = {
                         let mut rt = mux.lock().map_err(|_| "runtime")?;

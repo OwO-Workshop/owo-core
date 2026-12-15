@@ -986,7 +986,16 @@ impl BuddyService {
             return Ok((None, effects));
         }
         let now_ms = self.clock.now_ms();
-        let reaction = self.brain.evaluate_at(event, now_ms)?;
+        let normalized_event;
+        let eval_event = if event.kind == "mux.output_success" {
+            let mut cloned = event.clone();
+            cloned.kind = "mux.output_ok".to_owned();
+            normalized_event = cloned;
+            &normalized_event
+        } else {
+            event
+        };
+        let reaction = self.brain.evaluate_at(eval_event, now_ms)?;
         let Some(react) = reaction else {
             return Ok((None, effects));
         };
@@ -996,7 +1005,8 @@ impl BuddyService {
         let dwell_elapsed = self
             .quip_shown_at_ms
             .is_none_or(|shown| now_ms.saturating_sub(shown) >= self.quip_min_dwell_ms);
-        let shown = react.quip.is_some() && (dwell_elapsed || is_alert_event_kind(&event.kind));
+        let shown =
+            react.quip.is_some() && (dwell_elapsed || is_alert_event_kind(&eval_event.kind));
         if shown {
             self.pose.clone_from(&react.pose);
             self.animation = self.resolve_animation_slug(&react.animation);
@@ -1005,7 +1015,7 @@ impl BuddyService {
             self.quip_shown_at_ms = Some(now_ms);
             self.llm_requested_for_shown_at_ms = Some(now_ms);
             self.transient_pose_until_ms = None;
-            self.brain.note_quip_shown(event, &react, now_ms);
+            self.brain.note_quip_shown(eval_event, &react, now_ms);
         }
 
         if react.xp_delta > 0 || react.happiness_delta != 0 {
@@ -1031,7 +1041,7 @@ impl BuddyService {
         }
 
         // Propagate build_green / build_fail / macro.fired to loaded declarative prop FSMs.
-        let prop_event = match event.kind.as_str() {
+        let prop_event = match eval_event.kind.as_str() {
             "build_green" | "mux.output_ok" | "pty.command_ok" | "mux.ticket_done" => {
                 Some(owo_packs::PropTriggerEvent::BuildGreen)
             }

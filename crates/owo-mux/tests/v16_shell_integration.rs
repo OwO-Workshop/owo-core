@@ -484,7 +484,6 @@ fn interactive_clicks_chords_cmd_held_and_scrollback_routing() -> TestResult {
     let frames_before = shell.monitor_wire().wire_frames().len();
     let _ = shell.inject_batch(
         &batch(vec![
-            click_target("wire_add_frame"),
             click_target("wire_replay_prev"),
             click_target("wire_replay_live"),
             click_target("monitor_close"),
@@ -492,7 +491,7 @@ fn interactive_clicks_chords_cmd_held_and_scrollback_routing() -> TestResult {
         &clock,
     )?;
     assert_eq!(shell.monitor_wire().mode(), MonitorOverlay::Closed);
-    assert!(shell.monitor_wire().wire_frames().len() > frames_before);
+    assert_eq!(shell.monitor_wire().wire_frames().len(), frames_before);
 
     // 6. Settings (Cmd+/) -> category click -> undo -> close click.
     let res = shell.inject_batch(&batch(vec![key_tap("/", &["cmd"], 1)]), &clock)?;
@@ -1903,7 +1902,7 @@ fn ticket_86_universal_cmd_arrow_enter_and_double_tap_intra_menu_navigation() ->
     // 10. System Monitor (`Cmd+M`) & Wire Inspector: double-tap flips Monitor <-> Wire, Cmd+Up/Down selects frame, Cmd+Left scrubs replay, Enter toggles pause.
     clock.sleep(Duration::from_millis(500));
     let _ = shell.inject_batch(&batch(vec![key_tap("m", &["cmd"], 1)]), &clock)?;
-    assert_eq!(shell.monitor_wire().mode(), MonitorOverlay::Monitor);
+    assert_eq!(shell.monitor_wire().mode(), owo_mux::MonitorOverlay::Monitor);
     let _ = shell.inject_batch(&batch(vec![key_tap("ArrowRight", &[], 2)]), &clock)?;
     assert_eq!(shell.monitor_wire().mode(), MonitorOverlay::WireInspector);
     let seq0 = shell.monitor_wire().selected_seq();
@@ -4638,6 +4637,7 @@ fn ticket_133_cmd_digits_open_unified_settings_pre_filtered_without_switching_se
     let mut shell = BoringShell::with_v16_demo_workspace();
 
     let initial_session = shell.left_rail().active_session_id().to_owned();
+    let second_session = shell.left_rail().sessions()[1].id.clone();
     let categories: Vec<String> = shell
         .settings()
         .categories()
@@ -4647,34 +4647,32 @@ fn ticket_133_cmd_digits_open_unified_settings_pre_filtered_without_switching_se
     assert!(categories.len() >= 2);
     assert!(!shell.settings().is_open);
 
-    // 1. Cmd+2 while Settings is closed opens Settings on 2nd category without switching sessions.
+    // 1. Cmd+2 while Settings is closed switches to session #2 without yanking into Settings (#321).
     let _ = shell.inject_batch(&batch(vec![key_tap("2", &["cmd"], 1)]), &clock)?;
     assert!(
-        shell.settings().is_open,
-        "Cmd+2 while Settings is closed must open Unified Settings"
+        !shell.settings().is_open,
+        "Cmd+2 while Settings is closed must NOT yank terminal into Settings"
     );
+    assert_eq!(shell.left_rail().active_session_id(), second_session);
+
+    // 2. Cmd+1 switches back to session #1 while Settings is closed.
+    let _ = shell.inject_batch(&batch(vec![key_tap("1", &["cmd"], 1)]), &clock)?;
+    assert!(!shell.settings().is_open);
+    assert_eq!(shell.left_rail().active_session_id(), initial_session);
+
+    // 3. When Settings IS open (via Cmd+/), Cmd+2 / Cmd+1 / Cmd+9 select Settings categories.
+    let _ = shell.inject_batch(&batch(vec![key_tap("/", &["cmd"], 1)]), &clock)?;
+    assert!(shell.settings().is_open);
+    let _ = shell.inject_batch(&batch(vec![key_tap("2", &["cmd"], 1)]), &clock)?;
     assert_eq!(shell.settings().active_category(), categories[1]);
-    assert_eq!(
-        shell.left_rail().active_session_id(),
-        initial_session,
-        "Cmd+2 must NOT switch Left Rail sessions"
-    );
+    assert_eq!(shell.left_rail().active_session_id(), initial_session);
     assert_eq!(
         shell.left_rail().pressed_key,
         Some(owo_mux::left_rail::KeybarKeyId::CmdSlash)
     );
-
-    // 2. Cmd+1 while Settings is open jumps directly to 1st category.
     let _ = shell.inject_batch(&batch(vec![key_tap("1", &["cmd"], 1)]), &clock)?;
-    assert!(shell.settings().is_open);
     assert_eq!(shell.settings().active_category(), categories[0]);
-    assert_eq!(shell.left_rail().active_session_id(), initial_session);
-
-    // 3. Close Settings, then Cmd+9 opens Settings directly on "all" without switching sessions.
-    let _ = shell.inject_batch(&batch(vec![key_tap("Escape", &[], 1)]), &clock)?;
-    assert!(!shell.settings().is_open);
     let _ = shell.inject_batch(&batch(vec![key_tap("9", &["cmd"], 1)]), &clock)?;
-    assert!(shell.settings().is_open);
     assert_eq!(shell.settings().active_category(), "all");
     assert_eq!(shell.left_rail().active_session_id(), initial_session);
     Ok(())
@@ -4807,11 +4805,17 @@ fn ticket_141_osc8_hyperlink_click_queues_safe_uri_and_rejects_unsafe_schemes() 
     );
     let link_id = link_rects[0].id.clone();
 
+    // Plain left-click does NOT open hyperlinks (#321 / A7.4); Cmd+Click does.
+    let _ = shell.inject_batch(&batch(vec![click_target(&link_id)]), &clock)?;
+    assert_eq!(shell.take_pending_hyperlink_open(), None);
+
+    shell.set_cmd_held(true);
     let _ = shell.inject_batch(&batch(vec![click_target(&link_id)]), &clock)?;
     assert_eq!(
         shell.take_pending_hyperlink_open().as_deref(),
         Some("https://example.com/docs")
     );
+    shell.set_cmd_held(false);
     assert_eq!(shell.take_pending_hyperlink_open(), None);
     Ok(())
 }
@@ -4906,95 +4910,8 @@ fn ticket_141_unified_text_editor_in_helper_and_ctx_agent() -> TestResult {
     assert_eq!(shell.helper_draft(), "inspect '/tmp/my report.txt'");
 
     // Close Helper modal.
-    let _ = shell.inject_batch(&batch(vec![key_tap("Escape", &[], 1)]), &clock)?;
-
-    // 2. Activate Right Panel Contextual Agent and exercise full TextEditor operations + drop.
-    shell.right_panel_mut().is_open = true;
-    shell.right_panel_mut().ctx_agent = Some(owo_mux::right_panel::ContextualAgentState {
-        session_name: "owo-hardware".into(),
-        monogram: "HW".into(),
-        buddy_id: "owo_bot".into(),
-        readout: "HID 3-key online".into(),
-        draft: owo_mux::text_editor::TextEditor::new(),
-        logs: Vec::new(),
-    });
-
-    let _ = shell.inject_batch(
-        &batch(vec![
-            click_target("ctx_agent_input"),
-            InjectEvent::Text {
-                text: "flash led".into(),
-            },
-            key_tap("Enter", &["shift"], 1),
-            InjectEvent::Text { text: "now".into() },
-            key_tap("ArrowLeft", &[], 1),
-            key_tap("Backspace", &[], 1),
-        ]),
-        &clock,
-    )?;
-    assert_eq!(
-        shell
-            .right_panel()
-            .ctx_agent
-            .as_ref()
-            .map(|a| a.draft.text()),
-        Some("flash led\nnw")
-    );
-
-    let (ctx_scene, ctx_rects) = shell.build_scene(1_440, 900, 1.0, clock.now_ms())?;
-    assert!(ctx_scene
-        .texts
-        .iter()
-        .any(|t| t.id == "ctx_agent_input_txt"));
-    assert!(ctx_scene
-        .texts
-        .iter()
-        .any(|t| t.id == "ctx_agent_input_txt_1"));
-
-    // Select all + copy_selection works in Contextual Agent input.
-    let _ = shell.inject_batch(&batch(vec![key_tap("a", &["cmd"], 1)]), &clock)?;
-    assert_eq!(shell.copy_selection().as_deref(), Some("flash led\nnw"));
-    let _ = shell.inject_batch(&batch(vec![key_tap("ArrowRight", &[], 1)]), &clock)?;
-
-    // Native file drop over `ctx_agent_input` appends safely quoted file path.
-    let ctx_input_rect = ctx_rects
-        .iter()
-        .find(|r| r.id == "ctx_agent_input")
-        .ok_or("missing ctx_agent_input hit rect")?;
-    let ctx_drop = shell.handle_dropped_files(
-        &["/tmp/key map.json".into()],
-        (
-            ctx_input_rect.x + ctx_input_rect.width * 0.5,
-            ctx_input_rect.y + ctx_input_rect.height * 0.5,
-        ),
-        1_440,
-        900,
-    );
-    assert!(
-        ctx_drop.starts_with("drop_files:ctx_agent_input:1"),
-        "expected drop into ctx_agent_input, observed {ctx_drop}"
-    );
-    assert_eq!(
-        shell
-            .right_panel()
-            .ctx_agent
-            .as_ref()
-            .map(|a| a.draft.text()),
-        Some("flash led\nnw '/tmp/key map.json'")
-    );
-
-    // Enter submits Contextual Agent draft into logs and clears draft.
-    let _ = shell.inject_batch(&batch(vec![key_tap("Enter", &[], 1)]), &clock)?;
-    let agent = shell
-        .right_panel()
-        .ctx_agent
-        .as_ref()
-        .ok_or("missing ctx_agent")?;
-    assert!(agent.draft.is_empty());
-    assert!(agent
-        .logs
-        .iter()
-        .any(|l| l.text.contains("flash led\nnw '/tmp/key map.json'")));
+    let res = shell.inject_batch(&batch(vec![key_tap("Escape", &[], 1)]), &clock)?;
+    assert!(!res.helper_modal_open);
     Ok(())
 }
 
@@ -7418,6 +7335,12 @@ fn ticket_258_terminal_activation_only_on_release() -> TestResult {
         target_id: None,
     };
     let up = InjectEvent::PointerUp { x, y, button: None };
+    // Plain left-click does NOT open links (#321 / A7.4).
+    shell.inject_batch(&batch(vec![down.clone(), click.clone(), up.clone()]), &clock)?;
+    assert_eq!(shell.take_pending_hyperlink_open(), None);
+
+    // Cmd+Click activates only on release across all agent profiles.
+    shell.set_cmd_held(true);
     for adapter in owo_ctl::agent_profile::builtin_agent_profiles() {
         let profile = adapter.id();
         let id = shell.left_rail().active_session_id().to_owned();
@@ -7432,6 +7355,8 @@ fn ticket_258_terminal_activation_only_on_release() -> TestResult {
         );
         assert_eq!(shell.take_pending_hyperlink_open(), None);
     }
+    shell.set_cmd_held(false);
+    // Plain drag selects text without opening link.
     shell.inject_batch(
         &batch(vec![
             down.clone(),
@@ -7443,17 +7368,20 @@ fn ticket_258_terminal_activation_only_on_release() -> TestResult {
     )?;
     assert_eq!(shell.take_pending_hyperlink_open(), None);
     assert!(shell.terminal_copy_selection().is_some());
+    shell.set_cmd_held(true);
     shell.inject_batch(&batch(vec![down.clone(), click.clone()]), &clock)?;
     shell.on_window_blur();
     shell.on_window_focus();
     shell.inject_batch(&batch(vec![up.clone()]), &clock)?;
     assert_eq!(shell.take_pending_hyperlink_open(), None);
+    shell.set_cmd_held(true);
     shell.inject_batch(&batch(vec![down.clone(), click.clone()]), &clock)?;
     let orig = shell.left_rail().active_session_id().to_owned();
     assert_ne!(shell.cycle_session(1).as_deref(), Some(orig.as_str()));
     assert_eq!(shell.cycle_session(-1).as_deref(), Some(orig.as_str()));
     shell.inject_batch(&batch(vec![up.clone()]), &clock)?;
     assert_eq!(shell.take_pending_hyperlink_open(), None);
+    shell.set_cmd_held(false);
     shell
         .terminal_mut()
         .screen_mut()
@@ -7471,5 +7399,400 @@ fn ticket_258_terminal_activation_only_on_release() -> TestResult {
         Some("https://example.org/docs")
     );
     assert!(drain_pty_nonblocking(&mut peer)?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn ticket_321_single_buddy_bubble_author_100_reactions_no_local_bubble_change() -> TestResult {
+    let mut shell = BoringShell::with_v16_live_workspace(None, None);
+    shell.set_buddy_installed(true);
+    shell.set_display_mode(DisplayMode::Fun);
+    let _ = shell.take_mux_buddy_events();
+
+    // While buddyd has published nothing, no habitat bubble is synthesized locally.
+    let (empty_scene, _) = shell.build_scene(1_440, 900, 1.0, 1_000)?;
+    assert!(
+        !empty_scene
+            .texts
+            .iter()
+            .any(|t| t.id == "habitat_bubble_text"),
+        "Mux must not synthesize local bubble text when buddyd has not published a quip"
+    );
+    assert!(shell.helper_bubble_text().is_empty());
+
+    // Seed a single buddyd-authored bubble.
+    let mut amb = Map::new();
+    amb.insert("pose".into(), json!("idle"));
+    amb.insert("quip".into(), json!("steady from buddyd"));
+    shell.apply_buddy_ambient(&amb, 2_000);
+    assert_eq!(
+        shell.left_rail().habitat().bubble().text.as_deref(),
+        Some("steady from buddyd")
+    );
+    assert_eq!(shell.helper_bubble_text(), "steady from buddyd");
+
+    // 100 mux.output_error / mux.output_success reactions over 10s cause NO bubble change in Mux;
+    // they only enqueue buddy events for buddyd.
+    let mut total_queued = 0usize;
+    for i in 0..100u64 {
+        let topic = if i % 2 == 0 {
+            "mux.output_error"
+        } else {
+            "mux.output_success"
+        };
+        shell.queue_mux_buddy_event(topic, "burst", Some("local-1"), None, 2_000 + i * 100);
+        assert_eq!(
+            shell.left_rail().habitat().bubble().text.as_deref(),
+            Some("steady from buddyd"),
+            "iteration {i}: Mux must never overwrite buddyd bubble locally"
+        );
+        assert_eq!(shell.helper_bubble_text(), "steady from buddyd");
+        if (i + 1) % 20 == 0 {
+            total_queued += shell.take_mux_buddy_events().len();
+        }
+    }
+    total_queued += shell.take_mux_buddy_events().len();
+    assert_eq!(total_queued, 100);
+    Ok(())
+}
+
+#[test]
+fn ticket_321_active_overlay_mutex_pty_isolation_and_cmd_backspace() -> TestResult {
+    let clock = ManualClock::new(300_000);
+    let mut shell = BoringShell::with_v16_demo_workspace();
+    shell.set_buddy_installed(true);
+    shell.set_display_mode(DisplayMode::Fun);
+    let (mux_stream, mut peer) = std::os::unix::net::UnixStream::pair()?;
+    peer.set_nonblocking(true)?;
+    shell.attach_active_pty_stream(mux_stream)?;
+
+    // 1. Mutual exclusion: opening a second popover/overlay closes the first (no stacked popovers).
+    let res = shell.inject_batch(&batch(vec![click_target("top_bar_auth")]), &clock)?;
+    assert!(res.auth_popover_open);
+    let res = shell.inject_batch(
+        &batch(vec![click_target("top_bar_palette_picker")]),
+        &clock,
+    )?;
+    assert!(!res.auth_popover_open);
+    assert!(shell.top_bar().palette_popover_open);
+    let res = shell.inject_batch(&batch(vec![key_tap("/", &["cmd"], 1)]), &clock)?;
+    assert!(res.settings_open);
+    assert!(!shell.top_bar().palette_popover_open);
+    let res = shell.inject_batch(&batch(vec![key_tap("k", &["cmd"], 1)]), &clock)?;
+    assert!(res.command_palette_open);
+    assert!(!res.settings_open);
+
+    // 2. Overlay PTY input isolation: Enter, Backspace, Arrows, PageUp, PageDown leak 0 bytes to PTY.
+    // Seed scrollback so PageUp would move scroll if not blocked by overlay.
+    for i in 0..40 {
+        shell
+            .terminal_mut()
+            .screen_mut()
+            .feed_bytes(format!("line {i}\r\n").as_bytes());
+    }
+    let _ = drain_pty_nonblocking(&mut peer)?;
+    let leak_keys = vec![
+        key_tap("ArrowLeft", &[], 1),
+        key_tap("ArrowRight", &[], 1),
+        key_tap("Backspace", &[], 1),
+        key_tap("PageUp", &[], 1),
+        key_tap("PageDown", &[], 1),
+    ];
+    // Test across CommandPalette, AuthPopover, BuddyPicker, and Monitor overlays.
+    let _ = shell.inject_batch(&batch(leak_keys.clone()), &clock)?;
+    assert!(
+        drain_pty_nonblocking(&mut peer)?.is_empty(),
+        "CommandPalette must not leak keys to PTY"
+    );
+    assert_eq!(shell.terminal().scroll_offset(), 0);
+
+    let _ = shell.inject_batch(&batch(vec![key_tap("u", &["cmd"], 1)]), &clock)?;
+    assert!(shell.top_bar().auth_popover_open);
+    let _ = shell.inject_batch(&batch(leak_keys.clone()), &clock)?;
+    assert!(
+        drain_pty_nonblocking(&mut peer)?.is_empty(),
+        "AuthPopover must not leak keys to PTY"
+    );
+    assert_eq!(shell.terminal().scroll_offset(), 0);
+
+    let _ = shell.inject_batch(&batch(vec![key_tap("m", &["cmd"], 1)]), &clock)?;
+    assert_eq!(shell.monitor_wire().mode(), owo_mux::MonitorOverlay::Monitor);
+    let _ = shell.inject_batch(&batch(leak_keys), &clock)?;
+    assert!(
+        drain_pty_nonblocking(&mut peer)?.is_empty(),
+        "Monitor modal must not leak keys to PTY"
+    );
+
+    // Close overlay via Escape -> still 0 bytes leaked on the closing Escape itself.
+    let _ = shell.inject_batch(&batch(vec![key_tap("Escape", &[], 1)]), &clock)?;
+    assert!(drain_pty_nonblocking(&mut peer)?.is_empty());
+
+    // 3. Cmd+Backspace in active terminal emits \x15 (kill line to start).
+    let res = shell.inject_batch(&batch(vec![key_tap("Backspace", &["cmd"], 1)]), &clock)?;
+    assert_eq!(res.dispatched[0].action, "chord:cmd+backspace->pty_kill_line");
+    assert_eq!(drain_pty_nonblocking(&mut peer)?, b"\x15");
+    Ok(())
+}
+
+#[test]
+fn ticket_321_trackpad_scroll_accum_alt_screen_arrows_and_cmd_click_jitter() -> TestResult {
+    let clock = ManualClock::new(310_000);
+    let mut shell = BoringShell::with_v16_demo_workspace();
+    let (mux_stream, mut peer) = std::os::unix::net::UnixStream::pair()?;
+    peer.set_nonblocking(true)?;
+    shell.attach_active_pty_stream(mux_stream)?;
+
+    for i in 0..50 {
+        shell
+            .terminal_mut()
+            .screen_mut()
+            .feed_bytes(format!("scrollback-row-{i:02}\r\n").as_bytes());
+    }
+    let (_, rects) = shell.build_scene(1_440, 900, 1.0, clock.now_ms())?;
+    let vp = rects
+        .iter()
+        .find(|r| r.id == "terminal_viewport")
+        .ok_or("missing terminal_viewport")?;
+    let (tx, ty) = (vp.x + 60.0, vp.y + 60.0);
+
+    // 1. Sub-line f64 trackpad accumulator: 99 ticks of 0.01 scroll 0 lines; 100th scrolls 1 line.
+    let small_ticks: Vec<InjectEvent> = (0..99)
+        .map(|_| InjectEvent::Scroll {
+            x: tx,
+            y: ty,
+            dx: 0.0,
+            dy: 0.01,
+        })
+        .collect();
+    let _ = shell.inject_batch(&batch(small_ticks), &clock)?;
+    assert_eq!(
+        shell.terminal().scroll_offset(),
+        0,
+        "99 ticks of 0.01 must accumulate without rounding each tick to 1 full line"
+    );
+    let _ = shell.inject_batch(
+        &batch(vec![InjectEvent::Scroll {
+            x: tx,
+            y: ty,
+            dx: 0.0,
+            dy: 0.01,
+        }]),
+        &clock,
+    )?;
+    assert_eq!(shell.terminal().scroll_offset(), 1);
+    // Reverse scroll clears residual and scrolls back to 0.
+    let _ = shell.inject_batch(
+        &batch(vec![
+            InjectEvent::Scroll {
+                x: tx,
+                y: ty,
+                dx: 0.0,
+                dy: -0.5,
+            },
+            InjectEvent::Scroll {
+                x: tx,
+                y: ty,
+                dx: 0.0,
+                dy: -0.5,
+            },
+        ]),
+        &clock,
+    )?;
+    assert_eq!(shell.terminal().scroll_offset(), 0);
+
+    // 2. Alternate-screen wheel scroll translates to Up/Down arrows (normal + DECCKM app cursor).
+    shell
+        .terminal_mut()
+        .screen_mut()
+        .feed_bytes(b"\x1b[?1049h\x1b[?1007h");
+    assert!(shell.terminal().alternate_scroll_enabled());
+    let _ = drain_pty_nonblocking(&mut peer)?;
+    let _ = shell.inject_batch(
+        &batch(vec![
+            InjectEvent::Scroll {
+                x: tx,
+                y: ty,
+                dx: 0.0,
+                dy: 2.0,
+            },
+            InjectEvent::Scroll {
+                x: tx,
+                y: ty,
+                dx: 0.0,
+                dy: -1.0,
+            },
+        ]),
+        &clock,
+    )?;
+    assert_eq!(drain_pty_nonblocking(&mut peer)?, b"\x1b[A\x1b[A\x1b[B");
+
+    // Enable DECCKM application cursor keys -> \x1bOA / \x1bOB.
+    shell.terminal_mut().screen_mut().feed_bytes(b"\x1b[?1h");
+    let _ = shell.inject_batch(
+        &batch(vec![
+            InjectEvent::Scroll {
+                x: tx,
+                y: ty,
+                dx: 0.0,
+                dy: 1.0,
+            },
+            InjectEvent::Scroll {
+                x: tx,
+                y: ty,
+                dx: 0.0,
+                dy: -1.0,
+            },
+        ]),
+        &clock,
+    )?;
+    assert_eq!(drain_pty_nonblocking(&mut peer)?, b"\x1bOA\x1bOB");
+    shell
+        .terminal_mut()
+        .screen_mut()
+        .feed_bytes(b"\x1b[?1l\x1b[?1049l");
+
+    // 3. Cmd+Click hyperlink jitter tolerance via Vt100Screen::same_link_target.
+    shell
+        .terminal_mut()
+        .screen_mut()
+        .feed_bytes(b"\x1b[2J\x1b[Hhttps://example.org/one  https://example.org/two");
+    let _ = shell.build_scene(1_440, 900, 1.0, clock.now_ms())?;
+    let y = vp.y + 12.0;
+    let x_start = vp.x + 24.0; // inside link 1
+    let x_jitter = vp.x + 80.0; // still inside link 1 (different cell!)
+    let x_link2 = vp.x + 220.0; // inside link 2
+
+    shell.set_cmd_held(true);
+    shell.inject_batch(
+        &batch(vec![
+            InjectEvent::PointerDown {
+                x: x_start,
+                y,
+                button: Some("left".into()),
+                target_id: None,
+            },
+            InjectEvent::PointerMove { x: x_jitter, y },
+            InjectEvent::PointerUp {
+                x: x_jitter,
+                y,
+                button: Some("left".into()),
+            },
+        ]),
+        &clock,
+    )?;
+    assert_eq!(
+        shell.take_pending_hyperlink_open().as_deref(),
+        Some("https://example.org/one"),
+        "hand jitter within the same link target must still activate on Cmd+Click"
+    );
+
+    // Moving from link 1 to link 2 before release must NOT open either link.
+    shell.inject_batch(
+        &batch(vec![
+            InjectEvent::PointerDown {
+                x: x_start,
+                y,
+                button: Some("left".into()),
+                target_id: None,
+            },
+            InjectEvent::PointerUp {
+                x: x_link2,
+                y,
+                button: Some("left".into()),
+            },
+        ]),
+        &clock,
+    )?;
+    assert_eq!(shell.take_pending_hyperlink_open(), None);
+    shell.set_cmd_held(false);
+    Ok(())
+}
+
+#[test]
+fn ticket_321_hit_rect_cache_and_dynamic_settings_wire_counts() -> TestResult {
+    let clock = ManualClock::new(320_000);
+    let mut shell = BoringShell::with_v16_demo_workspace();
+    let (_, rects) = shell.build_scene(1_440, 900, 1.0, clock.now_ms())?;
+    let vp = rects
+        .iter()
+        .find(|r| r.id == "terminal_viewport")
+        .ok_or("missing viewport")?;
+
+    // 1. Non-pointer events skip build_hit_rects, and PointerMove reuses cached last_hit_rects.
+    let rebuilds_before = shell.hit_rect_rebuild_count();
+    let mut non_pointer = Vec::new();
+    for _ in 0..30 {
+        non_pointer.push(InjectEvent::Text { text: "a".into() });
+        non_pointer.push(InjectEvent::AdvanceMs { ms: 16 });
+    }
+    let _ = shell.inject_batch(&batch(non_pointer), &clock)?;
+    assert_eq!(
+        shell.hit_rect_rebuild_count(),
+        rebuilds_before,
+        "non-pointer events must never trigger build_hit_rects"
+    );
+
+    let pointer_moves: Vec<InjectEvent> = (0..15)
+        .map(|i| InjectEvent::PointerMove {
+            x: vp.x + 20.0 + f64::from(i) * 4.0,
+            y: vp.y + 30.0,
+        })
+        .collect();
+    let _ = shell.inject_batch(&batch(pointer_moves), &clock)?;
+    assert_eq!(
+        shell.hit_rect_rebuild_count(),
+        rebuilds_before,
+        "pointer moves after build_scene must reuse cached last_hit_rects"
+    );
+
+    // 2. Settings cards & Wire Inspector rows scale dynamically with viewport height.
+    shell.settings_mut().is_open = true;
+    shell.settings_mut().select_category("all");
+    let (short_settings, _) = shell.build_scene(1_440, 520, 1.0, clock.now_ms())?;
+    let (tall_settings, _) = shell.build_scene(1_440, 1_100, 1.0, clock.now_ms())?;
+    let short_cards = short_settings
+        .quads
+        .iter()
+        .filter(|q| q.id.starts_with("settings_row_"))
+        .count();
+    let tall_cards = tall_settings
+        .quads
+        .iter()
+        .filter(|q| q.id.starts_with("settings_row_"))
+        .count();
+    assert!(
+        tall_cards > short_cards && tall_cards > 5,
+        "Settings visible card count must scale with viewport height (short={short_cards}, tall={tall_cards})"
+    );
+
+    shell.settings_mut().is_open = false;
+    let _ = shell.monitor_wire_mut().on_cmd_m(true);
+    for idx in 1..=25u64 {
+        shell.monitor_wire_mut().record_wire_frame(
+            320_000 + idx,
+            "owo-mux",
+            "owod",
+            &format!("rpc.frame_{idx}"),
+            12,
+            32,
+            json!({ "idx": idx }),
+        );
+    }
+    let (short_wire, _) = shell.build_scene(1_440, 560, 1.0, clock.now_ms())?;
+    let (tall_wire, _) = shell.build_scene(1_440, 1_100, 1.0, clock.now_ms())?;
+    let short_rows = short_wire
+        .quads
+        .iter()
+        .filter(|q| q.id.starts_with("wire_row_"))
+        .count();
+    let tall_rows = tall_wire
+        .quads
+        .iter()
+        .filter(|q| q.id.starts_with("wire_row_"))
+        .count();
+    assert!(
+        tall_rows > short_rows && tall_rows > 6,
+        "Wire Inspector visible row count must scale with viewport height (short={short_rows}, tall={tall_rows})"
+    );
     Ok(())
 }

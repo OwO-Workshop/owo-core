@@ -40,7 +40,7 @@ use crate::headless::{
 use crate::left_rail::{
     resolve_habitat_hat, DropTarget, FolderGroup, HabitatPropSide, KeybarKeyId,
     LeftRailRenderOptions, LeftRailState, SessionDropOutcome, SessionItem, SessionKind,
-    SessionLinkState, SessionStatus, AMBIENT_QUIP_TTL_MS, KEYBAR_ROWS, KEYCAP_GAP, KEYCAP_HEIGHT,
+    SessionLinkState, SessionStatus, KEYBAR_ROWS, KEYCAP_GAP, KEYCAP_HEIGHT,
 };
 use crate::live_data::{
     local_hostname, user_home_dir, workspace_name_from_cwd, LivePtyFolderMeta, LivePtySessionMeta,
@@ -57,7 +57,8 @@ use crate::render_target::{
     DEFAULT_CAPTURE_WIDTH, Z_BACKDROP, Z_MODAL, Z_MODAL_SCRIM, Z_PANEL, Z_POPOVER,
 };
 use crate::right_panel::{
-    push_px_icon_themed, AgentLogKind, AgentLogLine, RightPanelState, RightPanelTab,
+    contrast_on_accent, is_light_theme, modal_scrim_color, push_px_icon_themed, RightPanelState,
+    RightPanelTab,
 };
 pub use crate::session_presets::{
     CustomSessionPreset, SessionPresetError, SessionWorkspaceMode,
@@ -728,36 +729,19 @@ pub enum RefreshRequest {
     ForceBinaryReload,
 }
 
-/// Canonical 6 biome/buddy slots delegating strictly through [`MuxSlotBridge`].
+/// Active biome/buddy slot delegating strictly through [`MuxSlotBridge`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum MuxSlotId {
-    Backdrop = 0,
-    TopChrome = 1,
-    HabitatStrip = 2,
-    LeftChrome = 3,
-    TerminalChrome = 4,
-    RightChrome = 5,
+    HabitatStrip = 0,
 }
 
 impl MuxSlotId {
-    pub const ALL: [Self; 6] = [
-        Self::Backdrop,
-        Self::TopChrome,
-        Self::HabitatStrip,
-        Self::LeftChrome,
-        Self::TerminalChrome,
-        Self::RightChrome,
-    ];
+    pub const ALL: [Self; 1] = [Self::HabitatStrip];
 
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
-            Self::Backdrop => "backdrop",
-            Self::TopChrome => "top_chrome",
             Self::HabitatStrip => "status_strip",
-            Self::LeftChrome => "left_chrome",
-            Self::TerminalChrome => "terminal_chrome",
-            Self::RightChrome => "right_chrome",
         }
     }
 }
@@ -774,6 +758,18 @@ pub enum PanelFocus {
 enum ArrowSingleTapUndo {
     RightTab(RightPanelTab),
     LeftFolder(String),
+}
+
+/// Single mutually-exclusive active modal/popover overlay (`A1.1`).
+/// Prevents stacked popovers and guarantees at most one overlay owns input at a time.
+#[derive(Debug, Clone, PartialEq)]
+enum ActiveOverlay {
+    None,
+    CommandPalette,
+    HelperModal,
+    SessionPicker,
+    BuddyPicker(BuddyPickerTarget),
+    LeftRailContextMenu(LeftRailContextMenu),
 }
 
 /// Target entity being customized inside the `456px` Buddy Customizer modal.
@@ -1363,11 +1359,10 @@ pub struct BoringShell {
     right_panel: RightPanelState,
     monitor_wire: MonitorWireState,
     settings: SettingsViewState,
-    command_palette_open: bool,
+    active_overlay: ActiveOverlay,
     command_palette_query: String,
     command_palette_selected_idx: usize,
     command_palette_scroll: usize,
-    helper_modal_open: bool,
     helper_lines: Vec<HelperLogLine>,
     helper_editor: TextEditor,
     helper_selecting: bool,
@@ -1375,8 +1370,6 @@ pub struct BoringShell {
     helper_target_x: f64,
     helper_walk_hop_y: f64,
     helper_facing_right: bool,
-    helper_bubble_text: String,
-    helper_ambient_bubble_until_ms: Option<u64>,
     helper_named_anim: Option<(String, u64)>,
     helper_focused_chip: Option<usize>,
     helper_brain_selection: HelperBrainSelection,
@@ -1386,13 +1379,15 @@ pub struct BoringShell {
     next_helper_request_id: u64,
     helper_cleared_through_request_id: u64,
     pending_helper_agent_requests: Vec<HelperAgentRequest>,
-    ctx_agent_selecting: bool,
     terminal_mouse_button_down: Option<TerminalMouseButton>,
     last_terminal_mouse_cell: Option<(u16, u16)>,
     synced_pty_dims: HashMap<String, (u16, u16)>,
     pending_hyperlink_open: Option<crate::terminal_link::Activation>,
     link_press: Option<crate::terminal_link::Activation>,
-    session_picker_open: bool,
+    terminal_scroll_accum: f64,
+    last_hit_rects: Vec<LayoutRect>,
+    last_hit_rects_fingerprint: Option<u64>,
+    hit_rect_rebuilds: u64,
     session_picker_idx: usize,
     session_picker_agent_idx: usize,
     session_picker_name_editor: TextEditor,
@@ -1402,10 +1397,8 @@ pub struct BoringShell {
     custom_session_presets: Vec<CustomSessionPreset>,
     live_remote_hosts: Vec<LiveRemoteHostSlot>,
     live_plugin_slots: Vec<LivePluginSlot>,
-    buddy_picker_target: Option<BuddyPickerTarget>,
     buddy_picker_tab: BuddyPickerTab,
     buddy_picker_idx: usize,
-    left_rail_context_menu: Option<LeftRailContextMenu>,
     focused_id: Option<String>,
     focused_panel: Option<PanelFocus>,
     hovered_id: Option<String>,
@@ -1452,7 +1445,7 @@ pub struct BoringShell {
     session_selection_initialized: bool,
     pub(crate) session_control: SessionControl,
     live_ptyd_folders: Option<Vec<LivePtyFolderMeta>>,
-    slots: [Box<dyn MuxSlotBridge>; 6],
+    habitat_slot: Box<dyn MuxSlotBridge>,
 }
 
 impl Default for BoringShell {
@@ -1530,11 +1523,10 @@ impl BoringShell {
             right_panel: RightPanelState::empty_live(),
             monitor_wire,
             settings: SettingsViewState::with_core_defaults(),
-            command_palette_open: false,
+            active_overlay: ActiveOverlay::None,
             command_palette_query: String::new(),
             command_palette_selected_idx: 0,
             command_palette_scroll: 0,
-            helper_modal_open: false,
             helper_lines: vec![HelperLogLine {
                 kind: HelperLogKind::Sys,
                 text: "OwO Helper v2 | live workspace | type /status or /help".into(),
@@ -1545,8 +1537,6 @@ impl BoringShell {
             helper_target_x: 0.78,
             helper_walk_hop_y: 0.0,
             helper_facing_right: false,
-            helper_bubble_text: "ready when you are!".into(),
-            helper_ambient_bubble_until_ms: None,
             helper_named_anim: None,
             helper_focused_chip: None,
             helper_brain_selection: HelperBrainSelection::Auto,
@@ -1556,13 +1546,15 @@ impl BoringShell {
             next_helper_request_id: 1,
             helper_cleared_through_request_id: 0,
             pending_helper_agent_requests: Vec::new(),
-            ctx_agent_selecting: false,
             terminal_mouse_button_down: None,
             last_terminal_mouse_cell: None,
             synced_pty_dims: HashMap::new(),
             pending_hyperlink_open: None,
             link_press: None,
-            session_picker_open: false,
+            terminal_scroll_accum: 0.0,
+            last_hit_rects: Vec::new(),
+            last_hit_rects_fingerprint: None,
+            hit_rect_rebuilds: 0,
             session_picker_idx: 0,
             session_picker_agent_idx: 0,
             session_picker_name_editor: TextEditor::new(),
@@ -1572,10 +1564,8 @@ impl BoringShell {
             custom_session_presets: Vec::new(),
             live_remote_hosts: Vec::new(),
             live_plugin_slots: Vec::new(),
-            buddy_picker_target: None,
             buddy_picker_tab: BuddyPickerTab::Buddy,
             buddy_picker_idx: 0,
-            left_rail_context_menu: None,
             focused_id: Some("terminal_viewport".into()),
             focused_panel: None,
             hovered_id: None,
@@ -1622,14 +1612,7 @@ impl BoringShell {
             session_selection_initialized: false,
             session_control: SessionControl::Fixture,
             live_ptyd_folders: None,
-            slots: [
-                Box::new(BoringSlotBridge),
-                Box::new(BoringSlotBridge),
-                Box::new(BoringSlotBridge),
-                Box::new(BoringSlotBridge),
-                Box::new(BoringSlotBridge),
-                Box::new(BoringSlotBridge),
-            ],
+            habitat_slot: Box::new(BoringSlotBridge),
         }
     }
 
@@ -1675,11 +1658,10 @@ impl BoringShell {
             right_panel: RightPanelState::default_seeded(),
             monitor_wire: MonitorWireState::new(),
             settings: SettingsViewState::with_core_defaults(),
-            command_palette_open: false,
+            active_overlay: ActiveOverlay::None,
             command_palette_query: String::new(),
             command_palette_selected_idx: 0,
             command_palette_scroll: 0,
-            helper_modal_open: false,
             helper_lines: vec![HelperLogLine {
                 kind: HelperLogKind::Sys,
                 text: "OwO Helper v2 | 0xProto online | type /help".into(),
@@ -1690,8 +1672,6 @@ impl BoringShell {
             helper_target_x: 0.78,
             helper_walk_hop_y: 0.0,
             helper_facing_right: false,
-            helper_bubble_text: "ready when you are!".into(),
-            helper_ambient_bubble_until_ms: None,
             helper_named_anim: None,
             helper_focused_chip: None,
             helper_brain_selection: HelperBrainSelection::Auto,
@@ -1701,13 +1681,15 @@ impl BoringShell {
             next_helper_request_id: 1,
             helper_cleared_through_request_id: 0,
             pending_helper_agent_requests: Vec::new(),
-            ctx_agent_selecting: false,
             terminal_mouse_button_down: None,
             last_terminal_mouse_cell: None,
             synced_pty_dims: HashMap::new(),
             pending_hyperlink_open: None,
             link_press: None,
-            session_picker_open: false,
+            terminal_scroll_accum: 0.0,
+            last_hit_rects: Vec::new(),
+            last_hit_rects_fingerprint: None,
+            hit_rect_rebuilds: 0,
             session_picker_idx: 0,
             session_picker_agent_idx: 0,
             session_picker_name_editor: TextEditor::new(),
@@ -1717,10 +1699,8 @@ impl BoringShell {
             custom_session_presets: Vec::new(),
             live_remote_hosts: Vec::new(),
             live_plugin_slots: Vec::new(),
-            buddy_picker_target: None,
             buddy_picker_tab: BuddyPickerTab::Buddy,
             buddy_picker_idx: 0,
-            left_rail_context_menu: None,
             focused_id: Some("terminal_viewport".into()),
             focused_panel: None,
             hovered_id: None,
@@ -1767,14 +1747,7 @@ impl BoringShell {
             session_selection_initialized: false,
             session_control: SessionControl::Fixture,
             live_ptyd_folders: None,
-            slots: [
-                Box::new(BoringSlotBridge),
-                Box::new(BoringSlotBridge),
-                Box::new(BoringSlotBridge),
-                Box::new(BoringSlotBridge),
-                Box::new(BoringSlotBridge),
-                Box::new(BoringSlotBridge),
-            ],
+            habitat_slot: Box::new(BoringSlotBridge),
         }
     }
 
@@ -1799,7 +1772,7 @@ impl BoringShell {
         self.settings.set_buddy_enabled(enabled);
         if !enabled {
             self.buddy_sheet = None;
-            self.buddy_picker_target = None;
+            self.clear_buddy_picker_overlay();
         }
     }
 
@@ -1858,15 +1831,10 @@ impl BoringShell {
         next
     }
 
-    /// Projects a full `owo-buddyd` `buddy.ambient` payload into the Left Rail habitat,
-    /// Helper hallway bubble (with non-spam TTL), and live brain readiness badges.
+    /// Projects a full `owo-buddyd` `buddy.ambient` payload into the single [`BuddyBubble`] store
+    /// and live brain readiness badges.
     pub fn apply_buddy_ambient(&mut self, obj: &serde_json::Map<String, Value>, now_ms: u64) {
-        if let Some(fresh_quip) = self.left_rail.apply_buddy_ambient(obj, now_ms) {
-            if self.helper_thinking_request_id.is_none() && self.helper_named_anim.is_none() {
-                self.helper_bubble_text = fresh_quip;
-                self.helper_ambient_bubble_until_ms =
-                    Some(now_ms.saturating_add(AMBIENT_QUIP_TTL_MS));
-            }
+        if self.left_rail.apply_buddy_ambient(obj, now_ms).is_some() {
             self.anim_dirty = true;
         }
         self.sync_settings_brain_badge();
@@ -1891,7 +1859,7 @@ impl BoringShell {
         if !installed {
             self.requested_mode = DisplayMode::Boring;
             self.buddy_sheet = None;
-            self.buddy_picker_target = None;
+            self.clear_buddy_picker_overlay();
         }
     }
 
@@ -1901,7 +1869,7 @@ impl BoringShell {
         self.requested_mode = effective;
         if effective == DisplayMode::Boring {
             self.buddy_sheet = None;
-            self.buddy_picker_target = None;
+            self.clear_buddy_picker_overlay();
         }
         self.sync_terminal_theme_colors();
         effective
@@ -1983,8 +1951,6 @@ impl BoringShell {
             self.sync_terminal_theme_colors();
             if changed {
                 let now_ms = self.last_shell_now_ms;
-                let quip = crate::left_rail::HabitatState::biome_thought(id);
-                self.pulse_buddy_reaction("happy", "waving", Some("!"), quip, now_ms);
                 self.queue_mux_buddy_event("mux.biome_changed", id, None, Some(id), now_ms);
             }
             true
@@ -2021,8 +1987,6 @@ impl BoringShell {
                     self.left_rail.set_habitat_biome(&next);
                     if changed {
                         let now_ms = self.last_shell_now_ms;
-                        let quip = crate::left_rail::HabitatState::biome_thought(&next);
-                        self.pulse_buddy_reaction("happy", "waving", Some("!"), quip, now_ms);
                         self.queue_mux_buddy_event(
                             "mux.biome_changed",
                             &next,
@@ -2223,14 +2187,15 @@ impl BoringShell {
             }
         }
         if let Some(modal) = state.modal {
+            self.close_all_overlays();
             match modal {
                 CaptureModal::Palette => {
-                    self.command_palette_open = true;
+                    self.active_overlay = ActiveOverlay::CommandPalette;
                     self.command_palette_selected_idx = 0;
                     self.command_palette_scroll = 0;
                 }
                 CaptureModal::Helper => {
-                    self.helper_modal_open = true;
+                    self.active_overlay = ActiveOverlay::HelperModal;
                     if self.helper_lines.len() == 1 {
                         self.run_helper_command("/status", now_ms);
                     }
@@ -2239,11 +2204,9 @@ impl BoringShell {
                     self.open_session_picker();
                 }
                 CaptureModal::Sysmon => {
-                    self.monitor_wire.close();
                     let _ = self.monitor_wire.on_cmd_m(false);
                 }
                 CaptureModal::Wire => {
-                    self.monitor_wire.close();
                     let _ = self.monitor_wire.on_cmd_m(true);
                 }
                 CaptureModal::Settings => {
@@ -2270,28 +2233,83 @@ impl BoringShell {
             return;
         }
         let sid = self.left_rail.active_session_id().to_owned();
-        self.close_all_overlays();
-        self.buddy_picker_target = if sid.is_empty() {
-            Some(BuddyPickerTarget::Helper)
+        let target = if sid.is_empty() {
+            BuddyPickerTarget::Helper
         } else {
-            Some(BuddyPickerTarget::Session(sid))
+            BuddyPickerTarget::Session(sid)
         };
+        self.open_buddy_picker(target, tab);
+    }
+
+    fn open_buddy_picker(&mut self, target: BuddyPickerTarget, tab: BuddyPickerTab) {
+        self.close_all_overlays();
+        self.active_overlay = ActiveOverlay::BuddyPicker(target);
         self.buddy_picker_tab = tab;
         self.buddy_picker_idx = self.current_buddy_picker_active_index();
     }
 
-    /// Plugs a custom [`MuxSlotBridge`] into one of the 6 biome/buddy slots.
+    #[inline]
+    fn is_command_palette_open(&self) -> bool {
+        matches!(self.active_overlay, ActiveOverlay::CommandPalette)
+    }
+
+    #[inline]
+    fn is_helper_modal_open(&self) -> bool {
+        matches!(self.active_overlay, ActiveOverlay::HelperModal)
+    }
+
+    #[inline]
+    fn is_session_picker_open(&self) -> bool {
+        matches!(self.active_overlay, ActiveOverlay::SessionPicker)
+    }
+
+    #[inline]
+    fn buddy_picker_target(&self) -> Option<&BuddyPickerTarget> {
+        match &self.active_overlay {
+            ActiveOverlay::BuddyPicker(target) => Some(target),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    fn left_rail_context_menu(&self) -> Option<&LeftRailContextMenu> {
+        match &self.active_overlay {
+            ActiveOverlay::LeftRailContextMenu(menu) => Some(menu),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    fn clear_buddy_picker_overlay(&mut self) {
+        if matches!(self.active_overlay, ActiveOverlay::BuddyPicker(_)) {
+            self.active_overlay = ActiveOverlay::None;
+        }
+    }
+
+    #[inline]
+    fn take_left_rail_context_menu(&mut self) -> Option<LeftRailContextMenu> {
+        if matches!(self.active_overlay, ActiveOverlay::LeftRailContextMenu(_)) {
+            match std::mem::replace(&mut self.active_overlay, ActiveOverlay::None) {
+                ActiveOverlay::LeftRailContextMenu(menu) => Some(menu),
+                _ => None,
+            }
+        } else {
+            None
+        }
+    }
+
+    /// Plugs a custom [`MuxSlotBridge`] into the Habitat biome/buddy slot.
     pub fn register_slot_bridge(&mut self, slot: MuxSlotId, bridge: Box<dyn MuxSlotBridge>) {
-        self.slots[slot as usize] = bridge;
+        match slot {
+            MuxSlotId::HabitatStrip => self.habitat_slot = bridge,
+        }
     }
 
     pub fn notify_pack_rev(&mut self, pack_rev: u64) {
         if pack_rev > self.pack_rev {
             self.pack_rev = pack_rev;
         }
-        for slot in &mut self.slots {
-            slot.on_pack_rev(pack_rev);
-        }
+        self.habitat_slot.on_pack_rev(pack_rev);
     }
 
     #[must_use]
@@ -2406,7 +2424,7 @@ impl BoringShell {
         if let Some(edit) = self.left_rail.inline_edit() {
             return edit.editor.selected_text().map(str::to_owned);
         }
-        if self.session_picker_open {
+        if self.is_session_picker_open() {
             if let Some(creator) = self.session_picker_preset_creator.as_ref() {
                 return creator.active_editor().selected_text().map(str::to_owned);
             }
@@ -2415,15 +2433,8 @@ impl BoringShell {
                 .selected_text()
                 .map(str::to_owned);
         }
-        if self.helper_modal_open {
+        if self.is_helper_modal_open() {
             return self.helper_editor.selected_text().map(str::to_owned);
-        }
-        if self.ctx_agent_input_active() {
-            return self
-                .right_panel
-                .ctx_agent
-                .as_ref()
-                .and_then(|agent| agent.draft.selected_text().map(str::to_owned));
         }
         self.terminal_copy_selection()
     }
@@ -2466,7 +2477,7 @@ impl BoringShell {
         if self.left_rail.inline_edit().is_some() {
             self.left_rail.append_edit_text(text);
             Ok(format!("{prefix}:inline_edit"))
-        } else if self.session_picker_open {
+        } else if self.is_session_picker_open() {
             let clean = sanitize_single_line_text(text);
             if let Some(creator) = self.session_picker_preset_creator.as_mut() {
                 creator.error = None;
@@ -2476,12 +2487,12 @@ impl BoringShell {
                 self.session_picker_name_editor.insert_str(&clean);
                 Ok(format!("{prefix}:session_picker_name"))
             }
-        } else if self.command_palette_open {
+        } else if self.is_command_palette_open() {
             self.command_palette_query.push_str(text);
             self.command_palette_selected_idx = 0;
             self.command_palette_scroll = 0;
             Ok(format!("{prefix}:command_palette"))
-        } else if self.helper_modal_open {
+        } else if self.is_helper_modal_open() {
             self.helper_focused_chip = None;
             self.helper_editor.insert_str(text);
             Ok(format!("{prefix}:helper_input"))
@@ -2498,11 +2509,6 @@ impl BoringShell {
             next.push_str(text);
             self.monitor_wire.set_wire_filter(next);
             Ok(format!("{prefix}:wire_filter"))
-        } else if self.ctx_agent_input_active() {
-            if let Some(agent) = self.right_panel.ctx_agent.as_mut() {
-                agent.draft.insert_str(text);
-            }
-            Ok(format!("{prefix}:ctx_agent_input"))
         } else if is_paste && self.any_overlay_open() {
             Ok("paste:blocked".to_owned())
         } else if !self.any_overlay_open() {
@@ -2575,21 +2581,14 @@ impl BoringShell {
         if let Some(edit) = self.left_rail.inline_edit_mut() {
             return edit.editor.cut_selection();
         }
-        if self.session_picker_open {
+        if self.is_session_picker_open() {
             if let Some(creator) = self.session_picker_preset_creator.as_mut() {
                 return creator.active_editor_mut().cut_selection();
             }
             return self.session_picker_name_editor.cut_selection();
         }
-        if self.helper_modal_open {
+        if self.is_helper_modal_open() {
             return self.helper_editor.cut_selection();
-        }
-        if self.ctx_agent_input_active() {
-            return self
-                .right_panel
-                .ctx_agent
-                .as_mut()
-                .and_then(|agent| agent.draft.cut_selection());
         }
         None
     }
@@ -2626,12 +2625,11 @@ impl BoringShell {
             .1
     }
 
-    /// Returns `true` when the terminal viewport (not Contextual Agent input, sidebars,
-    /// inline edits, or overlays) owns direct keyboard focus for driving the attached PTY.
+    /// Returns `true` when the terminal viewport (not sidebars, inline edits, or overlays)
+    /// owns direct keyboard focus for driving the attached PTY.
     #[must_use]
     pub fn terminal_viewport_focused(&self) -> bool {
-        !self.ctx_agent_input_active()
-            && matches!(self.focused_panel, None | Some(PanelFocus::Center))
+        matches!(self.focused_panel, None | Some(PanelFocus::Center))
             && !self.any_overlay_open()
             && self.left_rail.inline_edit().is_none()
     }
@@ -2645,20 +2643,6 @@ impl BoringShell {
 
     fn terminal_pty_input_active(&self) -> bool {
         self.terminal.is_attached() && self.terminal_viewport_focused()
-    }
-
-    fn ctx_agent_input_active(&self) -> bool {
-        self.right_panel.is_open
-            && self.right_panel.ctx_agent.is_some()
-            && self.right_panel.ctx_agent_focused
-            && !self.any_overlay_open()
-            && self.left_rail.inline_edit().is_none()
-    }
-
-    fn right_panel_rect(&self, viewport: (u32, u32)) -> Option<Rect> {
-        compute_v16_layout(viewport.0, viewport.1, self.right_panel.is_open)
-            .right_panel
-            .map(|rp| Rect::new(rp[0], rp[1], rp[2], rp[3]))
     }
 
     fn helper_input_geometry(&self, viewport: (u32, u32)) -> (f64, Rect, Rect, usize) {
@@ -2805,28 +2789,13 @@ impl BoringShell {
         };
         self.set_focused_panel(None);
         let _ = self.left_rail.cancel_inline_edit();
-        if self.helper_modal_open || hit.as_deref() == Some("helper_input") {
+        if self.is_helper_modal_open() || hit.as_deref() == Some("helper_input") {
             self.helper_focused_chip = None;
             insert_dropped_into_editor(&mut self.helper_editor, &formatted);
             self.focused_id = Some("helper_input".to_owned());
             return (
                 hit,
                 format!("{prefix}:helper_input:{}", formatted.item_count),
-            );
-        }
-        let over_ctx_agent = hit.as_deref() == Some("ctx_agent_input");
-        if self.right_panel.is_open
-            && self.right_panel.ctx_agent.is_some()
-            && (over_ctx_agent || self.ctx_agent_input_active())
-        {
-            if let Some(agent) = self.right_panel.ctx_agent.as_mut() {
-                insert_dropped_into_editor(&mut agent.draft, &formatted);
-            }
-            self.right_panel.ctx_agent_focused = true;
-            self.focused_id = Some("ctx_agent_input".to_owned());
-            return (
-                hit,
-                format!("{prefix}:ctx_agent_input:{}", formatted.item_count),
             );
         }
         if let DroppedPayload::LocalFiles(paths) = payload {
@@ -2851,7 +2820,6 @@ impl BoringShell {
                 }
             }
         }
-        self.right_panel.ctx_agent_focused = false;
         self.focused_id = Some("terminal_viewport".to_owned());
         if self.terminal.is_attached() {
             self.terminal.clear_selection();
@@ -2936,7 +2904,6 @@ impl BoringShell {
             return;
         };
         self.set_focused_panel(None);
-        self.right_panel.ctx_agent_focused = false;
         self.focused_id = Some("terminal_viewport".to_owned());
         if self.terminal.is_attached() {
             self.terminal.clear_selection();
@@ -3067,7 +3034,7 @@ impl BoringShell {
         self.keycap_flash_until_ms = None;
         self.keycap_tap_until_ms = None;
         self.pending_arrow_undo = None;
-        if self.left_rail_context_menu.take().is_some() {
+        if self.take_left_rail_context_menu().is_some() {
             changed = true;
         }
         if self.clear_hover() {
@@ -3090,6 +3057,7 @@ impl BoringShell {
         self.last_terminal_mouse_cell = None;
         self.link_press = None;
         self.pending_hyperlink_open = None;
+        self.terminal_scroll_accum = 0.0;
         self.terminal_select_anchor = None;
         if self.file_drag_hover {
             self.file_drag_hover = false;
@@ -3156,18 +3124,14 @@ impl BoringShell {
 
     #[must_use]
     pub const fn left_rail_context_menu_open(&self) -> bool {
-        self.left_rail_context_menu.is_some()
+        matches!(self.active_overlay, ActiveOverlay::LeftRailContextMenu(_))
     }
 
     fn any_overlay_open(&self) -> bool {
-        self.top_bar.auth_popover_open
+        self.active_overlay != ActiveOverlay::None
+            || self.top_bar.auth_popover_open
             || self.top_bar.palette_popover_open
-            || self.left_rail_context_menu.is_some()
             || self.settings.is_open
-            || self.command_palette_open
-            || self.helper_modal_open
-            || self.session_picker_open
-            || self.buddy_picker_target.is_some()
             || self.right_panel.open_ticket_idx.is_some()
             || self.monitor_wire.mode() != MonitorOverlay::Closed
     }
@@ -3198,13 +3162,6 @@ impl BoringShell {
             self.enqueue_dissolved_folder_deletes();
             self.sync_terminal_session();
             let now_ms = self.last_shell_now_ms;
-            self.pulse_buddy_reaction(
-                "reacting",
-                "waving",
-                Some("!"),
-                "wrapping up that tab!",
-                now_ms,
-            );
             self.queue_mux_buddy_event("mux.session_closed", "session closed", None, None, now_ms);
             true
         } else {
@@ -3239,18 +3196,20 @@ impl BoringShell {
         let Some(rect) = rects.iter().rev().find(|r| r.id == hit_id) else {
             return;
         };
-        let origin_z_min = if self.command_palette_open
-            || self.helper_modal_open
-            || self.session_picker_open
-            || self.buddy_picker_target.is_some()
-            || self.right_panel.open_ticket_idx.is_some()
+        let origin_z_min = if matches!(
+            self.active_overlay,
+            ActiveOverlay::CommandPalette
+                | ActiveOverlay::HelperModal
+                | ActiveOverlay::SessionPicker
+                | ActiveOverlay::BuddyPicker(_)
+        ) || self.right_panel.open_ticket_idx.is_some()
             || self.monitor_wire.mode() != MonitorOverlay::Closed
             || self.settings.is_open
         {
             Z_MODAL
         } else if self.top_bar.auth_popover_open
             || self.top_bar.palette_popover_open
-            || self.left_rail_context_menu.is_some()
+            || self.left_rail_context_menu_open()
         {
             if is_popover_target(hit_id) {
                 Z_POPOVER
@@ -3279,7 +3238,7 @@ impl BoringShell {
 
     #[must_use]
     pub const fn buddy_picker_open(&self) -> bool {
-        self.buddy_picker_target.is_some()
+        matches!(self.active_overlay, ActiveOverlay::BuddyPicker(_))
     }
 
     #[must_use]
@@ -3302,9 +3261,20 @@ impl BoringShell {
         self.helper_thinking_request_id.is_some()
     }
 
+    /// Returns the single authoritative `owo-buddyd` buddy bubble store.
+    #[must_use]
+    pub const fn buddy_bubble(&self) -> &crate::left_rail::BuddyBubble {
+        self.left_rail.habitat().bubble()
+    }
+
     #[must_use]
     pub fn helper_bubble_text(&self) -> &str {
-        &self.helper_bubble_text
+        self.left_rail
+            .habitat()
+            .bubble()
+            .text
+            .as_deref()
+            .unwrap_or("")
     }
 
     #[must_use]
@@ -3469,22 +3439,8 @@ impl BoringShell {
                 if let Some(action) = payload.action {
                     self.execute_helper_workspace_action(action, now_ms);
                 }
-                let pose = payload.pose.trim();
-                if !pose.is_empty() {
-                    let amb = self.left_rail.habitat_mut().ambient_mut();
-                    amb.pose = Some(pose.to_ascii_lowercase());
-                    amb.sleeping = pose.eq_ignore_ascii_case("snoozing");
-                }
-                let quip = payload.quip.trim();
-                let bubble = if quip.is_empty() {
-                    "ready when you are!".to_owned()
-                } else {
-                    quip.to_owned()
-                };
-                self.helper_bubble_text = bubble.clone();
-                self.left_rail.habitat_mut().thought = bubble;
-                self.helper_ambient_bubble_until_ms =
-                    Some(now_ms.saturating_add(AMBIENT_QUIP_TTL_MS));
+                self.left_rail
+                    .apply_buddy_ask_bubble(&payload.pose, &payload.quip);
             }
             Err(err) => {
                 let err_lines =
@@ -3492,7 +3448,6 @@ impl BoringShell {
                 for line in err_lines {
                     self.push_helper_line(HelperLogKind::Err, line);
                 }
-                self.helper_bubble_text = "buddy error!".to_owned();
             }
         }
         self.anim_dirty = true;
@@ -3612,12 +3567,10 @@ impl BoringShell {
                         HelperLogKind::Err,
                         format!("[ERR] {who} returned an empty reply"),
                     );
-                    self.helper_bubble_text = "agent error!".to_owned();
                 } else {
                     for line in wrapped {
                         self.push_helper_line(HelperLogKind::Ok, line);
                     }
-                    self.helper_bubble_text = "ready when you are!".to_owned();
                 }
             }
             Err(err) => {
@@ -3626,7 +3579,6 @@ impl BoringShell {
                 for line in err_lines {
                     self.push_helper_line(HelperLogKind::Err, line);
                 }
-                self.helper_bubble_text = "agent error!".to_owned();
             }
         }
         self.anim_dirty = true;
@@ -3714,22 +3666,12 @@ impl BoringShell {
         if let Some((_, expires_at)) = self.helper_named_anim {
             if now_ms >= expires_at {
                 self.helper_named_anim = None;
-                self.helper_bubble_text = "ready when you are!".to_owned();
                 self.anim_dirty = true;
-            }
-        }
-        if let Some(expires_at) = self.helper_ambient_bubble_until_ms {
-            if now_ms >= expires_at {
-                self.helper_ambient_bubble_until_ms = None;
-                if self.helper_thinking_request_id.is_none() && self.helper_named_anim.is_none() {
-                    self.helper_bubble_text = "ready when you are!".to_owned();
-                    self.anim_dirty = true;
-                }
             }
         }
 
         let mut fast_motion = self.helper_named_anim.is_some()
-            || (!reduce && self.helper_modal_open && self.helper_thinking_request_id.is_some())
+            || (!reduce && self.is_helper_modal_open() && self.helper_thinking_request_id.is_some())
             || hold_active
             || self.keycap_flash_until_ms.is_some()
             || self.keycap_tap_until_ms.is_some()
@@ -3738,7 +3680,7 @@ impl BoringShell {
             if self.left_rail.habitat().is_moving() {
                 fast_motion = true;
             }
-            if self.helper_modal_open {
+            if self.is_helper_modal_open() {
                 let delta = self.helper_target_x - self.helper_walk_x;
                 if delta.abs() > 0.005 {
                     let step = delta.signum() * delta.abs().min(0.025);
@@ -3862,40 +3804,13 @@ impl BoringShell {
         std::mem::take(&mut self.pending_mux_buddy_events)
     }
 
-    /// Triggers an immediate snappy local pose/bubble reaction across Habitat + Helper + Right Panel.
-    pub fn pulse_buddy_reaction(
-        &mut self,
-        pose: &str,
-        animation: &str,
-        marker: Option<&str>,
-        quip: &str,
-        now_ms: u64,
-    ) {
-        self.last_shell_now_ms = self.last_shell_now_ms.max(now_ms);
-        self.left_rail
-            .pulse_habitat_reaction(pose, animation, marker, quip, now_ms);
-        let trimmed = quip.trim();
-        if !trimmed.is_empty() && !self.helper_modal_open {
-            self.helper_bubble_text = trimmed.to_owned();
-            self.helper_ambient_bubble_until_ms = Some(now_ms.saturating_add(AMBIENT_QUIP_TTL_MS));
-        }
-        self.anim_dirty = true;
-    }
-
     /// Records a ticket status change or completion (`mux.ticket_done` / `mux.ticket_updated`)
-    /// with an immediate local buddy reaction pulse.
+    /// and forwards it to `owo-buddyd` (which owns bubble text and dwell timing).
     pub fn notify_ticket_update(&mut self, done: bool, title: &str, now_ms: u64) {
+        self.last_shell_now_ms = self.last_shell_now_ms.max(now_ms);
         if done {
-            self.pulse_buddy_reaction(
-                "happy",
-                "celebrate",
-                Some("ok!"),
-                "ticket shipped! nice!",
-                now_ms,
-            );
             self.queue_mux_buddy_event("mux.ticket_done", title, None, None, now_ms);
         } else {
-            self.pulse_buddy_reaction("reacting", "waving", Some("!"), "ticket updated!", now_ms);
             self.queue_mux_buddy_event("mux.ticket_updated", title, None, None, now_ms);
         }
     }
@@ -4556,7 +4471,7 @@ impl BoringShell {
     }
 
     pub(crate) fn report_preset_error(&mut self, message: &str) {
-        self.helper_bubble_text = format!("Session preset: {message}");
+        self.push_helper_line(HelperLogKind::Err, format!("[ERR] Session preset: {message}"));
     }
 
     /// Returns the working directory associated with the currently active session.
@@ -5173,7 +5088,7 @@ impl BoringShell {
     }
 
     fn current_buddy_picker_state(&self) -> (String, String, BuddyHat, BuddyAccessory) {
-        match &self.buddy_picker_target {
+        match self.buddy_picker_target() {
             Some(BuddyPickerTarget::Session(sid)) => {
                 if let Some(sess) = self.left_rail.sessions().iter().find(|s| s.id == *sid) {
                     return (
@@ -5222,7 +5137,7 @@ impl BoringShell {
         let next_buddy = buddy_id.unwrap_or(&cur_buddy).to_owned();
         let next_hat = hat.unwrap_or(cur_hat);
         let next_acc = accessory.unwrap_or(cur_acc);
-        match self.buddy_picker_target.clone() {
+        match self.buddy_picker_target().cloned() {
             Some(BuddyPickerTarget::Session(sid)) => {
                 let _ = self
                     .left_rail
@@ -5233,7 +5148,6 @@ impl BoringShell {
                 hab.set_helper_buddy_id(&next_buddy);
                 hab.hat = next_hat;
                 hab.accessory = next_acc;
-                hab.thought = format!("looking sharp as {next_buddy}!");
                 if buddy_id.is_some() && next_buddy != cur_buddy {
                     self.pending_buddy_actions.push(BuddyShellAction::Select {
                         buddy_id: next_buddy.clone(),
@@ -5296,19 +5210,14 @@ impl BoringShell {
     }
 
     fn trigger_named_buddy_anim(&mut self, anim: &str, now_ms: u64) {
-        let quip = match anim {
-            "coffee_sip" => "*sip* warm espresso!",
-            _ => "*confetti!* shipped it!",
-        };
         self.helper_named_anim = Some((
             anim.to_owned(),
             now_ms.saturating_add(HELPER_NAMED_ANIM_DURATION_MS),
         ));
-        self.helper_bubble_text = quip.to_owned();
-        self.left_rail.habitat_mut().thought = quip.to_owned();
         self.pending_buddy_actions.push(BuddyShellAction::Animate {
             animation: anim.to_owned(),
         });
+        self.queue_mux_buddy_event("mux.action", &format!("animate:{anim}"), None, None, now_ms);
         let brain = self.settings.buddy_brain();
         if !self.live_workspace {
             self.monitor_wire.record_wire_frame(
@@ -5327,18 +5236,6 @@ impl BoringShell {
         if !matches!(action, "pet" | "feed" | "play" | "nap" | "wake") {
             return;
         }
-        let quip = match action {
-            "pet" => "*purr* thanks!",
-            "feed" => "fed +15 energy!",
-            "play" => "playtime +5 xp!",
-            "nap" => "zzz...",
-            _ => "wide awake!",
-        };
-        let hab = self.left_rail.habitat_mut();
-        hab.thought = quip.to_owned();
-        hab.ambient_mut().sleeping = action == "nap";
-        self.helper_bubble_text = quip.to_owned();
-        self.helper_ambient_bubble_until_ms = Some(now_ms.saturating_add(AMBIENT_QUIP_TTL_MS));
         self.pending_buddy_actions.push(BuddyShellAction::Care {
             action: action.to_owned(),
         });
@@ -5374,11 +5271,9 @@ impl BoringShell {
                 self.pending_helper_agent_requests.clear();
                 self.pending_buddy_actions
                     .retain(|a| !matches!(a, BuddyShellAction::Ask { .. }));
-                self.helper_bubble_text = "ready when you are!".to_owned();
                 self.push_helper_line(HelperLogKind::Sys, "OwO Helper v2 | cleared | type /help");
             }
             HelperIntent::Help => {
-                self.helper_bubble_text = "commands ready!".to_owned();
                 self.push_helper_line(
                     HelperLogKind::Ok,
                     "[OK] /biome [name] · /<biome> · /palette [name] · /mode <fun|boring> · /buddy [name|picker]",
@@ -5398,7 +5293,6 @@ impl BoringShell {
             HelperIntent::Artifacts => {
                 self.open_right_panel_tab(RightPanelTab::Files);
                 let count = self.right_panel.artifacts.len();
-                self.helper_bubble_text = "artifacts open!".to_owned();
                 self.push_helper_line(
                     HelperLogKind::Ok,
                     format!("[OK] opened Right Panel -> Artifacts ({count} artifacts)"),
@@ -5408,7 +5302,6 @@ impl BoringShell {
                 self.open_right_panel_tab(RightPanelTab::Speak);
                 let count = self.right_panel.dictations.len();
                 let status = self.right_panel.speak_status.label();
-                self.helper_bubble_text = "speak ready!".to_owned();
                 self.push_helper_line(
                     HelperLogKind::Ok,
                     format!("[OK] opened Right Panel -> Speak ({count} transcripts · {status})"),
@@ -5418,7 +5311,6 @@ impl BoringShell {
                 self.close_all_overlays();
                 self.settings.is_open = true;
                 let count = self.settings.entries().len();
-                self.helper_bubble_text = "settings open!".to_owned();
                 self.push_helper_line(
                     HelperLogKind::Ok,
                     format!("[OK] opened Unified Settings ({count} entries)"),
@@ -5426,7 +5318,6 @@ impl BoringShell {
             }
             HelperIntent::Refresh => {
                 self.queue_refresh_request(RefreshRequest::LiveRefresh);
-                self.helper_bubble_text = "refreshing!".to_owned();
                 self.push_helper_line(HelperLogKind::Ok, "[OK] live refresh triggered");
             }
             HelperIntent::NewSession(name) => self.execute_helper_new_session(name, now_ms),
@@ -5478,7 +5369,6 @@ impl BoringShell {
         match arg.map(str::trim).filter(|s| !s.is_empty()) {
             None => {
                 let badge = self.effective_helper_brain_badge();
-                self.helper_bubble_text = badge.to_ascii_lowercase();
                 self.push_helper_line(
                     HelperLogKind::Ok,
                     format!(
@@ -5491,14 +5381,12 @@ impl BoringShell {
                 Some(sel) => {
                     self.select_helper_brain_from_ui(sel);
                     let badge = self.effective_helper_brain_badge();
-                    self.helper_bubble_text = format!("brain: {}!", sel.as_str());
                     self.push_helper_line(
                         HelperLogKind::Ok,
                         format!("[OK] helper brain -> {} ({badge})", sel.as_str()),
                     );
                 }
                 None => {
-                    self.helper_bubble_text = "unknown brain!".to_owned();
                     self.push_helper_line(
                         HelperLogKind::Sys,
                         format!(
@@ -5529,7 +5417,7 @@ impl BoringShell {
             .filter(|p| p.enabled)
             .count();
         if self.live_workspace {
-            let (line, bubble) = {
+            let line = {
                 let snap = self.monitor_wire.snapshot();
                 let total_daemons = snap.daemons.len();
                 let online_names: Vec<&str> = snap
@@ -5559,15 +5447,10 @@ impl BoringShell {
                     sess_names.len(),
                     sess_names.join(", ")
                 );
-                let bubble = if online_cnt == 0 {
-                    "running standalone!".to_owned()
-                } else {
-                    format!("{online_cnt}/{total_daemons} daemons online!")
-                };
-                (line, bubble)
+                let _ = (online_cnt, total_daemons);
+                line
             };
             self.push_helper_line(HelperLogKind::Ok, line);
-            self.helper_bubble_text = bubble;
             return;
         }
         let degraded = self
@@ -5583,7 +5466,6 @@ impl BoringShell {
                 "[OK] owod 0.0% idle | {enabled_auth} auth pills live | {degraded} remote link degraded | mode {mode} ({active_theme}) | {sess_count} sessions"
             ),
         );
-        self.helper_bubble_text = "all green!".to_owned();
     }
 
     fn execute_helper_tickets(&mut self) {
@@ -5605,7 +5487,6 @@ impl BoringShell {
                 "[OK] opened Right Panel -> Tickets ({total} total: {open_cnt} open, {in_progress_cnt} in_progress, {done_cnt} done)"
             ),
         );
-        self.helper_bubble_text = "tickets ready!".to_owned();
     }
 
     fn execute_helper_new_session(&mut self, name: Option<String>, now_ms: u64) {
@@ -5636,7 +5517,6 @@ impl BoringShell {
         } else {
             id.clone()
         };
-        self.helper_bubble_text = format!("opened {display_name}!");
         self.push_helper_line(
             HelperLogKind::Ok,
             format!("[OK] created session -> {display_name}"),
@@ -5657,7 +5537,6 @@ impl BoringShell {
                 } else if self.buddy_installed {
                     DisplayMode::Fun
                 } else {
-                    self.helper_bubble_text = "boring mode!".to_owned();
                     self.push_helper_line(
                         HelperLogKind::Sys,
                         "[?] Mode is boring (Fun mode requires owo-buddy installed)",
@@ -5668,7 +5547,6 @@ impl BoringShell {
             Some("boring" | "clean" | "studio" | "corporate") => DisplayMode::Boring,
             Some("fun" | "pixel" | "biome" | "buddy") => {
                 if !self.buddy_installed {
-                    self.helper_bubble_text = "boring mode!".to_owned();
                     self.push_helper_line(
                         HelperLogKind::Sys,
                         "[?] Fun mode requires owo-buddy installed (staying in boring mode)",
@@ -5682,7 +5560,6 @@ impl BoringShell {
                     self.queue_helper_agent_request(raw_cmd);
                     return;
                 }
-                self.helper_bubble_text = "fun or boring?".to_owned();
                 self.push_helper_line(
                     HelperLogKind::Sys,
                     format!("[?] Unknown mode '{other}' — use /mode fun or /mode boring"),
@@ -5692,7 +5569,6 @@ impl BoringShell {
         };
         let effective = self.set_display_mode_recorded(target, now_ms);
         let active_id = self.palette_id().to_owned();
-        self.helper_bubble_text = format!("{} mode!", effective.as_str());
         self.push_helper_line(
             HelperLogKind::Ok,
             format!("[OK] mode -> {} ({active_id})", effective.as_str()),
@@ -5732,7 +5608,6 @@ impl BoringShell {
                         .map(|p| p.id.as_str())
                         .collect::<Vec<_>>()
                         .join(", ");
-                    self.helper_bubble_text = "no such palette!".to_owned();
                     self.push_helper_line(
                         HelperLogKind::Sys,
                         format!("[?] Unknown palette '{query}' (available: {loaded})"),
@@ -5742,7 +5617,6 @@ impl BoringShell {
             }
         };
         self.record_palette_or_biome_in_settings(now_ms);
-        self.helper_bubble_text = format!("palette: {chosen}!");
         self.push_helper_line(HelperLogKind::Ok, format!("[OK] palette -> {chosen}"));
     }
 
@@ -5762,13 +5636,11 @@ impl BoringShell {
                 } else {
                     "palette"
                 };
-                self.helper_bubble_text = format!("ooh, {id}!");
                 self.push_helper_line(HelperLogKind::Ok, format!("[OK] {label} -> {id}"));
                 return;
             }
             Some(query) => {
                 if !self.buddy_installed {
-                    self.helper_bubble_text = "boring mode!".to_owned();
                     self.push_helper_line(
                         HelperLogKind::Sys,
                         format!(
@@ -5799,7 +5671,6 @@ impl BoringShell {
                     } else {
                         format!("loaded: {}", loaded_biomes.join(", "))
                     };
-                    self.helper_bubble_text = "no such biome!".to_owned();
                     self.push_helper_line(
                         HelperLogKind::Sys,
                         format!("[?] Unknown biome '{query}' ({detail})"),
@@ -5809,7 +5680,6 @@ impl BoringShell {
             }
         };
         self.record_palette_or_biome_in_settings(now_ms);
-        self.helper_bubble_text = format!("ooh, {chosen}!");
         self.push_helper_line(HelperLogKind::Ok, format!("[OK] biome -> {chosen}"));
     }
 
@@ -5827,7 +5697,6 @@ impl BoringShell {
             }
             Some("picker" | "customize" | "customizer" | "open") => {
                 if !self.buddy_installed {
-                    self.helper_bubble_text = "boring mode!".to_owned();
                     self.push_helper_line(
                         HelperLogKind::Sys,
                         "[?] Buddy Picker requires owo-buddy installed",
@@ -5837,10 +5706,7 @@ impl BoringShell {
                 if self.effective_display_mode() != DisplayMode::Fun {
                     let _ = self.set_display_mode_recorded(DisplayMode::Fun, now_ms);
                 }
-                self.close_all_overlays();
-                self.buddy_picker_target = Some(BuddyPickerTarget::Helper);
-                self.buddy_picker_tab = BuddyPickerTab::Buddy;
-                self.buddy_picker_idx = self.current_buddy_picker_active_index();
+                self.open_buddy_picker(BuddyPickerTarget::Helper, BuddyPickerTab::Buddy);
                 self.push_helper_line(HelperLogKind::Ok, "[OK] opened Buddy Picker");
                 return;
             }
@@ -5852,7 +5718,6 @@ impl BoringShell {
                         || s.title.to_ascii_lowercase().contains(&norm)
                 }) {
                     self.left_rail.habitat_mut().set_helper_buddy_id(&spec.id);
-                    self.left_rail.habitat_mut().thought = format!("hi, i'm {}!", spec.id);
                 } else {
                     if !is_slash && self.can_route_to_helper_brain() {
                         self.queue_helper_agent_request(raw_cmd);
@@ -5869,7 +5734,6 @@ impl BoringShell {
                     } else {
                         format!("loaded: {}", loaded.join(", "))
                     };
-                    self.helper_bubble_text = "no such buddy!".to_owned();
                     self.push_helper_line(
                         HelperLogKind::Sys,
                         format!("[?] Unknown buddy '{name}' ({detail})"),
@@ -5882,12 +5746,17 @@ impl BoringShell {
         self.pending_buddy_actions.push(BuddyShellAction::Select {
             buddy_id: active.clone(),
         });
-        self.helper_bubble_text = format!("hi, i'm {active}!");
+        self.queue_mux_buddy_event(
+            "mux.action",
+            &format!("species:{active}"),
+            None,
+            None,
+            now_ms,
+        );
         self.push_helper_line(HelperLogKind::Ok, format!("[OK] helper buddy -> {active}"));
     }
 
     fn execute_helper_unknown(&mut self, cmd: &str) {
-        self.helper_bubble_text = "try /help!".to_owned();
         self.push_helper_line(
             HelperLogKind::Sys,
             format!(
@@ -5936,7 +5805,6 @@ impl BoringShell {
             self.helper_lines.pop();
         }
         self.helper_thinking_request_id = Some(request_id);
-        self.helper_bubble_text = "thinking...".to_owned();
         self.push_helper_line(HelperLogKind::Sys, HELPER_THINKING_LINE);
         if self.is_helper_brain_buddy_active() {
             let sessions: Vec<Value> = self
@@ -6317,9 +6185,9 @@ impl BoringShell {
             .with_cmd_held(self.left_rail.cmd_held)
             .with_modals(self.top_bar.auth_popover_open, self.settings.is_open)
             .with_overlay_flags(
-                self.command_palette_open,
-                self.helper_modal_open,
-                self.session_picker_open,
+                self.is_command_palette_open(),
+                self.is_helper_modal_open(),
+                self.is_session_picker_open(),
                 self.monitor_wire.mode() == MonitorOverlay::Monitor,
                 self.monitor_wire.mode() == MonitorOverlay::WireInspector,
             )
@@ -6417,15 +6285,17 @@ impl BoringShell {
             .append_popover_scene(tx, pop_y, tw, pop_h, theme, scene, hit_rects);
 
         // Left Rail Right-Click Context Menu (`Z_POPOVER`)
-        if let Some(ref menu) = self.left_rail_context_menu {
+        if let Some(menu) = self.left_rail_context_menu() {
             self.append_left_rail_context_menu(w, h, theme, menu, scene, hit_rects);
         }
 
-        let any_modal_open = self.command_palette_open
-            || self.helper_modal_open
-            || self.session_picker_open
-            || self.buddy_picker_target.is_some()
-            || self.right_panel.open_ticket_idx.is_some()
+        let any_modal_open = matches!(
+            self.active_overlay,
+            ActiveOverlay::CommandPalette
+                | ActiveOverlay::HelperModal
+                | ActiveOverlay::SessionPicker
+                | ActiveOverlay::BuddyPicker(_)
+        ) || self.right_panel.open_ticket_idx.is_some()
             || self.monitor_wire.mode() != MonitorOverlay::Closed
             || self.settings.is_open;
         if any_modal_open {
@@ -6434,22 +6304,22 @@ impl BoringShell {
         }
 
         // 1. Overgrown Command Palette (Cmd+K, 17-modal-command-palette.png)
-        if self.command_palette_open {
+        if self.is_command_palette_open() {
             self.append_command_palette_modal(w, h, theme, now_ms, scene, hit_rects);
         }
 
         // 2. Overgrown Master OwO Helper Hallway (Cmd+K x2, 18-modal-helper-hallway.png)
-        if self.helper_modal_open {
+        if self.is_helper_modal_open() {
             self.append_helper_modal(w, h, theme, now_ms, scene, hit_rects);
         }
 
         // 3. Overgrown New OwO Session Picker (Cmd+N x2 / Cmd+P, 19-modal-session-picker.png core v2)
-        if self.session_picker_open {
+        if self.is_session_picker_open() {
             self.append_session_picker_modal(w, h, theme, now_ms, scene, hit_rects);
         }
 
         // 4. Overgrown 456px Buddy Customizer (23/23b/23c-modal-buddy-*.png, Fun mode only)
-        if self.buddy_picker_target.is_some() && theme.mode == DisplayMode::Fun {
+        if self.buddy_picker_open() && theme.mode == DisplayMode::Fun {
             self.append_buddy_customizer_modal(w, h, theme, now_ms, scene, hit_rects);
         }
 
@@ -6596,7 +6466,6 @@ impl BoringShell {
         if let Some(folder) = tid
             .strip_prefix("folder_hdr_")
             .or_else(|| tid.strip_prefix("folder_delete_"))
-            .or_else(|| tid.strip_prefix("folder_del_"))
             .or_else(|| tid.strip_prefix("folder_empty_"))
         {
             if let Some(found) = self
@@ -6784,10 +6653,10 @@ impl BoringShell {
             }
             ContextMenuAction::CustomizeBuddy(sid) => {
                 if self.effective_display_mode() == DisplayMode::Fun {
-                    self.close_all_overlays();
-                    self.buddy_picker_target = Some(BuddyPickerTarget::Session(sid.clone()));
-                    self.buddy_picker_tab = BuddyPickerTab::Buddy;
-                    self.buddy_picker_idx = self.current_buddy_picker_active_index();
+                    self.open_buddy_picker(
+                        BuddyPickerTarget::Session(sid.clone()),
+                        BuddyPickerTab::Buddy,
+                    );
                 }
                 format!("ctx_menu:customize_buddy:{sid}")
             }
@@ -7676,37 +7545,44 @@ impl BoringShell {
                 },
             );
 
-            let bubble_txt = &self.helper_bubble_text;
-            let bubble_w = ((bubble_txt.len() as f64) * 5.8 + 16.0).clamp(80.0, 176.0);
-            let bubble_x = (buddy_x + 20.0 - bubble_w * 0.5)
-                .clamp(hallway_rect.x + 8.0, hallway_rect.right() - bubble_w - 8.0);
-            let bubble_y = hallway_rect.y + 10.0;
-            scene.push_quad(
-                SceneQuad::new(
-                    "helper_hallway_bubble",
-                    "decoration",
-                    bubble_x,
-                    bubble_y,
-                    bubble_w,
-                    18.0,
-                    ColorRgba::rgba(11, 13, 18, 232),
-                )
-                .with_border(t.accent, 1.0)
-                .with_z_layer(Z_MODAL + 2),
-            );
-            scene.push_text(SceneText {
-                id: "helper_hallway_bubble_txt".into(),
-                x: bubble_x + 4.0,
-                y: bubble_y + 2.0,
-                width: bubble_w - 8.0,
-                height: 14.0,
-                text: bubble_txt.clone(),
-                font_size: 9.0,
-                bold: true,
-                color: t.text,
-                align: TextAlign::Center,
-                z_layer: Z_MODAL + 2,
-            });
+            if let Some(bubble_txt) = hab
+                .bubble()
+                .text
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let bubble_w = ((bubble_txt.len() as f64) * 5.8 + 16.0).clamp(80.0, 176.0);
+                let bubble_x = (buddy_x + 20.0 - bubble_w * 0.5)
+                    .clamp(hallway_rect.x + 8.0, hallway_rect.right() - bubble_w - 8.0);
+                let bubble_y = hallway_rect.y + 10.0;
+                scene.push_quad(
+                    SceneQuad::new(
+                        "helper_hallway_bubble",
+                        "decoration",
+                        bubble_x,
+                        bubble_y,
+                        bubble_w,
+                        18.0,
+                        ColorRgba::rgba(11, 13, 18, 232),
+                    )
+                    .with_border(t.accent, 1.0)
+                    .with_z_layer(Z_MODAL + 2),
+                );
+                scene.push_text(SceneText {
+                    id: "helper_hallway_bubble_txt".into(),
+                    x: bubble_x + 4.0,
+                    y: bubble_y + 2.0,
+                    width: bubble_w - 8.0,
+                    height: 14.0,
+                    text: bubble_txt.to_owned(),
+                    font_size: 9.0,
+                    bold: true,
+                    color: t.text,
+                    align: TextAlign::Center,
+                    z_layer: Z_MODAL + 2,
+                });
+            }
 
             if let Some((ref anim_name, _)) = self.helper_named_anim {
                 let anim_lbl = format!("anim: {anim_name}");
@@ -7936,7 +7812,7 @@ impl BoringShell {
             }
         }
         let start = visual_rows.len().saturating_sub(max_lines);
-        let ok_color = if theme.palette_id == "paper-light" {
+        let ok_color = if is_light_theme(theme) {
             ColorRgba::rgb(0x15, 0x80, 0x3d)
         } else {
             ColorRgba::rgb(0x86, 0xef, 0xac)
@@ -8652,7 +8528,7 @@ impl BoringShell {
                                   sub: String| {
                 let bg = if is_active {
                     ColorRgba::rgba(255, 255, 255, 16)
-                } else if theme.palette_id == "paper-light" {
+                } else if is_light_theme(theme) {
                     t.panel_2
                 } else {
                     ColorRgba::rgba(0, 0, 0, 72)
@@ -9091,7 +8967,7 @@ impl BoringShell {
                 let card_id = format!("session_picker_core_{}", tpl.id);
                 let bg = if is_active {
                     ColorRgba::rgba(255, 255, 255, 16)
-                } else if theme.palette_id == "paper-light" {
+                } else if is_light_theme(theme) {
                     t.panel_2
                 } else {
                     ColorRgba::rgba(0, 0, 0, 72)
@@ -10072,13 +9948,7 @@ impl BoringShell {
         };
         let mut hit_rects = Vec::with_capacity(128);
 
-        // Layer 0 (`Z_BACKDROP`): Custom Backdrop slot + living pixel biome backdrop (Fun ONLY).
-        if let Some(backdrop) =
-            self.slots[MuxSlotId::Backdrop as usize].sync_frame(now_ms, theme.mode)?
-        {
-            scene.quads.extend(backdrop.quads);
-            scene.sprites.extend(backdrop.sprites);
-        }
+        // Layer 0 (`Z_BACKDROP`): Living pixel biome backdrop (Fun ONLY).
         if is_fun {
             biome_art::append_biome_backdrop(
                 &mut scene,
@@ -10100,16 +9970,12 @@ impl BoringShell {
             &mut hit_rects,
         );
 
-        // Layer 2 (`Z_CHROME_ORNAMENT`): Chrome & Habitat slots + Fun-mode biome frame ornaments.
+        // Layer 2 (`Z_CHROME_ORNAMENT`): Habitat slot + Fun-mode biome frame ornaments.
         let buddy_gear = self.mux_buddy_gear();
-        for (slot_offset, slot) in self.slots[1..].iter_mut().enumerate() {
-            let is_habitat = slot_offset + 1 == MuxSlotId::HabitatStrip as usize;
-            if is_habitat && !self.buddy_enabled {
-                continue;
-            }
-            if let Some(mut desc) = slot.sync_frame(now_ms, theme.mode)? {
+        if self.buddy_enabled {
+            if let Some(mut desc) = self.habitat_slot.sync_frame(now_ms, theme.mode)? {
                 let has_shm_quad = desc.quads.iter().any(|q| q.kind == "shm_quad");
-                if is_habitat && !has_shm_quad {
+                if !has_shm_quad {
                     // Ambient Fun mode (no active SHM minigame): sync `buddy_ambient_sprite`
                     // directly with `left_rail.rs`'s live roaming, hopping, flipping,
                     // 16-species `habitat_buddy_sprite` so the pet runs around & responds to
@@ -10192,7 +10058,7 @@ impl BoringShell {
                         );
                     }
                 } else {
-                    let replaces_buddy = is_habitat && (has_shm_quad || !desc.sprites.is_empty());
+                    let replaces_buddy = has_shm_quad || !desc.sprites.is_empty();
                     if replaces_buddy {
                         scene.sprites.retain(|s| {
                             s.id != "habitat_buddy_sprite"
@@ -10262,8 +10128,130 @@ impl BoringShell {
             apply_click_bounce_postpass(&mut scene, &self.click_bounces, now_ms);
         }
 
+        self.last_hit_rects = hit_rects.clone();
+        self.last_hit_rects_fingerprint =
+            Some(self.hit_rects_fingerprint(logical_width, logical_height));
         let canonical_rects = normalize_canonical_rects(hit_rects);
         Ok((scene, canonical_rects))
+    }
+
+    /// Number of times `inject_batch_in_viewport` had to rebuild hit rects instead of
+    /// reusing the cached `last_hit_rects` from `build_scene` or skipping non-pointer events.
+    #[must_use]
+    pub const fn hit_rect_rebuild_count(&self) -> u64 {
+        self.hit_rect_rebuilds
+    }
+
+    fn hit_rects_fingerprint(&self, logical_width: u32, logical_height: u32) -> u64 {
+        struct Fnv(u64);
+        impl Fnv {
+            fn u64(&mut self, v: u64) {
+                self.0 ^= v;
+                self.0 = self.0.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+            fn bytes(&mut self, bs: &[u8]) {
+                self.u64(bs.len() as u64);
+                for &b in bs {
+                    self.u64(u64::from(b));
+                }
+            }
+        }
+        let mut h = Fnv(0xcbf2_9ce4_8422_2325);
+        h.u64(u64::from(logical_width));
+        h.u64(u64::from(logical_height));
+        h.u64(self.effective_display_mode() as u64);
+        h.u64(u64::from(self.buddy_installed));
+        h.u64(u64::from(self.live_workspace));
+        match &self.active_overlay {
+            ActiveOverlay::None => h.u64(0),
+            ActiveOverlay::CommandPalette => h.u64(1),
+            ActiveOverlay::HelperModal => h.u64(2),
+            ActiveOverlay::SessionPicker => h.u64(3),
+            ActiveOverlay::BuddyPicker(_) => h.u64(4),
+            ActiveOverlay::LeftRailContextMenu(m) => {
+                h.u64(5);
+                h.u64(m.anchor_x.to_bits());
+                h.u64(m.anchor_y.to_bits());
+            }
+        }
+        h.u64(self.buddy_picker_tab as u64);
+        h.u64(self.buddy_picker_idx as u64);
+        h.u64(u64::from(self.top_bar.auth_popover_open));
+        h.u64(u64::from(self.top_bar.palette_popover_open));
+        h.bytes(self.top_bar.active_auth_provider_id.as_bytes());
+        h.u64(self.top_bar.auth_providers.len() as u64);
+        h.u64(u64::from(self.top_bar.pending_handoff.is_some()));
+        h.u64(u64::from(self.settings.is_open));
+        h.bytes(self.settings.active_category().as_bytes());
+        h.u64(self.settings.scroll_offset() as u64);
+        h.bytes(self.settings.search_query().as_bytes());
+        h.u64(u64::from(self.settings.has_active_edit()));
+        h.u64(self.settings.history().len() as u64);
+        h.u64(self.monitor_wire.mode() as u64);
+        h.u64(self.monitor_wire.wire_scroll_offset() as u64);
+        h.u64(self.monitor_wire.wire_frames().len() as u64);
+        h.bytes(self.monitor_wire.wire_filter().as_bytes());
+        h.u64(u64::from(self.right_panel.is_open));
+        h.u64(self.right_panel.active_tab as u64);
+        h.u64(self.right_panel.open_ticket_idx.map_or(u64::MAX, |i| i as u64));
+        h.u64(self.right_panel.tickets.len() as u64);
+        h.u64(self.right_panel.dictations.len() as u64);
+        h.u64(self.right_panel.artifacts.len() as u64);
+        h.u64(self.right_panel.scroll_offset_px().to_bits());
+        h.bytes(self.left_rail.active_session_id().as_bytes());
+        h.u64(self.left_rail.sessions().len() as u64);
+        for s in self.left_rail.sessions() {
+            h.bytes(s.id.as_bytes());
+            h.bytes(s.folder.as_bytes());
+            h.u64(u64::from(s.disconnected));
+        }
+        h.u64(self.left_rail.folders().len() as u64);
+        for f in self.left_rail.folders() {
+            h.bytes(f.id.as_bytes());
+            h.u64(u64::from(f.collapsed));
+        }
+        h.u64(u64::from(self.settings.buddy_enabled()));
+        h.u64(self.left_rail.scroll_offset_px().to_bits());
+        h.u64(u64::from(self.left_rail.inline_edit().is_some()));
+        let hab = self.left_rail.habitat();
+        h.u64(hab.x.to_bits());
+        h.u64(hab.hop_y.to_bits());
+        h.u64(u64::from(hab.is_alert));
+        if let Some(ref sid) = hab.alert_session_id {
+            h.bytes(sid.as_bytes());
+        }
+        h.u64(u64::from(hab.bubble().text.is_some()));
+        h.u64(u64::from(self.left_rail.dragged_session_id().is_some()));
+        h.bytes(self.command_palette_query.as_bytes());
+        h.u64(self.command_palette_scroll as u64);
+        match self.session_picker_preset_creator.as_ref() {
+            None => h.u64(0),
+            Some(c) => {
+                h.u64(1);
+                h.u64(c.ws_mode_idx as u64);
+                h.u64(c.focused as u64);
+                h.u64(u64::from(c.error.is_some()));
+            }
+        }
+        h.u64(self.custom_session_presets.len() as u64);
+        if let Some(hov) = self
+            .hovered_id
+            .as_deref()
+            .filter(|id| id.starts_with("folder_hdr_") || id.starts_with("folder_delete_"))
+        {
+            h.bytes(hov.as_bytes());
+        }
+        let screen = self.terminal.screen();
+        let (cr, cc) = screen.cursor();
+        h.u64(u64::from(cr));
+        h.u64(u64::from(cc));
+        h.u64(u64::from(screen.cols()));
+        h.u64(u64::from(screen.rows()));
+        h.u64(screen.scrollback_len() as u64);
+        h.u64(self.terminal.scroll_offset() as u64);
+        h.u64(u64::from(screen.in_alternate_screen()));
+        h.u64(u64::from(self.terminal.is_attached()));
+        h.0
     }
 
     /// Captures the Variant `#16` shell through [`HeadlessMuxHost::capture_scene`],
@@ -10337,14 +10325,24 @@ impl BoringShell {
         let mut dispatched = Vec::with_capacity(batch.events.len());
         for event in &batch.events {
             let grid_before = self.terminal_grid_for_current_state(logical_width, logical_height);
-            let rects = self.build_hit_rects(logical_width, logical_height);
-            dispatched.push(self.dispatch_event(
-                event,
-                &rects,
-                clock,
-                logical_width,
-                logical_height,
-            )?);
+            let outcome = if event_needs_hit_rects(event) {
+                let fp = self.hit_rects_fingerprint(logical_width, logical_height);
+                let rects = if self.last_hit_rects_fingerprint == Some(fp)
+                    && !self.last_hit_rects.is_empty()
+                {
+                    std::mem::take(&mut self.last_hit_rects)
+                } else {
+                    self.hit_rect_rebuilds = self.hit_rect_rebuilds.saturating_add(1);
+                    self.build_hit_rects(logical_width, logical_height)
+                };
+                let res = self.dispatch_event(event, &rects, clock, logical_width, logical_height);
+                self.last_hit_rects = rects;
+                self.last_hit_rects_fingerprint = Some(fp);
+                res?
+            } else {
+                self.dispatch_event(event, &[], clock, logical_width, logical_height)?
+            };
+            dispatched.push(outcome);
             let grid_after = self.terminal_grid_for_current_state(logical_width, logical_height);
             if grid_after != grid_before {
                 let _ = self.sync_terminal_grid_for_viewport(logical_width, logical_height);
@@ -10357,10 +10355,10 @@ impl BoringShell {
             focused_id: self.focused_id.clone(),
             monitor_overlay: self.monitor_wire.mode(),
             settings_open: self.settings.is_open,
-            command_palette_open: self.command_palette_open,
-            helper_modal_open: self.helper_modal_open,
-            session_picker_open: self.session_picker_open,
-            buddy_picker_open: self.buddy_picker_target.is_some(),
+            command_palette_open: self.is_command_palette_open(),
+            helper_modal_open: self.is_helper_modal_open(),
+            session_picker_open: self.is_session_picker_open(),
+            buddy_picker_open: self.buddy_picker_open(),
             ticket_modal_open: self.right_panel.open_ticket_idx.is_some(),
             auth_popover_open: self.top_bar.auth_popover_open,
             right_panel_open: self.right_panel.is_open,
@@ -10561,9 +10559,8 @@ impl BoringShell {
                 count,
                 target_id,
             } => {
-                let resolved_tid = target_id.as_deref().map(resolve_legacy_target_alias);
                 let refreshed_rects;
-                let active_rects = if let Some(ref tid) = resolved_tid {
+                let active_rects = if let Some(ref tid) = target_id {
                     if tid.starts_with("folder_delete_") && !rects.iter().any(|r| r.id == *tid) {
                         self.hovered_id = Some(tid.clone());
                         refreshed_rects = self.build_hit_rects(logical_width, logical_height);
@@ -10578,7 +10575,7 @@ impl BoringShell {
                     active_rects,
                     *x,
                     *y,
-                    resolved_tid.as_deref(),
+                    target_id.as_deref(),
                 )?;
                 let hit = hit_test_interactive(active_rects, pt.0, pt.1).map(|r| r.id.clone());
                 let is_primary = matches!(button.as_deref(), None | Some("left"));
@@ -10588,42 +10585,44 @@ impl BoringShell {
                 let mut action = format!("pointer_click:x{count}");
                 if is_secondary {
                     self.set_focused_panel(None);
-                    self.top_bar.close_popovers();
                     if let Some(ctx_target) = self.resolve_left_rail_context_target(hit.as_deref())
                     {
                         let _ = self.left_rail.cancel_inline_edit();
-                        self.left_rail_context_menu = Some(LeftRailContextMenu {
-                            target: ctx_target,
-                            anchor_x: pt.0,
-                            anchor_y: pt.1,
-                        });
+                        self.close_all_overlays();
+                        self.active_overlay =
+                            ActiveOverlay::LeftRailContextMenu(LeftRailContextMenu {
+                                target: ctx_target,
+                                anchor_x: pt.0,
+                                anchor_y: pt.1,
+                            });
                         action = "pointer_click:right->context_menu".to_owned();
                     } else {
-                        self.left_rail_context_menu = None;
+                        let _ = self.take_left_rail_context_menu();
+                        self.top_bar.close_popovers();
                         action = "pointer_click:right->dismiss".to_owned();
                     }
                 } else if is_primary {
                     // Mouse click clears keyboard panel focus ring per Variant #16 spec.
                     self.set_focused_panel(None);
                     self.focused_id.clone_from(&hit);
-                    if let Some(menu) = self.left_rail_context_menu.clone() {
+                    if let Some(menu) = self.left_rail_context_menu().cloned() {
                         if let Some(ref target) = hit {
                             if let Some(item) = self
                                 .left_rail_context_menu_items(&menu)
                                 .into_iter()
                                 .find(|i| i.id == *target)
                             {
-                                self.left_rail_context_menu = None;
+                                let _ = self.take_left_rail_context_menu();
                                 action = self.execute_left_rail_context_action(item.action, now);
                             } else if target == "left_rail_context_menu" {
                                 action = "click:context_menu_frame".to_owned();
                             } else {
-                                self.left_rail_context_menu = None;
+                                let _ = self.take_left_rail_context_menu();
                                 self.top_bar.close_popovers();
                                 action = "click:context_menu->dismiss".to_owned();
                             }
                         } else {
-                            self.left_rail_context_menu = None;
+                            let _ = self.take_left_rail_context_menu();
                             self.top_bar.close_popovers();
                             action = "click:context_menu->dismiss".to_owned();
                         }
@@ -10683,9 +10682,7 @@ impl BoringShell {
                 button,
                 target_id,
             } => {
-                let resolved_tid = target_id.as_deref().map(resolve_legacy_target_alias);
-                let pt =
-                    InputInjector::resolve_target_point(rects, *x, *y, resolved_tid.as_deref())?;
+                let pt = InputInjector::resolve_target_point(rects, *x, *y, target_id.as_deref())?;
                 let hit = hit_test_interactive(rects, pt.0, pt.1).map(|r| r.id.clone());
                 clock.sleep(Duration::from_millis(*duration_ms));
                 let _ = self.poll_pending_chords(clock.now_ms());
@@ -10725,9 +10722,7 @@ impl BoringShell {
                 button,
                 target_id,
             } => {
-                let resolved_tid = target_id.as_deref().map(resolve_legacy_target_alias);
-                let pt =
-                    InputInjector::resolve_target_point(rects, *x, *y, resolved_tid.as_deref())?;
+                let pt = InputInjector::resolve_target_point(rects, *x, *y, target_id.as_deref())?;
                 let hit = hit_test_interactive(rects, pt.0, pt.1).map(|r| r.id.clone());
                 let is_primary = matches!(button.as_deref(), None | Some("left"));
                 let now = clock.now_ms();
@@ -10735,7 +10730,6 @@ impl BoringShell {
                 self.set_focused_panel(None);
                 self.focused_id.clone_from(&hit);
                 self.helper_selecting = false;
-                self.ctx_agent_selecting = false;
                 self.terminal_mouse_button_down = None;
 
                 let over_term_vp = hit.as_deref().is_some_and(|tid| {
@@ -10744,10 +10738,10 @@ impl BoringShell {
                 });
                 self.pending_hyperlink_open = None;
                 self.link_press = if is_primary
+                    && self.cmd_held()
                     && !self.shift_held
                     && over_term_vp
                     && !self.any_overlay_open()
-                    && (!self.terminal.screen().mouse_reporting_enabled() || self.cmd_held())
                 {
                     self.terminal
                         .viewport_point_to_grid_cell(
@@ -10766,7 +10760,6 @@ impl BoringShell {
                     && self.terminal.screen().mouse_reporting_enabled()
                 {
                     let _ = self.left_rail.cancel_inline_edit();
-                    self.right_panel.ctx_agent_focused = false;
                     self.terminal_select_anchor = None;
                     self.terminal.clear_selection();
                     self.focused_id = Some("terminal_viewport".to_owned());
@@ -10790,9 +10783,6 @@ impl BoringShell {
                     self.terminal_select_anchor = None;
                     self.terminal.clear_selection();
                     if let Some(ref tid) = hit {
-                        if tid != "ctx_agent_input" {
-                            self.right_panel.ctx_agent_focused = false;
-                        }
                         if let Some(sid) = tid.strip_prefix("session_close_") {
                             if !self.any_overlay_open() && self.left_rail.sessions().len() > 1 {
                                 self.active_hold_delete = Some(ActiveHoldDelete {
@@ -10810,7 +10800,7 @@ impl BoringShell {
                         {
                             self.wire_scrub_dragging = true;
                             self.scrub_wire_track_at(rects, pt.0);
-                        } else if tid == "session_picker_name_input" && self.session_picker_open {
+                        } else if tid == "session_picker_name_input" && self.is_session_picker_open() {
                             let (_, text_rect) =
                                 self.session_picker_name_geometry((logical_width, logical_height));
                             let (vrow, vcol, max_cols) = text_editor_point_to_visual(
@@ -10829,7 +10819,7 @@ impl BoringShell {
                             );
                             self.session_picker_name_selecting = true;
                             self.focused_id = Some("session_picker_name_input".to_owned());
-                        } else if tid == "helper_input" && self.helper_modal_open {
+                        } else if tid == "helper_input" && self.is_helper_modal_open() {
                             self.helper_focused_chip = None;
                             let (_, _, text_rect, _) =
                                 self.helper_input_geometry((logical_width, logical_height));
@@ -10845,35 +10835,15 @@ impl BoringShell {
                                 .click_at(vrow, vcol, max_cols, self.shift_held);
                             self.helper_selecting = true;
                             self.focused_id = Some("helper_input".to_owned());
-                        } else if tid == "ctx_agent_input"
-                            && !self.any_overlay_open()
-                            && self.right_panel.is_open
-                            && self.right_panel.ctx_agent.is_some()
-                        {
-                            let _ = self.left_rail.cancel_inline_edit();
-                            self.right_panel.ctx_agent_focused = true;
-                            self.focused_id = Some("ctx_agent_input".to_owned());
-                            if let Some(rp_rect) =
-                                self.right_panel_rect((logical_width, logical_height))
-                            {
-                                if let Some((vrow, vcol, max_cols)) =
-                                    self.right_panel.ctx_agent_point_to_visual(rp_rect, pt)
-                                {
-                                    if let Some(agent) = self.right_panel.ctx_agent.as_mut() {
-                                        agent.draft.click_at(vrow, vcol, max_cols, self.shift_held);
-                                    }
-                                    self.ctx_agent_selecting = true;
-                                }
-                            }
                         } else if over_term_vp && !self.any_overlay_open() {
                             let _ = self.left_rail.cancel_inline_edit();
-                            let pane = self.terminal_pane_rect((logical_width, logical_height));
-                            self.terminal_select_anchor =
-                                self.terminal.viewport_point_to_cell(pane, pt);
+                            if self.link_press.is_none() {
+                                let pane = self.terminal_pane_rect((logical_width, logical_height));
+                                self.terminal_select_anchor =
+                                    self.terminal.viewport_point_to_cell(pane, pt);
+                            }
                             self.focused_id = Some("terminal_viewport".to_owned());
                         }
-                    } else {
-                        self.right_panel.ctx_agent_focused = false;
                     }
                 }
                 Ok(DispatchedInput {
@@ -10904,7 +10874,7 @@ impl BoringShell {
                 {
                     self.scrub_wire_track_at(rects, *x);
                 }
-                if self.session_picker_name_selecting && self.session_picker_open {
+                if self.session_picker_name_selecting && self.is_session_picker_open() {
                     let (_, text_rect) =
                         self.session_picker_name_geometry((logical_width, logical_height));
                     let (vrow, vcol, max_cols) = text_editor_point_to_visual(
@@ -10918,7 +10888,7 @@ impl BoringShell {
                     self.session_picker_name_editor
                         .drag_to(vrow, vcol, max_cols);
                 }
-                if self.helper_selecting && self.helper_modal_open {
+                if self.helper_selecting && self.is_helper_modal_open() {
                     let (_, _, text_rect, _) =
                         self.helper_input_geometry((logical_width, logical_height));
                     let (vrow, vcol, max_cols) = text_editor_point_to_visual(
@@ -10930,18 +10900,6 @@ impl BoringShell {
                         (*x, *y),
                     );
                     self.helper_editor.drag_to(vrow, vcol, max_cols);
-                }
-                if self.ctx_agent_selecting && self.ctx_agent_input_active() {
-                    if let Some(rp_rect) = self.right_panel_rect((logical_width, logical_height)) {
-                        if let Some((vrow, vcol, max_cols)) = self
-                            .right_panel
-                            .ctx_agent_point_to_visual(rp_rect, (*x, *y))
-                        {
-                            if let Some(agent) = self.right_panel.ctx_agent.as_mut() {
-                                agent.draft.drag_to(vrow, vcol, max_cols);
-                            }
-                        }
-                    }
                 }
                 if let Some(anchor) = self.terminal_select_anchor {
                     let pane = self.terminal_pane_rect((logical_width, logical_height));
@@ -10988,7 +10946,7 @@ impl BoringShell {
                         }
                     }
                 }
-                if self.command_palette_open {
+                if self.is_command_palette_open() {
                     if let Some(action_id) = hit
                         .as_deref()
                         .and_then(|h| h.strip_prefix("cmd_palette_item_"))
@@ -11025,7 +10983,6 @@ impl BoringShell {
                 self.wire_scrub_dragging = false;
                 self.helper_selecting = false;
                 self.session_picker_name_selecting = false;
-                self.ctx_agent_selecting = false;
                 self.pending_hyperlink_open = None;
                 let pressed = self.link_press.take();
                 if let Some(ref start) = pressed {
@@ -11037,8 +10994,14 @@ impl BoringShell {
                             matches!(id, "terminal_viewport" | "terminal_pane")
                                 || id.starts_with("term_link_")
                         })
-                        && self.terminal.viewport_point_to_grid_cell(pane, (*x, *y))
-                            == Some((start.row, start.col))
+                        && self
+                            .terminal
+                            .viewport_point_to_grid_cell(pane, (*x, *y))
+                            .is_some_and(|up_cell| {
+                                self.terminal
+                                    .screen()
+                                    .same_link_target((start.row, start.col), up_cell)
+                            })
                         && self.link_at(start.row, start.col).as_ref() == Some(start)
                     {
                         self.pending_hyperlink_open = Some(start.clone());
@@ -11167,7 +11130,7 @@ impl BoringShell {
                     } else {
                         -1
                     };
-                    if self.command_palette_open {
+                    if self.is_command_palette_open() {
                         let max_scroll = self
                             .filtered_command_palette_items()
                             .len()
@@ -11186,12 +11149,7 @@ impl BoringShell {
                     } else if self.monitor_wire.mode() == MonitorOverlay::WireInspector {
                         let offset = self.monitor_wire.scroll_wire_frames_by(-lines);
                         action = format!("scroll:wire_inspector={offset}");
-                    } else if self.helper_modal_open
-                        || self.session_picker_open
-                        || self.buddy_picker_target.is_some()
-                        || self.right_panel.open_ticket_idx.is_some()
-                        || self.monitor_wire.mode() != MonitorOverlay::Closed
-                    {
+                    } else if self.any_overlay_open() {
                         action = "scroll:blocked_by_modal".to_owned();
                     } else {
                         let layout = compute_v16_layout(
@@ -11215,36 +11173,88 @@ impl BoringShell {
                                 .scroll_by_px(delta_px, Rect::new(rp[0], rp[1], rp[2], rp[3]));
                             action = format!("scroll:right_panel={offset:.1}");
                         } else if point_in_v16_rect(layout.terminal, *x, *y) {
-                            if self.terminal.is_attached()
-                                && !self.shift_held
-                                && self.terminal.screen().mouse_reporting_enabled()
+                            if self.terminal_scroll_accum != 0.0
+                                && self.terminal_scroll_accum.signum() != dy.signum()
                             {
-                                let pane = Rect::new(
-                                    layout.terminal[0],
-                                    layout.terminal[1],
-                                    layout.terminal[2],
-                                    layout.terminal[3],
-                                );
-                                let btn = if lines > 0 {
-                                    TerminalMouseButton::WheelUp
-                                } else {
-                                    TerminalMouseButton::WheelDown
-                                };
-                                let mods = self.current_terminal_modifiers();
-                                if let Some(seq) = self.terminal.encode_viewport_mouse_with_mods(
-                                    pane,
-                                    (*x, *y),
-                                    btn,
-                                    TerminalMouseAction::Press,
-                                    mods,
-                                ) {
-                                    self.write_pty_or_mark_offline(&seq);
-                                    action = "scroll:pty_mouse".to_owned();
-                                }
+                                self.terminal_scroll_accum = 0.0;
+                            }
+                            self.terminal_scroll_accum += *dy;
+                            let nudged = self.terminal_scroll_accum
+                                + self.terminal_scroll_accum.signum() * 1e-9;
+                            let whole = nudged.trunc().clamp(-24.0, 24.0) as isize;
+                            if whole == 0 {
+                                action = "scroll:terminal_accum".to_owned();
                             } else {
-                                self.scroll_terminal(lines);
-                                action =
-                                    format!("scroll:terminal={}", self.terminal.scroll_offset());
+                                self.terminal_scroll_accum = (self.terminal_scroll_accum
+                                    - whole as f64)
+                                    .clamp(-1.0 + f64::EPSILON, 1.0 - f64::EPSILON);
+                                if self.terminal_scroll_accum.abs() < 1e-9 {
+                                    self.terminal_scroll_accum = 0.0;
+                                }
+                                let ticks = whole.unsigned_abs();
+                                if self.terminal.is_attached()
+                                    && !self.shift_held
+                                    && self.terminal.screen().mouse_reporting_enabled()
+                                {
+                                    let pane = Rect::new(
+                                        layout.terminal[0],
+                                        layout.terminal[1],
+                                        layout.terminal[2],
+                                        layout.terminal[3],
+                                    );
+                                    let btn = if whole > 0 {
+                                        TerminalMouseButton::WheelUp
+                                    } else {
+                                        TerminalMouseButton::WheelDown
+                                    };
+                                    let mods = self.current_terminal_modifiers();
+                                    let mut wrote = false;
+                                    for _ in 0..ticks {
+                                        if let Some(seq) = self
+                                            .terminal
+                                            .encode_viewport_mouse_with_mods(
+                                                pane,
+                                                (*x, *y),
+                                                btn,
+                                                TerminalMouseAction::Press,
+                                                mods,
+                                            )
+                                        {
+                                            self.write_pty_or_mark_offline(&seq);
+                                            wrote = true;
+                                        }
+                                    }
+                                    if wrote {
+                                        action = "scroll:pty_mouse".to_owned();
+                                    }
+                                } else if self.terminal.is_attached()
+                                    && !self.shift_held
+                                    && self.terminal.alternate_scroll_enabled()
+                                {
+                                    let tkey = if whole > 0 {
+                                        TerminalKey::ArrowUp
+                                    } else {
+                                        TerminalKey::ArrowDown
+                                    };
+                                    let mode = self.terminal.screen().term_mode();
+                                    if let Some(seq) = encode_key_event(
+                                        tkey,
+                                        TerminalModifiers::default(),
+                                        TerminalKeyEventKind::Press,
+                                        mode,
+                                    ) {
+                                        for _ in 0..ticks {
+                                            self.write_pty_or_mark_offline(&seq);
+                                        }
+                                        action = "scroll:alt_screen_arrows".to_owned();
+                                    }
+                                } else {
+                                    self.scroll_terminal(whole);
+                                    action = format!(
+                                        "scroll:terminal={}",
+                                        self.terminal.scroll_offset()
+                                    );
+                                }
                             }
                         }
                     }
@@ -11262,9 +11272,7 @@ impl BoringShell {
                 paths,
                 target_id,
             } => {
-                let resolved_tid = target_id.as_deref().map(resolve_legacy_target_alias);
-                let pt =
-                    InputInjector::resolve_target_point(rects, *x, *y, resolved_tid.as_deref())?;
+                let pt = InputInjector::resolve_target_point(rects, *x, *y, target_id.as_deref())?;
                 let (hit, action) = self.handle_dropped_files_with_rects(paths, pt, rects);
                 Ok(DispatchedInput {
                     timestamp_ms: clock.now_ms(),
@@ -11331,7 +11339,6 @@ impl BoringShell {
             h.strip_prefix("folder_hdr_")
                 .or_else(|| h.strip_prefix("folder_empty_"))
                 .or_else(|| h.strip_prefix("folder_delete_"))
-                .or_else(|| h.strip_prefix("folder_del_"))
         }) {
             return Some(DropTarget::IntoFolder(folder.to_owned()));
         }
@@ -11479,26 +11486,20 @@ impl BoringShell {
     }
 
     fn close_all_overlays(&mut self) {
+        self.active_overlay = ActiveOverlay::None;
         self.top_bar.close_popovers();
         self.settings.close();
-        self.command_palette_open = false;
         self.command_palette_query.clear();
         self.command_palette_selected_idx = 0;
         self.command_palette_scroll = 0;
-        self.helper_modal_open = false;
         self.helper_focused_chip = None;
         self.helper_selecting = false;
-        self.ctx_agent_selecting = false;
-        self.right_panel.ctx_agent_focused = false;
-        self.session_picker_open = false;
         self.session_picker_name_editor.clear();
         self.session_picker_name_selecting = false;
         self.session_picker_preset_creator = None;
         if self.focused_id.as_deref() == Some("session_picker_name_input") {
             self.focused_id = None;
         }
-        self.buddy_picker_target = None;
-        self.left_rail_context_menu = None;
         self.right_panel.close_ticket();
         self.monitor_wire.close();
         self.wire_scrub_dragging = false;
@@ -11508,7 +11509,7 @@ impl BoringShell {
     fn open_session_picker(&mut self) {
         let _ = self.left_rail.cancel_inline_edit();
         self.close_all_overlays();
-        self.session_picker_open = true;
+        self.active_overlay = ActiveOverlay::SessionPicker;
         self.session_picker_idx = 0;
         self.session_picker_name_editor.clear();
         self.session_picker_name_selecting = false;
@@ -11524,7 +11525,7 @@ impl BoringShell {
     }
 
     fn edit_session_preset(&mut self, id: &str) -> String {
-        if self.session_picker_open && self.session_picker_preset_creator.is_none() {
+        if self.is_session_picker_open() && self.session_picker_preset_creator.is_none() {
             if let Some(preset) = self.custom_session_presets.iter().find(|p| p.id == id) {
                 self.session_picker_preset_creator = Some(PresetCreatorDraft::edit(
                     preset,
@@ -11871,13 +11872,6 @@ impl BoringShell {
                 args: Vec::new(),
             });
         let now_ms = self.last_shell_now_ms;
-        self.pulse_buddy_reaction(
-            "reacting",
-            "waving",
-            Some("!"),
-            "fresh terminal ready!",
-            now_ms,
-        );
         self.queue_mux_buddy_event("mux.session_created", &title, Some(&id), None, now_ms);
         id
     }
@@ -11932,13 +11926,6 @@ impl BoringShell {
                 args: Vec::new(),
             });
         let now_ms = self.last_shell_now_ms;
-        self.pulse_buddy_reaction(
-            "reacting",
-            "waving",
-            Some("!"),
-            "fresh terminal ready!",
-            now_ms,
-        );
         self.queue_mux_buddy_event("mux.session_created", &title, Some(&id), None, now_ms);
         id
     }
@@ -12004,13 +11991,6 @@ impl BoringShell {
                 program: None,
                 args: Vec::new(),
             });
-        self.pulse_buddy_reaction(
-            "reacting",
-            "waving",
-            Some("!"),
-            "fresh terminal ready!",
-            now_ms,
-        );
         self.queue_mux_buddy_event("mux.session_created", &title, Some(&id), None, now_ms);
         id
     }
@@ -12065,13 +12045,6 @@ impl BoringShell {
                 program: None,
                 args: Vec::new(),
             });
-        self.pulse_buddy_reaction(
-            "reacting",
-            "waving",
-            Some("!"),
-            "fresh terminal ready!",
-            now_ms,
-        );
         self.queue_mux_buddy_event("mux.session_created", &id, Some(&id), None, now_ms);
         self.monitor_wire.record_wire_frame(
             now_ms,
@@ -12095,7 +12068,7 @@ impl BoringShell {
                 Some(trimmed.to_owned())
             }
         };
-        self.session_picker_open = false;
+        self.active_overlay = ActiveOverlay::None;
         self.session_picker_name_selecting = false;
         self.session_picker_preset_creator = None;
         if let Some(custom_id) = template_id.strip_prefix("custom-") {
@@ -12236,13 +12209,6 @@ impl BoringShell {
                 program: None,
                 args: Vec::new(),
             });
-        self.pulse_buddy_reaction(
-            "reacting",
-            "waving",
-            Some("!"),
-            "fresh terminal ready!",
-            now_ms,
-        );
         self.queue_mux_buddy_event(
             "mux.session_created",
             &display_name,
@@ -12263,7 +12229,7 @@ impl BoringShell {
     }
 
     fn execute_command_palette_action(&mut self, action_id: &str, now_ms: u64) -> String {
-        self.command_palette_open = false;
+        self.active_overlay = ActiveOverlay::None;
         self.command_palette_query.clear();
         self.command_palette_selected_idx = 0;
         self.command_palette_scroll = 0;
@@ -12312,7 +12278,7 @@ impl BoringShell {
             "open_session_picker" => self.apply_key_tap("p", &["cmd".into()], false, now_ms),
             "open_helper" => {
                 self.close_all_overlays();
-                self.helper_modal_open = true;
+                self.active_overlay = ActiveOverlay::HelperModal;
                 "cmd_palette:open_helper".to_owned()
             }
             "open_buddy_customizer" => {
@@ -12372,7 +12338,7 @@ impl BoringShell {
                     if is_double {
                         // Cancel deferred tap-1 cleanly (zero orphan session / zero stray PTY!).
                         self.pending_cmd_n_deadline = None;
-                        let was_open = self.session_picker_open;
+                        let was_open = self.is_session_picker_open();
                         if was_open {
                             self.close_all_overlays();
                         } else {
@@ -12384,12 +12350,12 @@ impl BoringShell {
                                 now_ms,
                             );
                         }
-                        return format!("chord:cmd+nx2->picker:{}", self.session_picker_open);
+                        return format!("chord:cmd+nx2->picker:{}", self.is_session_picker_open());
                     }
-                    if self.session_picker_open {
-                        self.session_picker_open = false;
-        self.session_picker_name_editor.clear();
-        self.session_picker_name_selecting = false;
+                    if self.is_session_picker_open() {
+                        self.active_overlay = ActiveOverlay::None;
+                        self.session_picker_name_editor.clear();
+                        self.session_picker_name_selecting = false;
                         self.pending_cmd_n_deadline = None;
                         self.clear_keycap_flash();
                         return "chord:cmd+n->picker_close".to_owned();
@@ -12400,20 +12366,20 @@ impl BoringShell {
                     return "chord:cmd+n->pending_300ms".to_owned();
                 }
                 "k" if has_shift => {
-                    let was_helper = self.helper_modal_open;
+                    let was_helper = self.is_helper_modal_open();
                     self.close_all_overlays();
-                    self.helper_modal_open = !was_helper;
-                    if self.helper_modal_open {
+                    if !was_helper {
+                        self.active_overlay = ActiveOverlay::HelperModal;
                         self.flash_keycap_tap(KeybarKeyId::CmdK, 2, DOUBLE_TAP_WINDOW_MS, now_ms);
                     }
-                    return format!("chord:cmd+shift+k->helper:{}", self.helper_modal_open);
+                    return format!("chord:cmd+shift+k->helper:{}", self.is_helper_modal_open());
                 }
                 "k" => {
                     if is_double {
-                        let was_helper = self.helper_modal_open;
+                        let was_helper = self.is_helper_modal_open();
                         self.close_all_overlays();
-                        self.helper_modal_open = !was_helper;
-                        if self.helper_modal_open {
+                        if !was_helper {
+                            self.active_overlay = ActiveOverlay::HelperModal;
                             self.flash_keycap_tap(
                                 KeybarKeyId::CmdK,
                                 2,
@@ -12421,35 +12387,37 @@ impl BoringShell {
                                 now_ms,
                             );
                         }
-                        return format!("chord:cmd+kx2->helper:{}", self.helper_modal_open);
+                        return format!("chord:cmd+kx2->helper:{}", self.is_helper_modal_open());
                     }
-                    if self.helper_modal_open {
-                        self.helper_modal_open = false;
+                    if self.is_helper_modal_open() {
+                        self.active_overlay = ActiveOverlay::None;
                         self.clear_keycap_flash();
                         return "chord:cmd+k->helper_close".to_owned();
                     }
-                    let was_open = self.command_palette_open;
+                    let was_open = self.is_command_palette_open();
                     self.close_all_overlays();
-                    self.command_palette_open = !was_open;
-                    if self.command_palette_open {
+                    if !was_open {
+                        self.active_overlay = ActiveOverlay::CommandPalette;
                         self.flash_keycap_tap(KeybarKeyId::CmdK, 1, DOUBLE_TAP_WINDOW_MS, now_ms);
                     }
-                    return format!("chord:cmd+k->palette:{}", self.command_palette_open);
+                    return format!("chord:cmd+k->palette:{}", self.is_command_palette_open());
                 }
                 "?" | "/" if has_shift => {
-                    let was = self.helper_modal_open;
+                    let was = self.is_helper_modal_open();
                     self.close_all_overlays();
-                    self.helper_modal_open = !was;
-                    return format!("chord:cmd+?->helper:{}", self.helper_modal_open);
+                    if !was {
+                        self.active_overlay = ActiveOverlay::HelperModal;
+                    }
+                    return format!("chord:cmd+?->helper:{}", self.is_helper_modal_open());
                 }
                 "p" => {
-                    let was = self.session_picker_open;
+                    let was = self.is_session_picker_open();
                     if was {
                         self.close_all_overlays();
                     } else {
                         self.open_session_picker();
                     }
-                    return format!("chord:cmd+p->picker:{}", self.session_picker_open);
+                    return format!("chord:cmd+p->picker:{}", self.is_session_picker_open());
                 }
                 "m" => {
                     if is_double {
@@ -12575,7 +12543,7 @@ impl BoringShell {
                     }
                     return "chord:cmd+backspace->inline_edit_delete_line_start".to_owned();
                 }
-                "a" if self.session_picker_open => {
+                "a" if self.is_session_picker_open() => {
                     if let Some(creator) = self.session_picker_preset_creator.as_mut() {
                         creator.active_editor_mut().select_all();
                         return "chord:cmd+a->session_picker_preset_select_all".to_owned();
@@ -12583,10 +12551,10 @@ impl BoringShell {
                     self.session_picker_name_editor.select_all();
                     return "chord:cmd+a->session_picker_select_all".to_owned();
                 }
-                "c" if self.session_picker_open => {
+                "c" if self.is_session_picker_open() => {
                     return "chord:cmd+c->session_picker_copy".to_owned();
                 }
-                "x" if self.session_picker_open => {
+                "x" if self.is_session_picker_open() => {
                     if let Some(creator) = self.session_picker_preset_creator.as_mut() {
                         let _ = creator.active_editor_mut().cut_selection();
                         return "chord:cmd+x->session_picker_preset_cut".to_owned();
@@ -12594,7 +12562,7 @@ impl BoringShell {
                     let _ = self.session_picker_name_editor.cut_selection();
                     return "chord:cmd+x->session_picker_cut".to_owned();
                 }
-                "backspace" if self.session_picker_open => {
+                "backspace" if self.is_session_picker_open() => {
                     if let Some(creator) = self.session_picker_preset_creator.as_mut() {
                         let ed = creator.active_editor_mut();
                         let max_cols = ed.len().max(1);
@@ -12608,45 +12576,26 @@ impl BoringShell {
                         .delete_to_line_start(max_cols);
                     return "chord:cmd+backspace->session_picker_delete_line_start".to_owned();
                 }
-                "a" if self.helper_modal_open => {
+                "a" if self.is_helper_modal_open() => {
                     self.helper_editor.select_all();
                     return "chord:cmd+a->helper_select_all".to_owned();
                 }
-                "c" if self.helper_modal_open => {
+                "c" if self.is_helper_modal_open() => {
                     return "chord:cmd+c->helper_copy".to_owned();
                 }
-                "x" if self.helper_modal_open => {
+                "x" if self.is_helper_modal_open() => {
                     let _ = self.helper_editor.cut_selection();
                     return "chord:cmd+x->helper_cut".to_owned();
                 }
-                "backspace" if self.helper_modal_open => {
+                "backspace" if self.is_helper_modal_open() => {
                     let max_cols = self.helper_input_geometry(self.last_viewport).3;
                     self.helper_editor.delete_to_line_start(max_cols);
                     return "chord:cmd+backspace->helper_delete_line_start".to_owned();
                 }
-                "a" if self.ctx_agent_input_active() => {
-                    if let Some(agent) = self.right_panel.ctx_agent.as_mut() {
-                        agent.draft.select_all();
-                    }
-                    return "chord:cmd+a->ctx_agent_select_all".to_owned();
-                }
-                "c" if self.ctx_agent_input_active() => {
-                    return "chord:cmd+c->ctx_agent_copy".to_owned();
-                }
-                "x" if self.ctx_agent_input_active() => {
-                    if let Some(agent) = self.right_panel.ctx_agent.as_mut() {
-                        let _ = agent.draft.cut_selection();
-                    }
-                    return "chord:cmd+x->ctx_agent_cut".to_owned();
-                }
-                "backspace" if self.ctx_agent_input_active() => {
-                    let max_cols = self
-                        .right_panel_rect(self.last_viewport)
-                        .map_or(28, |r| self.right_panel.ctx_agent_max_cols(r));
-                    if let Some(agent) = self.right_panel.ctx_agent.as_mut() {
-                        agent.draft.delete_to_line_start(max_cols);
-                    }
-                    return "chord:cmd+backspace->ctx_agent_delete_line_start".to_owned();
+                "backspace" if self.terminal_pty_input_active() => {
+                    self.terminal.scroll_to_bottom();
+                    self.write_pty_or_mark_offline(b"\x15");
+                    return "chord:cmd+backspace->pty_kill_line".to_owned();
                 }
                 "arrowleft" | "left" | "arrowright" | "right" | "arrowup" | "up" | "arrowdown"
                 | "down" => {
@@ -12663,7 +12612,7 @@ impl BoringShell {
                             }
                         }
                     }
-                    if self.session_picker_open && matches!(dir, "left" | "right") {
+                    if self.is_session_picker_open() && matches!(dir, "left" | "right") {
                         if let Some(creator) = self.session_picker_preset_creator.as_mut() {
                             if dir == "left" {
                                 creator.active_editor_mut().move_doc_start(has_shift);
@@ -12680,7 +12629,7 @@ impl BoringShell {
                         self.session_picker_name_editor.move_doc_end(has_shift);
                         return "chord:cmd+right->session_picker_line_end".to_owned();
                     }
-                    if self.helper_modal_open && !self.helper_editor.is_empty() {
+                    if self.is_helper_modal_open() && !self.helper_editor.is_empty() {
                         let max_cols = self.helper_input_geometry(self.last_viewport).3;
                         if let Some(action) = apply_shared_editor_cmd_arrow(
                             &mut self.helper_editor,
@@ -12691,22 +12640,6 @@ impl BoringShell {
                         ) {
                             self.helper_focused_chip = None;
                             return action;
-                        }
-                    }
-                    if self.ctx_agent_input_active() {
-                        let max_cols = self
-                            .right_panel_rect(self.last_viewport)
-                            .map_or(28, |r| self.right_panel.ctx_agent_max_cols(r));
-                        if let Some(agent) = self.right_panel.ctx_agent.as_mut() {
-                            if let Some(action) = apply_shared_editor_cmd_arrow(
-                                &mut agent.draft,
-                                dir,
-                                has_shift,
-                                max_cols,
-                                "ctx_agent",
-                            ) {
-                                return action;
-                            }
                         }
                     }
                     let is_dbl = self.record_arrow_double_tap(dir, true, now_ms);
@@ -12722,7 +12655,8 @@ impl BoringShell {
                     return format!("chord:cmd+{dir}");
                 }
                 "enter" | "return" => {
-                    if self.session_picker_open && self.session_picker_preset_creator.is_none() {
+                    if self.is_session_picker_open() && self.session_picker_preset_creator.is_none()
+                    {
                         if let Some(id) = self
                             .custom_session_presets
                             .get(self.session_picker_idx)
@@ -12739,13 +12673,22 @@ impl BoringShell {
                 d if d.len() == 1 && d.as_bytes()[0].is_ascii_digit() => {
                     let idx = usize::from(d.as_bytes()[0] - b'0');
                     if idx >= 1 {
-                        if !self.settings.is_open {
-                            self.close_all_overlays();
-                            self.settings.is_open = true;
+                        if self.settings.is_open {
+                            self.flash_keycap(KeybarKeyId::CmdSlash, now_ms);
+                            self.settings.select_category_shortcut(idx);
+                            return format!("chord:cmd+{d}->settings_cat");
                         }
-                        self.flash_keycap(KeybarKeyId::CmdSlash, now_ms);
-                        self.settings.select_category_shortcut(idx);
-                        return format!("chord:cmd+{d}->settings_cat");
+                        if !self.any_overlay_open() && self.left_rail.inline_edit().is_none() {
+                            if let Some(sid) = self
+                                .left_rail
+                                .sessions()
+                                .get(idx - 1)
+                                .map(|s| s.id.clone())
+                            {
+                                self.request_selection(SessionIntent::Select(sid.clone()));
+                                return format!("chord:cmd+{d}->session:{sid}");
+                            }
+                        }
                     }
                 }
                 _ => {}
@@ -12783,10 +12726,12 @@ impl BoringShell {
                     if self.left_rail.cancel_inline_edit() {
                         return "key_tap:escape->cancel_rename".to_owned();
                     }
-                    if self.helper_modal_open && self.helper_editor.clear_selection() {
+                    if self.is_helper_modal_open() && self.helper_editor.clear_selection() {
                         return "key_tap:escape->helper_clear_selection".to_owned();
                     }
-                    if self.session_picker_open && self.session_picker_preset_creator.is_some() {
+                    if self.is_session_picker_open()
+                        && self.session_picker_preset_creator.is_some()
+                    {
                         self.session_picker_preset_creator = None;
                         self.focused_id = Some("session_picker_name_input".to_owned());
                         return "key_tap:escape->session_picker_preset_cancel".to_owned();
@@ -12798,15 +12743,6 @@ impl BoringShell {
                         self.close_all_overlays();
                         return "key_tap:escape->close_overlays".to_owned();
                     }
-                    if self.ctx_agent_input_active() {
-                        if let Some(agent) = self.right_panel.ctx_agent.as_mut() {
-                            if agent.draft.clear_selection() {
-                                return "key_tap:escape->ctx_agent_clear_selection".to_owned();
-                            }
-                        }
-                        self.right_panel.ctx_agent_focused = false;
-                        return "key_tap:escape->ctx_agent_blur".to_owned();
-                    }
                     // LeftRail/RightPanel clear focus (keeping any armed LeftRail Escape hold intact);
                     // Center Terminal falls through to forward 0x1b immediately to the attached PTY.
                     if matches!(
@@ -12816,7 +12752,7 @@ impl BoringShell {
                         self.set_focused_panel(None);
                         return "key_tap:escape->clear_focus".to_owned();
                     }
-                    if self.terminal.is_attached() {
+                    if self.terminal_pty_input_active() {
                         if let Some(seq) = encode_key_event(
                             TerminalKey::Escape,
                             term_mods,
@@ -12837,7 +12773,7 @@ impl BoringShell {
                     if let Some(action) = self.handle_menu_enter(false, has_shift, now_ms) {
                         return action;
                     }
-                    if self.terminal.is_attached() {
+                    if self.terminal_pty_input_active() {
                         self.terminal.scroll_to_bottom();
                         if let Some(seq) = encode_key_event(
                             TerminalKey::Enter,
@@ -12848,11 +12784,12 @@ impl BoringShell {
                             self.write_pty_or_mark_offline(&seq);
                         }
                         if !term_mods.any() {
-                            self.pulse_buddy_reaction(
-                                "thinking",
-                                "typing",
-                                Some("..."),
-                                "on it! let's cook!",
+                            let active_sid = self.left_rail.active_session_id().to_owned();
+                            self.queue_mux_buddy_event(
+                                "mux.prompt_submitted",
+                                "enter",
+                                Some(&active_sid),
+                                None,
                                 now_ms,
                             );
                         }
@@ -12868,7 +12805,7 @@ impl BoringShell {
                         let _ = edit.editor.backspace();
                         return "key_tap:backspace->inline_edit".to_owned();
                     }
-                    if self.session_picker_open {
+                    if self.is_session_picker_open() {
                         if let Some(creator) = self.session_picker_preset_creator.as_mut() {
                             creator.error = None;
                             if has_alt {
@@ -12885,13 +12822,13 @@ impl BoringShell {
                         let _ = self.session_picker_name_editor.backspace();
                         return "key_tap:backspace->session_picker_name".to_owned();
                     }
-                    if self.command_palette_open {
+                    if self.is_command_palette_open() {
                         self.command_palette_query.pop();
                         self.command_palette_selected_idx = 0;
                         self.command_palette_scroll = 0;
                         return "key_tap:backspace->command_palette".to_owned();
                     }
-                    if self.helper_modal_open {
+                    if self.is_helper_modal_open() {
                         self.helper_focused_chip = None;
                         if has_alt {
                             self.helper_editor.delete_word_backward();
@@ -12912,21 +12849,7 @@ impl BoringShell {
                         self.monitor_wire.pop_wire_filter_char();
                         return "key_tap:backspace->wire_filter".to_owned();
                     }
-                    if self.ctx_agent_input_active() {
-                        if let Some(agent) = self.right_panel.ctx_agent.as_mut() {
-                            if has_alt {
-                                agent.draft.delete_word_backward();
-                                return "key_tap:alt+backspace->ctx_agent_input".to_owned();
-                            }
-                            agent.draft.backspace();
-                        }
-                        return "key_tap:backspace->ctx_agent_input".to_owned();
-                    }
-                    if self.terminal.is_attached() {
-                        if self.focused_panel.is_some() {
-                            self.set_focused_panel(None);
-                            self.focused_id = Some("terminal_viewport".to_owned());
-                        }
+                    if self.terminal_pty_input_active() {
                         self.terminal.scroll_to_bottom();
                         if let Some(seq) = encode_key_event(
                             TerminalKey::Backspace,
@@ -12944,7 +12867,7 @@ impl BoringShell {
                         let _ = edit.editor.delete_forward();
                         return "key_tap:delete->inline_edit".to_owned();
                     }
-                    if self.session_picker_open {
+                    if self.is_session_picker_open() {
                         if let Some(creator) = self.session_picker_preset_creator.as_mut() {
                             creator.error = None;
                             let _ = creator.active_editor_mut().delete_forward();
@@ -12953,16 +12876,10 @@ impl BoringShell {
                         let _ = self.session_picker_name_editor.delete_forward();
                         return "key_tap:delete->session_picker_name".to_owned();
                     }
-                    if self.helper_modal_open {
+                    if self.is_helper_modal_open() {
                         self.helper_focused_chip = None;
                         self.helper_editor.delete_forward();
                         return "key_tap:delete->helper_input".to_owned();
-                    }
-                    if self.ctx_agent_input_active() {
-                        if let Some(agent) = self.right_panel.ctx_agent.as_mut() {
-                            agent.draft.delete_forward();
-                        }
-                        return "key_tap:delete->ctx_agent_input".to_owned();
                     }
                     if self.terminal_pty_input_active() {
                         self.terminal.scroll_to_bottom();
@@ -12996,7 +12913,7 @@ impl BoringShell {
                         edit.editor.move_doc_start(has_shift);
                         return "key_tap:home->inline_edit".to_owned();
                     }
-                    if self.session_picker_open {
+                    if self.is_session_picker_open() {
                         if let Some(creator) = self.session_picker_preset_creator.as_mut() {
                             creator.active_editor_mut().move_doc_start(has_shift);
                             return "key_tap:home->session_picker_preset".to_owned();
@@ -13004,19 +12921,10 @@ impl BoringShell {
                         self.session_picker_name_editor.move_doc_start(has_shift);
                         return "key_tap:home->session_picker_name".to_owned();
                     }
-                    if self.helper_modal_open {
+                    if self.is_helper_modal_open() {
                         let max_cols = self.helper_input_geometry(self.last_viewport).3;
                         self.helper_editor.move_line_start(max_cols, has_shift);
                         return "key_tap:home->helper_input".to_owned();
-                    }
-                    if self.ctx_agent_input_active() {
-                        let max_cols = self
-                            .right_panel_rect(self.last_viewport)
-                            .map_or(28, |r| self.right_panel.ctx_agent_max_cols(r));
-                        if let Some(agent) = self.right_panel.ctx_agent.as_mut() {
-                            agent.draft.move_line_start(max_cols, has_shift);
-                        }
-                        return "key_tap:home->ctx_agent_input".to_owned();
                     }
                     if self.terminal_pty_input_active() {
                         self.terminal.scroll_to_bottom();
@@ -13036,7 +12944,7 @@ impl BoringShell {
                         edit.editor.move_doc_end(has_shift);
                         return "key_tap:end->inline_edit".to_owned();
                     }
-                    if self.session_picker_open {
+                    if self.is_session_picker_open() {
                         if let Some(creator) = self.session_picker_preset_creator.as_mut() {
                             creator.active_editor_mut().move_doc_end(has_shift);
                             return "key_tap:end->session_picker_preset".to_owned();
@@ -13044,19 +12952,10 @@ impl BoringShell {
                         self.session_picker_name_editor.move_doc_end(has_shift);
                         return "key_tap:end->session_picker_name".to_owned();
                     }
-                    if self.helper_modal_open {
+                    if self.is_helper_modal_open() {
                         let max_cols = self.helper_input_geometry(self.last_viewport).3;
                         self.helper_editor.move_line_end(max_cols, has_shift);
                         return "key_tap:end->helper_input".to_owned();
-                    }
-                    if self.ctx_agent_input_active() {
-                        let max_cols = self
-                            .right_panel_rect(self.last_viewport)
-                            .map_or(28, |r| self.right_panel.ctx_agent_max_cols(r));
-                        if let Some(agent) = self.right_panel.ctx_agent.as_mut() {
-                            agent.draft.move_line_end(max_cols, has_shift);
-                        }
-                        return "key_tap:end->ctx_agent_input".to_owned();
                     }
                     if self.terminal_pty_input_active() {
                         self.terminal.scroll_to_bottom();
@@ -13072,13 +12971,13 @@ impl BoringShell {
                     }
                 }
                 "tab" => {
-                    if self.session_picker_open {
+                    if self.is_session_picker_open() {
                         if let Some(creator) = self.session_picker_preset_creator.as_mut() {
                             creator.step_focus(has_shift);
                             return format!("key_tap:tab->session_picker_preset:{:?}", creator.focused);
                         }
                     }
-                    if self.session_picker_open && self.live_workspace {
+                    if self.is_session_picker_open() && self.live_workspace {
                         let len = LIVE_PICKER_AGENTS.len();
                         self.session_picker_agent_idx = if has_shift {
                             (self.session_picker_agent_idx + len - 1) % len
@@ -13090,7 +12989,7 @@ impl BoringShell {
                             self.selected_picker_agent()
                         );
                     }
-                    if self.buddy_picker_target.is_some() {
+                    if self.buddy_picker_target().is_some() {
                         self.cycle_buddy_picker_tab(if has_shift { -1 } else { 1 });
                         return format!("key_tap:tab->buddy_tab:{:?}", self.buddy_picker_tab);
                     }
@@ -13132,7 +13031,7 @@ impl BoringShell {
                             "inline_edit",
                         );
                     }
-                    if self.session_picker_open && matches!(dir, "left" | "right") {
+                    if self.is_session_picker_open() && matches!(dir, "left" | "right") {
                         if let Some(creator) = self.session_picker_preset_creator.as_mut() {
                             return apply_single_line_editor_arrow(
                                 creator.active_editor_mut(),
@@ -13143,7 +13042,7 @@ impl BoringShell {
                             );
                         }
                     }
-                    if self.session_picker_open
+                    if self.is_session_picker_open()
                         && matches!(dir, "left" | "right")
                         && (!self.session_picker_name_editor.is_empty() || has_shift || has_alt)
                     {
@@ -13155,7 +13054,7 @@ impl BoringShell {
                             "session_picker_name",
                         );
                     }
-                    if self.helper_modal_open && !self.helper_editor.is_empty() {
+                    if self.is_helper_modal_open() && !self.helper_editor.is_empty() {
                         let max_cols = self.helper_input_geometry(self.last_viewport).3;
                         self.helper_focused_chip = None;
                         return apply_shared_editor_plain_arrow(
@@ -13167,26 +13066,11 @@ impl BoringShell {
                             "helper_input",
                         );
                     }
-                    if self.ctx_agent_input_active() {
-                        let max_cols = self
-                            .right_panel_rect(self.last_viewport)
-                            .map_or(28, |r| self.right_panel.ctx_agent_max_cols(r));
-                        if let Some(agent) = self.right_panel.ctx_agent.as_mut() {
-                            return apply_shared_editor_plain_arrow(
-                                &mut agent.draft,
-                                dir,
-                                has_shift,
-                                has_alt,
-                                max_cols,
-                                "ctx_agent_input",
-                            );
-                        }
-                    }
                     let is_dbl = self.record_arrow_double_tap(dir, false, now_ms);
                     if let Some(action) = self.handle_menu_arrow(dir, false, is_dbl, now_ms) {
                         return action;
                     }
-                    if self.terminal.is_attached() {
+                    if self.terminal_pty_input_active() {
                         let tkey = match dir {
                             "up" => Some(TerminalKey::ArrowUp),
                             "down" => Some(TerminalKey::ArrowDown),
@@ -13222,8 +13106,10 @@ impl BoringShell {
                             return "key_tap:pageup->pty".to_owned();
                         }
                     }
-                    self.scroll_terminal(12);
-                    return "key_tap:pageup->scroll".to_owned();
+                    if self.terminal_viewport_focused() {
+                        self.scroll_terminal(12);
+                        return "key_tap:pageup->scroll".to_owned();
+                    }
                 }
                 "pagedown" => {
                     if self.terminal_pty_input_active()
@@ -13239,8 +13125,10 @@ impl BoringShell {
                             return "key_tap:pagedown->pty".to_owned();
                         }
                     }
-                    self.scroll_terminal(-12);
-                    return "key_tap:pagedown->scroll".to_owned();
+                    if self.terminal_viewport_focused() {
+                        self.scroll_terminal(-12);
+                        return "key_tap:pagedown->scroll".to_owned();
+                    }
                 }
                 "f1" | "f2" | "f3" | "f4" | "f5" | "f6" | "f7" | "f8" | "f9" | "f10" | "f11"
                 | "f12" => {
@@ -13332,14 +13220,12 @@ impl BoringShell {
     fn insert_speak_transcript_into_terminal(&mut self, idx: usize) -> Option<String> {
         let text = self.right_panel.dictations.get(idx)?.text.clone();
         self.set_focused_panel(None);
-        self.right_panel.ctx_agent_focused = false;
         self.focused_id = Some("terminal_viewport".to_owned());
         if self.terminal.is_attached() {
             self.terminal.clear_selection();
             self.terminal.scroll_to_bottom();
             self.paste_pty_or_mark_offline(&text);
         }
-        self.left_rail.habitat_mut().thought = "transcript inserted!".to_owned();
         Some(text)
     }
 
@@ -13387,7 +13273,7 @@ impl BoringShell {
         };
 
         // 1. Command Palette (`Cmd+K`)
-        if self.command_palette_open {
+        if self.is_command_palette_open() {
             let len = self.filtered_command_palette_items().len();
             if matches!(dir, "up" | "down") && len > 0 {
                 if dir == "up" {
@@ -13445,7 +13331,7 @@ impl BoringShell {
         }
 
         // 4. Session Picker (`Cmd+N x2` / `Cmd+P`)
-        if self.session_picker_open {
+        if self.is_session_picker_open() {
             let len = if self.live_workspace {
                 self.live_picker_slot_ids().len().max(1)
             } else {
@@ -13465,7 +13351,7 @@ impl BoringShell {
         }
 
         // 5. Buddy Customizer
-        if self.buddy_picker_target.is_some() {
+        if self.buddy_picker_target().is_some() {
             if is_double && matches!(dir, "left" | "right") {
                 self.cycle_buddy_picker_tab(delta);
                 return Some(format!(
@@ -13565,7 +13451,7 @@ impl BoringShell {
         }
 
         // 9. Master OwO Helper (`Cmd+K x2` / `Cmd+Shift+K`)
-        if self.helper_modal_open {
+        if self.is_helper_modal_open() {
             if has_cmd || self.helper_editor.is_empty() {
                 let count = if self.effective_display_mode() == DisplayMode::Fun {
                     6usize
@@ -13758,7 +13644,7 @@ impl BoringShell {
             }
             return Some("key_tap:enter->keep_rename".to_owned());
         }
-        if self.command_palette_open {
+        if self.is_command_palette_open() {
             let items = self.filtered_command_palette_items();
             if !items.is_empty() {
                 let idx = self
@@ -13825,7 +13711,7 @@ impl BoringShell {
             self.top_bar.close_popovers();
             return Some("key_tap:enter->palette_close".to_owned());
         }
-        if self.helper_modal_open {
+        if self.is_helper_modal_open() {
             if has_cmd || has_shift {
                 self.helper_focused_chip = None;
                 self.helper_editor.insert_char('\n');
@@ -13846,57 +13732,7 @@ impl BoringShell {
             }
             return Some("key_tap:enter->helper_empty".to_owned());
         }
-        if self.ctx_agent_input_active() {
-            if has_cmd || has_shift {
-                if let Some(agent) = self.right_panel.ctx_agent.as_mut() {
-                    agent.draft.insert_char('\n');
-                }
-                return Some(if has_cmd {
-                    "chord:cmd+enter->ctx_agent_newline".to_owned()
-                } else {
-                    "key_tap:shift+enter->ctx_agent_newline".to_owned()
-                });
-            }
-            let submitted_ctx_prompt = if let Some(agent) = self.right_panel.ctx_agent.as_mut() {
-                if !agent.draft.text().trim().is_empty() {
-                    let submitted = agent.draft.take_text();
-                    let session_name = agent.session_name.clone();
-                    agent.logs.push(AgentLogLine {
-                        kind: AgentLogKind::Cmd,
-                        text: format!("> {submitted}"),
-                    });
-                    agent.logs.push(AgentLogLine {
-                        kind: AgentLogKind::Ok,
-                        text: format!("[OK] queued for {session_name} agent"),
-                    });
-                    Some(submitted)
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
-            if let Some(submitted) = submitted_ctx_prompt {
-                let active_sid = self.left_rail.active_session_id().to_owned();
-                self.pulse_buddy_reaction(
-                    "thinking",
-                    "typing",
-                    Some("..."),
-                    "on it! let's cook!",
-                    now_ms,
-                );
-                self.queue_mux_buddy_event(
-                    "mux.prompt_submitted",
-                    &submitted,
-                    Some(&active_sid),
-                    None,
-                    now_ms,
-                );
-                return Some("key_tap:enter->ctx_agent_submit".to_owned());
-            }
-            return Some("key_tap:enter->ctx_agent_empty".to_owned());
-        }
-        if self.session_picker_open {
+        if self.is_session_picker_open() {
             if self.session_picker_preset_creator.is_some() {
                 return Some(self.commit_session_preset_creator(now_ms));
             }
@@ -13913,7 +13749,7 @@ impl BoringShell {
             };
             return Some(self.open_core_v2_session(&tpl_id, now_ms));
         }
-        if self.buddy_picker_target.is_some() {
+        if self.buddy_picker_target().is_some() {
             match self.buddy_picker_tab {
                 BuddyPickerTab::Buddy => {
                     let entries = self.buddy_catalog.all_entries();
@@ -13930,7 +13766,7 @@ impl BoringShell {
                     self.apply_buddy_picker_selection(None, None, Some(a));
                 }
             }
-            self.buddy_picker_target = None;
+            self.clear_buddy_picker_overlay();
             return Some("key_tap:enter->buddy_confirm".to_owned());
         }
         if self.settings.is_open {
@@ -13969,6 +13805,7 @@ impl BoringShell {
             let idx = self.right_panel.focused_item_idx.unwrap_or(0);
             return Some(match self.right_panel.active_tab {
                 RightPanelTab::Tickets => {
+                    self.close_all_overlays();
                     self.right_panel.open_ticket(idx);
                     format!("key_tap:enter->right_ticket:{idx}")
                 }
@@ -14016,23 +13853,22 @@ impl BoringShell {
         now_ms: u64,
     ) -> String {
         let (logical_width, logical_height) = viewport;
-        if target_id != "ctx_agent_input" {
-            self.right_panel.ctx_agent_focused = false;
-        }
         match target_id {
             "modal_scrim" | "ticket_modal_scrim" => {
                 self.close_all_overlays();
                 "click:modal_scrim->close".to_owned()
             }
-            "top_bar_brand" | "mux_badge" => {
+            "top_bar_brand" => {
                 let next = match self.effective_display_mode() {
                     DisplayMode::Boring => self.set_display_mode_recorded(DisplayMode::Fun, now_ms),
                     DisplayMode::Fun => self.set_display_mode_recorded(DisplayMode::Boring, now_ms),
                 };
                 format!("click:top_bar_brand->mode:{next:?}")
             }
-            "top_bar_auth" | "auth_pill" => {
-                self.top_bar.toggle_auth_popover();
+            "top_bar_auth" => {
+                let was_open = self.top_bar.auth_popover_open;
+                self.close_all_overlays();
+                self.top_bar.auth_popover_open = !was_open;
                 if self.top_bar.auth_popover_open {
                     if self.is_live_auth_mode() {
                         self.pending_auth_actions.push(AuthShellAction::Probe {
@@ -14048,8 +13884,10 @@ impl BoringShell {
                     self.top_bar.auth_popover_open
                 )
             }
-            "top_bar_palette_picker" | "palette_picker" => {
-                self.top_bar.toggle_palette_popover();
+            "top_bar_palette_picker" => {
+                let was_open = self.top_bar.palette_popover_open;
+                self.close_all_overlays();
+                self.top_bar.palette_popover_open = !was_open;
                 format!(
                     "click:top_bar_palette_picker->open:{}",
                     self.top_bar.palette_popover_open
@@ -14117,10 +13955,7 @@ impl BoringShell {
             }
             "habitat_buddy" => {
                 if self.effective_display_mode() == DisplayMode::Fun {
-                    self.close_all_overlays();
-                    self.buddy_picker_target = Some(BuddyPickerTarget::Helper);
-                    self.buddy_picker_tab = BuddyPickerTab::Buddy;
-                    self.buddy_picker_idx = self.current_buddy_picker_active_index();
+                    self.open_buddy_picker(BuddyPickerTarget::Helper, BuddyPickerTab::Buddy);
                     return format!(
                         "click:habitat_buddy->buddy_picker:{}",
                         self.left_rail.habitat().helper_buddy_id()
@@ -14170,7 +14005,6 @@ impl BoringShell {
                 let frac = ((pt.0 - (mx + 2.0)) / (modal_w - 4.0)).clamp(0.08, 0.92);
                 self.helper_target_x = frac;
                 self.helper_facing_right = frac >= self.helper_walk_x;
-                self.helper_bubble_text = "walking over!".to_owned();
                 format!("click:helper_hallway->walk:{frac:.2}")
             }
             "helper_brain_pill" => {
@@ -14195,14 +14029,14 @@ impl BoringShell {
             }
             "helper_chip_celebrate" | "buddy_anim_celebrate" => {
                 self.trigger_named_buddy_anim("celebrate", now_ms);
-                if self.helper_modal_open {
+                if self.is_helper_modal_open() {
                     self.push_helper_line(HelperLogKind::Ok, "[OK] buddy.animate -> celebrate");
                 }
                 "click:anim:celebrate".to_owned()
             }
             "helper_chip_coffee_sip" | "buddy_anim_coffee_sip" => {
                 self.trigger_named_buddy_anim("coffee_sip", now_ms);
-                if self.helper_modal_open {
+                if self.is_helper_modal_open() {
                     self.push_helper_line(HelperLogKind::Ok, "[OK] buddy.animate -> coffee_sip");
                 }
                 "click:anim:coffee_sip".to_owned()
@@ -14232,7 +14066,7 @@ impl BoringShell {
                 "click:buddy_care:wake".to_owned()
             }
             "buddy_picker_close" => {
-                self.buddy_picker_target = None;
+                self.clear_buddy_picker_overlay();
                 "click:buddy_picker_close".to_owned()
             }
             "buddy_tab_buddy" => {
@@ -14327,13 +14161,13 @@ impl BoringShell {
                 "click:terminal_reconnect".to_owned()
             }
             "session_picker" => {
-                if self.session_picker_open {
+                if self.is_session_picker_open() {
                     self.focused_id = Some("session_picker_name_input".to_owned());
                 }
                 "click:session_picker".to_owned()
             }
             "session_picker_name_input" => {
-                if self.session_picker_open {
+                if self.is_session_picker_open() {
                     let (_, text_rect) = self.session_picker_name_geometry(viewport);
                     let (vrow, vcol, max_cols) = text_editor_point_to_visual(
                         &self.session_picker_name_editor,
@@ -14357,7 +14191,7 @@ impl BoringShell {
                 "click:session_picker_name_input".to_owned()
             }
             "helper_input" => {
-                if self.helper_modal_open {
+                if self.is_helper_modal_open() {
                     self.helper_focused_chip = None;
                     let (_, _, text_rect, _) = self.helper_input_geometry(viewport);
                     let (vrow, vcol, max_cols) = text_editor_point_to_visual(
@@ -14380,32 +14214,6 @@ impl BoringShell {
                     self.focused_id = Some("helper_input".to_owned());
                 }
                 "click:helper_input".to_owned()
-            }
-            "ctx_agent_input" => {
-                if self.right_panel.is_open && self.right_panel.ctx_agent.is_some() {
-                    self.set_focused_panel(None);
-                    let _ = self.left_rail.cancel_inline_edit();
-                    self.right_panel.ctx_agent_focused = true;
-                    self.focused_id = Some("ctx_agent_input".to_owned());
-                    if let Some(rp_rect) = self.right_panel_rect(viewport) {
-                        if let Some((vrow, vcol, max_cols)) =
-                            self.right_panel.ctx_agent_point_to_visual(rp_rect, pt)
-                        {
-                            if let Some(agent) = self.right_panel.ctx_agent.as_mut() {
-                                apply_shared_editor_click(
-                                    &mut agent.draft,
-                                    count,
-                                    vrow,
-                                    vcol,
-                                    max_cols,
-                                    self.shift_held,
-                                );
-                            }
-                        }
-                    }
-                    self.ctx_agent_selecting = false;
-                }
-                "click:ctx_agent_input".to_owned()
             }
             "terminal_viewport" | "terminal_pane" => {
                 self.set_focused_panel(None);
@@ -14434,20 +14242,6 @@ impl BoringShell {
             "wire_toggle_pause" => {
                 self.monitor_wire.toggle_wire_paused();
                 "click:wire_toggle_pause".to_owned()
-            }
-            "wire_add_frame" => {
-                if !self.live_workspace {
-                    self.monitor_wire.record_wire_frame(
-                        now_ms,
-                        "owo-mux",
-                        "owod",
-                        "ping",
-                        18,
-                        32,
-                        json!({ "ts_ms": now_ms }),
-                    );
-                }
-                "click:wire_add_frame".to_owned()
             }
             "wire_replay_prev" => {
                 self.monitor_wire.scrub_prev();
@@ -14481,7 +14275,7 @@ impl BoringShell {
                 format!("click:{target_id}->undone:{undone}")
             }
             "cmd_palette_close" => {
-                self.command_palette_open = false;
+                self.active_overlay = ActiveOverlay::None;
                 self.command_palette_query.clear();
                 self.command_palette_selected_idx = 0;
                 self.command_palette_scroll = 0;
@@ -14489,12 +14283,12 @@ impl BoringShell {
                 "click:cmd_palette_close".to_owned()
             }
             "helper_modal_close" => {
-                self.helper_modal_open = false;
+                self.active_overlay = ActiveOverlay::None;
                 self.clear_keycap_flash();
                 "click:helper_modal_close".to_owned()
             }
             "session_picker_close" => {
-                self.session_picker_open = false;
+                self.active_overlay = ActiveOverlay::None;
                 self.session_picker_name_editor.clear();
                 self.session_picker_name_selecting = false;
                 self.session_picker_preset_creator = None;
@@ -14570,16 +14364,16 @@ impl BoringShell {
             }
             "session_picker_preset_save" => self.commit_session_preset_creator(now_ms),
             "session_picker_new_folder" => {
-                self.session_picker_open = false;
+                self.active_overlay = ActiveOverlay::None;
                 self.session_picker_name_editor.clear();
                 self.session_picker_name_selecting = false;
                 self.session_picker_preset_creator = None;
                 self.apply_key_tap("n", &["cmd".into(), "shift".into()], false, now_ms)
             }
             "session_picker_new" => {
-                self.session_picker_open = false;
-        self.session_picker_name_editor.clear();
-        self.session_picker_name_selecting = false;
+                self.active_overlay = ActiveOverlay::None;
+                self.session_picker_name_editor.clear();
+                self.session_picker_name_selecting = false;
                 let id = self.spawn_quick_session(now_ms);
                 format!("click:session_picker_new:{id}")
             }
@@ -14597,10 +14391,10 @@ impl BoringShell {
 
         if let Some(sid) = other.strip_prefix("session_avatar_") {
             if self.effective_display_mode() == DisplayMode::Fun {
-                self.close_all_overlays();
-                self.buddy_picker_target = Some(BuddyPickerTarget::Session(sid.to_owned()));
-                self.buddy_picker_tab = BuddyPickerTab::Buddy;
-                self.buddy_picker_idx = self.current_buddy_picker_active_index();
+                self.open_buddy_picker(
+                    BuddyPickerTarget::Session(sid.to_owned()),
+                    BuddyPickerTab::Buddy,
+                );
                 return format!("click:session_avatar:{sid}->buddy_picker");
             }
         }
@@ -14641,7 +14435,7 @@ impl BoringShell {
         }
         if let Some(agent_slug) = other.strip_prefix("session_picker_agent_") {
             if self.set_selected_picker_agent(agent_slug) {
-                if self.session_picker_open {
+                if self.is_session_picker_open() {
                     self.focused_id = Some("session_picker_name_input".to_owned());
                 }
                 return format!("click:session_picker_agent:{agent_slug}");
@@ -14668,13 +14462,22 @@ impl BoringShell {
         }
         if let Some(slug) = other.strip_prefix("right_ticket_") {
             if self.right_panel.open_ticket_by_id(slug) {
+                let opened_idx = self.right_panel.open_ticket_idx;
+                self.close_all_overlays();
+                self.right_panel.open_ticket_idx = opened_idx;
                 let ticket_title = self
                     .right_panel
                     .open_ticket_idx
                     .and_then(|i| self.right_panel.tickets.get(i))
                     .map(|t| t.title.clone())
                     .unwrap_or_else(|| slug.to_owned());
-                self.queue_mux_buddy_event("mux.ticket_updated", &ticket_title, None, None, now_ms);
+                self.queue_mux_buddy_event(
+                    "mux.ticket_updated",
+                    &ticket_title,
+                    None,
+                    None,
+                    now_ms,
+                );
                 return format!("click:right_ticket:{slug}");
             }
         }
@@ -14685,10 +14488,7 @@ impl BoringShell {
                 return format!("click:right_artifact:{idx}");
             }
         }
-        if let Some(folder) = other
-            .strip_prefix("folder_delete_")
-            .or_else(|| other.strip_prefix("folder_del_"))
-        {
+        if let Some(folder) = other.strip_prefix("folder_delete_") {
             if let Some(outcome) = self.left_rail.delete_folder_safe(folder) {
                 self.pending_pty_actions.push(PtyShellAction::DeleteFolder {
                     folder_id: outcome.deleted_folder_id.clone(),
@@ -14729,9 +14529,11 @@ impl BoringShell {
             if self.left_rail.sessions().iter().any(|s| s.id == sid)
                 && self.request_selection(SessionIntent::Select(sid.to_owned()))
             {
-                self.session_picker_open = false;
-        self.session_picker_name_editor.clear();
-        self.session_picker_name_selecting = false;
+                if self.is_session_picker_open() {
+                    self.active_overlay = ActiveOverlay::None;
+                }
+                self.session_picker_name_editor.clear();
+                self.session_picker_name_selecting = false;
                 if other.starts_with("session_tile_") && count >= 2 {
                     let _ = self.left_rail.start_rename_session(sid);
                     return format!("dblclick:session_tile:{sid}->rename");
@@ -14739,10 +14541,7 @@ impl BoringShell {
                 return format!("click:session_tile:{sid}");
             }
         }
-        if let Some(prov_id) = other
-            .strip_prefix("auth_tab_")
-            .or_else(|| other.strip_prefix("auth_provider_"))
-        {
+        if let Some(prov_id) = other.strip_prefix("auth_tab_") {
             if self.top_bar.select_auth_provider(prov_id) {
                 return format!("click:auth_provider:{prov_id}");
             }
@@ -14806,8 +14605,8 @@ impl BoringShell {
             self.set_focused_panel(None);
             let _ = self.left_rail.cancel_inline_edit();
             self.focused_id = Some("terminal_viewport".to_owned());
-            // A standalone injected click has no paired down/up events.
-            if self.link_press.is_none() && !self.terminal.screen().mouse_reporting_enabled() {
+            // Links require Cmd+Click (not plain left-click), matching Ghostty/iTerm2.
+            if self.link_press.is_none() && self.cmd_held() {
                 if let Some(link) = other
                     .strip_prefix("term_link_")
                     .and_then(|id| id.split_once('_'))
@@ -14835,6 +14634,19 @@ impl BoringShell {
         }
         format!("click:{other}")
     }
+}
+
+const fn event_needs_hit_rects(event: &InjectEvent) -> bool {
+    matches!(
+        event,
+        InjectEvent::PointerClick { .. }
+            | InjectEvent::PointerHold { .. }
+            | InjectEvent::PointerDown { .. }
+            | InjectEvent::PointerMove { .. }
+            | InjectEvent::PointerUp { .. }
+            | InjectEvent::Scroll { .. }
+            | InjectEvent::DropFiles { .. }
+    )
 }
 
 fn is_non_bouncing_container(id: &str) -> bool {
@@ -14894,7 +14706,7 @@ fn apply_universal_hover_highlight(
     if is_hover_highlight_excluded(hovered_id) {
         return;
     }
-    let is_light = theme.palette_id == "paper-light";
+    let is_light = is_light_theme(theme);
     if let Some(quad) = scene.quads.iter_mut().rev().find(|q| q.id == hovered_id) {
         quad.color = blend_surface_lift(quad.color, is_light);
         quad.border_color = Some(theme.tokens.accent);
@@ -15005,7 +14817,6 @@ fn is_popover_target(target_id: &str) -> bool {
     matches!(
         target_id,
         "top_bar_auth"
-            | "auth_pill"
             | "auth_popover"
             | "auth_handoff_confirm"
             | "auth_handoff_cancel"
@@ -15013,37 +14824,19 @@ fn is_popover_target(target_id: &str) -> bool {
             | "auth_action_expire"
             | "auth_action_configure"
             | "top_bar_palette_picker"
-            | "palette_picker"
             | "palette_popover"
             | "left_rail_context_menu"
     ) || target_id.starts_with("auth_tab_")
-        || target_id.starts_with("auth_provider_")
         || target_id.starts_with("auth_profile_")
         || target_id.starts_with("palette_opt_")
         || target_id.starts_with("ctx_menu_")
 }
 
-fn modal_scrim_color(theme: &ResolvedTheme) -> ColorRgba {
-    if theme.palette_id == "paper-light" {
-        ColorRgba::rgba(16, 24, 40, 82)
-    } else {
-        ColorRgba::rgba(4, 6, 10, 189)
-    }
-}
-
 fn pill_bg(theme: &ResolvedTheme) -> ColorRgba {
-    if theme.palette_id == "paper-light" {
+    if is_light_theme(theme) {
         theme.tokens.panel_2
     } else {
         ColorRgba::rgba(0, 0, 0, 96)
-    }
-}
-
-fn contrast_on_accent(theme: &ResolvedTheme) -> ColorRgba {
-    if theme.palette_id == "paper-light" {
-        ColorRgba::rgb(255, 255, 255)
-    } else {
-        ColorRgba::rgb(11, 13, 18)
     }
 }
 
@@ -15150,24 +14943,6 @@ fn normalize_canonical_rects(hit_rects: Vec<LayoutRect>) -> Vec<LayoutRect> {
             r
         })
         .collect()
-}
-
-/// Maps legacy pre-Wave-B test target IDs to canonical Wave B hit rect IDs.
-fn resolve_legacy_target_alias(id: &str) -> String {
-    match id {
-        "mux_badge" => "top_bar_brand".to_owned(),
-        "auth_pill" => "top_bar_auth".to_owned(),
-        "palette_picker" => "top_bar_palette_picker".to_owned(),
-        other => {
-            if let Some(folder) = other.strip_prefix("folder_del_") {
-                format!("folder_delete_{folder}")
-            } else if let Some(prov) = other.strip_prefix("auth_provider_") {
-                format!("auth_tab_{prov}")
-            } else {
-                other.to_owned()
-            }
-        }
-    }
 }
 
 fn cycle_id(ids: &[String], current: &str, delta: isize) -> Option<String> {
@@ -15998,7 +15773,7 @@ mod helper_intent_tests {
             .position(|e| e.id == before_id)
             .unwrap_or(0);
         let _ = shell.apply_pointer_click("habitat_buddy", 1, (80.0, 80.0), &[], (1440, 900), 100);
-        assert_eq!(shell.buddy_picker_target, Some(BuddyPickerTarget::Helper));
+        assert_eq!(shell.buddy_picker_target(), Some(&BuddyPickerTarget::Helper));
         assert_eq!(shell.left_rail.habitat().helper_buddy_id(), before_id);
         assert_eq!(shell.buddy_picker_idx, expected_idx);
         #[cfg(feature = "embedded-fun-assets")]
@@ -16054,7 +15829,11 @@ mod helper_intent_tests {
             (1440, 900),
             1_000,
         );
-        assert_eq!(shell.left_rail.habitat().thought, "warming by the torch");
+        assert_eq!(
+            shell.left_rail.habitat().left_prop.quip.as_deref(),
+            Some("warming by the torch")
+        );
+        assert!(shell.left_rail.habitat().bubble().text.is_none());
         assert!(
             (shell.left_rail.habitat().target_x - crate::left_rail::HABITAT_STAGE_MIN_X).abs()
                 < f64::EPSILON
@@ -16079,7 +15858,11 @@ mod helper_intent_tests {
             (1440, 900),
             2_000,
         );
-        assert_eq!(shell.left_rail.habitat().thought, "reading rune totem");
+        assert_eq!(
+            shell.left_rail.habitat().right_prop.quip.as_deref(),
+            Some("reading rune totem")
+        );
+        assert!(shell.left_rail.habitat().bubble().text.is_none());
         assert!(
             (shell.left_rail.habitat().target_x - crate::left_rail::HABITAT_STAGE_MAX_X).abs()
                 < f64::EPSILON

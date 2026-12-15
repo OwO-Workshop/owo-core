@@ -8,6 +8,7 @@
 //! 8-category left rail, and interactive segmented cards (Fun/Boring, 4 palettes, 10 biomes,
 //! `display.buddy_installed`, `display.reduce_motion`, auth chips, BuddyBrain, etc.).
 
+use std::cell::Cell;
 use std::error::Error;
 use std::fmt;
 
@@ -22,7 +23,9 @@ use crate::render_target::{
     push_pixel_scrollbar, ColorRgba, PixelScrollbarParams, Rect, RenderScene, SceneQuad, SceneText,
     TextAlign, Z_MODAL, Z_MODAL_SCRIM, PIXEL_SCROLLBAR_WIDTH,
 };
-use crate::right_panel::push_px_icon_themed;
+use crate::right_panel::{
+    contrast_on_accent, is_light_theme, modal_scrim_color, push_px_icon_themed,
+};
 use crate::session_presets::{
     builtin_preset_display_name, parse_presets_json, CustomSessionPreset, BUILTIN_SESSION_PRESETS,
 };
@@ -240,6 +243,7 @@ pub struct SettingsViewState {
     active_edit: Option<SettingEditDraft>,
     buddy_brain_status_badge: Option<String>,
     custom_session_presets: Vec<CustomSessionPreset>,
+    last_visible_cards: Cell<usize>,
 }
 
 impl Default for SettingsViewState {
@@ -269,6 +273,7 @@ impl SettingsViewState {
             active_edit: None,
             buddy_brain_status_badge: None,
             custom_session_presets: Vec::new(),
+            last_visible_cards: Cell::new(5),
         };
 
         let builtin_preset_ids: Vec<&str> =
@@ -912,10 +917,11 @@ impl SettingsViewState {
         let cur = self.focused_card_idx.min(len - 1) as isize;
         let next = (cur + delta).rem_euclid(len as isize) as usize;
         self.focused_card_idx = next;
+        let visible_cards = self.last_visible_cards.get().max(1);
         if next < self.scroll_offset {
             self.scroll_offset = next;
-        } else if next >= self.scroll_offset + 5 {
-            self.scroll_offset = next.saturating_sub(4);
+        } else if next >= self.scroll_offset + visible_cards {
+            self.scroll_offset = next.saturating_sub(visible_cards.saturating_sub(1));
         }
         Some(keys[next].clone())
     }
@@ -1788,116 +1794,6 @@ impl SettingsViewState {
             .count()
     }
 
-    /// Builds canonical quads for the centered `Cmd+/` Unified Searchable Settings modal.
-    #[must_use]
-    pub fn build_quads(
-        &self,
-        viewport_w: f64,
-        viewport_h: f64,
-        theme: &ResolvedTheme,
-    ) -> Vec<SceneQuad> {
-        if !self.is_open {
-            return Vec::new();
-        }
-        let t = &theme.tokens;
-        let modal_w = 780.0_f64.min((viewport_w - 64.0).max(240.0));
-        let modal_h = 560.0_f64.min((viewport_h - 96.0).max(200.0));
-        let mx = ((viewport_w - modal_w) * 0.5).floor();
-        let my = ((viewport_h - modal_h) * 0.5).floor();
-        let rail_w = 196.0_f64.min(modal_w * 0.32);
-
-        let mut quads = vec![
-            SceneQuad::new(
-                "settings_view",
-                "overlay",
-                mx,
-                my,
-                modal_w,
-                modal_h,
-                t.panel,
-            ),
-            SceneQuad::new(
-                "settings_header",
-                "decoration",
-                mx + 2.0,
-                my + 2.0,
-                modal_w - 4.0,
-                32.0,
-                t.panel_2,
-            ),
-            SceneQuad::new(
-                "settings_search_bar",
-                "settings_search",
-                mx + 12.0,
-                my + 42.0,
-                modal_w - 24.0,
-                28.0,
-                t.term_bg,
-            ),
-            SceneQuad::new(
-                "settings_category_rail",
-                "decoration",
-                mx + 2.0,
-                my + 78.0,
-                rail_w,
-                (modal_h - 82.0).max(32.0),
-                t.surface,
-            ),
-        ];
-
-        for (idx, cat) in self.categories.iter().enumerate() {
-            let cy = my + 86.0 + (idx as f64) * 28.0;
-            if cy + 24.0 > my + modal_h - 8.0 {
-                break;
-            }
-            let active = self.search_query.is_empty() && self.active_category == cat.id;
-            quads.push(SceneQuad::new(
-                format!("settings_cat_{}", cat.id),
-                "settings_category",
-                mx + 10.0,
-                cy,
-                rail_w - 16.0,
-                24.0,
-                if active { t.panel_2 } else { t.surface },
-            ));
-        }
-
-        let main_x = mx + rail_w + 14.0;
-        let main_w = (modal_w - rail_w - 26.0).max(40.0);
-        for (idx, entry) in self.visible_entries().iter().take(10).enumerate() {
-            let ry = my + 86.0 + (idx as f64) * 44.0;
-            if ry + 38.0 > my + modal_h - 8.0 {
-                break;
-            }
-            quads.push(SceneQuad::new(
-                format!("settings_row_{}", entry.key),
-                "settings_row",
-                main_x,
-                ry,
-                main_w,
-                38.0,
-                t.panel_2,
-            ));
-            quads.push(SceneQuad::new(
-                format!("settings_ctrl_{}", entry.key),
-                "decoration",
-                main_x + main_w - 84.0,
-                ry + 9.0,
-                74.0,
-                20.0,
-                if entry.read_only {
-                    t.surface
-                } else if entry.secret {
-                    t.warn
-                } else {
-                    t.accent
-                },
-            ));
-        }
-
-        quads
-    }
-
     /// Appends the biome-overgrown `780px` Unified OwO Settings modal (`Cmd+/`, `22-modal-settings.png`)
     /// at `Z_MODAL_SCRIM` / `Z_MODAL` with Fun-mode `biome_art::append_modal_ornaments` at
     /// `Z_MODAL_ORNAMENT`.
@@ -1922,7 +1818,9 @@ impl SettingsViewState {
 
         let modal_w = (viewport_w * 0.94).min(780.0).min(viewport_w);
         let my = (viewport_h * 0.08).floor().clamp(12.0, 72.0);
-        let modal_h = 640.0_f64.min((viewport_h - my - 16.0).max(120.0));
+        let modal_h = (viewport_h * 0.84)
+            .max(640.0)
+            .min((viewport_h - my - 16.0).max(120.0));
         if modal_w < 120.0 || modal_h < 120.0 {
             return;
         }
@@ -2545,11 +2443,12 @@ impl SettingsViewState {
         let visible_h = (max_body_y - cards_top).max(0.0);
         let entries = self.visible_entries();
         let start_idx = self.scroll_offset.min(entries.len());
+        let max_preset_rows = ((visible_h - 70.0).max(26.0) / 26.0).floor().max(1.0) as usize;
         let entry_height = |e: &SettingEntry| {
             if e.key == "auth.enabled_providers" {
                 104.0
             } else if e.key == "mux.session_presets" {
-                let rows = self.custom_session_presets.len().min(4);
+                let rows = self.custom_session_presets.len().min(max_preset_rows);
                 if rows == 0 {
                     84.0
                 } else {
@@ -2582,6 +2481,7 @@ impl SettingsViewState {
             scene,
             hit_rects,
         };
+        let mut rendered_cards = 0usize;
         for (offset, entry) in entries.into_iter().skip(start_idx).enumerate() {
             let abs_idx = start_idx + offset;
             let is_focused = self.focus_in_cards && abs_idx == self.focused_card_idx;
@@ -2596,7 +2496,11 @@ impl SettingsViewState {
                 &mut sink,
             );
             ry += card_h + 8.0;
+            rendered_cards += 1;
         }
+        let estimated_cards = ((visible_h + 8.0) / 86.0).floor().max(1.0) as usize;
+        self.last_visible_cards
+            .set(rendered_cards.max(estimated_cards).max(1));
         if needs_scrollbar {
             let track_rect = Rect::new(
                 mx + modal_w - 14.0 - PIXEL_SCROLLBAR_WIDTH,
@@ -2932,8 +2836,11 @@ impl SettingsViewState {
                         z_layer: Z_MODAL,
                     });
                 } else {
-                    for (pi, preset) in self.custom_session_presets.iter().take(4).enumerate() {
+                    for (pi, preset) in self.custom_session_presets.iter().enumerate() {
                         let py = rect.y + 58.0 + (pi as f64) * 26.0;
+                        if py + 22.0 > rect.bottom() - 4.0 {
+                            break;
+                        }
                         let is_def = active_default == preset.id;
                         let del_w = 22.0;
                         let def_w = 72.0;
@@ -3388,18 +3295,6 @@ fn push_seg_button(sink: &mut SettingsSink<'_>, id: &str, rect: Rect, label: &st
     });
 }
 
-fn is_light_theme(theme: &ResolvedTheme) -> bool {
-    theme.palette_id == "paper-light"
-}
-
-fn modal_scrim_color(theme: &ResolvedTheme) -> ColorRgba {
-    if is_light_theme(theme) {
-        ColorRgba::rgba(16, 24, 40, 82)
-    } else {
-        ColorRgba::rgba(4, 6, 10, 189)
-    }
-}
-
 fn pill_bg(theme: &ResolvedTheme) -> ColorRgba {
     if is_light_theme(theme) {
         theme.tokens.surface
@@ -3429,14 +3324,6 @@ fn card_bg(theme: &ResolvedTheme) -> ColorRgba {
         theme.tokens.surface
     } else {
         ColorRgba::rgba(0, 0, 0, 62)
-    }
-}
-
-fn contrast_on_accent(theme: &ResolvedTheme) -> ColorRgba {
-    if is_light_theme(theme) {
-        ColorRgba::rgb(0xff, 0xff, 0xff)
-    } else {
-        ColorRgba::rgb(0x0b, 0x0d, 0x12)
     }
 }
 

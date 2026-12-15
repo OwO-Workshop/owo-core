@@ -725,20 +725,20 @@ fn step4_regression_guards_hex_vt100_slots_cmd_n_x2_and_settings(
     gated.set_buddy_installed(true);
     assert_eq!(gated.effective_display_mode(), DisplayMode::Boring);
 
-    let bg_calls = Arc::new(AtomicU64::new(0));
+    let hab_calls = Arc::new(AtomicU64::new(0));
     shell.register_slot_bridge(
-        MuxSlotId::Backdrop,
+        MuxSlotId::HabitatStrip,
         Box::new(CountingSlotBridge {
-            slot: "backdrop",
-            fun_calls: Arc::clone(&bg_calls),
+            slot: "habitat_strip",
+            fun_calls: Arc::clone(&hab_calls),
         }),
     );
     assert_eq!(shell.set_display_mode(DisplayMode::Fun), DisplayMode::Fun);
     let (scene, _) = shell.build_scene(1_440, 900, 1.0, 42)?;
-    assert_eq!(bg_calls.load(Ordering::Relaxed), 1);
-    assert_eq!(
-        scene.quads[0].id, "slot_fun_marker",
-        "Backdrop slot must render behind top_bar/chrome"
+    assert_eq!(hab_calls.load(Ordering::Relaxed), 1);
+    assert!(
+        scene.quads.iter().any(|q| q.id == "slot_fun_marker"),
+        "HabitatStrip slot must render in Fun mode"
     );
 
     // 3. Rapid two-tap Cmd+N x2 rolls back tentative scratch session cleanly.
@@ -765,7 +765,7 @@ fn step4_regression_guards_hex_vt100_slots_cmd_n_x2_and_settings(
             y: 0.0,
             button: Some("left".into()),
             count: 1,
-            target_id: Some("folder_del_Lab".into()),
+            target_id: Some("folder_delete_Lab".into()),
         }]),
         &clock,
     )?;
@@ -854,7 +854,7 @@ fn pointer_interactions_auth_handoff_palettes_and_window_seam(
             y: 0.0,
             button: Some("left".into()),
             count: 1,
-            target_id: Some("auth_pill".into()),
+            target_id: Some("top_bar_auth".into()),
         }]),
         &clock,
     )?;
@@ -891,7 +891,7 @@ fn pointer_interactions_auth_handoff_palettes_and_window_seam(
                 y: 0.0,
                 button: Some("left".into()),
                 count: 1,
-                target_id: Some("palette_picker".into()),
+                target_id: Some("top_bar_palette_picker".into()),
             },
             InjectEvent::PointerClick {
                 x: 0.0,
@@ -945,7 +945,7 @@ fn pointer_interactions_auth_handoff_palettes_and_window_seam(
             y: 0.0,
             button: Some("left".into()),
             count: 1,
-            target_id: Some("folder_del_Lab".into()),
+            target_id: Some("folder_delete_Lab".into()),
         }]),
         &clock,
     )?;

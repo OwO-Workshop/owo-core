@@ -6,6 +6,8 @@
 //! In Fun mode, both modals render `.v16-frame` at `Z_MODAL` over `Z_MODAL_SCRIM` with
 //! per-biome overgrowth ornaments at `Z_MODAL_ORNAMENT`.
 
+use std::cell::Cell;
+
 use owo_ctl::LayoutRect;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -16,14 +18,16 @@ use crate::px_icon::PxIcon;
 use crate::render_target::{
     ColorRgba, Rect, RenderScene, SceneQuad, SceneText, TextAlign, Z_MODAL, Z_MODAL_SCRIM,
 };
-use crate::right_panel::push_px_icon_themed;
+use crate::right_panel::{
+    contrast_on_accent, is_light_theme, modal_scrim_color, push_px_icon_themed,
+};
 use crate::{DisplayMode, MonitorOverlay};
 
 /// Maximum retained wire frames in the viewer's bounded replay ring.
 pub const MAX_WIRE_FRAMES: usize = 256;
 
-/// Maximum rows rendered in the Wire Inspector frame table viewport at once.
-pub const WIRE_TABLE_VISIBLE_ROWS: usize = 6;
+/// Fallback rows rendered in the Wire Inspector frame table before a viewport layout pass runs.
+const DEFAULT_WIRE_TABLE_VISIBLE_ROWS: usize = 6;
 
 /// Single daemon health entry displayed in the `Cmd+M` System Monitor.
 #[derive(Debug, Clone, PartialEq)]
@@ -317,11 +321,12 @@ pub struct MonitorWireState {
     active_pty_fd: Option<i32>,
     shm_attached: bool,
     pub reduce_motion: bool,
+    last_wire_visible_rows: Cell<usize>,
 }
 
 impl Default for MonitorWireState {
     fn default() -> Self {
-        Self::new()
+        Self::new_live()
     }
 }
 
@@ -343,6 +348,7 @@ impl MonitorWireState {
             active_pty_fd: None,
             shm_attached: false,
             reduce_motion: false,
+            last_wire_visible_rows: Cell::new(DEFAULT_WIRE_TABLE_VISIBLE_ROWS),
         };
         state.record_wire_frame(
             24_841_102,
@@ -439,6 +445,7 @@ impl MonitorWireState {
             active_pty_fd: None,
             shm_attached: false,
             reduce_motion: false,
+            last_wire_visible_rows: Cell::new(DEFAULT_WIRE_TABLE_VISIBLE_ROWS),
         }
     }
 
@@ -529,7 +536,7 @@ impl MonitorWireState {
     pub fn max_wire_scroll_offset(&self) -> usize {
         self.filtered_frames()
             .len()
-            .saturating_sub(WIRE_TABLE_VISIBLE_ROWS)
+            .saturating_sub(self.last_wire_visible_rows.get().max(1))
     }
 
     /// Scrolls the Wire Inspector frame table by `delta` rows (`+` toward older frames, `-`
@@ -829,12 +836,14 @@ impl MonitorWireState {
 
         let modal_w = (viewport_w * 0.94).min(680.0).min(viewport_w);
         let my = (viewport_h * 0.08).floor().clamp(12.0, 72.0);
+        let max_modal_h = (viewport_h - my - 16.0).max(120.0);
         let desired_h: f64 = if self.mode == MonitorOverlay::Monitor {
-            578.0
+            let needed = 290.0 + (self.snapshot.daemons.len() as f64) * 26.0;
+            needed.max(578.0)
         } else {
-            620.0
+            (viewport_h * 0.78).max(620.0)
         };
-        let modal_h = desired_h.min((viewport_h - my - 16.0).max(120.0));
+        let modal_h = desired_h.min(max_modal_h);
         if modal_w < 120.0 || modal_h < 120.0 {
             return;
         }
@@ -1748,11 +1757,7 @@ impl MonitorWireState {
         let toolbar_h = 28.0;
         let spark_w = (bw * 0.27).clamp(40.0, 168.0);
         let btn_w = ((bw - spark_w) * 0.16).clamp(36.0, 68.0);
-        let filter_w = if self.live_mode {
-            (bw - spark_w - btn_w - 14.0).max(24.0)
-        } else {
-            (bw - spark_w - btn_w * 2.0 - 20.0).max(24.0)
-        };
+        let filter_w = (bw - spark_w - btn_w - 14.0).max(24.0);
 
         let filter_quad = SceneQuad::new(
             "wire_filter_input",
@@ -1798,16 +1803,6 @@ impl MonitorWireState {
             if self.wire_paused { "Resume" } else { "Pause" },
             self.wire_paused,
         );
-        if !self.live_mode {
-            let add_x = pause_x + btn_w + 6.0;
-            push_wire_button(
-                sink,
-                "wire_add_frame",
-                [add_x, bar_y, btn_w, toolbar_h],
-                "+ Frame",
-                false,
-            );
-        }
 
         let spark_x = bx + bw - spark_w;
         sink.scene.push_quad(
@@ -1877,7 +1872,9 @@ impl MonitorWireState {
         if avail < 52.0 {
             return cy;
         }
-        let list_h = 152.0_f64.min((avail - 108.0).max(52.0)).min(avail);
+        let list_h = (avail - 156.0).max(152.0_f64.min((avail - 108.0).max(52.0))).min(avail);
+        let visible_rows = (((list_h - 25.0).max(20.0)) / 21.0).floor().max(1.0) as usize;
+        self.last_wire_visible_rows.set(visible_rows);
         sink.scene.push_quad(
             SceneQuad::new("wire_list_box", "decoration", bx, cy, bw, list_h, t.term_bg)
                 .with_border(t.border, 1.0)
@@ -1939,14 +1936,9 @@ impl MonitorWireState {
             return cy + list_h + 7.0;
         }
         let strip_bg = wire_row_strip_bg(sink.theme);
-        let max_offset = filtered.len().saturating_sub(WIRE_TABLE_VISIBLE_ROWS);
+        let max_offset = filtered.len().saturating_sub(visible_rows);
         let offset = self.wire_scroll_offset.min(max_offset);
-        for frame in filtered
-            .iter()
-            .rev()
-            .skip(offset)
-            .take(WIRE_TABLE_VISIBLE_ROWS)
-        {
+        for frame in filtered.iter().rev().skip(offset).take(visible_rows) {
             if row_y + 20.0 > cy + list_h - 4.0 {
                 break;
             }
@@ -2398,268 +2390,12 @@ impl MonitorWireState {
         });
     }
 
-    /// Renders the tab-less Monitor (`Cmd+M`) or Wire Inspector (`Cmd+M x2`) inside the
-    /// `316px` right panel bounds with strictly ZERO System/Wire tab bar at the top.
-    #[must_use]
-    pub fn build_panel_quads(
-        &self,
-        x: f64,
-        y: f64,
-        w: f64,
-        h: f64,
-        theme: &ResolvedTheme,
-    ) -> Vec<SceneQuad> {
-        let t = &theme.tokens;
-        let pad = 10.0;
-        let inner_w = (w - pad * 2.0).max(24.0);
-
-        match self.mode {
-            MonitorOverlay::Closed => Vec::new(),
-            MonitorOverlay::Monitor => {
-                let mut quads = vec![
-                    SceneQuad::new(
-                        "monitor_view",
-                        "monitor_view",
-                        x + 2.0,
-                        y + 2.0,
-                        w - 4.0,
-                        h - 4.0,
-                        t.panel,
-                    ),
-                    SceneQuad::new(
-                        "monitor_header",
-                        "decoration",
-                        x + pad,
-                        y + pad,
-                        inner_w,
-                        24.0,
-                        t.panel_2,
-                    ),
-                    SceneQuad::new(
-                        "monitor_title_accent",
-                        "decoration",
-                        x + pad + 8.0,
-                        y + pad + 9.0,
-                        108.0,
-                        6.0,
-                        t.accent,
-                    ),
-                ];
-
-                let cores_top = y + 44.0;
-                let cores_h = 64.0;
-                quads.push(SceneQuad::new(
-                    "monitor_cpu_box",
-                    "decoration",
-                    x + pad,
-                    cores_top,
-                    inner_w,
-                    cores_h,
-                    t.surface,
-                ));
-                let n = self.snapshot.cpu_cores.len().clamp(1, 16);
-                let gap = 4.0_f64.min((inner_w - 16.0) * 0.04);
-                let bw = (((inner_w - 16.0) - gap * (n as f64 - 1.0)) / (n as f64)).max(2.0);
-                for (idx, &pct) in self.snapshot.cpu_cores.iter().take(16).enumerate() {
-                    let frac = (f64::from(pct.min(100)) / 100.0).max(0.08);
-                    let bh = (cores_h - 16.0) * frac;
-                    let bx = x + pad + 8.0 + (idx as f64) * (bw + gap);
-                    let by = cores_top + cores_h - 8.0 - bh;
-                    quads.push(SceneQuad::new(
-                        format!("monitor_core_{idx}"),
-                        "decoration",
-                        bx,
-                        by,
-                        bw,
-                        bh,
-                        if pct >= 75 { t.warn } else { t.ok },
-                    ));
-                }
-
-                let ram_top = cores_top + cores_h + 12.0;
-                let ram = compute_ram_segments(&self.snapshot, inner_w);
-                quads.push(SceneQuad::new(
-                    "monitor_ram_track",
-                    "decoration",
-                    x + pad,
-                    ram_top,
-                    inner_w,
-                    12.0,
-                    t.surface,
-                ));
-                if ram.active_w > 0.0 {
-                    quads.push(SceneQuad::new(
-                        "monitor_ram_active",
-                        "decoration",
-                        x + pad,
-                        ram_top,
-                        ram.active_w,
-                        12.0,
-                        t.accent,
-                    ));
-                }
-                if ram.wired_w > 0.0 {
-                    quads.push(SceneQuad::new(
-                        "monitor_ram_wired",
-                        "decoration",
-                        x + pad + ram.active_w,
-                        ram_top,
-                        ram.wired_w,
-                        12.0,
-                        t.warn,
-                    ));
-                }
-                if ram.cached_w > 0.0 {
-                    quads.push(SceneQuad::new(
-                        "monitor_ram_cached",
-                        "decoration",
-                        x + pad + ram.active_w + ram.wired_w,
-                        ram_top,
-                        ram.cached_w,
-                        12.0,
-                        t.ok,
-                    ));
-                }
-
-                let mut row_y = ram_top + 26.0;
-                for daemon in &self.snapshot.daemons {
-                    if row_y + 24.0 > y + h - 10.0 {
-                        break;
-                    }
-                    quads.push(SceneQuad::new(
-                        format!("monitor_daemon_{}", daemon.name),
-                        "decoration",
-                        x + pad,
-                        row_y,
-                        inner_w,
-                        22.0,
-                        t.panel_2,
-                    ));
-                    quads.push(SceneQuad::new(
-                        format!("monitor_daemon_pip_{}", daemon.name),
-                        "decoration",
-                        x + pad + 8.0,
-                        row_y + 7.0,
-                        7.0,
-                        7.0,
-                        if daemon.online { t.ok } else { t.idle },
-                    ));
-                    row_y += 28.0;
-                }
-                quads
-            }
-            MonitorOverlay::WireInspector => {
-                let mut quads = vec![
-                    SceneQuad::new(
-                        "wire_inspector",
-                        "wire_inspector",
-                        x + 2.0,
-                        y + 2.0,
-                        w - 4.0,
-                        h - 4.0,
-                        t.panel,
-                    ),
-                    SceneQuad::new(
-                        "wire_header",
-                        "decoration",
-                        x + pad,
-                        y + pad,
-                        inner_w,
-                        24.0,
-                        t.panel_2,
-                    ),
-                    SceneQuad::new(
-                        "wire_title_accent",
-                        "decoration",
-                        x + pad + 8.0,
-                        y + pad + 9.0,
-                        132.0,
-                        6.0,
-                        t.accent_2,
-                    ),
-                    SceneQuad::new(
-                        "wire_filter_input",
-                        "wire_filter",
-                        x + pad,
-                        y + 42.0,
-                        inner_w,
-                        24.0,
-                        t.term_bg,
-                    ),
-                ];
-
-                let frames = self.filtered_frames();
-                let mut row_y = y + 74.0;
-                let max_list_y = (y + h - 120.0).max(row_y + 24.0);
-                let max_offset = frames.len().saturating_sub(WIRE_TABLE_VISIBLE_ROWS);
-                let offset = self.wire_scroll_offset.min(max_offset);
-                for frame in frames.iter().rev().skip(offset).take(12) {
-                    if row_y + 22.0 > max_list_y {
-                        break;
-                    }
-                    let selected = self.selected_seq == Some(frame.seq);
-                    quads.push(SceneQuad::new(
-                        format!("wire_row_{}", frame.seq),
-                        "wire_row",
-                        x + pad,
-                        row_y,
-                        inner_w,
-                        20.0,
-                        if selected { t.panel_2 } else { t.term_bg },
-                    ));
-                    quads.push(SceneQuad::new(
-                        format!("wire_row_seq_{}", frame.seq),
-                        "decoration",
-                        x + pad + 6.0,
-                        row_y + 7.0,
-                        24.0,
-                        6.0,
-                        t.accent,
-                    ));
-                    row_y += 24.0;
-                }
-
-                let replay_y = (y + h - 76.0).max(row_y + 8.0);
-                quads.push(SceneQuad::new(
-                    "wire_replay_bar",
-                    "wire_replay",
-                    x + pad,
-                    replay_y,
-                    inner_w,
-                    64.0,
-                    t.panel_2,
-                ));
-                quads.push(SceneQuad::new(
-                    "wire_replay_track",
-                    "decoration",
-                    x + pad + 10.0,
-                    replay_y + 34.0,
-                    (inner_w - 20.0).max(12.0),
-                    6.0,
-                    t.surface,
-                ));
-                quads
-            }
-        }
-    }
 }
 
 struct ModalSink<'a> {
     theme: &'a ResolvedTheme,
     scene: &'a mut RenderScene,
     hit_rects: &'a mut Vec<LayoutRect>,
-}
-
-fn is_light_theme(theme: &ResolvedTheme) -> bool {
-    theme.palette_id == "paper-light"
-}
-
-fn modal_scrim_color(theme: &ResolvedTheme) -> ColorRgba {
-    if is_light_theme(theme) {
-        ColorRgba::rgba(16, 24, 40, 82)
-    } else {
-        ColorRgba::rgba(4, 6, 10, 189)
-    }
 }
 
 fn pill_bg(theme: &ResolvedTheme) -> ColorRgba {
@@ -2691,14 +2427,6 @@ fn wire_row_strip_bg(theme: &ResolvedTheme) -> ColorRgba {
         ColorRgba::rgba(16, 24, 40, 8)
     } else {
         ColorRgba::rgba(255, 255, 255, 6)
-    }
-}
-
-fn contrast_on_accent(theme: &ResolvedTheme) -> ColorRgba {
-    if is_light_theme(theme) {
-        ColorRgba::rgb(0xff, 0xff, 0xff)
-    } else {
-        ColorRgba::rgb(0x0b, 0x0d, 0x12)
     }
 }
 

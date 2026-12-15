@@ -1695,23 +1695,6 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             }
         }
         for (sid, topic, summary) in output_reactions {
-            if topic == "mux.output_error" {
-                self.shell.pulse_buddy_reaction(
-                    "alarmed",
-                    "alarmed",
-                    Some("?"),
-                    "uh oh, spotted an error!",
-                    now_ms,
-                );
-            } else {
-                self.shell.pulse_buddy_reaction(
-                    "happy",
-                    "celebrate",
-                    Some("ok!"),
-                    "nice! all green!",
-                    now_ms,
-                );
-            }
             self.shell
                 .queue_mux_buddy_event(topic, &summary, Some(&sid), None, now_ms);
             changed = true;
