@@ -15,8 +15,8 @@ use owo_cli::daemon_cmd::{
 };
 use owo_cli::doctor_backup::{
     discover_component_dbs, discover_component_manifests, discover_component_manifests_in_roots,
-    execute_backup, execute_restore, run_doctor, run_doctor_with_options, DoctorOptions,
-    ManifestDiscoveryRoots,
+    execute_backup, execute_restore, run_doctor, run_doctor_with_options, run_doctor_with_roots,
+    DoctorOptions, ManifestDiscoveryRoots,
 };
 use owo_cli::lifecycle::{
     execute_offline_rollback, execute_update_from_dir, parse_rollback_args, parse_update_args,
@@ -1733,15 +1733,20 @@ fn doctor_real_workspace_manifests_align_prefix_and_authd_paths_and_strict_mode(
         fs::set_permissions(&dest, fs::Permissions::from_mode(0o600))?;
     }
 
-    // Seed prefix binaries under an isolated install prefix (NOT under products/<service_id>/).
+    // Seed prefix binaries under an isolated install prefix (NOT under products/<service_id>/),
+    // plus OwO Mux as an installed .app bundle under the prefix.
     let prefix = tmp.path().join("prefix");
     let libexec = prefix.join("libexec");
     fs::create_dir_all(&libexec)?;
-    for bin_name in ["owo-stats", "owo-hw-broker", "owo-mux"] {
+    for bin_name in ["owo-stats", "owo-hw-broker"] {
         let bin_path = libexec.join(bin_name);
         fs::write(&bin_path, b"#!/bin/sh\nexit 0\n")?;
         fs::set_permissions(&bin_path, fs::Permissions::from_mode(0o755))?;
     }
+    let mux_bin = prefix.join("OwO Mux.app/Contents/MacOS/owo-mux");
+    fs::create_dir_all(mux_bin.parent().ok_or("missing mux MacOS dir")?)?;
+    fs::write(&mux_bin, b"#!/bin/sh\nexit 0\n")?;
+    fs::set_permissions(&mux_bin, fs::Permissions::from_mode(0o755))?;
 
     // Seed real component SQLite DBs at their canonical runtime locations.
     let authd_db = owo_home.join("products/authd/authd.db");
@@ -1796,7 +1801,10 @@ fn doctor_real_workspace_manifests_align_prefix_and_authd_paths_and_strict_mode(
     for (probe_id, expected_suffix) in [
         ("component.stats.probe.stats-bin", "libexec/owo-stats"),
         ("component.hw.probe.hw-broker-bin", "libexec/owo-hw-broker"),
-        ("component.mux.probe.mux-bin", "libexec/owo-mux"),
+        (
+            "component.mux.probe.mux-bin",
+            "OwO Mux.app/Contents/MacOS/owo-mux",
+        ),
         (
             "component.auth.probe.authd-db-header",
             "products/authd/authd.db",
@@ -3011,6 +3019,199 @@ fn doctor_flags_installed_plists_without_path_and_fix_rerenders_them() -> TestRe
         Some("failed")
     );
     assert!(sym_runner.calls.is_empty());
+    Ok(())
+}
+
+#[test]
+fn doctor_mux_app_bundle_probe_passes_when_installed_and_fails_with_bundle_hint_when_missing(
+) -> TestResult {
+    let tmp = TempTestDir::new("doctor-mux-bundle")?;
+    let home = tmp.path().join("home");
+    let owo_home = tmp.path().join("owo-home");
+    let prefix = tmp.path().join("prefix");
+    fs::create_dir_all(&home)?;
+    fs::create_dir_all(&prefix)?;
+    fs::set_permissions(&home, fs::Permissions::from_mode(0o700))?;
+    fs::set_permissions(&prefix, fs::Permissions::from_mode(0o700))?;
+    setup_base_owo_home(&owo_home)?;
+    fs::set_permissions(&owo_home, fs::Permissions::from_mode(0o700))?;
+
+    let workspace_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)
+        .ok_or("missing workspace root")?
+        .to_path_buf();
+    let mux_manifest_raw = fs::read(workspace_root.join("crates/owo-mux/owo-component.json"))?;
+    let dest = owo_home.join("global/components/mux.json");
+    fs::write(&dest, mux_manifest_raw)?;
+    fs::set_permissions(&dest, fs::Permissions::from_mode(0o600))?;
+
+    // Install OwO Mux strictly as ~/Applications/OwO Mux.app (zero libexec/owo-mux binary).
+    let mux_app = home.join("Applications/OwO Mux.app");
+    let mux_bin = mux_app.join("Contents/MacOS/owo-mux");
+    fs::create_dir_all(mux_bin.parent().ok_or("missing MacOS parent")?)?;
+    fs::write(&mux_bin, b"#!/bin/sh\nexit 0\n")?;
+    fs::set_permissions(&mux_bin, fs::Permissions::from_mode(0o755))?;
+    for dir in [
+        home.join("Applications"),
+        mux_app.clone(),
+        mux_app.join("Contents"),
+        mux_app.join("Contents/MacOS"),
+    ] {
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755))?;
+    }
+
+    let sock_path = owo_home.join("global/run/owod.sock");
+    let _listener = CtlUnixListener::bind(&sock_path)?;
+
+    // Bundle-present: `owo doctor` passes via CLI with isolated HOME/OWO_HOME.
+    let present = owo_cmd(&home)?
+        .args(["doctor"])
+        .env("OWO_HOME", &owo_home)
+        .env("OWO_CTL_SOCK", &sock_path)
+        .env("OWO_PREFIX", &prefix)
+        .output()?;
+    assert!(
+        present.status.success(),
+        "owo doctor should pass with ~/Applications/OwO Mux.app present: stdout={} stderr={}",
+        String::from_utf8_lossy(&present.stdout),
+        String::from_utf8_lossy(&present.stderr)
+    );
+    let present_json: Value = serde_json::from_slice(&present.stdout)?;
+    assert_eq!(present_json.get("ok"), Some(&Value::Bool(true)));
+    let present_probe = present_json["checks"]
+        .as_array()
+        .and_then(|arr| {
+            arr.iter().find(|c| {
+                c.get("id").and_then(Value::as_str) == Some("component.mux.probe.mux-bin")
+            })
+        })
+        .ok_or("missing component.mux.probe.mux-bin in CLI report")?;
+    assert_eq!(present_probe["status"], "ok");
+    assert_eq!(
+        present_probe["target"].as_str(),
+        Some(mux_bin.to_string_lossy().as_ref())
+    );
+
+    // Bundle-missing: removing ~/Applications/OwO Mux.app fails with fix_hint naming OwO Mux.app.
+    fs::remove_dir_all(&mux_app)?;
+    let isolated_roots = ManifestDiscoveryRoots {
+        install_prefix: Some(prefix.clone()),
+        owo_home: owo_home.clone(),
+        app_bundle_dirs: vec![home.join("Applications")],
+    };
+    let missing_report = run_doctor_with_roots(&isolated_roots, &sock_path, false, false)?;
+    assert!(!missing_report.ok);
+    let missing_probe = missing_report
+        .checks
+        .iter()
+        .find(|c| c.id == "component.mux.probe.mux-bin")
+        .ok_or("missing component.mux.probe.mux-bin in isolated missing-bundle report")?;
+    assert_eq!(missing_probe.status, "failed");
+    assert_eq!(
+        missing_probe.target.as_deref(),
+        Some(mux_bin.to_string_lossy().as_ref())
+    );
+    let fix_hint = missing_probe
+        .fix_hint
+        .as_deref()
+        .ok_or("missing fix_hint for mux-bin")?;
+    assert!(
+        fix_hint.contains("OwO Mux.app"),
+        "fix_hint must name OwO Mux.app, got: {fix_hint}"
+    );
+
+    if !Path::new("/Applications/OwO Mux.app/Contents/MacOS/owo-mux").exists() {
+        let missing_cli = owo_cmd(&home)?
+            .args(["doctor"])
+            .env("OWO_HOME", &owo_home)
+            .env("OWO_CTL_SOCK", &sock_path)
+            .env("OWO_PREFIX", &prefix)
+            .output()?;
+        assert!(
+            !missing_cli.status.success(),
+            "owo doctor must fail when OwO Mux.app is missing: stdout={}",
+            String::from_utf8_lossy(&missing_cli.stdout)
+        );
+        let missing_json: Value = serde_json::from_slice(&missing_cli.stdout)?;
+        assert_eq!(missing_json.get("ok"), Some(&Value::Bool(false)));
+        let cli_probe = missing_json["checks"]
+            .as_array()
+            .and_then(|arr| {
+                arr.iter().find(|c| {
+                    c.get("id").and_then(Value::as_str) == Some("component.mux.probe.mux-bin")
+                })
+            })
+            .ok_or("missing component.mux.probe.mux-bin in CLI missing-bundle report")?;
+        assert_eq!(cli_probe["status"], "failed");
+        assert!(cli_probe["fix_hint"]
+            .as_str()
+            .is_some_and(|h| h.contains("OwO Mux.app")));
+    }
+
+    // Prefix-relative bundle layouts (<prefix>/Applications/OwO Mux.app and <prefix>/OwO Mux.app)
+    // both pass even with empty app_bundle_dirs.
+    let prefix_only_roots = ManifestDiscoveryRoots {
+        install_prefix: Some(prefix.clone()),
+        owo_home: owo_home.clone(),
+        app_bundle_dirs: Vec::new(),
+    };
+    let prefix_apps_bin = prefix.join("Applications/OwO Mux.app/Contents/MacOS/owo-mux");
+    fs::create_dir_all(prefix_apps_bin.parent().ok_or("missing parent")?)?;
+    fs::write(&prefix_apps_bin, b"#!/bin/sh\nexit 0\n")?;
+    fs::set_permissions(&prefix_apps_bin, fs::Permissions::from_mode(0o755))?;
+    let prefix_apps_report = run_doctor_with_roots(&prefix_only_roots, &sock_path, false, false)?;
+    assert!(prefix_apps_report.ok);
+    let prefix_apps_probe = prefix_apps_report
+        .checks
+        .iter()
+        .find(|c| c.id == "component.mux.probe.mux-bin")
+        .ok_or("missing mux-bin probe for prefix/Applications layout")?;
+    assert_eq!(prefix_apps_probe.status, "ok");
+    assert_eq!(
+        prefix_apps_probe.target.as_deref(),
+        Some(prefix_apps_bin.to_string_lossy().as_ref())
+    );
+    fs::remove_dir_all(prefix.join("Applications"))?;
+
+    let prefix_direct_bin = prefix.join("OwO Mux.app/Contents/MacOS/owo-mux");
+    fs::create_dir_all(prefix_direct_bin.parent().ok_or("missing parent")?)?;
+    fs::write(&prefix_direct_bin, b"#!/bin/sh\nexit 0\n")?;
+    fs::set_permissions(&prefix_direct_bin, fs::Permissions::from_mode(0o755))?;
+    let prefix_direct_report = run_doctor_with_roots(&prefix_only_roots, &sock_path, false, false)?;
+    assert!(prefix_direct_report.ok);
+    let prefix_direct_probe = prefix_direct_report
+        .checks
+        .iter()
+        .find(|c| c.id == "component.mux.probe.mux-bin")
+        .ok_or("missing mux-bin probe for prefix/OwO Mux.app layout")?;
+    assert_eq!(prefix_direct_probe.status, "ok");
+    assert_eq!(
+        prefix_direct_probe.target.as_deref(),
+        Some(prefix_direct_bin.to_string_lossy().as_ref())
+    );
+    fs::remove_dir_all(prefix.join("OwO Mux.app"))?;
+
+    // Symlinked ~/Applications/OwO Mux.app is rejected fail-closed.
+    let decoy_app = tmp.path().join("decoy-app");
+    let decoy_bin = decoy_app.join("Contents/MacOS/owo-mux");
+    fs::create_dir_all(decoy_bin.parent().ok_or("missing decoy parent")?)?;
+    fs::write(&decoy_bin, b"#!/bin/sh\nexit 0\n")?;
+    symlink(&decoy_app, &mux_app)?;
+    let sym_report = run_doctor_with_roots(&isolated_roots, &sock_path, false, false)?;
+    assert!(!sym_report.ok);
+    let sym_probe = sym_report
+        .checks
+        .iter()
+        .find(|c| c.id == "component.mux.probe.mux-bin")
+        .ok_or("missing mux-bin probe for symlinked bundle")?;
+    assert_eq!(sym_probe.status, "failed");
+    assert!(
+        sym_probe.message.contains("symlink"),
+        "expected symlink rejection message, got: {}",
+        sym_probe.message
+    );
+
     Ok(())
 }
 
