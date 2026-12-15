@@ -10,9 +10,27 @@ use std::{
     collections::VecDeque,
     path::{Path, PathBuf},
     process::Command,
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
     thread,
+    time::Duration,
 };
+
+/// Default timeout for bounded `owo-auth-probe` helper invocations.
+pub const DEFAULT_PROBE_HELPER_TIMEOUT: Duration = Duration::from_secs(30);
+
+const MAX_HELPER_STDERR_BYTES: u64 = 8_192;
+
+pub(crate) fn default_probe_helper_path() -> Result<PathBuf, AuthError> {
+    std::env::current_exe()
+        .map_err(|source| AuthError::Io {
+            context: "Find owo-auth-probe".into(),
+            source,
+        })
+        .map(|exe| exe.with_file_name("owo-auth-probe"))
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -47,64 +65,135 @@ pub(crate) struct Workspace {
     pub helper: Option<(PathBuf, std::time::Duration)>,
 }
 
-/// Keep the whole helper process tree on a single deadline. Read concurrently
-/// so a response larger than the OS pipe buffer cannot stall the helper.
-fn refresh(
+/// Runs an external helper binary in its own process group under a single bounded deadline,
+/// reading stdout and stderr concurrently so pipe buffers cannot stall the child.
+/// Kills the whole process group on timeout or cancellation and sanitizes failure details.
+pub(crate) fn run_helper_bounded(
     helper: &Path,
-    cwd: &Path,
-    providers: &[String],
-    timeout: std::time::Duration,
-) -> std::io::Result<Report> {
+    args: &[String],
+    cwd: Option<&Path>,
+    timeout: Duration,
+    cancel: Option<&AtomicBool>,
+) -> std::io::Result<Vec<u8>> {
     use std::{
-        io::{Error, Read},
+        io::{Error, ErrorKind, Read},
         os::unix::process::CommandExt,
         process::Stdio,
-        time::{Duration, Instant},
+        time::Instant,
     };
-    let mut child = Command::new(helper)
-        .arg("--workspace")
-        .args(providers)
-        .current_dir(cwd)
+    let mut cmd = Command::new(helper);
+    cmd.args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .process_group(0)
-        .spawn()?;
+        .stderr(Stdio::piped())
+        .process_group(0);
+    if let Some(dir) = cwd {
+        cmd.current_dir(dir);
+    }
+    let mut child = cmd.spawn()?;
     let stdout = child
         .stdout
         .take()
         .ok_or_else(|| Error::other("probe output unavailable"))?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| Error::other("probe stderr unavailable"))?;
     let deadline = Instant::now() + timeout;
     thread::scope(|scope| {
-        let reader = scope.spawn(move || {
+        let out_reader = scope.spawn(move || {
             let mut bytes = Vec::new();
             stdout
                 .take((owo_ctl::MAX_FRAME_BYTES / 2 + 1) as u64)
                 .read_to_end(&mut bytes)?;
             Ok::<_, Error>(bytes)
         });
+        let err_reader = scope.spawn(move || {
+            let mut bytes = Vec::new();
+            stderr.take(MAX_HELPER_STDERR_BYTES).read_to_end(&mut bytes)?;
+            Ok::<_, Error>(bytes)
+        });
         let status = loop {
             if let Some(status) = child.try_wait()? {
                 break status;
             }
+            if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+                kill_helper_tree(&mut child)?;
+                return Err(Error::new(ErrorKind::Interrupted, "probe cancelled"));
+            }
             if Instant::now() >= deadline {
-                // SAFETY: this is our still-unreaped child and its private process group.
-                if unsafe { libc::killpg(child.id() as libc::pid_t, libc::SIGKILL) } != 0 {
-                    child.kill()?;
-                }
-                child.wait()?;
-                return Err(Error::new(std::io::ErrorKind::TimedOut, "probe timed out"));
+                kill_helper_tree(&mut child)?;
+                return Err(Error::new(ErrorKind::TimedOut, "probe timed out"));
             }
             thread::sleep(Duration::from_millis(25));
         };
-        let bytes = reader
+        let bytes = out_reader
             .join()
             .map_err(|_| Error::other("probe reader failed"))??;
-        if !status.success() || bytes.len() > owo_ctl::MAX_FRAME_BYTES / 2 {
-            return Err(Error::other("probe unavailable or oversize"));
+        let err_bytes = err_reader
+            .join()
+            .map_err(|_| Error::other("probe stderr reader failed"))??;
+        if !status.success() {
+            let stderr_text = String::from_utf8_lossy(&err_bytes);
+            let detail = sanitize_helper_failure(status.code(), &stderr_text);
+            return Err(Error::other(detail));
         }
-        Ok(serde_json::from_slice(&bytes)?)
+        if bytes.len() > owo_ctl::MAX_FRAME_BYTES / 2 {
+            return Err(Error::other("probe output oversize"));
+        }
+        Ok(bytes)
     })
+}
+
+fn kill_helper_tree(child: &mut std::process::Child) -> std::io::Result<()> {
+    // SAFETY: this is our still-unreaped child and its private process group.
+    if unsafe { libc::killpg(child.id() as libc::pid_t, libc::SIGKILL) } != 0 {
+        let _ = child.kill();
+    }
+    let _ = child.wait()?;
+    Ok(())
+}
+
+fn sanitize_helper_failure(code: Option<i32>, stderr: &str) -> String {
+    let trimmed = stderr.trim();
+    let code_label = match code {
+        Some(c) => format!("exited with status {c}"),
+        None => "terminated by signal".to_owned(),
+    };
+    if trimmed.is_empty() {
+        return format!("probe helper {code_label}");
+    }
+    if crate::secret_guard::reject_raw_credentials("probe_stderr", trimmed).is_err() {
+        return format!("probe helper {code_label} (stderr redacted)");
+    }
+    let first_line: String = trimmed
+        .lines()
+        .find(|l| !l.trim().is_empty())
+        .unwrap_or_default()
+        .trim()
+        .chars()
+        .take(180)
+        .collect();
+    if first_line.is_empty() {
+        format!("probe helper {code_label}")
+    } else {
+        format!("probe helper {code_label}: {first_line}")
+    }
+}
+
+/// Keep the whole helper process tree on a single deadline. Read concurrently
+/// so a response larger than the OS pipe buffer cannot stall the helper.
+fn refresh(
+    helper: &Path,
+    cwd: &Path,
+    providers: &[String],
+    timeout: Duration,
+) -> std::io::Result<Report> {
+    let mut args = Vec::with_capacity(providers.len().saturating_add(1));
+    args.push("--workspace".to_owned());
+    args.extend(providers.iter().cloned());
+    let bytes = run_helper_bounded(helper, &args, Some(cwd), timeout, None)?;
+    Ok(serde_json::from_slice(&bytes)?)
 }
 
 fn cached_usage() -> Option<ProviderQuotaReading> {
@@ -174,15 +263,7 @@ impl Workspace {
             } else {
                 let (helper, timeout) = match &self.helper {
                     Some(fixture) => fixture.clone(),
-                    None => (
-                        std::env::current_exe()
-                            .map_err(|source| AuthError::Io {
-                                context: "Find owo-auth-probe".into(),
-                                source,
-                            })?
-                            .with_file_name("owo-auth-probe"),
-                        std::time::Duration::from_secs(30),
-                    ),
+                    None => (default_probe_helper_path()?, DEFAULT_PROBE_HELPER_TIMEOUT),
                 };
                 let providers = config.enabled_provider_names();
                 let root = cwd.clone();

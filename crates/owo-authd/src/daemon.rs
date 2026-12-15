@@ -9,12 +9,14 @@
 //!   ever dropping an RPC reply on transient state-publish failures.
 
 use std::collections::{HashMap, HashSet};
+use std::io::ErrorKind;
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{mpsc, Arc};
+use std::thread;
 use std::time::Duration;
 
 use owo_ctl::{
@@ -29,6 +31,69 @@ use crate::error::AuthError;
 use crate::keychain::KeychainBackend;
 use crate::model::{AuthConfig, AuthProvider, AUTH_SERVICE_ID};
 use crate::service::{auth_ability_manifest, to_json_map, AuthService};
+use crate::workspace::{
+    default_probe_helper_path, run_helper_bounded, DEFAULT_PROBE_HELPER_TIMEOUT,
+};
+
+/// Default scheduled CLI auth probe interval (`5 minutes`).
+pub const DEFAULT_PROBE_INTERVAL: Duration = Duration::from_secs(300);
+
+/// Minimum allowed scheduled probe interval to avoid busy-looping.
+const MIN_PROBE_INTERVAL: Duration = Duration::from_millis(50);
+
+/// Schedule configuration for running `owo-auth-probe --once` at startup and periodically.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProbeSchedule {
+    pub interval: Duration,
+    pub helper: Option<PathBuf>,
+    pub timeout: Duration,
+}
+
+impl Default for ProbeSchedule {
+    fn default() -> Self {
+        Self::new(DEFAULT_PROBE_INTERVAL)
+    }
+}
+
+impl ProbeSchedule {
+    /// Creates a [`ProbeSchedule`] using the sibling `owo-auth-probe` helper and default timeout.
+    #[must_use]
+    pub fn new(interval: Duration) -> Self {
+        Self {
+            interval: interval.max(MIN_PROBE_INTERVAL),
+            helper: None,
+            timeout: DEFAULT_PROBE_HELPER_TIMEOUT,
+        }
+    }
+
+    /// Creates a [`ProbeSchedule`] using an explicit helper binary path and timeout.
+    #[must_use]
+    pub fn with_helper(interval: Duration, helper: PathBuf, timeout: Duration) -> Self {
+        Self {
+            interval: interval.max(MIN_PROBE_INTERVAL),
+            helper: Some(helper),
+            timeout,
+        }
+    }
+}
+
+struct ProbeSchedulerGuard {
+    cancel: Arc<AtomicBool>,
+    stop_tx: Option<mpsc::Sender<()>>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl Drop for ProbeSchedulerGuard {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Release);
+        if let Some(tx) = self.stop_tx.take() {
+            let _ = tx.send(());
+        }
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
 
 #[derive(Debug, Deserialize)]
 struct IncomingServiceCallParams {
@@ -48,6 +113,8 @@ enum ConfigSyncKey {
 pub struct AuthDaemon<K: KeychainBackend> {
     service: AuthService<K>,
     stream: UnixStream,
+    socket_path: PathBuf,
+    probe_schedule: Option<ProbeSchedule>,
     max_frame_bytes: usize,
     next_odd_id: u64,
     pending_config_gets: HashMap<u64, ConfigSyncKey>,
@@ -115,6 +182,8 @@ impl<K: KeychainBackend> AuthDaemon<K> {
         let mut daemon = Self {
             service,
             stream,
+            socket_path: socket_path.to_path_buf(),
+            probe_schedule: None,
             max_frame_bytes,
             next_odd_id,
             pending_config_gets: HashMap::new(),
@@ -123,6 +192,12 @@ impl<K: KeychainBackend> AuthDaemon<K> {
         // Publish initial snapshots via one-way `Notify` after registration.
         daemon.publish_state_snapshots()?;
         Ok(daemon)
+    }
+
+    /// Enables running the Zone B2 probe helper (`owo-auth-probe --once`) at daemon startup
+    /// and on the configured interval while [`Self::run_until`] is active.
+    pub fn set_probe_schedule(&mut self, schedule: ProbeSchedule) {
+        self.probe_schedule = Some(schedule);
     }
 
     /// Publishes fresh read-only `StateTable` snapshots to `owod` using one-way `notify`
@@ -144,6 +219,7 @@ impl<K: KeychainBackend> AuthDaemon<K> {
     /// Runs the idle-safe (`0.0%` CPU `wait_ready`) event loop until `shutdown` is raised,
     /// `hub.draining` arrives, or the control-plane connection closes.
     pub fn run_until(&mut self, shutdown: &Arc<AtomicBool>) -> Result<(), AuthError> {
+        let _scheduler = self.spawn_probe_scheduler()?;
         while !shutdown.load(Ordering::Acquire) {
             let ready = wait_ready(
                 self.stream.as_raw_fd(),
@@ -162,6 +238,64 @@ impl<K: KeychainBackend> AuthDaemon<K> {
             }
         }
         Ok(())
+    }
+
+    fn spawn_probe_scheduler(&self) -> Result<Option<ProbeSchedulerGuard>, AuthError> {
+        let Some(schedule) = self.probe_schedule.clone() else {
+            return Ok(None);
+        };
+        let socket_path = self.socket_path.clone();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_bg = Arc::clone(&cancel);
+        let (stop_tx, stop_rx) = mpsc::channel::<()>();
+        let handle = thread::Builder::new()
+            .name("auth-probe-scheduler".to_owned())
+            .spawn(move || {
+                let run_once = |phase: &str| {
+                    let helper = match &schedule.helper {
+                        Some(path) => path.clone(),
+                        None => match default_probe_helper_path() {
+                            Ok(path) => path,
+                            Err(err) => {
+                                eprintln!("owo-authd: {phase} probe helper lookup failed: {err}");
+                                return;
+                            }
+                        },
+                    };
+                    let args = vec![
+                        "--once".to_owned(),
+                        "--socket".to_owned(),
+                        socket_path.to_string_lossy().into_owned(),
+                    ];
+                    if let Err(err) =
+                        run_helper_bounded(&helper, &args, None, schedule.timeout, Some(&cancel_bg))
+                    {
+                        if !(cancel_bg.load(Ordering::Acquire)
+                            && err.kind() == ErrorKind::Interrupted)
+                        {
+                            eprintln!("owo-authd: {phase} probe failed: {err}");
+                        }
+                    }
+                };
+
+                run_once("startup");
+                loop {
+                    if cancel_bg.load(Ordering::Acquire) {
+                        break;
+                    }
+                    match stop_rx.recv_timeout(schedule.interval) {
+                        Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                        Err(mpsc::RecvTimeoutError::Timeout) => run_once("scheduled"),
+                    }
+                }
+            })
+            .map_err(|err| AuthError::io("spawn auth-probe-scheduler", err))?;
+
+        Ok(Some(ProbeSchedulerGuard {
+            cancel,
+            stop_tx: Some(stop_tx),
+            handle: Some(handle),
+        }))
     }
 
     fn alloc_odd_id(&mut self) -> u64 {
