@@ -1,0 +1,434 @@
+{
+  "schema": "owo.biome-pack.v2",
+  "id": "fourth-of-july",
+  "name": "4th of July",
+  "short_label": "July 4th",
+  "tag": "FIREWORKS + BUNTING",
+  "mode": "pixel",
+  "palette": {
+    "bg": "#0b1124",
+    "surface": "#131c38",
+    "chrome": "#1b274d",
+    "panel2": "#1b274d",
+    "term_bg": "#080d1c",
+    "border": "#334e8c",
+    "border_hi": "#60a5fa",
+    "text": "#f1f5ff",
+    "muted": "#9db4e0",
+    "accent": "#f43f5e",
+    "accent2": "#fbbf24",
+    "ok": "#60a5fa",
+    "warn": "#fbbf24",
+    "err": "#f87171",
+    "idle": "#6b7fa8",
+    "glow": "#f43f5e85"
+  },
+  "frame_style": {
+    "border_width": 2,
+    "border_radius": 0
+  },
+  "backdrop_fx": {
+    "preset": "fireworks",
+    "density": 25,
+    "color": "#fbbf24",
+    "speed": 1.0,
+    "layers": {
+      "glows": [
+        {
+          "id": "bg_july_red",
+          "x_pct": 0.2,
+          "y_pct": 0.16,
+          "radius_pct": 0.42,
+          "stops": [
+            "#f43f5e29",
+            "#f43f5e0f",
+            "#f43f5e00"
+          ]
+        },
+        {
+          "id": "bg_july_blue",
+          "x_pct": 0.8,
+          "y_pct": 0.18,
+          "radius_pct": 0.44,
+          "stops": [
+            "#60a5fa29",
+            "#60a5fa0f",
+            "#60a5fa00"
+          ]
+        },
+        {
+          "id": "bg_july_gold",
+          "x_pct": 0.5,
+          "y_pct": 0.9,
+          "radius_pct": 0.46,
+          "stops": [
+            "#fbbf241a",
+            "#fbbf240a",
+            "#fbbf2400"
+          ]
+        }
+      ],
+      "particles": {
+        "kind": "fireworks",
+        "id_prefix": "bg_july_fw",
+        "seed_prefix": "july_fw",
+        "period_ms": 3200,
+        "bursts": [
+          {
+            "x_pct": 0.14,
+            "y_pct": 0.18,
+            "c1": "#f43f5e",
+            "c2": "#fbbf24"
+          },
+          {
+            "x_pct": 0.36,
+            "y_pct": 0.26,
+            "c1": "#60a5fa",
+            "c2": "#f8fafc"
+          },
+          {
+            "x_pct": 0.64,
+            "y_pct": 0.16,
+            "c1": "#fbbf24",
+            "c2": "#f43f5e"
+          },
+          {
+            "x_pct": 0.84,
+            "y_pct": 0.28,
+            "c1": "#f8fafc",
+            "c2": "#60a5fa"
+          },
+          {
+            "x_pct": 0.5,
+            "y_pct": 0.66,
+            "c1": "#f43f5e",
+            "c2": "#60a5fa"
+          }
+        ]
+      }
+    }
+  },
+  "rooms": {
+    "hallway": "assets/helper_hallway.png",
+    "dressing_room": "assets/dressing_room.png",
+    "habitat_diorama": {
+      "sky_stops": [
+        "#070b1a",
+        "#0f1734",
+        "#19254d"
+      ],
+      "ground_asset": "assets/habitat_ground.png",
+      "prop_left_frames": [
+        "assets/prop_left_a.png",
+        "assets/prop_left_b.png"
+      ],
+      "prop_right_frames": [
+        "assets/prop_right_a.png",
+        "assets/prop_right_b.png"
+      ],
+      "accent_color": "#f43f5e",
+      "sub_color": "#fbbf24"
+    },
+    "hallway_sconces": {
+      "color": "#f43f5e",
+      "x_positions": [
+        39.5,
+        111.5,
+        211.5,
+        283.5
+      ],
+      "y_norm": 0.25,
+      "radius": 18.0,
+      "period_ms": 600
+    }
+  },
+  "ornaments": {
+    "primary": [
+      {
+        "id": "orn_july_bunting",
+        "target": "top_bar",
+        "anchor": "bottom_span",
+        "dx": 0.0,
+        "dy": -9.0,
+        "spec": {
+          "kind": "tiled_banner",
+          "asset": "assets/bunting_swag.png",
+          "swag_w": 64.0,
+          "swag_h": 24.0,
+          "star_color": "#fbbf24",
+          "star_period_ms": 1200
+        }
+      },
+      {
+        "id": "orn_sparkler_top_l",
+        "target": "top_bar",
+        "anchor": "tl",
+        "dx": -6.0,
+        "dy": -10.0,
+        "spec": {
+          "kind": "sprite",
+          "frames": [
+            "assets/sparkler_a.png",
+            "assets/sparkler_b.png"
+          ],
+          "draw_w": 26.0,
+          "draw_h": 38.0,
+          "period_ms": 360,
+          "glow": {
+            "dx": 13.0,
+            "dy": 12.0,
+            "radius": 22.0,
+            "stops": [
+              "#fbbf2485",
+              "#f43f5e2e",
+              "#f43f5e00"
+            ],
+            "pulse_period_ms": 380,
+            "pulse_mode": "step3",
+            "min_alpha": 0.78,
+            "amp_alpha": 0.22
+          }
+        }
+      },
+      {
+        "id": "orn_sparkler_top_r",
+        "target": "top_bar",
+        "anchor": "tr",
+        "dx": -20.0,
+        "dy": -10.0,
+        "spec": {
+          "kind": "sprite",
+          "frames": [
+            "assets/sparkler_a.png",
+            "assets/sparkler_b.png"
+          ],
+          "draw_w": 26.0,
+          "draw_h": 38.0,
+          "period_ms": 360,
+          "glow": {
+            "dx": 13.0,
+            "dy": 12.0,
+            "radius": 22.0,
+            "stops": [
+              "#fbbf2485",
+              "#f43f5e2e",
+              "#f43f5e00"
+            ],
+            "pulse_period_ms": 380,
+            "pulse_mode": "step3",
+            "min_alpha": 0.78,
+            "amp_alpha": 0.22
+          }
+        }
+      },
+      {
+        "id": "orn_sparkler_left",
+        "target": "left_rail",
+        "anchor": "tr",
+        "dx": -32.0,
+        "dy": -14.0,
+        "spec": {
+          "kind": "sprite",
+          "frames": [
+            "assets/sparkler_a.png",
+            "assets/sparkler_b.png"
+          ],
+          "draw_w": 26.0,
+          "draw_h": 38.0,
+          "period_ms": 360,
+          "glow": {
+            "dx": 13.0,
+            "dy": 12.0,
+            "radius": 22.0,
+            "stops": [
+              "#fbbf2485",
+              "#f43f5e2e",
+              "#f43f5e00"
+            ],
+            "pulse_period_ms": 380,
+            "pulse_mode": "step3",
+            "min_alpha": 0.78,
+            "amp_alpha": 0.22
+          }
+        }
+      },
+      {
+        "id": "orn_sparkler_main_l",
+        "target": "main_term",
+        "anchor": "tl",
+        "dx": -6.0,
+        "dy": -12.0,
+        "spec": {
+          "kind": "sprite",
+          "frames": [
+            "assets/sparkler_a.png",
+            "assets/sparkler_b.png"
+          ],
+          "draw_w": 26.0,
+          "draw_h": 38.0,
+          "period_ms": 360,
+          "glow": {
+            "dx": 13.0,
+            "dy": 12.0,
+            "radius": 22.0,
+            "stops": [
+              "#fbbf2485",
+              "#f43f5e2e",
+              "#f43f5e00"
+            ],
+            "pulse_period_ms": 380,
+            "pulse_mode": "step3",
+            "min_alpha": 0.78,
+            "amp_alpha": 0.22
+          }
+        }
+      },
+      {
+        "id": "orn_sparkler_main_r",
+        "target": "main_term",
+        "anchor": "tr",
+        "dx": -20.0,
+        "dy": -12.0,
+        "spec": {
+          "kind": "sprite",
+          "frames": [
+            "assets/sparkler_a.png",
+            "assets/sparkler_b.png"
+          ],
+          "draw_w": 26.0,
+          "draw_h": 38.0,
+          "period_ms": 360,
+          "glow": {
+            "dx": 13.0,
+            "dy": 12.0,
+            "radius": 22.0,
+            "stops": [
+              "#fbbf2485",
+              "#f43f5e2e",
+              "#f43f5e00"
+            ],
+            "pulse_period_ms": 380,
+            "pulse_mode": "step3",
+            "min_alpha": 0.78,
+            "amp_alpha": 0.22
+          }
+        }
+      },
+      {
+        "id": "orn_sparkler_right",
+        "target": "right_panel",
+        "anchor": "tr",
+        "dx": -20.0,
+        "dy": -12.0,
+        "spec": {
+          "kind": "sprite",
+          "frames": [
+            "assets/sparkler_a.png",
+            "assets/sparkler_b.png"
+          ],
+          "draw_w": 26.0,
+          "draw_h": 38.0,
+          "period_ms": 360,
+          "glow": {
+            "dx": 13.0,
+            "dy": 12.0,
+            "radius": 22.0,
+            "stops": [
+              "#fbbf2485",
+              "#f43f5e2e",
+              "#f43f5e00"
+            ],
+            "pulse_period_ms": 380,
+            "pulse_mode": "step3",
+            "min_alpha": 0.78,
+            "amp_alpha": 0.22
+          }
+        }
+      }
+    ],
+    "modal": [
+      {
+        "id": "morn_bunting",
+        "target": "modal",
+        "anchor": "bottom_span",
+        "dx": 0.0,
+        "dy": -8.0,
+        "spec": {
+          "kind": "tiled_banner",
+          "asset": "assets/bunting_swag.png",
+          "swag_w": 64.0,
+          "swag_h": 24.0,
+          "star_color": "#fbbf24",
+          "star_period_ms": 1200
+        }
+      },
+      {
+        "id": "morn_sparkler_l",
+        "target": "modal",
+        "anchor": "tl",
+        "dx": -6.0,
+        "dy": -10.0,
+        "spec": {
+          "kind": "sprite",
+          "frames": [
+            "assets/sparkler_a.png",
+            "assets/sparkler_b.png"
+          ],
+          "draw_w": 26.0,
+          "draw_h": 38.0,
+          "period_ms": 360,
+          "glow": {
+            "dx": 13.0,
+            "dy": 12.0,
+            "radius": 22.0,
+            "stops": [
+              "#fbbf2485",
+              "#f43f5e2e",
+              "#f43f5e00"
+            ],
+            "pulse_period_ms": 380,
+            "pulse_mode": "step3",
+            "min_alpha": 0.78,
+            "amp_alpha": 0.22
+          }
+        }
+      },
+      {
+        "id": "morn_sparkler_r",
+        "target": "modal",
+        "anchor": "tr",
+        "dx": -20.0,
+        "dy": -10.0,
+        "spec": {
+          "kind": "sprite",
+          "frames": [
+            "assets/sparkler_a.png",
+            "assets/sparkler_b.png"
+          ],
+          "draw_w": 26.0,
+          "draw_h": 38.0,
+          "period_ms": 360,
+          "glow": {
+            "dx": 13.0,
+            "dy": 12.0,
+            "radius": 22.0,
+            "stops": [
+              "#fbbf2485",
+              "#f43f5e2e",
+              "#f43f5e00"
+            ],
+            "pulse_period_ms": 380,
+            "pulse_mode": "step3",
+            "min_alpha": 0.78,
+            "amp_alpha": 0.22
+          }
+        }
+      }
+    ]
+  },
+  "delete_fx": {
+    "preset": "firework_burst",
+    "hold_ms": 1600,
+    "easing": "ease_out"
+  }
+}

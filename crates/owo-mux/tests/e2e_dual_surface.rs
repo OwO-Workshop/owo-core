@@ -1,6 +1,8 @@
 //! Headless Dual-Surface Chord->Jump E2E, Standalone OwO Pad, and Live Binary Integration Tests
 //! (`OwO-Workshop/owo-core-v2#12`, `CHARTER.md` §§5, 6, 9, 10).
 
+mod common;
+
 use std::env;
 use std::fs;
 use std::io;
@@ -564,6 +566,7 @@ fn chord_three_keys_triggers_dual_capture_jump_parity_and_invariant_layout() -> 
     };
 
     // 2. Start owo-mux --headless runtime with wired MuxSlotBridge + MetalOffscreenTarget.
+    common::stage_shipped_packs_in_owo_home(&captures_dir)?;
     let metal = MetalOffscreenTarget::new()?;
     let mux_rt = MuxRuntime::new(
         ArcClockAdapter(Arc::clone(&shared_clock)),
@@ -1116,6 +1119,7 @@ impl WindowSurfaceSeam for MockWindowSurface {
 #[test]
 fn mux_slot_bridge_serves_both_windowed_and_headless_modes() -> TestResult {
     let tmp = TempDir::new("window-and-cli")?;
+    common::stage_shipped_packs_in_owo_home(tmp.path())?;
     let shot_path = tmp.path().join("mux-cli-shot.png");
 
     let target = MetalOffscreenTarget::new()?;
@@ -1132,7 +1136,7 @@ fn mux_slot_bridge_serves_both_windowed_and_headless_modes() -> TestResult {
     };
     let boring_rects = rt.render_window_frame(&mut win)?;
     let _ = rt.apply_config_map(
-        json!({ "display.mode": "fun", "display.biome": "coral-reef" })
+        json!({ "display.mode": "fun", "display.biome": "deep-ocean" })
             .as_object()
             .ok_or("obj")?,
     )?;
@@ -1182,6 +1186,7 @@ fn mux_slot_bridge_serves_both_windowed_and_headless_modes() -> TestResult {
 #[test]
 fn tier4_adversarial_fuzzing_boundaries_fail_closed_and_preserve_lkg() -> TestResult {
     let tmp = TempDir::new("tier4-fuzz")?;
+    common::stage_shipped_packs_in_owo_home(tmp.path())?;
     let shm_dir = tmp.path().join("shm");
     fs::create_dir_all(&shm_dir)?;
     #[cfg(unix)]

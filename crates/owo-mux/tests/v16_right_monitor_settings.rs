@@ -7,6 +7,8 @@
 //!
 //! (`OwO-Workshop/owo-core-v2#64`, `#76`).
 
+mod common;
+
 use owo_ctl::{InjectBatchParams, InjectEvent, LayoutRect};
 use owo_mux::audio_queue::MockAudioBackend;
 use owo_mux::clock::ManualClock;
@@ -14,15 +16,11 @@ use owo_mux::headless::encode_rgba_png;
 use owo_mux::monitor_wire::MonitorWireState;
 use owo_mux::palette::PaletteRegistry;
 use owo_mux::raster::SceneRasterTarget;
-#[cfg(feature = "embedded-fun-assets")]
-use owo_mux::render_target::{ColorRgba, Z_MODAL, Z_MODAL_ORNAMENT, Z_MODAL_SCRIM, Z_PANEL};
 use owo_mux::render_target::{
-    MetalOffscreenTarget, MuxRenderTarget, RenderScene, DEFAULT_CAPTURE_HEIGHT,
-    DEFAULT_CAPTURE_WIDTH,
+    ColorRgba, MetalOffscreenTarget, MuxRenderTarget, RenderScene, DEFAULT_CAPTURE_HEIGHT,
+    DEFAULT_CAPTURE_WIDTH, Z_MODAL, Z_MODAL_ORNAMENT, Z_MODAL_SCRIM, Z_PANEL,
 };
-#[cfg(feature = "embedded-fun-assets")]
-use owo_mux::right_panel::SpeakStatus;
-use owo_mux::right_panel::{RightPanelState, RightPanelTab};
+use owo_mux::right_panel::{RightPanelState, RightPanelTab, SpeakStatus};
 use owo_mux::runtime_bridge::MuxRuntime;
 use owo_mux::settings_view::{SettingWidget, SettingsError, SettingsViewState};
 use owo_mux::shell::{BoringShell, LivePluginSlot, LiveRemoteHostSlot, PtyShellAction};
@@ -39,7 +37,6 @@ fn assert_valid_png(bytes: &[u8]) {
     );
 }
 
-#[cfg(feature = "embedded-fun-assets")]
 fn count_matching_pixels(
     frame: &owo_mux::render_target::RenderedFrame,
     x0: u32,
@@ -65,18 +62,16 @@ fn find_rect<'a>(rects: &'a [LayoutRect], id: &str) -> Option<&'a LayoutRect> {
     rects.iter().rev().find(|r| r.id == id)
 }
 
-#[cfg(feature = "embedded-fun-assets")]
 fn has_modal_ornaments(scene: &RenderScene) -> bool {
     scene.sprites.iter().any(|s| s.z_layer == Z_MODAL_ORNAMENT)
         || scene.quads.iter().any(|q| q.z_layer == Z_MODAL_ORNAMENT)
         || scene.glows.iter().any(|g| g.z_layer == Z_MODAL_ORNAMENT)
 }
 
-#[cfg(feature = "embedded-fun-assets")]
 #[test]
 fn right_panel_tickets_tab_and_overgrown_ticket_detail_modal() -> TestResult {
     let mut target = SceneRasterTarget::new()?;
-    let reg = PaletteRegistry::new();
+    let reg = common::registry_with_shipped_biomes();
     let fun = reg.resolve(DisplayMode::Fun, "slate-dark", "ancient-temple", true);
     let boring = reg.resolve(DisplayMode::Boring, "slate-dark", "ancient-temple", false);
 
@@ -216,11 +211,10 @@ fn right_panel_tickets_tab_and_overgrown_ticket_detail_modal() -> TestResult {
     Ok(())
 }
 
-#[cfg(feature = "embedded-fun-assets")]
 #[test]
 fn right_panel_speak_pill_waveforms_and_4_transcripts_with_insert_targets() -> TestResult {
     let mut target = SceneRasterTarget::new()?;
-    let reg = PaletteRegistry::new();
+    let reg = common::registry_with_shipped_biomes();
     let fun = reg.resolve(DisplayMode::Fun, "slate-dark", "ancient-temple", true);
     let boring = reg.resolve(DisplayMode::Boring, "slate-dark", "slate-dark", false);
 
@@ -326,7 +320,7 @@ fn right_panel_speak_pill_waveforms_and_4_transcripts_with_insert_targets() -> T
 #[test]
 fn right_panel_files_tab_preview_and_contextual_agent_mode() -> TestResult {
     let mut target = SceneRasterTarget::new()?;
-    let reg = PaletteRegistry::new();
+    let reg = common::registry_with_shipped_biomes();
     let fun = reg.resolve(DisplayMode::Fun, "slate-dark", "ancient-temple", true);
 
     let mut panel = RightPanelState::default_seeded();
@@ -374,11 +368,10 @@ fn right_panel_files_tab_preview_and_contextual_agent_mode() -> TestResult {
     Ok(())
 }
 
-#[cfg(feature = "embedded-fun-assets")]
 #[test]
 fn overgrown_monitor_modal_renders_cores_ram_ssd_pace_7_daemons_and_ornaments() -> TestResult {
     let mut target = SceneRasterTarget::new()?;
-    let reg = PaletteRegistry::new();
+    let reg = common::registry_with_shipped_biomes();
     let fun = reg.resolve(DisplayMode::Fun, "slate-dark", "ancient-temple", true);
     let boring = reg.resolve(DisplayMode::Boring, "slate-dark", "ancient-temple", false);
 
@@ -493,11 +486,10 @@ fn overgrown_monitor_modal_renders_cores_ram_ssd_pace_7_daemons_and_ornaments() 
     Ok(())
 }
 
-#[cfg(feature = "embedded-fun-assets")]
 #[test]
 fn overgrown_wire_inspector_ingests_scrubs_and_renders_replay_thumb() -> TestResult {
     let mut target = SceneRasterTarget::new()?;
-    let reg = PaletteRegistry::new();
+    let reg = common::registry_with_shipped_biomes();
     let theme = reg.resolve(DisplayMode::Fun, "slate-dark", "ancient-temple", true);
 
     let mut mw = MonitorWireState::new();
@@ -613,11 +605,10 @@ fn overgrown_wire_inspector_ingests_scrubs_and_renders_replay_thumb() -> TestRes
     Ok(())
 }
 
-#[cfg(feature = "embedded-fun-assets")]
 #[test]
 fn overgrown_unified_settings_segmented_controls_reduce_motion_undo_and_rollback() -> TestResult {
     let mut target = SceneRasterTarget::new()?;
-    let reg = PaletteRegistry::new();
+    let reg = common::registry_with_shipped_biomes();
     let fun = reg.resolve(DisplayMode::Fun, "slate-dark", "ancient-temple", true);
     let paper = reg.resolve(DisplayMode::Boring, "paper-light", "ancient-temple", false);
 
@@ -905,7 +896,7 @@ fn non_finite_and_tiny_viewports_fail_closed_without_overflow() {
 
 #[test]
 fn ticket_86_in_progress_ticket_pip_blinks_and_freezes_on_reduce_motion() {
-    let reg = PaletteRegistry::new();
+    let reg = common::registry_with_shipped_biomes();
     let fun_theme = reg.resolve(DisplayMode::Fun, "slate-dark", "ancient-temple", true);
     let boring_theme = reg.resolve(DisplayMode::Boring, "slate-dark", "ancient-temple", false);
 

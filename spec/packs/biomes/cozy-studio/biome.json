@@ -1,0 +1,253 @@
+{
+  "schema": "owo.biome-pack.v2",
+  "id": "cozy-studio",
+  "name": "Cozy Studio",
+  "short_label": "Studio",
+  "tag": "PEGBOARD",
+  "mode": "pixel",
+  "palette": {
+    "bg": "#171412",
+    "surface": "#231f1c",
+    "chrome": "#2d2824",
+    "panel2": "#2d2824",
+    "term_bg": "#141210",
+    "border": "#574e46",
+    "border_hi": "#d9a05b",
+    "text": "#f7f0e6",
+    "muted": "#b5a798",
+    "accent": "#f59e0b",
+    "accent2": "#fbbf24",
+    "ok": "#86efac",
+    "warn": "#f59e0b",
+    "err": "#f87171",
+    "idle": "#a8a29e",
+    "glow": "#f59e0b73"
+  },
+  "frame_style": {
+    "border_width": 2,
+    "border_radius": 0,
+    "texture": {
+      "kind": "dots",
+      "id_prefix": "ftex_studio",
+      "step_x": 12.0,
+      "step_y": 12.0,
+      "offset_x": 6.0,
+      "offset_y": 6.0,
+      "width": 3.0,
+      "height": 3.0,
+      "color": "#00000057"
+    }
+  },
+  "backdrop_fx": {
+    "preset": "pegboard",
+    "density": 20,
+    "color": "#fbbf24",
+    "speed": 1.0,
+    "layers": {
+      "glows": [
+        {
+          "id": "bg_studio_lamp",
+          "x_pct": 0.86,
+          "y_pct": 0.06,
+          "radius_pct": 0.46,
+          "stops": [
+            "#fbbf2438",
+            "#fbbf2414",
+            "#fbbf2400"
+          ]
+        },
+        {
+          "id": "bg_studio_cone",
+          "x_pct": 0.82,
+          "y_pct": 0.0,
+          "y_px": 80.0,
+          "radius_px": 260.0,
+          "stops": [
+            "#fde04729",
+            "#fde0470e",
+            "#fde04700"
+          ]
+        }
+      ],
+      "tile_sprite": {
+        "id_prefix": "bg_studio_peg",
+        "asset": "assets/pegboard_tile.png",
+        "tile_w": 128,
+        "tile_h": 128
+      }
+    }
+  },
+  "rooms": {
+    "hallway": "assets/helper_hallway.png",
+    "dressing_room": "assets/dressing_room.png",
+    "habitat_diorama": {
+      "sky_stops": [
+        "#1b1512",
+        "#261d17",
+        "#31251d"
+      ],
+      "ground_asset": "assets/habitat_ground.png",
+      "prop_left_frames": [
+        "assets/prop_left_a.png",
+        "assets/prop_left_b.png"
+      ],
+      "prop_right_frames": [
+        "assets/prop_right_a.png",
+        "assets/prop_right_b.png"
+      ],
+      "accent_color": "#f59e0b",
+      "sub_color": "#fde68a"
+    },
+    "hallway_sconces": {
+      "color": "#f59e0b",
+      "x_positions": [
+        39.5,
+        111.5,
+        211.5,
+        283.5
+      ],
+      "y_norm": 0.25,
+      "radius": 18.0,
+      "period_ms": 600
+    }
+  },
+  "ornaments": {
+    "primary": [
+      {
+        "id": "orn_screw_top",
+        "target": "top_bar",
+        "anchor": "rect",
+        "spec": {
+          "kind": "four_corners_sprite",
+          "asset": "assets/brass_screw.png",
+          "draw_w": 8.0,
+          "draw_h": 8.0,
+          "inset": 4.0
+        }
+      },
+      {
+        "id": "orn_charms_top",
+        "target": "top_bar",
+        "anchor": "br",
+        "dx": -320.0,
+        "dy": -7.0,
+        "spec": {
+          "kind": "keycap_charms",
+          "pin_color": "#d9a05b",
+          "border_color": "#292524",
+          "charms": [
+            {
+              "icon": "cmd",
+              "bg": "#f59e0b",
+              "fg": "#1c1917"
+            },
+            {
+              "label": "O",
+              "bg": "#fef3c7",
+              "fg": "#292524"
+            },
+            {
+              "label": "w",
+              "bg": "#fdba74",
+              "fg": "#292524"
+            },
+            {
+              "label": "O",
+              "bg": "#fef3c7",
+              "fg": "#292524"
+            }
+          ]
+        }
+      },
+      {
+        "id": "orn_screw_left",
+        "target": "left_rail",
+        "anchor": "rect",
+        "spec": {
+          "kind": "four_corners_sprite",
+          "asset": "assets/brass_screw.png",
+          "draw_w": 8.0,
+          "draw_h": 8.0,
+          "inset": 4.0
+        }
+      },
+      {
+        "id": "orn_screw_main",
+        "target": "main_term",
+        "anchor": "rect",
+        "spec": {
+          "kind": "four_corners_sprite",
+          "asset": "assets/brass_screw.png",
+          "draw_w": 8.0,
+          "draw_h": 8.0,
+          "inset": 4.0
+        }
+      },
+      {
+        "id": "orn_screw_right",
+        "target": "right_panel",
+        "anchor": "rect",
+        "spec": {
+          "kind": "four_corners_sprite",
+          "asset": "assets/brass_screw.png",
+          "draw_w": 8.0,
+          "draw_h": 8.0,
+          "inset": 4.0
+        }
+      }
+    ],
+    "modal": [
+      {
+        "id": "morn_screws",
+        "target": "modal",
+        "anchor": "rect",
+        "spec": {
+          "kind": "four_corners_sprite",
+          "asset": "assets/brass_screw.png",
+          "draw_w": 8.0,
+          "draw_h": 8.0,
+          "inset": 4.0
+        }
+      },
+      {
+        "id": "morn_charms",
+        "target": "modal",
+        "anchor": "br",
+        "dx": -122.0,
+        "dy": -2.0,
+        "spec": {
+          "kind": "keycap_charms",
+          "pin_color": "#d9a05b",
+          "border_color": "#292524",
+          "charms": [
+            {
+              "icon": "cmd",
+              "bg": "#f59e0b",
+              "fg": "#1c1917"
+            },
+            {
+              "label": "O",
+              "bg": "#fef3c7",
+              "fg": "#292524"
+            },
+            {
+              "label": "w",
+              "bg": "#fdba74",
+              "fg": "#292524"
+            },
+            {
+              "label": "O",
+              "bg": "#fef3c7",
+              "fg": "#292524"
+            }
+          ]
+        }
+      }
+    ]
+  },
+  "delete_fx": {
+    "preset": "paper_shred",
+    "hold_ms": 1600,
+    "easing": "ease_out"
+  }
+}

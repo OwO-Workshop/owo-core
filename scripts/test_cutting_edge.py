@@ -219,6 +219,14 @@ class Activation(unittest.TestCase):
             (dest / 'OwO Buddy.app/Contents').mkdir(parents=True)
             (dest / 'OwO Buddy.app/Contents/stale').write_text('old')
 
+            for biome_id in ('ancient-temple', 'space'):
+                bdir = source / 'spec/packs/biomes' / biome_id
+                (bdir / 'assets').mkdir(parents=True)
+                (bdir / 'biome.json').write_text(json.dumps({'schema': 'owo.biome-pack.v2', 'id': biome_id}))
+                (bdir / 'assets/ground.png').write_bytes(b'\x89PNG\r\n\x1a\n')
+            live_home = self.root / 'owo-home'
+            live_home.mkdir()
+
             commands = []
 
             def fake_run(args, **kwargs):
@@ -230,7 +238,11 @@ class Activation(unittest.TestCase):
 
             cargo_cmds = [c for c in commands if c[0] == 'cargo']
             self.assertEqual(len(cargo_cmds), 1)
-            self.assertIn('owo-mux/embedded-fun-assets', cargo_cmds[0])
+            self.assertNotIn('owo-mux/embedded-fun-assets', cargo_cmds[0])
+            self.assertTrue((dest / 'share/owo/packs/biomes/ancient-temple/biome.json').is_file())
+            edge.sync_live_packs(dest, live_home)
+            self.assertTrue((live_home / 'packs/biomes/ancient-temple/biome.json').is_file())
+            self.assertTrue((live_home / 'packs/biomes/space/assets/ground.png').is_file())
             self.assertTrue((dest / 'libexec/owo-buddy-app').samefile(dest / 'owo-buddy-app'))
             self.assertTrue((dest / 'libexec/owo-mux').samefile(dest / 'owo-mux'))
             self.assertFalse((dest / 'OwO Buddy.app/Contents/stale').exists())

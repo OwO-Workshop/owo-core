@@ -3,6 +3,8 @@
 //! buddy markers, ticket modal wrap/copy/updated footer, FPS overlay radius,
 //! click-bounce container IDs, and unified 300ms double-tap chord window).
 
+mod common;
+
 use std::collections::HashSet;
 use std::error::Error;
 use std::path::PathBuf;
@@ -10,10 +12,9 @@ use std::path::PathBuf;
 use owo_ctl::{Clock, InjectBatchParams, InjectEvent};
 use owo_mux::atlas_cache::{buddy_badge_rgba, BuddyBadge};
 use owo_mux::audio_queue::MockAudioBackend;
-#[cfg(feature = "embedded-fun-assets")]
 use owo_mux::biome_art::{
     append_biome_frame_texture, append_habitat_room_scene, append_primary_frame_ornaments,
-    habitat_prop_sprites, PrimaryFrameRects, ALL_BIOME_IDS,
+    habitat_prop_sprites, PrimaryFrameRects,
 };
 use owo_mux::clock::ManualClock;
 use owo_mux::fps_overlay::{append_fps_overlay_with_usage, FpsHistory};
@@ -40,9 +41,9 @@ fn batch(events: Vec<InjectEvent>) -> InjectBatchParams {
     }
 }
 
-#[cfg(feature = "embedded-fun-assets")]
 #[test]
 fn sakura_shoji_lattice_steps_by_20px_both_axes() -> TestResult {
+    let _reg = common::registry_with_shipped_biomes();
     let mut scene = RenderScene::new(
         400,
         300,
@@ -100,14 +101,16 @@ fn sakura_shoji_lattice_steps_by_20px_both_axes() -> TestResult {
     Ok(())
 }
 
-#[cfg(feature = "embedded-fun-assets")]
 #[test]
 fn all_10_biomes_animate_both_habitat_props_and_secondary_frame_ornaments_respect_reduce_motion(
 ) -> TestResult {
-    assert_eq!(ALL_BIOME_IDS.len(), 10);
-    for biome_id in ALL_BIOME_IDS {
-        let (left_a, right_a) = habitat_prop_sprites(biome_id, false);
-        let (left_b, right_b) = habitat_prop_sprites(biome_id, true);
+    let _reg = common::registry_with_shipped_biomes();
+    assert_eq!(common::SHIPPED_BIOME_IDS.len(), 10);
+    for biome_id in common::SHIPPED_BIOME_IDS {
+        let (left_a, right_a) = habitat_prop_sprites(biome_id, false)
+            .ok_or_else(|| format!("missing alt=false habitat props for {biome_id}"))?;
+        let (left_b, right_b) = habitat_prop_sprites(biome_id, true)
+            .ok_or_else(|| format!("missing alt=true habitat props for {biome_id}"))?;
         assert_ne!(
             left_a, left_b,
             "biome '{biome_id}' left habitat prop must vary on alt frame"

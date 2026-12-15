@@ -1,0 +1,380 @@
+{
+  "schema": "owo.biome-pack.v2",
+  "id": "sakura-shrine",
+  "name": "Sakura Shrine",
+  "short_label": "Sakura",
+  "tag": "SHOJI + LANTERN",
+  "mode": "pixel",
+  "palette": {
+    "bg": "#170d12",
+    "surface": "#24141b",
+    "chrome": "#311a24",
+    "panel2": "#311a24",
+    "term_bg": "#140b0f",
+    "border": "#7f2943",
+    "border_hi": "#f472b6",
+    "text": "#fff1f5",
+    "muted": "#d6a4b4",
+    "accent": "#f472b6",
+    "accent2": "#fb7185",
+    "ok": "#f9a8d4",
+    "warn": "#fbbf24",
+    "err": "#f87171",
+    "idle": "#9e7684",
+    "glow": "#f472b685"
+  },
+  "frame_style": {
+    "border_width": 2,
+    "border_radius": 0,
+    "texture": {
+      "kind": "grid",
+      "id_prefix": "ftex_sakura",
+      "step_x": 20.0,
+      "step_y": 20.0,
+      "offset_x": 20.0,
+      "offset_y": 20.0,
+      "width": 1.0,
+      "height": 1.0,
+      "color": "#ffdae60e"
+    }
+  },
+  "backdrop_fx": {
+    "preset": "petals",
+    "density": 24,
+    "color": "#f9a8d4",
+    "speed": 1.0,
+    "layers": {
+      "glows": [
+        {
+          "id": "bg_sakura_l",
+          "x_pct": 0.12,
+          "y_pct": 0.1,
+          "radius_pct": 0.42,
+          "stops": [
+            "#f472b62e",
+            "#f472b612",
+            "#f472b600"
+          ]
+        },
+        {
+          "id": "bg_sakura_r",
+          "x_pct": 0.88,
+          "y_pct": 0.14,
+          "radius_pct": 0.42,
+          "stops": [
+            "#fb718529",
+            "#fb71850f",
+            "#fb718500"
+          ]
+        }
+      ],
+      "grid": {
+        "id_prefix": "bg_sakura",
+        "step": 32.0,
+        "h_color": "#ffc8da08",
+        "v_color": "#ffc8da08"
+      },
+      "particles": {
+        "kind": "petals",
+        "id_prefix": "bg_sakura_petal",
+        "seed_prefix": "petal",
+        "color": "#f9a8d4d9",
+        "shadow_color": "#fbcfe8aa",
+        "cols": [
+          5,
+          14,
+          23,
+          33,
+          44,
+          56,
+          66,
+          76,
+          86,
+          94,
+          28,
+          61
+        ],
+        "base_period_ms": 6000,
+        "step_period_ms": 1200
+      }
+    }
+  },
+  "rooms": {
+    "hallway": "assets/helper_hallway.png",
+    "dressing_room": "assets/dressing_room.png",
+    "habitat_diorama": {
+      "sky_stops": [
+        "#1b111c",
+        "#291829",
+        "#372034"
+      ],
+      "ground_asset": "assets/habitat_ground.png",
+      "prop_left_frames": [
+        "assets/prop_left_a.png",
+        "assets/prop_left_b.png"
+      ],
+      "prop_right_frames": [
+        "assets/prop_right_a.png",
+        "assets/prop_right_b.png"
+      ],
+      "accent_color": "#f472b6",
+      "sub_color": "#fbcfe8"
+    },
+    "hallway_sconces": {
+      "color": "#f472b6",
+      "x_positions": [
+        39.5,
+        111.5,
+        211.5,
+        283.5
+      ],
+      "y_norm": 0.25,
+      "radius": 18.0,
+      "period_ms": 600
+    }
+  },
+  "ornaments": {
+    "primary": [
+      {
+        "id": "orn_lantern_top_l",
+        "target": "top_bar",
+        "anchor": "tl",
+        "dx": -8.0,
+        "dy": -4.0,
+        "spec": {
+          "kind": "sprite",
+          "frames": [
+            "assets/lantern.png"
+          ],
+          "draw_w": 26.0,
+          "draw_h": 42.0,
+          "sway_px": 2.0,
+          "sway_period_ms": 3400,
+          "glow": {
+            "dx": 13.0,
+            "dy": 24.0,
+            "radius": 23.0,
+            "stops": [
+              "#fb718580",
+              "#e11d4824",
+              "#e11d4800"
+            ],
+            "pulse_mode": "static"
+          }
+        }
+      },
+      {
+        "id": "orn_lantern_top_r",
+        "target": "top_bar",
+        "anchor": "tr",
+        "dx": -18.0,
+        "dy": -4.0,
+        "spec": {
+          "kind": "sprite",
+          "frames": [
+            "assets/lantern.png"
+          ],
+          "draw_w": 26.0,
+          "draw_h": 42.0,
+          "sway_px": 2.0,
+          "sway_period_ms": 3400,
+          "glow": {
+            "dx": 13.0,
+            "dy": 24.0,
+            "radius": 23.0,
+            "stops": [
+              "#fb718580",
+              "#e11d4824",
+              "#e11d4800"
+            ],
+            "pulse_mode": "static"
+          }
+        }
+      },
+      {
+        "id": "orn_shoji_left",
+        "target": "left_rail",
+        "anchor": "tl",
+        "dx": -1.0,
+        "dy": -1.0,
+        "flip_x": false,
+        "spec": {
+          "kind": "sprite",
+          "frames": [
+            "assets/shoji_corner.png"
+          ],
+          "draw_w": 38.0,
+          "draw_h": 38.0
+        }
+      },
+      {
+        "id": "orn_shoji_main_tl",
+        "target": "main_term",
+        "anchor": "tl",
+        "dx": -1.0,
+        "dy": -1.0,
+        "flip_x": false,
+        "spec": {
+          "kind": "sprite",
+          "frames": [
+            "assets/shoji_corner.png"
+          ],
+          "draw_w": 38.0,
+          "draw_h": 38.0
+        }
+      },
+      {
+        "id": "orn_shoji_main_tr",
+        "target": "main_term",
+        "anchor": "tr",
+        "dx": -37.0,
+        "dy": -1.0,
+        "flip_x": true,
+        "spec": {
+          "kind": "sprite",
+          "frames": [
+            "assets/shoji_corner.png"
+          ],
+          "draw_w": 38.0,
+          "draw_h": 38.0
+        }
+      },
+      {
+        "id": "orn_shoji_right",
+        "target": "right_panel",
+        "anchor": "tr",
+        "dx": -37.0,
+        "dy": -1.0,
+        "flip_x": true,
+        "spec": {
+          "kind": "sprite",
+          "frames": [
+            "assets/shoji_corner.png"
+          ],
+          "draw_w": 38.0,
+          "draw_h": 38.0
+        }
+      },
+      {
+        "id": "orn_sakura_petal",
+        "target": "top_bar",
+        "anchor": "rect",
+        "spec": {
+          "kind": "gutter_petals",
+          "color": "#f9a8d4e0",
+          "shadow_color": "#fbcfe8a0"
+        }
+      }
+    ],
+    "modal": [
+      {
+        "id": "morn_lantern_l",
+        "target": "modal",
+        "anchor": "tl",
+        "dx": -8.0,
+        "dy": -4.0,
+        "spec": {
+          "kind": "sprite",
+          "frames": [
+            "assets/lantern.png"
+          ],
+          "draw_w": 26.0,
+          "draw_h": 42.0,
+          "sway_px": 2.0,
+          "sway_period_ms": 3400,
+          "glow": {
+            "dx": 13.0,
+            "dy": 24.0,
+            "radius": 23.0,
+            "stops": [
+              "#fb718580",
+              "#e11d4824",
+              "#e11d4800"
+            ],
+            "pulse_mode": "static"
+          }
+        }
+      },
+      {
+        "id": "morn_lantern_r",
+        "target": "modal",
+        "anchor": "tr",
+        "dx": -18.0,
+        "dy": -4.0,
+        "spec": {
+          "kind": "sprite",
+          "frames": [
+            "assets/lantern.png"
+          ],
+          "draw_w": 26.0,
+          "draw_h": 42.0,
+          "sway_px": 2.0,
+          "sway_period_ms": 3400,
+          "glow": {
+            "dx": 13.0,
+            "dy": 24.0,
+            "radius": 23.0,
+            "stops": [
+              "#fb718580",
+              "#e11d4824",
+              "#e11d4800"
+            ],
+            "pulse_mode": "static"
+          }
+        }
+      },
+      {
+        "id": "morn_shoji_tl",
+        "target": "modal",
+        "anchor": "tl",
+        "dx": -1.0,
+        "dy": -1.0,
+        "flip_x": false,
+        "spec": {
+          "kind": "sprite",
+          "frames": [
+            "assets/shoji_corner.png"
+          ],
+          "draw_w": 38.0,
+          "draw_h": 38.0
+        }
+      },
+      {
+        "id": "morn_shoji_tr",
+        "target": "modal",
+        "anchor": "tr",
+        "dx": -37.0,
+        "dy": -1.0,
+        "flip_x": true,
+        "spec": {
+          "kind": "sprite",
+          "frames": [
+            "assets/shoji_corner.png"
+          ],
+          "draw_w": 38.0,
+          "draw_h": 38.0
+        }
+      },
+      {
+        "id": "morn_petal",
+        "target": "modal",
+        "anchor": "rect",
+        "spec": {
+          "kind": "modal_petals",
+          "color": "#f9a8d4d2",
+          "period_ms": 3400,
+          "x_fracs": [
+            0.16,
+            0.48,
+            0.78
+          ]
+        }
+      }
+    ]
+  },
+  "delete_fx": {
+    "preset": "petal_whirlwind",
+    "hold_ms": 1600,
+    "easing": "ease_out"
+  }
+}

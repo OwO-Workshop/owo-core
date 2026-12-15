@@ -1,0 +1,459 @@
+{
+  "schema": "owo.biome-pack.v2",
+  "id": "deep-ocean",
+  "name": "Deep Ocean",
+  "short_label": "Ocean",
+  "tag": "KELP + SONAR",
+  "mode": "pixel",
+  "biome_auto_hat": "scuba",
+  "palette": {
+    "bg": "#04131a",
+    "surface": "#08202c",
+    "chrome": "#0d2c3b",
+    "panel2": "#0d2c3b",
+    "term_bg": "#041016",
+    "border": "#155e75",
+    "border_hi": "#2dd4bf",
+    "text": "#e6fffd",
+    "muted": "#7dd3cf",
+    "accent": "#2dd4bf",
+    "accent2": "#38bdf8",
+    "ok": "#2dd4bf",
+    "warn": "#fb7185",
+    "err": "#f87171",
+    "idle": "#648794",
+    "glow": "#2dd4bf85"
+  },
+  "frame_style": {
+    "border_width": 2,
+    "border_radius": 0
+  },
+  "backdrop_fx": {
+    "preset": "bubbles",
+    "density": 24,
+    "color": "#2dd4bf",
+    "speed": 1.0,
+    "layers": {
+      "glows": [
+        {
+          "id": "bg_ocean_top",
+          "x_pct": 0.5,
+          "y_pct": 0.0,
+          "radius_pct": 0.55,
+          "stops": [
+            "#2dd4bf29",
+            "#2dd4bf0f",
+            "#2dd4bf00"
+          ]
+        },
+        {
+          "id": "bg_ocean_bot",
+          "x_pct": 0.18,
+          "y_pct": 0.92,
+          "radius_pct": 0.46,
+          "stops": [
+            "#38bdf824",
+            "#38bdf80c",
+            "#38bdf800"
+          ]
+        }
+      ],
+      "bands": {
+        "id_prefix": "bg_ocean_caustic",
+        "axis": "horizontal",
+        "step": 28.0,
+        "thickness": 12.0,
+        "color": "#2dd4bf06"
+      },
+      "particles": {
+        "kind": "bubbles",
+        "id_prefix": "bg_ocean_bubble",
+        "seed_prefix": "ocean_bubble",
+        "fill_color": "#2dd4bf2e",
+        "border_color": "#99f6e4b8",
+        "cols": [
+          6,
+          15,
+          24,
+          34,
+          48,
+          60,
+          72,
+          83,
+          92,
+          18,
+          54,
+          78
+        ],
+        "base_period_ms": 5200,
+        "step_period_ms": 1400
+      },
+      "creatures": [
+        {
+          "id": "bg_ocean_jellyfish",
+          "kind": "jellyfish",
+          "frames": [
+            "assets/jellyfish_0.png",
+            "assets/jellyfish_1.png"
+          ],
+          "draw_w": 20.0,
+          "draw_h": 24.0,
+          "glow_stops": [
+            "#5eead422",
+            "#c084fc0e",
+            "#c084fc00"
+          ],
+          "glow_dx": 10.0,
+          "glow_dy": 8.0,
+          "glow_radius": 20.0
+        },
+        {
+          "id": "bg_ocean_fish",
+          "kind": "backdrop_fish",
+          "frames": [
+            "assets/fish_0.png",
+            "assets/fish_1.png"
+          ],
+          "draw_w": 20.0,
+          "draw_h": 12.0
+        },
+        {
+          "id": "bg_ocean_manta",
+          "kind": "manta",
+          "frames": [
+            "assets/manta_0.png",
+            "assets/manta_1.png"
+          ],
+          "draw_w": 28.0,
+          "draw_h": 16.0
+        }
+      ]
+    }
+  },
+  "rooms": {
+    "hallway": "assets/helper_hallway.png",
+    "dressing_room": "assets/dressing_room.png",
+    "habitat_diorama": {
+      "sky_stops": [
+        "#051622",
+        "#082334",
+        "#0c3147"
+      ],
+      "ground_asset": "assets/habitat_ground.png",
+      "prop_left_frames": [
+        "assets/prop_left_a.png",
+        "assets/prop_left_b.png"
+      ],
+      "prop_right_frames": [
+        "assets/prop_right_a.png",
+        "assets/prop_right_b.png"
+      ],
+      "accent_color": "#22d3ee",
+      "sub_color": "#67e8f9",
+      "prop_left_period_ms": 1800,
+      "extras": [
+        {
+          "kind": "swaying_kelp",
+          "id": "hab_ocean_kelp_l",
+          "anchor": "left",
+          "dx": 42.0,
+          "dy_from_bottom": 52.0,
+          "flip_x": false,
+          "draw_w": 18.0,
+          "draw_h": 36.0,
+          "frames": [
+            "assets/mini_kelp_0.png",
+            "assets/mini_kelp_1.png",
+            "assets/mini_kelp_2.png",
+            "assets/mini_kelp_3.png",
+            "assets/mini_kelp_4.png",
+            "assets/mini_kelp_5.png",
+            "assets/mini_kelp_6.png",
+            "assets/mini_kelp_7.png"
+          ],
+          "period_ms": 6200
+        },
+        {
+          "kind": "swaying_kelp",
+          "id": "hab_ocean_kelp_r",
+          "anchor": "right",
+          "dx": -60.0,
+          "dy_from_bottom": 52.0,
+          "flip_x": true,
+          "draw_w": 18.0,
+          "draw_h": 36.0,
+          "frames": [
+            "assets/mini_kelp_0.png",
+            "assets/mini_kelp_1.png",
+            "assets/mini_kelp_2.png",
+            "assets/mini_kelp_3.png",
+            "assets/mini_kelp_4.png",
+            "assets/mini_kelp_5.png",
+            "assets/mini_kelp_6.png",
+            "assets/mini_kelp_7.png"
+          ],
+          "period_ms": 6200
+        },
+        {
+          "kind": "swimming_fish",
+          "id": "hab_ocean_fish",
+          "frames": [
+            "assets/fish_0.png",
+            "assets/fish_1.png"
+          ],
+          "draw_w": 15.0,
+          "draw_h": 9.0
+        }
+      ]
+    },
+    "hallway_sconces": {
+      "color": "#22d3ee",
+      "x_positions": [
+        39.5,
+        111.5,
+        211.5,
+        283.5
+      ],
+      "y_norm": 0.25,
+      "radius": 18.0,
+      "period_ms": 600
+    }
+  },
+  "ornaments": {
+    "primary": [
+      {
+        "id": "orn_sonar_top",
+        "target": "top_bar",
+        "anchor": "tr",
+        "dx": -26.0,
+        "dy": 7.0,
+        "spec": {
+          "kind": "sonar_beacon",
+          "color": "#2dd4bf",
+          "period_ms": 2000
+        }
+      },
+      {
+        "id": "orn_kelp_left",
+        "target": "left_rail",
+        "anchor": "bl",
+        "dx": -13.0,
+        "dy": -82.0,
+        "flip_x": false,
+        "spec": {
+          "kind": "sprite",
+          "frames": [
+            "assets/kelp_0.png",
+            "assets/kelp_1.png",
+            "assets/kelp_2.png",
+            "assets/kelp_3.png",
+            "assets/kelp_4.png",
+            "assets/kelp_5.png",
+            "assets/kelp_6.png",
+            "assets/kelp_7.png"
+          ],
+          "draw_w": 34.0,
+          "draw_h": 84.0,
+          "period_ms": 5800,
+          "jitter_pct": 14
+        }
+      },
+      {
+        "id": "orn_coral_left",
+        "target": "left_rail",
+        "anchor": "br",
+        "dx": -58.0,
+        "dy": -34.0,
+        "flip_x": true,
+        "spec": {
+          "kind": "sprite",
+          "frames": [
+            "assets/coral_cluster.png"
+          ],
+          "draw_w": 48.0,
+          "draw_h": 36.0,
+          "glow": {
+            "dx": 24.0,
+            "dy": 18.0,
+            "radius": 24.0,
+            "stops": [
+              "#fb718540",
+              "#f43f5e20",
+              "#f43f5e00"
+            ],
+            "pulse_period_ms": 2200,
+            "pulse_mode": "wave6",
+            "min_alpha": 0.34375,
+            "amp_alpha": 0.65625
+          }
+        }
+      },
+      {
+        "id": "orn_sonar_main",
+        "target": "main_term",
+        "anchor": "tr",
+        "dx": -26.0,
+        "dy": 7.0,
+        "spec": {
+          "kind": "sonar_beacon",
+          "color": "#2dd4bf",
+          "period_ms": 2000
+        }
+      },
+      {
+        "id": "orn_coral_main",
+        "target": "main_term",
+        "anchor": "bl",
+        "dx": 10.0,
+        "dy": -34.0,
+        "flip_x": false,
+        "spec": {
+          "kind": "sprite",
+          "frames": [
+            "assets/coral_cluster.png"
+          ],
+          "draw_w": 48.0,
+          "draw_h": 36.0,
+          "glow": {
+            "dx": 24.0,
+            "dy": 18.0,
+            "radius": 24.0,
+            "stops": [
+              "#fb718540",
+              "#f43f5e20",
+              "#f43f5e00"
+            ],
+            "pulse_period_ms": 2200,
+            "pulse_mode": "wave6",
+            "min_alpha": 0.34375,
+            "amp_alpha": 0.65625
+          }
+        }
+      },
+      {
+        "id": "orn_kelp_right",
+        "target": "right_panel",
+        "anchor": "br",
+        "dx": -21.0,
+        "dy": -82.0,
+        "flip_x": true,
+        "spec": {
+          "kind": "sprite",
+          "frames": [
+            "assets/kelp_0.png",
+            "assets/kelp_1.png",
+            "assets/kelp_2.png",
+            "assets/kelp_3.png",
+            "assets/kelp_4.png",
+            "assets/kelp_5.png",
+            "assets/kelp_6.png",
+            "assets/kelp_7.png"
+          ],
+          "draw_w": 34.0,
+          "draw_h": 84.0,
+          "period_ms": 5800,
+          "jitter_pct": 14
+        }
+      }
+    ],
+    "modal": [
+      {
+        "id": "morn_kelp_bl",
+        "target": "modal",
+        "anchor": "bl",
+        "dx": -13.0,
+        "dy": -82.0,
+        "flip_x": false,
+        "spec": {
+          "kind": "sprite",
+          "frames": [
+            "assets/kelp_0.png",
+            "assets/kelp_1.png",
+            "assets/kelp_2.png",
+            "assets/kelp_3.png",
+            "assets/kelp_4.png",
+            "assets/kelp_5.png",
+            "assets/kelp_6.png",
+            "assets/kelp_7.png"
+          ],
+          "draw_w": 34.0,
+          "draw_h": 84.0,
+          "period_ms": 5800,
+          "jitter_pct": 14
+        }
+      },
+      {
+        "id": "morn_kelp_br",
+        "target": "modal",
+        "anchor": "br",
+        "dx": -21.0,
+        "dy": -82.0,
+        "flip_x": true,
+        "spec": {
+          "kind": "sprite",
+          "frames": [
+            "assets/kelp_0.png",
+            "assets/kelp_1.png",
+            "assets/kelp_2.png",
+            "assets/kelp_3.png",
+            "assets/kelp_4.png",
+            "assets/kelp_5.png",
+            "assets/kelp_6.png",
+            "assets/kelp_7.png"
+          ],
+          "draw_w": 34.0,
+          "draw_h": 84.0,
+          "period_ms": 5800,
+          "jitter_pct": 14
+        }
+      },
+      {
+        "id": "morn_coral_bl",
+        "target": "modal",
+        "anchor": "bl",
+        "dx": 10.0,
+        "dy": -34.0,
+        "flip_x": false,
+        "spec": {
+          "kind": "sprite",
+          "frames": [
+            "assets/coral_cluster.png"
+          ],
+          "draw_w": 48.0,
+          "draw_h": 36.0,
+          "glow": {
+            "dx": 24.0,
+            "dy": 18.0,
+            "radius": 24.0,
+            "stops": [
+              "#fb718540",
+              "#f43f5e20",
+              "#f43f5e00"
+            ],
+            "pulse_period_ms": 2200,
+            "pulse_mode": "wave6",
+            "min_alpha": 0.34375,
+            "amp_alpha": 0.65625
+          }
+        }
+      },
+      {
+        "id": "morn_sonar",
+        "target": "modal",
+        "anchor": "tr",
+        "dx": -42.0,
+        "dy": -10.0,
+        "spec": {
+          "kind": "sonar_beacon",
+          "color": "#2dd4bf",
+          "period_ms": 2000
+        }
+      }
+    ]
+  },
+  "delete_fx": {
+    "preset": "abyssal_flood",
+    "hold_ms": 1600,
+    "easing": "ease_out"
+  }
+}

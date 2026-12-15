@@ -18,6 +18,8 @@
 //! - `Cmd+/` Unified Searchable Settings auto-rendered from `config.schema` and
 //!   `owo-component.json` (`x-owo-scope`, `x-owo-widget`, search, read-only, secret redaction).
 
+mod common;
+
 use std::fs;
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
@@ -171,13 +173,10 @@ fn boots_100_percent_boring_clean_studio_with_zero_fun_assets() {
     assert_eq!(shell.skin(), DEFAULT_BORING_SKIN);
     assert_eq!(shell.fun_assets_loaded(), 0);
 
-    // Palette registry always carries 4 Boring corporate palettes; embedded Fun biomes are
-    // present only when `embedded-fun-assets` is enabled (0 in default Boring base build).
+    // Palette registry always carries 4 Boring corporate palettes and 0 hardcoded Fun biomes;
+    // Fun biomes are loaded at runtime from `$OWO_HOME/packs/biomes/`.
     let reg = PaletteRegistry::new();
     assert_eq!(reg.boring_palettes().len(), 4);
-    #[cfg(feature = "embedded-fun-assets")]
-    assert_eq!(reg.fun_biomes().len(), 10);
-    #[cfg(not(feature = "embedded-fun-assets"))]
     assert_eq!(reg.fun_biomes().len(), 0);
     assert_eq!(reg.loaded_fun_asset_count(DisplayMode::Boring), 0);
 }
@@ -338,6 +337,7 @@ fn variant_16_geometry_and_strict_layout_invariance_via_metal_capture() -> Resul
 
     // §3.4 Strict Layout Invariant: enable Fun mode with owo-buddy installed and prove
     // canonical LayoutRects match 100% bit-for-bit while pixel SHA-256 differs.
+    common::load_shipped_packs_into_shell(&mut shell);
     shell.set_buddy_installed(true);
     assert_eq!(shell.set_display_mode(DisplayMode::Fun), DisplayMode::Fun);
     let fun_cap = shell.capture_with_host(&mut host, &req)?;
@@ -715,6 +715,7 @@ fn step4_regression_guards_hex_vt100_slots_cmd_n_x2_and_settings(
 
     // 2. Backdrop slot draws behind canonical chrome; HabitatStrip draws beneath overlays.
     let mut shell = BoringShell::new();
+    common::load_shipped_packs_into_shell(&mut shell);
     shell.set_buddy_installed(true);
     // Rejecting Fun while buddy was uninstalled must NOT leave a sticky Fun request.
     let mut gated = BoringShell::new();

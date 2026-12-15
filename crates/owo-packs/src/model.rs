@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 /// Schema identifiers for OwO v2 pack manifests.
 pub const SCHEMA_SPRITE: &str = "owo.sprite.v1";
 pub const SCHEMA_BIOME: &str = "owo.biome-pack.v1";
+pub const SCHEMA_BIOME_V2: &str = "owo.biome-pack.v2";
 pub const SCHEMA_BUDDY: &str = "owo.buddy-personality.v1";
 pub const SCHEMA_GEAR: &str = "owo.gear-pack.v1";
 pub const SCHEMA_PROP: &str = "owo.prop-pack.v1";
@@ -116,12 +117,16 @@ pub struct BobOffset {
     pub extra: BTreeMap<String, Value>,
 }
 
-/// `owo.biome-pack.v1` manifest.
+/// `owo.biome-pack.v1` / `owo.biome-pack.v2` manifest.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BiomePack {
     pub schema: String,
     pub id: String,
     pub name: String,
+    #[serde(default)]
+    pub short_label: Option<String>,
+    #[serde(default)]
+    pub tag: Option<String>,
     pub mode: BiomeMode,
     pub palette: Palette,
     #[serde(default)]
@@ -132,6 +137,8 @@ pub struct BiomePack {
     pub corner_ornaments: Option<CornerOrnaments>,
     #[serde(default)]
     pub edge_decor: Option<EdgeDecor>,
+    #[serde(default)]
+    pub ornaments: Option<BiomeOrnaments>,
     #[serde(default)]
     pub rooms: Option<Rooms>,
     #[serde(default)]
@@ -161,6 +168,10 @@ pub struct Palette {
     pub surface: String,
     pub chrome: String,
     pub border: String,
+    #[serde(default)]
+    pub border_hi: Option<String>,
+    #[serde(default)]
+    pub term_bg: Option<String>,
     pub accent: String,
     pub glow: String,
     pub text: String,
@@ -197,6 +208,34 @@ pub struct FrameStyle {
     pub border_radius: Option<u32>,
     #[serde(default)]
     pub pattern: Option<String>,
+    #[serde(default)]
+    pub texture: Option<FrameTextureSpec>,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FrameTextureKind {
+    Dots,
+    HLines,
+    VLines,
+    Grid,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FrameTextureSpec {
+    pub kind: FrameTextureKind,
+    pub id_prefix: String,
+    pub step_x: f64,
+    pub step_y: f64,
+    #[serde(default)]
+    pub offset_x: f64,
+    #[serde(default)]
+    pub offset_y: f64,
+    pub width: f64,
+    pub height: f64,
+    pub color: String,
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,
 }
@@ -339,6 +378,10 @@ pub struct Rooms {
     #[serde(default)]
     pub dressing_room: Option<VisualSlot>,
     #[serde(default)]
+    pub habitat_diorama: Option<HabitatDioramaSpec>,
+    #[serde(default)]
+    pub hallway_sconces: Option<HallwaySconcesSpec>,
+    #[serde(default)]
     pub props: Option<Vec<PropRef>>,
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,
@@ -371,6 +414,8 @@ pub struct BackdropFx {
     pub color: Option<String>,
     #[serde(default)]
     pub speed: Option<f64>,
+    #[serde(default)]
+    pub layers: Option<BackdropLayersSpec>,
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,
 }
@@ -386,8 +431,514 @@ pub enum BackdropPreset {
     Fireflies,
     Bats,
     Spores,
+    Arcade,
+    Fireworks,
+    Pegboard,
     None,
     Custom,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BackdropLayersSpec {
+    #[serde(default)]
+    pub glows: Vec<BackdropGlowSpec>,
+    #[serde(default)]
+    pub bands: Option<BackdropBandsSpec>,
+    #[serde(default)]
+    pub grid: Option<BackdropGridSpec>,
+    #[serde(default)]
+    pub tile_sprite: Option<BackdropTileSpriteSpec>,
+    #[serde(default)]
+    pub scanlines: Option<BackdropScanlinesSpec>,
+    #[serde(default)]
+    pub particles: Option<BackdropParticlesSpec>,
+    #[serde(default)]
+    pub extra_particles: Option<Box<BackdropParticlesSpec>>,
+    #[serde(default)]
+    pub creatures: Vec<BackdropCreatureSpec>,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BackdropGlowSpec {
+    pub id: String,
+    pub x_pct: f64,
+    pub y_pct: f64,
+    #[serde(default)]
+    pub y_px: Option<f64>,
+    #[serde(default)]
+    pub radius_pct: Option<f64>,
+    #[serde(default)]
+    pub radius_px: Option<f64>,
+    pub stops: [String; 3],
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BandAxis {
+    Horizontal,
+    Vertical,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BackdropBandsSpec {
+    pub id_prefix: String,
+    pub axis: BandAxis,
+    pub step: f64,
+    pub thickness: f64,
+    #[serde(default)]
+    pub offset: f64,
+    pub color: String,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BackdropGridSpec {
+    pub id_prefix: String,
+    pub step: f64,
+    pub h_color: String,
+    pub v_color: String,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BackdropTileSpriteSpec {
+    pub id_prefix: String,
+    pub asset: String,
+    pub tile_w: u32,
+    pub tile_h: u32,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BackdropScanlinesSpec {
+    pub id_prefix: String,
+    pub step: f64,
+    pub thickness: f64,
+    pub period_ms: u64,
+    pub min_shimmer: f64,
+    pub amp_shimmer: f64,
+    pub base_alpha: f64,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FireworkBurstSpec {
+    pub x_pct: f64,
+    pub y_pct: f64,
+    pub c1: String,
+    pub c2: String,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BatLaneSpec {
+    pub y_pct: f64,
+    pub period_ms: u64,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum BackdropParticlesSpec {
+    Embers {
+        id_prefix: String,
+        seed_prefix: String,
+        period_ms: u64,
+        steps: u64,
+        size: f64,
+        color: String,
+        glow_color: String,
+        glow_radius: f64,
+        #[serde(default)]
+        alternate_color: Option<String>,
+        #[serde(default)]
+        alternate_glow_color: Option<String>,
+        #[serde(default)]
+        fade_edges: bool,
+        points: Vec<[f64; 2]>,
+        #[serde(flatten)]
+        extra: BTreeMap<String, Value>,
+    },
+    Stars {
+        id_prefix: String,
+        seed_prefix: String,
+        period_ms: u64,
+        color: String,
+        points: Vec<[f64; 3]>,
+        #[serde(flatten)]
+        extra: BTreeMap<String, Value>,
+    },
+    Snow {
+        id_prefix: String,
+        seed_prefix: String,
+        color: String,
+        cols: Vec<u32>,
+        base_period_ms: u64,
+        step_period_ms: u64,
+        #[serde(flatten)]
+        extra: BTreeMap<String, Value>,
+    },
+    Bubbles {
+        id_prefix: String,
+        seed_prefix: String,
+        fill_color: String,
+        border_color: String,
+        cols: Vec<u32>,
+        base_period_ms: u64,
+        step_period_ms: u64,
+        #[serde(flatten)]
+        extra: BTreeMap<String, Value>,
+    },
+    Petals {
+        id_prefix: String,
+        seed_prefix: String,
+        color: String,
+        shadow_color: String,
+        cols: Vec<u32>,
+        base_period_ms: u64,
+        step_period_ms: u64,
+        #[serde(flatten)]
+        extra: BTreeMap<String, Value>,
+    },
+    Fireworks {
+        id_prefix: String,
+        seed_prefix: String,
+        period_ms: u64,
+        bursts: Vec<FireworkBurstSpec>,
+        #[serde(flatten)]
+        extra: BTreeMap<String, Value>,
+    },
+    Bats {
+        id_prefix: String,
+        seed_prefix: String,
+        asset: String,
+        draw_w: f64,
+        draw_h: f64,
+        lanes: Vec<BatLaneSpec>,
+        #[serde(flatten)]
+        extra: BTreeMap<String, Value>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BackdropCreatureKind {
+    Jellyfish,
+    BackdropFish,
+    Manta,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BackdropCreatureSpec {
+    pub id: String,
+    pub kind: BackdropCreatureKind,
+    pub frames: [String; 2],
+    pub draw_w: f64,
+    pub draw_h: f64,
+    #[serde(default)]
+    pub glow_stops: Option<[String; 3]>,
+    #[serde(default)]
+    pub glow_dx: f64,
+    #[serde(default)]
+    pub glow_dy: f64,
+    #[serde(default)]
+    pub glow_radius: Option<f64>,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HorizontalAnchor {
+    Left,
+    Right,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum HabitatExtraSpec {
+    SwayingKelp {
+        id: String,
+        anchor: HorizontalAnchor,
+        dx: f64,
+        dy_from_bottom: f64,
+        flip_x: bool,
+        draw_w: f64,
+        draw_h: f64,
+        frames: Vec<String>,
+        period_ms: u64,
+        #[serde(flatten)]
+        extra: BTreeMap<String, Value>,
+    },
+    SwimmingFish {
+        id: String,
+        frames: [String; 2],
+        draw_w: f64,
+        draw_h: f64,
+        #[serde(flatten)]
+        extra: BTreeMap<String, Value>,
+    },
+    CornerSpider {
+        web_id: String,
+        web_asset: String,
+        spider_id: String,
+        spider_frames: [String; 2],
+        silk_color: String,
+        #[serde(flatten)]
+        extra: BTreeMap<String, Value>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HabitatDioramaSpec {
+    pub sky_stops: [String; 3],
+    pub ground_asset: String,
+    pub prop_left_frames: [String; 2],
+    pub prop_right_frames: [String; 2],
+    #[serde(default)]
+    pub prop_left_period_ms: Option<u64>,
+    #[serde(default)]
+    pub prop_right_period_ms: Option<u64>,
+    pub accent_color: String,
+    pub sub_color: String,
+    #[serde(default)]
+    pub extras: Vec<HabitatExtraSpec>,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HallwaySconcesSpec {
+    pub color: String,
+    pub x_positions: Vec<f64>,
+    pub y_norm: f64,
+    pub radius: f64,
+    pub period_ms: u64,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BiomeOrnaments {
+    #[serde(default)]
+    pub top_bar_underlay: Vec<OrnamentPlacement>,
+    #[serde(default)]
+    pub primary: Vec<OrnamentPlacement>,
+    #[serde(default)]
+    pub modal: Vec<OrnamentPlacement>,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OrnamentTarget {
+    TopBar,
+    LeftRail,
+    MainTerm,
+    RightPanel,
+    Modal,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OrnamentAnchor {
+    Tl,
+    Tr,
+    Bl,
+    Br,
+    TopSpan,
+    BottomSpan,
+    Rect,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OrnamentPlacement {
+    pub id: String,
+    pub target: OrnamentTarget,
+    pub anchor: OrnamentAnchor,
+    #[serde(default)]
+    pub dx: f64,
+    #[serde(default)]
+    pub dy: f64,
+    #[serde(default)]
+    pub flip_x: bool,
+    pub spec: OrnamentSpec,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GlowPulseMode {
+    Static,
+    Step3,
+    Sine,
+    Wave6,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OrnamentGlowSpec {
+    pub dx: f64,
+    pub dy: f64,
+    pub radius: f64,
+    pub stops: [String; 3],
+    #[serde(default)]
+    pub pulse_period_ms: Option<u64>,
+    #[serde(default)]
+    pub pulse_mode: Option<GlowPulseMode>,
+    #[serde(default)]
+    pub min_scale: Option<f64>,
+    #[serde(default)]
+    pub amp_scale: Option<f64>,
+    #[serde(default)]
+    pub min_alpha: Option<f64>,
+    #[serde(default)]
+    pub amp_alpha: Option<f64>,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LedEntrySpec {
+    pub color: String,
+    pub period_ms: u64,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct KeycapCharmSpec {
+    #[serde(default)]
+    pub label: Option<String>,
+    #[serde(default)]
+    pub icon: Option<String>,
+    pub bg: String,
+    pub fg: String,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SpanXMode {
+    WidthMinus,
+    WidthFrac,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum OrnamentSpec {
+    Sprite {
+        frames: Vec<String>,
+        draw_w: f64,
+        draw_h: f64,
+        #[serde(default)]
+        stretch_to_width: bool,
+        #[serde(default)]
+        width_pad: f64,
+        #[serde(default)]
+        period_ms: Option<u64>,
+        #[serde(default)]
+        jitter_pct: Option<u8>,
+        #[serde(default)]
+        sway_px: Option<f64>,
+        #[serde(default)]
+        sway_period_ms: Option<u64>,
+        #[serde(default)]
+        glow: Option<OrnamentGlowSpec>,
+        #[serde(flatten)]
+        extra: BTreeMap<String, Value>,
+    },
+    FourCornersSprite {
+        asset: String,
+        draw_w: f64,
+        draw_h: f64,
+        inset: f64,
+        #[serde(flatten)]
+        extra: BTreeMap<String, Value>,
+    },
+    TiledBanner {
+        asset: String,
+        swag_w: f64,
+        swag_h: f64,
+        #[serde(default)]
+        bulb_colors: Vec<String>,
+        #[serde(default)]
+        bulb_period_ms: Option<u64>,
+        #[serde(default)]
+        star_color: Option<String>,
+        #[serde(default)]
+        star_period_ms: Option<u64>,
+        #[serde(flatten)]
+        extra: BTreeMap<String, Value>,
+    },
+    LedBank {
+        bg: String,
+        border: String,
+        leds: Vec<LedEntrySpec>,
+        #[serde(flatten)]
+        extra: BTreeMap<String, Value>,
+    },
+    KeycapCharms {
+        pin_color: String,
+        border_color: String,
+        charms: Vec<KeycapCharmSpec>,
+        #[serde(flatten)]
+        extra: BTreeMap<String, Value>,
+    },
+    SonarBeacon {
+        color: String,
+        period_ms: u64,
+        #[serde(flatten)]
+        extra: BTreeMap<String, Value>,
+    },
+    ArcadeHud {
+        bg: String,
+        border: String,
+        heart_asset: String,
+        coin_asset: String,
+        led_color: String,
+        led_period_ms: u64,
+        #[serde(flatten)]
+        extra: BTreeMap<String, Value>,
+    },
+    RoamingSpider {
+        frames: [String; 2],
+        corner_flip_x: bool,
+        span_x_mode: SpanXMode,
+        span_x_param: f64,
+        span_x_max: f64,
+        drop_y: f64,
+        sprite_w: f64,
+        sprite_h: f64,
+        silk_color: String,
+        #[serde(flatten)]
+        extra: BTreeMap<String, Value>,
+    },
+    GutterPetals {
+        color: String,
+        shadow_color: String,
+        #[serde(flatten)]
+        extra: BTreeMap<String, Value>,
+    },
+    ModalPetals {
+        color: String,
+        period_ms: u64,
+        x_fracs: Vec<f64>,
+        #[serde(flatten)]
+        extra: BTreeMap<String, Value>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

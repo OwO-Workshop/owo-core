@@ -884,11 +884,23 @@ fn scan_buddy_root(root: &Path, prev_lkg: &PackIndexSnapshot) -> Result<ScanAccu
     }
 
     // 5. `~/.owo/buddy/products/mux/` (biomes under `products/mux/biomes/<id>/` or `products/mux/<id>/`)
-    for dir in list_nested_pack_dirs(&root.join("products").join("mux"), 2)? {
+    //    and sibling `$OWO_HOME/packs/biomes/<id>/` when `root` is `$OWO_HOME/buddy`.
+    let mut biome_dirs = list_nested_pack_dirs(&root.join("products").join("mux"), 2)?;
+    if root.file_name().and_then(|s| s.to_str()) == Some("buddy") {
+        if let Some(owo_home) = root.parent() {
+            let shared_biomes = owo_home.join("packs").join("biomes");
+            if shared_biomes.is_dir() {
+                biome_dirs.extend(list_nested_pack_dirs(&shared_biomes, 1)?);
+            }
+        }
+    }
+    for dir in biome_dirs {
         let rel = rel_display(root, &dir);
         let result = validate_generic_pack_dir(&dir, PackKind::Biome).and_then(|manifest| {
             let PackManifest::Biome(biome) = manifest else {
-                return Err(BuddyError::PackValidation("expected owo.biome-pack.v1".into()));
+                return Err(BuddyError::PackValidation(
+                    "expected owo.biome-pack.v1 or owo.biome-pack.v2".into(),
+                ));
             };
             let staged = stage_pack_dir_assets(root, &dir, &biome.id, PackKind::Biome)?;
             let loaded_props = extract_biome_props(&dir, &biome)?;

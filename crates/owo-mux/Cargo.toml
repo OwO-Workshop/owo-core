@@ -9,7 +9,6 @@ publish = false
 [features]
 default = []
 debug-metrics = ["owo-ctl/debug-metrics"]
-embedded-fun-assets = []
 
 [dependencies]
 alacritty_terminal = "0.26.0"

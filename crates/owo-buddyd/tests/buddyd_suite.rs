@@ -11,7 +11,7 @@ use std::thread;
 use std::time::Duration;
 
 use owo_buddyd::{
-    AMBIENT_COOLDOWN_MS, BUDDY_DB_FILENAME, BUDDY_SERVICE_ID, BUILTIN_BIOME_IDS, BrainEvent,
+    AMBIENT_COOLDOWN_MS, BUDDY_DB_FILENAME, BUDDY_SERVICE_ID, BrainEvent,
     BrainKind, BuddyBrain, BuddyBrainRuntime, BuddyDb, BuddyError, BuddyMigration,
     BuddyProfileRow, BuddyService, BuddyServiceConfig, CONFIG_KEY_QUIP_MIN_DWELL_MS,
     CRABBY_JUMP_ID, CareAction, CodeBrain, DB_VERSIONS_FILENAME, DEBOUNCE_STAGE1_MS,
@@ -1843,6 +1843,12 @@ fn buddy_ask_rpc_structured_actions_fuzzy_fallback_prompt_sanitization_and_enric
     let models_dir = buddy_root.join("models");
     let _ = write_stub_model_files(&models_dir)?;
     let _ = write_pincer_buddy(&buddy_root, 12)?;
+    for biome_id in ["halloween", "space"] {
+        copy_dir_recursive(
+            &workspace_root().join("spec/packs/biomes").join(biome_id),
+            &tmp.path().join("packs/biomes").join(biome_id),
+        )?;
+    }
 
     let clock = FakeClock::new(20_000);
     let (mut svc, _) = BuddyService::new_manual(
@@ -2048,90 +2054,84 @@ fn local_llm_startup_activation_config_preservation_prefill_prompt_and_fallback_
     Ok(())
 }
 
+fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
+    fs::create_dir_all(dst)?;
+    for entry in fs::read_dir(src)? {
+        let entry = entry?;
+        let target = dst.join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            copy_dir_recursive(&entry.path(), &target)?;
+        } else {
+            fs::copy(entry.path(), target)?;
+        }
+    }
+    Ok(())
+}
+
 #[test]
-fn builtin_biome_allowlist_unions_disk_packs_deduped_sorted_and_rejects_unknown()
+fn disk_biome_allowlist_normalizes_dedupes_sorts_and_rejects_uninstalled()
 -> Result<(), Box<dyn std::error::Error>> {
-    const EXPECTED_BUILTINS: [&str; 10] = [
-        "ancient-temple",
-        "space",
-        "christmas",
-        "cozy-studio",
-        "deep-ocean",
-        "sakura-shrine",
-        "cyber-arcade",
-        "enchanted-forest",
-        "fourth-of-july",
-        "halloween",
-    ];
-    assert_eq!(BUILTIN_BIOME_IDS, EXPECTED_BUILTINS.as_slice());
-
-    // 1. Empty disk pack_index.biome_ids still resolves all 10 built-ins (sorted, deduped)
-    //    and validates every built-in SetBiome action (including mixed case / whitespace).
+    // 1. Empty disk biome packs resolve to [] (zero hardcoded built-in IDs) and reject SetBiome.
     let empty_resolved = resolve_available_biomes(std::iter::empty());
-    let mut expected_sorted: Vec<String> = EXPECTED_BUILTINS
-        .iter()
-        .map(|&s| s.to_owned())
-        .collect();
-    expected_sorted.sort();
-    assert_eq!(empty_resolved, expected_sorted);
-
+    assert!(
+        empty_resolved.is_empty(),
+        "resolve_available_biomes must use disk pack IDs only, got {empty_resolved:?}"
+    );
     assert_eq!(
         validate_workspace_action(
             WorkspaceAction::SetBiome {
-                biome: "  Halloween ".into(),
+                biome: "halloween".into(),
             },
-            &[],
+            &empty_resolved,
         ),
-        Some(WorkspaceAction::SetBiome {
-            biome: "halloween".into(),
-        })
+        None
     );
-    for slug in EXPECTED_BUILTINS {
-        assert_eq!(
-            validate_workspace_action(
-                WorkspaceAction::SetBiome {
-                    biome: slug.into(),
-                },
-                &[],
-            ),
-            Some(WorkspaceAction::SetBiome {
-                biome: slug.into(),
-            }),
-            "built-in biome '{slug}' must validate with empty available_biomes"
-        );
-    }
 
-    // 2. Prompt builder includes all 10 sorted built-ins even when request available_biomes is empty.
-    let empty_req_prompt = build_ask_prompt(&owo_buddyd::AskLlmRequest {
+    // 2. Installed disk packs normalize, deduplicate case-insensitively, sort, and drive prompts.
+    let installed =
+        resolve_available_biomes(["neon-desert", "Halloween", "  ", "arctic-lab", "space", "SPACE"]);
+    assert_eq!(
+        installed,
+        vec![
+            "arctic-lab".to_owned(),
+            "halloween".to_owned(),
+            "neon-desert".to_owned(),
+            "space".to_owned(),
+        ]
+    );
+
+    let prompt = build_ask_prompt(&owo_buddyd::AskLlmRequest {
         prompt: "turn biome to spoky".into(),
         workspace_context: None,
         buddy_id: "pincer".into(),
         buddy_label: "Pincer".into(),
         voice_prompt: None,
-        available_biomes: Vec::new(),
+        available_biomes: installed.clone(),
         available_buddies: vec!["pincer".into()],
     });
     assert!(
-        empty_req_prompt.contains(&format!("Known biomes: {}.", expected_sorted.join(", "))),
-        "build_ask_prompt must list sorted built-in biomes: {empty_req_prompt}"
+        prompt.contains("Known biomes: arctic-lab, halloween, neon-desert, space."),
+        "build_ask_prompt must list sorted disk biomes: {prompt}"
     );
 
-    // 3. Union with custom disk biome packs deduplicates case-insensitively, sorts, and validates both.
-    let custom_union =
-        resolve_available_biomes(["neon-desert", "Halloween", "  ", "arctic-lab", "space"]);
-    let mut expected_with_custom = expected_sorted.clone();
-    expected_with_custom.push("arctic-lab".into());
-    expected_with_custom.push("neon-desert".into());
-    expected_with_custom.sort();
-    assert_eq!(custom_union, expected_with_custom);
-    assert_eq!(custom_union.len(), 12);
-
+    // 3. validate_workspace_action accepts installed biomes (case-insensitive) and rejects unknown.
+    assert_eq!(
+        validate_workspace_action(
+            WorkspaceAction::SetBiome {
+                biome: "  Halloween ".into(),
+            },
+            &installed,
+        ),
+        Some(WorkspaceAction::SetBiome {
+            biome: "halloween".into(),
+        })
+    );
     assert_eq!(
         validate_workspace_action(
             WorkspaceAction::SetBiome {
                 biome: "neon-desert".into(),
             },
-            &custom_union,
+            &installed,
         ),
         Some(WorkspaceAction::SetBiome {
             biome: "neon-desert".into(),
@@ -2140,14 +2140,24 @@ fn builtin_biome_allowlist_unions_disk_packs_deduped_sorted_and_rejects_unknown(
     assert_eq!(
         validate_workspace_action(
             WorkspaceAction::SetBiome {
+                biome: "ancient-temple".into(),
+            },
+            &installed,
+        ),
+        None
+    );
+    assert_eq!(
+        validate_workspace_action(
+            WorkspaceAction::SetBiome {
                 biome: "halloween".into(),
             },
-            &custom_union,
+            &installed,
         ),
         Some(WorkspaceAction::SetBiome {
             biome: "halloween".into(),
         })
     );
+    let custom_union = installed;
 
     // 4. Unknown biome slugs like "atlantis" still fail closed to None.
     assert_eq!(
@@ -2166,13 +2176,16 @@ fn builtin_biome_allowlist_unions_disk_packs_deduped_sorted_and_rejects_unknown(
     )?;
     assert_eq!(parsed_unknown, None);
 
-    // 5. End-to-end BuddyService::action_ask with empty pack_index.biome_ids sends sorted
-    //    built-in biomes to LocalLlm and preserves SetBiome { biome: "halloween" }.
-    let tmp = TempDir::new("builtin_biome_allowlist");
+    // 5. End-to-end BuddyService::action_ask discovers runtime biome packs installed under
+    //    `$OWO_HOME/packs/biomes/` (zero hardcoded IDs) and preserves SetBiome { biome: "halloween" }.
+    let tmp = TempDir::new("disk_biome_allowlist");
     let buddy_root = tmp.path().join("buddy");
     let models_dir = buddy_root.join("models");
     let _ = write_stub_model_files(&models_dir)?;
     let _ = write_pincer_buddy(&buddy_root, 16)?;
+    let src_halloween = workspace_root().join("spec/packs/biomes/halloween");
+    let dst_halloween = tmp.path().join("packs/biomes/halloween");
+    copy_dir_recursive(&src_halloween, &dst_halloween)?;
 
     let clock = FakeClock::new(40_000);
     let mut cfg = BuddyServiceConfig::new(buddy_root);
@@ -2181,9 +2194,10 @@ fn builtin_biome_allowlist_unions_disk_packs_deduped_sorted_and_rejects_unknown(
     cfg.initial_brain = BrainKind::LocalLlm;
     let (mut svc, _) =
         BuddyService::new_manual(cfg, Arc::clone(&clock) as Arc<dyn Clock + Send + Sync>)?;
-    assert!(
-        svc.pack_index_summary().biome_ids.is_empty(),
-        "test fixture must have empty disk pack_index.biome_ids"
+    assert_eq!(
+        svc.pack_index_summary().biome_ids,
+        vec!["halloween".to_owned()],
+        "watcher must discover runtime biome packs from $OWO_HOME/packs/biomes/"
     );
 
     let (mock_backend, mock_stats) = MockLlmBackend::new(
@@ -2214,8 +2228,8 @@ fn builtin_biome_allowlist_unions_disk_packs_deduped_sorted_and_rejects_unknown(
         .and_then(|g| g.clone())
         .ok_or("expected mock backend to capture LLM ask prompt")?;
     assert!(
-        captured_prompt.contains(&format!("Known biomes: {}.", expected_sorted.join(", "))),
-        "action_ask LLM prompt must contain all 10 sorted built-ins: {captured_prompt}"
+        captured_prompt.contains("Known biomes: halloween."),
+        "action_ask LLM prompt must list discovered disk biomes only: {captured_prompt}"
     );
 
     Ok(())

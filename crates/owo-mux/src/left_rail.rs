@@ -4957,20 +4957,8 @@ fn resolve_prop_side_for_biome(biome_id: &str, prop_id: &str) -> HabitatPropSide
     if prop_id == cur_r.prop_id {
         return HabitatPropSide::Right;
     }
-    const KNOWN_BIOMES: [&str; 10] = [
-        "ancient-temple",
-        "space",
-        "christmas",
-        "cozy-studio",
-        "deep-ocean",
-        "sakura-shrine",
-        "cyber-arcade",
-        "enchanted-forest",
-        "fourth-of-july",
-        "halloween",
-    ];
-    for id in KNOWN_BIOMES {
-        let (l, r) = HabitatState::biome_props(id);
+    for id in crate::biome_art::loaded_biome_ids() {
+        let (l, r) = HabitatState::biome_props(&id);
         if prop_id == l.prop_id {
             return HabitatPropSide::Left;
         }

@@ -1,27 +1,23 @@
 //! Wave 1 Art & Renderer Foundation TDD integration suite (`OwO-Workshop/owo-core-v2#72`).
 
-#[cfg(feature = "embedded-fun-assets")]
+mod common;
+
 use std::collections::HashSet;
 use std::error::Error;
 
-#[cfg(feature = "embedded-fun-assets")]
 use owo_mux::atlas_cache::{BuddyBadge, BuddyCatalog, BuddyPose, BuddyStyle, ALL_BUDDIES};
-#[cfg(feature = "embedded-fun-assets")]
 use owo_mux::biome_art::{
     append_biome_backdrop, append_biome_frame_texture, append_dressing_room_scene,
     append_habitat_room_scene, append_helper_hallway_scene, append_modal_ornaments,
-    append_primary_frame_ornaments, PrimaryFrameRects, ALL_BIOME_IDS,
+    append_primary_frame_ornaments, PrimaryFrameRects,
 };
-#[cfg(feature = "embedded-fun-assets")]
-use owo_mux::palette::{PaletteKind, PaletteRegistry};
-#[cfg(feature = "embedded-fun-assets")]
+use owo_mux::palette::PaletteKind;
 use owo_mux::px_icon::{
     buddy_accessory_preview_sprite, buddy_accessory_sprite, buddy_hat_preview_sprite,
     buddy_hat_sprite, push_px_icon, px_icon_sprite, status_pip_sprite, BuddyAccessory, BuddyHat,
     PxIcon, StatusPipKind,
 };
 use owo_mux::raster::SceneRasterTarget;
-#[cfg(feature = "embedded-fun-assets")]
 use owo_mux::render_target::SceneSprite;
 use owo_mux::render_target::{
     ColorRgba, MuxRenderTarget, Rect, RenderScene, SceneGlow, SceneQuad, SceneText, TextAlign,
@@ -29,7 +25,6 @@ use owo_mux::render_target::{
 };
 use owo_mux::DisplayMode;
 
-#[cfg(feature = "embedded-fun-assets")]
 fn count_distinct_colors(rgba: &[u8]) -> usize {
     let mut set = HashSet::new();
     for px in rgba.as_chunks::<4>().0 {
@@ -38,7 +33,6 @@ fn count_distinct_colors(rgba: &[u8]) -> usize {
     set.len()
 }
 
-#[cfg(feature = "embedded-fun-assets")]
 fn fnv1a_64(bytes: &[u8]) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     for &b in bytes {
@@ -264,7 +258,6 @@ fn v16_frame_renders_outer_outline_border_bevels_and_radial_glow() -> Result<(),
     Ok(())
 }
 
-#[cfg(feature = "embedded-fun-assets")]
 #[test]
 fn all_px_icons_hats_accessories_and_status_pips_produce_crisp_non_empty_rgba() {
     assert!(
@@ -297,7 +290,7 @@ fn all_px_icons_hats_accessories_and_status_pips_produce_crisp_non_empty_rgba() 
 
     // Verify all 10 biome icons resolve distinctly.
     let mut biome_hashes = HashSet::new();
-    for biome_id in ALL_BIOME_IDS {
+    for biome_id in common::SHIPPED_BIOME_IDS {
         let icon = PxIcon::for_biome(biome_id);
         let sprite = px_icon_sprite(biome_id, icon, 0.0, 0.0, 12.0, None, Z_PANEL);
         biome_hashes.insert(fnv1a_64(&sprite.rgba_pixels));
@@ -359,7 +352,7 @@ fn all_px_icons_hats_accessories_and_status_pips_produce_crisp_non_empty_rgba() 
     }
 
     // Verify biome status pips across all biomes & statuses.
-    for biome_id in ALL_BIOME_IDS {
+    for biome_id in common::SHIPPED_BIOME_IDS {
         for kind in [
             StatusPipKind::Ok,
             StatusPipKind::Warn,
@@ -405,11 +398,10 @@ fn all_px_icons_hats_accessories_and_status_pips_produce_crisp_non_empty_rgba() 
     assert_eq!(scene.sprites.len(), 1);
 }
 
-#[cfg(feature = "embedded-fun-assets")]
 #[test]
 fn all_10_biomes_render_rich_backdrops_ornaments_dioramas_and_respect_reduce_motion(
 ) -> Result<(), Box<dyn Error>> {
-    let reg = PaletteRegistry::new();
+    let reg = common::registry_with_shipped_biomes();
     let mut target = SceneRasterTarget::new()?;
 
     let top_bar = Rect::new(10.0, 10.0, 700.0, 46.0);
@@ -423,7 +415,7 @@ fn all_10_biomes_render_rich_backdrops_ornaments_dioramas_and_respect_reduce_mot
 
     let mut biome_frame_hashes = HashSet::new();
 
-    for biome_id in ALL_BIOME_IDS {
+    for biome_id in common::SHIPPED_BIOME_IDS {
         let theme = reg.resolve(DisplayMode::Fun, "slate-dark", biome_id, true);
         let t = theme.tokens;
 
@@ -494,11 +486,10 @@ fn all_10_biomes_render_rich_backdrops_ornaments_dioramas_and_respect_reduce_mot
     Ok(())
 }
 
-#[cfg(feature = "embedded-fun-assets")]
 #[test]
 fn palette_registry_matches_prototype_16_short_labels_tags_and_tokens() -> Result<(), Box<dyn Error>>
 {
-    let reg = PaletteRegistry::new();
+    let reg = common::registry_with_shipped_biomes();
 
     let expected_fun = [
         ("ancient-temple", "Temple", "Ancient Temple", "TORCH + MOSS"),
@@ -565,7 +556,6 @@ fn palette_registry_matches_prototype_16_short_labels_tags_and_tokens() -> Resul
     Ok(())
 }
 
-#[cfg(feature = "embedded-fun-assets")]
 #[test]
 fn buddy_catalog_loads_all_16_species_with_distinct_frames_and_composite_overlays(
 ) -> Result<(), Box<dyn Error>> {
@@ -580,7 +570,7 @@ fn buddy_catalog_loads_all_16_species_with_distinct_frames_and_composite_overlay
     );
     assert_eq!(ALL_BUDDIES[15].id, "cloud");
 
-    let catalog = BuddyCatalog::load_from_dir(None);
+    let catalog = common::catalog_with_shipped_buddies();
     let mut species_hashes = HashSet::new();
 
     for (idx, spec) in ALL_BUDDIES.iter().enumerate() {
@@ -676,7 +666,7 @@ fn buddy_catalog_loads_all_16_species_with_distinct_frames_and_composite_overlay
     assert!(frame.has_non_empty_pixels());
     assert!(count_distinct_colors(&frame.rgba_pixels) >= 5);
 
-    // Corrupt on-disk override and wrong-dimension valid PNG must fail closed to embedded sheet.
+    // Corrupt on-disk override and wrong-dimension valid PNG fail closed to None (zero embedded PNGs).
     let tmp = std::env::temp_dir().join(format!(
         "owo_wave1_corrupt_buddy_test_{}",
         std::process::id()
@@ -688,7 +678,6 @@ fn buddy_catalog_loads_all_16_species_with_distinct_frames_and_composite_overlay
         .join("neko");
     std::fs::create_dir_all(&neko_dir)?;
     std::fs::write(neko_dir.join("sheet.png"), b"not-a-valid-png")?;
-    // Also write a valid 16x8 PNG (wrong dimensions for 512x256 buddy sheet) for pincer.
     let pincer_dir = tmp
         .join("buddy")
         .join("global")
@@ -699,23 +688,27 @@ fn buddy_catalog_loads_all_16_species_with_distinct_frames_and_composite_overlay
     std::fs::write(pincer_dir.join("sheet.png"), tiny_png)?;
 
     let fallback_catalog = BuddyCatalog::load_from_dir(Some(&tmp));
-    let fallback_frame = fallback_catalog
-        .frame_rgba("neko", BuddyPose::Typing, 0)
-        .ok_or("expected fallback embedded frame for corrupt on-disk sheet")?;
-    assert_eq!(fallback_frame.len(), 64 * 64 * 4);
-    let pincer_frame = fallback_catalog
-        .frame_rgba("pincer", BuddyPose::Typing, 0)
-        .ok_or("expected fallback embedded frame for wrong-size on-disk sheet")?;
-    assert_eq!(pincer_frame.len(), 64 * 64 * 4);
+    assert!(
+        fallback_catalog
+            .frame_rgba("neko", BuddyPose::Typing, 0)
+            .is_none(),
+        "corrupt on-disk sheet must fail closed with zero embedded PNG fallback"
+    );
+    assert!(
+        fallback_catalog
+            .frame_rgba("pincer", BuddyPose::Typing, 0)
+            .is_none(),
+        "wrong-size on-disk sheet must fail closed with zero embedded PNG fallback"
+    );
     let _ = std::fs::remove_dir_all(&tmp);
 
     Ok(())
 }
 
-#[cfg(feature = "embedded-fun-assets")]
 #[test]
 fn ratchet_review_guards_intra_layer_lights_extreme_border_nonfinite_and_frame_textures(
 ) -> Result<(), Box<dyn Error>> {
+    let _reg = common::registry_with_shipped_biomes();
     let mut target = SceneRasterTarget::new()?;
 
     // 1. Helper hallway sconce glows sit ABOVE the hallway backdrop sprite (not occluded!).

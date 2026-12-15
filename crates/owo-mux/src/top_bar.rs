@@ -10,7 +10,9 @@ use std::sync::LazyLock;
 use owo_ctl::LayoutRect;
 use serde::{Deserialize, Serialize};
 
-use crate::biome_art::{append_biome_frame_texture, append_space_top_bar_pcb_corners};
+use crate::biome_art::{
+    append_biome_frame_texture, append_top_bar_underlay, has_top_bar_underlay, loaded_fun_biomes,
+};
 use crate::headless::AUTH_PILL_HEIGHT;
 use crate::palette::{PaletteRegistry, ResolvedTheme};
 use crate::px_icon::{push_px_icon, PxIcon};
@@ -460,8 +462,12 @@ impl TopBarState {
         delta: isize,
     ) -> usize {
         let options = match mode {
-            DisplayMode::Boring => BUILTIN_REGISTRY.boring_palettes(),
-            DisplayMode::Fun => BUILTIN_REGISTRY.fun_biomes(),
+            DisplayMode::Boring => BUILTIN_REGISTRY
+                .boring_palettes()
+                .into_iter()
+                .cloned()
+                .collect(),
+            DisplayMode::Fun => loaded_fun_biomes(),
         };
         if options.is_empty() {
             self.palette_focused_idx = None;
@@ -479,8 +485,12 @@ impl TopBarState {
     #[must_use]
     pub fn focused_palette_id(&self, mode: DisplayMode) -> Option<String> {
         let options = match mode {
-            DisplayMode::Boring => BUILTIN_REGISTRY.boring_palettes(),
-            DisplayMode::Fun => BUILTIN_REGISTRY.fun_biomes(),
+            DisplayMode::Boring => BUILTIN_REGISTRY
+                .boring_palettes()
+                .into_iter()
+                .cloned()
+                .collect(),
+            DisplayMode::Fun => loaded_fun_biomes(),
         };
         let idx = self.palette_focused_idx?;
         options.get(idx).map(|o| o.id.clone())
@@ -656,16 +666,16 @@ impl TopBarState {
         .with_z_layer(Z_PANEL);
         bar_quad.kind = "chrome".to_owned();
         scene.push_quad(bar_quad);
-        let is_space_fun = is_fun && theme.palette_id == "space";
+        let has_underlay = is_fun && has_top_bar_underlay(&theme.palette_id);
         if is_fun {
             append_biome_frame_texture(scene, &theme.palette_id, bar_rect, Z_PANEL);
-            if is_space_fun {
-                append_space_top_bar_pcb_corners(scene, bar_rect, Z_PANEL);
+            if has_underlay {
+                append_top_bar_underlay(scene, &theme.palette_id, bar_rect, Z_PANEL);
             }
         }
-        // In Space Fun mode, elevate interactive top-bar controls one sub-layer above the
-        // corner PCB traces so buttons always sit cleanly in front of decorative traces.
-        let ctrl_z = if is_space_fun { Z_PANEL + 1 } else { Z_PANEL };
+        // When the loaded biome pack declares top-bar underlay ornaments (e.g. PCB traces),
+        // elevate interactive top-bar controls one sub-layer above them so buttons sit cleanly in front.
+        let ctrl_z = if has_underlay { Z_PANEL + 1 } else { Z_PANEL };
 
         let item_h = AUTH_PILL_HEIGHT.min(height);
         let item_y = y + ((height - item_h) * 0.5).floor().max(0.0);
@@ -887,7 +897,7 @@ impl TopBarState {
         let prev_x = (picker_x - step_gap - STEP_BUTTON_WIDTH).max(x + pad_x);
 
         let picker_label = if is_fun {
-            let biomes = BUILTIN_REGISTRY.fun_biomes();
+            let biomes = loaded_fun_biomes();
             let idx = biomes
                 .iter()
                 .position(|b| b.id == theme.palette_id)
@@ -1969,8 +1979,12 @@ impl TopBarState {
         let is_fun = theme.mode == DisplayMode::Fun;
         let light = is_light_theme(theme);
         let options = match theme.mode {
-            DisplayMode::Boring => BUILTIN_REGISTRY.boring_palettes(),
-            DisplayMode::Fun => BUILTIN_REGISTRY.fun_biomes(),
+            DisplayMode::Boring => BUILTIN_REGISTRY
+                .boring_palettes()
+                .into_iter()
+                .cloned()
+                .collect(),
+            DisplayMode::Fun => loaded_fun_biomes(),
         };
 
         // Exact 374px `.v16-popover` width (`10px pad + 174px col + 6px gap + 174px col + 10px pad`)

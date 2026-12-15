@@ -2,6 +2,8 @@
 //! CoreText `0xProto` rendering, PNG-32 buddy decoding, sprite blitting, pixel chrome,
 //! and exact Variant #16 palette tokens (`OwO-Workshop/owo-core-v2#60`).
 
+mod common;
+
 use std::fs;
 use std::path::Path;
 use std::sync::Arc;
@@ -10,9 +12,7 @@ use std::time::Instant;
 use owo_ctl::LayoutRect;
 use owo_mux::atlas_cache::{decode_png_rgba, AtlasError, AtlasSpriteSheet};
 use owo_mux::mux_skin::MuxSkin;
-#[cfg(feature = "embedded-fun-assets")]
-use owo_mux::palette::PaletteKind;
-use owo_mux::palette::PaletteRegistry;
+use owo_mux::palette::{PaletteKind, PaletteRegistry};
 use owo_mux::raster::SceneRasterTarget;
 use owo_mux::render_target::{
     ColorRgba, MuxRenderTarget, RenderScene, SceneQuad, SceneSprite, SceneText, TextAlign,
@@ -371,10 +371,9 @@ fn raster_full_1440x900_2x_frame_renders_under_50ms_debug() -> TestResult {
     Ok(())
 }
 
-#[cfg(feature = "embedded-fun-assets")]
 #[test]
 fn palette_tokens_match_exact_variant_16_biomes_and_chrome() -> TestResult {
-    let reg = PaletteRegistry::new();
+    let reg = common::registry_with_shipped_biomes();
 
     let fun_checks = [
         (
@@ -718,6 +717,7 @@ fn build_fun_ancient_temple_2880x1800_scene(
     now_ms: u64,
 ) -> Result<RenderScene, Box<dyn std::error::Error>> {
     let mut shell = owo_mux::shell::BoringShell::new();
+    common::load_shipped_packs_into_shell(&mut shell);
     shell.set_buddy_installed(true);
     shell.set_display_mode(DisplayMode::Fun);
     let cap_state = owo_mux::headless::HeadlessCaptureState {
@@ -738,7 +738,6 @@ fn build_fun_ancient_temple_2880x1800_scene(
     Ok(scene)
 }
 
-#[cfg(feature = "embedded-fun-assets")]
 #[test]
 fn raster_cached_warm_frames_are_pixel_identical_to_fresh_target() -> TestResult {
     let scene = build_fun_ancient_temple_2880x1800_scene(1_000)?;

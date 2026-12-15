@@ -3,12 +3,13 @@ set -euo pipefail
 
 usage() {
   cat <<'EOF'
-Usage: scripts/dev-swap.sh [--no-sign] [--release | --dev-fast] [--debug-metrics] [--embedded-fun-assets | --no-embedded-fun-assets]
+Usage: scripts/dev-swap.sh [--no-sign] [--release | --dev-fast] [--debug-metrics]
 
-Builds the Cargo workspace with --locked (enabling owo-mux/embedded-fun-assets
-by default until #297 ships biome packs), stages binaries + libexec/ hardlinks,
-OwO Mux.app, OwO Buddy.app, and fresh share/owo/components/*.json manifests under
-$HOME/.owo/global/releases/<rev>/ with 0700 permissions, signs them with
+Builds the Cargo workspace with --locked, stages binaries + libexec/ hardlinks,
+OwO Mux.app, OwO Buddy.app, fresh share/owo/components/*.json manifests, and
+runtime biome/buddy packs under $HOME/.owo/global/releases/<rev>/ (and syncs
+runtime packs into $HOME/.owo/packs/biomes/ and $HOME/.owo/buddy/global/buddies/)
+with 0700 permissions, signs them with
 ${OWO_CODESIGN_IDENTITY:-${OWO_DEV_CERT:-Apple Development}} (unless --no-sign
 is passed), and atomically swaps $HOME/.owo/global/releases/current.
 
@@ -17,8 +18,6 @@ Options:
   --release                 Build optimized release binaries (--release)
   --dev-fast                Build incremental opt-level=2 binaries (--profile dev-fast)
   --debug-metrics           Enable owo-ctl/debug-metrics timings & live FPS readout
-  --embedded-fun-assets     Enable owo-mux/embedded-fun-assets (default until #297)
-  --no-embedded-fun-assets  Build pure Boring owo-mux without embedded Fun assets
   -h, --help                Show this help message
 EOF
 }
@@ -33,7 +32,6 @@ die() {
 no_sign=0
 build_profile="dev"
 debug_metrics=0
-embedded_fun_assets=1
 while [ $# -gt 0 ]; do
   case "$1" in
     --no-sign)
@@ -54,21 +52,13 @@ while [ $# -gt 0 ]; do
       debug_metrics=1
       shift
       ;;
-    --embedded-fun-assets)
-      embedded_fun_assets=1
-      shift
-      ;;
-    --no-embedded-fun-assets)
-      embedded_fun_assets=0
-      shift
-      ;;
     -h|--help)
       usage
       exit 0
       ;;
     *)
       usage >&2
-      die "unknown option '$1'" "unsupported CLI argument passed to dev-swap.sh." "pass --no-sign, --release, --dev-fast, --debug-metrics, --embedded-fun-assets, --no-embedded-fun-assets, or --help."
+      die "unknown option '$1'" "unsupported CLI argument passed to dev-swap.sh." "pass --no-sign, --release, --dev-fast, --debug-metrics, or --help."
       ;;
   esac
 done
@@ -114,9 +104,6 @@ fi
 feature_list=()
 if [ "$debug_metrics" -eq 1 ]; then
   feature_list+=(owo-ctl/debug-metrics)
-fi
-if [ "$embedded_fun_assets" -eq 1 ]; then
-  feature_list+=(owo-mux/embedded-fun-assets)
 fi
 if [ "${#feature_list[@]}" -gt 0 ]; then
   joined_features="$(IFS=,; printf '%s' "${feature_list[*]}")"
@@ -235,6 +222,72 @@ print(len(seen))
 PY
 )"
 
+staged_packs="$(
+  python3 - "$ROOT_DIR" "$staging_dir/share/owo/packs/biomes" "${OWO_HOME:-$HOME/.owo}" <<'PY'
+import os
+import shutil
+import sys
+from pathlib import Path
+
+root_dir = Path(sys.argv[1])
+release_biomes = Path(sys.argv[2])
+owo_home = Path(sys.argv[3])
+src_biomes = root_dir / "spec" / "packs" / "biomes"
+src_buddies = root_dir / "spec" / "buddies"
+
+
+def copy_pack_tree(src: Path, dst: Path) -> None:
+    if dst.is_symlink():
+        raise SystemExit(f"refusing to overwrite symlink pack dir: {dst}")
+    if dst.exists():
+        shutil.rmtree(dst)
+    dst.mkdir(parents=True, mode=0o700, exist_ok=True)
+    for dirpath, dirnames, filenames in os.walk(src, followlinks=False):
+        rel = Path(dirpath).relative_to(src)
+        cur_dst = dst / rel
+        cur_dst.mkdir(mode=0o700, exist_ok=True)
+        for d in dirnames:
+            sub_src = Path(dirpath) / d
+            if sub_src.is_symlink():
+                raise SystemExit(f"symlink disallowed in pack source: {sub_src}")
+            (cur_dst / d).mkdir(mode=0o700, exist_ok=True)
+        for f in filenames:
+            fp_src = Path(dirpath) / f
+            if fp_src.is_symlink():
+                raise SystemExit(f"symlink disallowed in pack source: {fp_src}")
+            fp_dst = cur_dst / f
+            shutil.copyfile(fp_src, fp_dst)
+            fp_dst.chmod(0o600)
+
+
+biome_count = 0
+if src_biomes.is_dir():
+    release_biomes.mkdir(parents=True, mode=0o700, exist_ok=True)
+    live_biomes = owo_home / "packs" / "biomes"
+    live_biomes.mkdir(parents=True, mode=0o700, exist_ok=True)
+    for entry in sorted(src_biomes.iterdir()):
+        if not entry.is_dir() or entry.is_symlink() or entry.name == "starter-temple":
+            continue
+        if not (entry / "biome.json").is_file():
+            continue
+        copy_pack_tree(entry, release_biomes / entry.name)
+        copy_pack_tree(entry, live_biomes / entry.name)
+        biome_count += 1
+
+if src_buddies.is_dir():
+    live_buddies = owo_home / "buddy" / "global" / "buddies"
+    live_buddies.mkdir(parents=True, mode=0o700, exist_ok=True)
+    for entry in sorted(src_buddies.iterdir()):
+        if not entry.is_dir() or entry.is_symlink():
+            continue
+        if not (entry / "buddy.json").is_file():
+            continue
+        copy_pack_tree(entry, live_buddies / entry.name)
+
+print(biome_count)
+PY
+)"
+
 bash "$ROOT_DIR/scripts/package-mux-app.sh" --binary "$staging_dir/owo-mux" --out "$staging_dir"
 bash "$ROOT_DIR/scripts/package-buddy-app.sh" --no-sign --binary "$staging_dir/owo-buddy-app" --out "$staging_dir"
 
@@ -260,7 +313,7 @@ mv -hf "$tmp_link_dir/current" "$current_link"
 rmdir "$tmp_link_dir"
 tmp_link_dir=""
 
-echo "Staged ${#bin_paths[@]} binaries (+ libexec/, OwO Mux.app, OwO Buddy.app, ${staged_manifests} manifests) into $rev_dir (0700, profile=$build_profile, debug_metrics=$debug_metrics, embedded_fun_assets=$embedded_fun_assets)"
+echo "Staged ${#bin_paths[@]} binaries (+ libexec/, OwO Mux.app, OwO Buddy.app, ${staged_manifests} manifests, ${staged_packs} biome packs) into $rev_dir (0700, profile=$build_profile, debug_metrics=$debug_metrics)"
 if [ "$no_sign" -eq 0 ]; then
   echo "Codesigned and verified with '$codesign_identity'"
 else

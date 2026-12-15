@@ -6,7 +6,9 @@
 //! strictly behind [`crate::render_target::MuxSlotBridge`] (Wave 5 `#11`).
 
 use std::error::Error;
+use std::collections::HashSet;
 use std::fmt;
+use std::sync::{Mutex, OnceLock};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -151,12 +153,10 @@ impl Default for PaletteRegistry {
 impl PaletteRegistry {
     /// Constructs the Variant `#16` palette registry:
     /// - Always includes the 4 corporate Boring palettes (`clean-studio`).
-    /// - Includes the 10 hardcoded Fun biome color maps only when `feature = "embedded-fun-assets"`
-    ///   is enabled; base Boring builds load Fun biome packs dynamically from `$OWO_HOME/packs/`.
+    /// - Ships ZERO hardcoded Fun biomes; Fun biome packs are loaded at runtime from `$OWO_HOME/packs/`.
     #[must_use]
     pub fn new() -> Self {
-        #[allow(unused_mut)]
-        let mut entries = vec![
+        let entries = vec![
             // ---- 4 Corporate Boring Palettes (clean-studio) ----
             PaletteDescriptor {
                 id: "slate-dark".into(),
@@ -259,221 +259,7 @@ impl PaletteRegistry {
                     shadow_alpha: 60,
                 },
             },
-            // ---- 10 Fun Biome Token Maps (opt-in embedded-fun-assets only; base loads from disk) ----
         ];
-        #[cfg(feature = "embedded-fun-assets")]
-        entries.extend([
-            fun_biome(FunBiomeSpec {
-                id: "ancient-temple",
-                short_label: "Temple",
-                label: "Ancient Temple",
-                tag: "TORCH + MOSS",
-                bg: rgb(0x14, 0x10, 0x0d),
-                panel: rgb(0x1f, 0x19, 0x15),
-                panel_2: rgb(0x2a, 0x21, 0x1b),
-                term_bg: rgb(0x11, 0x0d, 0x0a),
-                border: rgb(0x63, 0x4d, 0x39),
-                border_hi: rgb(0xa3, 0x7f, 0x59),
-                text: rgb(0xf6, 0xee, 0xdc),
-                muted: rgb(0xb8, 0xa3, 0x8b),
-                accent: rgb(0xff, 0x9f, 0x1c),
-                accent_2: rgb(0x84, 0xcc, 0x16),
-                ok: rgb(0x84, 0xcc, 0x16),
-                warn: rgb(0xff, 0x9f, 0x1c),
-                idle: rgb(0x9c, 0x8f, 0x80),
-                glow: rgba(0xff, 0x9f, 0x1c, 122),
-                border_px: 2.0,
-            }),
-            fun_biome(FunBiomeSpec {
-                id: "space",
-                short_label: "Space",
-                label: "Space",
-                tag: "PCB + LEDS",
-                bg: rgb(0x07, 0x0b, 0x14),
-                panel: rgb(0x0e, 0x17, 0x26),
-                panel_2: rgb(0x16, 0x22, 0x38),
-                term_bg: rgb(0x06, 0x0a, 0x12),
-                border: rgb(0x2a, 0x43, 0x65),
-                border_hi: rgb(0x38, 0xbd, 0xf8),
-                text: rgb(0xe2, 0xf1, 0xff),
-                muted: rgb(0x84, 0xa5, 0xc7),
-                accent: rgb(0x38, 0xbd, 0xf8),
-                accent_2: rgb(0xf5, 0x9e, 0x0b),
-                ok: rgb(0x22, 0xd3, 0xee),
-                warn: rgb(0xfb, 0xbf, 0x24),
-                idle: rgb(0x64, 0x74, 0x8b),
-                glow: rgba(0x38, 0xbd, 0xf8, 133),
-                border_px: 2.0,
-            }),
-            fun_biome(FunBiomeSpec {
-                id: "christmas",
-                short_label: "Xmas",
-                label: "Christmas",
-                tag: "SNOW + PINE",
-                bg: rgb(0x12, 0x17, 0x14),
-                panel: rgb(0x24, 0x19, 0x14),
-                panel_2: rgb(0x31, 0x21, 0x19),
-                term_bg: rgb(0x12, 0x0e, 0x0c),
-                border: rgb(0x6b, 0x44, 0x2e),
-                border_hi: rgb(0xa1, 0x66, 0x43),
-                text: rgb(0xfd, 0xf6, 0xec),
-                muted: rgb(0xc8, 0xad, 0x98),
-                accent: rgb(0xf8, 0x71, 0x71),
-                accent_2: rgb(0x4a, 0xde, 0x80),
-                ok: rgb(0x4a, 0xde, 0x80),
-                warn: rgb(0xfb, 0xbf, 0x24),
-                idle: rgb(0x94, 0xa3, 0xb8),
-                glow: rgba(0xf8, 0x71, 0x71, 122),
-                border_px: 2.0,
-            }),
-            fun_biome(FunBiomeSpec {
-                id: "cozy-studio",
-                short_label: "Studio",
-                label: "Cozy Studio",
-                tag: "PEGBOARD",
-                bg: rgb(0x17, 0x14, 0x12),
-                panel: rgb(0x23, 0x1f, 0x1c),
-                panel_2: rgb(0x2d, 0x28, 0x24),
-                term_bg: rgb(0x14, 0x12, 0x10),
-                border: rgb(0x57, 0x4e, 0x46),
-                border_hi: rgb(0xd9, 0xa0, 0x5b),
-                text: rgb(0xf7, 0xf0, 0xe6),
-                muted: rgb(0xb5, 0xa7, 0x98),
-                accent: rgb(0xf5, 0x9e, 0x0b),
-                accent_2: rgb(0xfb, 0xbf, 0x24),
-                ok: rgb(0x86, 0xef, 0xac),
-                warn: rgb(0xf5, 0x9e, 0x0b),
-                idle: rgb(0xa8, 0xa2, 0x9e),
-                glow: rgba(0xf5, 0x9e, 0x0b, 115),
-                border_px: 2.0,
-            }),
-            fun_biome(FunBiomeSpec {
-                id: "deep-ocean",
-                short_label: "Ocean",
-                label: "Deep Ocean",
-                tag: "KELP + SONAR",
-                bg: rgb(0x04, 0x13, 0x1a),
-                panel: rgb(0x08, 0x20, 0x2c),
-                panel_2: rgb(0x0d, 0x2c, 0x3b),
-                term_bg: rgb(0x04, 0x10, 0x16),
-                border: rgb(0x15, 0x5e, 0x75),
-                border_hi: rgb(0x2d, 0xd4, 0xbf),
-                text: rgb(0xe6, 0xff, 0xfd),
-                muted: rgb(0x7d, 0xd3, 0xcf),
-                accent: rgb(0x2d, 0xd4, 0xbf),
-                accent_2: rgb(0x38, 0xbd, 0xf8),
-                ok: rgb(0x2d, 0xd4, 0xbf),
-                warn: rgb(0xfb, 0x71, 0x85),
-                idle: rgb(0x64, 0x87, 0x94),
-                glow: rgba(0x2d, 0xd4, 0xbf, 133),
-                border_px: 2.0,
-            }),
-            fun_biome(FunBiomeSpec {
-                id: "sakura-shrine",
-                short_label: "Sakura",
-                label: "Sakura Shrine",
-                tag: "SHOJI + LANTERN",
-                bg: rgb(0x17, 0x0d, 0x12),
-                panel: rgb(0x24, 0x14, 0x1b),
-                panel_2: rgb(0x31, 0x1a, 0x24),
-                term_bg: rgb(0x14, 0x0b, 0x0f),
-                border: rgb(0x7f, 0x29, 0x43),
-                border_hi: rgb(0xf4, 0x72, 0xb6),
-                text: rgb(0xff, 0xf1, 0xf5),
-                muted: rgb(0xd6, 0xa4, 0xb4),
-                accent: rgb(0xf4, 0x72, 0xb6),
-                accent_2: rgb(0xfb, 0x71, 0x85),
-                ok: rgb(0xf9, 0xa8, 0xd4),
-                warn: rgb(0xfb, 0xbf, 0x24),
-                idle: rgb(0x9e, 0x76, 0x84),
-                glow: rgba(0xf4, 0x72, 0xb6, 133),
-                border_px: 2.0,
-            }),
-            fun_biome(FunBiomeSpec {
-                id: "cyber-arcade",
-                short_label: "Arcade",
-                label: "Cyber Arcade",
-                tag: "CRT + NEON",
-                bg: rgb(0x0b, 0x06, 0x14),
-                panel: rgb(0x15, 0x0c, 0x26),
-                panel_2: rgb(0x20, 0x12, 0x38),
-                term_bg: rgb(0x08, 0x04, 0x10),
-                border: rgb(0x6d, 0x28, 0xd9),
-                border_hi: rgb(0xe8, 0x79, 0xf9),
-                text: rgb(0xf5, 0xf3, 0xff),
-                muted: rgb(0xb7, 0x9c, 0xed),
-                accent: rgb(0xe8, 0x79, 0xf9),
-                accent_2: rgb(0x22, 0xd3, 0xee),
-                ok: rgb(0xa3, 0xe6, 0x35),
-                warn: rgb(0xfd, 0xe0, 0x47),
-                idle: rgb(0x7c, 0x6c, 0xa6),
-                glow: rgba(0xe8, 0x79, 0xf9, 140),
-                border_px: 3.0,
-            }),
-            fun_biome(FunBiomeSpec {
-                id: "enchanted-forest",
-                short_label: "Forest",
-                label: "Enchanted Forest",
-                tag: "SHROOMS + SPORE",
-                bg: rgb(0x0b, 0x13, 0x0e),
-                panel: rgb(0x15, 0x21, 0x18),
-                panel_2: rgb(0x1d, 0x2e, 0x22),
-                term_bg: rgb(0x09, 0x10, 0x0b),
-                border: rgb(0x4d, 0x6b, 0x3c),
-                border_hi: rgb(0xa3, 0xe6, 0x35),
-                text: rgb(0xef, 0xfa, 0xe9),
-                muted: rgb(0x9e, 0xb8, 0x96),
-                accent: rgb(0xa3, 0xe6, 0x35),
-                accent_2: rgb(0xc0, 0x84, 0xfc),
-                ok: rgb(0x4a, 0xde, 0x80),
-                warn: rgb(0xfd, 0xe0, 0x47),
-                idle: rgb(0x76, 0x8c, 0x72),
-                glow: rgba(0xa3, 0xe6, 0x35, 128),
-                border_px: 2.0,
-            }),
-            fun_biome(FunBiomeSpec {
-                id: "fourth-of-july",
-                short_label: "July 4th",
-                label: "4th of July",
-                tag: "FIREWORKS + BUNTING",
-                bg: rgb(0x0b, 0x11, 0x24),
-                panel: rgb(0x13, 0x1c, 0x38),
-                panel_2: rgb(0x1b, 0x27, 0x4d),
-                term_bg: rgb(0x08, 0x0d, 0x1c),
-                border: rgb(0x33, 0x4e, 0x8c),
-                border_hi: rgb(0x60, 0xa5, 0xfa),
-                text: rgb(0xf1, 0xf5, 0xff),
-                muted: rgb(0x9d, 0xb4, 0xe0),
-                accent: rgb(0xf4, 0x3f, 0x5e),
-                accent_2: rgb(0xfb, 0xbf, 0x24),
-                ok: rgb(0x60, 0xa5, 0xfa),
-                warn: rgb(0xfb, 0xbf, 0x24),
-                idle: rgb(0x6b, 0x7f, 0xa8),
-                glow: rgba(0xf4, 0x3f, 0x5e, 133),
-                border_px: 2.0,
-            }),
-            fun_biome(FunBiomeSpec {
-                id: "halloween",
-                short_label: "Spooky",
-                label: "Halloween",
-                tag: "PUMPKINS + BATS",
-                bg: rgb(0x12, 0x0c, 0x1a),
-                panel: rgb(0x1d, 0x13, 0x2b),
-                panel_2: rgb(0x28, 0x1a, 0x3b),
-                term_bg: rgb(0x0d, 0x08, 0x14),
-                border: rgb(0x5b, 0x2d, 0x7a),
-                border_hi: rgb(0xfb, 0x92, 0x3c),
-                text: rgb(0xfb, 0xf4, 0xff),
-                muted: rgb(0xbb, 0xa0, 0xcf),
-                accent: rgb(0xfb, 0x92, 0x3c),
-                accent_2: rgb(0xa3, 0xe6, 0x35),
-                ok: rgb(0xa3, 0xe6, 0x35),
-                warn: rgb(0xfb, 0x92, 0x3c),
-                idle: rgb(0x87, 0x6f, 0x9e),
-                glow: rgba(0xfb, 0x92, 0x3c, 138),
-                border_px: 2.0,
-            }),
-        ]);
         Self { entries }
     }
 
@@ -505,6 +291,10 @@ impl PaletteRegistry {
     }
 
     /// Resolves the active theme respecting the `owo-buddy` gate (`resolve_display_mode`).
+    ///
+    /// When `requested_mode` is [`DisplayMode::Fun`] and `fun_biome_id` is missing or not loaded
+    /// from a valid runtime pack, logs an error once per missing ID and fails closed to
+    /// [`DisplayMode::Boring`] (`clean-studio`).
     #[must_use]
     pub fn resolve(
         &self,
@@ -513,33 +303,27 @@ impl PaletteRegistry {
         fun_biome_id: &str,
         buddy_installed: bool,
     ) -> ResolvedTheme {
-        let effective = resolve_display_mode(requested_mode, buddy_installed);
-        let (kind, requested_id, fallback_id, skin) = match effective {
-            DisplayMode::Boring => (
-                PaletteKind::Boring,
-                boring_palette_id,
-                DEFAULT_BORING_PALETTE,
-                DEFAULT_BORING_SKIN,
-            ),
-            DisplayMode::Fun => (
-                PaletteKind::Fun,
-                fun_biome_id,
-                DEFAULT_FUN_BIOME,
-                DEFAULT_FUN_SKIN,
-            ),
-        };
-        let desc = match effective {
-            DisplayMode::Boring => self
-                .get(kind, requested_id)
-                .or_else(|| self.get(kind, fallback_id))
-                .or_else(|| self.entries.first()),
-            DisplayMode::Fun => self
-                .get(PaletteKind::Fun, requested_id)
-                .or_else(|| self.get(PaletteKind::Fun, fallback_id))
-                .or_else(|| self.fun_biomes().into_iter().next())
-                .or_else(|| self.get(PaletteKind::Boring, boring_palette_id))
-                .or_else(|| self.get(PaletteKind::Boring, DEFAULT_BORING_PALETTE))
-                .or_else(|| self.entries.first()),
+        let initial_mode = resolve_display_mode(requested_mode, buddy_installed);
+        let (effective, skin, desc) = match initial_mode {
+            DisplayMode::Boring => {
+                let d = self
+                    .get(PaletteKind::Boring, boring_palette_id)
+                    .or_else(|| self.get(PaletteKind::Boring, DEFAULT_BORING_PALETTE))
+                    .or_else(|| self.entries.first());
+                (DisplayMode::Boring, DEFAULT_BORING_SKIN, d)
+            }
+            DisplayMode::Fun => {
+                if let Some(d) = self.get(PaletteKind::Fun, fun_biome_id) {
+                    (DisplayMode::Fun, DEFAULT_FUN_SKIN, Some(d))
+                } else {
+                    log_missing_biome_once(fun_biome_id);
+                    let d = self
+                        .get(PaletteKind::Boring, boring_palette_id)
+                        .or_else(|| self.get(PaletteKind::Boring, DEFAULT_BORING_PALETTE))
+                        .or_else(|| self.entries.first());
+                    (DisplayMode::Boring, DEFAULT_BORING_SKIN, d)
+                }
+            }
         };
         let (palette_id, short_label, label, tokens) = match desc {
             Some(d) => (
@@ -705,61 +489,15 @@ fn step_in_slice(
     list[shifted].id.clone()
 }
 
-#[cfg(feature = "embedded-fun-assets")]
-struct FunBiomeSpec<'a> {
-    id: &'a str,
-    short_label: &'a str,
-    label: &'a str,
-    tag: &'a str,
-    bg: ColorRgba,
-    panel: ColorRgba,
-    panel_2: ColorRgba,
-    term_bg: ColorRgba,
-    border: ColorRgba,
-    border_hi: ColorRgba,
-    text: ColorRgba,
-    muted: ColorRgba,
-    accent: ColorRgba,
-    accent_2: ColorRgba,
-    ok: ColorRgba,
-    warn: ColorRgba,
-    idle: ColorRgba,
-    glow: ColorRgba,
-    border_px: f64,
-}
-
-#[cfg(feature = "embedded-fun-assets")]
-fn fun_biome(spec: FunBiomeSpec<'_>) -> PaletteDescriptor {
-    PaletteDescriptor {
-        id: spec.id.to_owned(),
-        short_label: spec.short_label.to_owned(),
-        label: spec.label.to_owned(),
-        tag: spec.tag.to_owned(),
-        kind: PaletteKind::Fun,
-        tokens: PaletteTokens {
-            bg: spec.bg,
-            panel: spec.panel,
-            panel_2: spec.panel_2,
-            term_bg: spec.term_bg,
-            border: spec.border,
-            border_hi: spec.border_hi,
-            text: spec.text,
-            muted: spec.muted,
-            accent: spec.accent,
-            accent_2: spec.accent_2,
-            ok: spec.ok,
-            warn: spec.warn,
-            err: rgb(0xf8, 0x71, 0x71),
-            idle: spec.idle,
-            surface: spec.bg,
-            chrome: spec.panel_2,
-            swatch: spec.accent,
-            glow: spec.glow,
-            border_px: spec.border_px,
-            shadow_dx: 4.0,
-            shadow_dy: 4.0,
-            shadow_alpha: 140,
-        },
+fn log_missing_biome_once(biome_id: &str) {
+    static LOGGED: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    let set = LOGGED.get_or_init(|| Mutex::new(HashSet::new()));
+    if let Ok(mut guard) = set.lock() {
+        if guard.insert(biome_id.to_owned()) {
+            eprintln!(
+                "owo-mux: biome pack '{biome_id}' is missing or invalid; falling back to Boring mode"
+            );
+        }
     }
 }
 

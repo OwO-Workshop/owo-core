@@ -1,0 +1,369 @@
+{
+  "schema": "owo.biome-pack.v2",
+  "id": "space",
+  "name": "Space",
+  "short_label": "Space",
+  "tag": "PCB + LEDS",
+  "mode": "pixel",
+  "palette": {
+    "bg": "#070b14",
+    "surface": "#0e1726",
+    "chrome": "#162238",
+    "panel2": "#162238",
+    "term_bg": "#060a12",
+    "border": "#2a4365",
+    "border_hi": "#38bdf8",
+    "text": "#e2f1ff",
+    "muted": "#84a5c7",
+    "accent": "#38bdf8",
+    "accent2": "#f59e0b",
+    "ok": "#22d3ee",
+    "warn": "#fbbf24",
+    "err": "#f87171",
+    "idle": "#64748b",
+    "glow": "#38bdf885"
+  },
+  "frame_style": {
+    "border_width": 2,
+    "border_radius": 0
+  },
+  "backdrop_fx": {
+    "preset": "stars",
+    "density": 30,
+    "color": "#e0f2fe",
+    "speed": 1.0,
+    "layers": {
+      "glows": [
+        {
+          "id": "bg_space_glow_1",
+          "x_pct": 0.75,
+          "y_pct": 0.22,
+          "radius_pct": 0.44,
+          "stops": [
+            "#38bdf824",
+            "#38bdf80e",
+            "#38bdf800"
+          ]
+        },
+        {
+          "id": "bg_space_glow_2",
+          "x_pct": 0.2,
+          "y_pct": 0.85,
+          "radius_pct": 0.42,
+          "stops": [
+            "#0ea5e91a",
+            "#a855f70c",
+            "#0ea5e900"
+          ]
+        }
+      ],
+      "grid": {
+        "id_prefix": "bg_space",
+        "step": 24.0,
+        "h_color": "#38bdf808",
+        "v_color": "#38bdf808"
+      },
+      "particles": {
+        "kind": "stars",
+        "id_prefix": "bg_space_star",
+        "seed_prefix": "space_star",
+        "period_ms": 2800,
+        "color": "#e0f2fe",
+        "points": [
+          [
+            0.05,
+            0.1,
+            2.0
+          ],
+          [
+            0.13,
+            0.26,
+            4.0
+          ],
+          [
+            0.21,
+            0.14,
+            2.0
+          ],
+          [
+            0.3,
+            0.44,
+            2.0
+          ],
+          [
+            0.38,
+            0.18,
+            4.0
+          ],
+          [
+            0.47,
+            0.68,
+            2.0
+          ],
+          [
+            0.54,
+            0.12,
+            2.0
+          ],
+          [
+            0.63,
+            0.34,
+            4.0
+          ],
+          [
+            0.71,
+            0.16,
+            2.0
+          ],
+          [
+            0.79,
+            0.52,
+            2.0
+          ],
+          [
+            0.87,
+            0.22,
+            4.0
+          ],
+          [
+            0.94,
+            0.66,
+            2.0
+          ],
+          [
+            0.12,
+            0.78,
+            2.0
+          ],
+          [
+            0.28,
+            0.86,
+            4.0
+          ],
+          [
+            0.68,
+            0.82,
+            2.0
+          ]
+        ]
+      }
+    }
+  },
+  "rooms": {
+    "hallway": "assets/helper_hallway.png",
+    "dressing_room": "assets/dressing_room.png",
+    "habitat_diorama": {
+      "sky_stops": [
+        "#060a14",
+        "#0b1326",
+        "#111d36"
+      ],
+      "ground_asset": "assets/habitat_ground.png",
+      "prop_left_frames": [
+        "assets/prop_left_a.png",
+        "assets/prop_left_b.png"
+      ],
+      "prop_right_frames": [
+        "assets/prop_right_a.png",
+        "assets/prop_right_b.png"
+      ],
+      "accent_color": "#38bdf8",
+      "sub_color": "#a855f7"
+    },
+    "hallway_sconces": {
+      "color": "#38bdf8",
+      "x_positions": [
+        39.5,
+        111.5,
+        211.5,
+        283.5
+      ],
+      "y_norm": 0.25,
+      "radius": 18.0,
+      "period_ms": 600
+    }
+  },
+  "ornaments": {
+    "top_bar_underlay": [
+      {
+        "id": "orn_pcb_top_l",
+        "target": "top_bar",
+        "anchor": "tl",
+        "dx": 0.0,
+        "dy": 0.0,
+        "flip_x": false,
+        "spec": {
+          "kind": "sprite",
+          "frames": [
+            "assets/pcb_corner.png"
+          ],
+          "draw_w": 56.0,
+          "draw_h": 32.0
+        }
+      },
+      {
+        "id": "orn_pcb_top_r",
+        "target": "top_bar",
+        "anchor": "tr",
+        "dx": -56.0,
+        "dy": 0.0,
+        "flip_x": true,
+        "spec": {
+          "kind": "sprite",
+          "frames": [
+            "assets/pcb_corner.png"
+          ],
+          "draw_w": 56.0,
+          "draw_h": 32.0
+        }
+      }
+    ],
+    "primary": [
+      {
+        "id": "orn_pcb_left_tl",
+        "target": "left_rail",
+        "anchor": "tl",
+        "dx": 0.0,
+        "dy": 0.0,
+        "flip_x": false,
+        "spec": {
+          "kind": "sprite",
+          "frames": [
+            "assets/pcb_corner.png"
+          ],
+          "draw_w": 56.0,
+          "draw_h": 32.0
+        }
+      },
+      {
+        "id": "orn_led_main",
+        "target": "main_term",
+        "anchor": "tr",
+        "dx": -57.0,
+        "dy": 6.0,
+        "spec": {
+          "kind": "led_bank",
+          "bg": "#060b14",
+          "border": "#1e3a5f",
+          "leds": [
+            {
+              "color": "#ef4444",
+              "period_ms": 1400
+            },
+            {
+              "color": "#22d3ee",
+              "period_ms": 900
+            },
+            {
+              "color": "#f59e0b",
+              "period_ms": 1800
+            },
+            {
+              "color": "#4ade80",
+              "period_ms": 1200
+            }
+          ]
+        }
+      },
+      {
+        "id": "orn_led_right",
+        "target": "right_panel",
+        "anchor": "tr",
+        "dx": -57.0,
+        "dy": 6.0,
+        "spec": {
+          "kind": "led_bank",
+          "bg": "#060b14",
+          "border": "#1e3a5f",
+          "leds": [
+            {
+              "color": "#ef4444",
+              "period_ms": 1400
+            },
+            {
+              "color": "#22d3ee",
+              "period_ms": 900
+            },
+            {
+              "color": "#f59e0b",
+              "period_ms": 1800
+            },
+            {
+              "color": "#4ade80",
+              "period_ms": 1200
+            }
+          ]
+        }
+      }
+    ],
+    "modal": [
+      {
+        "id": "morn_pcb_tl",
+        "target": "modal",
+        "anchor": "tl",
+        "dx": 0.0,
+        "dy": 0.0,
+        "flip_x": false,
+        "spec": {
+          "kind": "sprite",
+          "frames": [
+            "assets/pcb_corner.png"
+          ],
+          "draw_w": 56.0,
+          "draw_h": 32.0
+        }
+      },
+      {
+        "id": "morn_pcb_tr",
+        "target": "modal",
+        "anchor": "tr",
+        "dx": -56.0,
+        "dy": 0.0,
+        "flip_x": true,
+        "spec": {
+          "kind": "sprite",
+          "frames": [
+            "assets/pcb_corner.png"
+          ],
+          "draw_w": 56.0,
+          "draw_h": 32.0
+        }
+      },
+      {
+        "id": "morn_led",
+        "target": "modal",
+        "anchor": "tr",
+        "dx": -93.0,
+        "dy": -11.0,
+        "spec": {
+          "kind": "led_bank",
+          "bg": "#060b14",
+          "border": "#1e3a5f",
+          "leds": [
+            {
+              "color": "#ef4444",
+              "period_ms": 1400
+            },
+            {
+              "color": "#22d3ee",
+              "period_ms": 900
+            },
+            {
+              "color": "#f59e0b",
+              "period_ms": 1800
+            },
+            {
+              "color": "#4ade80",
+              "period_ms": 1200
+            }
+          ]
+        }
+      }
+    ]
+  },
+  "delete_fx": {
+    "preset": "airlock_tear",
+    "hold_ms": 1600,
+    "easing": "ease_out"
+  }
+}

@@ -704,12 +704,32 @@ def validate_repo(repo_root: Path) -> dict[str, Any]:
     if failures:
         raise SchemaError("Component manifest validation failed:\n  " + "\n  ".join(failures))
 
+    # Validate all shipped biome pack manifests under spec/packs/biomes/*/biome.json.
+    biome_pack_files = sorted((repo_root / "spec" / "packs" / "biomes").glob("*/biome.json"))
+    biome_failures: list[str] = []
+    for biome_file in biome_pack_files:
+        rel_label = str(biome_file.relative_to(repo_root))
+        instance = _load_json(biome_file)
+        errs = validate_instance(
+            registry,
+            "biome-pack.schema.json",
+            registry.docs["biome-pack.schema.json"],
+            instance,
+        )
+        if isinstance(instance, dict):
+            errs.extend(validate_semantic_invariants("biome-pack", instance))
+        if errs:
+            biome_failures.append(f"BIOME pack failed ({rel_label}): " + "; ".join(errs))
+    if biome_failures:
+        raise SchemaError("Biome pack validation failed:\n  " + "\n  ".join(biome_failures))
+
     return {
         "ok": True,
         "schemas": len(expected_files),
         "valid_fixtures": len(valid_files),
         "invalid_fixtures": len(invalid_files),
         "workspace_manifests": len(manifest_files),
+        "biome_packs": len(biome_pack_files),
         "valid_by_schema": valid_counts,
         "invalid_by_schema": invalid_counts,
     }
