@@ -92,6 +92,58 @@ fn exercise(entry: Entry, root: &Path) -> Result<Vec<Value>> {
             let n = count()?;
             let result = match entry {
                 Entry::Simulator => {
+                    // Hovering over the link emits a visible underline preview without launching,
+                    // and plain left-click without Command must NOT open the link.
+                    let plain_events = vec![
+                        InjectEvent::PointerMove { x, y },
+                        InjectEvent::PointerDown {
+                            x,
+                            y,
+                            button: None,
+                            target_id: None,
+                        },
+                        InjectEvent::PointerClick {
+                            x,
+                            y,
+                            button: None,
+                            count: 1,
+                            target_id: None,
+                        },
+                        InjectEvent::PointerUp { x, y, button: None },
+                    ];
+                    {
+                        let mut rt = mux.lock().map_err(|_| "runtime")?;
+                        rt.inject_in_viewport(
+                            &InjectBatchParams {
+                                events: vec![InjectEvent::PointerMove { x, y }],
+                                surface: Some("mux".into()),
+                                extra: Default::default(),
+                            },
+                            1440,
+                            900,
+                        )?;
+                        let (hover_scene, _) = rt.shell_mut().build_scene(1440, 900, 1., 0)?;
+                        assert!(
+                            hover_scene
+                                .quads
+                                .iter()
+                                .any(|q| q.id.starts_with("term_link_hover_")),
+                            "hovering link {text} must emit underline preview quad"
+                        );
+                        rt.inject_in_viewport(
+                            &InjectBatchParams {
+                                events: plain_events,
+                                surface: Some("mux".into()),
+                                extra: Default::default(),
+                            },
+                            1440,
+                            900,
+                        )?;
+                        assert!(
+                            rt.take_link_request().is_none(),
+                            "plain left-click without Command must not launch {text}"
+                        );
+                    }
                     let events = vec![
                         InjectEvent::KeyDown {
                             key: "cmd".into(),

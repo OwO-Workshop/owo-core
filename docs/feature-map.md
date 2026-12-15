@@ -16,13 +16,13 @@ Replay in isolation with `cargo test --locked -p owo-mux --test session_switch -
 
 ## Terminal links
 
-Every agent profile uses the same terminal gesture. Click a web address, an OSC 8 label or a local path. Hold Command while clicking when the terminal program captures the mouse. Dragging selects text. Changing sessions, losing focus or replacing the target before release cancels the open. The same rules apply to sessions opened with [⌘N or a saved tile](session-presets.md).
+Every agent profile uses the same terminal gesture. Hover over a web address, an OSC 8 label, or a local path to preview its underline highlight, then Command-click to open it (including when the terminal program captures the mouse). Plain dragging selects text without opening links. Changing sessions, losing focus, or replacing the target before release cancels the open. The same rules apply to sessions opened with [⌘N or a saved tile](session-presets.md).
 
 The native window sends a one-shot request through OwO Control. The owner reads the active viewport at the specified zero-based row and column, including scrollback. Pass the optional session ID and expected link text to reject stale requests.
 
 | Surface | Activate the link at row zero, column two |
 | --- | --- |
-| Mux | Click the third cell on the first visible line |
+| Mux | Command-click the third cell on the first visible line |
 | CLI | `owo mux open_link --json '{"row":0,"column":2}'` |
 | MCP | `owo_mux_open_link` with `{"row":0,"column":2}` |
 
@@ -51,17 +51,19 @@ Hiding or minimizing Mux and closing terminal sessions leave the policy in force
 
 Run `cargo test --locked -p owo-mux --test control_parity -- --nocapture` for isolated click, keyboard, CLI and MCP replays with a fake power source. On macOS use `pmset -g assertions` to check for one `OwO Mux Caffeine` entry for the window process under Always, the same entry while hidden, and no entry after Off or quit. Restore the desired preference after the check.
 
-## Terminal selection and paste
+## Terminal selection, search, scroll and paste
 
-Drag across text and press ⌘C. Hold Shift while dragging or scrolling when a coding agent captures the mouse. Shift-drag also selects links without opening them. Ctrl-C still sends an interrupt. Copy joins soft-wrapped rows and preserves explicit line breaks.
+Drag across text and press ⌘C. Double-click selects a word, triple-click selects a logical line across soft wraps, Shift-click extends the current selection, Option-drag selects a rectangular column block, and dragging past the top or bottom viewport edge auto-scrolls scrollback. ⌘A selects all retained terminal text. Hold Shift while dragging or scrolling when a coding agent captures the mouse. Shift-drag also selects links without opening them. Ctrl-C still sends an interrupt. Copy joins soft-wrapped rows and preserves explicit line breaks; rectangular block copy preserves column slices per row.
+
+Trackpad scrolling accumulates sub-line vertical and horizontal deltas smoothly without rounding jitter, translates wheel gestures to Up/Down/Left/Right keys in alternate-screen `?1007h` mode, and emits proportional wheel bursts in mouse reporting mode. Press ⌘F to search terminal scrollback and the active viewport (`⌘G` / `⇧⌘G` or `Enter` / `Shift-Enter` cycle matches; `Esc` closes). Press ⌘⌥K (or choose **Clear Terminal Scrollback** in the Command Palette) to clear primary scrollback.
 
 ⌘V pastes once into the focused editor or terminal. In bracketed paste mode (`?2004h`), the terminal receives a single framed paste (`\x1b[200~...\x1b[201~`); otherwise Mux writes the pasted bytes directly to the attached PTY, matching native macOS terminals. Switching session or focus during a native clipboard read cancels that paste.
 
-Use the current `pty_session_id` from `owo mux status` in place of `local-1`. The Control actions use the current terminal selection and explicit text. They never read or change the macOS clipboard. `mux.inject` accepts Shift key and pointer events to select text remotely.
+Use the current `pty_session_id` from `owo mux status` in place of `local-1`. The Control actions use the current terminal selection and explicit text. They never read or change the macOS clipboard. `mux.inject` accepts Shift/Option key, multi-click, scroll, and pointer events to select text or navigate remotely.
 
 | Gesture | CLI | MCP with the same JSON |
 | --- | --- | --- |
-| ⌘C | `owo mux selection --json '{"session":"local-1"}'` | `owo_mux_selection` |
+| ⌘C (drag / double / triple / Shift-click / Option-block / ⌘A) | `owo mux selection --json '{"session":"local-1"}'` | `owo_mux_selection` |
 | ⌘V | `owo mux paste --json '{"session":"local-1","text":"hello"}'` | `owo_mux_paste` |
 
 Replay all nine profiles with `cargo test --locked -p owo-mux --test terminal_clipboard` and the isolated Control and PTY paths with `cargo test --locked -p owo-mux --test control_parity -- --nocapture`.

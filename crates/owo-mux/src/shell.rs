@@ -71,9 +71,10 @@ use crate::terminal_input::{
     TerminalKeyEventKind, TerminalModifiers,
 };
 use crate::terminal_pane::{
-    main_frame_rect, terminal_grid_for_pane, PtyStreamTerminal, ResizeRequest, TelemetryStripData,
-    TerminalError, TerminalMouseAction, TerminalMouseButton, TerminalSelection,
+    main_frame_rect, terminal_grid_for_pane, PtyStreamTerminal, ReplayFrameDecoder, ResizeRequest,
+    TelemetryStripData, TerminalError, TerminalMouseAction, TerminalMouseButton,
 };
+use crate::terminal_surface::{SurfaceScrollAction, TerminalSurface};
 use crate::terminal_vt::TermModes;
 use crate::text_editor::{
     append_text_editor_visuals, format_dropped_payload, text_editor_point_to_visual,
@@ -1355,7 +1356,6 @@ pub struct BoringShell {
     synced_pty_dims: HashMap<String, (u16, u16)>,
     pending_hyperlink_open: Option<crate::terminal_link::Activation>,
     link_press: Option<crate::terminal_link::Activation>,
-    terminal_scroll_accum: f64,
     last_hit_rects: Vec<LayoutRect>,
     last_hit_rects_fingerprint: Option<u64>,
     hit_rect_rebuilds: u64,
@@ -1377,7 +1377,6 @@ pub struct BoringShell {
     shift_held: bool,
     alt_held: bool,
     ctrl_held: bool,
-    terminal_select_anchor: Option<(usize, u16)>,
     file_drag_hover: bool,
     last_viewport: (u32, u32),
     hold_delete_triggered: bool,
@@ -1522,7 +1521,6 @@ impl BoringShell {
             synced_pty_dims: HashMap::new(),
             pending_hyperlink_open: None,
             link_press: None,
-            terminal_scroll_accum: 0.0,
             last_hit_rects: Vec::new(),
             last_hit_rects_fingerprint: None,
             hit_rect_rebuilds: 0,
@@ -1544,7 +1542,6 @@ impl BoringShell {
             shift_held: false,
             alt_held: false,
             ctrl_held: false,
-            terminal_select_anchor: None,
             file_drag_hover: false,
             last_viewport: (DEFAULT_CAPTURE_WIDTH, DEFAULT_CAPTURE_HEIGHT),
             hold_delete_triggered: false,
@@ -1657,7 +1654,6 @@ impl BoringShell {
             synced_pty_dims: HashMap::new(),
             pending_hyperlink_open: None,
             link_press: None,
-            terminal_scroll_accum: 0.0,
             last_hit_rects: Vec::new(),
             last_hit_rects_fingerprint: None,
             hit_rect_rebuilds: 0,
@@ -1679,7 +1675,6 @@ impl BoringShell {
             shift_held: false,
             alt_held: false,
             ctrl_held: false,
-            terminal_select_anchor: None,
             file_drag_hover: false,
             last_viewport: (DEFAULT_CAPTURE_WIDTH, DEFAULT_CAPTURE_HEIGHT),
             hold_delete_triggered: false,
@@ -2351,10 +2346,52 @@ impl BoringShell {
     /// Returns `true` when the latest `PointerDown` was captured by the terminal viewport
     /// (PTY mouse reporting, text selection anchor, or terminal link press).
     #[must_use]
-    pub const fn terminal_pointer_captured(&self) -> bool {
+    pub fn terminal_pointer_captured(&self) -> bool {
         self.terminal_mouse_button_down.is_some()
-            || self.terminal_select_anchor.is_some()
+            || self.terminal.surface().is_selecting()
             || self.link_press.is_some()
+    }
+
+    /// Exact logical cursor rectangle inside the active terminal viewport for IME candidate placement.
+    #[must_use]
+    pub fn cursor_viewport_rect(&self) -> Option<Rect> {
+        let pane = self.terminal_pane_rect(self.last_viewport);
+        self.terminal.cursor_viewport_rect(pane)
+    }
+
+    /// Sets or clears inline IME composition preedit text rendered at the live terminal cursor cell.
+    pub fn set_ime_preedit(&mut self, preedit: Option<String>) {
+        self.terminal.surface_mut().set_ime_preedit(preedit);
+    }
+
+    /// Returns the active inline IME composition preedit text, if any.
+    #[must_use]
+    pub fn ime_preedit(&self) -> Option<&str> {
+        self.terminal.surface().ime_preedit()
+    }
+
+    /// Returns `true` while the `⌘F` in-terminal search bar is open.
+    #[must_use]
+    pub fn is_terminal_search_open(&self) -> bool {
+        self.terminal.surface().search_state().open
+    }
+
+    /// Returns the active `⌘F` in-terminal search query.
+    #[must_use]
+    pub fn terminal_search_query(&self) -> &str {
+        &self.terminal.surface().search_state().query
+    }
+
+    /// Returns `(current_1_based, total_matches)` for the `⌘F` in-terminal search bar.
+    #[must_use]
+    pub fn terminal_search_match_summary(&self) -> (usize, usize) {
+        self.terminal.surface().search_state().match_summary()
+    }
+
+    fn sync_terminal_surface_rect(&mut self, viewport: (u32, u32)) {
+        let pane = self.terminal_pane_rect(viewport);
+        let grid_rect = self.terminal.grid_content_rect(pane);
+        self.terminal.surface_mut().set_grid_content_rect(grid_rect);
     }
 
     /// Whether a native file drag-and-drop operation is currently hovering over the window.
@@ -2480,6 +2517,12 @@ impl BoringShell {
             next.push_str(text);
             self.monitor_wire.set_wire_filter(next);
             Ok(format!("{prefix}:wire_filter"))
+        } else if self.is_terminal_search_open() {
+            let clean = sanitize_single_line_text(text);
+            let mut next = self.terminal.surface().search_state().query.clone();
+            next.push_str(&clean);
+            self.terminal.surface_mut().set_search_query(next);
+            Ok(format!("{prefix}:terminal_search"))
         } else if is_paste && self.any_overlay_open() {
             Ok("paste:blocked".to_owned())
         } else if !self.any_overlay_open() {
@@ -2603,6 +2646,7 @@ impl BoringShell {
         matches!(self.focused_panel, None | Some(PanelFocus::Center))
             && !self.any_overlay_open()
             && self.left_rail.inline_edit().is_none()
+            && !self.is_terminal_search_open()
     }
 
     // Control text actions never read the macOS pasteboard or target unrelated editors.
@@ -3028,8 +3072,7 @@ impl BoringShell {
         self.last_terminal_mouse_cell = None;
         self.link_press = None;
         self.pending_hyperlink_open = None;
-        self.terminal_scroll_accum = 0.0;
-        self.terminal_select_anchor = None;
+        self.terminal.surface_mut().reset_transient_gestures();
         if self.file_drag_hover {
             self.file_drag_hover = false;
             changed = true;
@@ -4865,9 +4908,17 @@ impl BoringShell {
     }
 
     pub fn attach_active_pty_stream(&mut self, stream: UnixStream) -> Result<(), TerminalError> {
+        self.attach_active_pty_stream_with_decoder(stream, ReplayFrameDecoder::Live)
+    }
+
+    pub fn attach_active_pty_stream_with_decoder(
+        &mut self,
+        stream: UnixStream,
+        decoder: ReplayFrameDecoder,
+    ) -> Result<(), TerminalError> {
         self.live_pty_enabled = true;
         let was_offline = self.terminal.is_offline_banner_visible();
-        self.terminal.attach_stream(stream)?;
+        self.terminal.attach_stream_with_decoder(stream, decoder)?;
         let theme = self.resolved_theme();
         self.terminal.set_theme_colors(&theme);
         let sid = self.terminal.session_id().to_owned();
@@ -4894,9 +4945,24 @@ impl BoringShell {
         session_id: &str,
         stream: UnixStream,
     ) -> Result<(), TerminalError> {
+        self.attach_pty_stream_for_session_with_decoder(
+            session_id,
+            stream,
+            ReplayFrameDecoder::Live,
+        )
+    }
+
+    /// Attaches a live `owo-ptyd` `socketpair` stream with explicit [`ReplayFrameDecoder`]
+    /// (`pty-framed.<session_id>` `OWOR` v1 replay boundary or raw fallback).
+    pub fn attach_pty_stream_for_session_with_decoder(
+        &mut self,
+        session_id: &str,
+        stream: UnixStream,
+        decoder: ReplayFrameDecoder,
+    ) -> Result<(), TerminalError> {
         self.live_pty_enabled = true;
         if self.terminal.session_id() == session_id || session_id.is_empty() {
-            return self.attach_active_pty_stream(stream);
+            return self.attach_active_pty_stream_with_decoder(stream, decoder);
         }
         let cols = self.terminal.screen().cols();
         let rows = self.terminal.screen().rows();
@@ -4934,13 +5000,21 @@ impl BoringShell {
                 });
                 t
             });
-        entry.attach_stream(stream)?;
+        entry.attach_stream_with_decoder(stream, decoder)?;
         entry.set_theme_colors(&theme);
         self.synced_pty_dims.remove(session_id);
         let mut tele = *entry.telemetry();
         tele.link_offline = false;
         entry.set_telemetry(tele);
         Ok(())
+    }
+
+    pub fn terminal_for_session_mut(&mut self, session_id: &str) -> Option<&mut PtyStreamTerminal> {
+        if self.terminal.session_id() == session_id || session_id.is_empty() {
+            Some(&mut self.terminal)
+        } else {
+            self.session_terminals.get_mut(session_id)
+        }
     }
 
     pub fn poll_active_terminal(&mut self) -> Result<usize, TerminalError> {
@@ -6060,6 +6134,20 @@ impl BoringShell {
                 category: "FILES",
                 shortcut: "TAB",
                 icon: PxIcon::Files,
+            },
+            CommandPaletteItem {
+                id: "clear_scrollback".into(),
+                label: "Clear Terminal Scrollback".into(),
+                category: "TERMINAL",
+                shortcut: "⌘⌥K",
+                icon: PxIcon::Terminal,
+            },
+            CommandPaletteItem {
+                id: "find_in_terminal".into(),
+                label: "Find in Terminal Scrollback".into(),
+                category: "TERMINAL",
+                shortcut: "⌘F",
+                icon: PxIcon::Terminal,
             },
         ]);
 
@@ -10222,6 +10310,7 @@ impl BoringShell {
         h.u64(self.terminal.scroll_offset() as u64);
         h.u64(u64::from(screen.in_alternate_screen()));
         h.u64(u64::from(self.terminal.is_attached()));
+        h.u64(self.terminal.surface().overlay_fingerprint());
         h.0
     }
 
@@ -10731,7 +10820,7 @@ impl BoringShell {
                     && self.terminal.screen().mouse_reporting_enabled()
                 {
                     let _ = self.left_rail.cancel_inline_edit();
-                    self.terminal_select_anchor = None;
+                    self.terminal.surface_mut().handle_pointer_up();
                     self.terminal.clear_selection();
                     self.focused_id = Some("terminal_viewport".to_owned());
                     let btn = pointer_button_to_terminal(button.as_deref());
@@ -10751,8 +10840,12 @@ impl BoringShell {
                         action = "pointer_down:pty_mouse".to_owned();
                     }
                 } else if is_primary {
-                    self.terminal_select_anchor = None;
-                    self.terminal.clear_selection();
+                    self.terminal.surface_mut().handle_pointer_up();
+                    let preserve_for_shift =
+                        over_term_vp && self.shift_held && self.terminal.selection().is_some();
+                    if !preserve_for_shift {
+                        self.terminal.clear_selection();
+                    }
                     if let Some(ref tid) = hit {
                         if let Some(sid) = tid.strip_prefix("session_close_") {
                             if !self.any_overlay_open() && self.left_rail.sessions().len() > 1 {
@@ -10809,9 +10902,12 @@ impl BoringShell {
                         } else if over_term_vp && !self.any_overlay_open() {
                             let _ = self.left_rail.cancel_inline_edit();
                             if self.link_press.is_none() {
-                                let pane = self.terminal_pane_rect((logical_width, logical_height));
-                                self.terminal_select_anchor =
-                                    self.terminal.viewport_point_to_cell(pane, pt);
+                                self.sync_terminal_surface_rect((logical_width, logical_height));
+                                let mods = self.current_terminal_modifiers();
+                                let _ = self
+                                    .terminal
+                                    .surface_mut()
+                                    .handle_click_count(pt, 1, mods);
                             }
                             self.focused_id = Some("terminal_viewport".to_owned());
                         }
@@ -10872,50 +10968,58 @@ impl BoringShell {
                     );
                     self.helper_editor.drag_to(vrow, vcol, max_cols);
                 }
-                if let Some(anchor) = self.terminal_select_anchor {
-                    let pane = self.terminal_pane_rect((logical_width, logical_height));
-                    if let Some(focus) = self.terminal.viewport_point_to_cell(pane, (*x, *y)) {
-                        if focus != anchor || self.terminal.selection().is_some() {
-                            self.terminal
-                                .set_selection(TerminalSelection { anchor, focus });
-                        }
-                    }
-                } else if !self.any_overlay_open() && self.terminal.is_attached() {
-                    let mode = self.terminal.screen().term_mode();
-                    let pane = self.terminal_pane_rect((logical_width, logical_height));
+                if self.terminal.surface().is_selecting() {
+                    self.sync_terminal_surface_rect((logical_width, logical_height));
+                    let mods = self.current_terminal_modifiers();
+                    let _ = self.terminal.surface_mut().handle_drag((*x, *y), mods);
+                } else if !self.any_overlay_open() {
                     let over_term_vp = hit.as_deref().is_some_and(|tid| {
                         matches!(tid, "terminal_viewport" | "terminal_pane")
                             || tid.starts_with("term_link_")
                     });
-                    let motion_btn = if let Some(btn) = self.terminal_mouse_button_down {
-                        if mode.intersects(TermModes::MOUSE_DRAG | TermModes::MOUSE_MOTION) {
-                            Some(btn)
+                    if over_term_vp {
+                        self.sync_terminal_surface_rect((logical_width, logical_height));
+                        let cmd = self.cmd_held();
+                        let _ = self.terminal.surface_mut().handle_hover((*x, *y), cmd);
+                    } else {
+                        self.terminal.surface_mut().clear_hover();
+                    }
+                    if self.terminal.is_attached() {
+                        let mode = self.terminal.screen().term_mode();
+                        let pane = self.terminal_pane_rect((logical_width, logical_height));
+                        let motion_btn = if let Some(btn) = self.terminal_mouse_button_down {
+                            if mode.intersects(TermModes::MOUSE_DRAG | TermModes::MOUSE_MOTION) {
+                                Some(btn)
+                            } else {
+                                None
+                            }
+                        } else if over_term_vp && mode.contains(TermModes::MOUSE_MOTION) {
+                            Some(TerminalMouseButton::None)
                         } else {
                             None
-                        }
-                    } else if over_term_vp && mode.contains(TermModes::MOUSE_MOTION) {
-                        Some(TerminalMouseButton::None)
-                    } else {
-                        None
-                    };
-                    if let Some(btn) = motion_btn {
-                        if let Some(cell) = self.terminal.viewport_point_to_grid_cell(pane, (*x, *y))
-                        {
-                            if self.last_terminal_mouse_cell != Some(cell) {
-                                self.last_terminal_mouse_cell = Some(cell);
-                                let mods = self.current_terminal_modifiers();
-                                if let Some(seq) = self.terminal.encode_viewport_mouse_with_mods(
-                                    pane,
-                                    (*x, *y),
-                                    btn,
-                                    TerminalMouseAction::Move,
-                                    mods,
-                                ) {
-                                    self.write_pty_or_mark_offline(&seq);
+                        };
+                        if let Some(btn) = motion_btn {
+                            if let Some(cell) =
+                                self.terminal.viewport_point_to_grid_cell(pane, (*x, *y))
+                            {
+                                if self.last_terminal_mouse_cell != Some(cell) {
+                                    self.last_terminal_mouse_cell = Some(cell);
+                                    let mods = self.current_terminal_modifiers();
+                                    if let Some(seq) = self.terminal.encode_viewport_mouse_with_mods(
+                                        pane,
+                                        (*x, *y),
+                                        btn,
+                                        TerminalMouseAction::Move,
+                                        mods,
+                                    ) {
+                                        self.write_pty_or_mark_offline(&seq);
+                                    }
                                 }
                             }
                         }
                     }
+                } else {
+                    self.terminal.surface_mut().clear_hover();
                 }
                 if self.is_command_palette_open() {
                     if let Some(action_id) = hit
@@ -10979,7 +11083,7 @@ impl BoringShell {
                         action = "pointer_up:term_link".into();
                     }
                 }
-                self.terminal_select_anchor = None;
+                self.terminal.surface_mut().handle_pointer_up();
                 self.drag_origin = None;
                 self.drag_cursor = None;
                 // A local Shift-drag must never send an unmatched release, even if
@@ -11082,7 +11186,7 @@ impl BoringShell {
                     point: Some((*x, *y)),
                 })
             }
-            InjectEvent::Scroll { x, y, dy, .. } => {
+            InjectEvent::Scroll { x, y, dx, dy } => {
                 if !self.window_active {
                     return Ok(DispatchedInput {
                         timestamp_ms: clock.now_ms(),
@@ -11093,8 +11197,12 @@ impl BoringShell {
                 }
                 let hit = hit_test_interactive(rects, *x, *y).map(|r| r.id.clone());
                 let mut action = "scroll:ignored".to_owned();
-                if dy.is_finite() && *dy != 0.0 {
-                    let lines = if dy.abs() >= 1.0 {
+                let has_dy = dy.is_finite() && *dy != 0.0;
+                let has_dx = dx.is_finite() && *dx != 0.0;
+                if has_dy || has_dx {
+                    let lines = if !has_dy {
+                        0
+                    } else if dy.abs() >= 1.0 {
                         dy.round().clamp(-24.0, 24.0) as isize
                     } else if *dy > 0.0 {
                         1
@@ -11102,24 +11210,31 @@ impl BoringShell {
                         -1
                     };
                     if self.is_command_palette_open() {
-                        let max_scroll = self
-                            .filtered_command_palette_items()
-                            .len()
-                            .saturating_sub(1);
-                        if lines > 0 {
-                            self.command_palette_scroll =
-                                self.command_palette_scroll.saturating_sub(1);
-                        } else {
-                            self.command_palette_scroll =
-                                (self.command_palette_scroll + 1).min(max_scroll);
+                        if lines != 0 {
+                            let max_scroll = self
+                                .filtered_command_palette_items()
+                                .len()
+                                .saturating_sub(1);
+                            if lines > 0 {
+                                self.command_palette_scroll =
+                                    self.command_palette_scroll.saturating_sub(1);
+                            } else {
+                                self.command_palette_scroll =
+                                    (self.command_palette_scroll + 1).min(max_scroll);
+                            }
+                            action =
+                                format!("scroll:command_palette={}", self.command_palette_scroll);
                         }
-                        action = format!("scroll:command_palette={}", self.command_palette_scroll);
                     } else if self.settings.is_open {
-                        self.settings.scroll_by(-lines.signum());
-                        action = format!("scroll:settings={}", self.settings.scroll_offset());
+                        if lines != 0 {
+                            self.settings.scroll_by(-lines.signum());
+                            action = format!("scroll:settings={}", self.settings.scroll_offset());
+                        }
                     } else if self.monitor_wire.mode() == MonitorOverlay::WireInspector {
-                        let offset = self.monitor_wire.scroll_wire_frames_by(-lines);
-                        action = format!("scroll:wire_inspector={offset}");
+                        if lines != 0 {
+                            let offset = self.monitor_wire.scroll_wire_frames_by(-lines);
+                            action = format!("scroll:wire_inspector={offset}");
+                        }
                     } else if self.any_overlay_open() {
                         action = "scroll:blocked_by_modal".to_owned();
                     } else {
@@ -11129,7 +11244,7 @@ impl BoringShell {
                             self.right_panel.is_open,
                         );
                         let delta_px = (-*dy * PANEL_SCROLL_PX_PER_LINE).clamp(-600.0, 600.0);
-                        if point_in_v16_rect(layout.left_rail, *x, *y) {
+                        if point_in_v16_rect(layout.left_rail, *x, *y) && has_dy {
                             let lr = layout.left_rail;
                             let list_rect =
                                 LeftRailState::v16_list_rect(Rect::new(lr[0], lr[1], lr[2], lr[3]));
@@ -11137,94 +11252,47 @@ impl BoringShell {
                             action = format!("scroll:left_rail={offset:.1}");
                         } else if let Some(rp) = layout
                             .right_panel
-                            .filter(|rp| point_in_v16_rect(*rp, *x, *y))
+                            .filter(|rp| point_in_v16_rect(*rp, *x, *y) && has_dy)
                         {
                             let offset = self
                                 .right_panel
                                 .scroll_by_px(delta_px, Rect::new(rp[0], rp[1], rp[2], rp[3]));
                             action = format!("scroll:right_panel={offset:.1}");
                         } else if point_in_v16_rect(layout.terminal, *x, *y) {
-                            if self.terminal_scroll_accum != 0.0
-                                && self.terminal_scroll_accum.signum() != dy.signum()
-                            {
-                                self.terminal_scroll_accum = 0.0;
-                            }
-                            self.terminal_scroll_accum += *dy;
-                            let nudged = self.terminal_scroll_accum
-                                + self.terminal_scroll_accum.signum() * 1e-9;
-                            let whole = nudged.trunc().clamp(-24.0, 24.0) as isize;
-                            if whole == 0 {
-                                action = "scroll:terminal_accum".to_owned();
-                            } else {
-                                self.terminal_scroll_accum = (self.terminal_scroll_accum
-                                    - whole as f64)
-                                    .clamp(-1.0 + f64::EPSILON, 1.0 - f64::EPSILON);
-                                if self.terminal_scroll_accum.abs() < 1e-9 {
-                                    self.terminal_scroll_accum = 0.0;
+                            let pane = Rect::new(
+                                layout.terminal[0],
+                                layout.terminal[1],
+                                layout.terminal[2],
+                                layout.terminal[3],
+                            );
+                            let grid_rect = self.terminal.grid_content_rect(pane);
+                            self.terminal.surface_mut().set_grid_content_rect(grid_rect);
+                            let mods = self.current_terminal_modifiers();
+                            let attached = self.terminal.is_attached();
+                            let is_mouse_mode = attached
+                                && !mods.shift
+                                && self.terminal.screen().mouse_reporting_enabled();
+                            match self.terminal.surface_mut().handle_scroll_precise(
+                                (*x, *y),
+                                *dx,
+                                *dy,
+                                mods,
+                                attached,
+                            ) {
+                                SurfaceScrollAction::None => {}
+                                SurfaceScrollAction::Accumulated => {
+                                    action = "scroll:terminal_accum".to_owned();
                                 }
-                                let ticks = whole.unsigned_abs();
-                                if self.terminal.is_attached()
-                                    && !self.shift_held
-                                    && self.terminal.screen().mouse_reporting_enabled()
-                                {
-                                    let pane = Rect::new(
-                                        layout.terminal[0],
-                                        layout.terminal[1],
-                                        layout.terminal[2],
-                                        layout.terminal[3],
-                                    );
-                                    let btn = if whole > 0 {
-                                        TerminalMouseButton::WheelUp
+                                SurfaceScrollAction::Scrollback { offset } => {
+                                    action = format!("scroll:terminal={offset}");
+                                }
+                                SurfaceScrollAction::PtyBytes(bytes) => {
+                                    self.write_pty_or_mark_offline(&bytes);
+                                    action = if is_mouse_mode {
+                                        "scroll:pty_mouse".to_owned()
                                     } else {
-                                        TerminalMouseButton::WheelDown
+                                        "scroll:alt_screen_arrows".to_owned()
                                     };
-                                    let mods = self.current_terminal_modifiers();
-                                    let mut wrote = false;
-                                    for _ in 0..ticks {
-                                        if let Some(seq) = self
-                                            .terminal
-                                            .encode_viewport_mouse_with_mods(
-                                                pane,
-                                                (*x, *y),
-                                                btn,
-                                                TerminalMouseAction::Press,
-                                                mods,
-                                            )
-                                        {
-                                            self.write_pty_or_mark_offline(&seq);
-                                            wrote = true;
-                                        }
-                                    }
-                                    if wrote {
-                                        action = "scroll:pty_mouse".to_owned();
-                                    }
-                                } else if self.terminal.is_attached()
-                                    && !self.shift_held
-                                    && self.terminal.alternate_scroll_enabled()
-                                {
-                                    let tkey = if whole > 0 {
-                                        TerminalKey::ArrowUp
-                                    } else {
-                                        TerminalKey::ArrowDown
-                                    };
-                                    let mode = self.terminal.screen().term_mode();
-                                    if let Some(seq) = encode_key_event(
-                                        tkey,
-                                        TerminalModifiers::default(),
-                                        TerminalKeyEventKind::Press,
-                                        mode,
-                                    ) {
-                                        for _ in 0..ticks {
-                                            self.write_pty_or_mark_offline(&seq);
-                                        }
-                                        action = "scroll:alt_screen_arrows".to_owned();
-                                    }
-                                } else {
-                                    self.scroll_terminal(whole);
-                                    action = format!(
-                                        "scroll:terminal={}",
-                                        self.terminal.scroll_offset()
-                                    );
                                 }
                             }
                         }
@@ -11641,7 +11709,7 @@ impl BoringShell {
             self.pending_hyperlink_open = None;
         }
         if active.is_empty() {
-            self.terminal_select_anchor = None;
+            self.terminal.surface_mut().reset_transient_gestures();
             self.terminal.detach_stream();
             let cols = self.terminal.screen().cols();
             let rows = self.terminal.screen().rows();
@@ -11684,7 +11752,7 @@ impl BoringShell {
         let rows = self.terminal.screen().rows();
         let host_tele = *self.terminal.telemetry();
         let prev_id = self.terminal.session_id().to_owned();
-        self.terminal_select_anchor = None;
+        self.terminal.surface_mut().reset_transient_gestures();
 
         let next_term = if let Some(mut cached) = self.session_terminals.remove(&active) {
             let _ = cached.resize(cols, rows);
@@ -12238,6 +12306,14 @@ impl BoringShell {
                 self.right_panel.set_tab(RightPanelTab::Files);
                 "cmd_palette:right_tab_files".to_owned()
             }
+            "clear_scrollback" => {
+                self.terminal.clear_scrollback();
+                "cmd_palette:clear_scrollback".to_owned()
+            }
+            "find_in_terminal" => {
+                self.terminal.surface_mut().open_search();
+                "cmd_palette:find_in_terminal".to_owned()
+            }
             "open_monitor" => self.apply_key_tap("m", &["cmd".into()], false, now_ms),
             "open_wire" => self.apply_key_tap("m", &["cmd".into()], true, now_ms),
             "open_auth" => {
@@ -12335,6 +12411,12 @@ impl BoringShell {
                     // Defer single-tap quick spawn by DOUBLE_TAP_WINDOW_MS (300ms).
                     self.pending_cmd_n_deadline = Some(now_ms.saturating_add(DOUBLE_TAP_WINDOW_MS));
                     return "chord:cmd+n->pending_300ms".to_owned();
+                }
+                "k" if has_alt => {
+                    if !self.any_overlay_open() && self.left_rail.inline_edit().is_none() {
+                        self.terminal.clear_scrollback();
+                        return "chord:cmd+alt+k->clear_scrollback".to_owned();
+                    }
                 }
                 "k" if has_shift => {
                     let was_helper = self.is_helper_modal_open();
@@ -12461,6 +12543,27 @@ impl BoringShell {
                     };
                     return format!("chord:cmd+shift+f->mode:{next:?}");
                 }
+                "f" => {
+                    if !self.any_overlay_open() && self.left_rail.inline_edit().is_none() {
+                        self.top_bar.close_popovers();
+                        self.terminal.surface_mut().open_search();
+                        return "chord:cmd+f->terminal_search:true".to_owned();
+                    }
+                }
+                "g" => {
+                    if !self.any_overlay_open()
+                        && self.left_rail.inline_edit().is_none()
+                        && (self.is_terminal_search_open()
+                            || !self.terminal_search_query().is_empty())
+                    {
+                        if has_shift {
+                            let _ = self.terminal.surface_mut().search_prev();
+                            return "chord:cmd+shift+g->terminal_search_prev".to_owned();
+                        }
+                        let _ = self.terminal.surface_mut().search_next();
+                        return "chord:cmd+g->terminal_search_next".to_owned();
+                    }
+                }
                 "r" if has_shift => {
                     self.flash_keycap(KeybarKeyId::CmdR, now_ms);
                     self.queue_refresh_request(RefreshRequest::ForceBinaryReload);
@@ -12550,6 +12653,13 @@ impl BoringShell {
                 "a" if self.is_helper_modal_open() => {
                     self.helper_editor.select_all();
                     return "chord:cmd+a->helper_select_all".to_owned();
+                }
+                "a" if !self.any_overlay_open()
+                    && self.left_rail.inline_edit().is_none()
+                    && !self.is_terminal_search_open() =>
+                {
+                    let _ = self.terminal.surface_mut().select_all();
+                    return "chord:cmd+a->terminal_select_all".to_owned();
                 }
                 "c" if self.is_helper_modal_open() => {
                     return "chord:cmd+c->helper_copy".to_owned();
@@ -12714,6 +12824,10 @@ impl BoringShell {
                         self.close_all_overlays();
                         return "key_tap:escape->close_overlays".to_owned();
                     }
+                    if self.is_terminal_search_open() {
+                        self.terminal.surface_mut().close_search();
+                        return "key_tap:escape->terminal_search_close".to_owned();
+                    }
                     // LeftRail/RightPanel clear focus (keeping any armed LeftRail Escape hold intact);
                     // Center Terminal falls through to forward 0x1b immediately to the attached PTY.
                     if matches!(
@@ -12741,6 +12855,14 @@ impl BoringShell {
                     return "key_tap:escape->close_overlays".to_owned();
                 }
                 "enter" | "return" => {
+                    if self.is_terminal_search_open() {
+                        if has_shift {
+                            let _ = self.terminal.surface_mut().search_prev();
+                            return "key_tap:shift+enter->terminal_search_prev".to_owned();
+                        }
+                        let _ = self.terminal.surface_mut().search_next();
+                        return "key_tap:enter->terminal_search_next".to_owned();
+                    }
                     if let Some(action) = self.handle_menu_enter(false, has_shift, now_ms) {
                         return action;
                     }
@@ -12819,6 +12941,12 @@ impl BoringShell {
                     if self.monitor_wire.mode() == MonitorOverlay::WireInspector {
                         self.monitor_wire.pop_wire_filter_char();
                         return "key_tap:backspace->wire_filter".to_owned();
+                    }
+                    if self.is_terminal_search_open() {
+                        let mut next = self.terminal.surface().search_state().query.clone();
+                        next.pop();
+                        self.terminal.surface_mut().set_search_query(next);
+                        return "key_tap:backspace->terminal_search".to_owned();
                     }
                     if self.terminal_pty_input_active() {
                         self.terminal.scroll_to_bottom();
@@ -14189,9 +14317,41 @@ impl BoringShell {
             "terminal_viewport" | "terminal_pane" => {
                 self.set_focused_panel(None);
                 let _ = self.left_rail.cancel_inline_edit();
-                self.terminal.clear_selection();
                 self.focused_id = Some("terminal_viewport".to_owned());
+                if !self.any_overlay_open() {
+                    self.sync_terminal_surface_rect((logical_width, logical_height));
+                    let mods = self.current_terminal_modifiers();
+                    if count >= 2 {
+                        let _ = self.terminal.surface_mut().handle_click_count(
+                            pt,
+                            u32::from(count),
+                            mods,
+                        );
+                        return format!("click:{target_id}:x{count}");
+                    }
+                    if self.shift_held && self.terminal.selection().is_some() {
+                        let _ = self
+                            .terminal
+                            .surface_mut()
+                            .handle_click_count(pt, 1, mods);
+                        return format!("click:{target_id}:shift_extend");
+                    }
+                }
+                self.terminal.clear_selection();
                 format!("click:{target_id}")
+            }
+            "term_search_bar" => "click:term_search_bar".to_owned(),
+            "term_search_prev" => {
+                let _ = self.terminal.surface_mut().search_prev();
+                "click:term_search_prev".to_owned()
+            }
+            "term_search_next" => {
+                let _ = self.terminal.surface_mut().search_next();
+                "click:term_search_next".to_owned()
+            }
+            "term_search_close" => {
+                self.terminal.surface_mut().close_search();
+                "click:term_search_close".to_owned()
             }
             "right_tab_tickets" => {
                 self.right_panel.set_tab(RightPanelTab::Tickets);
@@ -14347,6 +14507,18 @@ impl BoringShell {
                 self.session_picker_name_selecting = false;
                 let id = self.spawn_quick_session(now_ms);
                 format!("click:session_picker_new:{id}")
+            }
+            other if other.starts_with("term_link_") && count >= 2 && !self.cmd_held() && !self.any_overlay_open() => {
+                self.set_focused_panel(None);
+                let _ = self.left_rail.cancel_inline_edit();
+                self.focused_id = Some("terminal_viewport".to_owned());
+                self.sync_terminal_surface_rect((logical_width, logical_height));
+                let mods = self.current_terminal_modifiers();
+                let _ = self
+                    .terminal
+                    .surface_mut()
+                    .handle_click_count(pt, u32::from(count), mods);
+                format!("click:{other}:x{count}")
             }
             other => self.apply_prefixed_click(other, count, now_ms),
         }

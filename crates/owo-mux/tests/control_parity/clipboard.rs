@@ -127,6 +127,78 @@ fn exercise(entry: Entry, root: &Path, paste: bool) -> Result<Value> {
             invoke("selection", json!({"session":"local-1"}))?
         };
         assert_eq!(selection, json!({"text":"hello漢"}));
+
+        // Verify Option+Drag rectangular block selection matches identically across UI, CLI, and MCP.
+        let block_events = {
+            let mut rt = mux.lock().map_err(|_| "mux lock")?;
+            let shell = rt.shell_mut();
+            shell
+                .terminal_mut()
+                .screen_mut()
+                .feed_bytes(b"\x1b[2J\x1b[H\x1b[?1000l\x1b[?1006laa bb cc\r\n11 22 33");
+            let (scene, _) = shell.build_scene(1440, 900, 1., 0)?;
+            let r0 = scene
+                .texts
+                .iter()
+                .find(|t| t.id == "term_run_0_0")
+                .ok_or("row0")?;
+            let r1 = scene
+                .texts
+                .iter()
+                .find(|t| t.id == "term_run_1_0")
+                .ok_or("row1")?;
+            let x0 = r0.x + 8.06 * 3.5;
+            let y0 = r0.y + 10.0;
+            let x1 = r1.x + 8.06 * 4.5;
+            let y1 = r1.y + 10.0;
+            InjectBatchParams {
+                surface: Some("mux".into()),
+                extra: Default::default(),
+                events: vec![
+                    InjectEvent::KeyDown {
+                        key: "alt".into(),
+                        modifiers: vec![],
+                    },
+                    InjectEvent::PointerDown {
+                        x: x0,
+                        y: y0,
+                        button: None,
+                        target_id: None,
+                    },
+                    InjectEvent::PointerMove { x: x1, y: y1 },
+                    InjectEvent::PointerUp {
+                        x: x1,
+                        y: y1,
+                        button: None,
+                    },
+                    InjectEvent::KeyUp {
+                        key: "alt".into(),
+                        modifiers: vec![],
+                    },
+                ],
+            }
+        };
+        if human {
+            mux.lock()
+                .map_err(|_| "mux lock")?
+                .inject_in_viewport(&block_events, 1440, 900)?;
+        } else {
+            let reply = invoke_frontend(
+                entry,
+                &sock,
+                "mux",
+                "inject",
+                serde_json::to_value(&block_events)?,
+            )?
+            .ok_or("missing block selection gesture reply")?;
+            assert_eq!(reply["dispatched_count"], 5, "{reply}");
+        }
+        let block_selection = if human {
+            json!({"text":mux.lock().map_err(|_|"mux lock")?.shell().copy_selection()})
+        } else {
+            invoke("selection", json!({"session":"local-1"}))?
+        };
+        assert_eq!(block_selection, json!({"text":"bb\n22"}));
         let mut expected = String::new();
         let mut replies = vec![];
         if paste {
@@ -172,7 +244,7 @@ fn exercise(entry: Entry, root: &Path, paste: bool) -> Result<Value> {
         assert_eq!(bytes, expected);
         let rt = mux.lock().map_err(|_| "mux lock")?;
         Ok(
-            json!({"selection":selection,"replies":replies,"wire":bytes,"session":rt.shell().terminal().session_id()}),
+            json!({"selection":selection,"block_selection":block_selection,"replies":replies,"wire":bytes,"session":rt.shell().terminal().session_id()}),
         )
     })();
     stop.store(true, Ordering::SeqCst);

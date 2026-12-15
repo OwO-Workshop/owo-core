@@ -1,7 +1,8 @@
 //! Terminal link recognition is passive. Only the Control owner resolves a file or launches an app.
 use crate::shell::BoringShell;
 use crate::terminal_pane::{parse_osc7_cwd, validate_hyperlink_uri, Vt100Screen};
-use crate::terminal_vt::HyperlinkTarget;
+use crate::terminal_surface::HoveredLinkSpan;
+use crate::terminal_vt::{HyperlinkTarget, TerminalVt};
 use std::path::Path;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -60,9 +61,14 @@ fn token_span(line: &str, offset: usize) -> Option<(usize, usize, String)> {
             continue;
         }
         if (start..i).contains(&offset) {
-            let raw = trim_delimiters(&line[start..i]);
+            let slice = &line[start..i];
+            let trimmed_lead = slice.trim_start_matches(['<', '(', '[', '{']);
+            let lead_len = slice.len() - trimmed_lead.len();
+            let raw = trim_delimiters(slice);
+            let span_start = start + lead_len;
+            let span_end = span_start + raw.len();
             if raw.contains("://") {
-                return validate_hyperlink_uri(raw).map(|uri| (start, i, uri));
+                return validate_hyperlink_uri(raw).map(|uri| (span_start, span_end, uri));
             }
             let path = raw.replace("\\ ", " ");
             if path.is_empty()
@@ -75,7 +81,7 @@ fn token_span(line: &str, offset: usize) -> Option<(usize, usize, String)> {
             return (path.contains('/')
                 || path.contains('.')
                 || matches!(raw, "README" | "LICENSE" | "Makefile"))
-            .then_some((start, i, path));
+            .then_some((span_start, span_end, path));
         }
         start = i + c.len_utf8();
     }
@@ -107,73 +113,165 @@ impl LinkSpan {
     }
 }
 
-impl Vt100Screen {
-    fn row_soft_wraps(&self, abs_row: usize) -> bool {
-        let mut last_soft_wrap = false;
-        if !self.visit_abs_row(abs_row, &mut |cell| {
-            last_soft_wrap = cell.attrs.soft_wrap;
-        }) {
-            return false;
-        }
-        last_soft_wrap
+fn vt_row_soft_wraps(vt: &dyn TerminalVt, abs_row: usize) -> bool {
+    let mut last_soft_wrap = false;
+    if !vt.visit_abs_row(abs_row, &mut |cell| {
+        last_soft_wrap = cell.attrs.soft_wrap;
+    }) {
+        return false;
     }
+    last_soft_wrap
+}
 
-    fn link_span_at(&self, row: u16, col: u16) -> Option<LinkSpan> {
-        let row = self.visible_row_to_abs(usize::from(row))?;
-        let col = usize::from(col);
-        if let Some(link) = self.cell_hyperlink_at_abs(row, col) {
-            return Some(LinkSpan::Osc8(link));
+fn link_span_in_vt(vt: &dyn TerminalVt, row: u16, col: u16) -> Option<LinkSpan> {
+    let row = vt.visible_row_to_abs(usize::from(row))?;
+    let col = usize::from(col);
+    if let Some(link) = vt.hyperlink_at_abs(row, col) {
+        return Some(LinkSpan::Osc8(link));
+    }
+    let mut first = row;
+    while first > 0 && vt_row_soft_wraps(vt, first - 1) {
+        first -= 1;
+        if row - first > 256 {
+            return None;
         }
-        let mut first = row;
-        while first > 0 && self.row_soft_wraps(first - 1) {
-            first -= 1;
-            if row - first > 256 {
-                return None;
-            }
-        }
-        let mut line = String::new();
-        let mut offset = None;
-        let mut last_char_offset = 0usize;
-        for r in first..=first + 256 {
-            let mut soft_wrapped = false;
-            let mut prev_was_wide = false;
-            let found = self.visit_abs_row(r, &mut |cell| {
-                let i = usize::from(cell.col);
-                let is_spacer = cell.width == 0;
-                if r == row && i == col {
-                    offset = Some(if is_spacer && prev_was_wide {
-                        last_char_offset
-                    } else {
-                        line.len()
-                    });
-                }
-                if !is_spacer {
-                    last_char_offset = line.len();
-                    line.push(cell.ch);
-                    for &zch in cell.zerowidth {
-                        line.push(zch);
-                    }
-                }
-                prev_was_wide = cell.width == 2;
-                soft_wrapped = cell.attrs.soft_wrap;
-            });
-            if !found {
-                return None;
-            }
-            if line.len() > 16384 {
-                return None;
-            }
-            if !soft_wrapped {
-                let (start, end, text) = token_span(&line, offset?)?;
-                return Some(LinkSpan::Token {
-                    first_abs_row: first,
-                    start,
-                    end,
-                    text,
+    }
+    let mut line = String::new();
+    let mut offset = None;
+    let mut last_char_offset = 0usize;
+    for r in first..=first + 256 {
+        let mut soft_wrapped = false;
+        let mut prev_was_wide = false;
+        let found = vt.visit_abs_row(r, &mut |cell| {
+            let i = usize::from(cell.col);
+            let is_spacer = cell.width == 0;
+            if r == row && i == col {
+                offset = Some(if is_spacer && prev_was_wide {
+                    last_char_offset
+                } else {
+                    line.len()
                 });
             }
+            if !is_spacer {
+                last_char_offset = line.len();
+                line.push(cell.ch);
+                for &zch in cell.zerowidth {
+                    line.push(zch);
+                }
+            }
+            prev_was_wide = cell.width == 2;
+            soft_wrapped = cell.attrs.soft_wrap;
+        });
+        if !found {
+            return None;
         }
-        None
+        if line.len() > 16384 {
+            return None;
+        }
+        if !soft_wrapped {
+            let (start, end, text) = token_span(&line, offset?)?;
+            return Some(LinkSpan::Token {
+                first_abs_row: first,
+                start,
+                end,
+                text,
+            });
+        }
+    }
+    None
+}
+
+/// Resolves visible `(vis_row, start_col, end_col)` underline segments for the link under `(row, col)`.
+pub(crate) fn hovered_link_span_in_vt(
+    vt: &dyn TerminalVt,
+    row: u16,
+    col: u16,
+) -> Option<HoveredLinkSpan> {
+    let span = link_span_in_vt(vt, row, col)?;
+    let vis_rows = usize::from(vt.rows());
+    let cols = usize::from(vt.cols());
+    let mut segments = Vec::new();
+    match span {
+        LinkSpan::Osc8(target) => {
+            for vr in 0..vis_rows {
+                let Some(abs_r) = vt.visible_row_to_abs(vr) else {
+                    continue;
+                };
+                let mut seg_start: Option<u16> = None;
+                for c in 0..cols {
+                    let matches = vt
+                        .hyperlink_at_abs(abs_r, c)
+                        .is_some_and(|h| h == target);
+                    if matches {
+                        if seg_start.is_none() {
+                            seg_start = Some(c as u16);
+                        }
+                    } else if let Some(s) = seg_start.take() {
+                        segments.push((vr as u16, s, (c - 1) as u16));
+                    }
+                }
+                if let Some(s) = seg_start.take() {
+                    segments.push((vr as u16, s, cols.saturating_sub(1) as u16));
+                }
+            }
+            (!segments.is_empty()).then_some(HoveredLinkSpan {
+                target: target.uri,
+                segments,
+            })
+        }
+        LinkSpan::Token {
+            first_abs_row,
+            start,
+            end,
+            text,
+        } => {
+            let vis_top = vt.visible_row_to_abs(0)?;
+            let vis_bottom = vis_top.saturating_add(vis_rows.saturating_sub(1));
+            let mut byte_pos = 0usize;
+            for r in first_abs_row..=first_abs_row + 256 {
+                let mut soft_wrapped = false;
+                let mut row_c0: Option<u16> = None;
+                let mut row_c1: u16 = 0;
+                let found = vt.visit_abs_row(r, &mut |cell| {
+                    if cell.width > 0 {
+                        let c_start = byte_pos;
+                        byte_pos += cell.ch.len_utf8();
+                        for &zch in cell.zerowidth {
+                            byte_pos += zch.len_utf8();
+                        }
+                        if r >= vis_top && r <= vis_bottom && byte_pos > start && c_start < end {
+                            let cell_end = cell
+                                .col
+                                .saturating_add(u16::from(cell.width.saturating_sub(1)));
+                            if row_c0.is_none() {
+                                row_c0 = Some(cell.col);
+                            }
+                            row_c1 = cell_end;
+                        }
+                    }
+                    soft_wrapped = cell.attrs.soft_wrap;
+                });
+                if !found {
+                    break;
+                }
+                if let Some(c0) = row_c0 {
+                    segments.push(((r - vis_top) as u16, c0, row_c1));
+                }
+                if !soft_wrapped || byte_pos >= end {
+                    break;
+                }
+            }
+            (!segments.is_empty()).then_some(HoveredLinkSpan {
+                target: text,
+                segments,
+            })
+        }
+    }
+}
+
+impl Vt100Screen {
+    fn link_span_at(&self, row: u16, col: u16) -> Option<LinkSpan> {
+        link_span_in_vt(self.vt(), row, col)
     }
 
     /// Reassemble only actual soft wraps, including adjacent off-screen scrollback rows.

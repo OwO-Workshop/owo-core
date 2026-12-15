@@ -70,7 +70,9 @@ use crate::slot_canvas::{
     AmbientSlotDescriptor, CanvasQuadSpec, ShmSlotFrame, SlotCanvas, SlotCanvasError,
     SlotTransportMode, SpriteDrawCall,
 };
-use crate::terminal_pane::{TerminalError, Vt100Screen};
+use crate::terminal_pane::{
+    terminal_pixel_dims, ReplayFrameDecoder, TerminalError, Vt100Screen,
+};
 use crate::top_bar::{AuthProviderStatus, AuthProviderSummary, PendingHandoff};
 use crate::{DisplayMode, MonitorOverlay};
 
@@ -1366,6 +1368,52 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         Ok(())
     }
 
+    /// Attaches a live `pty-framed.<session_id>` `socketpair` stream using `#345`'s 16-byte `OWOR`
+    /// v1 replay-boundary header so the exact historical snapshot feeds through `FeedMode::Replay`
+    /// (even across split reads) and live bytes immediately resume `FeedMode::Live`.
+    pub(crate) fn attach_live_pty_for_session_framed(
+        &mut self,
+        ui_session_id: &str,
+        pty_session_id: String,
+        stream: UnixStream,
+        initial_bytes: Vec<u8>,
+    ) -> Result<bool, RenderError> {
+        let key = if ui_session_id.is_empty() {
+            pty_session_id.clone()
+        } else {
+            ui_session_id.to_owned()
+        };
+        if self.shell.is_live_workspace()
+            && !self.shell.left_rail().sessions().iter().any(|s| s.id == key)
+        {
+            drop(stream);
+            return Ok(false);
+        }
+        self.pty_id_by_session
+            .insert(key.clone(), pty_session_id.clone());
+        self.live_pty_session_id = Some(pty_session_id);
+        self.pending_replay_bytes.remove(&key);
+        self.shell
+            .attach_pty_stream_for_session_with_decoder(
+                &key,
+                stream,
+                ReplayFrameDecoder::new_framed(),
+            )
+            .map_err(|err| RenderError::CommandExecution(err.to_string()))?;
+        if !initial_bytes.is_empty() {
+            if let Some(term) = self.shell.terminal_for_session_mut(&key) {
+                if let Err(err) = term.feed_framed_bytes(&initial_bytes) {
+                    term.detach_stream();
+                    return Err(RenderError::CommandExecution(err.to_string()));
+                }
+            }
+            self.pending_terminal_dirty = true;
+            self.pending_session_status_dirty = true;
+        }
+        self.finalize_pty_attach_activity(key);
+        Ok(true)
+    }
+
     /// Attaches a live PTY `socketpair` stream and feeds any pre-drained initial scrollback bytes
     /// silently through `feed_replay_bytes` (`#334`) so historical queries/OSC-52 never fire into
     /// the live PTY or overwrite the clipboard. Returns `Ok(false)` when dropped as stale.
@@ -1404,6 +1452,11 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             self.pending_terminal_dirty = true;
             self.pending_session_status_dirty = true;
         }
+        self.finalize_pty_attach_activity(key);
+        Ok(true)
+    }
+
+    fn finalize_pty_attach_activity(&mut self, key: String) {
         let now_ms = self.clock.now_ms();
         let agent_type = self
             .shell
@@ -1455,7 +1508,6 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         self.apply_ptyd_link_states();
         self.pending_terminal_dirty = true;
         self.pending_session_status_dirty = true;
-        Ok(true)
     }
 
     /// Recomputes live per-session PTY statuses (`Running`/`Idle`/`NeedsAttention`/`Error`)
@@ -4496,6 +4548,7 @@ enum PendingMuxReq {
     PtyStreamOpen {
         ui_session_id: String,
         pty_session_id: String,
+        framed: bool,
     },
     PtySessionResize,
     PtySessionRename,
@@ -5744,9 +5797,34 @@ fn request_pty_stream_open<W: io::Write>(
     ui_session_id: &str,
     pty_session_id: &str,
 ) -> Result<(), CtlError> {
+    request_pty_stream_open_with_framing(
+        stream,
+        next_req_id,
+        pending,
+        max_frame_bytes,
+        ui_session_id,
+        pty_session_id,
+        true,
+    )
+}
+
+fn request_pty_stream_open_with_framing<W: io::Write>(
+    stream: &mut W,
+    next_req_id: &mut u64,
+    pending: &mut HashMap<u64, InFlightMuxReq>,
+    max_frame_bytes: usize,
+    ui_session_id: &str,
+    pty_session_id: &str,
+    framed: bool,
+) -> Result<(), CtlError> {
+    let purpose = if framed {
+        format!("pty-framed.{pty_session_id}")
+    } else {
+        format!("pty.{pty_session_id}")
+    };
     let open = StreamOpenParams {
         service_id: "ptyd".to_owned(),
-        purpose: format!("pty.{pty_session_id}"),
+        purpose,
         transports: vec![StreamTransport::Fd],
         fd_kind: Some(StreamFdKind::Socket),
         max_bytes: None,
@@ -5771,6 +5849,7 @@ fn request_pty_stream_open<W: io::Write>(
         PendingMuxReq::PtyStreamOpen {
             ui_session_id: ui_session_id.to_owned(),
             pty_session_id: pty_session_id.to_owned(),
+            framed,
         },
     )
 }
@@ -5784,10 +5863,15 @@ fn request_pty_session_resize<W: io::Write>(
     cols: u16,
     rows: u16,
 ) -> Result<(), CtlError> {
+    let clamped_cols = cols.max(20);
+    let clamped_rows = rows.max(6);
+    let (xpixel, ypixel) = terminal_pixel_dims(clamped_cols, clamped_rows);
     let mut args = Map::new();
     args.insert("session_id".into(), Value::String(session_id.to_owned()));
-    args.insert("cols".into(), Value::from(cols.max(20)));
-    args.insert("rows".into(), Value::from(rows.max(6)));
+    args.insert("cols".into(), Value::from(clamped_cols));
+    args.insert("rows".into(), Value::from(clamped_rows));
+    args.insert("xpixel".into(), Value::from(xpixel));
+    args.insert("ypixel".into(), Value::from(ypixel));
 
     let mut params = Map::new();
     params.insert("service_id".into(), Value::String("ptyd".to_owned()));
@@ -8252,6 +8336,7 @@ fn run_owod_mux_connected_session<T: MuxRenderTarget, C: Clock, B: AudioOutputBa
                     PendingMuxReq::PtyStreamOpen {
                         ui_session_id,
                         pty_session_id,
+                        framed,
                     } => {
                         flags.pty_bootstrap_pending = false;
                         let transport = result.get("transport").and_then(Value::as_str);
@@ -8276,9 +8361,9 @@ fn run_owod_mux_connected_session<T: MuxRenderTarget, C: Clock, B: AudioOutputBa
                                     let got_tag = u32::from_be_bytes(tag);
                                     if n == 4 && got_tag == sid {
                                         let mut unix_stream = UnixStream::from(fd);
-                                        // Drain initial scrollback replay off-lock so `#334`'s
-                                        // `feed_replay_bytes` suppresses stale query/OSC-52 blasts.
-                                        let replay_bytes = drain_initial_replay_bytes(
+                                        // Drain initial header/scrollback bytes off-lock so replay
+                                        // feeds through `FeedMode::Replay` with zero lock stall.
+                                        let initial_bytes = drain_initial_replay_bytes(
                                             &mut unix_stream,
                                             Duration::from_millis(20),
                                         );
@@ -8289,12 +8374,22 @@ fn run_owod_mux_connected_session<T: MuxRenderTarget, C: Clock, B: AudioOutputBa
                                         };
                                         match runtime.lock() {
                                             Ok(mut guard) => {
-                                                match guard.attach_live_pty_for_session_with_replay(
-                                                    &ui_session_id,
-                                                    pty_session_id,
-                                                    unix_stream,
-                                                    replay_bytes,
-                                                ) {
+                                                let attach_res = if framed {
+                                                    guard.attach_live_pty_for_session_framed(
+                                                        &ui_session_id,
+                                                        pty_session_id,
+                                                        unix_stream,
+                                                        initial_bytes,
+                                                    )
+                                                } else {
+                                                    guard.attach_live_pty_for_session_with_replay(
+                                                        &ui_session_id,
+                                                        pty_session_id,
+                                                        unix_stream,
+                                                        initial_bytes,
+                                                    )
+                                                };
+                                                match attach_res {
                                                     Ok(true) => {
                                                         attached = true;
                                                         attached_key = Some(key);
@@ -8304,7 +8399,7 @@ fn run_owod_mux_connected_session<T: MuxRenderTarget, C: Clock, B: AudioOutputBa
                                                     }
                                                     Err(err) => {
                                                         eprintln!(
-                                                            "owo-mux attach_live_pty_for_session(stream_id={sid}) failed: {err}"
+                                                            "owo-mux attach_live_pty_for_session(stream_id={sid}, framed={framed}) failed: {err}"
                                                         );
                                                     }
                                                 }
@@ -8487,8 +8582,32 @@ fn run_owod_mux_connected_session<T: MuxRenderTarget, C: Clock, B: AudioOutputBa
                             error.code, error.message
                         );
                     }
+                    PendingMuxReq::PtyStreamOpen {
+                        ui_session_id,
+                        pty_session_id,
+                        framed: true,
+                    } => {
+                        // Legacy `owo-ptyd` fallback: retry once with raw `pty.<session_id>`.
+                        eprintln!(
+                            "owo-mux pty-framed stream.open rejected ({}): {}; retrying legacy pty.<id>",
+                            error.code, error.message
+                        );
+                        if let Err(err) = request_pty_stream_open_with_framing(
+                            &mut stream,
+                            &mut next_req_id,
+                            &mut pending,
+                            max_frame_bytes,
+                            &ui_session_id,
+                            &pty_session_id,
+                            false,
+                        ) {
+                            flags.pty_bootstrap_pending = false;
+                            flags.pty_retry_after = Some(Instant::now() + Duration::from_secs(2));
+                            eprintln!("owo-mux legacy pty stream.open retry failed: {err}");
+                        }
+                    }
                     PendingMuxReq::PtySessionCreate { .. }
-                    | PendingMuxReq::PtyStreamOpen { .. } => {
+                    | PendingMuxReq::PtyStreamOpen { framed: false, .. } => {
                         flags.pty_bootstrap_pending = false;
                         flags.pty_retry_after = Some(Instant::now() + Duration::from_secs(2));
                         eprintln!(
