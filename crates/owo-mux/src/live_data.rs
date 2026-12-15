@@ -32,10 +32,8 @@ use crate::top_bar::{AuthProviderStatus, AuthProviderSummary};
 pub const DEFAULT_MAX_ARTIFACTS: usize = 25;
 
 const SYSTEM_METRICS_INTERVAL: Duration = Duration::from_millis(1_500);
-const WORKSPACE_FILES_INTERVAL: Duration = Duration::from_secs(5);
-const CLI_AUTH_INTERVAL: Duration = Duration::from_secs(30);
 const AGENT_TELEMETRY_INTERVAL: Duration = Duration::from_secs(2);
-/// Poll interval for injected ticket fixtures and cached owner snapshots (`OwO-Workshop/owo-core-v2#120`).
+/// Poll interval for cached owner ticket snapshots (`OwO-Workshop/owo-core-v2#120`).
 pub const GITHUB_ISSUES_INTERVAL: Duration = Duration::from_secs(10);
 const POLLER_SLEEP_SLICE: Duration = Duration::from_millis(100);
 
@@ -1124,29 +1122,8 @@ fn auth_provider_meta(id: &str) -> (&'static str, &'static str, u8) {
     }
 }
 
-fn contains_secret_marker(raw: &str) -> bool {
-    let low = raw.to_ascii_lowercase();
-    [
-        "token:",
-        "bearer ",
-        "ya29.",
-        "gho_",
-        "ghp_",
-        "ghu_",
-        "ghs_",
-        "ghr_",
-        "github_pat_",
-        "tskey-",
-        "nodekey:",
-        "mkey:",
-        "privkey:",
-    ]
-    .iter()
-    .any(|marker| low.contains(marker))
-}
-
 /// Normalizes fleet auth provider aliases (`gh`/`github`, `agy`/`gemini`, `ts`/`tailscale`)
-/// case-insensitively so CLI probes, `owo-authd`, and Settings `auth.enabled_providers` match.
+/// case-insensitively so owner projections, `owo-authd`, and Settings `auth.enabled_providers` match.
 #[must_use]
 pub fn canonical_auth_provider_key(id: &str) -> String {
     match id.trim().to_ascii_lowercase().as_str() {
@@ -1154,219 +1131,6 @@ pub fn canonical_auth_provider_key(id: &str) -> String {
         "agy" | "gemini" => "gemini".to_owned(),
         "ts" | "tailscale" => "tailscale".to_owned(),
         other => other.to_owned(),
-    }
-}
-
-/// Pure parser for read-only `agy login --status` output (`OwO-Workshop/owo-core-v2#108`).
-/// Never reads credential files and strips any secret-bearing lines.
-#[must_use]
-pub fn parse_agy_auth_status(exit_ok: bool, output: &str) -> AuthProviderSummary {
-    let (status, profile, ttl_label) = if exit_ok {
-        let parsed = output.lines().find_map(|line| {
-            let trimmed = line.trim();
-            if trimmed.is_empty() || contains_secret_marker(trimmed) {
-                return None;
-            }
-            let low = trimmed.to_ascii_lowercase();
-            let prefix = "signed in as ";
-            let idx = low.find(prefix)?;
-            let mut rest = trimmed.get(idx + prefix.len()..)?.trim();
-            rest = rest.trim_end_matches('.');
-            if rest.ends_with(')') {
-                if let Some((head, _)) = rest.rsplit_once(" (") {
-                    rest = head.trim();
-                }
-            }
-            let account = rest.trim_end_matches('.').trim();
-            if account.is_empty() || contains_secret_marker(account) {
-                None
-            } else {
-                Some(account.to_owned())
-            }
-        });
-        (
-            AuthProviderStatus::Fresh,
-            parsed.unwrap_or_else(|| "signed in".to_owned()),
-            "cli",
-        )
-    } else {
-        let profile = if output.trim().eq_ignore_ascii_case("not installed") {
-            "not installed".to_owned()
-        } else {
-            "not signed in".to_owned()
-        };
-        (AuthProviderStatus::NeedsLogin, profile, "—")
-    };
-
-    AuthProviderSummary {
-        id: "gemini".to_owned(),
-        label: "Gemini (agy)".to_owned(),
-        description: "Gemini / Antigravity CLI OAuth".to_owned(),
-        tier: 2,
-        profiles: vec![profile.clone()],
-        profile,
-        status,
-        ttl_label: ttl_label.to_owned(),
-        enabled: true,
-    }
-}
-
-/// Pure parser for read-only `gh auth status` stdout+stderr output (`OwO-Workshop/owo-core-v2#108`).
-/// Completely ignores `Token:` lines so credentials never enter UI state.
-#[must_use]
-pub fn parse_gh_auth_status(exit_ok: bool, output: &str) -> AuthProviderSummary {
-    let (status, profile, profiles, ttl_label) = if exit_ok {
-        let mut parsed_accounts: Vec<String> = Vec::new();
-        let mut last_account: Option<String> = None;
-        let mut active_account: Option<String> = None;
-
-        for line in output.lines() {
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let low = trimmed.to_ascii_lowercase();
-            if low.contains("token:")
-                || low.starts_with("- token")
-                || low.starts_with("token")
-                || contains_secret_marker(trimmed)
-            {
-                continue;
-            }
-            if let Some(idx) = low.find("logged in to ") {
-                let rest = trimmed
-                    .get(idx + "logged in to ".len()..)
-                    .unwrap_or_default();
-                let mut tokens = rest.split_whitespace();
-                let _host = tokens.next();
-                let keyword = tokens.next().map(str::to_ascii_lowercase);
-                if matches!(keyword.as_deref(), Some("account" | "as")) {
-                    if let Some(raw_user) = tokens.next() {
-                        let user = raw_user.trim_matches(|c: char| {
-                            matches!(c, '.' | ',' | ';' | ':' | '(' | ')' | '\'' | '"')
-                        });
-                        if !user.is_empty() && !contains_secret_marker(user) {
-                            let owned = user.to_owned();
-                            if !parsed_accounts.iter().any(|p| p == &owned) {
-                                parsed_accounts.push(owned.clone());
-                            }
-                            last_account = Some(owned);
-                        }
-                    }
-                }
-            } else if low.contains("active account:") && low.contains("true") {
-                if let Some(ref acct) = last_account {
-                    active_account = Some(acct.clone());
-                }
-            }
-        }
-
-        let active = active_account
-            .or_else(|| parsed_accounts.first().cloned())
-            .unwrap_or_else(|| "signed in".to_owned());
-        if parsed_accounts.is_empty() {
-            parsed_accounts.push(active.clone());
-        }
-        (AuthProviderStatus::Fresh, active, parsed_accounts, "cli")
-    } else {
-        let profile = if output.trim().eq_ignore_ascii_case("not installed") {
-            "not installed".to_owned()
-        } else {
-            "not signed in".to_owned()
-        };
-        (
-            AuthProviderStatus::NeedsLogin,
-            profile.clone(),
-            vec![profile],
-            "—",
-        )
-    };
-
-    AuthProviderSummary {
-        id: "github".to_owned(),
-        label: "GitHub (gh)".to_owned(),
-        description: "GitHub CLI authentication".to_owned(),
-        tier: 1,
-        profile,
-        profiles,
-        status,
-        ttl_label: ttl_label.to_owned(),
-        enabled: true,
-    }
-}
-
-/// Pure parser for read-only `tailscale status --json` output (`OwO-Workshop/owo-core-v2#108`).
-/// Reads only `BackendState`, `Self.HostName`, and `CurrentTailnet.Name`; never stores keys or `AuthURL`.
-#[must_use]
-pub fn parse_tailscale_auth_status(exit_ok: bool, stdout: &str) -> AuthProviderSummary {
-    let (status, profile, ttl_label) = if !exit_ok {
-        let profile = if stdout.trim().eq_ignore_ascii_case("not installed") {
-            "not installed".to_owned()
-        } else {
-            "not signed in".to_owned()
-        };
-        (AuthProviderStatus::NeedsLogin, profile, "—")
-    } else if let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(stdout) {
-        let host = obj
-            .get("Self")
-            .and_then(Value::as_object)
-            .and_then(|s| s.get("HostName"))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty() && !contains_secret_marker(s));
-        let tailnet = obj
-            .get("CurrentTailnet")
-            .and_then(Value::as_object)
-            .and_then(|t| t.get("Name"))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty() && !contains_secret_marker(s));
-        let host_label = match (host, tailnet) {
-            (Some(h), Some(t)) => Some(format!("{h} · {t}")),
-            (Some(h), None) => Some(h.to_owned()),
-            (None, Some(t)) => Some(t.to_owned()),
-            (None, None) => None,
-        };
-        match obj
-            .get("BackendState")
-            .and_then(Value::as_str)
-            .map(str::trim)
-        {
-            Some("Running") => (
-                AuthProviderStatus::Fresh,
-                host_label.unwrap_or_else(|| "connected".to_owned()),
-                "cli",
-            ),
-            Some("Starting") => (
-                AuthProviderStatus::Expiring,
-                host_label.unwrap_or_else(|| "starting".to_owned()),
-                "—",
-            ),
-            Some("Stopped") => (AuthProviderStatus::NeedsLogin, "stopped".to_owned(), "—"),
-            _ => (
-                AuthProviderStatus::NeedsLogin,
-                "not signed in".to_owned(),
-                "—",
-            ),
-        }
-    } else {
-        (
-            AuthProviderStatus::NeedsLogin,
-            "unavailable".to_owned(),
-            "—",
-        )
-    };
-
-    AuthProviderSummary {
-        id: "tailscale".to_owned(),
-        label: "Tailscale".to_owned(),
-        description: "Tailscale mesh identity".to_owned(),
-        tier: 1,
-        profiles: vec![profile.clone()],
-        profile,
-        status,
-        ttl_label: ttl_label.to_owned(),
-        enabled: true,
     }
 }
 
@@ -1950,186 +1714,87 @@ pub type SystemMetricsSnapshot = (
 /// Host CPU/RAM/SSD sampler callback for [`LiveDataPoller`].
 pub type MetricsProbe = Box<dyn FnMut() -> SystemMetricsSnapshot + Send>;
 
-/// Injected file fixture callback for [`LiveDataPoller`].
-pub type FilesProbe = Box<dyn FnMut(&Path) -> Vec<ArtifactEntry> + Send>;
-
-/// Fixture-only Fleet Auth probe callback for [`LiveDataPoller`].
-pub type AuthProbe = Box<dyn FnMut() -> Vec<AuthProviderSummary> + Send>;
-
-/// Fixture-only ticket fetcher callback for [`LiveDataPoller`].
-pub type IssuesProbe = Box<dyn FnMut(&Path) -> IssuesRefresh + Send>;
-
-/// Sampling hooks injected into [`LiveDataPoller`] (real host samplers in prod; fast fakes in tests).
-pub struct LiveDataProbes {
-    pub sample_metrics: MetricsProbe,
-    pub scan_files: FilesProbe,
-    pub probe_auth: AuthProbe,
-    pub fetch_issues: IssuesProbe,
-}
-
-type SessionFilesProbe = Box<dyn FnMut(Option<&str>, &Path) -> Vec<ArtifactEntry> + Send>;
 type AgentTelemetryProbe = Box<dyn FnMut(&[SessionPollTarget]) -> Vec<LiveDataUpdate> + Send>;
-
-struct InternalLiveDataProbes {
-    sample_metrics: MetricsProbe,
-    scan_files: Option<SessionFilesProbe>,
-    probe_auth: Option<AuthProbe>,
-    fetch_issues: Option<IssuesProbe>,
-    probe_agent_telemetry: AgentTelemetryProbe,
-}
-
-impl InternalLiveDataProbes {
-    fn system_default() -> Self {
-        let mut prev_cpu_ticks: Option<Vec<[u32; 4]>> = None;
-        Self {
-            sample_metrics: Box::new(move || {
-                (
-                    sample_cpu_cores(&mut prev_cpu_ticks),
-                    sample_memory(),
-                    sample_volumes(),
-                )
-            }),
-            scan_files: None,
-            probe_auth: None,
-            fetch_issues: None,
-            probe_agent_telemetry: Box::new(probe_sessions_agent_telemetry),
-        }
-    }
-
-    fn from_public(mut probes: LiveDataProbes) -> Self {
-        Self {
-            sample_metrics: probes.sample_metrics,
-            scan_files: Some(Box::new(move |_session_id, cwd| (probes.scan_files)(cwd))),
-            probe_auth: Some(probes.probe_auth),
-            fetch_issues: Some(probes.fetch_issues),
-            probe_agent_telemetry: Box::new(|_| Vec::new()),
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct ActivePollTarget {
-    session_id: Option<String>,
-    cwd: PathBuf,
-}
-
-fn normalize_session_id(session_id: String) -> Option<String> {
-    let trimmed = session_id.trim();
-    if trimmed.is_empty() {
-        None
-    } else if trimmed.len() == session_id.len() {
-        Some(session_id)
-    } else {
-        Some(trimmed.to_owned())
-    }
-}
 
 struct PollerSignal {
     shutdown: bool,
     refresh_gen: u64,
-    cwd_gen: u64,
 }
 
-/// Only metrics and local telemetry run here in production. Control supplies
-/// artifacts, auth and tickets to [`crate::runtime_bridge::MuxRuntime`] without
+/// Only host metrics and local agent-session telemetry run here in production. Control supplies
+/// artifacts, auth, and tickets to [`crate::runtime_bridge::MuxRuntime`] without
 /// ever stalling the render loop.
 pub struct LiveDataPoller {
     rx: mpsc::Receiver<LiveDataUpdate>,
-    active_target: Arc<Mutex<ActivePollTarget>>,
     session_targets: Arc<Mutex<Vec<SessionPollTarget>>>,
     signal: Arc<(Mutex<PollerSignal>, Condvar)>,
     handle: Option<JoinHandle<()>>,
 }
 
 impl LiveDataPoller {
-    /// Spawns the background live-data sampler rooted at `initial_cwd`.
+    /// Spawns the background live-data sampler (host metrics + local agent telemetry).
     #[must_use]
-    pub fn spawn(initial_cwd: PathBuf) -> Self {
-        Self::spawn_with_owo_home(initial_cwd, None)
+    pub fn spawn(_initial_cwd: PathBuf) -> Self {
+        Self::spawn_system_default()
     }
 
     /// Compatibility entry point. The owner services now resolve all product storage.
     #[must_use]
-    pub fn spawn_with_owo_home(initial_cwd: PathBuf, _owo_home: Option<PathBuf>) -> Self {
+    pub fn spawn_with_owo_home(_initial_cwd: PathBuf, _owo_home: Option<PathBuf>) -> Self {
+        Self::spawn_system_default()
+    }
+
+    /// Spawns the background sampler with an injected host-metrics probe (used by tests).
+    #[must_use]
+    pub fn spawn_with_metrics_probe(sample_metrics: MetricsProbe) -> Self {
+        Self::spawn_internal(sample_metrics, Box::new(|_| Vec::new()))
+    }
+
+    fn spawn_system_default() -> Self {
+        let mut prev_cpu_ticks: Option<Vec<[u32; 4]>> = None;
         Self::spawn_internal(
-            ActivePollTarget {
-                session_id: None,
-                cwd: initial_cwd,
-            },
-            InternalLiveDataProbes::system_default(),
+            Box::new(move || {
+                (
+                    sample_cpu_cores(&mut prev_cpu_ticks),
+                    sample_memory(),
+                    sample_volumes(),
+                )
+            }),
+            Box::new(probe_sessions_agent_telemetry),
         )
     }
 
-    /// Session-scoped sampler. The owner services now resolve all product storage.
-    #[must_use]
-    pub fn spawn_with_session_and_owo_home(
-        session_id: String,
-        initial_cwd: PathBuf,
-        _owo_home: Option<PathBuf>,
+    fn spawn_internal(
+        sample_metrics: MetricsProbe,
+        probe_agent_telemetry: AgentTelemetryProbe,
     ) -> Self {
-        Self::spawn_internal(
-            ActivePollTarget {
-                session_id: normalize_session_id(session_id),
-                cwd: initial_cwd,
-            },
-            InternalLiveDataProbes::system_default(),
-        )
-    }
-
-    /// Spawns the background live-data sampler with explicit probe callbacks (used by tests).
-    #[must_use]
-    pub fn spawn_with_probes(initial_cwd: PathBuf, probes: LiveDataProbes) -> Self {
-        Self::spawn_internal(
-            ActivePollTarget {
-                session_id: None,
-                cwd: initial_cwd,
-            },
-            InternalLiveDataProbes::from_public(probes),
-        )
-    }
-
-    /// Spawns the background live-data sampler scoped to `session_id` with explicit probes (tests).
-    #[must_use]
-    pub fn spawn_with_session_and_probes(
-        session_id: String,
-        initial_cwd: PathBuf,
-        probes: LiveDataProbes,
-    ) -> Self {
-        Self::spawn_internal(
-            ActivePollTarget {
-                session_id: normalize_session_id(session_id),
-                cwd: initial_cwd,
-            },
-            InternalLiveDataProbes::from_public(probes),
-        )
-    }
-
-    fn spawn_internal(initial_target: ActivePollTarget, probes: InternalLiveDataProbes) -> Self {
         let (tx, rx) = mpsc::channel();
-        let active_target = Arc::new(Mutex::new(initial_target));
         let session_targets = Arc::new(Mutex::new(Vec::new()));
         let signal = Arc::new((
             Mutex::new(PollerSignal {
                 shutdown: false,
                 refresh_gen: 0,
-                cwd_gen: 0,
             }),
             Condvar::new(),
         ));
 
-        let worker_target = Arc::clone(&active_target);
         let worker_sessions = Arc::clone(&session_targets);
         let worker_sig = Arc::clone(&signal);
         let handle = thread::Builder::new()
             .name("owo-mux-live-data".to_owned())
             .spawn(move || {
-                run_live_data_loop(tx, worker_target, worker_sessions, worker_sig, probes);
+                run_live_data_loop(
+                    tx,
+                    worker_sessions,
+                    worker_sig,
+                    sample_metrics,
+                    probe_agent_telemetry,
+                );
             })
             .ok();
 
         Self {
             rx,
-            active_target,
             session_targets,
             signal,
             handle,
@@ -2152,48 +1817,6 @@ impl LiveDataPoller {
         if let Ok(mut guard) = lock.lock() {
             guard.refresh_gen = guard.refresh_gen.wrapping_add(1);
             cvar.notify_all();
-        }
-    }
-
-    /// Updates the watched working directory and triggers local sampling.
-    pub fn set_active_cwd(&self, cwd: PathBuf) {
-        let changed = self.active_target.lock().ok().is_some_and(|mut guard| {
-            if guard.cwd != cwd {
-                guard.cwd = cwd;
-                true
-            } else {
-                false
-            }
-        });
-        if changed {
-            let (lock, cvar) = &*self.signal;
-            if let Ok(mut guard) = lock.lock() {
-                guard.cwd_gen = guard.cwd_gen.wrapping_add(1);
-                cvar.notify_all();
-            }
-        }
-    }
-
-    /// Update the active session and directory, waking the sampler when either changes.
-    pub fn set_active_session(&self, session_id: String, cwd: PathBuf) {
-        let next = ActivePollTarget {
-            session_id: normalize_session_id(session_id),
-            cwd,
-        };
-        let changed = self.active_target.lock().ok().is_some_and(|mut guard| {
-            if *guard != next {
-                *guard = next;
-                true
-            } else {
-                false
-            }
-        });
-        if changed {
-            let (lock, cvar) = &*self.signal;
-            if let Ok(mut guard) = lock.lock() {
-                guard.cwd_gen = guard.cwd_gen.wrapping_add(1);
-                cvar.notify_all();
-            }
         }
     }
 
@@ -2225,32 +1848,20 @@ fn poller_is_shutdown(signal: &(Mutex<PollerSignal>, Condvar)) -> bool {
     signal.0.lock().ok().is_none_or(|g| g.shutdown)
 }
 
-fn poller_target_changed(signal: &(Mutex<PollerSignal>, Condvar), seen_cwd_gen: u64) -> bool {
-    signal
-        .0
-        .lock()
-        .ok()
-        .is_some_and(|g| g.cwd_gen != seen_cwd_gen)
-}
-
 fn run_live_data_loop(
     tx: mpsc::Sender<LiveDataUpdate>,
-    active_target: Arc<Mutex<ActivePollTarget>>,
     session_targets: Arc<Mutex<Vec<SessionPollTarget>>>,
     signal: Arc<(Mutex<PollerSignal>, Condvar)>,
-    mut probes: InternalLiveDataProbes,
+    mut sample_metrics: MetricsProbe,
+    mut probe_agent_telemetry: AgentTelemetryProbe,
 ) {
     let mut last_metrics_at: Option<Instant> = None;
-    let mut last_files_at: Option<Instant> = None;
-    let mut last_auth_at: Option<Instant> = None;
-    let mut last_issues_at: Option<Instant> = None;
     let mut last_agent_telemetry_at: Option<Instant> = None;
-    let mut last_target: Option<ActivePollTarget> = None;
     let mut seen_refresh_gen: u64 = 0;
 
     loop {
-        let (shutdown, current_refresh_gen, seen_cwd_gen) = match signal.0.lock() {
-            Ok(g) => (g.shutdown, g.refresh_gen, g.cwd_gen),
+        let (shutdown, current_refresh_gen) = match signal.0.lock() {
+            Ok(g) => (g.shutdown, g.refresh_gen),
             Err(_) => break,
         };
         if shutdown {
@@ -2260,21 +1871,11 @@ fn run_live_data_loop(
         seen_refresh_gen = current_refresh_gen;
 
         let now = Instant::now();
-        let target = active_target
-            .lock()
-            .ok()
-            .map(|g| g.clone())
-            .unwrap_or_else(|| ActivePollTarget {
-                session_id: None,
-                cwd: PathBuf::from("."),
-            });
-        let target_changed = last_target.as_ref() != Some(&target);
-
         let need_metrics = force_refresh
             || last_metrics_at
                 .is_none_or(|t| now.saturating_duration_since(t) >= SYSTEM_METRICS_INTERVAL);
         if need_metrics {
-            let (cpu, memory, volumes) = (probes.sample_metrics)();
+            let (cpu, memory, volumes) = sample_metrics();
             if tx
                 .send(LiveDataUpdate::SystemMetrics {
                     cpu,
@@ -2292,55 +1893,7 @@ fn run_live_data_loop(
             break;
         }
 
-        let need_files = force_refresh
-            || target_changed
-            || last_files_at
-                .is_none_or(|t| now.saturating_duration_since(t) >= WORKSPACE_FILES_INTERVAL);
-        if let Some(scan) = probes.scan_files.as_mut().filter(|_| need_files) {
-            let files = scan(target.session_id.as_deref(), &target.cwd);
-            let update = match target.session_id {
-                Some(ref sid) => LiveDataUpdate::SessionArtifacts {
-                    session_id: sid.clone(),
-                    cwd: target.cwd.clone(),
-                    files,
-                },
-                None => LiveDataUpdate::WorkspaceFiles {
-                    cwd: target.cwd.clone(),
-                    files,
-                },
-            };
-            if tx.send(update).is_err() {
-                break;
-            }
-            last_files_at = Some(Instant::now());
-        }
-
-        if poller_is_shutdown(&signal) {
-            break;
-        }
-        if poller_target_changed(&signal, seen_cwd_gen) {
-            continue;
-        }
-
-        let need_auth = force_refresh
-            || last_auth_at.is_none_or(|t| now.saturating_duration_since(t) >= CLI_AUTH_INTERVAL);
-        if let (true, Some(probe)) = (need_auth, &mut probes.probe_auth) {
-            let providers = probe();
-            if tx
-                .send(LiveDataUpdate::CliAuthProviders(providers))
-                .is_err()
-            {
-                break;
-            }
-            last_auth_at = Some(Instant::now());
-        }
-
-        if poller_is_shutdown(&signal) {
-            break;
-        }
-
         let need_agent_telemetry = force_refresh
-            || target_changed
             || last_agent_telemetry_at
                 .is_none_or(|t| now.saturating_duration_since(t) >= AGENT_TELEMETRY_INTERVAL);
         if need_agent_telemetry {
@@ -2350,7 +1903,7 @@ fn run_live_data_loop(
                 .map(|g| g.clone())
                 .unwrap_or_default();
             if !targets_snap.is_empty() {
-                for update in (probes.probe_agent_telemetry)(&targets_snap) {
+                for update in probe_agent_telemetry(&targets_snap) {
                     if tx.send(update).is_err() {
                         return;
                     }
@@ -2362,42 +1915,11 @@ fn run_live_data_loop(
         if poller_is_shutdown(&signal) {
             break;
         }
-        if poller_target_changed(&signal, seen_cwd_gen) {
-            continue;
-        }
-
-        let need_issues = force_refresh
-            || target_changed
-            || last_issues_at
-                .is_none_or(|t| now.saturating_duration_since(t) >= GITHUB_ISSUES_INTERVAL);
-        if let (true, Some(probe)) = (need_issues, &mut probes.fetch_issues) {
-            let refresh = probe(&target.cwd);
-            let updated_unix_ms = current_unix_ms();
-            let update = match target.session_id {
-                Some(ref sid) => LiveDataUpdate::SessionGithubIssues {
-                    session_id: sid.clone(),
-                    cwd: target.cwd.clone(),
-                    refresh,
-                    updated_unix_ms,
-                },
-                None => LiveDataUpdate::GithubIssues {
-                    cwd: target.cwd.clone(),
-                    refresh,
-                    updated_unix_ms,
-                },
-            };
-            if tx.send(update).is_err() {
-                break;
-            }
-            last_issues_at = Some(Instant::now());
-        }
-
-        last_target = Some(target);
 
         let (lock, cvar) = &*signal;
         if let Ok(guard) = lock.lock() {
             let _ = cvar.wait_timeout_while(guard, POLLER_SLEEP_SLICE, |s| {
-                !s.shutdown && s.refresh_gen == seen_refresh_gen && s.cwd_gen == seen_cwd_gen
+                !s.shutdown && s.refresh_gen == seen_refresh_gen
             });
         }
     }
@@ -2729,64 +2251,6 @@ mod daemon_health_tests {
             .iter()
             .any(|t| matches!(t.as_str(), "a-home.md" | "a-local.json" | "global-unrelated.md")));
 
-        // Poller immediately wakes and tags updates when active session changes.
-        let mut probes = InternalLiveDataProbes::system_default();
-        assert!(probes.scan_files.is_none());
-        assert!(probes.probe_auth.is_none());
-        assert!(probes.fetch_issues.is_none());
-        probes.scan_files = Some(Box::new(move |id, dir| {
-            scan_session_artifacts(id.unwrap_or_default(), dir, Some(&owo_home), 25)
-        }));
-        let poller = LiveDataPoller::spawn_internal(
-            ActivePollTarget {
-                session_id: Some("sess-a".to_owned()),
-                cwd: shared_sub.clone(),
-            },
-            probes,
-        );
-        let deadline_a = Instant::now() + Duration::from_secs(2);
-        let mut saw_a = false;
-        while Instant::now() < deadline_a && !saw_a {
-            for upd in poller.drain_updates() {
-                if let LiveDataUpdate::SessionArtifacts {
-                    session_id, files, ..
-                } = upd
-                {
-                    if session_id == "sess-a" && files.iter().any(|f| f.title == "a-home.md") {
-                        saw_a = true;
-                    }
-                }
-            }
-            thread::sleep(Duration::from_millis(10));
-        }
-        assert!(saw_a, "initial session poll must emit tagged alpha artifacts");
-
-        let t0 = Instant::now();
-        poller.set_active_session("sess-b".to_owned(), shared_sub);
-        let deadline_b = Instant::now() + Duration::from_secs(2);
-        let mut saw_b = false;
-        while Instant::now() < deadline_b && !saw_b {
-            for upd in poller.drain_updates() {
-                if let LiveDataUpdate::SessionArtifacts {
-                    session_id, files, ..
-                } = upd
-                {
-                    if session_id == "sess-b"
-                        && files.iter().any(|f| f.title == "b-home.md")
-                        && !files.iter().any(|f| f.title == "a-home.md")
-                    {
-                        saw_b = true;
-                    }
-                }
-            }
-            thread::sleep(Duration::from_millis(10));
-        }
-        assert!(
-            saw_b && t0.elapsed() < Duration::from_secs(2),
-            "switching active session must immediately poll beta artifacts without alpha bleed"
-        );
-
-        drop(poller);
         let _ = fs::remove_dir_all(&root);
         Ok(())
     }
