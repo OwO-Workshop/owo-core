@@ -1,0 +1,608 @@
+//! Per-glyph cell-aligned terminal text rendering tests for `MetalSceneRenderer` and
+//! CPU `SceneRasterTarget` (issue #312).
+
+#![cfg(target_os = "macos")]
+
+use owo_mux::metal_renderer::MetalSceneRenderer;
+use owo_mux::raster::SceneRasterTarget;
+use owo_mux::render_target::{
+    iter_cell_grid_clusters, terminal_cell_width, CellGridStyle, ColorRgba, MuxRenderTarget, Rect,
+    RenderScene, RenderedFrame, SceneText, TextAlign, Z_PANEL,
+};
+use owo_mux::DisplayMode;
+
+type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+const CELL_ADVANCE: f32 = 8.06;
+const FONT_SIZE: f64 = 13.0;
+const ROW_H: f64 = 20.0;
+
+fn count_non_bg_pixels(frame: &RenderedFrame, bg: ColorRgba, x0: u32, y0: u32, x1: u32, y1: u32) -> usize {
+    let mut count = 0usize;
+    let max_x = x1.min(frame.width);
+    let max_y = y1.min(frame.height);
+    for y in y0..max_y {
+        for x in x0..max_x {
+            if let Some(px) = frame.pixel_at(x, y) {
+                if px.r.abs_diff(bg.r) > 4 || px.g.abs_diff(bg.g) > 4 || px.b.abs_diff(bg.b) > 4 {
+                    count += 1;
+                }
+            }
+        }
+    }
+    count
+}
+
+fn peak_channel_delta(frame: &RenderedFrame, bg: ColorRgba, x0: u32, y0: u32, x1: u32, y1: u32) -> u8 {
+    let mut peak = 0u8;
+    let max_x = x1.min(frame.width);
+    let max_y = y1.min(frame.height);
+    for y in y0..max_y {
+        for x in x0..max_x {
+            if let Some(px) = frame.pixel_at(x, y) {
+                let d = px
+                    .r
+                    .abs_diff(bg.r)
+                    .max(px.g.abs_diff(bg.g))
+                    .max(px.b.abs_diff(bg.b));
+                if d > peak {
+                    peak = d;
+                }
+            }
+        }
+    }
+    peak
+}
+
+fn extract_region(frame: &RenderedFrame, x0: u32, y0: u32, x1: u32, y1: u32) -> Vec<u8> {
+    let max_x = x1.min(frame.width);
+    let max_y = y1.min(frame.height);
+    let mut out = Vec::with_capacity(((max_x - x0) * (max_y - y0) * 4) as usize);
+    for y in y0..max_y {
+        for x in x0..max_x {
+            if let Some(px) = frame.pixel_at(x, y) {
+                out.extend_from_slice(&[px.r, px.g, px.b, px.a]);
+            }
+        }
+    }
+    out
+}
+
+fn mean_abs_channel_diff(a: &[u8], b: &[u8]) -> f64 {
+    assert_eq!(a.len(), b.len());
+    if a.is_empty() {
+        return 0.0;
+    }
+    let total: u64 = a
+        .iter()
+        .zip(b.iter())
+        .map(|(&x, &y)| u64::from(x.abs_diff(y)))
+        .sum();
+    (total as f64) / (a.len() as f64)
+}
+
+#[test]
+fn cell_grid_cluster_widths_align_fallback_wide_and_combining_chars() {
+    assert_eq!(terminal_cell_width('A'), 1);
+    assert_eq!(terminal_cell_width('⠋'), 1);
+    assert_eq!(terminal_cell_width('❯'), 1);
+    assert_eq!(terminal_cell_width('⏺'), 1);
+    assert_eq!(terminal_cell_width('●'), 1);
+    assert_eq!(terminal_cell_width('─'), 1);
+    assert_eq!(terminal_cell_width('中'), 2);
+    assert_eq!(terminal_cell_width('\u{0301}'), 0);
+
+    let fallback: Vec<_> = iter_cell_grid_clusters("⠋ ❯ ⏺ ● ABC").collect();
+    assert_eq!(fallback.len(), 11);
+    assert_eq!(fallback[8].grapheme, "A");
+    assert_eq!(fallback[8].col, 8);
+    assert_eq!(fallback[10].grapheme, "C");
+    assert_eq!(fallback[10].col, 10);
+
+    let wide: Vec<_> = iter_cell_grid_clusters("中文e\u{0301}X").collect();
+    assert_eq!(wide.len(), 4);
+    assert_eq!((wide[0].col, wide[0].width, wide[0].grapheme), (0, 2, "中"));
+    assert_eq!((wide[1].col, wide[1].width, wide[1].grapheme), (2, 2, "文"));
+    assert_eq!(
+        (wide[2].col, wide[2].width, wide[2].grapheme),
+        (4, 1, "e\u{0301}")
+    );
+    assert_eq!((wide[3].col, wide[3].width, wide[3].grapheme), (5, 1, "X"));
+
+    // Control characters must be ignored without attaching to the preceding cluster.
+    let ctrl: Vec<_> = iter_cell_grid_clusters("a\nb\0c").collect();
+    assert_eq!(ctrl.len(), 3);
+    assert_eq!((ctrl[0].col, ctrl[0].grapheme), (0, "a"));
+    assert_eq!((ctrl[1].col, ctrl[1].grapheme), (1, "b"));
+    assert_eq!((ctrl[2].col, ctrl[2].grapheme), (2, "c"));
+}
+
+#[test]
+fn two_hundred_column_line_at_2x_renders_past_2048px_without_truncation() -> TestResult {
+    let bg = ColorRgba::rgb(12, 14, 20);
+    let fg = ColorRgba::rgb(240, 244, 250);
+    let scale = 2.0;
+    // 200 cols * 8.06pt = 1612pt logical -> 3224px physical (well beyond 2048px atlas width).
+    let logical_w = 1_700;
+    let logical_h = 48;
+    let line: String = (0..200)
+        .map(|i| if i % 10 == 9 { 'M' } else { 'H' })
+        .collect();
+
+    let mut scene = RenderScene::new(
+        logical_w,
+        logical_h,
+        scale,
+        bg,
+        "clean-studio",
+        DisplayMode::Boring,
+    );
+    scene.push_text(
+        SceneText::cell_grid(
+            "wide_200col",
+            Rect::new(10.0, 10.0, 1_660.0, ROW_H),
+            line,
+            FONT_SIZE,
+            false,
+            fg,
+            CellGridStyle::new(CELL_ADVANCE),
+        )
+        .with_z_layer(Z_PANEL),
+    );
+
+    let mut gpu = MetalSceneRenderer::new()?;
+    let (gpu_frame, _timings) = gpu.render_to_offscreen_texture(&scene)?;
+    let mut cpu = SceneRasterTarget::new()?;
+    let cpu_frame = cpu.render_frame(&scene)?;
+
+    assert_eq!((gpu_frame.width, gpu_frame.height), (3_400, 96));
+    assert_eq!((cpu_frame.width, cpu_frame.height), (3_400, 96));
+
+    // Verify rendered glyph pixels at early (col 0), past 2048px (col 150), and end (col 199).
+    let cell_px = f64::from(CELL_ADVANCE) * scale;
+    for col in [0usize, 128, 150, 180, 199] {
+        let cx0 = (10.0 * scale + (col as f64) * cell_px).floor() as u32;
+        let cx1 = (10.0 * scale + ((col + 1) as f64) * cell_px).ceil() as u32;
+        if col >= 128 {
+            assert!(
+                cx0 > 2_048,
+                "column {col} must sit strictly past the old 2048px ceiling (got x={cx0})"
+            );
+        }
+        let gpu_px = count_non_bg_pixels(&gpu_frame, bg, cx0, 20, cx1, 60);
+        let cpu_px = count_non_bg_pixels(&cpu_frame, bg, cx0, 20, cx1, 60);
+        assert!(
+            gpu_px > 20,
+            "Metal truncated column {col} at x={cx0}..{cx1} (only {gpu_px} ink pixels)"
+        );
+        assert!(
+            cpu_px > 20,
+            "CPU truncated column {col} at x={cx0}..{cx1} (only {cpu_px} ink pixels)"
+        );
+    }
+
+    // Only 2 distinct glyphs ('H' and 'M') should occupy the Metal glyph atlas.
+    let stats = gpu.stats();
+    assert_eq!(stats.text_atlas_resets, 0);
+    assert_eq!(
+        stats.text_atlas_entries, 2,
+        "200-char line with 2 unique glyphs must cache 2 per-glyph tiles, got {}",
+        stats.text_atlas_entries
+    );
+
+    let mad = mean_abs_channel_diff(&gpu_frame.rgba_pixels, &cpu_frame.rgba_pixels);
+    assert!(
+        mad < 2.0,
+        "200-col Metal vs CPU parity drifted: MAD={mad:.3}"
+    );
+    Ok(())
+}
+
+#[test]
+fn fallback_unicode_glyphs_never_drift_trailing_ascii_off_cell_grid() -> TestResult {
+    let bg = ColorRgba::rgb(16, 18, 24);
+    let fg = ColorRgba::rgb(235, 240, 245);
+    let scale = 2.0;
+    let origin_x = 12.0;
+
+    // Row 0: 10 spaces followed by "ABCDE" starting at col 10.
+    // Row 1: mixed fallback Unicode symbols (Braille spinner, arrow, status dots, box char)
+    // occupying cols 0..10 followed by "ABCDE" starting at col 10.
+    // Row 2: 2 wide CJK glyphs + 6 spaces occupying cols 0..10 followed by "ABCDE" at col 10.
+    let mut scene = RenderScene::new(360, 110, scale, bg, "clean-studio", DisplayMode::Boring);
+    let style = CellGridStyle::new(CELL_ADVANCE);
+    let rows = [
+        ("ref_row", 10.0, "          ABCDE"),
+        ("fallback_row", 40.0, "⠋ ❯ ⏺ ● ─ ABCDE"),
+        ("wide_row", 70.0, "中文      ABCDE"),
+    ];
+    for (id, y, text) in rows {
+        scene.push_text(SceneText::cell_grid(
+            id,
+            Rect::new(origin_x, y, 320.0, ROW_H),
+            text,
+            FONT_SIZE,
+            false,
+            fg,
+            style,
+        ));
+    }
+
+    let mut gpu = MetalSceneRenderer::new()?;
+    let (gpu_frame, _timings) = gpu.render_to_offscreen_texture(&scene)?;
+    let mut cpu = SceneRasterTarget::new()?;
+    let cpu_frame = cpu.render_frame(&scene)?;
+
+    let cell_px = f64::from(CELL_ADVANCE) * scale;
+    let ascii_x0 = (origin_x * scale + 10.0 * cell_px).floor() as u32;
+    let ascii_x1 = (origin_x * scale + 15.0 * cell_px).ceil() as u32;
+
+    for (label, frame) in [("Metal", &gpu_frame), ("CPU", &cpu_frame)] {
+        // Fallback symbols in cols 0..9 on row 1 must actually render visible pixels.
+        let fallback_ink = count_non_bg_pixels(
+            frame,
+            bg,
+            (origin_x * scale) as u32,
+            80,
+            ascii_x0,
+            120,
+        );
+        assert!(
+            fallback_ink > 40,
+            "{label}: fallback Unicode symbols must render visibly (got {fallback_ink} px)"
+        );
+
+        let ref_ascii = extract_region(frame, ascii_x0, 20, ascii_x1, 60);
+        let fallback_ascii = extract_region(frame, ascii_x0, 80, ascii_x1, 120);
+        let wide_ascii = extract_region(frame, ascii_x0, 140, ascii_x1, 180);
+
+        assert!(
+            count_non_bg_pixels(frame, bg, ascii_x0, 20, ascii_x1, 60) > 40,
+            "{label}: reference ASCII region must contain glyph ink"
+        );
+        assert_eq!(
+            ref_ascii, fallback_ascii,
+            "{label}: fallback Unicode glyphs shifted trailing ASCII off exact col*cell_advance grid"
+        );
+        assert_eq!(
+            ref_ascii, wide_ascii,
+            "{label}: wide CJK glyphs shifted trailing ASCII off exact col*cell_advance grid"
+        );
+    }
+
+    let mad = mean_abs_channel_diff(&gpu_frame.rgba_pixels, &cpu_frame.rgba_pixels);
+    assert!(
+        mad < 2.0,
+        "fallback alignment scene Metal vs CPU parity drifted: MAD={mad:.3}"
+    );
+    Ok(())
+}
+
+#[test]
+fn streaming_500_mutated_lines_reuses_per_glyph_atlas_with_zero_resets() -> TestResult {
+    let bg = ColorRgba::rgb(14, 16, 22);
+    let fg = ColorRgba::rgb(228, 234, 242);
+    let spinners = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
+    let style = CellGridStyle::new(CELL_ADVANCE);
+
+    let mut gpu = MetalSceneRenderer::new()?;
+    let mut cpu = SceneRasterTarget::new()?;
+
+    for frame_idx in 0..500usize {
+        let spinner = spinners[frame_idx % spinners.len()];
+        let token_len = (frame_idx % 80) + 1;
+        let payload: String = (0..token_len)
+            .map(|k| char::from(b'a' + ((frame_idx + k) % 26) as u8))
+            .collect();
+        let line = format!("{spinner} ❯ token #{frame_idx:03}: {payload} [ok]");
+
+        let mut scene = RenderScene::new(900, 36, 2.0, bg, "clean-studio", DisplayMode::Boring);
+        scene.push_text(SceneText::cell_grid(
+            "stream_row",
+            Rect::new(8.0, 8.0, 880.0, ROW_H),
+            line,
+            FONT_SIZE,
+            false,
+            fg,
+            style,
+        ));
+
+        let _timings = gpu.render_to_offscreen_texture_no_readback(&scene)?;
+        if frame_idx < 100 || frame_idx == 499 {
+            let _frame = cpu.render_frame(&scene)?;
+        }
+    }
+
+    let gpu_stats = gpu.stats();
+    assert_eq!(
+        gpu_stats.text_atlas_resets, 0,
+        "streaming 500 mutated lines must never trigger atlas resets / GPU drain stalls"
+    );
+    assert!(
+        gpu_stats.text_atlas_entries > 30 && gpu_stats.text_atlas_entries < 120,
+        "per-glyph atlas should hold only unique glyphs (~55), not 500 full lines; got {}",
+        gpu_stats.text_atlas_entries
+    );
+
+    let cpu_stats = cpu.cache_stats();
+    assert!(
+        cpu_stats.text_entries > 30 && cpu_stats.text_entries < 120,
+        "CPU per-glyph cache should hold only unique glyphs (~55); got {}",
+        cpu_stats.text_entries
+    );
+    Ok(())
+}
+
+#[test]
+fn dim_underline_strikethrough_and_italic_render_visibly_with_metal_cpu_parity() -> TestResult {
+    let bg = ColorRgba::rgb(12, 14, 20);
+    let fg = ColorRgba::rgb(240, 240, 240);
+    let scale = 2.0;
+
+    let mut scene = RenderScene::new(320, 200, scale, bg, "clean-studio", DisplayMode::Boring);
+    let base = CellGridStyle::new(CELL_ADVANCE);
+
+    // Row 0 (y=10..30): normal upright "HELLO"
+    scene.push_text(SceneText::cell_grid(
+        "normal",
+        Rect::new(16.0, 10.0, 280.0, ROW_H),
+        "HELLO",
+        FONT_SIZE,
+        false,
+        fg,
+        base,
+    ));
+    // Row 1 (y=40..60): SGR 2 dim "HELLO"
+    scene.push_text(SceneText::cell_grid(
+        "dim",
+        Rect::new(16.0, 40.0, 280.0, ROW_H),
+        "HELLO",
+        FONT_SIZE,
+        false,
+        fg,
+        base.with_dim(true),
+    ));
+    // Row 2 (y=70..90): SGR 4 underline on spaces ("     ") so stroke is isolated cleanly
+    scene.push_text(SceneText::cell_grid(
+        "underline_spaces",
+        Rect::new(16.0, 70.0, 280.0, ROW_H),
+        "     ",
+        FONT_SIZE,
+        false,
+        fg,
+        base.with_underline(true),
+    ));
+    // Row 3 (y=100..120): SGR 9 strikethrough on spaces ("     ") so stroke is isolated cleanly
+    scene.push_text(SceneText::cell_grid(
+        "strike_spaces",
+        Rect::new(16.0, 100.0, 280.0, ROW_H),
+        "     ",
+        FONT_SIZE,
+        false,
+        fg,
+        base.with_strikethrough(true),
+    ));
+    // Row 4 (y=130..150): SGR 3 italic "HELLO"
+    scene.push_text(SceneText::cell_grid(
+        "italic",
+        Rect::new(16.0, 130.0, 280.0, ROW_H),
+        "HELLO",
+        FONT_SIZE,
+        false,
+        fg,
+        base.with_italic(true),
+    ));
+    // Row 5 (y=160..180): bold + italic + underline + strikethrough "HELLO"
+    scene.push_text(SceneText::cell_grid(
+        "bold_italic_deco",
+        Rect::new(16.0, 160.0, 280.0, ROW_H),
+        "HELLO",
+        FONT_SIZE,
+        true,
+        fg,
+        base.with_italic(true)
+            .with_underline(true)
+            .with_strikethrough(true),
+    ));
+
+    let mut gpu = MetalSceneRenderer::new()?;
+    let (gpu_frame, _timings) = gpu.render_to_offscreen_texture(&scene)?;
+    let mut cpu = SceneRasterTarget::new()?;
+    let cpu_frame = cpu.render_frame(&scene)?;
+
+    let x0 = 32;
+    let x1 = 120;
+
+    for (label, frame) in [("Metal", &gpu_frame), ("CPU", &cpu_frame)] {
+        let normal_peak = peak_channel_delta(frame, bg, x0, 20, x1, 60);
+        let dim_peak = peak_channel_delta(frame, bg, x0, 80, x1, 120);
+        assert!(
+            normal_peak > 180,
+            "{label}: normal text peak delta too low ({normal_peak})"
+        );
+        assert!(
+            dim_peak > 60 && dim_peak + 40 < normal_peak,
+            "{label}: dim text must render visibly fainter than normal (dim={dim_peak}, normal={normal_peak})"
+        );
+
+        let underline_px = count_non_bg_pixels(frame, bg, x0, 140, x1, 180);
+        assert!(
+            underline_px >= 100,
+            "{label}: underline stroke must render visibly across 5 cols @ 2x (got {underline_px} px)"
+        );
+
+        let strike_px = count_non_bg_pixels(frame, bg, x0, 200, x1, 240);
+        assert!(
+            strike_px >= 100,
+            "{label}: strikethrough stroke must render visibly across 5 cols @ 2x (got {strike_px} px)"
+        );
+
+        // Verify underline sits strictly below strikethrough relative to their respective row tops.
+        let mut underline_y_sum = 0u64;
+        let mut underline_n = 0u64;
+        for dy in 0..40u32 {
+            for x in x0..x1 {
+                if let Some(px) = frame.pixel_at(x, 140 + dy) {
+                    if px.r.abs_diff(bg.r) > 40 {
+                        underline_y_sum += u64::from(dy);
+                        underline_n += 1;
+                    }
+                }
+            }
+        }
+        let mut strike_y_sum = 0u64;
+        let mut strike_n = 0u64;
+        for dy in 0..40u32 {
+            for x in x0..x1 {
+                if let Some(px) = frame.pixel_at(x, 200 + dy) {
+                    if px.r.abs_diff(bg.r) > 40 {
+                        strike_y_sum += u64::from(dy);
+                        strike_n += 1;
+                    }
+                }
+            }
+        }
+        assert!(underline_n > 0 && strike_n > 0);
+        let underline_avg_dy = (underline_y_sum as f64) / (underline_n as f64);
+        let strike_avg_dy = (strike_y_sum as f64) / (strike_n as f64);
+        assert!(
+            underline_avg_dy > strike_avg_dy + 6.0,
+            "{label}: underline (dy={underline_avg_dy:.1}) must sit well below strikethrough (dy={strike_avg_dy:.1})"
+        );
+
+        // Italic row must render visibly and differ from upright normal row.
+        let normal_reg = extract_region(frame, x0, 20, x1, 60);
+        let italic_reg = extract_region(frame, x0, 260, x1, 300);
+        assert!(
+            count_non_bg_pixels(frame, bg, x0, 260, x1, 300) > 60,
+            "{label}: italic text must render visible pixels"
+        );
+        assert_ne!(
+            normal_reg, italic_reg,
+            "{label}: italic text must visually differ from upright text"
+        );
+
+        // Bold+italic+decorations row must render visibly and differ from plain italic.
+        let bold_italic_reg = extract_region(frame, x0, 320, x1, 360);
+        assert_ne!(
+            italic_reg, bold_italic_reg,
+            "{label}: bold+italic+decorations must differ from plain italic"
+        );
+    }
+
+    // Tight pixel parity across all 6 styled rows between Metal GPU and CPU rasterizer.
+    let mad = mean_abs_channel_diff(&gpu_frame.rgba_pixels, &cpu_frame.rgba_pixels);
+    assert!(
+        mad < 2.0,
+        "styled cell-grid Metal vs CPU parity drifted: MAD={mad:.3}"
+    );
+
+    // Ensure SceneText::with_cell_advance preserves TextAlign::CellGrid contract cleanly.
+    let built = SceneText::new(
+        "builder_check",
+        Rect::new(0.0, 0.0, 80.0, ROW_H),
+        "ok",
+        FONT_SIZE,
+        false,
+        fg,
+        TextAlign::Left,
+    )
+    .with_cell_advance(CELL_ADVANCE);
+    assert_eq!(
+        built.cell_grid_style(),
+        Some(CellGridStyle::new(CELL_ADVANCE))
+    );
+
+    Ok(())
+}
+
+#[test]
+fn cell_grid_handles_invalid_advance_combining_clusters_and_clipping() -> TestResult {
+    let bg = ColorRgba::rgb(10, 12, 18);
+    let fg = ColorRgba::rgb(230, 236, 244);
+    let scale = 2.0;
+    let mut scene = RenderScene::new(220, 90, scale, bg, "clean-studio", DisplayMode::Boring);
+
+    // Invalid cell_advance values must be ignored cleanly without error or stray pixels.
+    for (idx, bad_adv) in [0.0_f32, -8.0, f32::NAN, f32::INFINITY]
+        .into_iter()
+        .enumerate()
+    {
+        scene.push_text(SceneText::cell_grid(
+            format!("bad_{idx}"),
+            Rect::new(10.0, 6.0, 100.0, ROW_H),
+            "SHOULD_NOT_DRAW",
+            FONT_SIZE,
+            false,
+            fg,
+            CellGridStyle::new(bad_adv)
+                .with_underline(true)
+                .with_strikethrough(true),
+        ));
+    }
+
+    // Combining mark row vs space-padded reference row: 'X' at col 1 must match bit-for-bit.
+    let style = CellGridStyle::new(CELL_ADVANCE);
+    scene.push_text(SceneText::cell_grid(
+        "comb_ref",
+        Rect::new(10.0, 30.0, 100.0, ROW_H),
+        " X",
+        FONT_SIZE,
+        false,
+        fg,
+        style,
+    ));
+    scene.push_text(SceneText::cell_grid(
+        "comb_row",
+        Rect::new(10.0, 56.0, 100.0, ROW_H),
+        "e\u{0301}X",
+        FONT_SIZE,
+        false,
+        fg,
+        style,
+    ));
+
+    // Narrow 24pt clip box at x=120..144: long underlined text must never spill right of x=144 (288px).
+    scene.push_text(SceneText::cell_grid(
+        "clipped_grid",
+        Rect::new(120.0, 30.0, 24.0, ROW_H),
+        "WWWWWWWWWWWW",
+        FONT_SIZE,
+        false,
+        fg,
+        style.with_underline(true).with_strikethrough(true),
+    ));
+
+    let mut gpu = MetalSceneRenderer::new()?;
+    let (gpu_frame, _timings) = gpu.render_to_offscreen_texture(&scene)?;
+    let mut cpu = SceneRasterTarget::new()?;
+    let cpu_frame = cpu.render_frame(&scene)?;
+
+    let cell_px = f64::from(CELL_ADVANCE) * scale;
+    let col1_x0 = (10.0 * scale + cell_px).floor() as u32;
+    let col1_x1 = (10.0 * scale + 2.0 * cell_px).ceil() as u32;
+
+    for (label, frame) in [("Metal", &gpu_frame), ("CPU", &cpu_frame)] {
+        assert_eq!(
+            count_non_bg_pixels(frame, bg, 20, 12, 220, 52),
+            0,
+            "{label}: invalid cell_advance must render zero pixels"
+        );
+        let ref_x = extract_region(frame, col1_x0, 60, col1_x1, 100);
+        let comb_x = extract_region(frame, col1_x0, 112, col1_x1, 152);
+        assert!(count_non_bg_pixels(frame, bg, col1_x0, 60, col1_x1, 100) > 20);
+        assert_eq!(
+            ref_x, comb_x,
+            "{label}: combining cluster shifted col-1 glyph off exact cell grid"
+        );
+        assert_eq!(
+            count_non_bg_pixels(frame, bg, 290, 50, 430, 110),
+            0,
+            "{label}: clipped cell-grid run spilled past clip right edge"
+        );
+    }
+
+    let mad = mean_abs_channel_diff(&gpu_frame.rgba_pixels, &cpu_frame.rgba_pixels);
+    assert!(mad < 2.0, "edge-case Metal vs CPU parity drifted: MAD={mad:.3}");
+    Ok(())
+}

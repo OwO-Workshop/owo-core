@@ -22,6 +22,8 @@ use crate::render_target::{
 const FONT_REGULAR_BYTES: &[u8] = include_bytes!("../assets/fonts/0xProto-Regular.ttf");
 #[cfg(target_os = "macos")]
 const FONT_BOLD_BYTES: &[u8] = include_bytes!("../assets/fonts/0xProto-Bold.ttf");
+#[cfg(target_os = "macos")]
+const FONT_ITALIC_BYTES: &[u8] = include_bytes!("../../../spec/fonts/0xProto-Italic.ttf");
 
 /// Maximum cached radial glow radius in physical pixels (`513x513` stamp ≈ 1 MiB).
 const MAX_CACHED_GLOW_RADIUS_PX: u32 = 256;
@@ -1513,9 +1515,14 @@ mod macos_text {
     use std::ptr::{null, null_mut, NonNull};
     use std::sync::OnceLock;
 
+    use crate::render_target::{
+        compute_cell_decoration_rects, effective_cell_color, iter_cell_grid_clusters,
+        CellDecorationParams,
+    };
+
     use super::{
-        blend_premul_span, pack_rgba, FrameSurface, RenderError, SceneText, TextAlign,
-        FONT_BOLD_BYTES, FONT_REGULAR_BYTES,
+        blend_premul_span, fill_rect_solid, pack_rgba, FrameSurface, RenderError, SceneText,
+        TextAlign, FONT_BOLD_BYTES, FONT_ITALIC_BYTES, FONT_REGULAR_BYTES,
     };
 
     const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
@@ -1549,6 +1556,15 @@ mod macos_text {
             a: 1.0,
             b: 0.0,
             c: 0.0,
+            d: 1.0,
+            tx: 0.0,
+            ty: 0.0,
+        };
+        /// ~12-degree forward oblique shear used for bold+italic (`0xProto` ships Regular/Bold/Italic).
+        const OBLIQUE: Self = Self {
+            a: 1.0,
+            b: 0.0,
+            c: 0.21,
             d: 1.0,
             tx: 0.0,
             ty: 0.0,
@@ -1665,6 +1681,7 @@ mod macos_text {
     struct GlobalFontAssets {
         regular_cg: CfRef,
         bold_cg: CfRef,
+        italic_cg: CfRef,
         rgb_space: CfRef,
     }
 
@@ -1688,6 +1705,7 @@ mod macos_text {
             };
             let regular_cg = load_cg_font(FONT_REGULAR_BYTES, "0xProto-Regular.ttf")?;
             let bold_cg = load_cg_font(FONT_BOLD_BYTES, "0xProto-Bold.ttf")?;
+            let italic_cg = load_cg_font(FONT_ITALIC_BYTES, "0xProto-Italic.ttf")?;
             // SAFETY: `CGColorSpaceCreateDeviceRGB` takes no arguments and returns +1 ref.
             let space_ptr = unsafe { CGColorSpaceCreateDeviceRGB() };
             let rgb_space =
@@ -1695,6 +1713,7 @@ mod macos_text {
             Ok(GlobalFontAssets {
                 regular_cg,
                 bold_cg,
+                italic_cg,
                 rgb_space,
             })
         });
@@ -1706,6 +1725,7 @@ mod macos_text {
     struct TextStyleKey {
         phys_size_tenths: u32,
         bold: bool,
+        italic: bool,
         color_rgba: u32,
     }
 
@@ -1738,7 +1758,7 @@ mod macos_text {
 
     #[derive(Debug)]
     pub(crate) struct CoreTextCache {
-        fonts: HashMap<(bool, u32), CfRef>,
+        fonts: HashMap<(bool, bool, u32), CfRef>,
         /// Two-level map enables zero-allocation `&str` lookups on cache hits.
         runs: HashMap<TextStyleKey, HashMap<String, CachedTextRun>>,
         run_entries: usize,
@@ -1758,11 +1778,24 @@ mod macos_text {
             })
         }
 
+        /// Returns primary `0xProto` `(ascent, descent)` in physical pixels for a font style.
+        pub(crate) fn font_metrics(
+            &mut self,
+            bold: bool,
+            italic: bool,
+            phys_size_tenths: u32,
+        ) -> Result<(f64, f64), RenderError> {
+            let ct_font = self.ct_font(bold, italic, phys_size_tenths)?;
+            // SAFETY: `ct_font` is a valid retained `CTFontRef`.
+            Ok(unsafe { (CTFontGetAscent(ct_font), CTFontGetDescent(ct_font)) })
+        }
+
         /// Rasterizes a tightly cropped color-independent `R8Unorm` alpha mask via CoreText
         /// without inserting into the CPU RGBA8 run cache.
         pub(crate) fn rasterize_alpha_mask(
             &mut self,
             bold: bool,
+            italic: bool,
             phys_size_tenths: u32,
             text: &str,
         ) -> Result<TextAlphaMaskRun, RenderError> {
@@ -1770,6 +1803,7 @@ mod macos_text {
             let style = TextStyleKey {
                 phys_size_tenths,
                 bold,
+                italic,
                 color_rgba: pack_rgba(white),
             };
             let run = self.rasterize_text_run(style, white, text)?;
@@ -1793,22 +1827,25 @@ mod macos_text {
         fn ct_font(
             &mut self,
             bold: bool,
+            italic: bool,
             phys_size_tenths: u32,
         ) -> Result<*const c_void, RenderError> {
-            let key = (bold, phys_size_tenths);
+            let key = (bold, italic, phys_size_tenths);
             if let Some(existing) = self.fonts.get(&key) {
                 return Ok(existing.as_ptr());
             }
             let assets = global_font_assets()?;
-            let cg_font = if bold {
-                assets.bold_cg.as_ptr()
-            } else {
-                assets.regular_cg.as_ptr()
+            let oblique = CGAffineTransform::OBLIQUE;
+            let (cg_font, matrix) = match (bold, italic) {
+                (false, false) => (assets.regular_cg.as_ptr(), null()),
+                (true, false) => (assets.bold_cg.as_ptr(), null()),
+                (false, true) => (assets.italic_cg.as_ptr(), null()),
+                (true, true) => (assets.bold_cg.as_ptr(), &raw const oblique),
             };
             let phys_size = f64::from(phys_size_tenths) / 10.0;
-            // SAFETY: Valid `CGFontRef` and positive `phys_size`.
+            // SAFETY: Valid `CGFontRef`, positive `phys_size`, and optional static matrix pointer.
             let ct_ptr =
-                unsafe { CTFontCreateWithGraphicsFont(cg_font, phys_size, null(), null()) };
+                unsafe { CTFontCreateWithGraphicsFont(cg_font, phys_size, matrix, null()) };
             let ct_ref = CfRef::from_raw(ct_ptr, "CTFontCreateWithGraphicsFont")?;
             let raw = ct_ref.as_ptr();
             if self.fonts.len() >= 128 {
@@ -1825,7 +1862,7 @@ mod macos_text {
             text: &str,
         ) -> Result<CachedTextRun, RenderError> {
             let assets = global_font_assets()?;
-            let ct_font = self.ct_font(style.bold, style.phys_size_tenths)?;
+            let ct_font = self.ct_font(style.bold, style.italic, style.phys_size_tenths)?;
 
             let components = [
                 f64::from(color.r) / 255.0,
@@ -1897,7 +1934,12 @@ mod macos_text {
 
             let asc_px = ascent.max(line_asc).ceil().max(1.0) as i32;
             let desc_px = descent.max(line_desc).ceil().max(0.0) as i32;
-            let bmp_w = (line_width.ceil().max(1.0) as i32 + GLYPH_PAD_PX * 2)
+            let extra_italic_pad = if style.italic {
+                (f64::from(asc_px) * 0.25).ceil() as i32
+            } else {
+                0
+            };
+            let bmp_w = (line_width.ceil().max(1.0) as i32 + GLYPH_PAD_PX * 2 + extra_italic_pad)
                 .clamp(1, MAX_TEXT_BITMAP_WIDTH) as usize;
             let bmp_h =
                 (asc_px + desc_px + GLYPH_PAD_PX * 2).clamp(1, MAX_TEXT_BITMAP_HEIGHT) as usize;
@@ -2108,9 +2150,119 @@ mod macos_text {
                     continue;
                 }
 
+                let phys_size_tenths = (phys_font_size * 10.0).round().max(10.0) as u32;
+                let clip_x0 = (rx.floor() as i64).clamp(0, i64::from(phys_w));
+                let clip_y0 = (ry.floor() as i64).clamp(0, i64::from(phys_h));
+                let clip_x1 = ((rx + rw).ceil() as i64).clamp(0, i64::from(phys_w));
+                let clip_y1 = ((ry + rh).ceil() as i64).clamp(0, i64::from(phys_h));
+                if clip_x1 <= clip_x0 || clip_y1 <= clip_y0 {
+                    continue;
+                }
+
+                if let TextAlign::CellGrid(grid_style) = item.align {
+                    let cell_advance_px = f64::from(grid_style.cell_advance()) * scale;
+                    if !cell_advance_px.is_finite() || cell_advance_px <= 0.0 {
+                        continue;
+                    }
+                    let fg = effective_cell_color(item.color, grid_style.dim);
+                    if fg.a == 0 {
+                        continue;
+                    }
+                    let (ascent, descent) =
+                        self.font_metrics(item.bold, grid_style.italic, phys_size_tenths)?;
+                    let line_h = ascent + descent;
+                    let y_top_baseline = if rh > line_h {
+                        ry + (rh - line_h) * 0.5 + ascent
+                    } else {
+                        ry + ascent
+                    };
+                    let style = TextStyleKey {
+                        phys_size_tenths,
+                        bold: item.bold,
+                        italic: grid_style.italic,
+                        color_rgba: pack_rgba(fg),
+                    };
+                    let clip_x0_f = clip_x0 as f64;
+                    let clip_x1_f = clip_x1 as f64;
+                    let mut total_cols = 0usize;
+
+                    for cluster in iter_cell_grid_clusters(&item.text) {
+                        total_cols = cluster.col.saturating_add(usize::from(cluster.width));
+                        if cluster.grapheme == " " {
+                            continue;
+                        }
+                        let cell_x = rx + (cluster.col as f64) * cell_advance_px;
+                        let span_w = f64::from(cluster.width) * cell_advance_px;
+                        if cell_x + span_w + phys_font_size < clip_x0_f
+                            || cell_x - phys_font_size > clip_x1_f
+                        {
+                            continue;
+                        }
+                        let run = self.get_or_rasterize(style, fg, cluster.grapheme)?;
+                        if run.width == 0 || run.height == 0 {
+                            continue;
+                        }
+                        let dst_origin_x = (cell_x.round() as i64) - i64::from(run.pad_x);
+                        let dst_origin_y =
+                            (y_top_baseline.round() as i64) - i64::from(run.baseline_from_top);
+                        let x_start = dst_origin_x.max(clip_x0);
+                        let x_end = (dst_origin_x + i64::from(run.width)).min(clip_x1);
+                        let y_start = dst_origin_y.max(clip_y0);
+                        let y_end = (dst_origin_y + i64::from(run.height)).min(clip_y1);
+                        if x_end <= x_start || y_end <= y_start {
+                            continue;
+                        }
+                        let src_stride = (run.width as usize) * 4;
+                        let sx_start = (x_start - dst_origin_x) as usize;
+                        let count = (x_end - x_start) as usize;
+                        let dst_x_off = (x_start as usize) * 4;
+                        let src_x_off = sx_start * 4;
+                        let row_bytes = count * 4;
+                        for dy in y_start..y_end {
+                            let sy = (dy - dst_origin_y) as usize;
+                            let src_row = &run.rgba[sy * src_stride + src_x_off..][..row_bytes];
+                            let dst_row =
+                                &mut rgba[(dy as usize) * dst_stride + dst_x_off..][..row_bytes];
+                            blend_premul_span(dst_row, src_row, opaque_dst);
+                        }
+                    }
+
+                    let (underline_rect, strike_rect) =
+                        compute_cell_decoration_rects(CellDecorationParams {
+                            rx,
+                            ry,
+                            rw,
+                            rh,
+                            phys_w,
+                            phys_h,
+                            scale,
+                            ascent,
+                            descent,
+                            total_cols,
+                            cell_advance_px,
+                            style: grid_style,
+                        });
+                    for stroke in [underline_rect, strike_rect].into_iter().flatten() {
+                        fill_rect_solid(
+                            rgba,
+                            phys_w,
+                            (
+                                stroke.x0 as i32,
+                                stroke.y0 as i32,
+                                stroke.x1 as i32,
+                                stroke.y1 as i32,
+                            ),
+                            fg,
+                            opaque_dst,
+                        );
+                    }
+                    continue;
+                }
+
                 let style = TextStyleKey {
-                    phys_size_tenths: (phys_font_size * 10.0).round().max(10.0) as u32,
+                    phys_size_tenths,
                     bold: item.bold,
+                    italic: false,
                     color_rgba: pack_rgba(item.color),
                 };
                 let run = self.get_or_rasterize(style, item.color, &item.text)?;
@@ -2125,7 +2277,7 @@ mod macos_text {
                     ry + run.ascent
                 };
                 let cg_x = match item.align {
-                    TextAlign::Left => rx,
+                    TextAlign::Left | TextAlign::CellGrid(_) => rx,
                     TextAlign::Center => rx + (rw - run.line_width) * 0.5,
                     TextAlign::Right => rx + rw - run.line_width,
                 };
@@ -2133,11 +2285,6 @@ mod macos_text {
                 let dst_origin_x = (cg_x.round() as i64) - i64::from(run.pad_x);
                 let dst_origin_y =
                     (y_top_baseline.round() as i64) - i64::from(run.baseline_from_top);
-
-                let clip_x0 = (rx.floor() as i64).clamp(0, i64::from(phys_w));
-                let clip_y0 = (ry.floor() as i64).clamp(0, i64::from(phys_h));
-                let clip_x1 = ((rx + rw).ceil() as i64).clamp(0, i64::from(phys_w));
-                let clip_y1 = ((ry + rh).ceil() as i64).clamp(0, i64::from(phys_h));
 
                 let x_start = dst_origin_x.max(clip_x0);
                 let x_end = (dst_origin_x + i64::from(run.width)).min(clip_x1);

@@ -530,6 +530,74 @@ impl SceneQuad {
     }
 }
 
+/// Monospace cell-grid styling options for [`TextAlign::CellGrid`].
+///
+/// When active on a [`SceneText`], both `MetalSceneRenderer` and `SceneRasterTarget` rasterize
+/// and cache individual glyph clusters keyed by `(cluster, font_size, bold, italic)` and place
+/// each cluster at exact cell-aligned X coordinates (`x + col * cell_advance`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CellGridStyle {
+    /// Canonicalized `f32::to_bits()` of logical points per terminal column (`> 0.0`).
+    cell_advance_bits: u32,
+    /// Render glyphs with italic styling (`0xProto-Italic` or oblique bold).
+    pub italic: bool,
+    /// SGR 2 faint/dim attribute (reduces foreground opacity cleanly).
+    pub dim: bool,
+    /// SGR 4 underline stroke beneath the baseline.
+    pub underline: bool,
+    /// SGR 9 strikethrough stroke across glyph mid-height.
+    pub strikethrough: bool,
+}
+
+impl CellGridStyle {
+    /// Creates a cell-grid style with `cell_advance` logical points per column.
+    /// Non-finite or non-positive advances canonicalize to `0.0` (renders nothing).
+    #[must_use]
+    pub fn new(cell_advance: f32) -> Self {
+        let bits = if cell_advance.is_finite() && cell_advance > 0.0 {
+            cell_advance.to_bits()
+        } else {
+            0.0_f32.to_bits()
+        };
+        Self {
+            cell_advance_bits: bits,
+            italic: false,
+            dim: false,
+            underline: false,
+            strikethrough: false,
+        }
+    }
+
+    #[must_use]
+    pub const fn cell_advance(self) -> f32 {
+        f32::from_bits(self.cell_advance_bits)
+    }
+
+    #[must_use]
+    pub const fn with_italic(mut self, italic: bool) -> Self {
+        self.italic = italic;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_dim(mut self, dim: bool) -> Self {
+        self.dim = dim;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_underline(mut self, underline: bool) -> Self {
+        self.underline = underline;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_strikethrough(mut self, strikethrough: bool) -> Self {
+        self.strikethrough = strikethrough;
+        self
+    }
+}
+
 /// Horizontal text alignment inside a [`SceneText`] bounding box.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum TextAlign {
@@ -537,6 +605,278 @@ pub enum TextAlign {
     Left,
     Center,
     Right,
+    /// Fixed-width monospace cell-grid terminal run rendered per-glyph at exact cell columns.
+    CellGrid(CellGridStyle),
+}
+
+/// A single cell-aligned grapheme cluster yielded by [`iter_cell_grid_clusters`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CellGridCluster<'a> {
+    pub col: usize,
+    pub width: u16,
+    pub grapheme: &'a str,
+}
+
+const fn is_control_char(ch: char) -> bool {
+    let cp = ch as u32;
+    cp < 0x20 || (cp >= 0x7F && cp <= 0x9F)
+}
+
+const fn is_combining_or_extend(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x0300..=0x036F
+            | 0x1AB0..=0x1AFF
+            | 0x1DC0..=0x1DFF
+            | 0x200B..=0x200F
+            | 0x20D0..=0x20FF
+            | 0xFE00..=0xFE0F
+            | 0xFE20..=0xFE2F
+            | 0x0001_F3FB..=0x0001_F3FF
+            | 0x000E_0100..=0x000E_01EF
+    )
+}
+
+/// Returns the terminal grid column width (`0`, `1`, or `2`) for a Unicode scalar value
+/// aligned with Unicode East Asian Width / `alacritty_terminal` terminal cell placement.
+#[must_use]
+pub const fn terminal_cell_width(ch: char) -> u16 {
+    if is_control_char(ch) || is_combining_or_extend(ch) {
+        return 0;
+    }
+    let cp = ch as u32;
+    if matches!(
+        cp,
+        0x1100..=0x115F
+            | 0x231A..=0x231B
+            | 0x2329..=0x232A
+            | 0x23E9..=0x23EC
+            | 0x23F0
+            | 0x23F3
+            | 0x25FD..=0x25FE
+            | 0x2614..=0x2615
+            | 0x2648..=0x2653
+            | 0x267F
+            | 0x2693
+            | 0x26A1
+            | 0x26AA..=0x26AB
+            | 0x26BD..=0x26BE
+            | 0x26C4..=0x26C5
+            | 0x26CE
+            | 0x26D4
+            | 0x26EA
+            | 0x26F2..=0x26F3
+            | 0x26F5
+            | 0x26FA
+            | 0x26FD
+            | 0x2705
+            | 0x270A..=0x270B
+            | 0x2728
+            | 0x274C
+            | 0x274E
+            | 0x2753..=0x2755
+            | 0x2757
+            | 0x2795..=0x2797
+            | 0x27B0
+            | 0x27BF
+            | 0x2B1B..=0x2B1C
+            | 0x2B50
+            | 0x2B55
+            | 0x2E80..=0x303E
+            | 0x3041..=0x33FF
+            | 0x3400..=0x4DBF
+            | 0x4E00..=0xA4CF
+            | 0xA960..=0xA97F
+            | 0xAC00..=0xD7A3
+            | 0xF900..=0xFAFF
+            | 0xFE10..=0xFE19
+            | 0xFE30..=0xFE6F
+            | 0xFF01..=0xFF60
+            | 0xFFE0..=0xFFE6
+            | 0x0001_F004
+            | 0x0001_F0CF
+            | 0x0001_F18E
+            | 0x0001_F191..=0x0001_F19A
+            | 0x0001_F200..=0x0001_F2FF
+            | 0x0001_F300..=0x0001_F64F
+            | 0x0001_F680..=0x0001_F6FF
+            | 0x0001_F900..=0x0001_F9FF
+            | 0x0001_FA70..=0x0001_FAFF
+            | 0x0002_0000..=0x0002_FFFD
+            | 0x0003_0000..=0x0003_FFFD
+    ) {
+        return 2;
+    }
+    1
+}
+
+/// Zero-allocation iterator splitting a terminal run string into cell-aligned grapheme clusters.
+#[derive(Debug, Clone)]
+pub struct CellGridClusterIter<'a> {
+    text: &'a str,
+    chars: std::iter::Peekable<std::str::CharIndices<'a>>,
+    col: usize,
+}
+
+impl<'a> Iterator for CellGridClusterIter<'a> {
+    type Item = CellGridCluster<'a>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let (base_start, base_ch) = loop {
+            let (idx, ch) = self.chars.next()?;
+            if terminal_cell_width(ch) > 0 {
+                break (idx, ch);
+            }
+        };
+        let width = terminal_cell_width(base_ch);
+        let mut cluster_end = base_start + base_ch.len_utf8();
+
+        while let Some(&(next_idx, next_ch)) = self.chars.peek() {
+            if next_ch == '\u{200D}' {
+                self.chars.next();
+                cluster_end = next_idx + next_ch.len_utf8();
+                if let Some(&(joined_idx, joined_ch)) = self.chars.peek() {
+                    if !is_control_char(joined_ch) {
+                        self.chars.next();
+                        cluster_end = joined_idx + joined_ch.len_utf8();
+                    }
+                }
+            } else if is_combining_or_extend(next_ch) {
+                self.chars.next();
+                cluster_end = next_idx + next_ch.len_utf8();
+            } else {
+                break;
+            }
+        }
+
+        let col = self.col;
+        self.col = self.col.saturating_add(usize::from(width));
+        Some(CellGridCluster {
+            col,
+            width,
+            grapheme: &self.text[base_start..cluster_end],
+        })
+    }
+}
+
+/// Iterates over cell-aligned grapheme clusters in `text`, grouping combining marks,
+/// variation selectors, skin-tone modifiers, and ZWJ sequences onto their base cell.
+#[must_use]
+pub fn iter_cell_grid_clusters(text: &str) -> CellGridClusterIter<'_> {
+    CellGridClusterIter {
+        text,
+        chars: text.char_indices().peekable(),
+        col: 0,
+    }
+}
+
+/// Returns the effective foreground color for a cell-grid text run, applying SGR 2 `dim`
+/// opacity scaling identically across GPU and CPU renderers.
+#[must_use]
+pub const fn effective_cell_color(color: ColorRgba, dim: bool) -> ColorRgba {
+    if !dim {
+        return color;
+    }
+    let scaled = ((color.a as u16) * 140 + 127) / 255;
+    let a = if color.a > 0 && scaled == 0 {
+        1
+    } else {
+        scaled as u8
+    };
+    ColorRgba::rgba(color.r, color.g, color.b, a)
+}
+
+/// Physical-pixel rectangle `(x0, y0, x1, y1)` for a clipped underline or strikethrough stroke.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CellStrokeRect {
+    pub x0: i64,
+    pub y0: i64,
+    pub x1: i64,
+    pub y1: i64,
+}
+
+/// Geometry and font metrics needed to compute cell-grid underline/strikethrough rects.
+#[derive(Debug, Clone, Copy)]
+pub struct CellDecorationParams {
+    pub rx: f64,
+    pub ry: f64,
+    pub rw: f64,
+    pub rh: f64,
+    pub phys_w: u32,
+    pub phys_h: u32,
+    pub scale: f64,
+    pub ascent: f64,
+    pub descent: f64,
+    pub total_cols: usize,
+    pub cell_advance_px: f64,
+    pub style: CellGridStyle,
+}
+
+/// Computes clipped physical-pixel rectangles for optional SGR 4 underline and SGR 9
+/// strikethrough strokes so `MetalSceneRenderer` and `SceneRasterTarget` stay pixel-locked.
+#[must_use]
+pub fn compute_cell_decoration_rects(
+    params: CellDecorationParams,
+) -> (Option<CellStrokeRect>, Option<CellStrokeRect>) {
+    if params.total_cols == 0
+        || (!params.style.underline && !params.style.strikethrough)
+        || !params.cell_advance_px.is_finite()
+        || params.cell_advance_px <= 0.0
+    {
+        return (None, None);
+    }
+
+    let clip_x0 = (params.rx.floor() as i64).clamp(0, i64::from(params.phys_w));
+    let clip_y0 = (params.ry.floor() as i64).clamp(0, i64::from(params.phys_h));
+    let clip_x1 = ((params.rx + params.rw).ceil() as i64).clamp(0, i64::from(params.phys_w));
+    let clip_y1 = ((params.ry + params.rh).ceil() as i64).clamp(0, i64::from(params.phys_h));
+    if clip_x1 <= clip_x0 || clip_y1 <= clip_y0 {
+        return (None, None);
+    }
+
+    let span_x0 = (params.rx.round() as i64).max(clip_x0);
+    let span_x1 = ((params.rx + (params.total_cols as f64) * params.cell_advance_px).round()
+        as i64)
+        .min(clip_x1);
+    if span_x1 <= span_x0 {
+        return (None, None);
+    }
+
+    let line_h = params.ascent + params.descent;
+    let y_top_baseline = if params.rh > line_h {
+        params.ry + (params.rh - line_h) * 0.5 + params.ascent
+    } else {
+        params.ry + params.ascent
+    };
+    let stroke_h = (params.scale.round() as i64).max(1);
+
+    let make_stroke = |raw_y0: i64| -> Option<CellStrokeRect> {
+        let max_y0 = (clip_y1 - stroke_h).max(clip_y0);
+        let y0 = raw_y0.clamp(clip_y0, max_y0);
+        let y1 = (y0 + stroke_h).min(clip_y1);
+        (y1 > y0).then_some(CellStrokeRect {
+            x0: span_x0,
+            y0,
+            x1: span_x1,
+            y1,
+        })
+    };
+
+    let underline = if params.style.underline {
+        let u_y0 = (y_top_baseline + (params.descent * 0.45).max(params.scale)).round() as i64;
+        make_stroke(u_y0)
+    } else {
+        None
+    };
+
+    let strikethrough = if params.style.strikethrough {
+        let s_y0 = (y_top_baseline - params.ascent * 0.35).round() as i64;
+        make_stroke(s_y0)
+    } else {
+        None
+    };
+
+    (underline, strikethrough)
 }
 
 /// Monospace `0xProto` text run rendered inside `(x, y, width, height)` in logical points.
@@ -599,10 +939,66 @@ impl SceneText {
         }
     }
 
+    /// Constructs a cell-grid monospace terminal text run rendered per-glyph at exact cell columns.
+    #[must_use]
+    pub fn cell_grid(
+        id: impl Into<String>,
+        rect: Rect,
+        text: impl Into<String>,
+        font_size: f64,
+        bold: bool,
+        color: ColorRgba,
+        style: CellGridStyle,
+    ) -> Self {
+        Self::new(
+            id,
+            rect,
+            text,
+            font_size,
+            bold,
+            color,
+            TextAlign::CellGrid(style),
+        )
+    }
+
     #[must_use]
     pub const fn with_z_layer(mut self, z_layer: u8) -> Self {
         self.z_layer = z_layer;
         self
+    }
+
+    /// Enables per-glyph cell-grid rendering with `cell_advance` logical points per column,
+    /// preserving any existing [`CellGridStyle`] flags when already in `CellGrid` mode.
+    #[must_use]
+    pub fn with_cell_advance(mut self, cell_advance: f32) -> Self {
+        let updated = match self.align {
+            TextAlign::CellGrid(existing) => CellGridStyle::new(cell_advance)
+                .with_italic(existing.italic)
+                .with_dim(existing.dim)
+                .with_underline(existing.underline)
+                .with_strikethrough(existing.strikethrough),
+            TextAlign::Left | TextAlign::Center | TextAlign::Right => {
+                CellGridStyle::new(cell_advance)
+            }
+        };
+        self.align = TextAlign::CellGrid(updated);
+        self
+    }
+
+    /// Applies a full [`CellGridStyle`] to this text run.
+    #[must_use]
+    pub const fn with_cell_grid(mut self, style: CellGridStyle) -> Self {
+        self.align = TextAlign::CellGrid(style);
+        self
+    }
+
+    /// Returns the active [`CellGridStyle`] when `self.align` is [`TextAlign::CellGrid`].
+    #[must_use]
+    pub const fn cell_grid_style(&self) -> Option<CellGridStyle> {
+        match self.align {
+            TextAlign::CellGrid(style) => Some(style),
+            TextAlign::Left | TextAlign::Center | TextAlign::Right => None,
+        }
     }
 }
 
