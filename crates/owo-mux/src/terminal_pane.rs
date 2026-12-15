@@ -227,8 +227,8 @@ impl TerminalSelection {
     }
 }
 
-/// Terminal screen buffer facade backed by a Seam 1 [`TerminalVt`] engine (`AlacrittyVt`)
-/// with zero `viewport_cache` or `scrollback_cache` shadow mirrors.
+/// Terminal screen buffer facade backed by a Seam 1 [`TerminalVt`] engine (`AlacrittyVt`),
+/// reading visible cells and scrollback on demand directly from the VT grid.
 #[derive(Debug)]
 pub struct Vt100Screen {
     vt: AlacrittyVt,
@@ -632,7 +632,7 @@ impl Vt100Screen {
         self.vt.recent_scrollback_tail(max_lines)
     }
 
-    /// Materializes primary scrollback lines on demand (zero persistent `scrollback_cache` mirror).
+    /// Materializes primary scrollback lines on demand from the VT grid.
     #[must_use]
     pub fn scrollback(&self) -> VecDeque<String> {
         let len = self.vt.scrollback_len();
@@ -693,7 +693,7 @@ impl Vt100Screen {
         Some(out)
     }
 
-    /// Materializes all `rows` visible grid rows on demand (zero persistent `viewport_cache` mirror).
+    /// Materializes all `rows` visible grid rows on demand via [`Self::visit_visible_row`].
     #[must_use]
     pub fn visible_viewport_rows(&self) -> Vec<Vec<TerminalCell>> {
         let rows = usize::from(self.rows());
