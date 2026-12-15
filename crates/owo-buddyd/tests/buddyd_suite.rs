@@ -2772,3 +2772,58 @@ fn ticket_302_min_dwell_setting_applies_and_ignores_bad_values(
     }
     Ok(())
 }
+
+#[test]
+fn ticket_321_mux_event_burst_respects_min_dwell_except_alerts(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let tmp = TempDir::new("ticket_321_mux_burst");
+    let (mut svc, clock) = ticket_302_pincer_service(&tmp, 1_000)?;
+
+    let mut cfg = Map::new();
+    cfg.insert(CONFIG_KEY_QUIP_MIN_DWELL_MS.into(), json!(5_000));
+    let _ = svc.apply_config_map(&cfg)?;
+
+    let non_alert_kinds = [
+        "mux.output_success",
+        "mux.output_ok",
+        "mux.session_closed",
+        "mux.ticket_updated",
+        "mux.prompt_submitted",
+        "mux.action",
+    ];
+    let mut changes = 0usize;
+    let mut prev = ticket_302_bubble(&svc);
+    // 100 non-alert mux events spaced 100ms apart (10s total) with 5s dwell:
+    // quip changes at t=0, t=5s, t=10s -> at most 1 change per dwell window (<= 3 changes).
+    for i in 0..100usize {
+        let kind = non_alert_kinds[i % non_alert_kinds.len()];
+        let _ = svc.observe_log_event(&BrainEvent::new("owo-mux", kind))?;
+        let cur = ticket_302_bubble(&svc);
+        if cur != prev {
+            changes += 1;
+            prev = cur;
+        }
+        clock.advance(100);
+    }
+    assert!(
+        (1..=3).contains(&changes),
+        "10s burst at 5s dwell should change bubble 1..=3 times, got {changes}"
+    );
+    assert!(prev.2.is_some(), "mux.output_success/ok should produce a buddyd quip");
+
+    // Trigger one fresh quip change now that the 5s window has elapsed, then verify
+    // a follow-up non-alert 200ms later stays held back inside the new dwell window...
+    let _ = svc.observe_log_event(&BrainEvent::new("owo-mux", "mux.output_ok"))?;
+    let held_before = ticket_302_bubble(&svc);
+    clock.advance(200);
+    let _ = svc.observe_log_event(&BrainEvent::new("owo-mux", "mux.output_success"))?;
+    assert_eq!(ticket_302_bubble(&svc), held_before);
+
+    // ...while an alert (`mux.output_error`) cuts in immediately.
+    clock.advance(100);
+    let _ = svc.observe_log_event(&BrainEvent::new("owo-mux", "mux.output_error"))?;
+    let alerted = ticket_302_bubble(&svc);
+    assert_ne!(alerted, held_before, "mux.output_error alert must cut through min dwell");
+    assert!(alerted.2.is_some());
+    Ok(())
+}

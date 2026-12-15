@@ -22,13 +22,10 @@ use owo_mux::render_target::{
 };
 #[cfg(feature = "embedded-fun-assets")]
 use owo_mux::right_panel::SpeakStatus;
-use owo_mux::right_panel::{
-    AgentLogKind, AgentLogLine, ContextualAgentState, RightPanelState, RightPanelTab,
-};
+use owo_mux::right_panel::{RightPanelState, RightPanelTab};
 use owo_mux::runtime_bridge::MuxRuntime;
 use owo_mux::settings_view::{SettingWidget, SettingsError, SettingsViewState};
 use owo_mux::shell::{BoringShell, LivePluginSlot, LiveRemoteHostSlot, PtyShellAction};
-use owo_mux::text_editor::TextEditor;
 use owo_mux::DisplayMode;
 use serde_json::{json, Map, Value};
 
@@ -374,46 +371,6 @@ fn right_panel_files_tab_preview_and_contextual_agent_mode() -> TestResult {
     let png = encode_rgba_png(frame.width, frame.height, &frame.rgba_pixels)?;
     assert_valid_png(&png);
 
-    // Contextual Agent mode replaces the 3-tab bar cleanly.
-    panel.ctx_agent = Some(ContextualAgentState {
-        session_name: "owo-hardware".into(),
-        monogram: "HW".into(),
-        buddy_id: "owo_bot".into(),
-        readout: "HID 3-key · TX 14 / RX 14".into(),
-        draft: TextEditor::new(),
-        logs: vec![
-            AgentLogLine {
-                kind: AgentLogKind::Sys,
-                text: "[ctx] linked to owo-hw-broker.sock".into(),
-            },
-            AgentLogLine {
-                kind: AgentLogKind::Ok,
-                text: "[OK] 250ms settle active".into(),
-            },
-        ],
-    });
-    let mut ctx_scene = RenderScene::new(
-        340,
-        840,
-        1.0,
-        fun.tokens.bg,
-        "pixel-biome",
-        DisplayMode::Fun,
-    );
-    let mut ctx_hits = Vec::new();
-    panel.append_right_panel_scene(8.0, 8.0, 316.0, 820.0, &fun, &mut ctx_scene, &mut ctx_hits);
-    assert!(find_rect(&ctx_hits, "right_tab_tickets").is_none());
-    assert!(find_rect(&ctx_hits, "ctx_agent_input").is_some());
-    assert!(ctx_scene
-        .texts
-        .iter()
-        .any(|t| t.text == "owo-hardware agent"));
-    #[cfg(feature = "embedded-fun-assets")]
-    assert!(ctx_scene
-        .sprites
-        .iter()
-        .any(|s| s.id == "right_ctx_agent_buddy"));
-
     Ok(())
 }
 
@@ -606,7 +563,7 @@ fn overgrown_wire_inspector_ingests_scrubs_and_renders_replay_thumb() -> TestRes
     assert!(has_modal_ornaments(&scene));
     assert!(find_rect(&hits, "monitor_close").is_some());
     assert!(find_rect(&hits, "wire_toggle_pause").is_some());
-    assert!(find_rect(&hits, "wire_add_frame").is_some());
+    assert!(find_rect(&hits, "wire_add_frame").is_none());
     assert!(find_rect(&hits, "wire_replay_prev").is_some());
     assert!(find_rect(&hits, "wire_replay_track").is_some());
     assert!(find_rect(&hits, "wire_replay_next").is_some());
@@ -2425,11 +2382,12 @@ fn ticket_144_wire_scroll_omitted_pace_box_and_clean_live_replay() -> TestResult
         "live monitor without agent telemetry must emit zero monitor_pace texts"
     );
 
-    // 2. Wire Inspector scrolls cleanly beyond 6 rows via InjectEvent::Scroll and clamps at bounds.
+    // 2. Wire Inspector scales visible rows dynamically from viewport height and scrolls cleanly.
     let clock = ManualClock::new(10_000);
     let mut shell = BoringShell::with_v16_live_workspace(None, None);
     let _ = shell.monitor_wire_mut().on_cmd_m(true);
-    for idx in 1..=12u64 {
+    let total_frames = 20u64;
+    for idx in 1..=total_frames {
         shell.monitor_wire_mut().record_wire_frame(
             10_000 + idx,
             "owo-mux",
@@ -2451,17 +2409,18 @@ fn ticket_144_wire_scroll_omitted_pace_box_and_clean_live_replay() -> TestResult
     };
 
     let (scene0, _) = shell.build_scene(DEFAULT_CAPTURE_WIDTH, DEFAULT_CAPTURE_HEIGHT, 1.0, 10_050)?;
-    assert_eq!(
-        visible_wire_rows(&scene0),
-        vec![
-            "wire_row_12",
-            "wire_row_11",
-            "wire_row_10",
-            "wire_row_9",
-            "wire_row_8",
-            "wire_row_7",
-        ]
+    let rows0 = visible_wire_rows(&scene0);
+    let visible_count = rows0.len();
+    assert!(
+        visible_count > 6 && visible_count < total_frames as usize,
+        "1440x900 viewport should dynamically fit more than 6 rows (got {visible_count})"
     );
+    let expected_slice = |offset: usize| -> Vec<String> {
+        (0..visible_count)
+            .map(|i| format!("wire_row_{}", total_frames as usize - offset - i))
+            .collect()
+    };
+    assert_eq!(rows0, expected_slice(0));
 
     let scroll_down = |dy: f64| InjectBatchParams {
         surface: Some("mux".into()),
@@ -2478,34 +2437,18 @@ fn ticket_144_wire_scroll_omitted_pace_box_and_clean_live_replay() -> TestResult
     assert_eq!(res.dispatched[0].action, "scroll:wire_inspector=3");
     assert_eq!(shell.monitor_wire().wire_scroll_offset(), 3);
     let (scene1, _) = shell.build_scene(DEFAULT_CAPTURE_WIDTH, DEFAULT_CAPTURE_HEIGHT, 1.0, 10_060)?;
-    assert_eq!(
-        visible_wire_rows(&scene1),
-        vec![
-            "wire_row_9",
-            "wire_row_8",
-            "wire_row_7",
-            "wire_row_6",
-            "wire_row_5",
-            "wire_row_4",
-        ]
-    );
+    assert_eq!(visible_wire_rows(&scene1), expected_slice(3));
 
-    // Clamp at max bound (12 - 6 = 6).
+    // Clamp at max bound (total_frames - visible_count).
+    let max_offset = total_frames as usize - visible_count;
     let res_max = shell.inject_batch(&scroll_down(-24.0), &clock)?;
-    assert_eq!(res_max.dispatched[0].action, "scroll:wire_inspector=6");
-    assert_eq!(shell.monitor_wire().wire_scroll_offset(), 6);
-    let (scene2, _) = shell.build_scene(DEFAULT_CAPTURE_WIDTH, DEFAULT_CAPTURE_HEIGHT, 1.0, 10_070)?;
     assert_eq!(
-        visible_wire_rows(&scene2),
-        vec![
-            "wire_row_6",
-            "wire_row_5",
-            "wire_row_4",
-            "wire_row_3",
-            "wire_row_2",
-            "wire_row_1",
-        ]
+        res_max.dispatched[0].action,
+        format!("scroll:wire_inspector={max_offset}")
     );
+    assert_eq!(shell.monitor_wire().wire_scroll_offset(), max_offset);
+    let (scene2, _) = shell.build_scene(DEFAULT_CAPTURE_WIDTH, DEFAULT_CAPTURE_HEIGHT, 1.0, 10_070)?;
+    assert_eq!(visible_wire_rows(&scene2), expected_slice(max_offset));
 
     // Clamp back at 0 on scroll up.
     let res_min = shell.inject_batch(&scroll_down(24.0), &clock)?;

@@ -112,20 +112,19 @@ fn habitat_walk_hop_wander_and_reduce_motion_freeze() -> TestResult {
 }
 
 #[test]
-fn habitat_click_buddy_cycles_all_16_and_bubble_jumps_or_nudges() -> TestResult {
+fn habitat_click_buddy_cycles_all_16_and_bubble_jumps_without_local_quip_synthesis() -> TestResult {
     let mut rail = LeftRailState::with_v16_demo_sessions();
     rail.set_habitat_biome("sakura-shrine");
 
-    // Clicking buddy 16 times visits every single species in ALL_BUDDIES with biome-aware reaction.
+    // Clicking buddy 16 times visits every single species in ALL_BUDDIES without synthesizing
+    // local bubble text (`buddyd` is the sole bubble author, #321).
     let mut visited = HashSet::new();
     for _ in 0..ALL_BUDDIES.len() {
         rail.habitat_click_buddy();
         visited.insert(rail.habitat().helper_buddy_idx);
         assert!(
-            rail.habitat()
-                .thought
-                .contains(rail.habitat().helper_buddy_id()),
-            "buddy reaction thought should reference active buddy"
+            rail.habitat().bubble().text.is_none(),
+            "local buddy click must not synthesize bubble text"
         );
     }
     assert_eq!(visited.len(), ALL_BUDDIES.len());
@@ -134,14 +133,13 @@ fn habitat_click_buddy_cycles_all_16_and_bubble_jumps_or_nudges() -> TestResult 
     rail.tick_habitat(240, false, true);
     assert!(rail.habitat().is_alert);
     assert_eq!(rail.habitat().alert_session_id.as_deref(), Some("prod-api"));
-    assert_eq!(rail.habitat().thought, "prod-api needs you!");
     assert_eq!(rail.active_session_id(), "mux-dev");
 
     let jumped = rail.habitat_click_bubble();
     assert_eq!(jumped.as_deref(), Some("prod-api"));
     assert_eq!(rail.active_session_id(), "prod-api");
 
-    // Once alert clears, tick updates thought to recovery message and bubble click nudges helper.
+    // Once alert clears, tick clears alert without synthesizing a local bubble; bubble click returns None.
     let mut clear = rail.sessions().to_vec();
     for s in &mut clear {
         s.status = SessionStatus::Running;
@@ -152,12 +150,11 @@ fn habitat_click_buddy_cycles_all_16_and_bubble_jumps_or_nudges() -> TestResult 
     rail.tick_habitat(480, false, true);
     assert!(!rail.habitat().is_alert);
     assert!(rail.habitat().alert_session_id.is_none());
-    assert_eq!(rail.habitat().thought, "all agents clear!");
+    assert!(rail.habitat().bubble().text.is_none());
 
-    let before_nudge = rail.habitat().thought.clone();
     let nudge_res = rail.habitat_click_bubble();
     assert!(nudge_res.is_none());
-    assert_ne!(rail.habitat().thought, before_nudge);
+    assert!(rail.habitat().bubble().text.is_none());
 
     Ok(())
 }

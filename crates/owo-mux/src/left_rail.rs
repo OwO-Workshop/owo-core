@@ -18,8 +18,9 @@ use crate::px_icon::{
 };
 use crate::render_target::{
     push_pixel_scrollbar, ColorRgba, PixelScrollbarParams, Rect, RenderScene, SceneGlow, SceneQuad,
-    SceneSprite, SceneText, TextAlign, Z_PANEL,
+    SceneText, TextAlign, Z_PANEL,
 };
+use crate::right_panel::is_light_theme;
 use crate::text_editor::{clamp_utf8_cursor, TextEditor};
 use crate::{resolve_display_mode, DisplayMode};
 
@@ -278,6 +279,16 @@ pub fn resolve_habitat_hat(hat: BuddyHat, biome_id: &str, buddy_gear_enabled: bo
     }
 }
 
+/// Single authoritative speech bubble, pose, and marker store fed exclusively by `owo-buddyd`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct BuddyBubble {
+    pub text: Option<String>,
+    pub pose: Option<String>,
+    pub animation: Option<String>,
+    pub marker: Option<String>,
+    pub sleeping: bool,
+}
+
 /// Interactive living Habitat Diorama state (`prototype-16.html` lines 10454-10689).
 #[derive(Debug, Clone, PartialEq)]
 pub struct HabitatState {
@@ -289,7 +300,7 @@ pub struct HabitatState {
     helper_buddy_override: Option<String>,
     pub hat: BuddyHat,
     pub accessory: BuddyAccessory,
-    pub thought: String,
+    pub bubble: BuddyBubble,
     pub is_alert: bool,
     pub alert_session_id: Option<String>,
     pub last_tick_ms: u64,
@@ -297,14 +308,11 @@ pub struct HabitatState {
     pub left_prop: HabitatPropFsmView,
     pub right_prop: HabitatPropFsmView,
     ambient: BuddyAmbientProjection,
-    ambient_quip_until_ms: Option<u64>,
-    last_ambient_quip: Option<String>,
     biome_id: String,
     step_phase: u8,
     react_ticks: u8,
     react_accum_ms: u64,
     wander_seq: u32,
-    dialogue_idx: usize,
 }
 
 impl Default for HabitatState {
@@ -318,7 +326,7 @@ impl Default for HabitatState {
             helper_buddy_override: None,
             hat: BuddyHat::Auto,
             accessory: BuddyAccessory::None,
-            thought: Self::biome_thought("ancient-temple").to_owned(),
+            bubble: BuddyBubble::default(),
             is_alert: false,
             alert_session_id: None,
             last_tick_ms: 0,
@@ -326,14 +334,11 @@ impl Default for HabitatState {
             left_prop: HabitatPropFsmView::default(),
             right_prop: HabitatPropFsmView::default(),
             ambient: BuddyAmbientProjection::default(),
-            ambient_quip_until_ms: None,
-            last_ambient_quip: None,
             biome_id: "ancient-temple".to_owned(),
             step_phase: 0,
             react_ticks: 0,
             react_accum_ms: 0,
             wander_seq: 0,
-            dialogue_idx: 0,
         }
     }
 }
@@ -346,7 +351,17 @@ impl HabitatState {
         (self.x - self.target_x).abs() > 0.5
             || self.hop_y.abs() > 0.1
             || self.react_ticks > 0
-            || self.thought.chars().count() > HABITAT_BUBBLE_MAX_FIT_CHARS
+            || self
+                .bubble
+                .text
+                .as_deref()
+                .is_some_and(|t| t.chars().count() > HABITAT_BUBBLE_MAX_FIT_CHARS)
+    }
+
+    /// Returns the single authoritative `owo-buddyd` bubble store.
+    #[must_use]
+    pub const fn bubble(&self) -> &BuddyBubble {
+        &self.bubble
     }
 
     /// Returns the latest live `owo-buddyd` `buddy.ambient` projection.
@@ -1140,7 +1155,23 @@ pub struct LeftRailState {
 
 impl Default for LeftRailState {
     fn default() -> Self {
-        Self::default_seeded()
+        Self {
+            folders: Vec::new(),
+            sessions: Vec::new(),
+            active_session_id: String::new(),
+            inline_edit: None,
+            habitat: HabitatState::default(),
+            dragged_session_id: None,
+            drop_target: None,
+            optional_folders: true,
+            cmd_held: false,
+            pressed_key: None,
+            keycap_tap_state: None,
+            scroll_offset_px: 0.0,
+            next_session_seq: 1,
+            next_folder_seq: 1,
+            dissolved_folder_ids: Vec::new(),
+        }
     }
 }
 
@@ -1215,7 +1246,6 @@ impl LeftRailState {
             active_session_id: "mux-dev".into(),
             inline_edit: None,
             habitat: HabitatState {
-                thought: "owo-spec needs you!".into(),
                 is_alert: true,
                 alert_session_id: Some("spec-ci".into()),
                 ..HabitatState::default()
@@ -1351,7 +1381,6 @@ impl LeftRailState {
             active_session_id: "mux-dev".into(),
             inline_edit: None,
             habitat: HabitatState {
-                thought: "prod-api needs you!".into(),
                 is_alert: true,
                 alert_session_id: Some("prod-api".into()),
                 ..HabitatState::default()
@@ -1656,22 +1685,22 @@ impl LeftRailState {
                 .any(|s| s.status == SessionStatus::NeedsAttention || s.is_disconnected());
         let pose = if is_alert {
             BuddyPose::Waving
-        } else if self.habitat.ambient.sleeping
-            || self.habitat.ambient.animation.as_deref() == Some("snoozing")
-            || self.habitat.ambient.pose.as_deref() == Some("snoozing")
+        } else if self.habitat.bubble.sleeping
+            || self.habitat.bubble.animation.as_deref() == Some("snoozing")
+            || self.habitat.bubble.pose.as_deref() == Some("snoozing")
         {
             BuddyPose::Snoozing
-        } else if self.habitat.ambient.animation.as_deref() == Some("alarmed")
-            || self.habitat.ambient.pose.as_deref() == Some("alarmed")
+        } else if self.habitat.bubble.animation.as_deref() == Some("alarmed")
+            || self.habitat.bubble.pose.as_deref() == Some("alarmed")
         {
             BuddyPose::Alarmed
         } else if self.habitat.react_ticks > 0
             || matches!(
-                self.habitat.ambient.animation.as_deref(),
+                self.habitat.bubble.animation.as_deref(),
                 Some("waving" | "celebrate")
             )
             || matches!(
-                self.habitat.ambient.pose.as_deref(),
+                self.habitat.bubble.pose.as_deref(),
                 Some("happy" | "excited" | "reacting")
             )
         {
@@ -1695,10 +1724,10 @@ impl LeftRailState {
                 .any(|s| s.status == SessionStatus::NeedsAttention || s.is_disconnected());
         if is_alert {
             BuddyBadge::AlertBang
-        } else if self.habitat.ambient.sleeping {
+        } else if self.habitat.bubble.sleeping {
             BuddyBadge::SleepZz
         } else {
-            match self.habitat.ambient.marker.as_deref() {
+            match self.habitat.bubble.marker.as_deref() {
                 Some("zzz") => BuddyBadge::SleepZz,
                 Some("alert" | "warn" | "!") => BuddyBadge::AlertBang,
                 Some("error" | "question" | "?") => BuddyBadge::AlarmQuestion,
@@ -1709,31 +1738,22 @@ impl LeftRailState {
         }
     }
 
-    /// Triggers an immediate local habitat reaction pulse (pose, animation, marker, and bubble
-    /// text) before the async `owo-buddyd` response arrives over `owod.sock`.
-    pub fn pulse_habitat_reaction(
-        &mut self,
-        pose: &str,
-        animation: &str,
-        marker: Option<&str>,
-        quip: &str,
-        now_ms: u64,
-    ) {
-        self.habitat.ambient.pose = Some(pose.to_owned());
-        self.habitat.ambient.animation = Some(animation.to_owned());
-        self.habitat.ambient.marker = marker.map(str::to_owned);
-        let trimmed = quip.trim();
-        if !trimmed.is_empty() {
-            self.habitat.ambient.quip = Some(trimmed.to_owned());
-            // Clear `last_ambient_quip` so the authoritative `owo-buddyd` reply always refreshes.
-            self.habitat.last_ambient_quip = None;
-            self.habitat.ambient_quip_until_ms =
-                Some(now_ms.saturating_add(AMBIENT_QUIP_TTL_MS));
-            if !self.habitat.is_alert && !self.habitat.ambient.sleeping {
-                self.habitat.thought = trimmed.to_owned();
-                self.habitat.react_ticks = 4;
-                self.habitat.react_accum_ms = 0;
-            }
+    /// Updates the single [`BuddyBubble`] store from an authoritative `owo-buddyd` `buddy.ask`
+    /// response (never synthesizing local fallback text when empty).
+    pub fn apply_buddy_ask_bubble(&mut self, pose: &str, quip: &str) {
+        let pose = pose.trim();
+        if !pose.is_empty() {
+            let lower = pose.to_ascii_lowercase();
+            let sleeping = lower == "snoozing";
+            self.habitat.bubble.pose = Some(lower.clone());
+            self.habitat.bubble.sleeping = sleeping;
+            self.habitat.ambient.pose = Some(lower);
+            self.habitat.ambient.sleeping = sleeping;
+        }
+        let quip = quip.trim();
+        if !quip.is_empty() {
+            self.habitat.bubble.text = Some(quip.to_owned());
+            self.habitat.ambient.quip = Some(quip.to_owned());
         }
     }
 
@@ -1746,20 +1766,13 @@ impl LeftRailState {
         &mut self.habitat
     }
 
-    /// Updates the habitat's active biome context and emits a biome-aware reaction when the biome
-    /// actually changes (preserving any active `buddy.ambient` quip on unchanged config syncs).
+    /// Updates the habitat's active biome context (bubble text remains owned solely by `owo-buddyd`).
     pub fn set_habitat_biome(&mut self, biome_id: &str) {
-        let changed = self.habitat.biome_id != biome_id;
-        if changed {
+        if self.habitat.biome_id != biome_id {
             self.habitat.left_prop = HabitatPropFsmView::default();
             self.habitat.right_prop = HabitatPropFsmView::default();
             self.habitat.biome_id = biome_id.to_owned();
-        }
-        if !self.habitat.is_alert && (changed || self.habitat.thought.is_empty()) {
-            self.habitat.thought = HabitatState::biome_thought(biome_id).to_owned();
-            if changed {
-                self.habitat.react_ticks = 4;
-            }
+            self.habitat.react_ticks = 4;
         }
     }
 
@@ -1772,32 +1785,14 @@ impl LeftRailState {
             .sessions
             .iter()
             .find(|s| s.status == SessionStatus::NeedsAttention || s.is_disconnected())
-            .map(|s| (s.id.clone(), s.name.clone()));
+            .map(|s| s.id.clone());
 
-        if let Some((sid, name)) = alert {
+        if let Some(sid) = alert {
             self.habitat.is_alert = true;
             self.habitat.alert_session_id = Some(sid);
-            self.habitat.thought = format!("{name} needs you!");
         } else if self.habitat.is_alert {
             self.habitat.is_alert = false;
             self.habitat.alert_session_id = None;
-            self.habitat.thought = "all agents clear!".to_owned();
-        }
-
-        if let Some(until_ms) = self.habitat.ambient_quip_until_ms {
-            if now_ms >= until_ms {
-                self.habitat.ambient_quip_until_ms = None;
-                let matches_active_quip = self.habitat.last_ambient_quip.as_deref()
-                    == Some(self.habitat.thought.as_str())
-                    || self.habitat.ambient.quip.as_deref() == Some(self.habitat.thought.as_str());
-                if !self.habitat.is_alert && matches_active_quip {
-                    self.habitat.thought = if self.habitat.ambient.sleeping {
-                        "zzz...".to_owned()
-                    } else {
-                        HabitatState::biome_thought(&self.habitat.biome_id).to_owned()
-                    };
-                }
-            }
         }
 
         if reduce_motion {
@@ -1879,14 +1874,6 @@ impl LeftRailState {
                     self.habitat.target_x = chosen;
                     self.habitat.facing_right = chosen >= self.habitat.x;
                     self.habitat.next_wander_ms = now_ms.saturating_add(2_400);
-                    let quip_active = self
-                        .habitat
-                        .ambient_quip_until_ms
-                        .is_some_and(|u| now_ms < u);
-                    if !self.habitat.is_alert && !quip_active {
-                        self.habitat.thought =
-                            HabitatState::biome_thought(&self.habitat.biome_id).to_owned();
-                    }
                 }
             }
         }
@@ -1906,13 +1893,10 @@ impl LeftRailState {
         self.habitat.react_accum_ms = 0;
         self.habitat.hop_y = -3.0;
         self.habitat.next_wander_ms = self.habitat.last_tick_ms.saturating_add(3_200);
-        if !self.habitat.is_alert {
-            self.habitat.thought = "on my way!".to_owned();
-        }
     }
 
-    /// Walks the habitat helper toward the left or right alcove prop, sets the biome-specific prop
-    /// quip, and toggles local prop reaction state while returning the prop metadata for `owo-buddyd`.
+    /// Walks the habitat helper toward the left or right alcove prop and toggles local prop
+    /// reaction state while returning the prop metadata for `owo-buddyd`.
     pub fn habitat_click_prop(&mut self, side: HabitatPropSide) -> HabitatPropMeta {
         let meta = HabitatState::biome_prop(&self.habitat.biome_id, side);
         let target = match side {
@@ -1925,9 +1909,6 @@ impl LeftRailState {
         self.habitat.react_accum_ms = 0;
         self.habitat.hop_y = -3.0;
         self.habitat.next_wander_ms = self.habitat.last_tick_ms.saturating_add(3_200);
-        if !self.habitat.is_alert {
-            self.habitat.thought = meta.quip.to_owned();
-        }
         let slot = match side {
             HabitatPropSide::Left => &mut self.habitat.left_prop,
             HabitatPropSide::Right => &mut self.habitat.right_prop,
@@ -1962,18 +1943,12 @@ impl LeftRailState {
             HabitatPropSide::Left => &mut self.habitat.left_prop,
             HabitatPropSide::Right => &mut self.habitat.right_prop,
         };
-        let state_changed = slot.state != state || transitions > slot.transitions;
         slot.prop_id = prop_id.to_owned();
         slot.state = state.to_owned();
         slot.animation = animation.to_owned();
         slot.quip = quip.filter(|q| !q.trim().is_empty()).map(str::to_owned);
         slot.active = active;
         slot.transitions = transitions;
-        if state_changed && !self.habitat.is_alert {
-            if let Some(q) = quip.map(str::trim).filter(|q| !q.is_empty()) {
-                self.habitat.thought = q.to_owned();
-            }
-        }
     }
 
     /// Projects `buddy.ambient.prop_states` JSON objects from `owo-buddyd` into habitat prop slots.
@@ -2051,6 +2026,7 @@ impl LeftRailState {
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
+            self.habitat.bubble.pose = Some(pose.to_owned());
             self.habitat.ambient.pose = Some(pose.to_owned());
         }
         if let Some(anim) = obj
@@ -2059,15 +2035,18 @@ impl LeftRailState {
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
+            self.habitat.bubble.animation = Some(anim.to_owned());
             self.habitat.ambient.animation = Some(anim.to_owned());
         }
         if obj.contains_key("marker") {
-            self.habitat.ambient.marker = obj
+            let marker = obj
                 .get("marker")
                 .and_then(serde_json::Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned);
+            self.habitat.bubble.marker.clone_from(&marker);
+            self.habitat.ambient.marker = marker;
         }
         if let Some(brain) = obj
             .get("brain")
@@ -2081,6 +2060,7 @@ impl LeftRailState {
             self.apply_ambient_stats_value(stats_val);
         }
         if let Some(sleeping) = obj.get("sleeping").and_then(serde_json::Value::as_bool) {
+            self.habitat.bubble.sleeping = sleeping;
             self.habitat.ambient.sleeping = sleeping;
         }
         if obj.contains_key("model_loaded") {
@@ -2108,6 +2088,7 @@ impl LeftRailState {
             self.apply_ambient_prop_states(prop_states);
         }
 
+        let _ = now_ms;
         let mut fresh_quip = None;
         if obj.contains_key("quip") {
             let next_quip = obj
@@ -2116,42 +2097,32 @@ impl LeftRailState {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned);
-            if next_quip != self.habitat.last_ambient_quip {
-                self.habitat.last_ambient_quip.clone_from(&next_quip);
+            if next_quip != self.habitat.bubble.text {
+                self.habitat.bubble.text.clone_from(&next_quip);
                 self.habitat.ambient.quip.clone_from(&next_quip);
                 if let Some(q) = next_quip {
-                    self.habitat.ambient_quip_until_ms =
-                        Some(now_ms.saturating_add(AMBIENT_QUIP_TTL_MS));
-                    if !self.habitat.is_alert {
-                        self.habitat.thought.clone_from(&q);
-                        if !self.habitat.ambient.sleeping {
-                            self.habitat.react_ticks = 4;
-                            self.habitat.react_accum_ms = 0;
-                        }
+                    if !self.habitat.is_alert && !self.habitat.bubble.sleeping {
+                        self.habitat.react_ticks = 4;
+                        self.habitat.react_accum_ms = 0;
                     }
                     fresh_quip = Some(q);
-                } else {
-                    self.habitat.ambient_quip_until_ms = None;
                 }
             }
         }
         fresh_quip
     }
 
-    /// Cycles the habitat helper through all 16 [`ALL_BUDDIES`] with a biome-aware reaction thought.
+    /// Cycles the habitat helper through all 16 [`ALL_BUDDIES`].
     pub fn habitat_click_buddy(&mut self) {
         self.habitat.helper_buddy_override = None;
         self.habitat.helper_buddy_idx = (self.habitat.helper_buddy_idx + 1) % ALL_BUDDIES.len();
-        let spec = ALL_BUDDIES[self.habitat.helper_buddy_idx];
-        let biome_quip = HabitatState::biome_thought(&self.habitat.biome_id);
         self.habitat.react_ticks = 6;
         self.habitat.react_accum_ms = 0;
         self.habitat.hop_y = -5.0;
-        self.habitat.thought = format!("{}: {biome_quip}", spec.id);
     }
 
     /// Jumps to a waiting/disconnected session when alert (returning `Some(session_id)`),
-    /// or nudges the helper buddy with a fresh thought and returns `None`.
+    /// or hops the helper buddy and returns `None`.
     pub fn habitat_click_bubble(&mut self) -> Option<String> {
         let id = self.habitat_bubble_target()?;
         self.select_session(&id);
@@ -2180,20 +2151,6 @@ impl LeftRailState {
             return Some(id);
         }
 
-        let biome_quip = HabitatState::biome_thought(&self.habitat.biome_id);
-        let pool = [
-            biome_quip,
-            "all systems cozy!",
-            "ready to ship!",
-            "builds looking green!",
-        ];
-        self.habitat.dialogue_idx = (self.habitat.dialogue_idx + 1) % pool.len();
-        let next_quip = pool[self.habitat.dialogue_idx];
-        self.habitat.thought = if next_quip == self.habitat.thought {
-            pool[(self.habitat.dialogue_idx + 1) % pool.len()].to_owned()
-        } else {
-            next_quip.to_owned()
-        };
         self.habitat.react_ticks = 4;
         self.habitat.hop_y = -3.0;
         None
@@ -3083,1237 +3040,6 @@ impl LeftRailState {
         ensure_folder_in(&mut self.folders, folder_name)
     }
 
-    /// Builds canonical Left Rail quads (`92px` status strip, folders, `62px` session tiles,
-    /// and `4x2` keybar with twin `3x2` pixel pips on `Cmd+K`, `Cmd+N`, `Cmd+M`).
-    #[must_use]
-    pub fn build_quads(
-        &self,
-        left_w: f64,
-        top_y: f64,
-        content_h: f64,
-        theme: &ResolvedTheme,
-        auth_open: bool,
-        settings_open: bool,
-    ) -> Vec<SceneQuad> {
-        if !left_w.is_finite()
-            || !top_y.is_finite()
-            || !content_h.is_finite()
-            || left_w <= 0.0
-            || content_h <= 0.0
-        {
-            return Vec::new();
-        }
-        let t = &theme.tokens;
-        let is_fun = theme.mode == DisplayMode::Fun;
-        let frame_border = if is_fun { t.border_px.max(2.0) } else { 1.0 };
-        let pad_x = 10.0;
-        let inner_w = (left_w - pad_x * 2.0).max(16.0);
-        let keybar_h = 7.0 + (KEYBAR_ROWS as f64) * KEYCAP_HEIGHT + KEYCAP_GAP + 6.0;
-        let keybar_y = (top_y + content_h - keybar_h - 8.0).max(top_y + STATUS_STRIP_HEIGHT + 8.0);
-
-        let mut quads = vec![
-            SceneQuad::new(
-                "left_rail",
-                "chrome",
-                0.0,
-                top_y,
-                left_w,
-                content_h,
-                t.panel,
-            )
-            .with_border(t.border, frame_border)
-            .with_shadow(t.shadow_dx, t.shadow_dy, t.shadow_alpha),
-            SceneQuad::new(
-                "left_rail_border",
-                "decoration",
-                left_w - 1.0,
-                top_y,
-                1.0,
-                content_h,
-                t.border,
-            ),
-            // Exact 92px Workspace Status Strip (Boring habitat replacement)
-            SceneQuad::new(
-                "status_strip",
-                "status_strip",
-                0.0,
-                top_y,
-                left_w,
-                STATUS_STRIP_HEIGHT,
-                t.panel_2,
-            )
-            .with_border(t.border, 2.0),
-            SceneQuad::new(
-                "status_strip_border",
-                "decoration",
-                0.0,
-                top_y + STATUS_STRIP_HEIGHT - 2.0,
-                left_w,
-                2.0,
-                t.border,
-            ),
-            // Crisp Boring status strip header & 2x2 telemetry cells
-            SceneQuad::new(
-                "status_strip_title",
-                "decoration",
-                12.0,
-                top_y + 10.0,
-                108.0,
-                6.0,
-                t.accent,
-            ),
-            SceneQuad::new(
-                "status_strip_badge",
-                "decoration",
-                left_w - 84.0,
-                top_y + 8.0,
-                72.0,
-                12.0,
-                t.surface,
-            ),
-            SceneQuad::new(
-                "status_strip_kv_0",
-                "decoration",
-                12.0,
-                top_y + 30.0,
-                (left_w - 32.0) * 0.5,
-                16.0,
-                t.surface,
-            ),
-            SceneQuad::new(
-                "status_strip_kv_1",
-                "decoration",
-                20.0 + (left_w - 32.0) * 0.5,
-                top_y + 30.0,
-                (left_w - 32.0) * 0.5,
-                16.0,
-                t.surface,
-            ),
-            SceneQuad::new(
-                "status_strip_kv_2",
-                "decoration",
-                12.0,
-                top_y + 52.0,
-                (left_w - 32.0) * 0.5,
-                16.0,
-                t.surface,
-            ),
-            SceneQuad::new(
-                "status_strip_kv_3",
-                "decoration",
-                20.0 + (left_w - 32.0) * 0.5,
-                top_y + 52.0,
-                (left_w - 32.0) * 0.5,
-                16.0,
-                t.surface,
-            ),
-            SceneQuad::new(
-                "status_strip_ok_pip",
-                "decoration",
-                18.0,
-                top_y + 57.0,
-                6.0,
-                6.0,
-                t.ok,
-            ),
-            SceneQuad::new(
-                "status_strip_foot",
-                "decoration",
-                12.0,
-                top_y + 76.0,
-                left_w - 24.0,
-                6.0,
-                t.muted,
-            ),
-        ];
-
-        // Ungrouped top-level sessions + Folders + 62px `<host> · <workspace>` session tiles
-        let list_top = top_y + STATUS_STRIP_HEIGHT + 8.0;
-        let list_bottom = keybar_y - 6.0;
-        let mut cursor_y = list_top;
-        let folder_hdr_h = 22.0;
-
-        let push_boring_tile = |quads: &mut Vec<SceneQuad>, sess: &SessionItem, y: f64| {
-            let is_active = sess.id == self.active_session_id;
-            let tile_bg = if is_active { t.panel } else { t.panel_2 };
-            quads.push(
-                SceneQuad::new(
-                    format!("session_tile_{}", sess.id),
-                    "session_tile",
-                    pad_x,
-                    y,
-                    inner_w,
-                    SESSION_TILE_HEIGHT,
-                    tile_bg,
-                )
-                .with_border(if is_active { t.accent } else { t.border }, 1.0),
-            );
-            if is_active {
-                quads.push(SceneQuad::new(
-                    format!("session_active_bar_{}", sess.id),
-                    "decoration",
-                    pad_x,
-                    y,
-                    3.0,
-                    SESSION_TILE_HEIGHT,
-                    t.accent,
-                ));
-            }
-            quads.push(
-                SceneQuad::new(
-                    format!("session_mono_{}", sess.id),
-                    "decoration",
-                    pad_x + 8.0,
-                    y + 12.0,
-                    38.0,
-                    38.0,
-                    t.surface,
-                )
-                .with_border(t.border, 1.0),
-            );
-            quads.push(SceneQuad::new(
-                format!("session_pip_{}", sess.id),
-                "decoration",
-                pad_x + 54.0,
-                y + 16.0,
-                7.0,
-                7.0,
-                sess.status.pip_color(theme),
-            ));
-            let editing_sess = matches!(
-                self.inline_edit,
-                Some(InlineEditState {
-                    target: InlineEditTarget::Session { ref id },
-                    ..
-                }) if id == &sess.id
-            );
-            quads.push(SceneQuad::new(
-                format!("session_name_{}", sess.id),
-                "decoration",
-                pad_x + 66.0,
-                y + 16.0,
-                (inner_w - 94.0).max(24.0),
-                7.0,
-                if editing_sess { t.accent } else { t.text },
-            ));
-            quads.push(SceneQuad::new(
-                format!("session_addr_{}", sess.id),
-                "decoration",
-                pad_x + 54.0,
-                y + 34.0,
-                (inner_w - 82.0).max(24.0),
-                6.0,
-                t.muted,
-            ));
-            quads.push(SceneQuad::new(
-                format!("session_close_{}", sess.id),
-                "session_close",
-                pad_x + inner_w - 22.0,
-                y + 22.0,
-                16.0,
-                16.0,
-                t.border,
-            ));
-        };
-
-        for sess in self.sessions.iter().filter(|s| s.is_ungrouped()) {
-            if cursor_y + SESSION_TILE_HEIGHT > list_bottom {
-                break;
-            }
-            push_boring_tile(&mut quads, sess, cursor_y);
-            cursor_y += SESSION_TILE_HEIGHT + 7.0;
-        }
-
-        for folder in &self.folders {
-            if cursor_y + folder_hdr_h > list_bottom {
-                break;
-            }
-            let editing_folder = matches!(
-                self.inline_edit,
-                Some(InlineEditState {
-                    target: InlineEditTarget::Folder { ref id, .. },
-                    ..
-                }) if id == &folder.id
-            );
-            quads.push(
-                SceneQuad::new(
-                    format!("folder_hdr_{}", folder.id),
-                    "folder_header",
-                    pad_x,
-                    cursor_y,
-                    inner_w,
-                    folder_hdr_h,
-                    if editing_folder { t.panel_2 } else { t.surface },
-                )
-                .with_border(if editing_folder { t.accent } else { t.border }, 1.0),
-            );
-            quads.push(SceneQuad::new(
-                format!("folder_del_{}", folder.id),
-                "folder_delete",
-                pad_x + inner_w - 18.0,
-                cursor_y + 3.0,
-                16.0,
-                16.0,
-                t.border,
-            ));
-            cursor_y += folder_hdr_h + 6.0;
-
-            if folder.collapsed {
-                continue;
-            }
-
-            for sess in self.sessions.iter().filter(|s| s.folder == folder.id) {
-                if cursor_y + SESSION_TILE_HEIGHT > list_bottom {
-                    break;
-                }
-                push_boring_tile(&mut quads, sess, cursor_y);
-                cursor_y += SESSION_TILE_HEIGHT + 7.0;
-            }
-        }
-
-        // Consolidated 4x2 Keybar
-        quads.push(
-            SceneQuad::new(
-                "keybar", "keybar", pad_x, keybar_y, inner_w, keybar_h, t.chrome,
-            )
-            .with_border(t.border, 1.0),
-        );
-        quads.push(SceneQuad::new(
-            "keybar_top_border",
-            "decoration",
-            pad_x,
-            keybar_y,
-            inner_w,
-            1.0,
-            t.border,
-        ));
-
-        let cell_w = ((inner_w - 12.0 - KEYCAP_GAP * (KEYBAR_COLS as f64 - 1.0))
-            / (KEYBAR_COLS as f64))
-            .max(12.0);
-        for spec in KEYBAR_SPECS {
-            let kx = pad_x + 6.0 + (spec.col as f64) * (cell_w + KEYCAP_GAP);
-            let base_ky = keybar_y + 7.0 + (spec.row as f64) * (KEYCAP_HEIGHT + KEYCAP_GAP);
-            let is_pressed = self.pressed_key == Some(spec.id)
-                || (spec.id == KeybarKeyId::CmdU && auth_open)
-                || (spec.id == KeybarKeyId::CmdSlash && settings_open);
-            let ky = if is_pressed { base_ky + 2.0 } else { base_ky };
-            let bg = if is_pressed { t.accent } else { t.panel_2 };
-            let fg = if is_pressed { t.bg } else { t.text };
-            let cap_border = if is_pressed || self.cmd_held {
-                t.accent
-            } else {
-                t.border
-            };
-            quads.push(
-                SceneQuad::new(spec.rect_id, "keycap", kx, ky, cell_w, KEYCAP_HEIGHT, bg)
-                    .with_border(cap_border, 1.5),
-            );
-            quads.push(SceneQuad::new(
-                format!("{}_glyph", spec.rect_id),
-                "decoration",
-                kx + (cell_w * 0.25),
-                ky + 9.0,
-                (cell_w * 0.5).max(8.0),
-                6.0,
-                fg,
-            ));
-            // Left-to-right twin 3x2 pixel pips top-right on double-tap keys (Cmd+K, Cmd+N, Cmd+M, Cmd+Nav).
-            if spec.has_double_tap {
-                let (pip0_color, pip1_color) =
-                    double_tap_pip_colors(is_pressed, self.keycap_tap_count(spec.id), theme);
-                let pip1_x = kx + cell_w - 3.0 - TWIN_PIP_WIDTH;
-                let pip0_x = pip1_x - TWIN_PIP_STEP_X;
-                let pip_y = ky + 3.0;
-                quads.push(SceneQuad::new(
-                    format!("{}_pip_0", spec.rect_id),
-                    "double_tap_pip",
-                    pip0_x,
-                    pip_y,
-                    TWIN_PIP_WIDTH,
-                    TWIN_PIP_HEIGHT,
-                    pip0_color,
-                ));
-                quads.push(SceneQuad::new(
-                    format!("{}_pip_1", spec.rect_id),
-                    "double_tap_pip",
-                    pip1_x,
-                    pip_y,
-                    TWIN_PIP_WIDTH,
-                    TWIN_PIP_HEIGHT,
-                    pip1_color,
-                ));
-            }
-        }
-
-        quads
-    }
-
-    /// Appends Variant `#16` `288px` Left Rail quads, sprites, `0xProto` texts, and hit rects.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "Public Variant #16 left rail scene-builder signature fixed by ticket #62"
-    )]
-    pub fn append_left_rail_scene(
-        &self,
-        x: f64,
-        y: f64,
-        width: f64,
-        height: f64,
-        theme: &ResolvedTheme,
-        display_mode: DisplayMode,
-        buddy_installed: bool,
-        pack_rev: u64,
-        buddy_sprite: Option<&SceneSprite>,
-        cmd_held: bool,
-        scene: &mut RenderScene,
-        hit_rects: &mut Vec<LayoutRect>,
-    ) {
-        if !x.is_finite()
-            || !y.is_finite()
-            || !width.is_finite()
-            || !height.is_finite()
-            || width <= 0.0
-            || height <= 0.0
-        {
-            return;
-        }
-        let effective_mode = resolve_display_mode(display_mode, buddy_installed);
-        let is_fun = effective_mode == DisplayMode::Fun;
-        let t = &theme.tokens;
-        let frame_border = if is_fun { 2.0 } else { 1.0 };
-        let (sdx, sdy, sa) = if is_fun {
-            (4.0, 4.0, t.shadow_alpha.max(140))
-        } else {
-            (0.0, 2.0, t.shadow_alpha)
-        };
-
-        scene.push_quad(
-            SceneQuad::new("left_rail", "chrome", x, y, width, height, t.panel)
-                .with_border(if is_fun { t.border_hi } else { t.border }, frame_border)
-                .with_shadow(sdx, sdy, sa),
-        );
-
-        let pad = 10.0;
-        let gap = 8.0;
-        let inner_w = (width - pad * 2.0).max(32.0);
-        let stage_x = x + pad;
-        let stage_y = y + pad;
-
-        if is_fun {
-            self.append_habitat_diorama(
-                stage_x,
-                stage_y,
-                inner_w,
-                STATUS_STRIP_HEIGHT,
-                theme,
-                buddy_sprite,
-                scene,
-                hit_rects,
-            );
-        } else {
-            append_workspace_status_strip(
-                stage_x,
-                stage_y,
-                inner_w,
-                STATUS_STRIP_HEIGHT,
-                theme,
-                buddy_installed,
-                pack_rev,
-                scene,
-                hit_rects,
-            );
-        }
-
-        let keybar_h = (7.0 + (KEYBAR_ROWS as f64) * KEYCAP_HEIGHT + KEYCAP_GAP + 5.0)
-            .min((height - pad * 2.0).max(24.0));
-        let keybar_y = (y + height - pad - keybar_h).max(y + pad);
-        let list_top = stage_y + STATUS_STRIP_HEIGHT + gap;
-        let list_bottom = keybar_y - gap;
-
-        self.append_folders_and_sessions(
-            stage_x,
-            list_top,
-            inner_w,
-            list_bottom,
-            theme,
-            effective_mode,
-            buddy_sprite,
-            scene,
-            hit_rects,
-        );
-
-        self.append_keybar(
-            stage_x, keybar_y, inner_w, keybar_h, theme, cmd_held, scene, hit_rects,
-        );
-    }
-
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "Habitat diorama helper requires stage bounds, theme, sprite, and output buffers"
-    )]
-    fn append_habitat_diorama(
-        &self,
-        sx: f64,
-        sy: f64,
-        sw: f64,
-        sh: f64,
-        theme: &ResolvedTheme,
-        buddy_sprite: Option<&SceneSprite>,
-        scene: &mut RenderScene,
-        hit_rects: &mut Vec<LayoutRect>,
-    ) {
-        let t = &theme.tokens;
-        scene.push_quad(
-            SceneQuad::new("habitat_stage", "habitat", sx, sy, sw, sh, t.bg)
-                .with_border(t.border_hi, 2.0),
-        );
-
-        let ground_h = 20.0;
-        let sky_h = (sh - ground_h - 4.0).max(12.0);
-        let band_h = (sky_h / 3.0).ceil();
-        let band_colors = [
-            blend_rgb(t.bg, t.surface, 0.35),
-            blend_rgb(t.surface, t.panel, 0.65),
-            blend_rgb(t.panel, t.accent, 0.16),
-        ];
-        for (idx, color) in band_colors.iter().enumerate() {
-            let by = sy + 2.0 + (idx as f64) * band_h;
-            let remaining = (sy + 2.0 + sky_h - by).max(0.0);
-            let h = band_h.min(remaining);
-            if h > 0.0 {
-                scene.push_quad(SceneQuad::new(
-                    format!("habitat_sky_{idx}"),
-                    "decoration",
-                    sx + 2.0,
-                    by,
-                    (sw - 4.0).max(1.0),
-                    h,
-                    *color,
-                ));
-            }
-        }
-
-        // 20px ground strip with crisp biome border line
-        let ground_y = sy + sh - 2.0 - ground_h;
-        scene.push_quad(SceneQuad::new(
-            "habitat_ground",
-            "decoration",
-            sx + 2.0,
-            ground_y,
-            (sw - 4.0).max(1.0),
-            ground_h,
-            t.panel_2,
-        ));
-        scene.push_quad(SceneQuad::new(
-            "habitat_ground_line",
-            "decoration",
-            sx + 2.0,
-            ground_y,
-            (sw - 4.0).max(1.0),
-            2.0,
-            t.border,
-        ));
-
-        // Left & right 32x40 prop accent markers
-        let prop_y = sy + sh - 16.0 - 40.0;
-        scene.push_quad(
-            SceneQuad::new(
-                "habitat_prop_left",
-                "decoration",
-                sx + 8.0,
-                prop_y,
-                32.0,
-                40.0,
-                t.panel,
-            )
-            .with_border(t.border, 1.0),
-        );
-        scene.push_quad(SceneQuad::new(
-            "habitat_prop_left_accent",
-            "decoration",
-            sx + 16.0,
-            prop_y + 8.0,
-            16.0,
-            12.0,
-            t.accent_2,
-        ));
-        let right_prop_x = sx + sw - 40.0;
-        scene.push_quad(
-            SceneQuad::new(
-                "habitat_prop_right",
-                "decoration",
-                right_prop_x,
-                prop_y,
-                32.0,
-                40.0,
-                t.panel,
-            )
-            .with_border(t.border, 1.0),
-        );
-        scene.push_quad(SceneQuad::new(
-            "habitat_prop_right_accent",
-            "decoration",
-            right_prop_x + 8.0,
-            prop_y + 8.0,
-            16.0,
-            12.0,
-            t.accent,
-        ));
-
-        // Centered 40x40 real buddy sprite + crisp 22x4 ground shadow underneath
-        let buddy_x = sx + ((sw - 40.0) * 0.5).floor();
-        let buddy_y = sy + sh - 14.0 - 40.0;
-        scene.push_quad(SceneQuad::new(
-            "habitat_buddy_shadow",
-            "decoration",
-            buddy_x + 9.0,
-            sy + sh - 15.0,
-            22.0,
-            4.0,
-            ColorRgba::rgba(0, 0, 0, 140),
-        ));
-        if let Some(sprite) = buddy_sprite {
-            scene.push_sprite(SceneSprite {
-                id: "habitat_buddy_sprite".into(),
-                x: buddy_x,
-                y: buddy_y,
-                width: 40.0,
-                height: 40.0,
-                tex_w: sprite.tex_w,
-                tex_h: sprite.tex_h,
-                flip_x: sprite.flip_x,
-                rgba_pixels: sprite.rgba_pixels.clone(),
-                z_layer: crate::render_target::Z_PANEL,
-            });
-        } else {
-            scene.push_quad(
-                SceneQuad::new(
-                    "habitat_buddy_fallback",
-                    "decoration",
-                    buddy_x,
-                    buddy_y,
-                    40.0,
-                    40.0,
-                    t.panel_2,
-                )
-                .with_border(t.accent, 1.0),
-            );
-        }
-
-        // Top thought-bubble button (`habitat_bubble`)
-        let alert_sess = self
-            .sessions
-            .iter()
-            .find(|s| s.status == SessionStatus::NeedsAttention);
-        let bubble_text = match alert_sess {
-            Some(sess) => format!("{} needs you!", sess.name),
-            None => "Ready to ship!".to_owned(),
-        };
-        let bubble_w = 152.0_f64.min((sw - 16.0).max(48.0));
-        let bubble_h = 18.0;
-        let bubble_x = sx + ((sw - bubble_w) * 0.5).floor();
-        let bubble_y = sy + 6.0;
-        scene.push_quad(
-            SceneQuad::new(
-                "habitat_bubble",
-                "button",
-                bubble_x,
-                bubble_y,
-                bubble_w,
-                bubble_h,
-                t.chrome,
-            )
-            .with_border(
-                if alert_sess.is_some() {
-                    t.warn
-                } else {
-                    t.border_hi
-                },
-                1.0,
-            )
-            .with_shadow(2.0, 2.0, 140),
-        );
-        let inner_w = (bubble_w - 8.0).max(8.0);
-        let (visible_text, align) = habitat_bubble_visible_text_and_align(
-            &bubble_text,
-            inner_w,
-            self.habitat.last_tick_ms,
-            false,
-        );
-        push_text(
-            scene,
-            "habitat_bubble_text",
-            bubble_x + 4.0,
-            bubble_y + 2.0,
-            inner_w,
-            14.0,
-            visible_text,
-            9.0,
-            true,
-            if alert_sess.is_some() { t.warn } else { t.text },
-            align,
-        );
-        push_hit(
-            hit_rects,
-            "habitat_bubble",
-            "button",
-            bubble_x,
-            bubble_y,
-            bubble_w,
-            bubble_h,
-        );
-        push_hit(hit_rects, "habitat_stage", "habitat", sx, sy, sw, sh);
-    }
-
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "Folder and session card renderer takes bounds, mode, sprite, and output buffers"
-    )]
-    fn append_folders_and_sessions(
-        &self,
-        lx: f64,
-        list_top: f64,
-        inner_w: f64,
-        list_bottom: f64,
-        theme: &ResolvedTheme,
-        effective_mode: DisplayMode,
-        buddy_sprite: Option<&SceneSprite>,
-        scene: &mut RenderScene,
-        hit_rects: &mut Vec<LayoutRect>,
-    ) {
-        let t = &theme.tokens;
-        let is_fun = effective_mode == DisplayMode::Fun;
-        let mut cursor_y = list_top;
-        let folder_hdr_h = 24.0;
-
-        for folder in &self.folders {
-            if cursor_y + folder_hdr_h > list_bottom {
-                break;
-            }
-            let editing_folder = matches!(
-                self.inline_edit,
-                Some(InlineEditState {
-                    target: InlineEditTarget::Folder { ref id, .. },
-                    ..
-                }) if id == &folder.id
-            );
-            let folder_sessions: Vec<&SessionItem> = self
-                .sessions
-                .iter()
-                .filter(|s| s.folder == folder.id)
-                .collect();
-            let hdr_id = format!("folder_hdr_{}", folder.id);
-            scene.push_quad(
-                SceneQuad::new(
-                    &hdr_id,
-                    "folder_header",
-                    lx,
-                    cursor_y,
-                    inner_w,
-                    folder_hdr_h,
-                    if editing_folder { t.panel_2 } else { t.surface },
-                )
-                .with_border(if editing_folder { t.accent } else { t.border }, 1.0),
-            );
-            push_text(
-                scene,
-                format!("{hdr_id}_chev"),
-                lx + 6.0,
-                cursor_y + 4.0,
-                12.0,
-                16.0,
-                if folder.collapsed { "▸" } else { "▾" },
-                10.0,
-                true,
-                t.muted,
-                TextAlign::Left,
-            );
-            let folder_editor = match self.inline_edit {
-                Some(InlineEditState {
-                    target: InlineEditTarget::Folder { ref id, .. },
-                    ref editor,
-                }) if id == &folder.id => Some(editor),
-                _ => None,
-            };
-            let title_text = folder_editor.map_or_else(
-                || folder.name.to_uppercase(),
-                |ed| ed.text().to_uppercase(),
-            );
-            let title_rect = Rect::new(lx + 20.0, cursor_y + 4.0, (inner_w - 72.0).max(24.0), 16.0);
-            if let Some(ed) = folder_editor {
-                append_inline_edit_selection(
-                    scene,
-                    ed,
-                    format!("folder_edit_sel_{}", folder.id),
-                    title_rect,
-                    10.0 * 0.62,
-                    true,
-                    theme,
-                );
-            }
-            push_text(
-                scene,
-                format!("{hdr_id}_title"),
-                title_rect.x,
-                title_rect.y,
-                title_rect.width,
-                title_rect.height,
-                title_text,
-                10.0,
-                true,
-                if editing_folder { t.text } else { t.muted },
-                TextAlign::Left,
-            );
-            if let Some(ed) = folder_editor {
-                append_inline_edit_caret(
-                    scene,
-                    ed,
-                    format!("folder_edit_caret_{}", folder.id),
-                    title_rect,
-                    10.0 * 0.62,
-                    true,
-                    theme,
-                );
-            }
-
-            let badge_x = lx + inner_w - 46.0;
-            scene.push_quad(
-                SceneQuad::new(
-                    format!("{hdr_id}_cnt_box"),
-                    "decoration",
-                    badge_x,
-                    cursor_y + 4.0,
-                    20.0,
-                    16.0,
-                    t.bg,
-                )
-                .with_border(t.border, 1.0),
-            );
-            push_text(
-                scene,
-                format!("{hdr_id}_cnt"),
-                badge_x,
-                cursor_y + 5.0,
-                20.0,
-                14.0,
-                format!("{}", folder_sessions.len()),
-                9.0,
-                true,
-                t.muted,
-                TextAlign::Center,
-            );
-
-            let can_delete_folder = self.folders.len() > 1 || !folder_sessions.is_empty();
-            let hdr_hit_w = if can_delete_folder {
-                (inner_w - 24.0).max(16.0)
-            } else {
-                inner_w
-            };
-            push_hit(
-                hit_rects,
-                hdr_id,
-                "folder_header",
-                lx,
-                cursor_y,
-                hdr_hit_w,
-                folder_hdr_h,
-            );
-            if can_delete_folder {
-                let del_id = format!("folder_delete_{}", folder.id);
-                let del_x = lx + inner_w - 20.0;
-                scene.push_quad(
-                    SceneQuad::new(
-                        &del_id,
-                        "folder_delete",
-                        del_x,
-                        cursor_y + 4.0,
-                        16.0,
-                        16.0,
-                        t.panel_2,
-                    )
-                    .with_border(t.border, 1.0),
-                );
-                push_text(
-                    scene,
-                    format!("{del_id}_x"),
-                    del_x,
-                    cursor_y + 4.0,
-                    16.0,
-                    15.0,
-                    "×",
-                    10.0,
-                    true,
-                    t.muted,
-                    TextAlign::Center,
-                );
-                push_hit(
-                    hit_rects,
-                    del_id,
-                    "folder_delete",
-                    del_x,
-                    cursor_y + 4.0,
-                    16.0,
-                    16.0,
-                );
-            }
-
-            cursor_y += folder_hdr_h + 6.0;
-            if folder.collapsed {
-                continue;
-            }
-
-            for sess in folder_sessions {
-                if cursor_y + SESSION_TILE_HEIGHT > list_bottom {
-                    break;
-                }
-                let is_active = sess.id == self.active_session_id;
-                let tile_id = format!("session_tile_{}", sess.id);
-                scene.push_quad(
-                    SceneQuad::new(
-                        &tile_id,
-                        "session_tile",
-                        lx,
-                        cursor_y,
-                        inner_w,
-                        SESSION_TILE_HEIGHT,
-                        if is_active { t.panel_2 } else { t.surface },
-                    )
-                    .with_border(if is_active { t.accent } else { t.border }, 1.0),
-                );
-                if is_active {
-                    scene.push_quad(SceneQuad::new(
-                        format!("session_active_bar_{}", sess.id),
-                        "decoration",
-                        lx,
-                        cursor_y,
-                        3.0,
-                        SESSION_TILE_HEIGHT,
-                        t.accent,
-                    ));
-                }
-
-                // 38x38 avatar box (32x32 real buddy sprite in Fun; 3-char uppercase monogram in Boring)
-                let av_x = lx + 8.0;
-                let av_y = cursor_y + 12.0;
-                scene.push_quad(
-                    SceneQuad::new(
-                        format!("session_avatar_{}", sess.id),
-                        "decoration",
-                        av_x,
-                        av_y,
-                        38.0,
-                        38.0,
-                        t.panel,
-                    )
-                    .with_border(t.border, 1.0),
-                );
-                match (is_fun, buddy_sprite) {
-                    (true, Some(sprite)) => {
-                        scene.push_sprite(SceneSprite {
-                            id: format!("session_sprite_{}", sess.id),
-                            x: av_x + 3.0,
-                            y: av_y + 3.0,
-                            width: 32.0,
-                            height: 32.0,
-                            tex_w: sprite.tex_w,
-                            tex_h: sprite.tex_h,
-                            flip_x: sprite.flip_x,
-                            rgba_pixels: sprite.rgba_pixels.clone(),
-                            z_layer: crate::render_target::Z_PANEL,
-                        });
-                    }
-                    _ => {
-                        push_text(
-                            scene,
-                            format!("session_mono_{}", sess.id),
-                            av_x,
-                            av_y + 11.0,
-                            38.0,
-                            16.0,
-                            sess.monogram(),
-                            10.0,
-                            true,
-                            t.accent,
-                            TextAlign::Center,
-                        );
-                    }
-                }
-
-                // 9x9 status LED pip
-                scene.push_quad(SceneQuad::new(
-                    format!("session_pip_{}", sess.id),
-                    "decoration",
-                    lx + 54.0,
-                    cursor_y + 15.0,
-                    9.0,
-                    9.0,
-                    sess.status.pip_color(theme),
-                ));
-
-                let sess_editor = match self.inline_edit {
-                    Some(InlineEditState {
-                        target: InlineEditTarget::Session { ref id },
-                        ref editor,
-                    }) if id == &sess.id => Some(editor),
-                    _ => None,
-                };
-                let editing_sess = sess_editor.is_some();
-                let sess_title = sess_editor.map_or(sess.name.as_str(), TextEditor::text);
-                let link_badge_w = if sess.link_state == SessionLinkState::Connected {
-                    0.0
-                } else {
-                    46.0
-                };
-                let title_rect = Rect::new(
-                    lx + 68.0,
-                    cursor_y + 11.0,
-                    (inner_w - 102.0 - link_badge_w).max(24.0),
-                    16.0,
-                );
-                if let Some(ed) = sess_editor {
-                    append_inline_edit_selection(
-                        scene,
-                        ed,
-                        format!("session_edit_sel_{}", sess.id),
-                        title_rect,
-                        11.0 * 0.62,
-                        false,
-                        theme,
-                    );
-                }
-                push_text(
-                    scene,
-                    format!("session_title_{}", sess.id),
-                    title_rect.x,
-                    title_rect.y,
-                    title_rect.width,
-                    title_rect.height,
-                    sess_title,
-                    11.0,
-                    true,
-                    if editing_sess { t.accent } else { t.text },
-                    TextAlign::Left,
-                );
-                if let Some(ed) = sess_editor {
-                    append_inline_edit_caret(
-                        scene,
-                        ed,
-                        format!("session_edit_caret_{}", sess.id),
-                        title_rect,
-                        11.0 * 0.62,
-                        false,
-                        theme,
-                    );
-                }
-
-                // Optional link-state badge
-                if sess.link_state != SessionLinkState::Connected {
-                    let badge_lbl = match sess.link_state {
-                        SessionLinkState::Reconnecting => "RECONN",
-                        SessionLinkState::Disconnected => "OFFLINE",
-                        SessionLinkState::Connected => "",
-                    };
-                    let lbx = lx + inner_w - 32.0 - link_badge_w;
-                    scene.push_quad(
-                        SceneQuad::new(
-                            format!("session_link_{}", sess.id),
-                            "decoration",
-                            lbx,
-                            cursor_y + 12.0,
-                            42.0,
-                            14.0,
-                            t.bg,
-                        )
-                        .with_border(t.warn, 1.0),
-                    );
-                    push_text(
-                        scene,
-                        format!("session_link_text_{}", sess.id),
-                        lbx,
-                        cursor_y + 12.0,
-                        42.0,
-                        13.0,
-                        badge_lbl,
-                        8.0,
-                        true,
-                        t.warn,
-                        TextAlign::Center,
-                    );
-                }
-
-                // 10px muted `<host> · <workspace>` subtitle
-                push_text(
-                    scene,
-                    format!("session_addr_{}", sess.id),
-                    lx + 54.0,
-                    cursor_y + 34.0,
-                    (inner_w - 86.0).max(24.0),
-                    15.0,
-                    sess.address_label(),
-                    10.0,
-                    false,
-                    t.muted,
-                    TextAlign::Left,
-                );
-
-                // 22x22 `×` close button (`session_close_<id>`)
-                let close_id = format!("session_close_{}", sess.id);
-                let close_x = lx + inner_w - 28.0;
-                let close_y = cursor_y + 20.0;
-                scene.push_quad(
-                    SceneQuad::new(
-                        &close_id,
-                        "session_close",
-                        close_x,
-                        close_y,
-                        22.0,
-                        22.0,
-                        t.panel,
-                    )
-                    .with_border(t.border, 1.0),
-                );
-                push_text(
-                    scene,
-                    format!("{close_id}_x"),
-                    close_x,
-                    close_y + 3.0,
-                    22.0,
-                    16.0,
-                    "×",
-                    10.0,
-                    true,
-                    t.muted,
-                    TextAlign::Center,
-                );
-                push_hit(
-                    hit_rects,
-                    tile_id,
-                    "session_tile",
-                    lx,
-                    cursor_y,
-                    inner_w - 30.0,
-                    SESSION_TILE_HEIGHT,
-                );
-                push_hit(
-                    hit_rects,
-                    close_id,
-                    "session_close",
-                    close_x,
-                    close_y,
-                    22.0,
-                    22.0,
-                );
-
-                cursor_y += SESSION_TILE_HEIGHT + 7.0;
-            }
-        }
-    }
-
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "4x2 keybar renderer requires container bounds, theme, cmd_held state, and outputs"
-    )]
-    fn append_keybar(
-        &self,
-        kx_base: f64,
-        ky_base: f64,
-        inner_w: f64,
-        keybar_h: f64,
-        theme: &ResolvedTheme,
-        cmd_held: bool,
-        scene: &mut RenderScene,
-        hit_rects: &mut Vec<LayoutRect>,
-    ) {
-        let t = &theme.tokens;
-        scene.push_quad(
-            SceneQuad::new(
-                "keybar", "keybar", kx_base, ky_base, inner_w, keybar_h, t.chrome,
-            )
-            .with_border(t.border, 1.0),
-        );
-
-        let cell_w = ((inner_w - 12.0 - KEYCAP_GAP * (KEYBAR_COLS as f64 - 1.0))
-            / (KEYBAR_COLS as f64))
-            .max(8.0);
-        let cmd_active = cmd_held || self.cmd_held;
-
-        for spec in KEYBAR_SPECS {
-            let kx = kx_base + 6.0 + (spec.col as f64) * (cell_w + KEYCAP_GAP);
-            let base_ky = ky_base + 7.0 + (spec.row as f64) * (KEYCAP_HEIGHT + KEYCAP_GAP);
-            let is_pressed = self.pressed_key == Some(spec.id);
-            let ky = if is_pressed { base_ky + 2.0 } else { base_ky };
-            let bg = if is_pressed { t.accent } else { t.panel_2 };
-            let fg = if is_pressed {
-                t.bg
-            } else if cmd_active {
-                t.text
-            } else {
-                t.muted
-            };
-            let border = if is_pressed || cmd_active {
-                t.accent
-            } else {
-                t.border
-            };
-
-            let mut cap = SceneQuad::new(spec.rect_id, "keycap", kx, ky, cell_w, KEYCAP_HEIGHT, bg)
-                .with_border(border, 1.5);
-            if !is_pressed {
-                cap = cap.with_shadow(0.0, 2.0, 90);
-            }
-            scene.push_quad(cap);
-            push_text(
-                scene,
-                format!("{}_label", spec.rect_id),
-                kx,
-                ky + 4.0,
-                cell_w,
-                16.0,
-                spec.label,
-                10.0,
-                true,
-                fg,
-                TextAlign::Center,
-            );
-
-            if spec.has_double_tap {
-                let (pip0_color, pip1_color) =
-                    double_tap_pip_colors(is_pressed, self.keycap_tap_count(spec.id), theme);
-                let pip1_x = kx + cell_w - 3.0 - TWIN_PIP_WIDTH;
-                let pip0_x = pip1_x - TWIN_PIP_STEP_X;
-                let pip_y = ky + 3.0;
-                scene.push_quad(SceneQuad::new(
-                    format!("{}_pip_0", spec.rect_id),
-                    "double_tap_pip",
-                    pip0_x,
-                    pip_y,
-                    TWIN_PIP_WIDTH,
-                    TWIN_PIP_HEIGHT,
-                    pip0_color,
-                ));
-                scene.push_quad(SceneQuad::new(
-                    format!("{}_pip_1", spec.rect_id),
-                    "double_tap_pip",
-                    pip1_x,
-                    pip_y,
-                    TWIN_PIP_WIDTH,
-                    TWIN_PIP_HEIGHT,
-                    pip1_color,
-                ));
-            }
-            push_hit(
-                hit_rects,
-                spec.rect_id,
-                "keycap",
-                kx,
-                base_ky,
-                cell_w,
-                KEYCAP_HEIGHT,
-            );
-        }
-    }
-
     /// Appends the full Variant `#16` Left Rail scene using Wave 1 primitives:
     /// - `SceneQuad::v16_frame(..., theme.tokens.border, is_fun)` at `Z_PANEL`
     /// - Living `268x92` 10-biome Habitat Diorama (`biome_art::append_habitat_room_scene`,
@@ -4532,74 +3258,6 @@ impl LeftRailState {
             },
         );
 
-        let bubble_text = if let Some(sess) = alert_sess {
-            format!("{} needs you!", sess.name)
-        } else if !self.habitat.thought.is_empty() {
-            self.habitat.thought.clone()
-        } else {
-            HabitatState::biome_thought(&theme.palette_id).to_owned()
-        };
-        let bubble_w = ((bubble_text.chars().count() as f64) * 5.8 + 16.0)
-            .clamp(68.0, HABITAT_BUBBLE_MAX_W)
-            .min((stage_rect.width - 12.0).max(48.0));
-        let bubble_h = 18.0;
-        let bubble_x = (buddy_x + 20.0 - bubble_w * 0.5)
-            .clamp(stage_rect.x + 6.0, stage_rect.right() - bubble_w - 6.0);
-        let bubble_y = stage_rect.y + 6.0;
-        let bubble_hovered = opts.hovered_id == Some("habitat_bubble");
-        let (bubble_bg, bubble_border, bubble_fg) = if is_alert {
-            (
-                ColorRgba::rgba(245, 158, 11, 56),
-                ColorRgba::rgb(245, 158, 11),
-                ColorRgba::rgb(253, 230, 138),
-            )
-        } else {
-            (
-                ColorRgba::rgba(11, 13, 18, 230),
-                if bubble_hovered {
-                    t.accent
-                } else {
-                    t.border_hi
-                },
-                t.text,
-            )
-        };
-
-        scene.push_quad(
-            SceneQuad::new(
-                "habitat_bubble",
-                "button",
-                bubble_x,
-                bubble_y,
-                bubble_w,
-                bubble_h,
-                bubble_bg,
-            )
-            .with_border(bubble_border, if is_alert { 1.5 } else { 1.0 })
-            .with_shadow(2.0, 2.0, 140)
-            .with_z_layer(Z_PANEL),
-        );
-        let inner_w = (bubble_w - 8.0).max(8.0);
-        let (visible_text, align) = habitat_bubble_visible_text_and_align(
-            &bubble_text,
-            inner_w,
-            opts.now_ms,
-            opts.reduce_motion,
-        );
-        push_text(
-            scene,
-            "habitat_bubble_text",
-            bubble_x + 4.0,
-            bubble_y + 2.0,
-            inner_w,
-            14.0,
-            visible_text,
-            9.0,
-            true,
-            bubble_fg,
-            align,
-        );
-
         push_hit(
             hit_rects,
             "habitat_buddy",
@@ -4609,15 +3267,89 @@ impl LeftRailState {
             buddy_rect.width,
             buddy_rect.height,
         );
-        push_hit(
-            hit_rects,
-            "habitat_bubble",
-            "button",
-            bubble_x,
-            bubble_y,
-            bubble_w,
-            bubble_h,
-        );
+
+        let bubble_text = if let Some(sess) = alert_sess {
+            Some(format!("{} needs you!", sess.name))
+        } else {
+            self.habitat
+                .bubble
+                .text
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        };
+        if let Some(bubble_text) = bubble_text {
+            let bubble_w = ((bubble_text.chars().count() as f64) * 5.8 + 16.0)
+                .clamp(68.0, HABITAT_BUBBLE_MAX_W)
+                .min((stage_rect.width - 12.0).max(48.0));
+            let bubble_h = 18.0;
+            let bubble_x = (buddy_x + 20.0 - bubble_w * 0.5)
+                .clamp(stage_rect.x + 6.0, stage_rect.right() - bubble_w - 6.0);
+            let bubble_y = stage_rect.y + 6.0;
+            let bubble_hovered = opts.hovered_id == Some("habitat_bubble");
+            let (bubble_bg, bubble_border, bubble_fg) = if is_alert {
+                (
+                    ColorRgba::rgba(245, 158, 11, 56),
+                    ColorRgba::rgb(245, 158, 11),
+                    ColorRgba::rgb(253, 230, 138),
+                )
+            } else {
+                (
+                    ColorRgba::rgba(11, 13, 18, 230),
+                    if bubble_hovered {
+                        t.accent
+                    } else {
+                        t.border_hi
+                    },
+                    t.text,
+                )
+            };
+
+            scene.push_quad(
+                SceneQuad::new(
+                    "habitat_bubble",
+                    "button",
+                    bubble_x,
+                    bubble_y,
+                    bubble_w,
+                    bubble_h,
+                    bubble_bg,
+                )
+                .with_border(bubble_border, if is_alert { 1.5 } else { 1.0 })
+                .with_shadow(2.0, 2.0, 140)
+                .with_z_layer(Z_PANEL),
+            );
+            let inner_w = (bubble_w - 8.0).max(8.0);
+            let (visible_text, align) = habitat_bubble_visible_text_and_align(
+                &bubble_text,
+                inner_w,
+                opts.now_ms,
+                opts.reduce_motion,
+            );
+            push_text(
+                scene,
+                "habitat_bubble_text",
+                bubble_x + 4.0,
+                bubble_y + 2.0,
+                inner_w,
+                14.0,
+                visible_text,
+                9.0,
+                true,
+                bubble_fg,
+                align,
+            );
+            push_hit(
+                hit_rects,
+                "habitat_bubble",
+                "button",
+                bubble_x,
+                bubble_y,
+                bubble_w,
+                bubble_h,
+            );
+        }
 
         let marker_lbl = if self.habitat.ambient.sleeping {
             Some("ZZZ".to_owned())
@@ -5003,7 +3735,7 @@ impl LeftRailState {
                     t.panel_2
                 } else if is_fun {
                     ColorRgba::rgba(0, 0, 0, 61)
-                } else if theme.palette_id == "paper-light" {
+                } else if is_light_theme(theme) {
                     ColorRgba::rgb(0xd8, 0xdd, 0xe7)
                 } else {
                     t.surface
@@ -5377,7 +4109,7 @@ impl LeftRailState {
         } else if is_group_target {
             blend_rgb(base_card_bg, t.accent, 0.14)
         } else if tile_hovered {
-            let lift = if theme.palette_id == "paper-light" {
+            let lift = if is_light_theme(theme) {
                 ColorRgba::rgb(0, 0, 0)
             } else {
                 ColorRgba::rgb(255, 255, 255)
@@ -5666,7 +4398,7 @@ impl LeftRailState {
         let tag_x = card_x + 54.0;
         let tag_y = card_y + 34.0;
         let tag_h = 14.0;
-        let tag_bg_alpha = if theme.palette_id == "paper-light" {
+        let tag_bg_alpha = if is_light_theme(theme) {
             22
         } else {
             30
@@ -6004,7 +4736,7 @@ impl LeftRailState {
 }
 
 fn keycap_pressed_ink(theme: &ResolvedTheme) -> ColorRgba {
-    if theme.palette_id == "paper-light" {
+    if is_light_theme(theme) {
         ColorRgba::rgb(0xff, 0xff, 0xff)
     } else {
         ColorRgba::rgb(0x11, 0x11, 0x11)
@@ -6032,151 +4764,6 @@ fn double_tap_pip_colors(
     let tick1 = if tap_count >= 1 { lit } else { muted };
     let tick2 = if tap_count >= 2 { lit } else { muted };
     (tick1, tick2)
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Boring status strip helper takes bounds, theme, gate flags, and output buffers"
-)]
-fn append_workspace_status_strip(
-    sx: f64,
-    sy: f64,
-    sw: f64,
-    sh: f64,
-    theme: &ResolvedTheme,
-    buddy_installed: bool,
-    pack_rev: u64,
-    scene: &mut RenderScene,
-    hit_rects: &mut Vec<LayoutRect>,
-) {
-    let t = &theme.tokens;
-    scene.push_quad(
-        SceneQuad::new("habitat_stage", "status_strip", sx, sy, sw, sh, t.panel_2)
-            .with_border(t.border, 2.0),
-    );
-    let lx = sx + 10.0;
-    let iw = (sw - 20.0).max(32.0);
-    let pill_w = 80.0_f64.min((iw * 0.45).max(20.0));
-    push_text(
-        scene,
-        "status_strip_title",
-        lx,
-        sy + 7.0,
-        (iw - pill_w - 4.0).max(12.0),
-        14.0,
-        "WORKSPACE STATUS",
-        10.0,
-        true,
-        t.accent,
-        TextAlign::Left,
-    );
-    scene.push_quad(
-        SceneQuad::new(
-            "status_strip_palette_pill",
-            "decoration",
-            lx + iw - pill_w,
-            sy + 6.0,
-            pill_w,
-            15.0,
-            t.surface,
-        )
-        .with_border(t.border, 1.0),
-    );
-    push_text(
-        scene,
-        "status_strip_palette_label",
-        lx + iw - pill_w + 2.0,
-        sy + 7.0,
-        pill_w - 4.0,
-        13.0,
-        &theme.label,
-        8.5,
-        true,
-        t.text,
-        TextAlign::Center,
-    );
-
-    // 2x2 KV grid
-    let col_w = ((iw - 8.0) * 0.5).max(32.0);
-    let kv = [
-        ("Host: local".to_owned(), t.text, 0usize, 0usize),
-        (format!("Mode: {}", theme.palette_id), t.text, 1, 0),
-        ("owod: 0.0% idle".to_owned(), t.ok, 0, 1),
-        ("buddyd: 0 MB".to_owned(), t.text, 1, 1),
-    ];
-    for (idx, (label, color, col, row)) in kv.into_iter().enumerate() {
-        let kx = lx + (col as f64) * (col_w + 8.0);
-        let ky = sy + 26.0 + (row as f64) * 19.0;
-        scene.push_quad(
-            SceneQuad::new(
-                format!("status_strip_kv_{idx}"),
-                "decoration",
-                kx,
-                ky,
-                col_w,
-                16.0,
-                t.surface,
-            )
-            .with_border(t.border, 1.0),
-        );
-        push_text(
-            scene,
-            format!("status_strip_kv_text_{idx}"),
-            kx + 4.0,
-            ky + 2.0,
-            col_w - 8.0,
-            12.0,
-            label,
-            8.5,
-            false,
-            color,
-            TextAlign::Left,
-        );
-    }
-
-    // Footer: "owo-buddy: parked|uninstalled" + "rev #N"
-    let foot_y = sy + sh - 21.0;
-    scene.push_quad(SceneQuad::new(
-        "status_strip_foot_div",
-        "decoration",
-        lx,
-        foot_y,
-        iw,
-        1.0,
-        t.border,
-    ));
-    let buddy_text = if buddy_installed {
-        "owo-buddy: parked"
-    } else {
-        "owo-buddy: uninstalled"
-    };
-    push_text(
-        scene,
-        "status_strip_foot_left",
-        lx,
-        foot_y + 4.0,
-        iw * 0.65,
-        13.0,
-        buddy_text,
-        8.5,
-        false,
-        t.muted,
-        TextAlign::Left,
-    );
-    push_text(
-        scene,
-        "status_strip_foot_right",
-        lx + iw * 0.5,
-        foot_y + 4.0,
-        iw * 0.5,
-        13.0,
-        format!("rev #{pack_rev}"),
-        8.5,
-        false,
-        t.muted,
-        TextAlign::Right,
-    );
-    push_hit(hit_rects, "habitat_stage", "status_strip", sx, sy, sw, sh);
 }
 
 fn clamped_visible_y(draw_y: f64, item_h: f64, list_top: f64, list_bottom: f64) -> Option<f64> {
@@ -6501,7 +5088,10 @@ mod habitat_issue_148_tests {
         })]);
         assert!(rail.habitat().left_prop.active);
         assert!(!rail.habitat().right_prop.active);
-        assert_eq!(rail.habitat().thought, "torchlight roars!");
+        assert_eq!(
+            rail.habitat().left_prop.quip.as_deref(),
+            Some("torchlight roars!")
+        );
 
         rail.apply_ambient_prop_states(&[serde_json::json!({
             "prop_id": "temple-brazier",
@@ -6536,7 +5126,7 @@ mod habitat_bubble_marquee_tests {
             s.disconnected = false;
         }
         rail.replace_sessions(rail.folders().to_vec(), sessions, Some("mux-dev"));
-        rail.habitat_mut().thought = short.to_owned();
+        rail.habitat_mut().bubble.text = Some(short.to_owned());
         assert!(!rail.habitat().is_moving());
 
         let theme = PaletteRegistry::new().resolve(
@@ -6637,7 +5227,7 @@ mod habitat_bubble_marquee_tests {
             s.disconnected = false;
         }
         rail.replace_sessions(rail.folders().to_vec(), sessions, Some("mux-dev"));
-        rail.habitat_mut().thought = long_thought.to_owned();
+        rail.habitat_mut().bubble.text = Some(long_thought.to_owned());
 
         assert_eq!(
             HABITAT_BUBBLE_MAX_FIT_CHARS,
@@ -6692,76 +5282,6 @@ mod habitat_bubble_marquee_tests {
         assert_eq!(at_reduced_0.align, TextAlign::Left);
         assert!(at_reduced_0.text.ends_with('…'));
         assert_eq!(at_reduced_0.text, at_reduced_later.text);
-
-        // Legacy `append_left_rail_scene` habitat bubble path also scrolls left-aligned.
-        let mut legacy_sessions = rail.sessions().to_vec();
-        if let Some(first) = legacy_sessions.first_mut() {
-            first.name = "super-long-production-deployment-pipeline".to_owned();
-            first.status = SessionStatus::NeedsAttention;
-        }
-        rail.replace_sessions(rail.folders().to_vec(), legacy_sessions, Some("mux-dev"));
-        rail.tick_habitat(0, false, false);
-        let mut legacy_scene_0 = RenderScene::new(
-            288,
-            760,
-            1.0,
-            theme.tokens.bg,
-            "ancient-temple",
-            DisplayMode::Fun,
-        );
-        let mut legacy_hits_0 = Vec::new();
-        rail.append_left_rail_scene(
-            0.0,
-            0.0,
-            288.0,
-            760.0,
-            &theme,
-            DisplayMode::Fun,
-            true,
-            1,
-            None,
-            false,
-            &mut legacy_scene_0,
-            &mut legacy_hits_0,
-        );
-        let legacy_start = legacy_scene_0
-            .texts
-            .iter()
-            .find(|t| t.id == "habitat_bubble_text")
-            .ok_or("missing habitat_bubble_text in legacy scene at t=0")?;
-        assert_eq!(legacy_start.align, TextAlign::Left);
-
-        rail.tick_habitat(1_400 + 165 * 5, false, false);
-        let mut legacy_scene_1 = RenderScene::new(
-            288,
-            760,
-            1.0,
-            theme.tokens.bg,
-            "ancient-temple",
-            DisplayMode::Fun,
-        );
-        let mut legacy_hits_1 = Vec::new();
-        rail.append_left_rail_scene(
-            0.0,
-            0.0,
-            288.0,
-            760.0,
-            &theme,
-            DisplayMode::Fun,
-            true,
-            1,
-            None,
-            false,
-            &mut legacy_scene_1,
-            &mut legacy_hits_1,
-        );
-        let legacy_mid = legacy_scene_1
-            .texts
-            .iter()
-            .find(|t| t.id == "habitat_bubble_text")
-            .ok_or("missing habitat_bubble_text in legacy scene at t=mid")?;
-        assert_eq!(legacy_mid.align, TextAlign::Left);
-        assert_ne!(legacy_start.text, legacy_mid.text);
         Ok(())
     }
 }

@@ -3807,7 +3807,8 @@ fn ticket_189_helper_real_agent_runner_e2e_thinking_async_reply_and_badge() -> T
         extra: Map::new(),
     })?;
     assert!(rt.shell().is_helper_thinking());
-    assert_eq!(rt.shell().helper_bubble_text(), "thinking...");
+    // Under #321 single bubble author, Mux does not synthesize local "thinking..." bubble text.
+    assert!(rt.shell().helper_bubble_text().is_empty());
     assert!(rt.shell_mut().tick_animations(10_016));
 
     // Confirm background worker received the request with workspace context.
@@ -3820,7 +3821,7 @@ fn ticket_189_helper_real_agent_runner_e2e_thinking_async_reply_and_badge() -> T
         .iter()
         .find(|t| t.id == "helper_hallway_bubble_txt")
         .map(|t| t.text.as_str());
-    assert_eq!(bubble_text, Some("thinking..."));
+    assert_eq!(bubble_text, None);
     assert!(rt
         .shell()
         .helper_lines()
@@ -5836,7 +5837,10 @@ fn ticket_212_buddy_ambient_projects_quips_ttl_markers_sleeping_stats_and_brain_
     rt.apply_state_delta(Some("buddy"), "buddy.ambient", false, ambient_metal.as_object());
 
     assert_eq!(rt.shell().left_rail().habitat().helper_buddy_id(), "cat");
-    assert_eq!(rt.shell().left_rail().habitat().thought, "metal llm online!");
+    assert_eq!(
+        rt.shell().left_rail().habitat().bubble().text.as_deref(),
+        Some("metal llm online!")
+    );
     assert_eq!(rt.shell().helper_bubble_text(), "metal llm online!");
     let proj = rt.shell().left_rail().habitat().ambient();
     assert_eq!(proj.marker.as_deref(), Some("sparkle"));
@@ -5849,20 +5853,20 @@ fn ticket_212_buddy_ambient_projects_quips_ttl_markers_sleeping_stats_and_brain_
     assert_eq!(stats.energy, 84);
     assert_eq!(stats.focus_xp, 42);
 
-    // 2. Repeating identical quip half-way through TTL must NOT spam or extend TTL.
+    // 2. Under #321 single bubble author, Mux never locally clobbers or expires buddyd's bubble.
     let _ = clock.advance(Duration::from_millis(AMBIENT_QUIP_TTL_MS / 2));
     rt.apply_state_delta(Some("buddy"), "buddy.ambient", false, ambient_metal.as_object());
     let _ = clock.advance(Duration::from_millis(AMBIENT_QUIP_TTL_MS / 2 + 100));
     let _ = rt.shell_mut().tick_animations(clock.now_ms());
-    assert_ne!(
-        rt.shell().left_rail().habitat().thought,
-        "metal llm online!",
-        "habitat ambient quip must expire cleanly after TTL without spam extension"
+    assert_eq!(
+        rt.shell().left_rail().habitat().bubble().text.as_deref(),
+        Some("metal llm online!"),
+        "Mux must retain buddyd's last published bubble without local synthesis"
     );
     assert_eq!(
         rt.shell().helper_bubble_text(),
-        "ready when you are!",
-        "helper hallway bubble must revert cleanly after ambient quip TTL"
+        "metal llm online!",
+        "helper hallway bubble reads from the same BuddyBubble store"
     );
 
     // 3. Sleeping + marker projects Snoozing pose and suppresses autonomous roaming.
@@ -5887,7 +5891,10 @@ fn ticket_212_buddy_ambient_projects_quips_ttl_markers_sleeping_stats_and_brain_
         .left_rail()
         .habitat_buddy_pose_and_col(clock.now_ms(), 1, false);
     assert_eq!(pose, BuddyPose::Snoozing);
-    assert_eq!(rt.shell().left_rail().habitat().thought, "zzz...");
+    assert_eq!(
+        rt.shell().left_rail().habitat().bubble().text.as_deref(),
+        Some("zzz...")
+    );
 
     // Scene renders habitat bubble, sleeping/marker badge, and compact live stats readout.
     let (scene, _) = rt.build_scene(DEFAULT_CAPTURE_WIDTH, DEFAULT_CAPTURE_HEIGHT, 1.0)?;
@@ -6425,6 +6432,9 @@ fn ticket_212_real_buddy_rpcs_select_equip_care_animate_dispatch_over_owod() -> 
     // plus habitat_bubble pet trigger.
     {
         let mut guard = rt.lock().map_err(|_| "rt lock")?;
+        let mut amb = Map::new();
+        amb.insert("quip".into(), json!("ready to pet!"));
+        guard.shell_mut().apply_buddy_ambient(&amb, 1_000);
         let interactions = InjectBatchParams {
             surface: Some("mux".into()),
             events: vec![
@@ -7021,32 +7031,19 @@ fn ticket_224_mux_buddy_reactions_prompt_output_actions_right_panel_and_owod_loo
         BrainKind, BuddyService, BuddyServiceConfig, DiscoveredModel, InferenceDevice, LlmBackend,
         LocalLlmBrain, run_owod_service_loop,
     };
-    use owo_ctl::{
-        Clock, ConfigSetEntry, InjectBatchParams, InjectEvent, UptimeClock,
-    };
+    use owo_ctl::{Clock, ConfigSetEntry, UptimeClock};
     use owo_mux::atlas_cache::BuddyPose;
     use owo_mux::live_data::{IssuesRefresh, LiveDataUpdate};
     use owo_mux::palette::{PaletteDescriptor, PaletteKind};
-    use owo_mux::right_panel::{AgentLogKind, AgentLogLine, ContextualAgentState, TicketEntry};
+    use owo_mux::right_panel::TicketEntry;
     use owo_mux::runtime_bridge::{
         classify_pty_output_reaction, run_owod_mux_loop, write_owod_global_config,
     };
     use owo_mux::shell::{
         sanitize_mux_event_summary, MAX_MUX_PROMPT_SUMMARY_CHARS, MUX_OUTPUT_REACTION_COOLDOWN_MS,
     };
-    use owo_mux::text_editor::TextEditor;
     use owo_mux::DisplayMode;
     use owod::hub::{HubConfig, HubServer, MicrokernelHub};
-
-    let enter_batch = || InjectBatchParams {
-        surface: Some("mux".into()),
-        events: vec![InjectEvent::KeyTap {
-            key: "Enter".into(),
-            modifiers: Vec::new(),
-            count: 1,
-        }],
-        extra: Map::new(),
-    };
 
     struct StaticAmbientBackend {
         loaded: bool,
@@ -7134,33 +7131,8 @@ fn ticket_224_mux_buddy_reactions_prompt_output_actions_right_panel_and_owod_loo
     rt.shell_mut().set_display_mode(DisplayMode::Fun);
     let _ = rt.shell_mut().take_mux_buddy_events();
 
-    // 3a. Contextual Agent submit -> queues mux.prompt_submitted (secret redacted) + snappy pulse.
-    rt.shell_mut().right_panel_mut().is_open = true;
-    rt.shell_mut().right_panel_mut().ctx_agent = Some(ContextualAgentState {
-        session_name: "live".into(),
-        monogram: "LV".into(),
-        buddy_id: "owo_bot".into(),
-        readout: "ok".into(),
-        draft: TextEditor::with_text("cargo check API_TOKEN=sk-topsecret12345"),
-        logs: Vec::new(),
-    });
-    rt.shell_mut().right_panel_mut().ctx_agent_focused = true;
-    let _ = rt.inject_in_viewport(&enter_batch(), 1_440, 900)?;
-    let events = rt.shell_mut().take_mux_buddy_events();
-    assert!(
-        events.iter().any(|e| {
-            e.topic == "mux.prompt_submitted"
-                && !e.summary.contains("sk-topsecret12345")
-                && e.summary.contains("cargo check")
-        }),
-        "Contextual Agent Enter must queue redacted mux.prompt_submitted"
-    );
-    assert_eq!(
-        rt.shell().left_rail().habitat().ambient().pose.as_deref(),
-        Some("thinking")
-    );
-
-    // 3b. Attach real UnixStream PTY pair and verify green pass -> 4s cooldown -> error output.
+    // 3a. Attach real UnixStream PTY pair and verify green pass -> 4s cooldown -> error output.
+    // Under #321, Mux ONLY enqueues buddy events (never synthesizes local pose/bubble).
     let (mut pty_writer, pty_reader) = UnixStream::pair()?;
     let active_sid = rt.shell().left_rail().active_session_id().to_owned();
     rt.attach_live_pty_for_session(&active_sid, active_sid.clone(), pty_reader)?;
@@ -7174,9 +7146,9 @@ fn ticket_224_mux_buddy_reactions_prompt_output_actions_right_panel_and_owod_loo
         ok_events.iter().any(|e| e.topic == "mux.output_ok"),
         "green PTY output must emit mux.output_ok"
     );
-    assert_eq!(
-        rt.shell().left_rail().habitat().ambient().pose.as_deref(),
-        Some("happy")
+    assert!(
+        rt.shell().left_rail().habitat().bubble().text.is_none(),
+        "Mux must not synthesize local bubble on mux.output_ok"
     );
 
     // Within 4s cooldown, rapid error line is rate-limited.
@@ -7190,7 +7162,7 @@ fn ticket_224_mux_buddy_reactions_prompt_output_actions_right_panel_and_owod_loo
         "output reactions must respect 4s per-session rate limit"
     );
 
-    // Advance >= 4s -> error line emits mux.output_error and pulses alarmed pose.
+    // Advance >= 4s -> error line emits mux.output_error without synthesizing local bubble.
     clock.advance(Duration::from_millis(MUX_OUTPUT_REACTION_COOLDOWN_MS));
     pty_writer.write_all(b"error[E0308]: mismatched types\r\n")?;
     pty_writer.flush()?;
@@ -7201,32 +7173,23 @@ fn ticket_224_mux_buddy_reactions_prompt_output_actions_right_panel_and_owod_loo
         err_events.iter().any(|e| e.topic == "mux.output_error"),
         "error PTY output after cooldown must emit mux.output_error"
     );
-    assert_eq!(
-        rt.shell().left_rail().habitat().ambient().pose.as_deref(),
-        Some("alarmed")
+    assert!(
+        rt.shell().left_rail().habitat().bubble().text.is_none(),
+        "Mux must not synthesize local bubble on mux.output_error"
     );
 
-    // 3c. Right Panel mirrors live reactive pose (Alarmed, NOT hardcoded Typing) and quip!
+    // 3b. Right Panel mirrors buddyd's published pose and quip once buddy.ambient arrives.
+    let mut err_amb = Map::new();
+    err_amb.insert("pose".into(), json!("alarmed"));
+    err_amb.insert("animation".into(), json!("alarmed"));
+    err_amb.insert("quip".into(), json!("uh oh — check that error!"));
+    rt.shell_mut().apply_buddy_ambient(&err_amb, clock.now_ms());
     rt.shell_mut().right_panel_mut().is_open = true;
-    rt.shell_mut().right_panel_mut().ctx_agent = Some(ContextualAgentState {
-        session_name: "owo-core".into(),
-        monogram: "OC".into(),
-        buddy_id: "owo_bot".into(),
-        readout: "live".into(),
-        draft: TextEditor::new(),
-        logs: vec![AgentLogLine {
-            kind: AgentLogKind::Sys,
-            text: "ready".into(),
-        }],
-    });
-    let (scene_err, _) = rt.shell_mut().build_scene(1_440, 900, 1.0, clock.now_ms())?;
+    let _ = rt.shell_mut().build_scene(1_440, 900, 1.0, clock.now_ms())?;
     assert_eq!(rt.shell().right_panel().buddy_pose, BuddyPose::Alarmed);
-    assert!(
-        scene_err
-            .texts
-            .iter()
-            .any(|t| t.id == "right_ctx_agent_readout" && t.text.contains("uh oh")),
-        "right_ctx_agent_readout must surface live buddy quip"
+    assert_eq!(
+        rt.shell().right_panel().buddy_quip.as_deref(),
+        Some("uh oh — check that error!")
     );
 
     // 3d. Biome switch emits mux.biome_changed; same-biome sync preserves fresh buddy.ambient quip!
@@ -7245,8 +7208,8 @@ fn ticket_224_mux_buddy_reactions_prompt_output_actions_right_panel_and_owod_loo
     // Re-selecting same biome (e.g. config sync) must NOT overwrite live ambient quip!
     assert!(rt.shell_mut().select_fun_biome("halloween"));
     assert_eq!(
-        rt.shell().left_rail().habitat().thought,
-        "spooky green build!"
+        rt.shell().left_rail().habitat().bubble().text.as_deref(),
+        Some("spooky green build!")
     );
 
     // 3e. Ticket done transition queues mux.ticket_done and pulses happy/Waving.
@@ -7364,14 +7327,6 @@ fn ticket_224_mux_buddy_reactions_prompt_output_actions_right_panel_and_owod_loo
     mux_rt.shell_mut().set_buddy_installed(true);
     mux_rt.shell_mut().set_display_mode(DisplayMode::Fun);
     mux_rt.shell_mut().right_panel_mut().is_open = true;
-    mux_rt.shell_mut().right_panel_mut().ctx_agent = Some(ContextualAgentState {
-        session_name: "e2e".into(),
-        monogram: "E2".into(),
-        buddy_id: "owo_bot".into(),
-        readout: "ok".into(),
-        draft: TextEditor::new(),
-        logs: Vec::new(),
-    });
     let shared_mux = Arc::new(Mutex::new(mux_rt));
     let stop_mux = Arc::new(AtomicBool::new(false));
     let mux_handle = {
@@ -7384,15 +7339,17 @@ fn ticket_224_mux_buddy_reactions_prompt_output_actions_right_panel_and_owod_loo
     // Wait briefly for both daemons to register and exchange initial state.
     thread::sleep(Duration::from_millis(180));
 
-    // Queue a Contextual Agent prompt submission inside owo-mux -> flows over owod.sock -> owo-buddyd ->
+    // Queue a prompt submission inside owo-mux -> flows over owod.sock -> owo-buddyd ->
     // LlmWorker -> state.publish("buddy.ambient") -> state.delta back to owo-mux!
     {
         let mut guard = shared_mux.lock().map_err(|_| "mux lock")?;
-        guard.shell_mut().right_panel_mut().ctx_agent_focused = true;
-        if let Some(agent) = guard.shell_mut().right_panel_mut().ctx_agent.as_mut() {
-            agent.draft.insert_str("cargo test --workspace");
-        }
-        let _ = guard.inject_in_viewport(&enter_batch(), 1_440, 900)?;
+        guard.shell_mut().queue_mux_buddy_event(
+            "mux.prompt_submitted",
+            "cargo test --workspace",
+            None,
+            None,
+            20_500,
+        );
     }
 
     let mut got_live_llm_quip = false;
@@ -7404,10 +7361,12 @@ fn ticket_224_mux_buddy_reactions_prompt_output_actions_right_panel_and_owod_loo
                 .texts
                 .iter()
                 .any(|t| t.id == "habitat_bubble_text" && t.text == "live metal reaction!");
-            let right_ok = scene
-                .texts
-                .iter()
-                .any(|t| t.id == "right_ctx_agent_readout" && t.text.contains("live metal reaction!"));
+            let right_ok = guard
+                .shell()
+                .right_panel()
+                .buddy_quip
+                .as_deref()
+                .is_some_and(|q| q.contains("live metal reaction!"));
             if bubble_ok && right_ok {
                 got_live_llm_quip = true;
                 break;

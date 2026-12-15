@@ -11,12 +11,13 @@ use owo_ctl::LayoutRect;
 use serde::{Deserialize, Serialize};
 
 use crate::biome_art::{append_biome_frame_texture, append_space_top_bar_pcb_corners};
-use crate::headless::{AUTH_PILL_HEIGHT, TOP_BAR_HEIGHT};
+use crate::headless::AUTH_PILL_HEIGHT;
 use crate::palette::{PaletteRegistry, ResolvedTheme};
 use crate::px_icon::{push_px_icon, PxIcon};
 use crate::render_target::{
     ColorRgba, Rect, RenderScene, SceneQuad, SceneText, TextAlign, Z_PANEL, Z_POPOVER,
 };
+use crate::right_panel::is_light_theme;
 use crate::DisplayMode;
 
 static BUILTIN_REGISTRY: LazyLock<PaletteRegistry> = LazyLock::new(PaletteRegistry::new);
@@ -136,7 +137,7 @@ pub struct TopBarState {
 
 impl Default for TopBarState {
     fn default() -> Self {
-        Self::default_boring()
+        Self::empty_live()
     }
 }
 
@@ -610,299 +611,6 @@ impl TopBarState {
 
     pub fn cancel_pending_handoff(&mut self) {
         self.pending_handoff = None;
-    }
-
-    /// Builds canonical top-bar quads (strictly 3 `top_bar_item` hit targets + internal lamps/swatches).
-    #[must_use]
-    pub fn build_quads(&self, width: f64, theme: &ResolvedTheme) -> Vec<SceneQuad> {
-        if !width.is_finite() || width <= 0.0 {
-            return Vec::new();
-        }
-        let t = &theme.tokens;
-        let is_fun = theme.mode == DisplayMode::Fun;
-        let border_w = if is_fun { t.border_px.max(2.0) } else { 1.0 };
-        let pill_radius = if is_fun { 0.0 } else { 5.0 };
-        let item_y = ((TOP_BAR_HEIGHT - AUTH_PILL_HEIGHT) * 0.5).floor();
-        let picker_w = PICKER_TRIGGER_WIDTH.min((width - 268.0).max(48.0));
-        let picker_x = (width - picker_w - 12.0).max(256.0);
-        let auth_status = self.auth_summary_status();
-        let auth_border = if self.auth_popover_open {
-            t.accent
-        } else {
-            t.border
-        };
-
-        let mut bar_frame = SceneQuad::v16_frame_for_biome(
-            "top_bar",
-            Rect::new(0.0, 0.0, width, TOP_BAR_HEIGHT),
-            t.panel,
-            t.border,
-            &theme.palette_id,
-            is_fun,
-        )
-        .with_z_layer(Z_PANEL);
-        bar_frame.kind = "chrome".to_owned();
-
-        vec![
-            bar_frame,
-            SceneQuad::new(
-                "top_bar_border",
-                "decoration",
-                0.0,
-                TOP_BAR_HEIGHT - 1.0,
-                width,
-                1.0,
-                t.border,
-            ),
-            // Item 1: Clickable OwO MUX badge (26px height)
-            SceneQuad::new(
-                "mux_badge",
-                "top_bar_item",
-                12.0,
-                item_y,
-                BRAND_TILE_WIDTH,
-                AUTH_PILL_HEIGHT,
-                t.panel_2,
-            )
-            .with_border(t.border_hi, border_w)
-            .with_radius(pill_radius),
-            SceneQuad::new(
-                "mux_badge_dot",
-                "decoration",
-                21.0,
-                item_y + 9.0,
-                8.0,
-                8.0,
-                t.accent,
-            ),
-            SceneQuad::new(
-                "mux_badge_label",
-                "decoration",
-                36.0,
-                item_y + 10.0,
-                60.0,
-                6.0,
-                t.text,
-            ),
-            // Item 2: Single quiet 26px Auth tile (Cmd+U) with status lamp
-            SceneQuad::new(
-                "auth_pill",
-                "top_bar_item",
-                114.0,
-                item_y,
-                AUTH_TILE_WIDTH,
-                AUTH_PILL_HEIGHT,
-                if is_fun && !self.auth_popover_open {
-                    ColorRgba::rgba(0, 0, 0, 77)
-                } else {
-                    t.panel_2
-                },
-            )
-            .with_border(auth_border, 1.0)
-            .with_radius(pill_radius),
-            SceneQuad::new(
-                "auth_pill_border",
-                "decoration",
-                114.0,
-                item_y + AUTH_PILL_HEIGHT - 1.0,
-                AUTH_TILE_WIDTH,
-                1.0,
-                auth_border,
-            ),
-            SceneQuad::new(
-                "auth_lamp",
-                "decoration",
-                124.0,
-                item_y + 9.0,
-                7.0,
-                7.0,
-                auth_status.lamp_color(theme),
-            ),
-            SceneQuad::new(
-                "auth_pill_label",
-                "decoration",
-                138.0,
-                item_y + 10.0,
-                44.0,
-                6.0,
-                t.text,
-            ),
-            SceneQuad::new(
-                "auth_pill_count",
-                "decoration",
-                186.0,
-                item_y + 10.0,
-                26.0,
-                6.0,
-                t.muted,
-            ),
-            // Item 3: Palette / biome picker (26px height)
-            SceneQuad::new(
-                "palette_picker",
-                "top_bar_item",
-                picker_x,
-                item_y,
-                picker_w,
-                AUTH_PILL_HEIGHT,
-                t.panel_2,
-            )
-            .with_border(t.accent, 2.0),
-            SceneQuad::new(
-                "palette_picker_border",
-                "decoration",
-                picker_x,
-                item_y + AUTH_PILL_HEIGHT - 2.0,
-                picker_w,
-                2.0,
-                t.accent,
-            ),
-            SceneQuad::new(
-                "palette_swatch",
-                "decoration",
-                picker_x + 10.0,
-                item_y + 9.0,
-                8.0,
-                8.0,
-                t.swatch,
-            ),
-            SceneQuad::new(
-                "palette_picker_label",
-                "decoration",
-                picker_x + 26.0,
-                item_y + 10.0,
-                (picker_w - 40.0).max(16.0),
-                6.0,
-                t.text,
-            ),
-        ]
-    }
-
-    /// Builds active top-bar popover quads (`auth_popover` or `palette_popover`) above main panes.
-    #[must_use]
-    pub fn build_popover_quads(
-        &self,
-        width: f64,
-        theme: &ResolvedTheme,
-        registry: &PaletteRegistry,
-    ) -> Vec<SceneQuad> {
-        if !width.is_finite() || width <= 0.0 {
-            return Vec::new();
-        }
-        let t = &theme.tokens;
-        let is_fun = theme.mode == DisplayMode::Fun;
-        let mut quads = Vec::new();
-        if self.auth_popover_open {
-            let enabled = self.enabled_auth_providers();
-            let pop_w = 400.0_f64.min((width - 24.0).max(120.0));
-            let rows_h = (enabled.len() as f64) * 24.0;
-            let extra_h = if self.pending_handoff.is_some() {
-                64.0
-            } else {
-                12.0
-            };
-            let pop_h = (40.0 + rows_h + extra_h).max(164.0);
-            let pop_x = 118.0_f64.min((width - pop_w - 12.0).max(12.0));
-            let pop_y = TOP_BAR_HEIGHT + 6.0;
-            quads.push(popover_frame_quad(
-                "auth_popover",
-                Rect::new(pop_x, pop_y, pop_w, pop_h),
-                theme,
-                is_fun,
-            ));
-            quads.push(
-                SceneQuad::new(
-                    "auth_popover_hdr",
-                    "decoration",
-                    pop_x + 2.0,
-                    pop_y + 2.0,
-                    pop_w - 4.0,
-                    26.0,
-                    t.panel_2,
-                )
-                .with_z_layer(Z_POPOVER),
-            );
-            for (idx, prov) in enabled.iter().enumerate() {
-                let row_y = pop_y + 34.0 + (idx as f64) * 24.0;
-                let is_active = prov.id == self.active_auth_provider_id;
-                let bg = if is_active { t.panel_2 } else { t.surface };
-                quads.push(
-                    SceneQuad::new(
-                        format!("auth_provider_{}", prov.id),
-                        "popover_item",
-                        pop_x + 8.0,
-                        row_y,
-                        pop_w - 16.0,
-                        20.0,
-                        bg,
-                    )
-                    .with_border(if is_active { t.accent } else { t.border }, 1.0)
-                    .with_z_layer(Z_POPOVER),
-                );
-                quads.push(
-                    SceneQuad::new(
-                        format!("auth_provider_lamp_{}", prov.id),
-                        "decoration",
-                        pop_x + 14.0,
-                        row_y + 6.0,
-                        7.0,
-                        7.0,
-                        prov.status.lamp_color(theme),
-                    )
-                    .with_z_layer(Z_POPOVER),
-                );
-            }
-        }
-        if self.palette_popover_open {
-            let options = match theme.mode {
-                DisplayMode::Boring => registry.boring_palettes(),
-                DisplayMode::Fun => registry.fun_biomes(),
-            };
-            let rows = options.len().div_ceil(2).max(1);
-            let pop_w = 374.0_f64.min((width - 24.0).max(120.0));
-            let pop_h = 38.0 + (rows as f64) * 44.0 + ((rows - 1) as f64) * 6.0 + 10.0;
-            let pop_x = (width - pop_w - 12.0).max(12.0);
-            let pop_y = TOP_BAR_HEIGHT + 6.0;
-            quads.push(popover_frame_quad(
-                "palette_popover",
-                Rect::new(pop_x, pop_y, pop_w, pop_h),
-                theme,
-                is_fun,
-            ));
-            let col_w = ((pop_w - 26.0) * 0.5).max(40.0);
-            for (idx, opt) in options.iter().enumerate() {
-                let col = idx % 2;
-                let row = idx / 2;
-                let ox = pop_x + 10.0 + (col as f64) * (col_w + 6.0);
-                let oy = pop_y + 38.0 + (row as f64) * 50.0;
-                let is_active = opt.id == theme.palette_id;
-                quads.push(
-                    SceneQuad::new(
-                        format!("palette_opt_{}", opt.id),
-                        "popover_item",
-                        ox,
-                        oy,
-                        col_w,
-                        44.0,
-                        if is_active { t.panel_2 } else { t.surface },
-                    )
-                    .with_border(if is_active { t.accent } else { t.border }, 2.0)
-                    .with_z_layer(Z_POPOVER),
-                );
-                quads.push(
-                    SceneQuad::new(
-                        format!("palette_opt_swatch_{}", opt.id),
-                        "decoration",
-                        ox + 8.0,
-                        oy + 9.0,
-                        8.0,
-                        8.0,
-                        opt.tokens.swatch,
-                    )
-                    .with_z_layer(Z_POPOVER),
-                );
-            }
-        }
-        quads
     }
 
     /// Appends Variant `#16` `46px` `.v16-topbar.v16-frame` quads, `PxIcon` sprites, `0xProto`
@@ -2541,10 +2249,6 @@ fn layout_auth_footer_buttons_two(lx: f64, inner_w: f64) -> [(f64, f64); 2] {
         let bw = ((inner_w - min_gap) * 0.5).max(16.0);
         [(lx, bw), (lx + bw + min_gap, bw)]
     }
-}
-
-const fn is_light_theme(theme: &ResolvedTheme) -> bool {
-    theme.tokens.bg.r > 180 && theme.tokens.bg.g > 180 && theme.tokens.bg.b > 180
 }
 
 const fn with_alpha(c: ColorRgba, alpha: u8) -> ColorRgba {

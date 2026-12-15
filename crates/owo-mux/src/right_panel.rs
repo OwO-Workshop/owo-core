@@ -6,7 +6,6 @@
 //! - **Speak tab** with live Floating Pill preview (`BuddyCatalog` sprite + 8-bar pixel waveform) and 4 transcripts
 //!   with `[← Insert into Terminal]` buttons (`speak_insert_<idx>`)
 //! - **Artifacts tab** with single-row OwO artifacts and clickable inline preview / external open state
-//! - **Contextual Agent** tab-less mode for non-terminal product sessions
 
 use std::path::PathBuf;
 
@@ -15,7 +14,6 @@ use owo_ctl::LayoutRect;
 use crate::anim::{derive_anim_seed, OrganicAnim, SeededAnimation};
 use crate::atlas_cache::{BuddyBadge, BuddyCatalog, BuddyPose, BuddyStyle};
 use crate::biome_art;
-use crate::monitor_wire::MonitorWireState;
 use crate::palette::ResolvedTheme;
 use crate::px_icon::{
     push_px_icon, px_icon_rgba, status_pip_sprite, BuddyAccessory, BuddyHat, PxIcon, StatusPipKind,
@@ -24,13 +22,9 @@ use crate::render_target::{
     push_pixel_scrollbar, ColorRgba, PixelScrollbarParams, Rect, RenderScene, SceneGlow, SceneQuad,
     SceneText, TextAlign, Z_MODAL, Z_MODAL_SCRIM, Z_PANEL, PIXEL_SCROLLBAR_WIDTH,
 };
-use crate::terminal_pane::{
-    append_text_editor_visuals, text_editor_point_to_visual, TextEditorRenderSpec,
-};
-use crate::text_editor::TextEditor;
-use crate::{DisplayMode, MonitorOverlay};
+use crate::DisplayMode;
 
-/// Standard workspace tabs when Monitor / Wire Inspector and Contextual Agent are inactive.
+/// Standard workspace tabs when Monitor / Wire Inspector are inactive.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum RightPanelTab {
     #[default]
@@ -118,64 +112,6 @@ pub struct DictationEntry {
 }
 
 pub use owo_ctl::artifacts::ArtifactEntry;
-
-/// Severity/role of a single line inside Contextual Agent mode.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AgentLogKind {
-    Sys,
-    Cmd,
-    Ok,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AgentLogLine {
-    pub kind: AgentLogKind,
-    pub text: String,
-}
-
-/// Tab-less Contextual Agent panel state for product sessions (e.g. `owo-hardware`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ContextualAgentState {
-    pub session_name: String,
-    pub monogram: String,
-    pub buddy_id: String,
-    pub readout: String,
-    pub draft: TextEditor,
-    pub logs: Vec<AgentLogLine>,
-}
-
-const CTX_AGENT_FONT_SIZE: f64 = 10.0;
-const CTX_AGENT_LINE_HEIGHT: f64 = 15.0;
-const CTX_AGENT_CELL_WIDTH: f64 = 6.2;
-const CTX_AGENT_MAX_LINES: usize = 4;
-
-impl ContextualAgentState {
-    /// Computes `(form_y, form_h, input_rect, text_rect, max_cols)` for `ctx_agent_input`.
-    #[must_use]
-    pub fn input_geometry(&self, bounds: Rect) -> (f64, f64, Rect, Rect, usize) {
-        let hdr_h = 42.0;
-        let input_w = (bounds.width - 20.0).max(20.0);
-        let text_w = (input_w - 16.0).max(16.0);
-        let max_cols = ((text_w / CTX_AGENT_CELL_WIDTH).floor() as usize).max(1);
-        let lines = self
-            .draft
-            .layout(max_cols)
-            .line_count()
-            .clamp(1, CTX_AGENT_MAX_LINES);
-        let desired_form_h = (lines as f64) * CTX_AGENT_LINE_HEIGHT + 32.0;
-        let max_form_h = (bounds.height - hdr_h - 48.0).max(56.0);
-        let form_h = desired_form_h.clamp(56.0, max_form_h);
-        let form_y = (bounds.bottom() - form_h - 2.0).max(bounds.y + hdr_h + 12.0);
-        let input_rect = Rect::new(bounds.x + 10.0, form_y + 8.0, input_w, form_h - 16.0);
-        let text_rect = Rect::new(
-            input_rect.x + 8.0,
-            input_rect.y + 6.0,
-            text_w,
-            (input_rect.height - 12.0).max(12.0),
-        );
-        (form_y, form_h, input_rect, text_rect, max_cols)
-    }
-}
 
 const RIGHT_PANEL_SCROLLBAR_GUTTER: f64 = 10.0;
 const RIGHT_PANEL_PAD: f64 = 10.0;
@@ -269,17 +205,13 @@ pub struct RightPanelState {
     pub focused_item_idx: Option<usize>,
     /// Optional hovered element ID for accent border highlight.
     pub hovered_id: Option<String>,
-    /// When `Some`, replaces the 3-tab panel with the tab-less Contextual Agent console.
-    pub ctx_agent: Option<ContextualAgentState>,
-    /// Whether the Contextual Agent multi-line `TextEditor` input currently owns keyboard focus.
-    pub ctx_agent_focused: bool,
     /// Per-tab vertical scroll offsets in logical pixels (`[Tickets, Speak, Files/Artifacts]`).
     scroll_offsets_px: [f64; 3],
 }
 
 impl Default for RightPanelState {
     fn default() -> Self {
-        Self::default_seeded()
+        Self::empty_live()
     }
 }
 
@@ -391,8 +323,6 @@ impl RightPanelState {
             is_focused: false,
             focused_item_idx: None,
             hovered_id: None,
-            ctx_agent: None,
-            ctx_agent_focused: false,
             scroll_offsets_px: [0.0; 3],
         }
     }
@@ -428,51 +358,8 @@ impl RightPanelState {
             is_focused: false,
             focused_item_idx: None,
             hovered_id: None,
-            ctx_agent: None,
-            ctx_agent_focused: false,
             scroll_offsets_px: [0.0; 3],
         }
-    }
-
-    /// Maps a logical viewport point inside `panel_rect` to `(visual_row, visual_col, max_cols)`
-    /// inside the Contextual Agent `TextEditor`, if active.
-    #[must_use]
-    pub fn ctx_agent_point_to_visual(
-        &self,
-        panel_rect: Rect,
-        pt: (f64, f64),
-    ) -> Option<(usize, usize, usize)> {
-        let agent = self.ctx_agent.as_ref()?;
-        let bounds = Rect::new(
-            panel_rect.x + RIGHT_PANEL_PAD,
-            panel_rect.y + RIGHT_PANEL_PAD,
-            (panel_rect.width - RIGHT_PANEL_PAD * 2.0).max(0.0),
-            (panel_rect.height - RIGHT_PANEL_PAD * 2.0).max(24.0),
-        );
-        let (_, _, _, text_rect, _) = agent.input_geometry(bounds);
-        Some(text_editor_point_to_visual(
-            &agent.draft,
-            text_rect,
-            CTX_AGENT_LINE_HEIGHT,
-            CTX_AGENT_CELL_WIDTH,
-            CTX_AGENT_MAX_LINES,
-            pt,
-        ))
-    }
-
-    /// Returns the monospace column budget for the Contextual Agent input inside `panel_rect`.
-    #[must_use]
-    pub fn ctx_agent_max_cols(&self, panel_rect: Rect) -> usize {
-        let Some(agent) = self.ctx_agent.as_ref() else {
-            return 28;
-        };
-        let bounds = Rect::new(
-            panel_rect.x + RIGHT_PANEL_PAD,
-            panel_rect.y + RIGHT_PANEL_PAD,
-            (panel_rect.width - RIGHT_PANEL_PAD * 2.0).max(0.0),
-            (panel_rect.height - RIGHT_PANEL_PAD * 2.0).max(24.0),
-        );
-        agent.input_geometry(bounds).4
     }
 
     const fn tab_scroll_index(tab: RightPanelTab) -> usize {
@@ -555,7 +442,6 @@ impl RightPanelState {
         panel_bounds: Rect,
     ) -> Option<(f64, f64, f64, f64)> {
         if !self.is_open
-            || self.ctx_agent.is_some()
             || !panel_bounds.x.is_finite()
             || !panel_bounds.y.is_finite()
             || !panel_bounds.width.is_finite()
@@ -799,7 +685,6 @@ impl RightPanelState {
     #[must_use]
     pub fn has_blinking_pip(&self) -> bool {
         self.is_open
-            && self.ctx_agent.is_none()
             && self.active_tab == RightPanelTab::Tickets
             && self.tickets.iter().any(|t| {
                 matches!(
@@ -1009,21 +894,6 @@ impl RightPanelState {
                 Rect::new(x, y, width, height),
                 Z_PANEL,
             );
-        }
-
-        if let Some(agent) = &self.ctx_agent {
-            let mut sink = SceneSink {
-                theme,
-                buddy_catalog,
-                scene,
-                hit_rects,
-            };
-            self.append_contextual_agent(
-                agent,
-                Rect::new(x + pad, y + pad, inner_w, (height - pad * 2.0).max(24.0)),
-                &mut sink,
-            );
-            return;
         }
 
         // Top 3 mixed-case tab buttons with real 10x10 PxIcons: Tickets / Speak / Artifacts
@@ -2483,330 +2353,6 @@ impl RightPanelState {
         }
     }
 
-    fn append_contextual_agent(
-        &self,
-        agent: &ContextualAgentState,
-        bounds: Rect,
-        sink: &mut SceneSink<'_>,
-    ) {
-        let theme = sink.theme;
-        let t = &theme.tokens;
-        let is_fun = theme.mode == DisplayMode::Fun;
-
-        sink.scene.push_quad(
-            SceneQuad::new(
-                "right_ctx_agent",
-                "panel_item",
-                bounds.x,
-                bounds.y,
-                bounds.width,
-                bounds.height,
-                t.term_bg,
-            )
-            .with_border(t.border_hi, 2.0)
-            .with_z_layer(Z_PANEL),
-        );
-
-        let hdr_h = 42.0;
-        sink.scene.push_quad(
-            SceneQuad::new(
-                "right_ctx_agent_hdr",
-                "decoration",
-                bounds.x + 2.0,
-                bounds.y + 2.0,
-                (bounds.width - 4.0).max(16.0),
-                hdr_h,
-                t.panel_2,
-            )
-            .with_border(t.border, 1.0)
-            .with_z_layer(Z_PANEL),
-        );
-
-        if is_fun {
-            let pose = self.buddy_pose;
-            let ctx_anim = OrganicAnim::new(pose.frame_duration_ms().saturating_mul(8), 10);
-            let ctx_seed = derive_anim_seed(sink.scene.anim_seed, "ctx_agent_buddy");
-            let frame_idx =
-                ctx_anim.step(sink.scene.frame_time_ms, ctx_seed, 8, self.reduce_motion) as u32;
-            sink.buddy_catalog.push_buddy_composite(
-                sink.scene,
-                "right_ctx_agent_buddy",
-                &agent.buddy_id,
-                (pose, frame_idx),
-                Rect::new(bounds.x + 10.0, bounds.y + 10.0, 24.0, 24.0),
-                BuddyStyle {
-                    hat: BuddyHat::Auto,
-                    accessory: BuddyAccessory::None,
-                    badge: self.buddy_badge,
-                    biome_id: &theme.palette_id,
-                    flip_x: false,
-                    z_layer: Z_PANEL,
-                },
-            );
-        } else {
-            sink.scene.push_quad(
-                SceneQuad::new(
-                    "right_ctx_agent_mono",
-                    "decoration",
-                    bounds.x + 10.0,
-                    bounds.y + 10.0,
-                    24.0,
-                    24.0,
-                    t.panel,
-                )
-                .with_border(t.border, 1.0)
-                .with_z_layer(Z_PANEL),
-            );
-            sink.scene.push_text(SceneText {
-                id: "right_ctx_agent_mono_txt".into(),
-                x: bounds.x + 10.0,
-                y: bounds.y + 14.0,
-                width: 24.0,
-                height: 16.0,
-                text: agent.monogram.clone(),
-                font_size: 9.0,
-                bold: true,
-                color: t.accent,
-                align: TextAlign::Center,
-                z_layer: Z_PANEL,
-            });
-        }
-
-        sink.scene.push_text(SceneText {
-            id: "right_ctx_agent_title".into(),
-            x: bounds.x + 42.0,
-            y: bounds.y + 7.0,
-            width: (bounds.width - 52.0).max(20.0),
-            height: 15.0,
-            text: format!("{} agent", agent.session_name),
-            font_size: 11.0,
-            bold: true,
-            color: t.accent,
-            align: TextAlign::Left,
-            z_layer: Z_PANEL,
-        });
-        let readout_line = match self
-            .buddy_quip
-            .as_deref()
-            .map(str::trim)
-            .filter(|q| !q.is_empty())
-        {
-            Some(quip) if agent.readout.trim().is_empty() => quip.to_owned(),
-            Some(quip) => format!("{quip} · {}", agent.readout),
-            None => agent.readout.clone(),
-        };
-        sink.scene.push_text(SceneText {
-            id: "right_ctx_agent_readout".into(),
-            x: bounds.x + 42.0,
-            y: bounds.y + 23.0,
-            width: (bounds.width - 52.0).max(20.0),
-            height: 14.0,
-            text: truncate_single_line(&readout_line, 36),
-            font_size: 9.5,
-            bold: false,
-            color: t.muted,
-            align: TextAlign::Left,
-            z_layer: Z_PANEL,
-        });
-
-        let (form_y, form_h, input_rect, text_rect, _max_cols) = agent.input_geometry(bounds);
-        let mut ly = bounds.y + hdr_h + 10.0;
-        let max_log_chars = ((bounds.width - 20.0) / 6.6).floor().max(12.0) as usize;
-        for (li, entry) in agent.logs.iter().take(40).enumerate() {
-            if ly + 15.0 > form_y - 6.0 {
-                break;
-            }
-            let (col, bold) = match entry.kind {
-                AgentLogKind::Cmd => (t.accent, true),
-                AgentLogKind::Ok => (t.ok, false),
-                AgentLogKind::Sys => (t.muted, false),
-            };
-            sink.scene.push_text(SceneText {
-                id: format!("right_ctx_agent_log_{li}"),
-                x: bounds.x + 10.0,
-                y: ly,
-                width: (bounds.width - 20.0).max(20.0),
-                height: 15.0,
-                text: truncate_single_line(&entry.text, max_log_chars),
-                font_size: 10.5,
-                bold,
-                color: col,
-                align: TextAlign::Left,
-                z_layer: Z_PANEL,
-            });
-            ly += 16.0;
-        }
-
-        sink.scene.push_quad(
-            SceneQuad::new(
-                "right_ctx_agent_form",
-                "decoration",
-                bounds.x + 2.0,
-                form_y,
-                (bounds.width - 4.0).max(16.0),
-                form_h,
-                t.panel_2,
-            )
-            .with_border(t.border, 1.0)
-            .with_z_layer(Z_PANEL),
-        );
-        let input_border = if self.ctx_agent_focused {
-            t.accent
-        } else {
-            t.border
-        };
-        let input_quad = SceneQuad::new(
-            "ctx_agent_input",
-            "text_input",
-            input_rect.x,
-            input_rect.y,
-            input_rect.width,
-            input_rect.height,
-            t.bg,
-        )
-        .with_border(input_border, 2.0)
-        .with_z_layer(Z_PANEL);
-        sink.hit_rects.push(input_quad.to_layout_rect());
-        sink.scene.push_quad(input_quad);
-
-        let placeholder = format!("Tell {} agent what to do...", agent.session_name);
-        append_text_editor_visuals(
-            &agent.draft,
-            &TextEditorRenderSpec {
-                id_prefix: "ctx_agent_input_txt",
-                placeholder: &placeholder,
-                rect: text_rect,
-                font_size: CTX_AGENT_FONT_SIZE,
-                line_height: CTX_AGENT_LINE_HEIGHT,
-                cell_width: CTX_AGENT_CELL_WIDTH,
-                max_visible_lines: CTX_AGENT_MAX_LINES,
-                focused: self.ctx_agent_focused,
-                z_layer: Z_PANEL,
-            },
-            theme,
-            sink.scene,
-        );
-    }
-
-    /// Builds canonical `316px` right-panel quads.
-    ///
-    /// When `monitor_wire.mode() != Closed`, delegates to the tab-less Monitor/Wire renderer.
-    #[must_use]
-    pub fn build_quads(
-        &self,
-        x: f64,
-        y: f64,
-        w: f64,
-        h: f64,
-        theme: &ResolvedTheme,
-        monitor_wire: &MonitorWireState,
-    ) -> Vec<SceneQuad> {
-        let t = &theme.tokens;
-        let mut quads = vec![
-            SceneQuad::new("right_panel", "panel", x, y, w, h, t.panel),
-            SceneQuad::new("right_panel_border", "decoration", x, y, 1.0, h, t.border),
-        ];
-
-        if monitor_wire.mode() != MonitorOverlay::Closed {
-            quads.extend(monitor_wire.build_panel_quads(x, y, w, h, theme));
-            return quads;
-        }
-
-        let pad = 10.0;
-        let inner_w = (w - pad * 2.0).max(24.0);
-        let tab_gap = 6.0;
-        let tab_w = ((inner_w - tab_gap * 2.0) / 3.0).max(16.0);
-        let tabs = [
-            (RightPanelTab::Tickets, "right_tab_tickets"),
-            (RightPanelTab::Speak, "right_tab_speak"),
-            (RightPanelTab::Files, "right_tab_files"),
-        ];
-        for (idx, (tab, rect_id)) in tabs.iter().enumerate() {
-            let tx = x + pad + (idx as f64) * (tab_w + tab_gap);
-            let is_active = self.active_tab == *tab;
-            quads.push(SceneQuad::new(
-                *rect_id,
-                "right_panel_tab",
-                tx,
-                y + pad,
-                tab_w,
-                24.0,
-                if is_active { t.accent } else { t.panel_2 },
-            ));
-        }
-
-        let mut row_y = y + 46.0;
-        match self.active_tab {
-            RightPanelTab::Tickets => {
-                for (idx, ticket) in self.tickets.iter().enumerate() {
-                    if row_y + 44.0 > y + h - 10.0 {
-                        break;
-                    }
-                    quads.push(SceneQuad::new(
-                        format!("right_ticket_{idx}"),
-                        "panel_item",
-                        x + pad,
-                        row_y,
-                        inner_w,
-                        42.0,
-                        t.panel_2,
-                    ));
-                    quads.push(SceneQuad::new(
-                        format!("right_ticket_pip_{idx}"),
-                        "decoration",
-                        x + pad + inner_w - 15.0,
-                        row_y + 10.0,
-                        7.0,
-                        7.0,
-                        if ticket.status == "done" {
-                            t.ok
-                        } else if ticket.status == "in_progress" {
-                            t.warn
-                        } else {
-                            t.idle
-                        },
-                    ));
-                    row_y += 50.0;
-                }
-            }
-            RightPanelTab::Speak => {
-                for (idx, _dict) in self.dictations.iter().enumerate() {
-                    if row_y + 56.0 > y + h - 10.0 {
-                        break;
-                    }
-                    quads.push(SceneQuad::new(
-                        format!("right_dict_{idx}"),
-                        "panel_item",
-                        x + pad,
-                        row_y,
-                        inner_w,
-                        54.0,
-                        t.panel_2,
-                    ));
-                    row_y += 62.0;
-                }
-            }
-            RightPanelTab::Files => {
-                for (idx, _art) in self.artifacts.iter().enumerate() {
-                    if row_y + 36.0 > y + h - 10.0 {
-                        break;
-                    }
-                    quads.push(SceneQuad::new(
-                        format!("right_artifact_{idx}"),
-                        "panel_item",
-                        x + pad,
-                        row_y,
-                        inner_w,
-                        34.0,
-                        t.panel_2,
-                    ));
-                    row_y += 42.0;
-                }
-            }
-        }
-
-        quads
-    }
 }
 
 struct SceneSink<'a> {
@@ -2877,11 +2423,13 @@ pub(crate) fn push_px_icon_themed(
     }
 }
 
-fn is_light_theme(theme: &ResolvedTheme) -> bool {
-    theme.palette_id == "paper-light"
+/// Returns `true` when the active theme background has high perceptual luminance (light theme).
+pub(crate) fn is_light_theme(theme: &ResolvedTheme) -> bool {
+    let bg = theme.tokens.bg;
+    0.2126 * f64::from(bg.r) + 0.7152 * f64::from(bg.g) + 0.0722 * f64::from(bg.b) > 128.0
 }
 
-fn card_bg(theme: &ResolvedTheme) -> ColorRgba {
+pub(crate) fn card_bg(theme: &ResolvedTheme) -> ColorRgba {
     if is_light_theme(theme) {
         theme.tokens.surface
     } else {
@@ -2889,7 +2437,7 @@ fn card_bg(theme: &ResolvedTheme) -> ColorRgba {
     }
 }
 
-fn pill_bg(theme: &ResolvedTheme) -> ColorRgba {
+pub(crate) fn pill_bg(theme: &ResolvedTheme) -> ColorRgba {
     if is_light_theme(theme) {
         ColorRgba::rgb(0xe2, 0xe6, 0xee)
     } else {
@@ -2897,7 +2445,7 @@ fn pill_bg(theme: &ResolvedTheme) -> ColorRgba {
     }
 }
 
-fn stage_bg(theme: &ResolvedTheme) -> ColorRgba {
+pub(crate) fn stage_bg(theme: &ResolvedTheme) -> ColorRgba {
     if is_light_theme(theme) {
         theme.tokens.surface
     } else {
@@ -2905,7 +2453,7 @@ fn stage_bg(theme: &ResolvedTheme) -> ColorRgba {
     }
 }
 
-fn modal_scrim_color(theme: &ResolvedTheme) -> ColorRgba {
+pub(crate) fn modal_scrim_color(theme: &ResolvedTheme) -> ColorRgba {
     if is_light_theme(theme) {
         ColorRgba::rgba(16, 24, 40, 82)
     } else {
@@ -2913,7 +2461,7 @@ fn modal_scrim_color(theme: &ResolvedTheme) -> ColorRgba {
     }
 }
 
-fn contrast_on_accent(theme: &ResolvedTheme) -> ColorRgba {
+pub(crate) fn contrast_on_accent(theme: &ResolvedTheme) -> ColorRgba {
     if is_light_theme(theme) {
         ColorRgba::rgb(0xff, 0xff, 0xff)
     } else {
@@ -3105,7 +2653,7 @@ fn ticket_status_meta<'a>(
     }
 }
 
-fn truncate_single_line(text: &str, max_chars: usize) -> String {
+pub(crate) fn truncate_single_line(text: &str, max_chars: usize) -> String {
     let max_c = max_chars.max(4);
     let count = text.chars().count();
     if count <= max_c {
@@ -3185,4 +2733,34 @@ fn wrap_text_lines(text: &str, max_chars: usize, max_lines: usize) -> Vec<String
         lines.push(cur);
     }
     lines
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_light_theme;
+    use crate::palette::PaletteRegistry;
+    use crate::DisplayMode;
+
+    #[test]
+    fn luminance_based_is_light_theme_detects_custom_light_and_dark_palettes() {
+        let mut reg = PaletteRegistry::new();
+        let light_ok = reg.register_custom_boring_json(
+            r##"{"id":"custom-ivory","label":"Custom Ivory","bg":"#f7f5ee","panel":"#ebe8de","accent":"#2563eb"}"##,
+        );
+        assert!(light_ok.is_ok());
+        let dark_ok = reg.register_custom_boring_json(
+            r##"{"id":"custom-midnight","label":"Custom Midnight","bg":"#111827","panel":"#1f2937","accent":"#60a5fa"}"##,
+        );
+        assert!(dark_ok.is_ok());
+
+        let custom_light = reg.resolve(DisplayMode::Boring, "custom-ivory", "ancient-temple", false);
+        assert!(
+            is_light_theme(&custom_light),
+            "custom light bg must be classified as light via luminance, not hardcoded paper-light"
+        );
+        let custom_dark = reg.resolve(DisplayMode::Boring, "custom-midnight", "ancient-temple", false);
+        assert!(!is_light_theme(&custom_dark));
+        let paper_light = reg.resolve(DisplayMode::Boring, "paper-light", "ancient-temple", false);
+        assert!(is_light_theme(&paper_light));
+    }
 }
