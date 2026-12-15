@@ -2080,7 +2080,8 @@ fn issue_314_typed_password_never_reaches_owo_log() -> TestResult {
     )?;
     let viewer = connect_mux_client(&sock_path, "viewer-keylog")?;
     let (viewer_ctl, mut pty, _) = open_pty_socketpair(viewer, "ses-keylog")?;
-    pty.set_write_timeout(Some(Duration::from_secs(2)))?;
+    pty.set_write_timeout(Some(Duration::from_secs(2)))
+        .map_err(|e| format!("viewer set_write_timeout: {e}"))?;
 
     // Obvious test fixtures with distinct lengths so each `GOT_<len>` marker is unambiguous.
     let sent_secret = format!("{}{}", "FixturePw314", "Send");
@@ -2088,22 +2089,29 @@ fn issue_314_typed_password_never_reaches_owo_log() -> TestResult {
     // Kernel echo off first so no typed byte can come back as `pty_out`; markers are computed
     // by the shell so the echoed command line never matches them.
     send(&mut admin, "stty -echo; echo ARMED_$((40+2))\n")?;
-    read_until_contains(&mut pty, b"ARMED_42", Duration::from_secs(5))?;
+    read_until_contains(&mut pty, b"ARMED_42", Duration::from_secs(5))
+        .map_err(|e| format!("wait ARMED_42: {e}"))?;
 
     send(
         &mut admin,
         "read -s -p ASK_$((1+1)): pw; echo; echo GOT_${#pw}\n",
     )?;
-    read_until_contains(&mut pty, b"ASK_2:", Duration::from_secs(5))?;
+    read_until_contains(&mut pty, b"ASK_2:", Duration::from_secs(5))
+        .map_err(|e| format!("wait ASK_2: {e}"))?;
     send(&mut admin, &format!("{sent_secret}\n"))?;
     let sent_marker = format!("GOT_{}", sent_secret.len());
-    read_until_contains(&mut pty, sent_marker.as_bytes(), Duration::from_secs(5))?;
+    read_until_contains(&mut pty, sent_marker.as_bytes(), Duration::from_secs(5))
+        .map_err(|e| format!("wait sent marker: {e}"))?;
 
-    pty.write_all(b"read -s -p ASK_$((2+1)): pw; echo; echo GOT_${#pw}\n")?;
-    read_until_contains(&mut pty, b"ASK_3:", Duration::from_secs(5))?;
-    pty.write_all(format!("{streamed_secret}\n").as_bytes())?;
+    pty.write_all(b"read -s -p ASK_$((2+1)): pw; echo; echo GOT_${#pw}\n")
+        .map_err(|e| format!("viewer write read -s: {e}"))?;
+    read_until_contains(&mut pty, b"ASK_3:", Duration::from_secs(5))
+        .map_err(|e| format!("wait ASK_3: {e}"))?;
+    pty.write_all(format!("{streamed_secret}\n").as_bytes())
+        .map_err(|e| format!("viewer write secret: {e}"))?;
     let streamed_marker = format!("GOT_{}", streamed_secret.len());
-    read_until_contains(&mut pty, streamed_marker.as_bytes(), Duration::from_secs(5))?;
+    read_until_contains(&mut pty, streamed_marker.as_bytes(), Duration::from_secs(5))
+        .map_err(|e| format!("wait streamed marker: {e}"))?;
 
     // ptyd emits log chunks in order, so once the last `pty_out` marker is queryable every
     // earlier input chunk would be too.
