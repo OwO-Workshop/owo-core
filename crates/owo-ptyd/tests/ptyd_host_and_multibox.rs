@@ -2163,7 +2163,10 @@ fn issue_314_typed_password_never_reaches_owo_log() -> TestResult {
         };
         for secret in [&sent_secret, &streamed_secret] {
             assert!(
-                !bytes.windows(secret.len()).any(|w| w == secret.as_bytes()),
+                // Case-insensitive: the unicode61 FTS tokenizer stores tokens lowercased.
+                !bytes
+                    .windows(secret.len())
+                    .any(|w| w.eq_ignore_ascii_case(secret.as_bytes())),
                 "typed secret found in {}",
                 path.display()
             );

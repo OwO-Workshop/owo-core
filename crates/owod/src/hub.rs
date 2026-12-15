@@ -893,7 +893,6 @@ impl MicrokernelHub {
         mut config: HubConfig,
         clock: Arc<dyn Clock + Send + Sync>,
     ) -> Result<Self, CtlError> {
-        let boot_started_ms = clock.now_ms();
         let hub_epoch = config.server.hub_epoch.max(1);
         config.server.hub_epoch = hub_epoch;
         let shared_seq = Arc::new(AtomicU64::new(1));
@@ -905,6 +904,8 @@ impl MicrokernelHub {
             Arc::clone(&clock),
         )
         .map_err(log_err_to_ctl)?;
+        // Start the boot-reconcile window after the log store's one-time keystroke purge (#314).
+        let boot_started_ms = clock.now_ms();
 
         let mut registry = ServiceRegistry::with_windows(
             boot_started_ms,
@@ -4692,13 +4693,14 @@ impl ReactorRuntime {
             call_params.insert("arguments".into(), Value::Object(trunc));
         }
         // PTY input carries passwords typed at no-echo prompts; journal only its size (#314).
+        // shortcut: hard-codes ptyd session_send, upgrade to per-action redaction in service manifests.
         if call_params.get("service_id").and_then(Value::as_str) == Some("ptyd")
             && call_params.get("action").and_then(Value::as_str) == Some("session_send")
         {
             if let Some(Value::Object(args)) = call_params.get_mut("arguments") {
                 if let Some(input) = args.remove("input") {
                     let len = input.as_str().map_or(0, str::len);
-                    args.insert("input_bytes".into(), Value::from(len as u64));
+                    args.insert("input_bytes".into(), Value::from(len));
                 }
             }
         }

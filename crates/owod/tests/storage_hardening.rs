@@ -791,28 +791,38 @@ fn pty_in_input(message: &str) -> LogEmitInput {
 
 fn file_contains(path: &Path, needle: &str) -> Result<bool, Box<dyn std::error::Error>> {
     match fs::read(path) {
-        Ok(bytes) => Ok(bytes.windows(needle.len()).any(|w| w == needle.as_bytes())),
+        // Case-insensitive: the unicode61 FTS tokenizer stores tokens lowercased.
+        Ok(bytes) => Ok(bytes
+            .windows(needle.len())
+            .any(|w| w.eq_ignore_ascii_case(needle.as_bytes()))),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
         Err(err) => Err(format!("read {}: {err}", path.display()).into()),
     }
 }
 
-/// Issue #314: the hub refuses keystroke bodies from any producer.
+/// Issue #314: the hub refuses keystroke records from any producer, whether the bytes ride in
+/// the message or the payload.
 #[test]
 fn log_store_rejects_pty_in_with_message_body() -> Result<(), Box<dyn std::error::Error>> {
     let dir = TempTestDir::new("log-reject-pty-in")?;
     let store = LogStore::open(LogStoreConfig::new(dir.path().join("owo-log.db")))?;
 
-    let err = store
-        .emit(pty_in_input("x"))
-        .err()
-        .ok_or("pty_in with a body must be rejected")?;
-    assert_eq!(err.error_code(), ErrorCode::InvalidParams);
-    let journal_err = store
-        .emit_journal(pty_in_input("x"))
-        .err()
-        .ok_or("journal pty_in with a body must be rejected")?;
-    assert_eq!(journal_err.error_code(), ErrorCode::InvalidParams);
+    let payload_only = LogEmitInput {
+        payload: json!({"bytes": "x"}),
+        ..pty_in_input("")
+    };
+    for input in [pty_in_input("x"), payload_only] {
+        let err = store
+            .emit(input.clone())
+            .err()
+            .ok_or("pty_in must be rejected")?;
+        assert_eq!(err.error_code(), ErrorCode::InvalidParams);
+        let journal_err = store
+            .emit_journal(input)
+            .err()
+            .ok_or("journal pty_in must be rejected")?;
+        assert_eq!(journal_err.error_code(), ErrorCode::InvalidParams);
+    }
 
     store.flush()?;
     let rows = store.query(&LogQueryFilter {
@@ -824,8 +834,9 @@ fn log_store_rejects_pty_in_with_message_body() -> Result<(), Box<dyn std::error
     Ok(())
 }
 
-/// Issue #314: upgrading a v1 `owo-log.db` deletes every `pty_in` row and leaves no copy of its
-/// bytes in the rows, the FTS index, the main file or the WAL.
+/// Issue #314: the first open after upgrade deletes every logged keystroke and leaves no copy of
+/// its bytes in the rows, the FTS index, the main file or the WAL. `user_version` stays 1 so an
+/// older owod can still open the database.
 #[test]
 fn log_store_v2_migration_purges_pty_in_rows_fts_and_bytes()
 -> Result<(), Box<dyn std::error::Error>> {
@@ -845,10 +856,13 @@ fn log_store_v2_migration_purges_pty_in_rows_fts_and_bytes()
     store.flush()?;
     store.shutdown()?;
 
-    // Rewind to a v1 database holding keystroke rows, as ptyd wrote them before #314. This
+    // Rewind to a database holding keystroke rows, as owod stored them before #314. This
     // connection stays open so the seeded frames are still in the WAL when owod upgrades.
     let seed = open_hardened_connection(&log_path, DbOpenOptions::owo_log())?;
-    seed.pragma_update(None, "user_version", 1_u32)?;
+    seed.execute("DELETE FROM owo_log_purges", [])?;
+    let purged = |conn: &rusqlite::Connection| -> rusqlite::Result<i64> {
+        conn.query_row("SELECT count(*) FROM owo_log_purges", [], |r| r.get(0))
+    };
     for i in 0..200_i64 {
         seed.execute(
             "INSERT INTO logs(ts_ms, level, service, session_id, kind, message, payload_json) \
@@ -872,9 +886,33 @@ fn log_store_v2_migration_purges_pty_in_rows_fts_and_bytes()
         )?;
     }
     assert!(file_contains(&log_path, &secret)? || file_contains(&wal, &secret)?);
+    // The lowercased FTS token is on disk too, so the scans below can see index leftovers.
+    let lower = secret.to_lowercase();
+    let raw = [fs::read(&log_path)?, fs::read(&wal)?].concat();
+    assert!(raw.windows(lower.len()).any(|w| w == lower.as_bytes()));
+
+    // A reader pinning an old snapshot makes the byte scrub's checkpoint busy. owod must still
+    // boot with the rows gone, and leave the marker unset so the next open retries the scrub.
+    let reader = open_hardened_connection(&log_path, DbOpenOptions::owo_log())?;
+    reader.execute_batch("BEGIN")?;
+    let _: i64 = reader.query_row("SELECT count(*) FROM logs", [], |r| r.get(0))?;
+    let store = LogStore::open(LogStoreConfig::new(log_path.clone()))?;
+    assert_eq!(purged(&seed)?, 0);
+    let deferred_rows = store.query(&LogQueryFilter {
+        kind: Some(LogKind::PtyIn),
+        ..LogQueryFilter::default()
+    })?;
+    assert!(
+        deferred_rows.is_empty(),
+        "purge must commit even when the scrub is deferred"
+    );
+    reader.execute_batch("COMMIT")?;
+    drop(reader);
+    store.shutdown()?;
 
     let store = LogStore::open(LogStoreConfig::new(log_path.clone()))?;
-    assert_eq!(read_pragma_user_version(&seed)?, 2);
+    assert_eq!(purged(&seed)?, 1);
+    assert_eq!(read_pragma_user_version(&seed)?, 1);
     let pty_in_rows = store.query(&LogQueryFilter {
         kind: Some(LogKind::PtyIn),
         ..LogQueryFilter::default()
