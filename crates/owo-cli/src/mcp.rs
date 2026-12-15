@@ -195,18 +195,23 @@ pub struct McpToolEntry {
     pub action: String,
     pub description: String,
     pub input_schema: Map<String, Value>,
+    pub output_schema: Option<Map<String, Value>>,
     pub is_third_party: bool,
 }
 
 impl McpToolEntry {
-    /// Serializes this entry into the MCP `Tool` JSON object (`name`, `description`, `inputSchema`).
+    /// Serializes this entry into the MCP `Tool` JSON object with optional owner-declared `outputSchema`.
     #[must_use]
     pub fn to_mcp_tool_json(&self) -> Value {
-        json!({
+        let mut tool = json!({
             "name": self.name,
             "description": self.description,
-            "inputSchema": Value::Object(self.input_schema.clone()),
-        })
+            "inputSchema": self.input_schema,
+        });
+        if let Some(schema) = &self.output_schema {
+            tool["outputSchema"] = Value::Object(schema.clone());
+        }
+        tool
     }
 }
 
@@ -258,6 +263,13 @@ impl McpCatalog {
     }
 }
 
+pub(crate) fn visible_plugins<S: Read + Write>(rpc: &mut RpcClient<S>) -> BTreeSet<String> {
+    rpc.get_enabled_plugins().unwrap_or_else(|err| {
+        eprintln!("Cannot read plugin visibility; hiding third-party services: {err}");
+        BTreeSet::new()
+    })
+}
+
 /// Builds a sanitized, policy-gated [`McpCatalog`] from `service.discover` output and the set of
 /// explicitly enabled third-party plugins.
 #[must_use]
@@ -300,6 +312,10 @@ pub fn build_mcp_catalog(
             let Some((tool_name, action)) = mcp_tool_name(&product.service_id, &cmd.name) else {
                 continue;
             };
+            // Discovery must agree with tools/call when a product claims a kernel route.
+            if matches!(tool_name.as_str(), "owo_log_query" | "owo_log_emit") {
+                continue;
+            }
             by_name
                 .entry(tool_name.clone())
                 .or_insert_with(|| McpToolEntry {
@@ -312,6 +328,7 @@ pub fn build_mcp_catalog(
                         third_party,
                     ),
                     input_schema: sanitize_mcp_schema(&cmd.input_schema),
+                    output_schema: object_schema(&cmd.output_schema),
                     is_third_party: third_party,
                 });
         }
@@ -323,8 +340,16 @@ pub fn build_mcp_catalog(
     }
 }
 
+/// Do not manufacture an output contract for undeclared or non-object results.
+pub(crate) fn object_schema(schema: &Map<String, Value>) -> Option<Map<String, Value>> {
+    schema
+        .get("type")
+        .is_some_and(|kind| kind == "object")
+        .then(|| sanitize_mcp_schema(schema))
+}
+
 /// Returns built-in first-party MCP tools backed directly by frozen `owod` kernel primitives
-/// (`log.query` and `log.emit`) so `owo mcp` exposes them without requiring a fake service in
+/// (logs, service discovery and state reads) so `owo mcp` exposes them without requiring a fake service in
 /// `service.discover`.
 #[must_use]
 pub fn builtin_kernel_mcp_tools() -> Vec<McpToolEntry> {
@@ -382,6 +407,8 @@ pub fn builtin_kernel_mcp_tools() -> Vec<McpToolEntry> {
     };
 
     vec![
+        crate::control::discovery_tool(),
+        crate::control::state_tool(),
         McpToolEntry {
             name: "owo_log_emit".to_owned(),
             service_id: "log".to_owned(),
@@ -392,6 +419,7 @@ pub fn builtin_kernel_mcp_tools() -> Vec<McpToolEntry> {
                 false,
             ),
             input_schema: sanitize_mcp_schema(&emit_schema),
+            output_schema: None,
             is_third_party: false,
         },
         McpToolEntry {
@@ -404,6 +432,7 @@ pub fn builtin_kernel_mcp_tools() -> Vec<McpToolEntry> {
                 false,
             ),
             input_schema: sanitize_mcp_schema(&query_schema),
+            output_schema: None,
             is_third_party: false,
         },
     ]
@@ -427,7 +456,7 @@ impl<S: Read + Write> McpServer<S> {
     /// when opt-in state cannot be read).
     pub fn list_tools(&mut self) -> Result<McpCatalog, RpcError> {
         let discovered = self.rpc.service_discover(None, false)?;
-        let enabled = self.rpc.get_enabled_plugins().unwrap_or_default();
+        let enabled = visible_plugins(&mut self.rpc);
         let mut catalog = build_mcp_catalog(&discovered.products, &enabled);
 
         let mut merged: BTreeMap<String, McpToolEntry> = BTreeMap::new();
@@ -520,6 +549,12 @@ impl<S: Read + Write> McpServer<S> {
             }
         };
 
+        if let Some(action @ ("discover" | "state")) = tool_name.strip_prefix("owo_") {
+            return format_mcp_call_outcome(
+                req_id,
+                crate::control::read(&mut self.rpc, action, arguments),
+            );
+        }
         if tool_name == "owo_log_query" {
             return format_mcp_call_outcome(req_id, self.rpc.log_query(arguments));
         }
@@ -649,12 +684,17 @@ fn write_json_line<W: Write>(writer: &mut W, value: &Value) -> Result<(), RpcErr
 fn format_mcp_call_outcome(req_id: Value, outcome: Result<Map<String, Value>, RpcError>) -> Value {
     match outcome {
         Ok(result_map) => {
-            let text = serde_json::to_string(&Value::Object(result_map))
-                .unwrap_or_else(|_| "{}".to_owned());
+            let text = match serde_json::to_string(&result_map) {
+                Ok(text) => text,
+                Err(err) => {
+                    return json_rpc_error(req_id, -32603, &format!("encode tool result: {err}"))
+                }
+            };
             json_rpc_ok(
                 req_id,
                 json!({
                     "content": [{ "type": "text", "text": text }],
+                    "structuredContent": result_map,
                     "isError": false,
                 }),
             )

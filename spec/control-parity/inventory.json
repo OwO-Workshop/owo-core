@@ -1,6 +1,13 @@
 {
   "services": [
     {
+      "service": "control",
+      "source": "broker",
+      "human": "Terminal discovery and named read-only state inspection",
+      "observable": "Live action schemas, published entries with timestamps and unchanged owner state",
+      "actions": ["control.discover", "control.state"]
+    },
+    {
       "service": "auth",
       "source": "core",
       "human": "Account picker, workspace tickets, ⌘R and profile commands",
