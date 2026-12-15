@@ -224,6 +224,8 @@ def stage(product, source, destination):
             shutil.rmtree(app)
 
     if product == 'core':
+        if (source / 'scripts/fetch-libghostty-vt.sh').is_file():
+            run('bash', 'scripts/fetch-libghostty-vt.sh')
         run('cargo', 'build', '--workspace', '--locked', '--release', '--bins')
         for path in (source / 'target/release').iterdir():
             if path.is_file() and os.access(path, os.X_OK) and re.fullmatch('owo[a-z0-9-]*', path.name):

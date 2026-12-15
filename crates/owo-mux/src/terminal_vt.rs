@@ -1,8 +1,9 @@
 //! Seam 1: Backend-agnostic VT100/xterm/Kitty terminal engine trait (`TerminalVt`),
-//! OwO-owned terminal mode/cursor/cell/damage types, and the isolated `AlacrittyVt` adapter.
+//! OwO-owned terminal mode/cursor/cell/damage types, and the isolated `GhosttyVt` adapter
+//! backed by static `libghostty-vt` v1.1.0 (`crates/owo-ghostty-vt`).
 //!
-//! All `alacritty_terminal` imports in `owo-mux` are strictly confined to the `alacritty_adapter`
-//! module inside this file so swapping VT engines (e.g. `libghostty-vt`) is a single adapter swap.
+//! All `owo_ghostty_vt` terminal engine plumbing in `owo-mux` is confined to `ghostty_adapter`
+//! inside this file (plus input encoders in `terminal_input.rs`).
 
 use std::error::Error;
 use std::fmt;
@@ -14,18 +15,17 @@ use owo_ctl::agent_profile::AgentActivitySignal;
 use crate::palette::ResolvedTheme;
 use crate::render_target::ColorRgba;
 
-/// Maximum retained scrollback lines in the viewer's local VT100 screen buffer.
+/// Parses an OSC-7 `file://host/path` URI (or bare absolute path) into its decoded local path.
+#[must_use]
+pub fn parse_osc7_cwd(raw: &str) -> Option<String> {
+    owo_ghostty_vt::parse_osc7_cwd(raw).map(|(path, _)| path)
+}
+
+/// Maximum retained scrollback lines in the viewer's local VT100 screen buffer (legacy advisory ceiling).
 pub const MAX_VIEWER_SCROLLBACK_LINES: usize = 4_000;
 
 /// Maximum retained scrollback bytes per terminal session (`CHARTER.md` §10 item 6: `4 MiB`).
-pub const MAX_VIEWER_SCROLLBACK_BYTES: usize = 4 * 1024 * 1024;
-
-/// Maximum OSC payload byte length accepted by the passive OSC observer and URI validator.
-const MAX_OSC_PAYLOAD_LEN: usize = 2_048;
-
-/// Default cell width/height in logical pixels used for `CSI 14 t` pixel-size queries.
-const DEFAULT_CELL_WIDTH_PX: u16 = 8;
-const DEFAULT_CELL_HEIGHT_PX: u16 = 21;
+pub const MAX_VIEWER_SCROLLBACK_BYTES: usize = owo_ghostty_vt::DEFAULT_SCROLLBACK_MAX_BYTES;
 
 /// Errors returned by VT100 terminal screen or `socketpair` stream operations.
 #[derive(Debug)]
@@ -74,18 +74,8 @@ pub enum TerminalColor {
 /// Resolves xterm 256-color indices (`16..=255`) into RGB values.
 #[must_use]
 pub fn resolve_xterm_256_color(idx: u8) -> ColorRgba {
-    match idx {
-        16..=231 => {
-            let n = idx - 16;
-            let cube = |v: u8| if v == 0 { 0 } else { 55 + v * 40 };
-            ColorRgba::rgb(cube(n / 36), cube((n % 36) / 6), cube(n % 6))
-        }
-        232..=255 => {
-            let v = 8 + (idx - 232) * 10;
-            ColorRgba::rgb(v, v, v)
-        }
-        _ => ColorRgba::rgb(0x18, 0x1c, 0x24),
-    }
+    let rgb = owo_ghostty_vt::resolve_xterm_256_color(idx);
+    ColorRgba::rgb(rgb.r, rgb.g, rgb.b)
 }
 
 /// Resolves an OwO [`TerminalColor`] against the active [`ResolvedTheme`].
@@ -140,6 +130,8 @@ impl TermModes {
     pub const REPORT_ALTERNATE_KEYS: Self = Self(1 << 16);
     pub const REPORT_ALL_KEYS_AS_ESC: Self = Self(1 << 17);
     pub const REPORT_ASSOCIATED_TEXT: Self = Self(1 << 18);
+    pub const SYNCHRONIZED_OUTPUT: Self = Self(1 << 19);
+    pub const GRAPHEME_CLUSTER: Self = Self(1 << 20);
 
     /// Any active mouse reporting mode (`?1000`, `?1002`, `?1003`).
     pub const MOUSE_MODE: Self =
@@ -256,7 +248,7 @@ pub struct CellView<'a> {
     pub width: u8,
     /// Primary Unicode scalar value in this cell.
     pub ch: char,
-    /// Combining / zero-width scalars attached to this cell.
+    /// Combining / zero-width scalars attached to this cell (ZWJ sequences, flags, marks).
     pub zerowidth: &'a [char],
     /// Visual attributes (colors, underline style/color, bold/dim/italic/etc.).
     pub attrs: CellAttrs,
@@ -368,81 +360,13 @@ impl Default for VtPaletteRgb {
 /// (zero control characters, whitespace, quotes, backticks, or shell metacharacters).
 #[must_use]
 pub fn validate_hyperlink_uri(uri: &str) -> Option<String> {
-    if uri.is_empty() || uri.len() > MAX_OSC_PAYLOAD_LEN {
-        return None;
-    }
-    if uri.chars().any(|ch| {
-        ch.is_control()
-            || ch.is_whitespace()
-            || matches!(ch, '`' | '<' | '>' | '"' | '\\' | '{' | '}' | '|' | '^')
-    }) {
-        return None;
-    }
-    let lower = uri.to_ascii_lowercase();
-    if let Some(rest) = lower
-        .strip_prefix("http://")
-        .or_else(|| lower.strip_prefix("https://"))
-    {
-        let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-        if authority.is_empty() {
-            return None;
-        }
-        return Some(uri.to_owned());
-    }
-    if let Some(rest) = lower.strip_prefix("file://") {
-        // Must contain a leading path separator after the (possibly empty) hostname and no NUL escape.
-        if !rest.contains('/') || rest.contains("%00") {
-            return None;
-        }
-        return Some(uri.to_owned());
-    }
-    None
+    owo_ghostty_vt::validate_hyperlink_uri(uri).map(str::to_owned)
 }
 
-fn hex_nibble(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
-}
-
-fn percent_decode_path(raw: &str) -> Option<String> {
-    let bytes = raw.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0usize;
-    while i < bytes.len() {
-        let b = if bytes[i] == b'%' {
-            let hi = hex_nibble(*bytes.get(i + 1)?)?;
-            let lo = hex_nibble(*bytes.get(i + 2)?)?;
-            i += 3;
-            (hi << 4) | lo
-        } else {
-            i += 1;
-            bytes[i - 1]
-        };
-        if b < 0x20 || b == 0x7f {
-            return None;
-        }
-        out.push(b);
-    }
-    String::from_utf8(out).ok()
-}
-
-/// Parses an OSC-7 `file://host/path` working-directory URI into a decoded local path.
-#[must_use]
-pub fn parse_osc7_cwd(uri: &str) -> Option<String> {
-    if uri.len() < 8 || !uri.get(..7)?.eq_ignore_ascii_case("file://") {
-        return None;
-    }
-    let after_scheme = uri.get(7..)?;
-    let slash_idx = after_scheme.find('/')?;
-    let raw_path = after_scheme.get(slash_idx..)?;
-    percent_decode_path(raw_path)
-}
-
-/// Seam 1: Backend-agnostic zero-copy VT engine interface.
+/// Seam 1: Backend-agnostic VT100/xterm/Kitty terminal engine trait.
+///
+/// Implementations own the terminal grid, scrollback, parser, damage tracker, and OSC metadata
+/// directly with zero persistent shadow cell matrix.
 pub trait TerminalVt {
     fn cols(&self) -> u16;
     fn rows(&self) -> u16;
@@ -482,1235 +406,822 @@ pub trait TerminalVt {
     fn recent_scrollback_tail(&self, max_lines: usize) -> Vec<String>;
     fn line_text(&self, row: u16) -> Option<String>;
     fn visible_lines(&self) -> Vec<String>;
+
+    /// Native engine word-selection span (`(start_col, end_col)` inclusive) at `(abs_row, col)`.
+    fn word_span_at(&self, _abs_row: usize, _col: u16) -> Option<(u16, u16)> {
+        None
+    }
+
+    /// Native engine logical line span (`((first_row, start_col), (last_row, end_col))` inclusive).
+    fn logical_line_span_at(&self, _abs_row: usize) -> Option<((usize, u16), (usize, u16))> {
+        None
+    }
+
+    /// Native engine plain-text extraction for linear or rectangular selections.
+    fn extract_selection_text(
+        &self,
+        _start: (usize, u16),
+        _end: (usize, u16),
+        _rectangle: bool,
+    ) -> Option<String> {
+        None
+    }
+
+    /// Native engine scrollback + viewport search returning `(abs_row, start_col, end_col)` matches
+    /// ordered oldest-to-newest (capped at `max_matches`).
+    fn search_matches(&mut self, _query: &str, _max_matches: usize) -> Option<Vec<(usize, u16, u16)>> {
+        None
+    }
 }
 
-pub use alacritty_adapter::AlacrittyVt;
+pub use ghostty_adapter::GhosttyVt;
 
-/// Isolated `alacritty_terminal` adapter module — the sole location in `crates/owo-mux/src/`
-/// permitted to import `alacritty_terminal`.
-mod alacritty_adapter {
+/// Isolated `libghostty-vt` adapter module implementing Seam 1 [`TerminalVt`] over
+/// [`owo_ghostty_vt::GhosttyTerminal`], `selection.h`, and `search.h`.
+mod ghostty_adapter {
+    use std::alloc::{handle_alloc_error, Layout};
     use std::fmt;
-    use std::sync::{Arc, Mutex};
-    use std::time::Instant;
+    use std::io;
+    use std::time::{Duration, Instant};
 
-    use alacritty_terminal::event::{
-        Event as AlacEvent, EventListener, WindowSize as AlacWindowSize,
+    use owo_ctl::agent_profile::AgentActivitySignal;
+    use owo_ghostty_vt::{
+        CellAttrs as GhosttyCellAttrs, CursorShape as GhosttyCursorShape,
+        FeedMode as GhosttyFeedMode, GhosttyTerminal, GridPoint, GridPointSpace, Rgb,
+        SearchScrollPolicy, TermModes as GhosttyTermModes, TerminalSearch,
+        UnderlineStyle as GhosttyUnderlineStyle, VtColor, VtDamage as GhosttyVtDamage, VtError,
+        VtEvent as GhosttyVtEvent, VtPalette, DEFAULT_SYNC_UPDATE_TIMEOUT_MS,
     };
-    use alacritty_terminal::grid::{Dimensions, Scroll};
-    use alacritty_terminal::index::{Column, Line};
-    use alacritty_terminal::term::cell::{Cell as AlacCell, Flags as AlacFlags};
-    use alacritty_terminal::term::color::Colors as AlacColors;
-    use alacritty_terminal::term::{
-        Config as AlacConfig, Osc52, Term, TermDamage, TermMode as AlacTermMode, MIN_COLUMNS,
-    };
-    use alacritty_terminal::vte;
-    use alacritty_terminal::vte::ansi::{
-        cursor_icon::CursorIcon, Attr, CharsetIndex, ClearMode, Color as AlacColor,
-        CursorShape as AlacCursorShape, CursorStyle, Handler, Hyperlink as VteHyperlink,
-        KeyboardModes, KeyboardModesApplyBehavior, LineClearMode, Mode as AnsiMode,
-        ModifyOtherKeys, NamedColor, PrivateMode, Processor, Rgb, ScpCharPath, ScpUpdateMode,
-        StandardCharset, StdSyncHandler, TabulationClearMode,
-    };
-    use owo_ctl::agent_profile::{parse_osc_agent_payload, AgentActivitySignal};
 
     use super::{
-        parse_osc7_cwd, resolve_xterm_256_color, validate_hyperlink_uri, CellAttrs, CellView,
-        CursorShape, CursorState, FeedMode, HyperlinkTarget, TermModes, TerminalColor,
-        TerminalError, TerminalVt, UnderlineStyle, VtDamage, VtEvent, VtLineDamage, VtPaletteRgb,
-        DEFAULT_CELL_HEIGHT_PX, DEFAULT_CELL_WIDTH_PX, MAX_OSC_PAYLOAD_LEN,
-        MAX_VIEWER_SCROLLBACK_BYTES, MAX_VIEWER_SCROLLBACK_LINES,
+        CellAttrs, CellView, CursorShape, CursorState, FeedMode, HyperlinkTarget, TermModes,
+        TerminalColor, TerminalError, TerminalVt, UnderlineStyle, VtDamage, VtEvent, VtLineDamage,
+        VtPaletteRgb,
     };
     use crate::render_target::ColorRgba;
 
-    #[derive(Debug, Clone, Copy)]
-    struct TermDimensions {
-        cols: usize,
-        rows: usize,
+    /// Maximum bytes buffered inside a single DEC 2026 synchronized update frame (`4 MiB`).
+    const MAX_SYNC_FRAME_BYTES: usize = 4 * 1024 * 1024;
+    const SYNC_TIMEOUT: Duration = Duration::from_millis(DEFAULT_SYNC_UPDATE_TIMEOUT_MS);
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum SyncScanState {
+        Ground,
+        Esc,
+        Csi,
+        String,
+        StringEsc,
     }
 
-    impl TermDimensions {
-        fn new(cols: u16, rows: u16) -> Self {
+    /// Lightweight VT-string-aware scanner for DEC mode 2026 (`CSI ? 2026 h` / `CSI ? 2026 l`).
+    ///
+    /// Keeps the underlying `GhosttyTerminal` grid frozen at the pre-BSU atomic snapshot until
+    /// ESU arrives, the 150ms watchdog expires, or the 4 MiB frame cap is reached.
+    #[derive(Debug)]
+    struct SyncFrameGate {
+        state: SyncScanState,
+        csi_buf: [u8; 32],
+        csi_len: usize,
+        csi_overflow: bool,
+        active: bool,
+        started_at: Option<Instant>,
+        buf: Vec<u8>,
+    }
+
+    impl SyncFrameGate {
+        fn new() -> Self {
             Self {
-                cols: usize::from(cols).max(MIN_COLUMNS),
-                rows: usize::from(rows).max(1),
+                state: SyncScanState::Ground,
+                csi_buf: [0; 32],
+                csi_len: 0,
+                csi_overflow: false,
+                active: false,
+                started_at: None,
+                buf: Vec::new(),
             }
         }
-    }
 
-    impl Dimensions for TermDimensions {
-        fn total_lines(&self) -> usize {
-            self.rows
+        fn is_active(&self) -> bool {
+            self.active
         }
 
-        fn screen_lines(&self) -> usize {
-            self.rows
+        fn is_expired(&self) -> bool {
+            self.active
+                && self
+                    .started_at
+                    .is_some_and(|t| t.elapsed() >= SYNC_TIMEOUT)
         }
 
-        fn columns(&self) -> usize {
-            self.cols
+        fn reset(&mut self) {
+            self.state = SyncScanState::Ground;
+            self.csi_len = 0;
+            self.csi_overflow = false;
+            self.active = false;
+            self.started_at = None;
+            self.buf.clear();
         }
-    }
 
-    #[derive(Clone, Default)]
-    struct MuxTermEventListener {
-        events: Arc<Mutex<Vec<AlacEvent>>>,
-    }
+        fn take_buffered(&mut self) -> Vec<u8> {
+            self.active = false;
+            self.started_at = None;
+            std::mem::take(&mut self.buf)
+        }
 
-    impl EventListener for MuxTermEventListener {
-        fn send_event(&self, event: AlacEvent) {
-            if let Ok(mut guard) = self.events.lock() {
-                guard.push(event);
+        fn csi_contains_2026(&self) -> bool {
+            if self.csi_overflow {
+                return false;
             }
+            let body = &self.csi_buf[..self.csi_len];
+            let Some(params) = body.strip_prefix(b"?") else {
+                return false;
+            };
+            params.split(|&c| c == b';').any(|p| p == b"2026")
         }
-    }
 
-    const fn rgba_to_rgb(c: ColorRgba) -> Rgb {
-        Rgb {
-            r: c.r,
-            g: c.g,
-            b: c.b,
-        }
-    }
-
-    fn resolve_palette_query_rgb(
-        palette: &VtPaletteRgb,
-        index: usize,
-        overrides: &AlacColors,
-    ) -> Rgb {
-        if index < alacritty_terminal::term::color::COUNT {
-            if let Some(rgb) = overrides[index] {
-                return rgb;
+        /// Advances VT scanner by one byte and returns `Some(true)` on BSU (`?2026h`),
+        /// `Some(false)` on ESU (`?2026l`), or `None` otherwise.
+        fn step_byte(&mut self, b: u8) -> Option<bool> {
+            match self.state {
+                SyncScanState::Ground => match b {
+                    0x1b => self.state = SyncScanState::Esc,
+                    0x9b => {
+                        self.csi_len = 0;
+                        self.csi_overflow = false;
+                        self.state = SyncScanState::Csi;
+                    }
+                    0x90 | 0x98 | 0x9d..=0x9f => self.state = SyncScanState::String,
+                    _ => {}
+                },
+                SyncScanState::Esc => match b {
+                    b'[' => {
+                        self.csi_len = 0;
+                        self.csi_overflow = false;
+                        self.state = SyncScanState::Csi;
+                    }
+                    b']' | b'P' | b'_' | b'X' | b'^' => self.state = SyncScanState::String,
+                    0x1b => {}
+                    _ => self.state = SyncScanState::Ground,
+                },
+                SyncScanState::String => match b {
+                    0x07 | 0x18 | 0x1a | 0x9c => self.state = SyncScanState::Ground,
+                    0x1b => self.state = SyncScanState::StringEsc,
+                    _ => {}
+                },
+                SyncScanState::StringEsc => match b {
+                    b'\\' | 0x18 | 0x1a => self.state = SyncScanState::Ground,
+                    0x1b => {}
+                    _ => self.state = SyncScanState::String,
+                },
+                SyncScanState::Csi => match b {
+                    0x18 | 0x1a => self.state = SyncScanState::Ground,
+                    0x1b => self.state = SyncScanState::Esc,
+                    0x40..=0x7e => {
+                        let signal = match b {
+                            b'h' if self.csi_contains_2026() => Some(true),
+                            b'l' if self.csi_contains_2026() => Some(false),
+                            _ => None,
+                        };
+                        self.state = SyncScanState::Ground;
+                        return signal;
+                    }
+                    _ => {
+                        if self.csi_len < self.csi_buf.len() {
+                            self.csi_buf[self.csi_len] = b;
+                            self.csi_len += 1;
+                        } else {
+                            self.csi_overflow = true;
+                        }
+                    }
+                },
             }
-        }
-        match index {
-            0..=15 => rgba_to_rgb(palette.ansi[index]),
-            16..=255 => rgba_to_rgb(resolve_xterm_256_color(index as u8)),
-            256 => rgba_to_rgb(palette.fg),
-            257 => rgba_to_rgb(palette.bg),
-            258 => rgba_to_rgb(palette.cursor),
-            _ => rgba_to_rgb(palette.fg),
+            None
         }
     }
 
-    fn alac_mode_to_owo(mode: AlacTermMode) -> TermModes {
-        const MAP: &[(AlacTermMode, TermModes)] = &[
-            (AlacTermMode::APP_CURSOR, TermModes::APP_CURSOR),
-            (AlacTermMode::APP_KEYPAD, TermModes::APP_KEYPAD),
-            (AlacTermMode::SHOW_CURSOR, TermModes::SHOW_CURSOR),
-            (AlacTermMode::ALT_SCREEN, TermModes::ALT_SCREEN),
-            (AlacTermMode::BRACKETED_PASTE, TermModes::BRACKETED_PASTE),
-            (AlacTermMode::FOCUS_IN_OUT, TermModes::FOCUS_IN_OUT),
-            (AlacTermMode::MOUSE_REPORT_CLICK, TermModes::MOUSE_REPORT_CLICK),
-            (AlacTermMode::MOUSE_DRAG, TermModes::MOUSE_DRAG),
-            (AlacTermMode::MOUSE_MOTION, TermModes::MOUSE_MOTION),
-            (AlacTermMode::SGR_MOUSE, TermModes::SGR_MOUSE),
-            (AlacTermMode::ALTERNATE_SCROLL, TermModes::ALTERNATE_SCROLL),
-            (AlacTermMode::LINE_WRAP, TermModes::LINE_WRAP),
-            (AlacTermMode::ORIGIN, TermModes::ORIGIN),
-            (AlacTermMode::INSERT, TermModes::INSERT),
+    fn map_vt_error(err: VtError) -> TerminalError {
+        match err {
+            VtError::InvalidDimensions { cols, rows } => {
+                TerminalError::InvalidDimensions { cols, rows }
+            }
+            other => TerminalError::Io(io::Error::other(other.to_string())),
+        }
+    }
+
+    const fn map_color_from_ghostty(c: VtColor) -> TerminalColor {
+        match c {
+            VtColor::Indexed(idx) => TerminalColor::Indexed(idx),
+            VtColor::Rgb(rgb) => TerminalColor::Rgb(rgb.r, rgb.g, rgb.b),
+        }
+    }
+
+    const fn map_underline_from_ghostty(u: GhosttyUnderlineStyle) -> UnderlineStyle {
+        match u {
+            GhosttyUnderlineStyle::None => UnderlineStyle::None,
+            GhosttyUnderlineStyle::Single => UnderlineStyle::Single,
+            GhosttyUnderlineStyle::Double => UnderlineStyle::Double,
+            GhosttyUnderlineStyle::Curly => UnderlineStyle::Curly,
+            GhosttyUnderlineStyle::Dotted => UnderlineStyle::Dotted,
+            GhosttyUnderlineStyle::Dashed => UnderlineStyle::Dashed,
+        }
+    }
+
+    const fn map_attrs_from_ghostty(a: GhosttyCellAttrs) -> CellAttrs {
+        CellAttrs {
+            fg: match a.fg {
+                Some(c) => Some(map_color_from_ghostty(c)),
+                None => None,
+            },
+            bg: match a.bg {
+                Some(c) => Some(map_color_from_ghostty(c)),
+                None => None,
+            },
+            underline_color: match a.underline_color {
+                Some(c) => Some(map_color_from_ghostty(c)),
+                None => None,
+            },
+            underline: map_underline_from_ghostty(a.underline),
+            bold: a.bold,
+            dim: a.dim,
+            italic: a.italic,
+            strikethrough: a.strikethrough,
+            hidden: a.hidden,
+            inverse: a.inverse,
+            soft_wrap: a.soft_wrap,
+        }
+    }
+
+    const fn map_cursor_shape_from_ghostty(s: GhosttyCursorShape) -> CursorShape {
+        match s {
+            GhosttyCursorShape::Block => CursorShape::Block,
+            GhosttyCursorShape::Underline => CursorShape::Underline,
+            GhosttyCursorShape::Beam => CursorShape::Beam,
+            GhosttyCursorShape::HollowBlock => CursorShape::HollowBlock,
+            GhosttyCursorShape::Hidden => CursorShape::Hidden,
+        }
+    }
+
+    fn map_modes_from_ghostty(m: GhosttyTermModes) -> TermModes {
+        let mut out = TermModes::empty();
+        let pairs = [
+            (GhosttyTermModes::APP_CURSOR, TermModes::APP_CURSOR),
+            (GhosttyTermModes::APP_KEYPAD, TermModes::APP_KEYPAD),
+            (GhosttyTermModes::SHOW_CURSOR, TermModes::SHOW_CURSOR),
+            (GhosttyTermModes::ALT_SCREEN, TermModes::ALT_SCREEN),
+            (GhosttyTermModes::BRACKETED_PASTE, TermModes::BRACKETED_PASTE),
+            (GhosttyTermModes::FOCUS_IN_OUT, TermModes::FOCUS_IN_OUT),
             (
-                AlacTermMode::DISAMBIGUATE_ESC_CODES,
+                GhosttyTermModes::MOUSE_REPORT_CLICK,
+                TermModes::MOUSE_REPORT_CLICK,
+            ),
+            (GhosttyTermModes::MOUSE_DRAG, TermModes::MOUSE_DRAG),
+            (GhosttyTermModes::MOUSE_MOTION, TermModes::MOUSE_MOTION),
+            (GhosttyTermModes::SGR_MOUSE, TermModes::SGR_MOUSE),
+            (
+                GhosttyTermModes::ALTERNATE_SCROLL,
+                TermModes::ALTERNATE_SCROLL,
+            ),
+            (GhosttyTermModes::LINE_WRAP, TermModes::LINE_WRAP),
+            (GhosttyTermModes::ORIGIN, TermModes::ORIGIN),
+            (GhosttyTermModes::INSERT, TermModes::INSERT),
+            (
+                GhosttyTermModes::DISAMBIGUATE_ESC_CODES,
                 TermModes::DISAMBIGUATE_ESC_CODES,
             ),
-            (AlacTermMode::REPORT_EVENT_TYPES, TermModes::REPORT_EVENT_TYPES),
             (
-                AlacTermMode::REPORT_ALTERNATE_KEYS,
+                GhosttyTermModes::REPORT_EVENT_TYPES,
+                TermModes::REPORT_EVENT_TYPES,
+            ),
+            (
+                GhosttyTermModes::REPORT_ALTERNATE_KEYS,
                 TermModes::REPORT_ALTERNATE_KEYS,
             ),
             (
-                AlacTermMode::REPORT_ALL_KEYS_AS_ESC,
+                GhosttyTermModes::REPORT_ALL_KEYS_AS_ESC,
                 TermModes::REPORT_ALL_KEYS_AS_ESC,
             ),
             (
-                AlacTermMode::REPORT_ASSOCIATED_TEXT,
+                GhosttyTermModes::REPORT_ASSOCIATED_TEXT,
                 TermModes::REPORT_ASSOCIATED_TEXT,
             ),
+            (
+                GhosttyTermModes::SYNCHRONIZED_OUTPUT,
+                TermModes::SYNCHRONIZED_OUTPUT,
+            ),
+            (
+                GhosttyTermModes::GRAPHEME_CLUSTER,
+                TermModes::GRAPHEME_CLUSTER,
+            ),
         ];
-        let mut out = TermModes::empty();
-        for &(alac_flag, owo_flag) in MAP {
-            if mode.contains(alac_flag) {
-                out |= owo_flag;
+        for (src, dst) in pairs {
+            if m.contains(src) {
+                out |= dst;
             }
         }
         out
     }
 
-    const fn alac_cursor_shape_to_owo(shape: AlacCursorShape) -> CursorShape {
-        match shape {
-            AlacCursorShape::Block => CursorShape::Block,
-            AlacCursorShape::Underline => CursorShape::Underline,
-            AlacCursorShape::Beam => CursorShape::Beam,
-            AlacCursorShape::HollowBlock => CursorShape::HollowBlock,
-            AlacCursorShape::Hidden => CursorShape::Hidden,
+    fn map_palette_to_ghostty(p: VtPaletteRgb) -> VtPalette {
+        VtPalette {
+            fg: Rgb::new(p.fg.r, p.fg.g, p.fg.b),
+            bg: Rgb::new(p.bg.r, p.bg.g, p.bg.b),
+            cursor: Rgb::new(p.cursor.r, p.cursor.g, p.cursor.b),
+            ansi: std::array::from_fn(|i| Rgb::new(p.ansi[i].r, p.ansi[i].g, p.ansi[i].b)),
         }
     }
 
-    fn alac_underline_style(flags: AlacFlags) -> UnderlineStyle {
-        if flags.contains(AlacFlags::UNDERCURL) {
-            UnderlineStyle::Curly
-        } else if flags.contains(AlacFlags::DOUBLE_UNDERLINE) {
-            UnderlineStyle::Double
-        } else if flags.contains(AlacFlags::DOTTED_UNDERLINE) {
-            UnderlineStyle::Dotted
-        } else if flags.contains(AlacFlags::DASHED_UNDERLINE) {
-            UnderlineStyle::Dashed
-        } else if flags.contains(AlacFlags::UNDERLINE) {
-            UnderlineStyle::Single
-        } else {
-            UnderlineStyle::None
+    fn map_palette_from_ghostty(p: VtPalette) -> VtPaletteRgb {
+        VtPaletteRgb {
+            fg: ColorRgba::rgb(p.fg.r, p.fg.g, p.fg.b),
+            bg: ColorRgba::rgb(p.bg.r, p.bg.g, p.bg.b),
+            cursor: ColorRgba::rgb(p.cursor.r, p.cursor.g, p.cursor.b),
+            ansi: std::array::from_fn(|i| ColorRgba::rgb(p.ansi[i].r, p.ansi[i].g, p.ansi[i].b)),
         }
     }
 
-    fn alac_color_to_terminal_color(
-        color: AlacColor,
-        is_bg: bool,
-        overrides: &AlacColors,
-        palette: &VtPaletteRgb,
-    ) -> Option<TerminalColor> {
-        match color {
-            AlacColor::Spec(rgb) => Some(TerminalColor::Rgb(rgb.r, rgb.g, rgb.b)),
-            AlacColor::Indexed(idx) => {
-                if let Some(rgb) = overrides[usize::from(idx)] {
-                    Some(TerminalColor::Rgb(rgb.r, rgb.g, rgb.b))
-                } else {
-                    Some(TerminalColor::Indexed(idx))
+    fn map_feed_mode(mode: FeedMode) -> GhosttyFeedMode {
+        match mode {
+            FeedMode::Live => GhosttyFeedMode::Live,
+            FeedMode::Replay => GhosttyFeedMode::Replay,
+        }
+    }
+
+    fn forward_events(raw: Vec<GhosttyVtEvent>, out: &mut Vec<VtEvent>) {
+        for ev in raw {
+            match ev {
+                GhosttyVtEvent::TitleChanged(t) => out.push(VtEvent::TitleChanged(t)),
+                GhosttyVtEvent::CwdChanged { path, host } => {
+                    out.push(VtEvent::CwdChanged { path, host });
                 }
-            }
-            AlacColor::Named(named) => {
-                let fallback_override = match named {
-                    NamedColor::DimBlack => overrides[NamedColor::Black],
-                    NamedColor::DimRed => overrides[NamedColor::Red],
-                    NamedColor::DimGreen => overrides[NamedColor::Green],
-                    NamedColor::DimYellow => overrides[NamedColor::Yellow],
-                    NamedColor::DimBlue => overrides[NamedColor::Blue],
-                    NamedColor::DimMagenta => overrides[NamedColor::Magenta],
-                    NamedColor::DimCyan => overrides[NamedColor::Cyan],
-                    NamedColor::DimWhite => overrides[NamedColor::White],
-                    NamedColor::BrightForeground | NamedColor::DimForeground => {
-                        overrides[NamedColor::Foreground]
-                    }
-                    _ => None,
-                };
-                if let Some(rgb) = overrides[named].or(fallback_override) {
-                    return Some(TerminalColor::Rgb(rgb.r, rgb.g, rgb.b));
-                }
-                match named {
-                    NamedColor::Black | NamedColor::DimBlack => Some(TerminalColor::Indexed(0)),
-                    NamedColor::Red | NamedColor::DimRed => Some(TerminalColor::Indexed(1)),
-                    NamedColor::Green | NamedColor::DimGreen => Some(TerminalColor::Indexed(2)),
-                    NamedColor::Yellow | NamedColor::DimYellow => Some(TerminalColor::Indexed(3)),
-                    NamedColor::Blue | NamedColor::DimBlue => Some(TerminalColor::Indexed(4)),
-                    NamedColor::Magenta | NamedColor::DimMagenta => Some(TerminalColor::Indexed(5)),
-                    NamedColor::Cyan | NamedColor::DimCyan => Some(TerminalColor::Indexed(6)),
-                    NamedColor::White | NamedColor::DimWhite => Some(TerminalColor::Indexed(7)),
-                    NamedColor::BrightBlack => Some(TerminalColor::Indexed(8)),
-                    NamedColor::BrightRed => Some(TerminalColor::Indexed(9)),
-                    NamedColor::BrightGreen => Some(TerminalColor::Indexed(10)),
-                    NamedColor::BrightYellow => Some(TerminalColor::Indexed(11)),
-                    NamedColor::BrightBlue => Some(TerminalColor::Indexed(12)),
-                    NamedColor::BrightMagenta => Some(TerminalColor::Indexed(13)),
-                    NamedColor::BrightCyan => Some(TerminalColor::Indexed(14)),
-                    NamedColor::BrightWhite => Some(TerminalColor::Indexed(15)),
-                    NamedColor::Foreground
-                    | NamedColor::BrightForeground
-                    | NamedColor::DimForeground => {
-                        if is_bg {
-                            Some(TerminalColor::Indexed(7))
-                        } else {
-                            None
-                        }
-                    }
-                    NamedColor::Background => {
-                        if is_bg {
-                            None
-                        } else {
-                            Some(TerminalColor::Rgb(palette.bg.r, palette.bg.g, palette.bg.b))
-                        }
-                    }
-                    NamedColor::Cursor => Some(TerminalColor::Rgb(
-                        palette.cursor.r,
-                        palette.cursor.g,
-                        palette.cursor.b,
-                    )),
-                }
+                GhosttyVtEvent::Bell => out.push(VtEvent::Bell),
+                GhosttyVtEvent::ClipboardStore(s) => out.push(VtEvent::ClipboardStore(s)),
+                GhosttyVtEvent::PtyWrite(b) => out.push(VtEvent::PtyWrite(b)),
+                GhosttyVtEvent::AgentActivity(sig) => out.push(VtEvent::AgentActivity(sig)),
+                GhosttyVtEvent::ProgramStatus(_)
+                | GhosttyVtEvent::SemanticPrompt(_)
+                | GhosttyVtEvent::ProgressReport(_)
+                | GhosttyVtEvent::DesktopNotification(_)
+                | GhosttyVtEvent::ResizeWindow { .. } => {}
             }
         }
     }
 
-    struct MuxTermHandler<'a> {
-        term: &'a mut Term<MuxTermEventListener>,
-        scroll_top: &'a mut u16,
-        scroll_bottom: &'a mut u16,
-        rows: u16,
+    /// Seam 1 [`TerminalVt`] implementation backed by static `libghostty-vt` v1.1.0.
+    pub struct GhosttyVt {
+        inner: GhosttyTerminal,
+        sync_gate: SyncFrameGate,
+        started_at: Instant,
     }
 
-    impl Handler for MuxTermHandler<'_> {
-        fn set_title(&mut self, title: Option<String>) {
-            self.term.set_title(title);
-        }
-        fn set_cursor_style(&mut self, style: Option<CursorStyle>) {
-            self.term.set_cursor_style(style);
-        }
-        fn set_cursor_shape(&mut self, shape: AlacCursorShape) {
-            self.term.set_cursor_shape(shape);
-        }
-        fn input(&mut self, c: char) {
-            self.term.input(c);
-        }
-        fn goto(&mut self, line: i32, col: usize) {
-            self.term.goto(line, col);
-        }
-        fn goto_line(&mut self, line: i32) {
-            self.term.goto_line(line);
-        }
-        fn goto_col(&mut self, col: usize) {
-            self.term.goto_col(col);
-        }
-        fn insert_blank(&mut self, count: usize) {
-            self.term.insert_blank(count);
-        }
-        fn move_up(&mut self, rows: usize) {
-            self.term.move_up(rows);
-        }
-        fn move_down(&mut self, rows: usize) {
-            self.term.move_down(rows);
-        }
-        fn identify_terminal(&mut self, intermediate: Option<char>) {
-            self.term.identify_terminal(intermediate);
-        }
-        fn device_status(&mut self, arg: usize) {
-            self.term.device_status(arg);
-        }
-        fn move_forward(&mut self, cols: usize) {
-            self.term.move_forward(cols);
-        }
-        fn move_backward(&mut self, cols: usize) {
-            self.term.move_backward(cols);
-        }
-        fn move_down_and_cr(&mut self, rows: usize) {
-            self.term.move_down_and_cr(rows);
-        }
-        fn move_up_and_cr(&mut self, rows: usize) {
-            self.term.move_up_and_cr(rows);
-        }
-        fn put_tab(&mut self, count: u16) {
-            self.term.put_tab(count);
-        }
-        fn backspace(&mut self) {
-            self.term.backspace();
-        }
-        fn carriage_return(&mut self) {
-            self.term.carriage_return();
-        }
-        fn linefeed(&mut self) {
-            self.term.linefeed();
-        }
-        fn bell(&mut self) {
-            self.term.bell();
-        }
-        fn substitute(&mut self) {
-            self.term.substitute();
-        }
-        fn newline(&mut self) {
-            self.term.newline();
-        }
-        fn set_horizontal_tabstop(&mut self) {
-            self.term.set_horizontal_tabstop();
-        }
-        fn scroll_up(&mut self, rows: usize) {
-            self.term.scroll_up(rows);
-        }
-        fn scroll_down(&mut self, rows: usize) {
-            self.term.scroll_down(rows);
-        }
-        fn insert_blank_lines(&mut self, count: usize) {
-            self.term.insert_blank_lines(count);
-        }
-        fn delete_lines(&mut self, count: usize) {
-            self.term.delete_lines(count);
-        }
-        fn erase_chars(&mut self, count: usize) {
-            self.term.erase_chars(count);
-        }
-        fn delete_chars(&mut self, count: usize) {
-            self.term.delete_chars(count);
-        }
-        fn move_backward_tabs(&mut self, count: u16) {
-            self.term.move_backward_tabs(count);
-        }
-        fn move_forward_tabs(&mut self, count: u16) {
-            self.term.move_forward_tabs(count);
-        }
-        fn save_cursor_position(&mut self) {
-            self.term.save_cursor_position();
-        }
-        fn restore_cursor_position(&mut self) {
-            self.term.restore_cursor_position();
-        }
-        fn clear_line(&mut self, mode: LineClearMode) {
-            self.term.clear_line(mode);
-        }
-        fn clear_screen(&mut self, mode: ClearMode) {
-            self.term.clear_screen(mode);
-        }
-        fn clear_tabs(&mut self, mode: TabulationClearMode) {
-            self.term.clear_tabs(mode);
-        }
-        fn set_tabs(&mut self, interval: u16) {
-            self.term.set_tabs(interval);
-        }
-        fn reset_state(&mut self) {
-            *self.scroll_top = 0;
-            *self.scroll_bottom = self.rows.saturating_sub(1);
-            self.term.reset_state();
-        }
-        fn reverse_index(&mut self) {
-            self.term.reverse_index();
-        }
-        fn terminal_attribute(&mut self, attr: Attr) {
-            self.term.terminal_attribute(attr);
-        }
-        fn set_mode(&mut self, mode: AnsiMode) {
-            self.term.set_mode(mode);
-        }
-        fn unset_mode(&mut self, mode: AnsiMode) {
-            self.term.unset_mode(mode);
-        }
-        fn report_mode(&mut self, mode: AnsiMode) {
-            self.term.report_mode(mode);
-        }
-        fn set_private_mode(&mut self, mode: PrivateMode) {
-            if matches!(mode, PrivateMode::Unknown(47 | 1047)) {
-                if !self.term.mode().contains(AlacTermMode::ALT_SCREEN) {
-                    self.term.swap_alt();
-                }
-                return;
-            }
-            self.term.set_private_mode(mode);
-        }
-        fn unset_private_mode(&mut self, mode: PrivateMode) {
-            if matches!(mode, PrivateMode::Unknown(47 | 1047)) {
-                if self.term.mode().contains(AlacTermMode::ALT_SCREEN) {
-                    self.term.swap_alt();
-                }
-                return;
-            }
-            self.term.unset_private_mode(mode);
-        }
-        fn report_private_mode(&mut self, mode: PrivateMode) {
-            self.term.report_private_mode(mode);
-        }
-        fn set_scrolling_region(&mut self, top: usize, bottom: Option<usize>) {
-            let max_row = self.rows.saturating_sub(1);
-            let top_0 = (top.saturating_sub(1).min(usize::from(max_row))) as u16;
-            let bot_0 = bottom
-                .map_or(max_row, |b| b.saturating_sub(1).min(usize::from(max_row)) as u16);
-            if top_0 < bot_0 {
-                *self.scroll_top = top_0;
-                *self.scroll_bottom = bot_0;
-            } else if top <= 1 && bottom.is_none() {
-                *self.scroll_top = 0;
-                *self.scroll_bottom = max_row;
-            }
-            self.term.set_scrolling_region(top, bottom);
-        }
-        fn set_keypad_application_mode(&mut self) {
-            self.term.set_keypad_application_mode();
-        }
-        fn unset_keypad_application_mode(&mut self) {
-            self.term.unset_keypad_application_mode();
-        }
-        fn set_active_charset(&mut self, index: CharsetIndex) {
-            self.term.set_active_charset(index);
-        }
-        fn configure_charset(&mut self, index: CharsetIndex, charset: StandardCharset) {
-            self.term.configure_charset(index, charset);
-        }
-        fn set_color(&mut self, index: usize, color: Rgb) {
-            self.term.set_color(index, color);
-        }
-        fn dynamic_color_sequence(&mut self, prefix: String, index: usize, terminator: &str) {
-            self.term.dynamic_color_sequence(prefix, index, terminator);
-        }
-        fn reset_color(&mut self, index: usize) {
-            self.term.reset_color(index);
-        }
-        fn clipboard_store(&mut self, clipboard: u8, base64: &[u8]) {
-            self.term.clipboard_store(clipboard, base64);
-        }
-        fn clipboard_load(&mut self, clipboard: u8, terminator: &str) {
-            self.term.clipboard_load(clipboard, terminator);
-        }
-        fn decaln(&mut self) {
-            self.term.decaln();
-        }
-        fn push_title(&mut self) {
-            self.term.push_title();
-        }
-        fn pop_title(&mut self) {
-            self.term.pop_title();
-        }
-        fn text_area_size_pixels(&mut self) {
-            self.term.text_area_size_pixels();
-        }
-        fn text_area_size_chars(&mut self) {
-            self.term.text_area_size_chars();
-        }
-        fn set_hyperlink(&mut self, hyperlink: Option<VteHyperlink>) {
-            let validated = hyperlink.and_then(|link| {
-                let uri = validate_hyperlink_uri(&link.uri)?;
-                Some(VteHyperlink { id: link.id, uri })
-            });
-            self.term.set_hyperlink(validated);
-        }
-        fn set_mouse_cursor_icon(&mut self, icon: CursorIcon) {
-            self.term.set_mouse_cursor_icon(icon);
-        }
-        fn report_keyboard_mode(&mut self) {
-            self.term.report_keyboard_mode();
-        }
-        fn push_keyboard_mode(&mut self, mode: KeyboardModes) {
-            self.term.push_keyboard_mode(mode);
-        }
-        fn pop_keyboard_modes(&mut self, to_pop: u16) {
-            self.term.pop_keyboard_modes(to_pop);
-        }
-        fn set_keyboard_mode(
-            &mut self,
-            mode: KeyboardModes,
-            behavior: KeyboardModesApplyBehavior,
-        ) {
-            self.term.set_keyboard_mode(mode, behavior);
-        }
-        fn set_modify_other_keys(&mut self, mode: ModifyOtherKeys) {
-            self.term.set_modify_other_keys(mode);
-        }
-        fn report_modify_other_keys(&mut self) {
-            self.term.report_modify_other_keys();
-        }
-        fn set_scp(&mut self, char_path: ScpCharPath, update_mode: ScpUpdateMode) {
-            self.term.set_scp(char_path, update_mode);
-        }
-    }
-
-    struct PassiveOscObserver<'a> {
-        cwd: &'a mut Option<String>,
-        cwd_host: &'a mut String,
-        osc_agent_signal: &'a mut Option<AgentActivitySignal>,
-        out_events: &'a mut Vec<VtEvent>,
-    }
-
-    impl vte::Perform for PassiveOscObserver<'_> {
-        fn osc_dispatch(&mut self, params: &[&[u8]], _bell_terminated: bool) {
-            let Some(&code) = params.first() else {
-                return;
-            };
-            if params.len() < 2 {
-                return;
-            }
-            if code == b"7" {
-                let mut uri = String::new();
-                for (idx, part) in params[1..].iter().enumerate() {
-                    if idx > 0 {
-                        uri.push(';');
-                    }
-                    let Ok(s) = std::str::from_utf8(part) else {
-                        return;
-                    };
-                    if uri.len().saturating_add(s.len()) > MAX_OSC_PAYLOAD_LEN {
-                        return;
-                    }
-                    uri.push_str(s);
-                }
-                if let Some(path) = parse_osc7_cwd(&uri) {
-                    let host: String = uri
-                        .get(7..)
-                        .and_then(|rest| rest.split('/').next())
-                        .unwrap_or_default()
-                        .into();
-                    *self.cwd_host = host.clone();
-                    *self.cwd = Some(path.clone());
-                    self.out_events.push(VtEvent::CwdChanged { path, host });
-                }
-            } else if code == b"21337" || code == b"7501" {
-                let Ok(code_str) = std::str::from_utf8(code) else {
-                    return;
-                };
-                let mut payload = String::from(code_str);
-                for part in &params[1..] {
-                    payload.push(';');
-                    let Ok(s) = std::str::from_utf8(part) else {
-                        return;
-                    };
-                    if payload.len().saturating_add(s.len()) > MAX_OSC_PAYLOAD_LEN {
-                        return;
-                    }
-                    payload.push_str(s);
-                }
-                if let Some(sig) = parse_osc_agent_payload(&payload) {
-                    *self.osc_agent_signal = Some(sig);
-                    self.out_events.push(VtEvent::AgentActivity(sig));
-                }
-            }
-        }
-    }
-
-    fn max_history_lines_for_cols(cols: u16) -> usize {
-        let col_count = usize::from(cols).max(MIN_COLUMNS);
-        let row_bytes = col_count
-            .saturating_mul(std::mem::size_of::<AlacCell>())
-            .max(1);
-        (MAX_VIEWER_SCROLLBACK_BYTES / row_bytes).min(MAX_VIEWER_SCROLLBACK_LINES)
-    }
-
-    /// Zero-shadow-cache [`TerminalVt`] implementation backed by `alacritty_terminal::Term`.
-    pub struct AlacrittyVt {
-        cols: u16,
-        rows: u16,
-        term: Term<MuxTermEventListener>,
-        processor: Processor<StdSyncHandler>,
-        osc_parser: vte::Parser,
-        events: Arc<Mutex<Vec<AlacEvent>>>,
-        palette: VtPaletteRgb,
-        generation: u64,
-        last_damage_generation: Option<u64>,
-        force_full_damage: bool,
-        primary_scrollback_len: usize,
-        primary_scrollback_bytes: usize,
-        scroll_top: u16,
-        scroll_bottom: u16,
-        title: Option<String>,
-        cwd: Option<String>,
-        cwd_host: String,
-        osc_agent_signal: Option<AgentActivitySignal>,
-        bell_count: u64,
-    }
-
-    impl fmt::Debug for AlacrittyVt {
+    impl fmt::Debug for GhosttyVt {
         fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            f.debug_struct("AlacrittyVt")
-                .field("cols", &self.cols)
-                .field("rows", &self.rows)
-                .field("generation", &self.generation)
+            f.debug_struct("GhosttyVt")
+                .field("cols", &self.inner.cols())
+                .field("rows", &self.inner.rows())
+                .field("generation", &self.inner.generation())
                 .field("cursor", &self.cursor())
                 .field("modes", &self.modes())
-                .field("scroll_offset", &self.scroll_offset())
-                .field("scrollback_len", &self.scrollback_len())
-                .field("title", &self.title)
-                .field("cwd", &self.cwd)
+                .field("scroll_offset", &self.inner.scroll_offset())
+                .field("scrollback_len", &self.inner.scrollback_len())
+                .field("title", &self.inner.title())
+                .field("cwd", &self.inner.cwd())
                 .finish()
         }
     }
 
-    impl AlacrittyVt {
+    impl GhosttyVt {
+        /// Creates an `80x24` `GhosttyVt` instance (matching `Vt100Screen::default_80x24`).
         #[must_use]
         pub fn default_80x24() -> Self {
-            Self::build_inner(80, 24)
+            match Self::new(80, 24) {
+                Ok(vt) => vt,
+                Err(_) => handle_alloc_error(Layout::new::<GhosttyTerminal>()),
+            }
         }
 
+        /// Creates a new `GhosttyVt` grid (`cols >= 1`, `rows >= 1`) with `4 MiB` scrollback cap
+        /// and Mode 2027 Unicode grapheme clustering enabled.
         pub fn new(cols: u16, rows: u16) -> Result<Self, TerminalError> {
-            if cols == 0 || rows == 0 {
-                return Err(TerminalError::InvalidDimensions { cols, rows });
-            }
-            Ok(Self::build_inner(cols, rows))
+            let mut inner = GhosttyTerminal::new(cols, rows).map_err(map_vt_error)?;
+            // Enable Mode 2027 grapheme clustering and ?1007h alternate scroll by default without
+            // emitting side-effect events or bumping initial generation/damage.
+            let mut discarded = Vec::new();
+            inner.feed_bytes_at(b"\x1b[?2027h\x1b[?1007h", GhosttyFeedMode::Replay, 0, &mut discarded);
+            Ok(Self {
+                inner,
+                sync_gate: SyncFrameGate::new(),
+                started_at: Instant::now(),
+            })
         }
 
-        fn build_inner(cols: u16, rows: u16) -> Self {
-            let events = Arc::new(Mutex::new(Vec::new()));
-            let listener = MuxTermEventListener {
-                events: Arc::clone(&events),
-            };
-            let config = AlacConfig {
-                scrolling_history: max_history_lines_for_cols(cols),
-                kitty_keyboard: true,
-                osc52: Osc52::OnlyCopy,
-                ..AlacConfig::default()
-            };
-            let dims = TermDimensions::new(cols, rows);
-            let term = Term::new(config, &dims, listener);
-            Self {
-                cols,
-                rows,
-                term,
-                processor: Processor::new(),
-                osc_parser: vte::Parser::new(),
-                events,
-                palette: VtPaletteRgb::default(),
-                generation: 0,
-                last_damage_generation: None,
-                force_full_damage: false,
-                primary_scrollback_len: 0,
-                primary_scrollback_bytes: 0,
-                scroll_top: 0,
-                scroll_bottom: rows.saturating_sub(1),
-                title: None,
-                cwd: None,
-                cwd_host: String::new(),
-                osc_agent_signal: None,
-                bell_count: 0,
-            }
+        /// Exposes the underlying [`GhosttyTerminal`] for Wave 4+ native consumers (OSC 133, Kitty graphics).
+        #[must_use]
+        pub const fn ghostty_terminal(&self) -> &GhosttyTerminal {
+            &self.inner
         }
 
-        #[inline]
-        fn in_alt(&self) -> bool {
-            self.term.mode().contains(AlacTermMode::ALT_SCREEN)
+        /// Mutably borrows the underlying [`GhosttyTerminal`].
+        pub fn ghostty_terminal_mut(&mut self) -> &mut GhosttyTerminal {
+            &mut self.inner
         }
 
-        fn refresh_primary_scrollback_stats(&mut self) {
-            if !self.in_alt() {
-                let history = self.term.grid().history_size();
-                let cols = usize::from(self.cols).max(MIN_COLUMNS);
-                self.primary_scrollback_len = history;
-                self.primary_scrollback_bytes = history
-                    .saturating_mul(cols)
-                    .saturating_mul(std::mem::size_of::<AlacCell>());
-            }
+        /// Configures scrollback byte ceiling (used in deterministic eviction tests).
+        pub fn set_scrollback_max_bytes(&mut self, max_bytes: usize) -> Result<(), TerminalError> {
+            self.inner
+                .set_scrollback_max_bytes(max_bytes)
+                .map_err(map_vt_error)
         }
 
-        fn bump_generation(&mut self) {
-            self.generation = self.generation.saturating_add(1);
+        fn now_ms(&self) -> u64 {
+            u64::try_from(self.started_at.elapsed().as_millis()).unwrap_or(u64::MAX)
         }
 
-        fn grid_line_for_abs(&self, abs_row: usize) -> Option<Line> {
-            if self.in_alt() {
-                if abs_row >= usize::from(self.rows) {
-                    return None;
-                }
-                Some(Line(abs_row as i32))
+        fn feed_inner(&mut self, data: &[u8], mode: FeedMode, out_events: &mut Vec<VtEvent>) {
+            let mut raw = Vec::new();
+            let now = self.now_ms();
+            self.inner
+                .feed_bytes_at(data, map_feed_mode(mode), now, &mut raw);
+            forward_events(raw, out_events);
+        }
+
+        fn grid_space(&self) -> GridPointSpace {
+            if self.modes().contains(TermModes::ALT_SCREEN) {
+                GridPointSpace::Active
             } else {
-                let total_sb = self.term.grid().history_size();
-                if abs_row >= total_sb.saturating_add(usize::from(self.rows)) {
-                    return None;
-                }
-                Some(Line(abs_row as i32 - total_sb as i32))
+                GridPointSpace::Screen
             }
         }
 
-        fn cell_attrs(&self, cell: &AlacCell) -> CellAttrs {
-            let flags = cell.flags;
-            let overrides = self.term.colors();
-            let is_dim_named = matches!(
-                cell.fg,
-                AlacColor::Named(
-                    NamedColor::DimBlack
-                        | NamedColor::DimRed
-                        | NamedColor::DimGreen
-                        | NamedColor::DimYellow
-                        | NamedColor::DimBlue
-                        | NamedColor::DimMagenta
-                        | NamedColor::DimCyan
-                        | NamedColor::DimWhite
-                        | NamedColor::DimForeground
-                )
-            );
-            let underline = alac_underline_style(flags);
-            let underline_color = cell.underline_color().and_then(|c| {
-                alac_color_to_terminal_color(c, false, overrides, &self.palette)
-            });
-            CellAttrs {
-                fg: alac_color_to_terminal_color(cell.fg, false, overrides, &self.palette),
-                bg: alac_color_to_terminal_color(cell.bg, true, overrides, &self.palette),
-                underline_color,
-                underline,
-                bold: flags.contains(AlacFlags::BOLD),
-                dim: flags.contains(AlacFlags::DIM) || is_dim_named,
-                italic: flags.contains(AlacFlags::ITALIC),
-                strikethrough: flags.contains(AlacFlags::STRIKEOUT),
-                hidden: flags.contains(AlacFlags::HIDDEN),
-                inverse: flags.contains(AlacFlags::INVERSE),
-                soft_wrap: flags.contains(AlacFlags::WRAPLINE),
+        fn grid_point_for_abs(&self, abs_row: usize, col: u16) -> Option<GridPoint> {
+            if abs_row >= self.inner.total_row_count() {
+                return None;
             }
-        }
-
-        fn visit_grid_line(&self, line: Line, f: &mut dyn FnMut(CellView<'_>)) {
-            let grid_row = &self.term.grid()[line];
-            let cols = usize::from(self.cols);
-            let row_len = cols.min(grid_row.len());
-            for c in 0..row_len {
-                let cell = &grid_row[Column(c)];
-                let flags = cell.flags;
-                let width = if flags
-                    .intersects(AlacFlags::WIDE_CHAR_SPACER | AlacFlags::LEADING_WIDE_CHAR_SPACER)
-                {
-                    0
-                } else if flags.contains(AlacFlags::WIDE_CHAR) {
-                    2
-                } else {
-                    1
-                };
-                let link = cell.hyperlink();
-                let zw: &[char] = cell.zerowidth().unwrap_or(&[]);
-                f(CellView {
-                    col: c as u16,
-                    width,
-                    ch: cell.c,
-                    zerowidth: zw,
-                    attrs: self.cell_attrs(cell),
-                    hyperlink_uri: link.as_ref().map(alacritty_terminal::term::cell::Hyperlink::uri),
-                });
-            }
-            if row_len < cols {
-                for c in row_len..cols {
-                    f(CellView {
-                        col: c as u16,
-                        width: 1,
-                        ch: ' ',
-                        zerowidth: &[],
-                        attrs: CellAttrs::default(),
-                        hyperlink_uri: None,
-                    });
-                }
-            }
-        }
-
-        fn format_grid_line_range(&self, line: Line, end_col: usize) -> String {
-            let grid_row = &self.term.grid()[line];
-            let limit = end_col.min(usize::from(self.cols)).min(grid_row.len());
-            let mut raw = String::new();
-            for c in 0..limit {
-                let cell = &grid_row[Column(c)];
-                if cell
-                    .flags
-                    .intersects(AlacFlags::WIDE_CHAR_SPACER | AlacFlags::LEADING_WIDE_CHAR_SPACER)
-                {
-                    continue;
-                }
-                raw.push(cell.c);
-                if let Some(zw) = cell.zerowidth() {
-                    for &zch in zw {
-                        raw.push(zch);
-                    }
-                }
-            }
-            raw
-        }
-
-        fn drain_term_events(&mut self, suppress_side_effects: bool, out_events: &mut Vec<VtEvent>) {
-            let drained: Vec<AlacEvent> = match self.events.lock() {
-                Ok(mut guard) => guard.drain(..).collect(),
-                Err(_) => return,
-            };
-            for event in drained {
-                match event {
-                    AlacEvent::Title(title) => {
-                        self.title = Some(title.clone());
-                        out_events.push(VtEvent::TitleChanged(Some(title)));
-                    }
-                    AlacEvent::ResetTitle => {
-                        self.title = None;
-                        out_events.push(VtEvent::TitleChanged(None));
-                    }
-                    _ if suppress_side_effects => {}
-                    AlacEvent::PtyWrite(text) => {
-                        out_events.push(VtEvent::PtyWrite(text.into_bytes()));
-                    }
-                    AlacEvent::ColorRequest(index, formatter) => {
-                        let rgb =
-                            resolve_palette_query_rgb(&self.palette, index, self.term.colors());
-                        let reply = formatter(rgb);
-                        out_events.push(VtEvent::PtyWrite(reply.into_bytes()));
-                    }
-                    AlacEvent::TextAreaSizeRequest(formatter) => {
-                        let ws = AlacWindowSize {
-                            num_lines: self.rows,
-                            num_cols: self.cols,
-                            cell_width: DEFAULT_CELL_WIDTH_PX,
-                            cell_height: DEFAULT_CELL_HEIGHT_PX,
-                        };
-                        let reply = formatter(ws);
-                        out_events.push(VtEvent::PtyWrite(reply.into_bytes()));
-                    }
-                    AlacEvent::Bell => {
-                        self.bell_count = self.bell_count.saturating_add(1);
-                        out_events.push(VtEvent::Bell);
-                    }
-                    AlacEvent::ClipboardStore(_ty, text) => {
-                        out_events.push(VtEvent::ClipboardStore(text));
-                    }
-                    AlacEvent::MouseCursorDirty
-                    | AlacEvent::ClipboardLoad(_, _)
-                    | AlacEvent::CursorBlinkingChange
-                    | AlacEvent::Wakeup
-                    | AlacEvent::Exit
-                    | AlacEvent::ChildExit(_) => {}
-                }
-            }
+            let row_u32 = u32::try_from(abs_row).ok()?;
+            let col_clamped = col.min(self.inner.cols().saturating_sub(1));
+            Some(GridPoint {
+                space: self.grid_space(),
+                col: col_clamped,
+                row: row_u32,
+            })
         }
     }
 
-    impl TerminalVt for AlacrittyVt {
+    impl TerminalVt for GhosttyVt {
         fn cols(&self) -> u16 {
-            self.cols
+            self.inner.cols()
         }
 
         fn rows(&self) -> u16 {
-            self.rows
+            self.inner.rows()
         }
 
         fn generation(&self) -> u64 {
-            self.generation
+            self.inner.generation()
         }
 
         fn resize(&mut self, cols: u16, rows: u16) -> Result<(), TerminalError> {
-            if cols == 0 || rows == 0 {
-                return Err(TerminalError::InvalidDimensions { cols, rows });
-            }
-            self.cols = cols;
-            self.rows = rows;
-            self.scroll_top = 0;
-            self.scroll_bottom = rows.saturating_sub(1);
-            let dims = TermDimensions::new(cols, rows);
-            self.term.resize(dims);
-            if !self.in_alt() {
-                self.term
-                    .grid_mut()
-                    .update_history(max_history_lines_for_cols(cols));
-            }
-            self.refresh_primary_scrollback_stats();
-            self.force_full_damage = true;
-            self.bump_generation();
-            Ok(())
+            self.inner.resize(cols, rows).map_err(map_vt_error)
         }
 
         fn feed_bytes(&mut self, data: &[u8], mode: FeedMode, out_events: &mut Vec<VtEvent>) {
-            let replay = matches!(mode, FeedMode::Replay);
-            if !replay {
-                let _ = self.flush_expired_sync_update(out_events);
-            }
-            if data.is_empty() {
+            if matches!(mode, FeedMode::Replay) {
+                if self.sync_gate.is_active() {
+                    let buffered = self.sync_gate.take_buffered();
+                    if !buffered.is_empty() {
+                        self.feed_inner(&buffered, FeedMode::Replay, out_events);
+                    }
+                }
+                self.sync_gate.reset();
+                self.feed_inner(data, FeedMode::Replay, out_events);
                 return;
             }
 
-            {
-                let mut osc_observer = PassiveOscObserver {
-                    cwd: &mut self.cwd,
-                    cwd_host: &mut self.cwd_host,
-                    osc_agent_signal: &mut self.osc_agent_signal,
-                    out_events,
-                };
-                self.osc_parser.advance(&mut osc_observer, data);
+            let _ = self.flush_expired_sync_update(out_events);
+            if data.is_empty() {
+                let mut raw = Vec::new();
+                self.inner.drain_pending_events(&mut raw);
+                forward_events(raw, out_events);
+                return;
             }
 
+            // Fast path: not in sync hold, parser at Ground, and chunk contains no ESC or 8-bit CSI.
+            if !self.sync_gate.is_active()
+                && self.sync_gate.state == SyncScanState::Ground
+                && !data
+                    .iter()
+                    .any(|&b| b == 0x1b || matches!(b, 0x90 | 0x98 | 0x9b | 0x9d..=0x9f))
             {
-                let mut handler = MuxTermHandler {
-                    term: &mut self.term,
-                    scroll_top: &mut self.scroll_top,
-                    scroll_bottom: &mut self.scroll_bottom,
-                    rows: self.rows,
-                };
-                self.processor.advance(&mut handler, data);
-                if replay && self.processor.sync_timeout().sync_timeout().is_some() {
-                    self.processor.stop_sync(&mut handler);
+                self.feed_inner(data, FeedMode::Live, out_events);
+                return;
+            }
+
+            let mut live_start: usize = 0;
+            let mut csi_start: Option<usize> = None;
+
+            for (idx, &b) in data.iter().enumerate() {
+                let prev_state = self.sync_gate.state;
+                if prev_state == SyncScanState::Ground && (b == 0x1b || b == 0x9b) {
+                    csi_start = Some(idx);
+                } else if prev_state == SyncScanState::Esc && b == b'[' {
+                    if csi_start.is_none() {
+                        csi_start = Some(idx);
+                    }
+                } else if !matches!(prev_state, SyncScanState::Esc | SyncScanState::Csi) {
+                    csi_start = None;
+                }
+
+                let signal = self.sync_gate.step_byte(b);
+                if self.sync_gate.is_active() {
+                    self.sync_gate.buf.push(b);
+                    if signal == Some(false) {
+                        // ESU (`?2026l`): commit entire synchronized frame atomically.
+                        let buffered = self.sync_gate.take_buffered();
+                        self.feed_inner(&buffered, FeedMode::Live, out_events);
+                        self.inner.force_flush_sync_update();
+                        live_start = idx + 1;
+                    } else if self.sync_gate.buf.len() >= MAX_SYNC_FRAME_BYTES {
+                        // Safety cap reached: flush frame to keep memory bounded.
+                        let buffered = self.sync_gate.take_buffered();
+                        self.feed_inner(&buffered, FeedMode::Live, out_events);
+                        self.inner.force_flush_sync_update();
+                        live_start = idx + 1;
+                    }
+                } else if signal == Some(true) {
+                    // BSU (`?2026h`): commit all live bytes preceding this BSU sequence first,
+                    // then buffer subsequent bytes until ESU or watchdog timeout.
+                    let prefix_end = csi_start.unwrap_or(idx).max(live_start);
+                    if prefix_end > live_start {
+                        self.feed_inner(&data[live_start..prefix_end], FeedMode::Live, out_events);
+                    }
+                    self.sync_gate.active = true;
+                    self.sync_gate.started_at = Some(Instant::now());
+                    self.sync_gate.buf.clear();
+                    self.sync_gate
+                        .buf
+                        .extend_from_slice(&data[prefix_end..=idx]);
+                    live_start = idx + 1;
                 }
             }
-            self.drain_term_events(replay, out_events);
-            self.refresh_primary_scrollback_stats();
 
-            if !self.is_synchronized_update_active() {
-                self.bump_generation();
+            if !self.sync_gate.is_active() && live_start < data.len() {
+                self.feed_inner(&data[live_start..], FeedMode::Live, out_events);
             }
         }
 
         fn modes(&self) -> TermModes {
-            alac_mode_to_owo(*self.term.mode())
+            let mut m = map_modes_from_ghostty(self.inner.modes());
+            if self.sync_gate.is_active() {
+                m |= TermModes::SYNCHRONIZED_OUTPUT;
+            }
+            m
         }
 
         fn cursor(&self) -> CursorState {
-            let grid = self.term.grid();
-            let pt = grid.cursor.point;
-            let row = (pt.line.0.max(0) as u16).min(self.rows.saturating_sub(1));
-            let col = (pt.column.0 as u16).min(self.cols.saturating_sub(1));
-            let shape = alac_cursor_shape_to_owo(self.term.cursor_style().shape);
-            let visible = self.term.mode().contains(AlacTermMode::SHOW_CURSOR)
-                && shape != CursorShape::Hidden;
-            let grid_row = &grid[Line(i32::from(row))];
-            let col_idx = usize::from(col);
-            let wide = col_idx < grid_row.len()
-                && grid_row[Column(col_idx)]
-                    .flags
-                    .contains(AlacFlags::WIDE_CHAR);
+            let c = self.inner.cursor();
             CursorState {
-                row,
-                col,
-                shape,
-                visible,
-                wide,
+                row: c.row,
+                col: c.col,
+                shape: map_cursor_shape_from_ghostty(c.shape),
+                visible: c.visible,
+                wide: c.wide,
             }
         }
 
         fn scroll_offset(&self) -> usize {
-            if self.in_alt() {
-                0
-            } else {
-                self.term.grid().display_offset()
-            }
+            self.inner.scroll_offset()
         }
 
         fn scrollback_len(&self) -> usize {
-            if self.in_alt() {
-                self.primary_scrollback_len
-            } else {
-                self.term.grid().history_size()
-            }
+            self.inner.scrollback_len()
         }
 
         fn scrollback_bytes(&self) -> usize {
-            self.primary_scrollback_bytes
+            self.inner.scrollback_bytes()
         }
 
         fn scroll_region(&self) -> (u16, u16) {
-            (self.scroll_top, self.scroll_bottom)
+            self.inner.scroll_region()
         }
 
         fn scroll_lines(&mut self, delta: isize) {
-            if self.in_alt() {
-                return;
-            }
-            let prev = self.term.grid().display_offset();
-            let clamped = delta.clamp(isize::from(i16::MIN), isize::from(i16::MAX)) as i32;
-            self.term.scroll_display(Scroll::Delta(clamped));
-            if self.term.grid().display_offset() != prev {
-                self.bump_generation();
-            }
+            self.inner.scroll_lines(delta);
         }
 
         fn scroll_to_bottom(&mut self) {
-            if self.term.grid().display_offset() != 0 {
-                self.term.scroll_display(Scroll::Bottom);
-                self.bump_generation();
-            }
+            self.inner.scroll_to_bottom();
         }
 
         fn clear_scrollback(&mut self) {
-            if self.in_alt() {
-                return;
-            }
             let mut discarded = Vec::new();
             self.force_flush_sync_update(&mut discarded);
-            if self.in_alt() {
+            if self.modes().contains(TermModes::ALT_SCREEN) {
                 return;
             }
-            self.term.clear_screen(ClearMode::All);
-            self.term.clear_screen(ClearMode::Saved);
-            self.term.set_scrolling_region(1, None);
-            self.scroll_top = 0;
-            self.scroll_bottom = self.rows.saturating_sub(1);
-            self.term.goto(0, 0);
-            self.term.scroll_display(Scroll::Bottom);
-            self.refresh_primary_scrollback_stats();
-            self.force_full_damage = true;
-            self.bump_generation();
+            let _ = self.inner.clear_screen_and_scrollback();
         }
 
         fn is_synchronized_update_active(&self) -> bool {
-            self.processor.sync_timeout().sync_timeout().is_some()
+            self.sync_gate.is_active() || self.inner.is_synchronized_update_active()
         }
 
         fn flush_expired_sync_update(&mut self, out_events: &mut Vec<VtEvent>) -> bool {
-            if self
-                .processor
-                .sync_timeout()
-                .sync_timeout()
-                .is_some_and(|deadline| Instant::now() >= deadline)
-            {
+            if self.sync_gate.is_expired() {
                 self.force_flush_sync_update(out_events);
+                return true;
+            }
+            let now = self.now_ms();
+            if self
+                .inner
+                .flush_expired_sync_update(now, DEFAULT_SYNC_UPDATE_TIMEOUT_MS)
+            {
+                let mut raw = Vec::new();
+                self.inner.drain_pending_events(&mut raw);
+                forward_events(raw, out_events);
                 return true;
             }
             false
         }
 
         fn force_flush_sync_update(&mut self, out_events: &mut Vec<VtEvent>) {
-            if self.processor.sync_timeout().sync_timeout().is_some() {
-                let mut handler = MuxTermHandler {
-                    term: &mut self.term,
-                    scroll_top: &mut self.scroll_top,
-                    scroll_bottom: &mut self.scroll_bottom,
-                    rows: self.rows,
-                };
-                self.processor.stop_sync(&mut handler);
-                self.drain_term_events(false, out_events);
-                self.refresh_primary_scrollback_stats();
-                self.bump_generation();
+            let mut flushed = false;
+            if self.sync_gate.is_active() {
+                let buffered = self.sync_gate.take_buffered();
+                if !buffered.is_empty() {
+                    self.feed_inner(&buffered, FeedMode::Live, out_events);
+                }
+                flushed = true;
             }
+            if self.inner.is_synchronized_update_active() {
+                self.inner.force_flush_sync_update();
+                let mut raw = Vec::new();
+                self.inner.drain_pending_events(&mut raw);
+                forward_events(raw, out_events);
+                flushed = true;
+            }
+            let _ = flushed;
         }
 
         fn set_palette(&mut self, palette: VtPaletteRgb) {
-            if self.palette != palette {
-                self.palette = palette;
-                self.force_full_damage = true;
-                self.bump_generation();
-            }
+            let _ = self.inner.set_palette(map_palette_to_ghostty(palette));
         }
 
         fn palette(&self) -> VtPaletteRgb {
-            self.palette
+            map_palette_from_ghostty(self.inner.palette())
         }
 
         fn title(&self) -> Option<&str> {
-            self.title.as_deref()
+            self.inner.title()
         }
 
         fn cwd(&self) -> Option<&str> {
-            self.cwd.as_deref()
+            self.inner.cwd()
         }
 
         fn cwd_host(&self) -> &str {
-            &self.cwd_host
+            self.inner.cwd_host()
         }
 
         fn osc_agent_signal(&self) -> Option<AgentActivitySignal> {
-            self.osc_agent_signal
+            self.inner.osc_agent_signal()
         }
 
         fn bell_count(&self) -> u64 {
-            self.bell_count
+            self.inner.bell_count()
         }
 
         fn take_damage(&mut self) -> VtDamage {
-            let forced = std::mem::take(&mut self.force_full_damage);
-            if !forced && self.last_damage_generation == Some(self.generation) {
+            if self.sync_gate.is_active() {
                 return VtDamage::Partial(Vec::new());
             }
-            let damage = if forced {
-                VtDamage::Full
-            } else {
-                match self.term.damage() {
-                    TermDamage::Full => VtDamage::Full,
-                    TermDamage::Partial(iter) => {
-                        let lines = iter
-                            .map(|bounds| VtLineDamage {
-                                row: bounds.line.min(usize::from(u16::MAX)) as u16,
-                                left_col: bounds.left.min(usize::from(u16::MAX)) as u16,
-                                right_col: bounds.right.min(usize::from(u16::MAX)) as u16,
-                            })
-                            .collect();
-                        VtDamage::Partial(lines)
-                    }
-                }
-            };
-            self.term.reset_damage();
-            self.last_damage_generation = Some(self.generation);
-            damage
+            match self.inner.take_damage() {
+                GhosttyVtDamage::Full => VtDamage::Full,
+                GhosttyVtDamage::Partial(lines) => VtDamage::Partial(
+                    lines
+                        .into_iter()
+                        .map(|l| VtLineDamage {
+                            row: l.row,
+                            left_col: l.left_col,
+                            right_col: l.right_col,
+                        })
+                        .collect(),
+                ),
+            }
         }
 
         fn visit_visible_row(&self, vis_row: usize, f: &mut dyn FnMut(CellView<'_>)) {
-            if vis_row >= usize::from(self.rows) {
-                return;
-            }
-            let offset = self.scroll_offset();
-            let line = Line(vis_row as i32 - offset as i32);
-            self.visit_grid_line(line, f);
+            self.inner.visit_visible_row(vis_row, &mut |cell| {
+                f(CellView {
+                    col: cell.col,
+                    width: cell.width,
+                    ch: cell.ch,
+                    zerowidth: cell.zerowidth,
+                    attrs: map_attrs_from_ghostty(cell.attrs),
+                    hyperlink_uri: cell.hyperlink_uri,
+                });
+            });
         }
 
         fn visit_abs_row(&self, abs_row: usize, f: &mut dyn FnMut(CellView<'_>)) -> bool {
-            let Some(line) = self.grid_line_for_abs(abs_row) else {
-                return false;
-            };
-            self.visit_grid_line(line, f);
-            true
-        }
-
-        fn visible_row_to_abs(&self, vis_row: usize) -> Option<usize> {
-            if vis_row >= usize::from(self.rows) {
-                return None;
-            }
-            if self.in_alt() {
-                Some(vis_row)
-            } else {
-                let total_sb = self.term.grid().history_size();
-                let offset = self.term.grid().display_offset().min(total_sb);
-                Some((total_sb - offset) + vis_row)
-            }
-        }
-
-        fn total_row_count(&self) -> usize {
-            if self.in_alt() {
-                usize::from(self.rows)
-            } else {
-                self.term
-                    .grid()
-                    .history_size()
-                    .saturating_add(usize::from(self.rows))
-            }
-        }
-
-        fn hyperlink_at_abs(&self, abs_row: usize, col: usize) -> Option<HyperlinkTarget> {
-            let line = self.grid_line_for_abs(abs_row)?;
-            let grid_row = &self.term.grid()[line];
-            if col >= usize::from(self.cols).min(grid_row.len()) {
-                return None;
-            }
-            let link = grid_row[Column(col)].hyperlink()?;
-            Some(HyperlinkTarget {
-                id: link.id().to_owned(),
-                uri: link.uri().to_owned(),
+            self.inner.visit_abs_row(abs_row, &mut |cell| {
+                f(CellView {
+                    col: cell.col,
+                    width: cell.width,
+                    ch: cell.ch,
+                    zerowidth: cell.zerowidth,
+                    attrs: map_attrs_from_ghostty(cell.attrs),
+                    hyperlink_uri: cell.hyperlink_uri,
+                });
             })
         }
 
+        fn visible_row_to_abs(&self, vis_row: usize) -> Option<usize> {
+            self.inner.visible_row_to_abs(vis_row)
+        }
+
+        fn total_row_count(&self) -> usize {
+            self.inner.total_row_count()
+        }
+
+        fn hyperlink_at_abs(&self, abs_row: usize, col: usize) -> Option<HyperlinkTarget> {
+            self.inner
+                .hyperlink_at_abs(abs_row, col)
+                .map(|h| HyperlinkTarget { id: h.id, uri: h.uri })
+        }
+
         fn recent_scrollback_tail(&self, max_lines: usize) -> Vec<String> {
-            if self.in_alt() || max_lines == 0 {
-                return Vec::new();
-            }
-            let history = self.term.grid().history_size();
-            let count = history.min(max_lines);
-            let mut out = Vec::with_capacity(count);
-            for back in (1..=count).rev() {
-                let line = Line(-(back as i32));
-                out.push(
-                    self.format_grid_line_range(line, usize::from(self.cols))
-                        .trim_end()
-                        .to_owned(),
-                );
-            }
-            out
+            self.inner.recent_scrollback_tail(max_lines)
         }
 
         fn line_text(&self, row: u16) -> Option<String> {
-            if row >= self.rows {
-                return None;
-            }
-            Some(
-                self.format_grid_line_range(Line(i32::from(row)), usize::from(self.cols))
-                    .trim_end()
-                    .to_owned(),
-            )
+            self.inner.line_text(row)
         }
 
         fn visible_lines(&self) -> Vec<String> {
-            let cur = self.cursor();
-            let cols = usize::from(self.cols);
-            (0..usize::from(self.rows))
-                .map(|row_idx| {
-                    let line = Line(row_idx as i32);
-                    if row_idx == usize::from(cur.row) {
-                        let grid_row = &self.term.grid()[line];
-                        let row_len = cols.min(grid_row.len());
-                        let last_non_space_col = (0..row_len)
-                            .rev()
-                            .find(|&c| {
-                                let cell = &grid_row[Column(c)];
-                                !cell.flags.intersects(
-                                    AlacFlags::WIDE_CHAR_SPACER
-                                        | AlacFlags::LEADING_WIDE_CHAR_SPACER,
-                                ) && (cell.c != ' '
-                                    || cell.zerowidth().is_some_and(|z| !z.is_empty()))
-                            })
-                            .map_or(0, |c| c + 1);
-                        let min_col = usize::from(cur.col).min(row_len);
-                        if last_non_space_col >= min_col {
-                            self.format_grid_line_range(line, row_len)
-                                .trim_end()
-                                .to_owned()
-                        } else {
-                            self.format_grid_line_range(line, min_col)
-                        }
+            self.inner.visible_lines()
+        }
+
+        fn word_span_at(&self, abs_row: usize, col: u16) -> Option<(u16, u16)> {
+            let pt = self.grid_point_for_abs(abs_row, col)?;
+            let sel = self.inner.select_word(pt).ok()??;
+            let bounds = sel.bounds(pt.space)?;
+            if bounds.start_row as usize == abs_row && bounds.end_row as usize == abs_row {
+                Some((bounds.start_col, bounds.end_col))
+            } else if bounds.start_row as usize == abs_row {
+                Some((bounds.start_col, self.inner.cols().saturating_sub(1)))
+            } else {
+                Some((col, col))
+            }
+        }
+
+        fn logical_line_span_at(&self, abs_row: usize) -> Option<((usize, u16), (usize, u16))> {
+            let pt = self.grid_point_for_abs(abs_row, 0)?;
+            let sel = self.inner.select_line(pt, false).ok()??;
+            let bounds = sel.bounds(pt.space)?;
+            Some((
+                (bounds.start_row as usize, bounds.start_col),
+                (bounds.end_row as usize, bounds.end_col),
+            ))
+        }
+
+        fn extract_selection_text(
+            &self,
+            start: (usize, u16),
+            end: (usize, u16),
+            rectangle: bool,
+        ) -> Option<String> {
+            let p0 = self.grid_point_for_abs(start.0, start.1)?;
+            let p1 = self.grid_point_for_abs(end.0, end.1)?;
+            let sel = self.inner.select_simple(p0, p1, rectangle).ok()?;
+            let text = sel.text().ok()?;
+            (!text.is_empty()).then_some(text)
+        }
+
+        fn search_matches(&mut self, query: &str, max_matches: usize) -> Option<Vec<(usize, u16, u16)>> {
+            if query.is_empty() || max_matches == 0 {
+                return Some(Vec::new());
+            }
+            let mut search = TerminalSearch::new(&mut self.inner).ok()?;
+            let _ = search.set_scroll_policy(SearchScrollPolicy::None);
+            search.set_needle(&mut self.inner, query).ok()?;
+            search.run(&mut self.inner).ok()?;
+            let raw = search.matches(&self.inner).ok()?;
+            // Ghostty returns matches newest-to-oldest; OwO surface expects oldest-to-newest.
+            let mut out: Vec<(usize, u16, u16)> = raw
+                .into_iter()
+                .rev()
+                .take(max_matches)
+                .map(|m| {
+                    let row = m.screen.start_row as usize;
+                    let start_col = m.screen.start_col;
+                    let end_col = if m.screen.end_row == m.screen.start_row {
+                        m.screen.end_col
                     } else {
-                        self.format_grid_line_range(line, cols)
-                            .trim_end()
-                            .to_owned()
-                    }
+                        self.inner.cols().saturating_sub(1)
+                    };
+                    (row, start_col, end_col)
                 })
-                .collect()
+                .collect();
+            out.sort_by_key(|&(row, c0, _)| (row, c0));
+            Some(out)
         }
     }
 }

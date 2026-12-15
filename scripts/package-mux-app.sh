@@ -267,6 +267,30 @@ for dirpath, dirnames, filenames in os.walk(app_dir, followlinks=False):
 if sys.platform == "darwin" and shutil.which("plutil"):
     subprocess.run(["plutil", "-lint", str(plist_path)], check=True, stdout=subprocess.DEVNULL)
 
+# Enforce single zero-symlink Mach-O executable layout (no bundled Frameworks/dylibs)
+# and verify static libghostty-vt linkage with zero libc++/libstdc++/non-system dylibs.
+macos_entries = list(macos_dir.iterdir())
+if macos_entries != [dest_bin]:
+    raise SystemExit(f"Contents/MacOS must contain only {exec_name}, found: {macos_entries}")
+if (contents_dir / "Frameworks").exists():
+    raise SystemExit("OwO Mux.app must not bundle Contents/Frameworks dylibs")
+
+if binary_arg and sys.platform == "darwin" and shutil.which("otool"):
+    otool_out = subprocess.check_output(["otool", "-L", str(dest_bin)], text=True)
+    for forbidden in ("libc++", "libstdc++", "libghostty-vt.dylib"):
+        if forbidden in otool_out:
+            raise SystemExit(
+                f"forbidden dynamic linkage '{forbidden}' in {dest_bin}:\n{otool_out}"
+            )
+    for line in otool_out.splitlines()[1:]:
+        dep = line.strip()
+        if not dep:
+            continue
+        if not (dep.startswith("/usr/lib/") or dep.startswith("/System/Library/Frameworks/")):
+            raise SystemExit(
+                f"non-system dynamic library dependency in {dest_bin}: {dep}\n{otool_out}"
+            )
+
 print(
     f"ok: validated {bundle_name} ({bundle_id} v{version}, exec={bundle_exec_rel}, "
     f"fonts={len(copied_fonts)}, mode={mode})"

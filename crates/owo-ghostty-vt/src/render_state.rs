@@ -81,6 +81,11 @@ pub struct GhosttyRenderState {
     _not_send_sync: PhantomData<*mut ()>,
 }
 
+// SAFETY: `GhosttyRenderState` exclusively owns its heap-allocated C handle (`ghostty_render_state_new`)
+// with zero thread-local state. Moving ownership across threads is safe; `!Sync` is preserved via
+// `PhantomData<*mut ()>` so concurrent shared access across threads remains forbidden.
+unsafe impl Send for GhosttyRenderState {}
+
 impl GhosttyRenderState {
     pub fn new() -> Result<Self, VtError> {
         let mut raw: sys::GhosttyRenderState = ptr::null_mut();

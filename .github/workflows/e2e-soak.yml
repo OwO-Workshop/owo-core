@@ -26,6 +26,15 @@ jobs:
       - name: Rust cache
         uses: Swatinem/rust-cache@v2
 
+      - name: Cache libghostty-vt v1.1.0
+        uses: actions/cache@v4
+        with:
+          path: ~/.owo/cache/libghostty-vt/1.1.0
+          key: libghostty-vt-${{ runner.os }}-${{ hashFiles('scripts/fetch-libghostty-vt.sh') }}
+
+      - name: Stage libghostty-vt v1.1.0
+        run: bash scripts/fetch-libghostty-vt.sh
+
       - name: Build owod binary for multi-process soak
         run: cargo build --locked -p owod --bin owod
 

@@ -9,19 +9,20 @@ This repository is the unified Rust Cargo workspace for **The OwO Line v2 ("Play
 3. **Zero Personal/Machine Paths (`ADR-0002`):** Never commit personal usernames, home directory paths, volume paths, or hardcoded package-manager prefixes into any tracked file.
 4. **Hard Architecture Boundaries:**
    - `crates/owo-cli` MUST have **zero `rusqlite` dependency** (thin RPC wrapper over `owod.sock`).
-   - Zone B1 core crates (`crates/owod`, `crates/owo-ctl`, `crates/owo-packs`, `crates/owo-buddyd`, `crates/owo-hw-broker`, `crates/owo-stats`, `crates/owo-mux`, `crates/owo-authd`, `crates/owo-ptyd` — 9 crates) MUST have **zero HTTP/network crates** (`reqwest`, `hyper`, `ureq`, `surf`, `isahc`, `awc`) and **zero `std::net::`** usage.
+   - Zone B1 core crates (`crates/owod`, `crates/owo-ctl`, `crates/owo-packs`, `crates/owo-buddyd`, `crates/owo-hw-broker`, `crates/owo-stats`, `crates/owo-mux`, `crates/owo-authd`, `crates/owo-ptyd`, `crates/owo-ghostty-vt` — 10 crates) MUST have **zero HTTP/network crates** (`reqwest`, `hyper`, `ureq`, `surf`, `isahc`, `awc`) and **zero `std::net::`** usage.
    - Keep `unwrap_used = "deny"`, `expect_used = "deny"`, and `panic = "deny"` clean across the workspace.
 
 ## Verification
 
-Run the full local gate before opening or merging any PR:
+Stage the pinned static `libghostty-vt` archive once per machine (offline Zone B1 prerequisite — `build.rs` never touches the network), then run the full local gate before opening or merging any PR:
 
 ```bash
+bash scripts/fetch-libghostty-vt.sh
 cargo test --workspace
 bash scripts/ci.sh
 ```
 
-`scripts/ci.sh` enforces all **8 gates**: workspace tests (`--locked --all-features`), `cargo clippy --workspace --locked --all-targets --all-features -- -D warnings`, schema & component manifest validation (`scripts/validate-schemas.py`), micro-benchmark smoke gate (`buddy_sprites_bench --test`), `OwO Mux.app` bundle layout check (`scripts/package-mux-app.sh --check`), the `owo-cli` zero-`rusqlite` boundary check, the 9-crate Zone B1 zero-network/zero-`std::net::` check, and the `ADR-0002` path leak check.
+`scripts/ci.sh` enforces all **8 gates**: workspace tests (`--locked --all-features`), `cargo clippy --workspace --locked --all-targets --all-features -- -D warnings`, schema & component manifest validation (`scripts/validate-schemas.py`), micro-benchmark smoke gate (`buddy_sprites_bench --test`), `OwO Mux.app` bundle layout check (`scripts/package-mux-app.sh --check`), the `owo-cli` zero-`rusqlite` boundary check, the 10-crate Zone B1 zero-network/zero-`std::net::` check, and the `ADR-0002` path leak check.
 
 ## Tier 5 — OwO Control parity
 

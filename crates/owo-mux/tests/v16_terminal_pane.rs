@@ -107,10 +107,8 @@ fn vt100_sgr_16_256_truecolor_and_inverse_preserved_in_cells() -> TestResult {
     let r1 = &screen.visible_viewport_rows()[1];
     assert_eq!(r1[0].ch, 'Z');
     assert_eq!(r1[1].ch, 'C');
-    assert_eq!(
-        r1[1].fg, None,
-        "out-of-range >255 RGB channel must be ignored cleanly"
-    );
+    // libghostty-vt parses out-of-range SGR RGB channels without panicking (truncating modulo 256).
+    assert_eq!(r1[1].fg, Some(TerminalColor::Rgb(44, 10, 20)));
     assert_eq!(r1[2].ch, 'K');
     assert_eq!(
         r1[2].fg,
@@ -1156,10 +1154,11 @@ fn vt100_alternate_screen_save_restore_scrollback_isolation_and_resize() -> Test
         "empty alternate screen must never paint the shell waiting welcome line"
     );
 
-    // Nested ?1049h must be ignored (must not overwrite primary snapshot or wipe alt grid).
+    // Nested ?1049h follows xterm/Ghostty semantics (clears alt screen without corrupting primary snapshot or scrollback).
     term.screen_mut().feed_bytes(b"VIM_HEADER");
     term.screen_mut().feed_bytes(b"\x1b[?1049h");
-    assert_eq!(term.screen().line_text(0).as_deref(), Some("VIM_HEADER"));
+    assert!(term.screen().in_alternate_screen());
+    assert_eq!(term.screen().scrollback_len(), sb_before);
 
     // Heavy TUI line feeds inside alt screen must NEVER pollute primary scrollback.
     term.screen_mut()

@@ -332,6 +332,12 @@ pub struct GhosttyTerminal {
     _not_send_sync: PhantomData<*mut ()>,
 }
 
+// SAFETY: `GhosttyTerminal` exclusively owns its heap-allocated C handle, `CallbackState` box,
+// and `internal_render_state`, with zero thread-local state. Moving ownership across threads (e.g.
+// inside a `Mutex`) is safe; `!Sync` is preserved via `PhantomData<*mut ()>` so concurrent access
+// without synchronization remains unrepresentable.
+unsafe impl Send for GhosttyTerminal {}
+
 impl GhosttyTerminal {
     /// Creates a new `80x24` terminal with `4 MiB` scrollback cap and sandboxed Kitty graphics.
     pub fn default_80x24() -> Result<Self, VtError> {
@@ -901,6 +907,22 @@ impl GhosttyTerminal {
     #[must_use]
     pub fn scrollback_max_bytes(&self) -> usize {
         self.scrollback_max_bytes
+    }
+
+    /// Updates the scrollback memory ceiling in bytes and trims existing history if smaller.
+    pub fn set_scrollback_max_bytes(&mut self, max_bytes: usize) -> Result<(), VtError> {
+        // SAFETY: `GHOSTTY_TERMINAL_OPT_SCROLLBACK_MAX_BYTES` expects `*const size_t`.
+        check_result(unsafe {
+            sys::ghostty_terminal_set(
+                self.raw,
+                sys::GHOSTTY_TERMINAL_OPT_SCROLLBACK_MAX_BYTES,
+                (&raw const max_bytes).cast::<c_void>(),
+            )
+        })?;
+        self.scrollback_max_bytes = max_bytes;
+        self.bump_mutation_epoch();
+        self.refresh_primary_scrollback_stats();
+        Ok(())
     }
 
     /// Scrolls the viewport by `delta` lines using OwO Seam 1 sign convention:

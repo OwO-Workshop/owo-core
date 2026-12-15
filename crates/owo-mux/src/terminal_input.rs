@@ -1,9 +1,23 @@
 //! Ghostty/iTerm2-compatible terminal keyboard, mouse, and focus sequence encoder.
 //!
-//! Translates logical key, focus, and pointer events into VT/xterm/Kitty escape sequences
-//! based on the active OwO [`TermModes`] flags.
+//! Delegates key, mouse, and focus encoding to static `libghostty-vt` v1.1.0 (`KeyEncoder`,
+//! `MouseEncoder`, `encode_focus`) via reusable thread-local encoders while preserving OwO's
+//! macOS/agent legacy key conventions (`Shift+Enter`/`Alt+Enter` -> `ESC CR`).
+
+use std::cell::RefCell;
+
+use owo_ghostty_vt::{
+    encode_focus, KeyAction, KeyCode, KeyEncoder, KeyEventInput, KeyMods, KittyKeyFlags,
+    MouseAction, MouseButton, MouseEncoder, MouseEncoderSize, MouseEventInput, MouseFormat,
+    MouseTrackingMode, OptionAsAlt,
+};
 
 use crate::terminal_vt::TermModes;
+
+thread_local! {
+    static KEY_ENCODER: RefCell<Option<KeyEncoder>> = RefCell::new(KeyEncoder::new().ok());
+    static MOUSE_ENCODER: RefCell<Option<MouseEncoder>> = RefCell::new(MouseEncoder::new().ok());
+}
 
 /// Modifier bitmask carried by keyboard and mouse events routed to a PTY.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -61,6 +75,23 @@ impl TerminalModifiers {
         }
         bits
     }
+
+    const fn to_ghostty_mods(self) -> KeyMods {
+        let mut bits = KeyMods::NONE;
+        if self.shift {
+            bits = bits.union(KeyMods::SHIFT);
+        }
+        if self.alt {
+            bits = bits.union(KeyMods::ALT);
+        }
+        if self.ctrl {
+            bits = bits.union(KeyMods::CTRL);
+        }
+        if self.super_key {
+            bits = bits.union(KeyMods::SUPER);
+        }
+        bits
+    }
 }
 
 /// Key event lifecycle kind for Kitty keyboard protocol `REPORT_EVENT_TYPES`.
@@ -70,6 +101,16 @@ pub enum TerminalKeyEventKind {
     Press,
     Repeat,
     Release,
+}
+
+impl TerminalKeyEventKind {
+    const fn to_ghostty_action(self) -> KeyAction {
+        match self {
+            Self::Press => KeyAction::Press,
+            Self::Repeat => KeyAction::Repeat,
+            Self::Release => KeyAction::Release,
+        }
+    }
 }
 
 /// Canonical terminal key identity independent of OS key codes.
@@ -178,132 +219,84 @@ pub const fn is_appkit_function_pua(ch: char) -> bool {
     cp >= 0xF700 && cp <= 0xF8FF
 }
 
-fn format_csi_u(
-    codepoint: u32,
-    shifted_cp: Option<u32>,
-    mods: TerminalModifiers,
-    kind: TerminalKeyEventKind,
-    text_cp: Option<u32>,
-    mode: TermModes,
-) -> Vec<u8> {
-    let kitty_events = mode.contains(TermModes::REPORT_EVENT_TYPES);
-    let kitty_alternates = mode.contains(TermModes::REPORT_ALTERNATE_KEYS);
-    let kitty_text = mode.contains(TermModes::REPORT_ASSOCIATED_TEXT);
-
-    let mut out = format!("\x1b[{codepoint}");
-    if kitty_alternates && mods.shift {
-        if let Some(s) = shifted_cp.filter(|&s| s != codepoint) {
-            out.push(':');
-            out.push_str(&s.to_string());
-        }
+const fn kitty_flags_from_modes(mode: TermModes) -> KittyKeyFlags {
+    let mut flags = KittyKeyFlags::DISABLED;
+    if mode.contains(TermModes::DISAMBIGUATE_ESC_CODES) {
+        flags = flags.union(KittyKeyFlags::DISAMBIGUATE);
     }
-
-    let mod_param = mods.csi_param();
-    let event_suffix = if kitty_events && kind != TerminalKeyEventKind::Press {
-        Some(match kind {
-            TerminalKeyEventKind::Press => 1u8,
-            TerminalKeyEventKind::Repeat => 2u8,
-            TerminalKeyEventKind::Release => 3u8,
-        })
-    } else {
-        None
-    };
-    let assoc_text = if kitty_text && kind != TerminalKeyEventKind::Release {
-        text_cp.filter(|&cp| cp >= 0x20)
-    } else {
-        None
-    };
-
-    if mod_param > 1 || event_suffix.is_some() || assoc_text.is_some() {
-        out.push(';');
-        out.push_str(&mod_param.to_string());
-        if let Some(ev) = event_suffix {
-            out.push(':');
-            out.push_str(&ev.to_string());
-        }
-        if let Some(cp) = assoc_text {
-            out.push(';');
-            out.push_str(&cp.to_string());
-        }
+    if mode.contains(TermModes::REPORT_EVENT_TYPES) {
+        flags = flags.union(KittyKeyFlags::REPORT_EVENTS);
     }
-    out.push('u');
-    out.into_bytes()
+    if mode.contains(TermModes::REPORT_ALTERNATE_KEYS) {
+        flags = flags.union(KittyKeyFlags::REPORT_ALTERNATES);
+    }
+    if mode.contains(TermModes::REPORT_ALL_KEYS_AS_ESC) {
+        flags = flags.union(KittyKeyFlags::REPORT_ALL);
+    }
+    if mode.contains(TermModes::REPORT_ASSOCIATED_TEXT) {
+        flags = flags.union(KittyKeyFlags::REPORT_ASSOCIATED);
+    }
+    flags
 }
 
-fn format_csi_tilde(
-    num: u8,
-    mods: TerminalModifiers,
-    kind: TerminalKeyEventKind,
-    mode: TermModes,
-) -> Vec<u8> {
-    let kitty_events = mode.contains(TermModes::REPORT_EVENT_TYPES);
-    let mod_param = mods.csi_param();
-    let event_suffix = if kitty_events && kind != TerminalKeyEventKind::Press {
-        Some(match kind {
-            TerminalKeyEventKind::Press => 1u8,
-            TerminalKeyEventKind::Repeat => 2u8,
-            TerminalKeyEventKind::Release => 3u8,
-        })
-    } else {
-        None
-    };
-    if let Some(ev) = event_suffix {
-        format!("\x1b[{num};{mod_param}:{ev}~").into_bytes()
-    } else if mod_param > 1 {
-        format!("\x1b[{num};{mod_param}~").into_bytes()
-    } else {
-        format!("\x1b[{num}~").into_bytes()
-    }
-}
-
-fn format_csi_letter(
-    letter: char,
-    ss3_when_plain: bool,
-    mods: TerminalModifiers,
-    kind: TerminalKeyEventKind,
-    mode: TermModes,
-) -> Vec<u8> {
-    let kitty_events = mode.contains(TermModes::REPORT_EVENT_TYPES);
-    let mod_param = mods.csi_param();
-    let event_suffix = if kitty_events && kind != TerminalKeyEventKind::Press {
-        Some(match kind {
-            TerminalKeyEventKind::Press => 1u8,
-            TerminalKeyEventKind::Repeat => 2u8,
-            TerminalKeyEventKind::Release => 3u8,
-        })
-    } else {
-        None
-    };
-    if let Some(ev) = event_suffix {
-        format!("\x1b[1;{mod_param}:{ev}{letter}").into_bytes()
-    } else if mod_param > 1 {
-        format!("\x1b[1;{mod_param}{letter}").into_bytes()
-    } else if ss3_when_plain {
-        format!("\x1bO{letter}").into_bytes()
-    } else {
-        format!("\x1b[{letter}").into_bytes()
+const fn char_to_ghostty_keycode(ch: char) -> KeyCode {
+    match ch.to_ascii_lowercase() {
+        'a' => KeyCode::KeyA,
+        'b' => KeyCode::KeyB,
+        'c' => KeyCode::KeyC,
+        'd' => KeyCode::KeyD,
+        'e' => KeyCode::KeyE,
+        'f' => KeyCode::KeyF,
+        'g' => KeyCode::KeyG,
+        'h' => KeyCode::KeyH,
+        'i' => KeyCode::KeyI,
+        'j' => KeyCode::KeyJ,
+        'k' => KeyCode::KeyK,
+        'l' => KeyCode::KeyL,
+        'm' => KeyCode::KeyM,
+        'n' => KeyCode::KeyN,
+        'o' => KeyCode::KeyO,
+        'p' => KeyCode::KeyP,
+        'q' => KeyCode::KeyQ,
+        'r' => KeyCode::KeyR,
+        's' => KeyCode::KeyS,
+        't' => KeyCode::KeyT,
+        'u' => KeyCode::KeyU,
+        'v' => KeyCode::KeyV,
+        'w' => KeyCode::KeyW,
+        'x' => KeyCode::KeyX,
+        'y' => KeyCode::KeyY,
+        'z' => KeyCode::KeyZ,
+        '0' => KeyCode::Digit0,
+        '1' => KeyCode::Digit1,
+        '2' => KeyCode::Digit2,
+        '3' => KeyCode::Digit3,
+        '4' => KeyCode::Digit4,
+        '5' => KeyCode::Digit5,
+        '6' => KeyCode::Digit6,
+        '7' => KeyCode::Digit7,
+        '8' => KeyCode::Digit8,
+        '9' => KeyCode::Digit9,
+        ' ' => KeyCode::Space,
+        '-' | '_' => KeyCode::Minus,
+        '=' | '+' => KeyCode::Equal,
+        '[' | '{' => KeyCode::BracketLeft,
+        ']' | '}' => KeyCode::BracketRight,
+        '\\' | '|' => KeyCode::Backslash,
+        ';' | ':' => KeyCode::Semicolon,
+        '\'' | '"' => KeyCode::Quote,
+        '`' | '~' => KeyCode::Backquote,
+        ',' | '<' => KeyCode::Comma,
+        '.' | '>' => KeyCode::Period,
+        '/' | '?' => KeyCode::Slash,
+        '^' => KeyCode::Digit6,
+        '@' => KeyCode::Digit2,
+        _ => KeyCode::Unidentified,
     }
 }
 
-/// Maps a base ASCII character to its legacy `Ctrl+<char>` control byte (`0x00..=0x1f`, `0x7f`).
-#[must_use]
-fn legacy_ctrl_byte(base: char) -> Option<u8> {
-    match base {
-        ' ' | '@' | '2' => Some(0x00),
-        'a'..='z' => Some((base as u8) - b'a' + 1),
-        'A'..='Z' => Some((base as u8) - b'A' + 1),
-        '[' | '3' => Some(0x1b),
-        '\\' | '4' => Some(0x1c),
-        ']' | '5' => Some(0x1d),
-        '^' | '6' => Some(0x1e),
-        '_' | '/' | '7' => Some(0x1f),
-        '?' | '8' => Some(0x7f),
-        _ => None,
-    }
-}
-
-/// Encodes a logical key event into PTY bytes respecting `TermModes` (Kitty keyboard protocol,
-/// `DECCKM` application cursor mode `?1h`, and Ghostty/iTerm2-compatible legacy xterm sequences).
+/// Encodes a logical key event into PTY bytes via `libghostty-vt`'s [`KeyEncoder`], respecting
+/// `TermModes` (Kitty keyboard protocol, `DECCKM` `?1h`, and OwO macOS/agent legacy conventions).
 #[must_use]
 pub fn encode_key_event(
     key: TerminalKey,
@@ -315,142 +308,153 @@ pub fn encode_key_event(
     let kitty_events = mode.contains(TermModes::REPORT_EVENT_TYPES);
     let kitty_all = mode.contains(TermModes::REPORT_ALL_KEYS_AS_ESC);
 
-    if kind == TerminalKeyEventKind::Release && !kitty_events {
-        return None;
+    if kind == TerminalKeyEventKind::Release {
+        if !kitty_events {
+            return None;
+        }
+        // Under Kitty CSI > 3 u (DISAMBIGUATE | REPORT_EVENTS without REPORT_ALL),
+        // plain/shifted text keys and unmodified Enter/Tab/Backspace never emit :3 releases (#340).
+        if !kitty_all {
+            let disambiguated_release = match key {
+                TerminalKey::Char { .. } => {
+                    kitty_disambiguate && (mods.ctrl || mods.alt || mods.super_key)
+                }
+                TerminalKey::Enter | TerminalKey::Tab | TerminalKey::Backspace => {
+                    kitty_disambiguate && mods.any()
+                }
+                TerminalKey::Escape => kitty_disambiguate,
+                _ => true,
+            };
+            if !disambiguated_release {
+                return None;
+            }
+        }
     }
 
-    match key {
-        TerminalKey::Enter => {
-            if kitty_all || (kitty_disambiguate && mods.any()) {
-                Some(format_csi_u(13, None, mods, kind, None, mode))
-            } else if kind == TerminalKeyEventKind::Release {
-                None
-            } else if !mods.any() {
-                Some(b"\r".to_vec())
-            } else if mods.ctrl {
-                Some(format_csi_u(
-                    13,
-                    None,
-                    mods,
-                    TerminalKeyEventKind::Press,
-                    None,
-                    TermModes::empty(),
-                ))
-            } else {
-                // Shift+Enter and Alt/Option+Enter send ESC+CR in legacy mode so Claude Code,
-                // Codex, and agy insert a newline instead of submitting.
-                Some(b"\x1b\r".to_vec())
-            }
+    // OwO legacy overrides when Kitty disambiguation / report-all are inactive:
+    // - Shift+Enter and Alt/Option+Enter emit ESC+CR so Claude Code, Codex, and agy insert a newline.
+    // - Ctrl+Enter and Ctrl+Tab emit CSI-u so TUIs distinguish them from plain Enter/Tab.
+    // - Legacy Ctrl+<ASCII> emits standard C0 control bytes (e.g. Ctrl+[ -> 0x1b for vim/tmux).
+    if !kitty_disambiguate && !kitty_all {
+        if kind == TerminalKeyEventKind::Release {
+            return None;
         }
-        TerminalKey::Tab => {
-            if kitty_all || (kitty_disambiguate && mods.any()) {
-                Some(format_csi_u(9, None, mods, kind, None, mode))
-            } else if kind == TerminalKeyEventKind::Release {
-                None
-            } else if !mods.any() {
-                Some(b"\t".to_vec())
-            } else if mods.shift && !mods.alt && !mods.ctrl && !mods.super_key {
-                Some(b"\x1b[Z".to_vec())
-            } else if mods.ctrl {
-                Some(format_csi_u(
-                    9,
-                    None,
-                    mods,
-                    TerminalKeyEventKind::Press,
-                    None,
-                    TermModes::empty(),
-                ))
-            } else {
-                Some(b"\x1b\t".to_vec())
+        match key {
+            TerminalKey::Enter if mods.any() => {
+                return if mods.ctrl {
+                    Some(format!("\x1b[13;{}u", mods.csi_param()).into_bytes())
+                } else {
+                    Some(b"\x1b\r".to_vec())
+                };
             }
-        }
-        TerminalKey::Backspace => {
-            if kitty_all || (kitty_disambiguate && mods.any()) {
-                Some(format_csi_u(127, None, mods, kind, None, mode))
-            } else if kind == TerminalKeyEventKind::Release {
-                None
-            } else if mods.alt && mods.ctrl {
-                Some(vec![0x1b, 0x08])
-            } else if mods.alt {
-                Some(vec![0x1b, 0x7f])
-            } else if mods.ctrl {
-                Some(vec![0x08])
-            } else {
-                Some(vec![0x7f])
+            TerminalKey::Tab if mods.ctrl => {
+                return Some(format!("\x1b[9;{}u", mods.csi_param()).into_bytes());
             }
-        }
-        TerminalKey::Escape => {
-            if kitty_disambiguate || kitty_all {
-                Some(format_csi_u(27, None, mods, kind, None, mode))
-            } else if kind == TerminalKeyEventKind::Release {
-                None
-            } else if mods.alt {
-                Some(vec![0x1b, 0x1b])
-            } else {
-                Some(vec![0x1b])
+            TerminalKey::Char { base, .. } if mods.ctrl => {
+                let ctrl_byte = match base {
+                    ' ' | '@' | '2' => Some(0x00u8),
+                    'a'..='z' => Some((base as u8) - b'a' + 1),
+                    'A'..='Z' => Some((base as u8) - b'A' + 1),
+                    '[' | '3' => Some(0x1b),
+                    '\\' | '4' => Some(0x1c),
+                    ']' | '5' => Some(0x1d),
+                    '^' | '6' => Some(0x1e),
+                    '_' | '/' | '7' => Some(0x1f),
+                    '?' | '8' => Some(0x7f),
+                    _ => None,
+                }?;
+                return Some(if mods.alt {
+                    vec![0x1b, ctrl_byte]
+                } else {
+                    vec![ctrl_byte]
+                });
             }
+            _ => {}
         }
-        TerminalKey::ArrowUp => Some(format_csi_letter(
-            'A',
-            mode.contains(TermModes::APP_CURSOR),
-            mods,
-            kind,
-            mode,
-        )),
-        TerminalKey::ArrowDown => Some(format_csi_letter(
-            'B',
-            mode.contains(TermModes::APP_CURSOR),
-            mods,
-            kind,
-            mode,
-        )),
-        TerminalKey::ArrowRight => Some(format_csi_letter(
-            'C',
-            mode.contains(TermModes::APP_CURSOR),
-            mods,
-            kind,
-            mode,
-        )),
-        TerminalKey::ArrowLeft => Some(format_csi_letter(
-            'D',
-            mode.contains(TermModes::APP_CURSOR),
-            mods,
-            kind,
-            mode,
-        )),
-        TerminalKey::Home => Some(format_csi_letter(
-            'H',
-            mode.contains(TermModes::APP_CURSOR),
-            mods,
-            kind,
-            mode,
-        )),
-        TerminalKey::End => Some(format_csi_letter(
-            'F',
-            mode.contains(TermModes::APP_CURSOR),
-            mods,
-            kind,
-            mode,
-        )),
-        TerminalKey::Insert => Some(format_csi_tilde(2, mods, kind, mode)),
-        TerminalKey::Delete => Some(format_csi_tilde(3, mods, kind, mode)),
-        TerminalKey::PageUp => Some(format_csi_tilde(5, mods, kind, mode)),
-        TerminalKey::PageDown => Some(format_csi_tilde(6, mods, kind, mode)),
-        TerminalKey::F(n) => match n {
-            1 => Some(format_csi_letter('P', true, mods, kind, mode)),
-            2 => Some(format_csi_letter('Q', true, mods, kind, mode)),
-            3 => Some(format_csi_letter('R', true, mods, kind, mode)),
-            4 => Some(format_csi_letter('S', true, mods, kind, mode)),
-            5 => Some(format_csi_tilde(15, mods, kind, mode)),
-            6 => Some(format_csi_tilde(17, mods, kind, mode)),
-            7 => Some(format_csi_tilde(18, mods, kind, mode)),
-            8 => Some(format_csi_tilde(19, mods, kind, mode)),
-            9 => Some(format_csi_tilde(20, mods, kind, mode)),
-            10 => Some(format_csi_tilde(21, mods, kind, mode)),
-            11 => Some(format_csi_tilde(23, mods, kind, mode)),
-            12 => Some(format_csi_tilde(24, mods, kind, mode)),
-            _ => None,
-        },
+    }
+
+    let mut utf8_buf = [0u8; 4];
+    let (key_code, utf8_str, unshifted_cp, ghostty_mods, consumed_mods): (
+        KeyCode,
+        &str,
+        u32,
+        KeyMods,
+        KeyMods,
+    ) = match key {
+        TerminalKey::Enter => (KeyCode::Enter, "", 0, mods.to_ghostty_mods(), KeyMods::NONE),
+        TerminalKey::Tab => (KeyCode::Tab, "", 0, mods.to_ghostty_mods(), KeyMods::NONE),
+        TerminalKey::Backspace => (
+            KeyCode::Backspace,
+            "",
+            0,
+            mods.to_ghostty_mods(),
+            KeyMods::NONE,
+        ),
+        TerminalKey::Escape => (
+            KeyCode::Escape,
+            "",
+            0,
+            mods.to_ghostty_mods(),
+            KeyMods::NONE,
+        ),
+        TerminalKey::Insert => (KeyCode::Insert, "", 0, mods.to_ghostty_mods(), KeyMods::NONE),
+        TerminalKey::Delete => (KeyCode::Delete, "", 0, mods.to_ghostty_mods(), KeyMods::NONE),
+        TerminalKey::Home => (KeyCode::Home, "", 0, mods.to_ghostty_mods(), KeyMods::NONE),
+        TerminalKey::End => (KeyCode::End, "", 0, mods.to_ghostty_mods(), KeyMods::NONE),
+        TerminalKey::PageUp => (KeyCode::PageUp, "", 0, mods.to_ghostty_mods(), KeyMods::NONE),
+        TerminalKey::PageDown => (
+            KeyCode::PageDown,
+            "",
+            0,
+            mods.to_ghostty_mods(),
+            KeyMods::NONE,
+        ),
+        TerminalKey::ArrowUp => (
+            KeyCode::ArrowUp,
+            "",
+            0,
+            mods.to_ghostty_mods(),
+            KeyMods::NONE,
+        ),
+        TerminalKey::ArrowDown => (
+            KeyCode::ArrowDown,
+            "",
+            0,
+            mods.to_ghostty_mods(),
+            KeyMods::NONE,
+        ),
+        TerminalKey::ArrowLeft => (
+            KeyCode::ArrowLeft,
+            "",
+            0,
+            mods.to_ghostty_mods(),
+            KeyMods::NONE,
+        ),
+        TerminalKey::ArrowRight => (
+            KeyCode::ArrowRight,
+            "",
+            0,
+            mods.to_ghostty_mods(),
+            KeyMods::NONE,
+        ),
+        TerminalKey::F(n) => {
+            let code = match n {
+                1 => KeyCode::F1,
+                2 => KeyCode::F2,
+                3 => KeyCode::F3,
+                4 => KeyCode::F4,
+                5 => KeyCode::F5,
+                6 => KeyCode::F6,
+                7 => KeyCode::F7,
+                8 => KeyCode::F8,
+                9 => KeyCode::F9,
+                10 => KeyCode::F10,
+                11 => KeyCode::F11,
+                12 => KeyCode::F12,
+                _ => return None,
+            };
+            (code, "", 0, mods.to_ghostty_mods(), KeyMods::NONE)
+        }
         TerminalKey::Char {
             base,
             shifted,
@@ -466,54 +470,82 @@ pub fn encode_key_event(
                     base
                 }
             });
-            let use_kitty = kitty_all
-                || (kitty_disambiguate && (mods.ctrl || mods.alt || mods.super_key));
-            if use_kitty {
-                return Some(format_csi_u(
-                    u32::from(base),
-                    shifted.map(u32::from),
-                    mods,
-                    kind,
-                    Some(u32::from(effective)),
-                    mode,
-                ));
-            }
-            if kind == TerminalKeyEventKind::Release {
-                return None;
-            }
-            if mods.ctrl {
-                let ctrl_byte = legacy_ctrl_byte(base)?;
-                let mut out = Vec::with_capacity(2);
-                if mods.alt {
-                    out.push(0x1b);
-                }
-                out.push(ctrl_byte);
-                return Some(out);
-            }
-            if mods.alt {
-                let mut buf = [0u8; 4];
-                let s = effective.encode_utf8(&mut buf);
-                let mut out = Vec::with_capacity(1 + s.len());
-                out.push(0x1b);
-                out.extend_from_slice(s.as_bytes());
-                return Some(out);
-            }
-            let mut buf = [0u8; 4];
-            Some(effective.encode_utf8(&mut buf).as_bytes().to_vec())
+            let gmods = mods.to_ghostty_mods();
+            let consumed = if mods.shift && !mods.ctrl && !mods.alt && !mods.super_key {
+                KeyMods::SHIFT
+            } else {
+                KeyMods::NONE
+            };
+            let utf8 = if effective.is_control() {
+                ""
+            } else {
+                effective.encode_utf8(&mut utf8_buf)
+            };
+            (
+                char_to_ghostty_keycode(base),
+                utf8,
+                u32::from(base),
+                gmods,
+                consumed,
+            )
         }
+    };
+
+    let input = KeyEventInput {
+        action: kind.to_ghostty_action(),
+        key: key_code,
+        mods: ghostty_mods,
+        consumed_mods,
+        composing: false,
+        utf8: utf8_str,
+        unshifted_codepoint: unshifted_cp,
+    };
+
+    let mut kitty_flags = kitty_flags_from_modes(mode);
+    // Under CSI > 3 u (DISAMBIGUATE | REPORT_EVENTS), modified Enter/Tab/Backspace are
+    // disambiguated CSI-u sequences on press and should also emit :3 release via Ghostty's encoder (#340).
+    if kind == TerminalKeyEventKind::Release
+        && kitty_disambiguate
+        && kitty_events
+        && !kitty_all
+        && mods.any()
+        && matches!(
+            key,
+            TerminalKey::Enter | TerminalKey::Tab | TerminalKey::Backspace
+        )
+    {
+        kitty_flags = kitty_flags.union(KittyKeyFlags::REPORT_ALL);
     }
+
+    KEY_ENCODER.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        let encoder = slot.as_mut()?;
+        encoder
+            .set_cursor_key_application(mode.contains(TermModes::APP_CURSOR))
+            .ok()?;
+        encoder
+            .set_keypad_key_application(mode.contains(TermModes::APP_KEYPAD))
+            .ok()?;
+        encoder.set_kitty_flags(kitty_flags).ok()?;
+        encoder.set_modify_other_keys_state_2(false).ok()?;
+        encoder.set_alt_esc_prefix(true).ok()?;
+        encoder.set_macos_option_as_alt(OptionAsAlt::True).ok()?;
+        let bytes = encoder.encode(&input).ok()?;
+        (!bytes.is_empty()).then_some(bytes)
+    })
 }
 
-/// Encodes terminal window focus gain/loss (`?1004h` `TermModes::FOCUS_IN_OUT`).
+/// Encodes terminal window focus gain/loss (`?1004h` `TermModes::FOCUS_IN_OUT`) via `libghostty-vt`.
 #[must_use]
-pub const fn encode_focus_event(focused: bool, mode: TermModes) -> Option<&'static [u8]> {
+pub fn encode_focus_event(focused: bool, mode: TermModes) -> Option<&'static [u8]> {
     if !mode.contains(TermModes::FOCUS_IN_OUT) {
         return None;
     }
-    if focused {
-        Some(b"\x1b[I")
-    } else {
-        Some(b"\x1b[O")
+    let encoded = encode_focus(focused).ok()?;
+    match encoded.as_slice() {
+        b"\x1b[I" => Some(b"\x1b[I"),
+        b"\x1b[O" => Some(b"\x1b[O"),
+        _ => None,
     }
 }
 
@@ -525,8 +557,25 @@ pub enum TerminalMouseButton {
     Right,
     WheelUp,
     WheelDown,
+    WheelLeft,
+    WheelRight,
     /// Hover motion with no mouse button pressed (`?1003h` `MOUSE_MOTION`).
     None,
+}
+
+impl TerminalMouseButton {
+    const fn to_ghostty_button(self) -> Option<MouseButton> {
+        match self {
+            Self::Left => Some(MouseButton::Left),
+            Self::Middle => Some(MouseButton::Middle),
+            Self::Right => Some(MouseButton::Right),
+            Self::WheelUp => Some(MouseButton::WheelUp),
+            Self::WheelDown => Some(MouseButton::WheelDown),
+            Self::WheelLeft => Some(MouseButton::WheelLeft),
+            Self::WheelRight => Some(MouseButton::WheelRight),
+            Self::None => None,
+        }
+    }
 }
 
 /// Mouse press/release/motion transitions encoded into VT100 mouse reports.
@@ -537,8 +586,18 @@ pub enum TerminalMouseAction {
     Move,
 }
 
+impl TerminalMouseAction {
+    const fn to_ghostty_action(self) -> MouseAction {
+        match self {
+            Self::Press => MouseAction::Press,
+            Self::Release => MouseAction::Release,
+            Self::Move => MouseAction::Motion,
+        }
+    }
+}
+
 /// Encodes a mouse press, release, drag, hover, or wheel event at 0-based grid `(col_0, row_0)`
-/// respecting `TermModes` (`?1000`, `?1002`, `?1003`, `?1006`) and modifier bits (`Shift`/`Alt`/`Ctrl`).
+/// via `libghostty-vt`'s [`MouseEncoder`], respecting `TermModes` (`?1000`, `?1002`, `?1003`, `?1006`).
 #[allow(clippy::too_many_arguments)]
 #[must_use]
 pub fn encode_mouse_event(
@@ -551,79 +610,80 @@ pub fn encode_mouse_event(
     rows: u16,
     mode: TermModes,
 ) -> Option<Vec<u8>> {
-    if !mode.intersects(TermModes::MOUSE_MODE) {
+    if !mode.intersects(TermModes::MOUSE_MODE) || cols == 0 || rows == 0 {
         return None;
     }
-    match action {
-        TerminalMouseAction::Move => match button {
-            TerminalMouseButton::None => {
-                if !mode.contains(TermModes::MOUSE_MOTION) {
-                    return None;
-                }
-            }
-            TerminalMouseButton::Left
-            | TerminalMouseButton::Middle
-            | TerminalMouseButton::Right => {
-                if !mode.intersects(TermModes::MOUSE_DRAG | TermModes::MOUSE_MOTION) {
-                    return None;
-                }
-            }
-            TerminalMouseButton::WheelUp | TerminalMouseButton::WheelDown => return None,
-        },
-        TerminalMouseAction::Press | TerminalMouseAction::Release => {
-            if matches!(button, TerminalMouseButton::None) {
-                return None;
-            }
-        }
+    if matches!(
+        action,
+        TerminalMouseAction::Press | TerminalMouseAction::Release
+    ) && matches!(button, TerminalMouseButton::None)
+    {
+        return None;
+    }
+    if action == TerminalMouseAction::Move
+        && matches!(
+            button,
+            TerminalMouseButton::WheelUp
+                | TerminalMouseButton::WheelDown
+                | TerminalMouseButton::WheelLeft
+                | TerminalMouseButton::WheelRight
+        )
+    {
+        return None;
     }
 
-    let col_1 = col_0.min(cols.saturating_sub(1)).saturating_add(1);
-    let row_1 = row_0.min(rows.saturating_sub(1)).saturating_add(1);
-
-    let base_code: u8 = match button {
-        TerminalMouseButton::Left => 0,
-        TerminalMouseButton::Middle => 1,
-        TerminalMouseButton::Right => 2,
-        TerminalMouseButton::None => 3,
-        TerminalMouseButton::WheelUp => 64,
-        TerminalMouseButton::WheelDown => 65,
-    };
-    let motion_bit = if action == TerminalMouseAction::Move {
-        32u8
+    let tracking = if mode.contains(TermModes::MOUSE_MOTION) {
+        MouseTrackingMode::Any
+    } else if mode.contains(TermModes::MOUSE_DRAG) {
+        MouseTrackingMode::Button
     } else {
-        0u8
+        MouseTrackingMode::Normal
     };
-    let mod_bits = mods.mouse_bits();
-
-    if mode.contains(TermModes::SGR_MOUSE) {
-        let cb = base_code | motion_bit | mod_bits;
-        let suffix = match (button, action) {
-            (TerminalMouseButton::WheelUp | TerminalMouseButton::WheelDown, _) => 'M',
-            (_, TerminalMouseAction::Press | TerminalMouseAction::Move) => 'M',
-            (_, TerminalMouseAction::Release) => 'm',
-        };
-        Some(format!("\x1b[<{cb};{col_1};{row_1}{suffix}").into_bytes())
+    let format = if mode.contains(TermModes::SGR_MOUSE) {
+        MouseFormat::Sgr
     } else {
-        if col_1 > 223 || row_1 > 223 {
-            return None;
-        }
-        let cb = match (button, action) {
-            (TerminalMouseButton::WheelUp | TerminalMouseButton::WheelDown, _) => {
-                base_code | mod_bits
-            }
-            (_, TerminalMouseAction::Press) => base_code | mod_bits,
-            (_, TerminalMouseAction::Move) => base_code | 32 | mod_bits,
-            (_, TerminalMouseAction::Release) => 3 | mod_bits,
-        };
-        Some(vec![
-            0x1b,
-            b'[',
-            b'M',
-            cb.saturating_add(32),
-            (col_1 as u8).saturating_add(32),
-            (row_1 as u8).saturating_add(32),
-        ])
-    }
+        MouseFormat::X10
+    };
+
+    let clamped_col = col_0.min(cols.saturating_sub(1));
+    let clamped_row = row_0.min(rows.saturating_sub(1));
+    let any_pressed = action == TerminalMouseAction::Move
+        && matches!(
+            button,
+            TerminalMouseButton::Left | TerminalMouseButton::Middle | TerminalMouseButton::Right
+        );
+
+    MOUSE_ENCODER.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        let encoder = slot.as_mut()?;
+        encoder.reset().ok()?;
+        encoder.set_tracking(tracking).ok()?;
+        encoder.set_format(format).ok()?;
+        encoder.set_track_last_cell(false).ok()?;
+        encoder.set_any_button_pressed(any_pressed).ok()?;
+        encoder
+            .set_size(MouseEncoderSize {
+                screen_width: u32::from(cols),
+                screen_height: u32::from(rows),
+                cell_width: 1,
+                cell_height: 1,
+                padding_top: 0,
+                padding_bottom: 0,
+                padding_right: 0,
+                padding_left: 0,
+            })
+            .ok()?;
+        let bytes = encoder
+            .encode(MouseEventInput {
+                action: action.to_ghostty_action(),
+                button: button.to_ghostty_button(),
+                mods: mods.to_ghostty_mods(),
+                x: f32::from(clamped_col),
+                y: f32::from(clamped_row),
+            })
+            .ok()?;
+        (!bytes.is_empty()).then_some(bytes)
+    })
 }
 
 #[cfg(test)]
@@ -946,8 +1006,6 @@ mod tests {
             text: Some('A'),
         };
 
-        // Under CSI > 3 u (no REPORT_ALL_KEYS_AS_ESC), plain/shifted text and unmodified
-        // Enter/Tab/Backspace emit legacy bytes on Press/Repeat and None on Release.
         assert_eq!(
             encode_key_event(h_key, none, TerminalKeyEventKind::Release, csi_3u),
             None
@@ -985,8 +1043,6 @@ mod tests {
             Some(vec![0x7f])
         );
 
-        // Disambiguated modified keys (including Shift+Tab/Shift+Enter), Escape, and functional keys
-        // DO emit CSI-u / :3 release under CSI > 3 u.
         assert_eq!(
             encode_key_event(h_key, ctrl, TerminalKeyEventKind::Release, csi_3u),
             Some(b"\x1b[104;5:3u".to_vec())
@@ -1004,7 +1060,12 @@ mod tests {
             Some(b"\x1b[9;2:3u".to_vec())
         );
         assert_eq!(
-            encode_key_event(TerminalKey::Tab, shift, TerminalKeyEventKind::Release, TermModes::REPORT_EVENT_TYPES),
+            encode_key_event(
+                TerminalKey::Tab,
+                shift,
+                TerminalKeyEventKind::Release,
+                TermModes::REPORT_EVENT_TYPES
+            ),
             None
         );
         assert_eq!(
@@ -1016,7 +1077,6 @@ mod tests {
             Some(b"\x1b[1;1:3A".to_vec())
         );
 
-        // With REPORT_ALL_KEYS_AS_ESC (CSI > 11 u), all of them emit :3 release CSI-u sequences.
         assert_eq!(
             encode_key_event(h_key, none, TerminalKeyEventKind::Release, csi_11u),
             Some(b"\x1b[104;1:3u".to_vec())

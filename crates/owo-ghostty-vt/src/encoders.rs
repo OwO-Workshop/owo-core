@@ -263,6 +263,20 @@ impl KeyEncoder {
         })
     }
 
+    pub fn set_cursor_key_application(&mut self, enabled: bool) -> Result<(), VtError> {
+        self.set_opt(
+            sys::GHOSTTY_KEY_ENCODER_OPT_CURSOR_KEY_APPLICATION,
+            &enabled,
+        )
+    }
+
+    pub fn set_keypad_key_application(&mut self, enabled: bool) -> Result<(), VtError> {
+        self.set_opt(
+            sys::GHOSTTY_KEY_ENCODER_OPT_KEYPAD_KEY_APPLICATION,
+            &enabled,
+        )
+    }
+
     pub fn set_kitty_flags(&mut self, flags: KittyKeyFlags) -> Result<(), VtError> {
         self.set_opt(sys::GHOSTTY_KEY_ENCODER_OPT_KITTY_FLAGS, &flags.0)
     }
