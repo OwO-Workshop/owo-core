@@ -273,22 +273,49 @@ mod macos_window {
     use std::time::{Duration, Instant};
 
     use owo_ctl::{InjectBatchParams, InjectEvent, UptimeClock};
+    use owo_mux::atlas_cache::BuddyPose;
     use owo_mux::audio_queue::CoreAudioBackend;
     use owo_mux::fps_overlay::{append_fps_overlay_with_usage, FpsHistory, ProcessUsageSampler};
     use owo_mux::frame_pacing::{
-        compute_frame_demand, FrameAction, WindowOcclusionState, PROMOTION_MAX_HZ,
-        STANDARD_REFRESH_HZ,
+        compute_frame_demand, ActivityDemand, FrameAction, FunAmbientState, WindowOcclusionState,
+        PROMOTION_MAX_HZ, PTY_BURST_HOLD_MS, STANDARD_REFRESH_HZ,
     };
     use owo_mux::live_data::BinaryWatch;
     use owo_mux::metal_renderer::{MetalSceneRenderer, MTL_PIXEL_FORMAT_BGRA8_UNORM};
-    use owo_mux::raster::SceneRasterTarget;
     use owo_mux::render_target::{
-        RenderError, RenderScene, DEFAULT_CAPTURE_HEIGHT, DEFAULT_CAPTURE_WIDTH,
+        MuxRenderTarget, RenderError, RenderScene, RenderedFrame, DEFAULT_CAPTURE_HEIGHT,
+        DEFAULT_CAPTURE_WIDTH,
     };
     use owo_mux::runtime_bridge::MuxRuntime;
-    use owo_mux::shell::{terminal_grid_for_viewport, RefreshRequest, WindowSurfaceSeam};
+    use owo_mux::shell::{terminal_grid_for_viewport, RefreshRequest};
     use owo_mux::text_editor::{format_dropped_payload, resolve_dropped_payload, DroppedPayload};
     use serde_json::Map;
+
+    /// Zero-RAM lazy capture target for `--window` mode (`A4.6`).
+    ///
+    /// Avoids eagerly allocating an unused CPU `SceneRasterTarget` (~52 MiB) during live Metal
+    /// windowing while preserving full `mux.capture` RPC support on demand.
+    #[derive(Default)]
+    pub(super) struct WindowCaptureTarget(Option<Box<MetalSceneRenderer>>);
+
+    impl MuxRenderTarget for WindowCaptureTarget {
+        fn render_frame(&mut self, scene: &RenderScene) -> Result<RenderedFrame, RenderError> {
+            let renderer = match self.0.as_mut() {
+                Some(existing) => existing,
+                None => {
+                    let created = Box::new(MetalSceneRenderer::new()?);
+                    self.0.insert(created)
+                }
+            };
+            renderer.render_frame(scene)
+        }
+
+        fn backend_name(&self) -> &str {
+            self.0
+                .as_deref()
+                .map_or("Metal(lazy)", MetalSceneRenderer::device_name)
+        }
+    }
 
     /// Reason the live macOS AppKit window event loop exited.
     #[derive(Debug, Clone, PartialEq, Eq)]
@@ -317,12 +344,6 @@ mod macos_window {
 
     const NS_DRAG_OPERATION_NONE: usize = 0;
     const NS_DRAG_OPERATION_COPY: usize = 1;
-
-    const K_CG_IMAGE_ALPHA_PREMULTIPLIED_LAST: u32 = 1;
-    const K_CG_IMAGE_BYTE_ORDER_32_BIG: u32 = 4 << 12;
-    const RGBA_BITMAP_INFO: u32 =
-        K_CG_IMAGE_ALPHA_PREMULTIPLIED_LAST | K_CG_IMAGE_BYTE_ORDER_32_BIG;
-    const K_CG_RENDERING_INTENT_DEFAULT: u32 = 0;
 
     #[repr(C)]
     #[derive(Clone, Copy)]
@@ -397,33 +418,6 @@ mod macos_window {
 
     #[link(name = "QuartzCore", kind = "framework")]
     unsafe extern "C" {}
-
-    #[link(name = "CoreGraphics", kind = "framework")]
-    unsafe extern "C" {
-        fn CGColorSpaceCreateDeviceRGB() -> Option<NonNull<c_void>>;
-        fn CGColorSpaceRelease(space: NonNull<c_void>);
-        fn CGDataProviderCreateWithData(
-            info: Option<NonNull<c_void>>,
-            data: *const c_void,
-            size: usize,
-            release_data: unsafe extern "C" fn(Option<NonNull<c_void>>, *const c_void, usize),
-        ) -> Option<NonNull<c_void>>;
-        fn CGDataProviderRelease(provider: NonNull<c_void>);
-        fn CGImageCreate(
-            width: usize,
-            height: usize,
-            bits_per_component: usize,
-            bits_per_pixel: usize,
-            bytes_per_row: usize,
-            space: NonNull<c_void>,
-            bitmap_info: u32,
-            provider: NonNull<c_void>,
-            decode: Option<NonNull<f64>>,
-            should_interpolate: bool,
-            intent: u32,
-        ) -> Option<NonNull<c_void>>;
-        fn CGImageRelease(image: NonNull<c_void>);
-    }
 
     macro_rules! msg_send {
         ($target:expr, $sel:expr $(, ($arg:expr, $arg_ty:ty))* => $ret:ty) => {{
@@ -502,9 +496,18 @@ mod macos_window {
         ptr: NonNull<c_void>,
     }
 
+    // SAFETY: `OwnedObjc` instances stored in `ACTIVE_MUX_UI` (such as one-shot `NSTimer*`) are
+    // created, invalidated, and released exclusively on the AppKit main thread under the mutex.
+    unsafe impl Send for OwnedObjc {}
+
     impl OwnedObjc {
         const fn from_owned(ptr: NonNull<c_void>) -> Self {
             Self { ptr }
+        }
+
+        fn retain(ptr: NonNull<c_void>) -> Option<Self> {
+            // SAFETY: Valid ObjC object pointer; increments retain count by +1.
+            unsafe { objc_retain(ptr) }.map(Self::from_owned)
         }
 
         const fn as_non_null(&self) -> NonNull<c_void> {
@@ -604,17 +607,6 @@ mod macos_window {
         ok != 0
     }
 
-    unsafe extern "C" fn release_arc_rgba_buffer(
-        info: Option<NonNull<c_void>>,
-        _data: *const c_void,
-        _size: usize,
-    ) {
-        if let Some(ptr) = info {
-            // SAFETY: `info` was produced by `Arc::into_raw` on an `Arc<Vec<u8>>`.
-            let _ = unsafe { Arc::from_raw(ptr.as_ptr().cast_const().cast::<Vec<u8>>()) };
-        }
-    }
-
     fn query_window_display_max_hz(window: NonNull<c_void>) -> u32 {
         let Ok(sel_screen) = get_sel(c"screen") else {
             return STANDARD_REFRESH_HZ;
@@ -649,60 +641,6 @@ mod macos_window {
             .clamp(STANDARD_REFRESH_HZ, PROMOTION_MAX_HZ)
     }
 
-    enum WindowBackend {
-        Metal {
-            renderer: Box<MetalSceneRenderer>,
-            /// Retained (+1) `CAMetalLayer*` attached to `OwoMuxView` (released in `Drop`).
-            metal_layer_ptr: usize,
-            drawable_w: u32,
-            drawable_h: u32,
-            drawable_scale: f64,
-        },
-        RasterFallback {
-            raster: Box<SceneRasterTarget>,
-            layer_ptr: usize,
-            color_space_ptr: usize,
-            frame_buffers: [Arc<Vec<u8>>; 2],
-            next_buf_idx: usize,
-        },
-    }
-
-    impl Drop for WindowBackend {
-        fn drop(&mut self) {
-            match self {
-                Self::Metal {
-                    metal_layer_ptr, ..
-                } => {
-                    if let Some(layer) = NonNull::new(*metal_layer_ptr as *mut c_void) {
-                        // SAFETY: Releases owned +1 `CAMetalLayer*` retained at window setup.
-                        unsafe { objc_release(layer) };
-                        *metal_layer_ptr = 0;
-                    }
-                }
-                Self::RasterFallback {
-                    layer_ptr,
-                    color_space_ptr,
-                    ..
-                } => {
-                    if let Some(layer) = NonNull::new(*layer_ptr as *mut c_void) {
-                        if let Ok(sel_contents) = get_sel(c"setContents:") {
-                            // SAFETY: Releases the presented `CGImageRef` held by `CALayer.contents`.
-                            unsafe {
-                                msg_send!(layer, sel_contents, (None, Option<NonNull<c_void>>) => ());
-                            }
-                        }
-                        *layer_ptr = 0;
-                    }
-                    if let Some(space) = NonNull::new(*color_space_ptr as *mut c_void) {
-                        // SAFETY: Releases owned +1 `CGColorSpaceRef`.
-                        unsafe { CGColorSpaceRelease(space) };
-                        *color_space_ptr = 0;
-                    }
-                }
-            }
-        }
-    }
-
     fn sync_metal_layer_drawable(
         metal_layer: NonNull<c_void>,
         phys_w: u32,
@@ -724,11 +662,15 @@ mod macos_window {
         }
     }
 
-    /// Live macOS AppKit `OwoMuxView` surface implementing [`WindowSurfaceSeam`], presenting
-    /// directly via Apple Silicon Metal (`CAMetalLayer`, `BGRA8Unorm`) with graceful fallback
-    /// to double-buffered `SceneRasterTarget` + `CALayer.contents` when Metal is unavailable.
+    /// Live macOS AppKit `OwoMuxView` Metal surface presenting directly via Apple Silicon
+    /// `CAMetalLayer` (`BGRA8Unorm`, zero `SceneRasterTarget` fallback).
     struct AppKitWindowSurface {
-        backend: WindowBackend,
+        renderer: Box<MetalSceneRenderer>,
+        /// Retained (+1) `CAMetalLayer*` attached to `OwoMuxView` (released in `Drop`).
+        metal_layer_ptr: usize,
+        drawable_w: u32,
+        drawable_h: u32,
+        drawable_scale: f64,
         view_ptr: usize,
         window_ptr: usize,
         render_rollup: owo_ctl::metrics::MetricRollup,
@@ -743,7 +685,25 @@ mod macos_window {
         scale: f64,
     }
 
+    impl Drop for AppKitWindowSurface {
+        fn drop(&mut self) {
+            if let Some(layer) = NonNull::new(self.metal_layer_ptr as *mut c_void) {
+                // SAFETY: Releases owned +1 `CAMetalLayer*` retained at window setup.
+                unsafe { objc_release(layer) };
+                self.metal_layer_ptr = 0;
+            }
+        }
+    }
+
     impl AppKitWindowSurface {
+        fn logical_size(&self) -> (u32, u32) {
+            (self.logical_w, self.logical_h)
+        }
+
+        fn backing_scale(&self) -> f64 {
+            self.scale
+        }
+
         fn query_occlusion(&self) -> WindowOcclusionState {
             let Some(win) = NonNull::new(self.window_ptr as *mut c_void) else {
                 return WindowOcclusionState::Visible;
@@ -799,140 +759,16 @@ mod macos_window {
             self.logical_h = new_h;
             self.scale = new_scale;
             if changed {
-                if let WindowBackend::Metal {
-                    metal_layer_ptr,
-                    drawable_w,
-                    drawable_h,
-                    drawable_scale,
-                    ..
-                } = &mut self.backend
-                {
-                    let phys_w = (f64::from(new_w) * new_scale).round().max(1.0) as u32;
-                    let phys_h = (f64::from(new_h) * new_scale).round().max(1.0) as u32;
-                    if let Some(layer) = NonNull::new(*metal_layer_ptr as *mut c_void) {
-                        sync_metal_layer_drawable(layer, phys_w, phys_h, new_scale);
-                        *drawable_w = phys_w;
-                        *drawable_h = phys_h;
-                        *drawable_scale = new_scale;
-                    }
+                let phys_w = (f64::from(new_w) * new_scale).round().max(1.0) as u32;
+                let phys_h = (f64::from(new_h) * new_scale).round().max(1.0) as u32;
+                if let Some(layer) = NonNull::new(self.metal_layer_ptr as *mut c_void) {
+                    sync_metal_layer_drawable(layer, phys_w, phys_h, new_scale);
+                    self.drawable_w = phys_w;
+                    self.drawable_h = phys_h;
+                    self.drawable_scale = new_scale;
                 }
             }
             changed
-        }
-
-        fn present_raster_fallback(
-            raster: &mut SceneRasterTarget,
-            layer_ptr: usize,
-            color_space_ptr: &mut usize,
-            frame_buffers: &mut [Arc<Vec<u8>>; 2],
-            next_buf_idx: &mut usize,
-            scale: f64,
-            scene: &RenderScene,
-        ) -> Result<(), RenderError> {
-            let primary = *next_buf_idx % 2;
-            let secondary = 1 - primary;
-            let slot_idx = if Arc::strong_count(&frame_buffers[primary]) == 1 {
-                primary
-            } else if Arc::strong_count(&frame_buffers[secondary]) == 1 {
-                secondary
-            } else {
-                frame_buffers[primary] = Arc::new(Vec::new());
-                primary
-            };
-
-            let timings = {
-                let Some(buf) = Arc::get_mut(&mut frame_buffers[slot_idx]) else {
-                    return Err(RenderError::CommandExecution(
-                        "selected framebuffer slot unexpectedly shared".into(),
-                    ));
-                };
-                raster.render_frame_into(scene, buf)?
-            };
-
-            let phys_w = timings.width;
-            let phys_h = timings.height;
-            let arc_clone = Arc::clone(&frame_buffers[slot_idx]);
-            let len = arc_clone.len();
-            let raw_data = arc_clone.as_ptr().cast::<c_void>();
-            let info_ptr = NonNull::new(Arc::into_raw(arc_clone).cast_mut().cast::<c_void>());
-
-            // SAFETY: `release_arc_rgba_buffer` reclaims the `Arc<Vec<u8>>` clone when CoreGraphics finishes.
-            let Some(provider) = (unsafe {
-                CGDataProviderCreateWithData(info_ptr, raw_data, len, release_arc_rgba_buffer)
-            }) else {
-                unsafe { release_arc_rgba_buffer(info_ptr, raw_data, len) };
-                return Err(RenderError::CommandExecution(
-                    "CGDataProviderCreateWithData failed".into(),
-                ));
-            };
-
-            let space = if let Some(existing) = NonNull::new(*color_space_ptr as *mut c_void) {
-                existing
-            } else {
-                // SAFETY: Standard device RGB color space; released in `Drop`.
-                let Some(created) = (unsafe { CGColorSpaceCreateDeviceRGB() }) else {
-                    unsafe { CGDataProviderRelease(provider) };
-                    return Err(RenderError::CommandExecution(
-                        "CGColorSpaceCreateDeviceRGB failed".into(),
-                    ));
-                };
-                *color_space_ptr = created.as_ptr() as usize;
-                created
-            };
-
-            let bytes_per_row = (phys_w as usize) * 4;
-            // SAFETY: `provider` holds exact `phys_w * phys_h * 4` RGBA8 pixels alive via `Arc`.
-            let cg_image = unsafe {
-                CGImageCreate(
-                    phys_w as usize,
-                    phys_h as usize,
-                    8,
-                    32,
-                    bytes_per_row,
-                    space,
-                    RGBA_BITMAP_INFO,
-                    provider,
-                    None,
-                    false,
-                    K_CG_RENDERING_INTENT_DEFAULT,
-                )
-            };
-            // SAFETY: `CGImageCreate` retains `provider` internally.
-            unsafe { CGDataProviderRelease(provider) };
-            let Some(cg_img) = cg_image else {
-                return Err(RenderError::CommandExecution("CGImageCreate failed".into()));
-            };
-
-            if let (
-                Some(layer),
-                Ok(tx_cls),
-                Ok(sel_begin),
-                Ok(sel_disable),
-                Ok(sel_commit),
-                Ok(sel_contents),
-                Ok(sel_scale),
-            ) = (
-                NonNull::new(layer_ptr as *mut c_void),
-                get_class(c"CATransaction"),
-                get_sel(c"begin"),
-                get_sel(c"setDisableActions:"),
-                get_sel(c"commit"),
-                get_sel(c"setContents:"),
-                get_sel(c"setContentsScale:"),
-            ) {
-                // SAFETY: Main-thread zero-copy `CALayer.contents` swap without implicit animation.
-                unsafe {
-                    msg_send!(tx_cls, sel_begin => ());
-                    msg_send!(tx_cls, sel_disable, (1i8, i8) => ());
-                    msg_send!(layer, sel_contents, (Some(cg_img), Option<NonNull<c_void>>) => ());
-                    msg_send!(layer, sel_scale, (scale, f64) => ());
-                    msg_send!(tx_cls, sel_commit => ());
-                }
-            }
-            // SAFETY: `CALayer.setContents:` retains `cg_img` while presenting; drop our local +1 ref.
-            unsafe { CGImageRelease(cg_img) };
-            *next_buf_idx = 1 - slot_idx;
-            Ok(())
         }
 
         fn update_debug_perf_readout(&mut self, render_us: u64) {
@@ -963,29 +799,16 @@ mod macos_window {
                 }
             }
         }
-    }
 
-    impl WindowSurfaceSeam for AppKitWindowSurface {
-        fn logical_size(&self) -> (u32, u32) {
-            (self.logical_w, self.logical_h)
-        }
-
-        fn backing_scale(&self) -> f64 {
-            self.scale
-        }
-
-        fn present_scene(&mut self, scene: &RenderScene) -> Result<(), RenderError> {
-            // Measure entire end-to-end main-thread present path (overlay + GPU encode + commit).
+        /// Presents `scene` directly to the attached `CAMetalLayer`, appending the `--fps-overlay`
+        /// in-place on `scene` without cloning the scene graph.
+        fn present_scene(&mut self, scene: &mut RenderScene) -> Result<(), RenderError> {
             let present_started = Instant::now();
-            let debug_scene_opt = if self.show_fps_overlay {
-                let mut debug_scene = scene.clone();
-                let gpu_ms = match &self.backend {
-                    WindowBackend::Metal { renderer, .. } => renderer.last_gpu_ms(),
-                    WindowBackend::RasterFallback { .. } => None,
-                };
+            if self.show_fps_overlay {
+                let gpu_ms = self.renderer.last_gpu_ms();
                 let process_usage = self.process_usage.sample_if_due(present_started);
                 append_fps_overlay_with_usage(
-                    &mut debug_scene,
+                    scene,
                     f64::from(scene.logical_width),
                     f64::from(scene.logical_height),
                     &self.fps_history,
@@ -993,56 +816,24 @@ mod macos_window {
                     gpu_ms,
                     scene.display_mode,
                 );
-                Some(debug_scene)
-            } else {
-                None
-            };
-            let active_scene = debug_scene_opt.as_ref().unwrap_or(scene);
+            }
 
-            let presented = match &mut self.backend {
-                WindowBackend::Metal {
-                    renderer,
-                    metal_layer_ptr,
-                    drawable_w,
-                    drawable_h,
-                    drawable_scale,
-                } => {
-                    let (phys_w, phys_h) = active_scene.physical_dimensions()?;
-                    let Some(metal_layer) = NonNull::new(*metal_layer_ptr as *mut c_void) else {
-                        return Err(RenderError::CommandExecution(
-                            "CAMetalLayer pointer unexpectedly nil".into(),
-                        ));
-                    };
-                    if phys_w != *drawable_w
-                        || phys_h != *drawable_h
-                        || (active_scene.scale - *drawable_scale).abs() > 0.01
-                    {
-                        sync_metal_layer_drawable(metal_layer, phys_w, phys_h, active_scene.scale);
-                        *drawable_w = phys_w;
-                        *drawable_h = phys_h;
-                        *drawable_scale = active_scene.scale;
-                    }
-                    renderer.present_to_metal_layer(metal_layer, active_scene)?
-                }
-                WindowBackend::RasterFallback {
-                    raster,
-                    layer_ptr,
-                    color_space_ptr,
-                    frame_buffers,
-                    next_buf_idx,
-                } => {
-                    Self::present_raster_fallback(
-                        raster,
-                        *layer_ptr,
-                        color_space_ptr,
-                        frame_buffers,
-                        next_buf_idx,
-                        self.scale,
-                        active_scene,
-                    )?;
-                    true
-                }
+            let (phys_w, phys_h) = scene.physical_dimensions()?;
+            let Some(metal_layer) = NonNull::new(self.metal_layer_ptr as *mut c_void) else {
+                return Err(RenderError::CommandExecution(
+                    "CAMetalLayer pointer unexpectedly nil".into(),
+                ));
             };
+            if phys_w != self.drawable_w
+                || phys_h != self.drawable_h
+                || (scene.scale - self.drawable_scale).abs() > 0.01
+            {
+                sync_metal_layer_drawable(metal_layer, phys_w, phys_h, scene.scale);
+                self.drawable_w = phys_w;
+                self.drawable_h = phys_h;
+                self.drawable_scale = scene.scale;
+            }
+            let presented = self.renderer.present_to_metal_layer(metal_layer, scene)?;
 
             if presented {
                 let now = Instant::now();
@@ -1062,22 +853,163 @@ mod macos_window {
         }
     }
 
+    fn render_window_frame(
+        rt: &mut MuxRuntime<WindowCaptureTarget, UptimeClock, CoreAudioBackend>,
+        surface: &mut AppKitWindowSurface,
+    ) -> Result<(), RenderError> {
+        let (w, h) = surface.logical_size();
+        let scale = surface.backing_scale();
+        let (mut scene, _rects) = rt.build_scene(w, h, scale)?;
+        surface.present_scene(&mut scene)
+    }
+
     #[derive(Default)]
     struct ImeCompositionState {
         marked_text: String,
         handled_keydown: bool,
     }
 
-    struct ActiveWindowUi {
-        runtime: Arc<Mutex<MuxRuntime<SceneRasterTarget, UptimeClock, CoreAudioBackend>>>,
-        surface: AppKitWindowSurface,
-        app_ptr: usize,
-        timer_ptr: usize,
-        display_hz: u32,
-        shutdown: Arc<AtomicBool>,
+    struct FrameSchedule {
+        target_ptr: usize,
+        timer: Option<OwnedObjc>,
+        timer_fire_at: Option<Instant>,
         started_at: Instant,
+        last_activity_at: Option<Instant>,
         dirty: bool,
         pending_resize: Option<(u16, u16, Instant)>,
+    }
+
+    impl FrameSchedule {
+        fn now_ns(&self) -> u64 {
+            u64::try_from(self.started_at.elapsed().as_nanos()).unwrap_or(u64::MAX)
+        }
+
+        fn is_pty_burst_active(&self, now: Instant) -> bool {
+            self.last_activity_at.is_some_and(|at| {
+                now.saturating_duration_since(at) < Duration::from_millis(PTY_BURST_HOLD_MS)
+            })
+        }
+
+        fn pending_resize_remaining_ms(&self, now: Instant) -> Option<u64> {
+            let (_, _, at) = self.pending_resize?;
+            let elapsed_ms = u64::try_from(now.saturating_duration_since(at).as_millis())
+                .unwrap_or(RESIZE_DEBOUNCE_MS);
+            Some(RESIZE_DEBOUNCE_MS.saturating_sub(elapsed_ms))
+        }
+
+        fn cancel_timer(&mut self) {
+            if let Some(t) = self.timer.take() {
+                if let Ok(sel_inv) = get_sel(c"invalidate") {
+                    // SAFETY: Breaks timer retain cycle before releasing our owned reference.
+                    unsafe { msg_send!(t.as_non_null(), sel_inv => ()) };
+                }
+            }
+            self.timer_fire_at = None;
+        }
+
+        /// Schedules a demand-driven non-repeating one-shot `NSTimer` on `NSRunLoopCommonModes`.
+        ///
+        /// When `delay` is `None` (e.g. occluded window), cancels any pending timer (`0 Hz`).
+        /// When `force_replace` is `false` (event-handler wakeups), keeps an already-armed timer
+        /// if it will fire at or before the newly requested deadline, coalescing bursts cleanly.
+        fn schedule_one_shot(&mut self, delay: Option<Duration>, force_replace: bool) {
+            let Some(dur) = delay else {
+                self.cancel_timer();
+                return;
+            };
+            let now = Instant::now();
+            let desired_fire_at = now + dur;
+            if !force_replace {
+                if let (Some(_), Some(existing_fire)) = (&self.timer, self.timer_fire_at) {
+                    if existing_fire <= desired_fire_at + Duration::from_millis(1) {
+                        return;
+                    }
+                }
+            }
+            self.cancel_timer();
+            let Some(target) = NonNull::new(self.target_ptr as *mut c_void) else {
+                return;
+            };
+            let (Ok(timer_cls), Ok(sel_timer), Ok(sel_tick)) = (
+                get_class(c"NSTimer"),
+                get_sel(c"scheduledTimerWithTimeInterval:target:selector:userInfo:repeats:"),
+                get_sel(c"onFrameTimer:"),
+            ) else {
+                return;
+            };
+            let interval_secs = dur.as_secs_f64().max(0.0);
+            // SAFETY: Creates a non-repeating one-shot timer on the main run loop.
+            let Some(raw_timer) = (unsafe {
+                msg_send!(
+                    timer_cls,
+                    sel_timer,
+                    (interval_secs, f64),
+                    (target, NonNull<c_void>),
+                    (sel_tick, NonNull<c_void>),
+                    (None, Option<NonNull<c_void>>),
+                    (0i8, i8) => Option<NonNull<c_void>>
+                )
+            }) else {
+                return;
+            };
+            if let (Ok(rl_cls), Ok(sel_main_rl), Ok(sel_add_timer)) = (
+                get_class(c"NSRunLoop"),
+                get_sel(c"mainRunLoop"),
+                get_sel(c"addTimer:forMode:"),
+            ) {
+                // SAFETY: Adds one-shot timer to `NSRunLoopCommonModes` so live resize/drag stays smooth.
+                unsafe {
+                    if let (Some(main_rl), Some(common_modes)) = (
+                        msg_send!(rl_cls, sel_main_rl => Option<NonNull<c_void>>),
+                        NSRunLoopCommonModes,
+                    ) {
+                        msg_send!(
+                            main_rl,
+                            sel_add_timer,
+                            (raw_timer, NonNull<c_void>),
+                            (common_modes, NonNull<c_void>) => ()
+                        );
+                    }
+                }
+            }
+            self.timer = OwnedObjc::retain(raw_timer);
+            self.timer_fire_at = Some(desired_fire_at);
+        }
+
+        fn wake_for_dirty(
+            &mut self,
+            rt: &MuxRuntime<WindowCaptureTarget, UptimeClock, CoreAudioBackend>,
+            record_activity: bool,
+        ) {
+            self.dirty = true;
+            let now = Instant::now();
+            if record_activity {
+                self.last_activity_at = Some(now);
+            }
+            let delay = rt.pacer().next_timer_delay(
+                self.now_ns(),
+                ActivityDemand::DiscreteDirty,
+                self.is_pty_burst_active(now),
+                self.pending_resize_remaining_ms(now),
+                rt.shell().has_pending_chords(),
+            );
+            self.schedule_one_shot(delay, false);
+        }
+    }
+
+    impl Drop for FrameSchedule {
+        fn drop(&mut self) {
+            self.cancel_timer();
+        }
+    }
+
+    struct ActiveWindowUi {
+        runtime: Arc<Mutex<MuxRuntime<WindowCaptureTarget, UptimeClock, CoreAudioBackend>>>,
+        surface: AppKitWindowSurface,
+        app_ptr: usize,
+        display_hz: u32,
+        shutdown: Arc<AtomicBool>,
+        sched: FrameSchedule,
         binary_watch: BinaryWatch,
         reload_target: Option<PathBuf>,
     }
@@ -1087,13 +1019,28 @@ mod macos_window {
     static MUX_TARGET_CLS: OnceLock<Result<usize, String>> = OnceLock::new();
     static MUX_VIEW_CLS: OnceLock<Result<usize, String>> = OnceLock::new();
 
-    fn stop_runloop(app: NonNull<c_void>, timer: Option<NonNull<c_void>>) {
-        if let Some(t) = timer {
-            if let Ok(sel_inv) = get_sel(c"invalidate") {
-                // SAFETY: Breaks timer retain cycle.
-                unsafe { msg_send!(t, sel_inv => ()) };
-            }
+    fn resolve_fun_ambient_state(
+        rt: &MuxRuntime<WindowCaptureTarget, UptimeClock, CoreAudioBackend>,
+        now_ms: u64,
+    ) -> FunAmbientState {
+        if rt.display_mode() != owo_mux::DisplayMode::Fun
+            || rt.shell().reduce_motion()
+            || !rt.shell().buddy_enabled()
+        {
+            return FunAmbientState::Inactive;
         }
+        let (pose, _) = rt
+            .shell()
+            .left_rail()
+            .habitat_buddy_pose_and_col(now_ms, 0, false);
+        if pose == BuddyPose::Snoozing {
+            FunAmbientState::Snoozing
+        } else {
+            FunAmbientState::Active
+        }
+    }
+
+    fn stop_runloop(app: NonNull<c_void>) {
         if let Ok(sel_stop) = get_sel(c"stop:") {
             // SAFETY: Requests `[NSApp run]` exit.
             unsafe { msg_send!(app, sel_stop, (None, Option<NonNull<c_void>>) => ()) };
@@ -1128,22 +1075,18 @@ mod macos_window {
     }
 
     fn request_window_shutdown() {
-        let mut stop_info: Option<(NonNull<c_void>, Option<NonNull<c_void>>)> = None;
+        let mut stop_app: Option<NonNull<c_void>> = None;
         if let Some(slot) = ACTIVE_MUX_UI.get() {
             if let Ok(mut guard) = slot.lock() {
                 if let Some(ref mut ui) = *guard {
                     ui.shutdown.store(true, Ordering::Release);
-                    let app = NonNull::new(ui.app_ptr as *mut c_void);
-                    let timer = NonNull::new(ui.timer_ptr as *mut c_void);
-                    ui.timer_ptr = 0;
-                    if let Some(a) = app {
-                        stop_info = Some((a, timer));
-                    }
+                    ui.sched.cancel_timer();
+                    stop_app = NonNull::new(ui.app_ptr as *mut c_void);
                 }
             }
         }
-        if let Some((app, timer)) = stop_info {
-            stop_runloop(app, timer);
+        if let Some(app) = stop_app {
+            stop_runloop(app);
         }
     }
 
@@ -1151,7 +1094,7 @@ mod macos_window {
         binary_watch: &BinaryWatch,
         reload_target: &mut Option<PathBuf>,
         dirty: &mut bool,
-        rt: &mut MuxRuntime<SceneRasterTarget, UptimeClock, CoreAudioBackend>,
+        rt: &mut MuxRuntime<WindowCaptureTarget, UptimeClock, CoreAudioBackend>,
         logical_w: u32,
         logical_h: u32,
     ) -> bool {
@@ -1185,11 +1128,11 @@ mod macos_window {
         false
     }
 
-    fn dispatch_ui_events(events: Vec<InjectEvent>, render_now: bool) {
-        dispatch_window_input(events, render_now, false);
+    fn dispatch_ui_events(events: Vec<InjectEvent>) {
+        dispatch_window_input(events, false);
     }
 
-    fn dispatch_window_input(events: Vec<InjectEvent>, render_now: bool, auto_repeat: bool) {
+    fn dispatch_window_input(events: Vec<InjectEvent>, auto_repeat: bool) {
         if events.is_empty() {
             return;
         }
@@ -1241,20 +1184,13 @@ mod macos_window {
                     reload_triggered = apply_pending_refresh_request(
                         &ui.binary_watch,
                         &mut ui.reload_target,
-                        &mut ui.dirty,
+                        &mut ui.sched.dirty,
                         &mut rt,
                         w,
                         h,
                     );
                     if !reload_triggered {
-                        if render_now {
-                            if let Err(err) = rt.render_window_frame(&mut ui.surface) {
-                                eprintln!("owo-mux ui render warning: {err}");
-                            }
-                            ui.dirty = false;
-                        } else {
-                            ui.dirty = true;
-                        }
+                        ui.sched.wake_for_dirty(&rt, true);
                     }
                 }
             }
@@ -1319,10 +1255,7 @@ mod macos_window {
                         rt.shell_mut().set_ctrl_held(ctrl_down);
                         if rt.shell().cmd_held() != cmd_down {
                             rt.shell_mut().set_cmd_held(cmd_down);
-                            if let Err(err) = rt.render_window_frame(&mut ui.surface) {
-                                eprintln!("owo-mux flagsChanged render warning: {err}");
-                            }
-                            ui.dirty = false;
+                            ui.sched.wake_for_dirty(&rt, false);
                         }
                     }
                 }
@@ -1430,7 +1363,7 @@ mod macos_window {
             .filter(|c| !c.is_control() && !owo_mux::terminal_input::is_appkit_function_pua(*c))
             .collect();
         if !filtered.is_empty() {
-            dispatch_ui_events(vec![InjectEvent::Text { text: filtered }], true);
+            dispatch_ui_events(vec![InjectEvent::Text { text: filtered }]);
         }
     }
 
@@ -1680,10 +1613,7 @@ mod macos_window {
                 let ui = guard.as_mut()?;
                 let mut rt = ui.runtime.lock().ok()?;
                 let text = rt.shell_mut().cut_selection()?;
-                if let Err(err) = rt.render_window_frame(&mut ui.surface) {
-                    eprintln!("owo-mux cmd+x render warning: {err}");
-                }
-                ui.dirty = false;
+                ui.sched.wake_for_dirty(&rt, true);
                 Some(text)
             });
             if let Some(selected) = cut {
@@ -1723,10 +1653,7 @@ mod macos_window {
             if let Err(err) = rt.shell_mut().paste_clipboard(&clip) {
                 eprintln!("owo-mux cmd+v paste warning: {err}");
             }
-            if let Err(err) = rt.render_window_frame(&mut ui.surface) {
-                eprintln!("owo-mux cmd+v render warning: {err}");
-            }
-            ui.dirty = false;
+            ui.sched.wake_for_dirty(&rt, true);
             return;
         }
 
@@ -1754,20 +1681,17 @@ mod macos_window {
                 if is_repeat {
                     return;
                 }
-                dispatch_ui_events(
-                    vec![
-                        InjectEvent::KeyDown {
-                            key: "Escape".to_owned(),
-                            modifiers: Vec::new(),
-                        },
-                        InjectEvent::KeyTap {
-                            key: "Escape".to_owned(),
-                            modifiers: Vec::new(),
-                            count: 1,
-                        },
-                    ],
-                    true,
-                );
+                dispatch_ui_events(vec![
+                    InjectEvent::KeyDown {
+                        key: "Escape".to_owned(),
+                        modifiers: Vec::new(),
+                    },
+                    InjectEvent::KeyTap {
+                        key: "Escape".to_owned(),
+                        modifiers: Vec::new(),
+                        count: 1,
+                    },
+                ]);
                 return;
             }
             dispatch_window_input(
@@ -1776,7 +1700,6 @@ mod macos_window {
                     modifiers: mods,
                     count: 1,
                 }],
-                true,
                 is_repeat,
             );
             return;
@@ -1807,14 +1730,11 @@ mod macos_window {
                 } else {
                     ch.to_ascii_lowercase().to_string()
                 };
-                dispatch_ui_events(
-                    vec![InjectEvent::KeyTap {
-                        key: key_str,
-                        modifiers: mods,
-                        count: 1,
-                    }],
-                    true,
-                );
+                dispatch_ui_events(vec![InjectEvent::KeyTap {
+                    key: key_str,
+                    modifiers: mods,
+                    count: 1,
+                }]);
             }
             return;
         }
@@ -1824,7 +1744,7 @@ mod macos_window {
             .filter(|c| !c.is_control() && !owo_mux::terminal_input::is_appkit_function_pua(*c))
             .collect();
         if !filtered.is_empty() {
-            dispatch_ui_events(vec![InjectEvent::Text { text: filtered }], true);
+            dispatch_ui_events(vec![InjectEvent::Text { text: filtered }]);
         }
     }
 
@@ -1970,13 +1890,10 @@ mod macos_window {
                 })
                 .unwrap_or_else(|| "key".to_owned())
         };
-        dispatch_ui_events(
-            vec![InjectEvent::KeyUp {
-                key: key_name,
-                modifiers: mods,
-            }],
-            true,
-        );
+        dispatch_ui_events(vec![InjectEvent::KeyUp {
+            key: key_name,
+            modifiers: mods,
+        }]);
     }
 
     fn terminal_captured_pointer_down() -> bool {
@@ -2034,28 +1951,24 @@ mod macos_window {
             })
             .unwrap_or(1);
 
-        dispatch_ui_events(
-            vec![InjectEvent::PointerDown {
-                x: pt.x,
-                y: pt.y,
-                button: Some("left".into()),
-                target_id: None,
-            }],
-            true,
-        );
+        // Coalesce PointerDown + PointerClick through `ui.dirty = true` + `FramePacer` so a single
+        // click renders at most once instead of synchronously double-rendering.
+        dispatch_ui_events(vec![InjectEvent::PointerDown {
+            x: pt.x,
+            y: pt.y,
+            button: Some("left".into()),
+            target_id: None,
+        }]);
         // Never double-dispatch PointerClick when the press was captured by the terminal
         // viewport (PTY mouse press, text selection start, or link press).
         if !terminal_captured_pointer_down() {
-            dispatch_ui_events(
-                vec![InjectEvent::PointerClick {
-                    x: pt.x,
-                    y: pt.y,
-                    button: Some("left".into()),
-                    count,
-                    target_id: None,
-                }],
-                true,
-            );
+            dispatch_ui_events(vec![InjectEvent::PointerClick {
+                x: pt.x,
+                y: pt.y,
+                button: Some("left".into()),
+                count,
+                target_id: None,
+            }]);
         }
     }
 
@@ -2079,26 +1992,20 @@ mod macos_window {
             return;
         };
         sync_shell_modifiers_from_event(ev);
-        dispatch_ui_events(
-            vec![InjectEvent::PointerDown {
+        dispatch_ui_events(vec![InjectEvent::PointerDown {
+            x: pt.x,
+            y: pt.y,
+            button: Some("right".into()),
+            target_id: None,
+        }]);
+        if !terminal_captured_pty_mouse() {
+            dispatch_ui_events(vec![InjectEvent::PointerClick {
                 x: pt.x,
                 y: pt.y,
                 button: Some("right".into()),
+                count: 1,
                 target_id: None,
-            }],
-            true,
-        );
-        if !terminal_captured_pty_mouse() {
-            dispatch_ui_events(
-                vec![InjectEvent::PointerClick {
-                    x: pt.x,
-                    y: pt.y,
-                    button: Some("right".into()),
-                    count: 1,
-                    target_id: None,
-                }],
-                true,
-            );
+            }]);
         }
     }
 
@@ -2114,7 +2021,7 @@ mod macos_window {
             return;
         };
         sync_shell_modifiers_from_event(ev);
-        dispatch_ui_events(vec![InjectEvent::PointerMove { x: pt.x, y: pt.y }], true);
+        dispatch_ui_events(vec![InjectEvent::PointerMove { x: pt.x, y: pt.y }]);
     }
 
     unsafe extern "C" fn view_right_mouse_up(
@@ -2129,14 +2036,11 @@ mod macos_window {
             return;
         };
         sync_shell_modifiers_from_event(ev);
-        dispatch_ui_events(
-            vec![InjectEvent::PointerUp {
-                x: pt.x,
-                y: pt.y,
-                button: Some("right".into()),
-            }],
-            true,
-        );
+        dispatch_ui_events(vec![InjectEvent::PointerUp {
+            x: pt.x,
+            y: pt.y,
+            button: Some("right".into()),
+        }]);
     }
 
     fn is_middle_mouse_button(ev: NonNull<c_void>) -> bool {
@@ -2160,15 +2064,12 @@ mod macos_window {
             return;
         };
         sync_shell_modifiers_from_event(ev);
-        dispatch_ui_events(
-            vec![InjectEvent::PointerDown {
-                x: pt.x,
-                y: pt.y,
-                button: Some("middle".into()),
-                target_id: None,
-            }],
-            true,
-        );
+        dispatch_ui_events(vec![InjectEvent::PointerDown {
+            x: pt.x,
+            y: pt.y,
+            button: Some("middle".into()),
+            target_id: None,
+        }]);
     }
 
     unsafe extern "C" fn view_other_mouse_dragged(
@@ -2186,7 +2087,7 @@ mod macos_window {
             return;
         };
         sync_shell_modifiers_from_event(ev);
-        dispatch_ui_events(vec![InjectEvent::PointerMove { x: pt.x, y: pt.y }], true);
+        dispatch_ui_events(vec![InjectEvent::PointerMove { x: pt.x, y: pt.y }]);
     }
 
     unsafe extern "C" fn view_other_mouse_up(
@@ -2204,14 +2105,11 @@ mod macos_window {
             return;
         };
         sync_shell_modifiers_from_event(ev);
-        dispatch_ui_events(
-            vec![InjectEvent::PointerUp {
-                x: pt.x,
-                y: pt.y,
-                button: Some("middle".into()),
-            }],
-            true,
-        );
+        dispatch_ui_events(vec![InjectEvent::PointerUp {
+            x: pt.x,
+            y: pt.y,
+            button: Some("middle".into()),
+        }]);
     }
 
     unsafe extern "C" fn view_mouse_moved(
@@ -2245,10 +2143,7 @@ mod macos_window {
                     let changed = rt.shell().hovered_id() != prev_hover.as_deref()
                         || rt.shell().left_rail().dragged_session_id().is_some();
                     if changed {
-                        if let Err(err) = rt.render_window_frame(&mut ui.surface) {
-                            eprintln!("owo-mux mouseMoved render warning: {err}");
-                        }
-                        ui.dirty = false;
+                        ui.sched.wake_for_dirty(&rt, false);
                     }
                 }
             }
@@ -2267,10 +2162,7 @@ mod macos_window {
             if let Some(ref mut ui) = *guard {
                 if let Ok(mut rt) = ui.runtime.lock() {
                     if rt.shell_mut().clear_hover() {
-                        if let Err(err) = rt.render_window_frame(&mut ui.surface) {
-                            eprintln!("owo-mux mouseExited render warning: {err}");
-                        }
-                        ui.dirty = false;
+                        ui.sched.wake_for_dirty(&rt, false);
                     }
                 }
             }
@@ -2289,7 +2181,7 @@ mod macos_window {
             return;
         };
         sync_shell_modifiers_from_event(ev);
-        dispatch_ui_events(vec![InjectEvent::PointerMove { x: pt.x, y: pt.y }], true);
+        dispatch_ui_events(vec![InjectEvent::PointerMove { x: pt.x, y: pt.y }]);
     }
 
     unsafe extern "C" fn view_mouse_up(
@@ -2304,14 +2196,11 @@ mod macos_window {
             return;
         };
         sync_shell_modifiers_from_event(ev);
-        dispatch_ui_events(
-            vec![InjectEvent::PointerUp {
-                x: pt.x,
-                y: pt.y,
-                button: Some("left".into()),
-            }],
-            true,
-        );
+        dispatch_ui_events(vec![InjectEvent::PointerUp {
+            x: pt.x,
+            y: pt.y,
+            button: Some("left".into()),
+        }]);
     }
 
     unsafe extern "C" fn view_scroll_wheel(
@@ -2356,15 +2245,12 @@ mod macos_window {
         if !dy.is_finite() || dy.abs() < 0.01 {
             return;
         }
-        dispatch_ui_events(
-            vec![InjectEvent::Scroll {
-                x: pt.x,
-                y: pt.y,
-                dx: if raw_dx.is_finite() { raw_dx } else { 0.0 },
-                dy,
-            }],
-            true,
-        );
+        dispatch_ui_events(vec![InjectEvent::Scroll {
+            x: pt.x,
+            y: pt.y,
+            dx: if raw_dx.is_finite() { raw_dx } else { 0.0 },
+            dy,
+        }]);
     }
 
     fn convert_dragging_point(view: NonNull<c_void>, sender: NonNull<c_void>) -> Option<NSPoint> {
@@ -2502,10 +2388,7 @@ mod macos_window {
                     let (w, h) = ui.surface.logical_size();
                     if let Ok(mut rt) = ui.runtime.lock() {
                         if rt.shell_mut().set_file_drag_hover(true, pt, w, h) {
-                            if let Err(err) = rt.render_window_frame(&mut ui.surface) {
-                                eprintln!("owo-mux file drag hover render warning: {err}");
-                            }
-                            ui.dirty = false;
+                            ui.sched.wake_for_dirty(&rt, false);
                         }
                     }
                 }
@@ -2550,10 +2433,7 @@ mod macos_window {
                     let (w, h) = ui.surface.logical_size();
                     if let Ok(mut rt) = ui.runtime.lock() {
                         if rt.shell_mut().set_file_drag_hover(false, None, w, h) {
-                            if let Err(err) = rt.render_window_frame(&mut ui.surface) {
-                                eprintln!("owo-mux file drag exit render warning: {err}");
-                            }
-                            ui.dirty = false;
+                            ui.sched.wake_for_dirty(&rt, false);
                         }
                     }
                 }
@@ -2580,18 +2460,14 @@ mod macos_window {
                     if let Ok(mut rt) = ui.runtime.lock() {
                         let Some(ref drop_payload) = payload else {
                             if rt.shell_mut().set_file_drag_hover(false, None, w, h) {
-                                let _ = rt.render_window_frame(&mut ui.surface);
-                                ui.dirty = false;
+                                ui.sched.wake_for_dirty(&rt, false);
                             }
                             return 0;
                         };
                         let _ =
                             rt.shell_mut()
                                 .handle_dropped_payload(drop_payload, (pt.x, pt.y), w, h);
-                        if let Err(err) = rt.render_window_frame(&mut ui.surface) {
-                            eprintln!("owo-mux file drop render warning: {err}");
-                        }
-                        ui.dirty = false;
+                        ui.sched.wake_for_dirty(&rt, true);
                         return 1;
                     }
                 }
@@ -2619,7 +2495,7 @@ mod macos_window {
                 if let Some(ref mut ui) = *guard {
                     if let Ok(mut rt) = ui.runtime.lock() {
                         if rt.shell_mut().on_window_focus() {
-                            ui.dirty = true;
+                            ui.sched.wake_for_dirty(&rt, false);
                         }
                     }
                 }
@@ -2644,10 +2520,32 @@ mod macos_window {
                 if let Some(ref mut ui) = *guard {
                     if let Ok(mut rt) = ui.runtime.lock() {
                         if rt.shell_mut().on_window_blur() {
-                            if let Err(err) = rt.render_window_frame(&mut ui.surface) {
-                                eprintln!("owo-mux resignKey render warning: {err}");
-                            }
-                            ui.dirty = false;
+                            ui.sched.wake_for_dirty(&rt, false);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    unsafe extern "C" fn on_window_occlusion_changed(
+        _this: NonNull<c_void>,
+        _cmd: NonNull<c_void>,
+        _notif: Option<NonNull<c_void>>,
+    ) {
+        let _pool = AutoreleasePool::push();
+        if let Some(slot) = ACTIVE_MUX_UI.get() {
+            if let Ok(mut guard) = slot.lock() {
+                if let Some(ref mut ui) = *guard {
+                    let occ = ui.surface.query_occlusion();
+                    let occluded = occ == WindowOcclusionState::Occluded;
+                    if let Ok(mut rt) = ui.runtime.lock() {
+                        let was_occluded = rt.pacer().is_occluded();
+                        rt.pacer_mut().set_occluded(occluded);
+                        if occluded {
+                            ui.sched.cancel_timer();
+                        } else if was_occluded || ui.sched.timer.is_none() {
+                            ui.sched.wake_for_dirty(&rt, false);
                         }
                     }
                 }
@@ -2675,11 +2573,8 @@ mod macos_window {
                             if let Err(err) = rt.shell_mut().resize_local_terminal_grid(cols, rows) {
                                 eprintln!("owo-mux live resize warning: {err}");
                             }
-                            ui.pending_resize = Some((cols, rows, Instant::now()));
-                            if let Err(err) = rt.render_window_frame(&mut ui.surface) {
-                                eprintln!("owo-mux resize render warning: {err}");
-                            }
-                            ui.dirty = false;
+                            ui.sched.pending_resize = Some((cols, rows, Instant::now()));
+                            ui.sched.wake_for_dirty(&rt, false);
                         }
                     }
                 }
@@ -2699,15 +2594,12 @@ mod macos_window {
                     let _ = ui.surface.sync_bounds_and_scale();
                     let (w, h) = ui.surface.logical_size();
                     if let Ok(mut rt) = ui.runtime.lock() {
-                        ui.pending_resize = None;
+                        ui.sched.pending_resize = None;
                         let (cols, rows) = rt.shell().terminal_grid_for_current_state(w, h);
                         if let Err(err) = rt.resize_active_terminal(cols, rows) {
                             eprintln!("owo-mux end-live-resize warning: {err}");
                         }
-                        if let Err(err) = rt.render_window_frame(&mut ui.surface) {
-                            eprintln!("owo-mux end-live-resize render warning: {err}");
-                        }
-                        ui.dirty = false;
+                        ui.sched.wake_for_dirty(&rt, false);
                     }
                 }
             }
@@ -2717,7 +2609,7 @@ mod macos_window {
     unsafe extern "C" fn on_frame_timer(
         _this: NonNull<c_void>,
         _cmd: NonNull<c_void>,
-        _timer: Option<NonNull<c_void>>,
+        timer: Option<NonNull<c_void>>,
     ) {
         let _pool = AutoreleasePool::push();
         let should_stop = ACTIVE_MUX_UI
@@ -2735,16 +2627,35 @@ mod macos_window {
         if let Some(slot) = ACTIVE_MUX_UI.get() {
             if let Ok(mut guard) = slot.lock() {
                 if let Some(ref mut ui) = *guard {
-                    let resized = ui.surface.sync_bounds_and_scale();
+                    // Release our reference to the fired non-repeating one-shot timer.
+                    if let (Some(fired), Some(current)) = (timer, ui.sched.timer.as_ref()) {
+                        if fired == current.as_non_null() {
+                            ui.sched.timer = None;
+                            ui.sched.timer_fire_at = None;
+                        }
+                    } else {
+                        ui.sched.timer = None;
+                        ui.sched.timer_fire_at = None;
+                    }
+
                     let occ = ui.surface.query_occlusion();
+                    let occluded = occ == WindowOcclusionState::Occluded;
+                    if occluded {
+                        if let Ok(mut rt) = ui.runtime.lock() {
+                            rt.pacer_mut().set_occluded(true);
+                        }
+                        ui.sched.cancel_timer();
+                        return;
+                    }
+
+                    let resized = ui.surface.sync_bounds_and_scale();
                     let (w, h) = ui.surface.logical_size();
-                    let now_ns =
-                        u64::try_from(ui.started_at.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                    let now_ns = ui.sched.now_ns();
                     if let Ok(mut rt) = ui.runtime.lock() {
                         reload_triggered = apply_pending_refresh_request(
                             &ui.binary_watch,
                             &mut ui.reload_target,
-                            &mut ui.dirty,
+                            &mut ui.sched.dirty,
                             &mut rt,
                             w,
                             h,
@@ -2752,11 +2663,11 @@ mod macos_window {
                         if !reload_triggered {
                             let now_ms = rt.now_ms();
                             if rt.shell_mut().poll_pending_chords(now_ms) {
-                                ui.dirty = true;
+                                ui.sched.dirty = true;
                             }
                             let fast_motion = rt.shell_mut().tick_animations(now_ms);
                             if rt.shell_mut().take_animation_dirty() {
-                                ui.dirty = true;
+                                ui.sched.dirty = true;
                             }
                             if resized {
                                 ui.display_hz = ui.surface.query_display_max_hz();
@@ -2771,30 +2682,31 @@ mod macos_window {
                                 {
                                     eprintln!("owo-mux tick resize warning: {err}");
                                 }
-                                ui.pending_resize = Some((cols, rows, Instant::now()));
-                                ui.dirty = true;
+                                ui.sched.pending_resize = Some((cols, rows, Instant::now()));
+                                ui.sched.dirty = true;
                             }
-                            if let Some((cols, rows, at)) = ui.pending_resize {
+                            if let Some((cols, rows, at)) = ui.sched.pending_resize {
                                 if at.elapsed() >= Duration::from_millis(RESIZE_DEBOUNCE_MS) {
-                                    ui.pending_resize = None;
+                                    ui.sched.pending_resize = None;
                                     if let Err(err) = rt.resize_active_terminal(cols, rows) {
                                         eprintln!("owo-mux debounced resize warning: {err}");
                                     }
-                                    ui.dirty = true;
+                                    ui.sched.dirty = true;
                                 }
                             }
                             let was_attached = rt.shell().terminal().is_attached();
                             match rt.poll_active_terminal() {
                                 Ok(bytes_read) => {
-                                    if bytes_read > 0
-                                        || rt.shell().terminal().is_attached() != was_attached
-                                    {
-                                        ui.dirty = true;
+                                    if bytes_read > 0 {
+                                        ui.sched.dirty = true;
+                                        ui.sched.last_activity_at = Some(Instant::now());
+                                    } else if rt.shell().terminal().is_attached() != was_attached {
+                                        ui.sched.dirty = true;
                                     }
                                 }
                                 Err(_) => {
                                     if rt.shell().terminal().is_attached() != was_attached {
-                                        ui.dirty = true;
+                                        ui.sched.dirty = true;
                                     }
                                 }
                             }
@@ -2802,33 +2714,51 @@ mod macos_window {
                                 let _ = write_clipboard_string(&clip_text);
                             }
                             if rt.poll_live_data() {
-                                ui.dirty = true;
+                                ui.sched.dirty = true;
                             }
-                            rt.pacer_mut()
-                                .set_occluded(occ == WindowOcclusionState::Occluded);
+
+                            rt.pacer_mut().set_occluded(false);
+                            let fun_ambient = resolve_fun_ambient_state(&rt, now_ms);
+                            let has_blinking = rt.shell().has_blinking_status_pip();
                             let demand = compute_frame_demand(
                                 rt.display_mode(),
                                 ui.display_hz,
                                 rt.shell().reduce_motion(),
-                                rt.minigame_active(),
-                                fast_motion,
-                                rt.shell().has_blinking_status_pip(),
-                                ui.dirty,
+                                rt.minigame_active() || fast_motion,
+                                fun_ambient,
+                                has_blinking,
+                                ui.sched.dirty,
                             );
-                            let should_render = ui.dirty
-                                || matches!(
-                                    rt.pacer_mut().poll_frame(now_ns, demand),
-                                    FrameAction::RenderNow { .. }
-                                );
-                            if should_render && occ != WindowOcclusionState::Occluded {
-                                if let Err(err) = rt.render_window_frame(&mut ui.surface) {
+                            // Always poll the pacer (never short-circuit on `ui.sched.dirty`) so
+                            // `finish_frame()` records accurate deadlines and metrics.
+                            let action = rt.pacer_mut().poll_frame(now_ns, demand);
+                            if matches!(action, FrameAction::RenderNow { .. }) {
+                                if let Err(err) = render_window_frame(&mut rt, &mut ui.surface) {
                                     eprintln!("owo-mux tick render warning: {err}");
                                 }
-                                ui.dirty = false;
-                                let done_ns = u64::try_from(ui.started_at.elapsed().as_nanos())
-                                    .unwrap_or(u64::MAX);
-                                let _ = rt.pacer_mut().finish_frame(done_ns);
+                                ui.sched.dirty = false;
+                                let _ = rt.pacer_mut().finish_frame(ui.sched.now_ns());
                             }
+
+                            // Schedule next one-shot wake strictly from post-render steady-state demand.
+                            let post_now = Instant::now();
+                            let post_demand = compute_frame_demand(
+                                rt.display_mode(),
+                                ui.display_hz,
+                                rt.shell().reduce_motion(),
+                                rt.minigame_active() || fast_motion,
+                                fun_ambient,
+                                has_blinking,
+                                ui.sched.dirty,
+                            );
+                            let next_delay = rt.pacer().next_timer_delay(
+                                ui.sched.now_ns(),
+                                post_demand,
+                                ui.sched.is_pty_burst_active(post_now),
+                                ui.sched.pending_resize_remaining_ms(post_now),
+                                rt.shell().has_pending_chords(),
+                            );
+                            ui.sched.schedule_one_shot(next_delay, true);
                         }
                     }
                 }
@@ -2878,6 +2808,12 @@ mod macos_window {
                 cls,
                 c"windowDidResignKey:",
                 on_window_resign_key as *const c_void,
+                c"v@:@",
+            )?;
+            add_objc_method(
+                cls,
+                c"windowDidChangeOcclusionState:",
+                on_window_occlusion_changed as *const c_void,
                 c"v@:@",
             )?;
             // SAFETY: Class pair allocated above with all methods registered cleanly.
@@ -3124,21 +3060,23 @@ mod macos_window {
         Ok(true)
     }
 
-    /// RAII guard guaranteeing `window.setDelegate(nil)` and `timer.invalidate()` run even on early `?`.
+    #[cfg(test)]
+    pub(super) fn target_class_registers_occlusion_selector() -> Result<bool, RenderError> {
+        let cls = ensure_target_class()?;
+        let sel = get_sel(c"windowDidChangeOcclusionState:")?;
+        // SAFETY: `cls` is registered by `ensure_target_class` and `sel` is a valid ObjC selector.
+        let imp = unsafe { class_getMethodImplementation(cls, sel) };
+        Ok(imp == on_window_occlusion_changed as *const c_void)
+    }
+
+    /// RAII guard guaranteeing `window.setDelegate(nil)` runs even on early `?`.
     struct WindowDelegateGuard {
         window: NonNull<c_void>,
         sel_set_del: NonNull<c_void>,
-        timer: Option<NonNull<c_void>>,
     }
 
     impl Drop for WindowDelegateGuard {
         fn drop(&mut self) {
-            if let Some(t) = self.timer.take() {
-                if let Ok(sel_inv) = get_sel(c"invalidate") {
-                    // SAFETY: Breaks timer retain cycle.
-                    unsafe { msg_send!(t, sel_inv => ()) };
-                }
-            }
             // SAFETY: Detaches window delegate before target drops.
             unsafe {
                 msg_send!(self.window, self.sel_set_del, (None, Option<NonNull<c_void>>) => ());
@@ -3225,7 +3163,7 @@ mod macos_window {
     }
 
     pub fn run_live_appkit_window(
-        runtime: Arc<Mutex<MuxRuntime<SceneRasterTarget, UptimeClock, CoreAudioBackend>>>,
+        runtime: Arc<Mutex<MuxRuntime<WindowCaptureTarget, UptimeClock, CoreAudioBackend>>>,
         shutdown: Arc<AtomicBool>,
         binary_watch: BinaryWatch,
         show_fps_overlay: bool,
@@ -3293,10 +3231,9 @@ mod macos_window {
             msg_send!(window.as_non_null(), sel_set_rel, (0i8, i8) => ());
             msg_send!(window.as_non_null(), sel_set_del, (target.as_non_null(), NonNull<c_void>) => ());
         }
-        let mut _delegate_guard = WindowDelegateGuard {
+        let _delegate_guard = WindowDelegateGuard {
             window: window.as_non_null(),
             sel_set_del,
-            timer: None,
         };
         unsafe {
             if let (Ok(color_cls), Ok(sel_rgba)) = (
@@ -3343,108 +3280,63 @@ mod macos_window {
 
         let sel_layer = get_sel(c"layer")?;
         let sel_set_opaque = get_sel(c"setOpaque:")?;
-        let sel_set_contents_scale = get_sel(c"setContentsScale:")?;
         let sel_set_layer = get_sel(c"setLayer:")?;
         let sel_set_wants_layer = get_sel(c"setWantsLayer:")?;
 
-        // Prefer direct Apple Silicon Metal (`CAMetalLayer`, BGRA8Unorm, default colorspace);
-        // gracefully fall back to `SceneRasterTarget` + `CALayer` only when Metal is unavailable.
-        let backend = match MetalSceneRenderer::new() {
-            Ok(metal_renderer) => {
-                let metal_layer_cls = get_class(c"CAMetalLayer")?;
-                let sel_set_device = get_sel(c"setDevice:")?;
-                let sel_set_pf = get_sel(c"setPixelFormat:")?;
-                let sel_set_fb_only = get_sel(c"setFramebufferOnly:")?;
-                let sel_set_max_drawables = get_sel(c"setMaximumDrawableCount:")?;
-                let sel_set_display_sync = get_sel(c"setDisplaySyncEnabled:")?;
-                let sel_responds = get_sel(c"respondsToSelector:")?;
+        // Direct Apple Silicon Metal presentation (`CAMetalLayer`, BGRA8Unorm, triple-buffered).
+        let metal_renderer = MetalSceneRenderer::new()?;
+        let metal_layer_cls = get_class(c"CAMetalLayer")?;
+        let sel_set_device = get_sel(c"setDevice:")?;
+        let sel_set_pf = get_sel(c"setPixelFormat:")?;
+        let sel_set_fb_only = get_sel(c"setFramebufferOnly:")?;
+        let sel_set_max_drawables = get_sel(c"setMaximumDrawableCount:")?;
+        let sel_set_display_sync = get_sel(c"setDisplaySyncEnabled:")?;
+        let sel_responds = get_sel(c"respondsToSelector:")?;
 
-                // SAFETY: Allocates autoreleased `CAMetalLayer`, configures BGRA8Unorm + triple
-                // buffering + ProMotion display sync, and attaches before `setWantsLayer:YES`.
-                let metal_layer =
-                    unsafe { msg_send!(metal_layer_cls, sel_layer => Option<NonNull<c_void>>) }
-                        .ok_or_else(|| {
-                            RenderError::CommandExecution("CAMetalLayer layer returned nil".into())
-                        })?;
-                let phys_w = (f64::from(w) * scale).round().max(1.0) as u32;
-                let phys_h = (f64::from(h) * scale).round().max(1.0) as u32;
-                unsafe {
-                    msg_send!(
-                        metal_layer,
-                        sel_set_device,
-                        (metal_renderer.device_ptr(), NonNull<c_void>) => ()
-                    );
-                    msg_send!(
-                        metal_layer,
-                        sel_set_pf,
-                        (MTL_PIXEL_FORMAT_BGRA8_UNORM, usize) => ()
-                    );
-                    msg_send!(metal_layer, sel_set_fb_only, (1i8, i8) => ());
-                    msg_send!(metal_layer, sel_set_opaque, (1i8, i8) => ());
-                    msg_send!(metal_layer, sel_set_max_drawables, (3usize, usize) => ());
-                    let has_sync: i8 = msg_send!(
-                        metal_layer,
-                        sel_responds,
-                        (sel_set_display_sync, NonNull<c_void>) => i8
-                    );
-                    if has_sync != 0 {
-                        msg_send!(metal_layer, sel_set_display_sync, (1i8, i8) => ());
-                    }
-                }
-                sync_metal_layer_drawable(metal_layer, phys_w, phys_h, scale);
-                unsafe {
-                    msg_send!(
-                        mux_view.as_non_null(),
-                        sel_set_layer,
-                        (metal_layer, NonNull<c_void>) => ()
-                    );
-                    msg_send!(mux_view.as_non_null(), sel_set_wants_layer, (1i8, i8) => ());
-                }
-                // SAFETY: Retain +1 reference for `WindowBackend::Metal` (released in `Drop`).
-                let retained = unsafe { objc_retain(metal_layer) }.ok_or_else(|| {
-                    RenderError::CommandExecution("objc_retain(CAMetalLayer) failed".into())
-                })?;
-                WindowBackend::Metal {
-                    renderer: Box::new(metal_renderer),
-                    metal_layer_ptr: retained.as_ptr() as usize,
-                    drawable_w: phys_w,
-                    drawable_h: phys_h,
-                    drawable_scale: scale,
-                }
+        // SAFETY: Allocates autoreleased `CAMetalLayer`, configures BGRA8Unorm + triple
+        // buffering + ProMotion display sync, and attaches before `setWantsLayer:YES`.
+        let metal_layer =
+            unsafe { msg_send!(metal_layer_cls, sel_layer => Option<NonNull<c_void>>) }.ok_or_else(
+                || RenderError::CommandExecution("CAMetalLayer layer returned nil".into()),
+            )?;
+        let phys_w = (f64::from(w) * scale).round().max(1.0) as u32;
+        let phys_h = (f64::from(h) * scale).round().max(1.0) as u32;
+        unsafe {
+            msg_send!(
+                metal_layer,
+                sel_set_device,
+                (metal_renderer.device_ptr(), NonNull<c_void>) => ()
+            );
+            msg_send!(
+                metal_layer,
+                sel_set_pf,
+                (MTL_PIXEL_FORMAT_BGRA8_UNORM, usize) => ()
+            );
+            msg_send!(metal_layer, sel_set_fb_only, (1i8, i8) => ());
+            msg_send!(metal_layer, sel_set_opaque, (1i8, i8) => ());
+            msg_send!(metal_layer, sel_set_max_drawables, (3usize, usize) => ());
+            let has_sync: i8 = msg_send!(
+                metal_layer,
+                sel_responds,
+                (sel_set_display_sync, NonNull<c_void>) => i8
+            );
+            if has_sync != 0 {
+                msg_send!(metal_layer, sel_set_display_sync, (1i8, i8) => ());
             }
-            Err(err) => {
-                eprintln!(
-                    "owo-mux: Metal GPU unavailable ({err}); falling back to CPU SceneRasterTarget"
-                );
-                let layer_cls = get_class(c"CALayer")?;
-                let sel_set_gravity = get_sel(c"setContentsGravity:")?;
-                let gravity_resize = rust_to_nsstring("resize")?;
-                // SAFETY: Layer-hosting `OwoMuxView` (`setLayer:` before `setWantsLayer:YES`).
-                let layer_ptr =
-                    unsafe { msg_send!(layer_cls, sel_layer => Option<NonNull<c_void>>) }
-                        .ok_or_else(|| {
-                            RenderError::CommandExecution("CALayer layer returned nil".into())
-                        })?;
-                unsafe {
-                    msg_send!(layer_ptr, sel_set_opaque, (1i8, i8) => ());
-                    msg_send!(layer_ptr, sel_set_gravity, (gravity_resize, NonNull<c_void>) => ());
-                    msg_send!(layer_ptr, sel_set_contents_scale, (scale, f64) => ());
-                    msg_send!(
-                        mux_view.as_non_null(),
-                        sel_set_layer,
-                        (layer_ptr, NonNull<c_void>) => ()
-                    );
-                    msg_send!(mux_view.as_non_null(), sel_set_wants_layer, (1i8, i8) => ());
-                }
-                WindowBackend::RasterFallback {
-                    raster: Box::new(SceneRasterTarget::new()?),
-                    layer_ptr: layer_ptr.as_ptr() as usize,
-                    color_space_ptr: 0,
-                    frame_buffers: [Arc::new(Vec::new()), Arc::new(Vec::new())],
-                    next_buf_idx: 0,
-                }
-            }
-        };
+        }
+        sync_metal_layer_drawable(metal_layer, phys_w, phys_h, scale);
+        unsafe {
+            msg_send!(
+                mux_view.as_non_null(),
+                sel_set_layer,
+                (metal_layer, NonNull<c_void>) => ()
+            );
+            msg_send!(mux_view.as_non_null(), sel_set_wants_layer, (1i8, i8) => ());
+        }
+        // SAFETY: Retain +1 reference for `AppKitWindowSurface` (released in `Drop`).
+        let retained_metal_layer = unsafe { objc_retain(metal_layer) }.ok_or_else(|| {
+            RenderError::CommandExecution("objc_retain(CAMetalLayer) failed".into())
+        })?;
 
         let sel_set_content = get_sel(c"setContentView:")?;
         let sel_accepts_move = get_sel(c"setAcceptsMouseMovedEvents:")?;
@@ -3521,7 +3413,11 @@ mod macos_window {
         }
 
         let mut surface = AppKitWindowSurface {
-            backend,
+            renderer: Box::new(metal_renderer),
+            metal_layer_ptr: retained_metal_layer.as_ptr() as usize,
+            drawable_w: phys_w,
+            drawable_h: phys_h,
+            drawable_scale: scale,
             view_ptr: mux_view.as_non_null().as_ptr() as usize,
             window_ptr: window.as_non_null().as_ptr() as usize,
             render_rollup: owo_ctl::metrics::MetricRollup::new("mux", "frame_render", 60),
@@ -3542,67 +3438,37 @@ mod macos_window {
             if let Err(err) = rt.resize_active_terminal(cols, rows) {
                 eprintln!("owo-mux initial resize warning: {err}");
             }
-            if let Err(err) = rt.render_window_frame(&mut surface) {
+            if let Err(err) = render_window_frame(&mut rt, &mut surface) {
                 eprintln!("owo-mux initial render warning: {err}");
             }
         }
-
-        let sel_timer =
-            get_sel(c"scheduledTimerWithTimeInterval:target:selector:userInfo:repeats:")?;
-        let sel_tick = get_sel(c"onFrameTimer:")?;
-        let timer_cls = get_class(c"NSTimer")?;
-        let timer = unsafe {
-            msg_send!(
-                timer_cls,
-                sel_timer,
-                (1.0 / f64::from(display_hz), f64),
-                (target.as_non_null(), NonNull<c_void>),
-                (sel_tick, NonNull<c_void>),
-                (None, Option<NonNull<c_void>>),
-                (1i8, i8) => Option<NonNull<c_void>>
-            )
-        }
-        .ok_or_else(|| RenderError::CommandExecution("NSTimer schedule failed".into()))?;
-        if let (Ok(rl_cls), Ok(sel_main_rl), Ok(sel_add_timer)) = (
-            get_class(c"NSRunLoop"),
-            get_sel(c"mainRunLoop"),
-            get_sel(c"addTimer:forMode:"),
-        ) {
-            // SAFETY: Adds frame timer to `NSRunLoopCommonModes` so live resize/drag never stalls ticks.
-            unsafe {
-                if let (Some(main_rl), Some(common_modes)) = (
-                    msg_send!(rl_cls, sel_main_rl => Option<NonNull<c_void>>),
-                    NSRunLoopCommonModes,
-                ) {
-                    msg_send!(
-                        main_rl,
-                        sel_add_timer,
-                        (timer, NonNull<c_void>),
-                        (common_modes, NonNull<c_void>) => ()
-                    );
-                }
-            }
-        }
-        _delegate_guard.timer = Some(timer);
 
         let slot = ACTIVE_MUX_UI.get_or_init(|| Mutex::new(None));
         {
             let mut guard = slot
                 .lock()
                 .map_err(|_| RenderError::CommandExecution("ui mutex poisoned".into()))?;
-            *guard = Some(ActiveWindowUi {
+            let mut ui = ActiveWindowUi {
                 runtime,
                 surface,
                 app_ptr: app.as_ptr() as usize,
-                timer_ptr: timer.as_ptr() as usize,
                 display_hz,
                 shutdown: Arc::clone(&shutdown),
-                started_at: Instant::now(),
-                dirty: true,
-                pending_resize: None,
+                sched: FrameSchedule {
+                    target_ptr: target.as_non_null().as_ptr() as usize,
+                    timer: None,
+                    timer_fire_at: None,
+                    started_at: Instant::now(),
+                    last_activity_at: None,
+                    dirty: true,
+                    pending_resize: None,
+                },
                 binary_watch,
                 reload_target: None,
-            });
+            };
+            // Arm initial demand-driven one-shot wake; subsequent wakes are scheduled per-tick.
+            ui.sched.schedule_one_shot(Some(Duration::ZERO), true);
+            *guard = Some(ui);
         }
 
         let sel_activate = get_sel(c"activateIgnoringOtherApps:")?;
@@ -3623,11 +3489,9 @@ mod macos_window {
         shutdown.store(true, Ordering::Release);
         let mut reload_target = None;
         if let Ok(mut guard) = slot.lock() {
-            if let Some(ui) = guard.take() {
-                if ui.timer_ptr == 0 {
-                    _delegate_guard.timer = None;
-                }
-                reload_target = ui.reload_target;
+            if let Some(mut ui) = guard.take() {
+                ui.sched.cancel_timer();
+                reload_target = ui.reload_target.take();
             }
         }
         Ok(reload_target.map_or(WindowExit::Quit, WindowExit::ReloadBinary))
@@ -3905,13 +3769,7 @@ fn main() -> ExitCode {
     if opts.window {
         #[cfg(target_os = "macos")]
         {
-            let target = match SceneRasterTarget::new() {
-                Ok(t) => t,
-                Err(err) => {
-                    eprintln!("owo-mux raster init error: {err}");
-                    return ExitCode::FAILURE;
-                }
-            };
+            let target = macos_window::WindowCaptureTarget::default();
             let clock = UptimeClock::new();
             let init_ms = clock.now_ms();
             let mut rt = match MuxRuntime::new_live(
@@ -4343,9 +4201,21 @@ mod tests {
             Some(true),
             "OwoMuxView must register NSTextInputClient and middle/right mouse selectors"
         );
+        assert_eq!(
+            macos_window::target_class_registers_occlusion_selector().ok(),
+            Some(true),
+            "OwoMuxWindowTarget must register windowDidChangeOcclusionState: for 0 Hz occlusion pause"
+        );
         assert_eq!(macos_window::macos_special_key_name(122), Some("F1"));
         assert_eq!(macos_window::macos_special_key_name(111), Some("F12"));
         assert_eq!(macos_window::macos_special_key_name(114), Some("Insert"));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn window_capture_target_starts_lazy_with_zero_eager_renderer_allocation() {
+        let target = macos_window::WindowCaptureTarget::default();
+        assert_eq!(target.backend_name(), "Metal(lazy)");
     }
 
     #[cfg(target_os = "macos")]

@@ -840,8 +840,6 @@ fragment float4 text_frag(
         pad_x: i32,
         baseline_from_top: i32,
         line_width: f64,
-        ascent: f64,
-        descent: f64,
     }
 
     /// Reserved solid `255` alpha patch size at `(0, 0)` in `TextGlyphAtlas` for underline/strikethrough.
@@ -937,8 +935,6 @@ fragment float4 text_frag(
                     pad_x: mask.pad_x,
                     baseline_from_top: mask.baseline_from_top,
                     line_width: mask.line_width,
-                    ascent: mask.ascent,
-                    descent: mask.descent,
                 };
                 if self.entry_count >= MAX_TEXT_ATLAS_ENTRIES {
                     on_before_reset();
@@ -1002,8 +998,6 @@ fragment float4 text_frag(
                 pad_x: mask.pad_x,
                 baseline_from_top: mask.baseline_from_top,
                 line_width: mask.line_width,
-                ascent: mask.ascent,
-                descent: mask.descent,
             };
             self.entries
                 .entry(style)
@@ -1247,6 +1241,7 @@ fragment float4 text_frag(
         quads: Vec<QuadInstance>,
         sprites: Vec<SpriteInstance>,
         texts: Vec<TextInstance>,
+        ui_glyph_scratch: Vec<CachedGlyphTile>,
         batches: Vec<DrawBatch>,
         staging: Vec<u8>,
         glow_offset: usize,
@@ -1262,6 +1257,7 @@ fragment float4 text_frag(
                 quads: Vec::with_capacity(512),
                 sprites: Vec::with_capacity(128),
                 texts: Vec::with_capacity(512),
+                ui_glyph_scratch: Vec::with_capacity(64),
                 batches: Vec::with_capacity(32),
                 staging: Vec::with_capacity(128 * 1024),
                 glow_offset: 0,
@@ -1276,6 +1272,7 @@ fragment float4 text_frag(
             self.quads.clear();
             self.sprites.clear();
             self.texts.clear();
+            self.ui_glyph_scratch.clear();
             self.batches.clear();
             self.staging.clear();
             self.glow_offset = 0;
@@ -1724,17 +1721,67 @@ fragment float4 text_frag(
                             continue;
                         }
 
-                        let (tile, reset) = self.text_atlas.get_or_upload(
-                            style,
-                            &item.text,
-                            self.selectors.sel_replace_region,
-                            &mut drain_in_flight,
-                        )?;
-                        if reset {
-                            atlas_reset = true;
+                        // Non-CellGrid monospace UI text (Left/Center/Right): route per-grapheme
+                        // through the shared R8Unorm glyph cache so live counters (FPS/CPU/RAM/timers)
+                        // reuse cached glyph tiles instead of churning CoreText and resetting the atlas.
+                        let fg_f32 = item.color.to_f32_array();
+                        let (ascent, descent) = self.text_atlas.font_metrics(style)?;
+                        let line_h = ascent + descent;
+                        let y_top_baseline = if text_box.rh > line_h {
+                            text_box.ry + (text_box.rh - line_h) * 0.5 + ascent
+                        } else {
+                            text_box.ry + ascent
+                        };
+                        let clip_x0_f = (text_box.rx.floor() as i64)
+                            .clamp(0, i64::from(text_box.phys_w))
+                            as f64;
+                        let clip_x1_f = ((text_box.rx + text_box.rw).ceil() as i64)
+                            .clamp(0, i64::from(text_box.phys_w))
+                            as f64;
+
+                        self.prepared.ui_glyph_scratch.clear();
+                        let mut total_width = 0.0f64;
+                        for cluster in iter_cell_grid_clusters(&item.text) {
+                            let (tile, reset) = self.text_atlas.get_or_upload(
+                                style,
+                                cluster.grapheme,
+                                self.selectors.sel_replace_region,
+                                &mut drain_in_flight,
+                            )?;
+                            if reset {
+                                atlas_reset = true;
+                            }
+                            total_width += tile.line_width;
+                            self.prepared.ui_glyph_scratch.push(tile);
+                            if matches!(item.align, TextAlign::Left)
+                                && text_box.rx + total_width - text_box.phys_font_size > clip_x1_f
+                            {
+                                break;
+                            }
                         }
-                        if let Some(inst) = build_text_instance(item, &tile, text_box) {
-                            self.prepared.texts.push(inst);
+
+                        let mut pen_x = match item.align {
+                            TextAlign::Left | TextAlign::CellGrid(_) => text_box.rx,
+                            TextAlign::Center => text_box.rx + (text_box.rw - total_width) * 0.5,
+                            TextAlign::Right => text_box.rx + text_box.rw - total_width,
+                        };
+                        for tile in &self.prepared.ui_glyph_scratch {
+                            if tile.width > 0
+                                && tile.height > 0
+                                && pen_x + tile.line_width + text_box.phys_font_size >= clip_x0_f
+                                && pen_x - text_box.phys_font_size <= clip_x1_f
+                            {
+                                if let Some(inst) = build_cell_glyph_instance(
+                                    tile,
+                                    pen_x,
+                                    y_top_baseline,
+                                    text_box,
+                                    fg_f32,
+                                ) {
+                                    self.prepared.texts.push(inst);
+                                }
+                            }
+                            pen_x += tile.line_width;
                         }
                     }
                     let text_count = self.prepared.texts.len() - text_base;
@@ -2818,60 +2865,6 @@ fragment float4 text_frag(
             uv_rect: [center_uv, center_uv, center_uv, center_uv],
             color,
         }
-    }
-
-    fn build_text_instance(
-        item: &SceneText,
-        tile: &CachedGlyphTile,
-        box_px: TextBoxPx,
-    ) -> Option<TextInstance> {
-        if tile.width == 0 || tile.height == 0 {
-            return None;
-        }
-        let line_h = tile.ascent + tile.descent;
-        let y_top_baseline = if box_px.rh > line_h {
-            box_px.ry + (box_px.rh - line_h) * 0.5 + tile.ascent
-        } else {
-            box_px.ry + tile.ascent
-        };
-        let cg_x = match item.align {
-            TextAlign::Left | TextAlign::CellGrid(_) => box_px.rx,
-            TextAlign::Center => box_px.rx + (box_px.rw - tile.line_width) * 0.5,
-            TextAlign::Right => box_px.rx + box_px.rw - tile.line_width,
-        };
-
-        let dst_origin_x = (cg_x.round() as i64) - i64::from(tile.pad_x);
-        let dst_origin_y = (y_top_baseline.round() as i64) - i64::from(tile.baseline_from_top);
-
-        let clip_x0 = (box_px.rx.floor() as i64).clamp(0, i64::from(box_px.phys_w));
-        let clip_y0 = (box_px.ry.floor() as i64).clamp(0, i64::from(box_px.phys_h));
-        let clip_x1 = ((box_px.rx + box_px.rw).ceil() as i64).clamp(0, i64::from(box_px.phys_w));
-        let clip_y1 = ((box_px.ry + box_px.rh).ceil() as i64).clamp(0, i64::from(box_px.phys_h));
-
-        let x_start = dst_origin_x.max(clip_x0);
-        let x_end = (dst_origin_x + i64::from(tile.width)).min(clip_x1);
-        let y_start = dst_origin_y.max(clip_y0);
-        let y_end = (dst_origin_y + i64::from(tile.height)).min(clip_y1);
-        if x_end <= x_start || y_end <= y_start {
-            return None;
-        }
-
-        let inv = 1.0 / (ATLAS_DIM as f32);
-        let sx0 = (x_start - dst_origin_x) as f32;
-        let sy0 = (y_start - dst_origin_y) as f32;
-        let sx1 = (x_end - dst_origin_x) as f32;
-        let sy1 = (y_end - dst_origin_y) as f32;
-
-        Some(TextInstance {
-            dst_rect: [x_start as f32, y_start as f32, x_end as f32, y_end as f32],
-            uv_rect: [
-                (tile.atlas_x as f32 + sx0) * inv,
-                (tile.atlas_y as f32 + sy0) * inv,
-                (tile.atlas_x as f32 + sx1) * inv,
-                (tile.atlas_y as f32 + sy1) * inv,
-            ],
-            color: item.color.to_f32_array(),
-        })
     }
 
     fn fnv1a_64_fast(bytes: &[u8]) -> u64 {

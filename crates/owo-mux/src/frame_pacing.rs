@@ -1,6 +1,8 @@
 //! Window occlusion (`0 fps` pause), Apple ProMotion deadline pacing (`120 Hz` / `60 Hz` /
-//! variable refresh), and macOS `Reduce Motion` accessibility support for `owo-mux`
-//! (`OwO-Workshop/owo-core-v2#11`, `CHARTER.md` §§6, 10.6).
+//! variable refresh), demand-driven idle wake scheduling, and macOS `Reduce Motion` accessibility
+//! support for `owo-mux` (`OwO-Workshop/owo-core-v2#11`, `#307`, `CHARTER.md` §§6, 10.6).
+
+use std::time::Duration;
 
 use crate::TARGET_REFRESH_HZ;
 
@@ -12,6 +14,36 @@ pub const PROMOTION_MAX_HZ: u32 = TARGET_REFRESH_HZ;
 
 /// Standard non-ProMotion macOS display refresh rate in Hz.
 pub const STANDARD_REFRESH_HZ: u32 = 60;
+
+/// Idle Fun-mode ambient sprite animation cadence in Hz (~125 ms/frame).
+pub const FUN_AMBIENT_ACTIVE_HZ: u32 = 8;
+
+/// Idle Fun-mode snoozing buddy / slow ambient cadence in Hz (~500 ms/frame).
+pub const FUN_AMBIENT_SNOOZING_HZ: u32 = 2;
+
+/// Blinking warning / attention status pip cadence in Hz (~500 ms/frame).
+pub const BLINKING_PIP_HZ: u32 = 2;
+
+/// Slow idle background poll interval when visible with zero active animations (`1 Hz`).
+pub const IDLE_POLL_INTERVAL_NS: u64 = NS_PER_SEC;
+
+/// Active PTY / input burst poll cap in Hz (coalesces output bursts without 120 Hz spin).
+pub const PTY_BURST_POLL_MAX_HZ: u32 = STANDARD_REFRESH_HZ;
+
+/// Duration in milliseconds that recent input or PTY output keeps burst polling armed.
+pub const PTY_BURST_HOLD_MS: u64 = 250;
+
+/// Ambient animation demand level for Fun mode when no high-rate interaction is active.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FunAmbientState {
+    /// No ambient animation active (`0 Hz`: Boring mode, buddy disabled, or `Reduce Motion`).
+    #[default]
+    Inactive,
+    /// Buddy is snoozing or only slow ambient pips are active (`2 Hz`).
+    Snoozing,
+    /// Buddy / biome ambient sprite animations are running (`8 Hz`).
+    Active,
+}
 
 /// AppKit `NSWindowOcclusionStateVisible` bit (`1UL << 1`).
 pub const NS_WINDOW_OCCLUSION_STATE_VISIBLE: usize = 1 << 1;
@@ -404,6 +436,71 @@ impl FramePacer {
         true
     }
 
+    /// Pure read-only calculation of the next monotonic wake timestamp in nanoseconds for `demand`
+    /// without mutating pacer state. Returns `None` when occluded or completely idle (`0 Hz`).
+    #[must_use]
+    pub fn next_wake_ns(&self, now_ns: u64, demand: ActivityDemand) -> Option<u64> {
+        if self.is_occluded() {
+            return None;
+        }
+        let target_hz = self.effective_target_hz(demand);
+        let interval_ns = Self::frame_interval_ns(target_hz)?;
+        if matches!(demand, ActivityDemand::DiscreteDirty) {
+            return Some(match self.last_render_ns {
+                Some(last_ns) => last_ns.saturating_add(interval_ns).max(now_ns),
+                None => now_ns,
+            });
+        }
+        if let Some(due_ns) = self.next_tick_ns {
+            let effective_due = match self.last_render_ns {
+                Some(last_ns) => due_ns.min(last_ns.saturating_add(interval_ns)),
+                None => due_ns,
+            };
+            Some(effective_due)
+        } else if let Some(last_ns) = self.last_render_ns {
+            Some(last_ns.saturating_add(interval_ns))
+        } else {
+            Some(now_ns)
+        }
+    }
+
+    /// Computes the next one-shot run-loop timer delay for the live window host.
+    ///
+    /// - Returns `None` (`0 Hz`) when the window is occluded.
+    /// - Schedules exactly to `next_wake_ns` for active animations / dirty coalescing, falling back
+    ///   to `1 Hz` (`IDLE_POLL_INTERVAL_NS`) when visible and completely idle.
+    /// - Clamps to `<= 60 Hz` during active PTY / input bursts, pending debounced resizes, or
+    ///   pending double-tap chord timeouts.
+    #[must_use]
+    pub fn next_timer_delay(
+        &self,
+        now_ns: u64,
+        post_demand: ActivityDemand,
+        pty_burst_active: bool,
+        pending_resize_ms: Option<u64>,
+        has_pending_chords: bool,
+    ) -> Option<Duration> {
+        if self.is_occluded() {
+            return None;
+        }
+        let mut delay_ns = match self.next_wake_ns(now_ns, post_demand) {
+            Some(wake_ns) => wake_ns.saturating_sub(now_ns),
+            None => IDLE_POLL_INTERVAL_NS,
+        };
+        if pty_burst_active {
+            let burst_hz = self.display_max_hz.clamp(1, PTY_BURST_POLL_MAX_HZ);
+            let burst_interval_ns = NS_PER_SEC / u64::from(burst_hz);
+            delay_ns = delay_ns.min(burst_interval_ns);
+        }
+        if let Some(resize_ms) = pending_resize_ms {
+            delay_ns = delay_ns.min(resize_ms.saturating_mul(1_000_000));
+        }
+        if has_pending_chords {
+            delay_ns = delay_ns.min(50_000_000);
+        }
+        Some(Duration::from_nanos(delay_ns))
+    }
+
     #[must_use]
     pub const fn metrics(&self) -> FramePacingMetrics {
         FramePacingMetrics {
@@ -414,19 +511,22 @@ impl FramePacer {
     }
 }
 
-/// Resolves per-tick render cadence for the live window loop (`OwO-Workshop/owo-core-v2#103`).
+/// Resolves per-tick render cadence for the live window loop (`OwO-Workshop/owo-core-v2#103`, `#307`).
 ///
-/// - Minigames, fast animations, and visible Fun mode without `Reduce Motion` target full
-///   `display_hz` (60–120 Hz ProMotion) on the Metal GPU renderer.
+/// - Minigames and active high-rate motion (`fast_motion`) target full `display_hz` (60–120 Hz
+///   ProMotion) on the Metal GPU renderer.
+/// - Discrete state changes (`dirty`) render immediately (`DiscreteDirty`) when visible.
+/// - Idle Fun mode without `Reduce Motion` is capped to actual sprite/pip cadence (`8 Hz` active
+///   ambient, `2 Hz` snoozing, `0 Hz` inactive).
 /// - Blinking status pips without `Reduce Motion` wake at `2 Hz`.
-/// - Boring mode and `Reduce Motion` remain strictly event-driven (`DiscreteDirty` or `0 FPS` `Idle`).
+/// - Boring mode and `Reduce Motion` remain strictly event-driven (`DiscreteDirty` or `0 Hz` `Idle`).
 #[must_use]
 pub const fn compute_frame_demand(
     display_mode: crate::DisplayMode,
     display_hz: u32,
     reduce_motion: bool,
-    minigame_active: bool,
-    fast_motion: bool,
+    high_rate_motion: bool,
+    fun_ambient: FunAmbientState,
     has_blinking_pip: bool,
     dirty: bool,
 ) -> ActivityDemand {
@@ -437,18 +537,34 @@ pub const fn compute_frame_demand(
     } else {
         display_hz
     };
-    if minigame_active || fast_motion {
+    if high_rate_motion {
         ActivityDemand::InteractiveStream {
             desired_hz: clamped_hz,
         }
-    } else if matches!(display_mode, crate::DisplayMode::Fun) && !reduce_motion {
-        ActivityDemand::AmbientAnimation {
-            desired_hz: clamped_hz,
-        }
-    } else if !reduce_motion && has_blinking_pip {
-        ActivityDemand::InteractiveStream { desired_hz: 2 }
     } else if dirty {
         ActivityDemand::DiscreteDirty
+    } else if matches!(display_mode, crate::DisplayMode::Fun) && !reduce_motion {
+        match fun_ambient {
+            FunAmbientState::Active => ActivityDemand::AmbientAnimation {
+                desired_hz: FUN_AMBIENT_ACTIVE_HZ,
+            },
+            FunAmbientState::Snoozing => ActivityDemand::AmbientAnimation {
+                desired_hz: FUN_AMBIENT_SNOOZING_HZ,
+            },
+            FunAmbientState::Inactive => {
+                if has_blinking_pip {
+                    ActivityDemand::InteractiveStream {
+                        desired_hz: BLINKING_PIP_HZ,
+                    }
+                } else {
+                    ActivityDemand::Idle
+                }
+            }
+        }
+    } else if !reduce_motion && has_blinking_pip {
+        ActivityDemand::InteractiveStream {
+            desired_hz: BLINKING_PIP_HZ,
+        }
     } else {
         ActivityDemand::Idle
     }
@@ -464,81 +580,386 @@ mod tests {
         assert_eq!(FramePacer::frame_interval_ns(0), None);
         assert_eq!(FramePacer::frame_interval_ns(60), Some(16_666_666));
         assert_eq!(FramePacer::frame_interval_ns(120), Some(8_333_333));
+        assert_eq!(
+            FramePacer::frame_interval_ns(FUN_AMBIENT_ACTIVE_HZ),
+            Some(125_000_000)
+        );
+        assert_eq!(
+            FramePacer::frame_interval_ns(FUN_AMBIENT_SNOOZING_HZ),
+            Some(500_000_000)
+        );
     }
 
     #[test]
-    fn compute_frame_demand_keeps_fun_ambient_smooth_and_preserves_boring_and_occlusion_idle() {
-        // Fun ambient without Reduce Motion scales up to full display refresh (60 Hz or 120 Hz ProMotion).
-        let fun_ambient_60 =
-            compute_frame_demand(DisplayMode::Fun, 60, false, false, false, false, false);
-        assert_eq!(
-            fun_ambient_60,
-            ActivityDemand::AmbientAnimation { desired_hz: 60 }
+    fn compute_frame_demand_caps_fun_idle_and_reserves_promotion_for_motion_and_minigames() {
+        // Fun ambient at rest caps to 8 Hz (active), 2 Hz (snoozing), and 0 Hz (inactive).
+        let fun_active = compute_frame_demand(
+            DisplayMode::Fun,
+            120,
+            false,
+            false,
+            FunAmbientState::Active,
+            false,
+            false,
         );
-        let fun_ambient_120 =
-            compute_frame_demand(DisplayMode::Fun, 120, false, false, false, false, false);
         assert_eq!(
-            fun_ambient_120,
-            ActivityDemand::AmbientAnimation { desired_hz: 120 }
+            fun_active,
+            ActivityDemand::AmbientAnimation {
+                desired_hz: FUN_AMBIENT_ACTIVE_HZ
+            }
+        );
+        let fun_snoozing = compute_frame_demand(
+            DisplayMode::Fun,
+            120,
+            false,
+            false,
+            FunAmbientState::Snoozing,
+            false,
+            false,
+        );
+        assert_eq!(
+            fun_snoozing,
+            ActivityDemand::AmbientAnimation {
+                desired_hz: FUN_AMBIENT_SNOOZING_HZ
+            }
+        );
+        assert_eq!(
+            compute_frame_demand(
+                DisplayMode::Fun,
+                120,
+                false,
+                false,
+                FunAmbientState::Inactive,
+                false,
+                false,
+            ),
+            ActivityDemand::Idle
+        );
+        assert_eq!(
+            compute_frame_demand(
+                DisplayMode::Fun,
+                120,
+                false,
+                false,
+                FunAmbientState::Inactive,
+                true,
+                false,
+            ),
+            ActivityDemand::InteractiveStream {
+                desired_hz: BLINKING_PIP_HZ
+            }
         );
 
-        // Fast motion and minigames scale up to display refresh (60 Hz or 120 Hz ProMotion).
+        // Dirty discrete updates take precedence over slow ambient/pip cadence for instant wake.
         assert_eq!(
-            compute_frame_demand(DisplayMode::Fun, 120, false, false, true, false, false),
+            compute_frame_demand(
+                DisplayMode::Fun,
+                120,
+                false,
+                false,
+                FunAmbientState::Active,
+                true,
+                true,
+            ),
+            ActivityDemand::DiscreteDirty
+        );
+        assert_eq!(
+            compute_frame_demand(
+                DisplayMode::Boring,
+                120,
+                false,
+                false,
+                FunAmbientState::Inactive,
+                true,
+                true,
+            ),
+            ActivityDemand::DiscreteDirty
+        );
+
+        // Fast motion and minigames still scale up to full display refresh (60-120 Hz ProMotion).
+        assert_eq!(
+            compute_frame_demand(
+                DisplayMode::Fun,
+                120,
+                false,
+                true,
+                FunAmbientState::Active,
+                false,
+                false,
+            ),
             ActivityDemand::InteractiveStream { desired_hz: 120 }
         );
         assert_eq!(
-            compute_frame_demand(DisplayMode::Fun, 120, false, true, false, false, false),
+            compute_frame_demand(
+                DisplayMode::Fun,
+                120,
+                false,
+                true,
+                FunAmbientState::Snoozing,
+                false,
+                false,
+            ),
             ActivityDemand::InteractiveStream { desired_hz: 120 }
         );
         assert_eq!(
-            compute_frame_demand(DisplayMode::Fun, 60, false, false, true, false, false),
+            compute_frame_demand(
+                DisplayMode::Fun,
+                60,
+                false,
+                true,
+                FunAmbientState::Active,
+                false,
+                false,
+            ),
             ActivityDemand::InteractiveStream { desired_hz: 60 }
         );
 
-        // Boring mode and Reduce Motion stay event-driven (Idle when clean, DiscreteDirty when dirty).
+        // Boring mode and Reduce Motion stay strictly event-driven.
         assert_eq!(
-            compute_frame_demand(DisplayMode::Boring, 120, false, false, false, false, false),
+            compute_frame_demand(
+                DisplayMode::Boring,
+                120,
+                false,
+                false,
+                FunAmbientState::Inactive,
+                false,
+                false,
+            ),
             ActivityDemand::Idle
         );
         assert_eq!(
-            compute_frame_demand(DisplayMode::Boring, 120, false, false, false, false, true),
+            compute_frame_demand(
+                DisplayMode::Boring,
+                120,
+                false,
+                false,
+                FunAmbientState::Inactive,
+                false,
+                true,
+            ),
             ActivityDemand::DiscreteDirty
         );
         assert_eq!(
-            compute_frame_demand(DisplayMode::Boring, 120, false, false, false, true, false),
+            compute_frame_demand(
+                DisplayMode::Boring,
+                120,
+                false,
+                false,
+                FunAmbientState::Inactive,
+                true,
+                false,
+            ),
             ActivityDemand::InteractiveStream { desired_hz: 2 }
         );
         assert_eq!(
-            compute_frame_demand(DisplayMode::Fun, 120, true, false, false, true, false),
+            compute_frame_demand(
+                DisplayMode::Fun,
+                120,
+                true,
+                false,
+                FunAmbientState::Active,
+                true,
+                false,
+            ),
             ActivityDemand::Idle
         );
         assert_eq!(
-            compute_frame_demand(DisplayMode::Fun, 120, true, false, false, false, true),
+            compute_frame_demand(
+                DisplayMode::Fun,
+                120,
+                true,
+                false,
+                FunAmbientState::Active,
+                false,
+                true,
+            ),
             ActivityDemand::DiscreteDirty
         );
+    }
 
-        // End-to-end with FramePacer: ProMotion 120 Hz active for Fun ambient, 0 FPS occluded.
+    #[test]
+    fn demand_driven_one_shot_pacing_enforces_occluded_0hz_fun_8hz_snooze_2hz_and_instant_dirty_wake()
+    -> Result<(), &'static str> {
+        // 1. Fun active idle over 1 simulated second must render <= 8 frames (125 ms cadence).
         let mut pacer = FramePacer::new(120, false);
-        assert_eq!(pacer.display_max_hz(), 120);
-        assert!(matches!(
-            pacer.poll_frame(1_000_000, fun_ambient_120),
-            FrameAction::RenderNow { target_hz: 120, .. }
-        ));
-        pacer.set_display_max_hz(60);
-        assert_eq!(pacer.display_max_hz(), 60);
-        assert_eq!(
-            pacer.effective_target_hz(ActivityDemand::InteractiveStream { desired_hz: 120 }),
-            60
+        let fun_active = compute_frame_demand(
+            DisplayMode::Fun,
+            120,
+            false,
+            false,
+            FunAmbientState::Active,
+            false,
+            false,
         );
-        pacer.set_occluded(true);
+        let mut now_ns = 0u64;
+        let mut renders = 0u64;
+        while now_ns < NS_PER_SEC {
+            if matches!(
+                pacer.poll_frame(now_ns, fun_active),
+                FrameAction::RenderNow { target_hz: 8, .. }
+            ) {
+                renders += 1;
+                assert!(pacer.finish_frame(now_ns + 1_000_000));
+            }
+            let delay = pacer
+                .next_timer_delay(now_ns + 1_000_000, fun_active, false, None, false)
+                .ok_or("visible Fun active must schedule next wake")?;
+            assert!(
+                delay >= Duration::from_millis(120) && delay <= Duration::from_millis(125),
+                "expected ~124ms one-shot delay for 8 Hz Fun active, got {delay:?}"
+            );
+            now_ns = now_ns + 1_000_000 + u64::try_from(delay.as_nanos()).unwrap_or(0);
+        }
+        assert_eq!(renders, 8, "1 second of 8 Hz Fun active must render 8 frames");
+        assert_eq!(pacer.metrics().presented_frames, 8);
+
+        // 2. Fun snoozing idle over 1 simulated second must render <= 2 frames (500 ms cadence).
+        let mut snooze_pacer = FramePacer::new(120, false);
+        let fun_snooze = compute_frame_demand(
+            DisplayMode::Fun,
+            120,
+            false,
+            false,
+            FunAmbientState::Snoozing,
+            false,
+            false,
+        );
+        let mut snooze_ns = 0u64;
+        let mut snooze_renders = 0u64;
+        while snooze_ns < NS_PER_SEC {
+            if matches!(
+                snooze_pacer.poll_frame(snooze_ns, fun_snooze),
+                FrameAction::RenderNow { target_hz: 2, .. }
+            ) {
+                snooze_renders += 1;
+                assert!(snooze_pacer.finish_frame(snooze_ns + 500_000));
+            }
+            let delay = snooze_pacer
+                .next_timer_delay(snooze_ns + 500_000, fun_snooze, false, None, false)
+                .ok_or("visible Fun snooze must schedule next wake")?;
+            assert!(
+                delay >= Duration::from_millis(495) && delay <= Duration::from_millis(500),
+                "expected ~500ms one-shot delay for 2 Hz snoozing, got {delay:?}"
+            );
+            snooze_ns = snooze_ns + 500_000 + u64::try_from(delay.as_nanos()).unwrap_or(0);
+        }
         assert_eq!(
-            pacer.poll_frame(
+            snooze_renders, 2,
+            "1 second of 2 Hz snoozing must render 2 frames"
+        );
+
+        // 3. Boring idle schedules 1 Hz slow poll, renders 0 frames, and wakes immediately on dirty.
+        let mut idle_pacer = FramePacer::new(120, false);
+        assert_eq!(
+            idle_pacer.poll_frame(1_000_000, ActivityDemand::Idle),
+            FrameAction::IdleSleep
+        );
+        assert_eq!(
+            idle_pacer.next_timer_delay(1_000_000, ActivityDemand::Idle, false, None, false),
+            Some(Duration::from_secs(1)),
+            "completely idle visible window must drop to 1 Hz slow poll"
+        );
+        assert_eq!(
+            idle_pacer.next_timer_delay(
                 50_000_000,
+                ActivityDemand::DiscreteDirty,
+                false,
+                None,
+                false
+            ),
+            Some(Duration::ZERO),
+            "dirty input at rest must wake immediately (0ms delay)"
+        );
+        assert!(matches!(
+            idle_pacer.poll_frame(50_000_000, ActivityDemand::DiscreteDirty),
+            FrameAction::RenderNow { .. }
+        ));
+        assert!(idle_pacer.finish_frame(50_500_000));
+        // Rapid dirty burst 1 ms later coalesces to next 120 Hz vblank (~7.3 ms) instead of double-rendering.
+        let coalesce = idle_pacer
+            .next_timer_delay(
+                51_000_000,
+                ActivityDemand::DiscreteDirty,
+                false,
+                None,
+                false,
+            )
+            .ok_or("visible dirty burst must schedule coalesced wake")?;
+        assert!(
+            coalesce >= Duration::from_millis(7) && coalesce <= Duration::from_millis(8),
+            "rapid dirty burst must coalesce to 120 Hz vblank, got {coalesce:?}"
+        );
+
+        // 4. Occluded window schedules None (0 Hz) and renders 0 frames even under fast_motion / burst.
+        idle_pacer.set_occluded(true);
+        assert_eq!(
+            idle_pacer.poll_frame(
+                100_000_000,
                 ActivityDemand::InteractiveStream { desired_hz: 120 }
             ),
             FrameAction::PausedOccluded
         );
+        assert_eq!(
+            idle_pacer.next_timer_delay(
+                100_000_000,
+                ActivityDemand::InteractiveStream { desired_hz: 120 },
+                true,
+                Some(50),
+                true,
+            ),
+            None,
+            "occluded window must schedule zero timers (0 Hz)"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn coalesced_click_burst_renders_once_and_records_pacer_metrics() -> Result<(), &'static str> {
+        let mut pacer = FramePacer::new_promotion();
+        // Simulate PointerDown + PointerClick arriving in the same run-loop turn while idle:
+        // both request a DiscreteDirty wake at t = 100ms, yielding identical 0ms delay so
+        // only one timer fires and only one frame renders.
+        let t_click_ns = 100_000_000;
+        let wake_down = pacer
+            .next_timer_delay(t_click_ns, ActivityDemand::DiscreteDirty, true, None, false)
+            .ok_or("PointerDown must schedule immediate wake")?;
+        let wake_click = pacer
+            .next_timer_delay(t_click_ns, ActivityDemand::DiscreteDirty, true, None, false)
+            .ok_or("PointerClick must coalesce onto the same wake")?;
+        assert_eq!(wake_down, Duration::ZERO);
+        assert_eq!(wake_click, Duration::ZERO);
+
+        // Single timer tick always polls the pacer (no `dirty || ...` short-circuit) and calls finish_frame.
+        let action = pacer.poll_frame(t_click_ns, ActivityDemand::DiscreteDirty);
+        assert!(matches!(
+            action,
+            FrameAction::RenderNow {
+                frame_seq: 1,
+                target_hz: 120,
+                ..
+            }
+        ));
+        assert!(pacer.finish_frame(t_click_ns + 1_000_000));
+        assert_eq!(pacer.metrics().presented_frames, 1);
+        assert_eq!(pacer.metrics().missed_deadlines, 0);
+
+        // Next idle poll during post-click PTY burst sees dirty=false -> IdleSleep (no second GPU render).
+        assert_eq!(
+            pacer.poll_frame(t_click_ns + 17_000_000, ActivityDemand::Idle),
+            FrameAction::IdleSleep
+        );
+        assert_eq!(pacer.metrics().presented_frames, 1);
+
+        // A slow dirty frame that exceeds its 8.33ms deadline accurately increments missed_deadlines.
+        let t_slow_ns = 200_000_000;
+        assert!(matches!(
+            pacer.poll_frame(t_slow_ns, ActivityDemand::DiscreteDirty),
+            FrameAction::RenderNow { frame_seq: 2, .. }
+        ));
+        assert!(!pacer.finish_frame(t_slow_ns + 12_000_000));
+        assert_eq!(pacer.metrics().presented_frames, 2);
+        assert_eq!(pacer.metrics().missed_deadlines, 1);
+        Ok(())
     }
 
     #[cfg(target_os = "macos")]
