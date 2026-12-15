@@ -21,6 +21,7 @@ serde.workspace = true
 serde_json.workspace = true
 
 [dev-dependencies]
+owo-test-support = { path = "../owo-test-support" }
 owo-hw-broker = { path = "../owo-hw-broker" }
 owod = { path = "../owod" }
 

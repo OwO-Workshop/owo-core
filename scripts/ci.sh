@@ -4,6 +4,7 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
 
+<<<<<<< HEAD
 echo "==> [1/8] cargo test --workspace --locked --all-features (control_parity runs once in Tier 5)"
 cargo test --workspace --exclude owo-mux --locked --all-features
 MUX_TESTS=()
@@ -26,6 +27,10 @@ if [ "${#MUX_TESTS[@]}" -eq 0 ]; then
 fi
 cargo test -p owo-mux --locked --all-features --lib --bins "${MUX_TESTS[@]}"
 cargo test -p owo-mux --locked --all-features --doc
+=======
+echo "==> [1/8] cargo test --workspace --locked --all-features (launchd state must not change)"
+bash scripts/launchd-snapshot.sh cargo test --workspace --locked --all-features
+>>>>>>> 8573f4c (wip: sandbox crate, manifests, snapshot script)
 
 echo "==> Tier 5 OwO Control audit and replay evidence"
 python3 -B scripts/test_companion_inventory.py
