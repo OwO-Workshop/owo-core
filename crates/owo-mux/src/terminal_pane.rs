@@ -19,7 +19,7 @@ use crate::left_rail::SessionLinkState;
 use crate::palette::ResolvedTheme;
 use crate::render_target::{
     classify_glyph_fallback, push_pixel_scrollbar, render_glyph_fallback, ColorRgba, GlyphFallback,
-    PixelScrollbarParams, Rect, RenderScene, SceneQuad, SceneText, TextAlign, Z_PANEL, Z_POPOVER,
+    PixelScrollbarParams, Rect, RenderScene, SceneQuad, SceneText, TextAlign, Z_PANEL,
     PIXEL_SCROLLBAR_WIDTH,
 };
 use crate::text_editor::{TextEditor, WrappedLayout};
@@ -31,29 +31,11 @@ pub const TELEMETRY_STRIP_HEIGHT: f64 = 30.0;
 /// Exact backdrop-visible vertical gap between `.v16-main.v16-frame` and `.v16-telemetry.v16-frame`.
 pub const TELEMETRY_STRIP_GAP: f64 = 8.0;
 
-/// Maximum retained composer history entries per terminal pane.
-const MAX_COMPOSER_HISTORY: usize = 256;
-
 /// Maximum retained OSC-8 hyperlink table entries per terminal screen.
 const MAX_HYPERLINKS: usize = 1_024;
 
 /// Maximum OSC payload byte length accepted by the incremental VT100 parser.
 const MAX_OSC_PAYLOAD_LEN: usize = 2_048;
-
-/// Built-in core v2 `/slash` command hints offered by the multi-line composer.
-const COMPOSER_SLASH_COMMANDS: [&str; 5] = ["/clear", "/help", "/reconnect", "/reset", "/status"];
-
-/// Short descriptions shown beside `/slash` popup candidates.
-fn slash_command_hint_desc(cmd: &str) -> &'static str {
-    match cmd {
-        "/clear" => "clear screen",
-        "/help" => "show shortcuts",
-        "/reconnect" => "reattach PTY",
-        "/reset" => "reset terminal",
-        "/status" => "session status",
-        _ => "",
-    }
-}
 
 /// Mouse button kinds encoded into VT100 (`?1000` / `?1006` SGR) mouse reports.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1745,13 +1727,6 @@ pub struct PtyStreamTerminal {
     screen: Vt100Screen,
     stream: Option<UnixStream>,
     link_state: SessionLinkState,
-    composer: TextEditor,
-    composer_focused: bool,
-    composer_history: Vec<String>,
-    composer_history_idx: Option<usize>,
-    composer_stashed_draft: Option<String>,
-    composer_slash_selected: usize,
-    composer_slash_dismissed: bool,
     last_resize: Option<ResizeRequest>,
     telemetry: TelemetryStripData,
     show_agent_gauges: bool,
@@ -1775,13 +1750,6 @@ impl PtyStreamTerminal {
             screen,
             stream: None,
             link_state: SessionLinkState::Connected,
-            composer: TextEditor::new(),
-            composer_focused: false,
-            composer_history: Vec::new(),
-            composer_history_idx: None,
-            composer_stashed_draft: None,
-            composer_slash_selected: 0,
-            composer_slash_dismissed: false,
             last_resize: None,
             telemetry: TelemetryStripData::default(),
             show_agent_gauges: false,
@@ -1803,13 +1771,6 @@ impl PtyStreamTerminal {
             screen,
             stream: None,
             link_state: SessionLinkState::Connected,
-            composer: TextEditor::new(),
-            composer_focused: false,
-            composer_history: Vec::new(),
-            composer_history_idx: None,
-            composer_stashed_draft: None,
-            composer_slash_selected: 0,
-            composer_slash_dismissed: false,
             last_resize: None,
             telemetry: TelemetryStripData::default(),
             show_agent_gauges: false,
@@ -1827,13 +1788,6 @@ impl PtyStreamTerminal {
             screen: Vt100Screen::default_80x24(),
             stream: None,
             link_state: SessionLinkState::Connected,
-            composer: TextEditor::new(),
-            composer_focused: false,
-            composer_history: Vec::new(),
-            composer_history_idx: None,
-            composer_stashed_draft: None,
-            composer_slash_selected: 0,
-            composer_slash_dismissed: false,
             last_resize: None,
             telemetry: TelemetryStripData::default(),
             show_agent_gauges: false,
@@ -1853,13 +1807,6 @@ impl PtyStreamTerminal {
             screen: Vt100Screen::new(cols, rows)?,
             stream: None,
             link_state: SessionLinkState::Connected,
-            composer: TextEditor::new(),
-            composer_focused: false,
-            composer_history: Vec::new(),
-            composer_history_idx: None,
-            composer_stashed_draft: None,
-            composer_slash_selected: 0,
-            composer_slash_dismissed: false,
             last_resize: None,
             telemetry: TelemetryStripData::default(),
             show_agent_gauges: false,
@@ -1879,7 +1826,7 @@ impl PtyStreamTerminal {
         self.session_id = next;
     }
 
-    /// Display name of the active session used in the composer placeholder.
+    /// Display name of the active session.
     #[must_use]
     pub fn session_name(&self) -> &str {
         if self.session_name.trim().is_empty() {
@@ -1889,7 +1836,7 @@ impl PtyStreamTerminal {
         }
     }
 
-    /// Sets the active session display name shown in the multi-line composer placeholder.
+    /// Sets the active session display name.
     pub fn set_session_name(&mut self, name: impl Into<String>) {
         self.session_name = name.into();
     }
@@ -1936,282 +1883,6 @@ impl PtyStreamTerminal {
 
     pub fn screen_mut(&mut self) -> &mut Vt100Screen {
         &mut self.screen
-    }
-
-    #[must_use]
-    pub const fn composer(&self) -> &TextEditor {
-        &self.composer
-    }
-
-    pub fn composer_mut(&mut self) -> &mut TextEditor {
-        &mut self.composer
-    }
-
-    #[must_use]
-    pub fn composer_draft(&self) -> &str {
-        self.composer.text()
-    }
-
-    /// Replaces the composer draft buffer, placing the cursor at the end and clearing history nav.
-    pub fn set_composer_draft(&mut self, draft: impl Into<String>) {
-        self.composer.set_text(draft);
-        self.composer_clear_history_nav();
-    }
-
-    #[must_use]
-    pub const fn composer_cursor(&self) -> usize {
-        self.composer.cursor()
-    }
-
-    pub fn set_composer_cursor(&mut self, byte_offset: usize) {
-        self.composer.set_cursor(byte_offset);
-    }
-
-    pub fn composer_move_left(&mut self) {
-        self.composer.move_left(false);
-    }
-
-    pub fn composer_move_right(&mut self) {
-        self.composer.move_right(false);
-    }
-
-    #[must_use]
-    pub const fn composer_focused(&self) -> bool {
-        self.composer_focused
-    }
-
-    pub fn set_composer_focused(&mut self, focused: bool) {
-        self.composer_focused = focused;
-    }
-
-    #[must_use]
-    pub fn composer_history(&self) -> &[String] {
-        &self.composer_history
-    }
-
-    /// Inserts a single character at the composer cursor, replacing any active selection.
-    pub fn composer_insert_char(&mut self, ch: char) {
-        self.composer.insert_char(ch);
-        self.composer_clear_history_nav();
-    }
-
-    /// Inserts a newline (`\n`) at the composer cursor (`Shift+Enter`).
-    pub fn composer_newline(&mut self) {
-        self.composer_insert_char('\n');
-    }
-
-    /// Inserts a 2-space indent at the composer cursor (`Tab`).
-    pub fn composer_insert_tab(&mut self) {
-        self.push_composer_text("  ");
-    }
-
-    /// Deletes the active selection or the UTF-8 character immediately before the cursor (`Backspace`).
-    pub fn composer_backspace(&mut self) {
-        if self.composer.backspace() {
-            self.composer_clear_history_nav();
-        }
-    }
-
-    /// Deletes the active selection or the UTF-8 character immediately after the cursor (`Delete`).
-    pub fn composer_delete_forward(&mut self) {
-        if self.composer.delete_forward() {
-            self.composer_clear_history_nav();
-        }
-    }
-
-    /// Deletes the active selection or the previous word (`Option+Backspace`).
-    pub fn composer_delete_word_backward(&mut self) {
-        if self.composer.delete_word_backward() {
-            self.composer_clear_history_nav();
-        }
-    }
-
-    /// Deletes the active selection or back to visual line start (`Cmd+Backspace`).
-    pub fn composer_delete_to_line_start(&mut self, max_cols: usize) {
-        if self.composer.delete_to_line_start(max_cols) {
-            self.composer_clear_history_nav();
-        }
-    }
-
-    /// Returns the currently selected composer text, if any (`Cmd+C`).
-    #[must_use]
-    pub fn composer_copy_selection(&self) -> Option<String> {
-        self.composer.selected_text().map(str::to_owned)
-    }
-
-    /// Cuts and returns the currently selected composer text, if any (`Cmd+X`).
-    pub fn composer_cut_selection(&mut self) -> Option<String> {
-        let cut = self.composer.cut_selection()?;
-        self.composer_clear_history_nav();
-        Some(cut)
-    }
-
-    /// Maps a logical viewport point inside the terminal pane to `(visual_row, visual_col, max_cols)`.
-    #[must_use]
-    pub fn composer_point_to_visual(&self, pane: Rect, pt: (f64, f64)) -> (usize, usize, usize) {
-        let (geom, layout) = composer_geometry_for_pane(pane, &self.composer);
-        let rel_row = if pt.1 <= geom.text_y {
-            0
-        } else {
-            ((pt.1 - geom.text_y) / COMPOSER_LINE_HEIGHT).floor() as usize
-        };
-        let vis_row = (geom.start_row + rel_row).min(layout.line_count().saturating_sub(1));
-        let vis_col = if pt.0 <= geom.text_x {
-            0
-        } else {
-            ((pt.0 - geom.text_x) / COMPOSER_CELL_WIDTH).round() as usize
-        };
-        (vis_row, vis_col, geom.max_cols)
-    }
-
-    /// Submits the current non-blank composer draft (`Enter`), pushing it into `composer_history`.
-    /// Returns `None` without modifying history when the draft is empty or whitespace-only.
-    pub fn composer_submit(&mut self) -> Option<String> {
-        if self.composer.text().trim().is_empty() {
-            return None;
-        }
-        let submitted = self.composer.take_text();
-        self.composer_clear_history_nav();
-        if self.composer_history.len() >= MAX_COMPOSER_HISTORY {
-            self.composer_history.remove(0);
-        }
-        self.composer_history.push(submitted.clone());
-        Some(submitted)
-    }
-
-    /// Recalls the previous entry in `composer_history` (`Up`), stashing any live draft first.
-    pub fn composer_history_prev(&mut self) -> bool {
-        if self.composer_history.is_empty() {
-            return false;
-        }
-        let next_idx = match self.composer_history_idx {
-            None => {
-                self.composer_stashed_draft = Some(self.composer.text().to_owned());
-                self.composer_history.len() - 1
-            }
-            Some(0) => return false,
-            Some(idx) => idx - 1,
-        };
-        if let Some(entry) = self.composer_history.get(next_idx).cloned() {
-            self.composer_history_idx = Some(next_idx);
-            self.composer.set_text(entry);
-            return true;
-        }
-        false
-    }
-
-    /// Moves forward in `composer_history` (`Down`), restoring the stashed live draft past the end.
-    pub fn composer_history_next(&mut self) -> bool {
-        let Some(idx) = self.composer_history_idx else {
-            return false;
-        };
-        let next_idx = idx + 1;
-        if let Some(entry) = self.composer_history.get(next_idx).cloned() {
-            self.composer_history_idx = Some(next_idx);
-            self.composer.set_text(entry);
-        } else {
-            self.composer_history_idx = None;
-            let restored = self.composer_stashed_draft.take().unwrap_or_default();
-            self.composer.set_text(restored);
-        }
-        true
-    }
-
-    /// Returns matching built-in `/slash` command hints when the composer starts with `/`.
-    #[must_use]
-    pub fn composer_slash_hints(&self) -> Vec<&'static str> {
-        let trimmed = self.composer.text().trim_start();
-        if !trimmed.starts_with('/') || trimmed.contains(['\n', '\r', ' ']) {
-            return Vec::new();
-        }
-        let lower = trimmed.to_ascii_lowercase();
-        COMPOSER_SLASH_COMMANDS
-            .iter()
-            .copied()
-            .filter(|cmd| cmd.starts_with(lower.as_str()))
-            .collect()
-    }
-
-    /// Returns `true` when the `/slash` autocomplete popup should be rendered above the composer.
-    #[must_use]
-    pub fn composer_slash_popup_visible(&self) -> bool {
-        self.composer_focused
-            && !self.composer_slash_dismissed
-            && !self.composer_slash_hints().is_empty()
-    }
-
-    /// Currently highlighted index inside [`Self::composer_slash_hints`].
-    #[must_use]
-    pub fn composer_slash_selected(&self) -> usize {
-        let hints = self.composer_slash_hints();
-        if hints.is_empty() {
-            0
-        } else {
-            self.composer_slash_selected.min(hints.len() - 1)
-        }
-    }
-
-    /// Steps the highlighted `/slash` popup candidate by `delta` (`-1` up, `+1` down).
-    pub fn composer_slash_step(&mut self, delta: isize) -> bool {
-        let hints = self.composer_slash_hints();
-        if !self.composer_slash_popup_visible() || hints.is_empty() {
-            return false;
-        }
-        let len = hints.len() as isize;
-        let cur = self.composer_slash_selected.min(hints.len() - 1) as isize;
-        self.composer_slash_selected = (cur + delta).rem_euclid(len) as usize;
-        true
-    }
-
-    /// Dismisses the `/slash` popup until the next composer text edit.
-    pub fn dismiss_composer_slash_popup(&mut self) -> bool {
-        if self.composer_slash_popup_visible() {
-            self.composer_slash_dismissed = true;
-            true
-        } else {
-            false
-        }
-    }
-
-    /// Completes the selected (or explicit `index`) `/slash` hint into the composer buffer.
-    pub fn composer_apply_slash_hint(&mut self, index: Option<usize>) -> Option<&'static str> {
-        let hints = self.composer_slash_hints();
-        if hints.is_empty() {
-            return None;
-        }
-        let idx = index
-            .unwrap_or(self.composer_slash_selected)
-            .min(hints.len() - 1);
-        let cmd = *hints.get(idx)?;
-        self.composer.set_text(cmd);
-        self.composer_clear_history_nav();
-        self.composer_slash_selected = 0;
-        self.composer_slash_dismissed = true;
-        Some(cmd)
-    }
-
-    pub fn push_composer_text(&mut self, text: &str) {
-        if text.is_empty() && !self.composer.has_selection() {
-            return;
-        }
-        self.composer.insert_str(text);
-        self.composer_clear_history_nav();
-    }
-
-    pub fn pop_composer_char(&mut self) {
-        self.composer_backspace();
-    }
-
-    pub fn take_composer_draft(&mut self) -> String {
-        self.composer_clear_history_nav();
-        self.composer.take_text()
-    }
-
-    fn composer_clear_history_nav(&mut self) {
-        self.composer_history_idx = None;
-        self.composer_stashed_draft = None;
-        self.composer_slash_selected = 0;
-        self.composer_slash_dismissed = false;
     }
 
     #[must_use]
@@ -2301,12 +1972,7 @@ impl PtyStreamTerminal {
             return None;
         }
         let pane = sanitize_pane(pane);
-        let (comp_geom, _) = composer_geometry_for_pane(pane, &self.composer);
-        let vp = terminal_viewport_layout(
-            pane,
-            comp_geom.composer_rect,
-            self.is_offline_banner_visible(),
-        );
+        let vp = terminal_viewport_layout(pane, self.is_offline_banner_visible());
         let content = vp.grid_content_rect;
         let grid_x = content.x + TERM_PAD_X;
         let grid_y = content.y + TERM_PAD_Y;
@@ -2498,7 +2164,7 @@ impl PtyStreamTerminal {
         scene.quads
     }
 
-    /// Appends the full Variant `#16` Center Terminal, Multi-Line Composer, and `#v16Telemetry`
+    /// Appends the full Variant `#16` Center Terminal and `#v16Telemetry`
     /// Strip scene: flush `.v16-main.v16-frame`, `8px` backdrop-visible gap, and flush `30px`
     /// `.v16-telemetry.v16-frame` with 6 agent gauges or 3 shell gauges.
     // Pre-existing 8-parameter public signature locked for shell.rs compatibility.
@@ -2516,7 +2182,7 @@ impl PtyStreamTerminal {
         self.append_terminal_scene_with_focus(
             Rect::new(x, y, width, height),
             theme,
-            !self.composer_focused,
+            true,
             scene,
             hit_rects,
         );
@@ -2528,16 +2194,16 @@ impl PtyStreamTerminal {
         self.telemetry.link_offline || self.link_state != SessionLinkState::Connected
     }
 
-    /// Computes the exact VT100 `(cols, rows)` fitting `pane_rect` for this terminal's current
-    /// composer height and offline banner visibility.
+    /// Computes the exact VT100 `(cols, rows)` fitting `pane_rect` for this terminal's
+    /// current offline banner visibility.
     #[must_use]
     pub fn grid_for_pane(&self, pane_rect: Rect) -> (u16, u16) {
-        terminal_grid_for_pane(pane_rect, &self.composer, self.is_offline_banner_visible())
+        terminal_grid_for_pane(pane_rect, self.is_offline_banner_visible())
     }
 
     /// Appends the center terminal scene with explicit viewport focus state so callers can
     /// render a solid cursor + subtle active viewport border when driving the PTY directly,
-    /// or a hollow outline cursor when composer, sidebars, or overlays hold keyboard focus.
+    /// or a hollow outline cursor when sidebars or overlays hold keyboard focus.
     pub fn append_terminal_scene_with_focus(
         &self,
         pane_rect: Rect,
@@ -2552,7 +2218,6 @@ impl PtyStreamTerminal {
         if pane.width <= 0.0 || pane.height <= 0.0 {
             return;
         }
-        let viewport_focused = viewport_focused && !self.composer_focused;
         let main_rect = main_frame_rect(pane);
         let tele_rect = telemetry_frame_rect(pane);
 
@@ -2579,9 +2244,8 @@ impl PtyStreamTerminal {
             .with_z_layer(Z_PANEL);
             scene.push_quad(main_frame);
 
-            let (comp_geom, comp_layout) = composer_geometry_for_pane(pane, &self.composer);
             let show_offline = self.is_offline_banner_visible();
-            let vp = terminal_viewport_layout(pane, comp_geom.composer_rect, show_offline);
+            let vp = terminal_viewport_layout(pane, show_offline);
             let viewport_rect = vp.viewport_rect;
 
             hit_rects.push(LayoutRect {
@@ -2658,16 +2322,6 @@ impl PtyStreamTerminal {
                     );
                 }
             }
-
-            append_composer(
-                self,
-                &comp_geom,
-                &comp_layout,
-                main_rect,
-                theme,
-                scene,
-                hit_rects,
-            );
         }
 
         append_telemetry_strip(
@@ -2715,20 +2369,11 @@ fn offline_banner_height(show_offline: bool, content_w: f64, viewport_inner_h: f
     }
 }
 
-fn terminal_viewport_layout(
-    pane: Rect,
-    composer_rect: Rect,
-    show_offline: bool,
-) -> TerminalViewportLayout {
+fn terminal_viewport_layout(pane: Rect, show_offline: bool) -> TerminalViewportLayout {
     let main_rect = main_frame_rect(pane);
-    let viewport_rect = Rect::new(
-        main_rect.x,
-        main_rect.y,
-        main_rect.width,
-        (composer_rect.y - main_rect.y).max(0.0),
-    );
+    let viewport_rect = main_rect;
     let content_w = (viewport_rect.width - FRAME_CONTENT_INSET * 2.0).max(0.0);
-    let viewport_inner_h = (viewport_rect.height - FRAME_CONTENT_INSET).max(0.0);
+    let viewport_inner_h = (viewport_rect.height - FRAME_CONTENT_INSET * 2.0).max(0.0);
     let banner_rect = Rect::new(
         viewport_rect.x + FRAME_CONTENT_INSET,
         viewport_rect.y + FRAME_CONTENT_INSET,
@@ -2752,13 +2397,11 @@ fn terminal_viewport_layout(
 
 /// Computes the exact VT100 `(cols, rows)` that fit inside `pane` without clipping
 /// at the renderer's `21.0px` line height (`TERM_LINE_HEIGHT`), accounting for the
-/// telemetry strip, dynamic multi-line composer height, frame inset, offline banner,
-/// and terminal grid padding.
+/// telemetry strip, frame inset, offline banner, and terminal grid padding.
 #[must_use]
-pub fn terminal_grid_for_pane(pane: Rect, composer: &TextEditor, show_offline: bool) -> (u16, u16) {
+pub fn terminal_grid_for_pane(pane: Rect, show_offline: bool) -> (u16, u16) {
     let pane = sanitize_pane(pane);
-    let (comp_geom, _) = composer_geometry_for_pane(pane, composer);
-    let vp = terminal_viewport_layout(pane, comp_geom.composer_rect, show_offline);
+    let vp = terminal_viewport_layout(pane, show_offline);
     let content = vp.grid_content_rect;
     let grid_x = content.x + TERM_PAD_X;
     let grid_y = content.y + TERM_PAD_Y;
@@ -2781,111 +2424,6 @@ pub fn terminal_grid_for_pane(pane: Rect, composer: &TextEditor, show_offline: b
     }
 
     (cols.max(1) as u16, rows.max(1) as u16)
-}
-
-const COMPOSER_FONT_SIZE: f64 = 12.0;
-pub const COMPOSER_LINE_HEIGHT: f64 = 18.0;
-// Exact `0xProto` monospace advance (`620 / 1000` em * `12.0px`) for live caret & hit-test placement.
-pub const COMPOSER_CELL_WIDTH: f64 = 7.44;
-const COMPOSER_MIN_LINES: usize = 2;
-const COMPOSER_MAX_LINES: usize = 4;
-const COMPOSER_DIVIDER_H: f64 = 2.0;
-const COMPOSER_PAD_X: f64 = 10.0;
-const COMPOSER_PAD_Y: f64 = 8.0;
-const TEXTAREA_BORDER: f64 = 2.0;
-const TEXTAREA_PAD_X: f64 = 10.0;
-const TEXTAREA_PAD_Y: f64 = 8.0;
-
-/// Single source of truth for composer textarea coordinates, column budget, and visible scroll slice.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct ComposerTextGeometry {
-    pub composer_rect: Rect,
-    pub textarea_rect: Rect,
-    pub text_x: f64,
-    pub text_y: f64,
-    pub text_w: f64,
-    pub text_bottom: f64,
-    pub max_cols: usize,
-    pub start_row: usize,
-    pub end_row: usize,
-}
-
-/// Computes the exact monospace column budget of the composer textarea for a given `main_width`.
-#[must_use]
-pub fn composer_max_cols_for_width(main_width: f64) -> usize {
-    let ta_w = (main_width - 4.0 - COMPOSER_PAD_X * 2.0).max(0.0);
-    let text_w = (ta_w - (TEXTAREA_BORDER + TEXTAREA_PAD_X) * 2.0).max(0.0);
-    ((text_w / COMPOSER_CELL_WIDTH).floor() as usize).max(1)
-}
-
-fn composer_height_for_lines(is_empty: bool, wrapped_lines: usize, main_height: f64) -> f64 {
-    let line_count = if is_empty {
-        COMPOSER_MIN_LINES
-    } else {
-        wrapped_lines.clamp(COMPOSER_MIN_LINES, COMPOSER_MAX_LINES)
-    };
-    let desired = COMPOSER_DIVIDER_H
-        + COMPOSER_PAD_Y * 2.0
-        + TEXTAREA_BORDER * 2.0
-        + TEXTAREA_PAD_Y * 2.0
-        + (line_count as f64) * COMPOSER_LINE_HEIGHT
-        + 2.0;
-    let available = (main_height - 4.0).max(0.0);
-    let max_h = (available * 0.45).max(36.0).min(available);
-    desired.min(max_h)
-}
-
-/// Computes shared composer geometry and wrapped layout for both rendering and pointer hit-testing.
-#[must_use]
-pub fn composer_geometry_for_pane(
-    pane: Rect,
-    composer: &TextEditor,
-) -> (ComposerTextGeometry, WrappedLayout) {
-    let main_rect = main_frame_rect(pane);
-    let max_cols = composer_max_cols_for_width(main_rect.width);
-    let layout = composer.layout(max_cols);
-    let composer_h =
-        composer_height_for_lines(composer.is_empty(), layout.line_count(), main_rect.height);
-    let composer_top = (main_rect.bottom() - composer_h).max(main_rect.y);
-    let composer_rect = Rect::new(
-        main_rect.x,
-        composer_top,
-        main_rect.width,
-        (main_rect.bottom() - composer_top).max(0.0),
-    );
-    let comp_fill_y = composer_rect.y + COMPOSER_DIVIDER_H;
-    let ta_x = main_rect.x + 2.0 + COMPOSER_PAD_X;
-    let ta_y = comp_fill_y + COMPOSER_PAD_Y;
-    let ta_w = (main_rect.width - 4.0 - COMPOSER_PAD_X * 2.0).max(0.0);
-    let ta_h = (main_rect.bottom() - 2.0 - COMPOSER_PAD_Y - ta_y).max(0.0);
-    let text_x = ta_x + TEXTAREA_BORDER + TEXTAREA_PAD_X;
-    let text_y = ta_y + TEXTAREA_BORDER + TEXTAREA_PAD_Y;
-    let text_w = (ta_w - (TEXTAREA_BORDER + TEXTAREA_PAD_X) * 2.0).max(0.0);
-    let text_bottom = ta_y + ta_h - TEXTAREA_BORDER;
-
-    let total_lines = layout.line_count();
-    let (caret_row, _) = layout.byte_to_visual(composer.cursor());
-    let end_row = if total_lines <= COMPOSER_MAX_LINES {
-        total_lines
-    } else {
-        (caret_row + 1).max(COMPOSER_MAX_LINES).min(total_lines)
-    };
-    let start_row = end_row.saturating_sub(COMPOSER_MAX_LINES);
-
-    (
-        ComposerTextGeometry {
-            composer_rect,
-            textarea_rect: Rect::new(ta_x, ta_y, ta_w, ta_h),
-            text_x,
-            text_y,
-            text_w,
-            text_bottom,
-            max_cols,
-            start_row,
-            end_row,
-        },
-        layout,
-    )
 }
 
 fn append_offline_banner(
@@ -3385,308 +2923,6 @@ fn append_vt100_grid(
                 t.accent,
                 viewport_focused,
             );
-        }
-    }
-}
-
-fn append_composer(
-    term: &PtyStreamTerminal,
-    geom: &ComposerTextGeometry,
-    layout: &WrappedLayout,
-    main_rect: Rect,
-    theme: &ResolvedTheme,
-    scene: &mut RenderScene,
-    hit_rects: &mut Vec<LayoutRect>,
-) {
-    let t = &theme.tokens;
-    let is_fun = theme.mode == DisplayMode::Fun;
-    let composer_rect = geom.composer_rect;
-    let frame_inset = if is_fun { 2.0 } else { 1.0 };
-    let inner_x = main_rect.x + frame_inset;
-    let inner_w = (main_rect.width - frame_inset * 2.0).max(0.0);
-
-    // Export layout-invariant hit_rect covering the entire composer region inside .v16-main (§3.4).
-    if composer_rect.height > 0.0 {
-        hit_rects.push(LayoutRect {
-            id: "terminal_composer".into(),
-            x: composer_rect.x,
-            y: composer_rect.y,
-            width: composer_rect.width,
-            height: composer_rect.height,
-            kind: Some("composer".into()),
-            extra: serde_json::Map::new(),
-        });
-    }
-
-    if composer_rect.height < COMPOSER_DIVIDER_H + frame_inset || inner_w <= 0.0 {
-        return;
-    }
-
-    // Flush 2px solid theme.tokens.border horizontal divider.
-    scene.push_quad(
-        SceneQuad::new(
-            "terminal_composer_divider",
-            "decoration",
-            inner_x,
-            composer_rect.y,
-            inner_w,
-            COMPOSER_DIVIDER_H,
-            t.border,
-        )
-        .with_z_layer(Z_PANEL),
-    );
-
-    // Multi-line composer container (`panel_2`, flush inside .v16-main outer border).
-    let comp_fill_y = composer_rect.y + COMPOSER_DIVIDER_H;
-    let comp_fill_h = (main_rect.bottom() - frame_inset - comp_fill_y).max(0.0);
-    if comp_fill_h <= 0.0 {
-        return;
-    }
-    scene.push_quad(
-        SceneQuad::new(
-            "terminal_composer",
-            "composer",
-            inner_x,
-            comp_fill_y,
-            inner_w,
-            comp_fill_h,
-            t.panel_2,
-        )
-        .with_z_layer(Z_PANEL),
-    );
-
-    // Inner recessed textarea frame (`8px 10px` padding, `2px solid` border, `theme.tokens.bg` fill).
-    let Rect {
-        x: ta_x,
-        y: ta_y,
-        width: ta_w,
-        height: ta_h,
-    } = geom.textarea_rect;
-    if ta_w < 16.0 || ta_h < 16.0 {
-        return;
-    }
-    let ta_border = if term.composer_focused {
-        t.accent
-    } else {
-        t.border
-    };
-    scene.push_quad(
-        SceneQuad::new(
-            "terminal_composer_input",
-            "decoration",
-            ta_x,
-            ta_y,
-            ta_w,
-            ta_h,
-            t.bg,
-        )
-        .with_border(ta_border, TEXTAREA_BORDER)
-        .with_z_layer(Z_PANEL),
-    );
-
-    let text_x = geom.text_x;
-    let text_y = geom.text_y;
-    let text_w = geom.text_w;
-    let text_bottom = geom.text_bottom;
-    if text_w < 8.0 || text_y + 10.0 > text_bottom {
-        return;
-    }
-    let text_right = text_x + text_w;
-
-    if term.composer.is_empty() {
-        scene.push_text(SceneText {
-            id: "terminal_composer_text".into(),
-            x: text_x,
-            y: text_y,
-            width: text_w,
-            height: COMPOSER_LINE_HEIGHT,
-            text: format!(
-                "Type command or multi-line prompt for {}...",
-                term.session_name()
-            ),
-            font_size: COMPOSER_FONT_SIZE,
-            bold: false,
-            color: t.muted,
-            align: TextAlign::Left,
-            z_layer: Z_PANEL,
-        });
-        if term.composer_focused {
-            scene.push_quad(
-                SceneQuad::new(
-                    "terminal_composer_caret",
-                    "decoration",
-                    text_x,
-                    text_y + 1.5,
-                    2.0,
-                    15.0,
-                    t.accent,
-                )
-                .with_z_layer(Z_PANEL),
-            );
-        }
-        return;
-    }
-
-    let start_row = geom.start_row;
-    let end_row = geom.end_row;
-
-    // Crisp selection highlight quads behind selected visual spans.
-    if let Some(sel_range) = term.composer.selection_range() {
-        let sel_color = ColorRgba::rgba(t.accent.r, t.accent.g, t.accent.b, 90);
-        for (vrow, start_col, end_col) in layout.selection_spans(sel_range) {
-            if vrow < start_row || vrow >= end_row || end_col <= start_col {
-                continue;
-            }
-            let vis_idx = vrow - start_row;
-            let sel_y = text_y + (vis_idx as f64) * COMPOSER_LINE_HEIGHT + 1.0;
-            if sel_y + 10.0 > text_bottom {
-                break;
-            }
-            let sel_x = text_x + (start_col as f64) * COMPOSER_CELL_WIDTH;
-            let sel_w = (((end_col - start_col) as f64) * COMPOSER_CELL_WIDTH)
-                .min((text_right - sel_x).max(0.0));
-            let sel_h = (COMPOSER_LINE_HEIGHT - 2.0).min((text_bottom - sel_y).max(0.0));
-            if sel_w > 0.0 && sel_h > 0.0 {
-                scene.push_quad(
-                    SceneQuad::new(
-                        format!("terminal_composer_sel_{vis_idx}"),
-                        "decoration",
-                        sel_x,
-                        sel_y,
-                        sel_w,
-                        sel_h,
-                        sel_color,
-                    )
-                    .with_z_layer(Z_PANEL),
-                );
-            }
-        }
-    }
-
-    let visible = layout.lines().get(start_row..end_row).unwrap_or_default();
-    for (idx, line) in visible.iter().enumerate() {
-        let line_y = text_y + (idx as f64) * COMPOSER_LINE_HEIGHT;
-        if line_y + 10.0 > text_bottom {
-            break;
-        }
-        scene.push_text(SceneText {
-            id: if idx == 0 {
-                "terminal_composer_text".into()
-            } else {
-                format!("terminal_composer_text_{idx}")
-            },
-            x: text_x,
-            y: line_y,
-            width: text_w,
-            height: COMPOSER_LINE_HEIGHT,
-            text: line.display.clone(),
-            font_size: COMPOSER_FONT_SIZE,
-            bold: false,
-            color: t.text,
-            align: TextAlign::Left,
-            z_layer: Z_PANEL,
-        });
-    }
-
-    // Live caret placed at exact wrapped `(visual_row, visual_col)` only while composer has focus.
-    if term.composer_focused {
-        let (caret_row, caret_col) = layout.byte_to_visual(term.composer.cursor());
-        let visible_caret_row = caret_row
-            .saturating_sub(start_row)
-            .min(COMPOSER_MAX_LINES - 1);
-        let caret_x =
-            (text_x + (caret_col as f64) * COMPOSER_CELL_WIDTH).min((text_right - 2.0).max(text_x));
-        let caret_y = text_y + (visible_caret_row as f64) * COMPOSER_LINE_HEIGHT + 1.5;
-        if caret_y + 12.0 <= text_bottom {
-            scene.push_quad(
-                SceneQuad::new(
-                    "terminal_composer_caret",
-                    "decoration",
-                    caret_x,
-                    caret_y,
-                    2.0,
-                    15.0,
-                    t.accent,
-                )
-                .with_z_layer(Z_PANEL),
-            );
-        }
-    }
-
-    // `/slash` command autocomplete popup anchored directly above the composer textarea.
-    if term.composer_slash_popup_visible() {
-        let hints = term.composer_slash_hints();
-        if !hints.is_empty() {
-            let selected = term.composer_slash_selected();
-            let row_h = 22.0;
-            let pad = 4.0;
-            let popup_w = 248.0_f64.min(ta_w.max(120.0));
-            let popup_h = pad * 2.0 + (hints.len() as f64) * row_h;
-            let popup_x = ta_x;
-            let popup_y = (composer_rect.y - popup_h - 4.0).max(main_rect.y + 4.0);
-            scene.push_quad(
-                SceneQuad::new(
-                    "composer_slash_popup",
-                    "popover",
-                    popup_x,
-                    popup_y,
-                    popup_w,
-                    popup_h,
-                    t.panel,
-                )
-                .with_border(t.accent, 2.0)
-                .with_z_layer(Z_POPOVER),
-            );
-            for (idx, cmd) in hints.iter().enumerate() {
-                let ry = popup_y + pad + (idx as f64) * row_h;
-                let is_sel = idx == selected;
-                let mut row_quad = SceneQuad::new(
-                    format!("composer_slash_opt_{idx}"),
-                    "button",
-                    popup_x + pad,
-                    ry,
-                    (popup_w - pad * 2.0).max(20.0),
-                    row_h - 2.0,
-                    if is_sel { t.panel_2 } else { t.bg },
-                )
-                .with_z_layer(Z_POPOVER);
-                if is_sel {
-                    row_quad = row_quad.with_border(t.accent, 1.0);
-                }
-                hit_rects.push(row_quad.to_layout_rect());
-                scene.push_quad(row_quad);
-
-                let label_w = (popup_w - pad * 2.0 - 16.0).max(20.0);
-                scene.push_text(SceneText {
-                    id: format!("composer_slash_opt_{idx}_txt"),
-                    x: popup_x + pad + 8.0,
-                    y: ry + 2.0,
-                    width: label_w,
-                    height: row_h - 4.0,
-                    text: (*cmd).to_owned(),
-                    font_size: 11.0,
-                    bold: is_sel,
-                    color: if is_sel { t.accent } else { t.text },
-                    align: TextAlign::Left,
-                    z_layer: Z_POPOVER,
-                });
-                let desc = slash_command_hint_desc(cmd);
-                if !desc.is_empty() && popup_w >= 180.0 {
-                    scene.push_text(SceneText {
-                        id: format!("composer_slash_opt_{idx}_desc"),
-                        x: popup_x + pad + 8.0,
-                        y: ry + 2.0,
-                        width: label_w,
-                        height: row_h - 4.0,
-                        text: desc.to_owned(),
-                        font_size: 9.5,
-                        bold: false,
-                        color: t.muted,
-                        align: TextAlign::Right,
-                        z_layer: Z_POPOVER,
-                    });
-                }
-            }
         }
     }
 }
@@ -4221,106 +3457,110 @@ mod tests {
             Rect::new(304.0, 68.0, 952.0, 720.0), // 1280x800 right panel closed
             Rect::new(304.0, 68.0, 624.0, 640.0), // 1280x720 right panel open
         ];
-        let composer_samples = [
-            "",
-            "line1\nline2",
-            "line1\nline2\nline3",
-            "line1\nline2\nline3\nline4",
-            "line1\nline2\nline3\nline4\nline5",
-        ];
-
         for pane in panes {
-            for draft in composer_samples {
-                for show_offline in [false, true] {
-                    let mut term = PtyStreamTerminal::default_empty_80x24("grid-check");
-                    if !draft.is_empty() {
-                        term.push_composer_text(draft);
-                    }
-                    let mut tele = *term.telemetry();
-                    tele.link_offline = show_offline;
-                    term.set_telemetry(tele);
+            for show_offline in [false, true] {
+                let mut term = PtyStreamTerminal::default_empty_80x24("grid-check");
+                let mut tele = *term.telemetry();
+                tele.link_offline = show_offline;
+                term.set_telemetry(tele);
 
-                    let (cols, rows) = term.grid_for_pane(pane);
-                    assert_eq!(
-                        (cols, rows),
-                        terminal_grid_for_pane(pane, term.composer(), show_offline)
-                    );
-                    let _ = term.resize(cols, rows)?;
+                let (cols, rows) = term.grid_for_pane(pane);
+                assert_eq!((cols, rows), terminal_grid_for_pane(pane, show_offline));
+                let _ = term.resize(cols, rows)?;
 
-                    let last_row = rows.saturating_sub(1);
-                    let marker = "ROW_END";
-                    let seq = format!("\x1b[2J\x1b[{rows};1H{marker}\x1b[{rows};{cols}H");
-                    term.screen_mut().feed_bytes(seq.as_bytes());
+                let last_row = rows.saturating_sub(1);
+                let marker = "ROW_END";
+                let seq = format!("\x1b[2J\x1b[{rows};1H{marker}\x1b[{rows};{cols}H");
+                term.screen_mut().feed_bytes(seq.as_bytes());
 
-                    let mut scene = RenderScene::new(
-                        1_440,
-                        900,
-                        1.0,
-                        theme.tokens.bg,
-                        theme.skin.clone(),
-                        theme.mode,
-                    );
-                    let mut hit_rects = Vec::new();
-                    term.append_terminal_scene_with_focus(
-                        pane,
-                        &theme,
-                        true,
-                        &mut scene,
-                        &mut hit_rects,
-                    );
+                let mut scene = RenderScene::new(
+                    1_440,
+                    900,
+                    1.0,
+                    theme.tokens.bg,
+                    theme.skin.clone(),
+                    theme.mode,
+                );
+                let mut hit_rects = Vec::new();
+                term.append_terminal_scene_with_focus(
+                    pane,
+                    &theme,
+                    true,
+                    &mut scene,
+                    &mut hit_rects,
+                );
 
-                    let vp = hit_rects.iter().find(|r| r.id == "terminal_viewport");
-                    assert!(vp.is_some(), "missing terminal_viewport hit rect");
-                    let expected_id = format!("term_run_{last_row}_0");
-                    let row_node = scene
-                        .texts
+                assert!(
+                    !hit_rects
                         .iter()
-                        .find(|t| t.id == expected_id && t.text.contains(marker));
+                        .any(|r| r.id.starts_with("terminal_composer")),
+                    "removed terminal_composer must not appear in hit_rects"
+                );
+                assert!(
+                    !scene
+                        .quads
+                        .iter()
+                        .any(|q| q.id.starts_with("terminal_composer")),
+                    "removed terminal_composer must not appear in scene quads"
+                );
+                let main_rect = main_frame_rect(pane);
+                let vp = hit_rects.iter().find(|r| r.id == "terminal_viewport");
+                assert!(vp.is_some(), "missing terminal_viewport hit rect");
+                if let Some(vp) = vp {
+                    assert!((vp.x - main_rect.x).abs() < 0.01);
+                    assert!((vp.y - main_rect.y).abs() < 0.01);
+                    assert!((vp.width - main_rect.width).abs() < 0.01);
+                    assert!((vp.height - main_rect.height).abs() < 0.01);
+                }
+                let expected_id = format!("term_run_{last_row}_0");
+                let row_node = scene
+                    .texts
+                    .iter()
+                    .find(|t| t.id == expected_id && t.text.contains(marker));
+                assert!(
+                    row_node.is_some(),
+                    "row {last_row} clipped for pane={pane:?} offline={show_offline} grid={cols}x{rows}"
+                );
+                if let (Some(node), Some(vp)) = (row_node, vp) {
                     assert!(
-                        row_node.is_some(),
-                        "row {last_row} clipped for pane={pane:?} draft={draft:?} offline={show_offline} grid={cols}x{rows}"
-                    );
-                    if let (Some(node), Some(vp)) = (row_node, vp) {
-                        assert!(
-                            node.y >= vp.y && node.y + node.height <= vp.y + vp.height,
-                            "row {last_row} outside terminal_viewport for pane={pane:?}"
-                        );
-                    }
-                    let cursor = scene.quads.iter().find(|q| q.id == "terminal_cursor");
-                    assert!(
-                        cursor.is_some(),
-                        "cursor at ({last_row}, {}) clipped for pane={pane:?} draft={draft:?} offline={show_offline}",
-                        cols.saturating_sub(1)
-                    );
-
-                    // Verify `rows` is the exact maximum: row index `rows` must NOT render.
-                    let _ = term.resize(cols, rows + 1)?;
-                    let extra_seq = format!("\x1b[2J\x1b[{};1HEXTRA_ROW", rows + 1);
-                    term.screen_mut().feed_bytes(extra_seq.as_bytes());
-                    let mut extra_scene = RenderScene::new(
-                        1_440,
-                        900,
-                        1.0,
-                        theme.tokens.bg,
-                        theme.skin.clone(),
-                        theme.mode,
-                    );
-                    let mut extra_hits = Vec::new();
-                    term.append_terminal_scene_with_focus(
-                        pane,
-                        &theme,
-                        true,
-                        &mut extra_scene,
-                        &mut extra_hits,
-                    );
-                    assert!(
-                        !extra_scene
-                            .texts
-                            .iter()
-                            .any(|t| t.text.contains("EXTRA_ROW")),
-                        "row {rows} unexpectedly fit for pane={pane:?} draft={draft:?} offline={show_offline}"
+                        node.y >= vp.y && node.y + node.height <= vp.y + vp.height,
+                        "row {last_row} outside terminal_viewport for pane={pane:?}"
                     );
                 }
+                let cursor = scene.quads.iter().find(|q| q.id == "terminal_cursor");
+                assert!(
+                    cursor.is_some(),
+                    "cursor at ({last_row}, {}) clipped for pane={pane:?} offline={show_offline}",
+                    cols.saturating_sub(1)
+                );
+
+                // Verify `rows` is the exact maximum: row index `rows` must NOT render.
+                let _ = term.resize(cols, rows + 1)?;
+                let extra_seq = format!("\x1b[2J\x1b[{};1HEXTRA_ROW", rows + 1);
+                term.screen_mut().feed_bytes(extra_seq.as_bytes());
+                let mut extra_scene = RenderScene::new(
+                    1_440,
+                    900,
+                    1.0,
+                    theme.tokens.bg,
+                    theme.skin.clone(),
+                    theme.mode,
+                );
+                let mut extra_hits = Vec::new();
+                term.append_terminal_scene_with_focus(
+                    pane,
+                    &theme,
+                    true,
+                    &mut extra_scene,
+                    &mut extra_hits,
+                );
+                assert!(
+                    !extra_scene
+                        .texts
+                        .iter()
+                        .any(|t| t.text.contains("EXTRA_ROW")),
+                    "row {rows} unexpectedly fit for pane={pane:?} offline={show_offline}"
+                );
             }
         }
         Ok(())

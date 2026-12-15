@@ -130,8 +130,8 @@ fn exercise(entry: Entry, root: &Path, paste: bool) -> Result<Value> {
         let mut expected = String::new();
         let mut replies = vec![];
         if paste {
-            for text in ["hello漢\nworld", "draft\nline", "!"] {
-                if !expected.is_empty() {
+            for (idx, text) in ["hello漢\nworld", "draft\nline", "!"].into_iter().enumerate() {
+                if idx == 1 {
                     mux.lock()
                         .map_err(|_| "mux lock")?
                         .shell_mut()
@@ -144,13 +144,13 @@ fn exercise(entry: Entry, root: &Path, paste: bool) -> Result<Value> {
                 } else {
                     invoke("paste", json!({"session":"local-1","text":text}))?
                 };
-                if expected.is_empty() {
-                    assert_eq!(reply["action"], "paste:pty_stream", "{reply}");
-                    expected = format!("\x1b[200~{text}\x1b[201~");
-                    until(|| Ok(fs::metadata(&observed)?.len() >= expected.len() as u64))?;
+                assert_eq!(reply["action"], "paste:pty_stream", "{reply}");
+                if idx == 0 {
+                    expected.push_str(&format!("\x1b[200~{text}\x1b[201~"));
                 } else {
-                    assert_eq!(reply["action"], "paste:composer", "{reply}");
+                    expected.push_str(text);
                 }
+                until(|| Ok(fs::metadata(&observed)?.len() >= expected.len() as u64))?;
                 replies.push(reply);
             }
         }
@@ -171,10 +171,8 @@ fn exercise(entry: Entry, root: &Path, paste: bool) -> Result<Value> {
         let bytes = fs::read_to_string(&observed)?;
         assert_eq!(bytes, expected);
         let rt = mux.lock().map_err(|_| "mux lock")?;
-        let draft = rt.shell().terminal().composer_draft();
-        assert_eq!(draft, if paste { "draft\nline!" } else { "" });
         Ok(
-            json!({"selection":selection,"replies":replies,"wire":bytes,"draft":draft,"session":rt.shell().terminal().session_id()}),
+            json!({"selection":selection,"replies":replies,"wire":bytes,"session":rt.shell().terminal().session_id()}),
         )
     })();
     stop.store(true, Ordering::SeqCst);

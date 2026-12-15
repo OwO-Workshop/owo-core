@@ -3,7 +3,7 @@
 //! `with_v16_demo_workspace()` visual regression parity.
 
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::sync::{mpsc, Arc, Mutex};
@@ -4823,6 +4823,11 @@ fn issue_150_remote_file_drop_and_remote_artifact_pull_queue_ptyd_actions() -> T
     )?;
     let _ = rt.shell_mut().take_pty_actions();
 
+    // Attach real UnixStream PTY to remote_sid so file_push routes directly into the attached PTY.
+    let (remote_pty_client, mut remote_pty_peer) = UnixStream::pair()?;
+    remote_pty_peer.set_nonblocking(true)?;
+    rt.shell_mut().attach_active_pty_stream(remote_pty_client)?;
+
     // 1. Dropping local Finder files onto active remote SSH session queues FilePush (does not insert local path).
     let drop_res = rt.shell_mut().handle_dropped_files(
         &["/tmp/local diagram.png".into()],
@@ -4831,7 +4836,11 @@ fn issue_150_remote_file_drop_and_remote_artifact_pull_queue_ptyd_actions() -> T
         DEFAULT_CAPTURE_HEIGHT,
     );
     assert_eq!(drop_res, "drop_files:remote_push:1");
-    assert_eq!(rt.shell().terminal().composer_draft(), "");
+    let mut probe = [0u8; 64];
+    assert!(matches!(
+        remote_pty_peer.read(&mut probe),
+        Err(ref err) if err.kind() == std::io::ErrorKind::WouldBlock
+    ));
     let actions = rt.shell_mut().take_pty_actions();
     assert_eq!(
         actions,
@@ -4840,11 +4849,10 @@ fn issue_150_remote_file_drop_and_remote_artifact_pull_queue_ptyd_actions() -> T
             host_id: "mini".into(),
             ssh_target: Some("dev@mini".into()),
             local_path: "/tmp/local diagram.png".into(),
-            insert_into_composer: true,
         }]
     );
 
-    // Applying the completed file_push response inserts the uploaded remote path safely.
+    // Applying the completed file_push response writes the uploaded remote path directly to PTY.
     let push_reply = json!({
         "host_id": "mini",
         "local_path": "/tmp/local diagram.png",
@@ -4855,11 +4863,11 @@ fn issue_150_remote_file_drop_and_remote_artifact_pull_queue_ptyd_actions() -> T
     assert!(rt.apply_ptyd_file_push_result(
         &remote_sid,
         push_reply.as_object().ok_or("push reply")?,
-        true
     ));
-    assert_eq!(rt.shell().terminal().composer_draft(), "/tmp/local_diagram.png");
+    let n = remote_pty_peer.read(&mut probe)?;
+    assert_eq!(&probe[..n], b"/tmp/local_diagram.png");
 
-    // Local session still falls back to #113 direct text insertion.
+    // Local session still falls back to #113 direct PTY path insertion.
     let _ = rt.shell_mut().inject_batch(
         &InjectBatchParams {
             events: vec![InjectEvent::PointerClick {
@@ -4875,13 +4883,18 @@ fn issue_150_remote_file_drop_and_remote_artifact_pull_queue_ptyd_actions() -> T
         &clock,
     )?;
     let _ = rt.shell_mut().take_pty_actions();
+    let (local_pty_client, mut local_pty_peer) = UnixStream::pair()?;
+    local_pty_peer.set_nonblocking(true)?;
+    rt.shell_mut().attach_active_pty_stream(local_pty_client)?;
     let local_drop = rt.shell_mut().handle_dropped_files(
         &["/tmp/local_only.txt".into()],
         (720.0, 420.0),
         DEFAULT_CAPTURE_WIDTH,
         DEFAULT_CAPTURE_HEIGHT,
     );
-    assert!(local_drop.starts_with("drop_files:composer:1"));
+    assert!(local_drop.starts_with("drop_files:pty:1"));
+    let n_local = local_pty_peer.read(&mut probe)?;
+    assert_eq!(&probe[..n_local], b"/tmp/local_only.txt");
     assert!(rt.shell_mut().take_pty_actions().is_empty());
 
     // 2. Clicking right_artifact_0 for a remote ArtifactRef queues ArtifactPull and loads cached preview on reply.
@@ -5251,8 +5264,11 @@ fn issue_150_owod_mux_loop_dispatches_remote_reconnect_file_push_and_artifact_pu
 
     // Queue remote ReconnectActive, remote FilePush (via drop), and remote ArtifactPull (via right_artifact_0).
     let clock = ManualClock::new(30_000);
+    let (rem_pty_client, mut rem_pty_peer) = UnixStream::pair()?;
+    rem_pty_peer.set_nonblocking(true)?;
     {
         let mut guard = rt.lock().map_err(|_| "rt lock")?;
+        guard.shell_mut().attach_active_pty_stream(rem_pty_client)?;
         let remote_art = ArtifactRef {
             artifact_id: "art-e2e-150".into(),
             kind: Some(ArtifactKind::Blob),
@@ -5292,7 +5308,6 @@ fn issue_150_owod_mux_loop_dispatches_remote_reconnect_file_push_and_artifact_pu
             },
             &clock,
         )?;
-        guard.shell_mut().terminal_mut().set_composer_focused(true);
         let _ = guard.shell_mut().handle_dropped_files(
             &["/tmp/report.txt".into()],
             (720.0, 420.0),
@@ -5301,10 +5316,17 @@ fn issue_150_owod_mux_loop_dispatches_remote_reconnect_file_push_and_artifact_pu
         );
     }
 
-    // Wait for all three round-trips (reconnect -> Connected, file_push -> composer path, artifact_pull -> preview).
+    // Wait for all three round-trips (reconnect -> Connected, file_push -> PTY path, artifact_pull -> preview).
     let done_deadline = Instant::now() + Duration::from_secs(4);
     let mut all_done = false;
+    let mut pty_received = String::new();
+    let mut pty_buf = [0u8; 256];
     while Instant::now() < done_deadline {
+        if let Ok(n) = rem_pty_peer.read(&mut pty_buf) {
+            if n > 0 {
+                pty_received.push_str(&String::from_utf8_lossy(&pty_buf[..n]));
+            }
+        }
         if let Ok(guard) = rt.lock() {
             let link_ok = guard
                 .shell()
@@ -5314,11 +5336,7 @@ fn issue_150_owod_mux_loop_dispatches_remote_reconnect_file_push_and_artifact_pu
                 .find(|s| s.id == "rem-1")
                 .is_some_and(|s| s.link_state == SessionLinkState::Connected)
                 && guard.shell().terminal().link_state() == SessionLinkState::Connected;
-            let drop_ok = guard
-                .shell()
-                .terminal()
-                .composer_draft()
-                .contains("/tmp/report.txt");
+            let drop_ok = pty_received.contains("/tmp/report.txt");
             let art_ok = guard
                 .shell()
                 .right_panel()
@@ -7064,7 +7082,7 @@ fn ticket_224_mux_buddy_reactions_prompt_output_actions_right_panel_and_owod_loo
         }
     }
 
-    // 1. Secret redaction & <= 80 char cap on composer prompt summary.
+    // 1. Secret redaction & <= 80 char cap on prompt summary.
     let redacted = sanitize_mux_event_summary(
         "cargo test OPENAI_API_KEY=sk-secret9876543210 ghp_abcdefghijklmnopqrstuvwxyz123456 extra words for length cap check",
         MAX_MUX_PROMPT_SUMMARY_CHARS,
@@ -7116,11 +7134,17 @@ fn ticket_224_mux_buddy_reactions_prompt_output_actions_right_panel_and_owod_loo
     rt.shell_mut().set_display_mode(DisplayMode::Fun);
     let _ = rt.shell_mut().take_mux_buddy_events();
 
-    // 3a. Composer submit -> queues mux.prompt_submitted (secret redacted) + snappy pulse.
-    rt.shell_mut().terminal_mut().set_composer_focused(true);
-    rt.shell_mut()
-        .terminal_mut()
-        .push_composer_text("cargo check API_TOKEN=sk-topsecret12345");
+    // 3a. Contextual Agent submit -> queues mux.prompt_submitted (secret redacted) + snappy pulse.
+    rt.shell_mut().right_panel_mut().is_open = true;
+    rt.shell_mut().right_panel_mut().ctx_agent = Some(ContextualAgentState {
+        session_name: "live".into(),
+        monogram: "LV".into(),
+        buddy_id: "owo_bot".into(),
+        readout: "ok".into(),
+        draft: TextEditor::with_text("cargo check API_TOKEN=sk-topsecret12345"),
+        logs: Vec::new(),
+    });
+    rt.shell_mut().right_panel_mut().ctx_agent_focused = true;
     let _ = rt.inject_in_viewport(&enter_batch(), 1_440, 900)?;
     let events = rt.shell_mut().take_mux_buddy_events();
     assert!(
@@ -7129,7 +7153,7 @@ fn ticket_224_mux_buddy_reactions_prompt_output_actions_right_panel_and_owod_loo
                 && !e.summary.contains("sk-topsecret12345")
                 && e.summary.contains("cargo check")
         }),
-        "composer Enter must queue redacted mux.prompt_submitted"
+        "Contextual Agent Enter must queue redacted mux.prompt_submitted"
     );
     assert_eq!(
         rt.shell().left_rail().habitat().ambient().pose.as_deref(),
@@ -7360,15 +7384,14 @@ fn ticket_224_mux_buddy_reactions_prompt_output_actions_right_panel_and_owod_loo
     // Wait briefly for both daemons to register and exchange initial state.
     thread::sleep(Duration::from_millis(180));
 
-    // Queue a composer submission inside owo-mux -> flows over owod.sock -> owo-buddyd ->
+    // Queue a Contextual Agent prompt submission inside owo-mux -> flows over owod.sock -> owo-buddyd ->
     // LlmWorker -> state.publish("buddy.ambient") -> state.delta back to owo-mux!
     {
         let mut guard = shared_mux.lock().map_err(|_| "mux lock")?;
-        guard.shell_mut().terminal_mut().set_composer_focused(true);
-        guard
-            .shell_mut()
-            .terminal_mut()
-            .push_composer_text("cargo test --workspace");
+        guard.shell_mut().right_panel_mut().ctx_agent_focused = true;
+        if let Some(agent) = guard.shell_mut().right_panel_mut().ctx_agent.as_mut() {
+            agent.draft.insert_str("cargo test --workspace");
+        }
         let _ = guard.inject_in_viewport(&enter_batch(), 1_440, 900)?;
     }
 
@@ -7428,7 +7451,7 @@ fn ticket_230_mux_session_next_and_prev_rpc_over_hub_server(
     let mut server =
         HubServer::bind(&sock_path, MicrokernelHub::open(HubConfig::in_dir(&hub_dir))?)?;
 
-    let mut mux_rt = MuxRuntime::new(
+    let mux_rt = MuxRuntime::new(
         UptimeClock::new(),
         MetalOffscreenTarget::new()?,
         MockAudioBackend::new(),
@@ -7453,8 +7476,6 @@ fn ticket_230_mux_session_next_and_prev_rpc_over_hub_server(
     let expected_after_two = session_ids[(initial_idx + 2) % session_ids.len()].clone();
 
     // Ensure session_next/session_prev work cleanly over HubServer regardless of focus.
-    mux_rt.shell_mut().terminal_mut().set_composer_focused(true);
-
     let shared_mux = Arc::new(Mutex::new(mux_rt));
     let stop_mux = Arc::new(AtomicBool::new(false));
     let mux_handle = {

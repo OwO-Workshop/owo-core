@@ -36,18 +36,21 @@ fn selection_joins_soft_wraps_but_keeps_explicit_newlines() -> Result {
 }
 
 #[test]
-fn raw_multiline_waits_in_composer_and_never_submits() -> Result {
+fn raw_multiline_pastes_directly_to_pty_when_unbracketed() -> Result {
     let mut shell = BoringShell::with_v16_demo_workspace();
     let (mux, mut peer) = UnixStream::pair()?;
     peer.set_nonblocking(true)?;
     shell.attach_active_pty_stream(mux)?;
-    shell.terminal_mut().set_composer_focused(false);
     let text = "one\ntwo\n";
-    assert_eq!(shell.paste_clipboard(text)?, "paste:composer");
-    assert_eq!(shell.terminal().composer_draft(), text);
+    assert_eq!(shell.paste_clipboard(text)?, "paste:pty_stream");
+    let mut buf = vec![0; text.len()];
+    peer.read_exact(&mut buf)?;
+    assert_eq!(buf, text.as_bytes());
     quiet(&mut peer)?;
     shell.paste_clipboard("end")?;
-    assert_eq!(shell.terminal().composer_draft(), "one\ntwo\nend");
+    let mut tail = [0; 3];
+    peer.read_exact(&mut tail)?;
+    assert_eq!(&tail, b"end");
     quiet(&mut peer)
 }
 
@@ -174,17 +177,24 @@ fn selecting_trailing_half_of_wide_glyph_includes_whole_character() -> Result {
 
 #[test]
 fn window_blur_and_focus_change_cancel_pending_paste() -> Result {
+    let clock = ManualClock::new(250);
     let mut shell = BoringShell::with_v16_demo_workspace();
-    shell.terminal_mut().set_composer_focused(false);
     let viewport = shell.paste_destination().ok_or("viewport")?;
-    shell.terminal_mut().set_composer_focused(true);
+    shell.inject_batch(
+        &batch(vec![InjectEvent::KeyTap {
+            key: "ArrowLeft".into(),
+            modifiers: vec!["cmd".into()],
+            count: 1,
+        }]),
+        &clock,
+    )?;
     assert_ne!(shell.paste_destination().as_ref(), Some(&viewport));
     shell.on_window_blur();
     assert!(shell.paste_destination().is_none());
     shell.on_window_focus();
-    let composer = shell.paste_destination().ok_or("composer")?;
+    let focused = shell.paste_destination().ok_or("focused")?;
     shell.cycle_session(1).ok_or("session")?;
-    assert_ne!(shell.paste_destination().as_ref(), Some(&composer));
+    assert_ne!(shell.paste_destination().as_ref(), Some(&focused));
     Ok(())
 }
 

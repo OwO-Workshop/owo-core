@@ -1,8 +1,7 @@
 //! Integration & pixel-rasterization tests for Variant #16 Center Terminal (`terminal_pane.rs`),
 //! verifying flush `.v16-main.v16-frame` + 8px gap + `.v16-telemetry.v16-frame`, ANSI 16/256/24-bit
-//! truecolor SGR, scrollback navigation, offline link banner + Reconnect hit target, multi-line
-//! composer (`Shift+Enter`, `Enter` submit, `Up/Down` history, cursor, `/slash` hints, 4-line
-//! auto-grow, session-named placeholder), 6-gauge agent vs 3-gauge shell telemetry bars, §3.4
+//! truecolor SGR, scrollback navigation, offline link banner + Reconnect hit target, full-height
+//! native terminal viewport, 6-gauge agent vs 3-gauge shell telemetry bars, §3.4
 //! Boring/Fun layout invariance, and real `0xProto` CoreText PNG rendering (`#75`).
 
 use std::io::Read;
@@ -296,30 +295,22 @@ fn flush_main_frame_eight_px_telemetry_gap_and_v16_frame_chrome() -> TestResult 
     assert!(fun_tele.bevel_top_left.is_some());
     assert_eq!(fun_tele.z_layer, Z_PANEL);
 
-    // Flush 2px border divider + panel_2 composer container + recessed 2px bg textarea.
-    let divider = scene_fun
-        .quads
+    // Full-height native terminal viewport fills 100% of main_frame_rect with zero composer chrome.
+    assert!(
+        !scene_fun
+            .quads
+            .iter()
+            .any(|q| q.id.starts_with("terminal_composer")),
+        "removed terminal_composer must not render any quads"
+    );
+    let vp_hit = hits_fun
         .iter()
-        .find(|q| q.id == "terminal_composer_divider")
-        .ok_or("missing terminal_composer_divider")?;
-    assert_eq!(divider.height, 2.0);
-    assert_eq!(divider.color, fun_theme.tokens.border);
-
-    let comp_box = scene_fun
-        .quads
-        .iter()
-        .find(|q| q.id == "terminal_composer")
-        .ok_or("missing terminal_composer quad")?;
-    assert_eq!(comp_box.color, fun_theme.tokens.panel_2);
-
-    let textarea = scene_fun
-        .quads
-        .iter()
-        .find(|q| q.id == "terminal_composer_input")
-        .ok_or("missing terminal_composer_input quad")?;
-    assert_eq!(textarea.color, fun_theme.tokens.bg);
-    assert_eq!(textarea.border_width, 2.0);
-    assert_eq!(textarea.border_color, Some(fun_theme.tokens.border));
+        .find(|r| r.id == "terminal_viewport")
+        .ok_or("missing terminal_viewport hit rect")?;
+    assert_eq!(
+        Rect::new(vp_hit.x, vp_hit.y, vp_hit.width, vp_hit.height),
+        expected_main
+    );
 
     // Boring scene check + §3.4 Strict Layout Invariance
     let mut scene_boring = RenderScene::new(
@@ -714,8 +705,6 @@ fn degenerate_and_non_finite_pane_dimensions_never_overflow_bounds() -> TestResu
     );
     let mut term = PtyStreamTerminal::new("tiny", 80, 24)?;
     term.set_show_agent_gauges(true);
-    term.set_composer_focused(true);
-    term.push_composer_text("line1\nline2\nline3");
 
     let cases = [
         Rect::new(0.0, 0.0, 0.0, 0.0),
@@ -796,7 +785,8 @@ fn degenerate_and_non_finite_pane_dimensions_never_overflow_bounds() -> TestResu
 }
 
 #[test]
-fn multiline_composer_editing_history_focus_slash_hints_and_height_growth() -> TestResult {
+fn full_height_terminal_viewport_reclaims_main_frame_and_preserves_layout_invariance() -> TestResult
+{
     let registry = PaletteRegistry::new();
     let boring_theme = registry.resolve(
         DisplayMode::Boring,
@@ -815,8 +805,9 @@ fn multiline_composer_editing_history_focus_slash_hints_and_height_growth() -> T
     term.set_session_name("owo-mux");
     assert_eq!(term.session_name(), "owo-mux");
 
-    // Empty unfocused composer shows session-specific placeholder with NO `> ` prompt prefix.
-    let mut scene_empty = RenderScene::new(
+    let pane = Rect::new(0.0, 0.0, 800.0, 600.0);
+    let expected_main = main_frame_rect(pane);
+    let mut scene_fun = RenderScene::new(
         800,
         600,
         1.0,
@@ -824,191 +815,41 @@ fn multiline_composer_editing_history_focus_slash_hints_and_height_growth() -> T
         &fun_theme.skin,
         fun_theme.mode,
     );
-    let mut hits_empty = Vec::new();
+    let mut hits_fun = Vec::new();
     term.append_terminal_scene(
-        0.0,
-        0.0,
-        800.0,
-        600.0,
+        pane.x,
+        pane.y,
+        pane.width,
+        pane.height,
         &fun_theme,
-        &mut scene_empty,
-        &mut hits_empty,
+        &mut scene_fun,
+        &mut hits_fun,
     );
     assert!(
-        scene_empty.texts.iter().any(|t| {
-            t.id == "terminal_composer_text"
-                && t.text == "Type command or multi-line prompt for owo-mux..."
-                && t.color == fun_theme.tokens.muted
-        }),
-        "empty composer must render session-specific placeholder"
-    );
-    assert!(
-        !scene_empty
-            .texts
+        !hits_fun
             .iter()
-            .any(|t| t.id == "terminal_composer_prompt"),
-        "composer must not render legacy '> ' prefix"
+            .any(|r| r.id.starts_with("terminal_composer") || r.id.starts_with("composer_slash")),
+        "removed bottom composer must emit zero hit_rects"
     );
-    let base_comp_h = hits_empty
+    assert!(
+        !scene_fun
+            .quads
+            .iter()
+            .any(|q| q.id.starts_with("terminal_composer") || q.id.starts_with("composer_slash")),
+        "removed bottom composer must emit zero quads"
+    );
+    let vp_hit = hits_fun
         .iter()
-        .find(|r| r.id == "terminal_composer")
-        .ok_or("missing base terminal_composer hit rect")?
-        .height;
-
-    // Submit on blank/whitespace is a no-op.
-    term.composer_insert_char(' ');
-    term.composer_insert_char('\t');
-    assert_eq!(term.composer_submit(), None);
-    assert!(term.composer_history().is_empty());
-    term.take_composer_draft();
-
-    // Multi-line editing with UTF-8 chars, cursor motion, Shift+Enter newline, backspace.
-    for ch in "echo ✓".chars() {
-        term.composer_insert_char(ch);
-    }
-    term.composer_backspace();
-    assert_eq!(term.composer_draft(), "echo ");
-    term.composer_insert_char('⌘');
-    term.composer_move_left();
-    term.composer_insert_char('a');
-    assert_eq!(term.composer_draft(), "echo a⌘");
-    term.composer_move_right();
-    term.composer_newline();
-    term.composer_insert_tab();
-    term.push_composer_text("line2");
-    assert_eq!(term.composer_draft(), "echo a⌘\n  line2");
-
-    // Submit pushes into composer_history and clears draft + resets cursor.
-    let submitted_1 = term.composer_submit();
-    assert_eq!(submitted_1.as_deref(), Some("echo a⌘\n  line2"));
-    assert_eq!(term.composer_draft(), "");
-    assert_eq!(term.composer_cursor(), 0);
-    assert_eq!(term.composer_history().len(), 1);
-
-    term.push_composer_text("cargo test -p owo-mux");
-    let submitted_2 = term.composer_submit();
-    assert_eq!(submitted_2.as_deref(), Some("cargo test -p owo-mux"));
-    assert_eq!(term.composer_history().len(), 2);
-
-    // Up/Down history recall stashes and restores an active live draft.
-    term.push_composer_text("live draft");
-    assert!(term.composer_history_prev());
-    assert_eq!(term.composer_draft(), "cargo test -p owo-mux");
-    assert!(term.composer_history_prev());
-    assert_eq!(term.composer_draft(), "echo a⌘\n  line2");
-    assert!(!term.composer_history_prev()); // clamped at oldest
-    assert!(term.composer_history_next());
-    assert_eq!(term.composer_draft(), "cargo test -p owo-mux");
-    assert!(term.composer_history_next());
-    assert_eq!(term.composer_draft(), "live draft");
-    assert!(!term.composer_history_next()); // back on live draft
-
-    // /slash hints check
-    term.take_composer_draft();
-    term.push_composer_text("/st");
-    assert_eq!(term.composer_slash_hints(), vec!["/status"]);
-    term.take_composer_draft();
-    term.push_composer_text("/");
-    assert!(term.composer_slash_hints().len() >= 4);
-
-    // Dynamic composer height growth: 3 lines > 2 lines, 4 lines > 3 lines, 5 lines == 4 lines cap.
-    term.take_composer_draft();
-    term.set_composer_focused(true);
-    assert!(term.composer_focused());
-    term.push_composer_text("l1\nl2\nl3");
-    let mut scene_3 = RenderScene::new(
-        800,
-        600,
-        1.0,
-        fun_theme.tokens.bg,
-        &fun_theme.skin,
-        fun_theme.mode,
+        .find(|r| r.id == "terminal_viewport")
+        .ok_or("missing terminal_viewport hit rect")?;
+    assert_eq!(
+        Rect::new(vp_hit.x, vp_hit.y, vp_hit.width, vp_hit.height),
+        expected_main,
+        "terminal_viewport must reclaim 100% of main_frame_rect"
     );
-    let mut hits_3 = Vec::new();
-    term.append_terminal_scene(
-        0.0,
-        0.0,
-        800.0,
-        600.0,
-        &fun_theme,
-        &mut scene_3,
-        &mut hits_3,
-    );
-    let comp_h_3 = hits_3
-        .iter()
-        .find(|r| r.id == "terminal_composer")
-        .ok_or("missing 3-line composer")?
-        .height;
-    assert!(comp_h_3 > base_comp_h, "3-line draft must grow composer");
 
-    // Focused composer highlights inner textarea border with accent & draws caret.
-    let ta_3 = scene_3
-        .quads
-        .iter()
-        .find(|q| q.id == "terminal_composer_input")
-        .ok_or("missing focused textarea")?;
-    assert_eq!(ta_3.border_color, Some(fun_theme.tokens.accent));
-    assert!(scene_3
-        .quads
-        .iter()
-        .any(|q| q.id == "terminal_composer_caret" && q.color == fun_theme.tokens.accent));
-
-    term.composer_newline();
-    term.push_composer_text("l4");
-    let mut scene_4 = RenderScene::new(
-        800,
-        600,
-        1.0,
-        fun_theme.tokens.bg,
-        &fun_theme.skin,
-        fun_theme.mode,
-    );
-    let mut hits_4 = Vec::new();
-    term.append_terminal_scene(
-        0.0,
-        0.0,
-        800.0,
-        600.0,
-        &fun_theme,
-        &mut scene_4,
-        &mut hits_4,
-    );
-    let comp_h_4 = hits_4
-        .iter()
-        .find(|r| r.id == "terminal_composer")
-        .ok_or("missing 4-line composer")?
-        .height;
-    assert!(comp_h_4 > comp_h_3, "4-line draft must grow composer");
-
-    term.composer_newline();
-    term.push_composer_text("l5");
-    let mut scene_5_fun = RenderScene::new(
-        800,
-        600,
-        1.0,
-        fun_theme.tokens.bg,
-        &fun_theme.skin,
-        fun_theme.mode,
-    );
-    let mut hits_5_fun = Vec::new();
-    term.append_terminal_scene(
-        0.0,
-        0.0,
-        800.0,
-        600.0,
-        &fun_theme,
-        &mut scene_5_fun,
-        &mut hits_5_fun,
-    );
-    let comp_h_5 = hits_5_fun
-        .iter()
-        .find(|r| r.id == "terminal_composer")
-        .ok_or("missing 5-line composer")?
-        .height;
-    assert_eq!(comp_h_5, comp_h_4, "composer height must cap at 4 lines");
-
-    // §3.4 Strict Layout Invariance holds for multi-line expanded composer too!
-    let mut scene_5_boring = RenderScene::new(
+    // §3.4 Strict Layout Invariance holds across Boring and Fun.
+    let mut scene_boring = RenderScene::new(
         800,
         600,
         1.0,
@@ -1016,17 +857,17 @@ fn multiline_composer_editing_history_focus_slash_hints_and_height_growth() -> T
         &boring_theme.skin,
         boring_theme.mode,
     );
-    let mut hits_5_boring = Vec::new();
+    let mut hits_boring = Vec::new();
     term.append_terminal_scene(
-        0.0,
-        0.0,
-        800.0,
-        600.0,
+        pane.x,
+        pane.y,
+        pane.width,
+        pane.height,
         &boring_theme,
-        &mut scene_5_boring,
-        &mut hits_5_boring,
+        &mut scene_boring,
+        &mut hits_boring,
     );
-    assert_eq!(hits_5_boring, hits_5_fun);
+    assert_eq!(hits_boring, hits_fun);
 
     Ok(())
 }
@@ -1051,7 +892,6 @@ fn append_terminal_scene_renders_ansi_grid_offline_banner_and_real_png() -> Test
     term.screen_mut().feed_bytes(
         b"\r\n\x1b[1;32mPASS\x1b[0m cargo test --workspace\r\n\x1b[38;2;255;120;40mTRUECOLOR\x1b[0m \x1b[48;5;24;37mBG256\x1b[0m \x1b[7mINVERSE\x1b[0m\r\n$ ",
     );
-    term.push_composer_text("cargo test -p owo-mux");
     term.set_telemetry(TelemetryStripData {
         ctx_pct: Some(34),
         five_h_pct: Some(28),
@@ -1084,7 +924,7 @@ fn append_terminal_scene_renders_ansi_grid_offline_banner_and_real_png() -> Test
 
     assert!(hit_fun.iter().any(|r| r.id == "terminal_pane"));
     assert!(hit_fun.iter().any(|r| r.id == "terminal_viewport"));
-    assert!(hit_fun.iter().any(|r| r.id == "terminal_composer"));
+    assert!(!hit_fun.iter().any(|r| r.id == "terminal_composer"));
     assert!(hit_fun.iter().any(|r| r.id == "telemetry_bar"));
     assert!(hit_fun.iter().any(|r| r.id == "terminal_reconnect"));
     assert!(
@@ -1093,13 +933,6 @@ fn append_terminal_scene_renders_ansi_grid_offline_banner_and_real_png() -> Test
             .iter()
             .any(|t| t.text.contains("LINK DISCONNECTED")),
         "offline banner must show disconnected warning"
-    );
-    assert!(
-        scene_fun
-            .texts
-            .iter()
-            .any(|t| t.text == "cargo test -p owo-mux"),
-        "composer draft must render in SceneText"
     );
 
     // Compact batching check: 5 terminal lines with <= 4 runs each -> well under 30 SceneTexts for grid
@@ -1212,13 +1045,6 @@ fn empty_terminal_welcome_scrollback_cursor_hide_and_tab_expansion() -> TestResu
         "empty terminal buffer must render muted welcome line"
     );
     assert!(
-        scene.texts.iter().any(|t| {
-            t.text == "Type command or multi-line prompt for empty-sess..."
-                && t.color == theme.tokens.muted
-        }),
-        "empty composer must render muted session placeholder"
-    );
-    assert!(
         !hit_rects.iter().any(|r| r.id == "terminal_reconnect"),
         "connected session without link_offline must not emit terminal_reconnect button"
     );
@@ -1275,23 +1101,6 @@ fn empty_terminal_welcome_scrollback_cursor_hide_and_tab_expansion() -> TestResu
         "clear (CSI 2J) on session with scrollback must not re-show welcome line"
     );
 
-    // Multi-line tab expansion in composer + scrollback byte bound
-    term.push_composer_text("if true {\n\techo ok\n}");
-    let mut tab_scene = RenderScene::new(800, 620, 1.0, theme.tokens.bg, &theme.skin, theme.mode);
-    let mut tab_hits = Vec::new();
-    term.append_terminal_scene(
-        10.0,
-        10.0,
-        780.0,
-        600.0,
-        &theme,
-        &mut tab_scene,
-        &mut tab_hits,
-    );
-    assert!(
-        tab_scene.texts.iter().any(|t| t.text == "  echo ok"),
-        "composer must expand Tab and preserve multi-line structure"
-    );
     assert!(term.screen().scrollback_bytes() <= MAX_VIEWER_SCROLLBACK_BYTES);
 
     Ok(())

@@ -334,14 +334,6 @@ impl SettingsViewState {
                     "readOnly": true
                 },
                 {
-                    "key": "mux.composer_max",
-                    "title": "Multi-Line Composer Cap",
-                    "value_type": "string",
-                    "default_value": "1/3 viewport",
-                    "description": "Mux-owned auto-growing textarea cap with Enter send, Cmd+Enter newline, and file drop.",
-                    "readOnly": true
-                },
-                {
                     "key": crate::caffeine::KEY,
                     "title": "Caffeine",
                     "value_type": { "enum": ["Always", "AC only", "Battery only", "Off"] },
