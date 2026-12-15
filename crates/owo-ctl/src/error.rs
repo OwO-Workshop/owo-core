@@ -283,6 +283,22 @@ impl CtlError {
             source,
         }
     }
+
+    /// Returns `true` when this error represents a clean peer disconnect
+    /// (`UnexpectedEof`, `ConnectionReset`, or `BrokenPipe`).
+    #[must_use]
+    pub fn is_peer_closed(&self) -> bool {
+        matches!(
+            self,
+            Self::Io { source, .. }
+                if matches!(
+                    source.kind(),
+                    io::ErrorKind::UnexpectedEof
+                        | io::ErrorKind::ConnectionReset
+                        | io::ErrorKind::BrokenPipe
+                )
+        )
+    }
 }
 
 impl fmt::Display for CtlError {

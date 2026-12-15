@@ -312,50 +312,18 @@ pub fn read_inband_frame<R: Read>(
     max_frame_bytes: usize,
 ) -> Result<InbandFrame, CtlError> {
     let mut header = [0u8; FRAME_HEADER_LEN];
-    read_exact_stream(reader, &mut header, "inband frame header")?;
+    crate::codec::read_exact_frame(reader, &mut header, "inband frame header", true)?;
     let payload_len = parse_inband_body_len(u32::from_be_bytes(header), max_frame_bytes)?;
     let mut stream_id_buf = [0u8; INBAND_STREAM_ID_LEN];
-    read_exact_stream(reader, &mut stream_id_buf, "inband stream_id")?;
+    crate::codec::read_exact_frame(reader, &mut stream_id_buf, "inband stream_id", false)?;
     let mut payload = vec![0u8; payload_len - INBAND_STREAM_ID_LEN];
     if !payload.is_empty() {
-        read_exact_stream(reader, &mut payload, "inband payload")?;
+        crate::codec::read_exact_frame(reader, &mut payload, "inband payload", false)?;
     }
     Ok(InbandFrame {
         stream_id: u32::from_be_bytes(stream_id_buf),
         payload,
     })
-}
-
-fn read_exact_stream<R: Read>(
-    reader: &mut R,
-    buf: &mut [u8],
-    what: &str,
-) -> Result<(), CtlError> {
-    let mut filled = 0;
-    while filled < buf.len() {
-        match reader.read(&mut buf[filled..]) {
-            Ok(0) => {
-                return Err(CtlError::InvalidFrame(format!(
-                    "unexpected EOF while reading {what} ({filled}/{} bytes)",
-                    buf.len()
-                )));
-            }
-            Ok(n) => filled += n,
-            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(err)
-                if matches!(
-                    err.kind(),
-                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                ) =>
-            {
-                return Err(CtlError::Timeout(format!(
-                    "timed out reading {what}: {err}"
-                )));
-            }
-            Err(err) => return Err(CtlError::io(format!("read {what}"), err)),
-        }
-    }
-    Ok(())
 }
 
 /// Sets `FD_CLOEXEC` on `fd` via `fcntl(F_GETFD)` / `fcntl(F_SETFD)`.

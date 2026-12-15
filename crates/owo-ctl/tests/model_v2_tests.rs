@@ -5,13 +5,13 @@ use std::path::Path;
 use std::time::Duration;
 
 use owo_ctl::{
-    APP_NAP_PING_INTERVAL_MS, AbilityManifest, ArtifactKind, ArtifactRef, AsyncOp, AsyncOpState,
+    APP_NAP_PING_INTERVAL_MS, AbilityManifest, ArtifactKind, ArtifactRef,
     AudioCmd, CaptureRequest, CaptureResult, Clock, CommandSpec, ConfigChangedParams,
     ConfigSetEntry, ConfigSetParams, ConfigSetResult, CtlError, DrawCmd, ErrorCode, ErrorObject,
     EventEmitParams, EventSpec, EventSubscribeParams, EventSubscribeResult, HelloResult,
     HelloSnapshot, HubDrainingParams, HubDrainingReason, HubHandoffMode, InjectBatchParams,
     InjectEvent, LayoutRect, MacroLayerSpec, MacroLayerTrigger, PROTOCOL_NAME, PROTOCOL_VERSION,
-    RegisterParams, ReplayCursor, Reversibility, RiskTier, RpcCancelParams, RpcCancelResult,
+    RegisterParams, Reversibility, RiskTier, RpcCancelParams, RpcCancelResult,
     StateDeltaParams, StateWatchParams, StateWatchResult, StreamFdKind, StreamOpenParams,
     StreamOpenResult, StreamTransport, SummaryState, SurfaceSpec, ThemePreset, UptimeClock,
     WAKE_JITTER_MAX_MS, WAKE_JITTER_MIN_MS, is_reserved_host_id, is_reserved_owo_service_id,
@@ -129,9 +129,7 @@ fn ability_manifest_v2_roundtrip_extra_macro_layers_reversibility_and_open_enums
     assert!(serde_json::from_value::<RiskTier>(json!("x".repeat(65))).is_err());
     assert!(serde_json::from_value::<Reversibility>(json!("bad\x1b[31m")).is_err());
     assert!(serde_json::from_value::<ArtifactKind>(json!("")).is_err());
-    assert!(serde_json::from_value::<AsyncOpState>(json!("bad\0state")).is_err());
     assert!(RiskTier::Unknown(String::new()).validate().is_err());
-    assert!(AsyncOpState::Unknown("\x7f".into()).validate().is_err());
 
     // Macro layer validation boundaries: ttl_ms == 0, invalid service_id with '_', > 32 layers.
     let mut zero_ttl = manifest.clone();
@@ -942,23 +940,6 @@ fn rpc_cancel_epoch_seq_config_set_multikey_and_async_op() -> TestResult {
         .is_err()
     );
 
-    // Epoch & sequence fields
-    let cursor = ReplayCursor {
-        hub_epoch: 3,
-        seq: Some(120),
-        since_seq: Some(100),
-    };
-    cursor.validate()?;
-    assert!(
-        ReplayCursor {
-            hub_epoch: 0,
-            seq: None,
-            since_seq: None,
-        }
-        .validate()
-        .is_err()
-    );
-
     let sub = EventSubscribeParams {
         topics: vec!["synth.*".into()],
         hub_epoch: Some(3),
@@ -1132,26 +1113,6 @@ fn rpc_cancel_epoch_seq_config_set_multikey_and_async_op() -> TestResult {
         hop_count: None,
     };
     cfg_changed.validate()?;
-
-    // AsyncOp
-    let op: AsyncOp = serde_json::from_value(json!({
-        "op_id": "op_0123456789abcdef",
-        "service_id": "maker",
-        "state": "paused_external",
-        "progress_pct": 50,
-        "detail": "waiting on filament",
-        "cancellable": true,
-        "hub_epoch": 3,
-        "seq": 111,
-        "future_op_meta": 7
-    }))?;
-    op.validate()?;
-    assert_eq!(op.state, AsyncOpState::Unknown("paused_external".into()));
-    assert_eq!(op.extra.get("future_op_meta"), Some(&json!(7)));
-
-    let mut bad_op = op;
-    bad_op.progress_pct = Some(101);
-    assert!(bad_op.validate().is_err());
 
     Ok(())
 }

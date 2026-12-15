@@ -24,6 +24,7 @@ pub use color::wcag_contrast_ratio;
 pub use error::PackError;
 pub use fs_safe::install_pack;
 pub use model::*;
+pub use png::{DecodedPng, decode_png_rgba, decode_png_rgba_bounded, encode_rgba_png};
 pub use validate::{load_pack, parse_manifest_str, validate_pack};
 
 /// Maximum decoded RGBA buffer size per PNG asset (16 MiB).

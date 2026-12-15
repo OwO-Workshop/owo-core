@@ -3,12 +3,12 @@
 
 pub mod agent_profile;
 pub mod artifacts;
-pub mod helper;
-pub mod session_presets;
 pub mod client;
 pub mod clock;
 pub mod codec;
 pub mod error;
+pub mod hash;
+pub mod helper;
 pub mod io_poll;
 pub mod legacy_toml;
 pub mod logging;
@@ -17,6 +17,7 @@ pub mod model;
 pub mod peer;
 pub mod reconnect;
 pub mod server;
+pub mod session_presets;
 #[cfg(any(test, feature = "sim"))]
 pub mod sim;
 pub mod stream;
@@ -88,6 +89,10 @@ pub use codec::{
     write_wire_frame,
 };
 pub use error::{CtlError, ErrorCode, ErrorObject, is_valid_approval_id};
+pub use hash::{
+    Sha256, blake3_hash, blake3_hex, bytes_to_lower_hex, crc32, rgb8_to_rgb565, sha256_hash,
+    sha256_hex,
+};
 pub use io_poll::{DirWatcher, PollInterest, PollReady, SplitStream, wait_ready};
 pub use legacy_toml::{
     LEGACY_TOML_IMPORT_TAG, LegacyTomlParseResult, RejectedSecretKey, is_legacy_secret_key,
@@ -96,60 +101,43 @@ pub use legacy_toml::{
 pub use logging::{
     DEFAULT_MAX_FILE_MB, DEFAULT_MAX_ROTATED_FILES, LogContext, LogLevel, LoggerConfig,
     MAX_MAX_FILE_MB, MAX_MAX_ROTATED_FILES, MIN_MAX_FILE_MB, MIN_MAX_ROTATED_FILES, OwoLogger,
-    REDACTED, default_log_dir, default_log_dir_with, format_rfc3339_utc, parse_owo_log_env,
-    redact_fields, strip_ansi,
+    REDACTED, contains_raw_secret, default_log_dir, default_log_dir_with, format_rfc3339_utc,
+    parse_owo_log_env, redact_fields, redact_text, strip_ansi,
 };
 pub use metrics::{
     DEBUG_METRICS_ENABLED, MetricRollup, MetricSample, MetricSink, MetricSpan, MetricValue,
 };
 pub use model::{
-    AbilitiesGet, AbilitiesGetParams, AbilitiesGetResult, AbilityManifest, ApprovalCancel,
-    ApprovalCancelParams, ApprovalCancelResult, ApprovalState, ApprovalStatus,
-    ApprovalStatusParams, ApprovalStatusResult, ArtifactKind, ArtifactRef, AsyncOp, AsyncOpState,
-    AudioCmd, CAPABILITY_LIFECYCLE, CaptureRequest, CaptureResult, ClientIdentity, CommandInvoke,
-    CommandInvokeParams, CommandInvokeResult, CommandSpec, ComponentActionParams,
-    ComponentActionResult, ComponentInfo, ComponentList, ComponentListParams, ComponentListResult,
-    ComponentRestartParams, ComponentStartParams, ComponentState, ComponentStopParams,
-    ComponentUpdateRecord, ConfigChanged, ConfigChangedParams, ConfigGet, ConfigGetParams,
-    ConfigGetResult, ConfigSet, ConfigSetEntry, ConfigSetParams, ConfigSetResult, ConfigValidate,
-    ConfigValidateParams, ConfigValidateResult, ConfigValidationIssue, DrawCmd, Envelope,
-    EventEmit, EventEmitParams, EventLaggedParams, EventSpec, EventSubscribe,
-    EventSubscribeParams, EventSubscribeResult, FEATURE_INBAND_STREAMS, FEATURE_RPC_CANCEL,
-    FEATURE_SCM_RIGHTS, FEATURE_STREAM_CREDIT, FleetHealthEntry, FleetHealthStatus,
-    HealthGetParams, HealthGetResult,
+    AbilitiesGet, AbilitiesGetParams, AbilitiesGetResult, AbilityManifest, ArtifactKind,
+    ArtifactRef, AudioCmd, CaptureRequest, CaptureResult, ClientIdentity, CommandSpec,
+    ComponentInfo, ComponentList, ComponentListParams, ComponentListResult, ComponentState,
+    ConfigChanged, ConfigChangedParams, ConfigGet, ConfigGetParams, ConfigGetResult, ConfigSet,
+    ConfigSetEntry, ConfigSetParams, ConfigSetResult, DrawCmd, Envelope, EventEmit,
+    EventEmitParams, EventLaggedParams, EventSpec, EventSubscribe, EventSubscribeParams,
+    EventSubscribeResult, FEATURE_INBAND_STREAMS, FEATURE_RPC_CANCEL, FEATURE_SCM_RIGHTS,
+    FEATURE_STREAM_CREDIT, FleetHealthEntry, FleetHealthStatus, HealthGetParams, HealthGetResult,
     HealthReport, HealthReportParams, Hello, HelloParams, HelloResult, HelloSnapshot, HubDraining,
     HubDrainingParams, HubDrainingReason, HubHandoffMode, InjectBatchParams, InjectEvent,
-    JobCancel, JobCancelParams, JobCancelResult, JobProgress, JobProgressParams, JobState,
-    JobStatus, JobStatusParams, JobStatusResult, LastError, LayoutRect, LifecycleCloseWindows,
-    LifecycleCloseWindowsParams, LifecycleCloseWindowsResult, LifecycleQuit, LifecycleQuitParams,
-    LifecycleQuitResult, MAX_CALL_STACK_DEPTH, MAX_CONNS_PER_SERVICE, MAX_CREDIT_WINDOW_BYTES,
+    LastError, LayoutRect, MAX_CALL_STACK_DEPTH, MAX_CONNS_PER_SERVICE, MAX_CREDIT_WINDOW_BYTES,
     MAX_NOTIFICATION_HOP_COUNT, MAX_STATE_KEYS_PER_SERVICE, METHOD_STREAM_CLOSE,
-    METHOD_STREAM_CREDIT, MIN_NEGOTIATED_FRAME_BYTES, MacroLayerSpec, MacroLayerTrigger,
-    PeerRole, ProductAbilitiesRecord, RESERVED_HOST_ALL, RESERVED_HOST_LOCAL, ReadinessState,
-    Register, RegisterParams, RegisterResult, ReplayCursor, Reversibility, RiskTier, RpcCancel,
-    RpcCancelParams, RpcCancelResult, ServiceCall, ServiceCallParams, ServiceHealthStatus,
-    StateDelta, StateDeltaParams, StateEntry, StateGet, StateGetParams, StateGetResult,
-    StatePublish, StatePublishParams, StateWatch, StateWatchParams, StateWatchResult,
-    StreamCloseParams, StreamCreditParams, StreamOpen, StreamOpenParams, StreamOpenResult,
-    SubsystemHealth, SummaryState, SurfaceSpec, ThemePreset,
-    ThemeSet, ThemeSetParams, ThemeSetResult, UiActiveSurface, UiActiveSurfaceParams,
-    UiActiveSurfaceResult, UiClose, UiCloseParams, UiCloseResult, UiMode, UiOpen, UiOpenParams,
-    UiOpenResult, UpdateApply, UpdateApplyOutcome, UpdateApplyParams, UpdateApplyResult,
-    UpdateApplyServiceResult, UpdateChannel, UpdateCheck, UpdateCheckMode, UpdateCheckParams,
-    UpdateCheckResult, UpdateDrain, UpdateDrainParams, UpdateDrainResult, UpdatePrepare,
-    UpdatePrepareParams, UpdatePrepareResult, UpdateReadinessParams, UpdateServiceDiff,
-    UpdateSource, UpdateStatus, UpdateStatusParams, UpdateStatusResult, enforce_call_deadline,
-    event_topic_matches_service, is_async_op_worker_crashed, is_canonical_noop_config_value,
-    is_circuit_breaker_fault, is_reserved_host_id, is_reserved_owo_service_id, is_valid_accent_hex,
+    METHOD_STREAM_CREDIT, MIN_NEGOTIATED_FRAME_BYTES, MacroLayerSpec, MacroLayerTrigger, PeerRole,
+    ProductAbilitiesRecord, RESERVED_HOST_ALL, RESERVED_HOST_LOCAL, Register, RegisterParams,
+    RegisterResult, Reversibility, RiskTier, RpcCancel, RpcCancelParams, RpcCancelResult,
+    ServiceCall, ServiceCallParams, ServiceHealthStatus, StateDelta, StateDeltaParams, StateEntry,
+    StateGet, StateGetParams, StateGetResult, StatePublish, StatePublishParams, StateWatch,
+    StateWatchParams, StateWatchResult, StreamCloseParams, StreamCreditParams, StreamOpen,
+    StreamOpenParams, StreamOpenResult, SubsystemHealth, SummaryState, SurfaceSpec, ThemePreset,
+    enforce_call_deadline, event_topic_matches_service, is_canonical_noop_config_value,
+    is_circuit_breaker_fault, is_reserved_host_id, is_reserved_owo_service_id,
     is_valid_artifact_id, is_valid_blake3_hex, is_valid_command_name, is_valid_config_file,
     is_valid_config_key, is_valid_event_topic, is_valid_feature_name, is_valid_host_id,
-    is_valid_job_id, is_valid_job_progress_topic, is_valid_method_name, is_valid_mime_type,
-    is_valid_owo_prefixed_name, is_valid_remote_host_id, is_valid_service_id, is_valid_sha256_hex,
-    is_valid_state_key, is_valid_surface_id, is_valid_third_party_service_id,
-    is_valid_topic_pattern, is_valid_update_plan_id, validate_artifact_path, validate_call_stack,
-    validate_host_id, validate_peering_notification, validate_product_write_scope,
-    validate_secret_config_write, validate_service_namespace_registration, validate_service_quotas,
-    validate_third_party_service_id, verify_approval_peer_scope,
+    is_valid_job_id, is_valid_method_name, is_valid_mime_type, is_valid_owo_prefixed_name,
+    is_valid_remote_host_id, is_valid_service_id, is_valid_sha256_hex, is_valid_state_key,
+    is_valid_surface_id, is_valid_third_party_service_id, is_valid_topic_pattern,
+    validate_artifact_path, validate_call_stack, validate_host_id, validate_peering_notification,
+    validate_product_write_scope, validate_secret_config_write,
+    validate_service_namespace_registration, validate_service_quotas,
+    validate_third_party_service_id,
 };
 pub use peer::{
     AuditToken, COMPILED_TEAM_ID, CallerOrigin, ENV_ALLOW_ADHOC_PEER_AUTH,
@@ -161,16 +149,15 @@ pub use peer::{
     verify_peer, verify_peer_with_policy,
 };
 pub use reconnect::{
-    BackoffConfig, ReconnectMachine, ReconnectState, WAKE_JITTER_MAX_MS, WAKE_JITTER_MIN_MS,
-    is_security_error,
+    BackoffConfig, DEFAULT_DRAIN_RECONNECT_MS, ProductDaemonRunner, ReconnectMachine,
+    ReconnectState, RunnerExit, SessionExit, WAKE_JITTER_MAX_MS, WAKE_JITTER_MIN_MS,
+    is_security_error, parse_hub_draining_reconnect_ms,
 };
 pub use server::{
     CtlServerSession, InflightTracker, ServerConfig, negotiate_features, negotiate_hello,
 };
 #[cfg(any(test, feature = "sim"))]
-pub use sim::{
-    CtlListener, CtlTransport, InMemoryListener, InMemoryTransport, PeerAuth, SimClock, SimPeerAuth,
-};
+pub use sim::SimClock;
 pub use stream::{
     CBOR_RESERVED_BIT, FRAME_LEN_MASK, FrameHeaderKind, INBAND_FRAME_BIT, INBAND_STREAM_ID_LEN,
     InbandFrame, MAX_OPEN_STREAMS_PER_PEER, MAX_SHM_BYTES, SHM_HEADER_BYTES, ShmRegion,

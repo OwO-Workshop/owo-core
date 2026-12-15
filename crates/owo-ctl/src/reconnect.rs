@@ -2,8 +2,13 @@
 //! terminal `SecurityHalted` on security errors, and `EVFILT_VNODE` socket-directory wake
 //! support with `50..=300 ms` wake jitter.
 
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use serde_json::{Map, Value};
+
+use crate::clock::{Clock, UptimeClock};
 use crate::error::{CtlError, ErrorCode};
 use crate::io_poll::DirWatcher;
 
@@ -261,6 +266,244 @@ impl ReconnectMachine {
     }
 }
 
+/// Default `hub.draining` reconnect delay when notification params omit or fail to parse
+/// `reconnect_after_ms`.
+pub const DEFAULT_DRAIN_RECONNECT_MS: u64 = 100;
+
+/// Minimum clamped `hub.draining` reconnect wait in milliseconds.
+const MIN_DRAIN_RECONNECT_MS: u64 = 10;
+
+/// Maximum clamped `hub.draining` reconnect wait in milliseconds (`HubDrainingParams` ceiling).
+const MAX_DRAIN_RECONNECT_MS: u64 = 10_000;
+
+/// Default poll slice used for shutdown-interruptible backoff sleeps.
+const DEFAULT_POLL_SLICE: Duration = Duration::from_millis(50);
+
+/// Extracts and clamps `reconnect_after_ms` from `hub.draining` notification params,
+/// defaulting to [`DEFAULT_DRAIN_RECONNECT_MS`] when absent or non-integer.
+#[must_use]
+pub fn parse_hub_draining_reconnect_ms(params: &Map<String, Value>) -> u64 {
+    params
+        .get("reconnect_after_ms")
+        .and_then(Value::as_u64)
+        .unwrap_or(DEFAULT_DRAIN_RECONNECT_MS)
+        .clamp(MIN_DRAIN_RECONNECT_MS, MAX_DRAIN_RECONNECT_MS)
+}
+
+/// Outcome returned by a single connected product-daemon session inside [`ProductDaemonRunner`].
+#[derive(Debug)]
+pub enum SessionExit {
+    /// Daemon requested clean shutdown (e.g. Boring mode or SIGTERM); runner exits immediately.
+    Shutdown,
+    /// `owod` broadcast `hub.draining`; runner sleeps `reconnect_after_ms` without incrementing
+    /// exponential failure backoff, then reconnects.
+    Draining { reconnect_after_ms: u64 },
+    /// Clean peer close (`err.is_peer_closed()`) or transient disconnect; runner backs off and retries.
+    Disconnected,
+    /// Session terminated with a `CtlError`; security errors halt permanently, transient errors back off.
+    Error(CtlError),
+}
+
+/// Terminal exit reason returned by [`ProductDaemonRunner::run`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunnerExit {
+    /// The caller's `shutdown` flag became `true` or the session returned [`SessionExit::Shutdown`].
+    Shutdown,
+    /// A host-security violation transitioned [`ReconnectMachine`] into terminal `SecurityHalted`.
+    SecurityHalted,
+}
+
+/// Reusable reconnect loop for first-party product daemons (`ptyd`, `buddyd`, `hw-broker`,
+/// `stats`, `authd`), wrapping [`ReconnectMachine`], optional `EVFILT_VNODE` [`DirWatcher`],
+/// `hub.draining.reconnect_after_ms`, injectable [`Clock`], and an [`AtomicBool`] shutdown flag.
+pub struct ProductDaemonRunner<C: Clock = UptimeClock> {
+    machine: ReconnectMachine,
+    clock: C,
+    socket_path: Option<PathBuf>,
+    poll_slice: Duration,
+    last_error: Option<CtlError>,
+}
+
+impl ProductDaemonRunner<UptimeClock> {
+    /// Creates a production reconnect runner backed by [`UptimeClock`].
+    #[must_use]
+    pub const fn new_uptime(config: BackoffConfig, seed: u64) -> Self {
+        Self::new(config, seed, UptimeClock)
+    }
+}
+
+impl<C: Clock> ProductDaemonRunner<C> {
+    /// Creates a reconnect runner with an explicit [`Clock`] for deterministic testing.
+    #[must_use]
+    pub const fn new(config: BackoffConfig, seed: u64, clock: C) -> Self {
+        Self {
+            machine: ReconnectMachine::new(config, seed),
+            clock,
+            socket_path: None,
+            poll_slice: DEFAULT_POLL_SLICE,
+            last_error: None,
+        }
+    }
+
+    /// Configures the `owod.sock` path so backoff waits wake early via `EVFILT_VNODE` [`DirWatcher`].
+    #[must_use]
+    pub fn with_socket_path(mut self, socket_path: impl Into<PathBuf>) -> Self {
+        self.socket_path = Some(socket_path.into());
+        self
+    }
+
+    /// Overrides the shutdown-check poll slice used during backoff sleeps (clamped to `>= 1 ms`).
+    #[must_use]
+    pub fn with_poll_slice(mut self, slice: Duration) -> Self {
+        self.poll_slice = slice.max(Duration::from_millis(1));
+        self
+    }
+
+    /// Returns the underlying [`ReconnectMachine`] for inspection.
+    #[must_use]
+    pub const fn machine(&self) -> &ReconnectMachine {
+        &self.machine
+    }
+
+    /// Returns the most recent connect or session [`CtlError`], if any.
+    #[must_use]
+    pub const fn last_error(&self) -> Option<&CtlError> {
+        self.last_error.as_ref()
+    }
+
+    /// Runs the connect -> serve -> backoff/drain reconnect loop until `shutdown` is set,
+    /// `serve` returns [`SessionExit::Shutdown`], or a security error halts the runner.
+    pub fn run<S, FC, FS>(
+        &mut self,
+        shutdown: &AtomicBool,
+        mut connect: FC,
+        mut serve: FS,
+    ) -> RunnerExit
+    where
+        FC: FnMut() -> Result<S, CtlError>,
+        FS: FnMut(S) -> SessionExit,
+    {
+        let mut dir_watcher = self
+            .socket_path
+            .as_deref()
+            .and_then(Path::parent)
+            .and_then(|dir| DirWatcher::new(dir).ok());
+
+        while !shutdown.load(Ordering::Acquire) && !self.machine.is_security_halted() {
+            self.machine.on_connect_start();
+            match connect() {
+                Ok(session) => {
+                    self.machine.on_handshake_complete();
+                    match serve(session) {
+                        SessionExit::Shutdown => return RunnerExit::Shutdown,
+                        SessionExit::Draining { reconnect_after_ms } => {
+                            if shutdown.load(Ordering::Acquire) {
+                                return RunnerExit::Shutdown;
+                            }
+                            let wait = Duration::from_millis(
+                                reconnect_after_ms
+                                    .clamp(MIN_DRAIN_RECONNECT_MS, MAX_DRAIN_RECONNECT_MS),
+                            );
+                            self.sleep_interruptible(wait, shutdown);
+                        }
+                        SessionExit::Disconnected => {
+                            if shutdown.load(Ordering::Acquire) {
+                                return RunnerExit::Shutdown;
+                            }
+                            let delay = self.machine.on_failure();
+                            self.wait_backoff_interruptible(delay, &mut dir_watcher, shutdown);
+                        }
+                        SessionExit::Error(err) => {
+                            let delay = self.machine.on_error(&err);
+                            self.last_error = Some(err);
+                            let Some(delay) = delay else {
+                                return RunnerExit::SecurityHalted;
+                            };
+                            if shutdown.load(Ordering::Acquire) {
+                                return RunnerExit::Shutdown;
+                            }
+                            self.wait_backoff_interruptible(delay, &mut dir_watcher, shutdown);
+                        }
+                    }
+                }
+                Err(err) => {
+                    let delay = self.machine.on_error(&err);
+                    self.last_error = Some(err);
+                    let Some(delay) = delay else {
+                        return RunnerExit::SecurityHalted;
+                    };
+                    if shutdown.load(Ordering::Acquire) {
+                        return RunnerExit::Shutdown;
+                    }
+                    self.wait_backoff_interruptible(delay, &mut dir_watcher, shutdown);
+                }
+            }
+        }
+
+        if self.machine.is_security_halted() {
+            RunnerExit::SecurityHalted
+        } else {
+            RunnerExit::Shutdown
+        }
+    }
+
+    fn sleep_interruptible(&self, total: Duration, shutdown: &AtomicBool) {
+        let mut remaining = total;
+        while !remaining.is_zero() && !shutdown.load(Ordering::Acquire) {
+            let slice = remaining.min(self.poll_slice);
+            self.clock.sleep(slice);
+            remaining = remaining.saturating_sub(slice);
+        }
+    }
+
+    fn wait_backoff_interruptible(
+        &mut self,
+        fallback_delay: Duration,
+        watcher: &mut Option<DirWatcher>,
+        shutdown: &AtomicBool,
+    ) {
+        let delay = match self.machine.state() {
+            ReconnectState::WaitingBackoff { delay, .. } => delay,
+            _ => fallback_delay,
+        };
+        if watcher.is_none()
+            && let Some(dir) = self.socket_path.as_deref().and_then(Path::parent)
+        {
+            *watcher = DirWatcher::new(dir).ok();
+        }
+
+        let mut remaining = delay;
+        while !remaining.is_zero() && !shutdown.load(Ordering::Acquire) {
+            let slice = remaining.min(self.poll_slice);
+            if let Some(w) = watcher.as_mut() {
+                match w.wait_change(slice) {
+                    Ok(true) => {
+                        if let Some(jitter) = self.machine.next_wake_jitter() {
+                            self.sleep_interruptible(jitter, shutdown);
+                        }
+                        self.machine.on_dir_event();
+                        return;
+                    }
+                    Ok(false) => {
+                        remaining = remaining.saturating_sub(slice);
+                    }
+                    Err(_) => {
+                        *watcher = None;
+                        self.sleep_interruptible(slice, shutdown);
+                        remaining = remaining.saturating_sub(slice);
+                    }
+                }
+            } else {
+                self.clock.sleep(slice);
+                remaining = remaining.saturating_sub(slice);
+            }
+        }
+        if !self.machine.is_security_halted() {
+            self.machine.on_dir_event();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -430,6 +673,131 @@ mod tests {
         assert!(
             elapsed < Duration::from_secs(2),
             "expected early wake well before 5s backoff, elapsed={elapsed:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn product_daemon_runner_doubles_backoff_resets_on_connect_and_honors_drain() -> TestResult {
+        use crate::sim::SimClock;
+        use std::sync::atomic::AtomicBool;
+
+        let clock = SimClock::new(1_000);
+        let shutdown = AtomicBool::new(false);
+        let cfg = BackoffConfig {
+            initial_ms: 100,
+            max_ms: 400,
+            jitter_pct: 0,
+        };
+        let mut runner = ProductDaemonRunner::new(cfg, 0x1234, clock.clone());
+
+        let mut connect_times = Vec::new();
+        let mut step = 0usize;
+        let exit = runner.run(
+            &shutdown,
+            || {
+                connect_times.push(clock.now_ms());
+                step += 1;
+                match step {
+                    // Fail 3 times -> backoff 100ms, 200ms, 400ms.
+                    1..=3 => Err(CtlError::io(
+                        "connect",
+                        io::Error::from(io::ErrorKind::ConnectionRefused),
+                    )),
+                    // Succeed (resets attempt counter to 0), then hub.draining(150ms).
+                    4 => Ok("drain-session"),
+                    // Succeed again, then clean disconnect -> fresh 100ms backoff!
+                    5 => Ok("disconnect-session"),
+                    // Final connect -> clean shutdown.
+                    _ => Ok("final-session"),
+                }
+            },
+            |tag| match tag {
+                "drain-session" => SessionExit::Draining {
+                    reconnect_after_ms: 150,
+                },
+                "disconnect-session" => SessionExit::Disconnected,
+                _ => SessionExit::Shutdown,
+            },
+        );
+
+        assert_eq!(exit, RunnerExit::Shutdown);
+        assert_eq!(
+            connect_times,
+            vec![
+                1_000, // attempt 1 fails -> +100ms
+                1_100, // attempt 2 fails -> +200ms
+                1_300, // attempt 3 fails -> +400ms
+                1_700, // attempt 4 connects -> drain +150ms (no backoff increment)
+                1_850, // attempt 5 connects -> disconnect -> reset backoff +100ms
+                1_950, // attempt 6 connects -> SessionExit::Shutdown
+            ]
+        );
+        assert_eq!(runner.machine().attempt(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn product_daemon_runner_exits_immediately_on_shutdown_and_security_halted() -> TestResult {
+        use crate::sim::SimClock;
+        use std::sync::atomic::AtomicBool;
+
+        // 1. Already-set shutdown flag makes zero connect attempts and advances 0ms.
+        let clock = SimClock::new(5_000);
+        let shutdown = AtomicBool::new(true);
+        let mut runner = ProductDaemonRunner::new(BackoffConfig::default(), 7, clock.clone());
+        let mut calls = 0usize;
+        let exit = runner.run(
+            &shutdown,
+            || -> Result<(), CtlError> {
+                calls += 1;
+                Ok(())
+            },
+            |()| SessionExit::Disconnected,
+        );
+        assert_eq!(exit, RunnerExit::Shutdown);
+        assert_eq!(calls, 0);
+        assert_eq!(clock.now_ms(), 5_000);
+
+        // 2. Security error on connect halts immediately with zero retry and zero sleep.
+        let shutdown_live = AtomicBool::new(false);
+        let mut sec_runner = ProductDaemonRunner::new(BackoffConfig::default(), 9, clock.clone());
+        let mut sec_calls = 0usize;
+        let sec_exit = sec_runner.run(
+            &shutdown_live,
+            || -> Result<(), CtlError> {
+                sec_calls += 1;
+                Err(CtlError::PeerUidMismatch {
+                    peer_uid: 502,
+                    expected_uid: 501,
+                })
+            },
+            |()| SessionExit::Shutdown,
+        );
+        assert_eq!(sec_exit, RunnerExit::SecurityHalted);
+        assert_eq!(sec_calls, 1);
+        assert_eq!(clock.now_ms(), 5_000);
+        assert!(sec_runner.machine().is_security_halted());
+        assert!(matches!(
+            sec_runner.last_error(),
+            Some(CtlError::PeerUidMismatch { .. })
+        ));
+
+        // 3. `parse_hub_draining_reconnect_ms` extracts valid hints, clamps extremes, and defaults safely.
+        let mut valid = Map::new();
+        valid.insert("target_version".into(), Value::String("2.0.1".into()));
+        valid.insert("reason".into(), Value::String("self_update".into()));
+        valid.insert("deadline_ms".into(), Value::from(2_000));
+        valid.insert("reconnect_after_ms".into(), Value::from(250));
+        valid.insert("handoff_mode".into(), Value::String("launchd_fd".into()));
+        assert_eq!(parse_hub_draining_reconnect_ms(&valid), 250);
+        valid.insert("reconnect_after_ms".into(), Value::from(1));
+        assert_eq!(parse_hub_draining_reconnect_ms(&valid), MIN_DRAIN_RECONNECT_MS);
+        valid.insert("reconnect_after_ms".into(), Value::from(999_999));
+        assert_eq!(parse_hub_draining_reconnect_ms(&valid), MAX_DRAIN_RECONNECT_MS);
+        assert_eq!(
+            parse_hub_draining_reconnect_ms(&Map::new()),
+            DEFAULT_DRAIN_RECONNECT_MS
         );
         Ok(())
     }
