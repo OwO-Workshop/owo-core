@@ -203,7 +203,7 @@ fn v16_layout_geometry_and_strict_boring_fun_invariance() -> TestResult {
     let (cols_open, rows_open) = terminal_grid_for_viewport(1_440, 900, true);
     let (cols_closed, rows_closed) = terminal_grid_for_viewport(1_440, 900, false);
     assert!(cols_closed > cols_open);
-    assert_eq!(rows_open, 32);
+    assert_eq!(rows_open, 35);
     assert_eq!(rows_open, rows_closed);
 
     // Verify §3.4 Strict Layout Invariance on BoringShell::build_scene across Boring & Fun.
@@ -440,7 +440,16 @@ fn interactive_clicks_chords_cmd_held_and_scrollback_routing() -> TestResult {
     let _ = shell.inject_batch(&batch(vec![click_target("auth_handoff_confirm")]), &clock)?;
     assert!(shell.top_bar().pending_handoff.is_none());
 
-    // 4. Right panel tabs (Tickets / Speak / Files) + Speak dictation insert + Cmd+\ toggle.
+    // 4. Right panel tabs (Tickets / Speak / Files) + Speak dictation insert to PTY + Cmd+\ toggle.
+    let (speak_pty_client, mut speak_pty_peer) = std::os::unix::net::UnixStream::pair()?;
+    speak_pty_peer.set_nonblocking(true)?;
+    shell.attach_active_pty_stream(speak_pty_client)?;
+    for idx in 0..48 {
+        shell
+            .terminal_mut()
+            .screen_mut()
+            .feed_bytes(format!("scrollback line {idx}\r\n").as_bytes());
+    }
     let _ = shell.inject_batch(
         &batch(vec![
             key_tap("Escape", &[], 1),
@@ -451,7 +460,11 @@ fn interactive_clicks_chords_cmd_held_and_scrollback_routing() -> TestResult {
         &clock,
     )?;
     assert_eq!(shell.right_panel().active_tab, RightPanelTab::Files);
-    assert!(!shell.terminal().composer_draft().is_empty());
+    let inserted = drain_pty_nonblocking(&mut speak_pty_peer)?;
+    assert!(
+        !inserted.is_empty() && !inserted.ends_with(b"\r"),
+        "Speak insert must paste transcript directly to PTY without trailing CR"
+    );
     let res = shell.inject_batch(&batch(vec![key_tap("\\", &["cmd"], 1)]), &clock)?;
     assert!(!res.right_panel_open);
     let res = shell.inject_batch(&batch(vec![key_tap("b", &["cmd"], 1)]), &clock)?;
@@ -1078,7 +1091,7 @@ fn wave3_double_tap_260ms_chords_pending_cmd_n_cancel_and_panel_focus_ring() -> 
 }
 
 #[test]
-fn wave3_habitat_settings_bidirectional_sync_composer_speak_and_drag_to_folder() -> TestResult {
+fn wave3_habitat_settings_bidirectional_sync_pty_speak_and_drag_to_folder() -> TestResult {
     let clock = ManualClock::new(90_000);
     let mut shell = BoringShell::with_v16_demo_workspace();
     shell.set_buddy_installed(true);
@@ -1148,26 +1161,26 @@ fn wave3_habitat_settings_bidirectional_sync_composer_speak_and_drag_to_folder()
     assert_eq!(shell.palette_id(), biome_after_next);
     let _ = shell.inject_batch(&batch(vec![click_target("settings_close")]), &clock)?;
 
-    // 4. Multi-line composer (`Shift+Enter`, `Enter` submit, `Up` history) + Speak insert into composer.
+    // 4. Direct PTY typing + Speak insert directly to PTY (bracketed when ?2004h, no trailing CR).
+    let (pty_client, mut pty_peer) = std::os::unix::net::UnixStream::pair()?;
+    pty_peer.set_nonblocking(true)?;
+    shell.attach_active_pty_stream(pty_client)?;
     let _ = shell.inject_batch(
         &batch(vec![
-            click_target("terminal_composer"),
+            click_target("terminal_viewport"),
             InjectEvent::Text {
                 text: "echo line1".into(),
             },
-            key_tap("enter", &["shift"], 1),
-            InjectEvent::Text {
-                text: "echo line2".into(),
-            },
+            key_tap("enter", &[], 1),
         ]),
         &clock,
     )?;
-    assert_eq!(shell.terminal().composer_draft(), "echo line1\necho line2");
-    let _ = shell.inject_batch(&batch(vec![key_tap("enter", &[], 1)]), &clock)?;
-    assert!(shell.terminal().composer_draft().is_empty());
-    let _ = shell.inject_batch(&batch(vec![key_tap("arrowup", &[], 1)]), &clock)?;
-    assert_eq!(shell.terminal().composer_draft(), "echo line1\necho line2");
+    assert_eq!(drain_pty_nonblocking(&mut pty_peer)?, b"echo line1\r");
 
+    shell
+        .terminal_mut()
+        .screen_mut()
+        .feed_bytes(b"\x1b[?2004h");
     let _ = shell.inject_batch(
         &batch(vec![
             click_target("right_tab_speak"),
@@ -1175,10 +1188,14 @@ fn wave3_habitat_settings_bidirectional_sync_composer_speak_and_drag_to_folder()
         ]),
         &clock,
     )?;
-    assert!(shell
-        .terminal()
-        .composer_draft()
-        .contains("cargo test -p owo-mux-core"));
+    let speak_bytes = drain_pty_nonblocking(&mut pty_peer)?;
+    let speak_str = std::str::from_utf8(&speak_bytes)?;
+    assert!(
+        speak_str.starts_with("\x1b[200~")
+            && speak_str.contains("cargo test -p owo-mux-core")
+            && speak_str.ends_with("\x1b[201~"),
+        "Speak insert under ?2004h must frame transcript with bracketed paste and no trailing CR, got {speak_str:?}"
+    );
 
     // 5. Drag session card onto another folder header moves it cleanly.
     let (_, rects) = shell.build_scene(1_440, 900, 1.0, clock.now_ms())?;
@@ -1730,9 +1747,16 @@ fn ticket_86_universal_cmd_arrow_enter_and_double_tap_intra_menu_navigation() ->
     let _ = shell.inject_batch(&batch(vec![key_tap("ArrowRight", &[], 2)]), &clock)?;
     assert_eq!(shell.right_panel().active_tab, RightPanelTab::Speak);
 
-    // Enter on Speak tab inserts focused transcript into composer & focuses terminal!
+    // Enter on Speak tab pastes focused transcript directly into attached PTY & focuses terminal!
+    let (speak_client, mut speak_peer) = std::os::unix::net::UnixStream::pair()?;
+    speak_peer.set_nonblocking(true)?;
+    shell.attach_active_pty_stream(speak_client)?;
     let _ = shell.inject_batch(&batch(vec![key_tap("Enter", &[], 1)]), &clock)?;
-    assert!(!shell.terminal().composer_draft().is_empty());
+    let pasted = drain_pty_nonblocking(&mut speak_peer)?;
+    assert!(
+        !pasted.is_empty() && !pasted.ends_with(b"\r"),
+        "Enter on Speak tab must paste transcript to PTY without trailing CR"
+    );
     assert_eq!(shell.focused_panel(), None);
 
     // Re-focus RightPanel via Cmd+ArrowRight x2 and test single Cmd+ArrowRight -> Files,
@@ -3444,7 +3468,7 @@ fn ticket_117_double_tap_indicator_ticks_light_1st_on_single_2nd_on_double_and_c
 }
 
 #[test]
-fn ticket_131_pty_grid_21px_parity_composer_and_offline_banner_zero_clipping() -> TestResult {
+fn ticket_131_pty_grid_21px_parity_and_offline_banner_zero_clipping() -> TestResult {
     use owo_mux::shell::PtyShellAction;
     use owo_mux::terminal_pane::TelemetryStripData;
 
@@ -3507,17 +3531,17 @@ fn ticket_131_pty_grid_21px_parity_composer_and_offline_banner_zero_clipping() -
         Ok(())
     };
 
-    // 1. Exact 21px viewport grid parity at 1440x900 and 1280x800 (right panel open & closed).
+    // 1. Exact 21px full-height viewport grid parity at 1440x900 and 1280x800 (right panel open & closed).
     for &(w, h, right_open, expected_rows) in &[
-        (1_440_u32, 900_u32, true, 32_u16),
-        (1_440, 900, false, 32),
-        (1_280, 800, true, 27),
-        (1_280, 800, false, 27),
+        (1_440_u32, 900_u32, true, 35_u16),
+        (1_440, 900, false, 35),
+        (1_280, 800, true, 30),
+        (1_280, 800, false, 30),
     ] {
         let (cols, rows) = terminal_grid_for_viewport(w, h, right_open);
         assert_eq!(
             rows, expected_rows,
-            "viewport {w}x{h} (right_open={right_open}) must compute exact 21px row count"
+            "viewport {w}x{h} (right_open={right_open}) must compute exact 21px full-height row count"
         );
         let mut shell = BoringShell::with_v16_demo_workspace();
         shell.right_panel_mut().is_open = right_open;
@@ -3539,102 +3563,11 @@ fn ticket_131_pty_grid_21px_parity_composer_and_offline_banner_zero_clipping() -
         );
     }
 
-    // 2. Multi-line composer growth (2 -> 3 -> 4 lines -> 5 capped -> submit back to 2)
-    //    resizes PTY rows once per height change with zero duplicate ResizeSession actions.
-    let clock = ManualClock::new(10_000);
+    // 2. Offline banner toggle at 1440x900 (35 -> 34 rows), idempotent, then restore (34 -> 35).
     let mut shell = BoringShell::with_v16_demo_workspace();
-    assert_eq!(shell.terminal().screen().rows(), 32);
+    assert_eq!(shell.terminal().screen().rows(), 35);
     let _ = shell.take_pty_actions();
 
-    // Focus composer (still 2 lines -> zero resize).
-    let _ = shell.inject_batch(&batch(vec![click_target("terminal_composer")]), &clock)?;
-    assert!(
-        shell.take_pty_actions().is_empty(),
-        "focusing 2-line composer must not emit spurious ResizeSession"
-    );
-
-    // Line 1 + Shift+Enter -> 2 lines (still min 2 lines -> zero resize).
-    let _ = shell.inject_batch(
-        &batch(vec![
-            InjectEvent::Text {
-                text: "line1".into(),
-            },
-            key_tap("Enter", &["shift"], 1),
-            InjectEvent::Text {
-                text: "line2".into(),
-            },
-        ]),
-        &clock,
-    )?;
-    assert_eq!(shell.terminal().screen().rows(), 32);
-    assert!(
-        shell.take_pty_actions().is_empty(),
-        "staying at 2 composer lines must emit zero ResizeSession"
-    );
-
-    // 2 -> 3 lines: shrinks 32 -> 31 and emits exactly one ResizeSession.
-    let _ = shell.inject_batch(
-        &batch(vec![
-            key_tap("Enter", &["shift"], 1),
-            InjectEvent::Text {
-                text: "line3".into(),
-            },
-        ]),
-        &clock,
-    )?;
-    assert_eq!(shell.terminal().screen().rows(), 31);
-    let resize_3: Vec<_> = shell
-        .take_pty_actions()
-        .into_iter()
-        .filter(|a| matches!(a, PtyShellAction::ResizeSession { .. }))
-        .collect();
-    assert_eq!(
-        resize_3.len(),
-        1,
-        "2->3 composer lines must emit exactly 1 ResizeSession, got {resize_3:?}"
-    );
-    assert_last_row_visible(&mut shell, 1_440, 900, "COMP_3_LINES")?;
-
-    // 3 -> 4 lines: shrinks 31 -> 30 and emits exactly one ResizeSession.
-    let _ = shell.inject_batch(
-        &batch(vec![
-            key_tap("Enter", &["shift"], 1),
-            InjectEvent::Text {
-                text: "line4".into(),
-            },
-        ]),
-        &clock,
-    )?;
-    assert_eq!(shell.terminal().screen().rows(), 30);
-    let resize_4: Vec<_> = shell
-        .take_pty_actions()
-        .into_iter()
-        .filter(|a| matches!(a, PtyShellAction::ResizeSession { .. }))
-        .collect();
-    assert_eq!(
-        resize_4.len(),
-        1,
-        "3->4 composer lines must emit exactly 1 ResizeSession, got {resize_4:?}"
-    );
-    assert_last_row_visible(&mut shell, 1_440, 900, "COMP_4_LINES")?;
-
-    // 4 -> 5 lines (capped at COMPOSER_MAX_LINES = 4): zero redundant ResizeSession.
-    let _ = shell.inject_batch(
-        &batch(vec![
-            key_tap("Enter", &["shift"], 1),
-            InjectEvent::Text {
-                text: "line5".into(),
-            },
-        ]),
-        &clock,
-    )?;
-    assert_eq!(shell.terminal().screen().rows(), 30);
-    assert!(
-        shell.take_pty_actions().is_empty(),
-        "4->5 composer lines (height capped) must emit zero ResizeSession"
-    );
-
-    // 3. Offline banner toggle on top of 4-line composer (30 -> 29 rows), idempotent, then restore.
     let mut tele = TelemetryStripData {
         ctx_pct: Some(34),
         five_h_pct: Some(28),
@@ -3646,18 +3579,18 @@ fn ticket_131_pty_grid_21px_parity_composer_and_offline_banner_zero_clipping() -
         link_offline: true,
     };
     shell.set_telemetry(tele);
-    assert_eq!(shell.terminal().screen().rows(), 29);
+    assert_eq!(shell.terminal().screen().rows(), 34);
     let offline_resizes: Vec<_> = shell
         .take_pty_actions()
         .into_iter()
-        .filter(|a| matches!(a, PtyShellAction::ResizeSession { rows: 29, .. }))
+        .filter(|a| matches!(a, PtyShellAction::ResizeSession { rows: 34, .. }))
         .collect();
     assert_eq!(
         offline_resizes.len(),
         1,
-        "enabling offline banner must emit exactly 1 ResizeSession(rows=29)"
+        "enabling offline banner must emit exactly 1 ResizeSession(rows=34)"
     );
-    assert_last_row_visible(&mut shell, 1_440, 900, "COMP4_OFFLINE")?;
+    assert_last_row_visible(&mut shell, 1_440, 900, "OFFLINE_34")?;
 
     // Repeating identical offline telemetry emits zero duplicate ResizeSession.
     shell.set_telemetry(tele);
@@ -3666,72 +3599,41 @@ fn ticket_131_pty_grid_21px_parity_composer_and_offline_banner_zero_clipping() -
         "repeated identical offline telemetry must emit zero ResizeSession"
     );
 
-    // Submit composer back to empty (2 lines while still offline -> 29 -> 30 rows).
-    let _ = shell.inject_batch(&batch(vec![key_tap("Enter", &[], 1)]), &clock)?;
-    assert_eq!(shell.terminal().screen().rows(), 30);
-    let submit_resizes: Vec<_> = shell
-        .take_pty_actions()
-        .into_iter()
-        .filter(|a| matches!(a, PtyShellAction::ResizeSession { rows: 30, .. }))
-        .collect();
-    assert_eq!(
-        submit_resizes.len(),
-        1,
-        "clearing 4-line composer while offline must emit 1 ResizeSession(rows=30)"
-    );
-    assert_last_row_visible(&mut shell, 1_440, 900, "COMP2_OFFLINE")?;
-
-    // Reconnect (link_offline = false -> 30 -> 32 rows).
+    // Reconnect (link_offline = false -> 34 -> 35 rows).
     tele.link_offline = false;
     shell.set_telemetry(tele);
-    assert_eq!(shell.terminal().screen().rows(), 32);
+    assert_eq!(shell.terminal().screen().rows(), 35);
     let reconnect_resizes: Vec<_> = shell
         .take_pty_actions()
         .into_iter()
-        .filter(|a| matches!(a, PtyShellAction::ResizeSession { rows: 32, .. }))
+        .filter(|a| matches!(a, PtyShellAction::ResizeSession { rows: 35, .. }))
         .collect();
     assert_eq!(
         reconnect_resizes.len(),
         1,
-        "clearing offline banner must emit 1 ResizeSession(rows=32)"
+        "clearing offline banner must emit 1 ResizeSession(rows=35)"
     );
-    assert_last_row_visible(&mut shell, 1_440, 900, "RECONNECTED_32")?;
+    assert_last_row_visible(&mut shell, 1_440, 900, "RECONNECTED_35")?;
 
-    // 4. Same combined 4-line composer + offline banner invariant at 1280x800.
+    // 3. Offline banner invariant at 1280x800 (30 -> 29 rows).
     let mut shell_small = BoringShell::with_v16_demo_workspace();
     let (c1280, r1280) = terminal_grid_for_viewport(1_280, 800, true);
     let _ = shell_small.resize_active_terminal(c1280, r1280)?;
-    let _ = shell_small.take_pty_actions();
-    let _ = shell_small.inject_batch_in_viewport(
-        &batch(vec![
-            click_target("terminal_composer"),
-            InjectEvent::Text { text: "a".into() },
-            key_tap("Enter", &["shift"], 1),
-            InjectEvent::Text { text: "b".into() },
-            key_tap("Enter", &["shift"], 1),
-            InjectEvent::Text { text: "c".into() },
-            key_tap("Enter", &["shift"], 1),
-            InjectEvent::Text { text: "d".into() },
-        ]),
-        &clock,
-        1_280,
-        800,
-    )?;
-    assert_eq!(shell_small.terminal().screen().rows(), 25);
-    assert_last_row_visible(&mut shell_small, 1_280, 800, "SMALL_COMP4")?;
+    assert_eq!(shell_small.terminal().screen().rows(), 30);
+    assert_last_row_visible(&mut shell_small, 1_280, 800, "SMALL_30")?;
 
     tele.link_offline = true;
     shell_small.set_telemetry(tele);
-    assert_eq!(shell_small.terminal().screen().rows(), 24);
-    assert_last_row_visible(&mut shell_small, 1_280, 800, "SMALL_COMP4_OFF")?;
+    assert_eq!(shell_small.terminal().screen().rows(), 29);
+    assert_last_row_visible(&mut shell_small, 1_280, 800, "SMALL_OFF_29")?;
 
-    // 5. SessionLinkState::Disconnected via sync_live_sessions shrinks rows by the 28px banner
+    // 4. SessionLinkState::Disconnected via sync_live_sessions shrinks rows by the 28px banner
     //    and restores them cleanly upon reconnect, while sync_terminal_grid_for_viewport is idempotent.
     let mut live_shell = BoringShell::with_v16_live_workspace(None, Some("macbook".into()));
     assert!(live_shell.sync_terminal_grid_for_viewport(1_440, 900));
     assert!(!live_shell.sync_terminal_grid_for_viewport(1_440, 900));
     let active_id = live_shell.left_rail().active_session_id().to_owned();
-    assert_eq!(live_shell.terminal().screen().rows(), 32);
+    assert_eq!(live_shell.terminal().screen().rows(), 35);
     let _ = live_shell.take_pty_actions();
 
     live_shell.hydrate_live_pty_sessions(&[owo_mux::live_data::LivePtySessionMeta {
@@ -3748,16 +3650,16 @@ fn ticket_131_pty_grid_21px_parity_composer_and_offline_banner_zero_clipping() -
         command: None,
         agent_profile: None,
     }]);
-    assert_eq!(live_shell.terminal().screen().rows(), 30);
+    assert_eq!(live_shell.terminal().screen().rows(), 34);
     let disc_resizes: Vec<_> = live_shell
         .take_pty_actions()
         .into_iter()
-        .filter(|a| matches!(a, PtyShellAction::ResizeSession { rows: 30, .. }))
+        .filter(|a| matches!(a, PtyShellAction::ResizeSession { rows: 34, .. }))
         .collect();
     assert_eq!(
         disc_resizes.len(),
         1,
-        "SessionLinkState::Disconnected must emit 1 ResizeSession(rows=30)"
+        "SessionLinkState::Disconnected must emit 1 ResizeSession(rows=34)"
     );
     assert_last_row_visible(&mut live_shell, 1_440, 900, "LINK_DISCONNECTED")?;
 
@@ -3775,30 +3677,18 @@ fn ticket_131_pty_grid_21px_parity_composer_and_offline_banner_zero_clipping() -
         command: None,
         agent_profile: None,
     }]);
-    assert_eq!(live_shell.terminal().screen().rows(), 32);
+    assert_eq!(live_shell.terminal().screen().rows(), 35);
     let reconn_resizes: Vec<_> = live_shell
         .take_pty_actions()
         .into_iter()
-        .filter(|a| matches!(a, PtyShellAction::ResizeSession { rows: 32, .. }))
+        .filter(|a| matches!(a, PtyShellAction::ResizeSession { rows: 35, .. }))
         .collect();
     assert_eq!(
         reconn_resizes.len(),
         1,
-        "reconnecting SessionLinkState::Connected must emit 1 ResizeSession(rows=32)"
+        "reconnecting SessionLinkState::Connected must emit 1 ResizeSession(rows=35)"
     );
     assert_last_row_visible(&mut live_shell, 1_440, 900, "LINK_RECONNECTED")?;
-
-    // 6. Soft word-wrap in composer (long text with zero newlines) also shrinks PTY rows cleanly.
-    let long_wrap = "word ".repeat(65);
-    let _ = live_shell.inject_batch(
-        &batch(vec![
-            click_target("terminal_composer"),
-            InjectEvent::Text { text: long_wrap },
-        ]),
-        &clock,
-    )?;
-    assert_eq!(live_shell.terminal().screen().rows(), 30);
-    assert_last_row_visible(&mut live_shell, 1_440, 900, "SOFT_WRAP_4_LINES")?;
     Ok(())
 }
 
@@ -3935,10 +3825,10 @@ fn ticket_124_esc_hold_delete_left_rail_gate_pty_forward_and_close_pointer_leave
         "Escape with PanelFocus::Center must immediately forward 0x1b to attached PTY"
     );
 
-    // 3. Typing in Composer: Esc hold never arms/deletes.
+    // 3. Typing in Terminal Viewport: Esc hold never arms/deletes.
     let _ = shell.inject_batch(
         &batch(vec![
-            click_target("terminal_composer"),
+            click_target("terminal_viewport"),
             InjectEvent::Text {
                 text: "draft".into(),
             },
@@ -4556,7 +4446,7 @@ fn drain_pty_nonblocking(
 }
 
 #[test]
-fn ticket_133_tab_and_shift_tab_panel_cycle_preserves_pty_and_composer_tab() -> TestResult {
+fn ticket_133_tab_and_shift_tab_panel_cycle_preserves_pty_tab() -> TestResult {
     let clock = ManualClock::new(210_000);
     let mut shell = BoringShell::with_v16_demo_workspace();
     let (client_stream, mut pty_peer) = std::os::unix::net::UnixStream::pair()?;
@@ -4577,7 +4467,7 @@ fn ticket_133_tab_and_shift_tab_panel_cycle_preserves_pty_and_composer_tab() -> 
         .ok_or("active session missing from left rail")?;
     let next_sid = &session_ids[(initial_idx + 1) % session_ids.len()];
 
-    // 1. terminal_viewport focused (focused_panel == None, !composer_focused): Tab goes to PTY.
+    // 1. terminal_viewport focused (focused_panel == None): Tab goes to PTY.
     let _ = shell.inject_batch(&batch(vec![click_target("terminal_viewport")]), &clock)?;
     assert_eq!(shell.focused_panel(), None);
     let _ = shell.inject_batch(&batch(vec![key_tap("Tab", &[], 1)]), &clock)?;
@@ -4588,24 +4478,7 @@ fn ticket_133_tab_and_shift_tab_panel_cycle_preserves_pty_and_composer_tab() -> 
     );
     assert_eq!(shell.left_rail().active_session_id(), initial_sid);
 
-    // 2. Composer focused without slash popup: Tab cycles to next session and Shift+Tab cycles back
-    //    without inserting a tab into composer or leaking \t to PTY (#230).
-    let _ = shell.inject_batch(&batch(vec![click_target("terminal_composer")]), &clock)?;
-    let _ = shell.inject_batch(&batch(vec![key_tap("Tab", &[], 1)]), &clock)?;
-    assert_eq!(shell.left_rail().active_session_id(), next_sid.as_str());
-    assert_eq!(shell.terminal().session_id(), next_sid.as_str());
-    assert!(shell.terminal().composer_draft().is_empty());
-    assert!(
-        drain_pty_nonblocking(&mut pty_peer)?.is_empty(),
-        "Tab cycling sessions from composer must not leak \\t to PTY"
-    );
-
-    let _ = shell.inject_batch(&batch(vec![key_tap("Tab", &["shift"], 1)]), &clock)?;
-    assert_eq!(shell.left_rail().active_session_id(), initial_sid);
-    assert_eq!(shell.terminal().session_id(), initial_sid);
-    assert!(drain_pty_nonblocking(&mut pty_peer)?.is_empty());
-
-    // 3. Side panel focus active (LeftRail via Cmd+Left): Tab cycles sessions (not panels) without
+    // 2. Side panel focus active (LeftRail via Cmd+Left): Tab cycles sessions (not panels) without
     //    leaking \t; Cmd+Right still moves panel focus to RightPanel.
     shell.right_panel_mut().is_open = false;
     let _ = shell.inject_batch(&batch(vec![click_target("terminal_viewport")]), &clock)?;
@@ -4625,7 +4498,7 @@ fn ticket_133_tab_and_shift_tab_panel_cycle_preserves_pty_and_composer_tab() -> 
         "Tab while cycling sessions from LeftRail must NOT leak \\t to PTY"
     );
 
-    // 4. Cmd+Right×2 navigates to RightPanel, and Shift+Tab from RightPanel cycles to previous session.
+    // 3. Cmd+Right×2 navigates to RightPanel, and Shift+Tab from RightPanel cycles to previous session.
     let _ = shell.inject_batch(&batch(vec![key_tap("ArrowRight", &["cmd"], 2)]), &clock)?;
     assert!(shell.right_panel().is_open);
     assert_eq!(shell.focused_panel(), Some(PanelFocus::RightPanel));
@@ -4639,52 +4512,46 @@ fn ticket_133_tab_and_shift_tab_panel_cycle_preserves_pty_and_composer_tab() -> 
 }
 
 #[test]
-fn ticket_133_type_to_focus_from_side_panels_focuses_composer_without_dropping_char() -> TestResult
-{
+fn ticket_133_type_to_focus_from_side_panels_routes_directly_to_pty_without_dropping_char(
+) -> TestResult {
     let clock = ManualClock::new(220_000);
     let mut shell = BoringShell::with_v16_demo_workspace();
     let (client_stream, mut pty_peer) = std::os::unix::net::UnixStream::pair()?;
     pty_peer.set_nonblocking(true)?;
     shell.attach_active_pty_stream(client_stream)?;
 
-    // 1. From LeftRail with attached PTY: typing "a" clears focused_panel, focuses composer,
-    //    inserts "a" without dropping it, and sends nothing raw to PTY.
+    // 1. From LeftRail (e.g. after Cmd+Left or Cmd+Down): typing "a" clears focused_panel,
+    //    focuses terminal_viewport, and sends "a" directly to PTY without dropping it.
     let _ = shell.inject_batch(&batch(vec![click_target("terminal_viewport")]), &clock)?;
     let _ = shell.inject_batch(&batch(vec![key_tap("ArrowLeft", &["cmd"], 1)]), &clock)?;
     assert_eq!(shell.focused_panel(), Some(PanelFocus::LeftRail));
-    assert!(!shell.terminal().composer_focused());
 
     let res = shell.inject_batch(&batch(vec![InjectEvent::Text { text: "a".into() }]), &clock)?;
     assert_eq!(shell.focused_panel(), None);
-    assert!(shell.terminal().composer_focused());
-    assert_eq!(res.focused_id.as_deref(), Some("terminal_composer"));
-    assert_eq!(shell.terminal().composer_draft(), "a");
-    assert!(
-        drain_pty_nonblocking(&mut pty_peer)?.is_empty(),
-        "Type-to-Focus from LeftRail must not send raw text to PTY"
+    assert_eq!(res.focused_id.as_deref(), Some("terminal_viewport"));
+    assert_eq!(
+        drain_pty_nonblocking(&mut pty_peer)?,
+        b"a",
+        "Type-to-Focus from LeftRail must route directly to attached PTY"
     );
 
-    // 2. From RightPanel with attached PTY: typing "z" clears focused_panel, focuses composer,
-    //    and inserts "z" without sending raw text to PTY.
-    shell.terminal_mut().set_composer_draft("");
+    // 2. From RightPanel with attached PTY: typing "z" clears focused_panel, focuses terminal_viewport,
+    //    and sends "z" directly to PTY.
     let _ = shell.inject_batch(&batch(vec![click_target("terminal_viewport")]), &clock)?;
     clock.sleep(Duration::from_millis(500));
     let _ = shell.inject_batch(&batch(vec![key_tap("ArrowRight", &["cmd"], 2)]), &clock)?;
     assert_eq!(shell.focused_panel(), Some(PanelFocus::RightPanel));
-    assert!(!shell.terminal().composer_focused());
 
     let res = shell.inject_batch(&batch(vec![InjectEvent::Text { text: "z".into() }]), &clock)?;
     assert_eq!(shell.focused_panel(), None);
-    assert!(shell.terminal().composer_focused());
-    assert_eq!(res.focused_id.as_deref(), Some("terminal_composer"));
-    assert_eq!(shell.terminal().composer_draft(), "z");
-    assert!(
-        drain_pty_nonblocking(&mut pty_peer)?.is_empty(),
-        "Type-to-Focus from RightPanel must not send raw text to PTY"
+    assert_eq!(res.focused_id.as_deref(), Some("terminal_viewport"));
+    assert_eq!(
+        drain_pty_nonblocking(&mut pty_peer)?,
+        b"z",
+        "Type-to-Focus from RightPanel must route directly to attached PTY"
     );
 
-    // 3. Clicking terminal_viewport restores direct PTY typing (#113 invariant).
-    let _ = shell.inject_batch(&batch(vec![click_target("terminal_viewport")]), &clock)?;
+    // 3. Direct PTY typing continues seamlessly in terminal_viewport.
     let _ = shell.inject_batch(
         &batch(vec![InjectEvent::Text { text: "ls".into() }]),
         &clock,
@@ -4692,47 +4559,44 @@ fn ticket_133_type_to_focus_from_side_panels_focuses_composer_without_dropping_c
     assert_eq!(
         drain_pty_nonblocking(&mut pty_peer)?,
         b"ls",
-        "typing when terminal_viewport is focused must still drive PTY directly"
+        "typing when terminal_viewport is focused must drive PTY directly"
     );
-    assert_eq!(shell.terminal().composer_draft(), "z");
+
+    // 4. Cmd+ArrowDown session switch never traps subsequent typing outside the terminal viewport.
+    let (next_stream, mut next_peer) = std::os::unix::net::UnixStream::pair()?;
+    next_peer.set_nonblocking(true)?;
+    let _ = shell.inject_batch(&batch(vec![key_tap("ArrowDown", &["cmd"], 1)]), &clock)?;
+    shell.attach_active_pty_stream(next_stream)?;
+    let res = shell.inject_batch(
+        &batch(vec![
+            InjectEvent::Text { text: "pwd".into() },
+            key_tap("Enter", &[], 1),
+        ]),
+        &clock,
+    )?;
+    assert_eq!(shell.focused_panel(), None);
+    assert_eq!(res.focused_id.as_deref(), Some("terminal_viewport"));
+    assert_eq!(
+        drain_pty_nonblocking(&mut next_peer)?,
+        b"pwd\r",
+        "typing immediately after Cmd+Down session switch must reach the new session's PTY"
+    );
     Ok(())
 }
 
 #[test]
-fn ticket_133_cmd_enter_and_shift_enter_insert_newline_in_composer_and_helper() -> TestResult {
+fn ticket_133_cmd_enter_and_shift_enter_insert_newline_in_helper_without_hijacking_pty() -> TestResult
+{
     let clock = ManualClock::new(230_000);
     let mut shell = BoringShell::with_v16_demo_workspace();
     let (client_stream, mut pty_peer) = std::os::unix::net::UnixStream::pair()?;
     pty_peer.set_nonblocking(true)?;
     shell.attach_active_pty_stream(client_stream)?;
 
-    // 1. Composer: Cmd+Enter and Shift+Enter both insert '\n' without submitting.
-    let _ = shell.inject_batch(
-        &batch(vec![
-            click_target("terminal_composer"),
-            InjectEvent::Text {
-                text: "line1".into(),
-            },
-            key_tap("Enter", &["cmd"], 1),
-            InjectEvent::Text {
-                text: "line2".into(),
-            },
-            key_tap("Enter", &["shift"], 1),
-            InjectEvent::Text {
-                text: "line3".into(),
-            },
-        ]),
-        &clock,
-    )?;
-    assert_eq!(
-        shell.terminal().composer_draft(),
-        "line1\nline2\nline3",
-        "Cmd+Enter and Shift+Enter must insert newlines in composer"
-    );
-    assert!(
-        drain_pty_nonblocking(&mut pty_peer)?.is_empty(),
-        "Cmd+Enter / Shift+Enter must never prematurely submit to PTY"
-    );
+    // 1. Cmd+Enter in terminal viewport does not trap focus or emit stray bytes.
+    let res = shell.inject_batch(&batch(vec![key_tap("Enter", &["cmd"], 1)]), &clock)?;
+    assert_eq!(res.focused_id.as_deref(), Some("terminal_viewport"));
+    assert!(drain_pty_nonblocking(&mut pty_peer)?.is_empty());
 
     // 2. Master OwO Helper modal: Cmd+Enter and Shift+Enter both insert '\n' into helper_draft
     //    without submitting!
@@ -4953,40 +4817,37 @@ fn ticket_141_osc8_hyperlink_click_queues_safe_uri_and_rejects_unsafe_schemes() 
 }
 
 #[test]
-fn ticket_141_composer_slash_popup_renders_and_completes_on_tab_and_click() -> TestResult {
+fn ticket_311_slash_typing_routes_directly_to_pty_with_no_composer_popup() -> TestResult {
     let clock = ManualClock::new(270_000);
     let mut shell = BoringShell::with_v16_demo_workspace();
+    let (client_stream, mut pty_peer) = std::os::unix::net::UnixStream::pair()?;
+    pty_peer.set_nonblocking(true)?;
+    shell.attach_active_pty_stream(client_stream)?;
 
-    // Focus composer and type `/`.
     let _ = shell.inject_batch(
         &batch(vec![
-            click_target("terminal_composer"),
-            InjectEvent::Text { text: "/".into() },
+            click_target("terminal_viewport"),
+            InjectEvent::Text {
+                text: "/help".into(),
+            },
         ]),
         &clock,
     )?;
+    assert_eq!(drain_pty_nonblocking(&mut pty_peer)?, b"/help");
     let (scene, rects) = shell.build_scene(1_440, 900, 1.0, clock.now_ms())?;
     assert!(
-        scene.quads.iter().any(|q| q.id == "composer_slash_popup"),
-        "typing `/` in focused composer must render composer_slash_popup"
+        !scene
+            .quads
+            .iter()
+            .any(|q| q.id.starts_with("composer_slash") || q.id.starts_with("terminal_composer")),
+        "typing `/` in native terminal viewport must never render removed composer or slash popup"
     );
     assert!(
-        rects.iter().any(|r| r.id == "composer_slash_opt_0")
-            && rects.iter().any(|r| r.id == "composer_slash_opt_4"),
-        "expected all 5 built-in /slash popup hit rects"
+        !rects
+            .iter()
+            .any(|r| r.id.starts_with("composer_slash") || r.id.starts_with("terminal_composer")),
+        "removed composer and slash popup must emit zero hit rects"
     );
-
-    // Step down to `/help` (index 1) and press Tab to complete it.
-    let _ = shell.inject_batch(
-        &batch(vec![key_tap("ArrowDown", &[], 1), key_tap("Tab", &[], 1)]),
-        &clock,
-    )?;
-    assert_eq!(shell.terminal().composer_draft(), "/help");
-
-    // Replace draft with `/st` and click `composer_slash_opt_0` to complete `/status`.
-    shell.terminal_mut().set_composer_draft("/st");
-    let _ = shell.inject_batch(&batch(vec![click_target("composer_slash_opt_0")]), &clock)?;
-    assert_eq!(shell.terminal().composer_draft(), "/status");
     Ok(())
 }
 
@@ -5024,7 +4885,7 @@ fn ticket_141_unified_text_editor_in_helper_and_ctx_agent() -> TestResult {
     let _ = shell.inject_batch(&batch(vec![key_tap("a", &["cmd"], 1)]), &clock)?;
     assert_eq!(shell.copy_selection().as_deref(), Some("alpha beta\ngama"));
     assert_eq!(
-        shell.composer_cut_selection().as_deref(),
+        shell.cut_selection().as_deref(),
         Some("alpha beta\ngama")
     );
     assert_eq!(shell.helper_draft(), "");
@@ -6896,7 +6757,7 @@ fn ticket_209_session_picker_name_uses_unified_text_editor_cursor_selection_and_
         Some("go-alpha beTa ok")
     );
     assert_eq!(
-        shell.composer_cut_selection().as_deref(),
+        shell.cut_selection().as_deref(),
         Some("go-alpha beTa ok")
     );
     assert_eq!(shell.session_picker_name_draft(), "");
@@ -7044,7 +6905,7 @@ fn ticket_209_left_rail_inline_session_and_folder_rename_uses_unified_text_edito
     // Cmd+A, cut, paste single-line, Enter commits rename.
     let _ = shell.inject_batch(&batch(vec![key_tap("a", &["cmd"], 1)]), &clock)?;
     assert_eq!(
-        shell.composer_cut_selection().as_deref(),
+        shell.cut_selection().as_deref(),
         Some("v2-owo-coreux run")
     );
     let _ = shell.paste_clipboard("mux-prime\n")?;
@@ -7434,9 +7295,10 @@ fn ticket_230_tab_and_shift_tab_cycle_sessions_and_preserve_modal_slash_pty() ->
     let total = session_ids.len();
     assert!(total >= 16);
 
-    // 1. Composer focused without slash popup: repeated Tab cycles through sessions (wrapping
+    // 1. LeftRail focused: repeated Tab cycles through sessions (wrapping
     //    around) and Shift+Tab cycles backwards, scrolling newly selected sessions into view.
-    let _ = shell.inject_batch(&batch(vec![click_target("terminal_composer")]), &clock)?;
+    let _ = shell.inject_batch(&batch(vec![key_tap("ArrowLeft", &["cmd"], 1)]), &clock)?;
+    assert_eq!(shell.focused_panel(), Some(PanelFocus::LeftRail));
     let start_id = shell.left_rail().active_session_id().to_owned();
     let start_idx = session_ids
         .iter()
@@ -7471,25 +7333,13 @@ fn ticket_230_tab_and_shift_tab_cycle_sessions_and_preserve_modal_slash_pty() ->
         shell.left_rail().active_session_id(),
         session_ids[(start_idx + 1) % total].as_str()
     );
-    assert!(
-        shell.terminal().composer_focused(),
-        "repeated Tab cycling from composer must preserve composer focus"
+    assert_eq!(
+        shell.focused_panel(),
+        Some(PanelFocus::LeftRail),
+        "repeated Tab cycling from LeftRail must preserve LeftRail focus"
     );
 
-    // 2. Composer slash popup visible: Tab completes slash hint and does NOT switch session.
-    let before_slash = shell.left_rail().active_session_id().to_owned();
-    let _ = shell.inject_batch(
-        &batch(vec![
-            InjectEvent::Text { text: "/".into() },
-            key_tap("Tab", &[], 1),
-        ]),
-        &clock,
-    )?;
-    assert_eq!(shell.left_rail().active_session_id(), before_slash);
-    assert!(shell.terminal().composer_draft().starts_with('/'));
-    shell.terminal_mut().set_composer_draft("");
-
-    // 3. Buddy Picker open: Tab cycles buddy picker tab and does NOT switch session.
+    // 2. Buddy Picker open: Tab cycles buddy picker tab and does NOT switch session.
     shell.set_buddy_installed(true);
     shell.set_display_mode(DisplayMode::Fun);
     let _ = shell.build_scene(1_440, 900, 1.0, clock.now_ms())?;

@@ -3204,13 +3204,12 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         self.apply_ptyd_link_states();
     }
 
-    /// Applies a completed `ptyd.file_push` response by inserting the uploaded remote path cleanly
-    /// into the active session's composer or PTY.
+    /// Applies a completed `ptyd.file_push` response by pasting the uploaded remote path cleanly
+    /// into the active session's attached PTY.
     pub fn apply_ptyd_file_push_result(
         &mut self,
         ui_session_id: &str,
         result: &Map<String, Value>,
-        insert_into_composer: bool,
     ) -> bool {
         let Some(remote_path) = result
             .get("remote_path")
@@ -3224,8 +3223,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         {
             return false;
         }
-        self.shell
-            .insert_remote_pushed_path(remote_path, insert_into_composer);
+        self.shell.insert_remote_pushed_path(remote_path);
         true
     }
 
@@ -4074,11 +4072,16 @@ pub fn build_mux_ability_manifest() -> AbilityManifest {
 
     let terminal_text = |paste: bool| {
         let mut spec = if paste {
-            cmd("paste","Paste supplied text into the active terminal or composer. No system clipboard access.",RiskTier::Write,false)
+            cmd(
+                "paste",
+                "Paste supplied text into the active terminal viewport. No system clipboard access.",
+                RiskTier::Write,
+                false,
+            )
         } else {
             cmd(
                 "selection",
-                "Read selected terminal or composer text. No system clipboard access.",
+                "Read selected terminal text. No system clipboard access.",
                 RiskTier::ReadOnly,
                 true,
             )
@@ -4247,7 +4250,6 @@ enum PendingMuxReq {
     },
     PtyFilePush {
         ui_session_id: String,
-        insert_into_composer: bool,
     },
     ArtifactList {
         session: String,
@@ -5546,7 +5548,6 @@ struct PtyFilePushSpec<'a> {
     host_id: &'a str,
     ssh_target: Option<&'a str>,
     local_path: &'a str,
-    insert_into_composer: bool,
 }
 
 fn request_pty_file_push<W: io::Write>(
@@ -5580,7 +5581,6 @@ fn request_pty_file_push<W: io::Write>(
         params,
         PendingMuxReq::PtyFilePush {
             ui_session_id: spec.ui_session_id.to_owned(),
-            insert_into_composer: spec.insert_into_composer,
         },
     )
 }
@@ -6789,7 +6789,6 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
                     host_id,
                     ssh_target,
                     local_path,
-                    insert_into_composer,
                 } => {
                     if let Err(err) = request_pty_file_push(
                         &mut stream,
@@ -6801,7 +6800,6 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
                             host_id: &host_id,
                             ssh_target: ssh_target.as_deref(),
                             local_path: &local_path,
-                            insert_into_composer,
                         },
                     ) {
                         eprintln!("owo-mux pty file_push failed: {err}");
@@ -7149,16 +7147,9 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
                             }
                         }
                     }
-                    PendingMuxReq::PtyFilePush {
-                        ui_session_id,
-                        insert_into_composer,
-                    } => {
+                    PendingMuxReq::PtyFilePush { ui_session_id } => {
                         if let Ok(mut guard) = runtime.lock() {
-                            let _ = guard.apply_ptyd_file_push_result(
-                                &ui_session_id,
-                                &result,
-                                insert_into_composer,
-                            );
+                            let _ = guard.apply_ptyd_file_push_result(&ui_session_id, &result);
                         }
                     }
                     PendingMuxReq::ArtifactList { session, pty } => {

@@ -1388,7 +1388,7 @@ mod macos_window {
             return;
         }
 
-        // Cmd+C copies active composer or terminal viewport selection to macOS general pasteboard.
+        // Cmd+C copies active editor or terminal viewport selection to macOS general pasteboard.
         if has_cmd && !has_shift && !has_ctrl && !has_opt && chars_no_mod.eq_ignore_ascii_case("c")
         {
             let copied = ACTIVE_MUX_UI.get().and_then(|slot| {
@@ -1405,14 +1405,14 @@ mod macos_window {
             }
         }
 
-        // Cmd+X cuts active composer selection to macOS general pasteboard.
+        // Cmd+X cuts active modal/inline/Contextual Agent editor selection to macOS general pasteboard.
         if has_cmd && !has_shift && !has_ctrl && !has_opt && chars_no_mod.eq_ignore_ascii_case("x")
         {
             let cut = ACTIVE_MUX_UI.get().and_then(|slot| {
                 let mut guard = slot.lock().ok()?;
                 let ui = guard.as_mut()?;
                 let mut rt = ui.runtime.lock().ok()?;
-                let text = rt.shell_mut().composer_cut_selection()?;
+                let text = rt.shell_mut().cut_selection()?;
                 if let Err(err) = rt.render_window_frame(&mut ui.surface) {
                     eprintln!("owo-mux cmd+x render warning: {err}");
                 }
@@ -1425,7 +1425,7 @@ mod macos_window {
             }
         }
 
-        // Cmd+V pastes clipboard text into active PTY (bracketed when ?2004h) / composer / modal.
+        // Cmd+V pastes clipboard text into active PTY (bracketed when ?2004h) or focused modal/editor.
         if has_cmd && !has_ctrl && !has_opt && chars_no_mod.eq_ignore_ascii_case("v") {
             // SAFETY: ev is the current NSEvent on the AppKit thread.
             if get_sel(c"isARepeat")

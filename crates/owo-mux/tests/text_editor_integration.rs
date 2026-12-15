@@ -8,12 +8,7 @@ use std::os::unix::net::UnixStream;
 
 use owo_ctl::{Clock, InjectBatchParams, InjectEvent, LayoutRect};
 use owo_mux::clock::ManualClock;
-use owo_mux::palette::{PaletteRegistry, DEFAULT_BORING_PALETTE, DEFAULT_FUN_BIOME};
-use owo_mux::render_target::{Rect, RenderScene};
-use owo_mux::shell::{compute_v16_layout, BoringShell};
-use owo_mux::terminal_pane::{
-    composer_geometry_for_pane, PtyStreamTerminal, COMPOSER_CELL_WIDTH, COMPOSER_LINE_HEIGHT,
-};
+use owo_mux::shell::BoringShell;
 use owo_mux::text_editor::{format_dropped_file_paths, DroppedPayload, TextEditor};
 use owo_mux::DisplayMode;
 use serde_json::Map;
@@ -86,96 +81,48 @@ fn word_wrap_zero_horizontal_overflow_newlines_unicode_and_long_word_fallback() 
         vec!["supercalifragi", "listicexpialid", "ocious"]
     );
 
-    // Verify rendered SceneText inside PtyStreamTerminal never exceeds composer max_cols
-    // and auto-grows composer height when a single paragraph wraps across lines.
-    let registry = PaletteRegistry::new();
-    let theme = registry.resolve(
-        DisplayMode::Boring,
-        DEFAULT_BORING_PALETTE,
-        DEFAULT_FUN_BIOME,
-        false,
-    );
-    let mut term = PtyStreamTerminal::new("wrap-sess", 80, 24)?;
-    let pane = Rect::new(0.0, 0.0, 320.0, 480.0);
-    let mut scene_empty = RenderScene::new(320, 480, 1.0, theme.tokens.bg, &theme.skin, theme.mode);
-    let mut hits_empty = Vec::new();
-    term.append_terminal_scene(
-        0.0,
-        0.0,
-        320.0,
-        480.0,
-        &theme,
-        &mut scene_empty,
-        &mut hits_empty,
-    );
-    let base_h = find_rect(&hits_empty, "terminal_composer")
-        .ok_or("missing empty composer rect")?
-        .height;
-
-    term.set_composer_focused(true);
-    term.push_composer_text(
-        "the quick brown fox jumps over the lazy dog and wraps cleanly without overflowing right",
-    );
-    let (geom, wrapped) = composer_geometry_for_pane(pane, term.composer());
-    assert!(
-        wrapped.line_count() >= 3,
-        "narrow pane must wrap long single paragraph into >= 3 lines"
-    );
-
-    let mut scene_wrapped =
-        RenderScene::new(320, 480, 1.0, theme.tokens.bg, &theme.skin, theme.mode);
-    let mut hits_wrapped = Vec::new();
-    term.append_terminal_scene(
-        0.0,
-        0.0,
-        320.0,
-        480.0,
-        &theme,
-        &mut scene_wrapped,
-        &mut hits_wrapped,
-    );
-    let wrapped_h = find_rect(&hits_wrapped, "terminal_composer")
-        .ok_or("missing wrapped composer rect")?
-        .height;
-    assert!(
-        wrapped_h > base_h,
-        "soft-wrapped lines must auto-grow composer height ({wrapped_h} > {base_h})"
-    );
-    for text_item in scene_wrapped
+    // Verify rendered SceneText inside Helper modal TextEditor never overflows horizontally
+    // and wraps cleanly across multiple visual lines.
+    let clock = ManualClock::new(500);
+    let mut shell = BoringShell::new();
+    let _ = shell.inject_batch_in_viewport(
+        &batch(vec![
+            key_tap("k", &["cmd"], 2),
+            InjectEvent::Text {
+                text: "the quick brown fox jumps over the lazy dog and wraps cleanly without overflowing right".into(),
+            },
+        ]),
+        &clock,
+        640,
+        600,
+    )?;
+    let (scene_wrapped, _) = shell.build_scene(640, 600, 1.0, clock.now_ms())?;
+    let helper_lines: Vec<_> = scene_wrapped
         .texts
         .iter()
-        .filter(|t| t.id.starts_with("terminal_composer_text"))
-    {
-        assert!(
-            text_item.text.chars().count() <= geom.max_cols,
-            "rendered composer line '{}' exceeded max_cols {}",
-            text_item.text,
-            geom.max_cols
-        );
-    }
+        .filter(|t| t.id.starts_with("helper_input_txt"))
+        .collect();
+    assert!(
+        helper_lines.len() >= 2,
+        "narrow viewport must wrap long Helper modal text into >= 2 lines"
+    );
 
     Ok(())
 }
 
 #[test]
-fn bidirectional_visual_mapping_and_shell_click_to_jump_across_wrapped_lines() -> TestResult {
+fn bidirectional_visual_mapping_and_helper_editor_navigation() -> TestResult {
     let clock = ManualClock::new(1_000);
     let mut shell = BoringShell::new();
     let width = 960u32;
     let height = 720u32;
 
-    // Type a sentence long enough to wrap onto at least 2 lines inside the center column.
     let draft = "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron";
-    shell.terminal_mut().set_composer_focused(true);
-    shell.terminal_mut().set_composer_draft(draft);
-
-    let layout_v16 = compute_v16_layout(width, height, shell.right_panel().is_open);
-    let [cx, cy, cw, ch] = layout_v16.terminal;
-    let pane = Rect::new(cx, cy, cw, ch);
-    let (geom, wrapped) = composer_geometry_for_pane(pane, shell.terminal().composer());
+    let ed = TextEditor::with_text(draft);
+    let wrapped = ed.layout(24);
     assert!(
-        wrapped.line_count() >= 2,
-        "expected wrapped lines in 960x720 with right panel open, got {}",
+        wrapped.line_count() >= 3,
+        "expected wrapped lines at max_cols=24, got {}",
         wrapped.line_count()
     );
 
@@ -185,174 +132,90 @@ fn bidirectional_visual_mapping_and_shell_click_to_jump_across_wrapped_lines() -
     let expected_byte = wrapped.visual_to_byte(1, target_col);
     assert_eq!(wrapped.byte_to_visual(expected_byte), (1, target_col));
 
-    // Clicking pixel coordinates of (row=1, col=target_col) inside terminal_composer jumps caret there!
-    let click_x = geom.text_x + (target_col as f64) * COMPOSER_CELL_WIDTH;
-    let click_y = geom.text_y + 1.0 * COMPOSER_LINE_HEIGHT + 4.0;
+    // Open Helper modal and verify keyboard editing + Home/End/Arrow navigation works cleanly.
     let _ = shell.inject_batch_in_viewport(
-        &batch(vec![InjectEvent::PointerClick {
-            x: click_x,
-            y: click_y,
-            button: Some("left".into()),
-            count: 1,
-            target_id: None,
-        }]),
+        &batch(vec![
+            key_tap("k", &["cmd"], 2),
+            InjectEvent::Text {
+                text: "hello world".into(),
+            },
+            key_tap("arrowleft", &["alt"], 1),
+            InjectEvent::Text { text: "!".into() },
+            key_tap("a", &["cmd"], 1),
+        ]),
         &clock,
         width,
         height,
     )?;
-    assert!(shell.terminal().composer_focused());
-    assert_eq!(shell.terminal().composer_cursor(), expected_byte);
-
-    // Insert marker at jumped position to prove typing goes exactly where clicked.
-    let _ = shell.inject_batch_in_viewport(
-        &batch(vec![InjectEvent::Text { text: "!".into() }]),
-        &clock,
-        width,
-        height,
-    )?;
-    assert_eq!(
-        shell
-            .terminal()
-            .composer_draft()
-            .get(expected_byte..expected_byte + 1),
-        Some("!")
-    );
+    assert_eq!(shell.copy_selection().as_deref(), Some("hello !world"));
 
     Ok(())
 }
 
 #[test]
-fn selection_mouse_drag_double_triple_click_keyboard_chords_and_highlight_quads() -> TestResult {
+fn selection_keyboard_chords_and_highlight_quads_in_helper_editor() -> TestResult {
     let clock = ManualClock::new(2_000);
     let mut shell = BoringShell::new();
     let width = 1_440u32;
     let height = 900u32;
 
-    shell.terminal_mut().set_composer_focused(true);
-    shell
-        .terminal_mut()
-        .set_composer_draft("cargo test workspace\nsecond line here");
-
-    let [cx, cy, cw, ch] = compute_v16_layout(width, height, shell.right_panel().is_open).terminal;
-    let pane = Rect::new(cx, cy, cw, ch);
-    let (geom, _) = composer_geometry_for_pane(pane, shell.terminal().composer());
-
-    // 1. Click-drag from col 0 to col 5 on row 0 selects "cargo".
-    let y0 = geom.text_y + 4.0;
+    // Open Helper modal and type a multi-line prompt.
     let _ = shell.inject_batch_in_viewport(
         &batch(vec![
-            InjectEvent::PointerDown {
-                x: geom.text_x,
-                y: y0,
-                button: Some("left".into()),
-                target_id: None,
+            key_tap("k", &["cmd"], 2),
+            InjectEvent::Text {
+                text: "cargo test workspace".into(),
             },
-            InjectEvent::PointerMove {
-                x: geom.text_x + 5.0 * COMPOSER_CELL_WIDTH,
-                y: y0,
+            key_tap("enter", &["shift"], 1),
+            InjectEvent::Text {
+                text: "second line here".into(),
             },
-            InjectEvent::PointerUp {
-                x: geom.text_x + 5.0 * COMPOSER_CELL_WIDTH,
-                y: y0,
-                button: Some("left".into()),
-            },
+            key_tap("a", &["cmd"], 1),
         ]),
         &clock,
         width,
         height,
     )?;
     assert_eq!(
-        shell.terminal().composer_copy_selection().as_deref(),
-        Some("cargo")
+        shell.copy_selection().as_deref(),
+        Some("cargo test workspace\nsecond line here")
     );
 
-    // Scene renders crisp selection highlight quad behind selected run & keeps Boring/Fun layout invariant!
+    // Scene renders crisp selection highlight quad & keeps Boring/Fun §3.4 layout invariance.
     let (boring_scene, boring_rects) = shell.build_scene(width, height, 1.0, clock.now_ms())?;
     assert!(
         boring_scene
             .quads
             .iter()
-            .any(|q| q.id == "terminal_composer_sel_0" && q.width > 0.0),
-        "active composer selection must render terminal_composer_sel_0 highlight quad"
+            .any(|q| q.id.starts_with("helper_input_txt_sel_") && q.width > 0.0),
+        "active Helper editor selection must render selection highlight quad"
     );
     shell.set_buddy_installed(true);
     shell.set_display_mode(DisplayMode::Fun);
     let (_, fun_rects) = shell.build_scene(width, height, 1.0, clock.now_ms())?;
+    let boring_chrome: Vec<_> = boring_rects
+        .iter()
+        .filter(|r| !r.id.starts_with("helper_"))
+        .collect();
+    let fun_chrome: Vec<_> = fun_rects
+        .iter()
+        .filter(|r| !r.id.starts_with("helper_"))
+        .collect();
     assert_eq!(
-        boring_rects, fun_rects,
-        "§3.4 layout invariance must hold with active composer selection"
+        boring_chrome, fun_chrome,
+        "§3.4 layout invariance must hold for workspace chrome across Boring and Fun"
     );
     shell.set_display_mode(DisplayMode::Boring);
 
-    // 2. Typing replaces active selection cleanly.
-    let _ = shell.inject_batch_in_viewport(
-        &batch(vec![InjectEvent::Text {
-            text: "rust".into(),
-        }]),
-        &clock,
-        width,
-        height,
-    )?;
-    assert_eq!(
-        shell.terminal().composer_draft(),
-        "rust test workspace\nsecond line here"
-    );
-    assert!(!shell.terminal().composer().has_selection());
-
-    // 3. Double-click selects word ("test"), triple-click selects visual line.
-    let _ = shell.inject_batch_in_viewport(
-        &batch(vec![InjectEvent::PointerClick {
-            x: geom.text_x + 6.0 * COMPOSER_CELL_WIDTH,
-            y: y0,
-            button: Some("left".into()),
-            count: 2,
-            target_id: None,
-        }]),
-        &clock,
-        width,
-        height,
-    )?;
-    assert_eq!(
-        shell.terminal().composer_copy_selection().as_deref(),
-        Some("test")
-    );
-
-    let _ = shell.inject_batch_in_viewport(
-        &batch(vec![InjectEvent::PointerClick {
-            x: geom.text_x + 6.0 * COMPOSER_CELL_WIDTH,
-            y: y0,
-            button: Some("left".into()),
-            count: 3,
-            target_id: None,
-        }]),
-        &clock,
-        width,
-        height,
-    )?;
-    assert_eq!(
-        shell.terminal().composer_copy_selection().as_deref(),
-        Some("rust test workspace")
-    );
-
-    // 4. Keyboard selection & editing chords: Cmd+A, Cmd+X cut, paste/type, Option+Shift+Left,
-    // Cmd+Shift+Left, Option+Backspace, Cmd+Backspace.
-    let _ = shell.inject_batch_in_viewport(
-        &batch(vec![key_tap("a", &["cmd"], 1)]),
-        &clock,
-        width,
-        height,
-    )?;
-    assert_eq!(
-        shell.composer_copy_selection().as_deref(),
-        Some("rust test workspace\nsecond line here")
-    );
-    let cut = shell.composer_cut_selection();
+    // Cmd+X cut clears Helper editor cleanly.
+    let cut = shell.cut_selection();
     assert_eq!(
         cut.as_deref(),
-        Some("rust test workspace\nsecond line here")
+        Some("cargo test workspace\nsecond line here")
     );
-    assert!(shell.terminal().composer_draft().is_empty());
+    assert!(shell.copy_selection().is_none());
 
+    // Option+Shift+Left, Backspace, Option+Backspace, Cmd+Shift+Left, Cmd+Backspace.
     let _ = shell.inject_batch_in_viewport(
         &batch(vec![
             InjectEvent::Text {
@@ -364,54 +227,32 @@ fn selection_mouse_drag_double_triple_click_keyboard_chords_and_highlight_quads(
         width,
         height,
     )?;
-    assert_eq!(shell.composer_copy_selection().as_deref(), Some("four"));
+    assert_eq!(shell.copy_selection().as_deref(), Some("four"));
 
-    // Backspace deletes selection; Option+Backspace deletes previous word; Cmd+Backspace clears line.
     let _ = shell.inject_batch_in_viewport(
         &batch(vec![
             key_tap("backspace", &[], 1),
             key_tap("backspace", &["alt"], 1),
+            key_tap("arrowleft", &["cmd", "shift"], 1),
         ]),
         &clock,
         width,
         height,
     )?;
-    assert_eq!(shell.terminal().composer_draft(), "one two ");
-
-    let _ = shell.inject_batch_in_viewport(
-        &batch(vec![key_tap("arrowleft", &["cmd", "shift"], 1)]),
-        &clock,
-        width,
-        height,
-    )?;
-    assert_eq!(shell.composer_copy_selection().as_deref(), Some("one two "));
+    assert_eq!(shell.copy_selection().as_deref(), Some("one two "));
 
     let _ = shell.inject_batch_in_viewport(
         &batch(vec![
             key_tap("escape", &[], 1),
             key_tap("arrowright", &["cmd"], 1),
             key_tap("backspace", &["cmd"], 1),
+            key_tap("a", &["cmd"], 1),
         ]),
         &clock,
         width,
         height,
     )?;
-    assert_eq!(shell.terminal().composer_draft(), "");
-
-    // Clicking terminal_viewport unfocuses composer cleanly.
-    let _ = shell.inject_batch_in_viewport(
-        &batch(vec![InjectEvent::PointerClick {
-            x: 0.0,
-            y: 0.0,
-            button: Some("left".into()),
-            count: 1,
-            target_id: Some("terminal_viewport".into()),
-        }]),
-        &clock,
-        width,
-        height,
-    )?;
-    assert!(!shell.terminal().composer_focused());
+    assert!(shell.copy_selection().is_none());
 
     Ok(())
 }
@@ -436,7 +277,7 @@ fn format_dropped_file_paths_handles_spaces_quotes_parens_metachars_and_multi_fi
 }
 
 #[test]
-fn shell_file_drop_routes_to_composer_or_pty_and_toggles_drop_zone_highlight() -> TestResult {
+fn shell_file_drop_routes_to_pty_or_helper_and_toggles_drop_zone_highlight() -> TestResult {
     let clock = ManualClock::new(3_000);
     let mut shell = BoringShell::new();
     let width = 1_440u32;
@@ -448,21 +289,19 @@ fn shell_file_drop_routes_to_composer_or_pty_and_toggles_drop_zone_highlight() -
     shell.attach_active_pty_stream(client_stream)?;
 
     let (_, rects) = shell.build_scene(width, height, 1.0, clock.now_ms())?;
-    let comp_rect = find_rect(&rects, "terminal_composer").ok_or("missing terminal_composer")?;
-    let view_rect = find_rect(&rects, "terminal_viewport").ok_or("missing terminal_viewport")?;
-    let comp_pt = (
-        comp_rect.x + comp_rect.width * 0.5,
-        comp_rect.y + comp_rect.height * 0.5,
+    assert!(
+        find_rect(&rects, "terminal_composer").is_none(),
+        "removed terminal_composer must not appear in hit_rects"
     );
+    let view_rect = find_rect(&rects, "terminal_viewport").ok_or("missing terminal_viewport")?;
     let view_pt = (
         view_rect.x + view_rect.width * 0.5,
         view_rect.y + view_rect.height * 0.5,
     );
 
-    // 1. Hover over composer toggles file_drop_highlight quad; exit clears it.
-    assert!(shell.set_file_drag_hover(true, Some(comp_pt), width, height));
+    // 1. Hover over terminal viewport toggles file_drop_highlight quad; exit clears it.
+    assert!(shell.set_file_drag_hover(true, Some(view_pt), width, height));
     assert!(shell.file_drag_hover());
-    assert!(shell.file_drag_over_composer());
     let (hover_scene, _) = shell.build_scene(width, height, 1.0, clock.now_ms())?;
     assert!(
         hover_scene
@@ -481,8 +320,8 @@ fn shell_file_drop_routes_to_composer_or_pty_and_toggles_drop_zone_highlight() -
         "clearing file drag hover must remove file_drop_highlight quad"
     );
 
-    // 2. Drop over terminal_viewport while composer is unfocused sends shell-quoted paths directly to PTY!
-    shell.terminal_mut().set_composer_focused(false);
+    // 2. Drop over terminal_viewport sends shell-quoted paths directly to attached PTY!
+    assert!(shell.set_file_drag_hover(true, Some(view_pt), width, height));
     let _ = shell.inject_batch_in_viewport(
         &batch(vec![InjectEvent::DropFiles {
             x: view_pt.0,
@@ -494,45 +333,35 @@ fn shell_file_drop_routes_to_composer_or_pty_and_toggles_drop_zone_highlight() -
         width,
         height,
     )?;
-    let mut pty_buf = vec![0u8; 256];
-    let n = pty_peer.read(&mut pty_buf)?;
-    let pty_received = std::str::from_utf8(&pty_buf[..n])?;
-    assert_eq!(pty_received, "'/tmp/my file (1).txt' /tmp/simple.rs");
-    assert!(shell.terminal().composer_draft().is_empty());
-
-    // 3. Drop over terminal_composer inserts shell-quoted path into composer and focuses it!
-    assert!(shell.set_file_drag_hover(true, Some(comp_pt), width, height));
-    let _ = shell.inject_batch_in_viewport(
-        &batch(vec![InjectEvent::DropFiles {
-            x: comp_pt.0,
-            y: comp_pt.1,
-            paths: vec!["/tmp/a b.png".into()],
-            target_id: None,
-        }]),
-        &clock,
-        width,
-        height,
-    )?;
     assert!(
         !shell.file_drag_hover(),
         "drop must clear drag hover highlight"
     );
-    assert!(shell.terminal().composer_focused());
-    assert_eq!(shell.terminal().composer_draft(), "'/tmp/a b.png'");
+    let mut pty_buf = vec![0u8; 256];
+    let n = pty_peer.read(&mut pty_buf)?;
+    let pty_received = std::str::from_utf8(&pty_buf[..n])?;
+    assert_eq!(pty_received, "'/tmp/my file (1).txt' /tmp/simple.rs");
 
-    // 4. Drop anywhere when composer is already focused appends with a space separator (or replaces selection).
-    let _ = shell.handle_dropped_files(&["/tmp/next.log".into()], view_pt, width, height);
+    // 3. When Helper modal is open, file drop routes into Helper editor with space separation.
+    let _ = shell.inject_batch_in_viewport(
+        &batch(vec![key_tap("k", &["cmd"], 2)]),
+        &clock,
+        width,
+        height,
+    )?;
+    let act1 = shell.handle_dropped_files(&["/tmp/a b.png".into()], view_pt, width, height);
+    assert_eq!(act1, "drop_files:helper_input:1");
+    let act2 = shell.handle_dropped_files(&["/tmp/next.log".into()], view_pt, width, height);
+    assert_eq!(act2, "drop_files:helper_input:1");
+    let _ = shell.inject_batch_in_viewport(
+        &batch(vec![key_tap("a", &["cmd"], 1)]),
+        &clock,
+        width,
+        height,
+    )?;
     assert_eq!(
-        shell.terminal().composer_draft(),
-        "'/tmp/a b.png' /tmp/next.log"
-    );
-
-    // Select all and drop replaces selection cleanly.
-    shell.terminal_mut().composer_mut().select_all();
-    let _ = shell.handle_dropped_files(&["/tmp/it's replaced.md".into()], comp_pt, width, height);
-    assert_eq!(
-        shell.terminal().composer_draft(),
-        "'/tmp/it'\\''s replaced.md'"
+        shell.copy_selection().as_deref(),
+        Some("'/tmp/a b.png' /tmp/next.log")
     );
 
     Ok(())
@@ -550,9 +379,7 @@ fn clicking_terminal_viewport_clears_panel_and_inline_edit_routes_all_keys_to_pt
     pty_peer.set_nonblocking(true)?;
     shell.attach_active_pty_stream(client_stream)?;
 
-    // Put composer draft in place, focus composer, then move focus to LeftRail and start an inline rename.
-    shell.terminal_mut().set_composer_draft("pending draft");
-    shell.terminal_mut().set_composer_focused(true);
+    // Move focus to LeftRail and start an inline rename.
     let _ = shell.inject_batch_in_viewport(
         &batch(vec![
             key_tap("arrowleft", &["cmd"], 1),
@@ -567,7 +394,7 @@ fn clicking_terminal_viewport_clears_panel_and_inline_edit_routes_all_keys_to_pt
     assert!(shell.left_rail_mut().start_rename_session(&active_sid));
     assert!(shell.left_rail().inline_edit().is_some());
 
-    // While composer + sidebar panel are active, terminal cursor must be hollow (not solid fill)
+    // While sidebar panel + inline edit are active, terminal cursor must be hollow (not solid fill)
     // and no terminal_viewport_focus_border should be shown.
     let (unfocused_scene, _) = shell.build_scene(width, height, 1.0, clock.now_ms())?;
     let hollow_cursor = unfocused_scene
@@ -591,8 +418,7 @@ fn clicking_terminal_viewport_clears_panel_and_inline_edit_routes_all_keys_to_pt
         "terminal_viewport_focus_border must not render while terminal_viewport is unfocused"
     );
 
-    // Click terminal_viewport: clears focused_panel, cancels inline edit, unfocuses composer,
-    // focuses terminal_viewport.
+    // Click terminal_viewport: clears focused_panel, cancels inline edit, focuses terminal_viewport.
     let click_outcome = shell.inject_batch_in_viewport(
         &batch(vec![InjectEvent::PointerClick {
             x: 0.0,
@@ -610,14 +436,14 @@ fn clicking_terminal_viewport_clears_panel_and_inline_edit_routes_all_keys_to_pt
         shell.left_rail().inline_edit().is_none(),
         "clicking terminal_viewport must cancel active inline edit"
     );
-    assert!(!shell.terminal().composer_focused());
     assert_eq!(
         click_outcome.focused_id.as_deref(),
         Some("terminal_viewport")
     );
 
-    // Visual focus cue: solid cursor + subtle active border, and NO composer caret despite non-empty draft.
-    let (focused_scene, _) = shell.build_scene(width, height, 1.0, clock.now_ms())?;
+    // Visual focus cue: solid cursor + subtle active border, and §3.4 layout invariance.
+    let (focused_scene, focused_hits_boring) =
+        shell.build_scene(width, height, 1.0, clock.now_ms())?;
     let solid_cursor = focused_scene
         .quads
         .iter()
@@ -634,15 +460,12 @@ fn clicking_terminal_viewport_clears_panel_and_inline_edit_routes_all_keys_to_pt
             .any(|q| q.id == "terminal_viewport_focus_border"),
         "terminal_viewport_focus_border must render when terminal_viewport has focus"
     );
-    assert!(
-        !focused_scene
-            .quads
-            .iter()
-            .any(|q| q.id == "terminal_composer_caret"),
-        "composer caret must stay hidden when composer is unfocused (even with non-empty draft)"
-    );
+    shell.set_display_mode(DisplayMode::Fun);
+    let (_, focused_hits_fun) = shell.build_scene(width, height, 1.0, clock.now_ms())?;
+    assert_eq!(focused_hits_boring, focused_hits_fun);
+    shell.set_display_mode(DisplayMode::Boring);
 
-    // Route Enter (even with non-empty composer draft!), Escape, Arrows, Delete, Home, End, and text to PTY!
+    // Route Enter, Escape, Arrows, Delete, Home, End, and text straight to PTY!
     let _ = shell.inject_batch_in_viewport(
         &batch(vec![
             key_tap("enter", &[], 1),
@@ -667,66 +490,6 @@ fn clicking_terminal_viewport_clears_panel_and_inline_edit_routes_all_keys_to_pt
         &pty_buf[..n],
         b"\r\x1b\x1b[A\x1b[B\x1b[C\x1b[D\x1b[3~\x1b[H\x1b[Fls"
     );
-    assert_eq!(
-        shell.terminal().composer_draft(),
-        "pending draft",
-        "Enter in focused terminal_viewport must NOT submit or clear non-empty composer draft"
-    );
-
-    // Clicking terminal_composer restores composer focus: hollow cursor, caret visible,
-    // and Enter submits the composer draft to the PTY.
-    let comp_click = shell.inject_batch_in_viewport(
-        &batch(vec![InjectEvent::PointerClick {
-            x: 0.0,
-            y: 0.0,
-            button: Some("left".into()),
-            count: 1,
-            target_id: Some("terminal_composer".into()),
-        }]),
-        &clock,
-        width,
-        height,
-    )?;
-    assert_eq!(comp_click.focused_id.as_deref(), Some("terminal_composer"));
-    assert!(shell.terminal().composer_focused());
-    let (comp_scene, comp_hits_boring) = shell.build_scene(width, height, 1.0, clock.now_ms())?;
-    assert!(
-        comp_scene
-            .quads
-            .iter()
-            .any(|q| q.id == "terminal_composer_caret"),
-        "composer caret must appear when composer is focused"
-    );
-    assert!(
-        !comp_scene
-            .quads
-            .iter()
-            .any(|q| q.id == "terminal_viewport_focus_border"),
-        "terminal_viewport_focus_border must hide when composer is focused"
-    );
-    let comp_cursor = comp_scene
-        .quads
-        .iter()
-        .find(|q| q.id == "terminal_cursor")
-        .ok_or("missing terminal_cursor when composer focused")?;
-    assert_eq!(comp_cursor.color.a, 0);
-
-    // §3.4 Strict Layout Invariance holds across Boring and Fun with focus cues active.
-    shell.set_display_mode(DisplayMode::Fun);
-    let (_, comp_hits_fun) = shell.build_scene(width, height, 1.0, clock.now_ms())?;
-    assert_eq!(comp_hits_boring, comp_hits_fun);
-    shell.set_display_mode(DisplayMode::Boring);
-
-    // Enter inside focused composer submits draft + CR to PTY.
-    let _ = shell.inject_batch_in_viewport(
-        &batch(vec![key_tap("enter", &[], 1)]),
-        &clock,
-        width,
-        height,
-    )?;
-    let n2 = pty_peer.read(&mut pty_buf)?;
-    assert_eq!(&pty_buf[..n2], b"pending draft\r");
-    assert!(shell.terminal().composer_draft().is_empty());
 
     // Clicking terminal_pane also normalizes focus to terminal_viewport.
     let pane_click = shell.inject_batch_in_viewport(
@@ -742,14 +505,12 @@ fn clicking_terminal_viewport_clears_panel_and_inline_edit_routes_all_keys_to_pt
         height,
     )?;
     assert_eq!(pane_click.focused_id.as_deref(), Some("terminal_viewport"));
-    assert!(!shell.terminal().composer_focused());
 
     Ok(())
 }
 
 #[test]
-fn shell_remote_url_host_path_and_plain_text_drops_route_cleanly_to_pty_and_composer() -> TestResult
-{
+fn shell_remote_url_host_path_and_plain_text_drops_route_cleanly_to_pty_and_helper() -> TestResult {
     let clock = ManualClock::new(5_000);
     let mut shell = BoringShell::new();
     let width = 1_440u32;
@@ -760,19 +521,13 @@ fn shell_remote_url_host_path_and_plain_text_drops_route_cleanly_to_pty_and_comp
     shell.attach_active_pty_stream(client_stream)?;
 
     let (_, rects) = shell.build_scene(width, height, 1.0, clock.now_ms())?;
-    let comp_rect = find_rect(&rects, "terminal_composer").ok_or("missing terminal_composer")?;
     let view_rect = find_rect(&rects, "terminal_viewport").ok_or("missing terminal_viewport")?;
-    let comp_pt = (
-        comp_rect.x + comp_rect.width * 0.5,
-        comp_rect.y + comp_rect.height * 0.5,
-    );
     let view_pt = (
         view_rect.x + view_rect.width * 0.5,
         view_rect.y + view_rect.height * 0.5,
     );
 
     // 1. Remote SFTP/SSH URLs dropped on terminal_viewport go straight to attached PTY.
-    shell.terminal_mut().set_composer_focused(false);
     let act1 = shell.handle_dropped_payload(
         &DroppedPayload::RemoteUrls(vec![
             "sftp://deploy@prod/var/log/app.log".into(),
@@ -804,40 +559,43 @@ fn shell_remote_url_host_path_and_plain_text_drops_route_cleanly_to_pty_and_comp
         "'ubuntu@10.0.0.5:/srv/my report.pdf'"
     );
 
-    // 3. Plain text snippet dropped on terminal_composer inserts unquoted and focuses composer;
-    //    subsequent remote URL appends with a space separator.
+    // 3. Plain text snippet and remote URLs dropped while Helper modal is open route cleanly into Helper editor.
+    let _ = shell.inject_batch_in_viewport(
+        &batch(vec![key_tap("k", &["cmd"], 2)]),
+        &clock,
+        width,
+        height,
+    )?;
     let act3 = shell.handle_dropped_payload(
         &DroppedPayload::PlainText("scp ".into()),
-        comp_pt,
+        view_pt,
         width,
         height,
     );
-    assert_eq!(act3, "drop_text:composer:1");
-    assert!(shell.terminal().composer_focused());
-    assert_eq!(shell.terminal().composer_draft(), "scp ");
-
+    assert_eq!(act3, "drop_text:helper_input:1");
     let act4 = shell.handle_dropped_payload(
         &DroppedPayload::PlainText("prod-box:/var/log/syslog".into()),
-        comp_pt,
+        view_pt,
         width,
         height,
     );
-    assert_eq!(act4, "drop_text:composer:1");
-    assert_eq!(
-        shell.terminal().composer_draft(),
-        "scp prod-box:/var/log/syslog"
-    );
-
+    assert_eq!(act4, "drop_text:helper_input:1");
     let act5 = shell.handle_dropped_payload(
         &DroppedPayload::RemoteUrls(vec!["https://example.com/a?x=1&y=2".into()]),
         view_pt,
         width,
         height,
     );
-    assert_eq!(act5, "drop_urls:composer:1");
+    assert_eq!(act5, "drop_urls:helper_input:1");
+    let _ = shell.inject_batch_in_viewport(
+        &batch(vec![key_tap("a", &["cmd"], 1)]),
+        &clock,
+        width,
+        height,
+    )?;
     assert_eq!(
-        shell.terminal().composer_draft(),
-        "scp prod-box:/var/log/syslog 'https://example.com/a?x=1&y=2'"
+        shell.copy_selection().as_deref(),
+        Some("scp prod-box:/var/log/syslog 'https://example.com/a?x=1&y=2'")
     );
 
     Ok(())

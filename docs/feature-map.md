@@ -55,9 +55,9 @@ Run `cargo test --locked -p owo-mux --test control_parity -- --nocapture` for is
 
 Drag across text and press ⌘C. Hold Shift while dragging or scrolling when a coding agent captures the mouse. Shift-drag also selects links without opening them. Ctrl-C still sends an interrupt. Copy joins soft-wrapped rows and preserves explicit line breaks.
 
-⌘V pastes once into the focused editor or terminal. In bracketed paste mode, the terminal receives a single framed paste. Otherwise Mux stages multiline text in the composer so line breaks cannot submit commands. Review the draft and press Return when ready. Switching session or focus during a native clipboard read cancels that paste.
+⌘V pastes once into the focused editor or terminal. In bracketed paste mode (`?2004h`), the terminal receives a single framed paste (`\x1b[200~...\x1b[201~`); otherwise Mux writes the pasted bytes directly to the attached PTY, matching native macOS terminals. Switching session or focus during a native clipboard read cancels that paste.
 
-Use the current `pty_session_id` from `owo mux status` in place of `local-1`. The Control actions use the current terminal or composer selection and explicit text. They never read or change the macOS clipboard. `mux.inject` accepts Shift key and pointer events to select text remotely.
+Use the current `pty_session_id` from `owo mux status` in place of `local-1`. The Control actions use the current terminal selection and explicit text. They never read or change the macOS clipboard. `mux.inject` accepts Shift key and pointer events to select text remotely.
 
 | Gesture | CLI | MCP with the same JSON |
 | --- | --- | --- |
