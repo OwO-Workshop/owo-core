@@ -8,11 +8,11 @@ use std::path::Path;
 use std::time::Duration;
 
 use owo_ctl::{
-    is_valid_service_id, resolve_socket_path, validate_third_party_service_id, AbilitiesGetParams,
-    AbilitiesGetResult, ClientIdentity, ConfigGetParams, ConfigSetEntry, ConfigSetParams,
-    CtlClient, CtlError, Envelope, ErrorCode, HelloParams, PeerAuthPolicy, PeerRole,
-    ServiceCallParams, FEATURE_RPC_CANCEL, MAX_FRAME_BYTES, MIN_PROTOCOL_VERSION, PROTOCOL_NAME,
-    PROTOCOL_VERSION, PROTOCOL_VERSION_STR,
+    is_valid_config_key, is_valid_service_id, resolve_socket_path, validate_third_party_service_id,
+    AbilitiesGetParams, AbilitiesGetResult, ClientIdentity, ConfigGetParams, ConfigSetEntry,
+    ConfigSetParams, CtlClient, CtlError, Envelope, ErrorCode, HelloParams, PeerAuthPolicy,
+    PeerRole, ServiceCallParams, FEATURE_RPC_CANCEL, MAX_FRAME_BYTES, MIN_PROTOCOL_VERSION,
+    PROTOCOL_NAME, PROTOCOL_VERSION, PROTOCOL_VERSION_STR,
 };
 use serde_json::{Map, Value};
 
@@ -393,6 +393,39 @@ impl<S: Read + Write> RpcClient<S> {
         self.service_call(&call)
     }
 
+    /// Reads the full `owod` config map or a single dotted key via `config.get`.
+    pub fn config_get(&mut self, key: Option<&str>) -> Result<Map<String, Value>, RpcError> {
+        let mut params = Map::new();
+        if let Some(k) = key {
+            if !is_valid_config_key(k) {
+                return Err(RpcError::InvalidArgument(format!(
+                    "invalid config key '{k}'"
+                )));
+            }
+            params.insert("key".to_owned(), Value::String(k.to_owned()));
+        }
+        self.call_raw("config.get", params)
+    }
+
+    /// Writes one or more config entries atomically via `owod` `config.set` (`entries` form).
+    pub fn config_set(
+        &mut self,
+        entries: Vec<ConfigSetEntry>,
+        expected_rev: Option<u64>,
+        dry_run: bool,
+    ) -> Result<Map<String, Value>, RpcError> {
+        let params = ConfigSetParams {
+            entries,
+            client_id: self.client.client_id().map(str::to_owned),
+            expected_rev,
+            dry_run,
+            ..Default::default()
+        };
+        params.validate()?;
+        let map = into_json_object(serde_json::to_value(&params), "config.set")?;
+        self.call_raw("config.set", map)
+    }
+
     /// Queries `owod` via `config.get` for explicitly enabled third-party plugins.
     ///
     /// Uses v2 KV `{"key": "plugins.enabled"}` first (matching `owod` `ConfigGetWireParams`
@@ -436,18 +469,15 @@ impl<S: Read + Write> RpcClient<S> {
             current.remove(plugin_id);
         }
         let values: Vec<Value> = current.into_iter().map(Value::String).collect();
-        let params = ConfigSetParams {
-            entries: vec![ConfigSetEntry {
+        self.config_set(
+            vec![ConfigSetEntry {
                 key: PLUGINS_ENABLED_CONFIG_KEY.to_owned(),
                 value: Value::Array(values),
                 extra: Map::new(),
             }],
-            client_id: self.client.client_id().map(str::to_owned),
-            ..Default::default()
-        };
-        params.validate()?;
-        let map = into_json_object(serde_json::to_value(&params), "config.set")?;
-        self.call_raw("config.set", map)
+            None,
+            false,
+        )
     }
 }
 
@@ -587,7 +617,7 @@ fn normalize_arg_key(raw: &str) -> Result<String, RpcError> {
     Ok(normalized)
 }
 
-fn parse_scalar_or_json(raw: &str) -> Value {
+pub(crate) fn parse_scalar_or_json(raw: &str) -> Value {
     serde_json::from_str::<Value>(raw).unwrap_or_else(|_| Value::String(raw.to_owned()))
 }
 

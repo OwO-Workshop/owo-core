@@ -31,12 +31,16 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use owo_ctl::{is_valid_service_id, CtlError};
+use owo_ctl::{
+    is_valid_config_key, is_valid_service_id, ConfigSetEntry, ConfigSetParams, CtlError,
+};
 use serde_json::{json, Map, Value};
 
 use crate::capture::{execute_capture, parse_capture_options};
 use crate::mcp::{is_third_party_plugin, McpServer};
-use crate::rpc_client::{parse_service_call_arguments, validate_plugin_id, RpcClient, RpcError};
+use crate::rpc_client::{
+    parse_scalar_or_json, parse_service_call_arguments, validate_plugin_id, RpcClient, RpcError,
+};
 
 /// Local bootstrap commands allowed before dialing `owod.sock` (safe even when `owod` is offline).
 pub const LOCAL_BOOTSTRAP_COMMANDS: &[&str] = &[
@@ -82,6 +86,10 @@ pub enum Route {
         args: Vec<String>,
     },
     ControlRead { action: String, args: Vec<String> },
+    Config {
+        action: String,
+        args: Vec<String>,
+    },
     Capture {
         target: String,
         args: Vec<String>,
@@ -115,6 +123,14 @@ pub fn parse_route(args: &[&str]) -> Route {
         ["--version" | "-V" | "version"] => Route::Version,
         [flag @ ("--discover" | "--state"), rest @ ..] => Route::ControlRead {
             action: flag.trim_start_matches("--").to_owned(),
+            args: rest.iter().map(|s| (*s).to_owned()).collect(),
+        },
+        ["config"] => Route::Config {
+            action: String::new(),
+            args: Vec::new(),
+        },
+        ["config", action, rest @ ..] => Route::Config {
+            action: (*action).to_owned(),
             args: rest.iter().map(|s| (*s).to_owned()).collect(),
         },
         ["capture"] => Route::Capture {
@@ -240,6 +256,7 @@ pub fn run_cli_with_io<R: BufRead, W: Write>(
         Route::ControlRead { action, args } => {
             control::execute(&mut RpcClient::connect_default()?, &action, &args, &mut stdout)
         }
+        Route::Config { action, args } => run_config_cmd(&action, &args, &mut stdout),
         Route::Capture { target, args } => run_capture_cmd(&target, &args, &mut stdout),
         Route::Log { action, args } => run_log_cmd(&action, &args, &mut stdout),
         Route::Plugin {
@@ -271,6 +288,9 @@ Usage:
   owo --state <service_id> [key] Read published state with timestamps
   owo --version                         Show CLI and owo-ctl protocol version
   owo <service> <action> [args...]      Discover and invoke a service action via owod.sock
+  owo config get [key]                  Read current config or a single key via owod.sock
+  owo config set key=value [key=value ...]
+                                        Write one or more config keys via owod.sock
   owo capture <service|surface|all>     Capture one or all advertised *.capture surfaces
   owo log <query|search|tail|export|emit> [options]
                                         Query, search, tail, export, or emit owo-log.db records via owod.sock
@@ -775,6 +795,102 @@ fn write_export_file_atomic_0600(dest: &Path, bytes: &[u8]) -> Result<(), RpcErr
     guard.disarm();
     let _ = fsync_dir(parent);
     Ok(())
+}
+
+/// Parses `owo config get [key]` arguments, validating optional key syntax offline.
+pub fn parse_config_get_key(args: &[String]) -> Result<Option<String>, RpcError> {
+    match args {
+        [] => Ok(None),
+        [key] => {
+            if !is_valid_config_key(key) {
+                return Err(RpcError::InvalidArgument(format!(
+                    "invalid config key '{key}'"
+                )));
+            }
+            Ok(Some(key.clone()))
+        }
+        _ => Err(RpcError::InvalidArgument(
+            "usage: owo config get [key]".to_owned(),
+        )),
+    }
+}
+
+/// Parses `owo config set key=value [key=value ...]` arguments into validated `ConfigSetEntry` items.
+pub fn parse_config_set_entries(args: &[String]) -> Result<Vec<ConfigSetEntry>, RpcError> {
+    if args.is_empty() {
+        return Err(RpcError::InvalidArgument(
+            "usage: owo config set key=value [key=value ...]".to_owned(),
+        ));
+    }
+    let mut entries = Vec::with_capacity(args.len());
+    for arg in args {
+        let Some((key, raw_val)) = arg.split_once('=') else {
+            return Err(RpcError::InvalidArgument(format!(
+                "invalid config assignment '{arg}' (expected key=value)"
+            )));
+        };
+        entries.push(ConfigSetEntry {
+            key: key.to_owned(),
+            value: parse_scalar_or_json(raw_val),
+            extra: Map::new(),
+        });
+    }
+    let params = ConfigSetParams {
+        entries,
+        ..Default::default()
+    };
+    params.validate()?;
+    Ok(params.entries)
+}
+
+/// Executes `owo config <get|set>` against an already-connected `owod.sock` [`RpcClient`].
+pub fn execute_config_cmd<S: Read + Write, W: Write>(
+    rpc: &mut RpcClient<S>,
+    action: &str,
+    args: &[String],
+    stdout: &mut W,
+) -> Result<(), RpcError> {
+    match action {
+        "get" => {
+            let key = parse_config_get_key(args)?;
+            let result = rpc.config_get(key.as_deref())?;
+            write_pretty_json(stdout, &Value::Object(result))
+        }
+        "set" => {
+            let entries = parse_config_set_entries(args)?;
+            let result = rpc.config_set(entries, None, false)?;
+            write_pretty_json(stdout, &Value::Object(result))
+        }
+        "" => Err(RpcError::InvalidArgument(
+            "usage: owo config <get [key] | set key=value [key=value ...]>".to_owned(),
+        )),
+        other => Err(RpcError::InvalidArgument(format!(
+            "unknown config subcommand '{other}' (expected get or set)"
+        ))),
+    }
+}
+
+fn run_config_cmd<W: Write>(action: &str, args: &[String], stdout: &mut W) -> Result<(), RpcError> {
+    match action {
+        "get" => {
+            let _ = parse_config_get_key(args)?;
+        }
+        "set" => {
+            let _ = parse_config_set_entries(args)?;
+        }
+        "" => {
+            return Err(RpcError::InvalidArgument(
+                "usage: owo config <get [key] | set key=value [key=value ...]>".to_owned(),
+            ));
+        }
+        other => {
+            return Err(RpcError::InvalidArgument(format!(
+                "unknown config subcommand '{other}' (expected get or set)"
+            )));
+        }
+    }
+    let mut rpc = RpcClient::connect_default()?;
+    execute_config_cmd(&mut rpc, action, args, stdout)
 }
 
 fn run_capture_cmd<W: Write>(

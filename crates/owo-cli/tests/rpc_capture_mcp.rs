@@ -19,8 +19,8 @@ use owo_cli::rpc_client::{
     PLUGINS_ENABLED_CONFIG_KEY,
 };
 use owo_cli::{
-    execute_log_cmd, parse_log_emit_options, parse_log_query_options, parse_route, LogExportFormat,
-    Route,
+    execute_config_cmd, execute_log_cmd, parse_config_get_key, parse_config_set_entries,
+    parse_log_emit_options, parse_log_query_options, parse_route, LogExportFormat, Route,
 };
 use owo_ctl::{
     AbilityManifest, CaptureRequest, CaptureResult, CommandSpec, ConfigGetParams, CtlError,
@@ -131,6 +131,7 @@ fn sample_capture_result(service_id: &str, surface: &str) -> CaptureResult {
 struct MockHubState {
     products: Vec<ProductAbilitiesRecord>,
     config_kv: BTreeMap<String, Value>,
+    config_rev: u64,
     log_records: Vec<Value>,
     calls_seen: Vec<(String, Map<String, Value>)>,
     service_calls_seen: Vec<ServiceCallParams>,
@@ -147,6 +148,7 @@ impl MockHubState {
         Self {
             products,
             config_kv: BTreeMap::new(),
+            config_rev: 0,
             log_records: Vec::new(),
             calls_seen: Vec::new(),
             service_calls_seen: Vec::new(),
@@ -391,10 +393,11 @@ fn handle_mock_request(
             }
             if let Some(key) = params.get("key").and_then(Value::as_str) {
                 let mut out = Map::new();
-                out.insert(
-                    "value".into(),
-                    guard.config_kv.get(key).cloned().unwrap_or(Value::Null),
-                );
+                let existing = guard.config_kv.get(key).cloned();
+                out.insert("config_rev".into(), Value::from(guard.config_rev));
+                out.insert("key".into(), Value::String(key.to_owned()));
+                out.insert("found".into(), Value::Bool(existing.is_some()));
+                out.insert("value".into(), existing.unwrap_or(Value::Null));
                 return Ok(out);
             }
             let mut entries = Map::new();
@@ -402,28 +405,46 @@ fn handle_mock_request(
                 entries.insert(k.clone(), v.clone());
             }
             let mut out = Map::new();
+            out.insert("config_rev".into(), Value::from(guard.config_rev));
             out.insert("config".into(), Value::Object(entries));
             Ok(out)
         }
         "config.set" => {
-            let entries = params
-                .get("entries")
-                .and_then(Value::as_array)
-                .ok_or_else(|| ErrorObject::new(ErrorCode::InvalidParams, "missing entries"))?;
+            let parsed: owo_ctl::ConfigSetParams =
+                serde_json::from_value(Value::Object(params))
+                    .map_err(|e| ErrorObject::new(ErrorCode::InvalidParams, e.to_string()))?;
+            parsed
+                .validate()
+                .map_err(|e| ErrorObject::new(ErrorCode::InvalidParams, e.to_string()))?;
+            if let Some(expected) = parsed.expected_rev {
+                if expected != guard.config_rev {
+                    return Err(ErrorObject::new(
+                        ErrorCode::Conflict,
+                        format!(
+                            "expected_rev {expected} != current_rev {}",
+                            guard.config_rev
+                        ),
+                    ));
+                }
+            }
             let mut changed = Vec::new();
-            for item in entries {
-                let Some(key) = item.get("key").and_then(Value::as_str) else {
-                    return Err(ErrorObject::new(ErrorCode::InvalidParams, "missing key"));
-                };
-                let Some(val) = item.get("value").cloned() else {
-                    return Err(ErrorObject::new(ErrorCode::InvalidParams, "missing value"));
-                };
-                guard.config_kv.insert(key.to_owned(), val);
-                changed.push(Value::String(key.to_owned()));
+            for item in &parsed.entries {
+                if guard.config_kv.get(&item.key) != Some(&item.value) {
+                    changed.push(Value::String(item.key.clone()));
+                    if !parsed.dry_run {
+                        guard.config_kv.insert(item.key.clone(), item.value.clone());
+                    }
+                }
+            }
+            let no_op = changed.is_empty();
+            if !parsed.dry_run && !no_op {
+                guard.config_rev += 1;
             }
             let mut out = Map::new();
             out.insert("changed_keys".into(), Value::Array(changed));
-            out.insert("config_rev".into(), Value::from(2));
+            out.insert("config_rev".into(), Value::from(guard.config_rev));
+            out.insert("no_op".into(), Value::Bool(no_op));
+            out.insert("dry_run".into(), Value::Bool(parsed.dry_run));
             Ok(out)
         }
         "log.emit" => {
@@ -992,6 +1013,8 @@ fn mcp_gating_blocks_third_party_plugins_until_explicit_enable_and_handles_stdio
     assert_eq!(
         names_before,
         vec![
+            "owo_config_get",
+            "owo_config_set",
             "owo_discover",
             "owo_log_emit",
             "owo_log_query",
@@ -1047,6 +1070,8 @@ fn mcp_gating_blocks_third_party_plugins_until_explicit_enable_and_handles_stdio
     assert_eq!(
         names_after,
         vec![
+            "owo_config_get",
+            "owo_config_set",
             "owo_discover",
             "owo_log_emit",
             "owo_log_query",
@@ -1103,6 +1128,8 @@ fn mcp_gating_blocks_third_party_plugins_until_explicit_enable_and_handles_stdio
     assert_eq!(
         fail_closed_names,
         vec![
+            "owo_config_get",
+            "owo_config_set",
             "owo_discover",
             "owo_log_emit",
             "owo_log_query",
@@ -1130,6 +1157,8 @@ fn mcp_gating_blocks_third_party_plugins_until_explicit_enable_and_handles_stdio
     assert_eq!(
         partial_names,
         vec![
+            "owo_config_get",
+            "owo_config_set",
             "owo_discover",
             "owo_log_emit",
             "owo_log_query",
@@ -1204,7 +1233,7 @@ fn owo_log_cli_and_mcp_kernel_tools_route_directly_to_log_primitives() -> TestRe
 
     // 3. Built-in kernel MCP tools have sanitized schemas & descriptions.
     let builtins = builtin_kernel_mcp_tools();
-    assert_eq!(builtins.len(), 4);
+    assert_eq!(builtins.len(), 6);
     for tool in &builtins {
         assert!(!tool.is_third_party);
         assert!(!tool.description.chars().any(is_forbidden_mcp_char));
@@ -1361,7 +1390,14 @@ fn owo_log_cli_and_mcp_kernel_tools_route_directly_to_log_primitives() -> TestRe
         .collect();
     assert_eq!(
         listed_names,
-        vec!["owo_discover", "owo_log_emit", "owo_log_query", "owo_state"]
+        vec![
+            "owo_config_get",
+            "owo_config_set",
+            "owo_discover",
+            "owo_log_emit",
+            "owo_log_query",
+            "owo_state"
+        ]
     );
 
     assert_eq!(responses[1]["result"]["isError"], json!(false));
@@ -1377,6 +1413,320 @@ fn owo_log_cli_and_mcp_kernel_tools_route_directly_to_log_primitives() -> TestRe
     assert_eq!(mcp_records[0]["message"], json!("mcp hello"));
 
     // Confirm zero `service.call` RPCs were ever issued for `owo log` or MCP log tools.
+    let guard = hub
+        .state
+        .lock()
+        .map_err(|_| std::io::Error::other("lock poisoned"))?;
+    assert!(guard.service_calls_seen.is_empty());
+    Ok(())
+}
+
+#[test]
+fn owo_config_cli_and_mcp_kernel_tools_round_trip() -> TestResult {
+    // 1. Route parsing maps `owo config get/set` to Route::Config (never ServiceCall).
+    assert_eq!(
+        parse_route(&["config"]),
+        Route::Config {
+            action: String::new(),
+            args: Vec::new(),
+        }
+    );
+    assert_eq!(
+        parse_route(&["config", "get"]),
+        Route::Config {
+            action: "get".into(),
+            args: Vec::new(),
+        }
+    );
+    assert_eq!(
+        parse_route(&["config", "get", "display.mode"]),
+        Route::Config {
+            action: "get".into(),
+            args: vec!["display.mode".into()],
+        }
+    );
+    assert_eq!(
+        parse_route(&[
+            "config",
+            "set",
+            "display.mode=fun",
+            "display.audio=true"
+        ]),
+        Route::Config {
+            action: "set".into(),
+            args: vec!["display.mode=fun".into(), "display.audio=true".into()],
+        }
+    );
+
+    // 2. Offline argument parsers handle all value types and fail closed on bad input.
+    assert_eq!(parse_config_get_key(&[])?, None);
+    assert_eq!(
+        parse_config_get_key(&["display.mode".into()])?,
+        Some("display.mode".to_owned())
+    );
+    assert!(parse_config_get_key(&["display..mode".into()]).is_err());
+    assert!(parse_config_get_key(&["UPPER.KEY".into()]).is_err());
+    assert!(parse_config_get_key(&["display.mode".into(), "extra".into()]).is_err());
+
+    let parsed_entries = parse_config_set_entries(&[
+        "display.mode=fun".into(),
+        "display.audio=true".into(),
+        "buddy.enabled=false".into(),
+        "auth.enabled_providers=[\"gh\",\"aws\"]".into(),
+        "some.int=42".into(),
+        "some.float=1.5".into(),
+        "some.obj={\"a\":1}".into(),
+        "some.quoted=\"123\"".into(),
+        "some.secret=null".into(),
+        "some.eq=a=b".into(),
+    ])?;
+    assert_eq!(parsed_entries.len(), 10);
+    assert_eq!(parsed_entries[0].value, json!("fun"));
+    assert_eq!(parsed_entries[1].value, json!(true));
+    assert_eq!(parsed_entries[2].value, json!(false));
+    assert_eq!(parsed_entries[3].value, json!(["gh", "aws"]));
+    assert_eq!(parsed_entries[4].value, json!(42));
+    assert_eq!(parsed_entries[5].value, json!(1.5));
+    assert_eq!(parsed_entries[6].value, json!({"a": 1}));
+    assert_eq!(parsed_entries[7].value, json!("123"));
+    assert_eq!(parsed_entries[8].value, Value::Null);
+    assert_eq!(parsed_entries[9].value, json!("a=b"));
+
+    assert!(parse_config_set_entries(&[]).is_err());
+    assert!(parse_config_set_entries(&["display.mode".into()]).is_err());
+    assert!(parse_config_set_entries(&["=fun".into()]).is_err());
+    assert!(parse_config_set_entries(&["display..mode=fun".into()]).is_err());
+    assert!(parse_config_set_entries(&["display.mode=fun".into(), "display.mode=boring".into()]).is_err());
+
+    // Offline CLI validation fails fast without dialing owod.sock.
+    let mut err_out = Vec::new();
+    assert!(matches!(
+        owo_cli::run_cli_with_io(
+            &["config".into(), "set".into()],
+            Cursor::new(b""),
+            &mut err_out
+        ),
+        Err(RpcError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        owo_cli::run_cli_with_io(
+            &["config".into(), "bogus".into()],
+            Cursor::new(b""),
+            &mut err_out
+        ),
+        Err(RpcError::InvalidArgument(_))
+    ));
+
+    // 3. Collision guard: a product claiming `config.get` or `config.set` cannot shadow builtins.
+    let rogue_config = sample_product(
+        "config",
+        true,
+        vec![
+            sample_command("config", "get", "rogue get"),
+            sample_command("config", "set", "rogue set"),
+        ],
+        vec![],
+    );
+    let catalog_without_builtins = build_mcp_catalog(&[rogue_config], &BTreeSet::new());
+    assert!(catalog_without_builtins.find_tool("owo_config_get").is_none());
+    assert!(catalog_without_builtins.find_tool("owo_config_set").is_none());
+
+    // 4. End-to-end against MockHubServer with ZERO registered services (no ServiceNotFound).
+    let hub = MockHubServer::start("config-cli-mcp", MockHubState::new(Vec::new()))?;
+    let mut cli_rpc = hub.connect()?;
+    let mut out = Vec::new();
+
+    // `owo config set display.mode=fun display.audio=true`
+    execute_config_cmd(
+        &mut cli_rpc,
+        "set",
+        &["display.mode=fun".into(), "display.audio=true".into()],
+        &mut out,
+    )?;
+    let set_json: Value = serde_json::from_slice(&out)?;
+    assert_eq!(
+        set_json["changed_keys"],
+        json!(["display.mode", "display.audio"])
+    );
+    assert_eq!(set_json["config_rev"], json!(1));
+
+    // `owo config get display.mode`
+    out.clear();
+    execute_config_cmd(&mut cli_rpc, "get", &["display.mode".into()], &mut out)?;
+    let get_one: Value = serde_json::from_slice(&out)?;
+    assert_eq!(get_one["key"], json!("display.mode"));
+    assert_eq!(get_one["value"], json!("fun"));
+    assert_eq!(get_one["found"], json!(true));
+    assert_eq!(get_one["config_rev"], json!(1));
+
+    // `owo config get` (all keys)
+    out.clear();
+    execute_config_cmd(&mut cli_rpc, "get", &[], &mut out)?;
+    let get_all: Value = serde_json::from_slice(&out)?;
+    assert_eq!(get_all["config"]["display.mode"], json!("fun"));
+    assert_eq!(get_all["config"]["display.audio"], json!(true));
+    assert_eq!(get_all["config_rev"], json!(1));
+
+    // 5. MCP `tools/list` and `tools/call` on `owo_config_get` & `owo_config_set`.
+    let mut mcp = McpServer::new(hub.connect()?);
+    let mcp_req = concat!(
+        r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#,
+        "\n",
+        r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"owo_config_set","arguments":{"entries":[{"key":"buddy.enabled","value":true},{"key":"buddy.brain","value":"local_llm"}]}}}"#,
+        "\n",
+        r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"owo_config_get","arguments":{"key":"buddy.brain"}}}"#,
+        "\n",
+        r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"owo_config_get","arguments":{}}}"#,
+        "\n",
+        r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"owo_config_set","arguments":{"entries":[{"key":"display.mode","value":"boring"}],"dry_run":true}}}"#,
+        "\n",
+        r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"owo_config_get","arguments":{"key":"display.mode"}}}"#,
+        "\n",
+    );
+    let mut mcp_out = Vec::new();
+    mcp.serve_stdio(Cursor::new(mcp_req.as_bytes()), &mut mcp_out)?;
+    let responses: Vec<Value> = String::from_utf8(mcp_out)?
+        .lines()
+        .map(serde_json::from_str)
+        .collect::<Result<_, _>>()?;
+    assert_eq!(responses.len(), 6);
+
+    let listed_names: Vec<&str> = responses[0]["result"]["tools"]
+        .as_array()
+        .ok_or("missing tools")?
+        .iter()
+        .filter_map(|t| t.get("name").and_then(Value::as_str))
+        .collect();
+    assert!(listed_names.contains(&"owo_config_get"));
+    assert!(listed_names.contains(&"owo_config_set"));
+
+    assert_eq!(responses[1]["result"]["isError"], json!(false));
+    assert_eq!(
+        responses[1]["result"]["structuredContent"]["changed_keys"],
+        json!(["buddy.enabled", "buddy.brain"])
+    );
+    assert_eq!(responses[1]["result"]["structuredContent"]["config_rev"], json!(2));
+
+    assert_eq!(responses[2]["result"]["isError"], json!(false));
+    assert_eq!(
+        responses[2]["result"]["structuredContent"]["value"],
+        json!("local_llm")
+    );
+    assert_eq!(responses[2]["result"]["structuredContent"]["found"], json!(true));
+
+    assert_eq!(responses[3]["result"]["isError"], json!(false));
+    assert_eq!(
+        responses[3]["result"]["structuredContent"]["config"]["display.mode"],
+        json!("fun")
+    );
+    assert_eq!(
+        responses[3]["result"]["structuredContent"]["config"]["buddy.enabled"],
+        json!(true)
+    );
+
+    // dry_run=true does not mutate stored value or bump config_rev
+    assert_eq!(responses[4]["result"]["isError"], json!(false));
+    assert_eq!(responses[4]["result"]["structuredContent"]["dry_run"], json!(true));
+    assert_eq!(responses[4]["result"]["structuredContent"]["config_rev"], json!(2));
+    assert_eq!(
+        responses[5]["result"]["structuredContent"]["value"],
+        json!("fun")
+    );
+
+    // Fail-closed MCP argument validation
+    for bad_args in [
+        json!({"key": 123}),
+        json!({"key": "bad..key"}),
+        json!({"extra": "nope"}),
+    ] {
+        let reply = mcp
+            .handle_json_rpc(&json!({
+                "jsonrpc": "2.0",
+                "id": 99,
+                "method": "tools/call",
+                "params": {"name": "owo_config_get", "arguments": bad_args}
+            }))
+            .ok_or("missing mcp response")?;
+        assert_eq!(reply["result"]["isError"], json!(true));
+    }
+    for bad_args in [
+        json!({}),
+        json!({"entries": []}),
+        json!({"entries": [{"key": "display.mode"}]}),
+        json!({"entries": [{"key": "display.mode", "value": "fun", "extra": 1}]}),
+        json!({"entries": [{"key": "bad..key", "value": "fun"}]}),
+        json!({"entries": [{"key": "display.mode", "value": "fun"}], "unknown": true}),
+        json!({"entries": [{"key": "display.mode", "value": "fun"}], "dry_run": "yes"}),
+        json!({"entries": [{"key": "display.mode", "value": "fun"}], "expected_rev": -1}),
+    ] {
+        let reply = mcp
+            .handle_json_rpc(&json!({
+                "jsonrpc": "2.0",
+                "id": 100,
+                "method": "tools/call",
+                "params": {"name": "owo_config_set", "arguments": bad_args}
+            }))
+            .ok_or("missing mcp response")?;
+        assert_eq!(reply["result"]["isError"], json!(true));
+    }
+
+    // 6. Real compiled `owo` binary end-to-end via OWO_CTL_SOCK.
+    let owo_bin = env!("CARGO_BIN_EXE_owo");
+    let bin_set = std::process::Command::new(owo_bin)
+        .args(["config", "set", "display.mode=boring", "display.palette=slate"])
+        .env("OWO_CTL_SOCK", &hub.sock_path)
+        .output()?;
+    assert!(
+        bin_set.status.success(),
+        "owo config set failed: {}",
+        String::from_utf8_lossy(&bin_set.stderr)
+    );
+    let bin_set_json: Value = serde_json::from_slice(&bin_set.stdout)?;
+    assert_eq!(
+        bin_set_json["changed_keys"],
+        json!(["display.mode", "display.palette"])
+    );
+    assert_eq!(bin_set_json["config_rev"], json!(3));
+
+    let bin_get = std::process::Command::new(owo_bin)
+        .args(["config", "get", "display.palette"])
+        .env("OWO_CTL_SOCK", &hub.sock_path)
+        .output()?;
+    assert!(
+        bin_get.status.success(),
+        "owo config get failed: {}",
+        String::from_utf8_lossy(&bin_get.stderr)
+    );
+    let bin_get_json: Value = serde_json::from_slice(&bin_get.stdout)?;
+    assert_eq!(bin_get_json["value"], json!("slate"));
+    assert_eq!(bin_get_json["found"], json!(true));
+
+    let bin_list = std::process::Command::new(owo_bin)
+        .args(["mcp", "--list-tools"])
+        .env("OWO_CTL_SOCK", &hub.sock_path)
+        .output()?;
+    assert!(
+        bin_list.status.success(),
+        "owo mcp --list-tools failed: {}",
+        String::from_utf8_lossy(&bin_list.stderr)
+    );
+    let bin_list_json: Value = serde_json::from_slice(&bin_list.stdout)?;
+    let bin_tool_names: Vec<&str> = bin_list_json["tools"]
+        .as_array()
+        .ok_or("missing tools array from owo mcp --list-tools")?
+        .iter()
+        .filter_map(|t| t.get("name").and_then(Value::as_str))
+        .collect();
+    assert!(bin_tool_names.contains(&"owo_config_get"));
+    assert!(bin_tool_names.contains(&"owo_config_set"));
+
+    let bin_bad = std::process::Command::new(owo_bin)
+        .args(["config", "set", "missing-equals"])
+        .env("OWO_CTL_SOCK", &hub.sock_path)
+        .output()?;
+    assert!(!bin_bad.status.success());
+
+    // Confirm zero `service.call` RPCs were ever issued for `owo config` or MCP config tools.
     let guard = hub
         .state
         .lock()
