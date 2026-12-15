@@ -1,0 +1,347 @@
+#!/usr/bin/env python3
+"""One update pass for the opt-in development channel. The Control service owns scheduling."""
+import fcntl
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+PRODUCTS = {'core': 'owod', 'speak': 'owo-speak', 'macros': 'owo-macrosd'}
+APPS = {'core': 'OwO Mux.app', 'speak': 'OwO Speak.app', 'macros': 'OwO Macros.app'}
+IDENTITY = os.environ.get('OWO_CODESIGN_IDENTITY') or os.environ.get('OWO_DEV_CERT') or 'Apple Development'
+ERRORS = (OSError, RuntimeError, ValueError, KeyError, TypeError, subprocess.SubprocessError)
+
+
+def query(*args, cwd=None, timeout=30):
+    env = None
+    if args[0] == 'git':
+        env = dict(os.environ, GIT_TERMINAL_PROMPT='0', GIT_CONFIG_GLOBAL=os.devnull,
+                   GIT_CONFIG_NOSYSTEM='1')
+    result = subprocess.run(args, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                            stderr=subprocess.DEVNULL, check=True, timeout=timeout, text=True)
+    return result.stdout.strip()
+
+
+def remote(product):
+    return f'https://github.com/OwO-Workshop/owo-{product}.git'
+
+
+def head(product):
+    match = re.fullmatch(r'([a-f0-9]{40})\s+HEAD', query('git', 'ls-remote', remote(product), 'HEAD'))
+    if not match:
+        raise RuntimeError('invalid default branch response')
+    return match[1]
+
+
+def fetch(product, revision, source):
+    query('git', 'init', '-q', source)
+    query('git', 'fetch', '--no-tags', '--depth=1', remote(product), revision, cwd=source, timeout=180)
+    query('git', 'checkout', '-q', '--detach', 'FETCH_HEAD', cwd=source)
+    if query('git', 'rev-parse', 'HEAD', cwd=source) != revision:
+        raise RuntimeError('unexpected checkout')
+
+
+def link_binary(destination, binary, source):
+    alias = destination / binary
+    if alias != source:
+        alias.unlink(missing_ok=True)
+        alias.symlink_to(source.relative_to(destination))
+    for directory in ('libexec', 'Contents/MacOS'):
+        folder = destination / directory
+        if folder.is_symlink() or folder.resolve() != folder:
+            raise RuntimeError('unsupported linked installation directory')
+        target = folder / binary
+        if folder.is_dir() and (directory == 'libexec' or target.exists()):
+            target.unlink(missing_ok=True)
+            os.link(source, target)
+
+
+def stage(product, source, destination):
+    """Build entirely inside the disposable checkout and private release copy."""
+    def run(*args):
+        with (source.parent / 'build.log').open('ab') as log:
+            subprocess.run(args, cwd=source, env=dict(os.environ, OWO_CODESIGN_IDENTITY=IDENTITY,
+                           CARGO_TARGET_DIR=str(source / 'target')), timeout=1200, check=True,
+                           stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
+
+    def sign(path):
+        run('codesign', '--force', '--timestamp=none', '--sign', IDENTITY, path)
+        run('codesign', '--verify', '--deep', '--strict', path)
+
+    app = destination / APPS[product]
+    if app.exists():
+        if (app / 'Contents/Library/SystemExtensions').exists():
+            raise RuntimeError('development builds cannot replace a system extension')
+        shutil.rmtree(app)
+
+    if product == 'core':
+        run('cargo', 'build', '--workspace', '--locked', '--release', '--bins',
+            '--features', 'owo-mux/embedded-fun-assets')
+        for path in (source / 'target/release').iterdir():
+            if path.is_file() and os.access(path, os.X_OK) and re.fullmatch('owo[a-z0-9-]*', path.name):
+                target = destination / path.name
+                target.unlink(missing_ok=True)
+                shutil.copyfile(path, target)
+                target.chmod(0o700)
+                sign(target)
+                link_binary(destination, path.name, target)
+        for name in ('owo', 'owod', 'owo-updater', 'owo-mux', 'owo-ptyd'):
+            if not os.access(source / 'target/release' / name, os.X_OK):
+                raise RuntimeError('missing core executable')
+        for name in ('cutting-edge-worker.sh', 'cutting_edge.py'):
+            target = destination / name
+            target.unlink(missing_ok=True)
+            shutil.copyfile(source / 'scripts' / name, target)
+            target.chmod(0o700)
+        run('bash', 'scripts/package-mux-app.sh', '--binary', destination / 'owo-mux', '--out', destination)
+        sign(app)
+        return
+
+    binary = PRODUCTS[product]
+    targets = [binary] + (['owo-core-xpc'] if product == 'speak' else [])
+    for name in targets:
+        run('swift', 'build', '-c', 'release', '--product', name)
+    run('bash', 'scripts/bundle-app.sh', *(source / '.build/release' / name for name in targets), destination)
+    if product == 'macros':
+        sign(app)
+    else:
+        run('codesign', '--verify', '--deep', '--strict', app)
+    link_binary(destination, binary, app / 'Contents/MacOS' / binary)
+
+
+# The independent PTY host owns live child processes. Never signal it. It reconnects
+# when the hub returns and uses the newly staged binary at its next normal start.
+CORE_SERVICES = {'owod': None, 'owo-authd': 'auth', 'owo-stats': 'stats',
+                 'owo-hw-broker': 'hw', 'owo-buddyd': 'buddy', 'owo-mux': 'mux'}
+
+
+def running(root, services):
+    """Limit process ownership to exact release paths for this user and installation."""
+    matches = {}
+    for line in query('ps', '-ww', '-U', str(os.getuid()), '-o', 'pid=,comm=').splitlines():
+        pid, path = line.strip().split(None, 1)
+        exe = Path(path)
+        binary = exe.name
+        if root not in exe.parents and exe.is_absolute() and str(exe).startswith(('/var/', '/tmp/')):
+            exe = Path('/private' + path)
+        if binary not in services or root not in exe.parents:
+            continue
+        release, *parts = exe.relative_to(root).parts
+        if not release or release in ('.', '..'):
+            continue
+        relative = '/'.join(parts)
+        allowed = {binary, 'libexec/' + binary}
+        if binary in ('owo-mux', 'owo-speak', 'owo-macrosd'):
+            app = APPS['core' if binary == 'owo-mux' else services[binary]]
+            allowed.add(f'{app}/Contents/MacOS/{binary}')
+        if relative not in allowed:
+            continue
+        if binary in matches:
+            raise RuntimeError('ambiguous running installation')
+        args = query('ps', '-ww', '-p', pid, '-o', 'args=')
+        if not (args == path or args.startswith(path + ' ')):
+            raise RuntimeError('unrecognized process arguments')
+        flags = args[len(path):].split()
+        if '--socket' in flags and binary != 'owod':
+            raise RuntimeError('custom socket in use')
+        matches[binary] = (int(pid), Path(path), relative, flags)
+    return matches
+
+
+def stop(pid, exe):
+    if query('ps', '-p', str(pid), '-o', 'comm=') != str(exe):
+        raise RuntimeError('process changed during update')
+    os.kill(pid, signal.SIGTERM)
+    for _ in range(100):
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return
+        time.sleep(.1)
+    raise RuntimeError('service did not stop cleanly')
+
+
+def start(exe, flags):
+    return subprocess.Popen([exe, *flags], cwd=Path.home(), start_new_session=True,
+                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL)
+
+
+def control(release, *args):
+    result = json.loads(query(release / 'owo', *args, timeout=5))
+    if not isinstance(result, dict):
+        raise RuntimeError('unexpected Control response')
+    return result
+
+
+def ready(release, required):
+    for _ in range(40):
+        try:
+            online = {s['service_id'] for s in control(release, '--discover')['services']}
+            if required <= online:
+                return
+        except ERRORS:
+            pass  # transient disconnect during planned hub handoff
+        time.sleep(.25)
+    raise RuntimeError('services did not register after restart')
+
+
+def switch(current, target):
+    with tempfile.TemporaryDirectory(dir=current.parent) as tmp:
+        link = Path(tmp) / 'current'
+        link.symlink_to(target.name)
+        os.replace(link, current)
+
+
+def restart(product, old, new):
+    services = CORE_SERVICES if product == 'core' else {PRODUCTS[product]: product}
+    active = running(old.parent, services)
+    required = {services[name] for name in active if services[name]}
+    if product == 'core' and 'owod' not in active:
+        raise RuntimeError('hub is outside the managed release')
+    online = set()
+    if product == 'core':
+        online = {s['service_id'] for s in control(old, '--discover')['services']}
+    if (product == 'speak' and active) or 'speak' in online:
+        status = control(old, 'speak', 'status')
+        if status.get('state') != 'idle' or status.get('active_meeting_id'):
+            raise RuntimeError('Speak is busy')
+    if (product == 'macros' and active) or 'macros' in online:
+        if control(old, 'macros', 'status').get('capturing') is not False:
+            raise RuntimeError('Macros is capturing')
+    managed = False
+    label = f'gui/{os.getuid()}/dev.owo.owod'
+    if 'owod' in active:
+        result = subprocess.run(['launchctl', 'print', label], text=True, capture_output=True, timeout=5)
+        managed = result.returncode == 0
+        if managed and f'pid = {active["owod"][0]}\n' not in result.stdout:
+            raise RuntimeError('different launchd hub')
+        required.update(online & {'speak', 'macros', 'ptyd'})
+
+    current = old.parent / 'current'
+    if current.resolve() != old:
+        raise RuntimeError('installation changed during build')
+    switch(current, new)
+    stopped = []
+    started = []
+    try:
+        for binary in reversed(services):
+            if binary in active and not (managed and binary == 'owod'):
+                pid, exe, _, _ = active[binary]
+                stop(pid, exe)
+                stopped.append(binary)
+        if managed:
+            query('launchctl', 'kickstart', '-k', label)
+        if 'owod' in active:
+            if not managed:
+                started.append(start(new / active['owod'][2], active['owod'][3]))
+            ready(new, online & {'ptyd', 'speak', 'macros'})
+        for binary in reversed(stopped):
+            if binary != 'owod':
+                _, _, relative, flags = active[binary]
+                started.append(start(new / relative, flags))
+        if active:
+            ready(new, required)
+            if any(proc.poll() is not None for proc in started):
+                raise RuntimeError('updated service exited')
+    except ERRORS:
+        switch(current, old)
+        for child in reversed(started):
+            if child.poll() is None:
+                child.terminate()
+                child.wait(timeout=10)
+        if managed:
+            query('launchctl', 'kickstart', '-k', label)
+        for binary in reversed(stopped):
+            _, exe, _, flags = active[binary]
+            start(exe, flags)
+        ready(old, required)
+        raise
+
+
+def prune(root):
+    # Only directories with a matching successful update receipt belong to us.
+    current = (root / 'current').resolve(strict=True)
+    owned = []
+    for directory in root.glob('edge-*'):
+        match = re.fullmatch(r'edge-(core|speak|macros)-([0-9a-f]{12})-[a-z0-9_]{8}', directory.name)
+        if not match or directory.is_symlink() or directory == current:
+            continue
+        receipt = directory / ('.cutting-edge-' + match[1])
+        if receipt.is_file() and re.fullmatch(match[2] + r'[a-f0-9]{28}', receipt.read_text().strip()):
+            owned.append(directory)
+    if len(owned) <= 3:
+        return
+    processes = query('ps', '-ww', '-U', str(os.getuid()), '-o', 'comm=').splitlines()
+    for candidate in sorted(owned, key=lambda d: d.stat().st_mtime_ns, reverse=True)[3:]:
+        if not any(candidate in Path(exe).parents for exe in processes):
+            shutil.rmtree(candidate)
+
+
+def update(root):
+    current = root / 'current'
+    ok = True
+    for product, binary in PRODUCTS.items():
+        old = current.resolve(strict=True)
+        if not current.is_symlink() or old.parent != root or not (old / 'owod').is_file():
+            raise RuntimeError('expected a managed development release')
+        if not (old / binary).is_file() and not (old / APPS[product]).is_dir():
+            print(product, 'not installed')
+            continue
+        phase = 'checking GitHub'
+        candidate = None
+        try:
+            revision = head(product)
+            marker = f'.cutting-edge-{product}'
+            if (old / marker).is_file() and (old / marker).read_text().strip() == revision:
+                print(product, 'unchanged', revision[:12])
+                continue
+            with tempfile.TemporaryDirectory(dir=root) as tmp:
+                source = Path(tmp) / 'source'
+                phase = 'fetching revision'
+                fetch(product, revision, source)
+                phase = 'building and signing'
+                candidate = Path(tempfile.mkdtemp(prefix=f'edge-{product}-{revision[:12]}-', dir=root))
+                shutil.copytree(old, candidate, symlinks=True, dirs_exist_ok=True)
+                stage(product, source, candidate)
+                (candidate / marker).unlink(missing_ok=True)
+
+            phase = 'activating'
+            restart(product, old, candidate)
+            phase = 'recording verified revision'
+            (candidate / marker).write_text(revision + '\n')
+            print(product, 'updated', revision[:12])
+        except ERRORS as error:
+            ok = False
+            if candidate and candidate != current.resolve():
+                if (phase != 'activating' or str(candidate) not in
+                        query('ps', '-ww', '-U', str(os.getuid()), '-o', 'comm=')):
+                    shutil.rmtree(candidate)
+            # Never send compiler output, git messages or environment values to Control.
+            reason = str(error) if isinstance(error, RuntimeError) else type(error).__name__
+            print(product, 'failed', phase, reason)
+    try:
+        prune(root)
+    except ERRORS:
+        print('Release cleanup deferred')
+    return ok
+
+
+if __name__ == '__main__':
+    if os.environ.pop('OWO_UPDATE_MANAGED', None) != '1':
+        sys.exit('Use owo updater check through Control.')
+    try:
+        home = Path(os.environ.get('OWO_HOME') or (Path.home() / '.owo'))
+        releases = (home / 'global/releases').resolve(strict=True)
+        with (releases / '.cutting-edge.lock').open('a') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            success = update(releases)
+    except ERRORS as failure:
+        sys.exit(f'Check the development installation ({type(failure).__name__}).')
+    sys.exit(0 if success else 1)
