@@ -41,8 +41,6 @@ pub(crate) struct Query {
 #[derive(Deserialize)]
 struct Report {
     issues: Option<Vec<Value>>,
-    #[serde(default)]
-    issues_ok: bool,
     profiles: Vec<ProbeObservation>,
     quota: Option<ProviderQuotaReading>,
 }
@@ -228,10 +226,6 @@ impl Cache {
                 snapshot.tickets = issues;
                 snapshot.updated = Some(now_unix_ms());
                 snapshot.failed = false;
-            } else if report.issues_ok {
-                snapshot.tickets.clear();
-                snapshot.updated = Some(now_unix_ms());
-                snapshot.failed = false;
             }
             self.profiles = report.profiles;
             if report.quota.is_some() {
@@ -341,7 +335,7 @@ mod tests {
     }
 
     #[test]
-    fn cache_apply_clears_failed_on_empty_or_ok_issues_and_preserves_tickets_on_gh_error() {
+    fn cache_apply_clears_failed_on_empty_issues_and_preserves_tickets_on_gh_error() {
         let mut cache = Cache::default();
         let dir = PathBuf::from("/tmp/owo-non-git-workspace");
 
@@ -350,7 +344,6 @@ mod tests {
             dir.clone(),
             Some(Report {
                 issues: Some(Vec::new()),
-                issues_ok: true,
                 profiles: Vec::new(),
                 quota: None,
             }),
@@ -358,42 +351,27 @@ mod tests {
         let snap = cache.snapshots.front();
         assert!(snap.is_some_and(|s| !s.failed && s.updated.is_some() && s.tickets.is_empty()));
 
-        // Seed cached ticket, then simulate an actual `gh` error (`issues: None, issues_ok: false`).
+        // Seed cached ticket, then simulate an actual `gh` error (`issues: None`).
         cache.apply(
             dir.clone(),
             Some(Report {
                 issues: Some(vec![json!({"number": 42, "title": "Cached"})]),
-                issues_ok: true,
                 profiles: Vec::new(),
                 quota: None,
             }),
         );
         let prev_updated = cache.snapshots.front().and_then(|s| s.updated);
         cache.apply(
-            dir.clone(),
+            dir,
             Some(Report {
                 issues: None,
-                issues_ok: false,
                 profiles: Vec::new(),
                 quota: None,
             }),
         );
         let after_err = cache.snapshots.front();
-        assert!(after_err.is_some_and(|s| {
-            s.failed && s.updated == prev_updated && s.tickets.len() == 1
-        }));
-
-        // Explicit `issues_ok: true` with `issues: None` clears stale failure cleanly.
-        cache.apply(
-            dir,
-            Some(Report {
-                issues: None,
-                issues_ok: true,
-                profiles: Vec::new(),
-                quota: None,
-            }),
+        assert!(
+            after_err.is_some_and(|s| s.failed && s.updated == prev_updated && s.tickets.len() == 1)
         );
-        let after_ok = cache.snapshots.front();
-        assert!(after_ok.is_some_and(|s| !s.failed && s.tickets.is_empty()));
     }
 }

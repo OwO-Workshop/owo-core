@@ -4,7 +4,7 @@
 use std::fmt::{self, Write as _};
 use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Read};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::thread;
@@ -243,7 +243,7 @@ pub fn is_non_empty_handoff_file(path: &Path) -> Result<bool, AuthError> {
 
     let file = match OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(path)
     {
         Ok(f) => f,
@@ -253,6 +253,12 @@ pub fn is_non_empty_handoff_file(path: &Path) -> Result<bool, AuthError> {
         Err(err) if err.kind() == ErrorKind::NotFound => return Ok(false),
         Err(err) => return Err(AuthError::io("open handoff file", err)),
     };
+    let fd_meta = file
+        .metadata()
+        .map_err(|err| AuthError::io("fstat handoff file", err))?;
+    if !fd_meta.is_file() || fd_meta.len() == 0 {
+        return Ok(false);
+    }
 
     let mut sample = Vec::new();
     file.take(MAX_NONEMPTY_CHECK_BYTES)
@@ -285,7 +291,6 @@ pub fn wait_for_handoff_files(
         });
     }
     let started = Instant::now();
-    let deadline = started + grace_timeout;
     let sleep_step = poll_interval
         .unwrap_or(DEFAULT_HANDOFF_POLL_INTERVAL)
         .max(MIN_HANDOFF_POLL_INTERVAL);
@@ -300,24 +305,24 @@ pub fn wait_for_handoff_files(
                 missing.push(path.clone());
             }
         }
+        let elapsed = started.elapsed();
         if missing.is_empty() {
             return Ok(HandoffWaitOutcome {
                 completed,
                 missing,
-                elapsed: started.elapsed(),
+                elapsed,
                 timed_out: false,
             });
         }
-        let now = Instant::now();
-        if now >= deadline {
+        if elapsed >= grace_timeout {
             return Ok(HandoffWaitOutcome {
                 completed,
                 missing,
-                elapsed: started.elapsed(),
+                elapsed,
                 timed_out: true,
             });
         }
-        let remaining = deadline.saturating_duration_since(now);
+        let remaining = grace_timeout.saturating_sub(elapsed);
         thread::sleep(sleep_step.min(remaining));
     }
 }
@@ -423,12 +428,6 @@ impl HandoffDispatchRequest {
         self.keychain_env.as_ref().map(|(k, _)| k.as_str())
     }
 
-    /// Returns `true` when a Keychain credential is loaded in memory for child env injection.
-    #[must_use]
-    pub const fn has_keychain_credential(&self) -> bool {
-        self.keychain_env.is_some()
-    }
-
     /// Exposes the `(ENV_VAR, CredentialBlob)` reference strictly for in-memory child env injection.
     #[must_use]
     pub fn keychain_credential(&self) -> Option<(&str, &CredentialBlob)> {
@@ -469,7 +468,6 @@ impl HandoffDispatchRequest {
         args.insert("tier".to_owned(), Value::String(ptyd_tier.to_owned()));
         args.insert("handoff_grace_ms".to_owned(), Value::from(grace_ms));
         if let Some(ref dir) = self.config_dir {
-            reject_raw_credentials("config_dir", dir)?;
             args.insert("config_dir".to_owned(), Value::String(dir.clone()));
         }
         if let Some(var_name) = self.keychain_env_var() {
@@ -513,23 +511,31 @@ impl fmt::Debug for HandoffDispatchRequest {
 }
 
 /// Formats and sanitizes a `ptyd.auth_handoff` `ResErr` or dispatch error for logs and wire
-/// responses, ensuring raw credential patterns are never emitted.
+/// responses, redacting both recognized credential patterns and any active in-memory credential.
 #[must_use]
 pub fn format_handoff_dispatch_error(
     provider: AuthProvider,
     target_profile: &str,
     raw_error: &str,
+    active_credential: Option<&CredentialBlob>,
 ) -> String {
     let trimmed = raw_error.trim();
+    let contains_active = active_credential
+        .and_then(|blob| blob.as_str().ok())
+        .is_some_and(|raw| !raw.is_empty() && trimmed.contains(raw));
     let detail = if trimmed.is_empty() {
         "handoff dispatch failed".to_owned()
-    } else if reject_raw_credentials("handoff_dispatch_error", trimmed).is_err() {
+    } else if contains_active || reject_raw_credentials("handoff_dispatch_error", trimmed).is_err()
+    {
         "(error details redacted)".to_owned()
     } else {
         let first_line: String = trimmed
             .lines()
             .find(|line| !line.trim().is_empty())
             .unwrap_or_default()
+            .chars()
+            .map(|c| if c.is_control() { ' ' } else { c })
+            .collect::<String>()
             .trim()
             .chars()
             .take(180)
@@ -548,39 +554,50 @@ pub fn format_handoff_dispatch_error(
 }
 
 fn ensure_hardened_handoff_dir(scratch_dir: &Path) -> Result<(), AuthError> {
-    match fs::symlink_metadata(scratch_dir) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() {
-                return Err(AuthError::SymlinkRefused(scratch_dir.to_path_buf()));
-            }
-            if !meta.is_dir() {
-                return Err(AuthError::InvalidParams(format!(
-                    "handoff scratch path '{}' is not a directory",
-                    scratch_dir.display()
-                )));
-            }
-        }
-        Err(err) if err.kind() == ErrorKind::NotFound => {
+    if let Err(err) = fs::symlink_metadata(scratch_dir) {
+        if err.kind() == ErrorKind::NotFound {
             fs::DirBuilder::new()
                 .recursive(true)
                 .mode(0o700)
                 .create(scratch_dir)
                 .map_err(|io_err| AuthError::io("create handoff scratch dir", io_err))?;
-            let created_meta = fs::symlink_metadata(scratch_dir)
-                .map_err(|io_err| AuthError::io("verify handoff scratch dir", io_err))?;
-            if created_meta.file_type().is_symlink() {
-                return Err(AuthError::SymlinkRefused(scratch_dir.to_path_buf()));
-            }
-            if !created_meta.is_dir() {
-                return Err(AuthError::InvalidParams(format!(
+        } else {
+            return Err(AuthError::io("inspect handoff scratch dir", err));
+        }
+    }
+    let dir_fd = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
+        .open(scratch_dir)
+        .map_err(|err| {
+            if err.raw_os_error() == Some(libc::ELOOP) {
+                AuthError::SymlinkRefused(scratch_dir.to_path_buf())
+            } else if err.raw_os_error() == Some(libc::ENOTDIR) {
+                AuthError::InvalidParams(format!(
                     "handoff scratch path '{}' is not a directory",
                     scratch_dir.display()
-                )));
+                ))
+            } else {
+                AuthError::io("open handoff scratch dir", err)
             }
-        }
-        Err(err) => return Err(AuthError::io("inspect handoff scratch dir", err)),
+        })?;
+    let meta = dir_fd
+        .metadata()
+        .map_err(|err| AuthError::io("fstat handoff scratch dir", err))?;
+    // SAFETY: `geteuid` is an atomic POSIX query with no memory-safety preconditions.
+    let expected_uid = unsafe { libc::geteuid() };
+    let actual_uid = meta.uid();
+    if actual_uid != expected_uid {
+        return Err(AuthError::InsecurePermissions {
+            path: scratch_dir.to_path_buf(),
+            mode: meta.mode() & 0o777,
+            uid: actual_uid,
+            expected_uid,
+            reason: "handoff scratch dir owner UID mismatch".to_owned(),
+        });
     }
-    fs::set_permissions(scratch_dir, fs::Permissions::from_mode(0o700))
+    dir_fd
+        .set_permissions(fs::Permissions::from_mode(0o700))
         .map_err(|err| AuthError::io("harden handoff scratch dir", err))?;
     Ok(())
 }
@@ -658,21 +675,24 @@ mod tests {
         // Simulate agent flushing real handoff notes mid-window after stale cleanup.
         let fresh = prepare_clean_handoff_file(&scratch, "ses_codex_01")?;
         let writer_path = fresh.clone();
-        let writer = thread::spawn(move || {
+        let writer = thread::spawn(move || -> Result<(), AuthError> {
             thread::sleep(Duration::from_millis(45));
-            let _ = fs::write(&writer_path, "## Next steps\nContinue migration.\n");
+            fs::write(&writer_path, "## Next steps\nContinue migration.\n")
+                .map_err(|err| AuthError::io("write delayed handoff", err))
         });
         let outcome = wait_for_handoff_files(
             std::slice::from_ref(&fresh),
             Duration::from_millis(600),
             Some(Duration::from_millis(10)),
         )?;
-        let _ = writer.join();
+        writer
+            .join()
+            .map_err(|_| AuthError::InvalidParams("handoff writer thread panicked".to_owned()))??;
         assert!(!outcome.timed_out);
         assert_eq!(outcome.completed, vec![fresh]);
         assert!(outcome.elapsed >= Duration::from_millis(35));
 
-        let _ = fs::remove_dir_all(&scratch);
+        fs::remove_dir_all(&scratch).map_err(|err| AuthError::io("cleanup scratch", err))?;
         Ok(())
     }
 
@@ -730,9 +750,21 @@ mod tests {
             AuthProvider::Claude,
             "team-pro",
             &format!("upstream failed with {sample_val}"),
+            req.keychain_credential().map(|(_, b)| b),
         );
         assert!(!err_msg.contains(&sample_val));
         assert!(err_msg.contains("redacted"));
+
+        // Non-prefixed opaque credential must also be redacted when passed via active_credential.
+        let opaque_blob = CredentialBlob::from_utf8("OpaqueUnprefixedFixture987654321")?;
+        let opaque_err = format_handoff_dispatch_error(
+            AuthProvider::Claude,
+            "team-pro",
+            "upstream rejected OpaqueUnprefixedFixture987654321",
+            Some(&opaque_blob),
+        );
+        assert!(!opaque_err.contains("OpaqueUnprefixedFixture987654321"));
+        assert!(opaque_err.contains("redacted"));
         Ok(())
     }
 }

@@ -939,22 +939,18 @@ impl<K: KeychainBackend> AuthService<K> {
                                     tunnel: Some(connected),
                                 });
                             }
-                            Ok(out) => {
-                                let detail = sanitize_cli_failure(
-                                    program,
-                                    Some(out.status_code),
-                                    &out.stderr,
-                                    &out.stdout,
-                                );
-                                self.rollback_failed_tunnel_switch(rollback_ctx, &detail)?;
-                                return Err(AuthError::CommandFailed {
-                                    command: program.to_owned(),
-                                    details: detail,
-                                });
-                            }
-                            Err(err) => {
-                                let detail =
-                                    sanitize_cli_failure(program, None, &err.to_string(), "");
+                            other => {
+                                let detail = match other {
+                                    Ok(out) => sanitize_cli_failure(
+                                        program,
+                                        Some(out.status_code),
+                                        &out.stderr,
+                                        &out.stdout,
+                                    ),
+                                    Err(err) => {
+                                        sanitize_cli_failure(program, None, &err.to_string(), "")
+                                    }
+                                };
                                 self.rollback_failed_tunnel_switch(rollback_ctx, &detail)?;
                                 return Err(AuthError::CommandFailed {
                                     command: program.to_owned(),
@@ -989,13 +985,18 @@ impl<K: KeychainBackend> AuthService<K> {
                                     tunnel: None,
                                 });
                             }
-                            Ok(out) => {
-                                let detail = sanitize_cli_failure(
-                                    program,
-                                    Some(out.status_code),
-                                    &out.stderr,
-                                    &out.stdout,
-                                );
+                            other => {
+                                let detail = match other {
+                                    Ok(out) => sanitize_cli_failure(
+                                        program,
+                                        Some(out.status_code),
+                                        &out.stderr,
+                                        &out.stdout,
+                                    ),
+                                    Err(err) => {
+                                        sanitize_cli_failure(program, None, &err.to_string(), "")
+                                    }
+                                };
                                 if let Err(db_err) = self.store.update_profile_probe(
                                     &host_id,
                                     req.provider,
@@ -1005,27 +1006,6 @@ impl<K: KeychainBackend> AuthService<K> {
                                 ) {
                                     eprintln!(
                                         "owo-authd: failed to mark '{}'/'{}' needs_login after switch failure: {db_err}",
-                                        req.provider.as_str(),
-                                        req.profile
-                                    );
-                                }
-                                return Err(AuthError::CommandFailed {
-                                    command: program.to_owned(),
-                                    details: detail,
-                                });
-                            }
-                            Err(err) => {
-                                let detail =
-                                    sanitize_cli_failure(program, None, &err.to_string(), "");
-                                if let Err(db_err) = self.store.update_profile_probe(
-                                    &host_id,
-                                    req.provider,
-                                    &req.profile,
-                                    ProfileStatus::NeedsLogin,
-                                    target.expires_at_unix_ms,
-                                ) {
-                                    eprintln!(
-                                        "owo-authd: failed to mark '{}'/'{}' needs_login after switch error: {db_err}",
                                         req.provider.as_str(),
                                         req.profile
                                     );
@@ -1207,10 +1187,16 @@ impl<K: KeychainBackend> AuthService<K> {
                     existing.status.as_str()
                 )));
             }
-            let target_config_dir = self
+            let target = self
                 .store
                 .get_profile(&host_id, existing.provider, &existing.to_profile)?
-                .and_then(|rec| rec.config_dir);
+                .ok_or_else(|| {
+                    AuthError::NotFound(format!(
+                        "profile '{}' not found for provider '{}' on host '{host_id}'",
+                        existing.to_profile,
+                        existing.provider.as_str()
+                    ))
+                })?;
             let active_sessions = self.collect_handoff_sessions(
                 &host_id,
                 existing.provider,
@@ -1224,7 +1210,7 @@ impl<K: KeychainBackend> AuthService<K> {
                 from_profile: existing.from_profile,
                 to_profile: existing.to_profile,
                 active_sessions,
-                config_dir: target_config_dir,
+                config_dir: target.config_dir,
             })?;
         }
 
@@ -1257,6 +1243,7 @@ impl<K: KeychainBackend> AuthService<K> {
         ctx: TunnelRollbackContext,
         detail: &str,
     ) -> Result<(), AuthError> {
+        let mut first_err: Option<AuthError> = None;
         if let Err(err) = self.fail_reconnect(&ReconnectFailRequest {
             host_id: Some(ctx.host_id.clone()),
             provider: ctx.provider,
@@ -1267,24 +1254,20 @@ impl<K: KeychainBackend> AuthService<K> {
                 "owo-authd: failed to record tunnel reconnect failure for '{}': {err}",
                 ctx.provider.as_str()
             );
-            return Err(err);
+            first_err = Some(err);
         }
         if let Some(prev) = ctx.previous_profile {
             if prev != ctx.target_profile {
                 let now = now_unix_ms();
                 let restored_tunnel = match ctx.prior_tunnel {
-                    Some(mut prior) => {
-                        if prior.state == TunnelState::Reconnecting {
-                            prior.state = TunnelState::Connected;
-                            prior.reason = None;
-                        }
-                        if prior.target_profile.is_none() {
-                            prior.target_profile = Some(prev.clone());
-                        }
+                    Some(mut prior)
+                        if prior.target_profile.as_deref() == Some(prev.as_str())
+                            && prior.state != TunnelState::Reconnecting =>
+                    {
                         prior.updated_at_unix_ms = now;
                         prior
                     }
-                    None => TunnelRecord {
+                    _ => TunnelRecord {
                         host_id: ctx.host_id.clone(),
                         provider: ctx.provider,
                         state: if ctx.prior_active_status == Some(ProfileStatus::NeedsLogin) {
@@ -1309,9 +1292,14 @@ impl<K: KeychainBackend> AuthService<K> {
                         "owo-authd: failed to roll back '{}' tunnel to prior profile '{prev}': {err}",
                         ctx.provider.as_str()
                     );
-                    return Err(err);
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
                 }
             }
+        }
+        if let Some(err) = first_err {
+            return Err(err);
         }
         Ok(())
     }
@@ -1334,9 +1322,18 @@ impl<K: KeychainBackend> AuthService<K> {
         )?;
         if let Some(dispatcher) = self.handoff_dispatcher.as_deref() {
             if let Err(err) = dispatcher.dispatch_handoff(&dispatch_req) {
-                let sanitized =
-                    format_handoff_dispatch_error(provider, &to_profile, &err.to_string());
-                eprintln!("owo-authd: {sanitized}");
+                let sanitized = format_handoff_dispatch_error(
+                    provider,
+                    &to_profile,
+                    &err.to_string(),
+                    dispatch_req.keychain_credential().map(|(_, b)| b),
+                );
+                eprintln!(
+                    "owo-authd: Tier 2/3 handoff dispatch failed for '{}' -> '{}' (code={})",
+                    provider.as_str(),
+                    to_profile,
+                    err.error_code().as_str()
+                );
                 return Err(AuthError::CommandFailed {
                     command: "ptyd.auth_handoff".to_owned(),
                     details: sanitized,
@@ -1364,20 +1361,22 @@ impl<K: KeychainBackend> AuthService<K> {
         provider: AuthProvider,
         handoff_markdown: &str,
     ) -> Result<Vec<String>, AuthError> {
+        const MARKER_PREFIX: &str = "`<scratch>/handoff-";
+        const MARKER_SUFFIX: &str = ".md`";
         let mut sessions = BTreeSet::new();
         for rec in self.store.list_sessions_for_provider(host_id, provider)? {
             sessions.insert(rec.session_id);
         }
         for line in handoff_markdown.lines() {
             let mut rest = line;
-            while let Some(idx) = rest.find("handoff-") {
-                let after = &rest[idx + "handoff-".len()..];
-                if let Some(end) = after.find(".md") {
+            while let Some(idx) = rest.find(MARKER_PREFIX) {
+                let after = &rest[idx + MARKER_PREFIX.len()..];
+                if let Some(end) = after.find(MARKER_SUFFIX) {
                     let candidate = &after[..end];
                     if validate_slug("session_id", candidate).is_ok() {
                         sessions.insert(candidate.to_owned());
                     }
-                    rest = &after[end + ".md".len()..];
+                    rest = &after[end + MARKER_SUFFIX.len()..];
                 } else {
                     break;
                 }
@@ -2486,6 +2485,7 @@ fn unreachable_executor_err(program: &str) -> Result<SwitchCommandOutput, AuthEr
 }
 
 fn sanitize_cli_failure(program: &str, code: Option<i32>, stderr: &str, stdout: &str) -> String {
+    const MAX_REASON_BYTES: usize = 180;
     let raw = if !stderr.trim().is_empty() {
         stderr.trim()
     } else {
@@ -2502,18 +2502,30 @@ fn sanitize_cli_failure(program: &str, code: Option<i32>, stderr: &str, stdout: 
             None => format!("{program} execution failed (output redacted)"),
         }
     } else {
-        let single_line: String = raw
+        let cleaned: String = raw
             .lines()
-            .next()
+            .find(|line| !line.trim().is_empty())
             .unwrap_or_default()
-            .trim()
             .chars()
-            .take(180)
+            .map(|c| {
+                let codepoint = u32::from(c);
+                if codepoint < 0x20 || codepoint == 0x7F {
+                    ' '
+                } else {
+                    c
+                }
+            })
             .collect();
+        let trimmed = cleaned.trim();
+        let mut end = trimmed.len().min(MAX_REASON_BYTES);
+        while end > 0 && !trimmed.is_char_boundary(end) {
+            end -= 1;
+        }
+        let single_line = trimmed[..end].trim();
         if single_line.is_empty() {
             format!("{program} exited with status {}", code.unwrap_or(-1))
         } else {
-            single_line
+            single_line.to_owned()
         }
     };
     candidate

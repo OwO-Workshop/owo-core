@@ -126,7 +126,7 @@ fn workspace_in_dir(
         .map_err(|e| e.to_string())?
         .as_millis() as u64;
     let in_git_repo = cwd.ancestors().any(|dir| dir.join(".git").exists());
-    let (issues, issues_ok) = if enabled(AuthProvider::Gh) && in_git_repo {
+    let issues = if enabled(AuthProvider::Gh) && in_git_repo {
         let output = executor.run_probe(
             "gh",
             &[
@@ -141,23 +141,22 @@ fn workspace_in_dir(
             ],
         );
         if output.exit_ok {
-            match serde_json::from_str::<Vec<Value>>(&output.stdout) {
-                Ok(mut rows) => {
+            serde_json::from_str::<Vec<Value>>(&output.stdout)
+                .ok()
+                .map(|mut rows| {
                     for row in &mut rows {
                         if let Some(body) = row.get("body").and_then(Value::as_str) {
                             row["body"] = Value::String(body.chars().take(1024).collect());
                         }
                     }
-                    (Some(rows), true)
-                }
-                Err(_) => (None, false),
-            }
+                    rows
+                })
         } else {
-            (None, false)
+            None
         }
     } else {
         // Non-git workspace or `gh` disabled: emit empty issues so Cache::apply clears failed/stale.
-        (Some(Vec::new()), true)
+        Some(Vec::new())
     };
     let profiles = [AuthProvider::Gh, AuthProvider::Agy, AuthProvider::Tailscale]
         .into_iter()
@@ -176,7 +175,6 @@ fn workspace_in_dir(
     Ok(serde_json::json!({
         "profiles": profiles,
         "issues": issues,
-        "issues_ok": issues_ok,
         "quota": quota
     }))
 }
@@ -347,7 +345,6 @@ mod tests {
         let disabled = workspace(&[], &Fixture)?;
         assert_eq!(disabled["profiles"], serde_json::json!([]));
         assert_eq!(disabled["issues"], serde_json::json!([]));
-        assert_eq!(disabled["issues_ok"], serde_json::json!(true));
         Ok(())
     }
 
@@ -373,23 +370,20 @@ mod tests {
         std::fs::create_dir_all(&non_git).map_err(|e| e.to_string())?;
         std::fs::create_dir_all(git_repo.join(".git")).map_err(|e| e.to_string())?;
 
-        // Non-git folder with `gh` enabled must return empty issues and `issues_ok: true`.
+        // Non-git folder with `gh` enabled must return empty issues.
         let non_git_report = workspace_in_dir(&non_git, &["gh".to_owned()], &FailingIssuesFixture)?;
         assert_eq!(non_git_report["issues"], serde_json::json!([]));
-        assert_eq!(non_git_report["issues_ok"], serde_json::json!(true));
 
-        // Git repo where `gh issue list` fails must return `issues: null` and `issues_ok: false`.
+        // Git repo where `gh issue list` fails must return `issues: null`.
         let git_err_report =
             workspace_in_dir(&git_repo, &["gh".to_owned()], &FailingIssuesFixture)?;
         assert!(git_err_report["issues"].is_null());
-        assert_eq!(git_err_report["issues_ok"], serde_json::json!(false));
 
-        // Git repo with `gh` disabled must return empty issues and `issues_ok: true`.
+        // Git repo with `gh` disabled must return empty issues.
         let disabled_report = workspace_in_dir(&git_repo, &[], &FailingIssuesFixture)?;
         assert_eq!(disabled_report["issues"], serde_json::json!([]));
-        assert_eq!(disabled_report["issues_ok"], serde_json::json!(true));
 
-        let _ = std::fs::remove_dir_all(&base);
+        std::fs::remove_dir_all(&base).map_err(|e| e.to_string())?;
         Ok(())
     }
 

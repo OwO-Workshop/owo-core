@@ -2933,8 +2933,13 @@ fn issue_335_failed_tier1_tunnel_switch_restores_prior_tunnel_record_and_clears_
         Some(TunnelState::Connected)
     );
 
-    // Fail switching to `home`: active profile must roll back to `corp`, tunnel must restore to Connected (no Alert).
-    mock_exec.set_output(1, "tailnet unreachable");
+    // Fail switching to `home` with ANSI escape codes, tabs, and >256 UTF-8 bytes in stderr:
+    // sanitize_cli_failure must normalize control chars & byte length so rollback never strands Reconnecting.
+    let noisy_stderr = format!(
+        "\x1b[31mtailnet\tunreachable:\x1b[0m {}",
+        "é".repeat(160)
+    );
+    mock_exec.set_output(1, &noisy_stderr);
     assert!(svc
         .switch(&SwitchRequest {
             host_id: Some("local".into()),
@@ -3035,26 +3040,26 @@ fn issue_335_workspace_refresh_clears_failed_and_stale_for_non_git_and_disabled_
     )?;
     svc.set_workspace_helper(wrapper, Duration::from_secs(5));
 
-    let (started, _) = svc.dispatch_action(
-        "workspace_refresh",
-        json!({ "cwd": non_git_workspace }),
-    )?;
-    assert_eq!(started.get("refreshing"), Some(&Value::Bool(true)));
-
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    let final_status = loop {
-        let (status, _) = svc.dispatch_action(
-            "workspace_status",
-            json!({ "cwd": non_git_workspace }),
-        )?;
-        if status.get("refreshing") == Some(&Value::Bool(false)) {
-            break status;
+    let run_refresh = |service: &mut AuthService<MemoryKeychainBackend>,
+                       cwd: &std::path::Path|
+     -> Result<Map<String, Value>, Box<dyn std::error::Error>> {
+        let (started, _) = service.dispatch_action("workspace_refresh", json!({ "cwd": cwd }))?;
+        assert_eq!(started.get("refreshing"), Some(&Value::Bool(true)));
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let (status, _) =
+                service.dispatch_action("workspace_status", json!({ "cwd": cwd }))?;
+            if status.get("refreshing") == Some(&Value::Bool(false)) {
+                return Ok(status);
+            }
+            if std::time::Instant::now() >= deadline {
+                return Err(format!("timed out waiting for workspace_refresh in {}", cwd.display()).into());
+            }
+            thread::sleep(Duration::from_millis(25));
         }
-        if std::time::Instant::now() >= deadline {
-            return Err("timed out waiting for non-git workspace_refresh".into());
-        }
-        thread::sleep(Duration::from_millis(25));
     };
+
+    let final_status = run_refresh(&mut svc, &non_git_workspace)?;
     assert_eq!(final_status.get("failed"), Some(&Value::Bool(false)));
     assert_eq!(final_status.get("stale"), Some(&Value::Bool(false)));
     assert!(final_status
@@ -3067,25 +3072,7 @@ fn issue_335_workspace_refresh_clears_failed_and_stale_for_non_git_and_disabled_
     let git_workspace = dir.path().join("git-repo-disabled-gh");
     fs::create_dir_all(git_workspace.join(".git"))?;
     svc.set_config(AuthConfig::from_provider_names::<[&str; 0], &str>([], true)?);
-    let (started2, _) = svc.dispatch_action(
-        "workspace_refresh",
-        json!({ "cwd": git_workspace }),
-    )?;
-    assert_eq!(started2.get("refreshing"), Some(&Value::Bool(true)));
-    let deadline2 = std::time::Instant::now() + Duration::from_secs(5);
-    let disabled_status = loop {
-        let (status, _) = svc.dispatch_action(
-            "workspace_status",
-            json!({ "cwd": git_workspace }),
-        )?;
-        if status.get("refreshing") == Some(&Value::Bool(false)) {
-            break status;
-        }
-        if std::time::Instant::now() >= deadline2 {
-            return Err("timed out waiting for disabled-gh workspace_refresh".into());
-        }
-        thread::sleep(Duration::from_millis(25));
-    };
+    let disabled_status = run_refresh(&mut svc, &git_workspace)?;
     assert_eq!(disabled_status.get("failed"), Some(&Value::Bool(false)));
     assert_eq!(disabled_status.get("stale"), Some(&Value::Bool(false)));
     assert_eq!(disabled_status.get("tickets"), Some(&json!([])));
@@ -3094,25 +3081,7 @@ fn issue_335_workspace_refresh_clears_failed_and_stale_for_non_git_and_disabled_
     let failing_git_workspace = dir.path().join("git-repo-gh-error");
     fs::create_dir_all(failing_git_workspace.join(".git"))?;
     svc.set_config(AuthConfig::from_provider_names(["gh"], true)?);
-    let (started3, _) = svc.dispatch_action(
-        "workspace_refresh",
-        json!({ "cwd": failing_git_workspace }),
-    )?;
-    assert_eq!(started3.get("refreshing"), Some(&Value::Bool(true)));
-    let deadline3 = std::time::Instant::now() + Duration::from_secs(5);
-    let err_status = loop {
-        let (status, _) = svc.dispatch_action(
-            "workspace_status",
-            json!({ "cwd": failing_git_workspace }),
-        )?;
-        if status.get("refreshing") == Some(&Value::Bool(false)) {
-            break status;
-        }
-        if std::time::Instant::now() >= deadline3 {
-            return Err("timed out waiting for failing-gh workspace_refresh".into());
-        }
-        thread::sleep(Duration::from_millis(25));
-    };
+    let err_status = run_refresh(&mut svc, &failing_git_workspace)?;
     assert_eq!(err_status.get("failed"), Some(&Value::Bool(true)));
     assert_eq!(err_status.get("stale"), Some(&Value::Bool(true)));
     Ok(())
@@ -3144,13 +3113,16 @@ fn issue_335_tier2_tier3_handoff_delivers_keychain_env_cleans_stale_files_and_su
 
     impl HandoffDispatcher for RecordingDispatcher {
         fn dispatch_handoff(&self, req: &HandoffDispatchRequest) -> Result<(), AuthError> {
-            if let Ok(guard) = self.fail_with.lock() {
-                if let Some(ref msg) = *guard {
-                    return Err(AuthError::CommandFailed {
-                        command: "ptyd.auth_handoff".to_owned(),
-                        details: msg.clone(),
-                    });
-                }
+            let injected_err = self
+                .fail_with
+                .lock()
+                .map_err(|_| AuthError::LockPoisoned)?
+                .clone();
+            if let Some(msg) = injected_err {
+                return Err(AuthError::CommandFailed {
+                    command: "ptyd.auth_handoff".to_owned(),
+                    details: msg,
+                });
             }
             // Verify direct in-memory child env injection via `/usr/bin/env`.
             let mut cmd = std::process::Command::new("/usr/bin/env");
@@ -3166,15 +3138,14 @@ fn issue_335_tier2_tier3_handoff_delivers_keychain_env_cleans_stale_files_and_su
                     .any(|line| line == format!("{var}={}", self.expected_val))
             });
             let existed = req.handoff_files.iter().map(|p| p.exists()).collect();
-            if let Ok(mut guard) = self.records.lock() {
-                guard.push(RecordedDispatch {
-                    env_var_name: req.keychain_env_var().map(str::to_owned),
-                    child_env_matched: matched,
-                    profile_env: req.profile_env.clone(),
-                    grace_timeout: req.grace_timeout,
-                    handoff_files_existed_before_prompt: existed,
-                });
-            }
+            let mut guard = self.records.lock().map_err(|_| AuthError::LockPoisoned)?;
+            guard.push(RecordedDispatch {
+                env_var_name: req.keychain_env_var().map(str::to_owned),
+                child_env_matched: matched,
+                profile_env: req.profile_env.clone(),
+                grace_timeout: req.grace_timeout,
+                handoff_files_existed_before_prompt: existed,
+            });
             Ok(())
         }
     }
@@ -3257,9 +3228,8 @@ fn issue_335_tier2_tier3_handoff_delivers_keychain_env_cleans_stale_files_and_su
         .handoff_id
         .clone();
 
-    if let Ok(mut g) = fail_with.lock() {
-        *g = Some(format!("ptyd rejected with {fixture_val}"));
-    }
+    *fail_with.lock().map_err(|_| "fail_with lock poisoned")? =
+        Some(format!("ptyd rejected with {fixture_val}"));
     let failed_confirm = svc.switch_confirm(&SwitchConfirmRequest {
         host_id: Some("local".into()),
         handoff_id: handoff_id.clone(),
@@ -3291,9 +3261,7 @@ fn issue_335_tier2_tier3_handoff_delivers_keychain_env_cleans_stale_files_and_su
     // 2. Clear injected failure and retry confirm: stale file is cleaned before prompting,
     //    resolved Keychain env + CLAUDE_CONFIG_DIR are injected into child env, and DB stays secret-free.
     fs::write(&stale_file, "# stale again before retry\n")?;
-    if let Ok(mut g) = fail_with.lock() {
-        *g = None;
-    }
+    *fail_with.lock().map_err(|_| "fail_with lock poisoned")? = None;
     let confirmed = svc.switch_confirm(&SwitchConfirmRequest {
         host_id: Some("local".into()),
         handoff_id,
