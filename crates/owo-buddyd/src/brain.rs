@@ -198,19 +198,14 @@ pub struct BuddyAskContext {
     pub available_buddies: Vec<String>,
 }
 
-/// Alert-class event kinds that may replace a quip before its minimum dwell has elapsed.
-pub const ALERT_EVENT_KINDS: &[&str] = &[
-    "error",
-    "build_fail",
-    "needs_attention",
-    "mux.output_error",
-    "pty.command_error",
-];
-
-/// Returns `true` when `kind` is alert-class (see [`ALERT_EVENT_KINDS`]).
+/// Returns `true` for alert-class kinds (the `CodeBrain` arms drawing from `quips.alert`), which
+/// may replace a quip before its minimum dwell has elapsed.
 #[must_use]
-pub fn is_alert_event_kind(kind: &str) -> bool {
-    ALERT_EVENT_KINDS.contains(&kind)
+pub(crate) fn is_alert_event_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "error" | "build_fail" | "needs_attention" | "mux.output_error" | "pty.command_error"
+    )
 }
 
 /// Control-plane Buddy brain contract (`code | local_llm | off`).
@@ -308,7 +303,8 @@ impl CodeBrain {
                     happiness_delta: 0,
                 })
             }
-            // Raw terminal output is activity, not speech: it earns XP but never picks a quip.
+            // Raw terminal output is activity, not speech: only `xp_delta` takes effect (a reaction
+            // without a quip never changes pose, marker or bubble).
             // owo-mux classifies output at the source into `mux.output_ok` / `mux.output_error`,
             // and owod's `state` journal checkpoints fall through to `_ => None`.
             "pty_out" => Some(BuddyReaction {

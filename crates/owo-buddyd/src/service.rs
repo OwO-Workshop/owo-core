@@ -430,6 +430,8 @@ pub struct BuddyService {
     quip: Option<String>,
     /// When the current quip was shown; ambient events may not replace it within the dwell.
     quip_shown_at_ms: Option<u64>,
+    /// `quip_shown_at_ms` of the line the latest ambient LLM request was made for.
+    llm_requested_for_shown_at_ms: Option<u64>,
     quip_min_dwell_ms: u64,
     ambient_frame_idx: u16,
     last_ambient_draw_ms: u64,
@@ -523,6 +525,7 @@ impl BuddyService {
             marker: None,
             quip: None,
             quip_shown_at_ms: None,
+            llm_requested_for_shown_at_ms: None,
             quip_min_dwell_ms: DEFAULT_QUIP_MIN_DWELL_MS,
             ambient_frame_idx: 0,
             last_ambient_draw_ms: now_ms,
@@ -812,12 +815,19 @@ impl BuddyService {
         }
 
         // 1b. Non-blocking drain of any completed background `LocalLlm` ambient quip + battery check.
-        // shortcut: the LLM line rewrites the shown line without restarting its dwell, so
-        // LocalLlm can change text twice per dwell; tag results with their trigger if that bites.
+        // The LLM line rewrites the line it was requested for, and only while that line is still
+        // up and the buddy is awake; otherwise it is dropped.
+        // shortcut: it rewrites without restarting the dwell, so LocalLlm text can change twice
+        // per dwell; restart the dwell here if that reads as flicker live.
         if let Some(llm_quip) = self.brain.poll_ambient_quip(now_ms) {
-            self.quip = Some(llm_quip.quip);
-            effects.state_dirty = true;
-            ambient_visual_dirty = true;
+            if !self.sleeping
+                && self.quip.is_some()
+                && self.quip_shown_at_ms == self.llm_requested_for_shown_at_ms
+            {
+                self.quip = Some(llm_quip.quip);
+                effects.state_dirty = true;
+                ambient_visual_dirty = true;
+            }
         }
         if self.brain.kind() == BrainKind::LocalLlm
             && now_ms.saturating_sub(self.last_battery_check_ms) >= BATTERY_CHECK_INTERVAL_MS
@@ -993,12 +1003,12 @@ impl BuddyService {
             self.marker.clone_from(&react.marker);
             self.quip.clone_from(&react.quip);
             self.quip_shown_at_ms = Some(now_ms);
+            self.llm_requested_for_shown_at_ms = Some(now_ms);
             self.transient_pose_until_ms = None;
             self.brain.note_quip_shown(event, &react, now_ms);
         }
-        let stats_changed = react.xp_delta > 0 || react.happiness_delta != 0;
 
-        if stats_changed {
+        if react.xp_delta > 0 || react.happiness_delta != 0 {
             let delta = self.stats.apply(react.happiness_delta, 0, react.xp_delta);
             self.persist_profile()?;
             if let Some(ref db) = self.db {
@@ -1265,7 +1275,7 @@ impl BuddyService {
         }
         .to_owned();
         self.quip = None;
-        self.quip_shown_at_ms = Some(now_ms);
+        self.quip_shown_at_ms = None;
         self.marker = None;
         self.ambient_frame_idx = 0;
         self.last_ambient_draw_ms = now_ms;
@@ -2109,17 +2119,19 @@ impl BuddyService {
                 effects.state_dirty = true;
             }
         }
+        // owod does not schema-check manifest keys, so a bad stored value is logged and ignored
+        // rather than failing config apply (which would stop the daemon on every start).
         if let Some(raw) = cfg.get(CONFIG_KEY_QUIP_MIN_DWELL_MS) {
-            self.quip_min_dwell_ms = raw
-                .as_u64()
-                .filter(|ms| QUIP_MIN_DWELL_RANGE_MS.contains(ms))
-                .ok_or_else(|| {
-                    BuddyError::InvalidParams(format!(
-                        "invalid {CONFIG_KEY_QUIP_MIN_DWELL_MS} {raw} (expected ms in {}..={})",
-                        QUIP_MIN_DWELL_RANGE_MS.start(),
-                        QUIP_MIN_DWELL_RANGE_MS.end()
-                    ))
-                })?;
+            match raw.as_u64().filter(|ms| QUIP_MIN_DWELL_RANGE_MS.contains(ms)) {
+                Some(ms) => self.quip_min_dwell_ms = ms,
+                None => eprintln!(
+                    "owo-buddyd: ignoring invalid {CONFIG_KEY_QUIP_MIN_DWELL_MS} {raw} \
+                     (expected ms in {}..={}); keeping {} ms",
+                    QUIP_MIN_DWELL_RANGE_MS.start(),
+                    QUIP_MIN_DWELL_RANGE_MS.end(),
+                    self.quip_min_dwell_ms
+                ),
+            }
         }
         if mode_changed || enabled_changed || brain_changed {
             self.sync_llm_worker();

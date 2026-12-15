@@ -1700,6 +1700,19 @@ fn non_blocking_llm_worker_coalescing_timeout_battery_and_instant_zero_mb_unload
     }
     assert_eq!(stats.generate_calls.load(Ordering::SeqCst), 2);
 
+    // A late LLM line never overwrites a newer line (#302): nap before the result drains.
+    let mut nap = Map::new();
+    nap.insert("action".into(), json!("nap"));
+    let _ = svc.dispatch_action("buddy.care", &nap)?;
+    for _ in 0..20 {
+        let _ = svc.tick()?;
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(svc.ambient_state().quip.as_deref(), Some("zzz..."));
+    let mut wake = Map::new();
+    wake.insert("action".into(), json!("wake"));
+    let _ = svc.dispatch_action("buddy.care", &wake)?;
+
     // 3. Hard ask timeout deadline falls back seamlessly to `CodeBrain` (`brain_used == "code"`).
     stats.delay_ms.store(250, Ordering::SeqCst);
     let mut ask_args = Map::new();
@@ -2714,7 +2727,7 @@ fn ticket_302_alert_and_direct_interaction_cut_the_dwell_short(
 }
 
 #[test]
-fn ticket_302_min_dwell_setting_applies_and_rejects_bad_values(
+fn ticket_302_min_dwell_setting_applies_and_ignores_bad_values(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let tmp = TempDir::new("ticket_302_setting");
     let (mut svc, clock) = ticket_302_pincer_service(&tmp, 1_000)?;
@@ -2731,22 +2744,31 @@ fn ticket_302_min_dwell_setting_applies_and_rejects_bad_values(
     let _ = svc.observe_log_event(&BrainEvent::new("mux", "mux.session_created"))?;
     assert_ne!(ticket_302_bubble(&svc), first);
 
+    // Bad stored values must not fail config apply (that would stop the daemon on every start):
+    // they are ignored and the previous dwell (2 s) stays in force. Other keys still apply.
     for bad in [
         json!(0),
         json!(999),
         json!(60_001),
         json!("8000"),
         json!(-5),
+        json!(8000.5),
+        Value::Null,
     ] {
         let mut bad_cfg = Map::new();
         bad_cfg.insert(CONFIG_KEY_QUIP_MIN_DWELL_MS.into(), bad.clone());
-        assert!(
-            matches!(
-                svc.apply_config_map(&bad_cfg),
-                Err(BuddyError::InvalidParams(_))
-            ),
-            "accepted bad dwell {bad}"
-        );
+        bad_cfg.insert("display.biome".into(), json!("space"));
+        let _ = svc.apply_config_map(&bad_cfg)?;
+        assert_eq!(svc.ambient_state().display_biome, "space");
+        clock.advance(2_000);
+        let _ = svc.observe_log_event(&BrainEvent::new("owod", "build_green"))?;
+        let shown = ticket_302_bubble(&svc);
+        clock.advance(1_999);
+        let _ = svc.observe_log_event(&BrainEvent::new("mux", "mux.session_created"))?;
+        assert_eq!(ticket_302_bubble(&svc), shown, "dwell changed by bad value {bad}");
+        clock.advance(1);
+        let _ = svc.observe_log_event(&BrainEvent::new("mux", "mux.session_created"))?;
+        assert_ne!(ticket_302_bubble(&svc), shown, "dwell changed by bad value {bad}");
     }
     Ok(())
 }
