@@ -1868,7 +1868,7 @@ pub fn auth_ability_manifest() -> Result<AbilityManifest, AuthError> {
             ),
             cmd_spec(
                 "auth.probe_report",
-                "Record Zone B2 auth expiry probe metadata without storing raw credentials",
+                "Record Zone B2 auth expiry probe metadata without storing raw credentials; adds logged-in Tier 1 CLI accounts",
                 RiskTier::Write,
                 false,
                 true,

@@ -785,26 +785,20 @@ pub fn submit_probe_reports_to_owod(
 
     let mut outcome = ProbeSubmitOutcome::default();
     for obs in observations {
-        let args = match build_probe_report_payload(host_id, obs) {
-            Ok(args) => args,
-            Err(err) => {
-                outcome
-                    .failures
-                    .push(format!("{}/{}: {err}", obs.provider.as_str(), obs.profile));
-                continue;
-            }
-        };
-        let mut params = Map::new();
-        params.insert(
-            "service_id".to_owned(),
-            Value::String(AUTH_SERVICE_ID.to_owned()),
-        );
-        params.insert(
-            "action".to_owned(),
-            Value::String("probe_report".to_owned()),
-        );
-        params.insert("arguments".to_owned(), Value::Object(args));
-        match client.call("service.call", params) {
+        let sent = build_probe_report_payload(host_id, obs).and_then(|args| {
+            let mut params = Map::new();
+            params.insert(
+                "service_id".to_owned(),
+                Value::String(AUTH_SERVICE_ID.to_owned()),
+            );
+            params.insert(
+                "action".to_owned(),
+                Value::String("probe_report".to_owned()),
+            );
+            params.insert("arguments".to_owned(), Value::Object(args));
+            Ok(client.call("service.call", params)?)
+        });
+        match sent {
             Ok(_) => outcome.submitted = outcome.submitted.saturating_add(1),
             Err(err) => {
                 outcome
