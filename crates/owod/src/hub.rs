@@ -1673,7 +1673,7 @@ impl MicrokernelHub {
 
         match method {
             // 1. `service.*` primitive family
-            "service.register" | "register" => {
+            "service.register" => {
                 if ctx.role != PeerRole::Product {
                     return Err(CtlError::stream(
                         ErrorCode::Forbidden,
@@ -1718,7 +1718,7 @@ impl MicrokernelHub {
                 let snap = self.health_snapshot()?;
                 to_result_map(&snap)
             }
-            "service.health.report" | "health.report" => {
+            "service.health.report" => {
                 let parsed: HealthReportParams = parse_params(params, method)?;
                 let now_mono = self.clock.now_ms();
                 let last_err = parsed.last_error.map(|e| e.message);
@@ -1734,13 +1734,13 @@ impl MicrokernelHub {
                 out.insert("service_id".into(), Value::String(parsed.service_id));
                 Ok(out)
             }
-            "service.component.rescan" | "component.rescan" => {
+            "service.component.rescan" => {
                 let roots = self.config.component_scan_roots();
                 let res = self.registry.rescan_component_roots(&roots)?;
                 self.sync_supervisor_components();
                 to_result_map(&res)
             }
-            "service.component.list" | "component.list" => {
+            "service.component.list" => {
                 let parsed: ComponentListParams = if params.is_empty() {
                     ComponentListParams::default()
                 } else {
@@ -2014,7 +2014,7 @@ impl MicrokernelHub {
                 )?;
                 to_result_map(&stamped)
             }
-            "events.subscribe" | "event.subscribe" => {
+            "events.subscribe" => {
                 let parsed: EventSubscribeParams = parse_params(params, method)?;
                 let outcome: EventSubscribeOutcome = self.event_bus.subscribe(
                     ctx.subscriber_id,
@@ -2034,7 +2034,7 @@ impl MicrokernelHub {
                 );
                 Ok(map)
             }
-            "events.unsubscribe" | "event.unsubscribe" => {
+            "events.unsubscribe" => {
                 let parsed: EventUnsubscribeWireParams = parse_params(params, method)?;
                 let res = self
                     .event_bus
@@ -3424,6 +3424,7 @@ impl Drop for HubServer {
 enum ColdStartWaiterKind {
     ServiceCall { params_raw: Box<RawValue> },
     ServiceStart,
+    StreamOpen { raw_params: String },
 }
 
 struct ColdStartWaiter {
@@ -3991,11 +3992,26 @@ impl ReactorRuntime {
                     config_changed,
                     journal,
                 } => {
+                    let mut start_buddy_for_fun = false;
                     if config_changed.is_some() || journal.is_some() {
                         if let Ok(mut guard) = self.hub.lock() {
                             if let Some(outcome) = config_changed {
+                                let flipped_display_mode = !outcome.dry_run
+                                    && outcome.changed_keys.iter().any(|k| k == "display.mode");
                                 guard.emit_config_changed(&outcome);
                                 need_flush_subs = true;
+                                if flipped_display_mode
+                                    && guard
+                                        .config_store
+                                        .lock()
+                                        .ok()
+                                        .and_then(|s| s.get("display.mode").ok().flatten())
+                                        .and_then(|entry| entry.value.as_str().map(str::to_owned))
+                                        .as_deref()
+                                        == Some("fun")
+                                {
+                                    start_buddy_for_fun = true;
+                                }
                             }
                             if let Some(entry) = journal {
                                 guard.record_rpc_journal(
@@ -4007,6 +4023,9 @@ impl ReactorRuntime {
                                 need_flush_subs = true;
                             }
                         }
+                    }
+                    if start_buddy_for_fun {
+                        self.try_enqueue_supervisor_launch("buddy");
                     }
                     match result {
                         Ok(ok_map) => self.finish_peer_request_ok(peer_token, req_id, ok_map),
@@ -4499,7 +4518,7 @@ impl ReactorRuntime {
                 return;
             }
             match method {
-                "service.component.rescan" | "component.rescan" => WorkerJob::ComponentRescan {
+                "service.component.rescan" => WorkerJob::ComponentRescan {
                     peer_token: token,
                     req_id,
                     roots: guard.component_scan_roots(),
@@ -4562,7 +4581,7 @@ impl ReactorRuntime {
                     .lock()
                     .map_err(|_| CtlError::LockPoisoned)
                     .and_then(|mut g| g.dispatch_request(&mut active.ctx, method, map));
-                if res.is_ok() && matches!(method, "service.register" | "register") {
+                if res.is_ok() && method == "service.register" {
                     active.registered_service = active.ctx.service_id.clone();
                     newly_registered_service = active.ctx.service_id.clone();
                 }
@@ -5312,6 +5331,15 @@ impl ReactorRuntime {
                         false,
                     );
                 }
+                ColdStartWaiterKind::StreamOpen { raw_params } => {
+                    // Retry exactly once (`allow_cold_start = false`) so stream.open cannot loop.
+                    self.dispatch_live_stream_open(
+                        waiter.caller_token,
+                        waiter.caller_req_id,
+                        &raw_params,
+                        false,
+                    );
+                }
             }
         }
     }
@@ -5430,6 +5458,16 @@ impl ReactorRuntime {
     }
 
     fn handle_live_stream_open(&mut self, caller_token: usize, req_id: u64, raw_params: &str) {
+        self.dispatch_live_stream_open(caller_token, req_id, raw_params, true);
+    }
+
+    fn dispatch_live_stream_open(
+        &mut self,
+        caller_token: usize,
+        req_id: u64,
+        raw_params: &str,
+        allow_cold_start: bool,
+    ) {
         let params: StreamOpenParams = match serde_json::from_str(raw_params) {
             Ok(p) => p,
             Err(err) => {
@@ -5471,6 +5509,19 @@ impl ReactorRuntime {
                 .filter(|tok| self.peers.contains_key(tok));
             let Some(tp) = target_tok else {
                 drop(guard);
+                if allow_cold_start
+                    && self.try_enqueue_cold_start(
+                        &params.service_id,
+                        caller_token,
+                        req_id,
+                        None,
+                        ColdStartWaiterKind::StreamOpen {
+                            raw_params: raw_params.to_owned(),
+                        },
+                    )
+                {
+                    return;
+                }
                 self.finish_peer_request_err(
                     caller_token,
                     req_id,
@@ -6297,7 +6348,6 @@ fn is_worker_offloaded_method(method: &str) -> bool {
     matches!(
         method,
         "service.component.rescan"
-            | "component.rescan"
             | "log.query"
             | "config.get"
             | "config.set"

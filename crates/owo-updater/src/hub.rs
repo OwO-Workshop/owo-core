@@ -2,9 +2,9 @@
 //! waits for a config or publication reply, so keep those calls in order.
 use owo_ctl::{
     io_poll::{wait_ready, PollInterest},
-    read_frame, write_frame, ClientIdentity, CtlClient, Envelope, ErrorCode, ErrorObject,
-    HelloParams, PeerRole, MAX_FRAME_BYTES, MIN_PROTOCOL_VERSION, PROTOCOL_NAME, PROTOCOL_VERSION,
-    PROTOCOL_VERSION_STR,
+    parse_hub_draining_reconnect_ms, read_frame, write_frame, ClientIdentity, CtlClient, CtlError,
+    Envelope, ErrorCode, ErrorObject, HelloParams, PeerRole, SessionExit, MAX_FRAME_BYTES,
+    MIN_PROTOCOL_VERSION, PROTOCOL_NAME, PROTOCOL_VERSION, PROTOCOL_VERSION_STR,
 };
 use serde_json::{json, Value};
 use std::{
@@ -16,6 +16,12 @@ use std::{
 
 use super::{manifest, Result};
 
+pub enum HubRecv {
+    Frame(Envelope),
+    Timeout,
+    Exit(SessionExit),
+}
+
 pub struct Hub {
     stream: UnixStream,
     next: u64,
@@ -23,7 +29,7 @@ pub struct Hub {
 }
 
 impl Hub {
-    pub fn open(socket: &Path) -> Result<Self> {
+    pub fn open_ctl(socket: &Path) -> std::result::Result<Self, CtlError> {
         let timeout = Duration::from_secs(3);
         let mut client = CtlClient::connect(socket, timeout)?;
         let pid = std::process::id();
@@ -53,15 +59,28 @@ impl Hub {
         })?;
         let next = client.next_request_id();
         let stream = client.into_inner();
-        stream.set_read_timeout(Some(timeout))?;
-        stream.set_write_timeout(Some(timeout))?;
+        stream
+            .set_read_timeout(Some(timeout))
+            .map_err(|e| CtlError::io("set_read_timeout", e))?;
+        stream
+            .set_write_timeout(Some(timeout))
+            .map_err(|e| CtlError::io("set_write_timeout", e))?;
         let mut hub = Hub {
             stream,
             next,
             pending: VecDeque::new(),
         };
-        hub.call("service.register", json!({"service_id":"updater","version":version,"pid":pid,"capabilities":capabilities,"abilities":manifest()?}))?;
+        let abilities = manifest().map_err(|e| CtlError::InvalidParams(e.to_string()))?;
+        hub.call(
+            "service.register",
+            json!({"service_id":"updater","version":version,"pid":pid,"capabilities":capabilities,"abilities":abilities}),
+        )
+        .map_err(|e| CtlError::InvalidFrame(e.to_string()))?;
         Ok(hub)
+    }
+
+    pub fn open(socket: &Path) -> Result<Self> {
+        Ok(Self::open_ctl(socket)?)
     }
 
     pub fn send(&mut self, frame: Envelope) -> Result<()> {
@@ -69,13 +88,33 @@ impl Hub {
         Ok(())
     }
 
-    fn read(&mut self) -> Result<Option<Envelope>> {
-        match read_frame(&mut self.stream, MAX_FRAME_BYTES)? {
-            Envelope::Ping { ts_ms } => self.send(Envelope::Pong { ts_ms })?,
-            Envelope::Notify { .. } | Envelope::Pong { .. } => (),
-            other => return Ok(Some(other)),
+    fn read_once(&mut self) -> std::result::Result<HubRecv, CtlError> {
+        match read_frame(&mut self.stream, MAX_FRAME_BYTES) {
+            Ok(Envelope::Ping { ts_ms }) => {
+                write_frame(&mut self.stream, &Envelope::Pong { ts_ms }, MAX_FRAME_BYTES)?;
+                Ok(HubRecv::Timeout)
+            }
+            Ok(Envelope::Notify { method, params, .. }) if method == "hub.draining" => {
+                Ok(HubRecv::Exit(SessionExit::Draining {
+                    reconnect_after_ms: parse_hub_draining_reconnect_ms(&params),
+                }))
+            }
+            Ok(Envelope::Notify { method, .. }) if method == "lifecycle.quit" => {
+                Ok(HubRecv::Exit(SessionExit::Shutdown))
+            }
+            Ok(Envelope::Notify { .. } | Envelope::Pong { .. }) => Ok(HubRecv::Timeout),
+            Ok(other) => Ok(HubRecv::Frame(other)),
+            Err(err) if err.is_peer_closed() => Ok(HubRecv::Exit(SessionExit::Disconnected)),
+            Err(err) => Err(err),
         }
-        Ok(None)
+    }
+
+    fn read(&mut self) -> Result<Option<Envelope>> {
+        match self.read_once()? {
+            HubRecv::Frame(env) => Ok(Some(env)),
+            HubRecv::Timeout => Ok(None),
+            HubRecv::Exit(_) => Err("Control disconnected".into()),
+        }
     }
 
     pub fn call(&mut self, method: &str, params: Value) -> Result<Value> {
@@ -113,23 +152,19 @@ impl Hub {
         }
     }
 
-    pub fn receive(&mut self, busy: bool) -> Result<Option<Envelope>> {
+    pub fn receive_session(&mut self, _busy: bool) -> std::result::Result<HubRecv, CtlError> {
         if let Some(request) = self.pending.pop_front() {
-            return Ok(Some(request));
+            return Ok(HubRecv::Frame(request));
         }
-        let timeout = if busy {
-            Duration::from_millis(200)
-        } else {
-            Duration::from_secs(3600)
-        };
+        let timeout = Duration::from_millis(200);
         let ready = wait_ready(self.stream.as_raw_fd(), PollInterest::Readable, timeout)?;
         if ready.hangup {
-            return Err("Control disconnected".into());
+            return Ok(HubRecv::Exit(SessionExit::Disconnected));
         }
         if ready.readable {
-            self.read()
+            self.read_once()
         } else {
-            Ok(None)
+            Ok(HubRecv::Timeout)
         }
     }
 }

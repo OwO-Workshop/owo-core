@@ -2,9 +2,13 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use owo_ctl::resolve_socket_path;
+use owo_ctl::{
+    resolve_socket_path, ClientIdentity, CtlClient, HelloParams, PeerRole, MAX_FRAME_BYTES,
+    MIN_PROTOCOL_VERSION, PROTOCOL_NAME, PROTOCOL_VERSION, PROTOCOL_VERSION_STR,
+};
 use owo_ptyd::{LinkState, PtydConfig, PtydDaemon, PtydService, SERVICE_ID, TransportKind};
 use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
 
 static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
 
@@ -23,7 +27,9 @@ pub struct SessionStatus {
 
 #[derive(Debug, PartialEq, Eq)]
 enum CliCommand {
-    Health,
+    Health {
+        socket_path: Option<PathBuf>,
+    },
     Serve {
         socket_path: Option<PathBuf>,
         data_dir: Option<PathBuf>,
@@ -34,14 +40,25 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliCommand, Str
     let mut iter = args.into_iter();
     let _bin = iter.next();
     let Some(first) = iter.next() else {
-        return Ok(CliCommand::Health);
+        return Ok(CliCommand::Health { socket_path: None });
     };
     match first.as_str() {
         "--health" | "health" => {
-            if let Some(extra) = iter.next() {
-                return Err(format!("unexpected argument '{extra}' for health mode"));
+            let mut socket_path = None;
+            while let Some(arg) = iter.next() {
+                match arg.as_str() {
+                    "--socket" => {
+                        let val = iter
+                            .next()
+                            .ok_or_else(|| "--socket requires a path value".to_owned())?;
+                        socket_path = Some(PathBuf::from(val));
+                    }
+                    extra => {
+                        return Err(format!("unexpected argument '{extra}' for health mode"));
+                    }
+                }
             }
-            Ok(CliCommand::Health)
+            Ok(CliCommand::Health { socket_path })
         }
         "serve" => {
             let mut socket_path = None;
@@ -109,8 +126,19 @@ fn run_serve(socket_path: Option<PathBuf>, data_dir: Option<PathBuf>) -> Result<
 
     while !STOP_REQUESTED.load(Ordering::Acquire) {
         if daemon.is_halted() {
+            let detail = daemon
+                .last_error()
+                .unwrap_or_else(|| "owod peer security check failed".to_owned());
             daemon.stop();
-            return Err("owod peer security check failed; daemon halted fail-closed".to_owned());
+            return Err(format!("{detail}; daemon halted fail-closed"));
+        }
+        if daemon.is_finished() {
+            if daemon.is_shutdown_requested() {
+                daemon.stop();
+                return Ok(());
+            }
+            daemon.stop();
+            return Err("owod reconnect worker exited unexpectedly".to_owned());
         }
         std::thread::sleep(Duration::from_millis(100));
     }
@@ -119,14 +147,69 @@ fn run_serve(socket_path: Option<PathBuf>, data_dir: Option<PathBuf>) -> Result<
     Ok(())
 }
 
+/// Probes `owod` over `owod.sock` to determine whether `ptyd` is currently registered and online.
+fn probe_hub_link_state(socket_path: Option<&std::path::Path>) -> LinkState {
+    let sock = match socket_path {
+        Some(p) => p.to_path_buf(),
+        None => match resolve_socket_path() {
+            Ok(p) => p,
+            Err(_) => return LinkState::Disconnected,
+        },
+    };
+    let Ok(mut client) = CtlClient::connect(&sock, Duration::from_secs(2)) else {
+        return LinkState::Disconnected;
+    };
+    let pid = std::process::id().max(1);
+    let hello = HelloParams {
+        protocol: PROTOCOL_NAME.to_owned(),
+        protocol_version: PROTOCOL_VERSION,
+        min_protocol_version: MIN_PROTOCOL_VERSION,
+        spec_version: Some(PROTOCOL_VERSION_STR.to_owned()),
+        max_frame_bytes: MAX_FRAME_BYTES as u32,
+        role: PeerRole::Client,
+        client: ClientIdentity {
+            instance_id: format!("owo-ptyd-health-{pid}"),
+            version: env!("CARGO_PKG_VERSION").to_owned(),
+            pid,
+            service_id: None,
+        },
+        capabilities: vec!["commands".to_owned()],
+        features: Vec::new(),
+        required_features: Vec::new(),
+    };
+    if client.handshake(&hello).is_err() {
+        return LinkState::Disconnected;
+    }
+    let mut params = Map::new();
+    params.insert("service_id".to_owned(), Value::String(SERVICE_ID.to_owned()));
+    params.insert("include_offline".to_owned(), Value::Bool(true));
+    let Ok(resp) = client.call("service.discover", params) else {
+        return LinkState::Disconnected;
+    };
+    let online = resp
+        .get("products")
+        .and_then(Value::as_array)
+        .is_some_and(|products| {
+            products.iter().any(|p| {
+                p.get("service_id").and_then(Value::as_str) == Some(SERVICE_ID)
+                    && p.get("online").and_then(Value::as_bool) == Some(true)
+            })
+        });
+    if online {
+        LinkState::Connected
+    } else {
+        LinkState::Disconnected
+    }
+}
+
 fn main() {
     match parse_args(std::env::args()) {
-        Ok(CliCommand::Health) => {
+        Ok(CliCommand::Health { socket_path }) => {
             let status = SessionStatus {
                 service: "owo-ptyd".to_owned(),
                 service_id: SERVICE_ID.to_owned(),
                 version: env!("CARGO_PKG_VERSION").to_owned(),
-                link_state: LinkState::Connected,
+                link_state: probe_hub_link_state(socket_path.as_deref()),
                 transport: TransportKind::Local,
             };
             match serde_json::to_string(&status) {
@@ -174,10 +257,24 @@ mod tests {
 
     #[test]
     fn parse_args_validates_flags() {
-        assert_eq!(parse_args(["owo-ptyd".into()]), Ok(CliCommand::Health));
+        assert_eq!(
+            parse_args(["owo-ptyd".into()]),
+            Ok(CliCommand::Health { socket_path: None })
+        );
         assert_eq!(
             parse_args(["owo-ptyd".into(), "--health".into()]),
-            Ok(CliCommand::Health)
+            Ok(CliCommand::Health { socket_path: None })
+        );
+        assert_eq!(
+            parse_args([
+                "owo-ptyd".into(),
+                "--health".into(),
+                "--socket".into(),
+                "/tmp/owod.sock".into(),
+            ]),
+            Ok(CliCommand::Health {
+                socket_path: Some(PathBuf::from("/tmp/owod.sock")),
+            })
         );
         assert!(parse_args(["owo-ptyd".into(), "--bogus".into()]).is_err());
         assert!(parse_args(["owo-ptyd".into(), "serve".into(), "--socket".into()]).is_err());

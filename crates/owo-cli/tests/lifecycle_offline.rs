@@ -4007,3 +4007,62 @@ fn doctor_warns_on_missing_sqlite_header_and_fails_explicitly_on_bad_app_bundles
 
     Ok(())
 }
+
+/// `#305` item 4: component manifests with `keep_alive: {"SuccessfulExit": false}` render
+/// launchd `<dict><key>SuccessfulExit</key><false/></dict>` so crashes relaunch while
+/// deliberate clean exits do not.
+#[test]
+fn keep_alive_successful_exit_false_renders_launchd_dict_plist() -> TestResult {
+    let tmp = TempTestDir::new("keep-alive-dict-plist")?;
+    let owo_home = tmp.path().join("owo-home");
+    setup_base_owo_home(&owo_home)?;
+    let plist_dir = tmp.path().join("LaunchAgents");
+    fs::create_dir_all(&plist_dir)?;
+    let prefix = tmp.path().join("prefix");
+    let libexec = prefix.join("libexec");
+    fs::create_dir_all(&libexec)?;
+    let svc_bin = libexec.join("owo-ptyd");
+    fs::write(&svc_bin, b"#!/bin/sh\nexit 0\n")?;
+    fs::set_permissions(&svc_bin, fs::Permissions::from_mode(0o755))?;
+
+    write_component_manifest(
+        &owo_home,
+        "ptyd.json",
+        &json!({
+            "schema_version": 2,
+            "service_id": "ptyd",
+            "display_name": "OwO PTY Host",
+            "version": "2.0.0",
+            "launch": {
+                "label": "dev.owo.ptyd",
+                "bin_rel": "libexec/owo-ptyd",
+                "args": ["serve"],
+                "on_demand": false,
+                "keep_alive": { "SuccessfulExit": false },
+                "run_at_load": true
+            }
+        }),
+    )?;
+
+    let env = launchd_test_env(&owo_home, &plist_dir, "/usr/bin:/bin")?;
+    let roots = ManifestDiscoveryRoots {
+        install_prefix: Some(prefix),
+        owo_home: owo_home.clone(),
+        app_bundle_dirs: Vec::new(),
+        legacy_toml_path: None,
+    };
+    let mut runner = FakeLaunchctl::new(Vec::new());
+    execute_daemon_with_roots(
+        &DaemonAction::Install { dry_run: false },
+        &env,
+        &roots,
+        &mut runner,
+    )?;
+
+    let plist_xml = fs::read_to_string(plist_dir.join("dev.owo.ptyd.plist"))?;
+    assert!(
+        plist_xml.contains("<key>KeepAlive</key>\n  <dict>\n    <key>SuccessfulExit</key>\n    <false/>\n  </dict>"),
+        "expected SuccessfulExit=false KeepAlive dict in plist XML, got:\n{plist_xml}"
+    );
+    Ok(())
+}

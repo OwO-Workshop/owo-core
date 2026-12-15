@@ -3,14 +3,35 @@ use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
 
-use owo_ctl::{resolve_socket_path, UptimeClock};
+use owo_ctl::{
+    resolve_socket_path, BackoffConfig, ProductDaemonRunner, SessionExit, UptimeClock,
+};
 use owo_hw_broker::{
-    run_headless_self_capture, run_owod_service_loop, run_sim_attach_client_loop, run_sim_window,
-    HwBroker, HwBrokerConfig, HwError, SimWindowBridge, DEFAULT_PSRAM_BUDGET_BYTES,
+    run_headless_self_capture, run_owod_service_loop_with_stop, run_sim_attach_client_loop,
+    run_sim_window, HwBroker, HwBrokerConfig, HwError, SimWindowBridge, DEFAULT_PSRAM_BUDGET_BYTES,
     USB_SETTLE_DELAY_MS, USB_VID_OWO_PAD, USB_VID_OWO_TERMINAL,
 };
+
+static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn handle_termination_signal(_sig: libc::c_int) {
+    STOP_REQUESTED.store(true, Ordering::SeqCst);
+}
+
+fn install_signal_handlers() {
+    // SAFETY: `handle_termination_signal` only stores to a lock-free `AtomicBool` (async-signal-safe).
+    unsafe {
+        let _ = libc::signal(
+            libc::SIGTERM,
+            handle_termination_signal as *const () as libc::sighandler_t,
+        );
+        let _ = libc::signal(
+            libc::SIGINT,
+            handle_termination_signal as *const () as libc::sighandler_t,
+        );
+    }
+}
 
 #[derive(Debug, Default, PartialEq, Eq)]
 struct CliOpts {
@@ -141,8 +162,11 @@ fn main() -> ExitCode {
         },
     };
 
-    let shutdown = Arc::new(AtomicBool::new(false));
+    STOP_REQUESTED.store(false, Ordering::SeqCst);
+    install_signal_handlers();
+
     if opts.sim_window {
+        let shutdown = Arc::new(AtomicBool::new(false));
         let bridge = Arc::new(SimWindowBridge::new_client());
         let worker_shutdown = Arc::clone(&shutdown);
         let worker_bridge = Arc::clone(&bridge);
@@ -151,36 +175,48 @@ fn main() -> ExitCode {
         let worker = match thread::Builder::new()
             .name("owo-hw-owod".to_owned())
             .spawn(move || {
-                let mut backoff_ms: u64 = 250;
-                while !worker_shutdown.load(Ordering::Acquire) && !worker_bridge.is_shutdown() {
-                    let res = run_sim_attach_client_loop(
-                        &worker_sock,
-                        Arc::clone(&worker_bridge),
-                        Arc::clone(&worker_shutdown),
-                    );
-                    if worker_shutdown.load(Ordering::Acquire) || worker_bridge.is_shutdown() {
-                        break;
-                    }
-                    match res {
-                        Ok(()) => {
-                            backoff_ms = 250;
+                let mut runner = ProductDaemonRunner::new_uptime(
+                    BackoffConfig::default(),
+                    0x4857_5349_u64 ^ u64::from(std::process::id()),
+                )
+                .with_socket_path(&worker_sock);
+                let _ = runner.run(
+                    &worker_shutdown,
+                    || Ok(()),
+                    |()| {
+                        if worker_bridge.is_shutdown() || STOP_REQUESTED.load(Ordering::Acquire) {
+                            return SessionExit::Shutdown;
                         }
-                        Err(err) => {
-                            eprintln!("owo-hw-broker owod loop reconnecting after error: {err}");
+                        match run_sim_attach_client_loop(
+                            &worker_sock,
+                            Arc::clone(&worker_bridge),
+                            Arc::clone(&worker_shutdown),
+                        ) {
+                            Ok(()) => {
+                                if worker_bridge.is_shutdown()
+                                    || worker_shutdown.load(Ordering::Acquire)
+                                    || STOP_REQUESTED.load(Ordering::Acquire)
+                                {
+                                    SessionExit::Shutdown
+                                } else {
+                                    SessionExit::Disconnected
+                                }
+                            }
+                            Err(HwError::Ctl(err)) => {
+                                eprintln!(
+                                    "owo-hw-broker sim-attach reconnecting after error: {err}"
+                                );
+                                SessionExit::Error(err)
+                            }
+                            Err(err) => {
+                                eprintln!(
+                                    "owo-hw-broker sim-attach reconnecting after error: {err}"
+                                );
+                                SessionExit::Disconnected
+                            }
                         }
-                    }
-                    // Sleep in short slices so closing the simulator window joins cleanly.
-                    let mut slept = 0u64;
-                    while slept < backoff_ms
-                        && !worker_shutdown.load(Ordering::Acquire)
-                        && !worker_bridge.is_shutdown()
-                    {
-                        let step = (backoff_ms - slept).min(50);
-                        thread::sleep(Duration::from_millis(step));
-                        slept = slept.saturating_add(step);
-                    }
-                    backoff_ms = (backoff_ms.saturating_mul(2)).min(2_000);
-                }
+                    },
+                );
             }) {
             Ok(h) => h,
             Err(err) => {
@@ -218,7 +254,7 @@ fn main() -> ExitCode {
         }
     };
     let broker_arc = Arc::new(Mutex::new(broker));
-    match run_owod_service_loop(&socket_path, broker_arc, shutdown) {
+    match run_owod_service_loop_with_stop(&socket_path, broker_arc, &STOP_REQUESTED) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             eprintln!("owo-hw-broker error: {err}");

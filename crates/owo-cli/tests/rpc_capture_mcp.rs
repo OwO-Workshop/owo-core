@@ -1990,3 +1990,98 @@ fn scoped_control_reads_keep_reserved_names_and_fail_closed() -> TestResult {
     ));
     Ok(())
 }
+
+/// A6.8: `RpcClient` retries once cleanly when `owod` replies `Unavailable` with
+/// `data.reason == "boot_reconciling"`, and never loops endlessly if it persists.
+#[test]
+fn a6_8_rpc_client_retries_once_on_boot_reconciling() -> TestResult {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    use owo_ctl::{Envelope, ErrorCode, ErrorObject};
+
+    type BootReconcileHub = (PathBuf, PathBuf, Arc<AtomicUsize>, thread::JoinHandle<()>);
+
+    fn spawn_boot_reconcile_hub(
+        tag: &str,
+        fail_count: usize,
+    ) -> Result<BootReconcileHub, Box<dyn std::error::Error>>
+    {
+        let (temp_dir, sock) = unique_test_socket_path(tag)?;
+        let listener = CtlUnixListener::bind(&sock)?;
+        let seen = Arc::new(AtomicUsize::new(0));
+        let seen_bg = Arc::clone(&seen);
+        let handle = thread::spawn(move || {
+            if let Ok((stream, peer)) = listener.accept_verified() {
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+                let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
+                let mut session = CtlServerSession::new(stream, peer);
+                let snapshot = HelloSnapshot {
+                    theme_preset: Some(ThemePreset::OwoBrass),
+                    config_rev: 1,
+                };
+                if session
+                    .accept_hello(
+                        &ServerConfig::default(),
+                        "ses_0000000000000a68".to_owned(),
+                        snapshot,
+                    )
+                    .is_err()
+                {
+                    return;
+                }
+                for _ in 0..3 {
+                    let Ok(Envelope::Req { id, .. }) = session.recv_envelope() else {
+                        break;
+                    };
+                    let n = seen_bg.fetch_add(1, Ordering::SeqCst);
+                    if n < fail_count {
+                        let mut data = Map::new();
+                        data.insert("reason".into(), json!("boot_reconciling"));
+                        data.insert("retry_after_ms".into(), json!(25));
+                        let mut err = ErrorObject::new(
+                            ErrorCode::Unavailable,
+                            "hub is still reconciling startup components",
+                        );
+                        err.retryable = true;
+                        err.data = Some(data);
+                        let _ = session.send_response_err(id, err);
+                    } else {
+                        let mut ok = Map::new();
+                        ok.insert("reconciled".into(), json!(true));
+                        let _ = session.send_response_ok(id, ok);
+                    }
+                }
+            }
+        });
+        Ok((temp_dir, sock, seen, handle))
+    }
+
+    // Case 1: First call hits `boot_reconciling`, second call succeeds -> transparent single retry.
+    let (dir1, sock1, seen1, h1) = spawn_boot_reconcile_hub("a68-ok", 1)?;
+    let mut client1 = RpcClient::connect(&sock1, Duration::from_secs(3))?;
+    let mut sleeps1 = Vec::new();
+    let res1 = client1.call_raw_with_sleep("health.get", Map::new(), |d| sleeps1.push(d))?;
+    assert_eq!(res1.get("reconciled"), Some(&json!(true)));
+    assert_eq!(seen1.load(Ordering::SeqCst), 2);
+    assert_eq!(sleeps1, vec![Duration::from_millis(50)]);
+    drop(client1);
+    let _ = h1.join();
+    let _ = std::fs::remove_dir_all(&dir1);
+
+    // Case 2: Both calls hit `boot_reconciling` -> retries at most once, then surfaces error.
+    let (dir2, sock2, seen2, h2) = spawn_boot_reconcile_hub("a68-fail", 5)?;
+    let mut client2 = RpcClient::connect(&sock2, Duration::from_secs(3))?;
+    let mut sleeps2 = Vec::new();
+    let err2 = client2
+        .call_raw_with_sleep("health.get", Map::new(), |d| sleeps2.push(d))
+        .err()
+        .ok_or("expected persistent boot_reconciling to return error after 1 retry")?;
+    assert!(err2.to_string().contains("reconciling"), "{err2}");
+    assert_eq!(seen2.load(Ordering::SeqCst), 2);
+    assert_eq!(sleeps2, vec![Duration::from_millis(50)]);
+    drop(client2);
+    let _ = h2.join();
+    let _ = std::fs::remove_dir_all(&dir2);
+    Ok(())
+}

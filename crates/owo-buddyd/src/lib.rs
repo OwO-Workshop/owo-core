@@ -76,7 +76,7 @@ pub use service::{
     EVENT_TOPIC_AUDIO_CMD, EVENT_TOPIC_PACK_UPDATED,
     FALLBACK_BUDDY_ID, MAX_SHM_STREAMS, MiniGameStateProjection, PackIndexSummary,
     STATE_KEY_AMBIENT, STATE_KEY_MINIGAME, STATE_KEY_PACK_INDEX, build_ability_manifest,
-    run_owod_service_loop, should_self_exit,
+    run_owod_service_loop, run_owod_service_loop_with_stop, should_self_exit,
 };
 pub use studio::{
     BUDDY_APP_BUNDLE_NAME, BuddyListItem, BuddyStatusBarPresentation, BuddyStudioLayout,

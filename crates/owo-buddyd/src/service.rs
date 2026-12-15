@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use owo_ctl::{
     recv_stream_fd, wait_ready, write_frame, AbilityManifest, AudioCmd, ClientIdentity, Clock,
-    CommandSpec, CtlClient, CtlError, Envelope, ErrorCode, EventEmitParams, EventSpec,
+    CommandSpec, CtlClient, Envelope, ErrorCode, EventEmitParams, EventSpec,
     EventSubscribeParams, HelloParams, MacroLayerSpec, MacroLayerTrigger, PeerAuthPolicy, PeerRole,
     PollInterest, RegisterParams, RiskTier, ServiceCallParams, ShmRegion, StatePublishParams,
     StateWatchParams, StreamFdKind, SummaryState, UptimeClock, FEATURE_RPC_CANCEL,
@@ -2826,16 +2826,118 @@ enum PendingOutboundReq {
     HwOther,
 }
 
-/// Runs the outbound-only `owo-buddyd` (`service_id = "buddy"`) service loop over `owod.sock`.
-///
-/// Startup sequence registers `service_id = "buddy"` **last** (after `config.get`,
-/// `log.subscribe`, `events.subscribe`, and `state.watch`) so incoming `service.call` frames
-/// cannot race with startup `CtlClient::call` exchanges.
+/// Runs the outbound-only `owo-buddyd` (`service_id = "buddy"`) service loop over `owod.sock`,
+/// reconnecting via `owo_ctl::ProductDaemonRunner` on hub hangup/EOF or `hub.draining` and
+/// exiting cleanly only on explicit shutdown (SIGTERM, `lifecycle.quit`, or Boring mode) or
+/// fail-closed on security/fatal errors.
 pub fn run_owod_service_loop(
     socket_path: &Path,
     service: Arc<Mutex<BuddyService>>,
     shutdown: Arc<AtomicBool>,
 ) -> Result<DaemonExitReason, BuddyError> {
+    run_owod_service_loop_with_stop(socket_path, service, &shutdown)
+}
+
+/// Same as [`run_owod_service_loop`], accepting any `&AtomicBool` shutdown flag (such as a
+/// process-global `SIGINT`/`SIGTERM` static).
+pub fn run_owod_service_loop_with_stop(
+    socket_path: &Path,
+    service: Arc<Mutex<BuddyService>>,
+    shutdown: &AtomicBool,
+) -> Result<DaemonExitReason, BuddyError> {
+    enum BuddySession {
+        BoringExit,
+        Live(BuddyLiveSession),
+    }
+
+    let exit_reason = std::cell::Cell::new(DaemonExitReason::ShutdownSignal);
+    let fatal_error: std::cell::RefCell<Option<BuddyError>> = std::cell::RefCell::new(None);
+    let mut last_logged_err: Option<String> = None;
+    let mut runner = owo_ctl::ProductDaemonRunner::new_uptime(
+        owo_ctl::BackoffConfig::default(),
+        0x4255_4444_u64 ^ u64::from(std::process::id()),
+    )
+    .with_socket_path(socket_path);
+
+    let runner_exit = runner.run(
+        shutdown,
+        || {
+            match connect_buddy_session(socket_path, &service) {
+                Ok(None) => {
+                    last_logged_err = None;
+                    exit_reason.set(DaemonExitReason::BoringMode);
+                    Ok(BuddySession::BoringExit)
+                }
+                Ok(Some(live)) => {
+                    last_logged_err = None;
+                    Ok(BuddySession::Live(live))
+                }
+                Err(BuddyError::Ctl(err)) => {
+                    let msg = err.to_string();
+                    if last_logged_err.as_deref() != Some(msg.as_str()) {
+                        eprintln!("owo-buddyd: hub connect/register failed (will retry): {msg}");
+                        last_logged_err = Some(msg);
+                    }
+                    Err(err)
+                }
+                Err(err) => {
+                    *fatal_error.borrow_mut() = Some(err);
+                    // Exit via Shutdown branch below once `fatal_error` is recorded.
+                    Ok(BuddySession::BoringExit)
+                }
+            }
+        },
+        |session| match session {
+            BuddySession::BoringExit => owo_ctl::SessionExit::Shutdown,
+            BuddySession::Live(mut live) => {
+                let mut reason_out = exit_reason.get();
+                let mut fatal_out = None;
+                let res = serve_buddy_session(
+                    &mut live,
+                    &service,
+                    shutdown,
+                    &mut reason_out,
+                    &mut fatal_out,
+                );
+                exit_reason.set(reason_out);
+                if let Some(err) = fatal_out {
+                    *fatal_error.borrow_mut() = Some(err);
+                }
+                res
+            }
+        },
+    );
+
+    if let Some(err) = fatal_error.into_inner() {
+        return Err(err);
+    }
+    let final_exit_reason = exit_reason.get();
+    if runner_exit == owo_ctl::RunnerExit::SecurityHalted {
+        let err = runner
+            .last_error()
+            .map(|e| BuddyError::InvalidParams(format!("hub peer security check failed: {e}")))
+            .unwrap_or_else(|| BuddyError::InvalidParams("hub peer security check failed".into()));
+        return Err(err);
+    }
+    if final_exit_reason == DaemonExitReason::ShutdownSignal {
+        if let Ok(mut guard) = service.lock() {
+            let _ = guard.shutdown_for_boring_mode();
+        }
+    }
+    Ok(final_exit_reason)
+}
+
+struct BuddyLiveSession {
+    stream: std::os::unix::net::UnixStream,
+    max_frame_bytes: usize,
+    next_req_id: u64,
+    pending_reqs: HashMap<u64, PendingOutboundReq>,
+}
+
+fn connect_buddy_session(
+    socket_path: &Path,
+    service: &Arc<Mutex<BuddyService>>,
+) -> Result<Option<BuddyLiveSession>, BuddyError> {
     let mut client = CtlClient::connect_with_policy(
         socket_path,
         Duration::from_secs(5),
@@ -2872,7 +2974,7 @@ pub fn run_owod_service_loop(
         if effects.boring_exit {
             let mut guard = service.lock().map_err(|_| BuddyError::LockPoisoned)?;
             let _ = guard.shutdown_for_boring_mode()?;
-            return Ok(DaemonExitReason::BoringMode);
+            return Ok(None);
         }
     }
 
@@ -2947,13 +3049,56 @@ pub fn run_owod_service_loop(
     }
     flush_effects(
         &mut stream,
-        &service,
+        service,
         &startup_hw_effects,
         &mut next_req_id,
         &mut pending_reqs,
         max_frame_bytes,
     )?;
 
+    Ok(Some(BuddyLiveSession {
+        stream,
+        max_frame_bytes,
+        next_req_id,
+        pending_reqs,
+    }))
+}
+
+fn serve_buddy_session(
+    session: &mut BuddyLiveSession,
+    service: &Arc<Mutex<BuddyService>>,
+    shutdown: &AtomicBool,
+    exit_reason: &mut DaemonExitReason,
+    fatal_error: &mut Option<BuddyError>,
+) -> owo_ctl::SessionExit {
+    match serve_buddy_session_inner(
+        &mut session.stream,
+        session.max_frame_bytes,
+        &mut session.next_req_id,
+        &mut session.pending_reqs,
+        service,
+        shutdown,
+        exit_reason,
+    ) {
+        Ok(exit) => exit,
+        Err(BuddyError::Ctl(err)) if err.is_peer_closed() => owo_ctl::SessionExit::Disconnected,
+        Err(BuddyError::Ctl(err)) => owo_ctl::SessionExit::Error(err),
+        Err(err) => {
+            *fatal_error = Some(err);
+            owo_ctl::SessionExit::Shutdown
+        }
+    }
+}
+
+fn serve_buddy_session_inner(
+    stream: &mut std::os::unix::net::UnixStream,
+    max_frame_bytes: usize,
+    next_req_id: &mut u64,
+    pending_reqs: &mut HashMap<u64, PendingOutboundReq>,
+    service: &Arc<Mutex<BuddyService>>,
+    shutdown: &AtomicBool,
+    exit_reason: &mut DaemonExitReason,
+) -> Result<owo_ctl::SessionExit, BuddyError> {
     while !shutdown.load(Ordering::Acquire) {
         let tick_effects = {
             let mut guard = service.lock().map_err(|_| BuddyError::LockPoisoned)?;
@@ -2965,21 +3110,22 @@ pub fn run_owod_service_loop(
                 guard.shutdown_for_boring_mode()?
             };
             flush_effects(
-                &mut stream,
-                &service,
+                stream,
+                service,
                 &shut_effects,
-                &mut next_req_id,
-                &mut pending_reqs,
+                next_req_id,
+                pending_reqs,
                 max_frame_bytes,
             )?;
-            return Ok(DaemonExitReason::BoringMode);
+            *exit_reason = DaemonExitReason::BoringMode;
+            return Ok(owo_ctl::SessionExit::Shutdown);
         }
         flush_effects(
-            &mut stream,
-            &service,
+            stream,
+            service,
             &tick_effects,
-            &mut next_req_id,
-            &mut pending_reqs,
+            next_req_id,
+            pending_reqs,
             max_frame_bytes,
         )?;
 
@@ -2996,59 +3142,49 @@ pub fn run_owod_service_loop(
 
         match wait_ready(stream.as_raw_fd(), PollInterest::Readable, poll_timeout) {
             Ok(ready) if ready.readable => {}
-            Ok(ready) if ready.hangup => {
-                let mut guard = service.lock().map_err(|_| BuddyError::LockPoisoned)?;
-                let _ = guard.shutdown_for_boring_mode()?;
-                return Ok(DaemonExitReason::HubDisconnected);
-            }
+            Ok(ready) if ready.hangup => return Ok(owo_ctl::SessionExit::Disconnected),
             Ok(_) => continue,
             Err(err) => return Err(BuddyError::Ctl(err)),
         }
 
-        let env = match owo_ctl::read_frame(&mut stream, max_frame_bytes) {
+        let env = match owo_ctl::read_frame(stream, max_frame_bytes) {
             Ok(e) => e,
-            Err(CtlError::Io { ref source, .. })
-                if matches!(
-                    source.kind(),
-                    io::ErrorKind::UnexpectedEof
-                        | io::ErrorKind::ConnectionReset
-                        | io::ErrorKind::BrokenPipe
-                ) =>
-            {
-                let mut guard = service.lock().map_err(|_| BuddyError::LockPoisoned)?;
-                let _ = guard.shutdown_for_boring_mode()?;
-                return Ok(DaemonExitReason::HubDisconnected);
-            }
+            Err(err) if err.is_peer_closed() => return Ok(owo_ctl::SessionExit::Disconnected),
             Err(err) => return Err(BuddyError::Ctl(err)),
         };
 
         match env {
             Envelope::Ping { ts_ms } => {
-                write_frame(&mut stream, &Envelope::Pong { ts_ms }, max_frame_bytes)?;
+                write_frame(stream, &Envelope::Pong { ts_ms }, max_frame_bytes)?;
             }
             Envelope::Pong { .. } => {}
             Envelope::Notify { method, params, .. } => {
-                if method == "stream.open" {
-                    handle_incoming_stream_open(&mut stream, &params, &service)?;
+                if method == "lifecycle.quit" {
+                    let (_, shut_effects) = {
+                        let mut guard = service.lock().map_err(|_| BuddyError::LockPoisoned)?;
+                        guard.shutdown_for_boring_mode()?
+                    };
+                    let _ = flush_effects(
+                        stream,
+                        service,
+                        &shut_effects,
+                        next_req_id,
+                        pending_reqs,
+                        max_frame_bytes,
+                    );
+                    *exit_reason = DaemonExitReason::ShutdownSignal;
+                    return Ok(owo_ctl::SessionExit::Shutdown);
+                } else if method == "stream.open" {
+                    handle_incoming_stream_open(stream, &params, service)?;
                 } else {
                     let effects = {
                         let mut guard = service.lock().map_err(|_| BuddyError::LockPoisoned)?;
                         guard.handle_notify(&method, &params)?
                     };
                     if effects.hub_draining {
-                        let (_, shut_effects) = {
-                            let mut guard = service.lock().map_err(|_| BuddyError::LockPoisoned)?;
-                            guard.shutdown_for_boring_mode()?
-                        };
-                        flush_effects(
-                            &mut stream,
-                            &service,
-                            &shut_effects,
-                            &mut next_req_id,
-                            &mut pending_reqs,
-                            max_frame_bytes,
-                        )?;
-                        return Ok(DaemonExitReason::HubDraining);
+                        return Ok(owo_ctl::SessionExit::Draining {
+                            reconnect_after_ms: owo_ctl::parse_hub_draining_reconnect_ms(&params),
+                        });
                     }
                     if effects.boring_exit {
                         let (_, shut_effects) = {
@@ -3056,21 +3192,22 @@ pub fn run_owod_service_loop(
                             guard.shutdown_for_boring_mode()?
                         };
                         flush_effects(
-                            &mut stream,
-                            &service,
+                            stream,
+                            service,
                             &shut_effects,
-                            &mut next_req_id,
-                            &mut pending_reqs,
+                            next_req_id,
+                            pending_reqs,
                             max_frame_bytes,
                         )?;
-                        return Ok(DaemonExitReason::BoringMode);
+                        *exit_reason = DaemonExitReason::BoringMode;
+                        return Ok(owo_ctl::SessionExit::Shutdown);
                     }
                     flush_effects(
-                        &mut stream,
-                        &service,
+                        stream,
+                        service,
                         &effects,
-                        &mut next_req_id,
-                        &mut pending_reqs,
+                        next_req_id,
+                        pending_reqs,
                         max_frame_bytes,
                     )?;
                 }
@@ -3090,7 +3227,7 @@ pub fn run_owod_service_loop(
                                 "service.call arguments must be a JSON object".into(),
                             );
                             write_frame(
-                                &mut stream,
+                                stream,
                                 &Envelope::ResErr {
                                     id,
                                     error: err.to_error_object(),
@@ -3109,7 +3246,7 @@ pub fn run_owod_service_loop(
                     match dispatch_res {
                         Ok(outcome) => {
                             write_frame(
-                                &mut stream,
+                                stream,
                                 &Envelope::ResOk {
                                     id,
                                     result: outcome.result,
@@ -3123,27 +3260,28 @@ pub fn run_owod_service_loop(
                                     guard.shutdown_for_boring_mode()?
                                 };
                                 flush_effects(
-                                    &mut stream,
-                                    &service,
+                                    stream,
+                                    service,
                                     &shut_effects,
-                                    &mut next_req_id,
-                                    &mut pending_reqs,
+                                    next_req_id,
+                                    pending_reqs,
                                     max_frame_bytes,
                                 )?;
-                                return Ok(DaemonExitReason::BoringMode);
+                                *exit_reason = DaemonExitReason::BoringMode;
+                                return Ok(owo_ctl::SessionExit::Shutdown);
                             }
                             flush_effects(
-                                &mut stream,
-                                &service,
+                                stream,
+                                service,
                                 &outcome.effects,
-                                &mut next_req_id,
-                                &mut pending_reqs,
+                                next_req_id,
+                                pending_reqs,
                                 max_frame_bytes,
                             )?;
                         }
                         Err(err) => {
                             write_frame(
-                                &mut stream,
+                                stream,
                                 &Envelope::ResErr {
                                     id,
                                     error: err.to_error_object(),
@@ -3154,7 +3292,7 @@ pub fn run_owod_service_loop(
                     }
                 } else {
                     write_frame(
-                        &mut stream,
+                        stream,
                         &Envelope::ResErr {
                             id,
                             error: owo_ctl::ErrorObject::new(
@@ -3180,21 +3318,22 @@ pub fn run_owod_service_loop(
                                 guard.shutdown_for_boring_mode()?
                             };
                             flush_effects(
-                                &mut stream,
-                                &service,
+                                stream,
+                                service,
                                 &shut_effects,
-                                &mut next_req_id,
-                                &mut pending_reqs,
+                                next_req_id,
+                                pending_reqs,
                                 max_frame_bytes,
                             )?;
-                            return Ok(DaemonExitReason::BoringMode);
+                            *exit_reason = DaemonExitReason::BoringMode;
+                            return Ok(owo_ctl::SessionExit::Shutdown);
                         }
                         flush_effects(
-                            &mut stream,
-                            &service,
+                            stream,
+                            service,
                             &effects,
-                            &mut next_req_id,
-                            &mut pending_reqs,
+                            next_req_id,
+                            pending_reqs,
                             max_frame_bytes,
                         )?;
                     }
@@ -3212,11 +3351,11 @@ pub fn run_owod_service_loop(
                             guard.plan_post_lease_acquire_hw_draw(resolved_tier)?
                         };
                         flush_effects(
-                            &mut stream,
-                            &service,
+                            stream,
+                            service,
                             &effects,
-                            &mut next_req_id,
-                            &mut pending_reqs,
+                            next_req_id,
+                            pending_reqs,
                             max_frame_bytes,
                         )?;
                     }
@@ -3247,9 +3386,8 @@ pub fn run_owod_service_loop(
         }
     }
 
-    let mut guard = service.lock().map_err(|_| BuddyError::LockPoisoned)?;
-    let _ = guard.shutdown_for_boring_mode()?;
-    Ok(DaemonExitReason::ShutdownSignal)
+    *exit_reason = DaemonExitReason::ShutdownSignal;
+    Ok(owo_ctl::SessionExit::Shutdown)
 }
 
 fn handle_incoming_stream_open(

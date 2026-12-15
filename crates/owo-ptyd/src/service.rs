@@ -15,13 +15,13 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use owo_ctl::{
-    is_valid_host_id, read_frame, recv_stream_fd, set_fd_cloexec, wait_ready, write_frame,
-    AbilityManifest, ArtifactRef, BackoffConfig, ClientIdentity, Clock, CommandSpec, CtlClient,
-    CtlError, DirWatcher, Envelope, ErrorCode, ErrorObject, EventSpec, HelloParams,
-    HubDrainingParams, PeerRole, PollInterest, ReconnectMachine, ReconnectState, RegisterParams,
-    Reversibility, RiskTier, StreamFdKind, SummaryState, UptimeClock, FEATURE_SCM_RIGHTS,
-    MAX_FRAME_BYTES, MAX_STATE_PAYLOAD_BYTES, PROTOCOL_NAME, PROTOCOL_VERSION, RESERVED_HOST_ALL,
-    RESERVED_HOST_LOCAL,
+    is_valid_host_id, parse_hub_draining_reconnect_ms, read_frame, recv_stream_fd, set_fd_cloexec,
+    wait_ready, write_frame, AbilityManifest, ArtifactRef, BackoffConfig, ClientIdentity, Clock,
+    CommandSpec, CtlClient, CtlError, Envelope, ErrorCode, ErrorObject, EventSpec, HelloParams,
+    PeerRole, PollInterest, ProductDaemonRunner, RegisterParams, Reversibility, RiskTier,
+    RunnerExit, SessionExit, StreamFdKind, SummaryState, UptimeClock, FEATURE_SCM_RIGHTS,
+    MAX_FRAME_BYTES, MAX_STATE_PAYLOAD_BYTES, METHOD_STREAM_CLOSE, PROTOCOL_NAME, PROTOCOL_VERSION,
+    RESERVED_HOST_ALL, RESERVED_HOST_LOCAL,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -1577,6 +1577,17 @@ impl PtydService {
         stream_fd: OwnedFd,
         replay_scrollback: bool,
     ) -> Result<u64, PtydError> {
+        self.attach_stream_fd_with_close(purpose, stream_fd, replay_scrollback, None)
+    }
+
+    /// Attaches a `stream.open` `socketpair` FD and registers an optional `stream.close` notifier.
+    pub fn attach_stream_fd_with_close(
+        &self,
+        purpose: &str,
+        stream_fd: OwnedFd,
+        replay_scrollback: bool,
+        close_notify: Option<(u32, mpsc::Sender<u32>)>,
+    ) -> Result<u64, PtydError> {
         let session_id = purpose
             .strip_prefix(PTY_STREAM_PURPOSE_PREFIX)
             .unwrap_or(purpose);
@@ -1584,7 +1595,7 @@ impl PtydService {
             .live_ptys
             .get(session_id)
             .ok_or_else(|| PtydError::NotFound(format!("live PTY '{session_id}' not found")))?;
-        Ok(pty.attach_stream(stream_fd, replay_scrollback)?)
+        Ok(pty.attach_stream_with_close(stream_fd, replay_scrollback, close_notify)?)
     }
 
     /// Terminates a live PTY session and removes its persisted record from `ptyd.db`.
@@ -2624,6 +2635,21 @@ impl PtydDaemon {
         self.halted.load(Ordering::Acquire)
     }
 
+    /// Returns `true` when the background `owod` worker thread has exited (either on clean
+    /// `lifecycle.quit`/shutdown or terminal `SecurityHalted`).
+    #[must_use]
+    pub fn is_finished(&self) -> bool {
+        self.worker
+            .as_ref()
+            .is_none_or(JoinHandle::is_finished)
+    }
+
+    /// Returns `true` when clean shutdown was requested (either externally or via `lifecycle.quit`).
+    #[must_use]
+    pub fn is_shutdown_requested(&self) -> bool {
+        self.shutdown.load(Ordering::Acquire)
+    }
+
     /// Total number of successful `service.register` handshakes across `owod` restarts.
     #[must_use]
     pub fn registration_count(&self) -> u64 {
@@ -2660,123 +2686,53 @@ fn daemon_reconnect_loop(ctx: DaemonLoopCtx) {
         last_error,
         registrations,
     } = ctx;
-    let mut machine = ReconnectMachine::new(
+
+    let mut runner = ProductDaemonRunner::new_uptime(
         BackoffConfig::default(),
         0x5054_5944_u64 ^ u64::from(std::process::id()),
-    );
+    )
+    .with_socket_path(&socket_path);
+    let mut last_logged_err: Option<String> = None;
 
-    let mut dir_watcher = socket_path
-        .parent()
-        .and_then(|dir| DirWatcher::new(dir).ok());
-
-    while !shutdown.load(Ordering::Acquire) && !machine.is_security_halted() {
-        machine.on_connect_start();
-        let connect_res = connect_and_register(&socket_path, &service);
-        match connect_res {
-            Ok(mut stream) => {
-                machine.on_handshake_complete();
+    let exit = runner.run(
+        &shutdown,
+        || match connect_and_register(&socket_path, &service) {
+            Ok(stream) => {
+                last_logged_err = None;
                 connected.store(true, Ordering::Release);
                 registrations.fetch_add(1, Ordering::AcqRel);
-
-                let drain_hint = serve_control_loop(&mut stream, &service, &log_rx, &shutdown);
-                connected.store(false, Ordering::Release);
-                drop(stream);
-
-                if shutdown.load(Ordering::Acquire) {
-                    break;
-                }
-                if let Some(reconnect_after_ms) = drain_hint {
-                    sleep_interruptible(
-                        Duration::from_millis(reconnect_after_ms.clamp(10, 2_000)),
-                        &shutdown,
-                    );
-                } else {
-                    let delay = machine.on_failure();
-                    wait_backoff_interruptible(
-                        &mut machine,
-                        delay,
-                        &socket_path,
-                        &mut dir_watcher,
-                        &shutdown,
-                    );
-                }
+                Ok(stream)
             }
             Err(err) => {
                 connected.store(false, Ordering::Release);
+                let msg = err.to_string();
                 if let Ok(mut slot) = last_error.lock() {
-                    *slot = Some(err.to_string());
+                    *slot = Some(msg.clone());
                 }
-                let Some(delay) = machine.on_error(&err) else {
-                    halted.store(true, Ordering::Release);
-                    break;
-                };
-                wait_backoff_interruptible(
-                    &mut machine,
-                    delay,
-                    &socket_path,
-                    &mut dir_watcher,
-                    &shutdown,
-                );
+                if last_logged_err.as_deref() != Some(msg.as_str()) {
+                    eprintln!("owo-ptyd: hub connect/register failed (will retry): {msg}");
+                    last_logged_err = Some(msg);
+                }
+                Err(err)
+            }
+        },
+        |mut stream| {
+            let outcome = serve_control_loop(&mut stream, &service, &log_rx, &shutdown);
+            connected.store(false, Ordering::Release);
+            drop(stream);
+            outcome
+        },
+    );
+
+    if exit == RunnerExit::SecurityHalted {
+        if let Some(err) = runner.last_error() {
+            if let Ok(mut slot) = last_error.lock() {
+                *slot = Some(err.to_string());
             }
         }
+        halted.store(true, Ordering::Release);
     }
     connected.store(false, Ordering::Release);
-}
-
-fn wait_backoff_interruptible(
-    machine: &mut ReconnectMachine,
-    fallback_delay: Duration,
-    socket_path: &Path,
-    watcher: &mut Option<DirWatcher>,
-    shutdown: &AtomicBool,
-) {
-    let delay = match machine.state() {
-        ReconnectState::WaitingBackoff { delay, .. } => delay,
-        _ => fallback_delay,
-    };
-    if watcher.is_none() {
-        *watcher = socket_path
-            .parent()
-            .and_then(|dir| DirWatcher::new(dir).ok());
-    }
-
-    let step = Duration::from_millis(50);
-    let mut remaining = delay;
-    while !remaining.is_zero() && !shutdown.load(Ordering::Acquire) {
-        let slice = remaining.min(step);
-        if let Some(w) = watcher.as_mut() {
-            match w.wait_change(slice) {
-                Ok(true) => {
-                    if let Some(jitter) = machine.next_wake_jitter() {
-                        sleep_interruptible(jitter, shutdown);
-                    }
-                    machine.on_dir_event();
-                    return;
-                }
-                Ok(false) => {
-                    remaining = remaining.saturating_sub(slice);
-                }
-                Err(_) => {
-                    *watcher = None;
-                    sleep_interruptible(slice, shutdown);
-                    remaining = remaining.saturating_sub(slice);
-                }
-            }
-        } else {
-            sleep_interruptible(slice, shutdown);
-            remaining = remaining.saturating_sub(slice);
-        }
-    }
-}
-
-fn sleep_interruptible(total: Duration, shutdown: &AtomicBool) {
-    let step = Duration::from_millis(20);
-    let mut rem = total;
-    while !rem.is_zero() && !shutdown.load(Ordering::Acquire) {
-        let slice = rem.min(step);
-        thread::sleep(slice);
-        rem = rem.saturating_sub(slice);
-    }
 }
 
 fn connect_and_register(
@@ -2857,47 +2813,65 @@ fn connect_and_register(
     Ok(stream)
 }
 
-/// Processes incoming `service.call`, `stream.open` (+ `SCM_RIGHTS` FD), `ping`, and
-/// `hub.draining` frames from `owod` without ever touching or killing live PTYs on disconnect,
-/// while draining queued semantic PTY events as non-blocking `log.emit` frames.
+/// Processes incoming `service.call`, `stream.open` (+ `SCM_RIGHTS` FD), `ping`,
+/// `lifecycle.quit`, and `hub.draining` frames from `owod` without ever touching or killing
+/// live PTYs on disconnect, while draining queued semantic PTY events and `stream.close` notices.
 fn serve_control_loop(
     stream: &mut UnixStream,
     service: &Arc<Mutex<PtydService>>,
     log_rx: &Arc<Mutex<Receiver<PtyLogChunk>>>,
     shutdown: &AtomicBool,
-) -> Option<u64> {
+) -> SessionExit {
     let raw_fd = stream.as_raw_fd();
+    let (close_tx, close_rx) = mpsc::channel::<u32>();
     while !shutdown.load(Ordering::Acquire) {
+        if !drain_and_emit_stream_closes(stream, &close_rx) {
+            return SessionExit::Disconnected;
+        }
         if !drain_and_emit_pty_logs(stream, log_rx) {
-            return None;
+            return SessionExit::Disconnected;
         }
         match wait_ready(raw_fd, PollInterest::Readable, Duration::from_millis(20)) {
             Ok(ready) if ready.readable || ready.hangup => {}
             Ok(_) => continue,
-            Err(_) => return None,
+            Err(err) => {
+                return if err.is_peer_closed() {
+                    SessionExit::Disconnected
+                } else {
+                    SessionExit::Error(err)
+                };
+            }
         }
 
         let env = match read_frame(stream, MAX_FRAME_BYTES) {
             Ok(frame) => frame,
-            Err(_) => return None,
+            Err(err) if err.is_peer_closed() => return SessionExit::Disconnected,
+            Err(err) => return SessionExit::Error(err),
         };
 
         match env {
             Envelope::Ping { ts_ms } => {
                 if write_frame(stream, &Envelope::Pong { ts_ms }, MAX_FRAME_BYTES).is_err() {
-                    return None;
+                    return SessionExit::Disconnected;
                 }
             }
             Envelope::Notify { method, params, .. } if method == "hub.draining" => {
-                let parsed: Result<HubDrainingParams, _> =
-                    serde_json::from_value(Value::Object(params));
-                return Some(parsed.map_or(100, |p| p.reconnect_after_ms));
+                return SessionExit::Draining {
+                    reconnect_after_ms: parse_hub_draining_reconnect_ms(&params),
+                };
+            }
+            Envelope::Notify { method, .. } if method == "lifecycle.quit" => {
+                shutdown.store(true, Ordering::Release);
+                return SessionExit::Shutdown;
             }
             Envelope::Notify { method, params, .. } if method == "stream.open" => {
-                let expected_stream_id = params
+                let Some(expected_stream_id) = params
                     .get("stream_id")
                     .and_then(Value::as_u64)
-                    .and_then(|v| u32::try_from(v).ok())?;
+                    .and_then(|v| u32::try_from(v).ok())
+                else {
+                    return SessionExit::Disconnected;
+                };
                 let purpose = params
                     .get("purpose")
                     .and_then(Value::as_str)
@@ -2913,13 +2887,23 @@ fn serve_control_loop(
                         let mut tag = [0u8; 4];
                         let Ok((n, fd)) = recv_stream_fd(raw_fd, &mut tag, StreamFdKind::Socket)
                         else {
-                            return None;
+                            return SessionExit::Disconnected;
                         };
                         if n != 4 || u32::from_be_bytes(tag) != expected_stream_id {
-                            return None;
+                            return SessionExit::Disconnected;
                         }
-                        if let Ok(guard) = service.lock() {
-                            let _ = guard.attach_stream_fd(&purpose, fd, true);
+                        let attached = service.lock().ok().is_some_and(|guard| {
+                            guard
+                                .attach_stream_fd_with_close(
+                                    &purpose,
+                                    fd,
+                                    true,
+                                    Some((expected_stream_id, close_tx.clone())),
+                                )
+                                .is_ok()
+                        });
+                        if !attached && !emit_stream_close_notify(stream, expected_stream_id, "attach_failed") {
+                            return SessionExit::Disconnected;
                         }
                     }
                     "shm" => {
@@ -2927,10 +2911,13 @@ fn serve_control_loop(
                         // stream never desynchronizes if an unexpected `shm` stream is routed here.
                         let mut tag = [0u8; 4];
                         if recv_stream_fd(raw_fd, &mut tag, StreamFdKind::Shm).is_err() {
-                            return None;
+                            return SessionExit::Disconnected;
+                        }
+                        if !emit_stream_close_notify(stream, expected_stream_id, "unsupported_fd_kind") {
+                            return SessionExit::Disconnected;
                         }
                     }
-                    _ => return None,
+                    _ => return SessionExit::Disconnected,
                 }
             }
             Envelope::Req { id, method, params } if method == "service.call" => {
@@ -2946,10 +2933,10 @@ fn serve_control_loop(
                             ),
                         };
                         if write_frame(stream, &fallback, MAX_FRAME_BYTES).is_err() {
-                            return None;
+                            return SessionExit::Disconnected;
                         }
                     }
-                    Err(_) => return None,
+                    Err(_) => return SessionExit::Disconnected,
                 }
                 if let Some((topic, action_name)) = mutated_topic {
                     emit_domain_event_notify(stream, topic, &action_name);
@@ -2965,13 +2952,48 @@ fn serve_control_loop(
                     ),
                 };
                 if write_frame(stream, &err, MAX_FRAME_BYTES).is_err() {
-                    return None;
+                    return SessionExit::Disconnected;
                 }
             }
             _ => {}
         }
     }
-    None
+    SessionExit::Shutdown
+}
+
+fn emit_stream_close_notify(stream: &mut UnixStream, stream_id: u32, reason: &str) -> bool {
+    let mut params = Map::new();
+    params.insert("stream_id".into(), Value::from(stream_id));
+    params.insert("reason".into(), Value::String(reason.to_owned()));
+    write_frame(
+        stream,
+        &Envelope::Notify {
+            method: METHOD_STREAM_CLOSE.to_owned(),
+            seq: None,
+            ts_ms: None,
+            params,
+        },
+        MAX_FRAME_BYTES,
+    )
+    .is_ok()
+}
+
+fn drain_and_emit_stream_closes(
+    stream: &mut UnixStream,
+    close_rx: &Receiver<u32>,
+) -> bool {
+    const MAX_DRAIN_PER_TICK: usize = 64;
+    for _ in 0..MAX_DRAIN_PER_TICK {
+        match close_rx.try_recv() {
+            Ok(stream_id) => {
+                if !emit_stream_close_notify(stream, stream_id, "viewer_closed") {
+                    return false;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    true
 }
 
 fn handle_service_call(

@@ -124,13 +124,17 @@ impl StreamBroker {
         let allow_scm = ctx.direct_local_socket && is_local_target && ctx.negotiated_scm_rights;
         let allow_shm = allow_scm
             && (!ctx.enforce_team_id_for_owo
-                || ctx.peer_code_signing.as_ref().is_some_and(|sig| {
-                    sig.is_valid
-                        && !sig.is_adhoc
-                        && ctx.required_team_id.is_some_and(|req| {
-                            !req.is_empty() && sig.team_identifier.as_deref() == Some(req)
-                        })
-                }));
+                || match ctx.required_team_id {
+                    Some(req) => ctx.peer_code_signing.as_ref().is_some_and(|sig| {
+                        sig.is_valid
+                            && !sig.is_adhoc
+                            && !req.is_empty()
+                            && sig.team_identifier.as_deref() == Some(req)
+                    }),
+                    // Local ad-hoc release builds have no configured Team ID: permit same-UID
+                    // peers unless code-signing verification reported an invalid signature.
+                    None => ctx.peer_code_signing.as_ref().is_none_or(|sig| sig.is_valid),
+                });
 
         // Enforce `allow_shm` on BOTH `transport: "shm"` and `transport: "fd", fd_kind: "shm"`
         // so unsigned/ad-hoc peers can never bypass Team-ID SHM gating.

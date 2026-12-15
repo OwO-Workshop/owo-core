@@ -11,7 +11,7 @@
     "bin_rel": "libexec/owo-ptyd",
     "label": "dev.owo.ptyd",
     "args": ["serve"],
-    "keep_alive": true,
+    "keep_alive": { "SuccessfulExit": false },
     "run_at_load": true
   },
   "storage": {

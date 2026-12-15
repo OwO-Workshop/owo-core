@@ -2702,3 +2702,102 @@ fn a8_6_presets_null_preset_id_empty_session_id_symlink_parent_and_setup_and_cha
 
     Ok(())
 }
+
+/// A2.2: when a viewer PTY socketpair closes, `owo-ptyd` emits `stream.close` to `owod`,
+/// releasing the per-peer 32-stream quota so >32 sequential streams succeed on one control peer.
+#[test]
+fn a2_2_ptyd_emits_stream_close_on_viewer_disconnect_releasing_hub_quota() -> TestResult {
+    let scratch = ScratchDir::new("a2-2-stream-close")?;
+    let hub_dir = scratch.path().join("hub");
+    let ptyd_dir = scratch.path().join("ptyd");
+    fs::create_dir_all(&hub_dir)?;
+    fs::create_dir_all(&ptyd_dir)?;
+    let sock_path = scratch.path().join("owod.sock");
+
+    let mut server = HubServer::bind(
+        &sock_path,
+        MicrokernelHub::open(HubConfig::in_dir(&hub_dir))?,
+    )?;
+    let mut daemon = PtydDaemon::start(
+        sock_path.clone(),
+        PtydService::open(PtydConfig::in_dir(&ptyd_dir))?,
+    )?;
+    assert!(
+        wait_until(Duration::from_secs(3), || daemon.is_connected()),
+        "ptyd failed to register: {:?}",
+        daemon.last_error()
+    );
+
+    let mut admin = connect_mux_client(&sock_path, "admin-a22")?;
+    admin.call(
+        "service.call",
+        to_map(json!({
+            "service_id": SERVICE_ID,
+            "action": "session_create",
+            "arguments": {
+                "session_id": "ses-a22",
+                "title": "Quota",
+                "program": "/bin/sh",
+                "args": ["-c", "sleep 30"],
+                "spawn_pty": true
+            }
+        }))?,
+    )?;
+
+    // Reuse a SINGLE persistent viewer control connection across 35 sequential stream.open cycles
+    // (> MAX_OPEN_STREAMS_PER_PEER = 32). If ptyd leaked streams without sending `stream.close`,
+    // stream #33 would fail with RESOURCE_EXHAUSTED.
+    let mut viewer_io = connect_mux_client(&sock_path, "viewer-a22")?.into_inner();
+    viewer_io.set_read_timeout(Some(Duration::from_secs(3)))?;
+    viewer_io.set_write_timeout(Some(Duration::from_secs(3)))?;
+    let mut close_notifies_seen = 0u32;
+    for idx in 0..35u64 {
+        let req_id = 101 + idx * 2;
+        write_frame(
+            &mut viewer_io,
+            &Envelope::Req {
+                id: req_id,
+                method: "stream.open".into(),
+                params: to_map(json!({
+                    "service_id": SERVICE_ID,
+                    "purpose": "pty.ses-a22",
+                    "transports": ["fd"],
+                    "fd_kind": "socket"
+                }))?,
+            },
+            MAX_FRAME_BYTES,
+        )?;
+        let opened: StreamOpenResult = loop {
+            match read_frame(&mut viewer_io, MAX_FRAME_BYTES)? {
+                Envelope::Notify { method, .. } if method == "stream.close" => {
+                    close_notifies_seen += 1;
+                }
+                Envelope::Notify { .. } => {}
+                Envelope::ResOk { id, result } if id == req_id => {
+                    break serde_json::from_value(Value::Object(result))?;
+                }
+                other => {
+                    return Err(format!("stream.open #{idx} unexpected reply: {other:?}").into());
+                }
+            }
+        };
+        let mut tag = [0u8; 4];
+        let (n, fd) = recv_stream_fd(viewer_io.as_raw_fd(), &mut tag, StreamFdKind::Socket)?;
+        assert_eq!(n, 4);
+        assert_eq!(u32::from_be_bytes(tag), opened.stream_id);
+        let data_sock = UnixStream::from(fd);
+        drop(data_sock);
+        // Yield briefly so ptyd's viewer thread observes EOF and flushes `stream.close` to owod.
+        thread::sleep(Duration::from_millis(25));
+    }
+    assert!(
+        close_notifies_seen >= 3,
+        "expected viewer to receive stream.close notifications from ptyd via owod (got {close_notifies_seen})"
+    );
+
+    drop(viewer_io);
+    drop(admin);
+    daemon.stop();
+    server.stop();
+    Ok(())
+}

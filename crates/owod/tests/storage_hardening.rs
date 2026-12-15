@@ -251,6 +251,68 @@ fn pre_migration_vacuum_backup_versions_json_and_lkg_recovery_work()
     Ok(())
 }
 
+/// A5.2: `restore_pre_migration_backup` refreshes `<db>.lkg` in-place so a later `recover_from_lkg`
+/// restores the rolled-back v1 snapshot rather than drifting back to a stale v2 LKG checkpoint.
+#[test]
+fn a5_2_pre_migration_rollback_refreshes_lkg_preventing_version_drift()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = TempTestDir::new("a5-2-lkg-drift")?;
+    let db_path = dir.path().join("global").join("db").join("owo.db");
+
+    // 1. Create v1 DB with config row.
+    let mut store = ConfigStore::open(&db_path)?;
+    store.set_batch(ConfigWriteRequest {
+        entries: vec![entry("display.mode", json!("fun"))],
+        actor_id: "user".to_owned(),
+        origin_client_id: None,
+        expected_rev: Some(0),
+        batch_id: Some("batch-v1".to_owned()),
+        tag: None,
+        dry_run: false,
+    })?;
+    drop(store);
+
+    // 2. Migrate v1 -> v2 and write an LKG checkpoint at v2.
+    let (mut conn, _) = open_owo_db(&db_path)?;
+    let v2_migrations = [
+        owod::db_migrations::owo_db_migrations()[0],
+        Migration {
+            version: 2,
+            name: "v2_drift_check",
+            sql: "CREATE TABLE IF NOT EXISTS v2_drift_marker (id INTEGER PRIMARY KEY);",
+        },
+    ];
+    let _ = apply_migrations(&mut conn, &db_path, &v2_migrations)?;
+    write_lkg_checkpoint(&conn, &db_path)?;
+    assert_eq!(read_sqlite_header_user_version(&db_path)?, 2);
+    drop(conn);
+
+    // 3. Roll back to v1 WITHOUT manually calling `write_lkg_checkpoint`.
+    let rollback = restore_pre_migration_backup(&db_path, 2)?;
+    assert_eq!(rollback.restored_version, 1);
+    assert_eq!(read_sqlite_header_user_version(&db_path)?, 1);
+
+    // 4. Corrupt active DB and recover from LKG -> MUST restore v1 (never stale v2!).
+    let mut corrupt = OpenOptions::new().write(true).open(&db_path)?;
+    corrupt.write_all(b"CORRUPTED_HEADER_BYTES_FOR_A5_2_TEST")?;
+    corrupt.sync_all()?;
+    drop(corrupt);
+
+    let recovered = recover_from_lkg(&db_path)?;
+    assert_eq!(
+        recovered.restored_version, 1,
+        "LKG recovery after rollback must restore v1, not stale v2"
+    );
+    assert_eq!(read_sqlite_header_user_version(&db_path)?, 1);
+
+    let reopened = ConfigStore::open(&db_path)?;
+    assert_eq!(
+        reopened.get("display.mode")?.map(|s| s.value),
+        Some(json!("fun"))
+    );
+    Ok(())
+}
+
 #[test]
 fn config_store_atomic_batch_rollback_optimistic_concurrency_and_echo_suppression()
 -> Result<(), Box<dyn std::error::Error>> {

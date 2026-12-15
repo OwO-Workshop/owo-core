@@ -20,9 +20,10 @@ use std::thread;
 use std::time::Duration;
 
 use owo_ctl::{
-    read_frame, wait_ready, write_frame, ClientIdentity, CtlClient, Envelope, EventSubscribeParams,
-    HelloParams, PeerRole, PollInterest, RegisterParams, FEATURE_RPC_CANCEL, MAX_FRAME_BYTES,
-    PROTOCOL_NAME, PROTOCOL_VERSION, RESERVED_HOST_LOCAL,
+    parse_hub_draining_reconnect_ms, read_frame, wait_ready, write_frame, BackoffConfig,
+    ClientIdentity, CtlClient, CtlError, Envelope, EventSubscribeParams, HelloParams, PeerRole,
+    PollInterest, ProductDaemonRunner, RegisterParams, RunnerExit, SessionExit, FEATURE_RPC_CANCEL,
+    MAX_FRAME_BYTES, PROTOCOL_NAME, PROTOCOL_VERSION, RESERVED_HOST_LOCAL,
 };
 use serde::Deserialize;
 use serde_json::{Map, Value};
@@ -216,9 +217,22 @@ impl<K: KeychainBackend> AuthDaemon<K> {
         Ok(())
     }
 
+    /// Consumes the live session and returns the owned [`AuthService`] (preserving the open
+    /// `authd.db` handle across hub reconnects).
+    #[must_use]
+    pub fn into_service(self) -> AuthService<K> {
+        self.service
+    }
+
     /// Runs the idle-safe (`0.0%` CPU `wait_ready`) event loop until `shutdown` is raised,
-    /// `hub.draining` arrives, or the control-plane connection closes.
+    /// `lifecycle.quit` or `hub.draining` arrives, or the control-plane connection closes.
     pub fn run_until(&mut self, shutdown: &Arc<AtomicBool>) -> Result<(), AuthError> {
+        let _ = self.run_session(shutdown)?;
+        Ok(())
+    }
+
+    /// Runs one connected hub session and returns a [`SessionExit`] for [`ProductDaemonRunner`].
+    pub fn run_session(&mut self, shutdown: &AtomicBool) -> Result<SessionExit, AuthError> {
         let _scheduler = self.spawn_probe_scheduler()?;
         while !shutdown.load(Ordering::Acquire) {
             let ready = wait_ready(
@@ -231,13 +245,190 @@ impl<K: KeychainBackend> AuthDaemon<K> {
             }
             let envelope = match read_frame(&mut self.stream, self.max_frame_bytes) {
                 Ok(env) => env,
-                Err(_) => break,
+                Err(err) if err.is_peer_closed() => return Ok(SessionExit::Disconnected),
+                Err(err) => return Ok(SessionExit::Error(err)),
             };
-            if !self.handle_envelope(envelope)? {
-                break;
+            if let Some(exit) = self.handle_envelope(envelope)? {
+                return Ok(exit);
             }
         }
+        Ok(SessionExit::Shutdown)
+    }
+
+    /// Runs `owo-authd` with automatic hub reconnection via [`ProductDaemonRunner`], retaining
+    /// `service` across reconnects and exiting cleanly only on explicit shutdown (`shutdown` or
+    /// `lifecycle.quit`) or returning `Err` on fatal/security errors.
+    pub fn run_reconnecting(
+        socket_path: &Path,
+        service: AuthService<K>,
+        probe_schedule: Option<ProbeSchedule>,
+        shutdown: &AtomicBool,
+    ) -> Result<(), AuthError> {
+        let service_slot: std::cell::RefCell<Option<AuthService<K>>> =
+            std::cell::RefCell::new(Some(service));
+        let fatal_error: std::cell::RefCell<Option<AuthError>> = std::cell::RefCell::new(None);
+        let mut last_logged_err: Option<String> = None;
+        let mut runner = ProductDaemonRunner::new_uptime(
+            BackoffConfig::default(),
+            0x4155_5448_u64 ^ u64::from(std::process::id()),
+        )
+        .with_socket_path(socket_path);
+
+        let exit = runner.run(
+            shutdown,
+            || {
+                let Some(svc) = service_slot.borrow_mut().take() else {
+                    *fatal_error.borrow_mut() = Some(AuthError::InvalidParams(
+                        "auth service missing during reconnect".into(),
+                    ));
+                    return Ok(None);
+                };
+                match Self::connect_returning_service(socket_path, Duration::from_secs(2), svc) {
+                    Ok(mut daemon) => {
+                        last_logged_err = None;
+                        if let Some(ref schedule) = probe_schedule {
+                            daemon.set_probe_schedule(schedule.clone());
+                        }
+                        Ok(Some(daemon))
+                    }
+                    Err(boxed) => {
+                        let (svc_back, err) = *boxed;
+                        *service_slot.borrow_mut() = Some(svc_back);
+                        match err {
+                            AuthError::Ctl(ctl_err) => {
+                                let msg = ctl_err.to_string();
+                                if last_logged_err.as_deref() != Some(msg.as_str()) {
+                                    eprintln!(
+                                        "owo-authd: hub connect/register failed (will retry): {msg}"
+                                    );
+                                    last_logged_err = Some(msg);
+                                }
+                                Err(ctl_err)
+                            }
+                            other => {
+                                *fatal_error.borrow_mut() = Some(other);
+                                Ok(None)
+                            }
+                        }
+                    }
+                }
+            },
+            |maybe_daemon| {
+                let Some(mut daemon) = maybe_daemon else {
+                    return SessionExit::Shutdown;
+                };
+                let outcome = match daemon.run_session(shutdown) {
+                    Ok(exit) => exit,
+                    Err(AuthError::Ctl(err)) if err.is_peer_closed() => SessionExit::Disconnected,
+                    Err(AuthError::Ctl(err)) => SessionExit::Error(err),
+                    Err(err) => {
+                        *fatal_error.borrow_mut() = Some(err);
+                        SessionExit::Shutdown
+                    }
+                };
+                *service_slot.borrow_mut() = Some(daemon.into_service());
+                outcome
+            },
+        );
+
+        if let Some(err) = fatal_error.into_inner() {
+            return Err(err);
+        }
+        if exit == RunnerExit::SecurityHalted {
+            return Err(AuthError::Ctl(CtlError::PeerAuth(
+                runner
+                    .last_error()
+                    .map_or_else(|| "hub peer security check failed".to_owned(), ToString::to_string),
+            )));
+        }
         Ok(())
+    }
+
+    fn connect_returning_service(
+        socket_path: &Path,
+        timeout: Duration,
+        mut service: AuthService<K>,
+    ) -> Result<Self, Box<(AuthService<K>, AuthError)>> {
+        let mut client = match CtlClient::connect(socket_path, timeout) {
+            Ok(c) => c,
+            Err(err) => return Err(Box::new((service, AuthError::Ctl(err)))),
+        };
+        let hello = HelloParams {
+            protocol: PROTOCOL_NAME.to_owned(),
+            protocol_version: PROTOCOL_VERSION,
+            min_protocol_version: PROTOCOL_VERSION,
+            spec_version: None,
+            max_frame_bytes: MAX_FRAME_BYTES as u32,
+            role: PeerRole::Product,
+            client: ClientIdentity {
+                instance_id: format!("owo-authd-{}", std::process::id()),
+                version: env!("CARGO_PKG_VERSION").to_owned(),
+                pid: std::process::id(),
+                service_id: Some(AUTH_SERVICE_ID.to_owned()),
+            },
+            capabilities: vec!["state".to_owned()],
+            features: vec![FEATURE_RPC_CANCEL.to_owned()],
+            required_features: Vec::new(),
+        };
+        if let Err(err) = client.handshake(&hello) {
+            return Err(Box::new((service, AuthError::Ctl(err))));
+        }
+        if let Err(err) = sync_config_from_hub(&mut client, &mut service) {
+            return Err(Box::new((service, err)));
+        }
+        let sub = EventSubscribeParams {
+            topics: vec!["config.changed".to_owned()],
+            since_seq: None,
+            hub_epoch: None,
+            extra: Map::new(),
+        };
+        let sub_map = match to_json_map(&sub) {
+            Ok(m) => m,
+            Err(err) => return Err(Box::new((service, err))),
+        };
+        if let Err(err) = client.call("events.subscribe", sub_map) {
+            return Err(Box::new((service, AuthError::Ctl(err))));
+        }
+        let abilities = match auth_ability_manifest() {
+            Ok(a) => a,
+            Err(err) => return Err(Box::new((service, err))),
+        };
+        let reg = RegisterParams {
+            service_id: AUTH_SERVICE_ID.to_owned(),
+            version: env!("CARGO_PKG_VERSION").to_owned(),
+            pid: std::process::id(),
+            host_id: Some(RESERVED_HOST_LOCAL.to_owned()),
+            capabilities: vec!["state".to_owned()],
+            abilities,
+            extra: Map::new(),
+        };
+        let reg_map = match to_json_map(&reg) {
+            Ok(m) => m,
+            Err(err) => return Err(Box::new((service, err))),
+        };
+        if let Err(err) = client.call("service.register", reg_map) {
+            return Err(Box::new((service, AuthError::Ctl(err))));
+        }
+        let max_frame_bytes = client.max_frame_bytes();
+        let next_odd_id = client.next_request_id();
+        let stream = client.into_inner();
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+
+        let mut daemon = Self {
+            service,
+            stream,
+            socket_path: socket_path.to_path_buf(),
+            probe_schedule: None,
+            max_frame_bytes,
+            next_odd_id,
+            pending_config_gets: HashMap::new(),
+            pending_handoff_calls: HashSet::new(),
+        };
+        if let Err(err) = daemon.publish_state_snapshots() {
+            return Err(Box::new((daemon.into_service(), err)));
+        }
+        Ok(daemon)
     }
 
     fn spawn_probe_scheduler(&self) -> Result<Option<ProbeSchedulerGuard>, AuthError> {
@@ -400,8 +591,9 @@ impl<K: KeychainBackend> AuthDaemon<K> {
         );
     }
 
-    /// Handles a single incoming frame. Returns `Ok(false)` on graceful `hub.draining`.
-    fn handle_envelope(&mut self, envelope: Envelope) -> Result<bool, AuthError> {
+    /// Handles a single incoming frame. Returns `Ok(Some(SessionExit))` on `hub.draining`
+    /// or `lifecycle.quit`.
+    fn handle_envelope(&mut self, envelope: Envelope) -> Result<Option<SessionExit>, AuthError> {
         match envelope {
             Envelope::Ping { ts_ms } => {
                 write_frame(
@@ -413,7 +605,7 @@ impl<K: KeychainBackend> AuthDaemon<K> {
             Envelope::Pong { .. } => {}
             Envelope::ResOk { id, result } => {
                 if self.pending_handoff_calls.remove(&id) {
-                    return Ok(true);
+                    return Ok(None);
                 }
                 if let Some(target) = self.pending_config_gets.remove(&id) {
                     let found = result.get("found").and_then(Value::as_bool) == Some(true);
@@ -455,7 +647,12 @@ impl<K: KeychainBackend> AuthDaemon<K> {
             }
             Envelope::Notify { method, params, .. } => {
                 if method == "hub.draining" {
-                    return Ok(false);
+                    return Ok(Some(SessionExit::Draining {
+                        reconnect_after_ms: parse_hub_draining_reconnect_ms(&params),
+                    }));
+                }
+                if method == "lifecycle.quit" {
+                    return Ok(Some(SessionExit::Shutdown));
                 }
                 if method == "config.changed" {
                     self.handle_config_changed(&params)?;
@@ -480,7 +677,7 @@ impl<K: KeychainBackend> AuthDaemon<K> {
                         },
                         self.max_frame_bytes,
                     )?;
-                    return Ok(true);
+                    return Ok(None);
                 }
 
                 let mut ptyd_handoff_payload: Option<Map<String, Value>> = None;
@@ -560,7 +757,7 @@ impl<K: KeychainBackend> AuthDaemon<K> {
             }
             _ => {}
         }
-        Ok(true)
+        Ok(None)
     }
 
     fn handle_config_changed(&mut self, params: &Map<String, Value>) -> Result<(), AuthError> {

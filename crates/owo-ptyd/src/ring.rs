@@ -245,96 +245,10 @@ pub fn count_logical_lines(raw: &[u8]) -> usize {
     newlines + usize::from(raw.last() != Some(&b'\n'))
 }
 
-/// Scrubs ANSI escape codes and common bearer/API tokens (`sk-...`, `ghp_...`, `gho_...`,
-/// `ghs_...`, `github_pat_...`, `Bearer ...`) safely on arbitrary UTF-8 terminal bytes
-/// (zero char-boundary panics) before emitting structured `owo-log` events.
+/// Scrubs ANSI escape codes and raw secrets safely on arbitrary UTF-8 terminal bytes
+/// (zero char-boundary panics) using canonical `owo_ctl::redact_text` before emitting
+/// structured `owo-log` events.
 #[must_use]
 pub fn redact_log_chunk(raw: &[u8]) -> String {
-    let stripped = owo_ctl::strip_ansi(&String::from_utf8_lossy(raw));
-    let bytes = stripped.as_bytes();
-    let mut out = String::with_capacity(stripped.len());
-    let mut i = 0usize;
-
-    while i < bytes.len() {
-        if let Some(next_i) = match_bearer_token(bytes, i) {
-            out.push_str("Bearer [REDACTED]");
-            i = next_i;
-            continue;
-        }
-        if let Some(next_i) = match_prefixed_token(bytes, i) {
-            out.push_str("[REDACTED]");
-            i = next_i;
-            continue;
-        }
-        if let Some(ch) = stripped.get(i..).and_then(|s| s.chars().next()) {
-            out.push(ch);
-            i += ch.len_utf8();
-        } else {
-            break;
-        }
-    }
-    out
-}
-
-fn is_token_char(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'+' | b'/' | b'=')
-}
-
-fn is_boundary_before(bytes: &[u8], idx: usize) -> bool {
-    if idx == 0 {
-        return true;
-    }
-    bytes
-        .get(idx - 1)
-        .is_none_or(|&b| !b.is_ascii_alphanumeric() && b != b'_')
-}
-
-fn match_bearer_token(bytes: &[u8], idx: usize) -> Option<usize> {
-    if !is_boundary_before(bytes, idx) {
-        return None;
-    }
-    const PREFIX: &[u8] = b"Bearer ";
-    let rest = bytes.get(idx..)?;
-    if rest.len() <= PREFIX.len() || !rest[..PREFIX.len()].eq_ignore_ascii_case(PREFIX) {
-        return None;
-    }
-    let mut cursor = idx + PREFIX.len();
-    while cursor < bytes.len() && bytes[cursor] == b' ' {
-        cursor += 1;
-    }
-    let tok_start = cursor;
-    while cursor < bytes.len() && is_token_char(bytes[cursor]) {
-        cursor += 1;
-    }
-    if cursor.saturating_sub(tok_start) >= 8 {
-        Some(cursor)
-    } else {
-        None
-    }
-}
-
-fn match_prefixed_token(bytes: &[u8], idx: usize) -> Option<usize> {
-    if !is_boundary_before(bytes, idx) {
-        return None;
-    }
-    const PREFIXES: [&[u8]; 6] = [
-        b"sk-",
-        b"ghp_",
-        b"gho_",
-        b"ghs_",
-        b"github_pat_",
-        b"AKIA",
-    ];
-    let rest = bytes.get(idx..)?;
-    let matched = PREFIXES.iter().find(|&&p| rest.starts_with(p))?;
-    let mut cursor = idx + matched.len();
-    while cursor < bytes.len() && is_token_char(bytes[cursor]) {
-        cursor += 1;
-    }
-    let body_len = cursor.saturating_sub(idx + matched.len());
-    if body_len >= 8 {
-        Some(cursor)
-    } else {
-        None
-    }
+    owo_ctl::redact_text(&String::from_utf8_lossy(raw))
 }

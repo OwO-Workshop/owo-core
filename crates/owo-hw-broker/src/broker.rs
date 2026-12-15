@@ -4,7 +4,6 @@
 //! Enforces Infinite-Loop Guardrail #1 structurally: `hw.draw` is strictly one-way output and
 //! never emits `hw.input.*` events.
 
-use std::ffi::c_ulong;
 use std::fs;
 use std::io;
 use std::os::fd::AsRawFd;
@@ -15,12 +14,13 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use owo_ctl::{
-    wait_ready, write_frame, AbilityManifest, CaptureRequest, CaptureResult, ClientIdentity, Clock,
-    CommandSpec, CtlClient, CtlError, DrawCmd, Envelope, ErrorCode, EventEmitParams, EventSpec,
-    HelloParams, InjectBatchParams, InjectEvent, PeerAuthPolicy, PeerRole, PollInterest,
-    RegisterParams, RiskTier, ServiceCallParams, StatePublishParams, SummaryState, SurfaceSpec,
-    UptimeClock, FEATURE_RPC_CANCEL, MAX_FRAME_BYTES, MIN_PROTOCOL_VERSION, PROTOCOL_NAME,
-    PROTOCOL_VERSION, PROTOCOL_VERSION_STR,
+    parse_hub_draining_reconnect_ms, wait_ready, write_frame, AbilityManifest, BackoffConfig,
+    CaptureRequest, CaptureResult, ClientIdentity, Clock, CommandSpec, CtlClient, CtlError,
+    DrawCmd, Envelope, ErrorCode, EventEmitParams, EventSpec, HelloParams, InjectBatchParams,
+    InjectEvent, PeerAuthPolicy, PeerRole, PollInterest, ProductDaemonRunner, RegisterParams,
+    RiskTier, RunnerExit, ServiceCallParams, SessionExit, StatePublishParams, SummaryState,
+    SurfaceSpec, UptimeClock, FEATURE_RPC_CANCEL, MAX_FRAME_BYTES, MIN_PROTOCOL_VERSION,
+    PROTOCOL_NAME, PROTOCOL_VERSION, PROTOCOL_VERSION_STR,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -1280,13 +1280,91 @@ impl HwBroker {
 // ---------------------------------------------------------------------------
 
 /// Runs `owo-hw-broker` as an outbound-only `owod.sock` product service (`service_id = "hw"`),
-/// registering its `AbilityManifest`, publishing `hw.display_active`, forwarding `hw.input.key`,
-/// and answering `service.call` RPCs until `shutdown` is set or the peer closes cleanly.
+/// reconnecting via `owo_ctl::ProductDaemonRunner` on hub hangup/EOF or `hub.draining` and
+/// exiting cleanly only on explicit shutdown (`shutdown` / `lifecycle.quit`) or fail-closed on
+/// security/fatal errors.
 pub fn run_owod_service_loop(
     socket_path: &Path,
     broker: Arc<Mutex<HwBroker>>,
     shutdown: Arc<AtomicBool>,
 ) -> Result<(), HwError> {
+    run_owod_service_loop_with_stop(socket_path, broker, &shutdown)
+}
+
+/// Same as [`run_owod_service_loop`], accepting any `&AtomicBool` shutdown flag.
+pub fn run_owod_service_loop_with_stop(
+    socket_path: &Path,
+    broker: Arc<Mutex<HwBroker>>,
+    shutdown: &AtomicBool,
+) -> Result<(), HwError> {
+    let fatal_error: std::cell::RefCell<Option<HwError>> = std::cell::RefCell::new(None);
+    let mut last_logged_err: Option<String> = None;
+    let mut runner = ProductDaemonRunner::new_uptime(
+        BackoffConfig::default(),
+        0x4857_4252_u64 ^ u64::from(std::process::id()),
+    )
+    .with_socket_path(socket_path);
+
+    let exit = runner.run(
+        shutdown,
+        || match connect_hw_session(socket_path, &broker) {
+            Ok(session) => {
+                last_logged_err = None;
+                Ok(Some(session))
+            }
+            Err(HwError::Ctl(err)) => {
+                let msg = err.to_string();
+                if last_logged_err.as_deref() != Some(msg.as_str()) {
+                    eprintln!("owo-hw-broker: hub connect/register failed (will retry): {msg}");
+                    last_logged_err = Some(msg);
+                }
+                Err(err)
+            }
+            Err(err) => {
+                *fatal_error.borrow_mut() = Some(err);
+                Ok(None)
+            }
+        },
+        |maybe_session| {
+            let Some((mut stream, max_frame_bytes, mut last_published_state)) = maybe_session
+            else {
+                return SessionExit::Shutdown;
+            };
+            match serve_hw_session(
+                &mut stream,
+                max_frame_bytes,
+                &mut last_published_state,
+                &broker,
+                shutdown,
+            ) {
+                Ok(session_exit) => session_exit,
+                Err(HwError::Ctl(err)) if err.is_peer_closed() => SessionExit::Disconnected,
+                Err(HwError::Ctl(err)) => SessionExit::Error(err),
+                Err(err) => {
+                    *fatal_error.borrow_mut() = Some(err);
+                    SessionExit::Shutdown
+                }
+            }
+        },
+    );
+
+    if let Some(err) = fatal_error.into_inner() {
+        return Err(err);
+    }
+    if exit == RunnerExit::SecurityHalted {
+        return Err(HwError::Ctl(CtlError::PeerAuth(
+            runner
+                .last_error()
+                .map_or_else(|| "hub peer security check failed".to_owned(), ToString::to_string),
+        )));
+    }
+    Ok(())
+}
+
+fn connect_hw_session(
+    socket_path: &Path,
+    broker: &Arc<Mutex<HwBroker>>,
+) -> Result<(std::os::unix::net::UnixStream, usize, Option<DisplayActiveState>), HwError> {
     let mut client = CtlClient::connect_with_policy(
         socket_path,
         Duration::from_secs(5),
@@ -1353,6 +1431,16 @@ pub fn run_owod_service_loop(
         )?;
     }
 
+    Ok((stream, max_frame_bytes, last_published_state))
+}
+
+fn serve_hw_session(
+    stream: &mut std::os::unix::net::UnixStream,
+    max_frame_bytes: usize,
+    last_published_state: &mut Option<DisplayActiveState>,
+    broker: &Arc<Mutex<HwBroker>>,
+    shutdown: &AtomicBool,
+) -> Result<SessionExit, HwError> {
     while !shutdown.load(Ordering::Acquire) {
         let (pad_events, current_state, poll_timeout) = {
             let mut guard = broker
@@ -1367,34 +1455,39 @@ pub fn run_owod_service_loop(
         };
 
         publish_display_state_if_changed(
-            &mut stream,
+            stream,
             &current_state,
-            &mut last_published_state,
+            last_published_state,
             max_frame_bytes,
         )?;
         for ev in pad_events {
-            emit_pad_key_notify(&mut stream, &ev, max_frame_bytes)?;
+            emit_pad_key_notify(stream, &ev, max_frame_bytes)?;
         }
 
         match wait_ready(stream.as_raw_fd(), PollInterest::Readable, poll_timeout) {
             Ok(ready) if ready.readable => {}
-            Ok(ready) if ready.hangup => return Ok(()),
+            Ok(ready) if ready.hangup => return Ok(SessionExit::Disconnected),
             Ok(_) => continue,
             Err(err) => return Err(HwError::Ctl(err)),
         }
 
-        let env = match owo_ctl::read_frame(&mut stream, max_frame_bytes) {
+        let env = match owo_ctl::read_frame(stream, max_frame_bytes) {
             Ok(e) => e,
-            Err(err) if is_clean_eof_error(&err) => return Ok(()),
+            Err(err) if err.is_peer_closed() => return Ok(SessionExit::Disconnected),
             Err(err) => return Err(HwError::Ctl(err)),
         };
 
         match env {
             Envelope::Ping { ts_ms } => {
-                write_frame(&mut stream, &Envelope::Pong { ts_ms }, max_frame_bytes)?;
+                write_frame(stream, &Envelope::Pong { ts_ms }, max_frame_bytes)?;
             }
-            Envelope::Notify { ref method, .. } if method == "hub.draining" => {
-                return Ok(());
+            Envelope::Notify { ref method, ref params, .. } if method == "hub.draining" => {
+                return Ok(SessionExit::Draining {
+                    reconnect_after_ms: parse_hub_draining_reconnect_ms(params),
+                });
+            }
+            Envelope::Notify { ref method, .. } if method == "lifecycle.quit" => {
+                return Ok(SessionExit::Shutdown);
             }
             Envelope::Pong { .. } | Envelope::Notify { .. } => {}
             Envelope::Req { id, method, params } => {
@@ -1412,7 +1505,7 @@ pub fn run_owod_service_loop(
                                 "service.call arguments must be a JSON object".into(),
                             );
                             write_frame(
-                                &mut stream,
+                                stream,
                                 &Envelope::ResErr {
                                     id,
                                     error: err.to_error_object(),
@@ -1433,19 +1526,19 @@ pub fn run_owod_service_loop(
 
                     // Always publish state deltas — even if an action errored after sweeping an expired lease!
                     publish_display_state_if_changed(
-                        &mut stream,
+                        stream,
                         &post_state,
-                        &mut last_published_state,
+                        last_published_state,
                         max_frame_bytes,
                     )?;
 
                     match dispatch_res {
                         Ok(outcome) => {
                             for ev in &outcome.emitted_input_events {
-                                emit_pad_key_notify(&mut stream, ev, max_frame_bytes)?;
+                                emit_pad_key_notify(stream, ev, max_frame_bytes)?;
                             }
                             write_frame(
-                                &mut stream,
+                                stream,
                                 &Envelope::ResOk {
                                     id,
                                     result: outcome.result,
@@ -1455,7 +1548,7 @@ pub fn run_owod_service_loop(
                         }
                         Err(err) => {
                             write_frame(
-                                &mut stream,
+                                stream,
                                 &Envelope::ResErr {
                                     id,
                                     error: err.to_error_object(),
@@ -1466,7 +1559,7 @@ pub fn run_owod_service_loop(
                     }
                 } else {
                     write_frame(
-                        &mut stream,
+                        stream,
                         &Envelope::ResErr {
                             id,
                             error: owo_ctl::ErrorObject::new(
@@ -1483,7 +1576,7 @@ pub fn run_owod_service_loop(
         }
     }
 
-    Ok(())
+    Ok(SessionExit::Shutdown)
 }
 
 /// Runs a client-attached simulator worker (`--sim-attach`) against an already-running `hw`
@@ -1562,7 +1655,7 @@ pub fn run_sim_attach_client_loop(
                         return Ok(());
                     }
                     Ok(_) => {}
-                    Err(err) if is_clean_eof_error(&err) => return Ok(()),
+                    Err(err) if err.is_peer_closed() => return Ok(()),
                     Err(err) => return Err(HwError::Ctl(err)),
                 }
             }
@@ -1763,7 +1856,7 @@ fn sim_attach_hw_call<S: io::Read + io::Write>(
                     "unexpected envelope in sim-attach awaiting id {req_id}: {other:?}"
                 ))));
             }
-            Err(err) if is_clean_eof_error(&err) => return Ok(SimAttachCall::Draining),
+            Err(err) if err.is_peer_closed() => return Ok(SimAttachCall::Draining),
             Err(err) => return Err(HwError::Ctl(err)),
         }
     }
@@ -1776,155 +1869,10 @@ fn status_obj_field<'a>(map: &'a Map<String, Value>, key: &str) -> Option<&'a Ma
     map.get(key).and_then(Value::as_object)
 }
 
-fn is_clean_eof_error(err: &CtlError) -> bool {
-    match err {
-        CtlError::Io { source, .. } => matches!(
-            source.kind(),
-            io::ErrorKind::UnexpectedEof
-                | io::ErrorKind::ConnectionReset
-                | io::ErrorKind::BrokenPipe
-        ),
-        CtlError::InvalidFrame(msg) => {
-            msg.starts_with("unexpected EOF while reading frame header (0/")
-        }
-        _ => false,
-    }
-}
-
-#[link(name = "z")]
-unsafe extern "C" {
-    fn uncompress(
-        dest: *mut u8,
-        dest_len: *mut c_ulong,
-        source: *const u8,
-        source_len: c_ulong,
-    ) -> std::ffi::c_int;
-}
-
-/// Decodes an 8-bit RGBA PNG (such as emitted by `hw.capture`) via system `libz` with zero
-/// external crate dependencies.
 fn decode_rgba_png(png: &[u8]) -> Result<(u32, u32, Vec<u8>), HwError> {
-    const SIG: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
-    if png.len() < SIG.len() || png[..SIG.len()] != SIG {
-        return Err(HwError::PngEncoding("invalid PNG signature".into()));
-    }
-    let mut pos = SIG.len();
-    let mut width: u32 = 0;
-    let mut height: u32 = 0;
-    let mut saw_ihdr = false;
-    let mut idat = Vec::new();
-
-    while pos + 12 <= png.len() {
-        let len = u32::from_be_bytes([png[pos], png[pos + 1], png[pos + 2], png[pos + 3]]) as usize;
-        let chunk_type = &png[pos + 4..pos + 8];
-        let data_start = pos + 8;
-        let Some(data_end) = data_start.checked_add(len) else {
-            return Err(HwError::PngEncoding("PNG chunk length overflow".into()));
-        };
-        let Some(next_pos) = data_end.checked_add(4) else {
-            return Err(HwError::PngEncoding("PNG chunk CRC overflow".into()));
-        };
-        if next_pos > png.len() {
-            return Err(HwError::PngEncoding("truncated PNG chunk".into()));
-        }
-        let data = &png[data_start..data_end];
-        if chunk_type == b"IHDR" {
-            if data.len() != 13 {
-                return Err(HwError::PngEncoding("invalid IHDR length".into()));
-            }
-            width = u32::from_be_bytes([data[0], data[1], data[2], data[3]]);
-            height = u32::from_be_bytes([data[4], data[5], data[6], data[7]]);
-            if data[8] != 8 || data[9] != 6 || data[10] != 0 || data[11] != 0 || data[12] != 0 {
-                return Err(HwError::PngEncoding(
-                    "unsupported PNG pixel format (expected 8-bit RGBA non-interlaced)".into(),
-                ));
-            }
-            saw_ihdr = true;
-        } else if chunk_type == b"IDAT" {
-            idat.extend_from_slice(data);
-        } else if chunk_type == b"IEND" {
-            break;
-        }
-        pos = next_pos;
-    }
-
-    if !saw_ihdr || width == 0 || height == 0 || width > 4096 || height > 4096 {
-        return Err(HwError::PngEncoding(
-            "missing or out-of-range PNG IHDR dimensions".into(),
-        ));
-    }
-    let row_bytes = (width as usize)
-        .checked_mul(4)
-        .ok_or_else(|| HwError::PngEncoding("PNG row size overflow".into()))?;
-    let expected_raw = row_bytes
-        .checked_add(1)
-        .and_then(|r| r.checked_mul(height as usize))
-        .ok_or_else(|| HwError::PngEncoding("PNG raw buffer overflow".into()))?;
-
-    let mut raw = vec![0u8; expected_raw];
-    let mut dest_len = c_ulong::try_from(expected_raw)
-        .map_err(|_| HwError::PngEncoding("PNG buffer exceeds zlib limit".into()))?;
-    let src_len = c_ulong::try_from(idat.len())
-        .map_err(|_| HwError::PngEncoding("PNG IDAT exceeds zlib limit".into()))?;
-    // SAFETY: `raw` has length `dest_len` and `idat` has length `src_len`.
-    let rc = unsafe { uncompress(raw.as_mut_ptr(), &raw mut dest_len, idat.as_ptr(), src_len) };
-    if rc != 0 || (dest_len as usize) != expected_raw {
-        return Err(HwError::PngEncoding(format!(
-            "zlib uncompress failed (rc={rc}, out={dest_len}, expected={expected_raw})"
-        )));
-    }
-
-    let mut rgba = vec![0u8; row_bytes.saturating_mul(height as usize)];
-    for row in 0..(height as usize) {
-        let src_offset = row * (row_bytes + 1);
-        let filter = raw[src_offset];
-        let scanline = &raw[src_offset + 1..src_offset + 1 + row_bytes];
-        let dst_offset = row * row_bytes;
-        for i in 0..row_bytes {
-            let x = scanline[i];
-            let a = if i >= 4 { rgba[dst_offset + i - 4] } else { 0 };
-            let b = if row > 0 {
-                rgba[dst_offset - row_bytes + i]
-            } else {
-                0
-            };
-            let c = if row > 0 && i >= 4 {
-                rgba[dst_offset - row_bytes + i - 4]
-            } else {
-                0
-            };
-            rgba[dst_offset + i] = match filter {
-                0 => x,
-                1 => x.wrapping_add(a),
-                2 => x.wrapping_add(b),
-                3 => x.wrapping_add(((u16::from(a) + u16::from(b)) / 2) as u8),
-                4 => x.wrapping_add(paeth_predictor(a, b, c)),
-                other => {
-                    return Err(HwError::PngEncoding(format!(
-                        "unsupported PNG filter byte {other}"
-                    )));
-                }
-            };
-        }
-    }
-    Ok((width, height, rgba))
-}
-
-fn paeth_predictor(a: u8, b: u8, c: u8) -> u8 {
-    let ai = i32::from(a);
-    let bi = i32::from(b);
-    let ci = i32::from(c);
-    let p = ai + bi - ci;
-    let pa = (p - ai).abs();
-    let pb = (p - bi).abs();
-    let pc = (p - ci).abs();
-    if pa <= pb && pa <= pc {
-        a
-    } else if pb <= pc {
-        b
-    } else {
-        c
-    }
+    let decoded = owo_packs::decode_png_rgba(png)
+        .map_err(|err| HwError::PngEncoding(err.to_string()))?;
+    Ok((decoded.width, decoded.height, decoded.rgba))
 }
 
 fn publish_display_state_if_changed<W: io::Write>(
@@ -2202,15 +2150,5 @@ mod tests {
 
         assert!(decode_rgba_png(b"not-a-png").is_err());
         Ok(())
-    }
-
-    #[test]
-    fn clean_eof_helper_matches_zero_byte_header_close() {
-        assert!(is_clean_eof_error(&CtlError::InvalidFrame(
-            "unexpected EOF while reading frame header (0/4 bytes)".to_owned()
-        )));
-        assert!(!is_clean_eof_error(&CtlError::InvalidFrame(
-            "unexpected EOF while reading frame header (2/4 bytes)".to_owned()
-        )));
     }
 }

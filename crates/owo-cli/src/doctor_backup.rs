@@ -82,6 +82,20 @@ pub struct ComponentDoctorCheckSpec {
     pub fix_hint: Option<String>,
 }
 
+/// Parsed `launch.keep_alive` policy supporting both legacy booleans and `launchd`-style
+/// `{"SuccessfulExit": false}` dictionaries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeepAlivePolicy {
+    Bool(bool),
+    SuccessfulExit(bool),
+}
+
+impl Default for KeepAlivePolicy {
+    fn default() -> Self {
+        Self::Bool(false)
+    }
+}
+
 /// Validated `owo-component.json` v2 manifest subset needed for doctor, rollback, backup,
 /// and declarative LaunchAgent bootstrap.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -97,7 +111,7 @@ pub struct ComponentManifest {
     pub launch_executable_rel: Option<String>,
     pub launch_args: Vec<String>,
     pub launch_env: BTreeMap<String, String>,
-    pub launch_keep_alive: bool,
+    pub launch_keep_alive: KeepAlivePolicy,
     pub launch_run_at_load: bool,
     pub launch_on_demand: bool,
     pub bundle_name: Option<String>,
@@ -2005,10 +2019,25 @@ fn load_component_manifest(
             launch_env.insert(k.clone(), vs.to_owned());
         }
     }
-    let launch_keep_alive = launch_obj
-        .get("keep_alive")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
+    let launch_keep_alive = match launch_obj.get("keep_alive") {
+        None => KeepAlivePolicy::Bool(false),
+        Some(Value::Bool(b)) => KeepAlivePolicy::Bool(*b),
+        Some(Value::Object(map)) if map.len() == 1 => {
+            let Some(val) = map.get("SuccessfulExit").and_then(Value::as_bool) else {
+                return Err(RpcError::InvalidArgument(format!(
+                    "component manifest '{}' launch.keep_alive object must be {{\"SuccessfulExit\": <bool>}}",
+                    path.display()
+                )));
+            };
+            KeepAlivePolicy::SuccessfulExit(val)
+        }
+        Some(_) => {
+            return Err(RpcError::InvalidArgument(format!(
+                "component manifest '{}' launch.keep_alive must be a boolean or {{\"SuccessfulExit\": <bool>}}",
+                path.display()
+            )));
+        }
+    };
     let launch_run_at_load = launch_obj
         .get("run_at_load")
         .and_then(Value::as_bool)

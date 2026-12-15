@@ -1,13 +1,17 @@
 //! Opt-in development updates. Only the external worker uses GitHub.
 mod hub;
 
-use hub::Hub;
-use owo_ctl::{AbilityManifest, Envelope, ErrorCode, ErrorObject};
+use hub::{Hub, HubRecv};
+use owo_ctl::{
+    AbilityManifest, BackoffConfig, Envelope, ErrorCode, ErrorObject, ProductDaemonRunner,
+    RunnerExit, SessionExit,
+};
 use serde_json::{json, Value};
 use std::{
     io::{self, Read},
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    sync::atomic::{AtomicBool, Ordering},
     thread::{self, JoinHandle},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -184,9 +188,69 @@ impl Updater {
 
     pub fn serve(&mut self, socket: &Path) -> Result<()> {
         let mut hub = Hub::open(socket)?;
-        let mut published = self.status(&mut hub, None)?;
-        Self::publish(&mut hub, &published)?;
-        loop {
+        let shutdown = AtomicBool::new(false);
+        let _ = self.serve_session(&mut hub, &shutdown)?;
+        Ok(())
+    }
+
+    /// Runs `owo-updater` with automatic hub reconnection via [`owo_ctl::ProductDaemonRunner`],
+    /// exiting cleanly on `shutdown` / `lifecycle.quit` or returning `Err` on security halt.
+    pub fn serve_reconnecting(&mut self, socket: &Path, shutdown: &AtomicBool) -> Result<()> {
+        let last_logged_err: std::cell::RefCell<Option<String>> = std::cell::RefCell::new(None);
+        let mut runner = ProductDaemonRunner::new_uptime(
+            BackoffConfig::default(),
+            0x5550_4441_u64 ^ u64::from(std::process::id()),
+        )
+        .with_socket_path(socket);
+
+        let exit = runner.run(
+            shutdown,
+            || match Hub::open_ctl(socket) {
+                Ok(hub) => {
+                    *last_logged_err.borrow_mut() = None;
+                    Ok(hub)
+                }
+                Err(err) => {
+                    let msg = err.to_string();
+                    let mut logged = last_logged_err.borrow_mut();
+                    if logged.as_deref() != Some(msg.as_str()) {
+                        eprintln!(
+                            "OwO Updater lost Control. Cause: {msg}. Check owod. Retrying with backoff."
+                        );
+                        *logged = Some(msg);
+                    }
+                    Err(err)
+                }
+            },
+            |mut hub| match self.serve_session(&mut hub, shutdown) {
+                Ok(session_exit) => session_exit,
+                Err(err) => {
+                    let msg = err.to_string();
+                    let mut logged = last_logged_err.borrow_mut();
+                    if logged.as_deref() != Some(msg.as_str()) {
+                        eprintln!(
+                            "OwO Updater lost Control. Cause: {msg}. Check owod. Retrying with backoff."
+                        );
+                        *logged = Some(msg);
+                    }
+                    SessionExit::Disconnected
+                }
+            },
+        );
+
+        if exit == RunnerExit::SecurityHalted {
+            let msg = runner
+                .last_error()
+                .map_or_else(|| "hub peer security check failed".to_owned(), ToString::to_string);
+            return Err(msg.into());
+        }
+        Ok(())
+    }
+
+    fn serve_session(&mut self, hub: &mut Hub, shutdown: &AtomicBool) -> Result<SessionExit> {
+        let mut published = self.status(hub, None)?;
+        Self::publish(hub, &published)?;
+        while !shutdown.load(Ordering::Acquire) {
             if self.active.as_ref().is_some_and(JoinHandle::is_finished) {
                 let task = self.active.take().ok_or("Missing worker")?;
                 self.last = match task.join().map_err(|_| "Update worker thread failed")? {
@@ -194,39 +258,45 @@ impl Updater {
                     Err(err) => json!({"success":false,"output":err.to_string()}),
                 };
                 self.last["finished_unix_ms"] = json!(now()?);
-                published = self.status(&mut hub, None)?;
-                Self::publish(&mut hub, &published)?;
+                published = self.status(hub, None)?;
+                Self::publish(hub, &published)?;
                 if let Err(err) = self.refresh() {
                     eprintln!("Could not reload updater: {err}");
                 }
             }
-            if let Some(Envelope::Req { id, method, params }) =
-                hub.receive(self.active.is_some())?
-            {
-                let result = if method == "service.call" {
-                    self.invoke(&mut hub, Value::Object(params))
-                } else {
-                    Err("Expected service.call".into())
-                };
-                let response = match result {
-                    Ok(status) => {
-                        if published != status {
-                            Self::publish(&mut hub, &status)?;
-                            published = status.clone();
+            match hub.receive_session(self.active.is_some()) {
+                Ok(HubRecv::Timeout) => continue,
+                Ok(HubRecv::Exit(exit)) => return Ok(exit),
+                Err(err) if err.is_peer_closed() => return Ok(SessionExit::Disconnected),
+                Err(err) => return Ok(SessionExit::Error(err)),
+                Ok(HubRecv::Frame(Envelope::Req { id, method, params })) => {
+                    let result = if method == "service.call" {
+                        self.invoke(hub, Value::Object(params))
+                    } else {
+                        Err("Expected service.call".into())
+                    };
+                    let response = match result {
+                        Ok(status) => {
+                            if published != status {
+                                Self::publish(hub, &status)?;
+                                published = status.clone();
+                            }
+                            Envelope::ResOk {
+                                id,
+                                result: serde_json::from_value(status)?,
+                            }
                         }
-                        Envelope::ResOk {
+                        Err(e) => Envelope::ResErr {
                             id,
-                            result: serde_json::from_value(status)?,
-                        }
-                    }
-                    Err(e) => Envelope::ResErr {
-                        id,
-                        error: ErrorObject::new(ErrorCode::InvalidParams, e.to_string()),
-                    },
-                };
-                hub.send(response)?;
+                            error: ErrorObject::new(ErrorCode::InvalidParams, e.to_string()),
+                        },
+                    };
+                    hub.send(response)?;
+                }
+                Ok(HubRecv::Frame(_)) => {}
             }
         }
+        Ok(SessionExit::Shutdown)
     }
 }
 

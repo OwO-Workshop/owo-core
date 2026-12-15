@@ -960,3 +960,159 @@ fn cold_start_timeout_fails_closed_with_stderr_tail_without_wedging_hub_lock() -
 
     Ok(())
 }
+
+/// A6.3: `stream.open` targeting an offline launchable `buddy` cold-starts it on demand,
+/// and `config.set` flipping `display.mode` from `boring` to `fun` proactively starts `buddy`.
+#[test]
+fn a6_3_stream_open_and_display_mode_fun_flip_cold_start_buddy() -> TestResult {
+    let tmp = TempDir::new("a6-3-buddy-cold-start")?;
+    let comps = tmp.path().join("components");
+    fs::create_dir_all(&comps)?;
+    fs::set_permissions(&comps, fs::Permissions::from_mode(0o700))?;
+
+    write_json_0600(
+        &comps.join("buddy.json"),
+        &json!({
+            "schema_version": 2,
+            "service_id": "buddy",
+            "display_name": "OwO Buddy",
+            "version": "2.0.0",
+            "launch": {
+                "label": "dev.owo.buddy",
+                "bin_rel": "libexec/owo-buddyd",
+                "on_demand": true,
+                "keep_alive": { "SuccessfulExit": false },
+                "run_at_load": false
+            }
+        }),
+    )?;
+
+    // Part 1: `stream.open` targeting offline `buddy` cold-starts `buddy` and succeeds.
+    let sock1 = tmp.path().join("owod-stream.sock");
+    let sock1_cb = sock1.clone();
+    let (hold1_tx, hold1_rx) = std::sync::mpsc::channel::<()>();
+    let hold1_rx = Arc::new(Mutex::new(hold1_rx));
+    let worker1: WorkerHandleSlot = Arc::new(Mutex::new(None));
+    let worker1_cb = Arc::clone(&worker1);
+
+    let launcher1 = Arc::new(MockLauncher::new(move |service_id, _spec, _sock| {
+        let sid = service_id.to_owned();
+        let s = sock1_cb.clone();
+        let rx = Arc::clone(&hold1_rx);
+        let h = thread::spawn(move || -> Result<(), String> {
+            let mut c = connect_client(&s, PeerRole::Product, "buddy-stream-1", Some(&sid))
+                .map_err(|e| e.to_string())?;
+            register_service(&mut c, &sid).map_err(|e| e.to_string())?;
+            if let Ok(g) = rx.lock() {
+                let _ = g.recv_timeout(Duration::from_secs(5));
+            }
+            Ok(())
+        });
+        if let Ok(mut slot) = worker1_cb.lock() {
+            *slot = Some(h);
+        }
+        Ok(LaunchOutcome {
+            method: "mock".into(),
+            pid: Some(std::process::id()),
+            detail: None,
+        })
+    }));
+
+    let mut cfg1 = HubConfig::in_dir(tmp.path());
+    cfg1.boot_reconcile_window_ms = 0;
+    let hub1 = MicrokernelHub::open(cfg1)?
+        .with_launcher(Arc::clone(&launcher1) as Arc<dyn ComponentLauncher>);
+    let mut server1 = HubServer::bind(&sock1, hub1)?;
+
+    let mut cli1 = connect_client(&sock1, PeerRole::Client, "mux-stream-open", None)?;
+    let opened = cli1.call(
+        "stream.open",
+        to_map(json!({
+            "service_id": "buddy",
+            "purpose": "frames.v1",
+            "transports": ["inband"]
+        }))?,
+    )?;
+    assert_eq!(opened.get("transport"), Some(&json!("inband")));
+    assert_eq!(launcher1.start_calls.load(Ordering::SeqCst), 1);
+
+    let _ = hold1_tx.send(());
+    drop(cli1);
+    server1.stop();
+    if let Ok(mut slot) = worker1.lock() {
+        if let Some(h) = slot.take() {
+            let _ = h.join();
+        }
+    }
+
+    // Part 2: `config.set` flipping `display.mode` from `boring` -> `fun` cold-starts `buddy`.
+    let sock2 = tmp.path().join("owod-fun-flip.sock");
+    let (started_tx, started_rx) = std::sync::mpsc::channel::<String>();
+    let started_tx = Arc::new(Mutex::new(started_tx));
+    let launcher2 = Arc::new(MockLauncher::new(move |service_id, _spec, _sock| {
+        if let Ok(tx) = started_tx.lock() {
+            let _ = tx.send(service_id.to_owned());
+        }
+        Ok(LaunchOutcome {
+            method: "mock".into(),
+            pid: Some(std::process::id()),
+            detail: None,
+        })
+    }));
+
+    let mut cfg2 = HubConfig::in_dir(tmp.path());
+    cfg2.boot_reconcile_window_ms = 0;
+    let hub2 = MicrokernelHub::open(cfg2)?
+        .with_launcher(Arc::clone(&launcher2) as Arc<dyn ComponentLauncher>);
+    let mut server2 = HubServer::bind(&sock2, hub2)?;
+
+    let mut cli2 = connect_client(&sock2, PeerRole::Client, "cli-fun-flip", None)?;
+    let _ = cli2.call(
+        "config.set",
+        to_map(json!({
+            "entries": [{ "key": "display.mode", "value": "boring" }]
+        }))?,
+    )?;
+    assert_eq!(launcher2.start_calls.load(Ordering::SeqCst), 0);
+
+    let _ = cli2.call(
+        "config.set",
+        to_map(json!({
+            "entries": [{ "key": "display.mode", "value": "fun" }]
+        }))?,
+    )?;
+    let launched_service = started_rx.recv_timeout(Duration::from_secs(2))?;
+    assert_eq!(launched_service, "buddy");
+    assert_eq!(launcher2.start_calls.load(Ordering::SeqCst), 1);
+
+    drop(cli2);
+    server2.stop();
+    Ok(())
+}
+
+/// A9.3: `derive_install_prefix_from_exe` resolves `releases/<rev>/owod` as well as `bin/` and `libexec/`.
+#[test]
+fn a9_3_derive_install_prefix_resolves_releases_rev_layout() {
+    use owod::registry::derive_install_prefix_from_exe;
+
+    assert_eq!(
+        derive_install_prefix_from_exe(Path::new("/var/owo/global/releases/rev-42/owod")),
+        Some(PathBuf::from("/var/owo/global/releases/rev-42"))
+    );
+    assert_eq!(
+        derive_install_prefix_from_exe(Path::new("/var/owo/global/releases/current/owod")),
+        Some(PathBuf::from("/var/owo/global/releases/current"))
+    );
+    assert_eq!(
+        derive_install_prefix_from_exe(Path::new("/var/owo/prefix/libexec/owod")),
+        Some(PathBuf::from("/var/owo/prefix"))
+    );
+    assert_eq!(
+        derive_install_prefix_from_exe(Path::new("/var/owo/prefix/bin/owod")),
+        Some(PathBuf::from("/var/owo/prefix"))
+    );
+    assert_eq!(
+        derive_install_prefix_from_exe(Path::new("/tmp/random/owod")),
+        None
+    );
+}

@@ -469,10 +469,13 @@ pub fn render_component_plist(
             xml_escape(v)
         ));
     }
-    let keep_alive = if manifest.launch_keep_alive {
-        "<true/>"
-    } else {
-        "<false/>"
+    let keep_alive = match manifest.launch_keep_alive {
+        crate::doctor_backup::KeepAlivePolicy::Bool(true) => "<true/>".to_owned(),
+        crate::doctor_backup::KeepAlivePolicy::Bool(false) => "<false/>".to_owned(),
+        crate::doctor_backup::KeepAlivePolicy::SuccessfulExit(val) => {
+            let flag = if val { "<true/>" } else { "<false/>" };
+            format!("<dict>\n    <key>SuccessfulExit</key>\n    {flag}\n  </dict>")
+        }
     };
     let run_at_load = if manifest.launch_run_at_load {
         "<true/>"

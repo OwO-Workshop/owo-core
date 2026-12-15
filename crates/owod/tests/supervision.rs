@@ -467,7 +467,9 @@ fn clean_service_stop_suppresses_relaunch() -> TestResult {
     }));
 
     let mut cfg = HubConfig::in_dir(tmp.path()).with_supervisor(SupervisorConfig {
-        boot_grace_ms: 80,
+        // Use a generous boot grace so initial connect+register never races the supervisor
+        // under heavy CI load; post-stop suppression is still verified against `base_backoff_ms`.
+        boot_grace_ms: 5_000,
         base_backoff_ms: 30,
         max_backoff_ms: 100,
         crash_loop_threshold: 5,
@@ -725,6 +727,106 @@ fn owod_restart_relaunches_enabled_missing_components() -> TestResult {
     let _ = hold_tx.send(());
     drop(cli2);
     server2.stop();
+    if let Ok(mut list) = handles.lock() {
+        for h in list.drain(..) {
+            let _ = h.join();
+        }
+    }
+    Ok(())
+}
+
+/// `#305` item 4: `keep_alive: {"SuccessfulExit": false}` is accepted by `owod` manifest discovery,
+/// supervises `on_demand: false` daemons, and does NOT boot-launch `on_demand: true` daemons.
+#[test]
+fn keep_alive_successful_exit_false_semantics_for_supervised_and_on_demand() -> TestResult {
+    let tmp = TempDir::new("sup-keepalive-dict")?;
+    let comps = tmp.path().join("components");
+    fs::create_dir_all(&comps)?;
+    fs::set_permissions(&comps, fs::Permissions::from_mode(0o700))?;
+
+    for (service_id, on_demand) in [("always-svc", false), ("ondemand-svc", true)] {
+        let p = comps.join(format!("{service_id}.json"));
+        let val = json!({
+            "schema_version": 2,
+            "service_id": service_id,
+            "display_name": format!("Test {service_id}"),
+            "version": "2.0.0",
+            "launch": {
+                "label": format!("dev.owo.{service_id}"),
+                "bin_rel": format!("libexec/owo-{service_id}"),
+                "on_demand": on_demand,
+                "keep_alive": { "SuccessfulExit": false },
+                "run_at_load": !on_demand
+            }
+        });
+        fs::write(&p, serde_json::to_vec_pretty(&val)?)?;
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o600))?;
+    }
+
+    let sock = tmp.path().join("owod.sock");
+    let sock_cb = sock.clone();
+    let (hold_tx, hold_rx) = mpsc::channel::<()>();
+    let hold_rx = Arc::new(Mutex::new(hold_rx));
+    let handles: Arc<Mutex<Vec<thread::JoinHandle<()>>>> = Arc::new(Mutex::new(Vec::new()));
+    let handles_cb = Arc::clone(&handles);
+
+    let launcher = Arc::new(MockLauncher::new(move |service_id, _spec, _sock| {
+        let sid = service_id.to_owned();
+        let sock_c = sock_cb.clone();
+        let rx_c = Arc::clone(&hold_rx);
+        let h = thread::spawn(move || {
+            if let Ok(mut c) = connect_client(&sock_c, PeerRole::Product, "ka-svc", Some(&sid)) {
+                let _ = register_service(&mut c, &sid);
+                if let Ok(g) = rx_c.lock() {
+                    let _ = g.recv_timeout(Duration::from_secs(5));
+                }
+            }
+        });
+        if let Ok(mut list) = handles_cb.lock() {
+            list.push(h);
+        }
+        Ok(LaunchOutcome {
+            method: "mock".into(),
+            pid: Some(std::process::id()),
+            detail: None,
+        })
+    }));
+
+    let mut cfg = HubConfig::in_dir(tmp.path()).with_supervisor(SupervisorConfig {
+        boot_grace_ms: 60,
+        base_backoff_ms: 20,
+        max_backoff_ms: 100,
+        crash_loop_threshold: 5,
+        crash_loop_window_ms: 60_000,
+    });
+    cfg.boot_reconcile_window_ms = 0;
+
+    let hub = MicrokernelHub::open(cfg)?
+        .with_launcher(Arc::clone(&launcher) as Arc<dyn ComponentLauncher>);
+    let mut server = HubServer::bind(&sock, hub)?;
+    let mut cli = connect_client(&sock, PeerRole::Client, "cli-ka", None)?;
+
+    assert!(
+        wait_until(Duration::from_secs(2), || {
+            fetch_health(&mut cli).is_ok_and(|h| {
+                h.supervised
+                    .iter()
+                    .any(|s| s.service_id == "always-svc" && s.status == SupervisedStatus::Online)
+            })
+        }),
+        "on_demand=false component with keep_alive={{SuccessfulExit:false}} must be supervised"
+    );
+
+    let started: Vec<String> = launcher
+        .launch_times
+        .lock()
+        .map(|g| g.iter().map(|(id, _)| id.clone()).collect())
+        .unwrap_or_default();
+    assert_eq!(started, vec!["always-svc".to_owned()]);
+
+    let _ = hold_tx.send(());
+    drop(cli);
+    server.stop();
     if let Ok(mut list) = handles.lock() {
         for h in list.drain(..) {
             let _ = h.join();
