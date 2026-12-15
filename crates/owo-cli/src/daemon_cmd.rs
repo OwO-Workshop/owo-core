@@ -6,11 +6,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::fs;
-use std::io::{Read, Write};
+use std::io::{self, Read, Write};
+use std::os::unix::fs::FileTypeExt;
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use owo_ctl::resolve_socket_path;
+use owo_ctl::{ensure_socket_dir, resolve_socket_path};
 use serde_json::{json, Value};
 
 use crate::doctor_backup::{
@@ -19,12 +21,22 @@ use crate::doctor_backup::{
 };
 use crate::rpc_client::RpcError;
 use crate::{
-    check_not_symlink, ensure_external_dir, io_err, open_regular_nofollow, reject_traversal,
-    resolve_owo_home, write_atomic_0600_external, write_pretty_json,
+    check_no_symlink_components_under, check_not_symlink, ensure_external_dir, io_err,
+    open_regular_nofollow, reject_traversal, resolve_owo_home, write_atomic_0600_external,
+    write_pretty_json,
 };
 
 /// Canonical `launchd` LaunchAgent label for `owod`.
 pub const OWOD_LAUNCHD_LABEL: &str = "dev.owo.owod";
+
+/// Canonical `launchd` LaunchAgent label for the cutting-edge updater daemon.
+pub const UPDATER_LAUNCHD_LABEL: &str = "dev.owo.updater";
+
+/// Companion scheduled trigger LaunchAgent installed by `scripts/install-updater.sh`.
+pub const UPDATER_CHECK_LAUNCHD_LABEL: &str = "dev.owo.updater.check";
+
+/// Environment variable forbidding live `launchctl` and LaunchAgent mutations in tests.
+pub const OWO_LAUNCHCTL_ENV: &str = "OWO_LAUNCHCTL";
 
 /// Legacy v1 `launchd` LaunchAgent label cleaned up automatically on `owo daemon install`.
 pub const LEGACY_CONTROL_UI_LABEL: &str = "dev.owo.control-ui";
@@ -182,9 +194,70 @@ impl CommandOutput {
     }
 }
 
+/// Validates the `OWO_LAUNCHCTL` policy env var fail-closed.
+///
+/// Unset or empty allows live `launchctl`; `"forbid"` or any unrecognized value refuses.
+pub fn check_launchctl_env(launchctl_env: Option<&OsStr>) -> Result<(), RpcError> {
+    match launchctl_env {
+        None => Ok(()),
+        Some(val) if val.is_empty() => Ok(()),
+        Some(val) if val == OsStr::new("forbid") => Err(RpcError::Protocol(format!(
+            "refusing launchd operation: {OWO_LAUNCHCTL_ENV}=forbid is set"
+        ))),
+        Some(other) => Err(RpcError::InvalidArgument(format!(
+            "refusing launchd operation: unsupported {OWO_LAUNCHCTL_ENV} value '{}' (expected unset/empty or 'forbid')",
+            other.to_string_lossy()
+        ))),
+    }
+}
+
+/// Fail-closed host-safety guard for LaunchAgent plist writes and `launchctl` operations.
+///
+/// Refuses whenever `OWO_LAUNCHCTL` is `"forbid"` (or any unrecognized non-empty value),
+/// when `HOME` is unset/empty/relative, or when `plist_dir` is not under `HOME`.
+pub fn check_launchd_allowed(
+    plist_dir: &Path,
+    launchctl_env: Option<&OsStr>,
+    home_env: Option<&OsStr>,
+) -> Result<(), RpcError> {
+    check_launchctl_env(launchctl_env)?;
+    let home_raw = home_env.filter(|h| !h.is_empty()).ok_or_else(|| {
+        RpcError::InvalidArgument(
+            "refusing LaunchAgent operation: HOME is unset or empty".to_owned(),
+        )
+    })?;
+    let home_path = PathBuf::from(home_raw);
+    reject_traversal(&home_path, "HOME")?;
+    reject_traversal(plist_dir, "LaunchAgents directory")?;
+    if !home_path.is_absolute() {
+        return Err(RpcError::InvalidArgument(format!(
+            "refusing LaunchAgent operation: HOME '{}' must be an absolute path",
+            home_path.display()
+        )));
+    }
+    if !plist_dir.is_absolute() || !plist_dir.starts_with(&home_path) {
+        return Err(RpcError::Protocol(format!(
+            "refusing LaunchAgent operation: plist directory '{}' is outside HOME '{}'",
+            plist_dir.display(),
+            home_path.display()
+        )));
+    }
+    check_no_symlink_components_under(&home_path, plist_dir)?;
+    Ok(())
+}
+
 /// Injectable `launchctl` runner seam for deterministic testing.
 pub trait LaunchctlRunner {
     fn run(&mut self, args: &[String]) -> Result<CommandOutput, RpcError>;
+
+    /// Fail-closed host guard checked before writing or deleting any LaunchAgent plist.
+    fn check_host_write(&self, plist_dir: &Path) -> Result<(), RpcError> {
+        check_launchd_allowed(
+            plist_dir,
+            std::env::var_os(OWO_LAUNCHCTL_ENV).as_deref(),
+            std::env::var_os("HOME").as_deref(),
+        )
+    }
 }
 
 /// Production `launchctl` runner invoking `/bin/launchctl`.
@@ -193,6 +266,7 @@ pub struct SystemLaunchctlRunner;
 
 impl LaunchctlRunner for SystemLaunchctlRunner {
     fn run(&mut self, args: &[String]) -> Result<CommandOutput, RpcError> {
+        check_launchctl_env(std::env::var_os(OWO_LAUNCHCTL_ENV).as_deref())?;
         let output = Command::new("/bin/launchctl")
             .args(args)
             .output()
@@ -375,6 +449,15 @@ pub fn render_component_plist(
     );
     // Inserted before the manifest env so a manifest `launch.env.PATH` wins.
     env_vars.insert("PATH".to_owned(), env.path.clone());
+    // Preserve `OWO_UPDATER_EXEC` and `AbandonProcessGroup` on `dev.owo.updater` so
+    // `owo daemon install` does not strip self-exec / update-worker survival settings.
+    let is_updater = label_raw == UPDATER_LAUNCHD_LABEL;
+    if is_updater {
+        env_vars.insert(
+            "OWO_UPDATER_EXEC".to_owned(),
+            resolved_bin.display().to_string(),
+        );
+    }
     for (k, v) in &manifest.launch_env {
         env_vars.insert(k.clone(), v.replace("${OWO_HOME}", &owo_home_raw));
     }
@@ -396,6 +479,11 @@ pub fn render_component_plist(
     } else {
         "<false/>"
     };
+    let abandon_process_group_xml = if is_updater {
+        "  <key>AbandonProcessGroup</key>\n  <true/>\n"
+    } else {
+        ""
+    };
 
     Ok(format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -414,7 +502,7 @@ pub fn render_component_plist(
   {keep_alive}
   <key>RunAtLoad</key>
   {run_at_load}
-  <key>ProcessType</key>
+{abandon_process_group_xml}  <key>ProcessType</key>
   <string>Background</string>
 </dict>
 </plist>
@@ -465,6 +553,7 @@ pub fn execute_daemon_with_roots(
             let mut loaded = None;
 
             if !dry_run {
+                runner.check_host_write(&env.plist_dir)?;
                 ensure_external_dir(&env.plist_dir)?;
                 // Write canonical `dev.owo.owod.plist` first so a write failure never orphans
                 // legacy plists.
@@ -490,7 +579,9 @@ pub fn execute_daemon_with_roots(
                     }
                 }
 
-                // (b) Bootstrap (or reload if already loaded) `dev.owo.owod`.
+                // (b) Prepare `0700` socket parent dir and clear any stale `ECONNREFUSED` socket
+                // before `launchd` binds `SockPathName`, then bootstrap/reload `dev.owo.owod`.
+                prepare_owod_socket_for_launchd(&env.socket_path)?;
                 bootstrap_or_reload(
                     runner,
                     &env.domain(),
@@ -894,6 +985,7 @@ fn check_plist_path(
                 .to_owned(),
         )));
     }
+    runner.check_host_write(&env.plist_dir)?;
     write_atomic_0600_external(path, xml.as_bytes(), "plist")?;
     let mut commands_run = Vec::new();
     bootstrap_or_reload(
@@ -940,7 +1032,7 @@ fn find_retired_or_conflicting_plists(
         let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
             continue;
         };
-        if active_labels.contains(stem) {
+        if active_labels.contains(stem) || stem == UPDATER_CHECK_LAUNCHD_LABEL {
             continue;
         }
         let is_legacy_name =
@@ -956,11 +1048,11 @@ fn find_retired_or_conflicting_plists(
                 .is_ok()
             {
                 extracted_label = extract_plist_label(&raw);
-                claims_owo_socket = raw.contains("owod.sock") || raw.contains("broker.sock");
+                claims_owo_socket = plist_claims_owo_socket(&raw);
             }
         }
         if let Some(ref lbl) = extracted_label {
-            if active_labels.contains(lbl) {
+            if active_labels.contains(lbl) || lbl == UPDATER_CHECK_LAUNCHD_LABEL {
                 continue;
             }
         }
@@ -972,6 +1064,60 @@ fn find_retired_or_conflicting_plists(
         }
     }
     Ok(retired)
+}
+
+/// Returns `true` only when a plist declares a `launchd` `SockPathName` entry
+/// claiming `owod.sock` or `broker.sock` (never matching `OWO_CTL_SOCK` environment variables).
+fn plist_claims_owo_socket(xml: &str) -> bool {
+    let mut rest = xml;
+    while let Some(idx) = rest.find("<key>SockPathName</key>") {
+        rest = &rest[idx + "<key>SockPathName</key>".len()..];
+        let Some(open_idx) = rest.find("<string>") else {
+            break;
+        };
+        if rest[..open_idx].contains("<key>") {
+            continue;
+        }
+        let after_open = &rest[open_idx + "<string>".len()..];
+        let Some(close_idx) = after_open.find("</string>") else {
+            break;
+        };
+        let sock_path = after_open[..close_idx].trim();
+        if sock_path.contains("owod.sock") || sock_path.contains("broker.sock") {
+            return true;
+        }
+        rest = &after_open[close_idx + "</string>".len()..];
+    }
+    false
+}
+
+/// Ensures `socket_path.parent()` exists with `0700` permissions and unlinks any stale
+/// `ECONNREFUSED` socket at `socket_path` before `launchd` bootstraps `dev.owo.owod.plist`.
+fn prepare_owod_socket_for_launchd(socket_path: &Path) -> Result<(), RpcError> {
+    reject_traversal(socket_path, "owod socket path")?;
+    if let Some(parent) = socket_path.parent() {
+        ensure_socket_dir(parent).map_err(RpcError::Ctl)?;
+    }
+    if let Some(meta) = check_not_symlink(socket_path)? {
+        if meta.file_type().is_socket()
+            && matches!(
+                UnixStream::connect(socket_path),
+                Err(err) if err.kind() == io::ErrorKind::ConnectionRefused
+            )
+        {
+            match fs::remove_file(socket_path) {
+                Ok(()) => {}
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                Err(err) => {
+                    return Err(io_err(
+                        format!("remove stale socket '{}'", socket_path.display()),
+                        err,
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 fn extract_plist_label(xml: &str) -> Option<String> {
@@ -997,6 +1143,13 @@ fn derive_prefix_from_bin(bin_path: &Path) -> Option<PathBuf> {
 pub fn run_daemon_cli<W: Write>(args: &[String], stdout: &mut W) -> Result<(), RpcError> {
     let action = parse_daemon_args(args)?;
     let env = DaemonEnv::from_system_env()?;
+    if !matches!(action, DaemonAction::Install { dry_run: true }) {
+        check_launchd_allowed(
+            &env.plist_dir,
+            std::env::var_os(OWO_LAUNCHCTL_ENV).as_deref(),
+            std::env::var_os("HOME").as_deref(),
+        )?;
+    }
     let mut runner = SystemLaunchctlRunner;
     let report = execute_daemon(&action, &env, &mut runner)?;
     write_pretty_json(stdout, &report.to_json_value())

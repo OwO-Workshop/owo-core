@@ -1,28 +1,35 @@
+mod common;
+
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::Write;
 use std::os::unix::fs::{symlink, PermissionsExt};
+use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use owo_cli::daemon_cmd::{
-    check_launch_agent_paths, execute_daemon, execute_daemon_with_roots, parse_daemon_args,
-    render_component_plist, render_owod_plist, resolve_launchd_path, CommandOutput, DaemonAction,
-    DaemonEnv, LaunchctlRunner, LEGACY_CONTROL_UI_LABEL, OWOD_LAUNCHD_LABEL,
+    check_launch_agent_paths, check_launchctl_env, check_launchd_allowed,
+    execute_daemon_with_roots, parse_daemon_args, render_component_plist, render_owod_plist,
+    resolve_launchd_path, CommandOutput, DaemonAction, DaemonEnv, LaunchctlRunner,
+    SystemLaunchctlRunner, LEGACY_CONTROL_UI_LABEL, OWOD_LAUNCHD_LABEL,
+    UPDATER_CHECK_LAUNCHD_LABEL, UPDATER_LAUNCHD_LABEL,
 };
 use owo_cli::doctor_backup::{
-    discover_component_dbs, discover_component_manifests, discover_component_manifests_in_roots,
-    execute_backup, execute_restore, run_doctor, run_doctor_with_options, run_doctor_with_roots,
-    DoctorOptions, ManifestDiscoveryRoots,
+    default_manifest_discovery_roots, discover_component_dbs, discover_component_manifests,
+    discover_component_manifests_in_roots, execute_backup, execute_restore, run_doctor_with_roots,
+    ManifestDiscoveryRoots,
 };
 use owo_cli::lifecycle::{
-    execute_offline_rollback, execute_update_from_dir, parse_rollback_args, parse_update_args,
+    execute_offline_rollback, execute_update_from_dir, execute_update_from_dir_with_restarter,
+    extract_hub_identity, is_new_hub_identity, parse_rollback_args, parse_update_args,
     read_db_versions_file, read_sqlite_header_user_version, write_db_versions_file,
-    DbVersionRecord, HealthChecker, HealthProbe, PollClock, RollbackOptions, SocketHealthChecker,
-    UpdateOptions, DB_VERSIONS_FILENAME, DEFAULT_UPDATE_HEALTH_TIMEOUT_MS, SQLITE_MAGIC,
+    DbVersionRecord, HealthChecker, HealthProbe, HubIdentity, HubRestarter, PollClock,
+    RollbackOptions, SocketHealthChecker, UpdateOptions, DB_VERSIONS_FILENAME,
+    DEFAULT_UPDATE_HEALTH_TIMEOUT_MS, SQLITE_MAGIC,
 };
 use owo_cli::{parse_route, Route, LOCAL_BOOTSTRAP_COMMANDS};
 use owo_ctl::{
@@ -137,21 +144,19 @@ fn assert_test_root(path: &Path) -> TestResult {
     }
 }
 
-/// The only way tests spawn the `owo` binary. HOME is pinned to a test temp dir with no
-/// `Library/LaunchAgents`, so the binary finds no plist to rewrite. Its `launchctl` calls would
-/// still target the live uid, so a spawned binary must never see an installed plist.
+/// The only way general tests in this file spawn the `owo` binary: delegates to the shared
+/// sandbox (`HOME`, `OWO_HOME`, `TMPDIR`, `OWO_LAUNCHCTL=forbid`, cleared prefix/socket envs)
+/// and additionally rejects pre-existing `Library/LaunchAgents`.
 fn owo_cmd(home: &Path) -> Result<std::process::Command, Box<dyn std::error::Error>> {
     assert_test_root(home)?;
     if home.join("Library").join("LaunchAgents").exists() {
         return Err(format!(
-            "'{}' has Library/LaunchAgents; a spawned owo would run real launchctl against it",
+            "'{}' has Library/LaunchAgents; use common::sandboxed_owo_cmd explicitly for forbid-guard tests",
             home.display()
         )
         .into());
     }
-    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_owo"));
-    cmd.env("HOME", home);
-    Ok(cmd)
+    common::sandboxed_owo_cmd(home, &home.join("owo-home"))
 }
 
 /// Checks a test `DaemonEnv` writes plists only under a test temp dir.
@@ -183,6 +188,14 @@ impl LaunchctlRunner for FakeLaunchctl {
             stdout: String::new(),
             stderr: String::new(),
         }))
+    }
+
+    fn check_host_write(&self, plist_dir: &Path) -> Result<(), owo_cli::rpc_client::RpcError> {
+        assert_test_root(plist_dir).map_err(|err| {
+            owo_cli::rpc_client::RpcError::Protocol(format!(
+                "FakeLaunchctl refused plist dir outside test root: {err}"
+            ))
+        })
     }
 }
 
@@ -345,10 +358,12 @@ fn daemon_lifecycle_install_start_stop_restart_status_and_legacy_cleanup() -> Te
     assert!(xml.contains(&format!("<string>{}</string>", env.socket_path.display())));
     assert!(xml.contains("<key>SockPathMode</key>\n      <integer>384</integer>"));
 
+    let roots = common::isolated_roots(&owo_home, None);
     let mut dry_runner = FakeLaunchctl::new(Vec::new());
-    let dry_report = execute_daemon(
+    let dry_report = execute_daemon_with_roots(
         &DaemonAction::Install { dry_run: true },
         &env,
+        &roots,
         &mut dry_runner,
     )?;
     assert!(dry_report.dry_run);
@@ -370,8 +385,12 @@ fn daemon_lifecycle_install_start_stop_restart_status_and_legacy_cleanup() -> Te
             stderr: String::new(),
         },
     ]);
-    let install_report =
-        execute_daemon(&DaemonAction::Install { dry_run: false }, &env, &mut runner)?;
+    let install_report = execute_daemon_with_roots(
+        &DaemonAction::Install { dry_run: false },
+        &env,
+        &roots,
+        &mut runner,
+    )?;
     assert!(install_report.plist_installed);
     assert!(install_report.legacy_removed);
     assert_eq!(install_report.loaded, Some(true));
@@ -401,7 +420,8 @@ fn daemon_lifecycle_install_start_stop_restart_status_and_legacy_cleanup() -> Te
 
     // Start -> bootstrap gui/501 <plist>
     let mut start_runner = FakeLaunchctl::new(Vec::new());
-    let start_report = execute_daemon(&DaemonAction::Start, &env, &mut start_runner)?;
+    let start_report =
+        execute_daemon_with_roots(&DaemonAction::Start, &env, &roots, &mut start_runner)?;
     assert_eq!(start_report.loaded, Some(true));
     assert_eq!(
         start_runner.calls,
@@ -414,7 +434,7 @@ fn daemon_lifecycle_install_start_stop_restart_status_and_legacy_cleanup() -> Te
 
     // Restart -> kickstart -k gui/501/dev.owo.owod
     let mut restart_runner = FakeLaunchctl::new(Vec::new());
-    let _ = execute_daemon(&DaemonAction::Restart, &env, &mut restart_runner)?;
+    let _ = execute_daemon_with_roots(&DaemonAction::Restart, &env, &roots, &mut restart_runner)?;
     assert_eq!(
         restart_runner.calls,
         vec![vec![
@@ -430,13 +450,15 @@ fn daemon_lifecycle_install_start_stop_restart_status_and_legacy_cleanup() -> Te
         stdout: "state = running\n".to_owned(),
         stderr: String::new(),
     }]);
-    let status_report = execute_daemon(&DaemonAction::Status, &env, &mut status_runner)?;
+    let status_report =
+        execute_daemon_with_roots(&DaemonAction::Status, &env, &roots, &mut status_runner)?;
     assert_eq!(status_report.loaded, Some(true));
     assert!(status_report.plist_installed);
 
     // Stop -> bootout gui/501/dev.owo.owod
     let mut stop_runner = FakeLaunchctl::new(Vec::new());
-    let stop_report = execute_daemon(&DaemonAction::Stop, &env, &mut stop_runner)?;
+    let stop_report =
+        execute_daemon_with_roots(&DaemonAction::Stop, &env, &roots, &mut stop_runner)?;
     assert_eq!(stop_report.loaded, Some(false));
     assert_eq!(
         stop_runner.calls,
@@ -514,9 +536,14 @@ fn update_from_dir_swaps_atomically_and_auto_rolls_back_on_health_timeout_or_fai
         release_id: Some("v2-unhealthy".to_owned()),
     };
     let mut clock_unhealthy = FakeClock::new();
-    let mut health_unhealthy = ScriptedHealth::new(vec![HealthProbe::Unhealthy {
-        reason: "daemon reported unhealthy".to_owned(),
-    }]);
+    let mut health_unhealthy = ScriptedHealth::new(vec![
+        HealthProbe::Pending {
+            reason: "pre-update offline".to_owned(),
+        },
+        HealthProbe::Unhealthy {
+            reason: "daemon reported unhealthy".to_owned(),
+        },
+    ]);
     let report_unhealthy = execute_update_from_dir(
         &owo_home,
         &opts_unhealthy,
@@ -525,7 +552,8 @@ fn update_from_dir_swaps_atomically_and_auto_rolls_back_on_health_timeout_or_fai
     )?;
     assert!(!report_unhealthy.ok);
     assert!(report_unhealthy.rolled_back);
-    assert_eq!(health_unhealthy.calls, 1);
+    // 1 pre-update identity probe + 1 post-update immediate Unhealthy probe.
+    assert_eq!(health_unhealthy.calls, 2);
     assert_eq!(fs::read_link(&current_link)?, PathBuf::from("v1-baseline"));
 
     // Case 3: Pending -> Healthy within <= 5s commits releases/current -> v2-good with 0700 perms.
@@ -872,15 +900,16 @@ fn doctor_detects_and_fixes_layout_permissions_and_component_probes() -> TestRes
     )?;
 
     let sock_path = owo_home.join("global/run/owod.sock");
+    let roots = common::isolated_roots(&owo_home, None);
 
     // Without --fix: reports failures (missing dirs, loose perms).
-    let before = run_doctor(&owo_home, &sock_path, false)?;
+    let before = run_doctor_with_roots(&roots, &sock_path, false, false)?;
     assert!(!before.ok);
     assert!(before.failed_count > 0);
     assert_eq!(before.components_scanned, 1);
 
     // With --fix: creates missing layout dirs at 0700 and tightens buddy.db to 0600.
-    let fixed = run_doctor(&owo_home, &sock_path, true)?;
+    let fixed = run_doctor_with_roots(&roots, &sock_path, true, false)?;
     assert!(fixed.ok, "doctor --fix failed: {:?}", fixed.checks);
     assert!(fixed.fixed_count > 0);
     assert_eq!(
@@ -896,7 +925,7 @@ fn doctor_detects_and_fixes_layout_permissions_and_component_probes() -> TestRes
     );
 
     // Re-running without --fix is now clean.
-    let after = run_doctor(&owo_home, &sock_path, false)?;
+    let after = run_doctor_with_roots(&roots, &sock_path, false, false)?;
     assert!(after.ok);
     assert_eq!(after.failed_count, 0);
 
@@ -1128,7 +1157,8 @@ fn doctor_restore_daemon_and_update_refuse_symlinks_and_tampered_manifests() -> 
     symlink(&outside, synth_dir.join("synth.db"))?;
 
     let sock_path = owo_home.join("global/run/owod.sock");
-    let doc = run_doctor(&owo_home, &sock_path, true)?;
+    let roots = common::isolated_roots(&owo_home, None);
+    let doc = run_doctor_with_roots(&roots, &sock_path, true, false)?;
     assert!(!doc.ok);
     // Outside file mode must NOT have been mutated via symlink.
     assert_eq!(
@@ -1177,7 +1207,13 @@ fn doctor_restore_daemon_and_update_refuse_symlinks_and_tampered_manifests() -> 
         path: "/usr/bin:/bin".to_owned(),
     })?;
     let mut runner = FakeLaunchctl::new(Vec::new());
-    assert!(execute_daemon(&DaemonAction::Install { dry_run: false }, &env, &mut runner).is_err());
+    assert!(execute_daemon_with_roots(
+        &DaemonAction::Install { dry_run: false },
+        &env,
+        &roots,
+        &mut runner
+    )
+    .is_err());
 
     // 4. Update refuses symlink inside --from-dir and non-symlink releases/current.
     let staged = tmp.path().join("staged-sym");
@@ -1419,6 +1455,9 @@ fn review_ratchet_failed_update_quarantined_and_double_rollback_never_rolls_forw
     let mut clock = FakeClock::new();
     let mut health = ScriptedHealth::new(vec![
         HealthProbe::Pending {
+            reason: "pre-offline".to_owned(),
+        },
+        HealthProbe::Pending {
             reason: "p1".to_owned(),
         },
         HealthProbe::Pending {
@@ -1431,8 +1470,8 @@ fn review_ratchet_failed_update_quarantined_and_double_rollback_never_rolls_forw
     let report = execute_update_from_dir(&owo_home, &opts, &mut health, &mut clock)?;
     assert!(!report.ok);
     assert!(report.rolled_back);
-    // Poll loop must stop at 500ms without invoking a 3rd probe after the deadline.
-    assert_eq!(health.calls, 2);
+    // 1 pre-update probe + 2 post-update probes; poll loop stops at 500ms without a 3rd post probe.
+    assert_eq!(health.calls, 3);
     assert_eq!(
         fs::read_link(releases_dir.join("current"))?,
         PathBuf::from("2026-03-v3")
@@ -1489,7 +1528,8 @@ fn review_ratchet_doctor_intermediate_symlink_backup_wal_and_duplicate_manifests
     symlink(&outside, owo_home.join("global"))?;
 
     let sock = owo_home.join("global/run/owod.sock");
-    let doc = run_doctor(&owo_home, &sock, true)?;
+    let roots = common::isolated_roots(&owo_home, None);
+    let doc = run_doctor_with_roots(&roots, &sock, true, false)?;
     assert!(!doc.ok);
     assert!(
         !outside.join("db").exists(),
@@ -1529,7 +1569,7 @@ fn review_ratchet_doctor_intermediate_symlink_backup_wal_and_duplicate_manifests
     fs::create_dir_all(owo_home.join("products/synth"))?;
     symlink(&outside, owo_home.join("products/synth/data"))?;
 
-    let doc2 = run_doctor(&owo_home, &sock, true)?;
+    let doc2 = run_doctor_with_roots(&roots, &sock, true, false)?;
     assert!(!doc2.ok);
     assert_eq!(
         fs::symlink_metadata(&outside_db)?.permissions().mode() & 0o777,
@@ -1570,7 +1610,8 @@ fn doctor_fix_fails_closed_on_group_and_world_writable_dirs_and_files() -> TestR
     let sock_path = owo_home.join("global/run/owod.sock");
 
     // Bootstrap a clean 0700 layout first.
-    let init = run_doctor(&owo_home, &sock_path, true)?;
+    let roots = common::isolated_roots(&owo_home, None);
+    let init = run_doctor_with_roots(&roots, &sock_path, true, false)?;
     assert!(init.ok, "initial doctor --fix failed: {:?}", init.checks);
 
     // Seed global DB and component DB.
@@ -1620,7 +1661,7 @@ fn doctor_fix_fails_closed_on_group_and_world_writable_dirs_and_files() -> TestR
 
     // Both `owo doctor` and `owo doctor --fix` must refuse to chmod and report failed + hint.
     for fix_flag in [false, true] {
-        let report = run_doctor(&owo_home, &sock_path, fix_flag)?;
+        let report = run_doctor_with_roots(&roots, &sock_path, fix_flag, false)?;
         assert!(
             !report.ok,
             "doctor (fix={fix_flag}) must fail when group/world-writable paths exist"
@@ -1776,15 +1817,8 @@ fn doctor_real_workspace_manifests_align_prefix_and_authd_paths_and_strict_mode(
     let sock_path = owo_home.join("global/run/owod.sock");
 
     // Non-strict doctor passes with all 6 manifests; socket.owod is warn because owod is offline.
-    let report = run_doctor_with_options(
-        &owo_home,
-        &sock_path,
-        DoctorOptions {
-            fix: false,
-            strict: false,
-            prefix: Some(prefix.clone()),
-        },
-    )?;
+    let prefix_roots = common::isolated_roots(&owo_home, Some(prefix.clone()));
+    let report = run_doctor_with_roots(&prefix_roots, &sock_path, false, false)?;
     assert!(
         report.ok,
         "non-strict doctor should pass with prefix & real DBs, failed checks: {:?}",
@@ -1831,15 +1865,7 @@ fn doctor_real_workspace_manifests_align_prefix_and_authd_paths_and_strict_mode(
     }
 
     // Strict mode fails when socket.owod returns warn (daemon offline).
-    let strict_offline = run_doctor_with_options(
-        &owo_home,
-        &sock_path,
-        DoctorOptions {
-            fix: false,
-            strict: true,
-            prefix: Some(prefix.clone()),
-        },
-    )?;
+    let strict_offline = run_doctor_with_roots(&prefix_roots, &sock_path, false, true)?;
     assert!(!strict_offline.ok);
     assert!(strict_offline.strict_mode);
     assert!(strict_offline.warn_count >= 1);
@@ -1880,15 +1906,7 @@ fn doctor_real_workspace_manifests_align_prefix_and_authd_paths_and_strict_mode(
 
     // Removing a required prefix binary fails the prefix-resolved path_exists check.
     fs::remove_file(libexec.join("owo-stats"))?;
-    let missing_bin_report = run_doctor_with_options(
-        &owo_home,
-        &sock_path,
-        DoctorOptions {
-            fix: false,
-            strict: false,
-            prefix: Some(prefix),
-        },
-    )?;
+    let missing_bin_report = run_doctor_with_roots(&prefix_roots, &sock_path, false, false)?;
     assert!(!missing_bin_report.ok);
     let stats_check = missing_bin_report
         .checks
@@ -2226,6 +2244,7 @@ fn multi_root_manifest_discovery_and_declarative_launchagent_bootstrap() -> Test
         install_prefix: Some(prefix.clone()),
         owo_home: owo_home.clone(),
         app_bundle_dirs: vec![mock_apps.clone()],
+        legacy_toml_path: None,
     };
     let manifests = discover_component_manifests_in_roots(&roots)?;
     assert_eq!(manifests.len(), 3);
@@ -2407,6 +2426,7 @@ fn multi_root_manifest_discovery_and_declarative_launchagent_bootstrap() -> Test
             install_prefix: None,
             owo_home: bad_home,
             app_bundle_dirs: Vec::new(),
+            legacy_toml_path: None,
         })
         .is_err()
     );
@@ -2430,6 +2450,7 @@ fn multi_root_manifest_discovery_and_declarative_launchagent_bootstrap() -> Test
             install_prefix: None,
             owo_home: trav_home,
             app_bundle_dirs: Vec::new(),
+            legacy_toml_path: None,
         })
         .is_err()
     );
@@ -2752,6 +2773,7 @@ fn launchd_path_fixture(
         install_prefix: Some(tmp.path().join("prefix")),
         owo_home: owo_home.clone(),
         app_bundle_dirs: Vec::new(),
+        legacy_toml_path: None,
     };
     Ok((owo_home, roots))
 }
@@ -2843,6 +2865,7 @@ fn install_reloads_an_already_loaded_agent_so_the_new_plist_applies() -> TestRes
         install_prefix: None,
         owo_home: owo_home.clone(),
         app_bundle_dirs: Vec::new(),
+        legacy_toml_path: None,
     };
     let loaded = CommandOutput {
         exit_code: 5,
@@ -2967,7 +2990,9 @@ fn doctor_flags_installed_plists_without_path_and_fix_rerenders_them() -> TestRe
     assert_eq!(fs::read_to_string(&authd_plist)?, stale);
 
     // The CLI merges these checks into the report, which then fails.
-    let mut report = run_doctor(&owo_home, &owo_home.join("global/run/owod.sock"), false)?;
+    let doc_roots = common::isolated_roots(&owo_home, None);
+    let mut report =
+        run_doctor_with_roots(&doc_roots, &owo_home.join("global/run/owod.sock"), false, false)?;
     let failed_before = report.failed_count;
     report.push_checks(checks);
     assert_eq!(report.failed_count, failed_before + 1);
@@ -3099,6 +3124,7 @@ fn doctor_mux_app_bundle_probe_passes_when_installed_and_fails_with_bundle_hint_
         install_prefix: Some(prefix.clone()),
         owo_home: owo_home.clone(),
         app_bundle_dirs: vec![home.join("Applications")],
+        legacy_toml_path: None,
     };
     let missing_report = run_doctor_with_roots(&isolated_roots, &sock_path, false, false)?;
     assert!(!missing_report.ok);
@@ -3155,6 +3181,7 @@ fn doctor_mux_app_bundle_probe_passes_when_installed_and_fails_with_bundle_hint_
         install_prefix: Some(prefix.clone()),
         owo_home: owo_home.clone(),
         app_bundle_dirs: Vec::new(),
+        legacy_toml_path: None,
     };
     let prefix_apps_bin = prefix.join("Applications/OwO Mux.app/Contents/MacOS/owo-mux");
     fs::create_dir_all(prefix_apps_bin.parent().ok_or("missing parent")?)?;
@@ -3217,23 +3244,766 @@ fn doctor_mux_app_bundle_probe_passes_when_installed_and_fails_with_bundle_hint_
 
 #[test]
 fn every_owo_binary_spawn_goes_through_the_temp_home_guard() -> TestResult {
-    let src = include_str!("lifecycle_offline.rs");
-    let direct = concat!("Command::new(env!(\"CARGO_BIN", "_EXE_owo\"))");
-    let by_var = concat!("Command::new(", "bin)");
-    assert_eq!(
-        src.matches(direct).count(),
-        1,
-        "only owo_cmd may spawn the owo binary"
+    // Scan EVERY test file under `crates/owo-cli/tests/` (excluding `common/mod.rs`) to prove
+    // zero unsandboxed `Command::new(...)` spawns of `owo`, `owod`, or `owo-*` exist.
+    let tests_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests");
+    let mut scanned = 0usize;
+    let mut all_violations = Vec::new();
+    for entry_res in fs::read_dir(&tests_dir)? {
+        let entry = entry_res?;
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("rs") {
+            continue;
+        }
+        scanned += 1;
+        let content = fs::read_to_string(&path)?;
+        for (line_no, line) in common::find_unsandboxed_owo_spawns(&content) {
+            all_violations.push(format!("{}:{line_no}: {line}", path.display()));
+        }
+    }
+    assert!(scanned >= 4, "expected to scan all owo-cli integration test files");
+    assert!(
+        all_violations.is_empty(),
+        "unsandboxed Command::new spawns found under crates/owo-cli/tests:\n{}",
+        all_violations.join("\n")
     );
+
+    // Negative test: prove the enforcement scanner catches deliberately unsandboxed spawns.
+    let bad_snippet = [
+        concat!("let _ = Command", "::new(env!(\"CARGO_BIN", "_EXE_owo\")).output();"),
+        concat!("let _ = Command", "::new(", "owo_bin).output();"),
+        concat!("let _ = Command", "::new(\"owod\").output();"),
+        concat!("let _ = Command", "::new(\"owo-mux\").output();"),
+        concat!("let _ = Command", "::new(\"/usr/bin/true\").output();"),
+    ]
+    .join("\n");
+    let caught = common::find_unsandboxed_owo_spawns(&bad_snippet);
     assert_eq!(
-        src.matches(by_var).count(),
-        0,
-        "spawn owo via owo_cmd(tmp.path())"
+        caught.len(),
+        4,
+        "expected scanner to catch all 4 unsandboxed OwO spawns (and allow /usr/bin/true), got: {caught:?}"
     );
+
     assert!(owo_cmd(Path::new("/")).is_err());
     let tmp = TempTestDir::new("guard")?;
     fs::create_dir_all(tmp.path().join("Library/LaunchAgents"))?;
     assert!(owo_cmd(tmp.path()).is_err());
     assert!(owo_cmd(Path::new("/tmp/owolife-x/../../Users")).is_err());
+    Ok(())
+}
+
+#[test]
+fn host_safety_guard_forbids_launchctl_and_out_of_home_plist_writes() -> TestResult {
+    // 1. Pure OWO_LAUNCHCTL policy checks (fail-closed on forbid and unknown values).
+    assert!(check_launchctl_env(None).is_ok());
+    assert!(check_launchctl_env(Some(OsStr::new(""))).is_ok());
+    assert!(check_launchctl_env(Some(OsStr::new("forbid"))).is_err());
+    assert!(check_launchctl_env(Some(OsStr::new("unexpected"))).is_err());
+
+    // 2. Pure plist_dir-under-HOME guard checks.
+    let tmp = TempTestDir::new("host-guard")?;
+    let fake_home = tmp.path().join("home");
+    let inside_plist_dir = fake_home.join("Library/LaunchAgents");
+    let outside_plist_dir = tmp.path().join("outside/LaunchAgents");
+    fs::create_dir_all(&inside_plist_dir)?;
+    fs::create_dir_all(&outside_plist_dir)?;
+
+    assert!(check_launchd_allowed(&inside_plist_dir, None, Some(fake_home.as_os_str())).is_ok());
+    assert!(check_launchd_allowed(
+        &inside_plist_dir,
+        Some(OsStr::new("forbid")),
+        Some(fake_home.as_os_str())
+    )
+    .is_err());
+    assert!(check_launchd_allowed(&outside_plist_dir, None, Some(fake_home.as_os_str())).is_err());
+    assert!(check_launchd_allowed(&inside_plist_dir, None, None).is_err());
+    assert!(check_launchd_allowed(&inside_plist_dir, None, Some(OsStr::new("relative"))).is_err());
+
+    // 3. SystemLaunchctlRunner + execute_daemon_with_roots fails closed before writing any plist
+    //    when plist_dir is outside the process's HOME.
+    let owo_home = fake_home.join(".owo");
+    setup_base_owo_home(&owo_home)?;
+    let env_outside = guarded(DaemonEnv {
+        owo_home: owo_home.clone(),
+        plist_dir: outside_plist_dir.clone(),
+        uid: 501,
+        owod_bin: owo_home.join("global/releases/current/owod"),
+        socket_path: owo_home.join("global/run/owod.sock"),
+        label: OWOD_LAUNCHD_LABEL.to_owned(),
+        path: "/usr/bin:/bin".to_owned(),
+    })?;
+    let roots = common::isolated_roots(&owo_home, None);
+    let mut sys_runner = SystemLaunchctlRunner;
+    let err = execute_daemon_with_roots(
+        &DaemonAction::Install { dry_run: false },
+        &env_outside,
+        &roots,
+        &mut sys_runner,
+    );
+    assert!(
+        err.is_err(),
+        "SystemLaunchctlRunner must refuse plist_dir outside process HOME"
+    );
+    assert!(
+        !outside_plist_dir.join("dev.owo.owod.plist").exists(),
+        "refused install must write zero plist files"
+    );
+
+    // 4. Real CLI binary under OWO_LAUNCHCTL=forbid: `owo daemon install` errors and writes nothing.
+    let sock_path = owo_home.join("global/run/owod.sock");
+    let install_out = common::sandboxed_owo_cmd(&fake_home, &owo_home)?
+        .args(["daemon", "install"])
+        .env("OWO_CTL_SOCK", &sock_path)
+        .output()?;
+    assert!(
+        !install_out.status.success(),
+        "owo daemon install under OWO_LAUNCHCTL=forbid must exit non-zero"
+    );
+    assert!(
+        !inside_plist_dir.join("dev.owo.owod.plist").exists(),
+        "owo daemon install under OWO_LAUNCHCTL=forbid must write zero plists"
+    );
+
+    // 5. Real CLI binary under OWO_LAUNCHCTL=forbid: `owo doctor --fix` with a stale plist missing
+    //    PATH errors and leaves the plist bytes and mtime untouched.
+    let env_inside = DaemonEnv {
+        owo_home: owo_home.clone(),
+        plist_dir: inside_plist_dir.clone(),
+        uid: 501,
+        owod_bin: owo_home.join("global/releases/current/owod"),
+        socket_path: sock_path.clone(),
+        label: OWOD_LAUNCHD_LABEL.to_owned(),
+        path: "/usr/bin:/bin".to_owned(),
+    };
+    let rendered = render_owod_plist(&env_inside)?;
+    let stale_xml = rendered.replacen("    <key>PATH</key>\n    <string>/usr/bin:/bin</string>\n", "", 1);
+    assert!(!stale_xml.contains("<key>PATH</key>"));
+    let installed_plist = inside_plist_dir.join("dev.owo.owod.plist");
+    fs::write(&installed_plist, &stale_xml)?;
+    let mtime_before = fs::symlink_metadata(&installed_plist)?.modified()?;
+
+    let doctor_out = common::sandboxed_owo_cmd(&fake_home, &owo_home)?
+        .args(["doctor", "--fix"])
+        .env("OWO_CTL_SOCK", &sock_path)
+        .env("PATH", "/usr/bin:/bin")
+        .output()?;
+    assert!(
+        !doctor_out.status.success(),
+        "owo doctor --fix with stale plist under OWO_LAUNCHCTL=forbid must fail closed: stdout={}",
+        String::from_utf8_lossy(&doctor_out.stdout)
+    );
+    assert_eq!(
+        fs::read_to_string(&installed_plist)?,
+        stale_xml,
+        "owo doctor --fix under OWO_LAUNCHCTL=forbid must not rewrite plist"
+    );
+    assert_eq!(
+        fs::symlink_metadata(&installed_plist)?.modified()?,
+        mtime_before,
+        "owo doctor --fix under OWO_LAUNCHCTL=forbid must not touch plist mtime"
+    );
+
+    // 6. Explicit test roots with legacy_toml_path: None never touch or report legacy owo.toml.
+    let legacy_toml = fake_home.join(".config/owo/owo.toml");
+    fs::create_dir_all(legacy_toml.parent().ok_or("missing parent")?)?;
+    fs::write(&legacy_toml, "display_mode = \"boring\"\n")?;
+    let doc_without_legacy = run_doctor_with_roots(&roots, &sock_path, false, false)?;
+    assert!(
+        !doc_without_legacy
+            .checks
+            .iter()
+            .any(|c| c.id.starts_with("legacy.owo_toml")),
+        "run_doctor_with_roots with legacy_toml_path: None must never inspect owo.toml"
+    );
+    let mut roots_with_legacy = roots;
+    roots_with_legacy.legacy_toml_path = Some(legacy_toml);
+    let doc_with_legacy = run_doctor_with_roots(&roots_with_legacy, &sock_path, false, false)?;
+    assert!(
+        doc_with_legacy
+            .checks
+            .iter()
+            .any(|c| c.id == "legacy.owo_toml"),
+        "explicit legacy_toml_path: Some(...) must be inspected by run_doctor_with_roots"
+    );
+
+    Ok(())
+}
+
+#[test]
+fn resolve_install_prefix_keeps_stable_releases_current_symlink_path() -> TestResult {
+    let tmp = TempTestDir::new("stable-current")?;
+    let owo_home = tmp.path().join("owo-home");
+    setup_base_owo_home(&owo_home)?;
+
+    let releases_dir = owo_home.join("global/releases");
+    let rev_dir = releases_dir.join("rev-2026-12-15-abc");
+    let comp_dir = rev_dir.join("share/owo/components");
+    fs::create_dir_all(&comp_dir)?;
+    fs::set_permissions(&comp_dir, fs::Permissions::from_mode(0o700))?;
+    let ptyd_manifest = comp_dir.join("ptyd.json");
+    fs::write(
+        &ptyd_manifest,
+        serde_json::to_vec_pretty(&json!({
+            "schema_version": 2,
+            "service_id": "ptyd",
+            "version": "2.0.0",
+            "launch": {
+                "label": "dev.owo.ptyd",
+                "bin_rel": "libexec/owo-ptyd",
+                "keep_alive": true
+            }
+        }))?,
+    )?;
+    fs::set_permissions(&ptyd_manifest, fs::Permissions::from_mode(0o600))?;
+    let current_link = releases_dir.join("current");
+    symlink("rev-2026-12-15-abc", &current_link)?;
+
+    // Explicitly pass None for explicit_prefix when OWO_PREFIX isn't overriding:
+    // default_manifest_discovery_roots must return `releases/current`, NOT `rev-2026-12-15-abc`.
+    let roots = if std::env::var_os("OWO_PREFIX").filter(|v| !v.is_empty()).is_some() {
+        common::isolated_roots(&owo_home, Some(current_link.clone()))
+    } else {
+        let mut discovered = default_manifest_discovery_roots(&owo_home, None)?;
+        assert_eq!(
+            discovered.install_prefix.as_deref(),
+            Some(current_link.as_path()),
+            "resolve_install_prefix_opt must return stable releases/current rather than dereferenced <rev>"
+        );
+        discovered.app_bundle_dirs.clear();
+        discovered.legacy_toml_path = None;
+        discovered
+    };
+
+    let plist_dir = tmp.path().join("LaunchAgents");
+    fs::create_dir_all(&plist_dir)?;
+    let env = guarded(DaemonEnv {
+        owo_home: owo_home.clone(),
+        plist_dir: plist_dir.clone(),
+        uid: 501,
+        owod_bin: current_link.join("owod"),
+        socket_path: owo_home.join("global/run/owod.sock"),
+        label: OWOD_LAUNCHD_LABEL.to_owned(),
+        path: "/usr/bin:/bin".to_owned(),
+    })?;
+    let mut runner = FakeLaunchctl::new(Vec::new());
+    let report = execute_daemon_with_roots(
+        &DaemonAction::Install { dry_run: false },
+        &env,
+        &roots,
+        &mut runner,
+    )?;
+    assert_eq!(report.component_plists.len(), 1);
+    let ptyd_plist = fs::read_to_string(plist_dir.join("dev.owo.ptyd.plist"))?;
+    assert!(
+        ptyd_plist.contains(&current_link.join("libexec/owo-ptyd").display().to_string()),
+        "component LaunchAgent must point at stable releases/current, got:\n{ptyd_plist}"
+    );
+    assert!(
+        !ptyd_plist.contains("rev-2026-12-15-abc"),
+        "component LaunchAgent must NOT pin immutable <rev> path, got:\n{ptyd_plist}"
+    );
+    Ok(())
+}
+
+#[test]
+fn daemon_install_preserves_updater_plists_and_prepares_socket_before_bootstrap() -> TestResult {
+    let tmp = TempTestDir::new("updater-and-sock")?;
+    let owo_home = tmp.path().join("owo-home");
+    setup_base_owo_home(&owo_home)?;
+    // Remove global/run to verify install recreates it at 0700 before launchctl bootstrap.
+    let run_dir = owo_home.join("global/run");
+    fs::remove_dir_all(&run_dir)?;
+
+    let prefix = tmp.path().join("prefix");
+    let comp_dir = prefix.join("share/owo/components");
+    fs::create_dir_all(&comp_dir)?;
+    fs::set_permissions(&comp_dir, fs::Permissions::from_mode(0o700))?;
+    let updater_manifest = comp_dir.join("updater.json");
+    fs::write(
+        &updater_manifest,
+        serde_json::to_vec_pretty(&json!({
+            "schema_version": 2,
+            "service_id": "updater",
+            "version": "2.0.0",
+            "executable_rel": "owo-updater",
+            "launch": {
+                "bin_rel": "owo-updater",
+                "label": UPDATER_LAUNCHD_LABEL,
+                "args": [],
+                "keep_alive": true,
+                "on_demand": false
+            }
+        }))?,
+    )?;
+    fs::set_permissions(&updater_manifest, fs::Permissions::from_mode(0o600))?;
+
+    let plist_dir = tmp.path().join("LaunchAgents");
+    fs::create_dir_all(&plist_dir)?;
+    let sock_path = run_dir.join("owod.sock");
+
+    // Plant:
+    // 1. dev.owo.updater.check.plist referencing OWO_CTL_SOCK=.../owod.sock (MUST be preserved)
+    // 2. org.example.client.plist referencing OWO_CTL_SOCK=.../owod.sock (MUST be preserved)
+    // 3. org.example.rogue.plist declaring <key>Sockets</key>/<key>SockPathName</key> (MUST be swept)
+    let updater_check_plist = plist_dir.join(format!("{UPDATER_CHECK_LAUNCHD_LABEL}.plist"));
+    fs::write(
+        &updater_check_plist,
+        format!(
+            "<plist><dict><key>Label</key><string>{UPDATER_CHECK_LAUNCHD_LABEL}</string>\
+             <key>EnvironmentVariables</key><dict><key>OWO_CTL_SOCK</key><string>{}</string></dict></dict></plist>",
+            sock_path.display()
+        ),
+    )?;
+    let client_plist = plist_dir.join("org.example.client.plist");
+    fs::write(
+        &client_plist,
+        format!(
+            "<plist><dict><key>Label</key><string>org.example.client</string>\
+             <key>EnvironmentVariables</key><dict><key>OWO_CTL_SOCK</key><string>{}</string></dict></dict></plist>",
+            sock_path.display()
+        ),
+    )?;
+    let rogue_plist = plist_dir.join("org.example.rogue.plist");
+    fs::write(
+        &rogue_plist,
+        format!(
+            "<plist><dict><key>Label</key><string>org.example.rogue</string>\
+             <key>Sockets</key><dict><key>owod</key><dict><key>SockPathName</key><string>{}</string></dict></dict></dict></plist>",
+            sock_path.display()
+        ),
+    )?;
+
+    let env = guarded(DaemonEnv {
+        owo_home: owo_home.clone(),
+        plist_dir: plist_dir.clone(),
+        uid: 501,
+        owod_bin: prefix.join("owod"),
+        socket_path: sock_path.clone(),
+        label: OWOD_LAUNCHD_LABEL.to_owned(),
+        path: "/usr/bin:/bin".to_owned(),
+    })?;
+    let roots = common::isolated_roots(&owo_home, Some(prefix.clone()));
+
+    let mut runner = FakeLaunchctl::new(Vec::new());
+    let report = execute_daemon_with_roots(
+        &DaemonAction::Install { dry_run: false },
+        &env,
+        &roots,
+        &mut runner,
+    )?;
+    assert!(report.plist_installed);
+    assert!(
+        updater_check_plist.exists(),
+        "dev.owo.updater.check.plist must NOT be swept"
+    );
+    assert!(
+        client_plist.exists(),
+        "plist referencing OWO_CTL_SOCK without Sockets/SockPathName must NOT be swept"
+    );
+    assert!(
+        !rogue_plist.exists(),
+        "plist declaring Sockets/SockPathName for owod.sock MUST be swept"
+    );
+
+    // dev.owo.updater.plist must retain AbandonProcessGroup and OWO_UPDATER_EXEC.
+    let updater_xml = fs::read_to_string(plist_dir.join(format!("{UPDATER_LAUNCHD_LABEL}.plist")))?;
+    assert!(
+        updater_xml.contains("<key>AbandonProcessGroup</key>\n  <true/>"),
+        "dev.owo.updater.plist must preserve AbandonProcessGroup=true:\n{updater_xml}"
+    );
+    assert!(
+        updater_xml.contains("<key>OWO_UPDATER_EXEC</key>"),
+        "dev.owo.updater.plist must preserve OWO_UPDATER_EXEC:\n{updater_xml}"
+    );
+    assert!(
+        updater_xml.contains(&prefix.join("owo-updater").display().to_string()),
+        "OWO_UPDATER_EXEC must point to resolved owo-updater binary:\n{updater_xml}"
+    );
+
+    // Socket parent dir was created at 0700 before bootstrap.
+    assert_eq!(
+        fs::symlink_metadata(&run_dir)?.permissions().mode() & 0o777,
+        0o700
+    );
+
+    // Create a stale ECONNREFUSED socket at owod.sock and verify install unlinks it before bootstrap.
+    {
+        let _listener = UnixListener::bind(&sock_path)?;
+    }
+    assert!(
+        fs::symlink_metadata(&sock_path).is_ok(),
+        "expected stale socket file to remain after listener drop"
+    );
+    let mut runner2 = FakeLaunchctl::new(Vec::new());
+    let _ = execute_daemon_with_roots(
+        &DaemonAction::Install { dry_run: false },
+        &env,
+        &roots,
+        &mut runner2,
+    )?;
+    assert!(
+        fs::symlink_metadata(&sock_path).is_err(),
+        "install must unlink ECONNREFUSED stale owod.sock before launchctl bootstrap"
+    );
+
+    // Live listening socket must NOT be unlinked.
+    let _live = UnixListener::bind(&sock_path)?;
+    let mut runner3 = FakeLaunchctl::new(Vec::new());
+    let _ = execute_daemon_with_roots(
+        &DaemonAction::Install { dry_run: false },
+        &env,
+        &roots,
+        &mut runner3,
+    )?;
+    assert!(
+        fs::symlink_metadata(&sock_path).is_ok(),
+        "install must not unlink an actively listening owod.sock"
+    );
+
+    Ok(())
+}
+
+#[test]
+fn update_from_dir_restarts_hub_and_requires_new_pid_and_epoch_before_committing() -> TestResult {
+    // Pure identity helper checks.
+    let pre = HubIdentity {
+        hub_pid: Some(1001),
+        hub_epoch: Some(10),
+    };
+    assert_eq!(
+        extract_hub_identity(&json!({"hub_pid": 1001, "hub_epoch": 10})),
+        Some(pre)
+    );
+    assert!(!is_new_hub_identity(pre, Some(pre)));
+    assert!(!is_new_hub_identity(
+        pre,
+        Some(HubIdentity {
+            hub_pid: Some(1001),
+            hub_epoch: Some(11),
+        })
+    ));
+    assert!(!is_new_hub_identity(
+        pre,
+        Some(HubIdentity {
+            hub_pid: Some(2002),
+            hub_epoch: Some(10),
+        })
+    ));
+    assert!(!is_new_hub_identity(pre, None));
+    assert!(is_new_hub_identity(
+        pre,
+        Some(HubIdentity {
+            hub_pid: Some(2002),
+            hub_epoch: Some(20),
+        })
+    ));
+
+    struct CountingRestarter {
+        calls: usize,
+        fail: bool,
+    }
+    impl HubRestarter for CountingRestarter {
+        fn restart_hub(&mut self) -> Result<(), owo_cli::rpc_client::RpcError> {
+            self.calls += 1;
+            if self.fail {
+                Err(owo_cli::rpc_client::RpcError::Protocol(
+                    "simulated launchd restart failure".to_owned(),
+                ))
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    let tmp = TempTestDir::new("update-identity")?;
+    let owo_home = tmp.path().join("owo-home");
+    setup_base_owo_home(&owo_home)?;
+    let releases_dir = owo_home.join("global/releases");
+    fs::create_dir_all(releases_dir.join("v1"))?;
+    fs::write(releases_dir.join("v1/owod"), b"v1")?;
+    let current_link = releases_dir.join("current");
+    symlink("v1", &current_link)?;
+
+    let src = tmp.path().join("staged");
+    fs::create_dir_all(&src)?;
+    fs::write(src.join("owod"), b"v2")?;
+
+    // Case 1: Pre-update (1001, 10) keeps answering post-update -> MUST time out & auto-rollback!
+    let mut clock1 = FakeClock::new();
+    let mut restarter1 = CountingRestarter {
+        calls: 0,
+        fail: false,
+    };
+    let mut health1 = ScriptedHealth::new(vec![
+        HealthProbe::Healthy {
+            detail: json!({"service": "owod", "hub_pid": 1001, "hub_epoch": 10}),
+        },
+        HealthProbe::Healthy {
+            detail: json!({"service": "owod", "hub_pid": 1001, "hub_epoch": 10}),
+        },
+    ]);
+    let rep1 = execute_update_from_dir_with_restarter(
+        &owo_home,
+        &UpdateOptions {
+            from_dir: src.clone(),
+            timeout_ms: 600,
+            poll_interval_ms: 200,
+            release_id: Some("v2-stale-pid".to_owned()),
+        },
+        &mut health1,
+        &mut restarter1,
+        &mut clock1,
+    )?;
+    assert!(!rep1.ok);
+    assert!(rep1.rolled_back);
+    assert_eq!(fs::read_link(&current_link)?, PathBuf::from("v1"));
+    // 1 initial restart + 1 rollback restart to bring v1 back.
+    assert_eq!(restarter1.calls, 2);
+
+    // Case 2: Restart fails -> immediate auto-rollback without polling.
+    let mut clock2 = FakeClock::new();
+    let mut restarter2 = CountingRestarter {
+        calls: 0,
+        fail: true,
+    };
+    let mut health2 = ScriptedHealth::new(vec![HealthProbe::Healthy {
+        detail: json!({"service": "owod", "hub_pid": 1001, "hub_epoch": 10}),
+    }]);
+    let rep2 = execute_update_from_dir_with_restarter(
+        &owo_home,
+        &UpdateOptions {
+            from_dir: src.clone(),
+            timeout_ms: 600,
+            poll_interval_ms: 200,
+            release_id: Some("v2-restart-err".to_owned()),
+        },
+        &mut health2,
+        &mut restarter2,
+        &mut clock2,
+    )?;
+    assert!(!rep2.ok);
+    assert!(rep2.rolled_back);
+    assert_eq!(restarter2.calls, 1);
+    assert_eq!(health2.calls, 1);
+    assert_eq!(fs::read_link(&current_link)?, PathBuf::from("v1"));
+
+    // Case 3: Pre-update (1001, 10) -> stale (1001, 10) -> NEW (2002, 20) -> commits v2!
+    let mut clock3 = FakeClock::new();
+    let mut restarter3 = CountingRestarter {
+        calls: 0,
+        fail: false,
+    };
+    let mut health3 = ScriptedHealth::new(vec![
+        HealthProbe::Healthy {
+            detail: json!({"service": "owod", "hub_pid": 1001, "hub_epoch": 10}),
+        },
+        HealthProbe::Healthy {
+            detail: json!({"service": "owod", "hub_pid": 1001, "hub_epoch": 10}),
+        },
+        HealthProbe::Healthy {
+            detail: json!({"service": "owod", "hub_pid": 2002, "hub_epoch": 20}),
+        },
+    ]);
+    let rep3 = execute_update_from_dir_with_restarter(
+        &owo_home,
+        &UpdateOptions {
+            from_dir: src,
+            timeout_ms: 1_000,
+            poll_interval_ms: 200,
+            release_id: Some("v2-fresh".to_owned()),
+        },
+        &mut health3,
+        &mut restarter3,
+        &mut clock3,
+    )?;
+    assert!(rep3.ok, "expected fresh (hub_pid, hub_epoch) to succeed: {rep3:?}");
+    assert!(!rep3.rolled_back);
+    assert_eq!(restarter3.calls, 1);
+    assert_eq!(fs::read_link(&current_link)?, PathBuf::from("v2-fresh"));
+    assert_eq!(
+        rep3.health_detail
+            .as_ref()
+            .and_then(|v| v.get("hub_pid"))
+            .and_then(Value::as_u64),
+        Some(2002)
+    );
+    Ok(())
+}
+
+#[test]
+fn doctor_warns_on_missing_sqlite_header_and_fails_explicitly_on_bad_app_bundles() -> TestResult {
+    let tmp = TempTestDir::new("doctor-sqlite-and-bundles")?;
+    let owo_home = tmp.path().join("owo-home");
+    setup_base_owo_home(&owo_home)?;
+    fs::set_permissions(&owo_home, fs::Permissions::from_mode(0o700))?;
+    let sock_path = owo_home.join("global/run/owod.sock");
+
+    // 1. Fresh/Boring install: component declares sqlite_header probe for a DB that doesn't exist yet.
+    write_component_manifest(
+        &owo_home,
+        "buddy.json",
+        &json!({
+            "schema_version": 2,
+            "service_id": "buddy",
+            "version": "2.0.0",
+            "launch": { "bin_rel": "libexec/owo-buddyd" },
+            "doctor": {
+                "checks": [
+                    {
+                        "id": "buddy-db-header",
+                        "kind": "sqlite_header",
+                        "target_rel": "buddy.db",
+                        "fix_hint": "Enable Fun mode to initialize buddy.db"
+                    }
+                ]
+            }
+        }),
+    )?;
+
+    let roots = common::isolated_roots(&owo_home, None);
+    let report = run_doctor_with_roots(&roots, &sock_path, false, false)?;
+    assert!(
+        report.ok,
+        "missing sqlite_header DB on fresh install must warn, not fail: {:?}",
+        report.checks
+    );
+    let hdr_check = report
+        .checks
+        .iter()
+        .find(|c| c.id == "component.buddy.probe.buddy-db-header")
+        .ok_or("missing buddy-db-header check")?;
+    assert_eq!(hdr_check.status, "warn");
+    assert_eq!(
+        hdr_check.fix_hint.as_deref(),
+        Some("Enable Fun mode to initialize buddy.db")
+    );
+    // Strict mode still fails on the warning.
+    let strict_report = run_doctor_with_roots(&roots, &sock_path, false, true)?;
+    assert!(!strict_report.ok);
+
+    // 2. Corrupt existing DB still fails closed.
+    let buddy_dir = owo_home.join("buddy");
+    fs::create_dir_all(&buddy_dir)?;
+    fs::set_permissions(&buddy_dir, fs::Permissions::from_mode(0o700))?;
+    let buddy_db = buddy_dir.join("buddy.db");
+    fs::write(&buddy_db, b"not-a-sqlite-file")?;
+    fs::set_permissions(&buddy_db, fs::Permissions::from_mode(0o600))?;
+    let corrupt_report = run_doctor_with_roots(&roots, &sock_path, false, false)?;
+    assert!(!corrupt_report.ok);
+    let corrupt_hdr = corrupt_report
+        .checks
+        .iter()
+        .find(|c| c.id == "component.buddy.probe.buddy-db-header")
+        .ok_or("missing corrupt buddy-db-header check")?;
+    assert_eq!(corrupt_hdr.status, "failed");
+    fs::remove_file(&buddy_db)?;
+
+    // 3. .app bundle permission & symlink errors emit explicit `failed` checks with offending path + fix_hint.
+    let apps_dir = tmp.path().join("Applications");
+    fs::create_dir_all(&apps_dir)?;
+    fs::set_permissions(&apps_dir, fs::Permissions::from_mode(0o755))?;
+
+    // (a) Group-writable OwO Loose.app/Contents
+    let loose_app = apps_dir.join("OwO Loose.app");
+    let loose_contents = loose_app.join("Contents");
+    fs::create_dir_all(loose_contents.join("Resources"))?;
+    fs::set_permissions(&loose_app, fs::Permissions::from_mode(0o755))?;
+    fs::set_permissions(&loose_contents, fs::Permissions::from_mode(0o775))?;
+
+    // (b) Symlinked OwO Sym.app
+    let decoy = tmp.path().join("decoy");
+    fs::create_dir_all(&decoy)?;
+    let sym_app = apps_dir.join("OwO Sym.app");
+    symlink(&decoy, &sym_app)?;
+
+    // (c) Symlinked owo-component.json inside OwO BadManifest.app
+    let bad_manifest_app = apps_dir.join("OwO BadManifest.app");
+    let bad_manifest_res = bad_manifest_app.join("Contents/Resources");
+    fs::create_dir_all(&bad_manifest_res)?;
+    for d in [
+        &bad_manifest_app,
+        &bad_manifest_app.join("Contents"),
+        &bad_manifest_res,
+    ] {
+        fs::set_permissions(d, fs::Permissions::from_mode(0o755))?;
+    }
+    let outside_json = tmp.path().join("outside.json");
+    fs::write(&outside_json, "{}")?;
+    let sym_manifest = bad_manifest_res.join("owo-component.json");
+    symlink(&outside_json, &sym_manifest)?;
+
+    let bundle_roots = ManifestDiscoveryRoots {
+        install_prefix: None,
+        owo_home: owo_home.clone(),
+        app_bundle_dirs: vec![apps_dir.clone()],
+        legacy_toml_path: None,
+    };
+    let bundle_report = run_doctor_with_roots(&bundle_roots, &sock_path, false, false)?;
+    assert!(!bundle_report.ok);
+
+    let loose_check = bundle_report
+        .checks
+        .iter()
+        .find(|c| c.id == "component.bundle.OwO Loose.app")
+        .ok_or("missing failed check for group-writable OwO Loose.app")?;
+    assert_eq!(loose_check.status, "failed");
+    assert_eq!(
+        loose_check.target.as_deref(),
+        Some(loose_contents.to_string_lossy().as_ref())
+    );
+    assert!(loose_check
+        .fix_hint
+        .as_deref()
+        .is_some_and(|h| h.contains("chmod go-w")));
+
+    let sym_check = bundle_report
+        .checks
+        .iter()
+        .find(|c| c.id == "component.bundle.OwO Sym.app")
+        .ok_or("missing failed check for symlinked OwO Sym.app")?;
+    assert_eq!(sym_check.status, "failed");
+    assert_eq!(
+        sym_check.target.as_deref(),
+        Some(sym_app.to_string_lossy().as_ref())
+    );
+    assert!(sym_check
+        .fix_hint
+        .as_deref()
+        .is_some_and(|h| h.contains("Remove symlink")));
+
+    let sym_manifest_check = bundle_report
+        .checks
+        .iter()
+        .find(|c| c.id == "component.bundle.OwO BadManifest.app.manifest")
+        .ok_or("missing failed check for symlinked owo-component.json")?;
+    assert_eq!(sym_manifest_check.status, "failed");
+    assert_eq!(
+        sym_manifest_check.target.as_deref(),
+        Some(sym_manifest.to_string_lossy().as_ref())
+    );
+    assert!(sym_manifest_check
+        .fix_hint
+        .as_deref()
+        .is_some_and(|h| h.contains("Remove symlink")));
+
+    // (d) Group-writable apps_dir itself emits explicit failed check.
+    fs::set_permissions(&apps_dir, fs::Permissions::from_mode(0o775))?;
+    let dir_report = run_doctor_with_roots(&bundle_roots, &sock_path, false, false)?;
+    assert!(!dir_report.ok);
+    let dir_check = dir_report
+        .checks
+        .iter()
+        .find(|c| c.id == "component.bundle_dir.Applications")
+        .ok_or("missing failed check for group-writable app_bundle_dir")?;
+    assert_eq!(dir_check.status, "failed");
+    assert_eq!(
+        dir_check.target.as_deref(),
+        Some(apps_dir.to_string_lossy().as_ref())
+    );
+    assert!(dir_check
+        .fix_hint
+        .as_deref()
+        .is_some_and(|h| h.contains("chmod go-w")));
+
     Ok(())
 }

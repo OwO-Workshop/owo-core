@@ -1,3 +1,5 @@
+mod common;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Cursor;
 use std::path::PathBuf;
@@ -1689,9 +1691,9 @@ fn owo_config_cli_and_mcp_kernel_tools_round_trip() -> TestResult {
         assert_eq!(reply["result"]["isError"], json!(true));
     }
 
-    // 6. Real compiled `owo` binary end-to-end via OWO_CTL_SOCK.
-    let owo_bin = env!("CARGO_BIN_EXE_owo");
-    let bin_set = std::process::Command::new(owo_bin)
+    // 6. Real compiled `owo` binary end-to-end via OWO_CTL_SOCK (sandboxed).
+    let owo_home = hub.temp_dir.join("owo-home");
+    let bin_set = common::sandboxed_owo_cmd(&hub.temp_dir, &owo_home)?
         .args(["config", "set", "display.mode=boring", "display.palette=slate"])
         .env("OWO_CTL_SOCK", &hub.sock_path)
         .output()?;
@@ -1707,7 +1709,7 @@ fn owo_config_cli_and_mcp_kernel_tools_round_trip() -> TestResult {
     );
     assert_eq!(bin_set_json["config_rev"], json!(3));
 
-    let bin_get = std::process::Command::new(owo_bin)
+    let bin_get = common::sandboxed_owo_cmd(&hub.temp_dir, &owo_home)?
         .args(["config", "get", "display.palette"])
         .env("OWO_CTL_SOCK", &hub.sock_path)
         .output()?;
@@ -1720,7 +1722,7 @@ fn owo_config_cli_and_mcp_kernel_tools_round_trip() -> TestResult {
     assert_eq!(bin_get_json["value"], json!("slate"));
     assert_eq!(bin_get_json["found"], json!(true));
 
-    let bin_list = std::process::Command::new(owo_bin)
+    let bin_list = common::sandboxed_owo_cmd(&hub.temp_dir, &owo_home)?
         .args(["mcp", "--list-tools"])
         .env("OWO_CTL_SOCK", &hub.sock_path)
         .output()?;
@@ -1739,7 +1741,7 @@ fn owo_config_cli_and_mcp_kernel_tools_round_trip() -> TestResult {
     assert!(bin_tool_names.contains(&"owo_config_get"));
     assert!(bin_tool_names.contains(&"owo_config_set"));
 
-    let bin_bad = std::process::Command::new(owo_bin)
+    let bin_bad = common::sandboxed_owo_cmd(&hub.temp_dir, &owo_home)?
         .args(["config", "set", "missing-equals"])
         .env("OWO_CTL_SOCK", &hub.sock_path)
         .output()?;

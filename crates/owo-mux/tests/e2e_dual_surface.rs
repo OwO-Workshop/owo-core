@@ -127,27 +127,12 @@ fn workspace_root() -> PathBuf {
 }
 
 fn discover_swift_macros_binary() -> Option<PathBuf> {
-    if let Ok(explicit) = env::var("OWO_MACROS_BIN") {
-        if !explicit.is_empty() {
-            let path = PathBuf::from(explicit);
-            if path.is_file() {
-                return Some(path);
-            }
-        }
+    let explicit = env::var("OWO_MACROS_BIN").ok()?;
+    if explicit.is_empty() {
+        return None;
     }
-    let workspace_parent = workspace_root().parent()?.to_path_buf();
-    for repo_dir in ["owo-macros", "owo-macros-v2"] {
-        let build_dir = workspace_parent.join(repo_dir).join(".build");
-        for profile in ["release", "debug"] {
-            for name in ["owo-macrosd", "owo-macros"] {
-                let candidate = build_dir.join(profile).join(name);
-                if candidate.is_file() {
-                    return Some(candidate);
-                }
-            }
-        }
-    }
-    None
+    let path = PathBuf::from(explicit);
+    path.is_file().then_some(path)
 }
 
 fn make_valid_png(width: u32, height: u32, seed_byte: u8) -> Vec<u8> {
@@ -606,7 +591,12 @@ fn chord_three_keys_triggers_dual_capture_jump_parity_and_invariant_layout() -> 
     }
     let mut _swift_child: Option<ChildGuard> = None;
     let swift_active = if let Some(ref bin) = swift_bin {
-        let self_check_out = Command::new(bin).arg("--self-check").output()?;
+        let self_check_out = Command::new(bin)
+            .arg("--self-check")
+            .env("HOME", tmp.path())
+            .env("OWO_HOME", tmp.path())
+            .env("OWO_LAUNCHCTL", "forbid")
+            .output()?;
         if !self_check_out.status.success() {
             return Err(format!(
                 "real Swift owo-macrosd --self-check failed: {}",
@@ -621,6 +611,9 @@ fn chord_three_keys_triggers_dual_capture_jump_parity_and_invariant_layout() -> 
         let mut cmd = Command::new(bin);
         cmd.arg("--socket")
             .arg(&sock_path)
+            .env("HOME", tmp.path())
+            .env("OWO_HOME", tmp.path())
+            .env("OWO_LAUNCHCTL", "forbid")
             .stdout(Stdio::null())
             .stderr(Stdio::null());
         _swift_child = Some(ChildGuard::spawn(cmd)?);
@@ -1149,19 +1142,38 @@ fn mux_slot_bridge_serves_both_windowed_and_headless_modes() -> TestResult {
     assert_eq!(win.presents[0].0, DisplayMode::Boring);
     assert_eq!(win.presents[1].0, DisplayMode::Fun);
 
-    // Binary `--headless-capture` smoke + negative path traversal check.
+    // Binary `--headless-capture` smoke + negative path traversal check (sandboxed HOME/--owo-home).
     let mux_bin = env!("CARGO_BIN_EXE_owo-mux");
+    let mux_owo_home = tmp.path().join("owo-home");
     let out = Command::new(mux_bin)
+        .arg("--owo-home")
+        .arg(&mux_owo_home)
         .arg("--headless-capture")
         .arg(&shot_path)
+        .env("HOME", tmp.path())
+        .env("OWO_HOME", &mux_owo_home)
+        .env("TMPDIR", tmp.path())
+        .env("OWO_LAUNCHCTL", "forbid")
+        .env_remove("HOMEBREW_PREFIX")
+        .env_remove("OWO_PREFIX")
+        .env_remove("OWO_CTL_SOCK")
         .output()?;
     assert!(out.status.success(), "owo-mux --headless-capture failed: {}", String::from_utf8_lossy(&out.stderr));
     let png = fs::read(&shot_path)?;
     assert_valid_png_dims(&png, DEFAULT_CAPTURE_WIDTH * 2, DEFAULT_CAPTURE_HEIGHT * 2)?;
 
     let bad_out = Command::new(mux_bin)
+        .arg("--owo-home")
+        .arg(&mux_owo_home)
         .arg("--headless-capture")
         .arg("../escape.png")
+        .env("HOME", tmp.path())
+        .env("OWO_HOME", &mux_owo_home)
+        .env("TMPDIR", tmp.path())
+        .env("OWO_LAUNCHCTL", "forbid")
+        .env_remove("HOMEBREW_PREFIX")
+        .env_remove("OWO_PREFIX")
+        .env_remove("OWO_CTL_SOCK")
         .output()?;
     assert!(!bad_out.status.success(), "path traversal capture MUST fail closed");
     Ok(())
