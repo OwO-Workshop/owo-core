@@ -8115,6 +8115,62 @@ mod tests {
         Ok(())
     }
 
+    /// `owo-core#307`: buddyd republishes `buddy.pack_index` on every state change; an unchanged
+    /// `pack_rev` must not rescan packs from disk (it cost ~13% of a core and stalled frames).
+    #[test]
+    fn pack_index_delta_rescans_packs_only_when_pack_rev_advances(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        struct TempDirGuard(PathBuf);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let unique = format!(
+            "owo-mux-307-pack-index-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_nanos()
+        );
+        let root = std::env::temp_dir().join(unique);
+        let _guard = TempDirGuard(root.clone());
+        std::fs::create_dir_all(root.join("global"))?;
+
+        let mut rt = MuxRuntime::new(
+            ManualClock::new(1_000),
+            MetalOffscreenTarget::new()?,
+            MockAudioBackend::new(),
+            true,
+        )?
+        .with_owo_home(root.clone());
+        assert!(rt.shell().pack_load_notices().is_empty());
+
+        // A rescan now would report the bogus palettes root; its notice proves a rescan ran.
+        let palettes = root.join("global").join("palettes");
+        std::fs::write(&palettes, b"not a dir")?;
+        let index = |rev: u64| json!({ "pack_rev": rev });
+        let rev = rt.shell().pack_rev();
+        for _ in 0..3 {
+            rt.apply_state_delta(Some("buddy"), "buddy.pack_index", false, index(rev).as_object());
+        }
+        assert!(
+            rt.shell().pack_load_notices().is_empty(),
+            "unchanged pack_rev must not rescan packs"
+        );
+
+        rt.apply_state_delta(Some("buddy"), "buddy.pack_index", false, index(rev + 1).as_object());
+        assert!(
+            rt.shell()
+                .pack_load_notices()
+                .iter()
+                .any(|n| n.contains("rejected non-directory")),
+            "advanced pack_rev must rescan packs: {:?}",
+            rt.shell().pack_load_notices()
+        );
+        Ok(())
+    }
+
     #[test]
     fn buddy_sprite_sheet_cache_skips_redundant_loads_and_reloads_on_key_change(
     ) -> Result<(), Box<dyn std::error::Error>> {
