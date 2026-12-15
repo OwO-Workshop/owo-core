@@ -843,24 +843,15 @@ pub fn parse_config_set_entries(args: &[String]) -> Result<Vec<ConfigSetEntry>, 
     Ok(params.entries)
 }
 
-/// Executes `owo config <get|set>` against an already-connected `owod.sock` [`RpcClient`].
-pub fn execute_config_cmd<S: Read + Write, W: Write>(
-    rpc: &mut RpcClient<S>,
-    action: &str,
-    args: &[String],
-    stdout: &mut W,
-) -> Result<(), RpcError> {
+enum ParsedConfigCmd {
+    Get(Option<String>),
+    Set(Vec<ConfigSetEntry>),
+}
+
+fn parse_config_cmd(action: &str, args: &[String]) -> Result<ParsedConfigCmd, RpcError> {
     match action {
-        "get" => {
-            let key = parse_config_get_key(args)?;
-            let result = rpc.config_get(key.as_deref())?;
-            write_pretty_json(stdout, &Value::Object(result))
-        }
-        "set" => {
-            let entries = parse_config_set_entries(args)?;
-            let result = rpc.config_set(entries, None, false)?;
-            write_pretty_json(stdout, &Value::Object(result))
-        }
+        "get" => Ok(ParsedConfigCmd::Get(parse_config_get_key(args)?)),
+        "set" => Ok(ParsedConfigCmd::Set(parse_config_set_entries(args)?)),
         "" => Err(RpcError::InvalidArgument(
             "usage: owo config <get [key] | set key=value [key=value ...]>".to_owned(),
         )),
@@ -870,27 +861,34 @@ pub fn execute_config_cmd<S: Read + Write, W: Write>(
     }
 }
 
+fn execute_parsed_config_cmd<S: Read + Write, W: Write>(
+    rpc: &mut RpcClient<S>,
+    cmd: ParsedConfigCmd,
+    stdout: &mut W,
+) -> Result<(), RpcError> {
+    let result = match cmd {
+        ParsedConfigCmd::Get(key) => rpc.config_get(key.as_deref())?,
+        ParsedConfigCmd::Set(entries) => rpc.config_set(entries, None, false)?,
+    };
+    write_pretty_json(stdout, &Value::Object(result))
+}
+
+/// Executes `owo config <get|set>` against an already-connected `owod.sock` [`RpcClient`].
+pub fn execute_config_cmd<S: Read + Write, W: Write>(
+    rpc: &mut RpcClient<S>,
+    action: &str,
+    args: &[String],
+    stdout: &mut W,
+) -> Result<(), RpcError> {
+    let cmd = parse_config_cmd(action, args)?;
+    execute_parsed_config_cmd(rpc, cmd, stdout)
+}
+
 fn run_config_cmd<W: Write>(action: &str, args: &[String], stdout: &mut W) -> Result<(), RpcError> {
-    match action {
-        "get" => {
-            let _ = parse_config_get_key(args)?;
-        }
-        "set" => {
-            let _ = parse_config_set_entries(args)?;
-        }
-        "" => {
-            return Err(RpcError::InvalidArgument(
-                "usage: owo config <get [key] | set key=value [key=value ...]>".to_owned(),
-            ));
-        }
-        other => {
-            return Err(RpcError::InvalidArgument(format!(
-                "unknown config subcommand '{other}' (expected get or set)"
-            )));
-        }
-    }
+    // Parse and validate offline before dialing `owod.sock` so bad args fail fast.
+    let cmd = parse_config_cmd(action, args)?;
     let mut rpc = RpcClient::connect_default()?;
-    execute_config_cmd(&mut rpc, action, args, stdout)
+    execute_parsed_config_cmd(&mut rpc, cmd, stdout)
 }
 
 fn run_capture_cmd<W: Write>(

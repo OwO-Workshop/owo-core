@@ -14,8 +14,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, Read, Write};
 
 use owo_ctl::{
-    is_reserved_owo_service_id, is_valid_command_name, is_valid_config_key, is_valid_service_id,
-    strip_ansi, ConfigSetEntry, ProductAbilitiesRecord, ServiceCallParams, MAX_FRAME_BYTES,
+    is_reserved_owo_service_id, is_valid_command_name, is_valid_service_id, strip_ansi,
+    ConfigSetEntry, ProductAbilitiesRecord, ServiceCallParams, MAX_FRAME_BYTES,
 };
 use serde_json::{json, Map, Value};
 
@@ -277,6 +277,10 @@ pub fn build_mcp_catalog(
     products: &[ProductAbilitiesRecord],
     enabled_plugins: &BTreeSet<String>,
 ) -> McpCatalog {
+    let reserved_kernel_tools: BTreeSet<String> = builtin_kernel_mcp_tools()
+        .into_iter()
+        .map(|tool| tool.name)
+        .collect();
     let mut by_name: BTreeMap<String, McpToolEntry> = BTreeMap::new();
     let mut blocked_plugins: BTreeMap<String, Vec<String>> = BTreeMap::new();
 
@@ -313,10 +317,7 @@ pub fn build_mcp_catalog(
                 continue;
             };
             // Discovery must agree with tools/call when a product claims a kernel route.
-            if matches!(
-                tool_name.as_str(),
-                "owo_config_get" | "owo_config_set" | "owo_log_query" | "owo_log_emit"
-            ) {
+            if reserved_kernel_tools.contains(&tool_name) {
                 continue;
             }
             by_name
@@ -778,11 +779,6 @@ fn handle_mcp_config_get<S: Read + Write>(
                 "owo_config_get 'key' must be a string".to_owned(),
             ));
         };
-        if !is_valid_config_key(s) {
-            return Err(RpcError::InvalidArgument(format!(
-                "invalid config key '{s}'"
-            )));
-        }
         key = Some(s.to_owned());
     }
     rpc.config_get(key.as_deref())
