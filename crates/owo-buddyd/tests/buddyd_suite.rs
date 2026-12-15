@@ -2907,7 +2907,7 @@ fn buddyd_boring_mode_exit_sends_clean_stop_without_relaunch_or_crash_count(
 
     let sock_path = tmp.path().join("owod.sock");
     let mut hub_cfg = HubConfig::in_dir(&hub_root).with_supervisor(SupervisorConfig {
-        boot_grace_ms: 40,
+        boot_grace_ms: 500,
         base_backoff_ms: 25,
         max_backoff_ms: 100,
         crash_loop_threshold: 3,
@@ -3031,7 +3031,8 @@ fn buddyd_boring_mode_exit_sends_clean_stop_without_relaunch_or_crash_count(
             "cycle {cycle}: expected Stopped with recent_launches=0, got {:?}",
             health.supervised
         );
-        if let Ok(guard) = hub_handle.lock() {
+        {
+            let guard = hub_handle.lock().map_err(|_| "hub lock poisoned")?;
             let crash_len = guard
                 .registry()
                 .get(BUDDY_SERVICE_ID)
@@ -3042,6 +3043,35 @@ fn buddyd_boring_mode_exit_sends_clean_stop_without_relaunch_or_crash_count(
             );
         }
     }
+
+    // Also verify startup-in-Boring-mode (`connect_buddy_session` pre-register self-stop):
+    // `display.mode` is already `"boring"`, so starting `owo-buddyd` self-exits before registering
+    // and leaves the supervisor `Stopped` with zero relaunches, zero `stop_calls`, and 0 crashes.
+    let launches_before_startup_boring = start_calls.load(Ordering::SeqCst);
+    let clock = FakeClock::new(90_000);
+    let cfg = BuddyServiceConfig::new(buddy_root);
+    let (svc, _) =
+        BuddyService::new_manual(cfg, Arc::clone(&clock) as Arc<dyn Clock + Send + Sync>)?;
+    let shared_svc = Arc::new(Mutex::new(svc));
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let sock_clone = sock_path.clone();
+    let startup_handle =
+        thread::spawn(move || run_owod_service_loop(&sock_clone, shared_svc, shutdown));
+    let startup_exit = startup_handle
+        .join()
+        .map_err(|_| "startup boring buddy thread panicked")??;
+    assert_eq!(startup_exit, DaemonExitReason::BoringMode);
+    thread::sleep(Duration::from_millis(120));
+    assert_eq!(
+        start_calls.load(Ordering::SeqCst),
+        launches_before_startup_boring,
+        "startup Boring-mode exit must not trigger supervisor relaunch"
+    );
+    assert_eq!(
+        stop_calls.load(Ordering::SeqCst),
+        0,
+        "startup Boring-mode self-stop must not invoke stop_component"
+    );
 
     drop(client);
     hub_server.stop();

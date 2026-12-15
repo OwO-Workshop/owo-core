@@ -483,9 +483,18 @@ fn clean_service_stop_suppresses_relaunch() -> TestResult {
     let mut svc = connect_client(&sock, PeerRole::Product, "steady-1", Some("steady"))?;
     register_service(&mut svc, "steady")?;
 
-    let mut cli = connect_client(&sock, PeerRole::Client, "cli-stop", None)?;
-    let stop_res = cli.call("service.stop", to_map(json!({ "service_id": "steady" }))?)?;
+    // A non-owning peer claiming `hello.client.service_id = Some("steady")` without registering
+    // MUST NOT be treated as a clean self-stop (stop_component must still run).
+    let mut impostor = connect_client(&sock, PeerRole::Product, "steady-impostor", Some("steady"))?;
+    let stop_res = impostor.call("service.stop", to_map(json!({ "service_id": "steady" }))?)?;
     assert_eq!(stop_res.get("stopped").and_then(Value::as_bool), Some(true));
+    assert_eq!(
+        launcher.stop_calls.load(Ordering::SeqCst),
+        1,
+        "non-owning peer claiming hello.client.service_id must not bypass stop_component"
+    );
+    drop(impostor);
+    let mut cli = connect_client(&sock, PeerRole::Client, "cli-stop", None)?;
     // Now drop the component connection (simulating exit after lifecycle.quit).
     drop(svc);
 
@@ -1051,6 +1060,20 @@ fn sandbox_data_dir_hub_disables_supervision_and_forbids_launchctl() -> TestResu
     assert!(
         stop_err.to_string().contains("OWO_LAUNCHCTL=forbid"),
         "expected OWO_LAUNCHCTL=forbid in stop error, got: {stop_err}"
+    );
+
+    // 3. A `PeerRole::Client` passing `self_stop: true` on an offline launchd-labeled service
+    // MUST NOT bypass `stop_component` / `OWO_LAUNCHCTL=forbid`.
+    let spoof_err = cli
+        .call(
+            "service.stop",
+            to_map(json!({ "service_id": "sandbox-svc", "self_stop": true }))?,
+        )
+        .err()
+        .ok_or("expected client self_stop=true to fail closed under OWO_LAUNCHCTL=forbid")?;
+    assert!(
+        spoof_err.to_string().contains("OWO_LAUNCHCTL=forbid"),
+        "expected OWO_LAUNCHCTL=forbid on client self_stop spoof, got: {spoof_err}"
     );
 
     Ok(())

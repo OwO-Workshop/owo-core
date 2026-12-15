@@ -23,6 +23,8 @@ use owo_ctl::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+use crate::supervisor::SupervisionMode;
+
 /// Boot-reconcile grace window on startup (`1.5s`, `CHARTER.md` §10.5).
 pub const DEFAULT_BOOT_RECONCILE_WINDOW_MS: u64 = 1_500;
 
@@ -271,13 +273,6 @@ impl ComponentLaunchSpec {
     #[must_use]
     pub fn is_supervisable(&self) -> bool {
         self.is_launchable() && (self.keep_alive || self.run_at_load)
-    }
-
-    /// Returns `true` when this component is launchable, not marked `on_demand`, and requests
-    /// eager boot supervision (`keep_alive` or `run_at_load`).
-    #[must_use]
-    pub fn is_supervised(&self) -> bool {
-        self.is_supervisable() && !self.on_demand
     }
 
     /// Resolves the prefix-relative binary path (`launch.bin_rel`, `launch.executable_rel`, or
@@ -1165,26 +1160,22 @@ impl ServiceRegistry {
         self.launch_specs.get(service_id)
     }
 
-    /// Returns the sorted service IDs of all discovered components that request eager boot
-    /// supervision (`is_launchable()`, `!on_demand`, and `keep_alive || run_at_load`).
+    /// Returns `(service_id, SupervisionMode)` for every launchable component declaring
+    /// `keep_alive` or `run_at_load` so the supervisor eagerly launches `!on_demand` daemons and
+    /// supervises `on_demand` daemons once they have registered or been started.
     #[must_use]
-    pub fn supervised_service_ids(&self) -> Vec<String> {
-        self.launch_specs
-            .iter()
-            .filter(|(_, spec)| spec.is_supervised())
-            .map(|(id, _)| id.clone())
-            .collect()
-    }
-
-    /// Returns `(service_id, on_demand)` for every launchable component declaring `keep_alive` or
-    /// `run_at_load` so the supervisor can eagerly launch `!on_demand` daemons and supervise
-    /// `on_demand` daemons once they have registered or been started.
-    #[must_use]
-    pub fn supervisable_components(&self) -> Vec<(String, bool)> {
+    pub fn supervisable_components(&self) -> Vec<(String, SupervisionMode)> {
         self.launch_specs
             .iter()
             .filter(|(_, spec)| spec.is_supervisable())
-            .map(|(id, spec)| (id.clone(), spec.on_demand))
+            .map(|(id, spec)| {
+                let mode = if spec.on_demand {
+                    SupervisionMode::OnDemand
+                } else {
+                    SupervisionMode::Eager
+                };
+                (id.clone(), mode)
+            })
             .collect()
     }
 

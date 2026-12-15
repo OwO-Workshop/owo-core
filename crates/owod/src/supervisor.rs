@@ -85,7 +85,6 @@ pub enum SupervisionMode {
 
 #[derive(Debug, Clone, Default)]
 struct ComponentEntry {
-    on_demand: bool,
     active: bool,
     next_due_ms: Option<u64>,
     recent_launches_ms: VecDeque<u64>,
@@ -122,22 +121,6 @@ impl Supervisor {
         self.entries.contains_key(service_id)
     }
 
-    /// Reconciles the tracked eager supervised set against discovered manifests, removing retired
-    /// components and arming newly discovered offline components at `now_ms + boot_grace_ms`.
-    pub fn sync_supervised<I, F>(&mut self, supervised_ids: I, is_online: F, now_ms: u64)
-    where
-        I: IntoIterator<Item = String>,
-        F: Fn(&str) -> bool,
-    {
-        self.sync_components(
-            supervised_ids
-                .into_iter()
-                .map(|id| (id, SupervisionMode::Eager)),
-            is_online,
-            now_ms,
-        );
-    }
-
     /// Reconciles both eager and on-demand supervisable components against discovered manifests.
     ///
     /// Eager components missing at boot are armed at `now_ms + boot_grace_ms`. On-demand
@@ -153,26 +136,30 @@ impl Supervisor {
         let boot_due = now_ms.saturating_add(self.config.boot_grace_ms);
         for (id, mode) in desired {
             let on_demand = mode == SupervisionMode::OnDemand;
+            let online = is_online(&id);
             match self.entries.get_mut(&id) {
                 Some(entry) => {
-                    entry.on_demand = on_demand;
                     if !on_demand && !entry.active {
                         entry.active = true;
-                        if !entry.stopped && !entry.degraded && !is_online(&id) {
+                        if !entry.stopped && !entry.degraded && !online {
                             entry.next_due_ms = Some(boot_due);
                         }
-                    } else if on_demand && !entry.active && is_online(&id) {
+                    } else if on_demand && !online && entry.recent_launches_ms.is_empty()
+                        && !entry.stopped
+                        && !entry.degraded
+                    {
+                        entry.active = false;
+                        entry.next_due_ms = None;
+                    } else if on_demand && !entry.active && online {
                         entry.active = true;
                     }
                 }
                 None => {
-                    let online = is_online(&id);
                     let active = !on_demand || online;
                     let next_due_ms = (!on_demand && !online).then_some(boot_due);
                     self.entries.insert(
                         id,
                         ComponentEntry {
-                            on_demand,
                             active,
                             next_due_ms,
                             recent_launches_ms: VecDeque::new(),
@@ -349,7 +336,7 @@ impl Supervisor {
         let window_ms = self.config.crash_loop_window_ms;
         self.entries
             .iter()
-            .filter(|(_, entry)| !entry.on_demand || entry.active)
+            .filter(|(_, entry)| entry.active)
             .map(|(service_id, entry)| {
                 let recent_launches = entry
                     .recent_launches_ms
@@ -401,6 +388,19 @@ mod tests {
         }
     }
 
+    fn sync_eager<F: Fn(&str) -> bool>(
+        sup: &mut Supervisor,
+        ids: Vec<String>,
+        is_online: F,
+        now_ms: u64,
+    ) {
+        sup.sync_components(
+            ids.into_iter().map(|id| (id, SupervisionMode::Eager)),
+            is_online,
+            now_ms,
+        );
+    }
+
     #[test]
     fn backoff_doubles_and_caps_at_max() {
         let sup = Supervisor::new(test_config());
@@ -417,7 +417,8 @@ mod tests {
     #[test]
     fn boot_grace_launches_missing_and_online_cancels_due() {
         let mut sup = Supervisor::new(test_config());
-        sup.sync_supervised(
+        sync_eager(
+            &mut sup,
             vec!["alpha".into(), "beta".into()],
             |id| id == "beta",
             1_000,
@@ -432,7 +433,8 @@ mod tests {
         assert!(sup.poll_due(6_000, |_| true).is_empty());
 
         // Fresh component missing past grace launches once and schedules re-check.
-        sup.sync_supervised(
+        sync_eager(
+            &mut sup,
             vec!["alpha".into(), "beta".into(), "gamma".into()],
             |id| id != "gamma",
             10_000,
@@ -453,7 +455,7 @@ mod tests {
     #[test]
     fn crash_loop_gives_up_at_threshold_with_backoff() {
         let mut sup = Supervisor::new(test_config());
-        sup.sync_supervised(vec!["svc".into()], |_| true, 0);
+        sync_eager(&mut sup, vec!["svc".into()], |_| true, 0);
         assert_eq!(sup.next_deadline_ms(), None);
 
         let expected_delays = [1_000u64, 2_000, 4_000, 8_000, 16_000];
@@ -501,7 +503,7 @@ mod tests {
     #[test]
     fn stop_suppresses_and_start_clears() {
         let mut sup = Supervisor::new(test_config());
-        sup.sync_supervised(vec!["svc".into()], |_| true, 0);
+        sync_eager(&mut sup, vec!["svc".into()], |_| true, 0);
 
         // Unsupervised stop/start must not add entries.
         sup.on_stop("unsupervised");
@@ -569,7 +571,7 @@ mod tests {
     #[test]
     fn launches_older_than_window_expire() {
         let mut sup = Supervisor::new(test_config());
-        sup.sync_supervised(vec!["svc".into()], |_| false, 0);
+        sync_eager(&mut sup, vec!["svc".into()], |_| false, 0);
 
         // 5 launches spread beyond the 60s window never degrade.
         let mut now = 5_000u64;

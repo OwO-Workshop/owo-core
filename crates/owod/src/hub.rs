@@ -59,7 +59,7 @@ use crate::state_bus::{
 };
 use crate::stream_broker::{dup_fd_cloexec, BrokeredStream, StreamBroker, StreamPeerContext};
 use crate::supervisor::{
-    SupervisedComponentHealth, SupervisionMode, Supervisor, SupervisorAction, SupervisorConfig,
+    SupervisedComponentHealth, Supervisor, SupervisorAction, SupervisorConfig,
 };
 
 /// Frozen 5-primitive microkernel verb families enforced by `owod` (`CHARTER.md` §3).
@@ -150,12 +150,12 @@ impl SpawnedProcess {
 }
 
 /// Environment variable gating live `/bin/launchctl` calls in `SystemComponentLauncher` (#309, #343).
-pub const OWO_LAUNCHCTL_ENV: &str = "OWO_LAUNCHCTL";
+const OWO_LAUNCHCTL_ENV: &str = "OWO_LAUNCHCTL";
 
 /// Validates the `OWO_LAUNCHCTL` policy env var fail-closed.
 ///
 /// Unset or empty allows live `/bin/launchctl`; `"forbid"` or any unrecognized value refuses.
-pub fn check_launchctl_env(launchctl_env: Option<&OsStr>) -> Result<(), String> {
+fn check_launchctl_env(launchctl_env: Option<&OsStr>) -> Result<(), String> {
     match launchctl_env {
         None => Ok(()),
         Some(val) if val.is_empty() => Ok(()),
@@ -180,6 +180,102 @@ impl SystemComponentLauncher {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    fn spawn_direct(
+        &self,
+        service_id: &str,
+        bin_path: &Path,
+        spec: &ComponentLaunchSpec,
+        socket_path: Option<&Path>,
+    ) -> Result<LaunchOutcome, LaunchFailure> {
+        verify_launch_binary(bin_path).map_err(|msg| LaunchFailure {
+            message: msg,
+            stderr_tail: None,
+            recovery_cmd: "owo doctor".to_owned(),
+        })?;
+
+        let owo_home_str = std::env::var("OWO_HOME")
+            .ok()
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| spec.owning_root.display().to_string());
+        let args: Vec<String> = spec
+            .args
+            .iter()
+            .map(|a| a.replace("${OWO_HOME}", &owo_home_str))
+            .collect();
+
+        let mut cmd = Command::new(bin_path);
+        cmd.args(&args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+        for (k, v) in &spec.env {
+            cmd.env(k, v.replace("${OWO_HOME}", &owo_home_str));
+        }
+        if let Some(sock) = socket_path {
+            cmd.env("OWO_CTL_SOCK", sock);
+        }
+
+        let mut child = cmd.spawn().map_err(|err| LaunchFailure {
+            message: format!("failed to spawn '{}': {err}", bin_path.display()),
+            stderr_tail: None,
+            recovery_cmd: format!("owo doctor && owo component restart {service_id}"),
+        })?;
+
+        let pid = child.id();
+        let mut stderr = child.stderr.take();
+        if let Some(ref s) = stderr {
+            set_fd_nonblocking(s.as_raw_fd());
+        }
+
+        // Briefly check whether the process crashed immediately on startup so we surface stderr
+        // right away instead of waiting for the full 5s cold-start timeout.
+        let mut proc_rec = SpawnedProcess {
+            child,
+            stderr: stderr.take(),
+            stderr_buf: Vec::new(),
+        };
+        for _ in 0..8 {
+            proc_rec.drain_stderr_nonblocking();
+            match proc_rec.child.try_wait() {
+                Ok(Some(status)) => {
+                    proc_rec.drain_stderr_nonblocking();
+                    if !status.success() {
+                        return Err(LaunchFailure {
+                            message: format!(
+                                "component '{}' exited immediately with status {}",
+                                service_id,
+                                status.code().unwrap_or(1)
+                            ),
+                            stderr_tail: tail_utf8(&proc_rec.stderr_buf),
+                            recovery_cmd: format!(
+                                "owo doctor && owo component restart {service_id}"
+                            ),
+                        });
+                    }
+                    return Ok(LaunchOutcome {
+                        pid: Some(pid),
+                        method: "direct_exec".to_owned(),
+                        detail: None,
+                    });
+                }
+                Ok(None) => thread::sleep(Duration::from_millis(5)),
+                Err(_) => break,
+            }
+        }
+
+        if let Ok(mut map) = self.spawned.lock() {
+            if let Some(mut old) = map.insert(service_id.to_owned(), proc_rec) {
+                let _ = old.child.try_wait();
+            }
+        }
+
+        Ok(LaunchOutcome {
+            pid: Some(pid),
+            method: "direct_exec".to_owned(),
+            detail: None,
+        })
     }
 
     fn start_component_with_launchctl_env(
@@ -334,102 +430,6 @@ impl SystemComponentLauncher {
         }
 
         Ok("stop signal dispatched".to_owned())
-    }
-
-    fn spawn_direct(
-        &self,
-        service_id: &str,
-        bin_path: &Path,
-        spec: &ComponentLaunchSpec,
-        socket_path: Option<&Path>,
-    ) -> Result<LaunchOutcome, LaunchFailure> {
-        verify_launch_binary(bin_path).map_err(|msg| LaunchFailure {
-            message: msg,
-            stderr_tail: None,
-            recovery_cmd: "owo doctor".to_owned(),
-        })?;
-
-        let owo_home_str = std::env::var("OWO_HOME")
-            .ok()
-            .filter(|v| !v.is_empty())
-            .unwrap_or_else(|| spec.owning_root.display().to_string());
-        let args: Vec<String> = spec
-            .args
-            .iter()
-            .map(|a| a.replace("${OWO_HOME}", &owo_home_str))
-            .collect();
-
-        let mut cmd = Command::new(bin_path);
-        cmd.args(&args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped());
-        for (k, v) in &spec.env {
-            cmd.env(k, v.replace("${OWO_HOME}", &owo_home_str));
-        }
-        if let Some(sock) = socket_path {
-            cmd.env("OWO_CTL_SOCK", sock);
-        }
-
-        let mut child = cmd.spawn().map_err(|err| LaunchFailure {
-            message: format!("failed to spawn '{}': {err}", bin_path.display()),
-            stderr_tail: None,
-            recovery_cmd: format!("owo doctor && owo component restart {service_id}"),
-        })?;
-
-        let pid = child.id();
-        let mut stderr = child.stderr.take();
-        if let Some(ref s) = stderr {
-            set_fd_nonblocking(s.as_raw_fd());
-        }
-
-        // Briefly check whether the process crashed immediately on startup so we surface stderr
-        // right away instead of waiting for the full 5s cold-start timeout.
-        let mut proc_rec = SpawnedProcess {
-            child,
-            stderr: stderr.take(),
-            stderr_buf: Vec::new(),
-        };
-        for _ in 0..8 {
-            proc_rec.drain_stderr_nonblocking();
-            match proc_rec.child.try_wait() {
-                Ok(Some(status)) => {
-                    proc_rec.drain_stderr_nonblocking();
-                    if !status.success() {
-                        return Err(LaunchFailure {
-                            message: format!(
-                                "component '{}' exited immediately with status {}",
-                                service_id,
-                                status.code().unwrap_or(1)
-                            ),
-                            stderr_tail: tail_utf8(&proc_rec.stderr_buf),
-                            recovery_cmd: format!(
-                                "owo doctor && owo component restart {service_id}"
-                            ),
-                        });
-                    }
-                    return Ok(LaunchOutcome {
-                        pid: Some(pid),
-                        method: "direct_exec".to_owned(),
-                        detail: None,
-                    });
-                }
-                Ok(None) => thread::sleep(Duration::from_millis(5)),
-                Err(_) => break,
-            }
-        }
-
-        if let Ok(mut map) = self.spawned.lock() {
-            if let Some(mut old) = map.insert(service_id.to_owned(), proc_rec) {
-                let _ = old.child.try_wait();
-            }
-        }
-
-        Ok(LaunchOutcome {
-            pid: Some(pid),
-            method: "direct_exec".to_owned(),
-            detail: None,
-        })
     }
 }
 
@@ -1158,18 +1158,7 @@ impl MicrokernelHub {
 
     fn sync_supervisor_components(&mut self) {
         let now_mono = self.clock.now_ms();
-        let components = self
-            .registry
-            .supervisable_components()
-            .into_iter()
-            .map(|(id, on_demand)| {
-                let mode = if on_demand {
-                    SupervisionMode::OnDemand
-                } else {
-                    SupervisionMode::Eager
-                };
-                (id, mode)
-            });
+        let components = self.registry.supervisable_components();
         let registry = &self.registry;
         if let Some(ref mut sup) = self.supervisor {
             sup.sync_components(
@@ -1182,17 +1171,13 @@ impl MicrokernelHub {
 
     fn mark_supervisor_stopped(&mut self, service_id: &str) {
         if let Some(ref mut sup) = self.supervisor {
-            if sup.is_supervised(service_id) {
-                sup.on_stop(service_id);
-            }
+            sup.on_stop(service_id);
         }
     }
 
     fn mark_supervisor_started(&mut self, service_id: &str, now_mono_ms: u64) {
         if let Some(ref mut sup) = self.supervisor {
-            if sup.is_supervised(service_id) {
-                sup.on_start(service_id, now_mono_ms);
-            }
+            sup.on_start(service_id, now_mono_ms);
         }
     }
 
@@ -1904,9 +1889,10 @@ impl MicrokernelHub {
                         "owo doctor",
                     ));
                 }
-                let is_clean_self_stop = ctx.service_id.as_deref()
-                    == Some(parsed.service_id.as_str())
-                    || (parsed.self_stop && running_pid.is_none());
+                let is_clean_self_stop = match running_pid {
+                    Some(_) => ctx.service_id.as_deref() == Some(parsed.service_id.as_str()),
+                    None => parsed.self_stop && ctx.role == PeerRole::Product,
+                };
                 let detail = if is_clean_self_stop {
                     "clean self-stop".to_owned()
                 } else {
@@ -4096,8 +4082,11 @@ impl ReactorRuntime {
                             }
                         }
                     }
-                    if start_buddy_for_fun {
-                        self.try_enqueue_supervisor_launch("buddy");
+                    if start_buddy_for_fun && self.try_enqueue_supervisor_launch("buddy") {
+                        if let Ok(mut guard) = self.hub.lock() {
+                            let now_mono = guard.now_mono_ms();
+                            guard.mark_supervisor_started("buddy", now_mono);
+                        }
                     }
                     match result {
                         Ok(ok_map) => self.finish_peer_request_ok(peer_token, req_id, ok_map),
@@ -5094,17 +5083,18 @@ impl ReactorRuntime {
             return;
         }
 
-        let (caller_session_id, caller_registered_service) = self
+        let (caller_session_id, caller_role, caller_hello_service) = self
             .peers
             .get(&caller_token)
             .and_then(|peer| match &peer.phase {
                 PeerPhase::Active(active) => Some((
                     Some(active.ctx.session_id.clone()),
+                    Some(active.ctx.role),
                     active.registered_service.clone(),
                 )),
                 PeerPhase::Handshaking { .. } => None,
             })
-            .unwrap_or((None, None));
+            .unwrap_or((None, None, None));
 
         let stop_plan = {
             let Ok(mut guard) = self.hub.lock() else {
@@ -5178,13 +5168,14 @@ impl ReactorRuntime {
             }
         };
 
-        let caller_is_self = caller_registered_service.as_deref()
-            == Some(parsed.service_id.as_str())
-            || running_info
-                .as_ref()
-                .zip(caller_session_id.as_deref())
-                .is_some_and(|((_, running_sid), caller_sid)| running_sid == caller_sid);
-        let is_clean_self_stop = caller_is_self || (parsed.self_stop && running_info.is_none());
+        let is_clean_self_stop = match running_info.as_ref() {
+            Some((_, running_sid)) => caller_session_id.as_deref() == Some(running_sid.as_str()),
+            None => {
+                parsed.self_stop
+                    && caller_role == Some(PeerRole::Product)
+                    && caller_hello_service.as_deref() == Some(parsed.service_id.as_str())
+            }
+        };
 
         if let Some((_pid, ref session_id)) = running_info {
             if let Some(&target_token) = self.session_to_token.get(session_id) {
@@ -5341,23 +5332,23 @@ impl ReactorRuntime {
     /// Launches a supervised component through the shared `inflight_cold_starts` singleflight
     /// table (waiter-less entry) so concurrent `service.start`/`service.call` coalesce instead of
     /// spawning a duplicate process.
-    fn try_enqueue_supervisor_launch(&mut self, service_id: &str) {
+    fn try_enqueue_supervisor_launch(&mut self, service_id: &str) -> bool {
         if self.inflight_cold_starts.contains_key(service_id) {
-            return;
+            return false;
         }
         let lookup = {
             let Ok(guard) = self.hub.lock() else {
-                return;
+                return false;
             };
             if guard.is_draining() {
-                return;
+                return false;
             }
             if guard
                 .registry()
                 .get(service_id)
                 .is_some_and(|svc| svc.online)
             {
-                return;
+                return false;
             }
             let Some(spec) = guard
                 .registry()
@@ -5365,7 +5356,7 @@ impl ReactorRuntime {
                 .filter(|s| s.is_launchable())
                 .cloned()
             else {
-                return;
+                return false;
             };
             (
                 spec,
@@ -5386,7 +5377,7 @@ impl ReactorRuntime {
             socket_path,
         };
         if self.worker_pool.try_submit(job).is_err() {
-            return;
+            return false;
         }
         self.inflight_cold_starts.insert(
             service_id.to_owned(),
@@ -5399,6 +5390,7 @@ impl ReactorRuntime {
                 supervisor_initiated: true,
             },
         );
+        true
     }
 
     fn resume_cold_start_waiters(&mut self, service_id: &str) {
