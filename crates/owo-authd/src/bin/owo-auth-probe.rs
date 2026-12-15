@@ -5,7 +5,7 @@
 //! credentials, and submits `auth.probe_report` RPCs to `owod` (`service_id = "auth"`).
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::str::FromStr;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -111,18 +111,22 @@ fn collect_observations(
 
 /// Separate one-shot process. Never pass raw provider output through Control.
 fn workspace(providers: &[String], executor: &dyn CliProbeExecutor) -> Result<Value, String> {
+    let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
+    workspace_in_dir(&cwd, providers, executor)
+}
+
+fn workspace_in_dir(
+    cwd: &Path,
+    providers: &[String],
+    executor: &dyn CliProbeExecutor,
+) -> Result<Value, String> {
     let enabled = |p: AuthProvider| providers.iter().any(|name| name == p.as_str());
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_err(|e| e.to_string())?
         .as_millis() as u64;
-    let mut issues = None;
-    if enabled(AuthProvider::Gh)
-        && std::env::current_dir()
-            .map_err(|e| e.to_string())?
-            .ancestors()
-            .any(|dir| dir.join(".git").exists())
-    {
+    let in_git_repo = cwd.ancestors().any(|dir| dir.join(".git").exists());
+    let issues = if enabled(AuthProvider::Gh) && in_git_repo {
         let output = executor.run_probe(
             "gh",
             &[
@@ -137,16 +141,23 @@ fn workspace(providers: &[String], executor: &dyn CliProbeExecutor) -> Result<Va
             ],
         );
         if output.exit_ok {
-            if let Ok(mut rows) = serde_json::from_str::<Vec<Value>>(&output.stdout) {
-                for row in &mut rows {
-                    if let Some(body) = row.get("body").and_then(Value::as_str) {
-                        row["body"] = Value::String(body.chars().take(1024).collect());
+            serde_json::from_str::<Vec<Value>>(&output.stdout)
+                .ok()
+                .map(|mut rows| {
+                    for row in &mut rows {
+                        if let Some(body) = row.get("body").and_then(Value::as_str) {
+                            row["body"] = Value::String(body.chars().take(1024).collect());
+                        }
                     }
-                }
-                issues = Some(rows);
-            }
+                    rows
+                })
+        } else {
+            None
         }
-    }
+    } else {
+        // Non-git workspace or `gh` disabled: emit empty issues so Cache::apply clears failed/stale.
+        Some(Vec::new())
+    };
     let profiles = [AuthProvider::Gh, AuthProvider::Agy, AuthProvider::Tailscale]
         .into_iter()
         .filter(|p| enabled(*p))
@@ -161,7 +172,11 @@ fn workspace(providers: &[String], executor: &dyn CliProbeExecutor) -> Result<Va
     } else {
         None
     };
-    Ok(serde_json::json!({"profiles":profiles,"issues":issues,"quota":quota}))
+    Ok(serde_json::json!({
+        "profiles": profiles,
+        "issues": issues,
+        "quota": quota
+    }))
 }
 
 fn run() -> Result<(), String> {
@@ -329,7 +344,46 @@ mod tests {
         }
         let disabled = workspace(&[], &Fixture)?;
         assert_eq!(disabled["profiles"], serde_json::json!([]));
-        assert!(disabled["issues"].is_null());
+        assert_eq!(disabled["issues"], serde_json::json!([]));
+        Ok(())
+    }
+
+    #[test]
+    fn workspace_distinguishes_non_git_dir_from_actual_gh_cli_failure() -> Result<(), String> {
+        struct FailingIssuesFixture;
+        impl CliProbeExecutor for FailingIssuesFixture {
+            fn run_probe(&self, program: &str, args: &[&str]) -> CliProbeOutput {
+                if program == "gh" && args.starts_with(&["issue", "list"]) {
+                    return CliProbeOutput {
+                        exit_ok: false,
+                        stdout: String::new(),
+                        stderr: "error connecting to api.github.com".to_owned(),
+                    };
+                }
+                MockProbeExecutor.run_probe(program, args)
+            }
+        }
+
+        let base = std::env::temp_dir().join(format!("owo-probe-nongit-{}", std::process::id()));
+        let non_git = base.join("plain-folder");
+        let git_repo = base.join("with-git");
+        std::fs::create_dir_all(&non_git).map_err(|e| e.to_string())?;
+        std::fs::create_dir_all(git_repo.join(".git")).map_err(|e| e.to_string())?;
+
+        // Non-git folder with `gh` enabled must return empty issues.
+        let non_git_report = workspace_in_dir(&non_git, &["gh".to_owned()], &FailingIssuesFixture)?;
+        assert_eq!(non_git_report["issues"], serde_json::json!([]));
+
+        // Git repo where `gh issue list` fails must return `issues: null`.
+        let git_err_report =
+            workspace_in_dir(&git_repo, &["gh".to_owned()], &FailingIssuesFixture)?;
+        assert!(git_err_report["issues"].is_null());
+
+        // Git repo with `gh` disabled must return empty issues.
+        let disabled_report = workspace_in_dir(&git_repo, &[], &FailingIssuesFixture)?;
+        assert_eq!(disabled_report["issues"], serde_json::json!([]));
+
+        std::fs::remove_dir_all(&base).map_err(|e| e.to_string())?;
         Ok(())
     }
 

@@ -333,4 +333,45 @@ mod tests {
         assert!(matches!(result,Err(e) if e.kind()==std::io::ErrorKind::TimedOut));
         Ok(())
     }
+
+    #[test]
+    fn cache_apply_clears_failed_on_empty_issues_and_preserves_tickets_on_gh_error() {
+        let mut cache = Cache::default();
+        let dir = PathBuf::from("/tmp/owo-non-git-workspace");
+
+        // Non-git or disabled-gh report with empty issues clears failed & updates timestamp.
+        cache.apply(
+            dir.clone(),
+            Some(Report {
+                issues: Some(Vec::new()),
+                profiles: Vec::new(),
+                quota: None,
+            }),
+        );
+        let snap = cache.snapshots.front();
+        assert!(snap.is_some_and(|s| !s.failed && s.updated.is_some() && s.tickets.is_empty()));
+
+        // Seed cached ticket, then simulate an actual `gh` error (`issues: None`).
+        cache.apply(
+            dir.clone(),
+            Some(Report {
+                issues: Some(vec![json!({"number": 42, "title": "Cached"})]),
+                profiles: Vec::new(),
+                quota: None,
+            }),
+        );
+        let prev_updated = cache.snapshots.front().and_then(|s| s.updated);
+        cache.apply(
+            dir,
+            Some(Report {
+                issues: None,
+                profiles: Vec::new(),
+                quota: None,
+            }),
+        );
+        let after_err = cache.snapshots.front();
+        assert!(
+            after_err.is_some_and(|s| s.failed && s.updated == prev_updated && s.tickets.len() == 1)
+        );
+    }
 }
