@@ -9,6 +9,7 @@ pub mod reactor;
 pub mod registry;
 pub mod state_bus;
 pub mod stream_broker;
+pub mod supervisor;
 
 /// Target minimum soft `RLIMIT_NOFILE` for `owod` (`v2-master.md` §1, Audit #36).
 pub const TARGET_RLIMIT_NOFILE: u64 = 4_096;

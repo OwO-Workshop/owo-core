@@ -8,6 +8,7 @@ use owo_ctl::{
     HubDrainingReason, LogLevel, LoggerConfig, MetricSample, OwoLogger, DEBUG_METRICS_ENABLED,
 };
 use owod::hub::{HubConfig, HubServer, MicrokernelHub};
+use owod::supervisor::SupervisorConfig;
 use serde::{Deserialize, Serialize};
 
 /// Frozen 5-primitive microkernel verb families for `owod` v2.
@@ -313,7 +314,11 @@ fn run_serve(
                 .and_then(|db_dir| db_dir.parent())
                 .map(PathBuf::from)
                 .unwrap_or_else(|| PathBuf::from("."));
-            HubConfig::in_global_root(&global_root)
+            // Only the real global daemon supervises components; `--data-dir` hubs never launch
+            // anything on their own.
+            let mut global = HubConfig::in_global_root(&global_root);
+            global.supervisor = Some(SupervisorConfig::default());
+            global
         }
     };
     cfg.apply_signing_policy(&resolved_auth);

@@ -829,6 +829,9 @@ pub fn run_doctor_with_options(
         check_or_migrate_legacy_owo_toml(&legacy_path, socket_path, fix, &mut checks);
     }
 
+    // 6. Report (and with `--fix`, restart) supervised components owod marks degraded or missing.
+    check_or_fix_supervised_components(socket_path, fix, &mut checks);
+
     let fixed_count = checks.iter().filter(|c| c.status == "fixed").count();
     let warn_count = checks.iter().filter(|c| c.status == "warn").count();
     let failed_count = checks.iter().filter(|c| c.status == "failed").count();
@@ -843,6 +846,96 @@ pub fn run_doctor_with_options(
         failed_count,
         checks,
     })
+}
+
+/// RPC timeout for supervision checks; `service.start` waits up to owod's 5s cold-start budget.
+const SUPERVISION_RPC_TIMEOUT: Duration = Duration::from_secs(10);
+
+fn check_or_fix_supervised_components(
+    socket_path: &Path,
+    fix: bool,
+    checks: &mut Vec<DoctorCheckResult>,
+) {
+    // owod being offline is already reported by the socket check; nothing to supervise then.
+    let Ok(mut rpc) = RpcClient::connect(socket_path, SUPERVISION_RPC_TIMEOUT) else {
+        return;
+    };
+    let health = match rpc.call_raw("service.health", Map::new()) {
+        Ok(health) => health,
+        Err(err) => {
+            checks.push(DoctorCheckResult {
+                id: "components.supervision".to_owned(),
+                status: "warn".to_owned(),
+                target: Some(socket_path.display().to_string()),
+                message: format!("cannot read component supervision from owod: {err}"),
+                fix_hint: Some("Run `owo daemon status`".to_owned()),
+            });
+            return;
+        }
+    };
+    checks.extend(supervision_checks(&health, fix, |service_id| {
+        let mut params = Map::new();
+        params.insert(
+            "service_id".to_owned(),
+            Value::String(service_id.to_owned()),
+        );
+        rpc.call_raw("service.start", params)
+            .map(|_| ())
+            .map_err(|err| err.to_string())
+    }));
+}
+
+/// Turns `service.health` `supervised[]` into doctor checks. Degraded fails, offline warns, and
+/// with `fix` each one is restarted through `start`.
+fn supervision_checks(
+    health: &Map<String, Value>,
+    fix: bool,
+    mut start: impl FnMut(&str) -> Result<(), String>,
+) -> Vec<DoctorCheckResult> {
+    let entries = health
+        .get("supervised")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    entries
+        .iter()
+        .filter_map(|entry| {
+            let service_id = entry.get("service_id")?.as_str()?;
+            let status = entry.get("status")?.as_str()?;
+            let failing = match status {
+                "degraded" => "failed",
+                "missing" | "pending" => "warn",
+                _ => return None,
+            };
+            let id = format!("component.{service_id}.supervision");
+            let target = Some(service_id.to_owned());
+            if !fix {
+                return Some(DoctorCheckResult {
+                    id,
+                    status: failing.to_owned(),
+                    target,
+                    message: format!("supervised component '{service_id}' is {status}"),
+                    fix_hint: Some(format!("Run `owo doctor --fix` to restart '{service_id}'")),
+                });
+            }
+            Some(match start(service_id) {
+                Ok(()) => DoctorCheckResult {
+                    id,
+                    status: "fixed".to_owned(),
+                    target,
+                    message: format!("restarted {status} component '{service_id}'"),
+                    fix_hint: None,
+                },
+                Err(err) => DoctorCheckResult {
+                    id,
+                    status: "failed".to_owned(),
+                    target,
+                    message: format!("failed to restart {status} component '{service_id}': {err}"),
+                    fix_hint: Some(format!("Run `owo log query` and check '{service_id}'")),
+                },
+            })
+        })
+        .collect()
 }
 
 fn default_legacy_owo_toml_path() -> Option<PathBuf> {
@@ -2807,6 +2900,65 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    fn supervised_health() -> Map<String, Value> {
+        let health = json!({
+            "supervised": [
+                { "service_id": "auth", "status": "degraded", "recent_launches": 5 },
+                { "service_id": "ptyd", "status": "missing", "recent_launches": 0 },
+                { "service_id": "mux", "status": "running", "recent_launches": 1 },
+                { "service_id": "stats", "status": "stopped", "recent_launches": 0 }
+            ]
+        });
+        health.as_object().cloned().unwrap_or_default()
+    }
+
+    #[test]
+    fn supervision_checks_report_degraded_and_missing_without_restarting() {
+        let mut started = Vec::new();
+        let checks = supervision_checks(&supervised_health(), false, |id| {
+            started.push(id.to_owned());
+            Ok(())
+        });
+        let got: Vec<(&str, &str)> = checks
+            .iter()
+            .map(|c| (c.id.as_str(), c.status.as_str()))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("component.auth.supervision", "failed"),
+                ("component.ptyd.supervision", "warn")
+            ]
+        );
+        assert!(
+            started.is_empty(),
+            "doctor without --fix must not start anything"
+        );
+    }
+
+    #[test]
+    fn supervision_checks_fix_restarts_degraded_and_missing_only() {
+        let mut started = Vec::new();
+        let checks = supervision_checks(&supervised_health(), true, |id| {
+            started.push(id.to_owned());
+            if id == "ptyd" {
+                Err("cold_start_failed".to_owned())
+            } else {
+                Ok(())
+            }
+        });
+        assert_eq!(started, ["auth", "ptyd"]);
+        let statuses: Vec<&str> = checks.iter().map(|c| c.status.as_str()).collect();
+        assert_eq!(statuses, ["fixed", "failed"]);
+        assert!(checks[1].message.contains("cold_start_failed"));
+    }
+
+    #[test]
+    fn supervision_checks_tolerate_old_owod_without_supervised_field() {
+        let checks = supervision_checks(&Map::new(), true, |_| Err("unreachable".to_owned()));
+        assert!(checks.is_empty());
     }
 
     #[test]

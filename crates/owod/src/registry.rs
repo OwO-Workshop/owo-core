@@ -1116,6 +1116,25 @@ impl ServiceRegistry {
         self.launch_specs.get(service_id)
     }
 
+    /// Returns `true` when owod supervises `service_id`: a launchable component declaring
+    /// `keep_alive` or `run_at_load`.
+    #[must_use]
+    pub fn is_supervised(&self, service_id: &str) -> bool {
+        self.launch_specs
+            .get(service_id)
+            .is_some_and(|s| s.is_launchable() && (s.keep_alive || s.run_at_load))
+    }
+
+    /// Returns every supervised component id (see [`Self::is_supervised`]).
+    #[must_use]
+    pub fn supervised_component_ids(&self) -> Vec<String> {
+        self.launch_specs
+            .keys()
+            .filter(|id| self.is_supervised(id))
+            .cloned()
+            .collect()
+    }
+
     /// Marks `service_id` offline on an explicit `service.stop`, returning its eviction record if
     /// it was online.
     pub fn mark_service_stopped(
