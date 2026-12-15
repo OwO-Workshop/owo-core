@@ -6,8 +6,9 @@
 use owo_mux::metal_renderer::MetalSceneRenderer;
 use owo_mux::raster::SceneRasterTarget;
 use owo_mux::render_target::{
-    iter_cell_grid_clusters, terminal_cell_width, CellGridStyle, ColorRgba, MuxRenderTarget, Rect,
-    RenderScene, RenderedFrame, SceneText, TextAlign, Z_PANEL,
+    classify_glyph_fallback, iter_cell_grid_clusters, terminal_cell_width, CellGridSpan,
+    CellGridStyle, ColorRgba, GlyphFallback, MuxRenderTarget, Rect, RenderScene, RenderedFrame,
+    SceneText, TextAlign, UnderlineStyle, Z_PANEL,
 };
 use owo_mux::DisplayMode;
 
@@ -604,5 +605,504 @@ fn cell_grid_handles_invalid_advance_combining_clusters_and_clipping() -> TestRe
 
     let mad = mean_abs_channel_diff(&gpu_frame.rgba_pixels, &cpu_frame.rgba_pixels);
     assert!(mad < 2.0, "edge-case Metal vs CPU parity drifted: MAD={mad:.3}");
+    Ok(())
+}
+
+fn count_chromatic_pixels(
+    frame: &RenderedFrame,
+    x0: u32,
+    y0: u32,
+    x1: u32,
+    y1: u32,
+    min_chroma: u8,
+) -> usize {
+    let mut count = 0usize;
+    let max_x = x1.min(frame.width);
+    let max_y = y1.min(frame.height);
+    for y in y0..max_y {
+        for x in x0..max_x {
+            if let Some(px) = frame.pixel_at(x, y) {
+                let hi = px.r.max(px.g).max(px.b);
+                let lo = px.r.min(px.g).min(px.b);
+                if hi.saturating_sub(lo) >= min_chroma {
+                    count += 1;
+                }
+            }
+        }
+    }
+    count
+}
+
+#[test]
+fn color_emoji_renders_chromatic_rgb_not_monochrome_with_metal_cpu_parity() -> TestResult {
+    let bg = ColorRgba::rgb(16, 18, 24);
+    let fg = ColorRgba::rgb(255, 255, 255);
+    let scale = 2.0;
+    let mut scene = RenderScene::new(360, 120, scale, bg, "clean-studio", DisplayMode::Boring);
+    let base = CellGridStyle::new(CELL_ADVANCE);
+
+    // Row 0 (y=12..32): normal color emoji with pure-white fg (must remain colorful, not white).
+    scene.push_text(SceneText::cell_grid(
+        "emoji_normal",
+        Rect::new(16.0, 12.0, 320.0, ROW_H),
+        "🔥 🚀 🦀 🎉",
+        FONT_SIZE,
+        false,
+        fg,
+        base,
+    ));
+    // Row 1 (y=48..68): dim color emoji (must be fainter than row 0, still chromatic).
+    scene.push_text(SceneText::cell_grid(
+        "emoji_dim",
+        Rect::new(16.0, 48.0, 320.0, ROW_H),
+        "🔥 🚀 🦀 🎉",
+        FONT_SIZE,
+        false,
+        fg,
+        base.with_dim(true),
+    ));
+    // Row 2 (y=84..104): non-CellGrid translucent UI text mixing ASCII + color emoji + PUA.
+    scene.push_text(SceneText::new(
+        "emoji_ui",
+        Rect::new(16.0, 84.0, 320.0, ROW_H),
+        "Status 🔥 OK 🚀 \u{E999}",
+        FONT_SIZE,
+        false,
+        ColorRgba::rgba(255, 255, 255, 160),
+        TextAlign::Left,
+    ));
+
+    let mut gpu = MetalSceneRenderer::new()?;
+    let (gpu_frame, _timings) = gpu.render_to_offscreen_texture(&scene)?;
+    let mut cpu = SceneRasterTarget::new()?;
+    let cpu_frame = cpu.render_frame(&scene)?;
+
+    for (label, frame) in [("Metal", &gpu_frame), ("CPU", &cpu_frame)] {
+        let normal_chroma = count_chromatic_pixels(frame, 20, 18, 420, 72, 40);
+        assert!(
+            normal_chroma > 150,
+            "{label}: color emoji must render chromatic RGB pixels, not monochrome silhouettes (got {normal_chroma})"
+        );
+        let ui_chroma = count_chromatic_pixels(frame, 20, 162, 420, 216, 40);
+        assert!(
+            ui_chroma > 60,
+            "{label}: UI text color emoji must render chromatic RGB pixels (got {ui_chroma})"
+        );
+        let normal_peak = peak_channel_delta(frame, bg, 20, 18, 420, 72);
+        let dim_peak = peak_channel_delta(frame, bg, 20, 90, 420, 144);
+        assert!(
+            dim_peak > 40 && dim_peak + 30 < normal_peak,
+            "{label}: dim color emoji must render visibly fainter than normal (dim={dim_peak}, normal={normal_peak})"
+        );
+    }
+
+    let stats = gpu.stats();
+    assert!(
+        stats.color_text_atlas_entries >= 4,
+        "expected >=4 cached BGRA8 color emoji tiles, got {}",
+        stats.color_text_atlas_entries
+    );
+
+    let mad = mean_abs_channel_diff(&gpu_frame.rgba_pixels, &cpu_frame.rgba_pixels);
+    assert!(
+        mad <= 3.0,
+        "color emoji Metal vs CPU parity drifted: MAD={mad:.3}"
+    );
+    Ok(())
+}
+
+#[test]
+fn nerdfont_pua_and_powerline_bypass_hollow_box_and_ascii_substitution() -> TestResult {
+    // Box drawing & block elements stay geometric quads; PUA & Powerline flow natively to CoreText.
+    assert_eq!(classify_glyph_fallback('─'), GlyphFallback::RenderedQuads);
+    assert_eq!(classify_glyph_fallback('█'), GlyphFallback::RenderedQuads);
+    for ch in [
+        '\u{E0A0}', '\u{E0A1}', '\u{E0A2}', '\u{E0A3}', '\u{E0B0}', '\u{E0B2}', '\u{F123}',
+        '\u{F8FF}', '\u{F024B}',
+    ] {
+        assert_eq!(
+            classify_glyph_fallback(ch),
+            GlyphFallback::Native,
+            "U+{:04X} must reach CoreText font fallback instead of being intercepted",
+            ch as u32
+        );
+    }
+
+    let bg = ColorRgba::rgb(14, 16, 22);
+    let fg = ColorRgba::rgb(235, 240, 248);
+    let scale = 2.0;
+    let mut scene = RenderScene::new(360, 100, scale, bg, "clean-studio", DisplayMode::Boring);
+    let base = CellGridStyle::new(CELL_ADVANCE);
+
+    // Row 0: PUA / Powerline / macOS system PUA (\u{F8FF}) / unmapped PUA (\u{E999}).
+    scene.push_text(SceneText::cell_grid(
+        "pua_row",
+        Rect::new(16.0, 12.0, 320.0, ROW_H),
+        "\u{E0A0} \u{E0B0} \u{F8FF} \u{E999}",
+        FONT_SIZE,
+        false,
+        fg,
+        base,
+    ));
+    // Row 1: Legacy substituted ASCII 'Y' at col 0 to prove U+E0A0 is NOT replaced by 'Y'.
+    scene.push_text(SceneText::cell_grid(
+        "ascii_y_row",
+        Rect::new(16.0, 48.0, 320.0, ROW_H),
+        "Y",
+        FONT_SIZE,
+        false,
+        fg,
+        base,
+    ));
+
+    let mut gpu = MetalSceneRenderer::new()?;
+    let (gpu_frame, _timings) = gpu.render_to_offscreen_texture(&scene)?;
+    let mut cpu = SceneRasterTarget::new()?;
+    let cpu_frame = cpu.render_frame(&scene)?;
+
+    let cell_px = f64::from(CELL_ADVANCE) * scale;
+    let col_range = |col: usize| -> (u32, u32) {
+        (
+            (16.0 * scale + (col as f64) * cell_px).floor() as u32,
+            (16.0 * scale + ((col + 1) as f64) * cell_px).ceil() as u32,
+        )
+    };
+
+    for (label, frame) in [("Metal", &gpu_frame), ("CPU", &cpu_frame)] {
+        for (name, col) in [
+            ("U+E0A0", 0usize),
+            ("U+E0B0", 2),
+            ("U+F8FF", 4),
+            ("U+E999", 6),
+        ] {
+            let (cx0, cx1) = col_range(col);
+            let ink = count_non_bg_pixels(frame, bg, cx0, 20, cx1, 64);
+            assert!(
+                ink > 10,
+                "{label}: {name} at col {col} must render visible pixels (got {ink})"
+            );
+        }
+
+        // U+E0A0 must NOT be identical to ASCII 'Y'.
+        let (c0x0, c0x1) = col_range(0);
+        let e0a0_reg = extract_region(frame, c0x0, 24, c0x1, 64);
+        let y_reg = extract_region(frame, c0x0, 96, c0x1, 136);
+        assert_ne!(
+            e0a0_reg, y_reg,
+            "{label}: U+E0A0 must not be substituted with ASCII 'Y'"
+        );
+
+        // macOS system PUA U+F8FF (Apple logo) has solid filled interior pixels, not a hollow box!
+        let (f8x0, f8x1) = col_range(4);
+        let mid_x = (f8x0 + f8x1) / 2;
+        let center_ink = count_non_bg_pixels(frame, bg, mid_x - 2, 34, mid_x + 3, 52);
+        assert!(
+            center_ink > 8,
+            "{label}: U+F8FF must render natively via CoreText with filled interior (got {center_ink} center px)"
+        );
+
+        // Unmapped PUA U+E999 must never leak macOS LastResort `[?]` tofu (its crisp fallback frame
+        // has a clean empty interior, whereas LastResort draws a `?` across the center).
+        let (e9x0, e9x1) = col_range(6);
+        let e9_mid_x = (e9x0 + e9x1) / 2;
+        let e9_center_ink = count_non_bg_pixels(frame, bg, e9_mid_x - 1, 38, e9_mid_x + 2, 46);
+        assert_eq!(
+            e9_center_ink, 0,
+            "{label}: unmapped PUA U+E999 leaked LastResort [?] tofu into cell center ({e9_center_ink} px)"
+        );
+    }
+
+    let mad = mean_abs_channel_diff(&gpu_frame.rgba_pixels, &cpu_frame.rgba_pixels);
+    assert!(
+        mad <= 2.0,
+        "Nerd Font / PUA Metal vs CPU parity drifted: MAD={mad:.3}"
+    );
+    Ok(())
+}
+
+#[test]
+fn styled_underlines_and_custom_underline_color_render_distinctly_with_parity() -> TestResult {
+    let bg = ColorRgba::rgb(12, 14, 20);
+    let fg = ColorRgba::rgb(235, 240, 248);
+    let red = ColorRgba::rgb(255, 72, 72);
+    let amber = ColorRgba::rgb(245, 190, 60);
+    let cyan = ColorRgba::rgb(64, 210, 255);
+    let scale = 2.0;
+
+    let mut scene = RenderScene::new(260, 210, scale, bg, "clean-studio", DisplayMode::Boring);
+    let base = CellGridStyle::new(CELL_ADVANCE);
+    let styles = [
+        ("single", 10.0, base.with_underline_style(UnderlineStyle::Single)),
+        ("double", 42.0, base.with_underline_style(UnderlineStyle::Double)),
+        (
+            "curly",
+            74.0,
+            base.with_underline_style(UnderlineStyle::Curly)
+                .with_underline_color(Some(red)),
+        ),
+        (
+            "dotted",
+            106.0,
+            base.with_underline_style(UnderlineStyle::Dotted)
+                .with_underline_color(Some(amber)),
+        ),
+        (
+            "dashed",
+            138.0,
+            base.with_underline_style(UnderlineStyle::Dashed)
+                .with_underline_color(Some(cyan)),
+        ),
+        ("none", 170.0, base.with_underline_style(UnderlineStyle::None)),
+    ];
+    for (id, y, style) in styles {
+        scene.push_text(SceneText::cell_grid(
+            id,
+            Rect::new(16.0, y, 220.0, ROW_H),
+            "        ",
+            FONT_SIZE,
+            false,
+            fg,
+            style,
+        ));
+    }
+
+    let mut gpu = MetalSceneRenderer::new()?;
+    let (gpu_frame, _timings) = gpu.render_to_offscreen_texture(&scene)?;
+    let mut cpu = SceneRasterTarget::new()?;
+    let cpu_frame = cpu.render_frame(&scene)?;
+
+    let x0 = 32u32;
+    let x1 = 160u32;
+    for (label, frame) in [("Metal", &gpu_frame), ("CPU", &cpu_frame)] {
+        let mut regions = Vec::new();
+        for (idx, (name, y, _)) in styles.iter().enumerate() {
+            let y0 = (*y * scale) as u32;
+            let y1 = ((*y + ROW_H) * scale) as u32;
+            let ink = count_non_bg_pixels(frame, bg, x0, y0, x1, y1);
+            if idx == 5 {
+                assert_eq!(ink, 0, "{label}: UnderlineStyle::None must render 0 pixels");
+            } else {
+                assert!(
+                    ink >= 30,
+                    "{label}: underline style '{name}' must render visible stroke (got {ink} px)"
+                );
+                regions.push((name, extract_region(frame, x0, y0, x1, y1)));
+            }
+        }
+        // Every underline style must be visually distinct from all others.
+        for i in 0..regions.len() {
+            for j in (i + 1)..regions.len() {
+                assert_ne!(
+                    regions[i].1, regions[j].1,
+                    "{label}: underline styles '{}' and '{}' rendered identically",
+                    regions[i].0, regions[j].0
+                );
+            }
+        }
+        // Curly red underline must contain strong red pixels (independent of white fg).
+        let curly_red_px = (148..188u32)
+            .flat_map(|y| (x0..x1).map(move |x| (x, y)))
+            .filter(|&(x, y)| {
+                frame
+                    .pixel_at(x, y)
+                    .is_some_and(|px| px.r > 180 && px.g < 120 && px.b < 120)
+            })
+            .count();
+        assert!(
+            curly_red_px > 40,
+            "{label}: red curly underline must use underline_color (got {curly_red_px} red px)"
+        );
+    }
+
+    let mad = mean_abs_channel_diff(&gpu_frame.rgba_pixels, &cpu_frame.rgba_pixels);
+    assert!(
+        mad <= 2.0,
+        "styled underline Metal vs CPU parity drifted: MAD={mad:.3}"
+    );
+    Ok(())
+}
+
+#[test]
+fn vt_authoritative_cell_grid_spans_override_eaw_width_heuristics() -> TestResult {
+    let bg = ColorRgba::rgb(12, 14, 20);
+    let fg = ColorRgba::rgb(235, 240, 248);
+    let scale = 2.0;
+    let origin_x = 16.0;
+    let base = CellGridStyle::new(CELL_ADVANCE);
+
+    let mut scene = RenderScene::new(260, 80, scale, bg, "clean-studio", DisplayMode::Boring);
+    // Row 0: reference space-padded grid placing 'B' at col 3 and 'C' at col 6.
+    scene.push_text(SceneText::cell_grid(
+        "ref_cols",
+        Rect::new(origin_x, 10.0, 220.0, ROW_H),
+        "   B  C",
+        FONT_SIZE,
+        false,
+        fg,
+        base.with_underline(true),
+    ));
+
+    // Row 1: VT-authoritative spans placing "A" at col 0 (w=1), "❤\u{FE0F}" at col 1 (w=2,
+    // overriding terminal_cell_width('❤') == 1!), "B" at col 3 (w=1), "C" at col 6 (w=1),
+    // plus an out-of-bounds span that must be ignored safely without panicking.
+    let text = "A❤\u{FE0F}BC";
+    let a_end = "A".len() as u32;
+    let heart_end = "A❤\u{FE0F}".len() as u32;
+    let b_end = "A❤\u{FE0F}B".len() as u32;
+    let c_end = text.len() as u32;
+    let spans = vec![
+        CellGridSpan::new(0, 1, 0, a_end),
+        CellGridSpan::new(1, 2, a_end, heart_end),
+        CellGridSpan::new(3, 1, heart_end, b_end),
+        CellGridSpan::new(6, 1, b_end, c_end),
+        CellGridSpan::new(7, 1, 999, 1005), // invalid byte bounds: must be ignored safely
+    ];
+    scene.push_text(
+        SceneText::cell_grid(
+            "vt_spans",
+            Rect::new(origin_x, 42.0, 220.0, ROW_H),
+            text,
+            FONT_SIZE,
+            false,
+            fg,
+            base.with_underline(true),
+        )
+        .with_cell_spans(spans),
+    );
+
+    let mut gpu = MetalSceneRenderer::new()?;
+    let (gpu_frame, _timings) = gpu.render_to_offscreen_texture(&scene)?;
+    let mut cpu = SceneRasterTarget::new()?;
+    let cpu_frame = cpu.render_frame(&scene)?;
+
+    let cell_px = f64::from(CELL_ADVANCE) * scale;
+    for col in [3usize, 6usize] {
+        let cx0 = (origin_x * scale + (col as f64) * cell_px).floor() as u32;
+        let cx1 = (origin_x * scale + ((col + 1) as f64) * cell_px).ceil() as u32;
+        for (label, frame) in [("Metal", &gpu_frame), ("CPU", &cpu_frame)] {
+            let ref_cell = extract_region(frame, cx0, 20, cx1, 60);
+            let span_cell = extract_region(frame, cx0, 84, cx1, 124);
+            assert!(
+                count_non_bg_pixels(frame, bg, cx0, 20, cx1, 60) > 20,
+                "{label}: reference col {col} must have visible glyph"
+            );
+            assert_eq!(
+                ref_cell, span_cell,
+                "{label}: VT-authoritative CellGridSpan col {col} must match exact cell grid position"
+            );
+        }
+    }
+
+    let mad = mean_abs_channel_diff(&gpu_frame.rgba_pixels, &cpu_frame.rgba_pixels);
+    assert!(
+        mad <= 2.5,
+        "VT-authoritative spans Metal vs CPU parity drifted: MAD={mad:.3}"
+    );
+    Ok(())
+}
+
+#[test]
+fn combined_emoji_pua_and_styled_underlines_showcase_maintains_parity() -> TestResult {
+    let bg = ColorRgba::rgb(16, 18, 26);
+    let fg = ColorRgba::rgb(236, 240, 248);
+    let accent = ColorRgba::rgb(125, 211, 252);
+    let mut scene = RenderScene::new(560, 180, 2.0, bg, "clean-studio", DisplayMode::Boring);
+    let base = CellGridStyle::new(CELL_ADVANCE);
+
+    scene.push_text(SceneText::new(
+        "hdr",
+        Rect::new(16.0, 10.0, 528.0, 22.0),
+        "BGRA8 Color Emoji | Native PUA | Styled Undercurls",
+        12.0,
+        true,
+        accent,
+        TextAlign::Left,
+    ));
+    scene.push_text(SceneText::cell_grid(
+        "emoji_row",
+        Rect::new(16.0, 44.0, 528.0, ROW_H),
+        "Emoji:   🔥 🚀 🦀 🎉 ✨ 🌈",
+        FONT_SIZE,
+        false,
+        fg,
+        base,
+    ));
+    scene.push_text(SceneText::cell_grid(
+        "pua_row",
+        Rect::new(16.0, 84.0, 528.0, ROW_H),
+        "Nerd/PUA: \u{E0A0} \u{E0A1} \u{E0A2} \u{E0B0} \u{F8FF} \u{F123} \u{F024B}",
+        FONT_SIZE,
+        false,
+        fg,
+        base,
+    ));
+    scene.push_text(SceneText::cell_grid(
+        "ul_label",
+        Rect::new(16.0, 124.0, 100.0, ROW_H),
+        "Underlines:",
+        FONT_SIZE,
+        false,
+        fg,
+        base,
+    ));
+
+    let segments = [
+        ("ul_single", 112.0, "Single", UnderlineStyle::Single, None),
+        (
+            "ul_double",
+            176.0,
+            "Double",
+            UnderlineStyle::Double,
+            Some(ColorRgba::rgb(147, 197, 253)),
+        ),
+        (
+            "ul_curly",
+            240.0,
+            "Curly",
+            UnderlineStyle::Curly,
+            Some(ColorRgba::rgb(255, 80, 80)),
+        ),
+        (
+            "ul_dotted",
+            296.0,
+            "Dotted",
+            UnderlineStyle::Dotted,
+            Some(ColorRgba::rgb(250, 204, 21)),
+        ),
+        (
+            "ul_dashed",
+            360.0,
+            "Dashed",
+            UnderlineStyle::Dashed,
+            Some(ColorRgba::rgb(74, 222, 128)),
+        ),
+    ];
+    for (id, x, label, ul_style, ul_color) in segments {
+        scene.push_text(SceneText::cell_grid(
+            id,
+            Rect::new(x, 124.0, 80.0, ROW_H),
+            label,
+            FONT_SIZE,
+            false,
+            fg,
+            base.with_underline_style(ul_style)
+                .with_underline_color(ul_color),
+        ));
+    }
+
+    let mut gpu = MetalSceneRenderer::new()?;
+    let (gpu_frame, _timings) = gpu.render_to_offscreen_texture(&scene)?;
+    let mut cpu = SceneRasterTarget::new()?;
+    let cpu_frame = cpu.render_frame(&scene)?;
+
+    let mad = mean_abs_channel_diff(&gpu_frame.rgba_pixels, &cpu_frame.rgba_pixels);
+    assert!(
+        mad <= 2.5,
+        "combined showcase Metal vs CPU parity drifted: MAD={mad:.3}"
+    );
+    assert!(
+        count_chromatic_pixels(&gpu_frame, 140, 80, 560, 140, 40) > 200,
+        "showcase emoji row must render full color RGB on Metal"
+    );
     Ok(())
 }

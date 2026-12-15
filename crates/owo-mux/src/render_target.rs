@@ -531,12 +531,24 @@ impl SceneQuad {
     }
 }
 
+/// Underline stroke style for terminal cell-grid runs (SGR `4:0`..`4:5`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum UnderlineStyle {
+    #[default]
+    None,
+    Single,
+    Double,
+    Curly,
+    Dotted,
+    Dashed,
+}
+
 /// Monospace cell-grid styling options for [`TextAlign::CellGrid`].
 ///
 /// When active on a [`SceneText`], both `MetalSceneRenderer` and `SceneRasterTarget` rasterize
 /// and cache individual glyph clusters keyed by `(cluster, font_size, bold, italic)` and place
 /// each cluster at exact cell-aligned X coordinates (`x + col * cell_advance`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Eq)]
 pub struct CellGridStyle {
     /// Canonicalized `f32::to_bits()` of logical points per terminal column (`> 0.0`).
     cell_advance_bits: u32,
@@ -544,10 +556,29 @@ pub struct CellGridStyle {
     pub italic: bool,
     /// SGR 2 faint/dim attribute (reduces foreground opacity cleanly).
     pub dim: bool,
-    /// SGR 4 underline stroke beneath the baseline.
+    /// SGR 4 underline active flag (kept in sync with `underline_style`).
     pub underline: bool,
     /// SGR 9 strikethrough stroke across glyph mid-height.
     pub strikethrough: bool,
+    /// SGR `4:0`..`4:5` underline stroke style (`Single`, `Double`, `Curly`, `Dotted`, `Dashed`).
+    pub underline_style: UnderlineStyle,
+    /// Optional SGR 58 independent underline color (defaults to effective foreground when `None`).
+    pub underline_color: Option<ColorRgba>,
+    /// True when `SceneText::text` carries VT-authoritative `(col, width, byte_start, byte_end)`
+    /// span metadata attached via [`SceneText::with_cell_spans`].
+    authoritative_spans: bool,
+}
+
+impl PartialEq for CellGridStyle {
+    fn eq(&self, other: &Self) -> bool {
+        self.cell_advance_bits == other.cell_advance_bits
+            && self.italic == other.italic
+            && self.dim == other.dim
+            && self.underline == other.underline
+            && self.strikethrough == other.strikethrough
+            && self.underline_style == other.underline_style
+            && self.underline_color == other.underline_color
+    }
 }
 
 impl CellGridStyle {
@@ -566,6 +597,9 @@ impl CellGridStyle {
             dim: false,
             underline: false,
             strikethrough: false,
+            underline_style: UnderlineStyle::None,
+            underline_color: None,
+            authoritative_spans: false,
         }
     }
 
@@ -589,6 +623,24 @@ impl CellGridStyle {
     #[must_use]
     pub const fn with_underline(mut self, underline: bool) -> Self {
         self.underline = underline;
+        self.underline_style = if underline {
+            UnderlineStyle::Single
+        } else {
+            UnderlineStyle::None
+        };
+        self
+    }
+
+    #[must_use]
+    pub const fn with_underline_style(mut self, style: UnderlineStyle) -> Self {
+        self.underline_style = style;
+        self.underline = !matches!(style, UnderlineStyle::None);
+        self
+    }
+
+    #[must_use]
+    pub const fn with_underline_color(mut self, color: Option<ColorRgba>) -> Self {
+        self.underline_color = color;
         self
     }
 
@@ -597,6 +649,118 @@ impl CellGridStyle {
         self.strikethrough = strikethrough;
         self
     }
+
+    /// Resolves the active underline style, honoring direct mutation of `self.underline = true`.
+    #[must_use]
+    pub const fn effective_underline_style(self) -> UnderlineStyle {
+        match self.underline_style {
+            UnderlineStyle::None if self.underline => UnderlineStyle::Single,
+            other => other,
+        }
+    }
+
+    /// Resolves the underline stroke color (explicit SGR 58 `underline_color` or effective `fg`).
+    #[must_use]
+    pub const fn effective_underline_color(self, effective_fg: ColorRgba) -> ColorRgba {
+        match self.underline_color {
+            Some(c) => c,
+            None => effective_fg,
+        }
+    }
+    const fn with_authoritative_spans(mut self, enabled: bool) -> Self {
+        self.authoritative_spans = enabled;
+        self
+    }
+}
+
+/// VT-authoritative cell placement for a single grapheme slice inside [`SceneText::text`].
+///
+/// Allows terminal backends (e.g., Mode 2027 / `libghostty-vt`) to supply exact `(col, width)`
+/// cell coordinates rather than re-running heuristic [`terminal_cell_width`] classification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CellGridSpan {
+    /// Column offset relative to `SceneText::x` (in multiples of `cell_advance`).
+    pub col: u16,
+    /// Authoritative display width in terminal cells (`1` or `2`).
+    pub width: u16,
+    /// Inclusive UTF-8 byte start index inside `SceneText::display_text()`.
+    pub byte_start: u32,
+    /// Exclusive UTF-8 byte end index inside `SceneText::display_text()`.
+    pub byte_end: u32,
+}
+
+impl CellGridSpan {
+    #[must_use]
+    pub const fn new(col: u16, width: u16, byte_start: u32, byte_end: u32) -> Self {
+        Self {
+            col,
+            width,
+            byte_start,
+            byte_end,
+        }
+    }
+}
+
+/// Zero-allocation iterator yielding validated VT-authoritative `(CellGridSpan, grapheme)` entries.
+#[derive(Debug, Clone)]
+pub struct CellGridSpanIter<'a> {
+    display: &'a str,
+    trailer: &'a str,
+}
+
+impl<'a> Iterator for CellGridSpanIter<'a> {
+    type Item = (CellGridSpan, &'a str);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            if self.trailer.is_empty() {
+                return None;
+            }
+            let (entry, rest) = match self.trailer.split_once(';') {
+                Some((head, tail)) => (head, tail),
+                None => (self.trailer, ""),
+            };
+            self.trailer = rest;
+            if entry.is_empty() {
+                continue;
+            }
+            let mut parts = entry.split(',');
+            let Some(col) = parts.next().and_then(|s| s.parse::<u16>().ok()) else {
+                continue;
+            };
+            let Some(width) = parts.next().and_then(|s| s.parse::<u16>().ok()) else {
+                continue;
+            };
+            let Some(byte_start) = parts.next().and_then(|s| s.parse::<u32>().ok()) else {
+                continue;
+            };
+            let Some(byte_end) = parts.next().and_then(|s| s.parse::<u32>().ok()) else {
+                continue;
+            };
+            let Some(grapheme) = self.display.get(byte_start as usize..byte_end as usize) else {
+                continue;
+            };
+            return Some((
+                CellGridSpan::new(col, width, byte_start, byte_end),
+                grapheme,
+            ));
+        }
+    }
+}
+
+fn encode_authoritative_spans(raw_text: &str, spans: &[CellGridSpan]) -> String {
+    use std::fmt::Write as _;
+    let mut encoded = String::with_capacity(raw_text.len() + 1 + spans.len() * 14);
+    encoded.push_str(raw_text);
+    encoded.push('\0');
+    for span in spans {
+        let _ = write!(
+            encoded,
+            "{},{},{},{};",
+            span.col, span.width, span.byte_start, span.byte_end
+        );
+    }
+    encoded
 }
 
 /// Horizontal text alignment inside a [`SceneText`] bounding box.
@@ -813,18 +977,65 @@ pub struct CellDecorationParams {
     pub style: CellGridStyle,
 }
 
-/// Computes clipped physical-pixel rectangles for optional SGR 4 underline and SGR 9
-/// strikethrough strokes so `MetalSceneRenderer` and `SceneRasterTarget` stay pixel-locked.
+/// Clipped physical-pixel parameters for an analytical anti-aliased sine-wave undercurl.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct UndercurlGeometry {
+    pub x0: i64,
+    pub y0: i64,
+    pub x1: i64,
+    pub y1: i64,
+    pub origin_x: f32,
+    pub center_y: f32,
+    pub wavelength: f32,
+    pub amplitude: f32,
+    pub half_thickness: f32,
+}
+
+/// Full clipped cell-grid underline and strikethrough geometry shared by GPU and CPU renderers.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CellDecorations {
+    pub underline_rects: Vec<CellStrokeRect>,
+    pub undercurl: Option<UndercurlGeometry>,
+    pub strikethrough: Option<CellStrokeRect>,
+}
+
+/// Evaluates anti-aliased sine-wave coverage in `[0.0, 1.0]` at pixel center `(px, py)`
+/// using the exact slope-normalized distance formula shared with the Metal fragment shader.
 #[must_use]
-pub fn compute_cell_decoration_rects(
-    params: CellDecorationParams,
-) -> (Option<CellStrokeRect>, Option<CellStrokeRect>) {
+pub fn eval_undercurl_coverage(px: f32, py: f32, wave: UndercurlGeometry) -> f32 {
+    let k = std::f32::consts::TAU / wave.wavelength.max(1.0);
+    let phase = (px - wave.origin_x) * k;
+    let wave_y = wave.center_y + wave.amplitude * phase.sin();
+    let slope = wave.amplitude * k * phase.cos();
+    let dist = (py - wave_y).abs() / (1.0 + slope * slope).sqrt();
+    (wave.half_thickness + 0.5 - dist).clamp(0.0, 1.0)
+}
+
+/// Computes clipped physical-pixel geometry for styled SGR 4 underlines (`Single`, `Double`,
+/// `Curly`, `Dotted`, `Dashed`) and SGR 9 strikethrough strokes so `MetalSceneRenderer` and
+/// `SceneRasterTarget` stay pixel-locked.
+#[must_use]
+pub fn compute_cell_decorations(params: CellDecorationParams) -> CellDecorations {
+    let ul_style = params.style.effective_underline_style();
+    let empty = CellDecorations {
+        underline_rects: Vec::new(),
+        undercurl: None,
+        strikethrough: None,
+    };
     if params.total_cols == 0
-        || (!params.style.underline && !params.style.strikethrough)
+        || (ul_style == UnderlineStyle::None && !params.style.strikethrough)
         || !params.cell_advance_px.is_finite()
         || params.cell_advance_px <= 0.0
+        || !params.scale.is_finite()
+        || params.scale <= 0.0
+        || !params.rx.is_finite()
+        || !params.ry.is_finite()
+        || !params.rw.is_finite()
+        || !params.rh.is_finite()
+        || !params.ascent.is_finite()
+        || !params.descent.is_finite()
     {
-        return (None, None);
+        return empty;
     }
 
     let clip_x0 = (params.rx.floor() as i64).clamp(0, i64::from(params.phys_w));
@@ -832,7 +1043,7 @@ pub fn compute_cell_decoration_rects(
     let clip_x1 = ((params.rx + params.rw).ceil() as i64).clamp(0, i64::from(params.phys_w));
     let clip_y1 = ((params.ry + params.rh).ceil() as i64).clamp(0, i64::from(params.phys_h));
     if clip_x1 <= clip_x0 || clip_y1 <= clip_y0 {
-        return (None, None);
+        return empty;
     }
 
     let span_x0 = (params.rx.round() as i64).max(clip_x0);
@@ -840,21 +1051,23 @@ pub fn compute_cell_decoration_rects(
         as i64)
         .min(clip_x1);
     if span_x1 <= span_x0 {
-        return (None, None);
+        return empty;
     }
 
+    let clip_h = (clip_y1 - clip_y0).max(1);
     let line_h = params.ascent + params.descent;
     let y_top_baseline = if params.rh > line_h {
         params.ry + (params.rh - line_h) * 0.5 + params.ascent
     } else {
         params.ry + params.ascent
     };
-    let stroke_h = (params.scale.round() as i64).max(1);
+    let stroke_h = (params.scale.round() as i64).clamp(1, clip_h);
 
-    let make_stroke = |raw_y0: i64| -> Option<CellStrokeRect> {
-        let max_y0 = (clip_y1 - stroke_h).max(clip_y0);
+    let make_stroke = |raw_y0: i64, h: i64| -> Option<CellStrokeRect> {
+        let h = h.clamp(1, clip_h);
+        let max_y0 = clip_y1.saturating_sub(h).max(clip_y0);
         let y0 = raw_y0.clamp(clip_y0, max_y0);
-        let y1 = (y0 + stroke_h).min(clip_y1);
+        let y1 = y0.saturating_add(h).min(clip_y1);
         (y1 > y0).then_some(CellStrokeRect {
             x0: span_x0,
             y0,
@@ -863,21 +1076,105 @@ pub fn compute_cell_decoration_rects(
         })
     };
 
-    let underline = if params.style.underline {
-        let u_y0 = (y_top_baseline + (params.descent * 0.45).max(params.scale)).round() as i64;
-        make_stroke(u_y0)
-    } else {
-        None
-    };
+    let u_y0 = (y_top_baseline + (params.descent * 0.45).max(params.scale)).round() as i64;
+    let mut underline_rects = Vec::new();
+    let mut undercurl = None;
+
+    match ul_style {
+        UnderlineStyle::None => {}
+        UnderlineStyle::Single => {
+            if let Some(r) = make_stroke(u_y0, stroke_h) {
+                underline_rects.push(r);
+            }
+        }
+        UnderlineStyle::Double => {
+            let bar_h = (stroke_h / 2).max(1);
+            let gap = stroke_h.max(1);
+            let top_raw = u_y0.saturating_sub(bar_h.saturating_add(gap) / 2);
+            if let Some(top) = make_stroke(top_raw, bar_h) {
+                underline_rects.push(top);
+                let bot_raw = top.y0.saturating_add(bar_h).saturating_add(gap);
+                if let Some(bot) = make_stroke(bot_raw, bar_h) {
+                    if bot.y0 >= top.y1 {
+                        underline_rects.push(bot);
+                    }
+                }
+            }
+        }
+        UnderlineStyle::Dotted | UnderlineStyle::Dashed => {
+            if let Some(band) = make_stroke(u_y0, stroke_h) {
+                let (seg_w, step) = if ul_style == UnderlineStyle::Dotted {
+                    let dot_w = stroke_h.max(1);
+                    (dot_w, dot_w.saturating_mul(2).max(2))
+                } else {
+                    let dash_w =
+                        ((params.cell_advance_px * 0.5).round() as i64).max(stroke_h.saturating_mul(2));
+                    let gap_w = ((params.cell_advance_px * 0.3).round() as i64).max(stroke_h);
+                    (dash_w.max(1), dash_w.saturating_add(gap_w).max(2))
+                };
+                let mut x = span_x0;
+                while x < span_x1 {
+                    let x1 = x.saturating_add(seg_w).min(span_x1);
+                    if x1 > x {
+                        underline_rects.push(CellStrokeRect {
+                            x0: x,
+                            y0: band.y0,
+                            x1,
+                            y1: band.y1,
+                        });
+                    }
+                    let next = x.saturating_add(step);
+                    if next <= x {
+                        break;
+                    }
+                    x = next;
+                }
+            }
+        }
+        UnderlineStyle::Curly => {
+            let wavelength = (params.cell_advance_px as f32).max(4.0);
+            let max_amp = (clip_h as f64) * 0.25;
+            let amplitude = ((params.descent * 0.32).max(params.scale * 1.05).min(max_amp)) as f32;
+            let half_thickness = (params.scale * 0.55).max(0.65).min((clip_h as f64) * 0.5) as f32;
+            let pad = (amplitude + half_thickness + 1.0).ceil();
+            let raw_cy = (u_y0 as f32) + (stroke_h as f32) * 0.5;
+            let min_cy = (clip_y0 as f32) + amplitude + half_thickness;
+            let max_cy = (clip_y1 as f32) - amplitude - half_thickness;
+            let center_y = if max_cy >= min_cy {
+                raw_cy.clamp(min_cy, max_cy)
+            } else {
+                ((clip_y0 + clip_y1) as f32) * 0.5
+            };
+            let y0 = ((center_y - pad).floor() as i64).max(clip_y0);
+            let y1 = ((center_y + pad).ceil() as i64).min(clip_y1);
+            if y1 > y0 {
+                undercurl = Some(UndercurlGeometry {
+                    x0: span_x0,
+                    y0,
+                    x1: span_x1,
+                    y1,
+                    origin_x: params.rx as f32,
+                    center_y,
+                    wavelength,
+                    amplitude,
+                    half_thickness,
+                });
+            }
+        }
+    }
 
     let strikethrough = if params.style.strikethrough {
         let s_y0 = (y_top_baseline - params.ascent * 0.35).round() as i64;
-        make_stroke(s_y0)
+        make_stroke(s_y0, stroke_h)
     } else {
         None
     };
 
-    (underline, strikethrough)
+    CellDecorations {
+        underline_rects,
+        undercurl,
+        strikethrough,
+    }
 }
 
 /// Monospace `0xProto` text run rendered inside `(x, y, width, height)` in logical points.
@@ -958,7 +1255,7 @@ impl SceneText {
             font_size,
             bold,
             color,
-            TextAlign::CellGrid(style),
+            TextAlign::CellGrid(style.with_authoritative_spans(false)),
         )
     }
 
@@ -969,15 +1266,17 @@ impl SceneText {
     }
 
     /// Enables per-glyph cell-grid rendering with `cell_advance` logical points per column,
-    /// preserving any existing [`CellGridStyle`] flags when already in `CellGrid` mode.
+    /// preserving any existing [`CellGridStyle`] flags and spans when already in cell-grid mode.
     #[must_use]
     pub fn with_cell_advance(mut self, cell_advance: f32) -> Self {
         let updated = match self.align {
             TextAlign::CellGrid(existing) => CellGridStyle::new(cell_advance)
                 .with_italic(existing.italic)
                 .with_dim(existing.dim)
-                .with_underline(existing.underline)
-                .with_strikethrough(existing.strikethrough),
+                .with_underline_style(existing.effective_underline_style())
+                .with_underline_color(existing.underline_color)
+                .with_strikethrough(existing.strikethrough)
+                .with_authoritative_spans(existing.authoritative_spans),
             TextAlign::Left | TextAlign::Center | TextAlign::Right => {
                 CellGridStyle::new(cell_advance)
             }
@@ -986,20 +1285,55 @@ impl SceneText {
         self
     }
 
-    /// Applies a full [`CellGridStyle`] to this text run.
+    /// Applies a full [`CellGridStyle`] to this text run (preserving any attached VT spans).
     #[must_use]
     pub const fn with_cell_grid(mut self, style: CellGridStyle) -> Self {
-        self.align = TextAlign::CellGrid(style);
+        let preserve_spans = matches!(self.align, TextAlign::CellGrid(s) if s.authoritative_spans);
+        self.align = TextAlign::CellGrid(style.with_authoritative_spans(preserve_spans));
         self
     }
 
-    /// Returns the active [`CellGridStyle`] when `self.align` is [`TextAlign::CellGrid`].
+    /// Attaches VT-authoritative cell column/width spans to a cell-grid text run.
+    #[must_use]
+    pub fn with_cell_spans(mut self, spans: impl AsRef<[CellGridSpan]>) -> Self {
+        self.text = encode_authoritative_spans(self.display_text(), spans.as_ref());
+        let style = self
+            .cell_grid_style()
+            .unwrap_or_else(|| CellGridStyle::new(0.0));
+        self.align = TextAlign::CellGrid(style.with_authoritative_spans(true));
+        self
+    }
+
+    /// Returns the active [`CellGridStyle`] when `self.align` is in cell-grid mode.
     #[must_use]
     pub const fn cell_grid_style(&self) -> Option<CellGridStyle> {
         match self.align {
             TextAlign::CellGrid(style) => Some(style),
             TextAlign::Left | TextAlign::Center | TextAlign::Right => None,
         }
+    }
+
+    /// Returns the display text portion of `self.text` (stripping any encoded span metadata).
+    #[must_use]
+    pub fn display_text(&self) -> &str {
+        if matches!(self.align, TextAlign::CellGrid(s) if s.authoritative_spans) {
+            self.text
+                .rsplit_once('\0')
+                .map_or(self.text.as_str(), |(display, _)| display)
+        } else {
+            &self.text
+        }
+    }
+
+    /// Returns a zero-allocation iterator over VT-authoritative `(CellGridSpan, grapheme)`
+    /// entries when attached via [`Self::with_cell_spans`].
+    #[must_use]
+    pub fn iter_cell_grid_spans(&self) -> Option<CellGridSpanIter<'_>> {
+        if !matches!(self.align, TextAlign::CellGrid(s) if s.authoritative_spans) {
+            return None;
+        }
+        let (display, trailer) = self.text.rsplit_once('\0')?;
+        Some(CellGridSpanIter { display, trailer })
     }
 }
 
@@ -1473,35 +1807,31 @@ pub use macos_activation::ensure_prohibited_activation_policy;
 /// [`crate::metal_renderer::MetalSceneRenderer`] GPU pipeline (`A4.4`).
 pub type MetalOffscreenTarget = crate::metal_renderer::MetalSceneRenderer;
 
-/// Classification for characters needing geometric quad fallbacks or safe glyph substitution
-/// when the embedded `0xProto` font lacks native coverage (box-drawing, block elements,
-/// Powerline separators, and Private Use Area icons).
+/// Classification for characters needing gapless geometric quad fallbacks (box-drawing and
+/// block elements) versus flowing natively to CoreText font fallback.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GlyphFallback {
     /// Character should be rendered directly by the font rasterizer.
     Native,
     /// Character is rendered as pixel-aligned geometric quads (emit space in text run).
     RenderedQuads,
-    /// Character is outside font coverage; substitute this safe readable glyph.
+    /// Legacy variant retained for source compatibility; `classify_glyph_fallback` never emits it.
     Substitute(char),
 }
 
-/// Classifies whether `ch` requires a geometric quad fallback or safe glyph substitution.
+/// Classifies whether `ch` requires a geometric quad fallback or should flow natively to CoreText.
+///
+/// Box Drawing (`U+2500..=U+257F`) and Block Elements (`U+2580..=U+259F`) remain gapless
+/// cell-aligned quads so TUI borders never split across line height. Nerd Font, Powerline,
+/// and Private Use Area symbols (`U+E000..=U+F8FF`, `U+F0000..=U+10FFFD`) flow natively to
+/// CoreText font fallback so installed Nerd Font / Powerline glyphs render directly; crisp
+/// fallback rendering happens in the CoreText rasterizer only when no installed font covers
+/// the glyph.
 #[must_use]
 pub const fn classify_glyph_fallback(ch: char) -> GlyphFallback {
     let cp = ch as u32;
     match cp {
-        // Box Drawing (`U+2500..=U+257F`) and Block Elements (`U+2580..=U+259F`):
-        // rendered as gapless cell-aligned quads so TUI frames never break across line height.
         0x2500..=0x259F => GlyphFallback::RenderedQuads,
-        // Powerline iconic symbols lacking coverage in `0xProto` -> clean readable fallbacks.
-        0xE0A0 => GlyphFallback::Substitute('Y'), // Git branch
-        0xE0A1 => GlyphFallback::Substitute('L'), // Line number
-        0xE0A2 => GlyphFallback::Substitute('#'), // Padlock
-        0xE0A3 => GlyphFallback::Substitute('C'), // Column number
-        // Powerline separators (`U+E0B0..=U+E0BF`) and unsupported Private Use Area symbols:
-        // rendered as geometric wedges/chevrons or crisp hollow box quads (zero tofu `.notdef`).
-        0xE000..=0xF8FF | 0x000F_0000..=0x0010_FFFD => GlyphFallback::RenderedQuads,
         _ => GlyphFallback::Native,
     }
 }
@@ -1851,104 +2181,8 @@ fn render_block_element_quads(
     }
 }
 
-fn render_powerline_or_pua_quads(
-    ch: char,
-    cell: Rect,
-    color: ColorRgba,
-    id_prefix: &str,
-    z_layer: u8,
-    scene: &mut RenderScene,
-) {
-    let cp = ch as u32;
-    let slices = 6usize;
-    let slice_h = cell.height / (slices as f64);
-    match cp {
-        // Right-pointing solid arrow (``) or rounded cap (``).
-        0xE0B0 | 0xE0B4 => {
-            for i in 0..slices {
-                let dist = ((i as f64 + 0.5) / (slices as f64) - 0.5).abs() * 2.0;
-                let w = (cell.width * (1.0 - dist)).max(1.5);
-                push_glyph_quad(
-                    scene,
-                    format!("{id_prefix}_{i}"),
-                    Rect::new(cell.x, cell.y + (i as f64) * slice_h, w, slice_h + 0.5),
-                    color,
-                    z_layer,
-                );
-            }
-        }
-        // Left-pointing solid arrow (``) or rounded cap (``).
-        0xE0B2 | 0xE0B6 => {
-            for i in 0..slices {
-                let dist = ((i as f64 + 0.5) / (slices as f64) - 0.5).abs() * 2.0;
-                let w = (cell.width * (1.0 - dist)).max(1.5);
-                push_glyph_quad(
-                    scene,
-                    format!("{id_prefix}_{i}"),
-                    Rect::new(
-                        cell.x + cell.width - w,
-                        cell.y + (i as f64) * slice_h,
-                        w,
-                        slice_h + 0.5,
-                    ),
-                    color,
-                    z_layer,
-                );
-            }
-        }
-        // Thin right chevron (``, ``).
-        0xE0B1 | 0xE0B5 => {
-            for i in 0..slices {
-                let dist = ((i as f64 + 0.5) / (slices as f64) - 0.5).abs() * 2.0;
-                let x = cell.x + (cell.width - 1.5).max(0.0) * (1.0 - dist);
-                push_glyph_quad(
-                    scene,
-                    format!("{id_prefix}_{i}"),
-                    Rect::new(x, cell.y + (i as f64) * slice_h, 1.5, slice_h + 0.5),
-                    color,
-                    z_layer,
-                );
-            }
-        }
-        // Thin left chevron (``, ``).
-        0xE0B3 | 0xE0B7 => {
-            for i in 0..slices {
-                let dist = ((i as f64 + 0.5) / (slices as f64) - 0.5).abs() * 2.0;
-                let x = cell.x + (cell.width - 1.5).max(0.0) * dist;
-                push_glyph_quad(
-                    scene,
-                    format!("{id_prefix}_{i}"),
-                    Rect::new(x, cell.y + (i as f64) * slice_h, 1.5, slice_h + 0.5),
-                    color,
-                    z_layer,
-                );
-            }
-        }
-        // Unsupported Private Use Area glyph: crisp hollow indicator box (never `.notdef` tofu).
-        _ => {
-            let inset_x = (cell.width * 0.2).clamp(1.0, 2.0);
-            let inset_y = (cell.height * 0.22).clamp(2.0, 5.0);
-            let box_w = (cell.width - inset_x * 2.0).max(2.0);
-            let box_h = (cell.height - inset_y * 2.0).max(4.0);
-            scene.push_quad(
-                SceneQuad::new(
-                    format!("{id_prefix}_pua"),
-                    "decoration",
-                    cell.x + inset_x,
-                    cell.y + inset_y,
-                    box_w,
-                    box_h,
-                    ColorRgba::rgba(0, 0, 0, 0),
-                )
-                .with_border(color, 1.0)
-                .with_z_layer(z_layer),
-            );
-        }
-    }
-}
-
-/// Renders geometric fallback quads for box-drawing, block-element, Powerline, or PUA symbols
-/// missing from `0xProto`, returning how the caller should handle the character in `SceneText`.
+/// Renders geometric fallback quads for box-drawing and block-element symbols,
+/// returning how the caller should handle the character in `SceneText`.
 pub fn render_glyph_fallback(
     ch: char,
     cell: Rect,
@@ -1965,7 +2199,7 @@ pub fn render_glyph_fallback(
     match cp {
         0x2500..=0x257F => render_box_drawing_quads(ch, cell, color, id_prefix, z_layer, scene),
         0x2580..=0x259F => render_block_element_quads(ch, cell, color, id_prefix, z_layer, scene),
-        _ => render_powerline_or_pua_quads(ch, cell, color, id_prefix, z_layer, scene),
+        _ => {}
     }
     GlyphFallback::RenderedQuads
 }
@@ -1996,23 +2230,15 @@ mod tests {
     }
 
     #[test]
-    fn glyph_fallback_renders_box_drawing_blocks_powerline_and_pua_without_tofu() {
+    fn glyph_fallback_renders_box_drawing_and_blocks_while_unblocking_pua_for_coretext() {
         assert_eq!(classify_glyph_fallback('A'), GlyphFallback::Native);
         assert_eq!(classify_glyph_fallback('你'), GlyphFallback::Native);
         assert_eq!(classify_glyph_fallback('─'), GlyphFallback::RenderedQuads);
         assert_eq!(classify_glyph_fallback('█'), GlyphFallback::RenderedQuads);
-        assert_eq!(
-            classify_glyph_fallback('\u{E0B0}'),
-            GlyphFallback::RenderedQuads
-        );
-        assert_eq!(
-            classify_glyph_fallback('\u{E0A0}'),
-            GlyphFallback::Substitute('Y')
-        );
-        assert_eq!(
-            classify_glyph_fallback('\u{F123}'),
-            GlyphFallback::RenderedQuads
-        );
+        assert_eq!(classify_glyph_fallback('\u{E0B0}'), GlyphFallback::Native);
+        assert_eq!(classify_glyph_fallback('\u{E0A0}'), GlyphFallback::Native);
+        assert_eq!(classify_glyph_fallback('\u{F123}'), GlyphFallback::Native);
+        assert_eq!(classify_glyph_fallback('\u{F024B}'), GlyphFallback::Native);
 
         let mut scene = RenderScene::new(
             400,
@@ -2024,12 +2250,7 @@ mod tests {
         );
         let cell = Rect::new(10.0, 10.0, 8.06, 21.0);
         let fg = ColorRgba::rgb(220, 230, 240);
-        for (i, ch) in [
-            '┌', '─', '┼', '═', '█', '▓', '\u{E0B0}', '\u{E0B2}', '\u{F001}',
-        ]
-        .into_iter()
-        .enumerate()
-        {
+        for (i, ch) in ['┌', '─', '┼', '═', '█', '▓'].into_iter().enumerate() {
             let before = scene.quads.len();
             let res = render_glyph_fallback(ch, cell, fg, &format!("g_{i}"), Z_PANEL, &mut scene);
             assert_eq!(res, GlyphFallback::RenderedQuads);
@@ -2039,5 +2260,102 @@ mod tests {
                 ch as u32
             );
         }
+    }
+
+    #[test]
+    fn cell_decorations_guard_extreme_scale_nan_and_non_overlapping_double() {
+        let base_style = CellGridStyle::new(8.06)
+            .with_underline_style(UnderlineStyle::Double)
+            .with_strikethrough(true);
+        // Non-finite and non-positive scales must return empty without overflow/panic.
+        for bad_scale in [0.0, -2.0, f64::NAN, f64::INFINITY] {
+            let deco = compute_cell_decorations(CellDecorationParams {
+                rx: 0.0,
+                ry: 0.0,
+                rw: 100.0,
+                rh: 20.0,
+                phys_w: 200,
+                phys_h: 40,
+                scale: bad_scale,
+                ascent: 14.0,
+                descent: 4.0,
+                total_cols: 5,
+                cell_advance_px: 16.0,
+                style: base_style,
+            });
+            assert!(deco.underline_rects.is_empty());
+            assert!(deco.undercurl.is_none());
+            assert!(deco.strikethrough.is_none());
+        }
+        // Extreme finite scale must saturate cleanly without integer overflow.
+        let extreme = compute_cell_decorations(CellDecorationParams {
+            rx: 0.0,
+            ry: 0.0,
+            rw: 100.0,
+            rh: 20.0,
+            phys_w: 200,
+            phys_h: 40,
+            scale: 1.0e18,
+            ascent: 14.0,
+            descent: 4.0,
+            total_cols: 5,
+            cell_advance_px: 16.0,
+            style: base_style,
+        });
+        assert!(!extreme.underline_rects.is_empty());
+
+        // Tight 3px clip box at 4x scale (bar_h = 2) must not emit overlapping double bars.
+        let tight = compute_cell_decorations(CellDecorationParams {
+            rx: 0.0,
+            ry: 0.0,
+            rw: 80.0,
+            rh: 3.0,
+            phys_w: 100,
+            phys_h: 10,
+            scale: 4.0,
+            ascent: 2.0,
+            descent: 1.0,
+            total_cols: 4,
+            cell_advance_px: 16.0,
+            style: base_style,
+        });
+        if tight.underline_rects.len() == 2 {
+            assert!(tight.underline_rects[1].y0 >= tight.underline_rects[0].y1);
+        }
+    }
+
+    #[test]
+    fn copied_span_style_never_leaks_authoritative_flag_or_breaks_equality() {
+        let base = CellGridStyle::new(8.06).with_underline(true);
+        let span_run = SceneText::cell_grid(
+            "spanned",
+            Rect::new(0.0, 0.0, 80.0, 20.0),
+            "AB",
+            13.0,
+            false,
+            ColorRgba::rgb(255, 255, 255),
+            base,
+        )
+        .with_cell_spans([CellGridSpan::new(0, 1, 0, 1), CellGridSpan::new(2, 1, 1, 2)]);
+
+        // PartialEq excludes internal authoritative_spans metadata flag.
+        assert_eq!(span_run.cell_grid_style(), Some(base));
+        assert_eq!(span_run.display_text(), "AB");
+
+        // Reusing the copied style on a plain run containing '\0' must NOT enable span parsing.
+        let Some(copied_style) = span_run.cell_grid_style() else {
+            return;
+        };
+        let plain_with_nul = SceneText::cell_grid(
+            "plain",
+            Rect::new(0.0, 0.0, 80.0, 20.0),
+            "a\0b",
+            13.0,
+            false,
+            ColorRgba::rgb(255, 255, 255),
+            copied_style,
+        );
+        assert!(plain_with_nul.iter_cell_grid_spans().is_none());
+        assert_eq!(plain_with_nul.display_text(), "a\0b");
     }
 }
