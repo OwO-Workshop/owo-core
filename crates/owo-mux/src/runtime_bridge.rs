@@ -4,7 +4,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsStr;
-use std::io;
+use std::io::{self, Read as _};
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -21,14 +21,15 @@ pub use owo_ctl::agent_profile::{
     AgentActivitySignal,
 };
 use owo_ctl::{
-    recv_stream_fd, wait_ready, write_frame, AbilityManifest, ArtifactRef, AudioCmd,
-    CaptureRequest, CaptureResult, ClientIdentity, Clock, CommandSpec, ConfigSetEntry,
-    ConfigSetParams, CtlClient, CtlError, Envelope, ErrorCode, EventEmitParams,
-    EventSubscribeParams, HelloParams,
-    InjectBatchParams, LayoutRect, PeerAuthPolicy, PeerRole, PollInterest, RegisterParams,
-    RiskTier, ShmRegion, StateWatchParams, StreamFdKind, StreamOpenParams, StreamTransport,
-    SurfaceSpec, FEATURE_RPC_CANCEL, FEATURE_SCM_RIGHTS, MAX_FRAME_BYTES, MIN_PROTOCOL_VERSION,
-    PROTOCOL_NAME, PROTOCOL_VERSION, PROTOCOL_VERSION_STR,
+    is_security_error, parse_hub_draining_reconnect_ms, recv_stream_fd, wait_ready, write_frame,
+    AbilityManifest, ArtifactRef, AudioCmd, BackoffConfig, CaptureRequest, CaptureResult,
+    ClientIdentity, Clock, CommandSpec, ConfigSetEntry, ConfigSetParams, CtlClient, CtlError,
+    Envelope, ErrorCode, EventEmitParams, EventSubscribeParams, HelloParams, InjectBatchParams,
+    LayoutRect, PeerAuthPolicy, PeerRole, PollInterest, ProductDaemonRunner, ReconnectMachine,
+    RegisterParams, RiskTier, RunnerExit, SessionExit, ShmRegion, StateWatchParams,
+    StreamCloseParams, StreamFdKind, StreamOpenParams, StreamTransport, SurfaceSpec,
+    FEATURE_RPC_CANCEL, FEATURE_SCM_RIGHTS, MAX_FRAME_BYTES, METHOD_STREAM_CLOSE,
+    MIN_PROTOCOL_VERSION, PROTOCOL_NAME, PROTOCOL_VERSION, PROTOCOL_VERSION_STR,
 };
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
@@ -47,8 +48,8 @@ use crate::live_data::{
     map_ptyd_folders, map_ptyd_sessions, map_service_health_to_daemons_with_sampler,
     map_speak_dictations, merge_artifacts, merge_auth_providers, parse_ptyd_link_state,
     resolve_workspace_root, sample_cpu_cores, sample_memory, sample_volumes,
-    workspace_name_from_cwd, DaemonProcessSampler, IssuesRefresh, LiveDataPoller, LiveDataProbes,
-    LiveDataUpdate, SessionPollTarget, DEFAULT_MAX_ARTIFACTS,
+    workspace_name_from_cwd, DaemonProcessSampler, IssuesRefresh, LiveDataPoller, LiveDataUpdate,
+    MetricsProbe, SessionPollTarget, DEFAULT_MAX_ARTIFACTS,
 };
 use crate::mux_skin::{MuxSkin, MuxSkinSpec};
 use crate::palette::{PaletteRegistry, DEFAULT_BORING_PALETTE, DEFAULT_FUN_BIOME};
@@ -378,6 +379,31 @@ pub enum MuxExitReason {
     ShutdownSignal,
     HubDisconnected,
 }
+
+/// Lifecycle state of `owo-mux`'s connection to `owod.sock`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HubConnectionState {
+    Disconnected,
+    Reconnecting,
+    Connected,
+    SecurityHalted,
+}
+
+impl HubConnectionState {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Disconnected => "disconnected",
+            Self::Reconnecting => "reconnecting",
+            Self::Connected => "connected",
+            Self::SecurityHalted => "security_halted",
+        }
+    }
+}
+
+const PENDING_RPC_TIMEOUT: Duration = Duration::from_secs(15);
+const INITIAL_REPLAY_MAX_BYTES: usize = 4 * 1024 * 1024;
+const RECONNECTING_TO_OWO_MSG: &str = "Reconnecting to OwO…";
 
 /// Snapshot of display settings persisted in `owod` global `config_kv`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -888,6 +914,12 @@ pub struct MuxRuntime<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> {
     pty_idle_timeout_ms: u64,
     pty_prompt_settle_ms: u64,
     pending_session_status_dirty: bool,
+    pending_background_terminal_bytes: usize,
+    pending_replay_bytes: HashMap<String, Vec<u8>>,
+    pending_box_wake: bool,
+    hub_connection_state: HubConnectionState,
+    hub_status_message: Option<String>,
+    last_shm_error: Option<String>,
     minigame_active: bool,
     skin_fallback_notice: Option<String>,
     prev_cpu_ticks: Option<Vec<[u32; 4]>>,
@@ -1077,6 +1109,12 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             pty_idle_timeout_ms: PTY_IDLE_TIMEOUT_MS,
             pty_prompt_settle_ms: PTY_IDLE_PROMPT_SETTLE_MS,
             pending_session_status_dirty: false,
+            pending_background_terminal_bytes: 0,
+            pending_replay_bytes: HashMap::new(),
+            pending_box_wake: false,
+            hub_connection_state: HubConnectionState::Disconnected,
+            hub_status_message: None,
+            last_shm_error: None,
             minigame_active: false,
             skin_fallback_notice: None,
             prev_cpu_ticks: None,
@@ -1314,8 +1352,28 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         &mut self,
         ui_session_id: &str,
         pty_session_id: String,
-        stream: UnixStream,
+        mut stream: UnixStream,
     ) -> Result<(), RenderError> {
+        let initial_replay = drain_initial_replay_bytes(&mut stream, Duration::ZERO);
+        let _ = self.attach_live_pty_for_session_with_replay(
+            ui_session_id,
+            pty_session_id,
+            stream,
+            initial_replay,
+        )?;
+        Ok(())
+    }
+
+    /// Attaches a live PTY `socketpair` stream and feeds any pre-drained initial scrollback bytes
+    /// silently through `feed_replay_bytes` (`#334`) so historical queries/OSC-52 never fire into
+    /// the live PTY or overwrite the clipboard. Returns `Ok(false)` when dropped as stale.
+    pub(crate) fn attach_live_pty_for_session_with_replay(
+        &mut self,
+        ui_session_id: &str,
+        pty_session_id: String,
+        stream: UnixStream,
+        replay_bytes: Vec<u8>,
+    ) -> Result<bool, RenderError> {
         let key = if ui_session_id.is_empty() {
             pty_session_id.clone()
         } else {
@@ -1326,7 +1384,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             && !self.shell.left_rail().sessions().iter().any(|s| s.id == key)
         {
             drop(stream);
-            return Ok(());
+            return Ok(false);
         }
         self.pty_id_by_session
             .insert(key.clone(), pty_session_id.clone());
@@ -1334,6 +1392,15 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         self.shell
             .attach_pty_stream_for_session(&key, stream)
             .map_err(|err| RenderError::CommandExecution(err.to_string()))?;
+        if !replay_bytes.is_empty() {
+            if self.shell.terminal().session_id() == key || key.is_empty() {
+                self.shell.terminal_mut().feed_replay_bytes(&replay_bytes);
+                self.pending_replay_bytes.remove(&key);
+            } else {
+                self.pending_replay_bytes.insert(key.clone(), replay_bytes);
+            }
+            self.pending_session_status_dirty = true;
+        }
         let now_ms = self.clock.now_ms();
         let agent_type = self
             .shell
@@ -1383,7 +1450,8 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         );
         let _ = self.sync_live_session_statuses(0);
         self.apply_ptyd_link_states();
-        Ok(())
+        self.pending_session_status_dirty = true;
+        Ok(true)
     }
 
     /// Recomputes live per-session PTY statuses (`Running`/`Idle`/`NeedsAttention`/`Error`)
@@ -1723,11 +1791,13 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
     }
 
     pub fn poll_active_terminal(&mut self) -> Result<usize, RenderError> {
+        let bg = std::mem::take(&mut self.pending_background_terminal_bytes);
         match self.shell.poll_active_terminal() {
             Ok(bytes) => {
-                let _ = self.sync_live_session_statuses(bytes);
+                let total = bytes.saturating_add(bg);
+                let _ = self.sync_live_session_statuses(total);
                 let _ = self.sync_active_session_scope();
-                Ok(bytes)
+                Ok(total)
             }
             Err(err) => {
                 let active_id = self.shell.left_rail().active_session_id().to_owned();
@@ -1739,6 +1809,165 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                 Err(RenderError::CommandExecution(err.to_string()))
             }
         }
+    }
+
+    /// Polls the active PTY from the background `owod` loop without stealing `ui.dirty` or
+    /// `bytes_read > 0` burst activity from the AppKit render thread.
+    pub(crate) fn poll_active_terminal_from_bridge(&mut self) -> Result<usize, RenderError> {
+        match self.shell.poll_active_terminal() {
+            Ok(bytes) => {
+                if bytes > 0 {
+                    self.pending_background_terminal_bytes =
+                        self.pending_background_terminal_bytes.saturating_add(bytes);
+                    self.pending_session_status_dirty = true;
+                }
+                let _ = self.sync_live_session_statuses(bytes);
+                let _ = self.sync_active_session_scope();
+                Ok(bytes)
+            }
+            Err(err) => {
+                let active_id = self.shell.left_rail().active_session_id().to_owned();
+                if let Some(act) = self.session_activity.get_mut(&active_id) {
+                    act.pty_error = true;
+                    act.needs_attention = false;
+                }
+                self.pending_session_status_dirty = true;
+                let _ = self.sync_live_session_statuses(0);
+                Err(RenderError::CommandExecution(err.to_string()))
+            }
+        }
+    }
+
+    #[must_use]
+    pub const fn hub_connection_state(&self) -> HubConnectionState {
+        self.hub_connection_state
+    }
+
+    #[must_use]
+    pub fn hub_status_message(&self) -> Option<&str> {
+        self.hub_status_message.as_deref()
+    }
+
+    #[must_use]
+    pub fn is_session_control_connected(&self) -> bool {
+        matches!(
+            self.shell.session_control,
+            crate::shell::SessionControl::Connected(_)
+        )
+    }
+
+    /// Requests a session switch through `SessionControl`, returning a clear user-visible error
+    /// immediately (never hanging) when `owod` is disconnected or reconnecting.
+    pub fn request_session_switch(&mut self, session_id: &str) -> Result<(), String> {
+        match &self.shell.session_control {
+            crate::shell::SessionControl::Fixture => {
+                if self.shell.select_session(session_id) {
+                    let _ = self.sync_active_session_scope();
+                    let _ = self.sync_live_session_statuses(0);
+                    Ok(())
+                } else {
+                    Err(format!("Unknown Mux session '{session_id}'"))
+                }
+            }
+            crate::shell::SessionControl::Connected(sender) => sender
+                .try_send((
+                    Instant::now(),
+                    crate::shell::SessionIntent::Select(session_id.to_owned()),
+                ))
+                .map_err(|_| {
+                    "OwO Control is busy or reconnecting; session switch could not be dispatched."
+                        .to_owned()
+                }),
+            crate::shell::SessionControl::Offline | crate::shell::SessionControl::AutoRepeat => {
+                Err(self
+                    .hub_status_message
+                    .clone()
+                    .unwrap_or_else(|| RECONNECTING_TO_OWO_MSG.to_owned()))
+            }
+        }
+    }
+
+    /// Marks the `owod` hub connection healthy and clears any reconnecting banner/notice.
+    pub fn set_hub_connected(&mut self) {
+        self.hub_connection_state = HubConnectionState::Connected;
+        self.hub_status_message = None;
+        if self.shell.is_live_workspace() {
+            let mut tele = *self.shell.telemetry();
+            if tele.link_offline {
+                tele.link_offline = false;
+                self.shell.set_telemetry(tele);
+            }
+            let active_id = self.shell.left_rail().active_session_id().to_owned();
+            if !active_id.is_empty()
+                && self.shell.terminal().link_state() == SessionLinkState::Reconnecting
+                && self.ptyd_session_link_states.get(&active_id).copied()
+                    != Some(SessionLinkState::Reconnecting)
+            {
+                let _ = self
+                    .shell
+                    .apply_session_link_state(&active_id, SessionLinkState::Connected);
+            }
+            self.apply_ptyd_link_states();
+        }
+        self.pending_session_status_dirty = true;
+    }
+
+    /// Transitions `SessionControl` to disconnected (`Offline`) and surfaces a visible
+    /// `"Reconnecting to OwO…"` status in UI and `mux.status` state.
+    pub fn set_hub_reconnecting(&mut self, message: impl Into<String>) {
+        self.shell.require_selection_control();
+        self.hub_connection_state = HubConnectionState::Reconnecting;
+        self.hub_status_message = Some(message.into());
+        for row in &mut self.shell.monitor_wire_mut().snapshot_mut().daemons {
+            if row.name == "owod" {
+                row.online = false;
+                row.cpu_pct = 0.0;
+                row.mem_mb = 0;
+            }
+        }
+        if self.shell.is_live_workspace() {
+            let mut tele = *self.shell.telemetry();
+            tele.link_offline = true;
+            self.shell.set_telemetry(tele);
+            let active_id = self.shell.left_rail().active_session_id().to_owned();
+            if !active_id.is_empty() {
+                let _ = self
+                    .shell
+                    .apply_session_link_state(&active_id, SessionLinkState::Reconnecting);
+            }
+        }
+        self.pending_session_status_dirty = true;
+    }
+
+    /// Marks the `owod` hub connection permanently halted on a host-security violation.
+    pub fn set_hub_security_halted(&mut self, message: impl Into<String>) {
+        self.shell.require_selection_control();
+        self.hub_connection_state = HubConnectionState::SecurityHalted;
+        self.hub_status_message = Some(message.into());
+        self.pending_session_status_dirty = true;
+    }
+
+    #[must_use]
+    pub fn last_shm_error(&self) -> Option<&str> {
+        self.last_shm_error.as_deref()
+    }
+
+    pub fn set_last_shm_error(&mut self, err: Option<String>) {
+        if self.last_shm_error != err {
+            self.last_shm_error = err;
+            self.pending_session_status_dirty = true;
+        }
+    }
+
+    /// Queues a `ptyd.box_wake` RPC to fire on the next hub loop tick (e.g. after macOS sleep/wake).
+    pub fn request_box_wake(&mut self) {
+        self.pending_box_wake = true;
+        self.pending_session_status_dirty = true;
+    }
+
+    /// Drains any pending macOS wake -> `ptyd.box_wake` trigger.
+    pub fn take_box_wake_requested(&mut self) -> bool {
+        std::mem::take(&mut self.pending_box_wake)
     }
 
     pub fn write_active_terminal(&mut self, bytes: &[u8]) -> Result<usize, RenderError> {
@@ -1924,17 +2153,12 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             .set_display(self.skin.active_id(), mode, self.shell.buddy_installed());
     }
 
-    /// Starts the non-blocking background [`LiveDataPoller`] thread for live system metrics,
-    /// provider status and GitHub issues. The Control loop owns artifact requests.
+    /// Starts the non-blocking background [`LiveDataPoller`] thread for live host metrics and
+    /// local agent telemetry. Owner services supply artifacts, auth, and tickets via `owod`.
     pub fn start_live_poller(&mut self) {
         if self.live_poller.is_none() {
-            let session_id = self.shell.left_rail().active_session_id().to_owned();
             let cwd = self.shell.active_session_cwd().to_path_buf();
-            let poller = LiveDataPoller::spawn_with_session_and_owo_home(
-                session_id,
-                cwd,
-                self.owo_home.clone(),
-            );
+            let poller = LiveDataPoller::spawn_with_owo_home(cwd, self.owo_home.clone());
             if !self.ptyd_session_targets.is_empty() {
                 poller.set_session_targets(self.ptyd_session_targets.clone());
             }
@@ -1942,13 +2166,9 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         }
     }
 
-    /// Starts (or replaces) the background [`LiveDataPoller`] with explicit probes (used by tests).
-    pub fn start_live_poller_with_probes(&mut self, probes: LiveDataProbes) {
-        let session_id = self.shell.left_rail().active_session_id().to_owned();
-        let cwd = self.shell.active_session_cwd().to_path_buf();
-        self.live_poller = Some(LiveDataPoller::spawn_with_session_and_probes(
-            session_id, cwd, probes,
-        ));
+    /// Starts (or replaces) the background [`LiveDataPoller`] with an explicit metrics probe (tests).
+    pub fn start_live_poller_with_metrics_probe(&mut self, sample_metrics: MetricsProbe) {
+        self.live_poller = Some(LiveDataPoller::spawn_with_metrics_probe(sample_metrics));
     }
 
     /// Bind terminal activation to the window's own Control hub. Headless by default.
@@ -2060,10 +2280,11 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
 
     fn sync_active_session_scope(&mut self) -> bool {
         let active_sid = self.shell.left_rail().active_session_id().to_owned();
-        let active_cwd = self.shell.active_session_cwd().to_path_buf();
-        if let Some(ref poller) = self.live_poller {
-            poller.set_active_session(active_sid.clone(), active_cwd.clone());
+        if let Some(replay) = self.pending_replay_bytes.remove(&active_sid) {
+            self.shell.terminal_mut().feed_replay_bytes(&replay);
+            self.pending_session_status_dirty = true;
         }
+        let active_cwd = self.shell.active_session_cwd().to_path_buf();
         let changed_cwd = self.session_tickets_cache.get(&active_sid)
             .is_some_and(|cached| cached.cwd != active_cwd);
         if changed_cwd {
@@ -3946,6 +4167,18 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         );
         out.insert("pack_rev".into(), Value::from(self.bridge.pack_rev()));
         out.insert("shm_attached".into(), Value::Bool(self.is_shm_attached()));
+        out.insert("last_shm_error".into(), json!(self.last_shm_error));
+        out.insert(
+            "hub_connected".into(),
+            Value::Bool(self.hub_connection_state == HubConnectionState::Connected),
+        );
+        out.insert(
+            "hub_state".into(),
+            Value::String(self.hub_connection_state.as_str().to_owned()),
+        );
+        if let Some(ref msg) = self.hub_status_message {
+            out.insert("reconnecting_message".into(), Value::String(msg.clone()));
+        }
         out.insert(
             "corrupt_shm_frames".into(),
             Value::from(self.bridge.corrupt_shm_frames()),
@@ -4249,6 +4482,7 @@ enum PendingMuxReq {
     },
     PtyFolderList,
     PtyBoxStatus,
+    PtyBoxWake,
     StreamOpenBuddyShm,
     PtySessionCreate {
         ui_session_id: String,
@@ -4292,6 +4526,162 @@ struct InFlightMuxReq {
     dst: String,
     sent_at: Instant,
     req_bytes: usize,
+}
+
+#[derive(Default)]
+struct BridgePendingFlags {
+    log_sub_pending: bool,
+    log_sub_retry_after: Option<Instant>,
+    shm_pending: bool,
+    shm_retry_after: Option<Instant>,
+    pty_bootstrap_pending: bool,
+    pty_retry_after: Option<Instant>,
+    pty_list_pending: bool,
+    pty_folder_list_pending: bool,
+    box_status_pending: bool,
+    health_pending: bool,
+    auth_pending: bool,
+    workspace_pending: bool,
+    speak_pending: bool,
+}
+
+fn sweep_expired_pending_reqs(
+    pending: &mut HashMap<u64, InFlightMuxReq>,
+    flags: &mut BridgePendingFlags,
+    shm_backoff: &mut ReconnectMachine,
+    now: Instant,
+    timeout: Duration,
+) -> (Vec<u64>, Option<String>) {
+    let expired_ids: Vec<u64> = pending
+        .iter()
+        .filter_map(|(&id, req)| {
+            (now.saturating_duration_since(req.sent_at) >= timeout).then_some(id)
+        })
+        .collect();
+    let mut expired_buddy_asks = Vec::new();
+    let mut shm_timeout_err = None;
+    for id in expired_ids {
+        let Some(req) = pending.remove(&id) else {
+            continue;
+        };
+        let elapsed_ms = now.saturating_duration_since(req.sent_at).as_millis();
+        eprintln!(
+            "owo-mux RPC '{}' (id={id}, dst={}) timed out after {elapsed_ms}ms",
+            req.method, req.dst
+        );
+        match req.kind {
+            PendingMuxReq::LogSubscribe | PendingMuxReq::LogUnsubscribe => {
+                flags.log_sub_pending = false;
+                flags.log_sub_retry_after = Some(now + Duration::from_secs(2));
+            }
+            PendingMuxReq::StreamOpenBuddyShm => {
+                flags.shm_pending = false;
+                let delay = shm_backoff.on_failure();
+                flags.shm_retry_after = Some(now + delay);
+                shm_timeout_err = Some(format!(
+                    "stream.open for buddy SHM timed out after {elapsed_ms}ms"
+                ));
+            }
+            PendingMuxReq::ServiceHealth => flags.health_pending = false,
+            PendingMuxReq::Workspace { .. } => flags.workspace_pending = false,
+            PendingMuxReq::AuthList => flags.auth_pending = false,
+            PendingMuxReq::SpeakDictationList => flags.speak_pending = false,
+            PendingMuxReq::PtyFolderList => flags.pty_folder_list_pending = false,
+            PendingMuxReq::PtySessionList { .. } => {
+                flags.pty_list_pending = false;
+                flags.pty_bootstrap_pending = false;
+                flags.pty_retry_after = Some(now + Duration::from_secs(2));
+            }
+            PendingMuxReq::PtyBoxStatus => flags.box_status_pending = false,
+            PendingMuxReq::PtySessionCreate { .. }
+            | PendingMuxReq::PtyStreamOpen { .. }
+            | PendingMuxReq::PtyReconnect { .. } => {
+                flags.pty_bootstrap_pending = false;
+                flags.pty_retry_after = Some(now + Duration::from_secs(2));
+            }
+            PendingMuxReq::BuddyAsk { request_id } => {
+                expired_buddy_asks.push(request_id);
+            }
+            _ => {}
+        }
+    }
+    (expired_buddy_asks, shm_timeout_err)
+}
+
+fn send_stream_close<W: io::Write>(
+    stream: &mut W,
+    max_frame_bytes: usize,
+    stream_id: u32,
+    reason: &str,
+) {
+    let params = StreamCloseParams {
+        stream_id,
+        reason: Some(reason.to_owned()),
+        origin_host: None,
+        hop_count: None,
+    };
+    match params.to_json_map() {
+        Ok(map) => {
+            let env = Envelope::Notify {
+                method: METHOD_STREAM_CLOSE.to_owned(),
+                params: map,
+                seq: None,
+                ts_ms: None,
+            };
+            if let Err(err) = write_frame(stream, &env, max_frame_bytes) {
+                eprintln!("owo-mux stream.close(stream_id={stream_id}, reason={reason}) write failed: {err}");
+            }
+        }
+        Err(err) => {
+            eprintln!("owo-mux stream.close(stream_id={stream_id}, reason={reason}) serialize failed: {err}");
+        }
+    }
+}
+
+/// Drains immediately available initial scrollback replay bytes from a newly attached PTY
+/// `socketpair` without blocking the runtime lock, bounded by `INITIAL_REPLAY_MAX_BYTES`.
+fn drain_initial_replay_bytes(stream: &mut UnixStream, wait_first: Duration) -> Vec<u8> {
+    if stream.set_nonblocking(true).is_err() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    if !wait_first.is_zero() {
+        match wait_ready(stream.as_raw_fd(), PollInterest::Readable, wait_first) {
+            Ok(r) if r.readable => {}
+            _ => return out,
+        }
+    }
+    let mut buf = [0u8; 8_192];
+    while out.len() < INITIAL_REPLAY_MAX_BYTES {
+        match stream.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                let remaining = INITIAL_REPLAY_MAX_BYTES.saturating_sub(out.len());
+                let take = n.min(remaining);
+                out.extend_from_slice(&buf[..take]);
+                if take < n {
+                    break;
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                if !wait_first.is_zero() && !out.is_empty() {
+                    // Catch the next socket chunk of a multi-chunk replay burst without stalling.
+                    match wait_ready(
+                        stream.as_raw_fd(),
+                        PollInterest::Readable,
+                        Duration::from_millis(2),
+                    ) {
+                        Ok(r) if r.readable => continue,
+                        _ => break,
+                    }
+                }
+                break;
+            }
+            Err(_) => break,
+        }
+    }
+    out
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -5680,27 +6070,45 @@ fn startup_call<S: io::Read + io::Write>(
     }
 }
 
-/// Runs the outbound-only `owo-mux` service loop connected to `owod.sock` (`service_id = "mux"`),
-/// handling `state.delta`, `event.emit`, `log.record` (`log.subscribe`), `stream.open` buddy SHM
-/// and `owo-ptyd` `socketpair` PTY handoffs, and `mux.capture`/`mux.inject`.
-pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
-    socket_path: &Path,
+struct ConnectedMuxHub {
+    stream: UnixStream,
+    max_frame_bytes: usize,
+    pid: u32,
+}
+
+enum ConnectedMuxExit {
+    HubDraining { reconnect_after_ms: u64 },
+    ShutdownSignal,
+    HubDisconnected,
+}
+
+struct SessionControlGuard<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> {
     runtime: Arc<Mutex<MuxRuntime<T, C, B>>>,
-    shutdown: Arc<AtomicBool>,
-) -> Result<MuxExitReason, RenderError> {
-    {
-        let mut guard = runtime
-            .lock()
-            .map_err(|_| RenderError::CommandExecution("Mux runtime unavailable".into()))?;
-        guard.shell.require_selection_control();
-        guard.helper_agent_runner.bind_control(socket_path);
+    _selection_lifetime: Arc<()>,
+    clean_shutdown: bool,
+}
+
+impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> Drop for SessionControlGuard<T, C, B> {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.runtime.lock() {
+            if self.clean_shutdown {
+                guard.shell.require_selection_control();
+                guard.hub_connection_state = HubConnectionState::Disconnected;
+                guard.hub_status_message = None;
+            } else {
+                guard.detach_shm();
+                guard.set_hub_reconnecting(RECONNECTING_TO_OWO_MSG);
+            }
+        }
     }
+}
+
+fn connect_mux_hub(socket_path: &Path) -> Result<ConnectedMuxHub, CtlError> {
     let mut client = CtlClient::connect_with_policy(
         socket_path,
         Duration::from_secs(5),
         &PeerAuthPolicy::default(),
     )?;
-
     let pid = std::process::id().max(1);
     let hello = client.handshake(&HelloParams {
         protocol: PROTOCOL_NAME.to_owned(),
@@ -5720,9 +6128,140 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
         required_features: Vec::new(),
     })?;
     let max_frame_bytes = (hello.max_frame_bytes as usize).min(MAX_FRAME_BYTES);
-    let mut stream = client.into_inner();
-    stream.set_read_timeout(Some(Duration::from_secs(2)))?;
-    stream.set_write_timeout(Some(Duration::from_secs(2)))?;
+    let stream = client.into_inner();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .map_err(|err| CtlError::io("set_read_timeout", err))?;
+    stream
+        .set_write_timeout(Some(Duration::from_secs(2)))
+        .map_err(|err| CtlError::io("set_write_timeout", err))?;
+    Ok(ConnectedMuxHub {
+        stream,
+        max_frame_bytes,
+        pid,
+    })
+}
+
+/// Runs the outbound-only `owo-mux` service loop with automatic `owo_ctl::ProductDaemonRunner`
+/// reconnection (`EVFILT_VNODE` socket-dir wake, jittered exponential backoff, `hub.draining`
+/// honor, and fail-closed `SecurityHalted` on host-security violations).
+///
+/// Works cleanly when `owod` is offline at startup and recovers session switching, PTY streams,
+/// and Buddy SHM with no app restart when `owod` returns.
+pub fn run_owod_mux_reconnecting_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
+    socket_path: &Path,
+    runtime: Arc<Mutex<MuxRuntime<T, C, B>>>,
+    shutdown: Arc<AtomicBool>,
+) -> RunnerExit {
+    if let Ok(mut guard) = runtime.lock() {
+        guard.shell.require_selection_control();
+        guard.helper_agent_runner.bind_control(socket_path);
+        if !socket_path.exists() {
+            guard.set_hub_reconnecting(RECONNECTING_TO_OWO_MSG);
+        }
+    }
+    let seed = u64::from(std::process::id().max(1)) ^ 0x4D55_5852_4543_4F4E;
+    let mut runner = ProductDaemonRunner::new_uptime(BackoffConfig::default(), seed)
+        .with_socket_path(socket_path.to_path_buf());
+    let exit = runner.run(
+        shutdown.as_ref(),
+        || match connect_mux_hub(socket_path) {
+            Ok(hub) => Ok(hub),
+            Err(err) => {
+                if let Ok(mut guard) = runtime.lock() {
+                    if is_security_error(&err) {
+                        guard.set_hub_security_halted(format!(
+                            "OwO Control security error: {err}"
+                        ));
+                    } else {
+                        guard.set_hub_reconnecting(RECONNECTING_TO_OWO_MSG);
+                    }
+                }
+                Err(err)
+            }
+        },
+        |hub| {
+            match run_owod_mux_connected_session(
+                socket_path,
+                hub,
+                Arc::clone(&runtime),
+                Arc::clone(&shutdown),
+            ) {
+                Ok(ConnectedMuxExit::ShutdownSignal) => SessionExit::Shutdown,
+                Ok(ConnectedMuxExit::HubDraining { reconnect_after_ms }) => {
+                    SessionExit::Draining { reconnect_after_ms }
+                }
+                Ok(ConnectedMuxExit::HubDisconnected) => SessionExit::Disconnected,
+                Err(RenderError::Ctl(err)) => {
+                    if err.is_peer_closed() {
+                        SessionExit::Disconnected
+                    } else {
+                        eprintln!("owo-mux hub session error: {err}");
+                        if is_security_error(&err) {
+                            if let Ok(mut guard) = runtime.lock() {
+                                guard.set_hub_security_halted(format!(
+                                    "OwO Control security error: {err}"
+                                ));
+                            }
+                        }
+                        SessionExit::Error(err)
+                    }
+                }
+                Err(err) => {
+                    eprintln!("owo-mux hub session error: {err}");
+                    SessionExit::Disconnected
+                }
+            }
+        },
+    );
+    if exit == RunnerExit::SecurityHalted {
+        if let Ok(mut guard) = runtime.lock() {
+            let msg = runner
+                .last_error()
+                .map_or_else(
+                    || "OwO Control halted on security error".to_owned(),
+                    |e| format!("OwO Control security error: {e}"),
+                );
+            guard.set_hub_security_halted(msg);
+        }
+    }
+    exit
+}
+
+/// Runs a single connected session of the outbound-only `owo-mux` service loop on `owod.sock`
+/// (`service_id = "mux"`), handling `state.delta`, `event.emit`, `log.record` (`log.subscribe`),
+/// `stream.open` buddy SHM and `owo-ptyd` `socketpair` PTY handoffs, and `mux.capture`/`mux.inject`.
+pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
+    socket_path: &Path,
+    runtime: Arc<Mutex<MuxRuntime<T, C, B>>>,
+    shutdown: Arc<AtomicBool>,
+) -> Result<MuxExitReason, RenderError> {
+    {
+        let mut guard = runtime
+            .lock()
+            .map_err(|_| RenderError::CommandExecution("Mux runtime unavailable".into()))?;
+        guard.shell.require_selection_control();
+        guard.helper_agent_runner.bind_control(socket_path);
+    }
+    let hub = connect_mux_hub(socket_path)?;
+    match run_owod_mux_connected_session(socket_path, hub, runtime, shutdown)? {
+        ConnectedMuxExit::HubDraining { .. } => Ok(MuxExitReason::HubDraining),
+        ConnectedMuxExit::ShutdownSignal => Ok(MuxExitReason::ShutdownSignal),
+        ConnectedMuxExit::HubDisconnected => Ok(MuxExitReason::HubDisconnected),
+    }
+}
+
+fn run_owod_mux_connected_session<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
+    socket_path: &Path,
+    hub: ConnectedMuxHub,
+    runtime: Arc<Mutex<MuxRuntime<T, C, B>>>,
+    shutdown: Arc<AtomicBool>,
+) -> Result<ConnectedMuxExit, RenderError> {
+    let ConnectedMuxHub {
+        mut stream,
+        max_frame_bytes,
+        pid,
+    } = hub;
 
     let mut next_req_id = 1u64;
     let mut queued_notifies: Vec<(String, Map<String, Value>)> = Vec::new();
@@ -5893,46 +6432,53 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
     // wait on our own service while holding the Mux lock.
     let selection_lifetime = Arc::new(());
     let sender = start_session_client(socket_path.to_owned(), Arc::downgrade(&selection_lifetime))?;
-    runtime
-        .lock()
-        .map_err(|_| RenderError::CommandExecution("Mux runtime unavailable".into()))?
-        .shell
-        .session_control = crate::shell::SessionControl::Connected(sender);
+    {
+        let mut guard = runtime
+            .lock()
+            .map_err(|_| RenderError::CommandExecution("Mux runtime unavailable".into()))?;
+        guard.shell.session_control = crate::shell::SessionControl::Connected(sender);
+        guard.set_hub_connected();
+    }
+    let mut session_control_guard = SessionControlGuard {
+        runtime: Arc::clone(&runtime),
+        _selection_lifetime: selection_lifetime,
+        clean_shutdown: false,
+    };
 
     let mut pending: HashMap<u64, InFlightMuxReq> = HashMap::new();
+    let mut flags = BridgePendingFlags::default();
     let mut log_subscribed = false;
-    let mut log_sub_pending = false;
-    let mut log_sub_retry_after: Option<Instant> = None;
-    let mut shm_pending = false;
     let mut shm_stream_id: Option<u32> = None;
-    let mut shm_retry_after: Option<Instant> = None;
-    let mut pty_bootstrap_pending = false;
+    let mut shm_backoff = ReconnectMachine::new(
+        BackoffConfig {
+            initial_ms: 500,
+            max_ms: 10_000,
+            jitter_pct: 25,
+        },
+        u64::from(pid) ^ 0xB0DD_5400,
+    );
+    let mut buddy_online = buddy_seen;
+    let mut pty_stream_ids: HashMap<String, u32> = HashMap::new();
     let mut bootstrapped_initial_pty = false;
-    let mut pty_retry_after: Option<Instant> = None;
     let mut pty_list_checked = false;
-    let mut pty_list_pending = false;
-    let mut pty_folder_list_pending = false;
     let mut pty_refresh_queued = false;
     let mut presets_loaded = false;
     let mut listed_session = None;
     let mut box_status_checked = false;
-    let mut box_status_pending = false;
-    let mut health_pending = false;
     let mut last_health_at: Option<Instant> = None;
     let mut auth_online = false;
-    let mut auth_pending = false;
-    let mut workspace_pending = false;
     let mut workspace_last = None;
     let mut workspace_target: Option<(String, String)> = None;
     let mut workspace_delay = crate::live_data::GITHUB_ISSUES_INTERVAL;
     let mut last_auth_at: Option<Instant> = None;
     let mut speak_online = false;
-    let mut speak_pending = false;
     let mut last_speak_at: Option<Instant> = None;
 
     for (method, params) in queued_notifies {
         if method == "hub.draining" {
-            return Ok(MuxExitReason::HubDraining);
+            return Ok(ConnectedMuxExit::HubDraining {
+                reconnect_after_ms: parse_hub_draining_reconnect_ms(&params),
+            });
         }
         if method == "log.record" {
             if let Ok(mut guard) = runtime.lock() {
@@ -5951,6 +6497,9 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
             let payload = params.get("payload").and_then(Value::as_object);
             if svc_id == Some("buddy") && !removed {
                 buddy_seen = true;
+                buddy_online = true;
+                shm_backoff.on_handshake_complete();
+                flags.shm_retry_after = None;
             }
             if svc_id == Some("ptyd") && !removed {
                 ptyd_seen = true;
@@ -5986,17 +6535,24 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
             mode,
             shm_attached,
             buddy_installed,
+            buddy_enabled,
             pty_attached,
             is_live_ws,
             active_ui_id,
             active_cwd,
             live_pty_id,
             pty_map_snapshot,
+            stale_pty_streams,
             (show_files, artifact_opens),
             cols,
             rows,
             (actions, auth_actions, buddy_actions, mux_buddy_events),
-            (force_owod_refresh, ptyd_refresh_requested, workspace_refresh),
+            (
+                force_owod_refresh,
+                ptyd_refresh_requested,
+                workspace_refresh,
+                box_wake_requested,
+            ),
             wire_inspector_open,
             display_snapshot,
             workspace_snapshot,
@@ -6005,10 +6561,13 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
             let mut guard = runtime
                 .lock()
                 .map_err(|_| RenderError::CommandExecution("mux runtime lock poisoned".into()))?;
-            let _ = guard.poll_active_terminal();
+            if let Err(err) = guard.poll_active_terminal_from_bridge() {
+                eprintln!("owo-mux active terminal poll error: {err}");
+            }
             let mode = guard.display_mode();
             let shm_attached = guard.is_shm_attached();
             let buddy_installed = buddy_seen || guard.buddy_installed();
+            let buddy_enabled = guard.buddy_enabled();
             let pty_attached = guard.shell().terminal().is_attached();
             let is_live_ws = guard.shell().is_live_workspace();
             let active_ui_id = guard.shell().left_rail().active_session_id().to_owned();
@@ -6021,6 +6580,22 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
                 .pty_id_for_session(&active_ui_id)
                 .map(ToOwned::to_owned);
             let pty_map_snapshot = guard.pty_id_by_session.clone();
+            let stale_pty_streams: Vec<(String, u32)> = pty_stream_ids
+                .iter()
+                .filter_map(|(ui_id, &sid)| {
+                    let exists = guard
+                        .shell()
+                        .left_rail()
+                        .sessions()
+                        .iter()
+                        .any(|s| s.id == *ui_id);
+                    let detached = guard
+                        .shell()
+                        .terminal_for_session(ui_id)
+                        .is_some_and(|t| !t.is_attached());
+                    (!exists || detached).then(|| (ui_id.clone(), sid))
+                })
+                .collect();
             let cols = guard.shell().terminal().screen().cols();
             let rows = guard.shell().terminal().screen().rows();
             let actions = guard.shell_mut().take_pty_actions();
@@ -6029,6 +6604,7 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
             let mux_buddy_events = guard.shell_mut().take_mux_buddy_events();
             let force_owod_refresh = guard.take_owod_refresh_requested();
             let ptyd_refresh_requested = guard.take_ptyd_refresh_requested();
+            let box_wake_requested = guard.take_box_wake_requested();
             let wire_inspector_open =
                 guard.shell().monitor_wire().mode() == MonitorOverlay::WireInspector;
             let display_snapshot = guard.persisted_display_state();
@@ -6039,12 +6615,14 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
                 mode,
                 shm_attached,
                 buddy_installed,
+                buddy_enabled,
                 pty_attached,
                 is_live_ws,
                 active_ui_id,
                 active_cwd,
                 live_pty_id,
                 pty_map_snapshot,
+                stale_pty_streams,
                 (
                     guard.shell().right_panel().active_tab
                         == crate::right_panel::RightPanelTab::Files,
@@ -6057,6 +6635,7 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
                     force_owod_refresh,
                     ptyd_refresh_requested,
                     guard.workspace_refresh.take(),
+                    box_wake_requested,
                 ),
                 wire_inspector_open,
                 display_snapshot,
@@ -6064,6 +6643,51 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
                 presets_snapshot,
             )
         };
+
+        // Release owod StreamBroker quota slots for any PTY streams that closed or detached.
+        for (ui_id, sid) in stale_pty_streams {
+            if pty_stream_ids.remove(&ui_id) == Some(sid) {
+                send_stream_close(&mut stream, max_frame_bytes, sid, "pty_detached");
+            }
+        }
+
+        // Sweep stalled in-flight RPCs so no `*_pending` bool wedges forever.
+        let (expired_buddy_asks, shm_timeout_err) = sweep_expired_pending_reqs(
+            &mut pending,
+            &mut flags,
+            &mut shm_backoff,
+            Instant::now(),
+            PENDING_RPC_TIMEOUT,
+        );
+        if !expired_buddy_asks.is_empty() || shm_timeout_err.is_some() {
+            if let Ok(mut guard) = runtime.lock() {
+                let now_ms = guard.clock.now_ms();
+                for request_id in expired_buddy_asks {
+                    let _ = guard.shell_mut().apply_buddy_ask_response(
+                        request_id,
+                        Err("Buddy request timed out.".to_owned()),
+                        now_ms,
+                    );
+                }
+                if let Some(err_msg) = shm_timeout_err {
+                    guard.set_last_shm_error(Some(err_msg));
+                }
+            }
+        }
+
+        if box_wake_requested && ptyd_seen {
+            if let Err(err) = request_service_call_empty(
+                &mut stream,
+                &mut next_req_id,
+                &mut pending,
+                max_frame_bytes,
+                "ptyd",
+                "box_wake",
+                PendingMuxReq::PtyBoxWake,
+            ) {
+                eprintln!("owo-mux pty box_wake dispatch failed: {err}");
+            }
+        }
 
         // Fetch on presentation, session changes and explicit refresh. No per-frame directory walk.
         let target = live_pty_id
@@ -6155,13 +6779,13 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
 
         // Lazy `log.subscribe` / `log.unsubscribe` gated strictly on Wire Inspector visibility.
         if !wire_inspector_open {
-            log_sub_retry_after = None;
+            flags.log_sub_retry_after = None;
         }
-        let log_sub_retry_ready = log_sub_retry_after.is_none_or(|t| now_cfg >= t);
+        let log_sub_retry_ready = flags.log_sub_retry_after.is_none_or(|t| now_cfg >= t);
         let log_sub_req = match next_wire_log_sub_action(
             wire_inspector_open,
             log_subscribed,
-            log_sub_pending,
+            flags.log_sub_pending,
         ) {
             WireLogSubAction::Subscribe if log_sub_retry_ready => {
                 Some(("log.subscribe", PendingMuxReq::LogSubscribe))
@@ -6172,7 +6796,7 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
             _ => None,
         };
         if let Some((method, kind)) = log_sub_req {
-            if send_req(
+            match send_req(
                 &mut stream,
                 &mut next_req_id,
                 &mut pending,
@@ -6180,10 +6804,9 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
                 method,
                 Map::new(),
                 kind,
-            )
-            .is_ok()
-            {
-                log_sub_pending = true;
+            ) {
+                Ok(()) => flags.log_sub_pending = true,
+                Err(err) => eprintln!("owo-mux {method} dispatch failed: {err}"),
             }
         }
 
@@ -6191,40 +6814,33 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
             last_health_at = None;
             last_auth_at = None;
             last_speak_at = None;
-            pty_retry_after = None;
-            shm_retry_after = None;
-            let _ = send_req(
-                &mut stream,
-                &mut next_req_id,
-                &mut pending,
-                max_frame_bytes,
-                "config.schema",
-                Map::new(),
-                PendingMuxReq::ConfigSchema,
-            );
-            let _ = send_req(
-                &mut stream,
-                &mut next_req_id,
-                &mut pending,
-                max_frame_bytes,
-                "service.component.list",
-                Map::new(),
-                PendingMuxReq::ComponentList,
-            );
-            let _ = send_req(
-                &mut stream,
-                &mut next_req_id,
-                &mut pending,
-                max_frame_bytes,
-                "service.discover",
-                Map::new(),
-                PendingMuxReq::ServiceDiscover,
-            );
-            let _ = send_config_get(&mut stream, &mut next_req_id, &mut pending, max_frame_bytes);
-            if is_live_ws
-                && ptyd_seen
-                && !pty_folder_list_pending
-                && request_service_call_empty(
+            flags.pty_retry_after = None;
+            flags.shm_retry_after = None;
+            shm_backoff.on_handshake_complete();
+            for (method, kind) in [
+                ("config.schema", PendingMuxReq::ConfigSchema),
+                ("service.component.list", PendingMuxReq::ComponentList),
+                ("service.discover", PendingMuxReq::ServiceDiscover),
+            ] {
+                if let Err(err) = send_req(
+                    &mut stream,
+                    &mut next_req_id,
+                    &mut pending,
+                    max_frame_bytes,
+                    method,
+                    Map::new(),
+                    kind,
+                ) {
+                    eprintln!("owo-mux refresh {method} failed: {err}");
+                }
+            }
+            if let Err(err) =
+                send_config_get(&mut stream, &mut next_req_id, &mut pending, max_frame_bytes)
+            {
+                eprintln!("owo-mux refresh config.get failed: {err}");
+            }
+            if is_live_ws && ptyd_seen && !flags.pty_folder_list_pending {
+                match request_service_call_empty(
                     &mut stream,
                     &mut next_req_id,
                     &mut pending,
@@ -6232,15 +6848,13 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
                     "ptyd",
                     "folder_list",
                     PendingMuxReq::PtyFolderList,
-                )
-                .is_ok()
-            {
-                pty_folder_list_pending = true;
+                ) {
+                    Ok(()) => flags.pty_folder_list_pending = true,
+                    Err(err) => eprintln!("owo-mux refresh ptyd.folder_list failed: {err}"),
+                }
             }
-            if is_live_ws
-                && ptyd_seen
-                && !pty_list_pending
-                && request_service_call_empty(
+            if is_live_ws && ptyd_seen && !flags.pty_list_pending {
+                match request_service_call_empty(
                     &mut stream,
                     &mut next_req_id,
                     &mut pending,
@@ -6250,15 +6864,13 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
                     PendingMuxReq::PtySessionList {
                         requested_active: active_ui_id.clone(),
                     },
-                )
-                .is_ok()
-            {
-                pty_list_pending = true;
+                ) {
+                    Ok(()) => flags.pty_list_pending = true,
+                    Err(err) => eprintln!("owo-mux refresh ptyd.session_list failed: {err}"),
+                }
             }
-            if is_live_ws
-                && ptyd_seen
-                && !box_status_pending
-                && request_service_call_empty(
+            if is_live_ws && ptyd_seen && !flags.box_status_pending {
+                match request_service_call_empty(
                     &mut stream,
                     &mut next_req_id,
                     &mut pending,
@@ -6266,18 +6878,18 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
                     "ptyd",
                     "box_status",
                     PendingMuxReq::PtyBoxStatus,
-                )
-                .is_ok()
-            {
-                box_status_pending = true;
+                ) {
+                    Ok(()) => flags.box_status_pending = true,
+                    Err(err) => eprintln!("owo-mux refresh ptyd.box_status failed: {err}"),
+                }
             }
         }
         if ptyd_refresh_requested {
             pty_refresh_queued = true;
         }
-        if pty_refresh_queued && ptyd_seen && !pty_list_pending && !pty_folder_list_pending {
+        if pty_refresh_queued && ptyd_seen && !flags.pty_list_pending && !flags.pty_folder_list_pending {
             pty_refresh_queued = false;
-            if request_service_call_empty(
+            match request_service_call_empty(
                 &mut stream,
                 &mut next_req_id,
                 &mut pending,
@@ -6285,12 +6897,11 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
                 "ptyd",
                 "folder_list",
                 PendingMuxReq::PtyFolderList,
-            )
-            .is_ok()
-            {
-                pty_folder_list_pending = true;
+            ) {
+                Ok(()) => flags.pty_folder_list_pending = true,
+                Err(err) => eprintln!("owo-mux ptyd.folder_list failed: {err}"),
             }
-            if request_service_call_empty(
+            match request_service_call_empty(
                 &mut stream,
                 &mut next_req_id,
                 &mut pending,
@@ -6300,13 +6911,12 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
                 PendingMuxReq::PtySessionList {
                     requested_active: active_ui_id.clone(),
                 },
-            )
-            .is_ok()
-            {
-                pty_list_pending = true;
+            ) {
+                Ok(()) => flags.pty_list_pending = true,
+                Err(err) => eprintln!("owo-mux ptyd.session_list failed: {err}"),
             }
-            if !box_status_pending
-                && request_service_call_empty(
+            if !flags.box_status_pending {
+                match request_service_call_empty(
                     &mut stream,
                     &mut next_req_id,
                     &mut pending,
@@ -6314,17 +6924,14 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
                     "ptyd",
                     "box_status",
                     PendingMuxReq::PtyBoxStatus,
-                )
-                .is_ok()
-            {
-                box_status_pending = true;
+                ) {
+                    Ok(()) => flags.box_status_pending = true,
+                    Err(err) => eprintln!("owo-mux ptyd.box_status failed: {err}"),
+                }
             }
         }
-        if is_live_ws
-            && ptyd_seen
-            && !box_status_checked
-            && !box_status_pending
-            && request_service_call_empty(
+        if is_live_ws && ptyd_seen && !box_status_checked && !flags.box_status_pending {
+            match request_service_call_empty(
                 &mut stream,
                 &mut next_req_id,
                 &mut pending,
@@ -6332,18 +6939,19 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
                 "ptyd",
                 "box_status",
                 PendingMuxReq::PtyBoxStatus,
-            )
-            .is_ok()
-        {
-            box_status_pending = true;
+            ) {
+                Ok(()) => flags.box_status_pending = true,
+                Err(err) => eprintln!("owo-mux initial ptyd.box_status failed: {err}"),
+            }
         }
 
         // 0. Live daemon health (`service.health`), Fleet Auth (`auth.list`), and Speak (`speak.dictation_list`).
         let now_inst = Instant::now();
-        if !health_pending
+        if !flags.health_pending
             && last_health_at
                 .is_none_or(|t| now_inst.saturating_duration_since(t) >= Duration::from_secs(2))
-            && send_req(
+        {
+            match send_req(
                 &mut stream,
                 &mut next_req_id,
                 &mut pending,
@@ -6351,11 +6959,13 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
                 "service.health",
                 Map::new(),
                 PendingMuxReq::ServiceHealth,
-            )
-            .is_ok()
-        {
-            health_pending = true;
-            last_health_at = Some(now_inst);
+            ) {
+                Ok(()) => {
+                    flags.health_pending = true;
+                    last_health_at = Some(now_inst);
+                }
+                Err(err) => eprintln!("owo-mux service.health dispatch failed: {err}"),
+            }
         }
         let changed = workspace_target
             .as_ref()
@@ -6363,7 +6973,7 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
         if is_live_ws
             && (workspace_refresh.is_some()
                 || (auth_online
-                    && !workspace_pending
+                    && !flags.workspace_pending
                     && (changed
                         || workspace_last.is_none_or(|t| {
                             now_inst.saturating_duration_since(t) >= workspace_delay
@@ -6382,7 +6992,7 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
             params.insert("arguments".into(), json!({"cwd":cwd}));
             workspace_target = Some((sid.clone(), cwd.clone()));
             workspace_last = Some(now_inst);
-            workspace_pending = send_req(
+            match send_req(
                 &mut stream,
                 &mut next_req_id,
                 &mut pending,
@@ -6390,15 +7000,21 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
                 "service.call",
                 params,
                 PendingMuxReq::Workspace { sid, cwd },
-            )
-            .is_ok();
+            ) {
+                Ok(()) => flags.workspace_pending = true,
+                Err(err) => {
+                    flags.workspace_pending = false;
+                    eprintln!("owo-mux auth.{action} dispatch failed: {err}");
+                }
+            }
         }
         if is_live_ws
             && auth_online
-            && !auth_pending
+            && !flags.auth_pending
             && last_auth_at
                 .is_none_or(|t| now_inst.saturating_duration_since(t) >= Duration::from_secs(15))
-            && request_service_call_empty(
+        {
+            match request_service_call_empty(
                 &mut stream,
                 &mut next_req_id,
                 &mut pending,
@@ -6406,18 +7022,21 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
                 "auth",
                 "list",
                 PendingMuxReq::AuthList,
-            )
-            .is_ok()
-        {
-            auth_pending = true;
-            last_auth_at = Some(now_inst);
+            ) {
+                Ok(()) => {
+                    flags.auth_pending = true;
+                    last_auth_at = Some(now_inst);
+                }
+                Err(err) => eprintln!("owo-mux auth.list dispatch failed: {err}"),
+            }
         }
         if is_live_ws
             && speak_online
-            && !speak_pending
+            && !flags.speak_pending
             && last_speak_at
                 .is_none_or(|t| now_inst.saturating_duration_since(t) >= Duration::from_secs(10))
-            && request_service_call_empty(
+        {
+            match request_service_call_empty(
                 &mut stream,
                 &mut next_req_id,
                 &mut pending,
@@ -6425,43 +7044,64 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
                 "speak",
                 "dictation_list",
                 PendingMuxReq::SpeakDictationList,
-            )
-            .is_ok()
-        {
-            speak_pending = true;
-            last_speak_at = Some(now_inst);
+            ) {
+                Ok(()) => {
+                    flags.speak_pending = true;
+                    last_speak_at = Some(now_inst);
+                }
+                Err(err) => eprintln!("owo-mux speak.dictation_list dispatch failed: {err}"),
+            }
         }
 
-        // 1. Buddy SHM stream attach in Fun mode.
-        let retry_ready = shm_retry_after.is_none_or(|t| Instant::now() >= t);
-        if !shm_attached
-            && !shm_pending
-            && retry_ready
-            && buddy_installed
-            && mode == DisplayMode::Fun
-        {
-            request_buddy_shm(
-                &mut stream,
-                &mut next_req_id,
-                &mut pending,
-                max_frame_bytes,
-                &mut shm_pending,
-            )?;
+        // 1. Buddy SHM stream attach strictly gated on Fun mode + buddy_installed + buddy_enabled.
+        let want_buddy_shm = buddy_installed && buddy_enabled && mode == DisplayMode::Fun;
+        if !want_buddy_shm {
+            if let Some(old_sid) = shm_stream_id.take() {
+                send_stream_close(&mut stream, max_frame_bytes, old_sid, "buddy_inactive");
+            }
+            if shm_attached {
+                if let Ok(mut guard) = runtime.lock() {
+                    guard.detach_shm();
+                    guard.set_last_shm_error(None);
+                }
+            }
+            shm_backoff.on_handshake_complete();
+            flags.shm_retry_after = None;
+        } else {
+            let retry_ready = flags.shm_retry_after.is_none_or(|t| Instant::now() >= t);
+            if !shm_attached && !flags.shm_pending && retry_ready {
+                if let Some(old_sid) = shm_stream_id.take() {
+                    send_stream_close(&mut stream, max_frame_bytes, old_sid, "shm_reattach");
+                }
+                request_buddy_shm(
+                    &mut stream,
+                    &mut next_req_id,
+                    &mut pending,
+                    max_frame_bytes,
+                    &mut flags.shm_pending,
+                )?;
+            }
         }
 
         // 2. Live `owo-ptyd` attach: in live mode, query `folder_list` + `session_list` first so
         // `owo-mux` hot-reload preserves open user terminals instead of creating orphan shells,
         // and gate empty-boot auto-`zsh` spawn with `bootstrapped_initial_pty` so external
         // close-all stays cleanly at 0 sessions.
-        let pty_retry_ready = pty_retry_after.is_none_or(|t| Instant::now() >= t);
+        let pty_retry_ready = flags.pty_retry_after.is_none_or(|t| Instant::now() >= t);
         let has_explicit_create = actions.iter().any(|action| matches!(action, PtyShellAction::CreateSession { .. }));
-        if !has_explicit_create && ptyd_seen && !pty_attached && !pty_bootstrap_pending && pty_retry_ready {
+        if !has_explicit_create
+            && ptyd_seen
+            && !pty_attached
+            && !flags.pty_bootstrap_pending
+            && pty_retry_ready
+        {
             let mut sent_list = false;
             let bootstrap_res =
-                if is_live_ws && !pty_list_checked && !pty_list_pending && live_pty_id.is_none() {
+                if is_live_ws && !pty_list_checked && !flags.pty_list_pending && live_pty_id.is_none()
+                {
                     sent_list = true;
-                    if !pty_folder_list_pending
-                        && request_service_call_empty(
+                    if !flags.pty_folder_list_pending {
+                        match request_service_call_empty(
                             &mut stream,
                             &mut next_req_id,
                             &mut pending,
@@ -6469,10 +7109,10 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
                             "ptyd",
                             "folder_list",
                             PendingMuxReq::PtyFolderList,
-                        )
-                        .is_ok()
-                    {
-                        pty_folder_list_pending = true;
+                        ) {
+                            Ok(()) => flags.pty_folder_list_pending = true,
+                            Err(err) => eprintln!("owo-mux bootstrap ptyd.folder_list failed: {err}"),
+                        }
                     }
                     Some(request_service_call_empty(
                         &mut stream,
@@ -6531,14 +7171,14 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
             if let Some(res) = bootstrap_res {
                 match res {
                     Ok(()) => {
-                        pty_bootstrap_pending = true;
+                        flags.pty_bootstrap_pending = true;
                         if sent_list {
-                            pty_list_pending = true;
+                            flags.pty_list_pending = true;
                         }
                     }
                     Err(err) => {
                         eprintln!("owo-mux pty bootstrap request failed: {err}");
-                        pty_retry_after = Some(Instant::now() + Duration::from_secs(2));
+                        flags.pty_retry_after = Some(Instant::now() + Duration::from_secs(2));
                     }
                 }
             }
@@ -6625,7 +7265,7 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
                         },
                     ) {
                         Ok(()) => {
-                            pty_bootstrap_pending = true;
+                            flags.pty_bootstrap_pending = true;
                             bootstrapped_initial_pty = true;
                         }
                         Err(err) => eprintln!("owo-mux pty session_create failed: {err}"),
@@ -6801,7 +7441,7 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
                         )
                     };
                     match res {
-                        Ok(()) => pty_bootstrap_pending = true,
+                        Ok(()) => flags.pty_bootstrap_pending = true,
                         Err(err) => eprintln!("owo-mux pty reconnect failed: {err}"),
                     }
                 }
@@ -6842,6 +7482,9 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
                     }
                 }
                 PtyShellAction::CloseSession { session_id } => {
+                    if let Some(old_sid) = pty_stream_ids.remove(&session_id) {
+                        send_stream_close(&mut stream, max_frame_bytes, old_sid, "session_closed");
+                    }
                     let target_pty = pty_map_snapshot
                         .get(&session_id)
                         .map_or(session_id.as_str(), String::as_str);
@@ -6879,7 +7522,7 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
             Duration::from_millis(25),
         ) {
             Ok(ready) if ready.readable => {}
-            Ok(ready) if ready.hangup => return Ok(MuxExitReason::HubDisconnected),
+            Ok(ready) if ready.hangup => return Ok(ConnectedMuxExit::HubDisconnected),
             Ok(_) => continue,
             Err(err) => return Err(RenderError::Ctl(err)),
         }
@@ -6894,7 +7537,7 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
                         | io::ErrorKind::BrokenPipe
                 ) =>
             {
-                return Ok(MuxExitReason::HubDisconnected);
+                return Ok(ConnectedMuxExit::HubDisconnected);
             }
             Err(err) => return Err(RenderError::Ctl(err)),
         };
@@ -6906,7 +7549,9 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
             Envelope::Pong { .. } => {}
             Envelope::Notify { method, params, .. } => {
                 if method == "hub.draining" {
-                    return Ok(MuxExitReason::HubDraining);
+                    return Ok(ConnectedMuxExit::HubDraining {
+                        reconnect_after_ms: parse_hub_draining_reconnect_ms(&params),
+                    });
                 } else if method == "log.record" {
                     if let Ok(mut guard) = runtime.lock() {
                         guard.ingest_log_record(&params);
@@ -6921,7 +7566,10 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
                             guard.detach_shm();
                         }
                         shm_stream_id = None;
-                        shm_pending = false;
+                        flags.shm_pending = false;
+                    }
+                    if let Some(cid) = closed_id {
+                        pty_stream_ids.retain(|_, sid| *sid != cid);
                     }
                 } else if method == "state.delta" {
                     let svc_id = params.get("service_id").and_then(Value::as_str);
@@ -6936,6 +7584,9 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
                     let payload = params.get("payload").and_then(Value::as_object);
                     if svc_id == Some("buddy") && !removed {
                         buddy_seen = true;
+                        buddy_online = true;
+                        shm_backoff.on_handshake_complete();
+                        flags.shm_retry_after = None;
                     }
                     if svc_id == Some("ptyd") && !removed {
                         ptyd_seen = true;
@@ -7105,13 +7756,18 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
                     }
                     PendingMuxReq::PtyBoxStatus => {
                         box_status_checked = true;
-                        box_status_pending = false;
+                        flags.box_status_pending = false;
+                        if let Ok(mut guard) = runtime.lock() {
+                            let _ = guard.apply_ptyd_boxes(&result);
+                        }
+                    }
+                    PendingMuxReq::PtyBoxWake => {
                         if let Ok(mut guard) = runtime.lock() {
                             let _ = guard.apply_ptyd_boxes(&result);
                         }
                     }
                     PendingMuxReq::PluginLaunch => {
-                        let _ = send_req(
+                        if let Err(err) = send_req(
                             &mut stream,
                             &mut next_req_id,
                             &mut pending,
@@ -7119,17 +7775,19 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
                             "service.component.list",
                             Map::new(),
                             PendingMuxReq::ComponentList,
-                        );
+                        ) {
+                            eprintln!("owo-mux post-launch component.list failed: {err}");
+                        }
                     }
                     PendingMuxReq::LogSubscribe => {
-                        log_sub_pending = false;
+                        flags.log_sub_pending = false;
                         log_subscribed = true;
-                        log_sub_retry_after = None;
+                        flags.log_sub_retry_after = None;
                     }
                     PendingMuxReq::LogUnsubscribe => {
-                        log_sub_pending = false;
+                        flags.log_sub_pending = false;
                         log_subscribed = false;
-                        log_sub_retry_after = None;
+                        flags.log_sub_retry_after = None;
                     }
                     PendingMuxReq::PtySessionResize
                     | PendingMuxReq::PtySessionRename
@@ -7143,7 +7801,7 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
                         pty_session_id,
                         host_id,
                     } => {
-                        pty_bootstrap_pending = false;
+                        flags.pty_bootstrap_pending = false;
                         let link_state = runtime
                             .lock()
                             .ok()
@@ -7154,17 +7812,18 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
                         if link_state == SessionLinkState::Connected {
                             let target_pty =
                                 pty_session_id.as_deref().unwrap_or(ui_session_id.as_str());
-                            if request_pty_stream_open(
+                            match request_pty_stream_open(
                                 &mut stream,
                                 &mut next_req_id,
                                 &mut pending,
                                 max_frame_bytes,
                                 &ui_session_id,
                                 target_pty,
-                            )
-                            .is_ok()
-                            {
-                                pty_bootstrap_pending = true;
+                            ) {
+                                Ok(()) => flags.pty_bootstrap_pending = true,
+                                Err(err) => {
+                                    eprintln!("owo-mux reconnect stream.open failed: {err}");
+                                }
                             }
                         }
                     }
@@ -7213,19 +7872,42 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
                         }
                     }
                     PendingMuxReq::ServiceHealth => {
-                        health_pending = false;
+                        flags.health_pending = false;
                         if let Ok(mut guard) = runtime.lock() {
                             let (auth_on, speak_on, ptyd_on) =
                                 guard.apply_service_health(&result, true);
+                            let buddy_now_on = guard
+                                .shell()
+                                .monitor_wire()
+                                .snapshot()
+                                .daemons
+                                .iter()
+                                .any(|d| d.name == "owo-buddyd" && d.online);
                             auth_online = auth_on;
                             speak_online = speak_on;
                             if ptyd_on {
                                 ptyd_seen = true;
                             }
+                            if buddy_now_on && !buddy_online {
+                                buddy_seen = true;
+                                shm_backoff.on_handshake_complete();
+                                flags.shm_retry_after = None;
+                            } else if !buddy_now_on && buddy_online {
+                                if let Some(old_sid) = shm_stream_id.take() {
+                                    send_stream_close(
+                                        &mut stream,
+                                        max_frame_bytes,
+                                        old_sid,
+                                        "buddy_offline",
+                                    );
+                                }
+                                guard.detach_shm();
+                            }
+                            buddy_online = buddy_now_on;
                         }
                     }
                     PendingMuxReq::Workspace { sid, cwd } => {
-                        workspace_pending = false;
+                        flags.workspace_pending = false;
                         workspace_delay = if result.get("refreshing") == Some(&Value::Bool(true)) {
                             Duration::from_millis(250)
                         } else {
@@ -7236,7 +7918,7 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
                         }
                     }
                     PendingMuxReq::AuthList => {
-                        auth_pending = false;
+                        flags.auth_pending = false;
                         if let Ok(mut guard) = runtime.lock() {
                             guard.apply_auth_list(&result);
                         }
@@ -7245,8 +7927,8 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
                         if let Ok(mut guard) = runtime.lock() {
                             guard.apply_auth_switch_result(&result);
                         }
-                        if !auth_pending
-                            && request_service_call_empty(
+                        if !flags.auth_pending {
+                            match request_service_call_empty(
                                 &mut stream,
                                 &mut next_req_id,
                                 &mut pending,
@@ -7254,19 +7936,21 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
                                 "auth",
                                 "list",
                                 PendingMuxReq::AuthList,
-                            )
-                            .is_ok()
-                        {
-                            auth_pending = true;
-                            last_auth_at = Some(Instant::now());
+                            ) {
+                                Ok(()) => {
+                                    flags.auth_pending = true;
+                                    last_auth_at = Some(Instant::now());
+                                }
+                                Err(err) => eprintln!("owo-mux auth.list after switch failed: {err}"),
+                            }
                         }
                     }
                     PendingMuxReq::AuthSwitchConfirm => {
                         if let Ok(mut guard) = runtime.lock() {
                             guard.apply_auth_switch_confirm_result(&result);
                         }
-                        if !auth_pending
-                            && request_service_call_empty(
+                        if !flags.auth_pending {
+                            match request_service_call_empty(
                                 &mut stream,
                                 &mut next_req_id,
                                 &mut pending,
@@ -7274,18 +7958,22 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
                                 "auth",
                                 "list",
                                 PendingMuxReq::AuthList,
-                            )
-                            .is_ok()
-                        {
-                            auth_pending = true;
-                            last_auth_at = Some(Instant::now());
+                            ) {
+                                Ok(()) => {
+                                    flags.auth_pending = true;
+                                    last_auth_at = Some(Instant::now());
+                                }
+                                Err(err) => {
+                                    eprintln!("owo-mux auth.list after switch_confirm failed: {err}");
+                                }
+                            }
                         }
                     }
                     PendingMuxReq::AuthLogin
                     | PendingMuxReq::AuthLogout
                     | PendingMuxReq::AuthProbe => {
-                        if !auth_pending
-                            && request_service_call_empty(
+                        if !flags.auth_pending {
+                            match request_service_call_empty(
                                 &mut stream,
                                 &mut next_req_id,
                                 &mut pending,
@@ -7293,11 +7981,15 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
                                 "auth",
                                 "list",
                                 PendingMuxReq::AuthList,
-                            )
-                            .is_ok()
-                        {
-                            auth_pending = true;
-                            last_auth_at = Some(Instant::now());
+                            ) {
+                                Ok(()) => {
+                                    flags.auth_pending = true;
+                                    last_auth_at = Some(Instant::now());
+                                }
+                                Err(err) => {
+                                    eprintln!("owo-mux auth.list after auth action failed: {err}");
+                                }
+                            }
                         }
                     }
                     PendingMuxReq::BuddyAction => {
@@ -7333,13 +8025,13 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
                         }
                     }
                     PendingMuxReq::SpeakDictationList => {
-                        speak_pending = false;
+                        flags.speak_pending = false;
                         if let Ok(mut guard) = runtime.lock() {
                             guard.apply_speak_dictations(&result);
                         }
                     }
                     PendingMuxReq::PtyFolderList => {
-                        pty_folder_list_pending = false;
+                        flags.pty_folder_list_pending = false;
                         if let Ok(mut guard) = runtime.lock() {
                             guard.apply_live_ptyd_folders(&result);
                         }
@@ -7347,8 +8039,8 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
                     PendingMuxReq::PtySessionList { requested_active } => {
                         let first_list = !pty_list_checked;
                         pty_list_checked = true;
-                        pty_list_pending = false;
-                        pty_bootstrap_pending = false;
+                        flags.pty_list_pending = false;
+                        flags.pty_bootstrap_pending = false;
                         let clear_if_empty = !first_list || bootstrapped_initial_pty;
                         let (had_live, attach_active) = if let Ok(mut guard) = runtime.lock() {
                             // A list sent before a switch or launch can lack the
@@ -7377,48 +8069,100 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
                             bootstrapped_initial_pty = true;
                         }
                         if let Some(sid) = attach_active {
-                            if request_pty_stream_open(
+                            match request_pty_stream_open(
                                 &mut stream,
                                 &mut next_req_id,
                                 &mut pending,
                                 max_frame_bytes,
                                 &sid,
                                 &sid,
-                            )
-                            .is_ok()
-                            {
-                                pty_bootstrap_pending = true;
+                            ) {
+                                Ok(()) => flags.pty_bootstrap_pending = true,
+                                Err(err) => {
+                                    eprintln!("owo-mux session_list stream.open failed: {err}");
+                                    flags.pty_retry_after =
+                                        Some(Instant::now() + Duration::from_secs(1));
+                                }
                             }
                         }
                     }
                     PendingMuxReq::StreamOpenBuddyShm => {
-                        shm_pending = false;
+                        flags.shm_pending = false;
                         let transport = result.get("transport").and_then(Value::as_str);
                         let stream_id = result
                             .get("stream_id")
                             .and_then(Value::as_u64)
                             .and_then(|v| u32::try_from(v).ok());
-                        let mut attached = false;
-                        if transport == Some("shm") {
-                            if let Some(sid) = stream_id {
-                                let mut tag = [0u8; 4];
-                                if let Ok((n, fd)) =
-                                    recv_stream_fd(stream.as_raw_fd(), &mut tag, StreamFdKind::Shm)
-                                {
-                                    if n == 4 && u32::from_be_bytes(tag) == sid {
-                                        if let Ok(mut guard) = runtime.lock() {
-                                            attached = guard.attach_shm_fd(&fd).is_ok();
+                        let attach_res: Result<u32, String> = if transport != Some("shm") {
+                            Err(format!(
+                                "unexpected transport {transport:?} (expected \"shm\")"
+                            ))
+                        } else if let Some(sid) = stream_id {
+                            let mut tag = [0u8; 4];
+                            match recv_stream_fd(stream.as_raw_fd(), &mut tag, StreamFdKind::Shm) {
+                                Ok((n, fd)) => {
+                                    let got_tag = u32::from_be_bytes(tag);
+                                    if n != 4 || got_tag != sid {
+                                        Err(format!(
+                                            "SCM_RIGHTS tag mismatch for stream_id={sid}: read {n} bytes (tag={got_tag})"
+                                        ))
+                                    } else {
+                                        match runtime.lock() {
+                                            Ok(mut guard) => match guard.attach_shm_fd(&fd) {
+                                                Ok(()) => Ok(sid),
+                                                Err(err) => Err(format!(
+                                                    "attach_shm_fd(stream_id={sid}) failed: {err}"
+                                                )),
+                                            },
+                                            Err(_) => Err(format!(
+                                                "mux runtime lock poisoned during attach_shm_fd(stream_id={sid})"
+                                            )),
                                         }
                                     }
                                 }
+                                Err(err) => Err(format!(
+                                    "recv_stream_fd(stream_id={sid}) failed: {err}"
+                                )),
+                            }
+                        } else {
+                            Err("missing or invalid stream_id in stream.open response".to_owned())
+                        };
+                        match attach_res {
+                            Ok(sid) => {
+                                if let Some(old_sid) = shm_stream_id.replace(sid) {
+                                    if old_sid != sid {
+                                        send_stream_close(
+                                            &mut stream,
+                                            max_frame_bytes,
+                                            old_sid,
+                                            "shm_replaced",
+                                        );
+                                    }
+                                }
+                                shm_backoff.on_handshake_complete();
+                                flags.shm_retry_after = None;
+                                if let Ok(mut guard) = runtime.lock() {
+                                    guard.set_last_shm_error(None);
+                                }
+                            }
+                            Err(err_msg) => {
+                                eprintln!("owo-mux buddy shm attach failed: {err_msg}");
+                                if let Some(sid) = stream_id {
+                                    send_stream_close(
+                                        &mut stream,
+                                        max_frame_bytes,
+                                        sid,
+                                        "shm_attach_failed",
+                                    );
+                                }
+                                shm_stream_id = None;
+                                let delay = shm_backoff.on_failure();
+                                flags.shm_retry_after = Some(Instant::now() + delay);
+                                if let Ok(mut guard) = runtime.lock() {
+                                    guard.set_last_shm_error(Some(err_msg));
+                                }
                             }
                         }
-                        shm_stream_id = if attached { stream_id } else { None };
-                        shm_retry_after = if attached {
-                            None
-                        } else {
-                            Some(Instant::now() + Duration::from_millis(500))
-                        };
                     }
                     PendingMuxReq::PtySessionCreate { ui_session_id } => {
                         if let Some(cwd) = result.get("session").and_then(|s| s.get("cwd")).and_then(Value::as_str) {
@@ -7434,63 +8178,132 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
                             .map(ToOwned::to_owned);
                         if let Some(sid) = created_id {
                             bootstrapped_initial_pty = true;
-                            if request_pty_stream_open(
+                            if let Err(err) = request_pty_stream_open(
                                 &mut stream,
                                 &mut next_req_id,
                                 &mut pending,
                                 max_frame_bytes,
                                 &ui_session_id,
                                 &sid,
-                            )
-                            .is_err()
-                            {
-                                pty_bootstrap_pending = false;
-                                pty_retry_after = Some(Instant::now() + Duration::from_secs(1));
+                            ) {
+                                eprintln!("owo-mux pty stream.open after create failed: {err}");
+                                flags.pty_bootstrap_pending = false;
+                                flags.pty_retry_after =
+                                    Some(Instant::now() + Duration::from_secs(1));
                             }
                         } else {
-                            pty_bootstrap_pending = false;
-                            pty_retry_after = Some(Instant::now() + Duration::from_secs(1));
+                            flags.pty_bootstrap_pending = false;
+                            flags.pty_retry_after = Some(Instant::now() + Duration::from_secs(1));
                         }
                     }
                     PendingMuxReq::PtyStreamOpen {
                         ui_session_id,
                         pty_session_id,
                     } => {
-                        pty_bootstrap_pending = false;
+                        flags.pty_bootstrap_pending = false;
                         let transport = result.get("transport").and_then(Value::as_str);
                         let stream_id = result
                             .get("stream_id")
                             .and_then(Value::as_u64)
                             .and_then(|v| u32::try_from(v).ok());
                         let mut attached = false;
-                        if transport == Some("fd") {
-                            if let Some(sid) = stream_id {
-                                let mut tag = [0u8; 4];
-                                if let Ok((n, fd)) = recv_stream_fd(
-                                    stream.as_raw_fd(),
-                                    &mut tag,
-                                    StreamFdKind::Socket,
-                                ) {
-                                    if n == 4 && u32::from_be_bytes(tag) == sid {
-                                        let unix_stream = UnixStream::from(fd);
-                                        if let Ok(mut guard) = runtime.lock() {
-                                            attached = guard
-                                                .attach_live_pty_for_session(
+                        let mut attached_key: Option<String> = None;
+                        if transport != Some("fd") {
+                            eprintln!(
+                                "owo-mux pty stream.open failed for '{ui_session_id}': unexpected transport {transport:?}"
+                            );
+                        } else if let Some(sid) = stream_id {
+                            let mut tag = [0u8; 4];
+                            match recv_stream_fd(
+                                stream.as_raw_fd(),
+                                &mut tag,
+                                StreamFdKind::Socket,
+                            ) {
+                                Ok((n, fd)) => {
+                                    let got_tag = u32::from_be_bytes(tag);
+                                    if n == 4 && got_tag == sid {
+                                        let mut unix_stream = UnixStream::from(fd);
+                                        // Drain initial scrollback replay off-lock so `#334`'s
+                                        // `feed_replay_bytes` suppresses stale query/OSC-52 blasts.
+                                        let replay_bytes = drain_initial_replay_bytes(
+                                            &mut unix_stream,
+                                            Duration::from_millis(20),
+                                        );
+                                        let key = if ui_session_id.is_empty() {
+                                            pty_session_id.clone()
+                                        } else {
+                                            ui_session_id.clone()
+                                        };
+                                        match runtime.lock() {
+                                            Ok(mut guard) => {
+                                                match guard.attach_live_pty_for_session_with_replay(
                                                     &ui_session_id,
                                                     pty_session_id,
                                                     unix_stream,
-                                                )
-                                                .is_ok();
+                                                    replay_bytes,
+                                                ) {
+                                                    Ok(true) => {
+                                                        attached = true;
+                                                        attached_key = Some(key);
+                                                    }
+                                                    Ok(false) => {
+                                                        // Stale session closed while opening.
+                                                    }
+                                                    Err(err) => {
+                                                        eprintln!(
+                                                            "owo-mux attach_live_pty_for_session('{ui_session_id}') failed: {err}"
+                                                        );
+                                                    }
+                                                }
+                                            }
+                                            Err(_) => {
+                                                eprintln!(
+                                                    "owo-mux runtime lock poisoned during pty attach('{ui_session_id}')"
+                                                );
+                                            }
                                         }
+                                    } else {
+                                        eprintln!(
+                                            "owo-mux pty stream.open tag mismatch for '{ui_session_id}' (stream_id={sid}, n={n}, got={got_tag})"
+                                        );
+                                    }
+                                }
+                                Err(err) => {
+                                    eprintln!(
+                                        "owo-mux pty recv_stream_fd(stream_id={sid}) failed for '{ui_session_id}': {err}"
+                                    );
+                                }
+                            }
+                        } else {
+                            eprintln!(
+                                "owo-mux pty stream.open failed for '{ui_session_id}': missing stream_id"
+                            );
+                        }
+                        if attached {
+                            if let (Some(key), Some(sid)) = (attached_key, stream_id) {
+                                if let Some(old_sid) = pty_stream_ids.insert(key, sid) {
+                                    if old_sid != sid {
+                                        send_stream_close(
+                                            &mut stream,
+                                            max_frame_bytes,
+                                            old_sid,
+                                            "pty_stream_replaced",
+                                        );
                                     }
                                 }
                             }
-                        }
-                        pty_retry_after = if attached {
-                            None
+                            flags.pty_retry_after = None;
                         } else {
-                            Some(Instant::now() + Duration::from_secs(1))
-                        };
+                            if let Some(sid) = stream_id {
+                                send_stream_close(
+                                    &mut stream,
+                                    max_frame_bytes,
+                                    sid,
+                                    "pty_attach_failed",
+                                );
+                            }
+                            flags.pty_retry_after = Some(Instant::now() + Duration::from_secs(1));
+                        }
                     }
                 }
             }
@@ -7516,38 +8329,47 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
                 }
                 match entry.kind {
                     PendingMuxReq::LogSubscribe => {
-                        log_sub_pending = false;
-                        log_sub_retry_after = Some(Instant::now() + Duration::from_secs(2));
+                        flags.log_sub_pending = false;
+                        flags.log_sub_retry_after = Some(Instant::now() + Duration::from_secs(2));
                     }
                     PendingMuxReq::LogUnsubscribe => {
-                        log_sub_pending = false;
+                        flags.log_sub_pending = false;
                         log_subscribed = false;
-                        log_sub_retry_after = None;
+                        flags.log_sub_retry_after = None;
                     }
                     PendingMuxReq::StreamOpenBuddyShm => {
-                        shm_pending = false;
-                        shm_retry_after = Some(Instant::now() + Duration::from_millis(500));
+                        flags.shm_pending = false;
+                        let err_msg = format!(
+                            "stream.open rejected ({}): {}",
+                            error.code, error.message
+                        );
+                        eprintln!("owo-mux buddy shm attach failed: {err_msg}");
+                        let delay = shm_backoff.on_failure();
+                        flags.shm_retry_after = Some(Instant::now() + delay);
+                        if let Ok(mut guard) = runtime.lock() {
+                            guard.set_last_shm_error(Some(err_msg));
+                        }
                     }
                     PendingMuxReq::ServiceHealth => {
-                        health_pending = false;
+                        flags.health_pending = false;
                     }
                     PendingMuxReq::Workspace { sid, cwd } => {
-                        workspace_pending = false;
+                        flags.workspace_pending = false;
                         workspace_delay = crate::live_data::GITHUB_ISSUES_INTERVAL;
                         if let Ok(mut guard) = runtime.lock() {
                             guard.apply_workspace_status(sid, &cwd, None);
                         }
                     }
                     PendingMuxReq::AuthList => {
-                        auth_pending = false;
+                        flags.auth_pending = false;
                     }
                     PendingMuxReq::AuthSwitch
                     | PendingMuxReq::AuthSwitchConfirm
                     | PendingMuxReq::AuthLogin
                     | PendingMuxReq::AuthLogout
                     | PendingMuxReq::AuthProbe => {
-                        if !auth_pending
-                            && request_service_call_empty(
+                        if !flags.auth_pending {
+                            match request_service_call_empty(
                                 &mut stream,
                                 &mut next_req_id,
                                 &mut pending,
@@ -7555,11 +8377,15 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
                                 "auth",
                                 "list",
                                 PendingMuxReq::AuthList,
-                            )
-                            .is_ok()
-                        {
-                            auth_pending = true;
-                            last_auth_at = Some(Instant::now());
+                            ) {
+                                Ok(()) => {
+                                    flags.auth_pending = true;
+                                    last_auth_at = Some(Instant::now());
+                                }
+                                Err(err) => {
+                                    eprintln!("owo-mux auth.list recovery dispatch failed: {err}");
+                                }
+                            }
                         }
                     }
                     PendingMuxReq::BuddyAction => {}
@@ -7574,31 +8400,55 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
                         }
                     }
                     PendingMuxReq::SpeakDictationList => {
-                        speak_pending = false;
+                        flags.speak_pending = false;
                     }
                     PendingMuxReq::PtyFolderList => {
-                        pty_folder_list_pending = false;
+                        flags.pty_folder_list_pending = false;
+                        eprintln!(
+                            "owo-mux pty folder_list failed ({}): {}",
+                            error.code, error.message
+                        );
                     }
                     PendingMuxReq::PtySessionList { .. } => {
-                        pty_list_checked = true;
-                        pty_list_pending = false;
-                        pty_bootstrap_pending = false;
+                        // Do NOT mark `pty_list_checked = true` on error — retry cleanly so
+                        // Mux never spawns an orphan `zsh` over live `ptyd` sessions.
+                        flags.pty_list_pending = false;
+                        flags.pty_bootstrap_pending = false;
+                        flags.pty_retry_after = Some(Instant::now() + Duration::from_secs(2));
+                        eprintln!(
+                            "owo-mux pty session_list failed ({}): {}",
+                            error.code, error.message
+                        );
                     }
                     PendingMuxReq::PtyBoxStatus => {
                         box_status_checked = true;
-                        box_status_pending = false;
+                        flags.box_status_pending = false;
+                        eprintln!(
+                            "owo-mux pty box_status failed ({}): {}",
+                            error.code, error.message
+                        );
+                    }
+                    PendingMuxReq::PtyBoxWake => {
+                        eprintln!(
+                            "owo-mux pty box_wake failed ({}): {}",
+                            error.code, error.message
+                        );
                     }
                     PendingMuxReq::PtySessionCreate { .. }
                     | PendingMuxReq::PtyStreamOpen { .. } => {
-                        pty_bootstrap_pending = false;
-                        pty_retry_after = Some(Instant::now() + Duration::from_secs(2));
+                        flags.pty_bootstrap_pending = false;
+                        flags.pty_retry_after = Some(Instant::now() + Duration::from_secs(2));
+                        eprintln!(
+                            "owo-mux pty '{}' failed ({}): {}",
+                            entry.method, error.code, error.message
+                        );
                     }
                     PendingMuxReq::PtyReconnect {
                         ui_session_id,
                         host_id,
                         ..
                     } => {
-                        pty_bootstrap_pending = false;
+                        flags.pty_bootstrap_pending = false;
                         if let Ok(mut guard) = runtime.lock() {
                             guard.apply_ptyd_reconnect_error(&ui_session_id, &host_id);
                         }
@@ -7642,6 +8492,12 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
     }
 
     // Final flush on clean shutdown so last close / display / workspace edits are never lost.
+    if let Some(sid) = shm_stream_id.take() {
+        send_stream_close(&mut stream, max_frame_bytes, sid, "mux_shutdown");
+    }
+    for (_, sid) in pty_stream_ids.drain() {
+        send_stream_close(&mut stream, max_frame_bytes, sid, "mux_shutdown");
+    }
     if let Ok(mut guard) = runtime.lock() {
         let pty_map = guard.pty_id_by_session.clone();
         let final_actions = guard.shell_mut().take_pty_actions();
@@ -7651,27 +8507,31 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
                     let target_pty = pty_map
                         .get(&session_id)
                         .map_or(session_id.as_str(), String::as_str);
-                    let _ = request_pty_session_close(
+                    if let Err(err) = request_pty_session_close(
                         &mut stream,
                         &mut next_req_id,
                         &mut pending,
                         max_frame_bytes,
                         target_pty,
-                    );
+                    ) {
+                        eprintln!("owo-mux shutdown session_close failed: {err}");
+                    }
                     guard.remove_closed_pty_mapping(&session_id, target_pty);
                 }
                 PtyShellAction::RenameSession { session_id, title } => {
                     let target_pty = pty_map
                         .get(&session_id)
                         .map_or(session_id.as_str(), String::as_str);
-                    let _ = request_pty_session_rename(
+                    if let Err(err) = request_pty_session_rename(
                         &mut stream,
                         &mut next_req_id,
                         &mut pending,
                         max_frame_bytes,
                         target_pty,
                         &title,
-                    );
+                    ) {
+                        eprintln!("owo-mux shutdown session_rename failed: {err}");
+                    }
                 }
                 PtyShellAction::MoveSession {
                     session_id,
@@ -7680,21 +8540,23 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
                     let target_pty = pty_map
                         .get(&session_id)
                         .map_or(session_id.as_str(), String::as_str);
-                    let _ = request_pty_session_move(
+                    if let Err(err) = request_pty_session_move(
                         &mut stream,
                         &mut next_req_id,
                         &mut pending,
                         max_frame_bytes,
                         target_pty,
                         folder_id.as_deref(),
-                    );
+                    ) {
+                        eprintln!("owo-mux shutdown session_move failed: {err}");
+                    }
                 }
                 PtyShellAction::CreateFolder {
                     folder_id,
                     name,
                     sort_order,
                 } => {
-                    let _ = request_pty_folder_create(
+                    if let Err(err) = request_pty_folder_create(
                         &mut stream,
                         &mut next_req_id,
                         &mut pending,
@@ -7702,26 +8564,32 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
                         &folder_id,
                         &name,
                         sort_order,
-                    );
+                    ) {
+                        eprintln!("owo-mux shutdown folder_create failed: {err}");
+                    }
                 }
                 PtyShellAction::RenameFolder { folder_id, name } => {
-                    let _ = request_pty_folder_rename(
+                    if let Err(err) = request_pty_folder_rename(
                         &mut stream,
                         &mut next_req_id,
                         &mut pending,
                         max_frame_bytes,
                         &folder_id,
                         &name,
-                    );
+                    ) {
+                        eprintln!("owo-mux shutdown folder_rename failed: {err}");
+                    }
                 }
                 PtyShellAction::DeleteFolder { folder_id } => {
-                    let _ = request_pty_folder_delete(
+                    if let Err(err) = request_pty_folder_delete(
                         &mut stream,
                         &mut next_req_id,
                         &mut pending,
                         max_frame_bytes,
                         &folder_id,
-                    );
+                    ) {
+                        eprintln!("owo-mux shutdown folder_delete failed: {err}");
+                    }
                 }
                 _ => {}
             }
@@ -7735,11 +8603,14 @@ pub fn run_owod_mux_loop<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
         let now_end = Instant::now();
         config_sync.observe(display_snapshot, workspace_snapshot, now_end);
         config_sync.observe_presets(presets_snapshot, now_end);
-        config_sync.sync_presets(socket_path, false)?;
+        if let Err(err) = config_sync.sync_presets(socket_path, false) {
+            eprintln!("owo-mux shutdown preset sync failed: {err}");
+        }
         config_sync.flush_if_due(socket_path, now_end, true);
     }
 
-    Ok(MuxExitReason::ShutdownSignal)
+    session_control_guard.clean_shutdown = true;
+    Ok(ConnectedMuxExit::ShutdownSignal)
 }
 
 fn set_caffeine<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
@@ -9209,6 +10080,219 @@ mod tests {
         let ambient = json!({ "buddy_enabled": true });
         rt.apply_state_delta(Some("buddy"), "buddy.ambient", false, ambient.as_object());
         assert_eq!(rt.display_mode(), DisplayMode::Fun);
+        Ok(())
+    }
+
+    #[test]
+    fn ticket_308_session_control_disconnects_when_hub_loop_ends_and_switch_returns_error(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use owod::hub::{HubConfig, HubServer, MicrokernelHub};
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("owo-308-unit-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&root)?;
+        let sock = root.join("owod.sock");
+        let mut server = HubServer::bind(&sock, MicrokernelHub::open(HubConfig::in_dir(&root))?)?;
+
+        let rt = Arc::new(Mutex::new(MuxRuntime::new_live(
+            ManualClock::new(1_000),
+            crate::raster::SceneRasterTarget::new()?,
+            MockAudioBackend::new(),
+            false,
+            Some(root.clone()),
+        )?));
+        let stop = Arc::new(AtomicBool::new(false));
+        let handle = {
+            let s = sock.clone();
+            let r = Arc::clone(&rt);
+            let st = Arc::clone(&stop);
+            thread::spawn(move || run_owod_mux_loop(&s, r, st))
+        };
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            if rt.lock().is_ok_and(|g| g.is_session_control_connected()) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+        {
+            let guard = rt.lock().map_err(|_| "rt lock")?;
+            assert!(guard.is_session_control_connected());
+            assert_eq!(guard.hub_connection_state(), HubConnectionState::Connected);
+        }
+
+        // Kill `owod` so the hub loop ends with `HubDisconnected`.
+        server.stop();
+        let exit = handle.join().map_err(|_| "hub loop panicked")??;
+        assert_eq!(exit, MuxExitReason::HubDisconnected);
+
+        {
+            let mut guard = rt.lock().map_err(|_| "rt lock")?;
+            assert!(
+                !guard.is_session_control_connected(),
+                "SessionControl must transition to Offline when hub loop ends"
+            );
+            assert_eq!(guard.hub_connection_state(), HubConnectionState::Reconnecting);
+            assert_eq!(guard.hub_status_message(), Some(RECONNECTING_TO_OWO_MSG));
+            let st = guard.status();
+            assert_eq!(st.get("hub_connected"), Some(&Value::Bool(false)));
+            assert_eq!(st.get("hub_state"), Some(&json!("reconnecting")));
+            let err = guard
+                .request_session_switch("other-session")
+                .err()
+                .ok_or("expected user-visible error when switching while disconnected")?;
+            assert!(
+                err.contains("Reconnecting to OwO"),
+                "expected clear reconnecting error, got '{err}'"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[test]
+    fn ticket_308_pending_rpc_timeout_sweep_unwedges_flags_and_surfaces_shm_error() {
+        let now = Instant::now();
+        let stale = now - Duration::from_secs(20);
+        let fresh = now - Duration::from_secs(1);
+        let mut pending = HashMap::new();
+        for (id, kind, method, sent_at) in [
+            (1, PendingMuxReq::LogSubscribe, "log.subscribe", stale),
+            (3, PendingMuxReq::StreamOpenBuddyShm, "stream.open", stale),
+            (5, PendingMuxReq::ServiceHealth, "service.health", stale),
+            (
+                7,
+                PendingMuxReq::PtySessionList {
+                    requested_active: "s-1".into(),
+                },
+                "service.call",
+                stale,
+            ),
+            (9, PendingMuxReq::AuthList, "service.call", stale),
+            (11, PendingMuxReq::BuddyAsk { request_id: 42 }, "service.call", stale),
+            (13, PendingMuxReq::SpeakDictationList, "service.call", fresh),
+        ] {
+            pending.insert(
+                id,
+                InFlightMuxReq {
+                    kind,
+                    method: method.into(),
+                    dst: "owod".into(),
+                    sent_at,
+                    req_bytes: 16,
+                },
+            );
+        }
+        let mut flags = BridgePendingFlags {
+            log_sub_pending: true,
+            shm_pending: true,
+            health_pending: true,
+            pty_list_pending: true,
+            pty_bootstrap_pending: true,
+            auth_pending: true,
+            speak_pending: true,
+            ..BridgePendingFlags::default()
+        };
+        let mut shm_backoff = ReconnectMachine::new(BackoffConfig::default(), 7);
+
+        let (expired_asks, shm_err) =
+            sweep_expired_pending_reqs(&mut pending, &mut flags, &mut shm_backoff, now, PENDING_RPC_TIMEOUT);
+
+        assert!(!flags.log_sub_pending);
+        assert!(!flags.shm_pending);
+        assert!(!flags.health_pending);
+        assert!(!flags.pty_list_pending);
+        assert!(!flags.pty_bootstrap_pending);
+        assert!(!flags.auth_pending);
+        assert!(flags.speak_pending, "fresh RPC must remain pending");
+        assert_eq!(pending.len(), 1);
+        assert_eq!(expired_asks, vec![42]);
+        assert!(shm_err.is_some());
+        assert_eq!(shm_backoff.attempt(), 1);
+    }
+
+    #[test]
+    fn ticket_308_bridge_poll_preserves_ui_dirty_and_bytes_read_for_appkit(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use std::io::Write as _;
+        let mut rt = MuxRuntime::new_live(
+            ManualClock::new(1_000),
+            crate::raster::SceneRasterTarget::new()?,
+            MockAudioBackend::new(),
+            false,
+            None,
+        )?;
+        let (client, mut peer) = UnixStream::pair()?;
+        let active_id = rt.shell().left_rail().active_session_id().to_owned();
+        rt.attach_live_pty_for_session(&active_id, active_id.clone(), client)?;
+        let _ = rt.poll_live_data();
+
+        peer.write_all(b"hello from live pty\r\n")?;
+        peer.flush()?;
+
+        let bridge_bytes = rt.poll_active_terminal_from_bridge()?;
+        assert!(bridge_bytes > 0);
+        // AppKit tick MUST still observe both dirty state and non-zero bytes_read.
+        assert!(
+            rt.poll_live_data(),
+            "poll_active_terminal_from_bridge must preserve pending dirty state for AppKit"
+        );
+        let appkit_bytes = rt.poll_active_terminal()?;
+        assert!(
+            appkit_bytes >= bridge_bytes,
+            "AppKit poll_active_terminal must receive background-drained byte count instead of 0"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn ticket_308_reattach_silent_replay_suppresses_queries_and_osc52(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use std::io::Write as _;
+        let mut rt = MuxRuntime::new_live(
+            ManualClock::new(1_000),
+            crate::raster::SceneRasterTarget::new()?,
+            MockAudioBackend::new(),
+            false,
+            None,
+        )?;
+        let (client, mut peer) = UnixStream::pair()?;
+        peer.set_nonblocking(true)?;
+        // Historical scrollback containing DSR, DA1, OSC 11 query, and stale OSC 52 clipboard write.
+        peer.write_all(b"REPLAY_VISIBLE_LINE\r\n\x1b[6n\x1b[c\x1b]11;?\x07\x1b]52;c;c3RhbGU=\x07")?;
+        peer.flush()?;
+
+        let active_id = rt.shell().left_rail().active_session_id().to_owned();
+        rt.attach_live_pty_for_session(&active_id, active_id.clone(), client)?;
+        let _ = rt.poll_active_terminal()?;
+
+        let screen_text: String = rt
+            .shell()
+            .terminal()
+            .screen()
+            .visible_viewport_rows()
+            .iter()
+            .map(|row| row.iter().map(|c| c.ch).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            screen_text.contains("REPLAY_VISIBLE_LINE"),
+            "expected replayed scrollback text on screen, got:\n{screen_text}"
+        );
+        assert_eq!(
+            rt.shell_mut().take_pending_clipboard_copy(),
+            None,
+            "reattach replay must NOT apply stale OSC-52 clipboard writes"
+        );
+        let mut reply_buf = [0u8; 128];
+        let err_or_len = peer.read(&mut reply_buf);
+        assert!(
+            matches!(err_or_len, Err(ref e) if e.kind() == io::ErrorKind::WouldBlock),
+            "reattach replay must emit ZERO DSR/DA1/OSC-11 replies into live PTY, got {err_or_len:?}"
+        );
         Ok(())
     }
 }

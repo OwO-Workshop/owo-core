@@ -11,14 +11,14 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
-use owo_ctl::{resolve_socket_path, CaptureRequest, Clock, UptimeClock};
+use owo_ctl::{resolve_socket_path, CaptureRequest, Clock, RunnerExit, UptimeClock};
 use owo_mux::audio_queue::MockAudioBackend;
 use owo_mux::headless::{resolve_owo_home, CaptureModal, CapturePopover, HeadlessCaptureState};
 use owo_mux::live_data::{resolve_release_current_binary, BinaryWatch};
 use owo_mux::metal_renderer::MetalSceneRenderer;
 use owo_mux::raster::SceneRasterTarget;
 use owo_mux::render_target::{MuxRenderTarget, RenderError, RenderScene, RenderedFrame};
-use owo_mux::runtime_bridge::{run_owod_mux_loop, MuxRuntime};
+use owo_mux::runtime_bridge::{run_owod_mux_reconnecting_loop, MuxRuntime};
 use owo_mux::TARGET_REFRESH_HZ;
 use serde_json::{Map, Value};
 
@@ -2606,6 +2606,24 @@ mod macos_window {
         }
     }
 
+    unsafe extern "C" fn on_workspace_did_wake(
+        _this: NonNull<c_void>,
+        _cmd: NonNull<c_void>,
+        _notif: Option<NonNull<c_void>>,
+    ) {
+        let _pool = AutoreleasePool::push();
+        if let Some(slot) = ACTIVE_MUX_UI.get() {
+            if let Ok(mut guard) = slot.lock() {
+                if let Some(ref mut ui) = *guard {
+                    if let Ok(mut rt) = ui.runtime.lock() {
+                        rt.request_box_wake();
+                        ui.sched.wake_for_dirty(&rt, false);
+                    }
+                }
+            }
+        }
+    }
+
     unsafe extern "C" fn on_frame_timer(
         _this: NonNull<c_void>,
         _cmd: NonNull<c_void>,
@@ -2814,6 +2832,12 @@ mod macos_window {
                 cls,
                 c"windowDidChangeOcclusionState:",
                 on_window_occlusion_changed as *const c_void,
+                c"v@:@",
+            )?;
+            add_objc_method(
+                cls,
+                c"workspaceDidWake:",
+                on_workspace_did_wake as *const c_void,
                 c"v@:@",
             )?;
             // SAFETY: Class pair allocated above with all methods registered cleanly.
@@ -3069,6 +3093,71 @@ mod macos_window {
         Ok(imp == on_window_occlusion_changed as *const c_void)
     }
 
+    #[cfg(test)]
+    pub(super) fn target_class_registers_wake_selector() -> Result<bool, RenderError> {
+        let cls = ensure_target_class()?;
+        let sel = get_sel(c"workspaceDidWake:")?;
+        // SAFETY: `cls` is registered by `ensure_target_class` and `sel` is a valid ObjC selector.
+        let imp = unsafe { class_getMethodImplementation(cls, sel) };
+        Ok(imp == on_workspace_did_wake as *const c_void)
+    }
+
+    /// RAII guard unregistering our `NSWorkspaceDidWakeNotification` observer before `target` drops.
+    struct WorkspaceWakeObserverGuard {
+        notif_center: OwnedObjc,
+        target: NonNull<c_void>,
+        sel_remove: NonNull<c_void>,
+    }
+
+    impl Drop for WorkspaceWakeObserverGuard {
+        fn drop(&mut self) {
+            // SAFETY: Removes `target` from `NSWorkspace.notificationCenter` before `target` drops.
+            unsafe {
+                msg_send!(
+                    self.notif_center.as_non_null(),
+                    self.sel_remove,
+                    (self.target, NonNull<c_void>) => ()
+                );
+            }
+        }
+    }
+
+    fn register_workspace_wake_observer(
+        target: NonNull<c_void>,
+    ) -> Result<WorkspaceWakeObserverGuard, RenderError> {
+        let ws_cls = get_class(c"NSWorkspace")?;
+        let sel_shared = get_sel(c"sharedWorkspace")?;
+        let sel_nc = get_sel(c"notificationCenter")?;
+        let sel_add = get_sel(c"addObserver:selector:name:object:")?;
+        let sel_remove = get_sel(c"removeObserver:")?;
+        let sel_wake = get_sel(c"workspaceDidWake:")?;
+        // SAFETY: Standard AppKit singleton `[[NSWorkspace sharedWorkspace] notificationCenter]`.
+        let ws = unsafe { msg_send!(ws_cls, sel_shared => Option<NonNull<c_void>>) }
+            .ok_or_else(|| RenderError::CommandExecution("NSWorkspace sharedWorkspace nil".into()))?;
+        let nc_raw = unsafe { msg_send!(ws, sel_nc => Option<NonNull<c_void>>) }
+            .ok_or_else(|| RenderError::CommandExecution("NSWorkspace notificationCenter nil".into()))?;
+        let notif_center = OwnedObjc::retain(nc_raw).ok_or_else(|| {
+            RenderError::CommandExecution("retain NSWorkspace notificationCenter failed".into())
+        })?;
+        let wake_name = rust_to_nsstring("NSWorkspaceDidWakeNotification")?;
+        // SAFETY: `target` implements `workspaceDidWake:` and is unregistered on `Drop`.
+        unsafe {
+            msg_send!(
+                notif_center.as_non_null(),
+                sel_add,
+                (target, NonNull<c_void>),
+                (sel_wake, NonNull<c_void>),
+                (wake_name, NonNull<c_void>),
+                (None, Option<NonNull<c_void>>) => ()
+            );
+        }
+        Ok(WorkspaceWakeObserverGuard {
+            notif_center,
+            target,
+            sel_remove,
+        })
+    }
+
     /// RAII guard guaranteeing `window.setDelegate(nil)` runs even on early `?`.
     struct WindowDelegateGuard {
         window: NonNull<c_void>,
@@ -3234,6 +3323,13 @@ mod macos_window {
         let _delegate_guard = WindowDelegateGuard {
             window: window.as_non_null(),
             sel_set_del,
+        };
+        let _wake_guard = match register_workspace_wake_observer(target.as_non_null()) {
+            Ok(g) => Some(g),
+            Err(err) => {
+                eprintln!("owo-mux NSWorkspaceDidWakeNotification registration warning: {err}");
+                None
+            }
         };
         unsafe {
             if let (Ok(color_cls), Ok(sel_rgba)) = (
@@ -3757,10 +3853,10 @@ fn main() -> ExitCode {
             }
         };
         let shutdown = Arc::new(AtomicBool::new(false));
-        return match run_owod_mux_loop(&sock, rt, shutdown) {
-            Ok(_) => ExitCode::SUCCESS,
-            Err(err) => {
-                eprintln!("owo-mux headless loop error: {err}");
+        return match run_owod_mux_reconnecting_loop(&sock, rt, shutdown) {
+            RunnerExit::Shutdown => ExitCode::SUCCESS,
+            RunnerExit::SecurityHalted => {
+                eprintln!("owo-mux headless loop halted on OwO Control security error");
                 ExitCode::FAILURE
             }
         };
@@ -3833,22 +3929,21 @@ fn main() -> ExitCode {
             };
             let explicit_sock = opts.socket.is_some();
             let worker = socket.and_then(|sock| {
-                if !sock.exists() {
-                    if explicit_sock {
-                        eprintln!(
-                            "owo-mux: requested socket '{}' does not exist; starting offline",
-                            sock.display()
-                        );
-                    }
-                    return None;
+                if !sock.exists() && explicit_sock {
+                    eprintln!(
+                        "owo-mux: requested socket '{}' does not exist yet; starting offline and waiting for OwO Control",
+                        sock.display()
+                    );
                 }
                 let worker_rt = Arc::clone(&rt_arc);
                 let worker_stop = Arc::clone(&shutdown);
                 thread::Builder::new()
                     .name("owo-mux-owod".to_owned())
                     .spawn(move || {
-                        if let Err(err) = run_owod_mux_loop(&sock, worker_rt, worker_stop) {
-                            eprintln!("owo-mux owod loop exited: {err}");
+                        if run_owod_mux_reconnecting_loop(&sock, worker_rt, worker_stop)
+                            == RunnerExit::SecurityHalted
+                        {
+                            eprintln!("owo-mux owod loop halted on security error");
                         }
                     })
                     .ok()
@@ -4205,6 +4300,11 @@ mod tests {
             macos_window::target_class_registers_occlusion_selector().ok(),
             Some(true),
             "OwoMuxWindowTarget must register windowDidChangeOcclusionState: for 0 Hz occlusion pause"
+        );
+        assert_eq!(
+            macos_window::target_class_registers_wake_selector().ok(),
+            Some(true),
+            "OwoMuxWindowTarget must register workspaceDidWake: for NSWorkspaceDidWakeNotification -> ptyd.box_wake"
         );
         assert_eq!(macos_window::macos_special_key_name(122), Some("F1"));
         assert_eq!(macos_window::macos_special_key_name(111), Some("F12"));

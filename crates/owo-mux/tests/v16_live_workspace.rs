@@ -20,11 +20,10 @@ use owo_mux::live_data::{
     classify_ticket_status, compute_cpu_sample, extract_artifact_refs, format_relative_age,
     format_ttl_remaining, is_external_open_artifact, local_hostname, map_auth_list_to_providers,
     map_ptyd_sessions, map_service_health_to_daemons, map_speak_dictations, merge_artifacts,
-    merge_auth_providers, parse_agy_auth_status, parse_gh_auth_status, parse_gh_issues_json,
-    parse_tailscale_auth_status, resolve_artifacts_dir, resolve_git_repo_root,
+    merge_auth_providers, parse_gh_issues_json, resolve_artifacts_dir, resolve_git_repo_root,
     resolve_release_current_binary, resolve_workspace_root, sample_cpu_cores, sample_memory,
     sample_volumes, workspace_name_from_cwd, BinaryWatch, IssuesRefresh, LiveDataPoller,
-    LiveDataProbes, LiveDataUpdate, TicketStatus, GITHUB_ISSUES_INTERVAL,
+    LiveDataUpdate, TicketStatus, GITHUB_ISSUES_INTERVAL,
 };
 use owo_ptyd::artifacts::{read_file_preview, scan_artifacts_dir, scan_session_artifacts, validate_artifact_path};
 use owo_mux::render_target::{
@@ -682,188 +681,61 @@ fn service_health_auth_list_speak_dictations_and_ptyd_hot_reload_mappings() -> T
     Ok(())
 }
 
-fn assert_auth_summary_omits_markers(summary: &AuthProviderSummary, forbidden_markers: &[&str]) {
-    let joined = format!(
-        "{}\n{}\n{}\n{}\n{}\n{}",
-        summary.id,
-        summary.label,
-        summary.description,
-        summary.profile,
-        summary.profiles.join(","),
-        summary.ttl_label
-    );
-    for (idx, forbidden_marker) in forbidden_markers.iter().enumerate() {
-        assert!(
-            !joined.contains(forbidden_marker),
-            "AuthProviderSummary leaked forbidden fixture #{idx}"
-        );
-    }
-}
-
-#[test]
-fn cli_auth_parsers_handle_signed_in_logged_out_missing_malformed_and_zero_token_leakage() {
-    // 1. Gemini (agy)
-    let agy_ok = parse_agy_auth_status(true, "Signed in as dev@example.com (Google OAuth).\n");
-    assert_eq!(agy_ok.id, "gemini");
-    assert_eq!(agy_ok.label, "Gemini (agy)");
-    assert_eq!(agy_ok.status, AuthProviderStatus::Fresh);
-    assert_eq!(agy_ok.profile, "dev@example.com");
-    assert_eq!(agy_ok.profiles, vec!["dev@example.com"]);
-    assert!(agy_ok.enabled);
-
-    let agy_fallback = parse_agy_auth_status(true, "Authenticated successfully\n");
-    assert_eq!(agy_fallback.status, AuthProviderStatus::Fresh);
-    assert_eq!(agy_fallback.profile, "signed in");
-
-    let agy_redacted = parse_agy_auth_status(
-        true,
-        "Signed in as dev@example.com (Google OAuth).\nToken: ya29.placeholder_oauth_fixture\n",
-    );
-    assert_eq!(agy_redacted.profile, "dev@example.com");
-    assert_auth_summary_omits_markers(
-        &agy_redacted,
-        &["ya29.", "placeholder_oauth_fixture", "Token:"],
-    );
-
-    let agy_out = parse_agy_auth_status(false, "Not signed in.\n");
-    assert_eq!(agy_out.status, AuthProviderStatus::NeedsLogin);
-    assert_eq!(agy_out.profile, "not signed in");
-
-    let agy_missing = parse_agy_auth_status(false, "not installed");
-    assert_eq!(agy_missing.status, AuthProviderStatus::NeedsLogin);
-    assert_eq!(agy_missing.profile, "not installed");
-
-    // 2. GitHub (gh) — including explicit token-stripping verification
-    let gh_sample = "\
-github.com
-  ✓ Logged in to github.com account octocat (keyring)
-  - Active account: true
-  - Git operations protocol: https
-  - Token: gho_SUPERSECRETTOKEN999999999999
-  - Token scopes: 'gist', 'read:org', 'repo', 'workflow'
-";
-    let gh_ok = parse_gh_auth_status(true, gh_sample);
-    assert_eq!(gh_ok.id, "github");
-    assert_eq!(gh_ok.label, "GitHub (gh)");
-    assert_eq!(gh_ok.status, AuthProviderStatus::Fresh);
-    assert_eq!(gh_ok.profile, "octocat");
-    assert_eq!(gh_ok.profiles, vec!["octocat"]);
-    assert_auth_summary_omits_markers(&gh_ok, &["gho_", "SUPERSECRETTOKEN", "Token:"]);
-
-    let gh_multi = "\
-github.com
-  ✓ Logged in to github.com account work-bot (keyring)
-  - Active account: false
-  - Token: ghp_LEAKED_WORK_TOKEN
-  ✓ Logged in to github.com account personal-dev (keyring)
-  - Active account: true
-  - Token: gho_LEAKED_PERSONAL_TOKEN
-";
-    let gh_multi_ok = parse_gh_auth_status(true, gh_multi);
-    assert_eq!(gh_multi_ok.status, AuthProviderStatus::Fresh);
-    assert_eq!(gh_multi_ok.profile, "personal-dev");
-    assert_eq!(gh_multi_ok.profiles, vec!["work-bot", "personal-dev"]);
-    assert_auth_summary_omits_markers(
-        &gh_multi_ok,
-        &["ghp_", "gho_", "LEAKED_WORK", "LEAKED_PERSONAL"],
-    );
-
-    let gh_legacy = parse_gh_auth_status(true, "  ✓ Logged in to github.com as legacy-user\n");
-    assert_eq!(gh_legacy.status, AuthProviderStatus::Fresh);
-    assert_eq!(gh_legacy.profile, "legacy-user");
-
-    let gh_out = parse_gh_auth_status(false, "You are not logged into any GitHub hosts.\n");
-    assert_eq!(gh_out.status, AuthProviderStatus::NeedsLogin);
-    assert_eq!(gh_out.profile, "not signed in");
-
-    let gh_missing = parse_gh_auth_status(false, "not installed");
-    assert_eq!(gh_missing.status, AuthProviderStatus::NeedsLogin);
-    assert_eq!(gh_missing.profile, "not installed");
-
-    // 3. Tailscale — Running, Starting, NeedsLogin, Stopped, malformed, missing, zero key leakage
-    let ts_running = json!({
-        "BackendState": "Running",
-        "AuthURL": "https://login.tailscale.com/a/secret-auth-url",
-        "Self": {
-            "HostName": "mbp",
-            "PublicKey": "nodekey:deadbeef1234567890",
-            "NodeKey": "nodekey:cafebabe99999999"
+fn sample_cli_auth_providers(gh_fresh: bool, with_tailnet: bool) -> Vec<AuthProviderSummary> {
+    let ts_profile = if with_tailnet {
+        "mbp · dev.ts.net".to_owned()
+    } else {
+        "mbp".to_owned()
+    };
+    let (gh_status, gh_profile, gh_ttl) = if gh_fresh {
+        (AuthProviderStatus::Fresh, "octocat".to_owned(), "cli")
+    } else {
+        (
+            AuthProviderStatus::NeedsLogin,
+            "not signed in".to_owned(),
+            "—",
+        )
+    };
+    vec![
+        AuthProviderSummary {
+            id: "gemini".to_owned(),
+            label: "Gemini (agy)".to_owned(),
+            description: "Gemini / Antigravity CLI OAuth".to_owned(),
+            tier: 2,
+            profile: "dev@example.com".to_owned(),
+            profiles: vec!["dev@example.com".to_owned()],
+            status: AuthProviderStatus::Fresh,
+            ttl_label: "cli".to_owned(),
+            enabled: true,
         },
-        "CurrentTailnet": {
-            "Name": "dev.ts.net"
-        }
-    })
-    .to_string();
-    let ts_ok = parse_tailscale_auth_status(true, &ts_running);
-    assert_eq!(ts_ok.id, "tailscale");
-    assert_eq!(ts_ok.label, "Tailscale");
-    assert_eq!(ts_ok.status, AuthProviderStatus::Fresh);
-    assert_eq!(ts_ok.profile, "mbp · dev.ts.net");
-    assert_eq!(ts_ok.profiles, vec!["mbp · dev.ts.net"]);
-    assert_auth_summary_omits_markers(
-        &ts_ok,
-        &[
-            "nodekey:",
-            "deadbeef",
-            "cafebabe",
-            "secret-auth-url",
-            "AuthURL",
-        ],
-    );
-
-    let ts_host_only = json!({
-        "BackendState": "Running",
-        "Self": { "HostName": "studio" }
-    })
-    .to_string();
-    let ts_host = parse_tailscale_auth_status(true, &ts_host_only);
-    assert_eq!(ts_host.status, AuthProviderStatus::Fresh);
-    assert_eq!(ts_host.profile, "studio");
-
-    let ts_starting = json!({
-        "BackendState": "Starting",
-        "Self": { "HostName": "mbp" }
-    })
-    .to_string();
-    let ts_exp = parse_tailscale_auth_status(true, &ts_starting);
-    assert_eq!(ts_exp.status, AuthProviderStatus::Expiring);
-    assert_eq!(ts_exp.profile, "mbp");
-
-    let ts_needs_login = json!({ "BackendState": "NeedsLogin" }).to_string();
-    assert_eq!(
-        parse_tailscale_auth_status(true, &ts_needs_login).status,
-        AuthProviderStatus::NeedsLogin
-    );
-
-    let ts_stopped = json!({ "BackendState": "Stopped" }).to_string();
-    assert_eq!(
-        parse_tailscale_auth_status(true, &ts_stopped).status,
-        AuthProviderStatus::NeedsLogin
-    );
-
-    assert_eq!(
-        parse_tailscale_auth_status(true, "{not valid json").status,
-        AuthProviderStatus::NeedsLogin
-    );
-    assert_eq!(
-        parse_tailscale_auth_status(false, "").status,
-        AuthProviderStatus::NeedsLogin
-    );
-    let ts_missing = parse_tailscale_auth_status(false, "not installed");
-    assert_eq!(ts_missing.status, AuthProviderStatus::NeedsLogin);
-    assert_eq!(ts_missing.profile, "not installed");
+        AuthProviderSummary {
+            id: "github".to_owned(),
+            label: "GitHub (gh)".to_owned(),
+            description: "GitHub CLI authentication".to_owned(),
+            tier: 1,
+            profiles: vec![gh_profile.clone()],
+            profile: gh_profile,
+            status: gh_status,
+            ttl_label: gh_ttl.to_owned(),
+            enabled: true,
+        },
+        AuthProviderSummary {
+            id: "tailscale".to_owned(),
+            label: "Tailscale".to_owned(),
+            description: "Tailscale mesh identity".to_owned(),
+            tier: 1,
+            profiles: vec![ts_profile.clone()],
+            profile: ts_profile,
+            status: AuthProviderStatus::Fresh,
+            ttl_label: "cli".to_owned(),
+            enabled: true,
+        },
+    ]
 }
 
 #[test]
 fn merge_auth_providers_dedups_aliases_and_lets_authd_override() -> TestResult {
-    let cli = vec![
-        parse_agy_auth_status(true, "Signed in as dev@example.com (Google OAuth)."),
-        parse_gh_auth_status(true, "Logged in to github.com account octocat (keyring)"),
-        parse_tailscale_auth_status(
-            true,
-            r#"{"BackendState":"Running","Self":{"HostName":"mbp"}}"#,
-        ),
-    ];
+    let cli = sample_cli_auth_providers(true, false);
 
     // Empty authd preserves all 3 CLI providers cleanly.
     let cli_only = merge_auth_providers(&cli, &[]);
@@ -932,15 +804,7 @@ fn runtime_merges_cli_and_authd_providers_and_renders_topbar_and_popover() -> Te
     assert!(rt.shell().top_bar().auth_providers.is_empty());
 
     // Probed CLI auth providers populate Top Bar (3/3) and Cmd+U Fleet Auth popover.
-    let cli_all_fresh = vec![
-        parse_agy_auth_status(true, "Signed in as dev@example.com (Google OAuth)."),
-        parse_gh_auth_status(true, "Logged in to github.com account octocat (keyring)"),
-        parse_tailscale_auth_status(
-            true,
-            r#"{"BackendState":"Running","Self":{"HostName":"mbp"},"CurrentTailnet":{"Name":"dev.ts.net"}}"#,
-        ),
-    ];
-    rt.apply_cli_auth_providers(cli_all_fresh);
+    rt.apply_cli_auth_providers(sample_cli_auth_providers(true, true));
     assert_eq!(rt.shell().top_bar().fresh_auth_counts(), (3, 3));
     assert_eq!(
         rt.shell().top_bar().auth_summary_status(),
@@ -1018,15 +882,7 @@ fn runtime_merges_cli_and_authd_providers_and_renders_topbar_and_popover() -> Te
         .all(|p| p.id != "claude"));
 
     // One provider needing login flips aggregate status to NeedsLogin and 2/3 readout.
-    let cli_degraded = vec![
-        parse_agy_auth_status(true, "Signed in as dev@example.com (Google OAuth)."),
-        parse_gh_auth_status(false, "not logged in"),
-        parse_tailscale_auth_status(
-            true,
-            r#"{"BackendState":"Running","Self":{"HostName":"mbp"}}"#,
-        ),
-    ];
-    rt.apply_cli_auth_providers(cli_degraded);
+    rt.apply_cli_auth_providers(sample_cli_auth_providers(false, false));
     assert_eq!(rt.shell().top_bar().fresh_auth_counts(), (2, 3));
     assert_eq!(
         rt.shell().top_bar().auth_summary_status(),
@@ -1220,98 +1076,47 @@ fn ticket_109_live_data_poller_wakes_immediately_on_trigger_refresh_without_wait
     use std::sync::Arc;
     use std::time::{Duration, Instant};
 
-    let dir = make_temp_dir("owo-109-poller")?;
     let metrics_calls = Arc::new(AtomicUsize::new(0));
-    let files_calls = Arc::new(AtomicUsize::new(0));
-    let auth_calls = Arc::new(AtomicUsize::new(0));
-    let issues_calls = Arc::new(AtomicUsize::new(0));
-
     let m = Arc::clone(&metrics_calls);
-    let f = Arc::clone(&files_calls);
-    let a = Arc::clone(&auth_calls);
-    let i = Arc::clone(&issues_calls);
+    let poller = LiveDataPoller::spawn_with_metrics_probe(Box::new(move || {
+        m.fetch_add(1, Ordering::SeqCst);
+        (None, None, None)
+    }));
 
-    let poller = LiveDataPoller::spawn_with_probes(
-        dir.clone(),
-        LiveDataProbes {
-            sample_metrics: Box::new(move || {
-                m.fetch_add(1, Ordering::SeqCst);
-                (None, None, None)
-            }),
-            scan_files: Box::new(move |_cwd| {
-                f.fetch_add(1, Ordering::SeqCst);
-                Vec::new()
-            }),
-            probe_auth: Box::new(move || {
-                a.fetch_add(1, Ordering::SeqCst);
-                Vec::new()
-            }),
-            fetch_issues: Box::new(move |_cwd| {
-                i.fetch_add(1, Ordering::SeqCst);
-                IssuesRefresh {
-                    tickets: Vec::new(),
-                    empty_message: String::new(),
-                }
-            }),
-        },
-    );
-
-    // Wait for initial boot cycle to complete across all 4 probes.
+    // Wait for initial boot cycle to complete.
     let boot_deadline = Instant::now() + Duration::from_secs(2);
-    while Instant::now() < boot_deadline {
-        if metrics_calls.load(Ordering::SeqCst) >= 1
-            && files_calls.load(Ordering::SeqCst) >= 1
-            && auth_calls.load(Ordering::SeqCst) >= 1
-            && issues_calls.load(Ordering::SeqCst) >= 1
-        {
-            break;
-        }
+    while Instant::now() < boot_deadline && metrics_calls.load(Ordering::SeqCst) < 1 {
         std::thread::sleep(Duration::from_millis(10));
     }
     let _ = poller.drain_updates();
     assert_eq!(metrics_calls.load(Ordering::SeqCst), 1);
-    assert_eq!(files_calls.load(Ordering::SeqCst), 1);
-    assert_eq!(auth_calls.load(Ordering::SeqCst), 1);
-    assert_eq!(issues_calls.load(Ordering::SeqCst), 1);
 
-    // Trigger immediate refresh: all 4 probes (including 30s auth & issues) must fire in <2s!
+    // Trigger immediate refresh: metrics probe must fire immediately without waiting for interval.
     let t0 = Instant::now();
     poller.trigger_refresh();
     let mut saw_metrics = false;
-    let mut saw_files = false;
-    let mut saw_auth = false;
-    let mut saw_issues = false;
     let refresh_deadline = Instant::now() + Duration::from_secs(2);
     while Instant::now() < refresh_deadline {
         for upd in poller.drain_updates() {
-            match upd {
-                LiveDataUpdate::SystemMetrics { .. } => saw_metrics = true,
-                LiveDataUpdate::WorkspaceFiles { .. } | LiveDataUpdate::SessionArtifacts { .. } => {
-                    saw_files = true
-                }
-                LiveDataUpdate::CliAuthProviders(_) => saw_auth = true,
-                LiveDataUpdate::GithubIssues { .. }
-                | LiveDataUpdate::SessionGithubIssues { .. } => saw_issues = true,
-                LiveDataUpdate::SessionAgentTelemetry { .. }
-                | LiveDataUpdate::ProviderQuota(_) => {}
+            if matches!(upd, LiveDataUpdate::SystemMetrics { .. }) {
+                saw_metrics = true;
             }
         }
-        if saw_metrics && saw_files && saw_auth && saw_issues {
+        if saw_metrics {
             break;
         }
         std::thread::sleep(Duration::from_millis(10));
     }
     let elapsed = t0.elapsed();
     assert!(
-        saw_metrics && saw_files && saw_auth && saw_issues,
-        "trigger_refresh must immediately re-emit all 4 live updates (got metrics={saw_metrics}, files={saw_files}, auth={saw_auth}, issues={saw_issues} in {elapsed:?})"
+        saw_metrics,
+        "trigger_refresh must immediately re-emit SystemMetrics (took {elapsed:?})"
     );
     assert!(
         elapsed < Duration::from_secs(2),
-        "trigger_refresh must not wait 30s interval; took {elapsed:?}"
+        "trigger_refresh must not wait interval; took {elapsed:?}"
     );
     drop(poller);
-    let _ = fs::remove_dir_all(&dir);
     Ok(())
 }
 
@@ -1332,27 +1137,19 @@ fn ticket_109_runtime_cmd_r_wakes_poller_requests_owod_sync_and_preserves_active
         Some(dir.clone()),
     )?;
 
-    let issues_calls = Arc::new(AtomicUsize::new(0));
-    let ic = Arc::clone(&issues_calls);
-    rt.start_live_poller_with_probes(LiveDataProbes {
-        sample_metrics: Box::new(|| (None, None, None)),
-        scan_files: Box::new(|_| Vec::new()),
-        probe_auth: Box::new(Vec::new),
-        fetch_issues: Box::new(move |_| {
-            ic.fetch_add(1, Ordering::SeqCst);
-            IssuesRefresh {
-                tickets: Vec::new(),
-                empty_message: String::new(),
-            }
-        }),
-    });
+    let metrics_calls = Arc::new(AtomicUsize::new(0));
+    let mc = Arc::clone(&metrics_calls);
+    rt.start_live_poller_with_metrics_probe(Box::new(move || {
+        mc.fetch_add(1, Ordering::SeqCst);
+        (None, None, None)
+    }));
 
     let boot_deadline = Instant::now() + Duration::from_secs(2);
-    while Instant::now() < boot_deadline && issues_calls.load(Ordering::SeqCst) < 1 {
+    while Instant::now() < boot_deadline && metrics_calls.load(Ordering::SeqCst) < 1 {
         std::thread::sleep(Duration::from_millis(10));
     }
     let _ = rt.poll_live_data();
-    assert_eq!(issues_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(metrics_calls.load(Ordering::SeqCst), 1);
     assert!(!rt.take_owod_refresh_requested());
 
     // Inject Cmd+R through MuxRuntime: must wake LiveDataPoller + set owod refresh + expose request.
@@ -1377,11 +1174,11 @@ fn ticket_109_runtime_cmd_r_wakes_poller_requests_owod_sync_and_preserves_active
     );
 
     let wake_deadline = Instant::now() + Duration::from_secs(2);
-    while Instant::now() < wake_deadline && issues_calls.load(Ordering::SeqCst) < 2 {
+    while Instant::now() < wake_deadline && metrics_calls.load(Ordering::SeqCst) < 2 {
         std::thread::sleep(Duration::from_millis(10));
     }
     assert!(
-        issues_calls.load(Ordering::SeqCst) >= 2,
+        metrics_calls.load(Ordering::SeqCst) >= 2,
         "Cmd+R via MuxRuntime must immediately wake LiveDataPoller"
     );
 
@@ -1834,24 +1631,10 @@ fn ticket_122_right_panel_artifacts_tab_scans_owo_home_merges_refs_and_handles_c
     )?
     .with_owo_home(owo_home.clone());
 
-    let scan_dir = artifacts_dir.clone();
-    rt.start_live_poller_with_probes(LiveDataProbes {
-        sample_metrics: Box::new(|| (None, None, None)),
-        scan_files: Box::new(move |_cwd| scan_artifacts_dir(&scan_dir, 25)),
-        probe_auth: Box::new(Vec::new),
-        fetch_issues: Box::new(|_| IssuesRefresh {
-            tickets: Vec::new(),
-            empty_message: "No open issues".into(),
-        }),
+    rt.apply_live_data_update(LiveDataUpdate::WorkspaceFiles {
+        cwd: workspace_cwd.clone(),
+        files: scan_artifacts_dir(&artifacts_dir, 25),
     });
-    // Wait for initial poller scan.
-    let deadline = Instant::now() + Duration::from_secs(2);
-    while Instant::now() < deadline {
-        if rt.poll_live_data() && !rt.shell().right_panel().artifacts.is_empty() {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
 
     // Publish an ArtifactRef via owod state.delta and another via event.emit.
     let state_payload = json!({
@@ -3368,15 +3151,7 @@ fn ticket_139_settings_sync_keeps_cli_probed_github_and_gemini_enabled() -> Test
         None,
     )?;
 
-    let cli_all_fresh = vec![
-        parse_agy_auth_status(true, "Signed in as dev@example.com (Google OAuth)."),
-        parse_gh_auth_status(true, "Logged in to github.com account octocat (keyring)"),
-        parse_tailscale_auth_status(
-            true,
-            r#"{"BackendState":"Running","Self":{"HostName":"mbp"},"CurrentTailnet":{"Name":"dev.ts.net"}}"#,
-        ),
-    ];
-    rt.apply_cli_auth_providers(cli_all_fresh);
+    rt.apply_cli_auth_providers(sample_cli_auth_providers(true, true));
 
     // Default Settings `auth.enabled_providers` uses ["gh", "aws", "tailscale", "agy", "claude", "codex"].
     // Syncing from Settings must match canonical keys so CLI-probed "gemini" and "github" stay enabled!
@@ -3456,15 +3231,7 @@ fn ticket_139_simulate_expired_gated_out_of_live_workspace_but_active_in_demo() 
 
     assert!(rt.shell().top_bar().live_mode);
 
-    let cli_all_fresh = vec![
-        parse_agy_auth_status(true, "Signed in as dev@example.com (Google OAuth)."),
-        parse_gh_auth_status(true, "Logged in to github.com account octocat (keyring)"),
-        parse_tailscale_auth_status(
-            true,
-            r#"{"BackendState":"Running","Self":{"HostName":"mbp"}}"#,
-        ),
-    ];
-    rt.apply_cli_auth_providers(cli_all_fresh);
+    rt.apply_cli_auth_providers(sample_cli_auth_providers(true, false));
     rt.shell_mut().top_bar_mut().toggle_auth_popover();
 
     // Live workspace mode MUST omit SimulateExpired from focusable items, rendered text, and hit rects.
@@ -4998,11 +4765,13 @@ fn issue_150_owod_mux_loop_dispatches_remote_reconnect_file_push_and_artifact_pu
 
     // Register a mock `ptyd` service peer on `owod` that records `reconnect`, `file_push`, and `artifact_pull`.
     let recorded_calls: Arc<Mutex<Vec<(String, Value)>>> = Arc::new(Mutex::new(Vec::new()));
+    let reattached_pty_bytes: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
     let ptyd_stop = Arc::new(AtomicBool::new(false));
     let ptyd_ready = Arc::new(AtomicBool::new(false));
     let ptyd_handle = {
         let sock = sock_path.clone();
         let calls = Arc::clone(&recorded_calls);
+        let pty_bytes_out = Arc::clone(&reattached_pty_bytes);
         let stop = Arc::clone(&ptyd_stop);
         let ready = Arc::clone(&ptyd_ready);
         let cached_art_str = cached_art.to_string_lossy().into_owned();
@@ -5106,8 +4875,18 @@ fn issue_150_owod_mux_loop_dispatches_remote_reconnect_file_push_and_artifact_pu
             let mut stream = client.into_inner();
             let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
             let raw_fd = stream.as_raw_fd();
-            let mut held_fds = Vec::new();
+            let mut held_streams: Vec<UnixStream> = Vec::new();
+            let mut pty_chunk = [0u8; 256];
             while !stop.load(Ordering::Acquire) {
+                for peer in &mut held_streams {
+                    if let Ok(n) = peer.read(&mut pty_chunk) {
+                        if n > 0 {
+                            if let Ok(mut buf) = pty_bytes_out.lock() {
+                                buf.push_str(&String::from_utf8_lossy(&pty_chunk[..n]));
+                            }
+                        }
+                    }
+                }
                 match wait_ready(raw_fd, PollInterest::Readable, Duration::from_millis(25)) {
                     Ok(ready) if ready.readable || ready.hangup => {}
                     Ok(_) => continue,
@@ -5124,7 +4903,11 @@ fn issue_150_owod_mux_loop_dispatches_remote_reconnect_file_push_and_artifact_pu
                     Envelope::Notify { method, .. } if method == "stream.open" => {
                         let mut tag = [0u8; 4];
                         match recv_stream_fd(raw_fd, &mut tag, StreamFdKind::Socket) {
-                            Ok((_, fd)) => held_fds.push(fd),
+                            Ok((_, fd)) => {
+                                let peer = UnixStream::from(fd);
+                                let _ = peer.set_nonblocking(true);
+                                held_streams.push(peer);
+                            }
                             Err(_) => break,
                         }
                     }
@@ -5142,6 +4925,7 @@ fn issue_150_owod_mux_loop_dispatches_remote_reconnect_file_push_and_artifact_pu
                             g.push((action.clone(), args));
                         }
                         let reply_val = match action.as_str() {
+                            "preset" => json!({ "presets": [] }),
                             "session_list" => json!({
                                 "sessions": [{
                                     "live": true,
@@ -5336,7 +5120,10 @@ fn issue_150_owod_mux_loop_dispatches_remote_reconnect_file_push_and_artifact_pu
                 .find(|s| s.id == "rem-1")
                 .is_some_and(|s| s.link_state == SessionLinkState::Connected)
                 && guard.shell().terminal().link_state() == SessionLinkState::Connected;
-            let drop_ok = pty_received.contains("/tmp/report.txt");
+            let drop_ok = pty_received.contains("/tmp/report.txt")
+                || reattached_pty_bytes
+                    .lock()
+                    .is_ok_and(|b| b.contains("/tmp/report.txt"));
             let art_ok = guard
                 .shell()
                 .right_panel()
@@ -5517,75 +5304,29 @@ fn ticket_210_session_scoped_tickets_and_artifacts_switch_cleanly_without_cross_
         "expected alpha session to be active after ptyd hydration"
     );
 
-    // Start live poller with deterministic per-cwd probes.
-    let polled_cwds: Arc<Mutex<Vec<PathBuf>>> = Arc::new(Mutex::new(Vec::new()));
-    let polled_cwds_cb = Arc::clone(&polled_cwds);
-    let alpha_dir_for_probe = ws_alpha.clone();
-    let beta_dir_for_probe = ws_beta.clone();
-    let owo_home_for_probe = owo_home.clone();
-    let alpha_dir_for_issues = ws_alpha.clone();
-    rt.start_live_poller_with_probes(LiveDataProbes {
-        sample_metrics: Box::new(|| (None, None, None)),
-        scan_files: Box::new(move |cwd| {
-            if cwd == alpha_dir_for_probe {
-                scan_session_artifacts("sess-alpha", cwd, Some(&owo_home_for_probe), 25)
-            } else if cwd == beta_dir_for_probe {
-                scan_session_artifacts("sess-beta", cwd, Some(&owo_home_for_probe), 25)
-            } else {
-                Vec::new()
-            }
-        }),
-        probe_auth: Box::new(Vec::new),
-        fetch_issues: Box::new(move |cwd| {
-            if let Ok(mut guard) = polled_cwds_cb.lock() {
-                guard.push(cwd.to_path_buf());
-            }
-            if cwd == alpha_dir_for_issues {
-                IssuesRefresh {
-                    tickets: vec![TicketEntry {
-                        id: "#101".into(),
-                        title: "Alpha issue".into(),
-                        status: "open".into(),
-                        repo: "OwO-Workshop/alpha-repo".into(),
-                        body: "Alpha ticket body".into(),
-                        labels: Vec::new(),
-                        url: None,
-                    }],
-                    empty_message: String::new(),
-                }
-            } else {
-                IssuesRefresh {
-                    tickets: vec![TicketEntry {
-                        id: "#201".into(),
-                        title: "Beta issue".into(),
-                        status: "in_progress".into(),
-                        repo: "OwO-Workshop/beta-repo".into(),
-                        body: "Beta ticket body".into(),
-                        labels: Vec::new(),
-                        url: None,
-                    }],
-                    empty_message: String::new(),
-                }
-            }
-        }),
+    // Deliver initial sess-alpha owner updates directly into MuxRuntime.
+    rt.apply_live_data_update(LiveDataUpdate::SessionArtifacts {
+        session_id: "sess-alpha".into(),
+        cwd: ws_alpha.clone(),
+        files: scan_session_artifacts("sess-alpha", &ws_alpha, Some(&owo_home), 25),
     });
-
-    // Wait for initial sess-alpha poll to populate Right Panel.
-    let alpha_deadline = Instant::now() + Duration::from_secs(2);
-    while Instant::now() < alpha_deadline {
-        let _ = rt.poll_live_data();
-        if rt.shell().right_panel().tickets.iter().any(|t| t.id == "#101")
-            && rt
-                .shell()
-                .right_panel()
-                .artifacts
-                .iter()
-                .any(|a| a.title == "alpha-plan.md")
-        {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    rt.apply_live_data_update(LiveDataUpdate::SessionGithubIssues {
+        session_id: "sess-alpha".into(),
+        cwd: ws_alpha.clone(),
+        refresh: IssuesRefresh {
+            tickets: vec![TicketEntry {
+                id: "#101".into(),
+                title: "Alpha issue".into(),
+                status: "open".into(),
+                repo: "OwO-Workshop/alpha-repo".into(),
+                body: "Alpha ticket body".into(),
+                labels: Vec::new(),
+                url: None,
+            }],
+            empty_message: String::new(),
+        },
+        updated_unix_ms: 8_000_000,
+    });
     assert_eq!(rt.shell().right_panel().tickets.len(), 1);
     assert_eq!(rt.shell().right_panel().tickets[0].id, "#101");
     assert!(rt
@@ -5703,22 +5444,29 @@ fn ticket_210_session_scoped_tickets_and_artifacts_switch_cleanly_without_cross_
         "stale cross-session artifact update must not overwrite active session view"
     );
 
-    // Wait for sess-beta immediate background poll to land (< 2s, never 10s).
-    let beta_deadline = Instant::now() + Duration::from_secs(2);
-    while Instant::now() < beta_deadline {
-        let _ = rt.poll_live_data();
-        if rt.shell().right_panel().tickets.iter().any(|t| t.id == "#201")
-            && rt
-                .shell()
-                .right_panel()
-                .artifacts
-                .iter()
-                .any(|a| a.title == "beta-spec.md")
-        {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    // Deliver sess-beta owner updates and verify isolated Right Panel rendering.
+    rt.apply_live_data_update(LiveDataUpdate::SessionArtifacts {
+        session_id: "sess-beta".into(),
+        cwd: ws_beta.clone(),
+        files: scan_session_artifacts("sess-beta", &ws_beta, Some(&owo_home), 25),
+    });
+    rt.apply_live_data_update(LiveDataUpdate::SessionGithubIssues {
+        session_id: "sess-beta".into(),
+        cwd: ws_beta.clone(),
+        refresh: IssuesRefresh {
+            tickets: vec![TicketEntry {
+                id: "#201".into(),
+                title: "Beta issue".into(),
+                status: "in_progress".into(),
+                repo: "OwO-Workshop/beta-repo".into(),
+                body: "Beta ticket body".into(),
+                labels: Vec::new(),
+                url: None,
+            }],
+            empty_message: String::new(),
+        },
+        updated_unix_ms: 8_500_000,
+    });
     assert_eq!(rt.shell().right_panel().tickets.len(), 1);
     assert_eq!(rt.shell().right_panel().tickets[0].id, "#201");
     assert!(rt
@@ -5784,13 +5532,6 @@ fn ticket_210_session_scoped_tickets_and_artifacts_switch_cleanly_without_cross_
         .artifacts
         .iter()
         .any(|a| a.title == "beta-spec.md"));
-
-    let recorded_cwds = polled_cwds.lock().map_err(|_| "polled cwds lock")?.clone();
-    assert!(
-        recorded_cwds.iter().any(|p| p == &ws_alpha)
-            && recorded_cwds.iter().any(|p| p == &ws_beta),
-        "live issues poller must poll both active session workspaces"
-    );
 
     let _ = fs::remove_dir_all(&tmp);
     Ok(())
