@@ -8,6 +8,7 @@
 
 use std::fs;
 use std::os::unix::fs::{symlink, PermissionsExt};
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -20,12 +21,12 @@ use owo_authd::{
     pre_migration_backup_path, read_sqlite_header_user_version, reject_raw_credentials,
     switch_tier_for_provider, validate_component_manifest, validate_concrete_host_id,
     validate_keychain_uri, AuthConfig, AuthDaemon, AuthError, AuthProvider, AuthService, AuthStore,
-    CredentialBlob, HandoffStatus, KeychainBackend, KeychainRef, LoginRequest, LogoutRequest,
-    MacOsKeychainBackend, MemoryKeychainBackend, Migration, ProbeOutcome, ProbeRequest,
-    ProbeRunner, ProbeTarget, ProfileStatus, ReconnectCompleteRequest, ReconnectFailRequest,
-    SessionRecord, SwitchCommandOutput, SwitchConfirmRequest, SwitchExecutor, SwitchRequest,
-    SwitchStatus, SwitchTier, TunnelState, UpsertProfileInput, ALL_PROVIDERS, AUTH_SERVICE_ID,
-    COMPONENT_MANIFEST_JSON,
+    CredentialBlob, HandoffStatus, HelperProbeRunner, KeychainBackend, KeychainRef, LoginRequest,
+    LogoutRequest, MacOsKeychainBackend, MemoryKeychainBackend, Migration, ProbeOutcome,
+    ProbeRequest, ProbeRunner, ProbeSchedule, ProbeTarget, ProfileStatus,
+    ReconnectCompleteRequest, ReconnectFailRequest, SessionRecord, SwitchCommandOutput,
+    SwitchConfirmRequest, SwitchExecutor, SwitchRequest, SwitchStatus, SwitchTier, TunnelState,
+    UpsertProfileInput, ALL_PROVIDERS, AUTH_SERVICE_ID, COMPONENT_MANIFEST_JSON,
 };
 use owo_ctl::{
     connect_verified, ClientIdentity, CtlClient, ErrorCode, HelloParams, PeerRole,
@@ -2168,7 +2169,7 @@ fn issue_301_tier1_probe_report_upserts_discovered_profiles_and_drops_placeholde
         ]
     );
 
-    // A repeat report is an in-place update, and the CLI never steals a taken active slot.
+    // A repeat report updates in place, and an outside Tier 1 CLI switch transfers the active slot.
     let again = svc.report_probe(
         Some("local"),
         AuthProvider::Gh,
@@ -2179,8 +2180,13 @@ fn issue_301_tier1_probe_report_upserts_discovered_profiles_and_drops_placeholde
     )?;
     assert_eq!(
         (again.status, again.is_active),
-        (ProfileStatus::Expiring, false)
+        (ProfileStatus::Expiring, true)
     );
+    let octocat_after = svc
+        .store()
+        .get_profile("local", AuthProvider::Gh, "octocat")?
+        .ok_or("octocat after switch")?;
+    assert!(!octocat_after.is_active);
 
     // Logged-out CLI output discovers nothing: unknown Tier 1 profiles keep NOT_FOUND.
     let logged_out = svc.report_probe(
@@ -2246,6 +2252,32 @@ fn issue_301_parse_gh_status_reports_each_account_with_cli_active_flag() {
         vec![
             ("octocat".to_owned(), ProfileStatus::Fresh, Some(false)),
             ("hubot".to_owned(), ProfileStatus::Fresh, Some(true)),
+        ]
+    );
+}
+
+#[test]
+fn issue_303_parse_gh_status_reports_single_account_failure_without_poisoning_healthy_accounts() {
+    let out = concat!(
+        "github.com\n",
+        "  \u{2713} Logged in to github.com account octocat (keyring)\n",
+        "  - Active account: true\n",
+        "  - Git operations protocol: https\n",
+        "\n",
+        "  X Failed to log in to github.com account hubot (keyring)\n",
+        "  - Active account: false\n",
+        "  - The token in keyring is invalid.\n",
+        "  X Failed to log in to ghe.example.com using token (default)\n",
+    );
+    let obs: Vec<_> = parse_gh_status(false, out, 0, Some("default"))
+        .into_iter()
+        .map(|o| (o.profile, o.status, o.is_active))
+        .collect();
+    assert_eq!(
+        obs,
+        vec![
+            ("octocat".to_owned(), ProfileStatus::Fresh, Some(true)),
+            ("hubot".to_owned(), ProfileStatus::NeedsLogin, Some(false)),
         ]
     );
 }
@@ -2321,4 +2353,523 @@ fn issue_301_live_probe_lands_gh_accounts_and_returns_rejected_reports(
         .join()
         .map_err(|_| "auth daemon thread panicked")??;
     Ok(())
+}
+
+fn write_executable(path: &Path, body: &str) -> Result<(), Box<dyn std::error::Error>> {
+    fs::write(path, body)?;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+    Ok(())
+}
+
+fn create_fake_gh_probe_wrapper(
+    root: &Path,
+) -> Result<(PathBuf, PathBuf, PathBuf), Box<dyn std::error::Error>> {
+    let fake_bin = root.join("fake-bin");
+    fs::create_dir_all(&fake_bin)?;
+    let state_file = root.join("gh-state");
+    let call_log = root.join("probe-calls.log");
+
+    // Fake `gh` binary driven by `gh-state` so tests can simulate login, outside switch,
+    // single-account failure, and logout deterministically without touching host credentials.
+    let fake_gh = fake_bin.join("gh");
+    write_executable(
+        &fake_gh,
+        &format!(
+            r#"#!/bin/sh
+state="$(cat "{state}" 2>/dev/null || echo logged_out)"
+case "$state" in
+  two_octocat_active)
+    printf 'github.com\n  ✓ Logged in to github.com account octocat (keyring)\n  - Active account: true\n  ✓ Logged in to github.com account hubot (keyring)\n  - Active account: false\n'
+    exit 0
+    ;;
+  two_hubot_active)
+    printf 'github.com\n  ✓ Logged in to github.com account octocat (keyring)\n  - Active account: false\n  ✓ Logged in to github.com account hubot (keyring)\n  - Active account: true\n'
+    exit 0
+    ;;
+  hubot_failed_octocat_ok)
+    printf 'github.com\n  ✓ Logged in to github.com account octocat (keyring)\n  - Active account: false\n  X Failed to log in to github.com account hubot (keyring)\n  - Active account: true\n  - The token in keyring is invalid.\n'
+    exit 1
+    ;;
+  octocat_failed_hubot_ok)
+    printf 'github.com\n  X Failed to log in to github.com account octocat (keyring)\n  - Active account: false\n  - The token in keyring is invalid.\n  ✓ Logged in to github.com account hubot (keyring)\n  - Active account: true\n'
+    exit 1
+    ;;
+  octocat_only)
+    printf 'github.com\n  ✓ Logged in to github.com account octocat (keyring)\n  - Active account: true\n'
+    exit 0
+    ;;
+  *)
+    printf 'You are not logged into any GitHub hosts. To log in, run: gh auth login\n' >&2
+    exit 1
+    ;;
+esac
+"#,
+            state = state_file.display(),
+        ),
+    )?;
+
+    // Wrapper around the real `owo-auth-probe` binary with isolated PATH containing only our
+    // fake `gh` (and standard POSIX utilities), recording every invocation.
+    let wrapper = root.join("owo-auth-probe-fixture");
+    let real_probe = env!("CARGO_BIN_EXE_owo-auth-probe");
+    write_executable(
+        &wrapper,
+        &format!(
+            r#"#!/bin/sh
+printf '%s\n' "$*" >> "{log}"
+PATH="{bin}:/usr/bin:/bin" exec "{probe}" "$@"
+"#,
+            log = call_log.display(),
+            bin = fake_bin.display(),
+            probe = real_probe,
+        ),
+    )?;
+
+    Ok((wrapper, state_file, call_log))
+}
+
+type GhProfileRow = (String, String, bool);
+
+fn query_gh_profiles(
+    cli: &mut CtlClient<UnixStream>,
+) -> Result<Vec<GhProfileRow>, Box<dyn std::error::Error>> {
+    let list = cli.call(
+        "service.call",
+        to_map(json!({
+            "service_id": AUTH_SERVICE_ID,
+            "action": "list",
+            "arguments": { "host_id": "local" }
+        }))?,
+    )?;
+    let profiles = list
+        .get("profiles")
+        .and_then(Value::as_array)
+        .ok_or("profiles array")?;
+    let mut out = Vec::new();
+    for p in profiles {
+        if p.get("provider").and_then(Value::as_str) == Some("gh") {
+            let prof = p
+                .get("profile")
+                .and_then(Value::as_str)
+                .ok_or("profile str")?
+                .to_owned();
+            let status = p
+                .get("status")
+                .and_then(Value::as_str)
+                .ok_or("status str")?
+                .to_owned();
+            let active = p
+                .get("is_active")
+                .and_then(Value::as_bool)
+                .ok_or("is_active bool")?;
+            out.push((prof, status, active));
+        }
+    }
+    Ok(out)
+}
+
+fn wait_for_gh_profiles(
+    cli: &mut CtlClient<UnixStream>,
+    expected: &[(&str, &str, bool)],
+    timeout: Duration,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let want: Vec<(String, String, bool)> = expected
+        .iter()
+        .map(|(p, s, a)| ((*p).to_owned(), (*s).to_owned(), *a))
+        .collect();
+    let deadline = std::time::Instant::now() + timeout;
+    let mut last = Vec::new();
+    while std::time::Instant::now() < deadline {
+        last = query_gh_profiles(cli)?;
+        if last == want {
+            return Ok(());
+        }
+        thread::sleep(Duration::from_millis(30));
+    }
+    Err(format!("timed out waiting for gh profiles {want:?}; last observed {last:?}").into())
+}
+
+#[test]
+fn issue_303_scheduled_probe_runs_at_startup_and_interval_and_tracks_switch_failure_logout(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let tmp = TempDir::new()?;
+    let sock_path = tmp.path().join("owod.sock");
+    let db_path = tmp.path().join("authd").join("authd.db");
+    let (wrapper, state_file, call_log) = create_fake_gh_probe_wrapper(tmp.path())?;
+    fs::write(&state_file, "two_octocat_active")?;
+
+    let hub = MicrokernelHub::open(HubConfig::in_dir(&tmp.path().join("hub")))?;
+    let mut server = HubServer::bind(&sock_path, hub)?;
+
+    let mut cli = connect_client(&sock_path, PeerRole::Client, "cli-303-sched", None)?;
+    let _ = cli.call(
+        "config.set",
+        to_map(json!({
+            "entries": [
+                { "key": "auth.enabled_providers", "value": ["gh"] }
+            ]
+        }))?,
+    )?;
+
+    let (store, _) = AuthStore::open(&db_path)?;
+    let mut svc = AuthService::new(store, MemoryKeychainBackend::new(), AuthConfig::default());
+    svc.upsert_profile(&placeholder_profile(AuthProvider::Gh, None))?;
+    let mut daemon = AuthDaemon::connect(&sock_path, Duration::from_secs(2), svc)?;
+    daemon.set_probe_schedule(ProbeSchedule::with_helper(
+        Duration::from_millis(120),
+        wrapper,
+        Duration::from_secs(5),
+    ));
+
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let daemon_stop = Arc::clone(&shutdown);
+    let daemon_handle = thread::spawn(move || daemon.run_until(&daemon_stop));
+
+    // 1. Startup probe discovers both accounts, drops placeholder, and updates authd.db.
+    wait_for_gh_profiles(
+        &mut cli,
+        &[("hubot", "fresh", false), ("octocat", "fresh", true)],
+        Duration::from_secs(5),
+    )?;
+    let calls_after_startup = fs::read_to_string(&call_log)?.lines().count();
+    assert!(calls_after_startup >= 1);
+
+    // 2. Outside `gh auth switch`: next interval probe transfers `is_active` to `hubot`.
+    fs::write(&state_file, "two_hubot_active")?;
+    wait_for_gh_profiles(
+        &mut cli,
+        &[("hubot", "fresh", true), ("octocat", "fresh", false)],
+        Duration::from_secs(5),
+    )?;
+
+    // 3. Single account failure: only `hubot` becomes `needs_login`; `octocat` stays `fresh`.
+    fs::write(&state_file, "hubot_failed_octocat_ok")?;
+    wait_for_gh_profiles(
+        &mut cli,
+        &[("hubot", "needs_login", true), ("octocat", "fresh", false)],
+        Duration::from_secs(5),
+    )?;
+
+    // 4. Outside `gh auth logout`: both accounts become `needs_login` within one interval.
+    fs::write(&state_file, "logged_out")?;
+    wait_for_gh_profiles(
+        &mut cli,
+        &[
+            ("hubot", "needs_login", false),
+            ("octocat", "needs_login", false),
+        ],
+        Duration::from_secs(5),
+    )?;
+
+    // 5. Outside `gh auth login`: `octocat` returns to `fresh` + active; `hubot` stays `needs_login`.
+    fs::write(&state_file, "octocat_only")?;
+    wait_for_gh_profiles(
+        &mut cli,
+        &[("hubot", "needs_login", false), ("octocat", "fresh", true)],
+        Duration::from_secs(5),
+    )?;
+
+    let total_calls = fs::read_to_string(&call_log)?.lines().count();
+    assert!(
+        total_calls >= 5,
+        "expected startup + interval helper runs, got {total_calls}"
+    );
+
+    shutdown.store(true, Ordering::Release);
+    daemon_handle
+        .join()
+        .map_err(|_| "auth daemon thread panicked")??;
+    server.stop();
+
+    // Verify changes persisted durably in `authd.db`.
+    let (reopened, _) = AuthStore::open(&db_path)?;
+    let persisted: Vec<_> = reopened
+        .list_profiles("local")?
+        .into_iter()
+        .filter(|p| p.provider == AuthProvider::Gh)
+        .map(|p| (p.profile, p.status, p.is_active))
+        .collect();
+    assert_eq!(
+        persisted,
+        vec![
+            ("hubot".to_owned(), ProfileStatus::NeedsLogin, false),
+            ("octocat".to_owned(), ProfileStatus::Fresh, true),
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn issue_303_auth_probe_invokes_helper_for_tier1_and_reports_failures_and_timeouts(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let tmp = TempDir::new()?;
+    let sock_path = tmp.path().join("owod.sock");
+    let db_path = tmp.path().join("authd").join("authd.db");
+    let (wrapper, state_file, call_log) = create_fake_gh_probe_wrapper(tmp.path())?;
+    fs::write(&state_file, "two_octocat_active")?;
+
+    let hub = MicrokernelHub::open(HubConfig::in_dir(&tmp.path().join("hub")))?;
+    let mut server = HubServer::bind(&sock_path, hub)?;
+
+    let (store, _) = AuthStore::open(&db_path)?;
+    let cfg = AuthConfig::from_provider_names(["gh", "gemini"], true)?;
+    let mut svc = AuthService::new(store, MemoryKeychainBackend::new(), cfg);
+    svc.upsert_profile(&placeholder_profile(AuthProvider::Gh, None))?;
+    let _ = svc.login(&LoginRequest {
+        host_id: Some("local".into()),
+        provider: AuthProvider::Gemini,
+        profile: "prod".into(),
+        account_label: Some("gemini-prod".into()),
+        config_dir: None,
+        expires_at_unix_ms: None,
+        status: Some(ProfileStatus::Fresh),
+        set_active: Some(true),
+        credential: Some(CredentialBlob::from_utf8(synthetic_api_fixture("Tier2"))?),
+    })?;
+    svc.set_probe_runner(Box::new(HelperProbeRunner::with_helper(
+        wrapper,
+        Duration::from_secs(5),
+    )));
+
+    let mut daemon = AuthDaemon::connect(&sock_path, Duration::from_secs(2), svc)?;
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let daemon_stop = Arc::clone(&shutdown);
+    let daemon_handle = thread::spawn(move || daemon.run_until(&daemon_stop));
+
+    let mut cli = connect_client(&sock_path, PeerRole::Client, "cli-303-probe", None)?;
+
+    // 1. `auth.probe` on Tier 1 `gh` invokes helper (no deadlock over owod.sock!) and reflects
+    //    real CLI state instead of `evaluate_local_probe`'s Keychain-only `needs_login`.
+    let probe1 = cli.call(
+        "service.call",
+        to_map(json!({
+            "service_id": AUTH_SERVICE_ID,
+            "action": "probe",
+            "arguments": { "host_id": "local", "provider": "gh" }
+        }))?,
+    )?;
+    assert_eq!(probe1.get("probed_count").and_then(Value::as_u64), Some(2));
+    assert_eq!(
+        query_gh_profiles(&mut cli)?,
+        vec![
+            ("hubot".to_owned(), "fresh".to_owned(), false),
+            ("octocat".to_owned(), "fresh".to_owned(), true),
+        ]
+    );
+
+    // 2. Flip CLI state to single-account failure + active switch -> `auth.probe` reflects both.
+    fs::write(&state_file, "octocat_failed_hubot_ok")?;
+    let probe2 = cli.call(
+        "service.call",
+        to_map(json!({
+            "service_id": AUTH_SERVICE_ID,
+            "action": "probe",
+            "arguments": { "host_id": "local", "provider": "gh" }
+        }))?,
+    )?;
+    assert_eq!(probe2.get("probed_count").and_then(Value::as_u64), Some(2));
+    assert_eq!(
+        query_gh_profiles(&mut cli)?,
+        vec![
+            ("hubot".to_owned(), "fresh".to_owned(), true),
+            ("octocat".to_owned(), "needs_login".to_owned(), false),
+        ]
+    );
+
+    // 3. Tier 2 `gemini` still uses local Keychain evaluation without invoking the CLI helper.
+    let calls_before_tier2 = fs::read_to_string(&call_log)?.lines().count();
+    let probe_tier2 = cli.call(
+        "service.call",
+        to_map(json!({
+            "service_id": AUTH_SERVICE_ID,
+            "action": "probe",
+            "arguments": { "host_id": "local", "provider": "gemini" }
+        }))?,
+    )?;
+    assert_eq!(
+        probe_tier2.get("probed_count").and_then(Value::as_u64),
+        Some(1)
+    );
+    let gemini_status = probe_tier2["results"][0]["status"].as_str();
+    assert_eq!(gemini_status, Some("fresh"));
+    assert_eq!(
+        fs::read_to_string(&call_log)?.lines().count(),
+        calls_before_tier2
+    );
+
+    shutdown.store(true, Ordering::Release);
+    daemon_handle
+        .join()
+        .map_err(|_| "auth daemon thread panicked")??;
+    server.stop();
+
+    // 4. Failing helper returns sanitized CommandFailed (never leaks secret stderr or clobbers DB).
+    let (store_err, _) = AuthStore::open(&db_path)?;
+    let mut err_svc = AuthService::new(
+        store_err,
+        MemoryKeychainBackend::new(),
+        AuthConfig::from_provider_names(["gh"], true)?,
+    );
+    let redaction_marker = synthetic_bearer_fixture("ProbeStderr");
+    let failing_helper = tmp.path().join("failing-probe");
+    write_executable(
+        &failing_helper,
+        &format!("#!/bin/sh\necho 'boom {redaction_marker}' >&2\nexit 1\n"),
+    )?;
+    err_svc.set_probe_runner(Box::new(HelperProbeRunner::with_helper(
+        failing_helper,
+        Duration::from_secs(2),
+    )));
+    let fail_res = err_svc.probe(&ProbeRequest {
+        host_id: Some("local".into()),
+        provider: Some(AuthProvider::Gh),
+        profile: None,
+    });
+    match fail_res {
+        Err(AuthError::CommandFailed { command, details }) => {
+            assert_eq!(command, "owo-auth-probe");
+            assert!(
+                !details.contains(&redaction_marker),
+                "probe stderr marker leaked into CommandFailed details"
+            );
+            assert!(
+                details.contains("redacted"),
+                "expected redacted marker in CommandFailed details"
+            );
+        }
+        other => {
+            return Err(format!(
+                "expected CommandFailed, got {:?}",
+                other.err().map(|e| e.error_code())
+            )
+            .into());
+        }
+    }
+    let hubot_preserved = err_svc
+        .store()
+        .get_profile("local", AuthProvider::Gh, "hubot")?
+        .ok_or("hubot preserved")?;
+    assert_eq!(hubot_preserved.status, ProfileStatus::Fresh);
+
+    // 5. Hanging helper is terminated cleanly at bounded timeout.
+    let hanging_helper = tmp.path().join("hanging-probe");
+    write_executable(&hanging_helper, "#!/bin/sh\nsleep 10\n")?;
+    err_svc.set_probe_runner(Box::new(HelperProbeRunner::with_helper(
+        hanging_helper,
+        Duration::from_millis(300),
+    )));
+    let started = std::time::Instant::now();
+    let timeout_res = err_svc.probe(&ProbeRequest {
+        host_id: Some("local".into()),
+        provider: Some(AuthProvider::Gh),
+        profile: None,
+    });
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "timeout took too long: {:?}",
+        started.elapsed()
+    );
+    match timeout_res {
+        Err(AuthError::CommandFailed { details, .. }) => {
+            assert!(
+                details.to_ascii_lowercase().contains("timed out"),
+                "expected timeout detail from hanging probe helper"
+            );
+        }
+        other => {
+            return Err(format!(
+                "expected timeout CommandFailed, got {:?}",
+                other.err().map(|e| e.error_code())
+            )
+            .into());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn issue_303_authd_serve_binary_wires_scheduled_probe_and_auth_probe(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let tmp = TempDir::new()?;
+    let sock_path = tmp.path().join("owod.sock");
+    let db_path = tmp.path().join("authd").join("authd.db");
+    let (wrapper, state_file, _call_log) = create_fake_gh_probe_wrapper(tmp.path())?;
+    fs::write(&state_file, "two_octocat_active")?;
+
+    let hub = MicrokernelHub::open(HubConfig::in_dir(&tmp.path().join("hub")))?;
+    let mut server = HubServer::bind(&sock_path, hub)?;
+    let mut cli = connect_client(&sock_path, PeerRole::Client, "cli-303-bin", None)?;
+    let _ = cli.call(
+        "config.set",
+        to_map(json!({
+            "entries": [
+                { "key": "auth.enabled_providers", "value": ["gh"] }
+            ]
+        }))?,
+    )?;
+
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_owo-authd"))
+        .args([
+            "--serve",
+            "--socket",
+            &sock_path.to_string_lossy(),
+            "--db",
+            &db_path.to_string_lossy(),
+        ])
+        .env("OWO_AUTH_PROBE_INTERVAL_MS", "150")
+        .env("OWO_AUTH_PROBE_HELPER", &wrapper)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()?;
+
+    let test_result = (|| -> Result<(), Box<dyn std::error::Error>> {
+        // Wait for service registration + startup probe to land accounts.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            if let Ok(profiles) = query_gh_profiles(&mut cli) {
+                if profiles
+                    == vec![
+                        ("hubot".to_owned(), "fresh".to_owned(), false),
+                        ("octocat".to_owned(), "fresh".to_owned(), true),
+                    ]
+                {
+                    break;
+                }
+            }
+            thread::sleep(Duration::from_millis(40));
+        }
+        assert_eq!(
+            query_gh_profiles(&mut cli)?,
+            vec![
+                ("hubot".to_owned(), "fresh".to_owned(), false),
+                ("octocat".to_owned(), "fresh".to_owned(), true),
+            ]
+        );
+
+        // Outside `gh auth switch` -> `auth.probe` immediately reflects it via wired HelperProbeRunner.
+        fs::write(&state_file, "two_hubot_active")?;
+        let probe = cli.call(
+            "service.call",
+            to_map(json!({
+                "service_id": AUTH_SERVICE_ID,
+                "action": "probe",
+                "arguments": { "host_id": "local", "provider": "gh" }
+            }))?,
+        )?;
+        assert_eq!(probe.get("probed_count").and_then(Value::as_u64), Some(2));
+        assert_eq!(
+            query_gh_profiles(&mut cli)?,
+            vec![
+                ("hubot".to_owned(), "fresh".to_owned(), true),
+                ("octocat".to_owned(), "fresh".to_owned(), false),
+            ]
+        );
+        Ok(())
+    })();
+
+    let _ = child.kill();
+    let _ = child.wait();
+    server.stop();
+    test_result
 }

@@ -16,7 +16,7 @@ mod workspace;
 /// Embedded `owo-component.json` manifest for schema self-validation.
 pub const COMPONENT_MANIFEST_JSON: &str = include_str!("../owo-component.json");
 
-pub use daemon::AuthDaemon;
+pub use daemon::{AuthDaemon, ProbeSchedule, DEFAULT_PROBE_INTERVAL};
 pub use error::AuthError;
 pub use handoff::{render_handoff_markdown, HandoffPlanInput};
 pub use keychain::{
@@ -33,11 +33,12 @@ pub use model::{
 pub use secret_guard::{is_safe_keychain_segment, reject_raw_credentials, validate_keychain_uri};
 pub use service::{
     auth_ability_manifest, build_tier1_switch_command, validate_component_manifest, AuthListResult,
-    AuthService, LoginRequest, LoginResult, LogoutRequest, LogoutResult, ProbeEntry, ProbeOutcome,
-    ProbeRequest, ProbeResult, ProbeRunner, ProbeTarget, ProfileView, ReconnectCompleteRequest,
-    ReconnectFailRequest, SwitchCommandOutput, SwitchConfirmRequest, SwitchExecutor, SwitchRequest,
-    SystemSwitchExecutor,
+    AuthService, HelperProbeRunner, LoginRequest, LoginResult, LogoutRequest, LogoutResult,
+    ProbeEntry, ProbeOutcome, ProbeRequest, ProbeResult, ProbeRunner, ProbeTarget, ProfileView,
+    ReconnectCompleteRequest, ReconnectFailRequest, SwitchCommandOutput, SwitchConfirmRequest,
+    SwitchExecutor, SwitchRequest, SystemSwitchExecutor,
 };
+pub use workspace::DEFAULT_PROBE_HELPER_TIMEOUT;
 pub use store::{
     apply_migrations, authd_db_migrations, default_authd_db_path, lkg_path,
     pre_migration_backup_path, read_sqlite_header_user_version, AuthStore, DbVersionRecord,

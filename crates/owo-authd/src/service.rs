@@ -4,9 +4,11 @@
 //! `AbilityManifest`, and bounded Functional State Ownership (`StateTable`) projections.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
 use std::process::Command;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use owo_ctl::agent_profile::{canonical_profile_id, ProviderQuotaReading};
 use owo_ctl::{
@@ -24,7 +26,11 @@ use crate::model::{
     HandoffRecord, HandoffStatus, ProfileRecord, ProfileStatus, SessionRecord, SwitchResult,
     SwitchStatus, TunnelRecord, TunnelState, AUTH_SERVICE_ID,
 };
+use crate::probe::ProbeObservation;
 use crate::store::{now_unix_ms, AuthStore, UpsertProfileInput};
+use crate::workspace::{
+    default_probe_helper_path, run_helper_bounded, DEFAULT_PROBE_HELPER_TIMEOUT,
+};
 
 /// Hard cap on pending handoff IDs embedded in each `host.<host_id>` `StateTable` payload
 /// so snapshots always stay well under `owo_ctl::MAX_STATE_PAYLOAD_BYTES` (`4_096` B).
@@ -204,6 +210,111 @@ pub struct ProbeOutcome {
 /// while allowing deterministic tests or Zone B2 `owo-auth-probe` adapters to plug in.
 pub trait ProbeRunner: Send + Sync {
     fn probe(&self, target: &ProbeTarget) -> Result<ProbeOutcome, AuthError>;
+
+    /// Optional provider-level probe used by Zone B2 helpers (`owo-auth-probe`) so one helper
+    /// invocation probes all accounts for a local Tier 1 provider (discovery, outside active
+    /// switch, per-account failures, and logout). Returns `Ok(None)` to use per-target
+    /// [`Self::probe`].
+    fn probe_provider(
+        &self,
+        _host_id: &str,
+        _provider: AuthProvider,
+        _known_profiles: &[String],
+    ) -> Result<Option<Vec<ProbeObservation>>, AuthError> {
+        Ok(None)
+    }
+}
+
+/// Production Zone B2 [`ProbeRunner`] that spawns `owo-auth-probe --once --dry-run` for local
+/// Tier 1 CLI providers (`gh`, `aws`, `tailscale`) under a bounded process-group timeout and
+/// falls back to local Keychain/expiry evaluation for Tier 2/3 and remote hosts.
+#[derive(Debug, Clone)]
+pub struct HelperProbeRunner {
+    helper_override: Option<PathBuf>,
+    timeout: Duration,
+}
+
+impl Default for HelperProbeRunner {
+    fn default() -> Self {
+        Self {
+            helper_override: None,
+            timeout: DEFAULT_PROBE_HELPER_TIMEOUT,
+        }
+    }
+}
+
+impl HelperProbeRunner {
+    /// Creates a [`HelperProbeRunner`] using the default sibling `owo-auth-probe` binary.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Creates a [`HelperProbeRunner`] pointing at an explicit helper path and timeout.
+    #[must_use]
+    pub const fn with_helper(helper: PathBuf, timeout: Duration) -> Self {
+        Self {
+            helper_override: Some(helper),
+            timeout,
+        }
+    }
+}
+
+impl ProbeRunner for HelperProbeRunner {
+    fn probe(&self, target: &ProbeTarget) -> Result<ProbeOutcome, AuthError> {
+        Ok(evaluate_local_probe(target, now_unix_ms()))
+    }
+
+    fn probe_provider(
+        &self,
+        host_id: &str,
+        provider: AuthProvider,
+        known_profiles: &[String],
+    ) -> Result<Option<Vec<ProbeObservation>>, AuthError> {
+        if host_id != RESERVED_HOST_LOCAL || provider.switch_tier().requires_handoff() {
+            return Ok(None);
+        }
+        let helper = match &self.helper_override {
+            Some(path) => path.clone(),
+            None => default_probe_helper_path()?,
+        };
+        let mut args = vec![
+            "--once".to_owned(),
+            "--dry-run".to_owned(),
+            "--host-id".to_owned(),
+            host_id.to_owned(),
+            "--provider".to_owned(),
+            provider.as_str().to_owned(),
+        ];
+        for profile in known_profiles {
+            args.push("--profile".to_owned());
+            args.push(profile.clone());
+        }
+        let bytes = run_helper_bounded(&helper, &args, None, self.timeout, None).map_err(|err| {
+            let detail = sanitize_cli_failure("owo-auth-probe", None, &err.to_string(), "");
+            eprintln!(
+                "owo-authd: auth.probe helper failed for '{}': {detail}",
+                provider.as_str()
+            );
+            AuthError::CommandFailed {
+                command: "owo-auth-probe".to_owned(),
+                details: detail,
+            }
+        })?;
+        let observations: Vec<ProbeObservation> =
+            serde_json::from_slice(&bytes).map_err(|err| {
+                let detail = sanitize_cli_failure("owo-auth-probe", None, &err.to_string(), "");
+                eprintln!(
+                    "owo-authd: auth.probe helper returned invalid JSON for '{}': {detail}",
+                    provider.as_str()
+                );
+                AuthError::CommandFailed {
+                    command: "owo-auth-probe".to_owned(),
+                    details: format!("invalid probe helper JSON: {detail}"),
+                }
+            })?;
+        Ok(Some(observations))
+    }
 }
 
 /// Captured output from a live Tier 1 CLI switch command (`gh`, `tailscale`, `aws`).
@@ -1096,19 +1207,27 @@ impl<K: KeychainBackend> AuthService<K> {
                 provider: provider.as_str().to_owned(),
             });
         }
+        let is_tier1 = !provider.switch_tier().requires_handoff();
         let logged_in = matches!(status, ProfileStatus::Fresh | ProfileStatus::Expiring);
-        if logged_in && !provider.switch_tier().requires_handoff() {
+        if is_tier1 && logged_in {
             return self.store.record_discovered_profile(
                 &host,
                 provider,
                 profile,
                 status,
                 expires_at_unix_ms,
-                cli_active == Some(true),
+                cli_active,
             );
         }
-        self.store
-            .update_profile_probe(&host, provider, profile, status, expires_at_unix_ms)
+        let active_update = if is_tier1 { cli_active } else { None };
+        self.store.update_profile_probe_with_active(
+            &host,
+            provider,
+            profile,
+            status,
+            expires_at_unix_ms,
+            active_update,
+        )
     }
 
     /// Logs in or initiates login for a profile on a concrete `host_id` (`auth.login`).
@@ -1309,6 +1428,62 @@ impl<K: KeychainBackend> AuthService<K> {
             validate_slug("profile", profile)?;
         }
 
+        let mut helper_probed_providers: BTreeSet<AuthProvider> = BTreeSet::new();
+        if let Some(runner) = self.probe_runner.as_deref() {
+            if host_id == RESERVED_HOST_LOCAL || host_id == RESERVED_HOST_ALL {
+                let tier1_targets: Vec<AuthProvider> = match req.provider {
+                    Some(prov) if !prov.switch_tier().requires_handoff() => vec![prov],
+                    Some(_) => Vec::new(),
+                    None => self
+                        .config
+                        .enabled_providers
+                        .iter()
+                        .copied()
+                        .filter(|prov| !prov.switch_tier().requires_handoff())
+                        .collect(),
+                };
+                let local_profiles = if tier1_targets.is_empty() {
+                    Vec::new()
+                } else {
+                    self.store.list_profiles(RESERVED_HOST_LOCAL)?
+                };
+                let mut batches: Vec<(AuthProvider, Vec<String>, Vec<ProbeObservation>)> = Vec::new();
+                for prov in tier1_targets {
+                    let known: Vec<String> = local_profiles
+                        .iter()
+                        .filter(|p| p.provider == prov)
+                        .map(|p| p.profile.clone())
+                        .collect();
+                    if let Some(obs) =
+                        runner.probe_provider(RESERVED_HOST_LOCAL, prov, &known)?
+                    {
+                        helper_probed_providers.insert(prov);
+                        batches.push((prov, known, obs));
+                    }
+                }
+                for (prov, known, observations) in batches {
+                    for obs in observations {
+                        if obs.provider != prov {
+                            continue;
+                        }
+                        let registered = known.iter().any(|k| k == &obs.profile);
+                        let discoverable =
+                            matches!(obs.status, ProfileStatus::Fresh | ProfileStatus::Expiring);
+                        if registered || discoverable {
+                            let _ = self.report_probe(
+                                Some(RESERVED_HOST_LOCAL),
+                                obs.provider,
+                                &obs.profile,
+                                obs.status,
+                                obs.expires_at_unix_ms,
+                                obs.is_active,
+                            )?;
+                        }
+                    }
+                }
+            }
+        }
+
         let candidates: Vec<ProfileRecord> = self
             .store
             .list_profiles(&host_id)?
@@ -1337,28 +1512,34 @@ impl<K: KeychainBackend> AuthService<K> {
                 }
                 None => false,
             };
-            let target = ProbeTarget {
-                host_id: rec.host_id.clone(),
-                provider: rec.provider,
-                profile: rec.profile.clone(),
-                account_label: rec.account_label.clone(),
-                current_status: rec.status,
-                expires_at_unix_ms: rec.expires_at_unix_ms,
-                config_dir: rec.config_dir.clone(),
-                has_credential,
-                is_active: rec.is_active,
+            let updated = if rec.host_id == RESERVED_HOST_LOCAL
+                && helper_probed_providers.contains(&rec.provider)
+            {
+                rec
+            } else {
+                let target = ProbeTarget {
+                    host_id: rec.host_id.clone(),
+                    provider: rec.provider,
+                    profile: rec.profile.clone(),
+                    account_label: rec.account_label.clone(),
+                    current_status: rec.status,
+                    expires_at_unix_ms: rec.expires_at_unix_ms,
+                    config_dir: rec.config_dir.clone(),
+                    has_credential,
+                    is_active: rec.is_active,
+                };
+                let outcome = match self.probe_runner.as_deref() {
+                    Some(runner) => runner.probe(&target)?,
+                    None => evaluate_local_probe(&target, now),
+                };
+                self.store.update_profile_probe(
+                    &rec.host_id,
+                    rec.provider,
+                    &rec.profile,
+                    outcome.status,
+                    outcome.expires_at_unix_ms,
+                )?
             };
-            let outcome = match self.probe_runner.as_deref() {
-                Some(runner) => runner.probe(&target)?,
-                None => evaluate_local_probe(&target, now),
-            };
-            let updated = self.store.update_profile_probe(
-                &rec.host_id,
-                rec.provider,
-                &rec.profile,
-                outcome.status,
-                outcome.expires_at_unix_ms,
-            )?;
             results.push(ProbeEntry {
                 host_id: updated.host_id,
                 provider: updated.provider,

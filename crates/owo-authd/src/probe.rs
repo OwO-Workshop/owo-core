@@ -256,61 +256,85 @@ fn parse_relative_expiry_ms(text: &str, now_ms: u64) -> Option<u64> {
     now_ms.checked_add(num.checked_mul(mult_ms)?)
 }
 
-/// Pure parser for read-only `gh auth status` output. Ignores any masked/raw token lines and
-/// maps every parsed account cleanly to [`ProbeObservation`].
-#[must_use]
-pub fn parse_gh_status(
-    exit_ok: bool,
+/// Extracts `(raw_user, header_failed)` from a `gh auth status` account header line such as
+/// `✓ Logged in to github.com account octocat (keyring)` or
+/// `X Failed to log in to github.com account hubot (keyring)`.
+fn parse_gh_account_header(trimmed: &str, lower: &str) -> Option<(String, bool)> {
+    let (rest, header_failed) = if let Some(idx) = lower.find("failed to log in to ") {
+        (trimmed.get(idx + "failed to log in to ".len()..)?, true)
+    } else {
+        let idx = lower.find("logged in to ")?;
+        let failed = lower.contains("failed")
+            || lower.contains("expired")
+            || trimmed.starts_with('✗')
+            || trimmed.starts_with("X ")
+            || trimmed.starts_with("x ");
+        (trimmed.get(idx + "logged in to ".len()..)?, failed)
+    };
+
+    let mut tokens = rest.split_whitespace();
+    let _host = tokens.next();
+    let kw = tokens.next().map(str::to_ascii_lowercase);
+    if !matches!(kw.as_deref(), Some("account" | "as")) {
+        return None;
+    }
+    let raw_user = tokens.next()?;
+    let user_clean = raw_user.trim_matches(|c: char| {
+        matches!(c, '.' | ',' | ';' | ':' | '(' | ')' | '\'' | '"')
+    });
+    if user_clean.is_empty() {
+        return None;
+    }
+    Some((user_clean.to_owned(), header_failed))
+}
+
+fn parse_gh_status_accounts(
     combined: &str,
     now_ms: u64,
-    fallback_profile: Option<&str>,
+    default_prof: &str,
 ) -> Vec<ProbeObservation> {
-    let default_prof = fallback_profile
-        .map(|p| sanitize_profile_slug(p, "default"))
-        .unwrap_or_else(|| "default".to_owned());
     let mut observations: Vec<ProbeObservation> = Vec::new();
     let mut seen: BTreeSet<String> = BTreeSet::new();
     let mut last_idx: Option<usize> = None;
 
     for raw_line in combined.lines() {
         let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            last_idx = None;
+            continue;
+        }
         let lower = trimmed.to_ascii_lowercase();
         if lower.contains("token:") {
             continue;
         }
-        if let Some(idx) = lower.find("logged in to ") {
-            let rest = trimmed.get(idx + "logged in to ".len()..).unwrap_or("");
-            let mut tokens = rest.split_whitespace();
-            let _host = tokens.next();
-            let kw = tokens.next().map(str::to_ascii_lowercase);
-            if matches!(kw.as_deref(), Some("account" | "as")) {
-                if let Some(raw_user) = tokens.next() {
-                    let user_clean = raw_user.trim_matches(|c: char| {
-                        matches!(c, '.' | ',' | ';' | ':' | '(' | ')' | '\'' | '"')
+        if let Some((user_clean, header_failed)) = parse_gh_account_header(trimmed, &lower) {
+            if reject_raw_credentials("profile", &user_clean).is_ok() {
+                let slug = sanitize_profile_slug(&user_clean, default_prof);
+                if seen.insert(slug.clone()) {
+                    observations.push(ProbeObservation {
+                        provider: AuthProvider::Gh,
+                        profile: slug,
+                        status: if header_failed {
+                            ProfileStatus::NeedsLogin
+                        } else {
+                            ProfileStatus::Fresh
+                        },
+                        expires_at_unix_ms: None,
+                        is_active: None,
                     });
-                    if reject_raw_credentials("profile", user_clean).is_ok() {
-                        let slug = sanitize_profile_slug(user_clean, &default_prof);
-                        if seen.insert(slug.clone()) {
-                            let is_failed = lower.contains("failed") || lower.contains("expired");
-                            observations.push(ProbeObservation {
-                                provider: AuthProvider::Gh,
-                                profile: slug,
-                                status: if exit_ok && !is_failed {
-                                    ProfileStatus::Fresh
-                                } else {
-                                    ProfileStatus::NeedsLogin
-                                },
-                                expires_at_unix_ms: None,
-                                is_active: None,
-                            });
-                            last_idx = Some(observations.len() - 1);
-                        }
-                    }
+                    last_idx = Some(observations.len() - 1);
                 }
             }
+        } else if lower.contains("failed to log in to ") {
+            // Unparsed failure block for another account/host must not poison the previous account.
+            last_idx = None;
         } else if let Some(idx) = last_idx {
             if let Some(obs) = observations.get_mut(idx) {
-                if lower.contains("failed to log in") || lower.contains("token is invalid") {
+                if lower.contains("failed to log in")
+                    || (lower.contains("token") && lower.contains("invalid"))
+                    || lower.contains("token is expired")
+                    || lower.contains("token has expired")
+                {
                     obs.status = ProfileStatus::NeedsLogin;
                 } else if let Some(flag) = lower.strip_prefix("- active account:") {
                     obs.is_active = Some(flag.trim() == "true");
@@ -325,6 +349,24 @@ pub fn parse_gh_status(
             }
         }
     }
+
+    observations
+}
+
+/// Pure parser for read-only `gh auth status` output. Ignores any masked/raw token lines and
+/// maps every parsed account independently to [`ProbeObservation`] (one failed account never
+/// marks healthy accounts `needs_login`).
+#[must_use]
+pub fn parse_gh_status(
+    exit_ok: bool,
+    combined: &str,
+    now_ms: u64,
+    fallback_profile: Option<&str>,
+) -> Vec<ProbeObservation> {
+    let default_prof = fallback_profile
+        .map(|p| sanitize_profile_slug(p, "default"))
+        .unwrap_or_else(|| "default".to_owned());
+    let mut observations = parse_gh_status_accounts(combined, now_ms, &default_prof);
 
     if observations.is_empty() {
         let status = if exit_ok {
@@ -629,7 +671,56 @@ pub fn probe_provider_with_executor(
     match provider {
         AuthProvider::Gh => {
             let out = executor.run_probe("gh", &["auth", "status"]);
-            parse_gh_status(out.exit_ok, &out.combined(), now_ms, primary)
+            let default_prof = primary
+                .map(|p| sanitize_profile_slug(p, "default"))
+                .unwrap_or_else(|| "default".to_owned());
+            let mut obs = parse_gh_status_accounts(&out.combined(), now_ms, &default_prof);
+            if obs.is_empty() {
+                if known_profiles.is_empty() {
+                    obs.push(ProbeObservation {
+                        provider: AuthProvider::Gh,
+                        profile: default_prof,
+                        status: if out.exit_ok {
+                            ProfileStatus::Fresh
+                        } else {
+                            ProfileStatus::NeedsLogin
+                        },
+                        expires_at_unix_ms: None,
+                        is_active: None,
+                    });
+                } else {
+                    let status = if out.exit_ok {
+                        ProfileStatus::Fresh
+                    } else {
+                        ProfileStatus::NeedsLogin
+                    };
+                    let is_active = if out.exit_ok { None } else { Some(false) };
+                    for prof in known_profiles {
+                        obs.push(ProbeObservation {
+                            provider: AuthProvider::Gh,
+                            profile: sanitize_profile_slug(prof, "default"),
+                            status,
+                            expires_at_unix_ms: None,
+                            is_active,
+                        });
+                    }
+                }
+            } else {
+                // Report known non-placeholder accounts missing from `gh auth status` (logged out).
+                for prof in known_profiles {
+                    let slug = sanitize_profile_slug(prof, "default");
+                    if slug != "default" && !obs.iter().any(|item| item.profile == slug) {
+                        obs.push(ProbeObservation {
+                            provider: AuthProvider::Gh,
+                            profile: slug,
+                            status: ProfileStatus::NeedsLogin,
+                            expires_at_unix_ms: None,
+                            is_active: Some(false),
+                        });
+                    }
+                }
+            }
+            obs
         }
         AuthProvider::Tailscale => {
             let out = executor.run_probe("tailscale", &["status", "--json"]);

@@ -15,7 +15,9 @@ use owo_authd::probe::{
     submit_probe_reports_to_owod, AuthProbeTargets, CliProbeExecutor, ProbeObservation,
     SystemCliProbeExecutor,
 };
-use owo_authd::{validate_concrete_host_id, AuthProvider, ProfileStatus, ALL_PROVIDERS};
+use owo_authd::{
+    validate_concrete_host_id, validate_slug, AuthProvider, ProfileStatus, ALL_PROVIDERS,
+};
 use owo_ctl::RESERVED_HOST_LOCAL;
 use serde_json::Value;
 
@@ -26,6 +28,7 @@ struct ProbeCliArgs {
     socket_path: Option<PathBuf>,
     host_id: String,
     providers: Vec<AuthProvider>,
+    profiles: Vec<String>,
 }
 
 fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<ProbeCliArgs, String> {
@@ -37,6 +40,7 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<ProbeCliArgs, S
         socket_path: None,
         host_id: RESERVED_HOST_LOCAL.to_owned(),
         providers: Vec::new(),
+        profiles: Vec::new(),
     };
     while let Some(arg) = iter.next() {
         match arg.as_str() {
@@ -63,6 +67,15 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<ProbeCliArgs, S
                 let prov = AuthProvider::from_str(&val).map_err(|err| err.to_string())?;
                 if !out.providers.contains(&prov) {
                     out.providers.push(prov);
+                }
+            }
+            "--profile" => {
+                let val = iter
+                    .next()
+                    .ok_or_else(|| "--profile requires a profile slug".to_owned())?;
+                validate_slug("profile", &val).map_err(|err| err.to_string())?;
+                if !out.profiles.contains(&val) {
+                    out.profiles.push(val);
                 }
             }
             other => return Err(format!("unknown argument '{other}'")),
@@ -179,7 +192,13 @@ fn run() -> Result<(), String> {
         } else {
             cli.providers
         };
-        let obs = collect_observations(&executor, &providers, &BTreeMap::new(), now_ms);
+        let mut known_by_provider = BTreeMap::new();
+        if !cli.profiles.is_empty() {
+            for &provider in &providers {
+                known_by_provider.insert(provider, cli.profiles.clone());
+            }
+        }
+        let obs = collect_observations(&executor, &providers, &known_by_provider, now_ms);
         let mut payloads = Vec::with_capacity(obs.len());
         for item in &obs {
             let map = build_probe_report_payload(&cli.host_id, item).map_err(|e| e.to_string())?;
@@ -471,14 +490,23 @@ mod tests {
     fn cli_arg_parser_validates_flags_and_rejects_wildcard_host() {
         let parsed = parse_args([
             "owo-auth-probe".into(),
+            "--once".into(),
             "--dry-run".into(),
             "--host-id".into(),
             "local".into(),
             "--provider".into(),
             "gh".into(),
+            "--profile".into(),
+            "octocat".into(),
+            "--profile".into(),
+            "hubot".into(),
         ]);
         assert!(parsed.is_ok());
+        if let Ok(args) = parsed {
+            assert_eq!(args.profiles, vec!["octocat".to_owned(), "hubot".to_owned()]);
+        }
         assert!(parse_args(["owo-auth-probe".into(), "--host-id".into(), "all".into()]).is_err());
+        assert!(parse_args(["owo-auth-probe".into(), "--profile".into(), "../bad".into()]).is_err());
         assert!(parse_args(["owo-auth-probe".into(), "--bogus".into()]).is_err());
     }
 }
