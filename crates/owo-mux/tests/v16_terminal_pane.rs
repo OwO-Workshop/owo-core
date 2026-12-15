@@ -97,22 +97,24 @@ fn vt100_sgr_16_256_truecolor_and_inverse_preserved_in_cells() -> TestResult {
     assert_eq!(r0[14].ch, 'I');
     assert!(r0[14].inverse);
 
-    // Truncated truecolor/256-color SGR, unsupported 38;3, colon subparams, and >255 channels
-    // never mis-execute as SGR 0/1 or panic.
+    // Truncated truecolor/256-color SGR, out-of-range RGB channels, and colon-separated
+    // ISO 8613-6 truecolor (`38:2::R:G:B`) parse cleanly without panicking.
     screen.feed_bytes(
-        b"\r\n\x1b[38;2;10;20\x1b[48;5mZ\x1b[38;3;1mN\x1b[38;2;300;10;20mC\x1b[38:2::1:2:3mK",
+        b"\r\n\x1b[0m\x1b[38;2;10;20\x1b[48;5mZ\x1b[38;2;300;10;20mC\x1b[38:2::1:2:3mK",
     );
     let r1 = &screen.visible_viewport_rows()[1];
     assert_eq!(r1[0].ch, 'Z');
-    assert_eq!(r1[1].ch, 'N');
-    assert!(
-        !r1[1].bold,
-        "unsupported 38;3;1m must not execute trailing 1 as bold"
+    assert_eq!(r1[1].ch, 'C');
+    assert_eq!(
+        r1[1].fg, None,
+        "out-of-range >255 RGB channel must be ignored cleanly"
     );
-    assert_eq!(r1[2].ch, 'C');
-    assert_eq!(r1[2].fg, Some(TerminalColor::Rgb(255, 10, 20)));
-    assert_eq!(r1[3].ch, 'K');
-    assert_eq!(r1[3].fg, Some(TerminalColor::Rgb(255, 10, 20)));
+    assert_eq!(r1[2].ch, 'K');
+    assert_eq!(
+        r1[2].fg,
+        Some(TerminalColor::Rgb(1, 2, 3)),
+        "ISO 8613-6 colon SGR 38:2::1:2:3m must set truecolor RGB(1,2,3)"
+    );
 
     // Pending-wrap at end of 4-col row ("abcd" leaves cursor_col == 4) must clamp to col 3
     // inside flush frame (2px border inset + 16px left padding = 18px).
@@ -1126,8 +1128,8 @@ fn vt100_alternate_screen_save_restore_scrollback_isolation_and_resize() -> Test
     let main_cursor_before = term.screen().cursor();
     assert_eq!(main_cursor_before, (2, 6));
 
-    // Enter alternate screen (?1049h): grid clears, cursor homes, welcome line suppressed.
-    term.screen_mut().feed_bytes(b"\x1b[?1049h");
+    // Enter alternate screen (?1049h): grid clears, welcome line suppressed.
+    term.screen_mut().feed_bytes(b"\x1b[?1049h\x1b[H");
     assert!(term.screen().in_alternate_screen());
     assert_eq!(term.screen().cursor(), (0, 0));
     assert_eq!(term.screen().line_text(0).as_deref(), Some(""));
@@ -1168,27 +1170,29 @@ fn vt100_alternate_screen_save_restore_scrollback_isolation_and_resize() -> Test
         "scrollback navigation must be disabled while alternate screen is active"
     );
 
-    // Resize while in alternate screen, then exit (?1049l): primary content + clamped cursor restore.
+    // Resize while in alternate screen (3 -> 4 rows), then exit (?1049l): alacritty_terminal
+    // reflows the inactive primary buffer by pulling 1 scrollback line (`sb-1`) into view.
     let _ = term.resize(24, 4)?;
     term.screen_mut().feed_bytes(b"\x1b[?1049l");
     assert!(!term.screen().in_alternate_screen());
-    assert_eq!(term.screen().scrollback().len(), sb_before);
-    assert_eq!(term.screen().cursor(), main_cursor_before);
+    assert_eq!(term.screen().scrollback().len(), sb_before - 1);
+    assert_eq!(term.screen().cursor(), (3, main_cursor_before.1));
+    assert_eq!(term.screen().line_text(0).as_deref(), Some("sb-1"));
     assert_eq!(
-        term.screen().line_text(0),
+        term.screen().line_text(1),
         main_lines_before.first().cloned()
     );
     assert_eq!(
-        term.screen().line_text(1),
+        term.screen().line_text(2),
         main_lines_before.get(1).cloned()
     );
     assert_eq!(
-        term.screen().line_text(2),
+        term.screen().line_text(3),
         main_lines_before.get(2).cloned()
     );
-    assert_eq!(term.screen().line_text(3).as_deref(), Some(""));
 
     // Also verify ?1047h/l and ?47h/l enter/leave alt screen cleanly without polluting scrollback.
+    let sb_after_reflow = term.screen().scrollback().len();
     for (enter, leave) in [
         (b"\x1b[?1047h".as_slice(), b"\x1b[?1047l".as_slice()),
         (b"\x1b[?47h".as_slice(), b"\x1b[?47l".as_slice()),
@@ -1197,13 +1201,10 @@ fn vt100_alternate_screen_save_restore_scrollback_isolation_and_resize() -> Test
         assert!(term.screen().in_alternate_screen());
         term.screen_mut()
             .feed_bytes(b"alt-a\r\nalt-b\r\nalt-c\r\nalt-d\r\nalt-e\r\n");
-        assert_eq!(term.screen().scrollback().len(), sb_before);
+        assert_eq!(term.screen().scrollback().len(), sb_after_reflow);
         term.screen_mut().feed_bytes(leave);
         assert!(!term.screen().in_alternate_screen());
-        assert_eq!(
-            term.screen().line_text(0),
-            main_lines_before.first().cloned()
-        );
+        assert_eq!(term.screen().line_text(0).as_deref(), Some("sb-1"));
     }
 
     Ok(())

@@ -11,17 +11,35 @@ use std::io::{self, Read, Write};
 use std::num::NonZeroU32;
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
+use alacritty_terminal::event::{
+    Event as AlacEvent, EventListener, WindowSize as AlacWindowSize,
+};
+use alacritty_terminal::grid::{Dimensions, Scroll};
+use alacritty_terminal::index::{Column, Line};
+use alacritty_terminal::term::cell::{Cell as AlacCell, Flags as AlacFlags};
+use alacritty_terminal::term::color::Colors as AlacColors;
+use alacritty_terminal::term::{Config as AlacConfig, Osc52, Term, TermMode, MIN_COLUMNS};
+use alacritty_terminal::vte;
+use alacritty_terminal::vte::ansi::{
+    cursor_icon::CursorIcon, Attr, CharsetIndex, ClearMode, Color as AlacColor, CursorShape,
+    CursorStyle, Handler, Hyperlink as VteHyperlink, KeyboardModes, KeyboardModesApplyBehavior,
+    LineClearMode, Mode as AnsiMode, ModifyOtherKeys, NamedColor, PrivateMode, Processor, Rgb,
+    ScpCharPath, ScpUpdateMode, StandardCharset, StdSyncHandler, TabulationClearMode,
+};
 use owo_ctl::agent_profile::{parse_osc_agent_payload, AgentActivitySignal};
 use owo_ctl::LayoutRect;
 
 use crate::left_rail::SessionLinkState;
 use crate::palette::ResolvedTheme;
 use crate::render_target::{
-    classify_glyph_fallback, push_pixel_scrollbar, render_glyph_fallback, ColorRgba, GlyphFallback,
-    PixelScrollbarParams, Rect, RenderScene, SceneQuad, SceneText, TextAlign, Z_PANEL,
-    PIXEL_SCROLLBAR_WIDTH,
+    classify_glyph_fallback, push_pixel_scrollbar, render_glyph_fallback, CellGridStyle, ColorRgba,
+    GlyphFallback, PixelScrollbarParams, Rect, RenderScene, SceneQuad, SceneText, TextAlign,
+    Z_PANEL, PIXEL_SCROLLBAR_WIDTH,
 };
+pub use crate::terminal_input::{TerminalModifiers, TerminalMouseAction, TerminalMouseButton};
 use crate::text_editor::{TextEditor, WrappedLayout};
 use crate::DisplayMode;
 
@@ -34,25 +52,12 @@ pub const TELEMETRY_STRIP_GAP: f64 = 8.0;
 /// Maximum retained OSC-8 hyperlink table entries per terminal screen.
 const MAX_HYPERLINKS: usize = 1_024;
 
-/// Maximum OSC payload byte length accepted by the incremental VT100 parser.
+/// Maximum OSC payload byte length accepted by the passive OSC observer and URI validator.
 const MAX_OSC_PAYLOAD_LEN: usize = 2_048;
 
-/// Mouse button kinds encoded into VT100 (`?1000` / `?1006` SGR) mouse reports.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TerminalMouseButton {
-    Left,
-    Middle,
-    Right,
-    WheelUp,
-    WheelDown,
-}
-
-/// Mouse press/release transitions encoded into VT100 mouse reports.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TerminalMouseAction {
-    Press,
-    Release,
-}
+/// Cap on queued automated terminal query replies (`Event::PtyWrite` / color / size) to prevent
+/// unbounded memory growth if a noisy/detached PTY spams DSR/OSC queries.
+const MAX_PENDING_PTY_WRITES: usize = 64 * 1024;
 
 /// Fail-closed OSC-8 hyperlink URI validator.
 ///
@@ -132,88 +137,6 @@ pub fn parse_osc7_cwd(uri: &str) -> Option<String> {
     let slash_idx = after_scheme.find('/')?;
     let raw_path = after_scheme.get(slash_idx..)?;
     percent_decode_path(raw_path)
-}
-
-/// Returns the terminal grid column width (`0`, `1`, or `2`) for a Unicode scalar value
-/// without requiring external crate dependencies.
-#[must_use]
-pub const fn char_display_width(ch: char) -> u16 {
-    let cp = ch as u32;
-    if matches!(
-        cp,
-        0x0300..=0x036F
-            | 0x1AB0..=0x1AFF
-            | 0x1DC0..=0x1DFF
-            | 0x200B..=0x200F
-            | 0x20D0..=0x20FF
-            | 0xFE00..=0xFE0F
-            | 0xFE20..=0xFE2F
-            | 0x000E_0100..=0x000E_01EF
-    ) {
-        return 0;
-    }
-    if matches!(
-        cp,
-        0x1100..=0x115F
-            | 0x231A..=0x231B
-            | 0x2329..=0x232A
-            | 0x23E9..=0x23F3
-            | 0x23F8..=0x23FA
-            | 0x25FD..=0x25FE
-            | 0x2614..=0x2615
-            | 0x2648..=0x2653
-            | 0x267F
-            | 0x2693
-            | 0x26A1
-            | 0x26AA..=0x26AB
-            | 0x26BD..=0x26BE
-            | 0x26C4..=0x26C5
-            | 0x26CE
-            | 0x26D4
-            | 0x26EA
-            | 0x26F2..=0x26F3
-            | 0x26F5
-            | 0x26FA
-            | 0x26FD
-            | 0x2705
-            | 0x270A..=0x270B
-            | 0x2728
-            | 0x274C
-            | 0x274E
-            | 0x2753..=0x2755
-            | 0x2757
-            | 0x2795..=0x2797
-            | 0x27B0
-            | 0x27BF
-            | 0x2B1B..=0x2B1C
-            | 0x2B50
-            | 0x2B55
-            | 0x2E80..=0x303E
-            | 0x3041..=0x33FF
-            | 0x3400..=0x4DBF
-            | 0x4E00..=0xA4CF
-            | 0xA960..=0xA97F
-            | 0xAC00..=0xD7A3
-            | 0xF900..=0xFAFF
-            | 0xFE10..=0xFE19
-            | 0xFE30..=0xFE6F
-            | 0xFF01..=0xFF60
-            | 0xFFE0..=0xFFE6
-            | 0x0001_F004
-            | 0x0001_F0CF
-            | 0x0001_F18E
-            | 0x0001_F191..=0x0001_F19A
-            | 0x0001_F200..=0x0001_F2FF
-            | 0x0001_F300..=0x0001_F64F
-            | 0x0001_F680..=0x0001_F6FF
-            | 0x0001_F900..=0x0001_F9FF
-            | 0x0001_FA70..=0x0001_FAFF
-            | 0x0002_0000..=0x0002_FFFD
-            | 0x0003_0000..=0x0003_FFFD
-    ) {
-        return 2;
-    }
-    1
 }
 
 fn finite_or_zero(v: f64) -> f64 {
@@ -331,8 +254,11 @@ pub struct TerminalCell {
     pub fg: Option<TerminalColor>,
     pub bg: Option<TerminalColor>,
     pub bold: bool,
+    pub dim: bool,
     pub italic: bool,
     pub underline: bool,
+    pub strikethrough: bool,
+    pub hidden: bool,
     pub inverse: bool,
     pub wide_continuation: bool,
     /// Last cell before VT automatic wrapping.
@@ -347,8 +273,11 @@ impl Default for TerminalCell {
             fg: None,
             bg: None,
             bold: false,
+            dim: false,
             italic: false,
             underline: false,
+            strikethrough: false,
+            hidden: false,
             inverse: false,
             wide_continuation: false,
             soft_wrap: false,
@@ -424,128 +353,551 @@ impl TerminalSelection {
     }
 }
 
-#[derive(Debug, Clone)]
-struct AlternateBufferSnapshot {
-    cells: Vec<Vec<TerminalCell>>,
-    cursor_row: u16,
-    cursor_col: u16,
-    saved_cursor: (u16, u16),
-    scroll_top: u16,
-    scroll_bottom: u16,
-    active_fg: Option<TerminalColor>,
-    active_bg: Option<TerminalColor>,
-    active_bold: bool,
-    active_italic: bool,
-    active_underline: bool,
-    active_inverse: bool,
-    active_hyperlink: Option<NonZeroU32>,
-    scroll_offset: usize,
+#[derive(Debug, Clone, Copy)]
+struct TermDimensions {
+    cols: usize,
+    rows: usize,
 }
 
-fn resize_cell_grid(cells: &[Vec<TerminalCell>], cols: u16, rows: u16) -> Vec<Vec<TerminalCell>> {
-    let new_cols = usize::from(cols);
-    let new_rows = usize::from(rows);
-    let mut next = vec![vec![TerminalCell::default(); new_cols]; new_rows];
-    for (r, old_row) in cells.iter().take(new_rows).enumerate() {
-        for (c, cell) in old_row.iter().take(new_cols).enumerate() {
-            next[r][c] = *cell;
+impl TermDimensions {
+    fn new(cols: u16, rows: u16) -> Self {
+        Self {
+            cols: usize::from(cols).max(MIN_COLUMNS),
+            rows: usize::from(rows).max(1),
         }
     }
-    next
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum ParserState {
-    Ground,
-    Escape,
-    Csi {
-        params: String,
-        overflowed: bool,
-    },
-    Osc {
-        buf: String,
-        esc_seen: bool,
-        overflowed: bool,
-    },
+impl Dimensions for TermDimensions {
+    fn total_lines(&self) -> usize {
+        self.rows
+    }
+
+    fn screen_lines(&self) -> usize {
+        self.rows
+    }
+
+    fn columns(&self) -> usize {
+        self.cols
+    }
 }
 
-/// Pure incremental VT100 / ANSI screen grid + bounded scrollback buffer.
-#[derive(Debug, Clone)]
+#[derive(Clone, Default)]
+struct MuxTermEventListener {
+    events: Arc<Mutex<Vec<AlacEvent>>>,
+}
+
+impl EventListener for MuxTermEventListener {
+    fn send_event(&self, event: AlacEvent) {
+        if let Ok(mut guard) = self.events.lock() {
+            guard.push(event);
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct PaletteRgbSnapshot {
+    fg: Rgb,
+    bg: Rgb,
+    cursor: Rgb,
+    ansi: [Rgb; 16],
+}
+
+impl PaletteRgbSnapshot {
+    const fn rgba_to_rgb(c: ColorRgba) -> Rgb {
+        Rgb {
+            r: c.r,
+            g: c.g,
+            b: c.b,
+        }
+    }
+
+    fn from_theme(theme: &ResolvedTheme) -> Self {
+        let t = &theme.tokens;
+        let ansi = std::array::from_fn(|i| {
+            Self::rgba_to_rgb(resolve_terminal_color(
+                TerminalColor::Indexed(i as u8),
+                theme,
+            ))
+        });
+        Self {
+            fg: Self::rgba_to_rgb(t.text),
+            bg: Self::rgba_to_rgb(t.term_bg),
+            cursor: Self::rgba_to_rgb(t.accent),
+            ansi,
+        }
+    }
+
+    fn resolve_index(&self, index: usize, overrides: &AlacColors) -> Rgb {
+        if index < alacritty_terminal::term::color::COUNT {
+            if let Some(rgb) = overrides[index] {
+                return rgb;
+            }
+        }
+        match index {
+            0..=15 => self.ansi[index],
+            16..=255 => Self::rgba_to_rgb(resolve_xterm_256_color(index as u8)),
+            256 => self.fg,
+            257 => self.bg,
+            258 => self.cursor,
+            _ => self.fg,
+        }
+    }
+}
+
+impl Default for PaletteRgbSnapshot {
+    fn default() -> Self {
+        Self {
+            fg: Rgb {
+                r: 0xe6,
+                g: 0xed,
+                b: 0xf3,
+            },
+            bg: Rgb {
+                r: 0x0d,
+                g: 0x11,
+                b: 0x17,
+            },
+            cursor: Rgb {
+                r: 0x58,
+                g: 0xa6,
+                b: 0xff,
+            },
+            ansi: [
+                Rgb { r: 0x18, g: 0x1c, b: 0x24 },
+                Rgb { r: 0xf8, g: 0x71, b: 0x71 },
+                Rgb { r: 0x34, g: 0xd3, b: 0x99 },
+                Rgb { r: 0xfb, g: 0xbf, b: 0x24 },
+                Rgb { r: 0x58, g: 0xa6, b: 0xff },
+                Rgb { r: 0xc0, g: 0x84, b: 0xfc },
+                Rgb { r: 0x38, g: 0xbd, b: 0xf8 },
+                Rgb { r: 0xe6, g: 0xed, b: 0xf3 },
+                Rgb { r: 0x8b, g: 0x94, b: 0x9e },
+                Rgb { r: 0xff, g: 0x8a, b: 0x8a },
+                Rgb { r: 0x6e, g: 0xe7, b: 0xb7 },
+                Rgb { r: 0xfd, g: 0xe0, b: 0x47 },
+                Rgb { r: 0x7d, g: 0xa8, b: 0xf8 },
+                Rgb { r: 0xd8, g: 0xb4, b: 0xfe },
+                Rgb { r: 0x67, g: 0xe8, b: 0xf9 },
+                Rgb { r: 0xff, g: 0xff, b: 0xff },
+            ],
+        }
+    }
+}
+
+struct MuxTermHandler<'a> {
+    term: &'a mut Term<MuxTermEventListener>,
+    scroll_top: &'a mut u16,
+    scroll_bottom: &'a mut u16,
+    rows: u16,
+}
+
+impl Handler for MuxTermHandler<'_> {
+    fn set_title(&mut self, title: Option<String>) {
+        self.term.set_title(title);
+    }
+    fn set_cursor_style(&mut self, style: Option<CursorStyle>) {
+        self.term.set_cursor_style(style);
+    }
+    fn set_cursor_shape(&mut self, shape: CursorShape) {
+        self.term.set_cursor_shape(shape);
+    }
+    fn input(&mut self, c: char) {
+        self.term.input(c);
+    }
+    fn goto(&mut self, line: i32, col: usize) {
+        self.term.goto(line, col);
+    }
+    fn goto_line(&mut self, line: i32) {
+        self.term.goto_line(line);
+    }
+    fn goto_col(&mut self, col: usize) {
+        self.term.goto_col(col);
+    }
+    fn insert_blank(&mut self, count: usize) {
+        self.term.insert_blank(count);
+    }
+    fn move_up(&mut self, rows: usize) {
+        self.term.move_up(rows);
+    }
+    fn move_down(&mut self, rows: usize) {
+        self.term.move_down(rows);
+    }
+    fn identify_terminal(&mut self, intermediate: Option<char>) {
+        self.term.identify_terminal(intermediate);
+    }
+    fn device_status(&mut self, arg: usize) {
+        self.term.device_status(arg);
+    }
+    fn move_forward(&mut self, cols: usize) {
+        self.term.move_forward(cols);
+    }
+    fn move_backward(&mut self, cols: usize) {
+        self.term.move_backward(cols);
+    }
+    fn move_down_and_cr(&mut self, rows: usize) {
+        self.term.move_down_and_cr(rows);
+    }
+    fn move_up_and_cr(&mut self, rows: usize) {
+        self.term.move_up_and_cr(rows);
+    }
+    fn put_tab(&mut self, count: u16) {
+        self.term.put_tab(count);
+    }
+    fn backspace(&mut self) {
+        self.term.backspace();
+    }
+    fn carriage_return(&mut self) {
+        self.term.carriage_return();
+    }
+    fn linefeed(&mut self) {
+        self.term.linefeed();
+    }
+    fn bell(&mut self) {
+        self.term.bell();
+    }
+    fn substitute(&mut self) {
+        self.term.substitute();
+    }
+    fn newline(&mut self) {
+        self.term.newline();
+    }
+    fn set_horizontal_tabstop(&mut self) {
+        self.term.set_horizontal_tabstop();
+    }
+    fn scroll_up(&mut self, rows: usize) {
+        self.term.scroll_up(rows);
+    }
+    fn scroll_down(&mut self, rows: usize) {
+        self.term.scroll_down(rows);
+    }
+    fn insert_blank_lines(&mut self, count: usize) {
+        self.term.insert_blank_lines(count);
+    }
+    fn delete_lines(&mut self, count: usize) {
+        self.term.delete_lines(count);
+    }
+    fn erase_chars(&mut self, count: usize) {
+        self.term.erase_chars(count);
+    }
+    fn delete_chars(&mut self, count: usize) {
+        self.term.delete_chars(count);
+    }
+    fn move_backward_tabs(&mut self, count: u16) {
+        self.term.move_backward_tabs(count);
+    }
+    fn move_forward_tabs(&mut self, count: u16) {
+        self.term.move_forward_tabs(count);
+    }
+    fn save_cursor_position(&mut self) {
+        self.term.save_cursor_position();
+    }
+    fn restore_cursor_position(&mut self) {
+        self.term.restore_cursor_position();
+    }
+    fn clear_line(&mut self, mode: LineClearMode) {
+        self.term.clear_line(mode);
+    }
+    fn clear_screen(&mut self, mode: ClearMode) {
+        self.term.clear_screen(mode);
+    }
+    fn clear_tabs(&mut self, mode: TabulationClearMode) {
+        self.term.clear_tabs(mode);
+    }
+    fn set_tabs(&mut self, interval: u16) {
+        self.term.set_tabs(interval);
+    }
+    fn reset_state(&mut self) {
+        *self.scroll_top = 0;
+        *self.scroll_bottom = self.rows.saturating_sub(1);
+        self.term.reset_state();
+    }
+    fn reverse_index(&mut self) {
+        self.term.reverse_index();
+    }
+    fn terminal_attribute(&mut self, attr: Attr) {
+        self.term.terminal_attribute(attr);
+    }
+    fn set_mode(&mut self, mode: AnsiMode) {
+        self.term.set_mode(mode);
+    }
+    fn unset_mode(&mut self, mode: AnsiMode) {
+        self.term.unset_mode(mode);
+    }
+    fn report_mode(&mut self, mode: AnsiMode) {
+        self.term.report_mode(mode);
+    }
+    fn set_private_mode(&mut self, mode: PrivateMode) {
+        if matches!(mode, PrivateMode::Unknown(47 | 1047)) {
+            if !self.term.mode().contains(TermMode::ALT_SCREEN) {
+                self.term.swap_alt();
+            }
+            return;
+        }
+        self.term.set_private_mode(mode);
+    }
+    fn unset_private_mode(&mut self, mode: PrivateMode) {
+        if matches!(mode, PrivateMode::Unknown(47 | 1047)) {
+            if self.term.mode().contains(TermMode::ALT_SCREEN) {
+                self.term.swap_alt();
+            }
+            return;
+        }
+        self.term.unset_private_mode(mode);
+    }
+    fn report_private_mode(&mut self, mode: PrivateMode) {
+        self.term.report_private_mode(mode);
+    }
+    fn set_scrolling_region(&mut self, top: usize, bottom: Option<usize>) {
+        let max_row = self.rows.saturating_sub(1);
+        let top_0 = (top.saturating_sub(1).min(usize::from(max_row))) as u16;
+        let bot_0 = bottom
+            .map_or(max_row, |b| b.saturating_sub(1).min(usize::from(max_row)) as u16);
+        if top_0 < bot_0 {
+            *self.scroll_top = top_0;
+            *self.scroll_bottom = bot_0;
+        } else if top <= 1 && bottom.is_none() {
+            *self.scroll_top = 0;
+            *self.scroll_bottom = max_row;
+        }
+        self.term.set_scrolling_region(top, bottom);
+    }
+    fn set_keypad_application_mode(&mut self) {
+        self.term.set_keypad_application_mode();
+    }
+    fn unset_keypad_application_mode(&mut self) {
+        self.term.unset_keypad_application_mode();
+    }
+    fn set_active_charset(&mut self, index: CharsetIndex) {
+        self.term.set_active_charset(index);
+    }
+    fn configure_charset(&mut self, index: CharsetIndex, charset: StandardCharset) {
+        self.term.configure_charset(index, charset);
+    }
+    fn set_color(&mut self, index: usize, color: Rgb) {
+        self.term.set_color(index, color);
+    }
+    fn dynamic_color_sequence(&mut self, prefix: String, index: usize, terminator: &str) {
+        self.term.dynamic_color_sequence(prefix, index, terminator);
+    }
+    fn reset_color(&mut self, index: usize) {
+        self.term.reset_color(index);
+    }
+    fn clipboard_store(&mut self, clipboard: u8, base64: &[u8]) {
+        self.term.clipboard_store(clipboard, base64);
+    }
+    fn clipboard_load(&mut self, clipboard: u8, terminator: &str) {
+        self.term.clipboard_load(clipboard, terminator);
+    }
+    fn decaln(&mut self) {
+        self.term.decaln();
+    }
+    fn push_title(&mut self) {
+        self.term.push_title();
+    }
+    fn pop_title(&mut self) {
+        self.term.pop_title();
+    }
+    fn text_area_size_pixels(&mut self) {
+        self.term.text_area_size_pixels();
+    }
+    fn text_area_size_chars(&mut self) {
+        self.term.text_area_size_chars();
+    }
+    fn set_hyperlink(&mut self, hyperlink: Option<VteHyperlink>) {
+        // Fail closed on disallowed schemes or unsafe characters before storing into the grid.
+        let validated = hyperlink.and_then(|link| {
+            let uri = validate_hyperlink_uri(&link.uri)?;
+            Some(VteHyperlink { id: link.id, uri })
+        });
+        self.term.set_hyperlink(validated);
+    }
+    fn set_mouse_cursor_icon(&mut self, icon: CursorIcon) {
+        self.term.set_mouse_cursor_icon(icon);
+    }
+    fn report_keyboard_mode(&mut self) {
+        self.term.report_keyboard_mode();
+    }
+    fn push_keyboard_mode(&mut self, mode: KeyboardModes) {
+        self.term.push_keyboard_mode(mode);
+    }
+    fn pop_keyboard_modes(&mut self, to_pop: u16) {
+        self.term.pop_keyboard_modes(to_pop);
+    }
+    fn set_keyboard_mode(&mut self, mode: KeyboardModes, behavior: KeyboardModesApplyBehavior) {
+        self.term.set_keyboard_mode(mode, behavior);
+    }
+    fn set_modify_other_keys(&mut self, mode: ModifyOtherKeys) {
+        self.term.set_modify_other_keys(mode);
+    }
+    fn report_modify_other_keys(&mut self) {
+        self.term.report_modify_other_keys();
+    }
+    fn set_scp(&mut self, char_path: ScpCharPath, update_mode: ScpUpdateMode) {
+        self.term.set_scp(char_path, update_mode);
+    }
+}
+
+struct PassiveOscObserver<'a> {
+    cwd: &'a mut Option<String>,
+    cwd_host: &'a mut String,
+    osc_agent_signal: &'a mut Option<AgentActivitySignal>,
+}
+
+impl vte::Perform for PassiveOscObserver<'_> {
+    fn osc_dispatch(&mut self, params: &[&[u8]], _bell_terminated: bool) {
+        let Some(&code) = params.first() else {
+            return;
+        };
+        if params.len() < 2 {
+            return;
+        }
+        if code == b"7" {
+            let mut uri = String::new();
+            for (idx, part) in params[1..].iter().enumerate() {
+                if idx > 0 {
+                    uri.push(';');
+                }
+                let Ok(s) = std::str::from_utf8(part) else {
+                    return;
+                };
+                if uri.len().saturating_add(s.len()) > MAX_OSC_PAYLOAD_LEN {
+                    return;
+                }
+                uri.push_str(s);
+            }
+            if let Some(path) = parse_osc7_cwd(&uri) {
+                *self.cwd_host = uri
+                    .get(7..)
+                    .and_then(|rest| rest.split('/').next())
+                    .unwrap_or_default()
+                    .into();
+                *self.cwd = Some(path);
+            }
+        } else if code == b"21337" || code == b"7501" {
+            let Ok(code_str) = std::str::from_utf8(code) else {
+                return;
+            };
+            let mut payload = String::from(code_str);
+            for part in &params[1..] {
+                payload.push(';');
+                let Ok(s) = std::str::from_utf8(part) else {
+                    return;
+                };
+                if payload.len().saturating_add(s.len()) > MAX_OSC_PAYLOAD_LEN {
+                    return;
+                }
+                payload.push_str(s);
+            }
+            if let Some(sig) = parse_osc_agent_payload(&payload) {
+                *self.osc_agent_signal = Some(sig);
+            }
+        }
+    }
+}
+
+fn max_history_lines_for_cols(cols: u16) -> usize {
+    let col_count = usize::from(cols).max(MIN_COLUMNS);
+    let row_bytes = col_count
+        .saturating_mul(std::mem::size_of::<AlacCell>())
+        .max(1);
+    (MAX_VIEWER_SCROLLBACK_BYTES / row_bytes).min(MAX_VIEWER_SCROLLBACK_LINES)
+}
+
+fn alac_color_to_terminal_color(color: AlacColor, is_bg: bool) -> Option<TerminalColor> {
+    match color {
+        AlacColor::Spec(rgb) => Some(TerminalColor::Rgb(rgb.r, rgb.g, rgb.b)),
+        AlacColor::Indexed(idx) => Some(TerminalColor::Indexed(idx)),
+        AlacColor::Named(named) => match named {
+            NamedColor::Black => Some(TerminalColor::Indexed(0)),
+            NamedColor::Red => Some(TerminalColor::Indexed(1)),
+            NamedColor::Green => Some(TerminalColor::Indexed(2)),
+            NamedColor::Yellow => Some(TerminalColor::Indexed(3)),
+            NamedColor::Blue => Some(TerminalColor::Indexed(4)),
+            NamedColor::Magenta => Some(TerminalColor::Indexed(5)),
+            NamedColor::Cyan => Some(TerminalColor::Indexed(6)),
+            NamedColor::White => Some(TerminalColor::Indexed(7)),
+            NamedColor::BrightBlack => Some(TerminalColor::Indexed(8)),
+            NamedColor::BrightRed => Some(TerminalColor::Indexed(9)),
+            NamedColor::BrightGreen => Some(TerminalColor::Indexed(10)),
+            NamedColor::BrightYellow => Some(TerminalColor::Indexed(11)),
+            NamedColor::BrightBlue => Some(TerminalColor::Indexed(12)),
+            NamedColor::BrightMagenta => Some(TerminalColor::Indexed(13)),
+            NamedColor::BrightCyan => Some(TerminalColor::Indexed(14)),
+            NamedColor::BrightWhite => Some(TerminalColor::Indexed(15)),
+            NamedColor::DimBlack => Some(TerminalColor::Indexed(0)),
+            NamedColor::DimRed => Some(TerminalColor::Indexed(1)),
+            NamedColor::DimGreen => Some(TerminalColor::Indexed(2)),
+            NamedColor::DimYellow => Some(TerminalColor::Indexed(3)),
+            NamedColor::DimBlue => Some(TerminalColor::Indexed(4)),
+            NamedColor::DimMagenta => Some(TerminalColor::Indexed(5)),
+            NamedColor::DimCyan => Some(TerminalColor::Indexed(6)),
+            NamedColor::DimWhite => Some(TerminalColor::Indexed(7)),
+            NamedColor::Foreground | NamedColor::BrightForeground | NamedColor::DimForeground => {
+                if is_bg {
+                    Some(TerminalColor::Indexed(7))
+                } else {
+                    None
+                }
+            }
+            NamedColor::Background => {
+                if is_bg {
+                    None
+                } else {
+                    Some(TerminalColor::Indexed(0))
+                }
+            }
+            NamedColor::Cursor => None,
+        },
+    }
+}
+
+/// Terminal screen grid & bounded scrollback buffer powered by `alacritty_terminal::Term`
+/// and `vte::ansi::Processor`.
 pub struct Vt100Screen {
     cols: u16,
     rows: u16,
-    cells: Vec<Vec<TerminalCell>>,
-    scrollback: VecDeque<String>,
-    scrollback_cells: VecDeque<Vec<TerminalCell>>,
+    term: Term<MuxTermEventListener>,
+    processor: Processor<StdSyncHandler>,
+    osc_parser: vte::Parser,
+    events: Arc<Mutex<Vec<AlacEvent>>>,
+    palette: PaletteRgbSnapshot,
+    pending_pty_writes: VecDeque<u8>,
+    pending_clipboard_store: Option<String>,
+    viewport_cache: Vec<Vec<TerminalCell>>,
+    scrollback_cache: VecDeque<String>,
     scrollback_bytes: usize,
-    scroll_offset: usize,
-    cursor_row: u16,
-    cursor_col: u16,
-    saved_cursor: (u16, u16),
     scroll_top: u16,
     scroll_bottom: u16,
-    active_fg: Option<TerminalColor>,
-    active_bg: Option<TerminalColor>,
-    active_bold: bool,
-    active_italic: bool,
-    active_underline: bool,
-    active_inverse: bool,
-    active_hyperlink: Option<NonZeroU32>,
     hyperlinks: Vec<String>,
-    alt_saved: Option<AlternateBufferSnapshot>,
-    cursor_visible: bool,
-    bracketed_paste: bool,
-    mouse_x10: bool,
-    mouse_sgr: bool,
     selection: Option<TerminalSelection>,
     title: Option<String>,
     cwd: Option<String>,
     cwd_host: String,
     osc_agent_signal: Option<AgentActivitySignal>,
     bell_count: u64,
-    parser: ParserState,
-    utf8_pending: Vec<u8>,
+}
+
+impl fmt::Debug for Vt100Screen {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Vt100Screen")
+            .field("cols", &self.cols)
+            .field("rows", &self.rows)
+            .field("cursor", &self.cursor())
+            .field("mode", self.term.mode())
+            .field("scroll_offset", &self.scroll_offset())
+            .field("scrollback_len", &self.scrollback_cache.len())
+            .field("title", &self.title)
+            .field("cwd", &self.cwd)
+            .finish()
+    }
 }
 
 impl Vt100Screen {
     /// Creates an infallible default `80x24` VT100 screen grid.
     #[must_use]
     pub fn default_80x24() -> Self {
-        Self {
-            cols: 80,
-            rows: 24,
-            cells: vec![vec![TerminalCell::default(); 80]; 24],
-            scrollback: VecDeque::new(),
-            scrollback_cells: VecDeque::new(),
-            scrollback_bytes: 0,
-            scroll_offset: 0,
-            cursor_row: 0,
-            cursor_col: 0,
-            saved_cursor: (0, 0),
-            scroll_top: 0,
-            scroll_bottom: 23,
-            active_fg: None,
-            active_bg: None,
-            active_bold: false,
-            active_italic: false,
-            active_underline: false,
-            active_inverse: false,
-            active_hyperlink: None,
-            hyperlinks: Vec::new(),
-            alt_saved: None,
-            cursor_visible: true,
-            bracketed_paste: false,
-            mouse_x10: false,
-            mouse_sgr: false,
-            selection: None,
-            title: None,
-            cwd: None,
-            cwd_host: String::new(),
-            osc_agent_signal: None,
-            bell_count: 0,
-            parser: ParserState::Ground,
-            utf8_pending: Vec::new(),
-        }
+        Self::build_inner(80, 24)
     }
 
     /// Creates a blank VT100 screen grid (`cols >= 1`, `rows >= 1`).
@@ -553,41 +905,47 @@ impl Vt100Screen {
         if cols == 0 || rows == 0 {
             return Err(TerminalError::InvalidDimensions { cols, rows });
         }
-        Ok(Self {
+        Ok(Self::build_inner(cols, rows))
+    }
+
+    fn build_inner(cols: u16, rows: u16) -> Self {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let listener = MuxTermEventListener {
+            events: Arc::clone(&events),
+        };
+        let config = AlacConfig {
+            scrolling_history: max_history_lines_for_cols(cols),
+            kitty_keyboard: true,
+            osc52: Osc52::OnlyCopy,
+            ..AlacConfig::default()
+        };
+        let dims = TermDimensions::new(cols, rows);
+        let term = Term::new(config, &dims, listener);
+        let mut screen = Self {
             cols,
             rows,
-            cells: vec![vec![TerminalCell::default(); usize::from(cols)]; usize::from(rows)],
-            scrollback: VecDeque::new(),
-            scrollback_cells: VecDeque::new(),
+            term,
+            processor: Processor::new(),
+            osc_parser: vte::Parser::new(),
+            events,
+            palette: PaletteRgbSnapshot::default(),
+            pending_pty_writes: VecDeque::new(),
+            pending_clipboard_store: None,
+            viewport_cache: vec![vec![TerminalCell::default(); usize::from(cols)]; usize::from(rows)],
+            scrollback_cache: VecDeque::new(),
             scrollback_bytes: 0,
-            scroll_offset: 0,
-            cursor_row: 0,
-            cursor_col: 0,
-            saved_cursor: (0, 0),
             scroll_top: 0,
             scroll_bottom: rows.saturating_sub(1),
-            active_fg: None,
-            active_bg: None,
-            active_bold: false,
-            active_italic: false,
-            active_underline: false,
-            active_inverse: false,
-            active_hyperlink: None,
             hyperlinks: Vec::new(),
-            alt_saved: None,
-            cursor_visible: true,
-            bracketed_paste: false,
-            mouse_x10: false,
-            mouse_sgr: false,
             selection: None,
             title: None,
             cwd: None,
             cwd_host: String::new(),
             osc_agent_signal: None,
             bell_count: 0,
-            parser: ParserState::Ground,
-            utf8_pending: Vec::new(),
-        })
+        };
+        screen.sync_caches(true);
+        screen
     }
 
     #[must_use]
@@ -607,8 +965,95 @@ impl Vt100Screen {
     }
 
     #[must_use]
-    pub const fn cursor(&self) -> (u16, u16) {
-        (self.cursor_row, self.cursor_col)
+    pub fn cursor(&self) -> (u16, u16) {
+        let pt = self.term.grid().cursor.point;
+        let row = pt.line.0.max(0) as u16;
+        let col = pt.column.0 as u16;
+        (
+            row.min(self.rows.saturating_sub(1)),
+            col.min(self.cols.saturating_sub(1)),
+        )
+    }
+
+    /// Active `alacritty_terminal` mode bitflags (`APP_CURSOR`, `ALT_SCREEN`, `KITTY_KEYBOARD_PROTOCOL`,
+    /// `FOCUS_IN_OUT`, `MOUSE_MODE`, `SGR_MOUSE`, `BRACKETED_PASTE`, etc.).
+    #[must_use]
+    pub fn term_mode(&self) -> TermMode {
+        *self.term.mode()
+    }
+
+    /// Active DECSCUSR cursor shape (`Block`, `Beam`, `Underline`, `HollowBlock`, `Hidden`).
+    #[must_use]
+    pub fn cursor_shape(&self) -> CursorShape {
+        self.term.cursor_style().shape
+    }
+
+    /// Updates the RGB color palette used to answer OSC 10/11/12/4 color queries.
+    pub fn set_theme_colors(&mut self, theme: &ResolvedTheme) {
+        self.palette = PaletteRgbSnapshot::from_theme(theme);
+    }
+
+    /// Returns `true` while a `?2026h` synchronized update frame is actively buffered.
+    #[must_use]
+    pub fn is_synchronized_update_active(&self) -> bool {
+        self.processor.sync_timeout().sync_timeout().is_some()
+    }
+
+    /// Flushes a `?2026h` synchronized update if its safety deadline (`150ms`) has elapsed.
+    pub fn flush_expired_sync_update(&mut self) -> bool {
+        if self
+            .processor
+            .sync_timeout()
+            .sync_timeout()
+            .is_some_and(|deadline| Instant::now() >= deadline)
+        {
+            self.force_flush_sync_update();
+            return true;
+        }
+        false
+    }
+
+    /// Immediately flushes any buffered `?2026h` synchronized update bytes to the screen grid.
+    pub fn force_flush_sync_update(&mut self) {
+        if self.processor.sync_timeout().sync_timeout().is_some() {
+            let was_alt = self.in_alternate_screen();
+            let prev_history = self.term.grid().history_size();
+            let mut handler = MuxTermHandler {
+                term: &mut self.term,
+                scroll_top: &mut self.scroll_top,
+                scroll_bottom: &mut self.scroll_bottom,
+                rows: self.rows,
+            };
+            self.processor.stop_sync(&mut handler);
+            self.drain_term_events();
+            let now_alt = self.in_alternate_screen();
+            let mut force_full_sb = false;
+            if was_alt != now_alt {
+                self.selection = None;
+                force_full_sb = !now_alt;
+            } else if !now_alt && self.term.grid().history_size() < prev_history {
+                self.selection = None;
+                force_full_sb = true;
+            }
+            self.sync_caches(force_full_sb);
+        }
+    }
+
+    /// Drains all outbound terminal query replies (`Event::PtyWrite`, OSC 10/11, `CSI 14/18 t`)
+    /// generated by `alacritty_terminal` so callers can flush them into the PTY write queue.
+    pub fn take_pending_pty_writes(&mut self) -> Vec<u8> {
+        self.pending_pty_writes.drain(..).collect()
+    }
+
+    /// Returns `true` when terminal query replies are waiting to be written back to the PTY.
+    #[must_use]
+    pub fn has_pending_pty_writes(&self) -> bool {
+        !self.pending_pty_writes.is_empty()
+    }
+
+    /// Drains the latest OSC 52 clipboard payload emitted by the terminal application, if any.
+    pub fn take_pending_clipboard_store(&mut self) -> Option<String> {
+        self.pending_clipboard_store.take()
     }
 
     #[must_use]
@@ -636,12 +1081,28 @@ impl Vt100Screen {
     /// Returns the validated OSC-8 hyperlink URI attached to active grid cell `(row, col)`.
     #[must_use]
     pub fn cell_hyperlink(&self, row: u16, col: u16) -> Option<&str> {
-        let id = self
-            .cells
-            .get(usize::from(row))?
-            .get(usize::from(col))?
-            .hyperlink_id?;
-        self.hyperlink_uri(id)
+        if row >= self.rows || col >= self.cols {
+            return None;
+        }
+        let cell = &self.term.grid()[Line(i32::from(row))][Column(usize::from(col))];
+        let link = cell.hyperlink()?;
+        self.hyperlinks
+            .iter()
+            .find(|u| u.as_str() == link.uri())
+            .map(String::as_str)
+    }
+
+    /// Returns the validated OSC-8 hyperlink URI directly from `alacritty_terminal`'s cell at
+    /// absolute row `abs_row` and column `col` (including scrollback rows outside the viewport).
+    pub(crate) fn cell_hyperlink_at_abs(&self, abs_row: usize, col: usize) -> Option<String> {
+        let line = self.grid_line_for_abs(abs_row)?;
+        let grid_row = &self.term.grid()[line];
+        if col >= usize::from(self.cols).min(grid_row.len()) {
+            return None;
+        }
+        grid_row[Column(col)]
+            .hyperlink()
+            .map(|link| link.uri().to_owned())
     }
 
     /// Returns the validated OSC-8 hyperlink URI attached to visible viewport cell `(vis_row, col)`.
@@ -661,38 +1122,38 @@ impl Vt100Screen {
 
     /// Returns `true` while the VT100 alternate screen buffer (`?1049h`/`?1047h`/`?47h`) is active.
     #[must_use]
-    pub const fn in_alternate_screen(&self) -> bool {
-        self.alt_saved.is_some()
+    pub fn in_alternate_screen(&self) -> bool {
+        self.term.mode().contains(TermMode::ALT_SCREEN)
     }
 
     /// Returns `true` when DEC private cursor visibility (`?25h`) is enabled.
     #[must_use]
-    pub const fn cursor_visible(&self) -> bool {
-        self.cursor_visible
+    pub fn cursor_visible(&self) -> bool {
+        self.term.mode().contains(TermMode::SHOW_CURSOR)
     }
 
     /// Returns `true` when DEC bracketed paste mode (`?2004h`) is enabled.
     #[must_use]
-    pub const fn bracketed_paste(&self) -> bool {
-        self.bracketed_paste
+    pub fn bracketed_paste(&self) -> bool {
+        self.term.mode().contains(TermMode::BRACKETED_PASTE)
     }
 
-    /// Returns `true` when X10/VT200 mouse reporting (`?1000h`) is enabled.
+    /// Returns `true` when X10/VT200 mouse click reporting (`?1000h`) is enabled.
     #[must_use]
-    pub const fn mouse_x10(&self) -> bool {
-        self.mouse_x10
+    pub fn mouse_x10(&self) -> bool {
+        self.term.mode().contains(TermMode::MOUSE_REPORT_CLICK)
     }
 
     /// Returns `true` when SGR extended mouse coordinate encoding (`?1006h`) is enabled.
     #[must_use]
-    pub const fn mouse_sgr(&self) -> bool {
-        self.mouse_sgr
+    pub fn mouse_sgr(&self) -> bool {
+        self.term.mode().contains(TermMode::SGR_MOUSE)
     }
 
-    /// Returns `true` when the active TUI application has requested mouse reporting (`?1000h`).
+    /// Returns `true` when any TUI mouse reporting mode (`?1000`/`?1002`/`?1003`) is enabled.
     #[must_use]
-    pub const fn mouse_reporting_enabled(&self) -> bool {
-        self.mouse_x10
+    pub fn mouse_reporting_enabled(&self) -> bool {
+        self.term.mode().intersects(TermMode::MOUSE_MODE)
     }
 
     /// Active 0-based inclusive DECSTBM scroll region `(top, bottom)`.
@@ -701,10 +1162,7 @@ impl Vt100Screen {
         (self.scroll_top, self.scroll_bottom)
     }
 
-    /// Encodes a mouse event at 0-based grid `(col_0, row_0)` for the PTY when `?1000h` is active.
-    ///
-    /// Emits SGR (`\x1b[<btn;col;rowM/m`) when `?1006h` is also active, or legacy X10/VT200
-    /// (`\x1b[M<cb><cx><cy>`) otherwise. Returns `None` when mouse reporting is disabled.
+    /// Encodes a mouse event at 0-based grid `(col_0, row_0)` for the PTY when mouse reporting is active.
     #[must_use]
     pub fn encode_mouse_event(
         &self,
@@ -713,43 +1171,35 @@ impl Vt100Screen {
         col_0: u16,
         row_0: u16,
     ) -> Option<Vec<u8>> {
-        if !self.mouse_x10 {
-            return None;
-        }
-        let col_1 = col_0.min(self.cols.saturating_sub(1)).saturating_add(1);
-        let row_1 = row_0.min(self.rows.saturating_sub(1)).saturating_add(1);
-        let btn_code: u8 = match button {
-            TerminalMouseButton::Left => 0,
-            TerminalMouseButton::Middle => 1,
-            TerminalMouseButton::Right => 2,
-            TerminalMouseButton::WheelUp => 64,
-            TerminalMouseButton::WheelDown => 65,
-        };
-        if self.mouse_sgr {
-            let suffix = match (button, action) {
-                (TerminalMouseButton::WheelUp | TerminalMouseButton::WheelDown, _) => 'M',
-                (_, TerminalMouseAction::Press) => 'M',
-                (_, TerminalMouseAction::Release) => 'm',
-            };
-            Some(format!("\x1b[<{btn_code};{col_1};{row_1}{suffix}").into_bytes())
-        } else {
-            if col_1 > 223 || row_1 > 223 {
-                return None;
-            }
-            let cb = match (button, action) {
-                (TerminalMouseButton::WheelUp | TerminalMouseButton::WheelDown, _) => btn_code,
-                (_, TerminalMouseAction::Press) => btn_code,
-                (_, TerminalMouseAction::Release) => 3,
-            };
-            Some(vec![
-                0x1b,
-                b'[',
-                b'M',
-                cb.saturating_add(32),
-                (col_1 as u8).saturating_add(32),
-                (row_1 as u8).saturating_add(32),
-            ])
-        }
+        self.encode_mouse_event_with_mods(
+            button,
+            action,
+            TerminalModifiers::default(),
+            col_0,
+            row_0,
+        )
+    }
+
+    /// Encodes a mouse event with modifier bits (`Shift`/`Alt`/`Ctrl`) respecting `?1000`/`?1002`/`?1003`/`?1006`.
+    #[must_use]
+    pub fn encode_mouse_event_with_mods(
+        &self,
+        button: TerminalMouseButton,
+        action: TerminalMouseAction,
+        mods: TerminalModifiers,
+        col_0: u16,
+        row_0: u16,
+    ) -> Option<Vec<u8>> {
+        crate::terminal_input::encode_mouse_event(
+            button,
+            action,
+            mods,
+            col_0,
+            row_0,
+            self.cols,
+            self.rows,
+            *self.term.mode(),
+        )
     }
 
     /// Returns the active viewport cell selection, if any.
@@ -781,9 +1231,12 @@ impl Vt100Screen {
 
     fn total_row_count(&self) -> usize {
         if self.in_alternate_screen() {
-            self.cells.len()
+            usize::from(self.rows)
         } else {
-            self.scrollback_cells.len().saturating_add(self.cells.len())
+            self.term
+                .grid()
+                .history_size()
+                .saturating_add(usize::from(self.rows))
         }
     }
 
@@ -796,23 +1249,65 @@ impl Vt100Screen {
         if self.in_alternate_screen() {
             Some(row_idx)
         } else {
-            let total_sb = self.scrollback_cells.len();
-            let offset = self.scroll_offset.min(total_sb);
+            let total_sb = self.term.grid().history_size();
+            let offset = self.term.grid().display_offset().min(total_sb);
             Some((total_sb - offset) + row_idx)
         }
     }
 
-    pub(crate) fn row_cells_at_abs(&self, abs_row: usize) -> Option<&[TerminalCell]> {
+    fn grid_line_for_abs(&self, abs_row: usize) -> Option<Line> {
         if self.in_alternate_screen() {
-            self.cells.get(abs_row).map(Vec::as_slice)
-        } else {
-            let total_sb = self.scrollback_cells.len();
-            if abs_row < total_sb {
-                self.scrollback_cells.get(abs_row).map(Vec::as_slice)
-            } else {
-                self.cells.get(abs_row - total_sb).map(Vec::as_slice)
+            if abs_row >= usize::from(self.rows) {
+                return None;
             }
+            Some(Line(abs_row as i32))
+        } else {
+            let total_sb = self.term.grid().history_size();
+            if abs_row >= total_sb.saturating_add(usize::from(self.rows)) {
+                return None;
+            }
+            Some(Line(abs_row as i32 - total_sb as i32))
         }
+    }
+
+    pub(crate) fn row_cells_at_abs(&self, abs_row: usize) -> Option<Vec<TerminalCell>> {
+        let line = self.grid_line_for_abs(abs_row)?;
+        let row = &self.term.grid()[line];
+        let cols = usize::from(self.cols).min(row.len());
+        let mut out = Vec::with_capacity(cols);
+        for c in 0..cols {
+            let cell = &row[Column(c)];
+            let link_id = cell.hyperlink().and_then(|link| {
+                self.hyperlinks
+                    .iter()
+                    .position(|u| u.as_str() == link.uri())
+                    .and_then(|pos| u32::try_from(pos + 1).ok())
+                    .and_then(NonZeroU32::new)
+            });
+            out.push(self.convert_cell(cell, link_id));
+        }
+        Some(out)
+    }
+
+    pub(crate) fn viewport_alac_cell(&self, vis_row: usize, col: usize) -> Option<&AlacCell> {
+        if vis_row >= usize::from(self.rows) || col >= usize::from(self.cols) {
+            return None;
+        }
+        let offset = if self.in_alternate_screen() {
+            0
+        } else {
+            self.term.grid().display_offset()
+        };
+        let line = Line(vis_row as i32 - offset as i32);
+        let row = &self.term.grid()[line];
+        if col >= row.len() {
+            return None;
+        }
+        Some(&row[Column(col)])
+    }
+
+    pub(crate) fn term_colors(&self) -> &AlacColors {
+        self.term.colors()
     }
 
     /// Extracts trimmed lines for the active viewport selection, joined by `\n`.
@@ -828,36 +1323,57 @@ impl Vt100Screen {
         let mut content = false;
 
         for abs_row in first_row..=last_row {
+            let Some(line) = self.grid_line_for_abs(abs_row) else {
+                continue;
+            };
+            let grid_row = &self.term.grid()[line];
+            let row_len = cols.min(grid_row.len());
+            if row_len == 0 {
+                continue;
+            }
             let c0 = if abs_row == first_row {
-                usize::from(start_col)
+                usize::from(start_col).min(row_len.saturating_sub(1))
             } else {
                 0
             };
             let c1 = if abs_row == last_row {
-                usize::from(end_col)
+                usize::from(end_col).min(row_len.saturating_sub(1))
             } else {
-                cols.saturating_sub(1)
+                row_len.saturating_sub(1)
             };
-            if let Some(row) = self.row_cells_at_abs(abs_row) {
-                let wrapped = abs_row < last_row && row.last().is_some_and(|cell| cell.soft_wrap);
-                let start = if row.get(c0).is_some_and(|cell| cell.wide_continuation) {
-                    c0.saturating_sub(1)
-                } else {
-                    c0
-                };
-                let end = (c1 + 1).min(row.len());
-                let raw: String = row
-                    .get(start..end)
-                    .unwrap_or_default()
-                    .iter()
-                    .filter(|c| !c.wide_continuation)
-                    .map(|c| c.ch)
-                    .collect();
-                content |= !raw.trim_end().is_empty();
-                out.push_str(if wrapped { &raw } else { raw.trim_end() });
-                if !wrapped && abs_row < last_row {
-                    out.push('\n');
+            let wrapped = abs_row < last_row
+                && grid_row[Column(row_len - 1)]
+                    .flags
+                    .contains(AlacFlags::WRAPLINE);
+            let start = if grid_row[Column(c0)]
+                .flags
+                .contains(AlacFlags::WIDE_CHAR_SPACER)
+            {
+                c0.saturating_sub(1)
+            } else {
+                c0
+            };
+            let end = (c1 + 1).min(row_len);
+            let mut raw = String::new();
+            for c in start..end {
+                let cell = &grid_row[Column(c)];
+                if cell
+                    .flags
+                    .intersects(AlacFlags::WIDE_CHAR_SPACER | AlacFlags::LEADING_WIDE_CHAR_SPACER)
+                {
+                    continue;
                 }
+                raw.push(cell.c);
+                if let Some(zw) = cell.zerowidth() {
+                    for &zch in zw {
+                        raw.push(zch);
+                    }
+                }
+            }
+            content |= !raw.trim_end().is_empty();
+            out.push_str(if wrapped { &raw } else { raw.trim_end() });
+            if !wrapped && abs_row < last_row {
+                out.push('\n');
             }
         }
         content.then_some(out)
@@ -865,7 +1381,17 @@ impl Vt100Screen {
 
     #[must_use]
     pub fn scrollback(&self) -> &VecDeque<String> {
-        &self.scrollback
+        &self.scrollback_cache
+    }
+
+    /// Number of retained scrollback lines in the primary history buffer.
+    #[must_use]
+    pub fn scrollback_len(&self) -> usize {
+        if self.in_alternate_screen() {
+            self.scrollback_cache.len()
+        } else {
+            self.term.grid().history_size()
+        }
     }
 
     /// Approximate retained scrollback memory footprint in bytes (capped at `MAX_VIEWER_SCROLLBACK_BYTES`).
@@ -876,845 +1402,384 @@ impl Vt100Screen {
 
     /// Current scrollback viewport offset (`0` = pinned to live bottom, `> 0` = scrolled up).
     #[must_use]
-    pub const fn scroll_offset(&self) -> usize {
-        self.scroll_offset
+    pub fn scroll_offset(&self) -> usize {
+        if self.in_alternate_screen() {
+            0
+        } else {
+            self.term.grid().display_offset()
+        }
     }
 
     /// Scrolls the viewport up (`delta > 0`) into scrollback or down (`delta < 0`) toward live bottom.
     pub fn scroll_lines(&mut self, delta: isize) {
         if self.in_alternate_screen() {
-            self.scroll_offset = 0;
             return;
         }
-        let max_offset = self.scrollback_cells.len();
-        if delta >= 0 {
-            self.scroll_offset = self
-                .scroll_offset
-                .saturating_add(delta as usize)
-                .min(max_offset);
-        } else {
-            self.scroll_offset = self.scroll_offset.saturating_sub(delta.unsigned_abs());
-        }
+        let clamped = delta.clamp(isize::from(i16::MIN), isize::from(i16::MAX)) as i32;
+        self.term.scroll_display(Scroll::Delta(clamped));
+        self.sync_viewport_cache();
     }
 
     /// Pins the terminal viewport back to the live bottom (`scroll_offset = 0`).
     pub fn scroll_to_bottom(&mut self) {
-        self.scroll_offset = 0;
+        if self.term.grid().display_offset() != 0 {
+            self.term.scroll_display(Scroll::Bottom);
+            self.sync_viewport_cache();
+        }
     }
 
     /// Zero-allocation slice lookup for visible row `row_idx` (`0..self.rows`) at the current `scroll_offset`.
     #[must_use]
     pub fn viewport_row(&self, row_idx: usize) -> Option<&[TerminalCell]> {
-        let abs_idx = self.visible_row_to_abs(row_idx)?;
-        self.row_cells_at_abs(abs_idx)
+        self.viewport_cache.get(row_idx).map(Vec::as_slice)
     }
 
     /// Returns the `rows` visible grid rows accounting for `scroll_offset`, normalized to `cols`.
     #[must_use]
     pub fn visible_viewport_rows(&self) -> Vec<Vec<TerminalCell>> {
-        let cols = usize::from(self.cols);
-        let rows = usize::from(self.rows);
-        let mut out = Vec::with_capacity(rows);
+        self.viewport_cache.clone()
+    }
 
-        for i in 0..rows {
-            let mut row = vec![TerminalCell::default(); cols];
-            if let Some(cells) = self.viewport_row(i) {
-                for (c, cell) in cells.iter().take(cols).enumerate() {
-                    row[c] = *cell;
+    fn format_grid_line_range(&self, line: Line, end_col: usize) -> String {
+        let grid_row = &self.term.grid()[line];
+        let limit = end_col.min(usize::from(self.cols)).min(grid_row.len());
+        let mut raw = String::new();
+        for c in 0..limit {
+            let cell = &grid_row[Column(c)];
+            if cell
+                .flags
+                .intersects(AlacFlags::WIDE_CHAR_SPACER | AlacFlags::LEADING_WIDE_CHAR_SPACER)
+            {
+                continue;
+            }
+            raw.push(cell.c);
+            if let Some(zw) = cell.zerowidth() {
+                for &zch in zw {
+                    raw.push(zch);
                 }
             }
-            out.push(row);
         }
-
-        out
+        raw
     }
 
     #[must_use]
     pub fn line_text(&self, row: u16) -> Option<String> {
-        let cells = self.cells.get(usize::from(row))?;
-        let raw: String = cells
-            .iter()
-            .filter(|c| !c.wide_continuation)
-            .map(|c| c.ch)
-            .collect();
-        Some(raw.trim_end().to_owned())
+        if row >= self.rows {
+            return None;
+        }
+        Some(
+            self.format_grid_line_range(Line(i32::from(row)), usize::from(self.cols))
+                .trim_end()
+                .to_owned(),
+        )
     }
 
     /// Returns visible screen lines with trailing spaces preserved up to the cursor on the active line.
     #[must_use]
     pub fn visible_lines(&self) -> Vec<String> {
-        self.cells
-            .iter()
-            .enumerate()
-            .map(|(row_idx, row)| {
-                let raw: String = row
-                    .iter()
-                    .filter(|c| !c.wide_continuation)
-                    .map(|c| c.ch)
-                    .collect();
-                if row_idx == usize::from(self.cursor_row) {
-                    let trimmed = raw.trim_end();
-                    let min_len = usize::from(self.cursor_col).min(row.len());
-                    if trimmed.chars().count() >= min_len {
-                        trimmed.to_owned()
+        let (cur_row, cur_col) = self.cursor();
+        let cols = usize::from(self.cols);
+        (0..usize::from(self.rows))
+            .map(|row_idx| {
+                let line = Line(row_idx as i32);
+                if row_idx == usize::from(cur_row) {
+                    let grid_row = &self.term.grid()[line];
+                    let row_len = cols.min(grid_row.len());
+                    let last_non_space_col = (0..row_len)
+                        .rev()
+                        .find(|&c| {
+                            let cell = &grid_row[Column(c)];
+                            !cell.flags.intersects(
+                                AlacFlags::WIDE_CHAR_SPACER | AlacFlags::LEADING_WIDE_CHAR_SPACER,
+                            ) && (cell.c != ' ' || cell.zerowidth().is_some_and(|z| !z.is_empty()))
+                        })
+                        .map_or(0, |c| c + 1);
+                    let min_col = usize::from(cur_col).min(row_len);
+                    if last_non_space_col >= min_col {
+                        self.format_grid_line_range(line, row_len)
+                            .trim_end()
+                            .to_owned()
                     } else {
-                        row.iter()
-                            .take(min_len)
-                            .filter(|c| !c.wide_continuation)
-                            .map(|c| c.ch)
-                            .collect()
+                        self.format_grid_line_range(line, min_col)
                     }
                 } else {
-                    raw.trim_end().to_owned()
+                    self.format_grid_line_range(line, cols)
+                        .trim_end()
+                        .to_owned()
                 }
             })
             .collect()
     }
 
-    /// Resizes the VT100 grid, preserving existing cell contents and clamping the cursor.
+    /// Resizes the VT100 grid with full `alacritty_terminal` reflow and scrollback preservation.
     pub fn resize(&mut self, cols: u16, rows: u16) -> Result<(), TerminalError> {
         if cols == 0 || rows == 0 {
             return Err(TerminalError::InvalidDimensions { cols, rows });
         }
-        self.cells = resize_cell_grid(&self.cells, cols, rows);
         self.cols = cols;
         self.rows = rows;
         self.scroll_top = 0;
         self.scroll_bottom = rows.saturating_sub(1);
-        self.cursor_row = self.cursor_row.min(rows.saturating_sub(1));
-        self.cursor_col = self.cursor_col.min(cols.saturating_sub(1));
-        self.saved_cursor = (
-            self.saved_cursor.0.min(rows.saturating_sub(1)),
-            self.saved_cursor.1.min(cols.saturating_sub(1)),
-        );
-        self.scroll_offset = if self.in_alternate_screen() {
-            0
-        } else {
-            self.scroll_offset.min(self.scrollback_cells.len())
-        };
+        let dims = TermDimensions::new(cols, rows);
+        self.term.resize(dims);
+        if !self.in_alternate_screen() {
+            self.term
+                .grid_mut()
+                .update_history(max_history_lines_for_cols(cols));
+        }
+        self.sync_caches(true);
         if let Some(sel) = self.selection {
             self.set_selection(sel);
         }
         Ok(())
     }
 
-    /// Feeds raw VT100/UTF-8 bytes from a PTY `socketpair` into the screen grid.
+    /// Feeds raw VT100/UTF-8 bytes from a PTY `socketpair` into the `alacritty_terminal` engine.
     pub fn feed_bytes(&mut self, data: &[u8]) {
-        self.utf8_pending.extend_from_slice(data);
-        let pending = std::mem::take(&mut self.utf8_pending);
-        let mut cursor = 0usize;
-        while cursor < pending.len() {
-            match std::str::from_utf8(&pending[cursor..]) {
-                Ok(valid) => {
-                    for ch in valid.chars() {
-                        self.process_char(ch);
-                    }
-                    break;
-                }
-                Err(err) => {
-                    let valid_len = err.valid_up_to();
-                    if valid_len > 0 {
-                        if let Ok(valid) = std::str::from_utf8(&pending[cursor..cursor + valid_len])
-                        {
-                            for ch in valid.chars() {
-                                self.process_char(ch);
-                            }
-                        }
-                        cursor += valid_len;
-                    }
-                    match err.error_len() {
-                        Some(invalid_len) => {
-                            self.process_char('\u{FFFD}');
-                            cursor += invalid_len;
-                        }
-                        None => {
-                            // Incomplete trailing UTF-8 sequence: keep for the next read chunk.
-                            self.utf8_pending.extend_from_slice(&pending[cursor..]);
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    fn process_char(&mut self, ch: char) {
-        let state = std::mem::replace(&mut self.parser, ParserState::Ground);
-        match state {
-            ParserState::Ground => match ch {
-                '\x1b' => self.parser = ParserState::Escape,
-                '\r' => self.cursor_col = 0,
-                '\n' => self.line_feed(),
-                '\x08' => self.cursor_col = self.cursor_col.saturating_sub(1),
-                '\t' => {
-                    let next_stop = (self.cursor_col / 8).saturating_add(1).saturating_mul(8);
-                    self.cursor_col = next_stop.min(self.cols.saturating_sub(1));
-                }
-                '\x07' => self.bell_count = self.bell_count.saturating_add(1),
-                c if !c.is_control() => self.put_char(c),
-                _ => {}
-            },
-            ParserState::Escape => match ch {
-                '[' => {
-                    self.parser = ParserState::Csi {
-                        params: String::new(),
-                        overflowed: false,
-                    };
-                }
-                ']' => {
-                    self.parser = ParserState::Osc {
-                        buf: String::new(),
-                        esc_seen: false,
-                        overflowed: false,
-                    };
-                }
-                '7' => self.saved_cursor = (self.cursor_row, self.cursor_col),
-                '8' => {
-                    self.cursor_row = self.saved_cursor.0.min(self.rows.saturating_sub(1));
-                    self.cursor_col = self.saved_cursor.1.min(self.cols.saturating_sub(1));
-                }
-                'M' => self.reverse_index(),
-                _ => {}
-            },
-            ParserState::Csi {
-                mut params,
-                mut overflowed,
-            } => {
-                if ch == '\x1b' {
-                    self.parser = ParserState::Escape;
-                } else if ('@'..='~').contains(&ch) {
-                    if !overflowed {
-                        self.execute_csi(&params, ch);
-                    }
-                } else {
-                    if params.len() < 64 {
-                        params.push(ch);
-                    } else {
-                        overflowed = true;
-                    }
-                    self.parser = ParserState::Csi { params, overflowed };
-                }
-            }
-            ParserState::Osc {
-                mut buf,
-                esc_seen,
-                mut overflowed,
-            } => {
-                if ch == '\x07' || (esc_seen && ch == '\\') {
-                    if !overflowed {
-                        self.execute_osc(&buf);
-                    }
-                } else if ch == '\x1b' {
-                    self.parser = ParserState::Osc {
-                        buf,
-                        esc_seen: true,
-                        overflowed,
-                    };
-                } else {
-                    if buf.len() < MAX_OSC_PAYLOAD_LEN {
-                        buf.push(ch);
-                    } else {
-                        overflowed = true;
-                    }
-                    self.parser = ParserState::Osc {
-                        buf,
-                        esc_seen: false,
-                        overflowed,
-                    };
-                }
-            }
-        }
-    }
-
-    fn clear_broken_wide_pair(&mut self, r: usize, c: usize) {
-        let Some(row) = self.cells.get_mut(r) else {
+        if data.is_empty() {
+            let _ = self.flush_expired_sync_update();
             return;
-        };
-        if let Some(cell) = row.get(c) {
-            if cell.wide_continuation && c > 0 {
-                if let Some(lead) = row.get_mut(c - 1) {
-                    *lead = TerminalCell::default();
-                }
-            }
         }
-        if let Some(next) = row.get_mut(c + 1) {
-            if next.wide_continuation {
-                *next = TerminalCell::default();
-            }
-        }
-    }
+        let _ = self.flush_expired_sync_update();
 
-    fn wrap_line(&mut self) {
-        if let Some(last) = self
-            .cells
-            .get_mut(usize::from(self.cursor_row))
-            .and_then(|r| r.last_mut())
+        // Observe passive metadata hooks (OSC 7 CWD, OSC 21337/7501 agent status).
         {
-            last.soft_wrap = true;
-        }
-        self.cursor_col = 0;
-        self.line_feed();
-    }
-
-    fn put_char(&mut self, ch: char) {
-        let width = char_display_width(ch);
-        if width == 0 {
-            return;
-        }
-        if width == 2 && self.cols >= 2 {
-            if self.cursor_col >= self.cols {
-                self.wrap_line();
-            } else if self.cursor_col + 1 >= self.cols {
-                let r = usize::from(self.cursor_row);
-                let c = usize::from(self.cursor_col);
-                self.clear_broken_wide_pair(r, c);
-                if let Some(cell) = self.cells.get_mut(r).and_then(|row| row.get_mut(c)) {
-                    *cell = TerminalCell::default();
-                }
-                self.wrap_line();
-            }
-            let r = usize::from(self.cursor_row);
-            let c = usize::from(self.cursor_col);
-            self.clear_broken_wide_pair(r, c);
-            self.clear_broken_wide_pair(r, c + 1);
-            if let Some(row) = self.cells.get_mut(r) {
-                if let Some(lead) = row.get_mut(c) {
-                    *lead = TerminalCell {
-                        ch,
-                        fg: self.active_fg,
-                        bg: self.active_bg,
-                        bold: self.active_bold,
-                        italic: self.active_italic,
-                        underline: self.active_underline,
-                        inverse: self.active_inverse,
-                        wide_continuation: false,
-                        soft_wrap: false,
-                        hyperlink_id: self.active_hyperlink,
-                    };
-                }
-                if let Some(cont) = row.get_mut(c + 1) {
-                    *cont = TerminalCell {
-                        ch: ' ',
-                        fg: self.active_fg,
-                        bg: self.active_bg,
-                        bold: self.active_bold,
-                        italic: self.active_italic,
-                        underline: self.active_underline,
-                        inverse: self.active_inverse,
-                        wide_continuation: true,
-                        soft_wrap: false,
-                        hyperlink_id: self.active_hyperlink,
-                    };
-                }
-            }
-            self.cursor_col = self.cursor_col.saturating_add(2);
-            return;
-        }
-
-        if self.cursor_col >= self.cols {
-            self.wrap_line();
-        }
-        let r = usize::from(self.cursor_row);
-        let c = usize::from(self.cursor_col);
-        self.clear_broken_wide_pair(r, c);
-        if let Some(cell) = self.cells.get_mut(r).and_then(|row| row.get_mut(c)) {
-            *cell = TerminalCell {
-                ch,
-                fg: self.active_fg,
-                bg: self.active_bg,
-                bold: self.active_bold,
-                italic: self.active_italic,
-                underline: self.active_underline,
-                inverse: self.active_inverse,
-                wide_continuation: false,
-                soft_wrap: false,
-                hyperlink_id: self.active_hyperlink,
+            let mut osc_observer = PassiveOscObserver {
+                cwd: &mut self.cwd,
+                cwd_host: &mut self.cwd_host,
+                osc_agent_signal: &mut self.osc_agent_signal,
             };
+            self.osc_parser.advance(&mut osc_observer, data);
         }
-        self.cursor_col = self.cursor_col.saturating_add(1);
-    }
 
-    fn shift_selection_on_top_evict(&mut self) {
-        if let Some(sel) = self.selection {
-            if sel.anchor.0 == 0 || sel.focus.0 == 0 {
+        // Advance the full VT/xterm/Kitty/sync-output parser into `alacritty_terminal::Term`.
+        let was_alt = self.in_alternate_screen();
+        let prev_history = self.term.grid().history_size();
+        {
+            let mut handler = MuxTermHandler {
+                term: &mut self.term,
+                scroll_top: &mut self.scroll_top,
+                scroll_bottom: &mut self.scroll_bottom,
+                rows: self.rows,
+            };
+            self.processor.advance(&mut handler, data);
+        }
+        self.drain_term_events();
+
+        // Only refresh visible caches when not paused inside a `?2026h` synchronized update.
+        if !self.is_synchronized_update_active() {
+            let now_alt = self.in_alternate_screen();
+            let mut force_full_sb = false;
+            if was_alt != now_alt {
                 self.selection = None;
-            } else {
-                self.selection = Some(TerminalSelection {
-                    anchor: (sel.anchor.0 - 1, sel.anchor.1),
-                    focus: (sel.focus.0 - 1, sel.focus.1),
-                });
+                force_full_sb = !now_alt;
+            } else if !now_alt {
+                let new_history = self.term.grid().history_size();
+                if new_history < prev_history {
+                    self.selection = None;
+                    force_full_sb = true;
+                }
             }
+            self.sync_caches(force_full_sb);
         }
     }
 
-    fn enter_alternate_screen(&mut self) {
-        if self.alt_saved.is_some() {
-            return;
+    fn push_pty_reply(&mut self, bytes: &[u8]) {
+        if self.pending_pty_writes.len().saturating_add(bytes.len()) <= MAX_PENDING_PTY_WRITES {
+            self.pending_pty_writes.extend(bytes);
         }
-        self.selection = None;
-        let blank =
-            vec![vec![TerminalCell::default(); usize::from(self.cols)]; usize::from(self.rows)];
-        let primary_cells = std::mem::replace(&mut self.cells, blank);
-        self.alt_saved = Some(AlternateBufferSnapshot {
-            cells: primary_cells,
-            cursor_row: self.cursor_row,
-            cursor_col: self.cursor_col,
-            saved_cursor: self.saved_cursor,
-            scroll_top: self.scroll_top,
-            scroll_bottom: self.scroll_bottom,
-            active_fg: self.active_fg,
-            active_bg: self.active_bg,
-            active_bold: self.active_bold,
-            active_italic: self.active_italic,
-            active_underline: self.active_underline,
-            active_inverse: self.active_inverse,
-            active_hyperlink: self.active_hyperlink,
-            scroll_offset: self.scroll_offset,
-        });
-        self.cursor_row = 0;
-        self.cursor_col = 0;
-        self.saved_cursor = (0, 0);
-        self.scroll_top = 0;
-        self.scroll_bottom = self.rows.saturating_sub(1);
-        self.scroll_offset = 0;
-        self.active_fg = None;
-        self.active_bg = None;
-        self.active_bold = false;
-        self.active_italic = false;
-        self.active_underline = false;
-        self.active_inverse = false;
-        self.active_hyperlink = None;
     }
 
-    fn leave_alternate_screen(&mut self) {
-        let Some(snapshot) = self.alt_saved.take() else {
-            return;
+    fn drain_term_events(&mut self) {
+        let drained: Vec<AlacEvent> = match self.events.lock() {
+            Ok(mut guard) => guard.drain(..).collect(),
+            Err(_) => return,
         };
-        self.selection = None;
-        self.cells = resize_cell_grid(&snapshot.cells, self.cols, self.rows);
-        self.cursor_row = snapshot.cursor_row.min(self.rows.saturating_sub(1));
-        self.cursor_col = snapshot.cursor_col.min(self.cols.saturating_sub(1));
-        self.saved_cursor = (
-            snapshot.saved_cursor.0.min(self.rows.saturating_sub(1)),
-            snapshot.saved_cursor.1.min(self.cols.saturating_sub(1)),
-        );
-        let max_row = self.rows.saturating_sub(1);
-        let top = snapshot.scroll_top.min(max_row);
-        let bot = snapshot.scroll_bottom.min(max_row);
-        if top < bot {
-            self.scroll_top = top;
-            self.scroll_bottom = bot;
-        } else {
-            self.scroll_top = 0;
-            self.scroll_bottom = max_row;
-        }
-        self.active_fg = snapshot.active_fg;
-        self.active_bg = snapshot.active_bg;
-        self.active_bold = snapshot.active_bold;
-        self.active_italic = snapshot.active_italic;
-        self.active_underline = snapshot.active_underline;
-        self.active_inverse = snapshot.active_inverse;
-        self.active_hyperlink = snapshot.active_hyperlink;
-        self.scroll_offset = snapshot.scroll_offset.min(self.scrollback_cells.len());
-    }
-
-    fn execute_dec_private_mode(&mut self, dec_params: &str, enable: bool) {
-        for part in dec_params.split(';') {
-            let Ok(mode) = part.parse::<u16>() else {
-                continue;
-            };
-            match mode {
-                25 => self.cursor_visible = enable,
-                47 | 1047 | 1049 => {
-                    if enable {
-                        self.enter_alternate_screen();
-                    } else {
-                        self.leave_alternate_screen();
-                    }
+        for event in drained {
+            match event {
+                AlacEvent::PtyWrite(text) => {
+                    self.push_pty_reply(text.as_bytes());
                 }
-                1000 => self.mouse_x10 = enable,
-                1006 => self.mouse_sgr = enable,
-                2004 => self.bracketed_paste = enable,
-                _ => {}
+                AlacEvent::ColorRequest(index, formatter) => {
+                    let rgb = self.palette.resolve_index(index, self.term.colors());
+                    let reply = formatter(rgb);
+                    self.push_pty_reply(reply.as_bytes());
+                }
+                AlacEvent::TextAreaSizeRequest(formatter) => {
+                    let ws = AlacWindowSize {
+                        num_lines: self.rows,
+                        num_cols: self.cols,
+                        cell_width: TERM_CELL_WIDTH.round() as u16,
+                        cell_height: TERM_LINE_HEIGHT.round() as u16,
+                    };
+                    let reply = formatter(ws);
+                    self.push_pty_reply(reply.as_bytes());
+                }
+                AlacEvent::Title(title) => {
+                    self.title = Some(title);
+                }
+                AlacEvent::ResetTitle => {
+                    self.title = None;
+                }
+                AlacEvent::Bell => {
+                    self.bell_count = self.bell_count.saturating_add(1);
+                }
+                AlacEvent::ClipboardStore(_ty, text) => {
+                    self.pending_clipboard_store = Some(text);
+                }
+                AlacEvent::MouseCursorDirty
+                | AlacEvent::ClipboardLoad(_, _)
+                | AlacEvent::CursorBlinkingChange
+                | AlacEvent::Wakeup
+                | AlacEvent::Exit
+                | AlacEvent::ChildExit(_) => {}
             }
         }
     }
 
-    fn push_evicted_to_scrollback(&mut self, mut evicted: Vec<TerminalCell>) {
-        let raw_text: String = evicted
-            .iter()
-            .filter(|c| !c.wide_continuation)
-            .map(|c| c.ch)
-            .collect();
-        let text = raw_text.trim_end().to_owned();
-        let trimmed_len = evicted
-            .iter()
-            .rposition(|c| *c != TerminalCell::default())
-            .map_or(0, |idx| idx + 1);
-        evicted.truncate(trimmed_len);
-        let line_bytes = text.len()
-            + evicted
-                .len()
-                .saturating_mul(std::mem::size_of::<TerminalCell>());
-        self.scrollback.push_back(text);
-        self.scrollback_cells.push_back(evicted);
-        self.scrollback_bytes = self.scrollback_bytes.saturating_add(line_bytes);
-        while self.scrollback.len() > MAX_VIEWER_SCROLLBACK_LINES
-            || (self.scrollback_bytes > MAX_VIEWER_SCROLLBACK_BYTES && self.scrollback.len() > 1)
-        {
-            let dropped_text = self.scrollback.pop_front();
-            let dropped_cells = self.scrollback_cells.pop_front();
-            let dropped_bytes = dropped_text.map_or(0, |s| s.len())
-                + dropped_cells.map_or(0, |v| {
-                    v.len().saturating_mul(std::mem::size_of::<TerminalCell>())
-                });
-            self.scrollback_bytes = self.scrollback_bytes.saturating_sub(dropped_bytes);
-            self.shift_selection_on_top_evict();
-        }
-        if self.scroll_offset > 0 {
-            self.scroll_offset = self
-                .scroll_offset
-                .saturating_add(1)
-                .min(self.scrollback_cells.len());
-        }
-    }
-
-    fn scroll_region_up(&mut self, top: u16, bottom: u16, count: usize, push_scrollback: bool) {
-        let max_row = self.rows.saturating_sub(1);
-        let t = usize::from(top.min(max_row));
-        let b = usize::from(bottom.min(max_row));
-        if t > b || count == 0 || self.cells.is_empty() {
-            return;
-        }
-        let region_h = b - t + 1;
-        let steps = count.min(region_h);
-        let full_screen = t == 0 && b == usize::from(max_row);
-        let cols = usize::from(self.cols);
-        for _ in 0..steps {
-            let evicted = self.cells.remove(t);
-            if full_screen {
-                if self.in_alternate_screen() || !push_scrollback {
-                    self.shift_selection_on_top_evict();
-                } else {
-                    self.push_evicted_to_scrollback(evicted);
-                }
-            }
-            self.cells.insert(b, vec![TerminalCell::default(); cols]);
-        }
-    }
-
-    fn scroll_region_down(&mut self, top: u16, bottom: u16, count: usize) {
-        let max_row = self.rows.saturating_sub(1);
-        let t = usize::from(top.min(max_row));
-        let b = usize::from(bottom.min(max_row));
-        if t > b || count == 0 || self.cells.is_empty() {
-            return;
-        }
-        let region_h = b - t + 1;
-        let steps = count.min(region_h);
-        let cols = usize::from(self.cols);
-        for _ in 0..steps {
-            let _ = self.cells.remove(b);
-            self.cells.insert(t, vec![TerminalCell::default(); cols]);
-        }
-    }
-
-    fn line_feed(&mut self) {
-        if self.cursor_row == self.scroll_bottom {
-            self.scroll_region_up(self.scroll_top, self.scroll_bottom, 1, true);
-        } else if self.cursor_row + 1 < self.rows {
-            self.cursor_row += 1;
-        }
-    }
-
-    fn reverse_index(&mut self) {
-        if self.cursor_row == self.scroll_top {
-            self.scroll_region_down(self.scroll_top, self.scroll_bottom, 1);
-        } else {
-            self.cursor_row = self.cursor_row.saturating_sub(1);
-        }
-    }
-
-    fn intern_hyperlink(&mut self, uri: String) -> Option<NonZeroU32> {
-        if let Some(pos) = self.hyperlinks.iter().position(|existing| existing == &uri) {
+    fn intern_hyperlink(&mut self, uri: &str) -> Option<NonZeroU32> {
+        if let Some(pos) = self.hyperlinks.iter().position(|existing| existing == uri) {
             return u32::try_from(pos + 1).ok().and_then(NonZeroU32::new);
         }
         if self.hyperlinks.len() >= MAX_HYPERLINKS {
             return None;
         }
-        self.hyperlinks.push(uri);
+        self.hyperlinks.push(uri.to_owned());
         u32::try_from(self.hyperlinks.len())
             .ok()
             .and_then(NonZeroU32::new)
     }
 
-    fn execute_osc(&mut self, payload: &str) {
-        if let Some(rest) = payload
-            .strip_prefix("0;")
-            .or_else(|| payload.strip_prefix("2;"))
-        {
-            self.title = Some(rest.to_owned());
-        } else if let Some(rest) = payload.strip_prefix("7;") {
-            if let Some(path) = parse_osc7_cwd(rest) {
-                self.cwd_host = rest[7..].split('/').next().unwrap_or_default().into();
-                self.cwd = Some(path);
-            }
-        } else if let Some(rest) = payload.strip_prefix("8;") {
-            if let Some((_params, uri)) = rest.split_once(';') {
-                if uri.is_empty() {
-                    self.active_hyperlink = None;
-                } else if let Some(validated) = validate_hyperlink_uri(uri) {
-                    self.active_hyperlink = self.intern_hyperlink(validated);
-                } else {
-                    // Fail closed on disallowed schemes or unsafe characters.
-                    self.active_hyperlink = None;
-                }
-            }
-        } else if let Some(sig) = parse_osc_agent_payload(payload) {
-            self.osc_agent_signal = Some(sig);
+    fn convert_cell(&self, cell: &AlacCell, hyperlink_id: Option<NonZeroU32>) -> TerminalCell {
+        let flags = cell.flags;
+        let is_dim_named = matches!(
+            cell.fg,
+            AlacColor::Named(
+                NamedColor::DimBlack
+                    | NamedColor::DimRed
+                    | NamedColor::DimGreen
+                    | NamedColor::DimYellow
+                    | NamedColor::DimBlue
+                    | NamedColor::DimMagenta
+                    | NamedColor::DimCyan
+                    | NamedColor::DimWhite
+                    | NamedColor::DimForeground
+            )
+        );
+        TerminalCell {
+            ch: cell.c,
+            fg: alac_color_to_terminal_color(cell.fg, false),
+            bg: alac_color_to_terminal_color(cell.bg, true),
+            bold: flags.contains(AlacFlags::BOLD),
+            dim: flags.contains(AlacFlags::DIM) || is_dim_named,
+            italic: flags.contains(AlacFlags::ITALIC),
+            underline: flags.intersects(AlacFlags::ALL_UNDERLINES),
+            strikethrough: flags.contains(AlacFlags::STRIKEOUT),
+            hidden: flags.contains(AlacFlags::HIDDEN),
+            inverse: flags.contains(AlacFlags::INVERSE),
+            wide_continuation: flags
+                .intersects(AlacFlags::WIDE_CHAR_SPACER | AlacFlags::LEADING_WIDE_CHAR_SPACER),
+            soft_wrap: flags.contains(AlacFlags::WRAPLINE),
+            hyperlink_id,
         }
     }
 
-    fn execute_csi(&mut self, raw_params: &str, cmd: char) {
-        if let Some(dec_params) = raw_params.strip_prefix('?') {
-            if matches!(cmd, 'h' | 'l') {
-                self.execute_dec_private_mode(dec_params, cmd == 'h');
-            }
-            return;
+    fn sync_viewport_cache(&mut self) {
+        let rows = usize::from(self.rows);
+        let cols = usize::from(self.cols);
+        let offset = if self.in_alternate_screen() {
+            0
+        } else {
+            self.term.grid().display_offset()
+        };
+        // Rebuild the visible hyperlink intern table per viewport sync so long sessions
+        // with >1,024 distinct historical URIs never permanently saturate.
+        self.hyperlinks.clear();
+        if self.viewport_cache.len() != rows {
+            self.viewport_cache
+                .resize_with(rows, || vec![TerminalCell::default(); cols]);
         }
-        // Ignore secondary DA / non-DEC private prefixes (`>`, `<`, `=`) in standard CSI.
-        if raw_params.starts_with(['>', '<', '=']) {
-            return;
-        }
-        let nums: Vec<Option<u16>> = raw_params
-            .split(';')
-            .map(|part| {
-                if part.is_empty() {
-                    Some(0)
-                } else {
-                    part.parse::<u16>().ok()
+        let mut uris_to_intern: Vec<(usize, usize, String)> = Vec::new();
+        for vis_row in 0..rows {
+            let line = Line(vis_row as i32 - offset as i32);
+            let grid_row = &self.term.grid()[line];
+            let row_len = cols.min(grid_row.len());
+            for c in 0..row_len {
+                let cell = &grid_row[Column(c)];
+                if let Some(link) = cell.hyperlink() {
+                    uris_to_intern.push((vis_row, c, link.uri().to_owned()));
                 }
-            })
-            .collect();
-        let p0 = nums.first().and_then(|v| *v).unwrap_or(0);
-        let p1 = nums.get(1).and_then(|v| *v).unwrap_or(0);
+                let converted = self.convert_cell(cell, None);
+                if let Some(out_row) = self.viewport_cache.get_mut(vis_row) {
+                    if out_row.len() != cols {
+                        out_row.resize(cols, TerminalCell::default());
+                    }
+                    if let Some(slot) = out_row.get_mut(c) {
+                        *slot = converted;
+                    }
+                }
+            }
+            if row_len < cols {
+                if let Some(out_row) = self.viewport_cache.get_mut(vis_row) {
+                    if out_row.len() != cols {
+                        out_row.resize(cols, TerminalCell::default());
+                    }
+                    for slot in out_row.iter_mut().skip(row_len) {
+                        *slot = TerminalCell::default();
+                    }
+                }
+            }
+        }
+        for (r, c, uri) in uris_to_intern {
+            if let Some(id) = self.intern_hyperlink(&uri) {
+                if let Some(cell) = self.viewport_cache.get_mut(r).and_then(|row| row.get_mut(c)) {
+                    cell.hyperlink_id = Some(id);
+                }
+            }
+        }
+    }
 
-        match cmd {
-            'A' => self.cursor_row = self.cursor_row.saturating_sub(p0.max(1)),
-            'B' => {
-                self.cursor_row = self
-                    .cursor_row
-                    .saturating_add(p0.max(1))
-                    .min(self.rows.saturating_sub(1));
-            }
-            'C' => {
-                self.cursor_col = self
-                    .cursor_col
-                    .saturating_add(p0.max(1))
-                    .min(self.cols.saturating_sub(1));
-            }
-            'D' => self.cursor_col = self.cursor_col.saturating_sub(p0.max(1)),
-            'G' => {
-                self.cursor_col = p0.saturating_sub(1).min(self.cols.saturating_sub(1));
-            }
-            'H' | 'f' => {
-                self.cursor_row = p0.saturating_sub(1).min(self.rows.saturating_sub(1));
-                self.cursor_col = p1.saturating_sub(1).min(self.cols.saturating_sub(1));
-            }
-            'J' => match p0 {
-                2 => {
-                    self.selection = None;
-                    for row in &mut self.cells {
-                        for cell in row {
-                            *cell = TerminalCell::default();
-                        }
-                    }
+    fn format_grid_line_text(&self, line: Line) -> String {
+        self.format_grid_line_range(line, usize::from(self.cols))
+            .trim_end()
+            .to_owned()
+    }
+
+    fn sync_caches(&mut self, force_full_scrollback: bool) {
+        self.sync_viewport_cache();
+        if !self.in_alternate_screen() {
+            let history = self.term.grid().history_size();
+            let cols = usize::from(self.cols);
+            self.scrollback_bytes = history
+                .saturating_mul(cols.max(MIN_COLUMNS))
+                .saturating_mul(std::mem::size_of::<AlacCell>());
+            let prev_len = self.scrollback_cache.len();
+            if force_full_scrollback || history < prev_len {
+                let mut next_sb = VecDeque::with_capacity(history);
+                for idx in 0..history {
+                    let line = Line(idx as i32 - history as i32);
+                    next_sb.push_back(self.format_grid_line_text(line));
                 }
-                0 => {
-                    let r0 = usize::from(self.cursor_row);
-                    let c0 = usize::from(self.cursor_col);
-                    if let Some(row) = self.cells.get_mut(r0) {
-                        for cell in row.iter_mut().skip(c0) {
-                            *cell = TerminalCell::default();
-                        }
-                    }
-                    for row in self.cells.iter_mut().skip(r0 + 1) {
-                        for cell in row {
-                            *cell = TerminalCell::default();
-                        }
-                    }
+                self.scrollback_cache = next_sb;
+            } else if history > prev_len {
+                let delta = history - prev_len;
+                for offset in (1..=delta).rev() {
+                    let line = Line(-(offset as i32));
+                    self.scrollback_cache
+                        .push_back(self.format_grid_line_text(line));
                 }
-                _ => {}
-            },
-            'K' => {
-                let r0 = usize::from(self.cursor_row);
-                let c0 = usize::from(self.cursor_col);
-                if let Some(row) = self.cells.get_mut(r0) {
-                    match p0 {
-                        0 => {
-                            for cell in row.iter_mut().skip(c0) {
-                                *cell = TerminalCell::default();
-                            }
-                        }
-                        1 => {
-                            for cell in row.iter_mut().take(c0 + 1) {
-                                *cell = TerminalCell::default();
-                            }
-                        }
-                        2 => {
-                            for cell in row.iter_mut() {
-                                *cell = TerminalCell::default();
-                            }
-                        }
-                        _ => {}
+            } else if history > 0 {
+                // At scrollback cap, refresh the recent tail used by status detectors.
+                let tail = history.min(8);
+                for back in 1..=tail {
+                    let line = Line(-(back as i32));
+                    let idx = history - back;
+                    let text = self.format_grid_line_text(line);
+                    if let Some(slot) = self.scrollback_cache.get_mut(idx) {
+                        *slot = text;
                     }
                 }
             }
-            'r' => {
-                // DECSTBM: 1-based inclusive top/bottom margins; empty params reset to full screen.
-                let top_1 = if p0 == 0 { 1 } else { p0 };
-                let bot_1 = if p1 == 0 { self.rows } else { p1 };
-                let max_row = self.rows.saturating_sub(1);
-                let top = top_1.saturating_sub(1).min(max_row);
-                let bot = bot_1.saturating_sub(1).min(max_row);
-                if top < bot {
-                    self.scroll_top = top;
-                    self.scroll_bottom = bot;
-                } else if p0 == 0 && p1 == 0 {
-                    self.scroll_top = 0;
-                    self.scroll_bottom = max_row;
-                }
-                self.cursor_row = 0;
-                self.cursor_col = 0;
-            }
-            'S' => {
-                // SU: Scroll Up inside active scroll region.
-                self.scroll_region_up(
-                    self.scroll_top,
-                    self.scroll_bottom,
-                    usize::from(p0.max(1)),
-                    false,
-                );
-            }
-            'T' => {
-                // SD: Scroll Down inside active scroll region.
-                self.scroll_region_down(
-                    self.scroll_top,
-                    self.scroll_bottom,
-                    usize::from(p0.max(1)),
-                );
-            }
-            'L' => {
-                // IL: Insert Lines at cursor row inside active scroll region.
-                if self.cursor_row >= self.scroll_top && self.cursor_row <= self.scroll_bottom {
-                    self.scroll_region_down(
-                        self.cursor_row,
-                        self.scroll_bottom,
-                        usize::from(p0.max(1)),
-                    );
-                }
-            }
-            'M' => {
-                // DL: Delete Lines at cursor row inside active scroll region.
-                if self.cursor_row >= self.scroll_top && self.cursor_row <= self.scroll_bottom {
-                    self.scroll_region_up(
-                        self.cursor_row,
-                        self.scroll_bottom,
-                        usize::from(p0.max(1)),
-                        false,
-                    );
-                }
-            }
-            's' => self.saved_cursor = (self.cursor_row, self.cursor_col),
-            'u' => {
-                self.cursor_row = self.saved_cursor.0.min(self.rows.saturating_sub(1));
-                self.cursor_col = self.saved_cursor.1.min(self.cols.saturating_sub(1));
-            }
-            'm' => {
-                let mut idx = 0usize;
-                while idx < nums.len() {
-                    let Some(code) = nums[idx] else {
-                        idx += 1;
-                        continue;
-                    };
-                    match code {
-                        0 => {
-                            self.active_fg = None;
-                            self.active_bg = None;
-                            self.active_bold = false;
-                            self.active_italic = false;
-                            self.active_underline = false;
-                            self.active_inverse = false;
-                        }
-                        1 => self.active_bold = true,
-                        3 => self.active_italic = true,
-                        4 => self.active_underline = true,
-                        7 => self.active_inverse = true,
-                        22 => self.active_bold = false,
-                        23 => self.active_italic = false,
-                        24 => self.active_underline = false,
-                        27 => self.active_inverse = false,
-                        30..=37 => {
-                            self.active_fg = Some(TerminalColor::Indexed((code - 30) as u8));
-                        }
-                        90..=97 => {
-                            self.active_fg = Some(TerminalColor::Indexed((code - 90 + 8) as u8));
-                        }
-                        38 | 48 => {
-                            // Consume 256-color (`5;N`) or 24-bit truecolor (`2;R;G;B`) sub-params
-                            // so channel values (or unsupported sub-modes) never execute as SGR commands.
-                            let mode = nums.get(idx + 1).copied().flatten();
-                            match mode {
-                                Some(5) => {
-                                    if let Some(color_idx) = nums.get(idx + 2).copied().flatten() {
-                                        let color =
-                                            TerminalColor::Indexed(color_idx.min(255) as u8);
-                                        if code == 38 {
-                                            self.active_fg = Some(color);
-                                        } else {
-                                            self.active_bg = Some(color);
-                                        }
-                                    }
-                                    idx += 3;
-                                    continue;
-                                }
-                                Some(2) => {
-                                    if let (Some(r), Some(g), Some(b)) = (
-                                        nums.get(idx + 2).copied().flatten(),
-                                        nums.get(idx + 3).copied().flatten(),
-                                        nums.get(idx + 4).copied().flatten(),
-                                    ) {
-                                        let color = TerminalColor::Rgb(
-                                            r.min(255) as u8,
-                                            g.min(255) as u8,
-                                            b.min(255) as u8,
-                                        );
-                                        if code == 38 {
-                                            self.active_fg = Some(color);
-                                        } else {
-                                            self.active_bg = Some(color);
-                                        }
-                                    }
-                                    idx += 5;
-                                    continue;
-                                }
-                                _ => break,
-                            }
-                        }
-                        39 => self.active_fg = None,
-                        40..=47 => {
-                            self.active_bg = Some(TerminalColor::Indexed((code - 40) as u8));
-                        }
-                        100..=107 => {
-                            self.active_bg = Some(TerminalColor::Indexed((code - 100 + 8) as u8));
-                        }
-                        49 => self.active_bg = None,
-                        _ => {}
-                    }
-                    idx += 1;
-                }
-            }
-            _ => {}
         }
     }
 }
@@ -1726,6 +1791,7 @@ pub struct PtyStreamTerminal {
     session_name: String,
     screen: Vt100Screen,
     stream: Option<UnixStream>,
+    outbound_queue: VecDeque<u8>,
     link_state: SessionLinkState,
     last_resize: Option<ResizeRequest>,
     telemetry: TelemetryStripData,
@@ -1749,6 +1815,7 @@ impl PtyStreamTerminal {
             session_id,
             screen,
             stream: None,
+            outbound_queue: VecDeque::new(),
             link_state: SessionLinkState::Connected,
             last_resize: None,
             telemetry: TelemetryStripData::default(),
@@ -1770,6 +1837,7 @@ impl PtyStreamTerminal {
             session_id,
             screen,
             stream: None,
+            outbound_queue: VecDeque::new(),
             link_state: SessionLinkState::Connected,
             last_resize: None,
             telemetry: TelemetryStripData::default(),
@@ -1787,6 +1855,7 @@ impl PtyStreamTerminal {
             session_id,
             screen: Vt100Screen::default_80x24(),
             stream: None,
+            outbound_queue: VecDeque::new(),
             link_state: SessionLinkState::Connected,
             last_resize: None,
             telemetry: TelemetryStripData::default(),
@@ -1806,6 +1875,7 @@ impl PtyStreamTerminal {
             session_id,
             screen: Vt100Screen::new(cols, rows)?,
             stream: None,
+            outbound_queue: VecDeque::new(),
             link_state: SessionLinkState::Connected,
             last_resize: None,
             telemetry: TelemetryStripData::default(),
@@ -1845,15 +1915,36 @@ impl PtyStreamTerminal {
     pub fn attach_stream(&mut self, stream: UnixStream) -> Result<(), TerminalError> {
         stream.set_nonblocking(true)?;
         self.stream = Some(stream);
+        self.outbound_queue.clear();
         self.link_state = SessionLinkState::Connected;
-        self.screen = Vt100Screen::new(self.screen.cols(), self.screen.rows())?;
+        let palette = self.screen.palette;
+        let mut fresh = Vt100Screen::new(self.screen.cols(), self.screen.rows())?;
+        fresh.palette = palette;
+        self.screen = fresh;
         Ok(())
     }
 
     pub fn detach_stream(&mut self) {
         self.stream = None;
+        self.outbound_queue.clear();
         self.link_state = SessionLinkState::Disconnected;
         self.screen.clear_selection();
+    }
+
+    /// Updates the RGB palette used by OSC 10/11/12/4 terminal color queries.
+    pub fn set_theme_colors(&mut self, theme: &ResolvedTheme) {
+        self.screen.set_theme_colors(theme);
+    }
+
+    /// Drains the latest OSC 52 clipboard payload emitted by the terminal application, if any.
+    pub fn take_pending_clipboard_store(&mut self) -> Option<String> {
+        self.screen.take_pending_clipboard_store()
+    }
+
+    /// Number of queued outbound bytes waiting for socket writability (e.g. during large pastes).
+    #[must_use]
+    pub fn pending_outbound_len(&self) -> usize {
+        self.outbound_queue.len()
     }
 
     #[must_use]
@@ -1913,7 +2004,7 @@ impl PtyStreamTerminal {
     }
 
     #[must_use]
-    pub const fn scroll_offset(&self) -> usize {
+    pub fn scroll_offset(&self) -> usize {
         self.screen.scroll_offset()
     }
 
@@ -1932,7 +2023,7 @@ impl PtyStreamTerminal {
 
     /// Returns `true` when DEC bracketed paste mode (`?2004h`) is enabled on this PTY.
     #[must_use]
-    pub const fn bracketed_paste(&self) -> bool {
+    pub fn bracketed_paste(&self) -> bool {
         self.screen.bracketed_paste()
     }
 
@@ -2013,7 +2104,7 @@ impl PtyStreamTerminal {
         Some((abs_row, col))
     }
 
-    /// Encodes a pointer or scroll event over `pane` into VT100 mouse bytes when `?1000h` is active.
+    /// Encodes a pointer or scroll event over `pane` into VT100 mouse bytes when mouse reporting is active.
     #[must_use]
     pub fn encode_viewport_mouse(
         &self,
@@ -2022,27 +2113,61 @@ impl PtyStreamTerminal {
         button: TerminalMouseButton,
         action: TerminalMouseAction,
     ) -> Option<Vec<u8>> {
+        self.encode_viewport_mouse_with_mods(
+            pane,
+            pt,
+            button,
+            action,
+            TerminalModifiers::default(),
+        )
+    }
+
+    /// Encodes a pointer, drag, hover, or scroll event with modifier bits (`Shift`/`Alt`/`Ctrl`).
+    #[must_use]
+    pub fn encode_viewport_mouse_with_mods(
+        &self,
+        pane: Rect,
+        pt: (f64, f64),
+        button: TerminalMouseButton,
+        action: TerminalMouseAction,
+        mods: TerminalModifiers,
+    ) -> Option<Vec<u8>> {
         if !self.screen.mouse_reporting_enabled() {
             return None;
         }
         let (vis_row, col) = self.viewport_point_to_grid_cell(pane, pt)?;
-        self.screen.encode_mouse_event(button, action, col, vis_row)
+        self.screen
+            .encode_mouse_event_with_mods(button, action, mods, col, vis_row)
     }
 
-    /// Writes interactive user keystrokes directly to the attached non-blocking `stream.open` `socketpair`.
-    pub fn send_input(&mut self, bytes: &[u8]) -> Result<usize, TerminalError> {
+    fn enqueue_screen_pty_replies(&mut self) {
+        if self.screen.has_pending_pty_writes() {
+            let replies = self.screen.take_pending_pty_writes();
+            self.outbound_queue.extend(replies);
+        }
+    }
+
+    /// Drains as many queued outbound bytes as the non-blocking PTY socket accepts without
+    /// ever dropping unwritten bytes on `WouldBlock`.
+    pub fn flush_outbound(&mut self) -> Result<usize, TerminalError> {
         if self.stream.is_none() {
-            return Err(TerminalError::NotAttached);
+            return if self.outbound_queue.is_empty() {
+                Ok(0)
+            } else {
+                Err(TerminalError::NotAttached)
+            };
         }
-        if bytes.is_empty() {
-            return Ok(0);
-        }
-        let mut written = 0usize;
+        let mut flushed = 0usize;
         let mut disconnect = false;
         let mut write_err = None;
         if let Some(ref mut stream) = self.stream {
-            while written < bytes.len() {
-                match stream.write(&bytes[written..]) {
+            while !self.outbound_queue.is_empty() {
+                let (head, _) = self.outbound_queue.as_slices();
+                if head.is_empty() {
+                    self.outbound_queue.make_contiguous();
+                    continue;
+                }
+                match stream.write(head) {
                     Ok(0) => {
                         disconnect = true;
                         write_err = Some(io::Error::new(
@@ -2051,7 +2176,10 @@ impl PtyStreamTerminal {
                         ));
                         break;
                     }
-                    Ok(n) => written += n,
+                    Ok(n) => {
+                        self.outbound_queue.drain(..n);
+                        flushed = flushed.saturating_add(n);
+                    }
                     Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
                     Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
                     Err(err) => {
@@ -2069,19 +2197,45 @@ impl PtyStreamTerminal {
         }
         if disconnect {
             self.stream = None;
+            self.outbound_queue.clear();
             self.link_state = SessionLinkState::Disconnected;
         }
         if let Some(err) = write_err {
             return Err(TerminalError::Io(err));
         }
-        Ok(written)
+        Ok(flushed)
     }
 
-    /// Drains all currently readable bytes from the non-blocking `socketpair` into the VT100 grid.
+    /// Enqueues interactive user keystrokes or pastes into the non-truncating outbound PTY queue
+    /// and flushes immediately while preserving any `WouldBlock` remainder for subsequent polls.
+    pub fn send_input(&mut self, bytes: &[u8]) -> Result<usize, TerminalError> {
+        if self.stream.is_none() {
+            return Err(TerminalError::NotAttached);
+        }
+        self.enqueue_screen_pty_replies();
+        if !bytes.is_empty() {
+            self.outbound_queue.extend(bytes);
+        }
+        let _ = self.flush_outbound()?;
+        Ok(bytes.len())
+    }
+
+    /// Drains all currently readable bytes from the non-blocking `socketpair` into the VT100 grid,
+    /// flushes expired `?2026` synchronized updates, and writes back queued outbound bytes and
+    /// `Event::PtyWrite` terminal query replies.
     pub fn poll_output(&mut self) -> Result<usize, TerminalError> {
         if self.stream.is_none() {
-            return Ok(0);
+            let flushed_sync = self.screen.flush_expired_sync_update();
+            return Ok(usize::from(flushed_sync));
         }
+        self.enqueue_screen_pty_replies();
+        if !self.outbound_queue.is_empty() {
+            let _ = self.flush_outbound()?;
+            if self.stream.is_none() {
+                return Ok(0);
+            }
+        }
+
         let mut total = 0usize;
         let mut eof = false;
         let mut read_err = None;
@@ -2109,14 +2263,23 @@ impl PtyStreamTerminal {
                 }
             }
         }
+        let flushed_sync = self.screen.flush_expired_sync_update();
+
         if eof {
             self.stream = None;
+            self.outbound_queue.clear();
             self.link_state = SessionLinkState::Disconnected;
         }
         if let Some(err) = read_err {
             return Err(TerminalError::Io(err));
         }
-        Ok(total)
+        if self.stream.is_some() {
+            self.enqueue_screen_pty_replies();
+            if !self.outbound_queue.is_empty() {
+                let _ = self.flush_outbound()?;
+            }
+        }
+        Ok(total.max(usize::from(flushed_sync)))
     }
 
     /// Resizes the VT100 screen grid and records a [`ResizeRequest`] for `owo-ptyd`.
@@ -2296,8 +2459,8 @@ impl PtyStreamTerminal {
                 );
             }
             if !self.screen.in_alternate_screen() {
-                let total_sb = self.screen.scrollback_cells.len();
-                let visible_rows = self.screen.cells.len();
+                let total_sb = self.screen.scrollback_len();
+                let visible_rows = usize::from(self.screen.rows());
                 if total_sb > 0 && visible_rows > 0 && viewport_rect.height > 16.0 {
                     let top_offset = total_sb.saturating_sub(self.screen.scroll_offset());
                     let track_rect = Rect::new(
@@ -2532,56 +2695,101 @@ struct ResolvedCellStyle {
     fg: ColorRgba,
     bg: Option<ColorRgba>,
     bold: bool,
+    dim: bool,
     italic: bool,
     underline: bool,
+    strikethrough: bool,
     hyperlink_id: Option<NonZeroU32>,
 }
 
-fn blend_rgba(base: ColorRgba, tint: ColorRgba, weight: f64) -> ColorRgba {
-    let w = weight.clamp(0.0, 1.0);
-    let inv = 1.0 - w;
-    ColorRgba::rgba(
-        (f64::from(base.r) * inv + f64::from(tint.r) * w).round() as u8,
-        (f64::from(base.g) * inv + f64::from(tint.g) * w).round() as u8,
-        (f64::from(base.b) * inv + f64::from(tint.b) * w).round() as u8,
-        base.a,
-    )
+fn resolve_alac_color(
+    color: AlacColor,
+    is_bg: bool,
+    overrides: &AlacColors,
+    theme: &ResolvedTheme,
+) -> Option<ColorRgba> {
+    match color {
+        AlacColor::Spec(rgb) => Some(ColorRgba::rgb(rgb.r, rgb.g, rgb.b)),
+        AlacColor::Indexed(idx) => {
+            if let Some(rgb) = overrides[usize::from(idx)] {
+                Some(ColorRgba::rgb(rgb.r, rgb.g, rgb.b))
+            } else {
+                Some(resolve_terminal_color(TerminalColor::Indexed(idx), theme))
+            }
+        }
+        AlacColor::Named(named) => {
+            if let Some(rgb) = overrides[named] {
+                return Some(ColorRgba::rgb(rgb.r, rgb.g, rgb.b));
+            }
+            let t = &theme.tokens;
+            match named {
+                NamedColor::Foreground | NamedColor::BrightForeground | NamedColor::DimForeground => {
+                    if is_bg {
+                        Some(t.text)
+                    } else {
+                        None
+                    }
+                }
+                NamedColor::Background => {
+                    if is_bg {
+                        None
+                    } else {
+                        Some(t.term_bg)
+                    }
+                }
+                NamedColor::Cursor => Some(t.accent),
+                other => alac_color_to_terminal_color(AlacColor::Named(other), is_bg)
+                    .map(|c| resolve_terminal_color(c, theme)),
+            }
+        }
+    }
 }
 
 fn effective_cell_style(
     cell: &TerminalCell,
-    is_cursor: bool,
+    alac_cell: Option<&AlacCell>,
+    overrides: &AlacColors,
+    is_solid_block_cursor: bool,
     theme: &ResolvedTheme,
 ) -> ResolvedCellStyle {
     let t = &theme.tokens;
-    if is_cursor {
+    if is_solid_block_cursor {
         return ResolvedCellStyle {
             fg: contrast_on(t.accent),
             bg: None,
             bold: cell.bold,
+            dim: false,
             italic: cell.italic,
             underline: cell.underline,
+            strikethrough: cell.strikethrough,
             hyperlink_id: cell.hyperlink_id,
         };
     }
     let default_fg = if cell.hyperlink_id.is_some() {
         t.accent
-    } else if cell.italic {
-        blend_rgba(t.text, t.accent_2, 0.32)
     } else {
         t.text
     };
-    let base_fg = cell
-        .fg
-        .map_or(default_fg, |c| resolve_terminal_color(c, theme));
-    let base_bg = cell.bg.map(|c| resolve_terminal_color(c, theme));
+    let (base_fg, base_bg) = if let Some(ac) = alac_cell {
+        let fg = resolve_alac_color(ac.fg, false, overrides, theme).unwrap_or(default_fg);
+        let bg = resolve_alac_color(ac.bg, true, overrides, theme);
+        (fg, bg)
+    } else {
+        let fg = cell
+            .fg
+            .map_or(default_fg, |c| resolve_terminal_color(c, theme));
+        let bg = cell.bg.map(|c| resolve_terminal_color(c, theme));
+        (fg, bg)
+    };
     if cell.inverse {
         ResolvedCellStyle {
             fg: base_bg.unwrap_or(t.term_bg),
             bg: Some(base_fg),
             bold: cell.bold,
+            dim: cell.dim,
             italic: cell.italic,
             underline: cell.underline,
+            strikethrough: cell.strikethrough,
             hyperlink_id: cell.hyperlink_id,
         }
     } else {
@@ -2589,46 +2797,97 @@ fn effective_cell_style(
             fg: base_fg,
             bg: base_bg,
             bold: cell.bold,
+            dim: cell.dim,
             italic: cell.italic,
             underline: cell.underline,
+            strikethrough: cell.strikethrough,
             hyperlink_id: cell.hyperlink_id,
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn push_cursor_quad(
     scene: &mut RenderScene,
     cursor_x: f64,
     cursor_y: f64,
+    cursor_cols: f64,
     grid_right: f64,
     grid_bottom: f64,
     accent: ColorRgba,
-    solid: bool,
+    viewport_focused: bool,
+    shape: CursorShape,
 ) {
-    if cursor_x + TERM_CELL_WIDTH <= grid_right && cursor_y + TERM_LINE_HEIGHT <= grid_bottom {
-        let quad = if solid {
-            SceneQuad::new(
+    if shape == CursorShape::Hidden {
+        return;
+    }
+    let cursor_w = (TERM_CELL_WIDTH * cursor_cols).min((grid_right - cursor_x).max(0.0));
+    if cursor_x + TERM_CELL_WIDTH <= grid_right
+        && cursor_w > 0.0
+        && cursor_y + TERM_LINE_HEIGHT <= grid_bottom
+    {
+        let effective_shape = if !viewport_focused && shape == CursorShape::Block {
+            CursorShape::HollowBlock
+        } else {
+            shape
+        };
+        let quad = match effective_shape {
+            CursorShape::Block => SceneQuad::new(
                 "terminal_cursor",
                 "decoration",
                 cursor_x,
                 cursor_y,
-                TERM_CELL_WIDTH,
+                cursor_w,
                 TERM_LINE_HEIGHT,
                 accent,
             )
-            .with_z_layer(Z_PANEL)
-        } else {
-            SceneQuad::new(
+            .with_z_layer(Z_PANEL),
+            CursorShape::HollowBlock => SceneQuad::new(
                 "terminal_cursor",
                 "decoration",
                 cursor_x,
                 cursor_y,
-                TERM_CELL_WIDTH,
+                cursor_w,
                 TERM_LINE_HEIGHT,
                 ColorRgba::rgba(0, 0, 0, 0),
             )
             .with_border(accent, 1.5)
-            .with_z_layer(Z_PANEL)
+            .with_z_layer(Z_PANEL),
+            CursorShape::Beam => {
+                let color = if viewport_focused {
+                    accent
+                } else {
+                    ColorRgba::rgba(accent.r, accent.g, accent.b, 140)
+                };
+                SceneQuad::new(
+                    "terminal_cursor",
+                    "decoration",
+                    cursor_x,
+                    cursor_y,
+                    2.0,
+                    TERM_LINE_HEIGHT,
+                    color,
+                )
+                .with_z_layer(Z_PANEL)
+            }
+            CursorShape::Underline => {
+                let color = if viewport_focused {
+                    accent
+                } else {
+                    ColorRgba::rgba(accent.r, accent.g, accent.b, 140)
+                };
+                SceneQuad::new(
+                    "terminal_cursor",
+                    "decoration",
+                    cursor_x,
+                    cursor_y + TERM_LINE_HEIGHT - 2.0,
+                    cursor_w,
+                    2.0,
+                    color,
+                )
+                .with_z_layer(Z_PANEL)
+            }
+            CursorShape::Hidden => return,
         };
         scene.push_quad(quad);
     }
@@ -2663,7 +2922,10 @@ fn append_vt100_grid(
     let cur_row = raw_row.min(screen.rows().saturating_sub(1));
     let cur_col = raw_col.min(screen.cols().saturating_sub(1));
     let live_cursor = screen.scroll_offset() == 0;
-    let show_cursor = live_cursor && screen.cursor_visible();
+    let cursor_shape = screen.cursor_shape();
+    let show_cursor = live_cursor && screen.cursor_visible() && cursor_shape != CursorShape::Hidden;
+    let solid_block_cursor = viewport_focused && cursor_shape == CursorShape::Block;
+    let term_colors = screen.term_colors();
 
     let is_empty_buffer = live_cursor
         && !screen.in_alternate_screen()
@@ -2675,8 +2937,10 @@ fn append_vt100_grid(
                         && c.fg.is_none()
                         && c.bg.is_none()
                         && !c.bold
+                        && !c.dim
                         && !c.italic
                         && !c.underline
+                        && !c.strikethrough
                         && !c.inverse
                         && c.hyperlink_id.is_none()
                 })
@@ -2703,10 +2967,12 @@ fn append_vt100_grid(
                 scene,
                 grid_x,
                 grid_y + TERM_LINE_HEIGHT,
+                1.0,
                 grid_right,
                 grid_bottom,
                 t.accent,
                 viewport_focused,
+                cursor_shape,
             );
         }
         return;
@@ -2726,6 +2992,9 @@ fn append_vt100_grid(
 
         let is_cursor_row = show_cursor && row_idx == usize::from(cur_row);
         let cursor_col_idx = usize::from(cur_col);
+        let cursor_is_wide = is_cursor_row
+            && cursor_col_idx + 1 < row_cells.len()
+            && row_cells[cursor_col_idx + 1].wide_continuation;
         let last_non_trivial = row_cells
             .iter()
             .rposition(|c| {
@@ -2733,6 +3002,7 @@ fn append_vt100_grid(
                     || c.bg.is_some()
                     || c.inverse
                     || c.underline
+                    || c.strikethrough
                     || c.wide_continuation
                     || c.hyperlink_id.is_some()
             })
@@ -2740,36 +3010,56 @@ fn append_vt100_grid(
 
         let mut col = 0usize;
         while col < last_non_trivial {
+            // Never start a text run on an orphaned wide continuation spacer.
+            if row_cells[col].wide_continuation {
+                col += 1;
+                continue;
+            }
             let run_x = grid_x + (col as f64) * TERM_CELL_WIDTH;
             if run_x >= grid_right {
                 break;
             }
-            let first_cursor = viewport_focused && is_cursor_row && col == cursor_col_idx;
-            let style = effective_cell_style(&row_cells[col], first_cursor, theme);
+            let first_cursor = solid_block_cursor
+                && is_cursor_row
+                && (col == cursor_col_idx || (cursor_is_wide && col == cursor_col_idx + 1));
+            let first_alac = screen.viewport_alac_cell(row_idx, col);
+            let style = effective_cell_style(
+                &row_cells[col],
+                first_alac,
+                term_colors,
+                first_cursor,
+                theme,
+            );
             let mut text = String::new();
             let mut fallback_quad_cols: Vec<(usize, char)> = Vec::new();
             let start_col = col;
-            let mut break_after_wide = false;
 
             while col < last_non_trivial {
                 let cell_x = grid_x + (col as f64) * TERM_CELL_WIDTH;
                 if cell_x >= grid_right {
                     break;
                 }
-                let is_cur = viewport_focused && is_cursor_row && col == cursor_col_idx;
+                let is_cur = solid_block_cursor
+                    && is_cursor_row
+                    && (col == cursor_col_idx || (cursor_is_wide && col == cursor_col_idx + 1));
                 let cell = &row_cells[col];
-                if col > start_col && effective_cell_style(cell, is_cur, theme) != style {
+                let alac_cell = screen.viewport_alac_cell(row_idx, col);
+                if col > start_col
+                    && effective_cell_style(cell, alac_cell, term_colors, is_cur, theme) != style
+                {
                     break;
                 }
                 if cell.wide_continuation {
                     col += 1;
-                    if break_after_wide {
-                        break;
-                    }
                     continue;
                 }
-                if break_after_wide {
-                    break;
+                if cell.hidden {
+                    text.push(' ');
+                    if col + 1 < row_cells.len() && row_cells[col + 1].wide_continuation {
+                        text.push(' ');
+                    }
+                    col += 1;
+                    continue;
                 }
                 match classify_glyph_fallback(cell.ch) {
                     GlyphFallback::RenderedQuads => {
@@ -2779,8 +3069,10 @@ fn append_vt100_grid(
                     GlyphFallback::Substitute(sub) => text.push(sub),
                     GlyphFallback::Native => {
                         text.push(cell.ch);
-                        if char_display_width(cell.ch) == 2 {
-                            break_after_wide = true;
+                        if let Some(zw) = alac_cell.and_then(AlacCell::zerowidth) {
+                            for &zch in zw {
+                                text.push(zch);
+                            }
                         }
                     }
                 }
@@ -2822,37 +3114,27 @@ fn append_vt100_grid(
                 }
             }
 
-            if text.chars().any(|c| c != ' ') {
-                scene.push_text(SceneText {
-                    id: format!("term_run_{row_idx}_{start_col}"),
-                    x: run_x,
-                    y: row_y,
-                    width: (grid_right - run_x).max(1.0),
-                    height: TERM_LINE_HEIGHT,
-                    text,
-                    font_size: TERM_FONT_SIZE,
-                    bold: style.bold,
-                    color: style.fg,
-                    align: TextAlign::Left,
-                    z_layer: Z_PANEL,
-                });
-            }
-
-            if (style.underline || style.hyperlink_id.is_some()) && clipped_w > 0.0 {
-                let ul_color = if style.hyperlink_id.is_some() {
-                    t.accent
-                } else {
-                    style.fg
-                };
-                scene.push_quad(
-                    SceneQuad::new(
-                        format!("term_ul_{row_idx}_{start_col}"),
-                        "decoration",
-                        run_x,
-                        row_y + TERM_LINE_HEIGHT - 3.0,
-                        clipped_w,
-                        1.0,
-                        ul_color,
+            let has_underline = style.underline || style.hyperlink_id.is_some();
+            if text.chars().any(|c| c != ' ') || has_underline || style.strikethrough {
+                let grid_style = CellGridStyle::new(TERM_CELL_WIDTH as f32)
+                    .with_italic(style.italic)
+                    .with_dim(style.dim)
+                    .with_underline(has_underline)
+                    .with_strikethrough(style.strikethrough);
+                scene.push_text(
+                    SceneText::cell_grid(
+                        format!("term_run_{row_idx}_{start_col}"),
+                        Rect::new(
+                            run_x,
+                            row_y,
+                            clipped_w.max(1.0),
+                            TERM_LINE_HEIGHT,
+                        ),
+                        text,
+                        TERM_FONT_SIZE,
+                        style.bold,
+                        style.fg,
+                        grid_style,
                     )
                     .with_z_layer(Z_PANEL),
                 );
@@ -2918,10 +3200,12 @@ fn append_vt100_grid(
                 scene,
                 grid_x + (cursor_col_idx as f64) * TERM_CELL_WIDTH,
                 row_y,
+                if cursor_is_wide { 2.0 } else { 1.0 },
                 grid_right,
                 grid_bottom,
                 t.accent,
                 viewport_focused,
+                cursor_shape,
             );
         }
     }
@@ -3401,6 +3685,21 @@ fn contrast_on(bg: ColorRgba) -> ColorRgba {
     }
 }
 
+fn resolve_xterm_256_color(idx: u8) -> ColorRgba {
+    match idx {
+        16..=231 => {
+            let n = idx - 16;
+            let cube = |v: u8| if v == 0 { 0 } else { 55 + v * 40 };
+            ColorRgba::rgb(cube(n / 36), cube((n % 36) / 6), cube(n % 6))
+        }
+        232..=255 => {
+            let v = 8 + (idx - 232) * 10;
+            ColorRgba::rgb(v, v, v)
+        }
+        _ => ColorRgba::rgb(0x18, 0x1c, 0x24),
+    }
+}
+
 fn resolve_terminal_color(color: TerminalColor, theme: &ResolvedTheme) -> ColorRgba {
     let t = &theme.tokens;
     match color {
@@ -3422,15 +3721,7 @@ fn resolve_terminal_color(color: TerminalColor, theme: &ResolvedTheme) -> ColorR
             13 => ColorRgba::rgb(0xd8, 0xb4, 0xfe),
             14 => ColorRgba::rgb(0x67, 0xe8, 0xf9),
             15 => ColorRgba::rgb(0xff, 0xff, 0xff),
-            16..=231 => {
-                let n = idx - 16;
-                let cube = |v: u8| if v == 0 { 0 } else { 55 + v * 40 };
-                ColorRgba::rgb(cube(n / 36), cube((n % 36) / 6), cube(n % 6))
-            }
-            232..=255 => {
-                let v = 8 + (idx - 232) * 10;
-                ColorRgba::rgb(v, v, v)
-            }
+            16..=255 => resolve_xterm_256_color(idx),
         },
     }
 }
@@ -3789,10 +4080,20 @@ mod tests {
             &mut hits,
         );
 
-        // Underline quads emitted for SGR 4 and OSC-8 hyperlink.
+        // Cell-grid text runs carry underline & italic CellGridStyle flags directly.
+        let ital_run = scene.texts.iter().find(|t| t.id == "term_run_0_0");
         assert!(
-            scene.quads.iter().any(|q| q.id.starts_with("term_ul_0_5")),
-            "expected underline quad for SGR 4 run"
+            ital_run
+                .and_then(SceneText::cell_grid_style)
+                .is_some_and(|s| s.italic && !s.underline),
+            "expected CellGridStyle italic run at col 0"
+        );
+        let ulin_run = scene.texts.iter().find(|t| t.id == "term_run_0_5");
+        assert!(
+            ulin_run
+                .and_then(SceneText::cell_grid_style)
+                .is_some_and(|s| s.underline && !s.italic),
+            "expected CellGridStyle underline run for SGR 4 at col 5"
         );
         // Box-drawing and Powerline glyphs rendered via geometric fallback quads (zero tofu).
         assert!(

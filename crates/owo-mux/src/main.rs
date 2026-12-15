@@ -340,6 +340,16 @@ mod macos_window {
 
     #[repr(C)]
     #[derive(Clone, Copy)]
+    struct NSRange {
+        location: usize,
+        length: usize,
+    }
+
+    const NS_NOT_FOUND: usize = usize::MAX;
+    const RESIZE_DEBOUNCE_MS: u64 = 50;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
     struct NSRect {
         origin: NSPoint,
         size: NSSize,
@@ -352,6 +362,7 @@ mod macos_window {
         fn objc_retain(obj: NonNull<c_void>) -> Option<NonNull<c_void>>;
         fn objc_release(obj: NonNull<c_void>);
         fn objc_getClass(name: *const c_char) -> Option<NonNull<c_void>>;
+        fn objc_getProtocol(name: *const c_char) -> Option<NonNull<c_void>>;
         fn objc_allocateClassPair(
             superclass: NonNull<c_void>,
             name: *const c_char,
@@ -364,6 +375,7 @@ mod macos_window {
             imp: *const c_void,
             types: *const c_char,
         ) -> i8;
+        fn class_addProtocol(cls: NonNull<c_void>, protocol: NonNull<c_void>) -> i8;
         fn sel_registerName(name: *const c_char) -> Option<NonNull<c_void>>;
         #[cfg(test)]
         fn class_getMethodImplementation(
@@ -1050,6 +1062,12 @@ mod macos_window {
         }
     }
 
+    #[derive(Default)]
+    struct ImeCompositionState {
+        marked_text: String,
+        handled_keydown: bool,
+    }
+
     struct ActiveWindowUi {
         runtime: Arc<Mutex<MuxRuntime<SceneRasterTarget, UptimeClock, CoreAudioBackend>>>,
         surface: AppKitWindowSurface,
@@ -1059,11 +1077,13 @@ mod macos_window {
         shutdown: Arc<AtomicBool>,
         started_at: Instant,
         dirty: bool,
+        pending_resize: Option<(u16, u16, Instant)>,
         binary_watch: BinaryWatch,
         reload_target: Option<PathBuf>,
     }
 
     static ACTIVE_MUX_UI: OnceLock<Mutex<Option<ActiveWindowUi>>> = OnceLock::new();
+    static IME_STATE: OnceLock<Mutex<ImeCompositionState>> = OnceLock::new();
     static MUX_TARGET_CLS: OnceLock<Result<usize, String>> = OnceLock::new();
     static MUX_VIEW_CLS: OnceLock<Result<usize, String>> = OnceLock::new();
 
@@ -1287,12 +1307,16 @@ mod macos_window {
         let flags: usize = unsafe { msg_send!(ev, sel_flags => usize) };
         let cmd_down = (flags & NS_EVENT_MODIFIER_COMMAND) != 0;
         let shift_down = (flags & NS_EVENT_MODIFIER_SHIFT) != 0;
+        let alt_down = (flags & NS_EVENT_MODIFIER_OPTION) != 0;
+        let ctrl_down = (flags & NS_EVENT_MODIFIER_CONTROL) != 0;
 
         if let Some(slot) = ACTIVE_MUX_UI.get() {
             if let Ok(mut guard) = slot.lock() {
                 if let Some(ref mut ui) = *guard {
                     if let Ok(mut rt) = ui.runtime.lock() {
                         rt.shell_mut().set_shift_held(shift_down);
+                        rt.shell_mut().set_alt_held(alt_down);
+                        rt.shell_mut().set_ctrl_held(ctrl_down);
                         if rt.shell().cmd_held() != cmd_down {
                             rt.shell_mut().set_cmd_held(cmd_down);
                             if let Err(err) = rt.render_window_frame(&mut ui.surface) {
@@ -1304,6 +1328,249 @@ mod macos_window {
                 }
             }
         }
+    }
+
+    fn sync_shell_modifiers_from_event(ev: NonNull<c_void>) {
+        if let Ok(sel_flags) = get_sel(c"modifierFlags") {
+            // SAFETY: Valid `NSEvent*` on main thread.
+            let flags: usize = unsafe { msg_send!(ev, sel_flags => usize) };
+            let cmd_down = (flags & NS_EVENT_MODIFIER_COMMAND) != 0;
+            let shift_down = (flags & NS_EVENT_MODIFIER_SHIFT) != 0;
+            let alt_down = (flags & NS_EVENT_MODIFIER_OPTION) != 0;
+            let ctrl_down = (flags & NS_EVENT_MODIFIER_CONTROL) != 0;
+            if let Some(slot) = ACTIVE_MUX_UI.get() {
+                if let Ok(mut guard) = slot.lock() {
+                    if let Some(ref mut ui) = *guard {
+                        if let Ok(mut rt) = ui.runtime.lock() {
+                            rt.shell_mut().set_cmd_held(cmd_down);
+                            rt.shell_mut().set_shift_held(shift_down);
+                            rt.shell_mut().set_alt_held(alt_down);
+                            rt.shell_mut().set_ctrl_held(ctrl_down);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    pub(super) fn macos_special_key_name(key_code: u16) -> Option<&'static str> {
+        match key_code {
+            36 | 76 => Some("Enter"),
+            48 => Some("Tab"),
+            51 => Some("Backspace"),
+            53 => Some("Escape"),
+            96 => Some("F5"),
+            97 => Some("F6"),
+            98 => Some("F7"),
+            99 => Some("F3"),
+            100 => Some("F8"),
+            101 => Some("F9"),
+            103 => Some("F11"),
+            109 => Some("F10"),
+            111 => Some("F12"),
+            114 => Some("Insert"),
+            115 => Some("Home"),
+            116 => Some("PageUp"),
+            117 => Some("Delete"),
+            118 => Some("F4"),
+            119 => Some("End"),
+            120 => Some("F2"),
+            121 => Some("PageDown"),
+            122 => Some("F1"),
+            123 => Some("ArrowLeft"),
+            124 => Some("ArrowRight"),
+            125 => Some("ArrowDown"),
+            126 => Some("ArrowUp"),
+            _ => None,
+        }
+    }
+
+    fn is_terminal_pty_focused() -> bool {
+        ACTIVE_MUX_UI.get().is_some_and(|slot| {
+            slot.lock().ok().is_some_and(|guard| {
+                guard.as_ref().is_some_and(|ui| {
+                    ui.runtime.lock().ok().is_some_and(|rt| {
+                        rt.shell().terminal().is_attached()
+                            && rt.shell().terminal_viewport_focused()
+                    })
+                })
+            })
+        })
+    }
+
+    fn extract_ime_string(obj: Option<NonNull<c_void>>) -> Option<String> {
+        let ptr = obj?;
+        // Handle both `NSString*` and `NSAttributedString*` (via `respondsToSelector:@selector(string)`).
+        if let (Ok(sel_resp), Ok(sel_str)) = (get_sel(c"respondsToSelector:"), get_sel(c"string")) {
+            // SAFETY: Valid Objective-C object supplied by AppKit `NSTextInputClient`.
+            let is_attr: i8 = unsafe { msg_send!(ptr, sel_resp, (sel_str, NonNull<c_void>) => i8) };
+            if is_attr != 0 {
+                let ns_str: Option<NonNull<c_void>> = unsafe { msg_send!(ptr, sel_str => Option<NonNull<c_void>>) };
+                return ns_str.and_then(nsstring_to_rust);
+            }
+        }
+        nsstring_to_rust(ptr)
+    }
+
+    unsafe extern "C" fn view_insert_text(
+        _this: NonNull<c_void>,
+        _cmd: NonNull<c_void>,
+        string: Option<NonNull<c_void>>,
+        _replacement_range: NSRange,
+    ) {
+        if let Some(slot) = IME_STATE.get_or_init(|| Mutex::new(ImeCompositionState::default())).lock().ok().as_mut() {
+            slot.marked_text.clear();
+            slot.handled_keydown = true;
+        }
+        let Some(text) = extract_ime_string(string) else {
+            return;
+        };
+        let filtered: String = text
+            .chars()
+            .filter(|c| !c.is_control() && !owo_mux::terminal_input::is_appkit_function_pua(*c))
+            .collect();
+        if !filtered.is_empty() {
+            dispatch_ui_events(vec![InjectEvent::Text { text: filtered }], true);
+        }
+    }
+
+    unsafe extern "C" fn view_set_marked_text(
+        _this: NonNull<c_void>,
+        _cmd: NonNull<c_void>,
+        string: Option<NonNull<c_void>>,
+        _selected_range: NSRange,
+        _replacement_range: NSRange,
+    ) {
+        let marked = extract_ime_string(string).unwrap_or_default();
+        if let Ok(mut guard) = IME_STATE
+            .get_or_init(|| Mutex::new(ImeCompositionState::default()))
+            .lock()
+        {
+            guard.marked_text = marked;
+            guard.handled_keydown = true;
+        }
+    }
+
+    unsafe extern "C" fn view_unmark_text(_this: NonNull<c_void>, _cmd: NonNull<c_void>) {
+        if let Ok(mut guard) = IME_STATE
+            .get_or_init(|| Mutex::new(ImeCompositionState::default()))
+            .lock()
+        {
+            guard.marked_text.clear();
+            guard.handled_keydown = true;
+        }
+    }
+
+    unsafe extern "C" fn view_has_marked_text(_this: NonNull<c_void>, _cmd: NonNull<c_void>) -> i8 {
+        IME_STATE
+            .get()
+            .and_then(|s| s.lock().ok())
+            .is_some_and(|g| !g.marked_text.is_empty()) as i8
+    }
+
+    unsafe extern "C" fn view_marked_range(
+        _this: NonNull<c_void>,
+        _cmd: NonNull<c_void>,
+    ) -> NSRange {
+        let utf16_len = IME_STATE
+            .get()
+            .and_then(|s| s.lock().ok())
+            .map_or(0, |g| g.marked_text.encode_utf16().count());
+        if utf16_len == 0 {
+            NSRange {
+                location: NS_NOT_FOUND,
+                length: 0,
+            }
+        } else {
+            NSRange {
+                location: 0,
+                length: utf16_len,
+            }
+        }
+    }
+
+    unsafe extern "C" fn view_selected_range(
+        _this: NonNull<c_void>,
+        _cmd: NonNull<c_void>,
+    ) -> NSRange {
+        NSRange {
+            location: 0,
+            length: 0,
+        }
+    }
+
+    unsafe extern "C" fn view_attributed_substring(
+        _this: NonNull<c_void>,
+        _cmd: NonNull<c_void>,
+        _range: NSRange,
+        _actual_range: *mut NSRange,
+    ) -> Option<NonNull<c_void>> {
+        None
+    }
+
+    unsafe extern "C" fn view_valid_attributes_for_marked_text(
+        _this: NonNull<c_void>,
+        _cmd: NonNull<c_void>,
+    ) -> Option<NonNull<c_void>> {
+        let cls = get_class(c"NSArray").ok()?;
+        let sel = get_sel(c"array").ok()?;
+        // SAFETY: Standard `[NSArray array]` returns an empty autoreleased array.
+        unsafe { msg_send!(cls, sel => Option<NonNull<c_void>>) }
+    }
+
+    unsafe extern "C" fn view_first_rect_for_character_range(
+        this: NonNull<c_void>,
+        _cmd: NonNull<c_void>,
+        range: NSRange,
+        actual_range: *mut NSRange,
+    ) -> NSRect {
+        if !actual_range.is_null() {
+            // SAFETY: Valid nullable out-parameter provided by AppKit `NSTextInputClient`.
+            unsafe {
+                *actual_range = range;
+            }
+        }
+        let zero = NSRect {
+            origin: NSPoint { x: 0.0, y: 0.0 },
+            size: NSSize {
+                width: 8.0,
+                height: 21.0,
+            },
+        };
+        let (Ok(sel_win), Ok(sel_frame)) = (get_sel(c"window"), get_sel(c"frame")) else {
+            return zero;
+        };
+        // SAFETY: Main-thread window frame lookup for IME candidate window anchoring.
+        let Some(win) = (unsafe { msg_send!(this, sel_win => Option<NonNull<c_void>>) }) else {
+            return zero;
+        };
+        let win_frame = unsafe { query_view_bounds(win, sel_frame) };
+        NSRect {
+            origin: NSPoint {
+                x: win_frame.origin.x + 340.0,
+                y: win_frame.origin.y + 80.0,
+            },
+            size: NSSize {
+                width: 8.0,
+                height: 21.0,
+            },
+        }
+    }
+
+    unsafe extern "C" fn view_character_index_for_point(
+        _this: NonNull<c_void>,
+        _cmd: NonNull<c_void>,
+        _pt: NSPoint,
+    ) -> usize {
+        0
+    }
+
+    unsafe extern "C" fn view_do_command_by_selector(
+        _this: NonNull<c_void>,
+        _cmd: NonNull<c_void>,
+        _selector: Option<NonNull<c_void>>,
+    ) {
+        // Handled explicitly in `handle_key_down_event`; suppress default AppKit NSBeep.
     }
 
     pub(super) fn should_intercept_cmd_key_equivalent(
@@ -1477,22 +1744,7 @@ mod macos_window {
             mods.push("alt".to_owned());
         }
 
-        let special_key = match key_code {
-            36 | 76 => Some("Enter"),
-            48 => Some("Tab"),
-            51 => Some("Backspace"),
-            53 => Some("Escape"),
-            115 => Some("Home"),
-            116 => Some("PageUp"),
-            117 => Some("Delete"),
-            119 => Some("End"),
-            121 => Some("PageDown"),
-            123 => Some("ArrowLeft"),
-            124 => Some("ArrowRight"),
-            125 => Some("ArrowDown"),
-            126 => Some("ArrowUp"),
-            _ => None,
-        };
+        let special_key = macos_special_key_name(key_code);
 
         if let Some(named) = special_key {
             let is_repeat = get_sel(c"isARepeat")
@@ -1530,13 +1782,19 @@ mod macos_window {
             return;
         }
 
-        if has_cmd || has_ctrl {
-            let base = if !chars_no_mod.is_empty() {
+        let opt_as_meta = has_opt && !has_cmd && !has_ctrl && is_terminal_pty_focused();
+        if has_cmd || has_ctrl || opt_as_meta {
+            let base = if key_code == 49 {
+                " ".to_owned()
+            } else if !chars_no_mod.is_empty() {
                 chars_no_mod
             } else {
                 chars
             };
             if let Some(ch) = base.chars().next() {
+                if owo_mux::terminal_input::is_appkit_function_pua(ch) {
+                    return;
+                }
                 // SAFETY: ev is the active NSEvent supplied by AppKit.
                 let repeated = get_sel(c"isARepeat")
                     .ok()
@@ -1544,7 +1802,11 @@ mod macos_window {
                 if is_repeated_session_shortcut(has_cmd, ch, repeated) {
                     return;
                 }
-                let key_str = ch.to_ascii_lowercase().to_string();
+                let key_str = if ch == ' ' {
+                    "space".to_owned()
+                } else {
+                    ch.to_ascii_lowercase().to_string()
+                };
                 dispatch_ui_events(
                     vec![InjectEvent::KeyTap {
                         key: key_str,
@@ -1557,8 +1819,12 @@ mod macos_window {
             return;
         }
 
-        if !chars.is_empty() && !chars.chars().all(|c| c.is_control()) {
-            dispatch_ui_events(vec![InjectEvent::Text { text: chars }], true);
+        let filtered: String = chars
+            .chars()
+            .filter(|c| !c.is_control() && !owo_mux::terminal_input::is_appkit_function_pua(*c))
+            .collect();
+        if !filtered.is_empty() {
+            dispatch_ui_events(vec![InjectEvent::Text { text: filtered }], true);
         }
     }
 
@@ -1596,13 +1862,65 @@ mod macos_window {
     }
 
     unsafe extern "C" fn view_key_down(
-        _this: NonNull<c_void>,
+        this: NonNull<c_void>,
         _cmd: NonNull<c_void>,
         event: Option<NonNull<c_void>>,
     ) {
         let Some(ev) = event else {
             return;
         };
+        sync_shell_modifiers_from_event(ev);
+        let (Ok(sel_code), Ok(sel_flags)) = (get_sel(c"keyCode"), get_sel(c"modifierFlags")) else {
+            handle_key_down_event(ev);
+            return;
+        };
+        // SAFETY: Valid `NSEvent*` on main thread.
+        let key_code: u16 = unsafe { msg_send!(ev, sel_code => u16) };
+        let flags: usize = unsafe { msg_send!(ev, sel_flags => usize) };
+        let has_cmd = (flags & NS_EVENT_MODIFIER_COMMAND) != 0;
+        let has_ctrl = (flags & NS_EVENT_MODIFIER_CONTROL) != 0;
+        let has_opt = (flags & NS_EVENT_MODIFIER_OPTION) != 0;
+        let has_marked = IME_STATE
+            .get()
+            .and_then(|s| s.lock().ok())
+            .is_some_and(|g| !g.marked_text.is_empty());
+
+        // Route plain typing, dead keys, and active IME composition through AppKit's
+        // `interpretKeyEvents:` while bypassing IME for Cmd/Ctrl/special keys and Option-as-Meta.
+        let use_ime = !has_cmd
+            && !has_ctrl
+            && (has_marked
+                || (macos_special_key_name(key_code).is_none()
+                    && !(has_opt && is_terminal_pty_focused())));
+        if use_ime {
+            if let Ok(mut guard) = IME_STATE
+                .get_or_init(|| Mutex::new(ImeCompositionState::default()))
+                .lock()
+            {
+                guard.handled_keydown = false;
+            }
+            if let (Ok(arr_cls), Ok(sel_with_obj), Ok(sel_interp)) = (
+                get_class(c"NSArray"),
+                get_sel(c"arrayWithObject:"),
+                get_sel(c"interpretKeyEvents:"),
+            ) {
+                // SAFETY: Valid main-thread `NSView` + `NSEvent` passed to AppKit text input system.
+                unsafe {
+                    if let Some(arr) =
+                        msg_send!(arr_cls, sel_with_obj, (ev, NonNull<c_void>) => Option<NonNull<c_void>>)
+                    {
+                        msg_send!(this, sel_interp, (arr, NonNull<c_void>) => ());
+                    }
+                }
+            }
+            let handled = IME_STATE
+                .get()
+                .and_then(|s| s.lock().ok())
+                .is_some_and(|g| g.handled_keydown);
+            if handled || has_marked {
+                return;
+            }
+        }
         handle_key_down_event(ev);
     }
 
@@ -1619,32 +1937,72 @@ mod macos_window {
         };
         // SAFETY: Valid `NSEvent*` on main thread.
         let key_code: u16 = unsafe { msg_send!(ev, sel_code => u16) };
-        let key_name = match key_code {
-            36 | 76 => "Enter".to_owned(),
-            48 => "Tab".to_owned(),
-            51 => "Backspace".to_owned(),
-            53 => "Escape".to_owned(),
-            115 => "Home".to_owned(),
-            117 => "Delete".to_owned(),
-            119 => "End".to_owned(),
-            123 => "ArrowLeft".to_owned(),
-            124 => "ArrowRight".to_owned(),
-            125 => "ArrowDown".to_owned(),
-            126 => "ArrowUp".to_owned(),
-            _ => get_sel(c"charactersIgnoringModifiers")
+        let flags: usize = get_sel(c"modifierFlags")
+            .ok()
+            .map_or(0, |sel| unsafe { msg_send!(ev, sel => usize) });
+        let mut mods = Vec::new();
+        if (flags & NS_EVENT_MODIFIER_COMMAND) != 0 {
+            mods.push("cmd".to_owned());
+        }
+        if (flags & NS_EVENT_MODIFIER_SHIFT) != 0 {
+            mods.push("shift".to_owned());
+        }
+        if (flags & NS_EVENT_MODIFIER_CONTROL) != 0 {
+            mods.push("ctrl".to_owned());
+        }
+        if (flags & NS_EVENT_MODIFIER_OPTION) != 0 {
+            mods.push("alt".to_owned());
+        }
+        let key_name = if let Some(named) = macos_special_key_name(key_code) {
+            named.to_owned()
+        } else if key_code == 49 {
+            "space".to_owned()
+        } else {
+            get_sel(c"charactersIgnoringModifiers")
                 .ok()
                 .and_then(|sel| unsafe { msg_send!(ev, sel => Option<NonNull<c_void>>) })
                 .and_then(nsstring_to_rust)
-                .and_then(|s| s.chars().next().map(|c| c.to_ascii_lowercase().to_string()))
-                .unwrap_or_else(|| "key".to_owned()),
+                .and_then(|s| {
+                    s.chars()
+                        .next()
+                        .filter(|c| !owo_mux::terminal_input::is_appkit_function_pua(*c))
+                        .map(|c| c.to_ascii_lowercase().to_string())
+                })
+                .unwrap_or_else(|| "key".to_owned())
         };
         dispatch_ui_events(
             vec![InjectEvent::KeyUp {
                 key: key_name,
-                modifiers: Vec::new(),
+                modifiers: mods,
             }],
             true,
         );
+    }
+
+    fn terminal_captured_pointer_down() -> bool {
+        ACTIVE_MUX_UI.get().is_some_and(|slot| {
+            slot.lock().ok().is_some_and(|guard| {
+                guard.as_ref().is_some_and(|ui| {
+                    ui.runtime
+                        .lock()
+                        .ok()
+                        .is_some_and(|rt| rt.shell().terminal_pointer_captured())
+                })
+            })
+        })
+    }
+
+    fn terminal_captured_pty_mouse() -> bool {
+        ACTIVE_MUX_UI.get().is_some_and(|slot| {
+            slot.lock().ok().is_some_and(|guard| {
+                guard.as_ref().is_some_and(|ui| {
+                    ui.runtime
+                        .lock()
+                        .ok()
+                        .is_some_and(|rt| rt.shell().terminal_mouse_button_down().is_some())
+                })
+            })
+        })
     }
 
     unsafe extern "C" fn view_mouse_down(
@@ -1666,22 +2024,7 @@ mod macos_window {
         let Some(pt) = convert_event_point(this, ev) else {
             return;
         };
-        if let Ok(sel_flags) = get_sel(c"modifierFlags") {
-            // SAFETY: Valid `NSEvent*` on main thread.
-            let flags: usize = unsafe { msg_send!(ev, sel_flags => usize) };
-            let cmd_down = (flags & NS_EVENT_MODIFIER_COMMAND) != 0;
-            let shift_down = (flags & NS_EVENT_MODIFIER_SHIFT) != 0;
-            if let Some(slot) = ACTIVE_MUX_UI.get() {
-                if let Ok(mut guard) = slot.lock() {
-                    if let Some(ref mut ui) = *guard {
-                        if let Ok(mut rt) = ui.runtime.lock() {
-                            rt.shell_mut().set_cmd_held(cmd_down);
-                            rt.shell_mut().set_shift_held(shift_down);
-                        }
-                    }
-                }
-            }
-        }
+        sync_shell_modifiers_from_event(ev);
         let count = get_sel(c"clickCount")
             .ok()
             .map(|sel| {
@@ -1692,23 +2035,28 @@ mod macos_window {
             .unwrap_or(1);
 
         dispatch_ui_events(
-            vec![
-                InjectEvent::PointerDown {
-                    x: pt.x,
-                    y: pt.y,
-                    button: Some("left".into()),
-                    target_id: None,
-                },
-                InjectEvent::PointerClick {
+            vec![InjectEvent::PointerDown {
+                x: pt.x,
+                y: pt.y,
+                button: Some("left".into()),
+                target_id: None,
+            }],
+            true,
+        );
+        // Never double-dispatch PointerClick when the press was captured by the terminal
+        // viewport (PTY mouse press, text selection start, or link press).
+        if !terminal_captured_pointer_down() {
+            dispatch_ui_events(
+                vec![InjectEvent::PointerClick {
                     x: pt.x,
                     y: pt.y,
                     button: Some("left".into()),
                     count,
                     target_id: None,
-                },
-            ],
-            true,
-        );
+                }],
+                true,
+            );
+        }
     }
 
     unsafe extern "C" fn view_right_mouse_down(
@@ -1730,13 +2078,137 @@ mod macos_window {
         let Some(pt) = convert_event_point(this, ev) else {
             return;
         };
+        sync_shell_modifiers_from_event(ev);
         dispatch_ui_events(
-            vec![InjectEvent::PointerClick {
+            vec![InjectEvent::PointerDown {
                 x: pt.x,
                 y: pt.y,
                 button: Some("right".into()),
-                count: 1,
                 target_id: None,
+            }],
+            true,
+        );
+        if !terminal_captured_pty_mouse() {
+            dispatch_ui_events(
+                vec![InjectEvent::PointerClick {
+                    x: pt.x,
+                    y: pt.y,
+                    button: Some("right".into()),
+                    count: 1,
+                    target_id: None,
+                }],
+                true,
+            );
+        }
+    }
+
+    unsafe extern "C" fn view_right_mouse_dragged(
+        this: NonNull<c_void>,
+        _cmd: NonNull<c_void>,
+        event: Option<NonNull<c_void>>,
+    ) {
+        let Some(ev) = event else {
+            return;
+        };
+        let Some(pt) = convert_event_point(this, ev) else {
+            return;
+        };
+        sync_shell_modifiers_from_event(ev);
+        dispatch_ui_events(vec![InjectEvent::PointerMove { x: pt.x, y: pt.y }], true);
+    }
+
+    unsafe extern "C" fn view_right_mouse_up(
+        this: NonNull<c_void>,
+        _cmd: NonNull<c_void>,
+        event: Option<NonNull<c_void>>,
+    ) {
+        let Some(ev) = event else {
+            return;
+        };
+        let Some(pt) = convert_event_point(this, ev) else {
+            return;
+        };
+        sync_shell_modifiers_from_event(ev);
+        dispatch_ui_events(
+            vec![InjectEvent::PointerUp {
+                x: pt.x,
+                y: pt.y,
+                button: Some("right".into()),
+            }],
+            true,
+        );
+    }
+
+    fn is_middle_mouse_button(ev: NonNull<c_void>) -> bool {
+        get_sel(c"buttonNumber")
+            .ok()
+            .is_some_and(|sel| unsafe { msg_send!(ev, sel => isize) } == 2)
+    }
+
+    unsafe extern "C" fn view_other_mouse_down(
+        this: NonNull<c_void>,
+        _cmd: NonNull<c_void>,
+        event: Option<NonNull<c_void>>,
+    ) {
+        let Some(ev) = event else {
+            return;
+        };
+        if !is_middle_mouse_button(ev) {
+            return;
+        }
+        let Some(pt) = convert_event_point(this, ev) else {
+            return;
+        };
+        sync_shell_modifiers_from_event(ev);
+        dispatch_ui_events(
+            vec![InjectEvent::PointerDown {
+                x: pt.x,
+                y: pt.y,
+                button: Some("middle".into()),
+                target_id: None,
+            }],
+            true,
+        );
+    }
+
+    unsafe extern "C" fn view_other_mouse_dragged(
+        this: NonNull<c_void>,
+        _cmd: NonNull<c_void>,
+        event: Option<NonNull<c_void>>,
+    ) {
+        let Some(ev) = event else {
+            return;
+        };
+        if !is_middle_mouse_button(ev) {
+            return;
+        }
+        let Some(pt) = convert_event_point(this, ev) else {
+            return;
+        };
+        sync_shell_modifiers_from_event(ev);
+        dispatch_ui_events(vec![InjectEvent::PointerMove { x: pt.x, y: pt.y }], true);
+    }
+
+    unsafe extern "C" fn view_other_mouse_up(
+        this: NonNull<c_void>,
+        _cmd: NonNull<c_void>,
+        event: Option<NonNull<c_void>>,
+    ) {
+        let Some(ev) = event else {
+            return;
+        };
+        if !is_middle_mouse_button(ev) {
+            return;
+        }
+        let Some(pt) = convert_event_point(this, ev) else {
+            return;
+        };
+        sync_shell_modifiers_from_event(ev);
+        dispatch_ui_events(
+            vec![InjectEvent::PointerUp {
+                x: pt.x,
+                y: pt.y,
+                button: Some("middle".into()),
             }],
             true,
         );
@@ -1753,6 +2225,7 @@ mod macos_window {
         let Some(pt) = convert_event_point(this, ev) else {
             return;
         };
+        sync_shell_modifiers_from_event(ev);
         let Some(slot) = ACTIVE_MUX_UI.get() else {
             return;
         };
@@ -1815,6 +2288,7 @@ mod macos_window {
         let Some(pt) = convert_event_point(this, ev) else {
             return;
         };
+        sync_shell_modifiers_from_event(ev);
         dispatch_ui_events(vec![InjectEvent::PointerMove { x: pt.x, y: pt.y }], true);
     }
 
@@ -1829,6 +2303,7 @@ mod macos_window {
         let Some(pt) = convert_event_point(this, ev) else {
             return;
         };
+        sync_shell_modifiers_from_event(ev);
         dispatch_ui_events(
             vec![InjectEvent::PointerUp {
                 x: pt.x,
@@ -1861,6 +2336,7 @@ mod macos_window {
         let Some(pt) = convert_event_point(this, ev) else {
             return;
         };
+        sync_shell_modifiers_from_event(ev);
         let (Ok(sel_dy), Ok(sel_dx), Ok(sel_precise)) = (
             get_sel(c"scrollingDeltaY"),
             get_sel(c"scrollingDeltaX"),
@@ -2157,6 +2633,12 @@ mod macos_window {
         _notif: Option<NonNull<c_void>>,
     ) {
         let _pool = AutoreleasePool::push();
+        if let Some(ime) = IME_STATE.get() {
+            if let Ok(mut guard) = ime.lock() {
+                guard.marked_text.clear();
+                guard.handled_keydown = false;
+            }
+        }
         if let Some(slot) = ACTIVE_MUX_UI.get() {
             if let Ok(mut guard) = slot.lock() {
                 if let Some(ref mut ui) = *guard {
@@ -2190,14 +2672,42 @@ mod macos_window {
                             rt.pacer_mut().set_display_max_hz(ui.display_hz);
                             let (cols, rows) =
                                 terminal_grid_for_viewport(w, h, rt.shell().right_panel().is_open);
-                            if let Err(err) = rt.resize_active_terminal(cols, rows) {
-                                eprintln!("owo-mux resize warning: {err}");
+                            if let Err(err) = rt.shell_mut().resize_local_terminal_grid(cols, rows) {
+                                eprintln!("owo-mux live resize warning: {err}");
                             }
+                            ui.pending_resize = Some((cols, rows, Instant::now()));
                             if let Err(err) = rt.render_window_frame(&mut ui.surface) {
                                 eprintln!("owo-mux resize render warning: {err}");
                             }
                             ui.dirty = false;
                         }
+                    }
+                }
+            }
+        }
+    }
+
+    unsafe extern "C" fn on_window_end_live_resize(
+        _this: NonNull<c_void>,
+        _cmd: NonNull<c_void>,
+        _notif: Option<NonNull<c_void>>,
+    ) {
+        let _pool = AutoreleasePool::push();
+        if let Some(slot) = ACTIVE_MUX_UI.get() {
+            if let Ok(mut guard) = slot.lock() {
+                if let Some(ref mut ui) = *guard {
+                    let _ = ui.surface.sync_bounds_and_scale();
+                    let (w, h) = ui.surface.logical_size();
+                    if let Ok(mut rt) = ui.runtime.lock() {
+                        ui.pending_resize = None;
+                        let (cols, rows) = rt.shell().terminal_grid_for_current_state(w, h);
+                        if let Err(err) = rt.resize_active_terminal(cols, rows) {
+                            eprintln!("owo-mux end-live-resize warning: {err}");
+                        }
+                        if let Err(err) = rt.render_window_frame(&mut ui.surface) {
+                            eprintln!("owo-mux end-live-resize render warning: {err}");
+                        }
+                        ui.dirty = false;
                     }
                 }
             }
@@ -2256,15 +2766,40 @@ mod macos_window {
                                     h,
                                     rt.shell().right_panel().is_open,
                                 );
-                                if let Err(err) = rt.resize_active_terminal(cols, rows) {
+                                if let Err(err) =
+                                    rt.shell_mut().resize_local_terminal_grid(cols, rows)
+                                {
                                     eprintln!("owo-mux tick resize warning: {err}");
                                 }
+                                ui.pending_resize = Some((cols, rows, Instant::now()));
                                 ui.dirty = true;
                             }
-                            if let Ok(bytes_read) = rt.poll_active_terminal() {
-                                if bytes_read > 0 {
+                            if let Some((cols, rows, at)) = ui.pending_resize {
+                                if at.elapsed() >= Duration::from_millis(RESIZE_DEBOUNCE_MS) {
+                                    ui.pending_resize = None;
+                                    if let Err(err) = rt.resize_active_terminal(cols, rows) {
+                                        eprintln!("owo-mux debounced resize warning: {err}");
+                                    }
                                     ui.dirty = true;
                                 }
+                            }
+                            let was_attached = rt.shell().terminal().is_attached();
+                            match rt.poll_active_terminal() {
+                                Ok(bytes_read) => {
+                                    if bytes_read > 0
+                                        || rt.shell().terminal().is_attached() != was_attached
+                                    {
+                                        ui.dirty = true;
+                                    }
+                                }
+                                Err(_) => {
+                                    if rt.shell().terminal().is_attached() != was_attached {
+                                        ui.dirty = true;
+                                    }
+                                }
+                            }
+                            if let Some(clip_text) = rt.shell_mut().take_pending_clipboard_copy() {
+                                let _ = write_clipboard_string(&clip_text);
                             }
                             if rt.poll_live_data() {
                                 ui.dirty = true;
@@ -2329,6 +2864,12 @@ mod macos_window {
             )?;
             add_objc_method(
                 cls,
+                c"windowDidEndLiveResize:",
+                on_window_end_live_resize as *const c_void,
+                c"v@:@",
+            )?;
+            add_objc_method(
+                cls,
                 c"windowDidBecomeKey:",
                 on_window_become_key as *const c_void,
                 c"v@:@",
@@ -2387,6 +2928,108 @@ mod macos_window {
                 view_right_mouse_down as *const c_void,
                 c"v@:@",
             )?;
+            add_objc_method(
+                cls,
+                c"rightMouseDragged:",
+                view_right_mouse_dragged as *const c_void,
+                c"v@:@",
+            )?;
+            add_objc_method(
+                cls,
+                c"rightMouseUp:",
+                view_right_mouse_up as *const c_void,
+                c"v@:@",
+            )?;
+            add_objc_method(
+                cls,
+                c"otherMouseDown:",
+                view_other_mouse_down as *const c_void,
+                c"v@:@",
+            )?;
+            add_objc_method(
+                cls,
+                c"otherMouseDragged:",
+                view_other_mouse_dragged as *const c_void,
+                c"v@:@",
+            )?;
+            add_objc_method(
+                cls,
+                c"otherMouseUp:",
+                view_other_mouse_up as *const c_void,
+                c"v@:@",
+            )?;
+            add_objc_method(
+                cls,
+                c"insertText:replacementRange:",
+                view_insert_text as *const c_void,
+                c"v@:@{_NSRange=QQ}",
+            )?;
+            add_objc_method(
+                cls,
+                c"setMarkedText:selectedRange:replacementRange:",
+                view_set_marked_text as *const c_void,
+                c"v@:@{_NSRange=QQ}{_NSRange=QQ}",
+            )?;
+            add_objc_method(
+                cls,
+                c"unmarkText",
+                view_unmark_text as *const c_void,
+                c"v@:",
+            )?;
+            add_objc_method(
+                cls,
+                c"hasMarkedText",
+                view_has_marked_text as *const c_void,
+                c"c@:",
+            )?;
+            add_objc_method(
+                cls,
+                c"markedRange",
+                view_marked_range as *const c_void,
+                c"{_NSRange=QQ}@:",
+            )?;
+            add_objc_method(
+                cls,
+                c"selectedRange",
+                view_selected_range as *const c_void,
+                c"{_NSRange=QQ}@:",
+            )?;
+            add_objc_method(
+                cls,
+                c"attributedSubstringForProposedRange:actualRange:",
+                view_attributed_substring as *const c_void,
+                c"@@:{_NSRange=QQ}^{_NSRange=QQ}",
+            )?;
+            add_objc_method(
+                cls,
+                c"validAttributesForMarkedText",
+                view_valid_attributes_for_marked_text as *const c_void,
+                c"@@:",
+            )?;
+            add_objc_method(
+                cls,
+                c"firstRectForCharacterRange:actualRange:",
+                view_first_rect_for_character_range as *const c_void,
+                c"{_NSRect={_NSPoint=dd}{_NSSize=dd}}@:{_NSRange=QQ}^{_NSRange=QQ}",
+            )?;
+            add_objc_method(
+                cls,
+                c"characterIndexForPoint:",
+                view_character_index_for_point as *const c_void,
+                c"Q@:{_NSPoint=dd}",
+            )?;
+            add_objc_method(
+                cls,
+                c"doCommandBySelector:",
+                view_do_command_by_selector as *const c_void,
+                c"v@::",
+            )?;
+            // SAFETY: Declare NSTextInputClient protocol conformance when loaded by AppKit.
+            unsafe {
+                if let Some(proto) = objc_getProtocol(c"NSTextInputClient".as_ptr()) {
+                    let _ = class_addProtocol(cls, proto);
+                }
+            }
             add_objc_method(
                 cls,
                 c"mouseMoved:",
@@ -2454,6 +3097,31 @@ mod macos_window {
         // SAFETY: `cls` is registered by `ensure_view_class` and `sel` is a valid Objective-C selector.
         let imp = unsafe { class_getMethodImplementation(cls, sel) };
         Ok(imp == view_right_mouse_down as *const c_void)
+    }
+
+    #[cfg(test)]
+    pub(super) fn view_class_registers_ime_and_mouse_selectors() -> Result<bool, RenderError> {
+        let cls = ensure_view_class()?;
+        let pairs: &[(&CStr, *const c_void)] = &[
+            (c"insertText:replacementRange:", view_insert_text as *const c_void),
+            (
+                c"setMarkedText:selectedRange:replacementRange:",
+                view_set_marked_text as *const c_void,
+            ),
+            (c"unmarkText", view_unmark_text as *const c_void),
+            (c"hasMarkedText", view_has_marked_text as *const c_void),
+            (c"otherMouseDown:", view_other_mouse_down as *const c_void),
+            (c"rightMouseUp:", view_right_mouse_up as *const c_void),
+        ];
+        for (name, expected_imp) in pairs {
+            let sel = get_sel(name)?;
+            // SAFETY: `cls` is registered by `ensure_view_class` and `sel` is a valid Objective-C selector.
+            let imp = unsafe { class_getMethodImplementation(cls, sel) };
+            if imp != *expected_imp {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     /// RAII guard guaranteeing `window.setDelegate(nil)` and `timer.invalidate()` run even on early `?`.
@@ -2931,6 +3599,7 @@ mod macos_window {
                 shutdown: Arc::clone(&shutdown),
                 started_at: Instant::now(),
                 dirty: true,
+                pending_resize: None,
                 binary_watch,
                 reload_target: None,
             });
@@ -3669,6 +4338,14 @@ mod tests {
             Some(true),
             "OwoMuxView must register rightMouseDown: selector"
         );
+        assert_eq!(
+            macos_window::view_class_registers_ime_and_mouse_selectors().ok(),
+            Some(true),
+            "OwoMuxView must register NSTextInputClient and middle/right mouse selectors"
+        );
+        assert_eq!(macos_window::macos_special_key_name(122), Some("F1"));
+        assert_eq!(macos_window::macos_special_key_name(111), Some("F12"));
+        assert_eq!(macos_window::macos_special_key_name(114), Some("Insert"));
     }
 
     #[cfg(target_os = "macos")]
