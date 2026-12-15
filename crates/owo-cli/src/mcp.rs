@@ -15,7 +15,7 @@ use std::io::{BufRead, Read, Write};
 
 use owo_ctl::{
     is_reserved_owo_service_id, is_valid_command_name, is_valid_service_id, strip_ansi,
-    ProductAbilitiesRecord, ServiceCallParams, MAX_FRAME_BYTES,
+    ConfigSetEntry, ProductAbilitiesRecord, ServiceCallParams, MAX_FRAME_BYTES,
 };
 use serde_json::{json, Map, Value};
 
@@ -277,6 +277,10 @@ pub fn build_mcp_catalog(
     products: &[ProductAbilitiesRecord],
     enabled_plugins: &BTreeSet<String>,
 ) -> McpCatalog {
+    let reserved_kernel_tools: BTreeSet<String> = builtin_kernel_mcp_tools()
+        .into_iter()
+        .map(|tool| tool.name)
+        .collect();
     let mut by_name: BTreeMap<String, McpToolEntry> = BTreeMap::new();
     let mut blocked_plugins: BTreeMap<String, Vec<String>> = BTreeMap::new();
 
@@ -313,7 +317,7 @@ pub fn build_mcp_catalog(
                 continue;
             };
             // Discovery must agree with tools/call when a product claims a kernel route.
-            if matches!(tool_name.as_str(), "owo_log_query" | "owo_log_emit") {
+            if reserved_kernel_tools.contains(&tool_name) {
                 continue;
             }
             by_name
@@ -349,10 +353,64 @@ pub(crate) fn object_schema(schema: &Map<String, Value>) -> Option<Map<String, V
 }
 
 /// Returns built-in first-party MCP tools backed directly by frozen `owod` kernel primitives
-/// (logs, service discovery and state reads) so `owo mcp` exposes them without requiring a fake service in
-/// `service.discover`.
+/// (config, logs, service discovery and state reads) so `owo mcp` exposes them without requiring a
+/// fake service in `service.discover`.
 #[must_use]
 pub fn builtin_kernel_mcp_tools() -> Vec<McpToolEntry> {
+    let config_get_schema = match json!({
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+            "key": {
+                "type": "string",
+                "description": "Optional dotted config key to read (omit to return all config entries)."
+            }
+        }
+    }) {
+        Value::Object(m) => m,
+        _ => Map::new(),
+    };
+
+    let config_set_schema = match json!({
+        "type": "object",
+        "required": ["entries"],
+        "additionalProperties": false,
+        "properties": {
+            "entries": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 128,
+                "description": "One or more {key, value} config entries to write atomically via owod config.set.",
+                "items": {
+                    "type": "object",
+                    "required": ["key", "value"],
+                    "additionalProperties": false,
+                    "properties": {
+                        "key": {
+                            "type": "string",
+                            "description": "Dotted config key (e.g. display.mode)."
+                        },
+                        "value": {
+                            "description": "JSON value matching the key's schema (string, boolean, number, array, object, or null)."
+                        }
+                    }
+                }
+            },
+            "expected_rev": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "Optional optimistic concurrency revision check."
+            },
+            "dry_run": {
+                "type": "boolean",
+                "description": "Validate without persisting when true."
+            }
+        }
+    }) {
+        Value::Object(m) => m,
+        _ => Map::new(),
+    };
+
     let query_schema = match json!({
         "type": "object",
         "properties": {
@@ -407,6 +465,32 @@ pub fn builtin_kernel_mcp_tools() -> Vec<McpToolEntry> {
     };
 
     vec![
+        McpToolEntry {
+            name: "owo_config_get".to_owned(),
+            service_id: "config".to_owned(),
+            action: "get".to_owned(),
+            description: format_mcp_description(
+                "config",
+                "Read current OwO config or a single dotted key via owod config.get.",
+                false,
+            ),
+            input_schema: sanitize_mcp_schema(&config_get_schema),
+            output_schema: None,
+            is_third_party: false,
+        },
+        McpToolEntry {
+            name: "owo_config_set".to_owned(),
+            service_id: "config".to_owned(),
+            action: "set".to_owned(),
+            description: format_mcp_description(
+                "config",
+                "Atomically write one or more OwO config entries via owod config.set and return changed_keys and config_rev.",
+                false,
+            ),
+            input_schema: sanitize_mcp_schema(&config_set_schema),
+            output_schema: None,
+            is_third_party: false,
+        },
         crate::control::discovery_tool(),
         crate::control::state_tool(),
         McpToolEntry {
@@ -451,9 +535,10 @@ impl<S: Read + Write> McpServer<S> {
     }
 
     /// Queries `service.discover` and `config.get` (`plugins.enabled`) and builds the sanitized
-    /// MCP tool catalog, including built-in first-party `owod` kernel log tools (`owo_log_query`
-    /// and `owo_log_emit`). Fails closed on config lookup errors (zero third-party plugins exposed
-    /// when opt-in state cannot be read).
+    /// MCP tool catalog, including built-in first-party `owod` kernel tools (`owo_config_get`,
+    /// `owo_config_set`, `owo_discover`, `owo_state`, `owo_log_query`, and `owo_log_emit`). Fails
+    /// closed on config lookup errors (zero third-party plugins exposed when opt-in state cannot be
+    /// read).
     pub fn list_tools(&mut self) -> Result<McpCatalog, RpcError> {
         let discovered = self.rpc.service_discover(None, false)?;
         let enabled = visible_plugins(&mut self.rpc);
@@ -553,6 +638,18 @@ impl<S: Read + Write> McpServer<S> {
             return format_mcp_call_outcome(
                 req_id,
                 crate::control::read(&mut self.rpc, action, arguments),
+            );
+        }
+        if tool_name == "owo_config_get" {
+            return format_mcp_call_outcome(
+                req_id,
+                handle_mcp_config_get(&mut self.rpc, arguments),
+            );
+        }
+        if tool_name == "owo_config_set" {
+            return format_mcp_call_outcome(
+                req_id,
+                handle_mcp_config_set(&mut self.rpc, arguments),
             );
         }
         if tool_name == "owo_log_query" {
@@ -664,6 +761,105 @@ impl<S: Read + Write> McpServer<S> {
         }
         Ok(())
     }
+}
+
+fn handle_mcp_config_get<S: Read + Write>(
+    rpc: &mut RpcClient<S>,
+    arguments: Map<String, Value>,
+) -> Result<Map<String, Value>, RpcError> {
+    let mut key: Option<String> = None;
+    for (k, v) in arguments {
+        if k != "key" {
+            return Err(RpcError::InvalidArgument(format!(
+                "unexpected argument '{k}' for owo_config_get"
+            )));
+        }
+        let Some(s) = v.as_str() else {
+            return Err(RpcError::InvalidArgument(
+                "owo_config_get 'key' must be a string".to_owned(),
+            ));
+        };
+        key = Some(s.to_owned());
+    }
+    rpc.config_get(key.as_deref())
+}
+
+fn handle_mcp_config_set<S: Read + Write>(
+    rpc: &mut RpcClient<S>,
+    arguments: Map<String, Value>,
+) -> Result<Map<String, Value>, RpcError> {
+    let mut raw_entries: Option<Vec<Value>> = None;
+    let mut expected_rev: Option<u64> = None;
+    let mut dry_run = false;
+
+    for (k, v) in arguments {
+        match k.as_str() {
+            "entries" => {
+                let Value::Array(items) = v else {
+                    return Err(RpcError::InvalidArgument(
+                        "owo_config_set 'entries' must be an array of {key, value} objects"
+                            .to_owned(),
+                    ));
+                };
+                raw_entries = Some(items);
+            }
+            "expected_rev" => {
+                let Some(rev) = v.as_u64() else {
+                    return Err(RpcError::InvalidArgument(
+                        "owo_config_set 'expected_rev' must be a non-negative integer".to_owned(),
+                    ));
+                };
+                expected_rev = Some(rev);
+            }
+            "dry_run" => {
+                let Some(flag) = v.as_bool() else {
+                    return Err(RpcError::InvalidArgument(
+                        "owo_config_set 'dry_run' must be a boolean".to_owned(),
+                    ));
+                };
+                dry_run = flag;
+            }
+            other => {
+                return Err(RpcError::InvalidArgument(format!(
+                    "unexpected argument '{other}' for owo_config_set"
+                )));
+            }
+        }
+    }
+
+    let items = raw_entries.ok_or_else(|| {
+        RpcError::InvalidArgument("owo_config_set requires an 'entries' array".to_owned())
+    })?;
+    let mut entries = Vec::with_capacity(items.len());
+    for item in items {
+        let Value::Object(mut obj) = item else {
+            return Err(RpcError::InvalidArgument(
+                "each owo_config_set entry must be a JSON object with 'key' and 'value'".to_owned(),
+            ));
+        };
+        let Some(Value::String(key)) = obj.remove("key") else {
+            return Err(RpcError::InvalidArgument(
+                "each owo_config_set entry requires string 'key'".to_owned(),
+            ));
+        };
+        let Some(value) = obj.remove("value") else {
+            return Err(RpcError::InvalidArgument(format!(
+                "owo_config_set entry '{key}' requires 'value'"
+            )));
+        };
+        if let Some(extra_key) = obj.keys().next() {
+            return Err(RpcError::InvalidArgument(format!(
+                "unexpected field '{extra_key}' in owo_config_set entry '{key}'"
+            )));
+        }
+        entries.push(ConfigSetEntry {
+            key,
+            value,
+            extra: Map::new(),
+        });
+    }
+
+    rpc.config_set(entries, expected_rev, dry_run)
 }
 
 fn write_json_line<W: Write>(writer: &mut W, value: &Value) -> Result<(), RpcError> {
