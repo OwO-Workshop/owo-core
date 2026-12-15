@@ -334,11 +334,17 @@ fn compare_actions(declared: &BTreeSet<String>, compiled: &BTreeSet<String>) -> 
 
 #[path = "control_parity/workspace.rs"]
 mod workspace;
+#[path = "control_parity/updater.rs"]
+mod updater;
 
 // Frozen at the pre-gate commit. Editing inventory.json cannot extend this
 // exception. A case function must complete a real replay before returning Ok.
 type Case = (&'static str, fn() -> Result);
 const CASES: &[Case] = &[
+    ("updater.enable", updater::enable),
+    ("updater.disable", updater::disable),
+    ("updater.status", updater::status),
+    ("updater.check", updater::check),
     ("mux.session_select", session_switch::replay),
     ("mux.caffeine", caffeine_parity),
     ("hw.inject", hw_inject_k1_parity),
@@ -371,6 +377,7 @@ fn compiled_actions_have_an_inventory_entry() -> Result {
         owo_mux::runtime_bridge::build_mux_ability_manifest(),
         owo_ptyd::build_ability_manifest(),
         owo_stats::build_ability_manifest(),
+        owo_updater::manifest()?,
     ]
     .into_iter()
     .flat_map(|m| m.commands)

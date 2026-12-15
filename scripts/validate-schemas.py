@@ -670,6 +670,7 @@ def validate_repo(repo_root: Path) -> dict[str, Any]:
         "crates/owo-mux/owo-component.json",
         "crates/owo-ptyd/owo-component.json",
         "crates/owo-stats/owo-component.json",
+        "crates/owo-updater/owo-component.json",
     }
     found_rel = {str(p.relative_to(repo_root).as_posix()) for p in manifest_files}
     missing_manifests = sorted(required_manifests - found_rel)

@@ -26,6 +26,32 @@ Optional Zone B1 zero-network Fun companion daemon (`service_id = "buddy"`):
 - **Local Metal LLM Brain:** Runs quantized **Qwen2.5-1.5B-Instruct** (or `--tiny` **0.5B**) GGUF weights locally on Apple Silicon via `candle` (`scripts/fetch-buddy-model.sh` fetches weights outside Zone B1), with deterministic `Code` and `Off` fallback modes.
 - **Live Reactions & Sprites:** Event-driven reactions, scrolling quip bubble, and **16 sprites** following the `owo.sprite.v1` contract. Self-exits to `0 MB` RAM whenever `display.mode == "boring"`.
 
+## Hourly cutting-edge updates
+
+On each development Mac, opt in once to automatically build and restart changed products on the hour. The channel follows the official default branches of Core (including Mux), Speak and Macros. Builds run with your account's privileges. Read [what gets built, when restarts are deferred and how rollback works](docs/cutting-edge-worker.md) before enabling.
+
+Start from a managed development release with a running `owod`, Xcode tools, Rust, Python 3.9+ and an unlocked signing identity. Run from the Core checkout in your logged-in desktop account. For a new signed release staged by `scripts/dev-swap.sh`, omit the build and signing commands and run `bash scripts/install-updater.sh` without arguments.
+
+```sh
+export OWO_CODESIGN_IDENTITY="Apple Development"
+cargo build --locked --release -p owo-updater -p owo-cli
+bin="${CARGO_TARGET_DIR:-target}/release"
+for tool in owo owo-updater; do
+  codesign --force --sign "$OWO_CODESIGN_IDENTITY" "$bin/$tool"
+done
+bash scripts/install-updater.sh --from "$bin"
+export PATH="${OWO_HOME:-$HOME/.owo}/global/releases/current:$PATH"
+owo --discover updater
+owo updater status
+owo updater enable
+```
+
+Setup keeps the prior release and preserves the existing setting. The initial value of `updater.cutting-edge` is off. The installer records the current tool paths and signing identity for the per-user LaunchAgents. Use `--dry-run` to inspect the jobs without changing anything. The updater reconnects when Control becomes available. Only the updater uses KeepAlive here.
+
+The calendar job runs `owo updater check` at minute zero of every local hour while logged in. Sleeping Macs can receive one delayed invocation on wake. Use that command for an immediate check. It returns while work continues. Read `owo updater status` or `owo --state updater status` for the latest result. The updater switches to its new executable after the worker finishes and carries the result across that handoff. A fresh launch starts with empty run history. A check while disabled or busy is rejected without launching another worker.
+
+Run `owo updater disable` to prevent future checks. It leaves an active update to finish. Agents can use `owo_updater_enable`, `owo_updater_disable`, `owo_updater_status` and `owo_updater_check` through `owo mcp`. Each takes an empty object.
+
 ## Discover services and read state
 
 The control layer is the protocol for declarations, requests and results. In OwO, `owod` brokers that protocol. Each service owns its actions and defines the state it publishes. An optional observer (the “brain”) can subscribe to published state, aggregate it and present a shared view. It has no decision-making or command role.

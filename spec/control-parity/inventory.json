@@ -1,6 +1,13 @@
 {
   "services": [
     {
+      "service": "updater",
+      "source": "core",
+      "human": "Terminal enable, disable, check and inspect, plus hourly launchd invocation of the same check",
+      "observable": "One shared config revision per change, retained update status and worker starts",
+      "actions": ["updater.enable", "updater.disable", "updater.status", "updater.check"]
+    },
+    {
       "service": "control",
       "source": "broker",
       "human": "Terminal discovery and named read-only state inspection",

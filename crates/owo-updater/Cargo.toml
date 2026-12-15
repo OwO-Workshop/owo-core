@@ -1,0 +1,14 @@
+[package]
+name = "owo-updater"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Opt-in development channel service for the OwO Line"
+publish = false
+
+[dependencies]
+owo-ctl.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

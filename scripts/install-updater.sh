@@ -1,0 +1,136 @@
+#!/usr/bin/env bash
+# Bootstrap only the development updater. Enabling is a separate Control action.
+set -euo pipefail
+umask 077
+exec python3 -IB - "$(dirname "$0")" "$@" <<'PY'
+import argparse
+import fcntl
+import json
+import os
+import plistlib
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+scripts = Path(sys.argv[1]).resolve()
+parser = argparse.ArgumentParser(prog='install-updater.sh')
+parser.add_argument('--from', dest='build', type=Path, help='add signed owo and owo-updater to a copy of the current release')
+parser.add_argument('--dry-run', action='store_true', help='print launchd definitions without writing or loading them')
+args = parser.parse_args(sys.argv[2:])
+home = Path.home()
+root = Path(os.environ.get('OWO_HOME') or (home / '.owo')).resolve() / 'global/releases'
+current = root / 'current'
+prefix = current / 'owo-updater'
+env = {k: os.environ[k] for k in ('OWO_HOME','OWO_CTL_SOCK','OWO_DEV_CERT','OWO_CODESIGN_IDENTITY','CARGO_HOME','RUSTUP_HOME') if os.environ.get(k)}
+# Preserve absolute developer tool directories but never persist a relative PATH.
+env['PATH'] = os.pathsep.join(dict.fromkeys([str(home / '.cargo/bin'),
+    *(p for p in os.get_exec_path() if os.path.isabs(p)), '/usr/bin','/bin','/usr/sbin','/sbin']))
+jobs = [
+    dict(Label='dev.owo.updater', ProgramArguments=[str(prefix)],
+         EnvironmentVariables=dict(env, OWO_UPDATER_EXEC=str(prefix)),
+         KeepAlive=True, AbandonProcessGroup=True, ProcessType='Background'),
+    dict(Label='dev.owo.updater.check', ProgramArguments=[str(current / 'owo'), 'updater', 'check'],
+         EnvironmentVariables=env, StartCalendarInterval={'Minute':0}, ProcessType='Background'),
+]
+if args.dry_run:
+    print(json.dumps(jobs, indent=2))
+    sys.exit(0)
+
+release = current.resolve(strict=True)
+if not current.is_symlink() or release.parent != root or not (release / 'owod').is_file():
+    sys.exit('Expected a managed OwO development release. Stage one with scripts/dev-swap.sh.')
+lock = (root / '.cutting-edge.lock').open('a')
+try:
+    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+except BlockingIOError:
+    sys.exit('An update is already running. Wait for owo updater status to show idle.')
+domain = f'gui/{os.getuid()}'
+agents = home / 'Library/LaunchAgents'
+agents.mkdir(parents=True, exist_ok=True)
+helpers = ('cutting-edge-worker.sh', 'cutting_edge.py')
+binaries = ('owo', 'owo-updater')
+
+def verify(directory):
+    for binary in binaries:
+        subprocess.run(['codesign', '--verify', '--strict', directory / binary], check=True)
+    for item in binaries + helpers:
+        if not (directory / item).is_file() or not os.access(directory / item, os.X_OK):
+            sys.exit(f'Missing executable {item}. Build both binaries and pass --from DIR.')
+
+if args.build:
+    candidate = Path(tempfile.mkdtemp(prefix='updater-', dir=root))
+    try:
+        shutil.copytree(release, candidate, symlinks=True, dirs_exist_ok=True)
+        for name in binaries + helpers:
+            path = candidate / name
+            path.unlink(missing_ok=True)
+            shutil.copyfile((args.build if name in binaries else scripts) / name, path)
+            path.chmod(0o700)
+            mirror = candidate / 'libexec'
+            if mirror.is_dir() and name in binaries:
+                if mirror.is_symlink():
+                    sys.exit('Expected a local libexec directory.')
+                (mirror / name).unlink(missing_ok=True)
+                os.link(path, mirror / name)
+        verify(candidate)
+        with tempfile.TemporaryDirectory(dir=root) as temp:
+            link = Path(temp) / 'current'
+            link.symlink_to(candidate.name)
+            if current.resolve() != release:
+                sys.exit('Release changed during setup. Retry once the other installation has finished.')
+            os.replace(link, current)
+    finally:
+        if current.resolve() != candidate:
+            shutil.rmtree(candidate)
+    print(f'Previous release retained at {release}')
+else:
+    verify(current)
+
+def write_job(path, data):
+    with tempfile.TemporaryDirectory(dir=agents) as temp:
+        staged = Path(temp) / path.name
+        staged.write_bytes(data)
+        os.replace(staged, path)
+
+
+def loaded(target):
+    return subprocess.run(['launchctl','print',target], capture_output=True).returncode == 0
+
+
+previous = []
+try:
+    for job in jobs:
+        label = job['Label']
+        target = f'{domain}/{label}'
+        file = agents / f'{label}.plist'
+        original = file.read_bytes() if file.exists() else None
+        active = loaded(target)
+        if active:
+            subprocess.run(['launchctl','bootout',target], check=True)
+        previous.append((target, file, original, active))
+        write_job(file, plistlib.dumps(job))
+        subprocess.run(['launchctl','bootstrap',domain,file], check=True)
+except (OSError, subprocess.CalledProcessError) as error:
+    print(f'Updater installation failed ({error}). Restoring previous jobs.', file=sys.stderr)
+    if args.build and current.resolve() == candidate:
+        with tempfile.TemporaryDirectory(dir=root) as temp:
+            link = Path(temp) / 'current'
+            link.symlink_to(release.name)
+            os.replace(link, current)
+    for target, file, original, active in reversed(previous):
+        try:
+            if loaded(target):
+                subprocess.run(['launchctl','bootout',target], check=True)
+            if original is None:
+                file.unlink(missing_ok=True)
+            else:
+                write_job(file, original)
+                if active:
+                    subprocess.run(['launchctl','bootstrap',domain,file], check=True)
+        except (OSError, subprocess.CalledProcessError) as rollback_error:
+            print(f'Check {target} manually ({rollback_error}).', file=sys.stderr)
+    sys.exit('Check launchctl in the logged-in desktop account, then retry.')
+print('Installed. Inspect with owo updater status and opt in with owo updater enable.')
+PY

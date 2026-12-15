@@ -36,7 +36,7 @@ pub const MAX_MCP_SCHEMA_DEPTH: usize = 32;
 /// Known first-party OwO Line v2 core service IDs (in addition to `owo`, `owod`, `owo-*`).
 pub const FIRST_PARTY_SERVICE_IDS: &[&str] = &[
     "auth", "authd", "buddy", "config", "control", "harness", "hw", "log", "macros", "mux", "ptyd",
-    "session", "speak", "state", "stats",
+    "session", "speak", "state", "stats", "updater",
 ];
 
 /// Returns `true` when `record` must be treated as an untrusted third-party plugin.
