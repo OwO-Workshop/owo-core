@@ -1994,7 +1994,8 @@ impl PtyStreamTerminal {
         self.screen.feed_replay_bytes(data);
     }
 
-    /// Clears visible grid contents, saved scrollback history, and selection, resetting cursor to `(0, 0)`.
+    /// Clears visible grid contents, saved scrollback history, and selection on the primary
+    /// screen, resetting DECSTBM and cursor to `(0, 0)`. No-op while alternate screen is active.
     pub fn clear_scrollback(&mut self) {
         self.screen.clear_scrollback();
     }
