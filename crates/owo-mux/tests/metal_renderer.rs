@@ -274,12 +274,12 @@ fn metal_renderer_renders_all_four_primitives_with_crisp_fidelity() -> TestResul
     }
 
     // Color-independent per-grapheme R8Unorm text atlas reuse (`A4.3`):
-    // - "OwO METAL" (13pt bold, rendered twice in different colors) -> 8 unique graphemes ('O','w',' ','M','E','T','A','L')
-    // - "WWWWWWWWWW" (14pt regular, clipped to 24px) -> 1 unique grapheme ('W')
+    // - "OwO METAL" (13pt bold, rendered twice in different colors) -> 7 visible graphemes ('O','w','M','E','T','A','L'; space uses zero GPU atlas storage)
+    // - "WWWWWWWWWW" (14pt regular, clipped to 24px) -> 1 visible grapheme ('W')
     let stats = gpu.stats();
     assert_eq!(
-        stats.text_atlas_entries, 9,
-        "per-grapheme R8Unorm atlas must reuse graphemes across colors and repeated characters"
+        stats.text_atlas_entries, 8,
+        "per-grapheme R8Unorm atlas must reuse visible graphemes across colors and repeated characters"
     );
     assert_eq!(
         stats.text_atlas_resets, 0,
@@ -517,7 +517,7 @@ fn metal_renderer_handles_120_frames_resizes_and_bounded_atlas_eviction() -> Tes
         steady_stats.text_atlas_entries
     );
 
-    // 3. Bounded text atlas eviction (> 2048 unique (style, grapheme) pairs triggers clean reset).
+    // 3. Bounded text atlas eviction (> 2048 unique (style, grapheme) pairs triggers non-blocking shelf-LRU eviction).
     // Use a wide unclipped rect so every grapheme in `alphabet` (78 chars) enters the atlas
     // across 36 distinct font sizes (78 * 36 = 2,808 > 2,048).
     let alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789!@#$%^&*()-_=+[]{}";

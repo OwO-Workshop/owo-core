@@ -661,14 +661,14 @@ fn color_emoji_renders_chromatic_rgb_not_monochrome_with_metal_cpu_parity() -> T
         fg,
         base.with_dim(true),
     ));
-    // Row 2 (y=84..104): non-CellGrid UI text containing color emoji.
+    // Row 2 (y=84..104): non-CellGrid translucent UI text mixing ASCII + color emoji + PUA.
     scene.push_text(SceneText::new(
         "emoji_ui",
         Rect::new(16.0, 84.0, 320.0, ROW_H),
-        "Status 🔥 OK 🚀",
+        "Status 🔥 OK 🚀 \u{E999}",
         FONT_SIZE,
         false,
-        fg,
+        ColorRgba::rgba(255, 255, 255, 160),
         TextAlign::Left,
     ));
 
@@ -957,16 +957,18 @@ fn vt_authoritative_cell_grid_spans_override_eaw_width_heuristics() -> TestResul
         CellGridSpan::new(6, 1, b_end, c_end),
         CellGridSpan::new(7, 1, 999, 1005), // invalid byte bounds: must be ignored safely
     ];
-    scene.push_text(SceneText::cell_grid_with_spans(
-        "vt_spans",
-        Rect::new(origin_x, 42.0, 220.0, ROW_H),
-        text,
-        FONT_SIZE,
-        false,
-        fg,
-        base.with_underline(true),
-        spans,
-    ));
+    scene.push_text(
+        SceneText::cell_grid(
+            "vt_spans",
+            Rect::new(origin_x, 42.0, 220.0, ROW_H),
+            text,
+            FONT_SIZE,
+            false,
+            fg,
+            base.with_underline(true),
+        )
+        .with_cell_spans(spans),
+    );
 
     let mut gpu = MetalSceneRenderer::new()?;
     let (gpu_frame, _timings) = gpu.render_to_offscreen_texture(&scene)?;
@@ -1001,9 +1003,6 @@ fn vt_authoritative_cell_grid_spans_override_eaw_width_heuristics() -> TestResul
 
 #[test]
 fn combined_emoji_pua_and_styled_underlines_showcase_maintains_parity() -> TestResult {
-    use owo_mux::clock::ManualClock;
-    use owo_mux::headless::HeadlessMuxHost;
-
     let bg = ColorRgba::rgb(16, 18, 26);
     let fg = ColorRgba::rgb(236, 240, 248);
     let accent = ColorRgba::rgb(125, 211, 252);
@@ -1013,7 +1012,7 @@ fn combined_emoji_pua_and_styled_underlines_showcase_maintains_parity() -> TestR
     scene.push_text(SceneText::new(
         "hdr",
         Rect::new(16.0, 10.0, 528.0, 22.0),
-        "AFTER (#347): BGRA8 Color Emoji | Native PUA | Styled Undercurls",
+        "BGRA8 Color Emoji | Native PUA | Styled Undercurls",
         12.0,
         true,
         accent,
@@ -1105,11 +1104,5 @@ fn combined_emoji_pua_and_styled_underlines_showcase_maintains_parity() -> TestR
         count_chromatic_pixels(&gpu_frame, 140, 80, 560, 140, 40) > 200,
         "showcase emoji row must render full color RGB on Metal"
     );
-
-    if let Some(out_path) = std::env::var_os("OWO_MUX_WRITE_SHOWCASE_PNG") {
-        let mut host = HeadlessMuxHost::new_metal(ManualClock::new(1_000))?;
-        let png = host.capture_png(&scene)?;
-        std::fs::write(out_path, png)?;
-    }
     Ok(())
 }

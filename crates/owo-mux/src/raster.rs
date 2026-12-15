@@ -1506,7 +1506,7 @@ fn blend_pixel(dst: &mut [u8; 4], src: [u8; 4]) {
 }
 
 #[cfg(target_os = "macos")]
-pub(crate) use macos_text::{CoreTextCache, GlyphBitmap, MAX_PHYS_FONT_SIZE};
+pub(crate) use macos_text::{CoreTextCache, GlyphBitmap, RasterizedGlyphRun, MAX_PHYS_FONT_SIZE};
 
 #[cfg(target_os = "macos")]
 mod macos_text {
@@ -1638,6 +1638,7 @@ mod macos_text {
         ) -> *mut c_void;
         fn CGContextSetTextMatrix(c: *mut c_void, t: CGAffineTransform);
         fn CGContextSetTextPosition(c: *mut c_void, x: f64, y: f64);
+        fn CGContextSetAlpha(c: *mut c_void, alpha: f64);
     }
 
     #[link(name = "CoreText", kind = "framework")]
@@ -1849,8 +1850,6 @@ mod macos_text {
         pad_x: i32,
         baseline_from_top: i32,
         line_width: f64,
-        ascent: f64,
-        descent: f64,
         is_color: bool,
         /// Premultiplied RGBA8 tight glyph bitmap (`width * height * 4`).
         rgba: Vec<u8>,
@@ -2045,7 +2044,7 @@ mod macos_text {
                 f64::from(color.r) / 255.0,
                 f64::from(color.g) / 255.0,
                 f64::from(color.b) / 255.0,
-                f64::from(color.a) / 255.0,
+                1.0,
             ];
             // SAFETY: `assets.rgb_space` is DeviceRGB and `components` has 4 `CGFloat`s.
             let color_ptr =
@@ -2133,7 +2132,9 @@ mod macos_text {
             let ctx = CfRef::from_raw(ctx_ptr.cast_const(), "CGBitmapContextCreate(text_run)")?;
             let cg_baseline_y = (bmp_h as f64) - f64::from(baseline_from_top);
             // SAFETY: `ctx` and `line` are valid CoreGraphics/CoreText references.
+            // `CGContextSetAlpha` applies uniform opacity to both monochrome runs and `sbix`/`COLR` color emoji.
             unsafe {
+                CGContextSetAlpha(ctx.as_mut_ptr(), f64::from(color.a) / 255.0);
                 CGContextSetTextMatrix(ctx.as_mut_ptr(), CGAffineTransform::IDENTITY);
                 CGContextSetTextPosition(ctx.as_mut_ptr(), f64::from(GLYPH_PAD_PX), cg_baseline_y);
                 CTLineDraw(line.as_ptr(), ctx.as_mut_ptr());
@@ -2174,8 +2175,6 @@ mod macos_text {
                     pad_x: GLYPH_PAD_PX,
                     baseline_from_top,
                     line_width,
-                    ascent,
-                    descent,
                     is_color: info.has_color_glyphs,
                     rgba: Vec::new(),
                     last_used: 0,
@@ -2193,28 +2192,12 @@ mod macos_text {
                     .copy_from_slice(&rgba[src_start..src_start + crop_stride]);
             }
 
-            // CoreText `sbix`/`COLR` bitmap glyphs ignore `kCTForegroundColorAttributeName` alpha;
-            // apply `color.a` (e.g., SGR 2 dim) so CPU and Metal GPU match on translucent emoji.
-            if info.all_color_runs && color.a < 255 {
-                let alpha = u32::from(color.a);
-                for px in cropped.as_chunks_mut::<4>().0 {
-                    if px[3] != 0 {
-                        px[0] = div255_round(u32::from(px[0]) * alpha) as u8;
-                        px[1] = div255_round(u32::from(px[1]) * alpha) as u8;
-                        px[2] = div255_round(u32::from(px[2]) * alpha) as u8;
-                        px[3] = div255_round(u32::from(px[3]) * alpha) as u8;
-                    }
-                }
-            }
-
             Ok(CachedTextRun {
                 width: crop_w as u32,
                 height: crop_h as u32,
                 pad_x: GLYPH_PAD_PX - (min_x as i32),
                 baseline_from_top: baseline_from_top - (min_y as i32),
                 line_width,
-                ascent,
-                descent,
                 is_color: info.has_color_glyphs,
                 rgba: cropped,
                 last_used: 0,
@@ -2457,7 +2440,7 @@ mod macos_text {
                             );
                         }
                         if let Some(wave) = deco.undercurl {
-                            draw_undercurl_cpu(rgba, dst_stride, wave, ul_color, opaque_dst);
+                            draw_undercurl_cpu(rgba, dst_stride, wave, ul_color);
                         }
                     }
                     if let Some(strike) = deco.strikethrough {
@@ -2477,53 +2460,77 @@ mod macos_text {
                     continue;
                 }
 
+                // Non-CellGrid UI text (Left/Center/Right): route per-grapheme identically to
+                // `MetalSceneRenderer` so mixed ASCII + PUA/Nerd Font icons and translucent color
+                // emoji stay pixel-locked between CPU and Metal.
                 let style = TextStyleKey {
                     phys_size_tenths,
                     bold: item.bold,
                     italic: false,
                     color_rgba: pack_rgba(item.color),
                 };
-                let run = self.get_or_rasterize(style, item.color, &item.text)?;
-                if run.width == 0 || run.height == 0 {
-                    continue;
-                }
-
-                let line_h = run.ascent + run.descent;
+                let (ascent, descent) = self.font_metrics(item.bold, false, phys_size_tenths)?;
+                let line_h = ascent + descent;
                 let y_top_baseline = if rh > line_h {
-                    ry + (rh - line_h) * 0.5 + run.ascent
+                    ry + (rh - line_h) * 0.5 + ascent
                 } else {
-                    ry + run.ascent
+                    ry + ascent
                 };
-                let cg_x = match item.align {
-                    TextAlign::Left | TextAlign::CellGrid(_) => rx,
-                    TextAlign::Center => rx + (rw - run.line_width) * 0.5,
-                    TextAlign::Right => rx + rw - run.line_width,
-                };
+                let clip_x0_f = clip_x0 as f64;
+                let clip_x1_f = clip_x1 as f64;
 
-                let dst_origin_x = (cg_x.round() as i64) - i64::from(run.pad_x);
-                let dst_origin_y =
-                    (y_top_baseline.round() as i64) - i64::from(run.baseline_from_top);
-
-                let x_start = dst_origin_x.max(clip_x0);
-                let x_end = (dst_origin_x + i64::from(run.width)).min(clip_x1);
-                let y_start = dst_origin_y.max(clip_y0);
-                let y_end = (dst_origin_y + i64::from(run.height)).min(clip_y1);
-                if x_end <= x_start || y_end <= y_start {
-                    continue;
+                let mut ui_clusters: Vec<(&str, f64)> = Vec::new();
+                let mut total_width = 0.0f64;
+                for cluster in iter_cell_grid_clusters(&item.text) {
+                    let line_w = self
+                        .get_or_rasterize(style, item.color, cluster.grapheme)?
+                        .line_width;
+                    total_width += line_w;
+                    ui_clusters.push((cluster.grapheme, line_w));
+                    if matches!(item.align, TextAlign::Left)
+                        && rx + total_width - phys_font_size > clip_x1_f
+                    {
+                        break;
+                    }
                 }
 
-                let src_stride = (run.width as usize) * 4;
-                let sx_start = (x_start - dst_origin_x) as usize;
-                let count = (x_end - x_start) as usize;
-                let dst_x_off = (x_start as usize) * 4;
-                let src_x_off = sx_start * 4;
-                let row_bytes = count * 4;
-
-                for dy in y_start..y_end {
-                    let sy = (dy - dst_origin_y) as usize;
-                    let src_row = &run.rgba[sy * src_stride + src_x_off..][..row_bytes];
-                    let dst_row = &mut rgba[(dy as usize) * dst_stride + dst_x_off..][..row_bytes];
-                    blend_premul_span(dst_row, src_row, opaque_dst);
+                let mut pen_x = match item.align {
+                    TextAlign::Left | TextAlign::CellGrid(_) => rx,
+                    TextAlign::Center => rx + (rw - total_width) * 0.5,
+                    TextAlign::Right => rx + rw - total_width,
+                };
+                for (grapheme, line_w) in ui_clusters {
+                    if pen_x + line_w + phys_font_size >= clip_x0_f
+                        && pen_x - phys_font_size <= clip_x1_f
+                    {
+                        let run = self.get_or_rasterize(style, item.color, grapheme)?;
+                        if run.width > 0 && run.height > 0 {
+                            let dst_origin_x = (pen_x.round() as i64) - i64::from(run.pad_x);
+                            let dst_origin_y = (y_top_baseline.round() as i64)
+                                - i64::from(run.baseline_from_top);
+                            let x_start = dst_origin_x.max(clip_x0);
+                            let x_end = (dst_origin_x + i64::from(run.width)).min(clip_x1);
+                            let y_start = dst_origin_y.max(clip_y0);
+                            let y_end = (dst_origin_y + i64::from(run.height)).min(clip_y1);
+                            if x_end > x_start && y_end > y_start {
+                                let src_stride = (run.width as usize) * 4;
+                                let sx_start = (x_start - dst_origin_x) as usize;
+                                let count = (x_end - x_start) as usize;
+                                let dst_x_off = (x_start as usize) * 4;
+                                let src_x_off = sx_start * 4;
+                                let row_bytes = count * 4;
+                                for dy in y_start..y_end {
+                                    let sy = (dy - dst_origin_y) as usize;
+                                    let src_row =
+                                        &run.rgba[sy * src_stride + src_x_off..][..row_bytes];
+                                    let dst_row = &mut rgba[(dy as usize) * dst_stride + dst_x_off..]
+                                        [..row_bytes];
+                                    blend_premul_span(dst_row, src_row, opaque_dst);
+                                }
+                            }
+                        }
+                    }
+                    pen_x += line_w;
                 }
             }
 
@@ -2581,7 +2588,6 @@ mod macos_text {
     #[derive(Clone, Copy)]
     struct LineGlyphInfo {
         has_color_glyphs: bool,
-        all_color_runs: bool,
         all_notdef: bool,
     }
 
@@ -2616,15 +2622,12 @@ mod macos_text {
         if runs_arr.is_null() {
             return LineGlyphInfo {
                 has_color_glyphs: false,
-                all_color_runs: false,
                 all_notdef: false,
             };
         }
         // SAFETY: `runs_arr` is a valid non-null `CFArrayRef`.
         let run_count = unsafe { CFArrayGetCount(runs_arr) }.max(0);
         let mut has_color_glyphs = false;
-        let mut non_empty_runs = 0usize;
-        let mut color_runs = 0usize;
         let mut total_glyphs = 0usize;
         let mut has_non_zero_glyph = false;
         let mut glyph_stack = [0u16; 32];
@@ -2640,7 +2643,6 @@ mod macos_text {
             if g_count == 0 {
                 continue;
             }
-            non_empty_runs += 1;
             total_glyphs += g_count;
 
             let mut run_is_last_resort = false;
@@ -2654,7 +2656,6 @@ mod macos_text {
                     let traits = unsafe { CTFontGetSymbolicTraits(run_font) };
                     if (traits & K_CT_FONT_TRAIT_COLOR_GLYPHS) != 0 {
                         has_color_glyphs = true;
-                        color_runs += 1;
                     }
                     if run_font != primary_font && is_last_resort_font(run_font) {
                         run_is_last_resort = true;
@@ -2686,7 +2687,6 @@ mod macos_text {
 
         LineGlyphInfo {
             has_color_glyphs,
-            all_color_runs: non_empty_runs > 0 && color_runs == non_empty_runs,
             all_notdef: total_glyphs > 0 && !has_non_zero_glyph,
         }
     }
@@ -2807,8 +2807,6 @@ mod macos_text {
             pad_x: 0,
             baseline_from_top: asc_px as i32,
             line_width: cell_w as f64,
-            ascent,
-            descent,
             is_color: false,
             rgba,
             last_used: 0,
@@ -2820,7 +2818,6 @@ mod macos_text {
         dst_stride: usize,
         wave: UndercurlGeometry,
         color: ColorRgba,
-        opaque_dst: bool,
     ) {
         if color.a == 0 || wave.x1 <= wave.x0 || wave.y1 <= wave.y0 {
             return;
@@ -2841,19 +2838,7 @@ mod macos_text {
                 let off = row_off + (x as usize) * 4;
                 if let Some(dst) = rgba.get_mut(off..off + 4) {
                     let mut px = [dst[0], dst[1], dst[2], dst[3]];
-                    if opaque_dst {
-                        let sa = u32::from(eff_a);
-                        let inv_a = 255 - sa;
-                        px[0] =
-                            div255_round(u32::from(color.r) * sa + u32::from(px[0]) * inv_a) as u8;
-                        px[1] =
-                            div255_round(u32::from(color.g) * sa + u32::from(px[1]) * inv_a) as u8;
-                        px[2] =
-                            div255_round(u32::from(color.b) * sa + u32::from(px[2]) * inv_a) as u8;
-                        px[3] = 255;
-                    } else {
-                        blend_pixel(&mut px, [color.r, color.g, color.b, eff_a]);
-                    }
+                    blend_pixel(&mut px, [color.r, color.g, color.b, eff_a]);
                     dst.copy_from_slice(&px);
                 }
             }

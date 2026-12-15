@@ -543,12 +543,12 @@ pub enum UnderlineStyle {
     Dashed,
 }
 
-/// Monospace cell-grid styling options for [`TextAlign::CellGrid`] and [`TextAlign::CellGridSpans`].
+/// Monospace cell-grid styling options for [`TextAlign::CellGrid`].
 ///
 /// When active on a [`SceneText`], both `MetalSceneRenderer` and `SceneRasterTarget` rasterize
 /// and cache individual glyph clusters keyed by `(cluster, font_size, bold, italic)` and place
 /// each cluster at exact cell-aligned X coordinates (`x + col * cell_advance`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Eq)]
 pub struct CellGridStyle {
     /// Canonicalized `f32::to_bits()` of logical points per terminal column (`> 0.0`).
     cell_advance_bits: u32,
@@ -565,8 +565,20 @@ pub struct CellGridStyle {
     /// Optional SGR 58 independent underline color (defaults to effective foreground when `None`).
     pub underline_color: Option<ColorRgba>,
     /// True when `SceneText::text` carries VT-authoritative `(col, width, byte_start, byte_end)`
-    /// span metadata attached via [`SceneText::cell_grid_with_spans`] / [`SceneText::with_cell_spans`].
+    /// span metadata attached via [`SceneText::with_cell_spans`].
     authoritative_spans: bool,
+}
+
+impl PartialEq for CellGridStyle {
+    fn eq(&self, other: &Self) -> bool {
+        self.cell_advance_bits == other.cell_advance_bits
+            && self.italic == other.italic
+            && self.dim == other.dim
+            && self.underline == other.underline
+            && self.strikethrough == other.strikethrough
+            && self.underline_style == other.underline_style
+            && self.underline_color == other.underline_color
+    }
 }
 
 impl CellGridStyle {
@@ -655,12 +667,6 @@ impl CellGridStyle {
             None => effective_fg,
         }
     }
-    /// Returns `true` when VT-authoritative cell column/width spans are attached to this run.
-    #[must_use]
-    pub const fn has_authoritative_spans(self) -> bool {
-        self.authoritative_spans
-    }
-
     const fn with_authoritative_spans(mut self, enabled: bool) -> Self {
         self.authoritative_spans = enabled;
         self
@@ -1020,6 +1026,14 @@ pub fn compute_cell_decorations(params: CellDecorationParams) -> CellDecorations
         || (ul_style == UnderlineStyle::None && !params.style.strikethrough)
         || !params.cell_advance_px.is_finite()
         || params.cell_advance_px <= 0.0
+        || !params.scale.is_finite()
+        || params.scale <= 0.0
+        || !params.rx.is_finite()
+        || !params.ry.is_finite()
+        || !params.rw.is_finite()
+        || !params.rh.is_finite()
+        || !params.ascent.is_finite()
+        || !params.descent.is_finite()
     {
         return empty;
     }
@@ -1040,18 +1054,20 @@ pub fn compute_cell_decorations(params: CellDecorationParams) -> CellDecorations
         return empty;
     }
 
+    let clip_h = (clip_y1 - clip_y0).max(1);
     let line_h = params.ascent + params.descent;
     let y_top_baseline = if params.rh > line_h {
         params.ry + (params.rh - line_h) * 0.5 + params.ascent
     } else {
         params.ry + params.ascent
     };
-    let stroke_h = (params.scale.round() as i64).max(1);
+    let stroke_h = (params.scale.round() as i64).clamp(1, clip_h);
 
     let make_stroke = |raw_y0: i64, h: i64| -> Option<CellStrokeRect> {
-        let max_y0 = (clip_y1 - h).max(clip_y0);
+        let h = h.clamp(1, clip_h);
+        let max_y0 = clip_y1.saturating_sub(h).max(clip_y0);
         let y0 = raw_y0.clamp(clip_y0, max_y0);
-        let y1 = (y0 + h).min(clip_y1);
+        let y1 = y0.saturating_add(h).min(clip_y1);
         (y1 > y0).then_some(CellStrokeRect {
             x0: span_x0,
             y0,
@@ -1074,23 +1090,31 @@ pub fn compute_cell_decorations(params: CellDecorationParams) -> CellDecorations
         UnderlineStyle::Double => {
             let bar_h = (stroke_h / 2).max(1);
             let gap = stroke_h.max(1);
-            let top_raw = u_y0 - (bar_h + gap) / 2;
+            let top_raw = u_y0.saturating_sub(bar_h.saturating_add(gap) / 2);
             if let Some(top) = make_stroke(top_raw, bar_h) {
                 underline_rects.push(top);
-                if let Some(bot) = make_stroke(top.y0 + bar_h + gap, bar_h) {
-                    if bot.y0 != top.y0 {
+                let bot_raw = top.y0.saturating_add(bar_h).saturating_add(gap);
+                if let Some(bot) = make_stroke(bot_raw, bar_h) {
+                    if bot.y0 >= top.y1 {
                         underline_rects.push(bot);
                     }
                 }
             }
         }
-        UnderlineStyle::Dotted => {
+        UnderlineStyle::Dotted | UnderlineStyle::Dashed => {
             if let Some(band) = make_stroke(u_y0, stroke_h) {
-                let dot_w = stroke_h.max(1);
-                let step = dot_w.saturating_mul(2).max(2);
+                let (seg_w, step) = if ul_style == UnderlineStyle::Dotted {
+                    let dot_w = stroke_h.max(1);
+                    (dot_w, dot_w.saturating_mul(2).max(2))
+                } else {
+                    let dash_w =
+                        ((params.cell_advance_px * 0.5).round() as i64).max(stroke_h.saturating_mul(2));
+                    let gap_w = ((params.cell_advance_px * 0.3).round() as i64).max(stroke_h);
+                    (dash_w.max(1), dash_w.saturating_add(gap_w).max(2))
+                };
                 let mut x = span_x0;
                 while x < span_x1 {
-                    let x1 = (x + dot_w).min(span_x1);
+                    let x1 = x.saturating_add(seg_w).min(span_x1);
                     if x1 > x {
                         underline_rects.push(CellStrokeRect {
                             x0: x,
@@ -1099,35 +1123,19 @@ pub fn compute_cell_decorations(params: CellDecorationParams) -> CellDecorations
                             y1: band.y1,
                         });
                     }
-                    x = x.saturating_add(step);
-                }
-            }
-        }
-        UnderlineStyle::Dashed => {
-            if let Some(band) = make_stroke(u_y0, stroke_h) {
-                let dash_w = ((params.cell_advance_px * 0.5).round() as i64).max(stroke_h * 2);
-                let gap_w = ((params.cell_advance_px * 0.3).round() as i64).max(stroke_h);
-                let step = dash_w.saturating_add(gap_w).max(2);
-                let mut x = span_x0;
-                while x < span_x1 {
-                    let x1 = (x + dash_w).min(span_x1);
-                    if x1 > x {
-                        underline_rects.push(CellStrokeRect {
-                            x0: x,
-                            y0: band.y0,
-                            x1,
-                            y1: band.y1,
-                        });
+                    let next = x.saturating_add(step);
+                    if next <= x {
+                        break;
                     }
-                    x = x.saturating_add(step);
+                    x = next;
                 }
             }
         }
         UnderlineStyle::Curly => {
             let wavelength = (params.cell_advance_px as f32).max(4.0);
-            let max_amp = ((clip_y1 - clip_y0) as f64) * 0.25;
+            let max_amp = (clip_h as f64) * 0.25;
             let amplitude = ((params.descent * 0.32).max(params.scale * 1.05).min(max_amp)) as f32;
-            let half_thickness = (params.scale * 0.55).max(0.65) as f32;
+            let half_thickness = (params.scale * 0.55).max(0.65).min((clip_h as f64) * 0.5) as f32;
             let pad = (amplitude + half_thickness + 1.0).ceil();
             let raw_cy = (u_y0 as f32) + (stroke_h as f32) * 0.5;
             let min_cy = (clip_y0 as f32) + amplitude + half_thickness;
@@ -1167,16 +1175,6 @@ pub fn compute_cell_decorations(params: CellDecorationParams) -> CellDecorations
         undercurl,
         strikethrough,
     }
-}
-
-/// Computes clipped physical-pixel rectangles for optional single underline and SGR 9
-/// strikethrough strokes so `MetalSceneRenderer` and `SceneRasterTarget` stay pixel-locked.
-#[must_use]
-pub fn compute_cell_decoration_rects(
-    params: CellDecorationParams,
-) -> (Option<CellStrokeRect>, Option<CellStrokeRect>) {
-    let deco = compute_cell_decorations(params);
-    (deco.underline_rects.first().copied(), deco.strikethrough)
 }
 
 /// Monospace `0xProto` text run rendered inside `(x, y, width, height)` in logical points.
@@ -1257,34 +1255,7 @@ impl SceneText {
             font_size,
             bold,
             color,
-            TextAlign::CellGrid(style),
-        )
-    }
-
-    /// Constructs a cell-grid monospace terminal text run with explicit VT-authoritative
-    /// `(col, width, byte_start, byte_end)` cell spans into `text`.
-    #[must_use]
-    #[allow(clippy::too_many_arguments)]
-    pub fn cell_grid_with_spans(
-        id: impl Into<String>,
-        rect: Rect,
-        text: impl Into<String>,
-        font_size: f64,
-        bold: bool,
-        color: ColorRgba,
-        style: CellGridStyle,
-        spans: impl AsRef<[CellGridSpan]>,
-    ) -> Self {
-        let raw = text.into();
-        let encoded = encode_authoritative_spans(&raw, spans.as_ref());
-        Self::new(
-            id,
-            rect,
-            encoded,
-            font_size,
-            bold,
-            color,
-            TextAlign::CellGrid(style.with_authoritative_spans(true)),
+            TextAlign::CellGrid(style.with_authoritative_spans(false)),
         )
     }
 
@@ -1318,17 +1289,14 @@ impl SceneText {
     #[must_use]
     pub const fn with_cell_grid(mut self, style: CellGridStyle) -> Self {
         let preserve_spans = matches!(self.align, TextAlign::CellGrid(s) if s.authoritative_spans);
-        self.align = TextAlign::CellGrid(style.with_authoritative_spans(
-            style.authoritative_spans || preserve_spans,
-        ));
+        self.align = TextAlign::CellGrid(style.with_authoritative_spans(preserve_spans));
         self
     }
 
     /// Attaches VT-authoritative cell column/width spans to a cell-grid text run.
     #[must_use]
     pub fn with_cell_spans(mut self, spans: impl AsRef<[CellGridSpan]>) -> Self {
-        let raw = self.display_text().to_owned();
-        self.text = encode_authoritative_spans(&raw, spans.as_ref());
+        self.text = encode_authoritative_spans(self.display_text(), spans.as_ref());
         let style = self
             .cell_grid_style()
             .unwrap_or_else(|| CellGridStyle::new(0.0));
@@ -1358,7 +1326,7 @@ impl SceneText {
     }
 
     /// Returns a zero-allocation iterator over VT-authoritative `(CellGridSpan, grapheme)`
-    /// entries when attached via [`Self::cell_grid_with_spans`] or [`Self::with_cell_spans`].
+    /// entries when attached via [`Self::with_cell_spans`].
     #[must_use]
     pub fn iter_cell_grid_spans(&self) -> Option<CellGridSpanIter<'_>> {
         if !matches!(self.align, TextAlign::CellGrid(s) if s.authoritative_spans) {
@@ -1839,16 +1807,15 @@ pub use macos_activation::ensure_prohibited_activation_policy;
 /// [`crate::metal_renderer::MetalSceneRenderer`] GPU pipeline (`A4.4`).
 pub type MetalOffscreenTarget = crate::metal_renderer::MetalSceneRenderer;
 
-/// Classification for characters needing geometric quad fallbacks or safe glyph substitution
-/// when the embedded `0xProto` font lacks native coverage (box-drawing, block elements,
-/// Powerline separators, and Private Use Area icons).
+/// Classification for characters needing gapless geometric quad fallbacks (box-drawing and
+/// block elements) versus flowing natively to CoreText font fallback.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GlyphFallback {
     /// Character should be rendered directly by the font rasterizer.
     Native,
     /// Character is rendered as pixel-aligned geometric quads (emit space in text run).
     RenderedQuads,
-    /// Character is outside font coverage; substitute this safe readable glyph.
+    /// Legacy variant retained for source compatibility; `classify_glyph_fallback` never emits it.
     Substitute(char),
 }
 
@@ -2293,5 +2260,102 @@ mod tests {
                 ch as u32
             );
         }
+    }
+
+    #[test]
+    fn cell_decorations_guard_extreme_scale_nan_and_non_overlapping_double() {
+        let base_style = CellGridStyle::new(8.06)
+            .with_underline_style(UnderlineStyle::Double)
+            .with_strikethrough(true);
+        // Non-finite and non-positive scales must return empty without overflow/panic.
+        for bad_scale in [0.0, -2.0, f64::NAN, f64::INFINITY] {
+            let deco = compute_cell_decorations(CellDecorationParams {
+                rx: 0.0,
+                ry: 0.0,
+                rw: 100.0,
+                rh: 20.0,
+                phys_w: 200,
+                phys_h: 40,
+                scale: bad_scale,
+                ascent: 14.0,
+                descent: 4.0,
+                total_cols: 5,
+                cell_advance_px: 16.0,
+                style: base_style,
+            });
+            assert!(deco.underline_rects.is_empty());
+            assert!(deco.undercurl.is_none());
+            assert!(deco.strikethrough.is_none());
+        }
+        // Extreme finite scale must saturate cleanly without integer overflow.
+        let extreme = compute_cell_decorations(CellDecorationParams {
+            rx: 0.0,
+            ry: 0.0,
+            rw: 100.0,
+            rh: 20.0,
+            phys_w: 200,
+            phys_h: 40,
+            scale: 1.0e18,
+            ascent: 14.0,
+            descent: 4.0,
+            total_cols: 5,
+            cell_advance_px: 16.0,
+            style: base_style,
+        });
+        assert!(!extreme.underline_rects.is_empty());
+
+        // Tight 3px clip box at 4x scale (bar_h = 2) must not emit overlapping double bars.
+        let tight = compute_cell_decorations(CellDecorationParams {
+            rx: 0.0,
+            ry: 0.0,
+            rw: 80.0,
+            rh: 3.0,
+            phys_w: 100,
+            phys_h: 10,
+            scale: 4.0,
+            ascent: 2.0,
+            descent: 1.0,
+            total_cols: 4,
+            cell_advance_px: 16.0,
+            style: base_style,
+        });
+        if tight.underline_rects.len() == 2 {
+            assert!(tight.underline_rects[1].y0 >= tight.underline_rects[0].y1);
+        }
+    }
+
+    #[test]
+    fn copied_span_style_never_leaks_authoritative_flag_or_breaks_equality() {
+        let base = CellGridStyle::new(8.06).with_underline(true);
+        let span_run = SceneText::cell_grid(
+            "spanned",
+            Rect::new(0.0, 0.0, 80.0, 20.0),
+            "AB",
+            13.0,
+            false,
+            ColorRgba::rgb(255, 255, 255),
+            base,
+        )
+        .with_cell_spans([CellGridSpan::new(0, 1, 0, 1), CellGridSpan::new(2, 1, 1, 2)]);
+
+        // PartialEq excludes internal authoritative_spans metadata flag.
+        assert_eq!(span_run.cell_grid_style(), Some(base));
+        assert_eq!(span_run.display_text(), "AB");
+
+        // Reusing the copied style on a plain run containing '\0' must NOT enable span parsing.
+        let Some(copied_style) = span_run.cell_grid_style() else {
+            return;
+        };
+        let plain_with_nul = SceneText::cell_grid(
+            "plain",
+            Rect::new(0.0, 0.0, 80.0, 20.0),
+            "a\0b",
+            13.0,
+            false,
+            ColorRgba::rgb(255, 255, 255),
+            copied_style,
+        );
+        assert!(plain_with_nul.iter_cell_grid_spans().is_none());
+        assert_eq!(plain_with_nul.display_text(), "a\0b");
     }
 }
