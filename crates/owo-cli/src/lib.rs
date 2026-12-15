@@ -14,6 +14,7 @@
 
 pub mod bridge_cmd;
 pub mod capture;
+pub mod control;
 pub mod daemon_cmd;
 pub mod doctor_backup;
 pub mod lifecycle;
@@ -80,6 +81,7 @@ pub enum Route {
         command: String,
         args: Vec<String>,
     },
+    ControlRead { action: String, args: Vec<String> },
     Capture {
         target: String,
         args: Vec<String>,
@@ -111,6 +113,10 @@ pub fn parse_route(args: &[&str]) -> Route {
     match args {
         [] | ["--help" | "-h" | "help", ..] => Route::Help,
         ["--version" | "-V" | "version"] => Route::Version,
+        [flag @ ("--discover" | "--state"), rest @ ..] => Route::ControlRead {
+            action: flag.trim_start_matches("--").to_owned(),
+            args: rest.iter().map(|s| (*s).to_owned()).collect(),
+        },
         ["capture"] => Route::Capture {
             target: String::new(),
             args: Vec::new(),
@@ -231,6 +237,9 @@ pub fn run_cli_with_io<R: BufRead, W: Write>(
         Route::Unknown(cmd) => Err(RpcError::InvalidArgument(format!(
             "unknown or incomplete command '{cmd}' (expected 'owo <service> <action>' or 'owo --help')"
         ))),
+        Route::ControlRead { action, args } => {
+            control::execute(&mut RpcClient::connect_default()?, &action, &args, &mut stdout)
+        }
         Route::Capture { target, args } => run_capture_cmd(&target, &args, &mut stdout),
         Route::Log { action, args } => run_log_cmd(&action, &args, &mut stdout),
         Route::Plugin {
@@ -258,6 +267,8 @@ const USAGE_TEXT: &str = "\
 owo — thin RPC CLI over owod.sock
 
 Usage:
+  owo --discover [service_id]    List live actions and owner-declared schemas
+  owo --state <service_id> [key] Read published state with timestamps
   owo --version                         Show CLI and owo-ctl protocol version
   owo <service> <action> [args...]      Discover and invoke a service action via owod.sock
   owo capture <service|surface|all>     Capture one or all advertised *.capture surfaces

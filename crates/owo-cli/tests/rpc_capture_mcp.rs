@@ -991,7 +991,13 @@ fn mcp_gating_blocks_third_party_plugins_until_explicit_enable_and_handles_stdio
         .collect();
     assert_eq!(
         names_before,
-        vec!["owo_log_emit", "owo_log_query", "owo_mux_list"]
+        vec![
+            "owo_discover",
+            "owo_log_emit",
+            "owo_log_query",
+            "owo_mux_list",
+            "owo_state"
+        ]
     );
 
     let blocked_err_msg = lines_before[2]["error"]["message"]
@@ -1041,9 +1047,11 @@ fn mcp_gating_blocks_third_party_plugins_until_explicit_enable_and_handles_stdio
     assert_eq!(
         names_after,
         vec![
+            "owo_discover",
             "owo_log_emit",
             "owo_log_query",
             "owo_mux_list",
+            "owo_state",
             "owo_synth_play_note",
             "owo_token-counter_count",
         ]
@@ -1094,7 +1102,13 @@ fn mcp_gating_blocks_third_party_plugins_until_explicit_enable_and_handles_stdio
         .collect();
     assert_eq!(
         fail_closed_names,
-        vec!["owo_log_emit", "owo_log_query", "owo_mux_list"]
+        vec![
+            "owo_discover",
+            "owo_log_emit",
+            "owo_log_query",
+            "owo_mux_list",
+            "owo_state"
+        ]
     );
     assert!(catalog_fail_closed.blocked_plugins.contains_key("synth"));
 
@@ -1116,9 +1130,11 @@ fn mcp_gating_blocks_third_party_plugins_until_explicit_enable_and_handles_stdio
     assert_eq!(
         partial_names,
         vec![
+            "owo_discover",
             "owo_log_emit",
             "owo_log_query",
             "owo_mux_list",
+            "owo_state",
             "owo_token-counter_count",
         ]
     );
@@ -1188,7 +1204,7 @@ fn owo_log_cli_and_mcp_kernel_tools_route_directly_to_log_primitives() -> TestRe
 
     // 3. Built-in kernel MCP tools have sanitized schemas & descriptions.
     let builtins = builtin_kernel_mcp_tools();
-    assert_eq!(builtins.len(), 2);
+    assert_eq!(builtins.len(), 4);
     for tool in &builtins {
         assert!(!tool.is_third_party);
         assert!(!tool.description.chars().any(is_forbidden_mcp_char));
@@ -1343,7 +1359,10 @@ fn owo_log_cli_and_mcp_kernel_tools_route_directly_to_log_primitives() -> TestRe
         .iter()
         .filter_map(|t| t.get("name").and_then(Value::as_str))
         .collect();
-    assert_eq!(listed_names, vec!["owo_log_emit", "owo_log_query"]);
+    assert_eq!(
+        listed_names,
+        vec!["owo_discover", "owo_log_emit", "owo_log_query", "owo_state"]
+    );
 
     assert_eq!(responses[1]["result"]["isError"], json!(false));
     assert_eq!(responses[2]["result"]["isError"], json!(false));
@@ -1512,5 +1531,91 @@ fn ticket_147_capture_include_layout_flag_and_positional_auth_switch() -> TestRe
     assert!(
         parse_service_call_arguments("mux", "switch", &["gh".to_owned(), "p".to_owned()]).is_err()
     );
+    Ok(())
+}
+
+#[test]
+fn discovered_outputs_are_owner_declared_and_sanitized() {
+    let mut typed = sample_command("mux", "preview", "show");
+    typed.output_schema.insert("type".into(), json!("object"));
+    typed
+        .output_schema
+        .insert("description".into(), json!("ok\u{202e}"));
+    let plain = sample_command("mux", "unspecified", "inspect");
+    let catalog = build_mcp_catalog(
+        &[sample_product("mux", true, vec![typed, plain], vec![])],
+        &BTreeSet::new(),
+    );
+    let tools = catalog.to_list_json();
+    assert_eq!(
+        tools["tools"][0]["outputSchema"],
+        json!({"type":"object","description":"ok"})
+    );
+    assert!(tools["tools"][1].get("outputSchema").is_none());
+}
+
+#[test]
+fn scoped_control_reads_keep_reserved_names_and_fail_closed() -> TestResult {
+    let mut ambiguous = sample_command("control", "state", "existing action");
+    ambiguous.output_schema.insert("enum".into(), json!([1]));
+    let mut plugin = sample_product("synth", true, vec![], vec![]);
+    plugin
+        .abilities
+        .extra
+        .insert("state_schemas".into(), json!({"private":{"type":"object"}}));
+    let mut state = MockHubState::new(vec![
+        sample_product("control", true, vec![ambiguous], vec![]),
+        plugin,
+    ]);
+    state.fail_config_get = true;
+    let hub = MockHubServer::start("inspect", state)?;
+    let mut cli = hub.connect()?;
+    let mut mcp = McpServer::new(hub.connect()?);
+    let catalog = mcp.list_tools()?;
+    assert!(catalog.find_tool("owo_state").is_some());
+    assert!(catalog
+        .find_tool("owo_control_state")
+        .ok_or("existing tool missing")?
+        .output_schema
+        .is_none());
+    let mut out = Vec::new();
+    owo_cli::control::execute(&mut cli, "discover", &[], &mut out)?;
+    let data: Value = serde_json::from_slice(&out)?;
+    assert_eq!(data["services"].as_array().map(Vec::len), Some(1));
+    assert_eq!(data["services"][0]["service_id"], "control");
+    assert!(data["services"][0]["state_schemas"].is_null());
+    for action in ["state", "discover"] {
+        assert!(owo_cli::control::execute(&mut cli, action, &["synth".into()], &mut out).is_err());
+        let reply=mcp.handle_json_rpc(&json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":format!("owo_{action}"),"arguments":{"service_id":"synth"}}})).ok_or("missing response")?;
+        assert_eq!(reply["result"]["isError"], true);
+        assert!(reply["result"].get("structuredContent").is_none());
+    }
+    for args in [
+        json!({}),
+        json!({"service_id":null}),
+        json!({"service_id":"control","key":false}),
+        json!({"service_id":"control","extra":"x"}),
+        json!({"service_id":"control","key":"bad key"}),
+    ] {
+        let reply=mcp.handle_json_rpc(&json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"owo_state","arguments":args}})).ok_or("missing response")?;
+        assert_eq!(reply["result"]["isError"], true);
+    }
+    let guard = hub.state.lock().map_err(|_| "lock poisoned")?;
+    assert!(guard
+        .calls_seen
+        .iter()
+        .all(|(method, _)| method != "state.get" && method != "service.call"));
+    assert!(matches!(
+        parse_route(&["control", "state"]),
+        Route::ServiceCall { .. }
+    ));
+    assert!(matches!(
+        parse_route(&["--discover"]),
+        Route::ControlRead { .. }
+    ));
+    assert!(matches!(
+        parse_route(&["--state", "mux", "active"]),
+        Route::ControlRead { .. }
+    ));
     Ok(())
 }

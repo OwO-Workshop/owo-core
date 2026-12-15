@@ -395,6 +395,12 @@ fn compiled_actions_have_an_inventory_entry() -> Result {
             let (tool, verb) = owo_cli::mcp::mcp_tool_name(service, &name)
                 .ok_or_else(|| format!("invalid route {name}"))?;
             assert!(seen.insert(name.clone()));
+            if entry.source == "broker" {
+                assert_eq!(service, "control");
+                assert!(matches!(verb.as_str(), "discover" | "state"));
+                println!("{}",json!({"action":name,"source":"broker","human":entry.human,"observable":entry.observable,"cli":format!("owo --{verb}"),"mcp":format!("owo_{verb}"),"status":"declared-only"}));
+                continue;
+            }
             if entry.source == "core" {
                 local.insert(service.clone());
                 declared.insert(name.clone());
@@ -591,3 +597,6 @@ fn caffeine_parity() -> Result {
     );
     Ok(())
 }
+
+#[path = "control_parity/discovery.rs"]
+mod discovery;

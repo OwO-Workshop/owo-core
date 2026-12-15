@@ -60,3 +60,14 @@ These are historical tests under specific conditions. The comparison itself emit
 | Macros | [Pause](https://github.com/OwO-Workshop/owo-macros/pull/23) used inert input. [Studio](https://github.com/OwO-Workshop/owo-macros/pull/25) followed 15 Control palettes. [UwU reset and trigger](https://github.com/OwO-Workshop/owo-macros/pull/27) preserved a custom binding and produced the same Speak toggle, Tab and Return through Studio, CLI and MCP. [UwU timing](https://github.com/OwO-Workshop/owo-macros/pull/29) replayed 20 ms and 850 ms F13 presses with a single tap assigned. Each release toggled Speak once despite repeated key-down events. Fixture audio and a test executor leave physical key assignments and delivery to another app unverified. |
 | Harness | [Broker replay](https://github.com/OwO-Workshop/owo-harness/pull/169) exercised Monitor and reconnect. [Native setup](https://github.com/OwO-Workshop/owo-harness/pull/170) used a sync fixture. [Local HTML](https://github.com/OwO-Workshop/owo-harness/pull/171) used a counting viewer through Core's `ptyd.artifact_open`. Real upgrades and desktop associations remain unverified. |
 | Simulator | [Core #266](https://github.com/OwO-Workshop/owo-core/pull/266) checked both flags and owner recovery with a virtual Pad. Physical Pad and firmware behavior require devices. |
+
+### Broker inspection
+
+The inventory's `broker` source covers the two read-only CLI flags and their MCP tools. The terminal is the human surface. No separate graphical action exists for these flags.
+
+```sh
+cargo test --locked -p owo-mux --test control_parity live_discovery_and_state -- --nocapture
+cargo test --locked -p owo-cli --test rpc_capture_mcp
+```
+
+The isolated product registers twice with different schemas and publishes a timestamped projection. The replay compares CLI JSON against both forms of the MCP response and the retained broker entry. The same typed preview call reaches the product once from each adapter. The fixture checks that reads leave published state unchanged and that a removed product disappears. The CLI tests also exercise hidden plugins and invalid filters.

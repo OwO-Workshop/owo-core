@@ -26,6 +26,37 @@ Optional Zone B1 zero-network Fun companion daemon (`service_id = "buddy"`):
 - **Local Metal LLM Brain:** Runs quantized **Qwen2.5-1.5B-Instruct** (or `--tiny` **0.5B**) GGUF weights locally on Apple Silicon via `candle` (`scripts/fetch-buddy-model.sh` fetches weights outside Zone B1), with deterministic `Code` and `Off` fallback modes.
 - **Live Reactions & Sprites:** Event-driven reactions, scrolling quip bubble, and **16 sprites** following the `owo.sprite.v1` contract. Self-exits to `0 MB` RAM whenever `display.mode == "boring"`.
 
+## Discover services and read state
+
+The control layer is the protocol for declarations, requests and results. In OwO, `owod` brokers that protocol. Each service owns its actions and defines the state it publishes. An optional observer (the “brain”) can subscribe to published state, aggregate it and present a shared view. It has no decision-making or command role.
+
+| Human command | Agent tool | Result |
+| --- | --- | --- |
+| `owo --discover` | `owo_discover` with `{}` | Visible online services and the actions they offer |
+| `owo --discover mux` | `owo_discover` with `{"service_id":"mux"}` | Mux action names, parameter and result schemas, state declarations |
+| `owo --state mux` | `owo_state` with `{"service_id":"mux"}` | Current published entries, each with its key, payload and update timestamp |
+| `owo --state mux KEY` | `owo_state` with `{"service_id":"mux","key":"KEY"}` | One named projection. Replace KEY with a published key |
+
+Both read commands return version 1 JSON. The MCP bridge includes the same object in `structuredContent` and preserves JSON text in `content[0].text`. Discovery reads the current broker registry on every request. Refresh after a service joins, disconnects or changes its contract. Disabled third-party services stay hidden from these reads.
+
+Use the action's `input_schema` to construct parameters. Invoke it with `owo SERVICE ACTION --json '{"limit":3}'` or pass that same argument object to the exact `tool` returned by discovery. The arguments here illustrate an action accepting an integer limit. The owner validates its own parameters. Reads through `state.get` only return published state, so they do not invoke a status command or trigger a state change.
+
+Owners can declare a payload schema for each published key in the existing manifest extension map. For example, a product publishing a `progress` key can include the following fragment in its `abilities` object.
+
+```json
+{
+  "state_schemas": {
+    "progress": {
+      "type": "object",
+      "properties": {"count": {"type": "integer"}},
+      "required": ["count"]
+    }
+  }
+}
+```
+
+A missing state declaration produces `state_schemas: null`. For action results, only explicit object schemas appear in MCP `outputSchema`. Missing or incompatible declarations appear as `output_schema: null` in discovery. An empty `entries` array means the requested observation is unknown. A published `updated_at_unix_ms` marks the observation time. It cannot establish process liveness. Check for an absent service or tool error before interpreting a response.
+
 ## Install via Homebrew
 
 ```bash
