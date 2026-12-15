@@ -362,7 +362,7 @@ pub fn builtin_kernel_mcp_tools() -> Vec<McpToolEntry> {
             "op_id": { "type": "string", "description": "Filter by operation identifier." },
             "kind": {
                 "type": "string",
-                "enum": ["pty_in", "pty_out", "state", "rpc", "event", "error"],
+                "enum": ["pty_out", "state", "rpc", "event", "error"],
                 "description": "Structured owo-log event kind."
             },
             "min_level": {
@@ -388,7 +388,7 @@ pub fn builtin_kernel_mcp_tools() -> Vec<McpToolEntry> {
             "service": { "type": "string", "description": "Emitting service identifier." },
             "kind": {
                 "type": "string",
-                "enum": ["pty_in", "pty_out", "state", "rpc", "event", "error"],
+                "enum": ["pty_out", "state", "rpc", "event", "error"],
                 "description": "Structured owo-log event kind."
             },
             "message": { "type": "string", "description": "Log message text (ANSI-stripped and secret-redacted)." },

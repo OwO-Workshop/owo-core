@@ -48,7 +48,7 @@ pub const DEFAULT_PENDING_QUEUE_CAPACITY: usize = 4_096;
 pub const MAX_LOG_QUERY_LIMIT: usize = 1_000;
 
 /// Current `PRAGMA user_version` for `owo-log.db`.
-pub const OWO_LOG_DB_SCHEMA_VERSION: u32 = 1;
+pub const OWO_LOG_DB_SCHEMA_VERSION: u32 = 2;
 
 /// SQLite VM instruction interval between `progress_handler` read-snapshot deadline checks.
 const READ_SNAPSHOT_PROGRESS_STEP: i32 = 100;
@@ -678,6 +678,13 @@ impl LogStore {
         input: LogEmitInput,
         require_explicit_kind_sub: bool,
     ) -> Result<u64, LogStoreError> {
+        // Keystrokes carry passwords typed at no-echo prompts, so no producer may log them (#314).
+        if input.kind == LogKind::PtyIn && !input.message.is_empty() {
+            return Err(LogStoreError::InvalidParams(
+                "log.emit kind pty_in must not carry a message body; PTY input is never logged"
+                    .into(),
+            ));
+        }
         let service = scrub_text(&input.service).trim().to_owned();
         if service.is_empty() || service.len() > 64 {
             return Err(LogStoreError::InvalidParams(
@@ -1082,24 +1089,43 @@ fn initialize_log_schema(conn: &mut Connection, db_path: &Path) -> Result<(), Lo
             supported_version: OWO_LOG_DB_SCHEMA_VERSION,
         }));
     }
+    if ver == OWO_LOG_DB_SCHEMA_VERSION {
+        return Ok(());
+    }
+    // v2 purges keystroke rows written before #314 (rows, FTS entries and on-disk bytes).
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|err| LogStoreError::sqlite("begin owo-log schema migration", err))?;
     if ver == 0 {
-        let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(|err| LogStoreError::sqlite("begin owo-log schema v1", err))?;
         tx.execute_batch(LOG_DB_SCHEMA_V1)
             .map_err(|err| LogStoreError::sqlite("init owo-log schema v1", err))?;
-        tx.pragma_update(None, "user_version", OWO_LOG_DB_SCHEMA_VERSION)
-            .map_err(|err| LogStoreError::sqlite("set owo-log user_version", err))?;
-        tx.commit()
-            .map_err(|err| LogStoreError::sqlite("commit owo-log schema v1", err))?;
-        if !wal_checkpoint_truncate(conn)? {
-            return Err(LogStoreError::Db(DbError::IntegrityCheckFailed {
-                path: db_path.to_path_buf(),
-                details: "initial owo-log wal_checkpoint(TRUNCATE) was busy".into(),
-            }));
-        }
-        update_db_versions_json(db_path, OWO_LOG_DB_SCHEMA_VERSION, None)?;
     }
+    // Keystrokes were logged as `pty_in` rows and as `rpc` journal rows of ptyd `session_send`.
+    // The `logs_ad` trigger removes each row's FTS entry; `optimize` merges away the old segments.
+    tx.execute_batch(
+        "DELETE FROM logs WHERE kind = 'pty_in';
+         DELETE FROM logs WHERE kind = 'rpc' AND json_valid(payload_json)
+             AND json_extract(payload_json, '$.params_redacted.service_id') = 'ptyd'
+             AND json_extract(payload_json, '$.params_redacted.action') = 'session_send';
+         INSERT INTO logs_fts(logs_fts) VALUES('optimize');",
+    )
+    .map_err(|err| LogStoreError::sqlite("purge owo-log pty_in rows", err))?;
+    tx.commit()
+        .map_err(|err| LogStoreError::sqlite("commit owo-log schema migration", err))?;
+    // A full one-time VACUUM rebuilds every page from live rows; `secure_delete` plus
+    // `incremental_vacuum` leaves deleted cell bytes in the slack of pages that stay in use.
+    conn.execute_batch("VACUUM;")
+        .map_err(|err| LogStoreError::sqlite("owo-log migration VACUUM", err))?;
+    if !wal_checkpoint_truncate(conn)? {
+        return Err(LogStoreError::Db(DbError::IntegrityCheckFailed {
+            path: db_path.to_path_buf(),
+            details: "owo-log migration wal_checkpoint(TRUNCATE) was busy".into(),
+        }));
+    }
+    // Bump the version last so an interrupted purge reruns on the next open.
+    conn.pragma_update(None, "user_version", OWO_LOG_DB_SCHEMA_VERSION)
+        .map_err(|err| LogStoreError::sqlite("set owo-log user_version", err))?;
+    update_db_versions_json(db_path, OWO_LOG_DB_SCHEMA_VERSION, None)?;
     Ok(())
 }
 

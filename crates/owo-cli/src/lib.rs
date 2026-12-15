@@ -298,7 +298,8 @@ pub enum LogExportFormat {
     Json,
 }
 
-const VALID_LOG_KINDS: &[&str] = &["pty_in", "pty_out", "state", "rpc", "event", "error"];
+// `pty_in` is absent: PTY input is never logged (#314).
+const VALID_LOG_KINDS: &[&str] = &["pty_out", "state", "rpc", "event", "error"];
 const VALID_LOG_LEVELS: &[&str] = &["trace", "debug", "info", "warn", "error", "off"];
 
 fn validate_log_kind(raw: &str) -> Result<String, RpcError> {

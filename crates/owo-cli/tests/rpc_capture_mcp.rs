@@ -1218,7 +1218,26 @@ fn owo_log_cli_and_mcp_kernel_tools_route_directly_to_log_primitives() -> TestRe
     let hub = MockHubServer::start("log-cli-mcp", MockHubState::new(Vec::new()))?;
     let mut cli_rpc = hub.connect()?;
 
+    // Keystrokes are never logged (#314): `pty_in` is not a valid CLI kind for emit or query.
     let mut out = Vec::new();
+    for action in ["emit", "query"] {
+        let rejected = execute_log_cmd(
+            &mut cli_rpc,
+            action,
+            &["--service=ptyd".into(), "--kind=pty_in".into(), "x".into()],
+            &mut out,
+        );
+        assert!(
+            matches!(rejected, Err(RpcError::InvalidArgument(_))),
+            "{action} --kind pty_in must be rejected: {rejected:?}"
+        );
+    }
+    let kinds = format!("{:?}", builtin_kernel_mcp_tools());
+    assert!(
+        !kinds.contains("pty_in"),
+        "MCP log kind enums must not offer pty_in"
+    );
+
     execute_log_cmd(
         &mut cli_rpc,
         "emit",
@@ -1228,7 +1247,7 @@ fn owo_log_cli_and_mcp_kernel_tools_route_directly_to_log_primitives() -> TestRe
             "--session".into(),
             "s-1".into(),
             "--kind".into(),
-            "pty_in".into(),
+            "event".into(),
             "--message".into(),
             "echo Bearer [REDACTED]".into(),
         ],
@@ -1259,14 +1278,14 @@ fn owo_log_cli_and_mcp_kernel_tools_route_directly_to_log_primitives() -> TestRe
             "--session".into(),
             "s-1".into(),
             "--kind".into(),
-            "pty_in".into(),
+            "event".into(),
         ],
         &mut out,
     )?;
     let query_json: Value = serde_json::from_slice(&out)?;
     let query_recs = query_json["records"].as_array().ok_or("missing records")?;
     assert_eq!(query_recs.len(), 1);
-    assert_eq!(query_recs[0]["kind"], json!("pty_in"));
+    assert_eq!(query_recs[0]["kind"], json!("event"));
 
     // `owo log search`
     out.clear();

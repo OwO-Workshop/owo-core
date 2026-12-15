@@ -775,6 +775,156 @@ fn log_store_scrubs_secrets_preserves_newlines_auto_flushes_and_filters_fts5()
     Ok(())
 }
 
+fn pty_in_input(message: &str) -> LogEmitInput {
+    LogEmitInput {
+        ts_ms: None,
+        ts_mono_ns: None,
+        level: LogLevel::Info,
+        service: "ptyd".to_owned(),
+        session_id: Some("local-1".to_owned()),
+        op_id: None,
+        kind: LogKind::PtyIn,
+        message: message.to_owned(),
+        payload: Value::Null,
+    }
+}
+
+fn file_contains(path: &Path, needle: &str) -> Result<bool, Box<dyn std::error::Error>> {
+    match fs::read(path) {
+        Ok(bytes) => Ok(bytes.windows(needle.len()).any(|w| w == needle.as_bytes())),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(format!("read {}: {err}", path.display()).into()),
+    }
+}
+
+/// Issue #314: the hub refuses keystroke bodies from any producer.
+#[test]
+fn log_store_rejects_pty_in_with_message_body() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = TempTestDir::new("log-reject-pty-in")?;
+    let store = LogStore::open(LogStoreConfig::new(dir.path().join("owo-log.db")))?;
+
+    let err = store
+        .emit(pty_in_input("x"))
+        .err()
+        .ok_or("pty_in with a body must be rejected")?;
+    assert_eq!(err.error_code(), ErrorCode::InvalidParams);
+    let journal_err = store
+        .emit_journal(pty_in_input("x"))
+        .err()
+        .ok_or("journal pty_in with a body must be rejected")?;
+    assert_eq!(journal_err.error_code(), ErrorCode::InvalidParams);
+
+    store.flush()?;
+    let rows = store.query(&LogQueryFilter {
+        kind: Some(LogKind::PtyIn),
+        ..LogQueryFilter::default()
+    })?;
+    assert!(rows.is_empty());
+    store.shutdown()?;
+    Ok(())
+}
+
+/// Issue #314: upgrading a v1 `owo-log.db` deletes every `pty_in` row and leaves no copy of its
+/// bytes in the rows, the FTS index, the main file or the WAL.
+#[test]
+fn log_store_v2_migration_purges_pty_in_rows_fts_and_bytes()
+-> Result<(), Box<dyn std::error::Error>> {
+    use owod::db_migrations::{DbOpenOptions, open_hardened_connection};
+
+    let dir = TempTestDir::new("log-purge-pty-in")?;
+    let log_path = dir.path().join("owo-log.db");
+    let wal = dir.path().join("owo-log.db-wal");
+    let secret = format!("{}{}", "FixturePw314", "Seeded");
+
+    let store = LogStore::open(LogStoreConfig::new(log_path.clone()))?;
+    store.emit(LogEmitInput {
+        kind: LogKind::PtyOut,
+        message: "kept-output-line".to_owned(),
+        ..pty_in_input("")
+    })?;
+    store.flush()?;
+    store.shutdown()?;
+
+    // Rewind to a v1 database holding keystroke rows, as ptyd wrote them before #314. This
+    // connection stays open so the seeded frames are still in the WAL when owod upgrades.
+    let seed = open_hardened_connection(&log_path, DbOpenOptions::owo_log())?;
+    seed.pragma_update(None, "user_version", 1_u32)?;
+    for i in 0..200_i64 {
+        seed.execute(
+            "INSERT INTO logs(ts_ms, level, service, session_id, kind, message, payload_json) \
+             VALUES (?1, 'info', 'ptyd', 'local-1', 'pty_in', ?2, 'null')",
+            rusqlite::params![i, format!("{secret} {i}\r")],
+        )?;
+        let (action, arguments) = if i == 0 {
+            ("session_list", json!({}))
+        } else {
+            (
+                "session_send",
+                json!({"session_id": "local-1", "input": format!("{secret} rpc {i}\n")}),
+            )
+        };
+        let payload = json!({"actor": "cli", "method": "service.call", "params_redacted": {
+            "service_id": "ptyd", "action": action, "arguments": arguments}});
+        seed.execute(
+            "INSERT INTO logs(ts_ms, level, service, session_id, kind, message, payload_json) \
+             VALUES (?1, 'info', 'owod', 'local-1', 'rpc', 'service.call', ?2)",
+            rusqlite::params![i, payload.to_string()],
+        )?;
+    }
+    assert!(file_contains(&log_path, &secret)? || file_contains(&wal, &secret)?);
+
+    let store = LogStore::open(LogStoreConfig::new(log_path.clone()))?;
+    assert_eq!(read_pragma_user_version(&seed)?, 2);
+    let pty_in_rows = store.query(&LogQueryFilter {
+        kind: Some(LogKind::PtyIn),
+        ..LogQueryFilter::default()
+    })?;
+    assert!(pty_in_rows.is_empty(), "pty_in rows survived the upgrade");
+    let fts_hits = store.query(&LogQueryFilter {
+        fts_query: Some(secret.clone()),
+        ..LogQueryFilter::default()
+    })?;
+    assert!(
+        fts_hits.is_empty(),
+        "FTS index still matches the purged secret"
+    );
+    let fts_rows: i64 = seed.query_row(
+        "SELECT count(*) FROM logs_fts WHERE logs_fts MATCH ?1",
+        [&secret],
+        |r| r.get(0),
+    )?;
+    assert_eq!(fts_rows, 0);
+    let kept = store.query(&LogQueryFilter {
+        kind: Some(LogKind::PtyOut),
+        ..LogQueryFilter::default()
+    })?;
+    assert_eq!(kept.len(), 1);
+    assert_eq!(kept[0].message, "kept-output-line");
+    // Only ptyd `session_send` journal rows are purged; the rest of the RPC journal stays.
+    let kept_rpc = store.query(&LogQueryFilter {
+        kind: Some(LogKind::Rpc),
+        ..LogQueryFilter::default()
+    })?;
+    assert_eq!(kept_rpc.len(), 1);
+    assert_eq!(
+        kept_rpc[0].payload["params_redacted"]["action"],
+        "session_list"
+    );
+
+    assert!(
+        !file_contains(&log_path, &secret)?,
+        "secret bytes left in owo-log.db"
+    );
+    assert!(
+        !file_contains(&wal, &secret)?,
+        "secret bytes left in the WAL"
+    );
+
+    store.shutdown()?;
+    drop(seed);
+    Ok(())
+}
+
 #[test]
 fn log_store_subscribe_drop_oldest_emits_log_lagged_and_self_suppression()
 -> Result<(), Box<dyn std::error::Error>> {

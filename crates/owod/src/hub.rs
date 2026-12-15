@@ -4691,6 +4691,17 @@ impl ReactorRuntime {
             );
             call_params.insert("arguments".into(), Value::Object(trunc));
         }
+        // PTY input carries passwords typed at no-echo prompts; journal only its size (#314).
+        if call_params.get("service_id").and_then(Value::as_str) == Some("ptyd")
+            && call_params.get("action").and_then(Value::as_str) == Some("session_send")
+        {
+            if let Some(Value::Object(args)) = call_params.get_mut("arguments") {
+                if let Some(input) = args.remove("input") {
+                    let len = input.as_str().map_or(0, str::len);
+                    args.insert("input_bytes".into(), Value::from(len as u64));
+                }
+            }
+        }
         if let Ok(mut guard) = self.hub.lock() {
             let actor = caller_ctx
                 .service_id
