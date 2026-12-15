@@ -14,7 +14,21 @@ from pathlib import Path
 
 PRODUCTS = {'core': 'owod', 'speak': 'owo-speak', 'macros': 'owo-macrosd'}
 APPS = {'core': 'OwO Mux.app', 'speak': 'OwO Speak.app', 'macros': 'OwO Macros.app'}
-IDENTITY = os.environ.get('OWO_CODESIGN_IDENTITY') or os.environ.get('OWO_DEV_CERT') or 'Apple Development'
+CORE_APPS = ('OwO Mux.app', 'OwO Buddy.app')
+BINARY_APPS = {
+    'owo-mux': 'OwO Mux.app',
+    'owo-buddy-app': 'OwO Buddy.app',
+    'owo-speak': 'OwO Speak.app',
+    'owo-macrosd': 'OwO Macros.app',
+}
+
+
+def resolve_identity(env=None):
+    mapping = os.environ if env is None else env
+    return mapping.get('OWO_CODESIGN_IDENTITY') or mapping.get('OWO_DEV_CERT') or 'Apple Development'
+
+
+IDENTITY = resolve_identity()
 ERRORS = (OSError, RuntimeError, ValueError, KeyError, TypeError, subprocess.SubprocessError)
 
 
@@ -52,14 +66,48 @@ def link_binary(destination, binary, source):
     if alias != source:
         alias.unlink(missing_ok=True)
         alias.symlink_to(source.relative_to(destination))
+    dest_resolved = destination.resolve()
     for directory in ('libexec', 'Contents/MacOS'):
         folder = destination / directory
-        if folder.is_symlink() or folder.resolve() != folder:
+        if folder.is_symlink() or folder.resolve() != dest_resolved / directory:
             raise RuntimeError('unsupported linked installation directory')
+        if directory == 'libexec':
+            if folder.exists() and not folder.is_dir():
+                raise RuntimeError('unsupported linked installation directory')
+            folder.mkdir(mode=0o700, exist_ok=True)
         target = folder / binary
         if folder.is_dir() and (directory == 'libexec' or target.exists()):
             target.unlink(missing_ok=True)
             os.link(source, target)
+
+
+def stage_manifests(source, destination):
+    """Overwrite Core component manifests from the freshly fetched source tree."""
+    dest_resolved = destination.resolve()
+    components_dir = destination
+    for part in ('share', 'owo', 'components'):
+        components_dir = components_dir / part
+        if components_dir.is_symlink() or components_dir.resolve() != dest_resolved / components_dir.relative_to(destination):
+            raise RuntimeError('unsupported linked component manifest directory')
+        if components_dir.exists() and not components_dir.is_dir():
+            raise RuntimeError('unsupported component manifest directory')
+        components_dir.mkdir(mode=0o700, exist_ok=True)
+    manifests = sorted((source / 'crates').glob('*/owo-component.json'))
+    if not manifests:
+        raise RuntimeError('missing workspace component manifests')
+    seen = set()
+    for manifest_path in manifests:
+        data = json.loads(manifest_path.read_text(encoding='utf-8'))
+        service_id = data.get('service_id') if isinstance(data, dict) else None
+        if not isinstance(service_id, str) or not re.fullmatch(r'[a-z0-9-]+', service_id):
+            raise RuntimeError(f'invalid component service_id in {manifest_path.parent.name}')
+        if service_id in seen:
+            raise RuntimeError(f'duplicate component service_id: {service_id}')
+        seen.add(service_id)
+        target = components_dir / f'{service_id}.json'
+        target.unlink(missing_ok=True)
+        shutil.copyfile(manifest_path, target)
+        target.chmod(0o600)
 
 
 def stage(product, source, destination):
@@ -74,11 +122,13 @@ def stage(product, source, destination):
         run('codesign', '--force', '--timestamp=none', '--sign', IDENTITY, path)
         run('codesign', '--verify', '--deep', '--strict', path)
 
-    app = destination / APPS[product]
-    if app.exists():
-        if (app / 'Contents/Library/SystemExtensions').exists():
-            raise RuntimeError('development builds cannot replace a system extension')
-        shutil.rmtree(app)
+    app_names = CORE_APPS if product == 'core' else (APPS[product],)
+    for app_name in app_names:
+        app = destination / app_name
+        if app.exists():
+            if (app / 'Contents/Library/SystemExtensions').exists():
+                raise RuntimeError('development builds cannot replace a system extension')
+            shutil.rmtree(app)
 
     if product == 'core':
         run('cargo', 'build', '--workspace', '--locked', '--release', '--bins',
@@ -91,7 +141,7 @@ def stage(product, source, destination):
                 target.chmod(0o700)
                 sign(target)
                 link_binary(destination, path.name, target)
-        for name in ('owo', 'owod', 'owo-updater', 'owo-mux', 'owo-ptyd'):
+        for name in ('owo', 'owod', 'owo-updater', 'owo-mux', 'owo-ptyd', 'owo-buddy-app'):
             if not os.access(source / 'target/release' / name, os.X_OK):
                 raise RuntimeError('missing core executable')
         for name in ('cutting-edge-worker.sh', 'cutting_edge.py'):
@@ -99,10 +149,14 @@ def stage(product, source, destination):
             target.unlink(missing_ok=True)
             shutil.copyfile(source / 'scripts' / name, target)
             target.chmod(0o700)
+        stage_manifests(source, destination)
         run('bash', 'scripts/package-mux-app.sh', '--binary', destination / 'owo-mux', '--out', destination)
-        sign(app)
+        sign(destination / 'OwO Mux.app')
+        run('bash', 'scripts/package-buddy-app.sh', '--no-sign', '--binary', destination / 'owo-buddy-app', '--out', destination)
+        sign(destination / 'OwO Buddy.app')
         return
 
+    app = destination / APPS[product]
     binary = PRODUCTS[product]
     targets = [binary] + (['owo-core-xpc'] if product == 'speak' else [])
     for name in targets:
@@ -118,7 +172,11 @@ def stage(product, source, destination):
 # The independent PTY host owns live child processes. Never signal it. It reconnects
 # when the hub returns and uses the newly staged binary at its next normal start.
 CORE_SERVICES = {'owod': None, 'owo-authd': 'auth', 'owo-stats': 'stats',
-                 'owo-hw-broker': 'hw', 'owo-buddyd': 'buddy', 'owo-mux': 'mux'}
+                 'owo-hw-broker': 'hw', 'owo-buddyd': 'buddy',
+                 'owo-buddy-app': None, 'owo-mux': 'mux'}
+LAUNCHD_LABELS = {'owod': 'dev.owo.owod', 'owo-authd': 'dev.owo.authd',
+                  'owo-stats': 'dev.owo.stats', 'owo-hw-broker': 'dev.owo.hw-broker',
+                  'owo-buddyd': 'dev.owo.buddyd'}
 
 
 def running(root, services):
@@ -137,9 +195,8 @@ def running(root, services):
             continue
         relative = '/'.join(parts)
         allowed = {binary, 'libexec/' + binary}
-        if binary in ('owo-mux', 'owo-speak', 'owo-macrosd'):
-            app = APPS['core' if binary == 'owo-mux' else services[binary]]
-            allowed.add(f'{app}/Contents/MacOS/{binary}')
+        if binary in BINARY_APPS:
+            allowed.add(f'{BINARY_APPS[binary]}/Contents/MacOS/{binary}')
         if relative not in allowed:
             continue
         if binary in matches:
@@ -215,14 +272,24 @@ def restart(product, old, new):
     if (product == 'macros' and active) or 'macros' in online:
         if control(old, 'macros', 'status').get('capturing') is not False:
             raise RuntimeError('Macros is capturing')
-    managed = False
-    label = f'gui/{os.getuid()}/dev.owo.owod'
+    if 'owo-buddy-app' in active and 'buddy' in online:
+        required.add('buddy')
     if 'owod' in active:
-        result = subprocess.run(['launchctl', 'print', label], text=True, capture_output=True, timeout=5)
-        managed = result.returncode == 0
-        if managed and f'pid = {active["owod"][0]}\n' not in result.stdout:
-            raise RuntimeError('different launchd hub')
         required.update(online & {'speak', 'macros', 'ptyd'})
+    managed = {}
+    for binary, label_name in LAUNCHD_LABELS.items():
+        if binary not in active:
+            continue
+        target = f'gui/{os.getuid()}/{label_name}'
+        result = subprocess.run(['launchctl', 'print', target], text=True, capture_output=True, timeout=5)
+        if result.returncode == 0:
+            if f'pid = {active[binary][0]}\n' not in result.stdout:
+                if binary == 'owod':
+                    raise RuntimeError('different launchd hub')
+                if 'program = ' in result.stdout and str(old.parent) not in result.stdout:
+                    continue
+                raise RuntimeError(f'different launchd {binary}')
+            managed[binary] = target
 
     current = old.parent / 'current'
     if current.resolve() != old:
@@ -230,20 +297,27 @@ def restart(product, old, new):
     switch(current, new)
     stopped = []
     started = []
+    kicked = []
     try:
         for binary in reversed(services):
-            if binary in active and not (managed and binary == 'owod'):
+            if binary in active and binary not in managed:
                 pid, exe, _, _ = active[binary]
                 stop(pid, exe)
                 stopped.append(binary)
-        if managed:
-            query('launchctl', 'kickstart', '-k', label)
+        if 'owod' in managed:
+            query('launchctl', 'kickstart', '-k', managed['owod'])
+            kicked.append('owod')
         if 'owod' in active:
-            if not managed:
+            if 'owod' not in managed:
                 started.append(start(new / active['owod'][2], active['owod'][3]))
             ready(new, online & {'ptyd', 'speak', 'macros'})
-        for binary in reversed(stopped):
-            if binary != 'owod':
+        for binary in services:
+            if binary == 'owod':
+                continue
+            if binary in managed:
+                query('launchctl', 'kickstart', '-k', managed[binary])
+                kicked.append(binary)
+            elif binary in stopped:
                 _, _, relative, flags = active[binary]
                 started.append(start(new / relative, flags))
         if active:
@@ -256,11 +330,19 @@ def restart(product, old, new):
             if child.poll() is None:
                 child.terminate()
                 child.wait(timeout=10)
-        if managed:
-            query('launchctl', 'kickstart', '-k', label)
-        for binary in reversed(stopped):
-            _, exe, _, flags = active[binary]
+        if 'owod' in kicked:
+            query('launchctl', 'kickstart', '-k', managed['owod'])
+        if 'owod' in stopped:
+            _, exe, _, flags = active['owod']
             start(exe, flags)
+        for binary in services:
+            if binary == 'owod':
+                continue
+            if binary in kicked:
+                query('launchctl', 'kickstart', '-k', managed[binary])
+            elif binary in stopped:
+                _, exe, _, flags = active[binary]
+                start(exe, flags)
         ready(old, required)
         raise
 

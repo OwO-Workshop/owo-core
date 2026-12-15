@@ -4,8 +4,28 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
 
-echo "==> [1/8] cargo test --workspace --locked --all-features"
-cargo test --workspace --locked --all-features
+echo "==> [1/8] cargo test --workspace --locked --all-features (control_parity runs once in Tier 5)"
+cargo test --workspace --exclude owo-mux --locked --all-features
+MUX_TESTS=()
+while IFS= read -r test_name; do
+  [ -n "$test_name" ] && MUX_TESTS+=(--test "$test_name")
+done < <(
+  cargo metadata --no-deps --format-version 1 | python3 -c '
+import json, sys
+meta = json.load(sys.stdin)
+for pkg in meta["packages"]:
+    if pkg["name"] == "owo-mux":
+        for target in pkg["targets"]:
+            if "test" in target["kind"] and target["name"] != "control_parity":
+                print(target["name"])
+'
+)
+if [ "${#MUX_TESTS[@]}" -eq 0 ]; then
+  echo "ERROR: failed to discover owo-mux integration test targets" >&2
+  exit 1
+fi
+cargo test -p owo-mux --locked --all-features --lib --bins "${MUX_TESTS[@]}"
+cargo test -p owo-mux --locked --all-features --doc
 
 echo "==> Tier 5 OwO Control audit and replay evidence"
 python3 -B scripts/test_companion_inventory.py
@@ -22,10 +42,23 @@ echo "==> [3/8] Schema & workspace component manifest validation"
 python3 scripts/validate-schemas.py
 
 echo "==> [4/8] Micro-benchmark smoke gate (buddy_sprites_bench --test)"
-cargo bench -p owo-mux --locked --bench buddy_sprites_bench -- --test
+cargo test -p owo-mux --locked --all-features --bench buddy_sprites_bench -- --test
 
-echo "==> [5/8] OwO Mux .app bundle layout check"
+echo "==> [5/8] OwO Mux & OwO Buddy .app bundle layout & embedded-biomes checks"
 bash scripts/package-mux-app.sh --check
+bash scripts/package-buddy-app.sh --check
+# Until #297 ships runtime biome packs, release/install build scripts must keep
+# owo-mux/embedded-fun-assets enabled by default so installed OwO Mux ships all 10 biomes (#316).
+if ! grep -Eq '^embedded_fun_assets=1$' scripts/dev-swap.sh; then
+  echo "ERROR: scripts/dev-swap.sh must default embedded_fun_assets=1 until #297 ships biome packs (#316)" >&2
+  exit 1
+fi
+for build_script in scripts/dev-swap.sh scripts/cutting_edge.py; do
+  if ! grep -Fq 'owo-mux/embedded-fun-assets' "$build_script"; then
+    echo "ERROR: $build_script must enable owo-mux/embedded-fun-assets until #297 ships biome packs (#316)" >&2
+    exit 1
+  fi
+done
 
 echo "==> [6/8] Boundary check: zero rusqlite in crates/owo-cli"
 CLI_TREE="$(cargo tree -p owo-cli --locked --all-features --prefix none)"

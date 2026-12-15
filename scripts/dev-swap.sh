@@ -3,19 +3,23 @@ set -euo pipefail
 
 usage() {
   cat <<'EOF'
-Usage: scripts/dev-swap.sh [--no-sign] [--release | --dev-fast] [--debug-metrics]
+Usage: scripts/dev-swap.sh [--no-sign] [--release | --dev-fast] [--debug-metrics] [--embedded-fun-assets | --no-embedded-fun-assets]
 
-Builds the Cargo workspace with --locked, stages all workspace binaries under
+Builds the Cargo workspace with --locked (enabling owo-mux/embedded-fun-assets
+by default until #297 ships biome packs), stages binaries + libexec/ hardlinks,
+OwO Mux.app, OwO Buddy.app, and fresh share/owo/components/*.json manifests under
 $HOME/.owo/global/releases/<rev>/ with 0700 permissions, signs them with
-${OWO_DEV_CERT:-OwO Dev} (unless --no-sign is passed), and atomically swaps
-$HOME/.owo/global/releases/current.
+${OWO_CODESIGN_IDENTITY:-${OWO_DEV_CERT:-Apple Development}} (unless --no-sign
+is passed), and atomically swaps $HOME/.owo/global/releases/current.
 
 Options:
-  --no-sign        Skip macOS codesigning
-  --release        Build optimized release binaries (--release)
-  --dev-fast       Build incremental opt-level=2 binaries (--profile dev-fast)
-  --debug-metrics  Enable owo-ctl/debug-metrics timings & live FPS readout
-  -h, --help       Show this help message
+  --no-sign                 Skip macOS codesigning
+  --release                 Build optimized release binaries (--release)
+  --dev-fast                Build incremental opt-level=2 binaries (--profile dev-fast)
+  --debug-metrics           Enable owo-ctl/debug-metrics timings & live FPS readout
+  --embedded-fun-assets     Enable owo-mux/embedded-fun-assets (default until #297)
+  --no-embedded-fun-assets  Build pure Boring owo-mux without embedded Fun assets
+  -h, --help                Show this help message
 EOF
 }
 
@@ -29,6 +33,7 @@ die() {
 no_sign=0
 build_profile="dev"
 debug_metrics=0
+embedded_fun_assets=1
 while [ $# -gt 0 ]; do
   case "$1" in
     --no-sign)
@@ -49,13 +54,21 @@ while [ $# -gt 0 ]; do
       debug_metrics=1
       shift
       ;;
+    --embedded-fun-assets)
+      embedded_fun_assets=1
+      shift
+      ;;
+    --no-embedded-fun-assets)
+      embedded_fun_assets=0
+      shift
+      ;;
     -h|--help)
       usage
       exit 0
       ;;
     *)
       usage >&2
-      die "unknown option '$1'" "unsupported CLI argument passed to dev-swap.sh." "pass --no-sign, --release, --dev-fast, --debug-metrics, or --help."
+      die "unknown option '$1'" "unsupported CLI argument passed to dev-swap.sh." "pass --no-sign, --release, --dev-fast, --debug-metrics, --embedded-fun-assets, --no-embedded-fun-assets, or --help."
       ;;
   esac
 done
@@ -77,10 +90,9 @@ if [ "$(basename "$inferred_cargo_home")" = ".cargo" ]; then
   fi
 fi
 
-dev_cert="${OWO_DEV_CERT-OwO Dev}"
+codesign_identity="${OWO_CODESIGN_IDENTITY:-${OWO_DEV_CERT:-Apple Development}}"
 if [ "$no_sign" -eq 0 ]; then
   command -v codesign >/dev/null 2>&1 || die "codesign not found" "macOS codesign tool is missing from PATH." "run on macOS with Xcode Command Line Tools or pass --no-sign."
-  [ -n "$dev_cert" ] || die "OWO_DEV_CERT is empty" "cannot codesign binaries with an empty identity." "set OWO_DEV_CERT or pass --no-sign."
 fi
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -99,8 +111,16 @@ if [ "$build_profile" = "release" ]; then
 elif [ "$build_profile" = "dev-fast" ]; then
   cargo_args+=(--profile dev-fast)
 fi
+feature_list=()
 if [ "$debug_metrics" -eq 1 ]; then
-  cargo_args+=(--features owo-ctl/debug-metrics)
+  feature_list+=(owo-ctl/debug-metrics)
+fi
+if [ "$embedded_fun_assets" -eq 1 ]; then
+  feature_list+=(owo-mux/embedded-fun-assets)
+fi
+if [ "${#feature_list[@]}" -gt 0 ]; then
+  joined_features="$(IFS=,; printf '%s' "${feature_list[*]}")"
+  cargo_args+=(--features "$joined_features")
 fi
 
 build_output="$(cargo "${cargo_args[@]}")"
@@ -161,23 +181,74 @@ cleanup() {
 trap cleanup EXIT
 
 chmod 0700 "$staging_dir"
+install -d -m 0700 "$staging_dir/libexec" "$staging_dir/share" "$staging_dir/share/owo" "$staging_dir/share/owo/components"
 
 for bin_path in "${bin_paths[@]}"; do
-  staged_bin="$staging_dir/$(basename "$bin_path")"
+  bin_name="$(basename "$bin_path")"
+  staged_bin="$staging_dir/$bin_name"
   install -m 0700 "$bin_path" "$staged_bin"
   if [ "$no_sign" -eq 0 ]; then
-    if ! codesign --force --sign "$dev_cert" "$staged_bin"; then
-      die "codesign failed for '$(basename "$bin_path")'" "signing identity '$dev_cert' could not sign the binary." "create or unlock '$dev_cert' in Keychain, set OWO_DEV_CERT, or pass --no-sign."
+    if ! codesign --force --timestamp=none --sign "$codesign_identity" "$staged_bin"; then
+      die "codesign failed for '$bin_name'" "signing identity '$codesign_identity' could not sign the binary." "create or unlock '$codesign_identity' in Keychain, set OWO_CODESIGN_IDENTITY or OWO_DEV_CERT, or pass --no-sign."
     fi
     if ! codesign --verify --strict "$staged_bin"; then
-      die "codesign verification failed for '$(basename "$bin_path")'" "binary signature failed strict verification." "re-check signing identity '$dev_cert' and retry."
+      die "codesign verification failed for '$bin_name'" "binary signature failed strict verification." "re-check signing identity '$codesign_identity' and retry."
     fi
   fi
+  ln "$staged_bin" "$staging_dir/libexec/$bin_name"
+done
+
+for required_bin in owo-mux owo-buddy-app; do
+  [ -x "$staging_dir/$required_bin" ] || die "missing built binary '$required_bin'" "workspace build did not emit required app binary '$required_bin'." "verify Cargo.toml binary targets and retry."
 done
 
 for helper in cutting-edge-worker.sh cutting_edge.py; do
   install -m 0700 "$ROOT_DIR/scripts/$helper" "$staging_dir/$helper"
 done
+
+staged_manifests="$(
+  python3 - "$ROOT_DIR" "$staging_dir/share/owo/components" <<'PY'
+import json
+import re
+import shutil
+import sys
+from pathlib import Path
+
+root_dir = Path(sys.argv[1])
+dest_dir = Path(sys.argv[2])
+manifests = sorted((root_dir / "crates").glob("*/owo-component.json"))
+if not manifests:
+    raise SystemExit("no workspace crates/*/owo-component.json manifests found")
+seen = set()
+for manifest_path in manifests:
+    data = json.loads(manifest_path.read_text(encoding="utf-8"))
+    service_id = data.get("service_id") if isinstance(data, dict) else None
+    if not isinstance(service_id, str) or not re.fullmatch(r"[a-z0-9-]+", service_id):
+        raise SystemExit(f"invalid service_id in {manifest_path}")
+    if service_id in seen:
+        raise SystemExit(f"duplicate service_id '{service_id}' in {manifest_path}")
+    seen.add(service_id)
+    target = dest_dir / f"{service_id}.json"
+    shutil.copyfile(manifest_path, target)
+    target.chmod(0o600)
+print(len(seen))
+PY
+)"
+
+bash "$ROOT_DIR/scripts/package-mux-app.sh" --binary "$staging_dir/owo-mux" --out "$staging_dir"
+bash "$ROOT_DIR/scripts/package-buddy-app.sh" --no-sign --binary "$staging_dir/owo-buddy-app" --out "$staging_dir"
+
+if [ "$no_sign" -eq 0 ]; then
+  for app_name in "OwO Mux.app" "OwO Buddy.app"; do
+    staged_app="$staging_dir/$app_name"
+    if ! codesign --force --timestamp=none --sign "$codesign_identity" "$staged_app"; then
+      die "codesign failed for '$app_name'" "signing identity '$codesign_identity' could not sign the app bundle." "create or unlock '$codesign_identity' in Keychain, set OWO_CODESIGN_IDENTITY or OWO_DEV_CERT, or pass --no-sign."
+    fi
+    if ! codesign --verify --deep --strict "$staged_app"; then
+      die "codesign verification failed for '$app_name'" "app bundle signature failed strict verification." "re-check signing identity '$codesign_identity' and retry."
+    fi
+  done
+fi
 
 rev_dir="$releases_dir/$rev"
 mv "$staging_dir" "$rev_dir"
@@ -189,9 +260,9 @@ mv -hf "$tmp_link_dir/current" "$current_link"
 rmdir "$tmp_link_dir"
 tmp_link_dir=""
 
-echo "Staged ${#bin_paths[@]} binaries into $rev_dir (0700, profile=$build_profile, debug_metrics=$debug_metrics)"
+echo "Staged ${#bin_paths[@]} binaries (+ libexec/, OwO Mux.app, OwO Buddy.app, ${staged_manifests} manifests) into $rev_dir (0700, profile=$build_profile, debug_metrics=$debug_metrics, embedded_fun_assets=$embedded_fun_assets)"
 if [ "$no_sign" -eq 0 ]; then
-  echo "Codesigned and verified with '$dev_cert'"
+  echo "Codesigned and verified with '$codesign_identity'"
 else
   echo "Skipped codesigning (--no-sign)"
 fi

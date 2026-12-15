@@ -109,6 +109,8 @@ app_dir = out_dir / bundle_name
 contents_dir = app_dir / "Contents"
 macos_dir = contents_dir / "MacOS"
 resources_dir = contents_dir / "Resources"
+if app_dir.exists():
+    shutil.rmtree(app_dir)
 macos_dir.mkdir(parents=True, exist_ok=True)
 resources_dir.mkdir(parents=True, exist_ok=True)
 

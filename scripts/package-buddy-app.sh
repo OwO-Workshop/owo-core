@@ -9,7 +9,10 @@ OUT_DIR=""
 BINARY_PATH=""
 VERSION_OVERRIDE=""
 NO_SIGN=0
-CODESIGN_IDENTITY="${OWO_CODESIGN_IDENTITY:--}"
+# Release callers (dev-swap.sh, cutting_edge.py) pass OWO_CODESIGN_IDENTITY defaulting
+# to "Apple Development"; standalone invocations (including cert-less CI tests) fall back
+# to ad-hoc "-" unless OWO_CODESIGN_IDENTITY or OWO_DEV_CERT is set.
+CODESIGN_IDENTITY="${OWO_CODESIGN_IDENTITY:-${OWO_DEV_CERT:--}}"
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -251,7 +254,7 @@ if sys.platform == "darwin" and shutil.which("plutil"):
 signed = False
 if sys.platform == "darwin" and using_real_binary and not no_sign and shutil.which("codesign"):
     subprocess.run(
-        ["codesign", "--force", "--sign", codesign_identity, str(app_dir)],
+        ["codesign", "--force", "--timestamp=none", "--sign", codesign_identity, str(app_dir)],
         check=True,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
