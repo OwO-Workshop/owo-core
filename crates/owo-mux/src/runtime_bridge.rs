@@ -1255,6 +1255,8 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         self.pty_id_by_session.remove(pty_session_id);
         self.session_activity.remove(ui_session_id);
         self.session_activity.remove(pty_session_id);
+        self.pending_replay_bytes.remove(ui_session_id);
+        self.pending_replay_bytes.remove(pty_session_id);
         if self.live_pty_session_id.as_deref() == Some(pty_session_id)
             || self.live_pty_session_id.as_deref() == Some(ui_session_id)
         {
@@ -1791,12 +1793,12 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
     }
 
     pub fn poll_active_terminal(&mut self) -> Result<usize, RenderError> {
+        let _ = self.sync_active_session_scope();
         let bg = std::mem::take(&mut self.pending_background_terminal_bytes);
         match self.shell.poll_active_terminal() {
             Ok(bytes) => {
                 let total = bytes.saturating_add(bg);
                 let _ = self.sync_live_session_statuses(total);
-                let _ = self.sync_active_session_scope();
                 Ok(total)
             }
             Err(err) => {
@@ -1814,6 +1816,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
     /// Polls the active PTY from the background `owod` loop without stealing `ui.dirty` or
     /// `bytes_read > 0` burst activity from the AppKit render thread.
     pub(crate) fn poll_active_terminal_from_bridge(&mut self) -> Result<usize, RenderError> {
+        let _ = self.sync_active_session_scope();
         match self.shell.poll_active_terminal() {
             Ok(bytes) => {
                 if bytes > 0 {
@@ -1822,7 +1825,6 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                     self.pending_session_status_dirty = true;
                 }
                 let _ = self.sync_live_session_statuses(bytes);
-                let _ = self.sync_active_session_scope();
                 Ok(bytes)
             }
             Err(err) => {
@@ -4638,6 +4640,55 @@ fn send_stream_close<W: io::Write>(
     }
 }
 
+fn on_buddy_state_delta(
+    removed: bool,
+    buddy_seen: &mut bool,
+    buddy_online: &mut bool,
+    shm_backoff: &mut ReconnectMachine,
+    shm_retry_after: &mut Option<Instant>,
+) {
+    if removed {
+        *buddy_online = false;
+    } else {
+        *buddy_seen = true;
+        if !*buddy_online {
+            *buddy_online = true;
+            shm_backoff.on_handshake_complete();
+            *shm_retry_after = None;
+        }
+    }
+}
+
+/// Drains a delayed `SCM_RIGHTS` FD from a `stream.open` `ResOk` that arrived after the request
+/// was already evicted by [`sweep_expired_pending_reqs`], preventing frame desynchronization and
+/// releasing the `owod` stream quota slot via `stream.close`.
+fn drain_late_stream_open_reply(
+    stream: &mut UnixStream,
+    max_frame_bytes: usize,
+    result: &Map<String, Value>,
+) {
+    let fd_kind = match result.get("transport").and_then(Value::as_str) {
+        Some("shm") => StreamFdKind::Shm,
+        Some("fd") => StreamFdKind::Socket,
+        _ => return,
+    };
+    let Some(sid) = result
+        .get("stream_id")
+        .and_then(Value::as_u64)
+        .and_then(|v| u32::try_from(v).ok())
+    else {
+        return;
+    };
+    let mut tag = [0u8; 4];
+    match recv_stream_fd(stream.as_raw_fd(), &mut tag, fd_kind) {
+        Ok((_, fd)) => drop(fd),
+        Err(err) => {
+            eprintln!("owo-mux late stream.open(stream_id={sid}) recv_stream_fd failed: {err}");
+        }
+    }
+    send_stream_close(stream, max_frame_bytes, sid, "late_timeout");
+}
+
 /// Drains immediately available initial scrollback replay bytes from a newly attached PTY
 /// `socketpair` without blocking the runtime lock, bounded by `INITIAL_REPLAY_MAX_BYTES`.
 fn drain_initial_replay_bytes(stream: &mut UnixStream, wait_first: Duration) -> Vec<u8> {
@@ -6168,12 +6219,8 @@ pub fn run_owod_mux_reconnecting_loop<T: MuxRenderTarget, C: Clock, B: AudioOutp
         || match connect_mux_hub(socket_path) {
             Ok(hub) => Ok(hub),
             Err(err) => {
-                if let Ok(mut guard) = runtime.lock() {
-                    if is_security_error(&err) {
-                        guard.set_hub_security_halted(format!(
-                            "OwO Control security error: {err}"
-                        ));
-                    } else {
+                if !is_security_error(&err) {
+                    if let Ok(mut guard) = runtime.lock() {
                         guard.set_hub_reconnecting(RECONNECTING_TO_OWO_MSG);
                     }
                 }
@@ -6197,13 +6244,6 @@ pub fn run_owod_mux_reconnecting_loop<T: MuxRenderTarget, C: Clock, B: AudioOutp
                         SessionExit::Disconnected
                     } else {
                         eprintln!("owo-mux hub session error: {err}");
-                        if is_security_error(&err) {
-                            if let Ok(mut guard) = runtime.lock() {
-                                guard.set_hub_security_halted(format!(
-                                    "OwO Control security error: {err}"
-                                ));
-                            }
-                        }
                         SessionExit::Error(err)
                     }
                 }
@@ -6495,11 +6535,14 @@ fn run_owod_mux_connected_session<T: MuxRenderTarget, C: Clock, B: AudioOutputBa
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
             let payload = params.get("payload").and_then(Value::as_object);
-            if svc_id == Some("buddy") && !removed {
-                buddy_seen = true;
-                buddy_online = true;
-                shm_backoff.on_handshake_complete();
-                flags.shm_retry_after = None;
+            if svc_id == Some("buddy") {
+                on_buddy_state_delta(
+                    removed,
+                    &mut buddy_seen,
+                    &mut buddy_online,
+                    &mut shm_backoff,
+                    &mut flags.shm_retry_after,
+                );
             }
             if svc_id == Some("ptyd") && !removed {
                 ptyd_seen = true;
@@ -6592,7 +6635,7 @@ fn run_owod_mux_connected_session<T: MuxRenderTarget, C: Clock, B: AudioOutputBa
                     let detached = guard
                         .shell()
                         .terminal_for_session(ui_id)
-                        .is_some_and(|t| !t.is_attached());
+                        .is_none_or(|t| !t.is_attached());
                     (!exists || detached).then(|| (ui_id.clone(), sid))
                 })
                 .collect();
@@ -7059,11 +7102,11 @@ fn run_owod_mux_connected_session<T: MuxRenderTarget, C: Clock, B: AudioOutputBa
             if let Some(old_sid) = shm_stream_id.take() {
                 send_stream_close(&mut stream, max_frame_bytes, old_sid, "buddy_inactive");
             }
-            if shm_attached {
-                if let Ok(mut guard) = runtime.lock() {
+            if let Ok(mut guard) = runtime.lock() {
+                if shm_attached {
                     guard.detach_shm();
-                    guard.set_last_shm_error(None);
                 }
+                guard.set_last_shm_error(None);
             }
             shm_backoff.on_handshake_complete();
             flags.shm_retry_after = None;
@@ -7582,11 +7625,14 @@ fn run_owod_mux_connected_session<T: MuxRenderTarget, C: Clock, B: AudioOutputBa
                         .and_then(Value::as_bool)
                         .unwrap_or(false);
                     let payload = params.get("payload").and_then(Value::as_object);
-                    if svc_id == Some("buddy") && !removed {
-                        buddy_seen = true;
-                        buddy_online = true;
-                        shm_backoff.on_handshake_complete();
-                        flags.shm_retry_after = None;
+                    if svc_id == Some("buddy") {
+                        on_buddy_state_delta(
+                            removed,
+                            &mut buddy_seen,
+                            &mut buddy_online,
+                            &mut shm_backoff,
+                            &mut flags.shm_retry_after,
+                        );
                     }
                     if svc_id == Some("ptyd") && !removed {
                         ptyd_seen = true;
@@ -7703,6 +7749,7 @@ fn run_owod_mux_connected_session<T: MuxRenderTarget, C: Clock, B: AudioOutputBa
             }
             Envelope::ResOk { id, result } => {
                 let Some(entry) = pending.remove(&id) else {
+                    drain_late_stream_open_reply(&mut stream, max_frame_bytes, &result);
                     continue;
                 };
                 let latency_us =
@@ -7873,6 +7920,7 @@ fn run_owod_mux_connected_session<T: MuxRenderTarget, C: Clock, B: AudioOutputBa
                     }
                     PendingMuxReq::ServiceHealth => {
                         flags.health_pending = false;
+                        let mut close_buddy_sid: Option<u32> = None;
                         if let Ok(mut guard) = runtime.lock() {
                             let (auth_on, speak_on, ptyd_on) =
                                 guard.apply_service_health(&result, true);
@@ -7893,17 +7941,18 @@ fn run_owod_mux_connected_session<T: MuxRenderTarget, C: Clock, B: AudioOutputBa
                                 shm_backoff.on_handshake_complete();
                                 flags.shm_retry_after = None;
                             } else if !buddy_now_on && buddy_online {
-                                if let Some(old_sid) = shm_stream_id.take() {
-                                    send_stream_close(
-                                        &mut stream,
-                                        max_frame_bytes,
-                                        old_sid,
-                                        "buddy_offline",
-                                    );
-                                }
+                                close_buddy_sid = shm_stream_id.take();
                                 guard.detach_shm();
                             }
                             buddy_online = buddy_now_on;
+                        }
+                        if let Some(old_sid) = close_buddy_sid {
+                            send_stream_close(
+                                &mut stream,
+                                max_frame_bytes,
+                                old_sid,
+                                "buddy_offline",
+                            );
                         }
                     }
                     PendingMuxReq::Workspace { sid, cwd } => {
@@ -10294,5 +10343,46 @@ mod tests {
             "reattach replay must emit ZERO DSR/DA1/OSC-11 replies into live PTY, got {err_or_len:?}"
         );
         Ok(())
+    }
+
+    #[test]
+    fn ticket_318_buddy_state_delta_only_resets_shm_backoff_on_offline_to_online_edge() {
+        let mut buddy_seen = true;
+        let mut buddy_online = true;
+        let mut backoff = ReconnectMachine::new(BackoffConfig::default(), 99);
+        let delay = backoff.on_failure();
+        let mut retry_after = Some(Instant::now() + delay);
+        assert_eq!(backoff.attempt(), 1);
+
+        // Steady-state `buddy` state.delta while already online must preserve exponential backoff.
+        on_buddy_state_delta(
+            false,
+            &mut buddy_seen,
+            &mut buddy_online,
+            &mut backoff,
+            &mut retry_after,
+        );
+        assert_eq!(backoff.attempt(), 1);
+        assert!(retry_after.is_some());
+
+        // Buddy going offline (`removed: true`) clears `buddy_online`, then re-registering resets backoff.
+        on_buddy_state_delta(
+            true,
+            &mut buddy_seen,
+            &mut buddy_online,
+            &mut backoff,
+            &mut retry_after,
+        );
+        assert!(!buddy_online);
+        on_buddy_state_delta(
+            false,
+            &mut buddy_seen,
+            &mut buddy_online,
+            &mut backoff,
+            &mut retry_after,
+        );
+        assert!(buddy_online);
+        assert_eq!(backoff.attempt(), 0);
+        assert!(retry_after.is_none());
     }
 }

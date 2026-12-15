@@ -263,17 +263,20 @@ fn ticket_308_mux_starts_offline_and_recovers_after_owod_restart_within_10s() ->
     wait_for_service(&mut admin2, "mux", Duration::from_secs(8))?;
     wait_for_service(&mut admin2, "ptyd", Duration::from_secs(8))?;
 
-    // Verify Mux re-registered, rebuilt SessionControl, and session switch works via owod.
-    let switch_res = call_service(
-        &mut admin2,
-        "mux",
-        "session_select",
-        json!({ "session_id": "sess-b" }),
-    )?;
-    assert_eq!(
-        switch_res.get("active_session_id").and_then(Value::as_str),
-        Some("sess-b")
-    );
+    // Verify Mux re-registered, rebuilt SessionControl, and session switch works through
+    // the rebuilt `SessionControl` client worker -> `owod` -> `mux.session_select`.
+    let sc_deadline = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < sc_deadline {
+        if rt.lock().is_ok_and(|g| g.is_session_control_connected()) {
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    {
+        let mut g = rt.lock().map_err(|_| "rt lock")?;
+        g.request_session_switch("sess-b")
+            .map_err(|e| format!("expected rebuilt SessionControl switch to succeed: {e}"))?;
+    }
     let attach_b_deadline = Instant::now() + Duration::from_secs(5);
     while Instant::now() < attach_b_deadline {
         if rt.lock().is_ok_and(|g| {
@@ -284,6 +287,15 @@ fn ticket_308_mux_starts_offline_and_recovers_after_owod_restart_within_10s() ->
         }
         thread::sleep(Duration::from_millis(25));
     }
+    assert_eq!(
+        rt.lock()
+            .map_err(|_| "rt lock")?
+            .shell()
+            .left_rail()
+            .active_session_id(),
+        "sess-b",
+        "rebuilt SessionControl must switch active session to sess-b via owod"
+    );
     {
         let mut g = rt.lock().map_err(|_| "rt lock")?;
         assert!(g.is_session_control_connected());
