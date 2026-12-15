@@ -1,0 +1,12 @@
+[package]
+name = "owo-test-support"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Dev-only sandbox for tests that spawn OwO binaries (isolated HOME, OWO_HOME, OWO_CTL_SOCK, TMPDIR and OWO_LAUNCHCTL=forbid)"
+publish = false
+
+[dependencies]
+
+[lints]
+workspace = true

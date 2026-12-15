@@ -4,8 +4,8 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
 
-echo "==> [1/8] cargo test --workspace --locked --all-features"
-cargo test --workspace --locked --all-features
+echo "==> [1/8] cargo test --workspace --locked --all-features (launchd state must not change)"
+bash scripts/launchd-snapshot.sh cargo test --workspace --locked --all-features
 
 echo "==> Tier 5 OwO Control audit and replay evidence"
 python3 -B scripts/test_companion_inventory.py
