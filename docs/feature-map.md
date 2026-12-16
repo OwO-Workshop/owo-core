@@ -67,3 +67,16 @@ Use the current `pty_session_id` from `owo mux status` in place of `local-1`. Th
 | ⌘V | `owo mux paste --json '{"session":"local-1","text":"hello"}'` | `owo_mux_paste` |
 
 Replay all nine profiles with `cargo test --locked -p owo-mux --test terminal_clipboard` and the isolated Control and PTY paths with `cargo test --locked -p owo-mux --test control_parity -- --nocapture`.
+
+## Option-as-Alt and macOS keyboard host
+
+Open Settings with ⌘, and search for **Left Option as Alt/Meta** (`mux.left_option_as_alt`) or **Right Option as Alt/Meta** (`mux.right_option_as_alt`). Both default to `false` so non-US composed characters (`@{}[]\|~`) and dead keys work out of the box. Enable either key independently to send Escape/Alt sequences for that physical Option key while preserving composed input on the other.
+
+| Operation | CLI | MCP |
+| --- | --- | --- |
+| Read | `owo config get` | `owo_config_get` |
+| Save | `owo config set mux.left_option_as_alt=true` | `owo_config_set` with `{"entries":[{"key":"mux.left_option_as_alt","value":true}]}` |
+
+Live windows wake on incoming PTY `socketpair` bytes via `kqueue` (`EVFILT_READ` + `EV_DISPATCH`), pace active frames via demand-driven `CVDisplayLink` (parked at `0 fps` when occluded and `0.0%` idle CPU when idle), forward `NSEvent.isARepeat` as Kitty `:2` repeats while disabling macOS `PressAndHold` accent hijack in focused terminals, render inline IME preedit at the live cursor cell, and switch `NSCursor` between I-beam, pointing hand over links, and arrow over chrome.
+
+Replay in isolation with `cargo test --locked -p owo-mux --test appkit_host_parity -- --nocapture`.

@@ -414,6 +414,8 @@ pub struct PersistedDisplayState {
     pub audio: bool,
     pub reduce_motion: bool,
     pub mux_buddy_gear: bool,
+    pub mux_left_option_as_alt: bool,
+    pub mux_right_option_as_alt: bool,
     pub buddy_roaming: bool,
     pub buddy_enabled: bool,
     pub buddy_brain: String,
@@ -953,6 +955,8 @@ pub struct MuxRuntime<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> {
     helper_agent_timeout: Duration,
     helper_agent_worker: Option<HelperAgentWorker>,
     last_tickets_updated_label: Option<String>,
+    host_wake: Option<Arc<dyn Fn() + Send + Sync>>,
+    pty_attachment_epoch: u64,
 }
 
 impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
@@ -1009,8 +1013,10 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                     .shell
                     .settings_mut()
                     .show_caffeine(mode, "Cannot save. Check OwO Control and retry.".to_owned());
+                guard.notify_host_wake();
             } else if guard.caffeine.needs_poll() {
                 guard.refresh_caffeine();
+                guard.notify_host_wake();
             }
         }
         // AppKit can retain the runtime after the window loop exits.
@@ -1149,6 +1155,8 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             helper_agent_timeout: DEFAULT_HELPER_AGENT_TIMEOUT,
             helper_agent_worker: None,
             last_tickets_updated_label: None,
+            host_wake: None,
+            pty_attachment_epoch: 0,
         };
         runtime.sync_helper_agent_badge();
         Ok(runtime)
@@ -1230,6 +1238,8 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             audio: self.audio.display_audio_enabled(),
             reduce_motion: self.shell.reduce_motion(),
             mux_buddy_gear: self.shell.mux_buddy_gear(),
+            mux_left_option_as_alt: self.shell.left_option_as_alt(),
+            mux_right_option_as_alt: self.shell.right_option_as_alt(),
             buddy_roaming: self.shell.buddy_roaming(),
             buddy_enabled: self.shell.buddy_enabled(),
             buddy_brain: self.shell.buddy_brain().to_owned(),
@@ -1511,8 +1521,10 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         );
         let _ = self.sync_live_session_statuses(0);
         self.apply_ptyd_link_states();
+        self.pty_attachment_epoch = self.pty_attachment_epoch.wrapping_add(1);
         self.pending_terminal_dirty = true;
         self.pending_session_status_dirty = true;
+        self.notify_host_wake();
     }
 
     /// Recomputes live per-session PTY statuses (`Running`/`Idle`/`NeedsAttention`/`Error`)
@@ -1841,6 +1853,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         match self.shell.poll_active_terminal() {
             Ok(bytes) => {
                 if self.shell.terminal().is_attached() != was_attached {
+                    self.pty_attachment_epoch = self.pty_attachment_epoch.wrapping_add(1);
                     self.pending_terminal_dirty = true;
                     self.pending_session_status_dirty = true;
                 }
@@ -1853,7 +1866,10 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                     act.pty_error = true;
                     act.needs_attention = false;
                 }
-                if bg > 0 || self.shell.terminal().is_attached() != was_attached {
+                if self.shell.terminal().is_attached() != was_attached {
+                    self.pty_attachment_epoch = self.pty_attachment_epoch.wrapping_add(1);
+                    self.pending_terminal_dirty = true;
+                } else if bg > 0 {
                     self.pending_terminal_dirty = true;
                 }
                 self.pending_session_status_dirty = true;
@@ -1871,8 +1887,12 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         let prev_generation = self.shell.terminal().screen().generation();
         match self.shell.poll_active_terminal() {
             Ok(bytes) => {
+                let attach_changed = self.shell.terminal().is_attached() != was_attached;
+                if attach_changed {
+                    self.pty_attachment_epoch = self.pty_attachment_epoch.wrapping_add(1);
+                }
                 let state_changed = bytes > 0
-                    || self.shell.terminal().is_attached() != was_attached
+                    || attach_changed
                     || self.shell.terminal().screen().generation() != prev_generation;
                 if bytes > 0 {
                     self.pending_background_terminal_bytes =
@@ -1881,6 +1901,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                 if state_changed {
                     self.pending_terminal_dirty = true;
                     self.pending_session_status_dirty = true;
+                    self.notify_host_wake();
                 }
                 let _ = self.sync_live_session_statuses(bytes);
                 Ok(bytes)
@@ -1891,8 +1912,12 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                     act.pty_error = true;
                     act.needs_attention = false;
                 }
+                if self.shell.terminal().is_attached() != was_attached {
+                    self.pty_attachment_epoch = self.pty_attachment_epoch.wrapping_add(1);
+                }
                 self.pending_terminal_dirty = true;
                 self.pending_session_status_dirty = true;
+                self.notify_host_wake();
                 let _ = self.sync_live_session_statuses(0);
                 Err(RenderError::CommandExecution(err.to_string()))
             }
@@ -3796,6 +3821,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             self.shell.buddy_installed(),
         );
         self.refresh_caffeine();
+        self.notify_host_wake();
         Ok(self.shell.effective_display_mode())
     }
 
@@ -4133,8 +4159,58 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         Ok(outcome)
     }
 
+    /// Registers a coalesced host wake callback invoked whenever background `owod`, PTY attach,
+    /// or `caffeine` updates mutate runtime state while the window may be parked (`#350`).
+    pub fn set_host_wake_callback(&mut self, callback: Arc<dyn Fn() + Send + Sync>) {
+        self.host_wake = Some(callback);
+    }
+
+    /// Invokes the registered host wake callback, if any.
+    pub fn notify_host_wake(&self) {
+        if let Some(ref cb) = self.host_wake {
+            cb();
+        }
+    }
+
+    /// Monotonic counter incremented on every PTY stream attach or detach so `kqueue` watchers
+    /// detect recycled POSIX FD integers (`#350`).
+    #[must_use]
+    pub const fn pty_attachment_epoch(&self) -> u64 {
+        self.pty_attachment_epoch
+    }
+
+    /// Returns raw Unix FDs for all currently attached PTY `socketpair` streams (`#350`).
+    #[must_use]
+    pub fn attached_pty_fds(&self) -> Vec<i32> {
+        self.shell.attached_pty_fds()
+    }
+
+    /// Exact logical cursor rectangle inside the active terminal viewport for IME candidate placement.
+    #[must_use]
+    pub fn cursor_viewport_rect(&self) -> Option<crate::render_target::Rect> {
+        self.shell.cursor_viewport_rect()
+    }
+
+    /// Sets or clears inline IME composition preedit text rendered at the live terminal cursor cell.
+    pub fn set_ime_preedit(&mut self, preedit: Option<String>) {
+        self.shell.set_ime_preedit(preedit);
+    }
+
+    /// Returns whether `mux.left_option_as_alt` is enabled.
+    #[must_use]
+    pub fn left_option_as_alt(&self) -> bool {
+        self.shell.left_option_as_alt()
+    }
+
+    /// Returns whether `mux.right_option_as_alt` is enabled.
+    #[must_use]
+    pub fn right_option_as_alt(&self) -> bool {
+        self.shell.right_option_as_alt()
+    }
+
     /// Preserve native key repeat inside terminals and editors. A held shortcut
-    /// must not authorize a second session switch.
+    /// must not authorize a second session switch, while Kitty `:2` repeat events
+    /// propagate through `SessionControl::AutoRepeat`.
     pub fn inject_window_input(
         &mut self,
         batch: &InjectBatchParams,
@@ -4151,6 +4227,28 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         );
         let result = self.inject_in_viewport(batch, width, height);
         self.shell.session_control = original;
+        result
+    }
+
+    /// Routes native macOS hover-scroll events over the live window even when unfocused,
+    /// without altering `window_active` focus state (`#350`).
+    pub fn inject_window_scroll(
+        &mut self,
+        x: f64,
+        y: f64,
+        dx: f64,
+        dy: f64,
+        width: u32,
+        height: u32,
+    ) -> Result<ShellInjectOutcome, RenderError> {
+        let batch = InjectBatchParams {
+            surface: Some("mux".into()),
+            events: vec![owo_ctl::InjectEvent::Scroll { x, y, dx, dy }],
+            extra: Map::new(),
+        };
+        self.shell.set_allow_inactive_scroll(true);
+        let result = self.inject_in_viewport(&batch, width, height);
+        self.shell.set_allow_inactive_scroll(false);
         result
     }
 
@@ -4208,6 +4306,14 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
     pub fn status(&self) -> Map<String, Value> {
         let mut out = Map::new();
         out.insert("caffeine".into(), self.caffeine.status());
+        out.insert(
+            "left_option_as_alt".into(),
+            Value::Bool(self.left_option_as_alt()),
+        );
+        out.insert(
+            "right_option_as_alt".into(),
+            Value::Bool(self.right_option_as_alt()),
+        );
         out.insert(
             "service_id".into(),
             Value::String(MUX_SERVICE_ID.to_owned()),
@@ -4963,6 +5069,18 @@ fn diff_persisted_entries(
             out.push((
                 "mux.buddy_gear".to_owned(),
                 Value::Bool(cur_display.mux_buddy_gear),
+            ));
+        }
+        if cur_display.mux_left_option_as_alt != prev.mux_left_option_as_alt {
+            out.push((
+                "mux.left_option_as_alt".to_owned(),
+                Value::Bool(cur_display.mux_left_option_as_alt),
+            ));
+        }
+        if cur_display.mux_right_option_as_alt != prev.mux_right_option_as_alt {
+            out.push((
+                "mux.right_option_as_alt".to_owned(),
+                Value::Bool(cur_display.mux_right_option_as_alt),
             ));
         }
         if cur_display.buddy_roaming != prev.buddy_roaming {
@@ -7740,6 +7858,7 @@ fn run_owod_mux_connected_session<T: MuxRenderTarget, C: Clock, B: AudioOutputBa
                             wire_bytes,
                             json!({ "service_id": svc_id, "key": key, "removed": removed }),
                         );
+                        guard.notify_host_wake();
                     }
                 } else if matches!(
                     method.as_str(),
@@ -7806,6 +7925,9 @@ fn run_owod_mux_connected_session<T: MuxRenderTarget, C: Clock, B: AudioOutputBa
                     };
                     match res {
                         Ok(result) => {
+                            if let Ok(guard) = runtime.lock() {
+                                guard.notify_host_wake();
+                            }
                             write_frame(
                                 &mut stream,
                                 &Envelope::ResOk { id, result },
@@ -9290,6 +9412,8 @@ mod tests {
             audio: false,
             reduce_motion: false,
             mux_buddy_gear: true,
+            mux_left_option_as_alt: false,
+            mux_right_option_as_alt: false,
             buddy_roaming: true,
             buddy_enabled: true,
             buddy_brain: "code".into(),
@@ -9362,6 +9486,8 @@ mod tests {
             audio: false,
             reduce_motion: false,
             mux_buddy_gear: true,
+            mux_left_option_as_alt: false,
+            mux_right_option_as_alt: false,
             buddy_roaming: true,
             buddy_enabled: true,
             buddy_brain: "code".into(),
@@ -9423,6 +9549,8 @@ mod tests {
             audio: false,
             reduce_motion: false,
             mux_buddy_gear: true,
+            mux_left_option_as_alt: false,
+            mux_right_option_as_alt: false,
             buddy_roaming: true,
             buddy_enabled: true,
             buddy_brain: "code".into(),
@@ -9448,6 +9576,8 @@ mod tests {
             audio: false,
             reduce_motion: false,
             mux_buddy_gear: true,
+            mux_left_option_as_alt: false,
+            mux_right_option_as_alt: false,
             buddy_roaming: true,
             buddy_enabled: true,
             buddy_brain: "code".into(),
@@ -9470,6 +9600,8 @@ mod tests {
             audio: false,
             reduce_motion: false,
             mux_buddy_gear: true,
+            mux_left_option_as_alt: false,
+            mux_right_option_as_alt: false,
             buddy_roaming: true,
             buddy_enabled: true,
             buddy_brain: "code".into(),

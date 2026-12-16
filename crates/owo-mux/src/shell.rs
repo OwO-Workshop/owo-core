@@ -1312,6 +1312,15 @@ pub(crate) enum SessionIntent {
     Select(String),
 }
 
+/// Native macOS cursor shape resolved from current shell/terminal hover state (`#350`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MuxCursorKind {
+    #[default]
+    Arrow,
+    IBeam,
+    PointingHand,
+}
+
 /// Variant `#16` Metal Shell state machine and pure scene builder.
 pub struct BoringShell {
     palette_registry: PaletteRegistry,
@@ -1374,6 +1383,8 @@ pub struct BoringShell {
     focused_panel: Option<PanelFocus>,
     hovered_id: Option<String>,
     window_active: bool,
+    allow_inactive_scroll: bool,
+    modal_scroll_accum: f64,
     shift_held: bool,
     alt_held: bool,
     ctrl_held: bool,
@@ -1539,6 +1550,8 @@ impl BoringShell {
             focused_panel: None,
             hovered_id: None,
             window_active: true,
+            allow_inactive_scroll: false,
+            modal_scroll_accum: 0.0,
             shift_held: false,
             alt_held: false,
             ctrl_held: false,
@@ -1672,6 +1685,8 @@ impl BoringShell {
             focused_panel: None,
             hovered_id: None,
             window_active: true,
+            allow_inactive_scroll: false,
+            modal_scroll_accum: 0.0,
             shift_held: false,
             alt_held: false,
             ctrl_held: false,
@@ -2395,6 +2410,96 @@ impl BoringShell {
         self.terminal.surface().overlay_fingerprint()
     }
 
+    /// Returns whether `mux.left_option_as_alt` is enabled in Settings.
+    #[must_use]
+    pub fn left_option_as_alt(&self) -> bool {
+        self.settings.left_option_as_alt()
+    }
+
+    /// Returns whether `mux.right_option_as_alt` is enabled in Settings.
+    #[must_use]
+    pub fn right_option_as_alt(&self) -> bool {
+        self.settings.right_option_as_alt()
+    }
+
+    #[must_use]
+    const fn is_key_repeat(&self) -> bool {
+        matches!(self.session_control, SessionControl::AutoRepeat)
+    }
+
+    #[must_use]
+    const fn current_key_event_kind(&self) -> TerminalKeyEventKind {
+        if self.is_key_repeat() {
+            TerminalKeyEventKind::Repeat
+        } else {
+            TerminalKeyEventKind::Press
+        }
+    }
+
+    /// Allows scoped native macOS hover-scroll delivery while the window is unfocused.
+    pub fn set_allow_inactive_scroll(&mut self, allow: bool) {
+        self.allow_inactive_scroll = allow;
+    }
+
+    /// Returns raw Unix FDs for all currently attached PTY `socketpair` streams (active + cached tabs).
+    #[must_use]
+    pub fn attached_pty_fds(&self) -> Vec<i32> {
+        let mut fds = Vec::new();
+        if let Some(fd) = self.terminal.attached_fd() {
+            fds.push(fd);
+        }
+        for term in self.session_terminals.values() {
+            if let Some(fd) = term.attached_fd() {
+                fds.push(fd);
+            }
+        }
+        fds.sort_unstable();
+        fds.dedup();
+        fds
+    }
+
+    /// Resolves the desired native macOS cursor at logical pointer coordinate `pt`.
+    #[must_use]
+    pub fn cursor_kind_at(&self, pt: (f64, f64), viewport: (u32, u32)) -> MuxCursorKind {
+        if self.any_overlay_open() {
+            return MuxCursorKind::Arrow;
+        }
+        if self.terminal.surface().hovered_link().is_some() {
+            return MuxCursorKind::PointingHand;
+        }
+        let pane = self.terminal_pane_rect(viewport);
+        let grid = self.terminal.grid_content_rect(pane);
+        if pt.0 >= grid.x
+            && pt.0 < grid.x + grid.width
+            && pt.1 >= grid.y
+            && pt.1 < grid.y + grid.height
+        {
+            return MuxCursorKind::IBeam;
+        }
+        MuxCursorKind::Arrow
+    }
+
+    fn consume_modal_scroll_lines(&mut self, dy: f64) -> isize {
+        if !dy.is_finite() || dy == 0.0 {
+            return 0;
+        }
+        if dy.abs() >= 1.0 {
+            self.modal_scroll_accum = 0.0;
+            return dy.round().clamp(-24.0, 24.0) as isize;
+        }
+        if self.modal_scroll_accum != 0.0 && self.modal_scroll_accum.signum() != dy.signum() {
+            self.modal_scroll_accum = 0.0;
+        }
+        self.modal_scroll_accum += dy;
+        if self.modal_scroll_accum.abs() >= 0.5 {
+            let step = if self.modal_scroll_accum > 0.0 { 1 } else { -1 };
+            self.modal_scroll_accum -= (step as f64) * 0.5;
+            step
+        } else {
+            0
+        }
+    }
+
     fn sync_terminal_surface_rect(&mut self, viewport: (u32, u32)) {
         let pane = self.terminal_pane_rect(viewport);
         let grid_rect = self.terminal.grid_content_rect(pane);
@@ -2552,7 +2657,10 @@ impl BoringShell {
                     } else {
                         let mode = self.terminal.screen().term_mode();
                         let mut chars = filtered.chars();
-                        if mode.contains(TermModes::REPORT_ALL_KEYS_AS_ESC) {
+                        let kitty_text_key = mode.contains(TermModes::REPORT_ALL_KEYS_AS_ESC)
+                            || (self.is_key_repeat()
+                                && mode.contains(TermModes::REPORT_EVENT_TYPES));
+                        if kitty_text_key {
                             if let (Some(ch), None) = (chars.next(), chars.next()) {
                                 let base = if ch.is_ascii_uppercase() {
                                     ch.to_ascii_lowercase()
@@ -2571,7 +2679,7 @@ impl BoringShell {
                                         text: Some(ch),
                                     },
                                     mods,
-                                    TerminalKeyEventKind::Press,
+                                    self.current_key_event_kind(),
                                     mode,
                                 ) {
                                     self.terminal.send_input(&seq)
@@ -3062,6 +3170,10 @@ impl BoringShell {
             changed = true;
         }
         if self.clear_hover() {
+            changed = true;
+        }
+        if self.ime_preedit().is_some() {
+            self.set_ime_preedit(None);
             changed = true;
         }
         if self.cancel_hold_delete() {
@@ -5103,9 +5215,17 @@ impl BoringShell {
         });
     }
 
-    /// Resizes local terminal screen grids immediately (for smooth live-drag reflow) without
-    /// emitting a `TIOCSWINSZ` RPC until the debounced resize settles.
-    pub fn resize_local_terminal_grid(
+    /// Resizes ONLY the active terminal grid during live window resize drags, deferring
+    /// background-tab reflow until resize settles or the background tab is activated (`#350`).
+    pub fn resize_active_local_terminal_grid(
+        &mut self,
+        cols: u16,
+        rows: u16,
+    ) -> Result<ResizeRequest, TerminalError> {
+        self.terminal.resize(cols, rows)
+    }
+
+    pub fn resize_active_terminal(
         &mut self,
         cols: u16,
         rows: u16,
@@ -5114,15 +5234,6 @@ impl BoringShell {
         for term in self.session_terminals.values_mut() {
             let _ = term.resize(cols, rows);
         }
-        Ok(req)
-    }
-
-    pub fn resize_active_terminal(
-        &mut self,
-        cols: u16,
-        rows: u16,
-    ) -> Result<ResizeRequest, TerminalError> {
-        let req = self.resize_local_terminal_grid(cols, rows)?;
         self.push_resize_session_action(req.session_id.clone(), req.cols, req.rows);
         Ok(req)
     }
@@ -11195,7 +11306,7 @@ impl BoringShell {
                 })
             }
             InjectEvent::Scroll { x, y, dx, dy } => {
-                if !self.window_active {
+                if !self.window_active && !self.allow_inactive_scroll {
                     return Ok(DispatchedInput {
                         timestamp_ms: clock.now_ms(),
                         action: "scroll:ignored_inactive_window".to_owned(),
@@ -11208,16 +11319,12 @@ impl BoringShell {
                 let has_dy = dy.is_finite() && *dy != 0.0;
                 let has_dx = dx.is_finite() && *dx != 0.0;
                 if has_dy || has_dx {
-                    let lines = if !has_dy {
-                        0
-                    } else if dy.abs() >= 1.0 {
-                        dy.round().clamp(-24.0, 24.0) as isize
-                    } else if *dy > 0.0 {
-                        1
-                    } else {
-                        -1
-                    };
                     if self.is_command_palette_open() {
+                        let lines = if has_dy {
+                            self.consume_modal_scroll_lines(*dy)
+                        } else {
+                            0
+                        };
                         if lines != 0 {
                             let max_scroll = self
                                 .filtered_command_palette_items()
@@ -11234,11 +11341,21 @@ impl BoringShell {
                                 format!("scroll:command_palette={}", self.command_palette_scroll);
                         }
                     } else if self.settings.is_open {
+                        let lines = if has_dy {
+                            self.consume_modal_scroll_lines(*dy)
+                        } else {
+                            0
+                        };
                         if lines != 0 {
                             self.settings.scroll_by(-lines.signum());
                             action = format!("scroll:settings={}", self.settings.scroll_offset());
                         }
                     } else if self.monitor_wire.mode() == MonitorOverlay::WireInspector {
+                        let lines = if has_dy {
+                            self.consume_modal_scroll_lines(*dy)
+                        } else {
+                            0
+                        };
                         if lines != 0 {
                             let offset = self.monitor_wire.scroll_wire_frames_by(-lines);
                             action = format!("scroll:wire_inspector={offset}");
@@ -12795,7 +12912,7 @@ impl BoringShell {
                     if let Some(seq) = encode_key_event(
                         tkey,
                         term_mods,
-                        TerminalKeyEventKind::Press,
+                        self.current_key_event_kind(),
                         self.terminal.screen().term_mode(),
                     ) {
                         self.terminal.scroll_to_bottom();
@@ -12850,7 +12967,7 @@ impl BoringShell {
                         if let Some(seq) = encode_key_event(
                             TerminalKey::Escape,
                             term_mods,
-                            TerminalKeyEventKind::Press,
+                            self.current_key_event_kind(),
                             self.terminal.screen().term_mode(),
                         ) {
                             self.write_pty_or_mark_offline(&seq);
@@ -12883,7 +13000,7 @@ impl BoringShell {
                         if let Some(seq) = encode_key_event(
                             TerminalKey::Enter,
                             term_mods,
-                            TerminalKeyEventKind::Press,
+                            self.current_key_event_kind(),
                             self.terminal.screen().term_mode(),
                         ) {
                             self.write_pty_or_mark_offline(&seq);
@@ -12968,7 +13085,7 @@ impl BoringShell {
                         if let Some(seq) = encode_key_event(
                             TerminalKey::Backspace,
                             term_mods,
-                            TerminalKeyEventKind::Press,
+                            self.current_key_event_kind(),
                             self.terminal.screen().term_mode(),
                         ) {
                             self.write_pty_or_mark_offline(&seq);
@@ -13000,7 +13117,7 @@ impl BoringShell {
                         if let Some(seq) = encode_key_event(
                             TerminalKey::Delete,
                             term_mods,
-                            TerminalKeyEventKind::Press,
+                            self.current_key_event_kind(),
                             self.terminal.screen().term_mode(),
                         ) {
                             self.write_pty_or_mark_offline(&seq);
@@ -13014,7 +13131,7 @@ impl BoringShell {
                         if let Some(seq) = encode_key_event(
                             TerminalKey::Insert,
                             term_mods,
-                            TerminalKeyEventKind::Press,
+                            self.current_key_event_kind(),
                             self.terminal.screen().term_mode(),
                         ) {
                             self.write_pty_or_mark_offline(&seq);
@@ -13045,7 +13162,7 @@ impl BoringShell {
                         if let Some(seq) = encode_key_event(
                             TerminalKey::Home,
                             term_mods,
-                            TerminalKeyEventKind::Press,
+                            self.current_key_event_kind(),
                             self.terminal.screen().term_mode(),
                         ) {
                             self.write_pty_or_mark_offline(&seq);
@@ -13076,7 +13193,7 @@ impl BoringShell {
                         if let Some(seq) = encode_key_event(
                             TerminalKey::End,
                             term_mods,
-                            TerminalKeyEventKind::Press,
+                            self.current_key_event_kind(),
                             self.terminal.screen().term_mode(),
                         ) {
                             self.write_pty_or_mark_offline(&seq);
@@ -13112,7 +13229,7 @@ impl BoringShell {
                         if let Some(seq) = encode_key_event(
                             TerminalKey::Tab,
                             term_mods,
-                            TerminalKeyEventKind::Press,
+                            self.current_key_event_kind(),
                             self.terminal.screen().term_mode(),
                         ) {
                             self.write_pty_or_mark_offline(&seq);
@@ -13199,7 +13316,7 @@ impl BoringShell {
                             if let Some(bytes) = encode_key_event(
                                 tkey,
                                 term_mods,
-                                TerminalKeyEventKind::Press,
+                                self.current_key_event_kind(),
                                 self.terminal.screen().term_mode(),
                             ) {
                                 self.terminal.scroll_to_bottom();
@@ -13216,7 +13333,7 @@ impl BoringShell {
                         if let Some(bytes) = encode_key_event(
                             TerminalKey::PageUp,
                             term_mods,
-                            TerminalKeyEventKind::Press,
+                            self.current_key_event_kind(),
                             self.terminal.screen().term_mode(),
                         ) {
                             self.write_pty_or_mark_offline(&bytes);
@@ -13235,7 +13352,7 @@ impl BoringShell {
                         if let Some(bytes) = encode_key_event(
                             TerminalKey::PageDown,
                             term_mods,
-                            TerminalKeyEventKind::Press,
+                            self.current_key_event_kind(),
                             self.terminal.screen().term_mode(),
                         ) {
                             self.write_pty_or_mark_offline(&bytes);
@@ -13254,7 +13371,7 @@ impl BoringShell {
                             if let Some(bytes) = encode_key_event(
                                 tkey,
                                 term_mods,
-                                TerminalKeyEventKind::Press,
+                                self.current_key_event_kind(),
                                 self.terminal.screen().term_mode(),
                             ) {
                                 self.terminal.scroll_to_bottom();
@@ -13270,7 +13387,7 @@ impl BoringShell {
                             if let Some(bytes) = encode_key_event(
                                 tkey,
                                 term_mods,
-                                TerminalKeyEventKind::Press,
+                                self.current_key_event_kind(),
                                 self.terminal.screen().term_mode(),
                             ) {
                                 self.terminal.scroll_to_bottom();
@@ -14537,6 +14654,7 @@ impl BoringShell {
             let mods = self.current_terminal_modifiers();
             let was_selecting = self.terminal.surface().is_selecting();
             if count >= 2 {
+                self.link_press = None;
                 let _ = self
                     .terminal
                     .surface_mut()
