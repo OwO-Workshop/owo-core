@@ -68,6 +68,20 @@ Use the current `pty_session_id` from `owo mux status` in place of `local-1`. Th
 
 Replay all nine profiles with `cargo test --locked -p owo-mux --test terminal_clipboard` and the isolated Control and PTY paths with `cargo test --locked -p owo-mux --test control_parity -- --nocapture`.
 
+## Terminal typography and zoom
+
+The terminal viewport shapes contiguous runs through CoreText (`CTLine` / `CTRun`), enabling programming ligatures (`->`, `=>`, `!=`, `!==`, `===`, `|>`, `<=`) in bundled `0xProto` and configured monospace fonts while splitting ligatures cleanly whenever the live cursor sits inside them. Cell advances snap to physical pixels so columns never jitter on Retina displays, italic overhangs stay unclipped at run edges, monochrome text uses luminance-aware gamma-1.8 blending identically on Metal GPU and CPU raster, blinking cursors honor `DEC ?12h/l` without spinning at idle, and selected text enforces WCAG AA foreground contrast.
+
+Press `⌘+` or `⌘=` to zoom in, `⌘-` to zoom out, and `⌘0` to reset to `13pt`, or edit **Terminal Font Family** (`mux.font_family`) and **Terminal Font Size** (`mux.font_size`, `8–36 pt`) in Settings (`⌘,`). Zoom and font changes immediately recompute `(cols, rows)` and send `ptyd.session_resize` with updated `(xpixel, ypixel)`. Missing font families fall back cleanly to bundled `0xProto`. UI chrome stays locked on `0xProto` to preserve Variant `#16` layout invariants.
+
+| Operation | Mux | CLI | MCP |
+| --- | --- | --- | --- |
+| Zoom font size | `⌘+` / `⌘=` / `⌘-` / `⌘0` or Settings `mux.font_size` | `owo config set mux.font_size=15` | `owo_config_set` with `{"entries":[{"key":"mux.font_size","value":15}]}` |
+| Change font family | Settings `mux.font_family` | `owo config set mux.font_family=Menlo` | `owo_config_set` with `{"entries":[{"key":"mux.font_family","value":"Menlo"}]}` |
+| Read active metrics | Settings (`⌘,`) | `owo mux status` | `owo_mux_status` |
+
+Replay typography, ligature, gamma-blending, cursor blink, and isolated Control parity tests with `cargo test --locked -p owo-mux --test terminal_glyph_atlas --test metal_renderer --test typography_zoom_parity -- --nocapture`.
+
 ## Option-as-Alt and macOS keyboard host
 
 Open Settings with ⌘, and search for **Left Option as Alt/Meta** (`mux.left_option_as_alt`) or **Right Option as Alt/Meta** (`mux.right_option_as_alt`). Both default to `false` so non-US composed characters (`@{}[]\|~`) and dead keys work out of the box. Enable either key independently to send Escape/Alt sequences for that physical Option key while preserving composed input on the other.

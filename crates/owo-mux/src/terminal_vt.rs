@@ -198,6 +198,7 @@ pub struct CursorState {
     pub shape: CursorShape,
     pub visible: bool,
     pub wide: bool,
+    pub blinking: bool,
 }
 
 /// OwO-owned SGR underline style (`CSI 4:0..=5 m`).
@@ -986,6 +987,7 @@ mod ghostty_adapter {
                 shape: map_cursor_shape_from_ghostty(c.shape),
                 visible: c.visible,
                 wide: c.wide,
+                blinking: c.blinking,
             }
         }
 

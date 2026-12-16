@@ -1,4 +1,4 @@
-//! Shared RGBA8 CPU + CoreText (`0xProto`) rasterizer implementing [`MuxRenderTarget`].
+//! Shared RGBA8 CPU + CoreText (`0xProto` UI + configurable terminal font) rasterizer implementing [`MuxRenderTarget`].
 //!
 //! Renders Variant `#16` scenes in strict ascending `z_layer` order (`0..=255`), and within each
 //! `z_layer`:
@@ -7,8 +7,9 @@
 //! 2. `scene.quads`: soft drop shadows, hard pixel shadows, outer outlines, alpha-blended fills
 //!    (with optional `corner_radius`), crisp borders (square or rounded), and TL/BR inset bevels
 //! 3. `scene.sprites`: nearest-neighbor RGBA8 alpha-blended blits (supporting `flip_x`)
-//! 4. `scene.texts`: clipped, aligned `0xProto-Regular` / `0xProto-Bold` glyphs via bounded LRU
-//!    CoreText tight-bitmap cache
+//! 4. `scene.texts`: clipped, aligned `0xProto` UI text and CoreText `CTLine`/`CTRun`-shaped
+//!    terminal cell-grid runs (with programming ligatures & gamma-1.8 smoothing) via bounded LRU
+//!    tight-bitmap cache
 
 use std::collections::HashMap;
 use std::time::Instant;
@@ -24,6 +25,117 @@ const FONT_REGULAR_BYTES: &[u8] = include_bytes!("../assets/fonts/0xProto-Regula
 const FONT_BOLD_BYTES: &[u8] = include_bytes!("../assets/fonts/0xProto-Bold.ttf");
 #[cfg(target_os = "macos")]
 const FONT_ITALIC_BYTES: &[u8] = include_bytes!("../../../spec/fonts/0xProto-Italic.ttf");
+
+/// Default bundled monospace font family for OwO Mux (`OFL-1.1 0xProto`).
+pub const DEFAULT_TERMINAL_FONT_FAMILY: &str = "0xProto";
+/// Default terminal font size in logical points (`Variant #16`).
+pub const DEFAULT_TERMINAL_FONT_SIZE: f64 = 13.0;
+/// Minimum allowed terminal font size in logical points.
+pub const MIN_TERMINAL_FONT_SIZE: f64 = 8.0;
+/// Maximum allowed terminal font size in logical points.
+pub const MAX_TERMINAL_FONT_SIZE: f64 = 36.0;
+
+/// Physical-pixel-aligned terminal cell grid metrics measured from CoreText.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TerminalCellMetrics {
+    pub font_size: f64,
+    pub cell_width: f64,
+    pub line_height: f64,
+    pub scale: f64,
+}
+
+impl Default for TerminalCellMetrics {
+    fn default() -> Self {
+        Self {
+            font_size: DEFAULT_TERMINAL_FONT_SIZE,
+            cell_width: 8.0,
+            line_height: 21.0,
+            scale: 2.0,
+        }
+    }
+}
+
+/// Clamps a terminal font size in logical points into `8.0..=36.0` (defaulting to `13.0` on NaN/inf).
+#[must_use]
+pub fn clamp_terminal_font_size(size: f64) -> f64 {
+    if !size.is_finite() {
+        return DEFAULT_TERMINAL_FONT_SIZE;
+    }
+    ((size * 2.0).round() / 2.0).clamp(MIN_TERMINAL_FONT_SIZE, MAX_TERMINAL_FONT_SIZE)
+}
+
+/// Normalizes a user-configured `mux.font_family` string, mapping legacy `"0xProto (Locked)"`
+/// or blank values to `"0xProto"`.
+#[must_use]
+pub fn normalize_terminal_font_family(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case(DEFAULT_TERMINAL_FONT_FAMILY)
+        || trimmed.eq_ignore_ascii_case("0xProto (Locked)")
+    {
+        return DEFAULT_TERMINAL_FONT_FAMILY.to_owned();
+    }
+    trimmed.chars().take(128).collect()
+}
+
+/// Computes a stable style-key hash for a normalized terminal font family (`0` reserved for
+/// bundled `0xProto` so UI chrome and default terminal caches share zero-overhead keys).
+// shortcut: 64-bit FNV-1a family hash, upgrade to interned family ID if custom font catalog grows large.
+#[must_use]
+pub(crate) fn font_family_style_hash(family: &str) -> u64 {
+    if family.eq_ignore_ascii_case(DEFAULT_TERMINAL_FONT_FAMILY) {
+        return 0;
+    }
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in family.bytes() {
+        h ^= u64::from(b.to_ascii_lowercase());
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    if h == 0 { 1 } else { h }
+}
+
+/// Computes horizontal italic overhang allowance in physical pixels shared identically by
+/// `MetalSceneRenderer` and `SceneRasterTarget` so run-edge italic strokes never clip.
+#[must_use]
+pub(crate) fn italic_overhang_px(italic: bool, phys_font_size: f64) -> i64 {
+    if italic && phys_font_size.is_finite() && phys_font_size > 0.0 {
+        (phys_font_size * 0.35).ceil() as i64
+    } else {
+        0
+    }
+}
+
+/// Measures physical-pixel-aligned `(cell_width, line_height)` for `font_family` at `font_size`
+/// and display `scale`, falling back cleanly to bundled `0xProto` if `font_family` is unavailable.
+#[must_use]
+pub fn measure_terminal_font_metrics(
+    font_family: &str,
+    font_size: f64,
+    scale: f64,
+) -> TerminalCellMetrics {
+    let clamped_size = clamp_terminal_font_size(font_size);
+    let eff_scale = if scale.is_finite() && scale > 0.0 {
+        scale.clamp(1.0, 4.0)
+    } else {
+        2.0
+    };
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(metrics) = macos_text::measure_font_cell_metrics(font_family, clamped_size, eff_scale) {
+            return metrics;
+        }
+    }
+    let raw_cell_w = clamped_size * 0.62;
+    let cell_width = (raw_cell_w * eff_scale).round().max(1.0) / eff_scale;
+    let raw_line_h = (clamped_size * 1.56).ceil().max((clamped_size * 1.25).ceil());
+    let line_height = (raw_line_h * eff_scale).round().max(1.0) / eff_scale;
+    TerminalCellMetrics {
+        font_size: clamped_size,
+        cell_width,
+        line_height,
+        scale: eff_scale,
+    }
+}
 
 /// Maximum cached radial glow radius in physical pixels (`513x513` stamp ≈ 1 MiB).
 const MAX_CACHED_GLOW_RADIUS_PX: u32 = 256;
@@ -66,7 +178,7 @@ pub struct SceneRasterTarget {
 }
 
 impl SceneRasterTarget {
-    /// Initializes the shared `0xProto` CoreText rasterizer without creating any window or dock icon.
+    /// Initializes the shared CoreText (`0xProto` + configurable terminal font) rasterizer without creating any window or dock icon.
     pub fn new() -> Result<Self, RenderError> {
         #[cfg(target_os = "macos")]
         {
@@ -256,8 +368,13 @@ impl SceneRasterTarget {
 
             #[cfg(target_os = "macos")]
             if scene.texts.iter().any(|t| t.z_layer == z) {
-                self.text_cache
-                    .draw_texts_for_layer(&mut surface, scale, &scene.texts, z)?;
+                self.text_cache.draw_texts_for_layer(
+                    &mut surface,
+                    scale,
+                    scene.terminal_font_family.as_deref(),
+                    &scene.texts,
+                    z,
+                )?;
             }
         }
 
@@ -1506,23 +1623,29 @@ fn blend_pixel(dst: &mut [u8; 4], src: [u8; 4]) {
 }
 
 #[cfg(target_os = "macos")]
-pub(crate) use macos_text::{CoreTextCache, GlyphBitmap, RasterizedGlyphRun, MAX_PHYS_FONT_SIZE};
+pub(crate) use macos_text::{
+    CoreTextCache, GlyphBitmap, RasterizedGlyphRun, ShapedCellGlyph, MAX_PHYS_FONT_SIZE,
+};
 
 #[cfg(target_os = "macos")]
 mod macos_text {
     use std::collections::HashMap;
     use std::ffi::{c_char, c_void, CStr};
+    use std::fmt::Write as _;
     use std::ptr::{null, null_mut, NonNull};
     use std::sync::OnceLock;
 
     use crate::render_target::{
         compute_cell_decorations, effective_cell_color, eval_undercurl_coverage,
-        iter_cell_grid_clusters, CellDecorationParams, ColorRgba, UndercurlGeometry,
+        gamma_correct_text_mask, iter_cell_grid_clusters, CellDecorationParams, ColorRgba,
+        UndercurlGeometry,
     };
 
     use super::{
-        blend_pixel, blend_premul_span, div255_round, fill_rect_solid, pack_rgba, FrameSurface,
-        RenderError, SceneText, TextAlign, FONT_BOLD_BYTES, FONT_ITALIC_BYTES, FONT_REGULAR_BYTES,
+        blend_pixel, blend_premul_span, div255_round, fill_rect_solid, font_family_style_hash,
+        italic_overhang_px, normalize_terminal_font_family, FrameSurface, RenderError, SceneText,
+        TerminalCellMetrics, TextAlign, DEFAULT_TERMINAL_FONT_FAMILY, FONT_BOLD_BYTES,
+        FONT_ITALIC_BYTES, FONT_REGULAR_BYTES,
     };
 
     const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
@@ -1530,14 +1653,39 @@ mod macos_text {
     const K_CG_IMAGE_BYTE_ORDER_32_BIG: u32 = 4 << 12;
     const RGBA_PREMUL_BITMAP_INFO: u32 =
         K_CG_IMAGE_ALPHA_PREMULTIPLIED_LAST | K_CG_IMAGE_BYTE_ORDER_32_BIG;
+    const K_CT_FONT_TRAIT_ITALIC: u32 = 1 << 0;
+    const K_CT_FONT_TRAIT_BOLD: u32 = 1 << 1;
     /// `kCTFontTraitColorGlyphs` (`1 << 13`): marks `'sbix'`, `'COLR'`, or `'SVG '` color fonts.
     const K_CT_FONT_TRAIT_COLOR_GLYPHS: u32 = 1 << 13;
+    /// `kCTFontOrientationHorizontal` (`1`).
+    const K_CT_FONT_ORIENTATION_HORIZONTAL: u32 = 1;
 
     #[repr(C)]
     #[derive(Clone, Copy)]
     struct CFRange {
         location: isize,
         length: isize,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct CGPoint {
+        x: f64,
+        y: f64,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct CGSize {
+        width: f64,
+        height: f64,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct CGRect {
+        origin: CGPoint,
+        size: CGSize,
     }
 
     /// Hard entry cap for the bounded LRU CoreText tight-bitmap cache.
@@ -1584,6 +1732,7 @@ mod macos_text {
     unsafe extern "C" {
         static kCFTypeDictionaryKeyCallBacks: u8;
         static kCFTypeDictionaryValueCallBacks: u8;
+        fn CFRetain(cf: *const c_void) -> *const c_void;
         fn CFRelease(cf: *const c_void);
         fn CFArrayGetCount(the_array: *const c_void) -> isize;
         fn CFArrayGetValueAtIndex(the_array: *const c_void, idx: isize) -> *const c_void;
@@ -1639,6 +1788,7 @@ mod macos_text {
         fn CGContextSetTextMatrix(c: *mut c_void, t: CGAffineTransform);
         fn CGContextSetTextPosition(c: *mut c_void, x: f64, y: f64);
         fn CGContextSetAlpha(c: *mut c_void, alpha: f64);
+        fn CGContextSetRGBFillColor(c: *mut c_void, r: f64, g: f64, b: f64, a: f64);
     }
 
     #[link(name = "CoreText", kind = "framework")]
@@ -1658,22 +1808,54 @@ mod macos_text {
             size: f64,
             matrix: *const CGAffineTransform,
         ) -> *const c_void;
+        fn CTFontCreateCopyWithSymbolicTraits(
+            font: *const c_void,
+            size: f64,
+            matrix: *const CGAffineTransform,
+            sym_trait_value: u32,
+            sym_trait_mask: u32,
+        ) -> *const c_void;
         fn CTFontGetAscent(font: *const c_void) -> f64;
         fn CTFontGetDescent(font: *const c_void) -> f64;
+        fn CTFontGetLeading(font: *const c_void) -> f64;
         fn CTFontGetSymbolicTraits(font: *const c_void) -> u32;
         fn CTFontCopyPostScriptName(font: *const c_void) -> *const c_void;
+        fn CTFontCopyFamilyName(font: *const c_void) -> *const c_void;
         fn CTFontGetGlyphsForCharacters(
             font: *const c_void,
             characters: *const u16,
             glyphs: *mut u16,
             count: isize,
         ) -> bool;
+        fn CTFontGetAdvancesForGlyphs(
+            font: *const c_void,
+            orientation: u32,
+            glyphs: *const u16,
+            advances: *mut CGSize,
+            count: isize,
+        ) -> f64;
+        fn CTFontGetBoundingRectsForGlyphs(
+            font: *const c_void,
+            orientation: u32,
+            glyphs: *const u16,
+            bounding_rects: *mut CGRect,
+            count: isize,
+        ) -> CGRect;
+        fn CTFontDrawGlyphs(
+            font: *const c_void,
+            glyphs: *const u16,
+            positions: *const CGPoint,
+            count: usize,
+            context: *mut c_void,
+        );
         fn CTFontManagerCopyAvailableFontFamilyNames() -> *const c_void;
         fn CTLineCreateWithAttributedString(attr_string: *const c_void) -> *const c_void;
         fn CTLineGetGlyphRuns(line: *const c_void) -> *const c_void;
         fn CTRunGetGlyphCount(run: *const c_void) -> isize;
         fn CTRunGetAttributes(run: *const c_void) -> *const c_void;
         fn CTRunGetGlyphs(run: *const c_void, range: CFRange, buffer: *mut u16);
+        fn CTRunGetPositions(run: *const c_void, range: CFRange, buffer: *mut CGPoint);
+        fn CTRunGetStringIndices(run: *const c_void, range: CFRange, buffer: *mut isize);
         fn CTLineGetTypographicBounds(
             line: *const c_void,
             ascent: *mut f64,
@@ -1685,7 +1867,7 @@ mod macos_text {
 
     /// RAII wrapper releasing any retained CoreFoundation/CoreGraphics/CoreText object on drop.
     #[derive(Debug)]
-    struct CfRef(NonNull<c_void>);
+    pub(crate) struct CfRef(NonNull<c_void>);
 
     // SAFETY: Cached immutable CTFont / CGFont / CGColorSpace references are thread-safe per Apple docs.
     unsafe impl Send for CfRef {}
@@ -1699,6 +1881,17 @@ mod macos_text {
                     "CoreText/CoreGraphics returned null for {label}"
                 ))
             })
+        }
+
+        fn retain_raw(ptr: *const c_void, label: &str) -> Result<Self, RenderError> {
+            if ptr.is_null() {
+                return Err(RenderError::CommandExecution(format!(
+                    "CoreText/CoreGraphics null pointer for retain({label})"
+                )));
+            }
+            // SAFETY: `ptr` is a valid non-null CF object; `CFRetain` increments refcount (+1).
+            let retained = unsafe { CFRetain(ptr) };
+            Self::from_raw(retained, label)
         }
 
         const fn as_ptr(&self) -> *const c_void {
@@ -1837,10 +2030,26 @@ mod macos_text {
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
     struct TextStyleKey {
+        family_hash: u64,
         phys_size_tenths: u32,
         bold: bool,
         italic: bool,
-        color_rgba: u32,
+    }
+
+    #[derive(Debug)]
+    enum CachedGlyphPixels {
+        /// Tightly cropped `R8` coverage mask (`width * height` bytes), tinted via gamma-1.8 LUT.
+        AlphaMask(Vec<u8>),
+        /// Tightly cropped premultiplied RGBA8 color emoji (`width * height * 4` bytes).
+        ColorRgba8(Vec<u8>),
+    }
+
+    impl CachedGlyphPixels {
+        fn byte_len(&self) -> usize {
+            match self {
+                Self::AlphaMask(v) | Self::ColorRgba8(v) => v.len(),
+            }
+        }
     }
 
     #[derive(Debug)]
@@ -1850,9 +2059,7 @@ mod macos_text {
         pad_x: i32,
         baseline_from_top: i32,
         line_width: f64,
-        is_color: bool,
-        /// Premultiplied RGBA8 tight glyph bitmap (`width * height * 4`).
-        rgba: Vec<u8>,
+        pixels: CachedGlyphPixels,
         last_used: u64,
     }
 
@@ -1875,15 +2082,387 @@ mod macos_text {
         pub bitmap: GlyphBitmap,
     }
 
+    /// Source payload for rasterizing a shaped cell-grid glyph on cache miss.
+    #[derive(Debug)]
+    pub(crate) enum ShapedGlyphSource {
+        /// Primary resolved font glyph (`run_font == primary_font`), zero `CFRetain` needed.
+        PrimaryGlyph { glyph_id: u16, is_color: bool },
+        /// Direct `CTFontDrawGlyphs` for a fallback `(CTFontRef, CGGlyph)` from `CTLine`/`CTRun`.
+        Glyph {
+            font: CfRef,
+            glyph_id: u16,
+            is_color: bool,
+        },
+        /// Single grapheme cluster routed through full PUA/Nerd Font/fallback shaping.
+        Cluster(String),
+    }
+
+    #[derive(Debug, Clone)]
+    struct CachedPrimaryShapedGlyph {
+        col_delta: usize,
+        x_offset_px: f64,
+        y_offset_px: f64,
+        cache_key: String,
+        glyph_id: u16,
+        is_color: bool,
+    }
+
+    /// One cell-anchored glyph produced by shared CoreText `CTLine`/`CTRun` shaping.
+    #[derive(Debug)]
+    pub(crate) struct ShapedCellGlyph {
+        pub col: usize,
+        pub span_width: u16,
+        pub x_offset_px: f64,
+        pub y_offset_px: f64,
+        pub cache_key: String,
+        pub source: ShapedGlyphSource,
+    }
+
+    fn cf_string_to_rust(cf_str: *const c_void) -> Option<String> {
+        if cf_str.is_null() {
+            return None;
+        }
+        let mut buf = [0 as c_char; 256];
+        // SAFETY: `cf_str` is a valid `CFStringRef`, `buf` is a 256-byte writable buffer.
+        let ok = unsafe {
+            CFStringGetCString(
+                cf_str,
+                buf.as_mut_ptr(),
+                buf.len() as isize,
+                K_CF_STRING_ENCODING_UTF8,
+            )
+        };
+        if ok == 0 {
+            return None;
+        }
+        // SAFETY: `CFStringGetCString` NUL-terminates `buf` on success.
+        unsafe { CStr::from_ptr(buf.as_ptr()) }
+            .to_str()
+            .ok()
+            .map(str::to_owned)
+    }
+
+    fn fnv1a_64(bytes: &[u8]) -> u64 {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for &b in bytes {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+        h
+    }
+
+    fn font_postscript_hash(ct_font: *const c_void) -> u64 {
+        // SAFETY: `ct_font` is a valid `CTFontRef`; returns +1 `CFStringRef`.
+        let ps_ptr = unsafe { CTFontCopyPostScriptName(ct_font) };
+        let Ok(ps_ref) = CfRef::from_raw(ps_ptr, "CTFontCopyPostScriptName") else {
+            return 0;
+        };
+        cf_string_to_rust(ps_ref.as_ptr()).map_or(0, |s| fnv1a_64(s.as_bytes()))
+    }
+
+    fn resolve_bundled_0xproto_ct_font(
+        bold: bool,
+        italic: bool,
+        size: f64,
+    ) -> Result<CfRef, RenderError> {
+        let assets = global_font_assets()?;
+        let oblique = CGAffineTransform::OBLIQUE;
+        let (cg_font, matrix) = match (bold, italic) {
+            (false, false) => (assets.regular_cg.as_ptr(), null()),
+            (true, false) => (assets.bold_cg.as_ptr(), null()),
+            (false, true) => (assets.italic_cg.as_ptr(), null()),
+            (true, true) => (assets.bold_cg.as_ptr(), &raw const oblique),
+        };
+        // SAFETY: Valid `CGFontRef`, positive `size`, and optional static matrix pointer.
+        let ct_ptr = unsafe { CTFontCreateWithGraphicsFont(cg_font, size, matrix, null()) };
+        CfRef::from_raw(ct_ptr, "CTFontCreateWithGraphicsFont")
+    }
+
+    /// Resolves a `CTFont` for `(family, bold, italic, size)`, honoring native Bold/Italic/Bold+Italic
+    /// faces on installed system fonts and falling back cleanly to bundled `0xProto` if missing.
+    fn resolve_ct_font_uncached(
+        family: &str,
+        bold: bool,
+        italic: bool,
+        size: f64,
+    ) -> Result<CfRef, RenderError> {
+        let norm = normalize_terminal_font_family(family);
+        if norm.eq_ignore_ascii_case(DEFAULT_TERMINAL_FONT_FAMILY) {
+            return resolve_bundled_0xproto_ct_font(bold, italic, size);
+        }
+        let cf_name = create_cf_string(&norm)?;
+        let keys = unsafe { [kCTFontFamilyNameAttribute] };
+        let values = [cf_name.as_ptr()];
+        // SAFETY: Single-entry CFDictionary mapping `kCTFontFamilyNameAttribute` to `cf_name`.
+        let attrs_ptr = unsafe {
+            CFDictionaryCreate(
+                null(),
+                keys.as_ptr(),
+                values.as_ptr(),
+                1,
+                (&raw const kCFTypeDictionaryKeyCallBacks).cast::<c_void>(),
+                (&raw const kCFTypeDictionaryValueCallBacks).cast::<c_void>(),
+            )
+        };
+        let Ok(attrs) = CfRef::from_raw(attrs_ptr, "CFDictionaryCreate(user_family)") else {
+            return resolve_bundled_0xproto_ct_font(bold, italic, size);
+        };
+        // SAFETY: `attrs` is a valid CFDictionaryRef of font descriptor attributes.
+        let desc_ptr = unsafe { CTFontDescriptorCreateWithAttributes(attrs.as_ptr()) };
+        let Ok(desc) = CfRef::from_raw(desc_ptr, "CTFontDescriptorCreateWithAttributes(user)")
+        else {
+            return resolve_bundled_0xproto_ct_font(bold, italic, size);
+        };
+        // SAFETY: `desc` is a valid CTFontDescriptorRef and `size` is positive.
+        let base_ptr = unsafe { CTFontCreateWithFontDescriptor(desc.as_ptr(), size, null()) };
+        let Ok(base_font) = CfRef::from_raw(base_ptr, "CTFontCreateWithFontDescriptor(user)")
+        else {
+            return resolve_bundled_0xproto_ct_font(bold, italic, size);
+        };
+
+        // Verify macOS did not silently substitute Helvetica for an uninstalled font family name.
+        // SAFETY: `base_font` is a valid `CTFontRef`; returns +1 `CFStringRef`.
+        let resolved_fam_ptr = unsafe { CTFontCopyFamilyName(base_font.as_ptr()) };
+        let matched = CfRef::from_raw(resolved_fam_ptr, "CTFontCopyFamilyName")
+            .ok()
+            .and_then(|s| cf_string_to_rust(s.as_ptr()))
+            .is_some_and(|actual| actual.eq_ignore_ascii_case(&norm));
+        if !matched {
+            return resolve_bundled_0xproto_ct_font(bold, italic, size);
+        }
+
+        if !bold && !italic {
+            return Ok(base_font);
+        }
+
+        let mut want_traits = 0u32;
+        if bold {
+            want_traits |= K_CT_FONT_TRAIT_BOLD;
+        }
+        if italic {
+            want_traits |= K_CT_FONT_TRAIT_ITALIC;
+        }
+        // SAFETY: `base_font` is a valid `CTFontRef`; returns native Bold/Italic/Bold+Italic or null.
+        let styled_ptr = unsafe {
+            CTFontCreateCopyWithSymbolicTraits(
+                base_font.as_ptr(),
+                0.0,
+                null(),
+                want_traits,
+                want_traits,
+            )
+        };
+        if let Ok(native_styled) = CfRef::from_raw(styled_ptr, "CTFontCreateCopyWithSymbolicTraits")
+        {
+            return Ok(native_styled);
+        }
+
+        // If native Bold+Italic is absent, prefer native Bold + oblique shear over raw Regular.
+        let oblique = CGAffineTransform::OBLIQUE;
+        if bold && italic {
+            // SAFETY: Valid `CTFontRef` querying native Bold trait.
+            let bold_ptr = unsafe {
+                CTFontCreateCopyWithSymbolicTraits(
+                    base_font.as_ptr(),
+                    0.0,
+                    &raw const oblique,
+                    K_CT_FONT_TRAIT_BOLD,
+                    K_CT_FONT_TRAIT_BOLD,
+                )
+            };
+            if let Ok(bold_oblique) =
+                CfRef::from_raw(bold_ptr, "CTFontCreateCopyWithSymbolicTraits(bold_oblique)")
+            {
+                return Ok(bold_oblique);
+            }
+        }
+        if italic {
+            // SAFETY: Valid `desc` and static `oblique` transform matrix.
+            let obl_ptr =
+                unsafe { CTFontCreateWithFontDescriptor(desc.as_ptr(), size, &raw const oblique) };
+            if let Ok(oblique_font) =
+                CfRef::from_raw(obl_ptr, "CTFontCreateWithFontDescriptor(oblique)")
+            {
+                return Ok(oblique_font);
+            }
+        }
+        Ok(base_font)
+    }
+
+    pub(super) fn measure_font_cell_metrics(
+        font_family: &str,
+        font_size: f64,
+        scale: f64,
+    ) -> Result<TerminalCellMetrics, RenderError> {
+        let ct_font = resolve_ct_font_uncached(font_family, false, false, font_size)?;
+        // SAFETY: `ct_font` is a valid retained `CTFontRef`.
+        let (ascent, descent, leading) = unsafe {
+            (
+                CTFontGetAscent(ct_font.as_ptr()),
+                CTFontGetDescent(ct_font.as_ptr()),
+                CTFontGetLeading(ct_font.as_ptr()),
+            )
+        };
+        let mut advance = font_size * 0.62;
+        for sample_ch in ['M', '0', 'W'] {
+            let utf16 = [sample_ch as u16];
+            let mut glyph = [0u16];
+            // SAFETY: Valid `CTFontRef` and 1-element UTF-16/glyph buffers.
+            let ok = unsafe {
+                CTFontGetGlyphsForCharacters(
+                    ct_font.as_ptr(),
+                    utf16.as_ptr(),
+                    glyph.as_mut_ptr(),
+                    1,
+                )
+            };
+            if ok && glyph[0] != 0 {
+                // SAFETY: Valid `CTFontRef` and 1-element glyph buffer.
+                let adv = unsafe {
+                    CTFontGetAdvancesForGlyphs(
+                        ct_font.as_ptr(),
+                        K_CT_FONT_ORIENTATION_HORIZONTAL,
+                        glyph.as_ptr(),
+                        null_mut(),
+                        1,
+                    )
+                };
+                if adv.is_finite() && adv > 0.0 {
+                    advance = adv;
+                    break;
+                }
+            }
+        }
+        let cell_width = (advance * scale).round().max(1.0) / scale;
+        let raw_line_h = (ascent + descent + leading.max(0.0))
+            .ceil()
+            .max((font_size * 1.25).ceil());
+        let line_height = (raw_line_h * scale).round().max(1.0) / scale;
+        Ok(TerminalCellMetrics {
+            font_size,
+            cell_width,
+            line_height,
+            scale,
+        })
+    }
+
+    fn build_gamma_lut(fg: ColorRgba) -> [[u8; 4]; 256] {
+        let mut lut = [[0u8; 4]; 256];
+        let fg_a = f32::from(fg.a) / 255.0;
+        let fg_r = f32::from(fg.r);
+        let fg_g = f32::from(fg.g);
+        let fg_b = f32::from(fg.b);
+        for (mask_u8, slot) in lut.iter_mut().enumerate().skip(1) {
+            let corrected = gamma_correct_text_mask((mask_u8 as f32) / 255.0, fg);
+            let a = fg_a * corrected;
+            if a <= 0.0001 {
+                continue;
+            }
+            let a_u8 = (a * 255.0).round().clamp(0.0, 255.0) as u8;
+            let r_u8 = (fg_r * a).round().clamp(0.0, 255.0) as u8;
+            let g_u8 = (fg_g * a).round().clamp(0.0, 255.0) as u8;
+            let b_u8 = (fg_b * a).round().clamp(0.0, 255.0) as u8;
+            *slot = [r_u8, g_u8, b_u8, a_u8];
+        }
+        lut
+    }
+
+    struct BlitGlyphParams<'a> {
+        dst_origin_x: i64,
+        dst_origin_y: i64,
+        clip: (i64, i64, i64, i64),
+        fg: ColorRgba,
+        gamma_lut: &'a [[u8; 4]; 256],
+    }
+
+    fn blit_cached_run(
+        rgba: &mut [u8],
+        dst_stride: usize,
+        opaque_dst: bool,
+        run: &CachedTextRun,
+        params: BlitGlyphParams<'_>,
+        row_scratch: &mut Vec<u8>,
+    ) {
+        if run.width == 0 || run.height == 0 {
+            return;
+        }
+        let BlitGlyphParams {
+            dst_origin_x,
+            dst_origin_y,
+            clip: (clip_x0, clip_y0, clip_x1, clip_y1),
+            fg,
+            gamma_lut,
+        } = params;
+        let x_start = dst_origin_x.max(clip_x0);
+        let x_end = (dst_origin_x + i64::from(run.width)).min(clip_x1);
+        let y_start = dst_origin_y.max(clip_y0);
+        let y_end = (dst_origin_y + i64::from(run.height)).min(clip_y1);
+        if x_end <= x_start || y_end <= y_start {
+            return;
+        }
+        let sx_start = (x_start - dst_origin_x) as usize;
+        let count = (x_end - x_start) as usize;
+        let dst_x_off = (x_start as usize) * 4;
+        let row_bytes = count * 4;
+        row_scratch.resize(row_bytes, 0);
+
+        match &run.pixels {
+            CachedGlyphPixels::AlphaMask(alpha) => {
+                let src_stride = run.width as usize;
+                for dy in y_start..y_end {
+                    let sy = (dy - dst_origin_y) as usize;
+                    let src_alpha = &alpha[sy * src_stride + sx_start..][..count];
+                    for (px_out, &mask) in row_scratch.as_chunks_mut::<4>().0.iter_mut().zip(src_alpha) {
+                        *px_out = gamma_lut[usize::from(mask)];
+                    }
+                    let dst_row = &mut rgba[(dy as usize) * dst_stride + dst_x_off..][..row_bytes];
+                    blend_premul_span(dst_row, &row_scratch[..row_bytes], opaque_dst);
+                }
+            }
+            CachedGlyphPixels::ColorRgba8(src_rgba) => {
+                let src_stride = (run.width as usize) * 4;
+                let src_x_off = sx_start * 4;
+                if fg.a == 255 {
+                    for dy in y_start..y_end {
+                        let sy = (dy - dst_origin_y) as usize;
+                        let src_row = &src_rgba[sy * src_stride + src_x_off..][..row_bytes];
+                        let dst_row =
+                            &mut rgba[(dy as usize) * dst_stride + dst_x_off..][..row_bytes];
+                        blend_premul_span(dst_row, src_row, opaque_dst);
+                    }
+                } else {
+                    let fa = u32::from(fg.a);
+                    for dy in y_start..y_end {
+                        let sy = (dy - dst_origin_y) as usize;
+                        let src_row = &src_rgba[sy * src_stride + src_x_off..][..row_bytes];
+                        for (dst_c, &src_c) in row_scratch[..row_bytes].iter_mut().zip(src_row) {
+                            *dst_c = div255_round(u32::from(src_c) * fa) as u8;
+                        }
+                        let dst_row =
+                            &mut rgba[(dy as usize) * dst_stride + dst_x_off..][..row_bytes];
+                        blend_premul_span(dst_row, &row_scratch[..row_bytes], opaque_dst);
+                    }
+                }
+            }
+        }
+    }
+
     #[derive(Debug)]
     pub(crate) struct CoreTextCache {
-        fonts: HashMap<(bool, bool, u32), CfRef>,
-        pua_fonts: HashMap<(usize, u32), CfRef>,
+        /// Two-level font cache keyed by normalized family -> `(bold, italic, phys_size_tenths)`.
+        fonts: HashMap<String, HashMap<(bool, bool, u32), CfRef>>,
+        font_entries: usize,
+        pua_fonts: HashMap<(usize, u32, u32), CfRef>,
         /// Two-level map enables zero-allocation `&str` lookups on cache hits.
         runs: HashMap<TextStyleKey, HashMap<String, CachedTextRun>>,
+        /// Bounded cache of primary-font ASCII `CTLine` shaping results to eliminate per-frame FFI on warm lines.
+        shape_cache: HashMap<TextStyleKey, HashMap<String, Vec<CachedPrimaryShapedGlyph>>>,
+        shape_cache_entries: usize,
         run_entries: usize,
         run_bytes: usize,
         tick: u64,
+        row_scratch: Vec<u8>,
+        last_gamma_lut: Option<(ColorRgba, [[u8; 4]; 256])>,
     }
 
     impl CoreTextCache {
@@ -1891,12 +2470,28 @@ mod macos_text {
             let _ = global_font_assets()?;
             Ok(Self {
                 fonts: HashMap::new(),
+                font_entries: 0,
                 pua_fonts: HashMap::new(),
                 runs: HashMap::new(),
+                shape_cache: HashMap::new(),
+                shape_cache_entries: 0,
                 run_entries: 0,
                 run_bytes: 0,
                 tick: 0,
+                row_scratch: Vec::new(),
+                last_gamma_lut: None,
             })
+        }
+
+        fn gamma_lut_for(&mut self, fg: ColorRgba) -> [[u8; 4]; 256] {
+            if let Some((cached_fg, lut)) = self.last_gamma_lut {
+                if cached_fg == fg {
+                    return lut;
+                }
+            }
+            let lut = build_gamma_lut(fg);
+            self.last_gamma_lut = Some((fg, lut));
+            lut
         }
 
         /// Returns primary `0xProto` `(ascent, descent)` in physical pixels for a font style.
@@ -1906,13 +2501,358 @@ mod macos_text {
             italic: bool,
             phys_size_tenths: u32,
         ) -> Result<(f64, f64), RenderError> {
-            let ct_font = self.ct_font(bold, italic, phys_size_tenths)?;
+            self.font_metrics_for_family(
+                DEFAULT_TERMINAL_FONT_FAMILY,
+                bold,
+                italic,
+                phys_size_tenths,
+            )
+        }
+
+        /// Returns resolved `(ascent, descent)` in physical pixels for `(family, bold, italic, size)`.
+        pub(crate) fn font_metrics_for_family(
+            &mut self,
+            family: &str,
+            bold: bool,
+            italic: bool,
+            phys_size_tenths: u32,
+        ) -> Result<(f64, f64), RenderError> {
+            let ct_font = self.ct_font_for_family(family, bold, italic, phys_size_tenths)?;
             // SAFETY: `ct_font` is a valid retained `CTFontRef`.
             Ok(unsafe { (CTFontGetAscent(ct_font), CTFontGetDescent(ct_font)) })
         }
 
-        /// Rasterizes a tightly cropped glyph via CoreText without inserting into the CPU RGBA8
-        /// run cache, preserving full premultiplied `BGRA8` pixels for color emoji (`sbix`/`COLR`).
+        /// Shapes all cell-grid spans of `item` via CoreText `CTLine`/`CTRun` so contiguous
+        /// same-style runs enable programming ligatures (`calt`/`liga`) while preserving exact
+        /// VT-authoritative `CellGridSpan` columns. Shared identically by Metal and CPU renderers.
+        pub(crate) fn shape_cell_grid_item(
+            &mut self,
+            family: &str,
+            bold: bool,
+            italic: bool,
+            phys_size_tenths: u32,
+            disable_ligatures: bool,
+            item: &SceneText,
+        ) -> Result<(Vec<ShapedCellGlyph>, usize), RenderError> {
+            let mut raw_spans: Vec<(usize, u16, &str)> = Vec::new();
+            let mut total_cols = 0usize;
+            if let Some(spans) = item.iter_cell_grid_spans() {
+                for (span, grapheme) in spans {
+                    let col = usize::from(span.col);
+                    total_cols = total_cols.max(col.saturating_add(usize::from(span.width)));
+                    raw_spans.push((col, span.width, grapheme));
+                }
+            } else {
+                for cluster in iter_cell_grid_clusters(&item.text) {
+                    total_cols =
+                        total_cols.max(cluster.col.saturating_add(usize::from(cluster.width)));
+                    raw_spans.push((cluster.col, cluster.width, cluster.grapheme));
+                }
+            }
+
+            let mut out = Vec::with_capacity(raw_spans.len());
+            let mut idx = 0usize;
+            while idx < raw_spans.len() {
+                let (col, width, grapheme) = raw_spans[idx];
+                if grapheme.is_empty() || grapheme == " " {
+                    idx += 1;
+                    continue;
+                }
+                if disable_ligatures {
+                    out.push(ShapedCellGlyph {
+                        col,
+                        span_width: width,
+                        x_offset_px: 0.0,
+                        y_offset_px: 0.0,
+                        cache_key: grapheme.to_owned(),
+                        source: ShapedGlyphSource::Cluster(grapheme.to_owned()),
+                    });
+                    idx += 1;
+                    continue;
+                }
+
+                // Collect maximal contiguous non-space column segment (`next.col == prev_end_col`).
+                let seg_start = idx;
+                let mut prev_end_col = col.saturating_add(usize::from(width));
+                idx += 1;
+                while idx < raw_spans.len() {
+                    let (ncol, nwidth, ng) = raw_spans[idx];
+                    if ng.is_empty() || ng == " " || ncol != prev_end_col {
+                        break;
+                    }
+                    prev_end_col = ncol.saturating_add(usize::from(nwidth));
+                    idx += 1;
+                }
+                let seg = &raw_spans[seg_start..idx];
+                if seg.len() == 1 {
+                    out.push(ShapedCellGlyph {
+                        col,
+                        span_width: width,
+                        x_offset_px: 0.0,
+                        y_offset_px: 0.0,
+                        cache_key: grapheme.to_owned(),
+                        source: ShapedGlyphSource::Cluster(grapheme.to_owned()),
+                    });
+                    continue;
+                }
+
+                self.shape_contiguous_segment(
+                    family,
+                    bold,
+                    italic,
+                    phys_size_tenths,
+                    seg,
+                    &mut out,
+                )?;
+            }
+            Ok((out, total_cols))
+        }
+
+        fn shape_contiguous_segment(
+            &mut self,
+            family: &str,
+            bold: bool,
+            italic: bool,
+            phys_size_tenths: u32,
+            seg: &[(usize, u16, &str)],
+            out: &mut Vec<ShapedCellGlyph>,
+        ) -> Result<(), RenderError> {
+            let base_col = seg[0].0;
+            let all_unit_width = seg.iter().all(|&(_, w, _)| w == 1);
+            let mut seg_text = String::with_capacity(seg.len() * 2);
+            for &(_, _, grapheme) in seg {
+                seg_text.push_str(grapheme);
+            }
+
+            let style_key = TextStyleKey {
+                family_hash: font_family_style_hash(family),
+                phys_size_tenths,
+                bold,
+                italic,
+            };
+            let is_ascii_unit = all_unit_width && seg_text.is_ascii();
+            if is_ascii_unit {
+                if let Some(cached) = self
+                    .shape_cache
+                    .get(&style_key)
+                    .and_then(|bucket| bucket.get(seg_text.as_str()))
+                {
+                    for entry in cached {
+                        out.push(ShapedCellGlyph {
+                            col: base_col.saturating_add(entry.col_delta),
+                            span_width: 1,
+                            x_offset_px: entry.x_offset_px,
+                            y_offset_px: entry.y_offset_px,
+                            cache_key: entry.cache_key.clone(),
+                            source: ShapedGlyphSource::PrimaryGlyph {
+                                glyph_id: entry.glyph_id,
+                                is_color: entry.is_color,
+                            },
+                        });
+                    }
+                    return Ok(());
+                }
+            }
+
+            // Maps each span's starting UTF-16 code-unit index -> `(col, width, grapheme)`.
+            let mut utf16_map: Vec<(isize, usize, u16, &str)> = Vec::with_capacity(seg.len());
+            let mut utf16_cursor = 0isize;
+            for &(col, width, grapheme) in seg {
+                utf16_map.push((utf16_cursor, col, width, grapheme));
+                utf16_cursor += grapheme.encode_utf16().count() as isize;
+            }
+
+            let assets = global_font_assets()?;
+            let primary_font = self.ct_font_for_family(family, bold, italic, phys_size_tenths)?;
+
+            let white = [1.0f64, 1.0, 1.0, 1.0];
+            // SAFETY: `assets.rgb_space` is valid DeviceRGB and `white` has 4 `CGFloat`s.
+            let color_ptr = unsafe { CGColorCreate(assets.rgb_space.as_ptr(), white.as_ptr()) };
+            let cg_color = CfRef::from_raw(color_ptr, "CGColorCreate(shape)")?;
+            let line = build_ct_line(primary_font, cg_color.as_ptr(), &seg_text)?;
+
+            // SAFETY: `line` is a valid `CTLineRef`; returned `CFArrayRef` is borrowed.
+            let runs_arr = unsafe { CTLineGetGlyphRuns(line.as_ptr()) };
+            if runs_arr.is_null() {
+                for &(col, width, grapheme) in seg {
+                    out.push(ShapedCellGlyph {
+                        col,
+                        span_width: width,
+                        x_offset_px: 0.0,
+                        y_offset_px: 0.0,
+                        cache_key: grapheme.to_owned(),
+                        source: ShapedGlyphSource::Cluster(grapheme.to_owned()),
+                    });
+                }
+                return Ok(());
+            }
+
+            // SAFETY: `runs_arr` is a valid non-null `CFArrayRef`.
+            let run_count = unsafe { CFArrayGetCount(runs_arr) }.max(0);
+            let mut glyphs_buf: Vec<u16> = Vec::new();
+            let mut pos_buf: Vec<CGPoint> = Vec::new();
+            let mut idx_buf: Vec<isize> = Vec::new();
+            let mut key_buf = String::with_capacity(32);
+            let mut cacheable = is_ascii_unit && seg_text.len() <= 256;
+            let mut cached_entries: Vec<CachedPrimaryShapedGlyph> = if cacheable {
+                Vec::with_capacity(seg.len())
+            } else {
+                Vec::new()
+            };
+            let seg_out_start = out.len();
+            let mut col_origin: Vec<Option<CGPoint>> = vec![None; seg.len()];
+            let mut col_fallback: Vec<bool> = vec![false; seg.len()];
+
+            for r_idx in 0..run_count {
+                // SAFETY: `r_idx` is strictly within `0..run_count`.
+                let run = unsafe { CFArrayGetValueAtIndex(runs_arr, r_idx) };
+                if run.is_null() {
+                    continue;
+                }
+                // SAFETY: `run` is a valid `CTRunRef`.
+                let g_count = unsafe { CTRunGetGlyphCount(run) }.max(0) as usize;
+                if g_count == 0 {
+                    continue;
+                }
+                // SAFETY: `run` is a valid `CTRunRef`; attributes dictionary is borrowed.
+                let attrs = unsafe { CTRunGetAttributes(run) };
+                let run_font = if attrs.is_null() {
+                    primary_font
+                } else {
+                    // SAFETY: `kCTFontAttributeName` is a valid CFStringRef key.
+                    let ptr = unsafe { CFDictionaryGetValue(attrs, kCTFontAttributeName) };
+                    if ptr.is_null() { primary_font } else { ptr }
+                };
+                // SAFETY: `run_font` is a valid `CTFontRef`.
+                let traits = unsafe { CTFontGetSymbolicTraits(run_font) };
+                let is_color = (traits & K_CT_FONT_TRAIT_COLOR_GLYPHS) != 0;
+                let is_primary_run = run_font == primary_font;
+                let run_is_last_resort = !is_primary_run && is_last_resort_font(run_font);
+                if !is_primary_run {
+                    cacheable = false;
+                }
+                let font_hash = if is_primary_run {
+                    0u64
+                } else {
+                    let h = font_postscript_hash(run_font);
+                    if h == 0 {
+                        (run_font as usize as u64) | 1
+                    } else {
+                        h
+                    }
+                };
+
+                glyphs_buf.resize(g_count, 0);
+                pos_buf.resize(g_count, CGPoint::default());
+                idx_buf.resize(g_count, 0);
+                let range = CFRange {
+                    location: 0,
+                    length: g_count as isize,
+                };
+                // SAFETY: Buffers have exact length `g_count` matching `range`.
+                unsafe {
+                    CTRunGetGlyphs(run, range, glyphs_buf.as_mut_ptr());
+                    CTRunGetPositions(run, range, pos_buf.as_mut_ptr());
+                    CTRunGetStringIndices(run, range, idx_buf.as_mut_ptr());
+                }
+
+                for k in 0..g_count {
+                    let glyph_id = glyphs_buf[k];
+                    let str_idx = idx_buf[k];
+                    let map_pos = utf16_map
+                        .partition_point(|&(start, _, _, _)| start <= str_idx)
+                        .saturating_sub(1);
+                    let Some(&(_, col, span_width, grapheme)) = utf16_map.get(map_pos) else {
+                        continue;
+                    };
+
+                    if col_fallback[map_pos] {
+                        continue;
+                    }
+                    if glyph_id == 0 || run_is_last_resort {
+                        cacheable = false;
+                        col_fallback[map_pos] = true;
+                        // Drop any partial glyphs emitted in an earlier CTRun for this column
+                        // before falling back to the full single-cluster path (PUA + geometric).
+                        let mut write_idx = seg_out_start;
+                        for read_idx in seg_out_start..out.len() {
+                            if out[read_idx].col != col {
+                                if write_idx != read_idx {
+                                    out.swap(write_idx, read_idx);
+                                }
+                                write_idx += 1;
+                            }
+                        }
+                        out.truncate(write_idx);
+                        out.push(ShapedCellGlyph {
+                            col,
+                            span_width,
+                            x_offset_px: 0.0,
+                            y_offset_px: 0.0,
+                            cache_key: grapheme.to_owned(),
+                            source: ShapedGlyphSource::Cluster(grapheme.to_owned()),
+                        });
+                        continue;
+                    }
+
+                    let pos = pos_buf[k];
+                    let (x_offset_px, y_offset_px) = if let Some(origin) = col_origin[map_pos] {
+                        (pos.x - origin.x, pos.y - origin.y)
+                    } else {
+                        col_origin[map_pos] = Some(pos);
+                        (0.0, 0.0)
+                    };
+
+                    key_buf.clear();
+                    let _ = write!(key_buf, "\x01g{font_hash:x}_{glyph_id:x}");
+                    let source = if is_primary_run {
+                        if cacheable {
+                            cached_entries.push(CachedPrimaryShapedGlyph {
+                                col_delta: col.saturating_sub(base_col),
+                                x_offset_px,
+                                y_offset_px,
+                                cache_key: key_buf.clone(),
+                                glyph_id,
+                                is_color,
+                            });
+                        }
+                        ShapedGlyphSource::PrimaryGlyph { glyph_id, is_color }
+                    } else {
+                        let retained_font = CfRef::retain_raw(run_font, "CTRunFont")?;
+                        ShapedGlyphSource::Glyph {
+                            font: retained_font,
+                            glyph_id,
+                            is_color,
+                        }
+                    };
+                    out.push(ShapedCellGlyph {
+                        col,
+                        span_width,
+                        x_offset_px,
+                        y_offset_px,
+                        cache_key: key_buf.clone(),
+                        source,
+                    });
+                }
+            }
+
+            if cacheable && !cached_entries.is_empty() {
+                // shortcut: clear-all cap at 4096 shaped ASCII runs, upgrade to LRU if multi-pane unique lines exceed 4096.
+                if self.shape_cache_entries >= 4096 {
+                    self.shape_cache.clear();
+                    self.shape_cache_entries = 0;
+                }
+                self.shape_cache
+                    .entry(style_key)
+                    .or_default()
+                    .insert(seg_text, cached_entries);
+                self.shape_cache_entries = self.shape_cache_entries.saturating_add(1);
+            }
+            Ok(())
+        }
+
+        /// Rasterizes a tightly cropped glyph via CoreText without inserting into the CPU cache,
+        /// preserving full premultiplied `BGRA8` pixels for color emoji (`sbix`/`COLR`).
         pub(crate) fn rasterize_glyph(
             &mut self,
             bold: bool,
@@ -1920,31 +2860,34 @@ mod macos_text {
             phys_size_tenths: u32,
             text: &str,
         ) -> Result<RasterizedGlyphRun, RenderError> {
-            let white = ColorRgba::rgb(255, 255, 255);
             let style = TextStyleKey {
+                family_hash: 0,
                 phys_size_tenths,
                 bold,
                 italic,
-                color_rgba: pack_rgba(white),
             };
-            let mut run = self.rasterize_text_run(style, white, text)?;
-            let bitmap = if run.is_color {
-                for px in run.rgba.as_chunks_mut::<4>().0 {
-                    px.swap(0, 2);
-                }
-                GlyphBitmap::ColorBgra8(run.rgba)
-            } else {
-                let alpha = run.rgba.as_chunks::<4>().0.iter().map(|px| px[3]).collect();
-                GlyphBitmap::AlphaMask(alpha)
+            let run = self.rasterize_text_run(DEFAULT_TERMINAL_FONT_FAMILY, style, text)?;
+            Ok(cached_run_to_gpu_glyph(run))
+        }
+
+        /// Rasterizes a shaped cell-grid glyph source (`CTFontDrawGlyphs` or cluster fallback)
+        /// into a GPU-uploadable `RasterizedGlyphRun`.
+        pub(crate) fn rasterize_shaped_glyph(
+            &mut self,
+            family: &str,
+            bold: bool,
+            italic: bool,
+            phys_size_tenths: u32,
+            source: &ShapedGlyphSource,
+        ) -> Result<RasterizedGlyphRun, RenderError> {
+            let style = TextStyleKey {
+                family_hash: font_family_style_hash(family),
+                phys_size_tenths,
+                bold,
+                italic,
             };
-            Ok(RasterizedGlyphRun {
-                width: run.width,
-                height: run.height,
-                pad_x: run.pad_x,
-                baseline_from_top: run.baseline_from_top,
-                line_width: run.line_width,
-                bitmap,
-            })
+            let run = self.rasterize_shaped_source(family, style, source)?;
+            Ok(cached_run_to_gpu_glyph(run))
         }
 
         pub(super) fn stats(&self) -> (usize, usize) {
@@ -1955,8 +2898,10 @@ mod macos_text {
             &mut self,
             family_idx: usize,
             phys_size_tenths: u32,
+            primary_line_h: f64,
         ) -> Result<Option<*const c_void>, RenderError> {
-            let key = (family_idx, phys_size_tenths);
+            let line_h_tenths = (primary_line_h.max(0.0) * 10.0).round() as u32;
+            let key = (family_idx, phys_size_tenths, line_h_tenths);
             if let Some(existing) = self.pua_fonts.get(&key) {
                 return Ok(Some(existing.as_ptr()));
             }
@@ -1988,9 +2933,24 @@ mod macos_text {
             };
             let phys_size = f64::from(phys_size_tenths) / 10.0;
             // SAFETY: `desc` is a valid CTFontDescriptorRef and `phys_size` is positive.
-            let ct_ptr = unsafe { CTFontCreateWithFontDescriptor(desc.as_ptr(), phys_size, null()) };
-            let Ok(ct_ref) = CfRef::from_raw(ct_ptr, "CTFontCreateWithFontDescriptor") else {
+            let probe_ptr =
+                unsafe { CTFontCreateWithFontDescriptor(desc.as_ptr(), phys_size, null()) };
+            let Ok(probe_ref) = CfRef::from_raw(probe_ptr, "CTFontCreateWithFontDescriptor") else {
                 return Ok(None);
+            };
+            // Nerd Font aspect scaling: shrink oversized PUA symbol fonts to fit primary cell height.
+            // SAFETY: `probe_ref` is a valid `CTFontRef`.
+            let pua_h =
+                unsafe { CTFontGetAscent(probe_ref.as_ptr()) + CTFontGetDescent(probe_ref.as_ptr()) };
+            let ct_ref = if primary_line_h > 1.0 && pua_h > primary_line_h * 1.15 {
+                let scaled_size = (phys_size * (primary_line_h / pua_h)).max(4.0);
+                // SAFETY: Valid descriptor and positive scaled font size.
+                let scaled_ptr =
+                    unsafe { CTFontCreateWithFontDescriptor(desc.as_ptr(), scaled_size, null()) };
+                CfRef::from_raw(scaled_ptr, "CTFontCreateWithFontDescriptor(pua_scaled)")
+                    .unwrap_or(probe_ref)
+            } else {
+                probe_ref
             };
             let raw = ct_ref.as_ptr();
             if self.pua_fonts.len() >= 64 {
@@ -2000,52 +2960,186 @@ mod macos_text {
             Ok(Some(raw))
         }
 
-        fn ct_font(
+        fn ct_font_for_family(
             &mut self,
+            family: &str,
             bold: bool,
             italic: bool,
             phys_size_tenths: u32,
         ) -> Result<*const c_void, RenderError> {
-            let key = (bold, italic, phys_size_tenths);
-            if let Some(existing) = self.fonts.get(&key) {
+            let inner_key = (bold, italic, phys_size_tenths);
+            if let Some(existing) = self.fonts.get(family).and_then(|m| m.get(&inner_key)) {
                 return Ok(existing.as_ptr());
             }
-            let assets = global_font_assets()?;
-            let oblique = CGAffineTransform::OBLIQUE;
-            let (cg_font, matrix) = match (bold, italic) {
-                (false, false) => (assets.regular_cg.as_ptr(), null()),
-                (true, false) => (assets.bold_cg.as_ptr(), null()),
-                (false, true) => (assets.italic_cg.as_ptr(), null()),
-                (true, true) => (assets.bold_cg.as_ptr(), &raw const oblique),
-            };
-            let phys_size = f64::from(phys_size_tenths) / 10.0;
-            // SAFETY: Valid `CGFontRef`, positive `phys_size`, and optional static matrix pointer.
-            let ct_ptr =
-                unsafe { CTFontCreateWithGraphicsFont(cg_font, phys_size, matrix, null()) };
-            let ct_ref = CfRef::from_raw(ct_ptr, "CTFontCreateWithGraphicsFont")?;
-            let raw = ct_ref.as_ptr();
-            if self.fonts.len() >= 128 {
-                self.fonts.clear();
+            let norm = normalize_terminal_font_family(family);
+            if let Some(existing) = self.fonts.get(&norm).and_then(|m| m.get(&inner_key)) {
+                return Ok(existing.as_ptr());
             }
-            self.fonts.insert(key, ct_ref);
+            let phys_size = f64::from(phys_size_tenths) / 10.0;
+            let ct_ref = resolve_ct_font_uncached(&norm, bold, italic, phys_size)?;
+            let raw = ct_ref.as_ptr();
+            if self.font_entries >= 256 {
+                self.fonts.clear();
+                self.font_entries = 0;
+            }
+            self.fonts.entry(norm).or_default().insert(inner_key, ct_ref);
+            self.font_entries = self.font_entries.saturating_add(1);
             Ok(raw)
+        }
+
+        fn rasterize_shaped_source(
+            &mut self,
+            family: &str,
+            style: TextStyleKey,
+            source: &ShapedGlyphSource,
+        ) -> Result<CachedTextRun, RenderError> {
+            match source {
+                ShapedGlyphSource::Cluster(text) => self.rasterize_text_run(family, style, text),
+                ShapedGlyphSource::PrimaryGlyph { glyph_id, is_color } => {
+                    let primary = self.ct_font_for_family(
+                        family,
+                        style.bold,
+                        style.italic,
+                        style.phys_size_tenths,
+                    )?;
+                    self.rasterize_single_glyph_id(primary, *glyph_id, *is_color)
+                }
+                ShapedGlyphSource::Glyph {
+                    font,
+                    glyph_id,
+                    is_color,
+                } => self.rasterize_single_glyph_id(font.as_ptr(), *glyph_id, *is_color),
+            }
+        }
+
+        fn rasterize_single_glyph_id(
+            &mut self,
+            ct_font: *const c_void,
+            glyph_id: u16,
+            is_color: bool,
+        ) -> Result<CachedTextRun, RenderError> {
+            let assets = global_font_assets()?;
+            let mut bbox = CGRect::default();
+            // SAFETY: Valid `CTFontRef` and 1-element glyph/rect buffers.
+            unsafe {
+                CTFontGetBoundingRectsForGlyphs(
+                    ct_font,
+                    K_CT_FONT_ORIENTATION_HORIZONTAL,
+                    &glyph_id,
+                    &raw mut bbox,
+                    1,
+                );
+            }
+            // SAFETY: Valid `CTFontRef` and 1-element glyph buffer.
+            let advance = unsafe {
+                CTFontGetAdvancesForGlyphs(
+                    ct_font,
+                    K_CT_FONT_ORIENTATION_HORIZONTAL,
+                    &glyph_id,
+                    null_mut(),
+                    1,
+                )
+            };
+            let safe_advance = if advance.is_finite() {
+                advance.max(0.0)
+            } else {
+                0.0
+            };
+            if !bbox.origin.x.is_finite()
+                || !bbox.origin.y.is_finite()
+                || !bbox.size.width.is_finite()
+                || !bbox.size.height.is_finite()
+                || bbox.size.width <= 0.0
+                || bbox.size.height <= 0.0
+            {
+                return Ok(CachedTextRun {
+                    width: 0,
+                    height: 0,
+                    pad_x: 0,
+                    baseline_from_top: 0,
+                    line_width: safe_advance,
+                    pixels: CachedGlyphPixels::AlphaMask(Vec::new()),
+                    last_used: 0,
+                });
+            }
+
+            let min_bound = f64::from(i32::MIN / 4);
+            let max_bound = f64::from(i32::MAX / 4);
+            let left_px = bbox.origin.x.floor().clamp(min_bound, max_bound) as i32;
+            let right_px = (bbox.origin.x + bbox.size.width)
+                .ceil()
+                .clamp(min_bound, max_bound) as i32;
+            let bottom_px = bbox.origin.y.floor().clamp(min_bound, max_bound) as i32;
+            let top_px = (bbox.origin.y + bbox.size.height)
+                .ceil()
+                .clamp(min_bound, max_bound) as i32;
+
+            let bmp_w = right_px
+                .saturating_sub(left_px)
+                .saturating_add(GLYPH_PAD_PX * 2)
+                .clamp(1, MAX_TEXT_BITMAP_WIDTH) as usize;
+            let bmp_h = top_px
+                .saturating_sub(bottom_px)
+                .saturating_add(GLYPH_PAD_PX * 2)
+                .clamp(1, MAX_TEXT_BITMAP_HEIGHT) as usize;
+            let origin_x = GLYPH_PAD_PX.saturating_sub(left_px);
+            let pad_minus_bottom = GLYPH_PAD_PX.saturating_sub(bottom_px);
+            let cg_baseline_y = f64::from(pad_minus_bottom);
+            let baseline_from_top = (bmp_h as i32).saturating_sub(pad_minus_bottom);
+
+            let stride = bmp_w * 4;
+            let mut rgba = vec![0u8; stride * bmp_h];
+            // SAFETY: `rgba` is a valid mutable slice of `bmp_w * bmp_h * 4` bytes alive for `ctx`.
+            let ctx_ptr = unsafe {
+                CGBitmapContextCreate(
+                    rgba.as_mut_ptr().cast::<c_void>(),
+                    bmp_w,
+                    bmp_h,
+                    8,
+                    stride,
+                    assets.rgb_space.as_ptr(),
+                    RGBA_PREMUL_BITMAP_INFO,
+                )
+            };
+            let ctx =
+                CfRef::from_raw(ctx_ptr.cast_const(), "CGBitmapContextCreate(shaped_glyph)")?;
+            let draw_pt = CGPoint {
+                x: f64::from(origin_x),
+                y: cg_baseline_y,
+            };
+            // SAFETY: Valid CoreGraphics context, valid `CTFontRef`, and 1-element glyph/position slices.
+            unsafe {
+                CGContextSetRGBFillColor(ctx.as_mut_ptr(), 1.0, 1.0, 1.0, 1.0);
+                CGContextSetTextMatrix(ctx.as_mut_ptr(), CGAffineTransform::IDENTITY);
+                CTFontDrawGlyphs(ct_font, &glyph_id, &draw_pt, 1, ctx.as_mut_ptr());
+            }
+
+            Ok(crop_bitmap_to_cached_run(
+                &rgba,
+                bmp_w,
+                bmp_h,
+                origin_x,
+                baseline_from_top,
+                safe_advance,
+                is_color,
+            ))
         }
 
         fn rasterize_text_run(
             &mut self,
+            family: &str,
             style: TextStyleKey,
-            color: ColorRgba,
             text: &str,
         ) -> Result<CachedTextRun, RenderError> {
             let assets = global_font_assets()?;
-            let ct_font = self.ct_font(style.bold, style.italic, style.phys_size_tenths)?;
+            let ct_font = self.ct_font_for_family(
+                family,
+                style.bold,
+                style.italic,
+                style.phys_size_tenths,
+            )?;
 
-            let components = [
-                f64::from(color.r) / 255.0,
-                f64::from(color.g) / 255.0,
-                f64::from(color.b) / 255.0,
-                1.0,
-            ];
+            let components = [1.0f64, 1.0, 1.0, 1.0];
             // SAFETY: `assets.rgb_space` is DeviceRGB and `components` has 4 `CGFloat`s.
             let color_ptr =
                 unsafe { CGColorCreate(assets.rgb_space.as_ptr(), components.as_ptr()) };
@@ -2056,8 +3150,9 @@ mod macos_text {
 
             // SAFETY: `ct_font` is a valid retained `CTFontRef`.
             let (ascent, descent) = unsafe { (CTFontGetAscent(ct_font), CTFontGetDescent(ct_font)) };
+            let primary_line_h = ascent + descent;
 
-            // If primary `0xProto` + macOS default cascade produced `.notdef` (or `LastResort`)
+            // If primary font + macOS default cascade produced `.notdef` (or `LastResort`)
             // for a PUA/Nerd Font code point, probe discovered installed Nerd Font / Powerline
             // families first; only fall back to a crisp geometric glyph mask when no installed
             // font covers the glyph.
@@ -2066,7 +3161,9 @@ mod macos_text {
                     let mut resolved = false;
                     let family_count = assets.pua_families.len();
                     for idx in 0..family_count {
-                        if let Some(pua_font) = self.pua_ct_font(idx, style.phys_size_tenths)? {
+                        if let Some(pua_font) =
+                            self.pua_ct_font(idx, style.phys_size_tenths, primary_line_h)?
+                        {
                             if font_has_char_glyph(pua_font, pua_ch) {
                                 line = build_ct_line(pua_font, cg_color.as_ptr(), text)?;
                                 info = inspect_ct_line(line.as_ptr(), pua_font);
@@ -2083,7 +3180,6 @@ mod macos_text {
                             f64::from(style.phys_size_tenths) / 10.0,
                             ascent,
                             descent,
-                            color,
                         ));
                     }
                 }
@@ -2132,76 +3228,22 @@ mod macos_text {
             let ctx = CfRef::from_raw(ctx_ptr.cast_const(), "CGBitmapContextCreate(text_run)")?;
             let cg_baseline_y = (bmp_h as f64) - f64::from(baseline_from_top);
             // SAFETY: `ctx` and `line` are valid CoreGraphics/CoreText references.
-            // `CGContextSetAlpha` applies uniform opacity to both monochrome runs and `sbix`/`COLR` color emoji.
             unsafe {
-                CGContextSetAlpha(ctx.as_mut_ptr(), f64::from(color.a) / 255.0);
+                CGContextSetAlpha(ctx.as_mut_ptr(), 1.0);
                 CGContextSetTextMatrix(ctx.as_mut_ptr(), CGAffineTransform::IDENTITY);
                 CGContextSetTextPosition(ctx.as_mut_ptr(), f64::from(GLYPH_PAD_PX), cg_baseline_y);
                 CTLineDraw(line.as_ptr(), ctx.as_mut_ptr());
             }
 
-            // Tightly crop empty transparent border rows/columns to halve cache RAM and blit work.
-            let mut min_x = bmp_w;
-            let mut max_x = 0usize;
-            let mut min_y = bmp_h;
-            let mut max_y = 0usize;
-            for y in 0..bmp_h {
-                let row = &rgba[y * stride..(y + 1) * stride];
-                let chunks = row.as_chunks::<4>().0;
-                let mut row_has_px = false;
-                for (x, px) in chunks.iter().enumerate() {
-                    if px[3] != 0 {
-                        if x < min_x {
-                            min_x = x;
-                        }
-                        if x + 1 > max_x {
-                            max_x = x + 1;
-                        }
-                        row_has_px = true;
-                    }
-                }
-                if row_has_px {
-                    if y < min_y {
-                        min_y = y;
-                    }
-                    max_y = y + 1;
-                }
-            }
-
-            if max_x <= min_x || max_y <= min_y {
-                return Ok(CachedTextRun {
-                    width: 0,
-                    height: 0,
-                    pad_x: GLYPH_PAD_PX,
-                    baseline_from_top,
-                    line_width,
-                    is_color: info.has_color_glyphs,
-                    rgba: Vec::new(),
-                    last_used: 0,
-                });
-            }
-
-            let crop_w = max_x - min_x;
-            let crop_h = max_y - min_y;
-            let crop_stride = crop_w * 4;
-            let mut cropped = vec![0u8; crop_stride * crop_h];
-            for dy in 0..crop_h {
-                let src_start = (min_y + dy) * stride + min_x * 4;
-                let dst_start = dy * crop_stride;
-                cropped[dst_start..dst_start + crop_stride]
-                    .copy_from_slice(&rgba[src_start..src_start + crop_stride]);
-            }
-
-            Ok(CachedTextRun {
-                width: crop_w as u32,
-                height: crop_h as u32,
-                pad_x: GLYPH_PAD_PX - (min_x as i32),
-                baseline_from_top: baseline_from_top - (min_y as i32),
+            Ok(crop_bitmap_to_cached_run(
+                &rgba,
+                bmp_w,
+                bmp_h,
+                GLYPH_PAD_PX,
+                baseline_from_top,
                 line_width,
-                is_color: info.has_color_glyphs,
-                rgba: cropped,
-                last_used: 0,
-            })
+                info.has_color_glyphs,
+            ))
         }
 
         fn evict_lru_until(&mut self, incoming_bytes: usize) {
@@ -2210,10 +3252,10 @@ mod macos_text {
                     || self.run_bytes.saturating_add(incoming_bytes) > MAX_TEXT_CACHE_BYTES)
             {
                 let mut oldest: Option<(TextStyleKey, String, u64)> = None;
-                for (&style_key, bucket) in &self.runs {
+                for (style_key, bucket) in &self.runs {
                     for (txt, run) in bucket {
                         if oldest.as_ref().is_none_or(|(_, _, ts)| run.last_used < *ts) {
-                            oldest = Some((style_key, txt.clone(), run.last_used));
+                            oldest = Some((*style_key, txt.clone(), run.last_used));
                         }
                     }
                 }
@@ -2223,7 +3265,7 @@ mod macos_text {
                 if let Some(bucket) = self.runs.get_mut(&evict_style) {
                     if let Some(removed) = bucket.remove(&evict_text) {
                         self.run_entries = self.run_entries.saturating_sub(1);
-                        self.run_bytes = self.run_bytes.saturating_sub(removed.rgba.len());
+                        self.run_bytes = self.run_bytes.saturating_sub(removed.pixels.byte_len());
                     }
                     if bucket.is_empty() {
                         self.runs.remove(&evict_style);
@@ -2232,49 +3274,40 @@ mod macos_text {
             }
         }
 
-        fn get_or_rasterize(
+        fn ensure_cached_entry(
             &mut self,
+            family: &str,
             style: TextStyleKey,
-            color: ColorRgba,
-            text: &str,
-        ) -> Result<&CachedTextRun, RenderError> {
+            key: &str,
+            shaped_source: Option<&ShapedGlyphSource>,
+        ) -> Result<(), RenderError> {
             self.tick = self.tick.wrapping_add(1);
             let tick = self.tick;
-
-            let hit = self
-                .runs
-                .get_mut(&style)
-                .and_then(|bucket| bucket.get_mut(text))
-                .map(|run| {
-                    run.last_used = tick;
-                })
-                .is_some();
-
-            if !hit {
-                let mut run = self.rasterize_text_run(style, color, text)?;
+            if let Some(run) = self.runs.get_mut(&style).and_then(|b| b.get_mut(key)) {
                 run.last_used = tick;
-                let bytes = run.rgba.len();
-                self.evict_lru_until(bytes);
-                self.run_entries = self.run_entries.saturating_add(1);
-                self.run_bytes = self.run_bytes.saturating_add(bytes);
-                self.runs
-                    .entry(style)
-                    .or_default()
-                    .insert(text.to_owned(), run);
+                return Ok(());
             }
-
+            let mut run = match shaped_source {
+                Some(source) => self.rasterize_shaped_source(family, style, source)?,
+                None => self.rasterize_text_run(family, style, key)?,
+            };
+            run.last_used = tick;
+            let bytes = run.pixels.byte_len();
+            self.evict_lru_until(bytes);
+            self.run_entries = self.run_entries.saturating_add(1);
+            self.run_bytes = self.run_bytes.saturating_add(bytes);
             self.runs
-                .get(&style)
-                .and_then(|bucket| bucket.get(text))
-                .ok_or_else(|| {
-                    RenderError::CommandExecution("cached text run missing after insert".into())
-                })
+                .entry(style)
+                .or_default()
+                .insert(key.to_owned(), run);
+            Ok(())
         }
 
         pub(super) fn draw_texts_for_layer(
             &mut self,
             surface: &mut FrameSurface<'_>,
             scale: f64,
+            terminal_font_family: Option<&str>,
             texts: &[SceneText],
             z_layer: u8,
         ) -> Result<(), RenderError> {
@@ -2285,6 +3318,10 @@ mod macos_text {
             let pw_f = f64::from(phys_w);
             let ph_f = f64::from(phys_h);
             let dst_stride = (phys_w as usize) * 4;
+            let term_family = normalize_terminal_font_family(
+                terminal_font_family.unwrap_or(DEFAULT_TERMINAL_FONT_FAMILY),
+            );
+            let term_family_hash = font_family_style_hash(&term_family);
 
             for item in texts.iter().filter(|t| t.z_layer == z_layer) {
                 if item.text.is_empty()
@@ -2338,8 +3375,12 @@ mod macos_text {
                     if fg.a == 0 {
                         continue;
                     }
-                    let (ascent, descent) =
-                        self.font_metrics(item.bold, grid_style.italic, phys_size_tenths)?;
+                    let (ascent, descent) = self.font_metrics_for_family(
+                        &term_family,
+                        item.bold,
+                        grid_style.italic,
+                        phys_size_tenths,
+                    )?;
                     let line_h = ascent + descent;
                     let y_top_baseline = if rh > line_h {
                         ry + (rh - line_h) * 0.5 + ascent
@@ -2347,67 +3388,68 @@ mod macos_text {
                         ry + ascent
                     };
                     let style = TextStyleKey {
+                        family_hash: term_family_hash,
                         phys_size_tenths,
                         bold: item.bold,
                         italic: grid_style.italic,
-                        color_rgba: pack_rgba(fg),
                     };
-                    let clip_x0_f = clip_x0 as f64;
-                    let clip_x1_f = clip_x1 as f64;
-                    let mut total_cols = 0usize;
+                    let gamma_lut = self.gamma_lut_for(fg);
+                    let overhang = italic_overhang_px(grid_style.italic, phys_font_size);
+                    let glyph_clip_x0 = (clip_x0 - 2).clamp(0, i64::from(phys_w));
+                    let glyph_clip_x1 = (clip_x1 + overhang).clamp(0, i64::from(phys_w));
+                    let glyph_clip = (glyph_clip_x0, clip_y0, glyph_clip_x1, clip_y1);
+                    let clip_x0_f = glyph_clip_x0 as f64;
+                    let clip_x1_f = glyph_clip_x1 as f64;
 
-                    let mut blit_cluster =
-                        |cache: &mut Self, col: usize, width: u16, grapheme: &str| -> Result<(), RenderError> {
-                            total_cols = total_cols.max(col.saturating_add(usize::from(width)));
-                            if grapheme.is_empty() || grapheme == " " {
-                                return Ok(());
-                            }
-                            let cell_x = rx + (col as f64) * cell_advance_px;
-                            let span_w = f64::from(width) * cell_advance_px;
-                            if cell_x + span_w + phys_font_size < clip_x0_f
-                                || cell_x - phys_font_size > clip_x1_f
-                            {
-                                return Ok(());
-                            }
-                            let run = cache.get_or_rasterize(style, fg, grapheme)?;
-                            if run.width == 0 || run.height == 0 {
-                                return Ok(());
-                            }
-                            let dst_origin_x = (cell_x.round() as i64) - i64::from(run.pad_x);
-                            let dst_origin_y = (y_top_baseline.round() as i64)
-                                - i64::from(run.baseline_from_top);
-                            let x_start = dst_origin_x.max(clip_x0);
-                            let x_end = (dst_origin_x + i64::from(run.width)).min(clip_x1);
-                            let y_start = dst_origin_y.max(clip_y0);
-                            let y_end = (dst_origin_y + i64::from(run.height)).min(clip_y1);
-                            if x_end <= x_start || y_end <= y_start {
-                                return Ok(());
-                            }
-                            let src_stride = (run.width as usize) * 4;
-                            let sx_start = (x_start - dst_origin_x) as usize;
-                            let count = (x_end - x_start) as usize;
-                            let dst_x_off = (x_start as usize) * 4;
-                            let src_x_off = sx_start * 4;
-                            let row_bytes = count * 4;
-                            for dy in y_start..y_end {
-                                let sy = (dy - dst_origin_y) as usize;
-                                let src_row = &run.rgba[sy * src_stride + src_x_off..][..row_bytes];
-                                let dst_row = &mut rgba[(dy as usize) * dst_stride + dst_x_off..]
-                                    [..row_bytes];
-                                blend_premul_span(dst_row, src_row, opaque_dst);
-                            }
-                            Ok(())
-                        };
+                    let (shaped, total_cols) = self.shape_cell_grid_item(
+                        &term_family,
+                        item.bold,
+                        grid_style.italic,
+                        phys_size_tenths,
+                        grid_style.disable_ligatures,
+                        item,
+                    )?;
 
-                    if let Some(spans) = item.iter_cell_grid_spans() {
-                        for (span, grapheme) in spans {
-                            blit_cluster(self, usize::from(span.col), span.width, grapheme)?;
+                    let mut scratch = std::mem::take(&mut self.row_scratch);
+                    for g in &shaped {
+                        let cell_x = rx + (g.col as f64) * cell_advance_px + g.x_offset_px;
+                        let span_w = f64::from(g.span_width) * cell_advance_px;
+                        if cell_x + span_w + phys_font_size * 2.0 < clip_x0_f
+                            || cell_x - phys_font_size * 2.0 > clip_x1_f
+                        {
+                            continue;
                         }
-                    } else {
-                        for cluster in iter_cell_grid_clusters(&item.text) {
-                            blit_cluster(self, cluster.col, cluster.width, cluster.grapheme)?;
+                        self.ensure_cached_entry(
+                            &term_family,
+                            style,
+                            g.cache_key.as_str(),
+                            Some(&g.source),
+                        )?;
+                        if let Some(run) = self
+                            .runs
+                            .get(&style)
+                            .and_then(|b| b.get(g.cache_key.as_str()))
+                        {
+                            let dst_origin_x = (cell_x.round() as i64) - i64::from(run.pad_x);
+                            let dst_origin_y = ((y_top_baseline - g.y_offset_px).round() as i64)
+                                - i64::from(run.baseline_from_top);
+                            blit_cached_run(
+                                rgba,
+                                dst_stride,
+                                opaque_dst,
+                                run,
+                                BlitGlyphParams {
+                                    dst_origin_x,
+                                    dst_origin_y,
+                                    clip: glyph_clip,
+                                    fg,
+                                    gamma_lut: &gamma_lut,
+                                },
+                                &mut scratch,
+                            );
                         }
                     }
+                    self.row_scratch = scratch;
 
                     let deco = compute_cell_decorations(CellDecorationParams {
                         rx,
@@ -2460,14 +3502,14 @@ mod macos_text {
                     continue;
                 }
 
-                // Non-CellGrid UI text (Left/Center/Right): route per-grapheme identically to
-                // `MetalSceneRenderer` so mixed ASCII + PUA/Nerd Font icons and translucent color
-                // emoji stay pixel-locked between CPU and Metal.
+                // Non-CellGrid UI text (Left/Center/Right): locked to bundled `0xProto` and routed
+                // per-grapheme identically to `MetalSceneRenderer` so Variant #16 chrome stays
+                // pixel-locked between CPU and Metal.
                 let style = TextStyleKey {
+                    family_hash: 0,
                     phys_size_tenths,
                     bold: item.bold,
                     italic: false,
-                    color_rgba: pack_rgba(item.color),
                 };
                 let (ascent, descent) = self.font_metrics(item.bold, false, phys_size_tenths)?;
                 let line_h = ascent + descent;
@@ -2478,13 +3520,23 @@ mod macos_text {
                 };
                 let clip_x0_f = clip_x0 as f64;
                 let clip_x1_f = clip_x1 as f64;
+                let gamma_lut = self.gamma_lut_for(item.color);
+                let clip = (clip_x0, clip_y0, clip_x1, clip_y1);
 
                 let mut ui_clusters: Vec<(&str, f64)> = Vec::new();
                 let mut total_width = 0.0f64;
                 for cluster in iter_cell_grid_clusters(&item.text) {
+                    self.ensure_cached_entry(
+                        DEFAULT_TERMINAL_FONT_FAMILY,
+                        style,
+                        cluster.grapheme,
+                        None,
+                    )?;
                     let line_w = self
-                        .get_or_rasterize(style, item.color, cluster.grapheme)?
-                        .line_width;
+                        .runs
+                        .get(&style)
+                        .and_then(|b| b.get(cluster.grapheme))
+                        .map_or(0.0, |r| r.line_width);
                     total_width += line_w;
                     ui_clusters.push((cluster.grapheme, line_w));
                     if matches!(item.align, TextAlign::Left)
@@ -2499,42 +3551,151 @@ mod macos_text {
                     TextAlign::Center => rx + (rw - total_width) * 0.5,
                     TextAlign::Right => rx + rw - total_width,
                 };
+                let mut scratch = std::mem::take(&mut self.row_scratch);
                 for (grapheme, line_w) in ui_clusters {
                     if pen_x + line_w + phys_font_size >= clip_x0_f
                         && pen_x - phys_font_size <= clip_x1_f
                     {
-                        let run = self.get_or_rasterize(style, item.color, grapheme)?;
-                        if run.width > 0 && run.height > 0 {
+                        self.ensure_cached_entry(
+                            DEFAULT_TERMINAL_FONT_FAMILY,
+                            style,
+                            grapheme,
+                            None,
+                        )?;
+                        if let Some(run) = self.runs.get(&style).and_then(|b| b.get(grapheme)) {
                             let dst_origin_x = (pen_x.round() as i64) - i64::from(run.pad_x);
                             let dst_origin_y = (y_top_baseline.round() as i64)
                                 - i64::from(run.baseline_from_top);
-                            let x_start = dst_origin_x.max(clip_x0);
-                            let x_end = (dst_origin_x + i64::from(run.width)).min(clip_x1);
-                            let y_start = dst_origin_y.max(clip_y0);
-                            let y_end = (dst_origin_y + i64::from(run.height)).min(clip_y1);
-                            if x_end > x_start && y_end > y_start {
-                                let src_stride = (run.width as usize) * 4;
-                                let sx_start = (x_start - dst_origin_x) as usize;
-                                let count = (x_end - x_start) as usize;
-                                let dst_x_off = (x_start as usize) * 4;
-                                let src_x_off = sx_start * 4;
-                                let row_bytes = count * 4;
-                                for dy in y_start..y_end {
-                                    let sy = (dy - dst_origin_y) as usize;
-                                    let src_row =
-                                        &run.rgba[sy * src_stride + src_x_off..][..row_bytes];
-                                    let dst_row = &mut rgba[(dy as usize) * dst_stride + dst_x_off..]
-                                        [..row_bytes];
-                                    blend_premul_span(dst_row, src_row, opaque_dst);
-                                }
-                            }
+                            blit_cached_run(
+                                rgba,
+                                dst_stride,
+                                opaque_dst,
+                                run,
+                                BlitGlyphParams {
+                                    dst_origin_x,
+                                    dst_origin_y,
+                                    clip,
+                                    fg: item.color,
+                                    gamma_lut: &gamma_lut,
+                                },
+                                &mut scratch,
+                            );
                         }
                     }
                     pen_x += line_w;
                 }
+                self.row_scratch = scratch;
             }
 
             Ok(())
+        }
+    }
+
+    fn crop_bitmap_to_cached_run(
+        rgba: &[u8],
+        bmp_w: usize,
+        bmp_h: usize,
+        origin_x: i32,
+        baseline_from_top: i32,
+        line_width: f64,
+        is_color: bool,
+    ) -> CachedTextRun {
+        let stride = bmp_w * 4;
+        let mut min_x = bmp_w;
+        let mut max_x = 0usize;
+        let mut min_y = bmp_h;
+        let mut max_y = 0usize;
+        for y in 0..bmp_h {
+            let row = &rgba[y * stride..(y + 1) * stride];
+            let chunks = row.as_chunks::<4>().0;
+            let mut row_has_px = false;
+            for (x, px) in chunks.iter().enumerate() {
+                if px[3] != 0 {
+                    if x < min_x {
+                        min_x = x;
+                    }
+                    if x + 1 > max_x {
+                        max_x = x + 1;
+                    }
+                    row_has_px = true;
+                }
+            }
+            if row_has_px {
+                if y < min_y {
+                    min_y = y;
+                }
+                max_y = y + 1;
+            }
+        }
+
+        if max_x <= min_x || max_y <= min_y {
+            return CachedTextRun {
+                width: 0,
+                height: 0,
+                pad_x: origin_x,
+                baseline_from_top,
+                line_width,
+                pixels: if is_color {
+                    CachedGlyphPixels::ColorRgba8(Vec::new())
+                } else {
+                    CachedGlyphPixels::AlphaMask(Vec::new())
+                },
+                last_used: 0,
+            };
+        }
+
+        let crop_w = max_x - min_x;
+        let crop_h = max_y - min_y;
+        let pixels = if is_color {
+            let crop_stride = crop_w * 4;
+            let mut cropped = vec![0u8; crop_stride * crop_h];
+            for dy in 0..crop_h {
+                let src_start = (min_y + dy) * stride + min_x * 4;
+                let dst_start = dy * crop_stride;
+                cropped[dst_start..dst_start + crop_stride]
+                    .copy_from_slice(&rgba[src_start..src_start + crop_stride]);
+            }
+            CachedGlyphPixels::ColorRgba8(cropped)
+        } else {
+            let mut alpha = vec![0u8; crop_w * crop_h];
+            for dy in 0..crop_h {
+                let src_row = &rgba[(min_y + dy) * stride + min_x * 4..][..crop_w * 4];
+                let dst_row = &mut alpha[dy * crop_w..][..crop_w];
+                for (dst_a, px) in dst_row.iter_mut().zip(src_row.as_chunks::<4>().0) {
+                    *dst_a = px[3];
+                }
+            }
+            CachedGlyphPixels::AlphaMask(alpha)
+        };
+
+        CachedTextRun {
+            width: crop_w as u32,
+            height: crop_h as u32,
+            pad_x: origin_x - (min_x as i32),
+            baseline_from_top: baseline_from_top - (min_y as i32),
+            line_width,
+            pixels,
+            last_used: 0,
+        }
+    }
+
+    fn cached_run_to_gpu_glyph(run: CachedTextRun) -> RasterizedGlyphRun {
+        let bitmap = match run.pixels {
+            CachedGlyphPixels::AlphaMask(alpha) => GlyphBitmap::AlphaMask(alpha),
+            CachedGlyphPixels::ColorRgba8(mut rgba) => {
+                for px in rgba.as_chunks_mut::<4>().0 {
+                    px.swap(0, 2);
+                }
+                GlyphBitmap::ColorBgra8(rgba)
+            }
+        };
+        RasterizedGlyphRun {
+            width: run.width,
+            height: run.height,
+            pad_x: run.pad_x,
+            baseline_from_top: run.baseline_from_top,
+            line_width: run.line_width,
+            bitmap,
         }
     }
 
@@ -2714,25 +3875,16 @@ mod macos_text {
         phys_font_size: f64,
         ascent: f64,
         descent: f64,
-        color: ColorRgba,
     ) -> CachedTextRun {
         let cell_w = (phys_font_size * 0.62).round().max(6.0) as usize;
         let asc_px = ascent.ceil().max(4.0) as usize;
         let desc_px = descent.ceil().max(1.0) as usize;
         let cell_h = (asc_px + desc_px).max(8);
-        let mut rgba = vec![0u8; cell_w * cell_h * 4];
+        let mut alpha = vec![0u8; cell_w * cell_h];
 
-        let sa = u32::from(color.a);
-        let premul = [
-            div255_round(u32::from(color.r) * sa) as u8,
-            div255_round(u32::from(color.g) * sa) as u8,
-            div255_round(u32::from(color.b) * sa) as u8,
-            color.a,
-        ];
         let mut put_px = |x: usize, y: usize| {
             if x < cell_w && y < cell_h {
-                let off = (y * cell_w + x) * 4;
-                rgba[off..off + 4].copy_from_slice(&premul);
+                alpha[y * cell_w + x] = 255;
             }
         };
 
@@ -2807,8 +3959,7 @@ mod macos_text {
             pad_x: 0,
             baseline_from_top: asc_px as i32,
             line_width: cell_w as f64,
-            is_color: false,
-            rgba,
+            pixels: CachedGlyphPixels::AlphaMask(alpha),
             last_used: 0,
         }
     }

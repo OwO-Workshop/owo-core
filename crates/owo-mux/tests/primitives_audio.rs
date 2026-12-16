@@ -164,6 +164,7 @@ fn mux_skin_applies_tokens_without_mutating_layout_geometry_and_falls_back_to_bo
         display_mode: DisplayMode::Boring,
         frame_time_ms: 0,
         anim_seed: 0,
+        terminal_font_family: None,
         glows: Vec::new(),
         quads: initial_quads.clone(),
         texts: Vec::new(),

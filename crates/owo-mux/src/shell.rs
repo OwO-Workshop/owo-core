@@ -49,6 +49,10 @@ use crate::palette::{PaletteRegistry, ResolvedTheme, DEFAULT_BORING_PALETTE, DEF
 use crate::px_icon::{
     buddy_accessory_preview_sprite, buddy_hat_preview_sprite, BuddyAccessory, BuddyHat, PxIcon,
 };
+use crate::raster::{
+    clamp_terminal_font_size, measure_terminal_font_metrics, normalize_terminal_font_family,
+    TerminalCellMetrics, DEFAULT_TERMINAL_FONT_FAMILY, DEFAULT_TERMINAL_FONT_SIZE,
+};
 use crate::render_target::{
     BoringSlotBridge, ColorRgba, MuxRenderTarget, MuxSlotBridge, Rect, RenderError, RenderScene,
     SceneQuad, SceneText, TextAlign, DEFAULT_CAPTURE_HEIGHT, DEFAULT_CAPTURE_SCALE,
@@ -1390,6 +1394,10 @@ pub struct BoringShell {
     ctrl_held: bool,
     file_drag_hover: bool,
     last_viewport: (u32, u32),
+    last_scale: f64,
+    last_cursor_activity_ms: u64,
+    terminal_font_family_cache: String,
+    terminal_font_size_cache: f64,
     hold_delete_triggered: bool,
     active_hold_delete: Option<ActiveHoldDelete>,
     click_bounces: Vec<ClickBounce>,
@@ -1557,6 +1565,10 @@ impl BoringShell {
             ctrl_held: false,
             file_drag_hover: false,
             last_viewport: (DEFAULT_CAPTURE_WIDTH, DEFAULT_CAPTURE_HEIGHT),
+            last_scale: DEFAULT_CAPTURE_SCALE,
+            last_cursor_activity_ms: 0,
+            terminal_font_family_cache: DEFAULT_TERMINAL_FONT_FAMILY.to_owned(),
+            terminal_font_size_cache: DEFAULT_TERMINAL_FONT_SIZE,
             hold_delete_triggered: false,
             active_hold_delete: None,
             click_bounces: Vec::new(),
@@ -1692,6 +1704,10 @@ impl BoringShell {
             ctrl_held: false,
             file_drag_hover: false,
             last_viewport: (DEFAULT_CAPTURE_WIDTH, DEFAULT_CAPTURE_HEIGHT),
+            last_scale: DEFAULT_CAPTURE_SCALE,
+            last_cursor_activity_ms: 0,
+            terminal_font_family_cache: DEFAULT_TERMINAL_FONT_FAMILY.to_owned(),
+            terminal_font_size_cache: DEFAULT_TERMINAL_FONT_SIZE,
             hold_delete_triggered: false,
             active_hold_delete: None,
             click_bounces: Vec::new(),
@@ -2087,6 +2103,7 @@ impl BoringShell {
         } else {
             Some(def_preset.to_owned())
         };
+        self.sync_terminal_typography_from_settings();
 
         if let Some(enc) = self
             .settings
@@ -2422,6 +2439,103 @@ impl BoringShell {
         self.settings.right_option_as_alt()
     }
 
+    /// Returns the normalized active `mux.font_family` (default `"0xProto"`).
+    #[must_use]
+    pub fn terminal_font_family(&self) -> String {
+        self.settings.terminal_font_family()
+    }
+
+    /// Returns the clamped active `mux.font_size` in logical points (`8.0..=36.0`, default `13.0`).
+    #[must_use]
+    pub fn terminal_font_size(&self) -> f64 {
+        self.settings.terminal_font_size()
+    }
+
+    /// Returns the active font-measured physical-pixel-aligned cell metrics for the terminal viewport.
+    #[must_use]
+    pub const fn terminal_cell_metrics(&self) -> TerminalCellMetrics {
+        self.terminal.cell_metrics()
+    }
+
+    /// Updates `mux.font_family` in Settings, re-measures cell metrics, and recomputes grid `(cols, rows)`.
+    pub fn set_terminal_font_family(&mut self, family: &str, now_ms: u64) {
+        let norm = normalize_terminal_font_family(family);
+        let _ = self
+            .settings
+            .set_value("mux.font_family", Value::String(norm), now_ms);
+        self.sync_terminal_typography_from_settings();
+    }
+
+    /// Updates `mux.font_size` in Settings (`8.0..=36.0`), re-measures cell metrics, and recomputes grid `(cols, rows)`.
+    pub fn set_terminal_font_size(&mut self, size: f64, now_ms: u64) {
+        let clamped = clamp_terminal_font_size(size);
+        let _ = self
+            .settings
+            .set_value("mux.font_size", json!(clamped), now_ms);
+        self.sync_terminal_typography_from_settings();
+    }
+
+    /// Zooms terminal font size in by `+1.0 pt` (`⌘+` / `⌘=`), clamping to `36.0 pt`.
+    pub fn zoom_terminal_in(&mut self, now_ms: u64) -> f64 {
+        let next = clamp_terminal_font_size(self.terminal_font_size() + 1.0);
+        self.set_terminal_font_size(next, now_ms);
+        next
+    }
+
+    /// Zooms terminal font size out by `-1.0 pt` (`⌘-`), clamping to `8.0 pt`.
+    pub fn zoom_terminal_out(&mut self, now_ms: u64) -> f64 {
+        let next = clamp_terminal_font_size(self.terminal_font_size() - 1.0);
+        self.set_terminal_font_size(next, now_ms);
+        next
+    }
+
+    /// Resets terminal font size to default `13.0 pt` (`⌘0`).
+    pub fn zoom_terminal_reset(&mut self, now_ms: u64) -> f64 {
+        self.set_terminal_font_size(DEFAULT_TERMINAL_FONT_SIZE, now_ms);
+        DEFAULT_TERMINAL_FONT_SIZE
+    }
+
+    /// Updates cached display backing scale (`1.0..=4.0`), re-measuring physical-pixel-aligned
+    /// cell metrics and resizing the terminal grid whenever the effective scale changes.
+    pub fn sync_display_scale(&mut self, scale: f64) -> bool {
+        if !scale.is_finite() || scale <= 0.0 {
+            return false;
+        }
+        let eff_scale = scale.clamp(1.0, 4.0);
+        if (eff_scale - self.last_scale).abs() <= 1e-3 {
+            return false;
+        }
+        self.last_scale = eff_scale;
+        self.sync_terminal_typography_from_settings()
+    }
+
+    /// Re-measures `TerminalCellMetrics` whenever `mux.font_family`, `mux.font_size`, or scale
+    /// changes, propagates metrics to every terminal surface, and recomputes/dispatches PTY grid resize.
+    pub fn sync_terminal_typography_from_settings(&mut self) -> bool {
+        let family = self.settings.terminal_font_family();
+        let size = self.settings.terminal_font_size();
+        let cur_metrics = self.terminal.cell_metrics();
+        let changed = family != self.terminal_font_family_cache
+            || (size - self.terminal_font_size_cache).abs() > 1e-6
+            || (self.last_scale - cur_metrics.scale).abs() > 1e-3;
+        if !changed {
+            return false;
+        }
+        let metrics = measure_terminal_font_metrics(&family, size, self.last_scale);
+        self.terminal_font_family_cache = family;
+        self.terminal_font_size_cache = size;
+        if cur_metrics != metrics {
+            self.terminal.set_cell_metrics(metrics);
+            for term in self.session_terminals.values_mut() {
+                term.set_cell_metrics(metrics);
+            }
+            let (w, h) = self.last_viewport;
+            let (cols, rows) = self.terminal_grid_for_current_state(w, h);
+            let _ = self.resize_active_terminal(cols, rows);
+        }
+        true
+    }
+
     #[must_use]
     const fn is_key_repeat(&self) -> bool {
         matches!(self.session_control, SessionControl::AutoRepeat)
@@ -2695,6 +2809,7 @@ impl BoringShell {
                     }
                 };
                 res.map_err(|err| RenderError::CommandExecution(err.to_string()))?;
+                self.record_cursor_activity(self.last_shell_now_ms);
                 Ok(format!("{prefix}:pty_stream"))
             } else {
                 Ok(format!("{prefix}:detached"))
@@ -3757,6 +3872,38 @@ impl BoringShell {
     #[must_use]
     pub fn has_blinking_status_pip(&self) -> bool {
         self.right_panel.has_blinking_pip() || self.left_rail.has_blinking_pip()
+    }
+
+    /// Records terminal input/output activity at `now_ms`, keeping a blinking cursor steady
+    /// for 500 ms so active typing and streaming output never flicker mid-keystroke.
+    pub fn record_cursor_activity(&mut self, now_ms: u64) {
+        self.last_cursor_activity_ms = self.last_cursor_activity_ms.max(now_ms);
+    }
+
+    /// Returns `true` when the active live terminal cursor has blinking enabled (`DEC ?12h`),
+    /// the window and terminal viewport are focused at the live bottom, and `display.reduce_motion` is off.
+    #[must_use]
+    pub fn has_blinking_terminal_cursor(&self) -> bool {
+        if !self.window_active || self.reduce_motion() || !self.terminal_viewport_focused() {
+            return false;
+        }
+        let screen = self.terminal.screen();
+        let cur = screen.cursor_state();
+        screen.scroll_offset() == 0
+            && cur.visible
+            && cur.blinking
+            && cur.shape != crate::terminal_vt::CursorShape::Hidden
+    }
+
+    /// Evaluates deterministic 500 ms cursor blink visibility at `now_ms` (always visible when
+    /// blinking is off, `reduce_motion` is on, unfocused, or within 500 ms of recent activity).
+    #[must_use]
+    pub fn is_terminal_cursor_blink_visible(&self, now_ms: u64) -> bool {
+        if !self.has_blinking_terminal_cursor() {
+            return true;
+        }
+        let elapsed = now_ms.saturating_sub(self.last_cursor_activity_ms);
+        (elapsed / 500).is_multiple_of(2)
     }
 
     fn set_focused_panel(&mut self, focus: Option<PanelFocus>) {
@@ -5096,6 +5243,7 @@ impl BoringShell {
             .map(|s| s.name.clone())
             .unwrap_or_else(|| session_id.to_owned());
         let is_live = self.live_workspace;
+        let active_metrics = self.terminal.cell_metrics();
         let theme = self.resolved_theme();
         let entry = self
             .session_terminals
@@ -5108,6 +5256,7 @@ impl BoringShell {
                     PtyStreamTerminal::new(session_id, cols, rows)
                         .unwrap_or_else(|_| PtyStreamTerminal::default_80x24(session_id))
                 };
+                t.set_cell_metrics(active_metrics);
                 t.set_session_name(sess_name);
                 t.set_telemetry(TelemetryStripData {
                     ctx_pct: None,
@@ -5156,7 +5305,9 @@ impl BoringShell {
     }
 
     pub fn send_terminal_input(&mut self, bytes: &[u8]) -> Result<usize, TerminalError> {
-        self.terminal.send_input(bytes)
+        let written = self.terminal.send_input(bytes)?;
+        self.record_cursor_activity(self.last_shell_now_ms);
+        Ok(written)
     }
 
     /// Computes the exact VT100 `(cols, rows)` for `(logical_width, logical_height)` given the
@@ -6385,10 +6536,12 @@ impl BoringShell {
 
         // 3. Center flush Terminal + 8px gap + flush 6-gauge #v16Telemetry Strip
         let [cx, cy, cw, ch] = layout.terminal;
-        self.terminal.append_terminal_scene_with_focus(
+        let cursor_blink_visible = self.is_terminal_cursor_blink_visible(now_ms);
+        self.terminal.append_terminal_scene_with_focus_and_blink(
             Rect::new(cx, cy, cw, ch),
             theme,
             self.terminal_viewport_focused(),
+            cursor_blink_visible,
             scene,
             hit_rects,
         );
@@ -10109,6 +10262,21 @@ impl BoringShell {
             }
         }
 
+        if scale.is_finite() && scale > 0.0 {
+            let eff_scale = scale.clamp(1.0, 4.0);
+            if (eff_scale - self.last_scale).abs() > 1e-3 {
+                self.last_scale = eff_scale;
+                let metrics = measure_terminal_font_metrics(
+                    &self.terminal_font_family_cache,
+                    self.terminal_font_size_cache,
+                    eff_scale,
+                );
+                self.terminal.set_cell_metrics(metrics);
+                for term in self.session_terminals.values_mut() {
+                    term.set_cell_metrics(metrics);
+                }
+            }
+        }
         let theme = self.resolved_theme();
         let is_fun = theme.mode == DisplayMode::Fun;
         let mut scene = RenderScene {
@@ -10120,6 +10288,7 @@ impl BoringShell {
             display_mode: theme.mode,
             frame_time_ms: now_ms,
             anim_seed: self.anim_boot_seed,
+            terminal_font_family: Some(self.terminal_font_family_cache.clone()),
             glows: Vec::new(),
             quads: Vec::with_capacity(320),
             texts: Vec::with_capacity(256),
@@ -11482,6 +11651,8 @@ impl BoringShell {
         if let Err(err) = self.terminal.send_input(bytes) {
             eprintln!("owo-mux pty write error: {err}");
             self.mark_active_session_offline_if_needed();
+        } else {
+            self.record_cursor_activity(self.last_shell_now_ms);
         }
     }
 
@@ -11489,6 +11660,8 @@ impl BoringShell {
         if let Err(err) = self.terminal.send_paste(text) {
             eprintln!("owo-mux pty paste error: {err}");
             self.mark_active_session_offline_if_needed();
+        } else {
+            self.record_cursor_activity(self.last_shell_now_ms);
         }
     }
 
@@ -11839,9 +12012,11 @@ impl BoringShell {
             self.terminal.detach_stream();
             let cols = self.terminal.screen().cols();
             let rows = self.terminal.screen().rows();
+            let active_metrics = self.terminal.cell_metrics();
             let host_tele = *self.terminal.telemetry();
             let mut empty_term = PtyStreamTerminal::new_empty("", cols, rows)
                 .unwrap_or_else(|_| PtyStreamTerminal::default_empty_80x24(""));
+            empty_term.set_cell_metrics(active_metrics);
             empty_term.set_session_name(String::new());
             empty_term.set_telemetry(TelemetryStripData {
                 ctx_pct: None,
@@ -11876,11 +12051,13 @@ impl BoringShell {
 
         let cols = self.terminal.screen().cols();
         let rows = self.terminal.screen().rows();
+        let active_metrics = self.terminal.cell_metrics();
         let host_tele = *self.terminal.telemetry();
         let prev_id = self.terminal.session_id().to_owned();
         self.terminal.surface_mut().reset_transient_gestures();
 
         let next_term = if let Some(mut cached) = self.session_terminals.remove(&active) {
+            cached.set_cell_metrics(active_metrics);
             let _ = cached.resize(cols, rows);
             let mut t = *cached.telemetry();
             t.cpu_pct = host_tele.cpu_pct;
@@ -11896,6 +12073,7 @@ impl BoringShell {
                 PtyStreamTerminal::new(&active, cols, rows)
                     .unwrap_or_else(|_| PtyStreamTerminal::default_80x24(&active))
             };
+            fresh.set_cell_metrics(active_metrics);
             let (five_h_pct, seven_d_pct, pace_delta_pct) = if self.live_workspace {
                 (None, None, None)
             } else {
@@ -12720,6 +12898,18 @@ impl BoringShell {
                             .push(PtyShellAction::ReconnectActive { session_id: sid });
                     }
                     return "chord:cmd+r->refresh".to_owned();
+                }
+                "+" | "=" if !self.any_overlay_open() && self.left_rail.inline_edit().is_none() => {
+                    let next = self.zoom_terminal_in(now_ms);
+                    return format!("chord:cmd+plus->font_size:{next:.1}");
+                }
+                "-" | "_" if !self.any_overlay_open() && self.left_rail.inline_edit().is_none() => {
+                    let next = self.zoom_terminal_out(now_ms);
+                    return format!("chord:cmd+minus->font_size:{next:.1}");
+                }
+                "0" if !self.any_overlay_open() && self.left_rail.inline_edit().is_none() => {
+                    let next = self.zoom_terminal_reset(now_ms);
+                    return format!("chord:cmd+0->font_size:{next:.1}");
                 }
                 "a" if self.left_rail.inline_edit().is_some() => {
                     if let Some(edit) = self.left_rail.inline_edit_mut() {

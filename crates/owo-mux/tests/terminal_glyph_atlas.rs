@@ -1106,3 +1106,228 @@ fn combined_emoji_pua_and_styled_underlines_showcase_maintains_parity() -> TestR
     );
     Ok(())
 }
+
+#[test]
+fn ctline_shaping_enables_0xproto_ligatures_and_splits_under_cursor() -> TestResult {
+    use owo_mux::palette::{PaletteRegistry, DEFAULT_BORING_PALETTE, DEFAULT_FUN_BIOME};
+    use owo_mux::raster::measure_terminal_font_metrics;
+    use owo_mux::terminal_surface::{OwOMetalSurface, TerminalSurface};
+    use owo_mux::terminal_vt::{GhosttyVt, TerminalVt};
+
+    let bg = ColorRgba::rgb(14, 16, 24);
+    let fg = ColorRgba::rgb(236, 240, 248);
+    let scale = 2.0;
+    let metrics = measure_terminal_font_metrics("0xProto", 13.0, scale);
+    let cell_adv = metrics.cell_width as f32;
+    let base = CellGridStyle::new(cell_adv);
+
+    let mut scene = RenderScene::new(360, 90, scale, bg, "clean-studio", DisplayMode::Boring);
+    let ops = "-> => != !== === |> <=";
+    // Row 0: ligatures enabled (default).
+    scene.push_text(SceneText::cell_grid(
+        "lig_on",
+        Rect::new(16.0, 12.0, 320.0, metrics.line_height),
+        ops,
+        metrics.font_size,
+        false,
+        fg,
+        base,
+    ));
+    // Row 1: ligatures disabled (isolated single-cluster rendering).
+    scene.push_text(SceneText::cell_grid(
+        "lig_off",
+        Rect::new(16.0, 48.0, 320.0, metrics.line_height),
+        ops,
+        metrics.font_size,
+        false,
+        fg,
+        base.with_disable_ligatures(true),
+    ));
+
+    let mut gpu = MetalSceneRenderer::new()?;
+    let (gpu_frame, _) = gpu.render_to_offscreen_texture(&scene)?;
+    let mut cpu = SceneRasterTarget::new()?;
+    let cpu_frame = cpu.render_frame(&scene)?;
+
+    for (label, frame) in [("Metal", &gpu_frame), ("CPU", &cpu_frame)] {
+        let on_px = extract_region(frame, 32, 24, 380, 66);
+        let off_px = extract_region(frame, 32, 96, 380, 138);
+        assert_ne!(
+            on_px, off_px,
+            "{label}: 0xProto CTLine shaping must produce distinct ligature glyphs vs isolated clusters"
+        );
+    }
+    let mad = mean_abs_channel_diff(&gpu_frame.rgba_pixels, &cpu_frame.rgba_pixels);
+    assert!(
+        mad <= 2.5,
+        "ligature Metal vs CPU parity drifted: MAD={mad:.3}"
+    );
+
+    // Cursor-split ligatures: place a Beam cursor inside the first `->` while leaving a second `->` intact.
+    let reg = PaletteRegistry::new();
+    let theme = reg.resolve(
+        DisplayMode::Boring,
+        DEFAULT_BORING_PALETTE,
+        DEFAULT_FUN_BIOME,
+        false,
+    );
+    let mut vt = GhosttyVt::new(32, 4)?;
+    let mut events = Vec::new();
+    // Beam cursor (`CSI 6 SP q`), print `a->b  c->d`, move cursor onto `>` of first `->` (col 2, 1-based col 3).
+    vt.feed_bytes(
+        b"\x1b[6 q\x1b[1;1Ha->b  c->d\x1b[1;3H",
+        owo_mux::terminal_vt::FeedMode::Live,
+        &mut events,
+    );
+    let mut surf = OwOMetalSurface::new(vt);
+    surf.set_grid_content_rect(Rect::new(0.0, 0.0, 360.0, 120.0));
+    let mut vt_scene = RenderScene::new(360, 120, scale, theme.tokens.term_bg, &theme.skin, theme.mode);
+    let mut hits = Vec::new();
+    surf.append_surface_scene(true, &theme, &mut vt_scene, &mut hits);
+
+    // The run covering the cursor's `->` must disable ligatures; the distant `c->d` run must keep ligatures enabled.
+    let has_split_cursor_run = vt_scene.texts.iter().any(|t| {
+        t.cell_grid_style().is_some_and(|s| s.disable_ligatures)
+            && (t.display_text().contains('-') || t.display_text().contains('>'))
+    });
+    assert!(
+        has_split_cursor_run,
+        "cursor inside `->` must split/disable ligatures on the operator span under the cursor"
+    );
+    let has_intact_ligature_run = vt_scene.texts.iter().any(|t| {
+        t.cell_grid_style().is_some_and(|s| !s.disable_ligatures)
+            && t.display_text().contains("->")
+    });
+    assert!(
+        has_intact_ligature_run,
+        "distant `c->d` on the same row must remain eligible for ligature shaping"
+    );
+    Ok(())
+}
+
+#[test]
+fn italic_run_overhang_not_clipped_and_pixel_aligned_metrics() -> TestResult {
+    use owo_mux::raster::measure_terminal_font_metrics;
+
+    // Physical-pixel alignment at 2x Retina and 1x eliminates the 1px column jump every ~8 cols.
+    for size in [10.0, 13.0, 14.0, 16.0, 20.0] {
+        for scale in [1.0, 2.0] {
+            let m = measure_terminal_font_metrics("0xProto", size, scale);
+            let phys_w = m.cell_width * scale;
+            let phys_h = m.line_height * scale;
+            assert!(
+                (phys_w - phys_w.round()).abs() < 1e-6,
+                "size={size} scale={scale}: cell_width={} must align to integer physical pixels (got {phys_w})",
+                m.cell_width
+            );
+            assert!(
+                (phys_h - phys_h.round()).abs() < 1e-6,
+                "size={size} scale={scale}: line_height={} must align to integer physical pixels (got {phys_h})",
+                m.line_height
+            );
+        }
+    }
+    let def = measure_terminal_font_metrics("0xProto", 13.0, 2.0);
+    assert!((def.cell_width - 8.0).abs() < 1e-6);
+    assert!((def.line_height - 21.0).abs() < 1e-6);
+
+    // Italic overhang at the exact right edge of a run must NOT be clipped.
+    let bg = ColorRgba::rgb(14, 16, 22);
+    let fg = ColorRgba::rgb(240, 244, 250);
+    let scale = 2.0;
+    let style = CellGridStyle::new(def.cell_width as f32).with_italic(true);
+    let mut scene = RenderScene::new(160, 80, scale, bg, "clean-studio", DisplayMode::Boring);
+    // Tight 4-cell box (`width = 4 * cell_width`) for italic "ffff": top-right leans past `rx + rw`.
+    scene.push_text(SceneText::cell_grid(
+        "italic_tight",
+        Rect::new(16.0, 10.0, 4.0 * def.cell_width, def.line_height),
+        "ffff",
+        13.0,
+        false,
+        fg,
+        style,
+    ));
+    // Generous 8-cell box for identical "ffff" as unclipped reference.
+    scene.push_text(SceneText::cell_grid(
+        "italic_wide",
+        Rect::new(16.0, 44.0, 8.0 * def.cell_width, def.line_height),
+        "ffff",
+        13.0,
+        false,
+        fg,
+        style,
+    ));
+
+    let mut gpu = MetalSceneRenderer::new()?;
+    let (gpu_frame, _) = gpu.render_to_offscreen_texture(&scene)?;
+    let mut cpu = SceneRasterTarget::new()?;
+    let cpu_frame = cpu.render_frame(&scene)?;
+
+    let check_x0 = (16.0 * scale) as u32;
+    let check_x1 = ((16.0 + 5.0 * def.cell_width) * scale) as u32;
+    for (label, frame) in [("Metal", &gpu_frame), ("CPU", &cpu_frame)] {
+        let tight = extract_region(frame, check_x0, 20, check_x1, 62);
+        let wide = extract_region(frame, check_x0, 88, check_x1, 130);
+        assert_eq!(
+            tight, wide,
+            "{label}: italic run-edge overhang must match unclipped reference"
+        );
+    }
+    let mad = mean_abs_channel_diff(&gpu_frame.rgba_pixels, &cpu_frame.rgba_pixels);
+    assert!(mad <= 2.5, "italic overhang parity drifted: MAD={mad:.3}");
+    Ok(())
+}
+
+#[test]
+fn configurable_font_family_and_graceful_fallback_to_0xproto() -> TestResult {
+    let bg = ColorRgba::rgb(14, 16, 22);
+    let fg = ColorRgba::rgb(236, 240, 248);
+    let scale = 2.0;
+
+    let build = |family: Option<&str>| {
+        let mut s = RenderScene::new(220, 48, scale, bg, "clean-studio", DisplayMode::Boring);
+        if let Some(fam) = family {
+            s = s.with_terminal_font_family(fam);
+        }
+        s.push_text(SceneText::cell_grid(
+            "sample",
+            Rect::new(12.0, 12.0, 196.0, 21.0),
+            "Rg01gQ@->",
+            13.0,
+            false,
+            fg,
+            CellGridStyle::new(8.0),
+        ));
+        s
+    };
+
+    let mut gpu = MetalSceneRenderer::new()?;
+    let mut cpu = SceneRasterTarget::new()?;
+
+    let (gpu_proto, _) = gpu.render_to_offscreen_texture(&build(Some("0xProto")))?;
+    let (gpu_menlo, _) = gpu.render_to_offscreen_texture(&build(Some("Menlo")))?;
+    let (gpu_missing, _) =
+        gpu.render_to_offscreen_texture(&build(Some("OwONonExistentFontFamily_352")))?;
+    let cpu_menlo = cpu.render_frame(&build(Some("Menlo")))?;
+    let cpu_missing = cpu.render_frame(&build(Some("OwONonExistentFontFamily_352")))?;
+    let cpu_proto = cpu.render_frame(&build(Some("0xProto")))?;
+
+    assert_ne!(
+        gpu_proto.rgba_pixels, gpu_menlo.rgba_pixels,
+        "Menlo system font must render distinctly from bundled 0xProto"
+    );
+    assert_eq!(
+        gpu_proto.rgba_pixels, gpu_missing.rgba_pixels,
+        "missing font family must fall back cleanly to bundled 0xProto on Metal"
+    );
+    assert_eq!(
+        cpu_proto.rgba_pixels, cpu_missing.rgba_pixels,
+        "missing font family must fall back cleanly to bundled 0xProto on CPU"
+    );
+    let mad = mean_abs_channel_diff(&gpu_menlo.rgba_pixels, &cpu_menlo.rgba_pixels);
+    assert!(
+        mad <= 2.5,
+        "configurable Menlo font Metal vs CPU parity drifted: MAD={mad:.3}"
+    );
+    Ok(())
+}

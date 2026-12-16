@@ -13,15 +13,14 @@ use owo_ctl::LayoutRect;
 
 use crate::left_rail::SessionLinkState;
 use crate::palette::ResolvedTheme;
+use crate::raster::TerminalCellMetrics;
 use crate::pty_transport::{PtyTransport, PTY_MAX_POLL_READ_BYTES};
 use crate::render_target::{
     push_pixel_scrollbar, ColorRgba, PixelScrollbarParams, Rect, RenderScene, SceneQuad,
     SceneText, TextAlign, Z_PANEL, PIXEL_SCROLLBAR_WIDTH,
 };
 pub use crate::terminal_input::{TerminalModifiers, TerminalMouseAction, TerminalMouseButton};
-use crate::terminal_surface::{
-    OwOMetalSurface, TerminalSurface, TERM_CELL_WIDTH, TERM_LINE_HEIGHT, TERM_PAD_X, TERM_PAD_Y,
-};
+use crate::terminal_surface::{OwOMetalSurface, TerminalSurface, TERM_PAD_X, TERM_PAD_Y};
 pub use crate::terminal_vt::{
     parse_osc7_cwd, validate_hyperlink_uri, TerminalColor, TerminalError,
     MAX_VIEWER_SCROLLBACK_BYTES,
@@ -266,14 +265,24 @@ impl ReplayFrameDecoder {
     }
 }
 
-/// Computes pixel dimensions `(xpixel, ypixel)` for `TIOCSWINSZ` from `(cols, rows)`.
+/// Computes pixel dimensions `(xpixel, ypixel)` for `TIOCSWINSZ` from `(cols, rows)` using `metrics`.
+#[must_use]
+pub fn terminal_pixel_dims_with_metrics(
+    cols: u16,
+    rows: u16,
+    metrics: TerminalCellMetrics,
+) -> (u16, u16) {
+    let xpixel = ((f64::from(cols) * metrics.cell_width).round() as u32).min(u32::from(u16::MAX))
+        as u16;
+    let ypixel = ((f64::from(rows) * metrics.line_height).round() as u32).min(u32::from(u16::MAX))
+        as u16;
+    (xpixel, ypixel)
+}
+
+/// Computes pixel dimensions `(xpixel, ypixel)` for `TIOCSWINSZ` from `(cols, rows)` at default metrics.
 #[must_use]
 pub fn terminal_pixel_dims(cols: u16, rows: u16) -> (u16, u16) {
-    let xpixel =
-        ((f64::from(cols) * TERM_CELL_WIDTH).round() as u32).min(u32::from(u16::MAX)) as u16;
-    let ypixel =
-        ((f64::from(rows) * TERM_LINE_HEIGHT).round() as u32).min(u32::from(u16::MAX)) as u16;
-    (xpixel, ypixel)
+    terminal_pixel_dims_with_metrics(cols, rows, TerminalCellMetrics::default())
 }
 
 /// Structured PTY resize request ready for `service.call("ptyd", "session_resize", ...)`.
@@ -1244,10 +1253,21 @@ impl PtyStreamTerminal {
         Ok(total.max(usize::from(flushed_sync)))
     }
 
+    /// Returns the active font-measured cell metrics for this terminal surface.
+    #[must_use]
+    pub const fn cell_metrics(&self) -> TerminalCellMetrics {
+        self.screen.surface().cell_metrics()
+    }
+
+    /// Updates font-measured cell metrics for hit-testing, cursor geometry, and rendering.
+    pub fn set_cell_metrics(&mut self, metrics: TerminalCellMetrics) {
+        self.screen.surface_mut().set_cell_metrics(metrics);
+    }
+
     /// Resizes the VT100 screen grid and records a [`ResizeRequest`] (including pixel dims) for `owo-ptyd`.
     pub fn resize(&mut self, cols: u16, rows: u16) -> Result<ResizeRequest, TerminalError> {
         self.screen.resize(cols, rows)?;
-        let (xpixel, ypixel) = terminal_pixel_dims(cols, rows);
+        let (xpixel, ypixel) = terminal_pixel_dims_with_metrics(cols, rows, self.cell_metrics());
         let req = ResizeRequest {
             session_id: self.session_id.clone(),
             cols,
@@ -1323,10 +1343,14 @@ impl PtyStreamTerminal {
     }
 
     /// Computes the exact VT100 `(cols, rows)` fitting `pane_rect` for this terminal's
-    /// current offline banner visibility.
+    /// current offline banner visibility and active cell metrics.
     #[must_use]
     pub fn grid_for_pane(&self, pane_rect: Rect) -> (u16, u16) {
-        terminal_grid_for_pane(pane_rect, self.is_offline_banner_visible())
+        terminal_grid_for_pane_with_metrics(
+            pane_rect,
+            self.is_offline_banner_visible(),
+            self.cell_metrics(),
+        )
     }
 
     /// Appends the center terminal scene with explicit viewport focus state so callers can
@@ -1337,6 +1361,26 @@ impl PtyStreamTerminal {
         pane_rect: Rect,
         theme: &ResolvedTheme,
         viewport_focused: bool,
+        scene: &mut RenderScene,
+        hit_rects: &mut Vec<LayoutRect>,
+    ) {
+        self.append_terminal_scene_with_focus_and_blink(
+            pane_rect,
+            theme,
+            viewport_focused,
+            true,
+            scene,
+            hit_rects,
+        );
+    }
+
+    /// Appends the center terminal scene with explicit viewport focus and deterministic cursor blink phase.
+    pub fn append_terminal_scene_with_focus_and_blink(
+        &self,
+        pane_rect: Rect,
+        theme: &ResolvedTheme,
+        viewport_focused: bool,
+        cursor_blink_visible: bool,
         scene: &mut RenderScene,
         hit_rects: &mut Vec<LayoutRect>,
     ) {
@@ -1414,9 +1458,10 @@ impl PtyStreamTerminal {
             }
 
             if vp.grid_content_rect.width > 0.0 {
-                self.screen.surface().append_surface_scene_in_rect(
+                self.screen.surface().append_surface_scene_in_rect_with_blink(
                     vp.grid_content_rect,
                     viewport_focused,
+                    cursor_blink_visible,
                     theme,
                     scene,
                     hit_rects,
@@ -1517,10 +1562,14 @@ fn terminal_viewport_layout(pane: Rect, show_offline: bool) -> TerminalViewportL
 }
 
 /// Computes the exact VT100 `(cols, rows)` that fit inside `pane` without clipping
-/// at the renderer's `21.0px` line height (`TERM_LINE_HEIGHT`), accounting for the
-/// telemetry strip, frame inset, offline banner, and terminal grid padding.
+/// at the supplied [`TerminalCellMetrics`], accounting for the telemetry strip, frame inset,
+/// offline banner, and terminal grid padding.
 #[must_use]
-pub fn terminal_grid_for_pane(pane: Rect, show_offline: bool) -> (u16, u16) {
+pub fn terminal_grid_for_pane_with_metrics(
+    pane: Rect,
+    show_offline: bool,
+    metrics: TerminalCellMetrics,
+) -> (u16, u16) {
     let pane = sanitize_pane(pane);
     let vp = terminal_viewport_layout(pane, show_offline);
     let content = vp.grid_content_rect;
@@ -1531,20 +1580,27 @@ pub fn terminal_grid_for_pane(pane: Rect, show_offline: bool) -> (u16, u16) {
     let grid_bottom = content.y + content.height - TERM_PAD_Y;
     let grid_h = (grid_bottom - grid_y).max(0.0);
 
-    let mut cols = ((grid_w / TERM_CELL_WIDTH).floor().max(0.0) as u32).min(MAX_TERMINAL_COLS);
-    while cols > 1 && grid_x + f64::from(cols - 1) * TERM_CELL_WIDTH + TERM_CELL_WIDTH > grid_right
-    {
+    let cell_w = metrics.cell_width.max(1.0);
+    let line_h = metrics.line_height.max(1.0);
+
+    let mut cols = ((grid_w / cell_w).floor().max(0.0) as u32).min(MAX_TERMINAL_COLS);
+    while cols > 1 && grid_x + f64::from(cols - 1) * cell_w + cell_w > grid_right {
         cols -= 1;
     }
 
-    let mut rows = ((grid_h / TERM_LINE_HEIGHT).floor().max(0.0) as u32).min(MAX_TERMINAL_ROWS);
-    while rows > 1
-        && grid_y + f64::from(rows - 1) * TERM_LINE_HEIGHT + TERM_LINE_HEIGHT > grid_bottom
-    {
+    let mut rows = ((grid_h / line_h).floor().max(0.0) as u32).min(MAX_TERMINAL_ROWS);
+    while rows > 1 && grid_y + f64::from(rows - 1) * line_h + line_h > grid_bottom {
         rows -= 1;
     }
 
     (cols.max(1) as u16, rows.max(1) as u16)
+}
+
+/// Computes the exact VT100 `(cols, rows)` that fit inside `pane` without clipping
+/// at default `13pt` `0xProto` metrics.
+#[must_use]
+pub fn terminal_grid_for_pane(pane: Rect, show_offline: bool) -> (u16, u16) {
+    terminal_grid_for_pane_with_metrics(pane, show_offline, TerminalCellMetrics::default())
 }
 
 fn append_offline_banner(

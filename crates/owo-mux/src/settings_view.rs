@@ -19,6 +19,10 @@ use serde_json::{json, Map, Value};
 use crate::biome_art::{self, ALL_BIOME_IDS};
 use crate::palette::ResolvedTheme;
 use crate::px_icon::PxIcon;
+use crate::raster::{
+    clamp_terminal_font_size, normalize_terminal_font_family, DEFAULT_TERMINAL_FONT_FAMILY,
+    DEFAULT_TERMINAL_FONT_SIZE, MAX_TERMINAL_FONT_SIZE, MIN_TERMINAL_FONT_SIZE,
+};
 use crate::render_target::{
     push_pixel_scrollbar, ColorRgba, PixelScrollbarParams, Rect, RenderScene, SceneQuad, SceneText,
     TextAlign, Z_MODAL, Z_MODAL_SCRIM, PIXEL_SCROLLBAR_WIDTH,
@@ -332,11 +336,19 @@ impl SettingsViewState {
                 },
                 {
                     "key": "mux.font_family",
-                    "title": "Terminal & Chrome Font",
+                    "title": "Terminal Font Family",
                     "value_type": "string",
-                    "default_value": "0xProto (Locked)",
-                    "description": "Locked bundled OFL-1.1 0xProto across all OwO surfaces (zero external CDNs).",
-                    "readOnly": true
+                    "default_value": DEFAULT_TERMINAL_FONT_FAMILY,
+                    "description": "Monospace font family for the terminal viewport (falls back cleanly to bundled OFL-1.1 0xProto if unavailable)."
+                },
+                {
+                    "key": "mux.font_size",
+                    "title": "Terminal Font Size",
+                    "value_type": "number",
+                    "default_value": DEFAULT_TERMINAL_FONT_SIZE,
+                    "minimum": MIN_TERMINAL_FONT_SIZE,
+                    "maximum": MAX_TERMINAL_FONT_SIZE,
+                    "description": "Terminal font size in logical points (⌘+ / ⌘- / ⌘0 to zoom, 8–36 pt)."
                 },
                 {
                     "key": crate::caffeine::KEY,
@@ -525,6 +537,27 @@ impl SettingsViewState {
             .find(|e| e.key == "mux.right_option_as_alt")
             .and_then(|e| e.current_value.as_bool())
             .unwrap_or(false)
+    }
+
+    /// Returns the normalized `mux.font_family` setting (default `"0xProto"`).
+    #[must_use]
+    pub fn terminal_font_family(&self) -> String {
+        self.entries
+            .iter()
+            .find(|e| e.key == "mux.font_family")
+            .and_then(|e| e.current_value.as_str())
+            .map(normalize_terminal_font_family)
+            .unwrap_or_else(|| DEFAULT_TERMINAL_FONT_FAMILY.to_owned())
+    }
+
+    /// Returns the clamped `mux.font_size` setting in logical points (`8.0..=36.0`, default `13.0`).
+    #[must_use]
+    pub fn terminal_font_size(&self) -> f64 {
+        self.entries
+            .iter()
+            .find(|e| e.key == "mux.font_size")
+            .and_then(|e| e.current_value.as_f64())
+            .map_or(DEFAULT_TERMINAL_FONT_SIZE, clamp_terminal_font_size)
     }
 
     /// Returns the active `mux.default_session_preset` ID (defaults to `"shell"`).
@@ -1176,7 +1209,9 @@ impl SettingsViewState {
             return Some(self.set_value(key, json!(next), ts_ms).is_ok());
         }
         let cur = cur_val.as_f64().or(min).unwrap_or(0.0);
-        let step = if widget == SettingWidget::Slider {
+        let step = if key == "mux.font_size" {
+            1.0
+        } else if widget == SettingWidget::Slider {
             match (min, max) {
                 (Some(lo), Some(hi)) if hi > lo && (hi - lo).is_finite() => (hi - lo) * 0.1,
                 _ => 0.1,
@@ -1597,6 +1632,22 @@ impl SettingsViewState {
                         sanitize_default_value(Some(val.clone()), true).unwrap_or(Value::Null);
                     entry.current_value = sanitized;
                     updated = updated.saturating_add(1);
+                } else if key == "mux.font_family" {
+                    if val.is_null() {
+                        entry.current_value = Value::String(DEFAULT_TERMINAL_FONT_FAMILY.to_owned());
+                        updated = updated.saturating_add(1);
+                    } else if let Some(fam) = val.as_str() {
+                        entry.current_value = Value::String(normalize_terminal_font_family(fam));
+                        updated = updated.saturating_add(1);
+                    }
+                } else if key == "mux.font_size" {
+                    if val.is_null() {
+                        entry.current_value = json!(DEFAULT_TERMINAL_FONT_SIZE);
+                        updated = updated.saturating_add(1);
+                    } else if let Some(sz) = val.as_f64() {
+                        entry.current_value = json!(clamp_terminal_font_size(sz));
+                        updated = updated.saturating_add(1);
+                    }
                 } else if validate_entry_value(entry, val).is_ok() {
                     let effective_val = if key == "display.mode"
                         && val.as_str() == Some("fun")
@@ -1691,6 +1742,20 @@ impl SettingsViewState {
             }
         }
         validate_entry_value(entry, &value)?;
+
+        let value = if key == "mux.font_family" {
+            match value.as_str() {
+                Some(fam) => Value::String(normalize_terminal_font_family(fam)),
+                None => Value::String(DEFAULT_TERMINAL_FONT_FAMILY.to_owned()),
+            }
+        } else if key == "mux.font_size" {
+            let clamped = value
+                .as_f64()
+                .map_or(DEFAULT_TERMINAL_FONT_SIZE, clamp_terminal_font_size);
+            json!(clamped)
+        } else {
+            value
+        };
 
         if key == crate::caffeine::KEY {
             if let Some(request) = &self.caffeine_request {

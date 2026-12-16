@@ -14,9 +14,11 @@
 use owo_ctl::LayoutRect;
 
 use crate::palette::ResolvedTheme;
+use crate::raster::TerminalCellMetrics;
 use crate::render_target::{
-    classify_glyph_fallback, render_glyph_fallback, CellGridSpan, CellGridStyle, ColorRgba,
-    GlyphFallback, Rect, RenderScene, SceneQuad, SceneText, TextAlign, UnderlineStyle, Z_PANEL,
+    classify_glyph_fallback, render_glyph_fallback, wcag_contrast_ratio, CellGridSpan,
+    CellGridStyle, ColorRgba, GlyphFallback, Rect, RenderScene, SceneQuad, SceneText, TextAlign,
+    UnderlineStyle, Z_PANEL,
 };
 use crate::terminal_input::{
     encode_key_event, encode_mouse_event, TerminalKey, TerminalKeyEventKind, TerminalModifiers,
@@ -29,12 +31,12 @@ use crate::terminal_vt::{
     TerminalVt, UnderlineStyle as VtUnderlineStyle, VtEvent,
 };
 
-/// Monospace terminal font size in logical points (`Variant #16`).
+/// Default monospace terminal font size in logical points (`Variant #16`).
 pub const TERM_FONT_SIZE: f64 = 13.0;
-/// Terminal row height in logical points (`Variant #16`).
+/// Default terminal row height in logical points (`Variant #16`).
 pub const TERM_LINE_HEIGHT: f64 = 21.0;
-/// Exact `0xProto` monospace advance (`620 / 1000` em * `13.0px`) so cell bg quads and cursor align.
-pub const TERM_CELL_WIDTH: f64 = 8.06;
+/// Physical-pixel-aligned `0xProto` `13pt` cell width (`16px @ 2x`, `8px @ 1x`) eliminating fractional column jitter.
+pub const TERM_CELL_WIDTH: f64 = 8.0;
 /// Horizontal padding inside `grid_content_rect`.
 pub const TERM_PAD_X: f64 = 16.0;
 /// Vertical padding inside `grid_content_rect`.
@@ -233,6 +235,7 @@ pub trait TerminalSurface {
 pub struct OwOMetalSurface<E: TerminalVt = GhosttyVt> {
     vt: E,
     grid_content_rect: Rect,
+    metrics: TerminalCellMetrics,
     selection: Option<TerminalSelection>,
     selection_mode: SelectionMode,
     select_anchor: Option<(usize, u16)>,
@@ -251,6 +254,7 @@ impl<E: TerminalVt> OwOMetalSurface<E> {
         Self {
             vt,
             grid_content_rect: Rect::new(0.0, 0.0, 0.0, 0.0),
+            metrics: TerminalCellMetrics::default(),
             selection: None,
             selection_mode: SelectionMode::Normal,
             select_anchor: None,
@@ -260,6 +264,25 @@ impl<E: TerminalVt> OwOMetalSurface<E> {
             hovered_link: None,
             search: TerminalSurfaceSearch::default(),
             ime_preedit: None,
+        }
+    }
+
+    /// Returns the active font-measured physical-pixel-aligned cell metrics for this surface.
+    #[must_use]
+    pub const fn cell_metrics(&self) -> TerminalCellMetrics {
+        self.metrics
+    }
+
+    /// Updates the font-measured cell metrics used for hit-testing, cursor placement, and rendering.
+    pub fn set_cell_metrics(&mut self, metrics: TerminalCellMetrics) {
+        if metrics.font_size.is_finite()
+            && metrics.font_size > 0.0
+            && metrics.cell_width.is_finite()
+            && metrics.cell_width > 0.0
+            && metrics.line_height.is_finite()
+            && metrics.line_height > 0.0
+        {
+            self.metrics = metrics;
         }
     }
 
@@ -399,7 +422,7 @@ impl<E: TerminalVt> OwOMetalSurface<E> {
     /// Maps a logical viewport point inside `grid_content_rect` to 0-based visible `(row, col)`.
     #[must_use]
     pub fn point_to_grid_cell_in_rect(&self, rect: Rect, pt: (f64, f64)) -> Option<(u16, u16)> {
-        point_to_grid_cell(rect, self.vt.cols(), self.vt.rows(), pt)
+        point_to_grid_cell_with_metrics(rect, self.vt.cols(), self.vt.rows(), pt, self.metrics)
     }
 
     /// Maps a logical viewport point inside `grid_content_rect` to `(abs_row, col)`.
@@ -413,7 +436,7 @@ impl<E: TerminalVt> OwOMetalSurface<E> {
     /// Returns the exact logical cursor rectangle for an explicit `grid_content_rect`.
     #[must_use]
     pub fn cursor_viewport_rect_in_rect(&self, rect: Rect) -> Option<Rect> {
-        cursor_viewport_rect_for(&self.vt, rect)
+        cursor_viewport_rect_for_metrics(&self.vt, rect, self.metrics)
     }
 
     /// Emits the full terminal surface scene pinned to an explicit `rect` (used by `PtyStreamTerminal`
@@ -426,6 +449,26 @@ impl<E: TerminalVt> OwOMetalSurface<E> {
         scene: &mut RenderScene,
         hit_rects: &mut Vec<LayoutRect>,
     ) {
+        self.append_surface_scene_in_rect_with_blink(
+            rect,
+            viewport_focused,
+            true,
+            theme,
+            scene,
+            hit_rects,
+        );
+    }
+
+    /// Emits the full terminal surface scene with deterministic cursor blink phase visibility.
+    pub fn append_surface_scene_in_rect_with_blink(
+        &self,
+        rect: Rect,
+        viewport_focused: bool,
+        cursor_blink_visible: bool,
+        theme: &ResolvedTheme,
+        scene: &mut RenderScene,
+        hit_rects: &mut Vec<LayoutRect>,
+    ) {
         append_vt_surface_grid(
             &self.vt,
             SurfaceRenderOverlay {
@@ -434,6 +477,8 @@ impl<E: TerminalVt> OwOMetalSurface<E> {
                 hovered_link: self.hovered_link.as_ref(),
                 search: &self.search,
                 ime_preedit: self.ime_preedit.as_deref(),
+                metrics: self.metrics,
+                cursor_blink_visible,
             },
             rect,
             viewport_focused,
@@ -691,7 +736,7 @@ impl<E: TerminalVt> TerminalSurface for OwOMetalSurface<E> {
     }
 
     fn cursor_viewport_rect(&self) -> Option<Rect> {
-        cursor_viewport_rect_for(&self.vt, self.grid_content_rect)
+        cursor_viewport_rect_for_metrics(&self.vt, self.grid_content_rect, self.metrics)
     }
 
     fn set_ime_preedit(&mut self, preedit: Option<String>) {
@@ -801,7 +846,8 @@ impl<E: TerminalVt> TerminalSurface for OwOMetalSurface<E> {
             return false;
         };
         if !self.vt.modes().contains(TermModes::ALT_SCREEN) {
-            let overshoot = edge_overshoot_lines(self.grid_content_rect, pt.1);
+            let overshoot =
+                edge_overshoot_lines_with_metrics(self.grid_content_rect, pt.1, self.metrics);
             if overshoot != 0 {
                 self.vt.scroll_lines(overshoot);
                 self.hovered_link = None;
@@ -1137,7 +1183,12 @@ fn rect_is_finite(rect: Rect) -> bool {
 }
 
 /// Computes drawable grid origin/bounds and visible `(cols, rows)` inside `grid_content_rect`.
-fn grid_geometry(rect: Rect, cols: u16, rows: u16) -> Option<(f64, f64, f64, f64, usize, usize)> {
+fn grid_geometry(
+    rect: Rect,
+    cols: u16,
+    rows: u16,
+    metrics: TerminalCellMetrics,
+) -> Option<(f64, f64, f64, f64, usize, usize)> {
     if !rect_is_finite(rect) || rect.width <= 0.0 || rect.height <= 0.0 {
         return None;
     }
@@ -1146,11 +1197,11 @@ fn grid_geometry(rect: Rect, cols: u16, rows: u16) -> Option<(f64, f64, f64, f64
     let grid_w = (rect.width - TERM_PAD_X * 2.0).max(0.0);
     let grid_bottom = rect.y + rect.height - TERM_PAD_Y;
     let grid_h = (grid_bottom - grid_y).max(0.0);
-    if grid_w < TERM_CELL_WIDTH || grid_h < TERM_LINE_HEIGHT {
+    if grid_w < metrics.cell_width || grid_h < metrics.line_height {
         return None;
     }
-    let vis_cols = ((grid_w / TERM_CELL_WIDTH).floor() as usize).min(usize::from(cols));
-    let vis_rows = ((grid_h / TERM_LINE_HEIGHT).floor() as usize).min(usize::from(rows));
+    let vis_cols = ((grid_w / metrics.cell_width).floor() as usize).min(usize::from(cols));
+    let vis_rows = ((grid_h / metrics.line_height).floor() as usize).min(usize::from(rows));
     if vis_cols == 0 || vis_rows == 0 {
         return None;
     }
@@ -1164,24 +1215,38 @@ fn grid_geometry(rect: Rect, cols: u16, rows: u16) -> Option<(f64, f64, f64, f64
     ))
 }
 
-/// Maps a logical viewport point inside `grid_content_rect` to clamped 0-based visible `(row, col)`.
+/// Maps a logical viewport point inside `grid_content_rect` to clamped 0-based visible `(row, col)`
+/// using the active [`TerminalCellMetrics`].
 #[must_use]
-pub fn point_to_grid_cell(rect: Rect, cols: u16, rows: u16, pt: (f64, f64)) -> Option<(u16, u16)> {
+pub fn point_to_grid_cell_with_metrics(
+    rect: Rect,
+    cols: u16,
+    rows: u16,
+    pt: (f64, f64),
+    metrics: TerminalCellMetrics,
+) -> Option<(u16, u16)> {
     if !pt.0.is_finite() || !pt.1.is_finite() {
         return None;
     }
-    let (grid_x, grid_y, _, _, vis_cols, vis_rows) = grid_geometry(rect, cols, rows)?;
+    let (grid_x, grid_y, _, _, vis_cols, vis_rows) = grid_geometry(rect, cols, rows, metrics)?;
     let vis_row = if pt.1 <= grid_y {
         0
     } else {
-        (((pt.1 - grid_y) / TERM_LINE_HEIGHT).floor() as usize).min(vis_rows - 1) as u16
+        (((pt.1 - grid_y) / metrics.line_height).floor() as usize).min(vis_rows - 1) as u16
     };
     let col = if pt.0 <= grid_x {
         0
     } else {
-        (((pt.0 - grid_x) / TERM_CELL_WIDTH).floor() as usize).min(vis_cols - 1) as u16
+        (((pt.0 - grid_x) / metrics.cell_width).floor() as usize).min(vis_cols - 1) as u16
     };
     Some((vis_row, col))
+}
+
+/// Maps a logical viewport point inside `grid_content_rect` to clamped 0-based visible `(row, col)`
+/// using default `13pt` `0xProto` metrics.
+#[must_use]
+pub fn point_to_grid_cell(rect: Rect, cols: u16, rows: u16, pt: (f64, f64)) -> Option<(u16, u16)> {
+    point_to_grid_cell_with_metrics(rect, cols, rows, pt, TerminalCellMetrics::default())
 }
 
 fn point_strictly_inside_grid(rect: Rect, pt: (f64, f64)) -> bool {
@@ -1198,18 +1263,22 @@ fn point_strictly_inside_grid(rect: Rect, pt: (f64, f64)) -> bool {
 /// negative lines to scroll DOWN toward bottom when `pt_y` is dragged below `rect.y + rect.height`,
 /// or `0` while the pointer stays inside `grid_content_rect`.
 #[must_use]
-pub fn edge_overshoot_lines(rect: Rect, pt_y: f64) -> isize {
+pub fn edge_overshoot_lines_with_metrics(
+    rect: Rect,
+    pt_y: f64,
+    metrics: TerminalCellMetrics,
+) -> isize {
     if !rect_is_finite(rect) || !pt_y.is_finite() || rect.height <= 0.0 {
         return 0;
     }
     let top = rect.y;
     let bottom = rect.y + rect.height;
     if pt_y < top {
-        ((top - pt_y) / TERM_LINE_HEIGHT)
+        ((top - pt_y) / metrics.line_height)
             .ceil()
             .clamp(1.0, 4.0) as isize
     } else if pt_y > bottom {
-        -(((pt_y - bottom) / TERM_LINE_HEIGHT)
+        -(((pt_y - bottom) / metrics.line_height)
             .ceil()
             .clamp(1.0, 4.0) as isize)
     } else {
@@ -1217,24 +1286,40 @@ pub fn edge_overshoot_lines(rect: Rect, pt_y: f64) -> isize {
     }
 }
 
+#[must_use]
+pub fn edge_overshoot_lines(rect: Rect, pt_y: f64) -> isize {
+    edge_overshoot_lines_with_metrics(rect, pt_y, TerminalCellMetrics::default())
+}
+
 /// Computes the exact logical rectangle of the live cursor inside `grid_content_rect`.
 #[must_use]
-pub fn cursor_viewport_rect_for(vt: &dyn TerminalVt, rect: Rect) -> Option<Rect> {
+pub fn cursor_viewport_rect_for_metrics(
+    vt: &dyn TerminalVt,
+    rect: Rect,
+    metrics: TerminalCellMetrics,
+) -> Option<Rect> {
     if vt.scroll_offset() > 0 {
         return None;
     }
-    let (grid_x, grid_y, grid_right, grid_bottom, _, _) = grid_geometry(rect, vt.cols(), vt.rows())?;
+    let (grid_x, grid_y, grid_right, grid_bottom, _, _) =
+        grid_geometry(rect, vt.cols(), vt.rows(), metrics)?;
     let cur = vt.cursor();
     let cur_row = cur.row.min(vt.rows().saturating_sub(1));
     let cur_col = cur.col.min(vt.cols().saturating_sub(1));
-    let x = grid_x + f64::from(cur_col) * TERM_CELL_WIDTH;
-    let y = grid_y + f64::from(cur_row) * TERM_LINE_HEIGHT;
+    let x = grid_x + f64::from(cur_col) * metrics.cell_width;
+    let y = grid_y + f64::from(cur_row) * metrics.line_height;
     let cols_w = if cur.wide { 2.0 } else { 1.0 };
-    let w = (TERM_CELL_WIDTH * cols_w).min((grid_right - x).max(0.0));
-    if w <= 0.0 || y + TERM_LINE_HEIGHT > grid_bottom {
+    let w = (metrics.cell_width * cols_w).min((grid_right - x).max(0.0));
+    if w <= 0.0 || y + metrics.line_height > grid_bottom {
         return None;
     }
-    Some(Rect::new(x, y, w, TERM_LINE_HEIGHT))
+    Some(Rect::new(x, y, w, metrics.line_height))
+}
+
+/// Computes the exact logical rectangle of the live cursor inside `grid_content_rect` using default metrics.
+#[must_use]
+pub fn cursor_viewport_rect_for(vt: &dyn TerminalVt, rect: Rect) -> Option<Rect> {
+    cursor_viewport_rect_for_metrics(vt, rect, TerminalCellMetrics::default())
 }
 
 /// Delegates word selection to the VT engine (`libghostty-vt` `selection.h`), falling back to `(col, col)`.
@@ -1309,6 +1394,8 @@ struct SurfaceRenderOverlay<'a> {
     hovered_link: Option<&'a HoveredLinkSpan>,
     search: &'a TerminalSurfaceSearch,
     ime_preedit: Option<&'a str>,
+    metrics: TerminalCellMetrics,
+    cursor_blink_visible: bool,
 }
 
 const fn map_underline_style(style: VtUnderlineStyle) -> UnderlineStyle {
@@ -1322,6 +1409,16 @@ const fn map_underline_style(style: VtUnderlineStyle) -> UnderlineStyle {
     }
 }
 
+fn composite_over(fg: ColorRgba, bg: ColorRgba) -> ColorRgba {
+    let sa = f64::from(fg.a) / 255.0;
+    let inv = 1.0 - sa;
+    ColorRgba::rgb(
+        (f64::from(fg.r) * sa + f64::from(bg.r) * inv).round().clamp(0.0, 255.0) as u8,
+        (f64::from(fg.g) * sa + f64::from(bg.g) * inv).round().clamp(0.0, 255.0) as u8,
+        (f64::from(fg.b) * sa + f64::from(bg.b) * inv).round().clamp(0.0, 255.0) as u8,
+    )
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct ResolvedCellStyle {
     fg: ColorRgba,
@@ -1333,12 +1430,16 @@ struct ResolvedCellStyle {
     underline_color: Option<ColorRgba>,
     strikethrough: bool,
     has_hyperlink: bool,
+    disable_ligatures: bool,
 }
 
 fn effective_cell_style(
     view: &CellView<'_>,
     is_solid_block_cursor: bool,
     is_hovered_link: bool,
+    is_selected: bool,
+    sel_color: ColorRgba,
+    disable_ligatures: bool,
     theme: &ResolvedTheme,
 ) -> ResolvedCellStyle {
     let t = &theme.tokens;
@@ -1364,6 +1465,7 @@ fn effective_cell_style(
             underline_color,
             strikethrough: attrs.strikethrough,
             has_hyperlink,
+            disable_ligatures: true,
         };
     }
     let default_fg = if has_hyperlink { t.accent } else { t.text };
@@ -1371,30 +1473,45 @@ fn effective_cell_style(
         .fg
         .map_or(default_fg, |c| resolve_terminal_color(c, theme));
     let base_bg = attrs.bg.map(|c| resolve_terminal_color(c, theme));
-    if attrs.inverse {
-        ResolvedCellStyle {
-            fg: base_bg.unwrap_or(t.term_bg),
-            bg: Some(base_fg),
-            bold: attrs.bold,
-            dim: attrs.dim,
-            italic: attrs.italic,
-            underline_style,
-            underline_color,
-            strikethrough: attrs.strikethrough,
-            has_hyperlink,
-        }
+    let (mut fg, bg) = if attrs.inverse {
+        (base_bg.unwrap_or(t.term_bg), Some(base_fg))
     } else {
-        ResolvedCellStyle {
-            fg: base_fg,
-            bg: base_bg,
-            bold: attrs.bold,
-            dim: attrs.dim,
-            italic: attrs.italic,
-            underline_style,
-            underline_color,
-            strikethrough: attrs.strikethrough,
-            has_hyperlink,
+        (base_fg, base_bg)
+    };
+    let mut dim = attrs.dim;
+    // Enforce WCAG AA (>= 4.5) foreground contrast over selection highlight so colored/muted text stays readable.
+    if is_selected {
+        let sel_bg = composite_over(sel_color, bg.unwrap_or(t.term_bg));
+        let cur_contrast = wcag_contrast_ratio(fg, sel_bg);
+        if dim || cur_contrast < 4.5 {
+            if cur_contrast < 4.5 {
+                let ink_dark = ColorRgba::rgb(0x10, 0x14, 0x1c);
+                let dark = if wcag_contrast_ratio(ink_dark, sel_bg) >= 4.5 {
+                    ink_dark
+                } else {
+                    ColorRgba::rgb(0x00, 0x00, 0x00)
+                };
+                let light = ColorRgba::rgb(0xff, 0xff, 0xff);
+                fg = if wcag_contrast_ratio(dark, sel_bg) >= wcag_contrast_ratio(light, sel_bg) {
+                    dark
+                } else {
+                    light
+                };
+            }
+            dim = false;
         }
+    }
+    ResolvedCellStyle {
+        fg,
+        bg,
+        bold: attrs.bold,
+        dim,
+        italic: attrs.italic,
+        underline_style,
+        underline_color,
+        strikethrough: attrs.strikethrough,
+        has_hyperlink,
+        disable_ligatures,
     }
 }
 
@@ -1402,6 +1519,8 @@ struct CursorRenderParams {
     cursor_x: f64,
     cursor_y: f64,
     cursor_cols: f64,
+    cell_width: f64,
+    line_height: f64,
     grid_right: f64,
     grid_bottom: f64,
     accent: ColorRgba,
@@ -1414,6 +1533,8 @@ fn push_cursor_quad(scene: &mut RenderScene, params: CursorRenderParams) {
         cursor_x,
         cursor_y,
         cursor_cols,
+        cell_width,
+        line_height,
         grid_right,
         grid_bottom,
         accent,
@@ -1423,10 +1544,10 @@ fn push_cursor_quad(scene: &mut RenderScene, params: CursorRenderParams) {
     if shape == CursorShape::Hidden {
         return;
     }
-    let cursor_w = (TERM_CELL_WIDTH * cursor_cols).min((grid_right - cursor_x).max(0.0));
-    if cursor_x + TERM_CELL_WIDTH <= grid_right
+    let cursor_w = (cell_width * cursor_cols).min((grid_right - cursor_x).max(0.0));
+    if cursor_x + cell_width <= grid_right
         && cursor_w > 0.0
-        && cursor_y + TERM_LINE_HEIGHT <= grid_bottom
+        && cursor_y + line_height <= grid_bottom
     {
         let effective_shape = if !viewport_focused && shape == CursorShape::Block {
             CursorShape::HollowBlock
@@ -1440,7 +1561,7 @@ fn push_cursor_quad(scene: &mut RenderScene, params: CursorRenderParams) {
                 cursor_x,
                 cursor_y,
                 cursor_w,
-                TERM_LINE_HEIGHT,
+                line_height,
                 accent,
             )
             .with_z_layer(Z_PANEL),
@@ -1450,7 +1571,7 @@ fn push_cursor_quad(scene: &mut RenderScene, params: CursorRenderParams) {
                 cursor_x,
                 cursor_y,
                 cursor_w,
-                TERM_LINE_HEIGHT,
+                line_height,
                 ColorRgba::rgba(0, 0, 0, 0),
             )
             .with_border(accent, 1.5)
@@ -1467,7 +1588,7 @@ fn push_cursor_quad(scene: &mut RenderScene, params: CursorRenderParams) {
                     cursor_x,
                     cursor_y,
                     2.0,
-                    TERM_LINE_HEIGHT,
+                    line_height,
                     color,
                 )
                 .with_z_layer(Z_PANEL)
@@ -1482,7 +1603,7 @@ fn push_cursor_quad(scene: &mut RenderScene, params: CursorRenderParams) {
                     "terminal_cursor",
                     "decoration",
                     cursor_x,
-                    cursor_y + TERM_LINE_HEIGHT - 2.0,
+                    cursor_y + line_height - 2.0,
                     cursor_w,
                     2.0,
                     color,
@@ -1508,16 +1629,31 @@ struct ActiveRun {
     trimmed_end_col: usize,
 }
 
+#[derive(Clone, Copy)]
+struct RowFlushCtx {
+    row_idx: usize,
+    row_y: f64,
+    grid_x: f64,
+    grid_right: f64,
+    metrics: TerminalCellMetrics,
+}
+
 impl ActiveRun {
     fn flush(
         self,
-        row_idx: usize,
-        row_y: f64,
-        grid_x: f64,
-        grid_right: f64,
+        ctx: RowFlushCtx,
         scene: &mut RenderScene,
         hit_rects: &mut Vec<LayoutRect>,
     ) {
+        let RowFlushCtx {
+            row_idx,
+            row_y,
+            grid_x,
+            grid_right,
+            metrics,
+        } = ctx;
+        let cell_width = metrics.cell_width;
+        let line_height = metrics.line_height;
         let has_underline = !matches!(self.style.underline_style, UnderlineStyle::None);
         let effective_underline = self.style.underline_style;
         let preserve_trailing_spaces = self.style.bg.is_some()
@@ -1532,8 +1668,8 @@ impl ActiveRun {
         if effective_end_col <= self.start_col {
             return;
         }
-        let run_x = grid_x + (self.start_col as f64) * TERM_CELL_WIDTH;
-        let raw_w = ((effective_end_col - self.start_col) as f64) * TERM_CELL_WIDTH;
+        let run_x = grid_x + (self.start_col as f64) * cell_width;
+        let raw_w = ((effective_end_col - self.start_col) as f64) * cell_width;
         let clipped_w = raw_w.min((grid_right - run_x).max(0.0));
 
         if let Some(bg_color) = self.style.bg {
@@ -1545,7 +1681,7 @@ impl ActiveRun {
                         run_x,
                         row_y,
                         clipped_w,
-                        TERM_LINE_HEIGHT,
+                        line_height,
                         bg_color,
                     )
                     .with_z_layer(Z_PANEL),
@@ -1554,12 +1690,12 @@ impl ActiveRun {
         }
 
         for (fcol, fch) in self.fallback_quad_cols {
-            let fx = grid_x + (fcol as f64) * TERM_CELL_WIDTH;
-            let fw = TERM_CELL_WIDTH.min((grid_right - fx).max(0.0));
+            let fx = grid_x + (fcol as f64) * cell_width;
+            let fw = cell_width.min((grid_right - fx).max(0.0));
             if fw > 0.0 {
                 let _ = render_glyph_fallback(
                     fch,
-                    Rect::new(fx, row_y, fw, TERM_LINE_HEIGHT),
+                    Rect::new(fx, row_y, fw, line_height),
                     self.style.fg,
                     &format!("term_glyph_{row_idx}_{fcol}"),
                     Z_PANEL,
@@ -1579,12 +1715,13 @@ impl ActiveRun {
             }
         }
         if text.chars().any(|c| c != ' ') || has_underline || self.style.strikethrough {
-            let grid_style = CellGridStyle::new(TERM_CELL_WIDTH as f32)
+            let grid_style = CellGridStyle::new(cell_width as f32)
                 .with_italic(self.style.italic)
                 .with_dim(self.style.dim)
                 .with_underline_style(effective_underline)
                 .with_underline_color(self.style.underline_color)
-                .with_strikethrough(self.style.strikethrough);
+                .with_strikethrough(self.style.strikethrough)
+                .with_disable_ligatures(self.style.disable_ligatures);
             let needs_authoritative_spans = !text.is_ascii()
                 || spans
                     .iter()
@@ -1592,9 +1729,9 @@ impl ActiveRun {
                     .any(|(idx, s)| usize::from(s.col) != idx || s.width != 1);
             let mut run = SceneText::cell_grid(
                 format!("term_run_{row_idx}_{}", self.start_col),
-                Rect::new(run_x, row_y, clipped_w.max(1.0), TERM_LINE_HEIGHT),
+                Rect::new(run_x, row_y, clipped_w.max(1.0), line_height),
                 text,
-                TERM_FONT_SIZE,
+                metrics.font_size,
                 self.style.bold,
                 self.style.fg,
                 grid_style,
@@ -1615,11 +1752,99 @@ impl ActiveRun {
                     x: run_x,
                     y: row_y,
                     width: clipped_w,
-                    height: TERM_LINE_HEIGHT,
+                    height: line_height,
                     kind: Some("hyperlink".into()),
                     extra,
                 });
             }
+        }
+    }
+}
+
+/// Computes the inclusive column span `(start, end)` around the live cursor on `row_idx`
+/// where OpenType programming ligatures must be split so editing remains unambiguous.
+fn cursor_ligature_split_span(
+    vt: &dyn TerminalVt,
+    row_idx: usize,
+    cursor_col: usize,
+    cursor_is_wide: bool,
+) -> (usize, usize) {
+    let mut split_start = cursor_col;
+    let mut split_end = if cursor_is_wide {
+        cursor_col + 1
+    } else {
+        cursor_col
+    };
+    let mut row_chars: Vec<(usize, char)> = Vec::new();
+    vt.visit_visible_row(row_idx, &mut |cell| {
+        if cell.width > 0 {
+            row_chars.push((usize::from(cell.col), cell.ch));
+        }
+    });
+    let Ok(cur_idx) = row_chars.binary_search_by_key(&cursor_col, |&(c, _)| c) else {
+        return (split_start, split_end);
+    };
+    if !row_chars[cur_idx].1.is_ascii_punctuation() {
+        return (split_start, split_end);
+    }
+    // Expand left through contiguous ASCII punctuation/operator symbols (e.g. `->`, `!==`, `===`).
+    let mut i = cur_idx;
+    while i > 0 {
+        let (prev_col, prev_ch) = row_chars[i - 1];
+        if prev_col + 1 == row_chars[i].0 && prev_ch.is_ascii_punctuation() {
+            split_start = prev_col;
+            i -= 1;
+        } else {
+            break;
+        }
+    }
+    // Expand right through contiguous ASCII punctuation/operator symbols.
+    let mut j = cur_idx;
+    while j + 1 < row_chars.len() {
+        let (next_col, next_ch) = row_chars[j + 1];
+        if row_chars[j].0 + 1 == next_col && next_ch.is_ascii_punctuation() {
+            split_end = split_end.max(next_col);
+            j += 1;
+        } else {
+            break;
+        }
+    }
+    (split_start, split_end)
+}
+
+fn selection_bounds_for_abs_row(
+    selection: Option<TerminalSelection>,
+    selection_mode: SelectionMode,
+    abs_row: usize,
+    total_cols: u16,
+) -> Option<(usize, usize)> {
+    let sel = selection?;
+    if selection_mode == SelectionMode::Block {
+        let r0 = sel.anchor.0.min(sel.focus.0);
+        let r1 = sel.anchor.0.max(sel.focus.0);
+        if abs_row >= r0 && abs_row <= r1 {
+            let c0 = usize::from(sel.anchor.1.min(sel.focus.1));
+            let c1 = usize::from(sel.anchor.1.max(sel.focus.1));
+            Some((c0, c1))
+        } else {
+            None
+        }
+    } else {
+        let ((s_row, s_col), (e_row, e_col)) = sel.normalized();
+        if abs_row >= s_row && abs_row <= e_row {
+            let c0 = if abs_row == s_row {
+                usize::from(s_col)
+            } else {
+                0
+            };
+            let c1 = if abs_row == e_row {
+                usize::from(e_col)
+            } else {
+                usize::from(total_cols).saturating_sub(1)
+            };
+            Some((c0, c1))
+        } else {
+            None
         }
     }
 }
@@ -1636,13 +1861,16 @@ fn append_vt_surface_grid(
     if !rect_is_finite(rect) || rect.width <= 0.0 || rect.height <= 0.0 {
         return;
     }
+    let metrics = overlay.metrics;
+    let cell_width = metrics.cell_width;
+    let line_height = metrics.line_height;
     let t = &theme.tokens;
     let grid_x = rect.x + TERM_PAD_X;
     let grid_y = rect.y + TERM_PAD_Y;
     let grid_w = rect.width - TERM_PAD_X * 2.0;
     let grid_right = grid_x + grid_w;
     let grid_bottom = rect.y + rect.height - TERM_PAD_Y;
-    if grid_w < TERM_CELL_WIDTH || grid_y + TERM_LINE_HEIGHT > grid_bottom {
+    if grid_w < cell_width || grid_y + line_height > grid_bottom {
         return;
     }
 
@@ -1652,8 +1880,9 @@ fn append_vt_surface_grid(
     let cur_col = cur_state.col.min(vt.cols().saturating_sub(1));
     let live_cursor = vt.scroll_offset() == 0;
     let cursor_shape = cur_state.shape;
-    let show_cursor = live_cursor && cur_state.visible && cursor_shape != CursorShape::Hidden;
-    let solid_block_cursor = viewport_focused && cursor_shape == CursorShape::Block;
+    let cursor_active = live_cursor && cur_state.visible && cursor_shape != CursorShape::Hidden;
+    let show_cursor = cursor_active && overlay.cursor_blink_visible;
+    let solid_block_cursor = show_cursor && viewport_focused && cursor_shape == CursorShape::Block;
 
     let is_empty_buffer = live_cursor
         && !vt.modes().contains(TermModes::ALT_SCREEN)
@@ -1691,9 +1920,9 @@ fn append_vt_surface_grid(
             x: grid_x,
             y: grid_y,
             width: grid_w,
-            height: TERM_LINE_HEIGHT,
+            height: line_height,
             text: "$ waiting for owo-ptyd shell...".into(),
-            font_size: TERM_FONT_SIZE,
+            font_size: metrics.font_size,
             bold: false,
             color: t.muted,
             align: TextAlign::Left,
@@ -1704,8 +1933,10 @@ fn append_vt_surface_grid(
                 scene,
                 CursorRenderParams {
                     cursor_x: grid_x,
-                    cursor_y: grid_y + TERM_LINE_HEIGHT,
+                    cursor_y: grid_y + line_height,
                     cursor_cols: 1.0,
+                    cell_width,
+                    line_height,
                     grid_right,
                     grid_bottom,
                     accent: t.accent,
@@ -1719,8 +1950,9 @@ fn append_vt_surface_grid(
                 scene,
                 preedit,
                 grid_x,
-                grid_y + TERM_LINE_HEIGHT,
+                grid_y + line_height,
                 grid_right,
+                metrics,
                 theme,
             );
         }
@@ -1736,20 +1968,39 @@ fn append_vt_surface_grid(
     let active_match = overlay.search.active_match();
 
     for row_idx in 0..row_count {
-        let row_y = grid_y + (row_idx as f64) * TERM_LINE_HEIGHT;
-        if row_y + TERM_LINE_HEIGHT > grid_bottom {
+        let row_y = grid_y + (row_idx as f64) * line_height;
+        if row_y + line_height > grid_bottom {
             break;
         }
 
+        let is_cursor_active_row = cursor_active && row_idx == usize::from(cur_row);
         let is_cursor_row = show_cursor && row_idx == usize::from(cur_row);
         let cursor_col_idx = usize::from(cur_col);
-        let cursor_is_wide = is_cursor_row && cur_state.wide;
+        let cursor_is_wide = is_cursor_active_row && cur_state.wide;
         let vis_row_u16 = row_idx as u16;
+        let cursor_split = is_cursor_active_row
+            .then(|| cursor_ligature_split_span(vt, row_idx, cursor_col_idx, cursor_is_wide));
+        let abs_row_opt = vt.visible_row_to_abs(row_idx);
+        let sel_col_bounds = abs_row_opt.and_then(|abs_row| {
+            selection_bounds_for_abs_row(
+                overlay.selection,
+                overlay.selection_mode,
+                abs_row,
+                vt.cols(),
+            )
+        });
 
+        let flush_ctx = RowFlushCtx {
+            row_idx,
+            row_y,
+            grid_x,
+            grid_right,
+            metrics,
+        };
         let mut active_run: Option<ActiveRun> = None;
         vt.visit_visible_row(row_idx, &mut |cell| {
             let col = usize::from(cell.col);
-            let cell_x = grid_x + (col as f64) * TERM_CELL_WIDTH;
+            let cell_x = grid_x + (col as f64) * cell_width;
             if cell_x >= grid_right {
                 return;
             }
@@ -1759,14 +2010,24 @@ fn append_vt_surface_grid(
             let is_hov = overlay
                 .hovered_link
                 .is_some_and(|h| h.contains_cell(vis_row_u16, cell.col));
-            let style = effective_cell_style(&cell, is_cur, is_hov, theme);
+            let is_sel = sel_col_bounds.is_some_and(|(c0, c1)| col >= c0 && col <= c1);
+            let disable_lig = cursor_split.is_some_and(|(s0, s1)| col >= s0 && col <= s1);
+            let style = effective_cell_style(
+                &cell,
+                is_cur,
+                is_hov,
+                is_sel,
+                sel_color,
+                disable_lig,
+                theme,
+            );
 
             let style_matches = active_run.as_ref().is_some_and(|run| {
                 run.style == style && run.hyperlink_uri.as_deref() == cell.hyperlink_uri
             });
             if !style_matches {
                 if let Some(prev) = active_run.take() {
-                    prev.flush(row_idx, row_y, grid_x, grid_right, scene, hit_rects);
+                    prev.flush(flush_ctx, scene, hit_rects);
                 }
                 if cell.width == 0 {
                     return;
@@ -1868,14 +2129,14 @@ fn append_vt_surface_grid(
             }
         });
         if let Some(prev) = active_run.take() {
-            prev.flush(row_idx, row_y, grid_x, grid_right, scene, hit_rects);
+            prev.flush(flush_ctx, scene, hit_rects);
         }
 
         if let Some(hov) = overlay.hovered_link {
             for &(seg_row, c0, c1) in &hov.segments {
                 if seg_row == vis_row_u16 && c0 <= c1 {
-                    let hx = grid_x + f64::from(c0) * TERM_CELL_WIDTH;
-                    let hw = (f64::from(u32::from(c1 - c0) + 1) * TERM_CELL_WIDTH)
+                    let hx = grid_x + f64::from(c0) * cell_width;
+                    let hw = (f64::from(u32::from(c1 - c0) + 1) * cell_width)
                         .min((grid_right - hx).max(0.0));
                     if hx < grid_right && hw > 0.0 {
                         scene.push_quad(
@@ -1883,7 +2144,7 @@ fn append_vt_surface_grid(
                                 format!("term_link_hover_{row_idx}_{c0}"),
                                 "decoration",
                                 hx,
-                                row_y + TERM_LINE_HEIGHT - 2.0,
+                                row_y + line_height - 2.0,
                                 hw,
                                 1.5,
                                 t.accent,
@@ -1895,7 +2156,7 @@ fn append_vt_surface_grid(
             }
         }
 
-        if let Some(abs_row) = vt.visible_row_to_abs(row_idx) {
+        if let Some(abs_row) = abs_row_opt {
             if overlay.search.open && !overlay.search.matches.is_empty() {
                 let start_idx = overlay
                     .search
@@ -1905,9 +2166,9 @@ fn append_vt_surface_grid(
                     if m.abs_row != abs_row {
                         break;
                     }
-                    let mx = grid_x + f64::from(m.start_col) * TERM_CELL_WIDTH;
+                    let mx = grid_x + f64::from(m.start_col) * cell_width;
                     let mw = (f64::from(u32::from(m.end_col.saturating_sub(m.start_col)) + 1)
-                        * TERM_CELL_WIDTH)
+                        * cell_width)
                         .min((grid_right - mx).max(0.0));
                     if mx < grid_right && mw > 0.0 {
                         let is_active = active_match == Some(*m);
@@ -1921,7 +2182,7 @@ fn append_vt_surface_grid(
                             mx,
                             row_y,
                             mw,
-                            TERM_LINE_HEIGHT,
+                            line_height,
                             if is_active {
                                 active_match_color
                             } else {
@@ -1937,67 +2198,39 @@ fn append_vt_surface_grid(
                 }
             }
 
-            if let Some(sel) = overlay.selection {
-                let col_bounds = if overlay.selection_mode == SelectionMode::Block {
-                    let r0 = sel.anchor.0.min(sel.focus.0);
-                    let r1 = sel.anchor.0.max(sel.focus.0);
-                    if abs_row >= r0 && abs_row <= r1 {
-                        let c0 = usize::from(sel.anchor.1.min(sel.focus.1));
-                        let c1 = usize::from(sel.anchor.1.max(sel.focus.1));
-                        Some((c0, c1))
-                    } else {
-                        None
-                    }
-                } else {
-                    let ((s_row, s_col), (e_row, e_col)) = sel.normalized();
-                    if abs_row >= s_row && abs_row <= e_row {
-                        let c0 = if abs_row == s_row {
-                            usize::from(s_col)
-                        } else {
-                            0
-                        };
-                        let c1 = if abs_row == e_row {
-                            usize::from(e_col)
-                        } else {
-                            usize::from(vt.cols()).saturating_sub(1)
-                        };
-                        Some((c0, c1))
-                    } else {
-                        None
-                    }
-                };
-                if let Some((c0, c1)) = col_bounds {
-                    if c0 <= c1 {
-                        let sel_x = grid_x + (c0 as f64) * TERM_CELL_WIDTH;
-                        let sel_w = (((c1 - c0 + 1) as f64) * TERM_CELL_WIDTH)
-                            .min((grid_right - sel_x).max(0.0));
-                        if sel_x < grid_right && sel_w > 0.0 {
-                            scene.push_quad(
-                                SceneQuad::new(
-                                    format!("terminal_sel_{row_idx}"),
-                                    "decoration",
-                                    sel_x,
-                                    row_y,
-                                    sel_w,
-                                    TERM_LINE_HEIGHT,
-                                    sel_color,
-                                )
-                                .with_z_layer(Z_PANEL),
-                            );
-                        }
+            if let Some((c0, c1)) = sel_col_bounds {
+                if c0 <= c1 {
+                    let sel_x = grid_x + (c0 as f64) * cell_width;
+                    let sel_w = (((c1 - c0 + 1) as f64) * cell_width)
+                        .min((grid_right - sel_x).max(0.0));
+                    if sel_x < grid_right && sel_w > 0.0 {
+                        scene.push_quad(
+                            SceneQuad::new(
+                                format!("terminal_sel_{row_idx}"),
+                                "decoration",
+                                sel_x,
+                                row_y,
+                                sel_w,
+                                line_height,
+                                sel_color,
+                            )
+                            .with_z_layer(Z_PANEL),
+                        );
                     }
                 }
             }
         }
 
         if is_cursor_row {
-            let cx = grid_x + (cursor_col_idx as f64) * TERM_CELL_WIDTH;
+            let cx = grid_x + (cursor_col_idx as f64) * cell_width;
             push_cursor_quad(
                 scene,
                 CursorRenderParams {
                     cursor_x: cx,
                     cursor_y: row_y,
                     cursor_cols: if cursor_is_wide { 2.0 } else { 1.0 },
+                    cell_width,
+                    line_height,
                     grid_right,
                     grid_bottom,
                     accent: t.accent,
@@ -2009,8 +2242,8 @@ fn append_vt_surface_grid(
         // Render inline IME preedit even when a TUI hides the hardware cursor (`?25l`).
         if live_cursor && row_idx == usize::from(cur_row) {
             if let Some(preedit) = overlay.ime_preedit {
-                let cx = grid_x + (cursor_col_idx as f64) * TERM_CELL_WIDTH;
-                append_ime_preedit(scene, preedit, cx, row_y, grid_right, theme);
+                let cx = grid_x + (cursor_col_idx as f64) * cell_width;
+                append_ime_preedit(scene, preedit, cx, row_y, grid_right, metrics, theme);
             }
         }
     }
@@ -2026,20 +2259,21 @@ fn append_ime_preedit(
     cursor_x: f64,
     cursor_y: f64,
     grid_right: f64,
+    metrics: TerminalCellMetrics,
     theme: &ResolvedTheme,
 ) {
     if preedit.is_empty() {
         return;
     }
     let avail_w = (grid_right - cursor_x).max(0.0);
-    if avail_w < TERM_CELL_WIDTH {
+    if avail_w < metrics.cell_width {
         return;
     }
     let est_cols: usize = preedit
         .chars()
         .map(|c| if c.is_ascii() { 1 } else { 2 })
         .sum();
-    let box_w = ((est_cols.max(1) as f64) * TERM_CELL_WIDTH).min(avail_w);
+    let box_w = ((est_cols.max(1) as f64) * metrics.cell_width).min(avail_w);
     let t = &theme.tokens;
     scene.push_quad(
         SceneQuad::new(
@@ -2048,21 +2282,21 @@ fn append_ime_preedit(
             cursor_x,
             cursor_y,
             box_w,
-            TERM_LINE_HEIGHT,
+            metrics.line_height,
             t.panel_2,
         )
         .with_border(t.accent, 1.0)
         .with_z_layer(Z_PANEL + 1),
     );
-    let style = CellGridStyle::new(TERM_CELL_WIDTH as f32)
+    let style = CellGridStyle::new(metrics.cell_width as f32)
         .with_underline_style(UnderlineStyle::Single)
         .with_underline_color(Some(t.accent));
     scene.push_text(
         SceneText::cell_grid(
             "term_ime_preedit_text",
-            Rect::new(cursor_x, cursor_y, box_w, TERM_LINE_HEIGHT),
+            Rect::new(cursor_x, cursor_y, box_w, metrics.line_height),
             preedit.to_owned(),
-            TERM_FONT_SIZE,
+            metrics.font_size,
             false,
             t.text,
             style,

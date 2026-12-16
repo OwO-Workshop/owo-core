@@ -1010,3 +1010,210 @@ fn metal_renderer_zero_stalls_over_2500_unicode_cjk_emoji_and_ring_buffers() -> 
 
     Ok(())
 }
+
+#[test]
+fn gamma_corrected_text_blending_boosts_dark_mode_and_preserves_metal_cpu_parity() -> TestResult {
+    use owo_mux::render_target::{gamma_correct_text_mask, CellGridStyle};
+
+    // Endpoints stay exact (zero background bleed, exact solid strokes).
+    assert_eq!(gamma_correct_text_mask(0.0, ColorRgba::rgb(255, 255, 255)), 0.0);
+    assert_eq!(gamma_correct_text_mask(1.0, ColorRgba::rgb(255, 255, 255)), 1.0);
+    assert_eq!(gamma_correct_text_mask(0.0, ColorRgba::rgb(0, 0, 0)), 0.0);
+    assert_eq!(gamma_correct_text_mask(1.0, ColorRgba::rgb(0, 0, 0)), 1.0);
+
+    // Light text on dark boosts mid-coverage stems; dark text on light avoids over-thickening.
+    let light_mid = gamma_correct_text_mask(0.5, ColorRgba::rgb(245, 248, 255));
+    let dark_mid = gamma_correct_text_mask(0.5, ColorRgba::rgb(16, 20, 28));
+    assert!(
+        light_mid > 0.62 && light_mid < 0.76,
+        "light-on-dark gamma-1.8 mid coverage should be ~0.68, got {light_mid:.3}"
+    );
+    assert!(
+        dark_mid > 0.24 && dark_mid < 0.38,
+        "dark-on-light gamma-1.8 mid coverage should be ~0.32, got {dark_mid:.3}"
+    );
+
+    let mut gpu = MetalSceneRenderer::new()?;
+    let mut cpu = SceneRasterTarget::new()?;
+
+    // Verify both dark-mode and light-mode scenes achieve tight Metal vs CPU parity.
+    for (label, bg, fg) in [
+        ("dark", ColorRgba::rgb(13, 17, 23), ColorRgba::rgb(230, 237, 243)),
+        ("light", ColorRgba::rgb(248, 250, 252), ColorRgba::rgb(15, 23, 42)),
+    ] {
+        let mut scene = RenderScene::new(360, 72, 2.0, bg, "clean-studio", DisplayMode::Boring);
+        scene.push_text(SceneText::cell_grid(
+            "gamma_sample",
+            Rect::new(16.0, 16.0, 328.0, 21.0),
+            "fn main() -> Result<(), Error> { a != b }",
+            13.0,
+            false,
+            fg,
+            CellGridStyle::new(8.0),
+        ));
+        let (gpu_frame, _) = gpu.render_to_offscreen_texture(&scene)?;
+        let cpu_frame = cpu.render_frame(&scene)?;
+        let mad = mean_abs_channel_diff(&gpu_frame.rgba_pixels, &cpu_frame.rgba_pixels);
+        assert!(
+            mad <= 2.5,
+            "{label}-mode gamma-corrected text parity drifted: MAD={mad:.3}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn cursor_blink_dec_12_and_selection_foreground_contrast() -> TestResult {
+    use owo_mux::render_target::wcag_contrast_ratio;
+    use owo_mux::terminal_surface::TerminalSurface;
+
+    let mut shell = BoringShell::new();
+    shell.set_buddy_installed(false);
+    shell.set_display_mode(DisplayMode::Boring);
+    // Focus terminal viewport and enable DEC ?12h blinking cursor.
+    shell.terminal_mut().screen_mut().feed_bytes(b"\x1b[?12hhello world");
+    assert!(
+        shell.terminal().screen().cursor_state().blinking,
+        "DEC ?12h must set CursorState.blinking = true"
+    );
+    assert!(
+        shell.has_blinking_terminal_cursor(),
+        "focused live terminal with DEC ?12h must report blinking cursor for FramePacer"
+    );
+
+    // Deterministic Clock blink: visible at t=0, hidden at t=500ms, visible again at t=1000ms.
+    let (scene_on_0, _) = shell.build_scene(DEFAULT_CAPTURE_WIDTH, DEFAULT_CAPTURE_HEIGHT, 2.0, 0)?;
+    let (scene_off_500, _) =
+        shell.build_scene(DEFAULT_CAPTURE_WIDTH, DEFAULT_CAPTURE_HEIGHT, 2.0, 500)?;
+    let (scene_on_1000, _) =
+        shell.build_scene(DEFAULT_CAPTURE_WIDTH, DEFAULT_CAPTURE_HEIGHT, 2.0, 1000)?;
+    assert!(
+        scene_on_0.quads.iter().any(|q| q.id == "terminal_cursor"),
+        "blinking cursor must be visible at t=0ms"
+    );
+    assert!(
+        !scene_off_500.quads.iter().any(|q| q.id == "terminal_cursor"),
+        "blinking cursor must hide during off-phase at t=500ms"
+    );
+    assert!(
+        scene_on_1000.quads.iter().any(|q| q.id == "terminal_cursor"),
+        "blinking cursor must reappear at t=1000ms"
+    );
+
+    // Recent typing/PTY activity holds the blinking cursor steady for 500 ms before hiding.
+    shell.record_cursor_activity(450);
+    let (scene_active_500, _) =
+        shell.build_scene(DEFAULT_CAPTURE_WIDTH, DEFAULT_CAPTURE_HEIGHT, 2.0, 500)?;
+    let (scene_idle_950, _) =
+        shell.build_scene(DEFAULT_CAPTURE_WIDTH, DEFAULT_CAPTURE_HEIGHT, 2.0, 950)?;
+    assert!(
+        scene_active_500
+            .quads
+            .iter()
+            .any(|q| q.id == "terminal_cursor"),
+        "recent cursor activity at t=450ms must keep cursor steadily visible at t=500ms"
+    );
+    assert!(
+        !scene_idle_950
+            .quads
+            .iter()
+            .any(|q| q.id == "terminal_cursor"),
+        "blinking cursor must hide 500ms after last activity (t=950ms)"
+    );
+
+    // Window blur stops 2 Hz blink wakeups so unfocused windows never spin at idle.
+    let _ = shell.on_window_blur();
+    assert!(
+        !shell.has_blinking_terminal_cursor(),
+        "unfocused window must disable cursor blink wakeups"
+    );
+    let _ = shell.on_window_focus();
+    assert!(
+        shell.has_blinking_terminal_cursor(),
+        "refocused window with DEC ?12h must resume cursor blink"
+    );
+
+    // Reduce motion disables blink wakeups and keeps cursor steady.
+    shell.set_reduce_motion(true, 1000);
+    assert!(
+        !shell.has_blinking_terminal_cursor(),
+        "display.reduce_motion must suppress cursor blink wakeups"
+    );
+    let (scene_rm_500, _) =
+        shell.build_scene(DEFAULT_CAPTURE_WIDTH, DEFAULT_CAPTURE_HEIGHT, 2.0, 500)?;
+    assert!(
+        scene_rm_500.quads.iter().any(|q| q.id == "terminal_cursor"),
+        "reduce_motion must keep cursor steadily visible at t=500ms"
+    );
+    shell.set_reduce_motion(false, 1000);
+
+    // DEC ?12l turns off cursor blinking -> zero idle wakeups & steady cursor at t=500ms.
+    shell.terminal_mut().screen_mut().feed_bytes(b"\x1b[?12l");
+    assert!(!shell.terminal().screen().cursor_state().blinking);
+    assert!(!shell.has_blinking_terminal_cursor());
+    let (scene_steady_500, _) =
+        shell.build_scene(DEFAULT_CAPTURE_WIDTH, DEFAULT_CAPTURE_HEIGHT, 2.0, 500)?;
+    assert!(
+        scene_steady_500
+            .quads
+            .iter()
+            .any(|q| q.id == "terminal_cursor"),
+        "DEC ?12l steady cursor must stay visible at t=500ms"
+    );
+
+    // Selection foreground contrast across default dark, mid-gray rgb(138,138,138), and teal rgb(0,180,160) backgrounds.
+    let cases: &[(&str, &[u8], Option<ColorRgba>)] = &[
+        (
+            "SELECTED_CYAN",
+            b"\x1b[2J\x1b[1;1H\x1b[38;2;56;189;248mSELECTED_CYAN\x1b[0m",
+            None,
+        ),
+        (
+            "MIDGRAY_CELL",
+            b"\x1b[2J\x1b[1;1H\x1b[38;2;138;138;138;48;2;138;138;138mMIDGRAY_CELL\x1b[0m",
+            Some(ColorRgba::rgb(138, 138, 138)),
+        ),
+        (
+            "TEAL_CELL",
+            b"\x1b[2J\x1b[1;1H\x1b[38;2;0;180;160;48;2;0;180;160mTEAL_CELL\x1b[0m",
+            Some(ColorRgba::rgb(0, 180, 160)),
+        ),
+    ];
+    for &(marker, seq, explicit_bg) in cases {
+        shell.terminal_mut().screen_mut().feed_bytes(seq);
+        let _ = shell.terminal_mut().surface_mut().select_all();
+        let (sel_scene, _) =
+            shell.build_scene(DEFAULT_CAPTURE_WIDTH, DEFAULT_CAPTURE_HEIGHT, 2.0, 0)?;
+        let sel_quad = sel_scene
+            .quads
+            .iter()
+            .find(|q| q.id == "terminal_sel_0")
+            .ok_or("missing terminal_sel_0 quad")?;
+        let sel_text = sel_scene
+            .texts
+            .iter()
+            .find(|t| t.display_text().contains(marker))
+            .ok_or("missing selected marker text run")?;
+        let bg_base = explicit_bg.unwrap_or_else(|| {
+            sel_scene
+                .quads
+                .iter()
+                .find(|q| q.id == "terminal_main_frame")
+                .map_or(ColorRgba::rgb(13, 17, 23), |q| q.color)
+        });
+        let sa = f64::from(sel_quad.color.a) / 255.0;
+        let blended_bg = ColorRgba::rgb(
+            (f64::from(sel_quad.color.r) * sa + f64::from(bg_base.r) * (1.0 - sa)).round() as u8,
+            (f64::from(sel_quad.color.g) * sa + f64::from(bg_base.g) * (1.0 - sa)).round() as u8,
+            (f64::from(sel_quad.color.b) * sa + f64::from(bg_base.b) * (1.0 - sa)).round() as u8,
+        );
+        let ratio = wcag_contrast_ratio(sel_text.color, blended_bg);
+        assert!(
+            ratio >= 4.5,
+            "{marker}: selected fg {:?} over selection bg {:?} must meet WCAG AA >= 4.5 (got {ratio:.2})",
+            sel_text.color,
+            blended_bg
+        );
+    }
+    Ok(())
+}
