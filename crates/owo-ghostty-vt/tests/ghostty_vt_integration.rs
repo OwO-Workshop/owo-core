@@ -491,6 +491,14 @@ fn osc_8_133_7501_21337_and_9_4_progress() -> Result<(), Box<dyn std::error::Err
     )));
 
     // Select command output via selection.h (row 2 is "output line 1").
+    assert_eq!(
+        term.row_semantic_prompt_at_abs(1),
+        owo_ghostty_vt::RowSemanticPrompt::Prompt
+    );
+    assert_eq!(
+        term.row_semantic_prompt_at_abs(2),
+        owo_ghostty_vt::RowSemanticPrompt::None
+    );
     let output_sel = term
         .select_command_output(GridPoint::active(0, 2))?
         .ok_or("expected OSC 133 command output selection")?;

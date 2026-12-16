@@ -79,7 +79,7 @@ use crate::terminal_pane::{
     TelemetryStripData, TerminalError, TerminalMouseAction, TerminalMouseButton,
 };
 use crate::terminal_surface::{SurfaceScrollAction, TerminalSurface};
-use crate::terminal_vt::TermModes;
+use crate::terminal_vt::{PromptJumpDirection, PromptJumpResult, TermModes};
 use crate::text_editor::{
     append_text_editor_visuals, format_dropped_payload, text_editor_point_to_visual,
     DroppedPayload, FormattedDrop, TextEditor, TextEditorRenderSpec,
@@ -1314,6 +1314,14 @@ pub(crate) enum SessionIntent {
     Next,
     Previous,
     Select(String),
+    PromptJump {
+        direction: PromptJumpDirection,
+        session: Option<String>,
+    },
+    SelectOutput {
+        row: Option<usize>,
+        session: Option<String>,
+    },
 }
 
 /// Native macOS cursor shape resolved from current shell/terminal hover state (`#350`).
@@ -1369,6 +1377,7 @@ pub struct BoringShell {
     synced_pty_dims: HashMap<String, (u16, u16)>,
     pending_hyperlink_open: Option<crate::terminal_link::Activation>,
     link_press: Option<crate::terminal_link::Activation>,
+    output_select_press: bool,
     last_hit_rects: Vec<LayoutRect>,
     last_hit_rects_fingerprint: Option<u64>,
     hit_rect_rebuilds: u64,
@@ -1540,6 +1549,7 @@ impl BoringShell {
             synced_pty_dims: HashMap::new(),
             pending_hyperlink_open: None,
             link_press: None,
+            output_select_press: false,
             last_hit_rects: Vec::new(),
             last_hit_rects_fingerprint: None,
             hit_rect_rebuilds: 0,
@@ -1679,6 +1689,7 @@ impl BoringShell {
             synced_pty_dims: HashMap::new(),
             pending_hyperlink_open: None,
             link_press: None,
+            output_select_press: false,
             last_hit_rects: Vec::new(),
             last_hit_rects_fingerprint: None,
             hit_rect_rebuilds: 0,
@@ -2382,6 +2393,7 @@ impl BoringShell {
         self.terminal_mouse_button_down.is_some()
             || self.terminal.surface().is_selecting()
             || self.link_press.is_some()
+            || self.output_select_press
     }
 
     /// Exact logical cursor rectangle inside the active terminal viewport for IME candidate placement.
@@ -3308,6 +3320,7 @@ impl BoringShell {
         self.last_terminal_mouse_cell = None;
         self.link_press = None;
         self.pending_hyperlink_open = None;
+        self.output_select_press = false;
         self.terminal.surface_mut().reset_transient_gestures();
         if self.file_drag_hover {
             self.file_drag_hover = false;
@@ -11080,6 +11093,7 @@ impl BoringShell {
                 self.focused_id.clone_from(&hit);
                 self.helper_selecting = false;
                 self.terminal_mouse_button_down = None;
+                self.output_select_press = false;
 
                 let over_term_vp = hit.as_deref().is_some_and(|tid| {
                     matches!(tid, "terminal_viewport" | "terminal_pane")
@@ -11101,7 +11115,24 @@ impl BoringShell {
                 } else {
                     None
                 };
-                if over_term_vp
+                if is_primary
+                    && self.cmd_held()
+                    && self.shift_held
+                    && over_term_vp
+                    && !self.any_overlay_open()
+                {
+                    let _ = self.left_rail.cancel_inline_edit();
+                    self.terminal.surface_mut().handle_pointer_up();
+                    self.focused_id = Some("terminal_viewport".to_owned());
+                    self.output_select_press = true;
+                    let pane = self.terminal_pane_rect((logical_width, logical_height));
+                    if let Some((vis_row, _col)) =
+                        self.terminal.viewport_point_to_grid_cell(pane, pt)
+                    {
+                        let _ = self.request_select_output(Some(usize::from(vis_row)));
+                        action = format!("pointer_down:select_output:{vis_row}");
+                    }
+                } else if over_term_vp
                     && !(is_primary && self.shift_held)
                     && self.link_press.is_none()
                     && !self.any_overlay_open()
@@ -11347,6 +11378,7 @@ impl BoringShell {
                 self.helper_selecting = false;
                 self.session_picker_name_selecting = false;
                 self.pending_hyperlink_open = None;
+                self.output_select_press = false;
                 let pressed = self.link_press.take();
                 if let Some(ref start) = pressed {
                     let pane = self.terminal_pane_rect((logical_width, logical_height));
@@ -11929,6 +11961,56 @@ impl BoringShell {
         true
     }
 
+    pub(crate) fn prompt_jump(&mut self, direction: PromptJumpDirection) -> PromptJumpResult {
+        self.terminal.surface_mut().prompt_jump(direction)
+    }
+
+    pub(crate) fn select_command_output(&mut self, vis_row: Option<usize>) -> Option<String> {
+        self.terminal.surface_mut().select_command_output(vis_row)
+    }
+
+    fn request_prompt_jump(&mut self, direction: PromptJumpDirection) -> bool {
+        let session = self.left_rail.active_session_id().to_owned();
+        match &self.session_control {
+            SessionControl::Fixture => self.prompt_jump(direction).jumped,
+            SessionControl::Offline => {
+                eprintln!("OwO Control unavailable. Prompt jump unchanged.");
+                false
+            }
+            SessionControl::AutoRepeat => false,
+            SessionControl::Connected(sender) => sender
+                .try_send((
+                    std::time::Instant::now(),
+                    SessionIntent::PromptJump {
+                        direction,
+                        session: (!session.is_empty()).then_some(session),
+                    },
+                ))
+                .is_ok(),
+        }
+    }
+
+    fn request_select_output(&mut self, row: Option<usize>) -> bool {
+        let session = self.left_rail.active_session_id().to_owned();
+        match &self.session_control {
+            SessionControl::Fixture => self.select_command_output(row).is_some(),
+            SessionControl::Offline => {
+                eprintln!("OwO Control unavailable. Output selection unchanged.");
+                false
+            }
+            SessionControl::AutoRepeat => false,
+            SessionControl::Connected(sender) => sender
+                .try_send((
+                    std::time::Instant::now(),
+                    SessionIntent::SelectOutput {
+                        row,
+                        session: (!session.is_empty()).then_some(session),
+                    },
+                ))
+                .is_ok(),
+        }
+    }
+
     fn request_selection(&mut self, intent: SessionIntent) -> bool {
         match &self.session_control {
             SessionControl::Fixture => {
@@ -11936,6 +12018,12 @@ impl BoringShell {
                     SessionIntent::Next => self.cycle_session(1).is_some(),
                     SessionIntent::Previous => self.cycle_session(-1).is_some(),
                     SessionIntent::Select(id) => self.select_session(&id),
+                    SessionIntent::PromptJump { direction, .. } => {
+                        self.prompt_jump(direction).jumped
+                    }
+                    SessionIntent::SelectOutput { row, .. } => {
+                        self.select_command_output(row).is_some()
+                    }
                 }
             }
             SessionControl::Offline => {}
@@ -12006,6 +12094,7 @@ impl BoringShell {
         if self.terminal.session_id() != active {
             self.link_press = None;
             self.pending_hyperlink_open = None;
+            self.output_select_press = false;
         }
         if active.is_empty() {
             self.terminal.surface_mut().reset_transient_gestures();
@@ -12974,6 +13063,10 @@ impl BoringShell {
                     && self.left_rail.inline_edit().is_none()
                     && !self.is_terminal_search_open() =>
                 {
+                    if has_shift {
+                        let _ = self.request_select_output(None);
+                        return "chord:cmd+shift+a->select_output".to_owned();
+                    }
                     let _ = self.terminal.surface_mut().select_all();
                     return "chord:cmd+a->terminal_select_all".to_owned();
                 }
@@ -13038,6 +13131,21 @@ impl BoringShell {
                             self.helper_focused_chip = None;
                             return action;
                         }
+                    }
+                    if has_shift
+                        && matches!(dir, "up" | "down")
+                        && self.terminal_viewport_focused()
+                    {
+                        let direction = if dir == "up" {
+                            PromptJumpDirection::Prev
+                        } else {
+                            PromptJumpDirection::Next
+                        };
+                        let _ = self.request_prompt_jump(direction);
+                        return format!(
+                            "chord:cmd+shift+{dir}->prompt_jump:{}",
+                            direction.as_str()
+                        );
                     }
                     let is_dbl = self.record_arrow_double_tap(dir, true, now_ms);
                     self.flash_keycap_tap(
@@ -14836,6 +14944,16 @@ impl BoringShell {
         self.set_focused_panel(None);
         let _ = self.left_rail.cancel_inline_edit();
         self.focused_id = Some("terminal_viewport".to_owned());
+        if self.output_select_press {
+            return format!("click:{target_id}:select_output");
+        }
+        if !self.any_overlay_open() && self.cmd_held() && self.shift_held {
+            let pane = self.terminal_pane_rect(viewport);
+            if let Some((vis_row, _col)) = self.terminal.viewport_point_to_grid_cell(pane, pt) {
+                let _ = self.request_select_output(Some(usize::from(vis_row)));
+            }
+            return format!("click:{target_id}:select_output");
+        }
         let pty_mouse_active = self.terminal.is_attached()
             && !self.shift_held
             && self.terminal.screen().mouse_reporting_enabled();
@@ -15093,8 +15211,21 @@ impl BoringShell {
             self.set_focused_panel(None);
             let _ = self.left_rail.cancel_inline_edit();
             self.focused_id = Some("terminal_viewport".to_owned());
+            if self.output_select_press {
+                return format!("click:{other}:select_output");
+            }
+            if !self.any_overlay_open() && self.cmd_held() && self.shift_held {
+                if let Some(row) = other
+                    .strip_prefix("term_link_")
+                    .and_then(|id| id.split_once('_'))
+                    .and_then(|(row, _)| row.parse::<usize>().ok())
+                {
+                    let _ = self.request_select_output(Some(row));
+                }
+                return format!("click:{other}:select_output");
+            }
             // Links require Cmd+Click (not plain left-click), matching Ghostty/iTerm2.
-            if self.link_press.is_none() && self.cmd_held() {
+            if self.link_press.is_none() && self.cmd_held() && !self.shift_held {
                 if let Some(link) = other
                     .strip_prefix("term_link_")
                     .and_then(|id| id.split_once('_'))

@@ -14,8 +14,8 @@ use owo_ctl::agent_profile::{parse_osc_agent_payload, AgentActivitySignal};
 use crate::kitty_graphics::{KittyGraphics, KittySandboxStatus};
 use crate::osc::{
     parse_osc7_cwd, DesktopNotification, ProgramStatus, ProgramStatusKind, ProgramStatusState,
-    ProgressReport, ProgressState, SemanticPromptEvent, SemanticPromptKind, SemanticPromptStyle,
-    MAX_OSC_PAYLOAD_BYTES,
+    ProgressReport, ProgressState, RowSemanticPrompt, SemanticPromptEvent, SemanticPromptKind,
+    SemanticPromptStyle, MAX_OSC_PAYLOAD_BYTES,
 };
 use crate::render_state::{
     cell_width_from_raw, decode_cell_attrs, read_graphemes_with, read_validated_hyperlink,
@@ -991,32 +991,31 @@ impl GhosttyTerminal {
         if self.in_alt() {
             return Ok(());
         }
-        self.clear_scrollback()?;
-
         let at_ground = self
             .get_val::<bool>(sys::GHOSTTY_TERMINAL_DATA_VT_GROUND)
             .unwrap_or(true);
-        let prev_replay = {
+        let (prev_replay, rows) = {
             let cb = self.cb_mut();
             let prev = cb.replay_mode;
             cb.replay_mode = true;
-            prev
+            (prev, cb.rows)
         };
 
-        let clear_seq: &[u8] = if at_ground {
-            b"\x1b[?6l\x1b[r\x1b[2J\x1b[H"
-        } else {
-            b"\x18\x1b[?6l\x1b[r\x1b[2J\x1b[H"
-        };
+        // End any open OSC 133 prompt/input state and scroll active rows into scrollback before
+        // clearing scrollback so stale `row.semantic_prompt` flags never linger after Cmd+Opt+K.
+        let prefix = if at_ground { "" } else { "\x18" };
+        let clear_seq = format!("{prefix}\x1b[?6l\x1b[r\x1b]133;D\x07\x1b[{rows}S\x1b[2J\x1b[H");
         // SAFETY: `self.raw` is live; no `CallbackState` ref held across FFI; `replay_mode` suppresses side effects.
-        unsafe { sys::ghostty_terminal_vt_write(self.raw, clear_seq.as_ptr(), clear_seq.len()) };
+        unsafe {
+            sys::ghostty_terminal_vt_write(self.raw, clear_seq.as_ptr(), clear_seq.len())
+        };
 
-        let rows = {
+        {
             let cb = self.cb_mut();
             cb.replay_mode = prev_replay;
             cb.pending_events.clear();
-            cb.rows
-        };
+        }
+        self.clear_scrollback()?;
         self.csi_observer.state = VtParseState::Ground;
         self.csi_observer.primary_scroll_region = (0, rows.saturating_sub(1));
         self.refresh_primary_scrollback_stats();
@@ -1194,6 +1193,43 @@ impl GhosttyTerminal {
             self.get_val::<usize>(sys::GHOSTTY_TERMINAL_DATA_TOTAL_ROWS)
                 .unwrap_or_else(|| usize::from(self.cb().rows))
         }
+    }
+
+    /// Returns the reflow-safe `OSC 133` semantic prompt state for absolute row `abs_row`.
+    #[must_use]
+    pub fn row_semantic_prompt_at_abs(&self, abs_row: usize) -> RowSemanticPrompt {
+        if self.in_alt() || abs_row >= self.total_row_count() {
+            return RowSemanticPrompt::None;
+        }
+        let Ok(row_u32) = u32::try_from(abs_row) else {
+            return RowSemanticPrompt::None;
+        };
+        let mut gref = sys::GhosttyGridRef::default();
+        let pt = sys::GhosttyPoint::new(sys::GHOSTTY_POINT_TAG_SCREEN, 0, row_u32);
+        // SAFETY: `self.raw` is live; `gref` does not outlive this call.
+        if unsafe { sys::ghostty_terminal_grid_ref(self.raw, pt, &mut gref) }
+            != sys::GHOSTTY_SUCCESS
+        {
+            return RowSemanticPrompt::None;
+        }
+        let mut row: sys::GhosttyRow = 0;
+        // SAFETY: `gref` is valid for `self.raw`.
+        if unsafe { sys::ghostty_grid_ref_row(&gref, &mut row) } != sys::GHOSTTY_SUCCESS {
+            return RowSemanticPrompt::None;
+        }
+        let mut raw: sys::GhosttyRowSemanticPrompt = sys::GHOSTTY_ROW_SEMANTIC_NONE;
+        // SAFETY: `GHOSTTY_ROW_DATA_SEMANTIC_PROMPT` writes `GhosttyRowSemanticPrompt` (`c_int`).
+        if unsafe {
+            sys::ghostty_row_get(
+                row,
+                sys::GHOSTTY_ROW_DATA_SEMANTIC_PROMPT,
+                (&raw mut raw).cast::<c_void>(),
+            )
+        } != sys::GHOSTTY_SUCCESS
+        {
+            return RowSemanticPrompt::None;
+        }
+        RowSemanticPrompt::from_raw(raw)
     }
 
     /// Returns the validated OSC-8 hyperlink at absolute row `abs_row` and column `col`.

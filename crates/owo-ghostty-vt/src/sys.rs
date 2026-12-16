@@ -238,9 +238,15 @@ pub const GHOSTTY_CELL_DATA_HAS_HYPERLINK: GhosttyCellData = 7;
 pub const GHOSTTY_CELL_DATA_COLOR_PALETTE: GhosttyCellData = 10;
 pub const GHOSTTY_CELL_DATA_COLOR_RGB: GhosttyCellData = 11;
 
+pub type GhosttyRowSemanticPrompt = c_int;
+pub const GHOSTTY_ROW_SEMANTIC_NONE: GhosttyRowSemanticPrompt = 0;
+pub const GHOSTTY_ROW_SEMANTIC_PROMPT: GhosttyRowSemanticPrompt = 1;
+pub const GHOSTTY_ROW_SEMANTIC_PROMPT_CONTINUATION: GhosttyRowSemanticPrompt = 2;
+
 pub type GhosttyRowData = c_int;
 pub const GHOSTTY_ROW_DATA_WRAP: GhosttyRowData = 1;
 pub const GHOSTTY_ROW_DATA_HYPERLINK: GhosttyRowData = 5;
+pub const GHOSTTY_ROW_DATA_SEMANTIC_PROMPT: GhosttyRowData = 6;
 
 // ---- Modes ----
 

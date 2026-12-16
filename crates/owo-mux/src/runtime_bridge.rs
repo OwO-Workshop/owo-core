@@ -4391,6 +4391,10 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             "pty_attached".into(),
             Value::Bool(self.shell.terminal().is_attached()),
         );
+        out.insert(
+            "terminal_scroll_offset".into(),
+            json!(self.shell.terminal().screen().scroll_offset()),
+        );
         // A late background stream attachment must never become the status of the active pane.
         let active = self.shell.left_rail().active_session_id();
         out.insert(
@@ -4632,6 +4636,44 @@ pub fn build_mux_ability_manifest() -> AbilityManifest {
                 RiskTier::Write,
                 false,
             ),
+            {
+                let mut spec = cmd(
+                    "prompt_jump",
+                    "Jump viewport to the previous or next OSC 133 semantic prompt.",
+                    RiskTier::Write,
+                    false,
+                );
+                spec.input_schema.insert(
+                    "properties".into(),
+                    json!({
+                        "direction": {"type": "string", "enum": ["prev", "next"]},
+                        "session": {"type": "string", "minLength": 1}
+                    }),
+                );
+                spec.input_schema
+                    .insert("required".into(), json!(["direction"]));
+                spec.input_schema
+                    .insert("additionalProperties".into(), json!(false));
+                spec
+            },
+            {
+                let mut spec = cmd(
+                    "select_output",
+                    "Select OSC 133 command output for a viewport row or latest command. No clipboard access.",
+                    RiskTier::Write,
+                    true,
+                );
+                spec.input_schema.insert(
+                    "properties".into(),
+                    json!({
+                        "row": {"type": "integer", "minimum": 0},
+                        "session": {"type": "string", "minLength": 1}
+                    }),
+                );
+                spec.input_schema
+                    .insert("additionalProperties".into(), json!(false));
+                spec
+            },
         ],
         events: Vec::new(),
         surfaces: vec![SurfaceSpec {
@@ -4966,6 +5008,24 @@ fn start_session_client(
                     SessionIntent::Next => ("session_next", json!({})),
                     SessionIntent::Previous => ("session_prev", json!({})),
                     SessionIntent::Select(id) => ("session_select", json!({"session_id":id})),
+                    SessionIntent::PromptJump { direction, session } => {
+                        let mut map =
+                            Map::from_iter([("direction".into(), json!(direction.as_str()))]);
+                        if let Some(sid) = session {
+                            map.insert("session".into(), Value::String(sid));
+                        }
+                        ("prompt_jump", Value::Object(map))
+                    }
+                    SessionIntent::SelectOutput { row, session } => {
+                        let mut map = Map::new();
+                        if let Some(r) = row {
+                            map.insert("row".into(), json!(r));
+                        }
+                        if let Some(sid) = session {
+                            map.insert("session".into(), Value::String(sid));
+                        }
+                        ("select_output", Value::Object(map))
+                    }
                 };
                 // Keep click/key order, discard expired gestures and never retry a relative switch.
                 let result = connect_config_client(&socket, "mux-session-selection").and_then(
@@ -9147,6 +9207,116 @@ fn handle_mux_service_call<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
                 "ticket_modal_open".into(),
                 Value::Bool(outcome.ticket_modal_open),
             );
+            Ok(out)
+        }
+        "prompt_jump" => {
+            if deadline_unix_ms.is_some_and(|deadline| current_unix_ms() >= deadline) {
+                return Err((ErrorCode::Timeout, "Prompt jump expired".into()));
+            }
+            let invalid = || {
+                (
+                    ErrorCode::InvalidParams,
+                    "Expected direction ('prev' or 'next') and optional session".to_owned(),
+                )
+            };
+            let args = arguments.ok_or_else(invalid)?;
+            if args
+                .keys()
+                .any(|k| !matches!(k.as_str(), "direction" | "session"))
+            {
+                return Err(invalid());
+            }
+            let dir_str = args
+                .get("direction")
+                .and_then(Value::as_str)
+                .ok_or_else(invalid)?;
+            let direction = crate::terminal_vt::PromptJumpDirection::parse(dir_str)
+                .ok_or_else(invalid)?;
+            let shell = guard.shell_mut();
+            if let Some(session_val) = args.get("session") {
+                let session = session_val
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(invalid)?;
+                if !shell.terminal_text_target(session) {
+                    return Err((
+                        ErrorCode::InvalidParams,
+                        "terminal focus changed".to_owned(),
+                    ));
+                }
+            } else if !shell.terminal_viewport_focused() {
+                return Err((
+                    ErrorCode::InvalidParams,
+                    "terminal viewport not focused".to_owned(),
+                ));
+            }
+            let res = shell.prompt_jump(direction);
+            let mut out = Map::new();
+            out.insert("jumped".into(), Value::Bool(res.jumped));
+            out.insert("scroll_offset".into(), json!(res.scroll_offset));
+            if let Some(row) = res.prompt_row {
+                out.insert("prompt_row".into(), json!(row));
+            }
+            Ok(out)
+        }
+        "select_output" => {
+            if deadline_unix_ms.is_some_and(|deadline| current_unix_ms() >= deadline) {
+                return Err((ErrorCode::Timeout, "Output selection expired".into()));
+            }
+            let invalid = || {
+                (
+                    ErrorCode::InvalidParams,
+                    "Expected optional row (non-negative integer) and optional session".to_owned(),
+                )
+            };
+            let empty = Map::new();
+            let args = arguments.unwrap_or(&empty);
+            if args
+                .keys()
+                .any(|k| !matches!(k.as_str(), "row" | "session"))
+            {
+                return Err(invalid());
+            }
+            let vis_row = match args.get("row") {
+                None => None,
+                Some(val) => {
+                    let raw = val.as_u64().ok_or_else(invalid)?;
+                    let row = usize::try_from(raw).map_err(|_| invalid())?;
+                    Some(row)
+                }
+            };
+            let shell = guard.shell_mut();
+            if let Some(session_val) = args.get("session") {
+                let session = session_val
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(invalid)?;
+                if !shell.terminal_text_target(session) {
+                    return Err((
+                        ErrorCode::InvalidParams,
+                        "terminal focus changed".to_owned(),
+                    ));
+                }
+            } else if !shell.terminal_viewport_focused() {
+                return Err((
+                    ErrorCode::InvalidParams,
+                    "terminal viewport not focused".to_owned(),
+                ));
+            }
+            if let Some(row) = vis_row {
+                if row >= usize::from(shell.terminal().screen().rows()) {
+                    return Err((
+                        ErrorCode::InvalidParams,
+                        "row out of viewport bounds".to_owned(),
+                    ));
+                }
+            }
+            let text = shell.select_command_output(vis_row);
+            let mut out = Map::new();
+            out.insert("selected".into(), Value::Bool(text.is_some()));
+            if let Some(text) = text {
+                out.insert("text".into(), Value::String(text));
+            }
             Ok(out)
         }
         "session_next" | "session_prev" | "session_select" => {

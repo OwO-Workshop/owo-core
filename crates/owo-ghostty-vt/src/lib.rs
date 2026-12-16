@@ -40,8 +40,8 @@ pub use kitty_graphics::{
 };
 pub use osc::{
     parse_osc7_cwd, validate_hyperlink_uri, DesktopNotification, ProgramStatus, ProgramStatusKind,
-    ProgramStatusState, ProgressReport, ProgressState, SemanticPromptEvent, SemanticPromptKind,
-    SemanticPromptStyle, MAX_OSC_PAYLOAD_BYTES,
+    ProgramStatusState, ProgressReport, ProgressState, RowSemanticPrompt, SemanticPromptEvent,
+    SemanticPromptKind, SemanticPromptStyle, MAX_OSC_PAYLOAD_BYTES,
 };
 pub use render_state::{
     CellIterator, GhosttyRenderState, RenderColors, RenderDirty, RenderImageIterator,
