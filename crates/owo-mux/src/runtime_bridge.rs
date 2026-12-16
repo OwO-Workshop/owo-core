@@ -4764,7 +4764,7 @@ enum PendingMuxReq {
     PtySessionCreate {
         ui_session_id: String,
         is_auto_bootstrap: bool,
-        retry_without_id: Option<Box<OwnedPtyCreateRetry>>,
+        retry_args: Option<Box<Map<String, Value>>>,
     },
     PtyStreamOpen {
         ui_session_id: String,
@@ -5664,44 +5664,6 @@ fn request_buddy_shm<W: io::Write>(
     )
 }
 
-struct OwnedPtyCreateRetry {
-    ui_session_id: String,
-    is_auto_bootstrap: bool,
-    title: String,
-    folder_id: Option<String>,
-    cols: u16,
-    rows: u16,
-    cwd: Option<String>,
-    host_id: Option<String>,
-    transport: Option<String>,
-    ssh_target: Option<String>,
-    agent: Option<String>,
-    program: Option<String>,
-    args: Vec<String>,
-}
-
-impl OwnedPtyCreateRetry {
-    fn as_spec_without_id(&self) -> PtyCreateSpec<'_> {
-        PtyCreateSpec {
-            preset_id: None,
-            ui_session_id: &self.ui_session_id,
-            session_id: None,
-            is_auto_bootstrap: self.is_auto_bootstrap,
-            title: &self.title,
-            folder_id: self.folder_id.as_deref(),
-            cols: self.cols,
-            rows: self.rows,
-            cwd: self.cwd.as_deref(),
-            host_id: self.host_id.as_deref(),
-            transport: self.transport.as_deref(),
-            ssh_target: self.ssh_target.as_deref(),
-            agent: self.agent.as_deref(),
-            program: self.program.as_deref(),
-            args: &self.args,
-        }
-    }
-}
-
 struct PtyCreateSpec<'a> {
     preset_id: Option<&'a str>,
     ui_session_id: &'a str,
@@ -5720,6 +5682,30 @@ struct PtyCreateSpec<'a> {
     args: &'a [String],
 }
 
+fn send_pty_session_create_args<W: io::Write>(
+    stream: &mut W,
+    next_req_id: &mut u64,
+    pending: &mut HashMap<u64, InFlightMuxReq>,
+    max_frame_bytes: usize,
+    args: Map<String, Value>,
+    kind: PendingMuxReq,
+) -> Result<(), CtlError> {
+    let mut params = Map::new();
+    params.insert("service_id".into(), Value::String("ptyd".to_owned()));
+    params.insert("action".into(), Value::String("session_create".to_owned()));
+    params.insert("arguments".into(), Value::Object(args));
+
+    send_req(
+        stream,
+        next_req_id,
+        pending,
+        max_frame_bytes,
+        "service.call",
+        params,
+        kind,
+    )
+}
+
 fn request_pty_session_create<W: io::Write>(
     stream: &mut W,
     next_req_id: &mut u64,
@@ -5728,27 +5714,6 @@ fn request_pty_session_create<W: io::Write>(
     spec: PtyCreateSpec<'_>,
 ) -> Result<(), CtlError> {
     let mut args = Map::new();
-    let explicit_sid = spec.session_id.filter(|s| !s.is_empty());
-    if let Some(sid) = explicit_sid {
-        args.insert("session_id".into(), Value::String(sid.to_owned()));
-    }
-    let retry_without_id = (explicit_sid.is_some() && spec.preset_id.is_none()).then(|| {
-        Box::new(OwnedPtyCreateRetry {
-            ui_session_id: spec.ui_session_id.to_owned(),
-            is_auto_bootstrap: spec.is_auto_bootstrap,
-            title: spec.title.to_owned(),
-            folder_id: spec.folder_id.map(ToOwned::to_owned),
-            cols: spec.cols,
-            rows: spec.rows,
-            cwd: spec.cwd.map(ToOwned::to_owned),
-            host_id: spec.host_id.map(ToOwned::to_owned),
-            transport: spec.transport.map(ToOwned::to_owned),
-            ssh_target: spec.ssh_target.map(ToOwned::to_owned),
-            agent: spec.agent.map(ToOwned::to_owned),
-            program: spec.program.map(ToOwned::to_owned),
-            args: spec.args.to_vec(),
-        })
-    });
     args.insert("title".into(), Value::String(spec.title.to_owned()));
     if let Some(fid) = spec.folder_id.filter(|s| !s.is_empty()) {
         args.insert("folder_id".into(), Value::String(fid.to_owned()));
@@ -5788,22 +5753,23 @@ fn request_pty_session_create<W: io::Write>(
     args.insert("rows".into(), Value::from(spec.rows.max(6)));
     args.insert("spawn_pty".into(), Value::Bool(true));
 
-    let mut params = Map::new();
-    params.insert("service_id".into(), Value::String("ptyd".to_owned()));
-    params.insert("action".into(), Value::String("session_create".to_owned()));
-    params.insert("arguments".into(), Value::Object(args));
+    let explicit_sid = spec.session_id.filter(|s| !s.is_empty());
+    let retry_args = (explicit_sid.is_some() && spec.preset_id.is_none())
+        .then(|| Box::new(args.clone()));
+    if let Some(sid) = explicit_sid {
+        args.insert("session_id".into(), Value::String(sid.to_owned()));
+    }
 
-    send_req(
+    send_pty_session_create_args(
         stream,
         next_req_id,
         pending,
         max_frame_bytes,
-        "service.call",
-        params,
+        args,
         PendingMuxReq::PtySessionCreate {
             ui_session_id: spec.ui_session_id.to_owned(),
             is_auto_bootstrap: spec.is_auto_bootstrap,
-            retry_without_id,
+            retry_args,
         },
     )
 }
@@ -8539,7 +8505,7 @@ fn run_owod_mux_connected_session<T: MuxRenderTarget, C: Clock, B: AudioOutputBa
                             }
                             let had_live =
                                 guard.apply_live_ptyd_sessions_inner(&result, clear_if_empty);
-                            if had_live {
+                            if had_live || clear_if_empty {
                                 guard.set_last_ptyd_error(None);
                             }
                             if first_list {
@@ -8674,7 +8640,6 @@ fn run_owod_mux_connected_session<T: MuxRenderTarget, C: Clock, B: AudioOutputBa
                                 guard.set_last_ptyd_error(None);
                                 let resolved_ui = if guard.shell().is_live_workspace()
                                     && (is_auto_bootstrap
-                                        || ui_session_id.is_empty()
                                         || guard.shell().left_rail().sessions().is_empty())
                                 {
                                     let mut entry = result.clone();
@@ -8693,15 +8658,21 @@ fn run_owod_mux_connected_session<T: MuxRenderTarget, C: Clock, B: AudioOutputBa
                                     && sid != ui_session_id
                                     && guard.shell_mut().rekey_session_id(&ui_session_id, &sid)
                                 {
-                                    if let Some(mapped) =
-                                        guard.pty_id_by_session.remove(&ui_session_id)
-                                    {
-                                        guard.pty_id_by_session.insert(sid.clone(), mapped);
-                                    }
+                                    guard.pty_id_by_session.remove(&ui_session_id);
+                                    guard.pty_id_by_session.insert(sid.clone(), sid.clone());
                                     if guard.active_right_panel_session_id == ui_session_id {
                                         guard.active_right_panel_session_id = sid.clone();
                                     }
                                     pty_refresh_queued = true;
+                                    sid.clone()
+                                } else if guard.shell().is_live_workspace()
+                                    && guard
+                                        .shell()
+                                        .left_rail()
+                                        .sessions()
+                                        .iter()
+                                        .any(|s| s.id == sid)
+                                {
                                     sid.clone()
                                 } else {
                                     if guard.shell().is_live_workspace() && sid != ui_session_id {
@@ -9041,20 +9012,27 @@ fn run_owod_mux_connected_session<T: MuxRenderTarget, C: Clock, B: AudioOutputBa
                         }
                     }
                     PendingMuxReq::PtySessionCreate {
-                        retry_without_id, ..
+                        ui_session_id,
+                        is_auto_bootstrap,
+                        retry_args,
                     } => {
                         if error.code == ErrorCode::Conflict {
-                            if let Some(retry) = retry_without_id {
+                            if let Some(retry) = retry_args {
                                 eprintln!(
                                     "owo-mux pty session_create CONFLICT ({}); retrying without session_id",
                                     error.message
                                 );
-                                match request_pty_session_create(
+                                match send_pty_session_create_args(
                                     &mut stream,
                                     &mut next_req_id,
                                     &mut pending,
                                     max_frame_bytes,
-                                    retry.as_spec_without_id(),
+                                    *retry,
+                                    PendingMuxReq::PtySessionCreate {
+                                        ui_session_id,
+                                        is_auto_bootstrap,
+                                        retry_args: None,
+                                    },
                                 ) {
                                     Ok(()) => {
                                         flags.pty_bootstrap_pending = true;

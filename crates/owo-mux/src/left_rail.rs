@@ -2462,7 +2462,6 @@ impl LeftRailState {
         id
     }
 
-    /// Removes a session safely (used by `1600ms` hold-to-delete) and updates active selection.
     /// Re-keys an optimistic local session ID to the authoritative `owo-ptyd` session ID
     /// (for example after `session_create` `CONFLICT` recovery with `session_id: None`).
     pub fn rekey_session_id(&mut self, old_id: &str, new_id: &str) -> bool {
@@ -2503,6 +2502,7 @@ impl LeftRailState {
         true
     }
 
+    /// Removes a session safely (used by `1600ms` hold-to-delete) and updates active selection.
     pub fn delete_session(&mut self, id: &str) -> bool {
         let Some(pos) = self.sessions.iter().position(|s| s.id == id) else {
             return false;

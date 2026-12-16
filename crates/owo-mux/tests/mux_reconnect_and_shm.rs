@@ -917,7 +917,11 @@ fn ticket_370_cold_boot_detached_local_1_recovers_and_close_all_stays_zero() -> 
         "cold boot must allocate a fresh live session avoiding detached local-1, got {active_sid:?}"
     );
 
-    // 2. External close-all AFTER initial bootstrap MUST still stay cleanly at 0 live sessions.
+    // 2. External close-all AFTER initial bootstrap MUST still stay cleanly at 0 live sessions,
+    //    and a successful 0-session refresh must clear any stale transient ptyd error.
+    if let Ok(mut guard) = rt.lock() {
+        guard.set_last_ptyd_error(Some("UNAVAILABLE: transient error".to_owned()));
+    }
     let _ = call_ptyd(&mut admin, "session_close", json!({ "session_id": active_sid }))?;
     let empty_deadline = Instant::now() + Duration::from_secs(5);
     let mut emptied = false;
