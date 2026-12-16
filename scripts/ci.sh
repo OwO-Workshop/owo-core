@@ -45,7 +45,9 @@ echo "==> [4/8] Micro-benchmark smoke gate (buddy_sprites_bench --test)"
 cargo test -p owo-mux --locked --all-features --bench buddy_sprites_bench -- --test
 
 echo "==> [5/8] OwO Mux & OwO Buddy .app bundle layout & runtime biome pack checks"
-bash scripts/package-mux-app.sh --check
+cargo build -p owo-mux --locked --bin owo-mux
+MUX_BIN_PATH="${CARGO_TARGET_DIR:-$ROOT_DIR/target}/debug/owo-mux"
+bash scripts/package-mux-app.sh --check --binary "$MUX_BIN_PATH"
 bash scripts/package-buddy-app.sh --check
 # #297: embedded-fun-assets must stay deleted and all 10 built-in biome packs must validate strictly.
 for check_file in crates/owo-mux/Cargo.toml scripts/dev-swap.sh scripts/dev-watch.sh scripts/cutting_edge.py; do
@@ -87,7 +89,7 @@ if grep -Eq '\brusqlite\b' crates/owo-cli/Cargo.toml; then
 fi
 
 echo "==> [7/8] Boundary check: zero HTTP/network crates or std::net:: in Zone B1 crates"
-for pkg in owod owo-ctl owo-packs owo-buddyd owo-hw-broker owo-stats owo-mux owo-authd owo-ptyd; do
+for pkg in owod owo-ctl owo-packs owo-buddyd owo-hw-broker owo-stats owo-mux owo-authd owo-ptyd owo-ghostty-vt; do
   PKG_TREE="$(cargo tree -p "$pkg" --locked --all-features --prefix none)"
   if printf '%s\n' "$PKG_TREE" | grep -Eq '^(reqwest|hyper|ureq|surf|isahc|awc)\b'; then
     echo "ERROR: Zone B1 crate '$pkg' MUST NOT depend on HTTP/network crates (reqwest/hyper/ureq/surf/isahc/awc)" >&2

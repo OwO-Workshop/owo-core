@@ -847,33 +847,34 @@ fn selection_and_search_across_viewport_and_scrollback() -> Result<(), Box<dyn s
     // Search across BOTH scrollback and viewport (case-insensitive ASCII).
     let mut search = TerminalSearch::new(&mut term)?;
     search.set_scroll_policy(SearchScrollPolicy::IfNeeded)?;
-    search.set_needle(&mut term, "ALPHA_NEEDLE")?;
-    search.run(&mut term)?;
+    search.set_needle("ALPHA_NEEDLE")?;
+    search.run()?;
     assert_eq!(search.status(), SearchStatus::Complete);
     assert_eq!(search.total_matches(), 2);
 
-    let all_matches = search.matches(&term)?;
+    let all_matches = search.matches()?;
     assert_eq!(all_matches.len(), 2);
-    let vp_matches = search.viewport_matches(&term)?;
+    let vp_matches = search.viewport_matches()?;
     assert_eq!(vp_matches.len(), 1);
 
     // Navigate matches: first is newest (viewport), second scrolls up into scrollback!
-    assert!(search.select_next(&mut term)?);
+    assert!(search.select_next()?);
     assert_eq!(search.selected_index(), Some(0));
-    assert!(search.select_next(&mut term)?);
+    assert!(search.select_next()?);
     assert_eq!(search.selected_index(), Some(1));
     assert!(
-        term.scroll_offset() > 0,
+        search.terminal().scroll_offset() > 0,
         "selecting scrollback match must scroll viewport into history"
     );
     let selected = search
-        .selected_match(&term)?
+        .selected_match()?
         .ok_or("expected selected match")?;
     assert!(selected.viewport.is_some());
 
     // select_prev wraps cleanly back toward newer match.
-    assert!(search.select_prev(&mut term)?);
+    assert!(search.select_prev()?);
     assert_eq!(search.selected_index(), Some(0));
+    drop(search);
     Ok(())
 }
 
@@ -1038,7 +1039,6 @@ fn kitty_graphics_rgba_png_placements_placeholders_animation_and_sandbox(
 fn adversarial_random_vt_stream_stress_is_crash_free() -> Result<(), Box<dyn std::error::Error>> {
     let mut term = GhosttyTerminal::new(64, 16)?;
     let mut rs = GhosttyRenderState::new()?;
-    let mut search = TerminalSearch::new(&mut term)?;
     let mut events = Vec::new();
 
     // Deterministic xorshift64 stream mixing escape introducers, UTF-8, CSI/OSC/APC fragments.
@@ -1094,8 +1094,9 @@ fn adversarial_random_vt_stream_stress_is_crash_free() -> Result<(), Box<dyn std
             term.resize(cols, rows)?;
             rs.update(&mut term)?;
             rs.clean()?;
-            search.set_needle(&mut term, "test")?;
-            search.run(&mut term)?;
+            let mut search = TerminalSearch::new(&mut term)?;
+            search.set_needle("test")?;
+            search.run()?;
         }
     }
     assert!(term.cols() >= 40 && term.rows() >= 8);
@@ -1104,37 +1105,58 @@ fn adversarial_random_vt_stream_stress_is_crash_free() -> Result<(), Box<dyn std
 }
 
 #[test]
-fn search_rejects_stale_snapshot_and_foreign_terminal() -> Result<(), Box<dyn std::error::Error>> {
+fn search_requires_run_before_reading_and_terminal_send_plus_utf8_csi_observer(
+) -> Result<(), Box<dyn std::error::Error>> {
     let mut term = GhosttyTerminal::new(40, 6)?;
     let mut events = Vec::new();
     term.feed_bytes(b"hello needle world\r\n", FeedMode::Live, &mut events);
 
-    let mut search = TerminalSearch::new(&mut term)?;
-    search.set_needle(&mut term, "needle")?;
-    search.run(&mut term)?;
-    assert_eq!(search.matches(&term)?.len(), 1);
+    {
+        let mut search = TerminalSearch::new(&mut term)?;
+        // Reading matches before feed/run must fail closed.
+        assert_eq!(search.matches(), Err(VtError::InvalidValue));
+        assert_eq!(search.viewport_matches(), Err(VtError::InvalidValue));
+        assert_eq!(search.selected_match(), Err(VtError::InvalidValue));
 
-    // Mutating the terminal advances mutation_epoch -> cached matches must fail closed!
-    term.feed_bytes(b"more text\r\n", FeedMode::Live, &mut events);
-    assert_eq!(search.matches(&term), Err(VtError::InvalidValue));
-    assert_eq!(search.viewport_matches(&term), Err(VtError::InvalidValue));
-    assert_eq!(search.selected_match(&term), Err(VtError::InvalidValue));
+        search.set_needle("needle")?;
+        assert_eq!(search.matches(), Err(VtError::InvalidValue));
+        search.run()?;
+        assert_eq!(search.matches()?.len(), 1);
+    }
 
-    // Re-running search refreshes the mutation_epoch and succeeds again.
-    search.run(&mut term)?;
-    assert_eq!(search.matches(&term)?.len(), 1);
-
-    // Reset also invalidates the search snapshot.
-    term.reset();
-    assert_eq!(search.matches(&term), Err(VtError::InvalidValue));
-
-    // A distinct terminal instance (even if allocated at a reused address) must be rejected.
-    let mut other = GhosttyTerminal::new(40, 6)?;
-    assert_eq!(
-        search.set_needle(&mut other, "x"),
-        Err(VtError::InvalidValue)
+    // Verify `CsiObserver` does not misparse UTF-8 continuation bytes (`0x90`, `0x98`, `0x9F`)
+    // in emoji/symbols as 8-bit C1 string controls before DECSCUSR (`\x1b[6 q`).
+    term.feed_bytes(
+        "🚀←★”✘\x1b[6 q".as_bytes(),
+        FeedMode::Live,
+        &mut events,
     );
-    assert_eq!(search.matches(&other), Err(VtError::InvalidValue));
+    assert_eq!(term.cursor().shape, CursorShape::Beam);
+
+    // Verify `set_scrollback_max_bytes`, `set_cursor_key_application`, `set_keypad_key_application`,
+    // and cross-thread `Send` of `GhosttyTerminal` + `GhosttyRenderState`.
+    term.set_scrollback_max_bytes(64 * 1024)?;
+    assert_eq!(term.scrollback_max_bytes(), 64 * 1024);
+
+    let mut enc = KeyEncoder::new()?;
+    enc.set_cursor_key_application(true)?;
+    enc.set_keypad_key_application(true)?;
+    assert_eq!(enc.encode(&KeyEventInput::press(KeyCode::ArrowUp))?, b"\x1bOA");
+    enc.set_cursor_key_application(false)?;
+    assert_eq!(enc.encode(&KeyEventInput::press(KeyCode::ArrowUp))?, b"\x1b[A");
+
+    let rs = GhosttyRenderState::new()?;
+    let handle = std::thread::spawn(move || -> Result<(String, u16), VtError> {
+        let mut term = term;
+        let mut rs = rs;
+        let mut ev = Vec::new();
+        term.feed_bytes(b"\x1b[2J\x1b[Hmoved_across_threads", FeedMode::Live, &mut ev);
+        rs.update(&mut term)?;
+        Ok((term.line_text(0).unwrap_or_default(), rs.cols()))
+    });
+    let (line, cols) = handle.join().map_err(|_| "worker thread panicked")??;
+    assert_eq!(line, "moved_across_threads");
+    assert_eq!(cols, 40);
     Ok(())
 }
 

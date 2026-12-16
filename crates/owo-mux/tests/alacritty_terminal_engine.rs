@@ -75,12 +75,12 @@ fn terminal_query_replies_dsr_da1_da2_kitty_and_osc10_11_auto_flush() -> TestRes
         "expected DSR status OK reply \\x1b[0n, got {replies:?}"
     );
     assert!(
-        replies.contains("\x1b[?6c"),
-        "expected DA1 reply \\x1b[?6c, got {replies:?}"
+        replies.contains("\x1b[?62;"),
+        "expected Ghostty VT220 DA1 reply \\x1b[?62;..., got {replies:?}"
     );
     assert!(
-        replies.contains("\x1b[>0;"),
-        "expected DA2 reply \\x1b[>0;..., got {replies:?}"
+        replies.contains("\x1b[>1;"),
+        "expected Ghostty VT220 DA2 reply \\x1b[>1;..., got {replies:?}"
     );
     assert!(
         replies.contains("\x1b[?0u"),
@@ -885,7 +885,7 @@ fn alternate_scroll_enabled_and_same_link_target_helpers() -> TestResult {
         concat!(
             "https://a.org/1234567890\r\n",
             "https://b.org https://b.org\r\n",
-            "\x1b]8;;https://c.org\x07click\x1b]8;;\x07\x1b]8;;https://c.org\x07again\x1b]8;;\x07\r\n",
+            "\x1b]8;;https://c.org\x07click\x1b]8;;\x07\x1b]8;;https://c2.org\x07again\x1b]8;;\x07\r\n",
             "https://d.org/🐾 end",
         )
         .as_bytes(),
@@ -900,8 +900,8 @@ fn alternate_scroll_enabled_and_same_link_target_helpers() -> TestResult {
     assert!(screen.same_link_target((2, 14), (3, 2)));
     assert!(!screen.same_link_target((2, 2), (2, 16)));
 
-    // Same OSC-8 link matches across cells, while immediately-adjacent distinct OSC-8 spans
-    // with the same URI do NOT merge.
+    // Same OSC-8 link matches across cells, while immediately-adjacent distinct OSC-8 links
+    // do NOT merge (libghostty-vt v1.1.0 exposes hyperlink URI without a separate id= getter).
     assert!(screen.same_link_target((4, 0), (4, 4)));
     assert!(screen.same_link_target((4, 5), (4, 9)));
     assert!(!screen.same_link_target((4, 4), (4, 5)));
@@ -1445,5 +1445,148 @@ fn seam2_pixel_dims_styled_underlines_and_shell_ux_shortcuts() -> TestResult {
     )?;
     assert_eq!(shell.terminal().screen().scrollback_len(), 0);
     assert_eq!(shell.copy_selection(), None);
+    Ok(())
+}
+
+#[test]
+fn ghostty_vt_mode_2027_zwj_emoji_and_regional_flags_align_authoritatively() -> TestResult {
+    let registry = PaletteRegistry::new();
+    let theme = registry.resolve(
+        DisplayMode::Boring,
+        DEFAULT_BORING_PALETTE,
+        DEFAULT_FUN_BIOME,
+        false,
+    );
+    let mut term = PtyStreamTerminal::new_empty("mode-2027-graphemes", 40, 6)?;
+    assert!(
+        term.screen()
+            .term_mode()
+            .contains(owo_mux::terminal_vt::TermModes::GRAPHEME_CLUSTER),
+        "GhosttyVt must enable Mode 2027 grapheme clustering by default"
+    );
+
+    // ZWJ family emoji (7 scalars), ZWJ technologist (3 scalars), US + JP regional flags,
+    // combining accent, and trailing ASCII 'Z' to verify exact cell alignment.
+    let family = "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}\u{200D}\u{1F466}";
+    let tech = "\u{1F469}\u{200D}\u{1F4BB}";
+    let us_flag = "\u{1F1FA}\u{1F1F8}";
+    let jp_flag = "\u{1F1EF}\u{1F1F5}";
+    let line = format!("{family}{tech}{us_flag}{jp_flag}e\u{0301}Z");
+    term.screen_mut().feed_bytes(line.as_bytes());
+
+    let mut cells: Vec<(u16, u8, String)> = Vec::new();
+    term.screen().visit_visible_row(0, &mut |cell| {
+        if cell.col < 11 {
+            let mut g = String::new();
+            g.push(cell.ch);
+            for &z in cell.zerowidth {
+                g.push(z);
+            }
+            cells.push((cell.col, cell.width, g));
+        }
+    });
+
+    // Col 0..1: ZWJ family (width 2 + spacer 0)
+    assert_eq!(cells[0], (0, 2, family.to_owned()));
+    assert_eq!(cells[1].1, 0);
+    // Col 2..3: ZWJ technologist (width 2 + spacer 0)
+    assert_eq!(cells[2], (2, 2, tech.to_owned()));
+    assert_eq!(cells[3].1, 0);
+    // Col 4..5: US flag (width 2 + spacer 0)
+    assert_eq!(cells[4], (4, 2, us_flag.to_owned()));
+    assert_eq!(cells[5].1, 0);
+    // Col 6..7: JP flag (width 2 + spacer 0)
+    assert_eq!(cells[6], (6, 2, jp_flag.to_owned()));
+    assert_eq!(cells[7].1, 0);
+    // Col 8: combining e-acute (width 1)
+    assert_eq!(cells[8], (8, 1, "e\u{0301}".to_owned()));
+    // Col 9: trailing ASCII 'Z' aligns strictly at col 9 (NOT shifted right by split ZWJ/flag scalars!)
+    assert_eq!(cells[9], (9, 1, "Z".to_owned()));
+
+    // Verify RenderScene emits VT-authoritative CellGridSpans matching exact column offsets.
+    let mut scene = RenderScene::new(
+        1_440,
+        900,
+        1.0,
+        theme.tokens.bg,
+        theme.skin.clone(),
+        theme.mode,
+    );
+    let mut hits = Vec::new();
+    term.append_terminal_scene_with_focus(
+        Rect::new(304.0, 68.0, 784.0, 820.0),
+        &theme,
+        true,
+        &mut scene,
+        &mut hits,
+    );
+    let run = scene
+        .texts
+        .iter()
+        .find(|t| t.id == "term_run_0_0")
+        .ok_or("missing Mode 2027 term_run_0_0")?;
+    let spans: Vec<(u16, u16, &str)> = run
+        .iter_cell_grid_spans()
+        .ok_or("Mode 2027 row must emit authoritative CellGridSpans")?
+        .map(|(s, text)| (s.col, s.width, text))
+        .collect();
+    assert_eq!(
+        spans,
+        vec![
+            (0, 2, family),
+            (2, 2, tech),
+            (4, 2, us_flag),
+            (6, 2, jp_flag),
+            (8, 1, "e\u{0301}"),
+            (9, 1, "Z"),
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn ghostty_vt_dec2026_utf8_emoji_chunk_split_bsu_and_wrapped_word_selection() -> TestResult {
+    use owo_mux::terminal_surface::{TerminalSurface, TERM_CELL_WIDTH, TERM_LINE_HEIGHT, TERM_PAD_X, TERM_PAD_Y};
+
+    // 1. UTF-8 continuation bytes 0x90/0x98/0x9F inside emoji/symbols (`🚀←★”✘`) must NEVER
+    //    spoof 8-bit C1 strings or wedge DEC 2026 frames.
+    let mut screen = Vt100Screen::new(40, 6)?;
+    screen.feed_bytes("BEFORE".as_bytes());
+    let gen_before = screen.generation();
+    screen.feed_bytes("\x1b[?2026h\x1b[2J\x1b[H🚀←★”✘\x1b[?2026l".as_bytes());
+    assert!(
+        !screen.is_synchronized_update_active(),
+        "DEC 2026 frame containing UTF-8 emoji/symbols must close cleanly on ESU"
+    );
+    assert_eq!(screen.line_text(0).as_deref(), Some("🚀←★”✘"));
+    assert!(screen.generation() > gen_before);
+
+    // 2. Chunk-split BSU (`\x1b[?202` + `6h`) must keep pre-BSU snapshot frozen and not bump generation.
+    let gen_pre_split = screen.generation();
+    screen.feed_bytes(b"\x1b[?202");
+    assert_eq!(screen.generation(), gen_pre_split);
+    screen.feed_bytes(b"6h\x1b[2J\x1b[HSPLIT_PART");
+    assert!(screen.is_synchronized_update_active());
+    assert_eq!(screen.line_text(0).as_deref(), Some("🚀←★”✘"));
+    assert_eq!(screen.generation(), gen_pre_split);
+    screen.feed_bytes(b"_OK\x1b[?202");
+    assert!(screen.is_synchronized_update_active());
+    screen.feed_bytes(b"6l");
+    assert!(!screen.is_synchronized_update_active());
+    assert_eq!(screen.line_text(0).as_deref(), Some("SPLIT_PART_OK"));
+
+    // 3. Double-clicking the continuation row of a soft-wrapped word selects through end_col.
+    let mut wrapped = Vt100Screen::new(10, 4)?;
+    wrapped.surface_mut().set_grid_content_rect(Rect::new(0.0, 0.0, 200.0, 140.0));
+    wrapped.feed_bytes(b"superlongword tail");
+    // Row 0: "superlongw", Row 1: "ord tail" -> click row 1, col 1 ('r').
+    let click_pt = (
+        TERM_PAD_X + 1.5 * TERM_CELL_WIDTH,
+        TERM_PAD_Y + 1.5 * TERM_LINE_HEIGHT,
+    );
+    assert!(wrapped
+        .surface_mut()
+        .handle_click_count(click_pt, 2, TerminalModifiers::default()));
+    assert_eq!(wrapped.selected_text().as_deref(), Some("ord"));
     Ok(())
 }

@@ -257,10 +257,24 @@ impl KeyEncoder {
     /// Synchronizes all terminal-derived encoding options (DECCKM, keypad, modifyOtherKeys,
     /// Kitty keyboard flags, backarrow, alt-esc-prefix) from `terminal`.
     pub fn sync_from_terminal(&mut self, terminal: &GhosttyTerminal) -> Result<(), VtError> {
-        // SAFETY: Both handles are live and owned on the current thread (`!Send + !Sync`).
+        // SAFETY: Both handles are live and exclusively borrowed (`&mut self`, `&GhosttyTerminal`).
         check_result(unsafe {
             sys::ghostty_key_encoder_set_from_terminal(self.encoder, terminal.raw())
         })
+    }
+
+    pub fn set_cursor_key_application(&mut self, enabled: bool) -> Result<(), VtError> {
+        self.set_opt(
+            sys::GHOSTTY_KEY_ENCODER_OPT_CURSOR_KEY_APPLICATION,
+            &enabled,
+        )
+    }
+
+    pub fn set_keypad_key_application(&mut self, enabled: bool) -> Result<(), VtError> {
+        self.set_opt(
+            sys::GHOSTTY_KEY_ENCODER_OPT_KEYPAD_KEY_APPLICATION,
+            &enabled,
+        )
     }
 
     pub fn set_kitty_flags(&mut self, flags: KittyKeyFlags) -> Result<(), VtError> {
@@ -496,7 +510,7 @@ impl MouseEncoder {
     }
 
     pub fn sync_from_terminal(&mut self, terminal: &GhosttyTerminal) -> Result<(), VtError> {
-        // SAFETY: Both handles are live and owned on the current thread (`!Send + !Sync`).
+        // SAFETY: Both handles are live and exclusively borrowed (`&mut self`, `&GhosttyTerminal`).
         check_result(unsafe {
             sys::ghostty_mouse_encoder_set_from_terminal(self.encoder, terminal.raw())
         })

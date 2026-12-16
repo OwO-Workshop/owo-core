@@ -1,4 +1,4 @@
-//! Safe `!Send + !Sync` RAII [`GhosttyRenderState`] and lifetime-checked iterators
+//! Safe `Send + !Sync` RAII [`GhosttyRenderState`] and `!Send + !Sync` lifetime-checked iterators
 //! ([`RowIterator<'a>`], [`CellIterator<'a>`], [`RenderImageIterator<'a>`]) over
 //! `<ghostty/vt/render.h>`.
 
@@ -72,7 +72,7 @@ pub struct RowSelectionRange {
     pub end_col: u16,
 }
 
-/// Safe `!Send + !Sync` RAII handle to `GhosttyRenderState`.
+/// Safe `Send + !Sync` RAII handle to `GhosttyRenderState`.
 ///
 /// All row, cell, and image iterators borrow `&self`, making it impossible at compile time to
 /// call [`Self::update`] while any iterator is still alive.
@@ -80,6 +80,11 @@ pub struct GhosttyRenderState {
     raw: sys::GhosttyRenderState,
     _not_send_sync: PhantomData<*mut ()>,
 }
+
+// SAFETY: `GhosttyRenderState` exclusively owns its heap-allocated C handle (`ghostty_render_state_new`)
+// with zero thread-local state. Moving ownership across threads is safe; `!Sync` is preserved via
+// `PhantomData<*mut ()>` so concurrent shared access across threads remains forbidden.
+unsafe impl Send for GhosttyRenderState {}
 
 impl GhosttyRenderState {
     pub fn new() -> Result<Self, VtError> {
@@ -101,8 +106,8 @@ impl GhosttyRenderState {
     }
 
     pub(crate) fn update_raw(&mut self, terminal: sys::GhosttyTerminal) -> Result<(), VtError> {
-        // SAFETY: Both handles are live on the current thread (`!Send + !Sync`) and `&mut self`
-        // guarantees no iterators currently borrow `self`.
+        // SAFETY: Both handles are live and exclusively borrowed (`&mut self`, `&mut GhosttyTerminal`),
+        // guaranteeing no iterators currently borrow `self`.
         check_result(unsafe { sys::ghostty_render_state_update(self.raw, terminal) })
     }
 

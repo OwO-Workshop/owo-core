@@ -22,11 +22,11 @@ use crate::terminal_input::{
     encode_key_event, encode_mouse_event, TerminalKey, TerminalKeyEventKind, TerminalModifiers,
     TerminalMouseAction, TerminalMouseButton,
 };
-use crate::terminal_link::{hovered_link_span_in_vt, vt_row_soft_wraps};
+use crate::terminal_link::hovered_link_span_in_vt;
 use crate::terminal_pane::{contrast_on, TerminalSelection};
 use crate::terminal_vt::{
-    resolve_terminal_color, CellView, CursorShape, FeedMode, TermModes, TerminalError, TerminalVt,
-    UnderlineStyle as VtUnderlineStyle, VtEvent,
+    resolve_terminal_color, CellView, CursorShape, FeedMode, GhosttyVt, TermModes, TerminalError,
+    TerminalVt, UnderlineStyle as VtUnderlineStyle, VtEvent,
 };
 
 /// Monospace terminal font size in logical points (`Variant #16`).
@@ -40,10 +40,8 @@ pub const TERM_PAD_X: f64 = 16.0;
 /// Vertical padding inside `grid_content_rect`.
 pub const TERM_PAD_Y: f64 = 14.0;
 
-/// Hard cap on stored search matches to keep 4,000-line scrollback search sub-millisecond.
+/// Hard cap on stored search matches to keep scrollback search sub-millisecond.
 const MAX_SEARCH_MATCHES: usize = 10_000;
-/// Maximum soft-wrapped row walk when resolving logical line spans.
-const MAX_SOFT_WRAP_WALK: usize = 256;
 /// Maximum lines emitted per single scroll event burst.
 const MAX_SCROLL_LINES_PER_EVENT: f64 = 24.0;
 
@@ -229,9 +227,10 @@ pub trait TerminalSurface {
     );
 }
 
-/// Concrete Seam 2 Metal scene surface parameterized over any Seam 1 [`TerminalVt`] backend.
+/// Concrete Seam 2 Metal scene surface parameterized over any Seam 1 [`TerminalVt`] backend
+/// (defaulting to [`GhosttyVt`]).
 #[derive(Debug)]
-pub struct OwOMetalSurface<E: TerminalVt> {
+pub struct OwOMetalSurface<E: TerminalVt = GhosttyVt> {
     vt: E,
     grid_content_rect: Rect,
     selection: Option<TerminalSelection>,
@@ -380,7 +379,9 @@ impl<E: TerminalVt> OwOMetalSurface<E> {
     ) {
         let now_alt = self.vt.modes().contains(TermModes::ALT_SCREEN);
         let after_history = self.vt.scrollback_len();
-        if was_alt != now_alt || (!now_alt && after_history < prev_history) {
+        // Clear unconditionally on alt-screen toggle or explicit full history wipe (CSI 3 J).
+        // Multi-line page eviction (0 < after_history < prev_history) shifts surviving rows cleanly.
+        if was_alt != now_alt || (!now_alt && after_history == 0 && prev_history > 0) {
             self.select_anchor = None;
             self.word_anchor_span = None;
             self.clear_selection();
@@ -574,7 +575,17 @@ impl<E: TerminalVt> OwOMetalSurface<E> {
 
     fn recompute_search_matches(&mut self, jump_to_match: bool) {
         let prev_active = self.search.active_match();
-        self.search.matches = find_search_matches(&self.vt, &self.search.query);
+        self.search.matches = self
+            .vt
+            .search_matches(&self.search.query, MAX_SEARCH_MATCHES)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(abs_row, start_col, end_col)| SearchMatch {
+                abs_row,
+                start_col,
+                end_col,
+            })
+            .collect();
         if self.search.matches.is_empty() {
             self.search.active_match_idx = None;
             return;
@@ -937,9 +948,14 @@ impl<E: TerminalVt> TerminalSurface for OwOMetalSurface<E> {
                 }
             }
             if whole_x != 0 {
-                let scroll_left = whole_x > 0;
-                if let Some(seq) = encode_horizontal_wheel_mouse(
-                    scroll_left,
+                let btn = if whole_x > 0 {
+                    TerminalMouseButton::WheelLeft
+                } else {
+                    TerminalMouseButton::WheelRight
+                };
+                if let Some(seq) = encode_mouse_event(
+                    btn,
+                    TerminalMouseAction::Press,
                     mods,
                     col,
                     vis_row,
@@ -1116,47 +1132,6 @@ fn accumulate_scroll_axis(accum: &mut f64, delta: f64) -> isize {
     whole
 }
 
-/// Encodes XTerm horizontal scroll wheel (`66` = WheelLeft, `67` = WheelRight) in SGR or X10 mode.
-fn encode_horizontal_wheel_mouse(
-    scroll_left: bool,
-    mods: TerminalModifiers,
-    col_0: u16,
-    row_0: u16,
-    cols: u16,
-    rows: u16,
-    mode: TermModes,
-) -> Option<Vec<u8>> {
-    if !mode.intersects(TermModes::MOUSE_MODE) {
-        return None;
-    }
-    let col = col_0.min(cols.saturating_sub(1)) + 1;
-    let row = row_0.min(rows.saturating_sub(1)) + 1;
-    let mut cb: u8 = if scroll_left { 66 } else { 67 };
-    if mods.shift {
-        cb |= 4;
-    }
-    if mods.alt {
-        cb |= 8;
-    }
-    if mods.ctrl {
-        cb |= 16;
-    }
-    if mode.contains(TermModes::SGR_MOUSE) {
-        Some(format!("\x1b[<{cb};{col};{row}M").into_bytes())
-    } else if col <= 223 && row <= 223 {
-        Some(vec![
-            0x1b,
-            b'[',
-            b'M',
-            cb.saturating_add(32),
-            (col as u8) + 32,
-            (row as u8) + 32,
-        ])
-    } else {
-        None
-    }
-}
-
 fn rect_is_finite(rect: Rect) -> bool {
     rect.x.is_finite() && rect.y.is_finite() && rect.width.is_finite() && rect.height.is_finite()
 }
@@ -1262,94 +1237,17 @@ pub fn cursor_viewport_rect_for(vt: &dyn TerminalVt, rect: Rect) -> Option<Rect>
     Some(Rect::new(x, y, w, TERM_LINE_HEIGHT))
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum CharClass {
-    Whitespace,
-    Word,
-    Punct,
-}
-
-fn classify_word_char(ch: char) -> CharClass {
-    if ch.is_whitespace() {
-        CharClass::Whitespace
-    } else if ch.is_alphanumeric() || ch == '_' {
-        CharClass::Word
-    } else {
-        CharClass::Punct
-    }
-}
-
-/// Computes inclusive `(start_col, end_col)` of the word/run containing `(abs_row, col)`.
+/// Delegates word selection to the VT engine (`libghostty-vt` `selection.h`), falling back to `(col, col)`.
 fn word_span_at(vt: &dyn TerminalVt, abs_row: usize, col: u16) -> (u16, u16) {
-    let mut cells: Vec<(u8, char)> = Vec::with_capacity(usize::from(vt.cols()));
-    if !vt.visit_abs_row(abs_row, &mut |cell| {
-        cells.push((cell.width, cell.ch));
-    }) || cells.is_empty()
-    {
-        return (col, col);
-    }
-    let len = cells.len();
-    let mut idx = usize::from(col).min(len - 1);
-    if cells[idx].0 == 0 && idx > 0 && cells[idx - 1].0 == 2 {
-        idx -= 1;
-    }
-    let target_class = classify_word_char(cells[idx].1);
-
-    let mut start = idx;
-    while start > 0 {
-        let mut prev = start - 1;
-        if cells[prev].0 == 0 && prev > 0 && cells[prev - 1].0 == 2 {
-            prev -= 1;
-        }
-        if classify_word_char(cells[prev].1) == target_class {
-            start = prev;
-        } else {
-            break;
-        }
-    }
-
-    let mut end = idx;
-    if cells[end].0 == 2 && end + 1 < len && cells[end + 1].0 == 0 {
-        end += 1;
-    }
-    while end + 1 < len {
-        let next = end + 1;
-        if cells[next].0 == 0 {
-            end = next;
-            continue;
-        }
-        if classify_word_char(cells[next].1) == target_class {
-            end = next;
-            if cells[end].0 == 2 && end + 1 < len && cells[end + 1].0 == 0 {
-                end += 1;
-            }
-        } else {
-            break;
-        }
-    }
-    (start as u16, end as u16)
+    vt.word_span_at(abs_row, col).unwrap_or((col, col))
 }
 
-/// Computes the inclusive logical line `((first_row, 0), (last_row, cols - 1))` across soft wraps.
+/// Delegates logical line selection across soft wraps to the VT engine (`libghostty-vt` `selection.h`).
 fn logical_line_span_at(vt: &dyn TerminalVt, abs_row: usize) -> ((usize, u16), (usize, u16)) {
-    let total = vt.total_row_count();
-    let max_row = total.saturating_sub(1);
-    let clamped = abs_row.min(max_row);
+    let clamped = abs_row.min(vt.total_row_count().saturating_sub(1));
     let max_col = vt.cols().saturating_sub(1);
-
-    let mut first = clamped;
-    let mut walked = 0usize;
-    while first > 0 && walked < MAX_SOFT_WRAP_WALK && vt_row_soft_wraps(vt, first - 1) {
-        first -= 1;
-        walked += 1;
-    }
-    let mut last = clamped;
-    walked = 0;
-    while last < max_row && walked < MAX_SOFT_WRAP_WALK && vt_row_soft_wraps(vt, last) {
-        last += 1;
-        walked += 1;
-    }
-    ((first, 0), (last, max_col))
+    vt.logical_line_span_at(clamped)
+        .unwrap_or(((clamped, 0), (clamped, max_col)))
 }
 
 fn hash_abs_row(vt: &dyn TerminalVt, abs_row: usize) -> Option<u64> {
@@ -1371,50 +1269,8 @@ fn hash_abs_row(vt: &dyn TerminalVt, abs_row: usize) -> Option<u64> {
     saw_any.then_some(h)
 }
 
-fn extract_row_slice(
-    vt: &dyn TerminalVt,
-    abs_row: usize,
-    c0: usize,
-    c1: usize,
-    cols: usize,
-) -> Option<(String, bool)> {
-    let mut row_chars: Vec<(u8, char, Vec<char>, bool)> = Vec::with_capacity(cols);
-    if !vt.visit_abs_row(abs_row, &mut |cell| {
-        row_chars.push((
-            cell.width,
-            cell.ch,
-            cell.zerowidth.to_vec(),
-            cell.attrs.soft_wrap,
-        ));
-    }) || row_chars.is_empty()
-    {
-        return None;
-    }
-    let row_len = row_chars.len();
-    let c0 = c0.min(row_len - 1);
-    let c1 = c1.min(row_len - 1);
-    let soft_wrapped = row_chars[row_len - 1].3;
-    let start = if row_chars[c0].0 == 0 && c0 > 0 && row_chars[c0 - 1].0 == 2 {
-        c0 - 1
-    } else {
-        c0
-    };
-    let mut raw = String::new();
-    if start <= c1 {
-        for item in &row_chars[start..=c1] {
-            if item.0 == 0 {
-                continue;
-            }
-            raw.push(item.1);
-            for &zch in &item.2 {
-                raw.push(zch);
-            }
-        }
-    }
-    Some((raw, soft_wrapped))
-}
-
-/// Extracts selected text for Normal/Word/Line (soft-wrap joining) or Block (rectangular columns).
+/// Extracts selected text for Normal/Word/Line (soft-wrap joining) or Block (rectangular columns)
+/// via `libghostty-vt` `selection.h` + `formatter.h`.
 #[must_use]
 pub fn extract_selected_text(
     vt: &dyn TerminalVt,
@@ -1422,123 +1278,25 @@ pub fn extract_selected_text(
     mode: SelectionMode,
 ) -> Option<String> {
     let total_rows = vt.total_row_count();
-    let cols = usize::from(vt.cols());
+    let cols = vt.cols();
     if total_rows == 0 || cols == 0 {
         return None;
     }
     let max_row = total_rows - 1;
-    let ((start_row, start_col), (end_row, end_col)) = sel.normalized();
-    let (first_row, last_row) = if mode == SelectionMode::Block {
-        (sel.anchor.0.min(sel.focus.0), sel.anchor.0.max(sel.focus.0).min(max_row))
+    let max_col = cols - 1;
+    if mode == SelectionMode::Block {
+        let first_row = sel.anchor.0.min(sel.focus.0).min(max_row);
+        let last_row = sel.anchor.0.max(sel.focus.0).min(max_row);
+        let lo_col = sel.anchor.1.min(sel.focus.1).min(max_col);
+        let hi_col = sel.anchor.1.max(sel.focus.1).min(max_col);
+        vt.extract_selection_text((first_row, lo_col), (last_row, hi_col), true)
     } else {
-        (start_row, end_row.min(max_row))
-    };
-    if first_row > max_row {
-        return None;
-    }
-    let block_lo = usize::from(sel.anchor.1.min(sel.focus.1)).min(cols - 1);
-    let block_hi = usize::from(sel.anchor.1.max(sel.focus.1)).min(cols - 1);
-
-    let mut out = String::new();
-    let mut content = false;
-    for abs_row in first_row..=last_row {
-        let (c0, c1) = if mode == SelectionMode::Block {
-            (block_lo, block_hi)
-        } else {
-            (
-                if abs_row == first_row {
-                    usize::from(start_col).min(cols - 1)
-                } else {
-                    0
-                },
-                if abs_row == last_row {
-                    usize::from(end_col).min(cols - 1)
-                } else {
-                    cols - 1
-                },
-            )
-        };
-        let Some((raw, soft_wrapped)) = extract_row_slice(vt, abs_row, c0, c1, cols) else {
-            if mode == SelectionMode::Block && abs_row < last_row {
-                out.push('\n');
-            }
-            continue;
-        };
-        let wrapped = mode != SelectionMode::Block && abs_row < last_row && soft_wrapped;
-        content |= !raw.trim_end().is_empty();
-        out.push_str(if wrapped { &raw } else { raw.trim_end() });
-        if !wrapped && abs_row < last_row {
-            out.push('\n');
+        let ((r0, c0), (r1, c1)) = sel.normalized();
+        if r0 > max_row {
+            return None;
         }
+        vt.extract_selection_text((r0, c0.min(max_col)), (r1.min(max_row), c1.min(max_col)), false)
     }
-    content.then_some(out)
-}
-
-/// Finds all case-insensitive non-overlapping occurrences of `query` across scrollback + viewport.
-fn find_search_matches(vt: &dyn TerminalVt, query: &str) -> Vec<SearchMatch> {
-    if query.is_empty() {
-        return Vec::new();
-    }
-    let needle_chars: Vec<char> = query.chars().flat_map(char::to_lowercase).collect();
-    if needle_chars.is_empty() {
-        return Vec::new();
-    }
-    let total_rows = vt.total_row_count();
-    let cols = usize::from(vt.cols());
-    let mut matches = Vec::new();
-    let mut row_lower: Vec<(char, u16, u16)> = Vec::with_capacity(cols);
-
-    for abs_row in 0..total_rows {
-        if matches.len() >= MAX_SEARCH_MATCHES {
-            break;
-        }
-        row_lower.clear();
-        if !vt.visit_abs_row(abs_row, &mut |cell| {
-            if cell.width == 0 {
-                return;
-            }
-            let c0 = cell.col;
-            let c1 = cell.col.saturating_add(u16::from(cell.width.saturating_sub(1)));
-            for lc in cell.ch.to_lowercase() {
-                row_lower.push((lc, c0, c1));
-            }
-            for &zch in cell.zerowidth {
-                for lc in zch.to_lowercase() {
-                    row_lower.push((lc, c0, c1));
-                }
-            }
-        }) {
-            continue;
-        }
-        let nlen = needle_chars.len();
-        if row_lower.len() < nlen {
-            continue;
-        }
-        let mut i = 0usize;
-        while i + nlen <= row_lower.len() {
-            let mut matched = true;
-            for k in 0..nlen {
-                if row_lower[i + k].0 != needle_chars[k] {
-                    matched = false;
-                    break;
-                }
-            }
-            if matched {
-                matches.push(SearchMatch {
-                    abs_row,
-                    start_col: row_lower[i].1,
-                    end_col: row_lower[i + nlen - 1].2,
-                });
-                if matches.len() >= MAX_SEARCH_MATCHES {
-                    break;
-                }
-                i += nlen;
-            } else {
-                i += 1;
-            }
-        }
-    }
-    matches
 }
 
 // ============================================================================
@@ -2419,13 +2177,13 @@ fn append_search_bar(
 mod tests {
     use super::*;
     use crate::palette::{PaletteRegistry, DEFAULT_BORING_PALETTE};
-    use crate::terminal_vt::{AlacrittyVt, MAX_VIEWER_SCROLLBACK_LINES};
+    use crate::terminal_vt::GhosttyVt;
     use crate::DisplayMode;
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
-    fn surface_80x24() -> Result<OwOMetalSurface<AlacrittyVt>, TerminalError> {
-        let mut s = OwOMetalSurface::new(AlacrittyVt::new(40, 10)?);
+    fn surface_80x24() -> Result<OwOMetalSurface<GhosttyVt>, TerminalError> {
+        let mut s = OwOMetalSurface::new(GhosttyVt::new(40, 10)?);
         s.set_grid_content_rect(Rect::new(0.0, 0.0, 400.0, 260.0));
         Ok(s)
     }
@@ -2491,7 +2249,7 @@ mod tests {
     fn alt_screen_wheel_translates_vertical_and_horizontal_arrows_and_mouse_mode() -> TestResult {
         let mut surface = surface_80x24()?;
         let mut events = Vec::new();
-        // Enter alternate screen with ?1007h (enabled by default in AlacrittyVt).
+        // Enter alternate screen with ?1007h (enabled by default in GhosttyVt).
         surface.feed_bytes(b"\x1b[?1049h\x1b[?1007h", FeedMode::Live, &mut events);
 
         let vert = surface.handle_scroll_precise(
@@ -2590,40 +2348,44 @@ mod tests {
 
     #[test]
     fn selection_tracks_scrollback_eviction_and_clears_when_evicted() -> TestResult {
-        let mut surface = OwOMetalSurface::new(AlacrittyVt::new(24, 6)?);
+        let mut vt = GhosttyVt::new(24, 6)?;
+        // Use a small 64 KiB page budget so eviction triggers deterministically in milliseconds.
+        vt.set_scrollback_max_bytes(64 * 1024)?;
+        let mut surface = OwOMetalSurface::new(vt);
         surface.set_grid_content_rect(Rect::new(0.0, 0.0, 300.0, 200.0));
         let mut events = Vec::new();
-        // Fill past MAX_VIEWER_SCROLLBACK_LINES (4000).
         let mut batch = String::new();
-        for i in 0..4_020 {
+        for i in 0..3_000 {
             use std::fmt::Write;
             let _ = writeln!(&mut batch, "evict-{i:05}\r");
         }
         surface.feed_bytes(batch.as_bytes(), FeedMode::Live, &mut events);
-        assert_eq!(surface.vt().scrollback_len(), MAX_VIEWER_SCROLLBACK_LINES);
+        let cap_len = surface.vt().scrollback_len();
+        assert!(cap_len > 20 && cap_len < 3_000, "expected bounded scrollback eviction, got {cap_len}");
 
-        // Select row 20 inside scrollback.
+        // Select a row deep enough to survive one eviction wave, then get evicted by a larger wave.
+        let target_row = cap_len / 2;
         surface.set_selection(TerminalSelection {
-            anchor: (20, 0),
-            focus: (20, 10),
+            anchor: (target_row, 0),
+            focus: (target_row, 10),
         });
         let before = surface
             .selected_text()
             .ok_or("expected initial selected row")?;
         assert!(before.starts_with("evict-"), "got {before}");
 
-        // Push 10 more lines -> ring evicts 10 lines; selection must track the same text!
+        // Push a small wave -> selection must stay pinned to the exact same text!
         let mut more = String::new();
-        for i in 4_020..4_030 {
+        for i in 3_000..3_020 {
             use std::fmt::Write;
             let _ = writeln!(&mut more, "evict-{i:05}\r");
         }
         surface.feed_bytes(more.as_bytes(), FeedMode::Live, &mut events);
         assert_eq!(surface.selected_text().as_deref(), Some(before.as_str()));
 
-        // Push 30 more lines -> original row 20 (shifted to 10) is evicted off the top -> clears cleanly!
+        // Push enough lines to evict the selected page completely -> selection clears cleanly!
         let mut flush = String::new();
-        for i in 4_030..4_060 {
+        for i in 3_020..6_500 {
             use std::fmt::Write;
             let _ = writeln!(&mut flush, "evict-{i:05}\r");
         }
@@ -2709,8 +2471,10 @@ mod tests {
     #[test]
     fn review_fixes_80col_eviction_backward_shift_extend_osc8_hover_and_hidden_cursor_ime()
     -> TestResult {
-        // 1. Eviction tracking works on an 80-column terminal capped by 4 MiB (< 4,000 lines).
-        let mut wide = OwOMetalSurface::new(AlacrittyVt::new(80, 10)?);
+        // 1. Eviction tracking works on an 80-column terminal bounded by byte cap.
+        let mut wide_vt = GhosttyVt::new(80, 10)?;
+        wide_vt.set_scrollback_max_bytes(128 * 1024)?;
+        let mut wide = OwOMetalSurface::new(wide_vt);
         wide.set_grid_content_rect(Rect::new(0.0, 0.0, 720.0, 260.0));
         let mut events = Vec::new();
         let mut fill = String::new();
@@ -2720,10 +2484,11 @@ mod tests {
         }
         wide.feed_bytes(fill.as_bytes(), FeedMode::Live, &mut events);
         let cap = wide.vt().scrollback_len();
-        assert!(cap > 100 && cap < 4_000, "expected 80-col byte cap < 4000, got {cap}");
+        assert!(cap > 20 && cap < 2_400, "expected 80-col byte cap < 2400, got {cap}");
+        let pick_row = cap / 2;
         wide.set_selection(TerminalSelection {
-            anchor: (15, 0),
-            focus: (15, 15),
+            anchor: (pick_row, 0),
+            focus: (pick_row, 15),
         });
         let pinned = wide.selected_text().ok_or("expected selected row")?;
         let mut more = String::new();
@@ -2749,7 +2514,7 @@ mod tests {
         s.handle_pointer_up();
 
         // 3. Soft-wrapped URL + OSC-8 hover spans clear on scroll; delimiter does not trigger hover.
-        let mut link_s = OwOMetalSurface::new(AlacrittyVt::new(16, 6)?);
+        let mut link_s = OwOMetalSurface::new(GhosttyVt::new(16, 6)?);
         link_s.set_grid_content_rect(Rect::new(0.0, 0.0, 200.0, 180.0));
         link_s.feed_bytes(
             b"(https://example.org/path).\r\n\x1b]8;;https://osc8.dev\x07click\x1b]8;;\x07\r\n\r\n\r\n\r\n\r\n\r\n",

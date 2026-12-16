@@ -24,10 +24,10 @@ use crate::terminal_surface::{
 };
 pub use crate::terminal_vt::{
     parse_osc7_cwd, validate_hyperlink_uri, TerminalColor, TerminalError,
-    MAX_VIEWER_SCROLLBACK_BYTES, MAX_VIEWER_SCROLLBACK_LINES,
+    MAX_VIEWER_SCROLLBACK_BYTES,
 };
 use crate::terminal_vt::{
-    AlacrittyVt, CellView, CursorShape, CursorState, FeedMode, TermModes, TerminalVt,
+    CellView, CursorShape, CursorState, FeedMode, GhosttyVt, TermModes, TerminalVt,
     UnderlineStyle, VtDamage, VtEvent, VtPaletteRgb,
 };
 use crate::DisplayMode;
@@ -345,11 +345,11 @@ impl TerminalSelection {
     }
 }
 
-/// Terminal screen buffer facade backed by a Seam 2 [`OwOMetalSurface<AlacrittyVt>`],
+/// Terminal screen buffer facade backed by a Seam 2 [`OwOMetalSurface<GhosttyVt>`],
 /// reading visible cells and scrollback on demand directly from the VT grid.
 #[derive(Debug)]
 pub struct Vt100Screen {
-    surface: OwOMetalSurface<AlacrittyVt>,
+    surface: OwOMetalSurface<GhosttyVt>,
     pending_pty_writes: VecDeque<u8>,
     pending_clipboard_store: Option<String>,
 }
@@ -359,7 +359,7 @@ impl Vt100Screen {
     #[must_use]
     pub fn default_80x24() -> Self {
         Self {
-            surface: OwOMetalSurface::new(AlacrittyVt::default_80x24()),
+            surface: OwOMetalSurface::new(GhosttyVt::default_80x24()),
             pending_pty_writes: VecDeque::new(),
             pending_clipboard_store: None,
         }
@@ -368,20 +368,20 @@ impl Vt100Screen {
     /// Creates a blank VT100 screen grid (`cols >= 1`, `rows >= 1`).
     pub fn new(cols: u16, rows: u16) -> Result<Self, TerminalError> {
         Ok(Self {
-            surface: OwOMetalSurface::new(AlacrittyVt::new(cols, rows)?),
+            surface: OwOMetalSurface::new(GhosttyVt::new(cols, rows)?),
             pending_pty_writes: VecDeque::new(),
             pending_clipboard_store: None,
         })
     }
 
-    /// Borrows the Seam 2 [`OwOMetalSurface<AlacrittyVt>`] owning viewport interaction state.
+    /// Borrows the Seam 2 [`OwOMetalSurface<GhosttyVt>`] owning viewport interaction state.
     #[must_use]
-    pub const fn surface(&self) -> &OwOMetalSurface<AlacrittyVt> {
+    pub const fn surface(&self) -> &OwOMetalSurface<GhosttyVt> {
         &self.surface
     }
 
-    /// Mutably borrows the Seam 2 [`OwOMetalSurface<AlacrittyVt>`].
-    pub fn surface_mut(&mut self) -> &mut OwOMetalSurface<AlacrittyVt> {
+    /// Mutably borrows the Seam 2 [`OwOMetalSurface<GhosttyVt>`].
+    pub fn surface_mut(&mut self) -> &mut OwOMetalSurface<GhosttyVt> {
         &mut self.surface
     }
 
@@ -949,14 +949,14 @@ impl PtyStreamTerminal {
         self.screen.clear_selection();
     }
 
-    /// Borrows the Seam 2 [`OwOMetalSurface<AlacrittyVt>`] owning viewport interaction state.
+    /// Borrows the Seam 2 [`OwOMetalSurface<GhosttyVt>`] owning viewport interaction state.
     #[must_use]
-    pub const fn surface(&self) -> &OwOMetalSurface<AlacrittyVt> {
+    pub const fn surface(&self) -> &OwOMetalSurface<GhosttyVt> {
         self.screen.surface()
     }
 
-    /// Mutably borrows the Seam 2 [`OwOMetalSurface<AlacrittyVt>`].
-    pub fn surface_mut(&mut self) -> &mut OwOMetalSurface<AlacrittyVt> {
+    /// Mutably borrows the Seam 2 [`OwOMetalSurface<GhosttyVt>`].
+    pub fn surface_mut(&mut self) -> &mut OwOMetalSurface<GhosttyVt> {
         self.screen.surface_mut()
     }
 

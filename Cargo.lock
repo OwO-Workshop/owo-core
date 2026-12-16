@@ -1103,12 +1103,12 @@ dependencies = [
 name = "owo-mux"
 version = "2.0.0"
 dependencies = [
- "alacritty_terminal",
  "libc",
  "owo-authd",
  "owo-buddyd",
  "owo-cli",
  "owo-ctl",
+ "owo-ghostty-vt",
  "owo-hw-broker",
  "owo-packs",
  "owo-ptyd",

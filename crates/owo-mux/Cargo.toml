@@ -11,9 +11,9 @@ default = []
 debug-metrics = ["owo-ctl/debug-metrics"]
 
 [dependencies]
-alacritty_terminal = "0.26.0"
 libc.workspace = true
 owo-ctl.workspace = true
+owo-ghostty-vt = { path = "../owo-ghostty-vt" }
 owo-packs = { path = "../owo-packs" }
 serde.workspace = true
 serde_json.workspace = true

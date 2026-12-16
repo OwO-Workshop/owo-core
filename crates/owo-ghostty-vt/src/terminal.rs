@@ -1,4 +1,4 @@
-//! Safe `!Send + !Sync` RAII [`GhosttyTerminal`] wrapper over `<ghostty/vt/terminal.h>`.
+//! Safe `Send + !Sync` RAII [`GhosttyTerminal`] wrapper over `<ghostty/vt/terminal.h>`.
 //!
 //! Aligns 1:1 with `crates/owo-mux/src/terminal_vt.rs` (Seam 1) while preserving zero-overhead
 //! access to native `libghostty-vt` v1.1.0 features (`GhosttyRenderState`, `selection.h`,
@@ -8,7 +8,6 @@ use std::ffi::c_void;
 use std::marker::PhantomData;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::ptr::{self, NonNull};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use owo_ctl::agent_profile::{parse_osc_agent_payload, AgentActivitySignal};
 
@@ -38,8 +37,6 @@ pub const DEFAULT_CELL_HEIGHT_PX: u32 = 21;
 
 /// Default DEC 2026 synchronized-output watchdog hold timeout (ms) on caller-supplied `Clock`.
 pub const DEFAULT_SYNC_UPDATE_TIMEOUT_MS: u64 = 150;
-
-static NEXT_TERMINAL_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Heap-allocated callback state owned via raw `NonNull<CallbackState>` (`Box::into_raw`) so
 /// `GHOSTTY_TERMINAL_OPT_USERDATA` never aliases a live Rust `Box<T>` (`noalias` / Stacked Borrows
@@ -152,27 +149,19 @@ impl CsiObserver {
     }
 
     fn observe(&mut self, data: &[u8], rows: u16, cursor_shape: &mut CursorShape) {
-        // Fast path: plain stdout at ground with no ESC or 8-bit C1 controls.
-        if self.state == VtParseState::Ground
-            && !data
-                .iter()
-                .any(|&b| b == 0x1b || matches!(b, 0x90 | 0x98 | 0x9b | 0x9d..=0x9f))
-        {
+        // Fast path: plain UTF-8 stdout at ground with no 7-bit ESC (`libghostty-vt` decodes
+        // `0x80..=0x9F` at ground as UTF-8, never as 8-bit C1 controls).
+        if self.state == VtParseState::Ground && !data.contains(&0x1b) {
             return;
         }
 
         for &b in data {
             match self.state {
-                VtParseState::Ground => match b {
-                    0x1b => self.state = VtParseState::Escape,
-                    0x9b => {
-                        self.len = 0;
-                        self.overflow = false;
-                        self.state = VtParseState::Csi;
+                VtParseState::Ground => {
+                    if b == 0x1b {
+                        self.state = VtParseState::Escape;
                     }
-                    0x90 | 0x98 | 0x9d..=0x9f => self.state = VtParseState::String,
-                    _ => {}
-                },
+                }
                 VtParseState::Escape => match b {
                     b'[' => {
                         self.len = 0;
@@ -314,16 +303,14 @@ fn parse_u16(bytes: &[u8]) -> Option<u16> {
     u16::try_from(parse_u32(bytes)?).ok()
 }
 
-/// Safe `!Send + !Sync` RAII terminal emulator handle backed by static `libghostty-vt` v1.1.0.
+/// Safe `Send + !Sync` RAII terminal emulator handle backed by static `libghostty-vt` v1.1.0.
 pub struct GhosttyTerminal {
-    id: u64,
     raw: sys::GhosttyTerminal,
     callbacks: NonNull<CallbackState>,
     internal_render_state: GhosttyRenderState,
     palette: VtPalette,
     scrollback_max_bytes: usize,
     generation: u64,
-    mutation_epoch: u64,
     last_damage_generation: Option<u64>,
     force_full_damage: bool,
     csi_observer: CsiObserver,
@@ -331,6 +318,13 @@ pub struct GhosttyTerminal {
     primary_resident_bytes: usize,
     _not_send_sync: PhantomData<*mut ()>,
 }
+
+// SAFETY: `GhosttyTerminal` exclusively owns its heap-allocated C handle, `CallbackState` box,
+// and `internal_render_state`, with zero thread-local state. Every C back-pointer wrapper
+// (`Selection<'a>`, `KittyGraphics<'a>`, `TerminalSearch<'a>`) borrows `self` by lifetime so
+// `GhosttyTerminal` cannot move across threads or drop while any handle exists. `!Sync` is
+// preserved via `PhantomData<*mut ()>` so concurrent unserialized access remains forbidden.
+unsafe impl Send for GhosttyTerminal {}
 
 impl GhosttyTerminal {
     /// Creates a new `80x24` terminal with `4 MiB` scrollback cap and sandboxed Kitty graphics.
@@ -366,14 +360,12 @@ impl GhosttyTerminal {
         };
 
         let mut term = Self {
-            id: NEXT_TERMINAL_ID.fetch_add(1, Ordering::Relaxed),
             raw,
             callbacks,
             internal_render_state,
             palette: VtPalette::default(),
             scrollback_max_bytes: DEFAULT_SCROLLBACK_MAX_BYTES,
             generation: 0,
-            mutation_epoch: 0,
             last_damage_generation: None,
             force_full_damage: true,
             csi_observer: CsiObserver::new(rows),
@@ -525,24 +517,12 @@ impl GhosttyTerminal {
         Ok(())
     }
 
-    pub(crate) fn id(&self) -> u64 {
-        self.id
-    }
-
     pub(crate) fn raw(&self) -> sys::GhosttyTerminal {
         self.raw
     }
 
-    pub(crate) fn mutation_epoch(&self) -> u64 {
-        self.mutation_epoch
-    }
-
     pub(crate) fn bump_generation(&mut self) {
         self.generation = self.generation.saturating_add(1);
-    }
-
-    fn bump_mutation_epoch(&mut self) {
-        self.mutation_epoch = self.mutation_epoch.saturating_add(1);
     }
 
     #[must_use]
@@ -607,7 +587,6 @@ impl GhosttyTerminal {
         }
 
         self.csi_observer.reset_regions(rows);
-        self.bump_mutation_epoch();
         self.refresh_primary_scrollback_stats();
         self.force_full_damage = true;
         self.bump_generation();
@@ -638,7 +617,6 @@ impl GhosttyTerminal {
             cb.pending_events.clear();
         }
         self.csi_observer.reset_all(rows);
-        self.bump_mutation_epoch();
         self.refresh_primary_scrollback_stats();
         self.force_full_damage = true;
         self.bump_generation();
@@ -694,7 +672,6 @@ impl GhosttyTerminal {
             cb.replay_mode = false;
         }
 
-        self.bump_mutation_epoch();
         self.refresh_primary_scrollback_stats();
         if !self.is_synchronized_update_active() {
             self.bump_generation();
@@ -903,6 +880,21 @@ impl GhosttyTerminal {
         self.scrollback_max_bytes
     }
 
+    /// Updates the scrollback memory ceiling in bytes and trims existing history if smaller.
+    pub fn set_scrollback_max_bytes(&mut self, max_bytes: usize) -> Result<(), VtError> {
+        // SAFETY: `GHOSTTY_TERMINAL_OPT_SCROLLBACK_MAX_BYTES` expects `*const size_t`.
+        check_result(unsafe {
+            sys::ghostty_terminal_set(
+                self.raw,
+                sys::GHOSTTY_TERMINAL_OPT_SCROLLBACK_MAX_BYTES,
+                (&raw const max_bytes).cast::<c_void>(),
+            )
+        })?;
+        self.scrollback_max_bytes = max_bytes;
+        self.refresh_primary_scrollback_stats();
+        Ok(())
+    }
+
     /// Scrolls the viewport by `delta` lines using OwO Seam 1 sign convention:
     /// positive `delta` scrolls UP into history, negative `delta` scrolls DOWN toward live bottom.
     pub fn scroll_lines(&mut self, delta: isize) {
@@ -977,7 +969,6 @@ impl GhosttyTerminal {
             ))?;
         }
         self.scroll_to_bottom();
-        self.bump_mutation_epoch();
         self.refresh_primary_scrollback_stats();
         self.force_full_damage = true;
         self.bump_generation();
@@ -1026,7 +1017,6 @@ impl GhosttyTerminal {
         };
         self.csi_observer.state = VtParseState::Ground;
         self.csi_observer.primary_scroll_region = (0, rows.saturating_sub(1));
-        self.bump_mutation_epoch();
         self.refresh_primary_scrollback_stats();
         self.force_full_damage = true;
         self.bump_generation();
