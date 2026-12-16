@@ -74,7 +74,7 @@ Shells that emit standard OSC 133 (`A`/`B`/`C`/`D`) markers record reflow-safe p
 
 Press `⇧⌘↑` or `⇧⌘↓` to jump the viewport to the previous or next prompt in scrollback without colliding with `⌘↑` / `⌘↓` session-rail switching. Single-click any line of a command's output with `⇧⌘-Click` to select that entire command output block (including when the terminal program captures the mouse, without opening links under the pointer), or press `⇧⌘A` to select the latest command's output block. Press `⌘C` afterward to copy the selected output to the macOS clipboard.
 
-All UI gestures route through OwO Control (`mux.prompt_jump`, `mux.select_output`). Control calls accept an optional `session` guard (rejecting stale focus with `InvalidParams`) and never read or mutate the macOS pasteboard. Missing OSC 133 prompts, non-output rows, or alternate-screen sessions return `{ "jumped": false, "scroll_offset": ... }` or `{ "selected": false }` without mutating viewport scroll or existing selection.
+All UI gestures route through OwO Control (`mux.prompt_jump`, `mux.select_output`). Control calls accept an optional `session` guard (rejecting stale focus with `InvalidParams`) and never read or mutate the macOS pasteboard. Oversized command output blocks stay fully selected locally for `⌘C`, while `mux.select_output` caps its RPC `text` field at 192 KiB JSON-encoded bytes (setting `"truncated": true`) so replies stay well below the 256 KiB Control frame limit. Missing OSC 133 prompts, non-output rows, or alternate-screen sessions return `{ "jumped": false, "scroll_offset": ... }` or `{ "selected": false }` without mutating viewport scroll or existing selection.
 
 | Gesture | CLI | MCP with the same JSON |
 | --- | --- | --- |
