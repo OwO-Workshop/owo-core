@@ -319,7 +319,141 @@ def stop(pid, exe):
     raise RuntimeError('service did not stop cleanly')
 
 
+LAUNCH_ENV_VARS = ('OWO_HOME', 'OWO_CTL_SOCK')
+LAUNCH_DISCOVER_ATTEMPTS = 60
+LAUNCH_DISCOVER_INTERVAL = 0.05
+
+
+def app_bundle(exe):
+    if sys.platform != 'darwin':
+        return None
+    path = Path(exe)
+    if (len(path.parents) >= 3 and path.parent.name == 'MacOS'
+            and path.parents[1].name == 'Contents'
+            and path.parents[2].suffix == '.app'):
+        bundle = path.parents[2]
+        if not bundle.is_symlink() and (bundle / 'Contents/Info.plist').is_file():
+            return bundle
+    return None
+
+
+def _same_exe(reported, target):
+    reported = reported.strip()
+    if not reported:
+        return False
+    target_path = Path(target)
+    if reported == str(target_path):
+        return True
+    rep_path = Path(reported)
+    if not rep_path.is_absolute() or rep_path.name != target_path.name:
+        return False
+    try:
+        return rep_path.resolve() == target_path.resolve()
+    except (OSError, RuntimeError):
+        return False
+
+
+def _pids_for_exe(exe):
+    pids = set()
+    for line in query('ps', '-ww', '-U', str(os.getuid()), '-o', 'pid=,comm=').splitlines():
+        parts = line.strip().split(None, 1)
+        if len(parts) == 2 and parts[0].isdigit() and _same_exe(parts[1], exe):
+            pids.add(int(parts[0]))
+    return pids
+
+
+class _LaunchedApp:
+    """Process handle for a macOS .app bundle launched via LaunchServices."""
+
+    def __init__(self, exe, before_pids):
+        self._exe = Path(exe)
+        self._pid = None
+        self._before_pids = before_pids
+        self._returncode = None
+
+    def _resolve_pid(self):
+        if self._returncode is not None:
+            return None
+        if self._pid is None:
+            try:
+                new_pids = _pids_for_exe(self._exe) - self._before_pids
+            except ERRORS:
+                return None
+            if new_pids:
+                self._pid = min(new_pids)
+        return self._pid
+
+    def _is_alive(self, pid):
+        try:
+            output = query('ps', '-ww', '-p', str(pid), '-o', 'uid=,comm=')
+        except ERRORS:
+            return False
+        parts = output.strip().split(None, 1)
+        if len(parts) != 2 or not parts[0].isdigit() or int(parts[0]) != os.getuid():
+            return False
+        return _same_exe(parts[1], self._exe)
+
+    def poll(self):
+        if self._returncode is not None:
+            return self._returncode
+        pid = self._resolve_pid()
+        if pid is None:
+            return 1
+        if self._is_alive(pid):
+            return None
+        self._returncode = 0
+        return 0
+
+    def terminate(self):
+        pid = self._resolve_pid()
+        if pid is None:
+            return
+        if not self._is_alive(pid):
+            self._returncode = 0
+            return
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except (ProcessLookupError, PermissionError):
+            self._returncode = 0
+
+    def wait(self, timeout=None):
+        deadline = None if timeout is None else time.monotonic() + timeout
+        while True:
+            code = self.poll()
+            if code is not None:
+                return code
+            if deadline is not None and time.monotonic() >= deadline:
+                raise subprocess.TimeoutExpired(cmd=[str(self._exe)], timeout=timeout)
+            time.sleep(0.1)
+
+
+def _open_command(bundle, flags):
+    cmd = ['/usr/bin/open', '-n', '-g']
+    for var in LAUNCH_ENV_VARS:
+        value = os.environ.get(var)
+        if value:
+            cmd.extend(['--env', f'{var}={value}'])
+    cmd.append(str(bundle))
+    if flags:
+        cmd.append('--args')
+        cmd.extend(flags)
+    return cmd
+
+
 def start(exe, flags):
+    bundle = app_bundle(exe)
+    if bundle is not None:
+        before = _pids_for_exe(exe)
+        subprocess.run(_open_command(bundle, flags), cwd=Path.home(),
+                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL, check=True, timeout=15)
+        app = _LaunchedApp(exe, before)
+        for attempt in range(LAUNCH_DISCOVER_ATTEMPTS):
+            if app._resolve_pid() is not None:
+                break
+            if attempt + 1 < LAUNCH_DISCOVER_ATTEMPTS:
+                time.sleep(LAUNCH_DISCOVER_INTERVAL)
+        return app
     return subprocess.Popen([exe, *flags], cwd=Path.home(), start_new_session=True,
                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                             stderr=subprocess.DEVNULL)
