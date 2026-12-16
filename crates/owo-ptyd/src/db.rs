@@ -1755,18 +1755,7 @@ impl PtydStore {
         cwd: &str,
     ) -> Result<SessionRecord, DbError> {
         let session_id = validate_non_empty_id(session_id, "session_id")?;
-        if cwd.is_empty()
-            || cwd.len() > 4096
-            || cwd.bytes().any(|b| b < 0x20 || b == 0x7f)
-            || !Path::new(cwd).is_absolute()
-            || Path::new(cwd)
-                .components()
-                .any(|c| matches!(c, std::path::Component::ParentDir))
-        {
-            return Err(DbError::InvalidInput(
-                "cwd must be a clean absolute directory path".to_owned(),
-            ));
-        }
+        let _ = validate_clean_abs_cwd(cwd)?;
         let now_i64 = i64::try_from(now_unix_ms()).unwrap_or(i64::MAX);
         let updated = self
             .conn
@@ -2043,6 +2032,24 @@ fn row_to_session(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionRecord> {
         created_ts_ms: u64::try_from(created).unwrap_or(0),
         updated_ts_ms: u64::try_from(updated).unwrap_or(0),
     })
+}
+
+/// Validates that `cwd` is a non-empty, bounded, control-free absolute path without `..`.
+pub(crate) fn validate_clean_abs_cwd(cwd: &str) -> Result<&Path, DbError> {
+    let path = Path::new(cwd);
+    if cwd.is_empty()
+        || cwd.len() > 4096
+        || cwd.bytes().any(|b| b < 0x20 || b == 0x7f)
+        || !path.is_absolute()
+        || path
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(DbError::InvalidInput(
+            "cwd must be a clean absolute directory path".to_owned(),
+        ));
+    }
+    Ok(path)
 }
 
 #[cfg(test)]

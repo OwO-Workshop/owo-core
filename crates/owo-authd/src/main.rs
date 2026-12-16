@@ -157,19 +157,19 @@ fn configure_probe_helper<K: owo_authd::KeychainBackend>(
     probe_helper: Option<PathBuf>,
     probe_interval: Duration,
 ) -> ProbeSchedule {
-    if let Some(helper) = probe_helper.clone() {
-        service.set_workspace_helper(helper, DEFAULT_PROBE_HELPER_TIMEOUT);
-    }
-    let probe_runner = match probe_helper.clone() {
-        Some(helper) => HelperProbeRunner::with_helper(helper, DEFAULT_PROBE_HELPER_TIMEOUT),
-        None => HelperProbeRunner::new(),
-    };
-    service.set_probe_runner(Box::new(probe_runner));
     match probe_helper {
         Some(helper) => {
+            service.set_workspace_helper(helper.clone(), DEFAULT_PROBE_HELPER_TIMEOUT);
+            service.set_probe_runner(Box::new(HelperProbeRunner::with_helper(
+                helper.clone(),
+                DEFAULT_PROBE_HELPER_TIMEOUT,
+            )));
             ProbeSchedule::with_helper(probe_interval, helper, DEFAULT_PROBE_HELPER_TIMEOUT)
         }
-        None => ProbeSchedule::new(probe_interval),
+        None => {
+            service.set_probe_runner(Box::new(HelperProbeRunner::new()));
+            ProbeSchedule::new(probe_interval)
+        }
     }
 }
 

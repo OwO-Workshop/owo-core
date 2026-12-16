@@ -16497,17 +16497,22 @@ fn resolve_live_workspace_cwd(
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
+fn strip_dot_local(host: &str) -> &str {
+    if host.len() >= 6 && host[host.len() - 6..].eq_ignore_ascii_case(".local") {
+        &host[..host.len() - 6]
+    } else {
+        host
+    }
+}
+
 fn is_local_osc7_host(host: &str, local_host: &str) -> bool {
     let trimmed = host.trim();
-    let stripped = trimmed
-        .strip_suffix(".local")
-        .or_else(|| trimmed.strip_suffix(".LOCAL"))
-        .unwrap_or(trimmed);
+    let norm_host = strip_dot_local(trimmed);
+    let norm_local = strip_dot_local(local_host.trim());
     trimmed.is_empty()
         || trimmed.eq_ignore_ascii_case("local")
         || trimmed.eq_ignore_ascii_case("localhost")
-        || trimmed.eq_ignore_ascii_case(local_host)
-        || stripped.eq_ignore_ascii_case(local_host)
+        || norm_host.eq_ignore_ascii_case(norm_local)
 }
 
 fn validate_local_osc7_cwd(raw: &str) -> Option<PathBuf> {
@@ -16950,28 +16955,47 @@ mod helper_intent_tests {
         assert_eq!(shell.active_session_cwd(), dir_a.as_path());
         assert!(shell.take_pty_actions().is_empty());
 
-        // Local host with `.local` suffix updates session_cwds and queues SetSessionCwd.
-        let local_osc7 = format!("\x1b]7;file://my-mac.local{}\x07", dir_b.display());
+        // Local host with mixed-case `.Local` suffix updates session_cwds and queues SetSessionCwd,
+        // and consecutive CWD changes coalesce into a single pending SetSessionCwd action.
+        let dir_c = root.join("repo-c");
+        std::fs::create_dir_all(&dir_c)?;
+        let osc7_b = format!("\x1b]7;file://my-mac.Local{}\x07", dir_b.display());
+        let osc7_c = format!("\x1b]7;file://my-mac.local{}\x07", dir_c.display());
         shell
             .terminal_mut()
             .screen_mut()
-            .feed_bytes(local_osc7.as_bytes());
+            .feed_bytes(osc7_b.as_bytes());
         assert!(shell.sync_terminal_cwds());
-        assert_eq!(shell.active_session_cwd(), dir_b.as_path());
+        shell
+            .terminal_mut()
+            .screen_mut()
+            .feed_bytes(osc7_c.as_bytes());
+        assert!(shell.sync_terminal_cwds());
+        assert_eq!(shell.active_session_cwd(), dir_c.as_path());
         let actions = shell.take_pty_actions();
         assert_eq!(
             actions,
             vec![PtyShellAction::SetSessionCwd {
                 session_id: active_id.clone(),
-                cwd: dir_b.to_string_lossy().into_owned(),
+                cwd: dir_c.to_string_lossy().into_owned(),
             }]
         );
+
+        // Traversal (`..`) and non-existent paths are rejected without mutating session_cwds.
+        let bad_traversal = format!("\x1b]7;file://localhost{}/../repo-a\x07", dir_b.display());
+        shell
+            .terminal_mut()
+            .screen_mut()
+            .feed_bytes(bad_traversal.as_bytes());
+        assert!(!shell.sync_terminal_cwds());
+        assert_eq!(shell.active_session_cwd(), dir_c.as_path());
+        assert!(shell.take_pty_actions().is_empty());
 
         // Repeating the same directory is a no-op.
         shell
             .terminal_mut()
             .screen_mut()
-            .feed_bytes(local_osc7.as_bytes());
+            .feed_bytes(osc7_c.as_bytes());
         assert!(!shell.sync_terminal_cwds());
         assert!(shell.take_pty_actions().is_empty());
 

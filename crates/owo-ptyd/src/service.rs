@@ -1512,19 +1512,8 @@ impl PtydService {
                 "session '{sid}' is not local and cannot accept a local cwd"
             )));
         }
-        let path = Path::new(cwd);
-        if cwd.is_empty()
-            || cwd.len() > 4096
-            || cwd.bytes().any(|b| b < 0x20 || b == 0x7f)
-            || !path.is_absolute()
-            || path
-                .components()
-                .any(|c| matches!(c, Component::ParentDir))
-        {
-            return Err(PtydError::InvalidParams(
-                "cwd must be a clean absolute directory path".to_owned(),
-            ));
-        }
+        let path = crate::db::validate_clean_abs_cwd(cwd)
+            .map_err(|err| PtydError::InvalidParams(err.to_string()))?;
         if !std::fs::metadata(path).is_ok_and(|m| m.is_dir()) {
             return Err(PtydError::InvalidParams(
                 "cwd must refer to an existing local directory".to_owned(),
@@ -3385,5 +3374,82 @@ fn to_map<T: Serialize>(value: &T) -> Result<Map<String, Value>, PtydError> {
         Err(err) => Err(PtydError::InvalidParams(format!(
             "failed to serialize action response: {err}"
         ))),
+    }
+}
+
+#[cfg(test)]
+mod set_cwd_tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn set_session_cwd_updates_local_and_rejects_remote_missing_and_non_dir(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let root = std::env::temp_dir().join(format!("owo-ptyd-setcwd-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let dir_a = root.join("dir-a");
+        let dir_b = root.join("dir-b");
+        let regular_file = root.join("not-a-dir.txt");
+        fs::create_dir_all(&dir_a)?;
+        fs::create_dir_all(&dir_b)?;
+        fs::write(&regular_file, "file")?;
+
+        let mut svc = PtydService::open(PtydConfig::in_dir(&root.join("ptyd")))?;
+        let _ = svc.create_session(CreateSessionParams {
+            session_id: Some("local-1".into()),
+            title: "Local".into(),
+            folder_id: None,
+            host_id: None,
+            transport: None,
+            ssh_target: None,
+            program: "/bin/sh".into(),
+            args: Vec::new(),
+            cwd: Some(dir_a.to_string_lossy().into_owned()),
+            env: Vec::new(),
+            cols: 80,
+            rows: 24,
+            provider: None,
+            auth_profile: None,
+            spawn_pty: false,
+        })?;
+        let _ = svc.create_session(CreateSessionParams {
+            session_id: Some("remote-1".into()),
+            title: "Remote".into(),
+            folder_id: None,
+            host_id: Some("prod-box".into()),
+            transport: Some(TransportKind::Ssh),
+            ssh_target: Some("dev@prod-box".into()),
+            program: "/bin/sh".into(),
+            args: Vec::new(),
+            cwd: None,
+            env: Vec::new(),
+            cols: 80,
+            rows: 24,
+            provider: None,
+            auth_profile: None,
+            spawn_pty: false,
+        })?;
+
+        let dir_b_str = dir_b.to_string_lossy().into_owned();
+        let updated = svc.set_session_cwd("local-1", &dir_b_str)?;
+        assert_eq!(updated.session.cwd.as_deref(), Some(dir_b_str.as_str()));
+
+        // Remote session fails closed.
+        assert!(svc.set_session_cwd("remote-1", &dir_b_str).is_err());
+        // Missing directory and regular file fail closed.
+        assert!(svc
+            .set_session_cwd("local-1", &root.join("missing").to_string_lossy())
+            .is_err());
+        assert!(svc
+            .set_session_cwd("local-1", &regular_file.to_string_lossy())
+            .is_err());
+        // Session CWD remains unchanged after rejected updates.
+        assert_eq!(
+            svc.session_view("local-1")?.session.cwd.as_deref(),
+            Some(dir_b_str.as_str())
+        );
+
+        let _ = fs::remove_dir_all(&root);
+        Ok(())
     }
 }
