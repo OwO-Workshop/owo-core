@@ -914,7 +914,7 @@ fn ticket_370_cold_boot_detached_local_1_recovers_and_close_all_stays_zero() -> 
     }
     assert!(
         !active_sid.is_empty() && active_sid != "local-1",
-        "cold boot must allocate a fresh live session avoiding detached local-1, got {active_sid:?}"
+        "cold boot must allocate a fresh live session avoiding detached local-1"
     );
 
     // 2. External close-all AFTER initial bootstrap MUST still stay cleanly at 0 live sessions,
@@ -1291,7 +1291,7 @@ fn ticket_370_cleared_active_session_bootstraps_and_conflict_retries_without_id(
     assert_eq!(
         recorded_sids.len(),
         3,
-        "expected exactly 3 session_create calls (boot None, explicit conflicted Some, retry None), got {recorded_sids:?}"
+        "expected exactly 3 session_create calls (boot None, explicit conflicted Some, retry None)"
     );
     assert_eq!(recorded_sids[0], None, "auto-bootstrap must send session_id=None");
     assert!(
