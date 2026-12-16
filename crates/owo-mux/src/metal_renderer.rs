@@ -9,8 +9,9 @@
 //! 3. `SceneSprite`: nearest-neighbor pixel-art blits backed by a bounded `RGBA8Unorm` GPU
 //!    shelf atlas (plus a bounded LRU fallback for oversized sprites), supporting `flip_x`,
 //!    sub-rects, and color tint.
-//! 4. `SceneText` (mono): `0xProto` CoreText tight-cropped `R8Unorm` alpha-mask GPU shelf-LRU
-//!    atlas (color-independent reuse, 4 MiB) with exact physical-pixel clipping.
+//! 4. `SceneText` (mono): CoreText (`0xProto` UI + configurable terminal font) tight-cropped
+//!    `R8Unorm` alpha-mask GPU shelf-LRU atlas (color-independent reuse, 4 MiB) with gamma-1.8
+//!    font smoothing and exact physical-pixel clipping.
 //! 5. `SceneText` (color): `kCTFontTraitColorGlyphs` tight-cropped premultiplied `BGRA8Unorm`
 //!    color-emoji GPU shelf-LRU atlas (4 MiB) with dim/alpha scaling.
 //! 6. `Undercurl`: analytical anti-aliased sine-wave undercurl fragment shader matching CPU parity.
@@ -50,8 +51,8 @@ mod macos_gpu {
     use std::time::Instant;
 
     use crate::raster::{
-        italic_overhang_px, normalize_terminal_font_family, CoreTextCache, GlyphBitmap,
-        ShapedCellGlyph, DEFAULT_TERMINAL_FONT_FAMILY, MAX_PHYS_FONT_SIZE,
+        font_family_style_hash, italic_overhang_px, normalize_terminal_font_family, CoreTextCache,
+        GlyphBitmap, ShapedCellGlyph, DEFAULT_TERMINAL_FONT_FAMILY, MAX_PHYS_FONT_SIZE,
     };
     use crate::render_target::{
         compute_cell_decorations, effective_cell_color, iter_cell_grid_clusters, ActivationPolicy,
@@ -945,18 +946,6 @@ fragment float4 undercurl_frag(UndercurlOut in [[stage_in]]) {
         italic: bool,
     }
 
-    fn font_family_style_hash(family: &str) -> u64 {
-        if family.eq_ignore_ascii_case(DEFAULT_TERMINAL_FONT_FAMILY) {
-            return 0;
-        }
-        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-        for b in family.bytes() {
-            h ^= u64::from(b.to_ascii_lowercase());
-            h = h.wrapping_mul(0x0100_0000_01b3);
-        }
-        h
-    }
-
     #[derive(Debug, Clone, Copy)]
     struct CachedGlyphTile {
         atlas_x: u32,
@@ -1525,17 +1514,14 @@ fragment float4 undercurl_frag(UndercurlOut in [[stage_in]]) {
             empty_tile
         }
 
-        /// Looks up or rasterizes and queues a shaped cell-grid glyph upload (`CTLine`/`CTRun`)
-        /// into either the `R8Unorm` monochrome shelf atlas or the `BGRA8Unorm` color emoji atlas.
-        fn get_or_upload_shaped(
+        fn get_or_upload_entry(
             &mut self,
-            family: &str,
             style: TextMaskStyleKey,
-            shaped: &ShapedCellGlyph,
+            key: &str,
+            shaped: Option<(&str, &ShapedCellGlyph)>,
             ctx: FrameAtlasContext,
             uploads: &mut PendingUploadQueue,
         ) -> Result<(CachedGlyphTile, bool), RenderError> {
-            let key = shaped.cache_key.as_str();
             if let Some(tile) = self.mono.lookup(style, key, ctx.current_frame) {
                 return Ok((tile, false));
             }
@@ -1546,13 +1532,21 @@ fragment float4 undercurl_frag(UndercurlOut in [[stage_in]]) {
                 return Ok((tile, false));
             }
 
-            let glyph = self.coretext.rasterize_shaped_glyph(
-                family,
-                style.bold,
-                style.italic,
-                style.phys_size_tenths,
-                &shaped.source,
-            )?;
+            let glyph = match shaped {
+                Some((family, g)) => self.coretext.rasterize_shaped_glyph(
+                    family,
+                    style.bold,
+                    style.italic,
+                    style.phys_size_tenths,
+                    &g.source,
+                )?,
+                None => self.coretext.rasterize_glyph(
+                    style.bold,
+                    style.italic,
+                    style.phys_size_tenths,
+                    key,
+                )?,
+            };
             if glyph.width == 0 || glyph.height == 0 {
                 return Ok((self.cache_empty_tile(style, key, &glyph), false));
             }
@@ -1564,6 +1558,25 @@ fragment float4 undercurl_frag(UndercurlOut in [[stage_in]]) {
             backing.insert_tile(style, key, &glyph, bytes, ctx, uploads)
         }
 
+        /// Looks up or rasterizes and queues a shaped cell-grid glyph upload (`CTLine`/`CTRun`)
+        /// into either the `R8Unorm` monochrome shelf atlas or the `BGRA8Unorm` color emoji atlas.
+        fn get_or_upload_shaped(
+            &mut self,
+            family: &str,
+            style: TextMaskStyleKey,
+            shaped: &ShapedCellGlyph,
+            ctx: FrameAtlasContext,
+            uploads: &mut PendingUploadQueue,
+        ) -> Result<(CachedGlyphTile, bool), RenderError> {
+            self.get_or_upload_entry(
+                style,
+                shaped.cache_key.as_str(),
+                Some((family, shaped)),
+                ctx,
+                uploads,
+            )
+        }
+
         /// Looks up or rasterizes and queues a glyph upload into either the `R8Unorm` monochrome
         /// shelf atlas or the `BGRA8Unorm` color emoji shelf atlas without blocking the GPU.
         fn get_or_upload(
@@ -1573,31 +1586,7 @@ fragment float4 undercurl_frag(UndercurlOut in [[stage_in]]) {
             ctx: FrameAtlasContext,
             uploads: &mut PendingUploadQueue,
         ) -> Result<(CachedGlyphTile, bool), RenderError> {
-            if let Some(tile) = self.mono.lookup(style, text, ctx.current_frame) {
-                return Ok((tile, false));
-            }
-            if let Some(tile) = self.color.lookup(style, text, ctx.current_frame) {
-                return Ok((tile, false));
-            }
-            if let Some(&tile) = self.empty_entries.get(&style).and_then(|m| m.get(text)) {
-                return Ok((tile, false));
-            }
-
-            let glyph = self.coretext.rasterize_glyph(
-                style.bold,
-                style.italic,
-                style.phys_size_tenths,
-                text,
-            )?;
-            if glyph.width == 0 || glyph.height == 0 {
-                return Ok((self.cache_empty_tile(style, text, &glyph), false));
-            }
-
-            let (backing, bytes) = match &glyph.bitmap {
-                GlyphBitmap::AlphaMask(alpha) => (&mut self.mono, alpha.as_slice()),
-                GlyphBitmap::ColorBgra8(bgra) => (&mut self.color, bgra.as_slice()),
-            };
-            backing.insert_tile(style, text, &glyph, bytes, ctx, uploads)
+            self.get_or_upload_entry(style, text, None, ctx, uploads)
         }
     }
 
@@ -2395,6 +2384,14 @@ fragment float4 undercurl_frag(UndercurlOut in [[stage_in]]) {
             let current_frame = self.frame_seq;
             let completed_frame = self.completed_frame_seq;
 
+            let term_family = normalize_terminal_font_family(
+                scene
+                    .terminal_font_family
+                    .as_deref()
+                    .unwrap_or(DEFAULT_TERMINAL_FONT_FAMILY),
+            );
+            let term_family_hash = font_family_style_hash(&term_family);
+
             'prepare: for attempt in 0..2 {
                 self.prepared.clear();
                 let scale = scene.scale;
@@ -2499,13 +2496,6 @@ fragment float4 undercurl_frag(UndercurlOut in [[stage_in]]) {
                         device: self.device.as_non_null(),
                         sel_replace_region: self.selectors.sel_replace_region,
                     };
-                    let term_family = normalize_terminal_font_family(
-                        scene
-                            .terminal_font_family
-                            .as_deref()
-                            .unwrap_or(DEFAULT_TERMINAL_FONT_FAMILY),
-                    );
-                    let term_family_hash = font_family_style_hash(&term_family);
                     for item in scene.texts.iter().filter(|t| t.z_layer == z) {
                         let Some((mut style, text_box)) =
                             validate_text_item(item, scale, phys_w, phys_h)
@@ -2533,11 +2523,13 @@ fragment float4 undercurl_frag(UndercurlOut in [[stage_in]]) {
                             };
                             let overhang =
                                 italic_overhang_px(grid_style.italic, text_box.phys_font_size);
-                            let clip_x0_i = ((text_box.rx.floor() as i64) - 2)
+                            let base_clip_x0 =
+                                (text_box.rx.floor() as i64).clamp(0, i64::from(text_box.phys_w));
+                            let base_clip_x1 = ((text_box.rx + text_box.rw).ceil() as i64)
                                 .clamp(0, i64::from(text_box.phys_w));
-                            let clip_x1_i = (((text_box.rx + text_box.rw).ceil() as i64)
-                                + overhang)
-                                .clamp(0, i64::from(text_box.phys_w));
+                            let clip_x0_i = (base_clip_x0 - 2).clamp(0, i64::from(text_box.phys_w));
+                            let clip_x1_i =
+                                (base_clip_x1 + overhang).clamp(0, i64::from(text_box.phys_w));
                             let clip_x0_f = clip_x0_i as f64;
                             let clip_x1_f = clip_x1_i as f64;
                             let (shaped, total_cols) =

@@ -288,7 +288,7 @@ mod macos_window {
         DEFAULT_CAPTURE_WIDTH,
     };
     use owo_mux::runtime_bridge::MuxRuntime;
-    use owo_mux::shell::{terminal_grid_for_viewport, MuxCursorKind, RefreshRequest};
+    use owo_mux::shell::{MuxCursorKind, RefreshRequest};
     use owo_mux::text_editor::{format_dropped_payload, resolve_dropped_payload, DroppedPayload};
     use serde_json::Map;
 
@@ -1436,8 +1436,7 @@ mod macos_window {
             return false;
         }
         if req == RefreshRequest::LiveRefresh {
-            let (cols, rows) =
-                terminal_grid_for_viewport(logical_w, logical_h, rt.shell().right_panel().is_open);
+            let (cols, rows) = rt.shell().terminal_grid_for_current_state(logical_w, logical_h);
             let cur_cols = rt.shell().terminal().screen().cols();
             let cur_rows = rt.shell().terminal().screen().rows();
             if cols != cur_cols || rows != cur_rows {
@@ -1707,8 +1706,7 @@ mod macos_window {
                         let _ = write_clipboard_string(&clip_text);
                     }
                     if rt.shell().right_panel().is_open != was_right_open {
-                        let (cols, rows) =
-                            terminal_grid_for_viewport(w, h, rt.shell().right_panel().is_open);
+                        let (cols, rows) = rt.shell().terminal_grid_for_current_state(w, h);
                         if let Err(err) = rt.resize_active_terminal(cols, rows) {
                             eprintln!("owo-mux panel-toggle resize warning: {err}");
                         }
@@ -3418,6 +3416,7 @@ mod macos_window {
                             if resized {
                                 ui.display_hz = ui.surface.query_display_max_hz();
                                 rt.pacer_mut().set_display_max_hz(ui.display_hz);
+                                let _ = rt.shell_mut().sync_display_scale(ui.surface.scale);
                                 let (cols, rows) =
                                     rt.shell().terminal_grid_for_current_state(w, h);
                                 if let Err(err) =
@@ -3443,6 +3442,7 @@ mod macos_window {
                             match rt.poll_active_terminal() {
                                 Ok(bytes_read) => {
                                     if bytes_read > 0 {
+                                        rt.shell_mut().record_cursor_activity(now_ms);
                                         ui.sched.dirty = true;
                                         ui.sched.last_activity_at = Some(Instant::now());
                                     } else if rt.shell().terminal().is_attached() != was_attached {
@@ -4316,7 +4316,8 @@ mod macos_window {
         if let Ok(mut rt) = runtime.lock() {
             rt.pacer_mut().set_display_max_hz(display_hz);
             rt.sample_local_telemetry();
-            let (cols, rows) = terminal_grid_for_viewport(w, h, rt.shell().right_panel().is_open);
+            let _ = rt.shell_mut().sync_display_scale(scale);
+            let (cols, rows) = rt.shell().terminal_grid_for_current_state(w, h);
             if let Err(err) = rt.resize_active_terminal(cols, rows) {
                 eprintln!("owo-mux initial resize warning: {err}");
             }

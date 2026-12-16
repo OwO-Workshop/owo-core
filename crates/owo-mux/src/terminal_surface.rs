@@ -1482,13 +1482,22 @@ fn effective_cell_style(
     // Enforce WCAG AA (>= 4.5) foreground contrast over selection highlight so colored/muted text stays readable.
     if is_selected {
         let sel_bg = composite_over(sel_color, bg.unwrap_or(t.term_bg));
-        if dim || wcag_contrast_ratio(fg, sel_bg) < 4.5 {
-            let candidate = if wcag_contrast_ratio(fg, sel_bg) >= 4.5 {
-                fg
-            } else {
-                contrast_on(sel_bg)
-            };
-            fg = candidate;
+        let cur_contrast = wcag_contrast_ratio(fg, sel_bg);
+        if dim || cur_contrast < 4.5 {
+            if cur_contrast < 4.5 {
+                let ink_dark = ColorRgba::rgb(0x10, 0x14, 0x1c);
+                let dark = if wcag_contrast_ratio(ink_dark, sel_bg) >= 4.5 {
+                    ink_dark
+                } else {
+                    ColorRgba::rgb(0x00, 0x00, 0x00)
+                };
+                let light = ColorRgba::rgb(0xff, 0xff, 0xff);
+                fg = if wcag_contrast_ratio(dark, sel_bg) >= wcag_contrast_ratio(light, sel_bg) {
+                    dark
+                } else {
+                    light
+                };
+            }
             dim = false;
         }
     }

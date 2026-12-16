@@ -1,4 +1,4 @@
-//! Shared RGBA8 CPU + CoreText (`0xProto`) rasterizer implementing [`MuxRenderTarget`].
+//! Shared RGBA8 CPU + CoreText (`0xProto` UI + configurable terminal font) rasterizer implementing [`MuxRenderTarget`].
 //!
 //! Renders Variant `#16` scenes in strict ascending `z_layer` order (`0..=255`), and within each
 //! `z_layer`:
@@ -7,8 +7,9 @@
 //! 2. `scene.quads`: soft drop shadows, hard pixel shadows, outer outlines, alpha-blended fills
 //!    (with optional `corner_radius`), crisp borders (square or rounded), and TL/BR inset bevels
 //! 3. `scene.sprites`: nearest-neighbor RGBA8 alpha-blended blits (supporting `flip_x`)
-//! 4. `scene.texts`: clipped, aligned `0xProto-Regular` / `0xProto-Bold` glyphs via bounded LRU
-//!    CoreText tight-bitmap cache
+//! 4. `scene.texts`: clipped, aligned `0xProto` UI text and CoreText `CTLine`/`CTRun`-shaped
+//!    terminal cell-grid runs (with programming ligatures & gamma-1.8 smoothing) via bounded LRU
+//!    tight-bitmap cache
 
 use std::collections::HashMap;
 use std::time::Instant;
@@ -75,6 +76,22 @@ pub fn normalize_terminal_font_family(raw: &str) -> String {
         return DEFAULT_TERMINAL_FONT_FAMILY.to_owned();
     }
     trimmed.chars().take(128).collect()
+}
+
+/// Computes a stable style-key hash for a normalized terminal font family (`0` reserved for
+/// bundled `0xProto` so UI chrome and default terminal caches share zero-overhead keys).
+// shortcut: 64-bit FNV-1a family hash, upgrade to interned family ID if custom font catalog grows large.
+#[must_use]
+pub(crate) fn font_family_style_hash(family: &str) -> u64 {
+    if family.eq_ignore_ascii_case(DEFAULT_TERMINAL_FONT_FAMILY) {
+        return 0;
+    }
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in family.bytes() {
+        h ^= u64::from(b.to_ascii_lowercase());
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    if h == 0 { 1 } else { h }
 }
 
 /// Computes horizontal italic overhang allowance in physical pixels shared identically by
@@ -161,7 +178,7 @@ pub struct SceneRasterTarget {
 }
 
 impl SceneRasterTarget {
-    /// Initializes the shared `0xProto` CoreText rasterizer without creating any window or dock icon.
+    /// Initializes the shared CoreText (`0xProto` + configurable terminal font) rasterizer without creating any window or dock icon.
     pub fn new() -> Result<Self, RenderError> {
         #[cfg(target_os = "macos")]
         {
@@ -1625,10 +1642,10 @@ mod macos_text {
     };
 
     use super::{
-        blend_pixel, blend_premul_span, div255_round, fill_rect_solid, italic_overhang_px,
-        normalize_terminal_font_family, FrameSurface, RenderError, SceneText, TerminalCellMetrics,
-        TextAlign, DEFAULT_TERMINAL_FONT_FAMILY, FONT_BOLD_BYTES, FONT_ITALIC_BYTES,
-        FONT_REGULAR_BYTES,
+        blend_pixel, blend_premul_span, div255_round, fill_rect_solid, font_family_style_hash,
+        italic_overhang_px, normalize_terminal_font_family, FrameSurface, RenderError, SceneText,
+        TerminalCellMetrics, TextAlign, DEFAULT_TERMINAL_FONT_FAMILY, FONT_BOLD_BYTES,
+        FONT_ITALIC_BYTES, FONT_REGULAR_BYTES,
     };
 
     const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
@@ -2011,9 +2028,9 @@ mod macos_text {
             .map_err(|msg| RenderError::CommandExecution(msg.clone()))
     }
 
-    #[derive(Debug, Clone, PartialEq, Eq, Hash)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
     struct TextStyleKey {
-        family: String,
+        family_hash: u64,
         phys_size_tenths: u32,
         bold: bool,
         italic: bool,
@@ -2432,17 +2449,20 @@ mod macos_text {
 
     #[derive(Debug)]
     pub(crate) struct CoreTextCache {
-        fonts: HashMap<(String, bool, bool, u32), CfRef>,
-        pua_fonts: HashMap<(usize, u32), CfRef>,
+        /// Two-level font cache keyed by normalized family -> `(bold, italic, phys_size_tenths)`.
+        fonts: HashMap<String, HashMap<(bool, bool, u32), CfRef>>,
+        font_entries: usize,
+        pua_fonts: HashMap<(usize, u32, u32), CfRef>,
         /// Two-level map enables zero-allocation `&str` lookups on cache hits.
         runs: HashMap<TextStyleKey, HashMap<String, CachedTextRun>>,
-        /// Bounded cache of primary-font `CTLine` shaping results to eliminate per-frame FFI on warm lines.
+        /// Bounded cache of primary-font ASCII `CTLine` shaping results to eliminate per-frame FFI on warm lines.
         shape_cache: HashMap<TextStyleKey, HashMap<String, Vec<CachedPrimaryShapedGlyph>>>,
         shape_cache_entries: usize,
         run_entries: usize,
         run_bytes: usize,
         tick: u64,
         row_scratch: Vec<u8>,
+        last_gamma_lut: Option<(ColorRgba, [[u8; 4]; 256])>,
     }
 
     impl CoreTextCache {
@@ -2450,6 +2470,7 @@ mod macos_text {
             let _ = global_font_assets()?;
             Ok(Self {
                 fonts: HashMap::new(),
+                font_entries: 0,
                 pua_fonts: HashMap::new(),
                 runs: HashMap::new(),
                 shape_cache: HashMap::new(),
@@ -2458,7 +2479,19 @@ mod macos_text {
                 run_bytes: 0,
                 tick: 0,
                 row_scratch: Vec::new(),
+                last_gamma_lut: None,
             })
+        }
+
+        fn gamma_lut_for(&mut self, fg: ColorRgba) -> [[u8; 4]; 256] {
+            if let Some((cached_fg, lut)) = self.last_gamma_lut {
+                if cached_fg == fg {
+                    return lut;
+                }
+            }
+            let lut = build_gamma_lut(fg);
+            self.last_gamma_lut = Some((fg, lut));
+            lut
         }
 
         /// Returns primary `0xProto` `(ascent, descent)` in physical pixels for a font style.
@@ -2587,22 +2620,18 @@ mod macos_text {
             let base_col = seg[0].0;
             let all_unit_width = seg.iter().all(|&(_, w, _)| w == 1);
             let mut seg_text = String::with_capacity(seg.len() * 2);
-            // Maps each span's starting UTF-16 code-unit index -> `(col, width, grapheme)`.
-            let mut utf16_map: Vec<(isize, usize, u16, &str)> = Vec::with_capacity(seg.len());
-            let mut utf16_cursor = 0isize;
-            for &(col, width, grapheme) in seg {
-                utf16_map.push((utf16_cursor, col, width, grapheme));
+            for &(_, _, grapheme) in seg {
                 seg_text.push_str(grapheme);
-                utf16_cursor += grapheme.encode_utf16().count() as isize;
             }
 
             let style_key = TextStyleKey {
-                family: normalize_terminal_font_family(family),
+                family_hash: font_family_style_hash(family),
                 phys_size_tenths,
                 bold,
                 italic,
             };
-            if all_unit_width {
+            let is_ascii_unit = all_unit_width && seg_text.is_ascii();
+            if is_ascii_unit {
                 if let Some(cached) = self
                     .shape_cache
                     .get(&style_key)
@@ -2623,6 +2652,14 @@ mod macos_text {
                     }
                     return Ok(());
                 }
+            }
+
+            // Maps each span's starting UTF-16 code-unit index -> `(col, width, grapheme)`.
+            let mut utf16_map: Vec<(isize, usize, u16, &str)> = Vec::with_capacity(seg.len());
+            let mut utf16_cursor = 0isize;
+            for &(col, width, grapheme) in seg {
+                utf16_map.push((utf16_cursor, col, width, grapheme));
+                utf16_cursor += grapheme.encode_utf16().count() as isize;
             }
 
             let assets = global_font_assets()?;
@@ -2656,12 +2693,15 @@ mod macos_text {
             let mut pos_buf: Vec<CGPoint> = Vec::new();
             let mut idx_buf: Vec<isize> = Vec::new();
             let mut key_buf = String::with_capacity(32);
-            let mut cacheable = all_unit_width && seg_text.len() <= 256;
+            let mut cacheable = is_ascii_unit && seg_text.len() <= 256;
             let mut cached_entries: Vec<CachedPrimaryShapedGlyph> = if cacheable {
                 Vec::with_capacity(seg.len())
             } else {
                 Vec::new()
             };
+            let seg_out_start = out.len();
+            let mut col_origin: Vec<Option<CGPoint>> = vec![None; seg.len()];
+            let mut col_fallback: Vec<bool> = vec![false; seg.len()];
 
             for r_idx in 0..run_count {
                 // SAFETY: `r_idx` is strictly within `0..run_count`.
@@ -2694,7 +2734,12 @@ mod macos_text {
                 let font_hash = if is_primary_run {
                     0u64
                 } else {
-                    font_postscript_hash(run_font)
+                    let h = font_postscript_hash(run_font);
+                    if h == 0 {
+                        (run_font as usize as u64) | 1
+                    } else {
+                        h
+                    }
                 };
 
                 glyphs_buf.resize(g_count, 0);
@@ -2711,9 +2756,6 @@ mod macos_text {
                     CTRunGetStringIndices(run, range, idx_buf.as_mut_ptr());
                 }
 
-                let mut last_col: Option<usize> = None;
-                let mut cluster_origin = CGPoint::default();
-
                 for k in 0..g_count {
                     let glyph_id = glyphs_buf[k];
                     let str_idx = idx_buf[k];
@@ -2724,29 +2766,40 @@ mod macos_text {
                         continue;
                     };
 
+                    if col_fallback[map_pos] {
+                        continue;
+                    }
                     if glyph_id == 0 || run_is_last_resort {
                         cacheable = false;
-                        // Fall back to full single-cluster path (Nerd Font PUA probe + geometric fallback).
-                        if last_col != Some(col) {
-                            out.push(ShapedCellGlyph {
-                                col,
-                                span_width,
-                                x_offset_px: 0.0,
-                                y_offset_px: 0.0,
-                                cache_key: grapheme.to_owned(),
-                                source: ShapedGlyphSource::Cluster(grapheme.to_owned()),
-                            });
-                            last_col = Some(col);
+                        col_fallback[map_pos] = true;
+                        // Drop any partial glyphs emitted in an earlier CTRun for this column
+                        // before falling back to the full single-cluster path (PUA + geometric).
+                        let mut write_idx = seg_out_start;
+                        for read_idx in seg_out_start..out.len() {
+                            if out[read_idx].col != col {
+                                if write_idx != read_idx {
+                                    out.swap(write_idx, read_idx);
+                                }
+                                write_idx += 1;
+                            }
                         }
+                        out.truncate(write_idx);
+                        out.push(ShapedCellGlyph {
+                            col,
+                            span_width,
+                            x_offset_px: 0.0,
+                            y_offset_px: 0.0,
+                            cache_key: grapheme.to_owned(),
+                            source: ShapedGlyphSource::Cluster(grapheme.to_owned()),
+                        });
                         continue;
                     }
 
                     let pos = pos_buf[k];
-                    let (x_offset_px, y_offset_px) = if last_col == Some(col) {
-                        (pos.x - cluster_origin.x, pos.y - cluster_origin.y)
+                    let (x_offset_px, y_offset_px) = if let Some(origin) = col_origin[map_pos] {
+                        (pos.x - origin.x, pos.y - origin.y)
                     } else {
-                        last_col = Some(col);
-                        cluster_origin = pos;
+                        col_origin[map_pos] = Some(pos);
                         (0.0, 0.0)
                     };
 
@@ -2784,7 +2837,8 @@ mod macos_text {
             }
 
             if cacheable && !cached_entries.is_empty() {
-                if self.shape_cache_entries >= 512 {
+                // shortcut: clear-all cap at 4096 shaped ASCII runs, upgrade to LRU if multi-pane unique lines exceed 4096.
+                if self.shape_cache_entries >= 4096 {
                     self.shape_cache.clear();
                     self.shape_cache_entries = 0;
                 }
@@ -2806,31 +2860,13 @@ mod macos_text {
             phys_size_tenths: u32,
             text: &str,
         ) -> Result<RasterizedGlyphRun, RenderError> {
-            self.rasterize_glyph_for_family(
-                DEFAULT_TERMINAL_FONT_FAMILY,
-                bold,
-                italic,
-                phys_size_tenths,
-                text,
-            )
-        }
-
-        /// Rasterizes a tightly cropped cluster for a configured font family.
-        pub(crate) fn rasterize_glyph_for_family(
-            &mut self,
-            family: &str,
-            bold: bool,
-            italic: bool,
-            phys_size_tenths: u32,
-            text: &str,
-        ) -> Result<RasterizedGlyphRun, RenderError> {
             let style = TextStyleKey {
-                family: normalize_terminal_font_family(family),
+                family_hash: 0,
                 phys_size_tenths,
                 bold,
                 italic,
             };
-            let run = self.rasterize_text_run(&style, text)?;
+            let run = self.rasterize_text_run(DEFAULT_TERMINAL_FONT_FAMILY, style, text)?;
             Ok(cached_run_to_gpu_glyph(run))
         }
 
@@ -2845,12 +2881,12 @@ mod macos_text {
             source: &ShapedGlyphSource,
         ) -> Result<RasterizedGlyphRun, RenderError> {
             let style = TextStyleKey {
-                family: normalize_terminal_font_family(family),
+                family_hash: font_family_style_hash(family),
                 phys_size_tenths,
                 bold,
                 italic,
             };
-            let run = self.rasterize_shaped_source(&style, source)?;
+            let run = self.rasterize_shaped_source(family, style, source)?;
             Ok(cached_run_to_gpu_glyph(run))
         }
 
@@ -2864,7 +2900,8 @@ mod macos_text {
             phys_size_tenths: u32,
             primary_line_h: f64,
         ) -> Result<Option<*const c_void>, RenderError> {
-            let key = (family_idx, phys_size_tenths);
+            let line_h_tenths = (primary_line_h.max(0.0) * 10.0).round() as u32;
+            let key = (family_idx, phys_size_tenths, line_h_tenths);
             if let Some(existing) = self.pua_fonts.get(&key) {
                 return Ok(Some(existing.as_ptr()));
             }
@@ -2930,31 +2967,37 @@ mod macos_text {
             italic: bool,
             phys_size_tenths: u32,
         ) -> Result<*const c_void, RenderError> {
+            let inner_key = (bold, italic, phys_size_tenths);
+            if let Some(existing) = self.fonts.get(family).and_then(|m| m.get(&inner_key)) {
+                return Ok(existing.as_ptr());
+            }
             let norm = normalize_terminal_font_family(family);
-            let key = (norm.clone(), bold, italic, phys_size_tenths);
-            if let Some(existing) = self.fonts.get(&key) {
+            if let Some(existing) = self.fonts.get(&norm).and_then(|m| m.get(&inner_key)) {
                 return Ok(existing.as_ptr());
             }
             let phys_size = f64::from(phys_size_tenths) / 10.0;
             let ct_ref = resolve_ct_font_uncached(&norm, bold, italic, phys_size)?;
             let raw = ct_ref.as_ptr();
-            if self.fonts.len() >= 256 {
+            if self.font_entries >= 256 {
                 self.fonts.clear();
+                self.font_entries = 0;
             }
-            self.fonts.insert(key, ct_ref);
+            self.fonts.entry(norm).or_default().insert(inner_key, ct_ref);
+            self.font_entries = self.font_entries.saturating_add(1);
             Ok(raw)
         }
 
         fn rasterize_shaped_source(
             &mut self,
-            style: &TextStyleKey,
+            family: &str,
+            style: TextStyleKey,
             source: &ShapedGlyphSource,
         ) -> Result<CachedTextRun, RenderError> {
             match source {
-                ShapedGlyphSource::Cluster(text) => self.rasterize_text_run(style, text),
+                ShapedGlyphSource::Cluster(text) => self.rasterize_text_run(family, style, text),
                 ShapedGlyphSource::PrimaryGlyph { glyph_id, is_color } => {
                     let primary = self.ct_font_for_family(
-                        &style.family,
+                        family,
                         style.bold,
                         style.italic,
                         style.phys_size_tenths,
@@ -2997,7 +3040,14 @@ mod macos_text {
                     1,
                 )
             };
-            if !bbox.size.width.is_finite()
+            let safe_advance = if advance.is_finite() {
+                advance.max(0.0)
+            } else {
+                0.0
+            };
+            if !bbox.origin.x.is_finite()
+                || !bbox.origin.y.is_finite()
+                || !bbox.size.width.is_finite()
                 || !bbox.size.height.is_finite()
                 || bbox.size.width <= 0.0
                 || bbox.size.height <= 0.0
@@ -3007,24 +3057,35 @@ mod macos_text {
                     height: 0,
                     pad_x: 0,
                     baseline_from_top: 0,
-                    line_width: advance.max(0.0),
+                    line_width: safe_advance,
                     pixels: CachedGlyphPixels::AlphaMask(Vec::new()),
                     last_used: 0,
                 });
             }
 
-            let left_px = bbox.origin.x.floor() as i32;
-            let right_px = (bbox.origin.x + bbox.size.width).ceil() as i32;
-            let bottom_px = bbox.origin.y.floor() as i32;
-            let top_px = (bbox.origin.y + bbox.size.height).ceil() as i32;
+            let min_bound = f64::from(i32::MIN / 4);
+            let max_bound = f64::from(i32::MAX / 4);
+            let left_px = bbox.origin.x.floor().clamp(min_bound, max_bound) as i32;
+            let right_px = (bbox.origin.x + bbox.size.width)
+                .ceil()
+                .clamp(min_bound, max_bound) as i32;
+            let bottom_px = bbox.origin.y.floor().clamp(min_bound, max_bound) as i32;
+            let top_px = (bbox.origin.y + bbox.size.height)
+                .ceil()
+                .clamp(min_bound, max_bound) as i32;
 
-            let bmp_w = (right_px - left_px + GLYPH_PAD_PX * 2)
+            let bmp_w = right_px
+                .saturating_sub(left_px)
+                .saturating_add(GLYPH_PAD_PX * 2)
                 .clamp(1, MAX_TEXT_BITMAP_WIDTH) as usize;
-            let bmp_h = (top_px - bottom_px + GLYPH_PAD_PX * 2)
+            let bmp_h = top_px
+                .saturating_sub(bottom_px)
+                .saturating_add(GLYPH_PAD_PX * 2)
                 .clamp(1, MAX_TEXT_BITMAP_HEIGHT) as usize;
-            let origin_x = GLYPH_PAD_PX - left_px;
-            let cg_baseline_y = f64::from(GLYPH_PAD_PX - bottom_px);
-            let baseline_from_top = (bmp_h as i32) - (GLYPH_PAD_PX - bottom_px);
+            let origin_x = GLYPH_PAD_PX.saturating_sub(left_px);
+            let pad_minus_bottom = GLYPH_PAD_PX.saturating_sub(bottom_px);
+            let cg_baseline_y = f64::from(pad_minus_bottom);
+            let baseline_from_top = (bmp_h as i32).saturating_sub(pad_minus_bottom);
 
             let stride = bmp_w * 4;
             let mut rgba = vec![0u8; stride * bmp_h];
@@ -3059,19 +3120,20 @@ mod macos_text {
                 bmp_h,
                 origin_x,
                 baseline_from_top,
-                advance.max(0.0),
+                safe_advance,
                 is_color,
             ))
         }
 
         fn rasterize_text_run(
             &mut self,
-            style: &TextStyleKey,
+            family: &str,
+            style: TextStyleKey,
             text: &str,
         ) -> Result<CachedTextRun, RenderError> {
             let assets = global_font_assets()?;
             let ct_font = self.ct_font_for_family(
-                &style.family,
+                family,
                 style.bold,
                 style.italic,
                 style.phys_size_tenths,
@@ -3193,7 +3255,7 @@ mod macos_text {
                 for (style_key, bucket) in &self.runs {
                     for (txt, run) in bucket {
                         if oldest.as_ref().is_none_or(|(_, _, ts)| run.last_used < *ts) {
-                            oldest = Some((style_key.clone(), txt.clone(), run.last_used));
+                            oldest = Some((*style_key, txt.clone(), run.last_used));
                         }
                     }
                 }
@@ -3212,55 +3274,32 @@ mod macos_text {
             }
         }
 
-        fn ensure_cached_cluster(
+        fn ensure_cached_entry(
             &mut self,
-            style: &TextStyleKey,
-            text: &str,
+            family: &str,
+            style: TextStyleKey,
+            key: &str,
+            shaped_source: Option<&ShapedGlyphSource>,
         ) -> Result<(), RenderError> {
             self.tick = self.tick.wrapping_add(1);
             let tick = self.tick;
-            if let Some(run) = self.runs.get_mut(style).and_then(|b| b.get_mut(text)) {
+            if let Some(run) = self.runs.get_mut(&style).and_then(|b| b.get_mut(key)) {
                 run.last_used = tick;
                 return Ok(());
             }
-            let mut run = self.rasterize_text_run(style, text)?;
+            let mut run = match shaped_source {
+                Some(source) => self.rasterize_shaped_source(family, style, source)?,
+                None => self.rasterize_text_run(family, style, key)?,
+            };
             run.last_used = tick;
             let bytes = run.pixels.byte_len();
             self.evict_lru_until(bytes);
             self.run_entries = self.run_entries.saturating_add(1);
             self.run_bytes = self.run_bytes.saturating_add(bytes);
             self.runs
-                .entry(style.clone())
+                .entry(style)
                 .or_default()
-                .insert(text.to_owned(), run);
-            Ok(())
-        }
-
-        fn ensure_cached_shaped(
-            &mut self,
-            style: &TextStyleKey,
-            glyph: &ShapedCellGlyph,
-        ) -> Result<(), RenderError> {
-            self.tick = self.tick.wrapping_add(1);
-            let tick = self.tick;
-            if let Some(run) = self
-                .runs
-                .get_mut(style)
-                .and_then(|b| b.get_mut(glyph.cache_key.as_str()))
-            {
-                run.last_used = tick;
-                return Ok(());
-            }
-            let mut run = self.rasterize_shaped_source(style, &glyph.source)?;
-            run.last_used = tick;
-            let bytes = run.pixels.byte_len();
-            self.evict_lru_until(bytes);
-            self.run_entries = self.run_entries.saturating_add(1);
-            self.run_bytes = self.run_bytes.saturating_add(bytes);
-            self.runs
-                .entry(style.clone())
-                .or_default()
-                .insert(glyph.cache_key.clone(), run);
+                .insert(key.to_owned(), run);
             Ok(())
         }
 
@@ -3282,6 +3321,7 @@ mod macos_text {
             let term_family = normalize_terminal_font_family(
                 terminal_font_family.unwrap_or(DEFAULT_TERMINAL_FONT_FAMILY),
             );
+            let term_family_hash = font_family_style_hash(&term_family);
 
             for item in texts.iter().filter(|t| t.z_layer == z_layer) {
                 if item.text.is_empty()
@@ -3348,12 +3388,12 @@ mod macos_text {
                         ry + ascent
                     };
                     let style = TextStyleKey {
-                        family: term_family.clone(),
+                        family_hash: term_family_hash,
                         phys_size_tenths,
                         bold: item.bold,
                         italic: grid_style.italic,
                     };
-                    let gamma_lut = build_gamma_lut(fg);
+                    let gamma_lut = self.gamma_lut_for(fg);
                     let overhang = italic_overhang_px(grid_style.italic, phys_font_size);
                     let glyph_clip_x0 = (clip_x0 - 2).clamp(0, i64::from(phys_w));
                     let glyph_clip_x1 = (clip_x1 + overhang).clamp(0, i64::from(phys_w));
@@ -3370,6 +3410,7 @@ mod macos_text {
                         item,
                     )?;
 
+                    let mut scratch = std::mem::take(&mut self.row_scratch);
                     for g in &shaped {
                         let cell_x = rx + (g.col as f64) * cell_advance_px + g.x_offset_px;
                         let span_w = f64::from(g.span_width) * cell_advance_px;
@@ -3378,8 +3419,12 @@ mod macos_text {
                         {
                             continue;
                         }
-                        self.ensure_cached_shaped(&style, g)?;
-                        let mut scratch = std::mem::take(&mut self.row_scratch);
+                        self.ensure_cached_entry(
+                            &term_family,
+                            style,
+                            g.cache_key.as_str(),
+                            Some(&g.source),
+                        )?;
                         if let Some(run) = self
                             .runs
                             .get(&style)
@@ -3403,8 +3448,8 @@ mod macos_text {
                                 &mut scratch,
                             );
                         }
-                        self.row_scratch = scratch;
                     }
+                    self.row_scratch = scratch;
 
                     let deco = compute_cell_decorations(CellDecorationParams {
                         rx,
@@ -3461,7 +3506,7 @@ mod macos_text {
                 // per-grapheme identically to `MetalSceneRenderer` so Variant #16 chrome stays
                 // pixel-locked between CPU and Metal.
                 let style = TextStyleKey {
-                    family: DEFAULT_TERMINAL_FONT_FAMILY.to_owned(),
+                    family_hash: 0,
                     phys_size_tenths,
                     bold: item.bold,
                     italic: false,
@@ -3475,13 +3520,18 @@ mod macos_text {
                 };
                 let clip_x0_f = clip_x0 as f64;
                 let clip_x1_f = clip_x1 as f64;
-                let gamma_lut = build_gamma_lut(item.color);
+                let gamma_lut = self.gamma_lut_for(item.color);
                 let clip = (clip_x0, clip_y0, clip_x1, clip_y1);
 
                 let mut ui_clusters: Vec<(&str, f64)> = Vec::new();
                 let mut total_width = 0.0f64;
                 for cluster in iter_cell_grid_clusters(&item.text) {
-                    self.ensure_cached_cluster(&style, cluster.grapheme)?;
+                    self.ensure_cached_entry(
+                        DEFAULT_TERMINAL_FONT_FAMILY,
+                        style,
+                        cluster.grapheme,
+                        None,
+                    )?;
                     let line_w = self
                         .runs
                         .get(&style)
@@ -3501,12 +3551,17 @@ mod macos_text {
                     TextAlign::Center => rx + (rw - total_width) * 0.5,
                     TextAlign::Right => rx + rw - total_width,
                 };
+                let mut scratch = std::mem::take(&mut self.row_scratch);
                 for (grapheme, line_w) in ui_clusters {
                     if pen_x + line_w + phys_font_size >= clip_x0_f
                         && pen_x - phys_font_size <= clip_x1_f
                     {
-                        self.ensure_cached_cluster(&style, grapheme)?;
-                        let mut scratch = std::mem::take(&mut self.row_scratch);
+                        self.ensure_cached_entry(
+                            DEFAULT_TERMINAL_FONT_FAMILY,
+                            style,
+                            grapheme,
+                            None,
+                        )?;
                         if let Some(run) = self.runs.get(&style).and_then(|b| b.get(grapheme)) {
                             let dst_origin_x = (pen_x.round() as i64) - i64::from(run.pad_x);
                             let dst_origin_y = (y_top_baseline.round() as i64)
@@ -3526,10 +3581,10 @@ mod macos_text {
                                 &mut scratch,
                             );
                         }
-                        self.row_scratch = scratch;
                     }
                     pen_x += line_w;
                 }
+                self.row_scratch = scratch;
             }
 
             Ok(())

@@ -1100,6 +1100,39 @@ fn cursor_blink_dec_12_and_selection_foreground_contrast() -> TestResult {
         "blinking cursor must reappear at t=1000ms"
     );
 
+    // Recent typing/PTY activity holds the blinking cursor steady for 500 ms before hiding.
+    shell.record_cursor_activity(450);
+    let (scene_active_500, _) =
+        shell.build_scene(DEFAULT_CAPTURE_WIDTH, DEFAULT_CAPTURE_HEIGHT, 2.0, 500)?;
+    let (scene_idle_950, _) =
+        shell.build_scene(DEFAULT_CAPTURE_WIDTH, DEFAULT_CAPTURE_HEIGHT, 2.0, 950)?;
+    assert!(
+        scene_active_500
+            .quads
+            .iter()
+            .any(|q| q.id == "terminal_cursor"),
+        "recent cursor activity at t=450ms must keep cursor steadily visible at t=500ms"
+    );
+    assert!(
+        !scene_idle_950
+            .quads
+            .iter()
+            .any(|q| q.id == "terminal_cursor"),
+        "blinking cursor must hide 500ms after last activity (t=950ms)"
+    );
+
+    // Window blur stops 2 Hz blink wakeups so unfocused windows never spin at idle.
+    let _ = shell.on_window_blur();
+    assert!(
+        !shell.has_blinking_terminal_cursor(),
+        "unfocused window must disable cursor blink wakeups"
+    );
+    let _ = shell.on_window_focus();
+    assert!(
+        shell.has_blinking_terminal_cursor(),
+        "refocused window with DEC ?12h must resume cursor blink"
+    );
+
     // Reduce motion disables blink wakeups and keeps cursor steady.
     shell.set_reduce_motion(true, 1000);
     assert!(
@@ -1121,45 +1154,66 @@ fn cursor_blink_dec_12_and_selection_foreground_contrast() -> TestResult {
     let (scene_steady_500, _) =
         shell.build_scene(DEFAULT_CAPTURE_WIDTH, DEFAULT_CAPTURE_HEIGHT, 2.0, 500)?;
     assert!(
-        scene_steady_500.quads.iter().any(|q| q.id == "terminal_cursor"),
+        scene_steady_500
+            .quads
+            .iter()
+            .any(|q| q.id == "terminal_cursor"),
         "DEC ?12l steady cursor must stay visible at t=500ms"
     );
 
-    // Selection foreground contrast: write dim/accent-colored text, select it, verify WCAG >= 4.5.
-    shell
-        .terminal_mut()
-        .screen_mut()
-        .feed_bytes(b"\x1b[2J\x1b[1;1H\x1b[38;2;56;189;248mSELECTED_CYAN\x1b[0m");
-    let _ = shell.terminal_mut().surface_mut().select_all();
-    let (sel_scene, _) = shell.build_scene(DEFAULT_CAPTURE_WIDTH, DEFAULT_CAPTURE_HEIGHT, 2.0, 0)?;
-    let sel_quad = sel_scene
-        .quads
-        .iter()
-        .find(|q| q.id == "terminal_sel_0")
-        .ok_or("missing terminal_sel_0 quad")?;
-    let sel_text = sel_scene
-        .texts
-        .iter()
-        .find(|t| t.display_text().contains("SELECTED_CYAN"))
-        .ok_or("missing SELECTED_CYAN text run")?;
-    let bg_base = sel_scene
-        .quads
-        .iter()
-        .find(|q| q.id == "terminal_main_frame")
-        .map_or(ColorRgba::rgb(13, 17, 23), |q| q.color);
-    // Composite translucent selection quad over terminal background.
-    let sa = f64::from(sel_quad.color.a) / 255.0;
-    let blended_bg = ColorRgba::rgb(
-        (f64::from(sel_quad.color.r) * sa + f64::from(bg_base.r) * (1.0 - sa)).round() as u8,
-        (f64::from(sel_quad.color.g) * sa + f64::from(bg_base.g) * (1.0 - sa)).round() as u8,
-        (f64::from(sel_quad.color.b) * sa + f64::from(bg_base.b) * (1.0 - sa)).round() as u8,
-    );
-    let ratio = wcag_contrast_ratio(sel_text.color, blended_bg);
-    assert!(
-        ratio >= 4.5,
-        "selected foreground {:?} over selection bg {:?} must meet WCAG AA >= 4.5 (got {ratio:.2})",
-        sel_text.color,
-        blended_bg
-    );
+    // Selection foreground contrast across default dark, mid-gray rgb(138,138,138), and teal rgb(0,180,160) backgrounds.
+    let cases: &[(&str, &[u8], Option<ColorRgba>)] = &[
+        (
+            "SELECTED_CYAN",
+            b"\x1b[2J\x1b[1;1H\x1b[38;2;56;189;248mSELECTED_CYAN\x1b[0m",
+            None,
+        ),
+        (
+            "MIDGRAY_CELL",
+            b"\x1b[2J\x1b[1;1H\x1b[38;2;138;138;138;48;2;138;138;138mMIDGRAY_CELL\x1b[0m",
+            Some(ColorRgba::rgb(138, 138, 138)),
+        ),
+        (
+            "TEAL_CELL",
+            b"\x1b[2J\x1b[1;1H\x1b[38;2;0;180;160;48;2;0;180;160mTEAL_CELL\x1b[0m",
+            Some(ColorRgba::rgb(0, 180, 160)),
+        ),
+    ];
+    for &(marker, seq, explicit_bg) in cases {
+        shell.terminal_mut().screen_mut().feed_bytes(seq);
+        let _ = shell.terminal_mut().surface_mut().select_all();
+        let (sel_scene, _) =
+            shell.build_scene(DEFAULT_CAPTURE_WIDTH, DEFAULT_CAPTURE_HEIGHT, 2.0, 0)?;
+        let sel_quad = sel_scene
+            .quads
+            .iter()
+            .find(|q| q.id == "terminal_sel_0")
+            .ok_or("missing terminal_sel_0 quad")?;
+        let sel_text = sel_scene
+            .texts
+            .iter()
+            .find(|t| t.display_text().contains(marker))
+            .ok_or("missing selected marker text run")?;
+        let bg_base = explicit_bg.unwrap_or_else(|| {
+            sel_scene
+                .quads
+                .iter()
+                .find(|q| q.id == "terminal_main_frame")
+                .map_or(ColorRgba::rgb(13, 17, 23), |q| q.color)
+        });
+        let sa = f64::from(sel_quad.color.a) / 255.0;
+        let blended_bg = ColorRgba::rgb(
+            (f64::from(sel_quad.color.r) * sa + f64::from(bg_base.r) * (1.0 - sa)).round() as u8,
+            (f64::from(sel_quad.color.g) * sa + f64::from(bg_base.g) * (1.0 - sa)).round() as u8,
+            (f64::from(sel_quad.color.b) * sa + f64::from(bg_base.b) * (1.0 - sa)).round() as u8,
+        );
+        let ratio = wcag_contrast_ratio(sel_text.color, blended_bg);
+        assert!(
+            ratio >= 4.5,
+            "{marker}: selected fg {:?} over selection bg {:?} must meet WCAG AA >= 4.5 (got {ratio:.2})",
+            sel_text.color,
+            blended_bg
+        );
+    }
     Ok(())
 }

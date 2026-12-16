@@ -174,8 +174,8 @@ fn run_font_size_parity_trace(entry: ParityEntry, root: &Path) -> TestResult<Val
             );
         }
 
-        // Verify idempotent duplicate CLI write costs zero extra config_rev.
-        if matches!(entry, ParityEntry::Cli) {
+        // Verify idempotent duplicate CLI write costs zero extra config_rev (including UI -> CLI whole-number parity).
+        if matches!(entry, ParityEntry::Ui | ParityEntry::Cli) {
             let rev_before = observer.call_raw("config.get", Map::new())?["config_rev"]
                 .as_u64()
                 .unwrap_or(0);
@@ -187,20 +187,20 @@ fn run_font_size_parity_trace(entry: ParityEntry, root: &Path) -> TestResult<Val
                 .unwrap_or(0);
             assert_eq!(
                 rev_after, rev_before,
-                "idempotent duplicate mux.font_size write must cost zero extra config revisions"
+                "idempotent duplicate mux.font_size write after {entry:?} must cost zero extra config revisions"
             );
         }
 
         let cfg = observer.call_raw("config.get", Map::new())?;
+        let rpc_status = observer.dispatch_dynamic("mux", "status", Map::new(), None)?;
         let guard = rt.lock().map_err(|_| "Mux lock")?;
-        let status = guard.status();
         let metrics = guard.shell().terminal_cell_metrics();
         Ok(json!({
             "persisted_size": cfg["config"]["mux.font_size"].as_f64(),
             "live_size": guard.terminal_font_size(),
-            "status_size": status["font_size"].as_f64(),
-            "status_cell_width": status["cell_width"].as_f64(),
-            "status_line_height": status["line_height"].as_f64(),
+            "status_size": rpc_status["font_size"].as_f64(),
+            "status_cell_width": rpc_status["cell_width"].as_f64(),
+            "status_line_height": rpc_status["line_height"].as_f64(),
             "cols": guard.shell().terminal().screen().cols(),
             "rows": guard.shell().terminal().screen().rows(),
             "cell_width": metrics.cell_width,
@@ -362,12 +362,12 @@ fn run_font_family_parity_trace(entry: ParityEntry, root: &Path) -> TestResult<V
         }
 
         let cfg = observer.call_raw("config.get", Map::new())?;
+        let rpc_status = observer.dispatch_dynamic("mux", "status", Map::new(), None)?;
         let guard = rt.lock().map_err(|_| "Mux lock")?;
-        let status = guard.status();
         Ok(json!({
             "persisted_family": cfg["config"]["mux.font_family"],
             "live_family": guard.terminal_font_family(),
-            "status_family": status["font_family"],
+            "status_family": rpc_status["font_family"],
             "cols": guard.shell().terminal().screen().cols(),
             "rows": guard.shell().terminal().screen().rows(),
         }))
@@ -476,11 +476,28 @@ fn cmd_zoom_shortcuts_recompute_grid_and_reset_to_default() -> TestResult {
     assert!(shell.terminal().screen().cols() < base_cols);
     assert!(shell.terminal().screen().rows() < base_rows);
     let actions = shell.take_pty_actions();
+    let resize_dims = actions.iter().rev().find_map(|a| match a {
+        owo_mux::shell::PtyShellAction::ResizeSession { cols, rows, .. } => Some((*cols, *rows)),
+        _ => None,
+    });
+    assert_eq!(
+        resize_dims,
+        Some((
+            shell.terminal().screen().cols(),
+            shell.terminal().screen().rows()
+        )),
+        "zoom must queue PtyShellAction::ResizeSession matching zoomed (cols, rows)"
+    );
+    let zoomed_metrics = shell.terminal_cell_metrics();
+    let (xp, yp) = owo_mux::terminal_pane::terminal_pixel_dims_with_metrics(
+        shell.terminal().screen().cols(),
+        shell.terminal().screen().rows(),
+        zoomed_metrics,
+    );
+    assert!(xp > 0 && yp > 0);
     assert!(
-        actions
-            .iter()
-            .any(|a| matches!(a, owo_mux::shell::PtyShellAction::ResizeSession { .. })),
-        "zoom must queue PtyShellAction::ResizeSession"
+        zoomed_metrics.cell_width > 8.0 && zoomed_metrics.line_height > 21.0,
+        "15pt metrics must exceed 13pt default metrics: {zoomed_metrics:?}"
     );
 
     // Zoom out once (Cmd+-): 15 -> 14.
@@ -512,5 +529,47 @@ fn cmd_zoom_shortcuts_recompute_grid_and_reset_to_default() -> TestResult {
     assert!((shell.terminal_font_size() - 13.0).abs() < 1e-6);
     assert_eq!(shell.terminal().screen().cols(), base_cols);
     assert_eq!(shell.terminal().screen().rows(), base_rows);
+    Ok(())
+}
+
+#[test]
+fn settings_ui_font_size_stepper_bounds_and_null_reset() -> TestResult {
+    use owo_mux::shell::BoringShell;
+
+    let mut shell = BoringShell::new();
+    let clock = ManualClock::new(200);
+    shell.sync_terminal_grid_for_viewport(1_440, 900);
+
+    // 1. Settings UI `+` / `-` stepper must move mux.font_size cleanly by 1pt (not stick at 13.0).
+    let settings = shell.settings_mut();
+    assert!(settings.apply_click("settings_inc_mux.font_size", 200));
+    assert!((settings.terminal_font_size() - 14.0).abs() < 1e-6);
+    assert!(settings.apply_click("settings_dec_mux.font_size", 210));
+    assert!((settings.terminal_font_size() - 13.0).abs() < 1e-6);
+
+    // 2. Minimum/maximum schema bounds (8.0..=36.0) must reject out-of-range values.
+    assert!(
+        settings.set_value("mux.font_size", json!(4.0), 220).is_err(),
+        "mux.font_size below 8.0 must be rejected by schema bounds"
+    );
+    assert!(
+        settings
+            .set_value("mux.font_size", json!(99.0), 230)
+            .is_err(),
+        "mux.font_size above 36.0 must be rejected by schema bounds"
+    );
+    assert!(settings
+        .set_value("mux.font_family", json!("  Menlo  "), 240)
+        .is_ok());
+    assert_eq!(settings.terminal_font_family(), "Menlo");
+
+    // 3. Explicit Value::Null in owod config.get map resets both keys cleanly to defaults.
+    let mut cfg = Map::new();
+    cfg.insert("mux.font_family".into(), Value::Null);
+    cfg.insert("mux.font_size".into(), Value::Null);
+    let _ = settings.sync_from_config_map(&cfg, Some(10));
+    assert_eq!(settings.terminal_font_family(), "0xProto");
+    assert!((settings.terminal_font_size() - 13.0).abs() < 1e-6);
+    let _ = clock;
     Ok(())
 }

@@ -2495,27 +2495,44 @@ impl BoringShell {
         DEFAULT_TERMINAL_FONT_SIZE
     }
 
+    /// Updates cached display backing scale (`1.0..=4.0`), re-measuring physical-pixel-aligned
+    /// cell metrics and resizing the terminal grid whenever the effective scale changes.
+    pub fn sync_display_scale(&mut self, scale: f64) -> bool {
+        if !scale.is_finite() || scale <= 0.0 {
+            return false;
+        }
+        let eff_scale = scale.clamp(1.0, 4.0);
+        if (eff_scale - self.last_scale).abs() <= 1e-3 {
+            return false;
+        }
+        self.last_scale = eff_scale;
+        self.sync_terminal_typography_from_settings()
+    }
+
     /// Re-measures `TerminalCellMetrics` whenever `mux.font_family`, `mux.font_size`, or scale
     /// changes, propagates metrics to every terminal surface, and recomputes/dispatches PTY grid resize.
     pub fn sync_terminal_typography_from_settings(&mut self) -> bool {
         let family = self.settings.terminal_font_family();
         let size = self.settings.terminal_font_size();
+        let cur_metrics = self.terminal.cell_metrics();
         let changed = family != self.terminal_font_family_cache
-            || (size - self.terminal_font_size_cache).abs() > 1e-6;
-        let metrics = measure_terminal_font_metrics(&family, size, self.last_scale);
-        let metrics_changed = self.terminal.cell_metrics() != metrics;
-        if !changed && !metrics_changed {
+            || (size - self.terminal_font_size_cache).abs() > 1e-6
+            || (self.last_scale - cur_metrics.scale).abs() > 1e-3;
+        if !changed {
             return false;
         }
+        let metrics = measure_terminal_font_metrics(&family, size, self.last_scale);
         self.terminal_font_family_cache = family;
         self.terminal_font_size_cache = size;
-        self.terminal.set_cell_metrics(metrics);
-        for term in self.session_terminals.values_mut() {
-            term.set_cell_metrics(metrics);
+        if cur_metrics != metrics {
+            self.terminal.set_cell_metrics(metrics);
+            for term in self.session_terminals.values_mut() {
+                term.set_cell_metrics(metrics);
+            }
+            let (w, h) = self.last_viewport;
+            let (cols, rows) = self.terminal_grid_for_current_state(w, h);
+            let _ = self.resize_active_terminal(cols, rows);
         }
-        let (w, h) = self.last_viewport;
-        let (cols, rows) = self.terminal_grid_for_current_state(w, h);
-        let _ = self.resize_active_terminal(cols, rows);
         true
     }
 
@@ -2792,6 +2809,7 @@ impl BoringShell {
                     }
                 };
                 res.map_err(|err| RenderError::CommandExecution(err.to_string()))?;
+                self.record_cursor_activity(self.last_shell_now_ms);
                 Ok(format!("{prefix}:pty_stream"))
             } else {
                 Ok(format!("{prefix}:detached"))
@@ -3856,11 +3874,17 @@ impl BoringShell {
         self.right_panel.has_blinking_pip() || self.left_rail.has_blinking_pip()
     }
 
+    /// Records terminal input/output activity at `now_ms`, keeping a blinking cursor steady
+    /// for 500 ms so active typing and streaming output never flicker mid-keystroke.
+    pub fn record_cursor_activity(&mut self, now_ms: u64) {
+        self.last_cursor_activity_ms = self.last_cursor_activity_ms.max(now_ms);
+    }
+
     /// Returns `true` when the active live terminal cursor has blinking enabled (`DEC ?12h`),
-    /// is focused and visible at the live bottom, and `display.reduce_motion` is off.
+    /// the window and terminal viewport are focused at the live bottom, and `display.reduce_motion` is off.
     #[must_use]
     pub fn has_blinking_terminal_cursor(&self) -> bool {
-        if self.reduce_motion() || !self.terminal_viewport_focused() {
+        if !self.window_active || self.reduce_motion() || !self.terminal_viewport_focused() {
             return false;
         }
         let screen = self.terminal.screen();
@@ -5281,7 +5305,9 @@ impl BoringShell {
     }
 
     pub fn send_terminal_input(&mut self, bytes: &[u8]) -> Result<usize, TerminalError> {
-        self.terminal.send_input(bytes)
+        let written = self.terminal.send_input(bytes)?;
+        self.record_cursor_activity(self.last_shell_now_ms);
+        Ok(written)
     }
 
     /// Computes the exact VT100 `(cols, rows)` for `(logical_width, logical_height)` given the
@@ -10236,16 +10262,19 @@ impl BoringShell {
             }
         }
 
-        if scale.is_finite() && scale > 0.0 && (scale - self.last_scale).abs() > 1e-3 {
-            self.last_scale = scale;
-            let metrics = measure_terminal_font_metrics(
-                &self.terminal_font_family_cache,
-                self.terminal_font_size_cache,
-                scale,
-            );
-            self.terminal.set_cell_metrics(metrics);
-            for term in self.session_terminals.values_mut() {
-                term.set_cell_metrics(metrics);
+        if scale.is_finite() && scale > 0.0 {
+            let eff_scale = scale.clamp(1.0, 4.0);
+            if (eff_scale - self.last_scale).abs() > 1e-3 {
+                self.last_scale = eff_scale;
+                let metrics = measure_terminal_font_metrics(
+                    &self.terminal_font_family_cache,
+                    self.terminal_font_size_cache,
+                    eff_scale,
+                );
+                self.terminal.set_cell_metrics(metrics);
+                for term in self.session_terminals.values_mut() {
+                    term.set_cell_metrics(metrics);
+                }
             }
         }
         let theme = self.resolved_theme();
@@ -10259,7 +10288,7 @@ impl BoringShell {
             display_mode: theme.mode,
             frame_time_ms: now_ms,
             anim_seed: self.anim_boot_seed,
-            terminal_font_family: Some(self.terminal_font_family()),
+            terminal_font_family: Some(self.terminal_font_family_cache.clone()),
             glows: Vec::new(),
             quads: Vec::with_capacity(320),
             texts: Vec::with_capacity(256),
@@ -11622,6 +11651,8 @@ impl BoringShell {
         if let Err(err) = self.terminal.send_input(bytes) {
             eprintln!("owo-mux pty write error: {err}");
             self.mark_active_session_offline_if_needed();
+        } else {
+            self.record_cursor_activity(self.last_shell_now_ms);
         }
     }
 
@@ -11629,6 +11660,8 @@ impl BoringShell {
         if let Err(err) = self.terminal.send_paste(text) {
             eprintln!("owo-mux pty paste error: {err}");
             self.mark_active_session_offline_if_needed();
+        } else {
+            self.record_cursor_activity(self.last_shell_now_ms);
         }
     }
 

@@ -5116,10 +5116,13 @@ fn diff_persisted_entries(
             ));
         }
         if cur_display.mux_font_size_tenths != prev.mux_font_size_tenths {
-            out.push((
-                "mux.font_size".to_owned(),
-                json!(f64::from(cur_display.mux_font_size_tenths) / 10.0),
-            ));
+            let tenths = cur_display.mux_font_size_tenths;
+            let val = if tenths.is_multiple_of(10) {
+                json!(tenths / 10)
+            } else {
+                json!(f64::from(tenths) / 10.0)
+            };
+            out.push(("mux.font_size".to_owned(), val));
         }
         if cur_display.buddy_roaming != prev.buddy_roaming {
             out.push((

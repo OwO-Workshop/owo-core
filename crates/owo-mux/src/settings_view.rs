@@ -346,8 +346,8 @@ impl SettingsViewState {
                     "title": "Terminal Font Size",
                     "value_type": "number",
                     "default_value": DEFAULT_TERMINAL_FONT_SIZE,
-                    "min": MIN_TERMINAL_FONT_SIZE,
-                    "max": MAX_TERMINAL_FONT_SIZE,
+                    "minimum": MIN_TERMINAL_FONT_SIZE,
+                    "maximum": MAX_TERMINAL_FONT_SIZE,
                     "description": "Terminal font size in logical points (⌘+ / ⌘- / ⌘0 to zoom, 8–36 pt)."
                 },
                 {
@@ -1209,7 +1209,9 @@ impl SettingsViewState {
             return Some(self.set_value(key, json!(next), ts_ms).is_ok());
         }
         let cur = cur_val.as_f64().or(min).unwrap_or(0.0);
-        let step = if widget == SettingWidget::Slider {
+        let step = if key == "mux.font_size" {
+            1.0
+        } else if widget == SettingWidget::Slider {
             match (min, max) {
                 (Some(lo), Some(hi)) if hi > lo && (hi - lo).is_finite() => (hi - lo) * 0.1,
                 _ => 0.1,
@@ -1631,12 +1633,18 @@ impl SettingsViewState {
                     entry.current_value = sanitized;
                     updated = updated.saturating_add(1);
                 } else if key == "mux.font_family" {
-                    if let Some(fam) = val.as_str() {
+                    if val.is_null() {
+                        entry.current_value = Value::String(DEFAULT_TERMINAL_FONT_FAMILY.to_owned());
+                        updated = updated.saturating_add(1);
+                    } else if let Some(fam) = val.as_str() {
                         entry.current_value = Value::String(normalize_terminal_font_family(fam));
                         updated = updated.saturating_add(1);
                     }
                 } else if key == "mux.font_size" {
-                    if let Some(sz) = val.as_f64() {
+                    if val.is_null() {
+                        entry.current_value = json!(DEFAULT_TERMINAL_FONT_SIZE);
+                        updated = updated.saturating_add(1);
+                    } else if let Some(sz) = val.as_f64() {
                         entry.current_value = json!(clamp_terminal_font_size(sz));
                         updated = updated.saturating_add(1);
                     }
@@ -1734,6 +1742,20 @@ impl SettingsViewState {
             }
         }
         validate_entry_value(entry, &value)?;
+
+        let value = if key == "mux.font_family" {
+            match value.as_str() {
+                Some(fam) => Value::String(normalize_terminal_font_family(fam)),
+                None => Value::String(DEFAULT_TERMINAL_FONT_FAMILY.to_owned()),
+            }
+        } else if key == "mux.font_size" {
+            let clamped = value
+                .as_f64()
+                .map_or(DEFAULT_TERMINAL_FONT_SIZE, clamp_terminal_font_size);
+            json!(clamped)
+        } else {
+            value
+        };
 
         if key == crate::caffeine::KEY {
             if let Some(request) = &self.caffeine_request {
