@@ -69,6 +69,17 @@ pub const fn is_security_error(err: &CtlError) -> bool {
     }
 }
 
+/// Returns `true` when `err` indicates a duplicate live registration (`ErrorCode::Conflict`)
+/// that should terminate the duplicate daemon cleanly with zero retry.
+#[must_use]
+pub const fn is_conflict_error(err: &CtlError) -> bool {
+    match err {
+        CtlError::Remote(obj) => matches!(obj.code, ErrorCode::Conflict),
+        CtlError::Stream { code, .. } => matches!(code, ErrorCode::Conflict),
+        _ => false,
+    }
+}
+
 /// Deterministic seeded xorshift64* PRNG (zero external `rand` dependency).
 #[derive(Debug, Clone)]
 struct SeededRng {
@@ -322,6 +333,7 @@ pub struct ProductDaemonRunner<C: Clock = UptimeClock> {
     socket_path: Option<PathBuf>,
     poll_slice: Duration,
     last_error: Option<CtlError>,
+    exited_on_conflict: bool,
 }
 
 impl ProductDaemonRunner<UptimeClock> {
@@ -342,6 +354,7 @@ impl<C: Clock> ProductDaemonRunner<C> {
             socket_path: None,
             poll_slice: DEFAULT_POLL_SLICE,
             last_error: None,
+            exited_on_conflict: false,
         }
     }
 
@@ -371,8 +384,17 @@ impl<C: Clock> ProductDaemonRunner<C> {
         self.last_error.as_ref()
     }
 
+    /// Returns `true` when the most recent [`Self::run`] exited cleanly because `owod` rejected
+    /// duplicate registration with [`ErrorCode::Conflict`].
+    #[must_use]
+    pub const fn exited_on_conflict(&self) -> bool {
+        self.exited_on_conflict
+    }
+
     /// Runs the connect -> serve -> backoff/drain reconnect loop until `shutdown` is set,
-    /// `serve` returns [`SessionExit::Shutdown`], or a security error halts the runner.
+    /// `serve` returns [`SessionExit::Shutdown`], duplicate registration hits `ErrorCode::Conflict`
+    /// (clean non-retrying [`RunnerExit::Shutdown`] with [`Self::exited_on_conflict`] set), or a
+    /// security error halts the runner.
     pub fn run<S, FC, FS>(
         &mut self,
         shutdown: &AtomicBool,
@@ -383,6 +405,7 @@ impl<C: Clock> ProductDaemonRunner<C> {
         FC: FnMut() -> Result<S, CtlError>,
         FS: FnMut(S) -> SessionExit,
     {
+        self.exited_on_conflict = false;
         let mut dir_watcher = self
             .socket_path
             .as_deref()
@@ -400,11 +423,15 @@ impl<C: Clock> ProductDaemonRunner<C> {
                             if shutdown.load(Ordering::Acquire) {
                                 return RunnerExit::Shutdown;
                             }
-                            let wait = Duration::from_millis(
+                            let base_wait = Duration::from_millis(
                                 reconnect_after_ms
                                     .clamp(MIN_DRAIN_RECONNECT_MS, MAX_DRAIN_RECONNECT_MS),
                             );
-                            self.sleep_interruptible(wait, shutdown);
+                            let jitter = self
+                                .machine
+                                .next_wake_jitter()
+                                .unwrap_or(Duration::ZERO);
+                            self.sleep_interruptible(base_wait.saturating_add(jitter), shutdown);
                         }
                         SessionExit::Disconnected => {
                             if shutdown.load(Ordering::Acquire) {
@@ -414,6 +441,11 @@ impl<C: Clock> ProductDaemonRunner<C> {
                             self.wait_backoff_interruptible(delay, &mut dir_watcher, shutdown);
                         }
                         SessionExit::Error(err) => {
+                            if is_conflict_error(&err) {
+                                self.last_error = Some(err);
+                                self.exited_on_conflict = true;
+                                return RunnerExit::Shutdown;
+                            }
                             let delay = self.machine.on_error(&err);
                             self.last_error = Some(err);
                             let Some(delay) = delay else {
@@ -427,6 +459,11 @@ impl<C: Clock> ProductDaemonRunner<C> {
                     }
                 }
                 Err(err) => {
+                    if is_conflict_error(&err) {
+                        self.last_error = Some(err);
+                        self.exited_on_conflict = true;
+                        return RunnerExit::Shutdown;
+                    }
                     let delay = self.machine.on_error(&err);
                     self.last_error = Some(err);
                     let Some(delay) = delay else {
@@ -722,17 +759,17 @@ mod tests {
         );
 
         assert_eq!(exit, RunnerExit::Shutdown);
-        assert_eq!(
-            connect_times,
-            vec![
-                1_000, // attempt 1 fails -> +100ms
-                1_100, // attempt 2 fails -> +200ms
-                1_300, // attempt 3 fails -> +400ms
-                1_700, // attempt 4 connects -> drain +150ms (no backoff increment)
-                1_850, // attempt 5 connects -> disconnect -> reset backoff +100ms
-                1_950, // attempt 6 connects -> SessionExit::Shutdown
-            ]
+        assert_eq!(connect_times.len(), 6);
+        assert_eq!(&connect_times[..4], &[1_000, 1_100, 1_300, 1_700]);
+        let drain_delta = connect_times[4].saturating_sub(connect_times[3]);
+        assert!(
+            (150 + WAKE_JITTER_MIN_MS..=150 + WAKE_JITTER_MAX_MS).contains(&drain_delta),
+            "expected drain wait in {}..={}ms, got {drain_delta}ms",
+            150 + WAKE_JITTER_MIN_MS,
+            150 + WAKE_JITTER_MAX_MS
         );
+        // Clean disconnect after reconnect must reset failure backoff back to 100ms.
+        assert_eq!(connect_times[5].saturating_sub(connect_times[4]), 100);
         assert_eq!(runner.machine().attempt(), 0);
         Ok(())
     }

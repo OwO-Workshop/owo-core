@@ -78,7 +78,7 @@ pub const MAX_CONNECTIONS: usize = 64;
 /// Reserved health-probe connection overflow slots (`SPEC.md` §8).
 pub const RESERVED_HEALTH_SLOTS: usize = 4;
 
-pub use client::{CtlClient, PeerReverifyFn};
+pub use client::{CtlClient, DaemonSession, PeerReverifyFn, SyncCursor, SyncStep};
 pub use clock::{Clock, UptimeClock};
 pub use codec::{
     BorrowedRawEnvelope, FRAME_HEADER_LEN, FrameDecoder, RawEnvelope, RawWireFrame, WireFrame,
@@ -112,13 +112,14 @@ pub use model::{
     ArtifactRef, AudioCmd, CaptureRequest, CaptureResult, ClientIdentity, CommandSpec,
     ComponentInfo, ComponentList, ComponentListParams, ComponentListResult, ComponentState,
     ConfigChanged, ConfigChangedParams, ConfigGet, ConfigGetParams, ConfigGetResult, ConfigSet,
-    ConfigSetEntry, ConfigSetParams, ConfigSetResult, DrawCmd, Envelope, EventEmit,
-    EventEmitParams, EventLaggedParams, EventSpec, EventSubscribe, EventSubscribeParams,
-    EventSubscribeResult, FEATURE_INBAND_STREAMS, FEATURE_RPC_CANCEL, FEATURE_SCM_RIGHTS,
-    FEATURE_STREAM_CREDIT, FleetHealthEntry, FleetHealthStatus, HealthGetParams, HealthGetResult,
-    HealthReport, HealthReportParams, Hello, HelloParams, HelloResult, HelloSnapshot, HubDraining,
-    HubDrainingParams, HubDrainingReason, HubHandoffMode, InjectBatchParams, InjectEvent,
-    LastError, LayoutRect, MAX_CALL_STACK_DEPTH, MAX_CONNS_PER_SERVICE, MAX_CREDIT_WINDOW_BYTES,
+    ConfigSetEntry, ConfigSetParams, ConfigSetResult, DrawCmd, EXTRA_BUILD_COMMIT_KEY, Envelope,
+    EventEmit, EventEmitParams, EventLaggedParams, EventSpec, EventSubscribe,
+    EventSubscribeParams, EventSubscribeResult, FEATURE_INBAND_STREAMS, FEATURE_RPC_CANCEL,
+    FEATURE_SCM_RIGHTS, FEATURE_STREAM_CREDIT, FleetHealthEntry, FleetHealthStatus,
+    HealthGetParams, HealthGetResult, HealthReport, HealthReportParams, Hello, HelloParams,
+    HelloResult, HelloSnapshot, HubDraining, HubDrainingParams, HubDrainingReason, HubHandoffMode,
+    InjectBatchParams, InjectEvent, LastError, LayoutRect, MAX_BUILD_COMMIT_LEN,
+    MAX_CALL_STACK_DEPTH, MAX_CONNS_PER_SERVICE, MAX_CREDIT_WINDOW_BYTES,
     MAX_NOTIFICATION_HOP_COUNT, MAX_STATE_KEYS_PER_SERVICE, METHOD_STREAM_CLOSE,
     METHOD_STREAM_CREDIT, MIN_NEGOTIATED_FRAME_BYTES, MacroLayerSpec, MacroLayerTrigger, PeerRole,
     ProductAbilitiesRecord, RESERVED_HOST_ALL, RESERVED_HOST_LOCAL, Register, RegisterParams,
@@ -127,15 +128,15 @@ pub use model::{
     StateGet, StateGetParams, StateGetResult, StatePublish, StatePublishParams, StateWatch,
     StateWatchParams, StateWatchResult, StreamCloseParams, StreamCreditParams, StreamOpen,
     StreamOpenParams, StreamOpenResult, SubsystemHealth, SummaryState, SurfaceSpec, ThemePreset,
-    enforce_call_deadline, event_topic_matches_service, is_canonical_noop_config_value,
-    is_circuit_breaker_fault, is_reserved_host_id, is_reserved_owo_service_id,
-    is_valid_artifact_id, is_valid_blake3_hex, is_valid_command_name, is_valid_config_file,
-    is_valid_config_key, is_valid_event_topic, is_valid_feature_name, is_valid_host_id,
-    is_valid_job_id, is_valid_method_name, is_valid_mime_type, is_valid_owo_prefixed_name,
-    is_valid_remote_host_id, is_valid_service_id, is_valid_sha256_hex, is_valid_state_key,
-    is_valid_surface_id, is_valid_third_party_service_id, is_valid_topic_pattern,
-    validate_artifact_path, validate_call_stack, validate_host_id, validate_peering_notification,
-    validate_product_write_scope, validate_secret_config_write,
+    compiled_build_commit, enforce_call_deadline, event_topic_matches_service,
+    is_canonical_noop_config_value, is_circuit_breaker_fault, is_reserved_host_id,
+    is_reserved_owo_service_id, is_valid_artifact_id, is_valid_blake3_hex, is_valid_build_commit,
+    is_valid_command_name, is_valid_config_file, is_valid_config_key, is_valid_event_topic,
+    is_valid_feature_name, is_valid_host_id, is_valid_job_id, is_valid_method_name,
+    is_valid_mime_type, is_valid_owo_prefixed_name, is_valid_remote_host_id, is_valid_service_id,
+    is_valid_sha256_hex, is_valid_state_key, is_valid_surface_id, is_valid_third_party_service_id,
+    is_valid_topic_pattern, validate_artifact_path, validate_call_stack, validate_host_id,
+    validate_peering_notification, validate_product_write_scope, validate_secret_config_write,
     validate_service_namespace_registration, validate_service_quotas,
     validate_third_party_service_id,
 };
@@ -151,7 +152,7 @@ pub use peer::{
 pub use reconnect::{
     BackoffConfig, DEFAULT_DRAIN_RECONNECT_MS, ProductDaemonRunner, ReconnectMachine,
     ReconnectState, RunnerExit, SessionExit, WAKE_JITTER_MAX_MS, WAKE_JITTER_MIN_MS,
-    is_security_error, parse_hub_draining_reconnect_ms,
+    is_conflict_error, is_security_error, parse_hub_draining_reconnect_ms,
 };
 pub use server::{
     CtlServerSession, InflightTracker, ServerConfig, negotiate_features, negotiate_hello,
@@ -166,7 +167,7 @@ pub use stream::{
     verify_fd_kind, write_inband_frame,
 };
 pub use transport::{
-    CtlUnixListener, DEFAULT_LOCK_NAME, DEFAULT_SOCKET_NAME, connect_verified,
+    CtlUnixListener, DEFAULT_LOCK_NAME, DEFAULT_SOCKET_NAME, ServiceInstanceLock, connect_verified,
     connect_verified_with_policy, darwin_user_temp_dir, ensure_socket_dir, resolve_socket_path,
     resolve_socket_path_with, resolve_socket_path_with_home, set_nosigpipe, validate_socket_path,
     verify_socket_dir, verify_socket_file,
