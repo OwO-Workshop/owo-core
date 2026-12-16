@@ -871,3 +871,146 @@ fn crabbyjump_animated_runner_horizon_clamp_gameover_hold_retry_and_tier1_resume
 
     Ok(())
 }
+
+#[test]
+fn idle_ambient_ticks_suppress_redundant_hw_draw_and_disconnected_terminal() -> TestResult {
+    let tmp = TempDir::new("idle_draw_dedup")?;
+    let buddy_root = tmp.path().join("buddy");
+    fs::create_dir_all(&buddy_root)?;
+
+    let clock = FakeClock::new(50_000);
+    let (mut svc, _) = BuddyService::new_manual(
+        BuddyServiceConfig::new(buddy_root),
+        Arc::clone(&clock) as Arc<dyn Clock + Send + Sync>,
+    )?;
+
+    // 1. Explicit `terminal_connected: false` must keep HW display inactive even if `active: true`.
+    let mut disconnected = Map::new();
+    disconnected.insert("service_id".into(), json!("hw"));
+    disconnected.insert("key".into(), json!("hw.display_active"));
+    disconnected.insert(
+        "payload".into(),
+        json!({ "active": true, "terminal_connected": false, "audio_muted": false }),
+    );
+    let dis_eff = svc.handle_notify("state.delta", &disconnected)?;
+    assert!(
+        !svc.hw_status().hw_display_active,
+        "terminal_connected=false must not activate HW ambient push"
+    );
+    assert!(dis_eff.hw_calls.is_empty());
+    for _ in 0..5 {
+        clock.advance(330);
+        let eff = svc.tick()?;
+        assert!(eff.hw_calls.is_empty());
+    }
+    assert_eq!(svc.hw_status().draw_calls, 0);
+
+    // 2. Connected terminal (`terminal_connected: true`) acquires Tier 1 and draws ONCE.
+    let mut connected = Map::new();
+    connected.insert("service_id".into(), json!("hw"));
+    connected.insert("key".into(), json!("hw.display_active"));
+    connected.insert(
+        "payload".into(),
+        json!({ "active": true, "terminal_connected": true, "audio_muted": false }),
+    );
+    let conn_eff = svc.handle_notify("state.delta", &connected)?;
+    assert!(svc.hw_status().hw_display_active);
+    assert!(conn_eff.hw_calls.iter().any(|c| c.action == "lease_acquire"));
+
+    svc.record_hw_lease_acquired(HW_TIER_AMBIENT, "lease_t1_idle".to_owned());
+    let first_eff = svc.plan_post_lease_acquire_hw_draw(HW_TIER_AMBIENT)?;
+    assert_eq!(
+        first_eff.hw_calls.iter().filter(|c| c.action == "draw").count(),
+        1,
+        "initial Tier 1 lease confirm must emit 1 hw.draw"
+    );
+    assert_eq!(svc.hw_status().draw_calls, 1);
+
+    // 3. Repeated 330 ms idle ticks with unchanged rendered frame emit ZERO redundant hw.draw RPCs.
+    for _ in 0..10 {
+        clock.advance(330);
+        let eff = svc.tick()?;
+        assert!(
+            eff.hw_calls.iter().all(|c| c.action != "draw"),
+            "idle tick with identical ambient frame must not emit redundant hw.draw"
+        );
+    }
+    assert_eq!(svc.hw_status().draw_calls, 1);
+
+    // 4. Routine TTL renewal of the same Tier 1 lease does not emit a duplicate hw.draw.
+    svc.record_hw_lease_acquired(HW_TIER_AMBIENT, "lease_t1_idle".to_owned());
+    let renew_eff = svc.plan_post_lease_acquire_hw_draw(HW_TIER_AMBIENT)?;
+    assert!(
+        renew_eff.hw_calls.iter().all(|c| c.action != "draw"),
+        "same-lease renewal with unchanged frame must not emit redundant hw.draw"
+    );
+    assert_eq!(svc.hw_status().draw_calls, 1);
+
+    // 5. Visual state change (`care: pet`) immediately emits a new hw.draw, then settles again.
+    let mut pet = Map::new();
+    pet.insert("action".into(), json!("pet"));
+    let pet_out = svc.dispatch_action("care", &pet)?;
+    assert_eq!(
+        pet_out.effects.hw_calls.iter().filter(|c| c.action == "draw").count(),
+        1,
+        "visual state change must emit a new hw.draw"
+    );
+    assert_eq!(svc.hw_status().draw_calls, 2);
+    for _ in 0..4 {
+        clock.advance(330);
+        let eff = svc.tick()?;
+        assert!(eff.hw_calls.iter().all(|c| c.action != "draw"));
+    }
+    assert_eq!(svc.hw_status().draw_calls, 2);
+
+    // 6. Lease clear + re-acquire with a new lease_id forces a fresh draw even for identical state.
+    svc.clear_hw_lease();
+    svc.record_hw_lease_acquired(HW_TIER_AMBIENT, "lease_t1_reacquired".to_owned());
+    let reacquire_eff = svc.plan_post_lease_acquire_hw_draw(HW_TIER_AMBIENT)?;
+    assert_eq!(
+        reacquire_eff
+            .hw_calls
+            .iter()
+            .filter(|c| c.action == "draw")
+            .count(),
+        1,
+        "new lease_id after re-acquire must redraw immediately"
+    );
+    assert_eq!(svc.hw_status().draw_calls, 3);
+
+    // 6b. Broker restart (`active_lease_id: null` with `terminal_connected: true`) clears stale
+    // cached lease/frame so Buddy re-acquires and redraws even if the broker reuses the same ID.
+    let mut broker_restarted = Map::new();
+    broker_restarted.insert("service_id".into(), json!("hw"));
+    broker_restarted.insert("key".into(), json!("hw.display_active"));
+    broker_restarted.insert(
+        "payload".into(),
+        json!({ "active": true, "terminal_connected": true, "active_lease_id": null, "audio_muted": false }),
+    );
+    let restart_eff = svc.handle_notify("state.delta", &broker_restarted)?;
+    assert!(
+        restart_eff.hw_calls.iter().any(|c| c.action == "lease_acquire"),
+        "hw restart with active_lease_id=null must trigger immediate lease re-acquire"
+    );
+    svc.record_hw_lease_acquired(HW_TIER_AMBIENT, "lease_t1_reacquired".to_owned());
+    let restart_draw = svc.plan_post_lease_acquire_hw_draw(HW_TIER_AMBIENT)?;
+    assert_eq!(
+        restart_draw
+            .hw_calls
+            .iter()
+            .filter(|c| c.action == "draw")
+            .count(),
+        1,
+        "hw restart must redraw even when the restarted broker reuses the prior lease_id"
+    );
+    assert_eq!(svc.hw_status().draw_calls, 4);
+
+    // 7. Terminal disconnect transitions hw_display_active -> false and stops all HW calls.
+    let _ = svc.handle_notify("state.delta", &disconnected)?;
+    assert!(!svc.hw_status().hw_display_active);
+    clock.advance(330);
+    let after_disconnect = svc.tick()?;
+    assert!(after_disconnect.hw_calls.is_empty());
+
+    Ok(())
+}

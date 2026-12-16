@@ -334,6 +334,7 @@ pub struct HwDisplayPusher {
     lease_acquire_inflight: Option<(u8, u64)>,
     lease_retry_after_ms: u64,
     uploaded_asset_hashes: BTreeSet<String>,
+    last_drawn_frame: Option<(String, Vec<DrawCmd>)>,
     upload_calls: u64,
     draw_calls: u64,
     suppressed_when_inactive: u64,
@@ -367,11 +368,17 @@ impl HwDisplayPusher {
             self.lease_acquired_mono_ms = None;
             self.lease_acquire_inflight = None;
             self.lease_retry_after_ms = 0;
+            self.last_drawn_frame = None;
         }
     }
 
     /// Records the confirmed `lease_id` returned by `hw.lease_acquire`.
     pub fn record_lease_acquired(&mut self, tier: u8, lease_id: String, now_mono_ms: u64) {
+        if self.active_tier != Some(tier)
+            || self.active_lease_id.as_deref() != Some(lease_id.as_str())
+        {
+            self.last_drawn_frame = None;
+        }
         self.active_tier = Some(tier);
         self.active_lease_id = Some(lease_id);
         self.lease_acquired_mono_ms = Some(now_mono_ms);
@@ -386,6 +393,7 @@ impl HwDisplayPusher {
         self.lease_acquired_mono_ms = None;
         self.lease_acquire_inflight = None;
         self.lease_retry_after_ms = 0;
+        self.last_drawn_frame = None;
     }
 
     /// Clears the cached lease after a `ResErr` and arms a short retry backoff.
@@ -395,6 +403,7 @@ impl HwDisplayPusher {
         self.lease_acquired_mono_ms = None;
         self.lease_acquire_inflight = None;
         self.lease_retry_after_ms = now_mono_ms.saturating_add(HW_LEASE_ERR_BACKOFF_MS);
+        self.last_drawn_frame = None;
     }
 
     /// Removes a failed `hw.asset_upload` digest from the dedup cache so it can be retried.
@@ -480,6 +489,7 @@ impl HwDisplayPusher {
         self.lease_acquired_mono_ms = None;
         self.lease_acquire_inflight = None;
         self.lease_retry_after_ms = 0;
+        self.last_drawn_frame = None;
         let mut args = Map::new();
         args.insert("lease_id".into(), Value::String(lease_id));
         args.insert("owner_id".into(), Value::String("buddy".into()));
@@ -820,7 +830,7 @@ impl HwDisplayPusher {
         });
         commands.push(DrawCmd::Present);
 
-        self.build_draw_call(lease_id, &commands).map(Some)
+        self.build_draw_call(lease_id, &commands)
     }
 
     /// Plans a Tier 2 `interactive` `hw.draw` call for an active mini-game frame, strictly gated
@@ -849,31 +859,36 @@ impl HwDisplayPusher {
             return Ok(None);
         };
         let cmds = frame.to_hw_draw_cmds_with_sprite(sprite_blake3);
-        self.build_draw_call(lease_id, &cmds).map(Some)
+        self.build_draw_call(lease_id, &cmds)
     }
 
     fn build_draw_call(
         &mut self,
         lease_id: String,
         commands: &[DrawCmd],
-    ) -> Result<OutboundHwCall, BuddyError> {
+    ) -> Result<Option<OutboundHwCall>, BuddyError> {
+        // Suppress identical back-to-back frames on the same lease so idle ticks never spam `hw.draw`.
+        if let Some((last_lease_id, last_cmds)) = &self.last_drawn_frame {
+            if last_lease_id == &lease_id && last_cmds.as_slice() == commands {
+                return Ok(None);
+            }
+        }
         for cmd in commands {
             cmd.validate()?;
         }
+        let encoded_commands = serde_json::to_value(commands)
+            .map_err(|err| BuddyError::json("serialize hw.draw commands", err))?;
         self.draw_calls = self.draw_calls.saturating_add(1);
         let mut args = Map::new();
-        args.insert("lease_id".into(), Value::String(lease_id));
-        args.insert(
-            "commands".into(),
-            serde_json::to_value(commands)
-                .map_err(|err| BuddyError::json("serialize hw.draw commands", err))?,
-        );
-        Ok(OutboundHwCall {
+        args.insert("lease_id".into(), Value::String(lease_id.clone()));
+        args.insert("commands".into(), encoded_commands);
+        self.last_drawn_frame = Some((lease_id, commands.to_vec()));
+        Ok(Some(OutboundHwCall {
             service_id: HW_SERVICE_ID.to_owned(),
             action: "draw".to_owned(),
             arguments: args,
             asset_digest: None,
-        })
+        }))
     }
 }
 

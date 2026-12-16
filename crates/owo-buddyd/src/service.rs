@@ -2756,18 +2756,27 @@ impl BuddyService {
         payload: Option<&Map<String, Value>>,
     ) -> BuddyEffects {
         if key == "hw.display_active" && matches!(service_id, None | Some("hw")) {
-            let active = payload
-                .and_then(|p| p.get("active"))
+            // When `hw` explicitly reports `terminal_connected`, gate ambient push on an actual
+            // connected physical/virtual/sim display so disconnected hosts emit zero `hw.draw` RPCs.
+            let active = match payload
+                .and_then(|p| p.get("terminal_connected"))
                 .and_then(Value::as_bool)
-                .unwrap_or(false)
-                || payload
-                    .and_then(|p| p.get("terminal_connected"))
+            {
+                Some(connected) => connected,
+                None => payload
+                    .and_then(|p| p.get("active"))
                     .and_then(Value::as_bool)
-                    .unwrap_or(false);
+                    .unwrap_or(false),
+            };
             let muted = payload
                 .and_then(|p| p.get("audio_muted"))
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
+            // If `hw` restarted and now holds zero leases, drop any stale cached lease + frame so
+            // Buddy re-acquires and redraws even if the restarted broker reuses the same lease_id.
+            if payload.and_then(|p| p.get("active_lease_id")) == Some(&Value::Null) {
+                self.hw.clear_lease();
+            }
             return self.set_hw_display_active(active, muted);
         }
         if key.starts_with("speak.") && matches!(service_id, None | Some("speak")) {

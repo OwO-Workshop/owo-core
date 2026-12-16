@@ -686,3 +686,193 @@ oauth_token = "keychain://owo.auth/primary"
     );
     Ok(())
 }
+
+#[test]
+fn hw_draw_and_asset_upload_calls_do_not_flood_log_db_or_fts() -> TestResult {
+    let tmp = ScratchDir::new("hw-draw-journal")?;
+    let sock_path = tmp.path().join("owod.sock");
+    let clock = Arc::new(FakeClock::new(20_000));
+    let hub = MicrokernelHub::open_with_clock(
+        HubConfig::in_dir(&tmp.path().join("data")),
+        clock.clone(),
+    )?;
+    let mut server = HubServer::bind(&sock_path, hub)?;
+
+    // Register a mock `hw` service that answers 71 forwarded `service.call` RPCs.
+    let mut hw_svc = connect_client(
+        &sock_path,
+        PeerRole::Product,
+        "svc-hw",
+        Some("hw"),
+        false,
+    )?;
+    let _ = hw_svc.call(
+        "service.register",
+        to_map(serde_json::to_value(sample_register_params(
+            "hw",
+            std::process::id(),
+        ))?)?,
+    )?;
+
+    let mut hw_io = hw_svc.into_inner();
+    let total_calls = 71usize;
+    let responder = std::thread::spawn(move || -> Result<usize, String> {
+        let mut handled = 0usize;
+        while handled < total_calls {
+            let env = read_frame(&mut hw_io, MAX_FRAME_BYTES).map_err(|e| e.to_string())?;
+            if let Envelope::Req { id, method, .. } = env {
+                if method != "service.call" {
+                    return Err(format!("expected service.call, got {method}"));
+                }
+                let mut res = Map::new();
+                res.insert("ok".into(), Value::Bool(true));
+                write_frame(
+                    &mut hw_io,
+                    &Envelope::ResOk { id, result: res },
+                    MAX_FRAME_BYTES,
+                )
+                .map_err(|e| e.to_string())?;
+                handled += 1;
+            }
+        }
+        Ok(handled)
+    });
+
+    let mut cli = connect_client(&sock_path, PeerRole::Client, "cli-hw-log", None, false)?;
+
+    // 1. Control RPC: `hw.lease_acquire` (MUST still be journaled).
+    let res = cli.call(
+        "service.call",
+        to_map(json!({
+            "service_id": "hw",
+            "action": "lease_acquire",
+            "arguments": { "tier": 1, "owner_id": "buddy" }
+        }))?,
+    )?;
+    assert_eq!(res.get("ok"), Some(&Value::Bool(true)));
+
+    // 2. Bulk asset upload: `hw.asset_upload` (MUST be forwarded, MUST NOT journal pixels).
+    let res = cli.call(
+        "service.call",
+        to_map(json!({
+            "service_id": "hw",
+            "action": "asset_upload",
+            "arguments": {
+                "width": 16,
+                "height": 16,
+                "pixels_rgb565": vec![0x1234u16; 256]
+            }
+        }))?,
+    )?;
+    assert_eq!(res.get("ok"), Some(&Value::Bool(true)));
+
+    // 3. 68 bulk `hw.draw` frames each with 25 draw commands (below 4 KiB raw JSON size!).
+    let mut commands = Vec::with_capacity(25);
+    commands.push(json!({ "op": "clear", "color_rgb565": 4164 }));
+    for idx in 0..23 {
+        commands.push(json!({
+            "op": "draw_text",
+            "x": 16,
+            "y": 16 + idx * 14,
+            "text": format!("sentinel_draw_token_xyz_{idx}"),
+            "color_rgb565": 65535,
+            "scale": 1
+        }));
+    }
+    commands.push(json!({ "op": "present" }));
+    for _ in 0..68 {
+        let res = cli.call(
+            "service.call",
+            to_map(json!({
+                "service_id": "hw",
+                "action": "draw",
+                "arguments": {
+                    "lease_id": "lease_t1_000001",
+                    "commands": commands
+                }
+            }))?,
+        )?;
+        assert_eq!(res.get("ok"), Some(&Value::Bool(true)));
+    }
+
+    // 4. Control RPC: `hw.lease_release` (MUST still be journaled).
+    let res = cli.call(
+        "service.call",
+        to_map(json!({
+            "service_id": "hw",
+            "action": "lease_release",
+            "arguments": { "lease_id": "lease_t1_000001", "owner_id": "buddy" }
+        }))?,
+    )?;
+    assert_eq!(res.get("ok"), Some(&Value::Bool(true)));
+
+    let handled = responder
+        .join()
+        .map_err(|_| "hw responder panicked")?
+        .map_err(std::io::Error::other)?;
+    assert_eq!(handled, total_calls);
+
+    // Verify `owo-log.db` recorded ONLY the 2 control RPCs (zero `hw.draw` / `hw.asset_upload`).
+    let rpc_res = cli.call(
+        "log.query",
+        to_map(json!({
+            "kind": "rpc",
+            "limit": 100
+        }))?,
+    )?;
+    let rpc_records = rpc_res
+        .get("records")
+        .and_then(Value::as_array)
+        .ok_or("missing rpc records")?;
+    let actions: Vec<&str> = rpc_records
+        .iter()
+        .filter_map(|r| {
+            r.get("payload")
+                .and_then(|p| p.get("params_redacted"))
+                .and_then(|pr| pr.get("action"))
+                .and_then(Value::as_str)
+        })
+        .collect();
+    assert_eq!(
+        actions,
+        vec!["lease_acquire", "lease_release"],
+        "expected only control RPCs in owo-log.db, got {rpc_records:?}"
+    );
+
+    // Verify `logs_fts` contains zero tokens from `hw.draw` command arrays.
+    let fts_res = cli.call(
+        "log.query",
+        to_map(json!({
+            "fts_query": "sentinel_draw_token_xyz_0",
+            "limit": 20
+        }))?,
+    )?;
+    let fts_records = fts_res
+        .get("records")
+        .and_then(Value::as_array)
+        .ok_or("missing fts records")?;
+    assert!(
+        fts_records.is_empty(),
+        "hw.draw command text must not enter logs_fts; got {fts_records:?}"
+    );
+
+    // Verify 68 `hw.draw` calls did not advance `rpc_journal_count` to trigger a `state.checkpoint`.
+    let state_res = cli.call(
+        "log.query",
+        to_map(json!({
+            "kind": "state",
+            "limit": 20
+        }))?,
+    )?;
+    let state_records = state_res
+        .get("records")
+        .and_then(Value::as_array)
+        .ok_or("missing state records")?;
+    assert!(
+        state_records.is_empty(),
+        "skipped hw.draw calls must not trigger periodic state.checkpoint dumps; got {state_records:?}"
+    );
+
+    server.stop();
+    Ok(())
+}
