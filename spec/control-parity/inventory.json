@@ -62,8 +62,8 @@
     {
       "service": "hw",
       "source": "core",
-      "human": "Simulator, display and Pad controls",
-      "observable": "Display state and transport events",
+      "human": "Simulator, display, Pad controls and terminal permission requests",
+      "observable": "Display state, hw:permissions state and transport events",
       "actions": [
         "hw.asset_upload",
         "hw.capture",
@@ -231,9 +231,9 @@
   "gaps": [
     {
       "product": "hw",
-      "human": "Physical Pad input",
+      "human": "Physical Pad input and live macOS Input Monitoring TCC approval",
       "status": "blocked",
-      "reason": "Both simulator flags attach through Control. Virtual K1 replay cannot verify physical input."
+      "reason": "Both simulator flags attach through Control and hw.request_permission replays use a simulated permission backend. Physical Pad input, live macOS TCC approval and /usr/bin/open System Settings launch remain unverified."
     },
     {
       "product": "speak",

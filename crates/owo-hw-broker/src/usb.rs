@@ -10,6 +10,7 @@ use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -80,7 +81,7 @@ pub const MAX_HID_REPORT_QUEUE: usize = 128;
 pub const USB_CDC_PROBE_INTERVAL_MS: u64 = 500;
 
 /// macOS IOKit `kIOReturnNotPermitted` (`0xE000_02E2`).
-pub const K_IO_RETURN_NOT_PERMITTED: i32 = 0xE000_02E2_u32 as i32;
+const K_IO_RETURN_NOT_PERMITTED: i32 = 0xE000_02E2_u32 as i32;
 
 /// Canonical permission identifier published in `hw:permissions` and `hw.request_permission`.
 pub const INPUT_MONITORING_PERMISSION_ID: &str = "input_monitoring";
@@ -89,26 +90,26 @@ pub const INPUT_MONITORING_PERMISSION_ID: &str = "input_monitoring";
 pub const INPUT_MONITORING_SETTINGS_URL: &str =
     "x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent";
 
-/// macOS `IOHIDCheckAccess(kIOHIDRequestTypeListenEvent)` access state.
+/// Unified macOS TCC permission status mapped from `IOHIDCheckAccess(kIOHIDRequestTypeListenEvent)`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum InputMonitoringAccess {
+pub enum PermissionStatus {
     /// `kIOHIDAccessTypeGranted` (`0`).
     Granted,
     /// `kIOHIDAccessTypeDenied` (`1`).
     Denied,
     /// `kIOHIDAccessTypeUnknown` (`2`) — not yet prompted (`can_prompt == true`).
-    Unknown,
+    NotDetermined,
 }
 
-impl InputMonitoringAccess {
+impl PermissionStatus {
     /// Converts a raw macOS `IOHIDAccessType` integer (`0=Granted, 1=Denied, 2=Unknown`).
     #[must_use]
     pub const fn from_iokit_access_type(raw: u32) -> Self {
         match raw {
             0 => Self::Granted,
             1 => Self::Denied,
-            _ => Self::Unknown,
+            _ => Self::NotDetermined,
         }
     }
 }
@@ -151,8 +152,7 @@ impl fmt::Display for HidOpenError {
 impl std::error::Error for HidOpenError {}
 
 /// Classifies a non-zero `IOHIDManagerOpen` `IOReturn` without discarding `kIOReturnNotPermitted`.
-#[must_use]
-pub const fn classify_hid_open_return(io_return: i32) -> HidOpenError {
+const fn classify_hid_open_return(io_return: i32) -> HidOpenError {
     if io_return == K_IO_RETURN_NOT_PERMITTED {
         HidOpenError::InputMonitoringDenied
     } else {
@@ -166,39 +166,47 @@ pub const fn classify_hid_open_return(io_return: i32) -> HidOpenError {
 /// backend so zero real macOS TCC popups or System Settings windows ever trigger during tests.
 pub trait PermissionBackend: Send + Sync {
     /// Checks `IOHIDCheckAccess(kIOHIDRequestTypeListenEvent)`.
-    fn check_input_monitoring(&self) -> InputMonitoringAccess;
+    fn check_input_monitoring(&self) -> PermissionStatus;
 
     /// Calls `IOHIDRequestAccess(kIOHIDRequestTypeListenEvent)`.
     fn request_input_monitoring(&self) -> bool;
 
-    /// Returns `true` when running in a local interactive macOS Aqua console session.
-    fn is_local_aqua_session(&self) -> bool;
-
     /// Opens the macOS System Settings Input Monitoring pane (`Privacy_ListenEvent`) if running in
-    /// a local Aqua session. Returns `Ok(true)` if launched, `Ok(false)` if skipped.
-    fn open_settings_url(&self, url: &str) -> Result<bool, HwError>;
+    /// a local Aqua session. Returns `Ok(true)` if launched, `Ok(false)` if skipped (e.g. headless/SSH).
+    fn open_input_monitoring_settings(&self) -> Result<bool, HwError>;
 }
 
-fn has_ssh_env() -> bool {
-    ["SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY"]
+fn is_local_aqua_session() -> bool {
+    let over_ssh = ["SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY"]
         .into_iter()
-        .any(|key| std::env::var_os(key).is_some_and(|val| !val.is_empty()))
+        .any(|key| std::env::var_os(key).is_some_and(|val| !val.is_empty()));
+    if over_ssh {
+        return false;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos_iokit::is_on_console_aqua_session()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        false
+    }
 }
 
 /// Production macOS TCC backend backed by IOKit `IOHIDCheckAccess` / `IOHIDRequestAccess`
-/// and Aqua-session-gated `/usr/bin/open`.
+/// and Aqua-session-gated `/usr/bin/open` (structurally locked to `INPUT_MONITORING_SETTINGS_URL`).
 #[derive(Debug, Default, Clone, Copy)]
-pub struct SystemPermissionBackend;
+pub(crate) struct SystemPermissionBackend;
 
 impl PermissionBackend for SystemPermissionBackend {
-    fn check_input_monitoring(&self) -> InputMonitoringAccess {
+    fn check_input_monitoring(&self) -> PermissionStatus {
         #[cfg(target_os = "macos")]
         {
             macos_iokit::check_input_monitoring_access()
         }
         #[cfg(not(target_os = "macos"))]
         {
-            InputMonitoringAccess::Granted
+            PermissionStatus::Granted
         }
     }
 
@@ -213,31 +221,15 @@ impl PermissionBackend for SystemPermissionBackend {
         }
     }
 
-    fn is_local_aqua_session(&self) -> bool {
-        if has_ssh_env() {
-            return false;
-        }
-        #[cfg(target_os = "macos")]
-        {
-            macos_iokit::is_on_console_aqua_session()
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            false
-        }
-    }
-
-    fn open_settings_url(&self, url: &str) -> Result<bool, HwError> {
-        if url != INPUT_MONITORING_SETTINGS_URL {
-            return Err(HwError::InvalidParams(format!(
-                "unsupported settings_url '{url}' (expected {INPUT_MONITORING_SETTINGS_URL})"
-            )));
-        }
-        if !self.is_local_aqua_session() {
+    fn open_input_monitoring_settings(&self) -> Result<bool, HwError> {
+        if !is_local_aqua_session() {
             return Ok(false);
         }
         let status = std::process::Command::new("/usr/bin/open")
-            .arg(url)
+            .arg(INPUT_MONITORING_SETTINGS_URL)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
             .status()
             .map_err(HwError::Io)?;
         Ok(status.success())
@@ -246,27 +238,18 @@ impl PermissionBackend for SystemPermissionBackend {
 
 /// No-TCC permission backend for virtual/headless adapters so CI never touches macOS TCC.
 #[derive(Debug, Default, Clone, Copy)]
-pub struct AlwaysGrantedPermissionBackend;
+pub(crate) struct AlwaysGrantedPermissionBackend;
 
 impl PermissionBackend for AlwaysGrantedPermissionBackend {
-    fn check_input_monitoring(&self) -> InputMonitoringAccess {
-        InputMonitoringAccess::Granted
+    fn check_input_monitoring(&self) -> PermissionStatus {
+        PermissionStatus::Granted
     }
 
     fn request_input_monitoring(&self) -> bool {
         true
     }
 
-    fn is_local_aqua_session(&self) -> bool {
-        false
-    }
-
-    fn open_settings_url(&self, url: &str) -> Result<bool, HwError> {
-        if url != INPUT_MONITORING_SETTINGS_URL {
-            return Err(HwError::InvalidParams(format!(
-                "unsupported settings_url '{url}' (expected {INPUT_MONITORING_SETTINGS_URL})"
-            )));
-        }
+    fn open_input_monitoring_settings(&self) -> Result<bool, HwError> {
         Ok(false)
     }
 }
@@ -569,22 +552,14 @@ pub trait PadTransport: Send {
             "inject_key_report is only supported on virtual pad transports".into(),
         ))
     }
-    /// Returns the most recent typed HID open error, if opening the HID manager failed.
-    fn open_error(&self) -> Option<HidOpenError> {
-        None
-    }
-    /// Returns `true` when the underlying HID manager is open (or virtual).
-    fn is_hid_open(&self) -> bool {
-        self.is_connected()
-    }
     /// Returns `true` when TCC reports granted yet `IOHIDManagerOpen` still returns
     /// `kIOReturnNotPermitted`, meaning macOS requires restarting the daemon.
     fn requires_restart(&self) -> bool {
         false
     }
     /// Re-attempts opening the underlying HID manager after permission grant.
-    fn try_reopen(&mut self) -> Result<bool, HidOpenError> {
-        Ok(self.is_hid_open())
+    fn try_reopen(&mut self) -> Result<(), HidOpenError> {
+        Ok(())
     }
 }
 
@@ -656,7 +631,7 @@ impl RealUsbPadTransport {
 
     /// Creates an Adapter 1 `OwO Pad` transport with a shared [`PermissionBackend`].
     #[must_use]
-    pub fn with_permissions(permissions: Arc<dyn PermissionBackend>) -> Self {
+    pub(crate) fn with_permissions(permissions: Arc<dyn PermissionBackend>) -> Self {
         Self::with_backend(permissions, default_hid_opener())
     }
 
@@ -698,43 +673,41 @@ impl RealUsbPadTransport {
     }
 
     /// Checks Input Monitoring permission and attempts to open `IOHIDManager` when granted.
-    pub fn try_reopen(&mut self) -> Result<bool, HidOpenError> {
+    pub fn try_reopen(&mut self) -> Result<(), HidOpenError> {
         if self.hid.is_some() {
             self.last_open_error = None;
             self.requires_restart = false;
-            return Ok(true);
+            return Ok(());
         }
         match self.permissions.check_input_monitoring() {
-            InputMonitoringAccess::Denied => {
+            PermissionStatus::Denied => {
                 self.last_open_error = Some(HidOpenError::InputMonitoringDenied);
                 self.requires_restart = false;
                 Err(HidOpenError::InputMonitoringDenied)
             }
-            InputMonitoringAccess::Unknown => {
+            PermissionStatus::NotDetermined => {
                 self.last_open_error = Some(HidOpenError::InputMonitoringNotDetermined);
                 self.requires_restart = false;
                 Err(HidOpenError::InputMonitoringNotDetermined)
             }
-            InputMonitoringAccess::Granted => {
-                match (self.opener)(USB_VID_OWO_PAD, RAW_HID_USAGE_PAGE) {
-                    Ok(session) => {
-                        self.hid = Some(session);
-                        self.last_open_error = None;
-                        self.requires_restart = false;
-                        Ok(true)
-                    }
-                    Err(HidOpenError::InputMonitoringDenied) => {
-                        self.last_open_error = Some(HidOpenError::InputMonitoringDenied);
-                        self.requires_restart = true;
-                        Err(HidOpenError::InputMonitoringDenied)
-                    }
-                    Err(other) => {
-                        self.last_open_error = Some(other);
-                        self.requires_restart = false;
-                        Err(other)
-                    }
+            PermissionStatus::Granted => match (self.opener)(USB_VID_OWO_PAD, RAW_HID_USAGE_PAGE) {
+                Ok(session) => {
+                    self.hid = Some(session);
+                    self.last_open_error = None;
+                    self.requires_restart = false;
+                    Ok(())
                 }
-            }
+                Err(HidOpenError::InputMonitoringDenied) => {
+                    self.last_open_error = Some(HidOpenError::InputMonitoringDenied);
+                    self.requires_restart = true;
+                    Err(HidOpenError::InputMonitoringDenied)
+                }
+                Err(other) => {
+                    self.last_open_error = Some(other);
+                    self.requires_restart = false;
+                    Err(other)
+                }
+            },
         }
     }
 
@@ -778,21 +751,8 @@ impl PadTransport for RealUsbPadTransport {
             return hid.write_output_report(report);
         }
         let msg = match self.last_open_error {
-            Some(HidOpenError::InputMonitoringDenied) => {
-                "physical OwO Pad (VID 0x1209, usage_page 0xFF60) blocked: macOS Input Monitoring permission denied (kIOReturnNotPermitted)"
-                    .to_owned()
-            }
-            Some(HidOpenError::InputMonitoringNotDetermined) => {
-                "physical OwO Pad (VID 0x1209, usage_page 0xFF60) requires macOS Input Monitoring permission (not yet determined)"
-                    .to_owned()
-            }
-            Some(HidOpenError::OpenFailed { io_return }) => format!(
-                "physical OwO Pad (VID 0x1209, usage_page 0xFF60) HID manager open failed (IOReturn 0x{:08X})",
-                io_return as u32
-            ),
-            Some(HidOpenError::CoreFoundationInitFailed) => {
-                "physical OwO Pad (VID 0x1209, usage_page 0xFF60) CoreFoundation HID initialization failed"
-                    .to_owned()
+            Some(err) => {
+                format!("physical OwO Pad (VID 0x1209, usage_page 0xFF60) unavailable: {err}")
             }
             None => "physical OwO Pad (VID 0x1209, usage_page 0xFF60) is not attached".to_owned(),
         };
@@ -806,19 +766,11 @@ impl PadTransport for RealUsbPadTransport {
         Ok(None)
     }
 
-    fn open_error(&self) -> Option<HidOpenError> {
-        self.last_open_error
-    }
-
-    fn is_hid_open(&self) -> bool {
-        self.hid.is_some()
-    }
-
     fn requires_restart(&self) -> bool {
         self.requires_restart
     }
 
-    fn try_reopen(&mut self) -> Result<bool, HidOpenError> {
+    fn try_reopen(&mut self) -> Result<(), HidOpenError> {
         Self::try_reopen(self)
     }
 }
@@ -885,14 +837,6 @@ impl PadTransport for VirtualPadTransport {
         }
         self.inbound_reports.push_back(report);
         Ok(())
-    }
-
-    fn is_hid_open(&self) -> bool {
-        true
-    }
-
-    fn try_reopen(&mut self) -> Result<bool, HidOpenError> {
-        Ok(true)
     }
 }
 
@@ -969,21 +913,11 @@ impl PadActor {
     }
 
     #[must_use]
-    pub fn open_error(&self) -> Option<HidOpenError> {
-        self.transport.open_error()
-    }
-
-    #[must_use]
-    pub fn is_hid_open(&self) -> bool {
-        self.transport.is_hid_open()
-    }
-
-    #[must_use]
     pub fn requires_restart(&self) -> bool {
         self.transport.requires_restart()
     }
 
-    pub fn try_reopen(&mut self) -> Result<bool, HidOpenError> {
+    pub fn try_reopen(&mut self) -> Result<(), HidOpenError> {
         self.transport.try_reopen()
     }
 
@@ -1642,7 +1576,7 @@ mod macos_iokit {
 
     use super::{
         classify_hid_open_return, enqueue_hid_report, HidManagerSession, HidOpenError,
-        InputMonitoringAccess, RealUsbTerminalTransport, RAW_HID_REPORT_LEN,
+        PermissionStatus, RealUsbTerminalTransport, RAW_HID_REPORT_LEN,
     };
     use crate::error::HwError;
 
@@ -1976,10 +1910,10 @@ mod macos_iokit {
     // or the manager can occur across threads.
     unsafe impl Send for MacOsHidManager {}
 
-    pub(super) fn check_input_monitoring_access() -> InputMonitoringAccess {
+    pub(super) fn check_input_monitoring_access() -> PermissionStatus {
         // SAFETY: `IOHIDCheckAccess` is a read-only IOKit query taking a constant enum value.
         let raw = unsafe { IOHIDCheckAccess(K_IO_HID_REQUEST_TYPE_LISTEN_EVENT) };
-        InputMonitoringAccess::from_iokit_access_type(raw)
+        PermissionStatus::from_iokit_access_type(raw)
     }
 
     pub(super) fn request_input_monitoring_access() -> bool {
@@ -2404,5 +2338,31 @@ mod tests {
             Err(HwError::InvalidParams(_))
         ));
         Ok(())
+    }
+
+    #[test]
+    fn iokit_access_type_and_open_return_classify_precisely() {
+        assert_eq!(
+            PermissionStatus::from_iokit_access_type(0),
+            PermissionStatus::Granted
+        );
+        assert_eq!(
+            PermissionStatus::from_iokit_access_type(1),
+            PermissionStatus::Denied
+        );
+        assert_eq!(
+            PermissionStatus::from_iokit_access_type(2),
+            PermissionStatus::NotDetermined
+        );
+        assert_eq!(
+            classify_hid_open_return(K_IO_RETURN_NOT_PERMITTED),
+            HidOpenError::InputMonitoringDenied
+        );
+        assert_eq!(
+            classify_hid_open_return(-536_870_212),
+            HidOpenError::OpenFailed {
+                io_return: -536_870_212
+            }
+        );
     }
 }
