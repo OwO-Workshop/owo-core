@@ -53,6 +53,7 @@ use crate::live_data::{
 };
 use crate::mux_skin::{MuxSkin, MuxSkinSpec};
 use crate::palette::{PaletteRegistry, DEFAULT_BORING_PALETTE, DEFAULT_FUN_BIOME};
+use crate::raster::TerminalCellMetrics;
 use crate::render_target::{
     MuxRenderTarget, MuxSlotBridge, RenderError, RenderScene, SlotDescriptor,
     DEFAULT_CAPTURE_HEIGHT, DEFAULT_CAPTURE_WIDTH,
@@ -71,7 +72,7 @@ use crate::slot_canvas::{
     SlotTransportMode, SpriteDrawCall,
 };
 use crate::terminal_pane::{
-    terminal_pixel_dims, ReplayFrameDecoder, TerminalError, Vt100Screen,
+    terminal_pixel_dims_with_metrics, ReplayFrameDecoder, TerminalError, Vt100Screen,
 };
 use crate::top_bar::{AuthProviderStatus, AuthProviderSummary, PendingHandoff};
 use crate::{DisplayMode, MonitorOverlay};
@@ -416,6 +417,8 @@ pub struct PersistedDisplayState {
     pub mux_buddy_gear: bool,
     pub mux_left_option_as_alt: bool,
     pub mux_right_option_as_alt: bool,
+    pub mux_font_family: String,
+    pub mux_font_size_tenths: u32,
     pub buddy_roaming: bool,
     pub buddy_enabled: bool,
     pub buddy_brain: String,
@@ -1240,6 +1243,8 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             mux_buddy_gear: self.shell.mux_buddy_gear(),
             mux_left_option_as_alt: self.shell.left_option_as_alt(),
             mux_right_option_as_alt: self.shell.right_option_as_alt(),
+            mux_font_family: self.shell.terminal_font_family(),
+            mux_font_size_tenths: (self.shell.terminal_font_size() * 10.0).round() as u32,
             buddy_roaming: self.shell.buddy_roaming(),
             buddy_enabled: self.shell.buddy_enabled(),
             buddy_brain: self.shell.buddy_brain().to_owned(),
@@ -3812,6 +3817,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             .shell
             .settings_mut()
             .sync_from_config_map(cfg, config_rev);
+        let _ = self.shell.sync_terminal_typography_from_settings();
 
         self.sync_helper_agent_badge();
         self.sync_skin_from_shell();
@@ -4208,6 +4214,18 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         self.shell.right_option_as_alt()
     }
 
+    /// Returns the normalized active `mux.font_family` (default `"0xProto"`).
+    #[must_use]
+    pub fn terminal_font_family(&self) -> String {
+        self.shell.terminal_font_family()
+    }
+
+    /// Returns the clamped active `mux.font_size` in logical points (`8.0..=36.0`).
+    #[must_use]
+    pub fn terminal_font_size(&self) -> f64 {
+        self.shell.terminal_font_size()
+    }
+
     /// Preserve native key repeat inside terminals and editors. A held shortcut
     /// must not authorize a second session switch, while Kitty `:2` repeat events
     /// propagate through `SessionControl::AutoRepeat`.
@@ -4314,6 +4332,14 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             "right_option_as_alt".into(),
             Value::Bool(self.right_option_as_alt()),
         );
+        let metrics = self.shell.terminal_cell_metrics();
+        out.insert(
+            "font_family".into(),
+            Value::String(self.terminal_font_family()),
+        );
+        out.insert("font_size".into(), json!(self.terminal_font_size()));
+        out.insert("cell_width".into(), json!(metrics.cell_width));
+        out.insert("line_height".into(), json!(metrics.line_height));
         out.insert(
             "service_id".into(),
             Value::String(MUX_SERVICE_ID.to_owned()),
@@ -5081,6 +5107,18 @@ fn diff_persisted_entries(
             out.push((
                 "mux.right_option_as_alt".to_owned(),
                 Value::Bool(cur_display.mux_right_option_as_alt),
+            ));
+        }
+        if cur_display.mux_font_family != prev.mux_font_family {
+            out.push((
+                "mux.font_family".to_owned(),
+                Value::String(cur_display.mux_font_family.clone()),
+            ));
+        }
+        if cur_display.mux_font_size_tenths != prev.mux_font_size_tenths {
+            out.push((
+                "mux.font_size".to_owned(),
+                json!(f64::from(cur_display.mux_font_size_tenths) / 10.0),
             ));
         }
         if cur_display.buddy_roaming != prev.buddy_roaming {
@@ -5980,12 +6018,12 @@ fn request_pty_session_resize<W: io::Write>(
     pending: &mut HashMap<u64, InFlightMuxReq>,
     max_frame_bytes: usize,
     session_id: &str,
-    cols: u16,
-    rows: u16,
+    dims: (u16, u16),
+    metrics: TerminalCellMetrics,
 ) -> Result<(), CtlError> {
-    let clamped_cols = cols.max(20);
-    let clamped_rows = rows.max(6);
-    let (xpixel, ypixel) = terminal_pixel_dims(clamped_cols, clamped_rows);
+    let clamped_cols = dims.0.max(20);
+    let clamped_rows = dims.1.max(6);
+    let (xpixel, ypixel) = terminal_pixel_dims_with_metrics(clamped_cols, clamped_rows, metrics);
     let mut args = Map::new();
     args.insert("session_id".into(), Value::String(session_id.to_owned()));
     args.insert("cols".into(), Value::from(clamped_cols));
@@ -7605,6 +7643,11 @@ fn run_owod_mux_connected_session<T: MuxRenderTarget, C: Clock, B: AudioOutputBa
                         .map(String::as_str)
                         .or(live_pty_id.as_deref());
                     if let Some(sid) = target_pty {
+                        let metrics = runtime
+                            .lock()
+                            .ok()
+                            .map(|g| g.shell().terminal_cell_metrics())
+                            .unwrap_or_default();
                         if force_owod_refresh {
                             // XNU skips SIGWINCH when TIOCSWINSZ dims are unchanged; 1-col bounce forces full-screen TUI redraw.
                             let bounce_cols = if cols > 1 {
@@ -7618,8 +7661,8 @@ fn run_owod_mux_connected_session<T: MuxRenderTarget, C: Clock, B: AudioOutputBa
                                 &mut pending,
                                 max_frame_bytes,
                                 sid,
-                                bounce_cols,
-                                rows,
+                                (bounce_cols, rows),
+                                metrics,
                             );
                         }
                         if let Err(err) = request_pty_session_resize(
@@ -7628,8 +7671,8 @@ fn run_owod_mux_connected_session<T: MuxRenderTarget, C: Clock, B: AudioOutputBa
                             &mut pending,
                             max_frame_bytes,
                             sid,
-                            cols,
-                            rows,
+                            (cols, rows),
+                            metrics,
                         ) {
                             eprintln!("owo-mux pty session_resize failed: {err}");
                         }
@@ -9168,6 +9211,7 @@ mod tests {
     use super::*;
     use crate::audio_queue::MockAudioBackend;
     use crate::clock::ManualClock;
+    use crate::raster::DEFAULT_TERMINAL_FONT_FAMILY;
     use crate::render_target::MetalOffscreenTarget;
     use serde_json::json;
 
@@ -9414,6 +9458,8 @@ mod tests {
             mux_buddy_gear: true,
             mux_left_option_as_alt: false,
             mux_right_option_as_alt: false,
+            mux_font_family: DEFAULT_TERMINAL_FONT_FAMILY.to_owned(),
+            mux_font_size_tenths: 130,
             buddy_roaming: true,
             buddy_enabled: true,
             buddy_brain: "code".into(),
@@ -9488,6 +9534,8 @@ mod tests {
             mux_buddy_gear: true,
             mux_left_option_as_alt: false,
             mux_right_option_as_alt: false,
+            mux_font_family: DEFAULT_TERMINAL_FONT_FAMILY.to_owned(),
+            mux_font_size_tenths: 130,
             buddy_roaming: true,
             buddy_enabled: true,
             buddy_brain: "code".into(),
@@ -9551,6 +9599,8 @@ mod tests {
             mux_buddy_gear: true,
             mux_left_option_as_alt: false,
             mux_right_option_as_alt: false,
+            mux_font_family: DEFAULT_TERMINAL_FONT_FAMILY.to_owned(),
+            mux_font_size_tenths: 130,
             buddy_roaming: true,
             buddy_enabled: true,
             buddy_brain: "code".into(),
@@ -9578,6 +9628,8 @@ mod tests {
             mux_buddy_gear: true,
             mux_left_option_as_alt: false,
             mux_right_option_as_alt: false,
+            mux_font_family: DEFAULT_TERMINAL_FONT_FAMILY.to_owned(),
+            mux_font_size_tenths: 130,
             buddy_roaming: true,
             buddy_enabled: true,
             buddy_brain: "code".into(),
@@ -9602,6 +9654,8 @@ mod tests {
             mux_buddy_gear: true,
             mux_left_option_as_alt: false,
             mux_right_option_as_alt: false,
+            mux_font_family: DEFAULT_TERMINAL_FONT_FAMILY.to_owned(),
+            mux_font_size_tenths: 130,
             buddy_roaming: true,
             buddy_enabled: true,
             buddy_brain: "code".into(),

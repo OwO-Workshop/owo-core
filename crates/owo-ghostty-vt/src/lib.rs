@@ -378,6 +378,7 @@ pub struct CursorState {
     pub shape: CursorShape,
     pub visible: bool,
     pub wide: bool,
+    pub blinking: bool,
 }
 
 /// SGR underline style (`CSI 4:0..=5 m`) aligned with Seam 1.

@@ -567,6 +567,9 @@ pub struct CellGridStyle {
     /// True when `SceneText::text` carries VT-authoritative `(col, width, byte_start, byte_end)`
     /// span metadata attached via [`SceneText::with_cell_spans`].
     authoritative_spans: bool,
+    /// When `true`, disables OpenType run ligatures for this span (e.g. when the live cursor
+    /// sits inside a ligature operator so individual characters stay unambiguous).
+    pub disable_ligatures: bool,
 }
 
 impl PartialEq for CellGridStyle {
@@ -578,6 +581,7 @@ impl PartialEq for CellGridStyle {
             && self.strikethrough == other.strikethrough
             && self.underline_style == other.underline_style
             && self.underline_color == other.underline_color
+            && self.disable_ligatures == other.disable_ligatures
     }
 }
 
@@ -600,6 +604,7 @@ impl CellGridStyle {
             underline_style: UnderlineStyle::None,
             underline_color: None,
             authoritative_spans: false,
+            disable_ligatures: false,
         }
     }
 
@@ -669,6 +674,13 @@ impl CellGridStyle {
     }
     const fn with_authoritative_spans(mut self, enabled: bool) -> Self {
         self.authoritative_spans = enabled;
+        self
+    }
+
+    /// Disables or enables OpenType run ligature shaping on this cell-grid span.
+    #[must_use]
+    pub const fn with_disable_ligatures(mut self, disable: bool) -> Self {
+        self.disable_ligatures = disable;
         self
     }
 }
@@ -803,7 +815,7 @@ const fn is_combining_or_extend(ch: char) -> bool {
 }
 
 /// Returns the terminal grid column width (`0`, `1`, or `2`) for a Unicode scalar value
-/// aligned with Unicode East Asian Width / `alacritty_terminal` terminal cell placement.
+/// aligned with Unicode East Asian Width / `GhosttyVt` terminal cell placement.
 #[must_use]
 pub const fn terminal_cell_width(ch: char) -> u16 {
     if is_control_char(ch) || is_combining_or_extend(ch) {
@@ -949,6 +961,60 @@ pub const fn effective_cell_color(color: ColorRgba, dim: bool) -> ColorRgba {
         scaled as u8
     };
     ColorRgba::rgba(color.r, color.g, color.b, a)
+}
+
+/// Canonical macOS CoreText text blending gamma (`1.8`) matching Metal `text_frag` and CPU raster.
+pub const TEXT_BLENDING_GAMMA: f32 = 1.8;
+
+/// Luminance-aware gamma-corrected alpha mask (`γ = 1.8`) matching Metal `text_frag` bit-for-bit.
+///
+/// Reproduces linear-space text blending in a single sRGB premultiplied pass: light text on dark
+/// backgrounds boosts mid-coverage stems (`mask^(1/γ)`), while dark text on light backgrounds
+/// avoids over-thickening (`1 - (1 - mask)^(1/γ)`). Exact endpoints (`0.0` and `1.0`) stay exact.
+#[must_use]
+pub fn gamma_correct_text_mask(mask: f32, fg: ColorRgba) -> f32 {
+    let m = mask.clamp(0.0, 1.0);
+    if m <= 0.0 {
+        return 0.0;
+    }
+    if m >= 1.0 {
+        return 1.0;
+    }
+    let inv_gamma = 1.0 / TEXT_BLENDING_GAMMA;
+    let a_light_fg = m.powf(inv_gamma);
+    let a_dark_fg = 1.0 - (1.0 - m).powf(inv_gamma);
+    let r = f32::from(fg.r) / 255.0;
+    let g = f32::from(fg.g) / 255.0;
+    let b = f32::from(fg.b) / 255.0;
+    let lum = (0.2126 * r + 0.7152 * g + 0.0722 * b).clamp(0.0, 1.0);
+    a_dark_fg + (a_light_fg - a_dark_fg) * lum
+}
+
+/// Computes WCAG 2.1 relative luminance (`0.0..=1.0`) for an sRGB color.
+fn srgb_channel_linear(c: u8) -> f64 {
+    let v = f64::from(c) / 255.0;
+    if v <= 0.04045 {
+        v / 12.92
+    } else {
+        ((v + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+/// Computes the WCAG 2.1 contrast ratio (`1.0..=21.0`) between foreground `fg` and opaque `bg`.
+#[must_use]
+pub fn wcag_contrast_ratio(fg: ColorRgba, bg: ColorRgba) -> f64 {
+    let l_fg = 0.2126 * srgb_channel_linear(fg.r)
+        + 0.7152 * srgb_channel_linear(fg.g)
+        + 0.0722 * srgb_channel_linear(fg.b);
+    let l_bg = 0.2126 * srgb_channel_linear(bg.r)
+        + 0.7152 * srgb_channel_linear(bg.g)
+        + 0.0722 * srgb_channel_linear(bg.b);
+    let (hi, lo) = if l_fg >= l_bg {
+        (l_fg, l_bg)
+    } else {
+        (l_bg, l_fg)
+    };
+    (hi + 0.05) / (lo + 0.05)
 }
 
 /// Physical-pixel rectangle `(x0, y0, x1, y1)` for a clipped underline or strikethrough stroke.
@@ -1276,6 +1342,7 @@ impl SceneText {
                 .with_underline_style(existing.effective_underline_style())
                 .with_underline_color(existing.underline_color)
                 .with_strikethrough(existing.strikethrough)
+                .with_disable_ligatures(existing.disable_ligatures)
                 .with_authoritative_spans(existing.authoritative_spans),
             TextAlign::Left | TextAlign::Center | TextAlign::Right => {
                 CellGridStyle::new(cell_advance)
@@ -1399,6 +1466,9 @@ pub struct RenderScene {
     pub display_mode: DisplayMode,
     pub frame_time_ms: u64,
     pub anim_seed: u64,
+    /// Optional configured monospace font family for terminal `CellGrid` runs (`None` => `"0xProto"`).
+    /// UI chrome stays strictly on bundled `0xProto` to preserve Variant `#16` layout invariants.
+    pub terminal_font_family: Option<String>,
     pub glows: Vec<SceneGlow>,
     pub quads: Vec<SceneQuad>,
     pub texts: Vec<SceneText>,
@@ -1425,11 +1495,24 @@ impl RenderScene {
             display_mode,
             frame_time_ms: 0,
             anim_seed: 0,
+            terminal_font_family: None,
             glows: Vec::new(),
             quads: Vec::new(),
             texts: Vec::new(),
             sprites: Vec::new(),
         }
+    }
+
+    /// Sets the configured terminal monospace font family for `CellGrid` text runs.
+    #[must_use]
+    pub fn with_terminal_font_family(mut self, family: impl Into<String>) -> Self {
+        let fam = family.into();
+        self.terminal_font_family = if fam.trim().is_empty() {
+            None
+        } else {
+            Some(fam)
+        };
+        self
     }
 
     pub fn push_glow(&mut self, glow: SceneGlow) {

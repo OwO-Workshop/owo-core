@@ -145,7 +145,8 @@ fn vt100_sgr_16_256_truecolor_and_inverse_preserved_in_cells() -> TestResult {
         .find(|q| q.id == "terminal_cursor")
         .ok_or("missing pending-wrap cursor")?;
     assert!(
-        (wrap_cursor.x - (2.0 + 16.0 + 3.0 * 8.06)).abs() < 0.01,
+        (wrap_cursor.x - (2.0 + 16.0 + 3.0 * owo_mux::terminal_surface::TERM_CELL_WIDTH)).abs()
+            < 0.01,
         "pending-wrap cursor must clamp to col 3 inside flush 16px pad, got x={}",
         wrap_cursor.x
     );

@@ -2102,7 +2102,7 @@ mod macos_window {
         }
         if matches!(
             key_code,
-            36 | 51 | 76 | 115 | 117 | 119 | 123 | 124 | 125 | 126
+            36 | 51 | 69 | 76 | 78 | 82 | 115 | 117 | 119 | 123 | 124 | 125 | 126
         ) {
             return true;
         }
@@ -2126,6 +2126,11 @@ mod macos_window {
                 | "x"
                 | "v"
                 | "c"
+                | "+"
+                | "="
+                | "-"
+                | "_"
+                | "0"
                 | "1"
                 | "2"
                 | "3"
@@ -3459,7 +3464,8 @@ mod macos_window {
 
                             rt.pacer_mut().set_occluded(false);
                             let fun_ambient = resolve_fun_ambient_state(&rt, now_ms);
-                            let has_blinking = rt.shell().has_blinking_status_pip();
+                            let has_blinking = rt.shell().has_blinking_status_pip()
+                                || rt.shell().has_blinking_terminal_cursor();
                             let demand = compute_frame_demand(
                                 rt.display_mode(),
                                 ui.display_hz,

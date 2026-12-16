@@ -825,12 +825,14 @@ impl GhosttyTerminal {
             .unwrap_or(true);
         let shape = cb.cursor_shape;
         let wide = self.is_active_cell_wide(col, row);
+        let blinking = self.get_mode(sys::GHOSTTY_MODE_CURSOR_BLINKING);
         CursorState {
             row,
             col,
             shape,
             visible: visible && shape != CursorShape::Hidden,
             wide,
+            blinking,
         }
     }
 

@@ -194,6 +194,7 @@ impl GhosttyRenderState {
             shape,
             visible,
             wide,
+            blinking: raw.blinking,
         })
     }
 
