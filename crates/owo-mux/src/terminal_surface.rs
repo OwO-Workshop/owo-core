@@ -252,6 +252,14 @@ pub trait TerminalSurface {
     );
 }
 
+/// Rendering options for empty-buffer status, viewport focus, and cursor blink visibility.
+#[derive(Debug, Clone, Copy)]
+pub struct TerminalRenderOptions<'a> {
+    pub viewport_focused: bool,
+    pub cursor_blink_visible: bool,
+    pub empty_placeholder: Option<&'a str>,
+}
+
 /// Concrete Seam 2 Metal scene surface parameterized over any Seam 1 [`TerminalVt`] backend
 /// (defaulting to [`GhosttyVt`]).
 #[derive(Debug)]
@@ -500,6 +508,28 @@ impl<E: TerminalVt> OwOMetalSurface<E> {
         scene: &mut RenderScene,
         hit_rects: &mut Vec<LayoutRect>,
     ) {
+        self.append_surface_scene_in_rect_with_options(
+            rect,
+            TerminalRenderOptions {
+                viewport_focused,
+                cursor_blink_visible,
+                empty_placeholder: None,
+            },
+            theme,
+            scene,
+            hit_rects,
+        );
+    }
+
+    /// Emits the full terminal surface scene with explicit focus, blink, and empty-status options.
+    pub fn append_surface_scene_in_rect_with_options(
+        &self,
+        rect: Rect,
+        opts: TerminalRenderOptions<'_>,
+        theme: &ResolvedTheme,
+        scene: &mut RenderScene,
+        hit_rects: &mut Vec<LayoutRect>,
+    ) {
         append_vt_surface_grid(
             &self.vt,
             SurfaceRenderOverlay {
@@ -509,10 +539,11 @@ impl<E: TerminalVt> OwOMetalSurface<E> {
                 search: &self.search,
                 ime_preedit: self.ime_preedit.as_deref(),
                 metrics: self.metrics,
-                cursor_blink_visible,
+                cursor_blink_visible: opts.cursor_blink_visible,
+                empty_placeholder: opts.empty_placeholder,
             },
             rect,
-            viewport_focused,
+            opts.viewport_focused,
             theme,
             scene,
             hit_rects,
@@ -1523,6 +1554,7 @@ struct SurfaceRenderOverlay<'a> {
     ime_preedit: Option<&'a str>,
     metrics: TerminalCellMetrics,
     cursor_blink_visible: bool,
+    empty_placeholder: Option<&'a str>,
 }
 
 const fn map_underline_style(style: VtUnderlineStyle) -> UnderlineStyle {
@@ -2123,7 +2155,10 @@ fn append_vt_surface_grid(
             y: grid_y,
             width: grid_w,
             height: line_height,
-            text: "$ waiting for owo-ptyd shell...".into(),
+            text: overlay
+                .empty_placeholder
+                .unwrap_or("$ waiting for owo-ptyd shell...")
+                .into(),
             font_size: metrics.font_size,
             bold: false,
             color: t.muted,
