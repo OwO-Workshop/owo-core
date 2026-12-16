@@ -2,9 +2,10 @@
 import json
 import os
 import shutil
-import threading
+import signal
 import subprocess
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest.mock import MagicMock, call, patch
@@ -413,6 +414,276 @@ class Activation(unittest.TestCase):
                 edge.restart('core', self.old, self.new)
             stop.assert_not_called()
             self.assertEqual(self.current.resolve(), self.old)
+
+    def _make_app_bundle(self, release_dir, app_name, binary_name, with_plist=True):
+        bundle = release_dir / app_name
+        exe = bundle / 'Contents' / 'MacOS' / binary_name
+        exe.parent.mkdir(parents=True, exist_ok=True)
+        exe.write_text('#!/bin/sh\n')
+        exe.chmod(0o700)
+        if with_plist:
+            (bundle / 'Contents' / 'Info.plist').write_text('<plist/>')
+        return bundle, exe
+
+    def test_start_app_bundle_uses_launchservices_open_with_env_and_args(self):
+        bundle, exe = self._make_app_bundle(self.new, 'OwO Macros.app', 'owo-macrosd')
+        ps_calls = []
+
+        def fake_query(*args, **kwargs):
+            ps_calls.append(args)
+            if '-o' in args and 'pid=,comm=' in args:
+                if len(ps_calls) == 1:
+                    return f'111 {exe}\n'
+                return f'111 {exe}\n222 {exe}\n'
+            if '-p' in args and '222' in args:
+                return str(exe)
+            raise AssertionError(f'unexpected query: {args}')
+
+        env = {'PATH': os.environ.get('PATH', ''), 'OWO_HOME': str(self.home),
+               'OWO_CTL_SOCK': str(self.home / 'global/run/owod.sock')}
+        with patch.object(edge.sys, 'platform', 'darwin'), \
+                patch.dict(os.environ, env, clear=True), \
+                patch.object(edge, 'query', side_effect=fake_query), \
+                patch.object(edge.subprocess, 'run') as run_mock, \
+                patch.object(edge.subprocess, 'Popen') as popen_mock:
+            handle = edge.start(exe, ['--window', '--live-audio'])
+            self.assertIsNone(handle.poll())
+
+        popen_mock.assert_not_called()
+        run_mock.assert_called_once()
+        cmd = run_mock.call_args[0][0]
+        self.assertEqual(cmd, [
+            '/usr/bin/open', '-n', '-g',
+            '--env', f'OWO_HOME={self.home}',
+            '--env', f'OWO_CTL_SOCK={self.home / "global/run/owod.sock"}',
+            str(bundle),
+            '--args', '--window', '--live-audio',
+        ])
+        self.assertNotIn('-a', cmd)
+        self.assertNotIn('-W', cmd)
+        self.assertEqual(run_mock.call_args.kwargs['timeout'], 15)
+        self.assertTrue(run_mock.call_args.kwargs['check'])
+
+    def test_start_app_bundle_omits_empty_env_and_flags(self):
+        bundle, exe = self._make_app_bundle(self.new, 'OwO Speak.app', 'owo-speak')
+        ps_calls = []
+
+        def fake_query(*args, **kwargs):
+            ps_calls.append(args)
+            if '-o' in args and 'pid=,comm=' in args:
+                # Simulate brief LaunchServices spawn lag: empty on pre-snapshot and first poll, alive on second.
+                if len(ps_calls) < 3:
+                    return ''
+                return f'303 {exe}\n'
+            if '-p' in args and '303' in args:
+                return str(exe)
+            raise AssertionError(f'unexpected query: {args}')
+
+        with patch.object(edge.sys, 'platform', 'darwin'), \
+                patch.dict(os.environ, {'PATH': '/usr/bin'}, clear=True), \
+                patch.object(edge.time, 'sleep'), \
+                patch.object(edge, 'query', side_effect=fake_query), \
+                patch.object(edge.subprocess, 'run') as run_mock, \
+                patch.object(edge.subprocess, 'Popen') as popen_mock:
+            handle = edge.start(exe, [])
+            self.assertIsNone(handle.poll())
+
+        popen_mock.assert_not_called()
+        self.assertEqual(run_mock.call_args[0][0], ['/usr/bin/open', '-n', '-g', str(bundle)])
+
+    def test_start_non_bundle_and_missing_plist_use_direct_popen(self):
+        self.new.mkdir(parents=True, exist_ok=True)
+        bare = self.new / 'owod'
+        bare.write_text('#!/bin/sh\n')
+        _, no_plist_exe = self._make_app_bundle(self.new, 'OwO Mux.app', 'owo-mux', with_plist=False)
+        _, valid_exe = self._make_app_bundle(self.new, 'OwO Buddy.app', 'owo-buddy-app', with_plist=True)
+
+        with patch.object(edge.subprocess, 'run') as run_mock, \
+                patch.object(edge.subprocess, 'Popen') as popen_mock:
+            with patch.object(edge.sys, 'platform', 'darwin'):
+                edge.start(bare, ['serve'])
+                edge.start(no_plist_exe, ['--headless'])
+            with patch.object(edge.sys, 'platform', 'linux'):
+                edge.start(valid_exe, ['--window'])
+
+        run_mock.assert_not_called()
+        self.assertEqual(popen_mock.call_count, 3)
+        self.assertEqual(popen_mock.call_args_list[0][0][0], [bare, 'serve'])
+        self.assertEqual(popen_mock.call_args_list[1][0][0], [no_plist_exe, '--headless'])
+        self.assertEqual(popen_mock.call_args_list[2][0][0], [valid_exe, '--window'])
+
+    def test_restart_app_bundle_liveness_detects_early_exit_and_rolls_back(self):
+        old_bundle, old_exe = self._make_app_bundle(self.old, 'OwO Macros.app', 'owo-macrosd')
+        new_bundle, new_exe = self._make_app_bundle(self.new, 'OwO Macros.app', 'owo-macrosd')
+        active = {
+            'owo-macrosd': (50, old_exe, 'OwO Macros.app/Contents/MacOS/owo-macrosd', ['--daemon']),
+        }
+        launched_bundles = []
+        alive_pids = {}
+
+        def fake_open(cmd, **kwargs):
+            launched_bundles.append(cmd)
+            if str(new_bundle) in cmd:
+                # App spawns briefly then exits before liveness check.
+                alive_pids[600] = str(new_exe)
+            elif str(old_bundle) in cmd:
+                alive_pids[601] = str(old_exe)
+            return MagicMock(returncode=0)
+
+        def fake_query(*args, **kwargs):
+            if '-o' in args and 'pid=,comm=' in args:
+                return '\n'.join(f'{pid} {path}' for pid, path in alive_pids.items())
+            if '-p' in args and '-o' in args and 'comm=' in args:
+                pid = int(args[args.index('-p') + 1])
+                if pid in alive_pids:
+                    return alive_pids[pid]
+                raise subprocess.CalledProcessError(1, args)
+            raise AssertionError(f'unexpected query: {args}')
+
+        def fake_ready(release, required):
+            if release == self.new:
+                # Simulate the updated .app exiting before restart()'s post-ready poll().
+                alive_pids.pop(600, None)
+
+        with patch.object(edge.sys, 'platform', 'darwin'), \
+                patch.object(edge.time, 'sleep'), \
+                patch.object(edge, 'running', return_value=active), \
+                patch.object(edge, 'control', return_value={'capturing': False}), \
+                patch.object(edge, 'stop') as stop_mock, \
+                patch.object(edge, 'ready', side_effect=fake_ready), \
+                patch.object(edge, 'query', side_effect=fake_query), \
+                patch.object(edge.subprocess, 'run', side_effect=fake_open), \
+                patch.object(edge.subprocess, 'Popen') as popen_mock:
+            with self.assertRaisesRegex(RuntimeError, 'updated service exited'):
+                edge.restart('macros', self.old, self.new)
+
+        popen_mock.assert_not_called()
+        stop_mock.assert_called_once_with(50, old_exe)
+        self.assertEqual(self.current.resolve(), self.old)
+        self.assertEqual(len(launched_bundles), 2)
+        self.assertIn(str(new_bundle), launched_bundles[0])
+        self.assertIn(str(old_bundle), launched_bundles[1])
+
+    def test_restart_app_bundle_rollback_terminates_launched_pid_safely(self):
+        old_bundle, old_exe = self._make_app_bundle(self.old, 'OwO Speak.app', 'owo-speak')
+        new_bundle, new_exe = self._make_app_bundle(self.new, 'OwO Speak.app', 'owo-speak')
+        active = {
+            'owo-speak': (70, old_exe, 'OwO Speak.app/Contents/MacOS/owo-speak', ['--live-audio']),
+        }
+        alive_pids = {}
+        killed = []
+
+        def fake_open(cmd, **kwargs):
+            if str(new_bundle) in cmd:
+                alive_pids[700] = str(new_exe)
+            elif str(old_bundle) in cmd:
+                alive_pids[701] = str(old_exe)
+            return MagicMock(returncode=0)
+
+        def fake_query(*args, **kwargs):
+            if '-o' in args and 'pid=,comm=' in args:
+                return '\n'.join(f'{pid} {path}' for pid, path in alive_pids.items())
+            if '-p' in args and '-o' in args and 'comm=' in args:
+                pid = int(args[args.index('-p') + 1])
+                if pid in alive_pids:
+                    return alive_pids[pid]
+                raise subprocess.CalledProcessError(1, args)
+            raise AssertionError(f'unexpected query: {args}')
+
+        def fake_kill(pid, sig):
+            killed.append((pid, sig))
+            if sig == signal.SIGTERM:
+                alive_pids.pop(pid, None)
+
+        with patch.object(edge.sys, 'platform', 'darwin'), \
+                patch.object(edge.time, 'sleep'), \
+                patch.object(edge, 'running', return_value=active), \
+                patch.object(edge, 'control', return_value={'state': 'idle'}), \
+                patch.object(edge, 'stop') as stop_mock, \
+                patch.object(edge, 'ready', side_effect=[RuntimeError('speak offline'), None]), \
+                patch.object(edge, 'query', side_effect=fake_query), \
+                patch.object(edge.subprocess, 'run', side_effect=fake_open), \
+                patch.object(edge.subprocess, 'Popen') as popen_mock, \
+                patch.object(edge.os, 'kill', side_effect=fake_kill):
+            with self.assertRaisesRegex(RuntimeError, 'speak offline'):
+                edge.restart('speak', self.old, self.new)
+
+        popen_mock.assert_not_called()
+        stop_mock.assert_called_once_with(70, old_exe)
+        self.assertEqual(killed, [(700, signal.SIGTERM)])
+        self.assertEqual(self.current.resolve(), self.old)
+        self.assertNotIn(700, alive_pids)
+        self.assertIn(701, alive_pids)
+
+    def test_restart_app_bundle_stays_alive_succeeds(self):
+        old_bundle, old_exe = self._make_app_bundle(self.old, 'OwO Macros.app', 'owo-macrosd')
+        new_bundle, new_exe = self._make_app_bundle(self.new, 'OwO Macros.app', 'owo-macrosd')
+        active = {
+            'owo-macrosd': (50, old_exe, 'OwO Macros.app/Contents/MacOS/owo-macrosd', ['--daemon']),
+        }
+        launched = []
+        alive_pids = {}
+
+        def fake_open(cmd, **kwargs):
+            launched.append(cmd)
+            if str(new_bundle) in cmd:
+                alive_pids[610] = str(new_exe)
+            return MagicMock(returncode=0)
+
+        def fake_query(*args, **kwargs):
+            if '-o' in args and 'pid=,comm=' in args:
+                return '\n'.join(f'{pid} {path}' for pid, path in alive_pids.items())
+            if '-p' in args and '-o' in args and 'comm=' in args:
+                pid = int(args[args.index('-p') + 1])
+                if pid in alive_pids:
+                    return alive_pids[pid]
+                raise subprocess.CalledProcessError(1, args)
+            raise AssertionError(f'unexpected query: {args}')
+
+        with patch.object(edge.sys, 'platform', 'darwin'), \
+                patch.object(edge, 'running', return_value=active), \
+                patch.object(edge, 'control', return_value={'capturing': False}), \
+                patch.object(edge, 'stop') as stop_mock, \
+                patch.object(edge, 'ready') as ready_mock, \
+                patch.object(edge, 'query', side_effect=fake_query), \
+                patch.object(edge.subprocess, 'run', side_effect=fake_open), \
+                patch.object(edge.subprocess, 'Popen') as popen_mock:
+            edge.restart('macros', self.old, self.new)
+
+        popen_mock.assert_not_called()
+        stop_mock.assert_called_once_with(50, old_exe)
+        ready_mock.assert_called_once_with(self.new, {'macros'})
+        self.assertEqual(self.current.resolve(), self.new)
+        self.assertEqual(len(launched), 1)
+        self.assertIn(str(new_bundle), launched[0])
+        self.assertNotIn(str(old_bundle), launched[0])
+
+    def test_launched_app_refuses_to_signal_recycled_pid(self):
+        _, new_exe = self._make_app_bundle(self.new, 'OwO Macros.app', 'owo-macrosd')
+        ps_calls = []
+
+        def fake_query(*args, **kwargs):
+            ps_calls.append(args)
+            if '-o' in args and 'pid=,comm=' in args:
+                if len(ps_calls) == 1:
+                    return ''
+                return f'808 {new_exe}\n'
+            if '-p' in args and '808' in args:
+                # PID 808 was recycled by an unrelated process.
+                return '/usr/bin/unrelated'
+            raise AssertionError(f'unexpected query: {args}')
+
+        with patch.object(edge.sys, 'platform', 'darwin'), \
+                patch.object(edge, 'query', side_effect=fake_query), \
+                patch.object(edge.subprocess, 'run'), \
+                patch.object(edge.subprocess, 'Popen') as popen_mock, \
+                patch.object(edge.os, 'kill') as kill_mock:
+            handle = edge.start(new_exe, [])
+            handle.terminate()
+            self.assertIsNotNone(handle.poll())
+
+        popen_mock.assert_not_called()
+        kill_mock.assert_not_called()
 
     @unittest.skipUnless(os.environ.get('OWO_TEST_BIN_DIR'), 'optional isolated local hub smoke')
     def test_real_hub_restart_preserves_pty_host(self):

@@ -18,7 +18,7 @@ The first check builds installed products without a verified revision receipt. L
 
 ## Restarts and recovery
 
-Only services already running from this installation are relaunched. Core waits for the hub and connected services to register again through Control. The independent PTY host stays up to protect terminal sessions. It loads its staged binary at its next normal start. Active dictation, meetings and macro capture defer affected updates. Use standard development launch flags. Custom socket overrides and duplicate processes can block a restart.
+Only services already running from this installation are relaunched. On macOS, `.app` bundle services are relaunched through LaunchServices (`/usr/bin/open -n -g <bundle>`) so updated apps preserve their own macOS TCC permissions (Accessibility, Input Monitoring, Microphone, Speech Recognition, Camera), while non-bundle daemons remain direct child spawns. Core waits for the hub and connected services to register again through Control. The independent PTY host stays up to protect terminal sessions. It loads its staged binary at its next normal start. Active dictation, meetings and macro capture defer affected updates. Use standard development launch flags. Custom socket overrides and duplicate processes can block a restart.
 
 If startup fails, the worker restores the previous pointer and attempts to relaunch the prior processes. A failed revision gets no success receipt and will be retried. Check `owo --discover` for any missing service after a failed restart. If Control itself is unavailable, use the existing daemon start procedure against the retained release. There is no background recovery of Control.
 
