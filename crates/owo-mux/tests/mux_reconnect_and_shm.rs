@@ -15,9 +15,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use owo_buddyd::{run_owod_service_loop as run_buddy_loop, BuddyService, BuddyServiceConfig};
 use owo_ctl::{
     read_frame, recv_stream_fd, wait_ready, write_frame, AbilityManifest, ClientIdentity, Clock,
-    CommandSpec, CtlClient, Envelope, ErrorCode, ErrorObject, HelloParams, PeerRole, PollInterest,
-    RegisterParams, Reversibility, RiskTier, StreamFdKind, UptimeClock, FEATURE_SCM_RIGHTS,
-    MAX_FRAME_BYTES, PROTOCOL_NAME, PROTOCOL_VERSION,
+    CommandSpec, CtlClient, Envelope, ErrorCode, ErrorObject, HelloParams, InjectBatchParams,
+    InjectEvent, PeerRole, PollInterest, RegisterParams, Reversibility, RiskTier, StreamFdKind,
+    UptimeClock, FEATURE_SCM_RIGHTS, MAX_FRAME_BYTES, PROTOCOL_NAME, PROTOCOL_VERSION,
 };
 use owo_mux::audio_queue::MockAudioBackend;
 use owo_mux::raster::SceneRasterTarget;
@@ -834,6 +834,569 @@ fn ticket_318_stream_close_frees_owod_quota_beyond_32_streams_and_session_list_e
     let _ = mux_thread.join();
     let _ = ptyd_thread.join();
     server.stop();
+    let _ = fs::remove_dir_all(&tmp);
+    Ok(())
+}
+
+#[test]
+fn ticket_370_cold_boot_detached_local_1_recovers_and_close_all_stays_zero() -> TestResult {
+    let tmp = make_temp_dir("o370a")?;
+    let hub_dir = tmp.join("hub");
+    fs::create_dir_all(&hub_dir)?;
+    let sock_path = tmp.join("owod.sock");
+
+    let mut server = HubServer::bind(&sock_path, MicrokernelHub::open(HubConfig::in_dir(&hub_dir))?)?;
+    let ptyd_service = PtydService::open(PtydConfig::in_dir(&tmp.join("ptyd")))?;
+    let mut ptyd_daemon = PtydDaemon::start(sock_path.clone(), ptyd_service)?;
+    let ptyd_deadline = Instant::now() + Duration::from_secs(5);
+    while !ptyd_daemon.is_connected() && Instant::now() < ptyd_deadline {
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(ptyd_daemon.is_connected(), "ptyd must connect to hub");
+
+    let mut admin = connect_admin(&sock_path, "owo-370-admin")?;
+    let call_ptyd = |client: &mut CtlClient<UnixStream>,
+                     action: &str,
+                     args: Value|
+     -> Result<Map<String, Value>, Box<dyn std::error::Error>> {
+        let mut p = Map::new();
+        p.insert("service_id".into(), json!("ptyd"));
+        p.insert("action".into(), json!(action));
+        p.insert("arguments".into(), args);
+        Ok(client.call("service.call", p)?)
+    };
+
+    // Seed ptyd.db with a detached (live: false) "local-1" row simulating a daemon restart/reboot.
+    let _ = call_ptyd(
+        &mut admin,
+        "session_create",
+        json!({
+            "session_id": "local-1",
+            "title": "stale-before-reboot",
+            "spawn_pty": false
+        }),
+    )?;
+    let before = call_ptyd(&mut admin, "session_list", json!({}))?;
+    assert!(
+        owo_mux::live_data::map_ptyd_sessions(&before, "mac").is_empty(),
+        "seeded detached local-1 must report 0 live sessions before Mux boots"
+    );
+
+    let rt = Arc::new(Mutex::new(
+        MuxRuntime::new_live(
+            UptimeClock::new(),
+            SceneRasterTarget::new()?,
+            MockAudioBackend::new(),
+            false,
+            Some(tmp.clone()),
+        )?
+        .with_owo_home(tmp.clone()),
+    ));
+    let stop = Arc::new(AtomicBool::new(false));
+    let mux_loop = {
+        let sock = sock_path.clone();
+        let rt_c = Arc::clone(&rt);
+        let stop_c = Arc::clone(&stop);
+        thread::spawn(move || run_owod_mux_loop(&sock, rt_c, stop_c))
+    };
+
+    // 1. Cold boot MUST auto-create a fresh non-conflicting session and attach a live PTY.
+    let attach_deadline = Instant::now() + Duration::from_secs(6);
+    let mut active_sid = String::new();
+    while Instant::now() < attach_deadline {
+        if let Ok(guard) = rt.lock() {
+            if guard.shell().terminal().is_attached() && guard.live_pty_session_id().is_some() {
+                active_sid = guard.shell().left_rail().active_session_id().to_owned();
+                break;
+            }
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    assert!(
+        !active_sid.is_empty() && active_sid != "local-1",
+        "cold boot must allocate a fresh live session avoiding detached local-1"
+    );
+
+    // 2. External close-all AFTER initial bootstrap MUST still stay cleanly at 0 live sessions,
+    //    and a successful 0-session refresh must clear any stale transient ptyd error.
+    if let Ok(mut guard) = rt.lock() {
+        guard.set_last_ptyd_error(Some("UNAVAILABLE: transient error".to_owned()));
+    }
+    let _ = call_ptyd(&mut admin, "session_close", json!({ "session_id": active_sid }))?;
+    let empty_deadline = Instant::now() + Duration::from_secs(5);
+    let mut emptied = false;
+    while Instant::now() < empty_deadline {
+        if let Ok(guard) = rt.lock() {
+            if guard.shell().left_rail().sessions().is_empty()
+                && guard.shell().left_rail().active_session_id().is_empty()
+                && !guard.shell().terminal().is_attached()
+                && guard.live_pty_session_id().is_none()
+            {
+                emptied = true;
+                break;
+            }
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    assert!(emptied, "external close-all must empty left_rail and detach terminal");
+    thread::sleep(Duration::from_millis(400));
+    let after = call_ptyd(&mut admin, "session_list", json!({}))?;
+    assert!(
+        owo_mux::live_data::map_ptyd_sessions(&after, "mac").is_empty(),
+        "Mux must not respawn zsh after external close-all"
+    );
+    if let Ok(mut guard) = rt.lock() {
+        let (scene, _) = guard.shell_mut().build_scene(1200, 800, 1.0, 0)?;
+        let welcome = scene
+            .texts
+            .iter()
+            .find(|t| t.id == "term_welcome_line")
+            .map(|t| t.text.as_str());
+        assert_eq!(
+            welcome,
+            Some("$ no active session (press Cmd+N for a new shell)"),
+            "0-session state after external close-all must show clear empty-session hint"
+        );
+    }
+
+    stop.store(true, Ordering::Release);
+    let _ = mux_loop.join();
+    ptyd_daemon.stop();
+    server.stop();
+    let _ = fs::remove_dir_all(&tmp);
+    Ok(())
+}
+
+#[test]
+fn ticket_370_cleared_active_session_bootstraps_and_conflict_retries_without_id() -> TestResult {
+    let tmp = make_temp_dir("o370b")?;
+    let hub_dir = tmp.join("hub");
+    fs::create_dir_all(&hub_dir)?;
+    let sock_path = tmp.join("owod.sock");
+
+    let mut server = HubServer::bind(&sock_path, MicrokernelHub::open(HubConfig::in_dir(&hub_dir))?)?;
+
+    let create_session_ids: Arc<Mutex<Vec<Option<String>>>> = Arc::new(Mutex::new(Vec::new()));
+    let opened_streams: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let ptyd_stop = Arc::new(AtomicBool::new(false));
+    let ptyd_ready = Arc::new(AtomicBool::new(false));
+
+    let ptyd_thread = {
+        let sock = sock_path.clone();
+        let create_sids = Arc::clone(&create_session_ids);
+        let opens = Arc::clone(&opened_streams);
+        let stop = Arc::clone(&ptyd_stop);
+        let ready = Arc::clone(&ptyd_ready);
+        thread::spawn(move || -> Result<(), String> {
+            let mut client =
+                CtlClient::connect(&sock, Duration::from_secs(2)).map_err(|e| e.to_string())?;
+            let _ = client
+                .handshake(&HelloParams {
+                    protocol: PROTOCOL_NAME.to_owned(),
+                    protocol_version: PROTOCOL_VERSION,
+                    min_protocol_version: PROTOCOL_VERSION,
+                    spec_version: None,
+                    max_frame_bytes: MAX_FRAME_BYTES as u32,
+                    role: PeerRole::Product,
+                    client: ClientIdentity {
+                        service_id: Some("ptyd".into()),
+                        version: "2.0.0".into(),
+                        pid: std::process::id(),
+                        instance_id: "mock-ptyd-370".into(),
+                    },
+                    capabilities: vec!["state".into(), "streams".into()],
+                    features: vec![FEATURE_SCM_RIGHTS.into()],
+                    required_features: Vec::new(),
+                })
+                .map_err(|e| e.to_string())?;
+            let mut empty_obj = Map::new();
+            empty_obj.insert("type".into(), Value::String("object".into()));
+            let mk_cmd = |name: &str| CommandSpec {
+                name: format!("ptyd.{name}"),
+                description: name.into(),
+                input_schema: empty_obj.clone(),
+                output_schema: empty_obj.clone(),
+                risk_tier: RiskTier::Write,
+                requires_approval: false,
+                async_job: false,
+                idempotent: true,
+                deprecated: false,
+                since_version: None,
+                reversibility: Some(Reversibility::Reversible),
+                extra: Map::new(),
+            };
+            let reg = RegisterParams {
+                service_id: "ptyd".into(),
+                version: "2.0.0".into(),
+                pid: std::process::id(),
+                host_id: None,
+                capabilities: vec!["state".into(), "streams".into()],
+                abilities: AbilityManifest {
+                    commands: vec![
+                        mk_cmd("session_list"),
+                        mk_cmd("folder_list"),
+                        mk_cmd("box_status"),
+                        mk_cmd("session_create"),
+                        mk_cmd("preset"),
+                    ],
+                    events: Vec::new(),
+                    surfaces: Vec::new(),
+                    macro_layers: Vec::new(),
+                    extra: Map::new(),
+                },
+                extra: Map::new(),
+            };
+            let reg_map = serde_json::to_value(&reg)
+                .ok()
+                .and_then(|v| v.as_object().cloned())
+                .unwrap_or_default();
+            let _ = client
+                .call("service.register", reg_map)
+                .map_err(|e| e.to_string())?;
+            let st_params = Map::from_iter([
+                ("service_id".into(), json!("ptyd")),
+                ("key".into(), json!("overview")),
+                ("payload".into(), json!({ "sessions": 0 })),
+            ]);
+            let _ = client
+                .call("state.publish", st_params)
+                .map_err(|e| e.to_string())?;
+            ready.store(true, Ordering::Release);
+
+            let mut stream = client.into_inner();
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+            let raw_fd = stream.as_raw_fd();
+            let mut held: Vec<UnixStream> = Vec::new();
+            let mut live_ids: Vec<String> = Vec::new();
+            let mut allocated = 0usize;
+            while !stop.load(Ordering::Acquire) {
+                match wait_ready(raw_fd, PollInterest::Readable, Duration::from_millis(20)) {
+                    Ok(r) if r.readable || r.hangup => {}
+                    Ok(_) => continue,
+                    Err(_) => break,
+                }
+                let env = match read_frame(&mut stream, MAX_FRAME_BYTES) {
+                    Ok(e) => e,
+                    Err(_) => break,
+                };
+                match env {
+                    Envelope::Ping { ts_ms } => {
+                        let _ = write_frame(&mut stream, &Envelope::Pong { ts_ms }, MAX_FRAME_BYTES);
+                    }
+                    Envelope::Notify { method, params, .. } if method == "stream.open" => {
+                        let mut tag = [0u8; 4];
+                        if let Ok((_, fd)) = recv_stream_fd(raw_fd, &mut tag, StreamFdKind::Socket) {
+                            if let Some(topic) = params.get("topic").and_then(Value::as_str) {
+                                if let Ok(mut g) = opens.lock() {
+                                    g.push(topic.to_owned());
+                                }
+                            }
+                            held.push(UnixStream::from(fd));
+                        }
+                    }
+                    Envelope::Req { id, method, params } if method == "service.call" => {
+                        let action = params
+                            .get("action")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default();
+                        match action {
+                            "session_list" => {
+                                let mut sessions = vec![json!({
+                                    "live": false,
+                                    "link_state": "disconnected",
+                                    "session": { "session_id": "local-1", "title": "dead" }
+                                })];
+                                for sid in &live_ids {
+                                    sessions.push(json!({
+                                        "live": true,
+                                        "link_state": "connected",
+                                        "session": { "session_id": sid, "title": "zsh" }
+                                    }));
+                                }
+                                let res = json!({ "sessions": sessions })
+                                    .as_object()
+                                    .cloned()
+                                    .unwrap_or_default();
+                                let _ = write_frame(
+                                    &mut stream,
+                                    &Envelope::ResOk { id, result: res },
+                                    MAX_FRAME_BYTES,
+                                );
+                            }
+                            "session_create" => {
+                                let req_sid = params
+                                    .get("arguments")
+                                    .and_then(|a| a.get("session_id"))
+                                    .and_then(Value::as_str)
+                                    .map(ToOwned::to_owned);
+                                if let Ok(mut g) = create_sids.lock() {
+                                    g.push(req_sid.clone());
+                                }
+                                // Reject any explicit session_id with CONFLICT to exercise
+                                // retry-without-id recovery.
+                                if let Some(conflicting) = req_sid {
+                                    let _ = write_frame(
+                                        &mut stream,
+                                        &Envelope::ResErr {
+                                            id,
+                                            error: ErrorObject::new(
+                                                ErrorCode::Conflict,
+                                                format!("session '{conflicting}' already exists"),
+                                            ),
+                                        },
+                                        MAX_FRAME_BYTES,
+                                    );
+                                } else {
+                                    allocated += 1;
+                                    let sid = format!("sess-alloc-{allocated}");
+                                    live_ids.push(sid.clone());
+                                    let res = json!({
+                                        "live": true,
+                                        "link_state": "connected",
+                                        "session": { "session_id": sid, "title": "zsh" }
+                                    })
+                                    .as_object()
+                                    .cloned()
+                                    .unwrap_or_default();
+                                    let _ = write_frame(
+                                        &mut stream,
+                                        &Envelope::ResOk { id, result: res },
+                                        MAX_FRAME_BYTES,
+                                    );
+                                }
+                            }
+                            "preset" => {
+                                let res = json!({ "presets": [] })
+                                    .as_object()
+                                    .cloned()
+                                    .unwrap_or_default();
+                                let _ = write_frame(
+                                    &mut stream,
+                                    &Envelope::ResOk { id, result: res },
+                                    MAX_FRAME_BYTES,
+                                );
+                            }
+                            _ => {
+                                let _ = write_frame(
+                                    &mut stream,
+                                    &Envelope::ResOk {
+                                        id,
+                                        result: Map::new(),
+                                    },
+                                    MAX_FRAME_BYTES,
+                                );
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Ok(())
+        })
+    };
+
+    let ready_deadline = Instant::now() + Duration::from_secs(3);
+    while !ptyd_ready.load(Ordering::Acquire) && Instant::now() < ready_deadline {
+        thread::sleep(Duration::from_millis(15));
+    }
+    assert!(ptyd_ready.load(Ordering::Acquire));
+
+    let mut rt_raw = MuxRuntime::new_live(
+        UptimeClock::new(),
+        SceneRasterTarget::new()?,
+        MockAudioBackend::new(),
+        false,
+        Some(tmp.clone()),
+    )?
+    .with_owo_home(tmp.clone());
+    // Pre-clear active_session_id to "" via all-detached session_list to verify cold boot
+    // never deadlocks on empty active_ui_id.
+    let detached = json!({
+        "sessions": [{
+            "live": false,
+            "session": { "session_id": "local-1", "title": "dead" }
+        }]
+    });
+    assert!(!rt_raw.apply_live_ptyd_sessions(detached.as_object().ok_or("detached obj")?));
+    assert!(rt_raw.shell().left_rail().active_session_id().is_empty());
+
+    let rt = Arc::new(Mutex::new(rt_raw));
+    let mux_stop = Arc::new(AtomicBool::new(false));
+    let mux_thread = {
+        let sock = sock_path.clone();
+        let rt_c = Arc::clone(&rt);
+        let st = Arc::clone(&mux_stop);
+        thread::spawn(move || run_owod_mux_loop(&sock, rt_c, st))
+    };
+
+    // 1. Cold boot from empty active_session_id auto-creates with session_id=None and attaches.
+    let boot_deadline = Instant::now() + Duration::from_secs(6);
+    let mut booted = false;
+    while Instant::now() < boot_deadline {
+        if let Ok(guard) = rt.lock() {
+            if guard.shell().terminal().is_attached()
+                && guard.live_pty_session_id() == Some("sess-alloc-1")
+            {
+                booted = true;
+                break;
+            }
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        booted,
+        "cold boot with cleared active_session_id must auto-bootstrap sess-alloc-1"
+    );
+
+    // 2. Explicit Cmd+N sends an explicit session_id -> mock rejects with CONFLICT -> Mux retries
+    //    once with session_id=None and attaches sess-alloc-2 without looping.
+    {
+        let mut guard = rt.lock().map_err(|_| "rt poisoned")?;
+        let _ = guard.inject(&InjectBatchParams {
+            surface: Some("mux".into()),
+            events: vec![
+                InjectEvent::KeyTap {
+                    key: "n".into(),
+                    modifiers: vec!["cmd".into()],
+                    count: 1,
+                },
+                InjectEvent::AdvanceMs { ms: 350 },
+            ],
+            extra: Map::new(),
+        })?;
+    }
+    let recover_deadline = Instant::now() + Duration::from_secs(6);
+    let mut recovered = false;
+    while Instant::now() < recover_deadline {
+        if let Ok(guard) = rt.lock() {
+            if guard.shell().terminal().is_attached()
+                && guard.live_pty_session_id() == Some("sess-alloc-2")
+            {
+                recovered = true;
+                break;
+            }
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        recovered,
+        "explicit session_create CONFLICT must retry with session_id=None and attach sess-alloc-2"
+    );
+
+    thread::sleep(Duration::from_millis(200));
+    let recorded_sids = create_session_ids
+        .lock()
+        .map_err(|_| "sids poisoned")?
+        .clone();
+    assert_eq!(
+        recorded_sids.len(),
+        3,
+        "expected exactly 3 session_create calls (boot None, explicit conflicted Some, retry None)"
+    );
+    assert_eq!(recorded_sids[0], None, "auto-bootstrap must send session_id=None");
+    assert!(
+        recorded_sids[1].is_some(),
+        "explicit Cmd+N initially sends its UI session_id"
+    );
+    assert_eq!(
+        recorded_sids[2], None,
+        "CONFLICT recovery retry must omit session_id"
+    );
+    assert!(
+        rt.lock()
+            .map_err(|_| "rt poisoned")?
+            .last_ptyd_error()
+            .is_none(),
+        "last_ptyd_error must clear after CONFLICT recovery attaches"
+    );
+
+    mux_stop.store(true, Ordering::Release);
+    ptyd_stop.store(true, Ordering::Release);
+    let _ = mux_thread.join();
+    let _ = ptyd_thread.join();
+    server.stop();
+    let _ = fs::remove_dir_all(&tmp);
+    Ok(())
+}
+
+#[test]
+fn ticket_370_empty_terminal_placeholder_reflects_hub_ptyd_and_error_status() -> TestResult {
+    let tmp = make_temp_dir("o370c")?;
+    let mut rt = MuxRuntime::new_live(
+        UptimeClock::new(),
+        SceneRasterTarget::new()?,
+        MockAudioBackend::new(),
+        false,
+        Some(tmp.clone()),
+    )?
+    .with_owo_home(tmp.clone());
+
+    let welcome_line = |rt: &mut MuxRuntime<SceneRasterTarget, UptimeClock, MockAudioBackend>| -> Result<String, Box<dyn std::error::Error>> {
+        let (scene, _) = rt.shell_mut().build_scene(1200, 800, 1.0, 0)?;
+        let line = scene
+            .texts
+            .iter()
+            .find(|t| t.id == "term_welcome_line")
+            .ok_or("missing term_welcome_line")?
+            .text
+            .clone();
+        Ok(line)
+    };
+
+    // 1. Disconnected owod hub.
+    let h_disconnected = rt.shell().terminal_overlay_fingerprint();
+    assert_eq!(
+        welcome_line(&mut rt)?,
+        "$ owod disconnected - reconnecting (run `owo daemon status`)..."
+    );
+
+    // 2. Hub connected, ptyd service not yet advertised.
+    rt.set_hub_connected();
+    let h_no_ptyd = rt.shell().terminal_overlay_fingerprint();
+    assert_ne!(h_no_ptyd, h_disconnected);
+    assert_eq!(welcome_line(&mut rt)?, "$ waiting for owo-ptyd service...");
+
+    // 3. ptyd service online, waiting for shell output.
+    let health = json!({
+        "services": [{
+            "service_id": "ptyd",
+            "online": true
+        }]
+    });
+    let _ = rt.apply_service_health(health.as_object().ok_or("health obj")?, true);
+    let h_waiting_shell = rt.shell().terminal_overlay_fingerprint();
+    assert_ne!(h_waiting_shell, h_no_ptyd);
+    assert_eq!(welcome_line(&mut rt)?, "$ waiting for owo-ptyd shell...");
+
+    // 4. ptyd bootstrap/attach error is surfaced concisely (collapsing whitespace/newlines).
+    rt.set_last_ptyd_error(Some(
+        "CONFLICT:\n  session 'local-1'   already exists".to_owned(),
+    ));
+    let h_ptyd_err = rt.shell().terminal_overlay_fingerprint();
+    assert_ne!(h_ptyd_err, h_waiting_shell);
+    assert_eq!(
+        welcome_line(&mut rt)?,
+        "$ owo-ptyd error: CONFLICT: session 'local-1' already exists (retrying...)"
+    );
+
+    // 5. Error cleared + 0 active sessions shows explicit empty-session hint.
+    rt.set_last_ptyd_error(None);
+    let empty_list = json!({ "sessions": [] });
+    assert!(!rt.apply_live_ptyd_sessions(empty_list.as_object().ok_or("empty list")?));
+    let h_no_session = rt.shell().terminal_overlay_fingerprint();
+    assert_ne!(h_no_session, h_ptyd_err);
+    assert_eq!(
+        welcome_line(&mut rt)?,
+        "$ no active session (press Cmd+N for a new shell)"
+    );
+
+    // 6. Hub disconnect overrides empty-session hint and clears ptyd_available.
+    rt.set_hub_reconnecting("Reconnecting to OwO…");
+    assert_eq!(
+        welcome_line(&mut rt)?,
+        "$ owod disconnected - reconnecting (run `owo daemon status`)..."
+    );
+
     let _ = fs::remove_dir_all(&tmp);
     Ok(())
 }

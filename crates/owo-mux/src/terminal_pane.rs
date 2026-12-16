@@ -807,6 +807,8 @@ impl Vt100Screen {
     }
 }
 
+pub use crate::terminal_surface::TerminalRenderOptions;
+
 /// Interactive VT100 terminal pane backed by an `owod` `stream.open` `AF_UNIX` `socketpair`.
 #[derive(Debug)]
 pub struct PtyStreamTerminal {
@@ -1389,6 +1391,29 @@ impl PtyStreamTerminal {
         scene: &mut RenderScene,
         hit_rects: &mut Vec<LayoutRect>,
     ) {
+        self.append_terminal_scene_with_options(
+            pane_rect,
+            theme,
+            TerminalRenderOptions {
+                viewport_focused,
+                cursor_blink_visible,
+                empty_placeholder: None,
+            },
+            scene,
+            hit_rects,
+        );
+    }
+
+    /// Appends the center terminal scene using explicit focus, blink, and empty-status options.
+    pub fn append_terminal_scene_with_options(
+        &self,
+        pane_rect: Rect,
+        theme: &ResolvedTheme,
+        opts: TerminalRenderOptions<'_>,
+        scene: &mut RenderScene,
+        hit_rects: &mut Vec<LayoutRect>,
+    ) {
+        let viewport_focused = opts.viewport_focused;
         let t = &theme.tokens;
         let is_fun = theme.mode == DisplayMode::Fun;
         let pane = sanitize_pane(pane_rect);
@@ -1463,14 +1488,15 @@ impl PtyStreamTerminal {
             }
 
             if vp.grid_content_rect.width > 0.0 {
-                self.screen.surface().append_surface_scene_in_rect_with_blink(
-                    vp.grid_content_rect,
-                    viewport_focused,
-                    cursor_blink_visible,
-                    theme,
-                    scene,
-                    hit_rects,
-                );
+                self.screen
+                    .surface()
+                    .append_surface_scene_in_rect_with_options(
+                        vp.grid_content_rect,
+                        opts,
+                        theme,
+                        scene,
+                        hit_rects,
+                    );
             }
             if !self.screen.in_alternate_screen() {
                 let total_sb = self.screen.scrollback_len();

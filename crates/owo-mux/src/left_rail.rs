@@ -2462,6 +2462,46 @@ impl LeftRailState {
         id
     }
 
+    /// Re-keys an optimistic local session ID to the authoritative `owo-ptyd` session ID
+    /// (for example after `session_create` `CONFLICT` recovery with `session_id: None`).
+    pub fn rekey_session_id(&mut self, old_id: &str, new_id: &str) -> bool {
+        if old_id.is_empty()
+            || new_id.is_empty()
+            || old_id == new_id
+            || self.sessions.iter().any(|s| s.id == new_id)
+        {
+            return false;
+        }
+        let Some(sess) = self.sessions.iter_mut().find(|s| s.id == old_id) else {
+            return false;
+        };
+        sess.id = new_id.to_owned();
+        if self.active_session_id == old_id {
+            self.active_session_id = new_id.to_owned();
+        }
+        if self.dragged_session_id.as_deref() == Some(old_id) {
+            self.dragged_session_id = Some(new_id.to_owned());
+        }
+        if let Some(DropTarget::GroupWithSession(ref mut tid)) = self.drop_target {
+            if tid == old_id {
+                *tid = new_id.to_owned();
+            }
+        }
+        if let Some(InlineEditState {
+            target: InlineEditTarget::Session {
+                id: ref mut edit_id,
+            },
+            ..
+        }) = self.inline_edit
+        {
+            if edit_id == old_id {
+                *edit_id = new_id.to_owned();
+            }
+        }
+        self.bump_next_session_seq_past([new_id]);
+        true
+    }
+
     /// Removes a session safely (used by `1600ms` hold-to-delete) and updates active selection.
     pub fn delete_session(&mut self, id: &str) -> bool {
         let Some(pos) = self.sessions.iter().position(|s| s.id == id) else {

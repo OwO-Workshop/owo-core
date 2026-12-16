@@ -77,6 +77,7 @@ use crate::terminal_input::{
 use crate::terminal_pane::{
     main_frame_rect, terminal_grid_for_pane, PtyStreamTerminal, ReplayFrameDecoder, ResizeRequest,
     TelemetryStripData, TerminalError, TerminalMouseAction, TerminalMouseButton,
+    TerminalRenderOptions,
 };
 use crate::terminal_surface::{SurfaceScrollAction, TerminalSurface};
 use crate::terminal_vt::{PromptJumpDirection, PromptJumpResult, TermModes};
@@ -1333,6 +1334,26 @@ pub enum MuxCursorKind {
     PointingHand,
 }
 
+/// Hub and `owo-ptyd` connection/bootstrap status surfaced when the live terminal buffer is empty.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct TerminalBootstrapStatus {
+    pub hub_connected: bool,
+    pub ptyd_available: bool,
+    pub last_ptyd_error: Option<String>,
+}
+
+fn concise_terminal_error(raw: &str) -> String {
+    const MAX_CHARS: usize = 80;
+    let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut chars = collapsed.chars();
+    let head: String = chars.by_ref().take(MAX_CHARS).collect();
+    if chars.next().is_some() {
+        format!("{head}...")
+    } else {
+        head
+    }
+}
+
 /// Variant `#16` Metal Shell state machine and pure scene builder.
 pub struct BoringShell {
     palette_registry: PaletteRegistry,
@@ -1443,6 +1464,7 @@ pub struct BoringShell {
     session_selection_initialized: bool,
     pub(crate) session_control: SessionControl,
     live_ptyd_folders: Option<Vec<LivePtyFolderMeta>>,
+    terminal_status: TerminalBootstrapStatus,
     habitat_slot: Box<dyn MuxSlotBridge>,
 }
 
@@ -1615,6 +1637,7 @@ impl BoringShell {
             session_selection_initialized: false,
             session_control: SessionControl::Fixture,
             live_ptyd_folders: None,
+            terminal_status: TerminalBootstrapStatus::default(),
             habitat_slot: Box::new(BoringSlotBridge),
         }
     }
@@ -1755,8 +1778,93 @@ impl BoringShell {
             session_selection_initialized: false,
             session_control: SessionControl::Fixture,
             live_ptyd_folders: None,
+            terminal_status: TerminalBootstrapStatus::default(),
             habitat_slot: Box::new(BoringSlotBridge),
         }
+    }
+
+    /// Re-keys an optimistic local session ID to the authoritative `owo-ptyd` ID while
+    /// preserving active focus, cached terminal, and working directory.
+    pub fn rekey_session_id(&mut self, old_id: &str, new_id: &str) -> bool {
+        if !self.left_rail.rekey_session_id(old_id, new_id) {
+            return false;
+        }
+        if let Some(cwd) = self.session_cwds.remove(old_id) {
+            self.session_cwds.insert(new_id.to_owned(), cwd);
+        }
+        if let Some(mut term) = self.session_terminals.remove(old_id) {
+            term.set_session_id(new_id);
+            self.session_terminals.insert(new_id.to_owned(), term);
+        }
+        if let Some(dims) = self.synced_pty_dims.remove(old_id) {
+            self.synced_pty_dims.insert(new_id.to_owned(), dims);
+        }
+        if self.terminal.session_id() == old_id {
+            self.terminal.set_session_id(new_id);
+        }
+        true
+    }
+
+    #[must_use]
+    pub const fn terminal_bootstrap_status(&self) -> &TerminalBootstrapStatus {
+        &self.terminal_status
+    }
+
+    pub fn set_terminal_hub_connected(&mut self, connected: bool) -> bool {
+        if self.terminal_status.hub_connected == connected {
+            return false;
+        }
+        self.terminal_status.hub_connected = connected;
+        true
+    }
+
+    pub fn set_terminal_ptyd_available(&mut self, available: bool) -> bool {
+        if self.terminal_status.ptyd_available == available {
+            return false;
+        }
+        self.terminal_status.ptyd_available = available;
+        true
+    }
+
+    pub fn set_terminal_ptyd_error(&mut self, error: Option<String>) -> bool {
+        if self.terminal_status.last_ptyd_error == error {
+            return false;
+        }
+        self.terminal_status.last_ptyd_error = error;
+        true
+    }
+
+    /// Computes the diagnostic status line shown when a live terminal buffer is empty and not yet
+    /// attached to live PTY output. Returns `None` to fall back to `"$ waiting for owo-ptyd shell..."`.
+    #[must_use]
+    pub fn empty_terminal_placeholder(&self) -> Option<String> {
+        if !self.live_workspace || self.terminal.is_attached() {
+            return None;
+        }
+        if !self.terminal_status.hub_connected {
+            return Some(
+                "$ owod disconnected - reconnecting (run `owo daemon status`)...".to_owned(),
+            );
+        }
+        if !self.terminal_status.ptyd_available {
+            return Some("$ waiting for owo-ptyd service...".to_owned());
+        }
+        if let Some(err) = self
+            .terminal_status
+            .last_ptyd_error
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(format!(
+                "$ owo-ptyd error: {} (retrying...)",
+                concise_terminal_error(err)
+            ));
+        }
+        if self.left_rail.active_session_id().is_empty() {
+            return Some("$ no active session (press Cmd+N for a new shell)".to_owned());
+        }
+        None
     }
 
     #[must_use]
@@ -2433,10 +2541,17 @@ impl BoringShell {
     }
 
     /// Lightweight fingerprint of interactive terminal surface overlays (selection, hover link,
-    /// search highlights, IME preedit) for redraw dirty checks without busting hit-rect caches.
+    /// search highlights, IME preedit, empty-buffer status) for redraw dirty checks without busting hit-rect caches.
     #[must_use]
     pub fn terminal_overlay_fingerprint(&self) -> u64 {
-        self.terminal.surface().overlay_fingerprint()
+        let mut h = self.terminal.surface().overlay_fingerprint();
+        if let Some(placeholder) = self.empty_terminal_placeholder() {
+            for &b in placeholder.as_bytes() {
+                h ^= u64::from(b);
+                h = h.wrapping_mul(0x0100_0000_01b3);
+            }
+        }
+        h
     }
 
     /// Returns whether `mux.left_option_as_alt` is enabled in Settings.
@@ -6557,11 +6672,15 @@ impl BoringShell {
         // 3. Center flush Terminal + 8px gap + flush 6-gauge #v16Telemetry Strip
         let [cx, cy, cw, ch] = layout.terminal;
         let cursor_blink_visible = self.is_terminal_cursor_blink_visible(now_ms);
-        self.terminal.append_terminal_scene_with_focus_and_blink(
+        let empty_placeholder = self.empty_terminal_placeholder();
+        self.terminal.append_terminal_scene_with_options(
             Rect::new(cx, cy, cw, ch),
             theme,
-            self.terminal_viewport_focused(),
-            cursor_blink_visible,
+            TerminalRenderOptions {
+                viewport_focused: self.terminal_viewport_focused(),
+                cursor_blink_visible,
+                empty_placeholder: empty_placeholder.as_deref(),
+            },
             scene,
             hit_rects,
         );
