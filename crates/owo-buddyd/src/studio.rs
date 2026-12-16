@@ -31,8 +31,21 @@ pub const WINDOW_LEVEL_NORMAL: i64 = 0;
 /// Canonical `NSWindowLevel` for pinned floating Studio windows (`NSFloatingWindowLevel`).
 pub const WINDOW_LEVEL_FLOATING: i64 = 3;
 
-/// Default connect/RPC timeout for Studio UI Control requests against `owod.sock`.
-const STUDIO_RPC_TIMEOUT: Duration = Duration::from_secs(3);
+/// Default connect/RPC timeout for interactive Studio UI Control mutations against `owod.sock`.
+const STUDIO_RPC_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// Short bounded timeout for background polling so unreachable/wedged sockets never stall shutdown.
+pub const STUDIO_POLL_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// Schema default for `display.mode` (`crates/owod/src/config_store.rs`), used whenever `owod`
+/// returns `config.get` without an explicit `display.mode` entry.
+pub const DEFAULT_DISPLAY_MODE: &str = "boring";
+
+/// Resolves the effective `display.mode` consistent with `owod` schema defaults (`boring`).
+#[must_use]
+pub fn effective_display_mode(configured: Option<&str>) -> &str {
+    configured.unwrap_or(DEFAULT_DISPLAY_MODE)
+}
 
 /// Minimal 3-tab navigation matching `OwO Speak` and `OwO Macros` Variant C Studio Window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -149,11 +162,16 @@ impl BuddyStudioLayout {
 
     #[must_use]
     pub fn dock_pet_button(&self) -> StudioRect {
-        StudioRect::new(12.0, self.height - 76.0, self.left_rail_width - 24.0, 30.0)
+        StudioRect::new(12.0, self.height - 112.0, self.left_rail_width - 24.0, 30.0)
     }
 
     #[must_use]
     pub fn dock_reload_button(&self) -> StudioRect {
+        StudioRect::new(12.0, self.height - 76.0, self.left_rail_width - 24.0, 30.0)
+    }
+
+    #[must_use]
+    pub fn dock_quit_button(&self) -> StudioRect {
         StudioRect::new(12.0, self.height - 40.0, self.left_rail_width - 24.0, 30.0)
     }
 
@@ -168,6 +186,15 @@ impl BuddyStudioLayout {
     }
 }
 
+/// Connection lifecycle state between `OwO Buddy.app` and `owod`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StudioConnectionState {
+    Connecting,
+    Connected,
+    Disconnected,
+}
+
 /// Pure presentation snapshot for the macOS top-bar `NSStatusItem`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BuddyStatusBarPresentation {
@@ -175,6 +202,7 @@ pub struct BuddyStatusBarPresentation {
     pub pose: String,
     pub is_pinned: bool,
     pub connected: bool,
+    pub connection_state: StudioConnectionState,
 }
 
 impl BuddyStatusBarPresentation {
@@ -189,10 +217,14 @@ impl BuddyStatusBarPresentation {
 
     #[must_use]
     pub fn tooltip(&self) -> String {
-        if self.connected {
-            format!("OwO Buddy — {} ({})", self.active_buddy_label, self.pose)
-        } else {
-            "OwO Buddy (Connecting…)".to_owned()
+        match self.connection_state {
+            StudioConnectionState::Connected => {
+                format!("OwO Buddy — {} ({})", self.active_buddy_label, self.pose)
+            }
+            StudioConnectionState::Connecting => "OwO Buddy — Connecting to owod…".to_owned(),
+            StudioConnectionState::Disconnected => {
+                "OwO Buddy — Disconnected from owod".to_owned()
+            }
         }
     }
 
@@ -206,7 +238,7 @@ impl BuddyStatusBarPresentation {
                 "Pin Window"
             },
             "Pet Buddy",
-            "Quit",
+            "Quit OwO Buddy",
         ]
     }
 }
@@ -300,7 +332,7 @@ impl Default for BuddyStudioSnapshot {
     fn default() -> Self {
         Self {
             connected: false,
-            display_mode: "fun".to_owned(),
+            display_mode: DEFAULT_DISPLAY_MODE.to_owned(),
             display_biome: "clean-studio".to_owned(),
             buddy_enabled: true,
             display_audio: false,
@@ -343,12 +375,21 @@ pub trait StudioControlTransport {
 #[derive(Debug, Clone)]
 pub struct OwodStudioClient {
     socket_path: PathBuf,
+    timeout: Duration,
 }
 
 impl OwodStudioClient {
     #[must_use]
     pub fn new(socket_path: PathBuf) -> Self {
-        Self { socket_path }
+        Self::with_timeout(socket_path, STUDIO_RPC_TIMEOUT)
+    }
+
+    #[must_use]
+    pub fn with_timeout(socket_path: PathBuf, timeout: Duration) -> Self {
+        Self {
+            socket_path,
+            timeout: timeout.max(Duration::from_millis(50)),
+        }
     }
 
     #[must_use]
@@ -356,10 +397,15 @@ impl OwodStudioClient {
         &self.socket_path
     }
 
+    #[must_use]
+    pub const fn timeout(&self) -> Duration {
+        self.timeout
+    }
+
     fn connect(&self) -> Result<CtlClient<UnixStream>, BuddyError> {
         let mut client = CtlClient::connect_with_policy(
             &self.socket_path,
-            STUDIO_RPC_TIMEOUT,
+            self.timeout,
             &PeerAuthPolicy::default(),
         )?;
         let pid = std::process::id().max(1);
@@ -392,12 +438,14 @@ impl OwodStudioClient {
         client: &mut CtlClient<UnixStream>,
         action: &str,
         arguments: Map<String, Value>,
+        timeout: Duration,
     ) -> Result<Map<String, Value>, BuddyError> {
+        let timeout_ms = u64::try_from(timeout.as_millis()).unwrap_or(1_000).max(50);
         let params = ServiceCallParams {
             service_id: BUDDY_SERVICE_ID.to_owned(),
             action: action.to_owned(),
             arguments,
-            timeout_ms: Some(3_000),
+            timeout_ms: Some(timeout_ms),
             call_stack: Vec::new(),
             deadline_unix_ms: None,
             idempotency_key: None,
@@ -445,8 +493,8 @@ impl StudioControlTransport for OwodStudioClient {
 
     fn fetch_snapshot(&self) -> Result<BuddyStudioSnapshot, BuddyError> {
         let mut client = self.connect()?;
-        let status = Self::call_buddy(&mut client, "status", Map::new())?;
-        let list = Self::call_buddy(&mut client, "list", Map::new())?;
+        let status = Self::call_buddy(&mut client, "status", Map::new(), self.timeout)?;
+        let list = Self::call_buddy(&mut client, "list", Map::new(), self.timeout)?;
         let cfg = client.call("config.get", Map::new()).ok();
 
         let mut state_params = Map::new();
@@ -631,9 +679,9 @@ impl StudioControlTransport for OwodStudioClient {
         }
 
         if let Some(cfg_map) = cfg.as_ref().and_then(|c| c.get("config")) {
-            if let Some(mode) = cfg_map.get("display.mode").and_then(Value::as_str) {
-                snap.display_mode = mode.to_owned();
-            }
+            snap.display_mode =
+                effective_display_mode(cfg_map.get("display.mode").and_then(Value::as_str))
+                    .to_owned();
             if let Some(biome) = cfg_map.get("display.biome").and_then(Value::as_str) {
                 snap.display_biome = biome.to_owned();
             }
@@ -652,7 +700,7 @@ impl StudioControlTransport for OwodStudioClient {
         let mut client = self.connect()?;
         let mut args = Map::new();
         args.insert("buddy_id".into(), Value::String(buddy_id.to_owned()));
-        let _ = Self::call_buddy(&mut client, "select", args)?;
+        let _ = Self::call_buddy(&mut client, "select", args, self.timeout)?;
         Ok(())
     }
 
@@ -664,7 +712,7 @@ impl StudioControlTransport for OwodStudioClient {
             "gear_id".into(),
             gear_id.map_or(Value::Null, |id| Value::String(id.to_owned())),
         );
-        let _ = Self::call_buddy(&mut client, "equip", args)?;
+        let _ = Self::call_buddy(&mut client, "equip", args, self.timeout)?;
         Ok(())
     }
 
@@ -672,7 +720,7 @@ impl StudioControlTransport for OwodStudioClient {
         let mut client = self.connect()?;
         let mut args = Map::new();
         args.insert("brain".into(), Value::String(brain.as_str().to_owned()));
-        let _ = Self::call_buddy(&mut client, "set_brain", args)?;
+        let _ = Self::call_buddy(&mut client, "set_brain", args, self.timeout)?;
         let mut cfg = Map::new();
         cfg.insert(
             "entries".into(),
@@ -688,13 +736,13 @@ impl StudioControlTransport for OwodStudioClient {
             .map_err(|err| BuddyError::json("serialize CareAction", err))?;
         let mut args = Map::new();
         args.insert("action".into(), action_val);
-        let _ = Self::call_buddy(&mut client, "care", args)?;
+        let _ = Self::call_buddy(&mut client, "care", args, self.timeout)?;
         Ok(())
     }
 
     fn pack_reload(&self) -> Result<(), BuddyError> {
         let mut client = self.connect()?;
-        let _ = Self::call_buddy(&mut client, "pack_reload", Map::new())?;
+        let _ = Self::call_buddy(&mut client, "pack_reload", Map::new(), self.timeout)?;
         Ok(())
     }
 
@@ -707,12 +755,65 @@ impl StudioControlTransport for OwodStudioClient {
     }
 }
 
+/// Result of one background sync/reconnect poll against `owod`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StudioSyncOutcome {
+    /// `owod` reported `display.mode == "boring"` (or unset, defaulting to schema `boring`).
+    BoringExit,
+    /// Successfully synced live `BuddyService` + `owod` snapshot.
+    Connected(Box<BuddyStudioSnapshot>),
+    /// `owod` or `buddy` service is currently unreachable; UI should render error and retry.
+    Disconnected(String),
+}
+
+/// Executes one sync/reconnect step off the UI thread.
+///
+/// `ensure_embedded_service` is called whenever `owod` is reachable in Fun mode and no
+/// `service_id = "buddy"` provider is currently registered (e.g. after `owod`/`owo-buddyd`
+/// restarts).
+pub fn step_studio_sync<F>(
+    transport: &dyn StudioControlTransport,
+    mut ensure_embedded_service: F,
+) -> StudioSyncOutcome
+where
+    F: FnMut() -> bool,
+{
+    let mode_opt = match transport.read_display_mode() {
+        Ok(opt) => opt,
+        Err(err) => return StudioSyncOutcome::Disconnected(err.to_string()),
+    };
+    if crate::service::should_self_exit(effective_display_mode(mode_opt.as_deref())) {
+        return StudioSyncOutcome::BoringExit;
+    }
+
+    match transport.is_buddy_registered() {
+        Ok(true) => {}
+        Ok(false) => {
+            let _ = ensure_embedded_service();
+        }
+        Err(err) => return StudioSyncOutcome::Disconnected(err.to_string()),
+    }
+
+    match transport.fetch_snapshot() {
+        Ok(snap) => {
+            if crate::service::should_self_exit(&snap.display_mode) {
+                StudioSyncOutcome::BoringExit
+            } else {
+                StudioSyncOutcome::Connected(Box::new(snap))
+            }
+        }
+        Err(err) => StudioSyncOutcome::Disconnected(err.to_string()),
+    }
+}
+
 /// Pure, testable ViewModel backing `OwO Buddy.app` Studio Window.
 #[derive(Debug, Clone)]
 pub struct BuddyStudioViewModel {
     pub selected_tab: BuddyStudioTab,
     pub is_pinned: bool,
     pub is_visible: bool,
+    pub connection_state: StudioConnectionState,
+    pub quit_requested: bool,
     pub snapshot: BuddyStudioSnapshot,
     pub last_feedback: Option<String>,
     pub last_error: Option<String>,
@@ -726,6 +827,8 @@ impl BuddyStudioViewModel {
             selected_tab: BuddyStudioTab::Buddy,
             is_pinned: false,
             is_visible: false,
+            connection_state: StudioConnectionState::Connecting,
+            quit_requested: false,
             snapshot: BuddyStudioSnapshot::default(),
             last_feedback: None,
             last_error: None,
@@ -736,6 +839,10 @@ impl BuddyStudioViewModel {
     #[must_use]
     pub fn window_level(&self) -> i64 {
         BuddyStatusBarPresentation::window_level(self.is_pinned)
+    }
+
+    pub fn request_quit(&mut self) {
+        self.quit_requested = true;
     }
 
     pub fn toggle_pin(&mut self) -> i64 {
@@ -750,7 +857,9 @@ impl BuddyStudioViewModel {
 
     pub fn select_tab(&mut self, tab: BuddyStudioTab) {
         self.selected_tab = tab;
-        self.last_error = None;
+        if self.connection_state == StudioConnectionState::Connected {
+            self.last_error = None;
+        }
     }
 
     #[must_use]
@@ -759,22 +868,141 @@ impl BuddyStudioViewModel {
             active_buddy_label: self.snapshot.active_buddy_label.clone(),
             pose: self.snapshot.pose.clone(),
             is_pinned: self.is_pinned,
-            connected: self.snapshot.connected,
+            connected: self.connection_state == StudioConnectionState::Connected,
+            connection_state: self.connection_state,
         }
+    }
+
+    #[must_use]
+    pub fn status_badge_text(&self) -> String {
+        match self.connection_state {
+            StudioConnectionState::Connected => format!(
+                "{} · {}",
+                self.snapshot.active_buddy_label, self.snapshot.pose
+            ),
+            StudioConnectionState::Connecting => "Connecting to owod…".to_owned(),
+            StudioConnectionState::Disconnected => "Disconnected from owod".to_owned(),
+        }
+    }
+
+    #[must_use]
+    pub fn header_feedback_text(&self) -> String {
+        match self.connection_state {
+            StudioConnectionState::Disconnected => self
+                .last_error
+                .clone()
+                .unwrap_or_else(|| "Disconnected from owod (retrying…)".to_owned()),
+            StudioConnectionState::Connecting => self
+                .last_error
+                .clone()
+                .or_else(|| self.last_feedback.clone())
+                .unwrap_or_else(|| "Connecting to owod…".to_owned()),
+            StudioConnectionState::Connected => self
+                .last_error
+                .clone()
+                .or_else(|| self.last_feedback.clone())
+                .unwrap_or_else(|| "Synced via owod".to_owned()),
+        }
+    }
+
+    #[must_use]
+    pub fn buddy_header_text(&self) -> String {
+        match self.connection_state {
+            StudioConnectionState::Connected => format!(
+                "{} ({})",
+                self.snapshot.active_buddy_label, self.snapshot.active_buddy_id
+            ),
+            StudioConnectionState::Connecting => "Connecting to owod…".to_owned(),
+            StudioConnectionState::Disconnected => "Disconnected from owod".to_owned(),
+        }
+    }
+
+    #[must_use]
+    pub fn buddy_subtitle_text(&self) -> String {
+        match self.connection_state {
+            StudioConnectionState::Connected => self.snapshot.quip.as_deref().map_or_else(
+                || "Quietly hanging out beside your workspace.".to_owned(),
+                |q| format!("\"{q}\""),
+            ),
+            StudioConnectionState::Connecting => "Connecting to owod control plane…".to_owned(),
+            StudioConnectionState::Disconnected => self.last_error.as_deref().map_or_else(
+                || "Waiting for owod to reconnect…".to_owned(),
+                |err| format!("Waiting for owod to reconnect: {err}"),
+            ),
+        }
+    }
+
+    #[must_use]
+    pub fn display_mode_label(&self) -> String {
+        match self.connection_state {
+            StudioConnectionState::Connected => {
+                format!("Display Mode: {}", self.snapshot.display_mode)
+            }
+            StudioConnectionState::Connecting => "Display Mode: Connecting…".to_owned(),
+            StudioConnectionState::Disconnected => {
+                "Display Mode: Unavailable (Disconnected from owod)".to_owned()
+            }
+        }
+    }
+
+    #[must_use]
+    pub fn display_biome_label(&self) -> String {
+        match self.connection_state {
+            StudioConnectionState::Connected => {
+                format!(
+                    "Display Biome: {} (Click to Cycle)",
+                    self.snapshot.display_biome
+                )
+            }
+            StudioConnectionState::Connecting => "Display Biome: Connecting…".to_owned(),
+            StudioConnectionState::Disconnected => {
+                "Display Biome: Unavailable (Disconnected from owod)".to_owned()
+            }
+        }
+    }
+
+    /// Applies one background sync outcome and returns `true` when the app should self-exit
+    /// for Boring mode.
+    pub fn apply_sync_outcome(&mut self, outcome: StudioSyncOutcome) -> bool {
+        match outcome {
+            StudioSyncOutcome::BoringExit => {
+                self.snapshot.display_mode = DEFAULT_DISPLAY_MODE.to_owned();
+                self.quit_requested = true;
+                true
+            }
+            StudioSyncOutcome::Connected(snap) => {
+                self.snapshot = *snap;
+                self.snapshot.connected = true;
+                self.connection_state = StudioConnectionState::Connected;
+                self.last_error = None;
+                false
+            }
+            StudioSyncOutcome::Disconnected(err) => {
+                self.snapshot.connected = false;
+                self.connection_state = StudioConnectionState::Disconnected;
+                self.last_error = Some(err);
+                false
+            }
+        }
+    }
+
+    fn record_transport_error(&mut self, err: BuddyError) -> BuddyError {
+        self.snapshot.connected = false;
+        self.connection_state = StudioConnectionState::Disconnected;
+        self.last_error = Some(err.to_string());
+        err
     }
 
     pub fn refresh(&mut self, transport: &dyn StudioControlTransport) -> Result<(), BuddyError> {
         match transport.fetch_snapshot() {
             Ok(snap) => {
                 self.snapshot = snap;
+                self.snapshot.connected = true;
+                self.connection_state = StudioConnectionState::Connected;
                 self.last_error = None;
                 Ok(())
             }
-            Err(err) => {
-                self.snapshot.connected = false;
-                self.last_error = Some(err.to_string());
-                Err(err)
-            }
+            Err(err) => Err(self.record_transport_error(err)),
         }
     }
 
@@ -783,7 +1011,9 @@ impl BuddyStudioViewModel {
         transport: &dyn StudioControlTransport,
         buddy_id: &str,
     ) -> Result<(), BuddyError> {
-        transport.select_buddy(buddy_id)?;
+        transport
+            .select_buddy(buddy_id)
+            .map_err(|e| self.record_transport_error(e))?;
         self.last_feedback = Some(format!("Selected {buddy_id}"));
         self.refresh(transport)
     }
@@ -794,7 +1024,9 @@ impl BuddyStudioViewModel {
         slot: &str,
         gear_id: Option<&str>,
     ) -> Result<(), BuddyError> {
-        transport.equip_gear(slot, gear_id)?;
+        transport
+            .equip_gear(slot, gear_id)
+            .map_err(|e| self.record_transport_error(e))?;
         self.last_feedback = Some(match gear_id {
             Some(id) => format!("Equipped {id} ({slot})"),
             None => format!("Cleared {slot}"),
@@ -807,7 +1039,9 @@ impl BuddyStudioViewModel {
         transport: &dyn StudioControlTransport,
         brain: BrainKind,
     ) -> Result<(), BuddyError> {
-        transport.set_brain(brain)?;
+        transport
+            .set_brain(brain)
+            .map_err(|e| self.record_transport_error(e))?;
         self.last_feedback = Some(format!("Brain: {}", brain.as_str()));
         self.refresh(transport)
     }
@@ -817,7 +1051,9 @@ impl BuddyStudioViewModel {
         transport: &dyn StudioControlTransport,
         action: CareAction,
     ) -> Result<(), BuddyError> {
-        transport.send_care(action)?;
+        transport
+            .send_care(action)
+            .map_err(|e| self.record_transport_error(e))?;
         let label = match action {
             CareAction::Pet => "Petted buddy",
             CareAction::Feed => "Fed buddy",
@@ -830,7 +1066,9 @@ impl BuddyStudioViewModel {
     }
 
     pub fn pack_reload(&mut self, transport: &dyn StudioControlTransport) -> Result<(), BuddyError> {
-        transport.pack_reload()?;
+        transport
+            .pack_reload()
+            .map_err(|e| self.record_transport_error(e))?;
         self.last_feedback = Some("Reloaded ~/.owo/buddy packs".to_owned());
         self.refresh(transport)
     }
@@ -840,7 +1078,9 @@ impl BuddyStudioViewModel {
         transport: &dyn StudioControlTransport,
         enabled: bool,
     ) -> Result<(), BuddyError> {
-        transport.set_config("buddy.enabled", Value::Bool(enabled))?;
+        transport
+            .set_config("buddy.enabled", Value::Bool(enabled))
+            .map_err(|e| self.record_transport_error(e))?;
         self.last_feedback = Some(if enabled {
             "Buddy enabled".to_owned()
         } else {
@@ -854,7 +1094,9 @@ impl BuddyStudioViewModel {
         transport: &dyn StudioControlTransport,
         enabled: bool,
     ) -> Result<(), BuddyError> {
-        transport.set_config("display.audio", Value::Bool(enabled))?;
+        transport
+            .set_config("display.audio", Value::Bool(enabled))
+            .map_err(|e| self.record_transport_error(e))?;
         self.last_feedback = Some(if enabled {
             "Buddy audio on".to_owned()
         } else {
@@ -868,7 +1110,9 @@ impl BuddyStudioViewModel {
         transport: &dyn StudioControlTransport,
         biome: &str,
     ) -> Result<(), BuddyError> {
-        transport.set_config("display.biome", Value::String(biome.to_owned()))?;
+        transport
+            .set_config("display.biome", Value::String(biome.to_owned()))
+            .map_err(|e| self.record_transport_error(e))?;
         self.last_feedback = Some(format!("Biome: {biome}"));
         self.refresh(transport)
     }

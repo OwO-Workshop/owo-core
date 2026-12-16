@@ -999,6 +999,19 @@ fn sandbox_data_dir_hub_disables_supervision_and_forbids_launchctl() -> TestResu
             }
         }),
     )?;
+    write_json_0600(
+        &comps.join("sandbox-app.json"),
+        &json!({
+            "schema_version": 2,
+            "service_id": "sandbox-app",
+            "display_name": "Sandbox Test App Bundle",
+            "version": "2.0.0",
+            "launch": {
+                "bundle_name": "OwO Buddy.app",
+                "on_demand": true
+            }
+        }),
+    )?;
 
     let sock = tmp.path().join("owod.sock");
     let child = std::process::Command::new(env!("CARGO_BIN_EXE_owod"))
@@ -1074,6 +1087,17 @@ fn sandbox_data_dir_hub_disables_supervision_and_forbids_launchctl() -> TestResu
     assert!(
         spoof_err.to_string().contains("OWO_LAUNCHCTL=forbid"),
         "expected OWO_LAUNCHCTL=forbid on client self_stop spoof, got: {spoof_err}"
+    );
+
+    // 4. `.app` bundle launches (`bundle_name` / LaunchServices `/usr/bin/open`) MUST ALSO fail
+    // closed under `OWO_LAUNCHCTL=forbid` without spawning host `/Applications/*.app` (#376).
+    let app_start_err = cli
+        .call("service.start", to_map(json!({ "service_id": "sandbox-app" }))?)
+        .err()
+        .ok_or("expected .app service.start to fail closed under OWO_LAUNCHCTL=forbid")?;
+    assert!(
+        app_start_err.to_string().contains("OWO_LAUNCHCTL=forbid"),
+        "expected OWO_LAUNCHCTL=forbid in .app start error, got: {app_start_err}"
     );
 
     Ok(())
