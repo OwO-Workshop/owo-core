@@ -157,18 +157,23 @@ const OWO_LAUNCHCTL_ENV: &str = "OWO_LAUNCHCTL";
 ///
 /// Unset or empty allows live `/bin/launchctl` and `/usr/bin/open` LaunchServices launches;
 /// `"forbid"` or any unrecognized value refuses.
-fn check_launchctl_env(launchctl_env: Option<&OsStr>) -> Result<(), String> {
-    match launchctl_env {
-        None => Ok(()),
-        Some(val) if val.is_empty() => Ok(()),
-        Some(val) if val == OsStr::new("forbid") => Err(format!(
+fn check_launchctl_env(launchctl_env: Option<&OsStr>) -> Result<(), LaunchFailure> {
+    let message = match launchctl_env {
+        None => return Ok(()),
+        Some(val) if val.is_empty() => return Ok(()),
+        Some(val) if val == OsStr::new("forbid") => format!(
             "refusing host launchd/LaunchServices operation: {OWO_LAUNCHCTL_ENV}=forbid is set"
-        )),
-        Some(other) => Err(format!(
+        ),
+        Some(other) => format!(
             "refusing host launchd/LaunchServices operation: unsupported {OWO_LAUNCHCTL_ENV} value '{}' (expected unset/empty or 'forbid')",
             other.to_string_lossy()
-        )),
-    }
+        ),
+    };
+    Err(LaunchFailure {
+        message,
+        stderr_tail: None,
+        recovery_cmd: format!("unset {OWO_LAUNCHCTL_ENV} or inject a mock launcher"),
+    })
 }
 
 /// Production [`ComponentLauncher`] dispatching `.app` bundles via `/usr/bin/open -g -a`,
@@ -288,11 +293,7 @@ impl SystemComponentLauncher {
         launchctl_env: Option<&OsStr>,
     ) -> Result<LaunchOutcome, LaunchFailure> {
         if spec.app_bundle_path.is_some() || spec.bundle_name.is_some() {
-            check_launchctl_env(launchctl_env).map_err(|message| LaunchFailure {
-                message,
-                stderr_tail: None,
-                recovery_cmd: format!("unset {OWO_LAUNCHCTL_ENV} or inject a mock launcher"),
-            })?;
+            check_launchctl_env(launchctl_env)?;
         }
         if let Some(bundle_path) = spec.resolved_bundle_path() {
             verify_launch_bundle(&bundle_path).map_err(|msg| LaunchFailure {
@@ -331,11 +332,7 @@ impl SystemComponentLauncher {
         }
 
         if let Some(ref label) = spec.label {
-            check_launchctl_env(launchctl_env).map_err(|message| LaunchFailure {
-                message,
-                stderr_tail: None,
-                recovery_cmd: format!("unset {OWO_LAUNCHCTL_ENV} or inject a mock launcher"),
-            })?;
+            check_launchctl_env(launchctl_env)?;
             // SAFETY: `geteuid()` is thread-safe and infallible.
             let uid = unsafe { libc::geteuid() };
             let target = format!("gui/{uid}/{label}");
@@ -409,11 +406,7 @@ impl SystemComponentLauncher {
         }
 
         if let Some(label) = spec.and_then(|s| s.label.as_deref()) {
-            check_launchctl_env(launchctl_env).map_err(|message| LaunchFailure {
-                message,
-                stderr_tail: None,
-                recovery_cmd: format!("unset {OWO_LAUNCHCTL_ENV} or inject a mock launcher"),
-            })?;
+            check_launchctl_env(launchctl_env)?;
             // SAFETY: `geteuid()` is thread-safe and infallible.
             let uid = unsafe { libc::geteuid() };
             let target = format!("gui/{uid}/{label}");
@@ -6844,6 +6837,7 @@ mod tests {
         assert!(forbid_err.is_err());
         assert!(forbid_err
             .err()
+            .map(|f| f.message)
             .unwrap_or_default()
             .contains("OWO_LAUNCHCTL=forbid"));
         assert!(check_launchctl_env(Some(OsStr::new("bogus"))).is_err());

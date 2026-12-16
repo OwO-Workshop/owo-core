@@ -75,6 +75,12 @@ impl NSRect {
     }
 }
 
+#[repr(C)]
+struct ObjcSuper {
+    receiver: NonNull<c_void>,
+    super_class: NonNull<c_void>,
+}
+
 #[link(name = "objc")]
 unsafe extern "C" {
     fn objc_autoreleasePoolPush() -> Option<NonNull<c_void>>;
@@ -95,6 +101,7 @@ unsafe extern "C" {
     ) -> i8;
     fn sel_registerName(name: *const c_char) -> Option<NonNull<c_void>>;
     fn objc_msgSend();
+    fn objc_msgSendSuper();
 }
 
 #[link(name = "Foundation", kind = "framework")]
@@ -394,8 +401,10 @@ const TAG_MENU_PIN: isize = 9_001;
 const TAG_MENU_PET: isize = 9_002;
 const TAG_MENU_QUIT: isize = 9_003;
 
+const NS_EVENT_TYPE_KEY_DOWN: usize = 10;
 const NS_EVENT_TYPE_APPLICATION_DEFINED: usize = 15;
 const NS_EVENT_MODIFIER_FLAG_COMMAND: usize = 1 << 20;
+const NS_EVENT_MODIFIER_MASK: usize = (1 << 17) | (1 << 18) | (1 << 19) | (1 << 20);
 const STUDIO_SYNC_INTERVAL: Duration = Duration::from_millis(1_500);
 const MAIN_UI_POLL_INTERVAL_SECS: f64 = 0.25;
 
@@ -412,7 +421,7 @@ struct SyncCoordinator {
 }
 
 impl SyncCoordinator {
-    fn new(shutdown: Arc<AtomicBool>) -> Self {
+    fn new() -> Self {
         Self {
             shared: Mutex::new(SyncSharedState {
                 revision: 0,
@@ -420,7 +429,7 @@ impl SyncCoordinator {
                 force_poll: false,
             }),
             wake: Condvar::new(),
-            shutdown,
+            shutdown: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -739,7 +748,7 @@ fn render_studio_ui(state: &MainThreadUiState) -> Result<(), BuddyError> {
         msg_send!(
             state.header_feedback,
             get_sel(c"setStringValue:")?,
-            (ns_string(&feedback_text)?, NonNull<c_void>) => ()
+            (ns_string(feedback_text)?, NonNull<c_void>) => ()
         );
         msg_send!(
             state.header_feedback,
@@ -800,16 +809,18 @@ fn render_buddy_tab(state: &MainThreadUiState, content_w: f64) -> Result<(), Bud
     let snap = &state.vm.snapshot;
     let header_text = state.vm.buddy_header_text();
     let quip_text = state.vm.buddy_subtitle_text();
-    let stats_line = if state.vm.connection_state == StudioConnectionState::Connected {
-        format!(
+    let stats_line = match state.vm.connection_state {
+        StudioConnectionState::Connected => format!(
             "Happiness {}%  ·  Energy {}%  ·  Focus XP {}  ·  Brain: {}",
             snap.stats.happiness,
             snap.stats.energy,
             snap.stats.focus_xp,
             snap.brain.as_str()
-        )
-    } else {
-        "Stats unavailable while disconnected from owod.".to_owned()
+        ),
+        StudioConnectionState::Connecting => "Connecting to owod for buddy stats…".to_owned(),
+        StudioConnectionState::Disconnected => {
+            "Stats unavailable while disconnected from owod.".to_owned()
+        }
     };
 
     add_subview(
@@ -934,6 +945,25 @@ fn render_gear_tab(state: &MainThreadUiState, content_w: f64) -> Result<(), Budd
             (0x94, 0xA3, 0xB8),
         )?,
     )?;
+
+    if state.vm.connection_state != StudioConnectionState::Connected {
+        let msg = if state.vm.connection_state == StudioConnectionState::Disconnected {
+            "Disconnected from owod — gear packs unavailable until reconnected."
+        } else {
+            "Connecting to owod for gear packs…"
+        };
+        add_subview(
+            state.content_host,
+            make_label(
+                NSRect::new(18.0, 46.0, content_w - 36.0, 22.0),
+                msg,
+                12.0,
+                false,
+                (0x94, 0xA3, 0xB8),
+            )?,
+        )?;
+        return Ok(());
+    }
 
     if snap.gear.is_empty() {
         add_subview(
@@ -1165,7 +1195,14 @@ fn dispatch_tag_action(state: &mut MainThreadUiState, tag: isize) {
             || t == TAG_MENU_OPEN
     );
     if requires_owod && state.vm.connection_state != StudioConnectionState::Connected {
-        state.vm.last_error = Some("Disconnected from owod — waiting to reconnect".to_owned());
+        if state.vm.last_error.is_none() {
+            state.vm.last_error = Some(match state.vm.connection_state {
+                StudioConnectionState::Connecting => "Connecting to owod…".to_owned(),
+                StudioConnectionState::Disconnected | StudioConnectionState::Connected => {
+                    "Disconnected from owod — waiting to reconnect".to_owned()
+                }
+            });
+        }
         state.sync.request_refresh();
         let _ = render_studio_ui(state);
         return;
@@ -1264,7 +1301,9 @@ fn dispatch_tag_action(state: &mut MainThreadUiState, tag: isize) {
         _ => {}
     }
 
-    if state.vm.snapshot.connected && should_self_exit(&state.vm.snapshot.display_mode) {
+    if state.vm.connection_state == StudioConnectionState::Connected
+        && should_self_exit(&state.vm.snapshot.display_mode)
+    {
         request_quit_now(state);
         return;
     }
@@ -1276,31 +1315,61 @@ unsafe extern "C" fn imp_always_yes(_self: NonNull<c_void>, _cmd: NonNull<c_void
     1
 }
 
-unsafe extern "C" fn imp_panel_perform_key_equivalent(
-    _self: NonNull<c_void>,
-    _cmd: NonNull<c_void>,
+fn forward_panel_perform_key_equivalent(
+    receiver: NonNull<c_void>,
+    cmd: NonNull<c_void>,
     event: Option<NonNull<c_void>>,
 ) -> i8 {
-    let Some(ev) = event else { return 0 };
-    let (Ok(sel_mods), Ok(sel_chars), Ok(sel_utf8)) = (
+    let Ok(super_class) = get_class(c"NSPanel") else {
+        return 0;
+    };
+    let mut sup = ObjcSuper {
+        receiver,
+        super_class,
+    };
+    // SAFETY: Standard ObjC `objc_msgSendSuper` dispatch to `-[NSPanel performKeyEquivalent:]`.
+    unsafe {
+        let f: unsafe extern "C" fn(
+            *mut ObjcSuper,
+            NonNull<c_void>,
+            Option<NonNull<c_void>>,
+        ) -> i8 = std::mem::transmute(objc_msgSendSuper as *const c_void);
+        f(&mut sup, cmd, event)
+    }
+}
+
+unsafe extern "C" fn imp_panel_perform_key_equivalent(
+    this: NonNull<c_void>,
+    cmd: NonNull<c_void>,
+    event: Option<NonNull<c_void>>,
+) -> i8 {
+    let Some(ev) = event else {
+        return forward_panel_perform_key_equivalent(this, cmd, event);
+    };
+    let (Ok(sel_type), Ok(sel_mods), Ok(sel_chars), Ok(sel_utf8)) = (
+        get_sel(c"type"),
         get_sel(c"modifierFlags"),
         get_sel(c"charactersIgnoringModifiers"),
         get_sel(c"UTF8String"),
     ) else {
-        return 0;
+        return forward_panel_perform_key_equivalent(this, cmd, event);
     };
+    let ev_type: usize = unsafe { msg_send!(ev, sel_type => usize) };
+    if ev_type != NS_EVENT_TYPE_KEY_DOWN {
+        return forward_panel_perform_key_equivalent(this, cmd, event);
+    }
     let mods: usize = unsafe { msg_send!(ev, sel_mods => usize) };
-    if (mods & NS_EVENT_MODIFIER_FLAG_COMMAND) == 0 {
-        return 0;
+    if (mods & NS_EVENT_MODIFIER_MASK) != NS_EVENT_MODIFIER_FLAG_COMMAND {
+        return forward_panel_perform_key_equivalent(this, cmd, event);
     }
     let Some(chars_obj) =
         (unsafe { msg_send!(ev, sel_chars => Option<NonNull<c_void>>) })
     else {
-        return 0;
+        return forward_panel_perform_key_equivalent(this, cmd, event);
     };
     let utf8_ptr: *const c_char = unsafe { msg_send!(chars_obj, sel_utf8 => *const c_char) };
     if utf8_ptr.is_null() {
-        return 0;
+        return forward_panel_perform_key_equivalent(this, cmd, event);
     }
     // SAFETY: `UTF8String` returns a NUL-terminated C string valid for the autorelease pool scope.
     let key = unsafe { CStr::from_ptr(utf8_ptr) }.to_string_lossy();
@@ -1314,7 +1383,7 @@ unsafe extern "C" fn imp_panel_perform_key_equivalent(
         });
         return 1;
     }
-    0
+    forward_panel_perform_key_equivalent(this, cmd, event)
 }
 
 unsafe extern "C" fn imp_handle_action(
@@ -1340,36 +1409,47 @@ unsafe extern "C" fn imp_handle_status_click(
     _cmd: NonNull<c_void>,
     sender: Option<NonNull<c_void>>,
 ) {
-    UI_STATE.with(|cell| {
-        let Ok(mut guard) = cell.try_borrow_mut() else {
-            return;
-        };
-        let Some(state) = guard.as_mut() else {
-            return;
-        };
+    // Extract menu inputs and drop the `UI_STATE` borrow BEFORE calling
+    // `popUpMenuPositioningItem:atLocation:inView:`, because AppKit runs a synchronous modal
+    // menu tracking loop that invokes `imp_handle_action` before returning.
+    let rescue_menu_args: Option<(NonNull<c_void>, [&'static str; 4], NonNull<c_void>)> =
+        UI_STATE.with(|cell| {
+            let Ok(mut guard) = cell.try_borrow_mut() else {
+                return None;
+            };
+            let state = guard.as_mut()?;
 
-        let mut is_right_click = false;
-        if let Ok(sel_ev) = get_sel(c"currentEvent") {
-            if let Some(ev) = unsafe { msg_send!(state.app, sel_ev => Option<NonNull<c_void>>) } {
-                if let (Ok(sel_type), Ok(sel_mods)) =
-                    (get_sel(c"type"), get_sel(c"modifierFlags"))
+            let mut is_right_click = false;
+            if let Ok(sel_ev) = get_sel(c"currentEvent") {
+                if let Some(ev) = unsafe { msg_send!(state.app, sel_ev => Option<NonNull<c_void>>) }
                 {
-                    let ev_type: usize = unsafe { msg_send!(ev, sel_type => usize) };
-                    let mods: usize = unsafe { msg_send!(ev, sel_mods => usize) };
-                    // NSEventTypeRightMouseUp == 4, NSEventModifierFlagControl == 1 << 18.
-                    is_right_click = ev_type == 4 || (mods & (1 << 18)) != 0;
+                    if let (Ok(sel_type), Ok(sel_mods)) =
+                        (get_sel(c"type"), get_sel(c"modifierFlags"))
+                    {
+                        let ev_type: usize = unsafe { msg_send!(ev, sel_type => usize) };
+                        let mods: usize = unsafe { msg_send!(ev, sel_mods => usize) };
+                        // NSEventTypeRightMouseUp == 4, NSEventModifierFlagControl == 1 << 18.
+                        is_right_click = ev_type == 4 || (mods & (1 << 18)) != 0;
+                    }
                 }
             }
-        }
 
-        if is_right_click {
-            if let Some(btn) = sender {
-                let _ = pop_up_rescue_menu(state, btn);
+            if is_right_click {
+                let btn = sender?;
+                Some((
+                    state.handler,
+                    state.vm.status_bar_presentation().rescue_menu_titles(),
+                    btn,
+                ))
+            } else {
+                show_or_toggle_panel(state, false);
+                None
             }
-        } else {
-            show_or_toggle_panel(state, false);
-        }
-    });
+        });
+
+    if let Some((handler, titles, btn)) = rescue_menu_args {
+        let _ = pop_up_rescue_menu(handler, titles, btn);
+    }
 }
 
 unsafe extern "C" fn imp_handle_poll_timer(
@@ -1384,10 +1464,6 @@ unsafe extern "C" fn imp_handle_poll_timer(
         let Some(state) = guard.as_mut() else {
             return;
         };
-        if state.sync.shutdown.load(Ordering::Acquire) {
-            stop_runloop(state.app);
-            return;
-        }
         if let Some(outcome) = state.sync.take_update(&mut state.last_sync_rev) {
             let should_exit = state.vm.apply_sync_outcome(outcome);
             // Always update the menu-bar tooltip even while the popover is closed.
@@ -1402,10 +1478,17 @@ unsafe extern "C" fn imp_handle_poll_timer(
                 let _ = render_studio_ui(state);
             }
         }
+        if state.sync.shutdown.load(Ordering::Acquire) {
+            stop_runloop(state.app);
+        }
     });
 }
 
-fn pop_up_rescue_menu(state: &MainThreadUiState, anchor: NonNull<c_void>) -> Result<(), BuddyError> {
+fn pop_up_rescue_menu(
+    handler: NonNull<c_void>,
+    titles: [&'static str; 4],
+    anchor: NonNull<c_void>,
+) -> Result<(), BuddyError> {
     let menu_cls = get_class(c"NSMenu")?;
     let item_cls = get_class(c"NSMenuItem")?;
     let sel_alloc = get_sel(c"alloc")?;
@@ -1423,7 +1506,6 @@ fn pop_up_rescue_menu(state: &MainThreadUiState, anchor: NonNull<c_void>) -> Res
     .ok_or_else(|| BuddyError::InvalidParams("NSMenu init nil".into()))?;
     let _ = unsafe { msg_send!(menu, sel_autorelease => Option<NonNull<c_void>>) };
 
-    let titles = state.vm.status_bar_presentation().rescue_menu_titles();
     let tags = [TAG_MENU_OPEN, TAG_MENU_PIN, TAG_MENU_PET, TAG_MENU_QUIT];
     let empty_key = ns_string("")?;
     let quit_key = ns_string("q")?;
@@ -1447,7 +1529,7 @@ fn pop_up_rescue_menu(state: &MainThreadUiState, anchor: NonNull<c_void>) -> Res
         .ok_or_else(|| BuddyError::InvalidParams("NSMenuItem init nil".into()))?;
         let _ = unsafe { msg_send!(item, sel_autorelease => Option<NonNull<c_void>>) };
         unsafe {
-            msg_send!(item, get_sel(c"setTarget:")?, (state.handler, NonNull<c_void>) => ());
+            msg_send!(item, get_sel(c"setTarget:")?, (handler, NonNull<c_void>) => ());
             msg_send!(item, get_sel(c"setTag:")?, (*tag, isize) => ());
             msg_send!(menu, sel_add_item, (item, NonNull<c_void>) => ());
         }
@@ -1545,9 +1627,11 @@ fn ensure_embedded_service(
     config: &BuddyAppLaunchConfig,
     transport: &OwodStudioClient,
     worker: &mut Option<JoinHandle<()>>,
-    worker_shutdown: &Arc<AtomicBool>,
-    app_shutdown: &Arc<AtomicBool>,
+    shutdown: &Arc<AtomicBool>,
 ) -> bool {
+    if shutdown.load(Ordering::Acquire) {
+        return false;
+    }
     if let Some(handle) = worker.as_ref() {
         if handle.is_finished() {
             if let Some(finished) = worker.take() {
@@ -1563,18 +1647,18 @@ fn ensure_embedded_service(
         let Ok(svc) = BuddyService::new_live(svc_cfg) else {
             return false;
         };
-        worker_shutdown.store(false, Ordering::Release);
         let shared = Arc::new(Mutex::new(svc));
         let sock = config.socket_path.clone();
-        let flag = Arc::clone(worker_shutdown);
+        let flag = Arc::clone(shutdown);
         *worker = Some(thread::spawn(move || {
             let _ = run_owod_service_loop(&sock, shared, flag);
         }));
     }
 
-    // Give the embedded service up to 500ms to register `service_id = "buddy"` before fetching.
-    for _ in 0..20 {
-        if app_shutdown.load(Ordering::Acquire) {
+    // Give the embedded service up to 1s to register `service_id = "buddy"` before fetching,
+    // checking `shutdown` every 25ms so Quit never stalls.
+    for _ in 0..40 {
+        if shutdown.load(Ordering::Acquire) {
             return false;
         }
         if transport.is_buddy_registered().unwrap_or(false) {
@@ -1585,40 +1669,56 @@ fn ensure_embedded_service(
     false
 }
 
+struct SyncWorkerGuard {
+    coordinator: Arc<SyncCoordinator>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl Drop for SyncWorkerGuard {
+    fn drop(&mut self) {
+        self.coordinator.request_shutdown();
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
 fn spawn_studio_sync_worker(
     config: BuddyAppLaunchConfig,
     coordinator: Arc<SyncCoordinator>,
-) -> JoinHandle<()> {
-    thread::spawn(move || {
+) -> SyncWorkerGuard {
+    let worker_coord = Arc::clone(&coordinator);
+    let handle = thread::spawn(move || {
         let poll_transport =
             OwodStudioClient::with_timeout(config.socket_path.clone(), STUDIO_POLL_TIMEOUT);
-        let embedded_shutdown = Arc::new(AtomicBool::new(false));
         let mut embedded_worker: Option<JoinHandle<()>> = None;
 
-        while !coordinator.shutdown.load(Ordering::Acquire) {
+        while !worker_coord.shutdown.load(Ordering::Acquire) {
             let outcome = step_studio_sync(&poll_transport, || {
                 ensure_embedded_service(
                     &config,
                     &poll_transport,
                     &mut embedded_worker,
-                    &embedded_shutdown,
-                    &coordinator.shutdown,
+                    &worker_coord.shutdown,
                 )
             });
             let should_stop = matches!(outcome, StudioSyncOutcome::BoringExit);
-            coordinator.publish(outcome);
+            worker_coord.publish(outcome);
             if should_stop {
-                coordinator.shutdown.store(true, Ordering::Release);
+                worker_coord.shutdown.store(true, Ordering::Release);
                 break;
             }
-            coordinator.wait_for_next_tick(STUDIO_SYNC_INTERVAL);
+            worker_coord.wait_for_next_tick(STUDIO_SYNC_INTERVAL);
         }
 
-        embedded_shutdown.store(true, Ordering::Release);
         if let Some(handle) = embedded_worker {
             let _ = handle.join();
         }
-    })
+    });
+    SyncWorkerGuard {
+        coordinator,
+        handle: Some(handle),
+    }
 }
 
 /// Launches the native macOS `OwO Buddy.app` menu-bar icon & pinnable Studio UI.
@@ -1636,6 +1736,10 @@ pub fn run_buddy_app(config: BuddyAppLaunchConfig) -> Result<(), BuddyError> {
     let initial_error = match poll_transport.read_display_mode() {
         Ok(mode_opt) => {
             if should_self_exit(effective_display_mode(mode_opt.as_deref())) {
+                eprintln!(
+                    "owo-buddy-app: display.mode is '{}' (schema default 'boring'); self-exiting cleanly (run 'owo config set display.mode fun' to enable Fun mode)",
+                    mode_opt.as_deref().unwrap_or("unset")
+                );
                 checkpoint_buddy_db_if_present(&config.buddy_root)?;
                 return Ok(());
             }
@@ -1644,9 +1748,7 @@ pub fn run_buddy_app(config: BuddyAppLaunchConfig) -> Result<(), BuddyError> {
         Err(err) => Some(err.to_string()),
     };
 
-    let shutdown = Arc::new(AtomicBool::new(false));
-    let coordinator = Arc::new(SyncCoordinator::new(Arc::clone(&shutdown)));
-    let sync_worker = spawn_studio_sync_worker(config.clone(), Arc::clone(&coordinator));
+    let coordinator = Arc::new(SyncCoordinator::new());
     let transport = OwodStudioClient::new(config.socket_path.clone());
 
     let _pool = AutoreleasePool::push();
@@ -1925,7 +2027,7 @@ pub fn run_buddy_app(config: BuddyAppLaunchConfig) -> Result<(), BuddyError> {
     // sync updates, keep menu-bar tooltips fresh while closed, and handle Boring-mode exits.
     let timer_cls = get_class(c"NSTimer")?;
     let sel_timer = get_sel(c"timerWithTimeInterval:target:selector:userInfo:repeats:")?;
-    let timer = unsafe {
+    let timer_ptr = unsafe {
         msg_send!(
             timer_cls,
             sel_timer,
@@ -1935,37 +2037,37 @@ pub fn run_buddy_app(config: BuddyAppLaunchConfig) -> Result<(), BuddyError> {
             (std::ptr::null::<c_void>(), *const c_void),
             (1_i8, i8) => Option<NonNull<c_void>>
         )
-    };
-    if let (Some(timer_ptr), Some(mode)) = (timer, unsafe { NSRunLoopCommonModes }) {
-        let rl_cls = get_class(c"NSRunLoop")?;
-        if let Some(rl) =
-            unsafe { msg_send!(rl_cls, get_sel(c"mainRunLoop")? => Option<NonNull<c_void>>) }
-        {
-            unsafe {
-                msg_send!(
-                    rl,
-                    get_sel(c"addTimer:forMode:")?,
-                    (timer_ptr, NonNull<c_void>),
-                    (mode, NonNull<c_void>) => ()
-                );
-            }
-        }
     }
+    .ok_or_else(|| BuddyError::InvalidParams("NSTimer creation returned nil".into()))?;
+    let mode = unsafe { NSRunLoopCommonModes }.ok_or_else(|| {
+        BuddyError::InvalidParams("NSRunLoopCommonModes symbol was null".into())
+    })?;
+    let rl_cls = get_class(c"NSRunLoop")?;
+    let rl = unsafe { msg_send!(rl_cls, get_sel(c"mainRunLoop")? => Option<NonNull<c_void>>) }
+        .ok_or_else(|| BuddyError::InvalidParams("NSRunLoop mainRunLoop returned nil".into()))?;
+    unsafe {
+        msg_send!(
+            rl,
+            get_sel(c"addTimer:forMode:")?,
+            (timer_ptr, NonNull<c_void>),
+            (mode, NonNull<c_void>) => ()
+        );
+    }
+
+    // Spawn the background sync worker only after all fallible AppKit/timer setup succeeds,
+    // guarded by RAII shutdown + join.
+    let _sync_worker = spawn_studio_sync_worker(config, Arc::clone(&coordinator));
 
     // Enter AppKit run loop until Quit or Boring-mode self-exit.
     unsafe {
         msg_send!(app, get_sel(c"run")? => ());
     }
 
-    if let Some(timer_ptr) = timer {
-        if let Ok(sel_inv) = get_sel(c"invalidate") {
-            unsafe { msg_send!(timer_ptr, sel_inv => ()) };
-        }
+    if let Ok(sel_inv) = get_sel(c"invalidate") {
+        unsafe { msg_send!(timer_ptr, sel_inv => ()) };
     }
     UI_STATE.with(|cell| {
         *cell.borrow_mut() = None;
     });
-    coordinator.request_shutdown();
-    let _ = sync_worker.join();
     Ok(())
 }

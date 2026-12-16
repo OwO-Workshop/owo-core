@@ -662,10 +662,17 @@ fn studio_sync_reconnects_after_owod_restart_and_updates_when_closed(
     );
     assert!(!vm.display_biome_label().contains("clean-studio"));
 
-    // 3. Restart owod #2 on the same socket -> sync automatically re-spawns embedded BuddyService
-    // and recovers cleanly to Connected.
+    // 3. Restart owod #2 on the same socket -> if embedded service spawn fails/aborts,
+    // `step_studio_sync` returns Disconnected without calling `fetch_snapshot`.
     let hub2 = MicrokernelHub::open(HubConfig::in_dir(&hub_root))?;
     let mut server2 = HubServer::bind(&socket_path, hub2)?;
+    let aborted = step_studio_sync(&transport, || false);
+    assert!(
+        matches!(aborted, StudioSyncOutcome::Disconnected(ref msg) if msg.contains("not yet registered")),
+        "expected Disconnected when ensure_embedded_service returns false, got {aborted:?}"
+    );
+
+    // Next poll spawns embedded BuddyService and recovers cleanly to Connected.
     let mut worker2: Option<(Arc<AtomicBool>, thread::JoinHandle<()>)> = None;
     let outcome2 = step_studio_sync(&transport, || {
         worker2 = spawn_service(&socket_path, &buddy_root, &spawn_count);

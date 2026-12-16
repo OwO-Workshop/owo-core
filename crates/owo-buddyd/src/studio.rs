@@ -32,7 +32,7 @@ pub const WINDOW_LEVEL_NORMAL: i64 = 0;
 pub const WINDOW_LEVEL_FLOATING: i64 = 3;
 
 /// Default connect/RPC timeout for interactive Studio UI Control mutations against `owod.sock`.
-const STUDIO_RPC_TIMEOUT: Duration = Duration::from_secs(1);
+const STUDIO_RPC_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Short bounded timeout for background polling so unreachable/wedged sockets never stall shutdown.
 pub const STUDIO_POLL_TIMEOUT: Duration = Duration::from_millis(500);
@@ -201,7 +201,6 @@ pub struct BuddyStatusBarPresentation {
     pub active_buddy_label: String,
     pub pose: String,
     pub is_pinned: bool,
-    pub connected: bool,
     pub connection_state: StudioConnectionState,
 }
 
@@ -397,11 +396,6 @@ impl OwodStudioClient {
         &self.socket_path
     }
 
-    #[must_use]
-    pub const fn timeout(&self) -> Duration {
-        self.timeout
-    }
-
     fn connect(&self) -> Result<CtlClient<UnixStream>, BuddyError> {
         let mut client = CtlClient::connect_with_policy(
             &self.socket_path,
@@ -440,7 +434,9 @@ impl OwodStudioClient {
         arguments: Map<String, Value>,
         timeout: Duration,
     ) -> Result<Map<String, Value>, BuddyError> {
-        let timeout_ms = u64::try_from(timeout.as_millis()).unwrap_or(1_000).max(50);
+        let timeout_ms = u64::try_from(timeout.as_millis())
+            .unwrap_or(3_000)
+            .clamp(100, 30_000);
         let params = ServiceCallParams {
             service_id: BUDDY_SERVICE_ID.to_owned(),
             action: action.to_owned(),
@@ -495,7 +491,10 @@ impl StudioControlTransport for OwodStudioClient {
         let mut client = self.connect()?;
         let status = Self::call_buddy(&mut client, "status", Map::new(), self.timeout)?;
         let list = Self::call_buddy(&mut client, "list", Map::new(), self.timeout)?;
-        let cfg = client.call("config.get", Map::new()).ok();
+        let cfg = client.call("config.get", Map::new())?;
+        let cfg_map = cfg.get("config").and_then(Value::as_object).ok_or_else(|| {
+            BuddyError::InvalidParams("config.get response missing 'config' object".into())
+        })?;
 
         let mut state_params = Map::new();
         state_params.insert("service_id".into(), Value::String(BUDDY_SERVICE_ID.into()));
@@ -678,19 +677,16 @@ impl StudioControlTransport for OwodStudioClient {
             }
         }
 
-        if let Some(cfg_map) = cfg.as_ref().and_then(|c| c.get("config")) {
-            snap.display_mode =
-                effective_display_mode(cfg_map.get("display.mode").and_then(Value::as_str))
-                    .to_owned();
-            if let Some(biome) = cfg_map.get("display.biome").and_then(Value::as_str) {
-                snap.display_biome = biome.to_owned();
-            }
-            if let Some(audio) = cfg_map.get("display.audio").and_then(Value::as_bool) {
-                snap.display_audio = audio;
-            }
-            if let Some(enabled) = cfg_map.get("buddy.enabled").and_then(Value::as_bool) {
-                snap.buddy_enabled = enabled;
-            }
+        snap.display_mode =
+            effective_display_mode(cfg_map.get("display.mode").and_then(Value::as_str)).to_owned();
+        if let Some(biome) = cfg_map.get("display.biome").and_then(Value::as_str) {
+            snap.display_biome = biome.to_owned();
+        }
+        if let Some(audio) = cfg_map.get("display.audio").and_then(Value::as_bool) {
+            snap.display_audio = audio;
+        }
+        if let Some(enabled) = cfg_map.get("buddy.enabled").and_then(Value::as_bool) {
+            snap.buddy_enabled = enabled;
         }
 
         Ok(snap)
@@ -789,7 +785,11 @@ where
     match transport.is_buddy_registered() {
         Ok(true) => {}
         Ok(false) => {
-            let _ = ensure_embedded_service();
+            if !ensure_embedded_service() {
+                return StudioSyncOutcome::Disconnected(
+                    "buddy service is not yet registered on owod".to_owned(),
+                );
+            }
         }
         Err(err) => return StudioSyncOutcome::Disconnected(err.to_string()),
     }
@@ -868,7 +868,6 @@ impl BuddyStudioViewModel {
             active_buddy_label: self.snapshot.active_buddy_label.clone(),
             pose: self.snapshot.pose.clone(),
             is_pinned: self.is_pinned,
-            connected: self.connection_state == StudioConnectionState::Connected,
             connection_state: self.connection_state,
         }
     }
@@ -886,22 +885,20 @@ impl BuddyStudioViewModel {
     }
 
     #[must_use]
-    pub fn header_feedback_text(&self) -> String {
+    pub fn header_feedback_text(&self) -> &str {
+        if let Some(err) = self.last_error.as_deref() {
+            return err;
+        }
+        if self.connection_state == StudioConnectionState::Disconnected {
+            return "Disconnected from owod (retrying…)";
+        }
+        if let Some(fb) = self.last_feedback.as_deref() {
+            return fb;
+        }
         match self.connection_state {
-            StudioConnectionState::Disconnected => self
-                .last_error
-                .clone()
-                .unwrap_or_else(|| "Disconnected from owod (retrying…)".to_owned()),
-            StudioConnectionState::Connecting => self
-                .last_error
-                .clone()
-                .or_else(|| self.last_feedback.clone())
-                .unwrap_or_else(|| "Connecting to owod…".to_owned()),
-            StudioConnectionState::Connected => self
-                .last_error
-                .clone()
-                .or_else(|| self.last_feedback.clone())
-                .unwrap_or_else(|| "Synced via owod".to_owned()),
+            StudioConnectionState::Connecting => "Connecting to owod…",
+            StudioConnectionState::Connected => "Synced via owod",
+            StudioConnectionState::Disconnected => "Disconnected from owod (retrying…)",
         }
     }
 
