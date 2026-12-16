@@ -11569,7 +11569,7 @@ mod tests {
     }
 
     #[test]
-    fn sync_active_session_scope_updates_workspace_label_after_unprimed_cwd_change(
+    fn sync_active_session_scope_resets_panel_state_after_unprimed_cwd_change(
     ) -> Result<(), Box<dyn std::error::Error>> {
         let root = std::env::temp_dir().join(format!("owo-scope-cwd-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
@@ -11587,19 +11587,21 @@ mod tests {
         )?;
         let active_id = rt.shell().left_rail().active_session_id().to_owned();
         let _ = rt.sync_active_session_scope();
-        assert_eq!(
-            rt.shell().right_panel().active_workspace_label.as_deref(),
-            Some("home-dir")
-        );
+        rt.shell_mut().right_panel_mut().tickets_empty_reason =
+            Some("Press ⌘R to refresh issues.".to_owned());
+        rt.shell_mut().right_panel_mut().preview_artifact_idx = Some(0);
 
-        // Even with zero cached tickets, changing CWD updates the Right Panel workspace label.
+        // Even with zero cached tickets, changing CWD must trigger scope resync and clear stale panel state.
         rt.shell_mut()
             .apply_session_cwd(&active_id, &dir_proj.to_string_lossy());
         assert!(rt.sync_active_session_scope());
+        assert_eq!(rt.active_right_panel_cwd, dir_proj);
+        assert_eq!(rt.shell().right_panel().preview_artifact_idx, None);
         assert_eq!(
-            rt.shell().right_panel().active_workspace_label.as_deref(),
-            Some("my-project")
+            rt.shell().right_panel().tickets_empty_reason.as_deref(),
+            Some("No open issues")
         );
+        assert!(!rt.sync_active_session_scope());
 
         let _ = std::fs::remove_dir_all(&root);
         Ok(())
