@@ -777,13 +777,15 @@ fn schema_obj(val: Value) -> Map<String, Value> {
 #[must_use]
 pub fn build_ability_manifest() -> AbilityManifest {
     let schema = |req: &[&str], props: &[(&str, &str)]| -> Map<String, Value> {
-        let mut prop_map = Map::new();
-        for &(k, ty) in props {
-            prop_map.insert(k.to_owned(), json!({ "type": ty }));
-        }
         let mut root = Map::new();
         root.insert("type".into(), Value::String("object".into()));
-        root.insert("properties".into(), Value::Object(prop_map));
+        if !props.is_empty() {
+            let mut prop_map = Map::new();
+            for &(k, ty) in props {
+                prop_map.insert(k.to_owned(), json!({ "type": ty }));
+            }
+            root.insert("properties".into(), Value::Object(prop_map));
+        }
         if !req.is_empty() {
             root.insert(
                 "required".into(),
@@ -810,7 +812,7 @@ pub fn build_ability_manifest() -> AbilityManifest {
         idempotent,
         deprecated: false,
         since_version: None,
-        reversibility: Some(rev),
+        reversibility: (rev != Reversibility::Reversible).then_some(rev),
         extra: Map::new(),
     };
 
