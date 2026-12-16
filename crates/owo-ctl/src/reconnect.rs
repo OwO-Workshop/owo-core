@@ -318,7 +318,9 @@ pub enum SessionExit {
 /// Terminal exit reason returned by [`ProductDaemonRunner::run`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RunnerExit {
-    /// The caller's `shutdown` flag became `true` or the session returned [`SessionExit::Shutdown`].
+    /// Clean exit: the caller's `shutdown` flag became `true`, the session returned
+    /// [`SessionExit::Shutdown`], or duplicate registration hit [`ErrorCode::Conflict`]
+    /// (check [`ProductDaemonRunner::exited_on_conflict`]).
     Shutdown,
     /// A host-security violation transitioned [`ReconnectMachine`] into terminal `SecurityHalted`.
     SecurityHalted,
@@ -441,38 +443,18 @@ impl<C: Clock> ProductDaemonRunner<C> {
                             self.wait_backoff_interruptible(delay, &mut dir_watcher, shutdown);
                         }
                         SessionExit::Error(err) => {
-                            if is_conflict_error(&err) {
-                                self.last_error = Some(err);
-                                self.exited_on_conflict = true;
-                                return RunnerExit::Shutdown;
+                            if let Some(exit) =
+                                self.handle_run_error(err, &mut dir_watcher, shutdown)
+                            {
+                                return exit;
                             }
-                            let delay = self.machine.on_error(&err);
-                            self.last_error = Some(err);
-                            let Some(delay) = delay else {
-                                return RunnerExit::SecurityHalted;
-                            };
-                            if shutdown.load(Ordering::Acquire) {
-                                return RunnerExit::Shutdown;
-                            }
-                            self.wait_backoff_interruptible(delay, &mut dir_watcher, shutdown);
                         }
                     }
                 }
                 Err(err) => {
-                    if is_conflict_error(&err) {
-                        self.last_error = Some(err);
-                        self.exited_on_conflict = true;
-                        return RunnerExit::Shutdown;
+                    if let Some(exit) = self.handle_run_error(err, &mut dir_watcher, shutdown) {
+                        return exit;
                     }
-                    let delay = self.machine.on_error(&err);
-                    self.last_error = Some(err);
-                    let Some(delay) = delay else {
-                        return RunnerExit::SecurityHalted;
-                    };
-                    if shutdown.load(Ordering::Acquire) {
-                        return RunnerExit::Shutdown;
-                    }
-                    self.wait_backoff_interruptible(delay, &mut dir_watcher, shutdown);
                 }
             }
         }
@@ -482,6 +464,29 @@ impl<C: Clock> ProductDaemonRunner<C> {
         } else {
             RunnerExit::Shutdown
         }
+    }
+
+    fn handle_run_error(
+        &mut self,
+        err: CtlError,
+        watcher: &mut Option<DirWatcher>,
+        shutdown: &AtomicBool,
+    ) -> Option<RunnerExit> {
+        if is_conflict_error(&err) {
+            self.last_error = Some(err);
+            self.exited_on_conflict = true;
+            return Some(RunnerExit::Shutdown);
+        }
+        let delay = self.machine.on_error(&err);
+        self.last_error = Some(err);
+        let Some(delay) = delay else {
+            return Some(RunnerExit::SecurityHalted);
+        };
+        if shutdown.load(Ordering::Acquire) {
+            return Some(RunnerExit::Shutdown);
+        }
+        self.wait_backoff_interruptible(delay, watcher, shutdown);
+        None
     }
 
     fn sleep_interruptible(&self, total: Duration, shutdown: &AtomicBool) {

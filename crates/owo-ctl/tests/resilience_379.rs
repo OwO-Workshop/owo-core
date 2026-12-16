@@ -109,7 +109,7 @@ fn service_instance_lock_enforces_singleton_permissions_and_symlink_safety() -> 
         .ok_or("expected lock re-acquire after drop to succeed")?;
     drop(lock2);
 
-    // 4. Invalid service_id fails closed.
+    // 4. Invalid service_id and reserved "owod" (collides with .owod.lock) fail closed.
     assert!(matches!(
         ServiceInstanceLock::try_acquire(dir.path(), "../evil"),
         Err(CtlError::InvalidParams(_))
@@ -117,6 +117,14 @@ fn service_instance_lock_enforces_singleton_permissions_and_symlink_safety() -> 
     assert!(matches!(
         ServiceInstanceLock::try_acquire(dir.path(), "bad_underscore"),
         Err(CtlError::InvalidParams(_))
+    ));
+    assert!(matches!(
+        ServiceInstanceLock::try_acquire(dir.path(), "owod"),
+        Err(CtlError::InvalidParams(_))
+    ));
+    assert!(matches!(
+        ServiceInstanceLock::try_acquire_for_socket(Path::new("owod.sock"), "ptyd"),
+        Err(CtlError::InvalidPath { .. })
     ));
 
     // 5. Symlink lock file fails closed (`O_NOFOLLOW`).
@@ -173,6 +181,26 @@ fn product_daemon_runner_exits_cleanly_on_conflict_without_retrying() {
         runner.last_error(),
         Some(CtlError::Remote(obj)) if obj.code == ErrorCode::Conflict
     ));
+
+    // Also verify Conflict returned from `serve()` via `SessionExit::Error(Conflict)` exits cleanly.
+    let mut serve_attempts = 0usize;
+    let serve_exit = runner.run(
+        &shutdown,
+        || -> Result<(), CtlError> {
+            serve_attempts += 1;
+            Ok(())
+        },
+        |()| {
+            SessionExit::Error(CtlError::Remote(ErrorObject::new(
+                ErrorCode::Conflict,
+                "conflict during session",
+            )))
+        },
+    );
+    assert_eq!(serve_exit, RunnerExit::Shutdown);
+    assert!(runner.exited_on_conflict());
+    assert_eq!(serve_attempts, 1, "serve-phase conflict must never retry");
+    assert_eq!(clock.now_ms(), 10_000);
 }
 
 #[test]
@@ -263,11 +291,18 @@ fn sync_cursor_tracks_epoch_seq_lagged_and_resync_required() {
     assert!(cursor.needs_resync());
     assert_eq!(cursor.since_seq_for_epoch(Some(7)), None);
 
+    // Notifications arriving while `resync_required` is true must NOT advance `last_seen_seq`.
+    assert_eq!(
+        cursor.observe_notify("state.delta", Some(11), &p1),
+        SyncStep::ResyncRequired
+    );
+    assert_eq!(cursor.last_seen_seq(), Some(10));
+
     cursor.clear_resync();
     assert!(!cursor.needs_resync());
     assert_eq!(cursor.since_seq_for_epoch(Some(7)), Some(10));
 
-    // `resync_required: true` in notification params forces resync.
+    // `resync_required: true` in notification params forces resync without advancing `last_seen_seq`.
     let mut resync_params = Map::new();
     resync_params.insert("resync_required".into(), Value::Bool(true));
     assert_eq!(
@@ -275,6 +310,7 @@ fn sync_cursor_tracks_epoch_seq_lagged_and_resync_required() {
         SyncStep::ResyncRequired
     );
     assert!(cursor.needs_resync());
+    assert_eq!(cursor.last_seen_seq(), Some(10));
     cursor.clear_resync();
 
     // Reconnect on same epoch preserves `since_seq`; reconnect on new epoch resets and requires resync.
@@ -286,6 +322,32 @@ fn sync_cursor_tracks_epoch_seq_lagged_and_resync_required() {
     assert_eq!(cursor.last_seen_seq(), None);
     assert!(cursor.needs_resync());
     assert_eq!(cursor.since_seq_for_epoch(Some(8)), None);
+
+    // Epoch rollover via notify resets `last_seen_seq` to None (never advances on unapplied delta).
+    cursor.clear_resync();
+    let mut p8 = Map::new();
+    p8.insert("hub_epoch".into(), json!(8));
+    assert_eq!(cursor.observe_notify("state.delta", Some(3), &p8), SyncStep::Accepted);
+    let mut p9 = Map::new();
+    p9.insert("hub_epoch".into(), json!(9));
+    assert_eq!(
+        cursor.observe_notify("state.delta", Some(50), &p9),
+        SyncStep::ResyncRequired
+    );
+    assert_eq!(cursor.hub_epoch(), Some(9));
+    assert_eq!(cursor.last_seen_seq(), None);
+
+    // `(None -> Some(epoch))` reconnect with a prior epochless sequence must force resync.
+    let mut epochless = SyncCursor::new();
+    assert_eq!(
+        epochless.observe_notify("state.delta", Some(4), &Map::new()),
+        SyncStep::Accepted
+    );
+    assert_eq!(epochless.last_seen_seq(), Some(4));
+    assert_eq!(epochless.on_reconnect(Some(12)), SyncStep::ResyncRequired);
+    assert_eq!(epochless.hub_epoch(), Some(12));
+    assert_eq!(epochless.last_seen_seq(), None);
+    assert!(epochless.needs_resync());
 }
 
 #[test]
@@ -312,18 +374,30 @@ fn call_buffering_and_daemon_session_preserve_interleaved_startup_notifications(
             )
             .map_err(|e| e.to_string())?;
 
-        // Receive `service.register`, send an interleaved notification BEFORE replying.
-        let env = srv.recv_envelope().map_err(|e| e.to_string())?;
-        let req_id = match env {
-            Envelope::Req { id, method, .. } if method == "service.register" => id,
-            other => return Err(format!("expected service.register req, got {other:?}")),
+        // 1. Pre-register startup `config.get`: send an interleaved notification before replying.
+        let env1 = srv.recv_envelope().map_err(|e| e.to_string())?;
+        let req_id1 = match env1 {
+            Envelope::Req { id, method, .. } if method == "config.get" => id,
+            other => return Err(format!("expected config.get req, got {other:?}")),
         };
         let mut n1 = Map::new();
         n1.insert("hub_epoch".into(), json!(42));
         n1.insert("key".into(), json!("display.mode"));
         srv.send_notify("config.changed", Some(101), Some(1_000), n1)
             .map_err(|e| e.to_string())?;
+        srv.send_response_ok(req_id1, Map::new())
+            .map_err(|e| e.to_string())?;
 
+        // 2. `service.register`: send a lagged notify before replying.
+        let env2 = srv.recv_envelope().map_err(|e| e.to_string())?;
+        let req_id2 = match env2 {
+            Envelope::Req { id, method, .. } if method == "service.register" => id,
+            other => return Err(format!("expected service.register req, got {other:?}")),
+        };
+        let mut n2 = Map::new();
+        n2.insert("dropped".into(), json!(5));
+        srv.send_notify("event.lagged", Some(102), Some(1_001), n2)
+            .map_err(|e| e.to_string())?;
         let reg_res = RegisterResult {
             registered: true,
             service_id: "ptyd".to_owned(),
@@ -334,52 +408,68 @@ fn call_buffering_and_daemon_session_preserve_interleaved_startup_notifications(
         else {
             return Err("register result not object".into());
         };
-        srv.send_response_ok(req_id, reg_map)
+        srv.send_response_ok(req_id2, reg_map)
             .map_err(|e| e.to_string())?;
 
-        // Receive a follow-up `config.get`, send a lagged notify before replying.
-        let env2 = srv.recv_envelope().map_err(|e| e.to_string())?;
-        let req_id2 = match env2 {
-            Envelope::Req { id, method, .. } if method == "config.get" => id,
-            other => return Err(format!("expected config.get req, got {other:?}")),
+        // 3. Post-register RPC while a forwarded `service.call` (`Envelope::Req`) arrives first!
+        let env3 = srv.recv_envelope().map_err(|e| e.to_string())?;
+        let req_id3 = match env3 {
+            Envelope::Req { id, method, .. } if method == "state.get" => id,
+            other => return Err(format!("expected state.get req, got {other:?}")),
         };
-        let mut n2 = Map::new();
-        n2.insert("dropped".into(), json!(5));
-        srv.send_notify("event.lagged", Some(102), Some(1_001), n2)
+        let mut fwd_params = Map::new();
+        fwd_params.insert("action".into(), json!("ping"));
+        let _ = srv
+            .send_request("service.call", fwd_params)
             .map_err(|e| e.to_string())?;
-        srv.send_response_ok(req_id2, Map::new())
+        srv.send_response_ok(req_id3, Map::new())
             .map_err(|e| e.to_string())?;
         Ok(())
     });
 
     let hello = make_hello("ptyd");
     let reg = make_register("ptyd").with_build_commit("abc1234deadbeef");
-    let mut session = DaemonSession::connect_and_register(
+    let mut session = DaemonSession::connect(
         &sock,
         Duration::from_secs(2),
         &PeerAuthPolicy::default(),
         &hello,
-        &reg,
+        SyncCursor::new(),
     )?;
-
+    assert!(session.register.is_none());
     assert_eq!(session.hello.hub_epoch, Some(42));
-    assert_eq!(session.register.service_id, "ptyd");
     assert_eq!(session.cursor.hub_epoch(), Some(42));
-    assert_eq!(session.buffered_notifies.len(), 1);
 
-    // Follow-up startup call using `call_buffering` appends instead of dropping.
-    let _ = session
-        .client
-        .call_buffering("config.get", Map::new(), &mut session.buffered_notifies)?;
-    assert_eq!(session.buffered_notifies.len(), 2);
+    // Pre-register startup call buffers interleaved notification.
+    let _ = session.call_buffering("config.get", Map::new())?;
+    assert_eq!(session.buffered_frames.len(), 1);
+
+    // Register buffers lagged notification.
+    let reg_res = session.register(&reg)?;
+    assert_eq!(reg_res.service_id, "ptyd");
+    assert_eq!(session.buffered_frames.len(), 2);
+
+    // Post-register call buffers an interleaved forwarded `Envelope::Req` without failing!
+    let _ = session.call_buffering("state.get", Map::new())?;
+    assert_eq!(session.buffered_frames.len(), 3);
+    assert!(matches!(
+        &session.buffered_frames[2],
+        Envelope::Req { method, .. } if method == "service.call"
+    ));
 
     let steps: Vec<SyncStep> = session
-        .buffered_notifies
+        .buffered_frames
         .iter()
         .map(|env| session.cursor.observe_envelope(env))
         .collect();
-    assert_eq!(steps, vec![SyncStep::Accepted, SyncStep::ResyncRequired]);
+    assert_eq!(
+        steps,
+        vec![SyncStep::Accepted, SyncStep::ResyncRequired, SyncStep::Accepted]
+    );
     assert!(session.cursor.needs_resync());
+    let reclaimed = session.into_cursor();
+    assert_eq!(reclaimed.hub_epoch(), Some(42));
+    assert_eq!(reclaimed.last_seen_seq(), Some(101));
 
     server_thread
         .join()

@@ -203,14 +203,6 @@ fn run() -> Result<(), BuddyError> {
         Some(p) => p,
         None => resolve_socket_path()?,
     };
-    let Some(_instance_lock) =
-        ServiceInstanceLock::try_acquire_for_socket(&socket_path, BUDDY_SERVICE_ID)?
-    else {
-        eprintln!(
-            "owo-buddyd: another live instance already holds the singleton lock; exiting cleanly"
-        );
-        return Ok(());
-    };
 
     if cli.app_mode {
         #[cfg(target_os = "macos")]
@@ -231,6 +223,15 @@ fn run() -> Result<(), BuddyError> {
             ));
         }
     }
+
+    let Some(_instance_lock) =
+        ServiceInstanceLock::try_acquire_for_socket(&socket_path, BUDDY_SERVICE_ID)?
+    else {
+        eprintln!(
+            "owo-buddyd: another live instance already holds the singleton lock; exiting cleanly"
+        );
+        return Ok(());
+    };
 
     #[cfg(target_os = "macos")]
     let svc = BuddyService::new_live(cfg)?;

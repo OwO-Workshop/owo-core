@@ -1510,10 +1510,7 @@ impl MicrokernelHub {
         Ok(HubHealthSnapshot {
             service: "owod".to_owned(),
             version: env!("CARGO_PKG_VERSION").to_owned(),
-            build_commit: option_env!("OWO_BUILD_COMMIT")
-                .filter(|s| owo_ctl::is_valid_build_commit(s))
-                .or_else(owo_ctl::compiled_build_commit)
-                .map(str::to_owned),
+            build_commit: owo_ctl::compiled_build_commit().map(str::to_owned),
             hub_pid: std::process::id(),
             hub_epoch: self.hub_epoch(),
             boot_reconciling: self.registry.is_in_boot_reconcile(now_mono_ms),
@@ -1880,8 +1877,20 @@ impl MicrokernelHub {
                         return Ok(out);
                     }
                 }
-                let spec = resolve_launchable_spec(&self.registry, &parsed.service_id)?;
                 let now_mono = self.clock.now_ms();
+                if self.registry.is_in_boot_reconcile(now_mono) {
+                    let remaining = self
+                        .registry
+                        .boot_reconcile_remaining_ms(now_mono)
+                        .max(50);
+                    return Err(unavailable_service_error(
+                        &parsed.service_id,
+                        "boot_reconciling",
+                        Some(remaining),
+                        true,
+                    ));
+                }
+                let spec = resolve_launchable_spec(&self.registry, &parsed.service_id)?;
                 self.mark_supervisor_started(&parsed.service_id, now_mono);
                 let outcome = self
                     .launcher

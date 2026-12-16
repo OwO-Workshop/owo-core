@@ -216,7 +216,7 @@ impl<S: Read + Write> CtlClient<S> {
                 "hello params did not serialize to object".into(),
             ));
         };
-        let result_map = self.call_raw("hello", params)?;
+        let result_map = self.call_raw("hello", params, None)?;
         let res: HelloResult = serde_json::from_value(Value::Object(result_map))
             .map_err(|err| CtlError::InvalidFrame(format!("invalid hello result: {err}")))?;
         res.validate()?;
@@ -416,7 +416,7 @@ impl<S: Read + Write> CtlClient<S> {
 
     /// Performs a synchronous request-response call after `hello` has completed, discarding
     /// interleaved notifications. Use [`Self::call_buffering`] during startup/subscribe flows to
-    /// preserve every notification.
+    /// preserve every inbound notification or forwarded request.
     pub fn call(
         &mut self,
         method: &str,
@@ -425,36 +425,29 @@ impl<S: Read + Write> CtlClient<S> {
         if !self.handshaken {
             return Err(CtlError::HandshakeRequired);
         }
-        self.call_raw_inner(method, params, None)
+        self.call_raw(method, params, None)
     }
 
     /// Performs a synchronous request-response call after `hello` has completed while buffering
-    /// every interleaved [`Envelope::Notify`] frame into `buffered_notifies` instead of dropping it.
+    /// every interleaved inbound [`Envelope::Notify`] and [`Envelope::Req`] frame into
+    /// `buffered_frames` instead of dropping or rejecting it.
     pub fn call_buffering(
         &mut self,
         method: &str,
         params: Map<String, Value>,
-        buffered_notifies: &mut Vec<Envelope>,
+        buffered_frames: &mut Vec<Envelope>,
     ) -> Result<Map<String, Value>, CtlError> {
         if !self.handshaken {
             return Err(CtlError::HandshakeRequired);
         }
-        self.call_raw_inner(method, params, Some(buffered_notifies))
+        self.call_raw(method, params, Some(buffered_frames))
     }
 
     fn call_raw(
         &mut self,
         method: &str,
         params: Map<String, Value>,
-    ) -> Result<Map<String, Value>, CtlError> {
-        self.call_raw_inner(method, params, None)
-    }
-
-    fn call_raw_inner(
-        &mut self,
-        method: &str,
-        params: Map<String, Value>,
-        mut buffered_notifies: Option<&mut Vec<Envelope>>,
+        mut buffered_frames: Option<&mut Vec<Envelope>>,
     ) -> Result<Map<String, Value>, CtlError> {
         const MAX_INTERLEAVED_ENVELOPES: usize = 1024;
         let id = self.send_request(method, params)?;
@@ -466,7 +459,12 @@ impl<S: Read + Write> CtlClient<S> {
                 }
                 Envelope::Ping { ts_ms } => self.send_pong(ts_ms)?,
                 env @ Envelope::Notify { .. } if self.handshaken => {
-                    if let Some(buf) = buffered_notifies.as_deref_mut() {
+                    if let Some(buf) = buffered_frames.as_deref_mut() {
+                        buf.push(env);
+                    }
+                }
+                env @ Envelope::Req { .. } if self.handshaken && buffered_frames.is_some() => {
+                    if let Some(buf) = buffered_frames.as_deref_mut() {
                         buf.push(env);
                     }
                 }
@@ -478,7 +476,7 @@ impl<S: Read + Write> CtlClient<S> {
             }
         }
         Err(CtlError::InvalidFrame(format!(
-            "exceeded {MAX_INTERLEAVED_ENVELOPES} interleaved notifications while awaiting response for id {id}"
+            "exceeded {MAX_INTERLEAVED_ENVELOPES} interleaved envelopes while awaiting response for id {id}"
         )))
     }
 }
@@ -543,11 +541,6 @@ impl SyncCursor {
         self.resync_required
     }
 
-    /// Explicitly marks the cursor as requiring a full snapshot resync.
-    pub fn mark_resync_required(&mut self) {
-        self.resync_required = true;
-    }
-
     /// Clears `resync_required` after the caller completes a full snapshot resync.
     pub fn clear_resync(&mut self) {
         self.resync_required = false;
@@ -555,33 +548,27 @@ impl SyncCursor {
 
     /// Reconciles the cursor against a new `hello.hub_epoch` after reconnecting.
     ///
-    /// Preserves `last_seen_seq` on a matching non-zero epoch so `since_seq` replay stays intact;
-    /// resets `last_seen_seq` and flags [`SyncStep::ResyncRequired`] on any epoch change or missing
-    /// epoch.
+    /// Preserves `last_seen_seq` only on a matching non-zero epoch (or when adopting an initial
+    /// epoch with no prior sequence); resets `last_seen_seq` and flags [`SyncStep::ResyncRequired`]
+    /// on any epoch change, missing epoch, or `(None -> Some)` transition with a prior sequence.
     pub fn on_reconnect(&mut self, new_hub_epoch: Option<u64>) -> SyncStep {
         let valid_new = new_hub_epoch.filter(|&e| e > 0);
         match (self.hub_epoch, valid_new) {
-            (Some(prev), Some(next)) if prev == next => {
-                if self.resync_required {
-                    SyncStep::ResyncRequired
-                } else {
-                    SyncStep::Accepted
-                }
-            }
-            (None, Some(next)) => {
+            (Some(prev), Some(next)) if prev == next => {}
+            (None, Some(next)) if self.last_seen_seq.is_none() => {
                 self.hub_epoch = Some(next);
-                if self.resync_required {
-                    SyncStep::ResyncRequired
-                } else {
-                    SyncStep::Accepted
-                }
             }
             (_, next) => {
                 self.hub_epoch = next;
                 self.last_seen_seq = None;
                 self.resync_required = true;
-                SyncStep::ResyncRequired
+                return SyncStep::ResyncRequired;
             }
+        }
+        if self.resync_required {
+            SyncStep::ResyncRequired
+        } else {
+            SyncStep::Accepted
         }
     }
 
@@ -599,7 +586,8 @@ impl SyncCursor {
     }
 
     /// Evaluates an incoming notification (`method`, `seq`, `params`) against epoch/seq state and
-    /// `*.lagged` / `resync_required` indicators.
+    /// `*.lagged` / `resync_required` indicators. Never advances `last_seen_seq` when returning
+    /// [`SyncStep::ResyncRequired`].
     pub fn observe_notify(
         &mut self,
         method: &str,
@@ -623,7 +611,7 @@ impl SyncCursor {
             match self.hub_epoch {
                 Some(expected) if expected != ev_epoch => {
                     self.hub_epoch = Some(ev_epoch);
-                    self.last_seen_seq = seq.filter(|&s| s > 0);
+                    self.last_seen_seq = None;
                     self.resync_required = true;
                     return SyncStep::ResyncRequired;
                 }
@@ -632,6 +620,10 @@ impl SyncCursor {
                 }
                 Some(_) => {}
             }
+        }
+
+        if self.resync_required {
+            return SyncStep::ResyncRequired;
         }
 
         if let Some(s) = seq {
@@ -646,11 +638,7 @@ impl SyncCursor {
             self.last_seen_seq = Some(s);
         }
 
-        if self.resync_required {
-            SyncStep::ResyncRequired
-        } else {
-            SyncStep::Accepted
-        }
+        SyncStep::Accepted
     }
 
     /// Convenience wrapper over [`Self::observe_notify`] for a decoded [`Envelope`].
@@ -667,19 +655,38 @@ impl SyncCursor {
     }
 }
 
-/// Connected, handshaken, and registered product daemon session carrying its [`SyncCursor`] and
-/// any notifications buffered during startup calls (`service.register`, etc.).
+/// Connected, handshaken product daemon session carrying its owned [`SyncCursor`], optional
+/// [`RegisterResult`], and any inbound frames buffered during startup RPCs.
+///
+/// Daemons with pre-register subscriptions (`config.get`, `state.watch`, `events.subscribe`)
+/// should use [`Self::connect`] -> [`Self::call_buffering`] -> [`Self::register`], then reclaim
+/// the updated cursor via [`Self::into_cursor`] on disconnect. Daemons with no pre-register RPCs
+/// may use [`Self::connect_and_register`].
 pub struct DaemonSession<S = UnixStream> {
     pub client: CtlClient<S>,
     pub hello: HelloResult,
-    pub register: RegisterResult,
+    pub register: Option<RegisterResult>,
     pub cursor: SyncCursor,
-    pub buffered_notifies: Vec<Envelope>,
+    pub buffered_frames: Vec<Envelope>,
 }
 
 impl DaemonSession<UnixStream> {
-    /// Connects to `socket_path` with `policy`, executes `hello` + `service.register` while
-    /// buffering any interleaved notifications, and returns an initialized [`DaemonSession`].
+    /// Connects to `socket_path` with `policy`, executes `hello`, and reconciles `cursor` against
+    /// the hub's advertised `hub_epoch`. Caller may run startup RPCs via [`Self::call_buffering`]
+    /// before calling [`Self::register`].
+    pub fn connect(
+        socket_path: &Path,
+        timeout: Duration,
+        policy: &PeerAuthPolicy,
+        hello: &HelloParams,
+        cursor: SyncCursor,
+    ) -> Result<Self, CtlError> {
+        let client = CtlClient::connect_with_policy(socket_path, timeout, policy)?;
+        Self::handshake(client, hello, cursor)
+    }
+
+    /// Convenience helper for daemons with no pre-register RPCs: connects, performs `hello`, and
+    /// immediately calls `service.register` while buffering any interleaved inbound frames.
     pub fn connect_and_register(
         socket_path: &Path,
         timeout: Duration,
@@ -687,48 +694,47 @@ impl DaemonSession<UnixStream> {
         hello: &HelloParams,
         register: &RegisterParams,
     ) -> Result<Self, CtlError> {
-        let client = CtlClient::connect_with_policy(socket_path, timeout, policy)?;
-        Self::handshake_and_register(client, hello, register)
-    }
-
-    /// Reconnect variant that reconciles an existing [`SyncCursor`] across reconnects.
-    pub fn connect_and_register_with_cursor(
-        socket_path: &Path,
-        timeout: Duration,
-        policy: &PeerAuthPolicy,
-        hello: &HelloParams,
-        register: &RegisterParams,
-        prior_cursor: &mut SyncCursor,
-    ) -> Result<Self, CtlError> {
-        let client = CtlClient::connect_with_policy(socket_path, timeout, policy)?;
-        Self::handshake_and_register_with_cursor(client, hello, register, prior_cursor)
+        register.validate()?;
+        let mut session =
+            Self::connect(socket_path, timeout, policy, hello, SyncCursor::new())?;
+        let _ = session.register(register)?;
+        Ok(session)
     }
 }
 
 impl<S: Read + Write> DaemonSession<S> {
-    /// Performs `hello` and `service.register` on an already-connected [`CtlClient`] without
-    /// dropping interleaved notifications.
-    pub fn handshake_and_register(
-        client: CtlClient<S>,
-        hello: &HelloParams,
-        register: &RegisterParams,
-    ) -> Result<Self, CtlError> {
-        let mut fresh = SyncCursor::new();
-        Self::handshake_and_register_with_cursor(client, hello, register, &mut fresh)
-    }
-
-    /// Performs `hello` and `service.register` while reconciling `prior_cursor` against the hub's
-    /// advertised `hub_epoch`.
-    pub fn handshake_and_register_with_cursor(
+    /// Performs `hello` on an already-connected [`CtlClient`] and reconciles `cursor`.
+    pub fn handshake(
         mut client: CtlClient<S>,
         hello: &HelloParams,
-        register: &RegisterParams,
-        prior_cursor: &mut SyncCursor,
+        mut cursor: SyncCursor,
     ) -> Result<Self, CtlError> {
-        register.validate()?;
         let hello_res = client.handshake(hello)?;
-        let _ = prior_cursor.on_reconnect(hello_res.hub_epoch);
+        let _ = cursor.on_reconnect(hello_res.hub_epoch);
+        Ok(Self {
+            client,
+            hello: hello_res,
+            register: None,
+            cursor,
+            buffered_frames: Vec::new(),
+        })
+    }
 
+    /// Runs a synchronous startup RPC while buffering any interleaved inbound notifications or
+    /// forwarded requests into [`Self::buffered_frames`].
+    pub fn call_buffering(
+        &mut self,
+        method: &str,
+        params: Map<String, Value>,
+    ) -> Result<Map<String, Value>, CtlError> {
+        self.client
+            .call_buffering(method, params, &mut self.buffered_frames)
+    }
+
+    /// Registers this daemon with `owod` (`service.register`), buffering any interleaved inbound
+    /// frames into [`Self::buffered_frames`].
+    pub fn register(&mut self, register: &RegisterParams) -> Result<&RegisterResult, CtlError> {
+        register.validate()?;
         let reg_val = serde_json::to_value(register)
             .map_err(|err| CtlError::InvalidFrame(format!("serialize register: {err}")))?;
         let Value::Object(reg_map) = reg_val else {
@@ -736,19 +742,15 @@ impl<S: Read + Write> DaemonSession<S> {
                 "register params did not serialize to object".into(),
             ));
         };
-
-        let mut buffered_notifies = Vec::new();
-        let reg_res_map =
-            client.call_buffering("service.register", reg_map, &mut buffered_notifies)?;
+        let reg_res_map = self.call_buffering("service.register", reg_map)?;
         let reg_res: RegisterResult = serde_json::from_value(Value::Object(reg_res_map))
             .map_err(|err| CtlError::InvalidFrame(format!("invalid register result: {err}")))?;
+        Ok(self.register.insert(reg_res))
+    }
 
-        Ok(Self {
-            client,
-            hello: hello_res,
-            register: reg_res,
-            cursor: prior_cursor.clone(),
-            buffered_notifies,
-        })
+    /// Consumes the session and returns its up-to-date [`SyncCursor`] for the next reconnect.
+    #[must_use]
+    pub fn into_cursor(self) -> SyncCursor {
+        self.cursor
     }
 }

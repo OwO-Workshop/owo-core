@@ -143,6 +143,13 @@ fn run_serve(socket_path: Option<PathBuf>, data_dir: Option<PathBuf>) -> Result<
                 daemon.stop();
                 return Ok(());
             }
+            if daemon
+                .last_error()
+                .is_some_and(|err| err.contains("CONFLICT"))
+            {
+                daemon.stop();
+                return Ok(());
+            }
             daemon.stop();
             return Err("owod reconnect worker exited unexpectedly".to_owned());
         }

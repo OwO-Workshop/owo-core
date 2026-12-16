@@ -21,9 +21,9 @@ use owo_ctl::{
 };
 use owod::hub::{
     ComponentLauncher, HubConfig, HubHealthSnapshot, HubServer, LaunchFailure, LaunchOutcome,
-    MicrokernelHub,
+    MicrokernelHub, SessionContext,
 };
-use owod::registry::{app_bundle_dirs_from, ComponentLaunchSpec};
+use owod::registry::{app_bundle_dirs_from, ComponentLaunchSpec, OwnerIdentity};
 use serde_json::{Map, Value, json};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -159,15 +159,19 @@ fn hung_eviction_disconnects_peer_socket_and_fails_waiters() -> TestResult {
 
     let mut cfg = HubConfig::in_dir(dir.path());
     cfg.boot_reconcile_window_ms = 0;
-    cfg.hung_eviction_ms = 120;
+    cfg.hung_eviction_ms = 250;
     let hub = MicrokernelHub::open(cfg)?;
     let mut server = HubServer::bind(&sock, hub)?;
 
     let mut hung_svc = connect_client(&sock, PeerRole::Product, "hung-svc", Some("hungsvc"))?;
     register_service_with_commit(&mut hung_svc, "hungsvc", "2.1.0", Some("cafe1234"))?;
 
-    // 1. First call times out (`150ms`), which arms on-demand `begin_health_probe` on `hungsvc`.
+    // Pre-connect both callers so caller2's `service.call` enters `pending` before `hung_eviction_ms`
+    // fires, guaranteeing `fail_all_waiters(..., "evicted")` is exercised deterministically.
     let mut caller1 = connect_client(&sock, PeerRole::Client, "caller-1", None)?;
+    let mut caller2 = connect_client(&sock, PeerRole::Client, "caller-2", None)?;
+
+    // 1. First call times out (`150ms`), which arms on-demand `begin_health_probe` on `hungsvc`.
     let mut probe_params = Map::new();
     probe_params.insert("service_id".into(), json!("hungsvc"));
     probe_params.insert("action".into(), json!("ping"));
@@ -181,30 +185,31 @@ fn hung_eviction_disconnects_peer_socket_and_fails_waiters() -> TestResult {
     }
 
     // 2. Second caller sends an in-flight call while the probe is pending; `hung_eviction_ms`
-    // (`120ms`) fires well before its `2_000ms` timeout and fails it with `Unavailable`.
-    let sock_for_caller = sock.clone();
-    let caller_thread = thread::spawn(move || -> Result<ErrorCode, String> {
-        let mut caller = connect_client(&sock_for_caller, PeerRole::Client, "caller-2", None)
-            .map_err(|e| e.to_string())?;
+    // (`250ms`) fires well before its `2_000ms` timeout and fails it via `fail_all_waiters`.
+    let caller_thread = thread::spawn(move || -> Result<(ErrorCode, String), String> {
         let mut params = Map::new();
         params.insert("service_id".into(), json!("hungsvc"));
         params.insert("action".into(), json!("ping"));
         params.insert("arguments".into(), json!({}));
         params.insert("timeout_ms".into(), json!(2_000));
-        match caller.call("service.call", params) {
-            Err(CtlError::Remote(obj)) => Ok(obj.code),
+        match caller2.call("service.call", params) {
+            Err(CtlError::Remote(obj)) => Ok((obj.code, obj.message)),
             other => Err(format!(
                 "expected Remote error on hung eviction, got {other:?}"
             )),
         }
     });
 
-    // Wait for second caller's request to fail via eviction (`Unavailable`), well before 2s timeout.
-    let caller_code = caller_thread
+    // Wait for second caller's request to fail via eviction (`Unavailable` + `"evicted"`).
+    let (caller_code, caller_msg) = caller_thread
         .join()
         .map_err(|_| "caller thread panicked")?
         .map_err(|e| format!("caller error: {e}"))?;
     assert_eq!(caller_code, ErrorCode::Unavailable);
+    assert!(
+        caller_msg.contains("evicted"),
+        "expected evicted waiter message, got '{caller_msg}'"
+    );
 
     // Crucial #379 invariant: `owod` MUST have disconnected the hung peer socket (not leaked it).
     // Drain any queued forwarded request frames and verify EOF / peer close arrives promptly.
@@ -292,6 +297,47 @@ fn service_start_during_boot_reconcile_returns_retryable_boot_reconciling() -> T
     }
 
     server.stop();
+
+    // Direct `MicrokernelHub::dispatch_request("service.start")` must enforce the exact same
+    // retryable `boot_reconciling` gate as `ReactorRuntime::handle_live_service_start`.
+    let mut direct_cfg = HubConfig::in_dir(dir.path());
+    direct_cfg.boot_reconcile_window_ms = 60_000;
+    let mut direct_hub = MicrokernelHub::open(direct_cfg)?.with_launcher(Arc::new(NoopLauncher));
+    let mut ctx = SessionContext {
+        session_id: "ses_direct_boot".into(),
+        client_id: "cli".into(),
+        subscriber_id: 1,
+        role: PeerRole::Client,
+        service_id: None,
+        owner: OwnerIdentity::new(std::process::id() as i32, 1),
+        direct_local_socket: true,
+        negotiated_features: Vec::new(),
+        peer_code_signing: None,
+        protocol_version: None,
+        negotiated_protocol_version: None,
+        protocol_compat: None,
+    };
+    let mut direct_params = Map::new();
+    direct_params.insert("service_id".into(), json!("testsvc"));
+    match direct_hub.dispatch_request(&mut ctx, "service.start", direct_params) {
+        Err(CtlError::Remote(obj)) => {
+            assert_eq!(obj.code, ErrorCode::Unavailable);
+            assert!(obj.retryable);
+            assert_eq!(
+                obj.data
+                    .as_ref()
+                    .and_then(|d| d.get("reason"))
+                    .and_then(Value::as_str),
+                Some("boot_reconciling")
+            );
+        }
+        other => {
+            return Err(format!(
+                "expected direct dispatch_request boot_reconciling error, got {other:?}"
+            )
+            .into());
+        }
+    }
     Ok(())
 }
 

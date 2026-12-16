@@ -532,7 +532,7 @@ impl ServiceInstanceLock {
     /// - `Ok(None)` when another live instance already holds the lock (caller should exit `0`).
     /// - `Err(_)` on invalid `service_id`, symlink, insecure ownership/permissions, or I/O failure.
     pub fn try_acquire(run_dir: &Path, service_id: &str) -> Result<Option<Self>, CtlError> {
-        if !is_valid_service_id(service_id) {
+        if !is_valid_service_id(service_id) || service_id == "owod" {
             return Err(CtlError::InvalidParams(format!(
                 "invalid service_id '{service_id}' for instance lock"
             )));
@@ -555,10 +555,13 @@ impl ServiceInstanceLock {
         service_id: &str,
     ) -> Result<Option<Self>, CtlError> {
         validate_socket_path(socket_path)?;
-        let run_dir = socket_path.parent().ok_or_else(|| CtlError::InvalidPath {
-            path: socket_path.display().to_string(),
-            reason: "socket path has no parent directory".into(),
-        })?;
+        let run_dir = socket_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .ok_or_else(|| CtlError::InvalidPath {
+                path: socket_path.display().to_string(),
+                reason: "socket path has no parent directory".into(),
+            })?;
         Self::try_acquire(run_dir, service_id)
     }
 
