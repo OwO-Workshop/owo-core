@@ -4913,6 +4913,15 @@ impl ReactorRuntime {
 
         self.enqueue_bytes(target_token, forwarded.wire_frame);
 
+        // Skip RPC journaling for high-frequency bulk display blits/uploads so 3–60 fps rendering
+        // never floods `owo-log.db` / `logs_fts` or triggers constant `state.checkpoint` rows.
+        // shortcut: hard-codes hw draw/asset_upload, upgrade to manifest-declared no-journal flag when another service emits high-rate frames.
+        if forwarded.routing.service_id == "hw"
+            && matches!(forwarded.routing.action.as_str(), "draw" | "asset_upload")
+        {
+            return;
+        }
+
         // Journal the dispatched `service.call` non-blockingly after enqueuing the wire frame
         // so the HFT forwarding hot path incurs zero added latency before target delivery.
         let mut call_params = Map::new();
