@@ -4,11 +4,13 @@
 
 use std::collections::VecDeque;
 use std::ffi::CString;
+use std::fmt;
 use std::fs;
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use owo_ctl::{wait_ready, DrawCmd, PollInterest};
@@ -76,6 +78,206 @@ pub const MAX_HID_REPORT_QUEUE: usize = 128;
 
 /// Minimum interval between IOKit USB CDC (`VID 0x303A`) auto-open probes when disconnected.
 pub const USB_CDC_PROBE_INTERVAL_MS: u64 = 500;
+
+/// macOS IOKit `kIOReturnNotPermitted` (`0xE000_02E2`).
+pub const K_IO_RETURN_NOT_PERMITTED: i32 = 0xE000_02E2_u32 as i32;
+
+/// Canonical permission identifier published in `hw:permissions` and `hw.request_permission`.
+pub const INPUT_MONITORING_PERMISSION_ID: &str = "input_monitoring";
+
+/// macOS System Settings deep-link URL for Privacy & Security -> Input Monitoring.
+pub const INPUT_MONITORING_SETTINGS_URL: &str =
+    "x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent";
+
+/// macOS `IOHIDCheckAccess(kIOHIDRequestTypeListenEvent)` access state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InputMonitoringAccess {
+    /// `kIOHIDAccessTypeGranted` (`0`).
+    Granted,
+    /// `kIOHIDAccessTypeDenied` (`1`).
+    Denied,
+    /// `kIOHIDAccessTypeUnknown` (`2`) — not yet prompted (`can_prompt == true`).
+    Unknown,
+}
+
+impl InputMonitoringAccess {
+    /// Converts a raw macOS `IOHIDAccessType` integer (`0=Granted, 1=Denied, 2=Unknown`).
+    #[must_use]
+    pub const fn from_iokit_access_type(raw: u32) -> Self {
+        match raw {
+            0 => Self::Granted,
+            1 => Self::Denied,
+            _ => Self::Unknown,
+        }
+    }
+}
+
+/// Typed error returned when opening macOS `IOHIDManager` for `OwO Pad` (`VID 0x1209`, `0xFF60`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HidOpenError {
+    /// `IOHIDManagerOpen` returned `kIOReturnNotPermitted` (`0xE000_02E2`) or
+    /// `IOHIDCheckAccess(kIOHIDRequestTypeListenEvent)` reported `Denied`.
+    InputMonitoringDenied,
+    /// `IOHIDCheckAccess(kIOHIDRequestTypeListenEvent)` reported `Unknown`; opening was deferred
+    /// to avoid triggering unsolicited TCC dialogs at daemon startup or in headless tests.
+    InputMonitoringNotDetermined,
+    /// `IOHIDManagerOpen` failed with another non-zero `IOReturn`.
+    OpenFailed { io_return: i32 },
+    /// CoreFoundation matching dictionary or manager initialization failed before open.
+    CoreFoundationInitFailed,
+}
+
+impl fmt::Display for HidOpenError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InputMonitoringDenied => write!(
+                f,
+                "macOS Input Monitoring permission denied (kIOReturnNotPermitted 0xE00002E2)"
+            ),
+            Self::InputMonitoringNotDetermined => {
+                write!(f, "macOS Input Monitoring permission not yet determined")
+            }
+            Self::OpenFailed { io_return } => {
+                write!(f, "IOHIDManagerOpen failed (IOReturn 0x{:08X})", *io_return as u32)
+            }
+            Self::CoreFoundationInitFailed => {
+                write!(f, "CoreFoundation IOHIDManager initialization failed")
+            }
+        }
+    }
+}
+
+impl std::error::Error for HidOpenError {}
+
+/// Classifies a non-zero `IOHIDManagerOpen` `IOReturn` without discarding `kIOReturnNotPermitted`.
+#[must_use]
+pub const fn classify_hid_open_return(io_return: i32) -> HidOpenError {
+    if io_return == K_IO_RETURN_NOT_PERMITTED {
+        HidOpenError::InputMonitoringDenied
+    } else {
+        HidOpenError::OpenFailed { io_return }
+    }
+}
+
+/// Injectable seam for macOS Input Monitoring TCC checks, prompts, and System Settings deep-links.
+///
+/// Production `RealUsb` mode uses [`SystemPermissionBackend`]; headless CI and tests inject a fake
+/// backend so zero real macOS TCC popups or System Settings windows ever trigger during tests.
+pub trait PermissionBackend: Send + Sync {
+    /// Checks `IOHIDCheckAccess(kIOHIDRequestTypeListenEvent)`.
+    fn check_input_monitoring(&self) -> InputMonitoringAccess;
+
+    /// Calls `IOHIDRequestAccess(kIOHIDRequestTypeListenEvent)`.
+    fn request_input_monitoring(&self) -> bool;
+
+    /// Returns `true` when running in a local interactive macOS Aqua console session.
+    fn is_local_aqua_session(&self) -> bool;
+
+    /// Opens the macOS System Settings Input Monitoring pane (`Privacy_ListenEvent`) if running in
+    /// a local Aqua session. Returns `Ok(true)` if launched, `Ok(false)` if skipped.
+    fn open_settings_url(&self, url: &str) -> Result<bool, HwError>;
+}
+
+fn has_ssh_env() -> bool {
+    ["SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY"]
+        .into_iter()
+        .any(|key| std::env::var_os(key).is_some_and(|val| !val.is_empty()))
+}
+
+/// Production macOS TCC backend backed by IOKit `IOHIDCheckAccess` / `IOHIDRequestAccess`
+/// and Aqua-session-gated `/usr/bin/open`.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct SystemPermissionBackend;
+
+impl PermissionBackend for SystemPermissionBackend {
+    fn check_input_monitoring(&self) -> InputMonitoringAccess {
+        #[cfg(target_os = "macos")]
+        {
+            macos_iokit::check_input_monitoring_access()
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            InputMonitoringAccess::Granted
+        }
+    }
+
+    fn request_input_monitoring(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            macos_iokit::request_input_monitoring_access()
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            true
+        }
+    }
+
+    fn is_local_aqua_session(&self) -> bool {
+        if has_ssh_env() {
+            return false;
+        }
+        #[cfg(target_os = "macos")]
+        {
+            macos_iokit::is_on_console_aqua_session()
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            false
+        }
+    }
+
+    fn open_settings_url(&self, url: &str) -> Result<bool, HwError> {
+        if url != INPUT_MONITORING_SETTINGS_URL {
+            return Err(HwError::InvalidParams(format!(
+                "unsupported settings_url '{url}' (expected {INPUT_MONITORING_SETTINGS_URL})"
+            )));
+        }
+        if !self.is_local_aqua_session() {
+            return Ok(false);
+        }
+        let status = std::process::Command::new("/usr/bin/open")
+            .arg(url)
+            .status()
+            .map_err(HwError::Io)?;
+        Ok(status.success())
+    }
+}
+
+/// No-TCC permission backend for virtual/headless adapters so CI never touches macOS TCC.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct AlwaysGrantedPermissionBackend;
+
+impl PermissionBackend for AlwaysGrantedPermissionBackend {
+    fn check_input_monitoring(&self) -> InputMonitoringAccess {
+        InputMonitoringAccess::Granted
+    }
+
+    fn request_input_monitoring(&self) -> bool {
+        true
+    }
+
+    fn is_local_aqua_session(&self) -> bool {
+        false
+    }
+
+    fn open_settings_url(&self, url: &str) -> Result<bool, HwError> {
+        if url != INPUT_MONITORING_SETTINGS_URL {
+            return Err(HwError::InvalidParams(format!(
+                "unsupported settings_url '{url}' (expected {INPUT_MONITORING_SETTINGS_URL})"
+            )));
+        }
+        Ok(false)
+    }
+}
+
+/// Open HID manager session abstraction behind [`RealUsbPadTransport`].
+pub trait HidManagerSession: Send {
+    fn pump(&mut self);
+    fn is_connected(&self) -> bool;
+    fn write_output_report(&mut self, report: &[u8; RAW_HID_REPORT_LEN]) -> Result<(), HwError>;
+    fn read_report(&mut self) -> Option<[u8; RAW_HID_REPORT_LEN]>;
+}
 
 // ---------------------------------------------------------------------------
 // Actor 1: Standalone `OwO Pad` (`VID 0x1209`, Raw HID `0xFF60` + Heartbeat)
@@ -367,6 +569,23 @@ pub trait PadTransport: Send {
             "inject_key_report is only supported on virtual pad transports".into(),
         ))
     }
+    /// Returns the most recent typed HID open error, if opening the HID manager failed.
+    fn open_error(&self) -> Option<HidOpenError> {
+        None
+    }
+    /// Returns `true` when the underlying HID manager is open (or virtual).
+    fn is_hid_open(&self) -> bool {
+        self.is_connected()
+    }
+    /// Returns `true` when TCC reports granted yet `IOHIDManagerOpen` still returns
+    /// `kIOReturnNotPermitted`, meaning macOS requires restarting the daemon.
+    fn requires_restart(&self) -> bool {
+        false
+    }
+    /// Re-attempts opening the underlying HID manager after permission grant.
+    fn try_reopen(&mut self) -> Result<bool, HidOpenError> {
+        Ok(self.is_hid_open())
+    }
 }
 
 fn enqueue_hid_report(queue: &mut VecDeque<[u8; RAW_HID_REPORT_LEN]>, raw: &[u8]) -> bool {
@@ -380,22 +599,44 @@ fn enqueue_hid_report(queue: &mut VecDeque<[u8; RAW_HID_REPORT_LEN]>, raw: &[u8]
     true
 }
 
+type HidOpener =
+    Box<dyn FnMut(u16, u16) -> Result<Box<dyn HidManagerSession>, HidOpenError> + Send>;
+
+fn default_hid_opener() -> HidOpener {
+    Box::new(|vid, usage_page| {
+        #[cfg(target_os = "macos")]
+        {
+            macos_iokit::MacOsHidManager::open(vid, usage_page)
+                .map(|mgr| Box::new(mgr) as Box<dyn HidManagerSession>)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (vid, usage_page);
+            Err(HidOpenError::OpenFailed { io_return: -1 })
+        }
+    })
+}
+
 /// Adapter 1 real macOS IOKit `IOHIDManager` USB HID transport for `OwO Pad`
 /// (`VID 0x1209`, Usage Page `0xFF60`).
 ///
-/// Degrades cleanly to offline whenever no matching physical `OwO Pad` is attached or when
-/// running on non-macOS hosts.
+/// Checks macOS Input Monitoring TCC state before opening, preserves `kIOReturnNotPermitted`
+/// as [`HidOpenError::InputMonitoringDenied`], and supports live [`Self::try_reopen`] after grant.
 pub struct RealUsbPadTransport {
-    #[cfg(target_os = "macos")]
-    hid: Option<macos_iokit::MacOsHidManager>,
-    #[cfg(not(target_os = "macos"))]
-    connected: bool,
+    hid: Option<Box<dyn HidManagerSession>>,
+    permissions: Arc<dyn PermissionBackend>,
+    opener: HidOpener,
+    last_open_error: Option<HidOpenError>,
+    requires_restart: bool,
 }
 
 impl std::fmt::Debug for RealUsbPadTransport {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("RealUsbPadTransport")
+            .field("hid_open", &self.hid.is_some())
             .field("connected", &self.is_connected())
+            .field("last_open_error", &self.last_open_error)
+            .field("requires_restart", &self.requires_restart)
             .finish()
     }
 }
@@ -407,19 +648,93 @@ impl Default for RealUsbPadTransport {
 }
 
 impl RealUsbPadTransport {
-    /// Creates an Adapter 1 `OwO Pad` transport and opens a non-blocking macOS `IOHIDManager`
-    /// filtered to `VID 0x1209` + Usage Page `0xFF60`.
+    /// Creates an Adapter 1 `OwO Pad` transport using the system macOS TCC permission backend.
     #[must_use]
     pub fn new() -> Self {
-        #[cfg(target_os = "macos")]
-        {
-            Self {
-                hid: macos_iokit::MacOsHidManager::open(USB_VID_OWO_PAD, RAW_HID_USAGE_PAGE),
-            }
+        Self::with_permissions(Arc::new(SystemPermissionBackend))
+    }
+
+    /// Creates an Adapter 1 `OwO Pad` transport with a shared [`PermissionBackend`].
+    #[must_use]
+    pub fn with_permissions(permissions: Arc<dyn PermissionBackend>) -> Self {
+        Self::with_backend(permissions, default_hid_opener())
+    }
+
+    /// Creates an Adapter 1 `OwO Pad` transport with injectable [`PermissionBackend`] and HID
+    /// opener seam so tests never touch real macOS TCC or physical USB hardware.
+    #[must_use]
+    pub fn with_backend<F>(permissions: Arc<dyn PermissionBackend>, opener: F) -> Self
+    where
+        F: FnMut(u16, u16) -> Result<Box<dyn HidManagerSession>, HidOpenError> + Send + 'static,
+    {
+        let mut transport = Self {
+            hid: None,
+            permissions,
+            opener: Box::new(opener),
+            last_open_error: None,
+            requires_restart: false,
+        };
+        let _ = transport.try_reopen();
+        transport
+    }
+
+    /// Returns the most recent typed HID open error, if the HID manager is not open.
+    #[must_use]
+    pub const fn open_error(&self) -> Option<HidOpenError> {
+        self.last_open_error
+    }
+
+    /// Returns `true` when the HID manager opened cleanly.
+    #[must_use]
+    pub fn is_hid_open(&self) -> bool {
+        self.hid.is_some()
+    }
+
+    /// Returns `true` when TCC reports `Granted` yet `IOHIDManagerOpen` still returned
+    /// `kIOReturnNotPermitted`, requiring a daemon restart to pick up the new TCC grant.
+    #[must_use]
+    pub const fn requires_restart(&self) -> bool {
+        self.requires_restart
+    }
+
+    /// Checks Input Monitoring permission and attempts to open `IOHIDManager` when granted.
+    pub fn try_reopen(&mut self) -> Result<bool, HidOpenError> {
+        if self.hid.is_some() {
+            self.last_open_error = None;
+            self.requires_restart = false;
+            return Ok(true);
         }
-        #[cfg(not(target_os = "macos"))]
-        {
-            Self { connected: false }
+        match self.permissions.check_input_monitoring() {
+            InputMonitoringAccess::Denied => {
+                self.last_open_error = Some(HidOpenError::InputMonitoringDenied);
+                self.requires_restart = false;
+                Err(HidOpenError::InputMonitoringDenied)
+            }
+            InputMonitoringAccess::Unknown => {
+                self.last_open_error = Some(HidOpenError::InputMonitoringNotDetermined);
+                self.requires_restart = false;
+                Err(HidOpenError::InputMonitoringNotDetermined)
+            }
+            InputMonitoringAccess::Granted => {
+                match (self.opener)(USB_VID_OWO_PAD, RAW_HID_USAGE_PAGE) {
+                    Ok(session) => {
+                        self.hid = Some(session);
+                        self.last_open_error = None;
+                        self.requires_restart = false;
+                        Ok(true)
+                    }
+                    Err(HidOpenError::InputMonitoringDenied) => {
+                        self.last_open_error = Some(HidOpenError::InputMonitoringDenied);
+                        self.requires_restart = true;
+                        Err(HidOpenError::InputMonitoringDenied)
+                    }
+                    Err(other) => {
+                        self.last_open_error = Some(other);
+                        self.requires_restart = false;
+                        Err(other)
+                    }
+                }
+            }
         }
     }
 
@@ -447,42 +762,64 @@ impl PadTransport for RealUsbPadTransport {
     }
 
     fn is_connected(&self) -> bool {
-        #[cfg(target_os = "macos")]
-        {
-            self.hid
-                .as_ref()
-                .is_some_and(macos_iokit::MacOsHidManager::is_connected)
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            self.connected
-        }
+        self.hid
+            .as_deref()
+            .is_some_and(HidManagerSession::is_connected)
     }
 
     fn poll_connection(&mut self) {
-        #[cfg(target_os = "macos")]
         if let Some(ref mut hid) = self.hid {
             hid.pump();
         }
     }
 
     fn write_heartbeat(&mut self, report: &[u8; RAW_HID_REPORT_LEN]) -> Result<(), HwError> {
-        #[cfg(target_os = "macos")]
         if let Some(ref mut hid) = self.hid {
             return hid.write_output_report(report);
         }
-        let _ = report;
-        Err(HwError::DeviceOffline(
-            "physical OwO Pad (VID 0x1209, usage_page 0xFF60) is not attached".into(),
-        ))
+        let msg = match self.last_open_error {
+            Some(HidOpenError::InputMonitoringDenied) => {
+                "physical OwO Pad (VID 0x1209, usage_page 0xFF60) blocked: macOS Input Monitoring permission denied (kIOReturnNotPermitted)"
+                    .to_owned()
+            }
+            Some(HidOpenError::InputMonitoringNotDetermined) => {
+                "physical OwO Pad (VID 0x1209, usage_page 0xFF60) requires macOS Input Monitoring permission (not yet determined)"
+                    .to_owned()
+            }
+            Some(HidOpenError::OpenFailed { io_return }) => format!(
+                "physical OwO Pad (VID 0x1209, usage_page 0xFF60) HID manager open failed (IOReturn 0x{:08X})",
+                io_return as u32
+            ),
+            Some(HidOpenError::CoreFoundationInitFailed) => {
+                "physical OwO Pad (VID 0x1209, usage_page 0xFF60) CoreFoundation HID initialization failed"
+                    .to_owned()
+            }
+            None => "physical OwO Pad (VID 0x1209, usage_page 0xFF60) is not attached".to_owned(),
+        };
+        Err(HwError::DeviceOffline(msg))
     }
 
     fn read_report(&mut self) -> Result<Option<[u8; RAW_HID_REPORT_LEN]>, HwError> {
-        #[cfg(target_os = "macos")]
         if let Some(ref mut hid) = self.hid {
             return Ok(hid.read_report());
         }
         Ok(None)
+    }
+
+    fn open_error(&self) -> Option<HidOpenError> {
+        self.last_open_error
+    }
+
+    fn is_hid_open(&self) -> bool {
+        self.hid.is_some()
+    }
+
+    fn requires_restart(&self) -> bool {
+        self.requires_restart
+    }
+
+    fn try_reopen(&mut self) -> Result<bool, HidOpenError> {
+        Self::try_reopen(self)
     }
 }
 
@@ -548,6 +885,14 @@ impl PadTransport for VirtualPadTransport {
         }
         self.inbound_reports.push_back(report);
         Ok(())
+    }
+
+    fn is_hid_open(&self) -> bool {
+        true
+    }
+
+    fn try_reopen(&mut self) -> Result<bool, HidOpenError> {
+        Ok(true)
     }
 }
 
@@ -621,6 +966,25 @@ impl PadActor {
     #[must_use]
     pub fn is_connected(&self) -> bool {
         self.transport.is_connected()
+    }
+
+    #[must_use]
+    pub fn open_error(&self) -> Option<HidOpenError> {
+        self.transport.open_error()
+    }
+
+    #[must_use]
+    pub fn is_hid_open(&self) -> bool {
+        self.transport.is_hid_open()
+    }
+
+    #[must_use]
+    pub fn requires_restart(&self) -> bool {
+        self.transport.requires_restart()
+    }
+
+    pub fn try_reopen(&mut self) -> Result<bool, HidOpenError> {
+        self.transport.try_reopen()
     }
 
     #[must_use]
@@ -1276,7 +1640,10 @@ mod macos_iokit {
     use std::path::{Path, PathBuf};
     use std::ptr::{self, NonNull};
 
-    use super::{enqueue_hid_report, RealUsbTerminalTransport, RAW_HID_REPORT_LEN};
+    use super::{
+        classify_hid_open_return, enqueue_hid_report, HidManagerSession, HidOpenError,
+        InputMonitoringAccess, RealUsbTerminalTransport, RAW_HID_REPORT_LEN,
+    };
     use crate::error::HwError;
 
     const CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
@@ -1287,6 +1654,7 @@ mod macos_iokit {
     const IO_REGISTRY_ITERATE_PARENTS: u32 = 0x0002;
     const IO_HID_REPORT_TYPE_INPUT: i32 = 0;
     const IO_HID_REPORT_TYPE_OUTPUT: i32 = 1;
+    const K_IO_HID_REQUEST_TYPE_LISTEN_EVENT: u32 = 1;
 
     type IoHidDeviceCallback = unsafe extern "C" fn(*mut c_void, i32, *mut c_void, *mut c_void);
     type IoHidReportCallback =
@@ -1302,6 +1670,8 @@ mod macos_iokit {
         fn CFGetTypeID(cf: *const c_void) -> usize;
         fn CFStringGetTypeID() -> usize;
         fn CFNumberGetTypeID() -> usize;
+        fn CFBooleanGetTypeID() -> usize;
+        fn CFBooleanGetValue(boolean: *const c_void) -> u8;
         fn CFStringCreateWithCString(
             alloc: *const c_void,
             c_str: *const c_char,
@@ -1326,6 +1696,7 @@ mod macos_iokit {
             value_callbacks: *const c_void,
         ) -> *mut c_void;
         fn CFDictionarySetValue(the_dict: *mut c_void, key: *const c_void, value: *const c_void);
+        fn CFDictionaryGetValue(the_dict: *const c_void, key: *const c_void) -> *const c_void;
         fn CFRunLoopGetCurrent() -> *mut c_void;
         fn CFRunLoopRunInMode(
             mode: *const c_void,
@@ -1334,8 +1705,15 @@ mod macos_iokit {
         ) -> i32;
     }
 
+    #[link(name = "CoreGraphics", kind = "framework")]
+    unsafe extern "C" {
+        fn CGSessionCopyCurrentDictionary() -> *const c_void;
+    }
+
     #[link(name = "IOKit", kind = "framework")]
     unsafe extern "C" {
+        fn IOHIDCheckAccess(request_type: u32) -> u32;
+        fn IOHIDRequestAccess(request_type: u32) -> bool;
         fn IOHIDManagerCreate(allocator: *const c_void, options: u32) -> *mut c_void;
         fn IOHIDManagerOpen(manager: *mut c_void, options: u32) -> i32;
         fn IOHIDManagerClose(manager: *mut c_void, options: u32) -> i32;
@@ -1598,14 +1976,46 @@ mod macos_iokit {
     // or the manager can occur across threads.
     unsafe impl Send for MacOsHidManager {}
 
+    pub(super) fn check_input_monitoring_access() -> InputMonitoringAccess {
+        // SAFETY: `IOHIDCheckAccess` is a read-only IOKit query taking a constant enum value.
+        let raw = unsafe { IOHIDCheckAccess(K_IO_HID_REQUEST_TYPE_LISTEN_EVENT) };
+        InputMonitoringAccess::from_iokit_access_type(raw)
+    }
+
+    pub(super) fn request_input_monitoring_access() -> bool {
+        // SAFETY: `IOHIDRequestAccess` takes a constant `IOHIDRequestType` enum value.
+        unsafe { IOHIDRequestAccess(K_IO_HID_REQUEST_TYPE_LISTEN_EVENT) }
+    }
+
+    pub(super) fn is_on_console_aqua_session() -> bool {
+        // SAFETY: `CGSessionCopyCurrentDictionary` returns an owned `CFDictionaryRef` or NULL.
+        let Some(dict) = CfRef::new(unsafe { CGSessionCopyCurrentDictionary() }) else {
+            return false;
+        };
+        let Some(key) = cf_string(c"kCGSSessionOnConsoleKey") else {
+            return false;
+        };
+        // SAFETY: `dict` and `key` are valid CoreFoundation objects; returned value is borrowed.
+        let val = unsafe { CFDictionaryGetValue(dict.as_ptr(), key.as_ptr()) };
+        if val.is_null() {
+            return false;
+        }
+        // SAFETY: `val` is non-null; type-checked before calling `CFBooleanGetValue`.
+        unsafe { CFGetTypeID(val) == CFBooleanGetTypeID() && CFBooleanGetValue(val) != 0 }
+    }
+
     impl MacOsHidManager {
-        pub(super) fn open(vid: u16, usage_page: u16) -> Option<Self> {
+        pub(super) fn open(vid: u16, usage_page: u16) -> Result<Self, HidOpenError> {
             // Prepare CoreFoundation objects first so early `?` returns never leak `manager`.
-            let run_loop_mode = cf_string(c"com.owo.hw-broker.hid")?;
-            let vid_key = cf_string(c"VendorID")?;
-            let vid_val = cf_number_i32(i32::from(vid))?;
-            let up_key = cf_string(c"PrimaryUsagePage")?;
-            let up_val = cf_number_i32(i32::from(usage_page))?;
+            let run_loop_mode =
+                cf_string(c"com.owo.hw-broker.hid").ok_or(HidOpenError::CoreFoundationInitFailed)?;
+            let vid_key = cf_string(c"VendorID").ok_or(HidOpenError::CoreFoundationInitFailed)?;
+            let vid_val =
+                cf_number_i32(i32::from(vid)).ok_or(HidOpenError::CoreFoundationInitFailed)?;
+            let up_key =
+                cf_string(c"PrimaryUsagePage").ok_or(HidOpenError::CoreFoundationInitFailed)?;
+            let up_val = cf_number_i32(i32::from(usage_page))
+                .ok_or(HidOpenError::CoreFoundationInitFailed)?;
             // SAFETY: Standard CoreFoundation dictionary creation with standard CF callbacks.
             let matching_raw = unsafe {
                 CFDictionaryCreateMutable(
@@ -1615,7 +2025,8 @@ mod macos_iokit {
                     &raw const kCFTypeDictionaryValueCallBacks,
                 )
             };
-            let matching = CfRef::new(matching_raw.cast_const())?;
+            let matching = CfRef::new(matching_raw.cast_const())
+                .ok_or(HidOpenError::CoreFoundationInitFailed)?;
             // SAFETY: All keys and values are live CoreFoundation objects retained by `matching`.
             unsafe {
                 CFDictionarySetValue(matching.as_mut_ptr(), vid_key.as_ptr(), vid_val.as_ptr());
@@ -1623,7 +2034,8 @@ mod macos_iokit {
             }
 
             // SAFETY: `ptr::null()` selects `kCFAllocatorDefault`; `0` = `kIOHIDOptionsTypeNone`.
-            let manager = NonNull::new(unsafe { IOHIDManagerCreate(ptr::null(), 0) })?;
+            let manager = NonNull::new(unsafe { IOHIDManagerCreate(ptr::null(), 0) })
+                .ok_or(HidOpenError::CoreFoundationInitFailed)?;
             // SAFETY: `manager` and `matching` are live CoreFoundation objects.
             unsafe { IOHIDManagerSetDeviceMatching(manager.as_ptr(), matching.as_ptr()) };
 
@@ -1631,7 +2043,7 @@ mod macos_iokit {
             let Some(state) = NonNull::new(state_ptr) else {
                 // SAFETY: `manager` was created by `IOHIDManagerCreate`.
                 unsafe { CFRelease(manager.as_ptr().cast_const()) };
-                return None;
+                return Err(HidOpenError::CoreFoundationInitFailed);
             };
 
             let mut this = Self {
@@ -1666,11 +2078,11 @@ mod macos_iokit {
             let kr = unsafe { IOHIDManagerOpen(this.manager.as_ptr(), 0) };
             if kr != 0 {
                 // `Drop` cleans up callbacks, run loop scheduling, manager, and `state`.
-                return None;
+                return Err(classify_hid_open_return(kr));
             }
 
             this.pump();
-            Some(this)
+            Ok(this)
         }
 
         fn ensure_scheduled_on_current_thread(&mut self) {
@@ -1755,6 +2167,27 @@ mod macos_iokit {
             self.pump();
             // SAFETY: Exclusive `&mut self` access to `state`.
             unsafe { (*self.state.as_ptr()).inbound_reports.pop_front() }
+        }
+    }
+
+    impl HidManagerSession for MacOsHidManager {
+        fn pump(&mut self) {
+            Self::pump(self);
+        }
+
+        fn is_connected(&self) -> bool {
+            Self::is_connected(self)
+        }
+
+        fn write_output_report(
+            &mut self,
+            report: &[u8; RAW_HID_REPORT_LEN],
+        ) -> Result<(), HwError> {
+            Self::write_output_report(self, report)
+        }
+
+        fn read_report(&mut self) -> Option<[u8; RAW_HID_REPORT_LEN]> {
+            Self::read_report(self)
         }
     }
 

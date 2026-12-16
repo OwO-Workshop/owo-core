@@ -16,11 +16,13 @@ pub mod usb;
 pub use broker::{
     build_ability_manifest, run_headless_self_capture, run_owod_service_loop,
     run_owod_service_loop_with_stop, run_sim_attach_client_loop, ActionDispatchOutcome,
-    AdapterMode, AssetUploadParams, DrawOutcome,
-    DrawRequestParams, HwBroker, HwBrokerConfig, HwStatusResult, InjectOutcome, LeaseReleaseParams,
-    LedOutcome, LedRequestParams, SimRequestParams, SimStatusResult, ToneOutcome,
-    ToneRequestParams, ToneSnapshot, EVENT_TOPIC_INPUT_KEY, HW_SERVICE_ID,
-    STATE_KEY_DISPLAY_ACTIVE,
+    AdapterMode, AssetUploadParams, DrawOutcome, DrawRequestParams, HwBroker, HwBrokerConfig,
+    HwStatusResult, InjectOutcome, LeaseReleaseParams, LedOutcome, LedRequestParams,
+    PermissionActionTaken, PermissionItem, PermissionStatus, PermissionsState,
+    RequestPermissionMode, RequestPermissionOutcome, RequestPermissionParams, SimRequestParams,
+    SimStatusResult, ToneOutcome, ToneRequestParams, ToneSnapshot, EVENT_TOPIC_INPUT_KEY,
+    HW_SERVICE_ID, PERMISSIONS_SCHEMA_VERSION, PERMISSION_WATCH_POLL_INTERVAL_MS,
+    PERMISSION_WATCH_TTL_MS, STATE_KEY_DISPLAY_ACTIVE, STATE_KEY_PERMISSIONS,
 };
 pub use cobs::{
     cobs_decode, cobs_encode, cobs_encoded_len, compute_asset_blake3, decode_draw_packet_cobs,
@@ -48,11 +50,14 @@ pub use sim_window::{
     SIM_WINDOW_WIDTH,
 };
 pub use usb::{
-    decode_pad_key_report, decode_pad_led_report, encode_pad_heartbeat_report,
-    encode_pad_key_report, encode_pad_led_report, LedCommand, LedMode, LedSlotState, PadActor,
-    PadKey, PadKeyEvent, PadKeyReport, PadTransport, RealUsbPadTransport, RealUsbTerminalTransport,
+    classify_hid_open_return, decode_pad_key_report, decode_pad_led_report,
+    encode_pad_heartbeat_report, encode_pad_key_report, encode_pad_led_report,
+    AlwaysGrantedPermissionBackend, HidManagerSession, HidOpenError, InputMonitoringAccess,
+    LedCommand, LedMode, LedSlotState, PadActor, PadKey, PadKeyEvent, PadKeyReport, PadTransport,
+    PermissionBackend, RealUsbPadTransport, RealUsbTerminalTransport, SystemPermissionBackend,
     TerminalActor, TerminalSubmitOutcome, TerminalTransport, VirtualPadTransport,
-    VirtualTerminalTransport, MIN_FRAME_INTERVAL_MS, PAD_CHORD_WINDOW_MS,
+    VirtualTerminalTransport, INPUT_MONITORING_PERMISSION_ID, INPUT_MONITORING_SETTINGS_URL,
+    K_IO_RETURN_NOT_PERMITTED, MIN_FRAME_INTERVAL_MS, PAD_CHORD_WINDOW_MS,
     PAD_HEARTBEAT_INTERVAL_MS, PAD_HEARTBEAT_TIMEOUT_MS, PAD_LED_COUNT, PAD_LED_MASK_ALL,
     RAW_HID_OP_LED, RAW_HID_REPORT_LEN, RAW_HID_USAGE_PAGE, USB_SETTLE_DELAY_MS, USB_VID_OWO_PAD,
     USB_VID_OWO_TERMINAL,

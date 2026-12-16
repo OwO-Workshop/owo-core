@@ -34,6 +34,8 @@ use serde_json::{json, Value};
 
 #[path = "control_parity/artifacts.rs"]
 mod artifacts;
+#[path = "control_parity/hw_permissions.rs"]
+mod hw_permissions;
 
 type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
 const LIMIT: Duration = Duration::from_secs(3);
@@ -352,6 +354,7 @@ const CASES: &[Case] = &[
     ("mux.session_select", session_switch::replay),
     ("mux.caffeine", caffeine_parity),
     ("hw.inject", hw_inject_k1_parity),
+    ("hw.request_permission", hw_permissions::replay),
     ("auth.workspace_status", workspace::status),
     ("auth.workspace_refresh", workspace::refresh),
     ("auth.probe_report", probe_report::replay),

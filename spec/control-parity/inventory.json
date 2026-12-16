@@ -72,6 +72,7 @@
         "hw.lease_acquire",
         "hw.lease_release",
         "hw.led",
+        "hw.request_permission",
         "hw.sim",
         "hw.sleep",
         "hw.status",
