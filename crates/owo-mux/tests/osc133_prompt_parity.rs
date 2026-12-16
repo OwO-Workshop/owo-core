@@ -407,3 +407,80 @@ fn mux_ability_manifest_declares_osc133_actions_under_8kb_cap() -> TestResult {
     );
     Ok(())
 }
+
+#[test]
+fn large_plain_scrollback_and_search_bar_focus_guards_stay_fast_and_safe() -> TestResult {
+    // 1. 2,500 plain non-OSC-133 lines: latest command-output scan must be O(N) (sub-second),
+    //    return None, and leave existing selection intact.
+    let mut surface = OwOMetalSurface::new(GhosttyVt::new(80, 24)?);
+    let mut events = Vec::new();
+    let mut plain = String::with_capacity(2_500 * 24);
+    for i in 0..2_500 {
+        use std::fmt::Write;
+        let _ = writeln!(&mut plain, "plain-scrollback-row-{i:05}\r");
+    }
+    surface.feed_bytes(plain.as_bytes(), FeedMode::Live, &mut events);
+    assert!(surface.vt().scrollback_len() >= 2_000);
+    let started = std::time::Instant::now();
+    assert_eq!(surface.select_command_output(None), None);
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(1),
+        "select_command_output(None) must be linear O(N), took {:?}",
+        started.elapsed()
+    );
+
+    // 2. Shift+Cmd+Up/Down while Cmd+F search bar is open must NOT fall through to session switch.
+    let mut shell = BoringShell::new();
+    let clock = ManualClock::new(1_000);
+    shell.terminal_mut().screen_mut().resize(80, 6)?;
+    shell.terminal_mut().screen_mut().feed_bytes(&osc133_transcript());
+    let initial_session = shell.left_rail().active_session_id().to_owned();
+    shell.terminal_mut().surface_mut().open_search();
+    assert!(shell.is_terminal_search_open());
+
+    let shift_cmd_up = InjectBatchParams {
+        surface: Some("mux".into()),
+        events: vec![InjectEvent::KeyTap {
+            key: "up".into(),
+            modifiers: vec!["shift".into(), "cmd".into()],
+            count: 1,
+        }],
+        extra: Default::default(),
+    };
+    let _ = shell.inject_batch(&shift_cmd_up, &clock)?;
+    assert_eq!(
+        shell.left_rail().active_session_id(),
+        initial_session,
+        "Shift+Cmd+Up with Cmd+F open must never switch left-rail sessions"
+    );
+    assert_eq!(shell.terminal().screen().scroll_offset(), 0);
+
+    // 3. Shift+Cmd+A with LeftRail focused must NOT mutate terminal selection.
+    shell.terminal_mut().surface_mut().close_search();
+    let focus_rail = InjectBatchParams {
+        surface: Some("mux".into()),
+        events: vec![InjectEvent::KeyTap {
+            key: "left".into(),
+            modifiers: vec!["cmd".into()],
+            count: 1,
+        }],
+        extra: Default::default(),
+    };
+    let _ = shell.inject_batch(&focus_rail, &clock)?;
+    let shift_cmd_a = InjectBatchParams {
+        surface: Some("mux".into()),
+        events: vec![InjectEvent::KeyTap {
+            key: "a".into(),
+            modifiers: vec!["shift".into(), "cmd".into()],
+            count: 1,
+        }],
+        extra: Default::default(),
+    };
+    let _ = shell.inject_batch(&shift_cmd_a, &clock)?;
+    assert_eq!(
+        shell.terminal_copy_selection(),
+        None,
+        "Shift+Cmd+A while LeftRail is focused must not mutate terminal selection"
+    );
+    Ok(())
+}

@@ -495,6 +495,12 @@ pub trait TerminalVt {
     fn command_output_span_at(&self, _abs_row: usize) -> Option<CommandOutputSpan> {
         None
     }
+
+    /// Derives the latest reflow-safe `OSC 133` command output span at or above `max_row` in a
+    /// single linear pass (avoiding O(N^2) prompt re-scans on deep non-OSC-133 scrollback).
+    fn latest_command_output_span(&self, _max_row: usize) -> Option<CommandOutputSpan> {
+        None
+    }
 }
 
 pub use ghostty_adapter::GhosttyVt;
@@ -935,6 +941,21 @@ mod ghostty_adapter {
                 row: row_u32,
             })
         }
+
+        fn select_output_span_unchecked(&self, abs_row: usize) -> Option<CommandOutputSpan> {
+            let pt = self.grid_point_for_abs(abs_row, 0)?;
+            let sel = self.inner.select_command_output(pt).ok()??;
+            let bounds = sel.bounds(GridPointSpace::Screen)?;
+            let text = sel.text().ok()?;
+            if text.is_empty() {
+                return None;
+            }
+            Some(CommandOutputSpan {
+                start: (bounds.start_row as usize, bounds.start_col),
+                end: (bounds.end_row as usize, bounds.end_col),
+                text,
+            })
+        }
     }
 
     impl TerminalVt for GhosttyVt {
@@ -1329,25 +1350,41 @@ mod ghostty_adapter {
             {
                 return None;
             }
-            // Require a preceding OSC 133 prompt mark so non-OSC-133 terminals fail closed.
+            // Require a preceding OSC 133 prompt mark (primary or continuation) so non-OSC-133
+            // terminals fail closed even if a wrapped prompt's leading row was evicted.
             let has_prior_prompt = (0..abs_row)
                 .rev()
-                .any(|r| self.row_semantic_prompt_at_abs(r) == RowSemanticPrompt::Prompt);
+                .any(|r| self.row_semantic_prompt_at_abs(r) != RowSemanticPrompt::None);
             if !has_prior_prompt {
                 return None;
             }
-            let pt = self.grid_point_for_abs(abs_row, 0)?;
-            let sel = self.inner.select_command_output(pt).ok()??;
-            let bounds = sel.bounds(GridPointSpace::Screen)?;
-            let text = sel.text().ok()?;
-            if text.is_empty() {
+            self.select_output_span_unchecked(abs_row)
+        }
+
+        fn latest_command_output_span(&self, max_row: usize) -> Option<CommandOutputSpan> {
+            if self.modes().contains(TermModes::ALT_SCREEN) {
                 return None;
             }
-            Some(CommandOutputSpan {
-                start: (bounds.start_row as usize, bounds.start_col),
-                end: (bounds.end_row as usize, bounds.end_col),
-                text,
-            })
+            let total = self.inner.total_row_count();
+            let top_limit = max_row.min(total.checked_sub(1)?);
+            let mut r = top_limit;
+            loop {
+                // Skip prompt lines at or above `r`.
+                while self.row_semantic_prompt_at_abs(r) != RowSemanticPrompt::None {
+                    r = r.checked_sub(1)?;
+                }
+                let block_end = r;
+                // Walk up once to locate the preceding prompt row for this block.
+                let prompt_row = (0..block_end)
+                    .rev()
+                    .find(|&row| self.row_semantic_prompt_at_abs(row) != RowSemanticPrompt::None)?;
+                for cand in ((prompt_row + 1)..=block_end).rev() {
+                    if let Some(span) = self.select_output_span_unchecked(cand) {
+                        return Some(span);
+                    }
+                }
+                r = prompt_row.checked_sub(1)?;
+            }
         }
     }
 }

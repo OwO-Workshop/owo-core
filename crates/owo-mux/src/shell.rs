@@ -11120,6 +11120,8 @@ impl BoringShell {
                     && self.shift_held
                     && over_term_vp
                     && !self.any_overlay_open()
+                    && !self.is_terminal_search_open()
+                    && self.left_rail.inline_edit().is_none()
                 {
                     let _ = self.left_rail.cancel_inline_edit();
                     self.terminal.surface_mut().handle_pointer_up();
@@ -11129,7 +11131,11 @@ impl BoringShell {
                     if let Some((vis_row, _col)) =
                         self.terminal.viewport_point_to_grid_cell(pane, pt)
                     {
-                        let _ = self.request_select_output(Some(usize::from(vis_row)));
+                        let session = self.active_session_opt();
+                        let _ = self.request_selection(SessionIntent::SelectOutput {
+                            row: Some(usize::from(vis_row)),
+                            session,
+                        });
                         action = format!("pointer_down:select_output:{vis_row}");
                     }
                 } else if over_term_vp
@@ -11969,46 +11975,9 @@ impl BoringShell {
         self.terminal.surface_mut().select_command_output(vis_row)
     }
 
-    fn request_prompt_jump(&mut self, direction: PromptJumpDirection) -> bool {
-        let session = self.left_rail.active_session_id().to_owned();
-        match &self.session_control {
-            SessionControl::Fixture => self.prompt_jump(direction).jumped,
-            SessionControl::Offline => {
-                eprintln!("OwO Control unavailable. Prompt jump unchanged.");
-                false
-            }
-            SessionControl::AutoRepeat => false,
-            SessionControl::Connected(sender) => sender
-                .try_send((
-                    std::time::Instant::now(),
-                    SessionIntent::PromptJump {
-                        direction,
-                        session: (!session.is_empty()).then_some(session),
-                    },
-                ))
-                .is_ok(),
-        }
-    }
-
-    fn request_select_output(&mut self, row: Option<usize>) -> bool {
-        let session = self.left_rail.active_session_id().to_owned();
-        match &self.session_control {
-            SessionControl::Fixture => self.select_command_output(row).is_some(),
-            SessionControl::Offline => {
-                eprintln!("OwO Control unavailable. Output selection unchanged.");
-                false
-            }
-            SessionControl::AutoRepeat => false,
-            SessionControl::Connected(sender) => sender
-                .try_send((
-                    std::time::Instant::now(),
-                    SessionIntent::SelectOutput {
-                        row,
-                        session: (!session.is_empty()).then_some(session),
-                    },
-                ))
-                .is_ok(),
-        }
+    fn active_session_opt(&self) -> Option<String> {
+        let sid = self.left_rail.active_session_id();
+        (!sid.is_empty()).then(|| sid.to_owned())
     }
 
     fn request_selection(&mut self, intent: SessionIntent) -> bool {
@@ -13059,14 +13028,19 @@ impl BoringShell {
                     self.helper_editor.select_all();
                     return "chord:cmd+a->helper_select_all".to_owned();
                 }
-                "a" if !self.any_overlay_open()
+                "a" if has_shift && self.terminal_viewport_focused() => {
+                    let session = self.active_session_opt();
+                    let _ = self.request_selection(SessionIntent::SelectOutput {
+                        row: None,
+                        session,
+                    });
+                    return "chord:cmd+shift+a->select_output".to_owned();
+                }
+                "a" if !has_shift
+                    && !self.any_overlay_open()
                     && self.left_rail.inline_edit().is_none()
                     && !self.is_terminal_search_open() =>
                 {
-                    if has_shift {
-                        let _ = self.request_select_output(None);
-                        return "chord:cmd+shift+a->select_output".to_owned();
-                    }
                     let _ = self.terminal.surface_mut().select_all();
                     return "chord:cmd+a->terminal_select_all".to_owned();
                 }
@@ -13132,20 +13106,24 @@ impl BoringShell {
                             return action;
                         }
                     }
-                    if has_shift
-                        && matches!(dir, "up" | "down")
-                        && self.terminal_viewport_focused()
-                    {
-                        let direction = if dir == "up" {
-                            PromptJumpDirection::Prev
-                        } else {
-                            PromptJumpDirection::Next
-                        };
-                        let _ = self.request_prompt_jump(direction);
-                        return format!(
-                            "chord:cmd+shift+{dir}->prompt_jump:{}",
-                            direction.as_str()
-                        );
+                    if has_shift && matches!(dir, "up" | "down") && !self.any_overlay_open() {
+                        if self.terminal_viewport_focused() {
+                            let direction = if dir == "up" {
+                                PromptJumpDirection::Prev
+                            } else {
+                                PromptJumpDirection::Next
+                            };
+                            let session = self.active_session_opt();
+                            let _ = self.request_selection(SessionIntent::PromptJump {
+                                direction,
+                                session,
+                            });
+                            return format!(
+                                "chord:cmd+shift+{dir}->prompt_jump:{}",
+                                direction.as_str()
+                            );
+                        }
+                        return format!("chord:cmd+shift+{dir}->noop");
                     }
                     let is_dbl = self.record_arrow_double_tap(dir, true, now_ms);
                     self.flash_keycap_tap(
@@ -14947,10 +14925,19 @@ impl BoringShell {
         if self.output_select_press {
             return format!("click:{target_id}:select_output");
         }
-        if !self.any_overlay_open() && self.cmd_held() && self.shift_held {
+        if !self.any_overlay_open()
+            && !self.is_terminal_search_open()
+            && self.left_rail.inline_edit().is_none()
+            && self.cmd_held()
+            && self.shift_held
+        {
             let pane = self.terminal_pane_rect(viewport);
             if let Some((vis_row, _col)) = self.terminal.viewport_point_to_grid_cell(pane, pt) {
-                let _ = self.request_select_output(Some(usize::from(vis_row)));
+                let session = self.active_session_opt();
+                let _ = self.request_selection(SessionIntent::SelectOutput {
+                    row: Some(usize::from(vis_row)),
+                    session,
+                });
             }
             return format!("click:{target_id}:select_output");
         }
@@ -15214,13 +15201,22 @@ impl BoringShell {
             if self.output_select_press {
                 return format!("click:{other}:select_output");
             }
-            if !self.any_overlay_open() && self.cmd_held() && self.shift_held {
+            if !self.any_overlay_open()
+                && !self.is_terminal_search_open()
+                && self.left_rail.inline_edit().is_none()
+                && self.cmd_held()
+                && self.shift_held
+            {
                 if let Some(row) = other
                     .strip_prefix("term_link_")
                     .and_then(|id| id.split_once('_'))
                     .and_then(|(row, _)| row.parse::<usize>().ok())
                 {
-                    let _ = self.request_select_output(Some(row));
+                    let session = self.active_session_opt();
+                    let _ = self.request_selection(SessionIntent::SelectOutput {
+                        row: Some(row),
+                        session,
+                    });
                 }
                 return format!("click:{other}:select_output");
             }

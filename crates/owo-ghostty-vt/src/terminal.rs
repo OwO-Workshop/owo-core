@@ -1001,10 +1001,12 @@ impl GhosttyTerminal {
             (prev, cb.rows)
         };
 
-        // End any open OSC 133 prompt/input state and scroll active rows into scrollback before
-        // clearing scrollback so stale `row.semantic_prompt` flags never linger after Cmd+Opt+K.
+        // End any open OSC 133 prompt/input state, disable DECLRMM (`?69l`), and scroll active
+        // rows into scrollback before clearing scrollback so stale `row.semantic_prompt` flags
+        // never linger after Cmd+Opt+K.
         let prefix = if at_ground { "" } else { "\x18" };
-        let clear_seq = format!("{prefix}\x1b[?6l\x1b[r\x1b]133;D\x07\x1b[{rows}S\x1b[2J\x1b[H");
+        let clear_seq =
+            format!("{prefix}\x1b[?6l\x1b[?69l\x1b[r\x1b]133;D\x07\x1b[{rows}S\x1b[2J\x1b[H");
         // SAFETY: `self.raw` is live; no `CallbackState` ref held across FFI; `replay_mode` suppresses side effects.
         unsafe {
             sys::ghostty_terminal_vt_write(self.raw, clear_seq.as_ptr(), clear_seq.len())
@@ -1015,13 +1017,13 @@ impl GhosttyTerminal {
             cb.replay_mode = prev_replay;
             cb.pending_events.clear();
         }
-        self.clear_scrollback()?;
+        let clear_res = self.clear_scrollback();
         self.csi_observer.state = VtParseState::Ground;
         self.csi_observer.primary_scroll_region = (0, rows.saturating_sub(1));
         self.refresh_primary_scrollback_stats();
         self.force_full_damage = true;
         self.bump_generation();
-        Ok(())
+        clear_res
     }
 
     /// Updates the default foreground, background, cursor, and 16-color ANSI palette (also used

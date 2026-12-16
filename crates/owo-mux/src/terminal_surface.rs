@@ -1159,24 +1159,43 @@ impl<E: TerminalVt> TerminalSurface for OwOMetalSurface<E> {
         }
         self.hovered_link = None;
         let top_abs = self.vt.visible_row_to_abs(0);
+        let vis_rows = usize::from(self.vt.rows());
         let prompt_row = if top_abs
             .is_some_and(|r| self.vt.row_semantic_prompt_at_abs(r) == RowSemanticPrompt::Prompt)
         {
             top_abs
         } else {
-            let total = self.vt.total_row_count();
-            let search_start = prev_top.map_or(0, |r| r.saturating_add(1)).min(total);
-            (search_start..total)
-                .find(|&r| self.vt.row_semantic_prompt_at_abs(r) == RowSemanticPrompt::Prompt)
-                .or_else(|| {
-                    let vis_rows = usize::from(self.vt.rows());
+            match direction {
+                PromptJumpDirection::Next => {
+                    let min_row = prev_top.map_or(0, |r| r.saturating_add(1));
                     (0..vis_rows)
-                        .rev()
                         .filter_map(|vr| self.vt.visible_row_to_abs(vr))
                         .find(|&r| {
-                            self.vt.row_semantic_prompt_at_abs(r) == RowSemanticPrompt::Prompt
+                            r >= min_row
+                                && self.vt.row_semantic_prompt_at_abs(r)
+                                    == RowSemanticPrompt::Prompt
                         })
-                })
+                        .or_else(|| {
+                            (0..vis_rows)
+                                .rev()
+                                .filter_map(|vr| self.vt.visible_row_to_abs(vr))
+                                .find(|&r| {
+                                    self.vt.row_semantic_prompt_at_abs(r)
+                                        == RowSemanticPrompt::Prompt
+                                })
+                        })
+                }
+                PromptJumpDirection::Prev => {
+                    let max_row = prev_top.unwrap_or(usize::MAX);
+                    (0..vis_rows)
+                        .filter_map(|vr| self.vt.visible_row_to_abs(vr))
+                        .find(|&r| {
+                            r < max_row
+                                && self.vt.row_semantic_prompt_at_abs(r)
+                                    != RowSemanticPrompt::None
+                        })
+                }
+            }
         };
         PromptJumpResult {
             jumped: true,
@@ -1193,16 +1212,11 @@ impl<E: TerminalVt> TerminalSurface for OwOMetalSurface<E> {
             let abs_row = self.vt.visible_row_to_abs(vrow)?;
             self.vt.command_output_span_at(abs_row)?
         } else {
-            let total = self.vt.total_row_count();
-            let max_row = total.checked_sub(1)?;
             let cursor_abs = self
                 .vt
                 .scrollback_len()
                 .saturating_add(usize::from(self.vt.cursor().row));
-            let scan_from = cursor_abs.min(max_row);
-            (0..=scan_from)
-                .rev()
-                .find_map(|r| self.vt.command_output_span_at(r))?
+            self.vt.latest_command_output_span(cursor_abs)?
         };
         self.select_anchor = None;
         self.word_anchor_span = None;

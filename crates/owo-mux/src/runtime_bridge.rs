@@ -5032,7 +5032,7 @@ fn start_session_client(
                     |mut client| {
                         let budget = Duration::from_millis(500).saturating_sub(created.elapsed());
                         if budget.as_millis() < 100 || connected.strong_count() == 0 {
-                            return Err(CtlError::Timeout("Session switch expired".into()));
+                            return Err(CtlError::Timeout(format!("Mux {action} expired")));
                         }
                         let params = Map::from_iter([
                             ("service_id".into(), json!("mux")),
@@ -9233,23 +9233,7 @@ fn handle_mux_service_call<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
             let direction = crate::terminal_vt::PromptJumpDirection::parse(dir_str)
                 .ok_or_else(invalid)?;
             let shell = guard.shell_mut();
-            if let Some(session_val) = args.get("session") {
-                let session = session_val
-                    .as_str()
-                    .filter(|s| !s.is_empty())
-                    .ok_or_else(invalid)?;
-                if !shell.terminal_text_target(session) {
-                    return Err((
-                        ErrorCode::InvalidParams,
-                        "terminal focus changed".to_owned(),
-                    ));
-                }
-            } else if !shell.terminal_viewport_focused() {
-                return Err((
-                    ErrorCode::InvalidParams,
-                    "terminal viewport not focused".to_owned(),
-                ));
-            }
+            validate_terminal_action_target(shell, args.get("session"), &invalid)?;
             let res = shell.prompt_jump(direction);
             let mut out = Map::new();
             out.insert("jumped".into(), Value::Bool(res.jumped));
@@ -9286,23 +9270,7 @@ fn handle_mux_service_call<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
                 }
             };
             let shell = guard.shell_mut();
-            if let Some(session_val) = args.get("session") {
-                let session = session_val
-                    .as_str()
-                    .filter(|s| !s.is_empty())
-                    .ok_or_else(invalid)?;
-                if !shell.terminal_text_target(session) {
-                    return Err((
-                        ErrorCode::InvalidParams,
-                        "terminal focus changed".to_owned(),
-                    ));
-                }
-            } else if !shell.terminal_viewport_focused() {
-                return Err((
-                    ErrorCode::InvalidParams,
-                    "terminal viewport not focused".to_owned(),
-                ));
-            }
+            validate_terminal_action_target(shell, args.get("session"), &invalid)?;
             if let Some(row) = vis_row {
                 if row >= usize::from(shell.terminal().screen().rows()) {
                     return Err((
@@ -9315,7 +9283,11 @@ fn handle_mux_service_call<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
             let mut out = Map::new();
             out.insert("selected".into(), Value::Bool(text.is_some()));
             if let Some(text) = text {
-                out.insert("text".into(), Value::String(text));
+                let (capped, truncated) = cap_rpc_text(text, MAX_SELECT_OUTPUT_RPC_JSON_BYTES);
+                out.insert("text".into(), Value::String(capped));
+                if truncated {
+                    out.insert("truncated".into(), Value::Bool(true));
+                }
             }
             Ok(out)
         }
@@ -9361,6 +9333,65 @@ fn handle_mux_service_call<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
             format!("unknown mux action '{other}'"),
         )),
     }
+}
+
+/// Maximum JSON-encoded byte budget for `mux.select_output` RPC `text` replies (`192 KiB`),
+/// leaving ample headroom below `MAX_FRAME_BYTES` (`256 KiB`) so oversized output blocks never
+/// disconnect `owo-mux` from `owod` while keeping full selection intact locally for `Cmd+C`.
+const MAX_SELECT_OUTPUT_RPC_JSON_BYTES: usize = 192 * 1024;
+
+fn validate_terminal_action_target(
+    shell: &BoringShell,
+    session_val: Option<&Value>,
+    invalid: &impl Fn() -> (ErrorCode, String),
+) -> Result<(), (ErrorCode, String)> {
+    if let Some(val) = session_val {
+        let session = val.as_str().filter(|s| !s.is_empty()).ok_or_else(invalid)?;
+        if !shell.terminal_text_target(session) {
+            return Err((
+                ErrorCode::InvalidParams,
+                "terminal focus changed".to_owned(),
+            ));
+        }
+    } else if !shell.terminal_viewport_focused() {
+        return Err((
+            ErrorCode::InvalidParams,
+            "terminal viewport not focused".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+fn cap_rpc_text(text: String, max_json_bytes: usize) -> (String, bool) {
+    let json_len = |s: &str| serde_json::to_string(s).map_or(usize::MAX, |j| j.len());
+    if json_len(&text) <= max_json_bytes {
+        return (text, false);
+    }
+    // Binary-search the longest UTF-8 prefix whose JSON encoding fits within `max_json_bytes`.
+    let mut lo = 0usize;
+    let mut hi = text.len().min(max_json_bytes);
+    while lo < hi {
+        let mid = lo + (hi - lo).div_ceil(2);
+        let mut boundary = mid;
+        while boundary > lo && !text.is_char_boundary(boundary) {
+            boundary -= 1;
+        }
+        if boundary == lo {
+            boundary = mid;
+            while boundary < hi && !text.is_char_boundary(boundary) {
+                boundary += 1;
+            }
+            if !text.is_char_boundary(boundary) {
+                break;
+            }
+        }
+        if json_len(&text[..boundary]) <= max_json_bytes {
+            lo = boundary;
+        } else {
+            hi = boundary.saturating_sub(1);
+        }
+    }
+    (text[..lo].to_owned(), true)
 }
 
 fn render_err_to_wire(err: RenderError) -> (ErrorCode, String) {
