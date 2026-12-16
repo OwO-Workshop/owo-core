@@ -1404,7 +1404,7 @@ impl SceneText {
     }
 }
 
-/// Nearest-neighbor RGBA8 pixel-art sprite blit inside a [`RenderScene`].
+/// Nearest-neighbor RGBA8 pixel-art / Kitty graphics sprite blit inside a [`RenderScene`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct SceneSprite {
     pub id: String,
@@ -1414,6 +1414,8 @@ pub struct SceneSprite {
     pub height: f64,
     pub tex_w: u32,
     pub tex_h: u32,
+    /// Optional source sub-rectangle `[sx, sy, sw, sh]` in texels (`None` samples full texture).
+    pub src_rect: Option<[f32; 4]>,
     pub flip_x: bool,
     pub rgba_pixels: Arc<Vec<u8>>,
     pub z_layer: u8,
@@ -1436,10 +1438,17 @@ impl SceneSprite {
             height: rect.height,
             tex_w,
             tex_h,
+            src_rect: None,
             flip_x: false,
             rgba_pixels,
             z_layer: Z_PANEL,
         }
+    }
+
+    #[must_use]
+    pub const fn with_src_rect(mut self, src_rect: [f32; 4]) -> Self {
+        self.src_rect = Some(src_rect);
+        self
     }
 
     #[must_use]
@@ -1890,56 +1899,94 @@ pub use macos_activation::ensure_prohibited_activation_policy;
 /// [`crate::metal_renderer::MetalSceneRenderer`] GPU pipeline (`A4.4`).
 pub type MetalOffscreenTarget = crate::metal_renderer::MetalSceneRenderer;
 
-/// Classification for characters needing gapless geometric quad fallbacks (box-drawing and
-/// block elements) versus flowing natively to CoreText font fallback.
+/// Classification for terminal characters routed to pixel-snapped procedural 2D sprites
+/// cached in the shared `R8Unorm` glyph atlas versus flowing natively to CoreText.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GlyphFallback {
     /// Character should be rendered directly by the font rasterizer.
     Native,
-    /// Character is rendered as pixel-aligned geometric quads (emit space in text run).
+    /// Character is rasterized as a pixel-snapped 2D procedural sprite cached in the `R8Unorm`
+    /// glyph atlas (zero `SceneQuad` emission).
+    ProceduralSprite,
+    /// Legacy variant retained for source compatibility; `classify_glyph_fallback` never emits it.
     RenderedQuads,
     /// Legacy variant retained for source compatibility; `classify_glyph_fallback` never emits it.
     Substitute(char),
 }
 
-/// Classifies whether `ch` requires a geometric quad fallback or should flow natively to CoreText.
+/// Returns `true` when `ch` is rasterized by the pixel-snapped procedural 2D sprite engine
+/// (`Box Drawing`, `Block Elements`, `Braille`, `Powerline` separators/caps, and
+/// `Legacy Computing` sextants/mosaics).
+#[must_use]
+pub const fn is_procedural_sprite_char(ch: char) -> bool {
+    let cp = ch as u32;
+    matches!(
+        cp,
+        0x2500..=0x259F
+            | 0x2800..=0x28FF
+            | 0xE0B0..=0xE0BF
+            | 0x1FB00..=0x1FB92
+            | 0x1FB94..=0x1FBAF
+            | 0x1FBF0..=0x1FBF9
+    )
+}
+
+/// Classifies whether `ch` is rendered as a pixel-snapped procedural sprite in the glyph atlas
+/// or flows natively to CoreText font shaping/fallback.
 ///
-/// Box Drawing (`U+2500..=U+257F`) and Block Elements (`U+2580..=U+259F`) remain gapless
-/// cell-aligned quads so TUI borders never split across line height. Nerd Font, Powerline,
-/// and Private Use Area symbols (`U+E000..=U+F8FF`, `U+F0000..=U+10FFFD`) flow natively to
-/// CoreText font fallback so installed Nerd Font / Powerline glyphs render directly; crisp
-/// fallback rendering happens in the CoreText rasterizer only when no installed font covers
-/// the glyph.
+/// Box Drawing (`U+2500..=U+257F`), Block Elements (`U+2580..=U+259F`), Braille
+/// (`U+2800..=U+28FF`), Powerline separators/caps (`U+E0B0..=U+E0BF`), and Legacy Computing
+/// sextants/mosaics (`U+1FB00..=U+1FBAF`, `U+1FBF0..=U+1FBF9`) render gap-free directly in the
+/// `R8Unorm` glyph atlas with zero `SceneQuad` instances. Nerd Font / non-separator PUA icons
+/// (`U+E0A0..=U+E0A3`, `U+F000..=U+F8FF`, `U+F0000..=U+10FFFD`) continue to flow natively to
+/// CoreText font fallback.
 #[must_use]
 pub const fn classify_glyph_fallback(ch: char) -> GlyphFallback {
-    let cp = ch as u32;
-    match cp {
-        0x2500..=0x259F => GlyphFallback::RenderedQuads,
-        _ => GlyphFallback::Native,
+    if is_procedural_sprite_char(ch) {
+        GlyphFallback::ProceduralSprite
+    } else {
+        GlyphFallback::Native
     }
 }
+
+/// Tight-cropped `R8Unorm` alpha mask emitted by [`rasterize_procedural_sprite`], anchored to
+/// the exact physical-pixel cell rectangle `(cell_x0, cell_y0)`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProceduralSpriteMask {
+    pub width: u32,
+    pub height: u32,
+    /// Horizontal offset from `cell_x0` in physical pixels (`>= 0`).
+    pub crop_x: i32,
+    /// Vertical offset from `cell_y0` in physical pixels (`>= 0`).
+    pub crop_y: i32,
+    /// Tightly packed `width * height` `R8Unorm` alpha coverage bytes (`0..=255`).
+    pub alpha: Vec<u8>,
+}
+
+/// Maximum single-axis dimension for a procedural sprite bitmap (fits well inside `2048x2048` atlas).
+const MAX_PROCEDURAL_SPRITE_DIM: u32 = 512;
 
 /// Stroke style for each cardinal arm of a box-drawing glyph (`0=none, 1=light, 2=heavy, 3=double`).
 const fn box_drawing_arms(ch: char) -> Option<(u8, u8, u8, u8)> {
     // `(left, right, up, down)`
     Some(match ch {
-        '─' | '┄' | '┈' | '╌' => (1, 1, 0, 0),
-        '━' | '┅' | '┉' | '╍' => (2, 2, 0, 0),
-        '│' | '┆' | '┊' | '╎' => (0, 0, 1, 1),
-        '┃' | '┇' | '┋' | '╏' => (0, 0, 2, 2),
-        '┌' | '╭' => (0, 1, 0, 1),
+        '─' => (1, 1, 0, 0),
+        '━' => (2, 2, 0, 0),
+        '│' => (0, 0, 1, 1),
+        '┃' => (0, 0, 2, 2),
+        '┌' => (0, 1, 0, 1),
         '┍' => (0, 2, 0, 1),
         '┎' => (0, 1, 0, 2),
         '┏' => (0, 2, 0, 2),
-        '┐' | '╮' => (1, 0, 0, 1),
+        '┐' => (1, 0, 0, 1),
         '┑' => (2, 0, 0, 1),
         '┒' => (1, 0, 0, 2),
         '┓' => (2, 0, 0, 2),
-        '└' | '╰' => (0, 1, 1, 0),
+        '└' => (0, 1, 1, 0),
         '┕' => (0, 2, 1, 0),
         '┖' => (0, 1, 2, 0),
         '┗' => (0, 2, 2, 0),
-        '┘' | '╯' => (1, 0, 1, 0),
+        '┘' => (1, 0, 1, 0),
         '┙' => (2, 0, 1, 0),
         '┚' => (1, 0, 2, 0),
         '┛' => (2, 0, 2, 0),
@@ -2036,203 +2083,447 @@ const fn box_drawing_arms(ch: char) -> Option<(u8, u8, u8, u8)> {
     })
 }
 
-fn push_glyph_quad(scene: &mut RenderScene, id: String, rect: Rect, color: ColorRgba, z_layer: u8) {
-    if rect.width > 0.0 && rect.height > 0.0 {
-        scene.push_quad(
-            SceneQuad::new(
-                id,
-                "decoration",
-                rect.x,
-                rect.y,
-                rect.width,
-                rect.height,
-                color,
-            )
-            .with_z_layer(z_layer),
-        );
+struct SpriteCanvas {
+    w: usize,
+    h: usize,
+    buf: Vec<u8>,
+}
+
+impl SpriteCanvas {
+    fn new(w: usize, h: usize) -> Self {
+        Self {
+            w,
+            h,
+            buf: vec![0u8; w.saturating_mul(h)],
+        }
+    }
+
+    #[inline]
+    fn set_max(&mut self, x: i32, y: i32, alpha: u8) {
+        if alpha == 0 || x < 0 || y < 0 {
+            return;
+        }
+        let (xu, yu) = (x as usize, y as usize);
+        if xu < self.w && yu < self.h {
+            let idx = yu * self.w + xu;
+            if alpha > self.buf[idx] {
+                self.buf[idx] = alpha;
+            }
+        }
+    }
+
+    fn fill_rect(&mut self, x0: i32, y0: i32, x1: i32, y1: i32) {
+        let rx0 = x0.clamp(0, self.w as i32) as usize;
+        let ry0 = y0.clamp(0, self.h as i32) as usize;
+        let rx1 = x1.clamp(0, self.w as i32) as usize;
+        let ry1 = y1.clamp(0, self.h as i32) as usize;
+        if rx1 <= rx0 || ry1 <= ry0 {
+            return;
+        }
+        for y in ry0..ry1 {
+            self.buf[y * self.w + rx0..y * self.w + rx1].fill(255);
+        }
+    }
+
+    fn draw_aa_segment(&mut self, x0: f64, y0: f64, x1: f64, y1: f64, thickness: f64) {
+        let dx = x1 - x0;
+        let dy = y1 - y0;
+        let len_sq = dx * dx + dy * dy;
+        let half_t = (thickness * 0.5).max(0.5);
+        for py in 0..self.h {
+            let cy = (py as f64) + 0.5;
+            for px in 0..self.w {
+                let cx = (px as f64) + 0.5;
+                let dist = if len_sq <= 1e-9 {
+                    (cx - x0).hypot(cy - y0)
+                } else {
+                    let t = (((cx - x0) * dx + (cy - y0) * dy) / len_sq).clamp(0.0, 1.0);
+                    (cx - (x0 + t * dx)).hypot(cy - (y0 + t * dy))
+                };
+                let cov = (half_t + 0.5 - dist).clamp(0.0, 1.0);
+                let a = (cov * 255.0).round() as u8;
+                self.set_max(px as i32, py as i32, a);
+            }
+        }
+    }
+
+    /// Renders a filled polygon using 4x4 supersampling so diagonal/curved Powerline and
+    /// Legacy Computing mosaic edges are crisp and free of seam gaps.
+    fn fill_half_space(&mut self, inside: impl Fn(f64, f64) -> bool) {
+        const OFFSETS: [f64; 4] = [0.125, 0.375, 0.625, 0.875];
+        for py in 0..self.h {
+            for px in 0..self.w {
+                let mut hits = 0u32;
+                for &oy in &OFFSETS {
+                    let sy = (py as f64) + oy;
+                    for &ox in &OFFSETS {
+                        if inside((px as f64) + ox, sy) {
+                            hits += 1;
+                        }
+                    }
+                }
+                if hits > 0 {
+                    let a = ((hits * 255 + 8) / 16).min(255) as u8;
+                    self.set_max(px as i32, py as i32, a);
+                }
+            }
+        }
+    }
+
+    fn finish_cropped(self) -> ProceduralSpriteMask {
+        let mut min_x = self.w;
+        let mut min_y = self.h;
+        let mut max_x = 0usize;
+        let mut max_y = 0usize;
+        for y in 0..self.h {
+            let row = &self.buf[y * self.w..(y + 1) * self.w];
+            for (x, &a) in row.iter().enumerate() {
+                if a > 0 {
+                    min_x = min_x.min(x);
+                    min_y = min_y.min(y);
+                    max_x = max_x.max(x + 1);
+                    max_y = max_y.max(y + 1);
+                }
+            }
+        }
+        if max_x <= min_x || max_y <= min_y {
+            return ProceduralSpriteMask {
+                width: 0,
+                height: 0,
+                crop_x: 0,
+                crop_y: 0,
+                alpha: Vec::new(),
+            };
+        }
+        let cw = max_x - min_x;
+        let ch = max_y - min_y;
+        let mut alpha = Vec::with_capacity(cw * ch);
+        for y in min_y..max_y {
+            alpha.extend_from_slice(&self.buf[y * self.w + min_x..y * self.w + max_x]);
+        }
+        ProceduralSpriteMask {
+            width: cw as u32,
+            height: ch as u32,
+            crop_x: min_x as i32,
+            crop_y: min_y as i32,
+            alpha,
+        }
     }
 }
 
-fn render_box_drawing_quads(
-    ch: char,
-    cell: Rect,
-    color: ColorRgba,
-    id_prefix: &str,
-    z_layer: u8,
-    scene: &mut RenderScene,
-) {
-    let mut seq = 0usize;
-    let mut emit = |r: Rect| {
-        push_glyph_quad(scene, format!("{id_prefix}_{seq}"), r, color, z_layer);
-        seq += 1;
-    };
+fn draw_box_drawing_sprite(canvas: &mut SpriteCanvas, ch: char) {
+    let w = canvas.w as i32;
+    let h = canvas.h as i32;
+    let wf = canvas.w as f64;
+    let hf = canvas.h as f64;
+    let t_l = (wf / 8.0).round().max(1.0) as i32;
+    let t_h = (t_l * 2).min((w / 2).max(1)).max(t_l + 1);
+    let cx0 = (w - t_l) / 2;
+    let cx1 = cx0 + t_l;
+    let cy0 = (h - t_l) / 2;
+    let cy1 = cy0 + t_l;
+    let hcx0 = (w - t_h) / 2;
+    let hcx1 = hcx0 + t_h;
+    let hcy0 = (h - t_h) / 2;
+    let hcy1 = hcy0 + t_h;
 
+    // 1. Anti-aliased diagonals (`╱`, `╲`, `╳`).
     if matches!(ch, '╱' | '╲' | '╳') {
-        let steps = 4usize;
-        let sw = (cell.width / steps as f64).max(1.0);
-        let sh = (cell.height / steps as f64).max(1.0);
-        for i in 0..steps {
-            let y = cell.y + (i as f64) * sh;
-            if matches!(ch, '╲' | '╳') {
-                emit(Rect::new(cell.x + (i as f64) * sw, y, sw, sh));
-            }
-            if matches!(ch, '╱' | '╳') {
-                let x = cell.x + ((steps - 1 - i) as f64) * sw;
-                emit(Rect::new(x, y, sw, sh));
+        let thickness = f64::from(t_l);
+        if matches!(ch, '╱' | '╳') {
+            canvas.draw_aa_segment(0.0, hf, wf, 0.0, thickness);
+        }
+        if matches!(ch, '╲' | '╳') {
+            canvas.draw_aa_segment(0.0, 0.0, wf, hf, thickness);
+        }
+        return;
+    }
+
+    // 2. Smooth anti-aliased rounded corners (`╭`, `╮`, `╰`, `╯`).
+    if matches!(ch, '╭' | '╮' | '╰' | '╯') {
+        let cx_mid = f64::from(cx0 + cx1) * 0.5;
+        let cy_mid = f64::from(cy0 + cy1) * 0.5;
+        let half_t = f64::from(t_l) * 0.5;
+        let r = (wf - cx_mid)
+            .min(hf - cy_mid)
+            .min(cx_mid)
+            .min(cy_mid)
+            .max(1.0);
+        let (right_arm, down_arm) = match ch {
+            '╭' => (true, true),
+            '╮' => (false, true),
+            '╰' => (true, false),
+            _ => (false, false),
+        };
+        let ox = if right_arm { cx_mid + r } else { cx_mid - r };
+        let oy = if down_arm { cy_mid + r } else { cy_mid - r };
+        for py in 0..canvas.h {
+            let y = (py as f64) + 0.5;
+            for px in 0..canvas.w {
+                let x = (px as f64) + 0.5;
+                let in_x_quad = if right_arm { x <= ox } else { x >= ox };
+                let in_y_quad = if down_arm { y <= oy } else { y >= oy };
+                let dist = if in_x_quad && in_y_quad {
+                    ((x - ox).hypot(y - oy) - r).abs()
+                } else if !in_x_quad && in_y_quad {
+                    (y - cy_mid).abs()
+                } else if in_x_quad && !in_y_quad {
+                    (x - cx_mid).abs()
+                } else {
+                    f64::INFINITY
+                };
+                if dist.is_finite() {
+                    let cov = (half_t + 0.5 - dist).clamp(0.0, 1.0);
+                    let a = (cov * 255.0).round() as u8;
+                    canvas.set_max(px as i32, py as i32, a);
+                }
             }
         }
         return;
     }
 
+    // 3. Real dashed/dotted lines (`╌╍┄┅┈┉╎╏┆┇┊┋`).
+    let dash_spec: Option<(bool, usize, bool)> = match ch {
+        '╌' => Some((true, 2, false)),
+        '╍' => Some((true, 2, true)),
+        '┄' => Some((true, 3, false)),
+        '┅' => Some((true, 3, true)),
+        '┈' => Some((true, 4, false)),
+        '┉' => Some((true, 4, true)),
+        '╎' => Some((false, 2, false)),
+        '╏' => Some((false, 2, true)),
+        '┆' => Some((false, 3, false)),
+        '┇' => Some((false, 3, true)),
+        '┊' => Some((false, 4, false)),
+        '┋' => Some((false, 4, true)),
+        _ => None,
+    };
+    if let Some((horiz, count, heavy)) = dash_spec {
+        if horiz {
+            let (y0, y1) = if heavy { (hcy0, hcy1) } else { (cy0, cy1) };
+            let n = count as i32;
+            let gap = ((w / (n * 2)).max(1)).min((w - n).max(1) / n.max(1)).max(1);
+            let dash_w = ((w - gap * n) / n).max(1);
+            let step = (dash_w + gap).max(2);
+            let start_off = ((w - (n * step - gap)) / 2).max(0);
+            for i in 0..n {
+                let x0 = start_off + i * step;
+                if x0 < w {
+                    canvas.fill_rect(x0, y0, (x0 + dash_w).min(w), y1);
+                }
+            }
+        } else {
+            let (x0, x1) = if heavy { (hcx0, hcx1) } else { (cx0, cx1) };
+            let n = count as i32;
+            let gap = ((h / (n * 3)).max(1)).min((h - n).max(1) / n.max(1)).max(1);
+            let dash_h = ((h - gap * n) / n).max(1);
+            let step = (dash_h + gap).max(2);
+            let start_off = ((h - (n * step - gap)) / 2).max(0);
+            for i in 0..n {
+                let y0 = start_off + i * step;
+                if y0 < h {
+                    canvas.fill_rect(x0, y0, x1, (y0 + dash_h).min(h));
+                }
+            }
+        }
+        return;
+    }
+
+    // 4. Standard light/heavy/double straight arms and junctions.
     let Some((left, right, up, down)) = box_drawing_arms(ch) else {
-        // Fallback thin centered line for any rare box-drawing glyph.
-        emit(Rect::new(
-            cell.x,
-            cell.y + cell.height * 0.5 - 0.75,
-            cell.width,
-            1.5,
-        ));
+        canvas.fill_rect(0, cy0, w, cy1);
         return;
     };
 
-    let cx = cell.x + cell.width * 0.5;
-    let cy = cell.y + cell.height * 0.5;
-    let stroke_t = |style: u8| match style {
-        2 => 2.5,
-        _ => 1.5,
+    let d_gap = t_l.max(1);
+    let dy_top = ((h - (t_l * 2 + d_gap)) / 2).max(0);
+    let dy_bot = (dy_top + t_l + d_gap).min(h - t_l).max(0);
+    let dx_left = ((w - (t_l * 2 + d_gap)) / 2).max(0);
+    let dx_right = (dx_left + t_l + d_gap).min(w - t_l).max(0);
+
+    // Center extent used by single/heavy arms to join cleanly with perpendicular arms.
+    let v_span_l = if up == 3 || down == 3 {
+        dx_left
+    } else if up == 2 || down == 2 {
+        hcx0
+    } else {
+        cx0
+    };
+    let v_span_r = if up == 3 || down == 3 {
+        dx_right + t_l
+    } else if up == 2 || down == 2 {
+        hcx1
+    } else {
+        cx1
+    };
+    let h_span_t = if left == 3 || right == 3 {
+        dy_top
+    } else if left == 2 || right == 2 {
+        hcy0
+    } else {
+        cy0
+    };
+    let h_span_b = if left == 3 || right == 3 {
+        dy_bot + t_l
+    } else if left == 2 || right == 2 {
+        hcy1
+    } else {
+        cy1
     };
 
     if left == 3 {
-        emit(Rect::new(cell.x, cy - 2.0, cell.width * 0.5 + 1.0, 1.0));
-        emit(Rect::new(cell.x, cy + 1.0, cell.width * 0.5 + 1.0, 1.0));
+        let end_top = if up == 3 {
+            dx_left + t_l
+        } else if right == 3 {
+            cx1
+        } else if down == 3 {
+            dx_right + t_l
+        } else {
+            v_span_r
+        };
+        let end_bot = if down == 3 {
+            dx_left + t_l
+        } else if right == 3 {
+            cx1
+        } else if up == 3 {
+            dx_right + t_l
+        } else {
+            v_span_r
+        };
+        canvas.fill_rect(0, dy_top, end_top, dy_top + t_l);
+        canvas.fill_rect(0, dy_bot, end_bot, dy_bot + t_l);
     } else if left > 0 {
-        let t = stroke_t(left);
-        emit(Rect::new(
-            cell.x,
-            cy - t * 0.5,
-            cell.width * 0.5 + t * 0.5,
-            t,
-        ));
+        let (y0, y1) = if left == 2 { (hcy0, hcy1) } else { (cy0, cy1) };
+        let x1 = if right == 0 { v_span_r } else { cx1 };
+        canvas.fill_rect(0, y0, x1, y1);
     }
 
     if right == 3 {
-        emit(Rect::new(cx - 1.0, cy - 2.0, cell.width * 0.5 + 1.0, 1.0));
-        emit(Rect::new(cx - 1.0, cy + 1.0, cell.width * 0.5 + 1.0, 1.0));
+        let start_top = if up == 3 {
+            dx_right
+        } else if left == 3 {
+            cx0
+        } else if down == 3 {
+            dx_left
+        } else {
+            v_span_l
+        };
+        let start_bot = if down == 3 {
+            dx_right
+        } else if left == 3 {
+            cx0
+        } else if up == 3 {
+            dx_left
+        } else {
+            v_span_l
+        };
+        canvas.fill_rect(start_top, dy_top, w, dy_top + t_l);
+        canvas.fill_rect(start_bot, dy_bot, w, dy_bot + t_l);
     } else if right > 0 {
-        let t = stroke_t(right);
-        emit(Rect::new(
-            cx - t * 0.5,
-            cy - t * 0.5,
-            cell.width * 0.5 + t * 0.5,
-            t,
-        ));
+        let (y0, y1) = if right == 2 { (hcy0, hcy1) } else { (cy0, cy1) };
+        let x0 = if left == 0 { v_span_l } else { cx0 };
+        canvas.fill_rect(x0, y0, w, y1);
     }
 
     if up == 3 {
-        emit(Rect::new(cx - 2.0, cell.y, 1.0, cell.height * 0.5 + 1.0));
-        emit(Rect::new(cx + 1.0, cell.y, 1.0, cell.height * 0.5 + 1.0));
+        let end_l = if left == 3 {
+            dy_top + t_l
+        } else if down == 3 {
+            cy1
+        } else if right == 3 {
+            dy_bot + t_l
+        } else {
+            h_span_b
+        };
+        let end_r = if right == 3 {
+            dy_top + t_l
+        } else if down == 3 {
+            cy1
+        } else if left == 3 {
+            dy_bot + t_l
+        } else {
+            h_span_b
+        };
+        canvas.fill_rect(dx_left, 0, dx_left + t_l, end_l);
+        canvas.fill_rect(dx_right, 0, dx_right + t_l, end_r);
     } else if up > 0 {
-        let t = stroke_t(up);
-        emit(Rect::new(
-            cx - t * 0.5,
-            cell.y,
-            t,
-            cell.height * 0.5 + t * 0.5,
-        ));
+        let (x0, x1) = if up == 2 { (hcx0, hcx1) } else { (cx0, cx1) };
+        let y1 = if down == 0 { h_span_b } else { cy1 };
+        canvas.fill_rect(x0, 0, x1, y1);
     }
 
     if down == 3 {
-        emit(Rect::new(cx - 2.0, cy - 1.0, 1.0, cell.height * 0.5 + 1.0));
-        emit(Rect::new(cx + 1.0, cy - 1.0, 1.0, cell.height * 0.5 + 1.0));
+        let start_l = if left == 3 {
+            dy_bot
+        } else if up == 3 {
+            cy0
+        } else if right == 3 {
+            dy_top
+        } else {
+            h_span_t
+        };
+        let start_r = if right == 3 {
+            dy_bot
+        } else if up == 3 {
+            cy0
+        } else if left == 3 {
+            dy_top
+        } else {
+            h_span_t
+        };
+        canvas.fill_rect(dx_left, start_l, dx_left + t_l, h);
+        canvas.fill_rect(dx_right, start_r, dx_right + t_l, h);
     } else if down > 0 {
-        let t = stroke_t(down);
-        emit(Rect::new(
-            cx - t * 0.5,
-            cy - t * 0.5,
-            t,
-            cell.height * 0.5 + t * 0.5,
-        ));
+        let (x0, x1) = if down == 2 { (hcx0, hcx1) } else { (cx0, cx1) };
+        let y0 = if up == 0 { h_span_t } else { cy0 };
+        canvas.fill_rect(x0, y0, x1, h);
     }
 }
 
-fn render_block_element_quads(
-    ch: char,
-    cell: Rect,
-    color: ColorRgba,
-    id_prefix: &str,
-    z_layer: u8,
-    scene: &mut RenderScene,
-) {
+fn draw_block_element_sprite(canvas: &mut SpriteCanvas, ch: char) {
     let cp = ch as u32;
-    let hw = cell.width * 0.5;
-    let hh = cell.height * 0.5;
+    let w = canvas.w as i32;
+    let h = canvas.h as i32;
+    let hw = w / 2;
+    let hh = h / 2;
     match cp {
-        0x2580 => push_glyph_quad(
-            scene,
-            format!("{id_prefix}_0"),
-            Rect::new(cell.x, cell.y, cell.width, hh),
-            color,
-            z_layer,
-        ),
+        0x2580 => canvas.fill_rect(0, 0, w, hh),
         0x2581..=0x2588 => {
-            let frac = f64::from(cp - 0x2580) / 8.0;
-            let h = cell.height * frac;
-            push_glyph_quad(
-                scene,
-                format!("{id_prefix}_0"),
-                Rect::new(cell.x, cell.y + cell.height - h, cell.width, h),
-                color,
-                z_layer,
-            );
+            let k = (cp - 0x2580) as i32;
+            let bar_h = ((k * h + 4) / 8).clamp(1, h);
+            canvas.fill_rect(0, h - bar_h, w, h);
         }
         0x2589..=0x258F => {
-            let frac = f64::from(0x2590 - cp) / 8.0;
-            push_glyph_quad(
-                scene,
-                format!("{id_prefix}_0"),
-                Rect::new(cell.x, cell.y, cell.width * frac, cell.height),
-                color,
-                z_layer,
-            );
+            let k = (0x2590 - cp) as i32;
+            let bar_w = ((k * w + 4) / 8).clamp(1, w);
+            canvas.fill_rect(0, 0, bar_w, h);
         }
-        0x2590 => push_glyph_quad(
-            scene,
-            format!("{id_prefix}_0"),
-            Rect::new(cell.x + hw, cell.y, hw, cell.height),
-            color,
-            z_layer,
-        ),
+        0x2590 => canvas.fill_rect(hw, 0, w, h),
+        // Crisp pixel-snapped stippled shades (`░` 25%, `▒` 50%, `▓` 75%).
         0x2591..=0x2593 => {
-            let alpha_scale = match cp {
-                0x2591 => 64u16,
-                0x2592 => 128u16,
-                _ => 192u16,
-            };
-            let a = ((u16::from(color.a) * alpha_scale) / 255) as u8;
-            push_glyph_quad(
-                scene,
-                format!("{id_prefix}_0"),
-                cell,
-                ColorRgba::rgba(color.r, color.g, color.b, a),
-                z_layer,
-            );
+            let d = ((canvas.w as f64) / 8.0).round().max(1.0) as usize;
+            for py in 0..canvas.h {
+                let gy = py / d;
+                for px in 0..canvas.w {
+                    let gx = px / d;
+                    let on = match cp {
+                        0x2591 => gx.is_multiple_of(2) && gy.is_multiple_of(2),
+                        0x2592 => (gx + gy).is_multiple_of(2),
+                        _ => !((gx % 2 == 1) && (gy % 2 == 1)),
+                    };
+                    if on {
+                        canvas.set_max(px as i32, py as i32, 255);
+                    }
+                }
+            }
         }
-        0x2594 => push_glyph_quad(
-            scene,
-            format!("{id_prefix}_0"),
-            Rect::new(cell.x, cell.y, cell.width, cell.height / 8.0),
-            color,
-            z_layer,
-        ),
+        0x2594 => {
+            let bar_h = ((h + 4) / 8).clamp(1, h);
+            canvas.fill_rect(0, 0, w, bar_h);
+        }
         0x2595 => {
-            let w = cell.width / 8.0;
-            push_glyph_quad(
-                scene,
-                format!("{id_prefix}_0"),
-                Rect::new(cell.x + cell.width - w, cell.y, w, cell.height),
-                color,
-                z_layer,
-            );
+            let bar_w = ((w + 4) / 8).clamp(1, w);
+            canvas.fill_rect(w - bar_w, 0, w, h);
         }
         0x2596..=0x259F => {
             // Bitmask: bit0=UL, bit1=UR, bit2=LL, bit3=LR
@@ -2248,43 +2539,423 @@ fn render_block_element_quads(
                 0x259E => 0b0110,
                 _ => 0b1110,
             };
-            let quads = [
-                (0b0001, Rect::new(cell.x, cell.y, hw, hh)),
-                (0b0010, Rect::new(cell.x + hw, cell.y, hw, hh)),
-                (0b0100, Rect::new(cell.x, cell.y + hh, hw, hh)),
-                (0b1000, Rect::new(cell.x + hw, cell.y + hh, hw, hh)),
-            ];
-            for (i, (bit, rect)) in quads.into_iter().enumerate() {
-                if (mask & bit) != 0 {
-                    push_glyph_quad(scene, format!("{id_prefix}_{i}"), rect, color, z_layer);
-                }
+            if (mask & 0b0001) != 0 {
+                canvas.fill_rect(0, 0, hw, hh);
+            }
+            if (mask & 0b0010) != 0 {
+                canvas.fill_rect(hw, 0, w, hh);
+            }
+            if (mask & 0b0100) != 0 {
+                canvas.fill_rect(0, hh, hw, h);
+            }
+            if (mask & 0b1000) != 0 {
+                canvas.fill_rect(hw, hh, w, h);
             }
         }
         _ => {}
     }
 }
 
-/// Renders geometric fallback quads for box-drawing and block-element symbols,
-/// returning how the caller should handle the character in `SceneText`.
-pub fn render_glyph_fallback(
-    ch: char,
-    cell: Rect,
-    color: ColorRgba,
-    id_prefix: &str,
-    z_layer: u8,
-    scene: &mut RenderScene,
-) -> GlyphFallback {
-    let kind = classify_glyph_fallback(ch);
-    if kind != GlyphFallback::RenderedQuads {
-        return kind;
+fn draw_braille_sprite(canvas: &mut SpriteCanvas, ch: char) {
+    let bits = (ch as u32).saturating_sub(0x2800);
+    if bits == 0 {
+        return;
     }
-    let cp = ch as u32;
-    match cp {
-        0x2500..=0x257F => render_box_drawing_quads(ch, cell, color, id_prefix, z_layer, scene),
-        0x2580..=0x259F => render_block_element_quads(ch, cell, color, id_prefix, z_layer, scene),
+    let w = canvas.w as i32;
+    let h = canvas.h as i32;
+    // Keep crisp horizontal breathing room both between the two columns and across adjacent cells.
+    let dw = (w / 4).max(1);
+    let inner_gap = (w / 4).max(1);
+    let x0 = ((w - dw * 2 - inner_gap) / 2).max(0);
+    let x1 = (x0 + dw + inner_gap).min((w - dw).max(0));
+    let max_dh = ((h - 4) / 4).clamp(1, (h / 4).max(1));
+    let dh = dw.min(max_dh).max(1);
+
+    let dot_map: [(u32, usize, usize); 8] = [
+        (0, 0, 0),
+        (1, 0, 1),
+        (2, 0, 2),
+        (6, 0, 3),
+        (3, 1, 0),
+        (4, 1, 1),
+        (5, 1, 2),
+        (7, 1, 3),
+    ];
+    for (bit, col, row) in dot_map {
+        if (bits & (1 << bit)) != 0 {
+            let bx = if col == 0 { x0 } else { x1 };
+            let cy = (((2 * row as i32 + 1) * h) / 8).clamp(0, h - 1);
+            let by = (cy - dh / 2).clamp(0, (h - dh).max(0));
+            canvas.fill_rect(bx, by, (bx + dw).min(w), (by + dh).min(h));
+        }
+    }
+}
+
+fn draw_powerline_sprite(canvas: &mut SpriteCanvas, ch: char) {
+    let wf = canvas.w as f64;
+    let hf = canvas.h as f64;
+    let half_h = hf * 0.5;
+    let t = (wf / 8.0).round().max(1.0);
+    match ch as u32 {
+        // `` solid right triangle
+        0xE0B0 => canvas.fill_half_space(|x, y| {
+            let norm_y = ((y - half_h).abs() / half_h.max(1e-6)).clamp(0.0, 1.0);
+            x <= wf * (1.0 - norm_y)
+        }),
+        // `` thin right chevron
+        0xE0B1 => {
+            canvas.draw_aa_segment(0.0, 0.0, wf, half_h, t);
+            canvas.draw_aa_segment(wf, half_h, 0.0, hf, t);
+        }
+        // `` solid left triangle
+        0xE0B2 => canvas.fill_half_space(|x, y| {
+            let norm_y = ((y - half_h).abs() / half_h.max(1e-6)).clamp(0.0, 1.0);
+            x >= wf * norm_y
+        }),
+        // `` thin left chevron
+        0xE0B3 => {
+            canvas.draw_aa_segment(wf, 0.0, 0.0, half_h, t);
+            canvas.draw_aa_segment(0.0, half_h, wf, hf, t);
+        }
+        // `` solid right rounded cap
+        0xE0B4 => canvas.fill_half_space(|x, y| {
+            let nx = x / wf.max(1e-6);
+            let ny = (y - half_h) / half_h.max(1e-6);
+            nx * nx + ny * ny <= 1.0
+        }),
+        // `` solid left rounded cap
+        0xE0B6 => canvas.fill_half_space(|x, y| {
+            let nx = (wf - x) / wf.max(1e-6);
+            let ny = (y - half_h) / half_h.max(1e-6);
+            nx * nx + ny * ny <= 1.0
+        }),
+        // `` thin right / `` thin left rounded arc
+        0xE0B5 | 0xE0B7 => {
+            let from_right = (ch as u32) == 0xE0B7;
+            let half_t = t * 0.5;
+            let inv_rx = 1.0 / (wf - half_t).max(1.0);
+            let inv_ry = 1.0 / (half_h - half_t).max(1.0);
+            for py in 0..canvas.h {
+                let y = (py as f64) + 0.5;
+                let ny = (y - half_h) * inv_ry;
+                for px in 0..canvas.w {
+                    let x = (px as f64) + 0.5;
+                    let nx = (if from_right { wf - x } else { x }) * inv_rx;
+                    let radial = (nx * nx + ny * ny).sqrt();
+                    let grad = (nx * inv_rx).hypot(ny * inv_ry).max(1e-6);
+                    let dist = (radial - 1.0).abs() * radial / grad;
+                    let cov = (half_t + 0.5 - dist).clamp(0.0, 1.0);
+                    canvas.set_max(px as i32, py as i32, (cov * 255.0).round() as u8);
+                }
+            }
+        }
+        // Extra Powerline diagonal triangles & separators (`..`).
+        0xE0B8 => canvas.fill_half_space(|x, y| x / wf <= y / hf),
+        0xE0B9 => canvas.draw_aa_segment(0.0, 0.0, wf, hf, t),
+        0xE0BA => canvas.fill_half_space(|x, y| x / wf + y / hf >= 1.0),
+        0xE0BB => canvas.draw_aa_segment(0.0, hf, wf, 0.0, t),
+        0xE0BC => canvas.fill_half_space(|x, y| x / wf + y / hf <= 1.0),
+        0xE0BD => canvas.draw_aa_segment(0.0, hf, wf, 0.0, t),
+        0xE0BE => canvas.fill_half_space(|x, y| x / wf >= y / hf),
+        0xE0BF => canvas.draw_aa_segment(0.0, 0.0, wf, hf, t),
         _ => {}
     }
-    GlyphFallback::RenderedQuads
+}
+
+fn draw_legacy_computing_sprite(canvas: &mut SpriteCanvas, ch: char) {
+    let cp = ch as u32;
+    let w = canvas.w as i32;
+    let h = canvas.h as i32;
+    let wf = canvas.w as f64;
+    let hf = canvas.h as f64;
+    let t = (wf / 8.0).round().max(1.0);
+
+    // 1. All 60 Unicode 13.0 Block Sextants (`U+1FB00..=U+1FB3B`).
+    if (0x1FB00..=0x1FB3B).contains(&cp) {
+        let mut mask = (cp - 0x1FB00) + 1;
+        if mask >= 21 {
+            mask += 1;
+        }
+        if mask >= 42 {
+            mask += 1;
+        }
+        let xs = [0, w / 2, w];
+        let ys = [0, h / 3, (2 * h) / 3, h];
+        for row in 0..3usize {
+            for col in 0..2usize {
+                let bit = row * 2 + col;
+                if (mask & (1 << bit)) != 0 {
+                    canvas.fill_rect(xs[col], ys[row], xs[col + 1], ys[row + 1]);
+                }
+            }
+        }
+        return;
+    }
+
+    // 2. Smooth mosaic diagonal wedges/triangles (`U+1FB3C..=U+1FB6F`).
+    if (0x1FB3C..=0x1FB6F).contains(&cp) {
+        let fill_line = |c: &mut SpriteCanvas, x0: f64, y0: f64, x1: f64, y1: f64, flip: bool| {
+            let dx = x1 - x0;
+            let dy = y1 - y0;
+            c.fill_half_space(|x, y| {
+                let cross = dx * (y - y0) - dy * (x - x0);
+                if flip { cross <= 0.0 } else { cross >= 0.0 }
+            });
+        };
+        let third = hf / 3.0;
+        let two_third = (2.0 * hf) / 3.0;
+        let half_w = wf * 0.5;
+        let half_h = hf * 0.5;
+        match cp {
+            0x1FB3C => fill_line(canvas, 0.0, two_third, half_w, hf, false),
+            0x1FB3D => fill_line(canvas, 0.0, two_third, wf, hf, false),
+            0x1FB3E => fill_line(canvas, 0.0, third, half_w, hf, false),
+            0x1FB3F => fill_line(canvas, 0.0, third, wf, hf, false),
+            0x1FB40 => fill_line(canvas, 0.0, 0.0, half_w, hf, false),
+            0x1FB41 => fill_line(canvas, 0.0, two_third, half_w, 0.0, false),
+            0x1FB42 => fill_line(canvas, 0.0, two_third, wf, 0.0, false),
+            0x1FB43 => fill_line(canvas, 0.0, third, half_w, 0.0, false),
+            0x1FB44 => fill_line(canvas, 0.0, third, wf, 0.0, false),
+            0x1FB45 => fill_line(canvas, 0.0, hf, half_w, 0.0, false),
+            0x1FB46 => fill_line(canvas, 0.0, two_third, wf, third, false),
+            0x1FB47 => fill_line(canvas, half_w, hf, wf, two_third, false),
+            0x1FB48 => fill_line(canvas, 0.0, hf, wf, two_third, false),
+            0x1FB49 => fill_line(canvas, half_w, hf, wf, third, false),
+            0x1FB4A => fill_line(canvas, 0.0, hf, wf, third, false),
+            0x1FB4B => fill_line(canvas, half_w, hf, wf, 0.0, false),
+            0x1FB4C => fill_line(canvas, half_w, 0.0, wf, two_third, false),
+            0x1FB4D => fill_line(canvas, 0.0, 0.0, wf, two_third, false),
+            0x1FB4E => fill_line(canvas, half_w, 0.0, wf, third, false),
+            0x1FB4F => fill_line(canvas, 0.0, 0.0, wf, third, false),
+            0x1FB50 => fill_line(canvas, half_w, 0.0, wf, hf, false),
+            0x1FB51 => fill_line(canvas, 0.0, third, wf, two_third, false),
+            0x1FB52..=0x1FB67 => {
+                // Upper/inverted counterparts of `1FB3C..=1FB51`.
+                let base = cp - 0x1FB52 + 0x1FB3C;
+                let mut tmp = SpriteCanvas::new(canvas.w, canvas.h);
+                if let Some(base_ch) = char::from_u32(base) {
+                    draw_legacy_computing_sprite(&mut tmp, base_ch);
+                }
+                for (dst, &src) in canvas.buf.iter_mut().zip(tmp.buf.iter()) {
+                    *dst = 255 - src;
+                }
+            }
+            // Three-quarters triangular blocks (`U+1FB68..=U+1FB6B`: complements of 1/4 triangles).
+            0x1FB68 => canvas.fill_half_space(|x, y| !(x / wf <= y / hf && x / wf + y / hf <= 1.0)),
+            0x1FB69 => canvas.fill_half_space(|x, y| !(x / wf >= y / hf && x / wf + y / hf <= 1.0)),
+            0x1FB6A => canvas.fill_half_space(|x, y| !(x / wf >= y / hf && x / wf + y / hf >= 1.0)),
+            0x1FB6B => canvas.fill_half_space(|x, y| !(x / wf <= y / hf && x / wf + y / hf >= 1.0)),
+            0x1FB6C => canvas.fill_half_space(|x, y| {
+                let d = ((y - half_h).abs() / half_h.max(1e-6)).clamp(0.0, 1.0);
+                x <= half_w * (1.0 - d)
+            }),
+            0x1FB6D => canvas.fill_half_space(|x, y| {
+                let d = ((x - half_w).abs() / half_w.max(1e-6)).clamp(0.0, 1.0);
+                y <= half_h * (1.0 - d)
+            }),
+            0x1FB6E => canvas.fill_half_space(|x, y| {
+                let d = ((y - half_h).abs() / half_h.max(1e-6)).clamp(0.0, 1.0);
+                x >= wf - half_w * (1.0 - d)
+            }),
+            0x1FB6F => canvas.fill_half_space(|x, y| {
+                let d = ((x - half_w).abs() / half_w.max(1e-6)).clamp(0.0, 1.0);
+                y >= hf - half_h * (1.0 - d)
+            }),
+            _ => {}
+        }
+        return;
+    }
+
+    // 3. Eighth-block lines, L-corners, partial fills, shades, checkerboards (`U+1FB70..=U+1FBAF`).
+    let eighth_x = |k: i32| ((k * w + 4) / 8).clamp(0, w);
+    let eighth_y = |k: i32| ((k * h + 4) / 8).clamp(0, h);
+    match cp {
+        0x1FB70..=0x1FB75 => {
+            let k = (cp - 0x1FB70) as i32 + 1;
+            canvas.fill_rect(eighth_x(k), 0, eighth_x(k + 1).max(eighth_x(k) + 1), h);
+        }
+        0x1FB76..=0x1FB7B => {
+            let k = (cp - 0x1FB76) as i32 + 1;
+            canvas.fill_rect(0, eighth_y(k), w, eighth_y(k + 1).max(eighth_y(k) + 1));
+        }
+        0x1FB7C => {
+            canvas.fill_rect(0, 0, eighth_x(1).max(1), h);
+            canvas.fill_rect(0, h - eighth_y(1).max(1), w, h);
+        }
+        0x1FB7D => {
+            canvas.fill_rect(0, 0, eighth_x(1).max(1), h);
+            canvas.fill_rect(0, 0, w, eighth_y(1).max(1));
+        }
+        0x1FB7E => {
+            canvas.fill_rect(w - eighth_x(1).max(1), 0, w, h);
+            canvas.fill_rect(0, 0, w, eighth_y(1).max(1));
+        }
+        0x1FB7F => {
+            canvas.fill_rect(w - eighth_x(1).max(1), 0, w, h);
+            canvas.fill_rect(0, h - eighth_y(1).max(1), w, h);
+        }
+        0x1FB80 => {
+            canvas.fill_rect(0, 0, w, eighth_y(1).max(1));
+            canvas.fill_rect(0, h - eighth_y(1).max(1), w, h);
+        }
+        0x1FB81 => {
+            for k in [0, 2, 4, 7] {
+                canvas.fill_rect(0, eighth_y(k), w, eighth_y(k + 1).max(eighth_y(k) + 1));
+            }
+        }
+        0x1FB82..=0x1FB86 => {
+            let k = (cp - 0x1FB82) as i32 + 2;
+            canvas.fill_rect(0, 0, w, eighth_y(k).max(1));
+        }
+        0x1FB87..=0x1FB8B => {
+            let k = (cp - 0x1FB87) as i32 + 2;
+            canvas.fill_rect(w - eighth_x(k).max(1), 0, w, h);
+        }
+        0x1FB8C..=0x1FB92 | 0x1FB94..=0x1FB99 => {
+            let d = (wf / 8.0).round().max(1.0) as usize;
+            let hw = canvas.w / 2;
+            let hh = canvas.h / 2;
+            for py in 0..canvas.h {
+                for px in 0..canvas.w {
+                    let check = ((px / d) + (py / d)).is_multiple_of(2);
+                    let on = match cp {
+                        0x1FB8C => px < hw && check,
+                        0x1FB8D => px >= hw && check,
+                        0x1FB8E => py < hh && check,
+                        0x1FB8F => py >= hh && check,
+                        0x1FB90 => !check,
+                        0x1FB91 => py < hh || check,
+                        0x1FB92 => py >= hh || check,
+                        0x1FB94 => px >= hw || check,
+                        0x1FB95 => check,
+                        0x1FB96 => !check,
+                        0x1FB97 => (py / d).is_multiple_of(2),
+                        0x1FB98 => ((px + py) / d).is_multiple_of(4),
+                        0x1FB99 => ((px + canvas.h - py) / d).is_multiple_of(4),
+                        _ => false,
+                    };
+                    if on {
+                        canvas.set_max(px as i32, py as i32, 255);
+                    }
+                }
+            }
+        }
+        0x1FB9A => canvas.fill_half_space(|x, y| (x / wf >= y / hf) == (x / wf + y / hf <= 1.0)),
+        0x1FB9B => canvas.fill_half_space(|x, y| (x / wf >= y / hf) != (x / wf + y / hf <= 1.0)),
+        0x1FB9C..=0x1FB9F => {
+            canvas.fill_half_space(|x, y| match cp {
+                0x1FB9C => x / wf + y / hf <= 1.0,
+                0x1FB9D => x / wf >= y / hf,
+                0x1FB9E => x / wf + y / hf >= 1.0,
+                _ => x / wf <= y / hf,
+            });
+        }
+        0x1FBA0..=0x1FBAE => {
+            let mx = wf * 0.5;
+            let my = hf * 0.5;
+            let segs: &[(f64, f64, f64, f64)] = match cp {
+                0x1FBA0 => &[(0.0, my, mx, 0.0)],
+                0x1FBA1 => &[(mx, 0.0, wf, my)],
+                0x1FBA2 => &[(0.0, my, mx, hf)],
+                0x1FBA3 => &[(mx, hf, wf, my)],
+                0x1FBA4 => &[(0.0, my, mx, 0.0), (0.0, my, mx, hf)],
+                0x1FBA5 => &[(mx, 0.0, wf, my), (mx, hf, wf, my)],
+                0x1FBA6 => &[(0.0, my, mx, hf), (mx, hf, wf, my)],
+                0x1FBA7 => &[(0.0, my, mx, 0.0), (mx, 0.0, wf, my)],
+                0x1FBA8 => &[(0.0, my, mx, 0.0), (mx, hf, wf, my)],
+                0x1FBA9 => &[(mx, 0.0, wf, my), (0.0, my, mx, hf)],
+                0x1FBAA => &[(mx, 0.0, wf, my), (0.0, my, mx, hf), (mx, hf, wf, my)],
+                0x1FBAB => &[(0.0, my, mx, 0.0), (0.0, my, mx, hf), (mx, hf, wf, my)],
+                0x1FBAC => &[(0.0, my, mx, 0.0), (mx, 0.0, wf, my), (mx, hf, wf, my)],
+                0x1FBAD => &[(0.0, my, mx, 0.0), (mx, 0.0, wf, my), (0.0, my, mx, hf)],
+                _ => &[
+                    (0.0, my, mx, 0.0),
+                    (mx, 0.0, wf, my),
+                    (0.0, my, mx, hf),
+                    (mx, hf, wf, my),
+                ],
+            };
+            for &(x0, y0, x1, y1) in segs {
+                canvas.draw_aa_segment(x0, y0, x1, y1, t);
+            }
+        }
+        // `U+1FBAF`: BOX DRAWINGS LIGHT HORIZONTAL WITH VERTICAL STROKE.
+        0x1FBAF => {
+            let s = (t as i32).max(1);
+            let cy0 = (h - s) / 2;
+            let cx0 = (w - s) / 2;
+            let v_pad = (h / 4).max(1);
+            canvas.fill_rect(0, cy0, w, cy0 + s);
+            canvas.fill_rect(cx0, v_pad, cx0 + s, (h - v_pad).max(v_pad + s));
+        }
+        // 7-segment digits (`U+1FBF0..=U+1FBF9`).
+        0x1FBF0..=0x1FBF9 => {
+            // bits: 0=top, 1=top-right, 2=bot-right, 3=bot, 4=bot-left, 5=top-left, 6=mid
+            const SEG_MASKS: [u8; 10] = [
+                0b011_1111, 0b000_0110, 0b101_1011, 0b100_1111, 0b110_0110, 0b110_1101, 0b111_1101,
+                0b000_0111, 0b111_1111, 0b110_1111,
+            ];
+            let mask = SEG_MASKS[(cp - 0x1FBF0) as usize];
+            let s = (t as i32).max(1);
+            let pad = (w / 8).max(1);
+            let x0 = pad;
+            let x1 = (w - pad).max(x0 + s * 2);
+            let y0 = (h / 8).max(1);
+            let y1 = (h - y0).max(y0 + s * 3);
+            let ym = (y0 + y1 - s) / 2;
+            if (mask & 0b000_0001) != 0 {
+                canvas.fill_rect(x0, y0, x1, y0 + s);
+            }
+            if (mask & 0b000_0010) != 0 {
+                canvas.fill_rect(x1 - s, y0, x1, ym + s);
+            }
+            if (mask & 0b000_0100) != 0 {
+                canvas.fill_rect(x1 - s, ym, x1, y1);
+            }
+            if (mask & 0b000_1000) != 0 {
+                canvas.fill_rect(x0, y1 - s, x1, y1);
+            }
+            if (mask & 0b001_0000) != 0 {
+                canvas.fill_rect(x0, ym, x0 + s, y1);
+            }
+            if (mask & 0b010_0000) != 0 {
+                canvas.fill_rect(x0, y0, x0 + s, ym + s);
+            }
+            if (mask & 0b100_0000) != 0 {
+                canvas.fill_rect(x0, ym, x1, ym + s);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Rasterizes a pixel-snapped 2D procedural sprite for `ch` filling an exact physical-pixel cell
+/// of size `cell_w x cell_h`, returning a tightly cropped `R8Unorm` alpha mask for the glyph atlas.
+///
+/// Returns `None` if `ch` is not a procedural sprite character or `cell_w`/`cell_h` is zero.
+#[must_use]
+pub fn rasterize_procedural_sprite(
+    ch: char,
+    cell_w: u32,
+    cell_h: u32,
+) -> Option<ProceduralSpriteMask> {
+    if !is_procedural_sprite_char(ch) || cell_w == 0 || cell_h == 0 {
+        return None;
+    }
+    let w = cell_w.min(MAX_PROCEDURAL_SPRITE_DIM) as usize;
+    let h = cell_h.min(MAX_PROCEDURAL_SPRITE_DIM) as usize;
+    let mut canvas = SpriteCanvas::new(w, h);
+    match ch as u32 {
+        0x2500..=0x257F => draw_box_drawing_sprite(&mut canvas, ch),
+        0x2580..=0x259F => draw_block_element_sprite(&mut canvas, ch),
+        0x2800..=0x28FF => draw_braille_sprite(&mut canvas, ch),
+        0xE0B0..=0xE0BF => draw_powerline_sprite(&mut canvas, ch),
+        0x1FB00..=0x1FB92 | 0x1FB94..=0x1FBAF | 0x1FBF0..=0x1FBF9 => {
+            draw_legacy_computing_sprite(&mut canvas, ch);
+        }
+        _ => return None,
+    }
+    Some(canvas.finish_cropped())
 }
 
 #[cfg(test)]
@@ -2313,35 +2984,57 @@ mod tests {
     }
 
     #[test]
-    fn glyph_fallback_renders_box_drawing_and_blocks_while_unblocking_pua_for_coretext() {
+    fn glyph_fallback_routes_procedural_sprites_and_unblocks_nerdfont_pua() {
         assert_eq!(classify_glyph_fallback('A'), GlyphFallback::Native);
         assert_eq!(classify_glyph_fallback('你'), GlyphFallback::Native);
-        assert_eq!(classify_glyph_fallback('─'), GlyphFallback::RenderedQuads);
-        assert_eq!(classify_glyph_fallback('█'), GlyphFallback::RenderedQuads);
-        assert_eq!(classify_glyph_fallback('\u{E0B0}'), GlyphFallback::Native);
+        for ch in [
+            '─', '╭', '┄', '╱', '█', '▓', '░', '\u{E0B0}', '\u{E0B2}', '\u{E0B4}', '\u{E0B6}', '⠋',
+            '⣿', '\u{1FB00}', '\u{1FB3B}',
+        ] {
+            assert_eq!(
+                classify_glyph_fallback(ch),
+                GlyphFallback::ProceduralSprite,
+                "expected ProceduralSprite for U+{:04X}",
+                ch as u32
+            );
+            let mask_1x = rasterize_procedural_sprite(ch, 8, 21);
+            let mask_2x = rasterize_procedural_sprite(ch, 16, 42);
+            assert!(
+                mask_1x.is_some_and(|m| m.width > 0 && m.height > 0),
+                "expected non-empty 1x sprite for U+{:04X}",
+                ch as u32
+            );
+            assert!(
+                mask_2x.is_some_and(|m| m.width > 0 && m.height > 0),
+                "expected non-empty 2x sprite for U+{:04X}",
+                ch as u32
+            );
+        }
         assert_eq!(classify_glyph_fallback('\u{E0A0}'), GlyphFallback::Native);
         assert_eq!(classify_glyph_fallback('\u{F123}'), GlyphFallback::Native);
         assert_eq!(classify_glyph_fallback('\u{F024B}'), GlyphFallback::Native);
-
-        let mut scene = RenderScene::new(
-            400,
-            200,
-            1.0,
-            ColorRgba::rgb(0, 0, 0),
-            "clean-studio",
-            DisplayMode::Boring,
-        );
-        let cell = Rect::new(10.0, 10.0, 8.06, 21.0);
-        let fg = ColorRgba::rgb(220, 230, 240);
-        for (i, ch) in ['┌', '─', '┼', '═', '█', '▓'].into_iter().enumerate() {
-            let before = scene.quads.len();
-            let res = render_glyph_fallback(ch, cell, fg, &format!("g_{i}"), Z_PANEL, &mut scene);
-            assert_eq!(res, GlyphFallback::RenderedQuads);
-            assert!(
-                scene.quads.len() > before,
-                "expected geometric fallback quads for U+{:04X}",
-                ch as u32
-            );
+        assert!(rasterize_procedural_sprite('A', 16, 42).is_none());
+        // Blank Braille U+2800 produces a valid empty mask; every other claimed procedural codepoint
+        // must produce a non-empty bounded mask (prevents silent invisible glyphs like U+1FBAF).
+        let blank_braille = rasterize_procedural_sprite('\u{2800}', 16, 42);
+        assert!(blank_braille.is_some_and(|m| m.width == 0 && m.height == 0));
+        for range in [
+            0x2500u32..=0x259F,
+            0x2801..=0x28FF,
+            0xE0B0..=0xE0BF,
+            0x1FB00..=0x1FB92,
+            0x1FB94..=0x1FBAF,
+            0x1FBF0..=0x1FBF9,
+        ] {
+            for cp in range {
+                if let Some(ch) = char::from_u32(cp) {
+                    let mask = rasterize_procedural_sprite(ch, 16, 42);
+                    assert!(
+                        mask.is_some_and(|m| m.width > 0 && m.height > 0),
+                        "claimed procedural codepoint U+{cp:04X} must emit a non-empty mask"
+                    );
+                }
+            }
         }
     }
 

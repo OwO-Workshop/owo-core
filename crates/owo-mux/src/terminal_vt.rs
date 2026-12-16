@@ -9,6 +9,7 @@ use std::error::Error;
 use std::fmt;
 use std::io;
 use std::ops::{BitOr, BitOrAssign};
+use std::sync::Arc;
 
 use owo_ctl::agent_profile::AgentActivitySignal;
 
@@ -403,6 +404,41 @@ pub struct CommandOutputSpan {
     pub text: String,
 }
 
+/// Draw layer for a Kitty Graphics image placement relative to terminal cell backgrounds and text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum TerminalImageLayer {
+    BelowBackground,
+    BelowText,
+    AboveText,
+}
+
+/// Resolved Kitty Graphics image placement ready for `RenderScene` sprite compositing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TerminalImagePlacement {
+    pub image_id: u32,
+    pub image_generation: u64,
+    pub placement_id: u32,
+    pub layer: TerminalImageLayer,
+    pub z_index: i32,
+    pub viewport_col: i32,
+    pub viewport_row: i32,
+    pub cell_offset_x: u32,
+    pub cell_offset_y: u32,
+    pub pixel_width: u32,
+    pub pixel_height: u32,
+    pub source_x: u32,
+    pub source_y: u32,
+    pub source_width: u32,
+    pub source_height: u32,
+    pub image_width: u32,
+    pub image_height: u32,
+    /// Shared tightly packed RGBA8 pixel buffer (`image_width * image_height * 4` bytes).
+    pub rgba_pixels: Arc<Vec<u8>>,
+    /// Cell pixel dimensions (`cell_width_px`, `cell_height_px`) used by the VT engine for sizing.
+    pub cell_width_px: u32,
+    pub cell_height_px: u32,
+}
+
 /// Fail-closed OSC-8 hyperlink URI validator.
 ///
 /// Permits only `http://`, `https://`, and `file://` URIs with safe RFC 3986 characters
@@ -501,6 +537,19 @@ pub trait TerminalVt {
     fn latest_command_output_span(&self, _max_row: usize) -> Option<CommandOutputSpan> {
         None
     }
+
+    /// Current viewport Kitty Graphics placements sorted in draw order `(layer, z_index)`.
+    fn image_placements(&self) -> &[TerminalImagePlacement] {
+        &[]
+    }
+
+    /// Updates VT cell pixel dimensions for Kitty Graphics sizing and `CSI 14/16 t` reports.
+    fn set_cell_pixel_size(&mut self, _cell_width_px: u32, _cell_height_px: u32) {}
+
+    /// Advances active Kitty Graphics animations to `now_ms`, returning next frame timestamp in ms.
+    fn tick_kitty_animations(&mut self, _now_ms: u64) -> Option<u64> {
+        None
+    }
 }
 
 pub use ghostty_adapter::GhosttyVt;
@@ -509,30 +558,73 @@ pub use ghostty_adapter::GhosttyVt;
 /// [`owo_ghostty_vt::GhosttyTerminal`], `selection.h`, and `search.h`.
 mod ghostty_adapter {
     use std::alloc::{handle_alloc_error, Layout};
+    use std::collections::HashMap;
     use std::fmt;
     use std::io;
+    use std::sync::Arc;
     use std::time::{Duration, Instant};
 
     use owo_ctl::agent_profile::AgentActivitySignal;
     use owo_ghostty_vt::{
-        CellAttrs as GhosttyCellAttrs, CursorShape as GhosttyCursorShape,
-        FeedMode as GhosttyFeedMode, GhosttyTerminal, GridPoint, GridPointSpace, Rgb,
+        register_png_decoder, CellAttrs as GhosttyCellAttrs, CursorShape as GhosttyCursorShape,
+        DecodedPng as GhosttyDecodedPng, FeedMode as GhosttyFeedMode, GhosttyRenderState,
+        GhosttyTerminal, GridPoint, GridPointSpace, ImageLayer as GhosttyImageLayer, Rgb,
         RowSemanticPrompt as GhosttyRowSemanticPrompt, TermModes as GhosttyTermModes,
         TerminalSearch, UnderlineStyle as GhosttyUnderlineStyle, VtColor,
         VtDamage as GhosttyVtDamage, VtError, VtEvent as GhosttyVtEvent, VtPalette,
-        DEFAULT_SYNC_UPDATE_TIMEOUT_MS,
+        DEFAULT_CELL_HEIGHT_PX, DEFAULT_CELL_WIDTH_PX, DEFAULT_SYNC_UPDATE_TIMEOUT_MS,
     };
 
     use super::{
         CellAttrs, CellView, CommandOutputSpan, CursorShape, CursorState, FeedMode,
-        HyperlinkTarget, RowSemanticPrompt, TermModes, TerminalColor, TerminalError, TerminalVt,
-        UnderlineStyle, VtDamage, VtEvent, VtLineDamage, VtPaletteRgb, MAX_VIEWER_SCROLLBACK_BYTES,
+        HyperlinkTarget, RowSemanticPrompt, TermModes, TerminalColor, TerminalError,
+        TerminalImageLayer, TerminalImagePlacement, TerminalVt, UnderlineStyle, VtDamage, VtEvent,
+        VtLineDamage, VtPaletteRgb, MAX_VIEWER_SCROLLBACK_BYTES,
     };
     use crate::render_target::ColorRgba;
 
     /// Maximum bytes buffered inside a single DEC 2026 synchronized update frame (`4 MiB`).
     const MAX_SYNC_FRAME_BYTES: usize = 4 * 1024 * 1024;
     const SYNC_TIMEOUT: Duration = Duration::from_millis(DEFAULT_SYNC_UPDATE_TIMEOUT_MS);
+    /// Maximum decoded RGBA8 bytes for a single inline Kitty PNG (`16 MiB`, well within `64 MiB` budget).
+    const MAX_KITTY_PNG_DECODED_BYTES: usize = 16 * 1024 * 1024;
+    /// Per-terminal Kitty Graphics decoded image storage ceiling (`40 MiB`, matching GPU dedicated budget).
+    const MAX_KITTY_STORAGE_BYTES: u64 = 40 * 1024 * 1024;
+
+    // shortcut: delegates to `owo_packs::decode_png_rgba_bounded` (8-bit RGB/RGBA non-interlaced), upgrade to support color types 0/3/4 or interlaced PNGs if icat workloads require them.
+    fn decode_kitty_png(bytes: &[u8]) -> Option<GhosttyDecodedPng> {
+        let decoded =
+            owo_packs::decode_png_rgba_bounded(bytes, MAX_KITTY_PNG_DECODED_BYTES).ok()?;
+        Some(GhosttyDecodedPng {
+            width: decoded.width,
+            height: decoded.height,
+            rgba: decoded.rgba,
+        })
+    }
+
+    const fn map_image_layer(layer: GhosttyImageLayer) -> TerminalImageLayer {
+        match layer {
+            GhosttyImageLayer::BelowBackground => TerminalImageLayer::BelowBackground,
+            GhosttyImageLayer::BelowText => TerminalImageLayer::BelowText,
+            GhosttyImageLayer::AboveText => TerminalImageLayer::AboveText,
+        }
+    }
+
+    fn map_damage(damage: GhosttyVtDamage) -> VtDamage {
+        match damage {
+            GhosttyVtDamage::Full => VtDamage::Full,
+            GhosttyVtDamage::Partial(lines) => VtDamage::Partial(
+                lines
+                    .into_iter()
+                    .map(|l| VtLineDamage {
+                        row: l.row,
+                        left_col: l.left_col,
+                        right_col: l.right_col,
+                    })
+                    .collect(),
+            ),
+        }
+    }
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     enum SyncScanState {
@@ -849,9 +941,26 @@ mod ghostty_adapter {
         }
     }
 
+    struct CachedKittyImage {
+        width: u32,
+        height: u32,
+        rgba: Arc<Vec<u8>>,
+    }
+
     /// Seam 1 [`TerminalVt`] implementation backed by static `libghostty-vt` v1.1.0.
     pub struct GhosttyVt {
         inner: GhosttyTerminal,
+        render_state: GhosttyRenderState,
+        render_state_dirty: bool,
+        force_full_damage: bool,
+        cell_width_px: u32,
+        cell_height_px: u32,
+        cell_size_changed: bool,
+        last_kitty_storage_gen: u64,
+        last_placements_gen: u64,
+        kitty_generation_bump: u64,
+        kitty_images: HashMap<(u32, u64), CachedKittyImage>,
+        kitty_placements: Vec<TerminalImagePlacement>,
         sync_gate: SyncFrameGate,
         started_at: Instant,
     }
@@ -868,6 +977,7 @@ mod ghostty_adapter {
                 .field("scrollback_len", &self.inner.scrollback_len())
                 .field("title", &self.inner.title())
                 .field("cwd", &self.inner.cwd())
+                .field("kitty_placements", &self.kitty_placements.len())
                 .finish()
         }
     }
@@ -882,10 +992,18 @@ mod ghostty_adapter {
             }
         }
 
-        /// Creates a new `GhosttyVt` grid (`cols >= 1`, `rows >= 1`) with `4 MiB` scrollback cap
-        /// and Mode 2027 Unicode grapheme clustering enabled.
+        /// Creates a new `GhosttyVt` grid (`cols >= 1`, `rows >= 1`) with `4 MiB` scrollback cap,
+        /// Mode 2027 Unicode grapheme clustering, and sandboxed Kitty Graphics PNG decoding.
         pub fn new(cols: u16, rows: u16) -> Result<Self, TerminalError> {
+            // Register pure-Rust PNG decoder once per process before feeding any Kitty `f=100` frames.
+            if let Err(err) = register_png_decoder(decode_kitty_png) {
+                eprintln!("owo-mux: register_png_decoder failed: {err}");
+            }
             let mut inner = GhosttyTerminal::new(cols, rows).map_err(map_vt_error)?;
+            if let Err(err) = inner.set_kitty_graphics_storage_limit(MAX_KITTY_STORAGE_BYTES) {
+                eprintln!("owo-mux: set_kitty_graphics_storage_limit failed: {err}");
+            }
+            let render_state = GhosttyRenderState::new().map_err(map_vt_error)?;
             // Enable Mode 2027 grapheme clustering and ?1007h alternate scroll by default without
             // emitting side-effect events.
             let mut discarded = Vec::new();
@@ -897,6 +1015,17 @@ mod ghostty_adapter {
             );
             Ok(Self {
                 inner,
+                render_state,
+                render_state_dirty: false,
+                force_full_damage: false,
+                cell_width_px: DEFAULT_CELL_WIDTH_PX,
+                cell_height_px: DEFAULT_CELL_HEIGHT_PX,
+                cell_size_changed: false,
+                last_kitty_storage_gen: 0,
+                last_placements_gen: 0,
+                kitty_generation_bump: 0,
+                kitty_images: HashMap::new(),
+                kitty_placements: Vec::new(),
                 sync_gate: SyncFrameGate::new(),
                 started_at: Instant::now(),
             })
@@ -913,12 +1042,111 @@ mod ghostty_adapter {
             u64::try_from(self.started_at.elapsed().as_millis()).unwrap_or(u64::MAX)
         }
 
+        fn sync_kitty_placements(&mut self) {
+            if self.sync_gate.is_active() || self.inner.is_synchronized_update_active() {
+                return;
+            }
+            let storage_gen = self.inner.kitty_graphics().map_or(0, |kg| kg.generation());
+            // Zero-overhead fast path for terminals that have never transmitted Kitty graphics.
+            if storage_gen == 0
+                && self.last_kitty_storage_gen == 0
+                && self.kitty_placements.is_empty()
+            {
+                return;
+            }
+            if self.render_state.update(&mut self.inner).is_err() {
+                return;
+            }
+            self.render_state_dirty = true;
+            let placements_gen = self.render_state.image_placements_generation();
+            if placements_gen == self.last_placements_gen
+                && storage_gen == self.last_kitty_storage_gen
+                && !self.cell_size_changed
+            {
+                return;
+            }
+
+            let raw_placements = self.render_state.image_placements().unwrap_or_default();
+            let mut next_placements = Vec::with_capacity(raw_placements.len());
+            if let Some(kg) = self.inner.kitty_graphics() {
+                // Evict cached RGBA buffers for images deleted or replaced in Ghostty storage.
+                self.kitty_images.retain(|&(img_id, img_gen), _| {
+                    kg.image(img_id).is_some_and(|img| img.generation() == img_gen)
+                });
+                for p in raw_placements {
+                    if p.pixel_width == 0 || p.pixel_height == 0 {
+                        continue;
+                    }
+                    let key = (p.image_id, p.image_generation);
+                    if let std::collections::hash_map::Entry::Vacant(e) =
+                        self.kitty_images.entry(key)
+                    {
+                        if let Some(img) = kg.image(p.image_id) {
+                            let img_w = img.width();
+                            let img_h = img.height();
+                            let expected = (img_w as usize)
+                                .checked_mul(img_h as usize)
+                                .and_then(|px| px.checked_mul(4));
+                            if let (Some(exp), Some(rgba)) = (expected, img.to_rgba8()) {
+                                if exp > 0
+                                    && rgba.len() == exp
+                                    && (exp as u64) <= MAX_KITTY_STORAGE_BYTES
+                                {
+                                    e.insert(CachedKittyImage {
+                                        width: img_w,
+                                        height: img_h,
+                                        rgba: Arc::new(rgba),
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    if let Some(cached) = self.kitty_images.get(&key) {
+                        next_placements.push(TerminalImagePlacement {
+                            image_id: p.image_id,
+                            image_generation: p.image_generation,
+                            placement_id: p.placement_id,
+                            layer: map_image_layer(p.layer),
+                            z_index: p.z_index,
+                            viewport_col: p.viewport_col,
+                            viewport_row: p.viewport_row,
+                            cell_offset_x: p.cell_offset_x,
+                            cell_offset_y: p.cell_offset_y,
+                            pixel_width: p.pixel_width,
+                            pixel_height: p.pixel_height,
+                            source_x: p.source_x,
+                            source_y: p.source_y,
+                            source_width: p.source_width,
+                            source_height: p.source_height,
+                            image_width: cached.width,
+                            image_height: cached.height,
+                            rgba_pixels: Arc::clone(&cached.rgba),
+                            cell_width_px: self.cell_width_px,
+                            cell_height_px: self.cell_height_px,
+                        });
+                    }
+                }
+            } else {
+                self.kitty_images.clear();
+            }
+
+            self.last_kitty_storage_gen = storage_gen;
+            self.last_placements_gen = placements_gen;
+            self.cell_size_changed = false;
+            if next_placements != self.kitty_placements {
+                self.kitty_placements = next_placements;
+                self.force_full_damage = true;
+                self.kitty_generation_bump = self.kitty_generation_bump.saturating_add(1);
+            }
+        }
+
         fn feed_inner(&mut self, data: &[u8], mode: FeedMode, out_events: &mut Vec<VtEvent>) {
             let mut raw = Vec::new();
             let now = self.now_ms();
             self.inner
                 .feed_bytes_at(data, map_feed_mode(mode), now, &mut raw);
             forward_events(raw, out_events);
+            self.sync_kitty_placements();
         }
 
         fn grid_space(&self) -> GridPointSpace {
@@ -968,11 +1196,18 @@ mod ghostty_adapter {
         }
 
         fn generation(&self) -> u64 {
-            self.inner.generation()
+            self.inner
+                .generation()
+                .saturating_add(self.kitty_generation_bump)
         }
 
         fn resize(&mut self, cols: u16, rows: u16) -> Result<(), TerminalError> {
-            self.inner.resize(cols, rows).map_err(map_vt_error)
+            self.inner
+                .resize_with_cell_px(cols, rows, self.cell_width_px, self.cell_height_px)
+                .map_err(map_vt_error)?;
+            self.force_full_damage = true;
+            self.sync_kitty_placements();
+            Ok(())
         }
 
         fn feed_bytes(&mut self, data: &[u8], mode: FeedMode, out_events: &mut Vec<VtEvent>) {
@@ -1096,10 +1331,12 @@ mod ghostty_adapter {
 
         fn scroll_lines(&mut self, delta: isize) {
             self.inner.scroll_lines(delta);
+            self.sync_kitty_placements();
         }
 
         fn scroll_to_bottom(&mut self) {
             self.inner.scroll_to_bottom();
+            self.sync_kitty_placements();
         }
 
         fn clear_scrollback(&mut self) {
@@ -1112,6 +1349,8 @@ mod ghostty_adapter {
             if let Err(err) = self.inner.clear_screen_and_scrollback() {
                 eprintln!("owo-mux: clear_screen_and_scrollback failed: {err}");
             }
+            self.force_full_damage = true;
+            self.sync_kitty_placements();
         }
 
         fn is_synchronized_update_active(&self) -> bool {
@@ -1131,6 +1370,7 @@ mod ghostty_adapter {
                 let mut raw = Vec::new();
                 self.inner.drain_pending_events(&mut raw);
                 forward_events(raw, out_events);
+                self.sync_kitty_placements();
                 return true;
             }
             false
@@ -1148,12 +1388,15 @@ mod ghostty_adapter {
                 let mut raw = Vec::new();
                 self.inner.drain_pending_events(&mut raw);
                 forward_events(raw, out_events);
+                self.sync_kitty_placements();
             }
         }
 
         fn set_palette(&mut self, palette: VtPaletteRgb) {
             if let Err(err) = self.inner.set_palette(map_palette_to_ghostty(palette)) {
                 eprintln!("owo-mux: set_palette failed: {err}");
+            } else {
+                self.force_full_damage = true;
             }
         }
 
@@ -1182,22 +1425,29 @@ mod ghostty_adapter {
         }
 
         fn take_damage(&mut self) -> VtDamage {
-            if self.sync_gate.is_active() {
+            if self.is_synchronized_update_active() {
                 return VtDamage::Partial(Vec::new());
             }
-            match self.inner.take_damage() {
-                GhosttyVtDamage::Full => VtDamage::Full,
-                GhosttyVtDamage::Partial(lines) => VtDamage::Partial(
-                    lines
-                        .into_iter()
-                        .map(|l| VtLineDamage {
-                            row: l.row,
-                            left_col: l.left_col,
-                            right_col: l.right_col,
-                        })
-                        .collect(),
-                ),
+            if self.render_state_dirty || self.force_full_damage {
+                let update_ok = self.render_state.update(&mut self.inner).is_ok();
+                let damage = if self.force_full_damage || !update_ok {
+                    self.force_full_damage = false;
+                    VtDamage::Full
+                } else {
+                    map_damage(
+                        self.render_state
+                            .collect_damage()
+                            .unwrap_or(GhosttyVtDamage::Full),
+                    )
+                };
+                let _ = self.render_state.clean();
+                self.render_state_dirty = false;
+                // Keep `self.inner`'s internal damage tracker aligned so switching back to the
+                // zero-image fast path never replays stale full-damage flags.
+                let _ = self.inner.take_damage();
+                return damage;
             }
+            map_damage(self.inner.take_damage())
         }
 
         fn visit_visible_row(&self, vis_row: usize, f: &mut dyn FnMut(CellView<'_>)) {
@@ -1341,6 +1591,7 @@ mod ghostty_adapter {
 
         fn scroll_prompts(&mut self, delta: isize) {
             self.inner.scroll_prompts(delta);
+            self.sync_kitty_placements();
         }
 
         fn command_output_span_at(&self, abs_row: usize) -> Option<CommandOutputSpan> {
@@ -1385,6 +1636,40 @@ mod ghostty_adapter {
                 }
                 r = prompt_row.checked_sub(1)?;
             }
+        }
+
+        fn image_placements(&self) -> &[TerminalImagePlacement] {
+            &self.kitty_placements
+        }
+
+        fn set_cell_pixel_size(&mut self, cell_width_px: u32, cell_height_px: u32) {
+            let w = cell_width_px.max(1);
+            let h = cell_height_px.max(1);
+            if (w, h) == (self.cell_width_px, self.cell_height_px) {
+                return;
+            }
+            self.cell_width_px = w;
+            self.cell_height_px = h;
+            self.cell_size_changed = true;
+            self.force_full_damage = true;
+            if let Err(err) =
+                self.inner
+                    .resize_with_cell_px(self.inner.cols(), self.inner.rows(), w, h)
+            {
+                eprintln!("owo-mux: resize_with_cell_px failed: {err}");
+            }
+            self.sync_kitty_placements();
+        }
+
+        fn tick_kitty_animations(&mut self, now_ms: u64) -> Option<u64> {
+            let prev_gen = self.inner.kitty_graphics().map_or(0, |kg| kg.generation());
+            let next_ms = self.inner.kitty_graphics_animation_tick(now_ms);
+            let post_gen = self.inner.kitty_graphics().map_or(0, |kg| kg.generation());
+            // Also sync when `next_ms` is `None` if a finite-loop animation just stepped onto its final frame.
+            if next_ms.is_some() || post_gen != prev_gen {
+                self.sync_kitty_placements();
+            }
+            next_ms
         }
     }
 }

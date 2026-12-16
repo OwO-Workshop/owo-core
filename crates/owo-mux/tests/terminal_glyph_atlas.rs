@@ -713,12 +713,18 @@ fn color_emoji_renders_chromatic_rgb_not_monochrome_with_metal_cpu_parity() -> T
 
 #[test]
 fn nerdfont_pua_and_powerline_bypass_hollow_box_and_ascii_substitution() -> TestResult {
-    // Box drawing & block elements stay geometric quads; PUA & Powerline flow natively to CoreText.
-    assert_eq!(classify_glyph_fallback('─'), GlyphFallback::RenderedQuads);
-    assert_eq!(classify_glyph_fallback('█'), GlyphFallback::RenderedQuads);
+    // Box drawing, block elements, and Powerline separators route to pixel-snapped procedural sprites;
+    // Nerd Font / non-separator PUA icons flow natively to CoreText.
+    for ch in ['─', '█', '\u{E0B0}', '\u{E0B2}', '\u{E0B4}', '\u{E0B6}'] {
+        assert_eq!(
+            classify_glyph_fallback(ch),
+            GlyphFallback::ProceduralSprite,
+            "U+{:04X} must route to pixel-snapped procedural sprite atlas",
+            ch as u32
+        );
+    }
     for ch in [
-        '\u{E0A0}', '\u{E0A1}', '\u{E0A2}', '\u{E0A3}', '\u{E0B0}', '\u{E0B2}', '\u{F123}',
-        '\u{F8FF}', '\u{F024B}',
+        '\u{E0A0}', '\u{E0A1}', '\u{E0A2}', '\u{E0A3}', '\u{F123}', '\u{F8FF}', '\u{F024B}',
     ] {
         assert_eq!(
             classify_glyph_fallback(ch),
@@ -1329,5 +1335,206 @@ fn configurable_font_family_and_graceful_fallback_to_0xproto() -> TestResult {
         mad <= 2.5,
         "configurable Menlo font Metal vs CPU parity drifted: MAD={mad:.3}"
     );
+    Ok(())
+}
+
+#[test]
+fn procedural_sprites_box_powerline_braille_sextants_gap_free_1x_2x_lower_quads_and_parity(
+) -> TestResult {
+    use owo_mux::headless::encode_rgba_png;
+    use owo_mux::palette::PaletteRegistry;
+    use owo_mux::render_target::rasterize_procedural_sprite;
+    use owo_mux::terminal_pane::PtyStreamTerminal;
+
+    // 1. Unit-level fidelity checks across every procedural category at 1x (8x21) and 2x (16x42).
+    for (w, h) in [(8u32, 21u32), (16u32, 42u32)] {
+        // Rounded corners `╭╮╰╯` must contain smooth anti-aliased edge pixels (0 < a < 255).
+        for ch in ['╭', '╮', '╰', '╯'] {
+            let m = rasterize_procedural_sprite(ch, w, h).ok_or("missing rounded corner")?;
+            assert!(
+                m.alpha.iter().any(|&a| a > 0 && a < 255),
+                "rounded corner U+{:04X} @ {w}x{h} must have smooth AA pixels",
+                ch as u32
+            );
+        }
+        // Dashed/dotted lines (`┄┈╌┆┊╎`) must contain real gaps (0 pixels between lit pixels).
+        for ch in ['┄', '┈', '╌', '┆', '┊', '╎'] {
+            let m = rasterize_procedural_sprite(ch, w, h).ok_or("missing dashed line")?;
+            assert!(
+                m.alpha.contains(&0) && m.alpha.contains(&255),
+                "dashed line U+{:04X} @ {w}x{h} must render distinct dashes and gaps",
+                ch as u32
+            );
+        }
+        // Anti-aliased diagonals (`╱╲╳`) must span full cell height with AA pixels.
+        for ch in ['╱', '╲', '╳'] {
+            let m = rasterize_procedural_sprite(ch, w, h).ok_or("missing diagonal")?;
+            assert_eq!(m.height, h, "diagonal U+{:04X} must reach top/bottom cell edges", ch as u32);
+            assert!(
+                m.alpha.iter().any(|&a| a > 0 && a < 255),
+                "diagonal U+{:04X} @ {w}x{h} must be anti-aliased",
+                ch as u32
+            );
+        }
+        // Stippled shades (`░▒▓`): monotonically increasing pixel counts and binary stipple (0 or 255).
+        let shade_counts: Vec<usize> = ['░', '▒', '▓', '█']
+            .into_iter()
+            .map(|ch| {
+                let m = rasterize_procedural_sprite(ch, w, h)
+                    .map(|m| {
+                        assert!(
+                            m.alpha.iter().all(|&a| a == 0 || a == 255),
+                            "stippled shade U+{:04X} must be crisp pixel-snapped stipple",
+                            ch as u32
+                        );
+                        m.alpha.iter().filter(|&&a| a == 255).count()
+                    })
+                    .unwrap_or(0);
+                m
+            })
+            .collect();
+        assert!(
+            shade_counts[0] > 0
+                && shade_counts[0] < shade_counts[1]
+                && shade_counts[1] < shade_counts[2]
+                && shade_counts[2] < shade_counts[3],
+            "stippled shade densities @ {w}x{h} must increase strictly: {shade_counts:?}"
+        );
+        // Powerline `` must cover full cell height `h` for seamless status-bar joins.
+        for ch in ['\u{E0B0}', '\u{E0B2}', '\u{E0B4}', '\u{E0B6}'] {
+            let m = rasterize_procedural_sprite(ch, w, h).ok_or("missing powerline")?;
+            assert_eq!(
+                m.height, h,
+                "Powerline U+{:04X} @ {w}x{h} must fill exact cell height without seams",
+                ch as u32
+            );
+        }
+        // All 256 Braille patterns (`U+2800..=U+28FF`): `⠀` empty, others non-empty.
+        for cp in 0x2800u32..=0x28FFu32 {
+            let ch = char::from_u32(cp).ok_or("invalid braille cp")?;
+            let m = rasterize_procedural_sprite(ch, w, h).ok_or("missing braille")?;
+            if cp == 0x2800 {
+                assert_eq!((m.width, m.height), (0, 0));
+            } else {
+                assert!(m.width > 0 && m.height > 0);
+            }
+        }
+        // All 60 Legacy Computing sextants (`U+1FB00..=U+1FB3B`) non-empty and bounded inside cell.
+        for cp in 0x1FB00u32..=0x1FB3Bu32 {
+            let ch = char::from_u32(cp).ok_or("invalid sextant cp")?;
+            let m = rasterize_procedural_sprite(ch, w, h).ok_or("missing sextant")?;
+            assert!(
+                m.width > 0
+                    && m.height > 0
+                    && (m.crop_x as u32) + m.width <= w
+                    && (m.crop_y as u32) + m.height <= h,
+                "sextant U+{cp:04X} @ {w}x{h} out of cell bounds"
+            );
+        }
+    }
+
+    // 2. End-to-end terminal showcase: box-drawing, rounded corners, dashes, diagonals, shades,
+    //    Powerline, Braille, and Legacy Computing sextants at BOTH 1x and 2x scales.
+    let theme = PaletteRegistry::new().resolve(DisplayMode::Boring, "slate-dark", "", false);
+    let mut term = PtyStreamTerminal::new("sprites-354", 60, 12)?;
+    let showcase = concat!(
+        "\x1b[2J\x1b[H\x1b[?25l",
+        "\x1b[38;2;120;210;255m╭──────────────┬──────────────┬──────────────╮\x1b[0m\r\n",
+        "\x1b[38;2;120;210;255m│\x1b[0m Box & Round  \x1b[38;2;120;210;255m│\x1b[0m Dashed/Diag  \x1b[38;2;120;210;255m│\x1b[0m Shades/Block \x1b[38;2;120;210;255m│\x1b[0m\r\n",
+        "\x1b[38;2;120;210;255m├──────────────┼──────────────┼──────────────┤\x1b[0m\r\n",
+        "\x1b[38;2;120;210;255m│\x1b[0m ╔══╦══╗ ┏━━┓ \x1b[38;2;120;210;255m│\x1b[0m ┄┄┈┈╌╌ ╱╲╳╲╱ \x1b[38;2;120;210;255m│\x1b[0m ░░▒▒▓▓██▁▃▅▇ \x1b[38;2;120;210;255m│\x1b[0m\r\n",
+        "\x1b[38;2;120;210;255m│\x1b[0m ║  ║  ║ ┃  ┃ \x1b[38;2;120;210;255m│\x1b[0m ┆┊╎ ┅┉╍ ╱╳╲  \x1b[38;2;120;210;255m│\x1b[0m ▀▄▌▐▖▗▘▙▚▛▜▝ \x1b[38;2;120;210;255m│\x1b[0m\r\n",
+        "\x1b[38;2;120;210;255m│\x1b[0m ╚══╩══╝ ┗━━┛ \x1b[38;2;120;210;255m│\x1b[0m Braille:     \x1b[38;2;120;210;255m│\x1b[0m Sextants:    \x1b[38;2;120;210;255m│\x1b[0m\r\n",
+        "\x1b[38;2;120;210;255m│\x1b[0m Powerline:   \x1b[38;2;120;210;255m│\x1b[0m ⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏⣿  \x1b[38;2;120;210;255m│\x1b[0m \u{1FB00}\u{1FB05}\u{1FB0F}\u{1FB1A}\u{1FB28}\u{1FB3B}\u{1FB3C}\u{1FB68}\u{1FB95}\u{1FBF0}\u{1FBF9}  \x1b[38;2;120;210;255m│\x1b[0m\r\n",
+        "\x1b[38;2;120;210;255m╰──────────────┴──────────────┴──────────────╯\x1b[0m\r\n",
+        "\r\n",
+        "\x1b[38;2;56;189;248m\u{E0B6}\x1b[48;2;56;189;248m\x1b[38;2;13;17;23m owo-mux \x1b[48;2;52;211;153m\x1b[38;2;56;189;248m\u{E0B0}\x1b[38;2;13;17;23m main \x1b[48;2;192;132;252m\x1b[38;2;52;211;153m\u{E0B0}\x1b[38;2;13;17;23m 120Hz \x1b[0m\x1b[38;2;192;132;252m\u{E0B4}\x1b[0m  ",
+        "\x1b[38;2;251;191;36m\u{E0B2}\x1b[48;2;251;191;36m\x1b[38;2;13;17;23m OK \x1b[0m\x1b[38;2;251;191;36m\u{E0B0}\x1b[0m"
+    );
+    term.screen_mut().feed_bytes(showcase.as_bytes());
+
+    let mut gpu = MetalSceneRenderer::new()?;
+    let mut cpu = SceneRasterTarget::new()?;
+    let pane_rect = Rect::new(0.0, 0.0, 520.0, 290.0);
+
+    for scale in [1.0_f64, 2.0_f64] {
+        let mut scene = RenderScene::new(
+            520,
+            290,
+            scale,
+            theme.tokens.bg,
+            "clean-studio",
+            DisplayMode::Boring,
+        );
+        let mut hits = Vec::new();
+        term.append_terminal_scene_with_focus(pane_rect, &theme, false, &mut scene, &mut hits);
+
+        // Quad-count reduction: 0 legacy `term_glyph_*` SDF SceneQuads (the 200+ box/block cells
+        // in this showcase previously emitted 300+ 176B SDF SceneQuads!).
+        let glyph_quads = scene
+            .quads
+            .iter()
+            .filter(|q| q.id.starts_with("term_glyph_"))
+            .count();
+        assert_eq!(
+            glyph_quads, 0,
+            "procedural sprite path must emit 0 SceneQuads for box/block/Powerline/Braille/sextants"
+        );
+
+        let (gpu_frame, _) = gpu.render_to_offscreen_texture(&scene)?;
+        let cpu_frame = cpu.render_frame(&scene)?;
+
+        // Verify gap-free vertical continuity on left border column (`╭ │ ├ │ │ │ │ ╰`, rows 0..8)
+        // and horizontal continuity across top border row (`╭──────────────┬...`, cols 1..44).
+        let s = scale as u32;
+        let gx = 18 * s;
+        let gy = 16 * s;
+        let cw = 8 * s;
+        let ch = 21 * s;
+        for (label, frame) in [("Metal", &gpu_frame), ("CPU", &cpu_frame)] {
+            // Left vertical border: every scanline from row 0 center through row 7 center has lit ink!
+            let col0_x0 = gx;
+            let col0_x1 = gx + cw;
+            for y in (gy + ch / 2)..(gy + 7 * ch + ch / 2) {
+                let row_lit = (col0_x0..col0_x1).any(|x| {
+                    frame
+                        .pixel_at(x, y)
+                        .is_some_and(|px| px.b > 160 && px.g > 130)
+                });
+                assert!(
+                    row_lit,
+                    "{label} @ {scale}x: hairline vertical gap in box-drawing border at physical y={y}"
+                );
+            }
+            // Top horizontal border: every physical x from col 1 through col 44 has lit ink!
+            let row0_y0 = gy;
+            let row0_y1 = gy + ch;
+            for x in (gx + cw)..(gx + 44 * cw) {
+                let col_lit = (row0_y0..row0_y1).any(|y| {
+                    frame
+                        .pixel_at(x, y)
+                        .is_some_and(|px| px.b > 160 && px.g > 130)
+                });
+                assert!(
+                    col_lit,
+                    "{label} @ {scale}x: hairline horizontal gap in box-drawing border at physical x={x}"
+                );
+            }
+        }
+
+        let mad = mean_abs_channel_diff(&gpu_frame.rgba_pixels, &cpu_frame.rgba_pixels);
+        assert!(
+            mad <= 3.0,
+            "procedural sprites showcase @ {scale}x Metal vs CPU parity drifted: MAD={mad:.3}"
+        );
+
+        if scale == 2.0 {
+            if let Ok(path) = std::env::var("OWO_PROOF_SPRITES_PNG") {
+                let png = encode_rgba_png(gpu_frame.width, gpu_frame.height, &gpu_frame.rgba_pixels)?;
+                std::fs::write(path, png)?;
+            }
+        }
+    }
+
     Ok(())
 }

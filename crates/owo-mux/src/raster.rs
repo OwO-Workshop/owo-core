@@ -1548,28 +1548,53 @@ fn draw_sprite(
         return;
     }
 
-    let tex_w = i128::from(sprite.tex_w);
-    let tex_h = i128::from(sprite.tex_h);
+    let tex_wf = f64::from(sprite.tex_w);
+    let tex_hf = f64::from(sprite.tex_h);
+    let (src_x0, src_y0, src_w, src_h) = match sprite.src_rect {
+        Some([sx, sy, sw, sh]) => {
+            if !sx.is_finite() || !sy.is_finite() || !sw.is_finite() || !sh.is_finite() {
+                return;
+            }
+            let x0_f = f64::from(sx).clamp(0.0, tex_wf);
+            let y0_f = f64::from(sy).clamp(0.0, tex_hf);
+            let x1_f = (f64::from(sx) + f64::from(sw)).clamp(x0_f, tex_wf);
+            let y1_f = (f64::from(sy) + f64::from(sh)).clamp(y0_f, tex_hf);
+            let cw = x1_f - x0_f;
+            let ch = y1_f - y0_f;
+            if cw <= 0.0 || ch <= 0.0 {
+                return;
+            }
+            (x0_f, y0_f, cw, ch)
+        }
+        None => (0.0, 0.0, tex_wf, tex_hf),
+    };
+    let sx_min_i = (src_x0.floor() as i64).clamp(0, i64::from(sprite.tex_w - 1));
+    let sx_max_i = (((src_x0 + src_w - 0.01).max(src_x0)).floor() as i64)
+        .clamp(sx_min_i, i64::from(sprite.tex_w - 1));
+    let sy_min_i = (src_y0.floor() as i64).clamp(0, i64::from(sprite.tex_h - 1));
+    let sy_max_i = (((src_y0 + src_h - 0.01).max(src_y0)).floor() as i64)
+        .clamp(sy_min_i, i64::from(sprite.tex_h - 1));
+
     let stride = (phys_w as usize) * 4;
     let tex_stride = (sprite.tex_w as usize) * 4;
+    let dst_wf = dst_w as f64;
+    let dst_hf = dst_h as f64;
 
-    // Precompute source column byte offsets once per sprite instead of `W * H` 128-bit divisions.
+    // Precompute source column byte offsets once per sprite matching Metal's `nearest_sampler` UVs.
     sx_scratch.clear();
     let span_w = (x1 - x0) as usize;
     sx_scratch.reserve(span_w);
     for dx in x0..x1 {
-        let raw_sx = (((dx - raw_x0) * tex_w) / dst_w).clamp(0, tex_w - 1);
-        let sx = if sprite.flip_x {
-            (tex_w - 1 - raw_sx) as usize
-        } else {
-            raw_sx as usize
-        };
+        let t = ((((dx - raw_x0) as f64) + 0.5) / dst_wf).clamp(0.0, 1.0);
+        let t_eff = if sprite.flip_x { 1.0 - t } else { t };
+        let sx = ((src_x0 + t_eff * src_w).floor() as i64).clamp(sx_min_i, sx_max_i) as usize;
         sx_scratch.push(sx * 4);
     }
 
     let x0_bytes = (x0 as usize) * 4;
     for dy in y0..y1 {
-        let sy = (((dy - raw_y0) * tex_h) / dst_h).clamp(0, tex_h - 1) as usize;
+        let ty = ((((dy - raw_y0) as f64) + 0.5) / dst_hf).clamp(0.0, 1.0);
+        let sy = ((src_y0 + ty * src_h).floor() as i64).clamp(sy_min_i, sy_max_i) as usize;
         let src_row = &sprite.rgba_pixels[sy * tex_stride..(sy + 1) * tex_stride];
         let dst_span = &mut buf[(dy as usize) * stride + x0_bytes..][..span_w * 4];
         for (dp, &s_off) in dst_span
@@ -1637,7 +1662,8 @@ mod macos_text {
 
     use crate::render_target::{
         compute_cell_decorations, effective_cell_color, eval_undercurl_coverage,
-        gamma_correct_text_mask, iter_cell_grid_clusters, CellDecorationParams, ColorRgba,
+        gamma_correct_text_mask, is_procedural_sprite_char, iter_cell_grid_clusters,
+        rasterize_procedural_sprite, CellDecorationParams, ColorRgba,
         UndercurlGeometry,
     };
 
@@ -2095,6 +2121,8 @@ mod macos_text {
         },
         /// Single grapheme cluster routed through full PUA/Nerd Font/fallback shaping.
         Cluster(String),
+        /// Pixel-snapped 2D procedural sprite anchored to the exact physical cell rectangle.
+        ProceduralSprite { ch: char, cell_w: u32, cell_h: u32 },
     }
 
     #[derive(Debug, Clone)]
@@ -2107,15 +2135,48 @@ mod macos_text {
         is_color: bool,
     }
 
-    /// One cell-anchored glyph produced by shared CoreText `CTLine`/`CTRun` shaping.
+    /// One cell-anchored glyph produced by shared CoreText `CTLine`/`CTRun` shaping or the
+    /// pixel-snapped procedural 2D sprite engine.
     #[derive(Debug)]
     pub(crate) struct ShapedCellGlyph {
         pub col: usize,
         pub span_width: u16,
         pub x_offset_px: f64,
         pub y_offset_px: f64,
+        /// When `true`, anchors vertically to the snapped cell top `ry.round()` instead of font baseline.
+        pub cell_anchored: bool,
         pub cache_key: String,
         pub source: ShapedGlyphSource,
+    }
+
+    #[inline]
+    fn single_procedural_char(grapheme: &str) -> Option<char> {
+        let mut chars = grapheme.chars();
+        let ch = chars.next()?;
+        (chars.next().is_none() && is_procedural_sprite_char(ch)).then_some(ch)
+    }
+
+    fn rasterize_procedural_sprite_run(ch: char, cell_w: u32, cell_h: u32) -> CachedTextRun {
+        let Some(mask) = rasterize_procedural_sprite(ch, cell_w, cell_h) else {
+            return CachedTextRun {
+                width: 0,
+                height: 0,
+                pad_x: 0,
+                baseline_from_top: 0,
+                line_width: f64::from(cell_w),
+                pixels: CachedGlyphPixels::AlphaMask(Vec::new()),
+                last_used: 0,
+            };
+        };
+        CachedTextRun {
+            width: mask.width,
+            height: mask.height,
+            pad_x: -mask.crop_x,
+            baseline_from_top: -mask.crop_y,
+            line_width: f64::from(cell_w),
+            pixels: CachedGlyphPixels::AlphaMask(mask.alpha),
+            last_used: 0,
+        }
     }
 
     fn cf_string_to_rust(cf_str: *const c_void) -> Option<String> {
@@ -2522,18 +2583,27 @@ mod macos_text {
             Ok(unsafe { (CTFontGetAscent(ct_font), CTFontGetDescent(ct_font)) })
         }
 
-        /// Shapes all cell-grid spans of `item` via CoreText `CTLine`/`CTRun` so contiguous
-        /// same-style runs enable programming ligatures (`calt`/`liga`) while preserving exact
-        /// VT-authoritative `CellGridSpan` columns. Shared identically by Metal and CPU renderers.
+        /// Shapes all cell-grid spans of `item` via CoreText `CTLine`/`CTRun` (for text/ligatures)
+        /// and pixel-snapped procedural 2D sprites (for box-drawing/block/Powerline/Braille/sextants),
+        /// preserving exact VT-authoritative `CellGridSpan` columns. Shared identically by Metal and CPU.
         pub(crate) fn shape_cell_grid_item(
             &mut self,
             family: &str,
-            bold: bool,
-            italic: bool,
             phys_size_tenths: u32,
-            disable_ligatures: bool,
+            cell_box: (f64, f64, f64, f64),
             item: &SceneText,
         ) -> Result<(Vec<ShapedCellGlyph>, usize), RenderError> {
+            let bold = item.bold;
+            let (italic, disable_ligatures) = item
+                .cell_grid_style()
+                .map_or((false, false), |s| (s.italic, s.disable_ligatures));
+            let (rx, ry, rh, cell_advance_px) = cell_box;
+            let cell_y0 = ry.round() as i64;
+            let cell_y1 = (ry + rh).round() as i64;
+            let cell_h = cell_y1
+                .saturating_sub(cell_y0)
+                .clamp(1, i64::from(u32::MAX)) as u32;
+
             let mut raw_spans: Vec<(usize, u16, &str)> = Vec::new();
             let mut total_cols = 0usize;
             if let Some(spans) = item.iter_cell_grid_spans() {
@@ -2558,12 +2628,33 @@ mod macos_text {
                     idx += 1;
                     continue;
                 }
+                if let Some(ch) = single_procedural_char(grapheme) {
+                    let cell_x0 = (rx + (col as f64) * cell_advance_px).round() as i64;
+                    let cell_x1 = (rx
+                        + ((col + usize::from(width.max(1))) as f64) * cell_advance_px)
+                        .round() as i64;
+                    let cell_w = cell_x1
+                        .saturating_sub(cell_x0)
+                        .clamp(1, i64::from(u32::MAX)) as u32;
+                    out.push(ShapedCellGlyph {
+                        col,
+                        span_width: width,
+                        x_offset_px: 0.0,
+                        y_offset_px: 0.0,
+                        cell_anchored: true,
+                        cache_key: format!("\x02p{:x}_{cell_w}_{cell_h}", ch as u32),
+                        source: ShapedGlyphSource::ProceduralSprite { ch, cell_w, cell_h },
+                    });
+                    idx += 1;
+                    continue;
+                }
                 if disable_ligatures {
                     out.push(ShapedCellGlyph {
                         col,
                         span_width: width,
                         x_offset_px: 0.0,
                         y_offset_px: 0.0,
+                        cell_anchored: false,
                         cache_key: grapheme.to_owned(),
                         source: ShapedGlyphSource::Cluster(grapheme.to_owned()),
                     });
@@ -2571,13 +2662,17 @@ mod macos_text {
                     continue;
                 }
 
-                // Collect maximal contiguous non-space column segment (`next.col == prev_end_col`).
+                // Collect maximal contiguous non-space, non-procedural column segment.
                 let seg_start = idx;
                 let mut prev_end_col = col.saturating_add(usize::from(width));
                 idx += 1;
                 while idx < raw_spans.len() {
                     let (ncol, nwidth, ng) = raw_spans[idx];
-                    if ng.is_empty() || ng == " " || ncol != prev_end_col {
+                    if ng.is_empty()
+                        || ng == " "
+                        || ncol != prev_end_col
+                        || single_procedural_char(ng).is_some()
+                    {
                         break;
                     }
                     prev_end_col = ncol.saturating_add(usize::from(nwidth));
@@ -2590,6 +2685,7 @@ mod macos_text {
                         span_width: width,
                         x_offset_px: 0.0,
                         y_offset_px: 0.0,
+                        cell_anchored: false,
                         cache_key: grapheme.to_owned(),
                         source: ShapedGlyphSource::Cluster(grapheme.to_owned()),
                     });
@@ -2643,6 +2739,7 @@ mod macos_text {
                             span_width: 1,
                             x_offset_px: entry.x_offset_px,
                             y_offset_px: entry.y_offset_px,
+                            cell_anchored: false,
                             cache_key: entry.cache_key.clone(),
                             source: ShapedGlyphSource::PrimaryGlyph {
                                 glyph_id: entry.glyph_id,
@@ -2680,6 +2777,7 @@ mod macos_text {
                         span_width: width,
                         x_offset_px: 0.0,
                         y_offset_px: 0.0,
+                        cell_anchored: false,
                         cache_key: grapheme.to_owned(),
                         source: ShapedGlyphSource::Cluster(grapheme.to_owned()),
                     });
@@ -2789,6 +2887,7 @@ mod macos_text {
                             span_width,
                             x_offset_px: 0.0,
                             y_offset_px: 0.0,
+                            cell_anchored: false,
                             cache_key: grapheme.to_owned(),
                             source: ShapedGlyphSource::Cluster(grapheme.to_owned()),
                         });
@@ -2830,6 +2929,7 @@ mod macos_text {
                         span_width,
                         x_offset_px,
                         y_offset_px,
+                        cell_anchored: false,
                         cache_key: key_buf.clone(),
                         source,
                     });
@@ -3009,6 +3109,9 @@ mod macos_text {
                     glyph_id,
                     is_color,
                 } => self.rasterize_single_glyph_id(font.as_ptr(), *glyph_id, *is_color),
+                ShapedGlyphSource::ProceduralSprite { ch, cell_w, cell_h } => {
+                    Ok(rasterize_procedural_sprite_run(*ch, *cell_w, *cell_h))
+                }
             }
         }
 
@@ -3403,12 +3506,11 @@ mod macos_text {
 
                     let (shaped, total_cols) = self.shape_cell_grid_item(
                         &term_family,
-                        item.bold,
-                        grid_style.italic,
                         phys_size_tenths,
-                        grid_style.disable_ligatures,
+                        (rx, ry, rh, cell_advance_px),
                         item,
                     )?;
+                    let sprite_clip = (clip_x0, clip_y0, clip_x1, clip_y1);
 
                     let mut scratch = std::mem::take(&mut self.row_scratch);
                     for g in &shaped {
@@ -3431,8 +3533,13 @@ mod macos_text {
                             .and_then(|b| b.get(g.cache_key.as_str()))
                         {
                             let dst_origin_x = (cell_x.round() as i64) - i64::from(run.pad_x);
-                            let dst_origin_y = ((y_top_baseline - g.y_offset_px).round() as i64)
-                                - i64::from(run.baseline_from_top);
+                            let y_anchor = if g.cell_anchored {
+                                ry.round()
+                            } else {
+                                y_top_baseline - g.y_offset_px
+                            };
+                            let dst_origin_y =
+                                (y_anchor.round() as i64) - i64::from(run.baseline_from_top);
                             blit_cached_run(
                                 rgba,
                                 dst_stride,
@@ -3441,7 +3548,11 @@ mod macos_text {
                                 BlitGlyphParams {
                                     dst_origin_x,
                                     dst_origin_y,
-                                    clip: glyph_clip,
+                                    clip: if g.cell_anchored {
+                                        sprite_clip
+                                    } else {
+                                        glyph_clip
+                                    },
                                     fg,
                                     gamma_lut: &gamma_lut,
                                 },

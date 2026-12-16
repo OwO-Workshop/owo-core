@@ -1264,6 +1264,11 @@ impl PtyStreamTerminal {
         self.screen.surface_mut().set_cell_metrics(metrics);
     }
 
+    /// Advances playing Kitty Graphics animations to `now_ms`, returning next frame timestamp in ms.
+    pub fn tick_kitty_animations(&mut self, now_ms: u64) -> Option<u64> {
+        self.screen.surface_mut().tick_kitty_animations(now_ms)
+    }
+
     /// Resizes the VT100 screen grid and records a [`ResizeRequest`] (including pixel dims) for `owo-ptyd`.
     pub fn resize(&mut self, cols: u16, rows: u16) -> Result<ResizeRequest, TerminalError> {
         self.screen.resize(cols, rows)?;
@@ -1489,7 +1494,7 @@ impl PtyStreamTerminal {
                             border: t.border,
                             thumb: t.border_hi,
                             is_fun,
-                            z_layer: Z_PANEL,
+                            z_layer: Z_PANEL + 4,
                         },
                     );
                 }
@@ -2350,13 +2355,21 @@ mod tests {
                 .is_some_and(|s| s.underline && !s.italic),
             "expected CellGridStyle underline run for SGR 4 at col 5"
         );
-        // Box-drawing and Powerline glyphs rendered via geometric fallback quads (zero tofu).
+        // Box-drawing and Powerline glyphs route to pixel-snapped procedural sprites in SceneText
+        // (zero 176B SDF `term_glyph_*` SceneQuads emitted).
         assert!(
-            scene
+            !scene
                 .quads
                 .iter()
-                .any(|q| q.id.starts_with("term_glyph_0_")),
-            "expected geometric fallback quads for box-drawing & powerline glyphs"
+                .any(|q| q.id.starts_with("term_glyph_")),
+            "procedural sprite path must emit zero legacy term_glyph_* quads"
+        );
+        assert!(
+            scene
+                .texts
+                .iter()
+                .any(|t| t.display_text().contains("┌─\u{E0B0}")),
+            "box-drawing and Powerline glyphs must flow into CellGrid SceneText runs"
         );
         // Hyperlink hit rect carries validated URI metadata.
         let link_hit = hits.iter().find(|r| r.id.starts_with("term_link_0_"));
