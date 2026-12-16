@@ -24,7 +24,7 @@ use crate::terminal_surface::{
 };
 pub use crate::terminal_vt::{
     parse_osc7_cwd, validate_hyperlink_uri, TerminalColor, TerminalError,
-    MAX_VIEWER_SCROLLBACK_BYTES, MAX_VIEWER_SCROLLBACK_LINES,
+    MAX_VIEWER_SCROLLBACK_BYTES,
 };
 use crate::terminal_vt::{
     CellView, CursorShape, CursorState, FeedMode, GhosttyVt, TermModes, TerminalVt,

@@ -25,8 +25,8 @@ use crate::terminal_input::{
 use crate::terminal_link::hovered_link_span_in_vt;
 use crate::terminal_pane::{contrast_on, TerminalSelection};
 use crate::terminal_vt::{
-    resolve_terminal_color, CellView, CursorShape, FeedMode, TermModes, TerminalError, TerminalVt,
-    UnderlineStyle as VtUnderlineStyle, VtEvent,
+    resolve_terminal_color, CellView, CursorShape, FeedMode, GhosttyVt, TermModes, TerminalError,
+    TerminalVt, UnderlineStyle as VtUnderlineStyle, VtEvent,
 };
 
 /// Monospace terminal font size in logical points (`Variant #16`).
@@ -227,9 +227,10 @@ pub trait TerminalSurface {
     );
 }
 
-/// Concrete Seam 2 Metal scene surface parameterized over any Seam 1 [`TerminalVt`] backend.
+/// Concrete Seam 2 Metal scene surface parameterized over any Seam 1 [`TerminalVt`] backend
+/// (defaulting to [`GhosttyVt`]).
 #[derive(Debug)]
-pub struct OwOMetalSurface<E: TerminalVt> {
+pub struct OwOMetalSurface<E: TerminalVt = GhosttyVt> {
     vt: E,
     grid_content_rect: Rect,
     selection: Option<TerminalSelection>,
@@ -378,7 +379,9 @@ impl<E: TerminalVt> OwOMetalSurface<E> {
     ) {
         let now_alt = self.vt.modes().contains(TermModes::ALT_SCREEN);
         let after_history = self.vt.scrollback_len();
-        if was_alt != now_alt || (!now_alt && after_history < prev_history) {
+        // Clear unconditionally on alt-screen toggle or explicit full history wipe (CSI 3 J).
+        // Multi-line page eviction (0 < after_history < prev_history) shifts surviving rows cleanly.
+        if was_alt != now_alt || (!now_alt && after_history == 0 && prev_history > 0) {
             self.select_anchor = None;
             self.word_anchor_span = None;
             self.clear_selection();

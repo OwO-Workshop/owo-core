@@ -1,22 +1,22 @@
 //! Ghostty/iTerm2-compatible terminal keyboard, mouse, and focus sequence encoder.
 //!
-//! Delegates key, mouse, and focus encoding to static `libghostty-vt` v1.1.0 (`KeyEncoder`,
-//! `MouseEncoder`, `encode_focus`) via reusable thread-local encoders while preserving OwO's
-//! macOS/agent legacy key conventions (`Shift+Enter`/`Alt+Enter` -> `ESC CR`).
+//! Delegates key and mouse encoding to static `libghostty-vt` v1.1.0 (`KeyEncoder`,
+//! `MouseEncoder`) via reusable thread-local encoders while preserving OwO's macOS/agent
+//! legacy key conventions (`Shift+Enter`/`Alt+Enter` -> `ESC CR`).
 
 use std::cell::RefCell;
 
 use owo_ghostty_vt::{
-    encode_focus, KeyAction, KeyCode, KeyEncoder, KeyEventInput, KeyMods, KittyKeyFlags,
-    MouseAction, MouseButton, MouseEncoder, MouseEncoderSize, MouseEventInput, MouseFormat,
-    MouseTrackingMode, OptionAsAlt,
+    KeyAction, KeyCode, KeyEncoder, KeyEventInput, KeyMods, KittyKeyFlags, MouseAction,
+    MouseButton, MouseEncoder, MouseEncoderSize, MouseEventInput, MouseFormat, MouseTrackingMode,
+    OptionAsAlt,
 };
 
 use crate::terminal_vt::TermModes;
 
 thread_local! {
-    static KEY_ENCODER: RefCell<Option<KeyEncoder>> = RefCell::new(KeyEncoder::new().ok());
-    static MOUSE_ENCODER: RefCell<Option<MouseEncoder>> = RefCell::new(MouseEncoder::new().ok());
+    static KEY_ENCODER: RefCell<Option<KeyEncoder>> = const { RefCell::new(None) };
+    static MOUSE_ENCODER: RefCell<Option<MouseEncoder>> = const { RefCell::new(None) };
 }
 
 /// Modifier bitmask carried by keyboard and mouse events routed to a PTY.
@@ -58,22 +58,6 @@ impl TerminalModifiers {
             | ((self.ctrl as u8) << 2)
             | ((self.super_key as u8) << 3);
         1 + bits
-    }
-
-    /// Xterm mouse protocol modifier bits (`Shift = 4`, `Alt/Meta = 8`, `Ctrl = 16`).
-    #[must_use]
-    pub const fn mouse_bits(self) -> u8 {
-        let mut bits = 0u8;
-        if self.shift {
-            bits |= 4;
-        }
-        if self.alt {
-            bits |= 8;
-        }
-        if self.ctrl {
-            bits |= 16;
-        }
-        bits
     }
 
     const fn to_ghostty_mods(self) -> KeyMods {
@@ -267,16 +251,16 @@ const fn char_to_ghostty_keycode(ch: char) -> KeyCode {
         'x' => KeyCode::KeyX,
         'y' => KeyCode::KeyY,
         'z' => KeyCode::KeyZ,
-        '0' => KeyCode::Digit0,
-        '1' => KeyCode::Digit1,
-        '2' => KeyCode::Digit2,
-        '3' => KeyCode::Digit3,
-        '4' => KeyCode::Digit4,
-        '5' => KeyCode::Digit5,
-        '6' => KeyCode::Digit6,
-        '7' => KeyCode::Digit7,
-        '8' => KeyCode::Digit8,
-        '9' => KeyCode::Digit9,
+        '0' | ')' => KeyCode::Digit0,
+        '1' | '!' => KeyCode::Digit1,
+        '2' | '@' => KeyCode::Digit2,
+        '3' | '#' => KeyCode::Digit3,
+        '4' | '$' => KeyCode::Digit4,
+        '5' | '%' => KeyCode::Digit5,
+        '6' | '^' => KeyCode::Digit6,
+        '7' | '&' => KeyCode::Digit7,
+        '8' | '*' => KeyCode::Digit8,
+        '9' | '(' => KeyCode::Digit9,
         ' ' => KeyCode::Space,
         '-' | '_' => KeyCode::Minus,
         '=' | '+' => KeyCode::Equal,
@@ -289,8 +273,6 @@ const fn char_to_ghostty_keycode(ch: char) -> KeyCode {
         ',' | '<' => KeyCode::Comma,
         '.' | '>' => KeyCode::Period,
         '/' | '?' => KeyCode::Slash,
-        '^' => KeyCode::Digit6,
-        '@' => KeyCode::Digit2,
         _ => KeyCode::Unidentified,
     }
 }
@@ -335,10 +317,7 @@ pub fn encode_key_event(
     // - Shift+Enter and Alt/Option+Enter emit ESC+CR so Claude Code, Codex, and agy insert a newline.
     // - Ctrl+Enter and Ctrl+Tab emit CSI-u so TUIs distinguish them from plain Enter/Tab.
     // - Legacy Ctrl+<ASCII> emits standard C0 control bytes (e.g. Ctrl+[ -> 0x1b for vim/tmux).
-    if !kitty_disambiguate && !kitty_all {
-        if kind == TerminalKeyEventKind::Release {
-            return None;
-        }
+    if !kitty_disambiguate && !kitty_all && kind != TerminalKeyEventKind::Release {
         match key {
             TerminalKey::Enter if mods.any() => {
                 return if mods.ctrl {
@@ -373,123 +352,70 @@ pub fn encode_key_event(
         }
     }
 
+    let ghostty_mods = mods.to_ghostty_mods();
     let mut utf8_buf = [0u8; 4];
-    let (key_code, utf8_str, unshifted_cp, ghostty_mods, consumed_mods): (
-        KeyCode,
-        &str,
-        u32,
-        KeyMods,
-        KeyMods,
-    ) = match key {
-        TerminalKey::Enter => (KeyCode::Enter, "", 0, mods.to_ghostty_mods(), KeyMods::NONE),
-        TerminalKey::Tab => (KeyCode::Tab, "", 0, mods.to_ghostty_mods(), KeyMods::NONE),
-        TerminalKey::Backspace => (
-            KeyCode::Backspace,
-            "",
-            0,
-            mods.to_ghostty_mods(),
-            KeyMods::NONE,
-        ),
-        TerminalKey::Escape => (
-            KeyCode::Escape,
-            "",
-            0,
-            mods.to_ghostty_mods(),
-            KeyMods::NONE,
-        ),
-        TerminalKey::Insert => (KeyCode::Insert, "", 0, mods.to_ghostty_mods(), KeyMods::NONE),
-        TerminalKey::Delete => (KeyCode::Delete, "", 0, mods.to_ghostty_mods(), KeyMods::NONE),
-        TerminalKey::Home => (KeyCode::Home, "", 0, mods.to_ghostty_mods(), KeyMods::NONE),
-        TerminalKey::End => (KeyCode::End, "", 0, mods.to_ghostty_mods(), KeyMods::NONE),
-        TerminalKey::PageUp => (KeyCode::PageUp, "", 0, mods.to_ghostty_mods(), KeyMods::NONE),
-        TerminalKey::PageDown => (
-            KeyCode::PageDown,
-            "",
-            0,
-            mods.to_ghostty_mods(),
-            KeyMods::NONE,
-        ),
-        TerminalKey::ArrowUp => (
-            KeyCode::ArrowUp,
-            "",
-            0,
-            mods.to_ghostty_mods(),
-            KeyMods::NONE,
-        ),
-        TerminalKey::ArrowDown => (
-            KeyCode::ArrowDown,
-            "",
-            0,
-            mods.to_ghostty_mods(),
-            KeyMods::NONE,
-        ),
-        TerminalKey::ArrowLeft => (
-            KeyCode::ArrowLeft,
-            "",
-            0,
-            mods.to_ghostty_mods(),
-            KeyMods::NONE,
-        ),
-        TerminalKey::ArrowRight => (
-            KeyCode::ArrowRight,
-            "",
-            0,
-            mods.to_ghostty_mods(),
-            KeyMods::NONE,
-        ),
-        TerminalKey::F(n) => {
-            let code = match n {
-                1 => KeyCode::F1,
-                2 => KeyCode::F2,
-                3 => KeyCode::F3,
-                4 => KeyCode::F4,
-                5 => KeyCode::F5,
-                6 => KeyCode::F6,
-                7 => KeyCode::F7,
-                8 => KeyCode::F8,
-                9 => KeyCode::F9,
-                10 => KeyCode::F10,
-                11 => KeyCode::F11,
-                12 => KeyCode::F12,
-                _ => return None,
-            };
-            (code, "", 0, mods.to_ghostty_mods(), KeyMods::NONE)
-        }
-        TerminalKey::Char {
-            base,
-            shifted,
-            text,
-        } => {
-            if is_appkit_function_pua(base) {
-                return None;
+    let (key_code, utf8_str, unshifted_cp, consumed_mods): (KeyCode, &str, u32, KeyMods) =
+        match key {
+            TerminalKey::Enter => (KeyCode::Enter, "", 0, KeyMods::NONE),
+            TerminalKey::Tab => (KeyCode::Tab, "", 0, KeyMods::NONE),
+            TerminalKey::Backspace => (KeyCode::Backspace, "", 0, KeyMods::NONE),
+            TerminalKey::Escape => (KeyCode::Escape, "", 0, KeyMods::NONE),
+            TerminalKey::Insert => (KeyCode::Insert, "", 0, KeyMods::NONE),
+            TerminalKey::Delete => (KeyCode::Delete, "", 0, KeyMods::NONE),
+            TerminalKey::Home => (KeyCode::Home, "", 0, KeyMods::NONE),
+            TerminalKey::End => (KeyCode::End, "", 0, KeyMods::NONE),
+            TerminalKey::PageUp => (KeyCode::PageUp, "", 0, KeyMods::NONE),
+            TerminalKey::PageDown => (KeyCode::PageDown, "", 0, KeyMods::NONE),
+            TerminalKey::ArrowUp => (KeyCode::ArrowUp, "", 0, KeyMods::NONE),
+            TerminalKey::ArrowDown => (KeyCode::ArrowDown, "", 0, KeyMods::NONE),
+            TerminalKey::ArrowLeft => (KeyCode::ArrowLeft, "", 0, KeyMods::NONE),
+            TerminalKey::ArrowRight => (KeyCode::ArrowRight, "", 0, KeyMods::NONE),
+            TerminalKey::F(n) => {
+                let code = match n {
+                    1 => KeyCode::F1,
+                    2 => KeyCode::F2,
+                    3 => KeyCode::F3,
+                    4 => KeyCode::F4,
+                    5 => KeyCode::F5,
+                    6 => KeyCode::F6,
+                    7 => KeyCode::F7,
+                    8 => KeyCode::F8,
+                    9 => KeyCode::F9,
+                    10 => KeyCode::F10,
+                    11 => KeyCode::F11,
+                    12 => KeyCode::F12,
+                    _ => return None,
+                };
+                (code, "", 0, KeyMods::NONE)
             }
-            let effective = text.unwrap_or_else(|| {
-                if mods.shift {
-                    shifted.unwrap_or_else(|| base.to_ascii_uppercase())
-                } else {
-                    base
+            TerminalKey::Char {
+                base,
+                shifted,
+                text,
+            } => {
+                if is_appkit_function_pua(base) {
+                    return None;
                 }
-            });
-            let gmods = mods.to_ghostty_mods();
-            let consumed = if mods.shift && !mods.ctrl && !mods.alt && !mods.super_key {
-                KeyMods::SHIFT
-            } else {
-                KeyMods::NONE
-            };
-            let utf8 = if effective.is_control() {
-                ""
-            } else {
-                effective.encode_utf8(&mut utf8_buf)
-            };
-            (
-                char_to_ghostty_keycode(base),
-                utf8,
-                u32::from(base),
-                gmods,
-                consumed,
-            )
-        }
-    };
+                let effective = text.unwrap_or_else(|| {
+                    if mods.shift {
+                        shifted.unwrap_or_else(|| base.to_ascii_uppercase())
+                    } else {
+                        base
+                    }
+                });
+                let consumed = if mods.shift && !mods.ctrl && !mods.super_key {
+                    KeyMods::SHIFT
+                } else {
+                    KeyMods::NONE
+                };
+                let utf8 = if effective.is_control() {
+                    ""
+                } else {
+                    effective.encode_utf8(&mut utf8_buf)
+                };
+                (char_to_ghostty_keycode(base), utf8, u32::from(base), consumed)
+            }
+        };
 
     let input = KeyEventInput {
         action: kind.to_ghostty_action(),
@@ -518,8 +444,11 @@ pub fn encode_key_event(
     }
 
     KEY_ENCODER.with(|cell| {
-        let mut slot = cell.borrow_mut();
-        let encoder = slot.as_mut()?;
+        let mut slot = cell.try_borrow_mut().ok()?;
+        let encoder = match slot.as_mut() {
+            Some(enc) => enc,
+            None => slot.insert(KeyEncoder::new().ok()?),
+        };
         encoder
             .set_cursor_key_application(mode.contains(TermModes::APP_CURSOR))
             .ok()?;
@@ -535,17 +464,16 @@ pub fn encode_key_event(
     })
 }
 
-/// Encodes terminal window focus gain/loss (`?1004h` `TermModes::FOCUS_IN_OUT`) via `libghostty-vt`.
+/// Encodes terminal window focus gain/loss (`?1004h` `TermModes::FOCUS_IN_OUT`).
 #[must_use]
-pub fn encode_focus_event(focused: bool, mode: TermModes) -> Option<&'static [u8]> {
+pub const fn encode_focus_event(focused: bool, mode: TermModes) -> Option<&'static [u8]> {
     if !mode.contains(TermModes::FOCUS_IN_OUT) {
         return None;
     }
-    let encoded = encode_focus(focused).ok()?;
-    match encoded.as_slice() {
-        b"\x1b[I" => Some(b"\x1b[I"),
-        b"\x1b[O" => Some(b"\x1b[O"),
-        _ => None,
+    if focused {
+        Some(b"\x1b[I")
+    } else {
+        Some(b"\x1b[O")
     }
 }
 
@@ -654,8 +582,11 @@ pub fn encode_mouse_event(
         );
 
     MOUSE_ENCODER.with(|cell| {
-        let mut slot = cell.borrow_mut();
-        let encoder = slot.as_mut()?;
+        let mut slot = cell.try_borrow_mut().ok()?;
+        let encoder = match slot.as_mut() {
+            Some(enc) => enc,
+            None => slot.insert(MouseEncoder::new().ok()?),
+        };
         encoder.reset().ok()?;
         encoder.set_tracking(tracking).ok()?;
         encoder.set_format(format).ok()?;
@@ -1067,6 +998,25 @@ mod tests {
                 TermModes::REPORT_EVENT_TYPES
             ),
             None
+        );
+        // Under CSI > 2 u (REPORT_EVENT_TYPES alone), functional keys MUST still emit :3 releases.
+        assert_eq!(
+            encode_key_event(
+                TerminalKey::ArrowUp,
+                none,
+                TerminalKeyEventKind::Release,
+                TermModes::REPORT_EVENT_TYPES
+            ),
+            Some(b"\x1b[1;1:3A".to_vec())
+        );
+        assert_eq!(
+            encode_key_event(
+                TerminalKey::F(1),
+                none,
+                TerminalKeyEventKind::Release,
+                TermModes::REPORT_EVENT_TYPES
+            ),
+            Some(b"\x1b[1;1:3P".to_vec())
         );
         assert_eq!(
             encode_key_event(TerminalKey::Escape, none, TerminalKeyEventKind::Release, csi_3u),

@@ -1543,3 +1543,50 @@ fn ghostty_vt_mode_2027_zwj_emoji_and_regional_flags_align_authoritatively() -> 
     );
     Ok(())
 }
+
+#[test]
+fn ghostty_vt_dec2026_utf8_emoji_chunk_split_bsu_and_wrapped_word_selection() -> TestResult {
+    use owo_mux::terminal_surface::{TerminalSurface, TERM_CELL_WIDTH, TERM_LINE_HEIGHT, TERM_PAD_X, TERM_PAD_Y};
+
+    // 1. UTF-8 continuation bytes 0x90/0x98/0x9F inside emoji/symbols (`🚀←★”✘`) must NEVER
+    //    spoof 8-bit C1 strings or wedge DEC 2026 frames.
+    let mut screen = Vt100Screen::new(40, 6)?;
+    screen.feed_bytes("BEFORE".as_bytes());
+    let gen_before = screen.generation();
+    screen.feed_bytes("\x1b[?2026h\x1b[2J\x1b[H🚀←★”✘\x1b[?2026l".as_bytes());
+    assert!(
+        !screen.is_synchronized_update_active(),
+        "DEC 2026 frame containing UTF-8 emoji/symbols must close cleanly on ESU"
+    );
+    assert_eq!(screen.line_text(0).as_deref(), Some("🚀←★”✘"));
+    assert!(screen.generation() > gen_before);
+
+    // 2. Chunk-split BSU (`\x1b[?202` + `6h`) must keep pre-BSU snapshot frozen and not bump generation.
+    let gen_pre_split = screen.generation();
+    screen.feed_bytes(b"\x1b[?202");
+    assert_eq!(screen.generation(), gen_pre_split);
+    screen.feed_bytes(b"6h\x1b[2J\x1b[HSPLIT_PART");
+    assert!(screen.is_synchronized_update_active());
+    assert_eq!(screen.line_text(0).as_deref(), Some("🚀←★”✘"));
+    assert_eq!(screen.generation(), gen_pre_split);
+    screen.feed_bytes(b"_OK\x1b[?202");
+    assert!(screen.is_synchronized_update_active());
+    screen.feed_bytes(b"6l");
+    assert!(!screen.is_synchronized_update_active());
+    assert_eq!(screen.line_text(0).as_deref(), Some("SPLIT_PART_OK"));
+
+    // 3. Double-clicking the continuation row of a soft-wrapped word selects through end_col.
+    let mut wrapped = Vt100Screen::new(10, 4)?;
+    wrapped.surface_mut().set_grid_content_rect(Rect::new(0.0, 0.0, 200.0, 140.0));
+    wrapped.feed_bytes(b"superlongword tail");
+    // Row 0: "superlongw", Row 1: "ord tail" -> click row 1, col 1 ('r').
+    let click_pt = (
+        TERM_PAD_X + 1.5 * TERM_CELL_WIDTH,
+        TERM_PAD_Y + 1.5 * TERM_LINE_HEIGHT,
+    );
+    assert!(wrapped
+        .surface_mut()
+        .handle_click_count(click_pt, 2, TerminalModifiers::default()));
+    assert_eq!(wrapped.selected_text().as_deref(), Some("ord"));
+    Ok(())
+}

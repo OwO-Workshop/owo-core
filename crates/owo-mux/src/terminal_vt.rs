@@ -21,9 +21,6 @@ pub fn parse_osc7_cwd(raw: &str) -> Option<String> {
     owo_ghostty_vt::parse_osc7_cwd(raw).map(|(path, _)| path)
 }
 
-/// Maximum retained scrollback lines in the viewer's local VT100 screen buffer (legacy advisory ceiling).
-pub const MAX_VIEWER_SCROLLBACK_LINES: usize = 4_000;
-
 /// Maximum retained scrollback bytes per terminal session (`CHARTER.md` §10 item 6: `4 MiB`).
 pub const MAX_VIEWER_SCROLLBACK_BYTES: usize = owo_ghostty_vt::DEFAULT_SCROLLBACK_MAX_BYTES;
 
@@ -448,15 +445,15 @@ mod ghostty_adapter {
     use owo_ghostty_vt::{
         CellAttrs as GhosttyCellAttrs, CursorShape as GhosttyCursorShape,
         FeedMode as GhosttyFeedMode, GhosttyTerminal, GridPoint, GridPointSpace, Rgb,
-        SearchScrollPolicy, TermModes as GhosttyTermModes, TerminalSearch,
-        UnderlineStyle as GhosttyUnderlineStyle, VtColor, VtDamage as GhosttyVtDamage, VtError,
-        VtEvent as GhosttyVtEvent, VtPalette, DEFAULT_SYNC_UPDATE_TIMEOUT_MS,
+        TermModes as GhosttyTermModes, TerminalSearch, UnderlineStyle as GhosttyUnderlineStyle,
+        VtColor, VtDamage as GhosttyVtDamage, VtError, VtEvent as GhosttyVtEvent, VtPalette,
+        DEFAULT_SYNC_UPDATE_TIMEOUT_MS,
     };
 
     use super::{
         CellAttrs, CellView, CursorShape, CursorState, FeedMode, HyperlinkTarget, TermModes,
         TerminalColor, TerminalError, TerminalVt, UnderlineStyle, VtDamage, VtEvent, VtLineDamage,
-        VtPaletteRgb,
+        VtPaletteRgb, MAX_VIEWER_SCROLLBACK_BYTES,
     };
     use crate::render_target::ColorRgba;
 
@@ -469,20 +466,20 @@ mod ghostty_adapter {
         Ground,
         Esc,
         Csi,
-        String,
-        StringEsc,
+        OscString,
+        OscEsc,
+        OtherString,
+        OtherEsc,
     }
 
-    /// Lightweight VT-string-aware scanner for DEC mode 2026 (`CSI ? 2026 h` / `CSI ? 2026 l`).
-    ///
-    /// Keeps the underlying `GhosttyTerminal` grid frozen at the pre-BSU atomic snapshot until
-    /// ESU arrives, the 150ms watchdog expires, or the 4 MiB frame cap is reached.
+    // shortcut: mirrors CSI ?2026h/l in Rust with a 32-byte CSI param buffer to freeze pre-BSU grid reads (`line_text()`), upgrade once `OwOMetalSurface` snapshots via `GhosttyRenderState`.
     #[derive(Debug)]
     struct SyncFrameGate {
         state: SyncScanState,
         csi_buf: [u8; 32],
         csi_len: usize,
         csi_overflow: bool,
+        pending_csi: Vec<u8>,
         active: bool,
         started_at: Option<Instant>,
         buf: Vec<u8>,
@@ -495,6 +492,7 @@ mod ghostty_adapter {
                 csi_buf: [0; 32],
                 csi_len: 0,
                 csi_overflow: false,
+                pending_csi: Vec::new(),
                 active: false,
                 started_at: None,
                 buf: Vec::new(),
@@ -516,6 +514,7 @@ mod ghostty_adapter {
             self.state = SyncScanState::Ground;
             self.csi_len = 0;
             self.csi_overflow = false;
+            self.pending_csi.clear();
             self.active = false;
             self.started_at = None;
             self.buf.clear();
@@ -535,42 +534,54 @@ mod ghostty_adapter {
             let Some(params) = body.strip_prefix(b"?") else {
                 return false;
             };
+            if !params.iter().all(|&c| c.is_ascii_digit() || c == b';') {
+                return false;
+            }
             params.split(|&c| c == b';').any(|p| p == b"2026")
         }
 
         /// Advances VT scanner by one byte and returns `Some(true)` on BSU (`?2026h`),
         /// `Some(false)` on ESU (`?2026l`), or `None` otherwise.
+        ///
+        /// Matches `libghostty-vt`: `0x80..=0x9F` at `Ground` are decoded as UTF-8 bytes, never
+        /// as 8-bit C1 controls.
         fn step_byte(&mut self, b: u8) -> Option<bool> {
             match self.state {
-                SyncScanState::Ground => match b {
-                    0x1b => self.state = SyncScanState::Esc,
-                    0x9b => {
-                        self.csi_len = 0;
-                        self.csi_overflow = false;
-                        self.state = SyncScanState::Csi;
+                SyncScanState::Ground => {
+                    if b == 0x1b {
+                        self.state = SyncScanState::Esc;
                     }
-                    0x90 | 0x98 | 0x9d..=0x9f => self.state = SyncScanState::String,
-                    _ => {}
-                },
+                }
                 SyncScanState::Esc => match b {
                     b'[' => {
                         self.csi_len = 0;
                         self.csi_overflow = false;
                         self.state = SyncScanState::Csi;
                     }
-                    b']' | b'P' | b'_' | b'X' | b'^' => self.state = SyncScanState::String,
+                    b']' => self.state = SyncScanState::OscString,
+                    b'P' | b'_' | b'X' | b'^' => self.state = SyncScanState::OtherString,
                     0x1b => {}
                     _ => self.state = SyncScanState::Ground,
                 },
-                SyncScanState::String => match b {
-                    0x07 | 0x18 | 0x1a | 0x9c => self.state = SyncScanState::Ground,
-                    0x1b => self.state = SyncScanState::StringEsc,
+                SyncScanState::OscString => match b {
+                    0x07 | 0x18 | 0x1a => self.state = SyncScanState::Ground,
+                    0x1b => self.state = SyncScanState::OscEsc,
                     _ => {}
                 },
-                SyncScanState::StringEsc => match b {
+                SyncScanState::OscEsc => match b {
                     b'\\' | 0x18 | 0x1a => self.state = SyncScanState::Ground,
                     0x1b => {}
-                    _ => self.state = SyncScanState::String,
+                    _ => self.state = SyncScanState::OscString,
+                },
+                SyncScanState::OtherString => match b {
+                    0x18 | 0x1a => self.state = SyncScanState::Ground,
+                    0x1b => self.state = SyncScanState::OtherEsc,
+                    _ => {}
+                },
+                SyncScanState::OtherEsc => match b {
+                    b'\\' | 0x18 | 0x1a => self.state = SyncScanState::Ground,
+                    0x1b => {}
+                    _ => self.state = SyncScanState::OtherString,
                 },
                 SyncScanState::Csi => match b {
                     0x18 | 0x1a => self.state = SyncScanState::Ground,
@@ -803,9 +814,14 @@ mod ghostty_adapter {
         pub fn new(cols: u16, rows: u16) -> Result<Self, TerminalError> {
             let mut inner = GhosttyTerminal::new(cols, rows).map_err(map_vt_error)?;
             // Enable Mode 2027 grapheme clustering and ?1007h alternate scroll by default without
-            // emitting side-effect events or bumping initial generation/damage.
+            // emitting side-effect events.
             let mut discarded = Vec::new();
-            inner.feed_bytes_at(b"\x1b[?2027h\x1b[?1007h", GhosttyFeedMode::Replay, 0, &mut discarded);
+            inner.feed_bytes_at(
+                b"\x1b[?2027h\x1b[?1007h",
+                GhosttyFeedMode::Replay,
+                0,
+                &mut discarded,
+            );
             Ok(Self {
                 inner,
                 sync_gate: SyncFrameGate::new(),
@@ -813,21 +829,10 @@ mod ghostty_adapter {
             })
         }
 
-        /// Exposes the underlying [`GhosttyTerminal`] for Wave 4+ native consumers (OSC 133, Kitty graphics).
-        #[must_use]
-        pub const fn ghostty_terminal(&self) -> &GhosttyTerminal {
-            &self.inner
-        }
-
-        /// Mutably borrows the underlying [`GhosttyTerminal`].
-        pub fn ghostty_terminal_mut(&mut self) -> &mut GhosttyTerminal {
-            &mut self.inner
-        }
-
-        /// Configures scrollback byte ceiling (used in deterministic eviction tests).
+        /// Configures scrollback byte ceiling (clamped to the `4 MiB` charter cap).
         pub fn set_scrollback_max_bytes(&mut self, max_bytes: usize) -> Result<(), TerminalError> {
             self.inner
-                .set_scrollback_max_bytes(max_bytes)
+                .set_scrollback_max_bytes(max_bytes.min(MAX_VIEWER_SCROLLBACK_BYTES))
                 .map_err(map_vt_error)
         }
 
@@ -884,13 +889,20 @@ mod ghostty_adapter {
 
         fn feed_bytes(&mut self, data: &[u8], mode: FeedMode, out_events: &mut Vec<VtEvent>) {
             if matches!(mode, FeedMode::Replay) {
+                if !self.sync_gate.pending_csi.is_empty() {
+                    let pending = std::mem::take(&mut self.sync_gate.pending_csi);
+                    self.feed_inner(&pending, FeedMode::Live, out_events);
+                }
                 if self.sync_gate.is_active() {
                     let buffered = self.sync_gate.take_buffered();
                     if !buffered.is_empty() {
-                        self.feed_inner(&buffered, FeedMode::Replay, out_events);
+                        self.feed_inner(&buffered, FeedMode::Live, out_events);
                     }
+                    self.inner.force_flush_sync_update();
                 }
-                self.sync_gate.reset();
+                for &b in data {
+                    let _ = self.sync_gate.step_byte(b);
+                }
                 self.feed_inner(data, FeedMode::Replay, out_events);
                 return;
             }
@@ -903,67 +915,58 @@ mod ghostty_adapter {
                 return;
             }
 
-            // Fast path: not in sync hold, parser at Ground, and chunk contains no ESC or 8-bit CSI.
+            // Fast path: not in sync hold, parser at Ground, no pending ESC/CSI, and no 7-bit ESC.
             if !self.sync_gate.is_active()
+                && self.sync_gate.pending_csi.is_empty()
                 && self.sync_gate.state == SyncScanState::Ground
-                && !data
-                    .iter()
-                    .any(|&b| b == 0x1b || matches!(b, 0x90 | 0x98 | 0x9b | 0x9d..=0x9f))
+                && !data.contains(&0x1b)
             {
                 self.feed_inner(data, FeedMode::Live, out_events);
                 return;
             }
 
-            let mut live_start: usize = 0;
-            let mut csi_start: Option<usize> = None;
-
-            for (idx, &b) in data.iter().enumerate() {
-                let prev_state = self.sync_gate.state;
-                if prev_state == SyncScanState::Ground && (b == 0x1b || b == 0x9b) {
-                    csi_start = Some(idx);
-                } else if prev_state == SyncScanState::Esc && b == b'[' {
-                    if csi_start.is_none() {
-                        csi_start = Some(idx);
-                    }
-                } else if !matches!(prev_state, SyncScanState::Esc | SyncScanState::Csi) {
-                    csi_start = None;
-                }
-
+            let mut live_batch: Vec<u8> = Vec::with_capacity(data.len());
+            for &b in data {
                 let signal = self.sync_gate.step_byte(b);
                 if self.sync_gate.is_active() {
                     self.sync_gate.buf.push(b);
-                    if signal == Some(false) {
-                        // ESU (`?2026l`): commit entire synchronized frame atomically.
+                    if signal == Some(false) || self.sync_gate.buf.len() >= MAX_SYNC_FRAME_BYTES {
                         let buffered = self.sync_gate.take_buffered();
                         self.feed_inner(&buffered, FeedMode::Live, out_events);
                         self.inner.force_flush_sync_update();
-                        live_start = idx + 1;
-                    } else if self.sync_gate.buf.len() >= MAX_SYNC_FRAME_BYTES {
-                        // Safety cap reached: flush frame to keep memory bounded.
-                        let buffered = self.sync_gate.take_buffered();
-                        self.feed_inner(&buffered, FeedMode::Live, out_events);
-                        self.inner.force_flush_sync_update();
-                        live_start = idx + 1;
                     }
                 } else if signal == Some(true) {
                     // BSU (`?2026h`): commit all live bytes preceding this BSU sequence first,
-                    // then buffer subsequent bytes until ESU or watchdog timeout.
-                    let prefix_end = csi_start.unwrap_or(idx).max(live_start);
-                    if prefix_end > live_start {
-                        self.feed_inner(&data[live_start..prefix_end], FeedMode::Live, out_events);
+                    // then buffer the BSU + frame bytes until ESU or watchdog timeout.
+                    if !live_batch.is_empty() {
+                        self.feed_inner(&live_batch, FeedMode::Live, out_events);
+                        live_batch.clear();
                     }
                     self.sync_gate.active = true;
                     self.sync_gate.started_at = Some(Instant::now());
                     self.sync_gate.buf.clear();
                     self.sync_gate
                         .buf
-                        .extend_from_slice(&data[prefix_end..=idx]);
-                    live_start = idx + 1;
+                        .extend_from_slice(&self.sync_gate.pending_csi);
+                    self.sync_gate.pending_csi.clear();
+                    self.sync_gate.buf.push(b);
+                } else if matches!(self.sync_gate.state, SyncScanState::Esc | SyncScanState::Csi)
+                    && !self.sync_gate.csi_overflow
+                {
+                    // Hold potential BSU prefix across chunk boundaries so split `\x1b[?202` + `6h`
+                    // never leaks into `GhosttyTerminal` or bumps `generation()` prematurely.
+                    self.sync_gate.pending_csi.push(b);
+                } else {
+                    if !self.sync_gate.pending_csi.is_empty() {
+                        live_batch.extend_from_slice(&self.sync_gate.pending_csi);
+                        self.sync_gate.pending_csi.clear();
+                    }
+                    live_batch.push(b);
                 }
             }
 
-            if !self.sync_gate.is_active() && live_start < data.len() {
-                self.feed_inner(&data[live_start..], FeedMode::Live, out_events);
+            if !self.sync_gate.is_active() && !live_batch.is_empty() {
+                self.feed_inner(&live_batch, FeedMode::Live, out_events);
             }
         }
 
@@ -1016,7 +1019,10 @@ mod ghostty_adapter {
             if self.modes().contains(TermModes::ALT_SCREEN) {
                 return;
             }
-            let _ = self.inner.clear_screen_and_scrollback();
+            self.sync_gate.reset();
+            if let Err(err) = self.inner.clear_screen_and_scrollback() {
+                eprintln!("owo-mux: clear_screen_and_scrollback failed: {err}");
+            }
         }
 
         fn is_synchronized_update_active(&self) -> bool {
@@ -1042,26 +1048,24 @@ mod ghostty_adapter {
         }
 
         fn force_flush_sync_update(&mut self, out_events: &mut Vec<VtEvent>) {
-            let mut flushed = false;
             if self.sync_gate.is_active() {
                 let buffered = self.sync_gate.take_buffered();
                 if !buffered.is_empty() {
                     self.feed_inner(&buffered, FeedMode::Live, out_events);
                 }
-                flushed = true;
             }
             if self.inner.is_synchronized_update_active() {
                 self.inner.force_flush_sync_update();
                 let mut raw = Vec::new();
                 self.inner.drain_pending_events(&mut raw);
                 forward_events(raw, out_events);
-                flushed = true;
             }
-            let _ = flushed;
         }
 
         fn set_palette(&mut self, palette: VtPaletteRgb) {
-            let _ = self.inner.set_palette(map_palette_to_ghostty(palette));
+            if let Err(err) = self.inner.set_palette(map_palette_to_ghostty(palette)) {
+                eprintln!("owo-mux: set_palette failed: {err}");
+            }
         }
 
         fn palette(&self) -> VtPaletteRgb {
@@ -1163,10 +1167,18 @@ mod ghostty_adapter {
             let pt = self.grid_point_for_abs(abs_row, col)?;
             let sel = self.inner.select_word(pt).ok()??;
             let bounds = sel.bounds(pt.space)?;
-            if bounds.start_row as usize == abs_row && bounds.end_row as usize == abs_row {
+            let max_col = self.inner.cols().saturating_sub(1);
+            let start_row = bounds.start_row as usize;
+            let end_row = bounds.end_row as usize;
+            // shortcut: clamps multi-row wrapped word spans to the clicked row, upgrade if OwOMetalSurface supports multi-row word anchors.
+            if start_row == abs_row && end_row == abs_row {
                 Some((bounds.start_col, bounds.end_col))
-            } else if bounds.start_row as usize == abs_row {
-                Some((bounds.start_col, self.inner.cols().saturating_sub(1)))
+            } else if start_row == abs_row {
+                Some((bounds.start_col, max_col))
+            } else if end_row == abs_row {
+                Some((0, bounds.end_col))
+            } else if start_row < abs_row && abs_row < end_row {
+                Some((0, max_col))
             } else {
                 Some((col, col))
             }
@@ -1195,19 +1207,23 @@ mod ghostty_adapter {
             (!text.is_empty()).then_some(text)
         }
 
-        fn search_matches(&mut self, query: &str, max_matches: usize) -> Option<Vec<(usize, u16, u16)>> {
+        fn search_matches(
+            &mut self,
+            query: &str,
+            max_matches: usize,
+        ) -> Option<Vec<(usize, u16, u16)>> {
             if query.is_empty() || max_matches == 0 {
                 return Some(Vec::new());
             }
+            // shortcut: creates a scoped TerminalSearch per query, upgrade to persistent incremental search if live Cmd+F streaming lags.
             let mut search = TerminalSearch::new(&mut self.inner).ok()?;
-            let _ = search.set_scroll_policy(SearchScrollPolicy::None);
-            search.set_needle(&mut self.inner, query).ok()?;
-            search.run(&mut self.inner).ok()?;
-            let raw = search.matches(&self.inner).ok()?;
-            // Ghostty returns matches newest-to-oldest; OwO surface expects oldest-to-newest.
+            search.set_needle(query).ok()?;
+            search.run().ok()?;
+            let raw = search.matches().ok()?;
+            let max_col = search.terminal().cols().saturating_sub(1);
+            // Ghostty returns newest-to-oldest: keep the newest `max_matches` first, then order oldest-to-newest.
             let mut out: Vec<(usize, u16, u16)> = raw
                 .into_iter()
-                .rev()
                 .take(max_matches)
                 .map(|m| {
                     let row = m.screen.start_row as usize;
@@ -1215,7 +1231,7 @@ mod ghostty_adapter {
                     let end_col = if m.screen.end_row == m.screen.start_row {
                         m.screen.end_col
                     } else {
-                        self.inner.cols().saturating_sub(1)
+                        max_col
                     };
                     (row, start_col, end_col)
                 })

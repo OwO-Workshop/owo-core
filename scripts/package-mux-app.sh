@@ -277,15 +277,24 @@ if (contents_dir / "Frameworks").exists():
 
 if binary_arg and sys.platform == "darwin" and shutil.which("otool"):
     otool_out = subprocess.check_output(["otool", "-L", str(dest_bin)], text=True)
-    for forbidden in ("libc++", "libstdc++", "libghostty-vt.dylib"):
-        if forbidden in otool_out:
-            raise SystemExit(
-                f"forbidden dynamic linkage '{forbidden}' in {dest_bin}:\n{otool_out}"
-            )
-    for line in otool_out.splitlines()[1:]:
-        dep = line.strip()
-        if not dep:
-            continue
+    # Parse only tab-indented library paths (handles universal/fat Mach-O slice headers,
+    # rejects non-Mach-O scripts where otool prints "is not an object file" with 0 deps,
+    # and avoids false positives against substrings in --out paths).
+    deps = [
+        line.strip().split(" (", 1)[0]
+        for line in otool_out.splitlines()
+        if line.startswith("\t")
+    ]
+    if not deps:
+        raise SystemExit(
+            f"expected Mach-O executable with system dylib dependencies at {dest_bin}:\n{otool_out}"
+        )
+    for dep in deps:
+        for forbidden in ("libc++", "libstdc++", "libghostty-vt.dylib"):
+            if forbidden in dep:
+                raise SystemExit(
+                    f"forbidden dynamic linkage '{forbidden}' in {dest_bin}: {dep}\n{otool_out}"
+                )
         if not (dep.startswith("/usr/lib/") or dep.startswith("/System/Library/Frameworks/")):
             raise SystemExit(
                 f"non-system dynamic library dependency in {dest_bin}: {dep}\n{otool_out}"

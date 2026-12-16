@@ -6,9 +6,10 @@
 //! - **No Cargo cycle with `owo-mux`:** standalone crate whose public types align 1:1 with
 //!   `crates/owo-mux/src/terminal_vt.rs` (Seam 1) so Wave 3 (`#351`) implements `TerminalVt`
 //!   in a thin adapter.
-//! - **Memory & lifetime safety:** all `unsafe` C FFI is encapsulated behind `!Send + !Sync` RAII
-//!   handles and lifetime-checked iterators/views (`RowIterator<'a>`, `CellIterator<'a>`,
-//!   `Selection<'a>`, `KittyGraphics<'a>`, `KittyGraphicsImage<'a>`).
+//! - **Memory & lifetime safety:** all `unsafe` C FFI is encapsulated behind `Send + !Sync`
+//!   owned handles (`GhosttyTerminal`, `GhosttyRenderState`) and `!Send + !Sync` lifetime-checked
+//!   views/encoders (`RowIterator<'a>`, `CellIterator<'a>`, `Selection<'a>`, `TerminalSearch<'a>`,
+//!   `KittyGraphics<'a>`, `KittyGraphicsImage<'a>`, `KeyEncoder`, `MouseEncoder`).
 
 pub mod encoders;
 pub mod kitty_graphics;

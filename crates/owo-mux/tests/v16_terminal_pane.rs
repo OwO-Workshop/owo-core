@@ -1171,7 +1171,7 @@ fn vt100_alternate_screen_save_restore_scrollback_isolation_and_resize() -> Test
         "scrollback navigation must be disabled while alternate screen is active"
     );
 
-    // Resize while in alternate screen (3 -> 4 rows), then exit (?1049l): alacritty_terminal
+    // Resize while in alternate screen (3 -> 4 rows), then exit (?1049l): GhosttyVt
     // reflows the inactive primary buffer by pulling 1 scrollback line (`sb-1`) into view.
     let _ = term.resize(24, 4)?;
     term.screen_mut().feed_bytes(b"\x1b[?1049l");
