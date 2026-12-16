@@ -352,6 +352,57 @@ impl Default for VtPaletteRgb {
     }
 }
 
+/// Semantic prompt state of a terminal row (`OSC 133`), read directly from the VT grid.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum RowSemanticPrompt {
+    #[default]
+    None,
+    Prompt,
+    PromptContinuation,
+}
+
+/// Direction for semantic `OSC 133` prompt navigation (`mux.prompt_jump`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PromptJumpDirection {
+    Prev,
+    Next,
+}
+
+impl PromptJumpDirection {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Prev => "prev",
+            Self::Next => "next",
+        }
+    }
+
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "prev" => Some(Self::Prev),
+            "next" => Some(Self::Next),
+            _ => None,
+        }
+    }
+}
+
+/// Outcome of a semantic `OSC 133` prompt jump (`mux.prompt_jump`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PromptJumpResult {
+    pub jumped: bool,
+    pub scroll_offset: usize,
+    pub prompt_row: Option<usize>,
+}
+
+/// Reflow-safe `OSC 133` command-output span and extracted plain text (`mux.select_output`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommandOutputSpan {
+    pub start: (usize, u16),
+    pub end: (usize, u16),
+    pub text: String,
+}
+
 /// Fail-closed OSC-8 hyperlink URI validator.
 ///
 /// Permits only `http://`, `https://`, and `file://` URIs with safe RFC 3986 characters
@@ -430,6 +481,26 @@ pub trait TerminalVt {
     fn search_matches(&mut self, _query: &str, _max_matches: usize) -> Option<Vec<(usize, u16, u16)>> {
         None
     }
+
+    /// Reflow-safe `OSC 133` semantic prompt state for absolute row `abs_row`.
+    fn row_semantic_prompt_at_abs(&self, _abs_row: usize) -> RowSemanticPrompt {
+        RowSemanticPrompt::None
+    }
+
+    /// Scrolls the viewport across `OSC 133` semantic prompts (`< 0` previous, `> 0` next).
+    fn scroll_prompts(&mut self, _delta: isize) {}
+
+    /// Derives the reflow-safe `OSC 133` command output span containing `abs_row`.
+    /// Returns `None` on prompt rows, alt-screen, or terminals without `OSC 133` marks.
+    fn command_output_span_at(&self, _abs_row: usize) -> Option<CommandOutputSpan> {
+        None
+    }
+
+    /// Derives the latest reflow-safe `OSC 133` command output span at or above `max_row` in a
+    /// single linear pass (avoiding O(N^2) prompt re-scans on deep non-OSC-133 scrollback).
+    fn latest_command_output_span(&self, _max_row: usize) -> Option<CommandOutputSpan> {
+        None
+    }
 }
 
 pub use ghostty_adapter::GhosttyVt;
@@ -446,15 +517,16 @@ mod ghostty_adapter {
     use owo_ghostty_vt::{
         CellAttrs as GhosttyCellAttrs, CursorShape as GhosttyCursorShape,
         FeedMode as GhosttyFeedMode, GhosttyTerminal, GridPoint, GridPointSpace, Rgb,
-        TermModes as GhosttyTermModes, TerminalSearch, UnderlineStyle as GhosttyUnderlineStyle,
-        VtColor, VtDamage as GhosttyVtDamage, VtError, VtEvent as GhosttyVtEvent, VtPalette,
+        RowSemanticPrompt as GhosttyRowSemanticPrompt, TermModes as GhosttyTermModes,
+        TerminalSearch, UnderlineStyle as GhosttyUnderlineStyle, VtColor,
+        VtDamage as GhosttyVtDamage, VtError, VtEvent as GhosttyVtEvent, VtPalette,
         DEFAULT_SYNC_UPDATE_TIMEOUT_MS,
     };
 
     use super::{
-        CellAttrs, CellView, CursorShape, CursorState, FeedMode, HyperlinkTarget, TermModes,
-        TerminalColor, TerminalError, TerminalVt, UnderlineStyle, VtDamage, VtEvent, VtLineDamage,
-        VtPaletteRgb, MAX_VIEWER_SCROLLBACK_BYTES,
+        CellAttrs, CellView, CommandOutputSpan, CursorShape, CursorState, FeedMode,
+        HyperlinkTarget, RowSemanticPrompt, TermModes, TerminalColor, TerminalError, TerminalVt,
+        UnderlineStyle, VtDamage, VtEvent, VtLineDamage, VtPaletteRgb, MAX_VIEWER_SCROLLBACK_BYTES,
     };
     use crate::render_target::ColorRgba;
 
@@ -869,6 +941,21 @@ mod ghostty_adapter {
                 row: row_u32,
             })
         }
+
+        fn select_output_span_unchecked(&self, abs_row: usize) -> Option<CommandOutputSpan> {
+            let pt = self.grid_point_for_abs(abs_row, 0)?;
+            let sel = self.inner.select_command_output(pt).ok()??;
+            let bounds = sel.bounds(GridPointSpace::Screen)?;
+            let text = sel.text().ok()?;
+            if text.is_empty() {
+                return None;
+            }
+            Some(CommandOutputSpan {
+                start: (bounds.start_row as usize, bounds.start_col),
+                end: (bounds.end_row as usize, bounds.end_col),
+                text,
+            })
+        }
     }
 
     impl TerminalVt for GhosttyVt {
@@ -1240,6 +1327,64 @@ mod ghostty_adapter {
                 .collect();
             out.sort_by_key(|&(row, c0, _)| (row, c0));
             Some(out)
+        }
+
+        fn row_semantic_prompt_at_abs(&self, abs_row: usize) -> RowSemanticPrompt {
+            match self.inner.row_semantic_prompt_at_abs(abs_row) {
+                GhosttyRowSemanticPrompt::None => RowSemanticPrompt::None,
+                GhosttyRowSemanticPrompt::Prompt => RowSemanticPrompt::Prompt,
+                GhosttyRowSemanticPrompt::PromptContinuation => {
+                    RowSemanticPrompt::PromptContinuation
+                }
+            }
+        }
+
+        fn scroll_prompts(&mut self, delta: isize) {
+            self.inner.scroll_prompts(delta);
+        }
+
+        fn command_output_span_at(&self, abs_row: usize) -> Option<CommandOutputSpan> {
+            if self.modes().contains(TermModes::ALT_SCREEN)
+                || abs_row >= self.inner.total_row_count()
+                || self.row_semantic_prompt_at_abs(abs_row) != RowSemanticPrompt::None
+            {
+                return None;
+            }
+            // Require a preceding OSC 133 prompt mark (primary or continuation) so non-OSC-133
+            // terminals fail closed even if a wrapped prompt's leading row was evicted.
+            let has_prior_prompt = (0..abs_row)
+                .rev()
+                .any(|r| self.row_semantic_prompt_at_abs(r) != RowSemanticPrompt::None);
+            if !has_prior_prompt {
+                return None;
+            }
+            self.select_output_span_unchecked(abs_row)
+        }
+
+        fn latest_command_output_span(&self, max_row: usize) -> Option<CommandOutputSpan> {
+            if self.modes().contains(TermModes::ALT_SCREEN) {
+                return None;
+            }
+            let total = self.inner.total_row_count();
+            let top_limit = max_row.min(total.checked_sub(1)?);
+            let mut r = top_limit;
+            loop {
+                // Skip prompt lines at or above `r`.
+                while self.row_semantic_prompt_at_abs(r) != RowSemanticPrompt::None {
+                    r = r.checked_sub(1)?;
+                }
+                let block_end = r;
+                // Walk up once to locate the preceding prompt row for this block.
+                let prompt_row = (0..block_end)
+                    .rev()
+                    .find(|&row| self.row_semantic_prompt_at_abs(row) != RowSemanticPrompt::None)?;
+                for cand in ((prompt_row + 1)..=block_end).rev() {
+                    if let Some(span) = self.select_output_span_unchecked(cand) {
+                        return Some(span);
+                    }
+                }
+                r = prompt_row.checked_sub(1)?;
+            }
         }
     }
 }

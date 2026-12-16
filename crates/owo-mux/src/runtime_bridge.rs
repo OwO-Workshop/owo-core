@@ -4391,6 +4391,10 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             "pty_attached".into(),
             Value::Bool(self.shell.terminal().is_attached()),
         );
+        out.insert(
+            "terminal_scroll_offset".into(),
+            json!(self.shell.terminal().screen().scroll_offset()),
+        );
         // A late background stream attachment must never become the status of the active pane.
         let active = self.shell.left_rail().active_session_id();
         out.insert(
@@ -4632,6 +4636,44 @@ pub fn build_mux_ability_manifest() -> AbilityManifest {
                 RiskTier::Write,
                 false,
             ),
+            {
+                let mut spec = cmd(
+                    "prompt_jump",
+                    "Jump viewport to the previous or next OSC 133 semantic prompt.",
+                    RiskTier::Write,
+                    false,
+                );
+                spec.input_schema.insert(
+                    "properties".into(),
+                    json!({
+                        "direction": {"type": "string", "enum": ["prev", "next"]},
+                        "session": {"type": "string", "minLength": 1}
+                    }),
+                );
+                spec.input_schema
+                    .insert("required".into(), json!(["direction"]));
+                spec.input_schema
+                    .insert("additionalProperties".into(), json!(false));
+                spec
+            },
+            {
+                let mut spec = cmd(
+                    "select_output",
+                    "Select OSC 133 command output for a viewport row or latest command. No clipboard access.",
+                    RiskTier::Write,
+                    true,
+                );
+                spec.input_schema.insert(
+                    "properties".into(),
+                    json!({
+                        "row": {"type": "integer", "minimum": 0},
+                        "session": {"type": "string", "minLength": 1}
+                    }),
+                );
+                spec.input_schema
+                    .insert("additionalProperties".into(), json!(false));
+                spec
+            },
         ],
         events: Vec::new(),
         surfaces: vec![SurfaceSpec {
@@ -4966,13 +5008,31 @@ fn start_session_client(
                     SessionIntent::Next => ("session_next", json!({})),
                     SessionIntent::Previous => ("session_prev", json!({})),
                     SessionIntent::Select(id) => ("session_select", json!({"session_id":id})),
+                    SessionIntent::PromptJump { direction, session } => {
+                        let mut map =
+                            Map::from_iter([("direction".into(), json!(direction.as_str()))]);
+                        if let Some(sid) = session {
+                            map.insert("session".into(), Value::String(sid));
+                        }
+                        ("prompt_jump", Value::Object(map))
+                    }
+                    SessionIntent::SelectOutput { row, session } => {
+                        let mut map = Map::new();
+                        if let Some(r) = row {
+                            map.insert("row".into(), json!(r));
+                        }
+                        if let Some(sid) = session {
+                            map.insert("session".into(), Value::String(sid));
+                        }
+                        ("select_output", Value::Object(map))
+                    }
                 };
                 // Keep click/key order, discard expired gestures and never retry a relative switch.
                 let result = connect_config_client(&socket, "mux-session-selection").and_then(
                     |mut client| {
                         let budget = Duration::from_millis(500).saturating_sub(created.elapsed());
                         if budget.as_millis() < 100 || connected.strong_count() == 0 {
-                            return Err(CtlError::Timeout("Session switch expired".into()));
+                            return Err(CtlError::Timeout(format!("Mux {action} expired")));
                         }
                         let params = Map::from_iter([
                             ("service_id".into(), json!("mux")),
@@ -9149,6 +9209,88 @@ fn handle_mux_service_call<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
             );
             Ok(out)
         }
+        "prompt_jump" => {
+            if deadline_unix_ms.is_some_and(|deadline| current_unix_ms() >= deadline) {
+                return Err((ErrorCode::Timeout, "Prompt jump expired".into()));
+            }
+            let invalid = || {
+                (
+                    ErrorCode::InvalidParams,
+                    "Expected direction ('prev' or 'next') and optional session".to_owned(),
+                )
+            };
+            let args = arguments.ok_or_else(invalid)?;
+            if args
+                .keys()
+                .any(|k| !matches!(k.as_str(), "direction" | "session"))
+            {
+                return Err(invalid());
+            }
+            let dir_str = args
+                .get("direction")
+                .and_then(Value::as_str)
+                .ok_or_else(invalid)?;
+            let direction = crate::terminal_vt::PromptJumpDirection::parse(dir_str)
+                .ok_or_else(invalid)?;
+            let shell = guard.shell_mut();
+            validate_terminal_action_target(shell, args.get("session"), &invalid)?;
+            let res = shell.prompt_jump(direction);
+            let mut out = Map::new();
+            out.insert("jumped".into(), Value::Bool(res.jumped));
+            out.insert("scroll_offset".into(), json!(res.scroll_offset));
+            if let Some(row) = res.prompt_row {
+                out.insert("prompt_row".into(), json!(row));
+            }
+            Ok(out)
+        }
+        "select_output" => {
+            if deadline_unix_ms.is_some_and(|deadline| current_unix_ms() >= deadline) {
+                return Err((ErrorCode::Timeout, "Output selection expired".into()));
+            }
+            let invalid = || {
+                (
+                    ErrorCode::InvalidParams,
+                    "Expected optional row (non-negative integer) and optional session".to_owned(),
+                )
+            };
+            let empty = Map::new();
+            let args = arguments.unwrap_or(&empty);
+            if args
+                .keys()
+                .any(|k| !matches!(k.as_str(), "row" | "session"))
+            {
+                return Err(invalid());
+            }
+            let vis_row = match args.get("row") {
+                None => None,
+                Some(val) => {
+                    let raw = val.as_u64().ok_or_else(invalid)?;
+                    let row = usize::try_from(raw).map_err(|_| invalid())?;
+                    Some(row)
+                }
+            };
+            let shell = guard.shell_mut();
+            validate_terminal_action_target(shell, args.get("session"), &invalid)?;
+            if let Some(row) = vis_row {
+                if row >= usize::from(shell.terminal().screen().rows()) {
+                    return Err((
+                        ErrorCode::InvalidParams,
+                        "row out of viewport bounds".to_owned(),
+                    ));
+                }
+            }
+            let text = shell.select_command_output(vis_row);
+            let mut out = Map::new();
+            out.insert("selected".into(), Value::Bool(text.is_some()));
+            if let Some(text) = text {
+                let (capped, truncated) = cap_rpc_text(text, MAX_SELECT_OUTPUT_RPC_JSON_BYTES);
+                out.insert("text".into(), Value::String(capped));
+                if truncated {
+                    out.insert("truncated".into(), Value::Bool(true));
+                }
+            }
+            Ok(out)
+        }
         "session_next" | "session_prev" | "session_select" => {
             // Check the broker deadline after obtaining the UI lock. A switch
             // that timed out behind a frame must not run when rendering resumes.
@@ -9191,6 +9333,65 @@ fn handle_mux_service_call<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
             format!("unknown mux action '{other}'"),
         )),
     }
+}
+
+/// Maximum JSON-encoded byte budget for `mux.select_output` RPC `text` replies (`192 KiB`),
+/// leaving ample headroom below `MAX_FRAME_BYTES` (`256 KiB`) so oversized output blocks never
+/// disconnect `owo-mux` from `owod` while keeping full selection intact locally for `Cmd+C`.
+const MAX_SELECT_OUTPUT_RPC_JSON_BYTES: usize = 192 * 1024;
+
+fn validate_terminal_action_target(
+    shell: &BoringShell,
+    session_val: Option<&Value>,
+    invalid: &impl Fn() -> (ErrorCode, String),
+) -> Result<(), (ErrorCode, String)> {
+    if let Some(val) = session_val {
+        let session = val.as_str().filter(|s| !s.is_empty()).ok_or_else(invalid)?;
+        if !shell.terminal_text_target(session) {
+            return Err((
+                ErrorCode::InvalidParams,
+                "terminal focus changed".to_owned(),
+            ));
+        }
+    } else if !shell.terminal_viewport_focused() {
+        return Err((
+            ErrorCode::InvalidParams,
+            "terminal viewport not focused".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+fn cap_rpc_text(text: String, max_json_bytes: usize) -> (String, bool) {
+    let json_len = |s: &str| serde_json::to_string(s).map_or(usize::MAX, |j| j.len());
+    if json_len(&text) <= max_json_bytes {
+        return (text, false);
+    }
+    // Binary-search the longest UTF-8 prefix whose JSON encoding fits within `max_json_bytes`.
+    let mut lo = 0usize;
+    let mut hi = text.len().min(max_json_bytes);
+    while lo < hi {
+        let mid = lo + (hi - lo).div_ceil(2);
+        let mut boundary = mid;
+        while boundary > lo && !text.is_char_boundary(boundary) {
+            boundary -= 1;
+        }
+        if boundary == lo {
+            boundary = mid;
+            while boundary < hi && !text.is_char_boundary(boundary) {
+                boundary += 1;
+            }
+            if !text.is_char_boundary(boundary) {
+                break;
+            }
+        }
+        if json_len(&text[..boundary]) <= max_json_bytes {
+            lo = boundary;
+        } else {
+            hi = boundary.saturating_sub(1);
+        }
+    }
+    (text[..lo].to_owned(), true)
 }
 
 fn render_err_to_wire(err: RenderError) -> (ErrorCode, String) {

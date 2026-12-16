@@ -9,6 +9,8 @@ mod links;
 mod presets;
 #[path = "control_parity/helper.rs"]
 mod helper;
+#[path = "control_parity/osc133.rs"]
+mod osc133;
 use std::collections::BTreeSet;
 use std::fs;
 use std::io::Cursor;
@@ -362,6 +364,8 @@ const CASES: &[Case] = &[
     ("mux.open_link", links::replay),
     ("mux.selection", clipboard::selection),
     ("mux.paste", clipboard::paste),
+    ("mux.prompt_jump", osc133::prompt_jump),
+    ("mux.select_output", osc133::select_output),
 ];
 
 fn require_case(name: &str) -> Result {

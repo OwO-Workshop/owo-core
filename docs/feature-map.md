@@ -68,6 +68,25 @@ Use the current `pty_session_id` from `owo mux status` in place of `local-1`. Th
 
 Replay all nine profiles with `cargo test --locked -p owo-mux --test terminal_clipboard` and the isolated Control and PTY paths with `cargo test --locked -p owo-mux --test control_parity -- --nocapture`.
 
+## Semantic prompt jumping and command-output selection (OSC 133)
+
+Shells that emit standard OSC 133 (`A`/`B`/`C`/`D`) markers record reflow-safe prompt and command-output boundaries directly inside `libghostty-vt`'s grid, so marks remain accurate across narrow and wide window resizes.
+
+Press `⇧⌘↑` or `⇧⌘↓` to jump the viewport to the previous or next prompt in scrollback without colliding with `⌘↑` / `⌘↓` session-rail switching. Single-click any line of a command's output with `⇧⌘-Click` to select that entire command output block (including when the terminal program captures the mouse, without opening links under the pointer), or press `⇧⌘A` to select the latest command's output block. Press `⌘C` afterward to copy the selected output to the macOS clipboard.
+
+All UI gestures route through OwO Control (`mux.prompt_jump`, `mux.select_output`). Control calls accept an optional `session` guard (rejecting stale focus with `InvalidParams`) and never read or mutate the macOS pasteboard. Oversized command output blocks stay fully selected locally for `⌘C`, while `mux.select_output` caps its RPC `text` field at 192 KiB JSON-encoded bytes (setting `"truncated": true`) so replies stay well below the 256 KiB Control frame limit. Missing OSC 133 prompts, non-output rows, or alternate-screen sessions return `{ "jumped": false, "scroll_offset": ... }` or `{ "selected": false }` without mutating viewport scroll or existing selection.
+
+| Gesture | CLI | MCP with the same JSON |
+| --- | --- | --- |
+| `⇧⌘↑` | `owo mux prompt_jump --json '{"direction":"prev"}'` | `owo_mux_prompt_jump` |
+| `⇧⌘↓` | `owo mux prompt_jump --json '{"direction":"next"}'` | `owo_mux_prompt_jump` |
+| `⇧⌘-Click` on row `2` | `owo mux select_output --json '{"row":2}'` | `owo_mux_select_output` |
+| `⇧⌘A` (latest output) | `owo mux select_output --json '{}'` | `owo_mux_select_output` |
+
+Read the active viewport scrollback offset via `owo mux status` (`terminal_scroll_offset`) and the selected output text via `owo mux selection --json '{"session":"local-1"}'`.
+
+Replay reflow, gesture, and isolated UI/CLI/MCP parity with `cargo test --locked -p owo-mux --test osc133_prompt_parity --test control_parity -- --nocapture`.
+
 ## Terminal typography and zoom
 
 The terminal viewport shapes contiguous runs through CoreText (`CTLine` / `CTRun`), enabling programming ligatures (`->`, `=>`, `!=`, `!==`, `===`, `|>`, `<=`) in bundled `0xProto` and configured monospace fonts while splitting ligatures cleanly whenever the live cursor sits inside them. Cell advances snap to physical pixels so columns never jitter on Retina displays, italic overhangs stay unclipped at run edges, monochrome text uses luminance-aware gamma-1.8 blending identically on Metal GPU and CPU raster, blinking cursors honor `DEC ?12h/l` without spinning at idle, and selected text enforces WCAG AA foreground contrast.

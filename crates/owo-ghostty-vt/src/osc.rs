@@ -184,6 +184,25 @@ impl ProgramStatus {
     }
 }
 
+/// Semantic prompt state of a terminal row (`GHOSTTY_ROW_DATA_SEMANTIC_PROMPT`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum RowSemanticPrompt {
+    #[default]
+    None,
+    Prompt,
+    PromptContinuation,
+}
+
+impl RowSemanticPrompt {
+    pub(crate) const fn from_raw(raw: sys::GhosttyRowSemanticPrompt) -> Self {
+        match raw {
+            sys::GHOSTTY_ROW_SEMANTIC_PROMPT => Self::Prompt,
+            sys::GHOSTTY_ROW_SEMANTIC_PROMPT_CONTINUATION => Self::PromptContinuation,
+            _ => Self::None,
+        }
+    }
+}
+
 /// Semantic prompt step (`OSC 133 A/B/C/D`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SemanticPromptKind {

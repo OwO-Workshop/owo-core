@@ -27,8 +27,9 @@ use crate::terminal_input::{
 use crate::terminal_link::hovered_link_span_in_vt;
 use crate::terminal_pane::{contrast_on, TerminalSelection};
 use crate::terminal_vt::{
-    resolve_terminal_color, CellView, CursorShape, FeedMode, GhosttyVt, TermModes, TerminalError,
-    TerminalVt, UnderlineStyle as VtUnderlineStyle, VtEvent,
+    resolve_terminal_color, CellView, CursorShape, FeedMode, GhosttyVt, PromptJumpDirection,
+    PromptJumpResult, RowSemanticPrompt, TermModes, TerminalError, TerminalVt,
+    UnderlineStyle as VtUnderlineStyle, VtEvent,
 };
 
 /// Default monospace terminal font size in logical points (`Variant #16`).
@@ -214,6 +215,14 @@ pub trait TerminalSurface {
 
     /// Selects all retained content in the active screen buffer (`⌘A`).
     fn select_all(&mut self) -> bool;
+
+    /// Jumps the viewport to the previous or next `OSC 133` semantic prompt mark.
+    fn prompt_jump(&mut self, direction: PromptJumpDirection) -> PromptJumpResult;
+
+    /// Selects the `OSC 133` command-output block at 0-based visible row `vis_row` (or the latest
+    /// command output when `None`), returning the extracted text without mutating existing selection
+    /// when no command output matches.
+    fn select_command_output(&mut self, vis_row: Option<usize>) -> Option<String>;
 
     /// Clears scrollback history, visible primary screen, selection, and search highlights.
     fn clear_scrollback(&mut self);
@@ -1123,6 +1132,102 @@ impl<E: TerminalVt> TerminalSurface for OwOMetalSurface<E> {
             SelectionMode::Normal,
         );
         true
+    }
+
+    fn prompt_jump(&mut self, direction: PromptJumpDirection) -> PromptJumpResult {
+        if self.vt.modes().contains(TermModes::ALT_SCREEN) {
+            return PromptJumpResult {
+                jumped: false,
+                scroll_offset: self.vt.scroll_offset(),
+                prompt_row: None,
+            };
+        }
+        let prev_offset = self.vt.scroll_offset();
+        let prev_top = self.vt.visible_row_to_abs(0);
+        let delta = match direction {
+            PromptJumpDirection::Prev => -1,
+            PromptJumpDirection::Next => 1,
+        };
+        self.vt.scroll_prompts(delta);
+        let new_offset = self.vt.scroll_offset();
+        if new_offset == prev_offset {
+            return PromptJumpResult {
+                jumped: false,
+                scroll_offset: new_offset,
+                prompt_row: None,
+            };
+        }
+        self.hovered_link = None;
+        let top_abs = self.vt.visible_row_to_abs(0);
+        let vis_rows = usize::from(self.vt.rows());
+        let prompt_row = if top_abs
+            .is_some_and(|r| self.vt.row_semantic_prompt_at_abs(r) == RowSemanticPrompt::Prompt)
+        {
+            top_abs
+        } else {
+            match direction {
+                PromptJumpDirection::Next => {
+                    let min_row = prev_top.map_or(0, |r| r.saturating_add(1));
+                    (0..vis_rows)
+                        .filter_map(|vr| self.vt.visible_row_to_abs(vr))
+                        .find(|&r| {
+                            r >= min_row
+                                && self.vt.row_semantic_prompt_at_abs(r)
+                                    == RowSemanticPrompt::Prompt
+                        })
+                        .or_else(|| {
+                            (0..vis_rows)
+                                .rev()
+                                .filter_map(|vr| self.vt.visible_row_to_abs(vr))
+                                .find(|&r| {
+                                    self.vt.row_semantic_prompt_at_abs(r)
+                                        == RowSemanticPrompt::Prompt
+                                })
+                        })
+                }
+                PromptJumpDirection::Prev => {
+                    let max_row = prev_top.unwrap_or(usize::MAX);
+                    (0..vis_rows)
+                        .filter_map(|vr| self.vt.visible_row_to_abs(vr))
+                        .find(|&r| {
+                            r < max_row
+                                && self.vt.row_semantic_prompt_at_abs(r)
+                                    != RowSemanticPrompt::None
+                        })
+                }
+            }
+        };
+        PromptJumpResult {
+            jumped: true,
+            scroll_offset: new_offset,
+            prompt_row,
+        }
+    }
+
+    fn select_command_output(&mut self, vis_row: Option<usize>) -> Option<String> {
+        if self.vt.modes().contains(TermModes::ALT_SCREEN) {
+            return None;
+        }
+        let span = if let Some(vrow) = vis_row {
+            let abs_row = self.vt.visible_row_to_abs(vrow)?;
+            self.vt.command_output_span_at(abs_row)?
+        } else {
+            let cursor_abs = self
+                .vt
+                .scrollback_len()
+                .saturating_add(usize::from(self.vt.cursor().row));
+            self.vt.latest_command_output_span(cursor_abs)?
+        };
+        self.select_anchor = None;
+        self.word_anchor_span = None;
+        self.set_selection_with_mode(
+            TerminalSelection {
+                anchor: span.start,
+                focus: span.end,
+            },
+            SelectionMode::Normal,
+        );
+        Some(span.text)
     }
 
     fn clear_scrollback(&mut self) {
