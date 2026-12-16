@@ -1384,7 +1384,7 @@ pub struct BoringShell {
     hovered_id: Option<String>,
     window_active: bool,
     allow_inactive_scroll: bool,
-    key_repeat: bool,
+    modal_scroll_accum: f64,
     shift_held: bool,
     alt_held: bool,
     ctrl_held: bool,
@@ -1551,7 +1551,7 @@ impl BoringShell {
             hovered_id: None,
             window_active: true,
             allow_inactive_scroll: false,
-            key_repeat: false,
+            modal_scroll_accum: 0.0,
             shift_held: false,
             alt_held: false,
             ctrl_held: false,
@@ -1686,7 +1686,7 @@ impl BoringShell {
             hovered_id: None,
             window_active: true,
             allow_inactive_scroll: false,
-            key_repeat: false,
+            modal_scroll_accum: 0.0,
             shift_held: false,
             alt_held: false,
             ctrl_held: false,
@@ -2422,14 +2422,14 @@ impl BoringShell {
         self.settings.right_option_as_alt()
     }
 
-    /// Sets whether the currently dispatched key event is an OS auto-repeat (for Kitty `:2` encoding).
-    pub fn set_key_repeat(&mut self, repeat: bool) {
-        self.key_repeat = repeat;
+    #[must_use]
+    const fn is_key_repeat(&self) -> bool {
+        matches!(self.session_control, SessionControl::AutoRepeat)
     }
 
     #[must_use]
     const fn current_key_event_kind(&self) -> TerminalKeyEventKind {
-        if self.key_repeat {
+        if self.is_key_repeat() {
             TerminalKeyEventKind::Repeat
         } else {
             TerminalKeyEventKind::Press
@@ -2468,14 +2468,36 @@ impl BoringShell {
             return MuxCursorKind::PointingHand;
         }
         let pane = self.terminal_pane_rect(viewport);
-        if pt.0 >= pane.x
-            && pt.0 < pane.x + pane.width
-            && pt.1 >= pane.y
-            && pt.1 < pane.y + pane.height
+        let grid = self.terminal.grid_content_rect(pane);
+        if pt.0 >= grid.x
+            && pt.0 < grid.x + grid.width
+            && pt.1 >= grid.y
+            && pt.1 < grid.y + grid.height
         {
             return MuxCursorKind::IBeam;
         }
         MuxCursorKind::Arrow
+    }
+
+    fn consume_modal_scroll_lines(&mut self, dy: f64) -> isize {
+        if !dy.is_finite() || dy == 0.0 {
+            return 0;
+        }
+        if dy.abs() >= 1.0 {
+            self.modal_scroll_accum = 0.0;
+            return dy.round().clamp(-24.0, 24.0) as isize;
+        }
+        if self.modal_scroll_accum != 0.0 && self.modal_scroll_accum.signum() != dy.signum() {
+            self.modal_scroll_accum = 0.0;
+        }
+        self.modal_scroll_accum += dy;
+        if self.modal_scroll_accum.abs() >= 0.5 {
+            let step = if self.modal_scroll_accum > 0.0 { 1 } else { -1 };
+            self.modal_scroll_accum -= (step as f64) * 0.5;
+            step
+        } else {
+            0
+        }
     }
 
     fn sync_terminal_surface_rect(&mut self, viewport: (u32, u32)) {
@@ -2636,7 +2658,8 @@ impl BoringShell {
                         let mode = self.terminal.screen().term_mode();
                         let mut chars = filtered.chars();
                         let kitty_text_key = mode.contains(TermModes::REPORT_ALL_KEYS_AS_ESC)
-                            || (self.key_repeat && mode.contains(TermModes::REPORT_EVENT_TYPES));
+                            || (self.is_key_repeat()
+                                && mode.contains(TermModes::REPORT_EVENT_TYPES));
                         if kitty_text_key {
                             if let (Some(ch), None) = (chars.next(), chars.next()) {
                                 let base = if ch.is_ascii_uppercase() {
@@ -3147,6 +3170,10 @@ impl BoringShell {
             changed = true;
         }
         if self.clear_hover() {
+            changed = true;
+        }
+        if self.ime_preedit().is_some() {
+            self.set_ime_preedit(None);
             changed = true;
         }
         if self.cancel_hold_delete() {
@@ -5198,9 +5225,7 @@ impl BoringShell {
         self.terminal.resize(cols, rows)
     }
 
-    /// Resizes local terminal screen grids immediately (for smooth live-drag reflow) without
-    /// emitting a `TIOCSWINSZ` RPC until the debounced resize settles.
-    pub fn resize_local_terminal_grid(
+    pub fn resize_active_terminal(
         &mut self,
         cols: u16,
         rows: u16,
@@ -5209,15 +5234,6 @@ impl BoringShell {
         for term in self.session_terminals.values_mut() {
             let _ = term.resize(cols, rows);
         }
-        Ok(req)
-    }
-
-    pub fn resize_active_terminal(
-        &mut self,
-        cols: u16,
-        rows: u16,
-    ) -> Result<ResizeRequest, TerminalError> {
-        let req = self.resize_local_terminal_grid(cols, rows)?;
         self.push_resize_session_action(req.session_id.clone(), req.cols, req.rows);
         Ok(req)
     }
@@ -11303,16 +11319,12 @@ impl BoringShell {
                 let has_dy = dy.is_finite() && *dy != 0.0;
                 let has_dx = dx.is_finite() && *dx != 0.0;
                 if has_dy || has_dx {
-                    let lines = if !has_dy {
-                        0
-                    } else if dy.abs() >= 1.0 {
-                        dy.round().clamp(-24.0, 24.0) as isize
-                    } else if *dy > 0.0 {
-                        1
-                    } else {
-                        -1
-                    };
                     if self.is_command_palette_open() {
+                        let lines = if has_dy {
+                            self.consume_modal_scroll_lines(*dy)
+                        } else {
+                            0
+                        };
                         if lines != 0 {
                             let max_scroll = self
                                 .filtered_command_palette_items()
@@ -11329,11 +11341,21 @@ impl BoringShell {
                                 format!("scroll:command_palette={}", self.command_palette_scroll);
                         }
                     } else if self.settings.is_open {
+                        let lines = if has_dy {
+                            self.consume_modal_scroll_lines(*dy)
+                        } else {
+                            0
+                        };
                         if lines != 0 {
                             self.settings.scroll_by(-lines.signum());
                             action = format!("scroll:settings={}", self.settings.scroll_offset());
                         }
                     } else if self.monitor_wire.mode() == MonitorOverlay::WireInspector {
+                        let lines = if has_dy {
+                            self.consume_modal_scroll_lines(*dy)
+                        } else {
+                            0
+                        };
                         if lines != 0 {
                             let offset = self.monitor_wire.scroll_wire_frames_by(-lines);
                             action = format!("scroll:wire_inspector={offset}");

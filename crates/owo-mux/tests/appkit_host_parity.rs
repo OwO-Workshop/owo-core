@@ -1,12 +1,14 @@
 //! Regression & Tier 5 Control Parity suite for `#350`:
-//! - `kqueue` PTY FD wakeup (`< 1 frame` on idle `socketpair`, `0.0%` idle CPU, `0 fps` paused)
+//! - `kqueue` PTY FD wakeup (`< 1 frame` on idle `socketpair`, `0.0%` idle CPU, `0 fps` paused,
+//!   and recycled-FD epoch re-registration)
 //! - Demand-driven `CVDisplayLink` / `PresentDriver` selection
 //! - Deferred background-tab reflow during live window resize
 //! - Kitty `:2` repeat forwarding via `MuxRuntime::inject_window_input(..., auto_repeat = true)`
-//! - Double/triple-click selection & unfocused hover-scroll (`inject_window_scroll`)
+//! - Double/triple-click selection, unfocused hover-scroll, and modal fractional scroll damping
 //! - Native cursor kind (`IBeam` / `PointingHand` / `Arrow`) & plain-text URL hover fingerprint
-//! - Tier 5 Control parity for `mux.left_option_as_alt` / `mux.right_option_as_alt` across
-//!   Settings UI, `owo config set`, and `owo mcp` (`owo_config_set`) over an isolated `owod` hub.
+//! - Tier 5 Control parity for `mux.left_option_as_alt` and `mux.right_option_as_alt` across
+//!   Settings UI (hit-tested `inject_batch_in_viewport`), `owo config set`, and `owo mcp`
+//!   (`owo_config_set`) over an isolated `owod` hub, plus `host_wake` wakeup verification.
 
 use std::fs;
 use std::io::{Cursor, Read, Write};
@@ -19,9 +21,9 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use owo_cli::execute_config_cmd;
 use owo_cli::mcp::McpServer;
 use owo_cli::rpc_client::RpcClient;
-use owo_cli::execute_config_cmd;
 use owo_ctl::{InjectBatchParams, InjectEvent};
 use owo_mux::audio_queue::MockAudioBackend;
 use owo_mux::clock::ManualClock;
@@ -30,6 +32,7 @@ use owo_mux::frame_pacing::{
     FUN_AMBIENT_ACTIVE_HZ,
 };
 use owo_mux::raster::SceneRasterTarget;
+use owo_mux::render_target::Rect;
 use owo_mux::runtime_bridge::{run_owod_mux_loop, MuxRuntime};
 use owo_mux::shell::{compute_v16_layout, BoringShell, MuxCursorKind};
 use owo_mux::terminal_vt::TermModes;
@@ -70,6 +73,18 @@ fn pty_fd_wakeup_fires_sub_frame_on_idle_socketpair_and_stays_silent_when_paused
     let wake_count_cb = Arc::clone(&wake_count);
     let wake_signal_cb = Arc::clone(&wake_signal);
 
+    let wait_for_wake = |min_count: usize| -> TestResult {
+        let (lock, cv) = &*wake_signal;
+        let guard = lock.lock().map_err(|_| "wake signal lock")?;
+        let (guard, timeout) = cv
+            .wait_timeout_while(guard, Duration::from_millis(250), |count| *count < min_count)
+            .map_err(|_| "wake condvar wait")?;
+        if timeout.timed_out() || *guard < min_count {
+            return Err(format!("PTY FD wakeup did not reach count {min_count}").into());
+        }
+        Ok(())
+    };
+
     let wakeup = PtyFdWakeup::new(move || {
         let next = wake_count_cb.fetch_add(1, Ordering::SeqCst) + 1;
         if let Ok(mut guard) = wake_signal_cb.0.lock() {
@@ -77,7 +92,7 @@ fn pty_fd_wakeup_fires_sub_frame_on_idle_socketpair_and_stays_silent_when_paused
             wake_signal_cb.1.notify_all();
         }
     })?;
-    wakeup.sync_fds(&[mux_reader.as_raw_fd()]);
+    wakeup.sync_fds(&[mux_reader.as_raw_fd()], 1);
 
     // Idle window with zero bytes written must produce zero spurious wakeups.
     thread::sleep(Duration::from_millis(40));
@@ -90,17 +105,7 @@ fn pty_fd_wakeup_fires_sub_frame_on_idle_socketpair_and_stays_silent_when_paused
     // Spontaneous PTY output on an idle window must wake in < 1 frame (< 16 ms @ 60 Hz).
     let t0 = Instant::now();
     pty_writer.write_all(b"hello-from-idle-pty\r\n")?;
-    {
-        let (lock, cv) = &*wake_signal;
-        let guard = lock.lock().map_err(|_| "wake signal lock")?;
-        let (guard, timeout) = cv
-            .wait_timeout_while(guard, Duration::from_millis(250), |count| *count < 1)
-            .map_err(|_| "wake condvar wait")?;
-        assert!(
-            !timeout.timed_out() && *guard >= 1,
-            "PTY FD wakeup did not fire on incoming socketpair bytes"
-        );
-    }
+    wait_for_wake(1)?;
     let elapsed = t0.elapsed();
     assert!(
         elapsed < Duration::from_millis(16),
@@ -123,14 +128,7 @@ fn pty_fd_wakeup_fires_sub_frame_on_idle_socketpair_and_stays_silent_when_paused
 
     let t1 = Instant::now();
     pty_writer.write_all(b"second-burst\r\n")?;
-    {
-        let (lock, cv) = &*wake_signal;
-        let guard = lock.lock().map_err(|_| "wake signal lock")?;
-        let (guard, timeout) = cv
-            .wait_timeout_while(guard, Duration::from_millis(250), |count| *count < 2)
-            .map_err(|_| "wake condvar wait")?;
-        assert!(!timeout.timed_out() && *guard >= 2);
-    }
+    wait_for_wake(2)?;
     assert!(
         t1.elapsed() < Duration::from_millis(16),
         "rearmed PTY FD wakeup must fire in < 1 frame"
@@ -151,19 +149,20 @@ fn pty_fd_wakeup_fires_sub_frame_on_idle_socketpair_and_stays_silent_when_paused
 
     // Unpausing immediately surfaces unread buffered bytes.
     wakeup.set_paused(false);
-    {
-        let (lock, cv) = &*wake_signal;
-        let guard = lock.lock().map_err(|_| "wake signal lock")?;
-        let (guard, timeout) = cv
-            .wait_timeout_while(guard, Duration::from_millis(250), |count| {
-                *count <= before_pause
-            })
-            .map_err(|_| "wake condvar wait")?;
-        assert!(
-            !timeout.timed_out() && *guard > before_pause,
-            "unpausing must immediately wake when unread bytes are buffered"
-        );
-    }
+    wait_for_wake(before_pause + 1)?;
+    let _ = mux_reader.read(&mut buf)?;
+
+    // Recycled FD integer after close+reattach must re-register when attach_epoch bumps.
+    drop(pty_writer);
+    drop(mux_reader);
+    let (mut pty_writer2, mut mux_reader2) = UnixStream::pair()?;
+    mux_reader2.set_nonblocking(true)?;
+    let before_reattach = wake_count.load(Ordering::SeqCst);
+    wakeup.sync_fds(&[mux_reader2.as_raw_fd()], 2);
+    pty_writer2.write_all(b"after-reattach\r\n")?;
+    wait_for_wake(before_reattach + 1)?;
+    let _ = mux_reader2.read(&mut buf)?;
+
     drop(wakeup);
     Ok(())
 }
@@ -190,6 +189,30 @@ fn frame_pacer_select_present_driver_parks_when_occluded_or_idle_with_fd_wakeup(
             PresentWakeContext::default()
         ),
         PresentDriver::OneShotTimer(Duration::from_secs(1))
+    );
+
+    // Pending resize debounce or chord timeout with FD wakeup armed => OneShotTimer (never Parked).
+    assert_eq!(
+        pacer.select_present_driver(
+            1_000_000,
+            ActivityDemand::Idle,
+            PresentWakeContext {
+                pending_resize_ms: Some(30),
+                ..fd_idle
+            }
+        ),
+        PresentDriver::OneShotTimer(Duration::from_millis(30))
+    );
+    assert_eq!(
+        pacer.select_present_driver(
+            1_000_000,
+            ActivityDemand::Idle,
+            PresentWakeContext {
+                has_pending_chords: true,
+                ..fd_idle
+            }
+        ),
+        PresentDriver::OneShotTimer(Duration::from_millis(50))
     );
 
     // Active dirty frame, PTY burst, high-rate motion, or live resize => CVDisplayLink.
@@ -370,7 +393,21 @@ fn kitty_repeat_event_kind_forwards_colon_two_on_auto_repeat() -> TestResult {
         "auto_repeat=true under Kitty REPORT_EVENT_TYPES must emit :2 repeat sequence"
     );
 
-    // Held printable key 'j' (vim navigation) under REPORT_ALL_KEYS_AS_ESC + REPORT_EVENT_TYPES => `:2`.
+    // Held printable 'j' under `\x1b[>3u` (REPORT_EVENT_TYPES without REPORT_ALL_KEYS_AS_ESC)
+    // still routes cleanly to the PTY, and under `\x1b[>11u` emits explicit `:2` repeat sequence.
+    let _ = rt.inject_window_input(
+        &batch(vec![InjectEvent::Text { text: "j".into() }]),
+        1_440,
+        900,
+        true,
+    )?;
+    let n_j_basic = pty_peer.read(&mut buf)?;
+    assert_eq!(
+        std::str::from_utf8(&buf[..n_j_basic])?,
+        "j",
+        "printable repeat under >3u without REPORT_ALL_KEYS_AS_ESC must emit plain UTF-8"
+    );
+
     rt.shell_mut()
         .terminal_mut()
         .screen_mut()
@@ -385,7 +422,7 @@ fn kitty_repeat_event_kind_forwards_colon_two_on_auto_repeat() -> TestResult {
     let text_repeat = std::str::from_utf8(&buf[..n3])?;
     assert!(
         text_repeat.contains(":2"),
-        "auto-repeated printable key under Kitty REPORT_EVENT_TYPES must emit :2, got {text_repeat:?}"
+        "auto-repeated printable key under Kitty REPORT_ALL_KEYS_AS_ESC+REPORT_EVENT_TYPES must emit :2, got {text_repeat:?}"
     );
 
     // Next non-repeat press must NOT retain sticky repeat state.
@@ -403,7 +440,7 @@ fn kitty_repeat_event_kind_forwards_colon_two_on_auto_repeat() -> TestResult {
     let after_seq = std::str::from_utf8(&buf[..n4])?;
     assert!(
         !after_seq.contains(":2"),
-        "key_repeat must reset to false after inject_window_input, got {after_seq:?}"
+        "SessionControl::AutoRepeat must reset after inject_window_input, got {after_seq:?}"
     );
     Ok(())
 }
@@ -421,39 +458,39 @@ fn double_and_triple_click_select_word_and_line_and_unfocused_hover_scroll_works
         .terminal_mut()
         .screen_mut()
         .feed_bytes(b"\x1b[2J\x1b[Halpha bravo_word charlie\r\n");
-    for i in 0..50 {
-        let line = format!("scroll_row_{i:02}\r\n");
-        rt.shell_mut()
-            .terminal_mut()
-            .screen_mut()
-            .feed_bytes(line.as_bytes());
-    }
     let _ = rt.build_scene(1_440, 900, 2.0)?;
     let layout = compute_v16_layout(1_440, 900, rt.shell().right_panel().is_open);
-    let term_pt = (
-        layout.terminal[0] + 64.0,
-        layout.terminal[1] + 54.0,
+    let pane = Rect::new(
+        layout.terminal[0],
+        layout.terminal[1],
+        layout.terminal[2],
+        layout.terminal[3],
+    );
+    let grid = rt.shell().terminal().grid_content_rect(pane);
+    let word_pt = (
+        grid.x + owo_mux::terminal_surface::TERM_PAD_X + (8.0 * owo_mux::terminal_surface::TERM_CELL_WIDTH),
+        grid.y + owo_mux::terminal_surface::TERM_PAD_Y + (0.5 * owo_mux::terminal_surface::TERM_LINE_HEIGHT),
     );
 
-    // PointerDown + PointerClick(count=2) selects a word (not discarded when terminal captured down).
+    // Double-click (PointerDown + PointerClick count=2) selects the word `bravo_word`.
     let _ = rt.inject_window_input(
         &batch(vec![
             InjectEvent::PointerDown {
-                x: term_pt.0,
-                y: term_pt.1,
+                x: word_pt.0,
+                y: word_pt.1,
                 button: Some("left".into()),
                 target_id: None,
             },
             InjectEvent::PointerClick {
-                x: term_pt.0,
-                y: term_pt.1,
+                x: word_pt.0,
+                y: word_pt.1,
                 button: Some("left".into()),
                 count: 2,
                 target_id: None,
             },
             InjectEvent::PointerUp {
-                x: term_pt.0,
-                y: term_pt.1,
+                x: word_pt.0,
+                y: word_pt.1,
                 button: Some("left".into()),
             },
         ]),
@@ -465,22 +502,79 @@ fn double_and_triple_click_select_word_and_line_and_unfocused_hover_scroll_works
         .shell()
         .terminal_copy_selection()
         .ok_or("double-click should select a word")?;
+    assert_eq!(word.trim(), "bravo_word");
+
+    // Triple-click (PointerDown + PointerClick count=3) selects the entire line.
+    let _ = rt.inject_window_input(
+        &batch(vec![
+            InjectEvent::PointerDown {
+                x: word_pt.0,
+                y: word_pt.1,
+                button: Some("left".into()),
+                target_id: None,
+            },
+            InjectEvent::PointerClick {
+                x: word_pt.0,
+                y: word_pt.1,
+                button: Some("left".into()),
+                count: 3,
+                target_id: None,
+            },
+            InjectEvent::PointerUp {
+                x: word_pt.0,
+                y: word_pt.1,
+                button: Some("left".into()),
+            },
+        ]),
+        1_440,
+        900,
+        false,
+    )?;
+    let line = rt
+        .shell()
+        .terminal_copy_selection()
+        .ok_or("triple-click should select a line")?;
     assert!(
-        !word.trim().is_empty(),
-        "double-click word selection must be non-empty"
+        line.contains("alpha") && line.contains("bravo_word") && line.contains("charlie"),
+        "triple-click must select the whole line, got {line:?}"
     );
 
-    // Unfocused macOS window hover-scroll via `inject_window_scroll` scrolls terminal even when blurred.
+    // Seed scrollback and verify unfocused hover-scroll via `inject_window_scroll`.
+    for i in 0..50 {
+        let row = format!("scroll_row_{i:02}\r\n");
+        rt.shell_mut()
+            .terminal_mut()
+            .screen_mut()
+            .feed_bytes(row.as_bytes());
+    }
     assert!(rt.shell_mut().on_window_blur());
     assert!(!rt.shell().is_window_active());
     assert_eq!(rt.shell().terminal().scroll_offset(), 0);
-    let _ = rt.inject_window_scroll(term_pt.0, term_pt.1, 0.0, 4.0, 1_440, 900)?;
+    let _ = rt.inject_window_scroll(word_pt.0, word_pt.1, 0.0, 4.0, 1_440, 900)?;
     assert!(
         rt.shell().terminal().scroll_offset() > 0,
         "hover-scroll over an unfocused window must scroll the hovered terminal viewport"
     );
-    // Window remains blurred (no focus-stealing side effect).
     assert!(!rt.shell().is_window_active());
+
+    // Sub-pixel trackpad inertia tails must NOT cause runaway scrolling in discrete Settings modal.
+    assert!(rt.shell_mut().on_window_focus());
+    rt.shell_mut().settings_mut().is_open = true;
+    rt.shell_mut().settings_mut().set_scroll_offset(0);
+    for _ in 0..10 {
+        let _ = rt.inject_window_scroll(720.0, 450.0, 0.0, -0.005, 1_440, 900)?;
+    }
+    assert_eq!(
+        rt.shell().settings().scroll_offset(),
+        0,
+        "10 sub-pixel trackpad tail events (total -0.05) must not slam Settings modal"
+    );
+    let _ = rt.inject_window_scroll(720.0, 450.0, 0.0, -1.0, 1_440, 900)?;
+    assert_eq!(
+        rt.shell().settings().scroll_offset(),
+        1,
+        "normal discrete scroll must still advance Settings modal by 1"
+    );
     Ok(())
 }
 
@@ -495,18 +589,30 @@ fn cursor_kind_and_overlay_fingerprint_track_terminal_links_and_viewport() -> Te
     let _ = shell.build_scene(1_440, 900, 2.0, 30_000)?;
     let layout = compute_v16_layout(1_440, 900, shell.right_panel().is_open);
 
-    // Chrome (top bar / left rail) -> Arrow cursor.
+    // Chrome (left rail) AND terminal bottom telemetry strip -> Arrow cursor.
     let chrome_pt = (layout.left_rail[0] + 20.0, layout.left_rail[1] + 20.0);
     assert_eq!(
         shell.cursor_kind_at(chrome_pt, (1_440, 900)),
         MuxCursorKind::Arrow
     );
-
-    // Empty terminal area -> IBeam cursor.
-    let empty_term_pt = (
-        layout.terminal[0] + layout.terminal[2] - 40.0,
-        layout.terminal[1] + layout.terminal[3] - 40.0,
+    let telemetry_pt = (
+        layout.terminal[0] + 40.0,
+        layout.terminal[1] + layout.terminal[3] - 6.0,
     );
+    assert_eq!(
+        shell.cursor_kind_at(telemetry_pt, (1_440, 900)),
+        MuxCursorKind::Arrow
+    );
+
+    // Empty terminal grid cell -> IBeam cursor.
+    let pane = Rect::new(
+        layout.terminal[0],
+        layout.terminal[1],
+        layout.terminal[2],
+        layout.terminal[3],
+    );
+    let grid = shell.terminal().grid_content_rect(pane);
+    let empty_term_pt = (grid.x + grid.width - 40.0, grid.y + grid.height - 40.0);
     let _ = shell.inject_batch_in_viewport(
         &batch(vec![InjectEvent::PointerMove {
             x: empty_term_pt.0,
@@ -523,15 +629,12 @@ fn cursor_kind_and_overlay_fingerprint_track_terminal_links_and_viewport() -> Te
     let fp_before_link = shell.terminal_overlay_fingerprint();
 
     // Hover over the plain-text URL on row 0 -> overlay fingerprint changes & cursor becomes PointingHand.
-    let pane = owo_mux::render_target::Rect::new(
-        layout.terminal[0],
-        layout.terminal[1],
-        layout.terminal[2],
-        layout.terminal[3],
-    );
-    let grid = shell.terminal().grid_content_rect(pane);
-    let link_x = grid.x + owo_mux::terminal_surface::TERM_PAD_X + (10.0 * owo_mux::terminal_surface::TERM_CELL_WIDTH);
-    let link_y = grid.y + owo_mux::terminal_surface::TERM_PAD_Y + (0.5 * owo_mux::terminal_surface::TERM_LINE_HEIGHT);
+    let link_x = grid.x
+        + owo_mux::terminal_surface::TERM_PAD_X
+        + (10.0 * owo_mux::terminal_surface::TERM_CELL_WIDTH);
+    let link_y = grid.y
+        + owo_mux::terminal_surface::TERM_PAD_Y
+        + (0.5 * owo_mux::terminal_surface::TERM_LINE_HEIGHT);
     let _ = shell.inject_batch_in_viewport(
         &batch(vec![InjectEvent::PointerMove {
             x: link_x,
@@ -560,18 +663,27 @@ enum ParityEntry {
     Mcp,
 }
 
-fn run_option_as_alt_parity_trace(entry: ParityEntry, root: &Path) -> TestResult<Value> {
+fn run_option_as_alt_parity_trace(
+    entry: ParityEntry,
+    key: &str,
+    root: &Path,
+) -> TestResult<Value> {
     let socket = root.join("owod.sock");
     let hub = MicrokernelHub::open(HubConfig::in_dir(root))?;
     let _server = HubServer::bind(&socket, hub)?;
 
     let clock = ManualClock::new(40_000);
-    let app = MuxRuntime::new(
+    let mut app = MuxRuntime::new(
         clock,
         SceneRasterTarget::new()?,
         MockAudioBackend::default(),
         false,
     )?;
+    let host_wakes = Arc::new(AtomicUsize::new(0));
+    let wakes_cb = Arc::clone(&host_wakes);
+    app.set_host_wake_callback(Arc::new(move || {
+        wakes_cb.fetch_add(1, Ordering::SeqCst);
+    }));
     assert!(!app.left_option_as_alt(), "left_option_as_alt defaults false");
     assert!(
         !app.right_option_as_alt(),
@@ -589,31 +701,43 @@ fn run_option_as_alt_parity_trace(entry: ParityEntry, root: &Path) -> TestResult
 
     let result = (|| -> TestResult<Value> {
         let mut observer = RpcClient::connect(&socket, CONTROL_LIMIT)?;
-        // Wait for Mux registration on owod before issuing mutations.
         until(|| {
             Ok(observer
                 .dispatch_dynamic("mux", "status", Map::new(), None)
                 .is_ok())
         })?;
+        let wakes_before_write = host_wakes.load(Ordering::SeqCst);
 
         match entry {
             ParityEntry::SettingsUi => {
                 let mut guard = rt.lock().map_err(|_| "Mux lock")?;
-                let view = guard.shell_mut().settings_mut();
-                assert!(
-                    view.apply_click("settings_toggle_mux.left_option_as_alt", 40_001),
-                    "Settings UI must toggle mux.left_option_as_alt"
-                );
+                // Route through real `BoringShell::inject_batch_in_viewport` Settings UI hit-testing.
+                let _ = guard.inject_in_viewport(
+                    &batch(vec![InjectEvent::KeyTap {
+                        key: ",".into(),
+                        modifiers: vec!["cmd".into()],
+                        count: 1,
+                    }]),
+                    1_440,
+                    900,
+                )?;
+                guard.shell_mut().settings_mut().set_search_query(key);
+                let _ = guard.inject_in_viewport(
+                    &batch(vec![InjectEvent::PointerClick {
+                        x: 0.0,
+                        y: 0.0,
+                        button: Some("left".into()),
+                        count: 1,
+                        target_id: Some(format!("settings_toggle_{key}")),
+                    }]),
+                    1_440,
+                    900,
+                )?;
             }
             ParityEntry::Cli => {
                 let mut cli = RpcClient::connect(&socket, CONTROL_LIMIT)?;
                 let mut out = Vec::new();
-                execute_config_cmd(
-                    &mut cli,
-                    "set",
-                    &["mux.left_option_as_alt=true".to_owned()],
-                    &mut out,
-                )?;
+                execute_config_cmd(&mut cli, "set", &[format!("{key}=true")], &mut out)?;
             }
             ParityEntry::Mcp => {
                 let request = json!({
@@ -623,7 +747,7 @@ fn run_option_as_alt_parity_trace(entry: ParityEntry, root: &Path) -> TestResult
                     "params": {
                         "name": "owo_config_set",
                         "arguments": {
-                            "entries": [{"key": "mux.left_option_as_alt", "value": true}]
+                            "entries": [{"key": key, "value": true}]
                         }
                     }
                 });
@@ -649,19 +773,45 @@ fn run_option_as_alt_parity_trace(entry: ParityEntry, root: &Path) -> TestResult
         // Converge both owod retained config AND live MuxRuntime state.
         until(|| {
             let cfg = observer.call_raw("config.get", Map::new())?;
-            let persisted = cfg["config"]["mux.left_option_as_alt"] == json!(true);
-            let live = rt
-                .lock()
-                .map_err(|_| "Mux lock")?
-                .left_option_as_alt();
+            let persisted = cfg["config"][key] == json!(true);
+            let guard = rt.lock().map_err(|_| "Mux lock")?;
+            let live = if key == "mux.left_option_as_alt" {
+                guard.left_option_as_alt()
+            } else {
+                guard.right_option_as_alt()
+            };
             Ok(persisted && live)
         })?;
+
+        // Remote CLI/MCP writes must wake a parked AppKit host via `host_wake`.
+        if !matches!(entry, ParityEntry::SettingsUi) {
+            assert!(
+                host_wakes.load(Ordering::SeqCst) > wakes_before_write,
+                "remote {entry:?} config write must invoke host_wake so parked AppKit repaints"
+            );
+        }
+
+        // Verify no spurious Undo history pollution on remote config.get sync.
+        let cfg_before_dup = observer.call_raw("config.get", Map::new())?;
+        let rev_before_dup = cfg_before_dup["config_rev"].as_u64().unwrap_or(0);
+        if matches!(entry, ParityEntry::Cli) {
+            let mut cli = RpcClient::connect(&socket, CONTROL_LIMIT)?;
+            let mut out = Vec::new();
+            execute_config_cmd(&mut cli, "set", &[format!("{key}=true")], &mut out)?;
+            let cfg_after_dup = observer.call_raw("config.get", Map::new())?;
+            let rev_after_dup = cfg_after_dup["config_rev"].as_u64().unwrap_or(0);
+            assert_eq!(
+                rev_after_dup, rev_before_dup,
+                "idempotent duplicate write must cost zero extra config revisions"
+            );
+        }
 
         let cfg = observer.call_raw("config.get", Map::new())?;
         let guard = rt.lock().map_err(|_| "Mux lock")?;
         let status = guard.status();
         Ok(json!({
-            "persisted_left": cfg["config"]["mux.left_option_as_alt"],
+            "key": key,
+            "persisted": cfg["config"][key],
             "live_left": guard.left_option_as_alt(),
             "live_right": guard.right_option_as_alt(),
             "status_left": status["left_option_as_alt"],
@@ -676,36 +826,55 @@ fn run_option_as_alt_parity_trace(entry: ParityEntry, root: &Path) -> TestResult
 
 #[test]
 fn option_as_alt_tier5_control_parity_across_settings_cli_and_mcp() -> TestResult {
-    let mut traces = Vec::new();
-    for entry in [ParityEntry::SettingsUi, ParityEntry::Cli, ParityEntry::Mcp] {
-        let root = std::env::temp_dir().join(format!(
-            "owo-opt-alt-{}-{entry:?}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&root);
-        fs::DirBuilder::new().mode(0o700).create(&root)?;
-        let res = run_option_as_alt_parity_trace(entry, &root);
-        let _ = fs::remove_dir_all(&root);
-        let trace = res?;
-        println!("mux.left_option_as_alt {entry:?} {trace}");
-        traces.push(trace);
+    for (key_idx, (key, expected_left, expected_right)) in [
+        ("mux.left_option_as_alt", true, false),
+        ("mux.right_option_as_alt", false, true),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut traces = Vec::new();
+        for (entry_idx, entry) in [ParityEntry::SettingsUi, ParityEntry::Cli, ParityEntry::Mcp]
+            .into_iter()
+            .enumerate()
+        {
+            let root = std::env::temp_dir().join(format!(
+                "oa-{}-{key_idx}-{entry_idx}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&root);
+            fs::DirBuilder::new().mode(0o700).create(&root)?;
+            let res = run_option_as_alt_parity_trace(entry, key, &root);
+            let _ = fs::remove_dir_all(&root);
+            let trace = res?;
+            println!("{key} {entry:?} {trace}");
+            traces.push(trace);
+        }
+        let expected = json!({
+            "key": key,
+            "persisted": true,
+            "live_left": expected_left,
+            "live_right": expected_right,
+            "status_left": expected_left,
+            "status_right": expected_right,
+        });
+        for trace in &traces {
+            assert_eq!(trace, &expected);
+        }
+        // Negative divergence comparator sanity check (`spec/control-parity/README.md`).
+        let mut mutated = traces.clone();
+        mutated[0]["live_left"] = json!(!expected_left);
+        assert!(
+            !mutated.windows(2).all(|w| w[0] == w[1]),
+            "parity comparator must detect synthetic divergence"
+        );
     }
-    let expected = json!({
-        "persisted_left": true,
-        "live_left": true,
-        "live_right": false,
-        "status_left": true,
-        "status_right": false,
-    });
-    for trace in &traces {
-        assert_eq!(trace, &expected);
-    }
-    assert!(traces.windows(2).all(|w| w[0] == w[1]));
     println!(
         "{}",
         json!({
             "action": "config.set(mux.left_option_as_alt, mux.right_option_as_alt)",
             "entries": ["SettingsUi", "Cli", "Mcp"],
+            "duplicate_control": "detected",
             "status": "verified"
         })
     );

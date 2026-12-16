@@ -344,6 +344,7 @@ mod macos_window {
 
     const NS_TRACKING_MOUSE_ENTERED_AND_EXITED: usize = 0x01;
     const NS_TRACKING_MOUSE_MOVED: usize = 0x02;
+    const NS_TRACKING_CURSOR_UPDATE: usize = 0x04;
     const NS_TRACKING_ACTIVE_ALWAYS: usize = 0x80;
     const NS_TRACKING_IN_VISIBLE_RECT: usize = 0x200;
 
@@ -721,6 +722,7 @@ mod macos_window {
         logical_w: u32,
         logical_h: u32,
         scale: f64,
+        presents_with_transaction: bool,
     }
 
     impl Drop for AppKitWindowSurface {
@@ -780,7 +782,8 @@ mod macos_window {
             }
         }
 
-        fn set_presents_with_transaction(&self, enabled: bool) {
+        fn set_presents_with_transaction(&mut self, enabled: bool) {
+            self.presents_with_transaction = enabled;
             let Some(layer) = NonNull::new(self.metal_layer_ptr as *mut c_void) else {
                 return;
             };
@@ -912,7 +915,11 @@ mod macos_window {
                 self.drawable_h = phys_h;
                 self.drawable_scale = scene.scale;
             }
-            let presented = self.renderer.present_to_metal_layer(metal_layer, scene)?;
+            let presented = self.renderer.present_to_metal_layer_with_transaction(
+                metal_layer,
+                scene,
+                self.presents_with_transaction,
+            )?;
 
             if presented {
                 let now = Instant::now();
@@ -944,6 +951,7 @@ mod macos_window {
 
     static VBLANK_PENDING: AtomicBool = AtomicBool::new(false);
     static PTY_WAKE_PENDING: AtomicBool = AtomicBool::new(false);
+    static HOST_WAKE_PENDING: AtomicBool = AtomicBool::new(false);
 
     unsafe extern "C" fn on_display_link_output(
         _display_link: *mut c_void,
@@ -968,12 +976,53 @@ mod macos_window {
 
     unsafe extern "C" fn on_vblank_main_queue(_ctx: *mut c_void) {
         VBLANK_PENDING.store(false, Ordering::Release);
-        run_frame_tick(None, false);
+        run_frame_tick(None);
     }
 
     unsafe extern "C" fn on_pty_ready_main_queue(_ctx: *mut c_void) {
         PTY_WAKE_PENDING.store(false, Ordering::Release);
-        run_frame_tick(None, true);
+        // If CVDisplayLink is already pacing an active burst, let the next vblank tick drain/present
+        // rather than re-entering render_window_frame unthrottled.
+        let display_link_running = ACTIVE_MUX_UI.get().is_some_and(|slot| {
+            slot.lock().ok().is_some_and(|mut guard| {
+                guard.as_mut().is_some_and(|ui| {
+                    let running = ui
+                        .sched
+                        .display_link
+                        .as_ref()
+                        .is_some_and(CvDisplayLink::is_running);
+                    if running {
+                        ui.sched.dirty = true;
+                        ui.sched.last_activity_at = Some(Instant::now());
+                    }
+                    running
+                })
+            })
+        });
+        if !display_link_running {
+            run_frame_tick(None);
+        }
+    }
+
+    unsafe extern "C" fn on_host_wake_main_queue(_ctx: *mut c_void) {
+        HOST_WAKE_PENDING.store(false, Ordering::Release);
+        let needs_tick = ACTIVE_MUX_UI.get().is_some_and(|slot| {
+            slot.lock().ok().is_some_and(|mut guard| {
+                guard.as_mut().is_some_and(|ui| {
+                    ui.sched.dirty = true;
+                    if let Ok(rt) = ui.runtime.lock() {
+                        ui.sched.sync_pty_fds(&rt, false);
+                    }
+                    ui.sched
+                        .display_link
+                        .as_ref()
+                        .is_none_or(|dl| !dl.is_running())
+                })
+            })
+        });
+        if needs_tick {
+            run_frame_tick(None);
+        }
     }
 
     fn schedule_pty_ready_on_main_queue() {
@@ -984,6 +1033,19 @@ mod macos_window {
                     std::ptr::addr_of_mut!(_dispatch_main_q),
                     std::ptr::null_mut(),
                     on_pty_ready_main_queue,
+                );
+            }
+        }
+    }
+
+    pub(super) fn schedule_host_wake_on_main_queue() {
+        if !HOST_WAKE_PENDING.swap(true, Ordering::AcqRel) {
+            // SAFETY: Enqueues a single coalesced owod/caffeine wake onto AppKit's main dispatch queue.
+            unsafe {
+                dispatch_async_f(
+                    std::ptr::addr_of_mut!(_dispatch_main_q),
+                    std::ptr::null_mut(),
+                    on_host_wake_main_queue,
                 );
             }
         }
@@ -1106,7 +1168,7 @@ mod macos_window {
         ) {
             if let Some(ref wakeup) = self.pty_wakeup {
                 let fds = rt.attached_pty_fds();
-                wakeup.sync_fds(&fds);
+                wakeup.sync_fds(&fds, rt.pty_attachment_epoch());
                 if rearm {
                     wakeup.rearm();
                 }
@@ -1157,25 +1219,20 @@ mod macos_window {
                         }
                     }
                     // Fallback if CVDisplayLink is unavailable on a headless display environment.
-                    self.schedule_one_shot(Some(Duration::ZERO), force_replace_timer);
+                    self.schedule_one_shot(Duration::ZERO, force_replace_timer);
                 }
                 PresentDriver::OneShotTimer(delay) => {
                     self.stop_display_link();
-                    self.schedule_one_shot(Some(delay), force_replace_timer);
+                    self.schedule_one_shot(delay, force_replace_timer);
                 }
             }
         }
 
         /// Schedules a demand-driven non-repeating one-shot `NSTimer` on `NSRunLoopCommonModes`.
         ///
-        /// When `delay` is `None` (e.g. occluded window), cancels any pending timer (`0 Hz`).
         /// When `force_replace` is `false` (event-handler wakeups), keeps an already-armed timer
         /// if it will fire at or before the newly requested deadline, coalescing bursts cleanly.
-        fn schedule_one_shot(&mut self, delay: Option<Duration>, force_replace: bool) {
-            let Some(dur) = delay else {
-                self.cancel_timer();
-                return;
-            };
+        fn schedule_one_shot(&mut self, dur: Duration, force_replace: bool) {
             let now = Instant::now();
             let desired_fire_at = now + dur;
             if !force_replace {
@@ -1263,10 +1320,7 @@ mod macos_window {
 
     impl Drop for FrameSchedule {
         fn drop(&mut self) {
-            self.stop_display_link();
             self.cancel_timer();
-            self.pty_wakeup = None;
-            self.display_link = None;
         }
     }
 
@@ -1348,7 +1402,7 @@ mod macos_window {
             if let Ok(mut guard) = slot.lock() {
                 if let Some(ref mut ui) = *guard {
                     ui.shutdown.store(true, Ordering::Release);
-                    ui.sched.cancel_timer();
+                    ui.sched.park_for_occlusion();
                     stop_app = NonNull::new(ui.app_ptr as *mut c_void);
                 }
             }
@@ -1522,15 +1576,25 @@ mod macos_window {
         }
     }
 
-    fn set_ui_cursor_kind(ui: &mut ActiveWindowUi, kind: MuxCursorKind) {
-        if ui.last_cursor_kind != kind {
+    fn set_ui_cursor_kind(ui: &mut ActiveWindowUi, kind: MuxCursorKind, force: bool) {
+        if force || ui.last_cursor_kind != kind {
             ui.last_cursor_kind = kind;
             apply_ns_cursor(kind);
         }
     }
 
-    fn option_as_alt_prefs() -> (bool, bool) {
-        ACTIVE_MUX_UI
+    fn event_is_repeat(ev: NonNull<c_void>) -> bool {
+        get_sel(c"isARepeat")
+            .ok()
+            // SAFETY: Valid `NSEvent*` supplied by AppKit on main thread.
+            .is_some_and(|sel_rep| unsafe { msg_send!(ev, sel_rep => i8) } != 0)
+    }
+
+    fn event_option_acts_as_alt(flags: usize) -> bool {
+        if (flags & NS_EVENT_MODIFIER_OPTION) == 0 {
+            return false;
+        }
+        let (left_opt, right_opt) = ACTIVE_MUX_UI
             .get()
             .and_then(|slot| slot.lock().ok())
             .and_then(|guard| {
@@ -1541,7 +1605,8 @@ mod macos_window {
                         .map(|rt| (rt.left_option_as_alt(), rt.right_option_as_alt()))
                 })
             })
-            .unwrap_or((false, false))
+            .unwrap_or((false, false));
+        option_flags_act_as_alt(flags, left_opt, right_opt)
     }
 
     fn sync_ime_preedit_to_runtime(preedit: Option<String>) {
@@ -1710,17 +1775,15 @@ mod macos_window {
         let flags: usize = unsafe { msg_send!(ev, sel_flags => usize) };
         let cmd_down = (flags & NS_EVENT_MODIFIER_COMMAND) != 0;
         let shift_down = (flags & NS_EVENT_MODIFIER_SHIFT) != 0;
+        // Keep raw Option state on `shell.alt_held` so Option+Drag block selection and
+        // Option+Click PTY mouse modifiers continue working regardless of keyboard Option-as-Alt.
+        let alt_down = (flags & NS_EVENT_MODIFIER_OPTION) != 0;
         let ctrl_down = (flags & NS_EVENT_MODIFIER_CONTROL) != 0;
 
         if let Some(slot) = ACTIVE_MUX_UI.get() {
             if let Ok(mut guard) = slot.lock() {
                 if let Some(ref mut ui) = *guard {
                     if let Ok(mut rt) = ui.runtime.lock() {
-                        let alt_down = option_flags_act_as_alt(
-                            flags,
-                            rt.left_option_as_alt(),
-                            rt.right_option_as_alt(),
-                        );
                         rt.shell_mut().set_shift_held(shift_down);
                         rt.shell_mut().set_alt_held(alt_down);
                         rt.shell_mut().set_ctrl_held(ctrl_down);
@@ -1740,16 +1803,12 @@ mod macos_window {
             let flags: usize = unsafe { msg_send!(ev, sel_flags => usize) };
             let cmd_down = (flags & NS_EVENT_MODIFIER_COMMAND) != 0;
             let shift_down = (flags & NS_EVENT_MODIFIER_SHIFT) != 0;
+            let alt_down = (flags & NS_EVENT_MODIFIER_OPTION) != 0;
             let ctrl_down = (flags & NS_EVENT_MODIFIER_CONTROL) != 0;
             if let Some(slot) = ACTIVE_MUX_UI.get() {
                 if let Ok(mut guard) = slot.lock() {
                     if let Some(ref mut ui) = *guard {
                         if let Ok(mut rt) = ui.runtime.lock() {
-                            let alt_down = option_flags_act_as_alt(
-                                flags,
-                                rt.left_option_as_alt(),
-                                rt.right_option_as_alt(),
-                            );
                             rt.shell_mut().set_cmd_held(cmd_down);
                             rt.shell_mut().set_shift_held(shift_down);
                             rt.shell_mut().set_alt_held(alt_down);
@@ -1976,13 +2035,12 @@ mod macos_window {
                     .and_then(|ui| ui.runtime.lock().ok().and_then(|rt| rt.cursor_viewport_rect()))
             })
             .unwrap_or_else(|| Rect::new(340.0, (view_bounds.size.height - 101.0).max(0.0), 8.0, 21.0));
-        let view_rect = logical_rect_to_appkit_view_rect(cursor_rect, view_bounds.size.height);
-
         #[cfg(target_arch = "aarch64")]
         if let (Ok(sel_conv_view), Ok(sel_conv_screen)) = (
             get_sel(c"convertRect:toView:"),
             get_sel(c"convertRectToScreen:"),
         ) {
+            let view_rect = logical_rect_to_appkit_view_rect(cursor_rect, view_bounds.size.height);
             // SAFETY: On aarch64 macOS, `NSRect` returns in registers via `objc_msgSend`.
             let win_rect: NSRect = unsafe {
                 msg_send!(
@@ -2183,11 +2241,8 @@ mod macos_window {
             return;
         }
 
-        let is_repeat = get_sel(c"isARepeat")
-            .ok()
-            .is_some_and(|sel_rep| unsafe { msg_send!(ev, sel_rep => i8) } != 0);
-        let (left_opt_as_alt, right_opt_as_alt) = option_as_alt_prefs();
-        let opt_acts_as_alt = option_flags_act_as_alt(flags, left_opt_as_alt, right_opt_as_alt);
+        let is_repeat = event_is_repeat(ev);
+        let opt_acts_as_alt = event_option_acts_as_alt(flags);
         let special_key = macos_special_key_name(key_code);
 
         let mut mods = Vec::new();
@@ -2200,7 +2255,9 @@ mod macos_window {
         if has_ctrl {
             mods.push("ctrl".to_owned());
         }
-        if opt_acts_as_alt || (has_opt && special_key.is_some()) {
+        // Preserve Option modifier for Cmd/Ctrl chords (e.g. Cmd+Opt+K clear scrollback,
+        // Ctrl+Opt+char) and special keys even when Option-as-Alt is disabled for plain chars.
+        if opt_acts_as_alt || (has_opt && (has_cmd || has_ctrl || special_key.is_some())) {
             mods.push("alt".to_owned());
         }
 
@@ -2326,11 +2383,8 @@ mod macos_window {
         let flags: usize = unsafe { msg_send!(ev, sel_flags => usize) };
         let has_cmd = (flags & NS_EVENT_MODIFIER_COMMAND) != 0;
         let has_ctrl = (flags & NS_EVENT_MODIFIER_CONTROL) != 0;
-        let is_repeat = get_sel(c"isARepeat")
-            .ok()
-            .is_some_and(|sel_rep| unsafe { msg_send!(ev, sel_rep => i8) } != 0);
-        let (left_opt_as_alt, right_opt_as_alt) = option_as_alt_prefs();
-        let opt_acts_as_alt = option_flags_act_as_alt(flags, left_opt_as_alt, right_opt_as_alt);
+        let is_repeat = event_is_repeat(ev);
+        let opt_acts_as_alt = event_option_acts_as_alt(flags);
         let pty_focused = is_terminal_pty_focused();
         let has_marked = IME_STATE
             .get()
@@ -2410,10 +2464,11 @@ mod macos_window {
         if (flags & NS_EVENT_MODIFIER_CONTROL) != 0 {
             mods.push("ctrl".to_owned());
         }
-        let (left_opt_as_alt, right_opt_as_alt) = option_as_alt_prefs();
-        if option_flags_act_as_alt(flags, left_opt_as_alt, right_opt_as_alt)
+        let has_cmd = (flags & NS_EVENT_MODIFIER_COMMAND) != 0;
+        let has_ctrl = (flags & NS_EVENT_MODIFIER_CONTROL) != 0;
+        if event_option_acts_as_alt(flags)
             || ((flags & NS_EVENT_MODIFIER_OPTION) != 0
-                && macos_special_key_name(key_code).is_some())
+                && (has_cmd || has_ctrl || macos_special_key_name(key_code).is_some()))
         {
             mods.push("alt".to_owned());
         }
@@ -2696,7 +2751,63 @@ mod macos_window {
                     }
                 }
                 if let Some(cursor_kind) = desired_cursor {
-                    set_ui_cursor_kind(ui, cursor_kind);
+                    set_ui_cursor_kind(ui, cursor_kind, false);
+                }
+            }
+        }
+    }
+
+    unsafe extern "C" fn view_mouse_entered(
+        this: NonNull<c_void>,
+        _cmd: NonNull<c_void>,
+        event: Option<NonNull<c_void>>,
+    ) {
+        let Some(ev) = event else {
+            return;
+        };
+        let Some(pt) = convert_event_point(this, ev) else {
+            return;
+        };
+        if let Some(slot) = ACTIVE_MUX_UI.get() {
+            if let Ok(mut guard) = slot.lock() {
+                if let Some(ref mut ui) = *guard {
+                    let (w, h) = ui.surface.logical_size();
+                    let kind = ui
+                        .runtime
+                        .lock()
+                        .ok()
+                        .map_or(MuxCursorKind::Arrow, |rt| {
+                            rt.shell().cursor_kind_at((pt.x, pt.y), (w, h))
+                        });
+                    set_ui_cursor_kind(ui, kind, true);
+                }
+            }
+        }
+    }
+
+    unsafe extern "C" fn view_cursor_update(
+        this: NonNull<c_void>,
+        _cmd: NonNull<c_void>,
+        event: Option<NonNull<c_void>>,
+    ) {
+        let Some(ev) = event else {
+            return;
+        };
+        let Some(pt) = convert_event_point(this, ev) else {
+            return;
+        };
+        if let Some(slot) = ACTIVE_MUX_UI.get() {
+            if let Ok(mut guard) = slot.lock() {
+                if let Some(ref mut ui) = *guard {
+                    let (w, h) = ui.surface.logical_size();
+                    let kind = ui
+                        .runtime
+                        .lock()
+                        .ok()
+                        .map_or(MuxCursorKind::Arrow, |rt| {
+                            rt.shell().cursor_kind_at((pt.x, pt.y), (w, h))
+                        });
+                    set_ui_cursor_kind(ui, kind, true);
                 }
             }
         }
@@ -2717,7 +2828,7 @@ mod macos_window {
                         ui.sched.wake_for_dirty(&rt, false);
                     }
                 }
-                set_ui_cursor_kind(ui, MuxCursorKind::Arrow);
+                set_ui_cursor_kind(ui, MuxCursorKind::Arrow, false);
             }
         }
     }
@@ -3033,6 +3144,7 @@ mod macos_window {
         if let Some(slot) = ACTIVE_MUX_UI.get() {
             if let Ok(mut guard) = slot.lock() {
                 if let Some(ref mut ui) = *guard {
+                    set_ui_cursor_kind(ui, MuxCursorKind::Arrow, true);
                     if let Ok(mut rt) = ui.runtime.lock() {
                         if rt.shell_mut().on_window_focus() {
                             ui.sched.wake_for_dirty(&rt, false);
@@ -3059,13 +3171,9 @@ mod macos_window {
         if let Some(slot) = ACTIVE_MUX_UI.get() {
             if let Ok(mut guard) = slot.lock() {
                 if let Some(ref mut ui) = *guard {
-                    set_ui_cursor_kind(ui, MuxCursorKind::Arrow);
+                    set_ui_cursor_kind(ui, MuxCursorKind::Arrow, true);
                     if let Ok(mut rt) = ui.runtime.lock() {
-                        let had_preedit = rt.shell().ime_preedit().is_some();
-                        if had_preedit {
-                            rt.set_ime_preedit(None);
-                        }
-                        if rt.shell_mut().on_window_blur() || had_preedit {
+                        if rt.shell_mut().on_window_blur() {
                             ui.sched.wake_for_dirty(&rt, false);
                         }
                     }
@@ -3164,8 +3272,7 @@ mod macos_window {
                         let (w, h) = ui.surface.logical_size();
                         if let Ok(mut rt) = ui.runtime.lock() {
                             rt.pacer_mut().set_display_max_hz(ui.display_hz);
-                            let (cols, rows) =
-                                terminal_grid_for_viewport(w, h, rt.shell().right_panel().is_open);
+                            let (cols, rows) = rt.shell().terminal_grid_for_current_state(w, h);
                             // Defer background-tab reflow out of live drag frames (`#350`).
                             if let Err(err) =
                                 rt.shell_mut().resize_active_local_terminal_grid(cols, rows)
@@ -3173,7 +3280,15 @@ mod macos_window {
                                 eprintln!("owo-mux live resize warning: {err}");
                             }
                             ui.sched.pending_resize = Some((cols, rows, Instant::now()));
-                            ui.sched.wake_for_dirty(&rt, false);
+                            if ui.sched.live_resizing {
+                                // Present synchronously inside Apple's live-resize CATransaction.
+                                if let Err(err) = render_window_frame(&mut rt, &mut ui.surface) {
+                                    eprintln!("owo-mux live resize render warning: {err}");
+                                }
+                                ui.sched.dirty = false;
+                            } else {
+                                ui.sched.wake_for_dirty(&rt, false);
+                            }
                         }
                     }
                 }
@@ -3192,6 +3307,7 @@ mod macos_window {
                 if let Some(ref mut ui) = *guard {
                     ui.sched.live_resizing = false;
                     ui.surface.set_presents_with_transaction(false);
+                    set_ui_cursor_kind(ui, MuxCursorKind::Arrow, true);
                     let _ = ui.surface.sync_bounds_and_scale();
                     let (w, h) = ui.surface.logical_size();
                     if let Ok(mut rt) = ui.runtime.lock() {
@@ -3230,10 +3346,10 @@ mod macos_window {
         _cmd: NonNull<c_void>,
         timer: Option<NonNull<c_void>>,
     ) {
-        run_frame_tick(timer, false);
+        run_frame_tick(timer);
     }
 
-    fn run_frame_tick(fired_timer: Option<NonNull<c_void>>, from_pty_wake: bool) {
+    fn run_frame_tick(fired_timer: Option<NonNull<c_void>>) {
         let _pool = AutoreleasePool::push();
         let should_stop = ACTIVE_MUX_UI
             .get()
@@ -3297,11 +3413,8 @@ mod macos_window {
                             if resized {
                                 ui.display_hz = ui.surface.query_display_max_hz();
                                 rt.pacer_mut().set_display_max_hz(ui.display_hz);
-                                let (cols, rows) = terminal_grid_for_viewport(
-                                    w,
-                                    h,
-                                    rt.shell().right_panel().is_open,
-                                );
+                                let (cols, rows) =
+                                    rt.shell().terminal_grid_for_current_state(w, h);
                                 if let Err(err) =
                                     rt.shell_mut().resize_active_local_terminal_grid(cols, rows)
                                 {
@@ -3337,8 +3450,6 @@ mod macos_window {
                                     }
                                 }
                             }
-                            // Sync watched PTY FDs and re-arm `EV_DISPATCH` after draining.
-                            ui.sched.sync_pty_fds(&rt, from_pty_wake || was_attached);
                             if let Some(clip_text) = rt.shell_mut().take_pending_clipboard_copy() {
                                 let _ = write_clipboard_string(&clip_text);
                             }
@@ -3369,7 +3480,6 @@ mod macos_window {
                                 let _ = rt.pacer_mut().finish_frame(ui.sched.now_ns());
                             }
 
-                            // Select next presentation driver strictly from post-render steady-state demand.
                             let post_now = Instant::now();
                             let post_demand = compute_frame_demand(
                                 rt.display_mode(),
@@ -3385,12 +3495,18 @@ mod macos_window {
                                 post_demand,
                                 PresentWakeContext {
                                     pty_burst_active: ui.sched.is_pty_burst_active(post_now),
-                                    pending_resize_ms: ui.sched.pending_resize_remaining_ms(post_now),
+                                    pending_resize_ms: ui
+                                        .sched
+                                        .pending_resize_remaining_ms(post_now),
                                     has_pending_chords: rt.shell().has_pending_chords(),
                                     live_resizing: ui.sched.live_resizing,
                                     pty_fd_wakeup_armed: ui.sched.pty_fd_wakeup_armed(),
                                 },
                             );
+                            // Only re-arm EV_DISPATCH when leaving CVDisplayLink (Parked/OneShotTimer)
+                            // so sustained PTY bursts pace to vblank without spinning kqueue.
+                            ui.sched
+                                .sync_pty_fds(&rt, !matches!(driver, PresentDriver::DisplayLink));
                             ui.sched.apply_present_driver(driver, true);
                         }
                     }
@@ -3625,6 +3741,18 @@ mod macos_window {
             )?;
             add_objc_method(
                 cls,
+                c"mouseEntered:",
+                view_mouse_entered as *const c_void,
+                c"v@:@",
+            )?;
+            add_objc_method(
+                cls,
+                c"cursorUpdate:",
+                view_cursor_update as *const c_void,
+                c"v@:@",
+            )?;
+            add_objc_method(
+                cls,
                 c"mouseExited:",
                 view_mouse_exited as *const c_void,
                 c"v@:@",
@@ -3699,6 +3827,8 @@ mod macos_window {
             (c"hasMarkedText", view_has_marked_text as *const c_void),
             (c"otherMouseDown:", view_other_mouse_down as *const c_void),
             (c"rightMouseUp:", view_right_mouse_up as *const c_void),
+            (c"mouseEntered:", view_mouse_entered as *const c_void),
+            (c"cursorUpdate:", view_cursor_update as *const c_void),
         ];
         for (name, expected_imp) in pairs {
             let sel = get_sel(name)?;
@@ -4095,6 +4225,7 @@ mod macos_window {
         ) {
             let tracking_opts = NS_TRACKING_MOUSE_ENTERED_AND_EXITED
                 | NS_TRACKING_MOUSE_MOVED
+                | NS_TRACKING_CURSOR_UPDATE
                 | NS_TRACKING_ACTIVE_ALWAYS
                 | NS_TRACKING_IN_VISIBLE_RECT;
             // SAFETY: Allocates & attaches an `NSTrackingArea` covering visible rect of `mux_view`.
@@ -4174,6 +4305,7 @@ mod macos_window {
             logical_w: w,
             logical_h: h,
             scale,
+            presents_with_transaction: false,
         };
         if let Ok(mut rt) = runtime.lock() {
             rt.pacer_mut().set_display_max_hz(display_hz);
@@ -4220,9 +4352,7 @@ mod macos_window {
             if let Ok(rt) = ui.runtime.lock() {
                 ui.sched.sync_pty_fds(&rt, false);
             }
-            // Arm initial demand-driven wake; subsequent wakes switch between CVDisplayLink,
-            // low-rate one-shot NSTimer, and Parked (0.0% idle CPU with kqueue PTY FD wakeup).
-            ui.sched.schedule_one_shot(Some(Duration::ZERO), true);
+            ui.sched.schedule_one_shot(Duration::ZERO, true);
             *guard = Some(ui);
         }
 
@@ -4242,15 +4372,11 @@ mod macos_window {
         }
 
         shutdown.store(true, Ordering::Release);
-        let mut reload_target = None;
-        if let Ok(mut guard) = slot.lock() {
-            if let Some(mut ui) = guard.take() {
-                ui.sched.stop_display_link();
-                ui.sched.cancel_timer();
-                ui.sched.pty_wakeup = None;
-                reload_target = ui.reload_target.take();
-            }
-        }
+        let reload_target = slot
+            .lock()
+            .ok()
+            .and_then(|mut guard| guard.take())
+            .and_then(|mut ui| ui.reload_target.take());
         Ok(reload_target.map_or(WindowExit::Quit, WindowExit::ReloadBinary))
     }
 }
@@ -4579,6 +4705,7 @@ fn main() -> ExitCode {
                 );
             }
             rt.shell_mut().require_selection_control();
+            rt.set_host_wake_callback(Arc::new(macos_window::schedule_host_wake_on_main_queue));
             let edits = rt.install_caffeine(Box::new(owo_mux::caffeine::macos::MacPower));
             let rt_arc = Arc::new(Mutex::new(rt));
             let shutdown = Arc::new(AtomicBool::new(false));

@@ -955,6 +955,8 @@ pub struct MuxRuntime<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> {
     helper_agent_timeout: Duration,
     helper_agent_worker: Option<HelperAgentWorker>,
     last_tickets_updated_label: Option<String>,
+    host_wake: Option<Arc<dyn Fn() + Send + Sync>>,
+    pty_attachment_epoch: u64,
 }
 
 impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
@@ -1011,8 +1013,10 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                     .shell
                     .settings_mut()
                     .show_caffeine(mode, "Cannot save. Check OwO Control and retry.".to_owned());
+                guard.notify_host_wake();
             } else if guard.caffeine.needs_poll() {
                 guard.refresh_caffeine();
+                guard.notify_host_wake();
             }
         }
         // AppKit can retain the runtime after the window loop exits.
@@ -1151,6 +1155,8 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             helper_agent_timeout: DEFAULT_HELPER_AGENT_TIMEOUT,
             helper_agent_worker: None,
             last_tickets_updated_label: None,
+            host_wake: None,
+            pty_attachment_epoch: 0,
         };
         runtime.sync_helper_agent_badge();
         Ok(runtime)
@@ -1515,8 +1521,10 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         );
         let _ = self.sync_live_session_statuses(0);
         self.apply_ptyd_link_states();
+        self.pty_attachment_epoch = self.pty_attachment_epoch.wrapping_add(1);
         self.pending_terminal_dirty = true;
         self.pending_session_status_dirty = true;
+        self.notify_host_wake();
     }
 
     /// Recomputes live per-session PTY statuses (`Running`/`Idle`/`NeedsAttention`/`Error`)
@@ -1845,6 +1853,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         match self.shell.poll_active_terminal() {
             Ok(bytes) => {
                 if self.shell.terminal().is_attached() != was_attached {
+                    self.pty_attachment_epoch = self.pty_attachment_epoch.wrapping_add(1);
                     self.pending_terminal_dirty = true;
                     self.pending_session_status_dirty = true;
                 }
@@ -1857,7 +1866,10 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                     act.pty_error = true;
                     act.needs_attention = false;
                 }
-                if bg > 0 || self.shell.terminal().is_attached() != was_attached {
+                if self.shell.terminal().is_attached() != was_attached {
+                    self.pty_attachment_epoch = self.pty_attachment_epoch.wrapping_add(1);
+                    self.pending_terminal_dirty = true;
+                } else if bg > 0 {
                     self.pending_terminal_dirty = true;
                 }
                 self.pending_session_status_dirty = true;
@@ -1875,8 +1887,12 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         let prev_generation = self.shell.terminal().screen().generation();
         match self.shell.poll_active_terminal() {
             Ok(bytes) => {
+                let attach_changed = self.shell.terminal().is_attached() != was_attached;
+                if attach_changed {
+                    self.pty_attachment_epoch = self.pty_attachment_epoch.wrapping_add(1);
+                }
                 let state_changed = bytes > 0
-                    || self.shell.terminal().is_attached() != was_attached
+                    || attach_changed
                     || self.shell.terminal().screen().generation() != prev_generation;
                 if bytes > 0 {
                     self.pending_background_terminal_bytes =
@@ -1885,6 +1901,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                 if state_changed {
                     self.pending_terminal_dirty = true;
                     self.pending_session_status_dirty = true;
+                    self.notify_host_wake();
                 }
                 let _ = self.sync_live_session_statuses(bytes);
                 Ok(bytes)
@@ -1895,8 +1912,12 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                     act.pty_error = true;
                     act.needs_attention = false;
                 }
+                if self.shell.terminal().is_attached() != was_attached {
+                    self.pty_attachment_epoch = self.pty_attachment_epoch.wrapping_add(1);
+                }
                 self.pending_terminal_dirty = true;
                 self.pending_session_status_dirty = true;
+                self.notify_host_wake();
                 let _ = self.sync_live_session_statuses(0);
                 Err(RenderError::CommandExecution(err.to_string()))
             }
@@ -3728,22 +3749,6 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                 .set_value("mux.buddy_gear", Value::Bool(gear), now);
         }
 
-        if let Some(left_opt) = cfg.get("mux.left_option_as_alt").and_then(Value::as_bool) {
-            let _ = self.shell.settings_mut().set_value(
-                "mux.left_option_as_alt",
-                Value::Bool(left_opt),
-                now,
-            );
-        }
-
-        if let Some(right_opt) = cfg.get("mux.right_option_as_alt").and_then(Value::as_bool) {
-            let _ = self.shell.settings_mut().set_value(
-                "mux.right_option_as_alt",
-                Value::Bool(right_opt),
-                now,
-            );
-        }
-
         if let Some(roaming) = cfg.get("buddy.roaming").and_then(Value::as_bool) {
             let _ = self
                 .shell
@@ -3816,6 +3821,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             self.shell.buddy_installed(),
         );
         self.refresh_caffeine();
+        self.notify_host_wake();
         Ok(self.shell.effective_display_mode())
     }
 
@@ -4153,6 +4159,26 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         Ok(outcome)
     }
 
+    /// Registers a coalesced host wake callback invoked whenever background `owod`, PTY attach,
+    /// or `caffeine` updates mutate runtime state while the window may be parked (`#350`).
+    pub fn set_host_wake_callback(&mut self, callback: Arc<dyn Fn() + Send + Sync>) {
+        self.host_wake = Some(callback);
+    }
+
+    /// Invokes the registered host wake callback, if any.
+    pub fn notify_host_wake(&self) {
+        if let Some(ref cb) = self.host_wake {
+            cb();
+        }
+    }
+
+    /// Monotonic counter incremented on every PTY stream attach or detach so `kqueue` watchers
+    /// detect recycled POSIX FD integers (`#350`).
+    #[must_use]
+    pub const fn pty_attachment_epoch(&self) -> u64 {
+        self.pty_attachment_epoch
+    }
+
     /// Returns raw Unix FDs for all currently attached PTY `socketpair` streams (`#350`).
     #[must_use]
     pub fn attached_pty_fds(&self) -> Vec<i32> {
@@ -4184,7 +4210,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
 
     /// Preserve native key repeat inside terminals and editors. A held shortcut
     /// must not authorize a second session switch, while Kitty `:2` repeat events
-    /// propagate through `shell.set_key_repeat(auto_repeat)`.
+    /// propagate through `SessionControl::AutoRepeat`.
     pub fn inject_window_input(
         &mut self,
         batch: &InjectBatchParams,
@@ -4193,16 +4219,13 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         auto_repeat: bool,
     ) -> Result<ShellInjectOutcome, RenderError> {
         if !auto_repeat {
-            self.shell.set_key_repeat(false);
             return self.inject_in_viewport(batch, width, height);
         }
         let original = std::mem::replace(
             &mut self.shell.session_control,
             crate::shell::SessionControl::AutoRepeat,
         );
-        self.shell.set_key_repeat(true);
         let result = self.inject_in_viewport(batch, width, height);
-        self.shell.set_key_repeat(false);
         self.shell.session_control = original;
         result
     }
@@ -7835,6 +7858,7 @@ fn run_owod_mux_connected_session<T: MuxRenderTarget, C: Clock, B: AudioOutputBa
                             wire_bytes,
                             json!({ "service_id": svc_id, "key": key, "removed": removed }),
                         );
+                        guard.notify_host_wake();
                     }
                 } else if matches!(
                     method.as_str(),
@@ -7901,6 +7925,9 @@ fn run_owod_mux_connected_session<T: MuxRenderTarget, C: Clock, B: AudioOutputBa
                     };
                     match res {
                         Ok(result) => {
+                            if let Ok(guard) = runtime.lock() {
+                                guard.notify_host_wake();
+                            }
                             write_frame(
                                 &mut stream,
                                 &Envelope::ResOk { id, result },

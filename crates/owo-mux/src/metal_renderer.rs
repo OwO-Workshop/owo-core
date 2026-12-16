@@ -806,6 +806,7 @@ fragment float4 undercurl_frag(UndercurlOut in [[stage_in]]) {
         sel_end: NonNull<c_void>,
         sel_present: NonNull<c_void>,
         sel_commit: NonNull<c_void>,
+        sel_wait_scheduled: NonNull<c_void>,
         sel_wait: NonNull<c_void>,
         sel_status: NonNull<c_void>,
         sel_error: NonNull<c_void>,
@@ -813,6 +814,7 @@ fragment float4 undercurl_frag(UndercurlOut in [[stage_in]]) {
         sel_gpu_end: NonNull<c_void>,
         sel_next_drawable: NonNull<c_void>,
         sel_drawable_texture: NonNull<c_void>,
+        sel_drawable_present: NonNull<c_void>,
         sel_new_buf_len: NonNull<c_void>,
         sel_buf_contents: NonNull<c_void>,
         sel_replace_region: NonNull<c_void>,
@@ -851,6 +853,7 @@ fragment float4 undercurl_frag(UndercurlOut in [[stage_in]]) {
                 sel_end: get_sel(c"endEncoding")?,
                 sel_present: get_sel(c"presentDrawable:")?,
                 sel_commit: get_sel(c"commit")?,
+                sel_wait_scheduled: get_sel(c"waitUntilScheduled")?,
                 sel_wait: get_sel(c"waitUntilCompleted")?,
                 sel_status: get_sel(c"status")?,
                 sel_error: get_sel(c"error")?,
@@ -858,6 +861,7 @@ fragment float4 undercurl_frag(UndercurlOut in [[stage_in]]) {
                 sel_gpu_end: get_sel(c"GPUEndTime")?,
                 sel_next_drawable: get_sel(c"nextDrawable")?,
                 sel_drawable_texture: get_sel(c"texture")?,
+                sel_drawable_present: get_sel(c"present")?,
                 sel_new_buf_len: get_sel(c"newBufferWithLength:options:")?,
                 sel_buf_contents: get_sel(c"contents")?,
                 sel_replace_region: get_sel(c"replaceRegion:mipmapLevel:withBytes:bytesPerRow:")?,
@@ -2913,13 +2917,24 @@ fragment float4 undercurl_frag(UndercurlOut in [[stage_in]]) {
 
         /// Encodes and presents `scene` directly onto a live `CAMetalLayer` without blocking on
         /// GPU completion (`prepare_scene` -> `nextDrawable` -> encode -> `presentDrawable:` -> `commit`).
-        ///
-        /// Acquiring `nextDrawable` strictly AFTER `prepare_scene` avoids holding a scarce
-        /// CoreAnimation swapchain drawable across CPU CoreText glyph rasterization.
         pub fn present_to_metal_layer(
             &mut self,
             metal_layer: NonNull<c_void>,
             scene: &RenderScene,
+        ) -> Result<bool, RenderError> {
+            self.present_to_metal_layer_with_transaction(metal_layer, scene, false)
+        }
+
+        /// Encodes and presents `scene` onto `metal_layer`, honoring Apple's
+        /// `CAMetalLayer.presentsWithTransaction` contract (`#350`):
+        /// - When `presents_with_transaction` is `true` (live window resize inside a CoreAnimation
+        ///   transaction), commits, waits until scheduled, and calls `-[CAMetalDrawable present]`.
+        /// - When `false` (normal steady state), uses non-blocking `presentDrawable:` + `commit`.
+        pub fn present_to_metal_layer_with_transaction(
+            &mut self,
+            metal_layer: NonNull<c_void>,
+            scene: &RenderScene,
+            presents_with_transaction: bool,
         ) -> Result<bool, RenderError> {
             let (phys_w, phys_h) = scene.physical_dimensions()?;
             let _pool = AutoreleasePool::push();
@@ -2990,10 +3005,21 @@ fragment float4 undercurl_frag(UndercurlOut in [[stage_in]]) {
                     .push_back((self.frame_seq, retained_cmd));
             }
 
-            // SAFETY: Schedules async presentation and non-blocking GPU submission.
-            unsafe {
-                msg_send!(cmd_buf, self.selectors.sel_present, (drawable, NonNull<c_void>) => ());
-                msg_send!(cmd_buf, self.selectors.sel_commit => ());
+            if presents_with_transaction {
+                // SAFETY: Apple `CAMetalLayer.presentsWithTransaction = YES` requires committing,
+                // waiting until scheduled, and presenting the drawable synchronously in the
+                // active CoreAnimation transaction (never `presentDrawable:`).
+                unsafe {
+                    msg_send!(cmd_buf, self.selectors.sel_commit => ());
+                    msg_send!(cmd_buf, self.selectors.sel_wait_scheduled => ());
+                    msg_send!(drawable, self.selectors.sel_drawable_present => ());
+                }
+            } else {
+                // SAFETY: Schedules async presentation and non-blocking GPU submission.
+                unsafe {
+                    msg_send!(cmd_buf, self.selectors.sel_present, (drawable, NonNull<c_void>) => ());
+                    msg_send!(cmd_buf, self.selectors.sel_commit => ());
+                }
             }
 
             Ok(true)
