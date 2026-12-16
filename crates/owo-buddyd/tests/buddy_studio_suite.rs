@@ -2,18 +2,20 @@
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
-use std::os::unix::net::UnixStream;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use owo_buddyd::studio::{
-    render_pixel_head_template_rgba, BuddyStatusBarPresentation, BuddyStudioLayout,
-    BuddyStudioTab, BuddyStudioViewModel, OwodStudioClient, StudioControlTransport,
-    BUDDY_APP_BUNDLE_NAME, WINDOW_LEVEL_FLOATING, WINDOW_LEVEL_NORMAL,
+    effective_display_mode, render_pixel_head_template_rgba, step_studio_sync,
+    BuddyStatusBarPresentation, BuddyStudioLayout, BuddyStudioTab, BuddyStudioViewModel,
+    OwodStudioClient, StudioConnectionState, StudioControlTransport, StudioSyncOutcome,
+    BUDDY_APP_BUNDLE_NAME, DEFAULT_DISPLAY_MODE, STUDIO_POLL_TIMEOUT, WINDOW_LEVEL_FLOATING,
+    WINDOW_LEVEL_NORMAL,
 };
 use owo_buddyd::{
     run_owod_service_loop, BrainKind, BuddyService, BuddyServiceConfig, CareAction,
@@ -494,5 +496,302 @@ fn package_buddy_app_script_check_and_binary_bundle() -> Result<(), Box<dyn std:
         "bundled AppIcon.icns must start with icns header"
     );
 
+    Ok(())
+}
+
+#[test]
+fn studio_quit_button_layout_and_disconnected_state_invariants(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let layout = BuddyStudioLayout::default();
+    let rail = layout.left_rail();
+    let navs = layout.nav_items();
+    let pet = layout.dock_pet_button();
+    let reload = layout.dock_reload_button();
+    let quit = layout.dock_quit_button();
+
+    // Quit button fits strictly inside the left rail and does not overlap nav or sibling dock buttons.
+    assert!(quit.x >= rail.x && quit.x + quit.width <= rail.x + rail.width);
+    assert!(quit.y >= rail.y && quit.y + quit.height <= rail.y + rail.height);
+    assert!(navs[2].y + navs[2].height < pet.y);
+    assert!(pet.y + pet.height < reload.y);
+    assert!(reload.y + reload.height < quit.y);
+
+    let mut vm = BuddyStudioViewModel::new("~/.owo/buddy".to_owned());
+    assert_eq!(vm.connection_state, StudioConnectionState::Connecting);
+    assert_eq!(
+        vm.status_bar_presentation().rescue_menu_titles()[3],
+        "Quit OwO Buddy"
+    );
+    assert!(vm.status_bar_presentation().tooltip().contains("Connecting"));
+
+    // Polling an unreachable socket transitions cleanly to Disconnected and surfaces the error
+    // instead of falling back to misleading `clean-studio` display.
+    let missing_sock = PathBuf::from("/tmp").join(format!(
+        "ob-missing-{}-{}.sock",
+        std::process::id(),
+        TEST_SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let dead_transport = OwodStudioClient::with_timeout(missing_sock, STUDIO_POLL_TIMEOUT);
+    let outcome = step_studio_sync(&dead_transport, || false);
+    assert!(
+        matches!(outcome, StudioSyncOutcome::Disconnected(_)),
+        "expected Disconnected outcome on missing socket, got {outcome:?}"
+    );
+    assert!(!vm.apply_sync_outcome(outcome));
+    assert_eq!(vm.connection_state, StudioConnectionState::Disconnected);
+    assert!(!vm.snapshot.connected);
+    assert!(vm.last_error.is_some());
+    assert_eq!(
+        vm.status_bar_presentation().tooltip(),
+        "OwO Buddy — Disconnected from owod"
+    );
+    assert_eq!(vm.status_badge_text(), "Disconnected from owod");
+    assert!(!vm.header_feedback_text().contains("Synced via owod"));
+    assert!(!vm.display_biome_label().contains("clean-studio"));
+    assert!(vm.display_biome_label().contains("Disconnected"));
+    assert!(vm.display_mode_label().contains("Disconnected"));
+
+    // Switching tabs while disconnected preserves the error banner instead of clearing it.
+    vm.select_tab(BuddyStudioTab::Settings);
+    assert!(vm.last_error.is_some());
+
+    // Quit works cleanly while disconnected without touching transport.
+    assert!(!vm.quit_requested);
+    vm.request_quit();
+    assert!(vm.quit_requested);
+    Ok(())
+}
+
+#[test]
+fn studio_sync_reconnects_after_owod_restart_and_updates_when_closed(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let tmp = TempDir::new("reconnect")?;
+    fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o700))?;
+    let hub_root = tmp.path().join("hub");
+    fs::create_dir_all(&hub_root)?;
+    let buddy_root = tmp.path().join("buddy");
+    write_test_buddy_pack(&buddy_root, "pincer", "Pincer")?;
+
+    let socket_path = tmp.path().join("owod.sock");
+    let transport = OwodStudioClient::with_timeout(socket_path.clone(), Duration::from_secs(2));
+    let mut vm = BuddyStudioViewModel::new(buddy_root.to_string_lossy().into_owned());
+    assert!(!vm.is_visible, "popover starts closed");
+
+    // 1. Start owod #1 with display.mode = "fun" and BuddyService #1.
+    let hub1 = MicrokernelHub::open(HubConfig::in_dir(&hub_root))?;
+    let mut server1 = HubServer::bind(&socket_path, hub1)?;
+    {
+        let mut admin = connect_inspector(&socket_path)?;
+        let mut set_map = Map::new();
+        set_map.insert(
+            "entries".into(),
+            json!([
+                { "key": "display.mode", "value": "fun" },
+                { "key": "display.biome", "value": "pixel-biome" },
+                { "key": "buddy.enabled", "value": true }
+            ]),
+        );
+        let _ = admin.call("config.set", set_map)?;
+    }
+
+    let spawn_count = Arc::new(AtomicUsize::new(0));
+    let spawn_service = |sock: &Path, root: &Path, counter: &Arc<AtomicUsize>| {
+        counter.fetch_add(1, Ordering::AcqRel);
+        let mut svc_cfg = BuddyServiceConfig::new(root.to_path_buf());
+        svc_cfg.display_mode = "fun".to_owned();
+        svc_cfg.buddy_enabled = true;
+        svc_cfg.active_buddy_id = Some("pincer".to_owned());
+        let (svc, _) = match BuddyService::new_manual(svc_cfg, Arc::new(UptimeClock::new())) {
+            Ok(pair) => pair,
+            Err(_) => return None,
+        };
+        let shared = Arc::new(Mutex::new(svc));
+        let stop = Arc::new(AtomicBool::new(false));
+        let s = sock.to_path_buf();
+        let st = Arc::clone(&stop);
+        let handle = thread::spawn(move || {
+            let _ = run_owod_service_loop(&s, shared, st);
+        });
+        let probe = OwodStudioClient::with_timeout(sock.to_path_buf(), Duration::from_secs(2));
+        for _ in 0..80 {
+            if probe.is_buddy_registered().unwrap_or(false) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        Some((stop, handle))
+    };
+
+    let mut worker1: Option<(Arc<AtomicBool>, thread::JoinHandle<()>)> = None;
+    let outcome1 = step_studio_sync(&transport, || {
+        worker1 = spawn_service(&socket_path, &buddy_root, &spawn_count);
+        worker1.is_some()
+    });
+    assert!(
+        matches!(outcome1, StudioSyncOutcome::Connected(_)),
+        "expected Connected on initial owod, got {outcome1:?}"
+    );
+    assert_eq!(spawn_count.load(Ordering::Acquire), 1);
+    assert!(!vm.apply_sync_outcome(outcome1));
+    assert_eq!(vm.connection_state, StudioConnectionState::Connected);
+    // Menu-bar tooltip reflects live Buddy state even while popover remains closed (`!vm.is_visible`).
+    assert!(vm.status_bar_presentation().tooltip().contains("Pincer"));
+    assert!(vm.display_biome_label().contains("pixel-biome"));
+
+    // 2. Stop owod #1 + BuddyService #1 -> sync reports Disconnected and surfaces error.
+    if let Some((stop, handle)) = worker1.take() {
+        stop.store(true, Ordering::Release);
+        let _ = handle.join();
+    }
+    server1.stop();
+    let _ = fs::remove_file(&socket_path);
+
+    let outcome_down = step_studio_sync(&transport, || {
+        spawn_count.fetch_add(1, Ordering::AcqRel);
+        false
+    });
+    assert!(
+        matches!(outcome_down, StudioSyncOutcome::Disconnected(_)),
+        "expected Disconnected after owod stop, got {outcome_down:?}"
+    );
+    assert!(!vm.apply_sync_outcome(outcome_down));
+    assert_eq!(vm.connection_state, StudioConnectionState::Disconnected);
+    assert_eq!(
+        vm.status_bar_presentation().tooltip(),
+        "OwO Buddy — Disconnected from owod"
+    );
+    assert!(!vm.display_biome_label().contains("clean-studio"));
+
+    // 3. Restart owod #2 on the same socket -> if embedded service spawn fails/aborts,
+    // `step_studio_sync` returns Disconnected without calling `fetch_snapshot`.
+    let hub2 = MicrokernelHub::open(HubConfig::in_dir(&hub_root))?;
+    let mut server2 = HubServer::bind(&socket_path, hub2)?;
+    let aborted = step_studio_sync(&transport, || false);
+    assert!(
+        matches!(aborted, StudioSyncOutcome::Disconnected(ref msg) if msg.contains("not yet registered")),
+        "expected Disconnected when ensure_embedded_service returns false, got {aborted:?}"
+    );
+
+    // Next poll spawns embedded BuddyService and recovers cleanly to Connected.
+    let mut worker2: Option<(Arc<AtomicBool>, thread::JoinHandle<()>)> = None;
+    let outcome2 = step_studio_sync(&transport, || {
+        worker2 = spawn_service(&socket_path, &buddy_root, &spawn_count);
+        worker2.is_some()
+    });
+    assert!(
+        matches!(outcome2, StudioSyncOutcome::Connected(_)),
+        "expected clean reconnect after owod restart, got {outcome2:?}"
+    );
+    assert_eq!(spawn_count.load(Ordering::Acquire), 2);
+    assert!(!vm.apply_sync_outcome(outcome2));
+    assert_eq!(vm.connection_state, StudioConnectionState::Connected);
+    assert!(vm.last_error.is_none());
+    assert!(vm.status_bar_presentation().tooltip().contains("Pincer"));
+
+    if let Some((stop, handle)) = worker2.take() {
+        stop.store(true, Ordering::Release);
+        let _ = handle.join();
+    }
+    server2.stop();
+    Ok(())
+}
+
+#[test]
+fn studio_unset_display_mode_matches_schema_default_boring_and_exits(
+) -> Result<(), Box<dyn std::error::Error>> {
+    assert_eq!(DEFAULT_DISPLAY_MODE, "boring");
+    assert_eq!(effective_display_mode(None), "boring");
+    assert_eq!(effective_display_mode(Some("fun")), "fun");
+    assert_eq!(effective_display_mode(Some("boring")), "boring");
+
+    let tmp = TempDir::new("unset-mode")?;
+    fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o700))?;
+    let hub_root = tmp.path().join("hub");
+    fs::create_dir_all(&hub_root)?;
+    let socket_path = tmp.path().join("owod.sock");
+
+    // Start fresh owod with NO `display.mode` persisted in config_kv.
+    let hub = MicrokernelHub::open(HubConfig::in_dir(&hub_root))?;
+    let mut server = HubServer::bind(&socket_path, hub)?;
+
+    let transport = OwodStudioClient::with_timeout(socket_path.clone(), Duration::from_secs(2));
+    assert_eq!(
+        transport.read_display_mode()?,
+        None,
+        "fresh owod has no persisted display.mode row"
+    );
+
+    let mut spawned = false;
+    let outcome = step_studio_sync(&transport, || {
+        spawned = true;
+        true
+    });
+    assert_eq!(
+        outcome,
+        StudioSyncOutcome::BoringExit,
+        "unset display.mode must resolve to schema default 'boring' and trigger BoringExit"
+    );
+    assert!(
+        !spawned,
+        "unset display.mode (boring) must not spawn embedded BuddyService"
+    );
+
+    let mut vm = BuddyStudioViewModel::new("~/.owo/buddy".to_owned());
+    assert!(vm.apply_sync_outcome(outcome));
+    assert!(vm.quit_requested);
+
+    // Real `owo-buddy-app` binary against live owod with unset display.mode self-exits 0
+    // with zero disk footprint.
+    let app_bin = env!("CARGO_BIN_EXE_owo-buddy-app");
+    let unused_root = tmp.path().join("unused-buddy-root");
+    let out = Command::new(app_bin)
+        .args([
+            "--socket",
+            &socket_path.to_string_lossy(),
+            "--buddy-root",
+            &unused_root.to_string_lossy(),
+        ])
+        .output()?;
+    assert!(
+        out.status.success(),
+        "owo-buddy-app should self-exit cleanly on unset (default boring) display.mode: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        !unused_root.exists(),
+        "unset (default boring) display.mode must leave zero disk footprint"
+    );
+
+    server.stop();
+    Ok(())
+}
+
+#[test]
+fn studio_poll_timeout_is_bounded_on_hung_socket() -> Result<(), Box<dyn std::error::Error>> {
+    let tmp = TempDir::new("hung-sock")?;
+    fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o700))?;
+    let sock_path = tmp.path().join("hung.sock");
+    let listener = UnixListener::bind(&sock_path)?;
+    fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600))?;
+
+    // Accept one connection and hold it open without replying so the client hits its read timeout.
+    let accept_thread = thread::spawn(move || {
+        if let Ok((_conn, _)) = listener.accept() {
+            thread::sleep(Duration::from_millis(1_500));
+        }
+    });
+
+    let client = OwodStudioClient::with_timeout(sock_path, Duration::from_millis(200));
+    let started = Instant::now();
+    let res = client.read_display_mode();
+    let elapsed = started.elapsed();
+
+    assert!(res.is_err(), "expected timeout error on hung socket");
+    assert!(
+        elapsed < Duration::from_millis(1_200),
+        "poll timeout should stay bounded well below 3s, took {elapsed:?}"
+    );
+
+    let _ = accept_thread.join();
     Ok(())
 }

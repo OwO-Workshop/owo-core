@@ -149,24 +149,31 @@ impl SpawnedProcess {
     }
 }
 
-/// Environment variable gating live `/bin/launchctl` calls in `SystemComponentLauncher` (#309, #343).
+/// Environment variable gating live host `/bin/launchctl` and LaunchServices `/usr/bin/open`
+/// calls in `SystemComponentLauncher` (#309, #343, #376).
 const OWO_LAUNCHCTL_ENV: &str = "OWO_LAUNCHCTL";
 
 /// Validates the `OWO_LAUNCHCTL` policy env var fail-closed.
 ///
-/// Unset or empty allows live `/bin/launchctl`; `"forbid"` or any unrecognized value refuses.
-fn check_launchctl_env(launchctl_env: Option<&OsStr>) -> Result<(), String> {
-    match launchctl_env {
-        None => Ok(()),
-        Some(val) if val.is_empty() => Ok(()),
-        Some(val) if val == OsStr::new("forbid") => Err(format!(
-            "refusing launchd operation: {OWO_LAUNCHCTL_ENV}=forbid is set"
-        )),
-        Some(other) => Err(format!(
-            "refusing launchd operation: unsupported {OWO_LAUNCHCTL_ENV} value '{}' (expected unset/empty or 'forbid')",
+/// Unset or empty allows live `/bin/launchctl` and `/usr/bin/open` LaunchServices launches;
+/// `"forbid"` or any unrecognized value refuses.
+fn check_launchctl_env(launchctl_env: Option<&OsStr>) -> Result<(), LaunchFailure> {
+    let message = match launchctl_env {
+        None => return Ok(()),
+        Some(val) if val.is_empty() => return Ok(()),
+        Some(val) if val == OsStr::new("forbid") => format!(
+            "refusing host launchd/LaunchServices operation: {OWO_LAUNCHCTL_ENV}=forbid is set"
+        ),
+        Some(other) => format!(
+            "refusing host launchd/LaunchServices operation: unsupported {OWO_LAUNCHCTL_ENV} value '{}' (expected unset/empty or 'forbid')",
             other.to_string_lossy()
-        )),
-    }
+        ),
+    };
+    Err(LaunchFailure {
+        message,
+        stderr_tail: None,
+        recovery_cmd: format!("unset {OWO_LAUNCHCTL_ENV} or inject a mock launcher"),
+    })
 }
 
 /// Production [`ComponentLauncher`] dispatching `.app` bundles via `/usr/bin/open -g -a`,
@@ -285,6 +292,9 @@ impl SystemComponentLauncher {
         socket_path: Option<&Path>,
         launchctl_env: Option<&OsStr>,
     ) -> Result<LaunchOutcome, LaunchFailure> {
+        if spec.app_bundle_path.is_some() || spec.bundle_name.is_some() {
+            check_launchctl_env(launchctl_env)?;
+        }
         if let Some(bundle_path) = spec.resolved_bundle_path() {
             verify_launch_bundle(&bundle_path).map_err(|msg| LaunchFailure {
                 message: msg,
@@ -322,11 +332,7 @@ impl SystemComponentLauncher {
         }
 
         if let Some(ref label) = spec.label {
-            check_launchctl_env(launchctl_env).map_err(|message| LaunchFailure {
-                message,
-                stderr_tail: None,
-                recovery_cmd: format!("unset {OWO_LAUNCHCTL_ENV} or inject a mock launcher"),
-            })?;
+            check_launchctl_env(launchctl_env)?;
             // SAFETY: `geteuid()` is thread-safe and infallible.
             let uid = unsafe { libc::geteuid() };
             let target = format!("gui/{uid}/{label}");
@@ -400,11 +406,7 @@ impl SystemComponentLauncher {
         }
 
         if let Some(label) = spec.and_then(|s| s.label.as_deref()) {
-            check_launchctl_env(launchctl_env).map_err(|message| LaunchFailure {
-                message,
-                stderr_tail: None,
-                recovery_cmd: format!("unset {OWO_LAUNCHCTL_ENV} or inject a mock launcher"),
-            })?;
+            check_launchctl_env(launchctl_env)?;
             // SAFETY: `geteuid()` is thread-safe and infallible.
             let uid = unsafe { libc::geteuid() };
             let target = format!("gui/{uid}/{label}");
@@ -6835,6 +6837,7 @@ mod tests {
         assert!(forbid_err.is_err());
         assert!(forbid_err
             .err()
+            .map(|f| f.message)
             .unwrap_or_default()
             .contains("OWO_LAUNCHCTL=forbid"));
         assert!(check_launchctl_env(Some(OsStr::new("bogus"))).is_err());
@@ -6883,5 +6886,81 @@ mod tests {
             matches!(&bogus_res, Err(f) if f.message.contains("unsupported OWO_LAUNCHCTL")),
             "expected unrecognized OWO_LAUNCHCTL value to fail closed, got {bogus_res:?}"
         );
+    }
+
+    #[test]
+    fn system_launcher_forbids_app_bundle_launch_under_forbid_env() {
+        let launcher = SystemComponentLauncher::new();
+        let fake_root = PathBuf::from("/tmp").join(format!(
+            "owo-forbid-bundle-test-{}",
+            std::process::id()
+        ));
+        let fake_bundle = fake_root.join("OwO Fake.app");
+        let _ = fs::remove_dir_all(&fake_root);
+        let created = fs::create_dir_all(&fake_bundle);
+        assert!(created.is_ok(), "create temp fake .app dir: {created:?}");
+
+        let explicit_bundle_spec = ComponentLaunchSpec {
+            label: None,
+            bin_rel: None,
+            executable_rel: None,
+            bundle_name: Some("OwO Fake.app".to_owned()),
+            args: Vec::new(),
+            env: BTreeMap::new(),
+            keep_alive: false,
+            run_at_load: false,
+            on_demand: true,
+            owning_root: fake_bundle.clone(),
+            app_bundle_path: Some(fake_bundle.clone()),
+        };
+
+        let forbid_res = launcher.start_component_with_launchctl_env(
+            "buddy",
+            &explicit_bundle_spec,
+            None,
+            Some(OsStr::new("forbid")),
+        );
+        assert!(
+            matches!(&forbid_res, Err(f) if f.message.contains("OWO_LAUNCHCTL=forbid")),
+            "expected OWO_LAUNCHCTL=forbid to block .app LaunchServices launch, got {forbid_res:?}"
+        );
+
+        let bogus_res = launcher.start_component_with_launchctl_env(
+            "buddy",
+            &explicit_bundle_spec,
+            None,
+            Some(OsStr::new("bogus")),
+        );
+        assert!(
+            matches!(&bogus_res, Err(f) if f.message.contains("unsupported OWO_LAUNCHCTL")),
+            "expected unrecognized OWO_LAUNCHCTL value to fail closed on .app launch, got {bogus_res:?}"
+        );
+
+        // Also fail closed on `bundle_name`-only specs before touching host `/Applications`.
+        let named_bundle_spec = ComponentLaunchSpec {
+            label: None,
+            bin_rel: None,
+            executable_rel: None,
+            bundle_name: Some("OwO Buddy.app".to_owned()),
+            args: Vec::new(),
+            env: BTreeMap::new(),
+            keep_alive: false,
+            run_at_load: false,
+            on_demand: true,
+            owning_root: PathBuf::from("/tmp"),
+            app_bundle_path: None,
+        };
+        let named_forbid = launcher.start_component_with_launchctl_env(
+            "buddy",
+            &named_bundle_spec,
+            None,
+            Some(OsStr::new("forbid")),
+        );
+        assert!(
+            matches!(&named_forbid, Err(f) if f.message.contains("OWO_LAUNCHCTL=forbid")),
+            "expected OWO_LAUNCHCTL=forbid to block bundle_name launch, got {named_forbid:?}"
+        );
+
+        let _ = fs::remove_dir_all(&fake_root);
     }
 }
