@@ -230,3 +230,87 @@ pub(super) fn status() -> Result {
 pub(super) fn refresh() -> Result {
     replay(true)
 }
+
+pub(super) fn git_workspace_auto_primes_once_and_wakes_host() -> Result {
+    use std::sync::atomic::AtomicUsize;
+
+    let root = std::env::temp_dir().join(format!("wp-autoprime-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    fs::DirBuilder::new().mode(0o700).create(&root)?;
+    let repo = root.join("git-repo");
+    fs::create_dir_all(repo.join(".git"))?;
+
+    let socket = root.join("owod.sock");
+    let _server = HubServer::bind(&socket, MicrokernelHub::open(HubConfig::in_dir(&root))?)?;
+    let (store, _) = AuthStore::open(&root.join("auth.db"))?;
+    let mut owner = AuthService::new(store, MemoryKeychainBackend::new(), AuthConfig::default());
+    let helper = root.join("probe");
+    let marker = root.join("calls");
+    fs::write(
+        &helper,
+        format!(
+            "#!/bin/sh\nset -eu\necho called >> '{}'\necho '{{\"issues\":[{{\"number\":375,\"title\":\"Auto-primed ticket\",\"state\":\"OPEN\"}}],\"profiles\":[{{\"provider\":\"gh\",\"profile\":\"demo\",\"status\":\"fresh\"}}],\"quota\":null}}'\n",
+            marker.display()
+        ),
+    )?;
+    fs::set_permissions(&helper, fs::Permissions::from_mode(0o700))?;
+    owner.set_workspace_helper(helper, Duration::from_millis(1400));
+    let mut daemon = AuthDaemon::connect(&socket, LIMIT, owner)?;
+    let stop = Arc::new(AtomicBool::new(false));
+    let signal = stop.clone();
+    let auth = thread::spawn(move || daemon.run_until(&signal));
+
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let mut rt = MuxRuntime::new_live(
+        UptimeClock::new(),
+        MetalOffscreenTarget::new()?,
+        MockAudioBackend::new(),
+        false,
+        Some(repo),
+    )?
+    .with_owo_home(root.clone());
+    let wakes_cb = wakes.clone();
+    rt.set_host_wake_callback(Arc::new(move || {
+        wakes_cb.fetch_add(1, Ordering::SeqCst);
+    }));
+    let mux = Arc::new(Mutex::new(rt));
+    let bridge = {
+        let signal = stop.clone();
+        let runtime = mux.clone();
+        let path = socket.clone();
+        thread::spawn(move || run_owod_mux_loop(&path, runtime, signal))
+    };
+
+    let result = (|| -> Result {
+        // Without pressing ⌘R, entering a git workspace auto-primes once and wakes the host loop.
+        until(|| {
+            let guard = mux.lock().map_err(|_| "Mux lock")?;
+            Ok(guard
+                .shell()
+                .right_panel()
+                .tickets
+                .first()
+                .is_some_and(|t| t.title == "Auto-primed ticket"))
+        })?;
+        assert!(
+            wakes.load(Ordering::SeqCst) > 0,
+            "Workspace reply must wake the host loop"
+        );
+        thread::sleep(Duration::from_millis(350));
+        let calls = fs::read_to_string(&marker)?.lines().count();
+        assert_eq!(
+            calls, 1,
+            "auto-prime must be throttled/deduped to a single probe"
+        );
+        Ok(())
+    })();
+
+    stop.store(true, Ordering::SeqCst);
+    bridge
+        .join()
+        .map_err(|_| "bridge panic")?
+        .map_err(|e| e.to_string())?;
+    auth.join().map_err(|_| "daemon panic")??;
+    let _ = fs::remove_dir_all(&root);
+    result
+}

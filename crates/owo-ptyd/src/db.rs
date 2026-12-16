@@ -1748,6 +1748,42 @@ impl PtydStore {
             .ok_or_else(|| DbError::NotFound(format!("session '{session_id}' not found")))
     }
 
+    /// Updates a session's persisted working directory (`cwd`) in `ptyd.db`.
+    pub fn update_session_cwd(
+        &self,
+        session_id: &str,
+        cwd: &str,
+    ) -> Result<SessionRecord, DbError> {
+        let session_id = validate_non_empty_id(session_id, "session_id")?;
+        if cwd.is_empty()
+            || cwd.len() > 4096
+            || cwd.bytes().any(|b| b < 0x20 || b == 0x7f)
+            || !Path::new(cwd).is_absolute()
+            || Path::new(cwd)
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            return Err(DbError::InvalidInput(
+                "cwd must be a clean absolute directory path".to_owned(),
+            ));
+        }
+        let now_i64 = i64::try_from(now_unix_ms()).unwrap_or(i64::MAX);
+        let updated = self
+            .conn
+            .execute(
+                "UPDATE sessions SET cwd = ?1, updated_ts_ms = ?2 WHERE session_id = ?3",
+                params![cwd, now_i64, session_id],
+            )
+            .map_err(|err| DbError::sqlite("update session cwd", err))?;
+        if updated == 0 {
+            return Err(DbError::NotFound(format!(
+                "session '{session_id}' not found"
+            )));
+        }
+        self.get_session(&session_id)?
+            .ok_or_else(|| DbError::NotFound(format!("session '{session_id}' not found")))
+    }
+
     /// Updates persisted PTY dimensions.
     pub fn update_session_size(
         &self,
@@ -2087,6 +2123,46 @@ mod tests {
         assert_eq!((s1.cols, s1.rows), (132, 42));
         let s2 = store.get_session("s2")?.ok_or("s2 missing")?;
         assert_eq!((s2.cols, s2.rows), (1, 1));
+
+        let _ = fs::remove_dir_all(&base);
+        Ok(())
+    }
+
+    #[test]
+    fn update_session_cwd_persists_and_rejects_invalid_paths(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let base = PathBuf::from(format!("/tmp/oc375-cwd-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base)?;
+        fs::set_permissions(&base, fs::Permissions::from_mode(0o700))?;
+        let (store, _) = PtydStore::open(&base.join("ptyd.db"))?;
+        let _ = store.create_session(&NewSessionRecord {
+            session_id: "s1".to_owned(),
+            title: "s1".to_owned(),
+            folder_id: None,
+            host_id: "local".to_owned(),
+            transport: "local".to_owned(),
+            command: "/bin/sh".to_owned(),
+            cwd: Some("/".to_owned()),
+            cols: 80,
+            rows: 24,
+            provider: None,
+            auth_profile: None,
+            ssh_target: None,
+            program: Some("/bin/sh".to_owned()),
+            args: Some(Vec::new()),
+        })?;
+
+        let updated = store.update_session_cwd("s1", "/tmp")?;
+        assert_eq!(updated.cwd.as_deref(), Some("/tmp"));
+        assert_eq!(
+            store.get_session("s1")?.and_then(|s| s.cwd).as_deref(),
+            Some("/tmp")
+        );
+
+        assert!(store.update_session_cwd("s1", "relative/path").is_err());
+        assert!(store.update_session_cwd("s1", "/tmp/../etc").is_err());
+        assert!(store.update_session_cwd("missing", "/tmp").is_err());
 
         let _ = fs::remove_dir_all(&base);
         Ok(())

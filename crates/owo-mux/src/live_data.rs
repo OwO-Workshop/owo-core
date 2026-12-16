@@ -2225,7 +2225,7 @@ mod daemon_health_tests {
             Some(fs::canonicalize(&shared_repo)?)
         );
 
-        // Two sessions in the SAME cwd stay isolated on their own session subdirs and exclude global files.
+        // Two sessions in the SAME cwd stay isolated on their own session subdirs while seeing top-level global artifacts.
         use owo_ptyd::artifacts::scan_session_artifacts;
         let a_titles: Vec<String> =
             scan_session_artifacts("sess-a", &shared_sub, Some(&owo_home), 25)
@@ -2235,9 +2235,10 @@ mod daemon_health_tests {
         assert!(a_titles.iter().any(|t| t == "a-home.md"));
         assert!(a_titles.iter().any(|t| t == "a-local.json"));
         assert!(a_titles.iter().any(|t| t == "repo-shared.md"));
+        assert!(a_titles.iter().any(|t| t == "global-unrelated.md"));
         assert!(!a_titles
             .iter()
-            .any(|t| matches!(t.as_str(), "b-home.md" | "b-local.json" | "global-unrelated.md")));
+            .any(|t| matches!(t.as_str(), "b-home.md" | "b-local.json")));
 
         let b_titles: Vec<String> =
             scan_session_artifacts("sess-b", &shared_sub, Some(&owo_home), 25)
@@ -2247,9 +2248,10 @@ mod daemon_health_tests {
         assert!(b_titles.iter().any(|t| t == "b-home.md"));
         assert!(b_titles.iter().any(|t| t == "b-local.json"));
         assert!(b_titles.iter().any(|t| t == "repo-shared.md"));
+        assert!(b_titles.iter().any(|t| t == "global-unrelated.md"));
         assert!(!b_titles
             .iter()
-            .any(|t| matches!(t.as_str(), "a-home.md" | "a-local.json" | "global-unrelated.md")));
+            .any(|t| matches!(t.as_str(), "a-home.md" | "a-local.json")));
 
         let _ = fs::remove_dir_all(&root);
         Ok(())

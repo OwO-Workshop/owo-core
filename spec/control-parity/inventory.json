@@ -128,7 +128,8 @@
         "ptyd.session_rename",
         "ptyd.session_resize",
         "ptyd.session_scrollback",
-        "ptyd.session_send"
+        "ptyd.session_send",
+        "ptyd.session_set_cwd"
       ]
     },
     {

@@ -649,6 +649,13 @@ struct SessionMoveParams {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SessionSetCwdParams {
+    session_id: String,
+    cwd: String,
+}
+
+#[derive(Debug, Deserialize)]
 struct SessionSendParams {
     session_id: String,
     input: String,
@@ -871,6 +878,17 @@ pub fn build_ability_manifest() -> AbilityManifest {
                 schema(
                     &["session_id"],
                     &[("session_id", "string"), ("folder_id", "string")],
+                ),
+            ),
+            cmd(
+                "session_set_cwd",
+                "Update local session CWD",
+                RiskTier::Write,
+                Reversibility::Reversible,
+                true,
+                schema(
+                    &["session_id", "cwd"],
+                    &[("session_id", "string"), ("cwd", "string")],
                 ),
             ),
             cmd(
@@ -1475,6 +1493,47 @@ impl PtydService {
         folder_id: Option<&str>,
     ) -> Result<SessionView, PtydError> {
         let updated = self.store.move_session_to_folder(session_id, folder_id)?;
+        self.session_view(&updated.session_id)
+    }
+
+    /// Updates a local session's current working directory in both `ptyd.db` and `spawn_configs`.
+    pub fn set_session_cwd(
+        &mut self,
+        session_id: &str,
+        cwd: &str,
+    ) -> Result<SessionView, PtydError> {
+        let sid = session_id.trim();
+        let existing = self
+            .store
+            .get_session(sid)?
+            .ok_or_else(|| PtydError::NotFound(format!("session '{sid}' not found")))?;
+        if existing.host_id != RESERVED_HOST_LOCAL {
+            return Err(PtydError::InvalidParams(format!(
+                "session '{sid}' is not local and cannot accept a local cwd"
+            )));
+        }
+        let path = Path::new(cwd);
+        if cwd.is_empty()
+            || cwd.len() > 4096
+            || cwd.bytes().any(|b| b < 0x20 || b == 0x7f)
+            || !path.is_absolute()
+            || path
+                .components()
+                .any(|c| matches!(c, Component::ParentDir))
+        {
+            return Err(PtydError::InvalidParams(
+                "cwd must be a clean absolute directory path".to_owned(),
+            ));
+        }
+        if !std::fs::metadata(path).is_ok_and(|m| m.is_dir()) {
+            return Err(PtydError::InvalidParams(
+                "cwd must refer to an existing local directory".to_owned(),
+            ));
+        }
+        let updated = self.store.update_session_cwd(sid, cwd)?;
+        if let Some(cfg) = self.spawn_configs.get_mut(&updated.session_id) {
+            cfg.cwd = Some(PathBuf::from(cwd));
+        }
         self.session_view(&updated.session_id)
     }
 
@@ -2208,6 +2267,11 @@ impl PtydService {
                     self.move_session_to_folder(&params.session_id, params.folder_id.as_deref())?;
                 to_map(&view)
             }
+            "session_set_cwd" => {
+                let params: SessionSetCwdParams = parse_args(val, action)?;
+                let view = self.set_session_cwd(&params.session_id, &params.cwd)?;
+                to_map(&view)
+            }
             "session_send" => {
                 let params: SessionSendParams = parse_args(val, action)?;
                 let written = self.send_input(&params.session_id, params.input.as_bytes())?;
@@ -2655,9 +2719,12 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
 
 fn mutation_event_topic(action: &str) -> Option<&'static str> {
     match action {
-        "session_create" | "session_rename" | "session_move" | "session_close" | "auth_handoff" => {
-            Some("ptyd.session.changed")
-        }
+        "session_create"
+        | "session_rename"
+        | "session_move"
+        | "session_set_cwd"
+        | "session_close"
+        | "auth_handoff" => Some("ptyd.session.changed"),
         "folder_create" | "folder_rename" | "folder_delete" => Some("ptyd.folder.changed"),
         "box_register" | "box_wake" | "box_probe" | "reconnect" => Some("ptyd.link.changed"),
         _ => None,
