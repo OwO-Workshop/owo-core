@@ -320,7 +320,7 @@ def stop(pid, exe):
 
 
 LAUNCH_ENV_VARS = ('OWO_HOME', 'OWO_CTL_SOCK')
-LAUNCH_DISCOVER_ATTEMPTS = 20
+LAUNCH_DISCOVER_ATTEMPTS = 60
 LAUNCH_DISCOVER_INTERVAL = 0.05
 
 
@@ -345,9 +345,12 @@ def _same_exe(reported, target):
     if reported == str(target_path):
         return True
     rep_path = Path(reported)
-    if not rep_path.is_absolute():
+    if not rep_path.is_absolute() or rep_path.name != target_path.name:
         return False
-    return rep_path.resolve() == target_path.resolve()
+    try:
+        return rep_path.resolve() == target_path.resolve()
+    except (OSError, RuntimeError):
+        return False
 
 
 def _pids_for_exe(exe):
@@ -362,35 +365,43 @@ def _pids_for_exe(exe):
 class _LaunchedApp:
     """Process handle for a macOS .app bundle launched via LaunchServices."""
 
-    def __init__(self, exe, pid, before_pids):
+    def __init__(self, exe, before_pids):
         self._exe = Path(exe)
-        self._pid = pid
+        self._pid = None
         self._before_pids = before_pids
-        self._exited = False
+        self._returncode = None
 
     def _resolve_pid(self):
-        if self._exited:
+        if self._returncode is not None:
             return None
         if self._pid is None:
-            new_pids = _pids_for_exe(self._exe) - self._before_pids
+            try:
+                new_pids = _pids_for_exe(self._exe) - self._before_pids
+            except ERRORS:
+                return None
             if new_pids:
                 self._pid = min(new_pids)
         return self._pid
 
     def _is_alive(self, pid):
         try:
-            comm = query('ps', '-ww', '-p', str(pid), '-o', 'comm=')
+            output = query('ps', '-ww', '-p', str(pid), '-o', 'uid=,comm=')
         except ERRORS:
             return False
-        return _same_exe(comm, self._exe)
+        parts = output.strip().split(None, 1)
+        if len(parts) != 2 or not parts[0].isdigit() or int(parts[0]) != os.getuid():
+            return False
+        return _same_exe(parts[1], self._exe)
 
     def poll(self):
+        if self._returncode is not None:
+            return self._returncode
         pid = self._resolve_pid()
         if pid is None:
             return 1
         if self._is_alive(pid):
             return None
-        self._exited = True
+        self._returncode = 0
         return 0
 
     def terminate(self):
@@ -398,12 +409,12 @@ class _LaunchedApp:
         if pid is None:
             return
         if not self._is_alive(pid):
-            self._exited = True
+            self._returncode = 0
             return
         try:
             os.kill(pid, signal.SIGTERM)
-        except ProcessLookupError:
-            self._exited = True
+        except (ProcessLookupError, PermissionError):
+            self._returncode = 0
 
     def wait(self, timeout=None):
         deadline = None if timeout is None else time.monotonic() + timeout
@@ -436,15 +447,13 @@ def start(exe, flags):
         subprocess.run(_open_command(bundle, flags), cwd=Path.home(),
                        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                        stderr=subprocess.DEVNULL, check=True, timeout=15)
-        pid = None
+        app = _LaunchedApp(exe, before)
         for attempt in range(LAUNCH_DISCOVER_ATTEMPTS):
-            new_pids = _pids_for_exe(exe) - before
-            if new_pids:
-                pid = min(new_pids)
+            if app._resolve_pid() is not None:
                 break
             if attempt + 1 < LAUNCH_DISCOVER_ATTEMPTS:
                 time.sleep(LAUNCH_DISCOVER_INTERVAL)
-        return _LaunchedApp(exe, pid, before)
+        return app
     return subprocess.Popen([exe, *flags], cwd=Path.home(), start_new_session=True,
                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                             stderr=subprocess.DEVNULL)
