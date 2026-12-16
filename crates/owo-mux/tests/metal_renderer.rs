@@ -1217,3 +1217,555 @@ fn cursor_blink_dec_12_and_selection_foreground_contrast() -> TestResult {
     }
     Ok(())
 }
+
+fn b64_encode_test(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = if chunk.len() > 1 { u32::from(chunk[1]) } else { 0 };
+        let b2 = if chunk.len() > 2 { u32::from(chunk[2]) } else { 0 };
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((triple >> 6) & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(triple & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+fn make_gradient_rgba(w: u32, h: u32, alpha: u8) -> Vec<u8> {
+    let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+    for y in 0..h {
+        for x in 0..w {
+            let r = ((x * 255) / w.max(1)) as u8;
+            let g = ((y * 255) / h.max(1)) as u8;
+            let b = 220u8.saturating_sub((((x + y) * 120) / (w + h).max(1)) as u8);
+            rgba.extend_from_slice(&[r, g, b, alpha]);
+        }
+    }
+    rgba
+}
+
+#[test]
+fn kitty_graphics_png_rgba_alpha_crop_zorder_scroll_placeholders_animation_clear_and_parity(
+) -> TestResult {
+    use owo_mux::headless::encode_rgba_png;
+    use owo_mux::palette::PaletteRegistry;
+    use owo_mux::render_target::{RenderedFrame, Z_CHROME_ORNAMENT, Z_MODAL_SCRIM};
+    use owo_mux::terminal_pane::PtyStreamTerminal;
+
+    let theme = PaletteRegistry::new().resolve(DisplayMode::Boring, "slate-dark", "", false);
+    let pane_rect = Rect::new(0.0, 0.0, 640.0, 320.0);
+    let mut term = PtyStreamTerminal::new("kitty-354", 64, 12)?;
+    term.screen_mut().feed_bytes(b"\x1b[2J\x1b[H\x1b[?25l");
+
+    // 1. Hostile file-medium (`t=f`) transmission must be rejected by sandbox.
+    let hostile_path = b64_encode_test(b"/etc/passwd");
+    let hostile_seq = format!("\x1b_Ga=T,f=32,t=f,s=1,v=1,i=99;{hostile_path}\x1b\\");
+    term.screen_mut().feed_bytes(hostile_seq.as_bytes());
+    assert!(
+        term.screen().vt().image_placements().is_empty(),
+        "file-medium Kitty graphics transmission must remain blocked"
+    );
+
+    // 2. Inline PNG (`f=100`) encoded via pure-Rust encoder (48x42 gradient) placed at row 0, col 2.
+    let png_rgba = make_gradient_rgba(48, 42, 255);
+    let png_bytes = encode_rgba_png(48, 42, &png_rgba)?;
+    let b64_png = b64_encode_test(&png_bytes);
+    let cmd_png = format!("\x1b[1;3H\x1b_Ga=T,f=100,i=1,p=1,c=6,r=2,z=5;{b64_png}\x1b\\");
+    term.screen_mut().feed_bytes(cmd_png.as_bytes());
+
+    // 3. Raw RGBA (`f=32`) with semi-transparent alpha (a=128) placed at row 0, col 12.
+    let alpha_rgba = [255u8, 64, 192, 128].repeat(16 * 16);
+    let b64_alpha = b64_encode_test(&alpha_rgba);
+    let cmd_alpha =
+        format!("\x1b[1;13H\x1b_Ga=T,f=32,s=16,v=16,i=2,p=2,c=4,r=2,z=2;{b64_alpha}\x1b\\");
+    term.screen_mut().feed_bytes(cmd_alpha.as_bytes());
+
+    // 4. Raw RGB (`f=24`, 4x4 4-quadrant color block) cropped to bottom-right quadrant (x=2,y=2,w=2,h=2 -> pure blue).
+    let mut quad_rgb = Vec::with_capacity(4 * 4 * 3);
+    for y in 0..4u32 {
+        for x in 0..4u32 {
+            let rgb = match (x >= 2, y >= 2) {
+                (false, false) => [255, 0, 0],
+                (true, false) => [0, 255, 0],
+                (false, true) => [255, 255, 0],
+                (true, true) => [20, 140, 255],
+            };
+            quad_rgb.extend_from_slice(&rgb);
+        }
+    }
+    let b64_quad = b64_encode_test(&quad_rgb);
+    let cmd_crop = format!(
+        "\x1b[1;21H\x1b_Ga=T,f=24,s=4,v=4,x=2,y=2,w=2,h=2,i=3,p=3,c=4,r=2,z=3;{b64_quad}\x1b\\"
+    );
+    term.screen_mut().feed_bytes(cmd_crop.as_bytes());
+
+    // 5. Z-order comparison on row 4:
+    //    - cols 2..8: red image z=-1 (BelowText) with bright white text "BELOW" -> text stays visible!
+    //    - cols 12..18: solid green image z=10 (AboveText) with bright white text "ABOVE" -> image covers text!
+    //    - cols 22..28: yellow image z=-1_100_000_000 (BelowBackground) with explicit blue bg on cols 25..28 ->
+    //      default-bg cols 22..24 show yellow image, explicit-bg cols 25..27 occlude yellow image!
+    let red_px = [220u8, 20, 30, 255].repeat(8 * 8);
+    let green_px = [20u8, 220, 60, 255].repeat(8 * 8);
+    let yellow_px = [240u8, 210, 20, 255].repeat(8 * 8);
+    let cmd_below = format!(
+        "\x1b[5;3H\x1b[38;2;255;255;255mBELOW\x1b[0m\x1b[5;3H\x1b_Ga=T,f=32,s=8,v=8,i=4,p=4,c=6,r=1,z=-1;{}\x1b\\",
+        b64_encode_test(&red_px)
+    );
+    let cmd_above = format!(
+        "\x1b[5;13H\x1b[38;2;255;255;255mABOVE\x1b[0m\x1b[5;13H\x1b_Ga=T,f=32,s=8,v=8,i=5,p=5,c=6,r=1,z=10;{}\x1b\\",
+        b64_encode_test(&green_px)
+    );
+    let cmd_below_bg = format!(
+        "\x1b[5;26H\x1b[48;2;25;45;140m   \x1b[0m\x1b[5;23H\x1b_Ga=T,f=32,s=8,v=8,i=7,p=7,c=6,r=1,z=-1100000000;{}\x1b\\",
+        b64_encode_test(&yellow_px)
+    );
+    term.screen_mut().feed_bytes(cmd_below.as_bytes());
+    term.screen_mut().feed_bytes(cmd_above.as_bytes());
+    term.screen_mut().feed_bytes(cmd_below_bg.as_bytes());
+
+    // 6. Unicode placeholder virtual placement (`U=1`, cyan 8x8 image) on row 7, cols 2..4.
+    let cyan_px = [0u8, 210, 240, 255].repeat(8 * 8);
+    let cmd_virt = format!(
+        "\x1b_Ga=T,U=1,f=32,s=8,v=8,i=6,c=2,r=1;{}\x1b\\\x1b[8;3H\x1b[38;5;6m\u{10EEEE}\u{0305}\u{0305}\u{10EEEE}\u{0305}\u{030D}\x1b[0m",
+        b64_encode_test(&cyan_px)
+    );
+    term.screen_mut().feed_bytes(cmd_virt.as_bytes());
+    // Add crisp captions next to each fixture for visual inspection (never overlapping test cells).
+    term.screen_mut().feed_bytes(
+        b"\x1b[3;3H\x1b[38;2;160;175;195mPNG(f=100) Alpha    Crop(f=24)\x1b[0m\
+          \x1b[6;3H\x1b[38;2;160;175;195mz=-1 Below z=+10 Above z<<0 BelowBg\x1b[0m\
+          \x1b[8;7H\x1b[38;2;160;175;195m<- U+10EEEE Unicode placeholder (U=1)\x1b[0m",
+    );
+
+    // Render full scene in both Metal GPU and CPU SceneRasterTarget at 2x Retina scale.
+    let render_pane = |t: &PtyStreamTerminal,
+                       gpu: &mut MetalSceneRenderer,
+                       cpu: &mut SceneRasterTarget,
+                       with_overlays: bool|
+     -> Result<(RenderScene, RenderedFrame, RenderedFrame), Box<dyn std::error::Error>> {
+        let mut scene = RenderScene::new(
+            640,
+            320,
+            2.0,
+            theme.tokens.bg,
+            "clean-studio",
+            DisplayMode::Boring,
+        );
+        let mut hits = Vec::new();
+        t.append_terminal_scene_with_focus(pane_rect, &theme, true, &mut scene, &mut hits);
+        if with_overlays {
+            // Fun ornament at z=25 and modal scrim at Z_MODAL_SCRIM (40) overlapping top-left image.
+            scene.push_quad(
+                SceneQuad::new(
+                    "fun_ornament_z25",
+                    "ornament",
+                    32.0,
+                    18.0,
+                    12.0,
+                    12.0,
+                    ColorRgba::rgb(255, 220, 0),
+                )
+                .with_z_layer(25),
+            );
+            scene.push_quad(
+                SceneQuad::new(
+                    "modal_scrim_test",
+                    "scrim",
+                    48.0,
+                    18.0,
+                    12.0,
+                    12.0,
+                    ColorRgba::rgba(10, 10, 20, 200),
+                )
+                .with_z_layer(Z_MODAL_SCRIM),
+            );
+            const {
+                assert!(25 > Z_CHROME_ORNAMENT && Z_MODAL_SCRIM > 25);
+            }
+        }
+        let (gpu_frame, _) = gpu.render_to_offscreen_texture(&scene)?;
+        let cpu_frame = cpu.render_frame(&scene)?;
+        Ok((scene, gpu_frame, cpu_frame))
+    };
+
+    let mut gpu = MetalSceneRenderer::new()?;
+    let mut cpu = SceneRasterTarget::new()?;
+    let (scene, gpu_frame, cpu_frame) = render_pane(&term, &mut gpu, &mut cpu, true)?;
+
+    assert!(
+        scene.sprites.len() >= 6,
+        "expected >=6 Kitty graphics sprites in RenderScene, got {}",
+        scene.sprites.len()
+    );
+    // Verify U+10EEEE Unicode placeholder never leaks into SceneText runs.
+    assert!(
+        scene
+            .texts
+            .iter()
+            .all(|t| !t.display_text().contains('\u{10EEEE}')),
+        "U+10EEEE placeholder codepoint must be suppressed from visible text runs"
+    );
+
+    let mad = mean_abs_channel_diff(&gpu_frame.rgba_pixels, &cpu_frame.rgba_pixels);
+    assert!(
+        mad <= 3.0,
+        "Kitty graphics Metal vs CPU parity drifted: MAD={mad:.3}"
+    );
+
+    // Optional proof PNG export for tools/proof/proof.py.
+    if let Ok(path) = std::env::var("OWO_PROOF_KITTY_PNG") {
+        let (_, proof_gpu, _) = render_pane(&term, &mut gpu, &mut cpu, false)?;
+        let png = encode_rgba_png(proof_gpu.width, proof_gpu.height, &proof_gpu.rgba_pixels)?;
+        std::fs::write(path, png)?;
+    }
+
+    // Check pixel fidelity on both Metal and CPU frames:
+    // Grid origin inside pane_rect (0,0,640,320): FRAME_CONTENT_INSET(2) + TERM_PAD_X(16) = 18pt -> 36px @ 2x;
+    // y: FRAME_CONTENT_INSET(2) + TERM_PAD_Y(14) = 16pt -> 32px @ 2x; cell = 16x42px @ 2x.
+    let cell_px_x = |col: u32| 36 + col * 16;
+    let cell_px_y = |row: u32| 32 + row * 42;
+
+    for (label, frame) in [("Metal", &gpu_frame), ("CPU", &cpu_frame)] {
+        // Fun ornament at (32pt..44pt, 18pt..30pt) -> (64..88, 36..60) must sit ABOVE Kitty PNG image!
+        let orn_px = frame.pixel_at(72, 46).ok_or("missing ornament pixel")?;
+        assert!(
+            orn_px.r > 230 && orn_px.g > 200 && orn_px.b < 30,
+            "{label}: z=25 Fun ornament must composite above Kitty image, got {orn_px:?}"
+        );
+        // Modal scrim at (48pt..60pt, 18pt..30pt) -> (96..120, 36..60) must darken image below it!
+        let scrim_px = frame.pixel_at(106, 46).ok_or("missing scrim pixel")?;
+        assert!(
+            scrim_px.r < 90 && scrim_px.g < 90 && scrim_px.b < 90,
+            "{label}: Z_MODAL_SCRIM must composite above Kitty image, got {scrim_px:?}"
+        );
+
+        // Semi-transparent alpha image at col 12..16, row 0..2: pink blended over dark term_bg.
+        let alpha_px = frame
+            .pixel_at(cell_px_x(13) + 4, cell_px_y(0) + 16)
+            .ok_or("missing alpha pixel")?;
+        assert!(
+            alpha_px.r > 100 && alpha_px.r < 210 && alpha_px.b > 80 && alpha_px.b < 180,
+            "{label}: semi-transparent Kitty RGBA must alpha-blend cleanly, got {alpha_px:?}"
+        );
+
+        // Cropped bottom-right quadrant of RGB image at col 20..24: must be pure blue (20, 140, 255).
+        let crop_px = frame
+            .pixel_at(cell_px_x(21) + 4, cell_px_y(0) + 16)
+            .ok_or("missing crop pixel")?;
+        assert!(
+            crop_px.b > 230 && crop_px.r < 40 && crop_px.g > 110 && crop_px.g < 170,
+            "{label}: cropped Kitty RGB quadrant must sample blue (20,140,255), got {crop_px:?}"
+        );
+
+        // BelowText (row 4, col 2..7): red image background + white text strokes visible!
+        let mut white_below = 0usize;
+        let mut red_below = 0usize;
+        for y in cell_px_y(4)..cell_px_y(5) {
+            for x in cell_px_x(2)..cell_px_x(7) {
+                if let Some(px) = frame.pixel_at(x, y) {
+                    if px.r > 200 && px.g > 200 && px.b > 200 {
+                        white_below += 1;
+                    } else if px.r > 180 && px.g < 60 && px.b < 60 {
+                        red_below += 1;
+                    }
+                }
+            }
+        }
+        assert!(
+            white_below > 40 && red_below > 200,
+            "{label}: BelowText placement must show white text ({white_below}) over red image ({red_below})"
+        );
+
+        // AboveText (row 4, col 12..17): solid green image completely covers white text!
+        let mut white_above = 0usize;
+        let mut green_above = 0usize;
+        for y in cell_px_y(4)..cell_px_y(5) {
+            for x in cell_px_x(12)..cell_px_x(17) {
+                if let Some(px) = frame.pixel_at(x, y) {
+                    if px.r > 200 && px.g > 200 && px.b > 200 {
+                        white_above += 1;
+                    } else if px.g > 180 && px.r < 60 && px.b < 90 {
+                        green_above += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            white_above, 0,
+            "{label}: opaque AboveText placement must occlude text underneath"
+        );
+        assert!(
+            green_above > 500,
+            "{label}: opaque AboveText placement must draw green image ({green_above})"
+        );
+
+        // BelowBackground (row 4, col 22..25 default bg shows yellow; col 25..28 explicit blue bg occludes yellow!).
+        let bbg_default = frame
+            .pixel_at(cell_px_x(23) + 4, cell_px_y(4) + 20)
+            .ok_or("missing BelowBackground default-bg pixel")?;
+        assert!(
+            bbg_default.r > 200 && bbg_default.g > 180 && bbg_default.b < 60,
+            "{label}: BelowBackground image must show through default-bg cell, got {bbg_default:?}"
+        );
+        let bbg_occluded = frame
+            .pixel_at(cell_px_x(26) + 4, cell_px_y(4) + 20)
+            .ok_or("missing BelowBackground explicit-bg pixel")?;
+        assert!(
+            bbg_occluded.b > 110 && bbg_occluded.r < 60,
+            "{label}: explicit cell background must occlude BelowBackground image, got {bbg_occluded:?}"
+        );
+
+        // Unicode placeholder virtual placement (row 7, col 2..4): cyan pixels rendered!
+        let mut cyan_virt = 0usize;
+        for y in cell_px_y(7)..cell_px_y(8) {
+            for x in cell_px_x(2)..cell_px_x(4) {
+                if let Some(px) = frame.pixel_at(x, y) {
+                    if px.b > 200 && px.g > 180 && px.r < 40 {
+                        cyan_virt += 1;
+                    }
+                }
+            }
+        }
+        assert!(
+            cyan_virt > 100,
+            "{label}: Unicode placeholder virtual placement must render cyan pixels ({cyan_virt})"
+        );
+    }
+
+    // 6b. Verify cursor & selection highlight remain visible ABOVE an opaque `BelowText` (z=-1) image.
+    {
+        use owo_mux::terminal_pane::TerminalSelection;
+        let mut cursor_term = PtyStreamTerminal::new("kitty-cursor-sel", 40, 8)?;
+        let red_block = [220u8, 20, 30, 255].repeat(8 * 8);
+        let seq = format!(
+            "\x1b[2J\x1b[H\x1b[?25h\x1b[1;1HHELLO\x1b[1;1H\x1b_Ga=T,f=32,s=8,v=8,i=30,c=6,r=1,z=-1;{}\x1b\\\x1b[1;2H",
+            b64_encode_test(&red_block)
+        );
+        cursor_term.screen_mut().feed_bytes(seq.as_bytes());
+        cursor_term.screen_mut().set_selection(TerminalSelection {
+            anchor: (0, 3),
+            focus: (0, 4),
+        });
+        let (cs_scene, cs_gpu, cs_cpu) = render_pane(&cursor_term, &mut gpu, &mut cpu, false)?;
+        let img_z = cs_scene
+            .sprites
+            .iter()
+            .find(|s| s.id.starts_with("kitty_img_30_"))
+            .map(|s| s.z_layer)
+            .ok_or("missing BelowText image 30")?;
+        let cur_z = cs_scene
+            .quads
+            .iter()
+            .find(|q| q.id == "terminal_cursor")
+            .map(|q| q.z_layer)
+            .ok_or("missing terminal_cursor quad")?;
+        let sel_z = cs_scene
+            .quads
+            .iter()
+            .find(|q| q.id == "terminal_sel_0")
+            .map(|q| q.z_layer)
+            .ok_or("missing terminal_sel_0 quad")?;
+        assert!(
+            cur_z > img_z && sel_z > img_z,
+            "cursor (z={cur_z}) and selection (z={sel_z}) must composite above BelowText image (z={img_z})"
+        );
+        for (label, frame) in [("Metal", &cs_gpu), ("CPU", &cs_cpu)] {
+            // Cursor at col 1, row 0 uses theme accent (blueish, NOT pure red image).
+            let cur_px = frame
+                .pixel_at(cell_px_x(1) + 2, cell_px_y(0) + 4)
+                .ok_or("missing cursor pixel")?;
+            assert!(
+                cur_px.b > cur_px.r,
+                "{label}: cursor must remain visible above opaque BelowText Kitty image, got {cur_px:?}"
+            );
+            // Selection at col 4, row 0 blends accent blue over the red image (blue channel elevated).
+            let sel_px = frame
+                .pixel_at(cell_px_x(4) + 2, cell_px_y(0) + 4)
+                .ok_or("missing selection pixel")?;
+            assert!(
+                sel_px.b > 60,
+                "{label}: selection highlight must remain visible above opaque BelowText Kitty image, got {sel_px:?}"
+            );
+        }
+    }
+
+    // 7. Scrolling placement: push newlines so row-0 images scroll upward cleanly and clip at top.
+    let row0_y_before = scene
+        .sprites
+        .iter()
+        .find(|s| s.id.starts_with("kitty_img_1_"))
+        .map(|s| s.y)
+        .ok_or("missing kitty_img_1 sprite before scroll")?;
+    term.screen_mut().feed_bytes(b"\x1b[12;1H\r\n\r\n");
+    let (scrolled_scene, scrolled_gpu, scrolled_cpu) = render_pane(&term, &mut gpu, &mut cpu, false)?;
+    assert!(
+        scrolled_scene.sprites.iter().all(|s| s.y >= 16.0),
+        "all scrolled Kitty sprites must clip inside grid_content_rect"
+    );
+    assert!(
+        !scrolled_scene
+            .sprites
+            .iter()
+            .any(|s| s.id.starts_with("kitty_img_1_") && s.y == row0_y_before),
+        "scrolling terminal output must shift/scroll row-0 Kitty placement off row 0"
+    );
+    let scroll_mad = mean_abs_channel_diff(&scrolled_gpu.rgba_pixels, &scrolled_cpu.rgba_pixels);
+    assert!(
+        scroll_mad <= 3.0,
+        "scrolled Kitty placement parity drifted: MAD={scroll_mad:.3}"
+    );
+
+    // 8. Animation tick advances frame pixels cleanly.
+    let f1 = [255u8, 0, 0, 255].repeat(4 * 4);
+    let f2 = [0u8, 0, 255, 255].repeat(4 * 4);
+    let anim_seq = format!(
+        "\x1b[2;3H\x1b_Ga=T,f=32,s=4,v=4,i=20,c=2,r=1;{}\x1b\\\
+         \x1b_Ga=f,f=32,s=4,v=4,i=20,z=30;{}\x1b\\\
+         \x1b_Ga=a,i=20,s=3,v=1,z=30;\x1b\\",
+        b64_encode_test(&f1),
+        b64_encode_test(&f2)
+    );
+    term.screen_mut().feed_bytes(anim_seq.as_bytes());
+    let gen_before = term
+        .screen()
+        .vt()
+        .image_placements()
+        .iter()
+        .find(|p| p.image_id == 20)
+        .map(|p| p.image_generation)
+        .ok_or("missing animated image 20")?;
+    assert!(term.tick_kitty_animations(0).is_some());
+    assert!(term.tick_kitty_animations(100).is_some());
+    let gen_after = term
+        .screen()
+        .vt()
+        .image_placements()
+        .iter()
+        .find(|p| p.image_id == 20)
+        .map(|p| p.image_generation)
+        .ok_or("missing animated image 20 after tick")?;
+    assert_ne!(
+        gen_before, gen_after,
+        "tick_kitty_animations past frame gap must advance placement image_generation"
+    );
+
+    // 8b. Finite-loop animation (`v=2` = 1 play): advancing onto the final frame returns `None`
+    //     from `tick_kitty_animations` yet must still sync final-frame pixels and bump generation.
+    let fin_seq = format!(
+        "\x1b[2;8H\x1b_Ga=T,f=32,s=4,v=4,i=21,c=2,r=1;{}\x1b\\\
+         \x1b_Ga=f,f=32,s=4,v=4,i=21,z=30;{}\x1b\\\
+         \x1b_Ga=a,i=21,s=3,v=2,z=30;\x1b\\",
+        b64_encode_test(&f1),
+        b64_encode_test(&f2)
+    );
+    term.screen_mut().feed_bytes(fin_seq.as_bytes());
+    let fin_gen0 = term
+        .screen()
+        .vt()
+        .image_placements()
+        .iter()
+        .find(|p| p.image_id == 21)
+        .map(|p| p.image_generation)
+        .ok_or("missing finite-loop animated image 21")?;
+    let screen_gen0 = term.screen().generation();
+    let _ = term.tick_kitty_animations(0);
+    let _ = term.tick_kitty_animations(100);
+    let fin_gen1 = term
+        .screen()
+        .vt()
+        .image_placements()
+        .iter()
+        .find(|p| p.image_id == 21)
+        .map(|p| p.image_generation)
+        .ok_or("missing finite-loop animated image 21 after final tick")?;
+    assert_ne!(
+        fin_gen0, fin_gen1,
+        "finite-loop animation must sync final frame even when animation stops"
+    );
+    assert!(
+        term.screen().generation() > screen_gen0,
+        "finite-loop final frame sync must advance Vt100Screen::generation()"
+    );
+
+    // 9. Alt-screen enter clears visible Kitty placements; exit restores primary placements;
+    //    CSI 2 J + Kitty delete clears all placements cleanly.
+    term.screen_mut().feed_bytes(b"\x1b[?1049h");
+    assert!(
+        term.screen().vt().image_placements().is_empty(),
+        "entering alt screen must clear primary Kitty placements from active viewport"
+    );
+    term.screen_mut().feed_bytes(b"\x1b[?1049l");
+    assert!(
+        !term.screen().vt().image_placements().is_empty(),
+        "exiting alt screen must restore primary Kitty placements"
+    );
+    term.screen_mut().feed_bytes(b"\x1b[2J\x1b_Ga=d,d=A;\x1b\\");
+    assert!(
+        term.screen().vt().image_placements().is_empty(),
+        "ED + Kitty delete-all must clear all image placements"
+    );
+
+    Ok(())
+}
+
+#[test]
+fn kitty_graphics_lru_eviction_enforces_64mib_budget_and_reclaims_cleanly() -> TestResult {
+    use owo_mux::metal_renderer::MAX_GPU_ATLAS_BUDGET_BYTES;
+
+    let mut gpu = MetalSceneRenderer::new()?;
+    let bg = ColorRgba::rgb(12, 14, 20);
+
+    // Stream 14 distinct 1024x1024 RGBA8 Kitty images (4 MiB each = 56 MiB total > 40 MiB dedicated cap).
+    // Fixed atlases = 24 MiB, so total GPU residency must remain strictly <= 64 MiB at every frame.
+    for idx in 0..14u8 {
+        let mut px = vec![0u8; 1024 * 1024 * 4];
+        for (i, chunk) in px.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            chunk[0] = idx.wrapping_mul(17);
+            chunk[1] = (i & 0xff) as u8;
+            chunk[2] = ((i >> 8) & 0xff) as u8;
+            chunk[3] = 255;
+        }
+        let mut scene = RenderScene::new(256, 256, 1.0, bg, "clean-studio", DisplayMode::Boring);
+        scene.push_sprite(
+            SceneSprite::new(
+                format!("big_kitty_{idx}"),
+                Rect::new(0.0, 0.0, 256.0, 256.0),
+                1024,
+                1024,
+                Arc::new(px),
+            )
+            .with_z_layer(Z_PANEL + 2),
+        );
+        let _ = gpu.render_to_offscreen_texture_no_readback(&scene)?;
+        let stats = gpu.stats();
+        assert!(
+            stats.total_gpu_atlas_bytes <= MAX_GPU_ATLAS_BUDGET_BYTES,
+            "frame {idx}: GPU texture cache {} exceeded CHARTER §10.6 64 MiB cap ({MAX_GPU_ATLAS_BUDGET_BYTES})",
+            stats.total_gpu_atlas_bytes
+        );
+    }
+
+    let final_stats = gpu.stats();
+    assert!(
+        final_stats.dedicated_sprite_evictions >= 4,
+        "expected >=4 LRU dedicated texture evictions after streaming 56 MiB, got {}",
+        final_stats.dedicated_sprite_evictions
+    );
+    assert!(
+        final_stats.total_gpu_atlas_bytes <= MAX_GPU_ATLAS_BUDGET_BYTES,
+        "final GPU texture budget {} exceeded 64 MiB cap",
+        final_stats.total_gpu_atlas_bytes
+    );
+    Ok(())
+}

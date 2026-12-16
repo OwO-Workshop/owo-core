@@ -16,6 +16,9 @@
 //!    color-emoji GPU shelf-LRU atlas (4 MiB) with dim/alpha scaling.
 //! 6. `Undercurl`: analytical anti-aliased sine-wave undercurl fragment shader matching CPU parity.
 
+/// Total GPU texture atlas + dedicated sprite/Kitty cache budget (`CHARTER.md` §10.6: `64 MiB`).
+pub const MAX_GPU_ATLAS_BUDGET_BYTES: usize = 64 * 1024 * 1024;
+
 /// Read-only residency and frame telemetry snapshot exposed by [`MetalSceneRenderer`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct MetalRendererStats {
@@ -29,6 +32,9 @@ pub struct MetalRendererStats {
     pub sprite_atlas_entries: usize,
     pub sprite_atlas_resets: u64,
     pub dedicated_sprite_entries: usize,
+    pub dedicated_sprite_bytes: usize,
+    pub dedicated_sprite_evictions: u64,
+    pub total_gpu_atlas_bytes: usize,
     pub last_draw_calls: usize,
     pub last_gpu_ms: Option<f32>,
 }
@@ -61,7 +67,7 @@ mod macos_gpu {
         TextAlign, UndercurlGeometry,
     };
 
-    use super::{MetalRendererStats, OffscreenGpuTimings};
+    use super::{MetalRendererStats, OffscreenGpuTimings, MAX_GPU_ATLAS_BUDGET_BYTES};
 
     /// `MTLPixelFormatR8Unorm` (alpha mask glyph atlas: 2048x2048 = 4 MiB).
     const MTL_PIXEL_FORMAT_R8_UNORM: usize = 10;
@@ -99,8 +105,14 @@ mod macos_gpu {
     const MAX_SPRITE_ATLAS_ENTRIES: usize = 1024;
     /// Sprites larger than this threshold use the bounded dedicated `MTLTexture` LRU instead of the shelf atlas.
     const MAX_SHELF_SPRITE_DIM: u32 = 512;
-    /// Bounded LRU capacity for oversized dedicated sprite textures.
-    const MAX_DEDICATED_SPRITE_TEXTURES: usize = 16;
+    /// Fixed GPU residency of the three persistent shelf atlases (`4 MiB` mono + `4 MiB` color + `16 MiB` sprite = `24 MiB`).
+    const FIXED_GPU_ATLAS_BYTES: usize = (ATLAS_DIM as usize) * (ATLAS_DIM as usize)
+        + (COLOR_ATLAS_DIM as usize) * (COLOR_ATLAS_DIM as usize) * 4
+        + (ATLAS_DIM as usize) * (ATLAS_DIM as usize) * 4;
+    /// Byte ceiling for dedicated `MTLTexture` LRU entries so total GPU cache strictly obeys `CHARTER.md` §10.6 `64 MiB`.
+    const MAX_DEDICATED_SPRITE_BYTES: usize = MAX_GPU_ATLAS_BUDGET_BYTES - FIXED_GPU_ATLAS_BYTES;
+    /// Bounded LRU entry capacity for oversized dedicated sprite/Kitty textures.
+    const MAX_DEDICATED_SPRITE_TEXTURES: usize = 32;
     /// Maximum in-flight command buffers retained for non-blocking `GPUStartTime`/`GPUEndTime` readback.
     const MAX_PENDING_CMD_BUFS: usize = 4;
     /// Triple-buffered per-frame shared `MTLBuffer` ring length.
@@ -1602,23 +1614,28 @@ fragment float4 undercurl_frag(UndercurlOut in [[stage_in]]) {
     struct CachedSpriteTile {
         atlas_x: u32,
         atlas_y: u32,
-        tex_w: u32,
-        tex_h: u32,
     }
 
     struct FastArcSpriteHit {
         weak: Weak<Vec<u8>>,
-        tile: CachedSpriteTile,
+        tex_w: u32,
+        tex_h: u32,
+        resolved: ResolvedSprite,
     }
 
     struct DedicatedSpriteEntry {
         texture: OwnedObjc,
+        byte_len: usize,
         last_used: u64,
+        last_frame: u64,
     }
 
+    #[derive(Debug, Clone, Copy)]
     enum ResolvedSprite {
         Atlas(CachedSpriteTile),
         Dedicated(SpriteContentKey),
+        /// Image exceeds `MAX_DEDICATED_SPRITE_BYTES` and is skipped to enforce `CHARTER.md` §10.6.
+        Oversized,
     }
 
     struct SpriteTextureCache {
@@ -1627,7 +1644,10 @@ fragment float4 undercurl_frag(UndercurlOut in [[stage_in]]) {
         ptr_cache: HashMap<usize, FastArcSpriteHit>,
         content_cache: HashMap<SpriteContentKey, CachedSpriteTile>,
         dedicated: HashMap<SpriteContentKey, DedicatedSpriteEntry>,
-        retired: VecDeque<(u64, OwnedObjc)>,
+        dedicated_bytes: usize,
+        dedicated_evictions: u64,
+        retired: VecDeque<(u64, usize, OwnedObjc)>,
+        retired_dedicated_bytes: usize,
         tick: u64,
         resets: u64,
     }
@@ -1647,14 +1667,31 @@ fragment float4 undercurl_frag(UndercurlOut in [[stage_in]]) {
                 ptr_cache: HashMap::new(),
                 content_cache: HashMap::new(),
                 dedicated: HashMap::new(),
+                dedicated_bytes: 0,
+                dedicated_evictions: 0,
                 retired: VecDeque::new(),
+                retired_dedicated_bytes: 0,
                 tick: 0,
                 resets: 0,
             })
         }
 
         fn reclaim_retired(&mut self, completed_frame: u64) {
-            reclaim_retired_textures(&mut self.retired, completed_frame);
+            while let Some((retire_frame, _, _)) = self.retired.front() {
+                if *retire_frame <= completed_frame {
+                    if let Some((_, bytes, _)) = self.retired.pop_front() {
+                        self.retired_dedicated_bytes =
+                            self.retired_dedicated_bytes.saturating_sub(bytes);
+                    }
+                } else {
+                    break;
+                }
+            }
+        }
+
+        fn live_dedicated_bytes(&self) -> usize {
+            self.dedicated_bytes
+                .saturating_add(self.retired_dedicated_bytes)
         }
 
         fn rotate_atlas(
@@ -1672,8 +1709,9 @@ fragment float4 undercurl_frag(UndercurlOut in [[stage_in]]) {
                 MTL_TEXTURE_USAGE_SHADER_READ,
             )?;
             let old_tex = std::mem::replace(&mut self.atlas, new_tex);
-            self.retired.push_back((current_frame, old_tex));
-            self.ptr_cache.clear();
+            self.retired.push_back((current_frame, 0, old_tex));
+            self.ptr_cache
+                .retain(|_, v| matches!(v.resolved, ResolvedSprite::Dedicated(_)));
             self.content_cache.clear();
             self.packer.reset();
             self.resets = self.resets.saturating_add(1);
@@ -1684,7 +1722,9 @@ fragment float4 undercurl_frag(UndercurlOut in [[stage_in]]) {
             &mut self,
             ptr_key: usize,
             pixels: &Arc<Vec<u8>>,
-            tile: CachedSpriteTile,
+            tex_w: u32,
+            tex_h: u32,
+            resolved: ResolvedSprite,
         ) {
             if self.ptr_cache.len() >= MAX_SPRITE_ATLAS_ENTRIES * 2 {
                 self.ptr_cache.retain(|_, v| v.weak.strong_count() > 0);
@@ -1696,7 +1736,9 @@ fragment float4 undercurl_frag(UndercurlOut in [[stage_in]]) {
                 ptr_key,
                 FastArcSpriteHit {
                     weak: Arc::downgrade(pixels),
-                    tile,
+                    tex_w,
+                    tex_h,
+                    resolved,
                 },
             );
         }
@@ -1713,10 +1755,23 @@ fragment float4 undercurl_frag(UndercurlOut in [[stage_in]]) {
             if let Some(hit) = self.ptr_cache.get(&ptr_key) {
                 if hit.weak.strong_count() > 0
                     && hit.weak.as_ptr() as usize == ptr_key
-                    && hit.tile.tex_w == sprite.tex_w
-                    && hit.tile.tex_h == sprite.tex_h
+                    && hit.tex_w == sprite.tex_w
+                    && hit.tex_h == sprite.tex_h
                 {
-                    return Ok((ResolvedSprite::Atlas(hit.tile), false));
+                    match hit.resolved {
+                        ResolvedSprite::Atlas(tile) => {
+                            return Ok((ResolvedSprite::Atlas(tile), false));
+                        }
+                        ResolvedSprite::Dedicated(key) => {
+                            if let Some(entry) = self.dedicated.get_mut(&key) {
+                                self.tick = self.tick.wrapping_add(1);
+                                entry.last_used = self.tick;
+                                entry.last_frame = current_frame;
+                                return Ok((ResolvedSprite::Dedicated(key), false));
+                            }
+                        }
+                        ResolvedSprite::Oversized => {}
+                    }
                 }
             }
 
@@ -1733,7 +1788,13 @@ fragment float4 undercurl_frag(UndercurlOut in [[stage_in]]) {
 
             if sprite.tex_w <= MAX_SHELF_SPRITE_DIM && sprite.tex_h <= MAX_SHELF_SPRITE_DIM {
                 if let Some(&tile) = self.content_cache.get(&content_key) {
-                    self.insert_ptr_hit(ptr_key, &sprite.rgba_pixels, tile);
+                    self.insert_ptr_hit(
+                        ptr_key,
+                        &sprite.rgba_pixels,
+                        sprite.tex_w,
+                        sprite.tex_h,
+                        ResolvedSprite::Atlas(tile),
+                    );
                     return Ok((ResolvedSprite::Atlas(tile), false));
                 }
 
@@ -1770,35 +1831,68 @@ fragment float4 undercurl_frag(UndercurlOut in [[stage_in]]) {
                     4,
                 );
 
-                let tile = CachedSpriteTile {
-                    atlas_x,
-                    atlas_y,
-                    tex_w: sprite.tex_w,
-                    tex_h: sprite.tex_h,
-                };
+                let tile = CachedSpriteTile { atlas_x, atlas_y };
                 self.content_cache.insert(content_key, tile);
-                self.insert_ptr_hit(ptr_key, &sprite.rgba_pixels, tile);
+                self.insert_ptr_hit(
+                    ptr_key,
+                    &sprite.rgba_pixels,
+                    sprite.tex_w,
+                    sprite.tex_h,
+                    ResolvedSprite::Atlas(tile),
+                );
                 return Ok((ResolvedSprite::Atlas(tile), did_reset));
             }
 
-            // Oversized sprite (>512px): use bounded LRU dedicated `MTLTexture`.
+            // Oversized sprite / large Kitty image (>512px): bounded byte-budget LRU `MTLTexture`.
+            if expected_len > MAX_DEDICATED_SPRITE_BYTES {
+                return Ok((ResolvedSprite::Oversized, false));
+            }
+
             self.tick = self.tick.wrapping_add(1);
             let tick = self.tick;
             if let Some(entry) = self.dedicated.get_mut(&content_key) {
                 entry.last_used = tick;
+                entry.last_frame = current_frame;
+                self.insert_ptr_hit(
+                    ptr_key,
+                    &sprite.rgba_pixels,
+                    sprite.tex_w,
+                    sprite.tex_h,
+                    ResolvedSprite::Dedicated(content_key),
+                );
                 return Ok((ResolvedSprite::Dedicated(content_key), false));
             }
 
-            while self.dedicated.len() >= MAX_DEDICATED_SPRITE_TEXTURES {
+            self.reclaim_retired(completed_frame);
+            while !self.dedicated.is_empty()
+                && (self.dedicated.len() >= MAX_DEDICATED_SPRITE_TEXTURES
+                    || self.live_dedicated_bytes().saturating_add(expected_len)
+                        > MAX_DEDICATED_SPRITE_BYTES)
+            {
+                // Prefer evicting completed-frame entries first so live GPU residency frees immediately.
                 let Some(lru) = self
                     .dedicated
                     .iter()
-                    .min_by_key(|(_, v)| v.last_used)
+                    .min_by_key(|(_, v)| (v.last_frame > completed_frame, v.last_used))
                     .map(|(k, _)| *k)
                 else {
                     break;
                 };
-                self.dedicated.remove(&lru);
+                if let Some(removed) = self.dedicated.remove(&lru) {
+                    self.dedicated_bytes = self.dedicated_bytes.saturating_sub(removed.byte_len);
+                    self.dedicated_evictions = self.dedicated_evictions.saturating_add(1);
+                    if removed.last_frame > completed_frame {
+                        self.retired_dedicated_bytes = self
+                            .retired_dedicated_bytes
+                            .saturating_add(removed.byte_len);
+                        self.retired
+                            .push_back((removed.last_frame, removed.byte_len, removed.texture));
+                    }
+                }
+            }
+            if self.live_dedicated_bytes().saturating_add(expected_len) > MAX_DEDICATED_SPRITE_BYTES
+            {
+                return Ok((ResolvedSprite::Oversized, false));
             }
 
             let tex = create_2d_texture(
@@ -1820,12 +1914,22 @@ fragment float4 undercurl_frag(UndercurlOut in [[stage_in]]) {
                 (sprite.tex_w as usize) * 4,
                 4,
             );
+            self.dedicated_bytes = self.dedicated_bytes.saturating_add(expected_len);
             self.dedicated.insert(
                 content_key,
                 DedicatedSpriteEntry {
                     texture: tex,
+                    byte_len: expected_len,
                     last_used: tick,
+                    last_frame: current_frame,
                 },
+            );
+            self.insert_ptr_hit(
+                ptr_key,
+                &sprite.rgba_pixels,
+                sprite.tex_w,
+                sprite.tex_h,
+                ResolvedSprite::Dedicated(content_key),
             );
             Ok((ResolvedSprite::Dedicated(content_key), false))
         }
@@ -1956,7 +2060,7 @@ fragment float4 undercurl_frag(UndercurlOut in [[stage_in]]) {
         Glows { base: usize, count: usize },
         Quads { base: usize, count: usize },
         AtlasSprites { base: usize, count: usize, tex_idx: usize },
-        DedicatedSprite { base: usize, key: SpriteContentKey },
+        DedicatedSprite { base: usize, tex_idx: usize },
         Texts { base: usize, count: usize, tex_idx: usize },
         ColorTexts { base: usize, count: usize, tex_idx: usize },
         Undercurls { base: usize, count: usize },
@@ -2331,6 +2435,10 @@ fragment float4 undercurl_frag(UndercurlOut in [[stage_in]]) {
                 sprite_atlas_entries: self.sprite_cache.content_cache.len(),
                 sprite_atlas_resets: self.sprite_cache.resets,
                 dedicated_sprite_entries: self.sprite_cache.dedicated.len(),
+                dedicated_sprite_bytes: self.sprite_cache.live_dedicated_bytes(),
+                dedicated_sprite_evictions: self.sprite_cache.dedicated_evictions,
+                total_gpu_atlas_bytes: FIXED_GPU_ATLAS_BYTES
+                    .saturating_add(self.sprite_cache.live_dedicated_bytes()),
                 last_draw_calls: self.last_draw_calls,
                 last_gpu_ms: self.last_gpu_ms,
             }
@@ -2452,6 +2560,9 @@ fragment float4 undercurl_frag(UndercurlOut in [[stage_in]]) {
                         else {
                             continue;
                         };
+                        let Some(src_bounds) = resolve_sprite_src_bounds(sprite) else {
+                            continue;
+                        };
                         let (resolved, rotated) = self.sprite_cache.resolve_or_upload(
                             self.device.as_non_null(),
                             sprite,
@@ -2469,23 +2580,38 @@ fragment float4 undercurl_frag(UndercurlOut in [[stage_in]]) {
                                     .intern_texture(self.sprite_cache.atlas.as_non_null())
                                 {
                                     self.prepared.push_atlas_sprite(
-                                        build_atlas_sprite_instance(dst_rect, tile, sprite.flip_x),
+                                        build_atlas_sprite_instance(
+                                            dst_rect,
+                                            tile,
+                                            src_bounds,
+                                            sprite.flip_x,
+                                        ),
                                         tex_idx,
                                     );
                                 }
                             }
                             ResolvedSprite::Dedicated(key) => {
-                                let base = self.prepared.sprites.len();
-                                self.prepared.sprites.push(build_dedicated_sprite_instance(
-                                    dst_rect,
-                                    sprite.tex_w,
-                                    sprite.tex_h,
-                                    sprite.flip_x,
-                                ));
-                                self.prepared
-                                    .batches
-                                    .push(DrawBatch::DedicatedSprite { base, key });
+                                if let Some(entry) = self.sprite_cache.dedicated.get(&key) {
+                                    if let Some(tex_idx) =
+                                        self.prepared.intern_texture(entry.texture.as_non_null())
+                                    {
+                                        let base = self.prepared.sprites.len();
+                                        self.prepared.sprites.push(
+                                            build_dedicated_sprite_instance(
+                                                dst_rect,
+                                                sprite.tex_w,
+                                                sprite.tex_h,
+                                                src_bounds,
+                                                sprite.flip_x,
+                                            ),
+                                        );
+                                        self.prepared
+                                            .batches
+                                            .push(DrawBatch::DedicatedSprite { base, tex_idx });
+                                    }
+                                }
                             }
+                            ResolvedSprite::Oversized => {}
                         }
                     }
 
@@ -2535,10 +2661,8 @@ fragment float4 undercurl_frag(UndercurlOut in [[stage_in]]) {
                             let (shaped, total_cols) =
                                 self.text_atlas.coretext.shape_cell_grid_item(
                                     &term_family,
-                                    item.bold,
-                                    grid_style.italic,
                                     style.phys_size_tenths,
-                                    grid_style.disable_ligatures,
+                                    (text_box.rx, text_box.ry, text_box.rh, cell_advance_px),
                                     item,
                                 )?;
                             let mut rotated_mid_run = false;
@@ -2563,12 +2687,17 @@ fragment float4 undercurl_frag(UndercurlOut in [[stage_in]]) {
                                     rotated_mid_run = true;
                                     break;
                                 }
+                                let (y_anchor, glyph_clip_x) = if g.cell_anchored {
+                                    (text_box.ry.round(), (base_clip_x0, base_clip_x1))
+                                } else {
+                                    (y_top_baseline - g.y_offset_px, (clip_x0_i, clip_x1_i))
+                                };
                                 if let Some(inst) = build_cell_glyph_instance_clipped(
                                     &tile,
                                     cell_x,
-                                    y_top_baseline - g.y_offset_px,
+                                    y_anchor,
                                     text_box,
-                                    (clip_x0_i, clip_x1_i),
+                                    glyph_clip_x,
                                     fg_f32,
                                 ) {
                                     if tile.is_color {
@@ -2904,11 +3033,11 @@ fragment float4 undercurl_frag(UndercurlOut in [[stage_in]]) {
                                 );
                             }
                         }
-                        DrawBatch::DedicatedSprite { base, key } => {
-                            if let Some(entry) = self.sprite_cache.dedicated.get(&key) {
+                        DrawBatch::DedicatedSprite { base, tex_idx } => {
+                            if let Some(tex) = self.prepared.frame_textures.get(tex_idx) {
                                 msg_send!(enc, sel.sel_set_pso, (self.sprite_pso.as_non_null(), NonNull<c_void>) => ());
                                 msg_send!(enc, sel.sel_set_vbuf, (buf_ptr, NonNull<c_void>), (self.prepared.sprite_offset, usize), (1usize, usize) => ());
-                                msg_send!(enc, sel.sel_set_ftex, (entry.texture.as_non_null(), NonNull<c_void>), (0usize, usize) => ());
+                                msg_send!(enc, sel.sel_set_ftex, (tex.as_non_null(), NonNull<c_void>), (0usize, usize) => ());
                                 msg_send!(
                                     enc,
                                     sel.sel_draw_instanced,
@@ -3752,20 +3881,42 @@ fragment float4 undercurl_frag(UndercurlOut in [[stage_in]]) {
         Some([x0 as f32, y0 as f32, x1 as f32, y1 as f32])
     }
 
+    fn resolve_sprite_src_bounds(sprite: &SceneSprite) -> Option<[f32; 4]> {
+        let tw = sprite.tex_w as f32;
+        let th = sprite.tex_h as f32;
+        match sprite.src_rect {
+            Some([sx, sy, sw, sh]) => {
+                if !sx.is_finite() || !sy.is_finite() || !sw.is_finite() || !sh.is_finite() {
+                    return None;
+                }
+                let x0 = sx.clamp(0.0, tw);
+                let y0 = sy.clamp(0.0, th);
+                let x1 = (sx + sw).clamp(x0, tw);
+                let y1 = (sy + sh).clamp(y0, th);
+                if x1 <= x0 || y1 <= y0 {
+                    return None;
+                }
+                Some([x0, y0, x1, y1])
+            }
+            None => Some([0.0, 0.0, tw, th]),
+        }
+    }
+
     fn build_atlas_sprite_instance(
         dst_rect: [f32; 4],
         tile: CachedSpriteTile,
+        src_bounds: [f32; 4],
         flip_x: bool,
     ) -> SpriteInstance {
         let inv = 1.0 / (ATLAS_DIM as f32);
-        let u_min = (tile.atlas_x as f32) * inv;
-        let v_min = (tile.atlas_y as f32) * inv;
-        let u_max = ((tile.atlas_x + tile.tex_w) as f32) * inv;
-        let v_max = ((tile.atlas_y + tile.tex_h) as f32) * inv;
-        let clamp_u_max =
-            ((tile.atlas_x + tile.tex_w) as f32 - 0.01).max(tile.atlas_x as f32) * inv;
-        let clamp_v_max =
-            ((tile.atlas_y + tile.tex_h) as f32 - 0.01).max(tile.atlas_y as f32) * inv;
+        let ax = tile.atlas_x as f32;
+        let ay = tile.atlas_y as f32;
+        let u_min = (ax + src_bounds[0]) * inv;
+        let v_min = (ay + src_bounds[1]) * inv;
+        let u_max = (ax + src_bounds[2]) * inv;
+        let v_max = (ay + src_bounds[3]) * inv;
+        let clamp_u_max = (ax + src_bounds[2] - 0.01).max(ax + src_bounds[0]) * inv;
+        let clamp_v_max = (ay + src_bounds[3] - 0.01).max(ay + src_bounds[1]) * inv;
         let (u0, u1) = if flip_x {
             (u_max, u_min)
         } else {
@@ -3783,15 +3934,26 @@ fragment float4 undercurl_frag(UndercurlOut in [[stage_in]]) {
         dst_rect: [f32; 4],
         tex_w: u32,
         tex_h: u32,
+        src_bounds: [f32; 4],
         flip_x: bool,
     ) -> SpriteInstance {
-        let clamp_u_max = ((tex_w as f32 - 0.01) / (tex_w as f32)).clamp(0.0, 1.0);
-        let clamp_v_max = ((tex_h as f32 - 0.01) / (tex_h as f32)).clamp(0.0, 1.0);
-        let (u0, u1) = if flip_x { (1.0, 0.0) } else { (0.0, 1.0) };
+        let inv_w = 1.0 / (tex_w as f32);
+        let inv_h = 1.0 / (tex_h as f32);
+        let u_min = (src_bounds[0] * inv_w).clamp(0.0, 1.0);
+        let v_min = (src_bounds[1] * inv_h).clamp(0.0, 1.0);
+        let u_max = (src_bounds[2] * inv_w).clamp(0.0, 1.0);
+        let v_max = (src_bounds[3] * inv_h).clamp(0.0, 1.0);
+        let clamp_u_max = ((src_bounds[2] - 0.01).max(src_bounds[0]) * inv_w).clamp(0.0, 1.0);
+        let clamp_v_max = ((src_bounds[3] - 0.01).max(src_bounds[1]) * inv_h).clamp(0.0, 1.0);
+        let (u0, u1) = if flip_x {
+            (u_max, u_min)
+        } else {
+            (u_min, u_max)
+        };
         SpriteInstance {
             dst_rect,
-            uv_rect: [u0, 0.0, u1, 1.0],
-            uv_clamp: [0.0, 0.0, clamp_u_max, clamp_v_max],
+            uv_rect: [u0, v_min, u1, v_max],
+            uv_clamp: [u_min, v_min, clamp_u_max, clamp_v_max],
             tint: [1.0, 1.0, 1.0, 1.0],
         }
     }
@@ -4040,6 +4202,9 @@ mod macos_gpu {
                 sprite_atlas_entries: 0,
                 sprite_atlas_resets: 0,
                 dedicated_sprite_entries: 0,
+                dedicated_sprite_bytes: 0,
+                dedicated_sprite_evictions: 0,
+                total_gpu_atlas_bytes: 0,
                 last_draw_calls: 0,
                 last_gpu_ms: None,
             }

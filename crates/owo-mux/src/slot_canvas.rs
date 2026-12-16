@@ -553,6 +553,7 @@ impl SlotCanvas {
                     height: gh,
                     tex_w,
                     tex_h,
+                    src_rect: None,
                     flip_x: false,
                     rgba_pixels: Arc::new(sheet.extract_frame_rgba(effective_frame)),
                     z_layer: crate::render_target::Z_PANEL,

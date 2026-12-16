@@ -11,14 +11,15 @@
 //! - Inline IME preedit state & `cursor_viewport_rect()` for Wave 3 AppKit wiring.
 //! - VT-authoritative `CellGridSpan` and styled/colored underline emission into `RenderScene`.
 
+use std::sync::Arc;
+
 use owo_ctl::LayoutRect;
 
 use crate::palette::ResolvedTheme;
 use crate::raster::TerminalCellMetrics;
 use crate::render_target::{
-    classify_glyph_fallback, render_glyph_fallback, wcag_contrast_ratio, CellGridSpan,
-    CellGridStyle, ColorRgba, GlyphFallback, Rect, RenderScene, SceneQuad, SceneText, TextAlign,
-    UnderlineStyle, Z_PANEL,
+    wcag_contrast_ratio, CellGridSpan, CellGridStyle, ColorRgba, Rect, RenderScene, SceneQuad,
+    SceneSprite, SceneText, TextAlign, UnderlineStyle, Z_PANEL,
 };
 use crate::terminal_input::{
     encode_key_event, encode_mouse_event, TerminalKey, TerminalKeyEventKind, TerminalModifiers,
@@ -28,8 +29,8 @@ use crate::terminal_link::hovered_link_span_in_vt;
 use crate::terminal_pane::{contrast_on, TerminalSelection};
 use crate::terminal_vt::{
     resolve_terminal_color, CellView, CursorShape, FeedMode, GhosttyVt, PromptJumpDirection,
-    PromptJumpResult, RowSemanticPrompt, TermModes, TerminalError, TerminalVt,
-    UnderlineStyle as VtUnderlineStyle, VtEvent,
+    PromptJumpResult, RowSemanticPrompt, TermModes, TerminalError, TerminalImageLayer,
+    TerminalImagePlacement, TerminalVt, UnderlineStyle as VtUnderlineStyle, VtEvent,
 };
 
 /// Default monospace terminal font size in logical points (`Variant #16`).
@@ -42,6 +43,19 @@ pub const TERM_CELL_WIDTH: f64 = 8.0;
 pub const TERM_PAD_X: f64 = 16.0;
 /// Vertical padding inside `grid_content_rect`.
 pub const TERM_PAD_Y: f64 = 14.0;
+
+/// Kitty Unicode placeholder codepoint (`U+10EEEE`); never rendered as visible text.
+const KITTY_UNICODE_PLACEHOLDER: char = '\u{10EEEE}';
+
+/// Z-layer ordering strictly within `Z_PANEL (10) .. Z_CHROME_ORNAMENT (20)` so Fun ornaments
+/// (`z = 20..25`), popovers (`Z_POPOVER = 30`), and `Z_MODAL_SCRIM (40)` always composite above
+/// terminal images and text, while keeping cursor/selection/search/hover visible over `BelowText` images.
+const Z_TERM_IMAGE_BELOW_BG: u8 = Z_PANEL;
+const Z_TERM_CELL_BG: u8 = Z_PANEL + 1;
+const Z_TERM_CELLS: u8 = Z_PANEL + 2;
+const Z_TERM_IMAGE_ABOVE_TEXT: u8 = Z_PANEL + 3;
+const Z_TERM_IME: u8 = Z_PANEL + 4;
+const Z_TERM_SEARCH_BAR: u8 = Z_PANEL + 5;
 
 /// Hard cap on stored search matches to keep scrollback search sub-millisecond.
 const MAX_SEARCH_MATCHES: usize = 10_000;
@@ -292,7 +306,15 @@ impl<E: TerminalVt> OwOMetalSurface<E> {
             && metrics.line_height > 0.0
         {
             self.metrics = metrics;
+            let cell_w_px = metrics.cell_width.round().max(1.0) as u32;
+            let cell_h_px = metrics.line_height.round().max(1.0) as u32;
+            self.vt.set_cell_pixel_size(cell_w_px, cell_h_px);
         }
+    }
+
+    /// Advances playing Kitty Graphics animations to `now_ms`, returning next frame timestamp in ms.
+    pub fn tick_kitty_animations(&mut self, now_ms: u64) -> Option<u64> {
+        self.vt.tick_kitty_animations(now_ms)
     }
 
     /// Borrows the concrete VT engine.
@@ -1669,7 +1691,7 @@ fn push_cursor_quad(scene: &mut RenderScene, params: CursorRenderParams) {
                 line_height,
                 accent,
             )
-            .with_z_layer(Z_PANEL),
+            .with_z_layer(Z_TERM_CELLS),
             CursorShape::HollowBlock => SceneQuad::new(
                 "terminal_cursor",
                 "decoration",
@@ -1680,7 +1702,7 @@ fn push_cursor_quad(scene: &mut RenderScene, params: CursorRenderParams) {
                 ColorRgba::rgba(0, 0, 0, 0),
             )
             .with_border(accent, 1.5)
-            .with_z_layer(Z_PANEL),
+            .with_z_layer(Z_TERM_CELLS),
             CursorShape::Beam => {
                 let color = if viewport_focused {
                     accent
@@ -1696,7 +1718,7 @@ fn push_cursor_quad(scene: &mut RenderScene, params: CursorRenderParams) {
                     line_height,
                     color,
                 )
-                .with_z_layer(Z_PANEL)
+                .with_z_layer(Z_TERM_CELLS)
             }
             CursorShape::Underline => {
                 let color = if viewport_focused {
@@ -1713,7 +1735,7 @@ fn push_cursor_quad(scene: &mut RenderScene, params: CursorRenderParams) {
                     2.0,
                     color,
                 )
-                .with_z_layer(Z_PANEL)
+                .with_z_layer(Z_TERM_CELLS)
             }
             CursorShape::Hidden => return,
         };
@@ -1728,7 +1750,6 @@ struct ActiveRun {
     hyperlink_uri: Option<String>,
     text: String,
     spans: Vec<CellGridSpan>,
-    fallback_quad_cols: Vec<(usize, char)>,
     trimmed_text_len: usize,
     trimmed_spans_len: usize,
     trimmed_end_col: usize,
@@ -1789,22 +1810,7 @@ impl ActiveRun {
                         line_height,
                         bg_color,
                     )
-                    .with_z_layer(Z_PANEL),
-                );
-            }
-        }
-
-        for (fcol, fch) in self.fallback_quad_cols {
-            let fx = grid_x + (fcol as f64) * cell_width;
-            let fw = cell_width.min((grid_right - fx).max(0.0));
-            if fw > 0.0 {
-                let _ = render_glyph_fallback(
-                    fch,
-                    Rect::new(fx, row_y, fw, line_height),
-                    self.style.fg,
-                    &format!("term_glyph_{row_idx}_{fcol}"),
-                    Z_PANEL,
-                    scene,
+                    .with_z_layer(Z_TERM_CELL_BG),
                 );
             }
         }
@@ -1841,7 +1847,7 @@ impl ActiveRun {
                 self.style.fg,
                 grid_style,
             )
-            .with_z_layer(Z_PANEL);
+            .with_z_layer(Z_TERM_CELLS);
             if needs_authoritative_spans {
                 run = run.with_cell_spans(spans);
             }
@@ -1954,6 +1960,95 @@ fn selection_bounds_for_abs_row(
     }
 }
 
+fn append_kitty_image_placements(
+    placements: &[TerminalImagePlacement],
+    grid: Rect,
+    metrics: TerminalCellMetrics,
+    scene: &mut RenderScene,
+) {
+    let grid_x = grid.x;
+    let grid_y = grid.y;
+    let grid_right = grid.x + grid.width;
+    let grid_bottom = grid.y + grid.height;
+    let cell_width = metrics.cell_width;
+    let line_height = metrics.line_height;
+    for (idx, p) in placements.iter().enumerate() {
+        if p.image_width == 0 || p.image_height == 0 || p.pixel_width == 0 || p.pixel_height == 0 {
+            continue;
+        }
+        let scale_x = cell_width / f64::from(p.cell_width_px.max(1));
+        let scale_y = line_height / f64::from(p.cell_height_px.max(1));
+        let dst_x = grid_x
+            + f64::from(p.viewport_col) * cell_width
+            + f64::from(p.cell_offset_x) * scale_x;
+        let dst_y = grid_y
+            + f64::from(p.viewport_row) * line_height
+            + f64::from(p.cell_offset_y) * scale_y;
+        let dst_w = f64::from(p.pixel_width) * scale_x;
+        let dst_h = f64::from(p.pixel_height) * scale_y;
+        if dst_w <= 0.0 || dst_h <= 0.0 {
+            continue;
+        }
+
+        let img_wf = f64::from(p.image_width);
+        let img_hf = f64::from(p.image_height);
+        let sx = f64::from(p.source_x).min(img_wf);
+        let sy = f64::from(p.source_y).min(img_hf);
+        let raw_sw = if p.source_width == 0 {
+            (img_wf - sx).max(0.0)
+        } else {
+            f64::from(p.source_width)
+        };
+        let raw_sh = if p.source_height == 0 {
+            (img_hf - sy).max(0.0)
+        } else {
+            f64::from(p.source_height)
+        };
+        let sw = raw_sw.min((img_wf - sx).max(0.0));
+        let sh = raw_sh.min((img_hf - sy).max(0.0));
+        if sw <= 0.0 || sh <= 0.0 {
+            continue;
+        }
+
+        let clip_x0 = dst_x.max(grid_x);
+        let clip_y0 = dst_y.max(grid_y);
+        let clip_x1 = (dst_x + dst_w).min(grid_right);
+        let clip_y1 = (dst_y + dst_h).min(grid_bottom);
+        if clip_x1 <= clip_x0 || clip_y1 <= clip_y0 {
+            continue;
+        }
+
+        let u0 = ((clip_x0 - dst_x) / dst_w).clamp(0.0, 1.0);
+        let u1 = ((clip_x1 - dst_x) / dst_w).clamp(0.0, 1.0);
+        let v0 = ((clip_y0 - dst_y) / dst_h).clamp(0.0, 1.0);
+        let v1 = ((clip_y1 - dst_y) / dst_h).clamp(0.0, 1.0);
+        let crop_x = (sx + u0 * sw) as f32;
+        let crop_y = (sy + v0 * sh) as f32;
+        let crop_w = ((u1 - u0) * sw) as f32;
+        let crop_h = ((v1 - v0) * sh) as f32;
+        if crop_w <= 0.0 || crop_h <= 0.0 {
+            continue;
+        }
+
+        let z_layer = match p.layer {
+            TerminalImageLayer::BelowBackground => Z_TERM_IMAGE_BELOW_BG,
+            TerminalImageLayer::BelowText => Z_TERM_CELL_BG,
+            TerminalImageLayer::AboveText => Z_TERM_IMAGE_ABOVE_TEXT,
+        };
+        scene.push_sprite(
+            SceneSprite::new(
+                format!("kitty_img_{}_{}_{}", p.image_id, p.placement_id, idx),
+                Rect::new(clip_x0, clip_y0, clip_x1 - clip_x0, clip_y1 - clip_y0),
+                p.image_width,
+                p.image_height,
+                Arc::clone(&p.rgba_pixels),
+            )
+            .with_src_rect([crop_x, crop_y, crop_w, crop_h])
+            .with_z_layer(z_layer),
+        );
+    }
+}
+
 fn append_vt_surface_grid(
     vt: &dyn TerminalVt,
     overlay: SurfaceRenderOverlay<'_>,
@@ -1989,7 +2084,9 @@ fn append_vt_surface_grid(
     let show_cursor = cursor_active && overlay.cursor_blink_visible;
     let solid_block_cursor = show_cursor && viewport_focused && cursor_shape == CursorShape::Block;
 
+    let kitty_placements = vt.image_placements();
     let is_empty_buffer = live_cursor
+        && kitty_placements.is_empty()
         && !vt.modes().contains(TermModes::ALT_SCREEN)
         && vt.scrollback_len() == 0
         && {
@@ -2031,7 +2128,7 @@ fn append_vt_surface_grid(
             bold: false,
             color: t.muted,
             align: TextAlign::Left,
-            z_layer: Z_PANEL,
+            z_layer: Z_TERM_CELLS,
         });
         if show_cursor {
             push_cursor_quad(
@@ -2065,6 +2162,15 @@ fn append_vt_surface_grid(
             append_search_bar(scene, hit_rects, rect, overlay.search, theme);
         }
         return;
+    }
+
+    if !kitty_placements.is_empty() {
+        append_kitty_image_placements(
+            kitty_placements,
+            Rect::new(grid_x, grid_y, grid_w, grid_bottom - grid_y),
+            metrics,
+            scene,
+        );
     }
 
     let sel_color = ColorRgba::rgba(t.accent.r, t.accent.g, t.accent.b, 96);
@@ -2155,7 +2261,6 @@ fn append_vt_surface_grid(
                     hyperlink_uri: cell.hyperlink_uri.map(str::to_owned),
                     text: String::new(),
                     spans: Vec::new(),
-                    fallback_quad_cols: Vec::new(),
                     trimmed_text_len: 0,
                     trimmed_spans_len: 0,
                     trimmed_end_col: col,
@@ -2171,7 +2276,7 @@ fn append_vt_surface_grid(
                 let cell_w = cell.width.max(1);
                 let byte_start = run.text.len();
 
-                if cell.attrs.hidden {
+                if cell.attrs.hidden || cell.ch == KITTY_UNICODE_PLACEHOLDER {
                     run.text.push(' ');
                     let byte_end = run.text.len();
                     run.spans.push(CellGridSpan::new(
@@ -2182,54 +2287,21 @@ fn append_vt_surface_grid(
                     ));
                     return;
                 }
-                match classify_glyph_fallback(cell.ch) {
-                    GlyphFallback::RenderedQuads => {
-                        run.fallback_quad_cols.push((col, cell.ch));
-                        run.text.push(' ');
-                        let byte_end = run.text.len();
-                        run.spans.push(CellGridSpan::new(
-                            rel_col,
-                            u16::from(cell_w),
-                            byte_start as u32,
-                            byte_end as u32,
-                        ));
-                        run.trimmed_text_len = run.text.len();
-                        run.trimmed_spans_len = run.spans.len();
-                        run.trimmed_end_col = col + usize::from(cell_w);
-                    }
-                    GlyphFallback::Substitute(sub) => {
-                        run.text.push(sub);
-                        let byte_end = run.text.len();
-                        run.spans.push(CellGridSpan::new(
-                            rel_col,
-                            u16::from(cell_w),
-                            byte_start as u32,
-                            byte_end as u32,
-                        ));
-                        if sub != ' ' {
-                            run.trimmed_text_len = run.text.len();
-                            run.trimmed_spans_len = run.spans.len();
-                            run.trimmed_end_col = col + usize::from(cell_w);
-                        }
-                    }
-                    GlyphFallback::Native => {
-                        run.text.push(cell.ch);
-                        for &zch in cell.zerowidth {
-                            run.text.push(zch);
-                        }
-                        let byte_end = run.text.len();
-                        run.spans.push(CellGridSpan::new(
-                            rel_col,
-                            u16::from(cell_w),
-                            byte_start as u32,
-                            byte_end as u32,
-                        ));
-                        if cell.ch != ' ' || !cell.zerowidth.is_empty() {
-                            run.trimmed_text_len = run.text.len();
-                            run.trimmed_spans_len = run.spans.len();
-                            run.trimmed_end_col = col + usize::from(cell_w);
-                        }
-                    }
+                run.text.push(cell.ch);
+                for &zch in cell.zerowidth {
+                    run.text.push(zch);
+                }
+                let byte_end = run.text.len();
+                run.spans.push(CellGridSpan::new(
+                    rel_col,
+                    u16::from(cell_w),
+                    byte_start as u32,
+                    byte_end as u32,
+                ));
+                if cell.ch != ' ' || !cell.zerowidth.is_empty() {
+                    run.trimmed_text_len = run.text.len();
+                    run.trimmed_spans_len = run.spans.len();
+                    run.trimmed_end_col = col + usize::from(cell_w);
                 }
             }
         });
@@ -2254,7 +2326,7 @@ fn append_vt_surface_grid(
                                 1.5,
                                 t.accent,
                             )
-                            .with_z_layer(Z_PANEL),
+                            .with_z_layer(Z_TERM_CELLS),
                         );
                     }
                 }
@@ -2294,7 +2366,7 @@ fn append_vt_surface_grid(
                                 match_color
                             },
                         )
-                        .with_z_layer(Z_PANEL);
+                        .with_z_layer(Z_TERM_CELLS);
                         if is_active {
                             quad = quad.with_border(t.accent, 1.0);
                         }
@@ -2319,7 +2391,7 @@ fn append_vt_surface_grid(
                                 line_height,
                                 sel_color,
                             )
-                            .with_z_layer(Z_PANEL),
+                            .with_z_layer(Z_TERM_CELLS),
                         );
                     }
                 }
@@ -2391,7 +2463,7 @@ fn append_ime_preedit(
             t.panel_2,
         )
         .with_border(t.accent, 1.0)
-        .with_z_layer(Z_PANEL + 1),
+        .with_z_layer(Z_TERM_IME),
     );
     let style = CellGridStyle::new(metrics.cell_width as f32)
         .with_underline_style(UnderlineStyle::Single)
@@ -2406,7 +2478,7 @@ fn append_ime_preedit(
             t.text,
             style,
         )
-        .with_z_layer(Z_PANEL + 1),
+        .with_z_layer(Z_TERM_IME),
     );
 }
 
@@ -2425,7 +2497,7 @@ fn append_search_bar(
     }
     let bar_x = rect.x + rect.width - bar_w - 8.0;
     let bar_y = rect.y + 6.0;
-    let z = Z_PANEL + 2;
+    let z = Z_TERM_SEARCH_BAR;
 
     let bar_quad = SceneQuad::new(
         "term_search_bar",

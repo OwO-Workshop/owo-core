@@ -3965,7 +3965,14 @@ impl BoringShell {
             }
         }
 
-        let mut fast_motion = self.helper_named_anim.is_some()
+        let prev_term_gen = self.terminal.screen().generation();
+        let kitty_anim_active = self.terminal.tick_kitty_animations(now_ms).is_some();
+        if self.terminal.screen().generation() != prev_term_gen {
+            self.anim_dirty = true;
+        }
+
+        let mut fast_motion = kitty_anim_active
+            || self.helper_named_anim.is_some()
             || (!reduce && self.is_helper_modal_open() && self.helper_thinking_request_id.is_some())
             || hold_active
             || self.keycap_flash_until_ms.is_some()
