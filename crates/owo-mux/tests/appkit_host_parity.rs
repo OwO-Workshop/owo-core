@@ -169,7 +169,8 @@ fn pty_fd_wakeup_fires_sub_frame_on_idle_socketpair_and_stays_silent_when_paused
 
 #[test]
 fn frame_pacer_select_present_driver_parks_when_occluded_or_idle_with_fd_wakeup() {
-    let mut pacer = FramePacer::new_promotion();
+    // Seed reduce_motion explicitly so host macOS accessibility settings (e.g. CI VMs) do not skew assertions.
+    let mut pacer = FramePacer::new(owo_mux::frame_pacing::PROMOTION_MAX_HZ, false);
     let fd_idle = PresentWakeContext {
         pty_fd_wakeup_armed: true,
         ..Default::default()
