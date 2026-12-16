@@ -142,25 +142,34 @@ fn run() -> Result<(), String> {
             let mut service =
                 AuthService::new(store, MacOsKeychainBackend::new(), AuthConfig::default());
             service.set_switch_executor(Box::new(SystemSwitchExecutor));
-            let probe_runner = match probe_helper.clone() {
-                Some(helper) => {
-                    HelperProbeRunner::with_helper(helper, DEFAULT_PROBE_HELPER_TIMEOUT)
-                }
-                None => HelperProbeRunner::new(),
-            };
-            service.set_probe_runner(Box::new(probe_runner));
-            let schedule = match probe_helper {
-                Some(helper) => {
-                    ProbeSchedule::with_helper(probe_interval, helper, DEFAULT_PROBE_HELPER_TIMEOUT)
-                }
-                None => ProbeSchedule::new(probe_interval),
-            };
+            let schedule = configure_probe_helper(&mut service, probe_helper, probe_interval);
             STOP_REQUESTED.store(false, Ordering::SeqCst);
             install_signal_handlers();
             AuthDaemon::run_reconnecting(&sock, service, Some(schedule), &STOP_REQUESTED)
                 .map_err(|e| e.to_string())
         }
         other => Err(format!("unknown argument '{other}'")),
+    }
+}
+
+fn configure_probe_helper<K: owo_authd::KeychainBackend>(
+    service: &mut AuthService<K>,
+    probe_helper: Option<PathBuf>,
+    probe_interval: Duration,
+) -> ProbeSchedule {
+    match probe_helper {
+        Some(helper) => {
+            service.set_workspace_helper(helper.clone(), DEFAULT_PROBE_HELPER_TIMEOUT);
+            service.set_probe_runner(Box::new(HelperProbeRunner::with_helper(
+                helper.clone(),
+                DEFAULT_PROBE_HELPER_TIMEOUT,
+            )));
+            ProbeSchedule::with_helper(probe_interval, helper, DEFAULT_PROBE_HELPER_TIMEOUT)
+        }
+        None => {
+            service.set_probe_runner(Box::new(HelperProbeRunner::new()));
+            ProbeSchedule::new(probe_interval)
+        }
     }
 }
 
@@ -179,4 +188,69 @@ fn resolve_probe_interval(flag_secs: Option<u64>) -> Result<Duration, String> {
         return Ok(Duration::from_millis(ms));
     }
     Ok(DEFAULT_PROBE_INTERVAL)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use owo_authd::MemoryKeychainBackend;
+    use serde_json::{json, Value};
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::thread;
+
+    #[test]
+    fn configure_probe_helper_wires_workspace_helper() -> Result<(), Box<dyn std::error::Error>> {
+        let root = std::env::temp_dir().join(format!(
+            "owo-authd-main-helper-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root)?;
+        let helper = root.join("probe-helper");
+        fs::write(
+            &helper,
+            "#!/bin/sh\necho '{\"issues\":[{\"number\":99,\"title\":\"Wired helper\"}],\"profiles\":[],\"quota\":null}'\n",
+        )?;
+        fs::set_permissions(&helper, fs::Permissions::from_mode(0o700))?;
+
+        let (store, _) = AuthStore::open(&root.join("auth.db"))?;
+        let mut service =
+            AuthService::new(store, MemoryKeychainBackend::new(), AuthConfig::default());
+        let _schedule = configure_probe_helper(
+            &mut service,
+            Some(helper),
+            Duration::from_secs(30),
+        );
+
+        let args = serde_json::from_value(json!({ "cwd": root }))?;
+        let (started, _) = service.dispatch_action("workspace_refresh", args)?;
+        assert_eq!(started.get("refreshing"), Some(&Value::Bool(true)));
+
+        let mut loaded = false;
+        for _ in 0..80 {
+            let (status, _) = service.dispatch_action(
+                "workspace_status",
+                serde_json::from_value(json!({ "cwd": root }))?,
+            )?;
+            if status.get("refreshing") == Some(&Value::Bool(false))
+                && status
+                    .get("tickets")
+                    .and_then(Value::as_array)
+                    .is_some_and(|arr| {
+                        arr.first()
+                            .and_then(|t| t.get("title"))
+                            .and_then(Value::as_str)
+                            == Some("Wired helper")
+                    })
+            {
+                loaded = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        let _ = fs::remove_dir_all(&root);
+        assert!(loaded, "workspace_refresh should use configured OWO_AUTH_PROBE_HELPER");
+        Ok(())
+    }
 }

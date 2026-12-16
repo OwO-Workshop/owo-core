@@ -249,6 +249,7 @@ impl Workspace {
                 "Expected an absolute workspace directory".into(),
             ));
         }
+        let cwd = std::fs::canonicalize(&cwd).unwrap_or(cwd);
         let mut cache = self
             .cache
             .lock()
@@ -373,5 +374,44 @@ mod tests {
         assert!(
             after_err.is_some_and(|s| s.failed && s.updated == prev_updated && s.tickets.len() == 1)
         );
+    }
+
+    #[test]
+    fn query_canonicalizes_cwd_cache_keys_across_symlinks() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let root = std::env::temp_dir().join(format!(
+            "owo-authd-cwd-canon-{}",
+            std::process::id()
+        ));
+        let real = root.join("real-repo");
+        let link = root.join("link-repo");
+        fs::create_dir_all(&real)?;
+        std::os::unix::fs::symlink(&real, &link)?;
+
+        let ws = Workspace::default();
+        let canon = fs::canonicalize(&real)?;
+        ws.cache
+            .lock()
+            .map_err(|_| "lock poisoned")?
+            .apply(
+                canon,
+                Some(Report {
+                    issues: Some(vec![json!({"number": 7, "title": "Canonical hit"})]),
+                    profiles: Vec::new(),
+                    quota: None,
+                }),
+            );
+
+        let reply = ws.query(Query { cwd: link }, false, &AuthConfig::default())?;
+        let _ = fs::remove_dir_all(&root);
+        assert_eq!(reply.get("failed"), Some(&Value::Bool(false)));
+        assert_eq!(reply.get("stale"), Some(&Value::Bool(false)));
+        let tickets = reply
+            .get("tickets")
+            .and_then(Value::as_array)
+            .ok_or("expected cached tickets via symlinked cwd")?;
+        assert_eq!(tickets.len(), 1);
+        assert_eq!(tickets[0]["title"], "Canonical hit");
+        Ok(())
     }
 }

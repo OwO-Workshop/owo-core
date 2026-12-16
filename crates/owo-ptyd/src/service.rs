@@ -649,6 +649,13 @@ struct SessionMoveParams {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SessionSetCwdParams {
+    session_id: String,
+    cwd: String,
+}
+
+#[derive(Debug, Deserialize)]
 struct SessionSendParams {
     session_id: String,
     input: String,
@@ -770,13 +777,15 @@ fn schema_obj(val: Value) -> Map<String, Value> {
 #[must_use]
 pub fn build_ability_manifest() -> AbilityManifest {
     let schema = |req: &[&str], props: &[(&str, &str)]| -> Map<String, Value> {
-        let mut prop_map = Map::new();
-        for &(k, ty) in props {
-            prop_map.insert(k.to_owned(), json!({ "type": ty }));
-        }
         let mut root = Map::new();
         root.insert("type".into(), Value::String("object".into()));
-        root.insert("properties".into(), Value::Object(prop_map));
+        if !props.is_empty() {
+            let mut prop_map = Map::new();
+            for &(k, ty) in props {
+                prop_map.insert(k.to_owned(), json!({ "type": ty }));
+            }
+            root.insert("properties".into(), Value::Object(prop_map));
+        }
         if !req.is_empty() {
             root.insert(
                 "required".into(),
@@ -803,7 +812,7 @@ pub fn build_ability_manifest() -> AbilityManifest {
         idempotent,
         deprecated: false,
         since_version: None,
-        reversibility: Some(rev),
+        reversibility: (rev != Reversibility::Reversible).then_some(rev),
         extra: Map::new(),
     };
 
@@ -871,6 +880,17 @@ pub fn build_ability_manifest() -> AbilityManifest {
                 schema(
                     &["session_id"],
                     &[("session_id", "string"), ("folder_id", "string")],
+                ),
+            ),
+            cmd(
+                "session_set_cwd",
+                "Update local session CWD",
+                RiskTier::Write,
+                Reversibility::Reversible,
+                true,
+                schema(
+                    &["session_id", "cwd"],
+                    &[("session_id", "string"), ("cwd", "string")],
                 ),
             ),
             cmd(
@@ -1475,6 +1495,36 @@ impl PtydService {
         folder_id: Option<&str>,
     ) -> Result<SessionView, PtydError> {
         let updated = self.store.move_session_to_folder(session_id, folder_id)?;
+        self.session_view(&updated.session_id)
+    }
+
+    /// Updates a local session's current working directory in both `ptyd.db` and `spawn_configs`.
+    pub fn set_session_cwd(
+        &mut self,
+        session_id: &str,
+        cwd: &str,
+    ) -> Result<SessionView, PtydError> {
+        let sid = session_id.trim();
+        let existing = self
+            .store
+            .get_session(sid)?
+            .ok_or_else(|| PtydError::NotFound(format!("session '{sid}' not found")))?;
+        if existing.host_id != RESERVED_HOST_LOCAL {
+            return Err(PtydError::InvalidParams(format!(
+                "session '{sid}' is not local and cannot accept a local cwd"
+            )));
+        }
+        let path = crate::db::validate_clean_abs_cwd(cwd)
+            .map_err(|err| PtydError::InvalidParams(err.to_string()))?;
+        if !std::fs::metadata(path).is_ok_and(|m| m.is_dir()) {
+            return Err(PtydError::InvalidParams(
+                "cwd must refer to an existing local directory".to_owned(),
+            ));
+        }
+        let updated = self.store.update_session_cwd(sid, cwd)?;
+        if let Some(cfg) = self.spawn_configs.get_mut(&updated.session_id) {
+            cfg.cwd = Some(PathBuf::from(cwd));
+        }
         self.session_view(&updated.session_id)
     }
 
@@ -2208,6 +2258,11 @@ impl PtydService {
                     self.move_session_to_folder(&params.session_id, params.folder_id.as_deref())?;
                 to_map(&view)
             }
+            "session_set_cwd" => {
+                let params: SessionSetCwdParams = parse_args(val, action)?;
+                let view = self.set_session_cwd(&params.session_id, &params.cwd)?;
+                to_map(&view)
+            }
             "session_send" => {
                 let params: SessionSendParams = parse_args(val, action)?;
                 let written = self.send_input(&params.session_id, params.input.as_bytes())?;
@@ -2655,9 +2710,12 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
 
 fn mutation_event_topic(action: &str) -> Option<&'static str> {
     match action {
-        "session_create" | "session_rename" | "session_move" | "session_close" | "auth_handoff" => {
-            Some("ptyd.session.changed")
-        }
+        "session_create"
+        | "session_rename"
+        | "session_move"
+        | "session_set_cwd"
+        | "session_close"
+        | "auth_handoff" => Some("ptyd.session.changed"),
         "folder_create" | "folder_rename" | "folder_delete" => Some("ptyd.folder.changed"),
         "box_register" | "box_wake" | "box_probe" | "reconnect" => Some("ptyd.link.changed"),
         _ => None,
@@ -3318,5 +3376,82 @@ fn to_map<T: Serialize>(value: &T) -> Result<Map<String, Value>, PtydError> {
         Err(err) => Err(PtydError::InvalidParams(format!(
             "failed to serialize action response: {err}"
         ))),
+    }
+}
+
+#[cfg(test)]
+mod set_cwd_tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn set_session_cwd_updates_local_and_rejects_remote_missing_and_non_dir(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let root = std::env::temp_dir().join(format!("owo-ptyd-setcwd-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let dir_a = root.join("dir-a");
+        let dir_b = root.join("dir-b");
+        let regular_file = root.join("not-a-dir.txt");
+        fs::create_dir_all(&dir_a)?;
+        fs::create_dir_all(&dir_b)?;
+        fs::write(&regular_file, "file")?;
+
+        let mut svc = PtydService::open(PtydConfig::in_dir(&root.join("ptyd")))?;
+        let _ = svc.create_session(CreateSessionParams {
+            session_id: Some("local-1".into()),
+            title: "Local".into(),
+            folder_id: None,
+            host_id: None,
+            transport: None,
+            ssh_target: None,
+            program: "/bin/sh".into(),
+            args: Vec::new(),
+            cwd: Some(dir_a.to_string_lossy().into_owned()),
+            env: Vec::new(),
+            cols: 80,
+            rows: 24,
+            provider: None,
+            auth_profile: None,
+            spawn_pty: false,
+        })?;
+        let _ = svc.create_session(CreateSessionParams {
+            session_id: Some("remote-1".into()),
+            title: "Remote".into(),
+            folder_id: None,
+            host_id: Some("prod-box".into()),
+            transport: Some(TransportKind::Ssh),
+            ssh_target: Some("dev@prod-box".into()),
+            program: "/bin/sh".into(),
+            args: Vec::new(),
+            cwd: None,
+            env: Vec::new(),
+            cols: 80,
+            rows: 24,
+            provider: None,
+            auth_profile: None,
+            spawn_pty: false,
+        })?;
+
+        let dir_b_str = dir_b.to_string_lossy().into_owned();
+        let updated = svc.set_session_cwd("local-1", &dir_b_str)?;
+        assert_eq!(updated.session.cwd.as_deref(), Some(dir_b_str.as_str()));
+
+        // Remote session fails closed.
+        assert!(svc.set_session_cwd("remote-1", &dir_b_str).is_err());
+        // Missing directory and regular file fail closed.
+        assert!(svc
+            .set_session_cwd("local-1", &root.join("missing").to_string_lossy())
+            .is_err());
+        assert!(svc
+            .set_session_cwd("local-1", &regular_file.to_string_lossy())
+            .is_err());
+        // Session CWD remains unchanged after rejected updates.
+        assert_eq!(
+            svc.session_view("local-1")?.session.cwd.as_deref(),
+            Some(dir_b_str.as_str())
+        );
+
+        let _ = fs::remove_dir_all(&root);
+        Ok(())
     }
 }

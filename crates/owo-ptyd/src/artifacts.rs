@@ -141,13 +141,14 @@ pub fn scan_artifacts_dir(artifacts_dir: &Path, max_items: usize) -> Vec<Artifac
     finalize_artifact_entries(items, max_items)
 }
 
-/// Scans only the artifact directories scoped to `session_id` and its `session_cwd`:
+/// Scans the artifact directories visible to `session_id` and its `session_cwd`:
 /// - `$OWO_HOME/artifacts/<session_id>/` (session-specific artifacts),
+/// - `$OWO_HOME/artifacts/` (top-level global artifacts such as `artifact.sh` reports and Proof Artifacts),
 /// - `<session_cwd>/.owo/artifacts/<session_id>/` and `<workspace_root>/.owo/artifacts/<session_id>/`,
 /// - `<session_cwd>/.owo/artifacts/`, `<workspace_root>/.owo/artifacts/`, and `<workspace_root>/artifacts/`
-///   (top-level regular files only; other sessions' subdirectories are never traversed).
+///   (top-level regular files only; other sessions' subdirectories, dotfiles, and symlinks are never traversed).
 ///
-/// Fails closed on invalid/traversal session identifiers and never mixes global unrelated files.
+/// Fails closed on invalid/traversal session identifiers.
 #[must_use]
 pub fn scan_session_artifacts(
     session_id: &str,
@@ -158,19 +159,21 @@ pub fn scan_session_artifacts(
     if max_items == 0 {
         return Vec::new();
     }
+    let Some(safe_sid) = sanitize_session_dir_component(session_id) else {
+        return Vec::new();
+    };
     let cwd = fs::canonicalize(session_cwd).unwrap_or_else(|_| session_cwd.to_owned());
     let workspace_root = cwd
         .ancestors()
         .find(|p| p.join(".git").exists())
         .unwrap_or(&cwd);
-    let mut candidate_dirs: Vec<PathBuf> = Vec::with_capacity(6);
-    if let Some(safe_sid) = sanitize_session_dir_component(session_id) {
-        if let Some(owo_artifacts) = owo_home_override.map(|root| root.join("artifacts")) {
-            candidate_dirs.push(owo_artifacts.join(safe_sid));
-        }
-        candidate_dirs.push(session_cwd.join(".owo").join("artifacts").join(safe_sid));
-        candidate_dirs.push(workspace_root.join(".owo").join("artifacts").join(safe_sid));
+    let mut candidate_dirs: Vec<PathBuf> = Vec::with_capacity(7);
+    if let Some(owo_artifacts) = owo_home_override.map(|root| root.join("artifacts")) {
+        candidate_dirs.push(owo_artifacts.join(safe_sid));
+        candidate_dirs.push(owo_artifacts);
     }
+    candidate_dirs.push(session_cwd.join(".owo").join("artifacts").join(safe_sid));
+    candidate_dirs.push(workspace_root.join(".owo").join("artifacts").join(safe_sid));
     candidate_dirs.push(session_cwd.join(".owo").join("artifacts"));
     candidate_dirs.push(workspace_root.join(".owo").join("artifacts"));
     candidate_dirs.push(workspace_root.join("artifacts"));
@@ -291,4 +294,73 @@ pub(crate) fn session_history(home: &Path, id: &str) -> Vec<ArtifactEntry> {
     sanitize_session_dir_component(id).map_or_else(Vec::new, |s| {
         scan_artifacts_dir(&home.join("artifacts").join(s), 25)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn scan_session_artifacts_includes_top_level_global_files_and_fails_closed()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = std::env::temp_dir().join(format!(
+            "owo-ptyd-global-arts-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let owo_home = root.join("owo-home");
+        let global_arts = owo_home.join("artifacts");
+        let sess_dir = global_arts.join("sess-1");
+        let other_sess_dir = global_arts.join("sess-2");
+        let ws = root.join("repo");
+        fs::create_dir_all(&sess_dir)?;
+        fs::create_dir_all(&other_sess_dir)?;
+        fs::create_dir_all(ws.join(".git"))?;
+        fs::create_dir_all(ws.join(".owo/artifacts"))?;
+
+        let global_report = global_arts.join("proof-report.html");
+        let sess_plan = sess_dir.join("session-plan.md");
+        let ws_note = ws.join(".owo/artifacts/workspace-note.md");
+        let other_secret = other_sess_dir.join("other-only.md");
+        let dotfile = global_arts.join(".hidden.md");
+        let symlink_alias = global_arts.join("latest.html");
+
+        fs::write(&global_report, "<h1>Proof</h1>")?;
+        fs::write(&sess_plan, "# Plan")?;
+        fs::write(&ws_note, "# Workspace")?;
+        fs::write(&other_secret, "# Private")?;
+        fs::write(&dotfile, "# Hidden")?;
+        std::os::unix::fs::symlink(&global_report, &symlink_alias)?;
+
+        let base = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        File::open(&ws_note)?.set_modified(base + Duration::from_secs(10))?;
+        File::open(&sess_plan)?.set_modified(base + Duration::from_secs(20))?;
+        File::open(&global_report)?.set_modified(base + Duration::from_secs(30))?;
+
+        let entries = scan_session_artifacts("sess-1", &ws, Some(&owo_home), 25);
+        let titles: Vec<&str> = entries.iter().map(|e| e.title.as_str()).collect();
+        assert_eq!(
+            titles,
+            vec!["proof-report.html", "session-plan.md", "workspace-note.md"],
+            "expected newest-first global + session + workspace artifacts"
+        );
+        assert!(
+            !titles.iter().any(|t| matches!(*t, "other-only.md" | ".hidden.md" | "latest.html")),
+            "must exclude sibling session subdirs, dotfiles, and symlinks"
+        );
+
+        let bounded = scan_session_artifacts("sess-1", &ws, Some(&owo_home), 2);
+        assert_eq!(bounded.len(), 2);
+        assert_eq!(bounded[0].title, "proof-report.html");
+
+        let traversal = scan_session_artifacts("../sess-1", &ws, Some(&owo_home), 25);
+        assert!(
+            traversal.is_empty(),
+            "traversal session_id must fail closed and never leak global or workspace files"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+        Ok(())
+    }
 }

@@ -1,6 +1,6 @@
 # Workspace tickets and provider observations
 
-In live Mux, ⌘R requests a refresh through OwO Control. The equivalent CLI requests are
+In live Mux, entering a local Git checkout with an unprimed or stale non-failed snapshot automatically triggers one throttled `auth.workspace_refresh` through OwO Control, and ⌘R requests an explicit refresh at any time. The equivalent CLI requests are
 
 ```sh
 owo auth workspace_refresh --json '{"cwd":"/absolute/workspace"}'

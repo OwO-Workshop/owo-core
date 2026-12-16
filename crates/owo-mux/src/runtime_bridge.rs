@@ -936,6 +936,7 @@ pub struct MuxRuntime<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> {
     authd_providers: Vec<AuthProviderSummary>,
     authd_online: bool,
     active_right_panel_session_id: String,
+    active_right_panel_cwd: PathBuf,
     session_tickets_cache: HashMap<String, CachedSessionTickets>,
     session_artifacts_cache: HashMap<String, CachedSessionArtifacts>,
     artifact_opens: std::collections::VecDeque<(String, PathBuf)>,
@@ -1099,6 +1100,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         audio.register_default_buddy_cues();
 
         let initial_active_sid = shell.left_rail().active_session_id().to_owned();
+        let initial_active_cwd = shell.active_session_cwd().to_path_buf();
         let mut runtime = Self {
             clock: shared_clock,
             shell,
@@ -1136,6 +1138,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             authd_providers: Vec::new(),
             authd_online: false,
             active_right_panel_session_id: initial_active_sid,
+            active_right_panel_cwd: initial_active_cwd,
             session_tickets_cache: HashMap::new(),
             session_artifacts_cache: HashMap::new(),
             artifact_opens: Default::default(),
@@ -1853,6 +1856,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
 
     pub fn poll_active_terminal(&mut self) -> Result<usize, RenderError> {
         let _ = self.sync_active_session_scope();
+        let prev_cwd = self.shell.active_session_cwd().to_path_buf();
         let bg = std::mem::take(&mut self.pending_background_terminal_bytes);
         let was_attached = self.shell.terminal().is_attached();
         match self.shell.poll_active_terminal() {
@@ -1860,6 +1864,10 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                 if self.shell.terminal().is_attached() != was_attached {
                     self.pty_attachment_epoch = self.pty_attachment_epoch.wrapping_add(1);
                     self.pending_terminal_dirty = true;
+                    self.pending_session_status_dirty = true;
+                }
+                if self.shell.active_session_cwd() != prev_cwd {
+                    let _ = self.sync_active_session_scope();
                     self.pending_session_status_dirty = true;
                 }
                 let _ = self.sync_live_session_statuses(bytes);
@@ -1888,6 +1896,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
     /// `bytes_read > 0` burst activity from the AppKit render thread.
     pub(crate) fn poll_active_terminal_from_bridge(&mut self) -> Result<usize, RenderError> {
         let _ = self.sync_active_session_scope();
+        let prev_cwd = self.shell.active_session_cwd().to_path_buf();
         let was_attached = self.shell.terminal().is_attached();
         let prev_generation = self.shell.terminal().screen().generation();
         match self.shell.poll_active_terminal() {
@@ -1896,8 +1905,13 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                 if attach_changed {
                     self.pty_attachment_epoch = self.pty_attachment_epoch.wrapping_add(1);
                 }
+                let cwd_changed = self.shell.active_session_cwd() != prev_cwd;
+                if cwd_changed {
+                    let _ = self.sync_active_session_scope();
+                }
                 let state_changed = bytes > 0
                     || attach_changed
+                    || cwd_changed
                     || self.shell.terminal().screen().generation() != prev_generation;
                 if bytes > 0 {
                     self.pending_background_terminal_bytes =
@@ -2416,12 +2430,17 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             self.pending_session_status_dirty = true;
         }
         let active_cwd = self.shell.active_session_cwd().to_path_buf();
-        let changed_cwd = self.session_tickets_cache.get(&active_sid)
+        let session_changed = self.active_right_panel_session_id != active_sid;
+        let same_session_cwd_changed =
+            !session_changed && self.active_right_panel_cwd != active_cwd;
+        let stale_cache_cwd = self
+            .session_tickets_cache
+            .get(&active_sid)
             .is_some_and(|cached| cached.cwd != active_cwd);
-        if changed_cwd {
+        if stale_cache_cwd {
             self.session_tickets_cache.remove(&active_sid);
         }
-        if self.active_right_panel_session_id == active_sid && !changed_cwd {
+        if !session_changed && !same_session_cwd_changed && !stale_cache_cwd {
             if self.shell.is_live_workspace()
                 && self.shell.right_panel().active_workspace_label.is_none()
             {
@@ -2432,6 +2451,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         }
 
         self.active_right_panel_session_id = active_sid.clone();
+        self.active_right_panel_cwd = active_cwd.clone();
         let live_ids: std::collections::HashSet<&str> = self
             .shell
             .left_rail()
@@ -4743,6 +4763,7 @@ enum PendingMuxReq {
     Workspace {
         sid: String,
         cwd: String,
+        is_refresh: bool,
     },
     AuthSwitch,
     AuthSwitchConfirm,
@@ -4774,6 +4795,10 @@ enum PendingMuxReq {
     PtySessionResize,
     PtySessionRename,
     PtySessionMove,
+    PtySessionSetCwd {
+        session: String,
+        cwd: String,
+    },
     PtySessionClose,
     PtyFolderCreate,
     PtyFolderRename,
@@ -4789,6 +4814,7 @@ enum PendingMuxReq {
     ArtifactList {
         session: String,
         pty: String,
+        cwd: String,
     },
     ArtifactOpen {
         session: String,
@@ -4822,6 +4848,9 @@ struct BridgePendingFlags {
     health_pending: bool,
     auth_pending: bool,
     workspace_pending: bool,
+    artifact_list_pending: bool,
+    artifact_list_retry_after: Option<Instant>,
+    in_flight_set_cwds: HashMap<String, String>,
     speak_pending: bool,
 }
 
@@ -4864,6 +4893,19 @@ fn sweep_expired_pending_reqs(
             }
             PendingMuxReq::ServiceHealth => flags.health_pending = false,
             PendingMuxReq::Workspace { .. } => flags.workspace_pending = false,
+            PendingMuxReq::ArtifactList { .. } => {
+                flags.artifact_list_pending = false;
+                flags.artifact_list_retry_after = Some(now + Duration::from_secs(2));
+            }
+            PendingMuxReq::PtySessionSetCwd { session, cwd } => {
+                if flags
+                    .in_flight_set_cwds
+                    .get(&session)
+                    .is_some_and(|v| v == &cwd)
+                {
+                    flags.in_flight_set_cwds.remove(&session);
+                }
+            }
             PendingMuxReq::AuthList => flags.auth_pending = false,
             PendingMuxReq::SpeakDictationList => flags.speak_pending = false,
             PendingMuxReq::PtyFolderList => flags.pty_folder_list_pending = false,
@@ -6231,6 +6273,68 @@ fn request_pty_session_rename<W: io::Write>(
     )
 }
 
+fn request_pty_session_set_cwd<W: io::Write>(
+    stream: &mut W,
+    next_req_id: &mut u64,
+    pending: &mut HashMap<u64, InFlightMuxReq>,
+    max_frame_bytes: usize,
+    ui_session_id: &str,
+    pty_session_id: &str,
+    cwd: &str,
+) -> Result<(), CtlError> {
+    let mut args = Map::new();
+    args.insert("session_id".into(), Value::String(pty_session_id.to_owned()));
+    args.insert("cwd".into(), Value::String(cwd.to_owned()));
+
+    let mut params = Map::new();
+    params.insert("service_id".into(), Value::String("ptyd".to_owned()));
+    params.insert(
+        "action".into(),
+        Value::String("session_set_cwd".to_owned()),
+    );
+    params.insert("arguments".into(), Value::Object(args));
+
+    send_req(
+        stream,
+        next_req_id,
+        pending,
+        max_frame_bytes,
+        "service.call",
+        params,
+        PendingMuxReq::PtySessionSetCwd {
+            session: ui_session_id.to_owned(),
+            cwd: cwd.to_owned(),
+        },
+    )
+}
+
+const WORKSPACE_AUTO_PRIME_COOLDOWN: Duration = Duration::from_secs(60);
+
+fn canonical_workspace_key(cwd: &Path) -> PathBuf {
+    std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf())
+}
+
+fn should_auto_prime_workspace(
+    result: &Map<String, Value>,
+    cwd: &Path,
+    primed: &HashMap<PathBuf, Instant>,
+    now: Instant,
+) -> bool {
+    if result.get("refreshing") == Some(&Value::Bool(true))
+        || result.get("failed") == Some(&Value::Bool(true))
+        || result.get("stale") != Some(&Value::Bool(true))
+    {
+        return false;
+    }
+    if crate::live_data::resolve_git_repo_root(cwd).is_none() {
+        return false;
+    }
+    let key = canonical_workspace_key(cwd);
+    primed
+        .get(&key)
+        .is_none_or(|last| now.saturating_duration_since(*last) >= WORKSPACE_AUTO_PRIME_COOLDOWN)
+}
+
 fn request_pty_session_move<W: io::Write>(
     stream: &mut W,
     next_req_id: &mut u64,
@@ -6882,13 +6986,16 @@ fn run_owod_mux_connected_session<T: MuxRenderTarget, C: Clock, B: AudioOutputBa
     let mut pty_list_checked = false;
     let mut pty_refresh_queued = false;
     let mut presets_loaded = false;
-    let mut listed_session = None;
+    let mut listed_session: Option<(String, String, String)> = None;
     let mut box_status_checked = false;
     let mut last_health_at: Option<Instant> = None;
     let mut auth_online = false;
+    let mut ptyd_online = ptyd_seen;
     let mut workspace_last = None;
     let mut workspace_target: Option<(String, String)> = None;
     let mut workspace_delay = crate::live_data::GITHUB_ISSUES_INTERVAL;
+    let mut workspace_auto_prime: Option<(String, String)> = None;
+    let mut workspace_auto_primed: HashMap<PathBuf, Instant> = HashMap::new();
     let mut last_auth_at: Option<Instant> = None;
     let mut speak_online = false;
     let mut last_speak_at: Option<Instant> = None;
@@ -6925,6 +7032,11 @@ fn run_owod_mux_connected_session<T: MuxRenderTarget, C: Clock, B: AudioOutputBa
             }
             if svc_id == Some("ptyd") && !removed {
                 ptyd_seen = true;
+                ptyd_online = true;
+            }
+            if svc_id == Some("auth") && !removed {
+                workspace_auto_primed.clear();
+                workspace_last = None;
             }
             if let Ok(mut guard) = runtime.lock() {
                 if svc_id == Some("ptyd") {
@@ -7053,8 +7165,9 @@ fn run_owod_mux_connected_session<T: MuxRenderTarget, C: Clock, B: AudioOutputBa
                 pty_map_snapshot,
                 stale_pty_streams,
                 (
-                    guard.shell().right_panel().active_tab
-                        == crate::right_panel::RightPanelTab::Files,
+                    guard.shell().right_panel().is_open
+                        && guard.shell().right_panel().active_tab
+                            == crate::right_panel::RightPanelTab::Files,
                     std::mem::take(&mut guard.artifact_opens),
                 ),
                 cols,
@@ -7118,17 +7231,40 @@ fn run_owod_mux_connected_session<T: MuxRenderTarget, C: Clock, B: AudioOutputBa
             }
         }
 
-        // Fetch on presentation, session changes and explicit refresh. No per-frame directory walk.
+        // Fetch on presentation, session/CWD changes, reconnect retry, and explicit refresh. No per-frame directory walk.
         let target = live_pty_id
             .as_ref()
             .filter(|_| show_files)
-            .map(|id| (active_ui_id.clone(), id.clone()));
-        if target != listed_session || force_owod_refresh || ptyd_refresh_requested {
-            if let Some((session, id)) = &target {
+            .map(|id| (active_ui_id.clone(), id.clone(), active_cwd.clone()));
+        let active_cwd_sync_pending = flags.in_flight_set_cwds.contains_key(&active_ui_id)
+            || actions.iter().any(|action| {
+                matches!(
+                    action,
+                    PtyShellAction::SetSessionCwd { session_id, .. } if *session_id == active_ui_id
+                )
+            });
+        if target.is_none() {
+            listed_session = None;
+            flags.artifact_list_retry_after = None;
+        } else if let Some((session, id, cwd)) = &target {
+            let explicit = force_owod_refresh || ptyd_refresh_requested;
+            if explicit && flags.artifact_list_pending {
+                listed_session = None;
+            }
+            let now_art = Instant::now();
+            let retry_ready = explicit
+                || flags
+                    .artifact_list_retry_after
+                    .is_none_or(|at| now_art >= at);
+            if !active_cwd_sync_pending
+                && !flags.artifact_list_pending
+                && retry_ready
+                && (listed_session.as_ref() != target.as_ref() || explicit)
+            {
                 let params = Map::from_iter([
                     ("service_id".into(), json!("ptyd")),
                     ("action".into(), json!("artifact_list")),
-                    ("arguments".into(), json!({"session_id":id})),
+                    ("arguments".into(), json!({"session_id": id})),
                 ]);
                 send_req(
                     &mut stream,
@@ -7140,10 +7276,12 @@ fn run_owod_mux_connected_session<T: MuxRenderTarget, C: Clock, B: AudioOutputBa
                     PendingMuxReq::ArtifactList {
                         session: session.clone(),
                         pty: id.clone(),
+                        cwd: cwd.clone(),
                     },
                 )?;
+                flags.artifact_list_pending = true;
+                flags.artifact_list_retry_after = None;
             }
-            listed_session = target;
         }
         for (session, path) in artifact_opens {
             let params = Map::from_iter([
@@ -7396,11 +7534,19 @@ fn run_owod_mux_connected_session<T: MuxRenderTarget, C: Clock, B: AudioOutputBa
                 Err(err) => eprintln!("owo-mux service.health dispatch failed: {err}"),
             }
         }
+        let auto_prime = if auth_online && !flags.workspace_pending {
+            workspace_auto_prime
+                .take()
+                .filter(|(sid, cwd)| sid == &active_ui_id && cwd == &active_cwd)
+        } else {
+            None
+        };
+        let refresh_req = workspace_refresh.or(auto_prime);
         let changed = workspace_target
             .as_ref()
             .is_none_or(|(sid, cwd)| sid != &active_ui_id || cwd != &active_cwd);
         if is_live_ws
-            && (workspace_refresh.is_some()
+            && (refresh_req.is_some()
                 || (auth_online
                     && !flags.workspace_pending
                     && (changed
@@ -7408,17 +7554,27 @@ fn run_owod_mux_connected_session<T: MuxRenderTarget, C: Clock, B: AudioOutputBa
                             now_inst.saturating_duration_since(t) >= workspace_delay
                         }))))
         {
-            let action = if workspace_refresh.is_some() {
+            let is_refresh = refresh_req.is_some();
+            let action = if is_refresh {
                 "workspace_refresh"
             } else {
                 "workspace_status"
             };
             let (sid, cwd) =
-                workspace_refresh.unwrap_or_else(|| (active_ui_id.clone(), active_cwd.clone()));
+                refresh_req.unwrap_or_else(|| (active_ui_id.clone(), active_cwd.clone()));
+            let canonical_key = canonical_workspace_key(Path::new(&cwd));
+            if is_refresh {
+                if workspace_auto_primed.len() >= 64 {
+                    workspace_auto_primed.retain(|_, t| {
+                        now_inst.saturating_duration_since(*t) < WORKSPACE_AUTO_PRIME_COOLDOWN
+                    });
+                }
+                workspace_auto_primed.insert(canonical_key.clone(), now_inst);
+            }
             let mut params = Map::new();
             params.insert("service_id".into(), json!("auth"));
             params.insert("action".into(), json!(action));
-            params.insert("arguments".into(), json!({"cwd":cwd}));
+            params.insert("arguments".into(), json!({"cwd": cwd}));
             workspace_target = Some((sid.clone(), cwd.clone()));
             workspace_last = Some(now_inst);
             match send_req(
@@ -7428,11 +7584,18 @@ fn run_owod_mux_connected_session<T: MuxRenderTarget, C: Clock, B: AudioOutputBa
                 max_frame_bytes,
                 "service.call",
                 params,
-                PendingMuxReq::Workspace { sid, cwd },
+                PendingMuxReq::Workspace {
+                    sid,
+                    cwd,
+                    is_refresh,
+                },
             ) {
                 Ok(()) => flags.workspace_pending = true,
                 Err(err) => {
                     flags.workspace_pending = false;
+                    if is_refresh {
+                        workspace_auto_primed.remove(&canonical_key);
+                    }
                     eprintln!("owo-mux auth.{action} dispatch failed: {err}");
                 }
             }
@@ -7734,6 +7897,27 @@ fn run_owod_mux_connected_session<T: MuxRenderTarget, C: Clock, B: AudioOutputBa
                         eprintln!("owo-mux pty session_move failed: {err}");
                     }
                 }
+                PtyShellAction::SetSessionCwd { session_id, cwd } => {
+                    let target_pty = pty_map_snapshot
+                        .get(&session_id)
+                        .map_or(session_id.as_str(), String::as_str);
+                    match request_pty_session_set_cwd(
+                        &mut stream,
+                        &mut next_req_id,
+                        &mut pending,
+                        max_frame_bytes,
+                        &session_id,
+                        target_pty,
+                        &cwd,
+                    ) {
+                        Ok(()) => {
+                            flags.in_flight_set_cwds.insert(session_id, cwd);
+                        }
+                        Err(err) => {
+                            eprintln!("owo-mux pty session_set_cwd failed: {err}");
+                        }
+                    }
+                }
                 PtyShellAction::CreateFolder {
                     folder_id,
                     name,
@@ -8027,8 +8211,18 @@ fn run_owod_mux_connected_session<T: MuxRenderTarget, C: Clock, B: AudioOutputBa
                             &mut flags.shm_retry_after,
                         );
                     }
-                    if svc_id == Some("ptyd") && !removed {
-                        ptyd_seen = true;
+                    if svc_id == Some("ptyd") {
+                        if !removed {
+                            ptyd_seen = true;
+                            ptyd_online = true;
+                            flags.artifact_list_retry_after = None;
+                        } else if key == "overview" {
+                            ptyd_online = false;
+                        }
+                    }
+                    if svc_id == Some("auth") && !removed {
+                        workspace_auto_primed.clear();
+                        workspace_last = None;
                     }
                     if let Ok(mut guard) = runtime.lock() {
                         if svc_id == Some("ptyd") {
@@ -8283,8 +8477,27 @@ fn run_owod_mux_connected_session<T: MuxRenderTarget, C: Clock, B: AudioOutputBa
                             let _ = guard.apply_ptyd_file_push_result(&ui_session_id, &result);
                         }
                     }
-                    PendingMuxReq::ArtifactList { session, pty } => {
+                    PendingMuxReq::PtySessionSetCwd { session, cwd } => {
+                        if flags
+                            .in_flight_set_cwds
+                            .get(&session)
+                            .is_some_and(|v| v == &cwd)
+                        {
+                            flags.in_flight_set_cwds.remove(&session);
+                        }
+                        if listed_session
+                            .as_ref()
+                            .is_some_and(|(listed_sid, _, _)| listed_sid == &session)
+                        {
+                            listed_session = None;
+                        }
+                        flags.artifact_list_retry_after = None;
+                    }
+                    PendingMuxReq::ArtifactList { session, pty, cwd } => {
+                        flags.artifact_list_pending = false;
                         if result.get("session_id").and_then(Value::as_str) != Some(pty.as_str()) {
+                            flags.artifact_list_retry_after =
+                                Some(Instant::now() + Duration::from_secs(2));
                             eprintln!("Discarding artifact list with a mismatched PTY session");
                             continue;
                         }
@@ -8295,9 +8508,11 @@ fn run_owod_mux_connected_session<T: MuxRenderTarget, C: Clock, B: AudioOutputBa
                                 if let Ok(mut guard) = runtime.lock() {
                                     if guard.pty_id_for_session(&session) != Some(pty.as_str())
                                         || session != guard.shell().left_rail().active_session_id()
+                                        || guard.shell().active_session_cwd() != Path::new(&cwd)
                                     {
                                         continue;
                                     }
+                                    listed_session = Some((session.clone(), pty, cwd));
                                     guard
                                         .session_artifacts_cache
                                         .entry(session.clone())
@@ -8305,16 +8520,22 @@ fn run_owod_mux_connected_session<T: MuxRenderTarget, C: Clock, B: AudioOutputBa
                                         .owner_files = files;
                                     guard.shell_mut().right_panel_mut().artifact_list_error = None;
                                     guard.sync_live_artifacts();
+                                    guard.notify_host_wake();
                                 }
                             }
-                            Err(err) => eprintln!("Malformed artifact list: {err}"),
+                            Err(err) => {
+                                flags.artifact_list_retry_after =
+                                    Some(Instant::now() + Duration::from_secs(2));
+                                eprintln!("Malformed artifact list: {err}");
+                            }
                         }
                     }
                     PendingMuxReq::ArtifactOpen { session, path } => {
-                        if let Some(text) = result.get("preview").and_then(Value::as_str) {
-                            if let Ok(mut guard) = runtime.lock() {
+                        if let Ok(mut guard) = runtime.lock() {
+                            if let Some(text) = result.get("preview").and_then(Value::as_str) {
                                 guard.apply_artifact_preview(&session, &path, text.to_owned());
                             }
+                            guard.notify_host_wake();
                         }
                     }
                     PendingMuxReq::PtyArtifactPull { artifact_id } => {
@@ -8335,9 +8556,19 @@ fn run_owod_mux_connected_session<T: MuxRenderTarget, C: Clock, B: AudioOutputBa
                                 .daemons
                                 .iter()
                                 .any(|d| d.name == "owo-buddyd" && d.online);
+                            let prev_auth_online = auth_online;
                             auth_online = auth_on;
+                            if auth_on && !prev_auth_online {
+                                workspace_auto_primed.clear();
+                                workspace_last = None;
+                            }
                             speak_online = speak_on;
+                            let prev_ptyd_online = ptyd_online;
+                            ptyd_online = ptyd_on;
                             if ptyd_on {
+                                if !prev_ptyd_online {
+                                    flags.artifact_list_retry_after = None;
+                                }
                                 ptyd_seen = true;
                             }
                             if buddy_now_on && !buddy_online {
@@ -8359,15 +8590,30 @@ fn run_owod_mux_connected_session<T: MuxRenderTarget, C: Clock, B: AudioOutputBa
                             );
                         }
                     }
-                    PendingMuxReq::Workspace { sid, cwd } => {
+                    PendingMuxReq::Workspace {
+                        sid,
+                        cwd,
+                        is_refresh,
+                    } => {
                         flags.workspace_pending = false;
                         workspace_delay = if result.get("refreshing") == Some(&Value::Bool(true)) {
                             Duration::from_millis(250)
                         } else {
                             crate::live_data::GITHUB_ISSUES_INTERVAL
                         };
+                        if !is_refresh
+                            && should_auto_prime_workspace(
+                                &result,
+                                Path::new(&cwd),
+                                &workspace_auto_primed,
+                                Instant::now(),
+                            )
+                        {
+                            workspace_auto_prime = Some((sid.clone(), cwd.clone()));
+                        }
                         if let Ok(mut guard) = runtime.lock() {
                             guard.apply_workspace_status(sid, &cwd, Some(&result));
+                            guard.notify_host_wake();
                         }
                     }
                     PendingMuxReq::AuthList => {
@@ -8505,6 +8751,9 @@ fn run_owod_mux_connected_session<T: MuxRenderTarget, C: Clock, B: AudioOutputBa
                             }
                             let had_live =
                                 guard.apply_live_ptyd_sessions_inner(&result, clear_if_empty);
+                            for (sid, cwd) in &flags.in_flight_set_cwds {
+                                guard.shell_mut().apply_session_cwd(sid, cwd);
+                            }
                             if had_live || clear_if_empty {
                                 guard.set_last_ptyd_error(None);
                             }
@@ -8897,11 +9146,22 @@ fn run_owod_mux_connected_session<T: MuxRenderTarget, C: Clock, B: AudioOutputBa
                     PendingMuxReq::ServiceHealth => {
                         flags.health_pending = false;
                     }
-                    PendingMuxReq::Workspace { sid, cwd } => {
+                    PendingMuxReq::Workspace {
+                        sid,
+                        cwd,
+                        is_refresh,
+                    } => {
                         flags.workspace_pending = false;
-                        workspace_delay = crate::live_data::GITHUB_ISSUES_INTERVAL;
-                        if let Ok(mut guard) = runtime.lock() {
-                            guard.apply_workspace_status(sid, &cwd, None);
+                        if is_refresh && error.code == ErrorCode::Conflict {
+                            workspace_auto_primed
+                                .remove(&canonical_workspace_key(Path::new(&cwd)));
+                            workspace_delay = Duration::from_millis(500);
+                        } else {
+                            workspace_delay = crate::live_data::GITHUB_ISSUES_INTERVAL;
+                            if let Ok(mut guard) = runtime.lock() {
+                                guard.apply_workspace_status(sid, &cwd, None);
+                                guard.notify_host_wake();
+                            }
                         }
                     }
                     PendingMuxReq::AuthList => {
@@ -9093,7 +9353,24 @@ fn run_owod_mux_connected_session<T: MuxRenderTarget, C: Clock, B: AudioOutputBa
                     PendingMuxReq::PtyFilePush { .. } => {
                         eprintln!("owo-mux pty file_push rejected: {}", error.message);
                     }
-                    PendingMuxReq::ArtifactList { session, pty } => {
+                    PendingMuxReq::PtySessionSetCwd { session, cwd } => {
+                        if flags
+                            .in_flight_set_cwds
+                            .get(&session)
+                            .is_some_and(|v| v == &cwd)
+                        {
+                            flags.in_flight_set_cwds.remove(&session);
+                        }
+                        eprintln!(
+                            "owo-mux pty session_set_cwd rejected for {session} ({}): {}",
+                            error.code, error.message
+                        );
+                    }
+                    PendingMuxReq::ArtifactList { session, pty, .. } => {
+                        flags.artifact_list_pending = false;
+                        listed_session = None;
+                        flags.artifact_list_retry_after =
+                            Some(Instant::now() + Duration::from_secs(2));
                         eprintln!("Artifact list unavailable for {session}: {}", error.message);
                         if let Ok(mut guard) = runtime.lock() {
                             if session == guard.shell().left_rail().active_session_id()
@@ -9101,6 +9378,7 @@ fn run_owod_mux_connected_session<T: MuxRenderTarget, C: Clock, B: AudioOutputBa
                             {
                                 guard.shell_mut().right_panel_mut().artifact_list_error =
                                     Some(format!("Files unavailable ({})", error.code));
+                                guard.notify_host_wake();
                             }
                         }
                     }
@@ -9114,6 +9392,7 @@ fn run_owod_mux_connected_session<T: MuxRenderTarget, C: Clock, B: AudioOutputBa
                                     error.code, error.message
                                 ),
                             );
+                            guard.notify_host_wake();
                         }
                     }
                     PendingMuxReq::PtyArtifactPull { artifact_id } => {
@@ -9186,6 +9465,22 @@ fn run_owod_mux_connected_session<T: MuxRenderTarget, C: Clock, B: AudioOutputBa
                         folder_id.as_deref(),
                     ) {
                         eprintln!("owo-mux shutdown session_move failed: {err}");
+                    }
+                }
+                PtyShellAction::SetSessionCwd { session_id, cwd } => {
+                    let target_pty = pty_map
+                        .get(&session_id)
+                        .map_or(session_id.as_str(), String::as_str);
+                    if let Err(err) = request_pty_session_set_cwd(
+                        &mut stream,
+                        &mut next_req_id,
+                        &mut pending,
+                        max_frame_bytes,
+                        &session_id,
+                        target_pty,
+                        &cwd,
+                    ) {
+                        eprintln!("owo-mux shutdown session_set_cwd failed: {err}");
                     }
                 }
                 PtyShellAction::CreateFolder {
@@ -11219,6 +11514,98 @@ mod tests {
             rt.poll_live_data(),
             "error in poll_active_terminal after background drain must preserve pending_terminal_dirty"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn should_auto_prime_workspace_gates_git_stale_and_cooldown(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let root = std::env::temp_dir().join(format!("owo-autoprime-unit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let git_repo = root.join("git-repo");
+        let non_git = root.join("plain-dir");
+        std::fs::create_dir_all(git_repo.join(".git"))?;
+        std::fs::create_dir_all(&non_git)?;
+
+        let unprimed: Map<String, Value> = serde_json::from_value(json!({
+            "refreshing": false,
+            "failed": false,
+            "stale": true,
+            "tickets": null
+        }))?;
+        let refreshing: Map<String, Value> = serde_json::from_value(json!({
+            "refreshing": true,
+            "failed": false,
+            "stale": true
+        }))?;
+        let failed: Map<String, Value> = serde_json::from_value(json!({
+            "refreshing": false,
+            "failed": true,
+            "stale": true
+        }))?;
+        let fresh: Map<String, Value> = serde_json::from_value(json!({
+            "refreshing": false,
+            "failed": false,
+            "stale": false
+        }))?;
+
+        let now = Instant::now();
+        let mut primed = HashMap::new();
+        assert!(should_auto_prime_workspace(&unprimed, &git_repo, &primed, now));
+        assert!(!should_auto_prime_workspace(&unprimed, &non_git, &primed, now));
+        assert!(!should_auto_prime_workspace(&refreshing, &git_repo, &primed, now));
+        assert!(!should_auto_prime_workspace(&failed, &git_repo, &primed, now));
+        assert!(!should_auto_prime_workspace(&fresh, &git_repo, &primed, now));
+
+        primed.insert(canonical_workspace_key(&git_repo), now);
+        assert!(!should_auto_prime_workspace(&unprimed, &git_repo, &primed, now));
+        assert!(should_auto_prime_workspace(
+            &unprimed,
+            &git_repo,
+            &primed,
+            now + WORKSPACE_AUTO_PRIME_COOLDOWN
+        ));
+
+        let _ = std::fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[test]
+    fn sync_active_session_scope_resets_panel_state_after_unprimed_cwd_change(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let root = std::env::temp_dir().join(format!("owo-scope-cwd-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dir_home = root.join("home-dir");
+        let dir_proj = root.join("my-project");
+        std::fs::create_dir_all(&dir_home)?;
+        std::fs::create_dir_all(&dir_proj)?;
+
+        let mut rt = MuxRuntime::new_live(
+            ManualClock::new(1_000),
+            crate::raster::SceneRasterTarget::new()?,
+            MockAudioBackend::new(),
+            false,
+            Some(dir_home.clone()),
+        )?;
+        let active_id = rt.shell().left_rail().active_session_id().to_owned();
+        let _ = rt.sync_active_session_scope();
+        rt.shell_mut().right_panel_mut().tickets_empty_reason =
+            Some("Press ⌘R to refresh issues.".to_owned());
+        rt.shell_mut().right_panel_mut().preview_artifact_idx = Some(0);
+
+        // Even with zero cached tickets, changing CWD must trigger scope resync and clear stale panel state.
+        rt.shell_mut()
+            .apply_session_cwd(&active_id, &dir_proj.to_string_lossy());
+        assert!(rt.sync_active_session_scope());
+        assert_eq!(rt.active_right_panel_cwd, dir_proj);
+        assert_eq!(rt.shell().right_panel().preview_artifact_idx, None);
+        assert_eq!(
+            rt.shell().right_panel().tickets_empty_reason.as_deref(),
+            Some("No open issues")
+        );
+        assert!(!rt.sync_active_session_scope());
+
+        let _ = std::fs::remove_dir_all(&root);
         Ok(())
     }
 }

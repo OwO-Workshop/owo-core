@@ -361,6 +361,7 @@ pub struct Vt100Screen {
     surface: OwOMetalSurface<GhosttyVt>,
     pending_pty_writes: VecDeque<u8>,
     pending_clipboard_store: Option<String>,
+    pending_cwd_change: Option<(String, String)>,
 }
 
 impl Vt100Screen {
@@ -371,6 +372,7 @@ impl Vt100Screen {
             surface: OwOMetalSurface::new(GhosttyVt::default_80x24()),
             pending_pty_writes: VecDeque::new(),
             pending_clipboard_store: None,
+            pending_cwd_change: None,
         }
     }
 
@@ -380,6 +382,7 @@ impl Vt100Screen {
             surface: OwOMetalSurface::new(GhosttyVt::new(cols, rows)?),
             pending_pty_writes: VecDeque::new(),
             pending_clipboard_store: None,
+            pending_cwd_change: None,
         })
     }
 
@@ -497,6 +500,11 @@ impl Vt100Screen {
     /// Drains the latest OSC 52 clipboard payload emitted by the terminal application, if any.
     pub fn take_pending_clipboard_store(&mut self) -> Option<String> {
         self.pending_clipboard_store.take()
+    }
+
+    /// Drains the latest OSC 7 `(path, host)` working-directory change emitted by the terminal, if any.
+    pub fn take_pending_cwd_change(&mut self) -> Option<(String, String)> {
+        self.pending_cwd_change.take()
     }
 
     #[must_use]
@@ -798,8 +806,10 @@ impl Vt100Screen {
                 VtEvent::ClipboardStore(text) => {
                     self.pending_clipboard_store = Some(text);
                 }
+                VtEvent::CwdChanged { path, host } => {
+                    self.pending_cwd_change = Some((path, host));
+                }
                 VtEvent::TitleChanged(_)
-                | VtEvent::CwdChanged { .. }
                 | VtEvent::Bell
                 | VtEvent::AgentActivity(_) => {}
             }
@@ -1004,6 +1014,11 @@ impl PtyStreamTerminal {
     /// Drains the latest OSC 52 clipboard payload emitted by the terminal application, if any.
     pub fn take_pending_clipboard_store(&mut self) -> Option<String> {
         self.screen.take_pending_clipboard_store()
+    }
+
+    /// Drains the latest OSC 7 `(path, host)` working-directory change emitted by the terminal, if any.
+    pub fn take_pending_cwd_change(&mut self) -> Option<(String, String)> {
+        self.screen.take_pending_cwd_change()
     }
 
     /// Feeds historical scrollback bytes during attach/reattach without emitting terminal query

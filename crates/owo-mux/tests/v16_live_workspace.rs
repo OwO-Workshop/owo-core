@@ -5250,12 +5250,13 @@ fn ticket_210_session_scoped_tickets_and_artifacts_switch_cleanly_without_cross_
             .collect();
     assert!(alpha_arts.iter().any(|t| t == "alpha-only.html"));
     assert!(alpha_arts.iter().any(|t| t == "alpha-plan.md"));
+    assert!(alpha_arts.iter().any(|t| t == "unrelated-global.md"));
     assert!(
         !alpha_arts.iter().any(|t| matches!(
             t.as_str(),
-            "beta-only.json" | "beta-spec.md" | "unrelated-global.md" | "gamma-only.md"
+            "beta-only.json" | "beta-spec.md" | "gamma-only.md"
         )),
-        "alpha session must never include beta, gamma, or unrelated global artifacts"
+        "alpha session must never include beta or gamma session artifacts"
     );
 
     let beta_arts: Vec<String> =
@@ -5265,12 +5266,13 @@ fn ticket_210_session_scoped_tickets_and_artifacts_switch_cleanly_without_cross_
             .collect();
     assert!(beta_arts.iter().any(|t| t == "beta-only.json"));
     assert!(beta_arts.iter().any(|t| t == "beta-spec.md"));
+    assert!(beta_arts.iter().any(|t| t == "unrelated-global.md"));
     assert!(
         !beta_arts.iter().any(|t| matches!(
             t.as_str(),
-            "alpha-only.html" | "alpha-plan.md" | "unrelated-global.md" | "gamma-only.md"
+            "alpha-only.html" | "alpha-plan.md" | "gamma-only.md"
         )),
-        "beta session must never include alpha, gamma, or unrelated global artifacts"
+        "beta session must never include alpha or gamma session artifacts"
     );
 
     // Path traversal session identifier must fail closed and never escape into sess-alpha.

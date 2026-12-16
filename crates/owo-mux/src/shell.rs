@@ -300,6 +300,10 @@ pub enum PtyShellAction {
         session_id: String,
         folder_id: Option<String>,
     },
+    SetSessionCwd {
+        session_id: String,
+        cwd: String,
+    },
     CreateFolder {
         folder_id: String,
         name: String,
@@ -1495,11 +1499,11 @@ impl BoringShell {
     /// tickets, dictations, files, auth providers, or synthetic wire frames.
     #[must_use]
     pub fn with_v16_live_workspace(cwd: Option<PathBuf>, hostname: Option<String>) -> Self {
-        let root_cwd = cwd
-            .filter(|p| !p.as_os_str().is_empty())
-            .or_else(|| std::env::current_dir().ok())
-            .or_else(user_home_dir)
-            .unwrap_or_else(|| PathBuf::from("."));
+        let root_cwd = resolve_live_workspace_cwd(
+            cwd,
+            std::env::current_dir().ok(),
+            user_home_dir(),
+        );
         let host = hostname
             .map(|h| h.trim().to_owned())
             .filter(|h| !h.is_empty())
@@ -4882,9 +4886,77 @@ impl BoringShell {
     }
 
     pub(crate) fn apply_session_cwd(&mut self, id: &str, cwd: &str) {
-        if let Some(dir) = self.session_cwds.get_mut(id) {
-            *dir = PathBuf::from(cwd);
+        if !id.trim().is_empty() && !cwd.trim().is_empty() {
+            self.session_cwds.insert(id.to_owned(), PathBuf::from(cwd));
         }
+    }
+
+    fn is_local_session_host(&self, host: &str) -> bool {
+        let trimmed = host.trim();
+        trimmed.is_empty()
+            || trimmed.eq_ignore_ascii_case("local")
+            || trimmed.eq_ignore_ascii_case(&self.local_hostname)
+    }
+
+    fn push_set_session_cwd_action(&mut self, session_id: String, cwd: String) {
+        if let Some(existing) = self.pending_pty_actions.iter_mut().rev().find_map(|a| match a {
+            PtyShellAction::SetSessionCwd {
+                session_id: sid,
+                cwd: c,
+            } if *sid == session_id => Some(c),
+            _ => None,
+        }) {
+            *existing = cwd;
+            return;
+        }
+        self.pending_pty_actions
+            .push(PtyShellAction::SetSessionCwd { session_id, cwd });
+    }
+
+    fn apply_osc7_cwd_change(&mut self, session_id: &str, raw_path: &str, host: &str) -> bool {
+        let Some(session) = self
+            .left_rail
+            .sessions()
+            .iter()
+            .find(|s| s.id == session_id)
+        else {
+            return false;
+        };
+        if !self.is_local_session_host(&session.host)
+            || !is_local_osc7_host(host, &self.local_hostname)
+        {
+            return false;
+        }
+        let Some(validated) = validate_local_osc7_cwd(raw_path) else {
+            return false;
+        };
+        if self.session_cwds.get(session_id) == Some(&validated) {
+            return false;
+        }
+        let cwd_str = validated.to_string_lossy().into_owned();
+        self.session_cwds.insert(session_id.to_owned(), validated);
+        self.push_set_session_cwd_action(session_id.to_owned(), cwd_str);
+        true
+    }
+
+    /// Drains any pending OSC 7 CWD notifications from active and background terminals,
+    /// updating `session_cwds` and queuing `ptyd.session_set_cwd` for changed local sessions.
+    pub(crate) fn sync_terminal_cwds(&mut self) -> bool {
+        let mut changed = false;
+        if let Some((path, host)) = self.terminal.take_pending_cwd_change() {
+            let sid = self.left_rail.active_session_id().to_owned();
+            changed |= self.apply_osc7_cwd_change(&sid, &path, &host);
+        }
+        let mut bg_cwds: Vec<(String, String, String)> = Vec::new();
+        for (sid, term) in &mut self.session_terminals {
+            if let Some((path, host)) = term.take_pending_cwd_change() {
+                bg_cwds.push((sid.clone(), path, host));
+            }
+        }
+        for (sid, path, host) in bg_cwds {
+            changed |= self.apply_osc7_cwd_change(&sid, &path, &host);
+        }
+        changed
     }
 
     pub(crate) fn report_preset_error(&mut self, message: &str) {
@@ -5260,9 +5332,16 @@ impl BoringShell {
                 },
             ));
 
-            let dir = meta
-                .cwd
-                .clone()
+            let pending_cwd = self.pending_pty_actions.iter().rev().find_map(|a| match a {
+                PtyShellAction::SetSessionCwd { session_id, cwd }
+                    if *session_id == meta.session_id =>
+                {
+                    Some(PathBuf::from(cwd))
+                }
+                _ => None,
+            });
+            let dir = pending_cwd
+                .or_else(|| meta.cwd.clone())
                 .or_else(|| {
                     persisted_meta
                         .and_then(|p| p.cwd.as_deref())
@@ -5436,6 +5515,7 @@ impl BoringShell {
                 let _ = term.take_pending_clipboard_store();
             }
         }
+        let _ = self.sync_terminal_cwds();
         active_res.map(|n| n.saturating_add(bg_total))
     }
 
@@ -16398,6 +16478,61 @@ fn palette_alias_candidates(slug: &str) -> &'static [&'static str] {
     }
 }
 
+fn resolve_live_workspace_cwd(
+    cwd: Option<PathBuf>,
+    process_cwd: Option<PathBuf>,
+    home: Option<PathBuf>,
+) -> PathBuf {
+    let explicit = cwd.filter(|p| !p.as_os_str().is_empty());
+    let current = process_cwd.filter(|p| !p.as_os_str().is_empty());
+    explicit
+        .or_else(|| {
+            current
+                .as_ref()
+                .filter(|p| p.as_path() != Path::new("/"))
+                .cloned()
+        })
+        .or(home)
+        .or(current)
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+fn strip_dot_local(host: &str) -> &str {
+    if host.len() >= 6 && host[host.len() - 6..].eq_ignore_ascii_case(".local") {
+        &host[..host.len() - 6]
+    } else {
+        host
+    }
+}
+
+fn is_local_osc7_host(host: &str, local_host: &str) -> bool {
+    let trimmed = host.trim();
+    let norm_host = strip_dot_local(trimmed);
+    let norm_local = strip_dot_local(local_host.trim());
+    trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("local")
+        || trimmed.eq_ignore_ascii_case("localhost")
+        || norm_host.eq_ignore_ascii_case(norm_local)
+}
+
+fn validate_local_osc7_cwd(raw: &str) -> Option<PathBuf> {
+    if raw.is_empty() || raw.len() > 4096 || raw.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return None;
+    }
+    let path = Path::new(raw);
+    if !path.is_absolute()
+        || path
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return None;
+    }
+    std::fs::metadata(path)
+        .ok()
+        .filter(|m| m.is_dir())
+        .map(|_| path.to_path_buf())
+}
+
 #[cfg(test)]
 mod helper_intent_tests {
     use super::*;
@@ -16768,5 +16903,103 @@ mod helper_intent_tests {
             )),
             "switching to an existing detached session must still queue ReconnectActive: {switch_actions:?}"
         );
+    }
+
+    #[test]
+    fn resolve_live_workspace_cwd_defaults_app_root_to_home() {
+        let home = Some(PathBuf::from("/tmp/fake-home"));
+        assert_eq!(
+            resolve_live_workspace_cwd(None, Some(PathBuf::from("/")), home.clone()),
+            PathBuf::from("/tmp/fake-home")
+        );
+        assert_eq!(
+            resolve_live_workspace_cwd(None, Some(PathBuf::from("/tmp/repo")), home.clone()),
+            PathBuf::from("/tmp/repo")
+        );
+        assert_eq!(
+            resolve_live_workspace_cwd(
+                Some(PathBuf::from("/")),
+                Some(PathBuf::from("/tmp/repo")),
+                home.clone()
+            ),
+            PathBuf::from("/")
+        );
+        assert_eq!(
+            resolve_live_workspace_cwd(None, Some(PathBuf::from("/")), None),
+            PathBuf::from("/")
+        );
+    }
+
+    #[test]
+    fn osc7_cwd_sync_updates_session_cwds_and_queues_coalesced_ptyd_action(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let root = std::env::temp_dir().join(format!("owo-mux-osc7-{}", std::process::id()));
+        let dir_a = root.join("repo-a");
+        let dir_b = root.join("repo-b");
+        std::fs::create_dir_all(&dir_a)?;
+        std::fs::create_dir_all(&dir_b)?;
+
+        let mut shell =
+            BoringShell::with_v16_live_workspace(Some(dir_a.clone()), Some("my-mac".into()));
+        let active_id = shell.left_rail().active_session_id().to_owned();
+        let _ = shell.take_pty_actions();
+
+        // apply_session_cwd must insert even when session_id was absent.
+        shell.apply_session_cwd("new-session", &dir_a.to_string_lossy());
+        assert_eq!(shell.session_cwds.get("new-session"), Some(&dir_a));
+
+        // Foreign OSC 7 host is ignored.
+        let foreign = format!("\x1b]7;file://prod-box.example{}\x07", dir_b.display());
+        shell.terminal_mut().screen_mut().feed_bytes(foreign.as_bytes());
+        assert!(!shell.sync_terminal_cwds());
+        assert_eq!(shell.active_session_cwd(), dir_a.as_path());
+        assert!(shell.take_pty_actions().is_empty());
+
+        // Local host with mixed-case `.Local` suffix updates session_cwds and queues SetSessionCwd,
+        // and consecutive CWD changes coalesce into a single pending SetSessionCwd action.
+        let dir_c = root.join("repo-c");
+        std::fs::create_dir_all(&dir_c)?;
+        let osc7_b = format!("\x1b]7;file://my-mac.Local{}\x07", dir_b.display());
+        let osc7_c = format!("\x1b]7;file://my-mac.local{}\x07", dir_c.display());
+        shell
+            .terminal_mut()
+            .screen_mut()
+            .feed_bytes(osc7_b.as_bytes());
+        assert!(shell.sync_terminal_cwds());
+        shell
+            .terminal_mut()
+            .screen_mut()
+            .feed_bytes(osc7_c.as_bytes());
+        assert!(shell.sync_terminal_cwds());
+        assert_eq!(shell.active_session_cwd(), dir_c.as_path());
+        let actions = shell.take_pty_actions();
+        assert_eq!(
+            actions,
+            vec![PtyShellAction::SetSessionCwd {
+                session_id: active_id.clone(),
+                cwd: dir_c.to_string_lossy().into_owned(),
+            }]
+        );
+
+        // Traversal (`..`) and non-existent paths are rejected without mutating session_cwds.
+        let bad_traversal = format!("\x1b]7;file://localhost{}/../repo-a\x07", dir_b.display());
+        shell
+            .terminal_mut()
+            .screen_mut()
+            .feed_bytes(bad_traversal.as_bytes());
+        assert!(!shell.sync_terminal_cwds());
+        assert_eq!(shell.active_session_cwd(), dir_c.as_path());
+        assert!(shell.take_pty_actions().is_empty());
+
+        // Repeating the same directory is a no-op.
+        shell
+            .terminal_mut()
+            .screen_mut()
+            .feed_bytes(osc7_c.as_bytes());
+        assert!(!shell.sync_terminal_cwds());
+        assert!(shell.take_pty_actions().is_empty());
+
+        let _ = std::fs::remove_dir_all(&root);
+        Ok(())
     }
 }

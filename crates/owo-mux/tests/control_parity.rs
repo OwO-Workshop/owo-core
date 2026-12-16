@@ -359,6 +359,7 @@ const CASES: &[Case] = &[
     ("ptyd.helper", helper::replay),
     ("ptyd.session_create", presets::launch),
     ("ptyd.session_close", presets::close),
+    ("ptyd.session_set_cwd", artifacts::set_cwd),
     ("ptyd.artifact_list", artifacts::list),
     ("ptyd.artifact_open", artifacts::open),
     ("mux.open_link", links::replay),
@@ -614,3 +615,13 @@ fn caffeine_parity() -> Result {
 
 #[path = "control_parity/discovery.rs"]
 mod discovery;
+
+#[test]
+fn git_workspace_auto_primes_once_and_wakes_host() -> Result {
+    workspace::git_workspace_auto_primes_once_and_wakes_host()
+}
+
+#[test]
+fn artifact_list_retries_after_ptyd_reconnect() -> Result {
+    artifacts::artifact_list_retries_after_ptyd_reconnect()
+}
