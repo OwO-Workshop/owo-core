@@ -2430,15 +2430,17 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             self.pending_session_status_dirty = true;
         }
         let active_cwd = self.shell.active_session_cwd().to_path_buf();
-        let changed_cwd = self.active_right_panel_cwd != active_cwd
-            || self
-                .session_tickets_cache
-                .get(&active_sid)
-                .is_some_and(|cached| cached.cwd != active_cwd);
-        if changed_cwd {
+        let session_changed = self.active_right_panel_session_id != active_sid;
+        let same_session_cwd_changed =
+            !session_changed && self.active_right_panel_cwd != active_cwd;
+        let stale_cache_cwd = self
+            .session_tickets_cache
+            .get(&active_sid)
+            .is_some_and(|cached| cached.cwd != active_cwd);
+        if stale_cache_cwd {
             self.session_tickets_cache.remove(&active_sid);
         }
-        if self.active_right_panel_session_id == active_sid && !changed_cwd {
+        if !session_changed && !same_session_cwd_changed && !stale_cache_cwd {
             if self.shell.is_live_workspace()
                 && self.shell.right_panel().active_workspace_label.is_none()
             {
