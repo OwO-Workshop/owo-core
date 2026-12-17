@@ -37,7 +37,7 @@ use owo_ctl::{
 use serde_json::{json, Map, Value};
 
 use crate::capture::{execute_capture, parse_capture_options};
-use crate::mcp::{is_third_party_plugin, McpServer};
+use crate::mcp::is_third_party_plugin;
 use crate::rpc_client::{
     parse_scalar_or_json, parse_service_call_arguments, validate_plugin_id, RpcClient, RpcError,
 };
@@ -1023,25 +1023,7 @@ fn run_local_bootstrap<R: BufRead, W: Write>(
     stdout: &mut W,
 ) -> Result<(), RpcError> {
     match command {
-        "mcp" => {
-            let list_only = match args {
-                [] => false,
-                [flag] if flag == "--list-tools" => true,
-                _ => {
-                    return Err(RpcError::InvalidArgument(
-                        "usage: owo mcp [--list-tools]".to_owned(),
-                    ));
-                }
-            };
-            let rpc = RpcClient::connect_default()?;
-            let mut server = McpServer::new(rpc);
-            if list_only {
-                let catalog = server.list_tools()?;
-                write_pretty_json(stdout, &catalog.to_list_json())?;
-                return Ok(());
-            }
-            server.serve_stdio(stdin, stdout)
-        }
+        "mcp" => mcp::run_mcp_with_io(args, stdin, stdout),
         "daemon" => daemon_cmd::run_daemon_cli(args, stdout),
         "update" => lifecycle::run_update_cli(args, stdout),
         "rollback" => lifecycle::run_rollback_cli(args, stdout),

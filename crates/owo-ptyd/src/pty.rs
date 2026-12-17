@@ -3,13 +3,13 @@
 //! master writes, automatic zombie reaping, and bidirectional `stream.open` VT100
 //! `socketpair` viewer fan-out that survives `OwO Mux` and `owod` restarts.
 
-use std::ffi::CStr;
+use std::ffi::{CStr, OsStr, OsString};
 use std::fmt;
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::SyncSender;
@@ -369,8 +369,8 @@ fn is_non_empty_env(val: Option<&std::ffi::OsStr>) -> bool {
 }
 
 fn build_default_pty_env(
-    parent_lang: Option<&std::ffi::OsStr>,
-    parent_lc_all: Option<&std::ffi::OsStr>,
+    parent_lang: Option<&OsStr>,
+    parent_lc_all: Option<&OsStr>,
     caller_env: &[(String, String)],
 ) -> Vec<(&'static str, &'static str)> {
     let mut defaults = vec![
@@ -386,6 +386,93 @@ fn build_default_pty_env(
         defaults.push(("LANG", DEFAULT_UTF8_LANG));
     }
     defaults
+}
+
+fn has_parent_traversal(path: &Path) -> bool {
+    path.components()
+        .any(|comp| matches!(comp, Component::ParentDir))
+}
+
+fn resolve_active_release_bin_dir(
+    owo_home: Option<&OsStr>,
+    home: Option<&OsStr>,
+    current_exe: Option<&Path>,
+) -> Option<PathBuf> {
+    let owo_root = owo_home
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            home.filter(|v| !v.is_empty())
+                .map(|h| Path::new(h).join(".owo"))
+        });
+
+    if let Some(root) = owo_root {
+        let release_dir = root.join("global").join("releases").join("current");
+        let symlink_safe = match std::fs::read_link(&release_dir) {
+            Ok(target) => !has_parent_traversal(&target),
+            Err(_) => true,
+        };
+        if release_dir.is_absolute()
+            && !has_parent_traversal(&release_dir)
+            && symlink_safe
+            && release_dir.is_dir()
+            && release_dir.join("owo").is_file()
+        {
+            return Some(release_dir);
+        }
+    }
+
+    if let Some(exe_dir) = current_exe.and_then(Path::parent) {
+        if exe_dir.is_absolute()
+            && !has_parent_traversal(exe_dir)
+            && exe_dir.join("owo").is_file()
+        {
+            return Some(exe_dir.to_path_buf());
+        }
+    }
+
+    None
+}
+
+fn prepend_path_dir(existing_path: Option<&OsStr>, bin_dir: &Path) -> Option<OsString> {
+    let existing: Vec<PathBuf> = existing_path
+        .filter(|p| !p.is_empty())
+        .map(|p| std::env::split_paths(p).collect())
+        .unwrap_or_default();
+    if existing.iter().any(|entry| entry == bin_dir) {
+        return None;
+    }
+    std::env::join_paths(std::iter::once(bin_dir.to_path_buf()).chain(existing)).ok()
+}
+
+fn last_caller_env<'a>(caller_env: &'a [(String, String)], key: &str) -> Option<&'a OsStr> {
+    caller_env
+        .iter()
+        .rev()
+        .find(|(k, _)| k == key)
+        .map(|(_, v)| OsStr::new(v.as_str()))
+}
+
+struct PtyPathInputs<'a> {
+    parent_owo_home: Option<&'a OsStr>,
+    parent_home: Option<&'a OsStr>,
+    parent_path: Option<&'a OsStr>,
+    current_exe: Option<&'a Path>,
+}
+
+/// Computes an updated `PATH` with the active `owo` release bin directory prepended once without
+/// clobbering or duplicating existing entries.
+fn build_pty_path_with_release_bin(
+    inputs: &PtyPathInputs<'_>,
+    caller_env: &[(String, String)],
+) -> Option<OsString> {
+    let effective_owo_home =
+        last_caller_env(caller_env, "OWO_HOME").or(inputs.parent_owo_home);
+    let effective_home = last_caller_env(caller_env, "HOME").or(inputs.parent_home);
+    let effective_path = last_caller_env(caller_env, "PATH").or(inputs.parent_path);
+
+    resolve_active_release_bin_dir(effective_owo_home, effective_home, inputs.current_exe)
+        .and_then(|bin_dir| prepend_path_dir(effective_path, &bin_dir))
 }
 
 fn is_login_shell_program(program: &str) -> bool {
@@ -751,6 +838,10 @@ impl LivePtySession {
         }
         let parent_lang = std::env::var_os("LANG");
         let parent_lc_all = std::env::var_os("LC_ALL");
+        let parent_owo_home = std::env::var_os("OWO_HOME");
+        let parent_home = std::env::var_os("HOME");
+        let parent_path = std::env::var_os("PATH");
+        let current_exe = std::env::current_exe().ok();
         for (k, v) in build_default_pty_env(
             parent_lang.as_deref(),
             parent_lc_all.as_deref(),
@@ -758,8 +849,24 @@ impl LivePtySession {
         ) {
             cmd.env(k, v);
         }
+        // `Command::new` inherits parent `OWO_HOME` / `OWO_CTL_SOCK`; caller overrides apply here.
         for (k, v) in &config.env {
             cmd.env(k, v);
+        }
+        // Authoritative session ID always wins over any inherited or caller-forwarded stale value.
+        if !session_id.is_empty() {
+            cmd.env("OWO_SESSION_ID", &session_id);
+        }
+        if let Some(path_val) = build_pty_path_with_release_bin(
+            &PtyPathInputs {
+                parent_owo_home: parent_owo_home.as_deref(),
+                parent_home: parent_home.as_deref(),
+                parent_path: parent_path.as_deref(),
+                current_exe: current_exe.as_deref(),
+            },
+            &config.env,
+        ) {
+            cmd.env("PATH", path_val);
         }
         cmd.stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -1706,6 +1813,193 @@ mod teardown {
 
         let caller_lc_all = build_default_pty_env(None, None, &[("LC_ALL".into(), "C".into())]);
         assert!(!caller_lc_all.iter().any(|(k, _)| *k == "LANG"));
+    }
+
+    #[test]
+    fn pty_spawn_exports_session_id_home_sock_and_release_bin_path()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp_root = std::env::temp_dir().join(format!(
+            "owo-pty-env-381-{}",
+            std::process::id()
+        ));
+        let release_dir = tmp_root.join("global/releases/current");
+        let _ = std::fs::remove_dir_all(&tmp_root);
+        std::fs::create_dir_all(&release_dir)?;
+        std::fs::write(release_dir.join("owo"), b"#!/bin/sh\n")?;
+        let sock_path = tmp_root.join("global/run/owod.sock");
+
+        let cfg = PtySpawnConfig {
+            args: vec![
+                "-c".into(),
+                "printf 'SID=%s\\nHOME_OWO=%s\\nSOCK=%s\\nPATH=%s\\nDONE\\n' \"$OWO_SESSION_ID\" \"$OWO_HOME\" \"$OWO_CTL_SOCK\" \"$PATH\"".into(),
+            ],
+            env: vec![
+                // Stale caller OWO_SESSION_ID must NOT clobber the spawned session's real ID.
+                ("OWO_SESSION_ID".into(), "stale-parent-sess".into()),
+                ("OWO_HOME".into(), tmp_root.to_string_lossy().into_owned()),
+                ("OWO_CTL_SOCK".into(), sock_path.to_string_lossy().into_owned()),
+                ("PATH".into(), "/usr/bin:/bin".into()),
+            ],
+            ..Default::default()
+        };
+        let mut session = LivePtySession::spawn("sess-381-live", &cfg)?;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let output = loop {
+            let text = String::from_utf8_lossy(&session.scrollback_snapshot()?).into_owned();
+            if text.contains("DONE") {
+                break text;
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for env dump:\n{text}");
+            thread::sleep(Duration::from_millis(10));
+        };
+        session.terminate();
+        let _ = std::fs::remove_dir_all(&tmp_root);
+
+        assert!(
+            output.contains("SID=sess-381-live"),
+            "expected authoritative OWO_SESSION_ID=sess-381-live in:\n{output}"
+        );
+        assert!(
+            output.contains(&format!("HOME_OWO={}", tmp_root.display())),
+            "expected OWO_HOME in:\n{output}"
+        );
+        assert!(
+            output.contains(&format!("SOCK={}", sock_path.display())),
+            "expected OWO_CTL_SOCK in:\n{output}"
+        );
+        assert!(
+            output.contains(&format!("PATH={}:/usr/bin:/bin", release_dir.display())),
+            "expected release bin prepended to PATH without clobbering existing entries:\n{output}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn build_pty_path_prepends_release_bin_validates_paths_and_falls_back_cleanly()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::symlink;
+
+        let tmp_root = std::env::temp_dir().join(format!(
+            "owo-pty-env-unit-381-{}",
+            std::process::id()
+        ));
+        let release_dir = tmp_root.join("global/releases/current");
+        let empty_home = tmp_root.join("empty-home");
+        let empty_release_dir = empty_home.join("global/releases/current");
+        let bad_sym_home = tmp_root.join("bad-sym-home");
+        let bad_sym_releases = bad_sym_home.join("global/releases");
+        let fallback_bin = tmp_root.join("fallback-bin");
+        let sub_dir = tmp_root.join("sub");
+        let _ = std::fs::remove_dir_all(&tmp_root);
+        std::fs::create_dir_all(&release_dir)?;
+        std::fs::write(release_dir.join("owo"), b"#!/bin/sh\n")?;
+        std::fs::create_dir_all(&empty_release_dir)?;
+        std::fs::create_dir_all(&bad_sym_releases)?;
+        symlink("../releases/current", bad_sym_releases.join("current"))?;
+        std::fs::create_dir_all(&fallback_bin)?;
+        std::fs::write(fallback_bin.join("owo"), b"#!/bin/sh\n")?;
+        std::fs::create_dir_all(&sub_dir)?;
+
+        // 1. Prepends active release bin dir ahead of existing PATH entries.
+        let merged_path = build_pty_path_with_release_bin(
+            &PtyPathInputs {
+                parent_owo_home: Some(tmp_root.as_os_str()),
+                parent_home: None,
+                parent_path: Some(OsStr::new("/usr/bin:/bin")),
+                current_exe: None,
+            },
+            &[],
+        );
+        assert_eq!(
+            merged_path,
+            Some(OsString::from(format!(
+                "{}:/usr/bin:/bin",
+                release_dir.display()
+            )))
+        );
+
+        // 2. Does not duplicate PATH entry when release dir is already present.
+        let already_on_path = format!("/opt/tools:{}:/usr/bin", release_dir.display());
+        let dedup_path = build_pty_path_with_release_bin(
+            &PtyPathInputs {
+                parent_owo_home: Some(tmp_root.as_os_str()),
+                parent_home: None,
+                parent_path: Some(OsStr::new(&already_on_path)),
+                current_exe: None,
+            },
+            &[],
+        );
+        assert_eq!(dedup_path, None);
+
+        // 3. Empty releases/current without `owo` binary falls back to current_exe dir containing `owo`.
+        let exe_path = fallback_bin.join("owo-ptyd");
+        let fallback_path = build_pty_path_with_release_bin(
+            &PtyPathInputs {
+                parent_owo_home: Some(empty_home.as_os_str()),
+                parent_home: None,
+                parent_path: Some(OsStr::new("/usr/bin")),
+                current_exe: Some(&exe_path),
+            },
+            &[],
+        );
+        assert_eq!(
+            fallback_path,
+            Some(OsString::from(format!(
+                "{}:/usr/bin",
+                fallback_bin.display()
+            )))
+        );
+
+        // 4. Rejects lexical `..` traversal even when the resolved release dir exists on disk.
+        let traversal_home = sub_dir.join("..");
+        let no_traversal_path = build_pty_path_with_release_bin(
+            &PtyPathInputs {
+                parent_owo_home: Some(traversal_home.as_os_str()),
+                parent_home: None,
+                parent_path: None,
+                current_exe: None,
+            },
+            &[],
+        );
+        assert_eq!(no_traversal_path, None);
+
+        // 5. Rejects relative OWO_HOME and symlink targets containing `..`.
+        let relative_path = build_pty_path_with_release_bin(
+            &PtyPathInputs {
+                parent_owo_home: Some(OsStr::new(".owo")),
+                parent_home: None,
+                parent_path: None,
+                current_exe: None,
+            },
+            &[],
+        );
+        assert_eq!(relative_path, None);
+
+        let bad_sym_path = build_pty_path_with_release_bin(
+            &PtyPathInputs {
+                parent_owo_home: Some(bad_sym_home.as_os_str()),
+                parent_home: None,
+                parent_path: None,
+                current_exe: None,
+            },
+            &[],
+        );
+        assert_eq!(bad_sym_path, None);
+
+        // 6. Empty/unset PATH still receives just the release bin dir without trailing colon.
+        let empty_base_path = build_pty_path_with_release_bin(
+            &PtyPathInputs {
+                parent_owo_home: Some(tmp_root.as_os_str()),
+                parent_home: None,
+                parent_path: None,
+                current_exe: None,
+            },
+            &[],
+        );
+        assert_eq!(empty_base_path, Some(release_dir.as_os_str().to_os_string()));
+
+        let _ = std::fs::remove_dir_all(&tmp_root);
+        Ok(())
     }
 
     #[test]
