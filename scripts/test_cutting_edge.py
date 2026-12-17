@@ -35,6 +35,9 @@ class Worker(unittest.TestCase):
             mock = patch.object(edge, name, value)
             mock.start()
             self.addCleanup(mock.stop)
+        env_patch = patch.dict(os.environ, {'OWO_APP_BUNDLE_DIRS': ''})
+        env_patch.start()
+        self.addCleanup(env_patch.stop)
 
     def git(self, *args):
         return subprocess.check_output(['git', '-C', self.root, *args], text=True).strip()
@@ -105,6 +108,9 @@ class Activation(unittest.TestCase):
         self.current = self.root / 'current'
         self.old.mkdir(parents=True)
         self.current.symlink_to('before')
+        env_patch = patch.dict(os.environ, {'OWO_APP_BUNDLE_DIRS': ''})
+        env_patch.start()
+        self.addCleanup(env_patch.stop)
 
     def test_reject_direct_worker(self):
         environment = dict(os.environ, HOME=str(self.home), OWO_HOME=str(self.home))
