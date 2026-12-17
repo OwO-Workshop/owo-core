@@ -303,6 +303,14 @@ fn parse_u16(bytes: &[u8]) -> Option<u16> {
     u16::try_from(parse_u32(bytes)?).ok()
 }
 
+#[derive(Default)]
+struct RowVisitScratch {
+    stack_cps: [u32; 16],
+    heap_cps: Vec<u32>,
+    zw_buf: Vec<char>,
+    uri_buf: Vec<u8>,
+}
+
 /// Safe `Send + !Sync` RAII terminal emulator handle backed by static `libghostty-vt` v1.1.0.
 pub struct GhosttyTerminal {
     raw: sys::GhosttyTerminal,
@@ -316,6 +324,8 @@ pub struct GhosttyTerminal {
     csi_observer: CsiObserver,
     primary_scrollback_len: usize,
     primary_resident_bytes: usize,
+    #[cfg(test)]
+    live_palette_fetches: std::cell::Cell<usize>,
     _not_send_sync: PhantomData<*mut ()>,
 }
 
@@ -371,6 +381,8 @@ impl GhosttyTerminal {
             csi_observer: CsiObserver::new(rows),
             primary_scrollback_len: 0,
             primary_resident_bytes: 0,
+            #[cfg(test)]
+            live_palette_fetches: std::cell::Cell::new(0),
             _not_send_sync: PhantomData,
         };
 
@@ -1146,6 +1158,29 @@ impl GhosttyTerminal {
         damage
     }
 
+    /// Single-pass zero-copy visitation of every cell across all 0-based visible rows
+    /// (`0..self.rows()`), caching the live 256-color palette and scratch buffers once per pass.
+    pub fn visit_visible_rows(&self, f: &mut dyn FnMut(usize, CellView<'_>)) {
+        let rows = self.cb().rows;
+        if rows == 0 {
+            return;
+        }
+        let live_pal = self.live_palette_256();
+        let active_sel = self.active_selection();
+        let mut scratch = RowVisitScratch::default();
+        for vis_row in 0..rows {
+            let vis_row_usize = usize::from(vis_row);
+            self.visit_grid_row_with(
+                sys::GHOSTTY_POINT_TAG_VIEWPORT,
+                u32::from(vis_row),
+                &live_pal,
+                active_sel.as_ref(),
+                &mut scratch,
+                &mut |cell| f(vis_row_usize, cell),
+            );
+        }
+    }
+
     /// Zero-copy visitation of every cell in 0-based visible row `vis_row`.
     pub fn visit_visible_row(&self, vis_row: usize, f: &mut dyn FnMut(CellView<'_>)) {
         if vis_row >= usize::from(self.cb().rows) {
@@ -1277,9 +1312,15 @@ impl GhosttyTerminal {
         let count = sb.min(max_lines);
         let start_row = sb.saturating_sub(count);
         let mut out = Vec::with_capacity(count);
+        let mut scratch = RowVisitScratch::default();
         for row in start_row..sb {
             if let Ok(row_u32) = u32::try_from(row) {
-                out.push(self.format_grid_row(sys::GHOSTTY_POINT_TAG_SCREEN, row_u32, None));
+                out.push(self.format_grid_row_with(
+                    sys::GHOSTTY_POINT_TAG_SCREEN,
+                    row_u32,
+                    None,
+                    &mut scratch,
+                ));
             }
         }
         out
@@ -1291,7 +1332,13 @@ impl GhosttyTerminal {
         if row >= self.cb().rows {
             return None;
         }
-        Some(self.format_grid_row(sys::GHOSTTY_POINT_TAG_ACTIVE, u32::from(row), None))
+        let mut scratch = RowVisitScratch::default();
+        Some(self.format_grid_row_with(
+            sys::GHOSTTY_POINT_TAG_ACTIVE,
+            u32::from(row),
+            None,
+            &mut scratch,
+        ))
     }
 
     /// Returns active screen lines, preserving trailing spaces up to `cursor().col` on the cursor
@@ -1300,12 +1347,18 @@ impl GhosttyTerminal {
     pub fn visible_lines(&self) -> Vec<String> {
         let cur = self.cursor();
         let rows = self.cb().rows;
-        (0..rows)
-            .map(|r| {
-                let min_cursor_col = (r == cur.row).then_some(usize::from(cur.col));
-                self.format_grid_row(sys::GHOSTTY_POINT_TAG_ACTIVE, u32::from(r), min_cursor_col)
-            })
-            .collect()
+        let mut out = Vec::with_capacity(usize::from(rows));
+        let mut scratch = RowVisitScratch::default();
+        for r in 0..rows {
+            let min_cursor_col = (r == cur.row).then_some(usize::from(cur.col));
+            out.push(self.format_grid_row_with(
+                sys::GHOSTTY_POINT_TAG_ACTIVE,
+                u32::from(r),
+                min_cursor_col,
+                &mut scratch,
+            ));
+        }
+        out
     }
 
     // ---- Selection APIs (`selection.h`) ----
@@ -1578,6 +1631,9 @@ impl GhosttyTerminal {
     }
 
     fn live_palette_256(&self) -> [sys::GhosttyColorRgb; 256] {
+        #[cfg(test)]
+        self.live_palette_fetches
+            .set(self.live_palette_fetches.get().saturating_add(1));
         let mut pal = [sys::GhosttyColorRgb::default(); 256];
         // SAFETY: `GHOSTTY_TERMINAL_DATA_COLOR_PALETTE` writes `[GhosttyColorRgb; 256]`.
         let rc = unsafe {
@@ -1644,11 +1700,22 @@ impl GhosttyTerminal {
         row_y: u32,
         f: &mut dyn FnMut(CellView<'_>),
     ) {
+        let live_pal = self.live_palette_256();
+        let active_sel = self.active_selection();
+        let mut scratch = RowVisitScratch::default();
+        self.visit_grid_row_with(tag, row_y, &live_pal, active_sel.as_ref(), &mut scratch, f);
+    }
+
+    fn visit_grid_row_with(
+        &self,
+        tag: sys::GhosttyPointTag,
+        row_y: u32,
+        live_pal: &[sys::GhosttyColorRgb; 256],
+        active_sel: Option<&Selection<'_>>,
+        scratch: &mut RowVisitScratch,
+        f: &mut dyn FnMut(CellView<'_>),
+    ) {
         let cols = usize::from(self.cb().cols);
-        let mut stack_cps = [0u32; 16];
-        let mut heap_cps: Vec<u32> = Vec::new();
-        let mut zw_buf: Vec<char> = Vec::new();
-        let mut uri_buf: Vec<u8> = Vec::new();
 
         let mut row_wrapped = false;
         let mut row_has_hyperlinks = false;
@@ -1681,17 +1748,18 @@ impl GhosttyTerminal {
             return;
         }
 
-        let live_pal = self.live_palette_256();
-        let active_sel = self.active_selection();
-
         for col_idx in 0..cols {
             let col = col_idx as u16;
-            let mut gref = sys::GhosttyGridRef::default();
             let pt = sys::GhosttyPoint::new(tag, col, row_y);
-            // SAFETY: `self.raw` is live; `gref` does not escape the loop body.
-            if unsafe { sys::ghostty_terminal_grid_ref(self.raw, pt, &mut gref) }
-                != sys::GHOSTTY_SUCCESS
-            {
+            let mut gref = first_ref;
+            let valid = if col_idx == 0 {
+                true
+            } else {
+                // SAFETY: `self.raw` is live; `gref` does not escape the loop body.
+                let rc = unsafe { sys::ghostty_terminal_grid_ref(self.raw, pt, &mut gref) };
+                rc == sys::GHOSTTY_SUCCESS
+            };
+            if !valid {
                 f(CellView {
                     col,
                     width: 1,
@@ -1718,13 +1786,13 @@ impl GhosttyTerminal {
             let soft_wrap = row_wrapped && (col_idx + 1 == cols);
             let attrs = decode_cell_attrs(raw_cell, &style, soft_wrap);
 
-            let resolved_fg = attrs.fg.map(|c| resolve_vt_color(c, &live_pal));
-            let resolved_bg = attrs.bg.map(|c| resolve_vt_color(c, &live_pal));
+            let resolved_fg = attrs.fg.map(|c| resolve_vt_color(c, live_pal));
+            let resolved_bg = attrs.bg.map(|c| resolve_vt_color(c, live_pal));
 
             let (ch, zw_slice) = read_graphemes_with(
-                &mut stack_cps,
-                &mut heap_cps,
-                &mut zw_buf,
+                &mut scratch.stack_cps,
+                &mut scratch.heap_cps,
+                &mut scratch.zw_buf,
                 |ptr, cap, len| {
                     // SAFETY: `gref` is valid; `ptr` holds `cap` `u32` elements.
                     unsafe { sys::ghostty_grid_ref_graphemes(&gref, ptr, cap, len) }
@@ -1742,7 +1810,7 @@ impl GhosttyTerminal {
                     )
                 };
                 if rc == sys::GHOSTTY_SUCCESS && has_link {
-                    read_validated_hyperlink(&gref, &mut uri_buf)
+                    read_validated_hyperlink(&gref, &mut scratch.uri_buf)
                 } else {
                     None
                 }
@@ -1750,7 +1818,7 @@ impl GhosttyTerminal {
                 None
             };
 
-            let selected = active_sel.as_ref().is_some_and(|sel| {
+            let selected = active_sel.is_some_and(|sel| {
                 let mut inside = false;
                 // SAFETY: `sel` and `self.raw` are valid for `&self`.
                 let rc = unsafe {
@@ -1773,47 +1841,84 @@ impl GhosttyTerminal {
         }
     }
 
-    fn format_grid_row(
+    fn format_grid_row_with(
         &self,
         tag: sys::GhosttyPointTag,
         row_y: u32,
         preserve_up_to_col: Option<usize>,
+        scratch: &mut RowVisitScratch,
     ) -> String {
-        let mut cells_text: Vec<(usize, String)> = Vec::new();
+        let cols = usize::from(self.cb().cols);
+        let mut first_ref = sys::GhosttyGridRef::default();
+        let pt0 = sys::GhosttyPoint::new(tag, 0, row_y);
+        // SAFETY: `self.raw` is live; `first_ref` does not escape this call.
+        if unsafe { sys::ghostty_terminal_grid_ref(self.raw, pt0, &mut first_ref) }
+            != sys::GHOSTTY_SUCCESS
+        {
+            return String::new();
+        }
+
+        let mut out = String::with_capacity(cols);
         let mut last_non_space_end = 0usize;
-        self.visit_grid_row(tag, row_y, &mut |cell| {
-            if cell.width == 0 {
-                return;
-            }
-            let col = usize::from(cell.col);
-            let mut cluster = String::new();
-            cluster.push(cell.ch);
-            for &z in cell.zerowidth {
-                cluster.push(z);
-            }
-            if cell.ch != ' ' || !cell.zerowidth.is_empty() {
-                last_non_space_end = col.saturating_add(usize::from(cell.width));
-            }
-            cells_text.push((col, cluster));
-        });
+        let mut preserve_byte_len = 0usize;
 
-        let target_col = match preserve_up_to_col {
-            Some(min_col) if min_col > last_non_space_end => min_col,
-            _ => {
-                let mut full = String::new();
-                for (_, cluster) in cells_text {
-                    full.push_str(&cluster);
+        for col_idx in 0..cols {
+            let col = col_idx as u16;
+            let mut gref = first_ref;
+            let valid = if col_idx == 0 {
+                true
+            } else {
+                let pt = sys::GhosttyPoint::new(tag, col, row_y);
+                // SAFETY: `self.raw` is live; `gref` does not escape the loop body.
+                let rc = unsafe { sys::ghostty_terminal_grid_ref(self.raw, pt, &mut gref) };
+                rc == sys::GHOSTTY_SUCCESS
+            };
+            if !valid {
+                out.push(' ');
+                if preserve_up_to_col.is_some_and(|min_col| col_idx < min_col) {
+                    preserve_byte_len = out.len();
                 }
-                return full.trim_end().to_owned();
+                continue;
             }
-        };
 
-        let mut out = String::new();
-        for (col, cluster) in cells_text {
-            if col >= target_col {
-                break;
+            let mut raw_cell: sys::GhosttyCell = 0;
+            // SAFETY: `gref` is valid for this loop iteration.
+            let _ = unsafe { sys::ghostty_grid_ref_cell(&gref, &mut raw_cell) };
+            let width = cell_width_from_raw(raw_cell);
+            if width == 0 {
+                continue;
             }
-            out.push_str(&cluster);
+
+            let (ch, zw_slice) = read_graphemes_with(
+                &mut scratch.stack_cps,
+                &mut scratch.heap_cps,
+                &mut scratch.zw_buf,
+                |ptr, cap, len| {
+                    // SAFETY: `gref` is valid; `ptr` holds `cap` `u32` elements.
+                    unsafe { sys::ghostty_grid_ref_graphemes(&gref, ptr, cap, len) }
+                },
+            );
+
+            out.push(ch);
+            for &z in zw_slice {
+                out.push(z);
+            }
+            if ch != ' ' || !zw_slice.is_empty() {
+                last_non_space_end = col_idx.saturating_add(usize::from(width));
+            }
+            if preserve_up_to_col.is_some_and(|min_col| col_idx < min_col) {
+                preserve_byte_len = out.len();
+            }
+        }
+
+        match preserve_up_to_col {
+            Some(min_col) if min_col > last_non_space_end => {
+                out.truncate(preserve_byte_len);
+            }
+            _ => {
+                let trimmed_len = out.trim_end().len();
+                out.truncate(trimmed_len);
+            }
         }
         out
     }
@@ -2274,5 +2379,189 @@ unsafe extern "C" fn cb_resize_window(
                 });
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::render_state::RenderDirty;
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    struct OwnedCell {
+        row: usize,
+        col: u16,
+        width: u8,
+        ch: char,
+        zerowidth: Vec<char>,
+        attrs: CellAttrs,
+        resolved_fg: Option<Rgb>,
+        resolved_bg: Option<Rgb>,
+        hyperlink_uri: Option<String>,
+        selected: bool,
+    }
+
+    fn capture_cell(row: usize, cell: CellView<'_>) -> OwnedCell {
+        OwnedCell {
+            row,
+            col: cell.col,
+            width: cell.width,
+            ch: cell.ch,
+            zerowidth: cell.zerowidth.to_vec(),
+            attrs: cell.attrs,
+            resolved_fg: cell.resolved_fg,
+            resolved_bg: cell.resolved_bg,
+            hyperlink_uri: cell.hyperlink_uri.map(str::to_owned),
+            selected: cell.selected,
+        }
+    }
+
+    #[test]
+    fn visit_visible_rows_caches_palette_once_and_matches_per_row_visit_and_render_state(
+    ) -> Result<(), VtError> {
+        let mut term = GhosttyTerminal::new(32, 12)?;
+        let mut events = Vec::new();
+        term.feed_bytes(
+            concat!(
+                "\x1b[?2027h",
+                "\x1b]4;1;rgb:12/34/56\x07",
+                "\x1b[31;48;5;196;1;3;4:3;58:2:255:80:120mRed\x1b[0m ",
+                "\x1b[38;2;10;20;30;48;2;40;50;60;7mInv\x1b[0m ",
+                "\x1b[42m   \x1b[0m\r\n",
+                "\x1b]8;;https://owo.dev/docs\x07link\x1b]8;;\x07 ",
+                "e\u{0301} \u{4E2D} \u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}\u{200D}\u{1F466}\r\n",
+                "01234567890123456789012345678901wrapped_tail\r\n",
+            )
+            .as_bytes(),
+            FeedMode::Live,
+            &mut events,
+        );
+
+        term.live_palette_fetches.set(0);
+        let mut by_single_pass = Vec::new();
+        term.visit_visible_rows(&mut |row, cell| {
+            by_single_pass.push(capture_cell(row, cell));
+        });
+        assert_eq!(
+            term.live_palette_fetches.get(),
+            1,
+            "visit_visible_rows must fetch live_palette_256() strictly once per visible-grid pass"
+        );
+
+        let mut by_per_row = Vec::new();
+        for r in 0..usize::from(term.rows()) {
+            term.visit_visible_row(r, &mut |cell| {
+                by_per_row.push(capture_cell(r, cell));
+            });
+        }
+        assert_eq!(by_single_pass, by_per_row);
+
+        let mut rs = GhosttyRenderState::new()?;
+        rs.update(&mut term)?;
+        let mut by_render_state = Vec::new();
+        rs.visit_visible_rows(Some(&term), &mut |row, cell| {
+            by_render_state.push(capture_cell(row, cell));
+        })?;
+        // Compare all fields that Seam 1 exposes (col, width, ch, zerowidth, attrs, hyperlink_uri).
+        assert_eq!(by_render_state.len(), by_per_row.len());
+        for (rs_cell, direct_cell) in by_render_state.iter().zip(by_per_row.iter()) {
+            assert_eq!(
+                (
+                    rs_cell.row,
+                    rs_cell.col,
+                    rs_cell.width,
+                    rs_cell.ch,
+                    &rs_cell.zerowidth,
+                    rs_cell.attrs,
+                    &rs_cell.hyperlink_uri,
+                ),
+                (
+                    direct_cell.row,
+                    direct_cell.col,
+                    direct_cell.width,
+                    direct_cell.ch,
+                    &direct_cell.zerowidth,
+                    direct_cell.attrs,
+                    &direct_cell.hyperlink_uri,
+                ),
+                "render_state cell mismatch at row {} col {}",
+                direct_cell.row,
+                direct_cell.col
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn format_grid_row_preserves_graphemes_wide_cells_cursor_spaces_and_skips_palette_copy(
+    ) -> Result<(), VtError> {
+        let mut term = GhosttyTerminal::new(24, 6)?;
+        let mut events = Vec::new();
+        let family = "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}\u{200D}\u{1F466}";
+        term.feed_bytes(
+            format!(
+                "\x1b[?2027hscroll0\r\nscroll1\r\nscroll2\r\nscroll3\r\nscroll4\r\nscroll5\r\n\
+                 rowA e\u{0301} \u{4E2D} {family}\r\nprompt>   "
+            )
+            .as_bytes(),
+            FeedMode::Live,
+            &mut events,
+        );
+
+        term.live_palette_fetches.set(0);
+        let lines = term.visible_lines();
+        let line0 = term.line_text(0);
+        let tail = term.recent_scrollback_tail(3);
+        assert_eq!(
+            term.live_palette_fetches.get(),
+            0,
+            "format_grid_row paths must not copy live_palette_256()"
+        );
+
+        assert_eq!(line0.as_deref(), Some("scroll2"));
+        assert_eq!(tail, vec!["scroll0", "scroll1"]);
+        // Active screen rows: scroll2, scroll3, scroll4, scroll5, rowA..., "prompt>   " (cursor at col 10).
+        assert_eq!(lines[4], format!("rowA e\u{0301} \u{4E2D} {family}"));
+        assert_eq!(lines[5], "prompt>   ");
+
+        // Pre-sized row buffer does not reallocate on ASCII rows.
+        let mut scratch = RowVisitScratch::default();
+        let ascii_row =
+            term.format_grid_row_with(sys::GHOSTTY_POINT_TAG_ACTIVE, 0, None, &mut scratch);
+        assert_eq!(ascii_row, "scroll2");
+        assert!(ascii_row.capacity() >= usize::from(term.cols()));
+        Ok(())
+    }
+
+    #[test]
+    fn render_state_consecutive_updates_dirty_row_behavior() -> Result<(), VtError> {
+        let mut term = GhosttyTerminal::new(24, 8)?;
+        let mut rs = GhosttyRenderState::new()?;
+        let mut events = Vec::new();
+
+        term.feed_bytes(b"init", FeedMode::Live, &mut events);
+        rs.update(&mut term)?;
+        rs.clean()?;
+        assert_eq!(rs.dirty(), RenderDirty::Clean);
+
+        // Two consecutive updates on different rows WITHOUT an intervening clean():
+        term.feed_bytes(b"\x1b[2;1Hrow1", FeedMode::Live, &mut events);
+        rs.update(&mut term)?;
+        term.feed_bytes(b"\x1b[5;1Hrow4", FeedMode::Live, &mut events);
+        rs.update(&mut term)?;
+
+        let mut dirty_rows = Vec::new();
+        {
+            let mut iter = rs.row_iterator()?;
+            while let Some(y) = iter.next_dirty() {
+                dirty_rows.push(y);
+            }
+        }
+        assert!(
+            dirty_rows.contains(&1) && dirty_rows.contains(&4),
+            "expected consecutive updates before clean() to preserve dirty rows 1 and 4, got {dirty_rows:?} (dirty={:?})",
+            rs.dirty()
+        );
+        Ok(())
     }
 }
