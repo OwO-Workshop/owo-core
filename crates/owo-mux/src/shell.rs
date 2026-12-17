@@ -15224,7 +15224,9 @@ impl BoringShell {
                     .push(PtyShellAction::ReconnectActive {
                         session_id: sid.to_owned(),
                     });
-                let _ = self.request_selection(SessionIntent::Select(sid.to_owned()));
+                if self.left_rail.active_session_id() != sid {
+                    let _ = self.request_selection(SessionIntent::Select(sid.to_owned()));
+                }
                 return format!("click:session_reconnect:{sid}");
             }
         }

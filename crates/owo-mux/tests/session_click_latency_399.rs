@@ -300,17 +300,78 @@ fn session_select_survives_600ms_stall_coalesces_rapid_clicks_and_drains_frame_b
             "session_select after 24-frame burst must complete well under 400ms (elapsed {:?})",
             burst_start.elapsed()
         );
+
+        // Part D (Tier 5 live owod parity): inactive session_avatar_<sid> in Fun mode and
+        // session_reconnect_<sid> route strictly through owod mux.session_select, never locally.
+        {
+            let mut guard = shared.lock().map_err(|_| "rt lock")?;
+            common::load_shipped_packs_into_shell(guard.shell_mut());
+            guard.set_buddy_installed(true);
+            let _ = guard.shell_mut().set_display_mode(DisplayMode::Fun);
+            let _ = guard.build_scene(1440, 900, 1.0)?;
+            guard.inject_window_input(
+                &batch(vec![click_target("session_avatar_s3")]),
+                1440,
+                900,
+                false,
+            )?;
+            assert_eq!(
+                guard.shell().left_rail().active_session_id(),
+                "s1",
+                "live connected inactive session_avatar_<sid> must await owod mux.session_select"
+            );
+            assert!(!guard.shell().buddy_picker_open());
+        }
+        assert!(
+            wait_until(Duration::from_secs(2), || {
+                shared
+                    .lock()
+                    .ok()
+                    .is_some_and(|g| g.shell().left_rail().active_session_id() == "s3")
+            }),
+            "inactive session_avatar_s3 click must select s3 via owod"
+        );
+
+        {
+            let mut guard = shared.lock().map_err(|_| "rt lock")?;
+            let disc_overview = json!({
+                "service_id": "ptyd",
+                "sessions": [{ "id": "s2", "live": true, "link_state": "disconnected" }]
+            });
+            guard.apply_state_delta(Some("ptyd"), "overview", false, disc_overview.as_object());
+            let _ = guard.build_scene(1440, 900, 1.0)?;
+            guard.inject_window_input(
+                &batch(vec![click_target("session_reconnect_s2")]),
+                1440,
+                900,
+                false,
+            )?;
+            assert_eq!(
+                guard.shell().left_rail().active_session_id(),
+                "s3",
+                "live connected session_reconnect_<sid> must await owod mux.session_select"
+            );
+        }
+        assert!(
+            wait_until(Duration::from_secs(2), || {
+                shared
+                    .lock()
+                    .ok()
+                    .is_some_and(|g| g.shell().left_rail().active_session_id() == "s2")
+            }),
+            "session_reconnect_s2 click must select s2 via owod"
+        );
         Ok(())
     })();
 
     stop.store(true, Ordering::Release);
-    let _ = worker.join().map_err(|_| "mux loop panic")?;
+    worker.join().map_err(|_| "mux loop panic")??;
     let _ = fs::remove_dir_all(&root);
     result
 }
 
 #[test]
-fn host_wake_skips_hub_bridge_terminal_poll() -> TestResult {
+fn host_wake_skips_visible_bridge_poll_and_resumes_when_occluded() -> TestResult {
     let root = std::env::temp_dir().join(format!("owo-399-wake-{}", std::process::id()));
     let _ = fs::remove_dir_all(&root);
     fs::create_dir_all(&root)?;
@@ -330,7 +391,11 @@ fn host_wake_skips_hub_bridge_terminal_poll() -> TestResult {
     let sid = rt.shell().left_rail().active_session_id().to_owned();
     let (stream, mut peer) = UnixStream::pair()?;
     rt.attach_live_pty_for_session(&sid, sid.clone(), stream)?;
-    rt.set_host_wake_callback(Arc::new(|| {}));
+    let wakes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let wakes_cb = Arc::clone(&wakes);
+    rt.set_host_wake_callback(Arc::new(move || {
+        wakes_cb.fetch_add(1, Ordering::SeqCst);
+    }));
     // Simulate live window host startup tick owning PTY polling (as AppKit + kqueue PtyFdWakeup does).
     let _ = rt.poll_active_terminal()?;
 
@@ -356,24 +421,51 @@ fn host_wake_skips_hub_bridge_terminal_poll() -> TestResult {
         // Sleep across several 25ms hub poll intervals.
         thread::sleep(Duration::from_millis(120));
 
-        let mut guard = shared.lock().map_err(|_| "rt lock")?;
-        let visible_before = guard.shell().terminal().screen().visible_lines().join("\n");
+        {
+            let mut guard = shared.lock().map_err(|_| "rt lock")?;
+            let visible_before = guard.shell().terminal().screen().visible_lines().join("\n");
+            assert!(
+                !visible_before.contains("kqueue-owned-bytes"),
+                "run_owod_mux_loop must skip active PTY drain while host_wake && host_polls_pty && !occluded"
+            );
+            let polled = guard.poll_active_terminal()?;
+            assert!(
+                polled >= b"kqueue-owned-bytes\r\n".len(),
+                "active PTY bytes must remain unread until main host polls (polled={polled})"
+            );
+            let visible_after = guard.shell().terminal().screen().visible_lines().join("\n");
+            assert!(visible_after.contains("kqueue-owned-bytes"));
+
+            // Now occlude the window (AppKit pauses PtyFdWakeup): hub loop MUST resume draining PTYs
+            // so owo-ptyd never hits its 2s write timeout, while suppressing host_wake (0 fps).
+            guard.pacer_mut().set_occluded(true);
+        }
+        let wakes_before_occluded = wakes.load(Ordering::SeqCst);
+        peer.write_all(b"occluded-bridge-drain\r\n")?;
+        peer.flush()?;
         assert!(
-            !visible_before.contains("kqueue-owned-bytes"),
-            "run_owod_mux_loop must NOT drain active PTY when host_wake is installed"
+            wait_until(Duration::from_secs(1), || {
+                shared.lock().ok().is_some_and(|g| {
+                    g.shell()
+                        .terminal()
+                        .screen()
+                        .visible_lines()
+                        .join("\n")
+                        .contains("occluded-bridge-drain")
+                })
+            }),
+            "run_owod_mux_loop must resume draining PTYs while window is occluded"
         );
-        let polled = guard.poll_active_terminal()?;
-        assert!(
-            polled >= b"kqueue-owned-bytes\r\n".len(),
-            "active PTY bytes must remain unread until main host polls (polled={polled})"
+        assert_eq!(
+            wakes.load(Ordering::SeqCst),
+            wakes_before_occluded,
+            "occluded bridge PTY drain must not wake AppKit host loop"
         );
-        let visible_after = guard.shell().terminal().screen().visible_lines().join("\n");
-        assert!(visible_after.contains("kqueue-owned-bytes"));
         Ok(())
     })();
 
     stop.store(true, Ordering::Release);
-    let _ = worker.join().map_err(|_| "mux loop panic")?;
+    worker.join().map_err(|_| "mux loop panic")??;
     let _ = fs::remove_dir_all(&root);
     result
 }
