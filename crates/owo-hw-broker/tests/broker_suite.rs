@@ -22,7 +22,8 @@ use owo_hw_broker::{
     LeaseOwnerIdentity, LeaseReleaseParams, LeaseTier, PadActor, PadKey, PadTransport,
     RealUsbPadTransport, RealUsbTerminalTransport, SimRequestParams, SimWindowBridge,
     SimWindowLayout, TerminalActor, TerminalTransport, VirtualPadTransport,
-    VirtualTerminalTransport, DISPLAY_HEIGHT, DISPLAY_WIDTH, EVENT_TOPIC_INPUT_KEY, HW_SERVICE_ID,
+    VirtualTerminalTransport, DEFAULT_PSRAM_BUDGET_BYTES, DISPLAY_HEIGHT, DISPLAY_WIDTH,
+    EVENT_TOPIC_INPUT_KEY, HW_SERVICE_ID,
     MAX_COBS_PACKET_BYTES, MAX_OVERLAY_TTL_MS, PAD_HEARTBEAT_INTERVAL_MS, PAD_HEARTBEAT_TIMEOUT_MS,
     RAW_HID_REPORT_LEN, RAW_HID_USAGE_PAGE, STATE_KEY_DISPLAY_ACTIVE, USB_SETTLE_DELAY_MS,
     USB_VID_OWO_PAD, USB_VID_OWO_TERMINAL,
@@ -128,6 +129,7 @@ fn component_manifest_and_ability_manifest_satisfy_v2_contracts() -> TestResult 
         "hw.asset_upload",
         "hw.tone",
         "hw.led",
+        "hw.request_permission",
         "hw.inject",
         "hw.capture",
         "hw.sim",
@@ -137,6 +139,27 @@ fn component_manifest_and_ability_manifest_satisfy_v2_contracts() -> TestResult 
             "missing command {expected_cmd}"
         );
     }
+
+    // Ratchet: service.register frame must stay below Darwin's 8,192 B AF_UNIX sendspace ceiling.
+    let reg = owo_ctl::RegisterParams {
+        service_id: HW_SERVICE_ID.to_owned(),
+        version: env!("CARGO_PKG_VERSION").to_owned(),
+        pid: 1,
+        host_id: None,
+        capabilities: vec![
+            "commands".into(),
+            "events.emit".into(),
+            "state.publish".into(),
+        ],
+        abilities,
+        extra: Map::new(),
+    };
+    let reg_bytes = serde_json::to_vec(&reg)?;
+    assert!(
+        reg_bytes.len() < 8_192,
+        "hw service.register payload ({} B) exceeds 8,192 B Darwin AF_UNIX sendspace ceiling",
+        reg_bytes.len()
+    );
 
     // Verify 100% buddy-blind and display.mode-blind source tree (zero buddy/Fun/Boring imports or branches).
     let src_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src");
@@ -2229,5 +2252,481 @@ fn lease_proc_watcher_verifies_udata_pidversion_on_note_exit() -> TestResult {
     // Matching NOTE_EXIT for v2 pops v2.
     assert_eq!(watcher.apply_note_exit_event(5001, 22), Some(owner_v2));
     assert_eq!(watcher.apply_note_exit_event(5001, 22), None);
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Issue #382: Input Monitoring TCC denial surfacing, hw:permissions, and
+// hw.request_permission lifecycle (zero real macOS TCC popups via injectable
+// PermissionBackend + HidManagerSession).
+// ---------------------------------------------------------------------------
+
+struct MockPermissionBackend {
+    access: Mutex<owo_hw_broker::PermissionStatus>,
+    aqua_session: AtomicBool,
+    prompt_result_access: Mutex<Option<owo_hw_broker::PermissionStatus>>,
+    check_calls: AtomicU64,
+    request_calls: AtomicU64,
+    open_settings_calls: AtomicU64,
+    /// Optional one-shot status flip applied right after the next `check_input_monitoring` call
+    /// (exercises TOCTOU `Granted -> Denied` between broker check and `try_reopen`).
+    flip_after_next_check: Mutex<Option<owo_hw_broker::PermissionStatus>>,
+}
+
+impl MockPermissionBackend {
+    fn new(initial: owo_hw_broker::PermissionStatus, aqua_session: bool) -> Self {
+        Self {
+            access: Mutex::new(initial),
+            aqua_session: AtomicBool::new(aqua_session),
+            prompt_result_access: Mutex::new(None),
+            check_calls: AtomicU64::new(0),
+            request_calls: AtomicU64::new(0),
+            open_settings_calls: AtomicU64::new(0),
+            flip_after_next_check: Mutex::new(None),
+        }
+    }
+
+    fn set_access(&self, next: owo_hw_broker::PermissionStatus) {
+        if let Ok(mut guard) = self.access.lock() {
+            *guard = next;
+        }
+    }
+
+    fn set_prompt_result(&self, next: Option<owo_hw_broker::PermissionStatus>) {
+        if let Ok(mut guard) = self.prompt_result_access.lock() {
+            *guard = next;
+        }
+    }
+
+    fn set_flip_after_next_check(&self, next: owo_hw_broker::PermissionStatus) {
+        if let Ok(mut guard) = self.flip_after_next_check.lock() {
+            *guard = Some(next);
+        }
+    }
+
+    fn set_aqua(&self, aqua: bool) {
+        self.aqua_session.store(aqua, Ordering::Release);
+    }
+
+    fn check_calls(&self) -> u64 {
+        self.check_calls.load(Ordering::Acquire)
+    }
+
+    fn request_calls(&self) -> u64 {
+        self.request_calls.load(Ordering::Acquire)
+    }
+
+    fn open_settings_calls(&self) -> u64 {
+        self.open_settings_calls.load(Ordering::Acquire)
+    }
+}
+
+impl owo_hw_broker::PermissionBackend for MockPermissionBackend {
+    fn check_input_monitoring(&self) -> owo_hw_broker::PermissionStatus {
+        self.check_calls.fetch_add(1, Ordering::AcqRel);
+        let current = self
+            .access
+            .lock()
+            .map(|g| *g)
+            .unwrap_or(owo_hw_broker::PermissionStatus::Denied);
+        if let Ok(mut flip) = self.flip_after_next_check.lock() {
+            if let Some(next) = flip.take() {
+                self.set_access(next);
+            }
+        }
+        current
+    }
+
+    fn request_input_monitoring(&self) -> bool {
+        self.request_calls.fetch_add(1, Ordering::AcqRel);
+        if let Ok(Some(next)) = self.prompt_result_access.lock().map(|g| *g) {
+            self.set_access(next);
+            return next == owo_hw_broker::PermissionStatus::Granted;
+        }
+        self.access
+            .lock()
+            .is_ok_and(|g| *g == owo_hw_broker::PermissionStatus::Granted)
+    }
+
+    fn open_input_monitoring_settings(&self) -> Result<bool, HwError> {
+        if !self.aqua_session.load(Ordering::Acquire) {
+            return Ok(false);
+        }
+        self.open_settings_calls.fetch_add(1, Ordering::AcqRel);
+        Ok(true)
+    }
+}
+
+struct FakeHidSession {
+    connected: bool,
+}
+
+impl owo_hw_broker::HidManagerSession for FakeHidSession {
+    fn pump(&mut self) {}
+
+    fn is_connected(&self) -> bool {
+        self.connected
+    }
+
+    fn write_output_report(&mut self, _report: &[u8; RAW_HID_REPORT_LEN]) -> Result<(), HwError> {
+        if self.connected {
+            Ok(())
+        } else {
+            Err(HwError::DeviceOffline(
+                "physical OwO Pad (VID 0x1209, usage_page 0xFF60) is not attached".into(),
+            ))
+        }
+    }
+
+    fn read_report(&mut self) -> Option<[u8; RAW_HID_REPORT_LEN]> {
+        None
+    }
+}
+
+#[test]
+fn input_monitoring_denied_surfaces_typed_error_and_recovers_on_reopen() -> TestResult {
+    use owo_hw_broker::{HidManagerSession, HidOpenError, PermissionStatus};
+
+    // 1. Denied at startup: never invokes IOHIDManagerOpen and reports Input Monitoring denial
+    //    instead of silently claiming "not attached".
+    let backend = Arc::new(MockPermissionBackend::new(PermissionStatus::Denied, false));
+    let open_attempts = Arc::new(AtomicU64::new(0));
+    let force_not_permitted = Arc::new(AtomicBool::new(false));
+    let attempts_clone = Arc::clone(&open_attempts);
+    let force_clone = Arc::clone(&force_not_permitted);
+
+    let mut transport = RealUsbPadTransport::with_backend(
+        Arc::clone(&backend) as Arc<dyn owo_hw_broker::PermissionBackend>,
+        move |_vid, _up| {
+            attempts_clone.fetch_add(1, Ordering::AcqRel);
+            if force_clone.load(Ordering::Acquire) {
+                Err(HidOpenError::InputMonitoringDenied)
+            } else {
+                Ok(Box::new(FakeHidSession { connected: true }) as Box<dyn HidManagerSession>)
+            }
+        },
+    );
+
+    assert_eq!(open_attempts.load(Ordering::Acquire), 0);
+    assert_eq!(
+        transport.open_error(),
+        Some(HidOpenError::InputMonitoringDenied)
+    );
+    assert!(!transport.is_hid_open());
+    assert!(!transport.is_connected());
+    assert!(!transport.requires_restart());
+
+    let hb = encode_pad_heartbeat_report(1, PAD_HEARTBEAT_INTERVAL_MS as u16);
+    let err = transport.write_heartbeat(&hb);
+    match err {
+        Err(HwError::DeviceOffline(msg)) => {
+            assert!(
+                msg.contains("Input Monitoring"),
+                "expected Input Monitoring denial detail, got: {msg}"
+            );
+            assert!(
+                !msg.contains("is not attached"),
+                "must not misreport TCC denial as unplugged: {msg}"
+            );
+        }
+        other => return Err(format!("expected DeviceOffline, got {other:?}").into()),
+    }
+
+    // 2. Grant in TCC while macOS still returns kIOReturnNotPermitted -> requires_restart = true.
+    backend.set_access(PermissionStatus::Granted);
+    force_not_permitted.store(true, Ordering::Release);
+    assert_eq!(
+        transport.try_reopen(),
+        Err(HidOpenError::InputMonitoringDenied)
+    );
+    assert_eq!(open_attempts.load(Ordering::Acquire), 1);
+    assert!(transport.requires_restart());
+    assert!(!transport.is_hid_open());
+
+    // 3. When IOHIDManagerOpen succeeds after grant -> live re-open clears error & requires_restart.
+    force_not_permitted.store(false, Ordering::Release);
+    assert_eq!(transport.try_reopen(), Ok(()));
+    assert_eq!(open_attempts.load(Ordering::Acquire), 2);
+    assert!(transport.is_hid_open());
+    assert!(transport.is_connected());
+    assert_eq!(transport.open_error(), None);
+    assert!(!transport.requires_restart());
+    transport.write_heartbeat(&hb)?;
+    Ok(())
+}
+
+#[test]
+fn hw_permissions_state_table_request_permission_watch_ttl_and_restart() -> TestResult {
+    use owo_hw_broker::{
+        HidManagerSession, HidOpenError, PermissionActionTaken, PermissionStatus,
+        RequestPermissionMode, RequestPermissionParams, INPUT_MONITORING_PERMISSION_ID,
+        INPUT_MONITORING_SETTINGS_URL, PERMISSION_WATCH_TTL_MS, STATE_KEY_PERMISSIONS,
+    };
+
+    let tmp = unique_tmp_dir("hw-perms")?;
+    let _cleanup = DirCleanup(tmp.clone());
+
+    let clock = Arc::new(ManualClock::new(10_000));
+    let backend = Arc::new(MockPermissionBackend::new(
+        PermissionStatus::NotDetermined,
+        false,
+    ));
+    let open_attempts = Arc::new(AtomicU64::new(0));
+    let open_override: Arc<Mutex<Option<HidOpenError>>> = Arc::new(Mutex::new(None));
+    let attempts_clone = Arc::clone(&open_attempts);
+    let override_clone = Arc::clone(&open_override);
+
+    let pad = RealUsbPadTransport::with_backend(
+        Arc::clone(&backend) as Arc<dyn owo_hw_broker::PermissionBackend>,
+        move |_vid, _up| {
+            attempts_clone.fetch_add(1, Ordering::AcqRel);
+            if let Ok(Some(err)) = override_clone.lock().map(|g| *g) {
+                Err(err)
+            } else {
+                Ok(Box::new(FakeHidSession { connected: true }) as Box<dyn HidManagerSession>)
+            }
+        },
+    );
+
+    let mut broker = HwBroker::with_transports_and_permissions(
+        AdapterMode::RealUsb,
+        Arc::clone(&clock) as Arc<dyn Clock + Send + Sync>,
+        Box::new(pad),
+        Box::new(VirtualTerminalTransport::new("test-terminal")),
+        Arc::clone(&backend) as Arc<dyn owo_hw_broker::PermissionBackend>,
+        Some(tmp.clone()),
+        DEFAULT_PSRAM_BUDGET_BYTES,
+        false,
+        10_000,
+    )?;
+
+    // Startup on NotDetermined must NOT prompt or open HID manager (zero unsolicited TCC popups).
+    assert_eq!(backend.request_calls(), 0);
+    assert_eq!(open_attempts.load(Ordering::Acquire), 0);
+    let initial = broker.permissions_state();
+    assert_eq!(initial.schema_version, 1);
+    assert_eq!(initial.service_id, "hw");
+    assert!(!initial.gui_capable);
+    assert_eq!(initial.items.len(), 1);
+    let item = &initial.items[0];
+    assert_eq!(item.id, INPUT_MONITORING_PERMISSION_ID);
+    assert_eq!(item.label, "Input Monitoring");
+    assert!(item.required);
+    assert_eq!(item.status, PermissionStatus::NotDetermined);
+    assert!(item.can_prompt);
+    assert_eq!(item.settings_url, INPUT_MONITORING_SETTINGS_URL);
+    assert!(!item.requires_restart);
+    assert!(!item.watching);
+    assert_eq!(item.affects, vec!["hw.pad_input".to_owned()]);
+    assert!(item.checked_at_unix_ms > 0);
+
+    // Fail-closed validation rejects unknown permissions, modes, and extra fields with zero effects.
+    let checks_before = backend.check_calls();
+    for bad in [
+        json!({ "permission": "camera" }),
+        json!({ "permission": "input_monitoring", "mode": "bogus" }),
+        json!({ "permission": "input_monitoring", "extra": true }),
+    ] {
+        let map = bad.as_object().cloned().ok_or("expected json object")?;
+        assert!(matches!(
+            broker.dispatch_action("request_permission", &map),
+            Err(HwError::InvalidParams(_))
+        ));
+    }
+    assert_eq!(backend.check_calls(), checks_before);
+    assert_eq!(backend.request_calls(), 0);
+
+    // 1. NotDetermined + auto -> calls IOHIDRequestAccess; user denies -> starts 120s watch.
+    backend.set_prompt_result(Some(PermissionStatus::Denied));
+    let prompted = broker.request_permission(&RequestPermissionParams {
+        permission: INPUT_MONITORING_PERMISSION_ID.to_owned(),
+        mode: RequestPermissionMode::Auto,
+    })?;
+    assert_eq!(backend.request_calls(), 1);
+    assert_eq!(prompted.status, PermissionStatus::Denied);
+    assert_eq!(prompted.action_taken, PermissionActionTaken::Prompted);
+    assert!(prompted.watching);
+    assert!(!prompted.requires_restart);
+    assert_eq!(prompted.settings_url, INPUT_MONITORING_SETTINGS_URL);
+
+    // 2. Denied + auto on non-Aqua -> returns settings_url without spawning /usr/bin/open.
+    let non_aqua = broker.request_permission(&RequestPermissionParams {
+        permission: INPUT_MONITORING_PERMISSION_ID.to_owned(),
+        mode: RequestPermissionMode::Auto,
+    })?;
+    assert_eq!(
+        non_aqua.action_taken,
+        PermissionActionTaken::ReturnedSettingsUrl
+    );
+    assert!(non_aqua.watching);
+    assert_eq!(backend.open_settings_calls(), 0);
+
+    // 3. Denied + prompt on Aqua -> MUST NOT open System Settings (returns settings_url only).
+    backend.set_aqua(true);
+    let prompt_denied = broker.request_permission(&RequestPermissionParams {
+        permission: INPUT_MONITORING_PERMISSION_ID.to_owned(),
+        mode: RequestPermissionMode::Prompt,
+    })?;
+    assert_eq!(
+        prompt_denied.action_taken,
+        PermissionActionTaken::ReturnedSettingsUrl
+    );
+    assert!(prompt_denied.watching);
+    assert_eq!(backend.open_settings_calls(), 0);
+
+    // 4. Denied + auto on Aqua -> opens System Settings deep-link and keeps watching.
+    let aqua = broker.request_permission(&RequestPermissionParams {
+        permission: INPUT_MONITORING_PERMISSION_ID.to_owned(),
+        mode: RequestPermissionMode::Auto,
+    })?;
+    assert_eq!(aqua.action_taken, PermissionActionTaken::OpenedSettings);
+    assert!(aqua.watching);
+    assert_eq!(backend.open_settings_calls(), 1);
+
+    // 5. Bounded 120s watch TTL: probes at 1 Hz while watching, stops completely after 120s.
+    clock.sleep(Duration::from_millis(1_000));
+    let _ = broker.tick(Duration::ZERO)?;
+    let checks_mid = backend.check_calls();
+    assert!(checks_mid > checks_before);
+
+    clock.sleep(Duration::from_millis(PERMISSION_WATCH_TTL_MS));
+    let (dirty_on_expire, _) = broker.tick(Duration::ZERO)?;
+    assert!(dirty_on_expire);
+    assert!(!broker.permissions_state().items[0].watching);
+    let checks_after_expire = backend.check_calls();
+    // Subsequent ticks after watch expiry do ZERO TCC probes (0% idle CPU).
+    for _ in 0..5 {
+        clock.sleep(Duration::from_millis(2_000));
+        let _ = broker.tick(Duration::ZERO)?;
+    }
+    assert_eq!(backend.check_calls(), checks_after_expire);
+
+    // 6. TOCTOU safety: if TCC flips Granted -> Denied between broker check and try_reopen(),
+    //    broker MUST resync to Denied instead of falsely flagging requires_restart: true.
+    backend.set_access(PermissionStatus::Granted);
+    backend.set_flip_after_next_check(PermissionStatus::Denied);
+    let toctou = broker.request_permission(&RequestPermissionParams {
+        permission: INPUT_MONITORING_PERMISSION_ID.to_owned(),
+        mode: RequestPermissionMode::Recheck,
+    })?;
+    assert_eq!(toctou.status, PermissionStatus::Denied);
+    assert!(!toctou.requires_restart);
+
+    // 7. Non-TCC HID open error after grant clears watching instead of spinning at 1 Hz.
+    let _ = broker.request_permission(&RequestPermissionParams {
+        permission: INPUT_MONITORING_PERMISSION_ID.to_owned(),
+        mode: RequestPermissionMode::OpenSettings,
+    })?;
+    assert!(broker.permissions_state().items[0].watching);
+    if let Ok(mut guard) = open_override.lock() {
+        *guard = Some(HidOpenError::OpenFailed { io_return: -1 });
+    }
+    backend.set_access(PermissionStatus::Granted);
+    clock.sleep(Duration::from_millis(1_000));
+    let _ = broker.tick(Duration::ZERO)?;
+    assert_eq!(
+        broker.permissions_state().items[0].status,
+        PermissionStatus::Granted
+    );
+    assert!(!broker.permissions_state().items[0].requires_restart);
+    assert!(!broker.permissions_state().items[0].watching);
+
+    // 8. Final boundary check on watch TTL expiry (<1s since prior probe) catches last-moment grant
+    //    and flags requires_restart: true when kIOReturnNotPermitted persists after grant.
+    backend.set_access(PermissionStatus::Denied);
+    let _ = broker.request_permission(&RequestPermissionParams {
+        permission: INPUT_MONITORING_PERMISSION_ID.to_owned(),
+        mode: RequestPermissionMode::OpenSettings,
+    })?;
+    // Advance to 500 ms before deadline so probe fires at t = deadline - 500ms.
+    clock.sleep(Duration::from_millis(PERMISSION_WATCH_TTL_MS - 500));
+    let _ = broker.tick(Duration::ZERO)?;
+    assert!(broker.permissions_state().items[0].watching);
+    // Grant in the final 500 ms while macOS keeps returning kIOReturnNotPermitted.
+    if let Ok(mut guard) = open_override.lock() {
+        *guard = Some(HidOpenError::InputMonitoringDenied);
+    }
+    backend.set_access(PermissionStatus::Granted);
+    clock.sleep(Duration::from_millis(500));
+    let (dirty_restart, _) = broker.tick(Duration::ZERO)?;
+    assert!(dirty_restart);
+    let restart_item = &broker.permissions_state().items[0];
+    assert_eq!(restart_item.status, PermissionStatus::Granted);
+    assert!(restart_item.requires_restart);
+    assert!(!restart_item.watching);
+
+    // 9. When IOHIDManagerOpen succeeds on recheck -> live re-open clears requires_restart!
+    if let Ok(mut guard) = open_override.lock() {
+        *guard = None;
+    }
+    let rechecked = broker.request_permission(&RequestPermissionParams {
+        permission: INPUT_MONITORING_PERMISSION_ID.to_owned(),
+        mode: RequestPermissionMode::Recheck,
+    })?;
+    assert_eq!(rechecked.status, PermissionStatus::Granted);
+    assert_eq!(rechecked.action_taken, PermissionActionTaken::Rechecked);
+    assert!(!rechecked.requires_restart);
+    assert!(!rechecked.watching);
+    assert!(broker.pad().is_connected());
+
+    // 10. End-to-end live `owod` StateTable projection check for `hw:permissions`.
+    let socket = tmp.join("owod.sock");
+    let _hub = HubServer::bind(&socket, MicrokernelHub::open(HubConfig::in_dir(&tmp))?)?;
+    let broker_arc = Arc::new(Mutex::new(broker));
+    let stop = Arc::new(AtomicBool::new(false));
+    let srv_stop = Arc::clone(&stop);
+    let srv_broker = Arc::clone(&broker_arc);
+    let srv_sock = socket.clone();
+    let srv = thread::spawn(move || run_owod_service_loop(&srv_sock, srv_broker, srv_stop));
+
+    let mut client = CtlClient::connect(&socket, Duration::from_secs(5))?;
+    let pid = std::process::id().max(1);
+    let _ = client.handshake(&HelloParams {
+        protocol: PROTOCOL_NAME.to_owned(),
+        protocol_version: PROTOCOL_VERSION,
+        min_protocol_version: MIN_PROTOCOL_VERSION,
+        spec_version: Some(PROTOCOL_VERSION_STR.to_owned()),
+        max_frame_bytes: MAX_FRAME_BYTES as u32,
+        role: PeerRole::Client,
+        client: ClientIdentity {
+            service_id: None,
+            version: env!("CARGO_PKG_VERSION").to_owned(),
+            pid,
+            instance_id: format!("hw-perm-test-{pid}"),
+        },
+        capabilities: vec!["commands".into()],
+        features: Vec::new(),
+        required_features: Vec::new(),
+    })?;
+
+    let mut published = None;
+    for _ in 0..80 {
+        let params: Map<String, Value> =
+            serde_json::from_value(serde_json::to_value(StateGetParams {
+                service_id: Some("hw".into()),
+                key: Some(STATE_KEY_PERMISSIONS.into()),
+                host_id: None,
+            })?)?;
+        let res = client.call("state.get", params)?;
+        if let Some(entries) = res.get("entries").and_then(Value::as_array) {
+            if let Some(entry) = entries.first() {
+                published = entry.get("payload").cloned();
+                break;
+            }
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    stop.store(true, Ordering::Release);
+    srv.join().map_err(|_| "hw service thread panicked")??;
+
+    let payload = published.ok_or("hw:permissions was not published to owod StateTable")?;
+    assert_eq!(payload["schema_version"], 1);
+    assert_eq!(payload["service_id"], "hw");
+    assert_eq!(payload["gui_capable"], false);
+    assert_eq!(payload["items"][0]["id"], "input_monitoring");
+    assert_eq!(payload["items"][0]["status"], "granted");
+    assert_eq!(payload["items"][0]["requires_restart"], false);
+    assert_eq!(payload["items"][0]["watching"], false);
+    assert_eq!(payload["items"][0]["affects"], json!(["hw.pad_input"]));
     Ok(())
 }

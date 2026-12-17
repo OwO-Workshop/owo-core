@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::process::Child;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use owo_ctl::{
     parse_hub_draining_reconnect_ms, wait_ready, write_frame, AbilityManifest, BackoffConfig,
@@ -37,10 +37,12 @@ use crate::lease::{
 };
 use crate::sim_window::{render_standby_hud_rgba, SimWindowBridge, SimWindowLayout};
 use crate::usb::{
-    LedCommand, LedMode, LedSlotState, PadActor, PadKey, PadKeyEvent, PadTransport,
-    RealUsbPadTransport, RealUsbTerminalTransport, TerminalActor, TerminalSubmitOutcome,
-    TerminalTransport, VirtualPadTransport, VirtualTerminalTransport, PAD_LED_COUNT,
-    PAD_LED_MASK_ALL, USB_SETTLE_DELAY_MS, USB_VID_OWO_PAD, USB_VID_OWO_TERMINAL,
+    AlwaysGrantedPermissionBackend, HidOpenError, LedCommand, LedMode, LedSlotState, PadActor,
+    PadKey, PadKeyEvent, PadTransport, PermissionBackend, PermissionStatus, RealUsbPadTransport,
+    RealUsbTerminalTransport, SystemPermissionBackend, TerminalActor, TerminalSubmitOutcome,
+    TerminalTransport, VirtualPadTransport, VirtualTerminalTransport,
+    INPUT_MONITORING_PERMISSION_ID, INPUT_MONITORING_SETTINGS_URL, PAD_LED_COUNT, PAD_LED_MASK_ALL,
+    USB_SETTLE_DELAY_MS, USB_VID_OWO_PAD, USB_VID_OWO_TERMINAL,
 };
 
 /// Registered service identifier on `owod`.
@@ -48,6 +50,18 @@ pub const HW_SERVICE_ID: &str = "hw";
 
 /// Retained `StateTable` key published by `owo-hw-broker`.
 pub const STATE_KEY_DISPLAY_ACTIVE: &str = "hw.display_active";
+
+/// Retained `StateTable` key publishing unified macOS TCC permission state (`hw:permissions`).
+pub const STATE_KEY_PERMISSIONS: &str = "permissions";
+
+/// Unified `StateTable` `permissions` payload schema version.
+const PERMISSIONS_SCHEMA_VERSION: u32 = 1;
+
+/// Bounded monotonic TTL (`120 s`) for watching/re-attempting HID open after a permission request.
+pub const PERMISSION_WATCH_TTL_MS: u64 = 120_000;
+
+/// Minimum monotonic interval (`1 s`) between TCC re-checks while watching.
+const PERMISSION_WATCH_POLL_INTERVAL_MS: u64 = 1_000;
 
 /// Event topic emitted on `owod` `EventBus` for hardware pad key presses/releases/chords.
 pub const EVENT_TOPIC_INPUT_KEY: &str = "hw.input.key";
@@ -297,6 +311,108 @@ pub struct HwStatusResult {
     pub led_states: Vec<LedSlotState>,
 }
 
+/// Single macOS TCC permission entry in the unified `hw:permissions` `StateTable` payload.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PermissionItem {
+    pub id: String,
+    pub label: String,
+    pub required: bool,
+    pub status: PermissionStatus,
+    pub can_prompt: bool,
+    pub settings_url: String,
+    pub requires_restart: bool,
+    pub watching: bool,
+    pub affects: Vec<String>,
+    pub checked_at_unix_ms: u64,
+}
+
+impl PermissionItem {
+    fn semantic_eq(&self, other: &Self) -> bool {
+        self.id == other.id
+            && self.label == other.label
+            && self.required == other.required
+            && self.status == other.status
+            && self.can_prompt == other.can_prompt
+            && self.settings_url == other.settings_url
+            && self.requires_restart == other.requires_restart
+            && self.watching == other.watching
+            && self.affects == other.affects
+    }
+}
+
+/// Unified `StateTable` payload published under `service_id = "hw"`, `key = "permissions"`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PermissionsState {
+    pub schema_version: u32,
+    pub service_id: String,
+    pub gui_capable: bool,
+    pub items: Vec<PermissionItem>,
+}
+
+impl PermissionsState {
+    /// Compares semantic fields while ignoring volatile `checked_at_unix_ms` timestamps.
+    #[must_use]
+    pub fn semantic_eq(&self, other: &Self) -> bool {
+        self.schema_version == other.schema_version
+            && self.service_id == other.service_id
+            && self.gui_capable == other.gui_capable
+            && self.items.len() == other.items.len()
+            && self
+                .items
+                .iter()
+                .zip(other.items.iter())
+                .all(|(a, b)| a.semantic_eq(b))
+    }
+
+    fn needs_attention(&self) -> bool {
+        self.items.iter().any(|item| {
+            item.required && (item.status != PermissionStatus::Granted || item.requires_restart)
+        })
+    }
+}
+
+/// Action mode for `hw.request_permission`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RequestPermissionMode {
+    #[default]
+    Auto,
+    Prompt,
+    OpenSettings,
+    Recheck,
+}
+
+/// Parameters for `hw.request_permission`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RequestPermissionParams {
+    pub permission: String,
+    #[serde(default)]
+    pub mode: RequestPermissionMode,
+}
+
+/// Action taken by `hw.request_permission`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PermissionActionTaken {
+    AlreadyGranted,
+    Prompted,
+    OpenedSettings,
+    ReturnedSettingsUrl,
+    Rechecked,
+}
+
+/// Result returned by `hw.request_permission`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RequestPermissionOutcome {
+    pub permission: String,
+    pub status: PermissionStatus,
+    pub action_taken: PermissionActionTaken,
+    pub watching: bool,
+    pub requires_restart: bool,
+    pub settings_url: String,
+}
+
 /// Side effects produced by a single [`HwBroker::dispatch_action`] call for emission to `owod`.
 ///
 /// Notice that `hw.draw` NEVER populates `emitted_input_events` (Infinite-Loop Guardrail #1).
@@ -374,6 +490,33 @@ pub fn build_ability_manifest() -> AbilityManifest {
                 RiskTier::Write,
                 true,
             ),
+            {
+                let mut spec = cmd(
+                    "request_permission",
+                    "Check, prompt, or open System Settings for a required macOS hardware permission (input_monitoring).",
+                    RiskTier::Write,
+                    false,
+                );
+                spec.input_schema = serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "permission": {
+                            "type": "string",
+                            "enum": [INPUT_MONITORING_PERMISSION_ID]
+                        },
+                        "mode": {
+                            "type": "string",
+                            "enum": ["auto", "prompt", "open_settings", "recheck"]
+                        }
+                    },
+                    "required": ["permission"],
+                    "additionalProperties": false
+                })
+                .as_object()
+                .cloned()
+                .unwrap_or_else(empty_obj);
+                spec
+            },
             cmd(
                 "inject",
                 "Inject deterministic in-process virtual hardware pad keys/chords and clock steps.",
@@ -448,6 +591,11 @@ pub struct HwBroker {
     last_tone: Option<ToneSnapshot>,
     sim_bridge: Option<Arc<SimWindowBridge>>,
     launched_sim_child: Option<Child>,
+    permissions_backend: Arc<dyn PermissionBackend>,
+    input_monitoring_status: PermissionStatus,
+    input_monitoring_requires_restart: bool,
+    input_monitoring_checked_at_unix_ms: u64,
+    permission_watch: Option<(u64, u64)>,
 }
 
 impl Drop for HwBroker {
@@ -467,12 +615,21 @@ impl HwBroker {
         let adapter_mode = config.adapter_mode();
         let now_ms = clock.now_ms();
 
+        let permissions_backend: Arc<dyn PermissionBackend> =
+            if config.sim_window || config.virtual_pad {
+                Arc::new(AlwaysGrantedPermissionBackend)
+            } else {
+                Arc::new(SystemPermissionBackend)
+            };
+
         let pad_transport: Box<dyn PadTransport> = if config.sim_window {
             Box::new(VirtualPadTransport::new("sim-window-pad"))
         } else if config.virtual_pad {
             Box::new(VirtualPadTransport::new("virtual-pad"))
         } else {
-            Box::new(RealUsbPadTransport::new())
+            Box::new(RealUsbPadTransport::with_permissions(Arc::clone(
+                &permissions_backend,
+            )))
         };
 
         let term_transport: Box<dyn TerminalTransport> = if config.sim_window {
@@ -483,11 +640,12 @@ impl HwBroker {
             Box::new(RealUsbTerminalTransport::new())
         };
 
-        let mut broker = Self::with_transports(
+        let mut broker = Self::with_transports_and_permissions(
             adapter_mode,
             clock,
             pad_transport,
             term_transport,
+            permissions_backend,
             config.owo_home,
             config.psram_budget_bytes,
             config.live_os_proc_watch,
@@ -500,13 +658,46 @@ impl HwBroker {
     }
 
     /// Constructs an [`HwBroker`] with explicit [`PadTransport`] and [`TerminalTransport`]
-    /// implementations.
+    /// implementations (defaulting virtual/sim adapters to [`AlwaysGrantedPermissionBackend`] so
+    /// headless tests never touch macOS TCC).
     #[allow(clippy::too_many_arguments)]
     pub fn with_transports(
         adapter_mode: AdapterMode,
         clock: Arc<dyn Clock + Send + Sync>,
         pad_transport: Box<dyn PadTransport>,
         term_transport: Box<dyn TerminalTransport>,
+        owo_home: Option<PathBuf>,
+        psram_budget_bytes: usize,
+        live_os_proc_watch: bool,
+        connected_at_ms: u64,
+    ) -> Result<Self, HwError> {
+        let permissions_backend: Arc<dyn PermissionBackend> = if adapter_mode == AdapterMode::RealUsb
+        {
+            Arc::new(SystemPermissionBackend)
+        } else {
+            Arc::new(AlwaysGrantedPermissionBackend)
+        };
+        Self::with_transports_and_permissions(
+            adapter_mode,
+            clock,
+            pad_transport,
+            term_transport,
+            permissions_backend,
+            owo_home,
+            psram_budget_bytes,
+            live_os_proc_watch,
+            connected_at_ms,
+        )
+    }
+
+    /// Constructs an [`HwBroker`] with explicit transports and an injectable [`PermissionBackend`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_transports_and_permissions(
+        adapter_mode: AdapterMode,
+        clock: Arc<dyn Clock + Send + Sync>,
+        pad_transport: Box<dyn PadTransport>,
+        term_transport: Box<dyn TerminalTransport>,
+        permissions_backend: Arc<dyn PermissionBackend>,
         owo_home: Option<PathBuf>,
         psram_budget_bytes: usize,
         live_os_proc_watch: bool,
@@ -519,6 +710,16 @@ impl HwBroker {
             || (adapter_mode == AdapterMode::RealUsb && term_transport.is_connected());
         let mut leases = SurfaceLeaseStack::new(live_os_proc_watch)?;
         leases.set_display_awake(initial_awake);
+
+        let mut pad = PadActor::new(pad_transport);
+        let initial_access = permissions_backend.check_input_monitoring();
+        // If TCC flipped Granted between pad construction and broker init, attempt live open once.
+        if initial_access == PermissionStatus::Granted && !pad.requires_restart() {
+            let _ = pad.try_reopen();
+        }
+        let input_monitoring_requires_restart =
+            initial_access == PermissionStatus::Granted && pad.requires_restart();
+
         Ok(Self {
             adapter_mode,
             virtual_pad,
@@ -526,7 +727,7 @@ impl HwBroker {
             clock,
             clock_offset_ms: 0,
             last_draw_mono_ms: connected_at_ms,
-            pad: PadActor::new(pad_transport),
+            pad,
             terminal: TerminalActor::new(term_transport, connected_at_ms),
             leases,
             psram: PsramAssetCache::new(psram_budget_bytes),
@@ -536,6 +737,11 @@ impl HwBroker {
             last_tone: None,
             sim_bridge: None,
             launched_sim_child: None,
+            permissions_backend,
+            input_monitoring_status: initial_access,
+            input_monitoring_requires_restart,
+            input_monitoring_checked_at_unix_ms: unix_now_ms(),
+            permission_watch: None,
         })
     }
 
@@ -582,6 +788,194 @@ impl HwBroker {
         let mut state = self.leases.display_active_state();
         state.terminal_connected = self.terminal.is_connected() || self.sim_bridge.is_some();
         state
+    }
+
+    /// Builds the unified `hw:permissions` `StateTable` projection (`schema_version = 1`).
+    #[must_use]
+    pub fn permissions_state(&self) -> PermissionsState {
+        PermissionsState {
+            schema_version: PERMISSIONS_SCHEMA_VERSION,
+            service_id: HW_SERVICE_ID.to_owned(),
+            gui_capable: false,
+            items: vec![PermissionItem {
+                id: INPUT_MONITORING_PERMISSION_ID.to_owned(),
+                label: "Input Monitoring".to_owned(),
+                required: true,
+                status: self.input_monitoring_status,
+                can_prompt: self.input_monitoring_status == PermissionStatus::NotDetermined,
+                settings_url: INPUT_MONITORING_SETTINGS_URL.to_owned(),
+                requires_restart: self.input_monitoring_requires_restart,
+                watching: self.permission_watch.is_some(),
+                affects: vec!["hw.pad_input".to_owned()],
+                checked_at_unix_ms: self.input_monitoring_checked_at_unix_ms,
+            }],
+        }
+    }
+
+    /// Executes `hw.request_permission` (fail-closed validation, prompt on `NotDetermined`,
+    /// Aqua-gated System Settings deep-link on `Denied`, bounded 120s watch + live HID re-open,
+    /// and `requires_restart: true` when `kIOReturnNotPermitted` persists after grant).
+    pub fn request_permission(
+        &mut self,
+        params: &RequestPermissionParams,
+    ) -> Result<RequestPermissionOutcome, HwError> {
+        if params.permission != INPUT_MONITORING_PERMISSION_ID {
+            return Err(HwError::InvalidParams(format!(
+                "unknown hw permission '{}' (expected '{INPUT_MONITORING_PERMISSION_ID}')",
+                params.permission
+            )));
+        }
+
+        let access = self.permissions_backend.check_input_monitoring();
+        self.input_monitoring_status = access;
+        self.input_monitoring_checked_at_unix_ms = unix_now_ms();
+
+        let action_taken = match (params.mode, access) {
+            (RequestPermissionMode::Recheck, PermissionStatus::Granted) => {
+                self.attempt_pad_reopen_after_grant();
+                PermissionActionTaken::Rechecked
+            }
+            (RequestPermissionMode::Recheck, _) => {
+                self.input_monitoring_requires_restart = false;
+                let now = self.now_mono_ms();
+                if self
+                    .permission_watch
+                    .is_some_and(|(deadline, _)| now >= deadline)
+                {
+                    self.permission_watch = None;
+                }
+                PermissionActionTaken::Rechecked
+            }
+            (RequestPermissionMode::OpenSettings, PermissionStatus::Granted) => {
+                self.attempt_pad_reopen_after_grant();
+                if self.input_monitoring_requires_restart {
+                    self.open_settings_action()?
+                } else {
+                    PermissionActionTaken::AlreadyGranted
+                }
+            }
+            (RequestPermissionMode::Prompt | RequestPermissionMode::Auto, PermissionStatus::Granted) => {
+                self.attempt_pad_reopen_after_grant();
+                PermissionActionTaken::AlreadyGranted
+            }
+            (
+                RequestPermissionMode::Prompt | RequestPermissionMode::Auto,
+                PermissionStatus::NotDetermined,
+            ) => {
+                let granted_now = self.permissions_backend.request_input_monitoring();
+                let post_access = if granted_now {
+                    PermissionStatus::Granted
+                } else {
+                    self.permissions_backend.check_input_monitoring()
+                };
+                self.input_monitoring_status = post_access;
+                self.input_monitoring_checked_at_unix_ms = unix_now_ms();
+                if post_access == PermissionStatus::Granted {
+                    self.attempt_pad_reopen_after_grant();
+                } else {
+                    self.input_monitoring_requires_restart = false;
+                    self.arm_permission_watch();
+                }
+                PermissionActionTaken::Prompted
+            }
+            (RequestPermissionMode::Prompt, PermissionStatus::Denied) => {
+                self.input_monitoring_requires_restart = false;
+                self.arm_permission_watch();
+                PermissionActionTaken::ReturnedSettingsUrl
+            }
+            (RequestPermissionMode::OpenSettings, _)
+            | (RequestPermissionMode::Auto, PermissionStatus::Denied) => {
+                self.input_monitoring_requires_restart = false;
+                let action = self.open_settings_action()?;
+                self.arm_permission_watch();
+                action
+            }
+        };
+
+        Ok(RequestPermissionOutcome {
+            permission: INPUT_MONITORING_PERMISSION_ID.to_owned(),
+            status: self.input_monitoring_status,
+            action_taken,
+            watching: self.permission_watch.is_some(),
+            requires_restart: self.input_monitoring_requires_restart,
+            settings_url: INPUT_MONITORING_SETTINGS_URL.to_owned(),
+        })
+    }
+
+    fn open_settings_action(&self) -> Result<PermissionActionTaken, HwError> {
+        let opened = self.permissions_backend.open_input_monitoring_settings()?;
+        Ok(if opened {
+            PermissionActionTaken::OpenedSettings
+        } else {
+            PermissionActionTaken::ReturnedSettingsUrl
+        })
+    }
+
+    fn arm_permission_watch(&mut self) {
+        let now = self.now_mono_ms();
+        self.permission_watch = Some((now.saturating_add(PERMISSION_WATCH_TTL_MS), now));
+    }
+
+    fn attempt_pad_reopen_after_grant(&mut self) {
+        match self.pad.try_reopen() {
+            Ok(()) => {
+                self.input_monitoring_requires_restart = false;
+                self.permission_watch = None;
+            }
+            Err(HidOpenError::InputMonitoringDenied) => {
+                if self.pad.requires_restart() {
+                    self.input_monitoring_requires_restart = true;
+                    self.permission_watch = None;
+                } else {
+                    // TOCTOU: TCC flipped Denied between broker check and try_reopen().
+                    self.input_monitoring_status = PermissionStatus::Denied;
+                    self.input_monitoring_requires_restart = false;
+                }
+            }
+            Err(HidOpenError::InputMonitoringNotDetermined) => {
+                self.input_monitoring_status = PermissionStatus::NotDetermined;
+                self.input_monitoring_requires_restart = false;
+            }
+            Err(HidOpenError::OpenFailed { .. } | HidOpenError::CoreFoundationInitFailed) => {
+                // TCC is already Granted; stop polling instead of spinning on a non-TCC open error.
+                self.input_monitoring_requires_restart = false;
+                self.permission_watch = None;
+            }
+        }
+    }
+
+    fn poll_permission_watch(&mut self, now_mono_ms: u64) -> bool {
+        let Some((deadline, last_probe)) = self.permission_watch else {
+            return false;
+        };
+        let expired = now_mono_ms >= deadline;
+        let probe_due =
+            now_mono_ms.saturating_sub(last_probe) >= PERMISSION_WATCH_POLL_INTERVAL_MS;
+        if !expired && !probe_due {
+            return false;
+        }
+
+        let prev_status = self.input_monitoring_status;
+        let prev_restart = self.input_monitoring_requires_restart;
+
+        // Always perform a final check on expiry so a grant in the last <1s is never missed.
+        self.permission_watch = Some((deadline, now_mono_ms));
+        let access = self.permissions_backend.check_input_monitoring();
+        self.input_monitoring_status = access;
+        self.input_monitoring_checked_at_unix_ms = unix_now_ms();
+        if access == PermissionStatus::Granted {
+            self.attempt_pad_reopen_after_grant();
+        } else {
+            self.input_monitoring_requires_restart = false;
+        }
+
+        if expired {
+            self.permission_watch = None;
+        }
+
+        self.input_monitoring_status != prev_status
+            || self.input_monitoring_requires_restart != prev_restart
+            || self.permission_watch.is_none()
     }
 
     /// Returns adaptive poll interval (`16 ms` active / `250 ms` completely idle).
@@ -672,7 +1066,12 @@ impl HwBroker {
         let idle_ms = now.saturating_sub(self.last_draw_mono_ms);
         self.leases.update_active_burn_in_shift(idle_ms);
 
-        // 4. Unconditional Pad heartbeat (sets firmware fallback flag on disconnect) + sim clicks.
+        // 4. Bounded 120s TCC watch re-probe (zero work / 0% idle CPU when not watching).
+        if self.poll_permission_watch(now) {
+            state_dirty = true;
+        }
+
+        // 5. Unconditional Pad heartbeat (sets firmware fallback flag on disconnect) + sim clicks.
         if let Err(err) = self.pad.tick_heartbeat(now) {
             if !matches!(err, HwError::DeviceOffline(_)) {
                 return Err(err);
@@ -988,6 +1387,7 @@ impl HwBroker {
                     advanced_ms = advanced_ms.saturating_add(*ms);
                     let _ = self.sweep_expired_and_apply(now)?;
                     let _ = self.terminal.flush_settled(now)?;
+                    let _ = self.poll_permission_watch(now);
                 }
                 other => {
                     return Err(HwError::InvalidParams(format!(
@@ -1163,6 +1563,17 @@ impl HwBroker {
                     emitted_input_events: Vec::new(),
                 })
             }
+            "request_permission" => {
+                let params: RequestPermissionParams =
+                    from_json_map(arguments, "hw.request_permission")?;
+                let outcome = self.request_permission(&params)?;
+                let res = to_json_map(&outcome)?;
+                Ok(ActionDispatchOutcome {
+                    result: res,
+                    state_dirty: true,
+                    emitted_input_events: Vec::new(),
+                })
+            }
             "inject" => {
                 let params: InjectBatchParams = from_json_map(arguments, "hw.inject")?;
                 let was_awake = self.leases.display_awake();
@@ -1326,14 +1737,13 @@ pub fn run_owod_service_loop_with_stop(
             }
         },
         |maybe_session| {
-            let Some((mut stream, max_frame_bytes, mut last_published_state)) = maybe_session
-            else {
+            let Some((mut stream, max_frame_bytes, mut published_state)) = maybe_session else {
                 return SessionExit::Shutdown;
             };
             match serve_hw_session(
                 &mut stream,
                 max_frame_bytes,
-                &mut last_published_state,
+                &mut published_state,
                 &broker,
                 shutdown,
             ) {
@@ -1361,10 +1771,66 @@ pub fn run_owod_service_loop_with_stop(
     Ok(())
 }
 
+#[derive(Default)]
+struct PublishedHwState {
+    display_active: Option<DisplayActiveState>,
+    permissions: Option<PermissionsState>,
+}
+
+impl PublishedHwState {
+    fn publish_if_changed<W: io::Write>(
+        &mut self,
+        stream: &mut W,
+        display: &DisplayActiveState,
+        permissions: &PermissionsState,
+        max_frame_bytes: usize,
+    ) -> Result<(), HwError> {
+        if !self
+            .display_active
+            .as_ref()
+            .is_some_and(|prev| prev.semantic_eq(display))
+        {
+            let summary = if display.active {
+                SummaryState::Working
+            } else {
+                SummaryState::Idle
+            };
+            publish_state_notify(
+                stream,
+                STATE_KEY_DISPLAY_ACTIVE,
+                summary,
+                display,
+                max_frame_bytes,
+            )?;
+            self.display_active = Some(display.clone());
+        }
+        if !self
+            .permissions
+            .as_ref()
+            .is_some_and(|prev| prev.semantic_eq(permissions))
+        {
+            let summary = if permissions.needs_attention() {
+                SummaryState::Alert
+            } else {
+                SummaryState::Idle
+            };
+            publish_state_notify(
+                stream,
+                STATE_KEY_PERMISSIONS,
+                summary,
+                permissions,
+                max_frame_bytes,
+            )?;
+            self.permissions = Some(permissions.clone());
+        }
+        Ok(())
+    }
+}
+
 fn connect_hw_session(
     socket_path: &Path,
     broker: &Arc<Mutex<HwBroker>>,
-) -> Result<(std::os::unix::net::UnixStream, usize, Option<DisplayActiveState>), HwError> {
+) -> Result<(std::os::unix::net::UnixStream, usize, PublishedHwState), HwError> {
     let mut client = CtlClient::connect_with_policy(
         socket_path,
         Duration::from_secs(5),
@@ -1416,33 +1882,36 @@ fn connect_hw_session(
     stream.set_read_timeout(Some(Duration::from_secs(2)))?;
     stream.set_write_timeout(Some(Duration::from_secs(2)))?;
 
-    // Publish initial `hw.display_active` via one-way Notify to avoid any interleaved-frame race.
-    let mut last_published_state: Option<DisplayActiveState> = None;
+    // Publish initial `hw.display_active` and `hw:permissions` via one-way Notify to avoid any
+    // interleaved-frame race.
+    let mut published = PublishedHwState::default();
     {
-        let initial_snap = broker
-            .lock()
-            .map_err(|_| HwError::Ctl(CtlError::LockPoisoned))?
-            .display_active_state();
-        publish_display_state_if_changed(
+        let (initial_display, initial_perms) = {
+            let guard = broker
+                .lock()
+                .map_err(|_| HwError::Ctl(CtlError::LockPoisoned))?;
+            (guard.display_active_state(), guard.permissions_state())
+        };
+        published.publish_if_changed(
             &mut stream,
-            &initial_snap,
-            &mut last_published_state,
+            &initial_display,
+            &initial_perms,
             max_frame_bytes,
         )?;
     }
 
-    Ok((stream, max_frame_bytes, last_published_state))
+    Ok((stream, max_frame_bytes, published))
 }
 
 fn serve_hw_session(
     stream: &mut std::os::unix::net::UnixStream,
     max_frame_bytes: usize,
-    last_published_state: &mut Option<DisplayActiveState>,
+    published: &mut PublishedHwState,
     broker: &Arc<Mutex<HwBroker>>,
     shutdown: &AtomicBool,
 ) -> Result<SessionExit, HwError> {
     while !shutdown.load(Ordering::Acquire) {
-        let (pad_events, current_state, poll_timeout) = {
+        let (pad_events, current_display, current_perms, poll_timeout) = {
             let mut guard = broker
                 .lock()
                 .map_err(|_| HwError::Ctl(CtlError::LockPoisoned))?;
@@ -1450,16 +1919,12 @@ fn serve_hw_session(
             (
                 events,
                 guard.display_active_state(),
+                guard.permissions_state(),
                 guard.recommended_poll_timeout(),
             )
         };
 
-        publish_display_state_if_changed(
-            stream,
-            &current_state,
-            last_published_state,
-            max_frame_bytes,
-        )?;
+        published.publish_if_changed(stream, &current_display, &current_perms, max_frame_bytes)?;
         for ev in pad_events {
             emit_pad_key_notify(stream, &ev, max_frame_bytes)?;
         }
@@ -1516,19 +1981,19 @@ fn serve_hw_session(
                         }
                     };
 
-                    let (dispatch_res, post_state) = {
+                    let (dispatch_res, post_display, post_perms) = {
                         let mut guard = broker
                             .lock()
                             .map_err(|_| HwError::Ctl(CtlError::LockPoisoned))?;
                         let res = guard.dispatch_action(&action, &arguments);
-                        (res, guard.display_active_state())
+                        (res, guard.display_active_state(), guard.permissions_state())
                     };
 
                     // Always publish state deltas — even if an action errored after sweeping an expired lease!
-                    publish_display_state_if_changed(
+                    published.publish_if_changed(
                         stream,
-                        &post_state,
-                        last_published_state,
+                        &post_display,
+                        &post_perms,
                         max_frame_bytes,
                     )?;
 
@@ -1875,27 +2340,24 @@ fn decode_rgba_png(png: &[u8]) -> Result<(u32, u32, Vec<u8>), HwError> {
     Ok((decoded.width, decoded.height, decoded.rgba))
 }
 
-fn publish_display_state_if_changed<W: io::Write>(
+fn unix_now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
+fn publish_state_notify<W: io::Write, T: Serialize>(
     stream: &mut W,
-    state: &DisplayActiveState,
-    last_published: &mut Option<DisplayActiveState>,
+    key: &str,
+    summary_state: SummaryState,
+    payload: &T,
     max_frame_bytes: usize,
 ) -> Result<(), HwError> {
-    if last_published
-        .as_ref()
-        .is_some_and(|prev| prev.semantic_eq(state))
-    {
-        return Ok(());
-    }
     let publish = StatePublishParams {
         service_id: HW_SERVICE_ID.to_owned(),
-        key: STATE_KEY_DISPLAY_ACTIVE.to_owned(),
-        summary_state: Some(if state.active {
-            SummaryState::Working
-        } else {
-            SummaryState::Idle
-        }),
-        payload: to_json_map(state)?,
+        key: key.to_owned(),
+        summary_state: Some(summary_state),
+        payload: to_json_map(payload)?,
         host_id: None,
     };
     let notify = Envelope::Notify {
@@ -1905,7 +2367,6 @@ fn publish_display_state_if_changed<W: io::Write>(
         params: to_json_map(&publish)?,
     };
     write_frame(stream, &notify, max_frame_bytes)?;
-    *last_published = Some(state.clone());
     Ok(())
 }
 
