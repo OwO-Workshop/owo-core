@@ -18,15 +18,15 @@ use owo_cli::daemon_cmd::{
     PTYD_LAUNCHD_LABEL, UPDATER_ENV_FILENAME, UPDATER_LAUNCHD_LABEL,
 };
 use owo_cli::doctor_backup::{
-    discover_component_manifests_in_roots, is_valid_settings_url, parse_codesign_output,
-    run_command_probe_bounded, run_doctor_with_host, run_doctor_with_roots, CodesignInfo,
-    CommandProbeOutput, DoctorCheckResult, DoctorHostContext, HostInspector,
-    ManifestDiscoveryRoots, RunningProcess,
+    check_app_launch_env, discover_component_manifests_in_roots, is_valid_settings_url,
+    parse_codesign_output, parse_ps_output, run_command_probe_bounded, run_doctor_with_host,
+    run_doctor_with_roots, CodesignInfo, CommandProbeOutput, DoctorCheckResult, DoctorHostContext,
+    HostInspector, ManifestDiscoveryRoots, RunningProcess,
 };
 use owo_cli::rpc_client::RpcError;
 use owo_ctl::{
     CtlServerSession, CtlUnixListener, Envelope, ErrorObject, HelloSnapshot, ServerConfig,
-    ThemePreset,
+    ServiceCallParams, ThemePreset,
 };
 use serde_json::{json, Map, Value};
 
@@ -295,7 +295,12 @@ fn launchd_plists_emit_associated_bundle_identifiers_and_preserve_updater_env() 
         }),
     )?;
 
-    // 3. Persist signing/toolchain env in $OWO_HOME/global/updater-env.json.
+    // 3. Persist signing/toolchain env (including >1024B PATH) in $OWO_HOME/global/updater-env.json.
+    let long_path = (0..40)
+        .map(|i| format!("/tmp/owo384-tool-dir-{i:02}/subdir/bin"))
+        .collect::<Vec<_>>()
+        .join(":");
+    assert!(long_path.len() > 1024);
     let updater_env_path = owo_home.join("global").join(UPDATER_ENV_FILENAME);
     write_json_0600(
         &updater_env_path,
@@ -304,7 +309,7 @@ fn launchd_plists_emit_associated_bundle_identifiers_and_preserve_updater_env() 
             "OWO_TEAM_ID": "TEAM123456",
             "CARGO_HOME": "/tmp/owo384-cargo",
             "RUSTUP_HOME": "/tmp/owo384-rustup",
-            "PATH": "/tmp/owo384-cargo/bin:/usr/bin"
+            "PATH": format!("/tmp/owo384-cargo/bin:{long_path}:/usr/bin")
         }),
     )?;
 
@@ -370,10 +375,14 @@ fn launchd_plists_emit_associated_bundle_identifiers_and_preserve_updater_env() 
         "fallback should preserve OWO_DEV_CERT from existing updater plist:\n{preserved}"
     );
 
-    // 6. Security: symlinked updater-env.json fails closed.
+    // 6. Security: symlinked updater-env.json and symlinked fallback dev.owo.updater.plist fail closed.
     let target = tmp.path().join("elsewhere.json");
     fs::write(&target, r#"{"OWO_DEV_CERT":"bad"}"#)?;
     symlink(&target, &updater_env_path)?;
+    assert!(render_component_plist(&env, updater, &prefix.join("libexec/owo-updater")).is_err());
+    fs::remove_file(&updater_env_path)?;
+    fs::remove_file(plist_dir.join("dev.owo.updater.plist"))?;
+    symlink(&target, plist_dir.join("dev.owo.updater.plist"))?;
     assert!(render_component_plist(&env, updater, &prefix.join("libexec/owo-updater")).is_err());
 
     Ok(())
@@ -843,17 +852,14 @@ fn doctor_detects_duplicate_processes_stale_release_pids_and_dual_bundles() -> T
             RunningProcess {
                 pid: 1001,
                 executable: new_rel.join("libexec/owo-ptyd"),
-                args: vec!["serve".to_owned()],
             },
             RunningProcess {
                 pid: 1002,
                 executable: new_rel.join("libexec/owo-ptyd"),
-                args: vec!["serve".to_owned()],
             },
             RunningProcess {
                 pid: 1003,
                 executable: old_rel.join("libexec/owo-authd"),
-                args: vec!["--serve".to_owned()],
             },
         ],
         ..Default::default()
@@ -1046,9 +1052,10 @@ fn doctor_executes_command_probes_safely_with_fix_nofollow_timeout_and_cap() -> 
         Some("failed")
     );
 
-    // 3. Direct bounded runner checks: timeout + 64 KiB cap without deadlock.
+    // 3. Direct bounded runner checks: grandchild timeout (<1s wall time) + 64 KiB cap without deadlock.
     let slow_bin = prefix.join("libexec/slow-probe");
-    write_exec_script(&slow_bin, "#!/bin/sh\nsleep 5\n")?;
+    write_exec_script(&slow_bin, "#!/bin/sh\nsleep 30\necho done\n")?;
+    let started = std::time::Instant::now();
     let timed = run_command_probe_bounded(
         &slow_bin,
         &[],
@@ -1058,6 +1065,41 @@ fn doctor_executes_command_probes_safely_with_fix_nofollow_timeout_and_cap() -> 
         64 * 1024,
     )?;
     assert!(timed.timed_out);
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "grandchild timeout hung for {:?}",
+        started.elapsed()
+    );
+
+    // 4. Real `releases/current -> rev-1` symlink root executes command probe cleanly.
+    let rel_v1 = owo_home.join("global/releases/rev-1");
+    let rel_probe = rel_v1.join("libexec/check-rel");
+    write_exec_script(&rel_probe, "#!/bin/sh\necho rel-ok\nexit 0\n")?;
+    write_json_0600(
+        &rel_v1.join("share/owo/components/relmod.json"),
+        &json!({
+            "schema_version": 2,
+            "service_id": "relmod",
+            "version": "2.0.0",
+            "launch": { "bin_rel": "libexec/check-rel" },
+            "doctor": {
+                "bin_rel": "libexec/check-rel",
+                "checks": [{
+                    "id": "rel-cmd",
+                    "kind": "command"
+                }]
+            }
+        }),
+    )?;
+    symlink("rev-1", owo_home.join("global/releases/current"))?;
+    let rel_roots = common::isolated_roots(&owo_home, Some(owo_home.join("global/releases/current")));
+    let rel_rep = run_doctor_with_roots(&rel_roots, &sock, false, false)?;
+    assert_eq!(
+        find_check(&rel_rep.checks, "component.relmod.probe.rel-cmd").map(|c| c.status.as_str()),
+        Some("ok"),
+        "command probe under releases/current symlink must pass: {:?}",
+        rel_rep.checks
+    );
 
     let loud_bin = prefix.join("libexec/loud-probe");
     write_exec_script(
@@ -1166,6 +1208,9 @@ fn doctor_aggregates_tcc_permissions_and_remediates_sequentially_on_fix() -> Tes
     ));
     assert!(!is_valid_settings_url("https://evil.example/phish"));
     assert!(!is_valid_settings_url("file:///bin/sh"));
+    assert!(!is_valid_settings_url("x-apple.systempreferences://evil.example/x"));
+    assert!(!is_valid_settings_url("x-apple.systempreferences:.."));
+    assert!(!is_valid_settings_url("x-apple.systempreferences:foo%0a"));
     assert!(!is_valid_settings_url(
         "x-apple.systempreferences:bad\nnewline"
     ));
@@ -1178,194 +1223,215 @@ fn doctor_aggregates_tcc_permissions_and_remediates_sequentially_on_fix() -> Tes
 
     let listener = CtlUnixListener::bind(&sock)?;
     let srv = thread::spawn(move || {
-        // Expect 2 doctor runs (non-fix, then --fix); each run makes 1 raw probe + 1 RPC session.
+        // Expect 2 doctor runs:
+        //   Run 1 (non-fix): 1 raw probe + 1 health/state.get RPC session
+        //   Run 2 (--fix): 1 raw probe + 1 health/state.get RPC session + 1 dedicated TCC service.call session
         let mut req_perm_calls = Vec::new();
-        for run_idx in 0..2u32 {
-            if let Ok((stream, _)) = listener.accept_verified() {
-                drop(stream);
+        let mut saw_tcc_session = false;
+        for conn_idx in 0..8u32 {
+            let Ok((stream, peer)) = listener.accept_verified() else {
+                continue;
+            };
+            let mut session = CtlServerSession::new(stream, peer);
+            let cfg = ServerConfig::default();
+            let snap = HelloSnapshot {
+                theme_preset: Some(ThemePreset::OwoBrass),
+                config_rev: 1,
+            };
+            if session
+                .accept_hello(&cfg, format!("ses_000000000000003{conn_idx}"), snap)
+                .is_err()
+            {
+                continue;
             }
-            if let Ok((stream, peer)) = listener.accept_verified() {
-                let mut session = CtlServerSession::new(stream, peer);
-                let cfg = ServerConfig::default();
-                let snap = HelloSnapshot {
-                    theme_preset: Some(ThemePreset::OwoBrass),
-                    config_rev: 1,
-                };
-                if session
-                    .accept_hello(&cfg, format!("ses_000000000000002{run_idx}"), snap)
-                    .is_err()
-                {
+            while let Ok(env) = session.recv_envelope() {
+                let Envelope::Req { id, method, params } = env else {
                     continue;
-                }
-                while let Ok(env) = session.recv_envelope() {
-                    let Envelope::Req { id, method, params } = env else {
-                        continue;
-                    };
-                    match method.as_str() {
-                        "service.health" => {
-                            let res: Map<String, Value> = serde_json::from_value(json!({
-                                "service": "owod",
-                                "version": env!("CARGO_PKG_VERSION"),
-                                "build_commit": "abc1234",
-                                "hub_pid": 42,
-                                "hub_epoch": 1,
-                                "boot_reconciling": false,
-                                "boot_reconcile_remaining_ms": 0,
-                                "draining": false,
-                                "config_rev": 1,
-                                "registry_rev": 1,
-                                "services": [
-                                    {
+                };
+                match method.as_str() {
+                    "service.health" => {
+                        let res: Map<String, Value> = serde_json::from_value(json!({
+                            "service": "owod",
+                            "version": env!("CARGO_PKG_VERSION"),
+                            "build_commit": "abc1234",
+                            "hub_pid": 42,
+                            "hub_epoch": 1,
+                            "boot_reconciling": false,
+                            "boot_reconcile_remaining_ms": 0,
+                            "draining": false,
+                            "config_rev": 1,
+                            "registry_rev": 1,
+                            "services": [
+                                {
+                                    "service_id": "hw",
+                                    "version": env!("CARGO_PKG_VERSION"),
+                                    "build_commit": "abc1234",
+                                    "online": true,
+                                    "status": "healthy",
+                                    "owner": { "pid": 43, "pidversion": 1 },
+                                    "last_error": null
+                                },
+                                {
+                                    "service_id": "speak",
+                                    "version": "1.9.0",
+                                    "build_commit": "separate-speak-repo-sha",
+                                    "online": true,
+                                    "status": "healthy",
+                                    "owner": { "pid": 44, "pidversion": 1 },
+                                    "last_error": null
+                                }
+                            ],
+                            "supervised": []
+                        }))
+                        .unwrap_or_default();
+                        let _ = session.send_response_ok(id, res);
+                    }
+                    "state.get" => {
+                        let res: Map<String, Value> = serde_json::from_value(json!({
+                            "entries": [
+                                {
+                                    "service_id": "hw",
+                                    "key": "permissions",
+                                    "updated_at_unix_ms": 1700000000000u64,
+                                    "payload": {
+                                        "schema_version": 1,
                                         "service_id": "hw",
-                                        "version": env!("CARGO_PKG_VERSION"),
-                                        "build_commit": "abc1234",
-                                        "online": true,
-                                        "status": "healthy",
-                                        "owner": { "pid": 43, "pidversion": 1 },
-                                        "last_error": null
+                                        "gui_capable": false,
+                                        "items": [{
+                                            "id": "input_monitoring",
+                                            "label": "Input Monitoring",
+                                            "required": true,
+                                            "status": "denied",
+                                            "can_prompt": true,
+                                            "settings_url": "x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent",
+                                            "requires_restart": false,
+                                            "watching": false,
+                                            "affects": ["OwO Pad"],
+                                            "checked_at_unix_ms": 1700000000000u64
+                                        }]
                                     }
-                                ],
-                                "supervised": []
-                            }))
-                            .unwrap_or_default();
-                            let _ = session.send_response_ok(id, res);
-                        }
-                        "state.get" => {
-                            let res: Map<String, Value> = serde_json::from_value(json!({
-                                "entries": [
-                                    {
-                                        "service_id": "hw",
-                                        "key": "permissions",
-                                        "updated_at_unix_ms": 1700000000000u64,
-                                        "payload": {
-                                            "schema_version": 1,
-                                            "service_id": "hw",
-                                            "gui_capable": false,
-                                            "items": [{
-                                                "id": "input_monitoring",
-                                                "label": "Input Monitoring",
+                                },
+                                {
+                                    "service_id": "macros",
+                                    "key": "permissions",
+                                    "updated_at_unix_ms": 1700000000000u64,
+                                    "payload": {
+                                        "schema_version": 1,
+                                        "service_id": "macros",
+                                        "gui_capable": true,
+                                        "items": [{
+                                            "id": "accessibility",
+                                            "label": "Accessibility",
+                                            "required": true,
+                                            "status": "denied",
+                                            "can_prompt": false,
+                                            "settings_url": "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility",
+                                            "requires_restart": false,
+                                            "watching": false,
+                                            "affects": ["Global hotkeys"],
+                                            "checked_at_unix_ms": 1700000000000u64
+                                        }]
+                                    }
+                                },
+                                {
+                                    "service_id": "speak",
+                                    "key": "permissions",
+                                    "updated_at_unix_ms": 1700000000000u64,
+                                    "payload": {
+                                        "schema_version": 1,
+                                        "service_id": "speak",
+                                        "gui_capable": true,
+                                        "items": [
+                                            {
+                                                "id": "microphone",
+                                                "label": "Microphone",
                                                 "required": true,
-                                                "status": "denied",
+                                                "status": "granted",
                                                 "can_prompt": true,
-                                                "settings_url": "x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent",
+                                                "settings_url": "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone",
                                                 "requires_restart": false,
                                                 "watching": false,
-                                                "affects": ["OwO Pad"],
+                                                "affects": ["Dictation"],
                                                 "checked_at_unix_ms": 1700000000000u64
-                                            }]
-                                        }
-                                    },
-                                    {
-                                        "service_id": "macros",
-                                        "key": "permissions",
-                                        "updated_at_unix_ms": 1700000000000u64,
-                                        "payload": {
-                                            "schema_version": 1,
-                                            "service_id": "macros",
-                                            "gui_capable": true,
-                                            "items": [{
-                                                "id": "accessibility",
-                                                "label": "Accessibility",
+                                            },
+                                            {
+                                                "id": "bad_scheme",
+                                                "label": "Malicious Link Test",
                                                 "required": true,
                                                 "status": "denied",
                                                 "can_prompt": false,
-                                                "settings_url": "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility",
+                                                "settings_url": "https://evil.example/pwn",
                                                 "requires_restart": false,
                                                 "watching": false,
-                                                "affects": ["Global hotkeys"],
+                                                "affects": ["None"],
                                                 "checked_at_unix_ms": 1700000000000u64
-                                            }]
-                                        }
-                                    },
-                                    {
-                                        "service_id": "speak",
-                                        "key": "permissions",
-                                        "updated_at_unix_ms": 1700000000000u64,
-                                        "payload": {
-                                            "schema_version": 1,
-                                            "service_id": "speak",
-                                            "gui_capable": true,
-                                            "items": [
-                                                {
-                                                    "id": "microphone",
-                                                    "label": "Microphone",
-                                                    "required": true,
-                                                    "status": "granted",
-                                                    "can_prompt": true,
-                                                    "settings_url": "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone",
-                                                    "requires_restart": false,
-                                                    "watching": false,
-                                                    "affects": ["Dictation"],
-                                                    "checked_at_unix_ms": 1700000000000u64
-                                                },
-                                                {
-                                                    "id": "bad_scheme",
-                                                    "label": "Malicious Link Test",
-                                                    "required": true,
-                                                    "status": "denied",
-                                                    "can_prompt": false,
-                                                    "settings_url": "https://evil.example/pwn",
-                                                    "requires_restart": false,
-                                                    "watching": false,
-                                                    "affects": ["None"],
-                                                    "checked_at_unix_ms": 1700000000000u64
-                                                }
-                                            ]
-                                        }
+                                            }
+                                        ]
                                     }
-                                ]
+                                }
+                            ]
+                        }))
+                        .unwrap_or_default();
+                        let _ = session.send_response_ok(id, res);
+                    }
+                    "service.call" => {
+                        saw_tcc_session = true;
+                        // Strictly validate against real `owo_ctl::ServiceCallParams` (`deny_unknown_fields`).
+                        let parsed_call: Result<ServiceCallParams, _> =
+                            serde_json::from_value(Value::Object(params));
+                        let Ok(call) = parsed_call else {
+                            let _ = session.send_response_err(
+                                id,
+                                ErrorObject::new(
+                                    owo_ctl::ErrorCode::InvalidParams,
+                                    "invalid ServiceCallParams",
+                                ),
+                            );
+                            continue;
+                        };
+                        req_perm_calls.push(format!("{}:{}", call.service_id, call.action));
+                        if call.service_id == "hw" {
+                            // Canonical `#382` `RequestPermissionOutcome` payload.
+                            let res: Map<String, Value> = serde_json::from_value(json!({
+                                "permission": "input_monitoring",
+                                "status": "granted",
+                                "action_taken": "already_granted",
+                                "watching": false,
+                                "requires_restart": false,
+                                "settings_url": "x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent"
                             }))
                             .unwrap_or_default();
                             let _ = session.send_response_ok(id, res);
-                        }
-                        "service.call" => {
-                            let svc = params
-                                .get("service_id")
-                                .and_then(Value::as_str)
-                                .unwrap_or("");
-                            let m = params
-                                .get("method")
-                                .and_then(Value::as_str)
-                                .unwrap_or("");
-                            req_perm_calls.push(format!("{svc}:{m}"));
-                            if svc == "hw" {
-                                let res: Map<String, Value> = serde_json::from_value(json!({
-                                    "result": {
-                                        "status": "granted",
-                                        "prompted": true,
-                                        "opened_settings": false,
-                                        "requires_restart": false
-                                    }
-                                }))
-                                .unwrap_or_default();
-                                let _ = session.send_response_ok(id, res);
-                            } else {
-                                let _ = session.send_response_err(
-                                    id,
-                                    ErrorObject::new(
-                                        owo_ctl::ErrorCode::MethodNotFound,
-                                        "request_permission not supported",
-                                    ),
-                                );
-                            }
-                        }
-                        _ => {
+                        } else {
                             let _ = session.send_response_err(
                                 id,
                                 ErrorObject::new(
                                     owo_ctl::ErrorCode::MethodNotFound,
-                                    "unexpected method",
+                                    "request_permission not supported",
                                 ),
                             );
                         }
                     }
+                    _ => {
+                        let _ = session.send_response_err(
+                            id,
+                            ErrorObject::new(
+                                owo_ctl::ErrorCode::MethodNotFound,
+                                "unexpected method",
+                            ),
+                        );
+                    }
                 }
+            }
+            if saw_tcc_session {
+                break;
             }
         }
         req_perm_calls
     });
 
     // Run 1: check-only reports TCC statuses without invoking request_permission or open_settings_url.
+    // Separate-repo companion `speak` with distinct version/commit must NOT fail `version.alignment`.
     let mut inspector = FakeHostInspector::default();
     let mut ctx = DoctorHostContext {
         home: None,
@@ -1379,6 +1445,12 @@ fn doctor_aggregates_tcc_permissions_and_remediates_sequentially_on_fix() -> Tes
     };
     let check_rep = run_doctor_with_host(&roots, &sock, false, false, &mut ctx)?;
     assert_eq!(
+        find_check(&check_rep.checks, "version.alignment").map(|c| c.status.as_str()),
+        Some("ok"),
+        "separate-repo companion speak must not false-fail core version.alignment: {:?}",
+        check_rep.checks
+    );
+    assert_eq!(
         find_check(&check_rep.checks, "tcc.hw.input_monitoring").map(|c| c.status.as_str()),
         Some("failed")
     );
@@ -1390,10 +1462,10 @@ fn doctor_aggregates_tcc_permissions_and_remediates_sequentially_on_fix() -> Tes
         find_check(&check_rep.checks, "tcc.speak.microphone").map(|c| c.status.as_str()),
         Some("ok")
     );
-    assert!(ctx.inspector.open_settings_url("x-apple.systempreferences:noop").is_ok());
-    inspector.opened_urls.clear();
+    assert!(inspector.opened_urls.is_empty());
 
-    // Run 2: --fix sequentially invokes request_permission and falls back to validated settings_url.
+    // Run 2: --fix sequentially invokes typed `service.call` (`action: "request_permission"`) and
+    // falls back to validated settings_url.
     let mut ctx_fix = DoctorHostContext {
         home: None,
         homebrew_prefix: None,
@@ -1430,11 +1502,182 @@ fn doctor_aggregates_tcc_permissions_and_remediates_sequentially_on_fix() -> Tes
     assert_eq!(
         calls,
         vec![
-            "hw:hw.request_permission".to_owned(),
-            "macros:macros.request_permission".to_owned(),
-            "speak:speak.request_permission".to_owned(),
+            "hw:request_permission".to_owned(),
+            "macros:request_permission".to_owned(),
+            "speak:request_permission".to_owned(),
         ]
     );
+
+    Ok(())
+}
+
+#[test]
+fn review_ratchets_app_launch_ps_cellar_sandbox_and_ptyd_protection() -> TestResult {
+    // 1. OWO_APP_LAUNCH fails closed on forbid and unrecognized values.
+    assert!(check_app_launch_env(None).is_ok());
+    assert!(check_app_launch_env(Some(OsStr::new(""))).is_ok());
+    assert!(check_app_launch_env(Some(OsStr::new("forbid"))).is_err());
+    assert!(check_app_launch_env(Some(OsStr::new("FORBID"))).is_err());
+    assert!(check_app_launch_env(Some(OsStr::new("deny"))).is_err());
+
+    // 2. parse_ps_output must not misclassify codesign inspecting an .app bundle as owo-mux.
+    let ps = " 101 /usr/bin/codesign --verify -- /Applications/OwO Mux.app/Contents/MacOS/owo-mux\n 102 /Applications/OwO Mux.app/Contents/MacOS/owo-mux\n";
+    let procs = parse_ps_output(ps);
+    assert_eq!(procs.len(), 2);
+    assert_eq!(procs[0].executable, PathBuf::from("/usr/bin/codesign"));
+    assert_eq!(
+        procs[1].executable,
+        PathBuf::from("/Applications/OwO Mux.app/Contents/MacOS/owo-mux")
+    );
+
+    // 3. Homebrew Cellar symlink is never overwritten by path.owo_shim --fix; installs to ~/.local/bin instead.
+    let tmp = ScopedDir::new("ratchets")?;
+    let home = tmp.path().join("home");
+    let brew = tmp.path().join("brew");
+    let owo_home = tmp.path().join("owo-home");
+    setup_owo_home(&owo_home)?;
+    fs::create_dir_all(brew.join("bin"))?;
+    fs::set_permissions(brew.join("bin"), fs::Permissions::from_mode(0o755))?;
+    fs::create_dir_all(&home)?;
+    fs::set_permissions(&home, fs::Permissions::from_mode(0o700))?;
+
+    let rel = owo_home.join("global/releases/rev-1");
+    write_exec_script(&rel.join("bin/owo"), "#!/bin/sh\nexit 0\n")?;
+    symlink("rev-1", owo_home.join("global/releases/current"))?;
+    let cellar_link = brew.join("bin/owo");
+    symlink("../Cellar/owo/2.0.0/bin/owo", &cellar_link)?;
+
+    let roots = common::isolated_roots(&owo_home, Some(owo_home.join("global/releases/current")));
+    let sock = owo_home.join("global/run/owod.sock");
+    let mut inspector = FakeHostInspector::default();
+    let mut ctx = DoctorHostContext {
+        home: Some(home.clone()),
+        homebrew_prefix: Some(brew.clone()),
+        daemon_env: None,
+        launchctl: None,
+        check_launchd_loaded: false,
+        inspect_live_processes: false,
+        run_codesign: false,
+        inspector: &mut inspector,
+    };
+    let rep = run_doctor_with_host(&roots, &sock, true, false, &mut ctx)?;
+    assert_eq!(
+        find_check(&rep.checks, "path.owo_shim").map(|c| c.status.as_str()),
+        Some("fixed")
+    );
+    // Homebrew Cellar symlink stayed untouched!
+    assert_eq!(
+        fs::read_link(&cellar_link)?,
+        PathBuf::from("../Cellar/owo/2.0.0/bin/owo")
+    );
+    assert_eq!(
+        fs::read_link(home.join(".local/bin/owo"))?,
+        owo_home.join("global/releases/current/bin/owo")
+    );
+
+    // 4. OWO_LAUNCHCTL=forbid CLI subprocess MUST NOT touch HOMEBREW_PREFIX outside HOME.
+    let foreign_brew = tmp.path().join("foreign-brew");
+    fs::create_dir_all(foreign_brew.join("bin"))?;
+    fs::set_permissions(foreign_brew.join("bin"), fs::Permissions::from_mode(0o755))?;
+    let cli_out = common::sandboxed_owo_cmd(&home, &owo_home)?
+        .args(["doctor", "--fix"])
+        .env("HOMEBREW_PREFIX", &foreign_brew)
+        .output()?;
+    assert!(
+        cli_out.status.success(),
+        "sandboxed doctor --fix failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&cli_out.stdout),
+        String::from_utf8_lossy(&cli_out.stderr)
+    );
+    assert!(
+        !foreign_brew.join("bin/owo").exists(),
+        "OWO_LAUNCHCTL=forbid must never write into HOMEBREW_PREFIX outside HOME"
+    );
+
+    // 5. check_launch_agents_full rejects symlinked plist_dir AND never boots out live ptyd
+    //    when only non-binary metadata changed.
+    let real_plist_dir = tmp.path().join("real-agents");
+    fs::create_dir_all(&real_plist_dir)?;
+    let sym_plist_dir = tmp.path().join("sym-agents");
+    symlink(&real_plist_dir, &sym_plist_dir)?;
+    let env_sym = DaemonEnv {
+        owo_home: owo_home.clone(),
+        plist_dir: sym_plist_dir,
+        uid: 501,
+        owod_bin: rel.join("bin/owod"),
+        socket_path: sock.clone(),
+        label: OWOD_LAUNCHD_LABEL.to_owned(),
+        path: "/usr/bin:/bin".to_owned(),
+    };
+    let mut noop_runner = FakeLaunchctl::new(Vec::new());
+    let sym_checks = check_launch_agents_full(&env_sym, &roots, false, &mut noop_runner, false);
+    assert_eq!(
+        find_check(&sym_checks, "launchd.dir").map(|c| c.status.as_str()),
+        Some("failed")
+    );
+
+    // Protect live dev.owo.ptyd: missing AssociatedBundleIdentifiers with unchanged binary updates
+    // disk at 0600 with ZERO launchctl bootout calls!
+    write_exec_script(&rel.join("bin/owod"), "#!/bin/sh\nexit 0\n")?;
+    write_exec_script(&rel.join("libexec/owo-ptyd"), "#!/bin/sh\nexit 0\n")?;
+    write_json_0600(
+        &rel.join("share/owo/components/ptyd.json"),
+        &json!({
+            "schema_version": 2,
+            "service_id": "ptyd",
+            "version": "2.0.0",
+            "launch": {
+                "label": PTYD_LAUNCHD_LABEL,
+                "bin_rel": "libexec/owo-ptyd",
+                "run_at_load": true
+            }
+        }),
+    )?;
+    let env_real = DaemonEnv {
+        owo_home: owo_home.clone(),
+        plist_dir: real_plist_dir.clone(),
+        uid: 501,
+        owod_bin: owo_home.join("global/releases/current/bin/owod"),
+        socket_path: sock,
+        label: OWOD_LAUNCHD_LABEL.to_owned(),
+        path: format!(
+            "{}:/usr/bin:/bin",
+            owo_home.join("global/releases/current/bin").display()
+        ),
+    };
+    let manifests = discover_component_manifests_in_roots(&roots)?;
+    let ptyd_manifest = manifests
+        .iter()
+        .find(|m| m.service_id == "ptyd")
+        .ok_or("missing ptyd")?;
+    let hub_xml = render_owod_plist(&env_real)?;
+    fs::write(env_real.plist_path(), &hub_xml)?;
+    fs::set_permissions(env_real.plist_path(), fs::Permissions::from_mode(0o600))?;
+    let ptyd_xml = render_component_plist(
+        &env_real,
+        ptyd_manifest,
+        &owo_home.join("global/releases/current/libexec/owo-ptyd"),
+    )?;
+    let stale_ptyd = ptyd_xml.replace(
+        "<key>AssociatedBundleIdentifiers</key>",
+        "<key>LegacyKey</key>",
+    );
+    let ptyd_plist = real_plist_dir.join("dev.owo.ptyd.plist");
+    fs::write(&ptyd_plist, &stale_ptyd)?;
+    fs::set_permissions(&ptyd_plist, fs::Permissions::from_mode(0o600))?;
+
+    let mut ptyd_runner = FakeLaunchctl::new(Vec::new());
+    let ptyd_fix = check_launch_agents_full(&env_real, &roots, true, &mut ptyd_runner, false);
+    assert_eq!(
+        find_check(&ptyd_fix, "launchd.dev.owo.ptyd.plist").map(|c| c.status.as_str()),
+        Some("fixed")
+    );
+    assert!(
+        ptyd_runner.calls.is_empty(),
+        "ptyd non-binary metadata repair must never boot out live terminal sessions: {:?}",
+        ptyd_runner.calls
+    );
+    assert!(fs::read_to_string(&ptyd_plist)?.contains("<key>AssociatedBundleIdentifiers</key>"));
 
     Ok(())
 }
