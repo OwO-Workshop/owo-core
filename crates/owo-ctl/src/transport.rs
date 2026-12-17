@@ -13,6 +13,7 @@ use std::time::Duration;
 
 use crate::MAX_SUN_PATH_BYTES;
 use crate::error::CtlError;
+use crate::model::is_valid_service_id;
 use crate::peer::{
     PeerAuthPolicy, VerifiedPeer, verify_client_peer_with_policy, verify_peer_with_policy,
 };
@@ -416,7 +417,7 @@ pub fn set_nosigpipe(fd: std::os::fd::RawFd) -> Result<(), CtlError> {
     Ok(())
 }
 
-fn acquire_lock_file(lock_path: &Path) -> Result<File, CtlError> {
+fn try_acquire_lock_file(lock_path: &Path) -> Result<Option<File>, CtlError> {
     let c_path = CString::new(lock_path.as_os_str().as_bytes()).map_err(|_| {
         CtlError::InvalidPath {
             path: lock_path.display().to_string(),
@@ -492,12 +493,83 @@ fn acquire_lock_file(lock_path: &Path) -> Result<File, CtlError> {
     // SAFETY: `LOCK_EX | LOCK_NB` acquires an exclusive non-blocking advisory lock.
     let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
     if rc != 0 {
-        return Err(CtlError::InvalidPath {
-            path: lock_path.display().to_string(),
-            reason: "another listener holds the exclusive socket lock".into(),
-        });
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::WouldBlock {
+            return Ok(None);
+        }
+        return Err(CtlError::io(
+            format!("flock lock {}", lock_path.display()),
+            err,
+        ));
     }
-    Ok(file)
+    Ok(Some(file))
+}
+
+fn acquire_lock_file(lock_path: &Path) -> Result<File, CtlError> {
+    try_acquire_lock_file(lock_path)?.ok_or_else(|| CtlError::InvalidPath {
+        path: lock_path.display().to_string(),
+        reason: "another listener holds the exclusive socket lock".into(),
+    })
+}
+
+/// Exclusive per-service singleton lock (`flock(LOCK_EX | LOCK_NB)` on `<run_dir>/.<service_id>.lock`,
+/// `0600`, `O_NOFOLLOW`, `O_CLOEXEC`) preventing concurrent product daemon instances from corrupting
+/// local databases or spinning on `ErrorCode::Conflict`.
+///
+/// Releasing the lock happens automatically when the guard is dropped (the lock file is left on disk
+/// to avoid POSIX unlink-recreate lock races).
+#[derive(Debug)]
+pub struct ServiceInstanceLock {
+    _file: File,
+    path: PathBuf,
+}
+
+impl ServiceInstanceLock {
+    /// Attempts to acquire `<run_dir>/.<service_id>.lock` without blocking.
+    ///
+    /// Returns:
+    /// - `Ok(Some(lock))` when this process exclusively owns the service singleton lock.
+    /// - `Ok(None)` when another live instance already holds the lock (caller should exit `0`).
+    /// - `Err(_)` on invalid `service_id`, symlink, insecure ownership/permissions, or I/O failure.
+    pub fn try_acquire(run_dir: &Path, service_id: &str) -> Result<Option<Self>, CtlError> {
+        if !is_valid_service_id(service_id) || service_id == "owod" {
+            return Err(CtlError::InvalidParams(format!(
+                "invalid service_id '{service_id}' for instance lock"
+            )));
+        }
+        ensure_socket_dir(run_dir)?;
+        let lock_path = run_dir.join(format!(".{service_id}.lock"));
+        let Some(file) = try_acquire_lock_file(&lock_path)? else {
+            return Ok(None);
+        };
+        Ok(Some(Self {
+            _file: file,
+            path: lock_path,
+        }))
+    }
+
+    /// Convenience wrapper deriving `<run_dir>` from the parent directory of `socket_path`
+    /// (`<run_dir>/owod.sock` -> `<run_dir>/.<service_id>.lock`).
+    pub fn try_acquire_for_socket(
+        socket_path: &Path,
+        service_id: &str,
+    ) -> Result<Option<Self>, CtlError> {
+        validate_socket_path(socket_path)?;
+        let run_dir = socket_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .ok_or_else(|| CtlError::InvalidPath {
+                path: socket_path.display().to_string(),
+                reason: "socket path has no parent directory".into(),
+            })?;
+        Self::try_acquire(run_dir, service_id)
+    }
+
+    /// Returns the filesystem path of the held lock file.
+    #[must_use]
+    pub fn lock_path(&self) -> &Path {
+        &self.path
+    }
 }
 
 /// Sets `FD_CLOEXEC` on `fd` while preserving any existing descriptor flags.

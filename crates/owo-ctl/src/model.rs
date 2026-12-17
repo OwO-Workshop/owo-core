@@ -1301,7 +1301,49 @@ pub struct RegisterParams {
 /// Alias matching the issue/spec short name `Register`.
 pub type Register = RegisterParams;
 
+/// Canonical `extra` key carrying build provenance (`git` commit / build tag) on `service.register`.
+pub const EXTRA_BUILD_COMMIT_KEY: &str = "build_commit";
+
+/// Maximum length in bytes of a `build_commit` provenance string.
+pub const MAX_BUILD_COMMIT_LEN: usize = 64;
+
+/// Validates a build provenance commit/tag string (`1..=64` ASCII `[A-Za-z0-9._+-]`).
+#[must_use]
+pub fn is_valid_build_commit(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.is_empty() || bytes.len() > MAX_BUILD_COMMIT_LEN {
+        return false;
+    }
+    bytes.iter().all(|&b| {
+        b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'+' | b'-')
+    })
+}
+
+/// Returns the compile-time `OWO_BUILD_COMMIT` provenance string if set and valid.
+#[must_use]
+pub fn compiled_build_commit() -> Option<&'static str> {
+    option_env!("OWO_BUILD_COMMIT").filter(|s| is_valid_build_commit(s))
+}
+
 impl RegisterParams {
+    /// Attaches a `build_commit` provenance value in `extra["build_commit"]`.
+    #[must_use]
+    pub fn with_build_commit(mut self, commit: impl Into<String>) -> Self {
+        self.extra.insert(
+            EXTRA_BUILD_COMMIT_KEY.to_owned(),
+            Value::String(commit.into()),
+        );
+        self
+    }
+
+    /// Returns the optional `build_commit` provenance carried in `extra["build_commit"]`.
+    #[must_use]
+    pub fn build_commit(&self) -> Option<&str> {
+        self.extra
+            .get(EXTRA_BUILD_COMMIT_KEY)
+            .and_then(Value::as_str)
+    }
+
     /// Validates `register` params against v2 protocol rules.
     pub fn validate(&self) -> Result<(), CtlError> {
         if !is_valid_service_id(&self.service_id) {
@@ -1315,6 +1357,18 @@ impl RegisterParams {
         }
         validate_optional_concrete_host_id(self.host_id.as_deref())?;
         reject_legacy_side_socket_keys(&self.extra, "register")?;
+        if let Some(raw_commit) = self.extra.get(EXTRA_BUILD_COMMIT_KEY) {
+            let Some(commit) = raw_commit.as_str() else {
+                return Err(CtlError::InvalidParams(
+                    "register.build_commit must be a string".into(),
+                ));
+            };
+            if !is_valid_build_commit(commit) {
+                return Err(CtlError::InvalidParams(format!(
+                    "invalid register.build_commit '{commit}'"
+                )));
+            }
+        }
         self.abilities.validate()
     }
 }

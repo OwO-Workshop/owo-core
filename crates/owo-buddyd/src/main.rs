@@ -6,10 +6,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use owo_buddyd::{
-    BrainKind, BuddyError, BuddyService, BuddyServiceConfig, resolve_default_buddy_root,
-    run_owod_service_loop_with_stop, should_self_exit, validate_single_file_buddy_dir,
+    BUDDY_SERVICE_ID, BrainKind, BuddyError, BuddyService, BuddyServiceConfig,
+    resolve_default_buddy_root, run_owod_service_loop_with_stop, should_self_exit,
+    validate_single_file_buddy_dir,
 };
-use owo_ctl::{UptimeClock, resolve_socket_path};
+use owo_ctl::{ServiceInstanceLock, UptimeClock, resolve_socket_path};
 
 static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
 
@@ -222,6 +223,15 @@ fn run() -> Result<(), BuddyError> {
             ));
         }
     }
+
+    let Some(_instance_lock) =
+        ServiceInstanceLock::try_acquire_for_socket(&socket_path, BUDDY_SERVICE_ID)?
+    else {
+        eprintln!(
+            "owo-buddyd: another live instance already holds the singleton lock; exiting cleanly"
+        );
+        return Ok(());
+    };
 
     #[cfg(target_os = "macos")]
     let svc = BuddyService::new_live(cfg)?;

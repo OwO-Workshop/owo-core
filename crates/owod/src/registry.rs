@@ -4,6 +4,7 @@
 //! and macOS `kqueue` `EVFILT_PROC` `NOTE_EXIT` process watcher (`CHARTER.md` §§3, 10.5).
 
 use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::ffi::OsStr;
 use std::fs;
 use std::io::{self, Read};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
@@ -209,6 +210,7 @@ pub struct ValidatedCall {
 pub struct RegisteredService {
     pub service_id: String,
     pub version: String,
+    pub build_commit: Option<String>,
     pub owner: OwnerIdentity,
     pub session_id: String,
     pub client_id: String,
@@ -232,6 +234,10 @@ pub struct RegisteredService {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ServiceHealthRecord {
     pub service_id: String,
+    #[serde(default)]
+    pub version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_commit: Option<String>,
     pub online: bool,
     pub status: ServiceHealthStatus,
     pub owner: OwnerIdentity,
@@ -352,13 +358,35 @@ pub fn derive_install_prefix_from_exe(exe: &Path) -> Option<PathBuf> {
     None
 }
 
-/// Returns the canonical macOS `.app` scan directories in priority order (`/Applications`,
-/// `~/Applications`).
+/// Environment variable overriding `.app` bundle discovery directories (`""` = scan none,
+/// colon-separated = explicit dirs, unset = canonical `/Applications` + `$HOME/Applications`).
+pub const ENV_APP_BUNDLE_DIRS: &str = "OWO_APP_BUNDLE_DIRS";
+
+/// Pure resolver backing [`default_app_bundle_dirs`].
+///
+/// - `env_override = Some("")` -> empty list (disables `.app` scanning completely).
+/// - `env_override = Some(dirs)` -> colon-separated paths, skipping empty segments and rejecting `..`.
+/// - `env_override = None` -> `/Applications` plus `$HOME/Applications` (when `home` is non-empty and safe).
 #[must_use]
-pub fn default_app_bundle_dirs() -> Vec<PathBuf> {
+pub fn app_bundle_dirs_from(
+    env_override: Option<&OsStr>,
+    home: Option<&OsStr>,
+) -> Vec<PathBuf> {
+    if let Some(raw) = env_override {
+        if raw.is_empty() {
+            return Vec::new();
+        }
+        return std::env::split_paths(raw)
+            .filter(|p| {
+                !p.as_os_str().is_empty()
+                    && !p.components().any(|c| matches!(c, Component::ParentDir))
+            })
+            .collect();
+    }
+
     let mut dirs = vec![PathBuf::from("/Applications")];
-    if let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) {
-        let home_path = PathBuf::from(home);
+    if let Some(home_os) = home.filter(|h| !h.is_empty()) {
+        let home_path = PathBuf::from(home_os);
         if !home_path
             .components()
             .any(|c| matches!(c, Component::ParentDir))
@@ -367,6 +395,15 @@ pub fn default_app_bundle_dirs() -> Vec<PathBuf> {
         }
     }
     dirs
+}
+
+/// Returns the `.app` scan directories in priority order, honoring `OWO_APP_BUNDLE_DIRS` when set
+/// or defaulting to `/Applications` and `~/Applications`.
+#[must_use]
+pub fn default_app_bundle_dirs() -> Vec<PathBuf> {
+    let env_override = std::env::var_os(ENV_APP_BUNDLE_DIRS);
+    let home = std::env::var_os("HOME");
+    app_bundle_dirs_from(env_override.as_deref(), home.as_deref())
 }
 
 /// Manifest `launch.keep_alive` representation accepting either a boolean or
@@ -577,10 +614,12 @@ impl ServiceRegistry {
 
         self.registry_rev = self.registry_rev.saturating_add(1);
         let service_id = params.service_id.clone();
+        let build_commit = params.build_commit().map(str::to_owned);
 
         let entry = RegisteredService {
             service_id: params.service_id,
             version: params.version,
+            build_commit,
             owner,
             session_id,
             client_id,
@@ -1002,6 +1041,8 @@ impl ServiceRegistry {
             .values()
             .map(|svc| ServiceHealthRecord {
                 service_id: svc.service_id.clone(),
+                version: svc.version.clone(),
+                build_commit: svc.build_commit.clone(),
                 online: svc.online,
                 status: svc.health_status,
                 owner: svc.owner,
@@ -1243,7 +1284,7 @@ fn record_crash(svc: &mut RegisteredService, now_mono_ms: u64) {
     }
 }
 
-fn unavailable_service_error(
+pub(crate) fn unavailable_service_error(
     service_id: &str,
     reason: &str,
     retry_after_ms: Option<u64>,
@@ -1398,11 +1439,11 @@ fn read_verified_app_bundles_dir(
     Ok(Some(paths))
 }
 
-fn is_system_applications_bundle(app_path: &Path) -> bool {
+pub(crate) fn is_system_applications_bundle(app_path: &Path) -> bool {
     app_path.parent() == Some(Path::new("/Applications")) && app_path.file_name().is_some()
 }
 
-const fn is_trusted_bundle_owner_and_mode(
+pub(crate) const fn is_trusted_bundle_owner_and_mode(
     uid: u32,
     mode: u32,
     expected_uid: u32,

@@ -4,7 +4,7 @@
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::{self, Cursor, Read, Write};
 use std::os::fd::{AsFd, AsRawFd, OwnedFd, RawFd};
@@ -49,6 +49,7 @@ use crate::log_store::{
 use crate::reactor::{Reactor, ReactorEvent, ReactorWaker, TOKEN_PEER_BASE};
 use crate::registry::{
     default_app_bundle_dirs, derive_install_prefix, infer_owning_root_for_component_dir,
+    is_system_applications_bundle, is_trusted_bundle_owner_and_mode, unavailable_service_error,
     ComponentLaunchSpec, ComponentScanRoot, DiscoveredComponent, EvictedService, EvictionReason,
     OwnerIdentity, ProcExitWatcher, ServiceHealthRecord, ServiceRegistry, ValidatedCall,
     DEFAULT_BOOT_RECONCILE_WINDOW_MS, DEFAULT_HUNG_EVICTION_MS,
@@ -301,9 +302,11 @@ impl SystemComponentLauncher {
                 stderr_tail: None,
                 recovery_cmd: format!("open -a '{}'", bundle_path.display()),
             })?;
+            let owo_home = std::env::var_os("OWO_HOME");
+            let open_args =
+                build_open_bundle_args(&bundle_path, owo_home.as_deref(), socket_path);
             let out = Command::new("/usr/bin/open")
-                .args(["-g", "-a"])
-                .arg(&bundle_path)
+                .args(&open_args)
                 .output()
                 .map_err(|err| LaunchFailure {
                     message: format!(
@@ -337,7 +340,7 @@ impl SystemComponentLauncher {
             let uid = unsafe { libc::geteuid() };
             let target = format!("gui/{uid}/{label}");
             let out = Command::new("/bin/launchctl")
-                .args(["kickstart", &target])
+                .args(launchctl_kickstart_args(&target))
                 .output();
             match out {
                 Ok(res) if res.status.success() => {
@@ -355,11 +358,13 @@ impl SystemComponentLauncher {
                     }
                     return Err(LaunchFailure {
                         message: format!(
-                            "launchctl kickstart '{target}' failed (exit {})",
+                            "launchctl kickstart -k '{target}' failed (exit {})",
                             res.status.code().unwrap_or(1)
                         ),
                         stderr_tail: tail_utf8(&res.stderr),
-                        recovery_cmd: format!("owo daemon install && launchctl kickstart {target}"),
+                        recovery_cmd: format!(
+                            "owo daemon install && launchctl kickstart -k {target}"
+                        ),
                     });
                 }
                 Err(err) => {
@@ -370,10 +375,12 @@ impl SystemComponentLauncher {
                     }
                     return Err(LaunchFailure {
                         message: format!(
-                            "failed to run /bin/launchctl kickstart '{target}': {err}"
+                            "failed to run /bin/launchctl kickstart -k '{target}': {err}"
                         ),
                         stderr_tail: None,
-                        recovery_cmd: format!("owo daemon install && launchctl kickstart {target}"),
+                        recovery_cmd: format!(
+                            "owo daemon install && launchctl kickstart -k {target}"
+                        ),
                     });
                 }
             }
@@ -529,6 +536,58 @@ fn verify_launch_binary(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+fn launchctl_kickstart_args(target: &str) -> [&str; 3] {
+    ["kickstart", "-k", target]
+}
+
+fn build_open_bundle_args(
+    bundle_path: &Path,
+    owo_home: Option<&OsStr>,
+    socket_path: Option<&Path>,
+) -> Vec<OsString> {
+    let mut args = Vec::with_capacity(7);
+    args.push(OsString::from("-g"));
+    if let Some(home) = owo_home.filter(|v| !v.is_empty()) {
+        args.push(OsString::from("--env"));
+        let mut kv = OsString::from("OWO_HOME=");
+        kv.push(home);
+        args.push(kv);
+    }
+    if let Some(sock) = socket_path.filter(|p| !p.as_os_str().is_empty()) {
+        args.push(OsString::from("--env"));
+        let mut kv = OsString::from("OWO_CTL_SOCK=");
+        kv.push(sock.as_os_str());
+        args.push(kv);
+    }
+    args.push(OsString::from("-a"));
+    args.push(bundle_path.as_os_str().to_os_string());
+    args
+}
+
+fn is_system_owo_app_bundle(path: &Path) -> bool {
+    is_system_applications_bundle(path)
+        && path
+            .file_name()
+            .and_then(OsStr::to_str)
+            .is_some_and(|name| name.starts_with("OwO ") && name.ends_with(".app"))
+}
+
+fn check_launch_bundle_owner_and_mode(
+    path: &Path,
+    uid: u32,
+    mode: u32,
+    expected_uid: u32,
+) -> Result<(), String> {
+    let allow_root_owner = is_system_owo_app_bundle(path);
+    if !is_trusted_bundle_owner_and_mode(uid, mode, expected_uid, allow_root_owner) {
+        return Err(format!(
+            "app bundle '{}' has insecure uid/mode (uid={uid}, mode={mode:04o})",
+            path.display(),
+        ));
+    }
+    Ok(())
+}
+
 fn verify_launch_bundle(path: &Path) -> Result<(), String> {
     let meta = fs::symlink_metadata(path)
         .map_err(|err| format!("stat app bundle '{}': {err}", path.display()))?;
@@ -547,14 +606,7 @@ fn verify_launch_bundle(path: &Path) -> Result<(), String> {
     // SAFETY: `geteuid()` is thread-safe and infallible.
     let expected_uid = unsafe { libc::geteuid() };
     let mode = meta.mode() & 0o7777;
-    if meta.uid() != expected_uid || (mode & 0o022) != 0 {
-        return Err(format!(
-            "app bundle '{}' has insecure uid/mode (uid={}, mode={mode:04o})",
-            path.display(),
-            meta.uid()
-        ));
-    }
-    Ok(())
+    check_launch_bundle_owner_and_mode(path, meta.uid(), mode, expected_uid)
 }
 
 /// Configuration for initializing a [`MicrokernelHub`].
@@ -790,6 +842,8 @@ struct ForwardedCallEnvelope<'a> {
 pub struct HubHealthSnapshot {
     pub service: String,
     pub version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_commit: Option<String>,
     #[serde(default)]
     pub hub_pid: u32,
     pub hub_epoch: u64,
@@ -1456,6 +1510,7 @@ impl MicrokernelHub {
         Ok(HubHealthSnapshot {
             service: "owod".to_owned(),
             version: env!("CARGO_PKG_VERSION").to_owned(),
+            build_commit: owo_ctl::compiled_build_commit().map(str::to_owned),
             hub_pid: std::process::id(),
             hub_epoch: self.hub_epoch(),
             boot_reconciling: self.registry.is_in_boot_reconcile(now_mono_ms),
@@ -1822,8 +1877,20 @@ impl MicrokernelHub {
                         return Ok(out);
                     }
                 }
-                let spec = resolve_launchable_spec(&self.registry, &parsed.service_id)?;
                 let now_mono = self.clock.now_ms();
+                if self.registry.is_in_boot_reconcile(now_mono) {
+                    let remaining = self
+                        .registry
+                        .boot_reconcile_remaining_ms(now_mono)
+                        .max(50);
+                    return Err(unavailable_service_error(
+                        &parsed.service_id,
+                        "boot_reconciling",
+                        Some(remaining),
+                        true,
+                    ));
+                }
+                let spec = resolve_launchable_spec(&self.registry, &parsed.service_id)?;
                 self.mark_supervisor_started(&parsed.service_id, now_mono);
                 let outcome = self
                     .launcher
@@ -3932,6 +3999,9 @@ impl ReactorRuntime {
         for ev in evicted {
             if let Some(&target_token) = self.session_to_token.get(&ev.session_id) {
                 self.fail_all_waiters(target_token, &ev.service_id, "evicted");
+                if ev.reason == EvictionReason::HungTimeout {
+                    self.disconnect_peer(target_token);
+                }
             }
         }
 
@@ -5013,24 +5083,38 @@ impl ReactorRuntime {
                     ErrorCode::Unavailable,
                     "hub is draining for graceful handoff; reconnect after backoff",
                 ))
-            } else if let Some(svc) = guard.registry().get(&parsed.service_id) {
-                if svc.online {
-                    let mut out = Map::new();
-                    out.insert("started".into(), Value::Bool(true));
-                    out.insert("already_running".into(), Value::Bool(true));
-                    out.insert(
-                        "service_id".into(),
-                        Value::String(parsed.service_id.clone()),
-                    );
-                    if let Ok(pid) = u32::try_from(svc.owner.pid) {
-                        out.insert("pid".into(), Value::from(pid));
-                    }
-                    Ok(Some(out))
+            } else if let Some(svc) = guard
+                .registry()
+                .get(&parsed.service_id)
+                .filter(|s| s.online)
+            {
+                let mut out = Map::new();
+                out.insert("started".into(), Value::Bool(true));
+                out.insert("already_running".into(), Value::Bool(true));
+                out.insert(
+                    "service_id".into(),
+                    Value::String(parsed.service_id.clone()),
+                );
+                if let Ok(pid) = u32::try_from(svc.owner.pid) {
+                    out.insert("pid".into(), Value::from(pid));
+                }
+                Ok(Some(out))
+            } else {
+                let now_mono = guard.now_mono_ms();
+                if guard.registry().is_in_boot_reconcile(now_mono) {
+                    let remaining = guard
+                        .registry()
+                        .boot_reconcile_remaining_ms(now_mono)
+                        .max(50);
+                    Err(unavailable_service_error(
+                        &parsed.service_id,
+                        "boot_reconciling",
+                        Some(remaining),
+                        true,
+                    ))
                 } else {
                     resolve_launchable_spec(guard.registry(), &parsed.service_id).map(|_| None)
                 }
-            } else {
-                resolve_launchable_spec(guard.registry(), &parsed.service_id).map(|_| None)
             }
         };
 
@@ -6962,5 +7046,52 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&fake_root);
+    }
+
+    #[test]
+    fn launch_helpers_enforce_kickstart_k_bundle_trust_and_open_env_forwarding() {
+        // 1. launchctl kickstart must pass `-k` so hung LaunchAgents are killed and restarted.
+        assert_eq!(
+            launchctl_kickstart_args("gui/501/dev.owo.ptyd"),
+            ["kickstart", "-k", "gui/501/dev.owo.ptyd"]
+        );
+
+        // 2. verify_launch_bundle owner/mode policy aligns with registry.rs for `/Applications/OwO *.app`.
+        let sys_owo = Path::new("/Applications/OwO Buddy.app");
+        let sys_other = Path::new("/Applications/Other.app");
+        let tmp_owo = Path::new("/tmp/OwO Buddy.app");
+        assert!(check_launch_bundle_owner_and_mode(sys_owo, 0, 0o755, 501).is_ok());
+        assert!(check_launch_bundle_owner_and_mode(sys_owo, 501, 0o755, 501).is_ok());
+        assert!(check_launch_bundle_owner_and_mode(sys_owo, 0, 0o775, 501).is_err());
+        assert!(check_launch_bundle_owner_and_mode(sys_other, 0, 0o755, 501).is_err());
+        assert!(check_launch_bundle_owner_and_mode(tmp_owo, 0, 0o755, 501).is_err());
+        assert!(check_launch_bundle_owner_and_mode(tmp_owo, 501, 0o755, 501).is_ok());
+
+        // 3. `/usr/bin/open` forwards non-default `OWO_HOME` and `OWO_CTL_SOCK` via `--env`.
+        let args = build_open_bundle_args(
+            sys_owo,
+            Some(OsStr::new("/tmp/custom-owo")),
+            Some(Path::new("/tmp/custom-owo/global/run/owod.sock")),
+        );
+        let expected: Vec<OsString> = vec![
+            OsString::from("-g"),
+            OsString::from("--env"),
+            OsString::from("OWO_HOME=/tmp/custom-owo"),
+            OsString::from("--env"),
+            OsString::from("OWO_CTL_SOCK=/tmp/custom-owo/global/run/owod.sock"),
+            OsString::from("-a"),
+            OsString::from("/Applications/OwO Buddy.app"),
+        ];
+        assert_eq!(args, expected);
+
+        let minimal = build_open_bundle_args(sys_owo, None, None);
+        assert_eq!(
+            minimal,
+            vec![
+                OsString::from("-g"),
+                OsString::from("-a"),
+                OsString::from("/Applications/OwO Buddy.app"),
+            ]
+        );
     }
 }

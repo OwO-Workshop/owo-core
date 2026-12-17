@@ -3,8 +3,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use owo_ctl::{
-    resolve_socket_path, ClientIdentity, CtlClient, HelloParams, PeerRole, MAX_FRAME_BYTES,
-    MIN_PROTOCOL_VERSION, PROTOCOL_NAME, PROTOCOL_VERSION, PROTOCOL_VERSION_STR,
+    resolve_socket_path, ClientIdentity, CtlClient, HelloParams, PeerRole, ServiceInstanceLock,
+    MAX_FRAME_BYTES, MIN_PROTOCOL_VERSION, PROTOCOL_NAME, PROTOCOL_VERSION, PROTOCOL_VERSION_STR,
 };
 use owo_ptyd::{LinkState, PtydConfig, PtydDaemon, PtydService, SERVICE_ID, TransportKind};
 use serde::{Deserialize, Serialize};
@@ -116,6 +116,12 @@ fn run_serve(socket_path: Option<PathBuf>, data_dir: Option<PathBuf>) -> Result<
         Some(p) => p,
         None => resolve_socket_path().map_err(|err| format!("resolve socket path: {err}"))?,
     };
+    let Some(_instance_lock) = ServiceInstanceLock::try_acquire_for_socket(&sock, SERVICE_ID)
+        .map_err(|err| format!("acquire singleton lock: {err}"))?
+    else {
+        eprintln!("owo-ptyd: another live instance already holds the singleton lock; exiting cleanly");
+        return Ok(());
+    };
     let cfg = match data_dir {
         Some(dir) => PtydConfig::in_dir(&dir),
         None => PtydConfig::default_production().map_err(|err| format!("resolve config: {err}"))?,
@@ -134,6 +140,13 @@ fn run_serve(socket_path: Option<PathBuf>, data_dir: Option<PathBuf>) -> Result<
         }
         if daemon.is_finished() {
             if daemon.is_shutdown_requested() {
+                daemon.stop();
+                return Ok(());
+            }
+            if daemon
+                .last_error()
+                .is_some_and(|err| err.contains("CONFLICT"))
+            {
                 daemon.stop();
                 return Ok(());
             }

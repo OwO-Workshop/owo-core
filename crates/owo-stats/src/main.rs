@@ -3,7 +3,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 
-use owo_ctl::{Clock, UptimeClock, resolve_socket_path};
+use owo_ctl::{Clock, ServiceInstanceLock, UptimeClock, resolve_socket_path};
 use owo_stats::{
     DEFAULT_CADENCE_MS, MAX_CADENCE_MS, MIN_CADENCE_MS, MacosMetricsSampler, MetricsSampler,
     SERVICE_ID, SessionsSummary, StatsConfig, StatsDaemon, StatsSnapshot, UsageMetrics,
@@ -163,6 +163,20 @@ fn main() -> ExitCode {
                 return ExitCode::FAILURE;
             }
         },
+    };
+    let _instance_lock = match ServiceInstanceLock::try_acquire_for_socket(&socket_path, SERVICE_ID)
+    {
+        Ok(Some(lock)) => lock,
+        Ok(None) => {
+            eprintln!(
+                "owo-stats: another live instance already holds the singleton lock; exiting cleanly"
+            );
+            return ExitCode::SUCCESS;
+        }
+        Err(err) => {
+            eprintln!("owo-stats singleton lock error: {err}");
+            return ExitCode::FAILURE;
+        }
     };
 
     STOP_REQUESTED.store(false, Ordering::SeqCst);

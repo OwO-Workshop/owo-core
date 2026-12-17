@@ -33,5 +33,12 @@ fn main() -> Result<()> {
         updater.follow_release(executable, PathBuf::from(current))?;
     }
     let socket = owo_ctl::resolve_socket_path()?;
+    let Some(_instance_lock) = owo_ctl::ServiceInstanceLock::try_acquire_for_socket(&socket, "updater")?
+    else {
+        eprintln!(
+            "owo-updater: another live instance already holds the singleton lock; exiting cleanly"
+        );
+        return Ok(());
+    };
     updater.serve_reconnecting(&socket, &STOP_REQUESTED)
 }
