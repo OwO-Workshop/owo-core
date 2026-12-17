@@ -87,6 +87,7 @@ pub const MANAGED_APP_BUNDLES: &[&str] = &[
 
 const FLOCK_LOCK_EX: i32 = 0x02;
 const FLOCK_LOCK_NB: i32 = 0x04;
+const FLOCK_LOCK_UN: i32 = 0x08;
 const ACCESS_W_OK: i32 = 0x02;
 #[cfg(target_os = "macos")]
 const DARWIN_RENAME_SWAP: u32 = 0x0000_0002;
@@ -1676,7 +1677,17 @@ fn copy_dir_tree(
 /// Exclusive advisory file lock guarding `$OWO_HOME/global/releases/.activate.lock`.
 #[derive(Debug)]
 pub struct ActivateLock {
-    _file: fs::File,
+    file: fs::File,
+}
+
+impl Drop for ActivateLock {
+    fn drop(&mut self) {
+        // Explicitly unlock the open file description before closing so a concurrent
+        // `fork()` in another thread (prior to `exec()` closing `O_CLOEXEC` descriptors)
+        // cannot hold the BSD `flock` past `ActivateLock::drop`.
+        // SAFETY: `self.file.as_raw_fd()` is a live open file descriptor owned by `self`.
+        let _ = unsafe { flock(self.file.as_raw_fd(), FLOCK_LOCK_UN) };
+    }
 }
 
 /// Acquires an exclusive non-blocking `flock` on `$OWO_HOME/global/releases/.activate.lock`.
@@ -1710,7 +1721,7 @@ pub fn acquire_activate_lock(releases_dir: &Path) -> Result<ActivateLock, RpcErr
             err,
         ));
     }
-    Ok(ActivateLock { _file: file })
+    Ok(ActivateLock { file })
 }
 
 /// Formats `unix_secs` as compact UTC `YYYYMMDDTHHMMSSZ` (pure integer civil-from-days math).
