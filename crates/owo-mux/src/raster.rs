@@ -1658,7 +1658,7 @@ mod macos_text {
     use std::ffi::{c_char, c_void, CStr};
     use std::fmt::Write as _;
     use std::ptr::{null, null_mut, NonNull};
-    use std::sync::OnceLock;
+    use std::sync::{Arc, OnceLock};
 
     use crate::render_target::{
         compute_cell_decorations, effective_cell_color, eval_undercurl_coverage,
@@ -1718,6 +1718,14 @@ mod macos_text {
     const MAX_TEXT_CACHE_ENTRIES: usize = 1024;
     /// Hard byte cap for the bounded LRU CoreText tight-bitmap cache (`16 MiB`).
     const MAX_TEXT_CACHE_BYTES: usize = 16 * 1024 * 1024;
+    /// Hard entry cap for the bounded LRU CoreText shaping cache.
+    const MAX_SHAPE_CACHE_ENTRIES: usize = 4096;
+    /// Hard total-glyph cap for the bounded LRU CoreText shaping cache (~12-16 MiB worst-case, ~1-2 MiB typical).
+    const MAX_SHAPE_CACHE_GLYPHS: usize = 65_536;
+    /// Maximum cell-grid spans in a single cached shaped segment.
+    const MAX_SHAPE_CACHE_SEG_SPANS: usize = 256;
+    /// Maximum UTF-8 bytes in a single cached shaped segment.
+    const MAX_SHAPE_CACHE_SEG_BYTES: usize = 1024;
     const MAX_TEXT_BITMAP_WIDTH: i32 = 4096;
     const MAX_TEXT_BITMAP_HEIGHT: i32 = 512;
     pub(crate) const MAX_PHYS_FONT_SIZE: f64 = 256.0;
@@ -1760,6 +1768,8 @@ mod macos_text {
         static kCFTypeDictionaryValueCallBacks: u8;
         fn CFRetain(cf: *const c_void) -> *const c_void;
         fn CFRelease(cf: *const c_void);
+        #[cfg(test)]
+        fn CFGetRetainCount(cf: *const c_void) -> isize;
         fn CFArrayGetCount(the_array: *const c_void) -> isize;
         fn CFArrayGetValueAtIndex(the_array: *const c_void, idx: isize) -> *const c_void;
         fn CFDictionaryGetValue(the_dict: *const c_void, key: *const c_void) -> *const c_void;
@@ -1926,6 +1936,22 @@ mod macos_text {
 
         const fn as_mut_ptr(&self) -> *mut c_void {
             self.0.as_ptr()
+        }
+
+        #[cfg(test)]
+        pub(super) fn retain_raw_for_test(ptr: *const c_void) -> Result<Self, RenderError> {
+            Self::retain_raw(ptr, "test_witness")
+        }
+
+        #[cfg(test)]
+        pub(super) fn raw_ptr(&self) -> *const c_void {
+            self.as_ptr()
+        }
+
+        #[cfg(test)]
+        pub(super) fn retain_count(&self) -> isize {
+            // SAFETY: `self.0` is a live retained CoreFoundation reference.
+            unsafe { CFGetRetainCount(self.as_ptr()) }
         }
     }
 
@@ -2109,13 +2135,13 @@ mod macos_text {
     }
 
     /// Source payload for rasterizing a shaped cell-grid glyph on cache miss.
-    #[derive(Debug)]
+    #[derive(Debug, Clone)]
     pub(crate) enum ShapedGlyphSource {
         /// Primary resolved font glyph (`run_font == primary_font`), zero `CFRetain` needed.
         PrimaryGlyph { glyph_id: u16, is_color: bool },
         /// Direct `CTFontDrawGlyphs` for a fallback `(CTFontRef, CGGlyph)` from `CTLine`/`CTRun`.
         Glyph {
-            font: CfRef,
+            font: Arc<CfRef>,
             glyph_id: u16,
             is_color: bool,
         },
@@ -2126,13 +2152,41 @@ mod macos_text {
     }
 
     #[derive(Debug, Clone)]
-    struct CachedPrimaryShapedGlyph {
+    struct CachedShapedGlyph {
         col_delta: usize,
+        span_width: u16,
         x_offset_px: f64,
         y_offset_px: f64,
         cache_key: String,
-        glyph_id: u16,
-        is_color: bool,
+        source: ShapedGlyphSource,
+    }
+
+    #[derive(Debug)]
+    struct CachedShapeEntry {
+        glyphs: Vec<CachedShapedGlyph>,
+        last_used: u64,
+    }
+
+    fn encode_shape_cache_key(seg: &[(usize, u16, &str)], buf: &mut Vec<u8>) {
+        buf.clear();
+        let is_simple_ascii = seg
+            .iter()
+            .all(|&(_, width, grapheme)| width == 1 && grapheme.len() == 1 && grapheme.is_ascii());
+        if is_simple_ascii {
+            buf.reserve(1 + seg.len());
+            buf.push(0);
+            for &(_, _, grapheme) in seg {
+                buf.extend_from_slice(grapheme.as_bytes());
+            }
+            return;
+        }
+        buf.push(1);
+        for &(_, width, grapheme) in seg {
+            buf.extend_from_slice(&width.to_le_bytes());
+            let len_u32 = u32::try_from(grapheme.len()).unwrap_or(u32::MAX);
+            buf.extend_from_slice(&len_u32.to_le_bytes());
+            buf.extend_from_slice(grapheme.as_bytes());
+        }
     }
 
     /// One cell-anchored glyph produced by shared CoreText `CTLine`/`CTRun` shaping or the
@@ -2212,13 +2266,33 @@ mod macos_text {
         h
     }
 
-    fn font_postscript_hash(ct_font: *const c_void) -> u64 {
+    fn fallback_font_info(ct_font: *const c_void) -> (bool, u64) {
         // SAFETY: `ct_font` is a valid `CTFontRef`; returns +1 `CFStringRef`.
         let ps_ptr = unsafe { CTFontCopyPostScriptName(ct_font) };
         let Ok(ps_ref) = CfRef::from_raw(ps_ptr, "CTFontCopyPostScriptName") else {
-            return 0;
+            return (false, (ct_font as usize as u64) | 1);
         };
-        cf_string_to_rust(ps_ref.as_ptr()).map_or(0, |s| fnv1a_64(s.as_bytes()))
+        let mut buf = [0 as c_char; 256];
+        // SAFETY: `ps_ref` is a valid `CFStringRef`, `buf` is a 256-byte writable buffer.
+        let ok = unsafe {
+            CFStringGetCString(
+                ps_ref.as_ptr(),
+                buf.as_mut_ptr(),
+                buf.len() as isize,
+                K_CF_STRING_ENCODING_UTF8,
+            )
+        };
+        if ok == 0 {
+            return (false, (ct_font as usize as u64) | 1);
+        }
+        // SAFETY: `CFStringGetCString` NUL-terminates `buf` on success.
+        let Ok(ps_name) = unsafe { CStr::from_ptr(buf.as_ptr()) }.to_str() else {
+            return (false, (ct_font as usize as u64) | 1);
+        };
+        let is_last_resort = ps_name.contains("LastResort");
+        let h = fnv1a_64(ps_name.as_bytes());
+        let font_hash = if h == 0 { 1 } else { h };
+        (is_last_resort, font_hash)
     }
 
     fn resolve_bundled_0xproto_ct_font(
@@ -2516,9 +2590,15 @@ mod macos_text {
         pua_fonts: HashMap<(usize, u32, u32), CfRef>,
         /// Two-level map enables zero-allocation `&str` lookups on cache hits.
         runs: HashMap<TextStyleKey, HashMap<String, CachedTextRun>>,
-        /// Bounded cache of primary-font ASCII `CTLine` shaping results to eliminate per-frame FFI on warm lines.
-        shape_cache: HashMap<TextStyleKey, HashMap<String, Vec<CachedPrimaryShapedGlyph>>>,
+        /// Bounded LRU cache of `CTLine` shaping results (ASCII, Unicode, fallback fonts,
+        /// wide CJK/emoji, combining marks, and PUA clusters) to eliminate per-frame shaping FFI.
+        shape_cache: HashMap<TextStyleKey, HashMap<Vec<u8>, CachedShapeEntry>>,
         shape_cache_entries: usize,
+        shape_cache_glyphs: usize,
+        shape_tick: u64,
+        shape_key_scratch: Vec<u8>,
+        max_shape_cache_entries: usize,
+        max_shape_cache_glyphs: usize,
         run_entries: usize,
         run_bytes: usize,
         tick: u64,
@@ -2536,12 +2616,64 @@ mod macos_text {
                 runs: HashMap::new(),
                 shape_cache: HashMap::new(),
                 shape_cache_entries: 0,
+                shape_cache_glyphs: 0,
+                shape_tick: 0,
+                shape_key_scratch: Vec::new(),
+                max_shape_cache_entries: MAX_SHAPE_CACHE_ENTRIES,
+                max_shape_cache_glyphs: MAX_SHAPE_CACHE_GLYPHS,
                 run_entries: 0,
                 run_bytes: 0,
                 tick: 0,
                 row_scratch: Vec::new(),
                 last_gamma_lut: None,
             })
+        }
+
+        fn evict_shape_cache_lru_until(&mut self, incoming_glyphs: usize) {
+            let max_entries = self.max_shape_cache_entries;
+            let max_glyphs = self.max_shape_cache_glyphs;
+            while self.shape_cache_entries > 0
+                && (self.shape_cache_entries >= max_entries
+                    || self.shape_cache_glyphs.saturating_add(incoming_glyphs) > max_glyphs)
+            {
+                let mut timestamps: Vec<u64> = Vec::with_capacity(self.shape_cache_entries);
+                for bucket in self.shape_cache.values() {
+                    for entry in bucket.values() {
+                        timestamps.push(entry.last_used);
+                    }
+                }
+                if timestamps.is_empty() {
+                    self.shape_cache.clear();
+                    self.shape_cache_entries = 0;
+                    self.shape_cache_glyphs = 0;
+                    break;
+                }
+                let evict_target = (timestamps.len() / 8).max(1);
+                let (_, &mut cutoff, _) = timestamps.select_nth_unstable(evict_target - 1);
+                let mut removed_entries = 0usize;
+                let mut removed_glyphs = 0usize;
+                self.shape_cache.retain(|_, bucket| {
+                    bucket.retain(|_, entry| {
+                        if entry.last_used <= cutoff && removed_entries < evict_target {
+                            removed_entries = removed_entries.saturating_add(1);
+                            removed_glyphs = removed_glyphs.saturating_add(entry.glyphs.len());
+                            false
+                        } else {
+                            true
+                        }
+                    });
+                    !bucket.is_empty()
+                });
+                self.shape_cache_entries =
+                    self.shape_cache_entries.saturating_sub(removed_entries);
+                self.shape_cache_glyphs = self.shape_cache_glyphs.saturating_sub(removed_glyphs);
+                if removed_entries == 0 {
+                    self.shape_cache.clear();
+                    self.shape_cache_entries = 0;
+                    self.shape_cache_glyphs = 0;
+                    break;
+                }
+            }
         }
 
         fn gamma_lut_for(&mut self, fg: ColorRgba) -> [[u8; 4]; 256] {
@@ -2713,48 +2845,49 @@ mod macos_text {
             seg: &[(usize, u16, &str)],
             out: &mut Vec<ShapedCellGlyph>,
         ) -> Result<(), RenderError> {
-            let base_col = seg[0].0;
-            let all_unit_width = seg.iter().all(|&(_, w, _)| w == 1);
-            let mut seg_text = String::with_capacity(seg.len() * 2);
-            for &(_, _, grapheme) in seg {
-                seg_text.push_str(grapheme);
-            }
-
+            let Some(&(base_col, _, _)) = seg.first() else {
+                return Ok(());
+            };
             let style_key = TextStyleKey {
                 family_hash: font_family_style_hash(family),
                 phys_size_tenths,
                 bold,
                 italic,
             };
-            let is_ascii_unit = all_unit_width && seg_text.is_ascii();
-            if is_ascii_unit {
-                if let Some(cached) = self
+            let seg_bytes: usize = seg.iter().map(|&(_, _, grapheme)| grapheme.len()).sum();
+            let cacheable =
+                seg.len() <= MAX_SHAPE_CACHE_SEG_SPANS && seg_bytes <= MAX_SHAPE_CACHE_SEG_BYTES;
+            if cacheable {
+                encode_shape_cache_key(seg, &mut self.shape_key_scratch);
+                if let Some(entry) = self
                     .shape_cache
-                    .get(&style_key)
-                    .and_then(|bucket| bucket.get(seg_text.as_str()))
+                    .get_mut(&style_key)
+                    .and_then(|bucket| bucket.get_mut(self.shape_key_scratch.as_slice()))
                 {
-                    for entry in cached {
+                    self.shape_tick = self.shape_tick.wrapping_add(1);
+                    entry.last_used = self.shape_tick;
+                    out.reserve(entry.glyphs.len());
+                    for g in &entry.glyphs {
                         out.push(ShapedCellGlyph {
-                            col: base_col.saturating_add(entry.col_delta),
-                            span_width: 1,
-                            x_offset_px: entry.x_offset_px,
-                            y_offset_px: entry.y_offset_px,
+                            col: base_col.saturating_add(g.col_delta),
+                            span_width: g.span_width,
+                            x_offset_px: g.x_offset_px,
+                            y_offset_px: g.y_offset_px,
                             cell_anchored: false,
-                            cache_key: entry.cache_key.clone(),
-                            source: ShapedGlyphSource::PrimaryGlyph {
-                                glyph_id: entry.glyph_id,
-                                is_color: entry.is_color,
-                            },
+                            cache_key: g.cache_key.clone(),
+                            source: g.source.clone(),
                         });
                     }
                     return Ok(());
                 }
             }
 
+            let mut seg_text = String::with_capacity(seg_bytes);
             // Maps each span's starting UTF-16 code-unit index -> `(col, width, grapheme)`.
             let mut utf16_map: Vec<(isize, usize, u16, &str)> = Vec::with_capacity(seg.len());
             let mut utf16_cursor = 0isize;
             for &(col, width, grapheme) in seg {
+                seg_text.push_str(grapheme);
                 utf16_map.push((utf16_cursor, col, width, grapheme));
                 utf16_cursor += grapheme.encode_utf16().count() as isize;
             }
@@ -2791,12 +2924,6 @@ mod macos_text {
             let mut pos_buf: Vec<CGPoint> = Vec::new();
             let mut idx_buf: Vec<isize> = Vec::new();
             let mut key_buf = String::with_capacity(32);
-            let mut cacheable = is_ascii_unit && seg_text.len() <= 256;
-            let mut cached_entries: Vec<CachedPrimaryShapedGlyph> = if cacheable {
-                Vec::with_capacity(seg.len())
-            } else {
-                Vec::new()
-            };
             let seg_out_start = out.len();
             let mut col_origin: Vec<Option<CGPoint>> = vec![None; seg.len()];
             let mut col_fallback: Vec<bool> = vec![false; seg.len()];
@@ -2825,20 +2952,12 @@ mod macos_text {
                 let traits = unsafe { CTFontGetSymbolicTraits(run_font) };
                 let is_color = (traits & K_CT_FONT_TRAIT_COLOR_GLYPHS) != 0;
                 let is_primary_run = run_font == primary_font;
-                let run_is_last_resort = !is_primary_run && is_last_resort_font(run_font);
-                if !is_primary_run {
-                    cacheable = false;
-                }
-                let font_hash = if is_primary_run {
-                    0u64
+                let (run_is_last_resort, font_hash) = if is_primary_run {
+                    (false, 0u64)
                 } else {
-                    let h = font_postscript_hash(run_font);
-                    if h == 0 {
-                        (run_font as usize as u64) | 1
-                    } else {
-                        h
-                    }
+                    fallback_font_info(run_font)
                 };
+                let mut retained_run_font: Option<Arc<CfRef>> = None;
 
                 glyphs_buf.resize(g_count, 0);
                 pos_buf.resize(g_count, CGPoint::default());
@@ -2868,7 +2987,6 @@ mod macos_text {
                         continue;
                     }
                     if glyph_id == 0 || run_is_last_resort {
-                        cacheable = false;
                         col_fallback[map_pos] = true;
                         // Drop any partial glyphs emitted in an earlier CTRun for this column
                         // before falling back to the full single-cluster path (PUA + geometric).
@@ -2905,21 +3023,17 @@ mod macos_text {
                     key_buf.clear();
                     let _ = write!(key_buf, "\x01g{font_hash:x}_{glyph_id:x}");
                     let source = if is_primary_run {
-                        if cacheable {
-                            cached_entries.push(CachedPrimaryShapedGlyph {
-                                col_delta: col.saturating_sub(base_col),
-                                x_offset_px,
-                                y_offset_px,
-                                cache_key: key_buf.clone(),
-                                glyph_id,
-                                is_color,
-                            });
-                        }
                         ShapedGlyphSource::PrimaryGlyph { glyph_id, is_color }
                     } else {
-                        let retained_font = CfRef::retain_raw(run_font, "CTRunFont")?;
+                        let font = if let Some(existing) = retained_run_font.as_ref() {
+                            Arc::clone(existing)
+                        } else {
+                            let retained = Arc::new(CfRef::retain_raw(run_font, "CTRunFont")?);
+                            retained_run_font = Some(Arc::clone(&retained));
+                            retained
+                        };
                         ShapedGlyphSource::Glyph {
-                            font: retained_font,
+                            font,
                             glyph_id,
                             is_color,
                         }
@@ -2936,17 +3050,44 @@ mod macos_text {
                 }
             }
 
-            if cacheable && !cached_entries.is_empty() {
-                // shortcut: clear-all cap at 4096 shaped ASCII runs, upgrade to LRU if multi-pane unique lines exceed 4096.
-                if self.shape_cache_entries >= 4096 {
-                    self.shape_cache.clear();
-                    self.shape_cache_entries = 0;
+            if cacheable {
+                let glyph_slice = &out[seg_out_start..];
+                if self.max_shape_cache_entries > 0
+                    && !glyph_slice.is_empty()
+                    && glyph_slice.len() <= self.max_shape_cache_glyphs
+                {
+                    let cached_entries: Vec<CachedShapedGlyph> = glyph_slice
+                        .iter()
+                        .map(|g| CachedShapedGlyph {
+                            col_delta: g.col.saturating_sub(base_col),
+                            span_width: g.span_width,
+                            x_offset_px: g.x_offset_px,
+                            y_offset_px: g.y_offset_px,
+                            cache_key: g.cache_key.clone(),
+                            source: g.source.clone(),
+                        })
+                        .collect();
+                    let incoming_glyphs = cached_entries.len();
+                    self.evict_shape_cache_lru_until(incoming_glyphs);
+                    self.shape_tick = self.shape_tick.wrapping_add(1);
+                    let tick = self.shape_tick;
+                    let key = self.shape_key_scratch.clone();
+                    let bucket = self.shape_cache.entry(style_key).or_default();
+                    if let Some(prev) = bucket.insert(
+                        key,
+                        CachedShapeEntry {
+                            glyphs: cached_entries,
+                            last_used: tick,
+                        },
+                    ) {
+                        self.shape_cache_glyphs =
+                            self.shape_cache_glyphs.saturating_sub(prev.glyphs.len());
+                    } else {
+                        self.shape_cache_entries = self.shape_cache_entries.saturating_add(1);
+                    }
+                    self.shape_cache_glyphs =
+                        self.shape_cache_glyphs.saturating_add(incoming_glyphs);
                 }
-                self.shape_cache
-                    .entry(style_key)
-                    .or_default()
-                    .insert(seg_text, cached_entries);
-                self.shape_cache_entries = self.shape_cache_entries.saturating_add(1);
             }
             Ok(())
         }
@@ -2992,6 +3133,17 @@ mod macos_text {
 
         pub(super) fn stats(&self) -> (usize, usize) {
             (self.run_entries, self.run_bytes)
+        }
+
+        #[cfg(test)]
+        pub(super) fn set_shape_cache_caps(&mut self, max_entries: usize, max_glyphs: usize) {
+            self.max_shape_cache_entries = max_entries;
+            self.max_shape_cache_glyphs = max_glyphs;
+        }
+
+        #[cfg(test)]
+        pub(super) const fn shape_cache_counts(&self) -> (usize, usize) {
+            (self.shape_cache_entries, self.shape_cache_glyphs)
         }
 
         fn pua_ct_font(
@@ -3810,6 +3962,21 @@ mod macos_text {
         }
     }
 
+    #[cfg(test)]
+    thread_local! {
+        static CT_LINE_CREATE_COUNT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    }
+
+    #[cfg(test)]
+    pub(super) fn reset_ct_line_create_count() {
+        CT_LINE_CREATE_COUNT.with(|c| c.set(0));
+    }
+
+    #[cfg(test)]
+    pub(super) fn ct_line_create_count() -> u64 {
+        CT_LINE_CREATE_COUNT.with(std::cell::Cell::get)
+    }
+
     fn create_cf_string(text: &str) -> Result<CfRef, RenderError> {
         let bytes = text.as_bytes();
         let str_len = isize::try_from(bytes.len()).map_err(|_| {
@@ -3852,6 +4019,8 @@ mod macos_text {
         let attr_str_ptr =
             unsafe { CFAttributedStringCreate(null(), cf_str.as_ptr(), attrs.as_ptr()) };
         let attr_str = CfRef::from_raw(attr_str_ptr, "CFAttributedStringCreate")?;
+        #[cfg(test)]
+        CT_LINE_CREATE_COUNT.with(|c| c.set(c.get().saturating_add(1)));
         // SAFETY: `attr_str` is a valid CFAttributedStringRef.
         let line_ptr = unsafe { CTLineCreateWithAttributedString(attr_str.as_ptr()) };
         CfRef::from_raw(line_ptr, "CTLineCreateWithAttributedString")
@@ -3861,31 +4030,6 @@ mod macos_text {
     struct LineGlyphInfo {
         has_color_glyphs: bool,
         all_notdef: bool,
-    }
-
-    fn is_last_resort_font(ct_font: *const c_void) -> bool {
-        // SAFETY: `ct_font` is a valid `CTFontRef`; returns +1 `CFStringRef`.
-        let ps_ptr = unsafe { CTFontCopyPostScriptName(ct_font) };
-        let Ok(ps_name) = CfRef::from_raw(ps_ptr, "CTFontCopyPostScriptName") else {
-            return false;
-        };
-        let mut buf = [0 as c_char; 128];
-        // SAFETY: `ps_name` is a valid `CFStringRef`, `buf` is 128 bytes.
-        let ok = unsafe {
-            CFStringGetCString(
-                ps_name.as_ptr(),
-                buf.as_mut_ptr(),
-                buf.len() as isize,
-                K_CF_STRING_ENCODING_UTF8,
-            )
-        };
-        if ok == 0 {
-            return false;
-        }
-        // SAFETY: `CFStringGetCString` NUL-terminates `buf` on success.
-        unsafe { CStr::from_ptr(buf.as_ptr()) }
-            .to_str()
-            .is_ok_and(|name| name.contains("LastResort"))
     }
 
     fn inspect_ct_line(line: *const c_void, primary_font: *const c_void) -> LineGlyphInfo {
@@ -3929,7 +4073,7 @@ mod macos_text {
                     if (traits & K_CT_FONT_TRAIT_COLOR_GLYPHS) != 0 {
                         has_color_glyphs = true;
                     }
-                    if run_font != primary_font && is_last_resort_font(run_font) {
+                    if run_font != primary_font && fallback_font_info(run_font).0 {
                         run_is_last_resort = true;
                     }
                 }
@@ -4105,5 +4249,644 @@ mod macos_text {
                 }
             }
         }
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod shape_cache_tests {
+    use super::macos_text::{
+        ct_line_create_count, reset_ct_line_create_count, CoreTextCache, ShapedCellGlyph,
+        ShapedGlyphSource,
+    };
+    use super::SceneRasterTarget;
+    use crate::render_target::{
+        CellGridSpan, CellGridStyle, ColorRgba, MuxRenderTarget, Rect, RenderScene, SceneText,
+    };
+    use crate::DisplayMode;
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    fn assert_shaped_equivalent(cold: &[ShapedCellGlyph], warm: &[ShapedCellGlyph], col_shift: usize) {
+        assert_eq!(cold.len(), warm.len(), "glyph count mismatch cold vs warm");
+        for (idx, (c, w)) in cold.iter().zip(warm.iter()).enumerate() {
+            assert_eq!(c.col + col_shift, w.col, "glyph[{idx}] col mismatch");
+            assert_eq!(c.span_width, w.span_width, "glyph[{idx}] span_width mismatch");
+            assert_eq!(
+                c.x_offset_px.to_bits(),
+                w.x_offset_px.to_bits(),
+                "glyph[{idx}] x_offset_px mismatch"
+            );
+            assert_eq!(
+                c.y_offset_px.to_bits(),
+                w.y_offset_px.to_bits(),
+                "glyph[{idx}] y_offset_px mismatch"
+            );
+            assert_eq!(
+                c.cell_anchored, w.cell_anchored,
+                "glyph[{idx}] cell_anchored mismatch"
+            );
+            assert_eq!(c.cache_key, w.cache_key, "glyph[{idx}] cache_key mismatch");
+            match (&c.source, &w.source) {
+                (
+                    ShapedGlyphSource::PrimaryGlyph {
+                        glyph_id: cg,
+                        is_color: cc,
+                    },
+                    ShapedGlyphSource::PrimaryGlyph {
+                        glyph_id: wg,
+                        is_color: wc,
+                    },
+                ) => {
+                    assert_eq!((cg, cc), (wg, wc), "glyph[{idx}] PrimaryGlyph mismatch");
+                }
+                (
+                    ShapedGlyphSource::Glyph {
+                        font: cf,
+                        glyph_id: cg,
+                        is_color: cc,
+                    },
+                    ShapedGlyphSource::Glyph {
+                        font: wf,
+                        glyph_id: wg,
+                        is_color: wc,
+                    },
+                ) => {
+                    assert_eq!(cf.raw_ptr(), wf.raw_ptr(), "glyph[{idx}] fallback CTFontRef mismatch");
+                    assert_eq!((cg, cc), (wg, wc), "glyph[{idx}] fallback Glyph mismatch");
+                }
+                (ShapedGlyphSource::Cluster(ct), ShapedGlyphSource::Cluster(wt)) => {
+                    assert_eq!(ct, wt, "glyph[{idx}] Cluster mismatch");
+                }
+                (
+                    ShapedGlyphSource::ProceduralSprite {
+                        ch: cch,
+                        cell_w: cw,
+                        cell_h: ch,
+                    },
+                    ShapedGlyphSource::ProceduralSprite {
+                        ch: wch,
+                        cell_w: ww,
+                        cell_h: wh,
+                    },
+                ) => {
+                    assert_eq!(
+                        (cch, cw, ch),
+                        (wch, ww, wh),
+                        "glyph[{idx}] ProceduralSprite mismatch"
+                    );
+                }
+                (left, right) => {
+                    assert_eq!(
+                        format!("{left:?}"),
+                        format!("{right:?}"),
+                        "glyph[{idx}] source variant mismatch"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn unicode_and_fallback_segments_hit_shape_cache_with_zero_redundant_ctline_calls() -> TestResult {
+        let mut cache = CoreTextCache::new()?;
+        let style = CellGridStyle::new(8.0);
+        let samples = [
+            "❯git",
+            "➜~/repo",
+            "●running",
+            "⏺Reading",
+            "✓passed",
+            "…loading",
+            "中文日本語",
+            "e\u{0301}X",
+            "🔥🚀🦀",
+            "\u{E0A0}main",
+            "\u{E999}unmapped",
+            "❯->中文🔥\u{E999}abc",
+        ];
+
+        let mut cold_outputs = Vec::with_capacity(samples.len());
+        reset_ct_line_create_count();
+        for (idx, text) in samples.iter().enumerate() {
+            let item = SceneText::cell_grid(
+                format!("cold_{idx}"),
+                Rect::new(0.0, 0.0, 400.0, 21.0),
+                *text,
+                13.0,
+                false,
+                ColorRgba::rgb(240, 244, 250),
+                style,
+            );
+            let (shaped, total_cols) =
+                cache.shape_cell_grid_item("0xProto", 260, (0.0, 0.0, 42.0, 16.0), &item)?;
+            assert!(!shaped.is_empty(), "expected shaped glyphs for '{text}'");
+            cold_outputs.push((shaped, total_cols));
+        }
+        assert_eq!(
+            ct_line_create_count(),
+            samples.len() as u64,
+            "cold pass should invoke CTLineCreateWithAttributedString once per unique segment"
+        );
+        // Verify we genuinely exercised fallback CTFontRef, color emoji, wide CJK, and PUA cluster sources.
+        let saw_fallback = cold_outputs.iter().any(|(gs, _)| {
+            gs.iter()
+                .any(|g| matches!(g.source, ShapedGlyphSource::Glyph { .. }))
+        });
+        let saw_color = cold_outputs.iter().any(|(gs, _)| {
+            gs.iter().any(|g| {
+                matches!(
+                    g.source,
+                    ShapedGlyphSource::Glyph { is_color: true, .. }
+                        | ShapedGlyphSource::PrimaryGlyph { is_color: true, .. }
+                )
+            })
+        });
+        let saw_wide = cold_outputs
+            .iter()
+            .any(|(gs, _)| gs.iter().any(|g| g.span_width == 2));
+        let saw_cluster = cold_outputs.iter().any(|(gs, _)| {
+            gs.iter()
+                .any(|g| matches!(g.source, ShapedGlyphSource::Cluster(_)))
+        });
+        assert!(saw_fallback, "test corpus must exercise fallback CTFontRef glyphs");
+        assert!(saw_color, "test corpus must exercise color emoji glyphs");
+        assert!(saw_wide, "test corpus must exercise wide (span_width == 2) glyphs");
+        assert!(saw_cluster, "test corpus must exercise PUA/LastResort cluster fallback");
+
+        reset_ct_line_create_count();
+        for _ in 0..5 {
+            for (idx, text) in samples.iter().enumerate() {
+                // Shift base_col by 4 leading spaces to verify col_delta relocation on cache hit.
+                let shifted = format!("    {text}");
+                let item = SceneText::cell_grid(
+                    format!("warm_{idx}"),
+                    Rect::new(0.0, 0.0, 400.0, 21.0),
+                    shifted,
+                    13.0,
+                    false,
+                    ColorRgba::rgb(240, 244, 250),
+                    style,
+                );
+                let (warm, warm_cols) =
+                    cache.shape_cell_grid_item("0xProto", 260, (0.0, 0.0, 42.0, 16.0), &item)?;
+                assert_eq!(warm_cols, cold_outputs[idx].1 + 4);
+                assert_shaped_equivalent(&cold_outputs[idx].0, &warm, 4);
+            }
+        }
+        assert_eq!(
+            ct_line_create_count(),
+            0,
+            "warm Unicode/fallback segments must hit shape_cache with 0 CTLineCreateWithAttributedString calls"
+        );
+
+        // Verify bit-for-bit identical CPU SceneRasterTarget pixels between cold and warm frames.
+        let bg = ColorRgba::rgb(14, 16, 22);
+        let fg = ColorRgba::rgb(236, 240, 248);
+        let mut scene = RenderScene::new(420, 280, 2.0, bg, "clean-studio", DisplayMode::Boring);
+        for (idx, text) in samples.iter().enumerate() {
+            scene.push_text(SceneText::cell_grid(
+                format!("row_{idx}"),
+                Rect::new(8.0, 8.0 + (idx as f64) * 22.0, 400.0, 21.0),
+                *text,
+                13.0,
+                false,
+                fg,
+                style,
+            ));
+        }
+        let mut target = SceneRasterTarget::new()?;
+        let cold_frame = target.render_frame(&scene)?;
+        reset_ct_line_create_count();
+        let warm_frame = target.render_frame(&scene)?;
+        assert_eq!(
+            ct_line_create_count(),
+            0,
+            "warm full-frame SceneRasterTarget render must make 0 CTLineCreateWithAttributedString calls"
+        );
+        assert_eq!(
+            cold_frame.rgba_pixels, warm_frame.rgba_pixels,
+            "warm shape_cache frame must be pixel-identical to cold frame"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn vt_authoritative_span_widths_and_cluster_boundaries_never_collide_in_shape_cache(
+    ) -> TestResult {
+        let mut cache = CoreTextCache::new()?;
+        let style = CellGridStyle::new(8.0);
+        let fg = ColorRgba::rgb(240, 244, 250);
+
+        // Same text "A❤\u{FE0F}BC" with width=2 vs width=1 for the heart span.
+        let text = "A❤\u{FE0F}BC";
+        let a_end = "A".len() as u32;
+        let heart_end = "A❤\u{FE0F}".len() as u32;
+        let b_end = "A❤\u{FE0F}B".len() as u32;
+        let c_end = text.len() as u32;
+
+        let wide_item = SceneText::cell_grid(
+            "wide_heart",
+            Rect::new(0.0, 0.0, 200.0, 21.0),
+            text,
+            13.0,
+            false,
+            fg,
+            style,
+        )
+        .with_cell_spans(vec![
+            CellGridSpan::new(0, 1, 0, a_end),
+            CellGridSpan::new(1, 2, a_end, heart_end),
+            CellGridSpan::new(3, 1, heart_end, b_end),
+            CellGridSpan::new(4, 1, b_end, c_end),
+        ]);
+        let narrow_item = SceneText::cell_grid(
+            "narrow_heart",
+            Rect::new(0.0, 0.0, 200.0, 21.0),
+            text,
+            13.0,
+            false,
+            fg,
+            style,
+        )
+        .with_cell_spans(vec![
+            CellGridSpan::new(0, 1, 0, a_end),
+            CellGridSpan::new(1, 1, a_end, heart_end),
+            CellGridSpan::new(2, 1, heart_end, b_end),
+            CellGridSpan::new(3, 1, b_end, c_end),
+        ]);
+
+        let (wide_cold, _) =
+            cache.shape_cell_grid_item("0xProto", 260, (0.0, 0.0, 42.0, 16.0), &wide_item)?;
+        let (narrow_cold, _) =
+            cache.shape_cell_grid_item("0xProto", 260, (0.0, 0.0, 42.0, 16.0), &narrow_item)?;
+
+        // Same UTF-8 bytes "e\u{0301}X" split into 2 spans vs 3 spans must also get distinct keys.
+        let comb_text = "e\u{0301}X";
+        let e_end = "e".len() as u32;
+        let comb_end = "e\u{0301}".len() as u32;
+        let x_end = comb_text.len() as u32;
+        let merged_comb = SceneText::cell_grid(
+            "comb_2",
+            Rect::new(0.0, 0.0, 200.0, 21.0),
+            comb_text,
+            13.0,
+            false,
+            fg,
+            style,
+        )
+        .with_cell_spans(vec![
+            CellGridSpan::new(0, 1, 0, comb_end),
+            CellGridSpan::new(1, 1, comb_end, x_end),
+        ]);
+        let split_comb = SceneText::cell_grid(
+            "comb_3",
+            Rect::new(0.0, 0.0, 200.0, 21.0),
+            comb_text,
+            13.0,
+            false,
+            fg,
+            style,
+        )
+        .with_cell_spans(vec![
+            CellGridSpan::new(0, 1, 0, e_end),
+            CellGridSpan::new(1, 1, e_end, comb_end),
+            CellGridSpan::new(2, 1, comb_end, x_end),
+        ]);
+        let (merged_cold, _) =
+            cache.shape_cell_grid_item("0xProto", 260, (0.0, 0.0, 42.0, 16.0), &merged_comb)?;
+        let (split_cold, _) =
+            cache.shape_cell_grid_item("0xProto", 260, (0.0, 0.0, 42.0, 16.0), &split_comb)?;
+
+        assert!(wide_cold.iter().any(|g| g.col == 1 && g.span_width == 2));
+        assert!(wide_cold.iter().any(|g| g.col == 3 && g.span_width == 1));
+        assert!(narrow_cold.iter().any(|g| g.col == 1 && g.span_width == 1));
+        assert!(narrow_cold.iter().all(|g| g.col < 4));
+        assert!(merged_cold.iter().any(|g| g.col == 1));
+        assert!(merged_cold.iter().all(|g| g.col <= 1));
+        assert!(split_cold.iter().any(|g| g.col == 2));
+
+        reset_ct_line_create_count();
+        let (wide_warm, _) =
+            cache.shape_cell_grid_item("0xProto", 260, (0.0, 0.0, 42.0, 16.0), &wide_item)?;
+        let (narrow_warm, _) =
+            cache.shape_cell_grid_item("0xProto", 260, (0.0, 0.0, 42.0, 16.0), &narrow_item)?;
+        let (merged_warm, _) =
+            cache.shape_cell_grid_item("0xProto", 260, (0.0, 0.0, 42.0, 16.0), &merged_comb)?;
+        let (split_warm, _) =
+            cache.shape_cell_grid_item("0xProto", 260, (0.0, 0.0, 42.0, 16.0), &split_comb)?;
+        assert_eq!(ct_line_create_count(), 0);
+
+        assert_shaped_equivalent(&wide_cold, &wide_warm, 0);
+        assert_shaped_equivalent(&narrow_cold, &narrow_warm, 0);
+        assert_shaped_equivalent(&merged_cold, &merged_warm, 0);
+        assert_shaped_equivalent(&split_cold, &split_warm, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn shape_cache_fallback_ctfont_retain_release_balanced_across_hits_eviction_and_drop(
+    ) -> TestResult {
+        use std::sync::Arc;
+        use super::macos_text::CfRef;
+
+        let style = CellGridStyle::new(8.0);
+        let fg = ColorRgba::rgb(240, 244, 250);
+        let make_item = |id: &str, text: &str| {
+            SceneText::cell_grid(
+                id,
+                Rect::new(0.0, 0.0, 400.0, 21.0),
+                text,
+                13.0,
+                false,
+                fg,
+                style,
+            )
+        };
+
+        let mut cache = CoreTextCache::new()?;
+        cache.set_shape_cache_caps(4, 1024);
+        // Use isolated phys_size_tenths values (273, 277) not used by any sibling test so
+        // CoreText's process-global font interning cannot race with parallel test threads.
+        let evict_size_tenths = 273u32;
+        let drop_size_tenths = 277u32;
+
+        // Insert 1 cached 2-char CJK fallback segment ("中文").
+        // Both glyphs in the fallback CTRun share a single Arc<CfRef> (1 CFRetain for the whole run).
+        let held_glyph = {
+            let (mut shaped, _) = cache.shape_cell_grid_item(
+                "0xProto",
+                evict_size_tenths,
+                (0.0, 0.0, 42.0, 16.0),
+                &make_item("cjk_0", "中文"),
+            )?;
+            assert_eq!(shaped.len(), 2);
+            shaped.remove(0)
+        };
+        let held_font = match &held_glyph.source {
+            ShapedGlyphSource::Glyph { font, .. } => Arc::clone(font),
+            other => return Err(format!("expected fallback Glyph source, got {other:?}").into()),
+        };
+        let weak_font = Arc::downgrade(&held_font);
+        // Take a direct CoreFoundation witness retain on the exact same CTFontRef pointer so it
+        // remains inspectable even after both `cache` and `held_glyph` release their reference.
+        let cf_witness = CfRef::retain_raw_for_test(held_font.raw_ptr())?;
+        let rc_while_cached = cf_witness.retain_count();
+        assert!(
+            rc_while_cached >= 2,
+            "expected witness + cached Arc<CfRef> retain count >= 2, got {rc_while_cached}"
+        );
+        // Arc strong count = 1 (held_glyph) + 1 (held_font) + 2 (both cached CJK glyphs in shape_cache).
+        assert_eq!(Arc::strong_count(&held_font), 4);
+
+        // 100 repeated warm cache hits must add 0 extra CF retains (Arc clone only) and 0 CTLine calls.
+        reset_ct_line_create_count();
+        for _ in 0..100 {
+            let (shaped, _) = cache.shape_cell_grid_item(
+                "0xProto",
+                evict_size_tenths,
+                (0.0, 0.0, 42.0, 16.0),
+                &make_item("cjk_hit", "中文"),
+            )?;
+            assert_eq!(shaped.len(), 2);
+        }
+        assert_eq!(ct_line_create_count(), 0);
+        assert_eq!(
+            cf_witness.retain_count(),
+            rc_while_cached,
+            "warm shape_cache hits must not leak CoreFoundation retains"
+        );
+        assert_eq!(Arc::strong_count(&held_font), 4);
+
+        // Evict the CJK segment via pure ASCII segments (cap=4).
+        // `shape_cache` must drop its 2 Arc<CfRef> clones immediately (strong_count 4 -> 2),
+        // while `held_glyph` keeps the CTFontRef alive with zero use-after-free.
+        for i in 0..6 {
+            let text = format!("ascii_{i:02}");
+            let _ = cache.shape_cell_grid_item(
+                "0xProto",
+                evict_size_tenths,
+                (0.0, 0.0, 42.0, 16.0),
+                &make_item("evict", &text),
+            )?;
+        }
+        assert_eq!(
+            Arc::strong_count(&held_font),
+            2,
+            "LRU eviction must drop all Arc<CfRef> references held by shape_cache"
+        );
+        assert_eq!(
+            cf_witness.retain_count(),
+            rc_while_cached,
+            "held ShapedCellGlyph must keep fallback CTFontRef alive after cache eviction (no UAF)"
+        );
+
+        // Drop the entire cache while `held_glyph` is still live, then rasterize `held_glyph` with
+        // a brand-new CoreTextCache to prove it remains valid after cache Drop.
+        drop(cache);
+        let mut raster_cache = CoreTextCache::new()?;
+        let gpu_glyph = raster_cache.rasterize_shaped_glyph(
+            "0xProto",
+            false,
+            false,
+            evict_size_tenths,
+            &held_glyph.source,
+        )?;
+        assert!(
+            gpu_glyph.width > 0 && gpu_glyph.height > 0,
+            "held fallback glyph must still rasterize cleanly after source cache drop"
+        );
+
+        // Dropping `held_glyph` + `held_font` drops the final Arc<CfRef> -> Weak::upgrade returns
+        // None deterministically AND CFRelease runs once -> CFGetRetainCount drops by exact -1.
+        drop(held_glyph);
+        drop(held_font);
+        assert!(
+            weak_font.upgrade().is_none(),
+            "final Arc<CfRef> must be dropped so CfRef::drop executes CFRelease"
+        );
+        assert_eq!(
+            cf_witness.retain_count(),
+            rc_while_cached - 1,
+            "CFGetRetainCount must drop by exactly 1 once final Arc<CfRef> is released (zero leak)"
+        );
+
+        // Also verify direct cache Drop (without eviction or held caller glyphs) calls CFRelease
+        // on every cached fallback CTFontRef.
+        let drop_witness;
+        let weak_drop_font;
+        let rc_before_drop;
+        {
+            let mut drop_cache = CoreTextCache::new()?;
+            let (shaped, _) = drop_cache.shape_cell_grid_item(
+                "0xProto",
+                drop_size_tenths,
+                (0.0, 0.0, 42.0, 16.0),
+                &make_item("drop_test", "中文日本語"),
+            )?;
+            let font_arc = shaped
+                .iter()
+                .find_map(|g| match &g.source {
+                    ShapedGlyphSource::Glyph { font, .. } => Some(Arc::clone(font)),
+                    _ => None,
+                })
+                .ok_or("expected fallback CTFontRef for CJK drop test")?;
+            weak_drop_font = Arc::downgrade(&font_arc);
+            drop_witness = CfRef::retain_raw_for_test(font_arc.raw_ptr())?;
+            drop(font_arc);
+            drop(shaped);
+            rc_before_drop = drop_witness.retain_count();
+            assert!(rc_before_drop >= 2);
+            assert_eq!(drop_cache.shape_cache_counts().0, 1);
+        }
+        assert!(
+            weak_drop_font.upgrade().is_none(),
+            "dropping CoreTextCache must release every Arc<CfRef> held in shape_cache"
+        );
+        assert_eq!(
+            drop_witness.retain_count(),
+            rc_before_drop - 1,
+            "dropping CoreTextCache must CFRelease cached fallback CTFontRef by exact -1"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn shape_cache_bounded_lru_evicts_cold_entries_and_preserves_hot_unicode_runs() -> TestResult {
+        let mut cache = CoreTextCache::new()?;
+        cache.set_shape_cache_caps(8, 256);
+        let style = CellGridStyle::new(8.0);
+        let fg = ColorRgba::rgb(240, 244, 250);
+        let make_item = |text: &str| {
+            SceneText::cell_grid(
+                "lru",
+                Rect::new(0.0, 0.0, 400.0, 21.0),
+                text,
+                13.0,
+                false,
+                fg,
+                style,
+            )
+        };
+
+        // Prime a hot Unicode prompt segment.
+        let _ = cache.shape_cell_grid_item("0xProto", 260, (0.0, 0.0, 42.0, 16.0), &make_item("❯hot"))?;
+
+        // Stream 24 cold Unicode segments while touching "❯hot" every 3 steps.
+        for i in 0..24 {
+            let line = format!("●line_{i:02}");
+            let _ = cache.shape_cell_grid_item("0xProto", 260, (0.0, 0.0, 42.0, 16.0), &make_item(&line))?;
+            let (entries, glyphs) = cache.shape_cache_counts();
+            assert!(entries <= 8, "entries {entries} exceeded cap 8");
+            assert!(glyphs <= 256, "glyphs {glyphs} exceeded cap 256");
+            if i % 3 == 0 {
+                reset_ct_line_create_count();
+                let _ = cache.shape_cell_grid_item(
+                    "0xProto",
+                    260,
+                    (0.0, 0.0, 42.0, 16.0),
+                    &make_item("❯hot"),
+                )?;
+                assert_eq!(
+                    ct_line_create_count(),
+                    0,
+                    "hot MRU Unicode prompt must survive LRU eviction at step {i}"
+                );
+            }
+        }
+
+        // The oldest cold entry ("●line_00") must have been evicted and require re-shaping.
+        reset_ct_line_create_count();
+        let _ = cache.shape_cell_grid_item("0xProto", 260, (0.0, 0.0, 42.0, 16.0), &make_item("●line_00"))?;
+        assert_eq!(ct_line_create_count(), 1, "evicted cold entry must miss and re-shape");
+
+        // Verify glyph-cap eviction keeps the MRU entry resident when entries < max_entries / 8
+        // (regression ratchet against wiping 100% of shape_cache under glyph-cap pressure).
+        let mut glyph_capped = CoreTextCache::new()?;
+        glyph_capped.set_shape_cache_caps(64, 12);
+        let _ = glyph_capped.shape_cell_grid_item(
+            "0xProto",
+            260,
+            (0.0, 0.0, 42.0, 16.0),
+            &make_item("❯seg00"), // 6 glyphs (becomes MRU when touched)
+        )?;
+        let _ = glyph_capped.shape_cell_grid_item(
+            "0xProto",
+            260,
+            (0.0, 0.0, 42.0, 16.0),
+            &make_item("❯seg01"), // 6 glyphs (becomes cold LRU once seg00 is touched)
+        )?;
+        assert_eq!(glyph_capped.shape_cache_counts(), (2, 12));
+        // Touch "❯seg00" so it is MRU, then insert "❯seg02" (6 glyphs) to trigger glyph-cap eviction.
+        reset_ct_line_create_count();
+        let _ = glyph_capped.shape_cell_grid_item(
+            "0xProto",
+            260,
+            (0.0, 0.0, 42.0, 16.0),
+            &make_item("❯seg00"),
+        )?;
+        assert_eq!(ct_line_create_count(), 0);
+        let _ = glyph_capped.shape_cell_grid_item(
+            "0xProto",
+            260,
+            (0.0, 0.0, 42.0, 16.0),
+            &make_item("❯seg02"),
+        )?;
+        assert_eq!(
+            glyph_capped.shape_cache_counts(),
+            (2, 12),
+            "glyph-cap eviction must evict only the coldest entry, preserving MRU"
+        );
+        reset_ct_line_create_count();
+        let _ = glyph_capped.shape_cell_grid_item(
+            "0xProto",
+            260,
+            (0.0, 0.0, 42.0, 16.0),
+            &make_item("❯seg00"),
+        )?;
+        assert_eq!(
+            ct_line_create_count(),
+            0,
+            "MRU entry must survive glyph-cap eviction when entries < max_entries / 8"
+        );
+        reset_ct_line_create_count();
+        let _ = glyph_capped.shape_cell_grid_item(
+            "0xProto",
+            260,
+            (0.0, 0.0, 42.0, 16.0),
+            &make_item("❯seg01"),
+        )?;
+        assert_eq!(
+            ct_line_create_count(),
+            1,
+            "cold LRU entry must have been evicted under glyph cap"
+        );
+
+        // Verify entry cap == 0 stores 0 entries cleanly.
+        let mut zero_cap = CoreTextCache::new()?;
+        zero_cap.set_shape_cache_caps(0, 256);
+        let _ = zero_cap.shape_cell_grid_item(
+            "0xProto",
+            260,
+            (0.0, 0.0, 42.0, 16.0),
+            &make_item("❯zero"),
+        )?;
+        assert_eq!(zero_cap.shape_cache_counts(), (0, 0));
+
+        // Verify oversized segment (> MAX_SHAPE_CACHE_SEG_SPANS) shapes cleanly without caching.
+        let mut big_cache = CoreTextCache::new()?;
+        let huge: String = std::iter::repeat_n('❯', 300).collect();
+        let (shaped_huge, _) = big_cache.shape_cell_grid_item(
+            "0xProto",
+            260,
+            (0.0, 0.0, 42.0, 16.0),
+            &make_item(&huge),
+        )?;
+        assert_eq!(shaped_huge.len(), 300);
+        assert_eq!(
+            big_cache.shape_cache_counts(),
+            (0, 0),
+            "oversized segment must bypass shape_cache"
+        );
+        Ok(())
     }
 }
