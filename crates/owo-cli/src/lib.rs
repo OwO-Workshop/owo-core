@@ -1033,8 +1033,7 @@ fn run_local_bootstrap<R: BufRead, W: Write>(
                     ));
                 }
             };
-            let rpc = RpcClient::connect_default()?;
-            let mut server = McpServer::new(rpc);
+            let mut server = McpServer::connect_lazy();
             if list_only {
                 let catalog = server.list_tools()?;
                 write_pretty_json(stdout, &catalog.to_list_json())?;

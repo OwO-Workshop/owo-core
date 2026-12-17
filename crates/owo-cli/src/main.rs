@@ -5,6 +5,8 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let result = if args.first().map(String::as_str) == Some("bridge-stdio") {
         owo_cli::bridge_cmd::run_bridge_stdio_process(&args[1..])
+    } else if args.first().map(String::as_str) == Some("mcp") {
+        owo_cli::mcp::run_mcp_stdio_process(&args[1..])
     } else {
         let stdin = io::stdin();
         let stdout = io::stdout();

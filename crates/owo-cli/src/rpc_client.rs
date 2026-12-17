@@ -2,17 +2,19 @@
 
 use std::collections::{BTreeSet, VecDeque};
 use std::fmt;
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
+use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::time::Duration;
 
 use owo_ctl::{
-    is_valid_config_key, is_valid_service_id, resolve_socket_path, validate_third_party_service_id,
+    connect_verified_with_policy, is_security_error, is_valid_config_key, is_valid_service_id,
+    resolve_socket_path, validate_third_party_service_id, verify_client_peer_with_policy,
     AbilitiesGetParams, AbilitiesGetResult, ClientIdentity, ConfigGetParams, ConfigSetEntry,
-    ConfigSetParams, CtlClient, CtlError, Envelope, ErrorCode, HelloParams, PeerAuthPolicy,
-    PeerRole, ServiceCallParams, FEATURE_RPC_CANCEL, MAX_FRAME_BYTES, MIN_PROTOCOL_VERSION,
-    PROTOCOL_NAME, PROTOCOL_VERSION, PROTOCOL_VERSION_STR,
+    ConfigSetParams, CtlClient, CtlError, Envelope, ErrorCode, EventSubscribeParams, HelloParams,
+    PeerAuthPolicy, PeerRole, ServiceCallParams, VerifiedPeer, FEATURE_RPC_CANCEL, MAX_FRAME_BYTES,
+    MIN_PROTOCOL_VERSION, PROTOCOL_NAME, PROTOCOL_VERSION, PROTOCOL_VERSION_STR,
 };
 use serde_json::{Map, Value};
 
@@ -159,9 +161,19 @@ pub fn default_hello_params() -> HelloParams {
 /// Thin synchronous RPC client over `owod.sock` wrapping [`owo_ctl::CtlClient`].
 pub struct RpcClient<S> {
     client: CtlClient<S>,
+    raw_fd: Option<RawFd>,
     notifications: VecDeque<String>,
+    catalog_changed: bool,
+    hub_draining: bool,
     /// Set on stream timeout/framing errors so late responses can never desync later calls.
     poisoned: bool,
+}
+
+fn reverify_unix_stream_peer(
+    stream: &UnixStream,
+    policy: &PeerAuthPolicy,
+) -> Result<VerifiedPeer, CtlError> {
+    verify_client_peer_with_policy(stream.as_raw_fd(), policy)
 }
 
 impl RpcClient<UnixStream> {
@@ -173,8 +185,7 @@ impl RpcClient<UnixStream> {
 
     /// Connects to `path` with default fail-closed peer authentication and completes `hello`.
     pub fn connect(path: &Path, timeout: Duration) -> Result<Self, RpcError> {
-        let client = CtlClient::connect(path, timeout)?;
-        Self::from_client_with_handshake(client, &default_hello_params())
+        Self::connect_with_policy(path, timeout, &PeerAuthPolicy::default())
     }
 
     /// Connects to `path` with an explicit [`PeerAuthPolicy`] and completes `hello`.
@@ -183,8 +194,13 @@ impl RpcClient<UnixStream> {
         timeout: Duration,
         policy: &PeerAuthPolicy,
     ) -> Result<Self, RpcError> {
-        let client = CtlClient::connect_with_policy(path, timeout, policy)?;
-        Self::from_client_with_handshake(client, &default_hello_params())
+        let (stream, peer) = connect_verified_with_policy(path, timeout, policy)?;
+        let raw_fd = stream.as_raw_fd();
+        let client = CtlClient::from_stream(stream, peer)
+            .with_peer_reverify(policy.clone(), reverify_unix_stream_peer);
+        let mut rpc = Self::from_client_with_handshake(client, &default_hello_params())?;
+        rpc.raw_fd = Some(raw_fd);
+        Ok(rpc)
     }
 }
 
@@ -197,14 +213,128 @@ impl<S: Read + Write> RpcClient<S> {
         let _ = client.handshake(hello)?;
         Ok(Self {
             client,
+            raw_fd: None,
             notifications: VecDeque::new(),
+            catalog_changed: false,
+            hub_draining: false,
             poisoned: false,
         })
+    }
+
+    /// Returns the underlying Unix socket descriptor when backed by a `UnixStream`.
+    #[must_use]
+    pub(crate) const fn raw_fd(&self) -> Option<RawFd> {
+        self.raw_fd
+    }
+
+    /// Returns `true` if a prior framing/I/O error poisoned this stream and requires reconnect.
+    #[must_use]
+    pub const fn is_poisoned(&self) -> bool {
+        self.poisoned
+    }
+
+    /// Returns the `hub_epoch` negotiated during `hello`, if provided by `owod`.
+    #[must_use]
+    pub const fn hub_epoch(&self) -> Option<u64> {
+        self.client.hub_epoch()
+    }
+
+    /// Returns `true` if `owod` sent `hub.draining` on this connection.
+    #[must_use]
+    pub(crate) const fn is_hub_draining(&self) -> bool {
+        self.hub_draining
     }
 
     /// Drains notification method names observed while awaiting RPC responses.
     pub fn drain_notifications(&mut self) -> Vec<String> {
         self.notifications.drain(..).collect()
+    }
+
+    /// Returns and clears whether a tool-catalog-affecting notification was observed.
+    pub(crate) fn take_catalog_changed(&mut self) -> bool {
+        std::mem::replace(&mut self.catalog_changed, false)
+    }
+
+    /// Returns and clears whether `hub.draining` was observed on this connection.
+    pub(crate) fn take_hub_draining(&mut self) -> bool {
+        std::mem::replace(&mut self.hub_draining, false)
+    }
+
+    fn observe_notify(&mut self, method: String, seq: Option<u64>, params: &Map<String, Value>) {
+        let accepted = match (self.client.hub_epoch(), seq) {
+            (Some(epoch), Some(s)) => self.client.observe_notify_seq(epoch, s),
+            _ => true,
+        };
+        if accepted {
+            if is_catalog_change_notify(&method, params) {
+                self.catalog_changed = true;
+            }
+            if method == "hub.draining" {
+                self.hub_draining = true;
+            }
+            if self.notifications.len() >= MAX_BUFFERED_NOTIFICATIONS {
+                let _ = self.notifications.pop_front();
+            }
+            self.notifications.push_back(method);
+        }
+    }
+
+    /// Subscribes this connection to one or more `owod` EventBus topic patterns via
+    /// `events.subscribe`.
+    pub fn subscribe_events(&mut self, topics: &[&str]) -> Result<(), RpcError> {
+        let params = EventSubscribeParams {
+            topics: topics.iter().map(|t| (*t).to_owned()).collect(),
+            hub_epoch: None,
+            since_seq: None,
+            extra: Map::new(),
+        };
+        params.validate()?;
+        let map = into_json_object(serde_json::to_value(&params), "events.subscribe")?;
+        let _ = self.call_raw("events.subscribe", map)?;
+        Ok(())
+    }
+
+    /// Reads and handles a single unsolicited envelope when the socket is idle and readable
+    /// (answering keepalive `Ping` with `Pong` and recording `Notify` frames).
+    pub fn poll_incoming_envelope(&mut self) -> Result<(), RpcError> {
+        if self.poisoned {
+            return Err(RpcError::Protocol(
+                "RPC stream was desynchronized by an earlier timeout or framing error; reconnect required"
+                    .to_owned(),
+            ));
+        }
+        let env = match self.client.recv_envelope() {
+            Ok(env) => env,
+            Err(err) => {
+                self.poisoned = true;
+                return Err(RpcError::Ctl(err));
+            }
+        };
+        match env {
+            Envelope::Ping { ts_ms } => {
+                if let Err(err) = self.client.send_pong(ts_ms) {
+                    self.poisoned = true;
+                    return Err(RpcError::Ctl(err));
+                }
+                Ok(())
+            }
+            Envelope::Pong { .. } => Ok(()),
+            Envelope::Notify {
+                method,
+                seq,
+                params,
+                ..
+            } => {
+                self.observe_notify(method, seq, &params);
+                Ok(())
+            }
+            other => {
+                self.poisoned = true;
+                Err(RpcError::Protocol(format!(
+                    "unexpected idle envelope from owod: {other:?}"
+                )))
+            }
+        }
     }
 
     /// Sends a synchronous RPC request, answering interleaved `Ping` frames and buffering
@@ -251,7 +381,13 @@ impl<S: Read + Write> RpcClient<S> {
                     .to_owned(),
             ));
         }
-        let req_id = self.client.send_request(method, params)?;
+        let req_id = match self.client.send_request(method, params) {
+            Ok(id) => id,
+            Err(err) => {
+                self.poisoned = true;
+                return Err(RpcError::Ctl(err));
+            }
+        };
         for _ in 0..=MAX_INTERLEAVED_FRAMES {
             let env = match self.client.recv_envelope() {
                 Ok(env) => env,
@@ -272,17 +408,13 @@ impl<S: Read + Write> RpcClient<S> {
                     }
                 }
                 Envelope::Pong { .. } => {}
-                Envelope::Notify { method, seq, .. } => {
-                    let accepted = match (self.client.hub_epoch(), seq) {
-                        (Some(epoch), Some(s)) => self.client.observe_notify_seq(epoch, s),
-                        _ => true,
-                    };
-                    if accepted {
-                        if self.notifications.len() >= MAX_BUFFERED_NOTIFICATIONS {
-                            let _ = self.notifications.pop_front();
-                        }
-                        self.notifications.push_back(method);
-                    }
+                Envelope::Notify {
+                    method,
+                    seq,
+                    params,
+                    ..
+                } => {
+                    self.observe_notify(method, seq, &params);
                 }
                 other => {
                     self.poisoned = true;
@@ -774,4 +906,92 @@ fn boot_reconciling_retry_delay(err: &owo_ctl::ErrorObject) -> Duration {
         .unwrap_or(DEFAULT_MS)
         .clamp(MIN_MS, MAX_MS);
     Duration::from_millis(ms)
+}
+
+/// Returns `true` when an incoming `owod` notification can change the MCP tool catalog
+/// (`registry.changed`, EventBus `event.emit` on `registry.changed` or `plugins.enabled`
+/// `config.changed`, or `event.lagged`).
+pub(crate) fn is_catalog_change_notify(method: &str, params: &Map<String, Value>) -> bool {
+    match method {
+        "registry.changed" | "event.lagged" => true,
+        "event.emit" => match params.get("topic").and_then(Value::as_str) {
+            Some("registry.changed") => true,
+            Some("config.changed") => params
+                .get("payload")
+                .and_then(|p| p.get("changed_keys"))
+                .and_then(Value::as_array)
+                .is_some_and(|keys| {
+                    keys.iter()
+                        .any(|k| k.as_str() == Some(PLUGINS_ENABLED_CONFIG_KEY))
+                }),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// Returns `true` when `err` is a host-security violation that MUST fail closed with zero retries.
+pub(crate) const fn is_security_rpc_error(err: &RpcError) -> bool {
+    matches!(err, RpcError::Ctl(ctl) if is_security_error(ctl))
+}
+
+/// Returns `true` when `err` represents a timeout where a remote mutation may already have run.
+pub(crate) fn is_timeout_rpc_error(err: &RpcError) -> bool {
+    match err {
+        RpcError::Ctl(CtlError::Io { source, .. }) => {
+            matches!(source.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock)
+        }
+        RpcError::Ctl(CtlError::Remote(remote)) => remote.code == ErrorCode::Timeout,
+        _ => false,
+    }
+}
+
+/// Returns the bounded backoff delay when `err` is a retryable `boot_reconciling` rejection.
+pub(crate) fn boot_reconciling_rpc_delay(err: &RpcError) -> Option<Duration> {
+    match err {
+        RpcError::Ctl(CtlError::Remote(remote)) if is_boot_reconciling_error(remote) => {
+            Some(boot_reconciling_retry_delay(remote))
+        }
+        _ => None,
+    }
+}
+
+/// Returns `true` when a connection/handshake error is transient and eligible for bounded retry.
+pub(crate) fn is_retryable_connect_error(err: &RpcError) -> bool {
+    if is_security_rpc_error(err) {
+        return false;
+    }
+    if boot_reconciling_rpc_delay(err).is_some() {
+        return true;
+    }
+    matches!(
+        err,
+        RpcError::Ctl(CtlError::Io { source, .. })
+            if !matches!(source.kind(), ErrorKind::PermissionDenied)
+    )
+}
+
+/// Returns `true` when an RPC call failure indicates a dead/restarting hub or poisoned stream
+/// eligible for transparent reconnect + retry (never retrying security errors or timeouts).
+pub(crate) fn is_retryable_call_error(err: &RpcError) -> bool {
+    if is_security_rpc_error(err) || is_timeout_rpc_error(err) {
+        return false;
+    }
+    if boot_reconciling_rpc_delay(err).is_some() {
+        return true;
+    }
+    match err {
+        RpcError::Ctl(CtlError::Io { source, .. }) => matches!(
+            source.kind(),
+            ErrorKind::UnexpectedEof
+                | ErrorKind::BrokenPipe
+                | ErrorKind::ConnectionReset
+                | ErrorKind::ConnectionAborted
+                | ErrorKind::ConnectionRefused
+                | ErrorKind::NotConnected
+                | ErrorKind::NotFound
+        ),
+        RpcError::Protocol(msg) => msg.contains("reconnect required"),
+        _ => false,
+    }
 }
