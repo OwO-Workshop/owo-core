@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """One update pass for the opt-in development channel. The Control service owns scheduling."""
+from datetime import datetime, timezone
 import fcntl
 import json
 import os
@@ -21,15 +22,53 @@ BINARY_APPS = {
     'owo-speak': 'OwO Speak.app',
     'owo-macrosd': 'OwO Macros.app',
 }
+GUI_BINARIES = frozenset(BINARY_APPS.keys())
+BIN_DIR_BINARIES = frozenset({'owo', 'owod'})
+CORE_REQUIRED_BINS = ('owo', 'owod', 'owo-updater', 'owo-mux', 'owo-ptyd', 'owo-buddy-app')
+ACTIVATE_LOCK_FILENAME = '.activate.lock'
+RELEASE_METADATA_FILENAME = 'release.json'
+STAGED_APPS_DIRNAME = '.staged-apps'
+APPS_ARCHIVE_DIRNAME = 'apps-archive'
+ERRORS = (OSError, RuntimeError, ValueError, KeyError, TypeError, subprocess.SubprocessError)
 
 
 def resolve_identity(env=None):
     mapping = os.environ if env is None else env
-    return mapping.get('OWO_CODESIGN_IDENTITY') or mapping.get('OWO_DEV_CERT') or 'Apple Development'
+    return mapping.get('OWO_CODESIGN_IDENTITY') or mapping.get('OWO_DEV_CERT') or ''
 
 
-IDENTITY = resolve_identity()
-ERRORS = (OSError, RuntimeError, ValueError, KeyError, TypeError, subprocess.SubprocessError)
+def _check_env_forbid(var_name, label, env=None):
+    mapping = os.environ if env is None else env
+    raw = mapping.get(var_name, '')
+    if not raw:
+        return
+    if raw == 'forbid':
+        raise RuntimeError(f'{label} forbidden by {var_name}=forbid')
+    raise RuntimeError(f'unsupported {var_name} value: {raw}')
+
+
+def check_launchctl_allowed(env=None):
+    _check_env_forbid('OWO_LAUNCHCTL', 'launchctl', env=env)
+
+
+def check_app_launch_allowed(env=None):
+    _check_env_forbid('OWO_APP_LAUNCH', 'app launch', env=env)
+
+
+def open_activate_lock(releases_dir):
+    """Open and exclusively lock `$OWO_HOME/global/releases/.activate.lock` with `O_NOFOLLOW`."""
+    lock_path = Path(releases_dir) / ACTIVATE_LOCK_FILENAME
+    flags = os.O_CREAT | os.O_RDWR
+    if hasattr(os, 'O_NOFOLLOW'):
+        flags |= os.O_NOFOLLOW
+    fd = os.open(lock_path, flags, 0o600)
+    fh = os.fdopen(fd, 'a+')
+    try:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except Exception:
+        fh.close()
+        raise
+    return fh
 
 
 def query(*args, cwd=None, timeout=30):
@@ -37,6 +76,8 @@ def query(*args, cwd=None, timeout=30):
     if args[0] == 'git':
         env = dict(os.environ, GIT_TERMINAL_PROMPT='0', GIT_CONFIG_GLOBAL=os.devnull,
                    GIT_CONFIG_NOSYSTEM='1')
+    elif args[0] == 'launchctl':
+        check_launchctl_allowed()
     result = subprocess.run(args, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                             stderr=subprocess.DEVNULL, check=True, timeout=timeout, text=True)
     return result.stdout.strip()
@@ -61,37 +102,156 @@ def fetch(product, revision, source):
         raise RuntimeError('unexpected checkout')
 
 
-def link_binary(destination, binary, source):
-    alias = destination / binary
-    if alias != source:
-        alias.unlink(missing_ok=True)
-        alias.symlink_to(source.relative_to(destination))
-    dest_resolved = destination.resolve()
-    for directory in ('libexec', 'Contents/MacOS'):
-        folder = destination / directory
-        if folder.is_symlink() or folder.resolve() != dest_resolved / directory:
-            raise RuntimeError('unsupported linked installation directory')
-        if directory == 'libexec':
-            if folder.exists() and not folder.is_dir():
-                raise RuntimeError('unsupported linked installation directory')
-            folder.mkdir(mode=0o700, exist_ok=True)
-        target = folder / binary
-        if folder.is_dir() and (directory == 'libexec' or target.exists()):
-            target.unlink(missing_ok=True)
-            os.link(source, target)
+def _bin_path(release, name):
+    canonical = release / 'bin' / name
+    return canonical if canonical.is_file() else (release / name)
+
+
+def owo_bin_path(release):
+    return _bin_path(release, 'owo')
+
+
+def owod_bin_path(release):
+    return _bin_path(release, 'owod')
+
+
+def default_app_dirs(env=None):
+    mapping = os.environ if env is None else env
+    if 'OWO_APP_BUNDLE_DIRS' in mapping:
+        raw = mapping['OWO_APP_BUNDLE_DIRS'].strip()
+        if not raw:
+            return ()
+        dirs = [Path(p) for p in raw.split(os.pathsep) if p]
+    else:
+        dirs = [Path('/Applications'), Path.home() / 'Applications']
+    return tuple(d for d in dirs if d.is_dir() and not d.is_symlink())
+
+
+def canonical_socket_paths(root=None, env=None):
+    mapping = os.environ if env is None else env
+    candidates = set()
+    raw_sock = mapping.get('OWO_CTL_SOCK', '').strip()
+    if raw_sock:
+        candidates.add(Path(raw_sock))
+    raw_home = mapping.get('OWO_HOME', '').strip()
+    if raw_home:
+        candidates.add(Path(raw_home) / 'global' / 'run' / 'owod.sock')
+    else:
+        candidates.add(Path.home() / '.owo' / 'global' / 'run' / 'owod.sock')
+    if root is not None:
+        r = Path(root)
+        if r.name == 'releases' and r.parent.name == 'global':
+            candidates.add(r.parent / 'run' / 'owod.sock')
+    normalized = set()
+    for p in candidates:
+        s = str(p)
+        normalized.add(s)
+        if s.startswith(('/var/', '/tmp/')):
+            normalized.add('/private' + s)
+        elif s.startswith(('/private/var/', '/private/tmp/')):
+            normalized.add(s[len('/private'):])
+        try:
+            normalized.add(str(p.resolve()))
+        except (OSError, RuntimeError):
+            pass
+    return normalized
+
+
+def _is_canonical_socket(sock_arg, root=None, env=None):
+    if not sock_arg or sock_arg.startswith('-'):
+        return False
+    allowed = canonical_socket_paths(root=root, env=env)
+    if sock_arg in allowed:
+        return True
+    try:
+        return str(Path(sock_arg).resolve()) in allowed
+    except (OSError, RuntimeError):
+        return False
+
+
+def _validate_socket_flags(flags, binary, root=None, env=None):
+    if binary == 'owod':
+        return
+    idx = 0
+    while idx < len(flags):
+        tok = flags[idx]
+        if tok == '--socket':
+            if idx + 1 >= len(flags) or not _is_canonical_socket(flags[idx + 1], root=root, env=env):
+                raise RuntimeError('custom socket in use')
+            idx += 2
+            continue
+        if tok.startswith('--socket='):
+            val = tok.split('=', 1)[1]
+            if not _is_canonical_socket(val, root=root, env=env):
+                raise RuntimeError('custom socket in use')
+        idx += 1
+
+
+def next_chronological_release_id(root, sha_hint=''):
+    ts = datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')
+    hex_chars = re.sub(r'[^0-9a-f]', '', (sha_hint or '').lower())[:12]
+    sha12 = hex_chars.ljust(12, '0') if hex_chars else '0' * 12
+    prefix = f'{ts}-'
+    max_seq = 0
+    for entry in root.iterdir():
+        if entry.name.startswith(prefix):
+            seq_part = entry.name[len(prefix):].split('-', 1)[0]
+            if seq_part.isdigit():
+                max_seq = max(max_seq, int(seq_part))
+    seq = max_seq + 1
+    while True:
+        candidate = f'{ts}-{seq:04d}-{sha12}'
+        if not (root / candidate).exists():
+            return candidate
+        seq += 1
+
+
+def read_release_metadata(release_dir):
+    path = release_dir / RELEASE_METADATA_FILENAME
+    if not path.is_file() or path.is_symlink():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding='utf-8'))
+        return data if isinstance(data, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def write_release_metadata(release_dir, data):
+    path = release_dir / RELEASE_METADATA_FILENAME
+    if path.is_symlink():
+        raise RuntimeError('refusing symlink release.json')
+    fd, tmp_name = tempfile.mkstemp(prefix='.release.json.', dir=release_dir)
+    tmp_path = Path(tmp_name)
+    try:
+        os.chmod(tmp_path, 0o600)
+        with os.fdopen(fd, 'w', encoding='utf-8') as fh:
+            json.dump(data, fh, indent=2, sort_keys=True)
+            fh.write('\n')
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, path)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def _ensure_safe_dir(base, parts):
+    base_resolved = base.resolve()
+    cur = base
+    for part in parts:
+        cur = cur / part
+        if cur.is_symlink() or cur.resolve() != base_resolved / cur.relative_to(base):
+            raise RuntimeError('unsupported linked directory')
+        if cur.exists() and not cur.is_dir():
+            raise RuntimeError('unsupported directory')
+        cur.mkdir(mode=0o700, exist_ok=True)
+    return cur
 
 
 def stage_manifests(source, destination):
     """Overwrite Core component manifests from the freshly fetched source tree."""
-    dest_resolved = destination.resolve()
-    components_dir = destination
-    for part in ('share', 'owo', 'components'):
-        components_dir = components_dir / part
-        if components_dir.is_symlink() or components_dir.resolve() != dest_resolved / components_dir.relative_to(destination):
-            raise RuntimeError('unsupported linked component manifest directory')
-        if components_dir.exists() and not components_dir.is_dir():
-            raise RuntimeError('unsupported component manifest directory')
-        components_dir.mkdir(mode=0o700, exist_ok=True)
+    components_dir = _ensure_safe_dir(destination, ('share', 'owo', 'components'))
     manifests = sorted((source / 'crates').glob('*/owo-component.json'))
     if not manifests:
         raise RuntimeError('missing workspace component manifests')
@@ -108,19 +268,6 @@ def stage_manifests(source, destination):
         target.unlink(missing_ok=True)
         shutil.copyfile(manifest_path, target)
         target.chmod(0o600)
-
-
-def _ensure_safe_dir(base, parts):
-    base_resolved = base.resolve()
-    cur = base
-    for part in parts:
-        cur = cur / part
-        if cur.is_symlink() or cur.resolve() != base_resolved / cur.relative_to(base):
-            raise RuntimeError('unsupported linked pack directory')
-        if cur.exists() and not cur.is_dir():
-            raise RuntimeError('unsupported pack directory')
-        cur.mkdir(mode=0o700, exist_ok=True)
-    return cur
 
 
 def _copy_pack_tree(src, dst):
@@ -203,96 +350,186 @@ def sync_live_packs(release_dir, owo_home):
                 _copy_pack_tree(entry, live_buddies / entry.name)
 
 
+def _build_log_path(source):
+    persisted = os.environ.get('OWO_UPDATER_LOG_FILE', '').strip()
+    if persisted:
+        return Path(persisted)
+    return source.parent / 'build.log'
+
+
 def stage(product, source, destination):
-    """Build entirely inside the disposable checkout and private release copy."""
+    """Build inside the disposable checkout and stage canonical layout + .staged-apps/."""
+    identity = resolve_identity()
+    log_path = _build_log_path(source)
+
     def run(*args):
-        with (source.parent / 'build.log').open('ab') as log:
-            subprocess.run(args, cwd=source, env=dict(os.environ, OWO_CODESIGN_IDENTITY=IDENTITY,
-                           CARGO_TARGET_DIR=str(source / 'target')), timeout=1200, check=True,
+        env = dict(os.environ, CARGO_TARGET_DIR=str(source / 'target'))
+        if identity:
+            env['OWO_CODESIGN_IDENTITY'] = identity
+        with log_path.open('ab') as log:
+            subprocess.run(args, cwd=source, env=env, timeout=1200, check=True,
                            stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
 
-    def sign(path):
-        run('codesign', '--force', '--timestamp=none', '--sign', IDENTITY, path)
-        run('codesign', '--verify', '--deep', '--strict', path)
+    def sign_binary(path):
+        helper = source / 'scripts' / 'codesign-owo.sh'
+        if helper.is_file():
+            cmd = ['bash', str(helper)]
+            if identity:
+                cmd.extend(['--identity', identity])
+            cmd.extend(['--', str(path)])
+            run(*cmd)
+        else:
+            sign_id = identity or 'Apple Development'
+            run('codesign', '--force', '--sign', sign_id, '--options', 'runtime',
+                '--timestamp=none', '--preserve-metadata=entitlements', str(path))
+            run('codesign', '--verify', '--deep', '--strict', str(path))
 
+    staged_apps_dir = _ensure_safe_dir(destination, (STAGED_APPS_DIRNAME,))
     app_names = CORE_APPS if product == 'core' else (APPS[product],)
     for app_name in app_names:
-        app = destination / app_name
-        if app.exists():
-            if (app / 'Contents/Library/SystemExtensions').exists():
+        # Fail fast before running expensive cargo/swift builds if any canonical or staged copy
+        # holds a macOS SystemExtension (e.g., Speak Camera Extension).
+        for installed_dir in default_app_dirs():
+            if (installed_dir / app_name / 'Contents/Library/SystemExtensions').exists():
                 raise RuntimeError('development builds cannot replace a system extension')
-            shutil.rmtree(app)
+        for container in (destination, staged_apps_dir):
+            app = container / app_name
+            if app.exists():
+                if (app / 'Contents/Library/SystemExtensions').exists():
+                    raise RuntimeError('development builds cannot replace a system extension')
+                shutil.rmtree(app)
+
+    bundle_version = f'2.0.0.{int(time.time())}'
 
     if product == 'core':
         if (source / 'scripts/fetch-libghostty-vt.sh').is_file():
             run('bash', 'scripts/fetch-libghostty-vt.sh')
         run('cargo', 'build', '--workspace', '--locked', '--release', '--bins')
-        for path in (source / 'target/release').iterdir():
-            if path.is_file() and os.access(path, os.X_OK) and re.fullmatch('owo[a-z0-9-]*', path.name):
-                target = destination / path.name
-                target.unlink(missing_ok=True)
-                shutil.copyfile(path, target)
-                target.chmod(0o700)
-                sign(target)
-                link_binary(destination, path.name, target)
-        for name in ('owo', 'owod', 'owo-updater', 'owo-mux', 'owo-ptyd', 'owo-buddy-app'):
+        for name in CORE_REQUIRED_BINS:
             if not os.access(source / 'target/release' / name, os.X_OK):
                 raise RuntimeError('missing core executable')
+
+        bin_dir = _ensure_safe_dir(destination, ('bin',))
+        libexec_dir = _ensure_safe_dir(destination, ('libexec',))
+
+        # Remove any legacy root-level daemon dupes & GUI binaries from libexec/ inherited via copytree.
+        for gui_bin in GUI_BINARIES:
+            (destination / gui_bin).unlink(missing_ok=True)
+            (libexec_dir / gui_bin).unlink(missing_ok=True)
+
+        for path in sorted((source / 'target/release').iterdir()):
+            if not (path.is_file() and os.access(path, os.X_OK) and re.fullmatch('owo[a-z0-9-]*', path.name)):
+                continue
+            if path.name in GUI_BINARIES:
+                # GUI binaries live strictly inside their signed .app bundles (never libexec/ or root).
+                continue
+            target_dir = bin_dir if path.name in BIN_DIR_BINARIES else libexec_dir
+            target = target_dir / path.name
+            target.unlink(missing_ok=True)
+            shutil.copyfile(path, target)
+            target.chmod(0o700)
+            sign_binary(target)
+            legacy_root = destination / path.name
+            if legacy_root != target:
+                legacy_root.unlink(missing_ok=True)
+
         for name in ('cutting-edge-worker.sh', 'cutting_edge.py'):
-            target = destination / name
+            target = libexec_dir / name
             target.unlink(missing_ok=True)
             shutil.copyfile(source / 'scripts' / name, target)
             target.chmod(0o700)
+            (destination / name).unlink(missing_ok=True)
+
         stage_manifests(source, destination)
         stage_packs(source, destination)
-        run('bash', 'scripts/package-mux-app.sh', '--binary', destination / 'owo-mux', '--out', destination)
-        sign(destination / 'OwO Mux.app')
-        run('bash', 'scripts/package-buddy-app.sh', '--no-sign', '--binary', destination / 'owo-buddy-app', '--out', destination)
-        sign(destination / 'OwO Buddy.app')
+
+        run('bash', 'scripts/package-mux-app.sh', '--sign', '--bundle-version', bundle_version,
+            '--binary', source / 'target/release/owo-mux', '--out', staged_apps_dir)
+        run('bash', 'scripts/package-buddy-app.sh', '--sign', '--bundle-version', bundle_version,
+            '--binary', source / 'target/release/owo-buddy-app', '--out', staged_apps_dir)
         return
 
-    app = destination / APPS[product]
+    app = staged_apps_dir / APPS[product]
     binary = PRODUCTS[product]
     targets = [binary] + (['owo-core-xpc'] if product == 'speak' else [])
     for name in targets:
         run('swift', 'build', '-c', 'release', '--product', name)
-    run('bash', 'scripts/bundle-app.sh', *(source / '.build/release' / name for name in targets), destination)
-    if product == 'macros':
-        sign(app)
-    else:
-        run('codesign', '--verify', '--deep', '--strict', app)
-    link_binary(destination, binary, app / 'Contents/MacOS' / binary)
+    run('bash', 'scripts/bundle-app.sh', *(source / '.build/release' / name for name in targets), staged_apps_dir)
+    # Both owo-speak and owo-macros (since owo-macros#36/#38) sign inside scripts/bundle-app.sh
+    # with Hardened Runtime, unified Dev<->Prod DR, and entitlements; never re-sign and strip them.
+    run('codesign', '--verify', '--deep', '--strict', app)
+    (destination / binary).unlink(missing_ok=True)
+    (destination / 'libexec' / binary).unlink(missing_ok=True)
 
 
-# The independent PTY host owns live child processes. Never signal it. It reconnects
-# when the hub returns and uses the newly staged binary at its next normal start.
-CORE_SERVICES = {'owod': None, 'owo-authd': 'auth', 'owo-stats': 'stats',
-                 'owo-hw-broker': 'hw', 'owo-buddyd': 'buddy',
-                 'owo-buddy-app': None, 'owo-mux': 'mux'}
-LAUNCHD_LABELS = {'owod': 'dev.owo.owod', 'owo-authd': 'dev.owo.authd',
-                  'owo-stats': 'dev.owo.stats', 'owo-hw-broker': 'dev.owo.hw-broker',
-                  'owo-buddyd': 'dev.owo.buddyd'}
+CORE_SERVICES = {
+    'owod': None,
+    'owo-authd': 'auth',
+    'owo-stats': 'stats',
+    'owo-hw-broker': 'hw',
+    'owo-buddyd': 'buddy',
+    'owo-buddy-app': None,
+    'owo-mux': 'mux',
+}
+LAUNCHD_LABELS = {
+    'owod': 'dev.owo.owod',
+    'owo-authd': 'dev.owo.authd',
+    'owo-stats': 'dev.owo.stats',
+    'owo-hw-broker': 'dev.owo.hw-broker',
+    'owo-buddyd': 'dev.owo.buddyd',
+    'owo-ptyd': 'dev.owo.ptyd',
+}
 
 
-def running(root, services):
-    """Limit process ownership to exact release paths for this user and installation."""
+def running(root, services, app_dirs=None):
+    """Track managed processes across both releases/ and canonical /Applications/ (~Applications/)."""
     matches = {}
+    root_resolved = Path(root).resolve()
+    resolved_app_dirs = []
+    for d in (default_app_dirs() if app_dirs is None else app_dirs):
+        try:
+            resolved_app_dirs.append((Path(d), Path(d).resolve()))
+        except OSError:
+            continue
+
     for line in query('ps', '-ww', '-U', str(os.getuid()), '-o', 'pid=,comm=').splitlines():
-        pid, path = line.strip().split(None, 1)
+        parts = line.strip().split(None, 1)
+        if len(parts) != 2:
+            continue
+        pid, path = parts
         exe = Path(path)
         binary = exe.name
-        if root not in exe.parents and exe.is_absolute() and str(exe).startswith(('/var/', '/tmp/')):
-            exe = Path('/private' + path)
-        if binary not in services or root not in exe.parents:
+        if binary not in services:
             continue
-        release, *parts = exe.relative_to(root).parts
-        if not release or release in ('.', '..'):
-            continue
-        relative = '/'.join(parts)
-        allowed = {binary, 'libexec/' + binary}
-        if binary in BINARY_APPS:
-            allowed.add(f'{BINARY_APPS[binary]}/Contents/MacOS/{binary}')
-        if relative not in allowed:
+        norm_exe = exe
+        if root not in norm_exe.parents and norm_exe.is_absolute() and str(norm_exe).startswith(('/var/', '/tmp/')):
+            norm_exe = Path('/private' + path)
+
+        relative = None
+        if root in norm_exe.parents or root_resolved in norm_exe.parents:
+            base = root if root in norm_exe.parents else root_resolved
+            release, *rel_parts = norm_exe.relative_to(base).parts
+            if not release or release in ('.', '..'):
+                continue
+            cand = '/'.join(rel_parts)
+            allowed = {binary, 'bin/' + binary, 'libexec/' + binary}
+            if binary in BINARY_APPS:
+                allowed.add(f'{BINARY_APPS[binary]}/Contents/MacOS/{binary}')
+            if cand in allowed:
+                relative = cand
+        elif binary in BINARY_APPS:
+            expected_rel = f'{BINARY_APPS[binary]}/Contents/MacOS/{binary}'
+            for raw_dir, res_dir in resolved_app_dirs:
+                for base in (raw_dir, res_dir):
+                    if base in norm_exe.parents:
+                        cand = '/'.join(norm_exe.relative_to(base).parts)
+                        if cand == expected_rel:
+                            relative = str(exe)
+                            break
+                if relative is not None:
+                    break
+
+        if relative is None:
             continue
         if binary in matches:
             raise RuntimeError('ambiguous running installation')
@@ -300,8 +537,7 @@ def running(root, services):
         if not (args == path or args.startswith(path + ' ')):
             raise RuntimeError('unrecognized process arguments')
         flags = args[len(path):].split()
-        if '--socket' in flags and binary != 'owod':
-            raise RuntimeError('custom socket in use')
+        _validate_socket_flags(flags, binary, root=root)
         matches[binary] = (int(pid), Path(path), relative, flags)
     return matches
 
@@ -443,6 +679,7 @@ def _open_command(bundle, flags):
 def start(exe, flags):
     bundle = app_bundle(exe)
     if bundle is not None:
+        check_app_launch_allowed()
         before = _pids_for_exe(exe)
         subprocess.run(_open_command(bundle, flags), cwd=Path.home(),
                        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
@@ -460,21 +697,68 @@ def start(exe, flags):
 
 
 def control(release, *args):
-    result = json.loads(query(release / 'owo', *args, timeout=5))
+    result = json.loads(query(owo_bin_path(release), *args, timeout=5))
     if not isinstance(result, dict):
         raise RuntimeError('unexpected Control response')
     return result
 
 
-def ready(release, required):
+def probe_hub_identity(release):
+    """Best-effort `(hub_pid, hub_epoch)` probe via `owo activate --probe-hub`."""
+    try:
+        resp = control(release, 'activate', '--probe-hub')
+    except ERRORS:
+        return None
+    if not isinstance(resp, dict) or not resp.get('healthy'):
+        return None
+    hub_pid = resp.get('hub_pid')
+    hub_epoch = resp.get('hub_epoch')
+    if hub_pid is None and hub_epoch is None:
+        return None
+    return (hub_pid, hub_epoch)
+
+
+def _hub_identity_changed(pre_identity, post_identity):
+    if pre_identity is None:
+        return True
+    if post_identity is None:
+        return False
+    pre_pid, pre_epoch = pre_identity
+    post_pid, post_epoch = post_identity
+    if pre_pid is not None and (post_pid is None or post_pid == pre_pid):
+        return False
+    if pre_epoch is not None and (post_epoch is None or post_epoch == pre_epoch):
+        return False
+    return True
+
+
+def _ptyd_has_zero_live_sessions(release):
+    try:
+        resp = control(release, 'ptyd', 'session_list')
+    except ERRORS:
+        return False
+    sessions = resp.get('sessions') if isinstance(resp, dict) else None
+    if not isinstance(sessions, list):
+        return False
+    return all(isinstance(s, dict) and s.get('live') is False for s in sessions)
+
+
+def ready(release, required, previous_hub_identity=None):
     for _ in range(40):
         try:
+            if previous_hub_identity is not None:
+                post_identity = probe_hub_identity(release)
+                if not _hub_identity_changed(previous_hub_identity, post_identity):
+                    time.sleep(.25)
+                    continue
             online = {s['service_id'] for s in control(release, '--discover')['services']}
             if required <= online:
                 return
         except ERRORS:
             pass  # transient disconnect during planned hub handoff
         time.sleep(.25)
+    if previous_hub_identity is not None:
+        raise RuntimeError('hub did not restart with new (hub_pid, hub_epoch) or services offline')
     raise RuntimeError('services did not register after restart')
 
 
@@ -485,8 +769,107 @@ def switch(current, target):
         os.replace(link, current)
 
 
-def restart(product, old, new):
-    services = CORE_SERVICES if product == 'core' else {PRODUCTS[product]: product}
+def swap_staged_apps(release, old_release=None, apps_dir=None):
+    """Atomically swap every staged `.app` via native `owo activate --swap-app`, rolling back partial swaps on error."""
+    staged_dir = release / STAGED_APPS_DIRNAME
+    if not staged_dir.is_dir():
+        return {}
+    archive_dir = release / APPS_ARCHIVE_DIRNAME
+    swapped = {}
+    owo = owo_bin_path(release)
+    try:
+        for app_path in sorted(staged_dir.iterdir()):
+            if not (app_path.is_dir() and not app_path.is_symlink() and app_path.name.endswith('.app')):
+                continue
+            cmd = [
+                str(owo), 'activate', '--swap-app', str(app_path),
+                '--name', app_path.name,
+                '--archive-dir', str(archive_dir),
+                '--lock-held',
+            ]
+            if old_release is not None and (old_release / app_path.name).is_dir():
+                cmd.extend(['--unregister', str(old_release / app_path.name)])
+            if apps_dir is not None:
+                cmd.extend(['--apps-dir', str(apps_dir)])
+            out = json.loads(query(*cmd, timeout=60))
+            entries = out.get('swapped_apps') or []
+            if entries:
+                swapped[app_path.name] = entries[0]
+    except ERRORS:
+        if swapped:
+            try:
+                restore_archived_apps(release, swapped)
+            except ERRORS:
+                pass
+        raise
+    shutil.rmtree(staged_dir, ignore_errors=True)
+    return swapped
+
+
+def restore_archived_apps(release, swapped_apps):
+    """Restore previously archived non-.app backups (or remove freshly created bundles) on rollback."""
+    if not swapped_apps:
+        return
+    owo = owo_bin_path(release)
+    for app_name, info in reversed(list(swapped_apps.items())):
+        if not isinstance(info, dict):
+            continue
+        canonical_raw = info.get('canonical_path')
+        archive_raw = info.get('archive_path')
+        if archive_raw and canonical_raw:
+            archive_path = Path(archive_raw)
+            if archive_path.is_dir():
+                apps_dir = Path(canonical_raw).parent
+                # Pass archive_path directly with --name (swap_app_bundle validates --name, not source suffix).
+                query(
+                    str(owo), 'activate', '--swap-app', str(archive_path),
+                    '--name', app_name,
+                    '--apps-dir', str(apps_dir),
+                    '--no-dr-check',
+                    '--lock-held',
+                    timeout=60,
+                )
+        elif info.get('swapped_existing') is False and canonical_raw:
+            canonical_path = Path(canonical_raw)
+            if canonical_path.is_dir() and not canonical_path.is_symlink():
+                shutil.rmtree(canonical_path, ignore_errors=True)
+
+
+def _resolve_target_exe(new, binary, relative, swapped_apps=None):
+    if swapped_apps and binary in BINARY_APPS:
+        info = swapped_apps.get(BINARY_APPS[binary])
+        if isinstance(info, dict) and info.get('canonical_path'):
+            return Path(info['canonical_path']) / 'Contents' / 'MacOS' / binary
+    rel_path = Path(relative)
+    if rel_path.is_absolute():
+        return rel_path
+    candidate = new / rel_path
+    if candidate.exists():
+        return candidate
+    if binary in BIN_DIR_BINARIES and (new / 'bin' / binary).exists():
+        return new / 'bin' / binary
+    if binary not in GUI_BINARIES and (new / 'libexec' / binary).exists():
+        return new / 'libexec' / binary
+    return candidate
+
+
+def _check_launchd_program_exists_in_new(stdout, releases_root, new_release, binary):
+    """Fail closed before swapping if a launchd plist points at a legacy root path absent from `new`."""
+    current_prefix = f'{releases_root}/current/'
+    for line in stdout.splitlines():
+        stripped = line.strip()
+        if stripped.startswith('program = '):
+            prog = stripped[len('program = '):].strip()
+            if prog.startswith(current_prefix):
+                rel = prog[len(current_prefix):]
+                # Only reject when `new` actually has canonical layout populated (non-empty) and
+                # lacks `rel` (keeps minimal test fixtures without copied binaries unaffected).
+                if (new_release / 'bin').is_dir() and not (new_release / rel).exists():
+                    raise RuntimeError(f'legacy LaunchAgent path for {binary}; run owo daemon install')
+
+
+def restart(product, old, new, swapped_apps=None):
+    services = dict(CORE_SERVICES) if product == 'core' else {PRODUCTS[product]: product}
     active = running(old.parent, services)
     required = {services[name] for name in active if services[name]}
     if product == 'core' and 'owod' not in active:
@@ -496,69 +879,137 @@ def restart(product, old, new):
         online = {s['service_id'] for s in control(old, '--discover')['services']}
     if (product == 'speak' and active) or 'speak' in online:
         status = control(old, 'speak', 'status')
-        if status.get('state') != 'idle' or status.get('active_meeting_id'):
+        if status.get('state') not in ('idle', 'error') or status.get('active_meeting_id'):
             raise RuntimeError('Speak is busy')
     if (product == 'macros' and active) or 'macros' in online:
         if control(old, 'macros', 'status').get('capturing') is not False:
             raise RuntimeError('Macros is capturing')
+
+    # Auto-restart owo-ptyd only when strictly 0 live PTY sessions exist.
+    if product == 'core' and 'ptyd' in online and _ptyd_has_zero_live_sessions(old):
+        ptyd_active = running(old.parent, {'owo-ptyd': 'ptyd'})
+        if 'owo-ptyd' in ptyd_active:
+            services['owo-ptyd'] = 'ptyd'
+            active['owo-ptyd'] = ptyd_active['owo-ptyd']
+            required.add('ptyd')
+
     if 'owo-buddy-app' in active and 'buddy' in online:
         required.add('buddy')
     if 'owod' in active:
         required.update(online & {'speak', 'macros', 'ptyd'})
+
+    # Probe with `new`'s `owo` binary first so first-time upgrades from pre-#383 still verify
+    # `(hub_pid, hub_epoch)` continuity.
+    pre_hub_identity = None
+    if 'owod' in active:
+        pre_hub_identity = probe_hub_identity(new) if owo_bin_path(new).is_file() else probe_hub_identity(old)
+        if pre_hub_identity is None:
+            pre_hub_identity = probe_hub_identity(old)
+
     managed = {}
-    for binary, label_name in LAUNCHD_LABELS.items():
-        if binary not in active:
-            continue
-        target = f'gui/{os.getuid()}/{label_name}'
-        result = subprocess.run(['launchctl', 'print', target], text=True, capture_output=True, timeout=5)
-        if result.returncode == 0:
-            if f'pid = {active[binary][0]}\n' not in result.stdout:
-                if binary == 'owod':
-                    raise RuntimeError('different launchd hub')
-                if 'program = ' in result.stdout and str(old.parent) not in result.stdout:
-                    continue
-                raise RuntimeError(f'different launchd {binary}')
-            managed[binary] = target
+    launchctl_env = os.environ.get('OWO_LAUNCHCTL', '')
+    if launchctl_env and launchctl_env != 'forbid':
+        check_launchctl_allowed()
+    if launchctl_env != 'forbid':
+        for binary, label_name in LAUNCHD_LABELS.items():
+            if binary not in active:
+                continue
+            target = f'gui/{os.getuid()}/{label_name}'
+            result = subprocess.run(['launchctl', 'print', target], text=True, capture_output=True, timeout=5)
+            if result.returncode == 0:
+                if f'pid = {active[binary][0]}\n' not in result.stdout:
+                    if binary == 'owod':
+                        raise RuntimeError('different launchd hub')
+                    if 'program = ' in result.stdout and str(old.parent) not in result.stdout:
+                        continue
+                    raise RuntimeError(f'different launchd {binary}')
+                _check_launchd_program_exists_in_new(result.stdout, old.parent, new, binary)
+                managed[binary] = target
 
     current = old.parent / 'current'
     if current.resolve() != old:
         raise RuntimeError('installation changed during build')
-    switch(current, new)
+
+    # Perform canonical `.app` swap ONLY AFTER all preflight checks pass and old unmanaged
+    # processes are stopped, so busy sessions are never mutated underneath running apps.
     stopped = []
     started = []
     kicked = []
+    swapped_this_pass = {}
+    switched = False
     try:
-        for binary in reversed(services):
+        for binary in reversed(list(services)):
             if binary in active and binary not in managed:
                 pid, exe, _, _ = active[binary]
                 stop(pid, exe)
                 stopped.append(binary)
+
+        if swapped_apps is None and (new / STAGED_APPS_DIRNAME).is_dir():
+            swapped_this_pass = swap_staged_apps(new, old_release=old)
+            swapped_apps = swapped_this_pass
+            meta = read_release_metadata(new)
+            if meta is not None and swapped_this_pass:
+                apps_map = dict(meta.get('apps') or {})
+                apps_map.update(swapped_this_pass)
+                meta['apps'] = apps_map
+                write_release_metadata(new, meta)
+        elif swapped_apps is None:
+            meta = read_release_metadata(new)
+            if meta and isinstance(meta.get('apps'), dict):
+                swapped_apps = meta['apps']
+
+        switch(current, new)
+        switched = True
+
         if 'owod' in managed:
             query('launchctl', 'kickstart', '-k', managed['owod'])
             kicked.append('owod')
         if 'owod' in active:
             if 'owod' not in managed:
-                started.append(start(new / active['owod'][2], active['owod'][3]))
-            ready(new, online & {'ptyd', 'speak', 'macros'})
-        for binary in services:
-            if binary == 'owod':
-                continue
+                _, _, relative, flags = active['owod']
+                started.append(start(_resolve_target_exe(new, 'owod', relative, swapped_apps), flags))
+            ready(new, online & {'ptyd', 'speak', 'macros'} - ({'ptyd'} if 'owo-ptyd' in active else set()),
+                  previous_hub_identity=pre_hub_identity)
+
+        # Start non-GUI daemons before GUI apps so buddy is registered before OwO Buddy.app opens.
+        non_gui = [b for b in services if b != 'owod' and b not in GUI_BINARIES]
+        gui_apps = [b for b in services if b in GUI_BINARIES]
+        for binary in non_gui:
             if binary in managed:
                 query('launchctl', 'kickstart', '-k', managed[binary])
                 kicked.append(binary)
             elif binary in stopped:
                 _, _, relative, flags = active[binary]
-                started.append(start(new / relative, flags))
+                started.append(start(_resolve_target_exe(new, binary, relative, swapped_apps), flags))
+
+        if 'owo-buddy-app' in active and ('buddy' in required or 'owo-buddyd' in active or 'buddy' in online):
+            ready(new, {'buddy'})
+
+        for binary in gui_apps:
+            if binary in managed:
+                query('launchctl', 'kickstart', '-k', managed[binary])
+                kicked.append(binary)
+            elif binary in stopped:
+                _, _, relative, flags = active[binary]
+                started.append(start(_resolve_target_exe(new, binary, relative, swapped_apps), flags))
+
         if active:
             ready(new, required)
             if any(proc.poll() is not None for proc in started):
                 raise RuntimeError('updated service exited')
     except ERRORS:
-        switch(current, old)
+        if switched:
+            switch(current, old)
         for child in reversed(started):
             if child.poll() is None:
                 child.terminate()
                 child.wait(timeout=10)
+        # Restore archived `.app` bundles STRICTLY BEFORE relaunching previous GUI apps.
+        if swapped_this_pass:
+            try:
+                restore_archived_apps(new, swapped_this_pass)
+            except ERRORS:
+                pass
         if 'owod' in kicked:
             query('launchctl', 'kickstart', '-k', managed['owod'])
         if 'owod' in stopped:
@@ -572,27 +1023,71 @@ def restart(product, old, new):
             elif binary in stopped:
                 _, exe, _, flags = active[binary]
                 start(exe, flags)
-        ready(old, required)
+        if stopped or kicked:
+            ready(old, required)
         raise
 
 
+def _normalize_proc_path(raw):
+    if raw.startswith(('/var/', '/tmp/')):
+        return Path('/private' + raw)
+    return Path(raw)
+
+
 def prune(root):
-    # Only directories with a matching successful update receipt belong to us.
+    """Prune old cutting-edge releases (keeping 3 newest previous plus any active paths)."""
     current = (root / 'current').resolve(strict=True)
     owned = []
-    for directory in root.glob('edge-*'):
-        match = re.fullmatch(r'edge-(core|speak|macros)-([0-9a-f]{12})-[a-z0-9_]{8}', directory.name)
-        if not match or directory.is_symlink() or directory == current:
+    for directory in root.iterdir():
+        if directory.is_symlink() or not directory.is_dir() or directory == current or directory.name.startswith('.'):
             continue
-        receipt = directory / ('.cutting-edge-' + match[1])
-        if receipt.is_file() and re.fullmatch(match[2] + r'[a-f0-9]{28}', receipt.read_text().strip()):
+        meta = read_release_metadata(directory)
+        if meta is not None and meta.get('source') == 'cutting-edge':
             owned.append(directory)
+            continue
+        match = re.fullmatch(r'edge-(core|speak|macros)-([0-9a-f]{12})-[a-z0-9_]{8}', directory.name)
+        if match:
+            receipt = directory / ('.cutting-edge-' + match[1])
+            if receipt.is_file() and re.fullmatch(match[2] + r'[a-f0-9]{28}', receipt.read_text().strip()):
+                owned.append(directory)
     if len(owned) <= 3:
         return
-    processes = query('ps', '-ww', '-U', str(os.getuid()), '-o', 'comm=').splitlines()
-    for candidate in sorted(owned, key=lambda d: d.stat().st_mtime_ns, reverse=True)[3:]:
-        if not any(candidate in Path(exe).parents for exe in processes):
+    proc_paths = [_normalize_proc_path(exe) for exe in query('ps', '-ww', '-U', str(os.getuid()), '-o', 'comm=').splitlines()]
+    for candidate in sorted(owned, key=lambda d: (d.stat().st_mtime_ns, d.name), reverse=True)[3:]:
+        cand_resolved = candidate.resolve()
+        if not any(candidate in p.parents or cand_resolved in p.parents for p in proc_paths):
             shutil.rmtree(candidate)
+
+
+def _installed_commits_from_release(release_dir):
+    commits = {}
+    meta = read_release_metadata(release_dir)
+    if meta and isinstance(meta.get('commits'), dict):
+        for k, v in meta['commits'].items():
+            if isinstance(v, str) and re.fullmatch(r'[0-9a-fA-F]{40}', v):
+                commits[k] = v.lower()
+    for prod in PRODUCTS:
+        if prod in commits:
+            continue
+        receipt = release_dir / f'.cutting-edge-{prod}'
+        if receipt.is_file() and not receipt.is_symlink():
+            val = receipt.read_text(encoding='utf-8').strip()
+            if re.fullmatch(r'[0-9a-fA-F]{40}', val):
+                commits[prod] = val.lower()
+    return commits
+
+
+def _product_installed(release_dir, product, binary):
+    if product == 'core':
+        return owod_bin_path(release_dir).is_file()
+    if (release_dir / binary).is_file() or (release_dir / 'libexec' / binary).is_file():
+        return True
+    if (release_dir / APPS[product]).is_dir():
+        return True
+    meta = read_release_metadata(release_dir)
+    if meta and isinstance(meta.get('apps'), dict) and APPS[product] in meta['apps']:
+        return True
+    return any((d / APPS[product]).is_dir() for d in default_app_dirs())
 
 
 def update(root):
@@ -600,17 +1095,18 @@ def update(root):
     ok = True
     for product, binary in PRODUCTS.items():
         old = current.resolve(strict=True)
-        if not current.is_symlink() or old.parent != root or not (old / 'owod').is_file():
+        if not current.is_symlink() or old.parent != root or not owod_bin_path(old).is_file():
             raise RuntimeError('expected a managed development release')
-        if not (old / binary).is_file() and not (old / APPS[product]).is_dir():
+        if not _product_installed(old, product, binary):
             print(product, 'not installed')
             continue
         phase = 'checking GitHub'
         candidate = None
         try:
             revision = head(product)
+            commits = _installed_commits_from_release(old)
             marker = f'.cutting-edge-{product}'
-            if (old / marker).is_file() and (old / marker).read_text().strip() == revision:
+            if commits.get(product) == revision:
                 print(product, 'unchanged', revision[:12])
                 continue
             with tempfile.TemporaryDirectory(dir=root) as tmp:
@@ -618,10 +1114,26 @@ def update(root):
                 phase = 'fetching revision'
                 fetch(product, revision, source)
                 phase = 'building and signing'
-                candidate = Path(tempfile.mkdtemp(prefix=f'edge-{product}-{revision[:12]}-', dir=root))
-                shutil.copytree(old, candidate, symlinks=True, dirs_exist_ok=True)
+                rel_id = next_chronological_release_id(root, revision)
+                candidate = root / rel_id
+                candidate.mkdir(mode=0o700)
+                shutil.copytree(old, candidate, symlinks=True, dirs_exist_ok=True,
+                                ignore=shutil.ignore_patterns(APPS_ARCHIVE_DIRNAME, STAGED_APPS_DIRNAME))
                 stage(product, source, candidate)
                 (candidate / marker).unlink(missing_ok=True)
+
+            next_commits = dict(commits)
+            next_commits[product] = revision
+            old_meta = read_release_metadata(old) or {}
+            write_release_metadata(candidate, {
+                'schema_version': 1,
+                'release_id': candidate.name,
+                'created_unix_ms': int(time.time() * 1000),
+                'source': 'cutting-edge',
+                'previous_release_id': old.name,
+                'commits': next_commits,
+                'apps': dict(old_meta.get('apps') or {}),
+            })
 
             phase = 'activating'
             restart(product, old, candidate)
@@ -629,14 +1141,14 @@ def update(root):
                 phase = 'syncing runtime packs'
                 sync_live_packs(candidate, root.parent.parent)
             phase = 'recording verified revision'
-            (candidate / marker).write_text(revision + '\n')
+            (candidate / marker).write_text(revision + '\n', encoding='utf-8')
             print(product, 'updated', revision[:12])
         except ERRORS as error:
             ok = False
             if candidate and candidate != current.resolve():
                 if (phase != 'activating' or str(candidate) not in
                         query('ps', '-ww', '-U', str(os.getuid()), '-o', 'comm=')):
-                    shutil.rmtree(candidate)
+                    shutil.rmtree(candidate, ignore_errors=True)
             # Never send compiler output, git messages or environment values to Control.
             reason = str(error) if isinstance(error, RuntimeError) else type(error).__name__
             print(product, 'failed', phase, reason)
@@ -653,8 +1165,7 @@ if __name__ == '__main__':
     try:
         home = Path(os.environ.get('OWO_HOME') or (Path.home() / '.owo'))
         releases = (home / 'global/releases').resolve(strict=True)
-        with (releases / '.cutting-edge.lock').open('a') as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with open_activate_lock(releases):
             success = update(releases)
     except ERRORS as failure:
         sys.exit(f'Check the development installation ({type(failure).__name__}).')

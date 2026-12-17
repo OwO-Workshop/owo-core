@@ -44,6 +44,7 @@ use crate::rpc_client::{
 
 /// Local bootstrap commands allowed before dialing `owod.sock` (safe even when `owod` is offline).
 pub const LOCAL_BOOTSTRAP_COMMANDS: &[&str] = &[
+    "activate",
     "daemon",
     "doctor",
     "update",
@@ -301,6 +302,8 @@ Usage:
   owo mcp [--list-tools]                Run sanitized stdio MCP server (or print tool catalog)
   owo daemon <install|start|stop|restart|status>
                                         Manage macOS LaunchAgent lifecycle
+  owo activate <--from-homebrew | --from-dir <path> | --swap-app <bundle.app> | --probe-hub>
+                                        Materialize canonical release and atomically swap /Applications/OwO *.app
   owo update --from-dir <path>          Atomically swap releases/current with <=5s health rollback
   owo rollback [--to-release <id>] [--dry-run]
                                         Offline release + SQLite header [60..64] rollback
@@ -1023,6 +1026,7 @@ fn run_local_bootstrap<R: BufRead, W: Write>(
     stdout: &mut W,
 ) -> Result<(), RpcError> {
     match command {
+        "activate" => lifecycle::run_activate_cli(args, stdout),
         "mcp" => mcp::run_mcp_with_io(args, stdin, stdout),
         "daemon" => daemon_cmd::run_daemon_cli(args, stdout),
         "update" => lifecycle::run_update_cli(args, stdout),
