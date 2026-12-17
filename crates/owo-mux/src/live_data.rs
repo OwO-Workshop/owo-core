@@ -1276,96 +1276,106 @@ fn inspect_process_runtime_meta(pid: u32) -> ProcessRuntimeMeta {
     // 1. Live process CWD (`PROC_PIDVNODEPATHINFO`).
     // SAFETY: `libc::proc_vnodepathinfo` is a C POD struct; zero-initialization is valid.
     let mut vnode_info: libc::proc_vnodepathinfo = unsafe { std::mem::zeroed() };
-    let vnode_size = std::mem::size_of::<libc::proc_vnodepathinfo>() as libc::c_int;
-    // SAFETY: `vnode_info` points to `vnode_size` writable bytes for `PROC_PIDVNODEPATHINFO`.
-    let vnode_ret = unsafe {
-        libc::proc_pidinfo(
-            pid_i32,
-            libc::PROC_PIDVNODEPATHINFO,
-            0,
-            (&mut vnode_info as *mut libc::proc_vnodepathinfo).cast::<c_void>(),
-            vnode_size,
-        )
-    };
-    let cwd = if vnode_ret > 0 {
-        c_char_grid_to_path(&vnode_info.pvi_cdir.vip_path)
-    } else {
-        None
-    };
+    let cwd = libc::c_int::try_from(std::mem::size_of::<libc::proc_vnodepathinfo>())
+        .ok()
+        .and_then(|vnode_size| {
+            // SAFETY: `vnode_info` points to `vnode_size` writable bytes for `PROC_PIDVNODEPATHINFO`.
+            let vnode_ret = unsafe {
+                libc::proc_pidinfo(
+                    pid_i32,
+                    libc::PROC_PIDVNODEPATHINFO,
+                    0,
+                    (&mut vnode_info as *mut libc::proc_vnodepathinfo).cast::<c_void>(),
+                    vnode_size,
+                )
+            };
+            (vnode_ret == vnode_size)
+                .then(|| c_char_grid_to_path(&vnode_info.pvi_cdir.vip_path))
+                .flatten()
+        });
 
     // 2. Process start time (`PROC_PIDTBSDINFO`).
     // SAFETY: `libc::proc_bsdinfo` is a C POD struct; zero-initialization is valid.
     let mut bsd_info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
-    let bsd_size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
-    // SAFETY: `bsd_info` points to `bsd_size` writable bytes for `PROC_PIDTBSDINFO`.
-    let bsd_ret = unsafe {
-        libc::proc_pidinfo(
-            pid_i32,
-            libc::PROC_PIDTBSDINFO,
-            0,
-            (&mut bsd_info as *mut libc::proc_bsdinfo).cast::<c_void>(),
-            bsd_size,
-        )
-    };
-    let start_time = if bsd_ret > 0 && bsd_info.pbi_start_tvsec > 0 {
-        let nanos = u32::try_from(bsd_info.pbi_start_tvusec.min(999_999))
-            .unwrap_or(0)
-            .saturating_mul(1_000);
-        UNIX_EPOCH.checked_add(Duration::new(bsd_info.pbi_start_tvsec, nanos))
-    } else {
-        None
-    };
+    let start_time = libc::c_int::try_from(std::mem::size_of::<libc::proc_bsdinfo>())
+        .ok()
+        .and_then(|bsd_size| {
+            // SAFETY: `bsd_info` points to `bsd_size` writable bytes for `PROC_PIDTBSDINFO`.
+            let bsd_ret = unsafe {
+                libc::proc_pidinfo(
+                    pid_i32,
+                    libc::PROC_PIDTBSDINFO,
+                    0,
+                    (&mut bsd_info as *mut libc::proc_bsdinfo).cast::<c_void>(),
+                    bsd_size,
+                )
+            };
+            if bsd_ret == bsd_size && bsd_info.pbi_start_tvsec > 0 {
+                let nanos = u32::try_from(bsd_info.pbi_start_tvusec.min(999_999))
+                    .unwrap_or(0)
+                    .saturating_mul(1_000);
+                UNIX_EPOCH.checked_add(Duration::new(bsd_info.pbi_start_tvsec, nanos))
+            } else {
+                None
+            }
+        });
 
     // 3. Open transcript-like file descriptors (`PROC_PIDLISTFDS` + `PROC_PIDFDVNODEPATHINFO`),
     //    strictly bounded to 512 FDs and filtered to `.jsonl`/`.json` regular paths.
     const MAX_INSPECTED_FDS: usize = 512;
+    const FD_LIST_HEADROOM: usize = 16;
     let mut open_paths = Vec::new();
     // SAFETY: Passing NULL with size 0 queries the required buffer size for `PROC_PIDLISTFDS`.
     let list_bytes =
         unsafe { libc::proc_pidinfo(pid_i32, libc::PROC_PIDLISTFDS, 0, std::ptr::null_mut(), 0) };
     let fd_entry_size = std::mem::size_of::<libc::proc_fdinfo>();
     if list_bytes > 0 && fd_entry_size > 0 {
-        let count = ((list_bytes as usize) / fd_entry_size).min(MAX_INSPECTED_FDS);
+        let count = ((list_bytes as usize) / fd_entry_size)
+            .saturating_add(FD_LIST_HEADROOM)
+            .min(MAX_INSPECTED_FDS);
         // SAFETY: `libc::proc_fdinfo` is a C POD struct; zero-initialization is valid.
         let mut fds: Vec<libc::proc_fdinfo> = vec![unsafe { std::mem::zeroed() }; count];
-        let buf_bytes = (fds.len().saturating_mul(fd_entry_size)) as libc::c_int;
-        // SAFETY: `fds` holds `buf_bytes` writable bytes for `PROC_PIDLISTFDS`.
-        let actual_bytes = unsafe {
-            libc::proc_pidinfo(
-                pid_i32,
-                libc::PROC_PIDLISTFDS,
-                0,
-                fds.as_mut_ptr().cast::<c_void>(),
-                buf_bytes,
-            )
-        };
-        if actual_bytes > 0 {
-            let filled = ((actual_bytes as usize) / fd_entry_size).min(fds.len());
-            for fd_info in &fds[..filled] {
-                if fd_info.proc_fdtype != libc::PROX_FDTYPE_VNODE as u32 {
-                    continue;
-                }
-                // SAFETY: `VnodeFdInfoWithPath` matches `struct vnode_fdinfowithpath` in `<sys/proc_info.h>` (C POD).
-                let mut fdv: VnodeFdInfoWithPath = unsafe { std::mem::zeroed() };
-                let fdv_size = std::mem::size_of::<VnodeFdInfoWithPath>() as libc::c_int;
-                // SAFETY: `fdv` points to `fdv_size` writable bytes for `PROC_PIDFDVNODEPATHINFO`.
-                let fdv_ret = unsafe {
-                    libc::proc_pidfdinfo(
-                        pid_i32,
-                        fd_info.proc_fd,
-                        PROC_PIDFDVNODEPATHINFO_FLAVOR,
-                        (&mut fdv as *mut VnodeFdInfoWithPath).cast::<c_void>(),
-                        fdv_size,
-                    )
-                };
-                if fdv_ret > 0 {
-                    if let Some(path) = c_char_grid_to_path(&fdv.pvip.vip_path) {
-                        if matches!(
-                            path.extension().and_then(|e| e.to_str()),
-                            Some("jsonl" | "json")
-                        ) && !open_paths.contains(&path)
-                        {
-                            open_paths.push(path);
+        if let Ok(buf_bytes) = libc::c_int::try_from(fds.len().saturating_mul(fd_entry_size)) {
+            // SAFETY: `fds` holds `buf_bytes` writable bytes for `PROC_PIDLISTFDS`.
+            let actual_bytes = unsafe {
+                libc::proc_pidinfo(
+                    pid_i32,
+                    libc::PROC_PIDLISTFDS,
+                    0,
+                    fds.as_mut_ptr().cast::<c_void>(),
+                    buf_bytes,
+                )
+            };
+            let fdv_size = libc::c_int::try_from(std::mem::size_of::<VnodeFdInfoWithPath>()).ok();
+            if actual_bytes > 0 {
+                if let Some(fdv_size) = fdv_size {
+                    let filled = ((actual_bytes as usize) / fd_entry_size).min(fds.len());
+                    for fd_info in &fds[..filled] {
+                        if fd_info.proc_fdtype != libc::PROX_FDTYPE_VNODE as u32 {
+                            continue;
+                        }
+                        // SAFETY: `VnodeFdInfoWithPath` matches `struct vnode_fdinfowithpath` in `<sys/proc_info.h>` (C POD).
+                        let mut fdv: VnodeFdInfoWithPath = unsafe { std::mem::zeroed() };
+                        // SAFETY: `fdv` points to `fdv_size` writable bytes for `PROC_PIDFDVNODEPATHINFO`.
+                        let fdv_ret = unsafe {
+                            libc::proc_pidfdinfo(
+                                pid_i32,
+                                fd_info.proc_fd,
+                                PROC_PIDFDVNODEPATHINFO_FLAVOR,
+                                (&mut fdv as *mut VnodeFdInfoWithPath).cast::<c_void>(),
+                                fdv_size,
+                            )
+                        };
+                        if fdv_ret == fdv_size {
+                            if let Some(path) = c_char_grid_to_path(&fdv.pvip.vip_path) {
+                                if matches!(
+                                    path.extension().and_then(|e| e.to_str()),
+                                    Some("jsonl" | "json")
+                                ) && !open_paths.contains(&path)
+                                {
+                                    open_paths.push(path);
+                                }
+                            }
                         }
                     }
                 }
@@ -1541,7 +1551,9 @@ where
             None => (None, "generic_shell".to_owned(), Vec::new(), false),
         };
 
-        let proc_meta = if supports_ctx {
+        let has_layer_b_probe =
+            matches!(profile_id.as_str(), "agy" | "claude" | "codex" | "gemini");
+        let proc_meta = if has_layer_b_probe {
             agent_pid.map(&mut resolve_proc_meta).unwrap_or_default()
         } else {
             ProcessRuntimeMeta::default()

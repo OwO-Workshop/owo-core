@@ -8271,20 +8271,39 @@ fn issue_391_session_switch_clears_ctx_blocks_unscoped_stats_and_ptyd_downgrade(
     );
     assert_eq!(rt.shell().telemetry().ctx_pct, Some(63));
 
-    // 4. Fresh Layer A footer reading (72%) must NOT be clobbered by stale ptyd:overview ctx_pct (15%).
+    // 4. Local `ptyd:overview` cannot stamp unguarded `ctx_pct` onto a local session whose Mux
+    //    Layer B refused, and remote `ptyd:overview` must not clobber fresh Layer A `ctx_pct`.
     p1.write_all(b"\x1b[2J\x1b[Hline1\r\nline2\r\nctx: 72%\r\n")?;
     let _ = rt.poll_active_terminal()?;
     assert_eq!(rt.shell().telemetry().ctx_pct, Some(72));
-    let ptyd_stale_ctx = json!({
+    let ptyd_stale_remote = json!({
         "sessions": [
-            { "id": s_claude, "agent_profile": "claude", "ctx_pct": 15 }
+            { "id": s_claude, "host_id": "box-remote", "agent_profile": "claude", "ctx_pct": 15 }
         ]
     });
-    rt.apply_state_delta(Some("ptyd"), "overview", false, ptyd_stale_ctx.as_object());
+    rt.apply_state_delta(Some("ptyd"), "overview", false, ptyd_stale_remote.as_object());
     assert_eq!(
         rt.shell().telemetry().ctx_pct,
         Some(72),
         "ptyd:overview must not clobber fresh Layer A ctx_pct"
+    );
+    // Local session with `ctx_pct == None` (e.g. refused by Mux Layer B): local `ptyd:overview`
+    // must NOT re-inject an unguarded `ctx_pct`.
+    let ptyd_local_bleed = json!({
+        "sessions": [
+            { "id": s_codex, "host_id": "local", "agent_profile": "codex", "ctx_pct": 91 }
+        ]
+    });
+    rt.apply_state_delta(Some("ptyd"), "overview", false, ptyd_local_bleed.as_object());
+    assert_eq!(
+        rt.shell()
+            .left_rail()
+            .sessions()
+            .iter()
+            .find(|s| s.id == s_codex)
+            .and_then(|s| s.ctx_pct),
+        None,
+        "local ptyd:overview must not bypass Mux Layer A/B guards"
     );
 
     // 5. Agent -> agent profile switch on the same session clears ctx_pct immediately.
@@ -8314,7 +8333,9 @@ fn issue_391_session_switch_clears_ctx_blocks_unscoped_stats_and_ptyd_downgrade(
         "Layer A must ignore ctx text above the bottom footer lines"
     );
 
-    // 8. Layer B returning None after LAYER_A_CTX_FRESH_MS clears stale ctx_pct.
+    // 8a. Idle session whose bottom footer STILL visibly shows `ctx: 54%` retains `Some(54)`
+    //     past `LAYER_A_CTX_FRESH_MS` (20s) even when Layer B returns `None` (e.g. OpenCode/Aider
+    //     or shared-CWD refusal).
     p1.write_all(b"\x1b[2J\x1b[Hctx: 54%\r\n")?;
     let _ = rt.poll_active_terminal()?;
     assert_eq!(rt.shell().telemetry().ctx_pct, Some(54));
@@ -8328,8 +8349,26 @@ fn issue_391_session_switch_clears_ctx_blocks_unscoped_stats_and_ptyd_downgrade(
     });
     assert_eq!(
         rt.shell().telemetry().ctx_pct,
+        Some(54),
+        "idle session with visible footer ctx must not blank out after LAYER_A_CTX_FRESH_MS"
+    );
+
+    // 8b. Once the footer no longer contains a ctx reading and LAYER_A_CTX_FRESH_MS elapses,
+    //     Layer B returning `None` clears stale `ctx_pct` cleanly to `None`.
+    p1.write_all(b"\x1b[2J\x1b[Hdone.\r\n")?;
+    let _ = rt.poll_active_terminal()?;
+    clock.advance_ms(20_000);
+    rt.apply_live_data_update(LiveDataUpdate::SessionAgentTelemetry {
+        session_id: s_claude.clone(),
+        agent_profile: "codex".into(),
+        ctx_pct: None,
+        model: None,
+        quota: None,
+    });
+    assert_eq!(
+        rt.shell().telemetry().ctx_pct,
         None,
-        "Layer B None after LAYER_A_CTX_FRESH_MS must clear stale ctx_pct"
+        "Layer B None after LAYER_A_CTX_FRESH_MS must clear stale ctx_pct once footer is gone"
     );
 
     Ok(())

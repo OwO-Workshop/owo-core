@@ -2438,18 +2438,14 @@ fn is_forbidden_credential_path(path: &Path) -> bool {
 /// Refuses symlinks, non-regular files, and any credential/token filenames.
 #[must_use]
 pub fn read_tail_bounded_nofollow(path: &Path, max_bytes: usize) -> Option<Vec<u8>> {
-    read_tail_bounded_nofollow_capped(path, max_bytes, MAX_LOCAL_TELEMETRY_READ_BYTES)
+    read_tail_nofollow(path, max_bytes.clamp(1, MAX_LOCAL_TELEMETRY_READ_BYTES))
 }
 
-fn read_tail_bounded_nofollow_capped(
-    path: &Path,
-    max_bytes: usize,
-    hard_cap: usize,
-) -> Option<Vec<u8>> {
+fn read_tail_nofollow(path: &Path, cap_bytes: usize) -> Option<Vec<u8>> {
     if is_forbidden_credential_path(path) {
         return None;
     }
-    let cap = max_bytes.clamp(1, hard_cap.max(1)) as u64;
+    let cap = cap_bytes.max(1) as u64;
     let mut opts = OpenOptions::new();
     opts.read(true);
     #[cfg(unix)]
@@ -2528,10 +2524,14 @@ fn extract_flag_value<'a>(args: &'a [String], flags: &[&str]) -> Option<&'a str>
     for (idx, arg) in args.iter().enumerate() {
         for &flag in flags {
             if arg == flag {
-                return args
+                if let Some(val) = args
                     .get(idx + 1)
                     .map(String::as_str)
-                    .filter(|v| !v.is_empty() && !v.starts_with('-'));
+                    .filter(|v| !v.is_empty() && !v.starts_with('-'))
+                {
+                    return Some(val);
+                }
+                continue;
             }
             if let Some(rest) = arg.strip_prefix(flag).and_then(|r| r.strip_prefix('='))
                 && !rest.is_empty()
@@ -2578,6 +2578,12 @@ fn mtime_meets_agent_start(
 }
 
 fn path_is_under_root(path: &Path, root: &Path, root_canon: Option<&Path>) -> bool {
+    if path
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return false;
+    }
     if path.starts_with(root) {
         return true;
     }
@@ -2603,11 +2609,13 @@ fn find_matching_open_path<'a>(
         return None;
     }
     let root_canon = fs::canonicalize(root).ok();
-    open_paths.iter().map(PathBuf::as_path).find(|p| {
-        path_is_under_root(p, root, root_canon.as_deref())
-            && predicate(p)
-            && file_mtime_regular(p).is_some()
-    })
+    open_paths
+        .iter()
+        .map(PathBuf::as_path)
+        .filter(|p| path_is_under_root(p, root, root_canon.as_deref()) && predicate(p))
+        .filter_map(|p| file_mtime_regular(p).map(|mtime| (mtime, p)))
+        .max_by_key(|(mtime, _)| *mtime)
+        .map(|(_, p)| p)
 }
 
 fn probe_agy_local_ctx(probe: &LocalSessionProbe<'_>) -> Option<AgentCtxReading> {
@@ -2655,6 +2663,14 @@ fn probe_agy_local_ctx(probe: &LocalSessionProbe<'_>) -> Option<AgentCtxReading>
                 .as_deref()
                 .and_then(|c| map.get(c))
                 .and_then(Value::as_str)
+        })
+        .or_else(|| {
+            let target_canon = canon_cwd.as_deref()?;
+            map.iter().find_map(|(k, v)| {
+                let val = v.as_str()?;
+                let canon_k = fs::canonicalize(k).ok()?;
+                (canon_k.to_string_lossy().as_ref() == target_canon).then_some(val)
+            })
         });
     let safe_id = matched_id.and_then(sanitize_safe_id)?;
     let path = brain_root
@@ -2670,11 +2686,7 @@ fn probe_agy_local_ctx(probe: &LocalSessionProbe<'_>) -> Option<AgentCtxReading>
 }
 
 fn parse_agy_transcript_tail(path: &Path) -> Option<AgentCtxReading> {
-    let bytes = read_tail_bounded_nofollow_capped(
-        path,
-        MAX_MATCHED_TRANSCRIPT_TAIL_BYTES,
-        MAX_MATCHED_TRANSCRIPT_TAIL_BYTES,
-    )?;
+    let bytes = read_tail_nofollow(path, MAX_MATCHED_TRANSCRIPT_TAIL_BYTES)?;
     let text = String::from_utf8_lossy(&bytes);
     for line in text.lines().rev() {
         let trimmed = line.trim();
@@ -2835,9 +2847,13 @@ fn probe_claude_local_ctx(probe: &LocalSessionProbe<'_>) -> Option<AgentCtxReadi
         return None;
     }
 
-    // 2. Open-FD disambiguator directly pointing to this process's transcript.
+    // 2. Open-FD disambiguator directly pointing to this process's main transcript
+    //    (excludes `subagents/agent-*.jsonl` sidechains).
     if let Some(open_jsonl) = find_matching_open_path(probe.open_paths, &projects_root, |p| {
         p.extension().and_then(|e| e.to_str()) == Some("jsonl")
+            && !p
+                .components()
+                .any(|c| c.as_os_str().to_str() == Some("subagents"))
     }) {
         return parse_claude_transcript_tail(open_jsonl, &claude_dir);
     }
@@ -2872,11 +2888,7 @@ fn probe_claude_local_ctx(probe: &LocalSessionProbe<'_>) -> Option<AgentCtxReadi
 }
 
 fn parse_claude_transcript_tail(path: &Path, claude_dir: &Path) -> Option<AgentCtxReading> {
-    let bytes = read_tail_bounded_nofollow_capped(
-        path,
-        MAX_MATCHED_TRANSCRIPT_TAIL_BYTES,
-        MAX_MATCHED_TRANSCRIPT_TAIL_BYTES,
-    )?;
+    let bytes = read_tail_nofollow(path, MAX_MATCHED_TRANSCRIPT_TAIL_BYTES)?;
     let text = String::from_utf8_lossy(&bytes);
     for line in text.lines().rev() {
         let trimmed = line.trim();
@@ -3056,11 +3068,7 @@ fn codex_rollout_matches_cwd(path: &Path, cwd_raw: Option<&str>, cwd_canon: Opti
 }
 
 fn parse_codex_rollout_tail(path: &Path, now_unix_ms: u64) -> Option<AgentCtxReading> {
-    let bytes = read_tail_bounded_nofollow_capped(
-        path,
-        MAX_MATCHED_TRANSCRIPT_TAIL_BYTES,
-        MAX_MATCHED_TRANSCRIPT_TAIL_BYTES,
-    )?;
+    let bytes = read_tail_nofollow(path, MAX_MATCHED_TRANSCRIPT_TAIL_BYTES)?;
     let text = String::from_utf8_lossy(&bytes);
     for line in text.lines().rev() {
         let trimmed = line.trim();
@@ -3217,6 +3225,47 @@ fn gemini_project_dir_matches_cwd(
     false
 }
 
+fn gemini_session_matches_resume_id(path: &Path, safe_id: &str) -> bool {
+    // Reject short numeric indices (`--resume 1`) that could falsely match date/time digits.
+    if safe_id.len() <= 4 && safe_id.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    let fname = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+    if fname.contains(safe_id) {
+        return true;
+    }
+    // Real Gemini CLI names session files `session-YYYY-MM-DDTHH-MM-<8hex>.json` using the
+    // first 8 hex characters of the 36-char UUID.
+    if safe_id.len() >= 8 {
+        let prefix8 = &safe_id[..8];
+        if prefix8.bytes().all(|b| b.is_ascii_hexdigit())
+            && fname.contains(&format!("-{prefix8}."))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn collect_gemini_chats_in_project(project_dir: &Path, out: &mut Vec<(SystemTime, PathBuf)>) {
+    let chats_dir = project_dir.join("chats");
+    if !chats_dir.is_dir() {
+        return;
+    }
+    if let Ok(rd) = fs::read_dir(&chats_dir) {
+        for f in rd.flatten().take(MAX_TRANSCRIPT_SCAN_ENTRIES) {
+            let path = f.path();
+            let fname = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+            if fname.starts_with("session-")
+                && (fname.ends_with(".json") || fname.ends_with(".jsonl"))
+                && let Some(mtime) = file_mtime_regular(&path)
+            {
+                out.push((mtime, path));
+            }
+        }
+    }
+}
+
 fn probe_gemini_local_ctx(probe: &LocalSessionProbe<'_>) -> Option<AgentCtxReading> {
     let home = probe.home_dir?;
     let tmp_root = home.join(".gemini").join("tmp");
@@ -3236,80 +3285,78 @@ fn probe_gemini_local_ctx(probe: &LocalSessionProbe<'_>) -> Option<AgentCtxReadi
         return parse_gemini_session_tail(open_chat);
     }
 
-    // 2. Scope strictly to `~/.gemini/tmp/<project>/` matching `cwd` (via sha256 or `.project_root`).
-    let cwd = probe.cwd?;
-    let cwd_raw = cwd.to_string_lossy().into_owned();
-    let cwd_canon = fs::canonicalize(cwd)
-        .ok()
-        .map(|p| p.to_string_lossy().into_owned());
-    let sha_raw = crate::hash::sha256_hex(cwd_raw.as_bytes());
-    let sha_canon = cwd_canon
-        .as_deref()
-        .map(|c| crate::hash::sha256_hex(c.as_bytes()));
+    let raw_resume = extract_flag_value(probe.fg_args, &["--resume", "-r"]);
+    let resume_is_latest = raw_resume.is_some_and(|v| v.eq_ignore_ascii_case("latest"));
+    let explicit_resume_id = raw_resume
+        .filter(|v| !v.eq_ignore_ascii_case("latest"))
+        .and_then(sanitize_safe_id);
 
-    let mut chat_files: Vec<(SystemTime, PathBuf)> = Vec::new();
-    for entry in fs::read_dir(&tmp_root)
-        .ok()?
-        .flatten()
-        .take(MAX_TRANSCRIPT_SCAN_ENTRIES)
-    {
-        let entry_path = entry.path();
-        if !gemini_project_dir_matches_cwd(
-            &entry_path,
-            &cwd_raw,
-            cwd_canon.as_deref(),
-            &sha_raw,
-            sha_canon.as_deref(),
-        ) {
-            continue;
-        }
-        let chats_dir = entry_path.join("chats");
-        if !chats_dir.is_dir() {
-            continue;
-        }
-        if let Ok(rd) = fs::read_dir(&chats_dir) {
-            for f in rd.flatten().take(MAX_TRANSCRIPT_SCAN_ENTRIES) {
-                let path = f.path();
-                let fname = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
-                if fname.starts_with("session-")
-                    && (fname.ends_with(".json") || fname.ends_with(".jsonl"))
-                    && let Some(mtime) = file_mtime_regular(&path)
-                {
-                    chat_files.push((mtime, path));
-                }
-            }
-        }
-    }
-    chat_files.sort_by_key(|a| std::cmp::Reverse(a.0));
-
-    // Direct `--resume` / `-r` matching a session file in this project (never falls through).
-    if let Some(raw_id) = extract_flag_value(probe.fg_args, &["--resume", "-r"]) {
-        let safe_id = sanitize_safe_id(raw_id)?;
-        let (_, path) = chat_files.into_iter().find(|(_, p)| {
-            p.file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|fname| fname.contains(safe_id))
-        })?;
-        return parse_gemini_session_tail(&path);
-    }
-
-    if probe.shared_cwd_ambiguous {
+    // Short-circuit before any directory scan when shared CWD is ambiguous without an explicit ID.
+    if explicit_resume_id.is_none() && probe.shared_cwd_ambiguous {
         return None;
     }
 
+    let mut chat_files: Vec<(SystemTime, PathBuf)> = Vec::new();
+    if let Some(cwd) = probe.cwd {
+        // 2. Scope strictly to `~/.gemini/tmp/<project>/` matching `cwd` (via sha256 or `.project_root`).
+        let cwd_raw = cwd.to_string_lossy().into_owned();
+        let cwd_canon = fs::canonicalize(cwd)
+            .ok()
+            .map(|p| p.to_string_lossy().into_owned());
+        let sha_raw = crate::hash::sha256_hex(cwd_raw.as_bytes());
+        let sha_canon = cwd_canon
+            .as_deref()
+            .map(|c| crate::hash::sha256_hex(c.as_bytes()));
+
+        for entry in fs::read_dir(&tmp_root)
+            .ok()?
+            .flatten()
+            .take(MAX_TRANSCRIPT_SCAN_ENTRIES)
+        {
+            let entry_path = entry.path();
+            if gemini_project_dir_matches_cwd(
+                &entry_path,
+                &cwd_raw,
+                cwd_canon.as_deref(),
+                &sha_raw,
+                sha_canon.as_deref(),
+            ) {
+                collect_gemini_chats_in_project(&entry_path, &mut chat_files);
+            }
+        }
+    } else if explicit_resume_id.is_some() {
+        // Only when an explicit `--resume <id>` is provided without a known CWD, scan projects
+        // strictly for that exact ID match (never falls back to newest unrelated session).
+        for entry in fs::read_dir(&tmp_root)
+            .ok()?
+            .flatten()
+            .take(MAX_TRANSCRIPT_SCAN_ENTRIES)
+        {
+            collect_gemini_chats_in_project(&entry.path(), &mut chat_files);
+        }
+    } else {
+        return None;
+    }
+    chat_files.sort_by_key(|a| std::cmp::Reverse(a.0));
+
+    // Direct `--resume <id>` matching a specific session file (never falls through).
+    if let Some(safe_id) = explicit_resume_id {
+        let (_, path) = chat_files
+            .into_iter()
+            .find(|(_, p)| gemini_session_matches_resume_id(p, safe_id))?;
+        return parse_gemini_session_tail(&path);
+    }
+
     let (mtime, path) = chat_files.into_iter().next()?;
-    if !mtime_meets_agent_start(mtime, probe.agent_start_time, has_resume_flag(probe.fg_args)) {
+    let is_resuming = resume_is_latest || has_resume_flag(probe.fg_args);
+    if !mtime_meets_agent_start(mtime, probe.agent_start_time, is_resuming) {
         return None;
     }
     parse_gemini_session_tail(&path)
 }
 
 fn parse_gemini_session_tail(path: &Path) -> Option<AgentCtxReading> {
-    let bytes = read_tail_bounded_nofollow_capped(
-        path,
-        MAX_MATCHED_TRANSCRIPT_TAIL_BYTES,
-        MAX_MATCHED_TRANSCRIPT_TAIL_BYTES,
-    )?;
+    let bytes = read_tail_nofollow(path, MAX_MATCHED_TRANSCRIPT_TAIL_BYTES)?;
     let text = String::from_utf8_lossy(&bytes);
 
     // 1. Try whole JSON document (`session-*.json` with `messages[].tokens.input`).
@@ -3338,33 +3385,62 @@ fn parse_gemini_session_tail(path: &Path) -> Option<AgentCtxReading> {
     parse_truncated_gemini_pretty_tail(&text)
 }
 
+fn extract_quoted_json_field(slice: &str, key: &str, search_reverse: bool) -> Option<String> {
+    let key_idx = if search_reverse {
+        slice.rfind(key)?
+    } else {
+        slice.find(key)?
+    };
+    let rest = slice.get(key_idx + key.len()..)?;
+    let after_colon = rest.trim_start().strip_prefix(':')?.trim_start();
+    let quoted = after_colon.strip_prefix('"')?;
+    let end_q = quoted.find('"')?;
+    let val = quoted.get(..end_q)?.trim();
+    (!val.is_empty()).then(|| val.to_owned())
+}
+
 fn parse_truncated_gemini_pretty_tail(text: &str) -> Option<AgentCtxReading> {
     for (idx, _) in text.rmatch_indices("\"tokens\"") {
-        let after_key = text.get(idx + "\"tokens\"".len()..)?;
-        let colon_pos = after_key.find(':')?;
-        let after_colon = after_key.get(colon_pos + 1..)?.trim_start();
+        let Some(after_key) = text.get(idx + "\"tokens\"".len()..) else {
+            continue;
+        };
+        let Some(after_colon) = after_key.trim_start().strip_prefix(':').map(str::trim_start)
+        else {
+            continue;
+        };
         if !after_colon.starts_with('{') {
             continue;
         }
-        let close_pos = after_colon.find('}')?;
-        let obj_slice = after_colon.get(..=close_pos)?;
+        let Some(close_pos) = after_colon.find('}') else {
+            continue;
+        };
+        let Some(obj_slice) = after_colon.get(..=close_pos) else {
+            continue;
+        };
         let Ok(Value::Object(tokens_map)) = serde_json::from_str::<Value>(obj_slice) else {
             continue;
         };
         let Some(input) = tokens_map.get("input").and_then(Value::as_u64) else {
             continue;
         };
-        let window_slice_start = idx.saturating_sub(2_048);
-        let nearby = text.get(window_slice_start..idx).unwrap_or_default();
-        let model = nearby.rfind("\"model\"").and_then(|m_idx| {
-            let rest = nearby.get(m_idx + "\"model\"".len()..)?;
-            let c = rest.find(':')?;
-            let after_c = rest.get(c + 1..)?.trim_start();
-            let quoted = after_c.strip_prefix('"')?;
-            let end_q = quoted.find('"')?;
-            let val = quoted.get(..end_q)?.trim();
-            (!val.is_empty()).then(|| val.to_owned())
-        });
+
+        // Real Gemini CLI `MessageRecord` serializes `"model"` after `"tokens"`; inspect a
+        // bounded UTF-8-safe window after `}` first, then fall back to before `"tokens"`.
+        let after_obj = after_colon.get(close_pos + 1..).unwrap_or_default();
+        let mut after_end = after_obj.len().min(2_048);
+        while after_end > 0 && !after_obj.is_char_boundary(after_end) {
+            after_end -= 1;
+        }
+        let after_slice = after_obj.get(..after_end).unwrap_or_default();
+
+        let mut before_start = idx.saturating_sub(2_048);
+        while before_start < idx && !text.is_char_boundary(before_start) {
+            before_start += 1;
+        }
+        let before_slice = text.get(before_start..idx).unwrap_or_default();
+
+        let model = extract_quoted_json_field(after_slice, "\"model\"", false)
+            .or_else(|| extract_quoted_json_field(before_slice, "\"model\"", true));
         let window = model
             .as_deref()
             .and_then(model_context_window_tokens)
@@ -4106,6 +4182,136 @@ mod tests {
         assert_eq!(
             GeminiProfile.probe_local_ctx(&gemini_probe).map(|r| r.ctx_pct),
             Some(30)
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn issue_391_review_catches_gemini_tail_resume_subagent_fd_and_flag_scan() {
+        let root = temp_test_dir("issue-391-review-catches");
+        let now_ms: u64 = 1_800_000_000_000;
+        let project_cwd = root.join("workspace/proj");
+        let _ = fs::create_dir_all(&project_cwd);
+        let canon_cwd = fs::canonicalize(&project_cwd).unwrap_or_else(|_| project_cwd.clone());
+
+        // 1. Truncated pretty-printed Gemini JSON with:
+        //    - real `"tokens"` before `"model"` ordering (`gemini-4-neon-high` window = 524_288),
+        //    - multi-byte UTF-8 (`·`, emoji) straddling the 2 KiB lookback boundary,
+        //    - trailing assistant prose mentioning literal `"tokens"` without `:` or `}`.
+        let utf8_pad = "·🚀".repeat(600);
+        let truncated_gemini = format!(
+            "\"truncated_prefix\": \"{utf8_pad}\",\n\
+             \"tokens\": {{\n  \"input\": 262144,\n  \"cached\": 100000\n}},\n\
+             \"model\": \"gemini-4-neon-high\",\n\
+             \"reply\": \"We discussed \\\"tokens\\\" without braces here\"\n"
+        );
+        let parsed = parse_truncated_gemini_pretty_tail(&truncated_gemini);
+        assert_eq!(parsed.as_ref().map(|r| r.ctx_pct), Some(50));
+        assert_eq!(
+            parsed.as_ref().and_then(|r| r.model.as_deref()),
+            Some("gemini-4-neon-high")
+        );
+
+        // 2. Gemini `--resume latest` and `--resume <36-char-uuid>` matching 8-hex filename.
+        let gemini_chats = root
+            .join(".gemini/tmp")
+            .join(crate::hash::sha256_hex(canon_cwd.to_string_lossy().as_bytes()))
+            .join("chats");
+        let _ = fs::create_dir_all(&gemini_chats);
+        let _ = fs::write(
+            gemini_chats.join("session-2026-12-17T18-00-a1b2c3d4.json"),
+            "{\"messages\":[{\"tokens\":{\"input\":209715},\"model\":\"gemini-2.5-pro\"}]}",
+        );
+        let future_start = SystemTime::now() + std::time::Duration::from_secs(60);
+        let latest_args = vec!["--resume".to_owned(), "latest".to_owned()];
+        let gemini_latest = LocalSessionProbe {
+            cwd: Some(&project_cwd),
+            fg_args: &latest_args,
+            home_dir: Some(&root),
+            codex_home: None,
+            claude_config_dir: None,
+            now_unix_ms: now_ms,
+            agent_start_time: Some(future_start),
+            open_paths: &[],
+            shared_cwd_ambiguous: false,
+        };
+        assert_eq!(
+            GeminiProfile.probe_local_ctx(&gemini_latest).map(|r| r.ctx_pct),
+            Some(20)
+        );
+        let uuid_args = vec![
+            "--resume".to_owned(),
+            "a1b2c3d4-5678-90ab-cdef-1234567890ab".to_owned(),
+        ];
+        let gemini_uuid_no_cwd = LocalSessionProbe {
+            cwd: None,
+            fg_args: &uuid_args,
+            home_dir: Some(&root),
+            codex_home: None,
+            claude_config_dir: None,
+            now_unix_ms: now_ms,
+            agent_start_time: Some(future_start),
+            open_paths: &[],
+            shared_cwd_ambiguous: true,
+        };
+        assert_eq!(
+            GeminiProfile.probe_local_ctx(&gemini_uuid_no_cwd).map(|r| r.ctx_pct),
+            Some(20)
+        );
+
+        // 3. Claude open-FD skips `subagents/agent-*.jsonl` sidechain listed ahead of main `.jsonl`,
+        //    and bare `--resume --session-id <id>` still extracts `<id>`.
+        let slug = encode_claude_project_slug(&canon_cwd)[0].clone();
+        let claude_proj = root.join(".claude/projects").join(slug);
+        let subagents_dir = claude_proj.join("sess-main/subagents");
+        let _ = fs::create_dir_all(&subagents_dir);
+        let sub_file = subagents_dir.join("agent-sub1.jsonl");
+        let main_file = claude_proj.join("sess-main.jsonl");
+        let _ = fs::write(
+            &sub_file,
+            "{\"type\":\"assistant\",\"isSidechain\":true,\"message\":{\"model\":\"claude-opus-4-6\",\"usage\":{\"input_tokens\":190000}}}\n",
+        );
+        let _ = fs::write(
+            &main_file,
+            "{\"type\":\"assistant\",\"isSidechain\":false,\"message\":{\"model\":\"claude-opus-4-6\",\"usage\":{\"input_tokens\":70000}}}\n",
+        );
+        let open_with_sub_first = vec![sub_file, main_file];
+        let claude_fd_probe = LocalSessionProbe {
+            cwd: Some(&project_cwd),
+            fg_args: &[],
+            home_dir: Some(&root),
+            codex_home: None,
+            claude_config_dir: None,
+            now_unix_ms: now_ms,
+            agent_start_time: Some(SystemTime::UNIX_EPOCH),
+            open_paths: &open_with_sub_first,
+            shared_cwd_ambiguous: true,
+        };
+        assert_eq!(
+            ClaudeProfile.probe_local_ctx(&claude_fd_probe).map(|r| r.ctx_pct),
+            Some(35)
+        );
+
+        let chained_flags = vec![
+            "--resume".to_owned(),
+            "--session-id".to_owned(),
+            "sess-main".to_owned(),
+        ];
+        let claude_chain_probe = LocalSessionProbe {
+            cwd: Some(&project_cwd),
+            fg_args: &chained_flags,
+            home_dir: Some(&root),
+            codex_home: None,
+            claude_config_dir: None,
+            now_unix_ms: now_ms,
+            agent_start_time: Some(future_start),
+            open_paths: &[],
+            shared_cwd_ambiguous: true,
+        };
+        assert_eq!(
+            ClaudeProfile.probe_local_ctx(&claude_chain_probe).map(|r| r.ctx_pct),
+            Some(35)
         );
 
         let _ = fs::remove_dir_all(&root);

@@ -4544,8 +4544,7 @@ impl BoringShell {
             return;
         };
         let canonical = canonical_profile_id(&active.agent_type);
-        let is_plain_shell =
-            active.kind == SessionKind::Shell && canonical == "generic_shell";
+        let is_plain_shell = canonical == "generic_shell";
 
         let mut tele = *self.terminal.telemetry();
         if is_plain_shell {

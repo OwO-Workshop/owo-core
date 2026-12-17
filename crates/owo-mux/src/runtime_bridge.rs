@@ -330,7 +330,6 @@ struct SessionPtyActivity {
     needs_attention: bool,
     pty_error: bool,
     activity_signal: AgentActivitySignal,
-    last_ctx_pct: Option<u8>,
     layer_a_ctx_ms: Option<u64>,
     last_emitted_status: Option<SessionStatus>,
     last_output_reaction_ms: Option<u64>,
@@ -1527,7 +1526,6 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                 needs_attention: false,
                 pty_error: false,
                 activity_signal,
-                last_ctx_pct: parsed_ctx,
                 layer_a_ctx_ms: parsed_ctx.map(|_| now_ms),
                 last_emitted_status: None,
                 last_output_reaction_ms: None,
@@ -1615,7 +1613,6 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                             needs_attention: false,
                             pty_error: disconnected,
                             activity_signal: signal,
-                            last_ctx_pct: parsed_ctx,
                             layer_a_ctx_ms: parsed_ctx.map(|_| now_ms),
                             last_emitted_status: None,
                             last_output_reaction_ms: None,
@@ -1669,7 +1666,6 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                             inspect_screen_telemetry(agent_type, t.screen(), wall_unix_ms);
                         act.activity_signal = sig;
                         if let Some(pct) = parsed_ctx {
-                            act.last_ctx_pct = Some(pct);
                             act.layer_a_ctx_ms = Some(now_ms);
                             ctx_updates.push((sid.clone(), pct));
                         }
@@ -1727,7 +1723,6 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                         if let Some((sig, parsed_ctx, parsed_q)) = scrolled_update {
                             act.activity_signal = sig;
                             if let Some(pct) = parsed_ctx {
-                                act.last_ctx_pct = Some(pct);
                                 act.layer_a_ctx_ms = Some(now_ms);
                                 ctx_updates.push((target, pct));
                             }
@@ -2812,40 +2807,51 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                 model: _,
                 quota,
             } => {
-                let prev_canonical = self
-                    .shell
-                    .left_rail()
-                    .sessions()
-                    .iter()
-                    .find(|s| s.id == session_id)
-                    .map(|s| canonical_profile_id(&s.agent_type));
+                let prev_canonical = self.session_canonical_profile(&session_id);
                 let next_canonical = canonical_profile_id(&agent_profile);
                 let _ = self
                     .shell
                     .set_session_agent_profile(&session_id, &agent_profile);
-                if next_canonical == "generic_shell"
-                    || prev_canonical.is_some_and(|prev| prev != next_canonical)
-                {
+                let profile_changed = prev_canonical.is_some_and(|prev| prev != next_canonical);
+                if next_canonical == "generic_shell" || profile_changed {
                     if let Some(act) = self.session_activity.get_mut(&session_id) {
                         act.layer_a_ctx_ms = None;
-                        act.last_ctx_pct = None;
                     }
                 }
-                let now_ms = self.clock.now_ms();
-                let layer_a_fresh = self
-                    .session_activity
-                    .get(&session_id)
-                    .and_then(|a| a.layer_a_ctx_ms)
-                    .is_some_and(|ts| now_ms.saturating_sub(ts) <= LAYER_A_CTX_FRESH_MS);
+                let layer_a_fresh = self.is_layer_a_ctx_fresh(&session_id);
+                let supports_ctx =
+                    profile_by_id(next_canonical).is_some_and(|p| p.capabilities().supports_ctx);
                 if let Some(pct) = ctx_pct {
-                    if !layer_a_fresh {
+                    if !layer_a_fresh && supports_ctx {
                         let _ = self.shell.set_session_ctx_pct(&session_id, pct);
                     }
                 } else if !layer_a_fresh {
-                    let _ = self.shell.clear_session_ctx_pct(&session_id);
-                    if let Some(act) = self.session_activity.get_mut(&session_id) {
-                        act.layer_a_ctx_ms = None;
-                        act.last_ctx_pct = None;
+                    // Before clearing on Layer B `None`, re-check the live bottom footer so idle
+                    // Layer-A-only profiles (OpenCode/Aider/Kimi/Grok) or shared-CWD sessions with
+                    // a visible footer reading do not blank out after 15s of quiet output.
+                    let live_footer_ctx = if supports_ctx && !profile_changed {
+                        self.shell.terminal_for_session(&session_id).and_then(|t| {
+                            let (_, footer_ctx, _) = inspect_screen_telemetry(
+                                next_canonical,
+                                t.screen(),
+                                current_unix_ms(),
+                            );
+                            footer_ctx
+                        })
+                    } else {
+                        None
+                    };
+                    if let Some(pct) = live_footer_ctx {
+                        let now_ms = self.clock.now_ms();
+                        if let Some(act) = self.session_activity.get_mut(&session_id) {
+                            act.layer_a_ctx_ms = Some(now_ms);
+                        }
+                        let _ = self.shell.set_session_ctx_pct(&session_id, pct);
+                    } else {
+                        let _ = self.shell.clear_session_ctx_pct(&session_id);
+                        if let Some(act) = self.session_activity.get_mut(&session_id) {
+                            act.layer_a_ctx_ms = None;
+                        }
                     }
                 }
                 if let Some(q) = quota {
@@ -3233,7 +3239,6 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                         needs_attention: false,
                         pty_error: false,
                         activity_signal: AgentActivitySignal::Neutral,
-                        last_ctx_pct: None,
                         layer_a_ctx_ms: None,
                         last_emitted_status: None,
                         last_output_reaction_ms: None,
@@ -3563,13 +3568,9 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                 if let Some(act) = self.session_activity.get_mut(sid) {
                     act.pty_error = link_state == SessionLinkState::Disconnected;
                 }
-                let existing_canonical = self
-                    .shell
-                    .left_rail()
-                    .sessions()
-                    .iter()
-                    .find(|s| s.id == sid)
-                    .map(|s| canonical_profile_id(&s.agent_type));
+                let is_remote = host_id.is_some_and(|h| !h.eq_ignore_ascii_case("local"))
+                    || self.ptyd_session_hosts.contains_key(sid);
+                let existing_canonical = self.session_canonical_profile(sid);
                 if let Some(profile) = sobj
                     .get("agent_profile")
                     .and_then(Value::as_str)
@@ -3588,33 +3589,26 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                         {
                             if let Some(act) = self.session_activity.get_mut(sid) {
                                 act.layer_a_ctx_ms = None;
-                                act.last_ctx_pct = None;
                             }
                         }
                     }
                 }
-                if let Some(ctx) = sobj
-                    .get("ctx_pct")
-                    .and_then(Value::as_u64)
-                    .and_then(|v| u8::try_from(v.min(100)).ok())
-                {
-                    let now_ms = self.clock.now_ms();
-                    let layer_a_fresh = self
-                        .session_activity
-                        .get(sid)
-                        .and_then(|a| a.layer_a_ctx_ms)
-                        .is_some_and(|ts| now_ms.saturating_sub(ts) <= LAYER_A_CTX_FRESH_MS);
-                    let current_supports_ctx = self
-                        .shell
-                        .left_rail()
-                        .sessions()
-                        .iter()
-                        .find(|s| s.id == sid)
-                        .map(|s| canonical_profile_id(&s.agent_type))
-                        .and_then(profile_by_id)
-                        .is_some_and(|p| p.capabilities().supports_ctx);
-                    if !layer_a_fresh && current_supports_ctx {
-                        let _ = self.shell.set_session_ctx_pct(sid, ctx);
+                // For local sessions, Mux's own Layer A footer scanner and guarded Layer B poller
+                // (with live PID/CWD/start_time/open-FD/shared-CWD checks) are authoritative.
+                // Accept `ptyd:overview` `ctx_pct` only for remote sessions when Layer A is stale.
+                if is_remote {
+                    if let Some(ctx) = sobj
+                        .get("ctx_pct")
+                        .and_then(Value::as_u64)
+                        .and_then(|v| u8::try_from(v.min(100)).ok())
+                    {
+                        let current_supports_ctx = self
+                            .session_canonical_profile(sid)
+                            .and_then(profile_by_id)
+                            .is_some_and(|p| p.capabilities().supports_ctx);
+                        if !self.is_layer_a_ctx_fresh(sid) && current_supports_ctx {
+                            let _ = self.shell.set_session_ctx_pct(sid, ctx);
+                        }
                     }
                 }
             }
@@ -4099,6 +4093,23 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         }
     }
 
+    fn session_canonical_profile(&self, sid: &str) -> Option<&'static str> {
+        self.shell
+            .left_rail()
+            .sessions()
+            .iter()
+            .find(|s| s.id == sid)
+            .map(|s| canonical_profile_id(&s.agent_type))
+    }
+
+    fn is_layer_a_ctx_fresh(&self, sid: &str) -> bool {
+        let now_ms = self.clock.now_ms();
+        self.session_activity
+            .get(sid)
+            .and_then(|a| a.layer_a_ctx_ms)
+            .is_some_and(|ts| now_ms.saturating_sub(ts) <= LAYER_A_CTX_FRESH_MS)
+    }
+
     fn apply_stats_payload(&mut self, obj: &Map<String, Value>) {
         let mut tele = *self.shell.telemetry();
         if let Some(v) = extract_pct_u8(obj, &["cpu_pct", "cpu"]) {
@@ -4137,15 +4148,10 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
 
         if let Some((sid, v)) = scoped_ctx {
             let supports_ctx = self
-                .shell
-                .left_rail()
-                .sessions()
-                .iter()
-                .find(|s| s.id == sid)
-                .map(|s| canonical_profile_id(&s.agent_type))
+                .session_canonical_profile(&sid)
                 .and_then(profile_by_id)
                 .is_some_and(|p| p.capabilities().supports_ctx);
-            if supports_ctx {
+            if supports_ctx && !self.is_layer_a_ctx_fresh(&sid) {
                 let _ = self.shell.set_session_ctx_pct(&sid, v);
             }
         }
