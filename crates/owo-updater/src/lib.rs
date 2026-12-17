@@ -6,22 +6,54 @@ use owo_ctl::{
     AbilityManifest, BackoffConfig, Envelope, ErrorCode, ErrorObject, ProductDaemonRunner,
     RunnerExit, SessionExit,
 };
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use std::{
-    io::{self, Read},
+    collections::BTreeMap,
+    fs::{self, DirBuilder, File, OpenOptions},
+    io::{self, Read, Write},
+    os::unix::{
+        fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
+        process::CommandExt,
+    },
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::{AtomicBool, AtomicU64, Ordering},
     thread::{self, JoinHandle},
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const KEY: &str = "updater.cutting-edge";
 const TAIL: usize = 4096;
 
+/// Default worker watchdog timeout (25 minutes).
+pub const DEFAULT_WATCHDOG_TIMEOUT: Duration = Duration::from_secs(25 * 60);
+
+/// Maximum number of persistent worker build logs retained under `$OWO_HOME/global/logs/updater/`.
+pub const MAX_PERSISTED_BUILD_LOGS: usize = 5;
+
+/// Durable updater status state filename under `$OWO_HOME/global/`.
+pub const UPDATER_STATE_FILENAME: &str = "updater-state.json";
+
+/// Persisted updater environment filename under `$OWO_HOME/global/`.
+pub const UPDATER_ENV_FILENAME: &str = "updater-env.json";
+
+const MAX_STATE_FILE_BYTES: u64 = 1024 * 1024;
+const MAX_ENV_FILE_BYTES: u64 = 64 * 1024;
+
+static LOG_SEQ: AtomicU64 = AtomicU64::new(1);
+
 pub fn manifest() -> Result<AbilityManifest> {
-    let schema = json!({"type":"object","properties":{"cutting-edge":{"type":"boolean"},"config_rev":{"type":"integer"},"running":{"type":"boolean"},"last":{"type":["object","null"]}}});
+    let schema = json!({
+        "type": "object",
+        "properties": {
+            "cutting-edge": {"type": "boolean"},
+            "config_rev": {"type": "integer"},
+            "running": {"type": "boolean"},
+            "last": {"type": ["object", "null"]},
+            "installed_commits": {"type": "object"}
+        }
+    });
     let commands = [
         (
             "status",
@@ -42,14 +74,17 @@ pub fn manifest() -> Result<AbilityManifest> {
     ]
     .map(|(verb, description)| {
         json!({
-            "name":format!("updater.{verb}"),"description":description,
-            "input_schema":{"type":"object","properties":{},"additionalProperties":false},
-            "output_schema":schema,"requires_approval":false,
-            "idempotent":verb!="check","risk_tier":if verb=="status" {"read_only"} else {"write"}
+            "name": format!("updater.{verb}"),
+            "description": description,
+            "input_schema": {"type": "object", "properties": {}, "additionalProperties": false},
+            "output_schema": schema,
+            "requires_approval": false,
+            "idempotent": verb != "check",
+            "risk_tier": if verb == "status" { "read_only" } else { "write" }
         })
     });
     Ok(serde_json::from_value(
-        json!({"commands":commands,"state_schemas":{"status":schema}}),
+        json!({"commands": commands, "state_schemas": {"status": schema}}),
     )?)
 }
 
@@ -60,30 +95,344 @@ fn now() -> Result<u64> {
         .try_into()?)
 }
 
-fn run(worker: &Path) -> io::Result<Value> {
+fn now_saturating_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
+fn open_regular_nofollow(path: &Path) -> io::Result<File> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)?;
+    let meta = file.metadata()?;
+    if !meta.file_type().is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "expected a regular file",
+        ));
+    }
+    Ok(file)
+}
+
+fn ensure_dir_0700(dir: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("'{}' is a symlink or not a directory", dir.display()),
+                ));
+            }
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+            Ok(())
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
+        }
+        Err(err) => Err(err),
+    }
+}
+
+fn write_atomic_0600(dest: &Path, bytes: &[u8]) -> io::Result<()> {
+    if let Ok(meta) = fs::symlink_metadata(dest) {
+        if meta.file_type().is_symlink() || meta.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("refusing to overwrite non-regular '{}'", dest.display()),
+            ));
+        }
+    }
+    let parent = dest
+        .parent()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "destination has no parent"))?;
+    ensure_dir_0700(parent)?;
+    let seq = LOG_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = parent.join(format!(
+        ".{}.{}.{seq}.tmp",
+        dest.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("updater"),
+        std::process::id()
+    ));
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&tmp)?;
+    file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    drop(file);
+    if let Err(err) = fs::rename(&tmp, dest) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+    Ok(())
+}
+
+/// Loads optional persisted environment variables from `$OWO_HOME/global/updater-env.json`.
+pub fn load_updater_env(home: &Path) -> BTreeMap<String, String> {
+    let path = home.join("global").join(UPDATER_ENV_FILENAME);
+    let Ok(file) = open_regular_nofollow(&path) else {
+        return BTreeMap::new();
+    };
+    let mut buf = Vec::new();
+    if file.take(MAX_ENV_FILE_BYTES + 1).read_to_end(&mut buf).is_err() {
+        return BTreeMap::new();
+    }
+    if buf.len() as u64 > MAX_ENV_FILE_BYTES {
+        return BTreeMap::new();
+    }
+    let Ok(Value::Object(map)) = serde_json::from_slice::<Value>(&buf) else {
+        return BTreeMap::new();
+    };
+    let mut out = BTreeMap::new();
+    for (k, v) in map {
+        if k.is_empty()
+            || k == "OWO_UPDATE_MANAGED"
+            || k.bytes().any(|b| b == 0 || b == b'=')
+        {
+            continue;
+        }
+        if let Some(s) = v.as_str() {
+            if !s.bytes().any(|b| b == 0) {
+                out.insert(k, s.to_owned());
+            }
+        }
+    }
+    out
+}
+
+/// Reads installed product commits from `$OWO_HOME/global/releases/current/release.json`
+/// and legacy `.cutting-edge-<product>` receipts.
+#[must_use]
+pub fn read_installed_commits(home: Option<&Path>) -> Value {
+    let Some(home) = home else {
+        return Value::Object(Map::new());
+    };
+    let current = home.join("global").join("releases").join("current");
+    let Ok(resolved) = current.canonicalize() else {
+        return Value::Object(Map::new());
+    };
+    let mut commits: BTreeMap<String, String> = BTreeMap::new();
+
+    // 1. Read `release.json` commits map when present.
+    let meta_path = resolved.join("release.json");
+    if let Ok(file) = open_regular_nofollow(&meta_path) {
+        let mut buf = Vec::new();
+        if file
+            .take(MAX_ENV_FILE_BYTES + 1)
+            .read_to_end(&mut buf)
+            .is_ok()
+            && (buf.len() as u64) <= MAX_ENV_FILE_BYTES
+        {
+            if let Ok(Value::Object(obj)) = serde_json::from_slice::<Value>(&buf) {
+                if let Some(Value::Object(cmap)) = obj.get("commits") {
+                    for (prod, sha) in cmap {
+                        if let Some(s) = sha.as_str() {
+                            if !s.is_empty() && s.chars().all(|c| c.is_ascii_hexdigit()) {
+                                commits.insert(prod.clone(), s.to_ascii_lowercase());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Merge legacy `.cutting-edge-<product>` receipts when not already populated.
+    for product in ["core", "speak", "macros"] {
+        if commits.contains_key(product) {
+            continue;
+        }
+        let receipt = resolved.join(format!(".cutting-edge-{product}"));
+        if let Ok(mut file) = open_regular_nofollow(&receipt) {
+            let mut raw = String::new();
+            if file.read_to_string(&mut raw).is_ok() {
+                let trimmed = raw.trim();
+                if trimmed.len() == 40 && trimmed.chars().all(|c| c.is_ascii_hexdigit()) {
+                    commits.insert(product.to_owned(), trimmed.to_ascii_lowercase());
+                }
+            }
+        }
+    }
+
+    let map: Map<String, Value> = commits
+        .into_iter()
+        .map(|(k, v)| (k, Value::String(v)))
+        .collect();
+    Value::Object(map)
+}
+
+fn prepare_build_log(home: &Path) -> io::Result<(PathBuf, File)> {
+    let logs_dir = home.join("global").join("logs").join("updater");
+    ensure_dir_0700(&logs_dir)?;
+    let seq = LOG_SEQ.fetch_add(1, Ordering::Relaxed);
+    let ts = now_saturating_ms();
+    let log_path = logs_dir.join(format!("build-{ts:015}-{seq:04}.log"));
+    let file = OpenOptions::new()
+        .create_new(true)
+        .append(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&log_path)?;
+    file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    prune_build_logs(&logs_dir, MAX_PERSISTED_BUILD_LOGS);
+    Ok((log_path, file))
+}
+
+fn prune_build_logs(logs_dir: &Path, keep: usize) {
+    let Ok(entries) = fs::read_dir(logs_dir) else {
+        return;
+    };
+    let mut logs: Vec<PathBuf> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().to_str()?.to_owned();
+            if name.starts_with("build-") && name.ends_with(".log") {
+                let path = entry.path();
+                if fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_file()) {
+                    return Some(path);
+                }
+            }
+            None
+        })
+        .collect();
+    logs.sort();
+    let remove_count = logs.len().saturating_sub(keep);
+    for stale in logs.into_iter().take(remove_count) {
+        let _ = fs::remove_file(stale);
+    }
+}
+
+fn terminate_process_group(pid: u32, grace: Duration) {
+    let Ok(pgid) = i32::try_from(pid) else {
+        return;
+    };
+    if pgid <= 0 {
+        return;
+    }
+    // SAFETY: `pgid` is a valid positive child process group ID created via `process_group(0)`.
+    unsafe {
+        let _ = libc::kill(-pgid, libc::SIGTERM);
+    }
+    let deadline = Instant::now() + grace;
+    while Instant::now() < deadline {
+        // SAFETY: signal 0 probes whether any process remains in the group without delivering a signal.
+        let alive = unsafe { libc::kill(-pgid, 0) };
+        if alive != 0 {
+            return;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    // SAFETY: escalate to SIGKILL on the isolated worker process group after grace expiry.
+    unsafe {
+        let _ = libc::kill(-pgid, libc::SIGKILL);
+    }
+}
+
+/// Runs the external update worker under a process-group watchdog timeout, persisting build logs
+/// (last 5 kept) and loading `$OWO_HOME/global/updater-env.json` when `home` is configured.
+pub fn run_worker(worker: &Path, home: Option<&Path>, timeout: Duration) -> io::Result<Value> {
     let (mut reader, writer) = io::pipe()?;
-    let mut child = Command::new(worker)
-        .envs([("OWO_UPDATE_MANAGED", "1")])
+    let log_bundle = match home {
+        Some(h) => match prepare_build_log(h) {
+            Ok((path, file)) => Some((path, file)),
+            Err(err) => {
+                eprintln!("owo-updater: failed to create persistent build log: {err}");
+                None
+            }
+        },
+        None => None,
+    };
+    let log_path = log_bundle.as_ref().map(|(p, _)| p.clone());
+    let mut log_writer = log_bundle.map(|(_, f)| f);
+
+    let mut cmd = Command::new(worker);
+    if let Some(h) = home {
+        for (k, v) in load_updater_env(h) {
+            cmd.env(k, v);
+        }
+    }
+    if let Some(ref lp) = log_path {
+        cmd.env("OWO_UPDATER_LOG_FILE", lp);
+    }
+    cmd.env("OWO_UPDATE_MANAGED", "1")
         .stdin(Stdio::null())
         .stderr(writer.try_clone()?)
         .stdout(writer)
-        .spawn()?;
-    let mut tail = Vec::with_capacity(TAIL);
-    let mut block = [0; TAIL];
-    let output = loop {
-        match reader.read(&mut block) {
-            Ok(0) => break Ok(String::from_utf8_lossy(&tail).trim().to_owned()),
-            Ok(n) => {
-                tail.drain(..(tail.len() + n).saturating_sub(TAIL));
-                tail.extend_from_slice(&block[..n]);
+        .process_group(0);
+
+    let mut child = cmd.spawn()?;
+    drop(cmd);
+
+    let reader_handle = thread::Builder::new().spawn(move || -> io::Result<String> {
+        let mut tail = Vec::with_capacity(TAIL);
+        let mut block = [0u8; TAIL];
+        loop {
+            match reader.read(&mut block) {
+                Ok(0) => break Ok(String::from_utf8_lossy(&tail).trim().to_owned()),
+                Ok(n) => {
+                    if let Some(ref mut log_file) = log_writer {
+                        let _ = log_file.write_all(&block[..n]);
+                    }
+                    tail.drain(..(tail.len() + n).saturating_sub(TAIL));
+                    tail.extend_from_slice(&block[..n]);
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => break Err(e),
             }
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) => break Err(e),
         }
+    })?;
+
+    let deadline = Instant::now() + timeout;
+    let mut timed_out = false;
+    let exit_status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            timed_out = true;
+            let grace = Duration::from_secs(5).min(timeout);
+            terminate_process_group(child.id(), grace);
+            break child.wait()?;
+        }
+        thread::sleep(Duration::from_millis(25));
     };
-    drop(reader);
-    let exit = child.wait()?;
-    Ok(json!({"success":exit.success(),"exit_code":exit.code(),"output":output?}))
+
+    let output_str = match reader_handle.join() {
+        Ok(Ok(s)) => s,
+        Ok(Err(err)) => return Err(err),
+        Err(_) => String::new(),
+    };
+
+    let mut report = Map::new();
+    if timed_out {
+        let timeout_secs = timeout.as_secs();
+        let suffix = format!("[worker timed out after {timeout_secs}s]");
+        let combined = if output_str.is_empty() {
+            suffix
+        } else {
+            format!("{output_str}\n{suffix}")
+        };
+        report.insert("success".to_owned(), Value::Bool(false));
+        report.insert("timed_out".to_owned(), Value::Bool(true));
+        report.insert("timeout_secs".to_owned(), Value::from(timeout_secs));
+        report.insert("exit_code".to_owned(), Value::Null);
+        report.insert("output".to_owned(), Value::String(combined));
+    } else {
+        report.insert("success".to_owned(), Value::Bool(exit_status.success()));
+        report.insert("exit_code".to_owned(), json!(exit_status.code()));
+        report.insert("output".to_owned(), Value::String(output_str));
+    }
+    if let Some(lp) = log_path {
+        report.insert("log_path".to_owned(), Value::String(lp.display().to_string()));
+    }
+    Ok(Value::Object(report))
 }
 
 pub struct Updater {
@@ -91,6 +440,8 @@ pub struct Updater {
     active: Option<JoinHandle<io::Result<Value>>>,
     last: Value,
     release: Option<(PathBuf, PathBuf)>,
+    home: Option<PathBuf>,
+    watchdog_timeout: Duration,
 }
 
 impl Updater {
@@ -100,6 +451,77 @@ impl Updater {
             active: None,
             last: Value::Null,
             release: None,
+            home: None,
+            watchdog_timeout: DEFAULT_WATCHDOG_TIMEOUT,
+        }
+    }
+
+    /// Configures `$OWO_HOME` for durable `updater-state.json`, persistent last-5 build logs,
+    /// `updater-env.json` loading, and `installed_commits` reporting.
+    pub fn with_home(&mut self, home: PathBuf) -> Result<()> {
+        let loaded = self.load_persisted_state(&home);
+        if self.last.is_null() && !loaded.is_null() {
+            self.last = loaded;
+        }
+        self.home = Some(home);
+        Ok(())
+    }
+
+    /// Overrides the worker watchdog timeout (defaults to 25 minutes).
+    pub fn with_watchdog_timeout(&mut self, timeout: Duration) {
+        self.watchdog_timeout = timeout;
+    }
+
+    /// Returns the most recent completed worker report.
+    #[must_use]
+    pub fn last_report(&self) -> &Value {
+        &self.last
+    }
+
+    fn load_persisted_state(&self, home: &Path) -> Value {
+        let path = home.join("global").join(UPDATER_STATE_FILENAME);
+        let Ok(file) = open_regular_nofollow(&path) else {
+            return Value::Null;
+        };
+        let mut buf = Vec::new();
+        if file
+            .take(MAX_STATE_FILE_BYTES + 1)
+            .read_to_end(&mut buf)
+            .is_err()
+        {
+            return Value::Null;
+        }
+        if buf.len() as u64 > MAX_STATE_FILE_BYTES {
+            return Value::Null;
+        }
+        match serde_json::from_slice::<Value>(&buf) {
+            Ok(Value::Object(mut obj)) => obj.remove("last").unwrap_or(Value::Null),
+            _ => Value::Null,
+        }
+    }
+
+    fn persist_state(&self) {
+        let Some(ref home) = self.home else {
+            return;
+        };
+        let path = home.join("global").join(UPDATER_STATE_FILENAME);
+        let payload = json!({
+            "schema_version": 1,
+            "updated_unix_ms": now_saturating_ms(),
+            "last": self.last,
+        });
+        match serde_json::to_vec_pretty(&payload) {
+            Ok(bytes) => {
+                if let Err(err) = write_atomic_0600(&path, &bytes) {
+                    eprintln!(
+                        "owo-updater: failed to persist '{}': {err}",
+                        path.display()
+                    );
+                }
+            }
+            Err(err) => {
+                eprintln!("owo-updater: failed to serialize updater state: {err}");
+            }
         }
     }
 
@@ -113,7 +535,6 @@ impl Updater {
     }
 
     fn refresh(&self) -> Result<()> {
-        use std::os::unix::process::CommandExt;
         if let Some((executable, current)) = &self.release {
             let target = current.canonicalize()?;
             if *executable != target {
@@ -127,7 +548,7 @@ impl Updater {
     }
 
     fn status(&self, hub: &mut Hub, setting: Option<(bool, u64)>) -> Result<Value> {
-        let mut config = hub.call("config.get", json!({"key":KEY}))?;
+        let mut config = hub.call("config.get", json!({"key": KEY}))?;
         let mut enabled = config["value"] == true;
         if let Some((want, deadline)) = setting.filter(|(want, _)| *want != enabled) {
             if now()? >= deadline {
@@ -135,19 +556,23 @@ impl Updater {
             }
             config = hub.call(
                 "config.set",
-                json!({"entries":[{"key":KEY,"value":want}],"expected_rev":config["config_rev"]}),
+                json!({"entries": [{"key": KEY, "value": want}], "expected_rev": config["config_rev"]}),
             )?;
             enabled = want;
         }
-        Ok(
-            json!({"cutting-edge":enabled,"config_rev":config["config_rev"],"running":self.active.is_some(),"last":self.last}),
-        )
+        Ok(json!({
+            "cutting-edge": enabled,
+            "config_rev": config["config_rev"],
+            "running": self.active.is_some(),
+            "last": self.last,
+            "installed_commits": read_installed_commits(self.home.as_deref()),
+        }))
     }
 
     fn publish(hub: &mut Hub, status: &Value) -> Result<()> {
         hub.call(
             "state.publish",
-            json!({"service_id":"updater","key":"status","payload":status}),
+            json!({"service_id": "updater", "key": "status", "payload": status}),
         )?;
         Ok(())
     }
@@ -177,10 +602,15 @@ impl Updater {
                 return Err("Update already running".into());
             }
             let worker = self.worker.clone();
+            let home = self.home.clone();
+            let timeout = self.watchdog_timeout;
             if now()? >= deadline {
                 return Err("Update request expired".into());
             }
-            self.active = Some(thread::Builder::new().spawn(move || run(&worker))?);
+            self.active = Some(
+                thread::Builder::new()
+                    .spawn(move || run_worker(&worker, home.as_deref(), timeout))?,
+            );
             status["running"] = json!(true);
         }
         Ok(status)
@@ -255,9 +685,10 @@ impl Updater {
                 let task = self.active.take().ok_or("Missing worker")?;
                 self.last = match task.join().map_err(|_| "Update worker thread failed")? {
                     Ok(report) => report,
-                    Err(err) => json!({"success":false,"output":err.to_string()}),
+                    Err(err) => json!({"success": false, "output": err.to_string()}),
                 };
                 self.last["finished_unix_ms"] = json!(now()?);
+                self.persist_state();
                 published = self.status(hub, None)?;
                 Self::publish(hub, &published)?;
                 if let Err(err) = self.refresh() {
@@ -303,6 +734,18 @@ impl Updater {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::symlink;
+
+    fn temp_home(tag: &str) -> Result<PathBuf> {
+        let seq = LOG_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = PathBuf::from(format!(
+            "/tmp/owoupd-{tag}-{}-{seq}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir)?;
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
+        Ok(dir)
+    }
 
     #[test]
     fn launchd_runs_the_control_cli_at_minute_zero() -> Result<()> {
@@ -316,13 +759,14 @@ mod tests {
         let jobs: Value = serde_json::from_slice(&output.stdout)?;
         assert_eq!(jobs[0]["Label"], "dev.owo.updater");
         assert_eq!(jobs[0]["AbandonProcessGroup"], true);
-        assert_eq!(jobs[1]["StartCalendarInterval"], json!({"Minute":0}));
+        assert_eq!(jobs[1]["StartCalendarInterval"], json!({"Minute": 0}));
         let argv = jobs[1]["ProgramArguments"]
             .as_array()
             .ok_or("missing argv")?;
         assert!(argv[0]
             .as_str()
-            .is_some_and(|p| p.ends_with("/releases/current/owo")));
+            .is_some_and(|p| p.ends_with("/releases/current/owo")
+                || p.ends_with("/releases/current/bin/owo")));
         assert_eq!(argv[1..], [json!("updater"), json!("check")]);
         assert!(jobs[1].get("RunAtLoad").is_none());
         Ok(())
@@ -335,6 +779,94 @@ mod tests {
         for cmd in &manifest.commands {
             assert_eq!(cmd.input_schema["additionalProperties"], false);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn watchdog_terminates_hung_worker_and_retains_last_five_logs() -> Result<()> {
+        let home = temp_home("watchdog")?;
+        let worker = home.join("hang.sh");
+        fs::write(&worker, "#!/bin/sh\necho starting\nsleep 30\n")?;
+        fs::set_permissions(&worker, fs::Permissions::from_mode(0o700))?;
+
+        let report = run_worker(&worker, Some(&home), Duration::from_millis(200))?;
+        assert_eq!(report["success"], false);
+        assert_eq!(report["timed_out"], true);
+        let log_path = PathBuf::from(report["log_path"].as_str().ok_or("missing log_path")?);
+        assert!(log_path.is_file());
+        assert!(fs::read_to_string(&log_path)?.contains("starting"));
+
+        // Run 7 fast failing builds and verify strictly 5 most recent logs persist.
+        let fail_worker = home.join("fail.sh");
+        fs::write(&fail_worker, "#!/bin/sh\necho build-failed-line\nexit 1\n")?;
+        fs::set_permissions(&fail_worker, fs::Permissions::from_mode(0o700))?;
+        for _ in 0..7 {
+            let r = run_worker(&fail_worker, Some(&home), Duration::from_secs(5))?;
+            assert_eq!(r["success"], false);
+        }
+        let logs_dir = home.join("global/logs/updater");
+        let count = fs::read_dir(&logs_dir)?
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with("build-"))
+            .count();
+        assert_eq!(count, MAX_PERSISTED_BUILD_LOGS);
+        fs::remove_dir_all(&home)?;
+        Ok(())
+    }
+
+    #[test]
+    fn updater_persists_state_loads_env_and_reads_installed_commits() -> Result<()> {
+        let home = temp_home("state-env")?;
+        let global = home.join("global");
+        fs::create_dir_all(&global)?;
+        fs::set_permissions(&global, fs::Permissions::from_mode(0o700))?;
+
+        // Write updater-env.json and verify worker receives env while OWO_UPDATE_MANAGED=1 is forced.
+        write_atomic_0600(
+            &global.join(UPDATER_ENV_FILENAME),
+            br#"{"OWO_TEST_CUSTOM":"hello-env","OWO_UPDATE_MANAGED":"0"}"#,
+        )?;
+        let env_worker = home.join("env.sh");
+        fs::write(
+            &env_worker,
+            "#!/bin/sh\necho \"M=$OWO_UPDATE_MANAGED C=$OWO_TEST_CUSTOM L=$OWO_UPDATER_LOG_FILE\"\n",
+        )?;
+        fs::set_permissions(&env_worker, fs::Permissions::from_mode(0o700))?;
+        let out = run_worker(&env_worker, Some(&home), Duration::from_secs(5))?;
+        assert_eq!(out["success"], true);
+        let text = out["output"].as_str().ok_or("missing output")?;
+        assert!(text.contains("M=1"), "expected M=1, got {text}");
+        assert!(text.contains("C=hello-env"), "expected C=hello-env, got {text}");
+        assert!(text.contains("L="), "expected log file env, got {text}");
+
+        // Persist durable updater-state.json and verify reload into a fresh Updater instance.
+        let mut u1 = Updater::new(env_worker.clone());
+        u1.with_home(home.clone())?;
+        u1.last = json!({"success": true, "output": "core updated abcdef123456"});
+        u1.persist_state();
+        let mut u2 = Updater::new(env_worker);
+        u2.with_home(home.clone())?;
+        assert_eq!(u2.last_report()["output"], "core updated abcdef123456");
+
+        // Verify installed_commits reads both release.json and legacy .cutting-edge-* receipts.
+        let releases = global.join("releases");
+        let rel = releases.join("20261217T160000Z-0001-aaaaaaaaaaaa");
+        fs::create_dir_all(&rel)?;
+        let core_sha = "a".repeat(40);
+        let macros_sha = "b".repeat(40);
+        write_atomic_0600(
+            &rel.join("release.json"),
+            format!(r#"{{"schema_version":1,"commits":{{"core":"{core_sha}"}}}}"#).as_bytes(),
+        )?;
+        write_atomic_0600(&rel.join(".cutting-edge-macros"), macros_sha.as_bytes())?;
+        symlink(rel.file_name().ok_or("rel name")?, releases.join("current"))?;
+
+        let commits = read_installed_commits(Some(&home));
+        assert_eq!(commits["core"], core_sha);
+        assert_eq!(commits["macros"], macros_sha);
+        assert!(commits.get("speak").is_none());
+
+        fs::remove_dir_all(&home)?;
         Ok(())
     }
 }

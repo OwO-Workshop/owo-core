@@ -167,38 +167,45 @@ class Activation(unittest.TestCase):
             edge.resolve_identity({'OWO_CODESIGN_IDENTITY': '', 'OWO_DEV_CERT': 'OwO Dev'}),
             'OwO Dev',
         )
-        self.assertEqual(edge.resolve_identity({}), 'Apple Development')
+        # Empty lets scripts/codesign-owo.sh auto-detect Developer ID Application -> Apple Development.
+        self.assertEqual(edge.resolve_identity({}), '')
 
-    def test_link_binary_creates_libexec_and_rejects_symlink(self):
+    def test_link_binary_creates_libexec_and_rejects_symlink_and_skips_gui(self):
         dest = self.root / 'stage-link'
         dest.mkdir()
-        exe = dest / 'owo-mux'
+        exe = dest / 'owo-authd'
         exe.write_text('bin')
-        edge.link_binary(dest, 'owo-mux', exe)
-        self.assertTrue((dest / 'libexec/owo-mux').samefile(exe))
+        edge.link_binary(dest, 'owo-authd', exe)
+        self.assertTrue((dest / 'libexec/owo-authd').samefile(exe))
+
+        # GUI binaries MUST NOT be linked into libexec/.
+        mux = dest / 'owo-mux'
+        mux.write_text('bin')
+        edge.link_binary(dest, 'owo-mux', mux)
+        self.assertFalse((dest / 'libexec/owo-mux').exists())
 
         bad = self.root / 'stage-symlink'
         bad.mkdir()
         outside = self.root / 'outside'
         outside.mkdir()
         (bad / 'libexec').symlink_to(outside)
-        bad_exe = bad / 'owo-mux'
+        bad_exe = bad / 'owo-authd'
         bad_exe.write_text('bin')
         with self.assertRaises(RuntimeError):
-            edge.link_binary(bad, 'owo-mux', bad_exe)
+            edge.link_binary(bad, 'owo-authd', bad_exe)
 
     def test_stage_core_stages_runtime_packs_without_embedded_assets_and_refreshes_manifests(self):
         with tempfile.TemporaryDirectory(dir=self.root) as tmp:
             source = Path(tmp) / 'source'
             release_bins = source / 'target/release'
             release_bins.mkdir(parents=True)
-            for name in ('owo', 'owod', 'owo-updater', 'owo-mux', 'owo-ptyd', 'owo-buddy-app'):
+            for name in ('owo', 'owod', 'owo-updater', 'owo-mux', 'owo-ptyd', 'owo-buddy-app', 'owo-authd'):
                 p = release_bins / name
                 p.write_text(f'bin-{name}')
                 p.chmod(0o755)
             scripts_dir = source / 'scripts'
             scripts_dir.mkdir()
-            for helper in ('cutting-edge-worker.sh', 'cutting_edge.py'):
+            for helper in ('cutting-edge-worker.sh', 'cutting_edge.py', 'codesign-owo.sh'):
                 h = scripts_dir / helper
                 h.write_text('#!/bin/sh\n')
                 h.chmod(0o755)
@@ -217,8 +224,12 @@ class Activation(unittest.TestCase):
             comps.mkdir(parents=True)
             (comps / 'mux.json').write_text(json.dumps({'schema_version': 2, 'service_id': 'mux', 'version': '1.0.0'}))
             (comps / 'speak.json').write_text(json.dumps({'schema_version': 2, 'service_id': 'speak', 'version': '2.0.0'}))
+            # Simulate legacy stale copies inherited from an older release.
             (dest / 'OwO Buddy.app/Contents').mkdir(parents=True)
             (dest / 'OwO Buddy.app/Contents/stale').write_text('old')
+            (dest / 'libexec').mkdir(parents=True)
+            (dest / 'libexec/owo-mux').write_text('stale-gui')
+            (dest / 'owo-authd').write_text('stale-root-dupe')
 
             for biome_id in ('ancient-temple', 'space'):
                 bdir = source / 'spec/packs/biomes' / biome_id
@@ -253,17 +264,35 @@ class Activation(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 edge.sync_live_packs(dest, bad_home)
             self.assertFalse(any(outside.iterdir()))
-            self.assertTrue((dest / 'libexec/owo-buddy-app').samefile(dest / 'owo-buddy-app'))
-            self.assertTrue((dest / 'libexec/owo-mux').samefile(dest / 'owo-mux'))
+
+            # Canonical layout: bin/{owo,owod} + libexec/<daemon>; zero GUI binaries in libexec/ or root;
+            # zero root-level daemon dupes.
+            self.assertTrue((dest / 'bin/owo').is_file())
+            self.assertTrue((dest / 'bin/owod').is_file())
+            self.assertTrue((dest / 'libexec/owo-ptyd').is_file())
+            self.assertTrue((dest / 'libexec/owo-authd').is_file())
+            self.assertTrue((dest / 'libexec/owo-updater').is_file())
+            self.assertTrue((dest / 'libexec/cutting_edge.py').is_file())
+            self.assertFalse((dest / 'libexec/owo-mux').exists())
+            self.assertFalse((dest / 'libexec/owo-buddy-app').exists())
+            self.assertFalse((dest / 'owo-authd').exists())
             self.assertFalse((dest / 'OwO Buddy.app/Contents/stale').exists())
 
             pkg_mux = [c for c in commands if len(c) > 1 and c[1] == 'scripts/package-mux-app.sh']
             pkg_buddy = [c for c in commands if len(c) > 1 and c[1] == 'scripts/package-buddy-app.sh']
             self.assertEqual(len(pkg_mux), 1)
             self.assertEqual(len(pkg_buddy), 1)
-            signed_targets = [c[-1] for c in commands if c[:2] == ('codesign', '--force')]
-            self.assertIn(str(dest / 'OwO Mux.app'), signed_targets)
-            self.assertIn(str(dest / 'OwO Buddy.app'), signed_targets)
+            self.assertIn('--sign', pkg_mux[0])
+            self.assertIn('--bundle-version', pkg_mux[0])
+            self.assertIn('--sign', pkg_buddy[0])
+            self.assertIn('--bundle-version', pkg_buddy[0])
+            self.assertEqual(pkg_mux[0][-1], str(dest / edge.STAGED_APPS_DIRNAME))
+            self.assertEqual(pkg_buddy[0][-1], str(dest / edge.STAGED_APPS_DIRNAME))
+
+            codesign_helper_cmds = [c for c in commands if len(c) > 1 and c[1].endswith('scripts/codesign-owo.sh')]
+            signed_targets = [c[-1] for c in codesign_helper_cmds]
+            self.assertIn(str(dest / 'bin/owod'), signed_targets)
+            self.assertIn(str(dest / 'libexec/owo-authd'), signed_targets)
 
             self.assertEqual(json.loads((comps / 'mux.json').read_text())['version'], '2.1.0')
             self.assertEqual(json.loads((comps / 'auth.json').read_text())['version'], '2.1.0')
@@ -316,7 +345,8 @@ class Activation(unittest.TestCase):
                 return MagicMock(returncode=0, stdout=f'\tprogram = {self.root}/current/libexec/owo-authd\n\tpid = 200\n')
             return MagicMock(returncode=113, stdout='')
 
-        with patch.object(edge, 'running', return_value=active), \
+        with patch.dict(os.environ, {'OWO_LAUNCHCTL': '', 'OWO_APP_LAUNCH': ''}), \
+                patch.object(edge, 'running', return_value=active), \
                 patch.object(edge, 'control', return_value={'services': [
                     {'service_id': 'auth'}, {'service_id': 'stats'}, {'service_id': 'buddy'}
                 ]}), \
@@ -340,6 +370,7 @@ class Activation(unittest.TestCase):
                 call(self.new / 'OwO Buddy.app/Contents/MacOS/owo-buddy-app', ['--window']),
             ])
             self.assertEqual(start.call_count, 2)
+            self.assertIn(call(self.new, {'buddy'}), ready.call_args_list)
             self.assertEqual(ready.call_args_list[-1], call(self.new, {'auth', 'stats', 'buddy'}))
 
     def test_restart_rollback_kickstarts_launchd_managed_authd_back_to_old(self):
@@ -367,7 +398,8 @@ class Activation(unittest.TestCase):
             kick_targets_seen.append((self.current.resolve(), args))
             return ''
 
-        with patch.object(edge, 'running', return_value=active), \
+        with patch.dict(os.environ, {'OWO_LAUNCHCTL': '', 'OWO_APP_LAUNCH': ''}), \
+                patch.object(edge, 'running', return_value=active), \
                 patch.object(edge, 'control', return_value={'services': [
                     {'service_id': 'auth'}, {'service_id': 'stats'}
                 ]}), \
@@ -406,7 +438,8 @@ class Activation(unittest.TestCase):
                 return MagicMock(returncode=0, stdout=f'\tprogram = {self.root}/current/libexec/owo-authd\n\tpid = 999\n')
             return MagicMock(returncode=113, stdout='')
 
-        with patch.object(edge, 'running', return_value=active), \
+        with patch.dict(os.environ, {'OWO_LAUNCHCTL': '', 'OWO_APP_LAUNCH': ''}), \
+                patch.object(edge, 'running', return_value=active), \
                 patch.object(edge, 'control', return_value={'services': [{'service_id': 'auth'}]}), \
                 patch.object(edge.subprocess, 'run', side_effect=fake_launchctl_print), \
                 patch.object(edge, 'stop') as stop:
@@ -555,7 +588,8 @@ class Activation(unittest.TestCase):
             if release == self.new:
                 alive_pids.pop(600, None)
 
-        with patch.object(edge.sys, 'platform', 'darwin'), \
+        with patch.dict(os.environ, {'OWO_APP_LAUNCH': ''}), \
+                patch.object(edge.sys, 'platform', 'darwin'), \
                 patch.object(edge.time, 'sleep'), \
                 patch.object(edge, 'running', return_value=active), \
                 patch.object(edge, 'control', return_value={'capturing': False}), \
@@ -595,7 +629,8 @@ class Activation(unittest.TestCase):
             if sig == signal.SIGTERM:
                 alive_pids.pop(pid, None)
 
-        with patch.object(edge.sys, 'platform', 'darwin'), \
+        with patch.dict(os.environ, {'OWO_APP_LAUNCH': ''}), \
+                patch.object(edge.sys, 'platform', 'darwin'), \
                 patch.object(edge.time, 'sleep'), \
                 patch.object(edge, 'running', return_value=active), \
                 patch.object(edge, 'control', return_value={'state': 'idle'}), \
@@ -630,7 +665,8 @@ class Activation(unittest.TestCase):
                 alive_pids[610] = str(new_exe)
             return MagicMock(returncode=0)
 
-        with patch.object(edge.sys, 'platform', 'darwin'), \
+        with patch.dict(os.environ, {'OWO_APP_LAUNCH': ''}), \
+                patch.object(edge.sys, 'platform', 'darwin'), \
                 patch.object(edge, 'running', return_value=active), \
                 patch.object(edge, 'control', return_value={'capturing': False}), \
                 patch.object(edge, 'stop') as stop_mock, \
@@ -662,7 +698,8 @@ class Activation(unittest.TestCase):
             alive_pids[612] = str(old_exe)
             return MagicMock(returncode=0)
 
-        with patch.object(edge.sys, 'platform', 'darwin'), \
+        with patch.dict(os.environ, {'OWO_APP_LAUNCH': ''}), \
+                patch.object(edge.sys, 'platform', 'darwin'), \
                 patch.object(edge, 'running', return_value=active), \
                 patch.object(edge, 'control', return_value={'capturing': False}), \
                 patch.object(edge, 'stop') as stop_mock, \
@@ -699,7 +736,8 @@ class Activation(unittest.TestCase):
                 raise subprocess.CalledProcessError(1, args)
             raise AssertionError(f'unexpected query: {args}')
 
-        with patch.object(edge.sys, 'platform', 'darwin'), \
+        with patch.dict(os.environ, {'OWO_APP_LAUNCH': ''}), \
+                patch.object(edge.sys, 'platform', 'darwin'), \
                 patch.object(edge, 'LAUNCH_DISCOVER_ATTEMPTS', 2), \
                 patch.object(edge.time, 'sleep'), \
                 patch.object(edge, 'query', side_effect=fake_query), \
@@ -742,7 +780,8 @@ class Activation(unittest.TestCase):
                 return f'{uid} /usr/bin/unrelated'
             raise AssertionError(f'unexpected query: {args}')
 
-        with patch.object(edge.sys, 'platform', 'darwin'), \
+        with patch.dict(os.environ, {'OWO_APP_LAUNCH': ''}), \
+                patch.object(edge.sys, 'platform', 'darwin'), \
                 patch.object(edge, 'query', side_effect=fake_query), \
                 patch.object(edge.subprocess, 'run'), \
                 patch.object(edge.subprocess, 'Popen') as popen_mock, \
@@ -775,6 +814,261 @@ class Activation(unittest.TestCase):
                 stuck.wait(timeout=0)
             stuck.terminate()
             self.assertEqual(stuck.poll(), 0)
+
+    def test_running_accepts_canonical_socket_and_rejects_custom_socket(self):
+        sock = self.home / 'global/run/owod.sock'
+        buddyd = self.old / 'libexec/owo-buddyd'
+        hw = self.old / 'libexec/owo-hw-broker'
+        stats = self.old / 'libexec/owo-stats'
+
+        def fake_query_canonical(*args, **kwargs):
+            if '-o' in args and 'pid=,comm=' in args:
+                return f'101 {buddyd}\n102 {hw}\n103 {stats}\n'
+            if '-p' in args and '101' in args:
+                return f'{buddyd} --socket {sock}'
+            if '-p' in args and '102' in args:
+                return f'{hw} --socket={sock}'
+            if '-p' in args and '103' in args:
+                return f'{stats} --socket {sock}'
+            raise AssertionError(f'unexpected query: {args}')
+
+        with patch.dict(os.environ, {'OWO_HOME': str(self.home), 'OWO_CTL_SOCK': ''}), \
+                patch.object(edge, 'query', side_effect=fake_query_canonical):
+            found = edge.running(self.root, edge.CORE_SERVICES, app_dirs=())
+        self.assertEqual(set(found.keys()), {'owo-buddyd', 'owo-hw-broker', 'owo-stats'})
+
+        def fake_query_custom(*args, **kwargs):
+            if '-o' in args and 'pid=,comm=' in args:
+                return f'101 {buddyd}\n'
+            if '-p' in args and '101' in args:
+                return f'{buddyd} --socket /tmp/non-canonical.sock'
+            raise AssertionError(f'unexpected query: {args}')
+
+        with patch.dict(os.environ, {'OWO_HOME': str(self.home), 'OWO_CTL_SOCK': ''}), \
+                patch.object(edge, 'query', side_effect=fake_query_custom):
+            with self.assertRaisesRegex(RuntimeError, 'custom socket in use'):
+                edge.running(self.root, edge.CORE_SERVICES, app_dirs=())
+
+    def test_running_tracks_processes_across_applications_and_releases(self):
+        apps_dir = self.home / 'Applications'
+        _, mux_exe = self._make_app_bundle(apps_dir, 'OwO Mux.app', 'owo-mux')
+        owod_exe = self.old / 'bin/owod'
+        owod_exe.parent.mkdir(parents=True, exist_ok=True)
+        owod_exe.write_text('#!/bin/sh\n')
+
+        def fake_query(*args, **kwargs):
+            if '-o' in args and 'pid=,comm=' in args:
+                return f'10 {owod_exe}\n20 {mux_exe}\n'
+            if '-p' in args and '10' in args:
+                return f'{owod_exe} serve'
+            if '-p' in args and '20' in args:
+                return f'{mux_exe} --window'
+            raise AssertionError(f'unexpected query: {args}')
+
+        with patch.object(edge, 'query', side_effect=fake_query):
+            found = edge.running(self.root, edge.CORE_SERVICES, app_dirs=(apps_dir,))
+        self.assertEqual(found['owod'][2], 'bin/owod')
+        self.assertEqual(found['owo-mux'][0], 20)
+        self.assertEqual(found['owo-mux'][2], str(mux_exe))
+
+    def test_speak_error_state_is_safe_to_restart(self):
+        old_bundle, old_exe = self._make_app_bundle(self.old, 'OwO Speak.app', 'owo-speak')
+        new_bundle, new_exe = self._make_app_bundle(self.new, 'OwO Speak.app', 'owo-speak')
+        active = {'owo-speak': (55, old_exe, 'OwO Speak.app/Contents/MacOS/owo-speak', [])}
+        alive_pids = {}
+
+        def fake_open(cmd, **kwargs):
+            if str(new_bundle) in cmd:
+                alive_pids[555] = str(new_exe)
+            return MagicMock(returncode=0)
+
+        with patch.dict(os.environ, {'OWO_APP_LAUNCH': ''}), \
+                patch.object(edge.sys, 'platform', 'darwin'), \
+                patch.object(edge, 'running', return_value=active), \
+                patch.object(edge, 'control', return_value={'state': 'error'}), \
+                patch.object(edge, 'stop') as stop_mock, \
+                patch.object(edge, 'ready') as ready_mock, \
+                patch.object(edge, 'query', side_effect=self._fake_ps(alive_pids)), \
+                patch.object(edge.subprocess, 'run', side_effect=fake_open):
+            edge.restart('speak', self.old, self.new)
+        stop_mock.assert_called_once_with(55, old_exe)
+        ready_mock.assert_called_once_with(self.new, {'speak'})
+
+    def test_forbid_env_guards_block_launchctl_and_app_launch(self):
+        _, new_exe = self._make_app_bundle(self.new, 'OwO Macros.app', 'owo-macrosd')
+        with patch.dict(os.environ, {'OWO_APP_LAUNCH': 'forbid'}), \
+                patch.object(edge.sys, 'platform', 'darwin'), \
+                patch.object(edge.subprocess, 'run') as run_mock:
+            with self.assertRaisesRegex(RuntimeError, 'OWO_APP_LAUNCH=forbid'):
+                edge.start(new_exe, [])
+            run_mock.assert_not_called()
+
+        with patch.dict(os.environ, {'OWO_LAUNCHCTL': 'forbid'}), \
+                patch.object(edge.subprocess, 'run') as run_mock:
+            with self.assertRaisesRegex(RuntimeError, 'OWO_LAUNCHCTL=forbid'):
+                edge.query('launchctl', 'kickstart', '-k', 'gui/501/dev.owo.owod')
+            run_mock.assert_not_called()
+
+    def test_restart_verifies_new_hub_pid_and_epoch(self):
+        # Same (hub_pid, hub_epoch) must NOT pass verification; new identity passes.
+        self.assertFalse(edge._hub_identity_changed((100, 1), (100, 1)))
+        self.assertFalse(edge._hub_identity_changed((100, 1), (101, 1)))
+        self.assertFalse(edge._hub_identity_changed((100, 1), (100, 2)))
+        self.assertFalse(edge._hub_identity_changed((100, 1), None))
+        self.assertTrue(edge._hub_identity_changed((100, 1), (101, 2)))
+
+        probes = [(100, 1), (101, 2)]
+        with patch.object(edge, 'probe_hub_identity', side_effect=probes), \
+                patch.object(edge, 'control', return_value={'services': []}), \
+                patch.object(edge.time, 'sleep'):
+            edge.ready(self.new, set(), previous_hub_identity=(100, 1))
+
+    def test_restart_auto_restarts_ptyd_only_when_zero_live_sessions(self):
+        owod_exe = self.old / 'bin/owod'
+        ptyd_exe = self.old / 'libexec/owo-ptyd'
+        core_active = {'owod': (100, owod_exe, 'bin/owod', ['serve'])}
+        ptyd_active = {'owo-ptyd': (200, ptyd_exe, 'libexec/owo-ptyd', ['serve'])}
+
+        def fake_running(root, services, app_dirs=None):
+            return ptyd_active if 'owo-ptyd' in services else dict(core_active)
+
+        # Case 1: 0 live PTYs -> owo-ptyd is stopped and restarted.
+        def fake_control_zero(release, *args):
+            if args == ('--discover',):
+                return {'services': [{'service_id': 'ptyd'}]}
+            if args == ('ptyd', 'session_list'):
+                return {'sessions': [{'live': False}]}
+            return {}
+
+        with patch.dict(os.environ, {'OWO_LAUNCHCTL': 'forbid'}), \
+                patch.object(edge, 'running', side_effect=fake_running), \
+                patch.object(edge, 'control', side_effect=fake_control_zero), \
+                patch.object(edge, 'probe_hub_identity', return_value=None), \
+                patch.object(edge, 'stop') as stop_mock, \
+                patch.object(edge, 'start') as start_mock, \
+                patch.object(edge, 'ready'):
+            start_mock.return_value.poll.return_value = None
+            edge.restart('core', self.old, self.new)
+        stop_mock.assert_any_call(200, ptyd_exe)
+
+        # Reset pointer for Case 2: 1 live PTY -> owo-ptyd MUST NOT be stopped.
+        edge.switch(self.current, self.old)
+
+        def fake_control_live(release, *args):
+            if args == ('--discover',):
+                return {'services': [{'service_id': 'ptyd'}]}
+            if args == ('ptyd', 'session_list'):
+                return {'sessions': [{'live': True}]}
+            return {}
+
+        with patch.dict(os.environ, {'OWO_LAUNCHCTL': 'forbid'}), \
+                patch.object(edge, 'running', side_effect=fake_running), \
+                patch.object(edge, 'control', side_effect=fake_control_live), \
+                patch.object(edge, 'probe_hub_identity', return_value=None), \
+                patch.object(edge, 'stop') as stop_mock, \
+                patch.object(edge, 'start') as start_mock, \
+                patch.object(edge, 'ready'):
+            start_mock.return_value.poll.return_value = None
+            edge.restart('core', self.old, self.new)
+        for c in stop_mock.call_args_list:
+            self.assertNotEqual(c, call(200, ptyd_exe))
+
+    def test_restart_waits_for_buddy_before_opening_buddy_app(self):
+        owod_exe = self.old / 'bin/owod'
+        buddyd_exe = self.old / 'libexec/owo-buddyd'
+        buddy_app_exe = self.old / 'OwO Buddy.app/Contents/MacOS/owo-buddy-app'
+        active = {
+            'owod': (100, owod_exe, 'bin/owod', ['serve']),
+            'owo-buddyd': (150, buddyd_exe, 'libexec/owo-buddyd', []),
+            'owo-buddy-app': (200, buddy_app_exe, 'OwO Buddy.app/Contents/MacOS/owo-buddy-app', []),
+        }
+        events = []
+
+        def fake_start(exe, flags):
+            events.append(('start', Path(exe).name))
+            m = MagicMock()
+            m.poll.return_value = None
+            return m
+
+        def fake_ready(release, required, previous_hub_identity=None):
+            events.append(('ready', sorted(required)))
+
+        with patch.dict(os.environ, {'OWO_LAUNCHCTL': 'forbid'}), \
+                patch.object(edge, 'running', return_value=active), \
+                patch.object(edge, 'control', return_value={'services': [{'service_id': 'buddy'}]}), \
+                patch.object(edge, 'probe_hub_identity', return_value=None), \
+                patch.object(edge, 'stop'), \
+                patch.object(edge, 'start', side_effect=fake_start), \
+                patch.object(edge, 'ready', side_effect=fake_ready):
+            edge.restart('core', self.old, self.new)
+
+        self.assertLess(events.index(('start', 'owo-buddyd')), events.index(('ready', ['buddy'])))
+        self.assertLess(events.index(('ready', ['buddy'])), events.index(('start', 'owo-buddy-app')))
+
+    def test_stage_macros_preserves_bundle_app_signature_without_resigning(self):
+        with tempfile.TemporaryDirectory(dir=self.root) as tmp:
+            source = Path(tmp) / 'source'
+            (source / '.build/release').mkdir(parents=True)
+            (source / '.build/release/owo-macrosd').write_text('bin')
+            dest = self.root / 'staged-macros'
+            dest.mkdir()
+            (dest / 'libexec').mkdir()
+            (dest / 'libexec/owo-macrosd').write_text('stale-gui')
+
+            commands = []
+
+            def fake_run(args, **kwargs):
+                commands.append(tuple(str(a) for a in args))
+                return MagicMock(returncode=0)
+
+            with patch.object(edge.subprocess, 'run', side_effect=fake_run):
+                edge.stage('macros', source, dest)
+
+            # Must NOT re-sign OwO Macros.app (bundle-app.sh already signs with runtime + DR + entitlements).
+            self.assertFalse(any(c[:2] == ('codesign', '--force') for c in commands))
+            verify_cmds = [c for c in commands if c[:4] == ('codesign', '--verify', '--deep', '--strict')]
+            self.assertEqual(len(verify_cmds), 1)
+            self.assertTrue(verify_cmds[0][-1].endswith(f'{edge.STAGED_APPS_DIRNAME}/OwO Macros.app'))
+            self.assertFalse((dest / 'libexec/owo-macrosd').exists())
+
+    def test_chronological_release_ids_release_json_and_prune(self):
+        releases = []
+        for i in range(5):
+            rel_id = edge.next_chronological_release_id(self.root, f'{i:012x}')
+            d = self.root / rel_id
+            d.mkdir()
+            edge.write_release_metadata(d, {
+                'schema_version': 1,
+                'release_id': rel_id,
+                'created_unix_ms': 1_700_000_000_000 + i * 1000,
+                'source': 'cutting-edge',
+                'previous_release_id': None,
+                'commits': {'core': f'{i:040x}'},
+                'apps': {},
+            })
+            os.utime(d, (1000 + i, 1000 + i))
+            releases.append(d)
+        self.assertEqual([d.name for d in releases], sorted(d.name for d in releases))
+        with patch.object(edge, 'query', return_value=''):
+            edge.prune(self.root)
+        self.assertEqual([d.exists() for d in releases], [False, False, True, True, True])
+
+    def test_dev_swap_uses_owo_home_and_acquires_activate_lock(self):
+        import fcntl
+        script = Path(__file__).resolve().with_name('dev-swap.sh')
+        releases = self.home / 'global/releases'
+        releases.mkdir(parents=True, exist_ok=True)
+        lock_file = (releases / '.activate.lock').open('a')
+        self.addCleanup(lock_file.close)
+        fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        res = subprocess.run(
+            ['bash', str(script), '--no-sign', '--no-app-swap'],
+            env=dict(os.environ, HOME=str(self.home), OWO_HOME=str(self.home), OWO_DEV_SWAP_LOCKED='0'),
+            capture_output=True,
+            text=True,
+        )
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn('.activate.lock', res.stderr)
 
     @unittest.skipUnless(os.environ.get('OWO_TEST_BIN_DIR'), 'optional isolated local hub smoke')
     def test_real_hub_restart_preserves_pty_host(self):

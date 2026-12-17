@@ -20,15 +20,27 @@ parser.add_argument('--from', dest='build', type=Path, help='add signed owo and 
 parser.add_argument('--dry-run', action='store_true', help='print launchd definitions without writing or loading them')
 args = parser.parse_args(sys.argv[2:])
 home = Path.home()
-root = Path(os.environ.get('OWO_HOME') or (home / '.owo')).resolve() / 'global/releases'
+owo_home = Path(os.environ.get('OWO_HOME') or (home / '.owo')).resolve()
+global_dir = owo_home / 'global'
+root = global_dir / 'releases'
 current = root / 'current'
-prefix = current / 'owo-updater'
+
+
+def _resolve_current_bin(name, subdir):
+    cand = current / subdir / name
+    if cand.is_file():
+        return cand
+    return current / name
+
+
+prefix = _resolve_current_bin('owo-updater', 'libexec')
+owo_cli = _resolve_current_bin('owo', 'bin')
 env = {k: os.environ[k] for k in ('OWO_HOME','OWO_CTL_SOCK','OWO_DEV_CERT','OWO_CODESIGN_IDENTITY','CARGO_HOME','RUSTUP_HOME') if os.environ.get(k)}
-env['OWO_CODESIGN_IDENTITY'] = (
-    os.environ.get('OWO_CODESIGN_IDENTITY')
-    or os.environ.get('OWO_DEV_CERT')
-    or 'Apple Development'
-)
+if os.environ.get('OWO_CODESIGN_IDENTITY') or os.environ.get('OWO_DEV_CERT'):
+    env['OWO_CODESIGN_IDENTITY'] = (
+        os.environ.get('OWO_CODESIGN_IDENTITY')
+        or os.environ.get('OWO_DEV_CERT')
+    )
 # Preserve absolute developer tool directories but never persist a relative PATH.
 env['PATH'] = os.pathsep.join(dict.fromkeys([str(home / '.cargo/bin'),
     *(p for p in os.get_exec_path() if os.path.isabs(p)), '/usr/bin','/bin','/usr/sbin','/sbin']))
@@ -36,17 +48,22 @@ jobs = [
     dict(Label='dev.owo.updater', ProgramArguments=[str(prefix)],
          EnvironmentVariables=dict(env, OWO_UPDATER_EXEC=str(prefix)),
          KeepAlive=True, AbandonProcessGroup=True, ProcessType='Background'),
-    dict(Label='dev.owo.updater.check', ProgramArguments=[str(current / 'owo'), 'updater', 'check'],
+    dict(Label='dev.owo.updater.check', ProgramArguments=[str(owo_cli), 'updater', 'check'],
          EnvironmentVariables=env, StartCalendarInterval={'Minute':0}, ProcessType='Background'),
 ]
 if args.dry_run:
     print(json.dumps(jobs, indent=2))
     sys.exit(0)
 
+launchctl_policy = os.environ.get('OWO_LAUNCHCTL', '')
+if launchctl_policy:
+    sys.exit(f'Refusing launchctl under OWO_LAUNCHCTL={launchctl_policy}.')
+
 release = current.resolve(strict=True)
-if not current.is_symlink() or release.parent != root or not (release / 'owod').is_file():
+has_owod = (release / 'bin' / 'owod').is_file() or (release / 'owod').is_file()
+if not current.is_symlink() or release.parent != root or not has_owod:
     sys.exit('Expected a managed OwO development release. Stage one with scripts/dev-swap.sh.')
-lock = (root / '.cutting-edge.lock').open('a')
+lock = (root / '.activate.lock').open('a')
 try:
     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
 except BlockingIOError:
@@ -57,11 +74,39 @@ agents.mkdir(parents=True, exist_ok=True)
 helpers = ('cutting-edge-worker.sh', 'cutting_edge.py')
 binaries = ('owo', 'owo-updater')
 
+
+def persist_updater_env(target_dir, env_map):
+    target_dir.mkdir(parents=True, mode=0o700, exist_ok=True)
+    dest = target_dir / 'updater-env.json'
+    if dest.is_symlink():
+        sys.exit(f'Refusing symlink {dest}.')
+    fd, tmp_name = tempfile.mkstemp(prefix='.updater-env.', dir=target_dir)
+    tmp_path = Path(tmp_name)
+    try:
+        os.chmod(tmp_path, 0o600)
+        with os.fdopen(fd, 'w', encoding='utf-8') as fh:
+            json.dump(env_map, fh, indent=2, sort_keys=True)
+            fh.write('\n')
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, dest)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
 def verify(directory):
     for binary in binaries:
-        subprocess.run(['codesign', '--verify', '--strict', directory / binary], check=True)
+        path = (directory / ('bin' if binary == 'owo' else 'libexec') / binary)
+        if not path.is_file():
+            path = directory / binary
+        subprocess.run(['codesign', '--verify', '--strict', path], check=True)
     for item in binaries + helpers:
-        if not (directory / item).is_file() or not os.access(directory / item, os.X_OK):
+        subdir = 'bin' if item == 'owo' else 'libexec'
+        path = directory / subdir / item
+        if not path.is_file():
+            path = directory / item
+        if not path.is_file() or not os.access(path, os.X_OK):
             sys.exit(f'Missing executable {item}. Build both binaries and pass --from DIR.')
 
 if args.build:
@@ -93,6 +138,9 @@ if args.build:
     print(f'Previous release retained at {release}')
 else:
     verify(current)
+
+persist_updater_env(global_dir, env)
+
 
 def write_job(path, data):
     with tempfile.TemporaryDirectory(dir=agents) as temp:
