@@ -7,7 +7,8 @@ use std::io::Write;
 use std::os::unix::fs::{symlink, PermissionsExt};
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -126,6 +127,89 @@ const TEST_ROOT_PREFIX: &str = "/tmp/owolife-";
 
 /// Fails unless `path` sits under a test temp dir. On #300 a spawned `owo doctor --fix` that
 /// inherited the real HOME rewrote and booted out the live `dev.owo.owod` LaunchAgent.
+/// Spawns a minimal responsive mock `owod` server answering `hello`, `service.health`, and
+/// `state.get` for tests verifying online `owo doctor` behavior without swallowing RPC errors.
+struct MockOwodHandle {
+    stop: Arc<AtomicBool>,
+    sock_path: PathBuf,
+    join: Option<thread::JoinHandle<()>>,
+}
+
+impl Drop for MockOwodHandle {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        let _ = std::os::unix::net::UnixStream::connect(&self.sock_path);
+        if let Some(h) = self.join.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+fn spawn_healthy_mock_owod(listener: CtlUnixListener, sock_path: PathBuf) -> MockOwodHandle {
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_flag = Arc::clone(&stop);
+    let join = thread::spawn(move || {
+        let mut conn_idx = 0u32;
+        while !stop_flag.load(Ordering::SeqCst) {
+            let Ok((stream, peer)) = listener.accept_verified() else {
+                if stop_flag.load(Ordering::SeqCst) {
+                    break;
+                }
+                continue;
+            };
+            if stop_flag.load(Ordering::SeqCst) {
+                break;
+            }
+            conn_idx = conn_idx.wrapping_add(1);
+            let mut session = CtlServerSession::new(stream, peer);
+            let cfg = ServerConfig::default();
+            let snapshot = HelloSnapshot {
+                theme_preset: Some(ThemePreset::OwoBrass),
+                config_rev: 1,
+            };
+            if session
+                .accept_hello(&cfg, format!("ses_{conn_idx:016x}"), snapshot)
+                .is_err()
+            {
+                continue;
+            }
+            while let Ok(Envelope::Req { id, method, .. }) = session.recv_envelope() {
+                match method.as_str() {
+                    "service.health" => {
+                        let res: Map<String, Value> = serde_json::from_value(json!({
+                            "service": "owod",
+                            "version": env!("CARGO_PKG_VERSION"),
+                            "hub_pid": std::process::id(),
+                            "hub_epoch": 1,
+                            "boot_reconciling": false,
+                            "boot_reconcile_remaining_ms": 0,
+                            "draining": false,
+                            "config_rev": 1,
+                            "registry_rev": 1,
+                            "services": [],
+                            "supervised": []
+                        }))
+                        .unwrap_or_default();
+                        let _ = session.send_response_ok(id, res);
+                    }
+                    "state.get" => {
+                        let mut res = Map::new();
+                        res.insert("entries".to_owned(), Value::Array(Vec::new()));
+                        let _ = session.send_response_ok(id, res);
+                        break;
+                    }
+                    _ => break,
+                }
+            }
+        }
+    });
+    MockOwodHandle {
+        stop,
+        sock_path,
+        join: Some(join),
+    }
+}
+
 fn assert_test_root(path: &Path) -> TestResult {
     let in_root = path
         .to_str()
@@ -457,8 +541,12 @@ fn daemon_lifecycle_install_start_stop_restart_status_and_legacy_cleanup() -> Te
 
     // Stop -> bootout gui/501/dev.owo.owod
     let mut stop_runner = FakeLaunchctl::new(Vec::new());
-    let stop_report =
-        execute_daemon_with_roots(&DaemonAction::Stop, &env, &roots, &mut stop_runner)?;
+    let stop_report = execute_daemon_with_roots(
+        &DaemonAction::Stop { keep_ptyd: false },
+        &env,
+        &roots,
+        &mut stop_runner,
+    )?;
     assert_eq!(stop_report.loaded, Some(false));
     assert_eq!(
         stop_runner.calls,
@@ -1889,14 +1977,16 @@ fn doctor_real_workspace_manifests_align_prefix_and_authd_paths_and_strict_mode(
     assert_eq!(offline_json.get("ok"), Some(&Value::Bool(false)));
     assert_eq!(offline_json.get("strict_mode"), Some(&Value::Bool(true)));
 
-    // Bind a live 0600 owod.sock -> `owo doctor --strict` exits 0 with zero warnings!
-    let _listener = CtlUnixListener::bind(&sock_path)?;
+    // Bind a live responsive 0600 owod.sock -> `owo doctor --strict` exits 0 with zero warnings!
+    let listener = CtlUnixListener::bind(&sock_path)?;
+    let _mock_srv = spawn_healthy_mock_owod(listener, sock_path.clone());
     let cli_online = owo_cmd(tmp.path())?
         .args(["doctor", "--strict"])
         .env("OWO_HOME", &owo_home)
         .env("OWO_CTL_SOCK", &sock_path)
         .env("OWO_PREFIX", &prefix)
         .output()?;
+    drop(_mock_srv);
     assert!(
         cli_online.status.success(),
         "owo doctor --strict with live socket failed: stdout={} stderr={}",
@@ -2594,9 +2684,11 @@ api_key = "sk-ant-plaintext-secret-must-not-migrate"
 
     let server = thread::spawn(move || -> Result<Map<String, Value>, String> {
         let mut captured = Map::new();
-        // `owo doctor` first probes `owod.sock` with a connect/close check, then connects to send
-        // `config.import_batch`. Accept connections until we handle `config.import_batch`.
-        for _ in 0..8 {
+        let mut saw_import = false;
+        let mut saw_health = false;
+        // `owo doctor --fix` probes `owod.sock`, runs `config.import_batch` for legacy owo.toml,
+        // and then verifies `rpc.owod.handshake`, `service.health`, and `state.get(permissions)`.
+        for conn_idx in 0..8u32 {
             let Ok((stream, peer)) = listener.accept_verified() else {
                 continue;
             };
@@ -2607,22 +2699,57 @@ api_key = "sk-ant-plaintext-secret-must-not-migrate"
                 config_rev: 1,
             };
             if session
-                .accept_hello(&cfg, "ses_0000000000000011".to_owned(), snapshot)
+                .accept_hello(&cfg, format!("ses_000000000000001{conn_idx}"), snapshot)
                 .is_err()
             {
                 continue;
             }
-            if let Ok(Envelope::Req { id, method, params }) = session.recv_envelope() {
-                if method == "config.import_batch" {
-                    captured = params;
-                    let mut ok = Map::new();
-                    ok.insert("config_rev".to_owned(), Value::from(2_u64));
-                    ok.insert("applied_count".to_owned(), Value::from(2_u64));
-                    session
-                        .send_response_ok(id, ok)
-                        .map_err(|e| e.to_string())?;
-                    break;
+            while let Ok(Envelope::Req { id, method, params }) = session.recv_envelope() {
+                match method.as_str() {
+                    "config.import_batch" => {
+                        captured = params;
+                        saw_import = true;
+                        let mut ok = Map::new();
+                        ok.insert("config_rev".to_owned(), Value::from(2_u64));
+                        ok.insert("applied_count".to_owned(), Value::from(2_u64));
+                        session
+                            .send_response_ok(id, ok)
+                            .map_err(|e| e.to_string())?;
+                        break;
+                    }
+                    "service.health" => {
+                        saw_health = true;
+                        let res: Map<String, Value> = serde_json::from_value(json!({
+                            "service": "owod",
+                            "version": env!("CARGO_PKG_VERSION"),
+                            "hub_pid": std::process::id(),
+                            "hub_epoch": 1,
+                            "boot_reconciling": false,
+                            "boot_reconcile_remaining_ms": 0,
+                            "draining": false,
+                            "config_rev": 2,
+                            "registry_rev": 1,
+                            "services": [],
+                            "supervised": []
+                        }))
+                        .unwrap_or_default();
+                        session
+                            .send_response_ok(id, res)
+                            .map_err(|e| e.to_string())?;
+                    }
+                    "state.get" => {
+                        let mut res = Map::new();
+                        res.insert("entries".to_owned(), Value::Array(Vec::new()));
+                        session
+                            .send_response_ok(id, res)
+                            .map_err(|e| e.to_string())?;
+                        break;
+                    }
+                    _ => break,
                 }
+            }
+            if saw_import && saw_health {
+                break;
             }
         }
         Ok(captured)
@@ -2785,15 +2912,17 @@ fn launchd_path_fixture(
 #[test]
 fn launchd_path_keeps_absolute_unique_user_entries_and_falls_back() {
     let home = Path::new("/home/tester");
+    let owo_bin = "/home/tester/.owo/global/releases/current/bin";
     let user = format!("{BREW_BIN}:relative/bin::/usr/bin:{BREW_BIN}:./x:/bin");
     assert_eq!(
         resolve_launchd_path(Some(OsStr::new(&user)), None, home),
-        format!("{BREW_BIN}:/usr/bin:/bin")
+        format!("{owo_bin}:{BREW_BIN}:/usr/bin:/bin:/usr/local/bin:/home/tester/.local/bin:/usr/sbin:/sbin")
     );
 
     let brew_prefix = concat!("/", "opt", "/homebrew");
-    let fallback =
-        format!("{BREW_BIN}:/usr/local/bin:/home/tester/.local/bin:/usr/bin:/bin:/usr/sbin:/sbin");
+    let fallback = format!(
+        "{owo_bin}:{BREW_BIN}:/usr/local/bin:/home/tester/.local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+    );
     assert_eq!(
         resolve_launchd_path(None, Some(OsStr::new(brew_prefix)), home),
         fallback
@@ -2810,13 +2939,13 @@ fn launchd_path_keeps_absolute_unique_user_entries_and_falls_back() {
     // Entries with control characters would break the plist XML.
     assert_eq!(
         resolve_launchd_path(Some(OsStr::new("/bad\nbin:/usr/bin")), None, home),
-        "/usr/bin"
+        format!("{owo_bin}:/usr/bin:/usr/local/bin:/home/tester/.local/bin:/bin:/usr/sbin:/sbin")
     );
     // A relative or empty HOMEBREW_PREFIX is ignored.
     for prefix in ["", "opt/brew"] {
         assert_eq!(
             resolve_launchd_path(None, Some(OsStr::new(prefix)), home),
-            "/usr/local/bin:/home/tester/.local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+            format!("{owo_bin}:/usr/local/bin:/home/tester/.local/bin:/usr/bin:/bin:/usr/sbin:/sbin")
         );
     }
 }
@@ -3091,7 +3220,8 @@ fn doctor_mux_app_bundle_probe_passes_when_installed_and_fails_with_bundle_hint_
     }
 
     let sock_path = owo_home.join("global/run/owod.sock");
-    let _listener = CtlUnixListener::bind(&sock_path)?;
+    let listener = CtlUnixListener::bind(&sock_path)?;
+    let _mock_srv = spawn_healthy_mock_owod(listener, sock_path.clone());
 
     // Bundle-present: `owo doctor` passes via CLI with isolated HOME/OWO_HOME and OWO_APP_BUNDLE_DIRS.
     let present = owo_cmd(&home)?
@@ -3101,6 +3231,7 @@ fn doctor_mux_app_bundle_probe_passes_when_installed_and_fails_with_bundle_hint_
         .env("OWO_PREFIX", &prefix)
         .env("OWO_APP_BUNDLE_DIRS", home.join("Applications"))
         .output()?;
+    drop(_mock_srv);
     assert!(
         present.status.success(),
         "owo doctor should pass with ~/Applications/OwO Mux.app present: stdout={} stderr={}",

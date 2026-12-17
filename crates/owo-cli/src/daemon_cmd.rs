@@ -7,9 +7,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::fs;
 use std::io::{self, Read, Write};
-use std::os::unix::fs::FileTypeExt;
+use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
 use owo_ctl::{ensure_socket_dir, resolve_socket_path};
@@ -21,19 +21,50 @@ use crate::doctor_backup::{
 };
 use crate::rpc_client::RpcError;
 use crate::{
-    check_no_symlink_components_under, check_not_symlink, ensure_external_dir, io_err,
-    open_regular_nofollow, reject_traversal, resolve_owo_home, write_atomic_0600_external,
-    write_pretty_json,
+    check_no_symlink_components_under, check_not_symlink, ensure_external_dir,
+    harden_regular_file_0600, io_err, open_regular_nofollow, reject_traversal, resolve_owo_home,
+    write_atomic_0600_external, write_pretty_json,
 };
 
 /// Canonical `launchd` LaunchAgent label for `owod`.
 pub const OWOD_LAUNCHD_LABEL: &str = "dev.owo.owod";
+
+/// Canonical `launchd` LaunchAgent label for `owo-ptyd`.
+pub const PTYD_LAUNCHD_LABEL: &str = "dev.owo.ptyd";
+
+/// Canonical `launchd` LaunchAgent label for `owo-buddyd`.
+pub const BUDDYD_LAUNCHD_LABEL: &str = "dev.owo.buddyd";
 
 /// Canonical `launchd` LaunchAgent label for the cutting-edge updater daemon.
 pub const UPDATER_LAUNCHD_LABEL: &str = "dev.owo.updater";
 
 /// Companion scheduled trigger LaunchAgent installed by `scripts/install-updater.sh`.
 pub const UPDATER_CHECK_LAUNCHD_LABEL: &str = "dev.owo.updater.check";
+
+/// Canonical macOS app bundle identifier for OwO Mux (Login Items attribution).
+pub const MUX_BUNDLE_ID: &str = "dev.owo.mux";
+
+/// Canonical macOS app bundle identifier for OwO Buddy (Login Items attribution).
+pub const BUDDY_BUNDLE_ID: &str = "dev.owo.buddy";
+
+/// Filename under `$OWO_HOME/global/` preserving `dev.owo.updater` signing & toolchain env.
+pub const UPDATER_ENV_FILENAME: &str = "updater-env.json";
+
+/// Prefix matching OwO v2 LaunchAgent labels managed by `owo daemon stop`.
+const DEV_OWO_LABEL_PREFIX: &str = "dev.owo.";
+
+/// Signing/toolchain env keys preserved from an existing `dev.owo.updater.plist` when
+/// `$OWO_HOME/global/updater-env.json` has not yet been written.
+const UPDATER_PRESERVED_ENV_KEYS: &[&str] = &[
+    "OWO_CODESIGN_IDENTITY",
+    "OWO_DEV_CERT",
+    "OWO_TEAM_ID",
+    "CARGO_HOME",
+    "RUSTUP_HOME",
+];
+
+/// Maximum size accepted when reading `$OWO_HOME/global/updater-env.json` (`64 KiB`).
+const MAX_UPDATER_ENV_BYTES: u64 = 64 * 1024;
 
 /// Environment variable forbidding live `launchctl` and LaunchAgent mutations in tests.
 pub const OWO_LAUNCHCTL_ENV: &str = "OWO_LAUNCHCTL";
@@ -61,7 +92,7 @@ const SOCK_PATH_MODE_0600_DEC: u32 = 0o600;
 pub enum DaemonAction {
     Install { dry_run: bool },
     Start,
-    Stop,
+    Stop { keep_ptyd: bool },
     Restart,
     Status,
 }
@@ -95,10 +126,11 @@ impl DaemonEnv {
         let socket_path = resolve_socket_path()?;
         let owod_bin = resolve_default_owod_bin(&owo_home);
         let uid = resolve_current_uid()?;
-        let path = resolve_launchd_path(
+        let path = resolve_launchd_path_with_owo_home(
             std::env::var_os("PATH").as_deref(),
             std::env::var_os("HOMEBREW_PREFIX").as_deref(),
             &home,
+            &owo_home,
         );
 
         Ok(Self {
@@ -138,39 +170,64 @@ impl DaemonEnv {
     }
 }
 
-/// Resolves the `PATH` for rendered LaunchAgents, since launchd otherwise starts daemons with a
-/// bare system `PATH` that hides user CLIs such as `gh`.
+/// Resolves the `PATH` for rendered LaunchAgents using `$HOME/.owo` as the OwO home root.
 ///
-/// Keeps the installing user's absolute `PATH` entries in order, minus duplicates. With none
-/// left, falls back to `$HOMEBREW_PREFIX/bin` (when absolute), `/usr/local/bin`,
-/// `$HOME/.local/bin` and the system dirs. Homebrew's prefix comes from the environment, not a
-/// literal, per `ADR-0002`.
+/// Always merges `$OWO_HOME/global/releases/current/bin`, the installing user's absolute `PATH`
+/// entries, `$HOMEBREW_PREFIX/bin` (when absolute), `/usr/local/bin`, `$HOME/.local/bin`, and the
+/// standard system directories without duplicates. Homebrew's prefix comes from the environment,
+/// not a literal, per `ADR-0002`.
 #[must_use]
 pub fn resolve_launchd_path(
     user_path: Option<&OsStr>,
     homebrew_prefix: Option<&OsStr>,
     home: &Path,
 ) -> String {
+    resolve_launchd_path_with_owo_home(user_path, homebrew_prefix, home, &home.join(".owo"))
+}
+
+/// Resolves the `PATH` for rendered LaunchAgents with an explicit `owo_home`, always merging
+/// `$OWO_HOME/global/releases/current/bin`, user absolute `PATH` entries, `$HOMEBREW_PREFIX/bin`,
+/// `/usr/local/bin`, `$HOME/.local/bin`, and standard system directories without duplicates.
+#[must_use]
+pub fn resolve_launchd_path_with_owo_home(
+    user_path: Option<&OsStr>,
+    homebrew_prefix: Option<&OsStr>,
+    home: &Path,
+    owo_home: &Path,
+) -> String {
     let user_entries: Vec<PathBuf> = user_path
         .map(|raw| std::env::split_paths(raw).collect())
         .unwrap_or_default();
-    let candidates = if user_entries.iter().any(|p| p.is_absolute()) {
-        user_entries
-    } else {
-        homebrew_prefix
-            .map(|prefix| Path::new(prefix).join("bin"))
-            .into_iter()
-            .chain([
-                PathBuf::from("/usr/local/bin"),
-                home.join(".local").join("bin"),
-            ])
-            .chain(["/usr/bin", "/bin", "/usr/sbin", "/sbin"].map(PathBuf::from))
-            .collect()
-    };
-    let mut seen = BTreeSet::new();
-    candidates
-        .into_iter()
+    let owo_bin = owo_home
+        .join("global")
+        .join("releases")
+        .join("current")
+        .join("bin");
+    let brew_bin = homebrew_prefix
+        .filter(|p| !p.is_empty())
+        .map(Path::new)
         .filter(|p| p.is_absolute())
+        .map(|p| p.join("bin"));
+    let candidates = std::iter::once(owo_bin)
+        .chain(user_entries)
+        .chain(brew_bin)
+        .chain([
+            PathBuf::from("/usr/local/bin"),
+            home.join(".local").join("bin"),
+        ])
+        .chain(["/usr/bin", "/bin", "/usr/sbin", "/sbin"].map(PathBuf::from));
+
+    dedup_absolute_path_entries(candidates)
+}
+
+fn dedup_absolute_path_entries<I>(entries: I) -> String
+where
+    I: IntoIterator<Item = PathBuf>,
+{
+    let mut seen = BTreeSet::new();
+    entries
+        .into_iter()
+        .filter(|p| p.is_absolute() && !p.components().any(|c| c == Component::ParentDir))
         .filter_map(|p| p.to_str().map(str::to_owned))
         .filter(|p| !p.chars().any(char::is_control))
         .filter(|p| seen.insert(p.clone()))
@@ -327,24 +384,45 @@ impl DaemonReport {
     }
 }
 
-/// Parses `owo daemon <install|start|stop|restart|status>` CLI arguments.
+/// Parses `owo daemon <install [--dry-run]|start|stop [--keep-ptyd]|restart|status>` CLI arguments.
 pub fn parse_daemon_args(args: &[String]) -> Result<DaemonAction, RpcError> {
     let borrowed: Vec<&str> = args.iter().map(String::as_str).collect();
     match borrowed.as_slice() {
         ["install"] => Ok(DaemonAction::Install { dry_run: false }),
         ["install", "--dry-run"] => Ok(DaemonAction::Install { dry_run: true }),
         ["start"] => Ok(DaemonAction::Start),
-        ["stop"] => Ok(DaemonAction::Stop),
+        ["stop"] => Ok(DaemonAction::Stop { keep_ptyd: false }),
+        ["stop", "--keep-ptyd"] => Ok(DaemonAction::Stop { keep_ptyd: true }),
         ["restart"] => Ok(DaemonAction::Restart),
         ["status"] => Ok(DaemonAction::Status),
         [] => Err(RpcError::InvalidArgument(
-            "usage: owo daemon <install [--dry-run]|start|stop|restart|status>".to_owned(),
+            "usage: owo daemon <install [--dry-run]|start|stop [--keep-ptyd]|restart|status>"
+                .to_owned(),
         )),
         other => Err(RpcError::InvalidArgument(format!(
-            "invalid daemon arguments '{}' (expected install [--dry-run], start, stop, restart, or status)",
+            "invalid daemon arguments '{}' (expected install [--dry-run], start, stop [--keep-ptyd], restart, or status)",
             other.join(" ")
         ))),
     }
+}
+
+fn render_associated_bundle_ids_xml(label: &str, declared: &[String]) -> String {
+    let mut ids: Vec<&str> = Vec::with_capacity(declared.len() + 2);
+    ids.push(MUX_BUNDLE_ID);
+    if label == BUDDYD_LAUNCHD_LABEL && !ids.contains(&BUDDY_BUNDLE_ID) {
+        ids.push(BUDDY_BUNDLE_ID);
+    }
+    for id in declared {
+        if !ids.contains(&id.as_str()) {
+            ids.push(id.as_str());
+        }
+    }
+    let mut out = String::from("  <key>AssociatedBundleIdentifiers</key>\n  <array>\n");
+    for id in ids {
+        out.push_str(&format!("    <string>{}</string>\n", xml_escape(id)));
+    }
+    out.push_str("  </array>\n");
+    out
 }
 
 /// Renders the canonical macOS socket-activated LaunchAgent plist XML for
@@ -360,6 +438,7 @@ pub fn render_owod_plist(env: &DaemonEnv) -> Result<String, RpcError> {
     let sock = xml_escape(&env.socket_path.display().to_string());
     let owo_home = xml_escape(&env.owo_home.display().to_string());
     let path = xml_escape(&env.path);
+    let assoc_xml = render_associated_bundle_ids_xml(&env.label, &[]);
 
     Ok(format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -368,7 +447,7 @@ pub fn render_owod_plist(env: &DaemonEnv) -> Result<String, RpcError> {
 <dict>
   <key>Label</key>
   <string>{label}</string>
-  <key>ProgramArguments</key>
+{assoc_xml}  <key>ProgramArguments</key>
   <array>
     <string>{bin}</string>
     <string>serve</string>
@@ -433,6 +512,10 @@ pub fn render_component_plist(
     let owo_home_raw = env.owo_home.display().to_string();
     let label = xml_escape(label_raw);
     let bin = xml_escape(&resolved_bin.display().to_string());
+    let assoc_xml = render_associated_bundle_ids_xml(
+        label_raw,
+        &manifest.launch_associated_bundle_identifiers,
+    );
 
     let mut prog_args = String::new();
     prog_args.push_str(&format!("    <string>{bin}</string>\n"));
@@ -449,14 +532,31 @@ pub fn render_component_plist(
     );
     // Inserted before the manifest env so a manifest `launch.env.PATH` wins.
     env_vars.insert("PATH".to_owned(), env.path.clone());
-    // Preserve `OWO_UPDATER_EXEC` and `AbandonProcessGroup` on `dev.owo.updater` so
-    // `owo daemon install` does not strip self-exec / update-worker survival settings.
+    // Preserve `OWO_UPDATER_EXEC`, `AbandonProcessGroup`, and signing/toolchain env from
+    // `$OWO_HOME/global/updater-env.json` on `dev.owo.updater` so `owo daemon install` never
+    // clobbers updater signing or Rust toolchain settings.
     let is_updater = label_raw == UPDATER_LAUNCHD_LABEL;
     if is_updater {
         env_vars.insert(
             "OWO_UPDATER_EXEC".to_owned(),
             resolved_bin.display().to_string(),
         );
+        let overrides = load_updater_env_overrides(&env.owo_home, &env.plist_dir)?;
+        for (k, v) in overrides {
+            if k == "PATH" {
+                let merged = dedup_absolute_path_entries(
+                    std::env::split_paths(&v)
+                        .chain(std::env::split_paths(
+                            env_vars.get("PATH").map_or("", String::as_str),
+                        )),
+                );
+                if !merged.is_empty() {
+                    env_vars.insert("PATH".to_owned(), merged);
+                }
+            } else if !matches!(k.as_str(), "OWO_HOME" | "OWO_CTL_SOCK" | "OWO_UPDATER_EXEC") {
+                env_vars.insert(k, v);
+            }
+        }
     }
     for (k, v) in &manifest.launch_env {
         env_vars.insert(k.clone(), v.replace("${OWO_HOME}", &owo_home_raw));
@@ -495,7 +595,7 @@ pub fn render_component_plist(
 <dict>
   <key>Label</key>
   <string>{label}</string>
-  <key>ProgramArguments</key>
+{assoc_xml}  <key>ProgramArguments</key>
   <array>
 {prog_args}  </array>
   <key>EnvironmentVariables</key>
@@ -511,6 +611,182 @@ pub fn render_component_plist(
 </plist>
 "#
     ))
+}
+
+fn load_updater_env_overrides(
+    owo_home: &Path,
+    plist_dir: &Path,
+) -> Result<BTreeMap<String, String>, RpcError> {
+    let env_path = owo_home.join("global").join(UPDATER_ENV_FILENAME);
+    check_no_symlink_components_under(owo_home, &env_path)?;
+    if check_not_symlink(&env_path)?.is_some() {
+        let file = open_regular_nofollow(&env_path)?;
+        let meta = file.metadata().map_err(|err| {
+            io_err(format!("fstat updater env '{}'", env_path.display()), err)
+        })?;
+        let expected_uid = owo_ctl::transport::current_euid();
+        let mode = meta.permissions().mode() & 0o7777;
+        if meta.uid() != expected_uid || (mode & 0o022) != 0 {
+            return Err(RpcError::Ctl(owo_ctl::CtlError::InsecurePermissions {
+                path: env_path,
+                mode,
+                uid: meta.uid(),
+                expected_uid,
+                reason: "updater-env.json must be same-UID and not group/world writable".into(),
+            }));
+        }
+        let mut buf = Vec::new();
+        file.take(MAX_UPDATER_ENV_BYTES.saturating_add(1))
+            .read_to_end(&mut buf)
+            .map_err(|err| io_err(format!("read updater env '{}'", env_path.display()), err))?;
+        if buf.len() as u64 > MAX_UPDATER_ENV_BYTES {
+            return Err(RpcError::Protocol(format!(
+                "updater env '{}' exceeds {MAX_UPDATER_ENV_BYTES}-byte limit",
+                env_path.display()
+            )));
+        }
+        let parsed: Value = serde_json::from_slice(&buf).map_err(|err| {
+            RpcError::InvalidArgument(format!(
+                "invalid JSON in '{}': {err}",
+                env_path.display()
+            ))
+        })?;
+        let Some(top_obj) = parsed.as_object() else {
+            return Err(RpcError::InvalidArgument(format!(
+                "updater env '{}' must be a JSON object",
+                env_path.display()
+            )));
+        };
+        let env_map = match top_obj.get("env") {
+            Some(Value::Object(inner)) => inner,
+            Some(_) => {
+                return Err(RpcError::InvalidArgument(format!(
+                    "updater env '{}' field 'env' must be a JSON object",
+                    env_path.display()
+                )));
+            }
+            None => top_obj,
+        };
+        let mut out = BTreeMap::new();
+        for (k, v) in env_map {
+            let Some(vs) = v.as_str() else {
+                // Skip non-string metadata fields (e.g. schema_version) in flat objects.
+                if top_obj.get("env").is_none()
+                    && matches!(k.as_str(), "schema_version" | "updated_at_unix_ms")
+                {
+                    continue;
+                }
+                return Err(RpcError::InvalidArgument(format!(
+                    "updater env '{}' value for '{k}' must be a string",
+                    env_path.display()
+                )));
+            };
+            validate_env_kv(k, vs, &env_path)?;
+            if !vs.is_empty() {
+                out.insert(k.clone(), vs.to_owned());
+            }
+        }
+        return Ok(out);
+    }
+
+    // Fallback: preserve signing/toolchain keys from an existing dev.owo.updater.plist if present.
+    let existing_plist = plist_dir.join(format!("{UPDATER_LAUNCHD_LABEL}.plist"));
+    let mut fallback = BTreeMap::new();
+    if let Ok(Some(_)) = check_not_symlink(&existing_plist) {
+        if let Ok(file) = open_regular_nofollow(&existing_plist) {
+            if let Ok(meta) = file.metadata() {
+                let expected_uid = owo_ctl::transport::current_euid();
+                let mode = meta.permissions().mode() & 0o7777;
+                if meta.uid() == expected_uid && (mode & 0o022) == 0 {
+                    let mut raw = String::new();
+                    if file
+                        .take(MAX_PLIST_INSPECT_BYTES)
+                        .read_to_string(&mut raw)
+                        .is_ok()
+                    {
+                        for (k, v) in extract_plist_env_vars(&raw) {
+                            if UPDATER_PRESERVED_ENV_KEYS.contains(&k.as_str())
+                                && validate_env_kv(&k, &v, &existing_plist).is_ok()
+                                && !v.is_empty()
+                            {
+                                fallback.insert(k, v);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(fallback)
+}
+
+fn validate_env_kv(key: &str, val: &str, path: &Path) -> Result<(), RpcError> {
+    let kb = key.as_bytes();
+    if kb.is_empty()
+        || kb.len() > 64
+        || !(kb[0].is_ascii_alphabetic() || kb[0] == b'_')
+        || !kb.iter().all(|&b| b.is_ascii_alphanumeric() || b == b'_')
+    {
+        return Err(RpcError::InvalidArgument(format!(
+            "invalid env key '{key}' in '{}'",
+            path.display()
+        )));
+    }
+    if val.len() > 1024 || val.chars().any(char::is_control) {
+        return Err(RpcError::InvalidArgument(format!(
+            "invalid env value for '{key}' in '{}'",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+fn extract_plist_env_vars(xml: &str) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    let Some(env_idx) = xml.find("<key>EnvironmentVariables</key>") else {
+        return out;
+    };
+    let after_env = &xml[env_idx + "<key>EnvironmentVariables</key>".len()..];
+    let Some(dict_open) = after_env.find("<dict>") else {
+        return out;
+    };
+    let inside = &after_env[dict_open + "<dict>".len()..];
+    let Some(dict_close) = inside.find("</dict>") else {
+        return out;
+    };
+    let mut rest = &inside[..dict_close];
+    while let Some(k_open) = rest.find("<key>") {
+        let after_k = &rest[k_open + "<key>".len()..];
+        let Some(k_close) = after_k.find("</key>") else {
+            break;
+        };
+        let key = xml_unescape(after_k[..k_close].trim());
+        let after_key_end = &after_k[k_close + "</key>".len()..];
+        let Some(v_open) = after_key_end.find("<string>") else {
+            break;
+        };
+        if after_key_end[..v_open].contains("<key>") {
+            rest = after_key_end;
+            continue;
+        }
+        let after_v = &after_key_end[v_open + "<string>".len()..];
+        let Some(v_close) = after_v.find("</string>") else {
+            break;
+        };
+        let val = xml_unescape(after_v[..v_close].trim());
+        out.insert(key, val);
+        rest = &after_v[v_close + "</string>".len()..];
+    }
+    out
+}
+
+fn xml_unescape(input: &str) -> String {
+    input
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&amp;", "&")
 }
 
 /// Executes a LaunchAgent lifecycle action against `env` using `runner` and default multi-root
@@ -662,19 +938,41 @@ pub fn execute_daemon_with_roots(
                 detail: "daemon started via launchctl".to_owned(),
             })
         }
-        DaemonAction::Stop => {
-            let args = vec!["bootout".to_owned(), env.service_target()];
-            let out = invoke(runner, &args, &mut commands_run)?;
-            let detail = if out.success() {
-                "daemon stopped via launchctl bootout".to_owned()
-            } else if is_launchd_not_loaded(&out) {
-                "daemon was already stopped".to_owned()
+        DaemonAction::Stop { keep_ptyd } => {
+            let stop_labels = collect_dev_owo_stop_labels(env, roots, keep_ptyd)?;
+            let mut stopped_any = false;
+            let mut stopped_component_plists = Vec::new();
+            for lbl in &stop_labels {
+                let target = format!("{}/{lbl}", env.domain());
+                let args = vec!["bootout".to_owned(), target];
+                let out = invoke(runner, &args, &mut commands_run)?;
+                if out.success() {
+                    stopped_any = true;
+                } else if !is_launchd_not_loaded(&out) {
+                    return Err(RpcError::Protocol(format!(
+                        "launchctl bootout {lbl} failed (exit {}): {}",
+                        out.exit_code,
+                        out.stderr.trim()
+                    )));
+                }
+                if lbl != &env.label {
+                    stopped_component_plists.push(env.plist_dir.join(format!("{lbl}.plist")));
+                }
+            }
+            let detail = if stopped_any {
+                if keep_ptyd {
+                    format!(
+                        "stopped {} dev.owo.* LaunchAgent(s) via launchctl bootout (kept {PTYD_LAUNCHD_LABEL})",
+                        stop_labels.len()
+                    )
+                } else {
+                    format!(
+                        "stopped {} dev.owo.* LaunchAgent(s) via launchctl bootout",
+                        stop_labels.len()
+                    )
+                }
             } else {
-                return Err(RpcError::Protocol(format!(
-                    "launchctl bootout failed (exit {}): {}",
-                    out.exit_code,
-                    out.stderr.trim()
-                )));
+                "daemons were already stopped".to_owned()
             };
             Ok(DaemonReport {
                 action: "stop".to_owned(),
@@ -685,7 +983,7 @@ pub fn execute_daemon_with_roots(
                 loaded: Some(false),
                 legacy_removed: false,
                 socket_present,
-                component_plists: Vec::new(),
+                component_plists: stopped_component_plists,
                 swept_plists: Vec::new(),
                 commands_run,
                 detail,
@@ -848,6 +1146,18 @@ fn plan_component_plists(
     env: &DaemonEnv,
     roots: &ManifestDiscoveryRoots,
 ) -> Result<Vec<(String, PathBuf, String)>, RpcError> {
+    plan_component_plists_with_bins(env, roots).map(|items| {
+        items
+            .into_iter()
+            .map(|(label, path, xml, _)| (label, path, xml))
+            .collect()
+    })
+}
+
+fn plan_component_plists_with_bins(
+    env: &DaemonEnv,
+    roots: &ManifestDiscoveryRoots,
+) -> Result<Vec<(String, PathBuf, String, PathBuf)>, RpcError> {
     let mut labels: BTreeSet<String> = BTreeSet::from([env.label.clone()]);
     let mut planned = Vec::new();
     for manifest in discover_component_manifests_in_roots(roots)? {
@@ -867,9 +1177,485 @@ fn plan_component_plists(
         }
         let xml = render_component_plist(env, &manifest, &bin_path)?;
         let path = env.plist_dir.join(format!("{label}.plist"));
-        planned.push((label, path, xml));
+        planned.push((label, path, xml, bin_path));
     }
     Ok(planned)
+}
+
+/// Collects all `dev.owo.*` LaunchAgent labels to boot out during `owo daemon stop`,
+/// placing `env.label` (`dev.owo.owod`) last so dependent daemons disconnect cleanly first.
+fn collect_dev_owo_stop_labels(
+    env: &DaemonEnv,
+    roots: &ManifestDiscoveryRoots,
+    keep_ptyd: bool,
+) -> Result<Vec<String>, RpcError> {
+    let mut others: BTreeSet<String> = BTreeSet::new();
+
+    if let Some(meta) = check_not_symlink(&env.plist_dir)? {
+        if meta.is_dir() {
+            for entry_res in fs::read_dir(&env.plist_dir)
+                .map_err(|err| io_err(format!("read_dir '{}'", env.plist_dir.display()), err))?
+            {
+                let entry = entry_res.map_err(|err| {
+                    io_err(format!("read_dir entry '{}'", env.plist_dir.display()), err)
+                })?;
+                let path = entry.path();
+                if path.extension().and_then(|e| e.to_str()) != Some("plist") {
+                    continue;
+                }
+                let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                    continue;
+                };
+                if !stem.starts_with(DEV_OWO_LABEL_PREFIX) {
+                    continue;
+                }
+                let extracted = open_regular_nofollow(&path).ok().and_then(|f| {
+                    let mut raw = String::new();
+                    f.take(MAX_PLIST_INSPECT_BYTES)
+                        .read_to_string(&mut raw)
+                        .ok()?;
+                    extract_plist_label(&raw)
+                });
+                let lbl = extracted
+                    .filter(|l| l.starts_with(DEV_OWO_LABEL_PREFIX) && validate_label(l).is_ok())
+                    .unwrap_or_else(|| stem.to_owned());
+                if lbl != env.label && (!keep_ptyd || lbl != PTYD_LAUNCHD_LABEL) {
+                    others.insert(lbl);
+                }
+            }
+        }
+    }
+
+    if let Ok(manifests) = discover_component_manifests_in_roots(roots) {
+        for manifest in manifests {
+            if let Some(lbl) = manifest.launch_label {
+                if lbl.starts_with(DEV_OWO_LABEL_PREFIX)
+                    && lbl != env.label
+                    && (!keep_ptyd || lbl != PTYD_LAUNCHD_LABEL)
+                    && validate_label(&lbl).is_ok()
+                {
+                    others.insert(lbl);
+                }
+            }
+        }
+    }
+
+    let mut ordered: Vec<String> = others.into_iter().collect();
+    if !keep_ptyd || env.label != PTYD_LAUNCHD_LABEL {
+        ordered.push(env.label.clone());
+    }
+    Ok(ordered)
+}
+
+/// Comprehensive `owo doctor` LaunchAgent health check and `--fix` remediation:
+/// - Verifies missing, stale, or drifted plists (including `PATH`, `AssociatedBundleIdentifiers`,
+///   and `updater-env.json` preservation) and `0600` permissions.
+/// - Optionally checks `launchctl print gui/<uid>/<label>` loaded state (`check_loaded`).
+/// - Sweeps retired/conflicting plists (`dev.owo.control-ui`, `com.owo.*`, socket conflicts).
+pub fn check_launch_agents_full(
+    env: &DaemonEnv,
+    roots: &ManifestDiscoveryRoots,
+    fix: bool,
+    runner: &mut dyn LaunchctlRunner,
+    check_loaded: bool,
+) -> Vec<DoctorCheckResult> {
+    let planned = render_owod_plist(env).and_then(|hub| {
+        let mut all = vec![(env.label.clone(), env.plist_path(), hub, env.owod_bin.clone())];
+        all.extend(plan_component_plists_with_bins(env, roots)?);
+        Ok(all)
+    });
+    let planned = match planned {
+        Ok(planned) => planned,
+        Err(err) => {
+            return vec![DoctorCheckResult {
+                id: "launchd.render".to_owned(),
+                status: "failed".to_owned(),
+                target: Some(env.plist_dir.display().to_string()),
+                message: format!("could not render LaunchAgent plists: {err}"),
+                fix_hint: Some("Fix the reported manifest, then rerun `owo doctor`".to_owned()),
+            }];
+        }
+    };
+
+    let active_labels: BTreeSet<String> = planned.iter().map(|(l, _, _, _)| l.clone()).collect();
+    let mut checks = Vec::new();
+    let expected_uid = owo_ctl::transport::current_euid();
+
+    for (label, path, xml, bin_path) in &planned {
+        let plist_check_id = format!("launchd.{label}.plist");
+        let target_str = Some(path.display().to_string());
+        let plist_present: bool;
+
+        match check_not_symlink(path) {
+            Err(err) => {
+                checks.push(DoctorCheckResult {
+                    id: plist_check_id,
+                    status: "failed".to_owned(),
+                    target: target_str,
+                    message: format!("LaunchAgent plist symlink rejected: {err}"),
+                    fix_hint: Some(
+                        "Remove the symlinked plist and run `owo daemon install`".to_owned(),
+                    ),
+                });
+                continue;
+            }
+            Ok(None) => {
+                if !bin_path.exists() {
+                    checks.push(DoctorCheckResult {
+                        id: plist_check_id,
+                        status: "warn".to_owned(),
+                        target: target_str,
+                        message: format!(
+                            "LaunchAgent plist not installed and binary '{}' is not staged yet",
+                            bin_path.display()
+                        ),
+                        fix_hint: Some(
+                            "Stage binaries and run `owo daemon install` or `owo doctor --fix`"
+                                .to_owned(),
+                        ),
+                    });
+                    continue;
+                }
+                if fix {
+                    let install_res = runner.check_host_write(&env.plist_dir).and_then(|()| {
+                        ensure_external_dir(&env.plist_dir)?;
+                        write_atomic_0600_external(path, xml.as_bytes(), "plist")?;
+                        if label == &env.label {
+                            prepare_owod_socket_for_launchd(&env.socket_path)?;
+                        }
+                        let mut cmds = Vec::new();
+                        bootstrap_or_reload(
+                            runner,
+                            &env.domain(),
+                            &format!("{}/{label}", env.domain()),
+                            path,
+                            &mut cmds,
+                        )
+                    });
+                    match install_res {
+                        Ok(()) => {
+                            plist_present = true;
+                            checks.push(DoctorCheckResult {
+                                id: plist_check_id,
+                                status: "fixed".to_owned(),
+                                target: target_str,
+                                message: "installed missing LaunchAgent plist at 0600 and bootstrapped"
+                                    .to_owned(),
+                                fix_hint: None,
+                            });
+                        }
+                        Err(err) => {
+                            checks.push(DoctorCheckResult {
+                                id: plist_check_id,
+                                status: "failed".to_owned(),
+                                target: target_str,
+                                message: format!("failed to install missing LaunchAgent plist: {err}"),
+                                fix_hint: Some("Run `owo daemon install`".to_owned()),
+                            });
+                            continue;
+                        }
+                    }
+                } else {
+                    checks.push(DoctorCheckResult {
+                        id: plist_check_id,
+                        status: "failed".to_owned(),
+                        target: target_str,
+                        message: "LaunchAgent plist is missing".to_owned(),
+                        fix_hint: Some("Run `owo doctor --fix` or `owo daemon install`".to_owned()),
+                    });
+                    continue;
+                }
+            }
+            Ok(Some(meta)) => {
+                plist_present = true;
+                if !meta.is_file() {
+                    checks.push(DoctorCheckResult {
+                        id: plist_check_id,
+                        status: "failed".to_owned(),
+                        target: target_str,
+                        message: "LaunchAgent plist path is not a regular file".to_owned(),
+                        fix_hint: Some(
+                            "Remove the conflicting path and run `owo daemon install`".to_owned(),
+                        ),
+                    });
+                    continue;
+                }
+                let uid = meta.uid();
+                let mode = meta.permissions().mode() & 0o777;
+                if uid != expected_uid || (mode & 0o022) != 0 {
+                    checks.push(DoctorCheckResult {
+                        id: plist_check_id,
+                        status: "failed".to_owned(),
+                        target: target_str,
+                        message: format!(
+                            "LaunchAgent plist has insecure ownership/mode (uid={uid}, expected={expected_uid}, mode={mode:04o})"
+                        ),
+                        fix_hint: Some(
+                            "Inspect plist for tampering, fix ownership/mode manually, then rerun `owo doctor`"
+                                .to_owned(),
+                        ),
+                    });
+                    continue;
+                }
+                let mut raw = String::new();
+                let read_res = open_regular_nofollow(path).and_then(|f| {
+                    f.take(MAX_PLIST_INSPECT_BYTES)
+                        .read_to_string(&mut raw)
+                        .map_err(|err| io_err(format!("read plist '{}'", path.display()), err))
+                });
+                if let Err(err) = read_res {
+                    checks.push(DoctorCheckResult {
+                        id: plist_check_id,
+                        status: "failed".to_owned(),
+                        target: target_str,
+                        message: format!("failed to read LaunchAgent plist: {err}"),
+                        fix_hint: Some("Run `owo daemon install`".to_owned()),
+                    });
+                    continue;
+                }
+                let content_current = raw == *xml;
+                let mode_ok = mode == 0o600;
+                if content_current && mode_ok {
+                    checks.push(DoctorCheckResult {
+                        id: plist_check_id,
+                        status: "ok".to_owned(),
+                        target: target_str,
+                        message: "LaunchAgent plist is current at 0600 with PATH and AssociatedBundleIdentifiers"
+                            .to_owned(),
+                        fix_hint: None,
+                    });
+                } else if fix {
+                    let repair_res = runner.check_host_write(&env.plist_dir).and_then(|()| {
+                        if !content_current {
+                            write_atomic_0600_external(path, xml.as_bytes(), "plist")?;
+                            if label == &env.label {
+                                prepare_owod_socket_for_launchd(&env.socket_path)?;
+                            }
+                            let mut cmds = Vec::new();
+                            bootstrap_or_reload(
+                                runner,
+                                &env.domain(),
+                                &format!("{}/{label}", env.domain()),
+                                path,
+                                &mut cmds,
+                            )
+                        } else {
+                            harden_regular_file_0600(path)
+                        }
+                    });
+                    match repair_res {
+                        Ok(()) => checks.push(DoctorCheckResult {
+                            id: plist_check_id,
+                            status: "fixed".to_owned(),
+                            target: target_str,
+                            message: if !content_current {
+                                "re-rendered stale LaunchAgent plist at 0600 and reloaded"
+                                    .to_owned()
+                            } else {
+                                format!("tightened LaunchAgent plist mode from {mode:04o} to 0600")
+                            },
+                            fix_hint: None,
+                        }),
+                        Err(err) => checks.push(DoctorCheckResult {
+                            id: plist_check_id,
+                            status: "failed".to_owned(),
+                            target: target_str,
+                            message: format!("failed to repair LaunchAgent plist: {err}"),
+                            fix_hint: Some("Run `owo daemon install`".to_owned()),
+                        }),
+                    }
+                } else {
+                    let mut reasons = Vec::new();
+                    if !mode_ok {
+                        reasons.push(format!("mode is {mode:04o}, expected 0600"));
+                    }
+                    if !raw.contains("<key>PATH</key>") {
+                        reasons.push("missing EnvironmentVariables.PATH".to_owned());
+                    }
+                    if !raw.contains("<key>AssociatedBundleIdentifiers</key>") {
+                        reasons.push("missing AssociatedBundleIdentifiers".to_owned());
+                    }
+                    if !content_current && reasons.is_empty() {
+                        reasons.push("plist contents drifted from canonical template".to_owned());
+                    }
+                    checks.push(DoctorCheckResult {
+                        id: plist_check_id,
+                        status: "failed".to_owned(),
+                        target: target_str,
+                        message: format!("LaunchAgent plist needs repair: {}", reasons.join("; ")),
+                        fix_hint: Some("Run `owo doctor --fix` or `owo daemon install`".to_owned()),
+                    });
+                }
+            }
+        }
+
+        if check_loaded && plist_present {
+            let loaded_id = format!("launchd.{label}.loaded");
+            let service_target = format!("{}/{label}", env.domain());
+            let mut cmds = Vec::new();
+            match invoke(runner, &["print".to_owned(), service_target.clone()], &mut cmds) {
+                Ok(out) if out.success() => checks.push(DoctorCheckResult {
+                    id: loaded_id,
+                    status: "ok".to_owned(),
+                    target: Some(service_target),
+                    message: first_non_empty_line(&out.stdout)
+                        .unwrap_or("loaded in launchd")
+                        .to_owned(),
+                    fix_hint: None,
+                }),
+                Ok(_) if fix => {
+                    let boot_res = runner.check_host_write(&env.plist_dir).and_then(|()| {
+                        bootstrap_or_reload(runner, &env.domain(), &service_target, path, &mut cmds)
+                    });
+                    match boot_res {
+                        Ok(()) => checks.push(DoctorCheckResult {
+                            id: loaded_id,
+                            status: "fixed".to_owned(),
+                            target: Some(service_target),
+                            message: "bootstrapped unloaded LaunchAgent into launchd".to_owned(),
+                            fix_hint: None,
+                        }),
+                        Err(err) => checks.push(DoctorCheckResult {
+                            id: loaded_id,
+                            status: "failed".to_owned(),
+                            target: Some(service_target),
+                            message: format!("failed to bootstrap LaunchAgent: {err}"),
+                            fix_hint: Some("Run `owo daemon install`".to_owned()),
+                        }),
+                    }
+                }
+                Ok(out) => checks.push(DoctorCheckResult {
+                    id: loaded_id,
+                    status: "failed".to_owned(),
+                    target: Some(service_target),
+                    message: format!(
+                        "LaunchAgent is not loaded in launchd (exit {}): {}",
+                        out.exit_code,
+                        out.stderr.trim()
+                    ),
+                    fix_hint: Some("Run `owo doctor --fix` or `owo daemon start`".to_owned()),
+                }),
+                Err(err) => checks.push(DoctorCheckResult {
+                    id: loaded_id,
+                    status: "failed".to_owned(),
+                    target: Some(service_target),
+                    message: format!("launchctl print failed: {err}"),
+                    fix_hint: Some("Check launchctl access and rerun `owo doctor`".to_owned()),
+                }),
+            }
+        }
+    }
+
+    // Sweep retired/conflicting plists (`dev.owo.control-ui`, `com.owo.*`, socket conflicts).
+    match find_retired_or_conflicting_plists(&env.plist_dir, &active_labels) {
+        Err(err) => checks.push(DoctorCheckResult {
+            id: "launchd.retired".to_owned(),
+            status: "failed".to_owned(),
+            target: Some(env.plist_dir.display().to_string()),
+            message: format!("failed to scan for retired LaunchAgent plists: {err}"),
+            fix_hint: Some("Inspect ~/Library/LaunchAgents permissions".to_owned()),
+        }),
+        Ok(retired) if retired.is_empty() => checks.push(DoctorCheckResult {
+            id: "launchd.retired".to_owned(),
+            status: "ok".to_owned(),
+            target: Some(env.plist_dir.display().to_string()),
+            message: "no retired or conflicting LaunchAgent plists found".to_owned(),
+            fix_hint: None,
+        }),
+        Ok(retired) => {
+            for (retired_label, retired_path) in retired {
+                let check_id = format!("launchd.retired.{retired_label}");
+                let target_str = Some(retired_path.display().to_string());
+                if !fix {
+                    checks.push(DoctorCheckResult {
+                        id: check_id,
+                        status: "failed".to_owned(),
+                        target: target_str,
+                        message: format!(
+                            "retired or conflicting LaunchAgent plist '{retired_label}' present"
+                        ),
+                        fix_hint: Some(
+                            "Run `owo doctor --fix` or `owo daemon install` to boot out and remove it"
+                                .to_owned(),
+                        ),
+                    });
+                    continue;
+                }
+                let sweep_res = runner.check_host_write(&env.plist_dir).and_then(|()| {
+                    let mut cmds = Vec::new();
+                    let _ = invoke(
+                        runner,
+                        &[
+                            "bootout".to_owned(),
+                            format!("{}/{retired_label}", env.domain()),
+                        ],
+                        &mut cmds,
+                    )?;
+                    if check_not_symlink(&retired_path)?.is_some() {
+                        fs::remove_file(&retired_path).map_err(|err| {
+                            io_err(
+                                format!("remove retired plist '{}'", retired_path.display()),
+                                err,
+                            )
+                        })?;
+                    }
+                    Ok(())
+                });
+                match sweep_res {
+                    Ok(()) => checks.push(DoctorCheckResult {
+                        id: check_id,
+                        status: "fixed".to_owned(),
+                        target: target_str,
+                        message: format!(
+                            "booted out and removed retired LaunchAgent plist '{retired_label}'"
+                        ),
+                        fix_hint: None,
+                    }),
+                    Err(err) => checks.push(DoctorCheckResult {
+                        id: check_id,
+                        status: "failed".to_owned(),
+                        target: target_str,
+                        message: format!(
+                            "failed to remove retired LaunchAgent plist '{retired_label}': {err}"
+                        ),
+                        fix_hint: Some(format!(
+                            "Manually boot out and remove '{}'",
+                            retired_path.display()
+                        )),
+                    }),
+                }
+            }
+        }
+    }
+
+    checks
+}
+
+/// Runs [`check_launch_agents_full`] against the live user LaunchAgents for `owo doctor`,
+/// respecting `OWO_LAUNCHCTL=forbid` so hermetic sandboxes never invoke live `launchctl`.
+pub fn check_system_launch_agents(fix: bool) -> Vec<DoctorCheckResult> {
+    let allow_launchctl_print =
+        check_launchctl_env(std::env::var_os(OWO_LAUNCHCTL_ENV).as_deref()).is_ok();
+    let checks = DaemonEnv::from_system_env().and_then(|env| {
+        let prefix = derive_prefix_from_bin(&env.owod_bin);
+        let roots = default_manifest_discovery_roots(&env.owo_home, prefix.as_deref())?;
+        Ok(check_launch_agents_full(
+            &env,
+            &roots,
+            fix,
+            &mut SystemLaunchctlRunner,
+            allow_launchctl_print,
+        ))
+    });
+    checks.unwrap_or_else(|err| {
+        vec![DoctorCheckResult {
+            id: "launchd.env".to_owned(),
+            status: "warn".to_owned(),
+            target: None,
+            message: format!("could not resolve the LaunchAgent environment: {err}"),
+            fix_hint: Some("Check HOME and OWO_HOME, then rerun `owo doctor`".to_owned()),
+        }]
+    })
 }
 
 /// `owo doctor` check: flags each installed OwO LaunchAgent plist whose `EnvironmentVariables`
@@ -1007,7 +1793,8 @@ fn check_plist_path(
     )))
 }
 
-fn find_retired_or_conflicting_plists(
+/// Finds retired (`dev.owo.control-ui`, `com.owo.*`) or socket-conflicting plists in `plist_dir`.
+pub fn find_retired_or_conflicting_plists(
     plist_dir: &Path,
     active_labels: &BTreeSet<String>,
 ) -> Result<Vec<(String, PathBuf)>, RpcError> {
@@ -1133,11 +1920,20 @@ fn extract_plist_label(xml: &str) -> Option<String> {
     (!candidate.is_empty()).then(|| candidate.to_owned())
 }
 
-fn derive_prefix_from_bin(bin_path: &Path) -> Option<PathBuf> {
+/// Derives `<install_prefix>` from a binary path under `bin/`, `libexec/`, or `releases/<rev>/`.
+#[must_use]
+pub fn derive_prefix_from_bin(bin_path: &Path) -> Option<PathBuf> {
     let parent = bin_path.parent()?;
     let name = parent.file_name().and_then(|n| n.to_str())?;
     if matches!(name, "bin" | "libexec") {
         return parent.parent().map(Path::to_path_buf);
+    }
+    let grandparent_name = parent
+        .parent()
+        .and_then(Path::file_name)
+        .and_then(|n| n.to_str());
+    if grandparent_name == Some("releases") {
+        return Some(parent.to_path_buf());
     }
     None
 }
@@ -1219,13 +2015,14 @@ fn first_non_empty_line(text: &str) -> Option<&str> {
 }
 
 fn resolve_default_owod_bin(owo_home: &Path) -> PathBuf {
-    let release_bin = owo_home
-        .join("global")
-        .join("releases")
-        .join("current")
-        .join("owod");
-    if release_bin.exists() {
-        return release_bin;
+    let release_current = owo_home.join("global").join("releases").join("current");
+    let canonical_bin = release_current.join("bin").join("owod");
+    if canonical_bin.exists() {
+        return canonical_bin;
+    }
+    let legacy_release_bin = release_current.join("owod");
+    if legacy_release_bin.exists() {
+        return legacy_release_bin;
     }
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
@@ -1235,7 +2032,7 @@ fn resolve_default_owod_bin(owo_home: &Path) -> PathBuf {
             }
         }
     }
-    release_bin
+    canonical_bin
 }
 
 fn resolve_current_uid() -> Result<u32, RpcError> {
