@@ -4476,11 +4476,19 @@ impl BoringShell {
     /// Updates a session's detected canonical agent profile (`agy`/`claude`/`codex`/`gemini`/
     /// `opencode`/`aider`/`generic_shell`) and projects matching per-provider quota if active.
     pub fn set_session_agent_profile(&mut self, session_id: &str, profile_id: &str) -> bool {
+        let prev_canonical = self
+            .left_rail
+            .sessions()
+            .iter()
+            .find(|s| s.id == session_id)
+            .map(|s| canonical_profile_id(&s.agent_type));
         let changed = self
             .left_rail
             .set_session_agent_profile(session_id, profile_id);
-        let canonical = canonical_profile_id(profile_id);
-        if canonical == "generic_shell" {
+        let next_canonical = canonical_profile_id(profile_id);
+        if next_canonical == "generic_shell"
+            || prev_canonical.is_some_and(|prev| prev != next_canonical)
+        {
             let _ = self.clear_session_ctx_pct(session_id);
         }
         if self.left_rail.active_session_id() == session_id {
@@ -4536,29 +4544,20 @@ impl BoringShell {
             return;
         };
         let canonical = canonical_profile_id(&active.agent_type);
-        let is_plain_shell =
-            active.kind == SessionKind::Shell && canonical == "generic_shell";
+        let is_plain_shell = canonical == "generic_shell";
 
         let mut tele = *self.terminal.telemetry();
         if is_plain_shell {
-            // Preserve per-session `ctx_pct` if an agent running inside this shell emitted an
-            // unambiguous Layer A context reading (e.g. remote SSH or before `ps` upgrades the
-            // profile), while strictly clearing provider-scoped 5H/7D/PACE to `None`.
-            let shell_ctx = active.ctx_pct;
-            tele.ctx_pct = shell_ctx;
+            tele.ctx_pct = None;
             tele.five_h_pct = None;
             tele.seven_d_pct = None;
             tele.pace_delta_pct = None;
             self.terminal.set_telemetry(tele);
 
             let snap = self.monitor_wire.snapshot_mut();
-            snap.has_agent_telemetry = shell_ctx.is_some();
-            snap.session_label = if shell_ctx.is_some() {
-                active.name.clone()
-            } else {
-                String::new()
-            };
-            snap.ctx_pct = shell_ctx;
+            snap.has_agent_telemetry = false;
+            snap.session_label.clear();
+            snap.ctx_pct = None;
             snap.pace_5h_pct = None;
             snap.pace_7d_pct = None;
             snap.pace_delta_pct = None;
@@ -4568,7 +4567,7 @@ impl BoringShell {
         }
 
         let quota = self.provider_quotas.get(canonical).cloned();
-        let ctx_pct = active.ctx_pct.or(tele.ctx_pct);
+        let ctx_pct = active.ctx_pct;
         tele.ctx_pct = ctx_pct;
         tele.five_h_pct = quota.as_ref().and_then(|q| q.five_h_pct);
         tele.seven_d_pct = quota.as_ref().and_then(|q| q.seven_d_pct);
@@ -5311,6 +5310,13 @@ impl BoringShell {
             };
 
             let sort_order = persisted.map_or(usize::MAX, |(order, _)| order);
+            let carried_ctx_pct = prev
+                .filter(|p| {
+                    let next_canon = canonical_profile_id(&agent_type);
+                    next_canon != "generic_shell"
+                        && canonical_profile_id(&p.agent_type) == next_canon
+                })
+                .and_then(|p| p.ctx_pct);
             indexed_items.push((
                 sort_order,
                 idx,
@@ -5325,7 +5331,7 @@ impl BoringShell {
                     status: SessionStatus::Running,
                     link_state,
                     disconnected: meta.disconnected,
-                    ctx_pct: prev.and_then(|p| p.ctx_pct),
+                    ctx_pct: carried_ctx_pct,
                     buddy_id,
                     hat,
                     accessory,

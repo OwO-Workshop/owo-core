@@ -1400,7 +1400,7 @@ impl PtydService {
             let profile = detect_agent_profile(&program, &args, fg_proc.as_deref());
             let ctx_pct = if metrics.alive && profile.capabilities().supports_ctx {
                 let layer_a = pty
-                    .scrollback_tail(24)
+                    .scrollback_tail(6)
                     .ok()
                     .and_then(|raw| parse_ctx_pct_for_profile(profile.id(), &String::from_utf8_lossy(&raw)));
                 layer_a.or_else(|| {
@@ -1408,6 +1408,40 @@ impl PtydService {
                     let codex_home = std::env::var_os("CODEX_HOME").map(PathBuf::from);
                     let claude_dir = std::env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from);
                     let cwd_path = record.cwd.as_deref().map(PathBuf::from);
+                    let canon_cwd = cwd_path
+                        .as_deref()
+                        .map(|p| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()));
+                    let shared_cwd_ambiguous = canon_cwd.as_ref().is_some_and(|target_cwd| {
+                        self.live_ptys
+                            .keys()
+                            .filter(|other_id| other_id.as_str() != record.session_id.as_str())
+                            .filter_map(|other_id| self.store.get_session(other_id).ok().flatten())
+                            .any(|other| {
+                                let (op, oa) = if let Some(cfg) = self.spawn_configs.get(&other.session_id) {
+                                    (cfg.program.clone(), cfg.args.clone())
+                                } else if let Some(ref prog) = other.program {
+                                    (prog.clone(), other.args.clone().unwrap_or_default())
+                                } else {
+                                    split_command_line(&other.command)
+                                };
+                                let other_fg = self
+                                    .live_ptys
+                                    .get(&other.session_id)
+                                    .and_then(|p| p.foreground_process_name());
+                                let other_prof = detect_agent_profile(&op, &oa, other_fg.as_deref());
+                                if other_prof.id() != profile.id() {
+                                    return false;
+                                }
+                                other.cwd.as_deref().is_some_and(|oc| {
+                                    let oc_path = PathBuf::from(oc);
+                                    let oc_canon =
+                                        std::fs::canonicalize(&oc_path).unwrap_or(oc_path);
+                                    oc_canon == *target_cwd
+                                })
+                            })
+                    });
+                    let agent_start_time = std::time::UNIX_EPOCH
+                        .checked_add(std::time::Duration::from_millis(record.created_ts_ms));
                     let probe = LocalSessionProbe {
                         cwd: cwd_path.as_deref(),
                         fg_args: &args,
@@ -1415,6 +1449,9 @@ impl PtydService {
                         codex_home: codex_home.as_deref(),
                         claude_config_dir: claude_dir.as_deref(),
                         now_unix_ms: crate::db::now_unix_ms(),
+                        agent_start_time,
+                        open_paths: &[],
+                        shared_cwd_ambiguous,
                     };
                     probe_local_ctx_for_profile(profile.id(), &probe).map(|r| r.ctx_pct)
                 })
