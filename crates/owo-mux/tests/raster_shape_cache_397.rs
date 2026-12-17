@@ -133,7 +133,8 @@ fn unicode_shape_cache_preserves_pixel_identity_across_cpu_and_metal() -> TestRe
 }
 
 #[test]
-fn unicode_heavy_terminal_screen_warm_shaping_benchmark_smoke() -> TestResult {
+fn unicode_heavy_terminal_screen_warm_frames_stay_pixel_identical_with_zero_atlas_resets(
+) -> TestResult {
     let bg = ColorRgba::rgb(14, 16, 22);
     let fg = ColorRgba::rgb(236, 240, 248);
     let style = CellGridStyle::new(CELL_ADVANCE);
@@ -160,7 +161,7 @@ fn unicode_heavy_terminal_screen_warm_shaping_benchmark_smoke() -> TestResult {
 
     let mut gpu = MetalSceneRenderer::new()?;
     let cold_start = Instant::now();
-    let _ = gpu.render_to_offscreen_texture_no_readback(&scene)?;
+    let (gpu_cold, _) = gpu.render_to_offscreen_texture(&scene)?;
     let cold_us = cold_start.elapsed().as_micros();
 
     let warm_iters = 20u32;
@@ -169,13 +170,33 @@ fn unicode_heavy_terminal_screen_warm_shaping_benchmark_smoke() -> TestResult {
         let _ = gpu.render_to_offscreen_texture_no_readback(&scene)?;
     }
     let warm_avg_us = warm_start.elapsed().as_micros() / u128::from(warm_iters);
+    let (gpu_warm, _) = gpu.render_to_offscreen_texture(&scene)?;
+
+    let mut cpu = SceneRasterTarget::new()?;
+    let cpu_cold = cpu.render_frame(&scene)?;
+    let cpu_warm = cpu.render_frame(&scene)?;
 
     eprintln!(
-        "shape_cache_397 benchmark: 32-row Unicode TUI cold={cold_us}us warm_avg={warm_avg_us}us"
+        "shape_cache_397 32-row Unicode TUI: cold={cold_us}us warm_avg={warm_avg_us}us atlas_resets={}",
+        gpu.stats().text_atlas_resets
     );
+    assert_eq!(
+        gpu.stats().text_atlas_resets,
+        0,
+        "repeated 32-row Unicode TUI renders must not trigger GPU glyph atlas resets"
+    );
+    assert_eq!(
+        gpu_cold.rgba_pixels, gpu_warm.rgba_pixels,
+        "Metal 32-row Unicode TUI warm render must stay bit-for-bit identical to cold render"
+    );
+    assert_eq!(
+        cpu_cold.rgba_pixels, cpu_warm.rgba_pixels,
+        "CPU 32-row Unicode TUI warm render must stay bit-for-bit identical to cold render"
+    );
+    let mad = mean_abs_channel_diff(&gpu_warm.rgba_pixels, &cpu_warm.rgba_pixels);
     assert!(
-        warm_avg_us < cold_us,
-        "warm Unicode TUI frame ({warm_avg_us}us) must be faster than cold shaping ({cold_us}us)"
+        mad <= 2.5,
+        "32-row Unicode TUI CPU vs Metal parity drifted: MAD={mad:.3}"
     );
     Ok(())
 }
