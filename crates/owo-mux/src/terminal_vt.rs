@@ -238,7 +238,8 @@ pub struct CellAttrs {
     pub soft_wrap: bool,
 }
 
-/// Borrowed zero-copy view of a single terminal cell yielded by [`TerminalVt::visit_visible_row`].
+/// Borrowed zero-copy view of a single terminal cell yielded by [`TerminalVt::visit_visible_row`]
+/// and [`TerminalVt::visit_visible_rows`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CellView<'a> {
     /// Authoritative 0-based column index assigned by the VT engine.
@@ -482,6 +483,14 @@ pub trait TerminalVt {
     fn take_damage(&mut self) -> VtDamage;
     /// Zero-copy visitation of every cell in 0-based visible row `vis_row`.
     fn visit_visible_row(&self, vis_row: usize, f: &mut dyn FnMut(CellView<'_>));
+    /// Single-pass zero-copy visitation of every cell across all 0-based visible rows
+    /// (`0..self.rows()`), invoking `f(vis_row, cell)` in row-major order.
+    fn visit_visible_rows(&self, f: &mut dyn FnMut(usize, CellView<'_>)) {
+        let row_count = usize::from(self.rows());
+        for vis_row in 0..row_count {
+            self.visit_visible_row(vis_row, &mut |cell| f(vis_row, cell));
+        }
+    }
     /// Zero-copy visitation of every cell in absolute row `abs_row` (`0..total_row_count()`).
     fn visit_abs_row(&self, abs_row: usize, f: &mut dyn FnMut(CellView<'_>)) -> bool;
     fn visible_row_to_abs(&self, vis_row: usize) -> Option<usize>;
@@ -952,6 +961,8 @@ mod ghostty_adapter {
         inner: GhosttyTerminal,
         render_state: GhosttyRenderState,
         render_state_dirty: bool,
+        render_state_synced_gen: Option<u64>,
+        last_damage_generation: Option<u64>,
         force_full_damage: bool,
         cell_width_px: u32,
         cell_height_px: u32,
@@ -1013,11 +1024,13 @@ mod ghostty_adapter {
                 0,
                 &mut discarded,
             );
-            Ok(Self {
+            let mut vt = Self {
                 inner,
                 render_state,
                 render_state_dirty: false,
-                force_full_damage: false,
+                render_state_synced_gen: None,
+                last_damage_generation: None,
+                force_full_damage: true,
                 cell_width_px: DEFAULT_CELL_WIDTH_PX,
                 cell_height_px: DEFAULT_CELL_HEIGHT_PX,
                 cell_size_changed: false,
@@ -1028,24 +1041,46 @@ mod ghostty_adapter {
                 kitty_placements: Vec::new(),
                 sync_gate: SyncFrameGate::new(),
                 started_at: Instant::now(),
-            })
+            };
+            vt.sync_render_state();
+            Ok(vt)
         }
 
         /// Configures scrollback byte ceiling (clamped to the `4 MiB` charter cap).
         pub fn set_scrollback_max_bytes(&mut self, max_bytes: usize) -> Result<(), TerminalError> {
             self.inner
                 .set_scrollback_max_bytes(max_bytes.min(MAX_VIEWER_SCROLLBACK_BYTES))
-                .map_err(map_vt_error)
+                .map_err(map_vt_error)?;
+            self.render_state_synced_gen = None;
+            self.sync_render_state();
+            Ok(())
         }
 
         fn now_ms(&self) -> u64 {
             u64::try_from(self.started_at.elapsed().as_millis()).unwrap_or(u64::MAX)
         }
 
+        /// Refreshes `self.render_state` from `self.inner` while respecting DEC 2026 sync holds
+        /// and preserving accumulated per-row dirty flags until [`TerminalVt::take_damage`].
+        fn sync_render_state(&mut self) {
+            if self.inner.is_synchronized_update_active() {
+                return;
+            }
+            let cur_gen = self.inner.generation();
+            if self.render_state_synced_gen == Some(cur_gen) {
+                return;
+            }
+            if self.render_state.update(&mut self.inner).is_ok() {
+                self.render_state_dirty = true;
+                self.render_state_synced_gen = Some(cur_gen);
+            }
+        }
+
         fn sync_kitty_placements(&mut self) {
             if self.sync_gate.is_active() || self.inner.is_synchronized_update_active() {
                 return;
             }
+            self.sync_render_state();
             let storage_gen = self.inner.kitty_graphics().map_or(0, |kg| kg.generation());
             // Zero-overhead fast path for terminals that have never transmitted Kitty graphics.
             if storage_gen == 0
@@ -1054,10 +1089,9 @@ mod ghostty_adapter {
             {
                 return;
             }
-            if self.render_state.update(&mut self.inner).is_err() {
+            if self.render_state_synced_gen != Some(self.inner.generation()) {
                 return;
             }
-            self.render_state_dirty = true;
             let placements_gen = self.render_state.image_placements_generation();
             if placements_gen == self.last_placements_gen
                 && storage_gen == self.last_kitty_storage_gen
@@ -1206,6 +1240,7 @@ mod ghostty_adapter {
                 .resize_with_cell_px(cols, rows, self.cell_width_px, self.cell_height_px)
                 .map_err(map_vt_error)?;
             self.force_full_damage = true;
+            self.sync_render_state();
             self.sync_kitty_placements();
             Ok(())
         }
@@ -1257,6 +1292,8 @@ mod ghostty_adapter {
                         let buffered = self.sync_gate.take_buffered();
                         self.feed_inner(&buffered, FeedMode::Live, out_events);
                         self.inner.force_flush_sync_update();
+                        self.sync_render_state();
+                        self.sync_kitty_placements();
                     }
                 } else if signal == Some(true) {
                     // BSU (`?2026h`): commit all live bytes preceding this BSU sequence first,
@@ -1331,11 +1368,13 @@ mod ghostty_adapter {
 
         fn scroll_lines(&mut self, delta: isize) {
             self.inner.scroll_lines(delta);
+            self.sync_render_state();
             self.sync_kitty_placements();
         }
 
         fn scroll_to_bottom(&mut self) {
             self.inner.scroll_to_bottom();
+            self.sync_render_state();
             self.sync_kitty_placements();
         }
 
@@ -1350,6 +1389,7 @@ mod ghostty_adapter {
                 eprintln!("owo-mux: clear_screen_and_scrollback failed: {err}");
             }
             self.force_full_damage = true;
+            self.sync_render_state();
             self.sync_kitty_placements();
         }
 
@@ -1397,6 +1437,7 @@ mod ghostty_adapter {
                 eprintln!("owo-mux: set_palette failed: {err}");
             } else {
                 self.force_full_damage = true;
+                self.sync_render_state();
             }
         }
 
@@ -1428,29 +1469,55 @@ mod ghostty_adapter {
             if self.is_synchronized_update_active() {
                 return VtDamage::Partial(Vec::new());
             }
-            if self.render_state_dirty || self.force_full_damage {
-                let update_ok = self.render_state.update(&mut self.inner).is_ok();
-                let damage = if self.force_full_damage || !update_ok {
-                    self.force_full_damage = false;
-                    VtDamage::Full
-                } else {
-                    map_damage(
-                        self.render_state
-                            .collect_damage()
-                            .unwrap_or(GhosttyVtDamage::Full),
-                    )
-                };
-                let _ = self.render_state.clean();
-                self.render_state_dirty = false;
-                // Keep `self.inner`'s internal damage tracker aligned so switching back to the
-                // zero-image fast path never replays stale full-damage flags.
-                let _ = self.inner.take_damage();
-                return damage;
+            if !self.render_state_dirty
+                && !self.force_full_damage
+                && self.last_damage_generation == Some(self.generation())
+            {
+                return VtDamage::Partial(Vec::new());
             }
-            map_damage(self.inner.take_damage())
+            let cur_gen = self.inner.generation();
+            let update_ok = if self.render_state_synced_gen == Some(cur_gen) {
+                true
+            } else if self.render_state.update(&mut self.inner).is_ok() {
+                self.render_state_synced_gen = Some(cur_gen);
+                true
+            } else {
+                false
+            };
+            let damage = if self.force_full_damage || !update_ok {
+                self.force_full_damage = false;
+                VtDamage::Full
+            } else {
+                map_damage(
+                    self.render_state
+                        .collect_damage()
+                        .unwrap_or(GhosttyVtDamage::Full),
+                )
+            };
+            let _ = self.render_state.clean();
+            self.render_state_dirty = false;
+            self.last_damage_generation = Some(self.generation());
+            damage
         }
 
         fn visit_visible_row(&self, vis_row: usize, f: &mut dyn FnMut(CellView<'_>)) {
+            if self.render_state_synced_gen == Some(self.inner.generation())
+                && self
+                    .render_state
+                    .visit_visible_row(vis_row, Some(&self.inner), &mut |cell| {
+                        f(CellView {
+                            col: cell.col,
+                            width: cell.width,
+                            ch: cell.ch,
+                            zerowidth: cell.zerowidth,
+                            attrs: map_attrs_from_ghostty(cell.attrs),
+                            hyperlink_uri: cell.hyperlink_uri,
+                        });
+                    })
+                    .is_ok()
+            {
+                return;
+            }
             self.inner.visit_visible_row(vis_row, &mut |cell| {
                 f(CellView {
                     col: cell.col,
@@ -1460,6 +1527,42 @@ mod ghostty_adapter {
                     attrs: map_attrs_from_ghostty(cell.attrs),
                     hyperlink_uri: cell.hyperlink_uri,
                 });
+            });
+        }
+
+        fn visit_visible_rows(&self, f: &mut dyn FnMut(usize, CellView<'_>)) {
+            if self.render_state_synced_gen == Some(self.inner.generation())
+                && self
+                    .render_state
+                    .visit_visible_rows(Some(&self.inner), &mut |vis_row, cell| {
+                        f(
+                            vis_row,
+                            CellView {
+                                col: cell.col,
+                                width: cell.width,
+                                ch: cell.ch,
+                                zerowidth: cell.zerowidth,
+                                attrs: map_attrs_from_ghostty(cell.attrs),
+                                hyperlink_uri: cell.hyperlink_uri,
+                            },
+                        );
+                    })
+                    .is_ok()
+            {
+                return;
+            }
+            self.inner.visit_visible_rows(&mut |vis_row, cell| {
+                f(
+                    vis_row,
+                    CellView {
+                        col: cell.col,
+                        width: cell.width,
+                        ch: cell.ch,
+                        zerowidth: cell.zerowidth,
+                        attrs: map_attrs_from_ghostty(cell.attrs),
+                        hyperlink_uri: cell.hyperlink_uri,
+                    },
+                );
             });
         }
 
@@ -1591,6 +1694,7 @@ mod ghostty_adapter {
 
         fn scroll_prompts(&mut self, delta: isize) {
             self.inner.scroll_prompts(delta);
+            self.sync_render_state();
             self.sync_kitty_placements();
         }
 
@@ -1658,6 +1762,7 @@ mod ghostty_adapter {
             {
                 eprintln!("owo-mux: resize_with_cell_px failed: {err}");
             }
+            self.sync_render_state();
             self.sync_kitty_placements();
         }
 
@@ -1667,6 +1772,8 @@ mod ghostty_adapter {
             let post_gen = self.inner.kitty_graphics().map_or(0, |kg| kg.generation());
             // Also sync when `next_ms` is `None` if a finite-loop animation just stepped onto its final frame.
             if next_ms.is_some() || post_gen != prev_gen {
+                self.render_state_synced_gen = None;
+                self.sync_render_state();
                 self.sync_kitty_placements();
             }
             next_ms

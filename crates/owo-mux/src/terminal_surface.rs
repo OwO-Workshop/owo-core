@@ -2107,48 +2107,212 @@ fn append_vt_surface_grid(
     }
 
     let row_count = usize::from(vt.rows());
+    let total_cols = vt.cols();
     let cur_state = vt.cursor();
     let cur_row = cur_state.row.min(vt.rows().saturating_sub(1));
-    let cur_col = cur_state.col.min(vt.cols().saturating_sub(1));
+    let cur_col = cur_state.col.min(total_cols.saturating_sub(1));
+    let cur_row_idx = usize::from(cur_row);
+    let cursor_col_idx = usize::from(cur_col);
     let live_cursor = vt.scroll_offset() == 0;
     let cursor_shape = cur_state.shape;
     let cursor_active = live_cursor && cur_state.visible && cursor_shape != CursorShape::Hidden;
     let show_cursor = cursor_active && overlay.cursor_blink_visible;
     let solid_block_cursor = show_cursor && viewport_focused && cursor_shape == CursorShape::Block;
+    let cursor_is_wide = cursor_active && cur_state.wide;
 
     let kitty_placements = vt.image_placements();
-    let is_empty_buffer = live_cursor
+    let can_be_empty = live_cursor
         && kitty_placements.is_empty()
         && !vt.modes().contains(TermModes::ALT_SCREEN)
-        && vt.scrollback_len() == 0
-        && {
-            let mut empty = true;
-            for idx in 0..row_count {
-                vt.visit_visible_row(idx, &mut |c| {
-                    if empty
-                        && (c.ch != ' '
-                            || !c.zerowidth.is_empty()
-                            || c.attrs.fg.is_some()
-                            || c.attrs.bg.is_some()
-                            || c.attrs.bold
-                            || c.attrs.dim
-                            || c.attrs.italic
-                            || c.attrs.underline.is_underlined()
-                            || c.attrs.strikethrough
-                            || c.attrs.inverse
-                            || c.hyperlink_uri.is_some())
-                    {
-                        empty = false;
-                    }
-                });
-                if !empty {
-                    break;
-                }
-            }
-            empty
-        };
+        && vt.scrollback_len() == 0;
 
-    if is_empty_buffer {
+    if !kitty_placements.is_empty() {
+        append_kitty_image_placements(
+            kitty_placements,
+            Rect::new(grid_x, grid_y, grid_w, grid_bottom - grid_y),
+            metrics,
+            scene,
+        );
+    }
+
+    let sel_color = ColorRgba::rgba(t.accent.r, t.accent.g, t.accent.b, 96);
+    let match_color = ColorRgba::rgba(t.warn.r, t.warn.g, t.warn.b, 84);
+    let active_match_color = ColorRgba::rgba(t.accent.r, t.accent.g, t.accent.b, 144);
+    let active_match = overlay.search.active_match();
+    let base_abs_row = vt.visible_row_to_abs(0);
+    let cursor_row_visible = cur_row_idx < row_count
+        && grid_y + (cur_row_idx as f64) * line_height + line_height <= grid_bottom;
+    let cursor_split = (cursor_active && cursor_row_visible)
+        .then(|| cursor_ligature_split_span(vt, cur_row_idx, cursor_col_idx, cursor_is_wide));
+
+    let mut any_non_empty = !can_be_empty;
+    let mut current_row: Option<usize> = None;
+    let mut current_row_clipped = true;
+    let mut current_is_cursor_row = false;
+    let mut current_vis_row_u16 = 0u16;
+    let mut current_sel_bounds: Option<(usize, usize)> = None;
+    let mut current_cursor_split: Option<(usize, usize)> = None;
+    let mut current_flush_ctx = RowFlushCtx {
+        row_idx: 0,
+        row_y: grid_y,
+        grid_x,
+        grid_right,
+        metrics,
+    };
+    let mut active_run: Option<ActiveRun> = None;
+
+    vt.visit_visible_rows(&mut |row_idx, cell| {
+        if !any_non_empty
+            && (cell.ch != ' '
+                || !cell.zerowidth.is_empty()
+                || cell.attrs.fg.is_some()
+                || cell.attrs.bg.is_some()
+                || cell.attrs.bold
+                || cell.attrs.dim
+                || cell.attrs.italic
+                || cell.attrs.underline.is_underlined()
+                || cell.attrs.strikethrough
+                || cell.attrs.inverse
+                || cell.hyperlink_uri.is_some())
+        {
+            any_non_empty = true;
+        }
+
+        if current_row != Some(row_idx) {
+            if let Some(prev) = active_run.take() {
+                prev.flush(current_flush_ctx, scene, hit_rects);
+            }
+            current_row = Some(row_idx);
+            let row_y = grid_y + (row_idx as f64) * line_height;
+            current_row_clipped = row_idx >= row_count || row_y + line_height > grid_bottom;
+            current_is_cursor_row = show_cursor && row_idx == cur_row_idx;
+            current_vis_row_u16 = row_idx as u16;
+            current_sel_bounds = base_abs_row.and_then(|base| {
+                selection_bounds_for_abs_row(
+                    overlay.selection,
+                    overlay.selection_mode,
+                    base + row_idx,
+                    total_cols,
+                )
+            });
+            current_cursor_split = if row_idx == cur_row_idx {
+                cursor_split
+            } else {
+                None
+            };
+            current_flush_ctx = RowFlushCtx {
+                row_idx,
+                row_y,
+                grid_x,
+                grid_right,
+                metrics,
+            };
+        }
+
+        if current_row_clipped {
+            return;
+        }
+
+        let col = usize::from(cell.col);
+        let cell_x = grid_x + (col as f64) * cell_width;
+        if cell_x >= grid_right {
+            return;
+        }
+        let is_cur = solid_block_cursor
+            && current_is_cursor_row
+            && (col == cursor_col_idx || (cursor_is_wide && col == cursor_col_idx + 1));
+        let is_hov = overlay
+            .hovered_link
+            .is_some_and(|h| h.contains_cell(current_vis_row_u16, cell.col));
+        let is_sel = current_sel_bounds.is_some_and(|(c0, c1)| col >= c0 && col <= c1);
+        let disable_lig = current_cursor_split.is_some_and(|(s0, s1)| col >= s0 && col <= s1);
+        let style = effective_cell_style(
+            &cell,
+            is_cur,
+            is_hov,
+            is_sel,
+            sel_color,
+            disable_lig,
+            theme,
+        );
+
+        let style_matches = active_run.as_ref().is_some_and(|run| {
+            run.style == style && run.hyperlink_uri.as_deref() == cell.hyperlink_uri
+        });
+        if !style_matches {
+            if let Some(prev) = active_run.take() {
+                prev.flush(current_flush_ctx, scene, hit_rects);
+            }
+            if cell.width == 0 {
+                return;
+            }
+            let is_plain_blank = cell.ch == ' '
+                && cell.zerowidth.is_empty()
+                && !cell.attrs.hidden
+                && style.bg.is_none()
+                && matches!(style.underline_style, UnderlineStyle::None)
+                && !style.strikethrough
+                && cell.hyperlink_uri.is_none()
+                && !is_cur;
+            if is_plain_blank {
+                return;
+            }
+            active_run = Some(ActiveRun {
+                start_col: col,
+                end_col: col,
+                style,
+                hyperlink_uri: cell.hyperlink_uri.map(str::to_owned),
+                text: String::new(),
+                spans: Vec::new(),
+                trimmed_text_len: 0,
+                trimmed_spans_len: 0,
+                trimmed_end_col: col,
+            });
+        }
+
+        if let Some(run) = active_run.as_mut() {
+            run.end_col = run.end_col.max(col + usize::from(cell.width.max(1)));
+            if cell.width == 0 {
+                return;
+            }
+            let rel_col = (col - run.start_col) as u16;
+            let cell_w = cell.width.max(1);
+            let byte_start = run.text.len();
+
+            if cell.attrs.hidden || cell.ch == KITTY_UNICODE_PLACEHOLDER {
+                run.text.push(' ');
+                let byte_end = run.text.len();
+                run.spans.push(CellGridSpan::new(
+                    rel_col,
+                    u16::from(cell_w),
+                    byte_start as u32,
+                    byte_end as u32,
+                ));
+                return;
+            }
+            run.text.push(cell.ch);
+            for &zch in cell.zerowidth {
+                run.text.push(zch);
+            }
+            let byte_end = run.text.len();
+            run.spans.push(CellGridSpan::new(
+                rel_col,
+                u16::from(cell_w),
+                byte_start as u32,
+                byte_end as u32,
+            ));
+            if cell.ch != ' ' || !cell.zerowidth.is_empty() {
+                run.trimmed_text_len = run.text.len();
+                run.trimmed_spans_len = run.spans.len();
+                run.trimmed_end_col = col + usize::from(cell_w);
+            }
+        }
+    });
+    if let Some(prev) = active_run.take() {
+        prev.flush(current_flush_ctx, scene, hit_rects);
+    }
+
+    if !any_non_empty {
         scene.push_text(SceneText {
             id: "term_welcome_line".into(),
             x: grid_x,
@@ -2199,150 +2363,22 @@ fn append_vt_surface_grid(
         return;
     }
 
-    if !kitty_placements.is_empty() {
-        append_kitty_image_placements(
-            kitty_placements,
-            Rect::new(grid_x, grid_y, grid_w, grid_bottom - grid_y),
-            metrics,
-            scene,
-        );
-    }
-
-    let sel_color = ColorRgba::rgba(t.accent.r, t.accent.g, t.accent.b, 96);
-    let match_color = ColorRgba::rgba(t.warn.r, t.warn.g, t.warn.b, 84);
-    let active_match_color = ColorRgba::rgba(t.accent.r, t.accent.g, t.accent.b, 144);
-    let active_match = overlay.search.active_match();
-
     for row_idx in 0..row_count {
         let row_y = grid_y + (row_idx as f64) * line_height;
         if row_y + line_height > grid_bottom {
             break;
         }
-
-        let is_cursor_active_row = cursor_active && row_idx == usize::from(cur_row);
-        let is_cursor_row = show_cursor && row_idx == usize::from(cur_row);
-        let cursor_col_idx = usize::from(cur_col);
-        let cursor_is_wide = is_cursor_active_row && cur_state.wide;
         let vis_row_u16 = row_idx as u16;
-        let cursor_split = is_cursor_active_row
-            .then(|| cursor_ligature_split_span(vt, row_idx, cursor_col_idx, cursor_is_wide));
-        let abs_row_opt = vt.visible_row_to_abs(row_idx);
+        let is_cursor_row = show_cursor && row_idx == cur_row_idx;
+        let abs_row_opt = base_abs_row.map(|base| base + row_idx);
         let sel_col_bounds = abs_row_opt.and_then(|abs_row| {
             selection_bounds_for_abs_row(
                 overlay.selection,
                 overlay.selection_mode,
                 abs_row,
-                vt.cols(),
+                total_cols,
             )
         });
-
-        let flush_ctx = RowFlushCtx {
-            row_idx,
-            row_y,
-            grid_x,
-            grid_right,
-            metrics,
-        };
-        let mut active_run: Option<ActiveRun> = None;
-        vt.visit_visible_row(row_idx, &mut |cell| {
-            let col = usize::from(cell.col);
-            let cell_x = grid_x + (col as f64) * cell_width;
-            if cell_x >= grid_right {
-                return;
-            }
-            let is_cur = solid_block_cursor
-                && is_cursor_row
-                && (col == cursor_col_idx || (cursor_is_wide && col == cursor_col_idx + 1));
-            let is_hov = overlay
-                .hovered_link
-                .is_some_and(|h| h.contains_cell(vis_row_u16, cell.col));
-            let is_sel = sel_col_bounds.is_some_and(|(c0, c1)| col >= c0 && col <= c1);
-            let disable_lig = cursor_split.is_some_and(|(s0, s1)| col >= s0 && col <= s1);
-            let style = effective_cell_style(
-                &cell,
-                is_cur,
-                is_hov,
-                is_sel,
-                sel_color,
-                disable_lig,
-                theme,
-            );
-
-            let style_matches = active_run.as_ref().is_some_and(|run| {
-                run.style == style && run.hyperlink_uri.as_deref() == cell.hyperlink_uri
-            });
-            if !style_matches {
-                if let Some(prev) = active_run.take() {
-                    prev.flush(flush_ctx, scene, hit_rects);
-                }
-                if cell.width == 0 {
-                    return;
-                }
-                let is_plain_blank = cell.ch == ' '
-                    && cell.zerowidth.is_empty()
-                    && !cell.attrs.hidden
-                    && style.bg.is_none()
-                    && matches!(style.underline_style, UnderlineStyle::None)
-                    && !style.strikethrough
-                    && cell.hyperlink_uri.is_none()
-                    && !is_cur;
-                if is_plain_blank {
-                    return;
-                }
-                active_run = Some(ActiveRun {
-                    start_col: col,
-                    end_col: col,
-                    style,
-                    hyperlink_uri: cell.hyperlink_uri.map(str::to_owned),
-                    text: String::new(),
-                    spans: Vec::new(),
-                    trimmed_text_len: 0,
-                    trimmed_spans_len: 0,
-                    trimmed_end_col: col,
-                });
-            }
-
-            if let Some(run) = active_run.as_mut() {
-                run.end_col = run.end_col.max(col + usize::from(cell.width.max(1)));
-                if cell.width == 0 {
-                    return;
-                }
-                let rel_col = (col - run.start_col) as u16;
-                let cell_w = cell.width.max(1);
-                let byte_start = run.text.len();
-
-                if cell.attrs.hidden || cell.ch == KITTY_UNICODE_PLACEHOLDER {
-                    run.text.push(' ');
-                    let byte_end = run.text.len();
-                    run.spans.push(CellGridSpan::new(
-                        rel_col,
-                        u16::from(cell_w),
-                        byte_start as u32,
-                        byte_end as u32,
-                    ));
-                    return;
-                }
-                run.text.push(cell.ch);
-                for &zch in cell.zerowidth {
-                    run.text.push(zch);
-                }
-                let byte_end = run.text.len();
-                run.spans.push(CellGridSpan::new(
-                    rel_col,
-                    u16::from(cell_w),
-                    byte_start as u32,
-                    byte_end as u32,
-                ));
-                if cell.ch != ' ' || !cell.zerowidth.is_empty() {
-                    run.trimmed_text_len = run.text.len();
-                    run.trimmed_spans_len = run.spans.len();
-                    run.trimmed_end_col = col + usize::from(cell_w);
-                }
-            }
-        });
-        if let Some(prev) = active_run.take() {
-            prev.flush(flush_ctx, scene, hit_rects);
-        }
 
         if let Some(hov) = overlay.hovered_link {
             for &(seg_row, c0, c1) in &hov.segments {
@@ -2452,7 +2488,7 @@ fn append_vt_surface_grid(
             );
         }
         // Render inline IME preedit even when a TUI hides the hardware cursor (`?25l`).
-        if live_cursor && row_idx == usize::from(cur_row) {
+        if live_cursor && row_idx == cur_row_idx {
             if let Some(preedit) = overlay.ime_preedit {
                 let cx = grid_x + (cursor_col_idx as f64) * cell_width;
                 append_ime_preedit(scene, preedit, cx, row_y, grid_right, metrics, theme);
