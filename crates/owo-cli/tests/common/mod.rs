@@ -50,6 +50,7 @@ pub fn sandboxed_owo_cmd(
         .env_remove("OWO_CTL_SOCK")
         .env_remove("OWO_DEV_CERT")
         .env_remove("OWO_CODESIGN_IDENTITY")
+        .env_remove("OWO_TEAM_ID")
         .env_remove("OWO_TEST_BIN_DIR")
         .env_remove("OWO_MACROS_BIN");
     Ok(cmd)

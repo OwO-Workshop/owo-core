@@ -80,7 +80,7 @@ while [ "$#" -gt 0 ]; do
       EXPLICIT_IDENTIFIER="$2"
       shift 2
       ;;
-    -s|--identity|--sign)
+    -s|--identity)
       [ "$#" -ge 2 ] && [ -n "$2" ] || die "missing value for $1" "signing identity cannot be empty." "pass a certificate CN, 40-char SHA-1, or omit for auto-detection." 2
       EXPLICIT_IDENTITY="$2"
       shift 2
@@ -113,8 +113,8 @@ while [ "$#" -gt 0 ]; do
       ;;
     --)
       shift
-      if [ "$#" -ne 1 ]; then
-        die "expected exactly one target path after --" "got $# target arguments." "invoke scripts/codesign-owo.sh [OPTIONS] <target-path>." 2
+      if [ -n "$TARGET_PATH" ] || [ "$#" -ne 1 ]; then
+        die "expected exactly one target path" "got duplicate or missing target arguments around --." "invoke scripts/codesign-owo.sh [OPTIONS] <target-path>." 2
       fi
       TARGET_PATH="$1"
       shift
@@ -148,9 +148,9 @@ if [ -n "$ENTITLEMENTS_PATH" ] && [ ! -f "$ENTITLEMENTS_PATH" ]; then
 fi
 
 command -v codesign >/dev/null 2>&1 || die "codesign not found" "macOS codesign tool is missing from PATH." "run on macOS with Xcode Command Line Tools installed." 1
-command -v python3 >/dev/null 2>&1 || die "python3 not found" "python3 is required for identity and requirement resolution." "ensure python3 is available on PATH." 1
+command -v python3 >/dev/null 2>&1 || die "python3 not found" "python3 is required for identity resolution." "ensure python3 is available on PATH." 1
 
-TARGET_BASENAME="$(basename "$TARGET_PATH")"
+TARGET_BASENAME="$(basename -- "$TARGET_PATH")"
 if [ -n "$EXPLICIT_IDENTIFIER" ]; then
   IDENTIFIER="$EXPLICIT_IDENTIFIER"
 else
@@ -182,9 +182,12 @@ import shutil
 import subprocess
 import sys
 
-requested = sys.argv[1].strip()
+raw_requested = sys.argv[1]
+requested = raw_requested.strip()
 team_override = sys.argv[2].strip()
 allow_adhoc = sys.argv[3] == "1"
+
+US = "\x1f"
 
 
 def fail(err: str, cause: str, fix: str) -> None:
@@ -193,11 +196,20 @@ def fail(err: str, cause: str, fix: str) -> None:
 
 
 def emit(identity: str, cn: str, team_id: str, is_adhoc: bool, is_apple: bool) -> None:
-    # Tabs cannot appear in SHA-1/CN/TeamID; unit-separator keeps bash IFS read unambiguous.
+    # ASCII Unit Separator (0x1f) is non-whitespace in bash IFS, so empty team_id never collapses.
     for val in (identity, cn, team_id):
-        if "\t" in val or "\n" in val:
+        if any(ch in val for ch in (US, "\n", "\r")):
             fail("unexpected control character in signing identity", repr(val), "inspect Keychain certificate names.")
-    print(f"{identity}\t{cn}\t{team_id}\t{1 if is_adhoc else 0}\t{1 if is_apple else 0}")
+    print(f"{identity}{US}{cn}{US}{team_id}{US}{1 if is_adhoc else 0}{US}{1 if is_apple else 0}")
+
+
+def is_apple_signing_cn(cn: str) -> bool:
+    return (
+        cn == "Developer ID Application"
+        or cn.startswith("Developer ID Application:")
+        or cn == "Apple Development"
+        or cn.startswith("Apple Development:")
+    )
 
 
 def extract_team_id_from_cn(cn: str) -> str:
@@ -205,19 +217,42 @@ def extract_team_id_from_cn(cn: str) -> str:
     return m.group(1) if m else ""
 
 
-def extract_team_id_from_cert(cn: str) -> str:
+def extract_team_id_from_cert(sha1: str, cn: str) -> str:
     if not shutil.which("security") or not shutil.which("openssl"):
         return ""
     cert = subprocess.run(
-        ["security", "find-certificate", "-c", cn, "-p"],
+        ["security", "find-certificate", "-a", "-Z", "-p", "-c", cn],
         capture_output=True,
         text=True,
     )
     if cert.returncode != 0 or not cert.stdout.strip():
         return ""
+    pem_for_sha = ""
+    current_sha = ""
+    pem_lines: list[str] = []
+    in_pem = False
+    for line in cert.stdout.splitlines(keepends=True):
+        m_sha = re.match(r"^SHA-1 hash:\s*([0-9A-Fa-f]{40})\b", line)
+        if m_sha:
+            current_sha = m_sha.group(1).upper()
+            pem_lines = []
+            in_pem = False
+            continue
+        if "-----BEGIN CERTIFICATE-----" in line:
+            in_pem = True
+            pem_lines = [line]
+        elif in_pem:
+            pem_lines.append(line)
+            if "-----END CERTIFICATE-----" in line:
+                in_pem = False
+                if current_sha == sha1.upper():
+                    pem_for_sha = "".join(pem_lines)
+                    break
+    if not pem_for_sha:
+        return ""
     subj = subprocess.run(
         ["openssl", "x509", "-noout", "-subject"],
-        input=cert.stdout,
+        input=pem_for_sha,
         capture_output=True,
         text=True,
     )
@@ -257,18 +292,27 @@ def match_prefix(identities: list[tuple[str, str]], prefix: str) -> list[tuple[s
     ]
 
 
-def filter_by_team(identities: list[tuple[str, str]], team: str) -> list[tuple[str, str]]:
+def filter_by_team(
+    identities: list[tuple[str, str]],
+    team: str,
+    *,
+    allow_missing_ou: bool = False,
+) -> list[tuple[str, str]]:
     if not team:
         return identities
-    return [
-        (sha1, cn)
-        for sha1, cn in identities
-        if (extract_team_id_from_cn(cn) or extract_team_id_from_cert(cn)) == team
-    ]
+    exact: list[tuple[str, str]] = []
+    missing_ou: list[tuple[str, str]] = []
+    for sha1, cn in identities:
+        found = extract_team_id_from_cn(cn) or extract_team_id_from_cert(sha1, cn)
+        if found == team:
+            exact.append((sha1, cn))
+        elif allow_missing_ou and not found:
+            missing_ou.append((sha1, cn))
+    return exact if exact else missing_ou
 
 
 def select_single(candidates: list[tuple[str, str]], label: str) -> tuple[str, str]:
-    unique_by_sha = {}
+    unique_by_sha: dict[str, str] = {}
     for sha1, cn in candidates:
         unique_by_sha.setdefault(sha1, cn)
     if len(unique_by_sha) == 1:
@@ -281,6 +325,13 @@ def select_single(candidates: list[tuple[str, str]], label: str) -> tuple[str, s
         "pass --team-id <TEAM_ID> or set OWO_CODESIGN_IDENTITY to a specific 40-char SHA-1.",
     )
 
+
+if raw_requested and not requested:
+    fail(
+        "signing identity is whitespace-only",
+        "explicit --identity / OWO_CODESIGN_IDENTITY / OWO_DEV_CERT cannot be blank whitespace.",
+        "unset the variable for Keychain auto-detection or pass a valid certificate identity.",
+    )
 
 if requested == "-":
     if not allow_adhoc:
@@ -301,7 +352,7 @@ if requested:
     else:
         exact = [(sha1, cn) for sha1, cn in identities if cn == requested]
         matches = exact if exact else match_prefix(identities, requested)
-    matches = filter_by_team(matches, team_override)
+    matches = filter_by_team(matches, team_override, allow_missing_ou=True)
     if not matches:
         fail(
             f"signing identity '{requested}' not found in Keychain",
@@ -310,11 +361,15 @@ if requested:
         )
     sha1, cn = select_single(matches, requested)
 else:
-    dev_id_matches = filter_by_team(match_prefix(identities, "Developer ID Application"), team_override)
+    dev_id_matches = filter_by_team(
+        match_prefix(identities, "Developer ID Application"), team_override, allow_missing_ou=True
+    )
     if dev_id_matches:
         sha1, cn = select_single(dev_id_matches, "Developer ID Application")
     else:
-        apple_dev_matches = filter_by_team(match_prefix(identities, "Apple Development"), team_override)
+        apple_dev_matches = filter_by_team(
+            match_prefix(identities, "Apple Development"), team_override, allow_missing_ou=True
+        )
         if apple_dev_matches:
             sha1, cn = select_single(apple_dev_matches, "Apple Development")
         elif allow_adhoc:
@@ -327,8 +382,8 @@ else:
                 "install and unlock a Developer ID Application or Apple Development certificate in Keychain, set OWO_CODESIGN_IDENTITY, or pass --allow-adhoc for CI smoke checks.",
             )
 
-is_apple = cn.startswith("Developer ID Application") or cn.startswith("Apple Development")
-team_id = team_override or extract_team_id_from_cn(cn) or extract_team_id_from_cert(cn)
+is_apple = is_apple_signing_cn(cn)
+team_id = team_override or extract_team_id_from_cn(cn) or extract_team_id_from_cert(sha1, cn)
 if is_apple and not team_id:
     fail(
         f"unable to extract Apple Team ID (subject.OU) for '{cn}'",
@@ -340,9 +395,9 @@ emit(sha1, cn, team_id, False, is_apple)
 PY
 )"
 
-IFS=$'\t' read -r RESOLVED_IDENTITY RESOLVED_CN RESOLVED_TEAM_ID IS_ADHOC IS_APPLE <<< "$RESOLVED_FIELDS"
+IFS=$'\x1f' read -r RESOLVED_IDENTITY RESOLVED_CN RESOLVED_TEAM_ID IS_ADHOC IS_APPLE <<< "$RESOLVED_FIELDS"
 
-if [ "$IS_ADHOC" -eq 0 ] && [ -n "$RESOLVED_TEAM_ID" ]; then
+if [ "$IS_ADHOC" -eq 0 ] && [ "$IS_APPLE" -eq 1 ] && [ -n "$RESOLVED_TEAM_ID" ]; then
   # Unified Dev <-> Prod Designated Requirement: matches BOTH Developer ID Application
   # (6.2.6 / 6.1.13) and Apple Development (6.2.1 / 6.1.2) under the same Team ID so macOS
   # TCC and Keychain permissions survive Dev <-> Prod transitions.
@@ -374,7 +429,7 @@ if [ -n "$ENTITLEMENTS_PATH" ]; then
 else
   CODESIGN_CMD+=(--preserve-metadata=entitlements)
 fi
-CODESIGN_CMD+=("$TARGET_PATH")
+CODESIGN_CMD+=(-- "$TARGET_PATH")
 
 if [ "$DRY_RUN" -eq 1 ]; then
   printf 'dry-run: identity=%s cn=%s team_id=%s identifier=%s\n' \
@@ -391,67 +446,41 @@ if ! "${CODESIGN_CMD[@]}"; then
 fi
 
 # Post-sign verification: strict deep verify, Identifier, Hardened Runtime flag, and DR.
-if ! codesign --verify --deep --strict "$TARGET_PATH"; then
+if ! codesign --verify --deep --strict -- "$TARGET_PATH"; then
   die "codesign verification failed for '$TARGET_PATH'" "signed artifact failed 'codesign --verify --deep --strict'." "re-check bundle layout, nested executables, and certificate chain." 1
 fi
 
-DVV_OUT="$(codesign -dvv "$TARGET_PATH" 2>&1)" || die "failed to inspect signature metadata for '$TARGET_PATH'" "codesign -dvv exited non-zero." "inspect '$TARGET_PATH' manually with 'codesign -dvv'." 1
-DR_OUT="$(codesign -d -r- "$TARGET_PATH" 2>&1)" || die "failed to inspect Designated Requirement for '$TARGET_PATH'" "codesign -d -r- exited non-zero." "inspect '$TARGET_PATH' manually with 'codesign -d -r-'." 1
+DVV_OUT="$(codesign -dvv -- "$TARGET_PATH" 2>&1)" || die "failed to inspect signature metadata for '$TARGET_PATH'" "codesign -dvv exited non-zero." "inspect '$TARGET_PATH' manually with 'codesign -dvv'." 1
+DR_OUT="$(codesign -d -r- -- "$TARGET_PATH" 2>&1)" || die "failed to inspect Designated Requirement for '$TARGET_PATH'" "codesign -d -r- exited non-zero." "inspect '$TARGET_PATH' manually with 'codesign -d -r-'." 1
 
-python3 - "$TARGET_PATH" "$IDENTIFIER" "$RESOLVED_TEAM_ID" "$EXPECT_UNIFIED_DR" "$DVV_OUT" "$DR_OUT" <<'PY'
-import re
-import sys
+if ! printf '%s\n' "$DVV_OUT" | grep -Fqx "Identifier=$IDENTIFIER"; then
+  die "signed identifier mismatch for '$TARGET_PATH'" "codesign -dvv did not report Identifier=$IDENTIFIER." "ensure scripts/codesign-owo.sh stamps --identifier explicitly." 1
+fi
 
-target, expected_id, team_id, expect_unified, dvv_out, dr_out = sys.argv[1:7]
+if ! printf '%s\n' "$DVV_OUT" | grep -Eq '^CodeDirectory .*flags=0x[0-9a-fA-F]+\(([^)]*,)?runtime(,[^)]*)?\)'; then
+  die "Hardened Runtime flag missing on '$TARGET_PATH'" "codesign -dvv did not report 'runtime' in CodeDirectory flags." "ensure --sign precedes --options runtime on macOS 15.7+." 1
+fi
 
+# macOS csreq / codesign -d -r- quotes dotted identifiers ("dev.owo.mux") but omits quotes on
+# dotless alphanumeric identifiers (owod); accept both forms anchored on word/whitespace bounds.
+if ! printf '%s\n' "$DR_OUT" | grep -Fq "identifier \"$IDENTIFIER\"" \
+  && ! printf '%s\n' "$DR_OUT" | grep -Eq "(^|[[:space:]])identifier[[:space:]]+${IDENTIFIER}([[:space:]]|\$)"; then
+  die "Designated Requirement missing canonical identifier on '$TARGET_PATH'" "codesign -d -r- output did not contain identifier '$IDENTIFIER': $DR_OUT" "re-sign via scripts/codesign-owo.sh." 1
+fi
 
-def fail(err: str, cause: str, fix: str) -> None:
-    sys.stderr.write(f"Error: {err}\nCause: {cause}\nFix: {fix}\n")
-    sys.exit(1)
-
-
-id_match = re.search(r"^Identifier=(.+)$", dvv_out, re.MULTILINE)
-if not id_match or id_match.group(1).strip() != expected_id:
-    actual = id_match.group(1).strip() if id_match else "(missing)"
-    fail(
-        f"signed identifier mismatch for '{target}'",
-        f"expected Identifier={expected_id}, got Identifier={actual}.",
-        "ensure scripts/codesign-owo.sh stamps --identifier explicitly.",
-    )
-
-flags_match = re.search(r"flags=0x[0-9a-fA-F]+\(([^)]*)\)", dvv_out)
-flags_list = [tok.strip() for tok in flags_match.group(1).split(",")] if flags_match else []
-if "runtime" not in flags_list:
-    fail(
-        f"Hardened Runtime flag missing on '{target}'",
-        f"codesign -dvv did not report 'runtime' in CodeDirectory flags ({dvv_out.strip()}).",
-        "ensure --sign precedes --options runtime on macOS 15.7+.",
-    )
-
-if f'identifier "{expected_id}"' not in dr_out:
-    fail(
-        f"Designated Requirement missing canonical identifier on '{target}'",
-        f"codesign -d -r- output did not contain identifier \"{expected_id}\": {dr_out.strip()}",
-        "re-sign via scripts/codesign-owo.sh.",
-    )
-
-if expect_unified == "1":
-    required_tokens = [
-        "anchor apple generic",
-        "subject.OU",
-        team_id,
-        "1.2.840.113635.100.6.2.6",
-        "1.2.840.113635.100.6.1.13",
-        "1.2.840.113635.100.6.2.1",
-        "1.2.840.113635.100.6.1.2",
-    ]
-    missing = [tok for tok in required_tokens if tok not in dr_out]
-    if missing:
-        fail(
-            f"Designated Requirement missing unified Dev <-> Prod tokens on '{target}'",
-            f"missing tokens {missing} in codesign -d -r- output: {dr_out.strip()}",
-            "re-sign via scripts/codesign-owo.sh with a valid Apple Team ID.",
-        )
-PY
+if [ "$EXPECT_UNIFIED_DR" -eq 1 ]; then
+  for req_tok in \
+    "anchor apple generic" \
+    "subject.OU" \
+    "$RESOLVED_TEAM_ID" \
+    "1.2.840.113635.100.6.2.6" \
+    "1.2.840.113635.100.6.1.13" \
+    "1.2.840.113635.100.6.2.1" \
+    "1.2.840.113635.100.6.1.2"; do
+    if ! printf '%s\n' "$DR_OUT" | grep -Fq "$req_tok"; then
+      die "Designated Requirement missing unified Dev <-> Prod token '$req_tok' on '$TARGET_PATH'" "codesign -d -r- output: $DR_OUT" "re-sign via scripts/codesign-owo.sh with a valid Apple Team ID." 1
+    fi
+  done
+fi
 
 echo "ok: signed & verified $TARGET_PATH (id=$IDENTIFIER, identity=$RESOLVED_CN, team=${RESOLVED_TEAM_ID:-adhoc}, runtime=yes)"

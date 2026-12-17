@@ -9,7 +9,10 @@ OUT_DIR=""
 BINARY_PATH=""
 VERSION_OVERRIDE=""
 BUNDLE_VERSION_OVERRIDE=""
-NO_SIGN=0
+# Keep default unsigned so legacy callers (dev-swap.sh --no-sign, cutting_edge.py) that sign
+# bundles themselves do not double-sign or fail on cert-less machines; pass --sign to sign via
+# scripts/codesign-owo.sh.
+NO_SIGN=1
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -49,12 +52,16 @@ while [ "$#" -gt 0 ]; do
       BUNDLE_VERSION_OVERRIDE="$2"
       shift 2
       ;;
+    --sign)
+      NO_SIGN=0
+      shift
+      ;;
     --no-sign)
       NO_SIGN=1
       shift
       ;;
     -h|--help)
-      echo "Usage: scripts/package-mux-app.sh [--check | --out <dir> [--binary <path>] [--version <ver>] [--bundle-version <ver>] [--no-sign]]"
+      echo "Usage: scripts/package-mux-app.sh [--check | --out <dir> [--binary <path>] [--version <ver>] [--bundle-version <ver>] [--sign | --no-sign]]"
       exit 0
       ;;
     *)
@@ -324,7 +331,7 @@ signed = False
 if sys.platform == "darwin" and binary_arg and not no_sign:
     codesign_helper = root_dir / "scripts" / "codesign-owo.sh"
     subprocess.run(
-        ["bash", str(codesign_helper), "--identifier", bundle_id, str(app_dir)],
+        ["bash", str(codesign_helper), "--identifier", bundle_id, "--", str(app_dir)],
         check=True,
     )
     signed = True

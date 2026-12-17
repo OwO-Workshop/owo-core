@@ -45,7 +45,7 @@ owo updater status
 owo updater enable
 ```
 
-`scripts/codesign-owo.sh` resolves the signing identity in order `OWO_CODESIGN_IDENTITY` -> `OWO_DEV_CERT` -> `Developer ID Application` -> `Apple Development`, stamps the canonical `--identifier` and unified Dev <-> Prod Designated Requirement (`-r`), and enables Hardened Runtime so macOS TCC and Keychain grants survive rebuilds and Dev <-> Prod transitions.
+`scripts/codesign-owo.sh` resolves the signing identity in order `OWO_CODESIGN_IDENTITY` -> `OWO_DEV_CERT` -> `Developer ID Application` -> `Apple Development`, stamps the canonical `--identifier` and unified Dev <-> Prod Designated Requirement (`-r`), and enables Hardened Runtime so macOS TCC and Keychain grants survive rebuilds and Dev <-> Prod transitions. Export `OWO_CODESIGN_IDENTITY` before running `scripts/install-updater.sh` if your Mac signs with `Developer ID Application` (otherwise `install-updater.sh` defaults to `Apple Development`).
 
 Setup keeps the prior release and preserves the existing setting. The initial value of `updater.cutting-edge` is off. The installer records the current tool paths and signing identity for the per-user LaunchAgents. Use `--dry-run` to inspect the jobs without changing anything. The updater reconnects when Control becomes available. Only the updater uses KeepAlive here.
 

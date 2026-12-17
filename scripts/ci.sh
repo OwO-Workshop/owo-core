@@ -6,7 +6,11 @@ cd "$ROOT_DIR"
 
 # Hermetic local CI isolation (#380): prevent host env leaks, LaunchAgents/app launches,
 # and /Applications/OwO *.app bundle contamination on developer Macs.
-unset OWO_HOME OWO_CTL_SOCK OWO_PREFIX OWO_DEV_CERT OWO_CODESIGN_IDENTITY OWO_TEST_BIN_DIR OWO_MACROS_BIN
+# Preserve a staged offline libghostty-vt archive under custom OWO_HOME before unsetting OWO_HOME.
+if [ -z "${OWO_LIBGHOSTTY_VT_DIR:-}" ] && [ -n "${OWO_HOME:-}" ] && [ -f "$OWO_HOME/cache/libghostty-vt/1.1.0/libghostty-vt.a" ]; then
+  export OWO_LIBGHOSTTY_VT_DIR="$OWO_HOME/cache/libghostty-vt/1.1.0"
+fi
+unset OWO_HOME OWO_CTL_SOCK OWO_PREFIX OWO_DEV_CERT OWO_CODESIGN_IDENTITY OWO_TEAM_ID HOMEBREW_PREFIX OWO_TEST_BIN_DIR OWO_MACROS_BIN
 export OWO_LAUNCHCTL=forbid
 export OWO_APP_LAUNCH=forbid
 export OWO_APP_BUNDLE_DIRS=""
