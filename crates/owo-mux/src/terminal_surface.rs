@@ -2162,8 +2162,8 @@ fn append_vt_surface_grid(
     let mut active_run: Option<ActiveRun> = None;
 
     vt.visit_visible_rows(&mut |row_idx, cell| {
-        if !any_non_empty
-            && (cell.ch != ' '
+        if !any_non_empty {
+            if cell.ch != ' '
                 || !cell.zerowidth.is_empty()
                 || cell.attrs.fg.is_some()
                 || cell.attrs.bg.is_some()
@@ -2173,9 +2173,13 @@ fn append_vt_surface_grid(
                 || cell.attrs.underline.is_underlined()
                 || cell.attrs.strikethrough
                 || cell.attrs.inverse
-                || cell.hyperlink_uri.is_some())
-        {
-            any_non_empty = true;
+                || cell.hyperlink_uri.is_some()
+            {
+                any_non_empty = true;
+            } else {
+                // Plain empty cells cannot emit runs or quads, keeping empty buffers side-effect-free.
+                return;
+            }
         }
 
         if current_row != Some(row_idx) {
@@ -2187,19 +2191,24 @@ fn append_vt_surface_grid(
             current_row_clipped = row_idx >= row_count || row_y + line_height > grid_bottom;
             current_is_cursor_row = show_cursor && row_idx == cur_row_idx;
             current_vis_row_u16 = row_idx as u16;
-            current_sel_bounds = base_abs_row.and_then(|base| {
-                selection_bounds_for_abs_row(
-                    overlay.selection,
-                    overlay.selection_mode,
-                    base + row_idx,
-                    total_cols,
-                )
-            });
-            current_cursor_split = if row_idx == cur_row_idx {
-                cursor_split
+            if current_row_clipped {
+                current_sel_bounds = None;
+                current_cursor_split = None;
             } else {
-                None
-            };
+                current_sel_bounds = base_abs_row.and_then(|base| {
+                    selection_bounds_for_abs_row(
+                        overlay.selection,
+                        overlay.selection_mode,
+                        base.saturating_add(row_idx),
+                        total_cols,
+                    )
+                });
+                current_cursor_split = if row_idx == cur_row_idx {
+                    cursor_split
+                } else {
+                    None
+                };
+            }
             current_flush_ctx = RowFlushCtx {
                 row_idx,
                 row_y,
@@ -2370,7 +2379,7 @@ fn append_vt_surface_grid(
         }
         let vis_row_u16 = row_idx as u16;
         let is_cursor_row = show_cursor && row_idx == cur_row_idx;
-        let abs_row_opt = base_abs_row.map(|base| base + row_idx);
+        let abs_row_opt = base_abs_row.map(|base| base.saturating_add(row_idx));
         let sel_col_bounds = abs_row_opt.and_then(|abs_row| {
             selection_bounds_for_abs_row(
                 overlay.selection,

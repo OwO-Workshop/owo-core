@@ -303,22 +303,12 @@ fn parse_u16(bytes: &[u8]) -> Option<u16> {
     u16::try_from(parse_u32(bytes)?).ok()
 }
 
+#[derive(Default)]
 struct RowVisitScratch {
     stack_cps: [u32; 16],
     heap_cps: Vec<u32>,
     zw_buf: Vec<char>,
     uri_buf: Vec<u8>,
-}
-
-impl RowVisitScratch {
-    fn new() -> Self {
-        Self {
-            stack_cps: [0u32; 16],
-            heap_cps: Vec::new(),
-            zw_buf: Vec::new(),
-            uri_buf: Vec::new(),
-        }
-    }
 }
 
 /// Safe `Send + !Sync` RAII terminal emulator handle backed by static `libghostty-vt` v1.1.0.
@@ -1171,24 +1161,22 @@ impl GhosttyTerminal {
     /// Single-pass zero-copy visitation of every cell across all 0-based visible rows
     /// (`0..self.rows()`), caching the live 256-color palette and scratch buffers once per pass.
     pub fn visit_visible_rows(&self, f: &mut dyn FnMut(usize, CellView<'_>)) {
-        let rows = usize::from(self.cb().rows);
+        let rows = self.cb().rows;
         if rows == 0 {
             return;
         }
         let live_pal = self.live_palette_256();
         let active_sel = self.active_selection();
-        let mut scratch = RowVisitScratch::new();
+        let mut scratch = RowVisitScratch::default();
         for vis_row in 0..rows {
-            let Ok(row_u32) = u32::try_from(vis_row) else {
-                break;
-            };
+            let vis_row_usize = usize::from(vis_row);
             self.visit_grid_row_with(
                 sys::GHOSTTY_POINT_TAG_VIEWPORT,
-                row_u32,
+                u32::from(vis_row),
                 &live_pal,
                 active_sel.as_ref(),
                 &mut scratch,
-                &mut |cell| f(vis_row, cell),
+                &mut |cell| f(vis_row_usize, cell),
             );
         }
     }
@@ -1324,7 +1312,7 @@ impl GhosttyTerminal {
         let count = sb.min(max_lines);
         let start_row = sb.saturating_sub(count);
         let mut out = Vec::with_capacity(count);
-        let mut scratch = RowVisitScratch::new();
+        let mut scratch = RowVisitScratch::default();
         for row in start_row..sb {
             if let Ok(row_u32) = u32::try_from(row) {
                 out.push(self.format_grid_row_with(
@@ -1344,7 +1332,7 @@ impl GhosttyTerminal {
         if row >= self.cb().rows {
             return None;
         }
-        let mut scratch = RowVisitScratch::new();
+        let mut scratch = RowVisitScratch::default();
         Some(self.format_grid_row_with(
             sys::GHOSTTY_POINT_TAG_ACTIVE,
             u32::from(row),
@@ -1360,7 +1348,7 @@ impl GhosttyTerminal {
         let cur = self.cursor();
         let rows = self.cb().rows;
         let mut out = Vec::with_capacity(usize::from(rows));
-        let mut scratch = RowVisitScratch::new();
+        let mut scratch = RowVisitScratch::default();
         for r in 0..rows {
             let min_cursor_col = (r == cur.row).then_some(usize::from(cur.col));
             out.push(self.format_grid_row_with(
@@ -1714,7 +1702,7 @@ impl GhosttyTerminal {
     ) {
         let live_pal = self.live_palette_256();
         let active_sel = self.active_selection();
-        let mut scratch = RowVisitScratch::new();
+        let mut scratch = RowVisitScratch::default();
         self.visit_grid_row_with(tag, row_y, &live_pal, active_sel.as_ref(), &mut scratch, f);
     }
 
@@ -2537,7 +2525,7 @@ mod tests {
         assert_eq!(lines[5], "prompt>   ");
 
         // Pre-sized row buffer does not reallocate on ASCII rows.
-        let mut scratch = RowVisitScratch::new();
+        let mut scratch = RowVisitScratch::default();
         let ascii_row =
             term.format_grid_row_with(sys::GHOSTTY_POINT_TAG_ACTIVE, 0, None, &mut scratch);
         assert_eq!(ascii_row, "scroll2");

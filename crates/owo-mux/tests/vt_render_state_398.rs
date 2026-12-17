@@ -14,9 +14,9 @@ use owo_mux::terminal_surface::{
     TERM_LINE_HEIGHT, TERM_PAD_X, TERM_PAD_Y,
 };
 use owo_mux::terminal_vt::{
-    CellAttrs, CellView, CommandOutputSpan, CursorState, FeedMode, GhosttyVt, HyperlinkTarget,
-    RowSemanticPrompt, TermModes, TerminalError, TerminalImagePlacement, TerminalVt, VtDamage,
-    VtEvent, VtPaletteRgb,
+    CellAttrs, CellView, CommandOutputSpan, CursorShape, CursorState, FeedMode, GhosttyVt,
+    HyperlinkTarget, RowSemanticPrompt, TermModes, TerminalError, TerminalImagePlacement,
+    TerminalVt, VtDamage, VtEvent, VtPaletteRgb,
 };
 use owo_mux::DisplayMode;
 
@@ -176,7 +176,9 @@ fn ghostty_vt_take_damage_preserves_dirty_rows_across_consecutive_feeds_and_sync
                 "expected rows 1 and 5 in partial damage, got {lines:?}"
             );
         }
-        VtDamage::Full => {}
+        VtDamage::Full => {
+            return Err("expected VtDamage::Partial for consecutive cursor-addressed writes".into());
+        }
     }
     assert_eq!(vt.take_damage(), VtDamage::Partial(Vec::new()));
 
@@ -191,7 +193,9 @@ fn ghostty_vt_take_damage_preserves_dirty_rows_across_consecutive_feeds_and_sync
                 "expected row 7 in partial damage after ESU, got {lines:?}"
             );
         }
-        VtDamage::Full => {}
+        VtDamage::Full => {
+            return Err("expected VtDamage::Partial after ESU single-row edit".into());
+        }
     }
     assert_eq!(vt.take_damage(), VtDamage::Partial(Vec::new()));
 
@@ -479,5 +483,78 @@ fn append_vt_surface_grid_uses_single_pass_visit_visible_rows_and_preserves_scen
     surface.append_surface_scene(true, &theme, &mut hidden_scene, &mut hidden_hits);
     assert_eq!(surface.vt_ref().visit_rows_calls.get(), 1);
     assert_eq!(surface.vt_ref().visit_row_calls.get(), 0);
+    Ok(())
+}
+
+#[test]
+fn review_regressions_decscusr_overflow_inner_sync_hold_and_hidden_empty_buffer() -> TestResult {
+    // 1. >32-byte zero-padded DECSCUSR overflows CsiObserver but still reconciles via render_state.
+    let mut vt = GhosttyVt::new(24, 6)?;
+    let mut events = Vec::new();
+    vt.feed_bytes(
+        b"\x1b[00000000000000000000000000000005 q",
+        FeedMode::Live,
+        &mut events,
+    );
+    assert_eq!(vt.cursor().shape, CursorShape::Beam);
+
+    // 2. Leading-zero CSI ?02026h and >32-byte inner DEC 2026 hold stay frozen across concurrent
+    //    set_palette / set_scrollback_max_bytes until ESU.
+    vt.feed_bytes(b"\x1b[1;1HBEFORE", FeedMode::Live, &mut events);
+    let pre = collect_via_single_pass(&vt);
+    vt.feed_bytes(b"\x1b[?02026h\x1b[1;1HTORN_A", FeedMode::Live, &mut events);
+    assert!(vt.is_synchronized_update_active());
+    assert_eq!(collect_via_single_pass(&vt), pre);
+    vt.feed_bytes(b"\x1b[?2026l", FeedMode::Live, &mut events);
+    assert!(!vt.is_synchronized_update_active());
+    assert_eq!(collect_via_single_pass(&vt), collect_via_per_row(&vt));
+
+    // >32-byte CSI overflows SyncFrameGate into inner GhosttyTerminal sync hold.
+    let pre_inner = collect_via_single_pass(&vt);
+    vt.feed_bytes(
+        b"\x1b[?00000000000000000000000000000002026h\x1b[1;1HTORN_B",
+        FeedMode::Live,
+        &mut events,
+    );
+    assert!(vt.is_synchronized_update_active());
+    let mut pal = vt.palette();
+    pal.fg = ColorRgba::rgb(0x11, 0x22, 0x33);
+    vt.set_palette(pal);
+    vt.set_scrollback_max_bytes(256 * 1024)?;
+    assert_eq!(
+        collect_via_single_pass(&vt),
+        pre_inner,
+        "inner DEC 2026 hold must keep visit_visible_rows frozen across concurrent mutations"
+    );
+    vt.feed_bytes(b"\x1b[?2026l", FeedMode::Live, &mut events);
+    assert!(!vt.is_synchronized_update_active());
+    assert_eq!(collect_via_single_pass(&vt), collect_via_per_row(&vt));
+
+    // 3. Empty buffer with hidden space (\x1b[8m \x1b[0m) + active selection + focused block cursor
+    //    emits welcome placeholder with zero stray term_bg_/term_run_/term_link_ items.
+    let mut empty_surface = OwOMetalSurface::new(GhosttyVt::new(24, 6)?);
+    let rect = Rect::new(0.0, 0.0, 320.0, 180.0);
+    empty_surface.set_grid_content_rect(rect);
+    empty_surface.feed_bytes(b"\x1b[8m \x1b[0m\x1b[1;1H", FeedMode::Live, &mut events);
+    empty_surface.set_selection_with_mode(
+        TerminalSelection {
+            anchor: (0, 0),
+            focus: (0, 4),
+        },
+        SelectionMode::Normal,
+    );
+    let theme = PaletteRegistry::new().resolve(
+        DisplayMode::Boring,
+        DEFAULT_BORING_PALETTE,
+        "pixel-biome",
+        false,
+    );
+    let mut scene = RenderScene::new(320, 180, 1.0, theme.tokens.bg, &theme.skin, theme.mode);
+    let mut hits = Vec::new();
+    empty_surface.append_surface_scene(true, &theme, &mut scene, &mut hits);
+    assert!(scene.texts.iter().any(|t| t.id == "term_welcome_line"));
+    assert!(!scene.texts.iter().any(|t| t.id.starts_with("term_run_")));
+    assert!(!scene.quads.iter().any(|q| q.id.starts_with("term_bg_")));
+    assert!(!hits.iter().any(|h| h.id.starts_with("term_link_")));
     Ok(())
 }
