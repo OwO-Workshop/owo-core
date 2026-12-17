@@ -25,8 +25,8 @@ use owo_ctl::{
 use serde_json::{json, Map, Value};
 
 use crate::rpc_client::{
-    boot_reconciling_rpc_delay, is_retryable_call_error, is_retryable_connect_error,
-    is_security_rpc_error, is_timeout_rpc_error, RpcClient, RpcError,
+    boot_reconciling_rpc_delay, is_hub_draining_rpc_error, is_retryable_call_error,
+    is_retryable_connect_error, is_security_rpc_error, is_timeout_rpc_error, RpcClient, RpcError,
 };
 
 /// MCP JSON-RPC protocol revision advertised during `initialize`.
@@ -56,6 +56,9 @@ const IDLE_RECONNECT_MAX_MS: u64 = 2_000;
 
 /// Stack chunk size for unbuffered `stdin` reads in the multiplexed `poll(2)` loop.
 const STDIO_READ_CHUNK_BYTES: usize = 8_192;
+
+/// POSIX `poll(2)` timeout value blocking indefinitely until an fd becomes ready (`PROG-051`).
+const POLL_TIMEOUT_INFINITE_MS: i32 = -1;
 
 /// Known first-party OwO Line v2 core service IDs (in addition to `owo`, `owod`, `owo-*`).
 pub const FIRST_PARTY_SERVICE_IDS: &[&str] = &[
@@ -549,6 +552,14 @@ pub fn builtin_kernel_mcp_tools() -> Vec<McpToolEntry> {
 type ConnectFn<S> = Box<dyn FnMut() -> Result<RpcClient<S>, RpcError>>;
 type SleepFn = Box<dyn FnMut(Duration)>;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RetryPolicy {
+    /// Read-only or idempotent operation: safe to retry on post-send transport disconnects.
+    Idempotent,
+    /// Potentially mutating operation: only retry pre-execution failures (`PROG-104`).
+    AtMostOnce,
+}
+
 fn default_retry_delays() -> Vec<Duration> {
     DEFAULT_RECONNECT_BACKOFF_MS
         .iter()
@@ -557,13 +568,25 @@ fn default_retry_delays() -> Vec<Duration> {
         .collect()
 }
 
+/// Converts a non-negative remaining delay into a `poll(2)` timeout in milliseconds, rounding any
+/// sub-millisecond non-zero remainder up to `1 ms` to prevent busy-spinning.
+fn duration_to_poll_timeout_ms(rem: Duration) -> i32 {
+    if rem.is_zero() {
+        0
+    } else {
+        i32::try_from(rem.as_millis().max(1)).unwrap_or(i32::MAX)
+    }
+}
+
 /// Sanitized stdio MCP JSON-RPC 2.0 server backed by a lazy/auto-reconnecting [`RpcClient`].
 pub struct McpServer<S = UnixStream> {
     rpc: Option<RpcClient<S>>,
     connector: Option<ConnectFn<S>>,
+    initialized: bool,
     ever_connected: bool,
-    last_hub_epoch: Option<u64>,
+    saw_offline_failure: bool,
     pending_list_changed: bool,
+    pending_hub_draining_ms: Option<u64>,
     security_halted: bool,
     retry_delays: Vec<Duration>,
     sleep_fn: SleepFn,
@@ -577,12 +600,6 @@ impl McpServer<UnixStream> {
     #[must_use]
     pub fn connect_lazy() -> Self {
         Self::with_connector(RpcClient::connect_default)
-    }
-
-    /// Creates a lazy, auto-reconnecting MCP server targeting an explicit `owod.sock` path.
-    #[must_use]
-    pub fn connect_lazy_path(path: PathBuf, timeout: Duration) -> Self {
-        Self::connect_lazy_with_policy(path, timeout, PeerAuthPolicy::default())
     }
 
     /// Creates a lazy, auto-reconnecting MCP server targeting `path` with an explicit
@@ -601,13 +618,14 @@ impl<S: Read + Write> McpServer<S> {
     /// Creates a new MCP server over an already-connected `owod.sock` [`RpcClient`].
     #[must_use]
     pub fn new(rpc: RpcClient<S>) -> Self {
-        let last_hub_epoch = rpc.hub_epoch();
         Self {
             rpc: Some(rpc),
             connector: None,
+            initialized: true,
             ever_connected: true,
-            last_hub_epoch,
+            saw_offline_failure: false,
             pending_list_changed: false,
+            pending_hub_draining_ms: None,
             security_halted: false,
             retry_delays: default_retry_delays(),
             sleep_fn: Box::new(std::thread::sleep),
@@ -623,9 +641,11 @@ impl<S: Read + Write> McpServer<S> {
         Self {
             rpc: None,
             connector: Some(Box::new(connector)),
+            initialized: false,
             ever_connected: false,
-            last_hub_epoch: None,
+            saw_offline_failure: false,
             pending_list_changed: false,
+            pending_hub_draining_ms: None,
             security_halted: false,
             retry_delays: default_retry_delays(),
             sleep_fn: Box::new(std::thread::sleep),
@@ -665,6 +685,8 @@ impl<S: Read + Write> McpServer<S> {
                 return Err(err);
             }
         };
+        // `McpServer::with_rpc` owns the bounded retry budget and injectable sleep hook.
+        client.set_retry_boot_reconciling(false);
 
         // Best-effort subscribe for live registry/plugin-config notifications; tolerate peers that
         // do not expose `events.subscribe` (e.g., minimal mocks pushing `registry.changed` directly).
@@ -680,71 +702,34 @@ impl<S: Read + Write> McpServer<S> {
             }
         }
 
-        let new_epoch = client.hub_epoch();
-        let epoch_changed = matches!(
-            (self.last_hub_epoch, new_epoch),
-            (Some(prev), Some(curr)) if prev != curr
-        );
-        if self.ever_connected || epoch_changed {
+        if client.take_catalog_changed() || self.ever_connected || self.saw_offline_failure {
             self.pending_list_changed = true;
         }
-        self.ever_connected = true;
-        if let Some(epoch) = new_epoch {
-            self.last_hub_epoch = Some(epoch);
+        if let Some(drain_ms) = client.take_hub_draining_ms() {
+            self.pending_hub_draining_ms = Some(drain_ms);
         }
+        let _ = client.drain_notifications();
+        self.ever_connected = true;
+        self.saw_offline_failure = false;
         self.security_halted = false;
         self.rpc = Some(client);
         Ok(())
     }
 
-    fn connect_with_retries(&mut self) -> Result<(), RpcError> {
-        let mut last_err = match self.connect_once() {
-            Ok(()) => return Ok(()),
-            Err(err) if !is_retryable_connect_error(&err) => return Err(err),
-            Err(err) => err,
-        };
-
-        let delays = self.retry_delays.clone();
-        for delay in delays {
-            let wait = boot_reconciling_rpc_delay(&last_err).unwrap_or(delay);
-            (self.sleep_fn)(wait);
-            match self.connect_once() {
-                Ok(()) => return Ok(()),
-                Err(err) if !is_retryable_connect_error(&err) => return Err(err),
-                Err(err) => last_err = err,
-            }
-        }
-        Err(last_err)
-    }
-
-    fn ensure_connected(&mut self) -> Result<(), RpcError> {
-        if self.connector.is_some()
-            && self
-                .rpc
-                .as_ref()
-                .is_some_and(|r| r.is_poisoned() || r.is_hub_draining())
-        {
-            self.rpc = None;
-        }
-        if self.rpc.is_none() {
-            self.connect_with_retries()?;
-        }
-        Ok(())
-    }
-
-    fn harvest_rpc_flags(&mut self) -> bool {
+    fn harvest_rpc_flags(&mut self) {
         let Some(rpc) = self.rpc.as_mut() else {
-            return false;
+            return;
         };
         if rpc.take_catalog_changed() {
             self.pending_list_changed = true;
         }
-        let draining = rpc.take_hub_draining();
+        if let Some(drain_ms) = rpc.take_hub_draining_ms() {
+            self.pending_hub_draining_ms = Some(drain_ms);
+        }
         let _ = rpc.drain_notifications();
-        draining
     }
 
-    fn with_rpc<T, F>(&mut self, mut op: F) -> Result<T, RpcError>
+    fn with_rpc<T, F>(&mut self, policy: RetryPolicy, mut op: F) -> Result<T, RpcError>
     where
         F: FnMut(&mut RpcClient<S>) -> Result<T, RpcError>,
     {
@@ -755,17 +740,51 @@ impl<S: Read + Write> McpServer<S> {
         };
 
         for attempt in 0..max_attempts {
-            self.ensure_connected()?;
-            let outcome = match self.rpc.as_mut() {
-                Some(rpc) => op(rpc),
-                None => Err(RpcError::Protocol(
-                    "MCP server lost owod connection before RPC dispatch".to_owned(),
-                )),
+            if self.connector.is_some()
+                && (self.pending_hub_draining_ms.is_some()
+                    || self.rpc.as_ref().is_some_and(RpcClient::is_poisoned))
+            {
+                self.rpc = None;
+            }
+
+            if self.rpc.is_none() {
+                if let Err(err) = self.connect_once() {
+                    let can_retry = self.connector.is_some()
+                        && is_retryable_connect_error(&err)
+                        && attempt + 1 < max_attempts;
+                    if !can_retry {
+                        if !is_security_rpc_error(&err) {
+                            self.saw_offline_failure = true;
+                        }
+                        return Err(err);
+                    }
+                    let wait = boot_reconciling_rpc_delay(&err)
+                        .or_else(|| self.pending_hub_draining_ms.take().map(Duration::from_millis))
+                        .unwrap_or_else(|| {
+                            self.retry_delays
+                                .get(attempt)
+                                .copied()
+                                .unwrap_or(Duration::from_millis(IDLE_RECONNECT_INITIAL_MS))
+                        });
+                    (self.sleep_fn)(wait);
+                    continue;
+                }
+            }
+
+            let Some(rpc) = self.rpc.as_mut() else {
+                return Err(RpcError::Protocol(
+                    "MCP server has no active owod connection".to_owned(),
+                ));
             };
-            let draining = self.harvest_rpc_flags();
+            let outcome = op(rpc);
+            let pre_exec = rpc.last_error_was_pre_exec();
+            let poisoned = rpc.is_poisoned();
+            self.harvest_rpc_flags();
+            let draining = self.pending_hub_draining_ms.is_some();
+
             match outcome {
                 Ok(val) => {
-                    if draining && self.connector.is_some() {
+                    if self.connector.is_some() && (draining || poisoned) {
                         self.rpc = None;
                     }
                     return Ok(val);
@@ -774,30 +793,42 @@ impl<S: Read + Write> McpServer<S> {
                     if self.connector.is_none() {
                         return Err(err);
                     }
-                    // Never blindly replay a timed-out call (PROG-104), but drop the poisoned
+                    if is_security_rpc_error(&err) {
+                        self.security_halted = true;
+                        self.rpc = None;
+                        return Err(err);
+                    }
+                    // Never blindly replay a timed-out call (`PROG-104`), but drop the poisoned
                     // stream so the next call recovers cleanly instead of staying wedged.
                     if is_timeout_rpc_error(&err) {
                         self.rpc = None;
                         return Err(err);
                     }
-                    let poisoned_or_draining = draining
-                        || self
-                            .rpc
-                            .as_ref()
-                            .is_some_and(|r| r.is_poisoned() || r.is_hub_draining());
-                    let can_retry =
-                        is_retryable_call_error(&err) && attempt + 1 < max_attempts;
+                    let policy_allows =
+                        matches!(policy, RetryPolicy::Idempotent) || pre_exec;
+                    let can_retry = policy_allows
+                        && is_retryable_call_error(&err)
+                        && attempt + 1 < max_attempts;
                     if !can_retry {
-                        if poisoned_or_draining {
+                        if poisoned || draining || is_hub_draining_rpc_error(&err) {
                             self.rpc = None;
+                        }
+                        if self.rpc.is_none() && is_retryable_connect_error(&err) {
+                            self.saw_offline_failure = true;
                         }
                         return Err(err);
                     }
                     let boot_delay = boot_reconciling_rpc_delay(&err);
-                    if boot_delay.is_none() || poisoned_or_draining {
+                    let draining_delay =
+                        self.pending_hub_draining_ms.take().map(Duration::from_millis);
+                    if boot_delay.is_none()
+                        || poisoned
+                        || draining
+                        || is_hub_draining_rpc_error(&err)
+                    {
                         self.rpc = None;
                     }
-                    let wait = boot_delay.unwrap_or_else(|| {
+                    let wait = boot_delay.or(draining_delay).unwrap_or_else(|| {
                         self.retry_delays
                             .get(attempt)
                             .copied()
@@ -812,13 +843,9 @@ impl<S: Read + Write> McpServer<S> {
         ))
     }
 
-    fn take_pending_list_changed(&mut self) -> bool {
-        let _ = self.harvest_rpc_flags();
-        std::mem::replace(&mut self.pending_list_changed, false)
-    }
-
     fn flush_list_changed<W: Write>(&mut self, writer: &mut W) -> Result<(), RpcError> {
-        if self.take_pending_list_changed() {
+        self.harvest_rpc_flags();
+        if self.initialized && std::mem::replace(&mut self.pending_list_changed, false) {
             let notify = json!({
                 "jsonrpc": "2.0",
                 "method": "notifications/tools/list_changed"
@@ -834,9 +861,16 @@ impl<S: Read + Write> McpServer<S> {
     /// closed on config lookup errors (zero third-party plugins exposed when opt-in state cannot be
     /// read).
     pub fn list_tools(&mut self) -> Result<McpCatalog, RpcError> {
-        self.with_rpc(|rpc| {
+        self.with_rpc(RetryPolicy::Idempotent, |rpc| {
             let discovered = rpc.service_discover(None, false)?;
-            let enabled = visible_plugins(rpc);
+            let enabled = match rpc.get_enabled_plugins() {
+                Ok(set) => set,
+                Err(err) if rpc.is_poisoned() || is_retryable_call_error(&err) => return Err(err),
+                Err(err) => {
+                    eprintln!("Cannot read plugin visibility; hiding third-party services: {err}");
+                    BTreeSet::new()
+                }
+            };
             let mut catalog = build_mcp_catalog(&discovered.products, &enabled);
 
             let mut merged: BTreeMap<String, McpToolEntry> = BTreeMap::new();
@@ -875,21 +909,24 @@ impl<S: Read + Write> McpServer<S> {
 
         let params = obj.get("params");
         match method {
-            "initialize" => Some(json_rpc_ok(
-                req_id,
-                json!({
-                    "protocolVersion": MCP_PROTOCOL_VERSION,
-                    "capabilities": {
-                        "tools": {
-                            "listChanged": true
+            "initialize" => {
+                self.initialized = true;
+                Some(json_rpc_ok(
+                    req_id,
+                    json!({
+                        "protocolVersion": MCP_PROTOCOL_VERSION,
+                        "capabilities": {
+                            "tools": {
+                                "listChanged": true
+                            }
+                        },
+                        "serverInfo": {
+                            "name": "owo-mcp",
+                            "version": env!("CARGO_PKG_VERSION"),
                         }
-                    },
-                    "serverInfo": {
-                        "name": "owo-mcp",
-                        "version": env!("CARGO_PKG_VERSION"),
-                    }
-                }),
-            )),
+                    }),
+                ))
+            }
             "ping" => Some(json_rpc_ok(req_id, json!({}))),
             "tools/list" => match self.list_tools() {
                 Ok(catalog) => {
@@ -933,31 +970,41 @@ impl<S: Read + Write> McpServer<S> {
         if let Some(action @ ("discover" | "state")) = tool_name.strip_prefix("owo_") {
             return format_mcp_call_outcome(
                 req_id,
-                self.with_rpc(|rpc| crate::control::read(rpc, action, arguments.clone())),
+                self.with_rpc(RetryPolicy::Idempotent, |rpc| {
+                    crate::control::read(rpc, action, arguments.clone())
+                }),
             );
         }
         if tool_name == "owo_config_get" {
             return format_mcp_call_outcome(
                 req_id,
-                self.with_rpc(|rpc| handle_mcp_config_get(rpc, arguments.clone())),
+                self.with_rpc(RetryPolicy::Idempotent, |rpc| {
+                    handle_mcp_config_get(rpc, arguments.clone())
+                }),
             );
         }
         if tool_name == "owo_config_set" {
             return format_mcp_call_outcome(
                 req_id,
-                self.with_rpc(|rpc| handle_mcp_config_set(rpc, arguments.clone())),
+                self.with_rpc(RetryPolicy::AtMostOnce, |rpc| {
+                    handle_mcp_config_set(rpc, arguments.clone())
+                }),
             );
         }
         if tool_name == "owo_log_query" {
             return format_mcp_call_outcome(
                 req_id,
-                self.with_rpc(|rpc| rpc.log_query(arguments.clone())),
+                self.with_rpc(RetryPolicy::Idempotent, |rpc| {
+                    rpc.log_query(arguments.clone())
+                }),
             );
         }
         if tool_name == "owo_log_emit" {
             return format_mcp_call_outcome(
                 req_id,
-                self.with_rpc(|rpc| rpc.log_emit(arguments.clone())),
+                self.with_rpc(RetryPolicy::AtMostOnce, |rpc| {
+                    rpc.log_emit(arguments.clone())
+                }),
             );
         }
 
@@ -996,7 +1043,10 @@ impl<S: Read + Write> McpServer<S> {
             approval_token: None,
         };
 
-        format_mcp_call_outcome(req_id, self.with_rpc(|rpc| rpc.service_call(&call)))
+        format_mcp_call_outcome(
+            req_id,
+            self.with_rpc(RetryPolicy::AtMostOnce, |rpc| rpc.service_call(&call)),
+        )
     }
 
     fn dispatch_stdio_line<W: Write>(
@@ -1073,25 +1123,30 @@ impl<S: Read + Write> McpServer<S> {
         let mut stdin_eof = false;
         let mut sock_poll_dead = false;
         let mut idle_reconnect_delay_ms = IDLE_RECONNECT_INITIAL_MS;
-        let mut next_idle_reconnect = self.connector.as_ref().map(|_| {
-            Instant::now() + Duration::from_millis(IDLE_RECONNECT_INITIAL_MS)
-        });
+        let mut next_idle_reconnect =
+            if self.rpc.is_none() && self.connector.is_some() && !self.security_halted {
+                Some(Instant::now() + Duration::from_millis(IDLE_RECONNECT_INITIAL_MS))
+            } else {
+                None
+            };
         let mut read_chunk = [0u8; STDIO_READ_CHUNK_BYTES];
 
         loop {
             self.flush_list_changed(&mut writer)?;
 
             while let Some(nl_pos) = stdin_buf.iter().position(|&b| b == b'\n') {
-                if nl_pos + 1 > MAX_FRAME_BYTES {
-                    return Err(RpcError::Protocol(format!(
-                        "stdio JSON-RPC line exceeded maximum {MAX_FRAME_BYTES} bytes"
-                    )));
-                }
                 let raw_line: Vec<u8> = stdin_buf.drain(..=nl_pos).collect();
                 self.dispatch_stdio_line(&raw_line, &mut writer)?;
-                if self.rpc.is_none() && self.connector.is_some() && !self.security_halted {
+                if self.rpc.is_some() {
+                    idle_reconnect_delay_ms = IDLE_RECONNECT_INITIAL_MS;
+                    next_idle_reconnect = None;
+                } else if self.connector.is_some() && !self.security_halted {
+                    let delay_ms = self
+                        .pending_hub_draining_ms
+                        .take()
+                        .unwrap_or(idle_reconnect_delay_ms);
                     next_idle_reconnect.get_or_insert_with(|| {
-                        Instant::now() + Duration::from_millis(idle_reconnect_delay_ms)
+                        Instant::now() + Duration::from_millis(delay_ms)
                     });
                 }
             }
@@ -1117,17 +1172,16 @@ impl<S: Read + Write> McpServer<S> {
             };
 
             let timeout_ms = if sock_fd.is_some() {
-                -1
-            } else if self.connector.is_some() && !self.security_halted {
+                POLL_TIMEOUT_INFINITE_MS
+            } else if self.rpc.is_none() && self.connector.is_some() && !self.security_halted {
                 match next_idle_reconnect {
-                    Some(due) => {
-                        let rem = due.saturating_duration_since(Instant::now());
-                        i32::try_from(rem.as_millis()).unwrap_or(i32::MAX)
-                    }
-                    None => -1,
+                    Some(due) => duration_to_poll_timeout_ms(
+                        due.saturating_duration_since(Instant::now()),
+                    ),
+                    None => POLL_TIMEOUT_INFINITE_MS,
                 }
             } else {
-                -1
+                POLL_TIMEOUT_INFINITE_MS
             };
 
             let ready =
@@ -1141,16 +1195,17 @@ impl<S: Read + Write> McpServer<S> {
                 )?;
 
             if ready.stdin_ready {
-                let n = fd_mux::read_fd(stdin_fd, &mut read_chunk).map_err(|source| {
-                    RpcError::Ctl(CtlError::Io {
-                        context: "read MCP stdio input".to_owned(),
-                        source,
-                    })
-                })?;
-                if n == 0 {
-                    stdin_eof = true;
-                } else {
-                    stdin_buf.extend_from_slice(&read_chunk[..n]);
+                match fd_mux::read_fd(stdin_fd, &mut read_chunk) {
+                    Ok(0) => stdin_eof = true,
+                    Ok(n) => stdin_buf.extend_from_slice(&read_chunk[..n]),
+                    // Tolerate `O_NONBLOCK` stdin pipes (e.g. Node/Electron hosts) on spurious wakes.
+                    Err(err) if err.kind() == io::ErrorKind::WouldBlock => {}
+                    Err(source) => {
+                        return Err(RpcError::Ctl(CtlError::Io {
+                            context: "read MCP stdio input".to_owned(),
+                            source,
+                        }));
+                    }
                 }
             }
 
@@ -1159,27 +1214,17 @@ impl<S: Read + Write> McpServer<S> {
                     Some(rpc) => rpc.poll_incoming_envelope(),
                     None => Ok(()),
                 };
-                let draining = self.harvest_rpc_flags();
-                match poll_outcome {
-                    Ok(()) => {
-                        if draining && self.connector.is_some() {
-                            self.rpc = None;
-                            idle_reconnect_delay_ms = IDLE_RECONNECT_INITIAL_MS;
-                            next_idle_reconnect = Some(
-                                Instant::now() + Duration::from_millis(idle_reconnect_delay_ms),
-                            );
-                        }
-                    }
-                    Err(_) => {
-                        if self.connector.is_some() {
-                            self.rpc = None;
-                            idle_reconnect_delay_ms = IDLE_RECONNECT_INITIAL_MS;
-                            next_idle_reconnect = Some(
-                                Instant::now() + Duration::from_millis(idle_reconnect_delay_ms),
-                            );
-                        } else {
-                            sock_poll_dead = true;
-                        }
+                self.harvest_rpc_flags();
+                let draining_ms = self.pending_hub_draining_ms.take();
+                if poll_outcome.is_err() || draining_ms.is_some() {
+                    if self.connector.is_some() {
+                        self.rpc = None;
+                        idle_reconnect_delay_ms = IDLE_RECONNECT_INITIAL_MS;
+                        let delay_ms = draining_ms.unwrap_or(idle_reconnect_delay_ms);
+                        next_idle_reconnect =
+                            Some(Instant::now() + Duration::from_millis(delay_ms));
+                    } else if poll_outcome.is_err() {
+                        sock_poll_dead = true;
                     }
                 }
                 self.flush_list_changed(&mut writer)?;
@@ -1195,7 +1240,13 @@ impl<S: Read + Write> McpServer<S> {
                 match self.connect_once() {
                     Ok(()) => {
                         idle_reconnect_delay_ms = IDLE_RECONNECT_INITIAL_MS;
-                        next_idle_reconnect = None;
+                        if let Some(drain_ms) = self.pending_hub_draining_ms.take() {
+                            self.rpc = None;
+                            next_idle_reconnect =
+                                Some(Instant::now() + Duration::from_millis(drain_ms));
+                        } else {
+                            next_idle_reconnect = None;
+                        }
                         self.flush_list_changed(&mut writer)?;
                     }
                     Err(_) => {
@@ -1217,24 +1268,40 @@ impl<S: Read + Write> McpServer<S> {
     }
 }
 
+fn parse_mcp_list_only_flag(args: &[String]) -> Result<bool, RpcError> {
+    match args {
+        [] => Ok(false),
+        [flag] if flag == "--list-tools" => Ok(true),
+        _ => Err(RpcError::InvalidArgument(
+            "usage: owo mcp [--list-tools]".to_owned(),
+        )),
+    }
+}
+
+/// Runs `owo mcp [--list-tools]` over generic `BufRead`/`Write` streams (used by `run_cli_with_io`).
+pub(crate) fn run_mcp_with_io<R: BufRead, W: Write>(
+    args: &[String],
+    stdin: R,
+    stdout: &mut W,
+) -> Result<(), RpcError> {
+    let list_only = parse_mcp_list_only_flag(args)?;
+    let mut server = McpServer::connect_lazy();
+    if list_only {
+        let catalog = server.list_tools()?;
+        return crate::write_pretty_json(stdout, &catalog.to_list_json());
+    }
+    server.serve_stdio(stdin, stdout)
+}
+
 /// Process-level entrypoint for `owo mcp [--list-tools]` using multiplexed `poll(2)` over real
 /// process `stdin` and `owod.sock`.
 pub fn run_mcp_stdio_process(args: &[String]) -> Result<(), RpcError> {
-    let list_only = match args {
-        [] => false,
-        [flag] if flag == "--list-tools" => true,
-        _ => {
-            return Err(RpcError::InvalidArgument(
-                "usage: owo mcp [--list-tools]".to_owned(),
-            ));
-        }
-    };
+    let list_only = parse_mcp_list_only_flag(args)?;
     let mut server = McpServer::connect_lazy();
     let mut stdout = io::stdout().lock();
     if list_only {
         let catalog = server.list_tools()?;
-        crate::write_pretty_json(&mut stdout, &catalog.to_list_json())?;
-        return Ok(());
+        return crate::write_pretty_json(&mut stdout, &catalog.to_list_json());
     }
     server.serve_stdio_multiplexed(io::stdin(), stdout)
 }
@@ -1247,10 +1314,24 @@ mod fd_mux {
     const POLLERR: i16 = 0x0008;
     const POLLHUP: i16 = 0x0010;
     const POLLNVAL: i16 = 0x0020;
+    /// Sentinel fd ignored by POSIX `poll(2)` when no socket descriptor is active (`PROG-051`).
+    const POLL_IGNORE_FD: RawFd = -1;
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
     type Nfds = u32;
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    )))]
     type Nfds = usize;
 
     #[repr(C)]
@@ -1284,7 +1365,7 @@ mod fd_mux {
                 revents: 0,
             },
             PollFd {
-                fd: sock_fd.unwrap_or(-1),
+                fd: sock_fd.unwrap_or(POLL_IGNORE_FD),
                 events: if sock_fd.is_some() { POLLIN } else { 0 },
                 revents: 0,
             },

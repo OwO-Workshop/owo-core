@@ -116,6 +116,19 @@ struct StreamingHubConfig {
     products: Vec<ProductAbilitiesRecord>,
     boot_reconciling_discover_count: usize,
     stall_first_service_call: Option<Duration>,
+    drop_after_first_service_call: bool,
+}
+
+struct StreamingConnCtx<'a> {
+    stop: &'a AtomicBool,
+    push_rx: &'a Arc<Mutex<Receiver<PushCmd>>>,
+    products: &'a [ProductAbilitiesRecord],
+    subscribed_topics: &'a Arc<Mutex<Vec<String>>>,
+    pongs_seen: &'a Arc<Mutex<Vec<u64>>>,
+    service_call_count: &'a Arc<AtomicUsize>,
+    boot_remaining: &'a Arc<AtomicUsize>,
+    stall_first: Option<Duration>,
+    drop_after_first_call: bool,
 }
 
 struct StreamingHub {
@@ -149,9 +162,21 @@ impl StreamingHub {
         let products = Arc::new(cfg.products);
         let hub_epoch = cfg.hub_epoch;
         let stall_first = cfg.stall_first_service_call;
+        let drop_after_first_call = cfg.drop_after_first_service_call;
 
         let handle = thread::spawn(move || {
             let mut conn_seq = 0u64;
+            let ctx = StreamingConnCtx {
+                stop: &stop_bg,
+                push_rx: &push_rx,
+                products: &products,
+                subscribed_topics: &topics_bg,
+                pongs_seen: &pongs_bg,
+                service_call_count: &calls_bg,
+                boot_remaining: &boot_remaining,
+                stall_first,
+                drop_after_first_call,
+            };
             while !stop_bg.load(Ordering::Acquire) {
                 match listener.accept_verified() {
                     Ok((stream, peer)) => {
@@ -173,17 +198,7 @@ impl StreamingHub {
                         {
                             continue;
                         }
-                        let _ = serve_streaming_connection(
-                            &mut session,
-                            &stop_bg,
-                            &push_rx,
-                            &products,
-                            &topics_bg,
-                            &pongs_bg,
-                            &calls_bg,
-                            &boot_remaining,
-                            stall_first,
-                        );
+                        let _ = serve_streaming_connection(&mut session, &ctx);
                     }
                     Err(CtlError::Io { ref source, .. })
                         if source.kind() == std::io::ErrorKind::WouldBlock =>
@@ -231,23 +246,15 @@ impl Drop for StreamingHub {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn serve_streaming_connection(
     session: &mut CtlServerSession<UnixStream>,
-    stop: &AtomicBool,
-    push_rx: &Arc<Mutex<Receiver<PushCmd>>>,
-    products: &[ProductAbilitiesRecord],
-    subscribed_topics: &Arc<Mutex<Vec<String>>>,
-    pongs_seen: &Arc<Mutex<Vec<u64>>>,
-    service_call_count: &Arc<AtomicUsize>,
-    boot_remaining: &Arc<AtomicUsize>,
-    stall_first: Option<Duration>,
+    ctx: &StreamingConnCtx<'_>,
 ) -> Result<(), CtlError> {
-    while !stop.load(Ordering::Acquire) {
+    while !ctx.stop.load(Ordering::Acquire) {
         // Drain any outbound test push commands before polling the next client frame.
         loop {
             let next_cmd = {
-                let Ok(rx) = push_rx.lock() else {
+                let Ok(rx) = ctx.push_rx.lock() else {
                     return Ok(());
                 };
                 rx.try_recv().ok()
@@ -270,15 +277,14 @@ fn serve_streaming_connection(
 
         match session.recv_envelope() {
             Ok(Envelope::Req { id, method, params }) => {
-                let res = handle_streaming_request(
-                    &method,
-                    params,
-                    products,
-                    subscribed_topics,
-                    service_call_count,
-                    boot_remaining,
-                    stall_first,
-                );
+                if method == "service.call" && ctx.drop_after_first_call {
+                    let call_num = ctx.service_call_count.fetch_add(1, Ordering::AcqRel) + 1;
+                    if call_num == 1 {
+                        // Simulate mid-flight hub crash AFTER executing side effect, before reply.
+                        return Ok(());
+                    }
+                }
+                let res = handle_streaming_request(&method, params, ctx);
                 match res {
                     Ok(map) => session.send_response_ok(id, map)?,
                     Err(err) => session.send_response_err(id, err)?,
@@ -286,7 +292,7 @@ fn serve_streaming_connection(
             }
             Ok(Envelope::Ping { ts_ms }) => session.send_pong(ts_ms)?,
             Ok(Envelope::Pong { ts_ms }) => {
-                if let Ok(mut guard) = pongs_seen.lock() {
+                if let Ok(mut guard) = ctx.pongs_seen.lock() {
                     guard.push(ts_ms);
                 }
             }
@@ -306,16 +312,12 @@ fn serve_streaming_connection(
 fn handle_streaming_request(
     method: &str,
     params: Map<String, Value>,
-    products: &[ProductAbilitiesRecord],
-    subscribed_topics: &Arc<Mutex<Vec<String>>>,
-    service_call_count: &Arc<AtomicUsize>,
-    boot_remaining: &Arc<AtomicUsize>,
-    stall_first: Option<Duration>,
+    ctx: &StreamingConnCtx<'_>,
 ) -> Result<Map<String, Value>, ErrorObject> {
     match method {
         "events.subscribe" => {
             if let Some(arr) = params.get("topics").and_then(Value::as_array) {
-                if let Ok(mut guard) = subscribed_topics.lock() {
+                if let Ok(mut guard) = ctx.subscribed_topics.lock() {
                     for item in arr {
                         if let Some(s) = item.as_str() {
                             guard.push(s.to_owned());
@@ -328,7 +330,8 @@ fn handle_streaming_request(
             Ok(out)
         }
         "service.discover" => {
-            let prev = boot_remaining
+            let prev = ctx
+                .boot_remaining
                 .try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1));
             if prev.is_ok() {
                 let mut data = Map::new();
@@ -340,7 +343,7 @@ fn handle_streaming_request(
                 )
                 .with_data(data));
             }
-            let val = serde_json::to_value(products)
+            let val = serde_json::to_value(ctx.products)
                 .map_err(|e| ErrorObject::new(ErrorCode::InternalError, e.to_string()))?;
             let mut out = Map::new();
             out.insert("products".into(), val);
@@ -355,9 +358,14 @@ fn handle_streaming_request(
         "service.call" => {
             let call: ServiceCallParams = serde_json::from_value(Value::Object(params))
                 .map_err(|e| ErrorObject::new(ErrorCode::InvalidParams, e.to_string()))?;
-            let call_num = service_call_count.fetch_add(1, Ordering::AcqRel) + 1;
+            let call_num = if ctx.drop_after_first_call {
+                // Already incremented in serve_streaming_connection before reaching here.
+                ctx.service_call_count.load(Ordering::Acquire)
+            } else {
+                ctx.service_call_count.fetch_add(1, Ordering::AcqRel) + 1
+            };
             if call_num == 1 {
-                if let Some(stall) = stall_first {
+                if let Some(stall) = ctx.stall_first {
                     thread::sleep(stall);
                 }
             }
@@ -482,6 +490,7 @@ fn mcp_lazy_initialize_ping_and_boot_reconciling_recovery() -> TestResult {
             products: vec![make_product("mux", "ping", "Ping mux")],
             boot_reconciling_discover_count: 2,
             stall_first_service_call: None,
+            drop_after_first_service_call: false,
         },
     )?;
 
@@ -508,6 +517,7 @@ fn mcp_survives_live_owod_restart_on_tools_list_and_tools_call() -> TestResult {
             products: vec![make_product("mux", "old_action", "Gen1 tool")],
             boot_reconciling_discover_count: 0,
             stall_first_service_call: None,
+            drop_after_first_service_call: false,
         },
     )?;
 
@@ -530,6 +540,7 @@ fn mcp_survives_live_owod_restart_on_tools_list_and_tools_call() -> TestResult {
             products: vec![make_product("mux", "new_action", "Gen2 tool")],
             boot_reconciling_discover_count: 0,
             stall_first_service_call: None,
+            drop_after_first_service_call: false,
         },
     )?;
 
@@ -546,6 +557,7 @@ fn mcp_survives_live_owod_restart_on_tools_list_and_tools_call() -> TestResult {
             products: vec![make_product("mux", "new_action", "Gen3 tool")],
             boot_reconciling_discover_count: 0,
             stall_first_service_call: None,
+            drop_after_first_service_call: false,
         },
     )?;
 
@@ -575,6 +587,7 @@ fn mcp_multiplexed_pushes_tools_list_changed_while_idle_and_survives_idle_restar
             products: vec![make_product("mux", "first", "First tool")],
             boot_reconciling_discover_count: 0,
             stall_first_service_call: None,
+            drop_after_first_service_call: false,
         },
     )?;
 
@@ -687,6 +700,7 @@ fn mcp_multiplexed_pushes_tools_list_changed_while_idle_and_survives_idle_restar
             products: vec![make_product("ptyd", "spawn", "Spawn PTY")],
             boot_reconciling_discover_count: 0,
             stall_first_service_call: None,
+            drop_after_first_service_call: false,
         },
     )?;
 
@@ -756,6 +770,7 @@ fn mcp_security_error_fails_closed_zero_retries_and_timeout_does_not_duplicate_c
             products: vec![make_product("mux", "mutate", "Stateful mutation")],
             boot_reconciling_discover_count: 0,
             stall_first_service_call: Some(Duration::from_millis(350)),
+            drop_after_first_service_call: false,
         },
     )?;
 
@@ -863,6 +878,7 @@ fn compiled_owo_mcp_binary_survives_restart_and_pushes_idle_list_changed() -> Te
             products: vec![make_product("mux", "alpha", "Alpha tool")],
             boot_reconciling_discover_count: 0,
             stall_first_service_call: None,
+            drop_after_first_service_call: false,
         },
     )?;
 
@@ -901,6 +917,7 @@ fn compiled_owo_mcp_binary_survives_restart_and_pushes_idle_list_changed() -> Te
             products: vec![make_product("mux", "beta", "Beta tool")],
             boot_reconciling_discover_count: 0,
             stall_first_service_call: None,
+            drop_after_first_service_call: false,
         },
     )?;
     let restart_note = read_child_line_with_timeout(&line_rx, Duration::from_secs(4))?;
@@ -923,7 +940,155 @@ fn compiled_owo_mcp_binary_survives_restart_and_pushes_idle_list_changed() -> Te
 
     drop(stdin);
     let status = child.wait()?;
-    let _ = reader_handle.join();
+    reader_handle
+        .join()
+        .map_err(|_| "stdout reader thread panicked")?;
     assert!(status.success(), "expected compiled owo mcp clean exit, got {status}");
+    Ok(())
+}
+
+#[test]
+fn mcp_cold_start_offline_to_online_emits_list_changed_and_gates_pre_init() -> TestResult {
+    let scratch = ScratchDir::new("cold-online")?;
+    let sock_path = scratch.path().join("owod.sock");
+
+    let (stdin_read, mut stdin_write) = UnixStream::pair()?;
+    let (stdout_read, stdout_write) = UnixStream::pair()?;
+    let mut stdout_reader = BufReader::new(stdout_read);
+
+    // Put stdin_read in non-blocking mode to verify EAGAIN/WouldBlock never crashes the loop.
+    stdin_read.set_nonblocking(true)?;
+
+    let sock_for_server = sock_path.clone();
+    let server_thread = thread::spawn(move || {
+        let mut server = McpServer::connect_lazy_with_policy(
+            sock_for_server,
+            Duration::from_secs(2),
+            permissive_policy(),
+        )
+        .with_retry_schedule(vec![Duration::from_millis(15); 2], thread::sleep);
+        server.serve_stdio_multiplexed(stdin_read, stdout_write)
+    });
+
+    // 1. Initialize while owod is completely offline -> succeeds.
+    writeln!(
+        stdin_write,
+        "{}",
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}})
+    )?;
+    stdin_write.flush()?;
+    let init = read_json_line_with_timeout(&mut stdout_reader, Duration::from_secs(3))?;
+    assert_eq!(init["id"], json!(1));
+
+    // 2. Initial tools/list fails while owod is offline -> returns -32000 and records offline failure.
+    writeln!(
+        stdin_write,
+        "{}",
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/list"})
+    )?;
+    stdin_write.flush()?;
+    let list_err = read_json_line_with_timeout(&mut stdout_reader, Duration::from_secs(3))?;
+    assert_eq!(list_err["id"], json!(2));
+    assert_eq!(list_err["error"]["code"], json!(-32000));
+
+    // 3. Now owod comes online while MCP is idle -> idle reconnect emits list_changed!
+    let _hub = StreamingHub::start(
+        sock_path,
+        StreamingHubConfig {
+            hub_epoch: 1,
+            products: vec![make_product("mux", "ready", "Now online")],
+            boot_reconciling_discover_count: 0,
+            stall_first_service_call: None,
+            drop_after_first_service_call: false,
+        },
+    )?;
+
+    let online_note = read_json_line_with_timeout(&mut stdout_reader, Duration::from_secs(4))?;
+    assert_eq!(
+        online_note["method"],
+        json!("notifications/tools/list_changed")
+    );
+
+    drop(stdin_write);
+    let exit = server_thread.join().map_err(|_| "server thread panicked")?;
+    exit?;
+    Ok(())
+}
+
+#[test]
+fn mcp_midflight_eof_on_mutation_does_not_replay_and_kernel_tool_recovers_on_restart() -> TestResult
+{
+    let scratch = ScratchDir::new("at-most-once")?;
+    let sock_path = scratch.path().join("owod.sock");
+
+    let hub = StreamingHub::start(
+        sock_path.clone(),
+        StreamingHubConfig {
+            hub_epoch: 1,
+            products: vec![make_product("mux", "write_once", "Non-idempotent write")],
+            boot_reconciling_discover_count: 0,
+            stall_first_service_call: None,
+            drop_after_first_service_call: true,
+        },
+    )?;
+
+    let mut server = McpServer::connect_lazy_with_policy(
+        sock_path.clone(),
+        Duration::from_secs(2),
+        permissive_policy(),
+    )
+    .with_retry_schedule(vec![Duration::from_millis(15); 3], thread::sleep);
+
+    // 1. Mid-flight EOF after send_request MUST NOT replay service.call (`call_count == 1`).
+    let first = server
+        .handle_json_rpc(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": { "name": "owo_mux_write_once", "arguments": {"n": 1} }
+        }))
+        .ok_or("missing first reply")?;
+    assert_eq!(first["result"]["isError"], json!(true));
+    assert_eq!(
+        hub.service_call_count.load(Ordering::Acquire),
+        1,
+        "mid-flight EOF after send_request MUST NOT double-execute a non-idempotent mutation"
+    );
+
+    // 2. Subsequent call transparently reconnects and succeeds.
+    let second = server
+        .handle_json_rpc(&json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": { "name": "owo_mux_write_once", "arguments": {"n": 2} }
+        }))
+        .ok_or("missing second reply")?;
+    assert_eq!(second["result"]["isError"], json!(false));
+    assert_eq!(hub.service_call_count.load(Ordering::Acquire), 2);
+
+    // 3. Direct kernel tool (`owo_config_get`, bypassing `list_tools`) transparently reconnects
+    //    immediately after a live hub restart.
+    hub.shutdown();
+    let _hub2 = StreamingHub::start(
+        sock_path,
+        StreamingHubConfig {
+            hub_epoch: 2,
+            products: Vec::new(),
+            boot_reconciling_discover_count: 0,
+            stall_first_service_call: None,
+            drop_after_first_service_call: false,
+        },
+    )?;
+    let cfg_resp = server
+        .handle_json_rpc(&json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": { "name": "owo_config_get", "arguments": {} }
+        }))
+        .ok_or("missing owo_config_get reply after restart")?;
+    assert_eq!(cfg_resp["result"]["isError"], json!(false));
+    assert_eq!(cfg_resp["result"]["structuredContent"]["found"], json!(true));
     Ok(())
 }
