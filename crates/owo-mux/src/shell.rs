@@ -15195,7 +15195,13 @@ impl BoringShell {
         }
 
         if let Some(sid) = other.strip_prefix("session_avatar_") {
-            if self.effective_display_mode() == DisplayMode::Fun {
+            if self.effective_display_mode() == DisplayMode::Fun
+                && self.left_rail.sessions().iter().any(|s| s.id == sid)
+            {
+                if self.left_rail.active_session_id() != sid {
+                    let _ = self.request_selection(SessionIntent::Select(sid.to_owned()));
+                    return format!("click:session_avatar:{sid}->select");
+                }
                 self.open_buddy_picker(
                     BuddyPickerTarget::Session(sid.to_owned()),
                     BuddyPickerTab::Buddy,
@@ -15218,6 +15224,7 @@ impl BoringShell {
                     .push(PtyShellAction::ReconnectActive {
                         session_id: sid.to_owned(),
                     });
+                let _ = self.request_selection(SessionIntent::Select(sid.to_owned()));
                 return format!("click:session_reconnect:{sid}");
             }
         }

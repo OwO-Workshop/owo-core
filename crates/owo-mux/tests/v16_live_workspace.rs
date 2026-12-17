@@ -8335,7 +8335,8 @@ fn issue_391_session_switch_clears_ctx_blocks_unscoped_stats_and_ptyd_downgrade(
 
     // 8a. Idle session whose bottom footer STILL visibly shows `ctx: 54%` retains `Some(54)`
     //     past `LAYER_A_CTX_FRESH_MS` (20s) even when Layer B returns `None` (e.g. OpenCode/Aider
-    //     or shared-CWD refusal).
+    //     or shared-CWD refusal). Advance past the 250ms per-session telemetry scan throttle (#399).
+    clock.advance_ms(300);
     p1.write_all(b"\x1b[2J\x1b[Hctx: 54%\r\n")?;
     let _ = rt.poll_active_terminal()?;
     assert_eq!(rt.shell().telemetry().ctx_pct, Some(54));

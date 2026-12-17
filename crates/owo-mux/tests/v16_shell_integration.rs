@@ -943,7 +943,11 @@ fn wave3_overgrown_modals_helper_hallway_session_picker_buddy_customizer_and_tic
     )?;
     assert_eq!(shell.left_rail().active_session_id(), "prod-api");
 
-    // 4. 456px Buddy Customizer: open via session_avatar_<id>, verify 16 buddies + 13 hats + 12 accessories.
+    // 4. 456px Buddy Customizer: clicking inactive session_avatar_<id> selects it first (#399),
+    //    then clicking the active session's avatar opens the Buddy Customizer (16 buddies + 13 hats + 12 accessories).
+    let select_res = shell.inject_batch(&batch(vec![click_target("session_avatar_mux-dev")]), &clock)?;
+    assert_eq!(shell.left_rail().active_session_id(), "mux-dev");
+    assert!(!select_res.buddy_picker_open);
     let res = shell.inject_batch(&batch(vec![click_target("session_avatar_mux-dev")]), &clock)?;
     assert!(res.buddy_picker_open);
     assert_eq!(shell.buddy_picker_tab(), BuddyPickerTab::Buddy);
