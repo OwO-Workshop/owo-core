@@ -941,34 +941,6 @@ mod macos_window {
         }
     }
 
-    /// Runs `pre_present` under `runtime`, drops the lock before invoking `present` so Metal
-    /// drawable acquisition (`CAMetalLayer.nextDrawable()`) never stalls `owod` or input threads,
-    /// and briefly re-locks for `post_present` only when a scene was produced.
-    pub(super) fn run_unlocked_present_cycle<R, State, S, PreOut, Pre, Present, Post>(
-        runtime: &Mutex<R>,
-        state: &mut State,
-        pre_present: Pre,
-        present: Present,
-        post_present: Post,
-    ) where
-        Pre: FnOnce(&mut R, &mut State) -> Option<(S, PreOut)>,
-        Present: FnOnce(&mut State, &mut S),
-        Post: FnOnce(&mut R, &mut State, PreOut),
-    {
-        let pending = {
-            let Ok(mut rt) = runtime.lock() else {
-                return;
-            };
-            pre_present(&mut rt, state)
-        };
-        if let Some((mut scene, ctx)) = pending {
-            present(state, &mut scene);
-            if let Ok(mut rt) = runtime.lock() {
-                post_present(&mut rt, state, ctx);
-            }
-        }
-    }
-
     static VBLANK_PENDING: AtomicBool = AtomicBool::new(false);
     static PTY_WAKE_PENDING: AtomicBool = AtomicBool::new(false);
     static HOST_WAKE_PENDING: AtomicBool = AtomicBool::new(false);
@@ -1145,15 +1117,7 @@ mod macos_window {
     }
 
     impl ImeCompositionState {
-        /// Clears active IME preedit on commit, returning `(had_marked_text, is_repeat)`.
-        pub(super) fn clear_marked_for_commit(&mut self) -> (bool, bool) {
-            let had_marked = !self.marked_text.is_empty();
-            self.marked_text.clear();
-            self.handled_keydown = true;
-            (had_marked, self.is_repeat)
-        }
-
-        /// Clears active IME preedit on cancel/unmark, returning whether non-empty text was cleared.
+        /// Clears active IME preedit, returning whether non-empty text was cleared.
         pub(super) fn clear_marked(&mut self) -> bool {
             let had_marked = !self.marked_text.is_empty();
             self.marked_text.clear();
@@ -1357,7 +1321,8 @@ mod macos_window {
 
         /// Records attached-PTY keyboard activity without forcing a pre-echo `dirty = true`
         /// repaint so `PtyFdWakeup` presents the real PTY echo on the next frame without burning
-        /// a stale vblank (`#396`).
+        /// a stale vblank (`#396`). Starts the poll driver if `PtyFdWakeup` is unarmed or
+        /// `WouldBlock` left outbound bytes queued (`EVFILT_READ`-only kqueue cannot wake on write).
         fn record_pty_input_activity(
             &mut self,
             rt: &MuxRuntime<WindowCaptureTarget, UptimeClock, CoreAudioBackend>,
@@ -1369,7 +1334,8 @@ mod macos_window {
                 .as_ref()
                 .is_some_and(CvDisplayLink::is_running);
             self.sync_pty_fds(rt, !dl_running);
-            if !self.pty_fd_wakeup_armed() {
+            let pending_outbound = rt.shell().terminal().pending_outbound_len();
+            if needs_pty_poll_driver(self.pty_fd_wakeup_armed(), pending_outbound) {
                 let driver = rt.pacer().select_present_driver(
                     self.now_ns(),
                     ActivityDemand::Idle,
@@ -1378,7 +1344,7 @@ mod macos_window {
                         pending_resize_ms: self.pending_resize_remaining_ms(now),
                         has_pending_chords: rt.shell().has_pending_chords(),
                         live_resizing: self.live_resizing,
-                        pty_fd_wakeup_armed: false,
+                        pty_fd_wakeup_armed: self.pty_fd_wakeup_armed() && pending_outbound == 0,
                     },
                 );
                 self.apply_present_driver(driver, false);
@@ -1693,26 +1659,11 @@ mod macos_window {
             .unwrap_or_default()
     }
 
-    fn query_key_down_context(flags: usize) -> KeyDownContext {
-        ACTIVE_MUX_UI
-            .get()
-            .and_then(|slot| slot.lock().ok())
-            .and_then(|guard| {
-                let ui = guard.as_ref()?;
-                let rt = ui.runtime.lock().ok()?;
-                let opt_acts_as_alt = option_flags_act_as_alt(
-                    flags,
-                    rt.left_option_as_alt(),
-                    rt.right_option_as_alt(),
-                );
-                let pty_focused = rt.shell().terminal().is_attached()
-                    && rt.shell().terminal_viewport_focused();
-                Some(KeyDownContext {
-                    opt_acts_as_alt,
-                    pty_focused,
-                })
-            })
-            .unwrap_or_default()
+    pub(super) const fn needs_pty_poll_driver(
+        pty_fd_wakeup_armed: bool,
+        pending_outbound_len: usize,
+    ) -> bool {
+        !pty_fd_wakeup_armed || pending_outbound_len > 0
     }
 
     /// Lightweight O(1) snapshot of local shell/terminal UI state captured before and after
@@ -1770,7 +1721,7 @@ mod macos_window {
         after: LocalUiInputSnapshot,
         kitty_report_event_types: bool,
     ) -> InputWakeAction {
-        if before != after || !before.attached || !after.attached || outcome.dispatched.is_empty() {
+        if before != after || !after.attached || outcome.dispatched.is_empty() {
             return InputWakeAction::MarkDirty;
         }
         if events.iter().all(|e| matches!(e, InjectEvent::KeyUp { .. }))
@@ -1779,7 +1730,14 @@ mod macos_window {
                 .iter()
                 .all(|d| d.action.starts_with("key_up:"))
         {
-            return if kitty_report_event_types {
+            let has_cmd = events.iter().any(|e| {
+                matches!(
+                    e,
+                    InjectEvent::KeyUp { modifiers, .. }
+                        if modifiers.iter().any(|m| m.eq_ignore_ascii_case("cmd"))
+                )
+            });
+            return if kitty_report_event_types && !has_cmd {
                 InputWakeAction::RecordPtyActivityOnly
             } else {
                 InputWakeAction::NoOp
@@ -1806,14 +1764,6 @@ mod macos_window {
             return InputWakeAction::RecordPtyActivityOnly;
         }
         InputWakeAction::MarkDirty
-    }
-
-    pub(super) const fn should_dispatch_key_up(
-        kitty_report_event_types: bool,
-        hold_delete_active: bool,
-        has_pressed_keycap: bool,
-    ) -> bool {
-        kitty_report_event_types || hold_delete_active || has_pressed_keycap
     }
 
     fn sync_ime_preedit_to_runtime(preedit: Option<String>) {
@@ -1911,17 +1861,14 @@ mod macos_window {
                             }
                         }
                     }
-                    let mut had_side_effect = false;
                     if let Some(clip_text) = rt.shell_mut().take_pending_clipboard_copy() {
                         let _ = write_clipboard_string(&clip_text);
-                        had_side_effect = true;
                     }
                     if rt.shell().right_panel().is_open != before.right_panel_open {
                         let (cols, rows) = rt.shell().terminal_grid_for_current_state(w, h);
                         if let Err(err) = rt.resize_active_terminal(cols, rows) {
                             eprintln!("owo-mux panel-toggle resize warning: {err}");
                         }
-                        had_side_effect = true;
                     }
                     reload_triggered = apply_pending_refresh_request(
                         &ui.binary_watch,
@@ -1933,7 +1880,7 @@ mod macos_window {
                     );
                     if !reload_triggered {
                         let after = LocalUiInputSnapshot::capture(&rt);
-                        let wake_action = if had_side_effect || (!was_dirty && ui.sched.dirty) {
+                        let wake_action = if !was_dirty && ui.sched.dirty {
                             InputWakeAction::MarkDirty
                         } else {
                             match &result {
@@ -2001,12 +1948,29 @@ mod macos_window {
         1
     }
 
+    pub(super) const fn accepts_first_mouse_for_modifiers(flags: usize) -> i8 {
+        // Reject background Cmd+Click (which suppresses windowDidBecomeKey: on macOS) so
+        // cmd_held never sticks and unfocused windows never trigger Cmd+Click links.
+        if (flags & NS_EVENT_MODIFIER_COMMAND) == 0 {
+            1
+        } else {
+            0
+        }
+    }
+
     unsafe extern "C" fn view_accepts_first_mouse(
         _this: NonNull<c_void>,
         _cmd: NonNull<c_void>,
-        _event: Option<NonNull<c_void>>,
+        event: Option<NonNull<c_void>>,
     ) -> i8 {
-        1
+        let flags = event
+            .and_then(|ev| {
+                let sel = get_sel(c"modifierFlags").ok()?;
+                // SAFETY: Valid `NSEvent*` supplied by AppKit on main thread.
+                Some(unsafe { msg_send!(ev, sel => usize) })
+            })
+            .unwrap_or(0);
+        accepts_first_mouse_for_modifiers(flags)
     }
 
     unsafe extern "C" fn view_flags_changed(
@@ -2125,7 +2089,7 @@ mod macos_window {
             .get_or_init(|| Mutex::new(ImeCompositionState::default()))
             .lock()
             .ok()
-            .map_or((false, false), |mut slot| slot.clear_marked_for_commit());
+            .map_or((false, false), |mut slot| (slot.clear_marked(), slot.is_repeat));
         if had_marked_text {
             sync_ime_preedit_to_runtime(None);
         }
@@ -2379,14 +2343,7 @@ mod macos_window {
         cmd && ch.eq_ignore_ascii_case(&'n') && repeated
     }
 
-    fn handle_key_down_event(ev: NonNull<c_void>) {
-        handle_key_down_event_with_context(ev, None);
-    }
-
-    fn handle_key_down_event_with_context(
-        ev: NonNull<c_void>,
-        precomputed: Option<KeyDownContext>,
-    ) {
+    fn handle_key_down_event(ev: NonNull<c_void>, key_ctx: KeyDownContext) {
         let (Ok(sel_code), Ok(sel_flags), Ok(sel_chars), Ok(sel_chars_no_mod)) = (
             get_sel(c"keyCode"),
             get_sel(c"modifierFlags"),
@@ -2487,13 +2444,6 @@ mod macos_window {
 
         let is_repeat = event_is_repeat(ev);
         let special_key = macos_special_key_name(key_code);
-        let key_ctx = precomputed.unwrap_or_else(|| {
-            if has_opt && !has_cmd && !has_ctrl {
-                query_key_down_context(flags)
-            } else {
-                KeyDownContext::default()
-            }
-        });
         let opt_acts_as_alt = key_ctx.opt_acts_as_alt;
 
         let mut mods = Vec::new();
@@ -2612,7 +2562,7 @@ mod macos_window {
         if !should_intercept_cmd_key_equivalent(key_code, &chars_no_mod, has_cmd) {
             return 0;
         }
-        handle_key_down_event(ev);
+        handle_key_down_event(ev, KeyDownContext::default());
         1
     }
 
@@ -2625,8 +2575,6 @@ mod macos_window {
             return;
         };
         let (Ok(sel_code), Ok(sel_flags)) = (get_sel(c"keyCode"), get_sel(c"modifierFlags")) else {
-            sync_shell_modifiers_from_event(ev);
-            handle_key_down_event(ev);
             return;
         };
         // SAFETY: Valid `NSEvent*` on main thread.
@@ -2689,7 +2637,7 @@ mod macos_window {
                 return;
             }
         }
-        handle_key_down_event_with_context(ev, Some(key_ctx));
+        handle_key_down_event(ev, key_ctx);
     }
 
     unsafe extern "C" fn view_key_up(
@@ -2727,11 +2675,7 @@ mod macos_window {
                     .contains(TermModes::REPORT_EVENT_TYPES);
             let hold_delete_active = shell.active_hold_delete().is_some();
             let has_pressed_keycap = shell.left_rail().pressed_key.is_some();
-            if !should_dispatch_key_up(
-                kitty_report_events,
-                hold_delete_active,
-                has_pressed_keycap,
-            ) {
+            if !(kitty_report_events || hold_delete_active || has_pressed_keycap) {
                 return None;
             }
             Some(option_flags_act_as_alt(
@@ -3727,22 +3671,18 @@ mod macos_window {
                     let resized = ui.surface.sync_bounds_and_scale();
                     let (w, h) = ui.surface.logical_size();
                     let now_ns = ui.sched.now_ns();
-                    let runtime = Arc::clone(&ui.runtime);
-                    run_unlocked_present_cycle(
-                        &runtime,
-                        ui,
-                        |rt, ui| {
-                            reload_triggered = apply_pending_refresh_request(
-                                &ui.binary_watch,
-                                &mut ui.reload_target,
-                                &mut ui.sched.dirty,
-                                rt,
-                                w,
-                                h,
-                            );
-                            if reload_triggered {
-                                return None;
-                            }
+                    let pending_present = if let Ok(mut rt) = ui.runtime.lock() {
+                        reload_triggered = apply_pending_refresh_request(
+                            &ui.binary_watch,
+                            &mut ui.reload_target,
+                            &mut ui.sched.dirty,
+                            &mut rt,
+                            w,
+                            h,
+                        );
+                        if reload_triggered {
+                            None
+                        } else {
                             let now_ms = rt.now_ms();
                             if rt.shell_mut().poll_pending_chords(now_ms) {
                                 ui.sched.dirty = true;
@@ -3801,7 +3741,7 @@ mod macos_window {
                             }
 
                             rt.pacer_mut().set_occluded(false);
-                            let fun_ambient = resolve_fun_ambient_state(rt, now_ms);
+                            let fun_ambient = resolve_fun_ambient_state(&rt, now_ms);
                             let has_blinking = rt.shell().has_blinking_status_pip()
                                 || rt.shell().has_blinking_terminal_cursor();
                             let demand = compute_frame_demand(
@@ -3819,46 +3759,60 @@ mod macos_window {
                             if matches!(action, FrameAction::RenderNow { .. }) {
                                 let scale = ui.surface.backing_scale();
                                 match rt.build_scene(w, h, scale) {
-                                    Ok((scene, _rects)) => return Some((scene, fast_motion)),
+                                    Ok((scene, _rects)) => Some((scene, fast_motion)),
                                     Err(err) => {
                                         eprintln!("owo-mux tick render warning: {err}");
                                         ui.sched.dirty = false;
                                         let _ = rt.pacer_mut().finish_frame(ui.sched.now_ns());
+                                        finish_frame_schedule(
+                                            &mut ui.sched,
+                                            &rt,
+                                            ui.display_hz,
+                                            fast_motion,
+                                            fun_ambient,
+                                            has_blinking,
+                                        );
+                                        None
                                     }
                                 }
+                            } else {
+                                finish_frame_schedule(
+                                    &mut ui.sched,
+                                    &rt,
+                                    ui.display_hz,
+                                    fast_motion,
+                                    fun_ambient,
+                                    has_blinking,
+                                );
+                                None
                             }
-                            finish_frame_schedule(
-                                &mut ui.sched,
-                                rt,
-                                ui.display_hz,
-                                fast_motion,
-                                fun_ambient,
-                                has_blinking,
-                            );
-                            None
-                        },
-                        |ui, scene| {
-                            if let Err(err) = ui.surface.present_scene(scene) {
-                                eprintln!("owo-mux tick render warning: {err}");
-                            }
-                            ui.sched.dirty = false;
-                        },
-                        |rt, ui, fast_motion| {
-                            let _ = rt.pacer_mut().finish_frame(ui.sched.now_ns());
+                        }
+                    } else {
+                        None
+                    };
+                    // Keep `ui.runtime` unlocked across Metal drawable acquisition so `owod`/`caffeine` never stall.
+                    if let Some((mut scene, fast_motion)) = pending_present {
+                        if let Err(err) = ui.surface.present_scene(&mut scene) {
+                            eprintln!("owo-mux tick render warning: {err}");
+                        }
+                        let finished_ns = ui.sched.now_ns();
+                        ui.sched.dirty = false;
+                        if let Ok(mut rt) = ui.runtime.lock() {
+                            let _ = rt.pacer_mut().finish_frame(finished_ns);
                             let post_now_ms = rt.now_ms();
-                            let fun_ambient = resolve_fun_ambient_state(rt, post_now_ms);
+                            let fun_ambient = resolve_fun_ambient_state(&rt, post_now_ms);
                             let has_blinking = rt.shell().has_blinking_status_pip()
                                 || rt.shell().has_blinking_terminal_cursor();
                             finish_frame_schedule(
                                 &mut ui.sched,
-                                rt,
+                                &rt,
                                 ui.display_hz,
                                 fast_motion,
                                 fun_ambient,
                                 has_blinking,
                             );
-                        },
-                    );
+                        }
+                    }
                 }
             }
         }
@@ -4172,18 +4126,11 @@ mod macos_window {
     #[cfg(test)]
     pub(super) fn view_class_registers_accepts_first_mouse() -> Result<bool, RenderError> {
         let cls = ensure_view_class()?;
-        let root = get_class(c"NSView")?;
         let sel = get_sel(c"acceptsFirstMouse:")?;
-        // SAFETY: `cls` and `NSView` are valid Objective-C classes and `sel` is a valid selector.
+        // SAFETY: `cls` is registered by `ensure_view_class` and `sel` is a valid Objective-C selector.
         let imp = unsafe { class_getMethodImplementation(cls, sel) };
-        let root_imp = unsafe { class_getMethodImplementation(root, sel) };
-        if imp.is_null() || imp == root_imp || imp != view_accepts_first_mouse as *const c_void {
-            return Ok(false);
-        }
-        // SAFETY: Registered `acceptsFirstMouse:` IMP has ABI `extern "C" fn(id, SEL, id) -> i8`.
-        let func: unsafe extern "C" fn(NonNull<c_void>, NonNull<c_void>, Option<NonNull<c_void>>) -> i8 =
-            unsafe { std::mem::transmute(imp) };
-        Ok(unsafe { func(cls, sel, None) } == 1)
+        Ok(imp == view_accepts_first_mouse as *const c_void
+            && unsafe { view_accepts_first_mouse(cls, sel, None) } == 1)
     }
 
     #[cfg(test)]
@@ -5462,6 +5409,13 @@ mod tests {
             Some(true),
             "OwoMuxView must register acceptsFirstMouse: returning YES (1i8) for single-click unfocused focus"
         );
+        assert_eq!(macos_window::accepts_first_mouse_for_modifiers(0), 1);
+        assert_eq!(macos_window::accepts_first_mouse_for_modifiers(1 << 17), 1);
+        assert_eq!(
+            macos_window::accepts_first_mouse_for_modifiers(1 << 20),
+            0,
+            "background Cmd+Click must return NO so cmd_held never sticks on an unfocused window"
+        );
     }
 
     #[cfg(target_os = "macos")]
@@ -5584,102 +5538,36 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
-    fn run_unlocked_present_cycle_drops_runtime_lock_across_present_and_skips_relock_when_idle() {
-        let runtime = Arc::new(Mutex::new(10u32));
-        let mut ui_state = 0u32;
-        let mut saw_unlocked_in_present = false;
-        let mut saw_bg_mutation_in_post = false;
-
-        macos_window::run_unlocked_present_cycle(
-            &runtime,
-            &mut ui_state,
-            |rt, state| {
-                *rt += 1;
-                *state += 1;
-                Some((*rt, 7u32))
-            },
-            |state, scene| {
-                *state += *scene;
-                // Runtime lock MUST be released during Metal present_scene.
-                saw_unlocked_in_present = runtime.try_lock().is_ok();
-                let bg_rt = Arc::clone(&runtime);
-                let joined = thread::spawn(move || {
-                    if let Ok(mut guard) = bg_rt.lock() {
-                        *guard += 100;
-                    }
-                })
-                .join();
-                assert!(joined.is_ok(), "background thread must acquire runtime lock during present");
-            },
-            |rt, state, ctx| {
-                saw_bg_mutation_in_post = *rt == 111;
-                *state += ctx;
-            },
-        );
-        assert!(
-            saw_unlocked_in_present,
-            "runtime.try_lock() must succeed while present_scene is running"
-        );
-        assert!(
-            saw_bg_mutation_in_post,
-            "background thread mutation during unlocked present must be visible on post_present"
-        );
-        assert_eq!(ui_state, 19);
-
-        // When pre_present skips rendering (returns None), neither present nor post_present runs.
-        let mut present_called = false;
-        let mut post_called = false;
-        macos_window::run_unlocked_present_cycle(
-            &runtime,
-            &mut ui_state,
-            |_rt, _state| Option::<(u32, u32)>::None,
-            |_state, _scene| {
-                present_called = true;
-            },
-            |_rt, _state, _ctx| {
-                post_called = true;
-            },
-        );
-        assert!(!present_called);
-        assert!(!post_called);
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
     fn ime_composition_state_skips_preedit_clear_when_already_empty() {
         let mut ime = macos_window::ImeCompositionState {
             marked_text: String::new(),
             handled_keydown: false,
             is_repeat: true,
         };
-        let (had_marked, is_repeat) = ime.clear_marked_for_commit();
-        assert!(!had_marked, "empty marked_text must skip sync_ime_preedit_to_runtime(None)");
-        assert!(is_repeat);
+        assert!(
+            !ime.clear_marked(),
+            "empty marked_text must skip sync_ime_preedit_to_runtime(None)"
+        );
         assert!(ime.handled_keydown);
-        assert!(!ime.clear_marked());
+        assert!(ime.is_repeat);
 
         ime.marked_text = "かな".to_owned();
         ime.handled_keydown = false;
-        ime.is_repeat = false;
-        let (had_marked_active, repeat_active) = ime.clear_marked_for_commit();
-        assert!(had_marked_active, "non-empty marked_text must clear IME preedit on commit");
-        assert!(!repeat_active);
+        assert!(
+            ime.clear_marked(),
+            "non-empty marked_text must clear IME preedit on commit/unmark"
+        );
         assert!(ime.marked_text.is_empty());
         assert!(ime.handled_keydown);
-
-        ime.marked_text = "漢".to_owned();
-        assert!(ime.clear_marked());
-        assert!(ime.marked_text.is_empty());
     }
 
     #[cfg(target_os = "macos")]
     #[test]
-    fn key_up_dispatch_gate_skips_plain_typing_and_preserves_kitty_hold_delete_keycap() {
-        assert!(!macos_window::should_dispatch_key_up(false, false, false));
-        assert!(macos_window::should_dispatch_key_up(true, false, false));
-        assert!(macos_window::should_dispatch_key_up(false, true, false));
-        assert!(macos_window::should_dispatch_key_up(false, false, true));
-        assert!(macos_window::should_dispatch_key_up(true, true, true));
+    fn needs_pty_poll_driver_wakes_on_unarmed_kqueue_or_queued_outbound_bytes() {
+        assert!(!macos_window::needs_pty_poll_driver(true, 0));
+        assert!(macos_window::needs_pty_poll_driver(true, 1));
+        assert!(macos_window::needs_pty_poll_driver(false, 0));
+        assert!(macos_window::needs_pty_poll_driver(false, 8));
     }
 
     #[cfg(target_os = "macos")]
@@ -5727,7 +5615,6 @@ mod tests {
             hold_delete_triggered: false,
         };
 
-        // Pure attached-PTY Text/KeyTap/Escape with zero local UI delta defers dirty repaint.
         let text_ev = [InjectEvent::Text {
             text: "a".to_owned(),
         }];
@@ -5787,7 +5674,6 @@ mod tests {
             macos_window::InputWakeAction::RecordPtyActivityOnly
         );
 
-        // Kitty REPORT_EVENT_TYPES KeyUp records PTY activity without dirty repaint; non-Kitty is NoOp.
         let key_up_ev = [InjectEvent::KeyUp {
             key: "a".to_owned(),
             modifiers: Vec::new(),
@@ -5812,100 +5698,44 @@ mod tests {
             ),
             macos_window::InputWakeAction::NoOp
         );
-
-        // Any local UI state delta MUST force an immediate MarkDirty repaint.
-        let mut selection_or_ime_changed = base_snap;
-        selection_or_ime_changed.overlay_fp = 99;
+        let cmd_key_up_ev = [InjectEvent::KeyUp {
+            key: "k".to_owned(),
+            modifiers: vec!["cmd".to_owned()],
+        }];
         assert_eq!(
             macos_window::classify_input_wake_action(
-                &text_ev,
-                &make_outcome(&["text:pty_stream"]),
-                base_snap,
-                selection_or_ime_changed,
-                false,
-            ),
-            macos_window::InputWakeAction::MarkDirty
-        );
-
-        let mut scrolled_up = base_snap;
-        scrolled_up.scroll_offset = 12;
-        assert_eq!(
-            macos_window::classify_input_wake_action(
-                &text_ev,
-                &make_outcome(&["text:pty_stream"]),
-                scrolled_up,
-                base_snap,
-                false,
-            ),
-            macos_window::InputWakeAction::MarkDirty
-        );
-
-        let mut cursor_was_blinked_off = base_snap;
-        cursor_was_blinked_off.cursor_blink_visible = false;
-        assert_eq!(
-            macos_window::classify_input_wake_action(
-                &text_ev,
-                &make_outcome(&["text:pty_stream"]),
-                cursor_was_blinked_off,
-                base_snap,
-                false,
-            ),
-            macos_window::InputWakeAction::MarkDirty
-        );
-
-        let mut panel_focused = base_snap;
-        panel_focused.focused_panel = Some(PanelFocus::LeftRail);
-        assert_eq!(
-            macos_window::classify_input_wake_action(
-                &text_ev,
-                &make_outcome(&["text:pty_stream"]),
-                panel_focused,
-                base_snap,
-                false,
-            ),
-            macos_window::InputWakeAction::MarkDirty
-        );
-
-        let mut detached_after = base_snap;
-        detached_after.attached = false;
-        assert_eq!(
-            macos_window::classify_input_wake_action(
-                &text_ev,
-                &make_outcome(&["text:pty_stream"]),
-                base_snap,
-                detached_after,
-                false,
-            ),
-            macos_window::InputWakeAction::MarkDirty
-        );
-
-        let mut hold_delete_before = base_snap;
-        hold_delete_before.hold_delete_active = true;
-        assert_eq!(
-            macos_window::classify_input_wake_action(
-                &key_up_ev,
-                &make_outcome(&["key_up:escape"]),
-                hold_delete_before,
-                base_snap,
-                false,
-            ),
-            macos_window::InputWakeAction::MarkDirty
-        );
-
-        let mut keycap_before = base_snap;
-        keycap_before.pressed_keycap = Some(KeybarKeyId::CmdK);
-        assert_eq!(
-            macos_window::classify_input_wake_action(
-                &key_up_ev,
+                &cmd_key_up_ev,
                 &make_outcome(&["key_up:k"]),
-                keycap_before,
                 base_snap,
-                false,
+                base_snap,
+                true,
             ),
-            macos_window::InputWakeAction::MarkDirty
+            macos_window::InputWakeAction::NoOp
         );
 
-        // Non-PTY routes (overlays, search, scroll, mouse, detached) MUST MarkDirty.
+        let mutated_snapshots = [
+            ("overlay_fp", macos_window::LocalUiInputSnapshot { overlay_fp: 99, ..base_snap }),
+            ("scroll_offset", macos_window::LocalUiInputSnapshot { scroll_offset: 12, ..base_snap }),
+            ("cursor_blink", macos_window::LocalUiInputSnapshot { cursor_blink_visible: false, ..base_snap }),
+            ("focused_panel", macos_window::LocalUiInputSnapshot { focused_panel: Some(PanelFocus::LeftRail), ..base_snap }),
+            ("detached", macos_window::LocalUiInputSnapshot { attached: false, ..base_snap }),
+            ("hold_delete", macos_window::LocalUiInputSnapshot { hold_delete_active: true, ..base_snap }),
+            ("pressed_keycap", macos_window::LocalUiInputSnapshot { pressed_keycap: Some(KeybarKeyId::CmdK), ..base_snap }),
+        ];
+        for (label, changed) in mutated_snapshots {
+            assert_eq!(
+                macos_window::classify_input_wake_action(
+                    &text_ev,
+                    &make_outcome(&["text:pty_stream"]),
+                    base_snap,
+                    changed,
+                    false,
+                ),
+                macos_window::InputWakeAction::MarkDirty,
+                "local UI change '{label}' must force MarkDirty"
+            );
+        }
+
         assert_eq!(
             macos_window::classify_input_wake_action(
                 &text_ev,
