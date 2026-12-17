@@ -1220,8 +1220,11 @@ pub fn parse_ps_table(stdout: &str) -> Vec<PsProcEntry> {
 /// Live OS metadata inspected for an active agent process (CWD, start time, open transcript paths).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ProcessRuntimeMeta {
+    /// Live working directory from `PROC_PIDVNODEPATHINFO`.
     pub cwd: Option<PathBuf>,
+    /// Process start time from `PROC_PIDTBSDINFO`.
     pub start_time: Option<SystemTime>,
+    /// Open `.json`/`.jsonl` vnode paths from `PROC_PIDLISTFDS` + `PROC_PIDFDVNODEPATHINFO`.
     pub open_paths: Vec<PathBuf>,
 }
 

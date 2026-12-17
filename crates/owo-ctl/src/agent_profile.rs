@@ -102,14 +102,23 @@ pub enum AgentActivitySignal {
 /// Inputs for bounded read-only Layer B local session telemetry discovery.
 #[derive(Debug, Clone)]
 pub struct LocalSessionProbe<'a> {
+    /// Active working directory of the agent process (preferring live `PROC_PIDVNODEPATHINFO`).
     pub cwd: Option<&'a Path>,
+    /// Launch arguments of the shallowest matching agent process (for `--resume` / `--conversation`).
     pub fg_args: &'a [String],
+    /// User home directory override for deterministic testing.
     pub home_dir: Option<&'a Path>,
+    /// Optional `CODEX_HOME` override.
     pub codex_home: Option<&'a Path>,
+    /// Optional `CLAUDE_CONFIG_DIR` override.
     pub claude_config_dir: Option<&'a Path>,
+    /// Current wall-clock timestamp in Unix milliseconds.
     pub now_unix_ms: u64,
+    /// Process start timestamp (`PROC_PIDTBSDINFO`); non-resumed transcripts must have `mtime >= start`.
     pub agent_start_time: Option<SystemTime>,
+    /// Open `.json`/`.jsonl` file paths held by the agent process (`PROC_PIDLISTFDS`), if any.
     pub open_paths: &'a [PathBuf],
+    /// True when multiple live sessions share `(profile, canonical_cwd)` without distinct disambiguation.
     pub shared_cwd_ambiguous: bool,
 }
 
@@ -172,8 +181,9 @@ pub trait AgentProfile: Send + Sync {
         detect_busy_state_for_profile(self.id(), lines)
     }
 
-    /// Performs bounded (`<= 64 KiB`, `O_NOFOLLOW`, zero-credential) read-only Layer B
-    /// local transcript telemetry discovery when supported by this profile.
+    /// Performs bounded (`<= 512 KiB` single matched transcript tail, `<= 64 KiB` metadata/header
+    /// reads, `O_NOFOLLOW`, zero-credential) read-only Layer B local transcript telemetry discovery
+    /// when supported by this profile.
     fn probe_local_ctx(&self, probe: &LocalSessionProbe<'_>) -> Option<AgentCtxReading> {
         probe_local_ctx_for_profile(self.id(), probe)
     }
