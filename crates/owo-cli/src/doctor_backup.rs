@@ -155,24 +155,64 @@ pub struct ManifestDiscoveryRoots {
     pub legacy_toml_path: Option<PathBuf>,
 }
 
+/// Optional colon-separated override for app bundle discovery directories (`/Applications`,
+/// `~/Applications`). An explicitly set empty value (`OWO_APP_BUNDLE_DIRS=""`) disables host
+/// `.app` bundle scanning for hermetic tests and CI.
+pub const OWO_APP_BUNDLE_DIRS_ENV: &str = "OWO_APP_BUNDLE_DIRS";
+
+fn resolve_app_bundle_dirs(
+    override_env: Option<&std::ffi::OsStr>,
+    home_env: Option<&std::ffi::OsStr>,
+) -> Result<Vec<PathBuf>, RpcError> {
+    if let Some(raw) = override_env {
+        if raw.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut dirs = Vec::new();
+        for dir in std::env::split_paths(raw) {
+            if dir.as_os_str().is_empty() {
+                continue;
+            }
+            reject_traversal(&dir, OWO_APP_BUNDLE_DIRS_ENV)?;
+            if !dir.is_absolute() {
+                return Err(RpcError::InvalidArgument(format!(
+                    "{OWO_APP_BUNDLE_DIRS_ENV} entry '{}' must be an absolute path",
+                    dir.display()
+                )));
+            }
+            dirs.push(dir);
+        }
+        return Ok(dirs);
+    }
+
+    let mut app_bundle_dirs = vec![PathBuf::from("/Applications")];
+    if let Some(home) = home_env.filter(|h| !h.is_empty()) {
+        let home_path = PathBuf::from(home);
+        if reject_traversal(&home_path, "HOME").is_ok() {
+            app_bundle_dirs.push(home_path.join("Applications"));
+        }
+    }
+    Ok(app_bundle_dirs)
+}
+
 /// Builds the canonical priority-ordered multi-root discovery configuration:
 /// 1. `<install_prefix>/share/owo/components/`
 /// 2. `$OWO_HOME/global/components/`
 /// 3. `/Applications/OwO *.app/Contents/Resources/owo-component.json`
 /// 4. `~/Applications/OwO *.app/Contents/Resources/owo-component.json`
+///
+/// When `OWO_APP_BUNDLE_DIRS` is set, steps 3–4 are replaced by its colon-separated absolute
+/// paths (or skipped entirely when `OWO_APP_BUNDLE_DIRS=""`).
 pub fn default_manifest_discovery_roots(
     owo_home: &Path,
     explicit_prefix: Option<&Path>,
 ) -> Result<ManifestDiscoveryRoots, RpcError> {
     reject_traversal(owo_home, "OWO_HOME")?;
     let install_prefix = resolve_install_prefix_opt(owo_home, explicit_prefix)?;
-    let mut app_bundle_dirs = vec![PathBuf::from("/Applications")];
-    if let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) {
-        let home_path = PathBuf::from(home);
-        if reject_traversal(&home_path, "HOME").is_ok() {
-            app_bundle_dirs.push(home_path.join("Applications"));
-        }
-    }
+    let app_bundle_dirs = resolve_app_bundle_dirs(
+        std::env::var_os(OWO_APP_BUNDLE_DIRS_ENV).as_deref(),
+        std::env::var_os("HOME").as_deref(),
+    )?;
     Ok(ManifestDiscoveryRoots {
         install_prefix,
         owo_home: owo_home.to_path_buf(),
@@ -3506,5 +3546,41 @@ mod tests {
         let health = Map::new();
         let checks = supervision_checks(&health, true, |_| Ok(()));
         assert!(checks.is_empty());
+    }
+
+    #[test]
+    fn resolve_app_bundle_dirs_supports_override_empty_and_rejects_invalid_paths(
+    ) -> Result<(), RpcError> {
+        use std::ffi::OsStr;
+
+        // Unset override defaults to /Applications and $HOME/Applications.
+        let defaults = resolve_app_bundle_dirs(None, Some(OsStr::new("/tmp/fake-home")))?;
+        assert_eq!(
+            defaults,
+            vec![
+                PathBuf::from("/Applications"),
+                PathBuf::from("/tmp/fake-home/Applications"),
+            ]
+        );
+
+        // Explicit empty override disables host app-bundle scanning hermetically.
+        let disabled =
+            resolve_app_bundle_dirs(Some(OsStr::new("")), Some(OsStr::new("/tmp/fake-home")))?;
+        assert!(disabled.is_empty());
+
+        // Colon-separated absolute paths override defaults without leaking /Applications.
+        let custom = resolve_app_bundle_dirs(
+            Some(OsStr::new("/tmp/apps-a:/tmp/apps-b:")),
+            Some(OsStr::new("/tmp/fake-home")),
+        )?;
+        assert_eq!(
+            custom,
+            vec![PathBuf::from("/tmp/apps-a"), PathBuf::from("/tmp/apps-b")]
+        );
+
+        // Traversal and relative entries fail closed.
+        assert!(resolve_app_bundle_dirs(Some(OsStr::new("/tmp/a/../b")), None).is_err());
+        assert!(resolve_app_bundle_dirs(Some(OsStr::new("relative/apps")), None).is_err());
+        Ok(())
     }
 }

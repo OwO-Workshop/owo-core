@@ -28,9 +28,10 @@ pub fn assert_sandbox_root(path: &Path) -> Result<(), Box<dyn std::error::Error>
 
 /// The sole sanctioned way `crates/owo-cli/tests/*` spawns the `owo` binary.
 ///
-/// Pins `HOME`, `OWO_HOME`, `TMPDIR`, and `OWO_LAUNCHCTL=forbid`, and clears host prefix/socket
-/// variables (`HOMEBREW_PREFIX`, `OWO_PREFIX`, `OWO_CTL_SOCK`) so tests can never touch the
-/// developer's live `~/Library/LaunchAgents`, `launchd`, or `~/.config/owo/owo.toml`.
+/// Pins `HOME`, `OWO_HOME`, `TMPDIR`, `OWO_LAUNCHCTL=forbid`, `OWO_APP_LAUNCH=forbid`, and
+/// `OWO_APP_BUNDLE_DIRS=""`, and clears host prefix/socket/signing variables so tests can never
+/// touch the developer's live `~/Library/LaunchAgents`, `launchd`, `/Applications/OwO *.app`,
+/// or `~/.config/owo/owo.toml`.
 pub fn sandboxed_owo_cmd(
     home: &Path,
     owo_home: &Path,
@@ -42,9 +43,16 @@ pub fn sandboxed_owo_cmd(
         .env("OWO_HOME", owo_home)
         .env("TMPDIR", home)
         .env("OWO_LAUNCHCTL", "forbid")
+        .env("OWO_APP_LAUNCH", "forbid")
+        .env("OWO_APP_BUNDLE_DIRS", "")
         .env_remove("HOMEBREW_PREFIX")
         .env_remove("OWO_PREFIX")
-        .env_remove("OWO_CTL_SOCK");
+        .env_remove("OWO_CTL_SOCK")
+        .env_remove("OWO_DEV_CERT")
+        .env_remove("OWO_CODESIGN_IDENTITY")
+        .env_remove("OWO_TEAM_ID")
+        .env_remove("OWO_TEST_BIN_DIR")
+        .env_remove("OWO_MACROS_BIN");
     Ok(cmd)
 }
 

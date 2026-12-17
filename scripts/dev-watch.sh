@@ -16,7 +16,7 @@ Options:
   --debug-metrics         Enable `owo-mux` `debug-metrics` feature (default: enabled)
   --no-debug-metrics      Disable `debug-metrics` feature
   --no-sign           Skip macOS codesigning (default for fast hot reload)
-  --sign              Codesign `owo-mux` with ${OWO_DEV_CERT:-OwO Dev}
+  --sign              Codesign `owo-mux` via scripts/codesign-owo.sh (Developer ID -> Apple Development)
   --interval <sec>    Poll interval in seconds (default: 1)
   --once              Rebuild and atomically swap `owo-mux` once, then exit (no watch loop)
   --dry-run           Print watched paths, build/swap/launch plan, and exit 0
@@ -106,7 +106,10 @@ if [ "${#mux_args[@]}" -eq 0 ]; then
   mux_args=(--window --buddy-installed --fun)
 fi
 
-[ -n "${HOME:-}" ] || die "HOME is unset or empty" "cannot resolve \$HOME/.owo/global/releases." "export HOME before running scripts/dev-watch.sh."
+if [ -z "${OWO_HOME:-}" ] && [ -z "${HOME:-}" ]; then
+  die "OWO_HOME and HOME are both unset or empty" "cannot resolve \${OWO_HOME:-\$HOME/.owo}/global/releases." "export OWO_HOME or HOME before running scripts/dev-watch.sh."
+fi
+owo_home="${OWO_HOME:-$HOME/.owo}"
 command -v cargo >/dev/null 2>&1 || die "cargo not found" "Rust toolchain is not on PATH." "install Rust and ensure cargo is on PATH."
 command -v python3 >/dev/null 2>&1 || die "python3 not found" "python3 is required for mtime hashing and build timing." "ensure python3 is available on PATH."
 
@@ -115,27 +118,26 @@ cargo_bin_dir="$(cd "$(dirname "$(command -v cargo)")" && pwd)"
 inferred_cargo_home="$(dirname "$cargo_bin_dir")"
 if [ "$(basename "$inferred_cargo_home")" = ".cargo" ]; then
   inferred_user_home="$(dirname "$inferred_cargo_home")"
-  if [ -z "${CARGO_HOME:-}" ] && [ ! -d "$HOME/.cargo" ] && [ -d "$inferred_cargo_home" ]; then
+  if [ -z "${CARGO_HOME:-}" ] && [ ! -d "${HOME:-}/.cargo" ] && [ -d "$inferred_cargo_home" ]; then
     export CARGO_HOME="$inferred_cargo_home"
   fi
-  if [ -z "${RUSTUP_HOME:-}" ] && [ ! -d "$HOME/.rustup" ] && [ -d "$inferred_user_home/.rustup" ]; then
+  if [ -z "${RUSTUP_HOME:-}" ] && [ ! -d "${HOME:-}/.rustup" ] && [ -d "$inferred_user_home/.rustup" ]; then
     export RUSTUP_HOME="$inferred_user_home/.rustup"
   fi
-fi
-
-dev_cert="${OWO_DEV_CERT-OwO Dev}"
-if [ "$no_sign" -eq 0 ]; then
-  command -v codesign >/dev/null 2>&1 || die "codesign not found" "macOS codesign tool is missing from PATH." "run on macOS with Xcode Command Line Tools or pass --no-sign."
-  [ -n "$dev_cert" ] || die "OWO_DEV_CERT is empty" "cannot codesign binaries with an empty identity." "set OWO_DEV_CERT or pass --no-sign."
 fi
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
 
+if [ "$no_sign" -eq 0 ]; then
+  command -v codesign >/dev/null 2>&1 || die "codesign not found" "macOS codesign tool is missing from PATH." "run on macOS with Xcode Command Line Tools or pass --no-sign."
+  [ -f "$ROOT_DIR/scripts/codesign-owo.sh" ] || die "scripts/codesign-owo.sh not found" "unified signing helper is missing." "run scripts/dev-watch.sh from an up-to-date owo-core checkout."
+fi
+
 watch_paths=("crates/owo-mux/src" "crates/owo-mux/Cargo.toml")
 [ -d "crates/owo-mux/src" ] || die "crates/owo-mux/src not found" "must run inside owo-core repository." "invoke scripts/dev-watch.sh from the owo-core repo."
 
-releases_dir="$HOME/.owo/global/releases"
+releases_dir="$owo_home/global/releases"
 current_link="$releases_dir/current"
 if [ -e "$current_link" ] && [ ! -L "$current_link" ]; then
   die "'$current_link' exists and is not a symlink" "refusing to overwrite a non-symlink release pointer." "move or remove '$current_link' manually, then retry."
@@ -221,7 +223,7 @@ PY
 }
 
 resolve_swap_dir() {
-  install -d -m 0700 "$HOME/.owo" "$HOME/.owo/global" "$releases_dir"
+  install -d -m 0700 "$owo_home" "$owo_home/global" "$releases_dir"
   if [ -L "$current_link" ]; then
     local target
     target="$(readlink "$current_link")"
@@ -245,7 +247,7 @@ resolve_swap_dir() {
 }
 
 rebuild_and_swap_mux() {
-  local t0 build_output built_bin swap_dir tmp_bin elapsed
+  local t0 build_output built_bin swap_dir tmp_stage staged_bin elapsed
   t0="$(python3 -c 'import time; print(time.time())')"
   if ! build_output="$(cargo "${cargo_args[@]}")"; then
     echo "[dev-watch] build failed; keeping existing owo-mux running" >&2
@@ -276,16 +278,19 @@ print(found)
   fi
 
   swap_dir="$(resolve_swap_dir)"
-  tmp_bin="$swap_dir/.owo-mux.tmp.$$"
-  install -m 0700 "$built_bin" "$tmp_bin"
+  tmp_stage="$(mktemp -d "$swap_dir/.owo-mux-stage.XXXXXX")"
+  chmod 0700 "$tmp_stage"
+  staged_bin="$tmp_stage/owo-mux"
+  install -m 0700 "$built_bin" "$staged_bin"
   if [ "$no_sign" -eq 0 ]; then
-    if ! codesign --force --sign "$dev_cert" "$tmp_bin" || ! codesign --verify --strict "$tmp_bin"; then
-      rm -f "$tmp_bin"
-      echo "[dev-watch] codesign failed for owo-mux with '$dev_cert'" >&2
+    if ! bash "$ROOT_DIR/scripts/codesign-owo.sh" --identifier dev.owo.mux "$staged_bin"; then
+      rm -rf "$tmp_stage"
+      echo "[dev-watch] codesign-owo.sh failed for owo-mux" >&2
       return 1
     fi
   fi
-  mv -f "$tmp_bin" "$swap_dir/owo-mux"
+  mv -f "$staged_bin" "$swap_dir/owo-mux"
+  rmdir "$tmp_stage"
 
   elapsed="$(python3 -c "import time; print(f'{max(0.0, time.time() - float(\"$t0\")):.2f}s')")"
   echo "[dev-watch] rebuilt & swapped owo-mux ONLY in ${elapsed} -> $current_link/owo-mux (profile=$build_profile, debug_metrics=$debug_metrics)"

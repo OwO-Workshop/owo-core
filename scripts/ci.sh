@@ -4,6 +4,17 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
 
+# Hermetic local CI isolation (#380): prevent host env leaks, LaunchAgents/app launches,
+# and /Applications/OwO *.app bundle contamination on developer Macs.
+# Preserve a staged offline libghostty-vt archive under custom OWO_HOME before unsetting OWO_HOME.
+if [ -z "${OWO_LIBGHOSTTY_VT_DIR:-}" ] && [ -n "${OWO_HOME:-}" ] && [ -f "$OWO_HOME/cache/libghostty-vt/1.1.0/libghostty-vt.a" ]; then
+  export OWO_LIBGHOSTTY_VT_DIR="$OWO_HOME/cache/libghostty-vt/1.1.0"
+fi
+unset OWO_HOME OWO_CTL_SOCK OWO_PREFIX OWO_DEV_CERT OWO_CODESIGN_IDENTITY OWO_TEAM_ID HOMEBREW_PREFIX OWO_TEST_BIN_DIR OWO_MACROS_BIN
+export OWO_LAUNCHCTL=forbid
+export OWO_APP_LAUNCH=forbid
+export OWO_APP_BUNDLE_DIRS=""
+
 echo "==> [1/8] cargo test --workspace --locked --all-features (control_parity runs once in Tier 5)"
 cargo test --workspace --exclude owo-mux --locked --all-features
 MUX_TESTS=()
@@ -47,8 +58,9 @@ cargo test -p owo-mux --locked --all-features --bench buddy_sprites_bench -- --t
 echo "==> [5/8] OwO Mux & OwO Buddy .app bundle layout & runtime biome pack checks"
 cargo build -p owo-mux --locked --bin owo-mux
 MUX_BIN_PATH="${CARGO_TARGET_DIR:-$ROOT_DIR/target}/debug/owo-mux"
-bash scripts/package-mux-app.sh --check --binary "$MUX_BIN_PATH"
-bash scripts/package-buddy-app.sh --check
+bash scripts/package-mux-app.sh --check --no-sign --binary "$MUX_BIN_PATH"
+bash scripts/package-buddy-app.sh --check --no-sign
+python3 -B scripts/test_codesign_owo.py
 # #297: embedded-fun-assets must stay deleted and all 10 built-in biome packs must validate strictly.
 for check_file in crates/owo-mux/Cargo.toml scripts/dev-swap.sh scripts/dev-watch.sh scripts/cutting_edge.py; do
   if grep -Fq 'embedded-fun-assets' "$check_file"; then
