@@ -11,7 +11,8 @@
     "label": "dev.owo.authd",
     "args": ["--serve"],
     "keep_alive": { "SuccessfulExit": false },
-    "run_at_load": true
+    "run_at_load": true,
+    "associated_bundle_identifiers": ["dev.owo.mux"]
   },
   "storage": {
     "sqlite_dbs": [

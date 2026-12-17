@@ -14,7 +14,8 @@
       "${OWO_HOME}/global/run/owod.sock"
     ],
     "keep_alive": { "SuccessfulExit": false },
-    "on_demand": true
+    "on_demand": true,
+    "associated_bundle_identifiers": ["dev.owo.mux"]
   },
   "doctor": {
     "supports_fix": false,

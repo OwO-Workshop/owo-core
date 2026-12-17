@@ -143,6 +143,16 @@
         },
         "on_demand": {
           "type": "boolean"
+        },
+        "associated_bundle_identifiers": {
+          "type": "array",
+          "maxItems": 16,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9.-]{1,127}$"
+          },
+          "description": "macOS LaunchAgent AssociatedBundleIdentifiers for Login Items attribution."
         }
       }
     },

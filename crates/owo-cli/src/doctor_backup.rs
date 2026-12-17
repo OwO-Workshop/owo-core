@@ -5,19 +5,28 @@
 //! `storage.sqlite_dbs[]` list (zero hardcoded DB list, zero `rusqlite` dependency).
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
+use std::ffi::OsStr;
+use std::fs::{self, File};
 use std::io::{self, Read, Write};
-use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
+use std::os::unix::fs::{symlink, FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
-use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::os::unix::process::CommandExt;
+use std::path::{Component, Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use owo_ctl::{
     is_valid_service_id, parse_legacy_owo_toml, resolve_socket_path, validate_socket_path,
-    LEGACY_TOML_IMPORT_TAG,
+    CtlError, ErrorCode, ServiceCallParams, LEGACY_TOML_IMPORT_TAG,
 };
 use serde_json::{json, Map, Value};
 
+use crate::daemon_cmd::{
+    check_launch_agents_full, check_launchctl_env, DaemonEnv, LaunchctlRunner,
+    SystemLaunchctlRunner, OWO_LAUNCHCTL_ENV,
+};
 use crate::lifecycle::{
     atomic_restore_db_from_snapshot, read_db_versions_file, read_sqlite_header_user_version,
     write_db_versions_file, DbVersionRecord, DB_VERSIONS_FILENAME,
@@ -45,6 +54,42 @@ const DOCTOR_HEALTH_RPC_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Extended RPC timeout used only when `owo doctor --fix` invokes `service.start`.
 const DOCTOR_START_RPC_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Extended RPC timeout used for sequential TCC `request_permission` calls (`15 s`).
+const DOCTOR_TCC_RPC_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Hard timeout for executing a `kind: "command"` doctor probe (`5 s`).
+const DOCTOR_COMMAND_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Hard stdout/stderr capture cap for `kind: "command"` doctor probes (`64 KiB`).
+const DOCTOR_COMMAND_PROBE_MAX_BYTES: usize = 64 * 1024;
+
+/// Environment variable forbidding GUI app / System Settings launches in tests.
+const OWO_APP_LAUNCH_ENV: &str = "OWO_APP_LAUNCH";
+
+/// Monotonic counter for unique atomic shim symlink staging names.
+static SHIM_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// First-party `owo-core` service IDs expected to share the same release version and `build_commit`.
+/// Companion repos (`speak`, `macros`, `harness`) and third-party plugins version independently.
+const CORE_ALIGNMENT_SERVICE_IDS: &[&str] =
+    &["ptyd", "auth", "buddy", "hw", "stats", "mux", "updater"];
+
+/// Known OwO daemon and companion executable basenames tracked for duplicate-process detection.
+const KNOWN_OWO_PROCESS_NAMES: &[&str] = &[
+    "owod",
+    "owo-ptyd",
+    "owo-authd",
+    "owo-buddyd",
+    "owo-hw-broker",
+    "owo-stats",
+    "owo-updater",
+    "owo-mux",
+    "owo-buddy-app",
+    "owo-speak",
+    "owo-speakd",
+    "owo-macrosd",
+];
 
 /// Maximum `archive_rel_path` length (`"dbs/"` + `service_id` (<=32) + `"/"` + `rel_path` (<=256)).
 const MAX_ARCHIVE_REL_PATH_BYTES: usize = 320;
@@ -114,9 +159,12 @@ pub struct ComponentManifest {
     pub launch_keep_alive: KeepAlivePolicy,
     pub launch_run_at_load: bool,
     pub launch_on_demand: bool,
+    pub launch_associated_bundle_identifiers: Vec<String>,
     pub bundle_name: Option<String>,
     pub sqlite_dbs: Vec<ComponentSqliteDbSpec>,
     pub doctor_bin_rel: Option<String>,
+    pub doctor_args: Vec<String>,
+    pub doctor_supports_fix: bool,
     pub doctor_checks: Vec<ComponentDoctorCheckSpec>,
 }
 
@@ -164,11 +212,12 @@ fn resolve_app_bundle_dirs(
     override_env: Option<&std::ffi::OsStr>,
     home_env: Option<&std::ffi::OsStr>,
 ) -> Result<Vec<PathBuf>, RpcError> {
+    let mut dirs = Vec::new();
+    let mut seen = BTreeSet::new();
     if let Some(raw) = override_env {
         if raw.is_empty() {
             return Ok(Vec::new());
         }
-        let mut dirs = Vec::new();
         for dir in std::env::split_paths(raw) {
             if dir.as_os_str().is_empty() {
                 continue;
@@ -180,19 +229,26 @@ fn resolve_app_bundle_dirs(
                     dir.display()
                 )));
             }
-            dirs.push(dir);
+            if seen.insert(dir.clone()) {
+                dirs.push(dir);
+            }
         }
         return Ok(dirs);
     }
 
-    let mut app_bundle_dirs = vec![PathBuf::from("/Applications")];
+    let sys_apps = PathBuf::from("/Applications");
+    seen.insert(sys_apps.clone());
+    dirs.push(sys_apps);
     if let Some(home) = home_env.filter(|h| !h.is_empty()) {
         let home_path = PathBuf::from(home);
         if reject_traversal(&home_path, "HOME").is_ok() {
-            app_bundle_dirs.push(home_path.join("Applications"));
+            let user_apps = home_path.join("Applications");
+            if seen.insert(user_apps.clone()) {
+                dirs.push(user_apps);
+            }
         }
     }
-    Ok(app_bundle_dirs)
+    Ok(dirs)
 }
 
 /// Builds the canonical priority-ordered multi-root discovery configuration:
@@ -227,6 +283,569 @@ pub struct DoctorOptions {
     pub fix: bool,
     pub strict: bool,
     pub prefix: Option<PathBuf>,
+}
+
+/// Parsed macOS `codesign` inspection summary for a binary or `.app` bundle.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CodesignInfo {
+    pub valid: bool,
+    pub is_adhoc: bool,
+    pub identifier: Option<String>,
+    pub team_id: Option<String>,
+    pub hardened_runtime: bool,
+    pub designated_requirement: Option<String>,
+    pub detail: String,
+}
+
+/// Running host process record returned by [`HostInspector::list_processes`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunningProcess {
+    pub pid: u32,
+    pub executable: PathBuf,
+}
+
+/// Bounded output from executing a component `kind: "command"` doctor probe.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommandProbeOutput {
+    pub exit_code: Option<i32>,
+    pub timed_out: bool,
+    pub stdout: String,
+    pub stderr: String,
+    pub truncated: bool,
+}
+
+/// Injectable host inspection and remediation seam for `owo doctor [--fix]`.
+pub trait HostInspector {
+    fn inspect_codesign(&mut self, target: &Path) -> Result<CodesignInfo, RpcError>;
+    fn list_processes(&mut self) -> Result<Vec<RunningProcess>, RpcError>;
+    fn read_bundle_version(&mut self, app_bundle: &Path) -> Result<Option<String>, RpcError>;
+    fn open_settings_url(&mut self, url: &str) -> Result<(), RpcError>;
+    fn run_command_probe(
+        &mut self,
+        bin_path: &Path,
+        args: &[String],
+        timeout: Duration,
+        max_output_bytes: usize,
+    ) -> Result<CommandProbeOutput, RpcError>;
+}
+
+/// Production macOS [`HostInspector`] invoking system `/usr/bin/codesign`, `/bin/ps`, and
+/// `/usr/bin/open` without touching the network.
+#[derive(Debug, Clone)]
+pub struct SystemHostInspector {
+    pub owo_home: PathBuf,
+    pub socket_path: PathBuf,
+}
+
+impl SystemHostInspector {
+    #[must_use]
+    pub fn new(owo_home: PathBuf, socket_path: PathBuf) -> Self {
+        Self {
+            owo_home,
+            socket_path,
+        }
+    }
+}
+
+impl HostInspector for SystemHostInspector {
+    fn inspect_codesign(&mut self, target: &Path) -> Result<CodesignInfo, RpcError> {
+        let verify_out = Command::new("/usr/bin/codesign")
+            .args(["--verify", "--deep", "--strict", "--"])
+            .arg(target)
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|err| io_err("execute /usr/bin/codesign --verify", err))?;
+        let dvv_out = Command::new("/usr/bin/codesign")
+            .args(["-dvv", "--"])
+            .arg(target)
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|err| io_err("execute /usr/bin/codesign -dvv", err))?;
+        let dr_out = Command::new("/usr/bin/codesign")
+            .args(["-d", "-r-", "--"])
+            .arg(target)
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|err| io_err("execute /usr/bin/codesign -d -r-", err))?;
+
+        let dvv_text = format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&dvv_out.stdout),
+            String::from_utf8_lossy(&dvv_out.stderr)
+        );
+        let dr_text = format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&dr_out.stdout),
+            String::from_utf8_lossy(&dr_out.stderr)
+        );
+        let mut info = parse_codesign_output(verify_out.status.success(), &dvv_text, &dr_text);
+        if !verify_out.status.success() {
+            let err_msg = String::from_utf8_lossy(&verify_out.stderr)
+                .trim()
+                .to_owned();
+            if !err_msg.is_empty() {
+                info.detail = err_msg;
+            }
+        }
+        Ok(info)
+    }
+
+    fn list_processes(&mut self) -> Result<Vec<RunningProcess>, RpcError> {
+        let uid = owo_ctl::transport::current_euid().to_string();
+        let out = Command::new("/bin/ps")
+            .args(["-x", "-U", &uid, "-o", "pid=,comm="])
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|err| io_err("execute /bin/ps", err))?;
+        if !out.status.success() {
+            return Err(RpcError::Protocol(format!(
+                "/bin/ps failed with exit {}",
+                out.status.code().unwrap_or(1)
+            )));
+        }
+        Ok(parse_ps_output(&String::from_utf8_lossy(&out.stdout)))
+    }
+
+    fn read_bundle_version(&mut self, app_bundle: &Path) -> Result<Option<String>, RpcError> {
+        let plist = app_bundle.join("Contents").join("Info.plist");
+        check_no_symlink_components_under(app_bundle, &plist)?;
+        if check_not_symlink(&plist)?.is_none() {
+            return Ok(None);
+        }
+        let mut raw = String::new();
+        if open_regular_nofollow(&plist)?
+            .take(MAX_MANIFEST_BYTES)
+            .read_to_string(&mut raw)
+            .is_ok()
+        {
+            if let Some(ver) = extract_plist_string_key(&raw, "CFBundleVersion")
+                .or_else(|| extract_plist_string_key(&raw, "CFBundleShortVersionString"))
+            {
+                return Ok(Some(ver));
+            }
+        }
+        Ok(None)
+    }
+
+    fn open_settings_url(&mut self, url: &str) -> Result<(), RpcError> {
+        if !is_valid_settings_url(url) {
+            return Err(RpcError::InvalidArgument(format!(
+                "refusing invalid System Settings URL '{url}'"
+            )));
+        }
+        check_app_launch_env(std::env::var_os(OWO_APP_LAUNCH_ENV).as_deref())?;
+        let out = Command::new("/usr/bin/open")
+            .args(["--", url])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .output()
+            .map_err(|err| io_err("execute /usr/bin/open", err))?;
+        if !out.status.success() {
+            return Err(RpcError::Protocol(format!(
+                "/usr/bin/open failed (exit {}): {}",
+                out.status.code().unwrap_or(1),
+                String::from_utf8_lossy(&out.stderr).trim()
+            )));
+        }
+        Ok(())
+    }
+
+    fn run_command_probe(
+        &mut self,
+        bin_path: &Path,
+        args: &[String],
+        timeout: Duration,
+        max_output_bytes: usize,
+    ) -> Result<CommandProbeOutput, RpcError> {
+        run_command_probe_bounded(
+            bin_path,
+            args,
+            &self.owo_home,
+            &self.socket_path,
+            timeout,
+            max_output_bytes,
+        )
+    }
+}
+
+/// Optional host environment & injectable seams passed to [`run_doctor_with_host`].
+pub struct DoctorHostContext<'a> {
+    pub home: Option<PathBuf>,
+    pub homebrew_prefix: Option<PathBuf>,
+    pub daemon_env: Option<DaemonEnv>,
+    pub launchctl: Option<&'a mut dyn LaunchctlRunner>,
+    pub check_launchd_loaded: bool,
+    pub inspect_live_processes: bool,
+    pub run_codesign: bool,
+    pub inspector: &'a mut dyn HostInspector,
+}
+
+/// Minimal fallback inspector used by [`run_doctor_with_roots`] so offline library callers run
+/// `kind: "command"` probes hermetically without touching live host `codesign`, `ps`, or `open`.
+struct LocalOnlyHostInspector {
+    owo_home: PathBuf,
+    socket_path: PathBuf,
+}
+
+impl HostInspector for LocalOnlyHostInspector {
+    fn inspect_codesign(&mut self, _target: &Path) -> Result<CodesignInfo, RpcError> {
+        Err(RpcError::Protocol(
+            "codesign inspection unavailable in offline library mode".to_owned(),
+        ))
+    }
+
+    fn list_processes(&mut self) -> Result<Vec<RunningProcess>, RpcError> {
+        Ok(Vec::new())
+    }
+
+    fn read_bundle_version(&mut self, _app_bundle: &Path) -> Result<Option<String>, RpcError> {
+        Ok(None)
+    }
+
+    fn open_settings_url(&mut self, _url: &str) -> Result<(), RpcError> {
+        Err(RpcError::Protocol(
+            "System Settings open unavailable in offline library mode".to_owned(),
+        ))
+    }
+
+    fn run_command_probe(
+        &mut self,
+        bin_path: &Path,
+        args: &[String],
+        timeout: Duration,
+        max_output_bytes: usize,
+    ) -> Result<CommandProbeOutput, RpcError> {
+        run_command_probe_bounded(
+            bin_path,
+            args,
+            &self.owo_home,
+            &self.socket_path,
+            timeout,
+            max_output_bytes,
+        )
+    }
+}
+
+/// Validates the `OWO_APP_LAUNCH` policy env var fail-closed.
+///
+/// Unset or empty allows opening System Settings / apps; `"forbid"` or any unrecognized value refuses.
+pub fn check_app_launch_env(app_launch_env: Option<&OsStr>) -> Result<(), RpcError> {
+    match app_launch_env {
+        None => Ok(()),
+        Some(val) if val.is_empty() => Ok(()),
+        Some(val) if val == OsStr::new("forbid") => Err(RpcError::Protocol(format!(
+            "refusing to open System Settings: {OWO_APP_LAUNCH_ENV}=forbid is set"
+        ))),
+        Some(other) => Err(RpcError::InvalidArgument(format!(
+            "refusing to open System Settings: unsupported {OWO_APP_LAUNCH_ENV} value '{}' (expected unset/empty or 'forbid')",
+            other.to_string_lossy()
+        ))),
+    }
+}
+
+/// Validates a macOS System Settings deep link fail-closed (`x-apple.systempreferences:` only).
+#[must_use]
+pub fn is_valid_settings_url(url: &str) -> bool {
+    const PREFIX: &str = "x-apple.systempreferences:";
+    let Some(rest) = url.strip_prefix(PREFIX) else {
+        return false;
+    };
+    if rest.is_empty() || url.len() > 256 || rest.contains("..") {
+        return false;
+    }
+    let bytes = rest.as_bytes();
+    if !bytes[0].is_ascii_alphanumeric() {
+        return false;
+    }
+    bytes.iter().all(|&b| {
+        b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'?' | b'=' | b'&')
+    })
+}
+
+/// Pure parser turning `codesign --verify`, `codesign -dvv`, and `codesign -d -r-` outputs into a
+/// structured [`CodesignInfo`].
+#[must_use]
+pub fn parse_codesign_output(verify_ok: bool, dvv_output: &str, dr_output: &str) -> CodesignInfo {
+    let mut identifier: Option<String> = None;
+    let mut team_id: Option<String> = None;
+    let mut is_adhoc = false;
+    let mut hardened_runtime = false;
+
+    for raw_line in dvv_output.lines() {
+        let line = raw_line.trim();
+        if let Some(val) = line.strip_prefix("Identifier=") {
+            if !val.is_empty() {
+                identifier = Some(val.to_owned());
+            }
+        } else if let Some(val) = line.strip_prefix("TeamIdentifier=") {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() && trimmed != "not set" {
+                team_id = Some(trimmed.to_owned());
+            }
+        } else if line == "Signature=adhoc" {
+            is_adhoc = true;
+        } else if line.starts_with("CodeDirectory ") {
+            if let Some(flags_idx) = line.find("flags=") {
+                let after_flags = &line[flags_idx..];
+                if let (Some(lp), Some(rp)) = (after_flags.find('('), after_flags.find(')')) {
+                    if rp > lp {
+                        for flag in after_flags[lp + 1..rp].split(',') {
+                            match flag.trim() {
+                                "runtime" => hardened_runtime = true,
+                                "adhoc" => is_adhoc = true,
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let designated_requirement = dr_output.lines().find_map(|line| {
+        let trimmed = line.trim();
+        trimmed
+            .strip_prefix("designated =>")
+            .map(|rhs| rhs.trim().to_owned())
+            .filter(|rhs| !rhs.is_empty())
+    });
+
+    if team_id.is_none() && !is_adhoc && dvv_output.contains("Signature=adhoc") {
+        is_adhoc = true;
+    }
+
+    let detail = if verify_ok {
+        "codesign --verify --deep --strict passed".to_owned()
+    } else {
+        "codesign --verify --deep --strict failed".to_owned()
+    };
+
+    CodesignInfo {
+        valid: verify_ok,
+        is_adhoc,
+        identifier,
+        team_id,
+        hardened_runtime,
+        designated_requirement,
+        detail,
+    }
+}
+
+/// Pure parser for `/bin/ps -x -U <uid> -o pid=,comm=` (and `pid=,command=` fallback).
+#[must_use]
+pub fn parse_ps_output(raw: &str) -> Vec<RunningProcess> {
+    let mut out = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mut split_iter = trimmed.splitn(2, char::is_whitespace);
+        let Some(pid_str) = split_iter.next() else {
+            continue;
+        };
+        let Ok(pid) = pid_str.parse::<u32>() else {
+            continue;
+        };
+        let rest = split_iter.next().unwrap_or("").trim_start();
+        if rest.is_empty() {
+            continue;
+        }
+        // Only treat `.app/Contents/MacOS/` as part of the executable path when it belongs to the
+        // command path itself (not an argument after a flag or non-bundle executable).
+        let exe_str = if let Some(idx) = rest.find(".app/Contents/MacOS/") {
+            let prefix_before_app = &rest[..idx];
+            let first_token = rest.split_whitespace().next().unwrap_or("");
+            let is_bundle_exe = !prefix_before_app.contains(" -")
+                && (prefix_before_app.starts_with('/')
+                    || prefix_before_app.ends_with(".app")
+                    || !first_token.starts_with('/')
+                    || first_token.ends_with(".app")
+                    || prefix_before_app.starts_with("/Applications/")
+                    || prefix_before_app.contains("/Applications/"));
+            if is_bundle_exe && !first_token.starts_with("/usr/") && !first_token.starts_with("/bin/") {
+                let after_macos = idx + ".app/Contents/MacOS/".len();
+                match rest[after_macos..].find(char::is_whitespace) {
+                    Some(rel_ws) => &rest[..after_macos + rel_ws],
+                    None => rest,
+                }
+            } else {
+                first_token
+            }
+        } else {
+            match rest.find(char::is_whitespace) {
+                Some(ws) => &rest[..ws],
+                None => rest,
+            }
+        };
+        out.push(RunningProcess {
+            pid,
+            executable: PathBuf::from(exe_str),
+        });
+    }
+    out
+}
+
+pub(crate) fn extract_plist_string_key(xml: &str, key: &str) -> Option<String> {
+    let tag = format!("<key>{key}</key>");
+    let key_idx = xml.find(&tag)?;
+    let after_key = &xml[key_idx + tag.len()..];
+    let open_idx = after_key.find("<string>")?;
+    if after_key[..open_idx].contains("<key>") {
+        return None;
+    }
+    let after_open = &after_key[open_idx + "<string>".len()..];
+    let close_idx = after_open.find("</string>")?;
+    let val = crate::daemon_cmd::xml_unescape(after_open[..close_idx].trim());
+    (!val.is_empty()).then_some(val)
+}
+
+/// Executes a validated `kind: "command"` probe binary directly (never via shell) with `O_NOFOLLOW`
+/// metadata validation, a hard monotonic timeout (killing the entire process group on timeout), and
+/// bounded stdout/stderr pipes that drain excess output without deadlocking.
+pub fn run_command_probe_bounded(
+    bin_path: &Path,
+    args: &[String],
+    owo_home: &Path,
+    socket_path: &Path,
+    timeout: Duration,
+    max_output_bytes: usize,
+) -> Result<CommandProbeOutput, RpcError> {
+    reject_traversal(bin_path, "doctor command probe binary")?;
+    let file = open_regular_nofollow(bin_path)?;
+    let meta = file.metadata().map_err(|err| {
+        io_err(
+            format!("fstat doctor command probe '{}'", bin_path.display()),
+            err,
+        )
+    })?;
+    let expected_uid = owo_ctl::transport::current_euid();
+    let mode = meta.permissions().mode() & 0o7777;
+    let allow_root = bin_path.starts_with(Path::new("/Applications"));
+    if !is_trusted_bundle_owner_and_mode(meta.uid(), mode, expected_uid, allow_root) {
+        return Err(RpcError::Ctl(owo_ctl::CtlError::InsecurePermissions {
+            path: bin_path.to_path_buf(),
+            mode,
+            uid: meta.uid(),
+            expected_uid,
+            reason: "doctor command probe binary must be trusted-UID and not group/world writable"
+                .into(),
+        }));
+    }
+    if (mode & 0o111) == 0 {
+        return Err(RpcError::InvalidArgument(format!(
+            "doctor command probe '{}' is not executable (mode {mode:04o})",
+            bin_path.display()
+        )));
+    }
+    drop(file);
+
+    let mut child = Command::new(bin_path)
+        .args(args)
+        .env("OWO_HOME", owo_home)
+        .env("OWO_CTL_SOCK", socket_path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .process_group(0)
+        .spawn()
+        .map_err(|err| io_err(format!("spawn doctor probe '{}'", bin_path.display()), err))?;
+
+    let child_pid = child.id();
+    let stdout_reader = child.stdout.take().map(|pipe| {
+        thread::spawn(move || read_bounded_and_drain(pipe, max_output_bytes))
+    });
+    let stderr_reader = child.stderr.take().map(|pipe| {
+        thread::spawn(move || read_bounded_and_drain(pipe, max_output_bytes))
+    });
+
+    let deadline = Instant::now() + timeout;
+    let mut exit_code: Option<i32> = None;
+    let mut timed_out = false;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                exit_code = Some(status.code().unwrap_or(1));
+                break;
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    timed_out = true;
+                    // Kill the entire process group so grandchildren holding pipe FDs exit immediately.
+                    let _ = Command::new("/bin/kill")
+                        .args(["-KILL", "--", &format!("-{child_pid}")])
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .status();
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(err) => {
+                let _ = Command::new("/bin/kill")
+                    .args(["-KILL", "--", &format!("-{child_pid}")])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(io_err(
+                    format!("wait for doctor probe '{}'", bin_path.display()),
+                    err,
+                ));
+            }
+        }
+    }
+
+    // On timeout, detach reader threads rather than blocking indefinitely if an orphan kept an FD open.
+    let (stdout_bytes, stdout_trunc, stderr_bytes, stderr_trunc) = if timed_out {
+        (Vec::new(), false, Vec::new(), false)
+    } else {
+        let (so, st) = stdout_reader
+            .and_then(|h| h.join().ok())
+            .unwrap_or_default();
+        let (eo, et) = stderr_reader
+            .and_then(|h| h.join().ok())
+            .unwrap_or_default();
+        (so, st, eo, et)
+    };
+
+    Ok(CommandProbeOutput {
+        exit_code,
+        timed_out,
+        stdout: String::from_utf8_lossy(&stdout_bytes).into_owned(),
+        stderr: String::from_utf8_lossy(&stderr_bytes).into_owned(),
+        truncated: stdout_trunc || stderr_trunc,
+    })
+}
+
+fn read_bounded_and_drain<R: Read>(mut reader: R, limit: usize) -> (Vec<u8>, bool) {
+    let mut captured = Vec::new();
+    let mut truncated = false;
+    let mut buf = [0u8; 4096];
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) => break,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+            Ok(n) => {
+                if captured.len() < limit {
+                    let take = n.min(limit - captured.len());
+                    captured.extend_from_slice(&buf[..take]);
+                    if take < n {
+                        truncated = true;
+                    }
+                } else {
+                    truncated = true;
+                }
+            }
+        }
+    }
+    (captured, truncated)
 }
 
 /// Resolved component SQLite database discovered dynamically from `storage.sqlite_dbs[]`.
@@ -681,6 +1300,35 @@ pub fn run_doctor_with_roots(
     fix: bool,
     strict: bool,
 ) -> Result<DoctorReport, RpcError> {
+    run_doctor_core(discovery_roots, socket_path, fix, strict, None)
+}
+
+/// Runs the full self-healing `owo doctor [--fix]` suite with injectable [`DoctorHostContext`]
+/// seams (`path.owo_shim`, `codesign.*` & `codesign.team_alignment`, full `launchd.*` health +
+/// retired plist sweep, `process.duplicates.*` & `version.alignment`, real `rpc.owod.handshake` /
+/// `rpc.owod.health`, safe `kind: "command"` probes, decoupled `.app` bundle checks, and
+/// `tcc.<svc>.<perm>` aggregation/remediation).
+pub fn run_doctor_with_host(
+    discovery_roots: &ManifestDiscoveryRoots,
+    socket_path: &Path,
+    fix: bool,
+    strict: bool,
+    host: &mut DoctorHostContext<'_>,
+) -> Result<DoctorReport, RpcError> {
+    run_doctor_core(discovery_roots, socket_path, fix, strict, Some(host))
+}
+
+fn run_doctor_core(
+    discovery_roots: &ManifestDiscoveryRoots,
+    socket_path: &Path,
+    fix: bool,
+    strict: bool,
+    mut host: Option<&mut DoctorHostContext<'_>>,
+) -> Result<DoctorReport, RpcError> {
+    let mut local_inspector = LocalOnlyHostInspector {
+        owo_home: discovery_roots.owo_home.clone(),
+        socket_path: socket_path.to_path_buf(),
+    };
     let owo_home = &discovery_roots.owo_home;
     reject_traversal(owo_home, "OWO_HOME")?;
     for apps_dir in &discovery_roots.app_bundle_dirs {
@@ -702,10 +1350,15 @@ pub fn run_doctor_with_roots(
     check_or_fix_socket(owo_home, socket_path, fix, &mut checks);
 
     // 3. Scan component manifests across multi-roots & evaluate storage.sqlite_dbs[] + doctor.checks[].
+    //    Flat manifests and `.app` bundle manifests use decoupled dedup sets so `OwO Buddy.app`
+    //    is never shadowed by flat `buddy.json` (`owo-buddyd`).
     let mut components_scanned = 0usize;
     let mut checked_dbs: BTreeSet<PathBuf> = BTreeSet::new();
     let expected_uid = owo_ctl::transport::current_euid();
-    let mut seen_services: BTreeSet<String> = BTreeSet::new();
+    let mut seen_flat_services: BTreeSet<String> = BTreeSet::new();
+    let mut seen_bundle_names: BTreeSet<String> = BTreeSet::new();
+    let mut discovered_manifests: Vec<ComponentManifest> = Vec::new();
+    let mut discovered_bundles_by_name: BTreeMap<String, Vec<PathBuf>> = BTreeMap::new();
 
     let mut flat_roots: Vec<(PathBuf, PathBuf, bool)> = Vec::new();
     if let Some(ref prefix) = discovery_roots.install_prefix {
@@ -752,7 +1405,7 @@ pub fn run_doctor_with_roots(
                     for path in files {
                         match load_component_manifest(&path, &owning_root, None, expected_uid) {
                             Ok(manifest) => {
-                                if !seen_services.insert(manifest.service_id.clone()) {
+                                if !seen_flat_services.insert(manifest.service_id.clone()) {
                                     continue;
                                 }
                                 components_scanned += 1;
@@ -766,15 +1419,26 @@ pub fn run_doctor_with_roots(
                                     ),
                                     fix_hint: None,
                                 });
-                                run_component_checks(
+                                let check_prefix = format!("component.{}", manifest.service_id);
+                                let check_env = ComponentCheckEnv {
                                     owo_home,
-                                    &discovery_roots.app_bundle_dirs,
+                                    app_bundle_dirs: &discovery_roots.app_bundle_dirs,
                                     socket_path,
-                                    &manifest,
+                                    check_prefix: &check_prefix,
                                     fix,
+                                };
+                                let inspector: &mut dyn HostInspector = match host.as_deref_mut() {
+                                    Some(h) => h.inspector,
+                                    None => &mut local_inspector,
+                                };
+                                run_component_checks(
+                                    &check_env,
+                                    &manifest,
+                                    inspector,
                                     &mut checked_dbs,
                                     &mut checks,
                                 );
+                                discovered_manifests.push(manifest);
                             }
                             Err(err) => {
                                 components_scanned += 1;
@@ -830,6 +1494,10 @@ pub fn run_doctor_with_roots(
             if !name.starts_with("OwO ") || !name.ends_with(".app") {
                 continue;
             }
+            discovered_bundles_by_name
+                .entry(name.to_owned())
+                .or_default()
+                .push(app_path.clone());
             if let Err(err) = verify_bundle_chain(&app_path, expected_uid) {
                 components_scanned += 1;
                 let (offending, fix_hint) = describe_bundle_error(&app_path, &err, Some(name));
@@ -870,12 +1538,17 @@ pub fn run_doctor_with_roots(
                 expected_uid,
             ) {
                 Ok(manifest) => {
-                    if !seen_services.insert(manifest.service_id.clone()) {
+                    if !seen_bundle_names.insert(name.to_owned()) {
                         continue;
                     }
                     components_scanned += 1;
+                    let check_prefix = if seen_flat_services.contains(&manifest.service_id) {
+                        format!("component.{}.bundle", manifest.service_id)
+                    } else {
+                        format!("component.{}", manifest.service_id)
+                    };
                     checks.push(DoctorCheckResult {
-                        id: format!("component.{}.manifest", manifest.service_id),
+                        id: format!("{check_prefix}.manifest"),
                         status: "ok".to_owned(),
                         target: Some(manifest_path.display().to_string()),
                         message: format!(
@@ -884,15 +1557,25 @@ pub fn run_doctor_with_roots(
                         ),
                         fix_hint: None,
                     });
-                    run_component_checks(
+                    let check_env = ComponentCheckEnv {
                         owo_home,
-                        &discovery_roots.app_bundle_dirs,
+                        app_bundle_dirs: &discovery_roots.app_bundle_dirs,
                         socket_path,
-                        &manifest,
+                        check_prefix: &check_prefix,
                         fix,
+                    };
+                    let inspector: &mut dyn HostInspector = match host.as_deref_mut() {
+                        Some(h) => h.inspector,
+                        None => &mut local_inspector,
+                    };
+                    run_component_checks(
+                        &check_env,
+                        &manifest,
+                        inspector,
                         &mut checked_dbs,
                         &mut checks,
                     );
+                    discovered_manifests.push(manifest);
                 }
                 Err(err) => {
                     components_scanned += 1;
@@ -957,9 +1640,66 @@ pub fn run_doctor_with_roots(
         check_or_migrate_legacy_owo_toml(legacy_path, socket_path, fix, &mut checks);
     }
 
-    // 6. Inspect supervised components via `service.health` (and with `--fix`, restart
-    //    `degraded`/`missing` ones via `service.start`, never racing `pending`).
-    check_or_fix_supervision(socket_path, fix, &mut checks);
+    // 6. Real `rpc.owod.handshake`, `rpc.owod.health`, supervision, and `tcc.<svc>.<perm>`
+    //    aggregation (never swallowing RPC failures).
+    let live_health = {
+        let inspector: &mut dyn HostInspector = match host.as_deref_mut() {
+            Some(h) => h.inspector,
+            None => &mut local_inspector,
+        };
+        check_or_fix_live_owod(socket_path, fix, inspector, &mut checks)
+    };
+
+    // 7. Host-scoped checks (`path.owo_shim`, `codesign.*`, full `launchd.*`, `process.duplicates.*`,
+    //    `version.alignment`).
+    if let Some(host) = host {
+        if host.home.is_some() || host.homebrew_prefix.is_some() {
+            check_or_fix_path_owo_shim(
+                owo_home,
+                host.home.as_deref(),
+                host.homebrew_prefix.as_deref(),
+                fix,
+                &mut checks,
+            );
+        }
+        if host.run_codesign {
+            check_codesign_and_team_alignment(
+                &install_prefix,
+                &discovered_manifests,
+                &discovered_bundles_by_name,
+                host.inspector,
+                &mut checks,
+            );
+        }
+        if let (Some(ref daemon_env), Some(ref mut launchctl)) =
+            (&host.daemon_env, &mut host.launchctl)
+        {
+            checks.extend(check_launch_agents_full(
+                daemon_env,
+                discovery_roots,
+                fix,
+                *launchctl,
+                host.check_launchd_loaded,
+            ));
+        }
+        check_processes_and_version_alignment(
+            owo_home,
+            &discovered_bundles_by_name,
+            live_health.as_ref(),
+            host.inspect_live_processes,
+            host.inspector,
+            &mut checks,
+        );
+    } else if !discovered_bundles_by_name.is_empty() || live_health.is_some() {
+        check_processes_and_version_alignment(
+            owo_home,
+            &discovered_bundles_by_name,
+            live_health.as_ref(),
+            false,
+            &mut local_inspector,
+            &mut checks,
+        );
+    }
 
     let mut report = DoctorReport {
         ok: true,
@@ -1141,24 +1881,93 @@ where
     checks
 }
 
-fn check_or_fix_supervision(
+fn check_or_fix_live_owod(
     socket_path: &Path,
     fix: bool,
+    inspector: &mut dyn HostInspector,
     checks: &mut Vec<DoctorCheckResult>,
-) {
+) -> Option<Map<String, Value>> {
     let socket_listening = checks
         .iter()
         .any(|c| c.id == "socket.owod" && c.status == "ok");
     if !socket_listening {
-        return;
+        return None;
     }
-    let Ok(mut health_rpc) = RpcClient::connect(socket_path, DOCTOR_HEALTH_RPC_TIMEOUT) else {
-        return;
+
+    let target_str = Some(socket_path.display().to_string());
+    let mut rpc = match RpcClient::connect(socket_path, DOCTOR_HEALTH_RPC_TIMEOUT) {
+        Ok(client) => {
+            checks.push(DoctorCheckResult {
+                id: "rpc.owod.handshake".to_owned(),
+                status: "ok".to_owned(),
+                target: target_str.clone(),
+                message: "completed owo-ctl v2 handshake with owod".to_owned(),
+                fix_hint: None,
+            });
+            client
+        }
+        Err(err) => {
+            checks.push(DoctorCheckResult {
+                id: "rpc.owod.handshake".to_owned(),
+                status: "failed".to_owned(),
+                target: target_str,
+                message: format!("owod.sock accepted connect but owo-ctl handshake failed: {err}"),
+                fix_hint: Some(
+                    "Restart owod via `owo daemon restart` and inspect owod logs".to_owned(),
+                ),
+            });
+            return None;
+        }
     };
-    let Ok(health) = health_rpc.call_raw("service.health", Map::new()) else {
-        return;
+
+    let health = match rpc.call_raw("service.health", Map::new()) {
+        Ok(map) => {
+            let ver = map
+                .get("version")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown");
+            let commit_suffix = map
+                .get("build_commit")
+                .and_then(Value::as_str)
+                .map(|c| format!(" ({c})"))
+                .unwrap_or_default();
+            let svc_count = map
+                .get("services")
+                .and_then(Value::as_array)
+                .map_or(0, Vec::len);
+            checks.push(DoctorCheckResult {
+                id: "rpc.owod.health".to_owned(),
+                status: "ok".to_owned(),
+                target: target_str,
+                message: format!(
+                    "owod healthy (v{ver}{commit_suffix}, {svc_count} registered service(s))"
+                ),
+                fix_hint: None,
+            });
+            map
+        }
+        Err(err) => {
+            checks.push(DoctorCheckResult {
+                id: "rpc.owod.health".to_owned(),
+                status: "failed".to_owned(),
+                target: target_str,
+                message: format!("owod service.health RPC failed: {err}"),
+                fix_hint: Some(
+                    "Restart owod via `owo daemon restart` and inspect owod logs".to_owned(),
+                ),
+            });
+            return None;
+        }
     };
-    drop(health_rpc);
+
+    // Query TCC permission projections on the health connection, then close `rpc` before opening
+    // dedicated sequential remediation connections (`tcc_rpc` / `start_rpc`).
+    let mut perm_query = Map::new();
+    perm_query.insert("key".to_owned(), Value::String("permissions".to_owned()));
+    let perm_state_res = rpc.call_raw("state.get", perm_query);
+    drop(rpc);
+
+    check_or_fix_tcc_permissions(perm_state_res, socket_path, fix, inspector, checks);
 
     let mut start_rpc: Option<RpcClient<UnixStream>> = None;
     let results = supervision_checks(&health, fix, |service_id| {
@@ -1179,6 +1988,1039 @@ fn check_or_fix_supervision(
         res.map(|_| ()).map_err(|err| err.to_string())
     });
     checks.extend(results);
+    Some(health)
+}
+
+#[derive(Debug, Clone)]
+struct ParsedPermissionItem {
+    service_id: String,
+    id: String,
+    label: String,
+    required: bool,
+    status: String,
+    settings_url: String,
+    requires_restart: bool,
+}
+
+fn check_or_fix_tcc_permissions(
+    perm_state_res: Result<Map<String, Value>, RpcError>,
+    socket_path: &Path,
+    fix: bool,
+    inspector: &mut dyn HostInspector,
+    checks: &mut Vec<DoctorCheckResult>,
+) {
+    let state_res = match perm_state_res {
+        Ok(res) => res,
+        Err(err) => {
+            checks.push(DoctorCheckResult {
+                id: "tcc.permissions.query".to_owned(),
+                status: "failed".to_owned(),
+                target: Some("state.get(key=permissions)".to_owned()),
+                message: format!("failed to query TCC permissions from owod StateTable: {err}"),
+                fix_hint: Some("Check owod health and rerun `owo doctor`".to_owned()),
+            });
+            return;
+        }
+    };
+
+    let Some(entries) = state_res.get("entries").and_then(Value::as_array) else {
+        return;
+    };
+    let mut items: Vec<ParsedPermissionItem> = Vec::new();
+    for entry in entries {
+        let Some(entry_obj) = entry.as_object() else {
+            continue;
+        };
+        let Some(service_id) = entry_obj.get("service_id").and_then(Value::as_str) else {
+            continue;
+        };
+        if !is_valid_service_id(service_id) {
+            continue;
+        }
+        let Some(payload) = entry_obj.get("payload").and_then(Value::as_object) else {
+            continue;
+        };
+        let Some(perm_items) = payload.get("items").and_then(Value::as_array) else {
+            continue;
+        };
+        for item in perm_items {
+            let Some(obj) = item.as_object() else {
+                continue;
+            };
+            let Some(id) = obj.get("id").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            let label = obj
+                .get("label")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(id)
+                .to_owned();
+            let required = obj.get("required").and_then(Value::as_bool).unwrap_or(true);
+            let status = obj
+                .get("status")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown")
+                .to_owned();
+            let settings_url = obj
+                .get("settings_url")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            let requires_restart = obj
+                .get("requires_restart")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            items.push(ParsedPermissionItem {
+                service_id: service_id.to_owned(),
+                id: id.to_owned(),
+                label,
+                required,
+                status,
+                settings_url,
+                requires_restart,
+            });
+        }
+    }
+    items.sort_by(|a, b| (&a.service_id, &a.id).cmp(&(&b.service_id, &b.id)));
+
+    let mut tcc_rpc: Option<RpcClient<UnixStream>> = None;
+
+    for item in items {
+        let check_id = format!(
+            "tcc.{}.{}",
+            item.service_id,
+            sanitize_check_token(&item.id)
+        );
+        let target = Some(format!("{}:{}", item.service_id, item.id));
+        if item.status == "granted" && !item.requires_restart {
+            checks.push(DoctorCheckResult {
+                id: check_id,
+                status: "ok".to_owned(),
+                target,
+                message: format!("{} permission is granted", item.label),
+                fix_hint: None,
+            });
+            continue;
+        }
+        if item.status == "granted" && item.requires_restart {
+            checks.push(DoctorCheckResult {
+                id: check_id,
+                status: "warn".to_owned(),
+                target,
+                message: format!(
+                    "{} permission is granted but '{}' requires restart to take effect",
+                    item.label, item.service_id
+                ),
+                fix_hint: Some(format!(
+                    "Restart '{}' (e.g. `owo component start {}` or `owo daemon install`)",
+                    item.service_id, item.service_id
+                )),
+            });
+            continue;
+        }
+
+        let fail_status = if item.required { "failed" } else { "warn" };
+        if !fix {
+            checks.push(DoctorCheckResult {
+                id: check_id,
+                status: fail_status.to_owned(),
+                target,
+                message: format!("{} permission status is '{}'", item.label, item.status),
+                fix_hint: Some(format!(
+                    "Run `owo doctor --fix` or `owo {} request_permission permission={}`",
+                    item.service_id, item.id
+                )),
+            });
+            continue;
+        }
+
+        // Sequentially invoke `<svc>.request_permission` via typed `ServiceCallParams`
+        // (`action: "request_permission"`, `arguments: {"permission": ..., "mode": "auto"}`),
+        // reconnecting if a previous call timed out or poisoned the stream.
+        let mut arguments = Map::new();
+        arguments.insert("permission".to_owned(), Value::String(item.id.clone()));
+        arguments.insert("mode".to_owned(), Value::String("auto".to_owned()));
+        let call = ServiceCallParams {
+            service_id: item.service_id.clone(),
+            action: "request_permission".to_owned(),
+            arguments,
+            timeout_ms: Some(15_000),
+            call_stack: Vec::new(),
+            deadline_unix_ms: None,
+            idempotency_key: None,
+            target_host: None,
+            approval_token: None,
+        };
+
+        if tcc_rpc.as_ref().is_some_and(RpcClient::is_poisoned) {
+            tcc_rpc = None;
+        }
+        let rpc_res = match tcc_rpc.as_mut() {
+            Some(c) => c.service_call(&call),
+            None => match RpcClient::connect(socket_path, DOCTOR_TCC_RPC_TIMEOUT) {
+                Ok(c) => {
+                    let client = tcc_rpc.insert(c);
+                    client.service_call(&call)
+                }
+                Err(err) => Err(err),
+            },
+        };
+        if rpc_res.is_err() && tcc_rpc.as_ref().is_some_and(RpcClient::is_poisoned) {
+            tcc_rpc = None;
+        }
+
+        let mut fallback_settings_url = item.settings_url.clone();
+        match rpc_res {
+            Ok(resp) => {
+                let inner = resp
+                    .get("result")
+                    .and_then(Value::as_object)
+                    .unwrap_or(&resp);
+                let new_status = inner.get("status").and_then(Value::as_str).unwrap_or("");
+                let action_taken = inner
+                    .get("action_taken")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let restart_needed = inner
+                    .get("requires_restart")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                if let Some(url) = inner
+                    .get("settings_url")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    fallback_settings_url = url.to_owned();
+                }
+
+                if new_status == "granted" && !restart_needed {
+                    checks.push(DoctorCheckResult {
+                        id: check_id,
+                        status: "fixed".to_owned(),
+                        target,
+                        message: format!(
+                            "granted {} permission via {}.request_permission",
+                            item.label, item.service_id
+                        ),
+                        fix_hint: None,
+                    });
+                    continue;
+                }
+                if matches!(
+                    action_taken,
+                    "already_granted" | "prompted" | "opened_settings"
+                ) || new_status == "granted"
+                {
+                    checks.push(DoctorCheckResult {
+                        id: check_id,
+                        status: "warn".to_owned(),
+                        target,
+                        message: format!(
+                            "requested {} permission via {}.request_permission (action='{}', status='{}'); approve in System Settings and rerun `owo doctor`",
+                            item.label,
+                            item.service_id,
+                            if action_taken.is_empty() { "requested" } else { action_taken },
+                            if new_status.is_empty() { item.status.as_str() } else { new_status }
+                        ),
+                        fix_hint: Some("Approve the macOS permission prompt or System Settings toggle, then rerun `owo doctor`".to_owned()),
+                    });
+                    continue;
+                }
+                // `returned_settings_url` / `rechecked` falls through to open validated `fallback_settings_url`.
+            }
+            Err(RpcError::Ctl(CtlError::Remote(ref remote)))
+                if matches!(
+                    remote.code,
+                    ErrorCode::MethodNotFound | ErrorCode::Unavailable
+                ) =>
+            {
+                // Service does not expose request_permission or is offline; fall back to validated settings_url.
+            }
+            Err(err) => {
+                // Surface unexpected RPC/transport errors rather than silently swallowing them;
+                // still fall back to System Settings only when a validated settings_url is present.
+                if fallback_settings_url.is_empty() {
+                    checks.push(DoctorCheckResult {
+                        id: check_id,
+                        status: fail_status.to_owned(),
+                        target,
+                        message: format!(
+                            "{}.request_permission failed ({err}) and no settings_url is available",
+                            item.service_id
+                        ),
+                        fix_hint: Some(
+                            "Grant permission in macOS System Settings -> Privacy & Security"
+                                .to_owned(),
+                        ),
+                    });
+                    continue;
+                }
+                if !is_valid_settings_url(&fallback_settings_url) {
+                    checks.push(DoctorCheckResult {
+                        id: check_id,
+                        status: "failed".to_owned(),
+                        target,
+                        message: format!(
+                            "{}.request_permission failed ({err}) and refused non-System-Settings URL '{}'",
+                            item.service_id, fallback_settings_url
+                        ),
+                        fix_hint: Some(
+                            "Grant permission manually in macOS System Settings -> Privacy & Security"
+                                .to_owned(),
+                        ),
+                    });
+                    continue;
+                }
+                match inspector.open_settings_url(&fallback_settings_url) {
+                    Ok(()) => checks.push(DoctorCheckResult {
+                        id: check_id,
+                        status: "warn".to_owned(),
+                        target,
+                        message: format!(
+                            "{}.request_permission failed ({err}); opened System Settings for {} permission",
+                            item.service_id, item.label
+                        ),
+                        fix_hint: Some(
+                            "Approve the toggle in System Settings, then rerun `owo doctor`"
+                                .to_owned(),
+                        ),
+                    }),
+                    Err(open_err) => checks.push(DoctorCheckResult {
+                        id: check_id,
+                        status: fail_status.to_owned(),
+                        target,
+                        message: format!(
+                            "{}.request_permission failed ({err}) and opening System Settings failed ({open_err})",
+                            item.service_id
+                        ),
+                        fix_hint: Some(format!(
+                            "Open '{}' manually and rerun `owo doctor`",
+                            fallback_settings_url
+                        )),
+                    }),
+                }
+                continue;
+            }
+        }
+
+        if fallback_settings_url.is_empty() {
+            checks.push(DoctorCheckResult {
+                id: check_id,
+                status: fail_status.to_owned(),
+                target,
+                message: format!(
+                    "{} permission is '{}' and service provided no settings_url",
+                    item.label, item.status
+                ),
+                fix_hint: Some(
+                    "Grant permission in macOS System Settings -> Privacy & Security".to_owned(),
+                ),
+            });
+            continue;
+        }
+        if !is_valid_settings_url(&fallback_settings_url) {
+            checks.push(DoctorCheckResult {
+                id: check_id,
+                status: "failed".to_owned(),
+                target,
+                message: format!(
+                    "refused non-System-Settings URL '{}' for {} permission",
+                    fallback_settings_url, item.label
+                ),
+                fix_hint: Some(
+                    "Grant permission manually in macOS System Settings -> Privacy & Security"
+                        .to_owned(),
+                ),
+            });
+            continue;
+        }
+        match inspector.open_settings_url(&fallback_settings_url) {
+            Ok(()) => checks.push(DoctorCheckResult {
+                id: check_id,
+                status: "warn".to_owned(),
+                target,
+                message: format!(
+                    "opened System Settings for {} permission; grant access and rerun `owo doctor`",
+                    item.label
+                ),
+                fix_hint: Some(
+                    "Approve the toggle in System Settings, then rerun `owo doctor`".to_owned(),
+                ),
+            }),
+            Err(err) => checks.push(DoctorCheckResult {
+                id: check_id,
+                status: fail_status.to_owned(),
+                target,
+                message: format!(
+                    "failed to open System Settings for {} permission: {err}",
+                    item.label
+                ),
+                fix_hint: Some(format!(
+                    "Open '{}' manually and rerun `owo doctor`",
+                    fallback_settings_url
+                )),
+            }),
+        }
+    }
+}
+
+fn sanitize_check_token(raw: &str) -> String {
+    raw.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+fn resolve_active_owo_cli_target(owo_home: &Path) -> Option<PathBuf> {
+    let current = owo_home.join("global").join("releases").join("current");
+    let canonical = current.join("bin").join("owo");
+    if canonical.is_file() {
+        return Some(canonical);
+    }
+    let legacy = current.join("owo");
+    if legacy.is_file() {
+        return Some(legacy);
+    }
+    None
+}
+
+fn is_writable_same_uid_dir(dir: &Path, expected_uid: u32) -> bool {
+    let Ok(Some(meta)) = check_not_symlink(dir) else {
+        return false;
+    };
+    if !meta.is_dir() {
+        return false;
+    }
+    let mode = meta.permissions().mode() & 0o7777;
+    meta.uid() == expected_uid && (mode & 0o200) != 0 && (mode & 0o002) == 0
+}
+
+fn is_homebrew_cellar_symlink(link_target: &Path) -> bool {
+    link_target.to_string_lossy().contains("Cellar/")
+}
+
+fn atomic_install_symlink(target: &Path, link_path: &Path) -> Result<(), RpcError> {
+    let parent = link_path.parent().ok_or_else(|| {
+        RpcError::InvalidArgument(format!("shim path '{}' has no parent", link_path.display()))
+    })?;
+    let seq = SHIM_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_name = format!(".owo-shim-{}-{seq}.tmp", std::process::id());
+    let tmp_link = parent.join(tmp_name);
+    let _ = fs::remove_file(&tmp_link);
+    symlink(target, &tmp_link).map_err(|err| {
+        io_err(
+            format!(
+                "create temporary symlink '{}' -> '{}'",
+                tmp_link.display(),
+                target.display()
+            ),
+            err,
+        )
+    })?;
+    if let Err(err) = fs::rename(&tmp_link, link_path) {
+        let _ = fs::remove_file(&tmp_link);
+        return Err(io_err(
+            format!("atomically install shim '{}'", link_path.display()),
+            err,
+        ));
+    }
+    if let Ok(dir) = File::open(parent) {
+        let _ = dir.sync_all();
+    }
+    Ok(())
+}
+
+fn check_or_fix_path_owo_shim(
+    owo_home: &Path,
+    home: Option<&Path>,
+    homebrew_prefix: Option<&Path>,
+    fix: bool,
+    checks: &mut Vec<DoctorCheckResult>,
+) {
+    let Some(expected_target) = resolve_active_owo_cli_target(owo_home) else {
+        checks.push(DoctorCheckResult {
+            id: "path.owo_shim".to_owned(),
+            status: "warn".to_owned(),
+            target: Some(
+                owo_home
+                    .join("global/releases/current/bin/owo")
+                    .display()
+                    .to_string(),
+            ),
+            message: "no active releases/current owo binary staged yet".to_owned(),
+            fix_hint: Some("Stage a release via `scripts/dev-swap.sh` or `owo update`, then run `owo doctor --fix`".to_owned()),
+        });
+        return;
+    };
+
+    let expected_uid = owo_ctl::transport::current_euid();
+    let mut candidate_dirs: Vec<(PathBuf, Option<PathBuf>)> = Vec::new();
+    if let Some(brew) = homebrew_prefix
+        .filter(|p| p.is_absolute() && reject_traversal(p, "HOMEBREW_PREFIX").is_ok())
+    {
+        let brew_bin = brew.join("bin");
+        if check_no_symlink_components_under(brew, &brew_bin).is_ok()
+            && is_writable_same_uid_dir(&brew_bin, expected_uid)
+        {
+            let brew_shim = brew_bin.join("owo");
+            // Never clobber a Homebrew Cellar-managed symlink (`../Cellar/...`).
+            let is_cellar = fs::symlink_metadata(&brew_shim)
+                .ok()
+                .filter(|m| m.file_type().is_symlink())
+                .and_then(|_| fs::read_link(&brew_shim).ok())
+                .is_some_and(|t| is_homebrew_cellar_symlink(&t));
+            if !is_cellar {
+                candidate_dirs.push((brew_bin, Some(brew.to_path_buf())));
+            }
+        }
+    }
+    if let Some(h) = home.filter(|p| p.is_absolute() && reject_traversal(p, "HOME").is_ok()) {
+        candidate_dirs.push((h.join(".local").join("bin"), Some(h.to_path_buf())));
+    }
+
+    // Check highest-precedence candidate first so a stale higher-precedence shim is never masked
+    // by a healthy lower-precedence shim.
+    for (dir, _) in &candidate_dirs {
+        let shim = dir.join("owo");
+        if let Ok(meta) = fs::symlink_metadata(&shim) {
+            if meta.file_type().is_symlink() {
+                if let Ok(link_target) = fs::read_link(&shim) {
+                    if link_target == expected_target {
+                        checks.push(DoctorCheckResult {
+                            id: "path.owo_shim".to_owned(),
+                            status: "ok".to_owned(),
+                            target: Some(shim.display().to_string()),
+                            message: format!(
+                                "owo PATH shim points to '{}'",
+                                expected_target.display()
+                            ),
+                            fix_hint: None,
+                        });
+                        return;
+                    }
+                    // Higher-precedence stale symlink exists: break so we repair this exact slot.
+                    break;
+                }
+            } else {
+                // Non-symlink regular file at higher-precedence slot: break so refusal fires.
+                break;
+            }
+        }
+    }
+
+    let Some((dest_dir, anchor_root)) = candidate_dirs.first() else {
+        checks.push(DoctorCheckResult {
+            id: "path.owo_shim".to_owned(),
+            status: "warn".to_owned(),
+            target: None,
+            message: "no writable PATH shim directory available (HOME and HOMEBREW_PREFIX unavailable)".to_owned(),
+            fix_hint: Some("Set HOME or add $OWO_HOME/global/releases/current/bin to PATH".to_owned()),
+        });
+        return;
+    };
+    let shim_path = dest_dir.join("owo");
+
+    // Refuse to overwrite a non-symlink regular file or directory at the shim path.
+    if let Ok(meta) = fs::symlink_metadata(&shim_path) {
+        if !meta.file_type().is_symlink() {
+            checks.push(DoctorCheckResult {
+                id: "path.owo_shim".to_owned(),
+                status: "failed".to_owned(),
+                target: Some(shim_path.display().to_string()),
+                message: "refusing to overwrite non-symlink file at owo PATH shim location"
+                    .to_owned(),
+                fix_hint: Some(format!(
+                    "Remove or move '{}' manually, then rerun `owo doctor --fix`",
+                    shim_path.display()
+                )),
+            });
+            return;
+        }
+    }
+
+    if !fix {
+        checks.push(DoctorCheckResult {
+            id: "path.owo_shim".to_owned(),
+            status: "failed".to_owned(),
+            target: Some(shim_path.display().to_string()),
+            message: format!(
+                "owo PATH shim missing or stale (expected symlink -> '{}')",
+                expected_target.display()
+            ),
+            fix_hint: Some("Run `owo doctor --fix` to install the atomic owo PATH shim".to_owned()),
+        });
+        return;
+    }
+
+    if let Some(root) = anchor_root {
+        if dest_dir.starts_with(root) {
+            if let Err(err) = check_no_symlink_components_under(root, dest_dir) {
+                checks.push(DoctorCheckResult {
+                    id: "path.owo_shim".to_owned(),
+                    status: "failed".to_owned(),
+                    target: Some(dest_dir.display().to_string()),
+                    message: format!("refused symlink component in PATH shim parent: {err}"),
+                    fix_hint: Some(
+                        "Replace symlinked PATH shim directory with a real directory".to_owned(),
+                    ),
+                });
+                return;
+            }
+        }
+    }
+    if let Err(err) = ensure_external_dir(dest_dir) {
+        checks.push(DoctorCheckResult {
+            id: "path.owo_shim".to_owned(),
+            status: "failed".to_owned(),
+            target: Some(dest_dir.display().to_string()),
+            message: format!("failed to create PATH shim directory: {err}"),
+            fix_hint: Some(format!(
+                "mkdir -p '{}' and rerun `owo doctor --fix`",
+                dest_dir.display()
+            )),
+        });
+        return;
+    }
+    match atomic_install_symlink(&expected_target, &shim_path) {
+        Ok(()) => checks.push(DoctorCheckResult {
+            id: "path.owo_shim".to_owned(),
+            status: "fixed".to_owned(),
+            target: Some(shim_path.display().to_string()),
+            message: format!(
+                "installed atomic owo PATH shim -> '{}'",
+                expected_target.display()
+            ),
+            fix_hint: None,
+        }),
+        Err(err) => checks.push(DoctorCheckResult {
+            id: "path.owo_shim".to_owned(),
+            status: "failed".to_owned(),
+            target: Some(shim_path.display().to_string()),
+            message: format!("failed to install owo PATH shim: {err}"),
+            fix_hint: Some(format!(
+                "ln -sf '{}' '{}'",
+                expected_target.display(),
+                shim_path.display()
+            )),
+        }),
+    }
+}
+
+fn check_codesign_and_team_alignment(
+    install_prefix: &Path,
+    manifests: &[ComponentManifest],
+    discovered_bundles: &BTreeMap<String, Vec<PathBuf>>,
+    inspector: &mut dyn HostInspector,
+    checks: &mut Vec<DoctorCheckResult>,
+) {
+    let mut targets: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut maybe_add_bin = |p: PathBuf| {
+        if let Ok(meta) = fs::metadata(&p) {
+            if meta.is_file() {
+                targets.insert(p);
+            }
+        }
+    };
+    for rel in ["bin/owo", "bin/owod", "owo", "owod"] {
+        maybe_add_bin(install_prefix.join(rel));
+    }
+    for manifest in manifests {
+        if let Some(bin) = manifest.resolved_daemon_bin() {
+            maybe_add_bin(bin);
+        }
+    }
+    for paths in discovered_bundles.values() {
+        for app_path in paths {
+            if matches!(check_not_symlink(app_path), Ok(Some(ref m)) if m.is_dir()) {
+                targets.insert(app_path.clone());
+            }
+        }
+    }
+
+    if targets.is_empty() {
+        return;
+    }
+
+    let mut teams: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut missing_team: Vec<String> = Vec::new();
+    let mut seen_check_ids: BTreeMap<String, usize> = BTreeMap::new();
+
+    for target in &targets {
+        let label = target
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("binary");
+        let base_id = format!("codesign.{}", sanitize_check_token(label));
+        let count = seen_check_ids.entry(base_id.clone()).or_insert(0);
+        *count += 1;
+        let check_id = if *count == 1 {
+            base_id
+        } else {
+            format!("{base_id}.{count}")
+        };
+        let target_str = Some(target.display().to_string());
+
+        match inspector.inspect_codesign(target) {
+            Err(err) => {
+                missing_team.push(label.to_owned());
+                checks.push(DoctorCheckResult {
+                    id: check_id,
+                    status: "failed".to_owned(),
+                    target: target_str,
+                    message: format!("codesign inspection failed: {err}"),
+                    fix_hint: Some("Re-sign via `scripts/codesign-owo.sh`".to_owned()),
+                });
+            }
+            Ok(info) => {
+                if let Some(ref tid) = info.team_id {
+                    teams.entry(tid.clone()).or_default().push(label.to_owned());
+                } else {
+                    missing_team.push(label.to_owned());
+                }
+
+                let mut problems = Vec::new();
+                if !info.valid {
+                    problems.push(format!("invalid signature ({})", info.detail));
+                }
+                if info.is_adhoc || info.team_id.is_none() {
+                    problems.push("ad-hoc or missing Apple Team ID breaks TCC/Keychain stability".to_owned());
+                }
+                if !info.hardened_runtime {
+                    problems.push("missing Hardened Runtime flag".to_owned());
+                }
+                match info.designated_requirement.as_deref() {
+                    Some(dr) => {
+                        if dr.contains("cdhash") {
+                            problems.push("Designated Requirement uses fragile cdhash".to_owned());
+                        }
+                        if !dr.contains("identifier") || !dr.contains("subject.OU") {
+                            problems.push(
+                                "Designated Requirement missing stable identifier + subject.OU"
+                                    .to_owned(),
+                            );
+                        }
+                    }
+                    None => problems.push("missing Designated Requirement".to_owned()),
+                }
+
+                if problems.is_empty() {
+                    checks.push(DoctorCheckResult {
+                        id: check_id,
+                        status: "ok".to_owned(),
+                        target: target_str,
+                        message: format!(
+                            "valid Apple signature (id={}, team={}, hardened runtime + stable DR)",
+                            info.identifier.as_deref().unwrap_or("unknown"),
+                            info.team_id.as_deref().unwrap_or("none")
+                        ),
+                        fix_hint: None,
+                    });
+                } else {
+                    checks.push(DoctorCheckResult {
+                        id: check_id,
+                        status: "failed".to_owned(),
+                        target: target_str,
+                        message: problems.join("; "),
+                        fix_hint: Some(
+                            "Re-sign all OwO binaries and .app bundles via `scripts/codesign-owo.sh`"
+                                .to_owned(),
+                        ),
+                    });
+                }
+            }
+        }
+    }
+
+    if teams.len() == 1 && missing_team.is_empty() {
+        let team = teams.keys().next().map_or("unknown", String::as_str);
+        checks.push(DoctorCheckResult {
+            id: "codesign.team_alignment".to_owned(),
+            status: "ok".to_owned(),
+            target: None,
+            message: format!(
+                "all {} binary/bundle artifact(s) share Apple Team ID '{team}'",
+                targets.len()
+            ),
+            fix_hint: None,
+        });
+    } else {
+        let mut detail_parts = Vec::new();
+        for (tid, items) in &teams {
+            detail_parts.push(format!("{tid}=[{}]", items.join(", ")));
+        }
+        if !missing_team.is_empty() {
+            detail_parts.push(format!("missing_team=[{}]", missing_team.join(", ")));
+        }
+        checks.push(DoctorCheckResult {
+            id: "codesign.team_alignment".to_owned(),
+            status: "failed".to_owned(),
+            target: None,
+            message: format!(
+                "code-signing Team ID mismatch across OwO artifacts: {}",
+                detail_parts.join("; ")
+            ),
+            fix_hint: Some(
+                "Re-sign all OwO binaries and .app bundles with one Apple Team ID via `scripts/codesign-owo.sh`"
+                    .to_owned(),
+            ),
+        });
+    }
+}
+
+fn check_processes_and_version_alignment(
+    owo_home: &Path,
+    discovered_bundles: &BTreeMap<String, Vec<PathBuf>>,
+    live_health: Option<&Map<String, Value>>,
+    inspect_live_processes: bool,
+    inspector: &mut dyn HostInspector,
+    checks: &mut Vec<DoctorCheckResult>,
+) {
+    let mut alignment_issues = 0usize;
+
+    // 1. Live process duplicate + stale-release PID checks.
+    if inspect_live_processes {
+        match inspector.list_processes() {
+            Err(err) => {
+                checks.push(DoctorCheckResult {
+                    id: "process.duplicates".to_owned(),
+                    status: "warn".to_owned(),
+                    target: None,
+                    message: format!("failed to inspect running processes: {err}"),
+                    fix_hint: Some("Check `ps` access and rerun `owo doctor`".to_owned()),
+                });
+            }
+            Ok(procs) => {
+                let mut by_name: BTreeMap<String, Vec<&RunningProcess>> = BTreeMap::new();
+                for proc_rec in &procs {
+                    let Some(base) = proc_rec.executable.file_name().and_then(|n| n.to_str())
+                    else {
+                        continue;
+                    };
+                    if KNOWN_OWO_PROCESS_NAMES.contains(&base) {
+                        by_name.entry(base.to_owned()).or_default().push(proc_rec);
+                    }
+                }
+
+                let mut dupes_found = false;
+                for (name, list) in &by_name {
+                    if list.len() > 1 {
+                        dupes_found = true;
+                        let pids: Vec<String> = list
+                            .iter()
+                            .map(|p| format!("{} ({})", p.pid, p.executable.display()))
+                            .collect();
+                        checks.push(DoctorCheckResult {
+                            id: format!("process.duplicates.{}", sanitize_check_token(name)),
+                            status: "failed".to_owned(),
+                            target: Some(name.clone()),
+                            message: format!(
+                                "detected {} concurrent '{}' processes: {}",
+                                list.len(),
+                                name,
+                                pids.join(", ")
+                            ),
+                            fix_hint: Some(
+                                "Run `owo daemon stop && owo daemon install` to eliminate duplicate daemons"
+                                    .to_owned(),
+                            ),
+                        });
+                    }
+                }
+                if !dupes_found {
+                    checks.push(DoctorCheckResult {
+                        id: "process.duplicates".to_owned(),
+                        status: "ok".to_owned(),
+                        target: None,
+                        message: "no duplicate OwO daemon processes running".to_owned(),
+                        fix_hint: None,
+                    });
+                }
+
+                // Stale release PID detection against `$OWO_HOME/global/releases/current`.
+                let releases_dir = owo_home.join("global").join("releases");
+                let current_link = releases_dir.join("current");
+                if let Ok(active_target) = fs::read_link(&current_link) {
+                    let active_dir = if active_target.is_absolute() {
+                        active_target
+                    } else {
+                        releases_dir.join(active_target)
+                    };
+                    let active_rev = active_dir
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .map(ToOwned::to_owned);
+                    let canonical_releases = fs::canonicalize(&releases_dir).unwrap_or(releases_dir);
+                    if let Some(active_rev) = active_rev {
+                        for (name, list) in &by_name {
+                            for proc_rec in list {
+                                let proc_rel = proc_rec
+                                    .executable
+                                    .strip_prefix(&canonical_releases)
+                                    .or_else(|_| {
+                                        proc_rec
+                                            .executable
+                                            .strip_prefix(owo_home.join("global/releases"))
+                                    });
+                                if let Ok(rel_tail) = proc_rel {
+                                    if let Some(Component::Normal(rev_os)) =
+                                        rel_tail.components().next()
+                                    {
+                                        let rev = rev_os.to_string_lossy();
+                                        if rev != "current" && rev != active_rev {
+                                            alignment_issues += 1;
+                                            checks.push(DoctorCheckResult {
+                                                id: format!(
+                                                    "version.alignment.stale_pid.{}",
+                                                    sanitize_check_token(name)
+                                                ),
+                                                status: "failed".to_owned(),
+                                                target: Some(
+                                                    proc_rec.executable.display().to_string(),
+                                                ),
+                                                message: format!(
+                                                    "PID {} ('{}') is running stale release '{}' while current is '{}'",
+                                                    proc_rec.pid, name, rev, active_rev
+                                                ),
+                                                fix_hint: Some(
+                                                    "Restart daemons via `owo daemon restart` or `owo daemon install`"
+                                                        .to_owned(),
+                                                ),
+                                            });
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Dual `/Applications` vs `~/Applications` (or multi-dir) bundle detection.
+    for (bundle_name, paths) in discovered_bundles {
+        if paths.len() > 1 {
+            alignment_issues += 1;
+            let mut rendered = Vec::with_capacity(paths.len());
+            for p in paths {
+                let ver = inspector
+                    .read_bundle_version(p)
+                    .ok()
+                    .flatten()
+                    .map(|v| format!(" (v{v})"))
+                    .unwrap_or_default();
+                rendered.push(format!("{}{ver}", p.display()));
+            }
+            checks.push(DoctorCheckResult {
+                id: format!(
+                    "version.alignment.dual_bundle.{}",
+                    sanitize_check_token(bundle_name)
+                ),
+                status: "failed".to_owned(),
+                target: Some(bundle_name.clone()),
+                message: format!(
+                    "duplicate '{}' bundles found across app directories: {}",
+                    bundle_name,
+                    rendered.join(", ")
+                ),
+                fix_hint: Some(format!(
+                    "Remove the duplicate '{}' copy (keep one canonical /Applications bundle)",
+                    bundle_name
+                )),
+            });
+        }
+    }
+
+    // 3. Live `service.health` version and `build_commit` alignment.
+    if let Some(health) = live_health {
+        let mut commits: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let mut versions: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        if let Some(v) = health.get("version").and_then(Value::as_str) {
+            versions.entry(v.to_owned()).or_default().push("owod".to_owned());
+        }
+        if let Some(c) = health.get("build_commit").and_then(Value::as_str) {
+            commits.entry(c.to_owned()).or_default().push("owod".to_owned());
+        }
+        if let Some(cli_commit) = owo_ctl::compiled_build_commit() {
+            commits
+                .entry(cli_commit.to_owned())
+                .or_default()
+                .push("owo".to_owned());
+        }
+        if let Some(services) = health.get("services").and_then(Value::as_array) {
+            for svc in services {
+                let Some(obj) = svc.as_object() else {
+                    continue;
+                };
+                if !obj.get("online").and_then(Value::as_bool).unwrap_or(false) {
+                    continue;
+                }
+                let sid = obj
+                    .get("service_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown");
+                // Only align core workspace services; companion repos (`speak`, `macros`, `harness`)
+                // and third-party plugins carry independent repo versions and commits.
+                if !CORE_ALIGNMENT_SERVICE_IDS.contains(&sid) {
+                    continue;
+                }
+                if let Some(v) = obj.get("version").and_then(Value::as_str) {
+                    if !v.is_empty() {
+                        versions.entry(v.to_owned()).or_default().push(sid.to_owned());
+                    }
+                }
+                if let Some(c) = obj.get("build_commit").and_then(Value::as_str) {
+                    if !c.is_empty() {
+                        commits.entry(c.to_owned()).or_default().push(sid.to_owned());
+                    }
+                }
+            }
+        }
+        if commits.len() > 1 || versions.len() > 1 {
+            alignment_issues += 1;
+            let mut parts = Vec::new();
+            if commits.len() > 1 {
+                let list: Vec<String> = commits
+                    .iter()
+                    .map(|(c, svcs)| format!("{c}=[{}]", svcs.join(",")))
+                    .collect();
+                parts.push(format!("build_commit skew: {}", list.join("; ")));
+            }
+            if versions.len() > 1 {
+                let list: Vec<String> = versions
+                    .iter()
+                    .map(|(v, svcs)| format!("{v}=[{}]", svcs.join(",")))
+                    .collect();
+                parts.push(format!("version skew: {}", list.join("; ")));
+            }
+            checks.push(DoctorCheckResult {
+                id: "version.alignment.commits".to_owned(),
+                status: "failed".to_owned(),
+                target: None,
+                message: parts.join(" | "),
+                fix_hint: Some(
+                    "Run `scripts/dev-swap.sh` or `owo daemon install` to align all running daemons"
+                        .to_owned(),
+                ),
+            });
+        }
+    }
+
+    if alignment_issues == 0 {
+        checks.push(DoctorCheckResult {
+            id: "version.alignment".to_owned(),
+            status: "ok".to_owned(),
+            target: None,
+            message: "installed bundles and running services are version-aligned".to_owned(),
+            fix_hint: None,
+        });
+    }
 }
 
 /// Validates and (when `fix = true`) migrates a legacy v1 `~/.config/owo/owo.toml` file into
@@ -1708,17 +3550,60 @@ pub fn run_doctor_cli<W: Write>(args: &[String], stdout: &mut W) -> Result<(), R
     }
     let owo_home = resolve_owo_home()?;
     let socket_path = resolve_socket_path()?;
-    let mut report = run_doctor_with_options(
-        &owo_home,
-        &socket_path,
-        DoctorOptions {
-            fix,
-            strict,
-            prefix: None,
-        },
-    )?;
-    // LaunchAgents are checked only here so library callers and tests never touch the live dir.
-    report.push_checks(crate::daemon_cmd::check_system_launch_agent_paths(fix));
+    let launchctl_allowed =
+        check_launchctl_env(std::env::var_os(OWO_LAUNCHCTL_ENV).as_deref()).is_ok();
+    let check_shim = launchctl_allowed || resolve_active_owo_cli_target(&owo_home).is_some();
+    let home = if check_shim {
+        std::env::var_os("HOME")
+            .filter(|h| !h.is_empty())
+            .map(PathBuf::from)
+            .filter(|p| reject_traversal(p, "HOME").is_ok())
+    } else {
+        None
+    };
+    // Never let `OWO_LAUNCHCTL=forbid` sandboxes mutate a live `HOMEBREW_PREFIX` outside `HOME`.
+    let homebrew_prefix = if check_shim {
+        std::env::var_os("HOMEBREW_PREFIX")
+            .filter(|h| !h.is_empty())
+            .map(PathBuf::from)
+            .filter(|p| {
+                reject_traversal(p, "HOMEBREW_PREFIX").is_ok()
+                    && (launchctl_allowed
+                        || home.as_deref().is_some_and(|h| p.starts_with(h)))
+            })
+    } else {
+        None
+    };
+    let (daemon_env, daemon_env_err) = match DaemonEnv::from_system_env() {
+        Ok(env) => (
+            (launchctl_allowed || env.plist_dir.exists()).then_some(env),
+            None,
+        ),
+        Err(err) => (None, launchctl_allowed.then(|| err.to_string())),
+    };
+    let discovery_roots = default_manifest_discovery_roots(&owo_home, None)?;
+    let mut launchctl = SystemLaunchctlRunner;
+    let mut inspector = SystemHostInspector::new(owo_home, socket_path.clone());
+    let mut host = DoctorHostContext {
+        home,
+        homebrew_prefix,
+        daemon_env,
+        launchctl: Some(&mut launchctl),
+        check_launchd_loaded: launchctl_allowed,
+        inspect_live_processes: launchctl_allowed,
+        run_codesign: launchctl_allowed,
+        inspector: &mut inspector,
+    };
+    let mut report = run_doctor_with_host(&discovery_roots, &socket_path, fix, strict, &mut host)?;
+    if let Some(err) = daemon_env_err {
+        report.push_checks(vec![DoctorCheckResult {
+            id: "launchd.env".to_owned(),
+            status: "warn".to_owned(),
+            target: None,
+            message: format!("could not resolve the LaunchAgent environment: {err}"),
+            fix_hint: Some("Check HOME and OWO_HOME, then rerun `owo doctor`".to_owned()),
+        }]);
+    }
     write_pretty_json(stdout, &report.to_json_value())?;
     if !report.ok {
         if report.failed_count > 0 {
@@ -2086,13 +3971,54 @@ fn load_component_manifest(
         .get("on_demand")
         .and_then(Value::as_bool)
         .unwrap_or(false);
+    let mut launch_associated_bundle_identifiers = Vec::new();
+    if let Some(assoc_val) = launch_obj.get("associated_bundle_identifiers") {
+        let Some(arr) = assoc_val.as_array() else {
+            return Err(RpcError::InvalidArgument(format!(
+                "component manifest '{}' field 'launch.associated_bundle_identifiers' must be an array",
+                path.display()
+            )));
+        };
+        if arr.len() > 16 {
+            return Err(RpcError::InvalidArgument(format!(
+                "component manifest '{}' exceeds 16 launch.associated_bundle_identifiers entries",
+                path.display()
+            )));
+        }
+        let mut seen_assoc = BTreeSet::new();
+        for item in arr {
+            let Some(bundle_id) = item.as_str() else {
+                return Err(RpcError::InvalidArgument(format!(
+                    "component manifest '{}' launch.associated_bundle_identifiers entries must be strings",
+                    path.display()
+                )));
+            };
+            let bb = bundle_id.as_bytes();
+            if bb.len() < 2
+                || bb.len() > 128
+                || !bb[0].is_ascii_alphanumeric()
+                || bundle_id.contains("..")
+                || !bb
+                    .iter()
+                    .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+            {
+                return Err(RpcError::InvalidArgument(format!(
+                    "component manifest '{}' has invalid associated_bundle_identifier '{bundle_id}'",
+                    path.display()
+                )));
+            }
+            if seen_assoc.insert(bundle_id.to_owned()) {
+                launch_associated_bundle_identifiers.push(bundle_id.to_owned());
+            }
+        }
+    }
     let top_bundle = parse_optional_bundle_name(obj.get("bundle_name"), "bundle_name", path)?;
     let launch_bundle =
         parse_optional_bundle_name(launch_obj.get("bundle_name"), "launch.bundle_name", path)?;
     let bundle_name = top_bundle.or(launch_bundle);
 
     let sqlite_dbs = parse_storage_sqlite_dbs(&obj, path)?;
-    let (doctor_bin_rel, doctor_checks) = parse_doctor_section(&obj, path)?;
+    let parsed_doc = parse_doctor_section(&obj, path)?;
 
     Ok(ComponentManifest {
         service_id,
@@ -2109,10 +4035,13 @@ fn load_component_manifest(
         launch_keep_alive,
         launch_run_at_load,
         launch_on_demand,
+        launch_associated_bundle_identifiers,
         bundle_name,
         sqlite_dbs,
-        doctor_bin_rel,
-        doctor_checks,
+        doctor_bin_rel: parsed_doc.bin_rel,
+        doctor_args: parsed_doc.args,
+        doctor_supports_fix: parsed_doc.supports_fix,
+        doctor_checks: parsed_doc.checks,
     })
 }
 
@@ -2200,12 +4129,20 @@ fn parse_storage_sqlite_dbs(
     Ok(out)
 }
 
+#[derive(Default)]
+struct ParsedDoctorSection {
+    bin_rel: Option<String>,
+    args: Vec<String>,
+    supports_fix: bool,
+    checks: Vec<ComponentDoctorCheckSpec>,
+}
+
 fn parse_doctor_section(
     obj: &Map<String, Value>,
     path: &Path,
-) -> Result<(Option<String>, Vec<ComponentDoctorCheckSpec>), RpcError> {
+) -> Result<ParsedDoctorSection, RpcError> {
     let Some(doc_val) = obj.get("doctor") else {
-        return Ok((None, Vec::new()));
+        return Ok(ParsedDoctorSection::default());
     };
     let Some(doc_obj) = doc_val.as_object() else {
         return Err(RpcError::InvalidArgument(format!(
@@ -2226,6 +4163,49 @@ fn parse_doctor_section(
             )));
         }
     };
+    let mut doctor_args = Vec::new();
+    if let Some(args_val) = doc_obj.get("args") {
+        let Some(arr) = args_val.as_array() else {
+            return Err(RpcError::InvalidArgument(format!(
+                "manifest '{}' field 'doctor.args' must be an array",
+                path.display()
+            )));
+        };
+        if arr.len() > 16 {
+            return Err(RpcError::InvalidArgument(format!(
+                "manifest '{}' exceeds 16 doctor.args entries",
+                path.display()
+            )));
+        }
+        for item in arr {
+            let Some(arg) = item.as_str() else {
+                return Err(RpcError::InvalidArgument(format!(
+                    "manifest '{}' doctor.args entries must be strings",
+                    path.display()
+                )));
+            };
+            let lower = arg.to_ascii_lowercase();
+            if arg.is_empty()
+                || arg.len() > 256
+                || arg.contains('\0')
+                || arg == ".."
+                || arg.contains("../")
+                || arg.contains("/..")
+                || lower.contains("http://")
+                || lower.contains("https://")
+            {
+                return Err(RpcError::InvalidArgument(format!(
+                    "manifest '{}' has invalid doctor.args entry '{arg}'",
+                    path.display()
+                )));
+            }
+            doctor_args.push(arg.to_owned());
+        }
+    }
+    let supports_fix = doc_obj
+        .get("supports_fix")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
 
     let mut checks = Vec::new();
     if let Some(checks_val) = doc_obj.get("checks") {
@@ -2303,7 +4283,12 @@ fn parse_doctor_section(
         }
     }
 
-    Ok((bin_rel, checks))
+    Ok(ParsedDoctorSection {
+        bin_rel,
+        args: doctor_args,
+        supports_fix,
+        checks,
+    })
 }
 
 fn check_or_fix_dir_0700(
@@ -2845,20 +4830,31 @@ fn check_path_exists_probe(
     }
 }
 
-fn run_component_checks(
-    owo_home: &Path,
-    app_bundle_dirs: &[PathBuf],
-    socket_path: &Path,
-    manifest: &ComponentManifest,
+struct ComponentCheckEnv<'a> {
+    owo_home: &'a Path,
+    app_bundle_dirs: &'a [PathBuf],
+    socket_path: &'a Path,
+    check_prefix: &'a str,
     fix: bool,
+}
+
+fn run_component_checks(
+    env: &ComponentCheckEnv<'_>,
+    manifest: &ComponentManifest,
+    inspector: &mut dyn HostInspector,
     checked_dbs: &mut BTreeSet<PathBuf>,
     checks: &mut Vec<DoctorCheckResult>,
 ) {
+    let owo_home = env.owo_home;
+    let app_bundle_dirs = env.app_bundle_dirs;
+    let socket_path = env.socket_path;
+    let check_prefix = env.check_prefix;
+    let fix = env.fix;
     let base_dir = match resolve_component_data_dir(owo_home, &manifest.service_id) {
         Ok(dir) => dir,
         Err(err) => {
             checks.push(DoctorCheckResult {
-                id: format!("component.{}.data_dir", manifest.service_id),
+                id: format!("{check_prefix}.data_dir"),
                 status: "failed".to_owned(),
                 target: None,
                 message: format!("failed to resolve component data dir: {err}"),
@@ -2870,7 +4866,7 @@ fn run_component_checks(
 
     for db in &manifest.sqlite_dbs {
         let db_path = base_dir.join(&db.rel_path);
-        let db_id = format!("component.{}.db.{}", manifest.service_id, db.name);
+        let db_id = format!("{check_prefix}.db.{}", db.name);
         if let Err(err) = check_no_symlink_components_under(owo_home, &db_path) {
             checks.push(DoctorCheckResult {
                 id: db_id,
@@ -2885,8 +4881,9 @@ fn run_component_checks(
         }
         match check_not_symlink(&db_path) {
             Ok(Some(_)) => {
-                checked_dbs.insert(db_path.clone());
-                check_or_fix_sqlite_db(&db_id, owo_home, &db_path, fix, checks);
+                if checked_dbs.insert(db_path.clone()) {
+                    check_or_fix_sqlite_db(&db_id, owo_home, &db_path, fix, checks);
+                }
             }
             Ok(None) => {}
             Err(err) => checks.push(DoctorCheckResult {
@@ -2900,7 +4897,7 @@ fn run_component_checks(
     }
 
     for probe in &manifest.doctor_checks {
-        let check_id = format!("component.{}.probe.{}", manifest.service_id, probe.id);
+        let check_id = format!("{check_prefix}.probe.{}", probe.id);
         match probe.kind.as_str() {
             "path_exists" => {
                 checks.push(check_path_exists_probe(
@@ -3027,16 +5024,242 @@ fn run_component_checks(
                     fix_hint: probe.fix_hint.clone(),
                 });
             }
-            _ => {
+            "command" => {
+                checks.push(run_command_doctor_probe(
+                    check_id,
+                    owo_home,
+                    manifest,
+                    probe,
+                    fix,
+                    inspector,
+                ));
+            }
+            other => {
                 checks.push(DoctorCheckResult {
                     id: check_id,
                     status: "warn".to_owned(),
                     target: manifest.doctor_bin_rel.clone(),
-                    message: "external command doctor probe skipped in offline mode".to_owned(),
+                    message: format!("unsupported doctor probe kind '{other}'"),
                     fix_hint: probe.fix_hint.clone(),
                 });
             }
         }
+    }
+}
+
+fn resolve_command_probe_root(owo_home: &Path, owning_root: &Path) -> Result<PathBuf, RpcError> {
+    let releases_dir = owo_home.join("global").join("releases");
+    let current_link = releases_dir.join("current");
+    if owning_root == current_link {
+        if let Ok(meta) = fs::symlink_metadata(&current_link) {
+            if meta.file_type().is_symlink() {
+                let target = fs::read_link(&current_link).map_err(|err| {
+                    io_err(format!("read_link '{}'", current_link.display()), err)
+                })?;
+                reject_traversal(&target, "releases/current")?;
+                let resolved = if target.is_absolute() {
+                    target
+                } else {
+                    releases_dir.join(target)
+                };
+                reject_traversal(&resolved, "releases/current")?;
+                if !resolved.starts_with(&releases_dir) {
+                    return Err(RpcError::Protocol(format!(
+                        "releases/current target '{}' escapes '{}'",
+                        resolved.display(),
+                        releases_dir.display()
+                    )));
+                }
+                return Ok(resolved);
+            }
+        }
+    }
+    Ok(owning_root.to_path_buf())
+}
+
+fn format_command_probe_outcome(
+    check_id: String,
+    target_str: Option<String>,
+    out: &CommandProbeOutput,
+    success_status: &'static str,
+    phase_label: &str,
+    fix_hint: Option<String>,
+) -> DoctorCheckResult {
+    if out.timed_out {
+        return DoctorCheckResult {
+            id: check_id,
+            status: "failed".to_owned(),
+            target: target_str,
+            message: format!(
+                "{phase_label} timed out after {}s",
+                DOCTOR_COMMAND_PROBE_TIMEOUT.as_secs()
+            ),
+            fix_hint,
+        };
+    }
+    if out.exit_code == Some(0) {
+        let fallback = if success_status == "fixed" {
+            "command doctor probe repaired issue"
+        } else {
+            "command doctor probe passed"
+        };
+        return DoctorCheckResult {
+            id: check_id,
+            status: success_status.to_owned(),
+            target: target_str,
+            message: summarize_probe_output(out, fallback),
+            fix_hint: None,
+        };
+    }
+    let fallback = format!(
+        "{phase_label} exited {}",
+        out.exit_code.unwrap_or(1)
+    );
+    DoctorCheckResult {
+        id: check_id,
+        status: "failed".to_owned(),
+        target: target_str,
+        message: summarize_probe_output(out, &fallback),
+        fix_hint,
+    }
+}
+
+fn run_command_doctor_probe(
+    check_id: String,
+    owo_home: &Path,
+    manifest: &ComponentManifest,
+    probe: &ComponentDoctorCheckSpec,
+    fix: bool,
+    inspector: &mut dyn HostInspector,
+) -> DoctorCheckResult {
+    let Some(rel) = probe
+        .target_rel
+        .as_deref()
+        .or(manifest.doctor_bin_rel.as_deref())
+    else {
+        return DoctorCheckResult {
+            id: check_id,
+            status: "failed".to_owned(),
+            target: None,
+            message: "command doctor probe missing doctor.bin_rel or target_rel".to_owned(),
+            fix_hint: probe.fix_hint.clone(),
+        };
+    };
+
+    let resolved_root = match resolve_command_probe_root(owo_home, &manifest.owning_root) {
+        Ok(root) => root,
+        Err(err) => {
+            return DoctorCheckResult {
+                id: check_id,
+                status: "failed".to_owned(),
+                target: Some(manifest.owning_root.join(rel).display().to_string()),
+                message: format!("command probe root rejected: {err}"),
+                fix_hint: probe.fix_hint.clone(),
+            };
+        }
+    };
+    let bin_path = resolved_root.join(rel);
+    let target_str = Some(bin_path.display().to_string());
+    if let Err(err) = check_no_symlink_components_under(&resolved_root, &bin_path) {
+        return DoctorCheckResult {
+            id: check_id,
+            status: "failed".to_owned(),
+            target: target_str,
+            message: format!("command probe path symlink rejected: {err}"),
+            fix_hint: probe.fix_hint.clone(),
+        };
+    }
+    if let Err(err) = open_regular_nofollow(&bin_path) {
+        return DoctorCheckResult {
+            id: check_id,
+            status: "failed".to_owned(),
+            target: target_str,
+            message: format!("command probe binary rejected (O_NOFOLLOW): {err}"),
+            fix_hint: probe.fix_hint.clone(),
+        };
+    }
+
+    let owo_home_str = owo_home.display().to_string();
+    let base_args: Vec<String> = manifest
+        .doctor_args
+        .iter()
+        .map(|a| a.replace("${OWO_HOME}", &owo_home_str))
+        .collect();
+
+    let first_out = match inspector.run_command_probe(
+        &bin_path,
+        &base_args,
+        DOCTOR_COMMAND_PROBE_TIMEOUT,
+        DOCTOR_COMMAND_PROBE_MAX_BYTES,
+    ) {
+        Ok(out) => out,
+        Err(err) => {
+            return DoctorCheckResult {
+                id: check_id,
+                status: "failed".to_owned(),
+                target: target_str,
+                message: format!("command probe failed to run: {err}"),
+                fix_hint: probe.fix_hint.clone(),
+            };
+        }
+    };
+
+    if first_out.timed_out || first_out.exit_code == Some(0) || !(fix && manifest.doctor_supports_fix)
+    {
+        return format_command_probe_outcome(
+            check_id,
+            target_str,
+            &first_out,
+            "ok",
+            "command doctor probe",
+            probe.fix_hint.clone(),
+        );
+    }
+
+    let mut fix_args = base_args;
+    if !fix_args.iter().any(|a| a == "--fix") {
+        fix_args.push("--fix".to_owned());
+    }
+    match inspector.run_command_probe(
+        &bin_path,
+        &fix_args,
+        DOCTOR_COMMAND_PROBE_TIMEOUT,
+        DOCTOR_COMMAND_PROBE_MAX_BYTES,
+    ) {
+        Ok(fix_out) => format_command_probe_outcome(
+            check_id,
+            target_str,
+            &fix_out,
+            "fixed",
+            "command doctor probe --fix",
+            probe.fix_hint.clone(),
+        ),
+        Err(err) => DoctorCheckResult {
+            id: check_id,
+            status: "failed".to_owned(),
+            target: target_str,
+            message: format!("command doctor probe --fix failed to run: {err}"),
+            fix_hint: probe.fix_hint.clone(),
+        },
+    }
+}
+
+fn summarize_probe_output(out: &CommandProbeOutput, fallback: &str) -> String {
+    let raw = if !out.stderr.trim().is_empty() && out.exit_code != Some(0) {
+        out.stderr.trim()
+    } else if !out.stdout.trim().is_empty() {
+        out.stdout.trim()
+    } else if !out.stderr.trim().is_empty() {
+        out.stderr.trim()
+    } else {
+        return fallback.to_owned();
+    };
+    let first_line = raw.lines().next().unwrap_or(fallback).trim();
+    let snippet: String = first_line.chars().take(240).collect();
+    if out.truncated {
+        format!("{snippet} [output truncated at 64 KiB]")
+    } else {
+        snippet
     }
 }
 
@@ -3432,12 +5655,22 @@ mod tests {
         let manifest = load_component_manifest(&manifest_path, &app, Some(app.clone()), uid)?;
         let mut checked_dbs = BTreeSet::new();
         let mut checks = Vec::new();
+        let sock_path = owo_home.join("global/run/owod.sock");
+        let mut local_inspector = LocalOnlyHostInspector {
+            owo_home: owo_home.clone(),
+            socket_path: sock_path.clone(),
+        };
+        let check_env = ComponentCheckEnv {
+            owo_home: &owo_home,
+            app_bundle_dirs: &[],
+            socket_path: &sock_path,
+            check_prefix: "component.mux",
+            fix: false,
+        };
         run_component_checks(
-            &owo_home,
-            &[],
-            &owo_home.join("global/run/owod.sock"),
+            &check_env,
             &manifest,
-            false,
+            &mut local_inspector,
             &mut checked_dbs,
             &mut checks,
         );
