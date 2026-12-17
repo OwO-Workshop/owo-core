@@ -15,8 +15,15 @@ use std::time::SystemTime;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-/// Hard upper bound (`64 KiB`) on any read-only Layer B local transcript/telemetry read.
+/// Hard upper bound (`64 KiB`) on small Layer B local header/cache reads and `read_tail_bounded_nofollow`.
 pub const MAX_LOCAL_TELEMETRY_READ_BYTES: usize = 64 * 1024;
+
+/// Bounded tail cap (`512 KiB`) when scanning a single matched session transcript so large tool
+/// outputs or pretty-printed JSON tails never force cross-file fallback.
+pub const MAX_MATCHED_TRANSCRIPT_TAIL_BYTES: usize = 512 * 1024;
+
+/// Upper bound on directory entries inspected before sorting candidate session transcripts by mtime.
+const MAX_TRANSCRIPT_SCAN_ENTRIES: usize = 4_096;
 
 /// Length of a 7-day rolling quota window in seconds.
 pub const SEVEN_DAY_WINDOW_SECS: u64 = 604_800;
@@ -101,6 +108,9 @@ pub struct LocalSessionProbe<'a> {
     pub codex_home: Option<&'a Path>,
     pub claude_config_dir: Option<&'a Path>,
     pub now_unix_ms: u64,
+    pub agent_start_time: Option<SystemTime>,
+    pub open_paths: &'a [PathBuf],
+    pub shared_cwd_ambiguous: bool,
 }
 
 /// Live per-provider quota window snapshot (`5H`, `7D`, derived `PACE`, and reset times).
@@ -974,6 +984,9 @@ fn skip_ansi_escape(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
 #[must_use]
 pub fn parse_ctx_pct_for_profile(profile_id: &str, text: &str) -> Option<u8> {
     let canonical = canonical_profile_id(profile_id);
+    if !profile_by_id(canonical).is_some_and(|p| p.capabilities().supports_ctx) {
+        return None;
+    }
     let clean = strip_ansi_text(text);
     let non_empty: Vec<&str> = clean
         .lines()
@@ -1175,12 +1188,17 @@ fn parse_pct_at(canonical_profile: &str, line: &str, pct_idx: usize) -> Option<u
         return Some(100u8.saturating_sub(rounded));
     }
 
-    // 2. `<n>% left` / `<n>% remaining` -> invert unless tied to an excluded non-context metric.
+    // 2. `<n>% left` / `<n>% remaining` -> require explicit `ctx`/`context`/`token` marker
+    //    and reject excluded non-context metrics.
     if matches!(a0, Some("left" | "remaining")) {
         let mentions_ctx = before_words
             .iter()
-            .any(|w| matches!(w.as_str(), "ctx" | "context"));
-        if mentions_ctx || !before_words.iter().any(|w| is_excluded_metric_word(w)) {
+            .any(|w| matches!(w.as_str(), "ctx" | "context" | "token" | "tokens" | "tok"))
+            || after_words
+                .iter()
+                .skip(1)
+                .any(|w| matches!(w.as_str(), "ctx" | "context" | "token" | "tokens" | "tok"));
+        if mentions_ctx && !before_words.iter().any(|w| is_excluded_metric_word(w)) {
             return Some(100u8.saturating_sub(rounded));
         }
         return None;
@@ -1381,10 +1399,10 @@ fn parse_token_ratio_at(line: &str, slash_idx: usize) -> Option<u8> {
         return None;
     }
     let rem = right.get(den_num_end..)?;
-    let (den_scale, den_has_unit, after_den) = match rem.chars().next() {
-        Some('k' | 'K') => (1_000.0_f64, true, rem.get(1..)?),
-        Some('m' | 'M') => (1_000_000.0_f64, true, rem.get(1..)?),
-        _ => (1.0_f64, false, rem),
+    let (den_scale, after_den) = match rem.chars().next() {
+        Some('k' | 'K') => (1_000.0_f64, rem.get(1..)?),
+        Some('m' | 'M') => (1_000_000.0_f64, rem.get(1..)?),
+        _ => (1.0_f64, rem),
     };
     if let Some(next_ch) = after_den.chars().next() {
         let ok_boundary = next_ch.is_whitespace()
@@ -1413,7 +1431,7 @@ fn parse_token_ratio_at(line: &str, slash_idx: usize) -> Option<u8> {
     if den_scaled < 1_000.0 {
         return None;
     }
-    if !den_has_unit && !line_has_token_or_ctx_hint(line) {
+    if !line_has_token_or_ctx_hint(line) {
         return None;
     }
     let before_words = segment_words_before(num_prefix);
@@ -2420,10 +2438,18 @@ fn is_forbidden_credential_path(path: &Path) -> bool {
 /// Refuses symlinks, non-regular files, and any credential/token filenames.
 #[must_use]
 pub fn read_tail_bounded_nofollow(path: &Path, max_bytes: usize) -> Option<Vec<u8>> {
+    read_tail_bounded_nofollow_capped(path, max_bytes, MAX_LOCAL_TELEMETRY_READ_BYTES)
+}
+
+fn read_tail_bounded_nofollow_capped(
+    path: &Path,
+    max_bytes: usize,
+    hard_cap: usize,
+) -> Option<Vec<u8>> {
     if is_forbidden_credential_path(path) {
         return None;
     }
-    let cap = max_bytes.clamp(1, MAX_LOCAL_TELEMETRY_READ_BYTES) as u64;
+    let cap = max_bytes.clamp(1, hard_cap.max(1)) as u64;
     let mut opts = OpenOptions::new();
     opts.read(true);
     #[cfg(unix)]
@@ -2502,15 +2528,86 @@ fn extract_flag_value<'a>(args: &'a [String], flags: &[&str]) -> Option<&'a str>
     for (idx, arg) in args.iter().enumerate() {
         for &flag in flags {
             if arg == flag {
-                return args.get(idx + 1).map(String::as_str);
+                return args
+                    .get(idx + 1)
+                    .map(String::as_str)
+                    .filter(|v| !v.is_empty() && !v.starts_with('-'));
             }
             if let Some(rest) = arg.strip_prefix(flag).and_then(|r| r.strip_prefix('='))
-                && !rest.is_empty() {
-                    return Some(rest);
-                }
+                && !rest.is_empty()
+                && !rest.starts_with('-')
+            {
+                return Some(rest);
+            }
         }
     }
     None
+}
+
+fn has_resume_flag(args: &[String]) -> bool {
+    args.iter().any(|arg| {
+        matches!(
+            arg.as_str(),
+            "--resume" | "-r" | "--continue" | "-c" | "--conversation" | "--session-id" | "resume" | "--last"
+        ) || arg.starts_with("--resume=")
+            || arg.starts_with("--conversation=")
+            || arg.starts_with("--session-id=")
+    })
+}
+
+fn file_mtime_regular(path: &Path) -> Option<SystemTime> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    if !meta.file_type().is_file() {
+        return None;
+    }
+    meta.modified().ok()
+}
+
+fn mtime_meets_agent_start(
+    mtime: SystemTime,
+    agent_start_time: Option<SystemTime>,
+    is_resuming: bool,
+) -> bool {
+    if is_resuming {
+        return true;
+    }
+    match agent_start_time {
+        Some(start) => mtime >= start,
+        None => true,
+    }
+}
+
+fn path_is_under_root(path: &Path, root: &Path, root_canon: Option<&Path>) -> bool {
+    if path.starts_with(root) {
+        return true;
+    }
+    if let Some(rc) = root_canon {
+        if path.starts_with(rc) {
+            return true;
+        }
+        if let Ok(pc) = fs::canonicalize(path)
+            && pc.starts_with(rc)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn find_matching_open_path<'a>(
+    open_paths: &'a [PathBuf],
+    root: &Path,
+    predicate: impl Fn(&Path) -> bool,
+) -> Option<&'a Path> {
+    if open_paths.is_empty() {
+        return None;
+    }
+    let root_canon = fs::canonicalize(root).ok();
+    open_paths.iter().map(PathBuf::as_path).find(|p| {
+        path_is_under_root(p, root, root_canon.as_deref())
+            && predicate(p)
+            && file_mtime_regular(p).is_some()
+    })
 }
 
 fn probe_agy_local_ctx(probe: &LocalSessionProbe<'_>) -> Option<AgentCtxReading> {
@@ -2518,77 +2615,66 @@ fn probe_agy_local_ctx(probe: &LocalSessionProbe<'_>) -> Option<AgentCtxReading>
     let agy_root = home.join(".gemini").join("antigravity-cli");
     let brain_root = agy_root.join("brain");
 
-    // 1. Direct UUID from `--resume` / `--conversation` / `-r`.
-    if let Some(raw_id) = extract_flag_value(probe.fg_args, &["--resume", "--conversation", "-r"])
-        && let Some(safe_id) = sanitize_safe_id(raw_id) {
-            let path = brain_root
-                .join(safe_id)
-                .join(".system_generated")
-                .join("logs")
-                .join("transcript.jsonl");
-            if let Some(reading) = parse_agy_transcript_tail(&path) {
-                return Some(reading);
-            }
-        }
-
-    // 2. Fallback via `cache/last_conversations.json` matching `cwd`.
-    if let Some(cwd) = probe.cwd {
-        let cache_path = agy_root.join("cache").join("last_conversations.json");
-        if let Some(bytes) = read_head_bounded_nofollow(&cache_path, MAX_LOCAL_TELEMETRY_READ_BYTES)
-            && let Ok(Value::Object(map)) = serde_json::from_slice::<Value>(&bytes) {
-                let cwd_str = cwd.to_string_lossy();
-                let canon_cwd = fs::canonicalize(cwd)
-                    .ok()
-                    .map(|p| p.to_string_lossy().into_owned());
-                let matched_id = map
-                    .get(cwd_str.as_ref())
-                    .and_then(Value::as_str)
-                    .or_else(|| {
-                        canon_cwd
-                            .as_deref()
-                            .and_then(|c| map.get(c))
-                            .and_then(Value::as_str)
-                    });
-                if let Some(safe_id) = matched_id.and_then(sanitize_safe_id) {
-                    let path = brain_root
-                        .join(safe_id)
-                        .join(".system_generated")
-                        .join("logs")
-                        .join("transcript.jsonl");
-                    if let Some(reading) = parse_agy_transcript_tail(&path) {
-                        return Some(reading);
-                    }
-                }
-            }
+    // 1. Direct UUID from `--resume` / `--conversation` / `-r` (never falls through on miss).
+    if let Some(raw_id) = extract_flag_value(probe.fg_args, &["--resume", "--conversation", "-r"]) {
+        let safe_id = sanitize_safe_id(raw_id)?;
+        let path = brain_root
+            .join(safe_id)
+            .join(".system_generated")
+            .join("logs")
+            .join("transcript.jsonl");
+        return parse_agy_transcript_tail(&path);
     }
 
-    // 3. Fallback: newest `brain/*/.system_generated/logs/transcript.jsonl` (bounded scan).
-    let mut candidates: Vec<(SystemTime, PathBuf)> = Vec::new();
-    if let Ok(rd) = fs::read_dir(&brain_root) {
-        for entry in rd.flatten().take(64) {
-            let transcript = entry
-                .path()
-                .join(".system_generated")
-                .join("logs")
-                .join("transcript.jsonl");
-            if let Ok(meta) = fs::symlink_metadata(&transcript)
-                && meta.file_type().is_file() {
-                    let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
-                    candidates.push((mtime, transcript));
-                }
-        }
+    // 2. Open-FD disambiguator directly pointing to this process's transcript.
+    if let Some(open_transcript) = find_matching_open_path(probe.open_paths, &brain_root, |p| {
+        p.file_name().and_then(|n| n.to_str()) == Some("transcript.jsonl")
+    }) {
+        return parse_agy_transcript_tail(open_transcript);
     }
-    candidates.sort_by_key(|a| std::cmp::Reverse(a.0));
-    for (_, path) in candidates.into_iter().take(4) {
-        if let Some(reading) = parse_agy_transcript_tail(&path) {
-            return Some(reading);
-        }
+
+    // 3. CWD-scoped lookup via `cache/last_conversations.json` (never falls back globally).
+    if probe.shared_cwd_ambiguous {
+        return None;
     }
-    None
+    let cwd = probe.cwd?;
+    let cache_path = agy_root.join("cache").join("last_conversations.json");
+    let bytes = read_head_bounded_nofollow(&cache_path, MAX_LOCAL_TELEMETRY_READ_BYTES)?;
+    let Value::Object(map) = serde_json::from_slice::<Value>(&bytes).ok()? else {
+        return None;
+    };
+    let cwd_str = cwd.to_string_lossy();
+    let canon_cwd = fs::canonicalize(cwd)
+        .ok()
+        .map(|p| p.to_string_lossy().into_owned());
+    let matched_id = map
+        .get(cwd_str.as_ref())
+        .and_then(Value::as_str)
+        .or_else(|| {
+            canon_cwd
+                .as_deref()
+                .and_then(|c| map.get(c))
+                .and_then(Value::as_str)
+        });
+    let safe_id = matched_id.and_then(sanitize_safe_id)?;
+    let path = brain_root
+        .join(safe_id)
+        .join(".system_generated")
+        .join("logs")
+        .join("transcript.jsonl");
+    let mtime = file_mtime_regular(&path)?;
+    if !mtime_meets_agent_start(mtime, probe.agent_start_time, has_resume_flag(probe.fg_args)) {
+        return None;
+    }
+    parse_agy_transcript_tail(&path)
 }
 
 fn parse_agy_transcript_tail(path: &Path) -> Option<AgentCtxReading> {
-    let bytes = read_tail_bounded_nofollow(path, MAX_LOCAL_TELEMETRY_READ_BYTES)?;
+    let bytes = read_tail_bounded_nofollow_capped(
+        path,
+        MAX_MATCHED_TRANSCRIPT_TAIL_BYTES,
+        MAX_MATCHED_TRANSCRIPT_TAIL_BYTES,
+    )?;
     let text = String::from_utf8_lossy(&bytes);
     for line in text.lines().rev() {
         let trimmed = line.trim();
@@ -2633,18 +2719,28 @@ fn parse_agy_transcript_tail(path: &Path) -> Option<AgentCtxReading> {
     None
 }
 
-fn encode_claude_project_slug(cwd: &Path) -> Vec<String> {
-    let raw = cwd.to_string_lossy();
+fn encode_claude_slug_variants(path: &Path, out: &mut Vec<String>) {
+    let raw = path.to_string_lossy();
     let slug_strict: String = raw
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '-' })
         .collect();
     let slug_slash = raw.replace(['/', '\\'], "-");
-    if slug_strict == slug_slash {
-        vec![slug_strict]
-    } else {
-        vec![slug_strict, slug_slash]
+    if !out.contains(&slug_strict) {
+        out.push(slug_strict);
     }
+    if !out.contains(&slug_slash) {
+        out.push(slug_slash);
+    }
+}
+
+fn encode_claude_project_slug(cwd: &Path) -> Vec<String> {
+    let mut out = Vec::with_capacity(4);
+    if let Ok(canon) = fs::canonicalize(cwd) {
+        encode_claude_slug_variants(&canon, &mut out);
+    }
+    encode_claude_slug_variants(cwd, &mut out);
+    out
 }
 
 fn lookup_claude_catalog_window(claude_dir: &Path, model: &str) -> Option<u64> {
@@ -2710,94 +2806,134 @@ fn probe_claude_local_ctx(probe: &LocalSessionProbe<'_>) -> Option<AgentCtxReadi
         .claude_config_dir
         .map(Path::to_path_buf)
         .or_else(|| probe.home_dir.map(|h| h.join(".claude")))?;
-    let cwd = probe.cwd?;
     let projects_root = claude_dir.join("projects");
+    let project_dir = probe.cwd.and_then(|cwd| {
+        encode_claude_project_slug(cwd)
+            .into_iter()
+            .map(|slug| projects_root.join(slug))
+            .find(|candidate| candidate.is_dir())
+    });
 
-    let mut project_dir: Option<PathBuf> = None;
-    for slug in encode_claude_project_slug(cwd) {
-        let candidate = projects_root.join(slug);
-        if candidate.is_dir() {
-            project_dir = Some(candidate);
-            break;
+    // 1. Direct `--resume` / `-r` / `--session-id` (never falls through on miss).
+    if let Some(raw_id) = extract_flag_value(probe.fg_args, &["--resume", "-r", "--session-id"]) {
+        let safe_id = sanitize_safe_id(raw_id)?;
+        let fname = format!("{safe_id}.jsonl");
+        if let Some(ref pdir) = project_dir {
+            let direct = pdir.join(&fname);
+            if file_mtime_regular(&direct).is_some() {
+                return parse_claude_transcript_tail(&direct, &claude_dir);
+            }
         }
+        if let Ok(rd) = fs::read_dir(&projects_root) {
+            for entry in rd.flatten().take(MAX_TRANSCRIPT_SCAN_ENTRIES) {
+                let candidate = entry.path().join(&fname);
+                if file_mtime_regular(&candidate).is_some() {
+                    return parse_claude_transcript_tail(&candidate, &claude_dir);
+                }
+            }
+        }
+        return None;
+    }
+
+    // 2. Open-FD disambiguator directly pointing to this process's transcript.
+    if let Some(open_jsonl) = find_matching_open_path(probe.open_paths, &projects_root, |p| {
+        p.extension().and_then(|e| e.to_str()) == Some("jsonl")
+    }) {
+        return parse_claude_transcript_tail(open_jsonl, &claude_dir);
+    }
+
+    // 3. CWD-scoped project dir scan: sort by mtime before capping, check only the single newest file.
+    if probe.shared_cwd_ambiguous {
+        return None;
     }
     let project_dir = project_dir?;
 
     let mut files: Vec<(SystemTime, PathBuf)> = Vec::new();
-    for entry in fs::read_dir(&project_dir).ok()?.flatten().take(64) {
+    for entry in fs::read_dir(&project_dir)
+        .ok()?
+        .flatten()
+        .take(MAX_TRANSCRIPT_SCAN_ENTRIES)
+    {
         let path = entry.path();
         if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
             continue;
         }
-        if let Ok(meta) = fs::symlink_metadata(&path)
-            && meta.file_type().is_file() {
-                files.push((meta.modified().unwrap_or(SystemTime::UNIX_EPOCH), path));
-            }
+        if let Some(mtime) = file_mtime_regular(&path) {
+            files.push((mtime, path));
+        }
     }
     files.sort_by_key(|a| std::cmp::Reverse(a.0));
 
-    for (_, path) in files.into_iter().take(4) {
-        let Some(bytes) = read_tail_bounded_nofollow(&path, MAX_LOCAL_TELEMETRY_READ_BYTES) else {
+    let (mtime, path) = files.into_iter().next()?;
+    if !mtime_meets_agent_start(mtime, probe.agent_start_time, has_resume_flag(probe.fg_args)) {
+        return None;
+    }
+    parse_claude_transcript_tail(&path, &claude_dir)
+}
+
+fn parse_claude_transcript_tail(path: &Path, claude_dir: &Path) -> Option<AgentCtxReading> {
+    let bytes = read_tail_bounded_nofollow_capped(
+        path,
+        MAX_MATCHED_TRANSCRIPT_TAIL_BYTES,
+        MAX_MATCHED_TRANSCRIPT_TAIL_BYTES,
+    )?;
+    let text = String::from_utf8_lossy(&bytes);
+    for line in text.lines().rev() {
+        let trimmed = line.trim();
+        if !trimmed.starts_with('{') || !trimmed.contains("\"assistant\"") {
+            continue;
+        }
+        let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(trimmed) else {
             continue;
         };
-        let text = String::from_utf8_lossy(&bytes);
-        for line in text.lines().rev() {
-            let trimmed = line.trim();
-            if !trimmed.starts_with('{') || !trimmed.contains("\"assistant\"") {
-                continue;
-            }
-            let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(trimmed) else {
-                continue;
-            };
-            if obj.get("type").and_then(Value::as_str) != Some("assistant") {
-                continue;
-            }
-            if obj.get("isSidechain").and_then(Value::as_bool) == Some(true) {
-                continue;
-            }
-            let Some(msg) = obj.get("message").and_then(Value::as_object) else {
-                continue;
-            };
-            let Some(usage) = msg.get("usage").and_then(Value::as_object) else {
-                continue;
-            };
-            let input = usage.get("input_tokens").and_then(Value::as_u64).unwrap_or(0);
-            let cache_create = usage
-                .get("cache_creation_input_tokens")
-                .and_then(Value::as_u64)
-                .unwrap_or(0);
-            let cache_read = usage
-                .get("cache_read_input_tokens")
-                .and_then(Value::as_u64)
-                .unwrap_or(0);
-            let used = input
-                .saturating_add(cache_create)
-                .saturating_add(cache_read);
-            if used == 0 && usage.get("input_tokens").is_none() {
-                continue;
-            }
-            let model = msg
-                .get("model")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToOwned::to_owned);
-            let window = model
-                .as_deref()
-                .and_then(|m| {
-                    lookup_claude_catalog_window(&claude_dir, m)
-                        .or_else(|| model_context_window_tokens(m))
-                })
-                .unwrap_or(200_000);
-            let ctx_pct = ((used as f64 / window as f64) * 100.0)
-                .round()
-                .clamp(0.0, 100.0) as u8;
-            return Some(AgentCtxReading {
-                ctx_pct,
-                model,
-                quota: None,
-            });
+        if obj.get("type").and_then(Value::as_str) != Some("assistant") {
+            continue;
         }
+        if obj.get("isSidechain").and_then(Value::as_bool) == Some(true) {
+            continue;
+        }
+        let Some(msg) = obj.get("message").and_then(Value::as_object) else {
+            continue;
+        };
+        let Some(usage) = msg.get("usage").and_then(Value::as_object) else {
+            continue;
+        };
+        let input = usage.get("input_tokens").and_then(Value::as_u64).unwrap_or(0);
+        let cache_create = usage
+            .get("cache_creation_input_tokens")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let cache_read = usage
+            .get("cache_read_input_tokens")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let used = input
+            .saturating_add(cache_create)
+            .saturating_add(cache_read);
+        if used == 0 && usage.get("input_tokens").is_none() {
+            continue;
+        }
+        let model = msg
+            .get("model")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        let window = model
+            .as_deref()
+            .and_then(|m| {
+                lookup_claude_catalog_window(claude_dir, m)
+                    .or_else(|| model_context_window_tokens(m))
+            })
+            .unwrap_or(200_000);
+        let ctx_pct = ((used as f64 / window as f64) * 100.0)
+            .round()
+            .clamp(0.0, 100.0) as u8;
+        return Some(AgentCtxReading {
+            ctx_pct,
+            model,
+            quota: None,
+        });
     }
     None
 }
@@ -2812,46 +2948,58 @@ fn probe_codex_local_ctx(probe: &LocalSessionProbe<'_>) -> Option<AgentCtxReadin
         return None;
     }
 
-    let resume_id = extract_flag_value(probe.fg_args, &["--resume", "-r", "resume"])
-        .and_then(sanitize_safe_id);
+    // 1. Direct `--resume` / `-r` / `resume <id>` (never falls through on miss).
+    if let Some(raw_id) = extract_flag_value(probe.fg_args, &["--resume", "-r", "resume"]) {
+        let rid = sanitize_safe_id(raw_id)?;
+        let mut rollouts: Vec<(SystemTime, PathBuf)> = Vec::new();
+        collect_codex_rollouts(&sessions_root, 0, &mut rollouts);
+        rollouts.sort_by_key(|a| std::cmp::Reverse(a.0));
+        let (_, path) = rollouts.into_iter().find(|(_, p)| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|fname| fname.contains(rid))
+        })?;
+        return parse_codex_rollout_tail(&path, probe.now_unix_ms);
+    }
+
+    // 2. Open-FD disambiguator directly pointing to this process's rollout.
+    if let Some(open_rollout) = find_matching_open_path(probe.open_paths, &sessions_root, |p| {
+        p.file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|fname| fname.starts_with("rollout-") && fname.ends_with(".jsonl"))
+    }) {
+        return parse_codex_rollout_tail(open_rollout, probe.now_unix_ms);
+    }
+
+    // 3. CWD-scoped rollout match (never falls back globally when `cwd` is absent or ambiguous).
+    if probe.shared_cwd_ambiguous {
+        return None;
+    }
+    let cwd = probe.cwd?;
 
     let mut rollouts: Vec<(SystemTime, PathBuf)> = Vec::new();
     collect_codex_rollouts(&sessions_root, 0, &mut rollouts);
     rollouts.sort_by_key(|a| std::cmp::Reverse(a.0));
 
-    let cwd_norm = probe.cwd.map(|p| {
-        fs::canonicalize(p)
-            .unwrap_or_else(|_| p.to_path_buf())
-            .to_string_lossy()
-            .into_owned()
-    });
-    let cwd_raw = probe.cwd.map(|p| p.to_string_lossy().into_owned());
+    let cwd_norm = fs::canonicalize(cwd)
+        .unwrap_or_else(|_| cwd.to_path_buf())
+        .to_string_lossy()
+        .into_owned();
+    let cwd_raw = cwd.to_string_lossy().into_owned();
 
-    // First pass: prefer rollout matching `--resume <id>` or `session_meta.payload.cwd`.
-    for (_, path) in rollouts.iter().take(24) {
-        if let Some(rid) = resume_id {
-            let fname = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
-            if !fname.contains(rid) {
-                continue;
-            }
-            if let Some(reading) = parse_codex_rollout_tail(path, probe.now_unix_ms) {
-                return Some(reading);
-            }
-        } else if cwd_norm.is_some() || cwd_raw.is_some() {
-            if codex_rollout_matches_cwd(path, cwd_raw.as_deref(), cwd_norm.as_deref())
-                && let Some(reading) = parse_codex_rollout_tail(path, probe.now_unix_ms) {
-                    return Some(reading);
-                }
-        } else if let Some(reading) = parse_codex_rollout_tail(path, probe.now_unix_ms) {
-            return Some(reading);
-        }
+    // Locate ONLY the single newest rollout for this CWD; never fall through to older rollouts.
+    let (mtime, path) = rollouts
+        .into_iter()
+        .take(64)
+        .find(|(_, p)| codex_rollout_matches_cwd(p, Some(cwd_raw.as_str()), Some(cwd_norm.as_str())))?;
+    if !mtime_meets_agent_start(mtime, probe.agent_start_time, has_resume_flag(probe.fg_args)) {
+        return None;
     }
-
-    None
+    parse_codex_rollout_tail(&path, probe.now_unix_ms)
 }
 
 fn collect_codex_rollouts(dir: &Path, depth: usize, out: &mut Vec<(SystemTime, PathBuf)>) {
-    if depth > 4 || out.len() >= 128 {
+    if depth > 4 || out.len() >= 512 {
         return;
     }
     let Ok(rd) = fs::read_dir(dir) else {
@@ -2861,7 +3009,7 @@ fn collect_codex_rollouts(dir: &Path, depth: usize, out: &mut Vec<(SystemTime, P
     // Reverse lexical sort visits newest `YYYY/MM/DD` directories first.
     entries.sort_by(|a, b| b.cmp(a));
     for path in entries {
-        if out.len() >= 128 {
+        if out.len() >= 512 {
             break;
         }
         let Ok(meta) = fs::symlink_metadata(&path) else {
@@ -2908,7 +3056,11 @@ fn codex_rollout_matches_cwd(path: &Path, cwd_raw: Option<&str>, cwd_canon: Opti
 }
 
 fn parse_codex_rollout_tail(path: &Path, now_unix_ms: u64) -> Option<AgentCtxReading> {
-    let bytes = read_tail_bounded_nofollow(path, MAX_LOCAL_TELEMETRY_READ_BYTES)?;
+    let bytes = read_tail_bounded_nofollow_capped(
+        path,
+        MAX_MATCHED_TRANSCRIPT_TAIL_BYTES,
+        MAX_MATCHED_TRANSCRIPT_TAIL_BYTES,
+    )?;
     let text = String::from_utf8_lossy(&bytes);
     for line in text.lines().rev() {
         let trimmed = line.trim();
@@ -2936,14 +3088,10 @@ fn parse_codex_rollout_tail(path: &Path, now_unix_ms: u64) -> Option<AgentCtxRea
             .and_then(|i| i.get("last_token_usage"))
             .and_then(Value::as_object)
             .and_then(|u| {
-                u.get("total_tokens").and_then(Value::as_u64).or_else(|| {
-                    let inp = u.get("input_tokens").and_then(Value::as_u64)?;
-                    let cached = u
-                        .get("cached_input_tokens")
-                        .and_then(Value::as_u64)
-                        .unwrap_or(0);
-                    Some(inp.saturating_add(cached))
-                })
+                // Codex `input_tokens` already includes `cached_input_tokens`; never double-count.
+                u.get("total_tokens")
+                    .and_then(Value::as_u64)
+                    .or_else(|| u.get("input_tokens").and_then(Value::as_u64))
             });
         let window = info
             .and_then(|i| i.get("model_context_window"))
@@ -3034,61 +3182,201 @@ fn parse_codex_rate_limits(
     })
 }
 
+fn gemini_project_dir_matches_cwd(
+    entry_dir: &Path,
+    cwd_raw: &str,
+    cwd_canon: Option<&str>,
+    sha_raw: &str,
+    sha_canon: Option<&str>,
+) -> bool {
+    let dir_name = entry_dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or_default();
+    if dir_name.eq_ignore_ascii_case(sha_raw)
+        || sha_canon.is_some_and(|sc| dir_name.eq_ignore_ascii_case(sc))
+    {
+        return true;
+    }
+    let root_marker = entry_dir.join(".project_root");
+    if let Some(bytes) = read_head_bounded_nofollow(&root_marker, 4 * 1024) {
+        let text = String::from_utf8_lossy(&bytes);
+        let trimmed = text.trim();
+        if !trimmed.is_empty() {
+            if trimmed == cwd_raw || cwd_canon == Some(trimmed) {
+                return true;
+            }
+            if let Ok(canon_marker) = fs::canonicalize(trimmed) {
+                let cm = canon_marker.to_string_lossy();
+                if cm.as_ref() == cwd_raw || cwd_canon == Some(cm.as_ref()) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 fn probe_gemini_local_ctx(probe: &LocalSessionProbe<'_>) -> Option<AgentCtxReading> {
     let home = probe.home_dir?;
     let tmp_root = home.join(".gemini").join("tmp");
     if !tmp_root.is_dir() {
         return None;
     }
+
+    // 1. Open-FD disambiguator directly pointing to this process's session transcript.
+    if let Some(open_chat) = find_matching_open_path(probe.open_paths, &tmp_root, |p| {
+        p.file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|fname| {
+                fname.starts_with("session-")
+                    && (fname.ends_with(".json") || fname.ends_with(".jsonl"))
+            })
+    }) {
+        return parse_gemini_session_tail(open_chat);
+    }
+
+    // 2. Scope strictly to `~/.gemini/tmp/<project>/` matching `cwd` (via sha256 or `.project_root`).
+    let cwd = probe.cwd?;
+    let cwd_raw = cwd.to_string_lossy().into_owned();
+    let cwd_canon = fs::canonicalize(cwd)
+        .ok()
+        .map(|p| p.to_string_lossy().into_owned());
+    let sha_raw = crate::hash::sha256_hex(cwd_raw.as_bytes());
+    let sha_canon = cwd_canon
+        .as_deref()
+        .map(|c| crate::hash::sha256_hex(c.as_bytes()));
+
     let mut chat_files: Vec<(SystemTime, PathBuf)> = Vec::new();
-    for entry in fs::read_dir(&tmp_root).ok()?.flatten().take(64) {
-        let chats_dir = entry.path().join("chats");
+    for entry in fs::read_dir(&tmp_root)
+        .ok()?
+        .flatten()
+        .take(MAX_TRANSCRIPT_SCAN_ENTRIES)
+    {
+        let entry_path = entry.path();
+        if !gemini_project_dir_matches_cwd(
+            &entry_path,
+            &cwd_raw,
+            cwd_canon.as_deref(),
+            &sha_raw,
+            sha_canon.as_deref(),
+        ) {
+            continue;
+        }
+        let chats_dir = entry_path.join("chats");
         if !chats_dir.is_dir() {
             continue;
         }
         if let Ok(rd) = fs::read_dir(&chats_dir) {
-            for f in rd.flatten().take(32) {
+            for f in rd.flatten().take(MAX_TRANSCRIPT_SCAN_ENTRIES) {
                 let path = f.path();
                 let fname = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
                 if fname.starts_with("session-")
                     && (fname.ends_with(".json") || fname.ends_with(".jsonl"))
-                    && let Ok(meta) = fs::symlink_metadata(&path)
-                        && meta.file_type().is_file() {
-                            chat_files.push((meta.modified().unwrap_or(SystemTime::UNIX_EPOCH), path));
-                        }
+                    && let Some(mtime) = file_mtime_regular(&path)
+                {
+                    chat_files.push((mtime, path));
+                }
             }
         }
     }
     chat_files.sort_by_key(|a| std::cmp::Reverse(a.0));
 
-    for (_, path) in chat_files.into_iter().take(4) {
-        if let Some(reading) = parse_gemini_session_tail(&path) {
-            return Some(reading);
-        }
+    // Direct `--resume` / `-r` matching a session file in this project (never falls through).
+    if let Some(raw_id) = extract_flag_value(probe.fg_args, &["--resume", "-r"]) {
+        let safe_id = sanitize_safe_id(raw_id)?;
+        let (_, path) = chat_files.into_iter().find(|(_, p)| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|fname| fname.contains(safe_id))
+        })?;
+        return parse_gemini_session_tail(&path);
     }
-    None
+
+    if probe.shared_cwd_ambiguous {
+        return None;
+    }
+
+    let (mtime, path) = chat_files.into_iter().next()?;
+    if !mtime_meets_agent_start(mtime, probe.agent_start_time, has_resume_flag(probe.fg_args)) {
+        return None;
+    }
+    parse_gemini_session_tail(&path)
 }
 
 fn parse_gemini_session_tail(path: &Path) -> Option<AgentCtxReading> {
-    let bytes = read_tail_bounded_nofollow(path, MAX_LOCAL_TELEMETRY_READ_BYTES)?;
+    let bytes = read_tail_bounded_nofollow_capped(
+        path,
+        MAX_MATCHED_TRANSCRIPT_TAIL_BYTES,
+        MAX_MATCHED_TRANSCRIPT_TAIL_BYTES,
+    )?;
     let text = String::from_utf8_lossy(&bytes);
 
     // 1. Try whole JSON document (`session-*.json` with `messages[].tokens.input`).
     if let Ok(val) = serde_json::from_str::<Value>(text.trim())
-        && let Some(reading) = extract_gemini_tokens_from_value(&val) {
-            return Some(reading);
-        }
+        && let Some(reading) = extract_gemini_tokens_from_value(&val)
+    {
+        return Some(reading);
+    }
 
-    // 2. Fallback: JSONL lines (reverse scan for latest `tokens.input`).
+    // 2. JSONL lines (reverse scan for latest `tokens.input`).
     for line in text.lines().rev() {
         let trimmed = line.trim();
         if !trimmed.starts_with('{') || !trimmed.contains("\"tokens\"") {
             continue;
         }
         if let Ok(val) = serde_json::from_str::<Value>(trimmed)
-            && let Some(reading) = extract_gemini_tokens_from_value(&val) {
-                return Some(reading);
-            }
+            && let Some(reading) = extract_gemini_tokens_from_value(&val)
+        {
+            return Some(reading);
+        }
+    }
+
+    // 3. Large truncated pretty-printed `session-*.json` tail fallback: extract the last
+    //    complete `"tokens": { ... }` object + nearest enclosing `"model": "..."` without
+    //    ever falling through to another session's file.
+    parse_truncated_gemini_pretty_tail(&text)
+}
+
+fn parse_truncated_gemini_pretty_tail(text: &str) -> Option<AgentCtxReading> {
+    for (idx, _) in text.rmatch_indices("\"tokens\"") {
+        let after_key = text.get(idx + "\"tokens\"".len()..)?;
+        let colon_pos = after_key.find(':')?;
+        let after_colon = after_key.get(colon_pos + 1..)?.trim_start();
+        if !after_colon.starts_with('{') {
+            continue;
+        }
+        let close_pos = after_colon.find('}')?;
+        let obj_slice = after_colon.get(..=close_pos)?;
+        let Ok(Value::Object(tokens_map)) = serde_json::from_str::<Value>(obj_slice) else {
+            continue;
+        };
+        let Some(input) = tokens_map.get("input").and_then(Value::as_u64) else {
+            continue;
+        };
+        let window_slice_start = idx.saturating_sub(2_048);
+        let nearby = text.get(window_slice_start..idx).unwrap_or_default();
+        let model = nearby.rfind("\"model\"").and_then(|m_idx| {
+            let rest = nearby.get(m_idx + "\"model\"".len()..)?;
+            let c = rest.find(':')?;
+            let after_c = rest.get(c + 1..)?.trim_start();
+            let quoted = after_c.strip_prefix('"')?;
+            let end_q = quoted.find('"')?;
+            let val = quoted.get(..end_q)?.trim();
+            (!val.is_empty()).then(|| val.to_owned())
+        });
+        let window = model
+            .as_deref()
+            .and_then(model_context_window_tokens)
+            .unwrap_or(1_048_576);
+        let ctx_pct = ((input as f64 / window as f64) * 100.0)
+            .round()
+            .clamp(0.0, 100.0) as u8;
+        return Some(AgentCtxReading {
+            ctx_pct,
+            model,
+            quota: None,
+        });
     }
     None
 }
@@ -3207,7 +3495,7 @@ mod tests {
         // Claude
         assert_eq!(ClaudeProfile.parse_ctx_pct("Context left until auto-compact: 18%"), Some(82));
         assert_eq!(ClaudeProfile.parse_ctx_pct("Context: 42%"), Some(42));
-        assert_eq!(ClaudeProfile.parse_ctx_pct("84k/200k"), Some(42));
+        assert_eq!(ClaudeProfile.parse_ctx_pct("ctx 84k/200k"), Some(42));
 
         // Codex
         assert_eq!(CodexProfile.parse_ctx_pct("gpt-5 · 73% context left"), Some(27));
@@ -3220,7 +3508,7 @@ mod tests {
         // OpenCode (inline tokens+pct, stacked Context/used, token ratio)
         assert_eq!(OpenCodeProfile.parse_ctx_pct("42,100 tokens (21%)"), Some(21));
         assert_eq!(OpenCodeProfile.parse_ctx_pct("Context\n21% used"), Some(21));
-        assert_eq!(OpenCodeProfile.parse_ctx_pct("42k / 200k"), Some(21));
+        assert_eq!(OpenCodeProfile.parse_ctx_pct("42k / 200k tokens"), Some(21));
 
         // Aider (/tokens multi-line exact ratio; default single-line returns truthful None!)
         assert_eq!(
@@ -3427,6 +3715,9 @@ mod tests {
             codex_home: None,
             claude_config_dir: None,
             now_unix_ms: now_ms,
+            agent_start_time: None,
+            open_paths: &[],
+            shared_cwd_ambiguous: false,
         };
         let agy_res = AgyProfile.probe_local_ctx(&agy_probe);
         assert_eq!(agy_res.as_ref().map(|r| r.ctx_pct), Some(20));
@@ -3453,6 +3744,9 @@ mod tests {
             codex_home: None,
             claude_config_dir: None,
             now_unix_ms: now_ms,
+            agent_start_time: None,
+            open_paths: &[],
+            shared_cwd_ambiguous: false,
         };
         let claude_res = ClaudeProfile.probe_local_ctx(&claude_probe);
         // Sidechain is ignored; 60k / 200k = 30%.
@@ -3478,6 +3772,9 @@ mod tests {
             codex_home: None,
             claude_config_dir: None,
             now_unix_ms: now_ms,
+            agent_start_time: None,
+            open_paths: &[],
+            shared_cwd_ambiguous: false,
         };
         let codex_res = CodexProfile.probe_local_ctx(&codex_probe);
         assert_eq!(codex_res.as_ref().map(|r| r.ctx_pct), Some(20));
@@ -3486,9 +3783,14 @@ mod tests {
         assert_eq!(codex_q.and_then(|q| q.seven_d_pct), Some(35));
         assert_eq!(codex_q.and_then(|q| q.pace_delta_pct), Some(15));
 
-        // 4. Gemini session JSON fixture: MUST use `tokens.input` ONLY (no cached double-count!).
-        let gemini_dir = root.join(".gemini/tmp/hash1/chats");
+        // 4. Gemini session JSON fixture scoped via `.project_root`: MUST use `tokens.input` ONLY (no cached double-count!).
+        let gemini_proj = root.join(".gemini/tmp/project-demo");
+        let gemini_dir = gemini_proj.join("chats");
         let _ = fs::create_dir_all(&gemini_dir);
+        let _ = fs::write(
+            gemini_proj.join(".project_root"),
+            project_cwd.to_string_lossy().as_bytes(),
+        );
         let _ = fs::write(
             gemini_dir.join("session-1.json"),
             "{\"messages\":[{\"model\":\"gemini-2.5-pro\",\"tokens\":{\"input\":104858,\"cached\":90000}}]}",
@@ -3500,6 +3802,9 @@ mod tests {
             codex_home: None,
             claude_config_dir: None,
             now_unix_ms: now_ms,
+            agent_start_time: None,
+            open_paths: &[],
+            shared_cwd_ambiguous: false,
         };
         let gemini_res = GeminiProfile.probe_local_ctx(&gemini_probe);
         // 104,858 / 1,048,576 = 10% (would be 19% if cached were wrongly added!).
@@ -3533,5 +3838,295 @@ mod tests {
         assert_eq!(codex_q.as_ref().and_then(|q| q.seven_d_pct), Some(46));
 
         assert!(parse_screen_quota_for_profile("gemini", "5h: 28% used", 1_000).is_none());
+    }
+
+    #[test]
+    fn issue_391_no_global_fallback_bleed_across_agy_codex_gemini() {
+        let root = temp_test_dir("issue-391-no-global-bleed");
+        let now_ms: u64 = 1_800_000_000_000;
+        let my_cwd = root.join("workspace/my-project");
+        let other_cwd = root.join("workspace/other-project");
+        let _ = fs::create_dir_all(&my_cwd);
+        let _ = fs::create_dir_all(&other_cwd);
+
+        // 1. AGY: unrelated brain transcript must NOT be picked when `cwd` is absent from last_conversations.json.
+        let agy_log = root
+            .join(".gemini/antigravity-cli/brain/unrelated-conv/.system_generated/logs/transcript.jsonl");
+        let _ = fs::create_dir_all(agy_log.parent().unwrap_or(&root));
+        let _ = fs::write(
+            &agy_log,
+            "{\"type\":\"PLANNER_RESPONSE\",\"model\":\"gemini-4-neon-high\",\"input_tokens\":400000,\"cache_read_tokens\":0}\n",
+        );
+        let agy_probe = LocalSessionProbe {
+            cwd: Some(&my_cwd),
+            fg_args: &[],
+            home_dir: Some(&root),
+            codex_home: None,
+            claude_config_dir: None,
+            now_unix_ms: now_ms,
+            agent_start_time: None,
+            open_paths: &[],
+            shared_cwd_ambiguous: false,
+        };
+        assert_eq!(AgyProfile.probe_local_ctx(&agy_probe), None);
+
+        // 2. Codex: `cwd == None` must NOT fall back to globally newest rollout.
+        let codex_dir = root.join(".codex/sessions/2026/12/17");
+        let _ = fs::create_dir_all(&codex_dir);
+        let rollout_body = format!(
+            "{{\"type\":\"session_meta\",\"payload\":{{\"cwd\":{}}}}}\n\
+             {{\"type\":\"event_msg\",\"payload\":{{\"type\":\"token_count\",\"info\":{{\"last_token_usage\":{{\"total_tokens\":136000}},\"model_context_window\":272000}}}}}}\n",
+            serde_json::to_string(&other_cwd.to_string_lossy()).unwrap_or_default()
+        );
+        let _ = fs::write(codex_dir.join("rollout-2026-12-17-other.jsonl"), rollout_body);
+        let codex_probe = LocalSessionProbe {
+            cwd: None,
+            fg_args: &[],
+            home_dir: Some(&root),
+            codex_home: None,
+            claude_config_dir: None,
+            now_unix_ms: now_ms,
+            agent_start_time: None,
+            open_paths: &[],
+            shared_cwd_ambiguous: false,
+        };
+        assert_eq!(CodexProfile.probe_local_ctx(&codex_probe), None);
+
+        // 3. Gemini: unrelated `~/.gemini/tmp/other-hash/chats/session-1.json` must NOT bleed.
+        let gemini_dir = root.join(".gemini/tmp/other-unrelated-hash/chats");
+        let _ = fs::create_dir_all(&gemini_dir);
+        let _ = fs::write(
+            gemini_dir.join("session-1.json"),
+            "{\"messages\":[{\"model\":\"gemini-2.5-pro\",\"tokens\":{\"input\":524288,\"cached\":0}}]}",
+        );
+        let gemini_probe = LocalSessionProbe {
+            cwd: Some(&my_cwd),
+            fg_args: &[],
+            home_dir: Some(&root),
+            codex_home: None,
+            claude_config_dir: None,
+            now_unix_ms: now_ms,
+            agent_start_time: None,
+            open_paths: &[],
+            shared_cwd_ambiguous: false,
+        };
+        assert_eq!(GeminiProfile.probe_local_ctx(&gemini_probe), None);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn issue_391_no_cross_file_fallthrough_claude_resume_and_codex_cache_math() {
+        let root = temp_test_dir("issue-391-fallthrough-resume-codex");
+        let now_ms: u64 = 1_800_000_000_000;
+        let project_cwd = root.join("workspace/demo");
+        let _ = fs::create_dir_all(&project_cwd);
+        let slug = encode_claude_project_slug(&project_cwd)[0].clone();
+        let claude_proj = root.join(".claude/projects").join(slug);
+        let _ = fs::create_dir_all(&claude_proj);
+
+        // Older file has 80% ctx; newer active file has only 70 KiB of tool output (no usage yet).
+        let old_file = claude_proj.join("sess-old.jsonl");
+        let _ = fs::write(
+            &old_file,
+            "{\"type\":\"assistant\",\"isSidechain\":false,\"message\":{\"model\":\"claude-opus-4-6\",\"usage\":{\"input_tokens\":160000}}}\n",
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let active_file = claude_proj.join("sess-active.jsonl");
+        let big_tool_line = format!("{{\"type\":\"tool_result\",\"content\":\"{}\"}}\n", "x".repeat(70 * 1024));
+        let _ = fs::write(&active_file, &big_tool_line);
+
+        // Must NOT fall through from `sess-active.jsonl` to `sess-old.jsonl`!
+        let probe_no_resume = LocalSessionProbe {
+            cwd: Some(&project_cwd),
+            fg_args: &[],
+            home_dir: Some(&root),
+            codex_home: None,
+            claude_config_dir: None,
+            now_unix_ms: now_ms,
+            agent_start_time: None,
+            open_paths: &[],
+            shared_cwd_ambiguous: false,
+        };
+        assert_eq!(ClaudeProfile.probe_local_ctx(&probe_no_resume), None);
+
+        // Honoring `--resume sess-old` directly resolves `sess-old.jsonl` (80%).
+        let resume_args = vec!["--resume".to_owned(), "sess-old".to_owned()];
+        let probe_resume = LocalSessionProbe {
+            cwd: Some(&project_cwd),
+            fg_args: &resume_args,
+            home_dir: Some(&root),
+            codex_home: None,
+            claude_config_dir: None,
+            now_unix_ms: now_ms,
+            agent_start_time: Some(SystemTime::now() + std::time::Duration::from_secs(60)),
+            open_paths: &[],
+            shared_cwd_ambiguous: true,
+        };
+        assert_eq!(
+            ClaudeProfile.probe_local_ctx(&probe_resume).map(|r| r.ctx_pct),
+            Some(80)
+        );
+
+        // Codex fallback math: `input_tokens` already includes `cached_input_tokens`.
+        let codex_dir = root.join(".codex/sessions/2026/12/17");
+        let _ = fs::create_dir_all(&codex_dir);
+        let rollout_body = format!(
+            "{{\"type\":\"session_meta\",\"payload\":{{\"cwd\":{}}}}}\n\
+             {{\"type\":\"event_msg\",\"payload\":{{\"type\":\"token_count\",\"info\":{{\"last_token_usage\":{{\"input_tokens\":54400,\"cached_input_tokens\":40000}},\"model_context_window\":272000}}}}}}\n",
+            serde_json::to_string(&project_cwd.to_string_lossy()).unwrap_or_default()
+        );
+        let _ = fs::write(codex_dir.join("rollout-2026-12-17-cache.jsonl"), rollout_body);
+        let codex_probe = LocalSessionProbe {
+            cwd: Some(&project_cwd),
+            fg_args: &[],
+            home_dir: Some(&root),
+            codex_home: None,
+            claude_config_dir: None,
+            now_unix_ms: now_ms,
+            agent_start_time: None,
+            open_paths: &[],
+            shared_cwd_ambiguous: false,
+        };
+        // 54,400 / 272,000 = 20% (NOT (54,400 + 40,000) / 272,000 = 35%!).
+        assert_eq!(
+            CodexProfile.probe_local_ctx(&codex_probe).map(|r| r.ctx_pct),
+            Some(20)
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn issue_391_mtime_start_time_canonical_cwd_ambiguity_and_large_tails() {
+        let root = temp_test_dir("issue-391-mtime-canon-ambig");
+        let now_ms: u64 = 1_800_000_000_000;
+        let real_cwd = root.join("real/project");
+        let _ = fs::create_dir_all(&real_cwd);
+        let link_cwd = root.join("link-project");
+        #[cfg(unix)]
+        let _ = std::os::unix::fs::symlink(&real_cwd, &link_cwd);
+        let probe_cwd = if link_cwd.exists() {
+            link_cwd.as_path()
+        } else {
+            real_cwd.as_path()
+        };
+
+        // 1. Canonical CWD slug matches Claude project directory stored under canonical path.
+        let canon_real = fs::canonicalize(&real_cwd).unwrap_or_else(|_| real_cwd.clone());
+        let canon_slug = encode_claude_project_slug(&canon_real)[0].clone();
+        let claude_proj = root.join(".claude/projects").join(canon_slug);
+        let _ = fs::create_dir_all(&claude_proj);
+
+        // Write 70 older files + 1 newest file with 90 KiB of trailing tool output (> 64 KiB, < 512 KiB).
+        for idx in 0..70 {
+            let p = claude_proj.join(format!("old-{idx:03}.jsonl"));
+            let _ = fs::write(
+                &p,
+                "{\"type\":\"assistant\",\"isSidechain\":false,\"message\":{\"model\":\"claude-opus-4-6\",\"usage\":{\"input_tokens\":180000}}}\n",
+            );
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        let newest = claude_proj.join("newest-turn.jsonl");
+        let tail_pad = format!("{{\"type\":\"tool_result\",\"content\":\"{}\"}}\n", "y".repeat(90 * 1024));
+        let _ = fs::write(
+            &newest,
+            format!(
+                "{{\"type\":\"assistant\",\"isSidechain\":false,\"message\":{{\"model\":\"claude-opus-4-6\",\"usage\":{{\"input_tokens\":50000}}}}}}\n{tail_pad}"
+            ),
+        );
+
+        // Without start-time violation, newest file #71 is picked (25%, not old 90%) even across symlink CWD and 90 KiB tail!
+        let ok_probe = LocalSessionProbe {
+            cwd: Some(probe_cwd),
+            fg_args: &[],
+            home_dir: Some(&root),
+            codex_home: None,
+            claude_config_dir: None,
+            now_unix_ms: now_ms,
+            agent_start_time: Some(SystemTime::UNIX_EPOCH),
+            open_paths: &[],
+            shared_cwd_ambiguous: false,
+        };
+        assert_eq!(
+            ClaudeProfile.probe_local_ctx(&ok_probe).map(|r| r.ctx_pct),
+            Some(25)
+        );
+
+        // Agent started AFTER transcript mtime (without --resume) MUST return None!
+        let future_start = SystemTime::now() + std::time::Duration::from_secs(60);
+        let stale_probe = LocalSessionProbe {
+            agent_start_time: Some(future_start),
+            ..ok_probe.clone()
+        };
+        assert_eq!(ClaudeProfile.probe_local_ctx(&stale_probe), None);
+
+        // Shared-CWD ambiguity without --resume or open-FD MUST return None!
+        let ambig_probe = LocalSessionProbe {
+            shared_cwd_ambiguous: true,
+            ..ok_probe.clone()
+        };
+        assert_eq!(ClaudeProfile.probe_local_ctx(&ambig_probe), None);
+
+        // Open-FD disambiguator resolves exact file even when shared_cwd_ambiguous is true!
+        let open_paths = vec![newest.clone()];
+        let fd_probe = LocalSessionProbe {
+            shared_cwd_ambiguous: true,
+            open_paths: &open_paths,
+            ..ok_probe
+        };
+        assert_eq!(
+            ClaudeProfile.probe_local_ctx(&fd_probe).map(|r| r.ctx_pct),
+            Some(25)
+        );
+
+        // 2. Gemini sha256(canonical_cwd) scoping + >512 KiB truncated pretty-printed JSON tail.
+        let sha_dir = root
+            .join(".gemini/tmp")
+            .join(crate::hash::sha256_hex(canon_real.to_string_lossy().as_bytes()))
+            .join("chats");
+        let _ = fs::create_dir_all(&sha_dir);
+        let big_prefix = "z".repeat(600 * 1024);
+        let big_pretty = format!(
+            "{{\n  \"messages\": [\n    {{\"text\": \"{big_prefix}\"}},\n    {{\n      \"model\": \"gemini-2.5-pro\",\n      \"tokens\": {{\n        \"input\": 314573,\n        \"cached\": 200000\n      }}\n    }}\n  ]\n}}\n"
+        );
+        let _ = fs::write(sha_dir.join("session-big.json"), big_pretty);
+        let gemini_probe = LocalSessionProbe {
+            cwd: Some(probe_cwd),
+            fg_args: &[],
+            home_dir: Some(&root),
+            codex_home: None,
+            claude_config_dir: None,
+            now_unix_ms: now_ms,
+            agent_start_time: Some(SystemTime::UNIX_EPOCH),
+            open_paths: &[],
+            shared_cwd_ambiguous: false,
+        };
+        // 314,573 / 1,048,576 = 30%
+        assert_eq!(
+            GeminiProfile.probe_local_ctx(&gemini_probe).map(|r| r.ctx_pct),
+            Some(30)
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn issue_391_layer_a_gating_and_explicit_markers() {
+        // Plain shell must never parse ctx_pct.
+        assert_eq!(parse_ctx_pct_for_profile("generic_shell", "ctx: 67%"), None);
+        assert_eq!(parse_ctx_pct_for_profile("shell", "Context: 42%"), None);
+
+        // Bare `<n>% left` / `<n>% remaining` and bare `<num>/<den>k` ratios require explicit markers.
+        assert_eq!(parse_ctx_pct_for_profile("agy", "42% left"), None);
+        assert_eq!(parse_ctx_pct_for_profile("agy", "42% remaining"), None);
+        assert_eq!(parse_ctx_pct_for_profile("claude", "120k/200k"), None);
+        assert_eq!(parse_ctx_pct_for_profile("opencode", "42k / 200k"), None);
+
+        // Explicit markers continue to parse accurately.
+        assert_eq!(parse_ctx_pct_for_profile("agy", "42% ctx left"), Some(58));
+        assert_eq!(parse_ctx_pct_for_profile("kimi", "context: 42% remaining"), Some(58));
+        assert_eq!(parse_ctx_pct_for_profile("claude", "ctx 84k/200k"), Some(42));
+        assert_eq!(parse_ctx_pct_for_profile("opencode", "42k / 200k tokens"), Some(21));
     }
 }

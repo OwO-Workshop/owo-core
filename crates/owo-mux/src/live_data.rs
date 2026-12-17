@@ -1217,14 +1217,183 @@ pub fn parse_ps_table(stdout: &str) -> Vec<PsProcEntry> {
     out
 }
 
-/// Walks `procs` starting at `root_pid` and returns the deepest descendant process matching a
-/// specific coding-agent [`AgentProfile`] (plus its argv for `--resume` / `--conversation`
-/// extraction). Returns `None` when the subtree contains only plain shells/utilities.
+/// Live OS metadata inspected for an active agent process (CWD, start time, open transcript paths).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProcessRuntimeMeta {
+    pub cwd: Option<PathBuf>,
+    pub start_time: Option<SystemTime>,
+    pub open_paths: Vec<PathBuf>,
+}
+
+#[cfg(target_os = "macos")]
+fn c_char_grid_to_path(grid: &[[libc::c_char; 32]; 32]) -> Option<PathBuf> {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+
+    let bytes: Vec<u8> = grid
+        .iter()
+        .flatten()
+        .take_while(|&&ch| ch != 0)
+        .map(|&ch| ch as u8)
+        .collect();
+    if bytes.is_empty() {
+        return None;
+    }
+    Some(PathBuf::from(OsString::from_vec(bytes)))
+}
+
+#[cfg(target_os = "macos")]
+#[repr(C)]
+struct ProcFileInfo {
+    fi_openflags: u32,
+    fi_status: u32,
+    fi_offset: libc::off_t,
+    fi_type: i32,
+    fi_guardflags: u32,
+}
+
+#[cfg(target_os = "macos")]
+#[repr(C)]
+struct VnodeFdInfoWithPath {
+    pfi: ProcFileInfo,
+    pvip: libc::vnode_info_path,
+}
+
+#[cfg(target_os = "macos")]
+const PROC_PIDFDVNODEPATHINFO_FLAVOR: libc::c_int = 2;
+
+#[cfg(target_os = "macos")]
+fn inspect_process_runtime_meta(pid: u32) -> ProcessRuntimeMeta {
+    use std::ffi::c_void;
+
+    let Ok(pid_i32) = libc::c_int::try_from(pid) else {
+        return ProcessRuntimeMeta::default();
+    };
+    if pid_i32 <= 0 {
+        return ProcessRuntimeMeta::default();
+    }
+
+    // 1. Live process CWD (`PROC_PIDVNODEPATHINFO`).
+    // SAFETY: `libc::proc_vnodepathinfo` is a C POD struct; zero-initialization is valid.
+    let mut vnode_info: libc::proc_vnodepathinfo = unsafe { std::mem::zeroed() };
+    let vnode_size = std::mem::size_of::<libc::proc_vnodepathinfo>() as libc::c_int;
+    // SAFETY: `vnode_info` points to `vnode_size` writable bytes for `PROC_PIDVNODEPATHINFO`.
+    let vnode_ret = unsafe {
+        libc::proc_pidinfo(
+            pid_i32,
+            libc::PROC_PIDVNODEPATHINFO,
+            0,
+            (&mut vnode_info as *mut libc::proc_vnodepathinfo).cast::<c_void>(),
+            vnode_size,
+        )
+    };
+    let cwd = if vnode_ret > 0 {
+        c_char_grid_to_path(&vnode_info.pvi_cdir.vip_path)
+    } else {
+        None
+    };
+
+    // 2. Process start time (`PROC_PIDTBSDINFO`).
+    // SAFETY: `libc::proc_bsdinfo` is a C POD struct; zero-initialization is valid.
+    let mut bsd_info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+    let bsd_size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+    // SAFETY: `bsd_info` points to `bsd_size` writable bytes for `PROC_PIDTBSDINFO`.
+    let bsd_ret = unsafe {
+        libc::proc_pidinfo(
+            pid_i32,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            (&mut bsd_info as *mut libc::proc_bsdinfo).cast::<c_void>(),
+            bsd_size,
+        )
+    };
+    let start_time = if bsd_ret > 0 && bsd_info.pbi_start_tvsec > 0 {
+        let nanos = u32::try_from(bsd_info.pbi_start_tvusec.min(999_999))
+            .unwrap_or(0)
+            .saturating_mul(1_000);
+        UNIX_EPOCH.checked_add(Duration::new(bsd_info.pbi_start_tvsec, nanos))
+    } else {
+        None
+    };
+
+    // 3. Open transcript-like file descriptors (`PROC_PIDLISTFDS` + `PROC_PIDFDVNODEPATHINFO`),
+    //    strictly bounded to 512 FDs and filtered to `.jsonl`/`.json` regular paths.
+    const MAX_INSPECTED_FDS: usize = 512;
+    let mut open_paths = Vec::new();
+    // SAFETY: Passing NULL with size 0 queries the required buffer size for `PROC_PIDLISTFDS`.
+    let list_bytes =
+        unsafe { libc::proc_pidinfo(pid_i32, libc::PROC_PIDLISTFDS, 0, std::ptr::null_mut(), 0) };
+    let fd_entry_size = std::mem::size_of::<libc::proc_fdinfo>();
+    if list_bytes > 0 && fd_entry_size > 0 {
+        let count = ((list_bytes as usize) / fd_entry_size).min(MAX_INSPECTED_FDS);
+        // SAFETY: `libc::proc_fdinfo` is a C POD struct; zero-initialization is valid.
+        let mut fds: Vec<libc::proc_fdinfo> = vec![unsafe { std::mem::zeroed() }; count];
+        let buf_bytes = (fds.len().saturating_mul(fd_entry_size)) as libc::c_int;
+        // SAFETY: `fds` holds `buf_bytes` writable bytes for `PROC_PIDLISTFDS`.
+        let actual_bytes = unsafe {
+            libc::proc_pidinfo(
+                pid_i32,
+                libc::PROC_PIDLISTFDS,
+                0,
+                fds.as_mut_ptr().cast::<c_void>(),
+                buf_bytes,
+            )
+        };
+        if actual_bytes > 0 {
+            let filled = ((actual_bytes as usize) / fd_entry_size).min(fds.len());
+            for fd_info in &fds[..filled] {
+                if fd_info.proc_fdtype != libc::PROX_FDTYPE_VNODE as u32 {
+                    continue;
+                }
+                // SAFETY: `VnodeFdInfoWithPath` matches `struct vnode_fdinfowithpath` in `<sys/proc_info.h>` (C POD).
+                let mut fdv: VnodeFdInfoWithPath = unsafe { std::mem::zeroed() };
+                let fdv_size = std::mem::size_of::<VnodeFdInfoWithPath>() as libc::c_int;
+                // SAFETY: `fdv` points to `fdv_size` writable bytes for `PROC_PIDFDVNODEPATHINFO`.
+                let fdv_ret = unsafe {
+                    libc::proc_pidfdinfo(
+                        pid_i32,
+                        fd_info.proc_fd,
+                        PROC_PIDFDVNODEPATHINFO_FLAVOR,
+                        (&mut fdv as *mut VnodeFdInfoWithPath).cast::<c_void>(),
+                        fdv_size,
+                    )
+                };
+                if fdv_ret > 0 {
+                    if let Some(path) = c_char_grid_to_path(&fdv.pvip.vip_path) {
+                        if matches!(
+                            path.extension().and_then(|e| e.to_str()),
+                            Some("jsonl" | "json")
+                        ) && !open_paths.contains(&path)
+                        {
+                            open_paths.push(path);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    ProcessRuntimeMeta {
+        cwd,
+        start_time,
+        open_paths,
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn inspect_process_runtime_meta(_pid: u32) -> ProcessRuntimeMeta {
+    ProcessRuntimeMeta::default()
+}
+
+/// Walks `procs` breadth-first starting at `root_pid` and returns the shallowest descendant
+/// process matching a specific coding-agent [`AgentProfile`], along with its `agent_pid` and argv
+/// (for `--resume` / `--conversation` extraction). Returns `None` when the subtree contains only
+/// plain shells/utilities.
 #[must_use]
 pub fn resolve_descendant_agent_process(
     root_pid: u32,
     procs: &[PsProcEntry],
-) -> Option<(&'static dyn AgentProfile, Vec<String>)> {
+) -> Option<(u32, &'static dyn AgentProfile, Vec<String>)> {
     if root_pid == 0 {
         return None;
     }
@@ -1237,13 +1406,15 @@ pub fn resolve_descendant_agent_process(
             .or_default()
             .push(entry.pid);
     }
+    for kids in children_by_ppid.values_mut() {
+        kids.sort_unstable();
+    }
 
     let mut queue = std::collections::VecDeque::new();
     let mut visited = HashSet::new();
     queue.push_back(root_pid);
     visited.insert(root_pid);
 
-    let mut matched: Option<(&'static dyn AgentProfile, Vec<String>)> = None;
     let mut steps = 0usize;
     while let Some(pid) = queue.pop_front() {
         steps += 1;
@@ -1253,7 +1424,7 @@ pub fn resolve_descendant_agent_process(
         if let Some(entry) = by_pid.get(&pid) {
             let profile = detect_agent_profile(&entry.program, &entry.args, None);
             if profile.id() != "generic_shell" {
-                matched = Some((profile, entry.args.clone()));
+                return Some((entry.pid, profile, entry.args.clone()));
             }
         }
         if let Some(kids) = children_by_ppid.get(&pid) {
@@ -1264,11 +1435,11 @@ pub fn resolve_descendant_agent_process(
             }
         }
     }
-    matched
+    None
 }
 
 /// Pure testable Layer B session telemetry probe using a pre-captured `ps` snapshot and explicit
-/// directory overrides (zero subprocesses, zero credentials).
+/// directory overrides (zero subprocesses, zero OS process queries, zero credentials).
 #[must_use]
 pub fn probe_sessions_agent_telemetry_with_ps(
     targets: &[SessionPollTarget],
@@ -1278,11 +1449,53 @@ pub fn probe_sessions_agent_telemetry_with_ps(
     claude_config_dir: Option<&Path>,
     now_unix_ms: u64,
 ) -> Vec<LiveDataUpdate> {
-    let mut updates = Vec::with_capacity(targets.len());
+    probe_sessions_agent_telemetry_with_meta(
+        targets,
+        ps_procs,
+        home_dir,
+        codex_home,
+        claude_config_dir,
+        now_unix_ms,
+        |_| ProcessRuntimeMeta::default(),
+    )
+}
+
+/// Testable Layer B session telemetry probe parameterized by a per-PID [`ProcessRuntimeMeta`]
+/// seam (live CWD, process start time, open transcript FDs) plus cross-session ambiguity refusal
+/// when multiple live sessions share the same `(profile, canonical_cwd)`.
+#[must_use]
+pub fn probe_sessions_agent_telemetry_with_meta<F>(
+    targets: &[SessionPollTarget],
+    ps_procs: &[PsProcEntry],
+    home_dir: Option<&Path>,
+    codex_home: Option<&Path>,
+    claude_config_dir: Option<&Path>,
+    now_unix_ms: u64,
+    mut resolve_proc_meta: F,
+) -> Vec<LiveDataUpdate>
+where
+    F: FnMut(u32) -> ProcessRuntimeMeta,
+{
+    struct ResolvedTarget {
+        session_id: String,
+        profile_id: String,
+        fg_args: Vec<String>,
+        supports_ctx: bool,
+        effective_cwd: Option<PathBuf>,
+        canonical_cwd: Option<PathBuf>,
+        proc_meta: ProcessRuntimeMeta,
+    }
+
+    let mut resolved_targets = Vec::with_capacity(targets.len());
+    let mut cwd_group_counts: HashMap<(String, PathBuf), usize> = HashMap::new();
+
     for target in targets {
-        let resolved: Option<(&'static dyn AgentProfile, Vec<String>)> = target
+        let resolved: Option<(Option<u32>, &'static dyn AgentProfile, Vec<String>)> = target
             .child_pid
-            .and_then(|pid| resolve_descendant_agent_process(pid, ps_procs))
+            .and_then(|pid| {
+                resolve_descendant_agent_process(pid, ps_procs)
+                    .map(|(agent_pid, profile, args)| (Some(agent_pid), profile, args))
+            })
             .or_else(|| {
                 if target.child_pid.is_some() && !ps_procs.is_empty() {
                     // Live `ps` snapshot ran and found no agent child under this PTY PID.
@@ -1293,7 +1506,7 @@ pub fn probe_sessions_agent_telemetry_with_ps(
                         .unwrap_or_default();
                     let p = detect_agent_profile(&prog, &args, None);
                     if p.id() != "generic_shell" {
-                        Some((p, args))
+                        Some((target.child_pid, p, args))
                     } else {
                         None
                     }
@@ -1304,7 +1517,7 @@ pub fn probe_sessions_agent_telemetry_with_ps(
                         .map(split_command_line)
                         .and_then(|(prog, args)| {
                             let p = detect_agent_profile(&prog, &args, None);
-                            (p.id() != "generic_shell").then_some((p, args))
+                            (p.id() != "generic_shell").then_some((target.child_pid, p, args))
                         })
                         .or_else(|| {
                             target
@@ -1313,37 +1526,81 @@ pub fn probe_sessions_agent_telemetry_with_ps(
                                 .map(canonical_profile_id)
                                 .filter(|id| *id != "generic_shell")
                                 .and_then(profile_by_id)
-                                .map(|p| (p, Vec::new()))
+                                .map(|p| (target.child_pid, p, Vec::new()))
                         })
                 }
             });
 
-        let (profile_id, fg_args, supports_ctx) = match resolved {
-            Some((profile, args)) => (
+        let (agent_pid, profile_id, fg_args, supports_ctx) = match resolved {
+            Some((pid, profile, args)) => (
+                pid,
                 profile.id().to_owned(),
                 args,
                 profile.capabilities().supports_ctx,
             ),
-            None => ("generic_shell".to_owned(), Vec::new(), false),
+            None => (None, "generic_shell".to_owned(), Vec::new(), false),
         };
 
-        let reading = if supports_ctx {
+        let proc_meta = if supports_ctx {
+            agent_pid.map(&mut resolve_proc_meta).unwrap_or_default()
+        } else {
+            ProcessRuntimeMeta::default()
+        };
+        let effective_cwd = proc_meta.cwd.clone().or_else(|| target.cwd.clone());
+        let canonical_cwd = effective_cwd
+            .as_deref()
+            .map(|p| fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()));
+
+        if supports_ctx {
+            if let Some(ref canon) = canonical_cwd {
+                *cwd_group_counts
+                    .entry((profile_id.clone(), canon.clone()))
+                    .or_insert(0) += 1;
+            }
+        }
+
+        resolved_targets.push(ResolvedTarget {
+            session_id: target.session_id.clone(),
+            profile_id,
+            fg_args,
+            supports_ctx,
+            effective_cwd,
+            canonical_cwd,
+            proc_meta,
+        });
+    }
+
+    let mut updates = Vec::with_capacity(resolved_targets.len());
+    for item in resolved_targets {
+        let shared_cwd_ambiguous = item.supports_ctx
+            && item.canonical_cwd.as_ref().is_some_and(|canon| {
+                cwd_group_counts
+                    .get(&(item.profile_id.clone(), canon.clone()))
+                    .copied()
+                    .unwrap_or(0)
+                    > 1
+            });
+
+        let reading = if item.supports_ctx {
             let probe = LocalSessionProbe {
-                cwd: target.cwd.as_deref(),
-                fg_args: &fg_args,
+                cwd: item.effective_cwd.as_deref(),
+                fg_args: &item.fg_args,
                 home_dir,
                 codex_home,
                 claude_config_dir,
                 now_unix_ms,
+                agent_start_time: item.proc_meta.start_time,
+                open_paths: &item.proc_meta.open_paths,
+                shared_cwd_ambiguous,
             };
-            probe_local_ctx_for_profile(&profile_id, &probe)
+            probe_local_ctx_for_profile(&item.profile_id, &probe)
         } else {
             None
         };
 
         updates.push(LiveDataUpdate::SessionAgentTelemetry {
-            session_id: target.session_id.clone(),
-            agent_profile: profile_id,
+            session_id: item.session_id,
+            agent_profile: item.profile_id,
             ctx_pct: reading.as_ref().map(|r| r.ctx_pct),
             model: reading.as_ref().and_then(|r| r.model.clone()),
             quota: reading.and_then(|r| r.quota),
@@ -1377,13 +1634,14 @@ pub fn probe_sessions_agent_telemetry(targets: &[SessionPollTarget]) -> Vec<Live
     let claude_dir = std::env::var_os("CLAUDE_CONFIG_DIR")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from);
-    probe_sessions_agent_telemetry_with_ps(
+    probe_sessions_agent_telemetry_with_meta(
         targets,
         &ps_procs,
         home.as_deref(),
         codex_home.as_deref(),
         claude_dir.as_deref(),
         current_unix_ms(),
+        inspect_process_runtime_meta,
     )
 }
 
@@ -2252,6 +2510,164 @@ mod daemon_health_tests {
         assert!(!b_titles
             .iter()
             .any(|t| matches!(t.as_str(), "a-home.md" | "a-local.json")));
+
+        let _ = fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[test]
+    fn issue_391_shallowest_agent_pid_live_cwd_and_shared_cwd_ambiguity_refusal(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let root = std::env::temp_dir().join(format!(
+            "owo-mux-live-data-391-{}-{}",
+            std::process::id(),
+            current_unix_ms()
+        ));
+        let repo_a = root.join("repo-a");
+        let repo_b = root.join("repo-b");
+        fs::create_dir_all(&repo_a)?;
+        fs::create_dir_all(&repo_b)?;
+
+        // 1. Shallowest matching agent process wins over deeper subagent child, returning agent_pid.
+        let ps = parse_ps_table(
+            "100 1 /bin/zsh\n\
+             101 100 /usr/local/bin/agy --conversation conv-main\n\
+             102 101 /usr/local/bin/claude --resume subagent-child\n",
+        );
+        let resolved = resolve_descendant_agent_process(100, &ps);
+        assert!(resolved.is_some());
+        if let Some((agent_pid, profile, args)) = resolved {
+            assert_eq!(agent_pid, 101);
+            assert_eq!(profile.id(), "agy");
+            assert_eq!(args, vec!["--conversation", "conv-main"]);
+        }
+
+        // 2. Two live Claude sessions sharing the same canonical CWD without `--resume` or open-FD
+        //    must BOTH return `None` (refuse to guess), whereas a third session in a different live
+        //    process CWD (`PROC_PIDVNODEPATHINFO`) or with an open-FD disambiguator resolves cleanly.
+        let canon_a = fs::canonicalize(&repo_a)?;
+        let canon_b = fs::canonicalize(&repo_b)?;
+        let slug_of = |p: &Path| -> String {
+            p.to_string_lossy()
+                .chars()
+                .map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '-' })
+                .collect()
+        };
+        let claude_a = root.join(".claude/projects").join(slug_of(&canon_a));
+        let claude_b = root.join(".claude/projects").join(slug_of(&canon_b));
+        fs::create_dir_all(&claude_a)?;
+        fs::create_dir_all(&claude_b)?;
+        let file_a1 = claude_a.join("sess-a1.jsonl");
+        let file_b1 = claude_b.join("sess-b1.jsonl");
+        fs::write(
+            &file_a1,
+            "{\"type\":\"assistant\",\"isSidechain\":false,\"message\":{\"model\":\"claude-opus-4-6\",\"usage\":{\"input_tokens\":60000}}}\n",
+        )?;
+        fs::write(
+            &file_b1,
+            "{\"type\":\"assistant\",\"isSidechain\":false,\"message\":{\"model\":\"claude-opus-4-6\",\"usage\":{\"input_tokens\":100000}}}\n",
+        )?;
+
+        let procs = parse_ps_table(
+            "200 1 /bin/zsh\n\
+             201 200 /usr/local/bin/claude\n\
+             300 1 /bin/zsh\n\
+             301 300 /usr/local/bin/claude\n\
+             400 1 /bin/zsh\n\
+             401 400 /usr/local/bin/claude\n",
+        );
+        let targets = vec![
+            SessionPollTarget {
+                session_id: "s-a1".into(),
+                child_pid: Some(200),
+                cwd: Some(repo_a.clone()),
+                command: Some("/bin/zsh".into()),
+                agent_profile: None,
+            },
+            SessionPollTarget {
+                session_id: "s-a2".into(),
+                child_pid: Some(300),
+                cwd: Some(repo_a.clone()),
+                command: Some("/bin/zsh".into()),
+                agent_profile: None,
+            },
+            SessionPollTarget {
+                session_id: "s-b-cd".into(),
+                child_pid: Some(400),
+                // Spawn CWD was repo_a, but live process CWD moved to repo_b!
+                cwd: Some(repo_a.clone()),
+                command: Some("/bin/zsh".into()),
+                agent_profile: None,
+            },
+        ];
+
+        let updates = probe_sessions_agent_telemetry_with_meta(
+            &targets,
+            &procs,
+            Some(&root),
+            None,
+            None,
+            1_800_000_000_000,
+            |pid| match pid {
+                201 => ProcessRuntimeMeta {
+                    cwd: Some(repo_a.clone()),
+                    start_time: Some(UNIX_EPOCH),
+                    open_paths: Vec::new(),
+                },
+                301 => ProcessRuntimeMeta {
+                    cwd: Some(repo_a.clone()),
+                    start_time: Some(UNIX_EPOCH),
+                    open_paths: vec![file_a1.clone()],
+                },
+                401 => ProcessRuntimeMeta {
+                    cwd: Some(repo_b.clone()),
+                    start_time: Some(UNIX_EPOCH),
+                    open_paths: Vec::new(),
+                },
+                _ => ProcessRuntimeMeta::default(),
+            },
+        );
+
+        let ctx_for = |sid: &str| -> Option<u8> {
+            updates.iter().find_map(|u| match u {
+                LiveDataUpdate::SessionAgentTelemetry {
+                    session_id,
+                    ctx_pct,
+                    ..
+                } if session_id == sid => *ctx_pct,
+                _ => None,
+            })
+        };
+        // s-a1 has NO open-FD / `--resume` while sharing (claude, repo_a) with s-a2 => refuses to guess!
+        assert_eq!(ctx_for("s-a1"), None);
+        // s-a2 HAS an open-FD disambiguator => resolves 30% cleanly!
+        assert_eq!(ctx_for("s-a2"), Some(30));
+        // s-b-cd's live process CWD is repo_b (not shared!) => resolves 50% cleanly!
+        assert_eq!(ctx_for("s-b-cd"), Some(50));
+
+        #[cfg(target_os = "macos")]
+        {
+            let open_probe_file = root.join("live-open-fd-check.jsonl");
+            let _held = fs::File::create(&open_probe_file)?;
+            let self_meta = inspect_process_runtime_meta(std::process::id());
+            assert!(
+                self_meta.cwd.is_some(),
+                "PROC_PIDVNODEPATHINFO must resolve live CWD for current process"
+            );
+            assert!(
+                self_meta.start_time.is_some(),
+                "PROC_PIDTBSDINFO must resolve process start_time for current process"
+            );
+            let canon_probe = fs::canonicalize(&open_probe_file)?;
+            assert!(
+                self_meta.open_paths.iter().any(|p| {
+                    p == &open_probe_file
+                        || fs::canonicalize(p).ok().as_ref() == Some(&canon_probe)
+                }),
+                "PROC_PIDLISTFDS + PROC_PIDFDVNODEPATHINFO must detect open .jsonl FD (got {:?})",
+                self_meta.open_paths
+            );
+        }
 
         let _ = fs::remove_dir_all(&root);
         Ok(())

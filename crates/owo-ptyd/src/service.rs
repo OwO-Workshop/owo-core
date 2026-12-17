@@ -1415,6 +1415,9 @@ impl PtydService {
                         codex_home: codex_home.as_deref(),
                         claude_config_dir: claude_dir.as_deref(),
                         now_unix_ms: crate::db::now_unix_ms(),
+                        agent_start_time: None,
+                        open_paths: &[],
+                        shared_cwd_ambiguous: false,
                     };
                     probe_local_ctx_for_profile(profile.id(), &probe).map(|r| r.ctx_pct)
                 })

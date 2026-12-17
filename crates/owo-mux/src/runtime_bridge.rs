@@ -14,7 +14,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use owo_ctl::agent_profile::{
-    canonical_profile_id, parse_screen_quota_for_profile, ProviderQuotaReading,
+    canonical_profile_id, parse_screen_quota_for_profile, profile_by_id, ProviderQuotaReading,
 };
 pub use owo_ctl::agent_profile::{
     detect_busy_state_for_profile, parse_ctx_pct_for_profile, strip_ansi_text,
@@ -146,6 +146,9 @@ pub fn classify_pty_output_reaction(lines: &[&str]) -> Option<(&'static str, Str
     None
 }
 
+/// Maximum trailing non-empty visible rows scanned by Layer A for live `ctx_pct` status footers.
+const LAYER_A_FOOTER_LINES: usize = 6;
+
 fn inspect_screen_telemetry(
     profile_id: &str,
     screen: &Vt100Screen,
@@ -157,16 +160,20 @@ fn inspect_screen_telemetry(
         .osc_agent_signal()
         .unwrap_or_else(|| detect_busy_state_for_profile(profile_id, &line_refs));
     let canonical = canonical_profile_id(profile_id);
+    let supports_ctx = profile_by_id(canonical).is_some_and(|p| p.capabilities().supports_ctx);
+    let ctx_pct = if supports_ctx {
+        let non_empty: Vec<&str> = visible
+            .iter()
+            .map(String::as_str)
+            .filter(|l| !strip_ansi_text(l).trim().is_empty())
+            .collect();
+        let start = non_empty.len().saturating_sub(LAYER_A_FOOTER_LINES);
+        let footer = non_empty[start..].join("\n");
+        parse_ctx_pct_for_profile(canonical, &footer)
+    } else {
+        None
+    };
     let joined_visible = visible.join("\n");
-    let mut ctx_pct = parse_ctx_pct_for_profile(canonical, &joined_visible);
-    if ctx_pct.is_none() {
-        for line in screen.recent_scrollback_tail(8).iter().rev() {
-            if let Some(v) = parse_ctx_pct_for_profile(canonical, line) {
-                ctx_pct = Some(v);
-                break;
-            }
-        }
-    }
     let screen_quota = parse_screen_quota_for_profile(canonical, &joined_visible, now_unix_ms);
     (signal, ctx_pct, screen_quota)
 }
@@ -2805,18 +2812,40 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                 model: _,
                 quota,
             } => {
+                let prev_canonical = self
+                    .shell
+                    .left_rail()
+                    .sessions()
+                    .iter()
+                    .find(|s| s.id == session_id)
+                    .map(|s| canonical_profile_id(&s.agent_type));
+                let next_canonical = canonical_profile_id(&agent_profile);
                 let _ = self
                     .shell
                     .set_session_agent_profile(&session_id, &agent_profile);
+                if next_canonical == "generic_shell"
+                    || prev_canonical.is_some_and(|prev| prev != next_canonical)
+                {
+                    if let Some(act) = self.session_activity.get_mut(&session_id) {
+                        act.layer_a_ctx_ms = None;
+                        act.last_ctx_pct = None;
+                    }
+                }
+                let now_ms = self.clock.now_ms();
+                let layer_a_fresh = self
+                    .session_activity
+                    .get(&session_id)
+                    .and_then(|a| a.layer_a_ctx_ms)
+                    .is_some_and(|ts| now_ms.saturating_sub(ts) <= LAYER_A_CTX_FRESH_MS);
                 if let Some(pct) = ctx_pct {
-                    let now_ms = self.clock.now_ms();
-                    let layer_a_fresh = self
-                        .session_activity
-                        .get(&session_id)
-                        .and_then(|a| a.layer_a_ctx_ms)
-                        .is_some_and(|ts| now_ms.saturating_sub(ts) <= LAYER_A_CTX_FRESH_MS);
                     if !layer_a_fresh {
                         let _ = self.shell.set_session_ctx_pct(&session_id, pct);
+                    }
+                } else if !layer_a_fresh {
+                    let _ = self.shell.clear_session_ctx_pct(&session_id);
+                    if let Some(act) = self.session_activity.get_mut(&session_id) {
+                        act.layer_a_ctx_ms = None;
+                        act.last_ctx_pct = None;
                     }
                 }
                 if let Some(q) = quota {
@@ -3534,20 +3563,59 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                 if let Some(act) = self.session_activity.get_mut(sid) {
                     act.pty_error = link_state == SessionLinkState::Disconnected;
                 }
+                let existing_canonical = self
+                    .shell
+                    .left_rail()
+                    .sessions()
+                    .iter()
+                    .find(|s| s.id == sid)
+                    .map(|s| canonical_profile_id(&s.agent_type));
                 if let Some(profile) = sobj
                     .get("agent_profile")
                     .and_then(Value::as_str)
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                 {
-                    let _ = self.shell.set_session_agent_profile(sid, profile);
+                    let incoming_canonical = canonical_profile_id(profile);
+                    // Do not let `owo-ptyd` (which lacks descendant `ps` unwrapping for
+                    // wrapped node/bun/python agents) downgrade a Mux-detected agent profile.
+                    let would_downgrade = incoming_canonical == "generic_shell"
+                        && existing_canonical.is_some_and(|prev| prev != "generic_shell");
+                    if !would_downgrade {
+                        let _ = self.shell.set_session_agent_profile(sid, profile);
+                        if incoming_canonical == "generic_shell"
+                            || existing_canonical.is_some_and(|prev| prev != incoming_canonical)
+                        {
+                            if let Some(act) = self.session_activity.get_mut(sid) {
+                                act.layer_a_ctx_ms = None;
+                                act.last_ctx_pct = None;
+                            }
+                        }
+                    }
                 }
                 if let Some(ctx) = sobj
                     .get("ctx_pct")
                     .and_then(Value::as_u64)
                     .and_then(|v| u8::try_from(v.min(100)).ok())
                 {
-                    let _ = self.shell.set_session_ctx_pct(sid, ctx);
+                    let now_ms = self.clock.now_ms();
+                    let layer_a_fresh = self
+                        .session_activity
+                        .get(sid)
+                        .and_then(|a| a.layer_a_ctx_ms)
+                        .is_some_and(|ts| now_ms.saturating_sub(ts) <= LAYER_A_CTX_FRESH_MS);
+                    let current_supports_ctx = self
+                        .shell
+                        .left_rail()
+                        .sessions()
+                        .iter()
+                        .find(|s| s.id == sid)
+                        .map(|s| canonical_profile_id(&s.agent_type))
+                        .and_then(profile_by_id)
+                        .is_some_and(|p| p.capabilities().supports_ctx);
+                    if !layer_a_fresh && current_supports_ctx {
+                        let _ = self.shell.set_session_ctx_pct(sid, ctx);
+                    }
                 }
             }
         }
@@ -4042,12 +4110,15 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         if let Some(v) = extract_pct_u8(obj, &["ssd_pct", "ssd", "disk_pct"]) {
             tele.ssd_pct = v;
         }
-        if let Some(v) = extract_pct_u8(obj, &["ctx_pct", "context_pct", "ctx"]) {
-            tele.ctx_pct = Some(v);
-            let snap = self.shell.monitor_wire_mut().snapshot_mut();
-            snap.ctx_pct = Some(v);
-            snap.has_agent_telemetry = true;
-        }
+        let scoped_ctx = obj
+            .get("session_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|sid| {
+                extract_pct_u8(obj, &["ctx_pct", "context_pct", "ctx"])
+                    .map(|v| (sid.to_owned(), v))
+            });
         let five_h = extract_pct_u8(obj, &["window_5h_pct", "usage_5h_pct", "5h_pct", "5h"]);
         let seven_d = extract_pct_u8(obj, &["window_7d_pct", "usage_7d_pct", "7d_pct", "7d"]);
         if let Some(v) = five_h {
@@ -4063,6 +4134,21 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             snap.has_agent_telemetry = true;
         }
         self.shell.set_telemetry(tele);
+
+        if let Some((sid, v)) = scoped_ctx {
+            let supports_ctx = self
+                .shell
+                .left_rail()
+                .sessions()
+                .iter()
+                .find(|s| s.id == sid)
+                .map(|s| canonical_profile_id(&s.agent_type))
+                .and_then(profile_by_id)
+                .is_some_and(|p| p.capabilities().supports_ctx);
+            if supports_ctx {
+                let _ = self.shell.set_session_ctx_pct(&sid, v);
+            }
+        }
 
         if five_h.is_some() || seven_d.is_some() {
             let explicit_provider = obj
@@ -10528,8 +10614,13 @@ mod tests {
             parse_ctx_pct_for_profile("grok", "context window: 42%"),
             Some(42)
         );
-        assert_eq!(parse_ctx_pct_for_profile("agy", "42% left"), Some(58));
-        assert_eq!(parse_ctx_pct_for_profile("agy", "42% remaining"), Some(58));
+        assert_eq!(parse_ctx_pct_for_profile("agy", "42% ctx left"), Some(58));
+        assert_eq!(
+            parse_ctx_pct_for_profile("agy", "context: 42% remaining"),
+            Some(58)
+        );
+        assert_eq!(parse_ctx_pct_for_profile("agy", "42% left"), None);
+        assert_eq!(parse_ctx_pct_for_profile("agy", "42% remaining"), None);
         assert_eq!(
             parse_ctx_pct_for_profile("claude", "Context left until auto-compact: 18%"),
             Some(82)
@@ -10539,21 +10630,32 @@ mod tests {
             Some(27)
         );
 
-        // Token ratios & ANSI stripping.
-        assert_eq!(parse_ctx_pct_for_profile("agy", "120k/200k"), Some(60));
-        assert_eq!(parse_ctx_pct_for_profile("claude", "84.5k / 200k"), Some(42));
+        // Token ratios & ANSI stripping (require explicit ctx/context/token marker).
+        assert_eq!(
+            parse_ctx_pct_for_profile("agy", "ctx 120k/200k"),
+            Some(60)
+        );
+        assert_eq!(parse_ctx_pct_for_profile("agy", "120k/200k"), None);
+        assert_eq!(
+            parse_ctx_pct_for_profile("claude", "84.5k / 200k tokens"),
+            Some(42)
+        );
         assert_eq!(
             parse_ctx_pct_for_profile("codex", "120,000/200,000 tokens"),
             Some(60)
         );
-        assert_eq!(parse_ctx_pct_for_profile("agy", "45k/1M"), Some(5));
-        assert_eq!(parse_ctx_pct_for_profile("agy", "120k/0k"), None);
+        assert_eq!(
+            parse_ctx_pct_for_profile("agy", "45k/1M tokens"),
+            Some(5)
+        );
+        assert_eq!(parse_ctx_pct_for_profile("agy", "120k/0k tokens"), None);
         assert_eq!(
             parse_ctx_pct_for_profile("agy", "\x1b[32mContext:\x1b[0m 42%"),
             Some(42)
         );
 
         // Pillar 6 truthfulness.
+        assert_eq!(parse_ctx_pct_for_profile("shell", "ctx: 42%"), None);
         assert_eq!(parse_ctx_pct_for_profile("shell", "CPU 45% RAM 60%"), None);
         assert_eq!(parse_ctx_pct_for_profile("agy", "battery 42% left"), None);
         assert_eq!(parse_ctx_pct_for_profile("shell", "test result: ok. 10/10"), None);

@@ -2156,6 +2156,7 @@ fn live_pty_drives_working_idle_attn_focus_clear_error_and_layout_invariance() -
 
     // Create a second live session so we have both an active session (s1) and an unfocused session (s2).
     let s1 = rt.shell().left_rail().active_session_id().to_owned();
+    let _ = rt.shell_mut().set_session_agent_profile(&s1, "agy");
     let s2 = rt.shell_mut().left_rail_mut().create_live_shell_session(
         None,
         "worker",
@@ -3822,21 +3823,23 @@ fn ticket_192_agent_profile_parser_parity_between_ptyd_and_mux() {
         ("agy", "ctx: 42%", Some(42)),
         ("agy", "ctx 42%", Some(42)),
         ("agy", "gemini-2.5-pro (92% context left)", Some(8)),
-        ("agy", "45k/1M", Some(5)),
+        ("agy", "45k/1M tokens", Some(5)),
         ("claude", "Context: 42%", Some(42)),
         ("claude", "Context left until auto-compact: 18%", Some(82)),
-        ("claude", "84.5k / 200k", Some(42)),
+        ("claude", "84.5k / 200k tokens", Some(42)),
         ("codex", "42% context", Some(42)),
         ("codex", "73% context left", Some(27)),
         ("codex", "120,000/200,000 tokens", Some(60)),
         ("kimi", "42% of context", Some(42)),
-        ("kimi", "42% remaining", Some(58)),
+        ("kimi", "context: 42% remaining", Some(58)),
         ("grok", "context window: 42%", Some(42)),
-        ("grok", "120k/200k", Some(60)),
-        ("generic_shell", "\x1b[36mctx:\x1b[0m 67%", Some(67)),
+        ("grok", "ctx 120k/200k", Some(60)),
+        ("generic_shell", "\x1b[36mctx:\x1b[0m 67%", None),
         ("generic_shell", "CPU 45% RAM 60% SSD 55%", None),
         ("agy", "battery 42% left", None),
-        ("codex", "120k/0k", None),
+        ("agy", "42% left", None),
+        ("grok", "120k/200k", None),
+        ("codex", "120k/0k tokens", None),
     ];
 
     for &(profile_id, sample, expected) in ctx_cases {
@@ -3904,6 +3907,7 @@ fn ticket_192_anti_flicker_hysteresis_and_live_ctx_telemetry_strip_and_monitor()
     let mut rt = MuxRuntime::new_live(clock.clone(), target, MockAudioBackend::new(), true, None)?;
 
     let s1 = rt.shell().left_rail().active_session_id().to_owned();
+    let _ = rt.shell_mut().set_session_agent_profile(&s1, "agy");
     let s2 = rt.shell_mut().left_rail_mut().create_live_shell_session(
         None,
         "plain-shell",
@@ -3975,9 +3979,9 @@ fn ticket_192_anti_flicker_hysteresis_and_live_ctx_telemetry_strip_and_monitor()
         "active spinner / Thinking indicator must keep working even past 12s silence"
     );
 
-    // 4. Token-ratio update (`120k/200k` -> 60%) + idle prompt settles cleanly after 1_500ms
+    // 4. Token-ratio update (`120k/200k tokens` -> 60%) + idle prompt settles cleanly after 1_500ms
     //    (not before!), and retains latest observed ctx_pct across non-context lines.
-    peer_1.write_all(b"\x1b[2J\x1b[HAll edits applied.\r\n> \r\n120k/200k \xc2\xb7 agy\r\n")?;
+    peer_1.write_all(b"\x1b[2J\x1b[HAll edits applied.\r\n> \r\n120k/200k tokens \xc2\xb7 agy\r\n")?;
     let _ = rt.poll_active_terminal()?;
     assert_eq!(rt.shell().telemetry().ctx_pct, Some(60));
     assert_eq!(status_of(&rt, &s1), Some(SessionStatus::Running));
@@ -8169,5 +8173,164 @@ fn ticket_243_e2e_external_rename_folder_sync_and_close_all_never_respawns_zsh()
     ptyd_daemon.stop();
     server.stop();
     let _ = fs::remove_dir_all(&tmp);
+    Ok(())
+}
+
+#[test]
+fn issue_391_session_switch_clears_ctx_blocks_unscoped_stats_and_ptyd_downgrade() -> TestResult {
+    let clock = ManualClock::new(10_000);
+    let target = MetalOffscreenTarget::new()?;
+    let mut rt = MuxRuntime::new_live(clock.clone(), target, MockAudioBackend::new(), false, None)?;
+
+    let s_claude = rt.shell().left_rail().active_session_id().to_owned();
+    let s_codex = rt.shell_mut().left_rail_mut().create_live_shell_session(
+        None,
+        "codex-session",
+        "mbp",
+        "ws-b",
+    );
+    let s_shell = rt.shell_mut().left_rail_mut().create_live_shell_session(
+        None,
+        "plain-shell",
+        "mbp",
+        "ws-c",
+    );
+    let _ = rt.shell_mut().set_session_agent_profile(&s_claude, "claude");
+    let _ = rt.shell_mut().set_session_agent_profile(&s_codex, "codex");
+    let _ = rt.shell_mut().set_session_agent_profile(&s_shell, "generic_shell");
+    assert!(rt.shell_mut().left_rail_mut().select_session(&s_claude));
+
+    let (c1, mut p1) = UnixStream::pair()?;
+    let (c2, _p2) = UnixStream::pair()?;
+    let (c3, mut p3) = UnixStream::pair()?;
+    rt.attach_live_pty_for_session(&s_claude, "pty-claude".into(), c1)?;
+    rt.attach_live_pty_for_session(&s_codex, "pty-codex".into(), c2)?;
+    rt.attach_live_pty_for_session(&s_shell, "pty-shell".into(), c3)?;
+
+    // 1. Set ctx_pct on s_claude = 48% and verify switching to s_codex (ctx_pct == None)
+    //    immediately clears bottom-bar ctx_pct even if terminal had a stale reading.
+    assert!(rt.shell_mut().set_session_ctx_pct(&s_claude, 48));
+    assert_eq!(rt.shell().telemetry().ctx_pct, Some(48));
+
+    // Simulate stale terminal telemetry before sync on s_codex.
+    let click = |id: &str| InjectBatchParams {
+        events: vec![InjectEvent::PointerClick {
+            x: 0.0,
+            y: 0.0,
+            button: Some("left".into()),
+            count: 1,
+            target_id: Some(format!("session_tile_{id}")),
+        }],
+        surface: Some("mux".into()),
+        extra: Map::new(),
+    };
+    let _ = rt.inject(&click(&s_codex))?;
+    assert_eq!(rt.shell().telemetry().ctx_pct, None);
+    let mut stale_tele = *rt.shell().telemetry();
+    stale_tele.ctx_pct = Some(48);
+    rt.shell_mut().set_telemetry(stale_tele);
+    rt.shell_mut().sync_active_agent_telemetry();
+    assert_eq!(
+        rt.shell().telemetry().ctx_pct,
+        None,
+        "sync_active_agent_telemetry must never retain stale tele.ctx_pct when active.ctx_pct is None"
+    );
+
+    // 2. Unscoped global stats.card MUST NOT stamp ctx_pct onto the active terminal.
+    let unscoped_stats = json!({ "cpu_pct": 14, "ram_pct": 33, "ctx_pct": 88 });
+    rt.apply_state_delta(Some("stats"), "stats.card", false, unscoped_stats.as_object());
+    assert_eq!(rt.shell().telemetry().cpu_pct, 14);
+    assert_eq!(
+        rt.shell().telemetry().ctx_pct,
+        None,
+        "unscoped stats.card ctx_pct must be ignored"
+    );
+
+    // Scoped stats.card with matching session_id updates ONLY that session.
+    let scoped_stats = json!({ "session_id": s_claude, "ctx_pct": 63 });
+    rt.apply_state_delta(Some("stats"), "stats.card", false, scoped_stats.as_object());
+    assert_eq!(rt.shell().telemetry().ctx_pct, None, "s_codex must stay None");
+    let _ = rt.inject(&click(&s_claude))?;
+    assert_eq!(rt.shell().telemetry().ctx_pct, Some(63));
+
+    // 3. ptyd:overview reporting `generic_shell` MUST NOT downgrade Mux-detected `claude` or wipe ctx_pct.
+    let ptyd_downgrade = json!({
+        "sessions": [
+            { "id": s_claude, "agent_profile": "generic_shell" }
+        ]
+    });
+    rt.apply_state_delta(Some("ptyd"), "overview", false, ptyd_downgrade.as_object());
+    assert_eq!(
+        rt.shell()
+            .left_rail()
+            .sessions()
+            .iter()
+            .find(|s| s.id == s_claude)
+            .map(|s| s.agent_type.as_str()),
+        Some("claude")
+    );
+    assert_eq!(rt.shell().telemetry().ctx_pct, Some(63));
+
+    // 4. Fresh Layer A footer reading (72%) must NOT be clobbered by stale ptyd:overview ctx_pct (15%).
+    p1.write_all(b"\x1b[2J\x1b[Hline1\r\nline2\r\nctx: 72%\r\n")?;
+    let _ = rt.poll_active_terminal()?;
+    assert_eq!(rt.shell().telemetry().ctx_pct, Some(72));
+    let ptyd_stale_ctx = json!({
+        "sessions": [
+            { "id": s_claude, "agent_profile": "claude", "ctx_pct": 15 }
+        ]
+    });
+    rt.apply_state_delta(Some("ptyd"), "overview", false, ptyd_stale_ctx.as_object());
+    assert_eq!(
+        rt.shell().telemetry().ctx_pct,
+        Some(72),
+        "ptyd:overview must not clobber fresh Layer A ctx_pct"
+    );
+
+    // 5. Agent -> agent profile switch on the same session clears ctx_pct immediately.
+    let _ = rt.shell_mut().set_session_agent_profile(&s_claude, "codex");
+    assert_eq!(
+        rt.shell().telemetry().ctx_pct,
+        None,
+        "agent-to-agent profile change must clear previous agent ctx_pct"
+    );
+
+    // 6. Plain shell ignores Layer A ctx text and always renders ctx_pct == None.
+    let _ = rt.inject(&click(&s_shell))?;
+    p3.write_all(b"\x1b[2J\x1b[Hctx: 95%\r\n")?;
+    let _ = rt.poll_active_terminal()?;
+    assert_eq!(rt.shell().telemetry().ctx_pct, None);
+
+    // 7. Layer A footer-only gating: `"ctx: 91%"` scrolled above the bottom 6 footer lines
+    //    (or pushed into scrollback) MUST NOT overwrite or invent ctx_pct!
+    let _ = rt.inject(&click(&s_claude))?;
+    p1.write_all(
+        b"\x1b[2J\x1b[Hctx: 91%\r\nbody-1\r\nbody-2\r\nbody-3\r\nbody-4\r\nbody-5\r\nbody-6\r\nbody-7\r\n",
+    )?;
+    let _ = rt.poll_active_terminal()?;
+    assert_eq!(
+        rt.shell().telemetry().ctx_pct,
+        None,
+        "Layer A must ignore ctx text above the bottom footer lines"
+    );
+
+    // 8. Layer B returning None after LAYER_A_CTX_FRESH_MS clears stale ctx_pct.
+    p1.write_all(b"\x1b[2J\x1b[Hctx: 54%\r\n")?;
+    let _ = rt.poll_active_terminal()?;
+    assert_eq!(rt.shell().telemetry().ctx_pct, Some(54));
+    clock.advance_ms(20_000);
+    rt.apply_live_data_update(LiveDataUpdate::SessionAgentTelemetry {
+        session_id: s_claude.clone(),
+        agent_profile: "codex".into(),
+        ctx_pct: None,
+        model: None,
+        quota: None,
+    });
+    assert_eq!(
+        rt.shell().telemetry().ctx_pct,
+        None,
+        "Layer B None after LAYER_A_CTX_FRESH_MS must clear stale ctx_pct"
+    );
+
     Ok(())
 }
