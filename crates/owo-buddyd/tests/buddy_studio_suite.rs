@@ -473,7 +473,13 @@ fn package_buddy_app_script_check_and_binary_bundle() -> Result<(), Box<dyn std:
     let app_bin = env!("CARGO_BIN_EXE_owo-buddy-app");
     let pkg_out = Command::new("bash")
         .arg(&script)
-        .args(["--out", &tmp.path().to_string_lossy(), "--binary", app_bin])
+        .args([
+            "--out",
+            &tmp.path().to_string_lossy(),
+            "--binary",
+            app_bin,
+            "--no-sign",
+        ])
         .output()?;
     assert!(
         pkg_out.status.success(),

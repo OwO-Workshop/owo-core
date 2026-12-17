@@ -19,7 +19,7 @@ use owo_cli::daemon_cmd::{
     UPDATER_CHECK_LAUNCHD_LABEL, UPDATER_LAUNCHD_LABEL,
 };
 use owo_cli::doctor_backup::{
-    default_manifest_discovery_roots, discover_component_dbs, discover_component_manifests,
+    default_manifest_discovery_roots, discover_component_dbs,
     discover_component_manifests_in_roots, execute_backup, execute_restore, run_doctor_with_roots,
     ManifestDiscoveryRoots,
 };
@@ -978,7 +978,8 @@ fn backup_and_restore_roundtrip_discovers_dbs_from_component_manifests_only() ->
     write_synthetic_sqlite(&synth_db, 2, b"synth-original")?;
     write_synthetic_sqlite(&ephemeral_db, 1, b"ephemeral-skip")?;
 
-    let manifests = discover_component_manifests(&owo_home)?;
+    let manifests =
+        discover_component_manifests_in_roots(&common::isolated_roots(&owo_home, None))?;
     assert_eq!(manifests.len(), 2);
     let discovered = discover_component_dbs(&owo_home)?;
     assert_eq!(discovered.len(), 3);
@@ -1065,7 +1066,8 @@ fn manifest_discovery_and_backup_reject_traversal_symlinks_and_forbidden_fields(
             }
         }),
     )?;
-    assert!(discover_component_manifests(&owo_home).is_err());
+    let isolated = common::isolated_roots(&owo_home, None);
+    assert!(discover_component_manifests_in_roots(&isolated).is_err());
     fs::remove_file(owo_home.join("global/components/evil.json"))?;
 
     // 2. Reject underscore in service_id (banned per CHARTER.md §10.1).
@@ -1079,7 +1081,7 @@ fn manifest_discovery_and_backup_reject_traversal_symlinks_and_forbidden_fields(
             "launch": { "bin_rel": "bin/bad" }
         }),
     )?;
-    assert!(discover_component_manifests(&owo_home).is_err());
+    assert!(discover_component_manifests_in_roots(&isolated).is_err());
     fs::remove_file(owo_home.join("global/components/bad-id.json"))?;
 
     // 3. Reject forbidden direct_socket_path field.
@@ -1094,7 +1096,7 @@ fn manifest_discovery_and_backup_reject_traversal_symlinks_and_forbidden_fields(
             "launch": { "bin_rel": "bin/sidesock" }
         }),
     )?;
-    assert!(discover_component_manifests(&owo_home).is_err());
+    assert!(discover_component_manifests_in_roots(&isolated).is_err());
     fs::remove_file(owo_home.join("global/components/side-sock.json"))?;
 
     // 4. Reject symlinked DB during backup.
@@ -1598,7 +1600,9 @@ fn review_ratchet_doctor_intermediate_symlink_backup_wal_and_duplicate_manifests
             "launch": { "bin_rel": "bin/synth2" }
         }),
     )?;
-    assert!(discover_component_manifests(&owo_home).is_err());
+    assert!(
+        discover_component_manifests_in_roots(&common::isolated_roots(&owo_home, None)).is_err()
+    );
 
     Ok(())
 }
@@ -3089,12 +3093,13 @@ fn doctor_mux_app_bundle_probe_passes_when_installed_and_fails_with_bundle_hint_
     let sock_path = owo_home.join("global/run/owod.sock");
     let _listener = CtlUnixListener::bind(&sock_path)?;
 
-    // Bundle-present: `owo doctor` passes via CLI with isolated HOME/OWO_HOME.
+    // Bundle-present: `owo doctor` passes via CLI with isolated HOME/OWO_HOME and OWO_APP_BUNDLE_DIRS.
     let present = owo_cmd(&home)?
         .args(["doctor"])
         .env("OWO_HOME", &owo_home)
         .env("OWO_CTL_SOCK", &sock_path)
         .env("OWO_PREFIX", &prefix)
+        .env("OWO_APP_BUNDLE_DIRS", home.join("Applications"))
         .output()?;
     assert!(
         present.status.success(),
@@ -3147,32 +3152,48 @@ fn doctor_mux_app_bundle_probe_passes_when_installed_and_fails_with_bundle_hint_
         "fix_hint must name OwO Mux.app, got: {fix_hint}"
     );
 
-    if !Path::new("/Applications/OwO Mux.app/Contents/MacOS/owo-mux").exists() {
-        let missing_cli = owo_cmd(&home)?
+    // With OWO_APP_BUNDLE_DIRS pinned to the temp Applications dir, the CLI missing-bundle check
+    // runs deterministically even on developer Macs with /Applications/OwO Mux.app installed.
+    let missing_cli = owo_cmd(&home)?
+        .args(["doctor"])
+        .env("OWO_HOME", &owo_home)
+        .env("OWO_CTL_SOCK", &sock_path)
+        .env("OWO_PREFIX", &prefix)
+        .env("OWO_APP_BUNDLE_DIRS", home.join("Applications"))
+        .output()?;
+    assert!(
+        !missing_cli.status.success(),
+        "owo doctor must fail when OwO Mux.app is missing: stdout={}",
+        String::from_utf8_lossy(&missing_cli.stdout)
+    );
+    let missing_json: Value = serde_json::from_slice(&missing_cli.stdout)?;
+    assert_eq!(missing_json.get("ok"), Some(&Value::Bool(false)));
+    let cli_probe = missing_json["checks"]
+        .as_array()
+        .and_then(|arr| {
+            arr.iter().find(|c| {
+                c.get("id").and_then(Value::as_str) == Some("component.mux.probe.mux-bin")
+            })
+        })
+        .ok_or("missing component.mux.probe.mux-bin in CLI missing-bundle report")?;
+    assert_eq!(cli_probe["status"], "failed");
+    assert!(cli_probe["fix_hint"]
+        .as_str()
+        .is_some_and(|h| h.contains("OwO Mux.app")));
+
+    // Invalid OWO_APP_BUNDLE_DIRS (traversal or relative) fails closed in the CLI binary.
+    for bad_dirs in ["/tmp/a/../b", "relative/apps"] {
+        let bad_cli = owo_cmd(&home)?
             .args(["doctor"])
             .env("OWO_HOME", &owo_home)
             .env("OWO_CTL_SOCK", &sock_path)
             .env("OWO_PREFIX", &prefix)
+            .env("OWO_APP_BUNDLE_DIRS", bad_dirs)
             .output()?;
         assert!(
-            !missing_cli.status.success(),
-            "owo doctor must fail when OwO Mux.app is missing: stdout={}",
-            String::from_utf8_lossy(&missing_cli.stdout)
+            !bad_cli.status.success(),
+            "owo doctor must fail closed for invalid OWO_APP_BUNDLE_DIRS={bad_dirs}"
         );
-        let missing_json: Value = serde_json::from_slice(&missing_cli.stdout)?;
-        assert_eq!(missing_json.get("ok"), Some(&Value::Bool(false)));
-        let cli_probe = missing_json["checks"]
-            .as_array()
-            .and_then(|arr| {
-                arr.iter().find(|c| {
-                    c.get("id").and_then(Value::as_str) == Some("component.mux.probe.mux-bin")
-                })
-            })
-            .ok_or("missing component.mux.probe.mux-bin in CLI missing-bundle report")?;
-        assert_eq!(cli_probe["status"], "failed");
-        assert!(cli_probe["fix_hint"]
-            .as_str()
-            .is_some_and(|h| h.contains("OwO Mux.app")));
     }
 
     // Prefix-relative bundle layouts (<prefix>/Applications/OwO Mux.app and <prefix>/OwO Mux.app)

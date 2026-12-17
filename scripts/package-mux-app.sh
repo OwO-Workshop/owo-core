@@ -8,6 +8,8 @@ MODE="package"
 OUT_DIR=""
 BINARY_PATH=""
 VERSION_OVERRIDE=""
+BUNDLE_VERSION_OVERRIDE=""
+NO_SIGN=0
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -39,8 +41,20 @@ while [ "$#" -gt 0 ]; do
       VERSION_OVERRIDE="$2"
       shift 2
       ;;
+    --bundle-version)
+      if [ "$#" -lt 2 ] || [ -z "$2" ]; then
+        echo "package-mux-app.sh: --bundle-version requires a version string" >&2
+        exit 2
+      fi
+      BUNDLE_VERSION_OVERRIDE="$2"
+      shift 2
+      ;;
+    --no-sign)
+      NO_SIGN=1
+      shift
+      ;;
     -h|--help)
-      echo "Usage: scripts/package-mux-app.sh [--check | --out <dir> [--binary <path>] [--version <ver>]]"
+      echo "Usage: scripts/package-mux-app.sh [--check | --out <dir> [--binary <path>] [--version <ver>] [--bundle-version <ver>] [--no-sign]]"
       exit 0
       ;;
     *)
@@ -61,12 +75,13 @@ trap cleanup EXIT
 if [ "$MODE" = "check" ]; then
   TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/owo-mux-app-check.XXXXXX")"
   OUT_DIR="$TMP_DIR"
+  NO_SIGN=1
 elif [ -z "$OUT_DIR" ]; then
   echo "package-mux-app.sh: pass --check or --out <dir>" >&2
   exit 2
 fi
 
-python3 - "$ROOT_DIR" "$MANIFEST_PATH" "$OUT_DIR" "$BINARY_PATH" "$VERSION_OVERRIDE" "$MODE" <<'PY'
+python3 - "$ROOT_DIR" "$MANIFEST_PATH" "$OUT_DIR" "$BINARY_PATH" "$VERSION_OVERRIDE" "$BUNDLE_VERSION_OVERRIDE" "$MODE" "$NO_SIGN" <<'PY'
 import copy
 import json
 import os
@@ -82,7 +97,9 @@ manifest_path = Path(sys.argv[2])
 out_dir = Path(sys.argv[3])
 binary_arg = sys.argv[4]
 version_arg = sys.argv[5]
-mode = sys.argv[6]
+bundle_version_arg = sys.argv[6]
+mode = sys.argv[7]
+no_sign = sys.argv[8] == "1"
 
 with manifest_path.open("r", encoding="utf-8") as fh:
     manifest = json.load(fh)
@@ -97,6 +114,9 @@ if not isinstance(bundle_name, str) or not bundle_name.endswith(".app"):
 version = version_arg or manifest.get("version") or "2.0.0"
 if not isinstance(version, str) or not version.strip() or any(ch.isspace() for ch in version):
     raise SystemExit(f"invalid version string: {version!r}")
+bundle_version = bundle_version_arg or version
+if not isinstance(bundle_version, str) or not bundle_version.strip() or any(ch.isspace() for ch in bundle_version):
+    raise SystemExit(f"invalid bundle version string: {bundle_version!r}")
 name = manifest.get("name", "OwO Mux")
 bundle_id = manifest.get("launch", {}).get("label", "dev.owo.mux")
 exec_rel = manifest.get("executable_rel") or manifest.get("launch", {}).get("bin_rel")
@@ -125,7 +145,7 @@ plist_data = {
     "CFBundleName": name,
     "CFBundlePackageType": "APPL",
     "CFBundleShortVersionString": version,
-    "CFBundleVersion": version,
+    "CFBundleVersion": bundle_version,
     "LSMinimumSystemVersion": "15.0",
     "NSHighResolutionCapable": True,
 }
@@ -218,7 +238,7 @@ assert loaded["CFBundleDisplayName"] == name
 assert loaded["CFBundleIdentifier"] == bundle_id
 assert loaded["CFBundleExecutable"] == exec_name
 assert loaded["CFBundleIconFile"] == "AppIcon"
-assert loaded["CFBundleVersion"] == version
+assert loaded["CFBundleVersion"] == bundle_version
 assert loaded["CFBundleShortVersionString"] == version
 assert loaded["CFBundlePackageType"] == "APPL"
 assert loaded["LSMinimumSystemVersion"] == "15.0"
@@ -300,8 +320,17 @@ if binary_arg and sys.platform == "darwin" and shutil.which("otool"):
                 f"non-system dynamic library dependency in {dest_bin}: {dep}\n{otool_out}"
             )
 
+signed = False
+if sys.platform == "darwin" and binary_arg and not no_sign:
+    codesign_helper = root_dir / "scripts" / "codesign-owo.sh"
+    subprocess.run(
+        ["bash", str(codesign_helper), "--identifier", bundle_id, str(app_dir)],
+        check=True,
+    )
+    signed = True
+
 print(
-    f"ok: validated {bundle_name} ({bundle_id} v{version}, exec={bundle_exec_rel}, "
-    f"fonts={len(copied_fonts)}, mode={mode})"
+    f"ok: validated {bundle_name} ({bundle_id} v{version} ({bundle_version}), exec={bundle_exec_rel}, "
+    f"fonts={len(copied_fonts)}, signed={signed}, mode={mode})"
 )
 PY

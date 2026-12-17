@@ -33,11 +33,10 @@ On each development Mac, opt in once to automatically build and restart changed 
 Start from a managed development release with a running `owod`, Xcode tools, Rust, Python 3.9+ and an unlocked signing identity. Run from the Core checkout in your logged-in desktop account. For a new signed release staged by `scripts/dev-swap.sh`, omit the build and signing commands and run `bash scripts/install-updater.sh` without arguments.
 
 ```sh
-export OWO_CODESIGN_IDENTITY="Apple Development"
 cargo build --locked --release -p owo-updater -p owo-cli
 bin="${CARGO_TARGET_DIR:-target}/release"
 for tool in owo owo-updater; do
-  codesign --force --sign "$OWO_CODESIGN_IDENTITY" "$bin/$tool"
+  bash scripts/codesign-owo.sh "$bin/$tool"
 done
 bash scripts/install-updater.sh --from "$bin"
 export PATH="${OWO_HOME:-$HOME/.owo}/global/releases/current:$PATH"
@@ -45,6 +44,8 @@ owo --discover updater
 owo updater status
 owo updater enable
 ```
+
+`scripts/codesign-owo.sh` resolves the signing identity in order `OWO_CODESIGN_IDENTITY` -> `OWO_DEV_CERT` -> `Developer ID Application` -> `Apple Development`, stamps the canonical `--identifier` and unified Dev <-> Prod Designated Requirement (`-r`), and enables Hardened Runtime so macOS TCC and Keychain grants survive rebuilds and Dev <-> Prod transitions.
 
 Setup keeps the prior release and preserves the existing setting. The initial value of `updater.cutting-edge` is off. The installer records the current tool paths and signing identity for the per-user LaunchAgents. Use `--dry-run` to inspect the jobs without changing anything. The updater reconnects when Control becomes available. Only the updater uses KeepAlive here.
 
