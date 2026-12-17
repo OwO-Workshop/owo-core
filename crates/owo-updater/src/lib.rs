@@ -40,6 +40,7 @@ pub const UPDATER_ENV_FILENAME: &str = "updater-env.json";
 
 const MAX_STATE_FILE_BYTES: u64 = 1024 * 1024;
 const MAX_ENV_FILE_BYTES: u64 = 64 * 1024;
+const MAX_RELEASE_META_BYTES: u64 = 128 * 1024;
 
 static LOG_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -225,10 +226,10 @@ pub fn read_installed_commits(home: Option<&Path>) -> Value {
     if let Ok(file) = open_regular_nofollow(&meta_path) {
         let mut buf = Vec::new();
         if file
-            .take(MAX_ENV_FILE_BYTES + 1)
+            .take(MAX_RELEASE_META_BYTES + 1)
             .read_to_end(&mut buf)
             .is_ok()
-            && (buf.len() as u64) <= MAX_ENV_FILE_BYTES
+            && (buf.len() as u64) <= MAX_RELEASE_META_BYTES
         {
             if let Ok(Value::Object(obj)) = serde_json::from_slice::<Value>(&buf) {
                 if let Some(Value::Object(cmap)) = obj.get("commits") {
@@ -309,8 +310,8 @@ fn prune_build_logs(logs_dir: &Path, keep: usize) {
     }
 }
 
-fn terminate_process_group(pid: u32, grace: Duration) {
-    let Ok(pgid) = i32::try_from(pid) else {
+fn terminate_process_group(child: &mut std::process::Child, grace: Duration) {
+    let Ok(pgid) = i32::try_from(child.id()) else {
         return;
     };
     if pgid <= 0 {
@@ -321,10 +322,14 @@ fn terminate_process_group(pid: u32, grace: Duration) {
         let _ = libc::kill(-pgid, libc::SIGTERM);
     }
     let deadline = Instant::now() + grace;
+    let mut reaped = false;
     while Instant::now() < deadline {
+        if !reaped && matches!(child.try_wait(), Ok(Some(_))) {
+            reaped = true;
+        }
         // SAFETY: signal 0 probes whether any process remains in the group without delivering a signal.
         let alive = unsafe { libc::kill(-pgid, 0) };
-        if alive != 0 {
+        if reaped && alive != 0 {
             return;
         }
         thread::sleep(Duration::from_millis(25));
@@ -398,7 +403,7 @@ pub fn run_worker(worker: &Path, home: Option<&Path>, timeout: Duration) -> io::
         if Instant::now() >= deadline {
             timed_out = true;
             let grace = Duration::from_secs(5).min(timeout);
-            terminate_process_group(child.id(), grace);
+            terminate_process_group(&mut child, grace);
             break child.wait()?;
         }
         thread::sleep(Duration::from_millis(25));
@@ -458,24 +463,12 @@ impl Updater {
 
     /// Configures `$OWO_HOME` for durable `updater-state.json`, persistent last-5 build logs,
     /// `updater-env.json` loading, and `installed_commits` reporting.
-    pub fn with_home(&mut self, home: PathBuf) -> Result<()> {
+    pub fn with_home(&mut self, home: PathBuf) {
         let loaded = self.load_persisted_state(&home);
         if self.last.is_null() && !loaded.is_null() {
             self.last = loaded;
         }
         self.home = Some(home);
-        Ok(())
-    }
-
-    /// Overrides the worker watchdog timeout (defaults to 25 minutes).
-    pub fn with_watchdog_timeout(&mut self, timeout: Duration) {
-        self.watchdog_timeout = timeout;
-    }
-
-    /// Returns the most recent completed worker report.
-    #[must_use]
-    pub fn last_report(&self) -> &Value {
-        &self.last
     }
 
     fn load_persisted_state(&self, home: &Path) -> Value {
@@ -528,15 +521,40 @@ impl Updater {
     /// Follow the stable release pointer only after the worker has finished.
     pub fn follow_release(&mut self, executable: PathBuf, current: PathBuf) -> Result<()> {
         if let Ok(previous) = std::env::var("OWO_UPDATE_PREVIOUS") {
-            self.last = serde_json::from_str(&previous)?;
+            match serde_json::from_str(&previous) {
+                Ok(parsed) => self.last = parsed,
+                Err(err) => {
+                    eprintln!("owo-updater: ignoring malformed OWO_UPDATE_PREVIOUS: {err}");
+                }
+            }
         }
         self.release = Some((executable, current));
         Ok(())
     }
 
+    fn resolve_refresh_target(current: &Path) -> io::Result<PathBuf> {
+        match current.canonicalize() {
+            Ok(path) => Ok(path),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                // Smooth legacy -> canonical transition: if LaunchAgent `OWO_UPDATER_EXEC` still
+                // points to `releases/current/owo-updater`, follow `releases/current/libexec/owo-updater`.
+                if current.file_name().and_then(|n| n.to_str()) == Some("owo-updater") {
+                    if let Some(parent) = current.parent() {
+                        let canonical = parent.join("libexec").join("owo-updater");
+                        if let Ok(resolved) = canonical.canonicalize() {
+                            return Ok(resolved);
+                        }
+                    }
+                }
+                Err(err)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
     fn refresh(&self) -> Result<()> {
         if let Some((executable, current)) = &self.release {
-            let target = current.canonicalize()?;
+            let target = Self::resolve_refresh_target(current)?;
             if *executable != target {
                 return Err(Command::new(target)
                     .envs([("OWO_UPDATE_PREVIOUS", self.last.to_string())])
@@ -727,6 +745,17 @@ impl Updater {
                 Ok(HubRecv::Frame(_)) => {}
             }
         }
+        // Let any in-flight worker finish cleanly (avoiding BrokenPipe mid-activation) and persist state.
+        if let Some(task) = self.active.take() {
+            if let Ok(res) = task.join() {
+                self.last = match res {
+                    Ok(report) => report,
+                    Err(err) => json!({"success": false, "output": err.to_string()}),
+                };
+                self.last["finished_unix_ms"] = json!(now_saturating_ms());
+                self.persist_state();
+            }
+        }
         Ok(SessionExit::Shutdown)
     }
 }
@@ -789,7 +818,12 @@ mod tests {
         fs::write(&worker, "#!/bin/sh\necho starting\nsleep 30\n")?;
         fs::set_permissions(&worker, fs::Permissions::from_mode(0o700))?;
 
-        let report = run_worker(&worker, Some(&home), Duration::from_millis(200))?;
+        let started = Instant::now();
+        let report = run_worker(&worker, Some(&home), Duration::from_millis(500))?;
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "watchdog must reap SIGTERM-exiting worker promptly without 5s zombie stall"
+        );
         assert_eq!(report["success"], false);
         assert_eq!(report["timed_out"], true);
         let log_path = PathBuf::from(report["log_path"].as_str().ok_or("missing log_path")?);
@@ -841,17 +875,19 @@ mod tests {
 
         // Persist durable updater-state.json and verify reload into a fresh Updater instance.
         let mut u1 = Updater::new(env_worker.clone());
-        u1.with_home(home.clone())?;
+        u1.with_home(home.clone());
         u1.last = json!({"success": true, "output": "core updated abcdef123456"});
         u1.persist_state();
         let mut u2 = Updater::new(env_worker);
-        u2.with_home(home.clone())?;
-        assert_eq!(u2.last_report()["output"], "core updated abcdef123456");
+        u2.with_home(home.clone());
+        assert_eq!(u2.last["output"], "core updated abcdef123456");
 
-        // Verify installed_commits reads both release.json and legacy .cutting-edge-* receipts.
+        // Verify installed_commits reads both release.json and legacy .cutting-edge-* receipts,
+        // and verify legacy OWO_UPDATER_EXEC refresh fallback resolves canonical libexec/owo-updater.
         let releases = global.join("releases");
         let rel = releases.join("20261217T160000Z-0001-aaaaaaaaaaaa");
-        fs::create_dir_all(&rel)?;
+        fs::create_dir_all(rel.join("libexec"))?;
+        write_atomic_0600(&rel.join("libexec/owo-updater"), b"#!/bin/sh\n")?;
         let core_sha = "a".repeat(40);
         let macros_sha = "b".repeat(40);
         write_atomic_0600(
@@ -860,6 +896,12 @@ mod tests {
         )?;
         write_atomic_0600(&rel.join(".cutting-edge-macros"), macros_sha.as_bytes())?;
         symlink(rel.file_name().ok_or("rel name")?, releases.join("current"))?;
+
+        let resolved_updater = Updater::resolve_refresh_target(&releases.join("current/owo-updater"))?;
+        assert_eq!(
+            resolved_updater,
+            rel.join("libexec/owo-updater").canonicalize()?
+        );
 
         let commits = read_installed_commits(Some(&home));
         assert_eq!(commits["core"], core_sha);

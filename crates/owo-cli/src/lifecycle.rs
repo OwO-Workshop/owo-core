@@ -87,12 +87,14 @@ pub const MANAGED_APP_BUNDLES: &[&str] = &[
 
 const FLOCK_LOCK_EX: i32 = 0x02;
 const FLOCK_LOCK_NB: i32 = 0x04;
+const ACCESS_W_OK: i32 = 0x02;
 #[cfg(target_os = "macos")]
 const DARWIN_RENAME_SWAP: u32 = 0x0000_0002;
 const LSREGISTER_PATH: &str = "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister";
 
 unsafe extern "C" {
     fn flock(fd: i32, operation: i32) -> i32;
+    fn access(path: *const core::ffi::c_char, amode: i32) -> i32;
     #[cfg(target_os = "macos")]
     fn renamex_np(
         from: *const core::ffi::c_char,
@@ -1457,14 +1459,10 @@ fn plan_release_rollback(
                         // metadata-bearing current release.
                         ranked.push((0, 0, name));
                     }
-                    (None, Some(cand_ts)) => {
-                        if current_name
-                            .as_deref()
-                            .is_some_and(|c| name.as_str() >= c)
-                        {
-                            continue;
-                        }
-                        ranked.push((1, cand_ts, name));
+                    (None, Some(_cand_ts)) => {
+                        // Never roll forward from a legacy release (no `release.json`) into a
+                        // newer chronological release carrying `release.json`.
+                        continue;
                     }
                     (None, None) => {
                         // Legacy lexicographic ordering when neither release carries `release.json`.
@@ -1567,9 +1565,21 @@ fn copy_dir_tree_hardened(
     dst_dir: &Path,
     depth: usize,
 ) -> Result<usize, RpcError> {
+    copy_dir_tree(src_dir, dst_dir, depth, 0o700, 0o700, 0o600, None)
+}
+
+fn copy_dir_tree(
+    src_dir: &Path,
+    dst_dir: &Path,
+    depth: usize,
+    dir_mode: u32,
+    exec_mode: u32,
+    file_mode: u32,
+    bundle_root: Option<&Path>,
+) -> Result<usize, RpcError> {
     if depth > MAX_RELEASE_TREE_DEPTH {
         return Err(RpcError::InvalidArgument(format!(
-            "release directory '{}' exceeds max nesting depth ({MAX_RELEASE_TREE_DEPTH})",
+            "directory '{}' exceeds max nesting depth ({MAX_RELEASE_TREE_DEPTH})",
             src_dir.display()
         )));
     }
@@ -1583,26 +1593,54 @@ fn copy_dir_tree_hardened(
         let src_path = entry.path();
         let meta = fs::symlink_metadata(&src_path)
             .map_err(|err| io_err(format!("stat '{}'", src_path.display()), err))?;
+        let dst_path = dst_dir.join(&name);
         if meta.file_type().is_symlink() {
-            return Err(RpcError::Ctl(CtlError::SymlinkRefused(src_path)));
+            let Some(root) = bundle_root else {
+                return Err(RpcError::Ctl(CtlError::SymlinkRefused(src_path)));
+            };
+            // Preserve bundle-internal relative symlinks (e.g. `.framework/Versions/Current -> A`)
+            // while rejecting any absolute or bundle-escaping symlink.
+            let link_target = fs::read_link(&src_path)
+                .map_err(|err| io_err(format!("read_link '{}'", src_path.display()), err))?;
+            if link_target.is_absolute() {
+                return Err(RpcError::Ctl(CtlError::SymlinkRefused(src_path)));
+            }
+            let canon_root = fs::canonicalize(root)
+                .map_err(|err| io_err(format!("canonicalize '{}'", root.display()), err))?;
+            let canon_target = fs::canonicalize(&src_path)
+                .map_err(|err| io_err(format!("canonicalize symlink '{}'", src_path.display()), err))?;
+            if !canon_target.starts_with(&canon_root) {
+                return Err(RpcError::Ctl(CtlError::SymlinkRefused(src_path)));
+            }
+            symlink(&link_target, &dst_path)
+                .map_err(|err| io_err(format!("preserve symlink '{}'", dst_path.display()), err))?;
+            count += 1;
+            continue;
         }
 
-        let dst_path = dst_dir.join(&name);
         if meta.is_dir() {
             DirBuilder::new()
-                .mode(0o700)
+                .mode(dir_mode)
                 .create(&dst_path)
-                .map_err(|err| io_err(format!("mkdir 0700 '{}'", dst_path.display()), err))?;
-            count += copy_dir_tree_hardened(&src_path, &dst_path, depth + 1)?;
+                .map_err(|err| io_err(format!("mkdir '{}'", dst_path.display()), err))?;
+            count += copy_dir_tree(
+                &src_path,
+                &dst_path,
+                depth + 1,
+                dir_mode,
+                exec_mode,
+                file_mode,
+                bundle_root,
+            )?;
         } else if meta.is_file() {
             let mut reader = open_regular_nofollow(&src_path)?;
             let fd_meta = reader
                 .metadata()
                 .map_err(|err| io_err(format!("fstat '{}'", src_path.display()), err))?;
             let target_mode = if (fd_meta.permissions().mode() & 0o111) != 0 {
-                0o700
+                exec_mode
             } else {
-                0o600
+                file_mode
             };
             let mut writer = OpenOptions::new()
                 .write(true)
@@ -1622,7 +1660,7 @@ fn copy_dir_tree_hardened(
             count += 1;
         } else {
             return Err(RpcError::InvalidArgument(format!(
-                "refusing non-regular file '{}' inside release directory",
+                "refusing non-regular file '{}' inside directory tree",
                 src_path.display()
             )));
         }
@@ -1895,8 +1933,9 @@ impl SystemAppSwapper {
         for line in raw.lines() {
             if let Some((_, rhs)) = line.split_once("designated =>") {
                 let expr = rhs.trim();
-                // Skip ad-hoc cdhash-only requirements that never preserve cross-build continuity.
-                if expr.is_empty() || expr.starts_with("cdhash ") {
+                // Skip ad-hoc cdhash requirements (with or without leading identifier) that never
+                // preserve cross-build continuity.
+                if expr.is_empty() || expr.starts_with("cdhash ") || expr.contains(" cdhash ") {
                     return None;
                 }
                 return Some(expr.to_owned());
@@ -2022,7 +2061,7 @@ pub fn resolve_canonical_apps_dir(
     }
 
     let system_apps = PathBuf::from("/Applications");
-    if is_dir_writable_probe(&system_apps) {
+    if is_dir_writable_access(&system_apps) {
         let user_apps = home.map(|h| h.join("Applications"));
         return Ok((system_apps, user_apps));
     }
@@ -2034,28 +2073,18 @@ pub fn resolve_canonical_apps_dir(
     };
     let user_apps = home_dir.join("Applications");
     reject_traversal(&user_apps, "user Applications dir")?;
-    ensure_external_dir(&user_apps)?;
     Ok((user_apps, None))
 }
 
-fn is_dir_writable_probe(dir: &Path) -> bool {
+fn is_dir_writable_access(dir: &Path) -> bool {
     if !dir.is_dir() {
         return false;
     }
-    let seq = STAGE_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let probe = dir.join(format!(".owo-write-probe.{}.{seq}", std::process::id()));
-    let created = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .custom_flags(O_NOFOLLOW)
-        .open(&probe);
-    if created.is_ok() {
-        let _ = fs::remove_file(&probe);
-        true
-    } else {
-        false
-    }
+    let Ok(c_path) = CString::new(dir.as_os_str().as_bytes()) else {
+        return false;
+    };
+    // SAFETY: `c_path` is a valid NUL-terminated path string and `ACCESS_W_OK` is a valid mode.
+    unsafe { access(c_path.as_ptr(), ACCESS_W_OK) == 0 }
 }
 
 /// Atomically swaps two directories on the same filesystem via Darwin `renamex_np(RENAME_SWAP)`.
@@ -2166,63 +2195,8 @@ fn validate_app_bundle_name(name: &str) -> Result<&str, RpcError> {
     Ok(stem)
 }
 
-fn copy_app_bundle_tree(src_dir: &Path, dst_dir: &Path, depth: usize) -> Result<(), RpcError> {
-    if depth > MAX_RELEASE_TREE_DEPTH {
-        return Err(RpcError::InvalidArgument(format!(
-            "app bundle '{}' exceeds max nesting depth ({MAX_RELEASE_TREE_DEPTH})",
-            src_dir.display()
-        )));
-    }
-    for entry_res in fs::read_dir(src_dir)
-        .map_err(|err| io_err(format!("read_dir '{}'", src_dir.display()), err))?
-    {
-        let entry = entry_res
-            .map_err(|err| io_err(format!("read_dir entry '{}'", src_dir.display()), err))?;
-        let src_path = entry.path();
-        let meta = fs::symlink_metadata(&src_path)
-            .map_err(|err| io_err(format!("stat '{}'", src_path.display()), err))?;
-        if meta.file_type().is_symlink() {
-            return Err(RpcError::Ctl(CtlError::SymlinkRefused(src_path)));
-        }
-        let dst_path = dst_dir.join(entry.file_name());
-        if meta.is_dir() {
-            DirBuilder::new()
-                .mode(0o755)
-                .create(&dst_path)
-                .map_err(|err| io_err(format!("mkdir 0755 '{}'", dst_path.display()), err))?;
-            copy_app_bundle_tree(&src_path, &dst_path, depth + 1)?;
-        } else if meta.is_file() {
-            let mut reader = open_regular_nofollow(&src_path)?;
-            let fd_meta = reader
-                .metadata()
-                .map_err(|err| io_err(format!("fstat '{}'", src_path.display()), err))?;
-            let target_mode = if (fd_meta.permissions().mode() & 0o111) != 0 {
-                0o755
-            } else {
-                0o644
-            };
-            let mut writer = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(target_mode)
-                .custom_flags(O_NOFOLLOW)
-                .open(&dst_path)
-                .map_err(|err| io_err(format!("create '{}'", dst_path.display()), err))?;
-            writer
-                .set_permissions(fs::Permissions::from_mode(target_mode))
-                .map_err(|err| io_err(format!("chmod '{}'", dst_path.display()), err))?;
-            io::copy(&mut reader, &mut writer)
-                .map_err(|err| io_err(format!("copy '{}'", src_path.display()), err))?;
-            writer
-                .sync_all()
-                .map_err(|err| io_err(format!("fsync '{}'", dst_path.display()), err))?;
-        } else {
-            return Err(RpcError::InvalidArgument(format!(
-                "refusing non-regular entry '{}' inside app bundle",
-                src_path.display()
-            )));
-        }
-    }
+fn copy_app_bundle_tree(src_dir: &Path, dst_dir: &Path) -> Result<(), RpcError> {
+    let _ = copy_dir_tree(src_dir, dst_dir, 0, 0o755, 0o755, 0o644, Some(src_dir))?;
     Ok(())
 }
 
@@ -2240,7 +2214,7 @@ fn move_dir_cross_fs(src: &Path, dst: &Path) -> Result<(), RpcError> {
                 .mode(0o700)
                 .create(dst)
                 .map_err(|e| io_err(format!("mkdir archive '{}'", dst.display()), e))?;
-            copy_app_bundle_tree(src, dst, 0)?;
+            copy_app_bundle_tree(src, dst)?;
             guard.disarm();
             fs::remove_dir_all(src)
                 .map_err(|e| io_err(format!("cleanup swapped dir '{}'", src.display()), e))?;
@@ -2334,23 +2308,38 @@ pub fn swap_app_bundle(
                 err,
             )
         })?;
-    copy_app_bundle_tree(staged_app, staging_guard.path(), 0)?;
+    copy_app_bundle_tree(staged_app, staging_guard.path())?;
 
     let mut archive_path = None;
     if has_existing {
         atomic_swap_directories(staging_guard.path(), &canonical_path)?;
         // `staging_guard.path()` now contains the PREVIOUS bundle (already stripped of `.app`).
         if let Some(ref archive_dir) = opts.archive_dir {
-            reject_traversal(archive_dir, "--archive-dir")?;
-            ensure_dir_0700(archive_dir)?;
-            let sentinel = archive_dir.join(METADATA_NEVER_INDEX_FILENAME);
-            if check_not_symlink(&sentinel)?.is_none() {
-                write_atomic_0600(&sentinel, b"", "never-index")?;
+            let archive_result: Result<PathBuf, RpcError> = (|| {
+                reject_traversal(archive_dir, "--archive-dir")?;
+                ensure_dir_0700(archive_dir)?;
+                let sentinel = archive_dir.join(METADATA_NEVER_INDEX_FILENAME);
+                if check_not_symlink(&sentinel)?.is_none() {
+                    write_atomic_0600(&sentinel, b"", "never-index")?;
+                }
+                let target_archive = archive_dir.join(format!("{stem}.archive"));
+                move_dir_cross_fs(staging_guard.path(), &target_archive)?;
+                Ok(target_archive)
+            })();
+            match archive_result {
+                Ok(target_archive) => {
+                    staging_guard.disarm();
+                    archive_path = Some(target_archive);
+                }
+                Err(err) => {
+                    // Compensating swap-back so a failed archive write NEVER deletes the user's
+                    // previous `.app` bundle when `staging_guard` drops.
+                    if atomic_swap_directories(staging_guard.path(), &canonical_path).is_err() {
+                        staging_guard.disarm();
+                    }
+                    return Err(err);
+                }
             }
-            let target_archive = archive_dir.join(format!("{stem}.archive"));
-            move_dir_cross_fs(staging_guard.path(), &target_archive)?;
-            staging_guard.disarm();
-            archive_path = Some(target_archive);
         }
     } else {
         fs::rename(staging_guard.path(), &canonical_path).map_err(|err| {
@@ -2775,6 +2764,23 @@ fn copy_tree_materialized(
         };
         let dst_path = dst_dir.join(&name);
         if meta.is_dir() {
+            if allow_deref {
+                if let Some(root) = allowed_root {
+                    let canon_root = fs::canonicalize(root).map_err(|err| {
+                        io_err(format!("canonicalize root '{}'", root.display()), err)
+                    })?;
+                    let canon_dir = fs::canonicalize(&src_path).map_err(|err| {
+                        io_err(format!("canonicalize dir '{}'", src_path.display()), err)
+                    })?;
+                    if !canon_dir.starts_with(&canon_root) {
+                        return Err(RpcError::Protocol(format!(
+                            "refusing directory symlink '{}' escaping allowed prefix '{}'",
+                            src_path.display(),
+                            root.display()
+                        )));
+                    }
+                }
+            }
             count += copy_tree_materialized(
                 &src_path,
                 &dst_path,
@@ -2791,11 +2797,27 @@ fn copy_tree_materialized(
     Ok(count)
 }
 
+fn is_owo_libexec_entry(fname: &str) -> bool {
+    fname.starts_with("owo")
+        || matches!(fname, "cutting-edge-worker.sh" | "cutting_edge.py")
+}
+
+fn check_source_subdir(dir: &Path, from_homebrew: bool) -> Result<bool, RpcError> {
+    if from_homebrew {
+        Ok(dir.is_dir())
+    } else {
+        Ok(check_not_symlink(dir)?.is_some_and(|m| m.is_dir()))
+    }
+}
+
 fn materialize_canonical_release(
     src_root: &Path,
     staging_dir: &Path,
     from_homebrew: bool,
 ) -> Result<(usize, Vec<(String, PathBuf)>), RpcError> {
+    if !from_homebrew {
+        let _ = check_not_symlink(src_root)?;
+    }
     let bin_dst = staging_dir.join("bin");
     let libexec_dst = staging_dir.join("libexec");
     let components_dst = staging_dir.join("share").join("owo").join("components");
@@ -2807,8 +2829,17 @@ fn materialize_canonical_release(
     let mut count = 0usize;
 
     // 1. Canonical CLI & hub binaries -> `bin/{owo,owod}` (zero symlinks).
+    let bin_sub = src_root.join("bin");
+    let has_bin_sub = check_source_subdir(&bin_sub, from_homebrew)?;
     for bin_name in ["owo", "owod"] {
-        let candidates = [src_root.join("bin").join(bin_name), src_root.join(bin_name)];
+        let mut candidates = Vec::new();
+        if has_bin_sub {
+            candidates.push(bin_sub.join(bin_name));
+        }
+        if from_homebrew {
+            candidates.push(src_root.join("opt").join("owo-core").join("bin").join(bin_name));
+        }
+        candidates.push(src_root.join(bin_name));
         if let Some(found) = candidates.iter().find(|p| p.exists()) {
             copy_regular_file_materialized(
                 found,
@@ -2825,7 +2856,7 @@ fn materialize_canonical_release(
     //    binaries `owo-mux`, `owo-buddy-app`, `owo-speak`, `owo-macrosd` and root-level dupes).
     let mut libexec_dirs: Vec<PathBuf> = Vec::new();
     let direct_libexec = src_root.join("libexec");
-    if direct_libexec.is_dir() {
+    if check_source_subdir(&direct_libexec, from_homebrew)? {
         libexec_dirs.push(direct_libexec);
     }
     if from_homebrew {
@@ -2849,6 +2880,11 @@ fn materialize_canonical_release(
                 continue;
             }
             if matches!(fname.as_str(), "owo" | "owod") {
+                continue;
+            }
+            // Under shared `$HOMEBREW_PREFIX/libexec`, copy strictly OwO-owned executables so
+            // unrelated third-party formula binaries or external symlinks are never touched.
+            if from_homebrew && !is_owo_libexec_entry(&fname) {
                 continue;
             }
             let src_path = entry.path();
@@ -2890,7 +2926,14 @@ fn materialize_canonical_release(
     // 3. Component manifests -> `share/owo/components/<service_id>.json`.
     let mut comp_dirs = Vec::new();
     let primary_comps = src_root.join("share").join("owo").join("components");
-    if primary_comps.is_dir() {
+    if !from_homebrew {
+        if check_source_subdir(&src_root.join("share"), false)?
+            && check_source_subdir(&src_root.join("share").join("owo"), false)?
+            && check_source_subdir(&primary_comps, false)?
+        {
+            comp_dirs.push(primary_comps);
+        }
+    } else if primary_comps.is_dir() {
         comp_dirs.push(primary_comps);
     }
     if from_homebrew {
@@ -2932,11 +2975,12 @@ fn materialize_canonical_release(
     // 4. Optional biome & buddy packs -> `share/owo/{packs/biomes,buddies}`.
     let mut pack_roots = vec![src_root.join("share").join("owo")];
     if from_homebrew {
+        pack_roots.push(src_root.join("opt").join("owo-core").join("share").join("owo"));
         pack_roots.push(src_root.join("opt").join("owo-buddy").join("share").join("owo"));
     }
     for proot in pack_roots {
         let biomes = proot.join("packs").join("biomes");
-        if biomes.is_dir() {
+        if check_source_subdir(&biomes, from_homebrew)? {
             count += copy_tree_materialized(
                 &biomes,
                 &staging_dir.join("share").join("owo").join("packs").join("biomes"),
@@ -2946,7 +2990,7 @@ fn materialize_canonical_release(
             )?;
         }
         let buddies = proot.join("buddies");
-        if buddies.is_dir() {
+        if check_source_subdir(&buddies, from_homebrew)? {
             count += copy_tree_materialized(
                 &buddies,
                 &staging_dir.join("share").join("owo").join("buddies"),
@@ -2968,6 +3012,80 @@ fn materialize_canonical_release(
     }
 
     Ok((count, staged_apps))
+}
+
+fn swap_and_dedupe_app(
+    staged_app: &Path,
+    bundle_name: &str,
+    canonical_apps_dir: &Path,
+    secondary_dir: Option<&Path>,
+    archive_dir: Option<PathBuf>,
+    opts: &ActivateOptions,
+    swapper: &mut dyn AppSwapSystem,
+) -> Result<AppSwapReport, RpcError> {
+    let mut unregister_paths = opts.unregister_paths.clone();
+    let mut safe_secondary_dup: Option<PathBuf> = None;
+    if let Some(sec) = secondary_dir {
+        let dup = sec.join(bundle_name);
+        if let Some(meta) = check_not_symlink(&dup)? {
+            if meta.is_dir() && dup != canonical_apps_dir.join(bundle_name) {
+                if dup.join("Contents/Library/SystemExtensions").exists() {
+                    return Err(RpcError::Protocol(format!(
+                        "refusing to remove duplicate '{}' because it contains a SystemExtension",
+                        dup.display()
+                    )));
+                }
+                unregister_paths.push(dup.clone());
+                safe_secondary_dup = Some(dup);
+            }
+        }
+    }
+    let report = swap_app_bundle(
+        staged_app,
+        &SwapAppOptions {
+            bundle_name: bundle_name.to_owned(),
+            apps_dir: canonical_apps_dir.to_path_buf(),
+            archive_dir,
+            skip_dr_check: opts.skip_dr_check,
+            skip_lsregister: opts.skip_lsregister,
+            unregister_paths,
+        },
+        swapper,
+    )?;
+    if let Some(dup) = safe_secondary_dup {
+        let _ = fs::remove_dir_all(&dup);
+    }
+    Ok(report)
+}
+
+fn rollback_swapped_apps(
+    swapped: &[AppSwapReport],
+    opts: &ActivateOptions,
+    swapper: &mut dyn AppSwapSystem,
+) {
+    for rep in swapped.iter().rev() {
+        if let Some(ref archive_path) = rep.archive_path {
+            if archive_path.is_dir() {
+                if let Some(apps_dir) = rep.canonical_path.parent() {
+                    let _ = swap_app_bundle(
+                        archive_path,
+                        &SwapAppOptions {
+                            bundle_name: rep.bundle_name.clone(),
+                            apps_dir: apps_dir.to_path_buf(),
+                            archive_dir: None,
+                            skip_dr_check: true,
+                            skip_lsregister: opts.skip_lsregister,
+                            unregister_paths: Vec::new(),
+                        },
+                        swapper,
+                    );
+                }
+            }
+        } else if !rep.swapped_existing && rep.canonical_path.is_dir() {
+            let _ = swapper.lsregister_unregister(&rep.canonical_path);
+            let _ = fs::remove_dir_all(&rep.canonical_path);
+        }
+    }
 }
 
 /// Executes `owo activate` (`--from-homebrew`, `--from-dir`, `--swap-app`, or `--probe-hub`).
@@ -2998,6 +3116,18 @@ pub fn execute_activate_with_swapper(
                 .to_owned(),
         };
         let _ = validate_app_bundle_name(&resolved_name)?;
+        let Some(staged_meta) = check_not_symlink(staged_app)? else {
+            return Err(RpcError::InvalidArgument(format!(
+                "staged bundle '{}' does not exist",
+                staged_app.display()
+            )));
+        };
+        if !staged_meta.is_dir() || !staged_app.join("Contents/Info.plist").is_file() {
+            return Err(RpcError::InvalidArgument(format!(
+                "staged bundle '{}' is not a valid macOS .app bundle (missing Contents/Info.plist)",
+                staged_app.display()
+            )));
+        }
         let releases_dir = owo_home.join("global").join("releases");
         let _lock = if !opts.dry_run && !opts.lock_held {
             check_no_symlink_components_under(owo_home, &releases_dir)?;
@@ -3013,13 +3143,6 @@ pub fn execute_activate_with_swapper(
             home_env.as_deref(),
             app_launch_env.as_deref(),
         )?;
-        let mut unregister_paths = opts.unregister_paths.clone();
-        if let Some(ref sec) = secondary_dir {
-            let dup = sec.join(&resolved_name);
-            if dup.exists() {
-                unregister_paths.push(dup);
-            }
-        }
         if opts.dry_run {
             return Ok(ActivateReport {
                 ok: true,
@@ -3033,26 +3156,15 @@ pub fn execute_activate_with_swapper(
                 swapped_apps: Vec::new(),
             });
         }
-        let swap_report = swap_app_bundle(
+        let swap_report = swap_and_dedupe_app(
             staged_app,
-            &SwapAppOptions {
-                bundle_name: resolved_name.clone(),
-                apps_dir: canonical_apps_dir,
-                archive_dir: opts.archive_dir.clone(),
-                skip_dr_check: opts.skip_dr_check,
-                skip_lsregister: opts.skip_lsregister,
-                unregister_paths,
-            },
+            &resolved_name,
+            &canonical_apps_dir,
+            secondary_dir.as_deref(),
+            opts.archive_dir.clone(),
+            opts,
             swapper,
         )?;
-        // If we installed into `/Applications` and a duplicate existed in `~/Applications`, remove
-        // the duplicate after unregistering it so only one canonical `.app` exists on disk.
-        if let Some(sec) = secondary_dir {
-            let dup = sec.join(&resolved_name);
-            if dup.exists() && dup != swap_report.canonical_path {
-                let _ = fs::remove_dir_all(&dup);
-            }
-        }
         return Ok(ActivateReport {
             ok: true,
             dry_run: false,
@@ -3116,6 +3228,7 @@ pub fn execute_activate_with_swapper(
         .source
         .clone()
         .unwrap_or_else(|| default_source.to_owned());
+    let final_release_dir = releases_dir.join(&release_id);
 
     if opts.dry_run {
         return Ok(ActivateReport {
@@ -3123,7 +3236,7 @@ pub fn execute_activate_with_swapper(
             dry_run: true,
             source: source_label,
             release_id,
-            release_dir: Some(releases_dir),
+            release_dir: Some(final_release_dir),
             current_link: Some(current_link),
             previous_release_id,
             materialized_files: 0,
@@ -3131,7 +3244,6 @@ pub fn execute_activate_with_swapper(
         });
     }
 
-    let final_release_dir = releases_dir.join(&release_id);
     if check_not_symlink(&final_release_dir)?.is_some() {
         return Err(RpcError::InvalidArgument(format!(
             "release directory '{}' already exists",
@@ -3161,64 +3273,8 @@ pub fn execute_activate_with_swapper(
         )));
     }
 
-    // Swap any staged `.app` bundles into the single canonical applications directory.
-    let mut swapped_apps = Vec::new();
-    let mut apps_meta = BTreeMap::new();
-    if !staged_apps.is_empty() {
-        let home_env = std::env::var_os("HOME").map(PathBuf::from);
-        let app_launch_env = std::env::var(OWO_APP_LAUNCH_ENV).ok();
-        let (canonical_apps_dir, secondary_dir) = resolve_canonical_apps_dir(
-            opts.apps_dir.as_deref(),
-            home_env.as_deref(),
-            app_launch_env.as_deref(),
-        )?;
-        let archive_dir = opts
-            .archive_dir
-            .clone()
-            .unwrap_or_else(|| staging_guard.path().join(APPS_ARCHIVE_DIRNAME));
-        for (app_name, app_src) in staged_apps {
-            let mut unregister = opts.unregister_paths.clone();
-            if let Some(ref sec) = secondary_dir {
-                let dup = sec.join(&app_name);
-                if dup.exists() {
-                    unregister.push(dup);
-                }
-            }
-            let report = swap_app_bundle(
-                &app_src,
-                &SwapAppOptions {
-                    bundle_name: app_name.clone(),
-                    apps_dir: canonical_apps_dir.clone(),
-                    archive_dir: Some(archive_dir.clone()),
-                    skip_dr_check: opts.skip_dr_check,
-                    skip_lsregister: opts.skip_lsregister,
-                    unregister_paths: unregister,
-                },
-                swapper,
-            )?;
-            if let Some(ref sec) = secondary_dir {
-                let dup = sec.join(&app_name);
-                if dup.exists() && dup != report.canonical_path {
-                    let _ = fs::remove_dir_all(&dup);
-                }
-            }
-            apps_meta.insert(app_name, report.to_json_value());
-            swapped_apps.push(report);
-        }
-    }
-
-    let meta = ReleaseMetadata {
-        schema_version: 1,
-        release_id: release_id.clone(),
-        created_unix_ms: created_ms,
-        source: source_label.clone(),
-        previous_release_id: previous_release_id.clone(),
-        commits: opts.commits.clone(),
-        apps: apps_meta,
-        extra: Map::new(),
-    };
-    write_release_metadata(staging_guard.path(), &meta)?;
-
+    // Commit staged files into `final_release_dir` BEFORE swapping `.app` bundles so `apps-archive/`
+    // paths persisted in `release.json` are permanent and never point at a transient `.activate.*` dir.
     fs::rename(staging_guard.path(), &final_release_dir).map_err(|err| {
         io_err(
             format!(
@@ -3232,7 +3288,58 @@ pub fn execute_activate_with_swapper(
     staging_guard.disarm();
     fsync_dir(&releases_dir)?;
 
-    atomic_swap_symlink(&releases_dir, &current_link, Path::new(&release_id))?;
+    let mut swapped_apps: Vec<AppSwapReport> = Vec::new();
+    let mut apps_meta = BTreeMap::new();
+    let commit_result: Result<(), RpcError> = (|| {
+        if !staged_apps.is_empty() {
+            let home_env = std::env::var_os("HOME").map(PathBuf::from);
+            let app_launch_env = std::env::var(OWO_APP_LAUNCH_ENV).ok();
+            let (canonical_apps_dir, secondary_dir) = resolve_canonical_apps_dir(
+                opts.apps_dir.as_deref(),
+                home_env.as_deref(),
+                app_launch_env.as_deref(),
+            )?;
+            let archive_dir = opts
+                .archive_dir
+                .clone()
+                .unwrap_or_else(|| final_release_dir.join(APPS_ARCHIVE_DIRNAME));
+            for (app_name, app_src) in staged_apps {
+                let report = swap_and_dedupe_app(
+                    &app_src,
+                    &app_name,
+                    &canonical_apps_dir,
+                    secondary_dir.as_deref(),
+                    Some(archive_dir.clone()),
+                    opts,
+                    swapper,
+                )?;
+                apps_meta.insert(app_name, report.to_json_value());
+                swapped_apps.push(report);
+            }
+        }
+
+        let meta = ReleaseMetadata {
+            schema_version: 1,
+            release_id: release_id.clone(),
+            created_unix_ms: created_ms,
+            source: source_label.clone(),
+            previous_release_id: previous_release_id.clone(),
+            commits: opts.commits.clone(),
+            apps: apps_meta,
+            extra: Map::new(),
+        };
+        write_release_metadata(&final_release_dir, &meta)?;
+        atomic_swap_symlink(&releases_dir, &current_link, Path::new(&release_id))?;
+        Ok(())
+    })();
+
+    if let Err(err) = commit_result {
+        // Restore any already-swapped `.app` bundles BEFORE removing `final_release_dir`
+        // (and its `apps-archive/`).
+        rollback_swapped_apps(&swapped_apps, opts, swapper);
+        let _ = fs::remove_dir_all(&final_release_dir);
+        return Err(err);
+    }
 
     Ok(ActivateReport {
         ok: true,

@@ -70,7 +70,7 @@ while [ $# -gt 0 ]; do
   esac
 done
 
-[ -n "${HOME:-}" ] || die "HOME is unset or empty" "cannot resolve default \$HOME/.owo." "export HOME or OWO_HOME before running scripts/dev-swap.sh."
+[ -n "${OWO_HOME:-}" ] || [ -n "${HOME:-}" ] || die "HOME and OWO_HOME are unset" "cannot resolve OwO data root." "export OWO_HOME or HOME before running scripts/dev-swap.sh."
 command -v cargo >/dev/null 2>&1 || die "cargo not found" "Rust toolchain is not on PATH." "install Rust and ensure cargo is on PATH."
 command -v python3 >/dev/null 2>&1 || die "python3 not found" "python3 is required to parse cargo build artifacts." "ensure python3 is available on PATH."
 
@@ -82,10 +82,10 @@ cargo_bin_dir="$(cd "$(dirname "$(command -v cargo)")" && pwd)"
 inferred_cargo_home="$(dirname "$cargo_bin_dir")"
 if [ "$(basename "$inferred_cargo_home")" = ".cargo" ]; then
   inferred_user_home="$(dirname "$inferred_cargo_home")"
-  if [ -z "${CARGO_HOME:-}" ] && [ ! -d "$HOME/.cargo" ] && [ -d "$inferred_cargo_home" ]; then
+  if [ -z "${CARGO_HOME:-}" ] && [ -n "${HOME:-}" ] && [ ! -d "$HOME/.cargo" ] && [ -d "$inferred_cargo_home" ]; then
     export CARGO_HOME="$inferred_cargo_home"
   fi
-  if [ -z "${RUSTUP_HOME:-}" ] && [ ! -d "$HOME/.rustup" ] && [ -d "$inferred_user_home/.rustup" ]; then
+  if [ -z "${RUSTUP_HOME:-}" ] && [ -n "${HOME:-}" ] && [ ! -d "$HOME/.rustup" ] && [ -d "$inferred_user_home/.rustup" ]; then
     export RUSTUP_HOME="$inferred_user_home/.rustup"
   fi
 fi
@@ -94,7 +94,8 @@ if [ "$no_sign" -eq 0 ]; then
   command -v codesign >/dev/null 2>&1 || die "codesign not found" "macOS codesign tool is missing from PATH." "run on macOS with Xcode Command Line Tools or pass --no-sign."
 fi
 
-ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+SCRIPT_PATH="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/$(basename "${BASH_SOURCE[0]}")"
+ROOT_DIR="$(cd "$(dirname "$SCRIPT_PATH")/.." && pwd)"
 cd "$ROOT_DIR"
 
 releases_dir="$OWO_HOME/global/releases"
@@ -104,7 +105,7 @@ install -d -m 0700 "$OWO_HOME" "$OWO_HOME/global" "$releases_dir"
 # Serialize with `owo activate`, `cutting_edge.py`, `owo update`, and `install-updater.sh`
 # via the shared `$OWO_HOME/global/releases/.activate.lock`.
 if [ "${OWO_DEV_SWAP_LOCKED:-0}" != "1" ]; then
-  exec python3 - "$releases_dir/.activate.lock" "$0" "${ORIG_ARGS[@]}" <<'PY'
+  exec python3 - "$releases_dir/.activate.lock" "$SCRIPT_PATH" ${ORIG_ARGS[@]+"${ORIG_ARGS[@]}"} <<'PY'
 import fcntl
 import os
 import sys
@@ -409,14 +410,25 @@ fi
 bash "$ROOT_DIR/scripts/package-mux-app.sh" "$sign_flag" --bundle-version "$bundle_version" --binary "$mux_src_bin" --out "$staged_apps_dir"
 bash "$ROOT_DIR/scripts/package-buddy-app.sh" "$sign_flag" --bundle-version "$bundle_version" --binary "$buddy_src_bin" --out "$staged_apps_dir"
 
+rev_dir="$releases_dir/$rev"
+mv "$staging_dir" "$rev_dir"
+staging_dir=""
+
 swapped_apps_json="{}"
 if [ "$no_app_swap" -eq 0 ] && [ "${OWO_APP_LAUNCH:-}" != "forbid" ]; then
   swap_extra_flags=(--lock-held)
   if [ "$no_sign" -eq 1 ]; then
     swap_extra_flags+=(--no-dr-check)
   fi
-  mux_swap_out="$("$staging_dir/bin/owo" activate --swap-app "$staged_apps_dir/OwO Mux.app" --name "OwO Mux.app" --archive-dir "$staging_dir/apps-archive" "${swap_extra_flags[@]}")"
-  buddy_swap_out="$("$staging_dir/bin/owo" activate --swap-app "$staged_apps_dir/OwO Buddy.app" --name "OwO Buddy.app" --archive-dir "$staging_dir/apps-archive" "${swap_extra_flags[@]}")"
+  mux_swap_out="$("$rev_dir/bin/owo" activate --swap-app "$staged_apps_dir/OwO Mux.app" --name "OwO Mux.app" --archive-dir "$rev_dir/apps-archive" "${swap_extra_flags[@]}")"
+  if ! buddy_swap_out="$("$rev_dir/bin/owo" activate --swap-app "$staged_apps_dir/OwO Buddy.app" --name "OwO Buddy.app" --archive-dir "$rev_dir/apps-archive" "${swap_extra_flags[@]}")"; then
+    # Roll back OwO Mux.app before removing failed release directory so apps-archive is never lost.
+    if [ -d "$rev_dir/apps-archive/OwO Mux.archive" ]; then
+      "$rev_dir/bin/owo" activate --swap-app "$rev_dir/apps-archive/OwO Mux.archive" --name "OwO Mux.app" --no-dr-check --lock-held >/dev/null 2>&1 || true
+    fi
+    rm -rf "$rev_dir"
+    die "failed to swap OwO Buddy.app into canonical Applications" "rolled back OwO Mux.app to previous archive." "inspect codesign DR continuity and retry."
+  fi
   swapped_apps_json="$(
     python3 - "$mux_swap_out" "$buddy_swap_out" <<'PY'
 import json, sys
@@ -430,7 +442,7 @@ PY
   )"
 fi
 
-python3 - "$staging_dir/release.json" "$rev" "$previous_release_id" "$git_full_sha" "$swapped_apps_json" <<'PY'
+python3 - "$rev_dir/release.json" "$rev" "$previous_release_id" "$git_full_sha" "$swapped_apps_json" <<'PY'
 import json, os, sys, time
 from pathlib import Path
 
@@ -452,10 +464,6 @@ payload = {
 dest.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 os.chmod(dest, 0o600)
 PY
-
-rev_dir="$releases_dir/$rev"
-mv "$staging_dir" "$rev_dir"
-staging_dir=""
 
 tmp_link_dir="$(mktemp -d "$releases_dir/.current.XXXXXX")"
 ln -s "$rev" "$tmp_link_dir/current"

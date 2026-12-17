@@ -9,8 +9,7 @@
 mod common;
 
 use std::collections::BTreeMap;
-use std::fs::{self, File};
-use std::io::Write;
+use std::fs;
 use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -506,16 +505,234 @@ fn cli_activate_from_dir_runs_sandboxed_and_forbid_guard_blocks_host_apps() -> T
         .join(rel_id)
         .join("bin/owod")
         .is_file());
-    // Ensure a simple file check doesn't leave unused imports.
-    let mut f = File::open(
-        owo_home
-            .join("global/releases")
-            .join(rel_id)
-            .join(RELEASE_METADATA_FILENAME),
+    assert!(read_release_metadata(&owo_home.join("global/releases").join(rel_id))?.is_some());
+    Ok(())
+}
+
+#[test]
+fn review_ratchet_archive_path_persisted_partial_swap_rollback_and_archive_failure_swap_back()
+-> TestResult {
+    let tmp = TempDir::new("ratchet-swap")?;
+    let owo_home = tmp.path().join("owo-home");
+    let apps_dir = tmp.path().join("Applications");
+    fs::create_dir_all(&apps_dir)?;
+    let mux_canon = make_fake_app(&apps_dir, "OwO Mux.app", "owo-mux", "2.0.0.100", false)?;
+    let buddy_canon = make_fake_app(
+        &apps_dir,
+        "OwO Buddy.app",
+        "owo-buddy-app",
+        "2.0.0.100",
+        false,
     )?;
-    let mut buf = Vec::new();
-    std::io::Read::read_to_end(&mut f, &mut buf)?;
-    assert!(!buf.is_empty());
-    let _ = Write::flush(&mut std::io::sink());
+
+    // 1. Successful 2-app activate records REAL committed `archive_path` under releases/<id>/apps-archive/
+    //    (never a deleted `.activate.*` temp path!).
+    let src_good = tmp.path().join("src-good");
+    write_exec(&src_good.join("bin/owo"), "#!/bin/sh\necho owo\n")?;
+    write_exec(&src_good.join("bin/owod"), "#!/bin/sh\necho owod\n")?;
+    let _ = make_fake_app(&src_good, "OwO Mux.app", "owo-mux", "2.0.0.200", false)?;
+    let _ = make_fake_app(
+        &src_good,
+        "OwO Buddy.app",
+        "owo-buddy-app",
+        "2.0.0.200",
+        false,
+    )?;
+    let mut swapper = FakeAppSwapper::default();
+    let rep = execute_activate_with_swapper(
+        &owo_home,
+        &ActivateOptions {
+            mode: ActivateMode::FromDir { from_dir: src_good },
+            apps_dir: Some(apps_dir.clone()),
+            archive_dir: None,
+            release_id: None,
+            source: Some("dev-swap".to_owned()),
+            commits: BTreeMap::new(),
+            skip_dr_check: true,
+            skip_lsregister: true,
+            dry_run: false,
+            lock_held: false,
+            unregister_paths: Vec::new(),
+        },
+        &mut swapper,
+    )?;
+    let rel_dir = owo_home.join("global/releases").join(&rep.release_id);
+    let meta = read_release_metadata(&rel_dir)?.ok_or("missing release.json")?;
+    for bundle in ["OwO Mux.app", "OwO Buddy.app"] {
+        let arch = meta.apps[bundle]["archive_path"]
+            .as_str()
+            .ok_or("missing archive_path in release.json")?;
+        assert!(
+            !arch.contains(".activate."),
+            "archive_path must not point at deleted .activate.* temp dir: {arch}"
+        );
+        assert!(Path::new(arch).is_dir(), "archive_path must exist: {arch}");
+    }
+
+    // 2. Failing 2nd app (OwO Buddy.app containing SystemExtensions) MUST roll back 1st app (OwO Mux.app).
+    let src_partial = tmp.path().join("src-partial");
+    write_exec(&src_partial.join("bin/owo"), "#!/bin/sh\necho owo3\n")?;
+    write_exec(&src_partial.join("bin/owod"), "#!/bin/sh\necho owod3\n")?;
+    let _ = make_fake_app(&src_partial, "OwO Mux.app", "owo-mux", "2.0.0.300", false)?;
+    let _ = make_fake_app(
+        &src_partial,
+        "OwO Buddy.app",
+        "owo-buddy-app",
+        "2.0.0.300",
+        true,
+    )?;
+    let partial_res = execute_activate_with_swapper(
+        &owo_home,
+        &ActivateOptions {
+            mode: ActivateMode::FromDir {
+                from_dir: src_partial,
+            },
+            apps_dir: Some(apps_dir.clone()),
+            archive_dir: None,
+            release_id: None,
+            source: Some("dev-swap".to_owned()),
+            commits: BTreeMap::new(),
+            skip_dr_check: true,
+            skip_lsregister: true,
+            dry_run: false,
+            lock_held: false,
+            unregister_paths: Vec::new(),
+        },
+        &mut swapper,
+    );
+    assert!(partial_res.is_err());
+    assert!(
+        fs::read_to_string(mux_canon.join("Contents/Info.plist"))?.contains("2.0.0.200"),
+        "OwO Mux.app must be rolled back to 2.0.0.200 when 2nd app fails"
+    );
+    assert!(
+        fs::read_to_string(buddy_canon.join("Contents/Info.plist"))?.contains("2.0.0.200")
+    );
+
+    // 3. Archive write failure after atomic swap MUST compensate-swap previous .app right back!
+    let bad_archive_parent = tmp.path().join("not-a-dir");
+    fs::write(&bad_archive_parent, "regular-file")?;
+    let staged_v4 = make_fake_app(
+        &tmp.path().join("v4"),
+        "OwO Mux.app",
+        "owo-mux",
+        "2.0.0.400",
+        false,
+    )?;
+    let fail_arch = swap_app_bundle(
+        &staged_v4,
+        &SwapAppOptions {
+            bundle_name: "OwO Mux.app".to_owned(),
+            apps_dir: apps_dir.clone(),
+            archive_dir: Some(bad_archive_parent),
+            skip_dr_check: true,
+            skip_lsregister: true,
+            unregister_paths: Vec::new(),
+        },
+        &mut swapper,
+    );
+    assert!(fail_arch.is_err());
+    assert!(
+        fs::read_to_string(mux_canon.join("Contents/Info.plist"))?.contains("2.0.0.200"),
+        "failed archive write must swap previous 2.0.0.200 bundle back to canonical path"
+    );
+    Ok(())
+}
+
+#[test]
+fn review_ratchet_homebrew_ignores_unrelated_libexec_from_dir_rejects_symlink_subdir_and_legacy_no_roll_forward()
+-> TestResult {
+    let tmp = TempDir::new("ratchet-brew")?;
+    let owo_home = tmp.path().join("owo-home");
+    let brew = tmp.path().join("brew");
+    let cellar = brew.join("Cellar/owo-core/2.0.0");
+    write_exec(&cellar.join("bin/owo"), "#!/bin/sh\necho owo\n")?;
+    write_exec(&cellar.join("bin/owod"), "#!/bin/sh\necho owod\n")?;
+    write_exec(&cellar.join("libexec/owo-stats"), "#!/bin/sh\necho stats\n")?;
+
+    // Plant opt/owo-core/bin and unrelated third-party binary + external symlink in brew/libexec.
+    fs::create_dir_all(brew.join("opt/owo-core/bin"))?;
+    symlink(cellar.join("bin/owo"), brew.join("opt/owo-core/bin/owo"))?;
+    symlink(cellar.join("bin/owod"), brew.join("opt/owo-core/bin/owod"))?;
+    fs::create_dir_all(brew.join("libexec"))?;
+    symlink(
+        cellar.join("libexec/owo-stats"),
+        brew.join("libexec/owo-stats"),
+    )?;
+    write_exec(&brew.join("libexec/unrelated-tool"), "#!/bin/sh\necho x\n")?;
+    let outside = tmp.path().join("outside-file");
+    fs::write(&outside, "external")?;
+    symlink(&outside, brew.join("libexec/foreign-symlink"))?;
+
+    let mut swapper = FakeAppSwapper::default();
+    let rep = execute_activate_with_swapper(
+        &owo_home,
+        &ActivateOptions {
+            mode: ActivateMode::FromHomebrew {
+                prefix: Some(brew.clone()),
+            },
+            apps_dir: Some(tmp.path().join("apps")),
+            archive_dir: None,
+            release_id: None,
+            source: None,
+            commits: BTreeMap::new(),
+            skip_dr_check: true,
+            skip_lsregister: true,
+            dry_run: false,
+            lock_held: false,
+            unregister_paths: Vec::new(),
+        },
+        &mut swapper,
+    )?;
+    let rel_dir = owo_home.join("global/releases").join(&rep.release_id);
+    assert!(rel_dir.join("bin/owo").is_file());
+    assert!(rel_dir.join("libexec/owo-stats").is_file());
+    assert!(!rel_dir.join("libexec/unrelated-tool").exists());
+    assert!(!rel_dir.join("libexec/foreign-symlink").exists());
+
+    // --from-dir MUST reject a symlinked `libexec/` subdirectory.
+    let bad_dir = tmp.path().join("bad-from-dir");
+    write_exec(&bad_dir.join("bin/owo"), "#!/bin/sh\necho owo\n")?;
+    let ext_libexec = tmp.path().join("ext-libexec");
+    write_exec(&ext_libexec.join("owo-stats"), "#!/bin/sh\necho stats\n")?;
+    symlink(&ext_libexec, bad_dir.join("libexec"))?;
+    assert!(execute_activate_with_swapper(
+        &owo_home,
+        &ActivateOptions {
+            mode: ActivateMode::FromDir { from_dir: bad_dir },
+            apps_dir: Some(tmp.path().join("apps")),
+            archive_dir: None,
+            release_id: None,
+            source: None,
+            commits: BTreeMap::new(),
+            skip_dr_check: true,
+            skip_lsregister: true,
+            dry_run: false,
+            lock_held: false,
+            unregister_paths: Vec::new(),
+        },
+        &mut swapper,
+    )
+    .is_err());
+
+    // Legacy current release (no release.json, name `rev-2026-12-15`) MUST NOT roll forward to
+    // newer `20261217T...` release carrying release.json.
+    let releases = owo_home.join("global/releases");
+    let legacy = releases.join("rev-2026-12-15-abc");
+    fs::create_dir_all(&legacy)?;
+    fs::remove_file(releases.join("current"))?;
+    symlink("rev-2026-12-15-abc", releases.join("current"))?;
+    let rb = execute_offline_rollback(
+        &owo_home,
+        &RollbackOptions {
+            to_release: None,
+            db_dir: Some(owo_home.join("global/db")),
+            dry_run: true,
+        },
+    )?;
+    assert_eq!(
+        rb.release_restored_to, None,
+        "legacy current release must never roll forward to newer chronological release.json release"
+    );
     Ok(())
 }

@@ -170,30 +170,6 @@ class Activation(unittest.TestCase):
         # Empty lets scripts/codesign-owo.sh auto-detect Developer ID Application -> Apple Development.
         self.assertEqual(edge.resolve_identity({}), '')
 
-    def test_link_binary_creates_libexec_and_rejects_symlink_and_skips_gui(self):
-        dest = self.root / 'stage-link'
-        dest.mkdir()
-        exe = dest / 'owo-authd'
-        exe.write_text('bin')
-        edge.link_binary(dest, 'owo-authd', exe)
-        self.assertTrue((dest / 'libexec/owo-authd').samefile(exe))
-
-        # GUI binaries MUST NOT be linked into libexec/.
-        mux = dest / 'owo-mux'
-        mux.write_text('bin')
-        edge.link_binary(dest, 'owo-mux', mux)
-        self.assertFalse((dest / 'libexec/owo-mux').exists())
-
-        bad = self.root / 'stage-symlink'
-        bad.mkdir()
-        outside = self.root / 'outside'
-        outside.mkdir()
-        (bad / 'libexec').symlink_to(outside)
-        bad_exe = bad / 'owo-authd'
-        bad_exe.write_text('bin')
-        with self.assertRaises(RuntimeError):
-            edge.link_binary(bad, 'owo-authd', bad_exe)
-
     def test_stage_core_stages_runtime_packs_without_embedded_assets_and_refreshes_manifests(self):
         with tempfile.TemporaryDirectory(dir=self.root) as tmp:
             source = Path(tmp) / 'source'
@@ -1061,14 +1037,139 @@ class Activation(unittest.TestCase):
         lock_file = (releases / '.activate.lock').open('a')
         self.addCleanup(lock_file.close)
         fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        res = subprocess.run(
-            ['bash', str(script), '--no-sign', '--no-app-swap'],
-            env=dict(os.environ, HOME=str(self.home), OWO_HOME=str(self.home), OWO_DEV_SWAP_LOCKED='0'),
-            capture_output=True,
-            text=True,
-        )
-        self.assertNotEqual(res.returncode, 0)
-        self.assertIn('.activate.lock', res.stderr)
+        # Exercise BOTH flagged AND zero-argument invocation under /bin/bash (macOS Bash 3.2 set -u).
+        for extra_args in (['--no-sign', '--no-app-swap'], []):
+            res = subprocess.run(
+                ['/bin/bash', str(script), *extra_args],
+                env=dict(os.environ, HOME=str(self.home), OWO_HOME=str(self.home), OWO_DEV_SWAP_LOCKED='0'),
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(res.returncode, 0)
+            self.assertNotIn('unbound variable', res.stderr)
+            self.assertIn('.activate.lock', res.stderr)
+
+    def test_busy_service_never_calls_swap_staged_apps(self):
+        staged = self.new / edge.STAGED_APPS_DIRNAME / 'OwO Speak.app'
+        staged.mkdir(parents=True)
+        with patch.object(edge, 'running', return_value={'owo-speak': (55, self.old / 'owo-speak', 'owo-speak', [])}), \
+                patch.object(edge, 'control', return_value={'state': 'recording'}), \
+                patch.object(edge, 'swap_staged_apps') as swap_mock:
+            with self.assertRaisesRegex(RuntimeError, 'Speak is busy'):
+                edge.restart('speak', self.old, self.new)
+        swap_mock.assert_not_called()
+
+    def test_swap_staged_apps_rolls_back_first_app_on_second_failure(self):
+        staged_dir = self.new / edge.STAGED_APPS_DIRNAME
+        (staged_dir / 'OwO Buddy.app').mkdir(parents=True)
+        (staged_dir / 'OwO Mux.app').mkdir(parents=True)
+        archive_buddy = self.new / edge.APPS_ARCHIVE_DIRNAME / 'OwO Buddy.archive'
+        archive_buddy.mkdir(parents=True)
+
+        calls = []
+
+        def fake_query(*args, **kwargs):
+            calls.append(args)
+            if '--name' in args and args[args.index('--name') + 1] == 'OwO Buddy.app':
+                return json.dumps({
+                    'swapped_apps': [{
+                        'bundle_name': 'OwO Buddy.app',
+                        'canonical_path': str(self.home / 'Applications/OwO Buddy.app'),
+                        'archive_path': str(archive_buddy),
+                        'swapped_existing': True,
+                    }]
+                })
+            raise RuntimeError('DR continuity mismatch on OwO Mux.app')
+
+        with patch.object(edge, 'query', side_effect=fake_query), \
+                patch.object(edge, 'restore_archived_apps') as restore_mock:
+            with self.assertRaisesRegex(RuntimeError, 'DR continuity'):
+                edge.swap_staged_apps(self.new)
+        restore_mock.assert_called_once()
+        restored_map = restore_mock.call_args[0][1]
+        self.assertIn('OwO Buddy.app', restored_map)
+
+    def test_restart_failure_restores_archived_app_before_relaunching_old_app(self):
+        apps_dir = self.home / 'Applications'
+        _, canon_exe = self._make_app_bundle(apps_dir, 'OwO Speak.app', 'owo-speak')
+        staged_dir = self.new / edge.STAGED_APPS_DIRNAME
+        self._make_app_bundle(staged_dir, 'OwO Speak.app', 'owo-speak')
+        active = {'owo-speak': (77, canon_exe, str(canon_exe), [])}
+        events = []
+
+        def fake_swap(release, old_release=None, apps_dir=None):
+            events.append('swap')
+            return {'OwO Speak.app': {
+                'bundle_name': 'OwO Speak.app',
+                'canonical_path': str(apps_dir or self.home / 'Applications/OwO Speak.app'),
+                'archive_path': str(self.new / 'apps-archive/OwO Speak.archive'),
+                'swapped_existing': True,
+            }}
+
+        def fake_restore(release, swapped):
+            events.append('restore')
+
+        def fake_start(exe, flags):
+            events.append(('start', Path(exe).name))
+            m = MagicMock()
+            m.poll.return_value = None
+            return m
+
+        with patch.dict(os.environ, {'OWO_LAUNCHCTL': 'forbid'}), \
+                patch.object(edge, 'running', return_value=active), \
+                patch.object(edge, 'control', return_value={'state': 'idle'}), \
+                patch.object(edge, 'stop'), \
+                patch.object(edge, 'swap_staged_apps', side_effect=fake_swap), \
+                patch.object(edge, 'restore_archived_apps', side_effect=fake_restore), \
+                patch.object(edge, 'start', side_effect=fake_start), \
+                patch.object(edge, 'ready', side_effect=[RuntimeError('new app crashed'), None]):
+            with self.assertRaisesRegex(RuntimeError, 'new app crashed'):
+                edge.restart('speak', self.old, self.new)
+
+        # Must restore archived `.app` STRICTLY BEFORE the rollback start of the old app.
+        self.assertEqual(events, ['swap', ('start', 'owo-speak'), 'restore', ('start', 'owo-speak')])
+
+    def test_open_activate_lock_rejects_symlink(self):
+        outside = self.home / 'outside-lock'
+        outside.write_text('x')
+        (self.root / edge.ACTIVATE_LOCK_FILENAME).symlink_to(outside)
+        with self.assertRaises(OSError):
+            edge.open_activate_lock(self.root)
+
+    def test_install_updater_canonical_release_updates_bin_and_libexec_and_persists_env(self):
+        installer = Path(__file__).resolve().with_name('install-updater.sh')
+        home = self.home / 'canon-inst'
+        root = home / '.owo/global/releases'
+        rel = root / '20261217T160000Z-0001-aaaaaaaaaaaa'
+        (rel / 'bin').mkdir(parents=True)
+        (rel / 'libexec').mkdir(parents=True)
+        (rel / 'bin/owod').write_text('#!/bin/sh\n')
+        (rel / 'bin/owo').write_text('#!/bin/sh\necho old-owo\n')
+        (rel / 'libexec/owo-updater').write_text('#!/bin/sh\necho old-upd\n')
+        (rel / 'libexec/cutting_edge.py').write_text('# old\n')
+        (rel / 'libexec/cutting-edge-worker.sh').write_text('#!/bin/sh\n')
+        current = root / 'current'
+        current.symlink_to(rel.name)
+        tools = home / 'tools'
+        tools.mkdir()
+        (tools / 'owo').write_text('#!/bin/sh\necho fresh-owo\n')
+        (tools / 'owo-updater').write_text('#!/bin/sh\necho fresh-upd\n')
+        (tools / 'codesign').write_text('#!/bin/sh\nexit 0\n')
+        (tools / 'launchctl').write_text('#!/bin/sh\nexit 0\n')
+        for f in ('owo', 'owo-updater', 'codesign', 'launchctl'):
+            (tools / f).chmod(0o700)
+        for name in ('dirname', 'python3'):
+            (tools / name).symlink_to(shutil.which(name))
+        env = {'HOME': str(home), 'PATH': str(tools)}
+        subprocess.run(['/bin/bash', str(installer), '--from', str(tools)], env=env, check=True)
+        new_rel = current.resolve()
+        self.assertIn('fresh-owo', (new_rel / 'bin/owo').read_text())
+        self.assertIn('fresh-upd', (new_rel / 'libexec/owo-updater').read_text())
+        self.assertNotIn('# old', (new_rel / 'libexec/cutting_edge.py').read_text())
+        self.assertFalse((new_rel / 'owo').exists())
+        self.assertFalse((new_rel / 'libexec/owo').exists())
+        self.assertTrue((new_rel / 'release.json').is_file())
+        self.assertTrue((home / '.owo/global/updater-env.json').is_file())
 
     @unittest.skipUnless(os.environ.get('OWO_TEST_BIN_DIR'), 'optional isolated local hub smoke')
     def test_real_hub_restart_preserves_pty_host(self):

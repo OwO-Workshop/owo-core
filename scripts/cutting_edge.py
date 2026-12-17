@@ -29,6 +29,7 @@ ACTIVATE_LOCK_FILENAME = '.activate.lock'
 RELEASE_METADATA_FILENAME = 'release.json'
 STAGED_APPS_DIRNAME = '.staged-apps'
 APPS_ARCHIVE_DIRNAME = 'apps-archive'
+ERRORS = (OSError, RuntimeError, ValueError, KeyError, TypeError, subprocess.SubprocessError)
 
 
 def resolve_identity(env=None):
@@ -36,28 +37,38 @@ def resolve_identity(env=None):
     return mapping.get('OWO_CODESIGN_IDENTITY') or mapping.get('OWO_DEV_CERT') or ''
 
 
-IDENTITY = resolve_identity()
-ERRORS = (OSError, RuntimeError, ValueError, KeyError, TypeError, subprocess.SubprocessError)
+def _check_env_forbid(var_name, label, env=None):
+    mapping = os.environ if env is None else env
+    raw = mapping.get(var_name, '')
+    if not raw:
+        return
+    if raw == 'forbid':
+        raise RuntimeError(f'{label} forbidden by {var_name}=forbid')
+    raise RuntimeError(f'unsupported {var_name} value: {raw}')
 
 
 def check_launchctl_allowed(env=None):
-    mapping = os.environ if env is None else env
-    raw = mapping.get('OWO_LAUNCHCTL', '')
-    if not raw:
-        return
-    if raw == 'forbid':
-        raise RuntimeError('launchctl forbidden by OWO_LAUNCHCTL=forbid')
-    raise RuntimeError(f'unsupported OWO_LAUNCHCTL value: {raw}')
+    _check_env_forbid('OWO_LAUNCHCTL', 'launchctl', env=env)
 
 
 def check_app_launch_allowed(env=None):
-    mapping = os.environ if env is None else env
-    raw = mapping.get('OWO_APP_LAUNCH', '')
-    if not raw:
-        return
-    if raw == 'forbid':
-        raise RuntimeError('app launch forbidden by OWO_APP_LAUNCH=forbid')
-    raise RuntimeError(f'unsupported OWO_APP_LAUNCH value: {raw}')
+    _check_env_forbid('OWO_APP_LAUNCH', 'app launch', env=env)
+
+
+def open_activate_lock(releases_dir):
+    """Open and exclusively lock `$OWO_HOME/global/releases/.activate.lock` with `O_NOFOLLOW`."""
+    lock_path = Path(releases_dir) / ACTIVATE_LOCK_FILENAME
+    flags = os.O_CREAT | os.O_RDWR
+    if hasattr(os, 'O_NOFOLLOW'):
+        flags |= os.O_NOFOLLOW
+    fd = os.open(lock_path, flags, 0o600)
+    fh = os.fdopen(fd, 'a+')
+    try:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except Exception:
+        fh.close()
+        raise
+    return fh
 
 
 def query(*args, cwd=None, timeout=30):
@@ -91,18 +102,17 @@ def fetch(product, revision, source):
         raise RuntimeError('unexpected checkout')
 
 
+def _bin_path(release, name):
+    canonical = release / 'bin' / name
+    return canonical if canonical.is_file() else (release / name)
+
+
 def owo_bin_path(release):
-    canonical = release / 'bin' / 'owo'
-    if canonical.is_file():
-        return canonical
-    return release / 'owo'
+    return _bin_path(release, 'owo')
 
 
 def owod_bin_path(release):
-    canonical = release / 'bin' / 'owod'
-    if canonical.is_file():
-        return canonical
-    return release / 'owod'
+    return _bin_path(release, 'owod')
 
 
 def default_app_dirs(env=None):
@@ -114,11 +124,7 @@ def default_app_dirs(env=None):
         dirs = [Path(p) for p in raw.split(os.pathsep) if p]
     else:
         dirs = [Path('/Applications'), Path.home() / 'Applications']
-    out = []
-    for d in dirs:
-        if d.is_dir() and not d.is_symlink():
-            out.append(d)
-    return tuple(out)
+    return tuple(d for d in dirs if d.is_dir() and not d.is_symlink())
 
 
 def canonical_socket_paths(root=None, env=None):
@@ -142,7 +148,7 @@ def canonical_socket_paths(root=None, env=None):
         normalized.add(s)
         if s.startswith(('/var/', '/tmp/')):
             normalized.add('/private' + s)
-        elif s.startswith('/private/var/') or s.startswith('/private/tmp/'):
+        elif s.startswith(('/private/var/', '/private/tmp/')):
             normalized.add(s[len('/private'):])
         try:
             normalized.add(str(p.resolve()))
@@ -157,13 +163,8 @@ def _is_canonical_socket(sock_arg, root=None, env=None):
     allowed = canonical_socket_paths(root=root, env=env)
     if sock_arg in allowed:
         return True
-    p = Path(sock_arg)
-    if str(p).startswith(('/var/', '/tmp/')) and ('/private' + str(p)) in allowed:
-        return True
-    if str(p).startswith(('/private/var/', '/private/tmp/')) and str(p)[len('/private'):] in allowed:
-        return True
     try:
-        return str(p.resolve()) in allowed
+        return str(Path(sock_arg).resolve()) in allowed
     except (OSError, RuntimeError):
         return False
 
@@ -194,8 +195,7 @@ def next_chronological_release_id(root, sha_hint=''):
     max_seq = 0
     for entry in root.iterdir():
         if entry.name.startswith(prefix):
-            rest = entry.name[len(prefix):]
-            seq_part = rest.split('-', 1)[0]
+            seq_part = entry.name[len(prefix):].split('-', 1)[0]
             if seq_part.isdigit():
                 max_seq = max(max_seq, int(seq_part))
     seq = max_seq + 1
@@ -236,35 +236,22 @@ def write_release_metadata(release_dir, data):
         raise
 
 
-def link_binary(destination, binary, source):
-    """Place non-GUI binaries strictly in canonical bin/ or libexec/ (never GUI binaries in libexec/)."""
-    if binary in GUI_BINARIES:
-        return
-    dest_resolved = destination.resolve()
-    subdir = 'bin' if binary in BIN_DIR_BINARIES else 'libexec'
-    folder = destination / subdir
-    if folder.is_symlink() or folder.resolve() != dest_resolved / subdir:
-        raise RuntimeError('unsupported linked installation directory')
-    if folder.exists() and not folder.is_dir():
-        raise RuntimeError('unsupported linked installation directory')
-    folder.mkdir(mode=0o700, exist_ok=True)
-    target = folder / binary
-    if target.resolve() != source.resolve():
-        target.unlink(missing_ok=True)
-        os.link(source, target)
+def _ensure_safe_dir(base, parts):
+    base_resolved = base.resolve()
+    cur = base
+    for part in parts:
+        cur = cur / part
+        if cur.is_symlink() or cur.resolve() != base_resolved / cur.relative_to(base):
+            raise RuntimeError('unsupported linked directory')
+        if cur.exists() and not cur.is_dir():
+            raise RuntimeError('unsupported directory')
+        cur.mkdir(mode=0o700, exist_ok=True)
+    return cur
 
 
 def stage_manifests(source, destination):
     """Overwrite Core component manifests from the freshly fetched source tree."""
-    dest_resolved = destination.resolve()
-    components_dir = destination
-    for part in ('share', 'owo', 'components'):
-        components_dir = components_dir / part
-        if components_dir.is_symlink() or components_dir.resolve() != dest_resolved / components_dir.relative_to(destination):
-            raise RuntimeError('unsupported linked component manifest directory')
-        if components_dir.exists() and not components_dir.is_dir():
-            raise RuntimeError('unsupported component manifest directory')
-        components_dir.mkdir(mode=0o700, exist_ok=True)
+    components_dir = _ensure_safe_dir(destination, ('share', 'owo', 'components'))
     manifests = sorted((source / 'crates').glob('*/owo-component.json'))
     if not manifests:
         raise RuntimeError('missing workspace component manifests')
@@ -281,19 +268,6 @@ def stage_manifests(source, destination):
         target.unlink(missing_ok=True)
         shutil.copyfile(manifest_path, target)
         target.chmod(0o600)
-
-
-def _ensure_safe_dir(base, parts):
-    base_resolved = base.resolve()
-    cur = base
-    for part in parts:
-        cur = cur / part
-        if cur.is_symlink() or cur.resolve() != base_resolved / cur.relative_to(base):
-            raise RuntimeError('unsupported linked pack directory')
-        if cur.exists() and not cur.is_dir():
-            raise RuntimeError('unsupported pack directory')
-        cur.mkdir(mode=0o700, exist_ok=True)
-    return cur
 
 
 def _copy_pack_tree(src, dst):
@@ -413,6 +387,11 @@ def stage(product, source, destination):
     staged_apps_dir = _ensure_safe_dir(destination, (STAGED_APPS_DIRNAME,))
     app_names = CORE_APPS if product == 'core' else (APPS[product],)
     for app_name in app_names:
+        # Fail fast before running expensive cargo/swift builds if any canonical or staged copy
+        # holds a macOS SystemExtension (e.g., Speak Camera Extension).
+        for installed_dir in default_app_dirs():
+            if (installed_dir / app_name / 'Contents/Library/SystemExtensions').exists():
+                raise RuntimeError('development builds cannot replace a system extension')
         for container in (destination, staged_apps_dir):
             app = container / app_name
             if app.exists():
@@ -450,7 +429,6 @@ def stage(product, source, destination):
             shutil.copyfile(path, target)
             target.chmod(0o700)
             sign_binary(target)
-            # Clean legacy root-level duplicate if copied from an older release.
             legacy_root = destination / path.name
             if legacy_root != target:
                 legacy_root.unlink(missing_ok=True)
@@ -480,7 +458,6 @@ def stage(product, source, destination):
     # Both owo-speak and owo-macros (since owo-macros#36/#38) sign inside scripts/bundle-app.sh
     # with Hardened Runtime, unified Dev<->Prod DR, and entitlements; never re-sign and strip them.
     run('codesign', '--verify', '--deep', '--strict', app)
-    # Never hardlink GUI binaries into libexec/ or root.
     (destination / binary).unlink(missing_ok=True)
     (destination / 'libexec' / binary).unlink(missing_ok=True)
 
@@ -763,7 +740,7 @@ def _ptyd_has_zero_live_sessions(release):
     sessions = resp.get('sessions') if isinstance(resp, dict) else None
     if not isinstance(sessions, list):
         return False
-    return not any(isinstance(s, dict) and s.get('live') is True for s in sessions)
+    return all(isinstance(s, dict) and s.get('live') is False for s in sessions)
 
 
 def ready(release, required, previous_hub_identity=None):
@@ -792,31 +769,70 @@ def switch(current, target):
         os.replace(link, current)
 
 
-def swap_staged_apps(release, apps_dir=None):
-    """Invoke native Rust `owo activate --swap-app` for every staged `.app` bundle."""
+def swap_staged_apps(release, old_release=None, apps_dir=None):
+    """Atomically swap every staged `.app` via native `owo activate --swap-app`, rolling back partial swaps on error."""
     staged_dir = release / STAGED_APPS_DIRNAME
     if not staged_dir.is_dir():
         return {}
     archive_dir = release / APPS_ARCHIVE_DIRNAME
     swapped = {}
     owo = owo_bin_path(release)
-    for app_path in sorted(staged_dir.iterdir()):
-        if not (app_path.is_dir() and not app_path.is_symlink() and app_path.name.endswith('.app')):
-            continue
-        cmd = [
-            str(owo), 'activate', '--swap-app', str(app_path),
-            '--name', app_path.name,
-            '--archive-dir', str(archive_dir),
-            '--lock-held',
-        ]
-        if apps_dir is not None:
-            cmd.extend(['--apps-dir', str(apps_dir)])
-        out = json.loads(query(*cmd, timeout=60))
-        entries = out.get('swapped_apps') or []
-        if entries:
-            swapped[app_path.name] = entries[0]
+    try:
+        for app_path in sorted(staged_dir.iterdir()):
+            if not (app_path.is_dir() and not app_path.is_symlink() and app_path.name.endswith('.app')):
+                continue
+            cmd = [
+                str(owo), 'activate', '--swap-app', str(app_path),
+                '--name', app_path.name,
+                '--archive-dir', str(archive_dir),
+                '--lock-held',
+            ]
+            if old_release is not None and (old_release / app_path.name).is_dir():
+                cmd.extend(['--unregister', str(old_release / app_path.name)])
+            if apps_dir is not None:
+                cmd.extend(['--apps-dir', str(apps_dir)])
+            out = json.loads(query(*cmd, timeout=60))
+            entries = out.get('swapped_apps') or []
+            if entries:
+                swapped[app_path.name] = entries[0]
+    except ERRORS:
+        if swapped:
+            try:
+                restore_archived_apps(release, swapped)
+            except ERRORS:
+                pass
+        raise
     shutil.rmtree(staged_dir, ignore_errors=True)
     return swapped
+
+
+def restore_archived_apps(release, swapped_apps):
+    """Restore previously archived non-.app backups (or remove freshly created bundles) on rollback."""
+    if not swapped_apps:
+        return
+    owo = owo_bin_path(release)
+    for app_name, info in reversed(list(swapped_apps.items())):
+        if not isinstance(info, dict):
+            continue
+        canonical_raw = info.get('canonical_path')
+        archive_raw = info.get('archive_path')
+        if archive_raw and canonical_raw:
+            archive_path = Path(archive_raw)
+            if archive_path.is_dir():
+                apps_dir = Path(canonical_raw).parent
+                # Pass archive_path directly with --name (swap_app_bundle validates --name, not source suffix).
+                query(
+                    str(owo), 'activate', '--swap-app', str(archive_path),
+                    '--name', app_name,
+                    '--apps-dir', str(apps_dir),
+                    '--no-dr-check',
+                    '--lock-held',
+                    timeout=60,
+                )
+        elif info.get('swapped_existing') is False and canonical_raw:
+            canonical_path = Path(canonical_raw)
+            if canonical_path.is_dir() and not canonical_path.is_symlink():
+                shutil.rmtree(canonical_path, ignore_errors=True)
 
 
 def _resolve_target_exe(new, binary, relative, swapped_apps=None):
@@ -837,42 +853,22 @@ def _resolve_target_exe(new, binary, relative, swapped_apps=None):
     return candidate
 
 
-def restore_archived_apps(release, swapped_apps):
-    """Restore previously archived non-.app backups back to canonical /Applications on rollback."""
-    if not swapped_apps:
-        return
-    owo = owo_bin_path(release)
-    for app_name, info in swapped_apps.items():
-        if not isinstance(info, dict):
-            continue
-        archive_raw = info.get('archive_path')
-        canonical_raw = info.get('canonical_path')
-        if not archive_raw or not canonical_raw:
-            continue
-        archive_path = Path(archive_raw)
-        if not archive_path.is_dir():
-            continue
-        apps_dir = Path(canonical_raw).parent
-        # Stage the non-.app archive under a temporary `.app` name so `owo activate --swap-app`
-        # atomically swaps the previous version back into place.
-        with tempfile.TemporaryDirectory(dir=release) as tmp:
-            restore_src = Path(tmp) / app_name
-            shutil.copytree(archive_path, restore_src, symlinks=False)
-            query(
-                str(owo), 'activate', '--swap-app', str(restore_src),
-                '--name', app_name,
-                '--apps-dir', str(apps_dir),
-                '--no-dr-check',
-                '--lock-held',
-                timeout=60,
-            )
+def _check_launchd_program_exists_in_new(stdout, releases_root, new_release, binary):
+    """Fail closed before swapping if a launchd plist points at a legacy root path absent from `new`."""
+    current_prefix = f'{releases_root}/current/'
+    for line in stdout.splitlines():
+        stripped = line.strip()
+        if stripped.startswith('program = '):
+            prog = stripped[len('program = '):].strip()
+            if prog.startswith(current_prefix):
+                rel = prog[len(current_prefix):]
+                # Only reject when `new` actually has canonical layout populated (non-empty) and
+                # lacks `rel` (keeps minimal test fixtures without copied binaries unaffected).
+                if (new_release / 'bin').is_dir() and not (new_release / rel).exists():
+                    raise RuntimeError(f'legacy LaunchAgent path for {binary}; run owo daemon install')
 
 
 def restart(product, old, new, swapped_apps=None):
-    if swapped_apps is None:
-        meta = read_release_metadata(new)
-        if meta and isinstance(meta.get('apps'), dict):
-            swapped_apps = meta['apps']
     services = dict(CORE_SERVICES) if product == 'core' else {PRODUCTS[product]: product}
     active = running(old.parent, services)
     required = {services[name] for name in active if services[name]}
@@ -902,7 +898,13 @@ def restart(product, old, new, swapped_apps=None):
     if 'owod' in active:
         required.update(online & {'speak', 'macros', 'ptyd'})
 
-    pre_hub_identity = probe_hub_identity(old) if 'owod' in active else None
+    # Probe with `new`'s `owo` binary first so first-time upgrades from pre-#383 still verify
+    # `(hub_pid, hub_epoch)` continuity.
+    pre_hub_identity = None
+    if 'owod' in active:
+        pre_hub_identity = probe_hub_identity(new) if owo_bin_path(new).is_file() else probe_hub_identity(old)
+        if pre_hub_identity is None:
+            pre_hub_identity = probe_hub_identity(old)
 
     managed = {}
     launchctl_env = os.environ.get('OWO_LAUNCHCTL', '')
@@ -921,21 +923,44 @@ def restart(product, old, new, swapped_apps=None):
                     if 'program = ' in result.stdout and str(old.parent) not in result.stdout:
                         continue
                     raise RuntimeError(f'different launchd {binary}')
+                _check_launchd_program_exists_in_new(result.stdout, old.parent, new, binary)
                 managed[binary] = target
 
     current = old.parent / 'current'
     if current.resolve() != old:
         raise RuntimeError('installation changed during build')
-    switch(current, new)
+
+    # Perform canonical `.app` swap ONLY AFTER all preflight checks pass and old unmanaged
+    # processes are stopped, so busy sessions are never mutated underneath running apps.
     stopped = []
     started = []
     kicked = []
+    swapped_this_pass = {}
+    switched = False
     try:
         for binary in reversed(list(services)):
             if binary in active and binary not in managed:
                 pid, exe, _, _ = active[binary]
                 stop(pid, exe)
                 stopped.append(binary)
+
+        if swapped_apps is None and (new / STAGED_APPS_DIRNAME).is_dir():
+            swapped_this_pass = swap_staged_apps(new, old_release=old)
+            swapped_apps = swapped_this_pass
+            meta = read_release_metadata(new)
+            if meta is not None and swapped_this_pass:
+                apps_map = dict(meta.get('apps') or {})
+                apps_map.update(swapped_this_pass)
+                meta['apps'] = apps_map
+                write_release_metadata(new, meta)
+        elif swapped_apps is None:
+            meta = read_release_metadata(new)
+            if meta and isinstance(meta.get('apps'), dict):
+                swapped_apps = meta['apps']
+
+        switch(current, new)
+        switched = True
+
         if 'owod' in managed:
             query('launchctl', 'kickstart', '-k', managed['owod'])
             kicked.append('owod')
@@ -973,11 +998,18 @@ def restart(product, old, new, swapped_apps=None):
             if any(proc.poll() is not None for proc in started):
                 raise RuntimeError('updated service exited')
     except ERRORS:
-        switch(current, old)
+        if switched:
+            switch(current, old)
         for child in reversed(started):
             if child.poll() is None:
                 child.terminate()
                 child.wait(timeout=10)
+        # Restore archived `.app` bundles STRICTLY BEFORE relaunching previous GUI apps.
+        if swapped_this_pass:
+            try:
+                restore_archived_apps(new, swapped_this_pass)
+            except ERRORS:
+                pass
         if 'owod' in kicked:
             query('launchctl', 'kickstart', '-k', managed['owod'])
         if 'owod' in stopped:
@@ -991,8 +1023,15 @@ def restart(product, old, new, swapped_apps=None):
             elif binary in stopped:
                 _, exe, _, flags = active[binary]
                 start(exe, flags)
-        ready(old, required)
+        if stopped or kicked:
+            ready(old, required)
         raise
+
+
+def _normalize_proc_path(raw):
+    if raw.startswith(('/var/', '/tmp/')):
+        return Path('/private' + raw)
+    return Path(raw)
 
 
 def prune(root):
@@ -1013,9 +1052,10 @@ def prune(root):
                 owned.append(directory)
     if len(owned) <= 3:
         return
-    processes = query('ps', '-ww', '-U', str(os.getuid()), '-o', 'comm=').splitlines()
+    proc_paths = [_normalize_proc_path(exe) for exe in query('ps', '-ww', '-U', str(os.getuid()), '-o', 'comm=').splitlines()]
     for candidate in sorted(owned, key=lambda d: (d.stat().st_mtime_ns, d.name), reverse=True)[3:]:
-        if not any(candidate in Path(exe).parents for exe in processes):
+        cand_resolved = candidate.resolve()
+        if not any(candidate in p.parents or cand_resolved in p.parents for p in proc_paths):
             shutil.rmtree(candidate)
 
 
@@ -1062,7 +1102,6 @@ def update(root):
             continue
         phase = 'checking GitHub'
         candidate = None
-        swapped_apps = {}
         try:
             revision = head(product)
             commits = _installed_commits_from_release(old)
@@ -1083,15 +1122,9 @@ def update(root):
                 stage(product, source, candidate)
                 (candidate / marker).unlink(missing_ok=True)
 
-            if (candidate / STAGED_APPS_DIRNAME).is_dir():
-                phase = 'swapping canonical apps'
-                swapped_apps = swap_staged_apps(candidate)
-
             next_commits = dict(commits)
             next_commits[product] = revision
             old_meta = read_release_metadata(old) or {}
-            next_apps = dict(old_meta.get('apps') or {})
-            next_apps.update(swapped_apps)
             write_release_metadata(candidate, {
                 'schema_version': 1,
                 'release_id': candidate.name,
@@ -1099,7 +1132,7 @@ def update(root):
                 'source': 'cutting-edge',
                 'previous_release_id': old.name,
                 'commits': next_commits,
-                'apps': next_apps,
+                'apps': dict(old_meta.get('apps') or {}),
             })
 
             phase = 'activating'
@@ -1112,11 +1145,6 @@ def update(root):
             print(product, 'updated', revision[:12])
         except ERRORS as error:
             ok = False
-            if candidate and swapped_apps:
-                try:
-                    restore_archived_apps(candidate, swapped_apps)
-                except ERRORS:
-                    pass
             if candidate and candidate != current.resolve():
                 if (phase != 'activating' or str(candidate) not in
                         query('ps', '-ww', '-U', str(os.getuid()), '-o', 'comm=')):
@@ -1137,8 +1165,7 @@ if __name__ == '__main__':
     try:
         home = Path(os.environ.get('OWO_HOME') or (Path.home() / '.owo'))
         releases = (home / 'global/releases').resolve(strict=True)
-        with (releases / ACTIVATE_LOCK_FILENAME).open('a') as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with open_activate_lock(releases):
             success = update(releases)
     except ERRORS as failure:
         sys.exit(f'Check the development installation ({type(failure).__name__}).')

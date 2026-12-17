@@ -59,7 +59,7 @@ fn main() -> Result<()> {
     let worker = resolve_worker_path(&executable);
     let mut updater = Updater::new(worker);
     if let Some(home) = resolve_owo_home_from_env() {
-        updater.with_home(home)?;
+        updater.with_home(home);
     }
     if let Some(current) = env::var_os("OWO_UPDATER_EXEC") {
         updater.follow_release(executable, PathBuf::from(current))?;
