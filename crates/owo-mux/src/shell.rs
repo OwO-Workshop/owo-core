@@ -1981,7 +1981,8 @@ impl BoringShell {
         let _ = self
             .settings
             .set_value("display.reduce_motion", json!(reduce), ts_ms);
-        self.monitor_wire.reduce_motion = reduce;
+        self.monitor_wire.set_constellation_clock_ms(ts_ms);
+        self.monitor_wire.set_reduce_motion(reduce);
         self.right_panel.reduce_motion = reduce;
     }
 
@@ -2215,7 +2216,7 @@ impl BoringShell {
         }
 
         let reduce = self.settings.reduce_motion();
-        self.monitor_wire.reduce_motion = reduce;
+        self.monitor_wire.set_reduce_motion(reduce);
         self.right_panel.reduce_motion = reduce;
 
         let brain = self.settings.buddy_brain().to_owned();
@@ -2337,9 +2338,11 @@ impl BoringShell {
                     self.open_session_picker();
                 }
                 CaptureModal::Sysmon => {
+                    self.monitor_wire.set_constellation_clock_ms(now_ms);
                     let _ = self.monitor_wire.on_cmd_m(false);
                 }
                 CaptureModal::Wire => {
+                    self.monitor_wire.set_constellation_clock_ms(now_ms);
                     let _ = self.monitor_wire.on_cmd_m(true);
                 }
                 CaptureModal::Settings => {
@@ -4102,7 +4105,20 @@ impl BoringShell {
             self.anim_dirty = true;
         }
 
+        let wire_open = self.monitor_wire.mode() == MonitorOverlay::WireInspector;
+        let had_constellation_motion = wire_open
+            && self
+                .monitor_wire
+                .constellation()
+                .has_active_motion(self.monitor_wire.constellation().now_ms(), false);
+        self.monitor_wire.set_reduce_motion(reduce);
+        let constellation_active = self.monitor_wire.tick_constellation(now_ms);
+        if constellation_active || had_constellation_motion {
+            self.anim_dirty = true;
+        }
+
         let mut fast_motion = kitty_anim_active
+            || constellation_active
             || self.helper_named_anim.is_some()
             || (!reduce && self.is_helper_modal_open() && self.helper_thinking_request_id.is_some())
             || hold_active
@@ -4143,6 +4159,7 @@ impl BoringShell {
         if let Some(deadline) = self.pending_cmd_n_deadline {
             if now_ms >= deadline {
                 self.pending_cmd_n_deadline = None;
+                self.monitor_wire.set_constellation_clock_ms(now_ms);
                 let _ = self.spawn_quick_session(now_ms);
                 return true;
             }
@@ -10479,7 +10496,8 @@ impl BoringShell {
         let reduce = self.reduce_motion();
         let _ = self.expire_keycap_flash(now_ms);
         let _ = self.poll_active_hold_delete(now_ms);
-        self.monitor_wire.reduce_motion = reduce;
+        self.monitor_wire.set_reduce_motion(reduce);
+        let _ = self.monitor_wire.tick_constellation(now_ms);
         self.right_panel.reduce_motion = reduce;
         self.right_panel.speak_buddy_id = self.left_rail.habitat().helper_buddy_id().to_owned();
         let (hab_pose, _) =
@@ -10814,6 +10832,13 @@ impl BoringShell {
         h.u64(self.monitor_wire.wire_scroll_offset() as u64);
         h.u64(self.monitor_wire.wire_frames().len() as u64);
         h.bytes(self.monitor_wire.wire_filter().as_bytes());
+        h.bytes(
+            self.monitor_wire
+                .constellation()
+                .nodes()[3]
+                .service_id
+                .as_bytes(),
+        );
         h.u64(u64::from(self.right_panel.is_open));
         h.u64(self.right_panel.active_tab as u64);
         h.u64(self.right_panel.open_ticket_idx.map_or(u64::MAX, |i| i as u64));
@@ -10945,9 +10970,12 @@ impl BoringShell {
         self.hold_delete_triggered = false;
         self.last_viewport = (logical_width, logical_height);
         self.last_shell_now_ms = self.last_shell_now_ms.max(clock.now_ms());
+        self.monitor_wire
+            .set_constellation_clock_ms(self.last_shell_now_ms);
 
         let mut dispatched = Vec::with_capacity(batch.events.len());
         for event in &batch.events {
+            self.monitor_wire.set_constellation_clock_ms(clock.now_ms());
             let grid_before = self.terminal_grid_for_current_state(logical_width, logical_height);
             let outcome = if event_needs_hit_rects(event) {
                 let fp = self.hit_rects_fingerprint(logical_width, logical_height);
@@ -13107,6 +13135,7 @@ impl BoringShell {
                         let was_wire = self.monitor_wire.mode() == MonitorOverlay::WireInspector;
                         self.close_all_overlays();
                         if !was_wire {
+                            self.monitor_wire.set_constellation_clock_ms(now_ms);
                             let _ = self.monitor_wire.on_cmd_m(true);
                             self.flash_keycap_tap(
                                 KeybarKeyId::CmdM,
@@ -13123,6 +13152,7 @@ impl BoringShell {
                         return "chord:cmd+m->mode:Closed".to_owned();
                     }
                     self.close_all_overlays();
+                    self.monitor_wire.set_constellation_clock_ms(now_ms);
                     let next = self.monitor_wire.on_cmd_m(false);
                     self.flash_keycap_tap(KeybarKeyId::CmdM, 1, DOUBLE_TAP_WINDOW_MS, now_ms);
                     return format!("chord:cmd+m->mode:{next:?}");
@@ -15062,6 +15092,10 @@ impl BoringShell {
                     self.monitor_wire.replay_seq()
                 )
             }
+            "wire_constellation_hub" => {
+                self.monitor_wire.clear_constellation_filter();
+                "click:wire_constellation_hub->clear".to_owned()
+            }
             "settings_close" => {
                 self.settings.close();
                 self.clear_keycap_flash();
@@ -15479,6 +15513,10 @@ impl BoringShell {
                 let res = self.trigger_auth_profile_switch(&prov_id, &prof);
                 return format!("click:auth_profile:{prov_id}:{prof}->{res}");
             }
+        }
+        if let Some(svc_id) = other.strip_prefix("wire_constellation_tile_") {
+            let active = self.monitor_wire.toggle_constellation_filter(svc_id);
+            return format!("click:wire_constellation_tile:{svc_id}->filter:{active}");
         }
         if let Some(seq_str) = other.strip_prefix("wire_row_") {
             if let Ok(seq) = seq_str.parse::<u64>() {

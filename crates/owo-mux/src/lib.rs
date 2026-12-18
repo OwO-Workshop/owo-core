@@ -33,6 +33,7 @@ pub mod terminal_surface;
 pub mod terminal_vt;
 pub mod text_editor;
 pub mod top_bar;
+pub mod wire_constellation;
 
 use serde::{Deserialize, Serialize};
 
