@@ -1347,3 +1347,79 @@ fn rejects_out_of_bounds_biome_v2_ornaments_and_accepts_all_10_shipped_biomes() 
 
     Ok(())
 }
+
+#[test]
+fn ticket_393_habitat_diorama_hearts_schema_and_asset_refs() -> Result<(), Box<dyn std::error::Error>>
+{
+    let base_palette = r##"
+        "bg": "#14100d", "surface": "#1f1915", "chrome": "#2a211b",
+        "border": "#634d39", "accent": "#ff9f1c", "glow": "#ff9f1c7a",
+        "text": "#f6eedc", "muted": "#b8a38b"
+    "##;
+    let valid_with_hearts = format!(
+        r##"{{
+            "schema": "owo.biome-pack.v2", "id": "hearts-ok", "name": "Hearts OK", "mode": "pixel",
+            "palette": {{ {base_palette} }},
+            "rooms": {{
+                "habitat_diorama": {{
+                    "sky_stops": ["#17110d", "#241911", "#2f2014"],
+                    "ground_asset": "assets/ground.png",
+                    "prop_left_frames": ["assets/la.png", "assets/lb.png"],
+                    "prop_right_frames": ["assets/ra.png", "assets/rb.png"],
+                    "accent_color": "#ff9f1c",
+                    "sub_color": "#84cc16",
+                    "hearts": {{
+                        "filled_asset": "assets/heart_filled.png",
+                        "empty_asset": "assets/heart_empty.png",
+                        "glow_color": "#ff9f1c80"
+                    }}
+                }}
+            }}
+        }}"##
+    );
+    let parsed = parse_manifest_str(&valid_with_hearts, true)?;
+    let PackManifest::Biome(biome) = parsed else {
+        return Err("expected Biome manifest".into());
+    };
+    let refs = biome.referenced_v2_png_assets();
+    assert!(refs.contains(&"assets/heart_filled.png"));
+    assert!(refs.contains(&"assets/heart_empty.png"));
+
+    let valid_without_hearts = format!(
+        r##"{{
+            "schema": "owo.biome-pack.v2", "id": "hearts-none", "name": "Hearts None", "mode": "pixel",
+            "palette": {{ {base_palette} }},
+            "rooms": {{
+                "habitat_diorama": {{
+                    "sky_stops": ["#17110d", "#241911", "#2f2014"],
+                    "ground_asset": "assets/ground.png",
+                    "prop_left_frames": ["assets/la.png", "assets/lb.png"],
+                    "prop_right_frames": ["assets/ra.png", "assets/rb.png"],
+                    "accent_color": "#ff9f1c",
+                    "sub_color": "#84cc16"
+                }}
+            }}
+        }}"##
+    );
+    assert!(parse_manifest_str(&valid_without_hearts, true).is_ok());
+
+    let bad_svg = valid_with_hearts.replace("assets/heart_filled.png", "assets/heart_filled.svg");
+    assert!(
+        parse_manifest_str(&bad_svg, true).is_err(),
+        "non-PNG heart filled_asset must be rejected"
+    );
+
+    let bad_traversal = valid_with_hearts.replace("assets/heart_empty.png", "../heart_empty.png");
+    assert!(
+        parse_manifest_str(&bad_traversal, true).is_err(),
+        "path traversal in heart empty_asset must be rejected"
+    );
+
+    let bad_glow = valid_with_hearts.replace("#ff9f1c80", "not-a-color");
+    assert!(
+        parse_manifest_str(&bad_glow, true).is_err(),
+        "invalid hearts glow_color must be rejected"
+    );
+
+    Ok(())
+}

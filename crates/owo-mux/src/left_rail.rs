@@ -8,8 +8,8 @@ use serde::{Deserialize, Serialize};
 use crate::anim::{derive_anim_seed, OrganicAnim, SeededAnimation};
 use crate::atlas_cache::{BuddyBadge, BuddyCatalog, BuddyPose, BuddyStyle, ALL_BUDDIES};
 use crate::biome_art::{
-    append_biome_frame_texture, append_habitat_room_scene_with_props, build_delete_fx_overlay,
-    HabitatPropRenderState,
+    append_biome_frame_texture, append_habitat_hearts, append_habitat_room_scene_with_props,
+    build_delete_fx_overlay, HabitatPropRenderState, HABITAT_HEARTS_MAX,
 };
 use crate::headless::{SESSION_TILE_HEIGHT, STATUS_STRIP_HEIGHT};
 use crate::palette::ResolvedTheme;
@@ -153,6 +153,7 @@ pub struct BuddyAmbientStats {
     pub happiness: u8,
     pub energy: u8,
     pub focus_xp: u64,
+    pub hearts: u8,
 }
 
 /// Live `owo-buddyd` `buddy.ambient` state projected into [`HabitatState`].
@@ -164,6 +165,7 @@ pub struct BuddyAmbientProjection {
     pub quip: Option<String>,
     pub brain: Option<String>,
     pub stats: Option<BuddyAmbientStats>,
+    pub hearts: Option<u8>,
     pub sleeping: bool,
     pub model_loaded: Option<bool>,
     pub inference_device: Option<String>,
@@ -313,6 +315,7 @@ pub struct HabitatState {
     pub left_prop: HabitatPropFsmView,
     pub right_prop: HabitatPropFsmView,
     ambient: BuddyAmbientProjection,
+    hearts_local: u8,
     biome_id: String,
     step_phase: u8,
     react_ticks: u8,
@@ -339,6 +342,7 @@ impl Default for HabitatState {
             left_prop: HabitatPropFsmView::default(),
             right_prop: HabitatPropFsmView::default(),
             ambient: BuddyAmbientProjection::default(),
+            hearts_local: 2,
             biome_id: "ancient-temple".to_owned(),
             step_phase: 0,
             react_ticks: 0,
@@ -378,6 +382,38 @@ impl HabitatState {
     /// Mutable access to the live `buddy.ambient` projection.
     pub fn ambient_mut(&mut self) -> &mut BuddyAmbientProjection {
         &mut self.ambient
+    }
+
+    /// Current `0..=3` filled heart count (live `buddy.ambient` authoritative, local fallback).
+    #[must_use]
+    pub fn hearts(&self) -> u8 {
+        self.ambient
+            .hearts
+            .or_else(|| self.ambient.stats.map(|s| s.hearts))
+            .unwrap_or(self.hearts_local)
+            .min(HABITAT_HEARTS_MAX)
+    }
+
+    /// Applies optimistic click-to-fill heart feedback (`+1` clamped at `3`; hop/sparkle at `3`).
+    pub fn interact_hearts(&mut self) -> (u8, bool) {
+        let cur = self.hearts();
+        let already_full = cur >= HABITAT_HEARTS_MAX;
+        let next = cur.saturating_add(1).min(HABITAT_HEARTS_MAX);
+        self.hearts_local = next;
+        if self.ambient.hearts.is_some() {
+            self.ambient.hearts = Some(next);
+        }
+        if let Some(ref mut stats) = self.ambient.stats {
+            stats.hearts = next;
+        }
+        self.react_ticks = if already_full { 8 } else { 5 };
+        self.react_accum_ms = 0;
+        self.hop_y = if already_full { -7.0 } else { -5.0 };
+        if already_full {
+            self.ambient.marker = Some("sparkle".to_owned());
+            self.bubble.marker = Some("sparkle".to_owned());
+        }
+        (next, already_full)
     }
     /// Returns the slug of the currently active helper buddy (runtime override or canonical).
     #[must_use]
@@ -1982,7 +2018,8 @@ impl LeftRailState {
         }
     }
 
-    /// Parses a `stats` object (`{ happiness, energy, focus_xp }`) into [`HabitatState::ambient`].
+    /// Parses a `stats` object (`{ happiness, energy, focus_xp, hearts? }`) into
+    /// [`HabitatState::ambient`].
     pub fn apply_ambient_stats_value(&mut self, val: &serde_json::Value) {
         let Some(obj) = val.as_object() else {
             return;
@@ -1996,12 +2033,25 @@ impl LeftRailState {
             .and_then(serde_json::Value::as_u64)
             .map(|v| v.min(100) as u8);
         let focus_xp = obj.get("focus_xp").and_then(serde_json::Value::as_u64);
+        let explicit_hearts = obj
+            .get("hearts")
+            .and_then(serde_json::Value::as_u64)
+            .map(|v| (v as u8).min(HABITAT_HEARTS_MAX));
         if let (Some(h), Some(e), Some(xp)) = (happiness, energy, focus_xp) {
+            let hearts = explicit_hearts.unwrap_or_else(|| {
+                ((h.clamp(40, 100) - 40 + 10) / 20).min(HABITAT_HEARTS_MAX)
+            });
             self.habitat.ambient.stats = Some(BuddyAmbientStats {
                 happiness: h,
                 energy: e,
                 focus_xp: xp,
+                hearts,
             });
+            self.habitat.ambient.hearts = Some(hearts);
+            self.habitat.hearts_local = hearts;
+        } else if let Some(hearts) = explicit_hearts {
+            self.habitat.ambient.hearts = Some(hearts);
+            self.habitat.hearts_local = hearts;
         }
     }
 
@@ -2064,6 +2114,17 @@ impl LeftRailState {
         if let Some(stats_val) = obj.get("stats") {
             self.apply_ambient_stats_value(stats_val);
         }
+        if let Some(hearts) = obj
+            .get("hearts")
+            .and_then(serde_json::Value::as_u64)
+            .map(|v| (v as u8).min(HABITAT_HEARTS_MAX))
+        {
+            self.habitat.ambient.hearts = Some(hearts);
+            self.habitat.hearts_local = hearts;
+            if let Some(ref mut s) = self.habitat.ambient.stats {
+                s.hearts = hearts;
+            }
+        }
         if let Some(sleeping) = obj.get("sleeping").and_then(serde_json::Value::as_bool) {
             self.habitat.bubble.sleeping = sleeping;
             self.habitat.ambient.sleeping = sleeping;
@@ -2115,6 +2176,11 @@ impl LeftRailState {
             }
         }
         fresh_quip
+    }
+
+    /// Applies click-to-fill heart feedback on the habitat buddy (`+1` clamped at `3`).
+    pub fn habitat_interact_hearts(&mut self) -> (u8, bool) {
+        self.habitat.interact_hearts()
     }
 
     /// Cycles the habitat helper through all 16 [`ALL_BUDDIES`].
@@ -3448,40 +3514,26 @@ impl LeftRailState {
             );
         }
 
-        if let Some(stats) = self.habitat.ambient.stats {
-            let stats_lbl = format!("H:{} E:{} XP:{}", stats.happiness, stats.energy, stats.focus_xp);
-            let sw_pill = ((stats_lbl.len() as f64) * 4.8 + 8.0)
-                .clamp(56.0, 128.0)
-                .min((inner_stage.width * 0.55).max(40.0));
-            let sx_pill = inner_stage.right() - sw_pill - 4.0;
-            let sy_pill = inner_stage.bottom() - 13.0;
-            scene.push_quad(
-                SceneQuad::new(
-                    "habitat_ambient_stats",
-                    "decoration",
-                    sx_pill,
-                    sy_pill,
-                    sw_pill,
-                    12.0,
-                    ColorRgba::rgba(11, 13, 18, 196),
-                )
-                .with_border(t.border, 1.0)
-                .with_z_layer(Z_PANEL),
-            );
-            push_text(
-                scene,
-                "habitat_ambient_stats_txt",
-                sx_pill + 2.0,
-                sy_pill + 1.0,
-                (sw_pill - 4.0).max(8.0),
-                10.0,
-                stats_lbl,
-                7.5,
-                false,
-                t.muted,
-                TextAlign::Center,
-            );
-        }
+        let hearts_rect = append_habitat_hearts(
+            scene,
+            &theme.palette_id,
+            "habitat_heart",
+            inner_stage,
+            self.habitat.hearts(),
+            t.accent,
+            t.border,
+            opts.reduce_motion,
+            Z_PANEL,
+        );
+        push_hit(
+            hit_rects,
+            "habitat_hearts",
+            "button",
+            hearts_rect.x,
+            hearts_rect.y,
+            hearts_rect.width,
+            hearts_rect.height,
+        );
     }
 
     fn append_v16_workspace_status_strip(

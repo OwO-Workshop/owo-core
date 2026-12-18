@@ -38,8 +38,9 @@ pub use brain::{
     validate_voice_prompt, validate_workspace_action,
 };
 pub use care::{
-    CareAction, CareDelta, DECAY_INTERVAL_MS, ENERGY_MAX, ENERGY_MIN, HAPPINESS_MAX, HAPPINESS_MIN,
-    NAP_RECHARGE_INTERVAL_MS, TamagotchiStats,
+    happiness_for_hearts, hearts_from_happiness, CareAction, CareDelta, DECAY_INTERVAL_MS,
+    ENERGY_MAX, ENERGY_MIN, HAPPINESS_MAX, HAPPINESS_MIN, HEARTS_MAX, NAP_RECHARGE_INTERVAL_MS,
+    TamagotchiStats,
 };
 pub use db::{
     BUDDY_DB_FILENAME, BUDDY_DB_SCHEMA_VERSION, BuddyDb, BuddyMigration, BuddyMigrationOutcome,

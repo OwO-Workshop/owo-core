@@ -188,6 +188,10 @@ impl BiomePack {
             for f in &diorama.prop_right_frames {
                 out.push(f.as_str());
             }
+            if let Some(hearts) = &diorama.hearts {
+                out.push(hearts.filled_asset.as_str());
+                out.push(hearts.empty_asset.as_str());
+            }
             for extra in &diorama.extras {
                 match extra {
                     HabitatExtraSpec::SwayingKelp { frames, .. } => {
@@ -800,6 +804,16 @@ pub enum HabitatExtraSpec {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HabitatHeartsSpec {
+    pub filled_asset: String,
+    pub empty_asset: String,
+    #[serde(default)]
+    pub glow_color: Option<String>,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct HabitatDioramaSpec {
     pub sky_stops: [String; 3],
     pub ground_asset: String,
@@ -811,6 +825,8 @@ pub struct HabitatDioramaSpec {
     pub prop_right_period_ms: Option<u64>,
     pub accent_color: String,
     pub sub_color: String,
+    #[serde(default)]
+    pub hearts: Option<HabitatHeartsSpec>,
     #[serde(default)]
     pub extras: Vec<HabitatExtraSpec>,
     #[serde(flatten)]

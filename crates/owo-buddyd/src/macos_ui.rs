@@ -17,15 +17,16 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use crate::brain::BrainKind;
-use crate::care::CareAction;
+use crate::care::HEARTS_MAX;
 use crate::db::{BuddyDb, BUDDY_DB_FILENAME};
 use crate::error::BuddyError;
 use crate::service::{run_owod_service_loop, should_self_exit, BuddyService, BuddyServiceConfig};
 use crate::studio::{
     display_buddy_root, effective_display_mode, render_pixel_head_template_rgba,
-    should_close_on_status_click, step_studio_sync, BuddyStudioLayout, BuddyStudioPalette,
-    BuddyStudioTab, BuddyStudioViewModel, OwodStudioClient, StudioConnectionState,
-    StudioControlTransport, StudioRect, StudioSyncOutcome, STUDIO_POLL_TIMEOUT,
+    render_studio_heart_rgba, should_close_on_status_click, step_studio_sync, BuddyStudioLayout,
+    BuddyStudioPalette, BuddyStudioTab, BuddyStudioViewModel, OwodStudioClient,
+    StudioConnectionState, StudioControlTransport, StudioRect, StudioSyncOutcome,
+    STUDIO_POLL_TIMEOUT,
 };
 
 /// Embedded official OwO Workshop `AppIcon.icns` (self-contained in Option A `owo-buddyd`).
@@ -344,6 +345,110 @@ fn build_pixel_head_status_image() -> Result<OwnedObjc, BuddyError> {
     Ok(img)
 }
 
+/// Builds a crisp 2× Retina (`54×48` px -> `27×24` pt) biome-styled Minecraft pixel heart `NSImage`.
+fn build_biome_heart_image(biome_id: &str, filled: bool) -> Result<OwnedObjc, BuddyError> {
+    let (width, height, rgba) = render_studio_heart_rgba(biome_id, filled, 6);
+    let rep_cls = get_class(c"NSBitmapImageRep")?;
+    let sel_alloc = get_sel(c"alloc")?;
+    let sel_init = get_sel(
+        c"initWithBitmapDataPlanes:pixelsWide:pixelsHigh:bitsPerSample:samplesPerPixel:hasAlpha:isPlanar:colorSpaceName:bytesPerRow:bitsPerPixel:",
+    )?;
+    // SAFETY: Static AppKit `NSString*` constant.
+    let color_space_name = unsafe { NSDeviceRGBColorSpace }.ok_or_else(|| {
+        BuddyError::InvalidParams("NSDeviceRGBColorSpace symbol was null".into())
+    })?;
+    let rep_alloc = unsafe { msg_send!(rep_cls, sel_alloc => Option<NonNull<c_void>>) }
+        .ok_or_else(|| BuddyError::InvalidParams("NSBitmapImageRep alloc nil".into()))?;
+    let bytes_per_row = isize::try_from(width * 4)
+        .map_err(|_| BuddyError::InvalidParams("heart bitmap width overflow".into()))?;
+    let w_isize = isize::try_from(width)
+        .map_err(|_| BuddyError::InvalidParams("heart bitmap width overflow".into()))?;
+    let h_isize = isize::try_from(height)
+        .map_err(|_| BuddyError::InvalidParams("heart bitmap height overflow".into()))?;
+    let rep_ptr = unsafe {
+        msg_send!(
+            rep_alloc,
+            sel_init,
+            (std::ptr::null_mut::<*mut u8>(), *mut *mut u8),
+            (w_isize, isize),
+            (h_isize, isize),
+            (8_isize, isize),
+            (4_isize, isize),
+            (1_i8, i8),
+            (0_i8, i8),
+            (color_space_name, NonNull<c_void>),
+            (bytes_per_row, isize),
+            (32_isize, isize) => Option<NonNull<c_void>>
+        )
+    }
+    .ok_or_else(|| BuddyError::InvalidParams("NSBitmapImageRep init failed".into()))?;
+    let rep = OwnedObjc::from_owned(rep_ptr);
+    let sel_bitmap_data = get_sel(c"bitmapData")?;
+    let dst: *mut u8 = unsafe { msg_send!(rep.as_non_null(), sel_bitmap_data => *mut u8) };
+    if dst.is_null() {
+        return Err(BuddyError::InvalidParams("NSBitmapImageRep bitmapData null".into()));
+    }
+    // SAFETY: `rgba.len() == width * height * 4` and `dst` is non-overlapping AppKit buffer.
+    unsafe {
+        std::ptr::copy_nonoverlapping(rgba.as_ptr(), dst, rgba.len());
+    }
+    let image_cls = get_class(c"NSImage")?;
+    let sel_init_size = get_sel(c"initWithSize:")?;
+    let sel_add_rep = get_sel(c"addRepresentation:")?;
+    let img_alloc = unsafe { msg_send!(image_cls, sel_alloc => Option<NonNull<c_void>>) }
+        .ok_or_else(|| BuddyError::InvalidParams("NSImage alloc nil".into()))?;
+    let logical_size = NSSize {
+        width: 27.0,
+        height: 24.0,
+    };
+    let img_ptr = unsafe {
+        msg_send!(img_alloc, sel_init_size, (logical_size, NSSize) => Option<NonNull<c_void>>)
+    }
+    .ok_or_else(|| BuddyError::InvalidParams("NSImage initWithSize: nil".into()))?;
+    let img = OwnedObjc::from_owned(img_ptr);
+    unsafe {
+        msg_send!(img.as_non_null(), sel_add_rep, (rep.as_non_null(), NonNull<c_void>) => ());
+    }
+    Ok(img)
+}
+
+fn make_heart_button(
+    frame: NSRect,
+    biome_id: &str,
+    filled: bool,
+    tag: isize,
+    target: NonNull<c_void>,
+    pal: &BuddyStudioPalette,
+) -> Result<NonNull<c_void>, BuddyError> {
+    let cls = get_class(c"NSButton")?;
+    let sel_alloc = get_sel(c"alloc")?;
+    let sel_init = get_sel(c"initWithFrame:")?;
+    let sel_autorelease = get_sel(c"autorelease")?;
+    let alloc = unsafe { msg_send!(cls, sel_alloc => Option<NonNull<c_void>>) }
+        .ok_or_else(|| BuddyError::InvalidParams("NSButton alloc nil".into()))?;
+    let btn = unsafe { msg_send!(alloc, sel_init, (frame, NSRect) => Option<NonNull<c_void>>) }
+        .ok_or_else(|| BuddyError::InvalidParams("NSButton initWithFrame: nil".into()))?;
+    let _ = unsafe { msg_send!(btn, sel_autorelease => Option<NonNull<c_void>>) };
+    let img = build_biome_heart_image(biome_id, filled)?;
+    let empty_title = ns_string("")?;
+    let sel_action = get_sel(c"handleAction:")?;
+    unsafe {
+        msg_send!(btn, get_sel(c"setTitle:")?, (empty_title, NonNull<c_void>) => ());
+        msg_send!(btn, get_sel(c"setImage:")?, (img.as_non_null(), NonNull<c_void>) => ());
+        msg_send!(btn, get_sel(c"setBordered:")?, (0_i8, i8) => ());
+        msg_send!(btn, get_sel(c"setTag:")?, (tag, isize) => ());
+        msg_send!(btn, get_sel(c"setTarget:")?, (target, NonNull<c_void>) => ());
+        msg_send!(btn, get_sel(c"setAction:")?, (sel_action, NonNull<c_void>) => ());
+    }
+    let border = if filled {
+        (pal.accent, 1.0)
+    } else {
+        (pal.border, 1.0)
+    };
+    set_layer_bg(btn, pal.rail_bg, 1.0, 0.0, Some(border))?;
+    Ok(btn)
+}
+
 /// Decodes embedded `AppIcon.icns` into an `NSImage` and returns its representation count.
 pub fn embedded_app_icon_rep_count() -> Result<usize, BuddyError> {
     let _pool = AutoreleasePool::push();
@@ -385,9 +490,6 @@ const TAG_DOCK_RELOAD: isize = 201;
 const TAG_PIN: isize = 210;
 const TAG_CLOSE: isize = 211;
 const TAG_CARE_PET: isize = 300;
-const TAG_CARE_FEED: isize = 301;
-const TAG_CARE_PLAY: isize = 302;
-const TAG_CARE_NAP_TOGGLE: isize = 303;
 const TAG_BRAIN_CODE: isize = 400;
 const TAG_BRAIN_LOCAL_LLM: isize = 401;
 const TAG_BRAIN_OFF: isize = 402;
@@ -834,19 +936,7 @@ fn render_buddy_tab(
     let header_text = state.vm.buddy_header_text();
     let quip_text = state.vm.buddy_subtitle_text();
     let biome_badge = state.vm.display_biome_badge_text();
-    let stats_line = match state.vm.connection_state {
-        StudioConnectionState::Connected => format!(
-            "Happiness {}%  ·  Energy {}%  ·  Focus XP {}  ·  Brain: {}",
-            snap.stats.happiness,
-            snap.stats.energy,
-            snap.stats.focus_xp,
-            snap.brain.as_str()
-        ),
-        StudioConnectionState::Connecting => "Connecting to owod for buddy stats…".to_owned(),
-        StudioConnectionState::Disconnected => {
-            "Stats unavailable while disconnected from owod.".to_owned()
-        }
-    };
+    let status_line = state.vm.buddy_status_line();
 
     add_subview(
         state.content_host,
@@ -876,7 +966,7 @@ fn render_buddy_tab(
         state.content_host,
         make_label(
             NSRect::new(18.0, 58.0, content_w - 36.0, 16.0),
-            &stats_line,
+            &status_line,
             11.0,
             false,
             pal.muted,
@@ -896,34 +986,11 @@ fn render_buddy_tab(
         )?,
     )?;
 
-    // Quick care actions routed through `buddy.care`.
-    let nap_title = if snap.sleeping { "Wake" } else { "Nap" };
-    let care_buttons = [
-        ("Pet", TAG_CARE_PET),
-        ("Feed", TAG_CARE_FEED),
-        ("Play", TAG_CARE_PLAY),
-        (nap_title, TAG_CARE_NAP_TOGGLE),
-    ];
-    for (idx, (title, tag)) in care_buttons.iter().enumerate() {
-        let x = 18.0 + (idx as f64) * 112.0;
-        add_subview(
-            state.content_host,
-            make_button(
-                NSRect::new(x, 114.0, 102.0, 28.0),
-                title,
-                *tag,
-                state.handler,
-                false,
-                pal,
-            )?,
-        )?;
-    }
-
     // Buddy picker list routed through `buddy.select`.
     add_subview(
         state.content_host,
         make_label(
-            NSRect::new(18.0, 152.0, content_w - 36.0, 16.0),
+            NSRect::new(18.0, 118.0, content_w - 36.0, 16.0),
             "BUDDY PICKER",
             11.0,
             true,
@@ -940,7 +1007,7 @@ fn render_buddy_tab(
         add_subview(
             state.content_host,
             make_label(
-                NSRect::new(18.0, 174.0, content_w - 36.0, 20.0),
+                NSRect::new(18.0, 140.0, content_w - 36.0, 20.0),
                 empty_msg,
                 12.0,
                 false,
@@ -948,9 +1015,9 @@ fn render_buddy_tab(
             )?,
         )?;
     } else {
-        // shortcut: caps visible picker rows to fit fixed 462px panel, add NSScrollView if pack counts exceed 6
+        // shortcut: caps visible picker rows to fit fixed 462px panel above bottom hearts bar
         for (idx, buddy) in snap.buddies.iter().take(6).enumerate() {
-            let y = 174.0 + (idx as f64) * 34.0;
+            let y = 140.0 + (idx as f64) * 32.0;
             let title = if buddy.active {
                 format!("● {} — {}", buddy.label, buddy.trait_label)
             } else {
@@ -960,7 +1027,7 @@ fn render_buddy_tab(
             add_subview(
                 state.content_host,
                 make_button(
-                    NSRect::new(18.0, y, content_w - 36.0, 28.0),
+                    NSRect::new(18.0, y, content_w - 36.0, 26.0),
                     &title,
                     tag,
                     state.handler,
@@ -969,6 +1036,30 @@ fn render_buddy_tab(
                 )?,
             )?;
         }
+    }
+
+    // 3 clickable biome-styled Minecraft pixel hearts along the bottom of the Buddy view.
+    let filled_hearts = state.vm.hearts();
+    let heart_btn_w = 38.0;
+    let heart_btn_h = 34.0;
+    let heart_gap = 12.0;
+    let row_w = heart_btn_w * f64::from(HEARTS_MAX) + heart_gap * f64::from(HEARTS_MAX - 1);
+    let row_x0 = ((content_w - row_w) * 0.5).floor();
+    let row_y = state.layout.content_pane().height - heart_btn_h - 18.0;
+    for idx in 0..HEARTS_MAX {
+        let hx = row_x0 + f64::from(idx) * (heart_btn_w + heart_gap);
+        let filled = idx < filled_hearts;
+        add_subview(
+            state.content_host,
+            make_heart_button(
+                NSRect::new(hx, row_y, heart_btn_w, heart_btn_h),
+                &snap.display_biome,
+                filled,
+                TAG_CARE_PET,
+                state.handler,
+                pal,
+            )?,
+        )?;
     }
     Ok(())
 }
@@ -1307,7 +1398,7 @@ fn dispatch_tag_action(state: &mut MainThreadUiState, tag: isize) {
             }
         }
         TAG_DOCK_PET | TAG_CARE_PET | TAG_MENU_PET => {
-            let _ = state.vm.care(&state.transport, CareAction::Pet);
+            let _ = state.vm.click_heart(&state.transport);
         }
         TAG_DOCK_RELOAD => {
             let _ = state.vm.pack_reload(&state.transport);
@@ -1323,20 +1414,6 @@ fn dispatch_tag_action(state: &mut MainThreadUiState, tag: isize) {
                 }
             }
             return;
-        }
-        TAG_CARE_FEED => {
-            let _ = state.vm.care(&state.transport, CareAction::Feed);
-        }
-        TAG_CARE_PLAY => {
-            let _ = state.vm.care(&state.transport, CareAction::Play);
-        }
-        TAG_CARE_NAP_TOGGLE => {
-            let act = if state.vm.snapshot.sleeping {
-                CareAction::Wake
-            } else {
-                CareAction::Nap
-            };
-            let _ = state.vm.care(&state.transport, act);
         }
         TAG_BRAIN_CODE => {
             let _ = state.vm.set_brain(&state.transport, BrainKind::Code);

@@ -16,7 +16,8 @@ use owo_buddyd::{
     BuddyProfileRow, BuddyService, BuddyServiceConfig, CONFIG_KEY_QUIP_MIN_DWELL_MS,
     CRABBY_JUMP_ID, CareAction, CodeBrain, DB_VERSIONS_FILENAME, DEBOUNCE_STAGE1_MS,
     DEBOUNCE_STAGE2_MS, DEFAULT_QUIP_MIN_DWELL_MS, DaemonExitReason, DbVersionRecord,
-    DiscoveredModel, ENERGY_MAX, ENERGY_MIN, HAPPINESS_MIN, InferenceDevice,
+    DECAY_INTERVAL_MS, DiscoveredModel, ENERGY_MAX, ENERGY_MIN, HAPPINESS_MIN, HEARTS_MAX,
+    InferenceDevice, happiness_for_hearts, hearts_from_happiness,
     LlmBackend, LlmWorker, LocalLlmBrain, MAX_QUIP_CHARS, MiniGameFrame, MiniGameInput,
     NewLedgerEntry, OffBrain, PackWatcher, PropFsm, TamagotchiStats, UNTRUSTED_CLOSE_TAG,
     UNTRUSTED_OPEN_TAG, WorkspaceAction, blake3_hex, buddy_db_migrations, build_ambient_prompt,
@@ -346,6 +347,7 @@ fn buddy_db_enforces_0600_wal_fullfsync_migrations_pre_bak_and_downgrade_refusal
             happiness: 10, // must clamp to soft floor 40!
             energy: 5,     // must clamp to soft floor 30!
             focus_xp: 42,
+            hearts: 0,
         },
         equipped_gear: Default::default(),
         updated_ts_ms: 100,
@@ -363,6 +365,7 @@ fn buddy_db_enforces_0600_wal_fullfsync_migrations_pre_bak_and_downgrade_refusal
             happiness: 85,
             energy: 90,
             focus_xp: 10,
+            hearts: 2,
         },
         equipped_gear: Default::default(),
         updated_ts_ms: 200,
@@ -543,6 +546,7 @@ fn declarative_prop_fsm_temple_brazier_tamagotchi_soft_floor_and_minigame_seam()
         happiness: 75,
         energy: 70,
         focus_xp: 100,
+        hearts: 2,
     };
     // Boring mode pauses decay completely.
     let paused = stats.tick_elapsed(86_400_000, true, false);
@@ -693,7 +697,8 @@ fn audio_opt_in_speak_hard_mute_and_hw_display_active_zero_work_gate()
     assert_eq!(svc.hw_status().upload_calls, 1);
     assert_eq!(svc.hw_status().draw_calls, 1);
 
-    // Next draw also reuses cached BLAKE3 asset (0 duplicate uploads!).
+    // Next draw after dwell updates the quip and reuses cached BLAKE3 asset (0 duplicate uploads!).
+    clock.advance(DEFAULT_QUIP_MIN_DWELL_MS);
     let (_, hw_push2) = svc.observe_log_event(&BrainEvent::new("macros", "macro.fired"))?;
     assert_eq!(hw_push2.hw_calls.len(), 1);
     assert_eq!(hw_push2.hw_calls[0].action, "draw");
@@ -948,6 +953,7 @@ fn regression_awake_decay_equipped_gear_animation_fallback_and_notify_guardrails
                 happiness: 80,
                 energy: 80,
                 focus_xp: 10,
+                hearts: 2,
             },
             equipped_gear: gear,
             updated_ts_ms: 1,
@@ -1124,7 +1130,8 @@ fn real_png32_buddy_sheet_blits_64x64_rgb565_frames_with_blake3_dedup_and_hud()
     assert!(draw1_json.contains(&first_digest));
     assert_eq!(svc.hw_status().upload_calls, 1);
 
-    // Repeating `build_green` reuses cached 64x64 frame with ZERO duplicate `asset_upload`.
+    // Repeating `build_green` after dwell rotates quip and reuses cached 64x64 frame with ZERO duplicate `asset_upload`.
+    clock.advance(DEFAULT_QUIP_MIN_DWELL_MS);
     let (_, eff2) = svc.observe_log_event(&BrainEvent::new("owod", "build_green"))?;
     assert_eq!(eff2.hw_calls.len(), 1);
     assert_eq!(eff2.hw_calls[0].action, "draw");
@@ -3111,5 +3118,106 @@ fn buddyd_boring_mode_exit_sends_clean_stop_without_relaunch_or_crash_count(
 
     drop(client);
     hub_server.stop();
+    Ok(())
+}
+
+#[test]
+fn ticket_393_three_hearts_fill_decay_prop_interaction_and_legacy_compat(
+) -> Result<(), Box<dyn std::error::Error>> {
+    // 1. Tier mapping & backward-compatible JSON deserialization without `hearts`.
+    assert_eq!(HEARTS_MAX, 3);
+    assert_eq!(hearts_from_happiness(40), 0);
+    assert_eq!(hearts_from_happiness(60), 1);
+    assert_eq!(hearts_from_happiness(80), 2);
+    assert_eq!(hearts_from_happiness(100), 3);
+    assert_eq!(happiness_for_hearts(0), 40);
+    assert_eq!(happiness_for_hearts(1), 60);
+    assert_eq!(happiness_for_hearts(2), 80);
+    assert_eq!(happiness_for_hearts(3), 100);
+
+    let legacy: TamagotchiStats =
+        serde_json::from_value(json!({"happiness": 60, "energy": 55, "focus_xp": 7}))?;
+    assert_eq!(legacy.hearts, 1);
+
+    // 2. Gentle awake decay drains hearts; Boring mode and sleeping pause heart decay.
+    let mut stats = TamagotchiStats::default();
+    assert_eq!(stats.hearts, 2);
+    let boring_tick = stats.tick_elapsed(86_400_000, true, false);
+    assert_eq!(boring_tick.delta_hearts, 0);
+    assert_eq!(stats.hearts, 2);
+    let sleep_tick = stats.tick_elapsed(86_400_000, false, true);
+    assert_eq!(sleep_tick.delta_hearts, 0);
+    assert_eq!(stats.hearts, 2);
+    let drain = stats.tick_elapsed(86_400_000, false, false);
+    assert!(drain.delta_hearts < 0);
+    assert_eq!(stats.hearts, 0);
+
+    // 3. Care actions fill +1 heart (0 -> 1 -> 2 -> 3) and clamp with already_full=true at 3.
+    let d1 = stats.apply_action(CareAction::Pet);
+    assert_eq!(d1.stats.hearts, 1);
+    assert!(!d1.already_full);
+    let d2 = stats.apply_action(CareAction::Feed);
+    assert_eq!(d2.stats.hearts, 2);
+    assert!(!d2.already_full);
+    let d3 = stats.apply_action(CareAction::Play);
+    assert_eq!(d3.stats.hearts, 3);
+    assert!(!d3.already_full);
+    let d4 = stats.apply_action(CareAction::Pet);
+    assert_eq!(d4.stats.hearts, 3);
+    assert!(d4.already_full);
+
+    // 4. Service-level buddy.care & buddy.prop_event fill hearts, persist to buddy.db v1,
+    // and trigger happy hop/sparkle feedback when already at 3/3.
+    let tmp = TempDir::new("ticket-393-hearts");
+    let buddy_root = tmp.path().join("buddy");
+    let clock = FakeClock::new(10_000);
+    let (mut svc, _) = BuddyService::new_manual(
+        BuddyServiceConfig::new(buddy_root.clone()),
+        Arc::clone(&clock) as Arc<dyn Clock + Send + Sync>,
+    )?;
+    // Seed a buddy profile at 1 heart (happiness=60) and verify prop_event + care fill up.
+    let db_path = buddy_root.join(BUDDY_DB_FILENAME);
+    assert_eq!(read_sqlite_header_user_version(&db_path)?, 1);
+    assert_eq!(svc.ambient_state().hearts, 2);
+    assert_eq!(svc.status().hearts, 2);
+
+    // First pet fills 2 -> 3 (`*purr* thanks!`).
+    let mut pet_args = Map::new();
+    pet_args.insert("action".into(), json!("pet"));
+    let out1 = svc.dispatch_action("care", &pet_args)?;
+    assert_eq!(out1.result["stats"]["hearts"], json!(3));
+    assert_eq!(out1.result["already_full"], json!(false));
+    assert_eq!(svc.ambient_state().hearts, 3);
+    assert_eq!(svc.ambient_state().quip.as_deref(), Some("*purr* thanks!"));
+
+    // Second pet at 3/3 stays clamped at 3 and triggers happy sparkle feedback.
+    let out2 = svc.dispatch_action("care", &pet_args)?;
+    assert_eq!(out2.result["stats"]["hearts"], json!(3));
+    assert_eq!(out2.result["already_full"], json!(true));
+    assert_eq!(svc.ambient_state().pose, "excited");
+    assert_eq!(svc.ambient_state().marker.as_deref(), Some("sparkle"));
+
+    // Decay down to 1 heart over idle awake time, then verify buddy.prop_event fills +1 heart.
+    clock.advance(40 * DECAY_INTERVAL_MS);
+    let _ = svc.tick()?;
+    assert!(svc.ambient_state().hearts < HEARTS_MAX);
+    let hearts_before_prop = svc.ambient_state().hearts;
+
+    // Install a valid prop pack and trigger buddy.prop_event.
+    let _ = write_temple_brazier_prop(&buddy_root)?;
+    let _ = svc.dispatch_action("pack_reload", &Map::new())?;
+    let mut prop_args = Map::new();
+    prop_args.insert("prop_id".into(), json!("temple-brazier"));
+    prop_args.insert("event".into(), json!("tap"));
+    let prop_out = svc.dispatch_action("prop_event", &prop_args)?;
+    assert_eq!(
+        prop_out.result["hearts"],
+        json!((hearts_before_prop + 1).min(HEARTS_MAX))
+    );
+    assert_eq!(
+        svc.ambient_state().hearts,
+        (hearts_before_prop + 1).min(HEARTS_MAX)
+    );
+    assert_eq!(read_sqlite_header_user_version(&db_path)?, 1);
     Ok(())
 }

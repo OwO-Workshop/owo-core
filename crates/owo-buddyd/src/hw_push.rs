@@ -10,7 +10,7 @@ use owo_ctl::DrawCmd;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use crate::care::TamagotchiStats;
+use crate::care::{TamagotchiStats, HEARTS_MAX};
 use crate::error::BuddyError;
 use crate::hash::{blake3_hex, rgb8_to_rgb565};
 use crate::minigame::MiniGameFrame;
@@ -603,11 +603,6 @@ impl HwDisplayPusher {
             palette.accent2_rgb.1,
             palette.accent2_rgb.2,
         );
-        let amber = rgb8_to_rgb565(
-            palette.amber_rgb.0,
-            palette.amber_rgb.1,
-            palette.amber_rgb.2,
-        );
         let text = rgb8_to_rgb565(palette.text_rgb.0, palette.text_rgb.1, palette.text_rgb.2);
         let dim = rgb8_to_rgb565(palette.dim_rgb.0, palette.dim_rgb.1, palette.dim_rgb.2);
 
@@ -756,12 +751,12 @@ impl HwDisplayPusher {
         commands.push(DrawCmd::DrawText {
             x: 172,
             y: 190,
-            text: format!("TIER 1 AMBIENT | FOCUS XP {}", stats.focus_xp),
+            text: "TIER 1 AMBIENT".to_owned(),
             color_rgb565: dim,
             scale: Some(1),
         });
 
-        // Tamagotchi stats card with happiness / energy / focus_xp progress bars.
+        // 3 biome-styled Minecraft pixel hearts card.
         commands.push(DrawCmd::FillRect {
             x: 16,
             y: 286,
@@ -777,56 +772,42 @@ impl HwDisplayPusher {
             color_rgb565: border_dim,
             stroke_px: 1,
         });
-        let happy_pct = u16::from(stats.happiness.clamp(0, 100));
-        let energy_pct = u16::from(stats.energy.clamp(0, 100));
-        let xp_pct = if stats.focus_xp == 0 {
-            0
-        } else {
-            u16::try_from(((stats.focus_xp - 1) % 100) + 1).unwrap_or(100)
-        };
-        for (idx, (label, pct, fill_color)) in [
-            (format!("HAPPY {:>3}%", stats.happiness), happy_pct, accent),
-            (format!("ENERGY {:>2}%", stats.energy), energy_pct, teal),
-            (format!("XP {:>6}", stats.focus_xp), xp_pct, amber),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let row_y = 306 + (idx as i16) * 34;
-            commands.push(DrawCmd::DrawText {
-                x: 32,
-                y: row_y + 3,
-                text: label,
-                color_rgb565: if idx == 2 { amber } else { text },
-                scale: Some(1),
-            });
-            commands.push(DrawCmd::FillRect {
-                x: 146,
-                y: row_y,
-                width: 416,
-                height: 14,
-                color_rgb565: track,
-            });
-            let bar_w = (pct * 416) / 100;
-            if bar_w > 0 {
-                commands.push(DrawCmd::FillRect {
-                    x: 146,
-                    y: row_y,
-                    width: bar_w,
-                    height: 14,
-                    color_rgb565: fill_color,
-                });
-            }
+        let filled_hearts = stats.hearts.min(HEARTS_MAX);
+        let heart_scale: i16 = 8;
+        let heart_w: i16 = 9 * heart_scale;
+        let heart_gap: i16 = 28;
+        let row_w: i16 = heart_w * i16::from(HEARTS_MAX) + heart_gap * i16::from(HEARTS_MAX - 1);
+        let row_x0: i16 = 16 + (568 - row_w) / 2;
+        let row_y0: i16 = 310;
+        let fill_shade = rgb8_to_rgb565(
+            (u16::from(palette.accent_rgb.0) * 7 / 10) as u8,
+            (u16::from(palette.accent_rgb.1) * 7 / 10) as u8,
+            (u16::from(palette.accent_rgb.2) * 7 / 10) as u8,
+        );
+        for idx in 0..HEARTS_MAX {
+            let hx = row_x0 + i16::from(idx) * (heart_w + heart_gap);
+            let is_filled = idx < filled_hearts;
+            append_oled_pixel_heart(
+                &mut commands,
+                hx,
+                row_y0,
+                heart_scale,
+                is_filled,
+                bg,
+                border_dim,
+                track,
+                accent,
+                fill_shade,
+                text,
+                teal,
+            );
         }
         commands.push(DrawCmd::DrawText {
-            x: 32,
-            y: 412,
-            text: format!(
-                "HAPPY {}  ENERGY {}  XP {}",
-                stats.happiness, stats.energy, stats.focus_xp
-            ),
+            x: 242,
+            y: 396,
+            text: format!("HEARTS {filled_hearts}/{HEARTS_MAX}"),
             color_rgb565: dim,
-            scale: Some(1),
+            scale: Some(2),
         });
         commands.push(DrawCmd::Present);
 
@@ -898,6 +879,80 @@ fn sanitize_oled_text(input: &str, max_chars: usize) -> String {
         .filter(|&c| c != '\0' && !c.is_control())
         .take(max_chars)
         .collect()
+}
+
+/// Appends a crisp `9x8` Minecraft-style pixel heart on the 600x450 OLED using merged horizontal
+/// `FillRect` spans so each frame stays compact and under the `< 2 KB` COBS budget.
+#[allow(clippy::too_many_arguments)]
+fn append_oled_pixel_heart(
+    commands: &mut Vec<DrawCmd>,
+    x0: i16,
+    y0: i16,
+    scale: i16,
+    filled: bool,
+    outline_filled: u16,
+    outline_empty: u16,
+    empty_fill: u16,
+    fill_main: u16,
+    fill_shade: u16,
+    highlight: u16,
+    accent2: u16,
+) {
+    const GRID: [&[u8; 9]; 8] = [
+        b".OO...OO.",
+        b"OHFO.OFFO",
+        b"OFFFOFFFO",
+        b"OFFFFFFSO",
+        b".OFFFFSO.",
+        b"..OFFAO..",
+        b"...OSO...",
+        b"....O....",
+    ];
+    let cell_w = u16::try_from(scale.max(1)).unwrap_or(1);
+    for (row_idx, row) in GRID.iter().enumerate() {
+        let py = y0 + (row_idx as i16) * scale;
+        let mut col = 0usize;
+        while col < row.len() {
+            let color = match row[col] {
+                b'.' => None,
+                b'O' => Some(if filled { outline_filled } else { outline_empty }),
+                b'H' => Some(if filled { highlight } else { empty_fill }),
+                b'F' => Some(if filled { fill_main } else { empty_fill }),
+                b'S' => Some(if filled { fill_shade } else { empty_fill }),
+                b'A' => Some(if filled { accent2 } else { empty_fill }),
+                _ => None,
+            };
+            let Some(c) = color else {
+                col += 1;
+                continue;
+            };
+            let start = col;
+            col += 1;
+            while col < row.len() {
+                let next_c = match row[col] {
+                    b'.' => None,
+                    b'O' => Some(if filled { outline_filled } else { outline_empty }),
+                    b'H' => Some(if filled { highlight } else { empty_fill }),
+                    b'F' => Some(if filled { fill_main } else { empty_fill }),
+                    b'S' => Some(if filled { fill_shade } else { empty_fill }),
+                    b'A' => Some(if filled { accent2 } else { empty_fill }),
+                    _ => None,
+                };
+                if next_c != Some(c) {
+                    break;
+                }
+                col += 1;
+            }
+            let span = u16::try_from(col - start).unwrap_or(1);
+            commands.push(DrawCmd::FillRect {
+                x: x0 + (start as i16) * scale,
+                y: py,
+                width: span.saturating_mul(cell_w),
+                height: cell_w,
+                color_rgb565: c,
+            });
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1107,7 +1162,7 @@ mod tests {
     }
 
     #[test]
-    fn plan_ambient_draw_renders_amoled_hud_cards_and_bars(
+    fn plan_ambient_draw_renders_amoled_hud_cards_and_three_hearts(
     ) -> Result<(), Box<dyn std::error::Error>> {
         let mut pusher = HwDisplayPusher::default();
         pusher.set_display_active(true);
@@ -1120,9 +1175,10 @@ mod tests {
                 "cozy-studio",
                 Some("all checks green!"),
                 TamagotchiStats {
-                    happiness: 85,
+                    happiness: 80,
                     energy: 70,
                     focus_xp: 42,
+                    hearts: 2,
                 },
                 Some((&digest, (0, 0))),
             )?
@@ -1131,21 +1187,30 @@ mod tests {
         assert!(cmds.iter().any(
             |c| matches!(c, DrawCmd::BlitAsset { asset_blake3, .. } if asset_blake3 == &digest)
         ));
-        let rect_count = cmds
+        let texts: Vec<&str> = cmds
             .iter()
-            .filter(|c| matches!(c, DrawCmd::DrawRect { .. }))
-            .count();
+            .filter_map(|c| match c {
+                DrawCmd::DrawText { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            texts.contains(&"HEARTS 2/3"),
+            "OLED ambient card should show 2/3 hearts readout, got {texts:?}"
+        );
+        assert!(
+            !texts
+                .iter()
+                .any(|t| t.contains("HAPPY") || t.contains("ENERGY") || t.contains("XP")),
+            "OLED ambient card must remove legacy HAPPY/ENERGY/XP bars, got {texts:?}"
+        );
         let fill_count = cmds
             .iter()
             .filter(|c| matches!(c, DrawCmd::FillRect { .. }))
             .count();
         assert!(
-            rect_count >= 4,
-            "expected bordered header, sprite card, and stats card"
-        );
-        assert!(
-            fill_count >= 6,
-            "expected panel fills and stat progress bars"
+            fill_count >= 24,
+            "expected panel fills plus 3 crisp pixel hearts"
         );
         assert!(matches!(cmds.last(), Some(DrawCmd::Present)));
         Ok(())

@@ -152,7 +152,12 @@
         "assets/prop_right_b.png"
       ],
       "accent_color": "#4ade80",
-      "sub_color": "#c084fc"
+      "sub_color": "#c084fc",
+      "hearts": {
+        "filled_asset": "assets/heart_filled.png",
+        "empty_asset": "assets/heart_empty.png",
+        "glow_color": "#a3e63580"
+      }
     },
     "hallway_sconces": {
       "color": "#4ade80",

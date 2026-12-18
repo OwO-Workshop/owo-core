@@ -2170,6 +2170,225 @@ pub fn append_habitat_room_scene_with_props(
     }
 }
 
+/// Maximum number of biome-styled Buddy hearts rendered along the bottom of the habitat diorama.
+pub const HABITAT_HEARTS_MAX: u8 = 3;
+
+/// Integer `2x` logical draw width (`9px * 2 = 18px`) of each `9x8` Minecraft-style heart sprite.
+pub const HABITAT_HEART_DRAW_W: f64 = 18.0;
+
+/// Integer `2x` logical draw height (`8px * 2 = 16px`) of each `9x8` Minecraft-style heart sprite.
+pub const HABITAT_HEART_DRAW_H: f64 = 16.0;
+
+/// Horizontal pixel gap between adjacent hearts.
+pub const HABITAT_HEART_GAP: f64 = 3.0;
+
+type FallbackHeartCacheKey = (bool, [u8; 4], [u8; 4]);
+
+fn fallback_heart_cache() -> &'static RwLock<HashMap<FallbackHeartCacheKey, Arc<Vec<u8>>>> {
+    static CACHE: OnceLock<RwLock<HashMap<FallbackHeartCacheKey, Arc<Vec<u8>>>>> = OnceLock::new();
+    CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+fn fallback_heart_rgba(filled: bool, accent: ColorRgba, border: ColorRgba) -> Arc<Vec<u8>> {
+    let key = (
+        filled,
+        [accent.r, accent.g, accent.b, accent.a],
+        [border.r, border.g, border.b, border.a],
+    );
+    if let Ok(guard) = fallback_heart_cache().read() {
+        if let Some(hit) = guard.get(&key) {
+            return Arc::clone(hit);
+        }
+    }
+    const GRID: [&[u8; 9]; 8] = [
+        b".OO...OO.",
+        b"OHFO.OFFO",
+        b"OFFFOFFFO",
+        b"OFFFFFFSO",
+        b".OFFFFSO.",
+        b"..OFFSO..",
+        b"...OSO...",
+        b"....O....",
+    ];
+    let mut canvas = PixelCanvas::new(9, 8);
+    let outline = if filled {
+        ColorRgba::rgb(0x14, 0x10, 0x16)
+    } else {
+        border
+    };
+    let highlight = ColorRgba::rgb(0xff, 0xf8, 0xf0);
+    let shade = ColorRgba::rgb(
+        (u16::from(accent.r) * 7 / 10) as u8,
+        (u16::from(accent.g) * 7 / 10) as u8,
+        (u16::from(accent.b) * 7 / 10) as u8,
+    );
+    let empty_fill = ColorRgba::rgba(0x10, 0x12, 0x18, 224);
+    for (y, row) in GRID.iter().enumerate() {
+        for (x, ch) in row.iter().enumerate() {
+            let color = match ch {
+                b'.' => continue,
+                b'O' => outline,
+                b'H' => {
+                    if filled {
+                        highlight
+                    } else {
+                        empty_fill
+                    }
+                }
+                b'F' => {
+                    if filled {
+                        accent
+                    } else {
+                        empty_fill
+                    }
+                }
+                b'S' => {
+                    if filled {
+                        shade
+                    } else {
+                        empty_fill
+                    }
+                }
+                _ => continue,
+            };
+            canvas.rect(x as i32, y as i32, 1, 1, color);
+        }
+    }
+    let buf = canvas.into_arc();
+    if let Ok(mut guard) = fallback_heart_cache().write() {
+        if guard.len() >= 128 {
+            guard.clear();
+        }
+        guard.insert(key, Arc::clone(&buf));
+    }
+    buf
+}
+
+/// Returns `true` when the runtime-loaded biome pack declares and decoded custom `9x8` heart assets.
+#[must_use]
+pub fn biome_has_custom_hearts(biome_id: &str) -> bool {
+    get_biome(biome_id).is_some_and(|biome| {
+        biome
+            .habitat_diorama
+            .as_ref()
+            .and_then(|d| d.hearts.as_ref())
+            .is_some_and(|h| {
+                biome.sprites.contains_key(&h.filled_asset)
+                    && biome.sprites.contains_key(&h.empty_asset)
+            })
+    })
+}
+
+/// Renders 3 crisp nearest-neighbor biome-styled Minecraft hearts centered along the bottom of
+/// `stage_rect` at `z_layer` (Figma `bf6tRtZXkCbFK4kNMfH9gc` node `5:61` `0px` pixel geometry)
+/// and returns the clickable hit rectangle.
+///
+/// Uses the loaded biome pack's `rooms.habitat_diorama.hearts` assets when present and falls back
+/// to a crisp procedural `9x8` [`PixelCanvas`] heart tinted with `accent` / `border` when a custom
+/// pack omits `hearts`. Optional biome glow on filled hearts is suppressed under `reduce_motion`.
+#[allow(clippy::too_many_arguments)]
+pub fn append_habitat_hearts(
+    scene: &mut RenderScene,
+    biome_id: &str,
+    id_prefix: &str,
+    stage_rect: Rect,
+    hearts: u8,
+    accent: ColorRgba,
+    border: ColorRgba,
+    reduce_motion: bool,
+    z_layer: u8,
+) -> Rect {
+    let filled_count = hearts.min(HABITAT_HEARTS_MAX);
+    let count = usize::from(HABITAT_HEARTS_MAX);
+    let total_w =
+        HABITAT_HEART_DRAW_W * (count as f64) + HABITAT_HEART_GAP * ((count - 1) as f64);
+    let pad_x = 4.0;
+    let pad_y = 1.0;
+    let tray_w = total_w + pad_x * 2.0;
+    let tray_h = HABITAT_HEART_DRAW_H + pad_y * 2.0;
+    let tray_x = (stage_rect.x + (stage_rect.width - tray_w) * 0.5).floor();
+    let tray_y = (stage_rect.bottom() - tray_h - 1.0).floor();
+
+    scene.push_quad(
+        SceneQuad::new(
+            format!("{id_prefix}_tray"),
+            "decoration",
+            tray_x,
+            tray_y,
+            tray_w,
+            tray_h,
+            ColorRgba::rgba(11, 13, 18, 184),
+        )
+        .with_border(border, 1.0)
+        .with_z_layer(z_layer),
+    );
+
+    let biome = get_biome(biome_id);
+    let hearts_spec = biome
+        .as_ref()
+        .and_then(|b| b.habitat_diorama.as_ref())
+        .and_then(|d| d.hearts.as_ref());
+    let custom_filled = biome
+        .as_ref()
+        .zip(hearts_spec)
+        .and_then(|(b, h)| b.sprites.get(&h.filled_asset));
+    let custom_empty = biome
+        .as_ref()
+        .zip(hearts_spec)
+        .and_then(|(b, h)| b.sprites.get(&h.empty_asset));
+    let glow_color = hearts_spec
+        .and_then(|h| h.glow_color.as_deref())
+        .and_then(|c| parse_pack_color(c).ok())
+        .unwrap_or_else(|| rgba(accent.r, accent.g, accent.b, 84));
+
+    for i in 0..count {
+        let is_filled = (i as u8) < filled_count;
+        let hx = tray_x + pad_x + (i as f64) * (HABITAT_HEART_DRAW_W + HABITAT_HEART_GAP);
+        let hy = tray_y + pad_y;
+        if is_filled && !reduce_motion && glow_color.a > 0 {
+            let core_a = glow_color.a.min(120);
+            let mid_a = core_a / 3;
+            scene.push_glow(SceneGlow::new(
+                format!("{id_prefix}_{i}_glow"),
+                hx + HABITAT_HEART_DRAW_W * 0.5,
+                hy + HABITAT_HEART_DRAW_H * 0.5,
+                11.0,
+                [
+                    rgba(glow_color.r, glow_color.g, glow_color.b, core_a),
+                    rgba(glow_color.r, glow_color.g, glow_color.b, mid_a),
+                    rgba(glow_color.r, glow_color.g, glow_color.b, 0),
+                ],
+                z_layer,
+            ));
+        }
+
+        let (sw, sh, rgba_buf) = match if is_filled {
+            custom_filled
+        } else {
+            custom_empty
+        } {
+            Some(spr) => (spr.width, spr.height, Arc::clone(&spr.rgba)),
+            None => (9, 8, fallback_heart_rgba(is_filled, accent, border)),
+        };
+
+        scene.push_sprite(
+            SceneSprite::new(
+                format!(
+                    "{id_prefix}_{i}_{}",
+                    if is_filled { "filled" } else { "empty" }
+                ),
+                Rect::new(hx, hy, HABITAT_HEART_DRAW_W, HABITAT_HEART_DRAW_H),
+                sw,
+                sh,
+                rgba_buf,
+            )
+            .with_z_layer(z_layer),
+        );
+    }
+
+    Rect::new(tray_x, tray_y, tray_w, tray_h)
+}
+
 /// Shared immutable RGBA pixel buffer decoded from a runtime biome pack asset.
 pub type SharedRgbaBuffer = Arc<Vec<u8>>;
 

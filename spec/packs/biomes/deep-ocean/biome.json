@@ -204,7 +204,12 @@
           "draw_w": 15.0,
           "draw_h": 9.0
         }
-      ]
+      ],
+      "hearts": {
+        "filled_asset": "assets/heart_filled.png",
+        "empty_asset": "assets/heart_empty.png",
+        "glow_color": "#2dd4bf85"
+      }
     },
     "hallway_sconces": {
       "color": "#22d3ee",
