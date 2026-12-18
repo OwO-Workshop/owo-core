@@ -2240,7 +2240,10 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
 
     /// Feeds a live `owod` `log.record` notification (including `metric.*` spans) into the Wire Inspector.
     pub fn ingest_log_record(&mut self, record: &Map<String, Value>) {
-        self.shell.monitor_wire_mut().ingest_log_record(record);
+        let now_ms = self.clock.now_ms();
+        self.shell
+            .monitor_wire_mut()
+            .ingest_log_record_at(record, now_ms);
     }
 
     pub fn attach_shm_fd(&mut self, fd: &OwnedFd) -> Result<(), RenderError> {
@@ -9234,6 +9237,9 @@ fn run_owod_mux_connected_session<T: MuxRenderTarget, C: Clock, B: AudioOutputBa
                 } else if method == "log.record" {
                     if let Ok(mut guard) = runtime.lock() {
                         guard.ingest_log_record(&params);
+                        if guard.shell().monitor_wire().mode() == MonitorOverlay::WireInspector {
+                            guard.notify_host_wake();
+                        }
                     }
                 } else if method == "stream.close" {
                     let closed_id = params
@@ -9325,7 +9331,9 @@ fn run_owod_mux_connected_session<T: MuxRenderTarget, C: Clock, B: AudioOutputBa
                         let ts = guard.clock.now_ms();
                         let wire_bytes = serde_json::to_vec(&params).map_or(0, |buf| buf.len());
                         guard.apply_state_delta(svc_id, key, removed, payload);
-                        guard.shell_mut().monitor_wire_mut().record_wire_frame(
+                        let mw = guard.shell_mut().monitor_wire_mut();
+                        mw.set_constellation_clock_ms(ts);
+                        mw.record_wire_frame(
                             ts,
                             svc_id.unwrap_or("owod"),
                             "owo-mux",
@@ -9355,7 +9363,9 @@ fn run_owod_mux_connected_session<T: MuxRenderTarget, C: Clock, B: AudioOutputBa
                                 |_| serde_json::to_vec(&event_payload).map_or(0, |buf| buf.len()),
                                 |buf| buf.len(),
                             );
-                            guard.shell_mut().monitor_wire_mut().record_wire_frame(
+                            let mw = guard.shell_mut().monitor_wire_mut();
+                            mw.set_constellation_clock_ms(ts);
+                            mw.record_wire_frame(
                                 ts,
                                 "owod",
                                 "owo-mux",
@@ -9364,6 +9374,9 @@ fn run_owod_mux_connected_session<T: MuxRenderTarget, C: Clock, B: AudioOutputBa
                                 wire_bytes,
                                 event_payload,
                             );
+                            if guard.shell().monitor_wire().mode() == MonitorOverlay::WireInspector {
+                                guard.notify_host_wake();
+                            }
                             guard.apply_event(topic, p)
                         } else {
                             topic == "config.changed"
@@ -9446,7 +9459,9 @@ fn run_owod_mux_connected_session<T: MuxRenderTarget, C: Clock, B: AudioOutputBa
                 let resp_bytes = serde_json::to_vec(&payload_val).map_or(0, |buf| buf.len());
                 if let Ok(mut guard) = runtime.lock() {
                     let ts = guard.clock.now_ms();
-                    guard.shell_mut().monitor_wire_mut().record_wire_frame(
+                    let mw = guard.shell_mut().monitor_wire_mut();
+                    mw.set_constellation_clock_ms(ts);
+                    mw.record_wire_frame(
                         ts,
                         "owo-mux",
                         &entry.dst,
@@ -9455,6 +9470,9 @@ fn run_owod_mux_connected_session<T: MuxRenderTarget, C: Clock, B: AudioOutputBa
                         entry.req_bytes.saturating_add(resp_bytes),
                         payload_val,
                     );
+                    if guard.shell().monitor_wire().mode() == MonitorOverlay::WireInspector {
+                        guard.notify_host_wake();
+                    }
                 }
                 match entry.kind {
                     PendingMuxReq::ConfigGet { reset_omitted } => {
@@ -10337,7 +10355,9 @@ fn run_owod_mux_connected_session<T: MuxRenderTarget, C: Clock, B: AudioOutputBa
                 let err_bytes = serde_json::to_vec(&err_payload).map_or(0, |buf| buf.len());
                 if let Ok(mut guard) = runtime.lock() {
                     let ts = guard.clock.now_ms();
-                    guard.shell_mut().monitor_wire_mut().record_wire_frame(
+                    let mw = guard.shell_mut().monitor_wire_mut();
+                    mw.set_constellation_clock_ms(ts);
+                    mw.record_wire_frame(
                         ts,
                         "owo-mux",
                         &entry.dst,
@@ -10346,6 +10366,9 @@ fn run_owod_mux_connected_session<T: MuxRenderTarget, C: Clock, B: AudioOutputBa
                         entry.req_bytes.saturating_add(err_bytes),
                         err_payload,
                     );
+                    if guard.shell().monitor_wire().mode() == MonitorOverlay::WireInspector {
+                        guard.notify_host_wake();
+                    }
                 }
                 match entry.kind {
                     PendingMuxReq::LogSubscribe => {

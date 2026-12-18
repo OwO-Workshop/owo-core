@@ -23,6 +23,10 @@ use crate::render_target::{
 use crate::right_panel::{
     contrast_on_accent, is_light_theme, modal_scrim_color, push_px_icon_themed,
 };
+use crate::wire_constellation::{
+    append_constellation_section, ConstellationRenderParams, ConstellationState,
+};
+pub use crate::wire_constellation::MuxFrameStats;
 use crate::{DisplayMode, MonitorOverlay};
 
 /// Maximum retained wire frames in the viewer's bounded replay ring.
@@ -475,6 +479,9 @@ pub struct MonitorWireState {
     last_wire_visible_rows: Cell<usize>,
     monitor_scroll_offset: f64,
     monitor_max_scroll: Cell<f64>,
+    constellation: ConstellationState,
+    constellation_clock_ms: u64,
+    mux_frame_stats: MuxFrameStats,
 }
 
 impl Default for MonitorWireState {
@@ -504,6 +511,9 @@ impl MonitorWireState {
             last_wire_visible_rows: Cell::new(DEFAULT_WIRE_TABLE_VISIBLE_ROWS),
             monitor_scroll_offset: 0.0,
             monitor_max_scroll: Cell::new(0.0),
+            constellation: ConstellationState::new(),
+            constellation_clock_ms: 0,
+            mux_frame_stats: MuxFrameStats::default(),
         };
         state.record_wire_frame(
             24_841_102,
@@ -603,7 +613,60 @@ impl MonitorWireState {
             last_wire_visible_rows: Cell::new(DEFAULT_WIRE_TABLE_VISIBLE_ROWS),
             monitor_scroll_offset: 0.0,
             monitor_max_scroll: Cell::new(0.0),
+            constellation: ConstellationState::new(),
+            constellation_clock_ms: 0,
+            mux_frame_stats: MuxFrameStats::default(),
         }
+    }
+
+    /// Returns the pure Product Constellation reducer state.
+    #[must_use]
+    pub const fn constellation(&self) -> &ConstellationState {
+        &self.constellation
+    }
+
+    /// Returns the latest delivered Mux FPS & render timing stats displayed in the Wire Inspector.
+    #[must_use]
+    pub const fn mux_frame_stats(&self) -> MuxFrameStats {
+        self.mux_frame_stats
+    }
+
+    /// Updates the live Mux FPS readout without scheduling any animation timer or host wake.
+    pub fn set_mux_frame_stats(&mut self, stats: MuxFrameStats) {
+        self.mux_frame_stats = stats;
+    }
+
+    /// Updates the monotonic clock domain used when stepping constellation pulses and error flashes.
+    pub fn set_constellation_clock_ms(&mut self, now_ms: u64) {
+        self.constellation_clock_ms = self.constellation_clock_ms.max(now_ms);
+    }
+
+    /// Advances constellation pulses and error flashes to monotonic clock `now_ms`.
+    ///
+    /// Returns `true` ONLY while the Wire Inspector is open, `!reduce_motion`, and at least one
+    /// pulse or error flash is still animating (`0.0%` idle CPU when closed or quiet).
+    pub fn tick_constellation(&mut self, now_ms: u64) -> bool {
+        self.constellation_clock_ms = self.constellation_clock_ms.max(now_ms);
+        let active = self.constellation.advance_to(now_ms, self.reduce_motion);
+        self.mode == MonitorOverlay::WireInspector && active
+    }
+
+    /// Toggles `wire_filter` to `service_id` (or clears it when already filtered to `service_id`).
+    /// Returns `true` if a filter is now active, `false` if cleared.
+    pub fn toggle_constellation_filter(&mut self, service_id: &str) -> bool {
+        let trimmed = service_id.trim();
+        if trimmed.is_empty() || self.wire_filter.trim().eq_ignore_ascii_case(trimmed) {
+            self.set_wire_filter(String::new());
+            false
+        } else {
+            self.set_wire_filter(trimmed.to_owned());
+            true
+        }
+    }
+
+    /// Clears any active service filter on the Wire Inspector stream.
+    pub fn clear_constellation_filter(&mut self) {
+        self.set_wire_filter(String::new());
     }
 
     /// Updates the live SCM_RIGHTS footer strip with the real active PTY session/fd and SHM state.
@@ -809,7 +872,7 @@ impl MonitorWireState {
         }
         let seq = self.next_seq;
         self.next_seq = self.next_seq.saturating_add(1);
-        self.wire_frames.push(WireFrame {
+        let frame = WireFrame {
             seq,
             ts_ms,
             src: src.to_owned(),
@@ -818,7 +881,12 @@ impl MonitorWireState {
             latency_us,
             bytes,
             payload: scrub_wire_payload(payload),
-        });
+        };
+        if self.replay_seq.is_none() {
+            self.constellation
+                .step(&frame, self.constellation_clock_ms, self.reduce_motion);
+        }
+        self.wire_frames.push(frame);
         if self.wire_frames.len() > MAX_WIRE_FRAMES {
             let overflow = self.wire_frames.len() - MAX_WIRE_FRAMES;
             self.wire_frames.drain(0..overflow);
@@ -838,6 +906,13 @@ impl MonitorWireState {
         if self.replay_seq.is_none() {
             self.selected_seq = Some(seq);
         }
+    }
+
+    /// Converts a live `owod` `log.record` notification into a scrubbed [`WireFrame`] entry at
+    /// monotonic host timestamp `now_ms` so constellation pulse expiry stays in one clock domain.
+    pub fn ingest_log_record_at(&mut self, record: &Map<String, Value>, now_ms: u64) {
+        self.set_constellation_clock_ms(now_ms);
+        self.ingest_log_record(record);
     }
 
     /// Converts a live `owod` `log.record` notification (including `metric.<name>` debug timings
@@ -935,6 +1010,12 @@ impl MonitorWireState {
         let next = cur.saturating_sub(1).max(first);
         self.replay_seq = Some(next);
         self.selected_seq = Some(next);
+        self.constellation.sync_to_replay(
+            &self.wire_frames,
+            self.replay_seq,
+            self.constellation_clock_ms,
+            self.reduce_motion,
+        );
     }
 
     pub fn scrub_next(&mut self) {
@@ -952,6 +1033,12 @@ impl MonitorWireState {
             self.replay_seq = Some(next);
         }
         self.selected_seq = Some(next);
+        self.constellation.sync_to_replay(
+            &self.wire_frames,
+            self.replay_seq,
+            self.constellation_clock_ms,
+            self.reduce_motion,
+        );
     }
 
     pub fn scrub_to(&mut self, seq: u64) {
@@ -964,6 +1051,12 @@ impl MonitorWireState {
         let clamped = seq.clamp(first, last);
         self.replay_seq = if clamped >= last { None } else { Some(clamped) };
         self.selected_seq = Some(clamped);
+        self.constellation.sync_to_replay(
+            &self.wire_frames,
+            self.replay_seq,
+            self.constellation_clock_ms,
+            self.reduce_motion,
+        );
     }
 
     /// Scrubs the replay cursor to a normalized fraction in `0.0..=1.0` across recorded frames.
@@ -987,6 +1080,12 @@ impl MonitorWireState {
     pub fn resume_live(&mut self) {
         self.replay_seq = None;
         self.selected_seq = self.wire_frames.last().map(|f| f.seq);
+        self.constellation.sync_to_replay(
+            &self.wire_frames,
+            None,
+            self.constellation_clock_ms,
+            self.reduce_motion,
+        );
     }
 
     /// Appends the biome-overgrown `680px` tab-less System Monitor (`Cmd+M`) or Control Plane Wire
@@ -1017,7 +1116,7 @@ impl MonitorWireState {
             let needed = self.monitor_content_total_height() + 64.0;
             needed.max(578.0)
         } else {
-            (viewport_h * 0.78).max(620.0)
+            (viewport_h * 0.83).max(680.0)
         };
         let modal_h = desired_h.min(max_modal_h);
         if modal_w < 120.0 || modal_h < 120.0 {
@@ -1086,11 +1185,20 @@ impl MonitorWireState {
             Some(t.accent),
             Z_MODAL,
         );
+        let close_x = mx + modal_w - 36.0;
+        let close_y = my + 8.0;
+        let show_fps_pill = self.mode == MonitorOverlay::WireInspector && modal_w >= 260.0;
+        let fps_pill_w = 104.0;
+        let title_w = if show_fps_pill {
+            (modal_w - 76.0 - fps_pill_w - 10.0).max(24.0)
+        } else {
+            (modal_w - 76.0).max(24.0)
+        };
         scene.push_text(SceneText {
             id: "monitor_modal_title".into(),
             x: mx + 32.0,
             y: my + 10.0,
-            width: (modal_w - 76.0).max(24.0),
+            width: title_w,
             height: 20.0,
             text: self.title().to_owned(),
             font_size: 11.0,
@@ -1100,8 +1208,52 @@ impl MonitorWireState {
             z_layer: Z_MODAL,
         });
 
-        let close_x = mx + modal_w - 36.0;
-        let close_y = my + 8.0;
+        if show_fps_pill {
+            let fps_col = self.mux_frame_stats.color(t);
+            let pill_x = close_x - fps_pill_w - 8.0;
+            let pill_y = my + 10.0;
+            let pill_h = 22.0;
+            let pill_radius = if is_fun { 0.0 } else { 2.0 };
+            scene.push_quad(
+                SceneQuad::new(
+                    "wire_mux_fps_pill",
+                    "decoration",
+                    pill_x,
+                    pill_y,
+                    fps_pill_w,
+                    pill_h,
+                    pill_bg(theme),
+                )
+                .with_border(fps_col, 1.0)
+                .with_radius(pill_radius)
+                .with_z_layer(Z_MODAL),
+            );
+            scene.push_quad(
+                SceneQuad::new(
+                    "wire_mux_fps_lamp",
+                    "decoration",
+                    pill_x + 7.0,
+                    pill_y + 9.0,
+                    4.0,
+                    4.0,
+                    fps_col,
+                )
+                .with_z_layer(Z_MODAL),
+            );
+            scene.push_text(SceneText {
+                id: "wire_mux_fps_text".into(),
+                x: pill_x + 15.0,
+                y: pill_y + 3.0,
+                width: (fps_pill_w - 20.0).max(16.0),
+                height: 16.0,
+                text: self.mux_frame_stats.header_label(),
+                font_size: 9.0,
+                bold: true,
+                color: fps_col,
+                align: TextAlign::Center,
+                z_layer: Z_MODAL,
+            });
+        }
         let close_quad = SceneQuad::new(
             "monitor_close",
             "modal_close",
@@ -1141,7 +1293,14 @@ impl MonitorWireState {
                 self.append_monitor_modal_body(body_x, body_y, body_w, body_max_y, &mut sink);
             }
             MonitorOverlay::WireInspector => {
-                self.append_wire_modal_body(body_x, body_y, body_w, body_max_y, &mut sink);
+                self.append_wire_modal_body(
+                    body_x,
+                    body_y,
+                    body_w,
+                    body_max_y,
+                    viewport_h,
+                    &mut sink,
+                );
             }
         }
 
@@ -2217,6 +2376,7 @@ impl MonitorWireState {
         cy: f64,
         bw: f64,
         max_y: f64,
+        viewport_h: f64,
         sink: &mut ModalSink<'_>,
     ) {
         let all_frames = &self.wire_frames;
@@ -2230,16 +2390,34 @@ impl MonitorWireState {
             .and_then(|s| all_frames.iter().find(|f| f.seq == s))
             .or_else(|| all_frames.last());
 
+        let stream_y = append_constellation_section(
+            &ConstellationRenderParams {
+                bx,
+                cy,
+                bw,
+                viewport_h,
+                state: &self.constellation,
+                snapshot: &self.snapshot,
+                wire_filter: &self.wire_filter,
+                mux_fps: self.mux_frame_stats,
+                reduce_motion: self.reduce_motion,
+                theme: sink.theme,
+            },
+            sink.scene,
+            sink.hit_rects,
+        )
+        .unwrap_or(cy);
+
         let replay_reserve = 82.0;
         let scm_reserve = 38.0;
-        let stream_sec_h = (max_y - cy - replay_reserve - scm_reserve - 14.0).max(80.0);
+        let stream_sec_h = (max_y - stream_y - replay_reserve - scm_reserve - 8.0).max(80.0);
         let t = &sink.theme.tokens;
         sink.scene.push_quad(
             SceneQuad::new(
                 "wire_stream_sec",
                 "decoration",
                 bx,
-                cy,
+                stream_y,
                 bw,
                 stream_sec_h,
                 t.panel_2,
@@ -2250,10 +2428,10 @@ impl MonitorWireState {
 
         let inner_x = bx + 10.0;
         let inner_w = (bw - 20.0).max(40.0);
-        let inner_max_y = cy + stream_sec_h - 8.0;
+        let inner_max_y = stream_y + stream_sec_h - 8.0;
 
         let mut iy = self.append_wire_toolbar(
-            [inner_x, cy + 7.0, inner_w, inner_max_y],
+            [inner_x, stream_y + 7.0, inner_w, inner_max_y],
             eff_replay_seq,
             sel_frame,
             sink,
@@ -2266,7 +2444,7 @@ impl MonitorWireState {
         );
         let _ = self.append_wire_json_inspector(inner_x, iy, inner_w, inner_max_y, sel_frame, sink);
 
-        let after_sec = cy + stream_sec_h + 8.0;
+        let after_sec = stream_y + stream_sec_h + 8.0;
         let after_scm = self.append_wire_scm_strip(bx, after_sec, bw, max_y, sink);
         self.append_wire_replay_bar(
             [bx, after_scm, bw, max_y],
@@ -2418,7 +2596,9 @@ impl MonitorWireState {
         if avail < 52.0 {
             return cy;
         }
-        let list_h = (avail - 156.0).max(152.0_f64.min((avail - 108.0).max(52.0))).min(avail);
+        let list_h = (avail - 128.0)
+            .max(152.0_f64.min((avail - 108.0).max(52.0)))
+            .min(avail);
         let visible_rows = (((list_h - 25.0).max(20.0)) / 21.0).floor().max(1.0) as usize;
         self.last_wire_visible_rows.set(visible_rows);
         sink.scene.push_quad(

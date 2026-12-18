@@ -284,6 +284,7 @@ mod macos_window {
     use owo_mux::left_rail::KeybarKeyId;
     use owo_mux::live_data::BinaryWatch;
     use owo_mux::metal_renderer::{MetalSceneRenderer, MTL_PIXEL_FORMAT_BGRA8_UNORM};
+    use owo_mux::monitor_wire::MuxFrameStats;
     use owo_mux::render_target::{
         MuxRenderTarget, Rect, RenderError, RenderScene, RenderedFrame, DEFAULT_CAPTURE_HEIGHT,
         DEFAULT_CAPTURE_WIDTH,
@@ -746,6 +747,13 @@ mod macos_window {
             self.scale
         }
 
+        fn current_mux_frame_stats(&self, display_hz: u32) -> MuxFrameStats {
+            let elapsed_ms = self
+                .last_frame_at
+                .map(|prev| prev.elapsed().as_secs_f32() * 1000.0);
+            MuxFrameStats::from_fps_history(&self.fps_history, elapsed_ms, display_hz)
+        }
+
         fn query_occlusion(&self) -> WindowOcclusionState {
             let Some(win) = NonNull::new(self.window_ptr as *mut c_void) else {
                 return WindowOcclusionState::Visible;
@@ -927,14 +935,12 @@ mod macos_window {
                 let now = Instant::now();
                 let elapsed = now.saturating_duration_since(present_started);
                 let elapsed_us = u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX);
-                if self.show_fps_overlay {
-                    let frame_dt_ms = self.last_frame_at.map_or(0.0, |prev| {
-                        now.saturating_duration_since(prev).as_secs_f32() * 1000.0
-                    });
-                    self.last_frame_at = Some(now);
-                    let render_ms = elapsed.as_secs_f32() * 1000.0;
-                    self.fps_history.record(render_ms, frame_dt_ms);
-                }
+                let frame_dt_ms = self.last_frame_at.map_or(0.0, |prev| {
+                    now.saturating_duration_since(prev).as_secs_f32() * 1000.0
+                });
+                self.last_frame_at = Some(now);
+                let render_ms = elapsed.as_secs_f32() * 1000.0;
+                self.fps_history.record(render_ms, frame_dt_ms);
                 self.update_debug_perf_readout(elapsed_us);
             }
             Ok(())
@@ -3758,6 +3764,9 @@ mod macos_window {
                             let action = rt.pacer_mut().poll_frame(now_ns, demand);
                             if matches!(action, FrameAction::RenderNow { .. }) {
                                 let scale = ui.surface.backing_scale();
+                                rt.shell_mut()
+                                    .monitor_wire_mut()
+                                    .set_mux_frame_stats(ui.surface.current_mux_frame_stats(ui.display_hz));
                                 match rt.build_scene(w, h, scale) {
                                     Ok((scene, _rects)) => Some((scene, fast_motion)),
                                     Err(err) => {
