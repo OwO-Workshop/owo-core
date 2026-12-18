@@ -7,6 +7,7 @@
 //! per-biome overgrowth ornaments at `Z_MODAL_ORNAMENT`.
 
 use std::cell::Cell;
+use std::collections::BTreeMap;
 
 use owo_ctl::LayoutRect;
 use serde::{Deserialize, Serialize};
@@ -16,7 +17,8 @@ use crate::biome_art;
 use crate::palette::ResolvedTheme;
 use crate::px_icon::PxIcon;
 use crate::render_target::{
-    ColorRgba, Rect, RenderScene, SceneQuad, SceneText, TextAlign, Z_MODAL, Z_MODAL_SCRIM,
+    push_pixel_scrollbar, ColorRgba, PixelScrollbarParams, Rect, RenderScene, SceneQuad, SceneText,
+    TextAlign, PIXEL_SCROLLBAR_WIDTH, Z_MODAL, Z_MODAL_SCRIM,
 };
 use crate::right_panel::{
     contrast_on_accent, is_light_theme, modal_scrim_color, push_px_icon_themed,
@@ -29,16 +31,113 @@ pub const MAX_WIRE_FRAMES: usize = 256;
 /// Fallback rows rendered in the Wire Inspector frame table before a viewport layout pass runs.
 const DEFAULT_WIRE_TABLE_VISIBLE_ROWS: usize = 6;
 
-/// Single daemon health entry displayed in the `Cmd+M` System Monitor.
+/// Aggregate system health attention level used to tint `top_bar_brand_dot` without adding chrome.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FleetAttention {
+    #[default]
+    Ok,
+    Warning,
+    Critical,
+}
+
+/// Interactive control-plane action triggered from the `Cmd+M` System Health & Permissions modal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MonitorAction {
+    UpdateNow,
+    RestartService {
+        service_id: String,
+        online: bool,
+    },
+    RequestPermission {
+        service_id: String,
+        permission: String,
+        mode: String,
+    },
+}
+
+/// Single macOS TCC permission entry aggregated from `StateTable` `<svc>:permissions`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PermissionHealthRow {
+    pub service_id: String,
+    pub id: String,
+    pub label: String,
+    pub required: bool,
+    pub status: String,
+    pub settings_url: String,
+    pub requires_restart: bool,
+    pub reason: Option<String>,
+}
+
+impl PermissionHealthRow {
+    /// Returns `true` when this permission needs user action (missing/denied required permission
+    /// or granted permission pending a daemon restart).
+    #[must_use]
+    pub fn needs_action(&self) -> bool {
+        (self.required && self.status != "granted")
+            || (self.status == "granted" && self.requires_restart)
+    }
+
+    /// Returns `"open_settings"` for denied/restricted permissions and `"auto"` otherwise.
+    #[must_use]
+    pub fn request_mode(&self) -> &'static str {
+        if matches!(self.status.as_str(), "denied" | "restricted") {
+            "open_settings"
+        } else {
+            "auto"
+        }
+    }
+
+    /// Compact button label for the `MACOS PERMISSIONS` action button.
+    #[must_use]
+    pub fn button_label(&self) -> &'static str {
+        if matches!(self.status.as_str(), "denied" | "restricted") {
+            "Open Settings"
+        } else {
+            "Request"
+        }
+    }
+}
+
+/// Single daemon health & version entry displayed in `Cmd+M` `SYSTEM HEALTH & VERSIONS`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct DaemonHealthRow {
+    pub service_id: String,
     pub name: String,
     pub online: bool,
     pub cpu_pct: f32,
     pub mem_mb: u32,
+    pub version: Option<String>,
+    pub build_commit: Option<String>,
+    pub expected_commit: Option<String>,
+    pub version_mismatch: bool,
+    pub update_available: bool,
 }
 
-/// System resource & daemon fleet telemetry snapshot for the `Cmd+M` Monitor view.
+impl DaemonHealthRow {
+    /// Formats compact version + short commit metadata (`v2.0.0 · 865d150`) without inventing data.
+    #[must_use]
+    pub fn version_commit_label(&self) -> String {
+        let ver = self
+            .version
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let sha = self
+            .build_commit
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| &s[..s.len().min(7)]);
+        match (ver, sha) {
+            (Some(v), Some(c)) => format!("v{v} · {c}"),
+            (Some(v), None) => format!("v{v}"),
+            (None, Some(c)) => c.to_owned(),
+            (None, None) => "—".to_owned(),
+        }
+    }
+}
+
+/// System resource, daemon fleet, version & macOS permissions snapshot for `Cmd+M` Monitor view.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MonitorSnapshot {
     pub cpu_cores: Vec<u8>,
@@ -61,6 +160,11 @@ pub struct MonitorSnapshot {
     pub pace_5h_reset: Option<String>,
     pub pace_7d_reset: Option<String>,
     pub daemons: Vec<DaemonHealthRow>,
+    pub permissions: Vec<PermissionHealthRow>,
+    pub updater_running: bool,
+    pub updater_cutting_edge: bool,
+    pub updater_last_summary: Option<String>,
+    pub installed_commits: BTreeMap<String, String>,
 }
 
 impl MonitorSnapshot {
@@ -68,6 +172,18 @@ impl MonitorSnapshot {
     /// External + System SSD metrics, Agent Context/Pace, and all 7 OwO v2 daemons online.
     #[must_use]
     pub fn default_boring() -> Self {
+        let mk = |service_id: &str, name: &str, cpu_pct: f32, mem_mb: u32| DaemonHealthRow {
+            service_id: service_id.into(),
+            name: name.into(),
+            online: true,
+            cpu_pct,
+            mem_mb,
+            version: Some(env!("CARGO_PKG_VERSION").into()),
+            build_commit: owo_ctl::compiled_build_commit().map(str::to_owned),
+            expected_commit: None,
+            version_mismatch: false,
+            update_available: false,
+        };
         Self {
             cpu_cores: vec![24, 14, 31, 12, 19, 8, 22, 14],
             ram_active_gb: 11.8,
@@ -89,49 +205,19 @@ impl MonitorSnapshot {
             pace_5h_reset: Some("reset 2h 14m".into()),
             pace_7d_reset: Some("reset 4d 11h".into()),
             daemons: vec![
-                DaemonHealthRow {
-                    name: "owod".into(),
-                    online: true,
-                    cpu_pct: 0.0,
-                    mem_mb: 11,
-                },
-                DaemonHealthRow {
-                    name: "owo-ptyd".into(),
-                    online: true,
-                    cpu_pct: 0.6,
-                    mem_mb: 24,
-                },
-                DaemonHealthRow {
-                    name: "owo-authd".into(),
-                    online: true,
-                    cpu_pct: 0.1,
-                    mem_mb: 14,
-                },
-                DaemonHealthRow {
-                    name: "owo-buddyd".into(),
-                    online: true,
-                    cpu_pct: 0.4,
-                    mem_mb: 14,
-                },
-                DaemonHealthRow {
-                    name: "owo-hw-broker".into(),
-                    online: true,
-                    cpu_pct: 0.2,
-                    mem_mb: 18,
-                },
-                DaemonHealthRow {
-                    name: "owo-speak".into(),
-                    online: true,
-                    cpu_pct: 0.8,
-                    mem_mb: 64,
-                },
-                DaemonHealthRow {
-                    name: "owo-macros".into(),
-                    online: true,
-                    cpu_pct: 0.3,
-                    mem_mb: 19,
-                },
+                mk("owod", "owod", 0.0, 11),
+                mk("ptyd", "owo-ptyd", 0.6, 24),
+                mk("auth", "owo-authd", 0.1, 14),
+                mk("buddy", "owo-buddyd", 0.4, 14),
+                mk("hw", "owo-hw-broker", 0.2, 18),
+                mk("speak", "owo-speak", 0.8, 64),
+                mk("macros", "owo-macros", 0.3, 19),
             ],
+            permissions: Vec::new(),
+            updater_running: false,
+            updater_cutting_edge: false,
+            updater_last_summary: None,
+            installed_commits: BTreeMap::new(),
         }
     }
 
@@ -161,14 +247,90 @@ impl MonitorSnapshot {
             pace_7d_reset: None,
             daemons: crate::live_data::CANONICAL_DAEMONS
                 .iter()
-                .map(|(_, display)| DaemonHealthRow {
+                .map(|(sid, display)| DaemonHealthRow {
+                    service_id: (*sid).to_owned(),
                     name: (*display).to_owned(),
                     online: false,
                     cpu_pct: 0.0,
                     mem_mb: 0,
+                    version: None,
+                    build_commit: None,
+                    expected_commit: None,
+                    version_mismatch: false,
+                    update_available: false,
                 })
                 .collect(),
+            permissions: Vec::new(),
+            updater_running: false,
+            updater_cutting_edge: false,
+            updater_last_summary: None,
+            installed_commits: BTreeMap::new(),
         }
+    }
+
+    /// Count of online daemons exhibiting a running-vs-installed commit mismatch.
+    #[must_use]
+    pub fn mismatch_count(&self) -> usize {
+        self.daemons
+            .iter()
+            .filter(|d| d.version_mismatch || d.update_available)
+            .count()
+    }
+
+    /// Count of macOS TCC permissions requiring user action (missing/denied required permission
+    /// or granted permission pending daemon restart).
+    #[must_use]
+    pub fn permissions_needing_action_count(&self) -> usize {
+        self.permissions.iter().filter(|p| p.needs_action()).count()
+    }
+
+    /// Aggregate fleet attention level used to tint `top_bar_brand_dot` and Settings health card.
+    #[must_use]
+    pub fn fleet_attention(&self) -> FleetAttention {
+        let owod_offline = self
+            .daemons
+            .iter()
+            .find(|d| d.service_id == "owod")
+            .is_some_and(|d| !d.online);
+        let perm_denied = self
+            .permissions
+            .iter()
+            .any(|p| p.required && matches!(p.status.as_str(), "denied" | "restricted"));
+        if owod_offline || perm_denied {
+            return FleetAttention::Critical;
+        }
+        let any_mismatch = self.mismatch_count() > 0;
+        let any_perm_action = self.permissions_needing_action_count() > 0;
+        let ptyd_offline = self
+            .daemons
+            .iter()
+            .find(|d| d.service_id == "ptyd")
+            .is_some_and(|d| !d.online);
+        if any_mismatch || any_perm_action || ptyd_offline {
+            FleetAttention::Warning
+        } else {
+            FleetAttention::Ok
+        }
+    }
+
+    /// Concise one-line health readout for the Settings `owod.system_health` card.
+    #[must_use]
+    pub fn health_summary_line(&self) -> String {
+        let online = self.daemons.iter().filter(|d| d.online).count();
+        let total = self.daemons.len();
+        let mismatches = self.mismatch_count();
+        let perm_actions = self.permissions_needing_action_count();
+        let mut parts = vec![format!("{online}/{total} online")];
+        if mismatches > 0 {
+            parts.push(format!("{mismatches} version skew"));
+        }
+        if perm_actions > 0 {
+            parts.push(format!("{perm_actions} perm action"));
+        }
+        if mismatches == 0 && perm_actions == 0 {
+            parts.push("healthy".to_owned());
+        }
+        parts.join(" · ")
     }
 }
 
@@ -322,6 +484,8 @@ pub struct MonitorWireState {
     shm_attached: bool,
     pub reduce_motion: bool,
     last_wire_visible_rows: Cell<usize>,
+    monitor_scroll_offset: f64,
+    monitor_max_scroll: Cell<f64>,
 }
 
 impl Default for MonitorWireState {
@@ -349,6 +513,8 @@ impl MonitorWireState {
             shm_attached: false,
             reduce_motion: false,
             last_wire_visible_rows: Cell::new(DEFAULT_WIRE_TABLE_VISIBLE_ROWS),
+            monitor_scroll_offset: 0.0,
+            monitor_max_scroll: Cell::new(0.0),
         };
         state.record_wire_frame(
             24_841_102,
@@ -446,6 +612,8 @@ impl MonitorWireState {
             shm_attached: false,
             reduce_motion: false,
             last_wire_visible_rows: Cell::new(DEFAULT_WIRE_TABLE_VISIBLE_ROWS),
+            monitor_scroll_offset: 0.0,
+            monitor_max_scroll: Cell::new(0.0),
         }
     }
 
@@ -584,9 +752,34 @@ impl MonitorWireState {
         self.mode
     }
 
+    /// Current vertical body scroll offset (in logical px) for the tab-less `Cmd+M` Monitor modal.
+    #[must_use]
+    pub const fn monitor_scroll_offset(&self) -> f64 {
+        self.monitor_scroll_offset
+    }
+
+    /// Maximum valid vertical scroll offset computed on the most recent Monitor render pass.
+    #[must_use]
+    pub fn max_monitor_scroll_offset(&self) -> f64 {
+        self.monitor_max_scroll.get()
+    }
+
+    /// Scrolls the `Cmd+M` Monitor body by `delta_px` (`+` down, `-` up), clamped to
+    /// `0.0..=max_monitor_scroll_offset()`.
+    pub fn scroll_monitor_by(&mut self, delta_px: f64) -> f64 {
+        if !delta_px.is_finite() {
+            return self.monitor_scroll_offset;
+        }
+        let max_off = self.monitor_max_scroll.get().max(0.0);
+        let next = (self.monitor_scroll_offset + delta_px).clamp(0.0, max_off);
+        self.monitor_scroll_offset = next;
+        next
+    }
+
     pub fn close(&mut self) {
         self.mode = MonitorOverlay::Closed;
         self.wire_scroll_offset = 0;
+        self.monitor_scroll_offset = 0.0;
     }
 
     /// Flips intra-menu between `System Monitor` and `Control Plane Wire` when either is open.
@@ -838,7 +1031,7 @@ impl MonitorWireState {
         let my = (viewport_h * 0.08).floor().clamp(12.0, 72.0);
         let max_modal_h = (viewport_h - my - 16.0).max(120.0);
         let desired_h: f64 = if self.mode == MonitorOverlay::Monitor {
-            let needed = 290.0 + (self.snapshot.daemons.len() as f64) * 26.0;
+            let needed = self.monitor_content_total_height() + 64.0;
             needed.max(578.0)
         } else {
             (viewport_h * 0.78).max(620.0)
@@ -980,17 +1173,101 @@ impl MonitorWireState {
         }
     }
 
+    fn monitor_pace_height(&self) -> f64 {
+        if !self.snapshot.has_agent_telemetry {
+            return 0.0;
+        }
+        let has_any = self.snapshot.ctx_pct.is_some()
+            || self.snapshot.pace_5h_pct.is_some()
+            || self.snapshot.pace_7d_pct.is_some()
+            || self.snapshot.pace_delta_pct.is_some();
+        if has_any {
+            84.0 + 10.0
+        } else {
+            0.0
+        }
+    }
+
+    fn monitor_fleet_section_height(&self) -> f64 {
+        let rows = self.snapshot.daemons.len().max(1) as f64;
+        38.0 + rows * 26.0
+    }
+
+    fn monitor_permissions_section_height(&self) -> f64 {
+        let rows = self.snapshot.permissions.len().max(1) as f64;
+        38.0 + rows * 26.0
+    }
+
+    fn monitor_content_total_height(&self) -> f64 {
+        (194.0 + 10.0)
+            + self.monitor_pace_height()
+            + (self.monitor_fleet_section_height() + 10.0)
+            + self.monitor_permissions_section_height()
+    }
+
     fn append_monitor_modal_body(
         &self,
         bx: f64,
-        mut cy: f64,
+        body_top: f64,
         bw: f64,
         max_y: f64,
         sink: &mut ModalSink<'_>,
     ) {
-        cy = self.append_compute_memory_section(bx, cy, bw, max_y, sink);
-        cy = self.append_pace_section(bx, cy, bw, max_y, sink);
-        self.append_fleet_section(bx, cy, bw, max_y, sink);
+        let view_h = (max_y - body_top).max(1.0);
+        let total_h = self.monitor_content_total_height();
+        let max_scroll = (total_h - view_h).max(0.0);
+        self.monitor_max_scroll.set(max_scroll);
+        let scroll = self.monitor_scroll_offset.clamp(0.0, max_scroll);
+
+        let content_w = if max_scroll > 0.5 {
+            (bw - PIXEL_SCROLLBAR_WIDTH - 6.0).max(80.0)
+        } else {
+            bw
+        };
+
+        let mut cy = body_top - scroll;
+        // Section 1: Compute & Memory (skip cleanly when scrolled above the viewport)
+        if cy >= body_top - 1.0 && cy + 194.0 <= max_y + 1.0 {
+            cy = self.append_compute_memory_section(bx, cy, content_w, max_y, sink);
+        } else {
+            cy += 194.0 + 10.0;
+        }
+        // Section 2: Agent Context & Pace
+        let pace_total = self.monitor_pace_height();
+        if pace_total > 0.0 {
+            if cy >= body_top - 1.0 && cy + 84.0 <= max_y + 1.0 {
+                cy = self.append_pace_section(bx, cy, content_w, max_y, sink);
+            } else {
+                cy += pace_total;
+            }
+        }
+        // Section 3: System Health & Versions (row-level viewport clipping so partial scroll works smoothly)
+        cy = self.append_fleet_section(bx, cy, content_w, body_top, max_y, sink);
+        // Section 4: macOS Permissions (dynamic from `<svc>:permissions`)
+        self.append_permissions_section(bx, cy, content_w, body_top, max_y, sink);
+
+        if max_scroll > 0.5 {
+            let t = &sink.theme.tokens;
+            let _ = push_pixel_scrollbar(
+                sink.scene,
+                "monitor_body_scroll",
+                PixelScrollbarParams {
+                    track_rect: Rect::new(
+                        bx + bw - PIXEL_SCROLLBAR_WIDTH,
+                        body_top,
+                        PIXEL_SCROLLBAR_WIDTH,
+                        view_h,
+                    ),
+                    total: total_h,
+                    visible: view_h,
+                    offset: scroll,
+                    border: t.border,
+                    thumb: t.accent,
+                    is_fun: sink.theme.mode == DisplayMode::Fun,
+                    z_layer: Z_MODAL,
+                },
+            );
+        }
     }
 
     fn append_compute_memory_section(
@@ -1541,126 +1818,401 @@ impl MonitorWireState {
         bx: f64,
         cy: f64,
         bw: f64,
+        min_y: f64,
         max_y: f64,
         sink: &mut ModalSink<'_>,
-    ) {
+    ) -> f64 {
         let t = &sink.theme.tokens;
-        let fleet_h = (max_y - cy).max(0.0);
-        if fleet_h < 60.0 {
-            return;
+        let fleet_h = self.monitor_fleet_section_height();
+        let next_cy = cy + fleet_h + 10.0;
+        let vis_top = cy.max(min_y);
+        let vis_bot = (cy + fleet_h).min(max_y);
+        if vis_bot - vis_top < 20.0 {
+            return next_cy;
         }
         sink.scene.push_quad(
             SceneQuad::new(
                 "monitor_fleet_sec",
                 "decoration",
                 bx,
-                cy,
+                vis_top,
                 bw,
-                fleet_h,
+                vis_bot - vis_top,
                 t.panel_2,
             )
             .with_border(t.border, 1.0)
             .with_z_layer(Z_MODAL),
         );
         let online_cnt = self.snapshot.daemons.iter().filter(|d| d.online).count();
-        let mut row_y = append_modal_section_header(
-            sink,
-            "monitor_fleet",
-            bx + 10.0,
-            cy + 7.0,
-            (bw - 20.0).max(24.0),
-            "OWO V2 DAEMON FLEET",
-            &format!("{online_cnt} / {} ONLINE", self.snapshot.daemons.len()),
-        );
+        let mismatches = self.snapshot.mismatch_count();
+        let show_update_btn = mismatches > 0 || self.snapshot.updater_cutting_edge;
+        let hdr_y = cy + 7.0;
+        let hdr_right = if mismatches > 0 {
+            format!(
+                "{online_cnt}/{} ONLINE · {mismatches} SKEW",
+                self.snapshot.daemons.len()
+            )
+        } else {
+            format!("{online_cnt} / {} ONLINE", self.snapshot.daemons.len())
+        };
+        let mut row_y = cy + 31.0;
+        if hdr_y >= min_y && hdr_y + 22.0 <= max_y {
+            let hdr_w = if show_update_btn {
+                (bw - 110.0).max(24.0)
+            } else {
+                (bw - 20.0).max(24.0)
+            };
+            row_y = append_modal_section_header(
+                sink,
+                "monitor_fleet",
+                bx + 10.0,
+                hdr_y,
+                hdr_w,
+                "SYSTEM HEALTH & VERSIONS",
+                &hdr_right,
+            );
+            if show_update_btn {
+                let btn_w = 84.0;
+                let btn_x = bx + bw - 10.0 - btn_w;
+                let btn_lbl = if self.snapshot.updater_running {
+                    "Updating…"
+                } else {
+                    "Update Now"
+                };
+                append_monitor_action_button(
+                    sink,
+                    "monitor_update_now",
+                    Rect::new(btn_x, hdr_y - 1.0, btn_w, 18.0),
+                    btn_lbl,
+                    mismatches > 0,
+                );
+            }
+        }
 
         let row_h = 22.0;
         let row_gap = 4.0;
         let row_bg = daemon_row_bg(sink.theme);
-        let name_w = (bw * 0.34).clamp(60.0, 210.0);
-        let state_w = (bw * 0.16).clamp(40.0, 100.0);
-        let cpu_w = (bw * 0.16).clamp(44.0, 96.0);
-        let mem_w = (bw * 0.12).clamp(38.0, 72.0);
+        let name_w = (bw * 0.25).clamp(72.0, 148.0);
+        let ver_w = (bw * 0.22).clamp(68.0, 130.0);
+        let state_w = (bw * 0.13).clamp(44.0, 82.0);
+        let action_btn_w = 64.0;
+        let cpu_w = (bw * 0.13).clamp(42.0, 74.0);
+        let mem_w = (bw * 0.10).clamp(36.0, 56.0);
         for daemon in &self.snapshot.daemons {
-            if row_y + row_h > cy + fleet_h - 6.0 {
-                break;
+            if row_y >= min_y && row_y + row_h <= max_y {
+                let show_restart = daemon.service_id != "owod"
+                    && (!daemon.online || daemon.version_mismatch || daemon.update_available);
+                let pip_col = if !daemon.online {
+                    t.idle
+                } else if daemon.version_mismatch || daemon.update_available {
+                    t.warn
+                } else {
+                    t.ok
+                };
+                sink.scene.push_quad(
+                    SceneQuad::new(
+                        format!("monitor_modal_daemon_{}", daemon.name),
+                        "decoration",
+                        bx + 10.0,
+                        row_y,
+                        (bw - 20.0).max(24.0),
+                        row_h,
+                        row_bg,
+                    )
+                    .with_border(
+                        if daemon.version_mismatch {
+                            t.warn
+                        } else {
+                            t.border
+                        },
+                        1.0,
+                    )
+                    .with_z_layer(Z_MODAL),
+                );
+                sink.scene.push_quad(
+                    SceneQuad::new(
+                        format!("monitor_modal_daemon_pip_{}", daemon.name),
+                        "decoration",
+                        bx + 18.0,
+                        row_y + 8.0,
+                        6.0,
+                        6.0,
+                        pip_col,
+                    )
+                    .with_z_layer(Z_MODAL),
+                );
+                sink.scene.push_text(SceneText {
+                    id: format!("monitor_modal_daemon_name_{}", daemon.name),
+                    x: bx + 30.0,
+                    y: row_y + 3.0,
+                    width: name_w,
+                    height: 16.0,
+                    text: daemon.name.clone(),
+                    font_size: 9.5,
+                    bold: true,
+                    color: t.text,
+                    align: TextAlign::Left,
+                    z_layer: Z_MODAL,
+                });
+                sink.scene.push_text(SceneText {
+                    id: format!("monitor_modal_daemon_ver_{}", daemon.name),
+                    x: bx + 32.0 + name_w,
+                    y: row_y + 3.0,
+                    width: ver_w,
+                    height: 16.0,
+                    text: daemon.version_commit_label(),
+                    font_size: 8.5,
+                    bold: false,
+                    color: if daemon.version_mismatch {
+                        t.warn
+                    } else {
+                        t.muted
+                    },
+                    align: TextAlign::Left,
+                    z_layer: Z_MODAL,
+                });
+                let state_text = if !daemon.online {
+                    "offline"
+                } else if daemon.version_mismatch {
+                    "skew"
+                } else if daemon.update_available {
+                    "update"
+                } else {
+                    "online"
+                };
+                let state_col = if !daemon.online {
+                    t.muted
+                } else if daemon.version_mismatch || daemon.update_available {
+                    t.warn
+                } else {
+                    t.ok
+                };
+                let metrics_right = if show_restart {
+                    bx + bw - 18.0 - action_btn_w - 6.0
+                } else {
+                    bx + bw - 16.0
+                };
+                sink.scene.push_text(SceneText {
+                    id: format!("monitor_modal_daemon_state_{}", daemon.name),
+                    x: (metrics_right - mem_w - cpu_w - state_w - 6.0)
+                        .max(bx + 32.0 + name_w + ver_w),
+                    y: row_y + 3.0,
+                    width: state_w,
+                    height: 16.0,
+                    text: state_text.to_owned(),
+                    font_size: 9.0,
+                    bold: daemon.version_mismatch,
+                    color: state_col,
+                    align: TextAlign::Left,
+                    z_layer: Z_MODAL,
+                });
+                sink.scene.push_text(SceneText {
+                    id: format!("monitor_modal_daemon_cpu_{}", daemon.name),
+                    x: metrics_right - mem_w - cpu_w - 2.0,
+                    y: row_y + 3.0,
+                    width: cpu_w,
+                    height: 16.0,
+                    text: format!("{:.1}% CPU", daemon.cpu_pct),
+                    font_size: 9.0,
+                    bold: false,
+                    color: t.muted,
+                    align: TextAlign::Right,
+                    z_layer: Z_MODAL,
+                });
+                sink.scene.push_text(SceneText {
+                    id: format!("monitor_modal_daemon_mem_{}", daemon.name),
+                    x: metrics_right - mem_w,
+                    y: row_y + 3.0,
+                    width: mem_w,
+                    height: 16.0,
+                    text: format!("{} MB", daemon.mem_mb),
+                    font_size: 9.0,
+                    bold: false,
+                    color: t.muted,
+                    align: TextAlign::Right,
+                    z_layer: Z_MODAL,
+                });
+                if show_restart {
+                    append_monitor_action_button(
+                        sink,
+                        &format!("monitor_restart_{}", daemon.service_id),
+                        Rect::new(bx + bw - 16.0 - action_btn_w, row_y + 2.0, action_btn_w, 18.0),
+                        if daemon.online { "Restart" } else { "Start" },
+                        daemon.version_mismatch,
+                    );
+                }
             }
-            sink.scene.push_quad(
-                SceneQuad::new(
-                    format!("monitor_modal_daemon_{}", daemon.name),
-                    "decoration",
-                    bx + 10.0,
-                    row_y,
-                    (bw - 20.0).max(24.0),
-                    row_h,
-                    row_bg,
-                )
-                .with_border(t.border, 1.0)
-                .with_z_layer(Z_MODAL),
+            row_y += row_h + row_gap;
+        }
+        next_cy
+    }
+
+    fn append_permissions_section(
+        &self,
+        bx: f64,
+        cy: f64,
+        bw: f64,
+        min_y: f64,
+        max_y: f64,
+        sink: &mut ModalSink<'_>,
+    ) {
+        let t = &sink.theme.tokens;
+        let sec_h = self.monitor_permissions_section_height();
+        let vis_top = cy.max(min_y);
+        let vis_bot = (cy + sec_h).min(max_y);
+        if vis_bot - vis_top < 20.0 {
+            return;
+        }
+        sink.scene.push_quad(
+            SceneQuad::new(
+                "monitor_permissions_sec",
+                "decoration",
+                bx,
+                vis_top,
+                bw,
+                vis_bot - vis_top,
+                t.panel_2,
+            )
+            .with_border(t.border, 1.0)
+            .with_z_layer(Z_MODAL),
+        );
+        let total = self.snapshot.permissions.len();
+        let granted = self
+            .snapshot
+            .permissions
+            .iter()
+            .filter(|p| p.status == "granted" && !p.requires_restart)
+            .count();
+        let hdr_right = if total == 0 {
+            "NONE REPORTED".to_owned()
+        } else {
+            format!("{granted} / {total} GRANTED")
+        };
+        let hdr_y = cy + 7.0;
+        let mut row_y = cy + 31.0;
+        if hdr_y >= min_y && hdr_y + 22.0 <= max_y {
+            row_y = append_modal_section_header(
+                sink,
+                "monitor_permissions",
+                bx + 10.0,
+                hdr_y,
+                (bw - 20.0).max(24.0),
+                "MACOS PERMISSIONS",
+                &hdr_right,
             );
-            sink.scene.push_quad(
-                SceneQuad::new(
-                    format!("monitor_modal_daemon_pip_{}", daemon.name),
-                    "decoration",
-                    bx + 18.0,
-                    row_y + 8.0,
-                    6.0,
-                    6.0,
-                    if daemon.online { t.ok } else { t.idle },
-                )
-                .with_z_layer(Z_MODAL),
-            );
-            sink.scene.push_text(SceneText {
-                id: format!("monitor_modal_daemon_name_{}", daemon.name),
-                x: bx + 32.0,
-                y: row_y + 3.0,
-                width: name_w,
-                height: 16.0,
-                text: daemon.name.clone(),
-                font_size: 10.0,
-                bold: true,
-                color: t.text,
-                align: TextAlign::Left,
-                z_layer: Z_MODAL,
-            });
-            sink.scene.push_text(SceneText {
-                id: format!("monitor_modal_daemon_state_{}", daemon.name),
-                x: bx + bw - 18.0 - mem_w - cpu_w - state_w - 8.0,
-                y: row_y + 3.0,
-                width: state_w,
-                height: 16.0,
-                text: if daemon.online { "online" } else { "offline" }.to_owned(),
-                font_size: 9.5,
-                bold: false,
-                color: if daemon.online { t.ok } else { t.muted },
-                align: TextAlign::Left,
-                z_layer: Z_MODAL,
-            });
-            sink.scene.push_text(SceneText {
-                id: format!("monitor_modal_daemon_cpu_{}", daemon.name),
-                x: bx + bw - 18.0 - mem_w - cpu_w,
-                y: row_y + 3.0,
-                width: cpu_w,
-                height: 16.0,
-                text: format!("{:.1}% CPU", daemon.cpu_pct),
-                font_size: 9.5,
-                bold: false,
-                color: t.muted,
-                align: TextAlign::Right,
-                z_layer: Z_MODAL,
-            });
-            sink.scene.push_text(SceneText {
-                id: format!("monitor_modal_daemon_mem_{}", daemon.name),
-                x: bx + bw - 16.0 - mem_w,
-                y: row_y + 3.0,
-                width: mem_w,
-                height: 16.0,
-                text: format!("{} MB", daemon.mem_mb),
-                font_size: 9.5,
-                bold: false,
-                color: t.muted,
-                align: TextAlign::Right,
-                z_layer: Z_MODAL,
-            });
+        }
+
+        let row_h = 22.0;
+        let row_gap = 4.0;
+        let row_bg = daemon_row_bg(sink.theme);
+        if self.snapshot.permissions.is_empty() {
+            if row_y >= min_y && row_y + row_h <= max_y {
+                sink.scene.push_text(SceneText {
+                    id: "monitor_permissions_empty".into(),
+                    x: bx + 14.0,
+                    y: row_y + 3.0,
+                    width: (bw - 28.0).max(24.0),
+                    height: 16.0,
+                    text: "No macOS TCC permissions published yet (speak, macros, hw).".into(),
+                    font_size: 9.0,
+                    bold: false,
+                    color: t.muted,
+                    align: TextAlign::Left,
+                    z_layer: Z_MODAL,
+                });
+            }
+            return;
+        }
+
+        let btn_w = 94.0;
+        let status_w = 96.0;
+        for perm in &self.snapshot.permissions {
+            if row_y >= min_y && row_y + row_h <= max_y {
+                let (pip_col, status_lbl, status_col) =
+                    if perm.status == "granted" && !perm.requires_restart {
+                        (t.ok, "GRANTED", t.ok)
+                    } else if perm.status == "granted" && perm.requires_restart {
+                        (t.warn, "RESTART REQ", t.warn)
+                    } else if matches!(perm.status.as_str(), "denied" | "restricted") {
+                        (t.err, "DENIED", t.err)
+                    } else {
+                        (t.warn, "NOT GRANTED", t.warn)
+                    };
+                let key_id = format!("{}:{}", perm.service_id, perm.id);
+                sink.scene.push_quad(
+                    SceneQuad::new(
+                        format!("monitor_perm_row_{key_id}"),
+                        "decoration",
+                        bx + 10.0,
+                        row_y,
+                        (bw - 20.0).max(24.0),
+                        row_h,
+                        row_bg,
+                    )
+                    .with_border(if perm.needs_action() { pip_col } else { t.border }, 1.0)
+                    .with_z_layer(Z_MODAL),
+                );
+                sink.scene.push_quad(
+                    SceneQuad::new(
+                        format!("monitor_perm_pip_{key_id}"),
+                        "decoration",
+                        bx + 18.0,
+                        row_y + 8.0,
+                        6.0,
+                        6.0,
+                        pip_col,
+                    )
+                    .with_z_layer(Z_MODAL),
+                );
+                let show_btn = perm.status != "granted";
+                let label_w = (bw - 44.0 - status_w - if show_btn { btn_w + 10.0 } else { 0.0 })
+                    .max(80.0);
+                sink.scene.push_text(SceneText {
+                    id: format!("monitor_perm_lbl_{key_id}"),
+                    x: bx + 30.0,
+                    y: row_y + 3.0,
+                    width: label_w,
+                    height: 16.0,
+                    text: format!("{} ({})", perm.label, perm.service_id),
+                    font_size: 9.5,
+                    bold: true,
+                    color: t.text,
+                    align: TextAlign::Left,
+                    z_layer: Z_MODAL,
+                });
+                let status_x = if show_btn {
+                    bx + bw - 18.0 - btn_w - 6.0 - status_w
+                } else {
+                    bx + bw - 18.0 - status_w
+                };
+                sink.scene.push_text(SceneText {
+                    id: format!("monitor_perm_status_{key_id}"),
+                    x: status_x,
+                    y: row_y + 3.0,
+                    width: status_w,
+                    height: 16.0,
+                    text: status_lbl.to_owned(),
+                    font_size: 8.5,
+                    bold: true,
+                    color: status_col,
+                    align: TextAlign::Right,
+                    z_layer: Z_MODAL,
+                });
+                if show_btn {
+                    let prefix = if perm.request_mode() == "open_settings" {
+                        "monitor_perm_open_"
+                    } else {
+                        "monitor_perm_req_"
+                    };
+                    append_monitor_action_button(
+                        sink,
+                        &format!("{prefix}{key_id}"),
+                        Rect::new(bx + bw - 16.0 - btn_w, row_y + 2.0, btn_w, 18.0),
+                        perm.button_label(),
+                        perm.required,
+                    );
+                }
+            }
             row_y += row_h + row_gap;
         }
     }
@@ -2479,6 +3031,43 @@ fn append_modal_section_header(
         .with_z_layer(Z_MODAL),
     );
     y + 23.0
+}
+
+fn append_monitor_action_button(
+    sink: &mut ModalSink<'_>,
+    id: &str,
+    rect: Rect,
+    label: &str,
+    accent: bool,
+) {
+    let t = &sink.theme.tokens;
+    let is_fun = sink.theme.mode == DisplayMode::Fun;
+    let bg = if accent { t.accent } else { pill_bg(sink.theme) };
+    let border = if accent { t.accent } else { t.border };
+    let fg = if accent {
+        contrast_on_accent(sink.theme)
+    } else {
+        t.text
+    };
+    let quad = SceneQuad::new(id, "button", rect.x, rect.y, rect.width, rect.height, bg)
+        .with_border(border, 1.0)
+        .with_radius(if is_fun { 0.0 } else { 4.0 })
+        .with_z_layer(Z_MODAL);
+    sink.hit_rects.push(quad.to_layout_rect());
+    sink.scene.push_quad(quad);
+    sink.scene.push_text(SceneText {
+        id: format!("{id}_txt"),
+        x: rect.x + 2.0,
+        y: rect.y + 2.0,
+        width: (rect.width - 4.0).max(8.0),
+        height: (rect.height - 4.0).max(10.0),
+        text: label.to_owned(),
+        font_size: 8.5,
+        bold: true,
+        color: fg,
+        align: TextAlign::Center,
+        z_layer: Z_MODAL,
+    });
 }
 
 struct RamSegments {

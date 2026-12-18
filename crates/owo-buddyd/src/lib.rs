@@ -79,10 +79,12 @@ pub use service::{
 };
 pub use studio::{
     BUDDY_APP_BUNDLE_NAME, BuddyListItem, BuddyStatusBarPresentation, BuddyStudioLayout,
-    BuddyStudioSnapshot, BuddyStudioTab, BuddyStudioViewModel, DEFAULT_DISPLAY_MODE, GearPackItem,
-    OwodStudioClient, STUDIO_POLL_TIMEOUT, StudioConnectionState, StudioControlTransport,
-    StudioRect, StudioSyncOutcome, WINDOW_LEVEL_FLOATING, WINDOW_LEVEL_NORMAL, display_buddy_root,
-    effective_display_mode, render_pixel_head_template_rgba, step_studio_sync,
+    BuddyStudioPalette, BuddyStudioSnapshot, BuddyStudioTab, BuddyStudioViewModel,
+    DEFAULT_DISPLAY_MODE, DEFAULT_STUDIO_BIOME, FleetHealthSummary, GearPackItem, OwodStudioClient,
+    STUDIO_POLL_TIMEOUT, StudioConnectionState, StudioControlTransport, StudioRect,
+    StudioSyncOutcome, WINDOW_LEVEL_FLOATING, WINDOW_LEVEL_NORMAL, display_buddy_root,
+    effective_display_mode, filter_studio_biome_packs, render_pixel_head_template_rgba,
+    should_close_on_status_click, step_studio_sync, summarize_fleet_health,
 };
 pub use watcher::{
     AssetIndexEntry, DEBOUNCE_STAGE1_MS, DEBOUNCE_STAGE2_MS, DEBOUNCE_TOTAL_MS, FsEventSource,

@@ -9,6 +9,7 @@
 //! `display.buddy_installed`, `display.reduce_motion`, auth chips, BuddyBrain, etc.).
 
 use std::cell::Cell;
+use std::collections::BTreeMap;
 use std::error::Error;
 use std::fmt;
 
@@ -314,6 +315,13 @@ impl SettingsViewState {
                     "description": "When OFF, hides/disables Fun mode in Identity and forces Boring (clean-studio) with 0 MB owo-buddyd."
                 },
                 {
+                    "key": "display.audio",
+                    "title": "Buddy & UI Audio Cues",
+                    "value_type": "bool",
+                    "default_value": false,
+                    "description": "Opt-in cross-surface WAV/Opus audio cues (muted automatically whenever OwO Speak is Listening)."
+                },
+                {
                     "key": "display.reduce_motion",
                     "title": "Reduce Motion",
                     "value_type": "bool",
@@ -459,6 +467,14 @@ impl SettingsViewState {
                     "description": "Allow the 40x40 pixel helper to patrol alcove props when Reduce Motion is OFF."
                 },
                 {
+                    "key": "owod.system_health",
+                    "title": "System Health & Permissions",
+                    "value_type": "string",
+                    "default_value": "Checking fleet health…",
+                    "description": "Live OwO v2 daemon versions, commit skew, and macOS TCC permissions via ⌘M System Monitor.",
+                    "readOnly": true
+                },
+                {
                     "key": "owod.protocol",
                     "title": "Control Plane Wire Protocol",
                     "value_type": "string",
@@ -494,6 +510,86 @@ impl SettingsViewState {
     #[must_use]
     pub const fn buddy_installed(&self) -> bool {
         self.buddy_installed
+    }
+
+    /// Returns whether `display.audio` (opt-in WAV/Opus audio cues) is currently enabled.
+    #[must_use]
+    pub fn display_audio(&self) -> bool {
+        self.entries
+            .iter()
+            .find(|e| e.key == "display.audio")
+            .and_then(|e| e.current_value.as_bool())
+            .unwrap_or(false)
+    }
+
+    /// Updates `display.audio` in place without recording an undo entry.
+    pub fn set_display_audio(&mut self, enabled: bool) {
+        if let Some(entry) = self.entries.iter_mut().find(|e| e.key == "display.audio") {
+            entry.current_value = Value::Bool(enabled);
+        }
+    }
+
+    /// Updates the live fleet summary displayed on the `owod.system_health` Settings card.
+    pub fn set_system_health_summary(&mut self, summary: impl Into<String>) {
+        if let Some(entry) = self
+            .entries
+            .iter_mut()
+            .find(|e| e.key == "owod.system_health")
+        {
+            entry.current_value = Value::String(summary.into());
+        }
+    }
+
+    /// Returns a snapshot of ALL writable generic Settings entries suitable for `owod` `config.set`
+    /// diffing (including dynamically ingested `settings_meta` plugin keys such as `speak.*`,
+    /// `macros.*`, `auth.*`, `hw.*`, and `updater.*`). Excludes UI-only simulation toggles and keys
+    /// already persisted by dedicated sync paths (`PersistedDisplayState`, `PersistedWorkspaceState`,
+    /// `PersistedSessionPresetsState`, and `mux.caffeine`) to avoid duplicate `config.set` revisions.
+    #[must_use]
+    pub fn snapshot_writable_values(&self) -> BTreeMap<String, Value> {
+        let mut out = BTreeMap::new();
+        for entry in &self.entries {
+            if entry.read_only || entry.widget == SettingWidget::ReadOnly {
+                continue;
+            }
+            if matches!(
+                entry.key.as_str(),
+                "display.buddy_installed"
+                    | "display.mode"
+                    | "display.palette"
+                    | "display.biome"
+                    | "display.audio"
+                    | "display.reduce_motion"
+                    | "mux.buddy_gear"
+                    | "mux.left_option_as_alt"
+                    | "mux.right_option_as_alt"
+                    | "mux.font_family"
+                    | "mux.font_size"
+                    | "mux.default_session_preset"
+                    | "mux.caffeine"
+                    | "mux.session_presets"
+                    | "mux.workspace"
+                    | "buddy.roaming"
+                    | "buddy.enabled"
+                    | "buddy.brain"
+            ) {
+                continue;
+            }
+            if entry.current_value.is_null() {
+                continue;
+            }
+            if entry.secret || entry.widget == SettingWidget::Secret {
+                let valid = entry
+                    .current_value
+                    .as_str()
+                    .is_some_and(is_valid_secret_ref);
+                if !valid {
+                    continue;
+                }
+            }
+            out.insert(entry.key.clone(), entry.current_value.clone());
+        }
+        out
     }
 
     /// Returns whether `display.reduce_motion` is currently enabled (`ON`).
@@ -3187,6 +3283,34 @@ impl SettingsViewState {
                         z_layer: Z_MODAL,
                     });
                 }
+            }
+            "owod.system_health" => {
+                let btn_w = 132.0_f64.min((rect.width - 22.0).max(40.0));
+                let btn_x = (rect.right() - 11.0 - btn_w).max(rect.x + 11.0);
+                let val_txt = entry.display_value();
+                let val_w = (btn_x - (rect.x + 11.0) - 8.0).max(0.0);
+                if val_w >= 48.0 {
+                    sink.scene.push_text(SceneText {
+                        id: "settings_ctrl_txt_owod.system_health".into(),
+                        x: rect.x + 11.0,
+                        y: ctrl_mid_y + 4.0,
+                        width: val_w,
+                        height: 18.0,
+                        text: truncate_setting_text(&val_txt, 46),
+                        font_size: 9.0,
+                        bold: true,
+                        color: t.text,
+                        align: TextAlign::Left,
+                        z_layer: Z_MODAL,
+                    });
+                }
+                push_seg_button(
+                    sink,
+                    "settings_open_monitor",
+                    Rect::new(btn_x, ctrl_mid_y, btn_w, 25.0),
+                    "Open Monitor (⌘M)",
+                    true,
+                );
             }
             _ => {
                 if entry.read_only || entry.widget == SettingWidget::ReadOnly {

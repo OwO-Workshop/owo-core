@@ -2682,7 +2682,7 @@ impl BuddyService {
                         ..BuddyEffects::default()
                     });
                 }
-                if topic.starts_with("speak.") {
+                if is_speak_status_topic(topic) {
                     let listening =
                         extract_speak_listening(params.get("payload").and_then(Value::as_object));
                     return Ok(self.set_speak_listening(listening));
@@ -2779,12 +2779,20 @@ impl BuddyService {
             }
             return self.set_hw_display_active(active, muted);
         }
-        if key.starts_with("speak.") && matches!(service_id, None | Some("speak")) {
+        if is_speak_status_state_key(service_id, key) {
             let listening = extract_speak_listening(payload);
             return self.set_speak_listening(listening);
         }
         BuddyEffects::default()
     }
+}
+
+fn is_speak_status_topic(topic: &str) -> bool {
+    matches!(topic, "speak.status" | "speak.state")
+}
+
+fn is_speak_status_state_key(service_id: Option<&str>, key: &str) -> bool {
+    matches!(service_id, None | Some("speak")) && matches!(key, "speak.status" | "speak.state" | "status")
 }
 
 fn extract_speak_listening(payload: Option<&Map<String, Value>>) -> bool {

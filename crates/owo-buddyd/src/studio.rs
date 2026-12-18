@@ -17,9 +17,10 @@ use owo_ctl::{
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
-use crate::brain::{BrainKind, BUDDY_SERVICE_ID};
+use crate::brain::{resolve_available_biomes, BrainKind, BUDDY_SERVICE_ID};
 use crate::care::{CareAction, TamagotchiStats};
 use crate::error::BuddyError;
+use crate::hw_push::resolve_oled_biome_palette;
 use crate::service::{AmbientBuddyState, FALLBACK_BUDDY_ID, STATE_KEY_AMBIENT};
 
 /// Canonical macOS `.app` bundle name for the optional Option A Buddy companion app.
@@ -299,6 +300,250 @@ pub struct GearPackItem {
     pub socket: String,
 }
 
+/// Default biome slug used before live `owod` config is fetched.
+pub const DEFAULT_STUDIO_BIOME: &str = "ancient-temple";
+
+/// Compact fleet health badge projected from `owod` `service.health` + `state.get`
+/// (`updater:status`, `*:permissions`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct FleetHealthSummary {
+    pub owod_ok: bool,
+    pub online_daemons: usize,
+    pub total_daemons: usize,
+    pub version_mismatch_count: usize,
+    pub permissions_needing_action: usize,
+}
+
+impl FleetHealthSummary {
+    /// Human-readable one-line summary for Buddy Studio Settings & status tooltips.
+    #[must_use]
+    pub fn badge_text(&self) -> String {
+        if !self.owod_ok {
+            return "Fleet: owod offline".to_owned();
+        }
+        let mut parts = vec![format!(
+            "owod OK ({}/{})",
+            self.online_daemons, self.total_daemons
+        )];
+        if self.version_mismatch_count > 0 {
+            parts.push(format!("{} version skew", self.version_mismatch_count));
+        }
+        if self.permissions_needing_action > 0 {
+            parts.push(format!("{} perm action", self.permissions_needing_action));
+        }
+        if self.version_mismatch_count == 0 && self.permissions_needing_action == 0 {
+            parts.push("all healthy".to_owned());
+        }
+        format!("Fleet: {}", parts.join(" · "))
+    }
+
+    #[must_use]
+    pub const fn needs_attention(&self) -> bool {
+        !self.owod_ok || self.version_mismatch_count > 0 || self.permissions_needing_action > 0
+    }
+}
+
+/// Live biome-derived RGB palette for `OwO Buddy.app` Studio chrome and buttons.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BuddyStudioPalette {
+    pub biome_label: &'static str,
+    pub root_bg: (u8, u8, u8),
+    pub rail_bg: (u8, u8, u8),
+    pub button_bg: (u8, u8, u8),
+    pub active_bg: (u8, u8, u8),
+    pub border: (u8, u8, u8),
+    pub accent: (u8, u8, u8),
+    pub text: (u8, u8, u8),
+    pub muted: (u8, u8, u8),
+    pub err: (u8, u8, u8),
+    pub warn: (u8, u8, u8),
+    pub ok: (u8, u8, u8),
+}
+
+impl BuddyStudioPalette {
+    /// Resolves the live Buddy Studio palette from the active `display.biome` pack ID.
+    #[must_use]
+    pub fn for_biome(biome_id: &str) -> Self {
+        let p = resolve_oled_biome_palette(biome_id);
+        let active_bg = blend_rgb(p.track_rgb, p.accent_rgb, 24);
+        Self {
+            biome_label: p.label,
+            root_bg: p.bg_rgb,
+            rail_bg: p.panel_rgb,
+            button_bg: p.track_rgb,
+            active_bg,
+            border: p.border_rgb,
+            accent: p.accent_rgb,
+            text: p.text_rgb,
+            muted: p.dim_rgb,
+            err: (0xF8, 0x71, 0x71),
+            warn: p.amber_rgb,
+            ok: p.accent2_rgb,
+        }
+    }
+}
+
+fn blend_rgb(base: (u8, u8, u8), tint: (u8, u8, u8), pct: u16) -> (u8, u8, u8) {
+    let keep = 100_u16.saturating_sub(pct.min(100));
+    let mix = |a: u8, b: u8| -> u8 {
+        ((u16::from(a) * keep + u16::from(b) * pct.min(100)) / 100) as u8
+    };
+    (
+        mix(base.0, tint.0),
+        mix(base.1, tint.1),
+        mix(base.2, tint.2),
+    )
+}
+
+/// Pure 1-click menu-bar toggle predicate matching `owo-speak#60` and `owo-macros#40`.
+///
+/// Closes the panel ONLY when `!force_open`, the AppKit panel is genuinely visible, AND either
+/// the app is currently active or the panel is pinned. When the user previously focused another
+/// app, click 1 activates and brings the panel forward instead of silently closing it.
+#[must_use]
+pub const fn should_close_on_status_click(
+    force_open: bool,
+    panel_visible: bool,
+    app_active: bool,
+    is_pinned: bool,
+) -> bool {
+    !force_open && panel_visible && (app_active || is_pinned)
+}
+
+/// Filters `pack_index.biome_ids` into real installed biome pack slugs, excluding legacy non-pack
+/// UI skin identifiers (`"clean-studio"`, `"pixel-biome"`).
+#[must_use]
+pub fn filter_studio_biome_packs<'a, I>(biome_ids: I) -> Vec<String>
+where
+    I: IntoIterator<Item = &'a str>,
+{
+    resolve_available_biomes(
+        biome_ids
+            .into_iter()
+            .filter(|id| !matches!(id.trim(), "clean-studio" | "pixel-biome")),
+    )
+}
+
+/// Computes a compact [`FleetHealthSummary`] from raw `owod` `service.health` and `state.get`
+/// payloads without inventing values.
+#[must_use]
+pub fn summarize_fleet_health(
+    health: Option<&Map<String, Value>>,
+    state_entries: &[Value],
+) -> FleetHealthSummary {
+    let Some(health_map) = health else {
+        return FleetHealthSummary::default();
+    };
+    let mut online_daemons = 1usize; // owod itself answered
+    let mut total_daemons = 1usize;
+    let mut installed_commits: BTreeMap<String, String> = BTreeMap::new();
+    let mut permissions_needing_action = 0usize;
+
+    for entry in state_entries {
+        let Some(obj) = entry.as_object() else {
+            continue;
+        };
+        let svc = obj.get("service_id").and_then(Value::as_str).unwrap_or("");
+        let key = obj.get("key").and_then(Value::as_str).unwrap_or("");
+        let Some(payload) = obj.get("payload").and_then(Value::as_object) else {
+            continue;
+        };
+        if svc == "updater" && key == "status" {
+            if let Some(commits) = payload.get("installed_commits").and_then(Value::as_object) {
+                for (prod, sha) in commits {
+                    if let Some(s) = sha.as_str().filter(|v| !v.is_empty()) {
+                        installed_commits.insert(prod.clone(), s.to_ascii_lowercase());
+                    }
+                }
+            }
+        }
+        if key == "permissions" || key.ends_with(":permissions") {
+            if let Some(perms) = payload.get("permissions").and_then(Value::as_array) {
+                for perm in perms {
+                    let Some(pobj) = perm.as_object() else {
+                        continue;
+                    };
+                    let required = pobj.get("required").and_then(Value::as_bool).unwrap_or(true);
+                    let status = pobj.get("status").and_then(Value::as_str).unwrap_or("unknown");
+                    let requires_restart = pobj
+                        .get("requires_restart")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    if (required && status != "granted") || (status == "granted" && requires_restart)
+                    {
+                        permissions_needing_action = permissions_needing_action.saturating_add(1);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut version_mismatch_count = 0usize;
+    let hub_commit = health_map
+        .get("build_commit")
+        .and_then(Value::as_str)
+        .map(str::to_ascii_lowercase);
+    if let (Some(running), Some(expected)) = (hub_commit.as_deref(), installed_commits.get("core")) {
+        if !commits_match(running, expected) {
+            version_mismatch_count = version_mismatch_count.saturating_add(1);
+        }
+    }
+
+    if let Some(services) = health_map.get("services").and_then(Value::as_array) {
+        for svc in services {
+            let Some(obj) = svc.as_object() else {
+                continue;
+            };
+            let sid = obj.get("service_id").and_then(Value::as_str).unwrap_or("");
+            if sid.is_empty() || sid == "owod" {
+                continue;
+            }
+            total_daemons = total_daemons.saturating_add(1);
+            let online = obj.get("online").and_then(Value::as_bool).unwrap_or(false);
+            if online {
+                online_daemons = online_daemons.saturating_add(1);
+                let commit = obj
+                    .get("build_commit")
+                    .and_then(Value::as_str)
+                    .map(str::to_ascii_lowercase);
+                let product = match sid {
+                    "speak" => "speak",
+                    "macros" => "macros",
+                    _ => "core",
+                };
+                if let (Some(running), Some(expected)) =
+                    (commit.as_deref(), installed_commits.get(product))
+                {
+                    if !commits_match(running, expected) {
+                        version_mismatch_count = version_mismatch_count.saturating_add(1);
+                    }
+                }
+            }
+        }
+    }
+
+    FleetHealthSummary {
+        owod_ok: true,
+        online_daemons,
+        total_daemons,
+        version_mismatch_count,
+        permissions_needing_action,
+    }
+}
+
+fn commits_match(a: &str, b: &str) -> bool {
+    let a = a.trim().to_ascii_lowercase();
+    let b = b.trim().to_ascii_lowercase();
+    if a.is_empty() || b.is_empty() {
+        return true;
+    }
+    let min_len = a.len().min(b.len()).min(7);
+    if min_len == 0 {
+        return true;
+    }
+    a.starts_with(&b[..min_len]) || b.starts_with(&a[..min_len])
+}
+
 /// Read-only Studio UI snapshot projected exclusively from `owod` Control responses.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BuddyStudioSnapshot {
@@ -325,6 +570,8 @@ pub struct BuddyStudioSnapshot {
     pub equipped_gear: BTreeMap<String, String>,
     pub available_biomes: Vec<String>,
     pub pack_rev: u64,
+    #[serde(default)]
+    pub fleet_health: FleetHealthSummary,
 }
 
 impl Default for BuddyStudioSnapshot {
@@ -332,7 +579,7 @@ impl Default for BuddyStudioSnapshot {
         Self {
             connected: false,
             display_mode: DEFAULT_DISPLAY_MODE.to_owned(),
-            display_biome: "clean-studio".to_owned(),
+            display_biome: DEFAULT_STUDIO_BIOME.to_owned(),
             buddy_enabled: true,
             display_audio: false,
             active_buddy_id: FALLBACK_BUDDY_ID.to_owned(),
@@ -351,8 +598,9 @@ impl Default for BuddyStudioSnapshot {
             buddies: Vec::new(),
             gear: Vec::new(),
             equipped_gear: BTreeMap::new(),
-            available_biomes: vec!["clean-studio".to_owned(), "pixel-biome".to_owned()],
+            available_biomes: Vec::new(),
             pack_rev: 0,
+            fleet_health: FleetHealthSummary::default(),
         }
     }
 }
@@ -496,23 +744,24 @@ impl StudioControlTransport for OwodStudioClient {
             BuddyError::InvalidParams("config.get response missing 'config' object".into())
         })?;
 
-        let mut state_params = Map::new();
-        state_params.insert("service_id".into(), Value::String(BUDDY_SERVICE_ID.into()));
-        state_params.insert("key".into(), Value::String(STATE_KEY_AMBIENT.into()));
-        let ambient: Option<AmbientBuddyState> = client
-            .call("state.get", state_params)
+        let health_res = client.call("service.health", Map::new()).ok();
+        let all_state_entries: Vec<Value> = client
+            .call("state.get", Map::new())
             .ok()
-            .and_then(|res| {
-                res.get("entries")
-                    .and_then(Value::as_array)
-                    .and_then(|arr| arr.first())
-                    .and_then(|e| e.get("payload"))
-                    .cloned()
+            .and_then(|res| res.get("entries").and_then(Value::as_array).cloned())
+            .unwrap_or_default();
+        let ambient: Option<AmbientBuddyState> = all_state_entries
+            .iter()
+            .find(|entry| {
+                entry.get("service_id").and_then(Value::as_str) == Some(BUDDY_SERVICE_ID)
+                    && entry.get("key").and_then(Value::as_str) == Some(STATE_KEY_AMBIENT)
             })
+            .and_then(|e| e.get("payload").cloned())
             .and_then(|payload| serde_json::from_value(payload).ok());
 
         let mut snap = BuddyStudioSnapshot {
             connected: true,
+            fleet_health: summarize_fleet_health(health_res.as_ref(), &all_state_entries),
             ..BuddyStudioSnapshot::default()
         };
 
@@ -564,15 +813,9 @@ impl StudioControlTransport for OwodStudioClient {
                 snap.pack_rev = rev;
             }
             if let Some(biomes) = pack_idx.get("biome_ids").and_then(Value::as_array) {
-                let mut merged = vec!["clean-studio".to_owned(), "pixel-biome".to_owned()];
-                for item in biomes {
-                    if let Some(id) = item.as_str() {
-                        if !merged.iter().any(|existing| existing == id) {
-                            merged.push(id.to_owned());
-                        }
-                    }
-                }
-                snap.available_biomes = merged;
+                snap.available_biomes = filter_studio_biome_packs(
+                    biomes.iter().filter_map(Value::as_str),
+                );
             }
         }
 
@@ -946,16 +1189,68 @@ impl BuddyStudioViewModel {
     pub fn display_biome_label(&self) -> String {
         match self.connection_state {
             StudioConnectionState::Connected => {
-                format!(
-                    "Display Biome: {} (Click to Cycle)",
-                    self.snapshot.display_biome
-                )
+                if self.snapshot.available_biomes.is_empty() {
+                    format!("Display Biome: {}", self.snapshot.display_biome)
+                } else {
+                    format!(
+                        "Display Biome: {} (Click to Cycle)",
+                        self.snapshot.display_biome
+                    )
+                }
             }
             StudioConnectionState::Connecting => "Display Biome: Connecting…".to_owned(),
             StudioConnectionState::Disconnected => {
                 "Display Biome: Unavailable (Disconnected from owod)".to_owned()
             }
         }
+    }
+
+    /// Prominent live biome indicator displayed on the main Buddy tab.
+    #[must_use]
+    pub fn display_biome_badge_text(&self) -> String {
+        match self.connection_state {
+            StudioConnectionState::Connected => {
+                let pal = BuddyStudioPalette::for_biome(&self.snapshot.display_biome);
+                if self.snapshot.available_biomes.len() > 1 {
+                    format!(
+                        "Biome: {} ({})  ·  Click to Cycle",
+                        pal.biome_label, self.snapshot.display_biome
+                    )
+                } else {
+                    format!(
+                        "Biome: {} ({})",
+                        pal.biome_label, self.snapshot.display_biome
+                    )
+                }
+            }
+            StudioConnectionState::Connecting => "Biome: Connecting…".to_owned(),
+            StudioConnectionState::Disconnected => "Biome: Disconnected".to_owned(),
+        }
+    }
+
+    /// Compact fleet health summary line for Buddy Settings.
+    #[must_use]
+    pub fn fleet_health_label(&self) -> String {
+        match self.connection_state {
+            StudioConnectionState::Connected => self.snapshot.fleet_health.badge_text(),
+            StudioConnectionState::Connecting => "Fleet: Connecting to owod…".to_owned(),
+            StudioConnectionState::Disconnected => "Fleet: Disconnected from owod".to_owned(),
+        }
+    }
+
+    /// Switches `display.mode` back to `"boring"` via `owod` `config.set`, triggering symmetric
+    /// `0 MB` self-exit of `OwO Buddy.app`.
+    pub fn switch_to_boring(
+        &mut self,
+        transport: &dyn StudioControlTransport,
+    ) -> Result<(), BuddyError> {
+        transport
+            .set_config("display.mode", Value::String(DEFAULT_DISPLAY_MODE.to_owned()))
+            .map_err(|e| self.record_transport_error(e))?;
+        self.snapshot.display_mode = DEFAULT_DISPLAY_MODE.to_owned();
+        self.last_feedback = Some("Switched to Boring mode (0 MB)".to_owned());
+        self.quit_requested = true;
+        Ok(())
     }
 
     /// Applies one background sync outcome and returns `true` when the app should self-exit

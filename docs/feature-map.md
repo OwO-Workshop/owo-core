@@ -113,3 +113,16 @@ Open Settings with ⌘, and search for **Left Option as Alt/Meta** (`mux.left_op
 Live windows wake on incoming PTY `socketpair` bytes via `kqueue` (`EVFILT_READ` + `EV_DISPATCH`), pace active frames via demand-driven `CVDisplayLink` (parked at `0 fps` when occluded and `0.0%` idle CPU when idle), forward `NSEvent.isARepeat` as Kitty `:2` repeats while disabling macOS `PressAndHold` accent hijack in focused terminals, render inline IME preedit at the live cursor cell, and switch `NSCursor` between I-beam, pointing hand over links, and arrow over chrome.
 
 Replay in isolation with `cargo test --locked -p owo-mux --test appkit_host_parity -- --nocapture`.
+
+## System Health & Permissions (`⌘M`) and Settings Persistence
+
+Press `⌘M` (or click **Open Monitor (`⌘M`)** on the `owod.system_health` Settings card) to open the strictly tab-less `680px` System Monitor (`has_tab_bar() == false`) with vertical body scrolling. The **SYSTEM HEALTH & VERSIONS** section merges live `service.component.list`, `service.health`, and `updater:status` (`installed_commits`), displaying version + build commit per daemon and actionable **Update Now** (`updater.check`) and **Restart** / **Start** (`service.stop` + `service.start`) buttons on mismatched or offline services. The **MACOS PERMISSIONS** section dynamically aggregates all `StateTable` `<svc>:permissions` entries (`speak`, `macros`, `hw`) and exposes **Request** / **Open Settings** buttons dispatching `<svc>.request_permission` through `owod`.
+
+When any daemon has commit skew, a core daemon is offline, or a required permission needs action, the existing top-bar brand dot (`top_bar_brand_dot` / `top_bar_brand_icon`) tints amber or red while preserving `TOP_BAR_ITEM_COUNT == 3`. Settings (`⌘,`) persists all writable schema and plugin `settings_meta` keys (including `display.audio`, `speak.*`, `macros.*`, and `auth.*`) generically via `config.set` and routes Undo/Rollback through `config.undo` / `config.rollback`.
+
+| Operation | Mux | CLI | MCP |
+| --- | --- | --- | --- |
+| Check/apply updates | `⌘M` → **Update Now** | `owo updater check` | `owo_updater_check` |
+| Request macOS permission | `⌘M` → **Request** / **Open Settings** | `owo <svc> request_permission --json '{"permission":"...","mode":"auto"}'` | `owo_<svc>_request_permission` |
+| Undo / rollback settings | `⌘,` → **Undo** / revision chip | `owo config undo` / `owo config rollback` | `owo_config_undo` / `owo_config_rollback` |
+| Switch Buddy to Boring | `OwO Buddy` Settings → **Switch to Boring (0 MB)** | `owo config set display.mode=boring` | `owo_config_set` |

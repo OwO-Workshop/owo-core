@@ -14,6 +14,7 @@ use crate::biome_art::{
     append_biome_frame_texture, append_top_bar_underlay, has_top_bar_underlay, loaded_fun_biomes,
 };
 use crate::headless::AUTH_PILL_HEIGHT;
+use crate::monitor_wire::FleetAttention;
 use crate::palette::{PaletteRegistry, ResolvedTheme};
 use crate::px_icon::{push_px_icon, PxIcon};
 use crate::render_target::{
@@ -135,6 +136,7 @@ pub struct TopBarState {
     pub pending_handoff: Option<PendingHandoff>,
     pub auth_focused_idx: Option<usize>,
     pub palette_focused_idx: Option<usize>,
+    pub system_attention: FleetAttention,
 }
 
 impl Default for TopBarState {
@@ -226,6 +228,7 @@ impl TopBarState {
             pending_handoff: None,
             auth_focused_idx: None,
             palette_focused_idx: None,
+            system_attention: FleetAttention::Ok,
         }
     }
 
@@ -244,6 +247,7 @@ impl TopBarState {
             pending_handoff: None,
             auth_focused_idx: None,
             palette_focused_idx: None,
+            system_attention: FleetAttention::Ok,
         }
     }
 
@@ -698,8 +702,18 @@ impl TopBarState {
             .with_radius(pill_radius)
             .with_z_layer(ctrl_z),
         );
+        let brand_dot_color = match self.system_attention {
+            FleetAttention::Ok => t.accent,
+            FleetAttention::Warning => t.warn,
+            FleetAttention::Critical => t.err,
+        };
         if is_fun {
-            if t.glow.a > 0 {
+            let dot_glow = match self.system_attention {
+                FleetAttention::Ok => t.glow,
+                FleetAttention::Warning => ColorRgba::rgba(t.warn.r, t.warn.g, t.warn.b, 96),
+                FleetAttention::Critical => ColorRgba::rgba(t.err.r, t.err.g, t.err.b, 112),
+            };
+            if dot_glow.a > 0 {
                 scene.push_quad(
                     SceneQuad::new(
                         "top_bar_brand_dot_glow",
@@ -708,7 +722,7 @@ impl TopBarState {
                         item_y + (item_h - 14.0) * 0.5,
                         14.0,
                         14.0,
-                        t.glow,
+                        dot_glow,
                     )
                     .with_z_layer(ctrl_z),
                 );
@@ -718,7 +732,7 @@ impl TopBarState {
                 "top_bar_brand_icon",
                 PxIcon::Brand,
                 Rect::new(brand_x + 7.0, item_y + (item_h - 12.0) * 0.5, 12.0, 12.0),
-                Some(t.accent),
+                Some(brand_dot_color),
                 ctrl_z,
             );
         } else {
@@ -730,7 +744,7 @@ impl TopBarState {
                     item_y + (item_h - 8.0) * 0.5,
                     8.0,
                     8.0,
-                    t.accent,
+                    brand_dot_color,
                 )
                 .with_z_layer(ctrl_z),
             );

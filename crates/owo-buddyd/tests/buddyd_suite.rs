@@ -1016,6 +1016,20 @@ fn regression_awake_decay_equipped_gear_animation_fallback_and_notify_guardrails
         Some(AudioCmd::SetMute { muted: true, .. })
     ));
 
+    // Non-status `speak.*` events/states (e.g. `speak.permissions`, `speak.camera_status`) must NOT unmute audio.
+    let mut speak_perm_ev = Map::new();
+    speak_perm_ev.insert("topic".into(), json!("speak.permissions"));
+    speak_perm_ev.insert("payload".into(), json!({"permissions": []}));
+    let perm_eff = svc.handle_notify("events.emit", &speak_perm_ev)?;
+    assert!(perm_eff.audio_cmds.is_empty(), "non-status speak.* event must not unmute");
+
+    let mut speak_perm_delta = Map::new();
+    speak_perm_delta.insert("service_id".into(), json!("speak"));
+    speak_perm_delta.insert("key".into(), json!("permissions"));
+    speak_perm_delta.insert("payload".into(), json!({"permissions": []}));
+    let delta_eff = svc.handle_notify("state.delta", &speak_perm_delta)?;
+    assert!(delta_eff.audio_cmds.is_empty(), "speak:permissions state must not unmute");
+
     // Spoofed `hw.display_active` from wrong `service_id` must be ignored.
     let mut spoof = Map::new();
     spoof.insert("service_id".into(), json!("rogue"));
