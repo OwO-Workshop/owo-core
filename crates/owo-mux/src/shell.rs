@@ -3896,7 +3896,7 @@ impl BoringShell {
                     .push(BuddyShellAction::Select { buddy_id: resolved });
             }
             HelperWorkspaceAction::Care { action } => {
-                self.trigger_buddy_care(&action, now_ms);
+                self.trigger_buddy_care(&action);
             }
             HelperWorkspaceAction::OpenSettings => {
                 self.close_all_overlays();
@@ -5836,14 +5836,13 @@ impl BoringShell {
         }
     }
 
-    fn trigger_buddy_care(&mut self, action: &str, now_ms: u64) {
+    fn trigger_buddy_care(&mut self, action: &str) {
         if !matches!(action, "pet" | "feed" | "play" | "nap" | "wake") {
             return;
         }
         self.pending_buddy_actions.push(BuddyShellAction::Care {
             action: action.to_owned(),
         });
-        self.queue_mux_buddy_event("mux.action", &format!("care:{action}"), None, None, now_ms);
         self.anim_dirty = true;
     }
 
@@ -5942,7 +5941,7 @@ impl BoringShell {
                 self.push_helper_line(HelperLogKind::Ok, format!("[OK] buddy.animate -> {anim}"));
             }
             HelperIntent::Care(action) => {
-                self.trigger_buddy_care(action, now_ms);
+                self.trigger_buddy_care(action);
                 self.push_helper_line(HelperLogKind::Ok, format!("[OK] buddy.care -> {action}"));
             }
             HelperIntent::SlashShorthand(slug) => {
@@ -9872,24 +9871,18 @@ impl BoringShell {
             });
         }
 
-        // Live Tamagotchi stats badge (left of spotlight stage) + Care buttons (right of spotlight stage).
+        // 3 biome-styled Minecraft hearts along the bottom of the spotlight stage + simplified pet button.
         let ambient = self.left_rail.habitat().ambient();
-        if let Some(stats) = ambient.stats {
-            let stats_txt = if ambient.sleeping {
-                format!("ZZZ · H:{} E:{} XP:{}", stats.happiness, stats.energy, stats.focus_xp)
-            } else {
-                format!("H:{} E:{} XP:{}", stats.happiness, stats.energy, stats.focus_xp)
-            };
-            let sw = ((stats_txt.len() as f64) * 5.2 + 12.0).clamp(84.0, 168.0);
+        if ambient.sleeping {
             let sx = stage_rect.x + 8.0;
             let sy = stage_rect.y + 8.0;
             scene.push_quad(
                 SceneQuad::new(
-                    "buddy_stats_pill",
+                    "buddy_sleep_pill",
                     "decoration",
                     sx,
                     sy,
-                    sw,
+                    38.0,
                     18.0,
                     ColorRgba::rgba(11, 13, 18, 212),
                 )
@@ -9897,66 +9890,71 @@ impl BoringShell {
                 .with_z_layer(Z_MODAL + 1),
             );
             scene.push_text(SceneText {
-                id: "buddy_stats_txt".into(),
+                id: "buddy_sleep_txt".into(),
                 x: sx + 2.0,
                 y: sy + 2.0,
-                width: (sw - 4.0).max(8.0),
+                width: 34.0,
                 height: 14.0,
-                text: stats_txt,
+                text: "ZZZ".to_owned(),
                 font_size: 8.0,
                 bold: true,
-                color: t.text,
+                color: t.muted,
                 align: TextAlign::Center,
                 z_layer: Z_MODAL + 1,
             });
         }
 
-        let sleep_btn = if ambient.sleeping {
-            ("buddy_care_wake", "wake")
-        } else {
-            ("buddy_care_nap", "nap")
-        };
-        let care_buttons = [
-            ("buddy_care_pet", "pet", 0usize, 0usize),
-            ("buddy_care_feed", "feed", 1usize, 0usize),
-            ("buddy_care_play", "play", 0usize, 1usize),
-            (sleep_btn.0, sleep_btn.1, 1usize, 1usize),
-        ];
-        let care_bw = 48.0;
+        let picker_hearts_rect = biome_art::append_habitat_hearts(
+            scene,
+            &theme.palette_id,
+            "buddy_picker_heart",
+            stage_rect,
+            self.left_rail.habitat().hearts(),
+            t.accent,
+            t.border,
+            self.reduce_motion(),
+            Z_MODAL + 1,
+        );
+        hit_rects.push(LayoutRect {
+            id: "buddy_picker_hearts".to_owned(),
+            x: picker_hearts_rect.x,
+            y: picker_hearts_rect.y,
+            width: picker_hearts_rect.width,
+            height: picker_hearts_rect.height,
+            kind: Some("modal_action".to_owned()),
+            extra: serde_json::Map::new(),
+        });
+
+        let care_bw = 54.0;
         let care_bh = 18.0;
-        let care_gap = 4.0;
-        let care_x0 = stage_rect.right() - (care_bw * 2.0 + care_gap) - 8.0;
-        let care_y0 = stage_rect.y + 8.0;
-        for (cid, label, col_i, row_i) in care_buttons {
-            let cx = care_x0 + (col_i as f64) * (care_bw + care_gap);
-            let cy = care_y0 + (row_i as f64) * (care_bh + care_gap);
-            let btn = SceneQuad::new(
-                cid,
-                "modal_action",
-                cx,
-                cy,
-                care_bw,
-                care_bh,
-                ColorRgba::rgba(11, 13, 18, 204),
-            )
-            .with_border(t.border, 1.0)
-            .with_z_layer(Z_MODAL + 1);
-            hit_rects.push(btn.to_layout_rect());
-            scene.push_quad(btn);
-            scene.push_text(SceneText {
-                id: format!("{cid}_txt"),
-                x: cx,
-                y: cy + 2.0,
-                width: care_bw,
-                height: 14.0,
-                text: label.to_owned(),
-                font_size: 8.0,
-                bold: true,
-                color: t.text,
-                align: TextAlign::Center,
-                z_layer: Z_MODAL + 1,
-            });
-        }
+        let care_x = stage_rect.right() - care_bw - 8.0;
+        let care_y = stage_rect.y + 8.0;
+        let pet_btn = SceneQuad::new(
+            "buddy_care_pet",
+            "modal_action",
+            care_x,
+            care_y,
+            care_bw,
+            care_bh,
+            ColorRgba::rgba(11, 13, 18, 204),
+        )
+        .with_border(t.border, 1.0)
+        .with_z_layer(Z_MODAL + 1);
+        hit_rects.push(pet_btn.to_layout_rect());
+        scene.push_quad(pet_btn);
+        scene.push_text(SceneText {
+            id: "buddy_care_pet_txt".into(),
+            x: care_x,
+            y: care_y + 2.0,
+            width: care_bw,
+            height: 14.0,
+            text: "pet".to_owned(),
+            font_size: 8.0,
+            bold: true,
+            color: t.text,
+            align: TextAlign::Center,
+            z_layer: Z_MODAL + 1,
+        });
 
         // Persona Row: slug + [TITLE] badge + tagline
         let persona_y = stage_rect.bottom();
@@ -14737,6 +14735,23 @@ impl BoringShell {
                 self.settings.select_category("auth");
                 "click:auth_action_configure->settings".to_owned()
             }
+            "habitat_hearts" => {
+                if self.effective_display_mode() == DisplayMode::Fun {
+                    let care = if self.left_rail.habitat().ambient().sleeping {
+                        "wake"
+                    } else {
+                        "pet"
+                    };
+                    let (next_hearts, already_full) = self.left_rail.habitat_interact_hearts();
+                    self.trigger_buddy_care(care);
+                    return if already_full {
+                        format!("click:habitat_hearts->sparkle:{next_hearts}")
+                    } else {
+                        format!("click:habitat_hearts->fill:{next_hearts}")
+                    };
+                }
+                "click:habitat_hearts".to_owned()
+            }
             "habitat_bubble" => {
                 if let Some(sid) = self.left_rail.habitat_bubble_target() {
                     self.request_selection(SessionIntent::Select(sid.clone()));
@@ -14748,16 +14763,8 @@ impl BoringShell {
                     } else {
                         "pet"
                     };
-                    self.pending_buddy_actions.push(BuddyShellAction::Care {
-                        action: care.to_owned(),
-                    });
-                    self.queue_mux_buddy_event(
-                        "mux.action",
-                        &format!("care:{care}"),
-                        None,
-                        None,
-                        now_ms,
-                    );
+                    let _ = self.left_rail.habitat_interact_hearts();
+                    self.trigger_buddy_care(care);
                 }
                 "click:habitat_bubble".to_owned()
             }
@@ -14789,6 +14796,9 @@ impl BoringShell {
                     };
                     let event = if is_double { "double_tap" } else { "tap" };
                     let meta = self.left_rail.habitat_click_prop(side);
+                    if !self.left_rail.habitat().ambient().sleeping {
+                        let _ = self.left_rail.habitat_interact_hearts();
+                    }
                     self.pending_buddy_actions.push(BuddyShellAction::PropEvent {
                         prop_id: meta.prop_id.to_owned(),
                         event: event.to_owned(),
@@ -14853,25 +14863,24 @@ impl BoringShell {
                 let next = self.cycle_buddy_brain(now_ms);
                 format!("click:buddy_brain->{next}")
             }
+            "buddy_picker_hearts" => {
+                let care = if self.left_rail.habitat().ambient().sleeping {
+                    "wake"
+                } else {
+                    "pet"
+                };
+                let (next_hearts, already_full) = self.left_rail.habitat_interact_hearts();
+                self.trigger_buddy_care(care);
+                if already_full {
+                    format!("click:buddy_picker_hearts->sparkle:{next_hearts}")
+                } else {
+                    format!("click:buddy_picker_hearts->fill:{next_hearts}")
+                }
+            }
             "buddy_care_pet" => {
-                self.trigger_buddy_care("pet", now_ms);
+                let _ = self.left_rail.habitat_interact_hearts();
+                self.trigger_buddy_care("pet");
                 "click:buddy_care:pet".to_owned()
-            }
-            "buddy_care_feed" => {
-                self.trigger_buddy_care("feed", now_ms);
-                "click:buddy_care:feed".to_owned()
-            }
-            "buddy_care_play" => {
-                self.trigger_buddy_care("play", now_ms);
-                "click:buddy_care:play".to_owned()
-            }
-            "buddy_care_nap" => {
-                self.trigger_buddy_care("nap", now_ms);
-                "click:buddy_care:nap".to_owned()
-            }
-            "buddy_care_wake" => {
-                self.trigger_buddy_care("wake", now_ms);
-                "click:buddy_care:wake".to_owned()
             }
             "buddy_picker_close" => {
                 self.clear_buddy_picker_overlay();
@@ -15914,6 +15923,7 @@ fn normalize_canonical_rects(hit_rects: Vec<LayoutRect>) -> Vec<LayoutRect> {
         .filter(|r| {
             r.id != "habitat_bubble"
                 && r.id != "habitat_buddy"
+                && r.id != "habitat_hearts"
                 && r.id != "habitat_prop_left"
                 && r.id != "habitat_prop_right"
                 && !r.id.starts_with("session_avatar_")

@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
 use crate::brain::{resolve_available_biomes, BrainKind, BUDDY_SERVICE_ID};
-use crate::care::{CareAction, TamagotchiStats};
+use crate::care::{CareAction, TamagotchiStats, HEARTS_MAX, PIXEL_HEART_GRID};
 use crate::error::BuddyError;
 use crate::hw_push::resolve_oled_biome_palette;
 use crate::service::{AmbientBuddyState, FALLBACK_BUDDY_ID, STATE_KEY_AMBIENT};
@@ -276,6 +276,61 @@ pub fn render_pixel_head_template_rgba(scale: usize) -> (usize, usize, Vec<u8>) 
     fill_grid(&mut buf, 9, 7, 2, 2, 0); // cutout right eye
     fill_grid(&mut buf, 7, 10, 2, 1, 0); // cutout calm mouth
 
+    (width, height, buf)
+}
+
+/// Renders a crisp biome-styled `9x8` Minecraft pixel heart as an RGBA8 bitmap at integer `scale`
+/// (`scale >= 1`, e.g., `scale = 3` -> `27x24` px) for `OwO Buddy.app`.
+#[must_use]
+pub fn render_studio_heart_rgba(biome_id: &str, filled: bool, scale: usize) -> (usize, usize, Vec<u8>) {
+    let pal = BuddyStudioPalette::for_biome(biome_id);
+    let s = scale.max(1);
+    let width = 9 * s;
+    let height = 8 * s;
+    let mut buf = vec![0_u8; width * height * 4];
+    let shade = (
+        (u16::from(pal.accent.0) * 7 / 10) as u8,
+        (u16::from(pal.accent.1) * 7 / 10) as u8,
+        (u16::from(pal.accent.2) * 7 / 10) as u8,
+    );
+    let empty_rim = blend_rgb(pal.button_bg, pal.border, 45);
+    for (gy, row) in PIXEL_HEART_GRID.iter().enumerate() {
+        for (gx, ch) in row.iter().enumerate() {
+            let rgba = match ch {
+                b'.' => continue,
+                b'O' => {
+                    let c = if filled { pal.root_bg } else { pal.border };
+                    (c.0, c.1, c.2, 255)
+                }
+                b'H' => {
+                    let c = if filled { pal.text } else { empty_rim };
+                    (c.0, c.1, c.2, 255)
+                }
+                b'F' => {
+                    let c = if filled { pal.accent } else { pal.button_bg };
+                    (c.0, c.1, c.2, 255)
+                }
+                b'S' => {
+                    let c = if filled { shade } else { pal.button_bg };
+                    (c.0, c.1, c.2, 255)
+                }
+                b'A' => {
+                    let c = if filled { pal.ok } else { pal.button_bg };
+                    (c.0, c.1, c.2, 255)
+                }
+                _ => continue,
+            };
+            for dy in 0..s {
+                for dx in 0..s {
+                    let idx = ((gy * s + dy) * width + (gx * s + dx)) * 4;
+                    buf[idx] = rgba.0;
+                    buf[idx + 1] = rgba.1;
+                    buf[idx + 2] = rgba.2;
+                    buf[idx + 3] = rgba.3;
+                }
+            }
+        }
+    }
     (width, height, buf)
 }
 
@@ -750,13 +805,20 @@ impl StudioControlTransport for OwodStudioClient {
             .ok()
             .and_then(|res| res.get("entries").and_then(Value::as_array).cloned())
             .unwrap_or_default();
-        let ambient: Option<AmbientBuddyState> = all_state_entries
+        let ambient_payload = all_state_entries
             .iter()
             .find(|entry| {
                 entry.get("service_id").and_then(Value::as_str) == Some(BUDDY_SERVICE_ID)
                     && entry.get("key").and_then(Value::as_str) == Some(STATE_KEY_AMBIENT)
             })
-            .and_then(|e| e.get("payload").cloned())
+            .and_then(|e| e.get("payload"))
+            .cloned();
+        let ambient_explicit_hearts = ambient_payload
+            .as_ref()
+            .and_then(|p| p.get("hearts"))
+            .and_then(Value::as_u64)
+            .map(|h| h.min(u64::from(HEARTS_MAX)) as u8);
+        let ambient: Option<AmbientBuddyState> = ambient_payload
             .and_then(|payload| serde_json::from_value(payload).ok());
 
         let mut snap = BuddyStudioSnapshot {
@@ -808,6 +870,9 @@ impl StudioControlTransport for OwodStudioClient {
                 snap.stats = parsed_stats;
             }
         }
+        if let Some(hearts) = status.get("hearts").and_then(Value::as_u64) {
+            snap.stats.hearts = hearts.min(u64::from(HEARTS_MAX)) as u8;
+        }
         if let Some(pack_idx) = status.get("pack_index") {
             if let Some(rev) = pack_idx.get("pack_rev").and_then(Value::as_u64) {
                 snap.pack_rev = rev;
@@ -827,6 +892,9 @@ impl StudioControlTransport for OwodStudioClient {
             snap.marker = amb.marker;
             snap.sleeping = amb.sleeping;
             snap.stats = amb.stats;
+            if let Some(h) = ambient_explicit_hearts {
+                snap.stats.hearts = h;
+            }
         }
 
         if let Some(arr) = list.get("buddies").and_then(Value::as_array) {
@@ -1169,6 +1237,28 @@ impl BuddyStudioViewModel {
                 || "Waiting for owod to reconnect…".to_owned(),
                 |err| format!("Waiting for owod to reconnect: {err}"),
             ),
+        }
+    }
+
+    #[must_use]
+    pub fn hearts(&self) -> u8 {
+        self.snapshot.stats.hearts.min(HEARTS_MAX)
+    }
+
+    /// Compact non-numeric Buddy status line (zero `Happiness`/`Energy`/`Focus XP` clutter).
+    #[must_use]
+    pub fn buddy_status_line(&self) -> String {
+        match self.connection_state {
+            StudioConnectionState::Connected => format!(
+                "Brain: {}  ·  Click hearts to fill ({}/{})",
+                self.snapshot.brain.as_str(),
+                self.hearts(),
+                HEARTS_MAX
+            ),
+            StudioConnectionState::Connecting => "Connecting to owod for buddy status…".to_owned(),
+            StudioConnectionState::Disconnected => {
+                "Status unavailable while disconnected from owod.".to_owned()
+            }
         }
     }
 

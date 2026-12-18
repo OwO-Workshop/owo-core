@@ -14,7 +14,9 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, pa
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use crate::care::{HAPPINESS_MAX, HAPPINESS_MIN, ENERGY_MAX, ENERGY_MIN, TamagotchiStats};
+use crate::care::{
+    hearts_from_happiness, ENERGY_MAX, ENERGY_MIN, HAPPINESS_MAX, HAPPINESS_MIN, TamagotchiStats,
+};
 use crate::error::BuddyError;
 
 /// Canonical filename for the Buddy private SQLite store under `~/.owo/buddy/`.
@@ -1028,11 +1030,13 @@ impl BuddyDb {
             Some((id, label, happiness, energy, focus_xp, gear_json, updated_ts)) => {
                 let equipped_gear: BTreeMap<String, String> = serde_json::from_str(&gear_json)
                     .map_err(|err| BuddyError::json("parse equipped_gear_json", err))?;
+                let clamped_happiness =
+                    happiness.clamp(i64::from(HAPPINESS_MIN), i64::from(HAPPINESS_MAX)) as u8;
                 let stats = TamagotchiStats {
-                    happiness: happiness.clamp(i64::from(HAPPINESS_MIN), i64::from(HAPPINESS_MAX))
-                        as u8,
+                    happiness: clamped_happiness,
                     energy: energy.clamp(i64::from(ENERGY_MIN), i64::from(ENERGY_MAX)) as u8,
                     focus_xp: u64::try_from(focus_xp.max(0)).unwrap_or(0),
+                    hearts: hearts_from_happiness(clamped_happiness),
                 };
                 Ok(Some(BuddyProfileRow {
                     buddy_id: id,

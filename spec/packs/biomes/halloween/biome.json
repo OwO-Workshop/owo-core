@@ -167,7 +167,12 @@
           ],
           "silk_color": "#e2e8f0"
         }
-      ]
+      ],
+      "hearts": {
+        "filled_asset": "assets/heart_filled.png",
+        "empty_asset": "assets/heart_empty.png",
+        "glow_color": "#fb923c8a"
+      }
     },
     "hallway_sconces": {
       "color": "#fb923c",

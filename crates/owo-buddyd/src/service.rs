@@ -166,6 +166,8 @@ pub struct AmbientBuddyState {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_latency_ms: Option<u64>,
     pub stats: TamagotchiStats,
+    #[serde(default)]
+    pub hearts: u8,
     pub sleeping: bool,
     pub audio_muted: bool,
     pub hw_display_active: bool,
@@ -220,6 +222,8 @@ pub struct BuddyStatusResult {
     pub rejected_cycles: u64,
     pub pack_index: PackIndexSummary,
     pub stats: TamagotchiStats,
+    #[serde(default)]
+    pub hearts: u8,
     pub audio: AudioStatus,
     pub hw: HwPushStatus,
     pub minigame: MiniGameStateProjection,
@@ -897,7 +901,10 @@ impl BuddyService {
                 let consumed_ms = whole_steps.saturating_mul(interval);
                 let delta = self.stats.tick_elapsed(consumed_ms, false, self.sleeping);
                 self.last_care_tick_ms = self.last_care_tick_ms.saturating_add(consumed_ms);
-                if delta.delta_happiness != 0 || delta.delta_energy != 0 {
+                if delta.delta_happiness != 0
+                    || delta.delta_energy != 0
+                    || delta.delta_hearts != 0
+                {
                     self.persist_profile()?;
                     effects.state_dirty = true;
                     ambient_visual_dirty = true;
@@ -1100,6 +1107,7 @@ impl BuddyService {
             fallback_reason: llm.fallback_reason.map(|s| s.chars().take(80).collect()),
             last_latency_ms: llm.last_latency_ms,
             stats: self.stats,
+            hearts: self.stats.hearts,
             sleeping: self.sleeping,
             audio_muted: self.audio.is_effectively_muted(),
             hw_display_active: self.hw.hw_display_active(),
@@ -1220,6 +1228,7 @@ impl BuddyService {
             rejected_cycles: self.brain.rejected_cycles(),
             pack_index: self.pack_index_summary(),
             stats: self.stats,
+            hearts: self.stats.hearts,
             audio: self.audio.status(),
             hw: self.hw.status(),
             minigame: self.minigame_state(),
@@ -1661,6 +1670,7 @@ impl BuddyService {
             })?;
 
         let now_ms = self.clock.now_ms();
+        let delta = self.stats.apply_action(care_action);
         match care_action {
             CareAction::Nap => {
                 if !self.sleeping {
@@ -1678,10 +1688,18 @@ impl BuddyService {
                     self.last_care_tick_ms = now_ms;
                 }
                 self.sleeping = false;
-                self.pose = "cozy".to_owned();
+                self.pose = if delta.already_full {
+                    "excited".to_owned()
+                } else {
+                    "cozy".to_owned()
+                };
                 self.animation = self.resolve_animation_slug("waving");
                 self.quip = Some("wide awake!".to_owned());
-                self.marker = None;
+                self.marker = if delta.already_full {
+                    Some("sparkle".to_owned())
+                } else {
+                    None
+                };
                 self.transient_pose_until_ms =
                     Some(now_ms.saturating_add(TRANSIENT_POSE_DURATION_MS));
             }
@@ -1690,10 +1708,18 @@ impl BuddyService {
                     self.last_care_tick_ms = now_ms;
                 }
                 self.sleeping = false;
-                self.pose = "happy".to_owned();
+                self.pose = if delta.already_full {
+                    "excited".to_owned()
+                } else {
+                    "happy".to_owned()
+                };
                 self.animation = self.resolve_animation_slug("waving");
                 self.quip = Some("*purr* thanks!".to_owned());
-                self.marker = Some("heart".to_owned());
+                self.marker = Some(if delta.already_full {
+                    "sparkle".to_owned()
+                } else {
+                    "heart".to_owned()
+                });
                 self.transient_pose_until_ms =
                     Some(now_ms.saturating_add(TRANSIENT_POSE_DURATION_MS));
             }
@@ -1702,10 +1728,18 @@ impl BuddyService {
                     self.last_care_tick_ms = now_ms;
                 }
                 self.sleeping = false;
-                self.pose = "reacting".to_owned();
+                self.pose = if delta.already_full {
+                    "excited".to_owned()
+                } else {
+                    "reacting".to_owned()
+                };
                 self.animation = self.resolve_animation_slug("waving");
                 self.quip = Some("fed +15 energy!".to_owned());
-                self.marker = Some("snack".to_owned());
+                self.marker = Some(if delta.already_full {
+                    "sparkle".to_owned()
+                } else {
+                    "snack".to_owned()
+                });
                 self.transient_pose_until_ms =
                     Some(now_ms.saturating_add(TRANSIENT_POSE_DURATION_MS));
             }
@@ -1726,7 +1760,6 @@ impl BuddyService {
         self.ambient_frame_idx = 0;
         self.last_ambient_draw_ms = now_ms;
 
-        let delta = self.stats.apply_action(care_action);
         self.persist_profile()?;
         if let Some(ref db) = self.db {
             let _ = db.append_ledger(&NewLedgerEntry {
@@ -1782,9 +1815,28 @@ impl BuddyService {
         let transition: Option<PropTransition> = fsm.handle_event(event, now_ms);
         let snapshot = fsm.snapshot();
 
-        let mut effects = BuddyEffects::default();
+        // Interacting with a biome prop fills Buddy's hearts (+1, clamped at HEARTS_MAX).
+        let heart_delta = self.stats.fill_heart(0, 1);
+        self.persist_profile()?;
+        let mut effects = BuddyEffects {
+            state_dirty: true,
+            ..BuddyEffects::default()
+        };
+        if !self.sleeping {
+            if heart_delta.already_full {
+                self.pose = "excited".to_owned();
+                self.animation = self.resolve_animation_slug("waving");
+                self.marker = Some("sparkle".to_owned());
+                self.transient_pose_until_ms =
+                    Some(now_ms.saturating_add(TRANSIENT_POSE_DURATION_MS));
+            } else {
+                self.pose = "happy".to_owned();
+                self.marker = Some("heart".to_owned());
+                self.transient_pose_until_ms =
+                    Some(now_ms.saturating_add(TRANSIENT_POSE_DURATION_MS));
+            }
+        }
         if let Some(ref tr) = transition {
-            effects.state_dirty = true;
             if let Some(ref cue) = tr.audio_cue {
                 if let Some(cmd) = self
                     .audio
@@ -1793,6 +1845,9 @@ impl BuddyService {
                     effects.audio_cmds.push(cmd);
                 }
             }
+        }
+        if self.active_minigame.is_none() {
+            self.ensure_ambient_lease_and_push(&mut effects)?;
         }
 
         let mut result = Map::new();
@@ -1806,6 +1861,12 @@ impl BuddyService {
             "snapshot".into(),
             serde_json::to_value(&snapshot)
                 .map_err(|err| BuddyError::json("serialize prop snapshot", err))?,
+        );
+        result.insert("hearts".into(), Value::from(self.stats.hearts));
+        result.insert(
+            "stats".into(),
+            serde_json::to_value(self.stats)
+                .map_err(|err| BuddyError::json("serialize buddy stats", err))?,
         );
         Ok(BuddyActionOutcome { result, effects })
     }

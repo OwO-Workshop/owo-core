@@ -1238,6 +1238,20 @@ fn validate_habitat_diorama(diorama: &HabitatDioramaSpec, strict: bool) -> Resul
     }
     parse_color("rooms.habitat_diorama.accent_color", &diorama.accent_color)?;
     parse_color("rooms.habitat_diorama.sub_color", &diorama.sub_color)?;
+    if let Some(hearts) = &diorama.hearts {
+        check_no_extra("rooms.habitat_diorama.hearts", &hearts.extra, strict)?;
+        validate_png_rel_path(
+            "rooms.habitat_diorama.hearts.filled_asset",
+            &hearts.filled_asset,
+        )?;
+        validate_png_rel_path(
+            "rooms.habitat_diorama.hearts.empty_asset",
+            &hearts.empty_asset,
+        )?;
+        if let Some(glow) = &hearts.glow_color {
+            parse_color("rooms.habitat_diorama.hearts.glow_color", glow)?;
+        }
+    }
     if diorama.extras.len() > 8 {
         return Err(PackError::SchemaViolation {
             field: "rooms.habitat_diorama.extras".to_owned(),

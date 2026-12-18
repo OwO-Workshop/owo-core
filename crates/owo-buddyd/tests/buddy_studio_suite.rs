@@ -925,6 +925,19 @@ fn studio_biome_palette_filter_one_click_toggle_fleet_health_and_switch_to_borin
     assert!(vm.quit_requested);
     assert_eq!(transport.read_display_mode()?.as_deref(), Some("boring"));
 
+    // 6. Ticket #393: Buddy Studio uses 3 biome-styled hearts with zero Happiness/Energy/Focus XP.
+    let status_line = vm.buddy_status_line();
+    assert!(!status_line.contains("Happiness"));
+    assert!(!status_line.contains("Energy"));
+    assert!(!status_line.contains("Focus XP"));
+    let (w, h, filled_rgba) =
+        owo_buddyd::studio::render_studio_heart_rgba("space", true, 2);
+    let (ew, eh, empty_rgba) =
+        owo_buddyd::studio::render_studio_heart_rgba("space", false, 2);
+    assert_eq!((w, h), (18, 16));
+    assert_eq!((ew, eh), (18, 16));
+    assert_ne!(filled_rgba, empty_rgba);
+
     server.stop();
     Ok(())
 }

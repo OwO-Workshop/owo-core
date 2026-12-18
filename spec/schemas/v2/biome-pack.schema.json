@@ -768,6 +768,16 @@
         }
       ]
     },
+    "habitatHearts": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["filled_asset", "empty_asset"],
+      "properties": {
+        "filled_asset": { "$ref": "#/$defs/safePngRelPath" },
+        "empty_asset": { "$ref": "#/$defs/safePngRelPath" },
+        "glow_color": { "$ref": "#/$defs/colorValue" }
+      }
+    },
     "habitatDiorama": {
       "type": "object",
       "additionalProperties": false,
@@ -791,6 +801,7 @@
         "prop_right_period_ms": { "type": "integer", "minimum": 50, "maximum": 60000 },
         "accent_color": { "$ref": "#/$defs/colorValue" },
         "sub_color": { "$ref": "#/$defs/colorValue" },
+        "hearts": { "$ref": "#/$defs/habitatHearts" },
         "extras": {
           "type": "array",
           "maxItems": 8,

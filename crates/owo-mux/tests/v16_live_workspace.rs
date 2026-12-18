@@ -5660,11 +5660,29 @@ fn ticket_212_buddy_ambient_projects_quips_ttl_markers_sleeping_stats_and_brain_
         "habitat must render live sleeping/marker badge"
     );
     assert!(
-        scene
+        !scene
             .texts
             .iter()
-            .any(|t| t.id == "habitat_ambient_stats_txt" && t.text.contains("94") && t.text.contains("99")),
-        "habitat must render compact live stats readout"
+            .any(|t| t.id == "habitat_ambient_stats_txt" || t.text.contains("XP:")),
+        "habitat must remove legacy H:/E:/XP: stats pill (#393)"
+    );
+    let habitat_hearts: Vec<_> = scene
+        .sprites
+        .iter()
+        .filter(|s| s.id.starts_with("habitat_heart_"))
+        .collect();
+    assert_eq!(
+        habitat_hearts.len(),
+        3,
+        "habitat must render 3 biome-styled Minecraft hearts"
+    );
+    assert_eq!(
+        habitat_hearts
+            .iter()
+            .filter(|s| s.id.ends_with("_filled"))
+            .count(),
+        3,
+        "happiness=94 should map cleanly to 3/3 filled hearts"
     );
 
     // 4. Buddy Picker & Settings render live brain readiness: LOCAL_LLM · FALLBACK, LOCAL_LLM · METAL, CODE · 0 MB, OFF.
@@ -5691,11 +5709,27 @@ fn ticket_212_buddy_ambient_projects_quips_ttl_markers_sleeping_stats_and_brain_
         "Buddy Picker must show LOCAL_LLM · FALLBACK when fallback_reason/model_loaded=false"
     );
     assert!(
-        picker_fallback
+        !picker_fallback
             .texts
             .iter()
-            .any(|t| t.id == "buddy_stats_txt" && t.text.contains("94") && t.text.contains("42")),
-        "Buddy Picker must show live Tamagotchi stats"
+            .any(|t| t.id == "buddy_stats_txt" || t.text.contains("XP:")),
+        "Buddy Picker must remove legacy H:/E:/XP: stats pill (#393)"
+    );
+    let picker_hearts: Vec<_> = picker_fallback
+        .sprites
+        .iter()
+        .filter(|s| s.id.starts_with("buddy_picker_heart_"))
+        .collect();
+    assert_eq!(
+        picker_hearts.len(),
+        3,
+        "Buddy Picker must render 3 biome-styled Minecraft hearts"
+    );
+    assert!(
+        picker_hearts
+            .iter()
+            .all(|s| s.z_layer == owo_mux::render_target::Z_MODAL + 1),
+        "Buddy Picker hearts must render at Z_MODAL + 1"
     );
 
     // Switch back to Metal-loaded local_llm -> LOCAL_LLM · METAL.
@@ -6227,7 +6261,7 @@ fn ticket_212_real_buddy_rpcs_select_equip_care_animate_dispatch_over_owod() -> 
                     y: 0.0,
                     button: Some("left".into()),
                     count: 1,
-                    target_id: Some("buddy_care_feed".into()),
+                    target_id: Some("buddy_picker_hearts".into()),
                 },
                 InjectEvent::PointerClick {
                     x: 0.0,
@@ -6270,11 +6304,13 @@ fn ticket_212_real_buddy_rpcs_select_equip_care_animate_dispatch_over_owod() -> 
             && args.get("gear_id").and_then(Value::as_str) == Some("crown")),
         "equipping hat in Buddy Picker must dispatch buddy.equip"
     );
+    let pet_calls = calls
+        .iter()
+        .filter(|(a, args)| a == "care" && args.get("action").and_then(Value::as_str) == Some("pet"))
+        .count();
     assert!(
-        calls
-            .iter()
-            .any(|(a, args)| a == "care" && args.get("action").and_then(Value::as_str) == Some("feed")),
-        "clicking buddy_care_feed must dispatch buddy.care feed"
+        pet_calls >= 2,
+        "clicking habitat_bubble and buddy_picker_hearts must both dispatch buddy.care pet (got {pet_calls})"
     );
     assert!(
         calls.iter().any(|(a, args)| a == "animate"
@@ -8372,5 +8408,213 @@ fn issue_391_session_switch_clears_ctx_blocks_unscoped_stats_and_ptyd_downgrade(
         "Layer B None after LAYER_A_CTX_FRESH_MS must clear stale ctx_pct once footer is gone"
     );
 
+    Ok(())
+}
+
+#[test]
+fn ticket_393_biome_minecraft_hearts_all_10_biomes_click_fill_and_boring_isolation() -> TestResult {
+    let clock = ManualClock::new(10_000);
+    let mut rt = MuxRuntime::new(
+        clock.clone(),
+        MetalOffscreenTarget::new()?,
+        MockAudioBackend::new(),
+        true,
+    )?;
+    common::load_shipped_packs_into_shell(rt.shell_mut());
+    rt.shell_mut().set_display_mode(owo_mux::DisplayMode::Fun);
+    rt.shell_mut().set_buddy_enabled(true);
+
+    // 1. All 10 shipped Fun biomes load bespoke 9x8 heart assets and render 3 distinct biome hearts.
+    let mut distinct_filled_pixels = std::collections::BTreeSet::new();
+    for biome_id in common::SHIPPED_BIOME_IDS {
+        assert!(
+            owo_mux::biome_art::biome_has_custom_hearts(biome_id),
+            "shipped biome '{biome_id}' must load custom heart_filled.png & heart_empty.png"
+        );
+        assert!(
+            rt.shell_mut().select_fun_biome(biome_id),
+            "should select fun biome '{biome_id}'"
+        );
+        let ambient = json!({
+            "active_buddy_id": "pincer",
+            "hearts": 2,
+            "stats": { "happiness": 80, "energy": 80, "focus_xp": 0, "hearts": 2 },
+            "sleeping": false
+        });
+        rt.apply_state_delta(Some("buddy"), "buddy.ambient", false, ambient.as_object());
+        let (scene, hit_rects) = rt.build_scene(DEFAULT_CAPTURE_WIDTH, DEFAULT_CAPTURE_HEIGHT, 1.0)?;
+        let hearts: Vec<_> = scene
+            .sprites
+            .iter()
+            .filter(|s| s.id.starts_with("habitat_heart_"))
+            .collect();
+        assert_eq!(hearts.len(), 3, "biome '{biome_id}' must render 3 hearts");
+        assert_eq!(
+            hearts.iter().filter(|s| s.id.ends_with("_filled")).count(),
+            2
+        );
+        assert_eq!(
+            hearts.iter().filter(|s| s.id.ends_with("_empty")).count(),
+            1
+        );
+        assert!(
+            hearts.iter().all(|s| s.tex_w == 9 && s.tex_h == 8),
+            "biome '{biome_id}' hearts must use crisp 9x8 RGBA assets"
+        );
+        assert!(
+            !hit_rects.iter().any(|r| r.id == "habitat_hearts"),
+            "biome '{biome_id}' must filter Fun-only habitat_hearts out of canonical_rects"
+        );
+        assert!(
+            !scene
+                .texts
+                .iter()
+                .any(|t| t.id == "habitat_ambient_stats_txt" || t.text.contains("XP:")),
+            "biome '{biome_id}' must not render legacy H:/E:/XP: stats text"
+        );
+        distinct_filled_pixels.insert(hearts[0].rgba_pixels.as_ref().clone());
+    }
+    assert_eq!(
+        distinct_filled_pixels.len(),
+        common::SHIPPED_BIOME_IDS.len(),
+        "each of the 10 Fun biomes must have its own distinct heart pixel art"
+    );
+
+    // 2. Fallback procedural PixelCanvas heart works when a custom biome omits `hearts`,
+    //    and reduce_motion suppresses filled heart glows.
+    assert!(rt.shell_mut().select_fun_biome("ancient-temple"));
+    let mut fallback_scene = owo_mux::render_target::RenderScene::new(
+        268,
+        92,
+        1.0,
+        owo_mux::render_target::ColorRgba::rgb(0x14, 0x10, 0x0d),
+        "custom-test",
+        owo_mux::DisplayMode::Fun,
+    );
+    let _ = owo_mux::biome_art::append_habitat_hearts(
+        &mut fallback_scene,
+        "unloaded-custom-biome",
+        "fallback_heart",
+        owo_mux::render_target::Rect::new(0.0, 0.0, 268.0, 92.0),
+        2,
+        owo_mux::render_target::ColorRgba::rgb(0xff, 0x9f, 0x1c),
+        owo_mux::render_target::ColorRgba::rgb(0x63, 0x4d, 0x39),
+        true,
+        owo_mux::render_target::Z_PANEL,
+    );
+    assert_eq!(
+        fallback_scene
+            .sprites
+            .iter()
+            .filter(|s| s.id.starts_with("fallback_heart_"))
+            .count(),
+        3
+    );
+    assert!(
+        fallback_scene.glows.is_empty(),
+        "reduce_motion must suppress heart glows"
+    );
+
+    // 3. Clicking habitat_hearts fills hearts (1 -> 2 -> 3) and triggers sparkle at 3 while
+    //    queueing BuddyShellAction::Care { action: "pet" }.
+    // Out-of-range JSON hearts (e.g. 256) must saturate to 3 rather than wrapping mod 256 to 0.
+    let ambient_overflow = json!({
+        "active_buddy_id": "pincer",
+        "hearts": 256,
+        "stats": { "happiness": 80, "energy": 80, "focus_xp": 0, "hearts": 256 },
+        "sleeping": false
+    });
+    rt.apply_state_delta(
+        Some("buddy"),
+        "buddy.ambient",
+        false,
+        ambient_overflow.as_object(),
+    );
+    assert_eq!(
+        rt.shell().left_rail().habitat().hearts(),
+        3,
+        "JSON hearts=256 must clamp to 3 without u8 wraparound"
+    );
+
+    let ambient_one = json!({
+        "active_buddy_id": "pincer",
+        "hearts": 1,
+        "stats": { "happiness": 60, "energy": 80, "focus_xp": 0, "hearts": 1 },
+        "sleeping": false
+    });
+    rt.apply_state_delta(Some("buddy"), "buddy.ambient", false, ambient_one.as_object());
+    assert_eq!(rt.shell().left_rail().habitat().hearts(), 1);
+
+    let click_hearts = InjectBatchParams {
+        surface: Some("mux".into()),
+        events: vec![InjectEvent::PointerClick {
+            x: 0.0,
+            y: 0.0,
+            button: Some("left".into()),
+            count: 1,
+            target_id: Some("habitat_hearts".into()),
+        }],
+        extra: Map::new(),
+    };
+    let _ = rt.inject(&click_hearts)?;
+    assert_eq!(rt.shell().left_rail().habitat().hearts(), 2);
+    let _ = rt.inject(&click_hearts)?;
+    assert_eq!(rt.shell().left_rail().habitat().hearts(), 3);
+    let _ = rt.inject(&click_hearts)?;
+    assert_eq!(rt.shell().left_rail().habitat().hearts(), 3);
+    assert_eq!(
+        rt.shell().left_rail().habitat().ambient().marker.as_deref(),
+        Some("sparkle")
+    );
+    let queued = rt.shell_mut().take_buddy_actions();
+    assert_eq!(queued.len(), 3);
+    assert!(queued.iter().all(|a| matches!(
+        a,
+        owo_mux::shell::BuddyShellAction::Care { action } if action == "pet"
+    )));
+
+    // 4. Boring mode renders zero hearts and produces bit-for-bit identical canonical_rects.
+    let cap_tmp = make_temp_dir("ticket-393-hearts-cap")?;
+    let fun_png = cap_tmp.join("fun.png");
+    let boring_png = cap_tmp.join("boring.png");
+    let fun_capture = rt.capture(&owo_ctl::CaptureRequest {
+        surface: Some("mux".into()),
+        out_path: Some(fun_png.to_string_lossy().into_owned()),
+        width: Some(DEFAULT_CAPTURE_WIDTH),
+        height: Some(DEFAULT_CAPTURE_HEIGHT),
+        scale: Some(1.0),
+        include_layout_rects: true,
+        host_id: None,
+        extra: Map::new(),
+    })?;
+    rt.shell_mut().set_display_mode(owo_mux::DisplayMode::Boring);
+    let (boring_scene, boring_hits) =
+        rt.build_scene(DEFAULT_CAPTURE_WIDTH, DEFAULT_CAPTURE_HEIGHT, 1.0)?;
+    assert!(
+        !boring_scene
+            .sprites
+            .iter()
+            .any(|s| s.id.starts_with("habitat_heart_")),
+        "Boring mode must render zero hearts"
+    );
+    assert!(
+        !boring_hits.iter().any(|r| r.id == "habitat_hearts"),
+        "Boring mode must emit zero habitat_hearts hit rects"
+    );
+    let boring_capture = rt.capture(&owo_ctl::CaptureRequest {
+        surface: Some("mux".into()),
+        out_path: Some(boring_png.to_string_lossy().into_owned()),
+        width: Some(DEFAULT_CAPTURE_WIDTH),
+        height: Some(DEFAULT_CAPTURE_HEIGHT),
+        scale: Some(1.0),
+        include_layout_rects: true,
+        host_id: None,
+        extra: Map::new(),
+    })?;
+    let _ = fs::remove_dir_all(&cap_tmp);
+    assert_eq!(
+        fun_capture.layout_rects, boring_capture.layout_rects,
+        "Fun and Boring canonical_rects must stay bit-for-bit identical after adding habitat_hearts"
+    );
     Ok(())
 }

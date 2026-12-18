@@ -34,6 +34,8 @@ use serde_json::{json, Value};
 
 #[path = "control_parity/artifacts.rs"]
 mod artifacts;
+#[path = "control_parity/buddy_care.rs"]
+mod buddy_care;
 #[path = "control_parity/hw_permissions.rs"]
 mod hw_permissions;
 
@@ -353,6 +355,8 @@ const CASES: &[Case] = &[
     ("updater.check", updater::check),
     ("mux.session_select", session_switch::replay),
     ("mux.caffeine", caffeine_parity),
+    ("buddy.care", buddy_care::replay),
+    ("buddy.prop_event", buddy_care::prop_event_replay),
     ("hw.inject", hw_inject_k1_parity),
     ("hw.request_permission", hw_permissions::replay),
     ("auth.workspace_status", workspace::status),
