@@ -9237,7 +9237,8 @@ fn run_owod_mux_connected_session<T: MuxRenderTarget, C: Clock, B: AudioOutputBa
                 } else if method == "log.record" {
                     if let Ok(mut guard) = runtime.lock() {
                         guard.ingest_log_record(&params);
-                        if guard.shell().monitor_wire().mode() == MonitorOverlay::WireInspector {
+                        let mw = guard.shell().monitor_wire();
+                        if mw.mode() == MonitorOverlay::WireInspector && !mw.wire_paused() {
                             guard.notify_host_wake();
                         }
                     }
@@ -9374,7 +9375,8 @@ fn run_owod_mux_connected_session<T: MuxRenderTarget, C: Clock, B: AudioOutputBa
                                 wire_bytes,
                                 event_payload,
                             );
-                            if guard.shell().monitor_wire().mode() == MonitorOverlay::WireInspector {
+                            let mw = guard.shell().monitor_wire();
+                            if mw.mode() == MonitorOverlay::WireInspector && !mw.wire_paused() {
                                 guard.notify_host_wake();
                             }
                             guard.apply_event(topic, p)
@@ -9470,7 +9472,8 @@ fn run_owod_mux_connected_session<T: MuxRenderTarget, C: Clock, B: AudioOutputBa
                         entry.req_bytes.saturating_add(resp_bytes),
                         payload_val,
                     );
-                    if guard.shell().monitor_wire().mode() == MonitorOverlay::WireInspector {
+                    let mw = guard.shell().monitor_wire();
+                    if mw.mode() == MonitorOverlay::WireInspector && !mw.wire_paused() {
                         guard.notify_host_wake();
                     }
                 }
@@ -10366,7 +10369,8 @@ fn run_owod_mux_connected_session<T: MuxRenderTarget, C: Clock, B: AudioOutputBa
                         entry.req_bytes.saturating_add(err_bytes),
                         err_payload,
                     );
-                    if guard.shell().monitor_wire().mode() == MonitorOverlay::WireInspector {
+                    let mw = guard.shell().monitor_wire();
+                    if mw.mode() == MonitorOverlay::WireInspector && !mw.wire_paused() {
                         guard.notify_host_wake();
                     }
                 }

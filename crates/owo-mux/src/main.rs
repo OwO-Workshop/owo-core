@@ -285,6 +285,7 @@ mod macos_window {
     use owo_mux::live_data::BinaryWatch;
     use owo_mux::metal_renderer::{MetalSceneRenderer, MTL_PIXEL_FORMAT_BGRA8_UNORM};
     use owo_mux::monitor_wire::MuxFrameStats;
+    use owo_mux::MonitorOverlay;
     use owo_mux::render_target::{
         MuxRenderTarget, Rect, RenderError, RenderScene, RenderedFrame, DEFAULT_CAPTURE_HEIGHT,
         DEFAULT_CAPTURE_WIDTH,
@@ -3519,6 +3520,12 @@ mod macos_window {
                             ui.sched.pending_resize = Some((cols, rows, Instant::now()));
                             if ui.sched.live_resizing {
                                 let scale = ui.surface.backing_scale();
+                                if rt.shell().monitor_wire().mode() == MonitorOverlay::WireInspector
+                                {
+                                    rt.shell_mut().monitor_wire_mut().set_mux_frame_stats(
+                                        ui.surface.current_mux_frame_stats(ui.display_hz),
+                                    );
+                                }
                                 match rt.build_scene(w, h, scale) {
                                     Ok((scene, _rects)) => Some(scene),
                                     Err(err) => {
@@ -3764,9 +3771,12 @@ mod macos_window {
                             let action = rt.pacer_mut().poll_frame(now_ns, demand);
                             if matches!(action, FrameAction::RenderNow { .. }) {
                                 let scale = ui.surface.backing_scale();
-                                rt.shell_mut()
-                                    .monitor_wire_mut()
-                                    .set_mux_frame_stats(ui.surface.current_mux_frame_stats(ui.display_hz));
+                                if rt.shell().monitor_wire().mode() == MonitorOverlay::WireInspector
+                                {
+                                    rt.shell_mut().monitor_wire_mut().set_mux_frame_stats(
+                                        ui.surface.current_mux_frame_stats(ui.display_hz),
+                                    );
+                                }
                                 match rt.build_scene(w, h, scale) {
                                     Ok((scene, _rects)) => Some((scene, fast_motion)),
                                     Err(err) => {

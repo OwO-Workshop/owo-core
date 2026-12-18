@@ -45,11 +45,11 @@ pub const PULSE_TRAVEL_MS: u64 = 480;
 /// Duration of the tile and trace error flash on `ResErr` / error-status frames.
 pub const ERROR_FLASH_MS: u64 = 900;
 
-/// Duration a spoke trace stays accented after its most recent frame.
-pub const NODE_ACTIVE_MS: u64 = 900;
-
 /// Sliding window in milliseconds used to compute hub frames-per-second rate.
 pub const RATE_WINDOW_MS: u64 = 2_000;
+
+/// Minimum modal body width required to render planar hub-and-spoke tiles without overlap.
+pub const CONSTELLATION_MIN_BODY_W: f64 = 320.0;
 
 /// Maximum simultaneous animated pulses retained to bound per-frame draw cost.
 pub const MAX_ACTIVE_PULSES: usize = 32;
@@ -143,10 +143,10 @@ impl MuxFrameStats {
     }
 
     /// Figma-First threshold color: `t.ok` (`>= 55`), `t.warn` (`30..55`), `t.err` (`< 30`),
-    /// `t.muted` when parked/idle.
+    /// `t.muted` when parked/idle. Compares rounded FPS to match displayed label (`fps_overlay.rs`).
     #[must_use]
     pub fn color(&self, tokens: &PaletteTokens) -> ColorRgba {
-        match self.active_fps() {
+        match self.active_fps().map(|f| f.round().clamp(1.0, 999.0)) {
             Some(fps) if fps >= 55.0 => tokens.ok,
             Some(fps) if fps >= 30.0 => tokens.warn,
             Some(_) => tokens.err,
@@ -173,10 +173,11 @@ impl VerbFamily {
         let lower = method.trim().to_ascii_lowercase();
         let payload_is_error = payload.as_object().is_some_and(|obj| {
             let has_err_obj = obj.get("error").is_some_and(|v| !v.is_null());
-            let bad_status = obj
-                .get("status")
-                .and_then(Value::as_str)
-                .is_some_and(|s| matches!(s.to_ascii_lowercase().as_str(), "error" | "err" | "failed"));
+            let bad_status = obj.get("status").and_then(Value::as_str).is_some_and(|s| {
+                s.eq_ignore_ascii_case("error")
+                    || s.eq_ignore_ascii_case("err")
+                    || s.eq_ignore_ascii_case("failed")
+            });
             let err_level = obj
                 .get("level")
                 .and_then(Value::as_str)
@@ -303,9 +304,7 @@ pub struct ConstellationNodeState {
     pub icon: PxIcon,
     pub last_verb: Option<VerbFamily>,
     pub last_direction: Option<PulseDirection>,
-    pub last_active_ms: Option<u64>,
     pub error_flash_until_ms: Option<u64>,
-    pub has_error: bool,
     pub frame_count: u64,
 }
 
@@ -345,7 +344,10 @@ fn resolve_endpoint(raw: &str) -> ResolvedEndpoint {
         }
         "speak" | "owo-speak" => ResolvedEndpoint::Spoke(6),
         "macros" | "owo-macros" => ResolvedEndpoint::Spoke(7),
-        other => ResolvedEndpoint::DynamicPeer(other.to_owned()),
+        other => {
+            let sid = other.strip_prefix("owo-").filter(|s| !s.is_empty()).unwrap_or(other);
+            ResolvedEndpoint::DynamicPeer(sid.to_owned())
+        }
     }
 }
 
@@ -358,9 +360,7 @@ fn canonical_nodes() -> [ConstellationNodeState; SPOKE_COUNT] {
             icon,
             last_verb: None,
             last_direction: None,
-            last_active_ms: None,
             error_flash_until_ms: None,
-            has_error: false,
             frame_count: 0,
         }
     })
@@ -374,9 +374,7 @@ fn canonical_nodes() -> [ConstellationNodeState; SPOKE_COUNT] {
 pub struct ConstellationState {
     nodes: [ConstellationNodeState; SPOKE_COUNT],
     hub_last_verb: Option<VerbFamily>,
-    hub_last_active_ms: Option<u64>,
     hub_error_flash_until_ms: Option<u64>,
-    hub_has_error: bool,
     hub_frame_count: u64,
     pulses: Vec<ConstellationPulse>,
     next_pulse_id: u64,
@@ -398,9 +396,7 @@ impl ConstellationState {
         Self {
             nodes: canonical_nodes(),
             hub_last_verb: None,
-            hub_last_active_ms: None,
             hub_error_flash_until_ms: None,
-            hub_has_error: false,
             hub_frame_count: 0,
             pulses: Vec::new(),
             next_pulse_id: 1,
@@ -495,7 +491,7 @@ impl ConstellationState {
 
     /// Reduces one [`WireFrame`] into the constellation at monotonic timestamp `now_ms`.
     pub fn step(&mut self, frame: &WireFrame, now_ms: u64, reduce_motion: bool) {
-        self.apply_frame(frame, now_ms, reduce_motion, !reduce_motion, None);
+        self.apply_frame(frame, now_ms, reduce_motion, true, !reduce_motion, None);
     }
 
     fn apply_frame(
@@ -503,6 +499,7 @@ impl ConstellationState {
         frame: &WireFrame,
         now_ms: u64,
         reduce_motion: bool,
+        is_live: bool,
         emit_pulses: bool,
         frozen_permille: Option<u16>,
     ) {
@@ -511,43 +508,41 @@ impl ConstellationState {
         let is_err = verb == VerbFamily::Error;
 
         self.hub_last_verb = Some(verb);
-        self.hub_last_active_ms = Some(now_ms);
         self.hub_frame_count = self.hub_frame_count.saturating_add(1);
-        if is_err {
-            self.hub_has_error = true;
-            if !reduce_motion {
+        if is_live {
+            if is_err && !reduce_motion {
                 self.hub_error_flash_until_ms = Some(now_ms.saturating_add(ERROR_FLASH_MS));
             }
+            self.recent_frame_ts.push_back(now_ms);
+            self.prune_rate_window(self.now_ms);
         }
-        self.recent_frame_ts.push_back(now_ms);
-        self.prune_rate_window(self.now_ms);
 
         let src_slot = self.resolve_or_assign_slot(&frame.src);
         let dst_slot = self.resolve_or_assign_slot(&frame.dst);
 
         match (src_slot, dst_slot) {
             (Some(s), None) => {
-                self.touch_node(s, verb, PulseDirection::Inbound, now_ms, reduce_motion);
+                self.touch_node(s, verb, PulseDirection::Inbound, now_ms, reduce_motion, is_live);
                 if emit_pulses {
                     self.push_pulse(s, verb, PulseDirection::Inbound, now_ms, frozen_permille);
                 }
             }
             (None, Some(d)) => {
-                self.touch_node(d, verb, PulseDirection::Outbound, now_ms, reduce_motion);
+                self.touch_node(d, verb, PulseDirection::Outbound, now_ms, reduce_motion, is_live);
                 if emit_pulses {
                     self.push_pulse(d, verb, PulseDirection::Outbound, now_ms, frozen_permille);
                 }
             }
             (Some(s), Some(d)) if s == d => {
-                self.touch_node(s, verb, PulseDirection::Inbound, now_ms, reduce_motion);
+                self.touch_node(s, verb, PulseDirection::Inbound, now_ms, reduce_motion, is_live);
                 if emit_pulses {
                     self.push_pulse(s, verb, PulseDirection::Inbound, now_ms, frozen_permille);
                 }
             }
             (Some(s), Some(d)) => {
                 // Planar hub-and-spoke: spoke-to-spoke traffic routes strictly through `owod`.
-                self.touch_node(s, verb, PulseDirection::Inbound, now_ms, reduce_motion);
-                self.touch_node(d, verb, PulseDirection::Outbound, now_ms, reduce_motion);
+                self.touch_node(s, verb, PulseDirection::Inbound, now_ms, reduce_motion, is_live);
+                self.touch_node(d, verb, PulseDirection::Outbound, now_ms, reduce_motion, is_live);
                 if emit_pulses {
                     self.push_pulse(s, verb, PulseDirection::Inbound, now_ms, frozen_permille);
                     self.push_pulse(d, verb, PulseDirection::Outbound, now_ms, frozen_permille);
@@ -560,22 +555,39 @@ impl ConstellationState {
     fn resolve_or_assign_slot(&mut self, raw: &str) -> Option<usize> {
         match resolve_endpoint(raw) {
             ResolvedEndpoint::Hub => None,
+            ResolvedEndpoint::Spoke(DYNAMIC_PEER_SLOT) => {
+                let slot = &mut self.nodes[DYNAMIC_PEER_SLOT];
+                if slot.service_id == "cli" {
+                    Some(DYNAMIC_PEER_SLOT)
+                } else if slot.frame_count == 0 {
+                    slot.service_id = "cli".to_owned();
+                    slot.display_name = "owo-cli".to_owned();
+                    slot.last_verb = None;
+                    slot.last_direction = None;
+                    slot.error_flash_until_ms = None;
+                    Some(DYNAMIC_PEER_SLOT)
+                } else {
+                    // Slot 3 is already actively occupied by a dynamic peer; route hub-only
+                    // rather than misattributing `owo-cli` frames to that peer.
+                    None
+                }
+            }
             ResolvedEndpoint::Spoke(idx) => Some(idx),
             ResolvedEndpoint::DynamicPeer(peer_id) => {
                 let slot = &mut self.nodes[DYNAMIC_PEER_SLOT];
-                // Adopt dynamic peer on the 4th left slot when `cli` is unused or already dynamic.
-                if (slot.service_id != "cli" || slot.frame_count == 0)
-                    && slot.service_id != peer_id
-                {
-                    let display = if peer_id.starts_with("owo-") {
-                        peer_id.clone()
-                    } else {
-                        format!("owo-{peer_id}")
-                    };
+                if slot.service_id == peer_id {
+                    Some(DYNAMIC_PEER_SLOT)
+                } else if slot.frame_count == 0 {
+                    slot.display_name = format!("owo-{peer_id}");
                     slot.service_id = peer_id;
-                    slot.display_name = display;
+                    slot.last_verb = None;
+                    slot.last_direction = None;
+                    slot.error_flash_until_ms = None;
+                    Some(DYNAMIC_PEER_SLOT)
+                } else {
+                    // Slot 3 is already occupied by `cli` or another dynamic peer; count on hub.
+                    None
                 }
-                Some(DYNAMIC_PEER_SLOT)
             }
         }
     }
@@ -587,21 +599,16 @@ impl ConstellationState {
         direction: PulseDirection,
         now_ms: u64,
         reduce_motion: bool,
+        is_live: bool,
     ) {
         let Some(node) = self.nodes.get_mut(slot_idx) else {
             return;
         };
         node.last_verb = Some(verb);
         node.last_direction = Some(direction);
-        node.last_active_ms = Some(now_ms);
         node.frame_count = node.frame_count.saturating_add(1);
-        if verb == VerbFamily::Error {
-            node.has_error = true;
-            if !reduce_motion {
-                node.error_flash_until_ms = Some(now_ms.saturating_add(ERROR_FLASH_MS));
-            }
-        } else {
-            node.has_error = false;
+        if is_live && verb == VerbFamily::Error && !reduce_motion {
+            node.error_flash_until_ms = Some(now_ms.saturating_add(ERROR_FLASH_MS));
         }
     }
 
@@ -642,8 +649,9 @@ impl ConstellationState {
     /// Returns `true` when animation is still in progress (`fast_motion`), or `false` when idle
     /// so `CVDisplayLink` can park at `0.0%` CPU.
     pub fn advance_to(&mut self, now_ms: u64, reduce_motion: bool) -> bool {
-        self.now_ms = now_ms;
-        self.prune_rate_window(now_ms);
+        self.now_ms = self.now_ms.max(now_ms);
+        let eff_now = self.now_ms;
+        self.prune_rate_window(eff_now);
         if reduce_motion {
             self.pulses.clear();
             self.hub_error_flash_until_ms = None;
@@ -652,29 +660,29 @@ impl ConstellationState {
             }
             return false;
         }
-        self.pulses.retain(|p| !p.is_expired(now_ms));
+        self.pulses.retain(|p| !p.is_expired(eff_now));
         if self
             .hub_error_flash_until_ms
-            .is_some_and(|until| now_ms >= until)
+            .is_some_and(|until| eff_now >= until)
         {
             self.hub_error_flash_until_ms = None;
         }
         for node in &mut self.nodes {
             if node
                 .error_flash_until_ms
-                .is_some_and(|until| now_ms >= until)
+                .is_some_and(|until| eff_now >= until)
             {
                 node.error_flash_until_ms = None;
             }
         }
-        self.has_active_motion(now_ms, reduce_motion)
+        self.has_active_motion(eff_now, reduce_motion)
     }
 
     /// Deterministically synchronizes the constellation with `wire_frames` up to `replay_seq`.
     ///
-    /// When `replay_seq` is `Some(cutoff)`, replays frames `<= cutoff` and freezes the cutoff
-    /// frame's packet at trace midpoint (`50%`) without requesting continuous animation frames.
-    /// When `replay_seq` is `None`, restores cumulative live counts with zero synthetic pulses.
+    /// Historical replay never fabricates `frames_per_sec()` samples or resurrects expired error
+    /// flashes, keeping `has_active_motion == false` (`0.0%` idle CPU). When `replay_seq` is
+    /// `Some(cutoff)`, freezes the cutoff frame's packet at trace midpoint (`50%`).
     pub fn sync_to_replay(
         &mut self,
         frames: &[WireFrame],
@@ -682,44 +690,34 @@ impl ConstellationState {
         now_ms: u64,
         reduce_motion: bool,
     ) {
-        let mut next = Self::new();
-        next.now_ms = now_ms;
-        next.scrubbed_seq = replay_seq;
-
-        let visible: Vec<&WireFrame> = match replay_seq {
-            Some(cutoff) => frames.iter().filter(|f| f.seq <= cutoff).collect(),
-            None => frames.iter().collect(),
+        let preserved_rate = if replay_seq.is_none() {
+            std::mem::take(&mut self.recent_frame_ts)
+        } else {
+            VecDeque::new()
         };
-        let last_idx = visible.len().saturating_sub(1);
-        for (idx, frame) in visible.iter().enumerate() {
-            let is_scrub_tip = replay_seq.is_some() && idx == last_idx;
+        let mut next = Self::new();
+        next.now_ms = self.now_ms.max(now_ms);
+        next.scrubbed_seq = replay_seq;
+        next.recent_frame_ts = preserved_rate;
+        next.prune_rate_window(next.now_ms);
+
+        let tip_seq = replay_seq.and_then(|cutoff| {
+            frames
+                .iter()
+                .rev()
+                .find(|f| f.seq <= cutoff)
+                .map(|f| f.seq)
+        });
+        for frame in frames {
+            if replay_seq.is_some_and(|cutoff| frame.seq > cutoff) {
+                break;
+            }
+            let is_scrub_tip = tip_seq == Some(frame.seq);
             let emit_pulse = is_scrub_tip && !reduce_motion;
             let frozen = emit_pulse.then_some(500);
-            next.apply_frame(frame, now_ms, reduce_motion, emit_pulse, frozen);
+            next.apply_frame(frame, next.now_ms, reduce_motion, false, emit_pulse, frozen);
         }
         *self = next;
-    }
-
-    /// Compact state fingerprint for hit-rect / scene-cache invalidation.
-    #[must_use]
-    pub fn state_fingerprint(&self) -> u64 {
-        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-        let mut mix = |v: u64| {
-            h ^= v;
-            h = h.wrapping_mul(0x0000_0100_0000_01b3);
-        };
-        mix(self.hub_frame_count);
-        mix(self.pulses.len() as u64);
-        mix(self.scrubbed_seq.unwrap_or(u64::MAX));
-        if !self.pulses.is_empty() || self.hub_error_flash_until_ms.is_some() {
-            mix(self.now_ms);
-        }
-        for node in &self.nodes {
-            mix(node.frame_count);
-            mix(u64::from(node.has_error));
-            mix(u64::from(node.error_flash_until_ms.is_some()));
-        }
-        h
     }
 }
 
@@ -974,6 +972,9 @@ pub fn append_constellation_section(
     scene: &mut RenderScene,
     hit_rects: &mut Vec<LayoutRect>,
 ) -> Option<f64> {
+    if !params.bw.is_finite() || params.bw < CONSTELLATION_MIN_BODY_W {
+        return None;
+    }
     let section_h = constellation_section_height(params.viewport_h)?;
     let layout = compute_constellation_layout(params.bx, params.cy, params.bw, section_h);
     let t = &params.theme.tokens;
@@ -1101,12 +1102,18 @@ pub fn append_constellation_section(
     }
 
     // 2. Manhattan PCB traces + subtle node glows on Z_MODAL + 1.
-    let hub_flash = params.state.hub_error_flash_active(now_ms);
-    let hub_recent = params
-        .state
-        .hub_last_active_ms
-        .is_some_and(|ms| now_ms.saturating_sub(ms) < NODE_ACTIVE_MS);
-    if !params.reduce_motion && (hub_flash || hub_recent || !params.state.pulses().is_empty()) {
+    let mut active_pulse_mask: u8 = 0;
+    if !params.reduce_motion {
+        for pulse in params.state.pulses() {
+            if pulse.slot_idx < SPOKE_COUNT && !pulse.is_expired(now_ms) {
+                active_pulse_mask |= 1u8 << pulse.slot_idx;
+            }
+        }
+    }
+    let hub_flash = !params.reduce_motion && params.state.hub_error_flash_active(now_ms);
+    let hub_static_err =
+        params.reduce_motion && params.state.hub_last_verb() == Some(VerbFamily::Error);
+    if !params.reduce_motion && (hub_flash || active_pulse_mask != 0) {
         let glow_base = if hub_flash {
             t.err
         } else {
@@ -1129,27 +1136,22 @@ pub fn append_constellation_section(
         let trace = layout.traces[idx];
         let tile = layout.tile_rects[idx];
         let selected = is_node_filter_selected(node, params.wire_filter);
-        let err_flash = params.state.node_error_flash_active(idx, now_ms);
-        let has_pulse = params.state.pulses().iter().any(|p| p.slot_idx == idx);
-        let recent = node
-            .last_active_ms
-            .is_some_and(|ms| now_ms.saturating_sub(ms) < NODE_ACTIVE_MS);
+        let err_flash = !params.reduce_motion && params.state.node_error_flash_active(idx, now_ms);
+        let static_err = params.reduce_motion && node.last_verb == Some(VerbFamily::Error);
+        let has_pulse = (active_pulse_mask & (1u8 << idx)) != 0;
 
-        let trace_color = if err_flash || (params.reduce_motion && node.has_error) {
+        let trace_color = if err_flash || static_err {
             t.err
         } else if selected {
             t.accent
-        } else if params.reduce_motion {
+        } else if params.reduce_motion || has_pulse {
             node.last_verb
                 .map_or(t.border, |v| v.color(params.theme))
-        } else if has_pulse || recent {
-            node.last_verb
-                .map_or(t.accent, |v| v.color(params.theme))
         } else {
             t.border
         };
 
-        let trace_thickness = if params.reduce_motion || selected || err_flash || has_pulse || recent {
+        let trace_thickness = if params.reduce_motion || selected || err_flash || has_pulse {
             2.0
         } else {
             1.0
@@ -1201,19 +1203,15 @@ pub fn append_constellation_section(
     }
 
     // 3. Central `owod` Hub tile on Z_MODAL + 1.
-    let hub_health = resolve_node_health(
-        "owod",
-        params.snapshot,
-        hub_flash || (params.reduce_motion && params.state.hub_has_error),
-    );
-    let hub_border = if hub_flash || (params.reduce_motion && params.state.hub_has_error) {
+    let hub_health = resolve_node_health("owod", params.snapshot, hub_flash || hub_static_err);
+    let hub_border = if hub_flash || hub_static_err {
         t.err
     } else if filter_trim.is_empty() {
         t.accent
     } else {
         t.border_hi
     };
-    let hub_border_w = if hub_flash || filter_trim.is_empty() {
+    let hub_border_w = if hub_flash || hub_static_err || filter_trim.is_empty() {
         2.0
     } else {
         1.5
@@ -1307,19 +1305,16 @@ pub fn append_constellation_section(
     for (idx, node) in params.state.nodes().iter().enumerate() {
         let tile = layout.tile_rects[idx];
         let selected = is_node_filter_selected(node, params.wire_filter);
-        let err_flash = params.state.node_error_flash_active(idx, now_ms);
-        let static_err = params.reduce_motion && node.has_error;
-        let has_pulse = params.state.pulses().iter().any(|p| p.slot_idx == idx);
-        let recent = node
-            .last_active_ms
-            .is_some_and(|ms| now_ms.saturating_sub(ms) < NODE_ACTIVE_MS);
+        let err_flash = !params.reduce_motion && params.state.node_error_flash_active(idx, now_ms);
+        let static_err = params.reduce_motion && node.last_verb == Some(VerbFamily::Error);
+        let has_pulse = (active_pulse_mask & (1u8 << idx)) != 0;
         let health = resolve_node_health(&node.service_id, params.snapshot, err_flash || static_err);
 
         let (border_col, border_w) = if err_flash || static_err {
             (t.err, 2.0)
         } else if selected {
             (t.accent, 2.0)
-        } else if has_pulse || recent {
+        } else if has_pulse {
             let col = node
                 .last_verb
                 .map_or(t.accent, |v| v.color(params.theme));
@@ -1630,11 +1625,19 @@ mod tests {
         assert_eq!(state.pulses()[3].slot_idx, 4);
         assert_eq!(state.pulses()[3].direction, PulseDirection::Outbound);
 
-        // Unknown dynamic peer adopts slot 3 when `cli` is unused
-        let f4 = mk_frame(4, "updater", "owod", "log.record", json!({}));
+        // Unknown dynamic peer adopts slot 3 when `cli` is unused (normalizing leading `owo-`).
+        let f4 = mk_frame(4, "owo-updater", "owod", "log.record", json!({}));
         state.step(&f4, 1_150, false);
         assert_eq!(state.nodes()[3].service_id, "updater");
         assert_eq!(state.nodes()[3].display_name, "owo-updater");
+        assert_eq!(state.nodes()[3].frame_count, 1);
+
+        // Second unknown peer or late `cli` frame does not cross-contaminate slot 3's counters.
+        let f5 = mk_frame(5, "owo-stats", "owod", "service.call", json!({ "error": "boom" }));
+        state.step(&f5, 1_180, false);
+        assert_eq!(state.nodes()[3].service_id, "updater");
+        assert_eq!(state.nodes()[3].frame_count, 1);
+        assert_eq!(state.nodes()[3].last_verb, Some(VerbFamily::Log));
     }
 
     #[test]
@@ -1662,7 +1665,7 @@ mod tests {
     }
 
     #[test]
-    fn reduce_motion_emits_zero_moving_pulses_and_preserves_static_error_state() {
+    fn reduce_motion_emits_zero_moving_pulses_and_clears_static_error_on_healthy_frame() {
         let mut state = ConstellationState::new();
         let f = mk_frame(
             1,
@@ -1676,13 +1679,19 @@ mod tests {
         assert!(!state.has_active_motion(5_000, true));
         assert!(!state.advance_to(5_100, true));
         assert_eq!(state.nodes()[5].last_verb, Some(VerbFamily::Error));
-        assert!(state.nodes()[5].has_error);
+        assert_eq!(state.hub_last_verb(), Some(VerbFamily::Error));
+
+        // Subsequent healthy frame clears both node and hub error status under reduce_motion.
+        let ok = mk_frame(2, "owo-hw-broker", "owod", "log.record", json!({}));
+        state.step(&ok, 5_200, true);
+        assert_eq!(state.nodes()[5].last_verb, Some(VerbFamily::Log));
+        assert_eq!(state.hub_last_verb(), Some(VerbFamily::Log));
     }
 
     #[test]
-    fn replay_seq_sync_rebuilds_deterministically_up_to_cutoff() {
+    fn replay_seq_sync_rebuilds_deterministically_without_resurrecting_errors_or_rate() {
         let frames = vec![
-            mk_frame(101, "owo-mux", "owod", "config.get", json!({})),
+            mk_frame(101, "owo-mux", "owod", "service.call", json!({ "error": "old" })),
             mk_frame(102, "owo-ptyd", "owod", "stream.open", json!({})),
             mk_frame(103, "owo-speak", "owod", "log.record", json!({})),
         ];
@@ -1699,13 +1708,20 @@ mod tests {
         assert_eq!(state.pulses()[0].slot_idx, 1);
         assert!((state.pulses()[0].progress_at(9_500) - 0.5).abs() < 1e-6);
         assert!(!state.has_active_motion(9_500, false));
+        assert_eq!(state.frames_per_sec(), 0.0);
+        assert!(!state.hub_error_flash_active(9_000));
+        assert!(!state.node_error_flash_active(0, 9_000));
 
-        // Resume live restores all 3 frames with zero synthetic pulses.
+        // Resume live restores all 3 frames with zero synthetic pulses, zero forged rate,
+        // and zero resurrected historical error flashes.
         state.sync_to_replay(&frames, None, 9_600, false);
         assert_eq!(state.scrubbed_seq(), None);
         assert_eq!(state.hub_frame_count(), 3);
         assert_eq!(state.nodes()[6].frame_count, 1);
         assert!(state.pulses().is_empty());
+        assert_eq!(state.frames_per_sec(), 0.0);
+        assert!(!state.hub_error_flash_active(9_600));
+        assert!(!state.has_active_motion(9_600, false));
     }
 
     #[test]

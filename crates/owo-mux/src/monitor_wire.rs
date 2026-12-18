@@ -587,6 +587,10 @@ impl MonitorWireState {
             96,
             json!({ "transport": "SCM_RIGHTS 4KiB shm", "encrypt": false, "storage": "0600-sqlite" }),
         );
+        // Settle fixture seed counts without leaving stale t=0 pulses active.
+        state
+            .constellation
+            .sync_to_replay(&state.wire_frames, None, 0, false);
         state
     }
 
@@ -639,6 +643,26 @@ impl MonitorWireState {
     /// Updates the monotonic clock domain used when stepping constellation pulses and error flashes.
     pub fn set_constellation_clock_ms(&mut self, now_ms: u64) {
         self.constellation_clock_ms = self.constellation_clock_ms.max(now_ms);
+    }
+
+    /// Updates `reduce_motion` and immediately reconciles active or scrubbed constellation state.
+    pub fn set_reduce_motion(&mut self, reduce: bool) {
+        if self.reduce_motion == reduce {
+            return;
+        }
+        self.reduce_motion = reduce;
+        if self.replay_seq.is_some() {
+            self.constellation.sync_to_replay(
+                &self.wire_frames,
+                self.replay_seq,
+                self.constellation_clock_ms,
+                reduce,
+            );
+        } else if reduce {
+            let _ = self
+                .constellation
+                .advance_to(self.constellation_clock_ms, true);
+        }
     }
 
     /// Advances constellation pulses and error flashes to monotonic clock `now_ms`.
@@ -890,10 +914,12 @@ impl MonitorWireState {
         if self.wire_frames.len() > MAX_WIRE_FRAMES {
             let overflow = self.wire_frames.len() - MAX_WIRE_FRAMES;
             self.wire_frames.drain(0..overflow);
+            let mut replay_clamped = false;
             if let Some(first) = self.wire_frames.first().map(|f| f.seq) {
                 if let Some(ref mut rseq) = self.replay_seq {
                     if *rseq < first {
                         *rseq = first;
+                        replay_clamped = true;
                     }
                 }
                 if let Some(ref mut sseq) = self.selected_seq {
@@ -901,6 +927,14 @@ impl MonitorWireState {
                         *sseq = first;
                     }
                 }
+            }
+            if replay_clamped {
+                self.constellation.sync_to_replay(
+                    &self.wire_frames,
+                    self.replay_seq,
+                    self.constellation_clock_ms,
+                    self.reduce_motion,
+                );
             }
         }
         if self.replay_seq.is_none() {
@@ -2410,7 +2444,10 @@ impl MonitorWireState {
 
         let replay_reserve = 82.0;
         let scm_reserve = 38.0;
-        let stream_sec_h = (max_y - stream_y - replay_reserve - scm_reserve - 8.0).max(80.0);
+        let avail_below = (max_y - stream_y).max(80.0);
+        // On tight viewports (420..520px) preserve enough stream height so wire_list_box renders.
+        let min_stream_h = 132.0_f64.min(avail_below);
+        let stream_sec_h = (avail_below - replay_reserve - scm_reserve - 8.0).max(min_stream_h);
         let t = &sink.theme.tokens;
         sink.scene.push_quad(
             SceneQuad::new(

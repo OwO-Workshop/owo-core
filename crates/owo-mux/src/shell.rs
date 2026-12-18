@@ -1981,7 +1981,8 @@ impl BoringShell {
         let _ = self
             .settings
             .set_value("display.reduce_motion", json!(reduce), ts_ms);
-        self.monitor_wire.reduce_motion = reduce;
+        self.monitor_wire.set_constellation_clock_ms(ts_ms);
+        self.monitor_wire.set_reduce_motion(reduce);
         self.right_panel.reduce_motion = reduce;
     }
 
@@ -2215,7 +2216,7 @@ impl BoringShell {
         }
 
         let reduce = self.settings.reduce_motion();
-        self.monitor_wire.reduce_motion = reduce;
+        self.monitor_wire.set_reduce_motion(reduce);
         self.right_panel.reduce_motion = reduce;
 
         let brain = self.settings.buddy_brain().to_owned();
@@ -4109,7 +4110,8 @@ impl BoringShell {
             && self
                 .monitor_wire
                 .constellation()
-                .has_active_motion(self.monitor_wire.constellation().now_ms(), reduce);
+                .has_active_motion(self.monitor_wire.constellation().now_ms(), false);
+        self.monitor_wire.set_reduce_motion(reduce);
         let constellation_active = self.monitor_wire.tick_constellation(now_ms);
         if constellation_active || had_constellation_motion {
             self.anim_dirty = true;
@@ -4157,6 +4159,7 @@ impl BoringShell {
         if let Some(deadline) = self.pending_cmd_n_deadline {
             if now_ms >= deadline {
                 self.pending_cmd_n_deadline = None;
+                self.monitor_wire.set_constellation_clock_ms(now_ms);
                 let _ = self.spawn_quick_session(now_ms);
                 return true;
             }
@@ -10493,7 +10496,8 @@ impl BoringShell {
         let reduce = self.reduce_motion();
         let _ = self.expire_keycap_flash(now_ms);
         let _ = self.poll_active_hold_delete(now_ms);
-        self.monitor_wire.reduce_motion = reduce;
+        self.monitor_wire.set_reduce_motion(reduce);
+        let _ = self.monitor_wire.tick_constellation(now_ms);
         self.right_panel.reduce_motion = reduce;
         self.right_panel.speak_buddy_id = self.left_rail.habitat().helper_buddy_id().to_owned();
         let (hab_pose, _) =
@@ -10966,9 +10970,12 @@ impl BoringShell {
         self.hold_delete_triggered = false;
         self.last_viewport = (logical_width, logical_height);
         self.last_shell_now_ms = self.last_shell_now_ms.max(clock.now_ms());
+        self.monitor_wire
+            .set_constellation_clock_ms(self.last_shell_now_ms);
 
         let mut dispatched = Vec::with_capacity(batch.events.len());
         for event in &batch.events {
+            self.monitor_wire.set_constellation_clock_ms(clock.now_ms());
             let grid_before = self.terminal_grid_for_current_state(logical_width, logical_height);
             let outcome = if event_needs_hit_rects(event) {
                 let fp = self.hit_rects_fingerprint(logical_width, logical_height);

@@ -19,14 +19,16 @@ use owo_ctl::{Clock, InjectBatchParams, InjectEvent, LayoutRect, UptimeClock};
 use owo_mux::audio_queue::MockAudioBackend;
 use owo_mux::headless::encode_rgba_png;
 use owo_mux::metal_renderer::MetalSceneRenderer;
-use owo_mux::monitor_wire::{MonitorWireState, MuxFrameStats};
+use owo_mux::monitor_wire::{MonitorWireState, MuxFrameStats, MAX_WIRE_FRAMES};
 use owo_mux::raster::SceneRasterTarget;
 use owo_mux::render_target::{
     MuxRenderTarget, DEFAULT_CAPTURE_HEIGHT, DEFAULT_CAPTURE_WIDTH, Z_MODAL,
 };
 use owo_mux::runtime_bridge::{run_owod_mux_loop, MuxRuntime};
 use owo_mux::shell::BoringShell;
-use owo_mux::wire_constellation::{Z_CONSTELLATION_BASE, Z_CONSTELLATION_PULSE};
+use owo_mux::wire_constellation::{
+    PULSE_TRAVEL_MS, Z_CONSTELLATION_BASE, Z_CONSTELLATION_PULSE,
+};
 use owo_mux::{DisplayMode, MonitorOverlay};
 use owod::hub::{HubConfig, HubServer, MicrokernelHub};
 use serde_json::{json, Map, Value};
@@ -826,10 +828,154 @@ fn wire_constellation_tier5_human_cli_mcp_parity_through_owod() -> TestResult {
         })();
 
         stop.store(true, Ordering::Release);
-        let _ = worker.join();
+        worker
+            .join()
+            .map_err(|_| "run_owod_mux_loop worker thread panicked")??;
         inner
     })();
 
     let _ = fs::remove_dir_all(&root);
     run
+}
+
+#[test]
+fn wire_constellation_step4_review_ratchet_regressions() -> TestResult {
+    // 1. Non-error frame settles completely on the exact frame tick_animations parks (no frozen glow/2px trace).
+    let clock = SimClock::new(20_000);
+    let mut shell = BoringShell::with_v16_live_workspace(None, None);
+    let _ = shell.inject_batch_in_viewport(&batch(open_wire_cmd_m_double()), &clock, 1440, 900)?;
+    let _ = shell.inject_batch_in_viewport(
+        &batch(vec![InjectEvent::AdvanceMs { ms: 500 }]),
+        &clock,
+        1440,
+        900,
+    )?;
+    let t0 = clock.now_ms();
+    shell.monitor_wire_mut().set_constellation_clock_ms(t0);
+    shell.monitor_wire_mut().record_wire_frame(
+        t0,
+        "owo-ptyd",
+        "owod",
+        "stream.open",
+        90,
+        120,
+        json!({}),
+    );
+    assert!(shell.tick_animations(t0 + 100));
+    assert!(!shell.tick_animations(t0 + PULSE_TRAVEL_MS));
+    let (settled_scene, _) = shell.build_scene(1440, 900, 1.0, t0 + PULSE_TRAVEL_MS)?;
+    assert!(!settled_scene
+        .glows
+        .iter()
+        .any(|g| g.id.starts_with("wire_constellation_")));
+    let t = shell.resolved_theme().tokens;
+    for tr in settled_scene
+        .quads
+        .iter()
+        .filter(|q| q.id.starts_with("wire_constellation_trace_"))
+    {
+        assert_eq!(tr.color, t.border);
+        assert!(tr.width.min(tr.height) <= 1.0);
+    }
+
+    // 2. Reduce-motion hub error border stays 2.0px even with active wire_filter, and clears on healthy frame.
+    shell.set_reduce_motion(true, t0 + 1_000);
+    shell.monitor_wire_mut().set_wire_filter("ptyd");
+    shell.monitor_wire_mut().set_constellation_clock_ms(t0 + 1_000);
+    shell.monitor_wire_mut().record_wire_frame(
+        t0 + 1_000,
+        "owo-authd",
+        "owod",
+        "service.call",
+        200,
+        96,
+        json!({ "error": "boom" }),
+    );
+    let (err_scene, _) = shell.build_scene(1440, 900, 1.0, t0 + 1_000)?;
+    let hub_err = err_scene
+        .quads
+        .iter()
+        .find(|q| q.id == "wire_constellation_hub")
+        .ok_or("missing hub")?;
+    assert_eq!(hub_err.border_color, Some(t.err));
+    assert_eq!(hub_err.border_width, 2.0);
+    shell.monitor_wire_mut().record_wire_frame(
+        t0 + 1_100,
+        "owo-authd",
+        "owod",
+        "log.record",
+        40,
+        80,
+        json!({}),
+    );
+    let (ok_scene, _) = shell.build_scene(1440, 900, 1.0, t0 + 1_100)?;
+    let hub_ok = ok_scene
+        .quads
+        .iter()
+        .find(|q| q.id == "wire_constellation_hub")
+        .ok_or("missing hub")?;
+    assert_ne!(hub_ok.border_color, Some(t.err));
+    shell.set_reduce_motion(false, t0 + 1_200);
+    shell.monitor_wire_mut().clear_constellation_filter();
+
+    // 3. Ring overflow while scrubbed re-syncs constellation scrubbed_seq to clamped replay_seq.
+    let mut mw = MonitorWireState::new_live();
+    mw.set_constellation_clock_ms(1_000);
+    for i in 0..5u64 {
+        mw.record_wire_frame(1_000 + i, "owo-mux", "owod", "config.get", 20, 64, json!({}));
+    }
+    mw.scrub_to(1);
+    assert_eq!(mw.constellation().scrubbed_seq(), Some(1));
+    for i in 0..=(MAX_WIRE_FRAMES as u64) {
+        mw.record_wire_frame(2_000 + i, "owo-ptyd", "owod", "log.record", 20, 64, json!({}));
+    }
+    assert_eq!(mw.constellation().scrubbed_seq(), mw.replay_seq());
+
+    // 4. Viewport height & width sweep: wire_list_box renders, zero tile/hub overlap, all rects inside modal.
+    let mut sweep_shell = BoringShell::new();
+    let _ = sweep_shell.inject_batch_in_viewport(&batch(open_wire_cmd_m_double()), &clock, 1440, 900)?;
+    for &(vw, vh) in &[
+        (1440u32, 900u32),
+        (1200, 760),
+        (1200, 600),
+        (1200, 500),
+        (1200, 420),
+        (1200, 419),
+        (340, 600),
+        (480, 600),
+    ] {
+        let (sc, rects) = sweep_shell.build_scene(vw, vh, 1.0, clock.now_ms())?;
+        let modal = find_rect(&rects, "monitor_modal").ok_or("missing monitor_modal")?;
+        assert!(
+            sc.quads.iter().any(|q| q.id == "wire_list_box"),
+            "wire_list_box missing at {vw}x{vh}"
+        );
+        if let Some(hub) = find_rect(&rects, "wire_constellation_hub") {
+            assert!(hub.x >= modal.x && hub.x + hub.width <= modal.x + modal.width + 0.5);
+            for tile in rects
+                .iter()
+                .filter(|r| r.id.starts_with("wire_constellation_tile_"))
+            {
+                let overlaps_x = tile.x < hub.x + hub.width && tile.x + tile.width > hub.x;
+                let overlaps_y = tile.y < hub.y + hub.height && tile.y + tile.height > hub.y;
+                assert!(
+                    !(overlaps_x && overlaps_y),
+                    "tile {} overlaps hub at {vw}x{vh}",
+                    tile.id
+                );
+                assert!(tile.x >= modal.x && tile.x + tile.width <= modal.x + modal.width + 0.5);
+            }
+        }
+    }
+
+    // 5. Rounded FPS threshold consistency: 54.7 rounds to "MUX 55 FPS" and colors t.ok.
+    let stats_54_7 = MuxFrameStats {
+        fps: Some(54.7),
+        render_ms: Some(1.5),
+        display_hz: 120,
+    };
+    assert_eq!(stats_54_7.header_label(), "MUX 55 FPS");
+    assert_eq!(stats_54_7.color(&t), t.ok);
+
+    Ok(())
 }
