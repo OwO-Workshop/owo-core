@@ -2792,7 +2792,11 @@ fn is_speak_status_topic(topic: &str) -> bool {
 }
 
 fn is_speak_status_state_key(service_id: Option<&str>, key: &str) -> bool {
-    matches!(service_id, None | Some("speak")) && matches!(key, "speak.status" | "speak.state" | "status")
+    match service_id {
+        Some("speak") => matches!(key, "speak.status" | "speak.state" | "status"),
+        None => matches!(key, "speak.status" | "speak.state"),
+        _ => false,
+    }
 }
 
 fn extract_speak_listening(payload: Option<&Map<String, Value>>) -> bool {

@@ -837,3 +837,290 @@ fn live_ptyd_attach_failed_backs_off_without_40hz_storm_and_refreshes_sessions()
     server.stop();
     Ok(())
 }
+
+#[test]
+fn cmd_m_live_owod_dispatches_update_restart_permission_and_handles_utf8_and_restart_req(
+) -> TestResult {
+    // 1. UTF-8 non-ASCII commit metadata never panics & RESTART REQ permissions expose [Restart].
+    let mut rt = MuxRuntime::new_live(
+        ManualClock::new(2_000),
+        MetalOffscreenTarget::new()?,
+        MockAudioBackend::new(),
+        false,
+        None,
+    )?;
+    let health = json!({
+        "service": "owod",
+        "version": "2.0.0",
+        "build_commit": "🦀βγδεζηθ",
+        "services": [
+            { "service_id": "hw", "online": true, "version": "2.0.0", "build_commit": "🦀βγδεζηθ" }
+        ]
+    });
+    rt.apply_service_health(health.as_object().ok_or("health obj")?, true);
+    let updater_state = json!({
+        "running": false,
+        "cutting-edge": true,
+        "installed_commits": { "core": "🦀βγδεζηθ" }
+    });
+    rt.apply_state_delta(Some("updater"), "status", false, updater_state.as_object());
+    let hw_restart_perm = json!({
+        "schema_version": 1,
+        "permissions": [
+            { "id": "input_monitoring", "label": "Input Monitoring", "required": true, "status": "granted", "requires_restart": true }
+        ]
+    });
+    rt.apply_state_delta(Some("hw"), "permissions", false, hw_restart_perm.as_object());
+    assert_eq!(rt.shell().monitor_wire().snapshot().mismatch_count(), 0);
+    let _ = rt.shell_mut().monitor_wire_mut().on_cmd_m(false);
+    let (scene, rects) = rt.shell_mut().build_scene(1440, 900, 2.0, 2_100)?;
+    assert!(scene.texts.iter().any(|t| t.text.contains("RESTART REQ")));
+    assert!(
+        rects.iter().any(|r| r.id == "monitor_restart_hw"),
+        "RESTART REQ permission must expose an actionable monitor_restart_hw button"
+    );
+
+    // 2. End-to-end live `owod` replay: MonitorAction::{UpdateNow, RequestPermission} dispatch
+    //    over `run_owod_mux_loop` directly to registered `updater` and `hw` services.
+    let tmp = TempDir::new("live-monitor-actions-385")?;
+    let hub_root = tmp.path().join("hub");
+    fs::create_dir_all(&hub_root)?;
+    let sock = tmp.path().join("owod.sock");
+    let mut server = HubServer::bind(&sock, MicrokernelHub::open(HubConfig::in_dir(&hub_root))?)?;
+
+    let updater_checks = Arc::new(AtomicUsize::new(0));
+    let hw_perm_reqs = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+    let svc_stop = Arc::new(AtomicBool::new(false));
+    let updater_ready = Arc::new(AtomicBool::new(false));
+    let hw_ready = Arc::new(AtomicBool::new(false));
+
+    let spawn_mock_svc = |svc_id: &'static str,
+                          action_name: &'static str,
+                          sock: PathBuf,
+                          stop: Arc<AtomicBool>,
+                          ready: Arc<AtomicBool>,
+                          checks: Arc<AtomicUsize>,
+                          perms: Arc<Mutex<Vec<(String, String)>>>| {
+        thread::spawn(move || -> Result<(), String> {
+            let mut client =
+                CtlClient::connect(&sock, Duration::from_secs(2)).map_err(|e| e.to_string())?;
+            let _ = client
+                .handshake(&HelloParams {
+                    protocol: PROTOCOL_NAME.to_owned(),
+                    protocol_version: PROTOCOL_VERSION,
+                    min_protocol_version: PROTOCOL_VERSION,
+                    spec_version: None,
+                    max_frame_bytes: MAX_FRAME_BYTES as u32,
+                    role: PeerRole::Product,
+                    client: ClientIdentity {
+                        service_id: Some(svc_id.into()),
+                        version: "2.0.0".into(),
+                        pid: std::process::id(),
+                        instance_id: format!("mock-{svc_id}-385"),
+                    },
+                    capabilities: vec!["commands".into()],
+                    features: Vec::new(),
+                    required_features: Vec::new(),
+                })
+                .map_err(|e| e.to_string())?;
+            let mut empty_obj = Map::new();
+            empty_obj.insert("type".into(), Value::String("object".into()));
+            let reg = RegisterParams {
+                service_id: svc_id.into(),
+                version: "2.0.0".into(),
+                pid: std::process::id(),
+                host_id: None,
+                capabilities: vec!["commands".into()],
+                abilities: AbilityManifest {
+                    commands: vec![CommandSpec {
+                        name: format!("{svc_id}.{action_name}"),
+                        description: action_name.into(),
+                        input_schema: empty_obj.clone(),
+                        output_schema: empty_obj,
+                        risk_tier: RiskTier::Write,
+                        requires_approval: false,
+                        async_job: false,
+                        idempotent: true,
+                        deprecated: false,
+                        since_version: None,
+                        reversibility: Some(Reversibility::Reversible),
+                        extra: Map::new(),
+                    }],
+                    events: Vec::new(),
+                    surfaces: Vec::new(),
+                    macro_layers: Vec::new(),
+                    extra: Map::new(),
+                },
+                extra: Map::new(),
+            };
+            let reg_map = serde_json::to_value(&reg)
+                .ok()
+                .and_then(|v| v.as_object().cloned())
+                .unwrap_or_default();
+            let _ = client
+                .call("service.register", reg_map)
+                .map_err(|e| e.to_string())?;
+            ready.store(true, Ordering::Release);
+            let mut stream = client.into_inner();
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+            let raw_fd = stream.as_raw_fd();
+            while !stop.load(Ordering::Acquire) {
+                match wait_ready(raw_fd, PollInterest::Readable, Duration::from_millis(20)) {
+                    Ok(r) if r.readable || r.hangup => {}
+                    Ok(_) => continue,
+                    Err(_) => break,
+                }
+                let env = match read_frame(&mut stream, MAX_FRAME_BYTES) {
+                    Ok(e) => e,
+                    Err(_) => break,
+                };
+                match env {
+                    Envelope::Ping { ts_ms } => {
+                        let _ = write_frame(&mut stream, &Envelope::Pong { ts_ms }, MAX_FRAME_BYTES);
+                    }
+                    Envelope::Req { id, method, params } if method == "service.call" => {
+                        let act = params
+                            .get("action")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default();
+                        if svc_id == "updater" && act == "check" {
+                            checks.fetch_add(1, Ordering::SeqCst);
+                        } else if svc_id == "hw" && act == "request_permission" {
+                            let args = params.get("arguments").and_then(Value::as_object);
+                            let perm = args
+                                .and_then(|a| a.get("permission"))
+                                .and_then(Value::as_str)
+                                .unwrap_or_default()
+                                .to_owned();
+                            let mode = args
+                                .and_then(|a| a.get("mode"))
+                                .and_then(Value::as_str)
+                                .unwrap_or_default()
+                                .to_owned();
+                            if let Ok(mut list) = perms.lock() {
+                                list.push((perm, mode));
+                            }
+                        }
+                        let _ = write_frame(
+                            &mut stream,
+                            &Envelope::ResOk {
+                                id,
+                                result: Map::new(),
+                            },
+                            MAX_FRAME_BYTES,
+                        );
+                    }
+                    _ => {}
+                }
+            }
+            Ok(())
+        })
+    };
+
+    let updater_h = spawn_mock_svc(
+        "updater",
+        "check",
+        sock.clone(),
+        Arc::clone(&svc_stop),
+        Arc::clone(&updater_ready),
+        Arc::clone(&updater_checks),
+        Arc::clone(&hw_perm_reqs),
+    );
+    let hw_h = spawn_mock_svc(
+        "hw",
+        "request_permission",
+        sock.clone(),
+        Arc::clone(&svc_stop),
+        Arc::clone(&hw_ready),
+        Arc::clone(&updater_checks),
+        Arc::clone(&hw_perm_reqs),
+    );
+    let ready_dl = Instant::now() + Duration::from_secs(3);
+    while !updater_ready.load(Ordering::Acquire) || !hw_ready.load(Ordering::Acquire) {
+        assert!(Instant::now() < ready_dl, "mock updater/hw failed to register");
+        thread::sleep(Duration::from_millis(10));
+    }
+
+    let live_rt = Arc::new(Mutex::new(MuxRuntime::new_live(
+        ManualClock::new(3_000),
+        MetalOffscreenTarget::new()?,
+        MockAudioBackend::new(),
+        false,
+        None,
+    )?));
+    let mux_stop = Arc::new(AtomicBool::new(false));
+    let mux_h = {
+        let s = sock.clone();
+        let r = Arc::clone(&live_rt);
+        let st = Arc::clone(&mux_stop);
+        thread::spawn(move || {
+            let _ = run_owod_mux_loop(&s, r, st);
+        })
+    };
+
+    // Wait for Mux to connect, then open ⌘M with skew + permission and click both live buttons.
+    let conn_dl = Instant::now() + Duration::from_secs(4);
+    while !live_rt
+        .lock()
+        .map(|g| g.hub_connection_state() == owo_mux::runtime_bridge::HubConnectionState::Connected)
+        .unwrap_or(false)
+    {
+        assert!(Instant::now() < conn_dl, "Mux failed to connect to live HubServer");
+        thread::sleep(Duration::from_millis(15));
+    }
+    {
+        let mut g = live_rt.lock().map_err(|_| "live_rt poisoned")?;
+        let u = json!({ "running": false, "cutting-edge": true, "installed_commits": {} });
+        g.apply_state_delta(Some("updater"), "status", false, u.as_object());
+        let hp = json!({
+            "schema_version": 1,
+            "permissions": [
+                { "id": "input_monitoring", "label": "Input Monitoring", "required": true, "status": "not_determined", "requires_restart": false }
+            ]
+        });
+        g.apply_state_delta(Some("hw"), "permissions", false, hp.as_object());
+        let _ = g.shell_mut().monitor_wire_mut().on_cmd_m(false);
+        let _ = g.inject(&InjectBatchParams {
+            surface: Some("mux".into()),
+            events: vec![
+                InjectEvent::PointerClick {
+                    x: 0.0,
+                    y: 0.0,
+                    button: Some("left".into()),
+                    count: 1,
+                    target_id: Some("monitor_update_now".into()),
+                },
+                InjectEvent::PointerClick {
+                    x: 0.0,
+                    y: 0.0,
+                    button: Some("left".into()),
+                    count: 1,
+                    target_id: Some("monitor_perm_req_hw:input_monitoring".into()),
+                },
+            ],
+            extra: Map::new(),
+        })?;
+    }
+
+    let action_dl = Instant::now() + Duration::from_secs(4);
+    loop {
+        let checks = updater_checks.load(Ordering::SeqCst);
+        let perms = hw_perm_reqs.lock().map(|v| v.clone()).unwrap_or_default();
+        if checks >= 1 && perms.iter().any(|(p, m)| p == "input_monitoring" && m == "auto") {
+            break;
+        }
+        assert!(
+            Instant::now() < action_dl,
+            "expected live updater.check + hw.request_permission via owod; checks={checks} perms={perms:?}"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+
+    mux_stop.store(true, Ordering::Release);
+    svc_stop.store(true, Ordering::Release);
+    let _ = mux_h.join();
+    let _ = updater_h.join();
+    let _ = hw_h.join();
+    server.stop();
+    Ok(())
+}

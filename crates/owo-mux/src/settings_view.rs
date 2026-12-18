@@ -575,10 +575,11 @@ impl SettingsViewState {
             ) {
                 continue;
             }
-            if entry.current_value.is_null() {
-                continue;
-            }
             if entry.secret || entry.widget == SettingWidget::Secret {
+                if entry.current_value.is_null() {
+                    out.insert(entry.key.clone(), Value::Null);
+                    continue;
+                }
                 let valid = entry
                     .current_value
                     .as_str()
@@ -1698,6 +1699,42 @@ impl SettingsViewState {
             count = count.saturating_add(1);
         }
         Ok(count)
+    }
+
+    /// Resets any generic writable entry absent from an authoritative full `config.get` snapshot
+    /// back to its `default_value` (used after `config.undo` deletes a previously-unset key).
+    pub fn reset_omitted_generic_defaults(&mut self, cfg: &Map<String, Value>) {
+        for entry in &mut self.entries {
+            if entry.read_only || entry.widget == SettingWidget::ReadOnly {
+                continue;
+            }
+            if matches!(
+                entry.key.as_str(),
+                "display.buddy_installed"
+                    | "display.mode"
+                    | "display.palette"
+                    | "display.biome"
+                    | "display.audio"
+                    | "display.reduce_motion"
+                    | "mux.buddy_gear"
+                    | "mux.left_option_as_alt"
+                    | "mux.right_option_as_alt"
+                    | "mux.font_family"
+                    | "mux.font_size"
+                    | "mux.default_session_preset"
+                    | "mux.caffeine"
+                    | "mux.session_presets"
+                    | "mux.workspace"
+                    | "buddy.roaming"
+                    | "buddy.enabled"
+                    | "buddy.brain"
+            ) {
+                continue;
+            }
+            if !cfg.contains_key(&entry.key) {
+                entry.current_value = entry.default_value.clone().unwrap_or(Value::Null);
+            }
+        }
     }
 
     /// Hydrates current values from an authoritative `owod` `config.get` map across all

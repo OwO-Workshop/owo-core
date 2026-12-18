@@ -417,11 +417,10 @@ pub fn filter_studio_biome_packs<'a, I>(biome_ids: I) -> Vec<String>
 where
     I: IntoIterator<Item = &'a str>,
 {
-    resolve_available_biomes(
-        biome_ids
-            .into_iter()
-            .filter(|id| !matches!(id.trim(), "clean-studio" | "pixel-biome")),
-    )
+    resolve_available_biomes(biome_ids)
+        .into_iter()
+        .filter(|id| !matches!(id.as_str(), "clean-studio" | "pixel-biome"))
+        .collect()
 }
 
 /// Computes a compact [`FleetHealthSummary`] from raw `owod` `service.health` and `state.get`
@@ -451,8 +450,9 @@ pub fn summarize_fleet_health(
         if svc == "updater" && key == "status" {
             if let Some(commits) = payload.get("installed_commits").and_then(Value::as_object) {
                 for (prod, sha) in commits {
-                    if let Some(s) = sha.as_str().filter(|v| !v.is_empty()) {
-                        installed_commits.insert(prod.clone(), s.to_ascii_lowercase());
+                    if let Some(s) = sha.as_str().map(str::trim).filter(|v| !v.is_empty()) {
+                        installed_commits
+                            .insert(prod.trim().to_ascii_lowercase(), s.to_ascii_lowercase());
                     }
                 }
             }
@@ -495,7 +495,7 @@ pub fn summarize_fleet_health(
                 continue;
             };
             let sid = obj.get("service_id").and_then(Value::as_str).unwrap_or("");
-            if sid.is_empty() || sid == "owod" {
+            if sid.is_empty() || sid == "owod" || sid == "mux" {
                 continue;
             }
             total_daemons = total_daemons.saturating_add(1);
@@ -505,10 +505,11 @@ pub fn summarize_fleet_health(
                 let commit = obj
                     .get("build_commit")
                     .and_then(Value::as_str)
-                    .map(str::to_ascii_lowercase);
+                    .map(|s| s.trim().to_ascii_lowercase());
                 let product = match sid {
                     "speak" => "speak",
                     "macros" => "macros",
+                    "harness" => "harness",
                     _ => "core",
                 };
                 if let (Some(running), Some(expected)) =
@@ -537,11 +538,10 @@ fn commits_match(a: &str, b: &str) -> bool {
     if a.is_empty() || b.is_empty() {
         return true;
     }
-    let min_len = a.len().min(b.len()).min(7);
-    if min_len == 0 {
-        return true;
-    }
-    a.starts_with(&b[..min_len]) || b.starts_with(&a[..min_len])
+    let a_chars: Vec<char> = a.chars().take(7).collect();
+    let b_chars: Vec<char> = b.chars().take(7).collect();
+    let min_len = a_chars.len().min(b_chars.len());
+    a_chars[..min_len] == b_chars[..min_len]
 }
 
 /// Read-only Studio UI snapshot projected exclusively from `owod` Control responses.
@@ -1211,16 +1211,16 @@ impl BuddyStudioViewModel {
         match self.connection_state {
             StudioConnectionState::Connected => {
                 let pal = BuddyStudioPalette::for_biome(&self.snapshot.display_biome);
-                if self.snapshot.available_biomes.len() > 1 {
-                    format!(
-                        "Biome: {} ({})  ·  Click to Cycle",
-                        pal.biome_label, self.snapshot.display_biome
-                    )
+                let label = pal.biome_label.trim();
+                let base = if label.is_empty() {
+                    format!("Biome: {}", self.snapshot.display_biome)
                 } else {
-                    format!(
-                        "Biome: {} ({})",
-                        pal.biome_label, self.snapshot.display_biome
-                    )
+                    format!("Biome: {label} ({})", self.snapshot.display_biome)
+                };
+                if self.snapshot.available_biomes.len() > 1 {
+                    format!("{base}  ·  Click to Cycle")
+                } else {
+                    base
                 }
             }
             StudioConnectionState::Connecting => "Biome: Connecting…".to_owned(),

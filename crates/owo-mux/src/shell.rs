@@ -1358,11 +1358,10 @@ fn concise_terminal_error(raw: &str) -> String {
     }
 }
 
-/// Config undo / rollback intent triggered from the Unified Settings bar (`owod` `config.undo` / `config.rollback`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Config undo intent triggered from the Unified Settings bar (`owod` `config.undo`).
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConfigUndoAction {
-    UndoLast,
-    RollbackToRev(u64),
+    UndoLast { key: String },
 }
 
 /// Variant `#16` Metal Shell state machine and pure scene builder.
@@ -15069,12 +15068,13 @@ impl BoringShell {
                 "click:settings_close".to_owned()
             }
             "settings_undo" | "settings_rollback" => {
-                let undone = self.settings.undo_last().is_some();
-                if undone {
+                let undone_entry = self.settings.undo_last();
+                let undone = undone_entry.is_some();
+                if let Some(entry) = undone_entry {
                     self.sync_shell_from_settings();
+                    self.pending_config_undo_actions
+                        .push(ConfigUndoAction::UndoLast { key: entry.key });
                 }
-                self.pending_config_undo_actions
-                    .push(ConfigUndoAction::UndoLast);
                 format!("click:{target_id}->undone:{undone}")
             }
             "cmd_palette_close" => {
@@ -15276,41 +15276,29 @@ impl BoringShell {
                 return format!("click:monitor_restart:{service_id}");
             }
         }
-        if let Some(rest) = other.strip_prefix("monitor_perm_req_") {
-            if let Some((svc, perm)) = rest.split_once(':') {
-                if !svc.is_empty() && !perm.is_empty() {
-                    self.pending_monitor_actions
-                        .push(MonitorAction::RequestPermission {
-                            service_id: svc.to_owned(),
-                            permission: perm.to_owned(),
-                            mode: "auto".to_owned(),
-                        });
-                    return format!("click:monitor_perm_req:{svc}:{perm}");
-                }
-            }
-        }
-        if let Some(rest) = other.strip_prefix("monitor_perm_open_") {
-            if let Some((svc, perm)) = rest.split_once(':') {
-                if !svc.is_empty() && !perm.is_empty() {
-                    self.pending_monitor_actions
-                        .push(MonitorAction::RequestPermission {
-                            service_id: svc.to_owned(),
-                            permission: perm.to_owned(),
-                            mode: "open_settings".to_owned(),
-                        });
-                    return format!("click:monitor_perm_open:{svc}:{perm}");
+        for (prefix, mode, tag) in [
+            ("monitor_perm_req_", "auto", "monitor_perm_req"),
+            ("monitor_perm_open_", "open_settings", "monitor_perm_open"),
+        ] {
+            if let Some(rest) = other.strip_prefix(prefix) {
+                if let Some((svc, perm)) = rest.split_once(':') {
+                    if !svc.is_empty() && !perm.is_empty() {
+                        self.pending_monitor_actions
+                            .push(MonitorAction::RequestPermission {
+                                service_id: svc.to_owned(),
+                                permission: perm.to_owned(),
+                                mode: mode.to_owned(),
+                            });
+                        return format!("click:{tag}:{svc}:{perm}");
+                    }
                 }
             }
         }
         // Unified Settings Wave 2D direct widgets (`settings_val_*`, `settings_toggle_*`,
-        // `settings_auth_prov_*`, `settings_rev_*`, `settings_cat_*`).
+        // `settings_auth_prov_*`, `settings_rev_*`, `settings_cat_*`). `settings_rev_*` rolls
+        // back local Settings entries and persists the resulting diff via `config.set` so local
+        // UI revisions never drift against global `owod` `config_rev`.
         if other.starts_with("settings_") && self.settings.apply_click(other, now_ms) {
-            if let Some(rev_str) = other.strip_prefix("settings_rev_") {
-                if let Ok(target_rev) = rev_str.parse::<u64>() {
-                    self.pending_config_undo_actions
-                        .push(ConfigUndoAction::RollbackToRev(target_rev));
-                }
-            }
             self.sync_shell_from_settings();
             return format!("click:settings:{other}");
         }

@@ -510,12 +510,10 @@ thread_local! {
 
 fn set_layer_bg(
     view: NonNull<c_void>,
-    r: u8,
-    g: u8,
-    b: u8,
+    rgb: (u8, u8, u8),
     alpha: f64,
     radius: f64,
-    border: Option<(u8, u8, u8, f64)>,
+    border: Option<((u8, u8, u8), f64)>,
 ) -> Result<(), BuddyError> {
     let sel_wants = get_sel(c"setWantsLayer:")?;
     let sel_layer = get_sel(c"layer")?;
@@ -526,16 +524,16 @@ fn set_layer_bg(
     let Some(layer) = (unsafe { msg_send!(view, sel_layer => Option<NonNull<c_void>>) }) else {
         return Ok(());
     };
-    let bg = cg_color_from_ns(ns_color_srgb(r, g, b, alpha)?)?;
+    let bg = cg_color_from_ns(ns_color_srgb(rgb.0, rgb.1, rgb.2, alpha)?)?;
     // SAFETY: `layer` is a valid `CALayer*` and `bg` is a valid `CGColorRef`.
     unsafe {
         msg_send!(layer, sel_bg, (bg, NonNull<c_void>) => ());
         msg_send!(layer, sel_radius, (radius, f64) => ());
     }
-    if let Some((br, bg_c, bb, width)) = border {
+    if let Some((b_rgb, width)) = border {
         let sel_bw = get_sel(c"setBorderWidth:")?;
         let sel_bc = get_sel(c"setBorderColor:")?;
-        let bc = cg_color_from_ns(ns_color_srgb(br, bg_c, bb, 1.0)?)?;
+        let bc = cg_color_from_ns(ns_color_srgb(b_rgb.0, b_rgb.1, b_rgb.2, 1.0)?)?;
         // SAFETY: Valid `CALayer*` and `CGColorRef`.
         unsafe {
             msg_send!(layer, sel_bw, (width, f64) => ());
@@ -631,11 +629,11 @@ fn make_button(
         msg_send!(btn, get_sel(c"setAction:")?, (sel_action, NonNull<c_void>) => ());
     }
     let (bg, border) = if active {
-        (pal.active_bg, (pal.accent.0, pal.accent.1, pal.accent.2, 1.0))
+        (pal.active_bg, (pal.accent, 1.0))
     } else {
-        (pal.button_bg, (pal.border.0, pal.border.1, pal.border.2, 1.0))
+        (pal.button_bg, (pal.border, 1.0))
     };
-    set_layer_bg(btn, bg.0, bg.1, bg.2, 1.0, 6.0, Some(border))?;
+    set_layer_bg(btn, bg, 1.0, 6.0, Some(border))?;
     Ok(btn)
 }
 
@@ -728,42 +726,10 @@ fn render_studio_ui(state: &MainThreadUiState) -> Result<(), BuddyError> {
     }
 
     // Apply live biome palette across root chrome containers & dock buttons.
-    set_layer_bg(
-        state.root_view,
-        pal.root_bg.0,
-        pal.root_bg.1,
-        pal.root_bg.2,
-        1.0,
-        10.0,
-        Some((pal.border.0, pal.border.1, pal.border.2, 1.0)),
-    )?;
-    set_layer_bg(
-        state.left_rail,
-        pal.rail_bg.0,
-        pal.rail_bg.1,
-        pal.rail_bg.2,
-        1.0,
-        0.0,
-        None,
-    )?;
-    set_layer_bg(
-        state.top_header,
-        pal.rail_bg.0,
-        pal.rail_bg.1,
-        pal.rail_bg.2,
-        1.0,
-        0.0,
-        None,
-    )?;
-    set_layer_bg(
-        state.content_host,
-        pal.root_bg.0,
-        pal.root_bg.1,
-        pal.root_bg.2,
-        1.0,
-        0.0,
-        None,
-    )?;
+    set_layer_bg(state.root_view, pal.root_bg, 1.0, 10.0, Some((pal.border, 1.0)))?;
+    set_layer_bg(state.left_rail, pal.rail_bg, 1.0, 0.0, None)?;
+    set_layer_bg(state.top_header, pal.rail_bg, 1.0, 0.0, None)?;
+    set_layer_bg(state.content_host, pal.root_bg, 1.0, 0.0, None)?;
 
     // Update menu-bar tooltip.
     update_status_bar_tooltip(state)?;
@@ -827,57 +793,25 @@ fn render_studio_ui(state: &MainThreadUiState) -> Result<(), BuddyError> {
             (ns_string(pin_title)?, NonNull<c_void>) => ()
         );
     }
-    let pin_bg = if state.vm.is_pinned {
-        (pal.active_bg, (pal.accent.0, pal.accent.1, pal.accent.2, 1.0))
+    let (pin_bg, pin_border) = if state.vm.is_pinned {
+        (pal.active_bg, (pal.accent, 1.0))
     } else {
-        (pal.button_bg, (pal.border.0, pal.border.1, pal.border.2, 1.0))
+        (pal.button_bg, (pal.border, 1.0))
     };
-    set_layer_bg(
-        state.pin_button,
-        pin_bg.0 .0,
-        pin_bg.0 .1,
-        pin_bg.0 .2,
-        1.0,
-        6.0,
-        Some(pin_bg.1),
-    )?;
-    set_layer_bg(
-        state.close_button,
-        pal.button_bg.0,
-        pal.button_bg.1,
-        pal.button_bg.2,
-        1.0,
-        6.0,
-        Some((pal.border.0, pal.border.1, pal.border.2, 1.0)),
-    )?;
+    set_layer_bg(state.pin_button, pin_bg, 1.0, 6.0, Some(pin_border))?;
+    set_layer_bg(state.close_button, pal.button_bg, 1.0, 6.0, Some((pal.border, 1.0)))?;
     for dock_btn in state.dock_buttons {
-        set_layer_bg(
-            dock_btn,
-            pal.button_bg.0,
-            pal.button_bg.1,
-            pal.button_bg.2,
-            1.0,
-            6.0,
-            Some((pal.border.0, pal.border.1, pal.border.2, 1.0)),
-        )?;
+        set_layer_bg(dock_btn, pal.button_bg, 1.0, 6.0, Some((pal.border, 1.0)))?;
     }
 
     for (idx, tab) in BuddyStudioTab::ALL.iter().enumerate() {
         let active = *tab == state.vm.selected_tab;
         let (bg, border) = if active {
-            (pal.active_bg, (pal.accent.0, pal.accent.1, pal.accent.2, 1.0))
+            (pal.active_bg, (pal.accent, 1.0))
         } else {
-            (pal.rail_bg, (pal.rail_bg.0, pal.rail_bg.1, pal.rail_bg.2, 0.0))
+            (pal.rail_bg, (pal.rail_bg, 0.0))
         };
-        set_layer_bg(
-            state.nav_buttons[idx],
-            bg.0,
-            bg.1,
-            bg.2,
-            1.0,
-            6.0,
-            Some(border),
-        )?;
+        set_layer_bg(state.nav_buttons[idx], bg, 1.0, 6.0, Some(border))?;
     }
 
     // Rebuild active tab content pane cleanly.
@@ -2035,55 +1969,37 @@ pub fn run_buddy_app(config: BuddyAppLaunchConfig) -> Result<(), BuddyError> {
         msg_send!(panel_ptr, get_sel(c"center")? => ());
     }
 
+    struct PanelDelegateCleanup {
+        panel: NonNull<c_void>,
+        status_item: NonNull<c_void>,
+    }
+    impl Drop for PanelDelegateCleanup {
+        fn drop(&mut self) {
+            if let Ok(sel_del) = get_sel(c"setDelegate:") {
+                unsafe { msg_send!(self.panel, sel_del, (std::ptr::null::<c_void>(), *const c_void) => ()) };
+            }
+            if let Ok(sel_out) = get_sel(c"orderOut:") {
+                unsafe { msg_send!(self.panel, sel_out, (std::ptr::null::<c_void>(), *const c_void) => ()) };
+            }
+            if let Ok(sel_btn) = get_sel(c"button") {
+                if let Some(btn) = unsafe { msg_send!(self.status_item, sel_btn => Option<NonNull<c_void>>) } {
+                    if let Ok(sel_tgt) = get_sel(c"setTarget:") {
+                        unsafe { msg_send!(btn, sel_tgt, (std::ptr::null::<c_void>(), *const c_void) => ()) };
+                    }
+                }
+            }
+        }
+    }
+    let _delegate_cleanup = PanelDelegateCleanup {
+        panel: panel_ptr,
+        status_item,
+    };
+
     let initial_pal = BuddyStudioPalette::for_biome(crate::studio::DEFAULT_STUDIO_BIOME);
     let root_view = make_flipped_view(flipped_cls, content_rect)?;
-    set_layer_bg(
-        root_view,
-        initial_pal.root_bg.0,
-        initial_pal.root_bg.1,
-        initial_pal.root_bg.2,
-        1.0,
-        10.0,
-        Some((
-            initial_pal.border.0,
-            initial_pal.border.1,
-            initial_pal.border.2,
-            1.0,
-        )),
-    )?;
-
     let left_rail = make_flipped_view(flipped_cls, NSRect::from_studio(layout.left_rail()))?;
-    set_layer_bg(
-        left_rail,
-        initial_pal.rail_bg.0,
-        initial_pal.rail_bg.1,
-        initial_pal.rail_bg.2,
-        1.0,
-        0.0,
-        None,
-    )?;
-
     let top_header = make_flipped_view(flipped_cls, NSRect::from_studio(layout.top_header()))?;
-    set_layer_bg(
-        top_header,
-        initial_pal.rail_bg.0,
-        initial_pal.rail_bg.1,
-        initial_pal.rail_bg.2,
-        1.0,
-        0.0,
-        None,
-    )?;
-
     let content_host = make_flipped_view(flipped_cls, NSRect::from_studio(layout.content_pane()))?;
-    set_layer_bg(
-        content_host,
-        initial_pal.root_bg.0,
-        initial_pal.root_bg.1,
-        initial_pal.root_bg.2,
-        1.0,
-        0.0,
-        None,
-    )?;
 
     let brand_rect = layout.brand_header();
     let brand_label = make_label(

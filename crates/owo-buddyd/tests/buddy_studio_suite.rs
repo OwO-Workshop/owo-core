@@ -813,7 +813,9 @@ fn studio_biome_palette_filter_one_click_toggle_fleet_health_and_switch_to_borin
     // 1. Non-pack entries `clean-studio` / `pixel-biome` are never prepended or kept.
     let packs = filter_studio_biome_packs([
         "clean-studio",
+        "Clean-Studio",
         "pixel-biome",
+        "PIXEL-BIOME",
         "Space",
         "ancient-temple",
         "space",
@@ -845,8 +847,10 @@ fn studio_biome_palette_filter_one_click_toggle_fleet_health_and_switch_to_borin
     let health_map = serde_json::json!({
         "build_commit": "aaaa111",
         "services": [
+            { "service_id": "mux", "online": true, "build_commit": "aaaa111" },
             { "service_id": "ptyd", "online": true, "build_commit": "aaaa111" },
             { "service_id": "speak", "online": true, "build_commit": "old0000" },
+            { "service_id": "harness", "online": true, "build_commit": "🦀βγδεζηθ" },
             { "service_id": "macros", "online": false }
         ]
     });
@@ -855,7 +859,11 @@ fn studio_biome_palette_filter_one_click_toggle_fleet_health_and_switch_to_borin
             "service_id": "updater",
             "key": "status",
             "payload": {
-                "installed_commits": { "core": "aaaa111", "speak": "new9999" }
+                "installed_commits": {
+                    "Core": " aaaa111 ",
+                    "SPEAK": "new9999",
+                    "harness": "🦀βγδεζηθ"
+                }
             }
         }),
         serde_json::json!({
@@ -883,15 +891,15 @@ fn studio_biome_palette_filter_one_click_toggle_fleet_health_and_switch_to_borin
         summary,
         FleetHealthSummary {
             owod_ok: true,
-            online_daemons: 3,
-            total_daemons: 4,
+            online_daemons: 4,
+            total_daemons: 5,
             version_mismatch_count: 1,
             permissions_needing_action: 2,
         }
     );
     assert!(summary.needs_attention());
     let badge = summary.badge_text();
-    assert!(badge.contains("owod OK (3/4)"), "badge={badge}");
+    assert!(badge.contains("owod OK (4/5)"), "badge={badge}");
     assert!(badge.contains("1 version skew"), "badge={badge}");
     assert!(badge.contains("2 perm action"), "badge={badge}");
 

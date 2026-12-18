@@ -4890,10 +4890,24 @@ fn resolve_app_bundle_for_relaunch(
             return Some(bundle);
         }
     }
+    let canon_target = std::fs::canonicalize(target).ok();
     for dir in bundle_dirs {
         let candidate = dir.join("OwO Mux.app");
+        let candidate_bin = candidate.join("Contents").join("MacOS").join("owo-mux");
         if candidate.is_dir() {
-            return Some(candidate);
+            // Only relaunch via a discovered `.app` bundle when its executable matches `target`
+            // (prevents bare dev binaries like `target/debug/owo-mux` from hijacking to an older
+            // installed `/Applications/OwO Mux.app`).
+            let same_bin = match (
+                canon_target.as_ref(),
+                std::fs::canonicalize(&candidate_bin).ok().as_ref(),
+            ) {
+                (Some(t), Some(c)) => t == c,
+                _ => candidate_bin == target,
+            };
+            if same_bin {
+                return Some(candidate);
+            }
         }
     }
     None
@@ -4929,8 +4943,9 @@ fn exec_replacement_binary(target: &Path, raw_args: &[OsString]) -> ExitCode {
             if let Some(bundle) =
                 resolve_app_bundle_for_relaunch(target, current_exe.as_deref(), &dirs)
             {
+                let launch_bundle = std::fs::canonicalize(&bundle).unwrap_or(bundle);
                 let mut cmd = std::process::Command::new("/usr/bin/open");
-                cmd.arg("-n").arg(&bundle);
+                cmd.arg("-n").arg("-a").arg(&launch_bundle);
                 if !raw_args.is_empty() {
                     cmd.arg("--args").args(raw_args);
                 }
@@ -4939,13 +4954,13 @@ fn exec_replacement_binary(target: &Path, raw_args: &[OsString]) -> ExitCode {
                     Ok(status) => {
                         eprintln!(
                             "owo-mux LaunchServices relaunch '{}' exited with {status}; falling back to exec",
-                            bundle.display()
+                            launch_bundle.display()
                         );
                     }
                     Err(err) => {
                         eprintln!(
                             "owo-mux LaunchServices relaunch '{}' failed: {err}; falling back to exec",
-                            bundle.display()
+                            launch_bundle.display()
                         );
                     }
                 }
@@ -5888,7 +5903,14 @@ mod tests {
         let macos_dir = app_dir.join("Contents").join("MacOS");
         assert!(std::fs::create_dir_all(&macos_dir).is_ok());
         let bundled_bin = macos_dir.join("owo-mux");
+        let _ = std::fs::write(&bundled_bin, b"");
         let bare_bin = root.join("releases").join("current").join("bin").join("owo-mux");
+        let symlink_target = root.join("releases").join("current").join("bin").join("owo-mux-link");
+        if let Some(parent) = symlink_target.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        #[cfg(unix)]
+        let _ = std::os::unix::fs::symlink(&bundled_bin, &symlink_target);
 
         // 1. Target inside `.app/Contents/MacOS/owo-mux` resolves directly to `.app`.
         assert_eq!(
@@ -5900,12 +5922,17 @@ mod tests {
             resolve_app_bundle_for_relaunch(&bare_bin, Some(&bundled_bin), &[]),
             Some(app_dir.clone())
         );
-        // 3. Bare target + bare `current_exe` finds `OwO Mux.app` in search dirs.
+        // 3. Symlinked target resolving to `.app/Contents/MacOS/owo-mux` finds `OwO Mux.app` in search dirs.
         assert_eq!(
-            resolve_app_bundle_for_relaunch(&bare_bin, Some(&bare_bin), std::slice::from_ref(&root)),
+            resolve_app_bundle_for_relaunch(&symlink_target, Some(&bare_bin), std::slice::from_ref(&root)),
             Some(app_dir.clone())
         );
-        // 4. Bare target with no `.app` anywhere returns None (falls back to exec).
+        // 4. Unrelated bare dev binary does NOT hijack to `/Applications/OwO Mux.app`.
+        assert_eq!(
+            resolve_app_bundle_for_relaunch(&bare_bin, Some(&bare_bin), std::slice::from_ref(&root)),
+            None
+        );
+        // 5. Bare target with no `.app` anywhere returns None (falls back to exec).
         assert_eq!(
             resolve_app_bundle_for_relaunch(&bare_bin, Some(&bare_bin), &[]),
             None

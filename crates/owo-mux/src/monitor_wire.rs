@@ -63,9 +63,7 @@ pub struct PermissionHealthRow {
     pub label: String,
     pub required: bool,
     pub status: String,
-    pub settings_url: String,
     pub requires_restart: bool,
-    pub reason: Option<String>,
 }
 
 impl PermissionHealthRow {
@@ -108,9 +106,7 @@ pub struct DaemonHealthRow {
     pub mem_mb: u32,
     pub version: Option<String>,
     pub build_commit: Option<String>,
-    pub expected_commit: Option<String>,
     pub version_mismatch: bool,
-    pub update_available: bool,
 }
 
 impl DaemonHealthRow {
@@ -122,13 +118,13 @@ impl DaemonHealthRow {
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty());
-        let sha = self
+        let sha: Option<String> = self
             .build_commit
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(|s| &s[..s.len().min(7)]);
-        match (ver, sha) {
+            .map(|s| s.chars().take(7).collect());
+        match (ver, sha.as_deref()) {
             (Some(v), Some(c)) => format!("v{v} · {c}"),
             (Some(v), None) => format!("v{v}"),
             (None, Some(c)) => c.to_owned(),
@@ -163,7 +159,6 @@ pub struct MonitorSnapshot {
     pub permissions: Vec<PermissionHealthRow>,
     pub updater_running: bool,
     pub updater_cutting_edge: bool,
-    pub updater_last_summary: Option<String>,
     pub installed_commits: BTreeMap<String, String>,
 }
 
@@ -180,9 +175,7 @@ impl MonitorSnapshot {
             mem_mb,
             version: Some(env!("CARGO_PKG_VERSION").into()),
             build_commit: owo_ctl::compiled_build_commit().map(str::to_owned),
-            expected_commit: None,
             version_mismatch: false,
-            update_available: false,
         };
         Self {
             cpu_cores: vec![24, 14, 31, 12, 19, 8, 22, 14],
@@ -216,7 +209,6 @@ impl MonitorSnapshot {
             permissions: Vec::new(),
             updater_running: false,
             updater_cutting_edge: false,
-            updater_last_summary: None,
             installed_commits: BTreeMap::new(),
         }
     }
@@ -255,15 +247,12 @@ impl MonitorSnapshot {
                     mem_mb: 0,
                     version: None,
                     build_commit: None,
-                    expected_commit: None,
                     version_mismatch: false,
-                    update_available: false,
                 })
                 .collect(),
             permissions: Vec::new(),
             updater_running: false,
             updater_cutting_edge: false,
-            updater_last_summary: None,
             installed_commits: BTreeMap::new(),
         }
     }
@@ -273,7 +262,7 @@ impl MonitorSnapshot {
     pub fn mismatch_count(&self) -> usize {
         self.daemons
             .iter()
-            .filter(|d| d.version_mismatch || d.update_available)
+            .filter(|d| d.version_mismatch)
             .count()
     }
 
@@ -752,12 +741,6 @@ impl MonitorWireState {
         self.mode
     }
 
-    /// Current vertical body scroll offset (in logical px) for the tab-less `Cmd+M` Monitor modal.
-    #[must_use]
-    pub const fn monitor_scroll_offset(&self) -> f64 {
-        self.monitor_scroll_offset
-    }
-
     /// Maximum valid vertical scroll offset computed on the most recent Monitor render pass.
     #[must_use]
     pub fn max_monitor_scroll_offset(&self) -> f64 {
@@ -1226,20 +1209,18 @@ impl MonitorWireState {
         };
 
         let mut cy = body_top - scroll;
-        // Section 1: Compute & Memory (skip cleanly when scrolled above the viewport)
-        if cy >= body_top - 1.0 && cy + 194.0 <= max_y + 1.0 {
-            cy = self.append_compute_memory_section(bx, cy, content_w, max_y, sink);
-        } else {
-            cy += 194.0 + 10.0;
+        // Section 1: Compute & Memory (skip cleanly when scrolled above the viewport; always advance cy)
+        if cy >= body_top && cy + 194.0 <= max_y {
+            let _ = self.append_compute_memory_section(bx, cy, content_w, max_y, sink);
         }
+        cy += 194.0 + 10.0;
         // Section 2: Agent Context & Pace
         let pace_total = self.monitor_pace_height();
         if pace_total > 0.0 {
-            if cy >= body_top - 1.0 && cy + 84.0 <= max_y + 1.0 {
-                cy = self.append_pace_section(bx, cy, content_w, max_y, sink);
-            } else {
-                cy += pace_total;
+            if cy >= body_top && cy + 84.0 <= max_y {
+                let _ = self.append_pace_section(bx, cy, content_w, max_y, sink);
             }
+            cy += pace_total;
         }
         // Section 3: System Health & Versions (row-level viewport clipping so partial scroll works smoothly)
         cy = self.append_fleet_section(bx, cy, content_w, body_top, max_y, sink);
@@ -1900,11 +1881,14 @@ impl MonitorWireState {
         let mem_w = (bw * 0.10).clamp(36.0, 56.0);
         for daemon in &self.snapshot.daemons {
             if row_y >= min_y && row_y + row_h <= max_y {
+                let perm_needs_restart = self.snapshot.permissions.iter().any(|p| {
+                    p.service_id == daemon.service_id && p.status == "granted" && p.requires_restart
+                });
                 let show_restart = daemon.service_id != "owod"
-                    && (!daemon.online || daemon.version_mismatch || daemon.update_available);
+                    && (!daemon.online || daemon.version_mismatch || perm_needs_restart);
                 let pip_col = if !daemon.online {
                     t.idle
-                } else if daemon.version_mismatch || daemon.update_available {
+                } else if daemon.version_mismatch || perm_needs_restart {
                     t.warn
                 } else {
                     t.ok
@@ -1975,14 +1959,14 @@ impl MonitorWireState {
                     "offline"
                 } else if daemon.version_mismatch {
                     "skew"
-                } else if daemon.update_available {
-                    "update"
+                } else if perm_needs_restart {
+                    "restart"
                 } else {
                     "online"
                 };
                 let state_col = if !daemon.online {
                     t.muted
-                } else if daemon.version_mismatch || daemon.update_available {
+                } else if daemon.version_mismatch || perm_needs_restart {
                     t.warn
                 } else {
                     t.ok
@@ -2164,7 +2148,9 @@ impl MonitorWireState {
                     )
                     .with_z_layer(Z_MODAL),
                 );
-                let show_btn = perm.status != "granted";
+                let show_restart_btn =
+                    perm.status == "granted" && perm.requires_restart && perm.service_id != "owod";
+                let show_btn = perm.status != "granted" || show_restart_btn;
                 let label_w = (bw - 44.0 - status_w - if show_btn { btn_w + 10.0 } else { 0.0 })
                     .max(80.0);
                 sink.scene.push_text(SceneText {
@@ -2198,7 +2184,15 @@ impl MonitorWireState {
                     align: TextAlign::Right,
                     z_layer: Z_MODAL,
                 });
-                if show_btn {
+                if show_restart_btn {
+                    append_monitor_action_button(
+                        sink,
+                        &format!("monitor_restart_{}", perm.service_id),
+                        Rect::new(bx + bw - 16.0 - btn_w, row_y + 2.0, btn_w, 18.0),
+                        "Restart",
+                        true,
+                    );
+                } else if show_btn {
                     let prefix = if perm.request_mode() == "open_settings" {
                         "monitor_perm_open_"
                     } else {

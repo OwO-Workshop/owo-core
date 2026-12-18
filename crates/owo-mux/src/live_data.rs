@@ -1016,11 +1016,10 @@ pub fn commits_match_prefix(running: &str, expected: &str) -> bool {
     if a.is_empty() || b.is_empty() {
         return true;
     }
-    let min_len = a.len().min(b.len()).min(7);
-    if min_len == 0 {
-        return true;
-    }
-    a.starts_with(&b[..min_len]) || b.starts_with(&a[..min_len])
+    let a_chars: Vec<char> = a.chars().take(7).collect();
+    let b_chars: Vec<char> = b.chars().take(7).collect();
+    let min_len = a_chars.len().min(b_chars.len());
+    a_chars[..min_len] == b_chars[..min_len]
 }
 
 /// Maps a service ID to the corresponding `updater:status` `installed_commits` product key.
@@ -1085,30 +1084,17 @@ pub fn parse_permissions_state_entry(
             .filter(|s| !s.is_empty())
             .unwrap_or("unknown")
             .to_ascii_lowercase();
-        let settings_url = obj
-            .get("settings_url")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_owned();
         let requires_restart = obj
             .get("requires_restart")
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        let reason = obj
-            .get("reason")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToOwned::to_owned);
         rows.push(PermissionHealthRow {
             service_id: service_id.to_owned(),
             id: id.to_owned(),
             label,
             required,
             status,
-            settings_url,
             requires_restart,
-            reason,
         });
     }
     rows
@@ -1141,9 +1127,7 @@ pub fn reconcile_daemon_versions(
                 mem_mb: 0,
                 version: meta.version.clone(),
                 build_commit: None,
-                expected_commit: None,
                 version_mismatch: false,
-                update_available: false,
             });
         }
     }
@@ -1155,15 +1139,12 @@ pub fn reconcile_daemon_versions(
             }
         }
         let prod = product_key_for_service(&row.service_id);
-        let expected = installed_commits.get(prod).cloned();
-        let mismatch = row.online
-            && match (row.build_commit.as_deref(), expected.as_deref()) {
+        let expected = installed_commits.get(prod);
+        row.version_mismatch = row.online
+            && match (row.build_commit.as_deref(), expected.map(String::as_str)) {
                 (Some(running), Some(exp)) => !commits_match_prefix(running, exp),
                 _ => false,
             };
-        row.expected_commit = expected;
-        row.version_mismatch = mismatch;
-        row.update_available = mismatch;
     }
 }
 
@@ -1263,9 +1244,47 @@ pub fn map_service_health_to_daemons_with_sampler(
     let mut seen_sids: HashSet<String> = HashSet::new();
 
     let mut rows = Vec::with_capacity(CANONICAL_DAEMONS.len());
+    let mut sample_and_push =
+        |sid: String,
+         display: String,
+         online: bool,
+         mut cpu_pct: f32,
+         mut mem_mb: u32,
+         pid: Option<u32>,
+         version: Option<String>,
+         build_commit: Option<String>| {
+            if online {
+                if let (Some(pid), Some(proc_sampler)) = (pid, sampler.as_deref_mut()) {
+                    live_pids.insert(pid);
+                    let (sampled_cpu, sampled_mem) = proc_sampler.sample_pid(pid, now);
+                    if sampled_mem > 0 || sampled_cpu > 0.0 {
+                        if cpu_pct == 0.0 {
+                            cpu_pct = sampled_cpu;
+                        }
+                        if mem_mb == 0 {
+                            mem_mb = sampled_mem;
+                        }
+                    }
+                }
+            } else {
+                cpu_pct = 0.0;
+                mem_mb = 0;
+            }
+            rows.push(DaemonHealthRow {
+                service_id: sid,
+                name: display,
+                online,
+                cpu_pct,
+                mem_mb,
+                version,
+                build_commit,
+                version_mismatch: false,
+            });
+        };
+
     for (sid, display) in CANONICAL_DAEMONS {
         seen_sids.insert(sid.to_owned());
-        let (online, mut cpu_pct, mut mem_mb, pid, version, build_commit) = if sid == "owod" {
+        let (online, cpu_pct, mem_mb, pid, version, build_commit) = if sid == "owod" {
             by_id.get("owod").cloned().map_or_else(
                 || {
                     (
@@ -1294,79 +1313,34 @@ pub fn map_service_health_to_daemons_with_sampler(
                 .cloned()
                 .unwrap_or((false, 0.0, 0, None, None, None))
         };
-
-        if online {
-            if let (Some(pid), Some(proc_sampler)) = (pid, sampler.as_deref_mut()) {
-                live_pids.insert(pid);
-                let (sampled_cpu, sampled_mem) = proc_sampler.sample_pid(pid, now);
-                if sampled_mem > 0 || sampled_cpu > 0.0 {
-                    if cpu_pct == 0.0 {
-                        cpu_pct = sampled_cpu;
-                    }
-                    if mem_mb == 0 {
-                        mem_mb = sampled_mem;
-                    }
-                }
-            }
-        } else {
-            cpu_pct = 0.0;
-            mem_mb = 0;
-        }
-
-        rows.push(DaemonHealthRow {
-            service_id: sid.to_owned(),
-            name: display.to_owned(),
+        sample_and_push(
+            sid.to_owned(),
+            display.to_owned(),
             online,
             cpu_pct,
             mem_mb,
+            pid,
             version,
             build_commit,
-            expected_commit: None,
-            version_mismatch: false,
-            update_available: false,
-        });
+        );
     }
 
     // Include any dynamically registered non-canonical services (e.g. `updater`, `stats`, `harness`)
     // excluding `mux` itself so `SYSTEM HEALTH & VERSIONS` reflects live fleet state.
-    for (sid, (online, mut cpu_pct, mut mem_mb, pid, version, build_commit)) in &by_id {
+    for (sid, (online, cpu_pct, mem_mb, pid, version, build_commit)) in &by_id {
         if seen_sids.contains(sid.as_str()) || sid == "mux" {
             continue;
         }
-        if *online {
-            if let (Some(pid), Some(proc_sampler)) = (*pid, sampler.as_deref_mut()) {
-                live_pids.insert(pid);
-                let (sampled_cpu, sampled_mem) = proc_sampler.sample_pid(pid, now);
-                if sampled_mem > 0 || sampled_cpu > 0.0 {
-                    if cpu_pct == 0.0 {
-                        cpu_pct = sampled_cpu;
-                    }
-                    if mem_mb == 0 {
-                        mem_mb = sampled_mem;
-                    }
-                }
-            }
-        } else {
-            cpu_pct = 0.0;
-            mem_mb = 0;
-        }
-        let display_name = match sid.as_str() {
-            "stats" => "owo-stats".to_owned(),
-            "updater" => "owo-updater".to_owned(),
-            other => format!("owo-{other}"),
-        };
-        rows.push(DaemonHealthRow {
-            service_id: sid.clone(),
-            name: display_name,
-            online: *online,
-            cpu_pct,
-            mem_mb,
-            version: version.clone(),
-            build_commit: build_commit.clone(),
-            expected_commit: None,
-            version_mismatch: false,
-            update_available: false,
-        });
+        sample_and_push(
+            sid.clone(),
+            format!("owo-{sid}"),
+            *online,
+            *cpu_pct,
+            *mem_mb,
+            *pid,
+            version.clone(),
+            build_commit.clone(),
+        );
     }
 
     if let Some(proc_sampler) = sampler {
