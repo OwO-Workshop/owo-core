@@ -356,6 +356,7 @@ const CASES: &[Case] = &[
     ("mux.session_select", session_switch::replay),
     ("mux.caffeine", caffeine_parity),
     ("buddy.care", buddy_care::replay),
+    ("buddy.prop_event", buddy_care::prop_event_replay),
     ("hw.inject", hw_inject_k1_parity),
     ("hw.request_permission", hw_permissions::replay),
     ("auth.workspace_status", workspace::status),

@@ -10,7 +10,7 @@ use owo_ctl::DrawCmd;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use crate::care::{TamagotchiStats, HEARTS_MAX};
+use crate::care::{TamagotchiStats, HEARTS_MAX, PIXEL_HEART_GRID};
 use crate::error::BuddyError;
 use crate::hash::{blake3_hex, rgb8_to_rgb565};
 use crate::minigame::MiniGameFrame;
@@ -629,7 +629,7 @@ impl HwDisplayPusher {
             }
         };
 
-        let mut commands = Vec::with_capacity(26);
+        let mut commands = Vec::with_capacity(120);
         commands.push(DrawCmd::Clear { color_rgb565: bg });
 
         // Header bar with buddy title, active biome label & mode badge.
@@ -898,49 +898,29 @@ fn append_oled_pixel_heart(
     highlight: u16,
     accent2: u16,
 ) {
-    const GRID: [&[u8; 9]; 8] = [
-        b".OO...OO.",
-        b"OHFO.OFFO",
-        b"OFFFOFFFO",
-        b"OFFFFFFSO",
-        b".OFFFFSO.",
-        b"..OFFAO..",
-        b"...OSO...",
-        b"....O....",
-    ];
+    let color_at = |ch: u8| -> Option<u16> {
+        match ch {
+            b'.' => None,
+            b'O' => Some(if filled { outline_filled } else { outline_empty }),
+            b'H' => Some(if filled { highlight } else { empty_fill }),
+            b'F' => Some(if filled { fill_main } else { empty_fill }),
+            b'S' => Some(if filled { fill_shade } else { empty_fill }),
+            b'A' => Some(if filled { accent2 } else { empty_fill }),
+            _ => None,
+        }
+    };
     let cell_w = u16::try_from(scale.max(1)).unwrap_or(1);
-    for (row_idx, row) in GRID.iter().enumerate() {
+    for (row_idx, row) in PIXEL_HEART_GRID.iter().enumerate() {
         let py = y0 + (row_idx as i16) * scale;
         let mut col = 0usize;
         while col < row.len() {
-            let color = match row[col] {
-                b'.' => None,
-                b'O' => Some(if filled { outline_filled } else { outline_empty }),
-                b'H' => Some(if filled { highlight } else { empty_fill }),
-                b'F' => Some(if filled { fill_main } else { empty_fill }),
-                b'S' => Some(if filled { fill_shade } else { empty_fill }),
-                b'A' => Some(if filled { accent2 } else { empty_fill }),
-                _ => None,
-            };
-            let Some(c) = color else {
+            let Some(c) = color_at(row[col]) else {
                 col += 1;
                 continue;
             };
             let start = col;
             col += 1;
-            while col < row.len() {
-                let next_c = match row[col] {
-                    b'.' => None,
-                    b'O' => Some(if filled { outline_filled } else { outline_empty }),
-                    b'H' => Some(if filled { highlight } else { empty_fill }),
-                    b'F' => Some(if filled { fill_main } else { empty_fill }),
-                    b'S' => Some(if filled { fill_shade } else { empty_fill }),
-                    b'A' => Some(if filled { accent2 } else { empty_fill }),
-                    _ => None,
-                };
-                if next_c != Some(c) {
-                    break;
-                }
+            while col < row.len() && color_at(row[col]) == Some(c) {
                 col += 1;
             }
             let span = u16::try_from(col - start).unwrap_or(1);
@@ -1213,6 +1193,47 @@ mod tests {
             "expected panel fills plus 3 crisp pixel hearts"
         );
         assert!(matches!(cmds.last(), Some(DrawCmd::Present)));
+
+        // Worst-case 3/3 filled hearts must stay well under the 255-cmd / 2048-byte COBS frame budget.
+        let full_call = pusher
+            .plan_ambient_draw(
+                "Pincer",
+                "excited",
+                "cyber-arcade",
+                Some("all 3 hearts filled and sparkling"),
+                TamagotchiStats {
+                    happiness: 100,
+                    energy: 100,
+                    focus_xp: 999,
+                    hearts: 3,
+                },
+                Some((&digest, (2, -2))),
+            )?
+            .ok_or("expected full-hearts hw.draw")?;
+        let full_cmds: Vec<DrawCmd> = serde_json::from_value(full_call.arguments["commands"].clone())?;
+        assert!(
+            full_cmds.len() <= 255,
+            "OLED ambient frame command count {} exceeds wire byte cap",
+            full_cmds.len()
+        );
+        // Conservative COBS wire estimate: each FillRect=11B, DrawRect=12B, BlitAsset=37B, Clear=3B, Present=1B, DrawText=8+len.
+        let estimated_wire_bytes: usize = 2
+            + full_cmds
+                .iter()
+                .map(|c| match c {
+                    DrawCmd::Clear { .. } => 3,
+                    DrawCmd::FillRect { .. } => 11,
+                    DrawCmd::DrawRect { .. } => 12,
+                    DrawCmd::BlitAsset { .. } => 37,
+                    DrawCmd::DrawText { text, .. } => 8 + text.len(),
+                    DrawCmd::Present => 1,
+                    _ => 16,
+                })
+                .sum::<usize>();
+        assert!(
+            estimated_wire_bytes < 2_000,
+            "worst-case 3-heart OLED frame estimated {estimated_wire_bytes}B >= 2000B COBS packet budget"
+        );
         Ok(())
     }
 }

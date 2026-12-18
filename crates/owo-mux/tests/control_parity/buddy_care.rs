@@ -248,3 +248,166 @@ pub(super) fn replay() -> Result {
     );
     Ok(())
 }
+
+fn exercise_prop_event(entry: Entry, root: &Path) -> Result<(u8, String, Option<Value>)> {
+    let socket = root.join("owod.sock");
+    let _hub = HubServer::bind(&socket, MicrokernelHub::open(HubConfig::in_dir(root))?)?;
+    {
+        let mut admin = RpcClient::connect(&socket, LIMIT)?;
+        let params: Map<String, Value> = serde_json::from_value(json!({
+            "entries": [
+                { "key": "display.mode", "value": "fun" },
+                { "key": "buddy.enabled", "value": true }
+            ]
+        }))?;
+        let _ = admin.call_raw("config.set", params)?;
+    }
+
+    let buddy_root = root.join("buddy");
+    let prop_dir = buddy_root
+        .join("global")
+        .join("props")
+        .join("temple-brazier");
+    fs::create_dir_all(&prop_dir)?;
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../spec/schemas/v2/fixtures/valid/prop-pack-temple-brazier.json");
+    fs::copy(&fixture, prop_dir.join("prop.json"))?;
+    let png = owo_packs::encode_rgba_png(144, 72, &vec![255u8; 144 * 72 * 4])?;
+    fs::write(prop_dir.join("temple-brazier.png"), png)?;
+
+    let mut cfg = BuddyServiceConfig::new(buddy_root);
+    cfg.display_mode = "fun".to_owned();
+    cfg.buddy_enabled = true;
+    let (svc, _) = BuddyService::new_manual(cfg, Arc::new(SimClock::new(10_000)))?;
+    let shared_svc = Arc::new(Mutex::new(svc));
+    let stop_buddy = Arc::new(AtomicBool::new(false));
+    let buddy_handle = {
+        let path = socket.clone();
+        let service = Arc::clone(&shared_svc);
+        let signal = Arc::clone(&stop_buddy);
+        thread::spawn(move || run_owod_service_loop(&path, service, signal))
+    };
+
+    let result = (|| -> Result<_> {
+        let mut observer = RpcClient::connect(&socket, LIMIT)?;
+        let mut read_ambient = || -> Result<Option<Value>> {
+            let params: Map<String, Value> = serde_json::from_value(json!({
+                "service_id": BUDDY_SERVICE_ID,
+                "key": STATE_KEY_AMBIENT
+            }))?;
+            let res = observer.call_raw("state.get", params)?;
+            Ok(Value::Object(res)["entries"]
+                .as_array()
+                .and_then(|arr| arr.first())
+                .and_then(|e| e.get("payload"))
+                .cloned())
+        };
+        until(|| Ok(read_ambient()?.is_some_and(|p| p["hearts"] == json!(2))))?;
+
+        let reply = match entry {
+            Entry::Settings => {
+                let mut mux = MuxRuntime::new(
+                    ManualClock::new(10_000),
+                    MetalOffscreenTarget::new()?,
+                    MockAudioBackend::new(),
+                    true,
+                )?;
+                let temple_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("../../spec/packs/biomes/ancient-temple");
+                let _ = owo_mux::pack_loader::load_biome_pack_dir(
+                    &temple_dir,
+                    mux.shell_mut().palette_registry_mut(),
+                )?;
+                mux.shell_mut().set_display_mode(DisplayMode::Fun);
+                mux.shell_mut().set_buddy_enabled(true);
+                let shared_mux = Arc::new(Mutex::new(mux));
+                let stop_mux = Arc::new(AtomicBool::new(false));
+                let mux_handle = {
+                    let path = socket.clone();
+                    let rt = Arc::clone(&shared_mux);
+                    let signal = Arc::clone(&stop_mux);
+                    thread::spawn(move || run_owod_mux_loop(&path, rt, signal))
+                };
+                let click_res = (|| -> Result<()> {
+                    let mut guard = shared_mux.lock().map_err(|_| "mux lock")?;
+                    let batch = InjectBatchParams {
+                        surface: Some("mux".into()),
+                        events: vec![InjectEvent::PointerClick {
+                            x: 0.0,
+                            y: 0.0,
+                            button: Some("left".into()),
+                            count: 1,
+                            target_id: Some("habitat_prop_left".into()),
+                        }],
+                        extra: Map::new(),
+                    };
+                    let _ = guard.inject(&batch)?;
+                    drop(guard);
+                    until(|| Ok(read_ambient()?.is_some_and(|p| p["hearts"] == json!(3))))?;
+                    Ok(())
+                })();
+                stop_mux.store(true, Ordering::SeqCst);
+                let _ = mux_handle.join();
+                click_res?;
+                None
+            }
+            Entry::Cli | Entry::Mcp => {
+                let r = invoke_frontend(
+                    entry,
+                    &socket,
+                    "buddy",
+                    "prop_event",
+                    json!({"prop_id": "temple-brazier", "event": "tap"}),
+                )?
+                .ok_or("missing prop_event reply")?;
+                until(|| Ok(read_ambient()?.is_some_and(|p| p["hearts"] == json!(3))))?;
+                Some(r)
+            }
+            Entry::Keyboard | Entry::Simulator => return Err("unsupported entry".into()),
+        };
+
+        let after = read_ambient()?.ok_or("missing ambient after prop_event")?;
+        let hearts = u8::try_from(after["hearts"].as_u64().ok_or("missing hearts")?)?;
+        let pose = after["pose"].as_str().ok_or("missing pose")?.to_owned();
+        Ok((hearts, pose, reply))
+    })();
+
+    stop_buddy.store(true, Ordering::SeqCst);
+    let _ = buddy_handle.join();
+    result
+}
+
+pub(super) fn prop_event_replay() -> Result {
+    let mut traces = Vec::new();
+    let mut replies = Vec::new();
+    for entry in [Entry::Settings, Entry::Cli, Entry::Mcp] {
+        let root = std::env::temp_dir()
+            .join(format!("t5-buddy-prop-{}-{entry:?}", std::process::id()));
+        if root.exists() {
+            fs::remove_dir_all(&root)?;
+        }
+        fs::DirBuilder::new().mode(0o700).create(&root)?;
+        let res = exercise_prop_event(entry, &root);
+        let _ = fs::remove_dir_all(&root);
+        let (hearts, pose, reply) = res?;
+        assert_eq!(hearts, 3);
+        assert_eq!(pose, "happy");
+        traces.push((hearts, pose));
+        replies.extend(reply);
+    }
+    assert_eq!(traces[0], traces[1]);
+    assert_eq!(traces[1], traces[2]);
+    assert_eq!(replies.len(), 2);
+    assert_eq!(replies[0]["hearts"], json!(3));
+    assert_eq!(replies[0], replies[1]);
+    println!(
+        "{}",
+        json!({
+            "action": "buddy.prop_event",
+            "case": "habitat prop click / CLI / MCP tap fills hearts 2->3",
+            "status": "verified",
+            "duplicate_control": "detected"
+        })
+    );
+    Ok(())
+}

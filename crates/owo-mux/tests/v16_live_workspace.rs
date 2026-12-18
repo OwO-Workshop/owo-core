@@ -8517,6 +8517,25 @@ fn ticket_393_biome_minecraft_hearts_all_10_biomes_click_fill_and_boring_isolati
 
     // 3. Clicking habitat_hearts fills hearts (1 -> 2 -> 3) and triggers sparkle at 3 while
     //    queueing BuddyShellAction::Care { action: "pet" }.
+    // Out-of-range JSON hearts (e.g. 256) must saturate to 3 rather than wrapping mod 256 to 0.
+    let ambient_overflow = json!({
+        "active_buddy_id": "pincer",
+        "hearts": 256,
+        "stats": { "happiness": 80, "energy": 80, "focus_xp": 0, "hearts": 256 },
+        "sleeping": false
+    });
+    rt.apply_state_delta(
+        Some("buddy"),
+        "buddy.ambient",
+        false,
+        ambient_overflow.as_object(),
+    );
+    assert_eq!(
+        rt.shell().left_rail().habitat().hearts(),
+        3,
+        "JSON hearts=256 must clamp to 3 without u8 wraparound"
+    );
+
     let ambient_one = json!({
         "active_buddy_id": "pincer",
         "hearts": 1,

@@ -17,7 +17,7 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use crate::brain::BrainKind;
-use crate::care::HEARTS_MAX;
+use crate::care::{CareAction, HEARTS_MAX};
 use crate::db::{BuddyDb, BUDDY_DB_FILENAME};
 use crate::error::BuddyError;
 use crate::service::{run_owod_service_loop, should_self_exit, BuddyService, BuddyServiceConfig};
@@ -264,10 +264,31 @@ fn load_embedded_app_icon() -> Result<OwnedObjc, BuddyError> {
     Ok(OwnedObjc::from_owned(image_ptr))
 }
 
-/// Builds a crisp 2× Retina (`32×32` px -> `16×16` pt) monochrome template `NSImage`
-/// containing the official OwO Workshop pixel-head silhouette for `NSStatusItem`.
-fn build_pixel_head_status_image() -> Result<OwnedObjc, BuddyError> {
-    let (width, height, rgba) = render_pixel_head_template_rgba(2);
+/// Builds a crisp RGBA8 `NSImage` at `logical_size` from raw pixel bytes (validates dimensions
+/// before allocating any AppKit objects so error paths never leak).
+fn build_rgba_ns_image(
+    width: usize,
+    height: usize,
+    rgba: &[u8],
+    logical_size: NSSize,
+    template: bool,
+) -> Result<OwnedObjc, BuddyError> {
+    let bytes_per_row = width
+        .checked_mul(4)
+        .and_then(|v| isize::try_from(v).ok())
+        .ok_or_else(|| BuddyError::InvalidParams("bitmap width overflow".into()))?;
+    let w_isize = isize::try_from(width)
+        .map_err(|_| BuddyError::InvalidParams("bitmap width overflow".into()))?;
+    let h_isize = isize::try_from(height)
+        .map_err(|_| BuddyError::InvalidParams("bitmap height overflow".into()))?;
+    let expected_len = width
+        .checked_mul(height)
+        .and_then(|px| px.checked_mul(4))
+        .ok_or_else(|| BuddyError::InvalidParams("bitmap size overflow".into()))?;
+    if rgba.len() != expected_len {
+        return Err(BuddyError::InvalidParams("bitmap RGBA buffer length mismatch".into()));
+    }
+
     let rep_cls = get_class(c"NSBitmapImageRep")?;
     let sel_alloc = get_sel(c"alloc")?;
     let sel_init = get_sel(
@@ -281,13 +302,6 @@ fn build_pixel_head_status_image() -> Result<OwnedObjc, BuddyError> {
     // SAFETY: Allocates +1 `NSBitmapImageRep*`.
     let rep_alloc = unsafe { msg_send!(rep_cls, sel_alloc => Option<NonNull<c_void>>) }
         .ok_or_else(|| BuddyError::InvalidParams("NSBitmapImageRep alloc nil".into()))?;
-    let bytes_per_row = isize::try_from(width * 4)
-        .map_err(|_| BuddyError::InvalidParams("bitmap width overflow".into()))?;
-    let w_isize = isize::try_from(width)
-        .map_err(|_| BuddyError::InvalidParams("bitmap width overflow".into()))?;
-    let h_isize = isize::try_from(height)
-        .map_err(|_| BuddyError::InvalidParams("bitmap height overflow".into()))?;
-
     // SAFETY: Passing NULL planes lets AppKit allocate internal backing storage of exact size.
     let rep_ptr = unsafe {
         msg_send!(
@@ -322,94 +336,55 @@ fn build_pixel_head_status_image() -> Result<OwnedObjc, BuddyError> {
     let image_cls = get_class(c"NSImage")?;
     let sel_init_size = get_sel(c"initWithSize:")?;
     let sel_add_rep = get_sel(c"addRepresentation:")?;
-    let sel_set_template = get_sel(c"setTemplate:")?;
     // SAFETY: Allocates +1 `NSImage*`.
     let img_alloc = unsafe { msg_send!(image_cls, sel_alloc => Option<NonNull<c_void>>) }
         .ok_or_else(|| BuddyError::InvalidParams("NSImage alloc nil".into()))?;
-    let logical_size = NSSize {
-        width: 16.0,
-        height: 16.0,
-    };
-    // SAFETY: Initializes `NSImage` at 16×16 pt logical size.
+    // SAFETY: Initializes `NSImage` at requested logical size.
     let img_ptr = unsafe {
         msg_send!(img_alloc, sel_init_size, (logical_size, NSSize) => Option<NonNull<c_void>>)
     }
     .ok_or_else(|| BuddyError::InvalidParams("NSImage initWithSize: nil".into()))?;
     let img = OwnedObjc::from_owned(img_ptr);
 
-    // SAFETY: Attaches 32×32 px representation and marks image monochrome template.
+    // SAFETY: Attaches bitmap representation and marks template flag when requested.
     unsafe {
         msg_send!(img.as_non_null(), sel_add_rep, (rep.as_non_null(), NonNull<c_void>) => ());
-        msg_send!(img.as_non_null(), sel_set_template, (1_i8, i8) => ());
+        if template {
+            msg_send!(img.as_non_null(), get_sel(c"setTemplate:")?, (1_i8, i8) => ());
+        }
     }
     Ok(img)
+}
+
+/// Builds a crisp 2× Retina (`32×32` px -> `16×16` pt) monochrome template `NSImage`
+/// containing the official OwO Workshop pixel-head silhouette for `NSStatusItem`.
+fn build_pixel_head_status_image() -> Result<OwnedObjc, BuddyError> {
+    let (width, height, rgba) = render_pixel_head_template_rgba(2);
+    build_rgba_ns_image(
+        width,
+        height,
+        &rgba,
+        NSSize {
+            width: 16.0,
+            height: 16.0,
+        },
+        true,
+    )
 }
 
 /// Builds a crisp 2× Retina (`54×48` px -> `27×24` pt) biome-styled Minecraft pixel heart `NSImage`.
 fn build_biome_heart_image(biome_id: &str, filled: bool) -> Result<OwnedObjc, BuddyError> {
     let (width, height, rgba) = render_studio_heart_rgba(biome_id, filled, 6);
-    let rep_cls = get_class(c"NSBitmapImageRep")?;
-    let sel_alloc = get_sel(c"alloc")?;
-    let sel_init = get_sel(
-        c"initWithBitmapDataPlanes:pixelsWide:pixelsHigh:bitsPerSample:samplesPerPixel:hasAlpha:isPlanar:colorSpaceName:bytesPerRow:bitsPerPixel:",
-    )?;
-    // SAFETY: Static AppKit `NSString*` constant.
-    let color_space_name = unsafe { NSDeviceRGBColorSpace }.ok_or_else(|| {
-        BuddyError::InvalidParams("NSDeviceRGBColorSpace symbol was null".into())
-    })?;
-    let rep_alloc = unsafe { msg_send!(rep_cls, sel_alloc => Option<NonNull<c_void>>) }
-        .ok_or_else(|| BuddyError::InvalidParams("NSBitmapImageRep alloc nil".into()))?;
-    let bytes_per_row = isize::try_from(width * 4)
-        .map_err(|_| BuddyError::InvalidParams("heart bitmap width overflow".into()))?;
-    let w_isize = isize::try_from(width)
-        .map_err(|_| BuddyError::InvalidParams("heart bitmap width overflow".into()))?;
-    let h_isize = isize::try_from(height)
-        .map_err(|_| BuddyError::InvalidParams("heart bitmap height overflow".into()))?;
-    let rep_ptr = unsafe {
-        msg_send!(
-            rep_alloc,
-            sel_init,
-            (std::ptr::null_mut::<*mut u8>(), *mut *mut u8),
-            (w_isize, isize),
-            (h_isize, isize),
-            (8_isize, isize),
-            (4_isize, isize),
-            (1_i8, i8),
-            (0_i8, i8),
-            (color_space_name, NonNull<c_void>),
-            (bytes_per_row, isize),
-            (32_isize, isize) => Option<NonNull<c_void>>
-        )
-    }
-    .ok_or_else(|| BuddyError::InvalidParams("NSBitmapImageRep init failed".into()))?;
-    let rep = OwnedObjc::from_owned(rep_ptr);
-    let sel_bitmap_data = get_sel(c"bitmapData")?;
-    let dst: *mut u8 = unsafe { msg_send!(rep.as_non_null(), sel_bitmap_data => *mut u8) };
-    if dst.is_null() {
-        return Err(BuddyError::InvalidParams("NSBitmapImageRep bitmapData null".into()));
-    }
-    // SAFETY: `rgba.len() == width * height * 4` and `dst` is non-overlapping AppKit buffer.
-    unsafe {
-        std::ptr::copy_nonoverlapping(rgba.as_ptr(), dst, rgba.len());
-    }
-    let image_cls = get_class(c"NSImage")?;
-    let sel_init_size = get_sel(c"initWithSize:")?;
-    let sel_add_rep = get_sel(c"addRepresentation:")?;
-    let img_alloc = unsafe { msg_send!(image_cls, sel_alloc => Option<NonNull<c_void>>) }
-        .ok_or_else(|| BuddyError::InvalidParams("NSImage alloc nil".into()))?;
-    let logical_size = NSSize {
-        width: 27.0,
-        height: 24.0,
-    };
-    let img_ptr = unsafe {
-        msg_send!(img_alloc, sel_init_size, (logical_size, NSSize) => Option<NonNull<c_void>>)
-    }
-    .ok_or_else(|| BuddyError::InvalidParams("NSImage initWithSize: nil".into()))?;
-    let img = OwnedObjc::from_owned(img_ptr);
-    unsafe {
-        msg_send!(img.as_non_null(), sel_add_rep, (rep.as_non_null(), NonNull<c_void>) => ());
-    }
-    Ok(img)
+    build_rgba_ns_image(
+        width,
+        height,
+        &rgba,
+        NSSize {
+            width: 27.0,
+            height: 24.0,
+        },
+        false,
+    )
 }
 
 fn make_heart_button(
@@ -1015,7 +990,7 @@ fn render_buddy_tab(
             )?,
         )?;
     } else {
-        // shortcut: caps visible picker rows to fit fixed 462px panel above bottom hearts bar
+        // shortcut: caps visible picker rows to fit fixed 462px panel above bottom hearts bar, add NSScrollView if pack counts exceed 6
         for (idx, buddy) in snap.buddies.iter().take(6).enumerate() {
             let y = 140.0 + (idx as f64) * 32.0;
             let title = if buddy.active {
@@ -1398,7 +1373,7 @@ fn dispatch_tag_action(state: &mut MainThreadUiState, tag: isize) {
             }
         }
         TAG_DOCK_PET | TAG_CARE_PET | TAG_MENU_PET => {
-            let _ = state.vm.click_heart(&state.transport);
+            let _ = state.vm.care(&state.transport, CareAction::Pet);
         }
         TAG_DOCK_RELOAD => {
             let _ = state.vm.pack_reload(&state.transport);

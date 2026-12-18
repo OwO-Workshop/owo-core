@@ -9,6 +9,18 @@
 
 use serde::{Deserialize, Serialize};
 
+/// Canonical `9x8` Minecraft-style pixel heart bitmap shared by OLED (`hw_push`) and `OwO Buddy.app`.
+pub(crate) const PIXEL_HEART_GRID: [&[u8; 9]; 8] = [
+    b".OO...OO.",
+    b"OHFO.OFFO",
+    b"OFFFOFFFO",
+    b"OFFFFFFSO",
+    b".OFFFFSO.",
+    b"..OFFAO..",
+    b"...OSO...",
+    b"....O....",
+];
+
 /// Maximum number of biome-styled Buddy hearts (`0..=3`).
 pub const HEARTS_MAX: u8 = 3;
 /// Non-punishing soft floor for buddy happiness.
@@ -70,11 +82,16 @@ pub struct TamagotchiStats {
 
 impl From<RawTamagotchiStats> for TamagotchiStats {
     fn from(raw: RawTamagotchiStats) -> Self {
-        let happiness = clamp_u8(raw.happiness, HAPPINESS_MIN, HAPPINESS_MAX);
+        let mut happiness = clamp_u8(raw.happiness, HAPPINESS_MIN, HAPPINESS_MAX);
         let energy = clamp_u8(raw.energy, ENERGY_MIN, ENERGY_MAX);
         let hearts = match raw.hearts {
-            Some(h) if h <= HEARTS_MAX => h,
-            Some(_) => HEARTS_MAX,
+            Some(h) => {
+                let clamped = h.min(HEARTS_MAX);
+                if hearts_from_happiness(happiness) != clamped {
+                    happiness = happiness_for_hearts(clamped);
+                }
+                clamped
+            }
             None => hearts_from_happiness(happiness),
         };
         Self {

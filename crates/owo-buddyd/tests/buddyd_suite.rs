@@ -3138,6 +3138,10 @@ fn ticket_393_three_hearts_fill_decay_prop_interaction_and_legacy_compat(
     let legacy: TamagotchiStats =
         serde_json::from_value(json!({"happiness": 60, "energy": 55, "focus_xp": 7}))?;
     assert_eq!(legacy.hearts, 1);
+    let reconciled: TamagotchiStats =
+        serde_json::from_value(json!({"happiness": 100, "energy": 55, "focus_xp": 7, "hearts": 1}))?;
+    assert_eq!(reconciled.hearts, 1);
+    assert_eq!(reconciled.happiness, 60);
 
     // 2. Gentle awake decay drains hearts; Boring mode and sleeping pause heart decay.
     let mut stats = TamagotchiStats::default();
@@ -3175,7 +3179,6 @@ fn ticket_393_three_hearts_fill_decay_prop_interaction_and_legacy_compat(
         BuddyServiceConfig::new(buddy_root.clone()),
         Arc::clone(&clock) as Arc<dyn Clock + Send + Sync>,
     )?;
-    // Seed a buddy profile at 1 heart (happiness=60) and verify prop_event + care fill up.
     let db_path = buddy_root.join(BUDDY_DB_FILENAME);
     assert_eq!(read_sqlite_header_user_version(&db_path)?, 1);
     assert_eq!(svc.ambient_state().hearts, 2);

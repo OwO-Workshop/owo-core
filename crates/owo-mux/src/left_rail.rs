@@ -2036,7 +2036,7 @@ impl LeftRailState {
         let explicit_hearts = obj
             .get("hearts")
             .and_then(serde_json::Value::as_u64)
-            .map(|v| (v as u8).min(HABITAT_HEARTS_MAX));
+            .map(|v| v.min(u64::from(HABITAT_HEARTS_MAX)) as u8);
         if let (Some(h), Some(e), Some(xp)) = (happiness, energy, focus_xp) {
             let hearts = explicit_hearts.unwrap_or_else(|| {
                 ((h.clamp(40, 100) - 40 + 10) / 20).min(HABITAT_HEARTS_MAX)
@@ -2117,7 +2117,7 @@ impl LeftRailState {
         if let Some(hearts) = obj
             .get("hearts")
             .and_then(serde_json::Value::as_u64)
-            .map(|v| (v as u8).min(HABITAT_HEARTS_MAX))
+            .map(|v| v.min(u64::from(HABITAT_HEARTS_MAX)) as u8)
         {
             self.habitat.ambient.hearts = Some(hearts);
             self.habitat.hearts_local = hearts;

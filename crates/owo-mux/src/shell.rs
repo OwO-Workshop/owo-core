@@ -3896,7 +3896,7 @@ impl BoringShell {
                     .push(BuddyShellAction::Select { buddy_id: resolved });
             }
             HelperWorkspaceAction::Care { action } => {
-                self.trigger_buddy_care(&action, now_ms);
+                self.trigger_buddy_care(&action);
             }
             HelperWorkspaceAction::OpenSettings => {
                 self.close_all_overlays();
@@ -5836,7 +5836,7 @@ impl BoringShell {
         }
     }
 
-    fn trigger_buddy_care(&mut self, action: &str, _now_ms: u64) {
+    fn trigger_buddy_care(&mut self, action: &str) {
         if !matches!(action, "pet" | "feed" | "play" | "nap" | "wake") {
             return;
         }
@@ -5941,7 +5941,7 @@ impl BoringShell {
                 self.push_helper_line(HelperLogKind::Ok, format!("[OK] buddy.animate -> {anim}"));
             }
             HelperIntent::Care(action) => {
-                self.trigger_buddy_care(action, now_ms);
+                self.trigger_buddy_care(action);
                 self.push_helper_line(HelperLogKind::Ok, format!("[OK] buddy.care -> {action}"));
             }
             HelperIntent::SlashShorthand(slug) => {
@@ -14743,7 +14743,7 @@ impl BoringShell {
                         "pet"
                     };
                     let (next_hearts, already_full) = self.left_rail.habitat_interact_hearts();
-                    self.trigger_buddy_care(care, now_ms);
+                    self.trigger_buddy_care(care);
                     return if already_full {
                         format!("click:habitat_hearts->sparkle:{next_hearts}")
                     } else {
@@ -14764,7 +14764,7 @@ impl BoringShell {
                         "pet"
                     };
                     let _ = self.left_rail.habitat_interact_hearts();
-                    self.trigger_buddy_care(care, now_ms);
+                    self.trigger_buddy_care(care);
                 }
                 "click:habitat_bubble".to_owned()
             }
@@ -14796,7 +14796,9 @@ impl BoringShell {
                     };
                     let event = if is_double { "double_tap" } else { "tap" };
                     let meta = self.left_rail.habitat_click_prop(side);
-                    let _ = self.left_rail.habitat_interact_hearts();
+                    if !self.left_rail.habitat().ambient().sleeping {
+                        let _ = self.left_rail.habitat_interact_hearts();
+                    }
                     self.pending_buddy_actions.push(BuddyShellAction::PropEvent {
                         prop_id: meta.prop_id.to_owned(),
                         event: event.to_owned(),
@@ -14868,7 +14870,7 @@ impl BoringShell {
                     "pet"
                 };
                 let (next_hearts, already_full) = self.left_rail.habitat_interact_hearts();
-                self.trigger_buddy_care(care, now_ms);
+                self.trigger_buddy_care(care);
                 if already_full {
                     format!("click:buddy_picker_hearts->sparkle:{next_hearts}")
                 } else {
@@ -14877,24 +14879,8 @@ impl BoringShell {
             }
             "buddy_care_pet" => {
                 let _ = self.left_rail.habitat_interact_hearts();
-                self.trigger_buddy_care("pet", now_ms);
+                self.trigger_buddy_care("pet");
                 "click:buddy_care:pet".to_owned()
-            }
-            "buddy_care_feed" => {
-                self.trigger_buddy_care("feed", now_ms);
-                "click:buddy_care:feed".to_owned()
-            }
-            "buddy_care_play" => {
-                self.trigger_buddy_care("play", now_ms);
-                "click:buddy_care:play".to_owned()
-            }
-            "buddy_care_nap" => {
-                self.trigger_buddy_care("nap", now_ms);
-                "click:buddy_care:nap".to_owned()
-            }
-            "buddy_care_wake" => {
-                self.trigger_buddy_care("wake", now_ms);
-                "click:buddy_care:wake".to_owned()
             }
             "buddy_picker_close" => {
                 self.clear_buddy_picker_overlay();

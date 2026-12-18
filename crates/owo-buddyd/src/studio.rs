@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
 use crate::brain::{resolve_available_biomes, BrainKind, BUDDY_SERVICE_ID};
-use crate::care::{CareAction, TamagotchiStats, HEARTS_MAX};
+use crate::care::{CareAction, TamagotchiStats, HEARTS_MAX, PIXEL_HEART_GRID};
 use crate::error::BuddyError;
 use crate::hw_push::resolve_oled_biome_palette;
 use crate::service::{AmbientBuddyState, FALLBACK_BUDDY_ID, STATE_KEY_AMBIENT};
@@ -283,16 +283,6 @@ pub fn render_pixel_head_template_rgba(scale: usize) -> (usize, usize, Vec<u8>) 
 /// (`scale >= 1`, e.g., `scale = 3` -> `27x24` px) for `OwO Buddy.app`.
 #[must_use]
 pub fn render_studio_heart_rgba(biome_id: &str, filled: bool, scale: usize) -> (usize, usize, Vec<u8>) {
-    const GRID: [&[u8; 9]; 8] = [
-        b".OO...OO.",
-        b"OHFO.OFFO",
-        b"OFFFOFFFO",
-        b"OFFFFFFSO",
-        b".OFFFFSO.",
-        b"..OFFAO..",
-        b"...OSO...",
-        b"....O....",
-    ];
     let pal = BuddyStudioPalette::for_biome(biome_id);
     let s = scale.max(1);
     let width = 9 * s;
@@ -304,7 +294,7 @@ pub fn render_studio_heart_rgba(biome_id: &str, filled: bool, scale: usize) -> (
         (u16::from(pal.accent.2) * 7 / 10) as u8,
     );
     let empty_rim = blend_rgb(pal.button_bg, pal.border, 45);
-    for (gy, row) in GRID.iter().enumerate() {
+    for (gy, row) in PIXEL_HEART_GRID.iter().enumerate() {
         for (gx, ch) in row.iter().enumerate() {
             let rgba = match ch {
                 b'.' => continue,
@@ -815,13 +805,20 @@ impl StudioControlTransport for OwodStudioClient {
             .ok()
             .and_then(|res| res.get("entries").and_then(Value::as_array).cloned())
             .unwrap_or_default();
-        let ambient: Option<AmbientBuddyState> = all_state_entries
+        let ambient_payload = all_state_entries
             .iter()
             .find(|entry| {
                 entry.get("service_id").and_then(Value::as_str) == Some(BUDDY_SERVICE_ID)
                     && entry.get("key").and_then(Value::as_str) == Some(STATE_KEY_AMBIENT)
             })
-            .and_then(|e| e.get("payload").cloned())
+            .and_then(|e| e.get("payload"))
+            .cloned();
+        let ambient_explicit_hearts = ambient_payload
+            .as_ref()
+            .and_then(|p| p.get("hearts"))
+            .and_then(Value::as_u64)
+            .map(|h| h.min(u64::from(HEARTS_MAX)) as u8);
+        let ambient: Option<AmbientBuddyState> = ambient_payload
             .and_then(|payload| serde_json::from_value(payload).ok());
 
         let mut snap = BuddyStudioSnapshot {
@@ -874,7 +871,7 @@ impl StudioControlTransport for OwodStudioClient {
             }
         }
         if let Some(hearts) = status.get("hearts").and_then(Value::as_u64) {
-            snap.stats.hearts = (hearts as u8).min(HEARTS_MAX);
+            snap.stats.hearts = hearts.min(u64::from(HEARTS_MAX)) as u8;
         }
         if let Some(pack_idx) = status.get("pack_index") {
             if let Some(rev) = pack_idx.get("pack_rev").and_then(Value::as_u64) {
@@ -895,6 +892,9 @@ impl StudioControlTransport for OwodStudioClient {
             snap.marker = amb.marker;
             snap.sleeping = amb.sleeping;
             snap.stats = amb.stats;
+            if let Some(h) = ambient_explicit_hearts {
+                snap.stats.hearts = h;
+            }
         }
 
         if let Some(arr) = list.get("buddies").and_then(Value::as_array) {
@@ -1260,14 +1260,6 @@ impl BuddyStudioViewModel {
                 "Status unavailable while disconnected from owod.".to_owned()
             }
         }
-    }
-
-    /// Click handler for any of the 3 bottom biome hearts (`buddy.care { action: "pet" }`).
-    pub fn click_heart(
-        &mut self,
-        transport: &dyn StudioControlTransport,
-    ) -> Result<(), BuddyError> {
-        self.care(transport, CareAction::Pet)
     }
 
     #[must_use]
