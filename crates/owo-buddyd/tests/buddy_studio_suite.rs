@@ -801,3 +801,130 @@ fn studio_poll_timeout_is_bounded_on_hung_socket() -> Result<(), Box<dyn std::er
     let _ = accept_thread.join();
     Ok(())
 }
+
+#[test]
+fn studio_biome_palette_filter_one_click_toggle_fleet_health_and_switch_to_boring(
+) -> Result<(), Box<dyn std::error::Error>> {
+    use owo_buddyd::{
+        BuddyStudioPalette, FleetHealthSummary, filter_studio_biome_packs,
+        should_close_on_status_click, summarize_fleet_health,
+    };
+
+    // 1. Non-pack entries `clean-studio` / `pixel-biome` are never prepended or kept.
+    let packs = filter_studio_biome_packs([
+        "clean-studio",
+        "Clean-Studio",
+        "pixel-biome",
+        "PIXEL-BIOME",
+        "Space",
+        "ancient-temple",
+        "space",
+    ]);
+    assert_eq!(packs, vec!["ancient-temple".to_owned(), "space".to_owned()]);
+    assert!(
+        owo_buddyd::BuddyStudioSnapshot::default()
+            .available_biomes
+            .is_empty(),
+        "default snapshot must not fabricate clean-studio/pixel-biome entries"
+    );
+
+    // 2. Live biome palette varies dynamically across biomes.
+    let temple = BuddyStudioPalette::for_biome("ancient-temple");
+    let space = BuddyStudioPalette::for_biome("space");
+    let sakura = BuddyStudioPalette::for_biome("sakura-shrine");
+    assert_ne!(temple.accent, space.accent);
+    assert_ne!(space.accent, sakura.accent);
+    assert_ne!(temple.root_bg, space.root_bg);
+
+    // 3. 1-click menu-bar toggle predicate: unfocused panel opens/activates on click 1 instead of closing.
+    assert!(!should_close_on_status_click(false, false, false, false));
+    assert!(!should_close_on_status_click(false, true, false, false));
+    assert!(should_close_on_status_click(false, true, true, false));
+    assert!(should_close_on_status_click(false, true, false, true));
+    assert!(!should_close_on_status_click(true, true, true, true));
+
+    // 4. FleetHealthSummary detects version skew and permissions needing action.
+    let health_map = serde_json::json!({
+        "build_commit": "aaaa111",
+        "services": [
+            { "service_id": "mux", "online": true, "build_commit": "aaaa111" },
+            { "service_id": "ptyd", "online": true, "build_commit": "aaaa111" },
+            { "service_id": "speak", "online": true, "build_commit": "old0000" },
+            { "service_id": "harness", "online": true, "build_commit": "🦀βγδεζηθ" },
+            { "service_id": "macros", "online": false }
+        ]
+    });
+    let state_entries = vec![
+        serde_json::json!({
+            "service_id": "updater",
+            "key": "status",
+            "payload": {
+                "installed_commits": {
+                    "Core": " aaaa111 ",
+                    "SPEAK": "new9999",
+                    "harness": "🦀βγδεζηθ"
+                }
+            }
+        }),
+        serde_json::json!({
+            "service_id": "speak",
+            "key": "permissions",
+            "payload": {
+                "permissions": [
+                    { "id": "microphone", "required": true, "status": "denied", "requires_restart": false },
+                    { "id": "camera", "required": false, "status": "not_determined", "requires_restart": false }
+                ]
+            }
+        }),
+        serde_json::json!({
+            "service_id": "hw",
+            "key": "permissions",
+            "payload": {
+                "permissions": [
+                    { "id": "input_monitoring", "required": true, "status": "granted", "requires_restart": true }
+                ]
+            }
+        }),
+    ];
+    let summary = summarize_fleet_health(health_map.as_object(), &state_entries);
+    assert_eq!(
+        summary,
+        FleetHealthSummary {
+            owod_ok: true,
+            online_daemons: 4,
+            total_daemons: 5,
+            version_mismatch_count: 1,
+            permissions_needing_action: 2,
+        }
+    );
+    assert!(summary.needs_attention());
+    let badge = summary.badge_text();
+    assert!(badge.contains("owod OK (4/5)"), "badge={badge}");
+    assert!(badge.contains("1 version skew"), "badge={badge}");
+    assert!(badge.contains("2 perm action"), "badge={badge}");
+
+    // 5. Buddy tab biome badge + symmetric Switch to Boring (0 MB) via owod config.set.
+    let tmp = TempDir::new("switch-boring")?;
+    fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o700))?;
+    let hub_root = tmp.path().join("hub");
+    fs::create_dir_all(&hub_root)?;
+    let socket_path = tmp.path().join("owod.sock");
+    let hub = MicrokernelHub::open(HubConfig::in_dir(&hub_root))?;
+    let mut server = HubServer::bind(&socket_path, hub)?;
+
+    let transport = OwodStudioClient::with_timeout(socket_path.clone(), Duration::from_secs(2));
+    transport.set_config("display.mode", Value::String("fun".to_owned()))?;
+    let mut vm = BuddyStudioViewModel::new("~/.owo/buddy".to_owned());
+    vm.connection_state = StudioConnectionState::Connected;
+    vm.snapshot.display_biome = "space".to_owned();
+    vm.snapshot.available_biomes = vec!["ancient-temple".to_owned(), "space".to_owned()];
+    assert!(vm.display_biome_badge_text().contains("SPACE"));
+    assert!(vm.display_biome_badge_text().contains("space"));
+
+    vm.switch_to_boring(&transport)?;
+    assert!(vm.quit_requested);
+    assert_eq!(transport.read_display_mode()?.as_deref(), Some("boring"));
+
+    server.stop();
+    Ok(())
+}

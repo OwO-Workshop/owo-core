@@ -22,10 +22,10 @@ use crate::db::{BuddyDb, BUDDY_DB_FILENAME};
 use crate::error::BuddyError;
 use crate::service::{run_owod_service_loop, should_self_exit, BuddyService, BuddyServiceConfig};
 use crate::studio::{
-    display_buddy_root, effective_display_mode, render_pixel_head_template_rgba, step_studio_sync,
-    BuddyStudioLayout, BuddyStudioTab, BuddyStudioViewModel, OwodStudioClient,
-    StudioConnectionState, StudioControlTransport, StudioRect, StudioSyncOutcome,
-    STUDIO_POLL_TIMEOUT,
+    display_buddy_root, effective_display_mode, render_pixel_head_template_rgba,
+    should_close_on_status_click, step_studio_sync, BuddyStudioLayout, BuddyStudioPalette,
+    BuddyStudioTab, BuddyStudioViewModel, OwodStudioClient, StudioConnectionState,
+    StudioControlTransport, StudioRect, StudioSyncOutcome, STUDIO_POLL_TIMEOUT,
 };
 
 /// Embedded official OwO Workshop `AppIcon.icns` (self-contained in Option A `owo-buddyd`).
@@ -394,6 +394,7 @@ const TAG_BRAIN_OFF: isize = 402;
 const TAG_TOGGLE_ENABLED: isize = 500;
 const TAG_TOGGLE_AUDIO: isize = 501;
 const TAG_CYCLE_BIOME: isize = 502;
+const TAG_SWITCH_BORING: isize = 503;
 const TAG_BUDDY_PICK_BASE: isize = 1_000;
 const TAG_GEAR_TOGGLE_BASE: isize = 2_000;
 const TAG_MENU_OPEN: isize = 9_000;
@@ -484,12 +485,18 @@ struct MainThreadUiState {
     handler: NonNull<c_void>,
     status_item: NonNull<c_void>,
     panel: NonNull<c_void>,
+    root_view: NonNull<c_void>,
+    left_rail: NonNull<c_void>,
+    top_header: NonNull<c_void>,
     content_host: NonNull<c_void>,
+    brand_label: NonNull<c_void>,
     status_badge: NonNull<c_void>,
     header_title: NonNull<c_void>,
     header_feedback: NonNull<c_void>,
     pin_button: NonNull<c_void>,
+    close_button: NonNull<c_void>,
     nav_buttons: [NonNull<c_void>; 3],
+    dock_buttons: [NonNull<c_void>; 3],
     layout: BuddyStudioLayout,
     transport: OwodStudioClient,
     vm: BuddyStudioViewModel,
@@ -503,12 +510,10 @@ thread_local! {
 
 fn set_layer_bg(
     view: NonNull<c_void>,
-    r: u8,
-    g: u8,
-    b: u8,
+    rgb: (u8, u8, u8),
     alpha: f64,
     radius: f64,
-    border: Option<(u8, u8, u8, f64)>,
+    border: Option<((u8, u8, u8), f64)>,
 ) -> Result<(), BuddyError> {
     let sel_wants = get_sel(c"setWantsLayer:")?;
     let sel_layer = get_sel(c"layer")?;
@@ -519,16 +524,16 @@ fn set_layer_bg(
     let Some(layer) = (unsafe { msg_send!(view, sel_layer => Option<NonNull<c_void>>) }) else {
         return Ok(());
     };
-    let bg = cg_color_from_ns(ns_color_srgb(r, g, b, alpha)?)?;
+    let bg = cg_color_from_ns(ns_color_srgb(rgb.0, rgb.1, rgb.2, alpha)?)?;
     // SAFETY: `layer` is a valid `CALayer*` and `bg` is a valid `CGColorRef`.
     unsafe {
         msg_send!(layer, sel_bg, (bg, NonNull<c_void>) => ());
         msg_send!(layer, sel_radius, (radius, f64) => ());
     }
-    if let Some((br, bg_c, bb, width)) = border {
+    if let Some((b_rgb, width)) = border {
         let sel_bw = get_sel(c"setBorderWidth:")?;
         let sel_bc = get_sel(c"setBorderColor:")?;
-        let bc = cg_color_from_ns(ns_color_srgb(br, bg_c, bb, 1.0)?)?;
+        let bc = cg_color_from_ns(ns_color_srgb(b_rgb.0, b_rgb.1, b_rgb.2, 1.0)?)?;
         // SAFETY: Valid `CALayer*` and `CGColorRef`.
         unsafe {
             msg_send!(layer, sel_bw, (width, f64) => ());
@@ -600,6 +605,7 @@ fn make_button(
     tag: isize,
     target: NonNull<c_void>,
     active: bool,
+    pal: &BuddyStudioPalette,
 ) -> Result<NonNull<c_void>, BuddyError> {
     let cls = get_class(c"NSButton")?;
     let sel_alloc = get_sel(c"alloc")?;
@@ -623,11 +629,11 @@ fn make_button(
         msg_send!(btn, get_sel(c"setAction:")?, (sel_action, NonNull<c_void>) => ());
     }
     let (bg, border) = if active {
-        ((0x24_u8, 0x33_u8, 0x4A_u8), (0x4C_u8, 0x8B_u8, 0xF5_u8, 1.0))
+        (pal.active_bg, (pal.accent, 1.0))
     } else {
-        ((0x1A_u8, 0x20_u8, 0x2C_u8), (0x2B_u8, 0x34_u8, 0x46_u8, 1.0))
+        (pal.button_bg, (pal.border, 1.0))
     };
-    set_layer_bg(btn, bg.0, bg.1, bg.2, 1.0, 6.0, Some(border))?;
+    set_layer_bg(btn, bg, 1.0, 6.0, Some(border))?;
     Ok(btn)
 }
 
@@ -710,6 +716,7 @@ fn update_status_bar_tooltip(state: &MainThreadUiState) -> Result<(), BuddyError
 
 fn render_studio_ui(state: &MainThreadUiState) -> Result<(), BuddyError> {
     let _pool = AutoreleasePool::push();
+    let pal = BuddyStudioPalette::for_biome(&state.vm.snapshot.display_biome);
 
     // Update panel window level (`NSNormalWindowLevel` = 0 vs `NSFloatingWindowLevel` = 3).
     let level = state.vm.window_level() as isize;
@@ -718,32 +725,57 @@ fn render_studio_ui(state: &MainThreadUiState) -> Result<(), BuddyError> {
         msg_send!(state.panel, get_sel(c"setLevel:")?, (level, isize) => ());
     }
 
+    // Apply live biome palette across root chrome containers & dock buttons.
+    set_layer_bg(state.root_view, pal.root_bg, 1.0, 10.0, Some((pal.border, 1.0)))?;
+    set_layer_bg(state.left_rail, pal.rail_bg, 1.0, 0.0, None)?;
+    set_layer_bg(state.top_header, pal.rail_bg, 1.0, 0.0, None)?;
+    set_layer_bg(state.content_host, pal.root_bg, 1.0, 0.0, None)?;
+
     // Update menu-bar tooltip.
     update_status_bar_tooltip(state)?;
 
     // Update header & rail labels.
     let badge_text = state.vm.status_badge_text();
     let feedback_text = state.vm.header_feedback_text();
-    let feedback_color = if state.vm.last_error.is_some()
+    let feedback_rgb = if state.vm.last_error.is_some()
         || state.vm.connection_state == StudioConnectionState::Disconnected
     {
-        ns_color_srgb(0xF8, 0x71, 0x71, 1.0)?
+        pal.err
     } else {
-        ns_color_srgb(0x64, 0x74, 0x8B, 1.0)?
+        pal.muted
     };
+    let brand_color = ns_color_srgb(pal.accent.0, pal.accent.1, pal.accent.2, 1.0)?;
+    let title_color = ns_color_srgb(pal.text.0, pal.text.1, pal.text.2, 1.0)?;
+    let badge_color = ns_color_srgb(pal.muted.0, pal.muted.1, pal.muted.2, 1.0)?;
+    let feedback_color = ns_color_srgb(feedback_rgb.0, feedback_rgb.1, feedback_rgb.2, 1.0)?;
     let pin_title = if state.vm.is_pinned { "Pinned" } else { "Pin" };
 
     // SAFETY: Updating label/button strings on main thread.
     unsafe {
+        msg_send!(
+            state.brand_label,
+            get_sel(c"setTextColor:")?,
+            (brand_color, NonNull<c_void>) => ()
+        );
         msg_send!(
             state.status_badge,
             get_sel(c"setStringValue:")?,
             (ns_string(&badge_text)?, NonNull<c_void>) => ()
         );
         msg_send!(
+            state.status_badge,
+            get_sel(c"setTextColor:")?,
+            (badge_color, NonNull<c_void>) => ()
+        );
+        msg_send!(
             state.header_title,
             get_sel(c"setStringValue:")?,
             (ns_string(state.vm.selected_tab.title())?, NonNull<c_void>) => ()
+        );
+        msg_send!(
+            state.header_title,
+            get_sel(c"setTextColor:")?,
+            (title_color, NonNull<c_void>) => ()
         );
         msg_send!(
             state.header_feedback,
@@ -761,54 +793,47 @@ fn render_studio_ui(state: &MainThreadUiState) -> Result<(), BuddyError> {
             (ns_string(pin_title)?, NonNull<c_void>) => ()
         );
     }
-    let pin_bg = if state.vm.is_pinned {
-        ((0x24_u8, 0x33_u8, 0x4A_u8), (0x4C_u8, 0x8B_u8, 0xF5_u8, 1.0))
+    let (pin_bg, pin_border) = if state.vm.is_pinned {
+        (pal.active_bg, (pal.accent, 1.0))
     } else {
-        ((0x1A_u8, 0x20_u8, 0x2C_u8), (0x2B_u8, 0x34_u8, 0x46_u8, 1.0))
+        (pal.button_bg, (pal.border, 1.0))
     };
-    set_layer_bg(
-        state.pin_button,
-        pin_bg.0 .0,
-        pin_bg.0 .1,
-        pin_bg.0 .2,
-        1.0,
-        6.0,
-        Some(pin_bg.1),
-    )?;
+    set_layer_bg(state.pin_button, pin_bg, 1.0, 6.0, Some(pin_border))?;
+    set_layer_bg(state.close_button, pal.button_bg, 1.0, 6.0, Some((pal.border, 1.0)))?;
+    for dock_btn in state.dock_buttons {
+        set_layer_bg(dock_btn, pal.button_bg, 1.0, 6.0, Some((pal.border, 1.0)))?;
+    }
 
     for (idx, tab) in BuddyStudioTab::ALL.iter().enumerate() {
         let active = *tab == state.vm.selected_tab;
         let (bg, border) = if active {
-            ((0x24_u8, 0x33_u8, 0x4A_u8), (0x4C_u8, 0x8B_u8, 0xF5_u8, 1.0))
+            (pal.active_bg, (pal.accent, 1.0))
         } else {
-            ((0x14_u8, 0x19_u8, 0x23_u8), (0x14_u8, 0x19_u8, 0x23_u8, 0.0))
+            (pal.rail_bg, (pal.rail_bg, 0.0))
         };
-        set_layer_bg(
-            state.nav_buttons[idx],
-            bg.0,
-            bg.1,
-            bg.2,
-            1.0,
-            6.0,
-            Some(border),
-        )?;
+        set_layer_bg(state.nav_buttons[idx], bg, 1.0, 6.0, Some(border))?;
     }
 
     // Rebuild active tab content pane cleanly.
     clear_subviews(state.content_host)?;
     let content_w = state.layout.content_pane().width;
     match state.vm.selected_tab {
-        BuddyStudioTab::Buddy => render_buddy_tab(state, content_w)?,
-        BuddyStudioTab::Gear => render_gear_tab(state, content_w)?,
-        BuddyStudioTab::Settings => render_settings_tab(state, content_w)?,
+        BuddyStudioTab::Buddy => render_buddy_tab(state, content_w, &pal)?,
+        BuddyStudioTab::Gear => render_gear_tab(state, content_w, &pal)?,
+        BuddyStudioTab::Settings => render_settings_tab(state, content_w, &pal)?,
     }
     Ok(())
 }
 
-fn render_buddy_tab(state: &MainThreadUiState, content_w: f64) -> Result<(), BuddyError> {
+fn render_buddy_tab(
+    state: &MainThreadUiState,
+    content_w: f64,
+    pal: &BuddyStudioPalette,
+) -> Result<(), BuddyError> {
     let snap = &state.vm.snapshot;
     let header_text = state.vm.buddy_header_text();
     let quip_text = state.vm.buddy_subtitle_text();
+    let biome_badge = state.vm.display_biome_badge_text();
     let stats_line = match state.vm.connection_state {
         StudioConnectionState::Connected => format!(
             "Happiness {}%  ·  Energy {}%  ·  Focus XP {}  ·  Brain: {}",
@@ -826,35 +851,48 @@ fn render_buddy_tab(state: &MainThreadUiState, content_w: f64) -> Result<(), Bud
     add_subview(
         state.content_host,
         make_label(
-            NSRect::new(18.0, 16.0, content_w - 36.0, 22.0),
+            NSRect::new(18.0, 12.0, content_w - 36.0, 22.0),
             &header_text,
             15.0,
             true,
-            (0xE2, 0xE8, 0xF0),
+            pal.text,
         )?,
     )?;
     add_subview(
         state.content_host,
         make_label(
-            NSRect::new(18.0, 42.0, content_w - 36.0, 20.0),
+            NSRect::new(18.0, 36.0, content_w - 36.0, 18.0),
             &quip_text,
-            12.5,
+            12.0,
             false,
             if state.vm.connection_state == StudioConnectionState::Disconnected {
-                (0xF8, 0x71, 0x71)
+                pal.err
             } else {
-                (0x94, 0xA3, 0xB8)
+                pal.muted
             },
         )?,
     )?;
     add_subview(
         state.content_host,
         make_label(
-            NSRect::new(18.0, 68.0, content_w - 36.0, 18.0),
+            NSRect::new(18.0, 58.0, content_w - 36.0, 16.0),
             &stats_line,
-            11.5,
+            11.0,
             false,
-            (0x64, 0x74, 0x8B),
+            pal.muted,
+        )?,
+    )?;
+
+    // Prominent live active `display.biome` pill on main Buddy tab (reflects live biome accent).
+    add_subview(
+        state.content_host,
+        make_button(
+            NSRect::new(18.0, 80.0, content_w - 36.0, 26.0),
+            &biome_badge,
+            TAG_CYCLE_BIOME,
+            state.handler,
+            true,
+            pal,
         )?,
     )?;
 
@@ -871,11 +909,12 @@ fn render_buddy_tab(state: &MainThreadUiState, content_w: f64) -> Result<(), Bud
         add_subview(
             state.content_host,
             make_button(
-                NSRect::new(x, 98.0, 102.0, 28.0),
+                NSRect::new(x, 114.0, 102.0, 28.0),
                 title,
                 *tag,
                 state.handler,
                 false,
+                pal,
             )?,
         )?;
     }
@@ -884,11 +923,11 @@ fn render_buddy_tab(state: &MainThreadUiState, content_w: f64) -> Result<(), Bud
     add_subview(
         state.content_host,
         make_label(
-            NSRect::new(18.0, 144.0, content_w - 36.0, 18.0),
+            NSRect::new(18.0, 152.0, content_w - 36.0, 16.0),
             "BUDDY PICKER",
             11.0,
             true,
-            (0x94, 0xA3, 0xB8),
+            pal.accent,
         )?,
     )?;
 
@@ -901,17 +940,17 @@ fn render_buddy_tab(state: &MainThreadUiState, content_w: f64) -> Result<(), Bud
         add_subview(
             state.content_host,
             make_label(
-                NSRect::new(18.0, 170.0, content_w - 36.0, 20.0),
+                NSRect::new(18.0, 174.0, content_w - 36.0, 20.0),
                 empty_msg,
                 12.0,
                 false,
-                (0x64, 0x74, 0x8B),
+                pal.muted,
             )?,
         )?;
     } else {
         // shortcut: caps visible picker rows to fit fixed 462px panel, add NSScrollView if pack counts exceed 6
         for (idx, buddy) in snap.buddies.iter().take(6).enumerate() {
-            let y = 170.0 + (idx as f64) * 36.0;
+            let y = 174.0 + (idx as f64) * 34.0;
             let title = if buddy.active {
                 format!("● {} — {}", buddy.label, buddy.trait_label)
             } else {
@@ -921,11 +960,12 @@ fn render_buddy_tab(state: &MainThreadUiState, content_w: f64) -> Result<(), Bud
             add_subview(
                 state.content_host,
                 make_button(
-                    NSRect::new(18.0, y, content_w - 36.0, 30.0),
+                    NSRect::new(18.0, y, content_w - 36.0, 28.0),
                     &title,
                     tag,
                     state.handler,
                     buddy.active,
+                    pal,
                 )?,
             )?;
         }
@@ -933,7 +973,11 @@ fn render_buddy_tab(state: &MainThreadUiState, content_w: f64) -> Result<(), Bud
     Ok(())
 }
 
-fn render_gear_tab(state: &MainThreadUiState, content_w: f64) -> Result<(), BuddyError> {
+fn render_gear_tab(
+    state: &MainThreadUiState,
+    content_w: f64,
+    pal: &BuddyStudioPalette,
+) -> Result<(), BuddyError> {
     let snap = &state.vm.snapshot;
     add_subview(
         state.content_host,
@@ -942,7 +986,7 @@ fn render_gear_tab(state: &MainThreadUiState, content_w: f64) -> Result<(), Budd
             "HAT & GEAR PACKS",
             11.0,
             true,
-            (0x94, 0xA3, 0xB8),
+            pal.accent,
         )?,
     )?;
 
@@ -959,7 +1003,7 @@ fn render_gear_tab(state: &MainThreadUiState, content_w: f64) -> Result<(), Budd
                 msg,
                 12.0,
                 false,
-                (0x94, 0xA3, 0xB8),
+                pal.muted,
             )?,
         )?;
         return Ok(());
@@ -973,7 +1017,7 @@ fn render_gear_tab(state: &MainThreadUiState, content_w: f64) -> Result<(), Budd
                 "No gear packs loaded yet. Add packs under ~/.owo/buddy/global/gear/.",
                 12.0,
                 false,
-                (0x94, 0xA3, 0xB8),
+                pal.muted,
             )?,
         )?;
         return Ok(());
@@ -1000,22 +1044,27 @@ fn render_gear_tab(state: &MainThreadUiState, content_w: f64) -> Result<(), Budd
                 tag,
                 state.handler,
                 equipped,
+                pal,
             )?,
         )?;
     }
     Ok(())
 }
 
-fn render_settings_tab(state: &MainThreadUiState, content_w: f64) -> Result<(), BuddyError> {
+fn render_settings_tab(
+    state: &MainThreadUiState,
+    content_w: f64,
+    pal: &BuddyStudioPalette,
+) -> Result<(), BuddyError> {
     let snap = &state.vm.snapshot;
     add_subview(
         state.content_host,
         make_label(
-            NSRect::new(18.0, 16.0, content_w - 36.0, 18.0),
+            NSRect::new(18.0, 12.0, content_w - 36.0, 18.0),
             "BUDDY BRAIN & LOCAL MODEL",
             11.0,
             true,
-            (0x94, 0xA3, 0xB8),
+            pal.accent,
         )?,
     )?;
 
@@ -1029,11 +1078,12 @@ fn render_settings_tab(state: &MainThreadUiState, content_w: f64) -> Result<(), 
         add_subview(
             state.content_host,
             make_button(
-                NSRect::new(x, 42.0, 140.0, 30.0),
+                NSRect::new(x, 36.0, 140.0, 28.0),
                 title,
                 *tag,
                 state.handler,
                 snap.brain == *kind,
+                pal,
             )?,
         )?;
     }
@@ -1052,22 +1102,22 @@ fn render_settings_tab(state: &MainThreadUiState, content_w: f64) -> Result<(), 
     add_subview(
         state.content_host,
         make_label(
-            NSRect::new(18.0, 82.0, content_w - 36.0, 20.0),
+            NSRect::new(18.0, 72.0, content_w - 36.0, 18.0),
             &model_detail,
             11.5,
             false,
-            (0x94, 0xA3, 0xB8),
+            pal.muted,
         )?,
     )?;
 
     add_subview(
         state.content_host,
         make_label(
-            NSRect::new(18.0, 122.0, content_w - 36.0, 18.0),
+            NSRect::new(18.0, 102.0, content_w - 36.0, 18.0),
             "SETTINGS (BACKED BY ~/.owo/ VIA OWOD)",
             11.0,
             true,
-            (0x94, 0xA3, 0xB8),
+            pal.accent,
         )?,
     )?;
 
@@ -1079,11 +1129,12 @@ fn render_settings_tab(state: &MainThreadUiState, content_w: f64) -> Result<(), 
     add_subview(
         state.content_host,
         make_button(
-            NSRect::new(18.0, 148.0, content_w - 36.0, 32.0),
+            NSRect::new(18.0, 126.0, content_w - 36.0, 30.0),
             enabled_label,
             TAG_TOGGLE_ENABLED,
             state.handler,
             snap.buddy_enabled,
+            pal,
         )?,
     )?;
 
@@ -1095,11 +1146,12 @@ fn render_settings_tab(state: &MainThreadUiState, content_w: f64) -> Result<(), 
     add_subview(
         state.content_host,
         make_button(
-            NSRect::new(18.0, 190.0, content_w - 36.0, 32.0),
+            NSRect::new(18.0, 164.0, content_w - 36.0, 30.0),
             audio_label,
             TAG_TOGGLE_AUDIO,
             state.handler,
             snap.display_audio,
+            pal,
         )?,
     )?;
 
@@ -1107,25 +1159,58 @@ fn render_settings_tab(state: &MainThreadUiState, content_w: f64) -> Result<(), 
     add_subview(
         state.content_host,
         make_button(
-            NSRect::new(18.0, 232.0, content_w - 36.0, 32.0),
+            NSRect::new(18.0, 202.0, content_w - 36.0, 30.0),
             &biome_label,
             TAG_CYCLE_BIOME,
             state.handler,
             false,
+            pal,
+        )?,
+    )?;
+
+    // Symmetric "Switch to Boring (0 MB)" button routing through `config.set display.mode=boring`.
+    add_subview(
+        state.content_host,
+        make_button(
+            NSRect::new(18.0, 240.0, content_w - 36.0, 30.0),
+            "Switch to Boring (0 MB)",
+            TAG_SWITCH_BORING,
+            state.handler,
+            false,
+            pal,
+        )?,
+    )?;
+
+    // Compact FleetHealthSummary badge (`owod OK`, version skew, permissions needing action).
+    let fleet_color = if state.vm.connection_state == StudioConnectionState::Disconnected {
+        pal.err
+    } else if snap.fleet_health.needs_attention() {
+        pal.warn
+    } else {
+        pal.ok
+    };
+    add_subview(
+        state.content_host,
+        make_label(
+            NSRect::new(18.0, 282.0, content_w - 36.0, 18.0),
+            &state.vm.fleet_health_label(),
+            11.5,
+            true,
+            fleet_color,
         )?,
     )?;
 
     add_subview(
         state.content_host,
         make_label(
-            NSRect::new(18.0, 274.0, content_w - 36.0, 18.0),
+            NSRect::new(18.0, 306.0, content_w - 36.0, 18.0),
             &state.vm.display_mode_label(),
             11.5,
             false,
             if state.vm.connection_state == StudioConnectionState::Disconnected {
-                (0xF8, 0x71, 0x71)
+                pal.err
             } else {
-                (0x94, 0xA3, 0xB8)
+                pal.muted
             },
         )?,
     )?;
@@ -1133,14 +1218,14 @@ fn render_settings_tab(state: &MainThreadUiState, content_w: f64) -> Result<(), 
     add_subview(
         state.content_host,
         make_label(
-            NSRect::new(18.0, 298.0, content_w - 36.0, 18.0),
+            NSRect::new(18.0, 330.0, content_w - 36.0, 18.0),
             &format!(
                 "Buddy Root: {}  ·  Pack Rev: {}",
                 state.vm.buddy_root_display, snap.pack_rev
             ),
             11.5,
             false,
-            (0x64, 0x74, 0x8B),
+            pal.muted,
         )?,
     )?;
 
@@ -1148,7 +1233,13 @@ fn render_settings_tab(state: &MainThreadUiState, content_w: f64) -> Result<(), 
 }
 
 fn show_or_toggle_panel(state: &mut MainThreadUiState, force_open: bool) {
-    if !force_open && state.vm.is_visible {
+    let panel_visible = get_sel(c"isVisible")
+        .map(|sel| unsafe { msg_send!(state.panel, sel => i8) != 0 })
+        .unwrap_or(state.vm.is_visible);
+    let app_active = get_sel(c"isActive")
+        .map(|sel| unsafe { msg_send!(state.app, sel => i8) != 0 })
+        .unwrap_or(false);
+    if should_close_on_status_click(force_open, panel_visible, app_active, state.vm.is_pinned) {
         state.vm.is_visible = false;
         // SAFETY: Hides floating Studio panel without releasing it.
         if let Ok(sel_out) = get_sel(c"orderOut:") {
@@ -1273,6 +1364,12 @@ fn dispatch_tag_action(state: &mut MainThreadUiState, tag: isize) {
                     .unwrap_or(0);
                 let next_biome = biomes[(cur_idx + 1) % biomes.len()].clone();
                 let _ = state.vm.set_display_biome(&state.transport, &next_biome);
+            }
+        }
+        TAG_SWITCH_BORING => {
+            if state.vm.switch_to_boring(&state.transport).is_ok() {
+                request_quit_now(state);
+                return;
             }
         }
         TAG_MENU_OPEN => {
@@ -1452,6 +1549,20 @@ unsafe extern "C" fn imp_handle_status_click(
     }
 }
 
+unsafe extern "C" fn imp_window_will_close(
+    _self: NonNull<c_void>,
+    _cmd: NonNull<c_void>,
+    _notification: Option<NonNull<c_void>>,
+) {
+    UI_STATE.with(|cell| {
+        if let Ok(mut guard) = cell.try_borrow_mut() {
+            if let Some(state) = guard.as_mut() {
+                state.vm.is_visible = false;
+            }
+        }
+    });
+}
+
 unsafe extern "C" fn imp_handle_poll_timer(
     _self: NonNull<c_void>,
     _cmd: NonNull<c_void>,
@@ -1605,6 +1716,7 @@ fn ensure_objc_classes() -> Result<RegisteredObjcClasses, BuddyError> {
             (c"handleAction:", imp_handle_action as *const c_void, c"v@:@"),
             (c"handleStatusClick:", imp_handle_status_click as *const c_void, c"v@:@"),
             (c"handlePollTimer:", imp_handle_poll_timer as *const c_void, c"v@:@"),
+            (c"windowWillClose:", imp_window_will_close as *const c_void, c"v@:@"),
         ],
     )?;
     Ok(RegisteredObjcClasses {
@@ -1851,29 +1963,43 @@ pub fn run_buddy_app(config: BuddyAppLaunchConfig) -> Result<(), BuddyError> {
         msg_send!(panel_ptr, get_sel(c"setHasShadow:")?, (1_i8, i8) => ());
         msg_send!(panel_ptr, get_sel(c"setMovableByWindowBackground:")?, (1_i8, i8) => ());
         msg_send!(panel_ptr, get_sel(c"setReleasedWhenClosed:")?, (0_i8, i8) => ());
+        msg_send!(panel_ptr, get_sel(c"setHidesOnDeactivate:")?, (0_i8, i8) => ());
+        msg_send!(panel_ptr, get_sel(c"setDelegate:")?, (handler_ptr, NonNull<c_void>) => ());
         msg_send!(panel_ptr, get_sel(c"setCollectionBehavior:")?, (collection_behavior, usize) => ());
         msg_send!(panel_ptr, get_sel(c"center")? => ());
     }
 
+    struct PanelDelegateCleanup {
+        panel: NonNull<c_void>,
+        status_item: NonNull<c_void>,
+    }
+    impl Drop for PanelDelegateCleanup {
+        fn drop(&mut self) {
+            if let Ok(sel_del) = get_sel(c"setDelegate:") {
+                unsafe { msg_send!(self.panel, sel_del, (std::ptr::null::<c_void>(), *const c_void) => ()) };
+            }
+            if let Ok(sel_out) = get_sel(c"orderOut:") {
+                unsafe { msg_send!(self.panel, sel_out, (std::ptr::null::<c_void>(), *const c_void) => ()) };
+            }
+            if let Ok(sel_btn) = get_sel(c"button") {
+                if let Some(btn) = unsafe { msg_send!(self.status_item, sel_btn => Option<NonNull<c_void>>) } {
+                    if let Ok(sel_tgt) = get_sel(c"setTarget:") {
+                        unsafe { msg_send!(btn, sel_tgt, (std::ptr::null::<c_void>(), *const c_void) => ()) };
+                    }
+                }
+            }
+        }
+    }
+    let _delegate_cleanup = PanelDelegateCleanup {
+        panel: panel_ptr,
+        status_item,
+    };
+
+    let initial_pal = BuddyStudioPalette::for_biome(crate::studio::DEFAULT_STUDIO_BIOME);
     let root_view = make_flipped_view(flipped_cls, content_rect)?;
-    set_layer_bg(
-        root_view,
-        0x0F,
-        0x13,
-        0x1A,
-        1.0,
-        10.0,
-        Some((0x23, 0x2B, 0x3A, 1.0)),
-    )?;
-
     let left_rail = make_flipped_view(flipped_cls, NSRect::from_studio(layout.left_rail()))?;
-    set_layer_bg(left_rail, 0x14, 0x19, 0x23, 1.0, 0.0, None)?;
-
     let top_header = make_flipped_view(flipped_cls, NSRect::from_studio(layout.top_header()))?;
-    set_layer_bg(top_header, 0x14, 0x19, 0x23, 1.0, 0.0, None)?;
-
     let content_host = make_flipped_view(flipped_cls, NSRect::from_studio(layout.content_pane()))?;
-    set_layer_bg(content_host, 0x0F, 0x13, 0x1A, 1.0, 0.0, None)?;
 
     let brand_rect = layout.brand_header();
     let brand_label = make_label(
@@ -1881,14 +2007,14 @@ pub fn run_buddy_app(config: BuddyAppLaunchConfig) -> Result<(), BuddyError> {
         "OWO BUDDY",
         13.5,
         true,
-        (0xE2, 0xE8, 0xF0),
+        initial_pal.accent,
     )?;
     let status_badge = make_label(
         NSRect::new(brand_rect.x, brand_rect.y + 21.0, brand_rect.width, 16.0),
         "Connecting…",
         11.0,
         false,
-        (0x94, 0xA3, 0xB8),
+        initial_pal.muted,
     )?;
     add_subview(left_rail, brand_label)?;
     add_subview(left_rail, status_badge)?;
@@ -1900,6 +2026,7 @@ pub fn run_buddy_app(config: BuddyAppLaunchConfig) -> Result<(), BuddyError> {
         TAG_NAV_BASE,
         handler_ptr,
         true,
+        &initial_pal,
     )?;
     let nav1 = make_button(
         NSRect::from_studio(nav_rects[1]),
@@ -1907,6 +2034,7 @@ pub fn run_buddy_app(config: BuddyAppLaunchConfig) -> Result<(), BuddyError> {
         TAG_NAV_BASE + 1,
         handler_ptr,
         false,
+        &initial_pal,
     )?;
     let nav2 = make_button(
         NSRect::from_studio(nav_rects[2]),
@@ -1914,6 +2042,7 @@ pub fn run_buddy_app(config: BuddyAppLaunchConfig) -> Result<(), BuddyError> {
         TAG_NAV_BASE + 2,
         handler_ptr,
         false,
+        &initial_pal,
     )?;
     add_subview(left_rail, nav0)?;
     add_subview(left_rail, nav1)?;
@@ -1925,6 +2054,7 @@ pub fn run_buddy_app(config: BuddyAppLaunchConfig) -> Result<(), BuddyError> {
         TAG_DOCK_PET,
         handler_ptr,
         false,
+        &initial_pal,
     )?;
     let dock_reload = make_button(
         NSRect::from_studio(layout.dock_reload_button()),
@@ -1932,6 +2062,7 @@ pub fn run_buddy_app(config: BuddyAppLaunchConfig) -> Result<(), BuddyError> {
         TAG_DOCK_RELOAD,
         handler_ptr,
         false,
+        &initial_pal,
     )?;
     let dock_quit = make_button(
         NSRect::from_studio(layout.dock_quit_button()),
@@ -1939,6 +2070,7 @@ pub fn run_buddy_app(config: BuddyAppLaunchConfig) -> Result<(), BuddyError> {
         TAG_MENU_QUIT,
         handler_ptr,
         false,
+        &initial_pal,
     )?;
     add_subview(left_rail, dock_pet)?;
     add_subview(left_rail, dock_reload)?;
@@ -1949,14 +2081,14 @@ pub fn run_buddy_app(config: BuddyAppLaunchConfig) -> Result<(), BuddyError> {
         "Buddy",
         14.0,
         true,
-        (0xE2, 0xE8, 0xF0),
+        initial_pal.text,
     )?;
     let header_feedback = make_label(
         NSRect::new(180.0, 12.0, 200.0, 18.0),
         "Synced via owod",
         11.0,
         false,
-        (0x64, 0x74, 0x8B),
+        initial_pal.muted,
     )?;
     let pin_rect = layout.pin_button();
     let close_rect = layout.close_button();
@@ -1967,6 +2099,7 @@ pub fn run_buddy_app(config: BuddyAppLaunchConfig) -> Result<(), BuddyError> {
         TAG_PIN,
         handler_ptr,
         false,
+        &initial_pal,
     )?;
     let close_button = make_button(
         NSRect::new(
@@ -1979,6 +2112,7 @@ pub fn run_buddy_app(config: BuddyAppLaunchConfig) -> Result<(), BuddyError> {
         TAG_CLOSE,
         handler_ptr,
         false,
+        &initial_pal,
     )?;
     add_subview(top_header, header_title)?;
     add_subview(top_header, header_feedback)?;
@@ -2002,12 +2136,18 @@ pub fn run_buddy_app(config: BuddyAppLaunchConfig) -> Result<(), BuddyError> {
         handler: handler_ptr,
         status_item,
         panel: panel_ptr,
+        root_view,
+        left_rail,
+        top_header,
         content_host,
+        brand_label,
         status_badge,
         header_title,
         header_feedback,
         pin_button,
+        close_button,
         nav_buttons: [nav0, nav1, nav2],
+        dock_buttons: [dock_pet, dock_reload, dock_quit],
         layout,
         transport,
         vm,

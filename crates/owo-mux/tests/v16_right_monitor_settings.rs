@@ -454,7 +454,7 @@ fn overgrown_monitor_modal_renders_cores_ram_ssd_pace_7_daemons_and_ornaments() 
     assert!(scene.texts.iter().any(|t| t.text == "OWO-MUX · CLAUDE"));
     assert!(scene.texts.iter().any(|t| t.text == "5H PACE"));
     assert!(scene.texts.iter().any(|t| t.text == "7D PACE"));
-    assert!(scene.texts.iter().any(|t| t.text == "OWO V2 DAEMON FLEET"));
+    assert!(scene.texts.iter().any(|t| t.text == "SYSTEM HEALTH & VERSIONS"));
     assert!(scene.texts.iter().any(|t| t.text == "7 / 7 ONLINE"));
     for name in &daemon_names {
         assert!(
@@ -642,7 +642,7 @@ fn overgrown_unified_settings_segmented_controls_reduce_motion_undo_and_rollback
             "Control Plane / owod",
         ]
     );
-    assert_eq!(settings.visible_entries().len(), 26);
+    assert_eq!(settings.visible_entries().len(), 28);
     assert!(!settings.reduce_motion());
 
     // Segmented button clicks: mode, palette, biome cycle, reduce_motion -> 4 revisions.

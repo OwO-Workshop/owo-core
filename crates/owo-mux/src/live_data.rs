@@ -23,7 +23,7 @@ use owo_ctl::agent_profile::{
 use owo_ctl::{ArtifactKind, ArtifactRef};
 use serde_json::{Map, Value};
 
-use crate::monitor_wire::DaemonHealthRow;
+use crate::monitor_wire::{DaemonHealthRow, PermissionHealthRow};
 use crate::left_rail::SessionLinkState;
 use crate::right_panel::{ArtifactEntry, DictationEntry, TicketEntry};
 use crate::top_bar::{AuthProviderStatus, AuthProviderSummary};
@@ -999,6 +999,155 @@ pub fn map_service_health_to_daemons(
     map_service_health_to_daemons_with_sampler(result, owod_online, None, Instant::now())
 }
 
+/// Component metadata cached from `service.component.list` for dynamic `SYSTEM HEALTH & VERSIONS`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ComponentHealthMeta {
+    pub service_id: String,
+    pub display_name: String,
+    pub version: Option<String>,
+    pub state: Option<String>,
+}
+
+/// Checks whether a running `build_commit` matches an expected installed commit (prefix-aware).
+#[must_use]
+pub fn commits_match_prefix(running: &str, expected: &str) -> bool {
+    let a = running.trim().to_ascii_lowercase();
+    let b = expected.trim().to_ascii_lowercase();
+    if a.is_empty() || b.is_empty() {
+        return true;
+    }
+    let a_chars: Vec<char> = a.chars().take(7).collect();
+    let b_chars: Vec<char> = b.chars().take(7).collect();
+    let min_len = a_chars.len().min(b_chars.len());
+    a_chars[..min_len] == b_chars[..min_len]
+}
+
+/// Maps a service ID to the corresponding `updater:status` `installed_commits` product key.
+#[must_use]
+pub fn product_key_for_service(service_id: &str) -> &'static str {
+    match service_id {
+        "speak" => "speak",
+        "macros" => "macros",
+        "harness" => "harness",
+        _ => "core",
+    }
+}
+
+/// Extracts normalized `(product -> commit_sha)` map from an `updater:status` StateTable payload.
+#[must_use]
+pub fn extract_installed_commits(payload: &Map<String, Value>) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    if let Some(commits) = payload.get("installed_commits").and_then(Value::as_object) {
+        for (prod, val) in commits {
+            if let Some(sha) = val.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                out.insert(prod.to_ascii_lowercase(), sha.to_ascii_lowercase());
+            }
+        }
+    }
+    out
+}
+
+/// Parses a single `<svc>:permissions` StateTable payload into canonical [`PermissionHealthRow`]s.
+#[must_use]
+pub fn parse_permissions_state_entry(
+    service_id: &str,
+    payload: &Map<String, Value>,
+) -> Vec<PermissionHealthRow> {
+    let Some(perms) = payload.get("permissions").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut rows = Vec::with_capacity(perms.len());
+    for item in perms {
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        let Some(id) = obj
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let label = obj
+            .get("label")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(id)
+            .to_owned();
+        let required = obj.get("required").and_then(Value::as_bool).unwrap_or(true);
+        let status = obj
+            .get("status")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("unknown")
+            .to_ascii_lowercase();
+        let requires_restart = obj
+            .get("requires_restart")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        rows.push(PermissionHealthRow {
+            service_id: service_id.to_owned(),
+            id: id.to_owned(),
+            label,
+            required,
+            status,
+            requires_restart,
+        });
+    }
+    rows
+}
+
+/// Enriches daemon rows with `service.component.list` versions and `updater:status`
+/// `installed_commits`, adding any dynamically discovered components not in `CANONICAL_DAEMONS`
+/// and marking `version_mismatch` whenever an online service's `build_commit` differs from
+/// its installed release commit.
+pub fn reconcile_daemon_versions(
+    daemons: &mut Vec<DaemonHealthRow>,
+    components: &BTreeMap<String, ComponentHealthMeta>,
+    installed_commits: &BTreeMap<String, String>,
+) {
+    // Append any discovered component not already present in the daemon list.
+    for meta in components.values() {
+        if meta.service_id == "mux" {
+            continue;
+        }
+        if !daemons.iter().any(|d| d.service_id == meta.service_id) {
+            let online = meta
+                .state
+                .as_deref()
+                .is_some_and(|s| s.eq_ignore_ascii_case("running"));
+            daemons.push(DaemonHealthRow {
+                service_id: meta.service_id.clone(),
+                name: meta.display_name.clone(),
+                online,
+                cpu_pct: 0.0,
+                mem_mb: 0,
+                version: meta.version.clone(),
+                build_commit: None,
+                version_mismatch: false,
+            });
+        }
+    }
+
+    for row in daemons.iter_mut() {
+        if row.version.is_none() {
+            if let Some(meta) = components.get(&row.service_id) {
+                row.version.clone_from(&meta.version);
+            }
+        }
+        let prod = product_key_for_service(&row.service_id);
+        let expected = installed_commits.get(prod);
+        row.version_mismatch = row.online
+            && match (row.build_commit.as_deref(), expected.map(String::as_str)) {
+                (Some(running), Some(exp)) => !commits_match_prefix(running, exp),
+                _ => false,
+            };
+    }
+}
+
 /// Maps an `owod` `service.health` JSON result onto the canonical OwO v2 daemon rows, optionally
 /// sampling live per-daemon CPU% and `mem_mb` via [`DaemonProcessSampler`] using `hub_pid` and
 /// each service's `owner.pid` (failing closed to `0.0%` / `0 MB` on `EPERM` or invalid PIDs).
@@ -1009,7 +1158,8 @@ pub fn map_service_health_to_daemons_with_sampler(
     mut sampler: Option<&mut DaemonProcessSampler>,
     now: Instant,
 ) -> (Vec<DaemonHealthRow>, bool) {
-    let mut by_id: BTreeMap<String, (bool, f32, u32, Option<u32>)> = BTreeMap::new();
+    type HealthTuple = (bool, f32, u32, Option<u32>, Option<String>, Option<String>);
+    let mut by_id: BTreeMap<String, HealthTuple> = BTreeMap::new();
     if let Some(services) = result.get("services").and_then(Value::as_array) {
         for svc in services {
             let Some(obj) = svc.as_object() else {
@@ -1047,13 +1197,28 @@ pub fn map_service_health_to_daemons_with_sampler(
                 .and_then(Value::as_u64)
                 .and_then(|v| u32::try_from(v).ok())
                 .filter(|&p| p > 0);
+            let version = obj
+                .get("version")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
+            let build_commit = obj
+                .get("build_commit")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
 
             let replace = raw_sid == sid
                 || by_id
                     .get(sid)
-                    .is_none_or(|(prev_online, _, _, _)| !*prev_online && online);
+                    .is_none_or(|(prev_online, ..)| !*prev_online && online);
             if replace {
-                by_id.insert(sid.to_owned(), (online, cpu_pct, mem_mb, pid));
+                by_id.insert(
+                    sid.to_owned(),
+                    (online, cpu_pct, mem_mb, pid, version, build_commit),
+                );
             }
         }
     }
@@ -1063,48 +1228,125 @@ pub fn map_service_health_to_daemons_with_sampler(
         .and_then(Value::as_u64)
         .and_then(|v| u32::try_from(v).ok())
         .filter(|&p| p > 0);
+    let hub_version = result
+        .get("version")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let hub_commit = result
+        .get("build_commit")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
     let mut live_pids: HashSet<u32> = HashSet::new();
+    let mut seen_sids: HashSet<String> = HashSet::new();
 
     let mut rows = Vec::with_capacity(CANONICAL_DAEMONS.len());
-    for (sid, display) in CANONICAL_DAEMONS {
-        let (online, mut cpu_pct, mut mem_mb, pid) = if sid == "owod" {
-            by_id.get("owod").copied().map_or(
-                (owod_online, 0.0, 0, hub_pid),
-                |(on, c, m, p)| (on, c, m, p.or(hub_pid)),
-            )
-        } else {
-            by_id.get(sid).copied().unwrap_or((false, 0.0, 0, None))
-        };
-
-        if online {
-            if let (Some(pid), Some(proc_sampler)) = (pid, sampler.as_deref_mut()) {
-                live_pids.insert(pid);
-                let (sampled_cpu, sampled_mem) = proc_sampler.sample_pid(pid, now);
-                if sampled_mem > 0 || sampled_cpu > 0.0 {
-                    if cpu_pct == 0.0 {
-                        cpu_pct = sampled_cpu;
-                    }
-                    if mem_mb == 0 {
-                        mem_mb = sampled_mem;
+    let mut sample_and_push =
+        |sid: String,
+         display: String,
+         online: bool,
+         mut cpu_pct: f32,
+         mut mem_mb: u32,
+         pid: Option<u32>,
+         version: Option<String>,
+         build_commit: Option<String>| {
+            if online {
+                if let (Some(pid), Some(proc_sampler)) = (pid, sampler.as_deref_mut()) {
+                    live_pids.insert(pid);
+                    let (sampled_cpu, sampled_mem) = proc_sampler.sample_pid(pid, now);
+                    if sampled_mem > 0 || sampled_cpu > 0.0 {
+                        if cpu_pct == 0.0 {
+                            cpu_pct = sampled_cpu;
+                        }
+                        if mem_mb == 0 {
+                            mem_mb = sampled_mem;
+                        }
                     }
                 }
+            } else {
+                cpu_pct = 0.0;
+                mem_mb = 0;
             }
-        } else {
-            cpu_pct = 0.0;
-            mem_mb = 0;
-        }
+            rows.push(DaemonHealthRow {
+                service_id: sid,
+                name: display,
+                online,
+                cpu_pct,
+                mem_mb,
+                version,
+                build_commit,
+                version_mismatch: false,
+            });
+        };
 
-        rows.push(DaemonHealthRow {
-            name: display.to_owned(),
+    for (sid, display) in CANONICAL_DAEMONS {
+        seen_sids.insert(sid.to_owned());
+        let (online, cpu_pct, mem_mb, pid, version, build_commit) = if sid == "owod" {
+            by_id.get("owod").cloned().map_or_else(
+                || {
+                    (
+                        owod_online,
+                        0.0,
+                        0,
+                        hub_pid,
+                        hub_version.clone(),
+                        hub_commit.clone(),
+                    )
+                },
+                |(on, c, m, p, v, bc)| {
+                    (
+                        on,
+                        c,
+                        m,
+                        p.or(hub_pid),
+                        v.or_else(|| hub_version.clone()),
+                        bc.or_else(|| hub_commit.clone()),
+                    )
+                },
+            )
+        } else {
+            by_id
+                .get(sid)
+                .cloned()
+                .unwrap_or((false, 0.0, 0, None, None, None))
+        };
+        sample_and_push(
+            sid.to_owned(),
+            display.to_owned(),
             online,
             cpu_pct,
             mem_mb,
-        });
+            pid,
+            version,
+            build_commit,
+        );
     }
+
+    // Include any dynamically registered non-canonical services (e.g. `updater`, `stats`, `harness`)
+    // excluding `mux` itself so `SYSTEM HEALTH & VERSIONS` reflects live fleet state.
+    for (sid, (online, cpu_pct, mem_mb, pid, version, build_commit)) in &by_id {
+        if seen_sids.contains(sid.as_str()) || sid == "mux" {
+            continue;
+        }
+        sample_and_push(
+            sid.clone(),
+            format!("owo-{sid}"),
+            *online,
+            *cpu_pct,
+            *mem_mb,
+            *pid,
+            version.clone(),
+            build_commit.clone(),
+        );
+    }
+
     if let Some(proc_sampler) = sampler {
         proc_sampler.retain_pids(&live_pids);
     }
-    let speak_online = by_id.get("speak").is_some_and(|(on, _, _, _)| *on);
+    let speak_online = by_id.get("speak").is_some_and(|(on, ..)| *on);
     (rows, speak_online)
 }
 

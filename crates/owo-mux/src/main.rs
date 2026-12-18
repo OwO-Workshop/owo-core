@@ -4857,9 +4857,116 @@ fn build_capture_runtime<C: Clock>(
     Ok(rt)
 }
 
+/// Resolves the enclosing or installed `OwO Mux.app` bundle for a `Cmd+R` LaunchServices relaunch.
+///
+/// Prefers an `.app` bundle enclosing `target`, then an `.app` bundle enclosing `current_exe`,
+/// then `OwO Mux.app` inside `bundle_dirs` (avoiding bare `exec()` outside `.app` which loses
+/// bundle identity and macOS TCC attribution).
+fn resolve_app_bundle_for_relaunch(
+    target: &Path,
+    current_exe: Option<&Path>,
+    bundle_dirs: &[PathBuf],
+) -> Option<PathBuf> {
+    let enclosing_app = |bin: &Path| -> Option<PathBuf> {
+        let macos = bin.parent()?;
+        if macos.file_name().and_then(|n| n.to_str()) != Some("MacOS") {
+            return None;
+        }
+        let contents = macos.parent()?;
+        if contents.file_name().and_then(|n| n.to_str()) != Some("Contents") {
+            return None;
+        }
+        let bundle = contents.parent()?;
+        let ext = bundle.extension().and_then(|e| e.to_str())?;
+        ext.eq_ignore_ascii_case("app").then(|| bundle.to_path_buf())
+    };
+    if let Some(bundle) = enclosing_app(target) {
+        if bundle.is_dir() {
+            return Some(bundle);
+        }
+    }
+    if let Some(bundle) = current_exe.and_then(enclosing_app) {
+        if bundle.is_dir() {
+            return Some(bundle);
+        }
+    }
+    let canon_target = std::fs::canonicalize(target).ok();
+    for dir in bundle_dirs {
+        let candidate = dir.join("OwO Mux.app");
+        let candidate_bin = candidate.join("Contents").join("MacOS").join("owo-mux");
+        if candidate.is_dir() {
+            // Only relaunch via a discovered `.app` bundle when its executable matches `target`
+            // (prevents bare dev binaries like `target/debug/owo-mux` from hijacking to an older
+            // installed `/Applications/OwO Mux.app`).
+            let same_bin = match (
+                canon_target.as_ref(),
+                std::fs::canonicalize(&candidate_bin).ok().as_ref(),
+            ) {
+                (Some(t), Some(c)) => t == c,
+                _ => candidate_bin == target,
+            };
+            if same_bin {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+fn default_app_bundle_search_dirs() -> Vec<PathBuf> {
+    if let Ok(raw) = std::env::var("OWO_APP_BUNDLE_DIRS") {
+        return raw
+            .split(':')
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from)
+            .collect();
+    }
+    let mut dirs = vec![PathBuf::from("/Applications")];
+    if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+        dirs.push(PathBuf::from(home).join("Applications"));
+    }
+    dirs
+}
+
 #[cfg(unix)]
 fn exec_replacement_binary(target: &Path, raw_args: &[OsString]) -> ExitCode {
     use std::os::unix::process::CommandExt;
+
+    #[cfg(target_os = "macos")]
+    {
+        let launch_forbidden = std::env::var("OWO_APP_LAUNCH")
+            .ok()
+            .is_some_and(|v| v.eq_ignore_ascii_case("forbid"));
+        if !launch_forbidden {
+            let current_exe = std::env::current_exe().ok();
+            let dirs = default_app_bundle_search_dirs();
+            if let Some(bundle) =
+                resolve_app_bundle_for_relaunch(target, current_exe.as_deref(), &dirs)
+            {
+                let launch_bundle = std::fs::canonicalize(&bundle).unwrap_or(bundle);
+                let mut cmd = std::process::Command::new("/usr/bin/open");
+                cmd.arg("-n").arg("-a").arg(&launch_bundle);
+                if !raw_args.is_empty() {
+                    cmd.arg("--args").args(raw_args);
+                }
+                match cmd.status() {
+                    Ok(status) if status.success() => return ExitCode::SUCCESS,
+                    Ok(status) => {
+                        eprintln!(
+                            "owo-mux LaunchServices relaunch '{}' exited with {status}; falling back to exec",
+                            launch_bundle.display()
+                        );
+                    }
+                    Err(err) => {
+                        eprintln!(
+                            "owo-mux LaunchServices relaunch '{}' failed: {err}; falling back to exec",
+                            launch_bundle.display()
+                        );
+                    }
+                }
+            }
+        }
+    }
 
     let err = std::process::Command::new(target).args(raw_args).exec();
     eprintln!(
@@ -5783,5 +5890,53 @@ mod tests {
             matches!(reps, Ok(n) if n >= 5),
             "embedded AppIcon.icns must decode into a valid multi-size NSImage, got {reps:?}"
         );
+    }
+
+    #[test]
+    fn resolve_app_bundle_for_relaunch_prefers_enclosing_or_installed_app_bundle() {
+        let root = std::env::temp_dir().join(format!(
+            "owo-mux-relaunch-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let app_dir = root.join("OwO Mux.app");
+        let macos_dir = app_dir.join("Contents").join("MacOS");
+        assert!(std::fs::create_dir_all(&macos_dir).is_ok());
+        let bundled_bin = macos_dir.join("owo-mux");
+        let _ = std::fs::write(&bundled_bin, b"");
+        let bare_bin = root.join("releases").join("current").join("bin").join("owo-mux");
+        let symlink_target = root.join("releases").join("current").join("bin").join("owo-mux-link");
+        if let Some(parent) = symlink_target.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        #[cfg(unix)]
+        let _ = std::os::unix::fs::symlink(&bundled_bin, &symlink_target);
+
+        // 1. Target inside `.app/Contents/MacOS/owo-mux` resolves directly to `.app`.
+        assert_eq!(
+            resolve_app_bundle_for_relaunch(&bundled_bin, None, &[]),
+            Some(app_dir.clone())
+        );
+        // 2. Bare target with `current_exe` inside `.app` resolves to enclosing `.app`.
+        assert_eq!(
+            resolve_app_bundle_for_relaunch(&bare_bin, Some(&bundled_bin), &[]),
+            Some(app_dir.clone())
+        );
+        // 3. Symlinked target resolving to `.app/Contents/MacOS/owo-mux` finds `OwO Mux.app` in search dirs.
+        assert_eq!(
+            resolve_app_bundle_for_relaunch(&symlink_target, Some(&bare_bin), std::slice::from_ref(&root)),
+            Some(app_dir.clone())
+        );
+        // 4. Unrelated bare dev binary does NOT hijack to `/Applications/OwO Mux.app`.
+        assert_eq!(
+            resolve_app_bundle_for_relaunch(&bare_bin, Some(&bare_bin), std::slice::from_ref(&root)),
+            None
+        );
+        // 5. Bare target with no `.app` anywhere returns None (falls back to exec).
+        assert_eq!(
+            resolve_app_bundle_for_relaunch(&bare_bin, Some(&bare_bin), &[]),
+            None
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

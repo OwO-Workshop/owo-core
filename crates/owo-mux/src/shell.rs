@@ -43,7 +43,7 @@ use crate::left_rail::{
 use crate::live_data::{
     local_hostname, user_home_dir, workspace_name_from_cwd, LivePtyFolderMeta, LivePtySessionMeta,
 };
-use crate::monitor_wire::MonitorWireState;
+use crate::monitor_wire::{MonitorAction, MonitorWireState};
 use crate::pack_loader::{load_buddy_sheet_from_dir, load_runtime_packs, RuntimePackLoadReport};
 use crate::palette::{PaletteRegistry, ResolvedTheme, DEFAULT_BORING_PALETTE, DEFAULT_FUN_BIOME};
 use crate::px_icon::{
@@ -1358,6 +1358,12 @@ fn concise_terminal_error(raw: &str) -> String {
     }
 }
 
+/// Config undo intent triggered from the Unified Settings bar (`owod` `config.undo`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConfigUndoAction {
+    UndoLast { key: String },
+}
+
 /// Variant `#16` Metal Shell state machine and pure scene builder.
 pub struct BoringShell {
     palette_registry: PaletteRegistry,
@@ -1459,6 +1465,8 @@ pub struct BoringShell {
     pending_pty_actions: Vec<PtyShellAction>,
     pending_auth_actions: Vec<AuthShellAction>,
     pending_buddy_actions: Vec<BuddyShellAction>,
+    pending_monitor_actions: Vec<MonitorAction>,
+    pending_config_undo_actions: Vec<ConfigUndoAction>,
     pending_mux_buddy_events: Vec<MuxBuddyEvent>,
     last_mux_buddy_event: Option<(String, String, u64)>,
     last_shell_now_ms: u64,
@@ -1632,6 +1640,8 @@ impl BoringShell {
             pending_pty_actions: Vec::new(),
             pending_auth_actions: Vec::new(),
             pending_buddy_actions: Vec::new(),
+            pending_monitor_actions: Vec::new(),
+            pending_config_undo_actions: Vec::new(),
             pending_mux_buddy_events: Vec::new(),
             last_mux_buddy_event: None,
             last_shell_now_ms: 0,
@@ -1773,6 +1783,8 @@ impl BoringShell {
             pending_pty_actions: Vec::new(),
             pending_auth_actions: Vec::new(),
             pending_buddy_actions: Vec::new(),
+            pending_monitor_actions: Vec::new(),
+            pending_config_undo_actions: Vec::new(),
             pending_mux_buddy_events: Vec::new(),
             last_mux_buddy_event: None,
             last_shell_now_ms: 0,
@@ -4180,6 +4192,44 @@ impl BoringShell {
     /// Drains queued `owo-buddyd` RPC actions (`prop_event`) for `owod` `service.call` dispatch.
     pub fn take_buddy_actions(&mut self) -> Vec<BuddyShellAction> {
         std::mem::take(&mut self.pending_buddy_actions)
+    }
+
+    /// Drains queued `Cmd+M` System Health & Permissions actions (`updater.check`, `service.start`/
+    /// `service.stop`, `<svc>.request_permission`) for `owod` dispatch.
+    pub fn take_monitor_actions(&mut self) -> Vec<MonitorAction> {
+        std::mem::take(&mut self.pending_monitor_actions)
+    }
+
+    /// Drains queued Settings `Undo` / `Rollback` actions for `owod` `config.undo` / `config.rollback`.
+    pub fn take_config_undo_actions(&mut self) -> Vec<ConfigUndoAction> {
+        std::mem::take(&mut self.pending_config_undo_actions)
+    }
+
+    /// Synchronizes the `top_bar_brand_dot` attention tint and Settings `owod.system_health` card
+    /// from the live [`MonitorSnapshot`].
+    pub fn sync_system_health_surfaces(&mut self) {
+        let attention = self.monitor_wire.snapshot().fleet_attention();
+        let summary = self.monitor_wire.snapshot().health_summary_line();
+        self.top_bar.system_attention = attention;
+        self.settings.set_system_health_summary(summary);
+    }
+
+    /// Detaches the live PTY stream for `session_id` (preserving scrollback) after `stream.close`.
+    pub fn detach_pty_stream(&mut self, session_id: &str) {
+        if self.left_rail.active_session_id() == session_id {
+            self.terminal.detach_stream();
+        }
+        if let Some(term) = self.session_terminals.get_mut(session_id) {
+            term.detach_stream();
+        }
+    }
+
+    /// Detaches all live PTY streams (preserving scrollback) when `owo-ptyd` restarts or drops offline.
+    pub fn detach_all_pty_streams(&mut self) {
+        self.terminal.detach_stream();
+        for term in self.session_terminals.values_mut() {
+            term.detach_stream();
+        }
     }
 
     /// Queues a rate-limited, secret-redacted workspace event for `owod` `events.emit` (`mux.*`).
@@ -11769,6 +11819,12 @@ impl BoringShell {
                             self.settings.scroll_by(-lines.signum());
                             action = format!("scroll:settings={}", self.settings.scroll_offset());
                         }
+                    } else if self.monitor_wire.mode() == MonitorOverlay::Monitor {
+                        if has_dy {
+                            let delta_px = (-*dy * PANEL_SCROLL_PX_PER_LINE).clamp(-600.0, 600.0);
+                            let offset = self.monitor_wire.scroll_monitor_by(delta_px);
+                            action = format!("scroll:monitor={offset:.1}");
+                        }
                     } else if self.monitor_wire.mode() == MonitorOverlay::WireInspector {
                         let lines = if has_dy {
                             self.consume_modal_scroll_lines(*dy)
@@ -14970,6 +15026,19 @@ impl BoringShell {
                 self.clear_keycap_flash();
                 "click:monitor_close".to_owned()
             }
+            "monitor_update_now" => {
+                self.pending_monitor_actions.push(MonitorAction::UpdateNow);
+                "click:monitor_update_now".to_owned()
+            }
+            "settings_open_monitor" => {
+                self.settings.close();
+                if self.monitor_wire.mode() != MonitorOverlay::Monitor {
+                    self.monitor_wire.close();
+                    self.monitor_wire.on_cmd_m(false);
+                }
+                self.clear_keycap_flash();
+                "click:settings_open_monitor".to_owned()
+            }
             "wire_toggle_pause" => {
                 self.monitor_wire.toggle_wire_paused();
                 "click:wire_toggle_pause".to_owned()
@@ -14999,9 +15068,12 @@ impl BoringShell {
                 "click:settings_close".to_owned()
             }
             "settings_undo" | "settings_rollback" => {
-                let undone = self.settings.undo_last().is_some();
-                if undone {
+                let undone_entry = self.settings.undo_last();
+                let undone = undone_entry.is_some();
+                if let Some(entry) = undone_entry {
                     self.sync_shell_from_settings();
+                    self.pending_config_undo_actions
+                        .push(ConfigUndoAction::UndoLast { key: entry.key });
                 }
                 format!("click:{target_id}->undone:{undone}")
             }
@@ -15187,8 +15259,45 @@ impl BoringShell {
     }
 
     fn apply_prefixed_click(&mut self, other: &str, count: u8, now_ms: u64) -> String {
+        if let Some(service_id) = other.strip_prefix("monitor_restart_") {
+            if !service_id.is_empty() && service_id != "owod" {
+                let online = self
+                    .monitor_wire
+                    .snapshot()
+                    .daemons
+                    .iter()
+                    .find(|d| d.service_id == service_id)
+                    .is_some_and(|d| d.online);
+                self.pending_monitor_actions
+                    .push(MonitorAction::RestartService {
+                        service_id: service_id.to_owned(),
+                        online,
+                    });
+                return format!("click:monitor_restart:{service_id}");
+            }
+        }
+        for (prefix, mode, tag) in [
+            ("monitor_perm_req_", "auto", "monitor_perm_req"),
+            ("monitor_perm_open_", "open_settings", "monitor_perm_open"),
+        ] {
+            if let Some(rest) = other.strip_prefix(prefix) {
+                if let Some((svc, perm)) = rest.split_once(':') {
+                    if !svc.is_empty() && !perm.is_empty() {
+                        self.pending_monitor_actions
+                            .push(MonitorAction::RequestPermission {
+                                service_id: svc.to_owned(),
+                                permission: perm.to_owned(),
+                                mode: mode.to_owned(),
+                            });
+                        return format!("click:{tag}:{svc}:{perm}");
+                    }
+                }
+            }
+        }
         // Unified Settings Wave 2D direct widgets (`settings_val_*`, `settings_toggle_*`,
-        // `settings_auth_prov_*`, `settings_rev_*`, `settings_cat_*`).
+        // `settings_auth_prov_*`, `settings_rev_*`, `settings_cat_*`). `settings_rev_*` rolls
+        // back local Settings entries and persists the resulting diff via `config.set` so local
+        // UI revisions never drift against global `owod` `config_rev`.
         if other.starts_with("settings_") && self.settings.apply_click(other, now_ms) {
             self.sync_shell_from_settings();
             return format!("click:settings:{other}");

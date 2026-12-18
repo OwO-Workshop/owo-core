@@ -3,7 +3,7 @@
     {
       "service": "updater",
       "source": "core",
-      "human": "Terminal enable, disable, check and inspect, plus hourly launchd invocation of the same check",
+      "human": "Mux ⌘M Update Now, terminal enable, disable, check and inspect, plus hourly launchd invocation of the same check",
       "observable": "One shared config revision per change, retained update status and worker starts",
       "actions": ["updater.enable", "updater.disable", "updater.status", "updater.check"]
     },
@@ -62,7 +62,7 @@
     {
       "service": "hw",
       "source": "core",
-      "human": "Simulator, display, Pad controls and terminal permission requests",
+      "human": "Simulator, display, Pad controls, Mux ⌘M permission actions and terminal permission requests",
       "observable": "Display state, hw:permissions state and transport events",
       "actions": [
         "hw.asset_upload",
@@ -148,8 +148,8 @@
     },
     {
       "service": "speak",
-      "source": "c1a97deaece4f54c5b95a4be0ebb64d6d35a5d89",
-      "human": "Speak Studio, pill, menu and hotkeys",
+      "source": "31671a68f2d4d8421a534e0887715963f644ff8e",
+      "human": "Speak Studio, pill, menu, hotkeys and Mux ⌘M permissions",
       "observable": "Recording, transcript, preferences, permissions and camera readiness",
       "actions": [
         "speak.camera_overlay_set",
@@ -172,6 +172,7 @@
         "speak.meeting_stop",
         "speak.panel_close",
         "speak.panel_open",
+        "speak.request_permission",
         "speak.setup_request",
         "speak.skin_set",
         "speak.snippet_delete",
@@ -183,9 +184,9 @@
     },
     {
       "service": "macros",
-      "source": "9c544668e8413a0374c007ee6870cacf9a2630b4",
-      "human": "Macros Studio",
-      "observable": "Bindings, pause state, default preset and emitted input",
+      "source": "86fef76a80dd3b97ea3fe83ccfecb5bf49859bda",
+      "human": "Macros Studio and Mux ⌘M permissions",
+      "observable": "Bindings, pause state, default preset, permissions and emitted input",
       "actions": [
         "macros.capture_start",
         "macros.capture_stop",
@@ -196,6 +197,7 @@
         "macros.list_layers",
         "macros.panel_close",
         "macros.panel_open",
+        "macros.request_permission",
         "macros.reset_wooting",
         "macros.set_paused",
         "macros.status",
