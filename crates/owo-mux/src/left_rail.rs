@@ -3462,6 +3462,27 @@ impl LeftRailState {
             );
         }
 
+        let hearts_rect = append_habitat_hearts(
+            scene,
+            &theme.palette_id,
+            "habitat_heart",
+            inner_stage,
+            self.habitat.hearts(),
+            t.accent,
+            t.border,
+            opts.reduce_motion,
+            Z_PANEL,
+        );
+        push_hit(
+            hit_rects,
+            "habitat_hearts",
+            "button",
+            hearts_rect.x,
+            hearts_rect.y,
+            hearts_rect.width,
+            hearts_rect.height,
+        );
+
         let marker_lbl = if self.habitat.ambient.sleeping {
             Some("ZZZ".to_owned())
         } else {
@@ -3471,8 +3492,11 @@ impl LeftRailState {
                 .as_deref()
                 .map(|m| m.to_ascii_uppercase())
         };
-        if let Some(lbl) = marker_lbl {
-            let bw = ((lbl.len() as f64) * 5.2 + 10.0).clamp(26.0, 74.0);
+        let badge_avail_w = (inner_stage.right() - 4.0) - (hearts_rect.right() + 4.0);
+        if let Some(lbl) = marker_lbl.filter(|_| badge_avail_w >= 20.0) {
+            let bw = ((lbl.len() as f64) * 5.2 + 10.0)
+                .clamp(20.0, 74.0)
+                .min(badge_avail_w);
             let bx = (inner_stage.right() - bw - 4.0).floor();
             let by = (inner_stage.bottom() - 13.0).floor();
             scene.push_quad(
@@ -3513,27 +3537,6 @@ impl LeftRailState {
                 TextAlign::Center,
             );
         }
-
-        let hearts_rect = append_habitat_hearts(
-            scene,
-            &theme.palette_id,
-            "habitat_heart",
-            inner_stage,
-            self.habitat.hearts(),
-            t.accent,
-            t.border,
-            opts.reduce_motion,
-            Z_PANEL,
-        );
-        push_hit(
-            hit_rects,
-            "habitat_hearts",
-            "button",
-            hearts_rect.x,
-            hearts_rect.y,
-            hearts_rect.width,
-            hearts_rect.height,
-        );
     }
 
     fn append_v16_workspace_status_strip(

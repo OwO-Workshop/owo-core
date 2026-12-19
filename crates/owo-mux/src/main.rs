@@ -278,9 +278,8 @@ mod macos_window {
     use owo_mux::fps_overlay::{append_fps_overlay_with_usage, FpsHistory, ProcessUsageSampler};
     use owo_mux::frame_pacing::{
         compute_frame_demand, ActivityDemand, FrameAction, FunAmbientState, PresentDriver,
-        PresentWakeContext, PtyFdWakeup, WindowOcclusionState, BLINKING_PIP_HZ,
-        FUN_AMBIENT_ACTIVE_HZ, FUN_AMBIENT_SNOOZING_HZ, PROMOTION_MAX_HZ, PTY_BURST_HOLD_MS,
-        STANDARD_REFRESH_HZ,
+        PresentWakeContext, PtyFdWakeup, WindowOcclusionState, PROMOTION_MAX_HZ,
+        PTY_BURST_HOLD_MS, STANDARD_REFRESH_HZ,
     };
     use owo_mux::left_rail::KeybarKeyId;
     use owo_mux::live_data::BinaryWatch;
@@ -749,7 +748,7 @@ mod macos_window {
             self.scale
         }
 
-        fn current_mux_frame_stats(&self, display_hz: u32, target_hz: Option<u32>) -> MuxFrameStats {
+        fn current_mux_frame_stats(&self, display_hz: u32, target_hz: u32) -> MuxFrameStats {
             let elapsed_ms = self
                 .last_frame_at
                 .map(|prev| prev.elapsed().as_secs_f32() * 1000.0);
@@ -757,7 +756,7 @@ mod macos_window {
                 &self.fps_history,
                 elapsed_ms,
                 display_hz,
-                target_hz,
+                Some(target_hz),
             )
         }
 
@@ -3529,10 +3528,8 @@ mod macos_window {
                                 if rt.shell().monitor_wire().mode() == MonitorOverlay::WireInspector
                                 {
                                     rt.shell_mut().monitor_wire_mut().set_mux_frame_stats(
-                                        ui.surface.current_mux_frame_stats(
-                                            ui.display_hz,
-                                            Some(ui.display_hz),
-                                        ),
+                                        ui.surface
+                                            .current_mux_frame_stats(ui.display_hz, ui.display_hz),
                                     );
                                 }
                                 match rt.build_scene(w, h, scale) {
@@ -3782,41 +3779,24 @@ mod macos_window {
                                 let scale = ui.surface.backing_scale();
                                 if rt.shell().monitor_wire().mode() == MonitorOverlay::WireInspector
                                 {
-                                    let target_hz = match demand {
-                                        ActivityDemand::InteractiveStream { desired_hz }
-                                        | ActivityDemand::AmbientAnimation { desired_hz } => {
-                                            desired_hz
-                                        }
-                                        ActivityDemand::DiscreteDirty => {
-                                            if matches!(rt.display_mode(), owo_mux::DisplayMode::Fun)
-                                                && !rt.shell().reduce_motion()
-                                            {
-                                                match fun_ambient {
-                                                    FunAmbientState::Active => {
-                                                        FUN_AMBIENT_ACTIVE_HZ
-                                                    }
-                                                    FunAmbientState::Snoozing => {
-                                                        FUN_AMBIENT_SNOOZING_HZ
-                                                    }
-                                                    FunAmbientState::Inactive => {
-                                                        if has_blinking {
-                                                            BLINKING_PIP_HZ
-                                                        } else {
-                                                            0
-                                                        }
-                                                    }
-                                                }
-                                            } else if !rt.shell().reduce_motion() && has_blinking {
-                                                BLINKING_PIP_HZ
-                                            } else {
-                                                0
-                                            }
-                                        }
-                                        ActivityDemand::Idle => 0,
-                                    };
+                                    let steady_demand =
+                                        if matches!(demand, ActivityDemand::DiscreteDirty) {
+                                            compute_frame_demand(
+                                                rt.display_mode(),
+                                                ui.display_hz,
+                                                rt.shell().reduce_motion(),
+                                                false,
+                                                fun_ambient,
+                                                has_blinking,
+                                                false,
+                                            )
+                                        } else {
+                                            demand
+                                        };
+                                    let target_hz = rt.pacer().effective_target_hz(steady_demand);
                                     rt.shell_mut().monitor_wire_mut().set_mux_frame_stats(
                                         ui.surface
-                                            .current_mux_frame_stats(ui.display_hz, Some(target_hz)),
+                                            .current_mux_frame_stats(ui.display_hz, target_hz),
                                     );
                                 }
                                 match rt.build_scene(w, h, scale) {

@@ -5722,6 +5722,28 @@ fn ticket_212_buddy_ambient_projects_quips_ttl_markers_sleeping_stats_and_brain_
         ambient_badge.x + ambient_badge.width
     );
 
+    // Narrow viewport collision guard: hearts tray and ambient badge must never overlap.
+    let (narrow_scene, _) = rt.build_scene(360, DEFAULT_CAPTURE_HEIGHT, 1.0)?;
+    let narrow_tray = narrow_scene
+        .quads
+        .iter()
+        .find(|q| q.id == "habitat_heart_tray")
+        .ok_or("missing narrow habitat_heart_tray")?;
+    if let Some(narrow_badge) = narrow_scene
+        .quads
+        .iter()
+        .find(|q| q.id == "habitat_ambient_badge")
+    {
+        assert!(
+            narrow_tray.x + narrow_tray.width <= narrow_badge.x,
+            "narrow viewport hearts tray ({}..{}) must not overlap ambient badge ({}..{})",
+            narrow_tray.x,
+            narrow_tray.x + narrow_tray.width,
+            narrow_badge.x,
+            narrow_badge.x + narrow_badge.width
+        );
+    }
+
     // 4. Buddy Picker & Settings render live brain readiness: LOCAL_LLM · FALLBACK, LOCAL_LLM · METAL, CODE · 0 MB, OFF.
     let open_picker = InjectBatchParams {
         surface: Some("mux".into()),

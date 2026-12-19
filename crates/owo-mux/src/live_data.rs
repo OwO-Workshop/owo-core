@@ -1508,6 +1508,12 @@ struct VnodeFdInfoWithPath {
 #[cfg(target_os = "macos")]
 const PROC_PIDFDVNODEPATHINFO_FLAVOR: libc::c_int = 2;
 
+/// Returns `true` when `path` is empty or the root placeholder `"/"` (reported before `OSC 7`).
+#[must_use]
+pub(crate) fn is_placeholder_cwd(path: &Path) -> bool {
+    path.as_os_str().is_empty() || path == Path::new("/")
+}
+
 /// Queries a local process's live current working directory via macOS
 /// `proc_pidinfo(PROC_PIDVNODEPATHINFO)`. Returns `None` on non-macOS, invalid PIDs, or OS errors.
 #[cfg(target_os = "macos")]
@@ -1734,6 +1740,11 @@ pub fn probe_sessions_agent_telemetry_with_ps(
     )
 }
 
+struct TelemetryProbes<'a> {
+    full_meta: &'a mut dyn FnMut(u32) -> ProcessRuntimeMeta,
+    cwd_only: Option<&'a mut dyn FnMut(u32) -> Option<PathBuf>>,
+}
+
 /// Testable Layer B session telemetry probe parameterized by a per-PID [`ProcessRuntimeMeta`]
 /// seam (live CWD, process start time, open transcript FDs) plus cross-session ambiguity refusal
 /// when multiple live sessions share the same `(profile, canonical_cwd)`.
@@ -1750,6 +1761,30 @@ pub fn probe_sessions_agent_telemetry_with_meta<F>(
 where
     F: FnMut(u32) -> ProcessRuntimeMeta,
 {
+    let mut probes = TelemetryProbes {
+        full_meta: &mut resolve_proc_meta,
+        cwd_only: None,
+    };
+    probe_sessions_agent_telemetry_with_probes(
+        targets,
+        ps_procs,
+        home_dir,
+        codex_home,
+        claude_config_dir,
+        now_unix_ms,
+        &mut probes,
+    )
+}
+
+fn probe_sessions_agent_telemetry_with_probes(
+    targets: &[SessionPollTarget],
+    ps_procs: &[PsProcEntry],
+    home_dir: Option<&Path>,
+    codex_home: Option<&Path>,
+    claude_config_dir: Option<&Path>,
+    now_unix_ms: u64,
+    probes: &mut TelemetryProbes<'_>,
+) -> Vec<LiveDataUpdate> {
     struct ResolvedTarget {
         session_id: String,
         profile_id: String,
@@ -1819,17 +1854,16 @@ where
         let has_layer_b_probe =
             matches!(profile_id.as_str(), "agy" | "claude" | "codex" | "gemini");
         let proc_meta = if has_layer_b_probe {
-            agent_pid.map(&mut resolve_proc_meta).unwrap_or_default()
+            agent_pid.map(&mut *probes.full_meta).unwrap_or_default()
         } else {
             ProcessRuntimeMeta::default()
         };
-        let is_non_root_cwd = |p: &Path| !p.as_os_str().is_empty() && p != Path::new("/");
         let probed_live_cwd = proc_meta
             .cwd
             .clone()
-            .filter(|p| is_non_root_cwd(p))
+            .filter(|p| !is_placeholder_cwd(p))
             .or_else(|| {
-                let target_is_placeholder = target.cwd.as_deref().is_none_or(|p| !is_non_root_cwd(p));
+                let target_is_placeholder = target.cwd.as_deref().is_none_or(is_placeholder_cwd);
                 if !target_is_placeholder {
                     return None;
                 }
@@ -1837,9 +1871,12 @@ where
                 if has_layer_b_probe && agent_pid == Some(child_pid) {
                     return None;
                 }
-                resolve_proc_meta(child_pid)
-                    .cwd
-                    .filter(|p| is_non_root_cwd(p))
+                let cwd = if let Some(ref mut cwd_fn) = probes.cwd_only {
+                    cwd_fn(child_pid)
+                } else {
+                    (probes.full_meta)(child_pid).cwd
+                };
+                cwd.filter(|p| !is_placeholder_cwd(p))
             });
         let effective_cwd = probed_live_cwd
             .clone()
@@ -1934,14 +1971,20 @@ pub fn probe_sessions_agent_telemetry(targets: &[SessionPollTarget]) -> Vec<Live
     let claude_dir = std::env::var_os("CLAUDE_CONFIG_DIR")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from);
-    probe_sessions_agent_telemetry_with_meta(
+    let mut full_meta = inspect_process_runtime_meta;
+    let mut cwd_only = probe_process_cwd;
+    let mut probes = TelemetryProbes {
+        full_meta: &mut full_meta,
+        cwd_only: Some(&mut cwd_only),
+    };
+    probe_sessions_agent_telemetry_with_probes(
         targets,
         &ps_procs,
         home.as_deref(),
         codex_home.as_deref(),
         claude_dir.as_deref(),
         current_unix_ms(),
-        inspect_process_runtime_meta,
+        &mut probes,
     )
 }
 
@@ -2973,5 +3016,53 @@ mod daemon_health_tests {
 
         let _ = fs::remove_dir_all(&root);
         Ok(())
+    }
+
+    #[test]
+    fn generic_shell_placeholder_cwd_uses_cwd_only_probe_without_fd_scan() {
+        let mut full_meta_calls = 0usize;
+        let mut cwd_only_calls = 0usize;
+        let targets = vec![SessionPollTarget {
+            session_id: "s-shell".into(),
+            child_pid: Some(777),
+            cwd: Some(PathBuf::from("/")),
+            command: Some("/bin/zsh".into()),
+            agent_profile: None,
+        }];
+        let mut full_meta = |_pid: u32| -> ProcessRuntimeMeta {
+            full_meta_calls += 1;
+            ProcessRuntimeMeta::default()
+        };
+        let mut cwd_only = |pid: u32| -> Option<PathBuf> {
+            cwd_only_calls += 1;
+            (pid == 777).then(|| PathBuf::from("/tmp/owo-410-shell-repo"))
+        };
+        let mut probes = TelemetryProbes {
+            full_meta: &mut full_meta,
+            cwd_only: Some(&mut cwd_only),
+        };
+        let updates = probe_sessions_agent_telemetry_with_probes(
+            &targets,
+            &[],
+            None,
+            None,
+            None,
+            0,
+            &mut probes,
+        );
+        assert_eq!(full_meta_calls, 0, "generic_shell must not run full 512-FD scan");
+        assert_eq!(cwd_only_calls, 1, "generic_shell placeholder CWD must use 1-syscall probe");
+        assert_eq!(updates.len(), 1);
+        match &updates[0] {
+            LiveDataUpdate::SessionAgentTelemetry {
+                session_id,
+                live_cwd,
+                ..
+            } => {
+                assert_eq!(session_id, "s-shell");
+                assert_eq!(live_cwd.as_deref(), Some(Path::new("/tmp/owo-410-shell-repo")));
+            }
+            other => assert_eq!(format!("{other:?}"), "SessionAgentTelemetry"),
+        }
     }
 }

@@ -3800,21 +3800,13 @@ fn publish_pack_index_state_map<W: io::Write>(
     Ok(())
 }
 
-fn publish_pack_index_state<W: io::Write>(
-    stream: &mut W,
-    service: &BuddyService,
-    max_frame_bytes: usize,
-) -> Result<(), BuddyError> {
-    publish_pack_index_state_map(stream, service.pack_index_state_map()?, max_frame_bytes)
-}
-
 fn publish_all_states<W: io::Write>(
     stream: &mut W,
     service: &BuddyService,
     max_frame_bytes: usize,
 ) -> Result<(), BuddyError> {
     publish_ambient_and_minigame_states(stream, service, max_frame_bytes)?;
-    publish_pack_index_state(stream, service, max_frame_bytes)?;
+    publish_pack_index_state_map(stream, service.pack_index_state_map()?, max_frame_bytes)?;
     Ok(())
 }
 
