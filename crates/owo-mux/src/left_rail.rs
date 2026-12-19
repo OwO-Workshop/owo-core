@@ -3473,8 +3473,8 @@ impl LeftRailState {
         };
         if let Some(lbl) = marker_lbl {
             let bw = ((lbl.len() as f64) * 5.2 + 10.0).clamp(26.0, 74.0);
-            let bx = inner_stage.x + 4.0;
-            let by = inner_stage.bottom() - 13.0;
+            let bx = (inner_stage.right() - bw - 4.0).floor();
+            let by = (inner_stage.bottom() - 13.0).floor();
             scene.push_quad(
                 SceneQuad::new(
                     "habitat_ambient_badge",

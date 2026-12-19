@@ -5029,6 +5029,12 @@ impl BoringShell {
         self.push_helper_line(HelperLogKind::Err, format!("[ERR] Session preset: {message}"));
     }
 
+    /// Returns the working directory associated with a specific session, if known.
+    #[must_use]
+    pub(crate) fn session_cwd(&self, id: &str) -> Option<&Path> {
+        self.session_cwds.get(id).map(PathBuf::as_path)
+    }
+
     /// Returns the working directory associated with the currently active session.
     #[must_use]
     pub fn active_session_cwd(&self) -> &Path {

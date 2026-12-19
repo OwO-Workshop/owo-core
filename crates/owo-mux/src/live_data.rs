@@ -231,6 +231,7 @@ pub enum LiveDataUpdate {
         ctx_pct: Option<u8>,
         model: Option<String>,
         quota: Option<ProviderQuotaReading>,
+        live_cwd: Option<PathBuf>,
     },
     ProviderQuota(ProviderQuotaReading),
 }
@@ -1507,6 +1508,35 @@ struct VnodeFdInfoWithPath {
 #[cfg(target_os = "macos")]
 const PROC_PIDFDVNODEPATHINFO_FLAVOR: libc::c_int = 2;
 
+/// Queries a local process's live current working directory via macOS
+/// `proc_pidinfo(PROC_PIDVNODEPATHINFO)`. Returns `None` on non-macOS, invalid PIDs, or OS errors.
+#[cfg(target_os = "macos")]
+#[must_use]
+pub fn probe_process_cwd(pid: u32) -> Option<PathBuf> {
+    use std::ffi::c_void;
+
+    let pid_i32 = libc::c_int::try_from(pid).ok()?;
+    if pid_i32 <= 0 {
+        return None;
+    }
+    // SAFETY: `libc::proc_vnodepathinfo` is a C POD struct; zero-initialization is valid.
+    let mut vnode_info: libc::proc_vnodepathinfo = unsafe { std::mem::zeroed() };
+    let vnode_size = libc::c_int::try_from(std::mem::size_of::<libc::proc_vnodepathinfo>()).ok()?;
+    // SAFETY: `vnode_info` points to `vnode_size` writable bytes for `PROC_PIDVNODEPATHINFO`.
+    let vnode_ret = unsafe {
+        libc::proc_pidinfo(
+            pid_i32,
+            libc::PROC_PIDVNODEPATHINFO,
+            0,
+            (&mut vnode_info as *mut libc::proc_vnodepathinfo).cast::<c_void>(),
+            vnode_size,
+        )
+    };
+    (vnode_ret == vnode_size)
+        .then(|| c_char_grid_to_path(&vnode_info.pvi_cdir.vip_path))
+        .flatten()
+}
+
 #[cfg(target_os = "macos")]
 fn inspect_process_runtime_meta(pid: u32) -> ProcessRuntimeMeta {
     use std::ffi::c_void;
@@ -1519,25 +1549,7 @@ fn inspect_process_runtime_meta(pid: u32) -> ProcessRuntimeMeta {
     }
 
     // 1. Live process CWD (`PROC_PIDVNODEPATHINFO`).
-    // SAFETY: `libc::proc_vnodepathinfo` is a C POD struct; zero-initialization is valid.
-    let mut vnode_info: libc::proc_vnodepathinfo = unsafe { std::mem::zeroed() };
-    let cwd = libc::c_int::try_from(std::mem::size_of::<libc::proc_vnodepathinfo>())
-        .ok()
-        .and_then(|vnode_size| {
-            // SAFETY: `vnode_info` points to `vnode_size` writable bytes for `PROC_PIDVNODEPATHINFO`.
-            let vnode_ret = unsafe {
-                libc::proc_pidinfo(
-                    pid_i32,
-                    libc::PROC_PIDVNODEPATHINFO,
-                    0,
-                    (&mut vnode_info as *mut libc::proc_vnodepathinfo).cast::<c_void>(),
-                    vnode_size,
-                )
-            };
-            (vnode_ret == vnode_size)
-                .then(|| c_char_grid_to_path(&vnode_info.pvi_cdir.vip_path))
-                .flatten()
-        });
+    let cwd = probe_process_cwd(pid);
 
     // 2. Process start time (`PROC_PIDTBSDINFO`).
     // SAFETY: `libc::proc_bsdinfo` is a C POD struct; zero-initialization is valid.
@@ -1633,6 +1645,13 @@ fn inspect_process_runtime_meta(pid: u32) -> ProcessRuntimeMeta {
         start_time,
         open_paths,
     }
+}
+
+/// Queries a local process's live current working directory (macOS only; returns `None` elsewhere).
+#[cfg(not(target_os = "macos"))]
+#[must_use]
+pub fn probe_process_cwd(_pid: u32) -> Option<PathBuf> {
+    None
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -1738,6 +1757,7 @@ where
         supports_ctx: bool,
         effective_cwd: Option<PathBuf>,
         canonical_cwd: Option<PathBuf>,
+        live_cwd: Option<PathBuf>,
         proc_meta: ProcessRuntimeMeta,
     }
 
@@ -1803,7 +1823,28 @@ where
         } else {
             ProcessRuntimeMeta::default()
         };
-        let effective_cwd = proc_meta.cwd.clone().or_else(|| target.cwd.clone());
+        let is_non_root_cwd = |p: &Path| !p.as_os_str().is_empty() && p != Path::new("/");
+        let probed_live_cwd = proc_meta
+            .cwd
+            .clone()
+            .filter(|p| is_non_root_cwd(p))
+            .or_else(|| {
+                let target_is_placeholder = target.cwd.as_deref().is_none_or(|p| !is_non_root_cwd(p));
+                if !target_is_placeholder {
+                    return None;
+                }
+                let child_pid = target.child_pid?;
+                if has_layer_b_probe && agent_pid == Some(child_pid) {
+                    return None;
+                }
+                resolve_proc_meta(child_pid)
+                    .cwd
+                    .filter(|p| is_non_root_cwd(p))
+            });
+        let effective_cwd = probed_live_cwd
+            .clone()
+            .or_else(|| proc_meta.cwd.clone())
+            .or_else(|| target.cwd.clone());
         let canonical_cwd = effective_cwd
             .as_deref()
             .map(|p| fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()));
@@ -1823,6 +1864,7 @@ where
             supports_ctx,
             effective_cwd,
             canonical_cwd,
+            live_cwd: probed_live_cwd,
             proc_meta,
         });
     }
@@ -1861,6 +1903,7 @@ where
             ctx_pct: reading.as_ref().map(|r| r.ctx_pct),
             model: reading.as_ref().and_then(|r| r.model.clone()),
             quota: reading.and_then(|r| r.quota),
+            live_cwd: item.live_cwd,
         });
     }
     updates
@@ -2906,11 +2949,13 @@ mod daemon_health_tests {
         {
             let open_probe_file = root.join("live-open-fd-check.jsonl");
             let _held = fs::File::create(&open_probe_file)?;
-            let self_meta = inspect_process_runtime_meta(std::process::id());
+            let self_cwd = probe_process_cwd(std::process::id());
             assert!(
-                self_meta.cwd.is_some(),
-                "PROC_PIDVNODEPATHINFO must resolve live CWD for current process"
+                self_cwd.is_some(),
+                "probe_process_cwd must resolve live CWD for current process"
             );
+            let self_meta = inspect_process_runtime_meta(std::process::id());
+            assert_eq!(self_meta.cwd, self_cwd);
             assert!(
                 self_meta.start_time.is_some(),
                 "PROC_PIDTBSDINFO must resolve process start_time for current process"

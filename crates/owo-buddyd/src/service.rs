@@ -3615,13 +3615,14 @@ fn flush_effects<W: io::Write>(
 ) -> Result<(), BuddyError> {
     if effects.state_dirty {
         let guard = service.lock().map_err(|_| BuddyError::LockPoisoned)?;
-        publish_all_states(stream, &guard, max_frame_bytes)?;
+        publish_ambient_and_minigame_states(stream, &guard, max_frame_bytes)?;
     }
     if effects.pack_updated {
         let summary_map = {
             let guard = service.lock().map_err(|_| BuddyError::LockPoisoned)?;
             guard.pack_index_state_map()?
         };
+        publish_pack_index_state_map(stream, summary_map.clone(), max_frame_bytes)?;
         let emit = EventEmitParams {
             topic: EVENT_TOPIC_PACK_UPDATED.to_owned(),
             source_service: BUDDY_SERVICE_ID.to_owned(),
@@ -3720,7 +3721,7 @@ fn flush_effects<W: io::Write>(
     Ok(())
 }
 
-fn publish_all_states<W: io::Write>(
+fn publish_ambient_and_minigame_states<W: io::Write>(
     stream: &mut W,
     service: &BuddyService,
     max_frame_bytes: usize,
@@ -3748,24 +3749,6 @@ fn publish_all_states<W: io::Write>(
         max_frame_bytes,
     )?;
 
-    let idx_publish = StatePublishParams {
-        service_id: BUDDY_SERVICE_ID.to_owned(),
-        key: STATE_KEY_PACK_INDEX.to_owned(),
-        summary_state: Some(SummaryState::Idle),
-        payload: service.pack_index_state_map()?,
-        host_id: None,
-    };
-    write_frame(
-        stream,
-        &Envelope::Notify {
-            method: "state.publish".to_owned(),
-            seq: None,
-            ts_ms: None,
-            params: to_json_map(&idx_publish)?,
-        },
-        max_frame_bytes,
-    )?;
-
     let mg = service.minigame_state();
     let mg_publish = StatePublishParams {
         service_id: BUDDY_SERVICE_ID.to_owned(),
@@ -3789,6 +3772,49 @@ fn publish_all_states<W: io::Write>(
         max_frame_bytes,
     )?;
 
+    Ok(())
+}
+
+fn publish_pack_index_state_map<W: io::Write>(
+    stream: &mut W,
+    payload: Map<String, Value>,
+    max_frame_bytes: usize,
+) -> Result<(), BuddyError> {
+    let idx_publish = StatePublishParams {
+        service_id: BUDDY_SERVICE_ID.to_owned(),
+        key: STATE_KEY_PACK_INDEX.to_owned(),
+        summary_state: Some(SummaryState::Idle),
+        payload,
+        host_id: None,
+    };
+    write_frame(
+        stream,
+        &Envelope::Notify {
+            method: "state.publish".to_owned(),
+            seq: None,
+            ts_ms: None,
+            params: to_json_map(&idx_publish)?,
+        },
+        max_frame_bytes,
+    )?;
+    Ok(())
+}
+
+fn publish_pack_index_state<W: io::Write>(
+    stream: &mut W,
+    service: &BuddyService,
+    max_frame_bytes: usize,
+) -> Result<(), BuddyError> {
+    publish_pack_index_state_map(stream, service.pack_index_state_map()?, max_frame_bytes)
+}
+
+fn publish_all_states<W: io::Write>(
+    stream: &mut W,
+    service: &BuddyService,
+    max_frame_bytes: usize,
+) -> Result<(), BuddyError> {
+    publish_ambient_and_minigame_states(stream, service, max_frame_bytes)?;
+    publish_pack_index_state(stream, service, max_frame_bytes)?;
     Ok(())
 }
 
@@ -3848,5 +3874,166 @@ fn to_json_map<T: Serialize>(value: &T) -> Result<Map<String, Value>, BuddyError
         _ => Err(BuddyError::InvalidParams(
             "serialized payload must be a JSON object".into(),
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use owo_ctl::read_frame;
+
+    fn decode_all_envelopes(bytes: &[u8]) -> Result<Vec<Envelope>, Box<dyn std::error::Error>> {
+        let mut cursor = io::Cursor::new(bytes);
+        let mut out = Vec::new();
+        while (cursor.position() as usize) < bytes.len() {
+            out.push(read_frame(&mut cursor, MAX_FRAME_BYTES)?);
+        }
+        Ok(out)
+    }
+
+    #[test]
+    fn flush_effects_skips_pack_index_on_ambient_state_dirty_and_emits_on_pack_updated(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        struct TempDirGuard(PathBuf);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let unique = format!(
+            "owo-buddyd-410-flush-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_nanos()
+        );
+        let root = std::env::temp_dir().join(unique);
+        std::fs::create_dir_all(&root)?;
+        let _guard = TempDirGuard(root.clone());
+
+        let clock: Arc<dyn Clock + Send + Sync> = Arc::new(UptimeClock::new());
+        let (svc, _source) = BuddyService::new_manual(BuddyServiceConfig::new(root), clock)?;
+        let shared = Arc::new(Mutex::new(svc));
+
+        // 1. Initial registration helper publishes all 3 keys including buddy.pack_index.
+        let mut reg_buf = Vec::new();
+        {
+            let guard = shared.lock().map_err(|_| "lock poisoned")?;
+            publish_all_states(&mut reg_buf, &guard, MAX_FRAME_BYTES)?;
+        }
+        let reg_frames = decode_all_envelopes(&reg_buf)?;
+        let reg_keys: Vec<String> = reg_frames
+            .iter()
+            .filter_map(|env| match env {
+                Envelope::Notify { method, params, .. } if method == "state.publish" => {
+                    params.get("key").and_then(Value::as_str).map(ToOwned::to_owned)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            reg_keys,
+            vec![
+                STATE_KEY_AMBIENT.to_owned(),
+                STATE_KEY_MINIGAME.to_owned(),
+                STATE_KEY_PACK_INDEX.to_owned(),
+            ]
+        );
+
+        // 2. Routine ambient tick (state_dirty = true, pack_updated = false) must emit
+        //    buddy.ambient + buddy.minigame and ZERO buddy.pack_index / buddy.pack.updated frames.
+        let mut ambient_buf = Vec::new();
+        let mut next_req_id = 1u64;
+        let mut pending = HashMap::new();
+        let ambient_effects = BuddyEffects {
+            state_dirty: true,
+            pack_updated: false,
+            ..BuddyEffects::default()
+        };
+        flush_effects(
+            &mut ambient_buf,
+            &shared,
+            &ambient_effects,
+            &mut next_req_id,
+            &mut pending,
+            MAX_FRAME_BYTES,
+        )?;
+        let ambient_frames = decode_all_envelopes(&ambient_buf)?;
+        let ambient_keys: Vec<String> = ambient_frames
+            .iter()
+            .filter_map(|env| match env {
+                Envelope::Notify { method, params, .. } if method == "state.publish" => {
+                    params.get("key").and_then(Value::as_str).map(ToOwned::to_owned)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            ambient_keys,
+            vec![
+                STATE_KEY_AMBIENT.to_owned(),
+                STATE_KEY_MINIGAME.to_owned(),
+            ]
+        );
+        assert!(
+            !ambient_keys.iter().any(|k| k == STATE_KEY_PACK_INDEX),
+            "routine state_dirty=true, pack_updated=false must emit zero buddy.pack_index frames"
+        );
+        assert!(
+            !ambient_frames.iter().any(|env| matches!(
+                env,
+                Envelope::Notify { method, params, .. }
+                    if method == "events.emit"
+                        && params.get("topic").and_then(Value::as_str)
+                            == Some(EVENT_TOPIC_PACK_UPDATED)
+            )),
+            "routine ambient tick must not emit buddy.pack.updated"
+        );
+
+        // 3. Genuine pack update (pack_updated = true) emits buddy.pack_index + buddy.pack.updated.
+        let mut pack_buf = Vec::new();
+        let pack_effects = BuddyEffects {
+            state_dirty: true,
+            pack_updated: true,
+            ..BuddyEffects::default()
+        };
+        flush_effects(
+            &mut pack_buf,
+            &shared,
+            &pack_effects,
+            &mut next_req_id,
+            &mut pending,
+            MAX_FRAME_BYTES,
+        )?;
+        let pack_frames = decode_all_envelopes(&pack_buf)?;
+        let pack_keys: Vec<String> = pack_frames
+            .iter()
+            .filter_map(|env| match env {
+                Envelope::Notify { method, params, .. } if method == "state.publish" => {
+                    params.get("key").and_then(Value::as_str).map(ToOwned::to_owned)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            pack_keys,
+            vec![
+                STATE_KEY_AMBIENT.to_owned(),
+                STATE_KEY_MINIGAME.to_owned(),
+                STATE_KEY_PACK_INDEX.to_owned(),
+            ]
+        );
+        assert!(
+            pack_frames.iter().any(|env| matches!(
+                env,
+                Envelope::Notify { method, params, .. }
+                    if method == "events.emit"
+                        && params.get("topic").and_then(Value::as_str)
+                            == Some(EVENT_TOPIC_PACK_UPDATED)
+            )),
+            "pack_updated=true must emit buddy.pack.updated event"
+        );
+        Ok(())
     }
 }

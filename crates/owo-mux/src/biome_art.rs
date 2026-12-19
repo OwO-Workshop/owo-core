@@ -2279,9 +2279,9 @@ pub fn biome_has_custom_hearts(biome_id: &str) -> bool {
     })
 }
 
-/// Renders 3 crisp nearest-neighbor biome-styled Minecraft hearts centered along the bottom of
-/// `stage_rect` at `z_layer` (Figma `bf6tRtZXkCbFK4kNMfH9gc` node `5:61` `0px` pixel geometry)
-/// and returns the clickable hit rectangle.
+/// Renders 3 crisp nearest-neighbor biome-styled Minecraft hearts at the bottom-left corner of
+/// `stage_rect` (`x = stage_rect.x + 4.0`) at `z_layer` (Figma `bf6tRtZXkCbFK4kNMfH9gc` node `5:61`
+/// `0px` pixel geometry) and returns the clickable hit rectangle.
 ///
 /// Uses the loaded biome pack's `rooms.habitat_diorama.hearts` assets when present and falls back
 /// to a crisp procedural `9x8` [`PixelCanvas`] heart tinted with `accent` / `border` when a custom
@@ -2306,7 +2306,7 @@ pub fn append_habitat_hearts(
     let pad_y = 1.0;
     let tray_w = total_w + pad_x * 2.0;
     let tray_h = HABITAT_HEART_DRAW_H + pad_y * 2.0;
-    let tray_x = (stage_rect.x + (stage_rect.width - tray_w) * 0.5).floor();
+    let tray_x = (stage_rect.x + 4.0).floor();
     let tray_y = (stage_rect.bottom() - tray_h - 1.0).floor();
 
     scene.push_quad(

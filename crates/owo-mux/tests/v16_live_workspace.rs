@@ -5684,6 +5684,43 @@ fn ticket_212_buddy_ambient_projects_quips_ttl_markers_sleeping_stats_and_brain_
         3,
         "happiness=94 should map cleanly to 3/3 filled hearts"
     );
+    let stage_quad = scene
+        .quads
+        .iter()
+        .find(|q| q.id == "habitat_stage")
+        .ok_or("missing habitat_stage quad")?;
+    let inner_stage_x = stage_quad.x + 2.0;
+    let inner_stage_right = stage_quad.x + stage_quad.width - 2.0;
+    let heart_tray = scene
+        .quads
+        .iter()
+        .find(|q| q.id == "habitat_heart_tray")
+        .ok_or("missing habitat_heart_tray quad")?;
+    let ambient_badge = scene
+        .quads
+        .iter()
+        .find(|q| q.id == "habitat_ambient_badge")
+        .ok_or("missing habitat_ambient_badge quad")?;
+    assert!(
+        (heart_tray.x - (inner_stage_x + 4.0).floor()).abs() <= 0.5,
+        "habitat hearts tray must sit at bottom-left of inner_stage (got x={}, expected {})",
+        heart_tray.x,
+        (inner_stage_x + 4.0).floor()
+    );
+    assert!(
+        ((ambient_badge.x + ambient_badge.width) - (inner_stage_right - 4.0)).abs() <= 1.0,
+        "habitat_ambient_badge must sit at bottom-right of inner_stage (got right={}, expected {})",
+        ambient_badge.x + ambient_badge.width,
+        inner_stage_right - 4.0
+    );
+    assert!(
+        heart_tray.x + heart_tray.width < ambient_badge.x,
+        "bottom-left hearts tray ({}..{}) must not overlap bottom-right badge ({}..{})",
+        heart_tray.x,
+        heart_tray.x + heart_tray.width,
+        ambient_badge.x,
+        ambient_badge.x + ambient_badge.width
+    );
 
     // 4. Buddy Picker & Settings render live brain readiness: LOCAL_LLM · FALLBACK, LOCAL_LLM · METAL, CODE · 0 MB, OFF.
     let open_picker = InjectBatchParams {
@@ -8383,6 +8420,7 @@ fn issue_391_session_switch_clears_ctx_blocks_unscoped_stats_and_ptyd_downgrade(
         ctx_pct: None,
         model: None,
         quota: None,
+        live_cwd: None,
     });
     assert_eq!(
         rt.shell().telemetry().ctx_pct,
@@ -8401,6 +8439,7 @@ fn issue_391_session_switch_clears_ctx_blocks_unscoped_stats_and_ptyd_downgrade(
         ctx_pct: None,
         model: None,
         quota: None,
+        live_cwd: None,
     });
     assert_eq!(
         rt.shell().telemetry().ctx_pct,
@@ -8491,7 +8530,7 @@ fn ticket_393_biome_minecraft_hearts_all_10_biomes_click_fill_and_boring_isolati
         "custom-test",
         owo_mux::DisplayMode::Fun,
     );
-    let _ = owo_mux::biome_art::append_habitat_hearts(
+    let fallback_rect = owo_mux::biome_art::append_habitat_hearts(
         &mut fallback_scene,
         "unloaded-custom-biome",
         "fallback_heart",
@@ -8501,6 +8540,11 @@ fn ticket_393_biome_minecraft_hearts_all_10_biomes_click_fill_and_boring_isolati
         owo_mux::render_target::ColorRgba::rgb(0x63, 0x4d, 0x39),
         true,
         owo_mux::render_target::Z_PANEL,
+    );
+    assert!(
+        (fallback_rect.x - 4.0).abs() <= 0.5,
+        "append_habitat_hearts must anchor at bottom-left (x = stage.x + 4.0, got {})",
+        fallback_rect.x
     );
     assert_eq!(
         fallback_scene
