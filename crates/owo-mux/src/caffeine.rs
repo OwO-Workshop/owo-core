@@ -20,11 +20,12 @@ pub trait Power: Send {
     fn on_ac(&self) -> Result<bool, String>;
     fn acquire(&self) -> Result<u32, String>;
     fn acquire_display(&self) -> Result<u32, String> {
-        self.acquire()
+        Err("display sleep assertion unsupported".into())
     }
     fn release(&self, id: u32) -> Result<(), String>;
 }
 
+#[derive(Default)]
 pub(crate) struct Caffeine {
     pub mode: Mode,
     pub power: Option<Box<dyn Power>>,
@@ -35,22 +36,6 @@ pub(crate) struct Caffeine {
     display_requested: bool,
     display_assertion: Option<u32>,
     display_error: Option<String>,
-}
-
-impl Default for Caffeine {
-    fn default() -> Self {
-        Self {
-            mode: Mode::default(),
-            power: None,
-            initialized: false,
-            assertion: None,
-            error: None,
-            display_mode: Mode::Ac,
-            display_requested: false,
-            display_assertion: None,
-            display_error: None,
-        }
-    }
 }
 
 fn evaluate_mode(
@@ -73,6 +58,9 @@ impl Caffeine {
     pub fn status(&self) -> Value {
         json!({"mode":self.mode,"active":self.assertion.is_some(),"window":self.power.is_some(),"error":self.error})
     }
+    pub fn display_policy_differs(&self, requested: bool, mode: Mode) -> bool {
+        self.display_requested != requested || self.display_mode != mode
+    }
     pub fn set_display_policy(&mut self, requested: bool, mode: Mode) {
         self.display_requested = requested;
         self.display_mode = mode;
@@ -86,21 +74,6 @@ impl Caffeine {
     pub fn has_window(&self) -> bool {
         self.power.is_some()
     }
-    pub fn release_display_immediately(&mut self) {
-        self.display_requested = false;
-        let Some(power) = &self.power else { return };
-        if let Some(id) = self.display_assertion {
-            match power.release(id) {
-                Ok(()) => {
-                    self.display_assertion = None;
-                    self.display_error = None;
-                }
-                Err(err) => {
-                    self.display_error = Some(err);
-                }
-            }
-        }
-    }
     pub fn needs_poll(&self) -> bool {
         !self.initialized
             || matches!(self.mode, Mode::Ac | Mode::Battery)
@@ -108,8 +81,17 @@ impl Caffeine {
             || (self.display_requested && matches!(self.display_mode, Mode::Ac | Mode::Battery))
             || self.display_error.is_some()
     }
-    pub fn refresh(&mut self) {
-        let Some(power) = &self.power else { return };
+    /// Reconciles system and display assertions. Returns `true` iff observable state changed.
+    pub fn refresh(&mut self) -> bool {
+        let Some(power) = &self.power else {
+            return false;
+        };
+        let was_initialized = self.initialized;
+        let prev_sys = self.assertion.is_some();
+        let prev_disp = self.display_assertion.is_some();
+        let prev_err = self.error.clone();
+        let prev_disp_err = self.display_error.clone();
+
         self.initialized = true;
         let mut cached_ac: Option<Result<bool, String>> = None;
 
@@ -137,6 +119,12 @@ impl Caffeine {
             _ => Ok(()),
         };
         self.display_error = display_effect.err().or_else(|| desired_display.err());
+
+        !was_initialized
+            || prev_sys != self.assertion.is_some()
+            || prev_disp != self.display_assertion.is_some()
+            || prev_err != self.error
+            || prev_disp_err != self.display_error
     }
     pub fn description(&self) -> String {
         let state = if self.assertion.is_some() {
@@ -165,7 +153,7 @@ impl Drop for Caffeine {
     fn drop(&mut self) {
         self.mode = Mode::Off;
         self.display_requested = false;
-        self.refresh();
+        let _ = self.refresh();
         if let Some(error) = &self.error {
             eprintln!("Caffeine release failed: {error}");
         }
@@ -282,40 +270,38 @@ mod tests {
         let mut c = Caffeine::default();
         c.power = Some(Box::new(power.clone()));
         c.mode = Mode::Always;
-        // Default display_mode is AC only; on battery, system is held and display is not.
         power.ac.store(false, SeqCst);
         c.set_display_policy(true, Mode::Ac);
-        c.refresh();
+        assert!(c.refresh());
+        assert!(!c.refresh());
         assert_eq!(power.system_active.load(SeqCst), 1);
         assert_eq!(power.display_active.load(SeqCst), 0);
         assert!(!c.display_active());
 
-        // Switching to AC acquires display assertion alongside system assertion.
         power.ac.store(true, SeqCst);
-        c.refresh();
+        assert!(c.refresh());
+        assert!(!c.refresh());
         assert_eq!(power.system_active.load(SeqCst), 1);
         assert_eq!(power.display_active.load(SeqCst), 1);
         assert!(c.display_active());
 
-        // Immediate screen-lock release drops only display assertion, leaving system assertion intact.
-        c.release_display_immediately();
+        c.set_display_policy(false, Mode::Ac);
+        assert!(c.refresh());
         assert_eq!(power.system_active.load(SeqCst), 1);
         assert_eq!(power.display_active.load(SeqCst), 0);
         assert!(!c.display_active());
 
-        // Battery-only mode holds display on battery and releases on AC.
         power.ac.store(false, SeqCst);
         c.set_display_policy(true, Mode::Battery);
-        c.refresh();
+        assert!(c.refresh());
         assert_eq!(power.display_active.load(SeqCst), 1);
         power.ac.store(true, SeqCst);
-        c.refresh();
+        assert!(c.refresh());
         assert_eq!(power.display_active.load(SeqCst), 0);
 
-        // Always mode holds display on battery, and Drop releases BOTH fail-closed.
         power.ac.store(false, SeqCst);
         c.set_display_policy(true, Mode::Always);
-        c.refresh();
+        assert!(c.refresh());
         assert_eq!(power.system_active.load(SeqCst), 1);
         assert_eq!(power.display_active.load(SeqCst), 1);
         drop(c);

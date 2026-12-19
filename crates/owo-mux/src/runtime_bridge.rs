@@ -966,6 +966,7 @@ pub struct MuxRuntime<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> {
     daemon_sampler: DaemonProcessSampler,
     caffeine: Caffeine,
     screensaver: ScreensaverState,
+    screensaver_rpc_count: u64,
     live_poller: Option<LiveDataPoller>,
     cli_auth_providers: Vec<AuthProviderSummary>,
     authd_providers: Vec<AuthProviderSummary>,
@@ -1007,25 +1008,33 @@ pub struct MuxRuntime<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> {
 }
 
 impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
-    fn refresh_caffeine(&mut self) {
+    fn refresh_caffeine(&mut self) -> bool {
         self.caffeine.set_display_policy(
             self.screensaver.display_assertion_desired(),
             self.screensaver.config.power_mode,
         );
-        self.caffeine.refresh();
+        let changed = self.caffeine.refresh();
         self.shell.top_bar_mut().display_awake_active = self.caffeine.display_active();
+        self.shell.set_screensaver_phase(self.screensaver.phase());
         self.shell
             .settings_mut()
             .show_caffeine(self.caffeine.mode, self.caffeine.description());
         self.shell
             .settings_mut()
             .show_screensaver_power_description(self.caffeine.display_description());
+        changed
     }
 
     /// Read-only Screensaver state seam for `#404` Buddy roaming, biome poof FX, and tests.
     #[must_use]
     pub fn screensaver(&self) -> &ScreensaverState {
         &self.screensaver
+    }
+
+    /// Total `mux.screensaver_{start,stop,status}` control-plane calls handled by this owner.
+    #[must_use]
+    pub const fn screensaver_rpc_count(&self) -> u64 {
+        self.screensaver_rpc_count
     }
 
     /// Returns `true` iff macOS `PreventUserIdleDisplaySleep` is currently held by this process.
@@ -1049,9 +1058,9 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
     pub fn start_screensaver(&mut self, trigger: ScreensaverTrigger) -> Value {
         let now_ms = self.clock.now_ms();
         let cfg = self.shell.settings().screensaver_config();
-        self.screensaver.apply_config(cfg, now_ms);
+        self.screensaver.set_config(cfg);
         self.screensaver.start(now_ms, trigger);
-        self.refresh_caffeine();
+        let _ = self.refresh_caffeine();
         self.screensaver_status()
     }
 
@@ -1059,34 +1068,49 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
     pub fn stop_screensaver(&mut self, reason: ScreensaverStopReason) -> Value {
         let now_ms = self.clock.now_ms();
         self.screensaver.stop(now_ms, reason);
-        self.refresh_caffeine();
+        let _ = self.refresh_caffeine();
         self.screensaver_status()
     }
 
-    /// Immediately releases `PreventUserIdleDisplaySleep` on macOS screen lock or display sleep.
-    pub fn on_screen_locked_or_sleeping(&mut self) {
+    /// Immediately releases `PreventUserIdleDisplaySleep` on macOS `com.apple.screenIsLocked`.
+    pub fn on_screen_locked(&mut self) {
         let now_ms = self.clock.now_ms();
-        self.screensaver.on_screen_locked(now_ms);
-        self.caffeine.release_display_immediately();
-        self.shell.top_bar_mut().display_awake_active = self.caffeine.display_active();
-        self.shell
-            .settings_mut()
-            .show_screensaver_power_description(self.caffeine.display_description());
-        self.notify_host_wake();
-    }
-
-    /// Clears the screen-lock latch on macOS display wake / unlock and begins a fresh idle window.
-    pub fn on_screen_unlocked_or_woke(&mut self) {
-        let now_ms = self.clock.now_ms();
-        if self.screensaver.on_screen_unlocked(now_ms) {
-            self.refresh_caffeine();
+        let phase_changed = self.screensaver.on_screen_locked(now_ms);
+        let power_changed = self.refresh_caffeine();
+        if phase_changed || power_changed {
             self.notify_host_wake();
         }
     }
 
-    /// Advances idle-timeout / `max_awake_minutes` evaluation and reconciles display power assertion.
-    /// Returns `true` iff visible Screensaver phase or display-awake indicator state changed.
-    pub fn tick_screensaver(&mut self) -> bool {
+    /// Clears `com.apple.screenIsLocked` and starts a fresh idle window.
+    pub fn on_screen_unlocked(&mut self) {
+        let now_ms = self.clock.now_ms();
+        if self.screensaver.on_screen_unlocked(now_ms) {
+            let _ = self.refresh_caffeine();
+            self.notify_host_wake();
+        }
+    }
+
+    /// Immediately releases `PreventUserIdleDisplaySleep` on macOS display/system sleep.
+    pub fn on_display_slept(&mut self) {
+        let now_ms = self.clock.now_ms();
+        let phase_changed = self.screensaver.on_display_slept(now_ms);
+        let power_changed = self.refresh_caffeine();
+        if phase_changed || power_changed {
+            self.notify_host_wake();
+        }
+    }
+
+    /// Clears display/system sleep latch without clearing an active `com.apple.screenIsLocked` latch.
+    pub fn on_display_woke(&mut self) {
+        let now_ms = self.clock.now_ms();
+        if self.screensaver.on_display_woke(now_ms) {
+            let _ = self.refresh_caffeine();
+            self.notify_host_wake();
+        }
+    }
+
+    fn tick_screensaver_inner(&mut self) -> (bool, bool) {
         let now_ms = self.clock.now_ms();
         let prev_phase = self.screensaver.phase();
         let prev_awake = self.caffeine.display_active();
@@ -1097,10 +1121,26 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         } else {
             self.screensaver.tick(now_ms)
         };
-        if cfg_changed || phase_changed || self.screensaver.display_assertion_desired() != prev_awake {
-            self.refresh_caffeine();
-        }
-        self.screensaver.phase() != prev_phase || self.caffeine.display_active() != prev_awake
+        self.shell.set_screensaver_phase(self.screensaver.phase());
+        let policy_changed = self.caffeine.display_policy_differs(
+            self.screensaver.display_assertion_desired(),
+            self.screensaver.config.power_mode,
+        );
+        let refreshed = if cfg_changed || phase_changed || policy_changed {
+            let _ = self.refresh_caffeine();
+            true
+        } else {
+            false
+        };
+        let visible_changed =
+            self.screensaver.phase() != prev_phase || self.caffeine.display_active() != prev_awake;
+        (visible_changed, refreshed)
+    }
+
+    /// Advances idle-timeout / `max_awake_minutes` evaluation and reconciles display power assertion.
+    /// Returns `true` iff visible Screensaver phase or display-awake indicator state changed.
+    pub fn tick_screensaver(&mut self) -> bool {
+        self.tick_screensaver_inner().0
     }
 
     /// Attach only to an interactive AppKit window. The service loop hydrates
@@ -1125,32 +1165,24 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             let mut is_screensaver_rpc = false;
             let result = match rx.recv_timeout(Duration::from_secs(1)) {
                 Ok(payload) => {
-                    if let Some(action) = payload.get("action").and_then(Value::as_str) {
-                        is_screensaver_rpc = true;
-                        let params = Map::from_iter([
-                            ("service_id".into(), json!("mux")),
-                            ("action".into(), json!(action)),
-                            ("arguments".into(), json!({})),
-                        ]);
-                        socket
-                            .as_deref()
-                            .ok_or_else(|| CtlError::InvalidParams("Missing Control socket".into()))
-                            .and_then(|path| connect_config_client(path, "mux-screensaver-ui"))
-                            .and_then(|mut client| client.call("service.call", params))
-                            .map(|_| ())
-                    } else {
-                        let params = Map::from_iter([
-                            ("service_id".into(), json!("mux")),
-                            ("action".into(), json!("caffeine")),
-                            ("arguments".into(), json!({"mode":payload})),
-                        ]);
-                        socket
-                            .as_deref()
-                            .ok_or_else(|| CtlError::InvalidParams("Missing Control socket".into()))
-                            .and_then(|path| connect_config_client(path, "mux-caffeine-ui"))
-                            .and_then(|mut client| client.call("service.call", params))
-                            .map(|_| ())
-                    }
+                    let (action, arguments, client_name) =
+                        if let Some(action) = payload.get("action").and_then(Value::as_str) {
+                            is_screensaver_rpc = true;
+                            (action.to_owned(), json!({}), "mux-screensaver-ui")
+                        } else {
+                            ("caffeine".to_owned(), json!({"mode": payload}), "mux-caffeine-ui")
+                        };
+                    let params = Map::from_iter([
+                        ("service_id".into(), json!("mux")),
+                        ("action".into(), json!(action)),
+                        ("arguments".into(), arguments),
+                    ]);
+                    socket
+                        .as_deref()
+                        .ok_or_else(|| CtlError::InvalidParams("Missing Control socket".into()))
+                        .and_then(|path| connect_config_client(path, client_name))
+                        .and_then(|mut client| client.call("service.call", params))
+                        .map(|_| ())
                 }
                 Err(RecvTimeoutError::Disconnected) => break,
                 Err(RecvTimeoutError::Timeout) => Ok(()),
@@ -1162,6 +1194,12 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             if let Err(err) = result {
                 if is_screensaver_rpc {
                     eprintln!("Screensaver control RPC failed: {err}");
+                    guard
+                        .shell
+                        .settings_mut()
+                        .show_screensaver_power_description(
+                            "Cannot save. Check OwO Control and retry.".to_owned(),
+                        );
                 } else {
                     eprintln!("Caffeine change failed: {err}");
                     let mode = guard.caffeine.mode;
@@ -1172,11 +1210,13 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                 }
                 guard.notify_host_wake();
             } else {
-                let ss_changed = guard.tick_screensaver();
-                if guard.caffeine.needs_poll() {
-                    guard.refresh_caffeine();
-                    guard.notify_host_wake();
-                } else if ss_changed {
+                let (ss_changed, already_refreshed) = guard.tick_screensaver_inner();
+                let power_changed = if !already_refreshed && guard.caffeine.needs_poll() {
+                    guard.refresh_caffeine()
+                } else {
+                    false
+                };
+                if ss_changed || power_changed {
                     guard.notify_host_wake();
                 }
             }
@@ -1303,6 +1343,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             daemon_sampler: DaemonProcessSampler::default(),
             caffeine: Caffeine::default(),
             screensaver: ScreensaverState::new(clock_init_ms),
+            screensaver_rpc_count: 0,
             live_poller: None,
             cli_auth_providers: Vec::new(),
             authd_providers: Vec::new(),
@@ -4968,37 +5009,6 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         logical_height: u32,
     ) -> Result<ShellInjectOutcome, RenderError> {
         let now_before = self.clock.now_ms();
-        let mut screensaver_woke = false;
-        for ev in &batch.events {
-            let woke = match ev {
-                owo_ctl::InjectEvent::KeyDown { .. }
-                | owo_ctl::InjectEvent::KeyUp { .. }
-                | owo_ctl::InjectEvent::KeyTap { .. }
-                | owo_ctl::InjectEvent::KeyHold { .. }
-                | owo_ctl::InjectEvent::Text { .. }
-                | owo_ctl::InjectEvent::HardwareKey { .. } => {
-                    self.screensaver.record_human_non_pointer_input(now_before)
-                }
-                owo_ctl::InjectEvent::PointerClick { x, y, .. }
-                | owo_ctl::InjectEvent::PointerDown { x, y, .. }
-                | owo_ctl::InjectEvent::PointerUp { x, y, .. }
-                | owo_ctl::InjectEvent::PointerHold { x, y, .. }
-                | owo_ctl::InjectEvent::Scroll { x, y, .. }
-                | owo_ctl::InjectEvent::DropFiles { x, y, .. } => {
-                    self.screensaver.record_pointer_action(*x, *y, now_before)
-                }
-                owo_ctl::InjectEvent::PointerMove { x, y } => {
-                    self.screensaver.record_pointer_move(*x, *y, now_before)
-                }
-                owo_ctl::InjectEvent::AdvanceMs { .. }
-                | owo_ctl::InjectEvent::AudioFixture { .. }
-                | _ => false,
-            };
-            screensaver_woke |= woke;
-        }
-        if screensaver_woke {
-            self.refresh_caffeine();
-        }
         let clock = Arc::clone(&self.clock);
         let outcome = self.shell.inject_batch_in_viewport(
             batch,
@@ -5006,6 +5016,58 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             logical_width,
             logical_height,
         )?;
+        // Let explicit ⌘K screensaver_stop / screensaver_status route through owod without
+        // pre-stopping locally as HumanInput.
+        let routed_screensaver_cmd = outcome.dispatched.iter().any(|d| {
+            d.action == "cmd_palette:screensaver_stop"
+                || d.action == "cmd_palette:screensaver_status"
+        });
+        let mut sim_now = now_before;
+        let mut screensaver_changed = false;
+        for ev in &batch.events {
+            let changed = match ev {
+                owo_ctl::InjectEvent::AdvanceMs { ms } => {
+                    sim_now = sim_now.saturating_add(*ms);
+                    self.screensaver.tick(sim_now)
+                }
+                owo_ctl::InjectEvent::KeyUp { .. } => false,
+                owo_ctl::InjectEvent::PointerUp { x, y, .. } => {
+                    self.screensaver.update_pointer_anchor(*x, *y);
+                    false
+                }
+                owo_ctl::InjectEvent::KeyDown { .. }
+                | owo_ctl::InjectEvent::KeyTap { .. }
+                | owo_ctl::InjectEvent::KeyHold { .. }
+                | owo_ctl::InjectEvent::Text { .. }
+                | owo_ctl::InjectEvent::HardwareKey { .. } => {
+                    if routed_screensaver_cmd {
+                        false
+                    } else {
+                        self.screensaver.record_human_non_pointer_input(sim_now)
+                    }
+                }
+                owo_ctl::InjectEvent::PointerClick { x, y, .. }
+                | owo_ctl::InjectEvent::PointerDown { x, y, .. }
+                | owo_ctl::InjectEvent::PointerHold { x, y, .. }
+                | owo_ctl::InjectEvent::Scroll { x, y, .. }
+                | owo_ctl::InjectEvent::DropFiles { x, y, .. } => {
+                    if routed_screensaver_cmd {
+                        self.screensaver.update_pointer_anchor(*x, *y);
+                        false
+                    } else {
+                        self.screensaver.record_pointer_action(*x, *y, sim_now)
+                    }
+                }
+                owo_ctl::InjectEvent::PointerMove { x, y } => {
+                    self.screensaver.record_pointer_move(*x, *y, sim_now)
+                }
+                _ => false,
+            };
+            screensaver_changed |= changed;
+        }
+        if screensaver_changed {
+            let _ = self.refresh_caffeine();
+        }
         let _ = self.tick_screensaver();
         let _ = self.sync_active_session_scope();
         let _ = self.sync_live_session_statuses(0);
@@ -11339,37 +11401,20 @@ fn handle_mux_service_call<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend>(
     })?;
     match action {
         "status" => Ok(guard.status()),
-        "screensaver_start" => {
+        "screensaver_start" | "screensaver_stop" | "screensaver_status" => {
             if arguments.is_some_and(|a| !a.is_empty()) {
                 return Err((
                     ErrorCode::InvalidParams,
-                    "mux.screensaver_start takes no arguments".to_owned(),
+                    format!("mux.{action} takes no arguments"),
                 ));
             }
-            let status = guard.start_screensaver(ScreensaverTrigger::Manual);
+            guard.screensaver_rpc_count = guard.screensaver_rpc_count.saturating_add(1);
+            let status = match action {
+                "screensaver_start" => guard.start_screensaver(ScreensaverTrigger::Manual),
+                "screensaver_stop" => guard.stop_screensaver(ScreensaverStopReason::Manual),
+                _ => guard.screensaver_status(),
+            };
             Ok(Map::from_iter([("screensaver".into(), status)]))
-        }
-        "screensaver_stop" => {
-            if arguments.is_some_and(|a| !a.is_empty()) {
-                return Err((
-                    ErrorCode::InvalidParams,
-                    "mux.screensaver_stop takes no arguments".to_owned(),
-                ));
-            }
-            let status = guard.stop_screensaver(ScreensaverStopReason::Manual);
-            Ok(Map::from_iter([("screensaver".into(), status)]))
-        }
-        "screensaver_status" => {
-            if arguments.is_some_and(|a| !a.is_empty()) {
-                return Err((
-                    ErrorCode::InvalidParams,
-                    "mux.screensaver_status takes no arguments".to_owned(),
-                ));
-            }
-            Ok(Map::from_iter([(
-                "screensaver".into(),
-                guard.screensaver_status(),
-            )]))
         }
         "selection" | "paste" => {
             let invalid = || {

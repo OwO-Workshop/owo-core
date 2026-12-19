@@ -1914,6 +1914,14 @@ impl SettingsViewState {
                 _ => return Err(SettingsError::RawSecretRejected(key.to_owned())),
             }
         }
+        let value = if key == crate::screensaver::KEY_IDLE_MINUTES {
+            match crate::screensaver::IdleMinutes::from_json_value(&value) {
+                Some(parsed) => Value::String(parsed.as_str().to_owned()),
+                None => value,
+            }
+        } else {
+            value
+        };
         validate_entry_value(entry, &value)?;
 
         let value = if key == "mux.font_family" {

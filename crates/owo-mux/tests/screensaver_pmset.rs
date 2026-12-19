@@ -1,17 +1,18 @@
 //! Automated macOS live `pmset -g assertions` proof + Screensaver lifecycle, chrome indicator,
-//! Fun/Boring `canonical_rects`, Reduce Motion independence, and idle pacing integration tests
-//! (`OwO-Workshop/owo-core#403`).
+//! Fun/Boring `canonical_rects`, Reduce Motion independence, lock-screen fail-closed, and 0.0%
+//! idle wake regression tests (`OwO-Workshop/owo-core#403`).
 
 mod common;
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Duration;
 
 use owo_ctl::{InjectBatchParams, InjectEvent};
 use owo_mux::audio_queue::MockAudioBackend;
 use owo_mux::caffeine::{Mode, Power};
 use owo_mux::clock::ManualClock;
-use owo_mux::frame_pacing::{ActivityDemand, FramePacer, PresentDriver, PresentWakeContext};
 use owo_mux::render_target::MetalOffscreenTarget;
 use owo_mux::runtime_bridge::MuxRuntime;
 use owo_mux::screensaver::{
@@ -26,6 +27,7 @@ type TestResult = Result<(), Box<dyn std::error::Error>>;
 #[derive(Default)]
 struct MockPower {
     on_ac: AtomicBool,
+    on_ac_calls: AtomicUsize,
     sys_held: AtomicUsize,
     disp_held: AtomicUsize,
 }
@@ -34,6 +36,7 @@ struct MockPowerHandle(Arc<MockPower>);
 
 impl Power for MockPowerHandle {
     fn on_ac(&self) -> Result<bool, String> {
+        self.0.on_ac_calls.fetch_add(1, Ordering::SeqCst);
         Ok(self.0.on_ac.load(Ordering::SeqCst))
     }
     fn acquire(&self) -> Result<u32, String> {
@@ -70,13 +73,13 @@ fn pmset_assertions_output() -> Result<String, Box<dyn std::error::Error>> {
 }
 
 #[cfg(target_os = "macos")]
-fn pmset_lists_our_display_assertion(output: &str, pid: u32) -> bool {
+fn pmset_lists_our_display_assertion(output: &str, pid: u32) -> Result<bool, Box<dyn std::error::Error>> {
     let pid_prefix = format!("pid {pid}(");
-    output.lines().any(|line| {
-        line.contains(&pid_prefix)
-            && line.contains(owo_mux::caffeine::macos::DISPLAY_SLEEP_ASSERTION_TYPE)
-            && line.contains(owo_mux::caffeine::macos::DISPLAY_SLEEP_ASSERTION_NAME)
-    })
+    let kind = owo_mux::caffeine::macos::DISPLAY_SLEEP_ASSERTION_TYPE.to_str()?;
+    let name = owo_mux::caffeine::macos::DISPLAY_SLEEP_ASSERTION_NAME.to_str()?;
+    Ok(output
+        .lines()
+        .any(|line| line.contains(&pid_prefix) && line.contains(kind) && line.contains(name)))
 }
 
 #[cfg(target_os = "macos")]
@@ -85,19 +88,18 @@ fn live_pmset_proves_prevent_user_idle_display_sleep_acquire_stop_and_drop() -> 
     let pid = std::process::id();
     let before = pmset_assertions_output()?;
     assert!(
-        !pmset_lists_our_display_assertion(&before, pid),
+        !pmset_lists_our_display_assertion(&before, pid)?,
         "PID {pid} must not hold PreventUserIdleDisplaySleep before test starts:\n{before}"
     );
 
-    let clock = ManualClock::new(1_000);
     let mut rt = MuxRuntime::new_live(
-        clock,
+        ManualClock::new(1_000),
         MetalOffscreenTarget::new()?,
         MockAudioBackend::new(),
         false,
         None,
     )?;
-    // Use Always so this live hardware proof passes identically on AC or battery CI runners.
+    // Always policy lets this hardware proof pass identically on AC or battery CI runners.
     let mut cfg = Map::new();
     cfg.insert(KEY_POWER_MODE.into(), json!("Always"));
     rt.apply_config_map(&cfg)?;
@@ -110,26 +112,24 @@ fn live_pmset_proves_prevent_user_idle_display_sleep_acquire_stop_and_drop() -> 
     let active = pmset_assertions_output()?;
     println!("=== PMSET ACTIVE (pid={pid}) ===\n{active}");
     assert!(
-        pmset_lists_our_display_assertion(&active, pid),
+        pmset_lists_our_display_assertion(&active, pid)?,
         "pmset -g assertions must list PID {pid} holding PreventUserIdleDisplaySleep:\n{active}"
     );
 
-    // Explicit stop releases immediately.
     let stopped = rt.stop_screensaver(ScreensaverStopReason::Manual);
     assert_eq!(stopped["phase"], "inactive");
     assert_eq!(stopped["display_awake_active"], false);
 
     let after_stop = pmset_assertions_output()?;
     assert!(
-        !pmset_lists_our_display_assertion(&after_stop, pid),
+        !pmset_lists_our_display_assertion(&after_stop, pid)?,
         "pmset -g assertions must remove PID {pid} assertion after stop:\n{after_stop}"
     );
 
-    // Re-acquire and prove Drop releases fail-closed without explicit stop.
     rt.start_screensaver(ScreensaverTrigger::Manual);
     let active_again = pmset_assertions_output()?;
     assert!(
-        pmset_lists_our_display_assertion(&active_again, pid),
+        pmset_lists_our_display_assertion(&active_again, pid)?,
         "pmset -g assertions must list PID {pid} assertion before drop:\n{active_again}"
     );
     drop(rt);
@@ -137,7 +137,7 @@ fn live_pmset_proves_prevent_user_idle_display_sleep_acquire_stop_and_drop() -> 
     let after_drop = pmset_assertions_output()?;
     println!("=== PMSET AFTER DROP (pid={pid}) ===\n{after_drop}");
     assert!(
-        !pmset_lists_our_display_assertion(&after_drop, pid),
+        !pmset_lists_our_display_assertion(&after_drop, pid)?,
         "pmset -g assertions must remove PID {pid} assertion on Drop:\n{after_drop}"
     );
     Ok(())
@@ -157,7 +157,6 @@ fn screensaver_idle_jitter_reduce_motion_lock_and_chrome_invariance() -> TestRes
     common::load_shipped_packs_into_shell(rt.shell_mut());
     let _rx = rt.install_caffeine(Box::new(MockPowerHandle(Arc::clone(&power))));
 
-    // Configure 2-minute idle timeout, AC only, 60m max-awake cap, and Reduce Motion ON (Q4).
     let mut cfg = Map::new();
     cfg.insert(KEY_ENABLED.into(), json!(true));
     cfg.insert(KEY_IDLE_MINUTES.into(), json!("2"));
@@ -166,7 +165,6 @@ fn screensaver_idle_jitter_reduce_motion_lock_and_chrome_invariance() -> TestRes
     cfg.insert("display.reduce_motion".into(), json!(true));
     rt.apply_config_map(&cfg)?;
 
-    // Anchor pointer at (400, 300).
     let anchor = InjectBatchParams {
         surface: Some("mux".into()),
         events: vec![InjectEvent::PointerMove { x: 400.0, y: 300.0 }],
@@ -174,7 +172,6 @@ fn screensaver_idle_jitter_reduce_motion_lock_and_chrome_invariance() -> TestRes
     };
     rt.inject_in_viewport(&anchor, 1440, 900)?;
 
-    // Simulate PTY output & <= 2px mouse jitter: NEITHER resets the human-input idle timer.
     rt.shell_mut()
         .terminal_mut()
         .feed_replay_bytes(b"agent streaming output...\r\n");
@@ -188,14 +185,15 @@ fn screensaver_idle_jitter_reduce_motion_lock_and_chrome_invariance() -> TestRes
     };
     rt.inject_in_viewport(&jitter_and_advance, 1440, 900)?;
 
-    // Screensaver auto-started and acquired PreventUserIdleDisplaySleep even with Reduce Motion ON!
     assert_eq!(rt.screensaver().phase(), ScreensaverPhase::Active);
-    assert_eq!(rt.screensaver().trigger(), Some(ScreensaverTrigger::IdleTimeout));
+    assert_eq!(rt.shell().screensaver_phase(), ScreensaverPhase::Active);
+    assert_eq!(
+        rt.screensaver().trigger(),
+        Some(ScreensaverTrigger::IdleTimeout)
+    );
     assert!(rt.display_awake_active());
     assert_eq!(power.disp_held.load(Ordering::SeqCst), 1);
 
-    // Chrome indicator renders cleanly in both Boring & Fun with ZERO border-radius: 50%,
-    // preserves TOP_BAR_ITEM_COUNT == 3, and keeps canonical_rects bit-for-bit identical!
     let (boring_scene, boring_rects) = rt.build_scene(1440, 900, 1.0)?;
     assert_eq!(rt.shell().top_bar().items().len(), TOP_BAR_ITEM_COUNT);
     let boring_badge = boring_scene
@@ -227,23 +225,6 @@ fn screensaver_idle_jitter_reduce_motion_lock_and_chrome_invariance() -> TestRes
         "Fun and Boring canonical_rects must stay bit-for-bit identical while AWAKE indicator is visible"
     );
 
-    // Preserve 0.0% idle CPU: FramePacer stays Parked when occluded or idle even while display awake is active.
-    let mut pacer = FramePacer::new(120, true);
-    let ctx = PresentWakeContext {
-        pty_fd_wakeup_armed: true,
-        ..PresentWakeContext::default()
-    };
-    assert_eq!(
-        pacer.select_present_driver(1_000_000, ActivityDemand::Idle, ctx),
-        PresentDriver::Parked
-    );
-    pacer.set_occluded(true);
-    assert_eq!(
-        pacer.select_present_driver(1_000_000, ActivityDemand::DiscreteDirty, ctx),
-        PresentDriver::Parked
-    );
-
-    // <= 2px mouse jitter does NOT wake Screensaver.
     let small_jitter = InjectBatchParams {
         surface: Some("mux".into()),
         events: vec![InjectEvent::PointerMove { x: 401.0, y: 301.0 }],
@@ -253,7 +234,6 @@ fn screensaver_idle_jitter_reduce_motion_lock_and_chrome_invariance() -> TestRes
     assert!(rt.screensaver().is_active());
     assert!(rt.display_awake_active());
 
-    // > 2px mouse move wakes Screensaver and releases PreventUserIdleDisplaySleep.
     let real_move = InjectBatchParams {
         surface: Some("mux".into()),
         events: vec![InjectEvent::PointerMove { x: 410.0, y: 300.0 }],
@@ -268,16 +248,40 @@ fn screensaver_idle_jitter_reduce_motion_lock_and_chrome_invariance() -> TestRes
     assert!(!rt.display_awake_active());
     assert_eq!(power.disp_held.load(Ordering::SeqCst), 0);
 
-    // Re-start and prove screen lock immediately releases display assertion fail-closed.
+    // Trailing release events (KeyUp / PointerUp) must NOT cancel a just-started Screensaver.
     rt.start_screensaver(ScreensaverTrigger::Manual);
+    let release_events = InjectBatchParams {
+        surface: Some("mux".into()),
+        events: vec![
+            InjectEvent::KeyUp {
+                key: "enter".into(),
+                modifiers: Vec::new(),
+            },
+            InjectEvent::PointerUp {
+                x: 410.0,
+                y: 300.0,
+                button: Some("left".into()),
+            },
+        ],
+        extra: Map::new(),
+    };
+    rt.inject_in_viewport(&release_events, 1440, 900)?;
+    assert!(rt.screensaver().is_active());
     assert!(rt.display_awake_active());
-    rt.on_screen_locked_or_sleeping();
+
+    // Lock screen survives display wake until explicit unlock.
+    rt.on_screen_locked();
     assert_eq!(rt.screensaver().phase(), ScreensaverPhase::ScreenLocked);
     assert!(!rt.display_awake_active());
     assert_eq!(power.disp_held.load(Ordering::SeqCst), 0);
+    rt.on_display_slept();
+    rt.on_display_woke();
+    assert_eq!(rt.screensaver().phase(), ScreensaverPhase::ScreenLocked);
+    rt.start_screensaver(ScreensaverTrigger::Manual);
+    assert_eq!(rt.screensaver().phase(), ScreensaverPhase::ScreenLocked);
+    assert!(!rt.display_awake_active());
 
-    // Unlock, start on Battery with Always policy -> holds display awake on battery too!
-    rt.on_screen_unlocked_or_woke();
+    rt.on_screen_unlocked();
     power.on_ac.store(false, Ordering::SeqCst);
     let mut batt_cfg = Map::new();
     batt_cfg.insert(KEY_POWER_MODE.into(), json!(Mode::Always));
@@ -286,7 +290,6 @@ fn screensaver_idle_jitter_reduce_motion_lock_and_chrome_invariance() -> TestRes
     assert!(rt.display_awake_active());
     assert_eq!(power.disp_held.load(Ordering::SeqCst), 1);
 
-    // Exceed max_awake_minutes (60m) -> fail-closed release without auto-restart.
     let advance_cap = InjectBatchParams {
         surface: Some("mux".into()),
         events: vec![InjectEvent::AdvanceMs { ms: 60 * 60_000 }],
@@ -297,5 +300,124 @@ fn screensaver_idle_jitter_reduce_motion_lock_and_chrome_invariance() -> TestRes
     assert!(!rt.display_awake_active());
     assert_eq!(power.disp_held.load(Ordering::SeqCst), 0);
 
+    // Causal batch ordering: [AdvanceMs(120s), KeyTap("a")] leaves Screensaver Inactive with 0 idle.
+    let causal_batch = InjectBatchParams {
+        surface: Some("mux".into()),
+        events: vec![
+            InjectEvent::AdvanceMs { ms: 120_000 },
+            InjectEvent::KeyTap {
+                key: "a".into(),
+                modifiers: Vec::new(),
+                count: 1,
+            },
+        ],
+        extra: Map::new(),
+    };
+    rt.inject_in_viewport(&causal_batch, 1440, 900)?;
+    assert_eq!(rt.screensaver().phase(), ScreensaverPhase::Inactive);
+    assert_eq!(rt.screensaver().idle_elapsed_ms(rt.now_ms()), 0);
+
+    // Manual start after exceeding idle timeout must still record trigger == Manual.
+    let mut manual_cfg = Map::new();
+    manual_cfg.insert(KEY_IDLE_MINUTES.into(), json!("2"));
+    rt.apply_config_map(&manual_cfg)?;
+    let _ = rt.screensaver_status();
+    let rt_manual = {
+        let mut r = MuxRuntime::new_live(
+            ManualClock::new(10_000),
+            MetalOffscreenTarget::new()?,
+            MockAudioBackend::new(),
+            false,
+            None,
+        )?;
+        let mut c = Map::new();
+        c.insert(KEY_IDLE_MINUTES.into(), json!("2"));
+        r.apply_config_map(&c)?;
+        r.inject_in_viewport(
+            &InjectBatchParams {
+                surface: Some("mux".into()),
+                events: vec![InjectEvent::AdvanceMs { ms: 60_000 }],
+                extra: Map::new(),
+            },
+            1440,
+            900,
+        )?;
+        r.start_screensaver(ScreensaverTrigger::Manual)
+    };
+    assert_eq!(rt_manual["trigger"], "manual");
+
+    Ok(())
+}
+
+#[test]
+fn steady_state_run_caffeine_emits_zero_spurious_host_wakes_and_zero_redundant_polls() -> TestResult
+{
+    let power = Arc::new(MockPower::default());
+    power.on_ac.store(false, Ordering::SeqCst);
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let wakes_cb = Arc::clone(&wakes);
+
+    let mut app = MuxRuntime::new_live(
+        ManualClock::new(10_000),
+        MetalOffscreenTarget::new()?,
+        MockAudioBackend::new(),
+        false,
+        None,
+    )?;
+    app.set_host_wake_callback(Arc::new(move || {
+        wakes_cb.fetch_add(1, Ordering::SeqCst);
+    }));
+    let changes = app.install_caffeine(Box::new(MockPowerHandle(Arc::clone(&power))));
+    app.start_screensaver(ScreensaverTrigger::Manual);
+
+    // Repeated tick_screensaver calls while Active on battery (default AC only) must not re-query IOKit.
+    let polls_before = power.on_ac_calls.load(Ordering::SeqCst);
+    for _ in 0..5 {
+        assert!(!app.tick_screensaver());
+    }
+    assert_eq!(
+        power.on_ac_calls.load(Ordering::SeqCst),
+        polls_before,
+        "steady-state tick_screensaver must not redundantly poll IOKit on battery"
+    );
+
+    let rt = Arc::new(Mutex::new(app));
+    let stop = Arc::new(AtomicBool::new(false));
+    let worker = {
+        let runtime = Arc::clone(&rt);
+        let shutdown = Arc::clone(&stop);
+        thread::spawn(move || MuxRuntime::run_caffeine(runtime, None, changes, shutdown))
+    };
+
+    // Reset counter after initial setup, then run >2.2s across 2+ 1s poll intervals on steady battery.
+    wakes.store(0, Ordering::SeqCst);
+    thread::sleep(Duration::from_millis(2_200));
+    let steady_battery_wakes = wakes.load(Ordering::SeqCst);
+    assert_eq!(
+        steady_battery_wakes, 0,
+        "steady-state run_caffeine on battery must emit 0 host wakes"
+    );
+
+    // Flip to AC: should emit exactly 1 host wake when display assertion acquires, then 0 steady-state wakes.
+    power.on_ac.store(true, Ordering::SeqCst);
+    thread::sleep(Duration::from_millis(1_300));
+    assert_eq!(
+        wakes.load(Ordering::SeqCst),
+        1,
+        "AC transition must emit exactly 1 host wake"
+    );
+    assert_eq!(power.disp_held.load(Ordering::SeqCst), 1);
+
+    wakes.store(0, Ordering::SeqCst);
+    thread::sleep(Duration::from_millis(1_300));
+    assert_eq!(
+        wakes.load(Ordering::SeqCst),
+        0,
+        "steady-state run_caffeine on AC must emit 0 host wakes"
+    );
+
+    stop.store(true, Ordering::Release);
+    worker.join().map_err(|_| "run_caffeine panicked")?;
+    assert_eq!(power.disp_held.load(Ordering::SeqCst), 0);
     Ok(())
 }

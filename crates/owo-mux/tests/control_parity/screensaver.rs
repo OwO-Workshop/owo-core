@@ -96,12 +96,7 @@ fn invoke_command_palette(
     Ok(())
 }
 
-fn with_isolated_mux<F>(
-    tag: &str,
-    on_ac: bool,
-    prestart: bool,
-    f: F,
-) -> Result<Value>
+fn with_isolated_mux<F>(tag: &str, on_ac: bool, prestart: bool, f: F) -> Result<Value>
 where
     F: FnOnce(
         &Path,
@@ -148,28 +143,37 @@ where
         let mut observer = RpcClient::connect(&socket, LIMIT)?;
         until(|| {
             Ok(observer
-                .dispatch_dynamic("mux", "screensaver_status", Map::new(), None)
+                .dispatch_dynamic("mux", "status", Map::new(), None)
                 .is_ok())
         })?;
         f(&socket, &rt, &probe)
     })();
 
     stop.store(true, Ordering::Release);
-    let _ = client.join();
-    if let Ok(inner) = worker.join() {
-        inner?;
-    }
+    let client_join = client.join().map_err(|_| "Caffeine worker panicked");
+    let worker_join = worker.join().map_err(|_| "Mux worker panicked");
     let _ = fs::remove_dir_all(&root);
+    client_join?;
+    worker_join??;
     result
 }
 
-fn read_screensaver_status(socket: &Path) -> Result<Value> {
+fn read_screensaver_via_mux_status(socket: &Path) -> Result<Value> {
     let mut observer = RpcClient::connect(socket, LIMIT)?;
     Ok(observer
-        .dispatch_dynamic("mux", "screensaver_status", Map::new(), None)?
+        .dispatch_dynamic("mux", "status", Map::new(), None)?
         .get("screensaver")
         .cloned()
         .ok_or("missing screensaver payload")?)
+}
+
+fn owner_rpc_count(
+    rt: &Arc<Mutex<MuxRuntime<MetalOffscreenTarget, ManualClock, MockAudioBackend>>>,
+) -> Result<u64> {
+    Ok(rt
+        .lock()
+        .map_err(|_| "Mux lock poisoned")?
+        .screensaver_rpc_count())
 }
 
 fn has_display_awake_quad(
@@ -186,6 +190,7 @@ fn has_display_awake_quad(
 fn run_start_trace(entry: Entry) -> Result<Value> {
     with_isolated_mux(&format!("start-{entry:?}"), true, false, |socket, rt, probe| {
         assert_eq!(probe.display_acquired.load(Ordering::SeqCst), 0);
+        let rpc_before = owner_rpc_count(rt)?;
         match entry {
             Entry::Keyboard => invoke_command_palette(rt, "screensaver_start")?,
             Entry::Cli | Entry::Mcp => {
@@ -206,11 +211,13 @@ fn run_start_trace(entry: Entry) -> Result<Value> {
             _ => return Err("unsupported entry".into()),
         }
         until(|| {
-            let st = read_screensaver_status(socket)?;
-            Ok(st["phase"] == "active" && st["display_awake_active"] == true)
+            let st = read_screensaver_via_mux_status(socket)?;
+            Ok(st["phase"] == "active"
+                && st["display_awake_active"] == true
+                && owner_rpc_count(rt)? == rpc_before + 1)
         })?;
         thread::sleep(Duration::from_millis(50));
-        let final_status = read_screensaver_status(socket)?;
+        let final_status = read_screensaver_via_mux_status(socket)?;
         let indicator = has_display_awake_quad(rt)?;
         assert!(indicator, "top_bar_display_awake decoration must render while active");
         assert_eq!(probe.display_acquired.load(Ordering::SeqCst), 1);
@@ -221,6 +228,7 @@ fn run_start_trace(entry: Entry) -> Result<Value> {
             "trigger": final_status["trigger"],
             "display_awake_active": final_status["display_awake_active"],
             "indicator": indicator,
+            "owner_rpcs": owner_rpc_count(rt)? - rpc_before,
             "display_acquired": probe.display_acquired.load(Ordering::SeqCst),
             "display_released": probe.display_released.load(Ordering::SeqCst),
         }))
@@ -231,12 +239,14 @@ fn run_stop_trace(entry: Entry) -> Result<Value> {
     with_isolated_mux(&format!("stop-{entry:?}"), true, true, |socket, rt, probe| {
         assert_eq!(probe.display_acquired.load(Ordering::SeqCst), 1);
         assert_eq!(probe.display_released.load(Ordering::SeqCst), 0);
+        let rpc_before = owner_rpc_count(rt)?;
         match entry {
             Entry::Keyboard => invoke_command_palette(rt, "screensaver_stop")?,
             Entry::Cli | Entry::Mcp => {
                 let reply = invoke_frontend(entry, socket, "mux", "screensaver_stop", json!({}))?
                     .ok_or("missing screensaver_stop reply")?;
                 assert_eq!(reply["screensaver"]["phase"], "inactive", "{reply}");
+                assert_eq!(reply["screensaver"]["stop_reason"], "manual", "{reply}");
                 assert_eq!(reply["screensaver"]["display_awake_active"], false, "{reply}");
                 let rejected = invoke_frontend(
                     entry,
@@ -251,11 +261,14 @@ fn run_stop_trace(entry: Entry) -> Result<Value> {
             _ => return Err("unsupported entry".into()),
         }
         until(|| {
-            let st = read_screensaver_status(socket)?;
-            Ok(st["phase"] == "inactive" && st["display_awake_active"] == false)
+            let st = read_screensaver_via_mux_status(socket)?;
+            Ok(st["phase"] == "inactive"
+                && st["stop_reason"] == "manual"
+                && st["display_awake_active"] == false
+                && owner_rpc_count(rt)? == rpc_before + 1)
         })?;
         thread::sleep(Duration::from_millis(50));
-        let final_status = read_screensaver_status(socket)?;
+        let final_status = read_screensaver_via_mux_status(socket)?;
         let indicator = has_display_awake_quad(rt)?;
         assert!(!indicator, "top_bar_display_awake must clear when stopped");
         assert_eq!(probe.display_acquired.load(Ordering::SeqCst), 1);
@@ -263,8 +276,10 @@ fn run_stop_trace(entry: Entry) -> Result<Value> {
         Ok(json!({
             "phase": final_status["phase"],
             "active": final_status["active"],
+            "stop_reason": final_status["stop_reason"],
             "display_awake_active": final_status["display_awake_active"],
             "indicator": indicator,
+            "owner_rpcs": owner_rpc_count(rt)? - rpc_before,
             "display_acquired": probe.display_acquired.load(Ordering::SeqCst),
             "display_released": probe.display_released.load(Ordering::SeqCst),
         }))
@@ -272,16 +287,31 @@ fn run_stop_trace(entry: Entry) -> Result<Value> {
 }
 
 fn run_status_trace(entry: Entry) -> Result<Value> {
-    with_isolated_mux(&format!("status-{entry:?}"), true, false, |socket, rt, probe| {
-        let before = read_screensaver_status(socket)?;
+    with_isolated_mux(&format!("status-{entry:?}"), true, true, |socket, rt, probe| {
+        let before = read_screensaver_via_mux_status(socket)?;
+        let rpc_before = owner_rpc_count(rt)?;
         match entry {
             Entry::Keyboard => {
                 invoke_command_palette(rt, "screensaver_status")?;
-                thread::sleep(Duration::from_millis(80));
+                let guard = rt.lock().map_err(|_| "Mux lock poisoned")?;
+                assert!(
+                    guard.shell().settings().is_open,
+                    "⌘K screensaver_status must open Settings status view for human feedback"
+                );
+                assert!(
+                    guard
+                        .shell()
+                        .settings()
+                        .visible_entries()
+                        .iter()
+                        .any(|e| e.key == "mux.screensaver.power_mode"),
+                    "⌘K screensaver_status must filter Settings to mux.screensaver entries"
+                );
             }
             Entry::Cli | Entry::Mcp => {
-                let reply = invoke_frontend(entry, socket, "mux", "screensaver_status", json!({}))?
-                    .ok_or("missing screensaver_status reply")?;
+                let reply =
+                    invoke_frontend(entry, socket, "mux", "screensaver_status", json!({}))?
+                        .ok_or("missing screensaver_status reply")?;
                 assert_eq!(reply["screensaver"], before, "{reply}");
                 let rejected = invoke_frontend(
                     entry,
@@ -295,21 +325,29 @@ fn run_status_trace(entry: Entry) -> Result<Value> {
             }
             _ => return Err("unsupported entry".into()),
         }
-        let after = read_screensaver_status(socket)?;
+        until(|| Ok(owner_rpc_count(rt)? == rpc_before + 1))?;
+        let after = read_screensaver_via_mux_status(socket)?;
         assert_eq!(after, before, "read-only screensaver_status must not mutate state");
-        assert_eq!(probe.display_acquired.load(Ordering::SeqCst), 0);
+        assert_eq!(probe.display_acquired.load(Ordering::SeqCst), 1);
         assert_eq!(probe.display_released.load(Ordering::SeqCst), 0);
         Ok(json!({
             "phase": after["phase"],
             "display_awake_active": after["display_awake_active"],
             "config": after["config"],
+            "owner_rpcs": owner_rpc_count(rt)? - rpc_before,
             "display_acquired": probe.display_acquired.load(Ordering::SeqCst),
             "display_released": probe.display_released.load(Ordering::SeqCst),
         }))
     })
 }
 
-fn assert_parity(action: &str, case: &str, mut traces: Vec<Value>) -> Result {
+fn replay(action: &str, case: &str, run: fn(Entry) -> Result<Value>) -> Result {
+    let mut traces = Vec::new();
+    for entry in [Entry::Keyboard, Entry::Cli, Entry::Mcp] {
+        let trace = run(entry)?;
+        println!("{action} {entry:?} {trace}");
+        traces.push(trace);
+    }
     let equal = |items: &[Value]| items.windows(2).all(|pair| pair[0] == pair[1]);
     if !equal(&traces) {
         return Err(format!("{action} traces diverged: {traces:?}").into());
@@ -325,43 +363,25 @@ fn assert_parity(action: &str, case: &str, mut traces: Vec<Value>) -> Result {
 }
 
 pub fn start() -> Result {
-    let mut traces = Vec::new();
-    for entry in [Entry::Keyboard, Entry::Cli, Entry::Mcp] {
-        let trace = run_start_trace(entry)?;
-        println!("mux.screensaver_start {entry:?} {trace}");
-        traces.push(trace);
-    }
-    assert_parity(
+    replay(
         "mux.screensaver_start",
         "Start Screensaver on AC acquires PreventUserIdleDisplaySleep once and renders chrome indicator",
-        traces,
+        run_start_trace,
     )
 }
 
 pub fn stop() -> Result {
-    let mut traces = Vec::new();
-    for entry in [Entry::Keyboard, Entry::Cli, Entry::Mcp] {
-        let trace = run_stop_trace(entry)?;
-        println!("mux.screensaver_stop {entry:?} {trace}");
-        traces.push(trace);
-    }
-    assert_parity(
+    replay(
         "mux.screensaver_stop",
-        "Stop Screensaver releases PreventUserIdleDisplaySleep once and clears chrome indicator",
-        traces,
+        "Stop Screensaver routes via owod with stop_reason=manual, releases PreventUserIdleDisplaySleep once, and clears chrome indicator",
+        run_stop_trace,
     )
 }
 
 pub fn status() -> Result {
-    let mut traces = Vec::new();
-    for entry in [Entry::Keyboard, Entry::Cli, Entry::Mcp] {
-        let trace = run_status_trace(entry)?;
-        println!("mux.screensaver_status {entry:?} {trace}");
-        traces.push(trace);
-    }
-    assert_parity(
+    replay(
         "mux.screensaver_status",
-        "Read-only status matches across UI, CLI, and MCP with zero mutations",
-        traces,
+        "Read-only status hits owner once across ⌘K UI, CLI, and MCP with zero mutations",
+        run_status_trace,
     )
 }

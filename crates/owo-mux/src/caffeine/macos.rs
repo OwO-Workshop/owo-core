@@ -40,10 +40,8 @@ impl Drop for Owned {
     }
 }
 
-pub const SYSTEM_SLEEP_ASSERTION_TYPE: &str = "PreventUserIdleSystemSleep";
-pub const SYSTEM_SLEEP_ASSERTION_NAME: &str = "OwO Mux Caffeine";
-pub const DISPLAY_SLEEP_ASSERTION_TYPE: &str = "PreventUserIdleDisplaySleep";
-pub const DISPLAY_SLEEP_ASSERTION_NAME: &str = "OwO Mux Screensaver";
+pub const DISPLAY_SLEEP_ASSERTION_TYPE: &CStr = c"PreventUserIdleDisplaySleep";
+pub const DISPLAY_SLEEP_ASSERTION_NAME: &CStr = c"OwO Mux Screensaver";
 
 fn acquire_named(kind: &CStr, reason: &CStr) -> Result<u32, String> {
     let kind = Owned::string(kind)?;
@@ -87,7 +85,7 @@ impl super::Power for MacPower {
         acquire_named(c"PreventUserIdleSystemSleep", c"OwO Mux Caffeine")
     }
     fn acquire_display(&self) -> Result<u32, String> {
-        acquire_named(c"PreventUserIdleDisplaySleep", c"OwO Mux Screensaver")
+        acquire_named(DISPLAY_SLEEP_ASSERTION_TYPE, DISPLAY_SLEEP_ASSERTION_NAME)
     }
     fn release(&self, id: u32) -> Result<(), String> {
         // SAFETY: id is a live assertion held by Caffeine.

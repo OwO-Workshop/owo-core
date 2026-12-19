@@ -2,7 +2,7 @@
 //!
 //! Tracks human keyboard/pointer activity only (PTY/agent output never resets idle and `<= 2px`
 //! mouse jitter is ignored), enforces configurable AC/battery policy + `max_awake_minutes` cap,
-//! and exposes read-only phase/timing hooks for `#404` Buddy roaming and biome poof FX.
+//! and exposes read-only phase/transition hooks for `#404` Buddy roaming and biome poof FX.
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -97,25 +97,15 @@ impl IdleMinutes {
     }
 }
 
-/// Clamps `mux.screensaver.max_awake_minutes` to `[0, 1440]` (`0` = unlimited).
-#[must_use]
-pub const fn clamp_max_awake_minutes(minutes: u64) -> u64 {
-    if minutes > MAX_AWAKE_MINUTES_LIMIT {
-        MAX_AWAKE_MINUTES_LIMIT
-    } else {
-        minutes
-    }
-}
-
 /// Parses `mux.screensaver.max_awake_minutes` from JSON integer or finite non-negative float.
 #[must_use]
 pub fn parse_max_awake_minutes(value: &Value) -> Option<u64> {
     if let Some(n) = value.as_u64() {
-        return Some(clamp_max_awake_minutes(n));
+        return Some(n.min(MAX_AWAKE_MINUTES_LIMIT));
     }
     if let Some(f) = value.as_f64() {
         if f.is_finite() && f >= 0.0 {
-            return Some(clamp_max_awake_minutes(f.round() as u64));
+            return Some((f.round() as u64).min(MAX_AWAKE_MINUTES_LIMIT));
         }
     }
     None
@@ -145,19 +135,15 @@ impl Default for ScreensaverConfig {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ScreensaverPhase {
-    /// Normal interactive workspace; human-input idle timer is running.
     #[default]
     Inactive,
-    /// Screensaver active; `PreventUserIdleDisplaySleep` requested per `power_mode`.
     Active,
-    /// `max_awake_minutes` reached; display assertion released fail-closed until next human input
-    /// or manual `screensaver_start` (prevents immediate auto-restart loop).
+    /// `max_awake_minutes` reached; suppresses auto-restart until human input or manual start.
     AwakeCapReached,
-    /// macOS screen locked or display sleeping; display assertion released immediately.
+    /// macOS screen locked or display/system asleep; display assertion released immediately.
     ScreenLocked,
 }
 
-/// How the current Screensaver session was started.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ScreensaverTrigger {
@@ -165,7 +151,6 @@ pub enum ScreensaverTrigger {
     IdleTimeout,
 }
 
-/// Why the last Screensaver session stopped or released its display assertion.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ScreensaverStopReason {
@@ -181,103 +166,112 @@ pub enum ScreensaverStopReason {
 pub struct ScreensaverState {
     pub config: ScreensaverConfig,
     phase: ScreensaverPhase,
+    phase_revision: u64,
+    last_transition_ms: u64,
     trigger: Option<ScreensaverTrigger>,
     last_stop_reason: Option<ScreensaverStopReason>,
     last_human_input_ms: u64,
     activated_at_ms: Option<u64>,
-    screen_locked: bool,
+    /// Set only by `com.apple.screenIsLocked`; cleared only by `com.apple.screenIsUnlocked`.
+    session_locked: bool,
+    /// Set by `NSWorkspaceScreensDidSleep`/`WillSleep`; cleared by display/system wake or unlock.
+    display_sleeping: bool,
     pointer_anchor: Option<(f64, f64)>,
 }
 
 impl ScreensaverState {
-    /// Constructs an inactive Screensaver state anchored at monotonic `now_ms`.
     #[must_use]
     pub fn new(now_ms: u64) -> Self {
         Self {
             config: ScreensaverConfig::default(),
             phase: ScreensaverPhase::Inactive,
+            phase_revision: 0,
+            last_transition_ms: now_ms,
             trigger: None,
             last_stop_reason: None,
             last_human_input_ms: now_ms,
             activated_at_ms: None,
-            screen_locked: false,
+            session_locked: false,
+            display_sleeping: false,
             pointer_anchor: None,
         }
     }
 
-    /// Read-only lifecycle phase hook (consumed by `#404` Buddy roaming & biome poof).
+    fn set_phase(&mut self, next: ScreensaverPhase, now_ms: u64) -> bool {
+        if self.phase != next {
+            self.phase = next;
+            self.phase_revision = self.phase_revision.saturating_add(1);
+            self.last_transition_ms = now_ms;
+            true
+        } else {
+            false
+        }
+    }
+
+    #[must_use]
+    const fn is_blocked(&self) -> bool {
+        self.session_locked || self.display_sleeping
+    }
+
     #[must_use]
     pub const fn phase(&self) -> ScreensaverPhase {
         self.phase
     }
 
-    /// Returns `true` iff Screensaver is currently active.
+    #[must_use]
+    pub const fn phase_revision(&self) -> u64 {
+        self.phase_revision
+    }
+
+    #[must_use]
+    pub const fn last_transition_ms(&self) -> u64 {
+        self.last_transition_ms
+    }
+
     #[must_use]
     pub const fn is_active(&self) -> bool {
         matches!(self.phase, ScreensaverPhase::Active)
     }
 
-    /// Returns `true` while macOS screen lock / display sleep is latched.
-    #[must_use]
-    pub const fn screen_locked(&self) -> bool {
-        self.screen_locked
-    }
-
-    /// Returns how the active Screensaver run was started, if active.
     #[must_use]
     pub const fn trigger(&self) -> Option<ScreensaverTrigger> {
         self.trigger
     }
 
-    /// Returns the reason for the most recent stop/release transition, if any.
     #[must_use]
     pub const fn last_stop_reason(&self) -> Option<ScreensaverStopReason> {
         self.last_stop_reason
     }
 
-    /// Elapsed milliseconds since the last qualifying human keyboard/pointer input.
     #[must_use]
     pub const fn idle_elapsed_ms(&self, now_ms: u64) -> u64 {
         now_ms.saturating_sub(self.last_human_input_ms)
     }
 
-    /// Elapsed milliseconds since the current Screensaver session activated.
     #[must_use]
     pub fn active_elapsed_ms(&self, now_ms: u64) -> Option<u64> {
         self.activated_at_ms
             .map(|started| now_ms.saturating_sub(started))
     }
 
-    /// Returns `true` when `PreventUserIdleDisplaySleep` should be evaluated against `power_mode`.
+    /// True when `PreventUserIdleDisplaySleep` should be evaluated against `power_mode`.
     /// Independent of `Reduce Motion` and Boring/Fun display mode.
     #[must_use]
     pub const fn display_assertion_desired(&self) -> bool {
         matches!(self.phase, ScreensaverPhase::Active)
-            && !self.screen_locked
+            && !self.is_blocked()
             && !matches!(self.config.power_mode, Mode::Off)
     }
 
-    /// Returns `true` when background 1s polling should evaluate idle timeout or `max_awake_minutes`.
-    #[must_use]
-    pub const fn needs_background_poll(&self) -> bool {
-        if self.screen_locked {
-            return false;
-        }
-        match self.phase {
-            ScreensaverPhase::Active => true,
-            ScreensaverPhase::Inactive => {
-                self.config.enabled && self.config.idle_minutes.timeout_ms().is_some()
-            }
-            ScreensaverPhase::AwakeCapReached | ScreensaverPhase::ScreenLocked => false,
-        }
+    /// Updates config without advancing idle auto-start (used before explicit manual start).
+    pub fn set_config(&mut self, mut config: ScreensaverConfig) {
+        config.max_awake_minutes = config.max_awake_minutes.min(MAX_AWAKE_MINUTES_LIMIT);
+        self.config = config;
     }
 
     /// Applies updated config and enforces immediate stop/cap transitions if needed.
-    /// Returns `true` if `phase` changed.
     pub fn apply_config(&mut self, config: ScreensaverConfig, now_ms: u64) -> bool {
-        let mut next = config;
-        next.max_awake_minutes = clamp_max_awake_minutes(next.max_awake_minutes);
-        self.config = next;
+        self.set_config(config);
         if !self.config.enabled
             && self.phase == ScreensaverPhase::Active
             && self.trigger == Some(ScreensaverTrigger::IdleTimeout)
@@ -287,98 +281,110 @@ impl ScreensaverState {
         self.tick(now_ms)
     }
 
-    /// Starts Screensaver (manual or idle-triggered). Idempotent if already active.
-    /// Fail-closed while `screen_locked` is true. Returns `true` iff phase transitioned.
+    /// Starts Screensaver (manual or idle-triggered). Idempotent if already active; fail-closed
+    /// while screen is locked or sleeping.
     pub fn start(&mut self, now_ms: u64, trigger: ScreensaverTrigger) -> bool {
-        if self.screen_locked {
-            self.phase = ScreensaverPhase::ScreenLocked;
+        if self.is_blocked() {
+            let _ = self.set_phase(ScreensaverPhase::ScreenLocked, now_ms);
             return false;
         }
         if self.phase == ScreensaverPhase::Active {
             return false;
         }
-        self.phase = ScreensaverPhase::Active;
         self.trigger = Some(trigger);
         self.last_stop_reason = None;
         self.activated_at_ms = Some(now_ms);
-        true
+        self.set_phase(ScreensaverPhase::Active, now_ms)
     }
 
-    /// Stops Screensaver and resets the human-input idle timer. Returns `true` iff phase changed.
+    /// Stops Screensaver and resets the human-input idle timer.
     pub fn stop(&mut self, now_ms: u64, reason: ScreensaverStopReason) -> bool {
         self.last_human_input_ms = now_ms;
+        if self.is_blocked() {
+            return false;
+        }
         let was_changed = matches!(
             self.phase,
             ScreensaverPhase::Active | ScreensaverPhase::AwakeCapReached
         );
-        if self.screen_locked {
-            self.phase = ScreensaverPhase::ScreenLocked;
-            self.activated_at_ms = None;
-            self.trigger = None;
-            self.last_stop_reason = Some(reason);
-            return was_changed;
-        }
-        self.phase = ScreensaverPhase::Inactive;
         self.activated_at_ms = None;
         self.trigger = None;
         if was_changed {
             self.last_stop_reason = Some(reason);
         }
-        was_changed
+        self.set_phase(ScreensaverPhase::Inactive, now_ms)
     }
 
-    /// Immediately latches screen-lock / display-sleep state so display assertions drop fail-closed.
-    pub fn on_screen_locked(&mut self, now_ms: u64) -> bool {
-        self.screen_locked = true;
+    fn latch_blocked(&mut self, now_ms: u64) -> bool {
         self.last_human_input_ms = now_ms;
         let was_active = self.phase == ScreensaverPhase::Active;
-        let changed = self.phase != ScreensaverPhase::ScreenLocked;
-        self.phase = ScreensaverPhase::ScreenLocked;
         self.activated_at_ms = None;
         self.trigger = None;
         if was_active {
             self.last_stop_reason = Some(ScreensaverStopReason::ScreenLocked);
         }
-        changed
+        self.set_phase(ScreensaverPhase::ScreenLocked, now_ms)
     }
 
-    /// Clears screen-lock / display-sleep latch and starts a fresh idle interval from `now_ms`.
+    /// Latches `com.apple.screenIsLocked` (cleared only by `on_screen_unlocked`).
+    pub fn on_screen_locked(&mut self, now_ms: u64) -> bool {
+        self.session_locked = true;
+        self.latch_blocked(now_ms)
+    }
+
+    /// Clears `com.apple.screenIsLocked` (and any display-sleep latch) and starts a fresh idle window.
     pub fn on_screen_unlocked(&mut self, now_ms: u64) -> bool {
-        let was_locked = self.screen_locked || self.phase == ScreensaverPhase::ScreenLocked;
-        self.screen_locked = false;
+        self.session_locked = false;
+        self.display_sleeping = false;
         self.last_human_input_ms = now_ms;
         if self.phase == ScreensaverPhase::ScreenLocked {
-            self.phase = ScreensaverPhase::Inactive;
-            return true;
+            return self.set_phase(ScreensaverPhase::Inactive, now_ms);
         }
-        was_locked
+        false
     }
 
-    /// Records non-pointer human input (keyboard, click, scroll, drop).
-    /// PTY output and background agent RPCs MUST NEVER call this.
-    /// Returns `true` iff Screensaver woke / phase changed.
+    /// Latches macOS display/system sleep (`NSWorkspaceScreensDidSleep`/`WillSleep`).
+    pub fn on_display_slept(&mut self, now_ms: u64) -> bool {
+        self.display_sleeping = true;
+        self.latch_blocked(now_ms)
+    }
+
+    /// Clears display/system sleep latch. Keeps `ScreenLocked` intact if `session_locked` is still set.
+    pub fn on_display_woke(&mut self, now_ms: u64) -> bool {
+        self.display_sleeping = false;
+        self.last_human_input_ms = now_ms;
+        if !self.session_locked && self.phase == ScreensaverPhase::ScreenLocked {
+            return self.set_phase(ScreensaverPhase::Inactive, now_ms);
+        }
+        false
+    }
+
+    /// Records non-pointer human input (press/intent events only; PTY output never calls this).
     pub fn record_human_non_pointer_input(&mut self, now_ms: u64) -> bool {
         self.last_human_input_ms = now_ms;
         match self.phase {
             ScreensaverPhase::Active => self.stop(now_ms, ScreensaverStopReason::HumanInput),
             ScreensaverPhase::AwakeCapReached => {
-                self.phase = ScreensaverPhase::Inactive;
-                true
+                self.set_phase(ScreensaverPhase::Inactive, now_ms)
             }
             ScreensaverPhase::Inactive | ScreensaverPhase::ScreenLocked => false,
         }
     }
 
-    /// Records a discrete pointer action (click/down/up/hold/scroll/drop) and updates the jitter anchor.
-    pub fn record_pointer_action(&mut self, x: f64, y: f64, now_ms: u64) -> bool {
+    /// Updates pointer jitter anchor without waking an active Screensaver (used for `PointerUp`).
+    pub fn update_pointer_anchor(&mut self, x: f64, y: f64) {
         if x.is_finite() && y.is_finite() {
             self.pointer_anchor = Some((x, y));
         }
+    }
+
+    /// Records a discrete pointer press/scroll/drop action and updates the jitter anchor.
+    pub fn record_pointer_action(&mut self, x: f64, y: f64, now_ms: u64) -> bool {
+        self.update_pointer_anchor(x, y);
         self.record_human_non_pointer_input(now_ms)
     }
 
     /// Records pointer motion, ignoring `<= 2.0px` Euclidean jitter from the anchor point.
-    /// Returns `true` iff a deliberate move (`> 2.0px`) woke Screensaver or changed phase.
     pub fn record_pointer_move(&mut self, x: f64, y: f64, now_ms: u64) -> bool {
         if !x.is_finite() || !y.is_finite() {
             return false;
@@ -399,15 +405,12 @@ impl ScreensaverState {
         self.record_human_non_pointer_input(now_ms)
     }
 
-    /// Advances pure idle-timeout and `max_awake_minutes` evaluation at monotonic `now_ms`.
-    /// Returns `true` iff `phase` transitioned.
+    /// Advances idle-timeout and `max_awake_minutes` evaluation at monotonic `now_ms`.
     pub fn tick(&mut self, now_ms: u64) -> bool {
-        if self.screen_locked {
-            let changed = self.phase != ScreensaverPhase::ScreenLocked;
-            self.phase = ScreensaverPhase::ScreenLocked;
+        if self.is_blocked() {
             self.activated_at_ms = None;
             self.trigger = None;
-            return changed;
+            return self.set_phase(ScreensaverPhase::ScreenLocked, now_ms);
         }
         match self.phase {
             ScreensaverPhase::Inactive => {
@@ -426,16 +429,12 @@ impl ScreensaverState {
                 if self.config.max_awake_minutes == 0 {
                     return false;
                 }
-                let cap_ms = self
-                    .config
-                    .max_awake_minutes
-                    .saturating_mul(MS_PER_MINUTE);
+                let cap_ms = self.config.max_awake_minutes.saturating_mul(MS_PER_MINUTE);
                 if self.active_elapsed_ms(now_ms).unwrap_or(0) >= cap_ms {
-                    self.phase = ScreensaverPhase::AwakeCapReached;
                     self.activated_at_ms = None;
                     self.trigger = None;
                     self.last_stop_reason = Some(ScreensaverStopReason::MaxAwakeCap);
-                    return true;
+                    return self.set_phase(ScreensaverPhase::AwakeCapReached, now_ms);
                 }
                 false
             }
@@ -454,6 +453,7 @@ impl ScreensaverState {
     ) -> Value {
         json!({
             "phase": self.phase,
+            "phase_revision": self.phase_revision,
             "active": self.is_active(),
             "trigger": self.trigger,
             "stop_reason": self.last_stop_reason,
@@ -461,7 +461,7 @@ impl ScreensaverState {
             "display_assertion_desired": self.display_assertion_desired(),
             "display_error": display_error,
             "window": has_window,
-            "screen_locked": self.screen_locked,
+            "screen_locked": self.is_blocked(),
             "idle_elapsed_ms": self.idle_elapsed_ms(now_ms),
             "active_elapsed_ms": self.active_elapsed_ms(now_ms),
             "config": {
@@ -486,29 +486,25 @@ mod tests {
         assert_eq!(ss.config.power_mode, Mode::Ac);
         assert_eq!(ss.config.max_awake_minutes, 60);
 
-        // Anchor initial pointer at (100, 100) without waking.
         assert!(!ss.record_pointer_move(100.0, 100.0, 2_000));
-        // 4m59s elapsed -> still inactive.
         assert!(!ss.tick(1_000 + 299_000));
         assert_eq!(ss.phase(), ScreensaverPhase::Inactive);
 
-        // <= 2px jitter does NOT reset idle timer!
         assert!(!ss.record_pointer_move(102.0, 100.0, 1_000 + 299_500));
         assert!(!ss.record_pointer_move(101.0, 101.0, 1_000 + 299_900));
 
-        // At 5m00s, Screensaver auto-starts.
         assert!(ss.tick(1_000 + 300_000));
         assert_eq!(ss.phase(), ScreensaverPhase::Active);
+        assert_eq!(ss.phase_revision(), 1);
         assert_eq!(ss.trigger(), Some(ScreensaverTrigger::IdleTimeout));
         assert!(ss.display_assertion_desired());
 
-        // <= 2px mouse jitter while Active does NOT wake Screensaver!
         assert!(!ss.record_pointer_move(101.4, 101.4, 1_000 + 310_000));
         assert_eq!(ss.phase(), ScreensaverPhase::Active);
 
-        // > 2px mouse movement immediately wakes Screensaver.
         assert!(ss.record_pointer_move(102.1, 100.0, 1_000 + 312_000));
         assert_eq!(ss.phase(), ScreensaverPhase::Inactive);
+        assert_eq!(ss.phase_revision(), 2);
         assert_eq!(ss.last_stop_reason(), Some(ScreensaverStopReason::HumanInput));
         assert!(!ss.display_assertion_desired());
     }
@@ -520,11 +516,9 @@ mod tests {
         assert!(ss.start(10_000, ScreensaverTrigger::Manual));
         assert!(ss.display_assertion_desired());
 
-        // 59m59s still active.
         assert!(!ss.tick(10_000 + 59 * 60_000 + 59_000));
         assert_eq!(ss.phase(), ScreensaverPhase::Active);
 
-        // At 60m00s, cap fires and display assertion is no longer desired.
         assert!(ss.tick(10_000 + 60 * 60_000));
         assert_eq!(ss.phase(), ScreensaverPhase::AwakeCapReached);
         assert_eq!(
@@ -533,11 +527,9 @@ mod tests {
         );
         assert!(!ss.display_assertion_desired());
 
-        // Subsequent ticks do NOT auto-restart while still idle!
         assert!(!ss.tick(10_000 + 70 * 60_000));
         assert_eq!(ss.phase(), ScreensaverPhase::AwakeCapReached);
 
-        // Human input returns cleanly to Inactive with a fresh idle timer.
         assert!(ss.record_human_non_pointer_input(10_000 + 75 * 60_000));
         assert_eq!(ss.phase(), ScreensaverPhase::Inactive);
     }
@@ -553,7 +545,7 @@ mod tests {
     }
 
     #[test]
-    fn screen_lock_releases_immediately_and_blocks_start_until_unlock() {
+    fn lock_survives_display_wake_until_explicit_unlock_and_stop_preserves_reason() {
         let mut ss = ScreensaverState::new(0);
         assert!(ss.start(5_000, ScreensaverTrigger::Manual));
         assert!(ss.on_screen_locked(6_000));
@@ -563,10 +555,20 @@ mod tests {
             Some(ScreensaverStopReason::ScreenLocked)
         );
         assert!(!ss.display_assertion_desired());
-        assert!(!ss.start(7_000, ScreensaverTrigger::Manual));
-        assert!(ss.on_screen_unlocked(8_000));
+
+        assert!(!ss.on_display_slept(7_000));
+        assert!(!ss.on_display_woke(8_000));
+        assert_eq!(ss.phase(), ScreensaverPhase::ScreenLocked);
+        assert!(!ss.start(9_000, ScreensaverTrigger::Manual));
+        assert!(!ss.stop(9_500, ScreensaverStopReason::Manual));
+        assert_eq!(
+            ss.last_stop_reason(),
+            Some(ScreensaverStopReason::ScreenLocked)
+        );
+
+        assert!(ss.on_screen_unlocked(10_000));
         assert_eq!(ss.phase(), ScreensaverPhase::Inactive);
-        assert!(ss.start(9_000, ScreensaverTrigger::Manual));
+        assert!(ss.start(11_000, ScreensaverTrigger::Manual));
         assert_eq!(ss.phase(), ScreensaverPhase::Active);
     }
 
