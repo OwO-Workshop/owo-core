@@ -231,6 +231,7 @@ pub enum LiveDataUpdate {
         ctx_pct: Option<u8>,
         model: Option<String>,
         quota: Option<ProviderQuotaReading>,
+        live_cwd: Option<PathBuf>,
     },
     ProviderQuota(ProviderQuotaReading),
 }
@@ -1507,6 +1508,41 @@ struct VnodeFdInfoWithPath {
 #[cfg(target_os = "macos")]
 const PROC_PIDFDVNODEPATHINFO_FLAVOR: libc::c_int = 2;
 
+/// Returns `true` when `path` is empty or the root placeholder `"/"` (reported before `OSC 7`).
+#[must_use]
+pub(crate) fn is_placeholder_cwd(path: &Path) -> bool {
+    path.as_os_str().is_empty() || path == Path::new("/")
+}
+
+/// Queries a local process's live current working directory via macOS
+/// `proc_pidinfo(PROC_PIDVNODEPATHINFO)`. Returns `None` on non-macOS, invalid PIDs, or OS errors.
+#[cfg(target_os = "macos")]
+#[must_use]
+pub fn probe_process_cwd(pid: u32) -> Option<PathBuf> {
+    use std::ffi::c_void;
+
+    let pid_i32 = libc::c_int::try_from(pid).ok()?;
+    if pid_i32 <= 0 {
+        return None;
+    }
+    // SAFETY: `libc::proc_vnodepathinfo` is a C POD struct; zero-initialization is valid.
+    let mut vnode_info: libc::proc_vnodepathinfo = unsafe { std::mem::zeroed() };
+    let vnode_size = libc::c_int::try_from(std::mem::size_of::<libc::proc_vnodepathinfo>()).ok()?;
+    // SAFETY: `vnode_info` points to `vnode_size` writable bytes for `PROC_PIDVNODEPATHINFO`.
+    let vnode_ret = unsafe {
+        libc::proc_pidinfo(
+            pid_i32,
+            libc::PROC_PIDVNODEPATHINFO,
+            0,
+            (&mut vnode_info as *mut libc::proc_vnodepathinfo).cast::<c_void>(),
+            vnode_size,
+        )
+    };
+    (vnode_ret == vnode_size)
+        .then(|| c_char_grid_to_path(&vnode_info.pvi_cdir.vip_path))
+        .flatten()
+}
+
 #[cfg(target_os = "macos")]
 fn inspect_process_runtime_meta(pid: u32) -> ProcessRuntimeMeta {
     use std::ffi::c_void;
@@ -1519,25 +1555,7 @@ fn inspect_process_runtime_meta(pid: u32) -> ProcessRuntimeMeta {
     }
 
     // 1. Live process CWD (`PROC_PIDVNODEPATHINFO`).
-    // SAFETY: `libc::proc_vnodepathinfo` is a C POD struct; zero-initialization is valid.
-    let mut vnode_info: libc::proc_vnodepathinfo = unsafe { std::mem::zeroed() };
-    let cwd = libc::c_int::try_from(std::mem::size_of::<libc::proc_vnodepathinfo>())
-        .ok()
-        .and_then(|vnode_size| {
-            // SAFETY: `vnode_info` points to `vnode_size` writable bytes for `PROC_PIDVNODEPATHINFO`.
-            let vnode_ret = unsafe {
-                libc::proc_pidinfo(
-                    pid_i32,
-                    libc::PROC_PIDVNODEPATHINFO,
-                    0,
-                    (&mut vnode_info as *mut libc::proc_vnodepathinfo).cast::<c_void>(),
-                    vnode_size,
-                )
-            };
-            (vnode_ret == vnode_size)
-                .then(|| c_char_grid_to_path(&vnode_info.pvi_cdir.vip_path))
-                .flatten()
-        });
+    let cwd = probe_process_cwd(pid);
 
     // 2. Process start time (`PROC_PIDTBSDINFO`).
     // SAFETY: `libc::proc_bsdinfo` is a C POD struct; zero-initialization is valid.
@@ -1635,6 +1653,13 @@ fn inspect_process_runtime_meta(pid: u32) -> ProcessRuntimeMeta {
     }
 }
 
+/// Queries a local process's live current working directory (macOS only; returns `None` elsewhere).
+#[cfg(not(target_os = "macos"))]
+#[must_use]
+pub fn probe_process_cwd(_pid: u32) -> Option<PathBuf> {
+    None
+}
+
 #[cfg(not(target_os = "macos"))]
 fn inspect_process_runtime_meta(_pid: u32) -> ProcessRuntimeMeta {
     ProcessRuntimeMeta::default()
@@ -1715,6 +1740,11 @@ pub fn probe_sessions_agent_telemetry_with_ps(
     )
 }
 
+struct TelemetryProbes<'a> {
+    full_meta: &'a mut dyn FnMut(u32) -> ProcessRuntimeMeta,
+    cwd_only: Option<&'a mut dyn FnMut(u32) -> Option<PathBuf>>,
+}
+
 /// Testable Layer B session telemetry probe parameterized by a per-PID [`ProcessRuntimeMeta`]
 /// seam (live CWD, process start time, open transcript FDs) plus cross-session ambiguity refusal
 /// when multiple live sessions share the same `(profile, canonical_cwd)`.
@@ -1731,6 +1761,30 @@ pub fn probe_sessions_agent_telemetry_with_meta<F>(
 where
     F: FnMut(u32) -> ProcessRuntimeMeta,
 {
+    let mut probes = TelemetryProbes {
+        full_meta: &mut resolve_proc_meta,
+        cwd_only: None,
+    };
+    probe_sessions_agent_telemetry_with_probes(
+        targets,
+        ps_procs,
+        home_dir,
+        codex_home,
+        claude_config_dir,
+        now_unix_ms,
+        &mut probes,
+    )
+}
+
+fn probe_sessions_agent_telemetry_with_probes(
+    targets: &[SessionPollTarget],
+    ps_procs: &[PsProcEntry],
+    home_dir: Option<&Path>,
+    codex_home: Option<&Path>,
+    claude_config_dir: Option<&Path>,
+    now_unix_ms: u64,
+    probes: &mut TelemetryProbes<'_>,
+) -> Vec<LiveDataUpdate> {
     struct ResolvedTarget {
         session_id: String,
         profile_id: String,
@@ -1738,6 +1792,7 @@ where
         supports_ctx: bool,
         effective_cwd: Option<PathBuf>,
         canonical_cwd: Option<PathBuf>,
+        live_cwd: Option<PathBuf>,
         proc_meta: ProcessRuntimeMeta,
     }
 
@@ -1799,11 +1854,34 @@ where
         let has_layer_b_probe =
             matches!(profile_id.as_str(), "agy" | "claude" | "codex" | "gemini");
         let proc_meta = if has_layer_b_probe {
-            agent_pid.map(&mut resolve_proc_meta).unwrap_or_default()
+            agent_pid.map(&mut *probes.full_meta).unwrap_or_default()
         } else {
             ProcessRuntimeMeta::default()
         };
-        let effective_cwd = proc_meta.cwd.clone().or_else(|| target.cwd.clone());
+        let probed_live_cwd = proc_meta
+            .cwd
+            .clone()
+            .filter(|p| !is_placeholder_cwd(p))
+            .or_else(|| {
+                let target_is_placeholder = target.cwd.as_deref().is_none_or(is_placeholder_cwd);
+                if !target_is_placeholder {
+                    return None;
+                }
+                let child_pid = target.child_pid?;
+                if has_layer_b_probe && agent_pid == Some(child_pid) {
+                    return None;
+                }
+                let cwd = if let Some(ref mut cwd_fn) = probes.cwd_only {
+                    cwd_fn(child_pid)
+                } else {
+                    (probes.full_meta)(child_pid).cwd
+                };
+                cwd.filter(|p| !is_placeholder_cwd(p))
+            });
+        let effective_cwd = probed_live_cwd
+            .clone()
+            .or_else(|| proc_meta.cwd.clone())
+            .or_else(|| target.cwd.clone());
         let canonical_cwd = effective_cwd
             .as_deref()
             .map(|p| fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()));
@@ -1823,6 +1901,7 @@ where
             supports_ctx,
             effective_cwd,
             canonical_cwd,
+            live_cwd: probed_live_cwd,
             proc_meta,
         });
     }
@@ -1861,6 +1940,7 @@ where
             ctx_pct: reading.as_ref().map(|r| r.ctx_pct),
             model: reading.as_ref().and_then(|r| r.model.clone()),
             quota: reading.and_then(|r| r.quota),
+            live_cwd: item.live_cwd,
         });
     }
     updates
@@ -1891,14 +1971,20 @@ pub fn probe_sessions_agent_telemetry(targets: &[SessionPollTarget]) -> Vec<Live
     let claude_dir = std::env::var_os("CLAUDE_CONFIG_DIR")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from);
-    probe_sessions_agent_telemetry_with_meta(
+    let mut full_meta = inspect_process_runtime_meta;
+    let mut cwd_only = probe_process_cwd;
+    let mut probes = TelemetryProbes {
+        full_meta: &mut full_meta,
+        cwd_only: Some(&mut cwd_only),
+    };
+    probe_sessions_agent_telemetry_with_probes(
         targets,
         &ps_procs,
         home.as_deref(),
         codex_home.as_deref(),
         claude_dir.as_deref(),
         current_unix_ms(),
-        inspect_process_runtime_meta,
+        &mut probes,
     )
 }
 
@@ -2906,11 +2992,13 @@ mod daemon_health_tests {
         {
             let open_probe_file = root.join("live-open-fd-check.jsonl");
             let _held = fs::File::create(&open_probe_file)?;
-            let self_meta = inspect_process_runtime_meta(std::process::id());
+            let self_cwd = probe_process_cwd(std::process::id());
             assert!(
-                self_meta.cwd.is_some(),
-                "PROC_PIDVNODEPATHINFO must resolve live CWD for current process"
+                self_cwd.is_some(),
+                "probe_process_cwd must resolve live CWD for current process"
             );
+            let self_meta = inspect_process_runtime_meta(std::process::id());
+            assert_eq!(self_meta.cwd, self_cwd);
             assert!(
                 self_meta.start_time.is_some(),
                 "PROC_PIDTBSDINFO must resolve process start_time for current process"
@@ -2928,5 +3016,53 @@ mod daemon_health_tests {
 
         let _ = fs::remove_dir_all(&root);
         Ok(())
+    }
+
+    #[test]
+    fn generic_shell_placeholder_cwd_uses_cwd_only_probe_without_fd_scan() {
+        let mut full_meta_calls = 0usize;
+        let mut cwd_only_calls = 0usize;
+        let targets = vec![SessionPollTarget {
+            session_id: "s-shell".into(),
+            child_pid: Some(777),
+            cwd: Some(PathBuf::from("/")),
+            command: Some("/bin/zsh".into()),
+            agent_profile: None,
+        }];
+        let mut full_meta = |_pid: u32| -> ProcessRuntimeMeta {
+            full_meta_calls += 1;
+            ProcessRuntimeMeta::default()
+        };
+        let mut cwd_only = |pid: u32| -> Option<PathBuf> {
+            cwd_only_calls += 1;
+            (pid == 777).then(|| PathBuf::from("/tmp/owo-410-shell-repo"))
+        };
+        let mut probes = TelemetryProbes {
+            full_meta: &mut full_meta,
+            cwd_only: Some(&mut cwd_only),
+        };
+        let updates = probe_sessions_agent_telemetry_with_probes(
+            &targets,
+            &[],
+            None,
+            None,
+            None,
+            0,
+            &mut probes,
+        );
+        assert_eq!(full_meta_calls, 0, "generic_shell must not run full 512-FD scan");
+        assert_eq!(cwd_only_calls, 1, "generic_shell placeholder CWD must use 1-syscall probe");
+        assert_eq!(updates.len(), 1);
+        match &updates[0] {
+            LiveDataUpdate::SessionAgentTelemetry {
+                session_id,
+                live_cwd,
+                ..
+            } => {
+                assert_eq!(session_id, "s-shell");
+                assert_eq!(live_cwd.as_deref(), Some(Path::new("/tmp/owo-410-shell-repo")));
+            }
+            other => assert_eq!(format!("{other:?}"), "SessionAgentTelemetry"),
+        }
     }
 }

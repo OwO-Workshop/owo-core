@@ -46,9 +46,9 @@ use crate::headless::{
 use crate::left_rail::{SessionLinkState, SessionStatus};
 use crate::live_data::{
     artifact_entry_from_ref, current_unix_ms, extract_artifact_refs, extract_installed_commits,
-    map_auth_list_to_providers, map_ptyd_folders, map_ptyd_sessions,
+    is_placeholder_cwd, map_auth_list_to_providers, map_ptyd_folders, map_ptyd_sessions,
     map_service_health_to_daemons_with_sampler, map_speak_dictations, merge_artifacts,
-    merge_auth_providers, parse_permissions_state_entry, parse_ptyd_link_state,
+    merge_auth_providers, parse_permissions_state_entry, parse_ptyd_link_state, probe_process_cwd,
     reconcile_daemon_versions, resolve_workspace_root, sample_cpu_cores, sample_memory,
     sample_volumes, workspace_name_from_cwd, ComponentHealthMeta, DaemonProcessSampler,
     IssuesRefresh, LiveDataPoller, LiveDataUpdate, MetricsProbe, SessionPollTarget,
@@ -935,6 +935,10 @@ pub struct MuxRuntime<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> {
     pacer: FramePacer,
     host: HeadlessMuxHost<T, ArcClock<C>>,
     owo_home: Option<PathBuf>,
+    last_loaded_pack_rev: Option<u64>,
+    last_loaded_pack_index_blake3: Option<String>,
+    #[cfg(test)]
+    runtime_pack_reload_count: u64,
     loaded_buddy_sheet: Option<(String, u64, bool)>,
     live_pty_session_id: Option<String>,
     selection_revision: u64,
@@ -983,6 +987,8 @@ pub struct MuxRuntime<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> {
     ptyd_box_link_states: HashMap<String, SessionLinkState>,
     ptyd_session_hosts: HashMap<String, String>,
     ptyd_session_targets: Vec<SessionPollTarget>,
+    process_cwd_probe: Arc<dyn Fn(u32) -> Option<PathBuf> + Send + Sync>,
+    live_probed_cwds: HashMap<String, PathBuf>,
     pulled_artifact_paths: HashMap<String, PathBuf>,
     pending_ptyd_refresh: bool,
     helper_agent_runner: Arc<dyn HelperAgentRunner>,
@@ -1150,6 +1156,10 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             pacer: FramePacer::new_promotion(),
             host,
             owo_home: None,
+            last_loaded_pack_rev: None,
+            last_loaded_pack_index_blake3: None,
+            #[cfg(test)]
+            runtime_pack_reload_count: 0,
             loaded_buddy_sheet: None,
             live_pty_session_id: None,
             selection_revision: 0,
@@ -1196,6 +1206,8 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             ptyd_box_link_states: HashMap::new(),
             ptyd_session_hosts: HashMap::new(),
             ptyd_session_targets: Vec::new(),
+            process_cwd_probe: Arc::new(probe_process_cwd),
+            live_probed_cwds: HashMap::new(),
             pulled_artifact_paths: HashMap::new(),
             pending_ptyd_refresh: false,
             helper_agent_runner: Arc::new(ControlHelper::default()),
@@ -1216,6 +1228,8 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         self.bridge.set_owo_home(root.clone());
         self.host = self.host.with_owo_home(root.clone());
         self.owo_home = Some(root);
+        self.last_loaded_pack_rev = None;
+        self.last_loaded_pack_index_blake3 = None;
         self.loaded_buddy_sheet = None;
         self.reload_runtime_packs();
         self
@@ -1225,13 +1239,26 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
     /// `$OWO_HOME/buddy/` for runtime palettes, biomes, buddies, and audio packs via `owo-packs`.
     pub fn reload_runtime_packs(&mut self) -> Option<crate::pack_loader::RuntimePackLoadReport> {
         let home = self.owo_home.clone()?;
+        #[cfg(test)]
+        {
+            self.runtime_pack_reload_count = self.runtime_pack_reload_count.saturating_add(1);
+        }
         let report = self.shell.load_runtime_packs_from(&home);
         if self.shell.buddy_installed() {
             let _ = self.audio.load_audio_packs_from(&home);
+            self.last_loaded_pack_rev = Some(self.shell.pack_rev());
         }
         self.last_synced_skin_key = None;
         self.sync_skin_from_shell();
         Some(report)
+    }
+
+    /// Overrides the local-process CWD probe seam (defaults to `proc_pidinfo`; injectable for tests).
+    pub fn set_process_cwd_probe(
+        &mut self,
+        probe: Arc<dyn Fn(u32) -> Option<PathBuf> + Send + Sync>,
+    ) {
+        self.process_cwd_probe = probe;
     }
 
     #[must_use]
@@ -2265,11 +2292,17 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
     }
 
     pub fn notify_pack_rev(&mut self, pack_rev: u64) {
+        if self.last_loaded_pack_rev == Some(pack_rev) {
+            return;
+        }
         self.shell.notify_pack_rev(pack_rev);
         if let Some(ref home) = self.owo_home {
             self.bridge.set_owo_home(home.clone());
         }
         let _ = self.reload_runtime_packs();
+        if self.owo_home.is_some() && self.shell.buddy_installed() {
+            self.last_loaded_pack_rev = Some(pack_rev);
+        }
         self.refresh_buddy_sheet_if_fun();
     }
 
@@ -2280,10 +2313,14 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             self.skin = MuxSkin::boring_default();
             self.custom_skin_override = false;
             self.last_synced_skin_key = None;
+            self.last_loaded_pack_rev = None;
+            self.last_loaded_pack_index_blake3 = None;
             self.loaded_buddy_sheet = None;
             self.audio.set_display_mode(DisplayMode::Boring);
             self.bridge.detach_shm();
         } else if !was_installed {
+            self.last_loaded_pack_rev = None;
+            self.last_loaded_pack_index_blake3 = None;
             let _ = self.reload_runtime_packs();
             if self.config_display_mode == DisplayMode::Fun {
                 let now = self.clock.now_ms();
@@ -2558,6 +2595,39 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         self.last_tickets_updated_label = Some(rp.tickets_updated_label());
     }
 
+    fn is_local_connected_session(&self, session_id: &str) -> bool {
+        !self.ptyd_session_hosts.contains_key(session_id)
+            && !self.detached_pty_ids.contains(session_id)
+            && self.ptyd_session_link_states.get(session_id)
+                != Some(&SessionLinkState::Disconnected)
+    }
+
+    fn probe_local_session_cwd(
+        &mut self,
+        session_id: &str,
+        child_pid: Option<u32>,
+    ) -> Option<PathBuf> {
+        if !self.is_local_connected_session(session_id) {
+            return None;
+        }
+        if let Some(pid) = child_pid {
+            match (self.process_cwd_probe)(pid) {
+                Some(path) if path.is_absolute() && !is_placeholder_cwd(&path) => {
+                    self.live_probed_cwds
+                        .insert(session_id.to_owned(), path.clone());
+                    return Some(path);
+                }
+                Some(_) => {
+                    // Process genuinely moved to `/`; clear any stale fallback cache.
+                    self.live_probed_cwds.remove(session_id);
+                    return None;
+                }
+                None => {}
+            }
+        }
+        self.live_probed_cwds.get(session_id).cloned()
+    }
+
     fn sync_active_session_scope(&mut self) -> bool {
         let active_sid = self.shell.left_rail().active_session_id().to_owned();
         if let Some(replay) = self.pending_replay_bytes.remove(&active_sid) {
@@ -2568,8 +2638,27 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             self.pending_terminal_dirty = true;
             self.pending_session_status_dirty = true;
         }
-        let active_cwd = self.shell.active_session_cwd().to_path_buf();
+        let mut active_cwd = self.shell.active_session_cwd().to_path_buf();
         let session_changed = self.active_right_panel_session_id != active_sid;
+        if is_placeholder_cwd(&active_cwd) {
+            let fallback = if session_changed {
+                let child_pid = self
+                    .ptyd_session_targets
+                    .iter()
+                    .find(|t| t.session_id == active_sid)
+                    .and_then(|t| t.child_pid);
+                self.probe_local_session_cwd(&active_sid, child_pid)
+            } else if self.is_local_connected_session(&active_sid) {
+                self.live_probed_cwds.get(&active_sid).cloned()
+            } else {
+                None
+            };
+            if let Some(probed) = fallback {
+                let probed_str = probed.to_string_lossy().into_owned();
+                self.shell.apply_session_cwd(&active_sid, &probed_str);
+                active_cwd = probed;
+            }
+        }
         let same_session_cwd_changed =
             !session_changed && self.active_right_panel_cwd != active_cwd;
         let stale_cache_cwd = self
@@ -2943,7 +3032,32 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                 ctx_pct,
                 model: _,
                 quota,
+                live_cwd,
             } => {
+                if let Some(probed) =
+                    live_cwd.filter(|p| p.is_absolute() && !is_placeholder_cwd(p))
+                {
+                    if self.is_local_connected_session(&session_id) {
+                        let current_cwd = self.shell.session_cwd(&session_id).map(Path::to_path_buf);
+                        let prev_probed = self.live_probed_cwds.get(&session_id).cloned();
+                        let can_apply = current_cwd.as_deref().is_none_or(is_placeholder_cwd)
+                            || prev_probed.as_deref() == current_cwd.as_deref();
+                        if can_apply {
+                            self.live_probed_cwds
+                                .insert(session_id.clone(), probed.clone());
+                            if current_cwd.as_deref() != Some(probed.as_path()) {
+                                let probed_str = probed.to_string_lossy().into_owned();
+                                self.shell.apply_session_cwd(&session_id, &probed_str);
+                                if session_id == self.shell.left_rail().active_session_id() {
+                                    let _ = self.sync_active_session_scope();
+                                }
+                            }
+                        } else {
+                            // Explicit OSC 7 / ptyd CWD owns this session; relinquish fallback.
+                            self.live_probed_cwds.remove(&session_id);
+                        }
+                    }
+                }
                 let prev_canonical = self.session_canonical_profile(&session_id);
                 let next_canonical = canonical_profile_id(&agent_profile);
                 let _ = self
@@ -3349,7 +3463,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                 .left_rail_mut()
                 .bump_next_session_seq_past(all_ids);
         }
-        let sessions = map_ptyd_sessions(ptyd_map, self.shell.local_hostname());
+        let mut sessions = map_ptyd_sessions(ptyd_map, self.shell.local_hostname());
         if sessions.is_empty() {
             if !clear_if_empty {
                 self.shell.clear_pending_workspace_restore();
@@ -3386,6 +3500,8 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         self.ptyd_session_link_states
             .retain(|k, _| live_ids.contains(k.as_str()));
         self.ptyd_session_hosts
+            .retain(|k, _| live_ids.contains(k.as_str()));
+        self.live_probed_cwds
             .retain(|k, _| live_ids.contains(k.as_str()));
         if let Some(ref cur_live) = self.live_pty_session_id {
             if !live_ids.contains(cur_live.as_str()) {
@@ -3431,19 +3547,39 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                 entry.pty_error = false;
             }
         }
+        // Build LiveDataPoller targets BEFORE mutating `s.cwd` so plain shells keep their raw
+        // placeholder CWD for ongoing `cd` tracking, and omit `child_pid` on remote/offline sessions
+        // so background probing never inspects unrelated local PIDs.
         let poll_targets: Vec<SessionPollTarget> = sessions
             .iter()
-            .map(|s| SessionPollTarget {
-                session_id: s.session_id.clone(),
-                child_pid: s.child_pid,
-                cwd: s.cwd.clone(),
-                command: s.command.clone(),
-                agent_profile: s.agent_profile.clone(),
+            .map(|s| {
+                let local_live =
+                    s.live && !s.disconnected && self.is_local_connected_session(&s.session_id);
+                SessionPollTarget {
+                    session_id: s.session_id.clone(),
+                    child_pid: local_live.then_some(s.child_pid).flatten(),
+                    cwd: s.cwd.clone(),
+                    command: s.command.clone(),
+                    agent_profile: s.agent_profile.clone(),
+                }
             })
             .collect();
         self.ptyd_session_targets = poll_targets.clone();
         if let Some(ref poller) = self.live_poller {
             poller.set_session_targets(poll_targets);
+        }
+        for s in &mut sessions {
+            if s.live && !s.disconnected && s.cwd.as_deref().is_none_or(is_placeholder_cwd) {
+                if let Some(probed) = self.probe_local_session_cwd(&s.session_id, s.child_pid) {
+                    if s.workspace.is_empty()
+                        || s.workspace == "shell"
+                        || s.workspace == "/"
+                    {
+                        s.workspace = workspace_name_from_cwd(&probed);
+                    }
+                    s.cwd = Some(probed);
+                }
+            }
         }
         self.shell.hydrate_live_pty_sessions(&sessions);
         self.apply_ptyd_link_states();
@@ -4185,8 +4321,18 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         removed: bool,
         payload: Option<&Map<String, Value>>,
     ) {
+        if matches!(service_id, None | Some("buddy")) && removed && key == "buddy.pack_index" {
+            self.last_loaded_pack_rev = None;
+            self.last_loaded_pack_index_blake3 = None;
+        }
         if matches!(service_id, None | Some("buddy")) && !removed {
             if !self.shell.buddy_installed() {
+                if let Some(rev) = payload
+                    .and_then(|p| p.get("pack_rev"))
+                    .and_then(Value::as_u64)
+                {
+                    self.shell.notify_pack_rev(rev);
+                }
                 self.set_buddy_installed(true);
             }
             if key == "buddy.ambient" {
@@ -4197,9 +4343,8 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                     }
                     if let Ok(Some(new_rev)) = self.bridge.update_from_ambient_payload(obj) {
                         self.notify_pack_rev(new_rev);
-                    } else {
-                        self.refresh_buddy_sheet_if_fun();
                     }
+                    self.refresh_buddy_sheet_if_fun();
                     if let Some(active) = obj.get("minigame_active").and_then(Value::as_bool) {
                         self.minigame_active = active;
                     }
@@ -4211,7 +4356,25 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                     .and_then(|p| p.get("pack_rev"))
                     .and_then(Value::as_u64)
                 {
+                    let incoming_blake3 = payload
+                        .and_then(|p| p.get("index_blake3"))
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty());
+                    if let Some(hash) = incoming_blake3 {
+                        if self
+                            .last_loaded_pack_index_blake3
+                            .as_deref()
+                            .is_some_and(|prev| prev != hash)
+                        {
+                            self.last_loaded_pack_rev = None;
+                        }
+                    }
                     self.notify_pack_rev(rev);
+                    if self.owo_home.is_some() && self.shell.buddy_installed() {
+                        if let Some(hash) = incoming_blake3 {
+                            self.last_loaded_pack_index_blake3 = Some(hash.to_owned());
+                        }
+                    }
                 }
             } else if key == "buddy.minigame" {
                 if let Some(active) = payload
@@ -13264,6 +13427,303 @@ mod tests {
             rt.shell().telemetry().ctx_pct,
             Some(68),
             "switching to session with pending_replay_bytes must extract Layer A ctx_pct immediately"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn duplicate_buddy_pack_index_skips_redundant_pack_reloads_and_reloads_on_rev_bump(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        struct TempDirGuard(PathBuf);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let unique = format!(
+            "owo-mux-410-pack-dedup-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_nanos()
+        );
+        let root = std::env::temp_dir().join(unique);
+        std::fs::create_dir_all(&root)?;
+        let _guard = TempDirGuard(root.clone());
+
+        let mut rt = MuxRuntime::new(
+            ManualClock::new(1_000),
+            crate::raster::SceneRasterTarget::new()?,
+            MockAudioBackend::new(),
+            false,
+        )?
+        .with_owo_home(root);
+        let after_home = rt.runtime_pack_reload_count;
+        assert_eq!(after_home, 1);
+
+        // First buddy.ambient delta brings buddy online at pack_rev = 1 -> 1 reload.
+        let ambient_rev1 = json!({ "active_buddy_id": "owo_bot", "pack_rev": 1 });
+        rt.apply_state_delta(
+            Some("buddy"),
+            "buddy.ambient",
+            false,
+            ambient_rev1.as_object(),
+        );
+        let after_connect = rt.runtime_pack_reload_count;
+        assert_eq!(after_connect, 2);
+
+        // Repeated buddy.pack_index deltas and notify_pack_rev(1) with unchanged pack_rev = 1
+        // MUST be zero-I/O no-ops (zero additional reload_runtime_packs calls).
+        let pack_rev1 = json!({ "pack_rev": 1, "index_blake3": "abc" });
+        for _ in 0..10 {
+            rt.apply_state_delta(
+                Some("buddy"),
+                "buddy.pack_index",
+                false,
+                pack_rev1.as_object(),
+            );
+            rt.notify_pack_rev(1);
+        }
+        assert_eq!(
+            rt.runtime_pack_reload_count, after_connect,
+            "unchanged pack_rev must never trigger reload_runtime_packs"
+        );
+
+        // Genuine pack_rev bump (1 -> 2) triggers exactly one reload.
+        let pack_rev2 = json!({ "pack_rev": 2, "index_blake3": "def" });
+        rt.apply_state_delta(
+            Some("buddy"),
+            "buddy.pack_index",
+            false,
+            pack_rev2.as_object(),
+        );
+        assert_eq!(rt.runtime_pack_reload_count, after_connect + 1);
+        assert_eq!(rt.shell().pack_rev(), 2);
+
+        // Subsequent duplicate pack_rev = 2 deltas are again zero-I/O no-ops.
+        rt.apply_state_delta(
+            Some("buddy"),
+            "buddy.pack_index",
+            false,
+            pack_rev2.as_object(),
+        );
+        assert_eq!(rt.runtime_pack_reload_count, after_connect + 1);
+
+        // Simulated owo-buddyd restart (removed: true -> pack_rev resets to 1 while shell.pack_rev
+        // stays monotonic at 2): reloads ONCE on restart and ZERO times on subsequent duplicates.
+        rt.apply_state_delta(Some("buddy"), "buddy.pack_index", true, None);
+        let restarted_rev1 = json!({ "pack_rev": 1, "index_blake3": "restarted-hash" });
+        rt.apply_state_delta(
+            Some("buddy"),
+            "buddy.pack_index",
+            false,
+            restarted_rev1.as_object(),
+        );
+        let after_restart = rt.runtime_pack_reload_count;
+        assert_eq!(after_restart, after_connect + 2);
+        for _ in 0..5 {
+            rt.apply_state_delta(
+                Some("buddy"),
+                "buddy.pack_index",
+                false,
+                restarted_rev1.as_object(),
+            );
+            rt.notify_pack_rev(1);
+        }
+        assert_eq!(
+            rt.runtime_pack_reload_count, after_restart,
+            "repeated pack_rev < shell.pack_rev() after daemon restart must not reload"
+        );
+
+        // Same pack_rev = 1 with a changed index_blake3 reloads once, then dedups again.
+        let changed_hash_rev1 = json!({ "pack_rev": 1, "index_blake3": "newer-hash" });
+        rt.apply_state_delta(
+            Some("buddy"),
+            "buddy.pack_index",
+            false,
+            changed_hash_rev1.as_object(),
+        );
+        assert_eq!(rt.runtime_pack_reload_count, after_restart + 1);
+        rt.apply_state_delta(
+            Some("buddy"),
+            "buddy.pack_index",
+            false,
+            changed_hash_rev1.as_object(),
+        );
+        assert_eq!(rt.runtime_pack_reload_count, after_restart + 1);
+
+        // pack_rev == 0 when shell.pack_rev() >= 1 reloads at most once, never looping.
+        rt.notify_pack_rev(0);
+        let after_zero = rt.runtime_pack_reload_count;
+        rt.notify_pack_rev(0);
+        assert_eq!(rt.runtime_pack_reload_count, after_zero);
+        Ok(())
+    }
+
+    #[test]
+    fn live_cwd_fallback_resolves_placeholder_root_cwd_for_local_sessions_only(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use std::sync::atomic::AtomicUsize;
+
+        let mut rt = MuxRuntime::new_live(
+            ManualClock::new(20_000),
+            crate::raster::SceneRasterTarget::new()?,
+            MockAudioBackend::new(),
+            false,
+            None,
+        )?;
+        let repo_a = PathBuf::from("/tmp/owo-410-repo-a");
+        let repo_b = PathBuf::from("/tmp/owo-410-repo-b");
+        let probe_calls = Arc::new(AtomicUsize::new(0));
+        let probed_dir = Arc::new(Mutex::new(Some(repo_a.clone())));
+        let probe_calls_bg = Arc::clone(&probe_calls);
+        let probed_dir_bg = Arc::clone(&probed_dir);
+        rt.set_process_cwd_probe(Arc::new(move |pid| {
+            probe_calls_bg.fetch_add(1, Ordering::AcqRel);
+            if pid == 4242 {
+                probed_dir_bg.lock().ok().and_then(|g| g.clone())
+            } else {
+                None
+            }
+        }));
+
+        // 1. Local running session reporting cwd = "/" resolves via process_cwd_probe to repo_a,
+        //    updating shell.active_session_cwd(), active_right_panel_cwd, and SessionItem.workspace.
+        let ptyd_list = json!({
+            "sessions": [
+                {
+                    "session_id": "sess-local",
+                    "title": "local-shell",
+                    "host_id": "local",
+                    "cwd": "/",
+                    "child_pid": 4242,
+                    "live": true,
+                    "disconnected": false,
+                    "link_state": "connected"
+                },
+                {
+                    "session_id": "sess-empty",
+                    "title": "empty-cwd-shell",
+                    "host_id": "local",
+                    "cwd": "",
+                    "child_pid": 4242,
+                    "live": true,
+                    "disconnected": false,
+                    "link_state": "connected"
+                },
+                {
+                    "session_id": "sess-remote",
+                    "title": "remote-shell",
+                    "host_id": "remote-box",
+                    "cwd": "/",
+                    "child_pid": 4242,
+                    "live": true,
+                    "disconnected": false,
+                    "link_state": "connected"
+                }
+            ]
+        });
+        assert!(rt.apply_live_ptyd_sessions(ptyd_list.as_object().ok_or("obj")?));
+        assert_eq!(rt.shell().active_session_cwd(), repo_a.as_path());
+        assert_eq!(rt.active_right_panel_cwd, repo_a);
+        assert_eq!(
+            rt.shell().session_cwd("sess-empty"),
+            Some(repo_a.as_path()),
+            "empty cwd must also fall back to live process CWD"
+        );
+        let local_item = rt
+            .shell()
+            .left_rail()
+            .sessions()
+            .iter()
+            .find(|s| s.id == "sess-local")
+            .ok_or("missing sess-local")?;
+        assert_eq!(
+            local_item.workspace, "owo-410-repo-a",
+            "fallback CWD must update placeholder SessionItem.workspace"
+        );
+
+        // Remote session with cwd = "/" must NOT fall back to local PID probing AND its
+        // SessionPollTarget must omit child_pid so LiveDataPoller never probes local PIDs.
+        assert_eq!(
+            rt.shell().session_cwd("sess-remote"),
+            Some(Path::new("/")),
+            "remote session must never probe local host PIDs"
+        );
+        let remote_target = rt
+            .ptyd_session_targets
+            .iter()
+            .find(|t| t.session_id == "sess-remote")
+            .ok_or("missing remote target")?;
+        assert_eq!(
+            remote_target.child_pid, None,
+            "remote SessionPollTarget must clear child_pid"
+        );
+
+        // 2. LiveDataPoller receives raw placeholder CWD for sess-local, so background
+        //    probe_sessions_agent_telemetry_with_meta continues tracking `cd` to repo_b!
+        let updates = crate::live_data::probe_sessions_agent_telemetry_with_meta(
+            &rt.ptyd_session_targets,
+            &[],
+            None,
+            None,
+            None,
+            0,
+            |pid| crate::live_data::ProcessRuntimeMeta {
+                cwd: (pid == 4242).then(|| repo_b.clone()),
+                start_time: None,
+                open_paths: Vec::new(),
+            },
+        );
+        for upd in updates {
+            rt.apply_live_data_update(upd);
+        }
+        assert_eq!(rt.shell().active_session_cwd(), repo_b.as_path());
+        assert_eq!(rt.active_right_panel_cwd, repo_b);
+
+        // 3. Explicit non-placeholder CWD (e.g. from OSC 7) is NOT clobbered even after a
+        //    matching live_cwd poll followed by a different live_cwd poll.
+        let explicit_dir = PathBuf::from("/tmp/owo-410-explicit-osc7");
+        rt.shell_mut()
+            .apply_session_cwd("sess-local", &explicit_dir.to_string_lossy());
+        let _ = rt.sync_active_session_scope();
+        rt.apply_live_data_update(LiveDataUpdate::SessionAgentTelemetry {
+            session_id: "sess-local".to_owned(),
+            agent_profile: "generic_shell".to_owned(),
+            ctx_pct: None,
+            model: None,
+            quota: None,
+            live_cwd: Some(explicit_dir.clone()),
+        });
+        rt.apply_live_data_update(LiveDataUpdate::SessionAgentTelemetry {
+            session_id: "sess-local".to_owned(),
+            agent_profile: "generic_shell".to_owned(),
+            ctx_pct: None,
+            model: None,
+            quota: None,
+            live_cwd: Some(repo_a.clone()),
+        });
+        assert_eq!(rt.shell().active_session_cwd(), explicit_dir.as_path());
+        assert_eq!(rt.active_right_panel_cwd, explicit_dir);
+
+        // 4. Explicit `cd /` (probe returning Some("/")) clears live_probed_cwds instead of
+        //    resurrecting stale repo_b, AND repeated poll_live_data() ticks at "/" perform zero
+        //    synchronous main-thread proc_pidinfo syscalls.
+        if let Ok(mut g) = probed_dir.lock() {
+            *g = Some(PathBuf::from("/"));
+        }
+        assert!(rt.apply_live_ptyd_sessions(ptyd_list.as_object().ok_or("obj")?));
+        assert_eq!(rt.shell().active_session_cwd(), Path::new("/"));
+        assert!(!rt.live_probed_cwds.contains_key("sess-local"));
+        let probes_before_ticks = probe_calls.load(Ordering::Acquire);
+        for _ in 0..10 {
+            let _ = rt.poll_live_data();
+        }
+        assert_eq!(
+            probe_calls.load(Ordering::Acquire),
+            probes_before_ticks,
+            "repeated poll_live_data ticks while CWD stays '/' must not run proc_pidinfo per frame"
         );
         Ok(())
     }

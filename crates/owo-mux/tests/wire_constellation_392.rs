@@ -310,6 +310,7 @@ fn new_live_emits_zero_synthetic_pulses_and_parks_idle_cpu() -> TestResult {
         fps: Some(120.0),
         render_ms: Some(1.3),
         display_hz: 120,
+        target_hz: Some(120),
     });
     assert!(!shell.tick_animations(clock.now_ms()));
 
@@ -513,15 +514,20 @@ fn wire_constellation_mux_fps_readout_and_headless_capture_determinism() -> Test
     assert_eq!(tile_idle.text, "IDLE");
     assert_eq!(tile_idle.color, t.muted);
 
-    for (fps, expected_hdr, expected_tile, expected_col) in [
-        (120.0, "MUX 120 FPS", "120 FPS", t.ok),
-        (42.0, "MUX 42 FPS", "42 FPS", t.warn),
-        (24.0, "MUX 24 FPS", "24 FPS", t.err),
+    for (fps, render_ms, target_hz, expected_hdr, expected_tile, expected_col) in [
+        (120.0, 1.6, Some(120), "MUX 120 FPS", "120 FPS", t.ok),
+        (42.0, 1.6, Some(120), "MUX 42 FPS", "42 FPS", t.warn),
+        (24.0, 1.6, Some(120), "MUX 24 FPS", "24 FPS", t.err),
+        (8.0, 1.8, Some(8), "MUX 8 Hz · 2ms", "8 Hz", t.ok),
+        (2.0, 1.6, Some(2), "MUX 2 Hz · 2ms", "2 Hz", t.ok),
+        (8.0, 12.0, Some(8), "MUX 8 Hz · 12ms", "12ms", t.warn),
+        (8.0, 21.0, Some(8), "MUX 8 Hz · 21ms", "21ms", t.err),
     ] {
         shell.monitor_wire_mut().set_mux_frame_stats(MuxFrameStats {
             fps: Some(fps),
-            render_ms: Some(1.6),
+            render_ms: Some(render_ms),
             display_hz: 120,
+            target_hz,
         });
         let (scene, _) = shell.build_scene(1440, 900, 1.0, clock.now_ms())?;
         let hdr = scene
@@ -585,6 +591,7 @@ fn wire_constellation_gpu_cpu_parity_and_active_pulse_snapshots() -> TestResult 
             fps: Some(120.0),
             render_ms: Some(1.4),
             display_hz: 120,
+            target_hz: Some(120),
         });
         feed_constellation_burst(&mut shell, clock.now_ms());
 
@@ -973,6 +980,7 @@ fn wire_constellation_step4_review_ratchet_regressions() -> TestResult {
         fps: Some(54.7),
         render_ms: Some(1.5),
         display_hz: 120,
+        target_hz: Some(120),
     };
     assert_eq!(stats_54_7.header_label(), "MUX 55 FPS");
     assert_eq!(stats_54_7.color(&t), t.ok);

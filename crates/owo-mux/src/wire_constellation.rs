@@ -60,8 +60,18 @@ pub const SPOKE_COUNT: usize = 8;
 /// Idle timeout in milliseconds after which delivered Mux FPS reports `MUX IDLE`.
 pub const FPS_IDLE_TIMEOUT_MS: f32 = 1_000.0;
 
+/// Healthy frame-render ceiling (120 Hz budget in ms); slower frames surface `t.warn`.
+pub const RENDER_MS_WARN_THRESHOLD: f32 = 8.3;
+
+/// Critical frame-render ceiling (60 Hz budget in ms); slower frames surface `t.err`.
+pub const RENDER_MS_ERR_THRESHOLD: f32 = 16.6;
+
+/// Demand-paced cadence threshold in Hz below which low delivered FPS reflects intentional
+/// idle/ambient pacing (`8 Hz` / `2 Hz` / `0 Hz`) rather than high-rate frame drops.
+const DEMAND_PACED_LOW_HZ_THRESHOLD: u32 = 30;
+
 /// Lightweight live Mux frame cadence & render duration snapshot pushed from [`FpsHistory`]
-/// before painting the Wire Inspector (`OwO-Workshop/owo-core#392`).
+/// before painting the Wire Inspector (`OwO-Workshop/owo-core#392`, `#410`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct MuxFrameStats {
     /// Rolling delivered display cadence FPS, or `None` when parked/idle.
@@ -70,6 +80,10 @@ pub struct MuxFrameStats {
     pub render_ms: Option<f32>,
     /// Active display maximum refresh rate in Hz (e.g. 60 or 120).
     pub display_hz: u32,
+    /// Active frame-pacer target rate in Hz when demand-paced (`Some(8)` / `Some(2)` for Fun
+    /// ambient or blinking pip, `Some(0)` for discrete-dirty/idle, `Some(display_hz)` for
+    /// active high-rate motion), or `None` when targeting high-rate `display_hz`.
+    pub target_hz: Option<u32>,
 }
 
 impl Default for MuxFrameStats {
@@ -78,7 +92,16 @@ impl Default for MuxFrameStats {
             fps: None,
             render_ms: None,
             display_hz: TARGET_REFRESH_HZ,
+            target_hz: None,
         }
+    }
+}
+
+fn format_render_ms(ms: f32) -> String {
+    if ms < 1.0 {
+        "<1ms".to_owned()
+    } else {
+        format!("{}ms", ms.round().clamp(1.0, 999.0) as u32)
     }
 }
 
@@ -91,12 +114,26 @@ impl MuxFrameStats {
         elapsed_since_last_frame_ms: Option<f32>,
         display_hz: u32,
     ) -> Self {
+        Self::from_fps_history_with_target(history, elapsed_since_last_frame_ms, display_hz, None)
+    }
+
+    /// Samples live delivered FPS and render duration alongside the active frame-pacer target Hz
+    /// so healthy demand-paced idle (`8 Hz` / `2 Hz` / `0 Hz` with `render_ms <= 8.3ms`) displays
+    /// calmly without falsely alerting red (`OwO-Workshop/owo-core#410`).
+    #[must_use]
+    pub fn from_fps_history_with_target(
+        history: &FpsHistory,
+        elapsed_since_last_frame_ms: Option<f32>,
+        display_hz: u32,
+        target_hz: Option<u32>,
+    ) -> Self {
         let hz = display_hz.max(1);
         if history.is_empty() {
             return Self {
                 fps: None,
                 render_ms: None,
                 display_hz: hz,
+                target_hz: None,
             };
         }
         let last_render = Some(history.last_render_ms());
@@ -107,6 +144,7 @@ impl MuxFrameStats {
                 fps: None,
                 render_ms: last_render,
                 display_hz: hz,
+                target_hz: None,
             };
         }
         let rolling = history.rolling_fps();
@@ -115,6 +153,7 @@ impl MuxFrameStats {
             fps,
             render_ms: last_render,
             display_hz: hz,
+            target_hz,
         }
     }
 
@@ -124,32 +163,94 @@ impl MuxFrameStats {
         self.fps.filter(|f| f.is_finite() && *f > 0.0)
     }
 
-    /// Crisp Wire Inspector header pill label (`MUX 120 FPS` or `MUX IDLE`).
+    fn valid_render_ms(&self) -> Option<f32> {
+        self.render_ms.filter(|ms| ms.is_finite() && *ms >= 0.0)
+    }
+
+    const fn demand_paced_low_hz(&self) -> Option<u32> {
+        match self.target_hz {
+            Some(hz) if hz < DEMAND_PACED_LOW_HZ_THRESHOLD => Some(hz),
+            _ => None,
+        }
+    }
+
+    /// Crisp Wire Inspector header pill label (`MUX 120 FPS`, `MUX 8 Hz · 2ms`, or `MUX IDLE`).
     #[must_use]
     pub fn header_label(&self) -> String {
+        if let Some(target_hz) = self.demand_paced_low_hz() {
+            if target_hz == 0 {
+                return match self.valid_render_ms() {
+                    Some(ms) if ms > RENDER_MS_WARN_THRESHOLD => {
+                        format!("MUX IDLE · {}", format_render_ms(ms))
+                    }
+                    _ => "MUX IDLE".to_owned(),
+                };
+            }
+            return match self.valid_render_ms() {
+                Some(ms) => format!("MUX {target_hz} Hz · {}", format_render_ms(ms)),
+                None => format!("MUX {target_hz} Hz"),
+            };
+        }
         match self.active_fps() {
             Some(fps) => format!("MUX {} FPS", fps.round().clamp(1.0, 999.0) as u32),
             None => "MUX IDLE".to_owned(),
         }
     }
 
-    /// Compact `owo-mux` constellation tile metric (`120 FPS` or `IDLE`).
+    /// Compact `owo-mux` constellation tile metric (`120 FPS`, `8 Hz`, `22ms`, or `IDLE`).
     #[must_use]
     pub fn tile_metric_label(&self) -> String {
+        if let Some(target_hz) = self.demand_paced_low_hz() {
+            if let Some(ms) = self
+                .valid_render_ms()
+                .filter(|&ms| ms > RENDER_MS_WARN_THRESHOLD)
+            {
+                return format_render_ms(ms);
+            }
+            return if target_hz == 0 {
+                "IDLE".to_owned()
+            } else {
+                format!("{target_hz} Hz")
+            };
+        }
         match self.active_fps() {
             Some(fps) => format!("{} FPS", fps.round().clamp(1.0, 999.0) as u32),
             None => "IDLE".to_owned(),
         }
     }
 
-    /// Figma-First threshold color: `t.ok` (`>= 55`), `t.warn` (`30..55`), `t.err` (`< 30`),
-    /// `t.muted` when parked/idle. Compares rounded FPS to match displayed label (`fps_overlay.rs`).
+    /// Figma-First threshold color:
+    /// - Demand-paced low-rate (`8 Hz` / `2 Hz` / `0 Hz`): calm `t.ok` (`> 0 Hz`) or `t.muted`
+    ///   (`0 Hz` idle) whenever `render_ms <= 8.3ms`; escalates to `t.warn` (`> 8.3ms`) or
+    ///   `t.err` (`> 16.6ms`) only on genuinely slow frames.
+    /// - High-rate motion (`>= 30 Hz` target): `t.ok` (`>= 55 FPS` & `<= 8.3ms`), `t.warn`
+    ///   (`30..55 FPS` or `> 8.3ms`), `t.err` (`< 30 FPS` or `> 16.6ms`), `t.muted` when parked.
     #[must_use]
     pub fn color(&self, tokens: &PaletteTokens) -> ColorRgba {
+        let render_ms = self.valid_render_ms();
+        if let Some(target_hz) = self.demand_paced_low_hz() {
+            if render_ms.is_some_and(|ms| ms > RENDER_MS_ERR_THRESHOLD) {
+                return tokens.err;
+            }
+            if render_ms.is_some_and(|ms| ms > RENDER_MS_WARN_THRESHOLD) {
+                return tokens.warn;
+            }
+            return if target_hz == 0 {
+                tokens.muted
+            } else {
+                tokens.ok
+            };
+        }
         match self.active_fps().map(|f| f.round().clamp(1.0, 999.0)) {
-            Some(fps) if fps >= 55.0 => tokens.ok,
-            Some(fps) if fps >= 30.0 => tokens.warn,
-            Some(_) => tokens.err,
+            Some(fps) => {
+                if render_ms.is_some_and(|ms| ms > RENDER_MS_ERR_THRESHOLD) || fps < 30.0 {
+                    tokens.err
+                } else if render_ms.is_some_and(|ms| ms > RENDER_MS_WARN_THRESHOLD) || fps < 55.0 {
+                    tokens.warn
+                } else {
+                    tokens.ok
+                }
+            }
             None => tokens.muted,
         }
     }
@@ -1763,6 +1864,7 @@ mod tests {
             fps: Some(119.6),
             render_ms: Some(1.4),
             display_hz: 120,
+            target_hz: Some(120),
         };
         assert_eq!(fast.header_label(), "MUX 120 FPS");
         assert_eq!(fast.tile_metric_label(), "120 FPS");
@@ -1772,6 +1874,7 @@ mod tests {
             fps: Some(42.0),
             render_ms: Some(12.0),
             display_hz: 60,
+            target_hz: Some(60),
         };
         assert_eq!(warn.header_label(), "MUX 42 FPS");
         assert_eq!(warn.color(t), t.warn);
@@ -1780,11 +1883,65 @@ mod tests {
             fps: Some(24.0),
             render_ms: Some(22.0),
             display_hz: 60,
+            target_hz: Some(60),
         };
         assert_eq!(slow.header_label(), "MUX 24 FPS");
         assert_eq!(slow.color(t), t.err);
 
-        // Sampling from FpsHistory: active vs stale/parked
+        // Demand-paced Fun-mode idle (8 Hz active / 2 Hz snoozing / 0 Hz discrete) with fast
+        // render_ms <= 8.3ms must display calmly and NEVER alert red (t.err).
+        let ambient_8hz = MuxFrameStats {
+            fps: Some(8.0),
+            render_ms: Some(1.9),
+            display_hz: 120,
+            target_hz: Some(8),
+        };
+        assert_eq!(ambient_8hz.header_label(), "MUX 8 Hz · 2ms");
+        assert_eq!(ambient_8hz.tile_metric_label(), "8 Hz");
+        assert_eq!(ambient_8hz.color(t), t.ok);
+
+        let snooze_2hz = MuxFrameStats {
+            fps: Some(2.0),
+            render_ms: Some(0.6),
+            display_hz: 120,
+            target_hz: Some(2),
+        };
+        assert_eq!(snooze_2hz.header_label(), "MUX 2 Hz · <1ms");
+        assert_eq!(snooze_2hz.tile_metric_label(), "2 Hz");
+        assert_eq!(snooze_2hz.color(t), t.ok);
+
+        let discrete_fast = MuxFrameStats {
+            fps: Some(4.0),
+            render_ms: Some(2.1),
+            display_hz: 120,
+            target_hz: Some(0),
+        };
+        assert_eq!(discrete_fast.header_label(), "MUX IDLE");
+        assert_eq!(discrete_fast.tile_metric_label(), "IDLE");
+        assert_eq!(discrete_fast.color(t), t.muted);
+
+        // Genuine slow frames during demand-paced idle MUST still surface t.warn / t.err.
+        let ambient_warn = MuxFrameStats {
+            fps: Some(8.0),
+            render_ms: Some(12.2),
+            display_hz: 120,
+            target_hz: Some(8),
+        };
+        assert_eq!(ambient_warn.header_label(), "MUX 8 Hz · 12ms");
+        assert_eq!(ambient_warn.tile_metric_label(), "12ms");
+        assert_eq!(ambient_warn.color(t), t.warn);
+
+        let ambient_err = MuxFrameStats {
+            fps: Some(8.0),
+            render_ms: Some(21.7),
+            display_hz: 120,
+            target_hz: Some(8),
+        };
+        assert_eq!(ambient_err.header_label(), "MUX 8 Hz · 22ms");
+        assert_eq!(ambient_err.tile_metric_label(), "22ms");
+        assert_eq!(ambient_err.color(t), t.err);
+
+        // Sampling from FpsHistory: active high-rate vs demand-paced vs stale/parked
         let mut hist = FpsHistory::new();
         assert_eq!(
             MuxFrameStats::from_fps_history(&hist, None, 120).header_label(),
@@ -1796,6 +1953,15 @@ mod tests {
         let active = MuxFrameStats::from_fps_history(&hist, Some(8.0), 120);
         assert_eq!(active.header_label(), "MUX 120 FPS");
         assert_eq!(active.color(t), t.ok);
+
+        let mut ambient_hist = FpsHistory::new();
+        for _ in 0..8 {
+            ambient_hist.record(2.0, 125.0);
+        }
+        let ambient_sampled =
+            MuxFrameStats::from_fps_history_with_target(&ambient_hist, Some(125.0), 120, Some(8));
+        assert_eq!(ambient_sampled.header_label(), "MUX 8 Hz · 2ms");
+        assert_eq!(ambient_sampled.color(t), t.ok);
 
         let parked = MuxFrameStats::from_fps_history(&hist, Some(1_500.0), 120);
         assert_eq!(parked.header_label(), "MUX IDLE");

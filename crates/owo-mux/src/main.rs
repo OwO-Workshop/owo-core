@@ -748,11 +748,16 @@ mod macos_window {
             self.scale
         }
 
-        fn current_mux_frame_stats(&self, display_hz: u32) -> MuxFrameStats {
+        fn current_mux_frame_stats(&self, display_hz: u32, target_hz: u32) -> MuxFrameStats {
             let elapsed_ms = self
                 .last_frame_at
                 .map(|prev| prev.elapsed().as_secs_f32() * 1000.0);
-            MuxFrameStats::from_fps_history(&self.fps_history, elapsed_ms, display_hz)
+            MuxFrameStats::from_fps_history_with_target(
+                &self.fps_history,
+                elapsed_ms,
+                display_hz,
+                Some(target_hz),
+            )
         }
 
         fn query_occlusion(&self) -> WindowOcclusionState {
@@ -3523,7 +3528,8 @@ mod macos_window {
                                 if rt.shell().monitor_wire().mode() == MonitorOverlay::WireInspector
                                 {
                                     rt.shell_mut().monitor_wire_mut().set_mux_frame_stats(
-                                        ui.surface.current_mux_frame_stats(ui.display_hz),
+                                        ui.surface
+                                            .current_mux_frame_stats(ui.display_hz, ui.display_hz),
                                     );
                                 }
                                 match rt.build_scene(w, h, scale) {
@@ -3773,8 +3779,24 @@ mod macos_window {
                                 let scale = ui.surface.backing_scale();
                                 if rt.shell().monitor_wire().mode() == MonitorOverlay::WireInspector
                                 {
+                                    let steady_demand =
+                                        if matches!(demand, ActivityDemand::DiscreteDirty) {
+                                            compute_frame_demand(
+                                                rt.display_mode(),
+                                                ui.display_hz,
+                                                rt.shell().reduce_motion(),
+                                                false,
+                                                fun_ambient,
+                                                has_blinking,
+                                                false,
+                                            )
+                                        } else {
+                                            demand
+                                        };
+                                    let target_hz = rt.pacer().effective_target_hz(steady_demand);
                                     rt.shell_mut().monitor_wire_mut().set_mux_frame_stats(
-                                        ui.surface.current_mux_frame_stats(ui.display_hz),
+                                        ui.surface
+                                            .current_mux_frame_stats(ui.display_hz, target_hz),
                                     );
                                 }
                                 match rt.build_scene(w, h, scale) {

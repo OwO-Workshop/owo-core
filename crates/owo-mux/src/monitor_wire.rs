@@ -1222,7 +1222,7 @@ impl MonitorWireState {
         let close_x = mx + modal_w - 36.0;
         let close_y = my + 8.0;
         let show_fps_pill = self.mode == MonitorOverlay::WireInspector && modal_w >= 260.0;
-        let fps_pill_w = 104.0;
+        let fps_pill_w = 116.0;
         let title_w = if show_fps_pill {
             (modal_w - 76.0 - fps_pill_w - 10.0).max(24.0)
         } else {
