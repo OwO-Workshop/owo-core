@@ -137,6 +137,8 @@ pub struct TopBarState {
     pub auth_focused_idx: Option<usize>,
     pub palette_focused_idx: Option<usize>,
     pub system_attention: FleetAttention,
+    /// True while macOS `PreventUserIdleDisplaySleep` is actively holding the display awake.
+    pub display_awake_active: bool,
 }
 
 impl Default for TopBarState {
@@ -229,6 +231,7 @@ impl TopBarState {
             auth_focused_idx: None,
             palette_focused_idx: None,
             system_attention: FleetAttention::Ok,
+            display_awake_active: false,
         }
     }
 
@@ -248,6 +251,7 @@ impl TopBarState {
             auth_focused_idx: None,
             palette_focused_idx: None,
             system_attention: FleetAttention::Ok,
+            display_awake_active: false,
         }
     }
 
@@ -909,6 +913,61 @@ impl TopBarState {
         let next_x = (right_edge - STEP_BUTTON_WIDTH).max(x + pad_x);
         let picker_x = (next_x - step_gap - picker_w).max(x + pad_x);
         let prev_x = (picker_x - step_gap - STEP_BUTTON_WIDTH).max(x + pad_x);
+
+        // Subtle crisp display-awake indicator (decoration only: preserves TOP_BAR_ITEM_COUNT == 3
+        // and Fun/Boring canonical_rects identity; Figma 5:61 0px Fun / 2px max Boring, zero 50%).
+        if self.display_awake_active {
+            const AWAKE_W: f64 = 64.0;
+            const AWAKE_H: f64 = 20.0;
+            let awake_x = (prev_x - AWAKE_W - 8.0).floor();
+            if awake_x >= min_left {
+                let awake_y = y + ((height - AWAKE_H) * 0.5).floor().max(0.0);
+                let awake_bg = if is_fun {
+                    ColorRgba::rgba(0, 0, 0, 77)
+                } else {
+                    t.panel_2
+                };
+                scene.push_quad(
+                    SceneQuad::new(
+                        "top_bar_display_awake",
+                        "decoration",
+                        awake_x,
+                        awake_y,
+                        AWAKE_W,
+                        AWAKE_H,
+                        awake_bg,
+                    )
+                    .with_border(with_alpha(t.accent, 178), 1.0)
+                    .with_radius(if is_fun { 0.0 } else { 2.0 })
+                    .with_z_layer(ctrl_z),
+                );
+                // Strictly 0px square lamp per Figma 5:61 (ZERO border-radius: 50%).
+                scene.push_quad(
+                    SceneQuad::new(
+                        "top_bar_display_awake_lamp",
+                        "decoration",
+                        awake_x + 7.0,
+                        awake_y + ((AWAKE_H - 6.0) * 0.5).floor(),
+                        6.0,
+                        6.0,
+                        t.accent,
+                    )
+                    .with_radius(0.0)
+                    .with_z_layer(ctrl_z),
+                );
+                push_text(
+                    scene,
+                    "top_bar_display_awake_text",
+                    Rect::new(awake_x + 17.0, awake_y + 3.0, 42.0, 14.0),
+                    "AWAKE",
+                    9.5,
+                    true,
+                    t.accent,
+                    TextAlign::Left,
+                    ctrl_z,
+                );
+            }
+        }
 
         let picker_label = if is_fun {
             let biomes = loaded_fun_biomes();

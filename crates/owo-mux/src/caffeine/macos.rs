@@ -40,6 +40,24 @@ impl Drop for Owned {
     }
 }
 
+pub const SYSTEM_SLEEP_ASSERTION_TYPE: &str = "PreventUserIdleSystemSleep";
+pub const SYSTEM_SLEEP_ASSERTION_NAME: &str = "OwO Mux Caffeine";
+pub const DISPLAY_SLEEP_ASSERTION_TYPE: &str = "PreventUserIdleDisplaySleep";
+pub const DISPLAY_SLEEP_ASSERTION_NAME: &str = "OwO Mux Screensaver";
+
+fn acquire_named(kind: &CStr, reason: &CStr) -> Result<u32, String> {
+    let kind = Owned::string(kind)?;
+    let reason = Owned::string(reason)?;
+    let mut id = 0;
+    // SAFETY: both CF strings outlive the call and id is a writable output.
+    let status = unsafe { IOPMAssertionCreateWithName(kind.0, LEVEL_ON, reason.0, &mut id) };
+    if status == 0 {
+        Ok(id)
+    } else {
+        Err(format!("Keep awake failed ({status:#x})"))
+    }
+}
+
 pub struct MacPower;
 impl super::Power for MacPower {
     fn on_ac(&self) -> Result<bool, String> {
@@ -66,19 +84,13 @@ impl super::Power for MacPower {
         }
     }
     fn acquire(&self) -> Result<u32, String> {
-        let kind = Owned::string(c"PreventUserIdleSystemSleep")?;
-        let reason = Owned::string(c"OwO Mux Caffeine")?;
-        let mut id = 0;
-        // SAFETY: both CF strings outlive the call and id is a writable output.
-        let status = unsafe { IOPMAssertionCreateWithName(kind.0, LEVEL_ON, reason.0, &mut id) };
-        if status == 0 {
-            Ok(id)
-        } else {
-            Err(format!("Keep awake failed ({status:#x})"))
-        }
+        acquire_named(c"PreventUserIdleSystemSleep", c"OwO Mux Caffeine")
+    }
+    fn acquire_display(&self) -> Result<u32, String> {
+        acquire_named(c"PreventUserIdleDisplaySleep", c"OwO Mux Screensaver")
     }
     fn release(&self, id: u32) -> Result<(), String> {
-        // SAFETY: id is the live assertion held by Caffeine.
+        // SAFETY: id is a live assertion held by Caffeine.
         let status = unsafe { IOPMAssertionRelease(id) };
         if status == 0 {
             Ok(())

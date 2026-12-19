@@ -11,6 +11,8 @@ mod presets;
 mod helper;
 #[path = "control_parity/osc133.rs"]
 mod osc133;
+#[path = "control_parity/screensaver.rs"]
+mod screensaver;
 use std::collections::BTreeSet;
 use std::fs;
 use std::io::Cursor;
@@ -355,6 +357,9 @@ const CASES: &[Case] = &[
     ("updater.check", updater::check),
     ("mux.session_select", session_switch::replay),
     ("mux.caffeine", caffeine_parity),
+    ("mux.screensaver_start", screensaver::start),
+    ("mux.screensaver_stop", screensaver::stop),
+    ("mux.screensaver_status", screensaver::status),
     ("buddy.care", buddy_care::replay),
     ("buddy.prop_event", buddy_care::prop_event_replay),
     ("hw.inject", hw_inject_k1_parity),
