@@ -136,6 +136,16 @@
         "filled_asset": "assets/heart_filled.png",
         "empty_asset": "assets/heart_empty.png",
         "glow_color": "#ff9f1c80"
+      },
+      "poof": {
+        "style": "embers",
+        "colors": [
+          "#ff9f1c",
+          "#fbbf24",
+          "#9c8f80",
+          "#f87171"
+        ],
+        "duration_ms": 320
       }
     },
     "hallway_sconces": {

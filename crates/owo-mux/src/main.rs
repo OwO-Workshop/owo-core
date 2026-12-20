@@ -1397,6 +1397,9 @@ mod macos_window {
         {
             return FunAmbientState::Inactive;
         }
+        if let Some(roam_state) = rt.shell().screensaver_roam_pacing(now_ms) {
+            return roam_state;
+        }
         let (pose, _) = rt
             .shell()
             .left_rail()
@@ -3860,14 +3863,27 @@ mod macos_window {
                                 let scale = ui.surface.backing_scale();
                                 if rt.shell().monitor_wire().mode() == MonitorOverlay::WireInspector
                                 {
+                                    // Brief ~320ms Screensaver poof/hop bursts cannot fill a 1.0s
+                                    // 60 FPS rolling window; keep them in calm demand-paced mode.
+                                    let calm_ambient = match fun_ambient {
+                                        FunAmbientState::ScreensaverBurst => {
+                                            FunAmbientState::ScreensaverRoam
+                                        }
+                                        other => other,
+                                    };
                                     let steady_demand =
-                                        if matches!(demand, ActivityDemand::DiscreteDirty) {
+                                        if matches!(demand, ActivityDemand::DiscreteDirty)
+                                            || matches!(
+                                                fun_ambient,
+                                                FunAmbientState::ScreensaverBurst
+                                            )
+                                        {
                                             compute_frame_demand(
                                                 rt.display_mode(),
                                                 ui.display_hz,
                                                 rt.shell().reduce_motion(),
                                                 false,
-                                                fun_ambient,
+                                                calm_ambient,
                                                 has_blinking,
                                                 false,
                                             )

@@ -1252,6 +1252,40 @@ fn validate_habitat_diorama(diorama: &HabitatDioramaSpec, strict: bool) -> Resul
             parse_color("rooms.habitat_diorama.hearts.glow_color", glow)?;
         }
     }
+    if let Some(poof) = &diorama.poof {
+        check_no_extra("rooms.habitat_diorama.poof", &poof.extra, strict)?;
+        if !(2..=4).contains(&poof.colors.len()) {
+            return Err(PackError::SchemaViolation {
+                field: "rooms.habitat_diorama.poof.colors".to_owned(),
+                reason: "length must be 2..=4".to_owned(),
+            });
+        }
+        for (i, c) in poof.colors.iter().enumerate() {
+            parse_color(&format!("rooms.habitat_diorama.poof.colors[{i}]"), c)?;
+        }
+        if let Some(duration_ms) = poof.duration_ms {
+            if !(160..=600).contains(&duration_ms) {
+                return Err(PackError::SchemaViolation {
+                    field: "rooms.habitat_diorama.poof.duration_ms".to_owned(),
+                    reason: "duration_ms must be 160..=600".to_owned(),
+                });
+            }
+        }
+        if let Some(frames) = &poof.frames {
+            if frames.is_empty() || frames.len() > 8 {
+                return Err(PackError::SchemaViolation {
+                    field: "rooms.habitat_diorama.poof.frames".to_owned(),
+                    reason: "length must be 1..=8".to_owned(),
+                });
+            }
+            for (i, f) in frames.iter().enumerate() {
+                validate_png_rel_path(&format!("rooms.habitat_diorama.poof.frames[{i}]"), f)?;
+            }
+        }
+        if let Some(asset) = &poof.asset {
+            validate_png_rel_path("rooms.habitat_diorama.poof.asset", asset)?;
+        }
+    }
     if diorama.extras.len() > 8 {
         return Err(PackError::SchemaViolation {
             field: "rooms.habitat_diorama.extras".to_owned(),

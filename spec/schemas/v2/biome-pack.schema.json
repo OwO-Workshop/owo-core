@@ -778,6 +778,47 @@
         "glow_color": { "$ref": "#/$defs/colorValue" }
       }
     },
+    "habitatPoof": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["style", "colors"],
+      "properties": {
+        "style": {
+          "type": "string",
+          "enum": [
+            "embers",
+            "petals",
+            "glitch",
+            "bubbles",
+            "starlight",
+            "snowflakes",
+            "ectoplasm",
+            "sparks",
+            "spores",
+            "fireworks",
+            "puff"
+          ]
+        },
+        "colors": {
+          "type": "array",
+          "minItems": 2,
+          "maxItems": 4,
+          "items": { "$ref": "#/$defs/colorValue" }
+        },
+        "duration_ms": {
+          "type": "integer",
+          "minimum": 160,
+          "maximum": 600
+        },
+        "frames": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 8,
+          "items": { "$ref": "#/$defs/safePngRelPath" }
+        },
+        "asset": { "$ref": "#/$defs/safePngRelPath" }
+      }
+    },
     "habitatDiorama": {
       "type": "object",
       "additionalProperties": false,
@@ -802,6 +843,7 @@
         "accent_color": { "$ref": "#/$defs/colorValue" },
         "sub_color": { "$ref": "#/$defs/colorValue" },
         "hearts": { "$ref": "#/$defs/habitatHearts" },
+        "poof": { "$ref": "#/$defs/habitatPoof" },
         "extras": {
           "type": "array",
           "maxItems": 8,

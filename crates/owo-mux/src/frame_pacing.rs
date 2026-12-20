@@ -21,6 +21,12 @@ pub const FUN_AMBIENT_ACTIVE_HZ: u32 = 8;
 /// Idle Fun-mode snoozing buddy / slow ambient cadence in Hz (~500 ms/frame).
 pub const FUN_AMBIENT_SNOOZING_HZ: u32 = 2;
 
+/// Calm Screensaver Buddy window-roaming cadence in Hz (`50 ms/frame`, 15–20 FPS budget; `#404`).
+pub const SCREENSAVER_ROAM_HZ: u32 = 20;
+
+/// Brief Screensaver biome poof / ledge-hop burst cadence in Hz (`~300ms` transitions; `#404`).
+pub const SCREENSAVER_BURST_HZ: u32 = STANDARD_REFRESH_HZ;
+
 /// Blinking warning / attention status pip cadence in Hz (~500 ms/frame).
 pub const BLINKING_PIP_HZ: u32 = 2;
 
@@ -43,6 +49,10 @@ pub enum FunAmbientState {
     Snoozing,
     /// Buddy / biome ambient sprite animations are running (`8 Hz`).
     Active,
+    /// Screensaver Buddy calm window roaming (`20 Hz`, within 15–20 FPS low-power budget).
+    ScreensaverRoam,
+    /// Screensaver `~300ms` biome poof or ledge-hop burst (`60 Hz`).
+    ScreensaverBurst,
 }
 
 /// AppKit `NSWindowOcclusionStateVisible` bit (`1UL << 1`).
@@ -526,6 +536,11 @@ impl FramePacer {
                 post_demand,
                 ActivityDemand::InteractiveStream { desired_hz }
                     if desired_hz > FUN_AMBIENT_ACTIVE_HZ
+            )
+            || matches!(
+                post_demand,
+                ActivityDemand::AmbientAnimation { desired_hz }
+                    if desired_hz >= STANDARD_REFRESH_HZ && !self.reduce_motion
             );
         if needs_display_link {
             return PresentDriver::DisplayLink;
@@ -920,7 +935,22 @@ pub const fn compute_frame_demand(
     } else if dirty {
         ActivityDemand::DiscreteDirty
     } else if matches!(display_mode, crate::DisplayMode::Fun) && !reduce_motion {
+        let cap_hz = if display_hz == 0 { 1 } else { display_hz };
         match fun_ambient {
+            FunAmbientState::ScreensaverBurst => ActivityDemand::AmbientAnimation {
+                desired_hz: if SCREENSAVER_BURST_HZ < cap_hz {
+                    SCREENSAVER_BURST_HZ
+                } else {
+                    cap_hz
+                },
+            },
+            FunAmbientState::ScreensaverRoam => ActivityDemand::AmbientAnimation {
+                desired_hz: if SCREENSAVER_ROAM_HZ < cap_hz {
+                    SCREENSAVER_ROAM_HZ
+                } else {
+                    cap_hz
+                },
+            },
             FunAmbientState::Active => ActivityDemand::AmbientAnimation {
                 desired_hz: FUN_AMBIENT_ACTIVE_HZ,
             },
@@ -1336,6 +1366,105 @@ mod tests {
         assert_eq!(pacer.metrics().presented_frames, 2);
         assert_eq!(pacer.metrics().missed_deadlines, 1);
         Ok(())
+    }
+
+    #[test]
+    fn screensaver_roaming_paces_to_20hz_bursts_to_60hz_and_pauses_occluded_or_reduce_motion() {
+        let roam = compute_frame_demand(
+            DisplayMode::Fun,
+            120,
+            false,
+            false,
+            FunAmbientState::ScreensaverRoam,
+            false,
+            false,
+        );
+        assert_eq!(
+            roam,
+            ActivityDemand::AmbientAnimation {
+                desired_hz: SCREENSAVER_ROAM_HZ
+            }
+        );
+
+        let burst = compute_frame_demand(
+            DisplayMode::Fun,
+            120,
+            false,
+            false,
+            FunAmbientState::ScreensaverBurst,
+            false,
+            false,
+        );
+        assert_eq!(
+            burst,
+            ActivityDemand::AmbientAnimation {
+                desired_hz: SCREENSAVER_BURST_HZ
+            }
+        );
+
+        // Reduce Motion and Boring mode drop Screensaver motion to 0 fps (`Idle`).
+        assert_eq!(
+            compute_frame_demand(
+                DisplayMode::Fun,
+                120,
+                true,
+                false,
+                FunAmbientState::ScreensaverRoam,
+                false,
+                false,
+            ),
+            ActivityDemand::Idle
+        );
+        assert_eq!(
+            compute_frame_demand(
+                DisplayMode::Fun,
+                120,
+                true,
+                false,
+                FunAmbientState::ScreensaverBurst,
+                false,
+                false,
+            ),
+            ActivityDemand::Idle
+        );
+        assert_eq!(
+            compute_frame_demand(
+                DisplayMode::Boring,
+                120,
+                false,
+                false,
+                FunAmbientState::ScreensaverRoam,
+                false,
+                false,
+            ),
+            ActivityDemand::Idle
+        );
+
+        let mut pacer = FramePacer::new(120, false);
+        let ctx = PresentWakeContext {
+            pty_fd_wakeup_armed: true,
+            ..PresentWakeContext::default()
+        };
+        // Calm 20 Hz roaming stays on OneShotTimer (never spins CVDisplayLink).
+        assert!(matches!(
+            pacer.select_present_driver(1_000_000_000, roam, ctx),
+            PresentDriver::OneShotTimer(_)
+        ));
+        // Brief ~300ms poof/hop burst promotes to DisplayLink (60 Hz).
+        assert_eq!(
+            pacer.select_present_driver(1_000_000_000, burst, ctx),
+            PresentDriver::DisplayLink
+        );
+        // Occluded window drops strictly to 0 fps (`Parked` + `PausedOccluded`).
+        pacer.set_occluded(true);
+        assert_eq!(
+            pacer.select_present_driver(1_000_000_000, roam, ctx),
+            PresentDriver::Parked
+        );
+        assert_eq!(
+            pacer.poll_frame(1_000_000_000, burst),
+            FrameAction::PausedOccluded
+        );
     }
 
     #[cfg(target_os = "macos")]

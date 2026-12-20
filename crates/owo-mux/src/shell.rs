@@ -1385,6 +1385,9 @@ pub struct BoringShell {
     settings: SettingsViewState,
     pub(crate) screensaver_control_tx: Option<std::sync::mpsc::Sender<Value>>,
     screensaver_phase: crate::screensaver::ScreensaverPhase,
+    screensaver_roam: crate::screensaver_roam::ScreensaverRoamState,
+    habitat_has_shm_quad: bool,
+    last_pty_output_ms: Option<u64>,
     active_overlay: ActiveOverlay,
     command_palette_query: String,
     command_palette_selected_idx: usize,
@@ -1559,6 +1562,9 @@ impl BoringShell {
             settings: SettingsViewState::with_core_defaults(),
             screensaver_control_tx: None,
             screensaver_phase: crate::screensaver::ScreensaverPhase::Inactive,
+            screensaver_roam: crate::screensaver_roam::ScreensaverRoamState::new(),
+            habitat_has_shm_quad: false,
+            last_pty_output_ms: None,
             active_overlay: ActiveOverlay::None,
             command_palette_query: String::new(),
             command_palette_selected_idx: 0,
@@ -1704,6 +1710,9 @@ impl BoringShell {
             settings: SettingsViewState::with_core_defaults(),
             screensaver_control_tx: None,
             screensaver_phase: crate::screensaver::ScreensaverPhase::Inactive,
+            screensaver_roam: crate::screensaver_roam::ScreensaverRoamState::new(),
+            habitat_has_shm_quad: false,
+            last_pty_output_ms: None,
             active_overlay: ActiveOverlay::None,
             command_palette_query: String::new(),
             command_palette_selected_idx: 0,
@@ -4033,6 +4042,12 @@ impl BoringShell {
         self.last_cursor_activity_ms = self.last_cursor_activity_ms.max(now_ms);
     }
 
+    /// Records live PTY output streaming at `now_ms` so `#404` Buddy cursor inspection stays
+    /// strictly clear of the bottom 3 lines around an actively scrolling terminal cursor.
+    pub fn record_pty_output_activity(&mut self, now_ms: u64) {
+        self.last_pty_output_ms = Some(self.last_pty_output_ms.map_or(now_ms, |prev| prev.max(now_ms)));
+    }
+
     /// Returns `true` when the active live terminal cursor has blinking enabled (`DEC ?12h`),
     /// the window and terminal viewport are focused at the live bottom, and `display.reduce_motion` is off.
     #[must_use]
@@ -4075,11 +4090,14 @@ impl BoringShell {
     }
 
     /// Advances habitat patrol, helper hallway walking, keycap flash, hold-to-delete, click-bounce,
-    /// and named animation timers. Returns `true` when 60Hz high-rate motion is in progress.
+    /// screensaver roaming/poof, and named animation timers. Returns `true` when 60Hz+ high-rate
+    /// motion is in progress.
     pub fn tick_animations(&mut self, now_ms: u64) -> bool {
         let reduce = self.reduce_motion();
         let is_fun = self.effective_display_mode() == DisplayMode::Fun;
-        if is_fun && self.buddy_enabled {
+        let _ = self.tick_screensaver_roam(now_ms);
+        let roam_active = self.screensaver_roam.is_active();
+        if is_fun && self.buddy_enabled && !roam_active {
             let roaming = self.buddy_roaming();
             self.left_rail.tick_habitat(now_ms, reduce, roaming);
         }
@@ -4132,7 +4150,7 @@ impl BoringShell {
             || self.keycap_tap_until_ms.is_some()
             || (!reduce && !self.click_bounces.is_empty());
         if is_fun && !reduce {
-            if self.left_rail.habitat().is_moving() {
+            if !roam_active && self.left_rail.habitat().is_moving() {
                 fast_motion = true;
             }
             if self.is_helper_modal_open() {
@@ -4477,8 +4495,248 @@ impl BoringShell {
         self.screensaver_phase
     }
 
-    pub fn set_screensaver_phase(&mut self, phase: crate::screensaver::ScreensaverPhase) {
+    /// Read-only Screensaver Buddy roaming & biome-poof state machine (`#404`).
+    #[must_use]
+    pub const fn screensaver_roam(&self) -> &crate::screensaver_roam::ScreensaverRoamState {
+        &self.screensaver_roam
+    }
+
+    /// Requested low-power Fun ambient pacing for Screensaver roaming (`20 Hz`) or poof/hop
+    /// bursts (`60 Hz`), or `None` when Buddy is dormant in the habitat (`#404`).
+    #[must_use]
+    pub fn screensaver_roam_pacing(&self, now_ms: u64) -> Option<crate::frame_pacing::FunAmbientState> {
+        if self.effective_display_mode() != DisplayMode::Fun
+            || !self.buddy_enabled
+            || self.habitat_has_shm_quad
+            || self.reduce_motion()
+        {
+            return None;
+        }
+        self.screensaver_roam.pacing_state(now_ms)
+    }
+
+    /// Updates Screensaver lifecycle phase at explicit monotonic `now_ms` and triggers immediate
+    /// entry/exit biome poof transitions without blocking input (`0ms`).
+    pub fn sync_screensaver_phase_at(
+        &mut self,
+        phase: crate::screensaver::ScreensaverPhase,
+        now_ms: u64,
+    ) -> bool {
         self.screensaver_phase = phase;
+        self.last_shell_now_ms = self.last_shell_now_ms.max(now_ms);
+        let is_fun = self.effective_display_mode() == DisplayMode::Fun;
+        let reduce = self.reduce_motion();
+        let roam_allowed = is_fun && self.buddy_enabled && !self.habitat_has_shm_quad && !reduce;
+        if !roam_allowed {
+            let reset = self.screensaver_roam.reset_dormant();
+            if reset {
+                self.anim_dirty = true;
+            }
+            return reset;
+        }
+        if phase != crate::screensaver::ScreensaverPhase::Active && !self.screensaver_roam.is_active()
+        {
+            return false;
+        }
+        let layout = self.build_screensaver_roam_layout(
+            self.last_viewport.0,
+            self.last_viewport.1,
+            &self.last_hit_rects,
+            now_ms,
+        );
+        let poof_ms = biome_art::biome_poof_duration_ms(&self.fun_biome_id);
+        let changed = self.screensaver_roam.sync_phase(
+            phase,
+            poof_ms,
+            crate::screensaver_roam::RoamTickCtx {
+                is_fun,
+                buddy_enabled: self.buddy_enabled && !self.habitat_has_shm_quad,
+                reduce_motion: reduce,
+                now_ms,
+                anim_seed: self.anim_boot_seed,
+                layout: &layout,
+            },
+        );
+        if changed {
+            self.anim_dirty = true;
+        }
+        changed
+    }
+
+    /// Advances only Screensaver roaming & poof state at `now_ms` (zero allocations / zero
+    /// `RwLock` reads when Boring, `Reduce Motion`, or dormant and inactive).
+    pub fn tick_screensaver_roam(&mut self, now_ms: u64) -> bool {
+        let viewport = self.last_viewport;
+        let hit_rects = std::mem::take(&mut self.last_hit_rects);
+        let active = self.sync_and_tick_screensaver_roam(viewport, &hit_rects, now_ms, &self.fun_biome_id.clone());
+        self.last_hit_rects = hit_rects;
+        active
+    }
+
+    fn sync_and_tick_screensaver_roam(
+        &mut self,
+        viewport: (u32, u32),
+        hit_rects: &[LayoutRect],
+        now_ms: u64,
+        biome_id: &str,
+    ) -> bool {
+        let is_fun = self.effective_display_mode() == DisplayMode::Fun;
+        let reduce = self.reduce_motion();
+        let roam_allowed = is_fun && self.buddy_enabled && !self.habitat_has_shm_quad && !reduce;
+        if !roam_allowed {
+            if self.screensaver_roam.reset_dormant() {
+                self.anim_dirty = true;
+            }
+            return false;
+        }
+        if self.screensaver_phase != crate::screensaver::ScreensaverPhase::Active
+            && !self.screensaver_roam.is_active()
+        {
+            return false;
+        }
+        let layout = self.build_screensaver_roam_layout(viewport.0, viewport.1, hit_rects, now_ms);
+        let poof_ms = biome_art::biome_poof_duration_ms(biome_id);
+        let ctx = crate::screensaver_roam::RoamTickCtx {
+            is_fun,
+            buddy_enabled: true,
+            reduce_motion: false,
+            now_ms,
+            anim_seed: self.anim_boot_seed,
+            layout: &layout,
+        };
+        let sync_changed = self
+            .screensaver_roam
+            .sync_phase(self.screensaver_phase, poof_ms, ctx);
+        let was_active = self.screensaver_roam.is_active();
+        let tick_active = self.screensaver_roam.tick(ctx);
+        if sync_changed || (was_active && !tick_active) {
+            self.anim_dirty = true;
+        }
+        tick_active
+    }
+
+    fn build_screensaver_roam_layout(
+        &self,
+        logical_width: u32,
+        logical_height: u32,
+        hit_rects: &[LayoutRect],
+        now_ms: u64,
+    ) -> crate::screensaver_roam::RoamLayoutSnapshot {
+        use crate::left_rail::HABITAT_STAGE_MIN_X;
+        use crate::screensaver_roam::{
+            RoamLayoutSnapshot, RoamLedge, RoamLedgeKind, SessionCardAnchor,
+            STREAMING_OUTPUT_COOLDOWN_MS,
+        };
+        use crate::terminal_pane::telemetry_frame_rect;
+
+        let vw = f64::from(logical_width.max(320));
+        let vh = f64::from(logical_height.max(240));
+        let layout = compute_v16_layout(logical_width, logical_height, self.right_panel.is_open);
+        let [tx, ty, tw, th] = layout.top_bar;
+        let [lx, ly, lw, _lh] = layout.left_rail;
+        let [cx, cy, cw, ch] = layout.terminal;
+        let top_bar = Rect::new(tx, ty, tw, th);
+        let term_pane = Rect::new(cx, cy, cw, ch);
+        let main_term = main_frame_rect(term_pane);
+        let tele_bar = telemetry_frame_rect(term_pane);
+
+        let pad = 10.0;
+        let inner_w = (lw - pad * 2.0).max(32.0);
+        let stage_rect = Rect::new(lx + pad, ly + pad, inner_w, STATUS_STRIP_HEIGHT);
+        let max_local_x = (stage_rect.width - 62.0).max(HABITAT_STAGE_MIN_X);
+        let clamped_x = self
+            .left_rail
+            .habitat()
+            .x
+            .clamp(HABITAT_STAGE_MIN_X, max_local_x)
+            .min((stage_rect.width - 40.0).max(0.0));
+        let habitat_buddy_pos = (
+            stage_rect.x + clamped_x,
+            stage_rect.bottom() - 14.0 - 40.0 + self.left_rail.habitat().hop_y,
+        );
+
+        let mut ledges = Vec::with_capacity(8);
+        ledges.push(RoamLedge {
+            kind: RoamLedgeKind::TopBar,
+            x_min: top_bar.x + 12.0,
+            x_max: (top_bar.right() - 12.0).max(top_bar.x + 52.0),
+            surface_y: top_bar.bottom(),
+        });
+        ledges.push(RoamLedge {
+            kind: RoamLedgeKind::PanelDivider,
+            x_min: main_term.x + 8.0,
+            x_max: (main_term.right() - 8.0).max(main_term.x + 48.0),
+            surface_y: main_term.y,
+        });
+        if tele_bar.width > 48.0 && tele_bar.height > 0.0 {
+            ledges.push(RoamLedge {
+                kind: RoamLedgeKind::BottomBar,
+                x_min: tele_bar.x + 8.0,
+                x_max: (tele_bar.right() - 8.0).max(tele_bar.x + 48.0),
+                surface_y: tele_bar.y,
+            });
+        }
+
+        let mut busy_alert_cards = Vec::new();
+        let mut right_panel_cards = Vec::new();
+        for rect in hit_rects {
+            if let Some(sid) = rect.id.strip_prefix("session_tile_") {
+                let r = Rect::new(rect.x, rect.y, rect.width, rect.height);
+                if r.width >= 48.0 {
+                    ledges.push(RoamLedge {
+                        kind: RoamLedgeKind::SessionCard,
+                        x_min: r.x + 4.0,
+                        x_max: (r.right() - 4.0).max(r.x + 44.0),
+                        surface_y: r.y,
+                    });
+                }
+                if let Some(sess) = self.left_rail.sessions().iter().find(|s| s.id == sid) {
+                    let is_alert = matches!(
+                        sess.status,
+                        SessionStatus::NeedsAttention | SessionStatus::Error
+                    ) || sess.is_disconnected();
+                    let is_busy = matches!(
+                        sess.status,
+                        SessionStatus::Running | SessionStatus::Thinking
+                    );
+                    if is_alert || is_busy {
+                        busy_alert_cards.push(SessionCardAnchor { rect: r, is_alert });
+                    }
+                }
+            } else if self.right_panel.is_open
+                && rect.kind.as_deref() == Some("panel_item")
+                && rect.width >= 40.0
+                && rect.height >= 20.0
+            {
+                right_panel_cards.push(Rect::new(rect.x, rect.y, rect.width, rect.height));
+            }
+        }
+        if self.right_panel.is_open && right_panel_cards.is_empty() {
+            if let Some([rx, ry, rw, rh]) = layout.right_panel {
+                right_panel_cards.push(Rect::new(rx + 8.0, ry + 72.0, (rw - 16.0).max(40.0), (rh * 0.25).clamp(48.0, 120.0)));
+            }
+        }
+
+        let grid_rect = self.terminal.grid_content_rect(term_pane);
+        let terminal_viewport = (grid_rect.width > 40.0 && grid_rect.height > 40.0).then_some(grid_rect);
+        let terminal_cursor = self.terminal.cursor_viewport_rect(term_pane);
+        let terminal_line_height = self.terminal.cell_metrics().line_height.max(12.0);
+        let terminal_streaming_active = self
+            .last_pty_output_ms
+            .is_some_and(|ts| now_ms.saturating_sub(ts) < STREAMING_OUTPUT_COOLDOWN_MS);
+
+        RoamLayoutSnapshot {
+            viewport_w: vw,
+            viewport_h: vh,
+            habitat_buddy_pos,
+            ledges,
+            busy_alert_cards,
+            terminal_viewport,
+            terminal_cursor,
+            terminal_line_height,
+            terminal_streaming_active,
+            right_panel_cards,
+        }
     }
 
     #[must_use]
@@ -10654,9 +10912,11 @@ impl BoringShell {
 
         // Layer 2 (`Z_CHROME_ORNAMENT`): Habitat slot + Fun-mode biome frame ornaments.
         let buddy_gear = self.mux_buddy_gear();
+        let mut habitat_has_shm_quad = false;
         if self.buddy_enabled {
             if let Some(mut desc) = self.habitat_slot.sync_frame(now_ms, theme.mode)? {
                 let has_shm_quad = desc.quads.iter().any(|q| q.kind == "shm_quad");
+                habitat_has_shm_quad = has_shm_quad;
                 if !has_shm_quad {
                     // Ambient Fun mode (no active SHM minigame): sync `buddy_ambient_sprite`
                     // directly with `left_rail.rs`'s live roaming, hopping, flipping,
@@ -10752,6 +11012,7 @@ impl BoringShell {
                 }
             }
         }
+        self.habitat_has_shm_quad = habitat_has_shm_quad;
         if is_fun {
             let layout =
                 compute_v16_layout(logical_width, logical_height, self.right_panel.is_open);
@@ -10774,6 +11035,53 @@ impl BoringShell {
                 now_ms,
                 reduce,
             );
+
+            let _ = self.sync_and_tick_screensaver_roam(
+                (logical_width, logical_height),
+                &hit_rects,
+                now_ms,
+                &theme.palette_id,
+            );
+            if self.screensaver_roam.is_active() {
+                if self.screensaver_roam.hides_habitat_buddy(now_ms) {
+                    scene.sprites.retain(|s| {
+                        s.id != "habitat_buddy_sprite"
+                            && !s.id.starts_with("habitat_buddy_sprite_")
+                            && s.id != "buddy_ambient_sprite"
+                    });
+                    scene.quads.retain(|q| {
+                        q.id != "habitat_buddy_shadow"
+                            && q.id != "buddy_ambient_sprite"
+                            && !q.id.starts_with("habitat_buddy_")
+                    });
+                    scene
+                        .glows
+                        .retain(|g| g.id != "habitat_buddy_sprite_rim_glow");
+                }
+                let hab = self.left_rail.habitat();
+                self.screensaver_roam.append_overlay_scene(
+                    &mut scene,
+                    &crate::screensaver_roam::RoamRenderParams {
+                        display_mode: theme.mode,
+                        buddy_enabled: self.buddy_enabled && !habitat_has_shm_quad,
+                        reduce_motion: reduce,
+                        now_ms,
+                        biome_id: &theme.palette_id,
+                        buddy_id: hab.helper_buddy_id(),
+                        hat: hab.effective_hat_with_gear(&theme.palette_id, buddy_gear),
+                        accessory: hab.accessory,
+                        fallback_poof_colors: [
+                            theme.tokens.accent,
+                            theme.tokens.accent_2,
+                            theme.tokens.text,
+                            theme.tokens.border_hi,
+                        ],
+                        buddy_catalog: &self.buddy_catalog,
+                    },
+                );
+            }
+        } else {
+            let _ = self.screensaver_roam.reset_dormant();
         }
 
         // Layer 3 (`Z_POPOVER` / `Z_MODAL_SCRIM` / `Z_MODAL` / `Z_MODAL_ORNAMENT`):

@@ -13,8 +13,8 @@ use std::sync::{Arc, OnceLock, RwLock};
 use owo_packs::{
     BackdropCreatureKind, BackdropLayersSpec, BackdropParticlesSpec, BandAxis, BiomeOrnaments,
     BiomePack, DeleteFx, FrameTextureKind, FrameTextureSpec, GlowPulseMode, HabitatDioramaSpec,
-    HabitatExtraSpec, HallwaySconcesSpec, HorizontalAnchor, OrnamentAnchor, OrnamentGlowSpec,
-    OrnamentPlacement, OrnamentSpec, OrnamentTarget, SpanXMode, VisualSlot,
+    HabitatExtraSpec, HabitatPoofStyle, HallwaySconcesSpec, HorizontalAnchor, OrnamentAnchor,
+    OrnamentGlowSpec, OrnamentPlacement, OrnamentSpec, OrnamentTarget, SpanXMode, VisualSlot,
 };
 
 use crate::anim::{derive_anim_seed, splitmix64, OrganicAnim, SeededAnimation};
@@ -3181,5 +3181,496 @@ pub fn build_delete_fx_overlay(
         border_override,
         shake_dx,
         shake_dy,
+    }
+}
+
+/// Default biome-dictated Screensaver poof duration in milliseconds (`#404`).
+pub const DEFAULT_POOF_DURATION_MS: u64 = 320;
+
+/// Returns the loaded biome's declared `rooms.habitat_diorama.poof.duration_ms`,
+/// falling back to [`DEFAULT_POOF_DURATION_MS`] (`320ms`) when omitted or unloaded.
+#[must_use]
+pub fn biome_poof_duration_ms(biome_id: &str) -> u64 {
+    get_biome(biome_id)
+        .and_then(|b| b.habitat_diorama.as_ref().and_then(|d| d.poof.as_ref()).and_then(|p| p.duration_ms))
+        .map_or(DEFAULT_POOF_DURATION_MS, |ms| ms.clamp(160, 600))
+}
+
+/// Returns the loaded biome's declared `rooms.habitat_diorama.poof.style`,
+/// falling back to [`HabitatPoofStyle::Puff`] for custom packs omitting `poof`.
+#[must_use]
+pub fn biome_poof_style(biome_id: &str) -> HabitatPoofStyle {
+    get_biome(biome_id)
+        .and_then(|b| b.habitat_diorama.as_ref().and_then(|d| d.poof.as_ref()).map(|p| p.style))
+        .unwrap_or(HabitatPoofStyle::Puff)
+}
+
+fn poof_alpha(color: ColorRgba, alpha_scale: f64) -> ColorRgba {
+    let scaled = (f64::from(color.a) * alpha_scale.clamp(0.0, 1.0)).round() as u8;
+    ColorRgba::rgba(color.r, color.g, color.b, scaled)
+}
+
+/// Parameters for [`append_screensaver_poof_fx`] (`#404`).
+#[derive(Debug, Clone, Copy)]
+pub struct PoofFxParams<'a> {
+    pub biome_id: &'a str,
+    pub id_prefix: &'a str,
+    pub center: (f64, f64),
+    pub progress: f64,
+    pub fallback_colors: [ColorRgba; 4],
+    pub z_layer: u8,
+}
+
+/// Renders a biome-dictated crisp pixel poof burst at `params.center` (`progress` in `0.0..=1.0`,
+/// `z_layer` non-interactive visual overlay, zero `hit_rects`, zero hardcoded biome IDs; `#404`).
+///
+/// Honors Figma `bf6tRtZXkCbFK4kNMfH9gc` (`5:61` crisp square pixel geometry, zero `50%` circles).
+/// Falls back cleanly to a palette-tinted [`HabitatPoofStyle::Puff`] burst when a custom pack
+/// omits `rooms.habitat_diorama.poof`.
+pub fn append_screensaver_poof_fx(scene: &mut RenderScene, params: PoofFxParams<'_>) {
+    let PoofFxParams {
+        biome_id,
+        id_prefix,
+        center,
+        progress,
+        fallback_colors,
+        z_layer,
+    } = params;
+    if !progress.is_finite()
+        || !center.0.is_finite()
+        || !center.1.is_finite()
+        || !(0.0..=1.0).contains(&progress)
+    {
+        return;
+    }
+
+    let biome = get_biome(biome_id);
+    let poof_spec = biome
+        .as_ref()
+        .and_then(|b| b.habitat_diorama.as_ref())
+        .and_then(|d| d.poof.as_ref());
+    let style = poof_spec.map_or(HabitatPoofStyle::Puff, |p| p.style);
+
+    let mut colors: Vec<ColorRgba> = poof_spec
+        .map(|p| {
+            p.colors
+                .iter()
+                .filter_map(|c| parse_pack_color(c).ok())
+                .collect()
+        })
+        .unwrap_or_default();
+    if colors.len() < 2 {
+        colors = fallback_colors.to_vec();
+    }
+    let pick_color = |idx: usize| -> ColorRgba { colors[idx % colors.len()] };
+
+    let ease_out = 1.0 - (1.0 - progress).powi(2);
+    let fade = if progress < 0.2 {
+        (progress / 0.2).clamp(0.25, 1.0)
+    } else {
+        (1.0 - (progress - 0.2) / 0.8).clamp(0.0, 1.0)
+    };
+    let (cx, cy) = center;
+
+    let c0 = pick_color(0);
+    let c1 = pick_color(1);
+    let glow_radius = 10.0 + ease_out * 28.0;
+    let core_alpha = (135.0 * fade).round() as u8;
+    let mid_alpha = (54.0 * fade).round() as u8;
+    if core_alpha > 0 {
+        scene.push_glow(SceneGlow::new(
+            format!("{id_prefix}_glow"),
+            cx,
+            cy,
+            glow_radius,
+            [
+                ColorRgba::rgba(c0.r, c0.g, c0.b, core_alpha),
+                ColorRgba::rgba(c1.r, c1.g, c1.b, mid_alpha),
+                ColorRgba::rgba(c1.r, c1.g, c1.b, 0),
+            ],
+            z_layer,
+        ));
+    }
+
+    if let (Some(b), Some(spec)) = (biome.as_ref(), poof_spec) {
+        if let Some(frames) = spec.frames.as_ref().filter(|f| !f.is_empty()) {
+            let idx = ((progress * (frames.len() as f64)).floor() as usize).min(frames.len() - 1);
+            if let Some(spr) = b.sprites.get(&frames[idx]) {
+                let draw_w = 48.0;
+                let draw_h = 48.0;
+                scene.push_sprite(
+                    SceneSprite::new(
+                        format!("{id_prefix}_frame"),
+                        Rect::new(
+                            (cx - draw_w * 0.5).round(),
+                            (cy - draw_h * 0.5).round(),
+                            draw_w,
+                            draw_h,
+                        ),
+                        spr.width,
+                        spr.height,
+                        Arc::clone(&spr.rgba),
+                    )
+                    .with_z_layer(z_layer),
+                );
+            }
+        }
+    }
+
+    let seed = derive_anim_seed(scene.anim_seed, id_prefix);
+    let push_px = |scene: &mut RenderScene, id: String, x: f64, y: f64, w: f64, h: f64, fill: ColorRgba, border: Option<ColorRgba>| {
+        if fill.a == 0 && border.is_none_or(|b| b.a == 0) {
+            return;
+        }
+        let mut q = SceneQuad::new(id, "decoration", x.round(), y.round(), w, h, fill)
+            .with_z_layer(z_layer);
+        if let Some(bc) = border {
+            q = q.with_border(bc, 1.0);
+        }
+        scene.push_quad(q);
+    };
+
+    match style {
+        HabitatPoofStyle::Embers => {
+            for i in 0..12usize {
+                let h = splitmix64(seed ^ (i as u64).wrapping_mul(0x9E37_79B9));
+                let angle = ((i as f64) / 12.0) * TAU + ((h & 0xFF) as f64 / 255.0 - 0.5) * 0.35;
+                let dist = (8.0 + ((h >> 8) & 0x1F) as f64) * ease_out;
+                let rise = progress * (14.0 + ((h >> 16) & 0xF) as f64);
+                let px = cx + angle.cos() * dist;
+                let py = cy + angle.sin() * dist * 0.65 - rise;
+                let size = if i % 3 == 0 { 5.0 } else { 3.0 };
+                push_px(
+                    scene,
+                    format!("{id_prefix}_p_{i}"),
+                    px - size * 0.5,
+                    py - size * 0.5,
+                    size,
+                    size,
+                    poof_alpha(pick_color(i), fade),
+                    None,
+                );
+            }
+        }
+        HabitatPoofStyle::Petals => {
+            for i in 0..12usize {
+                let h = splitmix64(seed ^ (i as u64).wrapping_mul(0x517C_C1B7));
+                let angle = ((i as f64) / 12.0) * TAU;
+                let spread = (12.0 + ((h & 0x1F) as f64) * 0.8) * ease_out;
+                let sway = (progress * TAU + (i as f64)).sin() * 5.0;
+                let drift_y = progress * 8.0;
+                let px = cx + angle.cos() * spread + sway;
+                let py = cy + angle.sin() * spread * 0.75 + drift_y;
+                let (w, h_px) = if i % 2 == 0 { (4.0, 2.0) } else { (3.0, 3.0) };
+                push_px(
+                    scene,
+                    format!("{id_prefix}_p_{i}"),
+                    px - w * 0.5,
+                    py - h_px * 0.5,
+                    w,
+                    h_px,
+                    poof_alpha(pick_color(i), fade),
+                    None,
+                );
+            }
+        }
+        HabitatPoofStyle::Glitch => {
+            let step = (progress * 6.0).floor() as u64;
+            for i in 0..10usize {
+                let h = splitmix64(seed ^ (i as u64).wrapping_mul(0x2545_F491) ^ step);
+                let dir = if i % 2 == 0 { 1.0 } else { -1.0 };
+                let dx = dir * (4.0 + ((h & 0x1F) as f64) * 0.9) * ease_out;
+                let dy = ((i as f64) - 4.5) * 4.5;
+                let w = 6.0 + ((h >> 8) & 0x07) as f64 * 2.0;
+                let h_px = if i % 3 == 0 { 3.0 } else { 2.0 };
+                push_px(
+                    scene,
+                    format!("{id_prefix}_p_{i}"),
+                    cx + dx - w * 0.5,
+                    cy + dy,
+                    w,
+                    h_px,
+                    poof_alpha(pick_color(i), fade),
+                    None,
+                );
+            }
+        }
+        HabitatPoofStyle::Bubbles => {
+            for i in 0..10usize {
+                let h = splitmix64(seed ^ (i as u64).wrapping_mul(0x632B_E59B));
+                let spread_x = (((i as f64) / 9.0) - 0.5) * 44.0 * ease_out
+                    + (progress * 8.0 + i as f64).sin() * 3.0;
+                let rise = progress * (18.0 + ((h & 0xF) as f64) * 1.4);
+                let size = if i % 3 == 0 { 6.0 } else { 4.0 };
+                let fill = poof_alpha(pick_color(i), fade * 0.35);
+                let border = poof_alpha(pick_color(i + 1), fade);
+                push_px(
+                    scene,
+                    format!("{id_prefix}_p_{i}"),
+                    cx + spread_x - size * 0.5,
+                    cy + ((h >> 8) & 0xF) as f64 - 8.0 - rise,
+                    size,
+                    size,
+                    fill,
+                    Some(border),
+                );
+            }
+        }
+        HabitatPoofStyle::Starlight => {
+            for i in 0..8usize {
+                let angle = ((i as f64) / 8.0) * TAU + 0.25;
+                let dist = (10.0 + (i % 2) as f64 * 8.0) * ease_out + progress * 14.0;
+                let px = cx + angle.cos() * dist;
+                let py = cy + angle.sin() * dist;
+                let col = poof_alpha(pick_color(i), fade);
+                push_px(scene, format!("{id_prefix}_p_{i}_h"), px - 3.0, py - 1.0, 6.0, 2.0, col, None);
+                push_px(scene, format!("{id_prefix}_p_{i}_v"), px - 1.0, py - 3.0, 2.0, 6.0, col, None);
+            }
+        }
+        HabitatPoofStyle::Snowflakes => {
+            for i in 0..10usize {
+                let angle = ((i as f64) / 10.0) * TAU;
+                let dist = (10.0 + ((i % 3) as f64) * 7.0) * ease_out;
+                let px = cx + angle.cos() * dist;
+                let py = cy + angle.sin() * dist * 0.8 + progress * 6.0;
+                let col = poof_alpha(pick_color(i), fade);
+                if i % 2 == 0 {
+                    push_px(scene, format!("{id_prefix}_p_{i}_h"), px - 2.0, py - 1.0, 4.0, 2.0, col, None);
+                    push_px(scene, format!("{id_prefix}_p_{i}_v"), px - 1.0, py - 2.0, 2.0, 4.0, col, None);
+                } else {
+                    push_px(scene, format!("{id_prefix}_p_{i}"), px - 1.5, py - 1.5, 3.0, 3.0, col, None);
+                }
+            }
+        }
+        HabitatPoofStyle::Ectoplasm => {
+            for i in 0..10usize {
+                let angle = ((i as f64) / 10.0) * TAU + progress * 1.4;
+                let dist = (8.0 + ((i % 3) as f64) * 7.0) * ease_out;
+                let px = cx + angle.cos() * dist;
+                let py = cy + angle.sin() * dist * 0.75 - progress * 8.0;
+                let size = if i % 2 == 0 { 5.0 } else { 3.0 };
+                push_px(
+                    scene,
+                    format!("{id_prefix}_p_{i}"),
+                    px - size * 0.5,
+                    py - size * 0.5,
+                    size,
+                    size,
+                    poof_alpha(pick_color(i), fade),
+                    None,
+                );
+            }
+        }
+        HabitatPoofStyle::Sparks => {
+            for i in 0..12usize {
+                let h = splitmix64(seed ^ (i as u64).wrapping_mul(0x94D0_49BB));
+                let angle = ((i as f64) / 12.0) * TAU + 0.15;
+                let speed = 14.0 + ((h & 0x0F) as f64);
+                let px = cx + angle.cos() * speed * ease_out;
+                let py = cy + angle.sin() * speed * ease_out + progress * progress * 9.0;
+                let (w, h_px) = if i % 3 == 0 { (4.0, 2.0) } else { (3.0, 3.0) };
+                push_px(
+                    scene,
+                    format!("{id_prefix}_p_{i}"),
+                    px - w * 0.5,
+                    py - h_px * 0.5,
+                    w,
+                    h_px,
+                    poof_alpha(pick_color(i), fade),
+                    None,
+                );
+            }
+        }
+        HabitatPoofStyle::Spores => {
+            for i in 0..12usize {
+                let angle = ((i as f64) / 12.0) * TAU + progress * 1.1;
+                let dist = (7.0 + ((i % 4) as f64) * 5.5) * ease_out;
+                let pulse = 0.65 + 0.35 * (progress * TAU * 2.0 + i as f64).sin().abs();
+                let px = cx + angle.cos() * dist;
+                let py = cy + angle.sin() * dist * 0.85 - progress * 5.0;
+                let size = if i % 3 == 0 { 4.0 } else { 3.0 };
+                push_px(
+                    scene,
+                    format!("{id_prefix}_p_{i}"),
+                    px - size * 0.5,
+                    py - size * 0.5,
+                    size,
+                    size,
+                    poof_alpha(pick_color(i), fade * pulse),
+                    None,
+                );
+            }
+        }
+        HabitatPoofStyle::Fireworks => {
+            for i in 0..8usize {
+                let angle = ((i as f64) / 8.0) * TAU;
+                let outer = 28.0 * ease_out;
+                let inner = 14.0 * ease_out;
+                let drop = progress * progress * 7.0;
+                let ox = cx + angle.cos() * outer;
+                let oy = cy + angle.sin() * outer + drop;
+                let ix = cx + angle.cos() * inner;
+                let iy = cy + angle.sin() * inner + drop * 0.5;
+                push_px(
+                    scene,
+                    format!("{id_prefix}_p_{i}_o"),
+                    ox - 2.0,
+                    oy - 2.0,
+                    4.0,
+                    4.0,
+                    poof_alpha(pick_color(i), fade),
+                    None,
+                );
+                push_px(
+                    scene,
+                    format!("{id_prefix}_p_{i}_i"),
+                    ix - 1.5,
+                    iy - 1.5,
+                    3.0,
+                    3.0,
+                    poof_alpha(pick_color(i + 2), fade * 0.85),
+                    None,
+                );
+            }
+        }
+        HabitatPoofStyle::Puff => {
+            for i in 0..10usize {
+                let angle = ((i as f64) / 10.0) * TAU;
+                let dist = (9.0 + ((i % 2) as f64) * 7.0) * ease_out;
+                let size = (5.0 - progress * 2.0).max(2.0).round();
+                let px = cx + angle.cos() * dist;
+                let py = cy + angle.sin() * dist * 0.85;
+                push_px(
+                    scene,
+                    format!("{id_prefix}_p_{i}"),
+                    px - size * 0.5,
+                    py - size * 0.5,
+                    size,
+                    size,
+                    poof_alpha(pick_color(i), fade),
+                    None,
+                );
+            }
+        }
+    }
+
+    // Optional pack-provided accent sprite (`rooms.habitat_diorama.poof.asset`), honored across
+    // all poof styles (e.g. fluttering bats in Halloween or custom star sprites in Starlight).
+    if let (Some(b), Some(asset)) = (
+        biome.as_ref(),
+        poof_spec.and_then(|p| p.asset.as_deref()),
+    ) {
+        if let Some(spr) = b.sprites.get(asset) {
+            let max_dim = f64::from(spr.width.max(spr.height).max(1));
+            let scale = (18.0 / max_dim).min(2.0);
+            let draw_w = (f64::from(spr.width) * scale).clamp(6.0, 24.0).round();
+            let draw_h = (f64::from(spr.height) * scale).clamp(6.0, 24.0).round();
+            for ai in 0..3usize {
+                let sign = match ai {
+                    0 => -1.0,
+                    1 => 0.25,
+                    _ => 1.0,
+                };
+                let ax = cx + sign * (10.0 + ease_out * 22.0) - draw_w * 0.5;
+                let ay = cy - draw_h * 0.5 - ease_out * (14.0 + (ai as f64) * 5.0)
+                    + ((progress * 10.0 + ai as f64).sin() * 2.0);
+                scene.push_sprite(
+                    SceneSprite::new(
+                        format!("{id_prefix}_asset_{ai}"),
+                        Rect::new(ax.round(), ay.round(), draw_w, draw_h),
+                        spr.width,
+                        spr.height,
+                        Arc::clone(&spr.rgba),
+                    )
+                    .with_flip_x(sign < 0.0)
+                    .with_z_layer(z_layer),
+                );
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod poof_tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn poof_frames_and_asset_render_for_any_style() -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = std::env::temp_dir().join(format!("owo-poof-test-{}", std::process::id()));
+        let assets_dir = tmp.join("assets");
+        fs::create_dir_all(&assets_dir)?;
+        let png = owo_packs::encode_rgba_png(8, 8, &vec![255u8; 8 * 8 * 4])?;
+        for name in ["ground.png", "la.png", "lb.png", "ra.png", "rb.png", "f0.png", "star.png"] {
+            fs::write(assets_dir.join(name), &png)?;
+        }
+        let manifest_json = r##"{
+            "schema": "owo.biome-pack.v2",
+            "id": "unit-star-poof",
+            "name": "Unit Star Poof",
+            "mode": "pixel",
+            "palette": {
+                "bg": "#0b1020", "surface": "#121a30", "chrome": "#192440",
+                "border": "#334770", "accent": "#38bdf8", "glow": "#38bdf878",
+                "text": "#f1f5f9", "muted": "#94a3b8"
+            },
+            "rooms": {
+                "habitat_diorama": {
+                    "sky_stops": ["#060a14", "#0b1326", "#111d36"],
+                    "ground_asset": "assets/ground.png",
+                    "prop_left_frames": ["assets/la.png", "assets/lb.png"],
+                    "prop_right_frames": ["assets/ra.png", "assets/rb.png"],
+                    "accent_color": "#38bdf8",
+                    "sub_color": "#818cf8",
+                    "poof": {
+                        "style": "starlight",
+                        "colors": ["#38bdf8", "#e0f2fe"],
+                        "duration_ms": 300,
+                        "frames": ["assets/f0.png"],
+                        "asset": "assets/star.png"
+                    }
+                }
+            }
+        }"##;
+        fs::write(tmp.join("biome.json"), manifest_json)?;
+        let validated = owo_packs::validate_pack(&tmp, true)?;
+        let owo_packs::PackManifest::Biome(biome) = validated.manifest else {
+            let _ = fs::remove_dir_all(&tmp);
+            return Err("expected biome manifest".into());
+        };
+        let desc = crate::pack_loader::biome_pack_to_descriptor(&biome)
+            .map_err(|e| format!("descriptor failed: {e}"))?;
+        register_runtime_biome(&tmp, &biome, desc)?;
+        let _ = fs::remove_dir_all(&tmp);
+
+        let mut scene = RenderScene::new(
+            1_440,
+            900,
+            1.0,
+            ColorRgba::rgb(0, 0, 0),
+            "pixel-biome",
+            DisplayMode::Fun,
+        );
+        append_screensaver_poof_fx(
+            &mut scene,
+            PoofFxParams {
+                biome_id: "unit-star-poof",
+                id_prefix: "test_poof",
+                center: (200.0, 200.0),
+                progress: 0.4,
+                fallback_colors: [ColorRgba::rgb(255, 255, 255); 4],
+                z_layer: 25,
+            },
+        );
+        assert!(scene.sprites.iter().any(|s| s.id == "test_poof_frame"));
+        assert_eq!(
+            scene
+                .sprites
+                .iter()
+                .filter(|s| s.id.starts_with("test_poof_asset_"))
+                .count(),
+            3
+        );
+        Ok(())
     }
 }

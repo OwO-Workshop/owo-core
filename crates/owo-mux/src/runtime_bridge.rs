@@ -1015,14 +1015,16 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         );
         let changed = self.caffeine.refresh();
         self.shell.top_bar_mut().display_awake_active = self.caffeine.display_active();
-        self.shell.set_screensaver_phase(self.screensaver.phase());
+        let roam_changed = self
+            .shell
+            .sync_screensaver_phase_at(self.screensaver.phase(), self.clock.now_ms());
         self.shell
             .settings_mut()
             .show_caffeine(self.caffeine.mode, self.caffeine.description());
         self.shell
             .settings_mut()
             .show_screensaver_power_description(self.caffeine.display_description());
-        changed
+        changed || roam_changed
     }
 
     /// Read-only Screensaver state seam for `#404` Buddy roaming, biome poof FX, and tests.
@@ -1059,16 +1061,22 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         let now_ms = self.clock.now_ms();
         let cfg = self.shell.settings().screensaver_config();
         self.screensaver.set_config(cfg);
-        self.screensaver.start(now_ms, trigger);
-        let _ = self.refresh_caffeine();
+        let phase_changed = self.screensaver.start(now_ms, trigger);
+        let refreshed = self.refresh_caffeine();
+        if phase_changed || refreshed {
+            self.notify_host_wake();
+        }
         self.screensaver_status()
     }
 
     /// Stops Screensaver, resets the idle timer, and releases `PreventUserIdleDisplaySleep`.
     pub fn stop_screensaver(&mut self, reason: ScreensaverStopReason) -> Value {
         let now_ms = self.clock.now_ms();
-        self.screensaver.stop(now_ms, reason);
-        let _ = self.refresh_caffeine();
+        let phase_changed = self.screensaver.stop(now_ms, reason);
+        let refreshed = self.refresh_caffeine();
+        if phase_changed || refreshed {
+            self.notify_host_wake();
+        }
         self.screensaver_status()
     }
 
@@ -1121,7 +1129,9 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         } else {
             self.screensaver.tick(now_ms)
         };
-        self.shell.set_screensaver_phase(self.screensaver.phase());
+        let _ = self
+            .shell
+            .sync_screensaver_phase_at(self.screensaver.phase(), now_ms);
         let policy_changed = self.caffeine.display_policy_differs(
             self.screensaver.display_assertion_desired(),
             self.screensaver.config.power_mode,
@@ -2138,6 +2148,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         let prev_cwd = self.shell.active_session_cwd().to_path_buf();
         let bg = std::mem::take(&mut self.pending_background_terminal_bytes);
         let was_attached = self.shell.terminal().is_attached();
+        let prev_active_gen = self.shell.terminal().screen().generation();
         match self.shell.poll_active_terminal() {
             Ok(bytes) => {
                 if self.shell.terminal().is_attached() != was_attached {
@@ -2150,6 +2161,10 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                     self.pending_session_status_dirty = true;
                 }
                 let _ = self.sync_live_session_statuses(bytes);
+                if self.shell.terminal().screen().generation() != prev_active_gen {
+                    let now_ms = self.clock.now_ms();
+                    self.shell.record_pty_output_activity(now_ms);
+                }
                 Ok(bytes.saturating_add(bg))
             }
             Err(err) => {
@@ -5063,6 +5078,14 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                 }
                 _ => false,
             };
+            if changed {
+                let _ = self
+                    .shell
+                    .sync_screensaver_phase_at(self.screensaver.phase(), sim_now);
+            }
+            if matches!(ev, owo_ctl::InjectEvent::AdvanceMs { .. }) {
+                let _ = self.shell.tick_screensaver_roam(sim_now);
+            }
             screensaver_changed |= changed;
         }
         if screensaver_changed {

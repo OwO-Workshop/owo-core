@@ -23,6 +23,7 @@ pub mod render_target;
 pub mod right_panel;
 pub mod runtime_bridge;
 pub mod screensaver;
+pub mod screensaver_roam;
 pub use owo_ctl::session_presets;
 pub mod settings_view;
 pub mod shell;
