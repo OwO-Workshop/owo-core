@@ -1015,7 +1015,9 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         );
         let changed = self.caffeine.refresh();
         self.shell.top_bar_mut().display_awake_active = self.caffeine.display_active();
-        self.shell.set_screensaver_phase(self.screensaver.phase());
+        let _ = self
+            .shell
+            .sync_screensaver_phase_at(self.screensaver.phase(), self.clock.now_ms());
         self.shell
             .settings_mut()
             .show_caffeine(self.caffeine.mode, self.caffeine.description());
@@ -1121,7 +1123,9 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         } else {
             self.screensaver.tick(now_ms)
         };
-        self.shell.set_screensaver_phase(self.screensaver.phase());
+        let _ = self
+            .shell
+            .sync_screensaver_phase_at(self.screensaver.phase(), now_ms);
         let policy_changed = self.caffeine.display_policy_differs(
             self.screensaver.display_assertion_desired(),
             self.screensaver.config.power_mode,
@@ -2150,6 +2154,10 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                     self.pending_session_status_dirty = true;
                 }
                 let _ = self.sync_live_session_statuses(bytes);
+                if bytes > 0 {
+                    let now_ms = self.clock.now_ms();
+                    self.shell.record_pty_output_activity(now_ms);
+                }
                 Ok(bytes.saturating_add(bg))
             }
             Err(err) => {
@@ -5028,7 +5036,14 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             let changed = match ev {
                 owo_ctl::InjectEvent::AdvanceMs { ms } => {
                     sim_now = sim_now.saturating_add(*ms);
-                    self.screensaver.tick(sim_now)
+                    let c = self.screensaver.tick(sim_now);
+                    if c {
+                        let _ = self
+                            .shell
+                            .sync_screensaver_phase_at(self.screensaver.phase(), sim_now);
+                    }
+                    let _ = self.shell.tick_animations(sim_now);
+                    c
                 }
                 owo_ctl::InjectEvent::KeyUp { .. } => false,
                 owo_ctl::InjectEvent::PointerUp { x, y, .. } => {
@@ -5063,6 +5078,11 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                 }
                 _ => false,
             };
+            if changed {
+                let _ = self
+                    .shell
+                    .sync_screensaver_phase_at(self.screensaver.phase(), sim_now);
+            }
             screensaver_changed |= changed;
         }
         if screensaver_changed {

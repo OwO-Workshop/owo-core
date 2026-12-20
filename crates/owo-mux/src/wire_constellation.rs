@@ -1900,6 +1900,17 @@ mod tests {
         assert_eq!(ambient_8hz.tile_metric_label(), "8 Hz");
         assert_eq!(ambient_8hz.color(t), t.ok);
 
+        // #404 calm Screensaver roaming (15-20 Hz) displays calmly when render_ms <= 8.3ms.
+        let roam_20hz = MuxFrameStats {
+            fps: Some(20.0),
+            render_ms: Some(2.1),
+            display_hz: 120,
+            target_hz: Some(20),
+        };
+        assert_eq!(roam_20hz.header_label(), "MUX 20 Hz · 2ms");
+        assert_eq!(roam_20hz.tile_metric_label(), "20 Hz");
+        assert_eq!(roam_20hz.color(t), t.ok);
+
         let snooze_2hz = MuxFrameStats {
             fps: Some(2.0),
             render_ms: Some(0.6),

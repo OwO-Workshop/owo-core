@@ -172,6 +172,17 @@
         "filled_asset": "assets/heart_filled.png",
         "empty_asset": "assets/heart_empty.png",
         "glow_color": "#fb923c8a"
+      },
+      "poof": {
+        "style": "ectoplasm",
+        "colors": [
+          "#a3e635",
+          "#c084fc",
+          "#fb923c",
+          "#e9d5ff"
+        ],
+        "duration_ms": 320,
+        "asset": "assets/bat.png"
       }
     },
     "hallway_sconces": {

@@ -1,0 +1,33 @@
+{
+  "schema": "owo.biome-pack.v2",
+  "id": "starlight-grove",
+  "name": "Starlight Grove",
+  "mode": "pixel",
+  "palette": {
+    "bg": "#0b1020",
+    "surface": "#121a30",
+    "chrome": "#192440",
+    "border": "#334770",
+    "accent": "#38bdf8",
+    "glow": "#38bdf878",
+    "text": "#f1f5f9",
+    "muted": "#94a3b8"
+  },
+  "rooms": {
+    "habitat_diorama": {
+      "sky_stops": ["#060a14", "#0b1326", "#111d36"],
+      "ground_asset": "assets/habitat_ground.png",
+      "prop_left_frames": ["assets/prop_left_a.png", "assets/prop_left_b.png"],
+      "prop_right_frames": ["assets/prop_right_a.png", "assets/prop_right_b.png"],
+      "accent_color": "#38bdf8",
+      "sub_color": "#818cf8",
+      "poof": {
+        "style": "starlight",
+        "colors": ["#38bdf8", "#e0f2fe", "#818cf8"],
+        "duration_ms": 320,
+        "frames": ["assets/poof_0.png", "assets/poof_1.png"],
+        "asset": "assets/poof_star.png"
+      }
+    }
+  }
+}

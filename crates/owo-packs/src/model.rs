@@ -192,6 +192,16 @@ impl BiomePack {
                 out.push(hearts.filled_asset.as_str());
                 out.push(hearts.empty_asset.as_str());
             }
+            if let Some(poof) = &diorama.poof {
+                if let Some(asset) = &poof.asset {
+                    out.push(asset.as_str());
+                }
+                if let Some(frames) = &poof.frames {
+                    for f in frames {
+                        out.push(f.as_str());
+                    }
+                }
+            }
             for extra in &diorama.extras {
                 match extra {
                     HabitatExtraSpec::SwayingKelp { frames, .. } => {
@@ -813,6 +823,38 @@ pub struct HabitatHeartsSpec {
     pub extra: BTreeMap<String, Value>,
 }
 
+/// Visual particle style for biome-dictated Screensaver entry/exit poof transitions (`#404`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HabitatPoofStyle {
+    Embers,
+    Petals,
+    Glitch,
+    Bubbles,
+    Starlight,
+    Snowflakes,
+    Ectoplasm,
+    Sparks,
+    Spores,
+    Fireworks,
+    Puff,
+}
+
+/// Optional biome-dictated poof transition spec under `rooms.habitat_diorama.poof` (`#404`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HabitatPoofSpec {
+    pub style: HabitatPoofStyle,
+    pub colors: Vec<String>,
+    #[serde(default)]
+    pub duration_ms: Option<u64>,
+    #[serde(default)]
+    pub frames: Option<Vec<String>>,
+    #[serde(default)]
+    pub asset: Option<String>,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct HabitatDioramaSpec {
     pub sky_stops: [String; 3],
@@ -827,6 +869,8 @@ pub struct HabitatDioramaSpec {
     pub sub_color: String,
     #[serde(default)]
     pub hearts: Option<HabitatHeartsSpec>,
+    #[serde(default)]
+    pub poof: Option<HabitatPoofSpec>,
     #[serde(default)]
     pub extras: Vec<HabitatExtraSpec>,
     #[serde(flatten)]

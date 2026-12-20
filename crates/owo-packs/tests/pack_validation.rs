@@ -1423,3 +1423,104 @@ fn ticket_393_habitat_diorama_hearts_schema_and_asset_refs() -> Result<(), Box<d
 
     Ok(())
 }
+
+#[test]
+fn habitat_diorama_poof_validation_and_asset_refs() -> Result<(), Box<dyn std::error::Error>> {
+    let base_palette = r##"
+        "bg": "#14100d", "surface": "#1f1915", "chrome": "#2a211b",
+        "border": "#634d39", "accent": "#ff9f1c", "glow": "#ff9f1c7a",
+        "text": "#f6eedc", "muted": "#b8a38b"
+    "##;
+    let valid_with_poof = format!(
+        r##"{{
+            "schema": "owo.biome-pack.v2", "id": "poof-ok", "name": "Poof OK", "mode": "pixel",
+            "palette": {{ {base_palette} }},
+            "rooms": {{
+                "habitat_diorama": {{
+                    "sky_stops": ["#17110d", "#241911", "#2f2014"],
+                    "ground_asset": "assets/ground.png",
+                    "prop_left_frames": ["assets/la.png", "assets/lb.png"],
+                    "prop_right_frames": ["assets/ra.png", "assets/rb.png"],
+                    "accent_color": "#ff9f1c",
+                    "sub_color": "#84cc16",
+                    "poof": {{
+                        "style": "embers",
+                        "colors": ["#ff9f1c", "#fbbf24", "#f87171"],
+                        "duration_ms": 320,
+                        "frames": ["assets/poof_0.png", "assets/poof_1.png"],
+                        "asset": "assets/poof_spark.png"
+                    }}
+                }}
+            }}
+        }}"##
+    );
+    let parsed = parse_manifest_str(&valid_with_poof, true)?;
+    let PackManifest::Biome(biome) = parsed else {
+        return Err("expected Biome manifest".into());
+    };
+    let refs = biome.referenced_v2_png_assets();
+    assert!(refs.contains(&"assets/poof_0.png"));
+    assert!(refs.contains(&"assets/poof_1.png"));
+    assert!(refs.contains(&"assets/poof_spark.png"));
+    let poof = biome
+        .rooms
+        .as_ref()
+        .and_then(|r| r.habitat_diorama.as_ref())
+        .and_then(|d| d.poof.as_ref())
+        .ok_or("expected poof spec")?;
+    assert_eq!(poof.style, owo_packs::HabitatPoofStyle::Embers);
+    assert_eq!(poof.duration_ms, Some(320));
+
+    let bad_duration = valid_with_poof.replace("320", "100");
+    assert!(parse_manifest_str(&bad_duration, true).is_err());
+
+    let bad_colors = valid_with_poof.replace(
+        r##"["#ff9f1c", "#fbbf24", "#f87171"]"##,
+        r##"["#ff9f1c"]"##,
+    );
+    assert!(parse_manifest_str(&bad_colors, true).is_err());
+
+    let bad_empty_frames = valid_with_poof.replace(
+        r##"["assets/poof_0.png", "assets/poof_1.png"]"##,
+        "[]",
+    );
+    assert!(parse_manifest_str(&bad_empty_frames, true).is_err());
+
+    let bad_asset = valid_with_poof.replace("assets/poof_spark.png", "../escape.png");
+    assert!(parse_manifest_str(&bad_asset, true).is_err());
+
+    // All 10 shipped Fun biomes must strictly validate and carry bespoke poof specs.
+    let biomes_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../spec/packs/biomes");
+    let shipped = [
+        ("ancient-temple", owo_packs::HabitatPoofStyle::Embers),
+        ("sakura-shrine", owo_packs::HabitatPoofStyle::Petals),
+        ("cyber-arcade", owo_packs::HabitatPoofStyle::Glitch),
+        ("deep-ocean", owo_packs::HabitatPoofStyle::Bubbles),
+        ("space", owo_packs::HabitatPoofStyle::Starlight),
+        ("christmas", owo_packs::HabitatPoofStyle::Snowflakes),
+        ("halloween", owo_packs::HabitatPoofStyle::Ectoplasm),
+        ("cozy-studio", owo_packs::HabitatPoofStyle::Sparks),
+        ("enchanted-forest", owo_packs::HabitatPoofStyle::Spores),
+        ("fourth-of-july", owo_packs::HabitatPoofStyle::Fireworks),
+    ];
+    for (id, expected_style) in shipped {
+        let validated = validate_pack(&biomes_root.join(id), true)?;
+        let PackManifest::Biome(b) = validated.manifest else {
+            return Err(format!("{id}: expected biome manifest").into());
+        };
+        let p = b
+            .rooms
+            .as_ref()
+            .and_then(|r| r.habitat_diorama.as_ref())
+            .and_then(|d| d.poof.as_ref())
+            .ok_or_else(|| format!("{id}: missing rooms.habitat_diorama.poof"))?;
+        assert_eq!(p.style, expected_style, "{id}: unexpected poof style");
+        let dur = p.duration_ms.unwrap_or(320);
+        assert!(
+            (280..=360).contains(&dur),
+            "{id}: duration_ms {dur} outside 280..=360"
+        );
+    }
+
+    Ok(())
+}

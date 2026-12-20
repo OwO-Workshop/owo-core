@@ -1397,6 +1397,9 @@ mod macos_window {
         {
             return FunAmbientState::Inactive;
         }
+        if let Some(roam_state) = rt.shell().screensaver_roam_pacing(now_ms) {
+            return roam_state;
+        }
         let (pose, _) = rt
             .shell()
             .left_rail()
@@ -3821,6 +3824,7 @@ mod macos_window {
                                 Ok(bytes_read) => {
                                     if bytes_read > 0 {
                                         rt.shell_mut().record_cursor_activity(now_ms);
+                                        rt.shell_mut().record_pty_output_activity(now_ms);
                                         ui.sched.dirty = true;
                                         ui.sched.last_activity_at = Some(Instant::now());
                                     } else if rt.shell().terminal().is_attached() != was_attached {
