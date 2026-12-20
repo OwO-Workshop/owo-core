@@ -26,8 +26,8 @@ pub const ROAM_BUDDY_SIZE: f64 = 40.0;
 /// Duration of parabolic ledge-to-ledge hop transitions (`~320ms`, brief 60 Hz burst).
 pub const HOP_DURATION_MS: u64 = 320;
 
-/// Cooldown window after recent PTY output during which the terminal cursor is treated as
-/// actively streaming (`Q8`: Buddy stays strictly clear of the bottom 3 cursor lines).
+/// Cooldown window after recent active-terminal PTY output during which the cursor is treated
+/// as actively streaming (`Q8`: Buddy stays strictly clear of the bottom 3 cursor lines).
 pub const STREAMING_OUTPUT_COOLDOWN_MS: u64 = 2_500;
 
 /// Minimum vertical clearance in terminal lines above an actively streaming cursor (`Q8`).
@@ -77,28 +77,6 @@ pub struct RoamLayoutSnapshot {
     pub terminal_line_height: f64,
     pub terminal_streaming_active: bool,
     pub right_panel_cards: Vec<Rect>,
-}
-
-impl Default for RoamLayoutSnapshot {
-    fn default() -> Self {
-        Self {
-            viewport_w: 1_440.0,
-            viewport_h: 900.0,
-            habitat_buddy_pos: (100.0, 96.0),
-            ledges: vec![RoamLedge {
-                kind: RoamLedgeKind::TopBar,
-                x_min: 20.0,
-                x_max: 1_380.0,
-                surface_y: 44.0,
-            }],
-            busy_alert_cards: Vec::new(),
-            terminal_viewport: None,
-            terminal_cursor: None,
-            terminal_line_height: 18.0,
-            terminal_streaming_active: false,
-            right_panel_cards: Vec::new(),
-        }
-    }
 }
 
 /// High-level Screensaver roaming lifecycle phase.
@@ -208,7 +186,6 @@ pub struct ScreensaverRoamState {
     facing_right: bool,
     pose: BuddyPose,
     badge: BuddyBadge,
-    last_tick_ms: u64,
 }
 
 impl Default for ScreensaverRoamState {
@@ -232,7 +209,6 @@ impl ScreensaverRoamState {
             facing_right: true,
             pose: BuddyPose::Typing,
             badge: BuddyBadge::None,
-            last_tick_ms: 0,
         }
     }
 
@@ -247,22 +223,12 @@ impl ScreensaverRoamState {
     }
 
     #[must_use]
-    pub const fn position(&self) -> (f64, f64) {
-        (self.pos.0, self.pos.1 + self.hop_y)
-    }
-
-    #[must_use]
-    pub const fn facing_right(&self) -> bool {
-        self.facing_right
-    }
-
-    #[must_use]
     pub const fn is_active(&self) -> bool {
         !matches!(self.phase, RoamPhase::Dormant)
     }
 
-    /// Returns `true` when Buddy is currently outside the left-rail habitat diorama so the
-    /// habitat renderer suppresses `habitat_buddy_sprite` (guaranteeing zero duplication).
+    /// Single source of truth for mutual exclusion between habitat Buddy and canvas Buddy:
+    /// returns `true` iff Buddy is drawn on the roaming overlay (and hidden inside habitat).
     #[must_use]
     pub fn hides_habitat_buddy(&self, now_ms: u64) -> bool {
         match self.phase {
@@ -318,7 +284,7 @@ impl ScreensaverRoamState {
     }
 
     /// Resets state cleanly to `Dormant` (used when entering Boring mode, disabling Buddy,
-    /// or enabling macOS `Reduce Motion`).
+    /// opening a habitat SHM minigame, or enabling macOS `Reduce Motion`).
     pub fn reset_dormant(&mut self) -> bool {
         let was_active = self.is_active();
         self.phase = RoamPhase::Dormant;
@@ -362,18 +328,17 @@ impl ScreensaverRoamState {
                         landing_pos: landing,
                     };
                     self.behavior = Some(first);
-                    self.behavior_seq = 1;
+                    self.behavior_seq = 0;
                     self.behavior_started_ms = now_ms.saturating_add(dur);
                     self.behavior_until_ms = self
                         .behavior_started_ms
-                        .saturating_add(behavior_duration_ms(anim_seed, 1));
+                        .saturating_add(behavior_duration_ms(anim_seed, 0));
                     self.hop_arc = None;
                     self.pos = origin;
                     self.hop_y = 0.0;
                     self.facing_right = landing.0 >= origin.0;
                     self.pose = BuddyPose::Waving;
                     self.badge = BuddyBadge::Star;
-                    self.last_tick_ms = now_ms;
                     true
                 }
                 RoamPhase::EntryPoof { .. } | RoamPhase::Roaming => false,
@@ -396,7 +361,6 @@ impl ScreensaverRoamState {
                     self.pos = roam_pos;
                     self.pose = BuddyPose::Waving;
                     self.badge = BuddyBadge::None;
-                    self.last_tick_ms = now_ms;
                     true
                 }
                 RoamPhase::ExitPoof {
@@ -429,7 +393,6 @@ impl ScreensaverRoamState {
         if !is_fun || !buddy_enabled || reduce_motion {
             return self.reset_dormant();
         }
-        self.last_tick_ms = now_ms;
 
         match self.phase {
             RoamPhase::Dormant => false,
@@ -449,7 +412,8 @@ impl ScreensaverRoamState {
                     self.behavior_until_ms =
                         now_ms.saturating_add(behavior_duration_ms(anim_seed, self.behavior_seq));
                     if self.behavior.is_none() {
-                        let next = self.pick_behavior(self.behavior_seq, anim_seed, layout, self.pos);
+                        let next =
+                            self.pick_behavior(self.behavior_seq, anim_seed, layout, self.pos);
                         self.behavior = Some(next);
                     }
                     self.apply_behavior_frame(now_ms, layout);
@@ -492,32 +456,58 @@ impl ScreensaverRoamState {
                 true
             }
             RoamPhase::Roaming => {
-                // Q8 guardrail: if streaming output is active while Buddy is inspecting (or
-                // hopping toward) the bottom 3 lines around the cursor, immediately relocate to
-                // a safe high perch above the streaming zone (or another ledge if too tight).
-                let cursor_unsafe = match self.behavior {
-                    Some(RoamBehavior::InspectCursor {
-                        target_y,
-                        safe_streaming_perch,
-                        ..
-                    }) if layout.terminal_streaming_active => {
-                        !safe_streaming_perch
-                            || !self.is_position_clear_of_streaming_cursor(layout)
-                            || !is_y_clear_of_streaming_cursor(target_y, layout)
-                    }
-                    _ => false,
+                // Q8 guardrail across ALL behaviors: if PTY streaming is active and Buddy is
+                // standing in (or hopping toward) the forbidden bottom-3-line cursor zone,
+                // immediately relocate to a safe perch/ledge without resetting an already-safe
+                // in-flight escape hop.
+                let hop_dest_safe = self
+                    .hop_arc
+                    .is_some_and(|arc| is_point_clear_of_streaming_cursor(arc.to, layout));
+                let streaming_unsafe = if !layout.terminal_streaming_active || hop_dest_safe {
+                    false
+                } else {
+                    let behavior_unsafe = match self.behavior {
+                        Some(RoamBehavior::InspectCursor {
+                            target_x,
+                            target_y,
+                            safe_streaming_perch,
+                            ..
+                        }) => {
+                            !safe_streaming_perch
+                                || !is_point_clear_of_streaming_cursor((target_x, target_y), layout)
+                        }
+                        Some(RoamBehavior::WalkLedge {
+                            start_x, end_x, y, ..
+                        }) => {
+                            !is_point_clear_of_streaming_cursor((start_x, y), layout)
+                                || !is_point_clear_of_streaming_cursor((end_x, y), layout)
+                        }
+                        Some(RoamBehavior::IdleAntic {
+                            anchor_x, anchor_y, ..
+                        }) => !is_point_clear_of_streaming_cursor((anchor_x, anchor_y), layout),
+                        _ => false,
+                    };
+                    let pos_unsafe = self.hop_arc.is_none()
+                        && !is_point_clear_of_streaming_cursor(
+                            (self.pos.0, self.pos.1 + self.hop_y),
+                            layout,
+                        );
+                    behavior_unsafe || pos_unsafe
                 };
 
-                if self.behavior.is_none() || now_ms >= self.behavior_until_ms || cursor_unsafe {
+                if self.behavior.is_none() || now_ms >= self.behavior_until_ms || streaming_unsafe {
                     let next_seq = self.behavior_seq.saturating_add(1);
-                    let next = if cursor_unsafe {
-                        build_inspect_cursor_behavior(layout)
-                            .unwrap_or_else(|| self.pick_behavior(next_seq, anim_seed, layout, self.pos))
+                    let next = if streaming_unsafe
+                        && matches!(self.behavior, Some(RoamBehavior::InspectCursor { .. }))
+                    {
+                        build_inspect_cursor_behavior(layout).unwrap_or_else(|| {
+                            self.pick_behavior(next_seq, anim_seed, layout, self.pos)
+                        })
                     } else {
                         self.pick_behavior(next_seq, anim_seed, layout, self.pos)
                     };
                     let entry = clamp_buddy_pos(behavior_entry_pos(&next), layout);
-                    let dist = hypot(entry.0 - self.pos.0, entry.1 - self.pos.1);
+                    let dist = (entry.0 - self.pos.0).hypot(entry.1 - self.pos.1);
                     if dist > HOP_THRESHOLD_PX {
                         self.hop_arc = Some(HopArc {
                             started_ms: now_ms,
@@ -559,19 +549,6 @@ impl ScreensaverRoamState {
                 true
             }
         }
-    }
-
-    fn is_position_clear_of_streaming_cursor(&self, layout: &RoamLayoutSnapshot) -> bool {
-        if !layout.terminal_streaming_active {
-            return true;
-        }
-        let overlaps_x = layout.terminal_viewport.is_none_or(|vp| {
-            self.pos.0 + ROAM_BUDDY_SIZE > vp.x && self.pos.0 < vp.right()
-        });
-        if !overlaps_x {
-            return true;
-        }
-        is_y_clear_of_streaming_cursor(self.pos.1 + self.hop_y, layout)
     }
 
     fn apply_behavior_frame(&mut self, now_ms: u64, layout: &RoamLayoutSnapshot) {
@@ -699,13 +676,18 @@ impl ScreensaverRoamState {
         if let Some(cursor_beh) = build_inspect_cursor_behavior(layout) {
             candidates.push(cursor_beh);
         }
-        if let Some(card_beh) = build_perch_session_behavior(seq, layout) {
+        if let Some(card_beh) = build_perch_session_behavior(seq, anim_seed, layout) {
             candidates.push(card_beh);
         }
-        if let Some(peek_beh) = build_peek_right_panel_behavior(seq, layout) {
+        if let Some(peek_beh) = build_peek_right_panel_behavior(seq, anim_seed, layout) {
             candidates.push(peek_beh);
         }
-        candidates.push(build_idle_antic_behavior(seq, anim_seed, layout, current_pos));
+        candidates.push(build_idle_antic_behavior(
+            seq,
+            anim_seed,
+            layout,
+            current_pos,
+        ));
 
         let idx = (seq as usize) % candidates.len();
         candidates[idx]
@@ -747,7 +729,7 @@ impl ScreensaverRoamState {
                         z_layer: Z_SCREENSAVER_OVERLAY,
                     },
                 );
-                if progress >= 0.35 {
+                if self.hides_habitat_buddy(params.now_ms) {
                     self.push_roaming_buddy(scene, params);
                 }
                 if progress >= 0.55 {
@@ -780,7 +762,7 @@ impl ScreensaverRoamState {
                 let dur = duration_ms.max(1) as f64;
                 let progress =
                     ((params.now_ms.saturating_sub(started_ms) as f64) / dur).clamp(0.0, 1.0);
-                if progress < 0.45 {
+                if self.hides_habitat_buddy(params.now_ms) {
                     self.push_roaming_buddy(scene, params);
                 }
                 biome_art::append_screensaver_poof_fx(
@@ -818,7 +800,7 @@ impl ScreensaverRoamState {
     fn push_roaming_buddy(&self, scene: &mut RenderScene, params: &RoamRenderParams<'_>) {
         let bx = self.pos.0.round();
         let by = (self.pos.1 + self.hop_y).round();
-        if self.hop_arc.is_none() {
+        if matches!(self.phase, RoamPhase::Roaming) && self.hop_arc.is_none() {
             scene.push_quad(
                 SceneQuad::new(
                     "screensaver_buddy_ground_shadow",
@@ -852,6 +834,41 @@ impl ScreensaverRoamState {
     }
 }
 
+fn finite_or(value: f64, fallback: f64) -> f64 {
+    if value.is_finite() {
+        value
+    } else {
+        fallback
+    }
+}
+
+fn safe_clamp(value: f64, lo: f64, hi: f64) -> f64 {
+    let lo = finite_or(lo, 0.0);
+    let hi = finite_or(hi, lo).max(lo);
+    finite_or(value, lo).clamp(lo, hi)
+}
+
+fn sanitize_rect(r: Rect) -> Option<Rect> {
+    if r.x.is_finite()
+        && r.y.is_finite()
+        && r.width.is_finite()
+        && r.height.is_finite()
+        && r.width >= 0.0
+        && r.height >= 0.0
+    {
+        Some(r)
+    } else {
+        None
+    }
+}
+
+fn safe_viewport(layout: &RoamLayoutSnapshot) -> (f64, f64) {
+    (
+        finite_or(layout.viewport_w, 1_440.0).max(ROAM_BUDDY_SIZE),
+        finite_or(layout.viewport_h, 900.0).max(ROAM_BUDDY_SIZE),
+    )
+}
+
 fn behavior_duration_ms(anim_seed: u64, seq: u64) -> u64 {
     let h = splitmix64(anim_seed ^ seq.wrapping_mul(0x9E37_79B9_7F4A_7C15));
     MIN_BEHAVIOR_MS + (h % MAX_BEHAVIOR_SPAN_MS)
@@ -873,40 +890,76 @@ fn behavior_entry_pos(behavior: &RoamBehavior) -> (f64, f64) {
     }
 }
 
+fn ledge_is_safe_for_streaming(ledge: RoamLedge, layout: &RoamLayoutSnapshot) -> bool {
+    if !ledge.x_min.is_finite() || !ledge.x_max.is_finite() || !ledge.surface_y.is_finite() {
+        return false;
+    }
+    if !layout.terminal_streaming_active {
+        return true;
+    }
+    let (_, vh) = safe_viewport(layout);
+    let y = safe_clamp(
+        ledge.surface_y - ROAM_BUDDY_SIZE + 4.0,
+        4.0,
+        (vh - ROAM_BUDDY_SIZE - 4.0).max(4.0),
+    );
+    let mid_x = (ledge.x_min + ledge.x_max) * 0.5;
+    is_point_clear_of_streaming_cursor((ledge.x_min, y), layout)
+        && is_point_clear_of_streaming_cursor((mid_x, y), layout)
+        && is_point_clear_of_streaming_cursor((ledge.x_max - ROAM_BUDDY_SIZE, y), layout)
+}
+
+fn pick_safe_ledge(seq: u64, hash: u64, layout: &RoamLayoutSnapshot) -> RoamLedge {
+    let (vw, _) = safe_viewport(layout);
+    let fallback = RoamLedge {
+        kind: RoamLedgeKind::TopBar,
+        x_min: 20.0,
+        x_max: (vw - ROAM_BUDDY_SIZE - 20.0).max(20.0),
+        surface_y: 44.0,
+    };
+    let safe_ledges: Vec<RoamLedge> = layout
+        .ledges
+        .iter()
+        .copied()
+        .filter(|&l| ledge_is_safe_for_streaming(l, layout))
+        .collect();
+    if safe_ledges.is_empty() {
+        return fallback;
+    }
+    let idx = ((hash.wrapping_add(seq.wrapping_mul(3))) as usize) % safe_ledges.len();
+    safe_ledges[idx]
+}
+
 fn build_walk_ledge_behavior(
     seq: u64,
     anim_seed: u64,
     layout: &RoamLayoutSnapshot,
 ) -> RoamBehavior {
-    let fallback = RoamLedge {
-        kind: RoamLedgeKind::TopBar,
-        x_min: 20.0,
-        x_max: (layout.viewport_w - ROAM_BUDDY_SIZE - 20.0).max(20.0),
-        surface_y: 44.0,
-    };
-    let ledge = if layout.ledges.is_empty() {
-        fallback
-    } else {
-        layout.ledges[(seq as usize) % layout.ledges.len()]
-    };
-    let max_x = (ledge.x_max - ROAM_BUDDY_SIZE).max(ledge.x_min);
-    let span = (max_x - ledge.x_min).max(0.0);
     let h = splitmix64(anim_seed ^ seq.wrapping_mul(0x517C_C1B7_2722_0A95));
+    let ledge = pick_safe_ledge(seq, h >> 16, layout);
+    let (_, vh) = safe_viewport(layout);
+    let x_min = finite_or(ledge.x_min, 20.0);
+    let x_max = finite_or(ledge.x_max, x_min + ROAM_BUDDY_SIZE).max(x_min);
+    let max_x = (x_max - ROAM_BUDDY_SIZE).max(x_min);
+    let span = (max_x - x_min).max(0.0);
     let walk_len = span.min(180.0 + (h & 0x7F) as f64);
     let offset = if span > walk_len {
         ((h >> 8) & 0xFF) as f64 / 255.0 * (span - walk_len)
     } else {
         0.0
     };
-    let left_x = ledge.x_min + offset;
+    let left_x = x_min + offset;
     let right_x = (left_x + walk_len).min(max_x);
     let (start_x, end_x) = if (h & 1) == 0 {
         (left_x, right_x)
     } else {
         (right_x, left_x)
     };
-    let y = (ledge.surface_y - ROAM_BUDDY_SIZE + 4.0)
-        .clamp(4.0, (layout.viewport_h - ROAM_BUDDY_SIZE - 4.0).max(4.0));
+    let y = safe_clamp(
+        ledge.surface_y - ROAM_BUDDY_SIZE + 4.0,
+        4.0,
+        (vh - ROAM_BUDDY_SIZE - 4.0).max(4.0),
+    );
     RoamBehavior::WalkLedge {
         ledge_kind: ledge.kind,
         start_x,
@@ -916,19 +969,22 @@ fn build_walk_ledge_behavior(
 }
 
 fn build_inspect_cursor_behavior(layout: &RoamLayoutSnapshot) -> Option<RoamBehavior> {
-    let cursor = layout.terminal_cursor?;
-    let vp = layout.terminal_viewport?;
-    let line_h = layout.terminal_line_height.max(12.0);
+    let cursor = sanitize_rect(layout.terminal_cursor?)?;
+    let vp = sanitize_rect(layout.terminal_viewport?)?;
+    let line_h = finite_or(layout.terminal_line_height, 18.0).max(12.0);
     if layout.terminal_streaming_active {
         // Q8: stay strictly clear of the bottom 3 lines around an actively streaming cursor.
         let clear_px = line_h * STREAMING_CURSOR_CLEAR_LINES;
         let max_safe_bottom = (cursor.y - clear_px).min(vp.bottom() - clear_px);
         let safe_y = max_safe_bottom - ROAM_BUDDY_SIZE;
-        if safe_y < vp.y {
+        if !safe_y.is_finite() || safe_y < vp.y {
             return None;
         }
-        let target_x = (cursor.x - ROAM_BUDDY_SIZE * 0.5)
-            .clamp(vp.x + 8.0, (vp.right() - ROAM_BUDDY_SIZE - 8.0).max(vp.x + 8.0));
+        let target_x = safe_clamp(
+            cursor.x - ROAM_BUDDY_SIZE * 0.5,
+            vp.x + 8.0,
+            (vp.right() - ROAM_BUDDY_SIZE - 8.0).max(vp.x + 8.0),
+        );
         return Some(RoamBehavior::InspectCursor {
             target_x,
             target_y: safe_y,
@@ -943,8 +999,11 @@ fn build_inspect_cursor_behavior(layout: &RoamLayoutSnapshot) -> Option<RoamBeha
     } else {
         ((cursor.x - ROAM_BUDDY_SIZE - 10.0).max(vp.x + 8.0), true)
     };
-    let target_y = (cursor.bottom() - ROAM_BUDDY_SIZE + 4.0)
-        .clamp(vp.y + 4.0, (vp.bottom() - ROAM_BUDDY_SIZE - 4.0).max(vp.y + 4.0));
+    let target_y = safe_clamp(
+        cursor.bottom() - ROAM_BUDDY_SIZE + 4.0,
+        vp.y + 4.0,
+        (vp.bottom() - ROAM_BUDDY_SIZE - 4.0).max(vp.y + 4.0),
+    );
     Some(RoamBehavior::InspectCursor {
         target_x,
         target_y,
@@ -953,20 +1012,32 @@ fn build_inspect_cursor_behavior(layout: &RoamLayoutSnapshot) -> Option<RoamBeha
     })
 }
 
-fn build_perch_session_behavior(seq: u64, layout: &RoamLayoutSnapshot) -> Option<RoamBehavior> {
+fn build_perch_session_behavior(
+    seq: u64,
+    anim_seed: u64,
+    layout: &RoamLayoutSnapshot,
+) -> Option<RoamBehavior> {
     if layout.busy_alert_cards.is_empty() {
         return None;
     }
+    let h = splitmix64(anim_seed ^ seq.wrapping_mul(0x632B_E59B_D9B4_E019));
     let anchor = layout
         .busy_alert_cards
         .iter()
-        .find(|c| c.is_alert)
+        .find(|c| c.is_alert && sanitize_rect(c.rect).is_some())
         .copied()
-        .unwrap_or_else(|| {
-            layout.busy_alert_cards[(seq as usize) % layout.busy_alert_cards.len()]
-        });
-    let target_x = (anchor.rect.right() - ROAM_BUDDY_SIZE - 8.0).max(anchor.rect.x + 4.0);
-    let target_y = (anchor.rect.y - ROAM_BUDDY_SIZE + 6.0).max(4.0);
+        .or_else(|| {
+            let valid: Vec<SessionCardAnchor> = layout
+                .busy_alert_cards
+                .iter()
+                .copied()
+                .filter(|c| sanitize_rect(c.rect).is_some())
+                .collect();
+            (!valid.is_empty()).then(|| valid[(h as usize) % valid.len()])
+        })?;
+    let r = sanitize_rect(anchor.rect)?;
+    let target_x = (r.right() - ROAM_BUDDY_SIZE - 8.0).max(r.x + 4.0);
+    let target_y = (r.y - ROAM_BUDDY_SIZE + 6.0).max(4.0);
     Some(RoamBehavior::PerchSessionCard {
         target_x,
         target_y,
@@ -974,14 +1045,29 @@ fn build_perch_session_behavior(seq: u64, layout: &RoamLayoutSnapshot) -> Option
     })
 }
 
-fn build_peek_right_panel_behavior(seq: u64, layout: &RoamLayoutSnapshot) -> Option<RoamBehavior> {
-    if layout.right_panel_cards.is_empty() {
+fn build_peek_right_panel_behavior(
+    seq: u64,
+    anim_seed: u64,
+    layout: &RoamLayoutSnapshot,
+) -> Option<RoamBehavior> {
+    let valid: Vec<Rect> = layout
+        .right_panel_cards
+        .iter()
+        .copied()
+        .filter_map(sanitize_rect)
+        .collect();
+    if valid.is_empty() {
         return None;
     }
-    let card = layout.right_panel_cards[(seq as usize) % layout.right_panel_cards.len()];
+    let (_, vh) = safe_viewport(layout);
+    let h = splitmix64(anim_seed ^ seq.wrapping_mul(0x94D0_49BB_1331_11EB));
+    let card = valid[(h as usize) % valid.len()];
     let target_x = (card.x - ROAM_BUDDY_SIZE * 0.65).max(4.0);
-    let target_y = (card.y + (card.height - ROAM_BUDDY_SIZE) * 0.5)
-        .clamp(4.0, (layout.viewport_h - ROAM_BUDDY_SIZE - 4.0).max(4.0));
+    let target_y = safe_clamp(
+        card.y + (card.height - ROAM_BUDDY_SIZE) * 0.5,
+        4.0,
+        (vh - ROAM_BUDDY_SIZE - 4.0).max(4.0),
+    );
     Some(RoamBehavior::PeekRightPanel { target_x, target_y })
 }
 
@@ -994,14 +1080,24 @@ fn build_idle_antic_behavior(
     let kinds = [IdleAnticKind::Stretch, IdleAnticKind::Hop, IdleAnticKind::MiniNap];
     let h = splitmix64(anim_seed ^ seq.wrapping_mul(0x2545_F491_4F6C_DD1D));
     let kind = kinds[(h as usize) % kinds.len()];
-    let (anchor_x, anchor_y) = if let Some(ledge) = layout.ledges.get((seq as usize) % layout.ledges.len().max(1)) {
-        let cx = ((ledge.x_min + ledge.x_max - ROAM_BUDDY_SIZE) * 0.5)
-            .clamp(ledge.x_min, (ledge.x_max - ROAM_BUDDY_SIZE).max(ledge.x_min));
-        let cy = (ledge.surface_y - ROAM_BUDDY_SIZE + 4.0)
-            .clamp(4.0, (layout.viewport_h - ROAM_BUDDY_SIZE - 4.0).max(4.0));
-        (cx, cy)
+    let (_, vh) = safe_viewport(layout);
+    let ledge = pick_safe_ledge(seq, h >> 12, layout);
+    let x_min = finite_or(ledge.x_min, 20.0);
+    let x_max = finite_or(ledge.x_max, x_min + ROAM_BUDDY_SIZE).max(x_min);
+    let anchor_x = safe_clamp(
+        (x_min + x_max - ROAM_BUDDY_SIZE) * 0.5,
+        x_min,
+        (x_max - ROAM_BUDDY_SIZE).max(x_min),
+    );
+    let anchor_y = safe_clamp(
+        ledge.surface_y - ROAM_BUDDY_SIZE + 4.0,
+        4.0,
+        (vh - ROAM_BUDDY_SIZE - 4.0).max(4.0),
+    );
+    let (anchor_x, anchor_y) = if is_point_clear_of_streaming_cursor((anchor_x, anchor_y), layout) {
+        (anchor_x, anchor_y)
     } else {
-        current_pos
+        clamp_buddy_pos(current_pos, layout)
     };
     RoamBehavior::IdleAntic {
         kind,
@@ -1011,37 +1107,50 @@ fn build_idle_antic_behavior(
 }
 
 fn parabolic_arc(from: (f64, f64), to: (f64, f64), t: f64) -> (f64, f64) {
-    let t = t.clamp(0.0, 1.0);
-    let x = from.0 + (to.0 - from.0) * t;
-    let base_y = from.1 + (to.1 - from.1) * t;
-    let dist = hypot(to.0 - from.0, to.1 - from.1);
-    let peak = (dist * 0.22).clamp(18.0, 72.0);
+    let t = safe_clamp(t, 0.0, 1.0);
+    let fx = finite_or(from.0, 0.0);
+    let fy = finite_or(from.1, 0.0);
+    let tx = finite_or(to.0, fx);
+    let ty = finite_or(to.1, fy);
+    let x = fx + (tx - fx) * t;
+    let base_y = fy + (ty - fy) * t;
+    let dist = (tx - fx).hypot(ty - fy);
+    let peak = safe_clamp(dist * 0.22, 18.0, 72.0);
     let lift = (t * PI).sin() * peak;
     (x, base_y - lift)
 }
 
 fn clamp_buddy_pos(pos: (f64, f64), layout: &RoamLayoutSnapshot) -> (f64, f64) {
-    let max_x = (layout.viewport_w - ROAM_BUDDY_SIZE).max(0.0);
-    let max_y = (layout.viewport_h - ROAM_BUDDY_SIZE).max(0.0);
-    (pos.0.clamp(0.0, max_x), pos.1.clamp(0.0, max_y))
+    let (vw, vh) = safe_viewport(layout);
+    let max_x = (vw - ROAM_BUDDY_SIZE).max(0.0);
+    let max_y = (vh - ROAM_BUDDY_SIZE).max(0.0);
+    (
+        safe_clamp(pos.0, 0.0, max_x),
+        safe_clamp(pos.1, 0.0, max_y),
+    )
 }
 
-fn is_y_clear_of_streaming_cursor(buddy_top: f64, layout: &RoamLayoutSnapshot) -> bool {
-    let Some(cursor) = layout.terminal_cursor else {
+fn is_point_clear_of_streaming_cursor(pos: (f64, f64), layout: &RoamLayoutSnapshot) -> bool {
+    if !layout.terminal_streaming_active {
+        return true;
+    }
+    if !pos.0.is_finite() || !pos.1.is_finite() {
+        return false;
+    }
+    let Some(cursor) = layout.terminal_cursor.and_then(sanitize_rect) else {
         return true;
     };
-    let line_h = layout.terminal_line_height.max(12.0);
+    let vp = layout.terminal_viewport.and_then(sanitize_rect);
+    let overlaps_x = vp.is_none_or(|v| pos.0 + ROAM_BUDDY_SIZE > v.x && pos.0 < v.right());
+    if !overlaps_x {
+        return true;
+    }
+    let line_h = finite_or(layout.terminal_line_height, 18.0).max(12.0);
     let clear_px = line_h * STREAMING_CURSOR_CLEAR_LINES;
     let forbidden_top = (cursor.y - clear_px).max(0.0);
-    let forbidden_bottom = layout
-        .terminal_viewport
-        .map_or(cursor.bottom() + clear_px, |vp| vp.bottom());
-    let buddy_bottom = buddy_top + ROAM_BUDDY_SIZE;
-    !(buddy_bottom > forbidden_top && buddy_top < forbidden_bottom)
-}
-
-fn hypot(dx: f64, dy: f64) -> f64 {
-    (dx * dx + dy * dy).sqrt()
+    let forbidden_bottom = vp.map_or(cursor.bottom() + clear_px, |v| v.bottom());
+    let buddy_bottom = pos.1 + ROAM_BUDDY_SIZE;
+    !(buddy_bottom > forbidden_top && pos.1 < forbidden_bottom)
 }
 
 #[cfg(test)]
@@ -1076,7 +1185,13 @@ mod tests {
                     kind: RoamLedgeKind::BottomBar,
                     x_min: 270.0,
                     x_max: 1_100.0,
-                    surface_y: 860.0,
+                    surface_y: 848.0,
+                },
+                RoamLedge {
+                    kind: RoamLedgeKind::SessionCard,
+                    x_min: 18.0,
+                    x_max: 246.0,
+                    surface_y: 332.0,
                 },
             ],
             busy_alert_cards: vec![SessionCardAnchor {
@@ -1117,22 +1232,26 @@ mod tests {
         assert!(!roam.hides_habitat_buddy(1_000));
         assert_eq!(roam.pacing_state(1_000), None);
 
-        // Enter Screensaver -> EntryPoof (60 Hz burst).
-        assert!(roam.sync_phase(ScreensaverPhase::Active, 320, ctx(true, false, 1_000, 42, &layout)));
+        assert!(roam.sync_phase(
+            ScreensaverPhase::Active,
+            320,
+            ctx(true, false, 1_000, 42, &layout)
+        ));
         assert!(matches!(roam.phase(), RoamPhase::EntryPoof { .. }));
         assert_eq!(roam.pacing_state(1_050), Some(FunAmbientState::ScreensaverBurst));
-        // Before 35% of EntryPoof, Buddy is still in habitat; at 35%+, habitat buddy hides.
         assert!(!roam.hides_habitat_buddy(1_050));
         assert!(roam.hides_habitat_buddy(1_120));
 
-        // After 320ms -> Roaming (20 Hz calm).
         assert!(roam.tick(ctx(true, false, 1_320, 42, &layout)));
         assert_eq!(roam.phase(), RoamPhase::Roaming);
         assert!(roam.hides_habitat_buddy(1_320));
         assert_eq!(roam.pacing_state(1_320), Some(FunAmbientState::ScreensaverRoam));
 
-        // Stop Screensaver -> simultaneous ExitPoof (60 Hz burst), then Dormant after 320ms.
-        assert!(roam.sync_phase(ScreensaverPhase::Inactive, 320, ctx(true, false, 2_000, 42, &layout)));
+        assert!(roam.sync_phase(
+            ScreensaverPhase::Inactive,
+            320,
+            ctx(true, false, 2_000, 42, &layout)
+        ));
         assert!(matches!(roam.phase(), RoamPhase::ExitPoof { .. }));
         assert_eq!(roam.pacing_state(2_050), Some(FunAmbientState::ScreensaverBurst));
         assert!(roam.hides_habitat_buddy(2_050));
@@ -1149,15 +1268,74 @@ mod tests {
         let mut roam = ScreensaverRoamState::new();
         let layout = rich_layout(false);
 
-        assert!(!roam.sync_phase(ScreensaverPhase::Active, 320, ctx(false, false, 1_000, 7, &layout)));
+        assert!(!roam.sync_phase(
+            ScreensaverPhase::Active,
+            320,
+            ctx(false, false, 1_000, 7, &layout)
+        ));
         assert_eq!(roam.phase(), RoamPhase::Dormant);
 
-        assert!(!roam.sync_phase(ScreensaverPhase::Active, 320, ctx(true, true, 1_000, 7, &layout)));
+        assert!(!roam.sync_phase(
+            ScreensaverPhase::Active,
+            320,
+            ctx(true, true, 1_000, 7, &layout)
+        ));
         assert_eq!(roam.phase(), RoamPhase::Dormant);
     }
 
     #[test]
-    fn cycles_all_five_dynamic_behaviors_and_keeps_streaming_cursor_clear() {
+    fn quiet_to_streaming_evacuates_within_hop_duration_without_60hz_livelock() {
+        let mut roam = ScreensaverRoamState::new();
+        let quiet = rich_layout(false);
+        let streaming = rich_layout(true);
+
+        roam.sync_phase(ScreensaverPhase::Active, 300, ctx(true, false, 0, 11, &quiet));
+        roam.tick(ctx(true, false, 300, 11, &quiet));
+        // Advance one behavior cycle so Buddy lands in InspectCursor { safe_streaming_perch: false }.
+        let mut t = 300u64;
+        for _ in 0..6 {
+            if matches!(
+                roam.behavior(),
+                Some(RoamBehavior::InspectCursor {
+                    safe_streaming_perch: false,
+                    ..
+                })
+            ) {
+                break;
+            }
+            t += 6_000;
+            roam.tick(ctx(true, false, t, 11, &quiet));
+        }
+        // Let the arrival hop finish so Buddy is standing directly beside the cursor.
+        t += HOP_DURATION_MS + 16;
+        roam.tick(ctx(true, false, t, 11, &quiet));
+        assert!(matches!(
+            roam.behavior(),
+            Some(RoamBehavior::InspectCursor {
+                safe_streaming_perch: false,
+                ..
+            })
+        ));
+        assert!(!is_point_clear_of_streaming_cursor(roam.pos, &streaming));
+
+        // Now flip streaming active and step in 16ms increments for 400ms (must evacuate, no livelock!).
+        for _ in 0..25 {
+            t += 16;
+            roam.tick(ctx(true, false, t, 11, &streaming));
+        }
+        assert!(
+            is_point_clear_of_streaming_cursor((roam.pos.0, roam.pos.1 + roam.hop_y), &streaming),
+            "Buddy must finish relocating clear of streaming cursor within HOP_DURATION_MS"
+        );
+        assert_eq!(
+            roam.pacing_state(t),
+            Some(FunAmbientState::ScreensaverRoam),
+            "After evacuation hop completes, pacing must return to calm 20 Hz ScreensaverRoam"
+        );
+    }
+
+    #[test]
+    fn all_behaviors_and_ledges_stay_clear_of_streaming_cursor_and_avoid_modulo_aliasing() {
         let mut roam = ScreensaverRoamState::new();
         let quiet = rich_layout(false);
         roam.sync_phase(ScreensaverPhase::Active, 300, ctx(true, false, 0, 99, &quiet));
@@ -1168,11 +1346,17 @@ mod tests {
         let mut saw_card = false;
         let mut saw_right = false;
         let mut saw_antic = false;
+        let mut ledge_kinds = Vec::new();
 
         let mut t = 300u64;
-        for _ in 0..8 {
+        for _ in 0..20 {
             match roam.behavior() {
-                Some(RoamBehavior::WalkLedge { .. }) => saw_walk = true,
+                Some(RoamBehavior::WalkLedge { ledge_kind, .. }) => {
+                    saw_walk = true;
+                    if !ledge_kinds.contains(&ledge_kind) {
+                        ledge_kinds.push(ledge_kind);
+                    }
+                }
                 Some(RoamBehavior::InspectCursor { .. }) => saw_cursor = true,
                 Some(RoamBehavior::PerchSessionCard { .. }) => saw_card = true,
                 Some(RoamBehavior::PeekRightPanel { .. }) => saw_right = true,
@@ -1183,28 +1367,69 @@ mod tests {
             roam.tick(ctx(true, false, t, 99, &quiet));
         }
         assert!(saw_walk && saw_cursor && saw_card && saw_right && saw_antic);
+        assert!(
+            ledge_kinds.len() >= 2,
+            "WalkLedge must visit multiple distinct ledge kinds even when ledges.len() == candidates.len()"
+        );
 
-        // Q8: Active streaming cursor keeps Buddy strictly above bottom 3 cursor lines.
+        // Sweep full behavior cycle under active streaming: NO behavior (including BottomBar) may overlap.
         let streaming = rich_layout(true);
-        let cursor = streaming
-            .terminal_cursor
-            .unwrap_or_else(|| Rect::new(0.0, 0.0, 0.0, 0.0));
-        assert!(streaming.terminal_cursor.is_some());
-        let beh = build_inspect_cursor_behavior(&streaming);
-        assert!(matches!(
-            beh,
-            Some(RoamBehavior::InspectCursor {
-                safe_streaming_perch: true,
-                ..
-            })
-        ));
-        if let Some(RoamBehavior::InspectCursor { target_y, .. }) = beh {
-            let buddy_bottom = target_y + ROAM_BUDDY_SIZE;
+        let mut stream_roam = ScreensaverRoamState::new();
+        stream_roam.sync_phase(
+            ScreensaverPhase::Active,
+            300,
+            ctx(true, false, 0, 99, &streaming),
+        );
+        stream_roam.tick(ctx(true, false, 300, 99, &streaming));
+        let mut st = 300u64;
+        for _ in 0..15 {
+            st += HOP_DURATION_MS + 16;
+            stream_roam.tick(ctx(true, false, st, 99, &streaming));
             assert!(
-                buddy_bottom <= cursor.y - 3.0 * streaming.terminal_line_height + 0.01,
-                "Buddy bottom {buddy_bottom} must stay >= 3 lines above streaming cursor y {}",
-                cursor.y
+                is_point_clear_of_streaming_cursor(
+                    (stream_roam.pos.0, stream_roam.pos.1 + stream_roam.hop_y),
+                    &streaming
+                ),
+                "Behavior {:?} overlapped streaming cursor zone at pos {:?}",
+                stream_roam.behavior(),
+                stream_roam.pos
             );
+            st += 5_500;
+            stream_roam.tick(ctx(true, false, st, 99, &streaming));
+        }
+    }
+
+    #[test]
+    fn non_finite_layout_values_never_panic_or_poison_position() {
+        let mut roam = ScreensaverRoamState::new();
+        let hostile = RoamLayoutSnapshot {
+            viewport_w: f64::NAN,
+            viewport_h: f64::INFINITY,
+            habitat_buddy_pos: (f64::NAN, f64::NEG_INFINITY),
+            ledges: vec![RoamLedge {
+                kind: RoamLedgeKind::TopBar,
+                x_min: f64::NAN,
+                x_max: f64::INFINITY,
+                surface_y: f64::NAN,
+            }],
+            busy_alert_cards: vec![SessionCardAnchor {
+                rect: Rect::new(f64::NAN, 10.0, 100.0, 62.0),
+                is_alert: true,
+            }],
+            terminal_viewport: Some(Rect::new(f64::NAN, f64::NAN, 400.0, 300.0)),
+            terminal_cursor: Some(Rect::new(f64::INFINITY, f64::NAN, 9.0, 18.0)),
+            terminal_line_height: f64::NAN,
+            terminal_streaming_active: true,
+            right_panel_cards: vec![Rect::new(f64::NAN, 50.0, 200.0, 80.0)],
+        };
+        assert!(roam.sync_phase(
+            ScreensaverPhase::Active,
+            320,
+            ctx(true, false, 0, 1, &hostile)
+        ));
+        for ms in [100, 320, 4_000, 9_000] {
+            roam.tick(ctx(true, false, ms, 1, &hostile));
+            assert!(roam.pos.0.is_finite() && roam.pos.1.is_finite() && roam.hop_y.is_finite());
         }
     }
 }

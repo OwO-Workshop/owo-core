@@ -372,7 +372,7 @@ fn streaming_output_keeps_buddy_clear_of_cursor_and_reduce_motion_pauses_roaming
         hw_exit
             .sprites
             .iter()
-            .any(|s| s.id.starts_with("screensaver_poof_exit_roam_bat_")),
+            .any(|s| s.id.starts_with("screensaver_poof_exit_roam_asset_")),
         "Halloween poof must render bat sprites from poof.asset"
     );
 
@@ -390,6 +390,23 @@ fn streaming_output_keeps_buddy_clear_of_cursor_and_reduce_motion_pauses_roaming
     assert!(
         rt.screensaver().display_assertion_desired(),
         "Reduce Motion must pause animation to 0 fps without breaking #403 caffeine policy"
+    );
+
+    // Host wake ratchet: start_screensaver and stop_screensaver must wake a parked/2Hz live window.
+    let wakes = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let wakes_cb = std::sync::Arc::clone(&wakes);
+    rt.set_host_wake_callback(std::sync::Arc::new(move || {
+        wakes_cb.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }));
+    rt.shell_mut().set_reduce_motion(false, clock.now_ms());
+    let _ = rt.stop_screensaver(ScreensaverStopReason::Manual);
+    let after_stop = wakes.load(std::sync::atomic::Ordering::SeqCst);
+    assert!(after_stop >= 1, "stop_screensaver must wake live host for ExitPoof");
+    let _ = rt.start_screensaver(ScreensaverTrigger::Manual);
+    let after_start = wakes.load(std::sync::atomic::Ordering::SeqCst);
+    assert!(
+        after_start > after_stop,
+        "start_screensaver must wake live host for EntryPoof"
     );
 
     Ok(())

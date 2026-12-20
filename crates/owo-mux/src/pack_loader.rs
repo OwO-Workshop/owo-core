@@ -484,7 +484,7 @@ fn decode_sprite_sheet(
         .map_err(|e| format!("atlas grid error: {e}"))
 }
 
-fn biome_pack_to_descriptor(biome: &BiomePack) -> Result<PaletteDescriptor, PaletteError> {
+pub(crate) fn biome_pack_to_descriptor(biome: &BiomePack) -> Result<PaletteDescriptor, PaletteError> {
     let p = &biome.palette;
     let base = default_slate_tokens();
 

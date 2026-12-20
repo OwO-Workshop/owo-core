@@ -3272,7 +3272,6 @@ pub fn append_screensaver_poof_fx(scene: &mut RenderScene, params: PoofFxParams<
     };
     let (cx, cy) = center;
 
-    // Expanding soft core flash behind the crisp pixel burst.
     let c0 = pick_color(0);
     let c1 = pick_color(1);
     let glow_radius = 10.0 + ease_out * 28.0;
@@ -3293,7 +3292,6 @@ pub fn append_screensaver_poof_fx(scene: &mut RenderScene, params: PoofFxParams<
         ));
     }
 
-    // Optional pack-provided frame sprites (`rooms.habitat_diorama.poof.frames`).
     if let (Some(b), Some(spec)) = (biome.as_ref(), poof_spec) {
         if let Some(frames) = spec.frames.as_ref().filter(|f| !f.is_empty()) {
             let idx = ((progress * (frames.len() as f64)).floor() as usize).min(frames.len() - 1);
@@ -3334,7 +3332,6 @@ pub fn append_screensaver_poof_fx(scene: &mut RenderScene, params: PoofFxParams<
 
     match style {
         HabitatPoofStyle::Embers => {
-            // Rising embers + warm temple ash blocks.
             for i in 0..12usize {
                 let h = splitmix64(seed ^ (i as u64).wrapping_mul(0x9E37_79B9));
                 let angle = ((i as f64) / 12.0) * TAU + ((h & 0xFF) as f64 / 255.0 - 0.5) * 0.35;
@@ -3356,7 +3353,6 @@ pub fn append_screensaver_poof_fx(scene: &mut RenderScene, params: PoofFxParams<
             }
         }
         HabitatPoofStyle::Petals => {
-            // Fluttering cherry blossom pixel petals with lateral sway.
             for i in 0..12usize {
                 let h = splitmix64(seed ^ (i as u64).wrapping_mul(0x517C_C1B7));
                 let angle = ((i as f64) / 12.0) * TAU;
@@ -3379,7 +3375,6 @@ pub fn append_screensaver_poof_fx(scene: &mut RenderScene, params: PoofFxParams<
             }
         }
         HabitatPoofStyle::Glitch => {
-            // Horizontal arcade pixel scanline warp slices.
             let step = (progress * 6.0).floor() as u64;
             for i in 0..10usize {
                 let h = splitmix64(seed ^ (i as u64).wrapping_mul(0x2545_F491) ^ step);
@@ -3401,7 +3396,6 @@ pub fn append_screensaver_poof_fx(scene: &mut RenderScene, params: PoofFxParams<
             }
         }
         HabitatPoofStyle::Bubbles => {
-            // Hollow square pixel bubbles rising with horizontal wobble.
             for i in 0..10usize {
                 let h = splitmix64(seed ^ (i as u64).wrapping_mul(0x632B_E59B));
                 let spread_x = (((i as f64) / 9.0) - 0.5) * 44.0 * ease_out
@@ -3423,7 +3417,6 @@ pub fn append_screensaver_poof_fx(scene: &mut RenderScene, params: PoofFxParams<
             }
         }
         HabitatPoofStyle::Starlight => {
-            // 4-point pixel plus-stars + diagonal starlight warp streaks.
             for i in 0..8usize {
                 let angle = ((i as f64) / 8.0) * TAU + 0.25;
                 let dist = (10.0 + (i % 2) as f64 * 8.0) * ease_out + progress * 14.0;
@@ -3435,7 +3428,6 @@ pub fn append_screensaver_poof_fx(scene: &mut RenderScene, params: PoofFxParams<
             }
         }
         HabitatPoofStyle::Snowflakes => {
-            // Crisp frost crosses and settling snow pixels.
             for i in 0..10usize {
                 let angle = ((i as f64) / 10.0) * TAU;
                 let dist = (10.0 + ((i % 3) as f64) * 7.0) * ease_out;
@@ -3451,7 +3443,6 @@ pub fn append_screensaver_poof_fx(scene: &mut RenderScene, params: PoofFxParams<
             }
         }
         HabitatPoofStyle::Ectoplasm => {
-            // Glowing ectoplasm wisps + optional flapping bat sprites from `poof.asset`.
             for i in 0..10usize {
                 let angle = ((i as f64) / 10.0) * TAU + progress * 1.4;
                 let dist = (8.0 + ((i % 3) as f64) * 7.0) * ease_out;
@@ -3469,34 +3460,8 @@ pub fn append_screensaver_poof_fx(scene: &mut RenderScene, params: PoofFxParams<
                     None,
                 );
             }
-            if let (Some(b), Some(asset)) = (biome.as_ref(), poof_spec.and_then(|p| p.asset.as_deref())) {
-                if let Some(spr) = b.sprites.get(asset) {
-                    for bi in 0..3usize {
-                        let sign = match bi {
-                            0 => -1.0,
-                            1 => 0.25,
-                            _ => 1.0,
-                        };
-                        let bx = cx + sign * (10.0 + ease_out * 22.0) - 9.0;
-                        let by = cy - 6.0 - ease_out * (14.0 + (bi as f64) * 5.0)
-                            + ((progress * 10.0 + bi as f64).sin() * 2.0);
-                        scene.push_sprite(
-                            SceneSprite::new(
-                                format!("{id_prefix}_bat_{bi}"),
-                                Rect::new(bx.round(), by.round(), 18.0, 9.0),
-                                spr.width,
-                                spr.height,
-                                Arc::clone(&spr.rgba),
-                            )
-                            .with_flip_x(sign < 0.0)
-                            .with_z_layer(z_layer),
-                        );
-                    }
-                }
-            }
         }
         HabitatPoofStyle::Sparks => {
-            // Warm studio dust motes + snappy workshop sparks with slight gravity.
             for i in 0..12usize {
                 let h = splitmix64(seed ^ (i as u64).wrapping_mul(0x94D0_49BB));
                 let angle = ((i as f64) / 12.0) * TAU + 0.15;
@@ -3517,7 +3482,6 @@ pub fn append_screensaver_poof_fx(scene: &mut RenderScene, params: PoofFxParams<
             }
         }
         HabitatPoofStyle::Spores => {
-            // Firefly spores drifting outward in a gentle spiral.
             for i in 0..12usize {
                 let angle = ((i as f64) / 12.0) * TAU + progress * 1.1;
                 let dist = (7.0 + ((i % 4) as f64) * 5.5) * ease_out;
@@ -3538,7 +3502,6 @@ pub fn append_screensaver_poof_fx(scene: &mut RenderScene, params: PoofFxParams<
             }
         }
         HabitatPoofStyle::Fireworks => {
-            // Symmetrical 8-ray patriotic firework burst with trailing sparks.
             for i in 0..8usize {
                 let angle = ((i as f64) / 8.0) * TAU;
                 let outer = 28.0 * ease_out;
@@ -3571,7 +3534,6 @@ pub fn append_screensaver_poof_fx(scene: &mut RenderScene, params: PoofFxParams<
             }
         }
         HabitatPoofStyle::Puff => {
-            // Palette-tinted pixel-puff fallback for custom packs omitting `poof`.
             for i in 0..10usize {
                 let angle = ((i as f64) / 10.0) * TAU;
                 let dist = (9.0 + ((i % 2) as f64) * 7.0) * ease_out;
@@ -3590,5 +3552,125 @@ pub fn append_screensaver_poof_fx(scene: &mut RenderScene, params: PoofFxParams<
                 );
             }
         }
+    }
+
+    // Optional pack-provided accent sprite (`rooms.habitat_diorama.poof.asset`), honored across
+    // all poof styles (e.g. fluttering bats in Halloween or custom star sprites in Starlight).
+    if let (Some(b), Some(asset)) = (
+        biome.as_ref(),
+        poof_spec.and_then(|p| p.asset.as_deref()),
+    ) {
+        if let Some(spr) = b.sprites.get(asset) {
+            let max_dim = f64::from(spr.width.max(spr.height).max(1));
+            let scale = (18.0 / max_dim).min(2.0);
+            let draw_w = (f64::from(spr.width) * scale).clamp(6.0, 24.0).round();
+            let draw_h = (f64::from(spr.height) * scale).clamp(6.0, 24.0).round();
+            for ai in 0..3usize {
+                let sign = match ai {
+                    0 => -1.0,
+                    1 => 0.25,
+                    _ => 1.0,
+                };
+                let ax = cx + sign * (10.0 + ease_out * 22.0) - draw_w * 0.5;
+                let ay = cy - draw_h * 0.5 - ease_out * (14.0 + (ai as f64) * 5.0)
+                    + ((progress * 10.0 + ai as f64).sin() * 2.0);
+                scene.push_sprite(
+                    SceneSprite::new(
+                        format!("{id_prefix}_asset_{ai}"),
+                        Rect::new(ax.round(), ay.round(), draw_w, draw_h),
+                        spr.width,
+                        spr.height,
+                        Arc::clone(&spr.rgba),
+                    )
+                    .with_flip_x(sign < 0.0)
+                    .with_z_layer(z_layer),
+                );
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod poof_tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn poof_frames_and_asset_render_for_any_style() -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = std::env::temp_dir().join(format!("owo-poof-test-{}", std::process::id()));
+        let assets_dir = tmp.join("assets");
+        fs::create_dir_all(&assets_dir)?;
+        let png = owo_packs::encode_rgba_png(8, 8, &vec![255u8; 8 * 8 * 4])?;
+        for name in ["ground.png", "la.png", "lb.png", "ra.png", "rb.png", "f0.png", "star.png"] {
+            fs::write(assets_dir.join(name), &png)?;
+        }
+        let manifest_json = r##"{
+            "schema": "owo.biome-pack.v2",
+            "id": "unit-star-poof",
+            "name": "Unit Star Poof",
+            "mode": "pixel",
+            "palette": {
+                "bg": "#0b1020", "surface": "#121a30", "chrome": "#192440",
+                "border": "#334770", "accent": "#38bdf8", "glow": "#38bdf878",
+                "text": "#f1f5f9", "muted": "#94a3b8"
+            },
+            "rooms": {
+                "habitat_diorama": {
+                    "sky_stops": ["#060a14", "#0b1326", "#111d36"],
+                    "ground_asset": "assets/ground.png",
+                    "prop_left_frames": ["assets/la.png", "assets/lb.png"],
+                    "prop_right_frames": ["assets/ra.png", "assets/rb.png"],
+                    "accent_color": "#38bdf8",
+                    "sub_color": "#818cf8",
+                    "poof": {
+                        "style": "starlight",
+                        "colors": ["#38bdf8", "#e0f2fe"],
+                        "duration_ms": 300,
+                        "frames": ["assets/f0.png"],
+                        "asset": "assets/star.png"
+                    }
+                }
+            }
+        }"##;
+        fs::write(tmp.join("biome.json"), manifest_json)?;
+        let validated = owo_packs::validate_pack(&tmp, true)?;
+        let owo_packs::PackManifest::Biome(biome) = validated.manifest else {
+            let _ = fs::remove_dir_all(&tmp);
+            return Err("expected biome manifest".into());
+        };
+        let desc = crate::pack_loader::biome_pack_to_descriptor(&biome)
+            .map_err(|e| format!("descriptor failed: {e}"))?;
+        register_runtime_biome(&tmp, &biome, desc)?;
+        let _ = fs::remove_dir_all(&tmp);
+
+        let mut scene = RenderScene::new(
+            1_440,
+            900,
+            1.0,
+            ColorRgba::rgb(0, 0, 0),
+            "pixel-biome",
+            DisplayMode::Fun,
+        );
+        append_screensaver_poof_fx(
+            &mut scene,
+            PoofFxParams {
+                biome_id: "unit-star-poof",
+                id_prefix: "test_poof",
+                center: (200.0, 200.0),
+                progress: 0.4,
+                fallback_colors: [ColorRgba::rgb(255, 255, 255); 4],
+                z_layer: 25,
+            },
+        );
+        assert!(scene.sprites.iter().any(|s| s.id == "test_poof_frame"));
+        assert_eq!(
+            scene
+                .sprites
+                .iter()
+                .filter(|s| s.id.starts_with("test_poof_asset_"))
+                .count(),
+            3
+        );
+        Ok(())
     }
 }
