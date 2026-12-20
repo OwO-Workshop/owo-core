@@ -203,6 +203,13 @@ fn screensaver_roaming_entry_exit_poof_no_duplication_zero_ms_wake_and_fun_borin
             .any(|s| s.id == "habitat_buddy_sprite" || s.id == "buddy_ambient_sprite"),
         "Buddy must never be duplicated in habitat during roaming"
     );
+    assert!(
+        !roam_scene
+            .quads
+            .iter()
+            .any(|q| q.id == "buddy_ambient_sprite" || q.id == "habitat_buddy_shadow"),
+        "Habitat buddy fallback quad and shadow must be hidden during roaming"
+    );
     // Strict Fun/Boring layout identity: roaming emits zero hit_rects, canonical_rects match bit-for-bit.
     assert_eq!(
         roam_rects, boring_rects,
@@ -459,8 +466,11 @@ fn metal_capture_proof_frames_across_biomes_and_boring_mode() -> TestResult {
         let entry_res = capture_to(&mut rt, &format!("404_{slug}_entry_poof.png"))?;
         assert_eq!(entry_res.width, DEFAULT_CAPTURE_WIDTH);
 
-        // Advance into Roaming + next interaction so Buddy is visibly roaming across canvas!
+        // Advance into Roaming + next interaction so Buddy is visibly roaming across the canvas!
         inject_events(&mut rt, vec![InjectEvent::AdvanceMs { ms: 240 }])?;
+        if slug == "temple" || slug == "sakura" {
+            inject_events(&mut rt, vec![InjectEvent::AdvanceMs { ms: 5_600 }])?;
+        }
         let roam_res = capture_to(&mut rt, &format!("404_{slug}_roaming.png"))?;
         assert_eq!(roam_res.width, DEFAULT_CAPTURE_WIDTH);
 

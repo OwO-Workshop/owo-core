@@ -11049,7 +11049,11 @@ impl BoringShell {
                             && !s.id.starts_with("habitat_buddy_sprite_")
                             && s.id != "buddy_ambient_sprite"
                     });
-                    scene.quads.retain(|q| q.id != "habitat_buddy_shadow");
+                    scene.quads.retain(|q| {
+                        q.id != "habitat_buddy_shadow"
+                            && q.id != "buddy_ambient_sprite"
+                            && !q.id.starts_with("habitat_buddy_")
+                    });
                     scene
                         .glows
                         .retain(|g| g.id != "habitat_buddy_sprite_rim_glow");
