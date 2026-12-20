@@ -401,6 +401,36 @@ impl SettingsViewState {
                     "description": "Custom named launch presets with workspace folder creation, setup commands, and agent args."
                 },
                 {
+                    "key": crate::screensaver::KEY_ENABLED,
+                    "title": "Screensaver Auto-Start",
+                    "value_type": "bool",
+                    "default_value": true,
+                    "description": "Start Screensaver automatically after human keyboard/mouse idle timeout."
+                },
+                {
+                    "key": crate::screensaver::KEY_IDLE_MINUTES,
+                    "title": "Screensaver Idle Timeout (min)",
+                    "value_type": { "enum": ["Off", "2", "5", "10", "15"] },
+                    "default_value": "5",
+                    "description": "Minutes of human input idle before Screensaver starts (PTY output never resets idle)."
+                },
+                {
+                    "key": crate::screensaver::KEY_POWER_MODE,
+                    "title": "Screensaver Keep Display Awake",
+                    "value_type": { "enum": ["Always", "AC only", "Battery only", "Off"] },
+                    "default_value": "AC only",
+                    "description": "Display sleep allowed. Releases on screen lock, lid close, or max-awake cap."
+                },
+                {
+                    "key": crate::screensaver::KEY_MAX_AWAKE_MINUTES,
+                    "title": "Screensaver Max Awake Cap (min)",
+                    "value_type": "integer",
+                    "default_value": crate::screensaver::DEFAULT_MAX_AWAKE_MINUTES,
+                    "minimum": 0,
+                    "maximum": crate::screensaver::MAX_AWAKE_MINUTES_LIMIT,
+                    "description": "Maximum minutes Screensaver keeps display awake before fail-closed release (0 = unlimited)."
+                },
+                {
                     "key": "speak.encrypt",
                     "title": "Encrypt Vault (.owoe + Keychain)",
                     "value_type": "bool",
@@ -1781,6 +1811,16 @@ impl SettingsViewState {
                         entry.current_value = json!(clamp_terminal_font_size(sz));
                         updated = updated.saturating_add(1);
                     }
+                } else if key == crate::screensaver::KEY_IDLE_MINUTES {
+                    if let Some(parsed) = crate::screensaver::IdleMinutes::from_json_value(val) {
+                        entry.current_value = Value::String(parsed.as_str().to_owned());
+                        updated = updated.saturating_add(1);
+                    }
+                } else if key == crate::screensaver::KEY_MAX_AWAKE_MINUTES {
+                    if let Some(mins) = crate::screensaver::parse_max_awake_minutes(val) {
+                        entry.current_value = json!(mins);
+                        updated = updated.saturating_add(1);
+                    }
                 } else if validate_entry_value(entry, val).is_ok() {
                     let effective_val = if key == "display.mode"
                         && val.as_str() == Some("fun")
@@ -1874,6 +1914,14 @@ impl SettingsViewState {
                 _ => return Err(SettingsError::RawSecretRejected(key.to_owned())),
             }
         }
+        let value = if key == crate::screensaver::KEY_IDLE_MINUTES {
+            match crate::screensaver::IdleMinutes::from_json_value(&value) {
+                Some(parsed) => Value::String(parsed.as_str().to_owned()),
+                None => value,
+            }
+        } else {
+            value
+        };
         validate_entry_value(entry, &value)?;
 
         let value = if key == "mux.font_family" {
@@ -1953,6 +2001,54 @@ impl SettingsViewState {
             entry.current_value = json!(mode);
             entry.description = description;
         }
+    }
+
+    pub(crate) fn show_screensaver_power_description(&mut self, description: String) {
+        if let Some(entry) = self
+            .entries
+            .iter_mut()
+            .find(|e| e.key == crate::screensaver::KEY_POWER_MODE)
+        {
+            entry.description = description;
+        }
+    }
+
+    /// Reads the current typed Screensaver configuration from Unified Settings entries.
+    #[must_use]
+    pub fn screensaver_config(&self) -> crate::screensaver::ScreensaverConfig {
+        let mut cfg = crate::screensaver::ScreensaverConfig::default();
+        for entry in &self.entries {
+            match entry.key.as_str() {
+                crate::screensaver::KEY_ENABLED => {
+                    if let Some(b) = entry.current_value.as_bool() {
+                        cfg.enabled = b;
+                    }
+                }
+                crate::screensaver::KEY_IDLE_MINUTES => {
+                    if let Some(m) =
+                        crate::screensaver::IdleMinutes::from_json_value(&entry.current_value)
+                    {
+                        cfg.idle_minutes = m;
+                    }
+                }
+                crate::screensaver::KEY_POWER_MODE => {
+                    if let Ok(mode) =
+                        serde_json::from_value::<crate::caffeine::Mode>(entry.current_value.clone())
+                    {
+                        cfg.power_mode = mode;
+                    }
+                }
+                crate::screensaver::KEY_MAX_AWAKE_MINUTES => {
+                    if let Some(mins) =
+                        crate::screensaver::parse_max_awake_minutes(&entry.current_value)
+                    {
+                        cfg.max_awake_minutes = mins;
+                    }
+                }
+                _ => {}
+            }
+        }
+        cfg
     }
 
     fn ensure_category(&mut self, id: &str, label: &str, order: u32) {

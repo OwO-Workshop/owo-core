@@ -1383,6 +1383,8 @@ pub struct BoringShell {
     right_panel: RightPanelState,
     monitor_wire: MonitorWireState,
     settings: SettingsViewState,
+    pub(crate) screensaver_control_tx: Option<std::sync::mpsc::Sender<Value>>,
+    screensaver_phase: crate::screensaver::ScreensaverPhase,
     active_overlay: ActiveOverlay,
     command_palette_query: String,
     command_palette_selected_idx: usize,
@@ -1555,6 +1557,8 @@ impl BoringShell {
             right_panel: RightPanelState::empty_live(),
             monitor_wire,
             settings: SettingsViewState::with_core_defaults(),
+            screensaver_control_tx: None,
+            screensaver_phase: crate::screensaver::ScreensaverPhase::Inactive,
             active_overlay: ActiveOverlay::None,
             command_palette_query: String::new(),
             command_palette_selected_idx: 0,
@@ -1698,6 +1702,8 @@ impl BoringShell {
             right_panel: RightPanelState::default_seeded(),
             monitor_wire: MonitorWireState::new(),
             settings: SettingsViewState::with_core_defaults(),
+            screensaver_control_tx: None,
+            screensaver_phase: crate::screensaver::ScreensaverPhase::Inactive,
             active_overlay: ActiveOverlay::None,
             command_palette_query: String::new(),
             command_palette_selected_idx: 0,
@@ -4465,6 +4471,16 @@ impl BoringShell {
         &mut self.top_bar
     }
 
+    /// Read-only Screensaver phase mirror for `#404` habitat roaming and biome-poof FX.
+    #[must_use]
+    pub const fn screensaver_phase(&self) -> crate::screensaver::ScreensaverPhase {
+        self.screensaver_phase
+    }
+
+    pub fn set_screensaver_phase(&mut self, phase: crate::screensaver::ScreensaverPhase) {
+        self.screensaver_phase = phase;
+    }
+
     #[must_use]
     pub const fn left_rail(&self) -> &LeftRailState {
         &self.left_rail
@@ -6712,6 +6728,27 @@ impl BoringShell {
                 category: "TERMINAL",
                 shortcut: "⌘F",
                 icon: PxIcon::Terminal,
+            },
+            CommandPaletteItem {
+                id: "screensaver_start".into(),
+                label: "Start Screensaver (Keep Display Awake)".into(),
+                category: "SCREENSAVER",
+                shortcut: "AWAKE",
+                icon: PxIcon::Gear,
+            },
+            CommandPaletteItem {
+                id: "screensaver_stop".into(),
+                label: "Stop Screensaver".into(),
+                category: "SCREENSAVER",
+                shortcut: "WAKE",
+                icon: PxIcon::Gear,
+            },
+            CommandPaletteItem {
+                id: "screensaver_status".into(),
+                label: "Inspect Screensaver & Display Awake Status".into(),
+                category: "SCREENSAVER",
+                shortcut: "INFO",
+                icon: PxIcon::Gear,
             },
         ]);
 
@@ -13001,6 +13038,18 @@ impl BoringShell {
             }
             "toggle_display_mode" => {
                 self.apply_key_tap("f", &["cmd".into(), "shift".into()], false, now_ms)
+            }
+            "screensaver_start" | "screensaver_stop" | "screensaver_status" => {
+                if action_id == "screensaver_status" {
+                    self.settings.is_open = true;
+                    self.settings.set_search_query("mux.screensaver");
+                }
+                if let Some(tx) = &self.screensaver_control_tx {
+                    if let Err(err) = tx.send(json!({ "action": action_id })) {
+                        eprintln!("owo-mux screensaver control channel unavailable: {err}");
+                    }
+                }
+                format!("cmd_palette:{action_id}")
             }
             other => format!("cmd_palette:{other}"),
         }

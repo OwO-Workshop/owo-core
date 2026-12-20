@@ -1692,6 +1692,8 @@ mod macos_window {
         pub(super) right_panel_open: bool,
         pub(super) term_generation: u64,
         pub(super) has_pending_chords: bool,
+        pub(super) display_awake_active: bool,
+        pub(super) screensaver_phase: owo_mux::screensaver::ScreensaverPhase,
     }
 
     impl LocalUiInputSnapshot {
@@ -1709,6 +1711,8 @@ mod macos_window {
                 right_panel_open: shell.right_panel().is_open,
                 term_generation: shell.terminal().screen().generation(),
                 has_pending_chords: shell.has_pending_chords(),
+                display_awake_active: rt.display_awake_active(),
+                screensaver_phase: rt.screensaver().phase(),
             }
         }
     }
@@ -2977,6 +2981,8 @@ mod macos_window {
                 if let Ok(mut rt) = ui.runtime.lock() {
                     let prev_hover = rt.shell().hovered_id().map(str::to_owned);
                     let prev_overlay_fp = rt.shell().terminal_overlay_fingerprint();
+                    let prev_display_awake = rt.display_awake_active();
+                    let prev_screensaver_phase = rt.screensaver().phase();
                     let batch = InjectBatchParams {
                         surface: Some("mux".into()),
                         events: vec![InjectEvent::PointerMove { x: pt.x, y: pt.y }],
@@ -2988,6 +2994,8 @@ mod macos_window {
                     desired_cursor = Some(rt.shell().cursor_kind_at((pt.x, pt.y), (w, h)));
                     let changed = rt.shell().hovered_id() != prev_hover.as_deref()
                         || rt.shell().terminal_overlay_fingerprint() != prev_overlay_fp
+                        || rt.display_awake_active() != prev_display_awake
+                        || rt.screensaver().phase() != prev_screensaver_phase
                         || rt.shell().left_rail().dragged_session_id().is_some();
                     if changed {
                         ui.sched.wake_for_dirty(&rt, false);
@@ -3597,6 +3605,79 @@ mod macos_window {
                 if let Some(ref mut ui) = *guard {
                     if let Ok(mut rt) = ui.runtime.lock() {
                         rt.request_box_wake();
+                        rt.on_display_woke();
+                        ui.sched.wake_for_dirty(&rt, false);
+                    }
+                }
+            }
+        }
+    }
+
+    unsafe extern "C" fn on_workspace_screens_did_sleep(
+        _this: NonNull<c_void>,
+        _cmd: NonNull<c_void>,
+        _notif: Option<NonNull<c_void>>,
+    ) {
+        let _pool = AutoreleasePool::push();
+        if let Some(slot) = ACTIVE_MUX_UI.get() {
+            if let Ok(mut guard) = slot.lock() {
+                if let Some(ref mut ui) = *guard {
+                    if let Ok(mut rt) = ui.runtime.lock() {
+                        rt.on_display_slept();
+                        ui.sched.wake_for_dirty(&rt, false);
+                    }
+                }
+            }
+        }
+    }
+
+    unsafe extern "C" fn on_workspace_screens_did_wake(
+        _this: NonNull<c_void>,
+        _cmd: NonNull<c_void>,
+        _notif: Option<NonNull<c_void>>,
+    ) {
+        let _pool = AutoreleasePool::push();
+        if let Some(slot) = ACTIVE_MUX_UI.get() {
+            if let Ok(mut guard) = slot.lock() {
+                if let Some(ref mut ui) = *guard {
+                    if let Ok(mut rt) = ui.runtime.lock() {
+                        rt.on_display_woke();
+                        ui.sched.wake_for_dirty(&rt, false);
+                    }
+                }
+            }
+        }
+    }
+
+    unsafe extern "C" fn on_screen_did_lock(
+        _this: NonNull<c_void>,
+        _cmd: NonNull<c_void>,
+        _notif: Option<NonNull<c_void>>,
+    ) {
+        let _pool = AutoreleasePool::push();
+        if let Some(slot) = ACTIVE_MUX_UI.get() {
+            if let Ok(mut guard) = slot.lock() {
+                if let Some(ref mut ui) = *guard {
+                    if let Ok(mut rt) = ui.runtime.lock() {
+                        rt.on_screen_locked();
+                        ui.sched.wake_for_dirty(&rt, false);
+                    }
+                }
+            }
+        }
+    }
+
+    unsafe extern "C" fn on_screen_did_unlock(
+        _this: NonNull<c_void>,
+        _cmd: NonNull<c_void>,
+        _notif: Option<NonNull<c_void>>,
+    ) {
+        let _pool = AutoreleasePool::push();
+        if let Some(slot) = ACTIVE_MUX_UI.get() {
+            if let Ok(mut guard) = slot.lock() {
+                if let Some(ref mut ui) = *guard {
+                    if let Ok(mut rt) = ui.runtime.lock() {
+                        rt.on_screen_unlocked();
                         ui.sched.wake_for_dirty(&rt, false);
                     }
                 }
@@ -3927,6 +4008,30 @@ mod macos_window {
                 on_workspace_did_wake as *const c_void,
                 c"v@:@",
             )?;
+            add_objc_method(
+                cls,
+                c"workspaceScreensDidSleep:",
+                on_workspace_screens_did_sleep as *const c_void,
+                c"v@:@",
+            )?;
+            add_objc_method(
+                cls,
+                c"workspaceScreensDidWake:",
+                on_workspace_screens_did_wake as *const c_void,
+                c"v@:@",
+            )?;
+            add_objc_method(
+                cls,
+                c"screenDidLock:",
+                on_screen_did_lock as *const c_void,
+                c"v@:@",
+            )?;
+            add_objc_method(
+                cls,
+                c"screenDidUnlock:",
+                on_screen_did_unlock as *const c_void,
+                c"v@:@",
+            )?;
             // SAFETY: Class pair allocated above with all methods registered cleanly.
             unsafe { objc_registerClassPair(cls) };
             Ok(cls.as_ptr() as usize)
@@ -4239,7 +4344,33 @@ mod macos_window {
         Ok(ok_start && ok_end && ok_screen)
     }
 
-    /// RAII guard unregistering our `NSWorkspaceDidWakeNotification` observer before `target` drops.
+    #[cfg(test)]
+    pub(super) fn target_class_registers_screensaver_power_selectors() -> Result<bool, RenderError>
+    {
+        let cls = ensure_target_class()?;
+        let pairs: &[(&CStr, *const c_void)] = &[
+            (
+                c"workspaceScreensDidSleep:",
+                on_workspace_screens_did_sleep as *const c_void,
+            ),
+            (
+                c"workspaceScreensDidWake:",
+                on_workspace_screens_did_wake as *const c_void,
+            ),
+            (c"screenDidLock:", on_screen_did_lock as *const c_void),
+            (c"screenDidUnlock:", on_screen_did_unlock as *const c_void),
+        ];
+        for (name, expected_imp) in pairs {
+            let sel = get_sel(name)?;
+            // SAFETY: `cls` is registered by `ensure_target_class` and selectors are valid ObjC selectors.
+            if unsafe { class_getMethodImplementation(cls, sel) } != *expected_imp {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// RAII guard unregistering `target` from `notif_center` before `target` drops.
     struct WorkspaceWakeObserverGuard {
         notif_center: OwnedObjc,
         target: NonNull<c_void>,
@@ -4248,7 +4379,7 @@ mod macos_window {
 
     impl Drop for WorkspaceWakeObserverGuard {
         fn drop(&mut self) {
-            // SAFETY: Removes `target` from `NSWorkspace.notificationCenter` before `target` drops.
+            // SAFETY: Removes `target` from `self.notif_center` before `target` drops.
             unsafe {
                 msg_send!(
                     self.notif_center.as_non_null(),
@@ -4259,15 +4390,37 @@ mod macos_window {
         }
     }
 
+    fn add_notification_observers(
+        notif_center: NonNull<c_void>,
+        target: NonNull<c_void>,
+        pairs: &[(&str, &CStr)],
+    ) -> Result<(), RenderError> {
+        let sel_add = get_sel(c"addObserver:selector:name:object:")?;
+        for &(notif_name, sel_name) in pairs {
+            let sel = get_sel(sel_name)?;
+            let name = rust_to_nsstring(notif_name)?;
+            // SAFETY: `target` implements `sel_name` and is unregistered by `WorkspaceWakeObserverGuard`.
+            unsafe {
+                msg_send!(
+                    notif_center,
+                    sel_add,
+                    (target, NonNull<c_void>),
+                    (sel, NonNull<c_void>),
+                    (name, NonNull<c_void>),
+                    (None, Option<NonNull<c_void>>) => ()
+                );
+            }
+        }
+        Ok(())
+    }
+
     fn register_workspace_wake_observer(
         target: NonNull<c_void>,
     ) -> Result<WorkspaceWakeObserverGuard, RenderError> {
         let ws_cls = get_class(c"NSWorkspace")?;
         let sel_shared = get_sel(c"sharedWorkspace")?;
         let sel_nc = get_sel(c"notificationCenter")?;
-        let sel_add = get_sel(c"addObserver:selector:name:object:")?;
         let sel_remove = get_sel(c"removeObserver:")?;
-        let sel_wake = get_sel(c"workspaceDidWake:")?;
         // SAFETY: Standard AppKit singleton `[[NSWorkspace sharedWorkspace] notificationCenter]`.
         let ws = unsafe { msg_send!(ws_cls, sel_shared => Option<NonNull<c_void>>) }
             .ok_or_else(|| RenderError::CommandExecution("NSWorkspace sharedWorkspace nil".into()))?;
@@ -4276,18 +4429,54 @@ mod macos_window {
         let notif_center = OwnedObjc::retain(nc_raw).ok_or_else(|| {
             RenderError::CommandExecution("retain NSWorkspace notificationCenter failed".into())
         })?;
-        let wake_name = rust_to_nsstring("NSWorkspaceDidWakeNotification")?;
-        // SAFETY: `target` implements `workspaceDidWake:` and is unregistered on `Drop`.
-        unsafe {
-            msg_send!(
-                notif_center.as_non_null(),
-                sel_add,
-                (target, NonNull<c_void>),
-                (sel_wake, NonNull<c_void>),
-                (wake_name, NonNull<c_void>),
-                (None, Option<NonNull<c_void>>) => ()
-            );
-        }
+        add_notification_observers(
+            notif_center.as_non_null(),
+            target,
+            &[
+                ("NSWorkspaceDidWakeNotification", c"workspaceDidWake:"),
+                (
+                    "NSWorkspaceScreensDidSleepNotification",
+                    c"workspaceScreensDidSleep:",
+                ),
+                (
+                    "NSWorkspaceWillSleepNotification",
+                    c"workspaceScreensDidSleep:",
+                ),
+                (
+                    "NSWorkspaceScreensDidWakeNotification",
+                    c"workspaceScreensDidWake:",
+                ),
+            ],
+        )?;
+        Ok(WorkspaceWakeObserverGuard {
+            notif_center,
+            target,
+            sel_remove,
+        })
+    }
+
+    fn register_screen_lock_observer(
+        target: NonNull<c_void>,
+    ) -> Result<WorkspaceWakeObserverGuard, RenderError> {
+        let dnc_cls = get_class(c"NSDistributedNotificationCenter")?;
+        let sel_default = get_sel(c"defaultCenter")?;
+        let sel_remove = get_sel(c"removeObserver:")?;
+        // SAFETY: Standard Foundation singleton `[NSDistributedNotificationCenter defaultCenter]`.
+        let dnc_raw = unsafe { msg_send!(dnc_cls, sel_default => Option<NonNull<c_void>>) }
+            .ok_or_else(|| {
+                RenderError::CommandExecution("NSDistributedNotificationCenter nil".into())
+            })?;
+        let notif_center = OwnedObjc::retain(dnc_raw).ok_or_else(|| {
+            RenderError::CommandExecution("retain NSDistributedNotificationCenter failed".into())
+        })?;
+        add_notification_observers(
+            notif_center.as_non_null(),
+            target,
+            &[
+                ("com.apple.screenIsLocked", c"screenDidLock:"),
+                ("com.apple.screenIsUnlocked", c"screenDidUnlock:"),
+            ],
+        )?;
         Ok(WorkspaceWakeObserverGuard {
             notif_center,
             target,
@@ -4466,6 +4655,13 @@ mod macos_window {
             Ok(g) => Some(g),
             Err(err) => {
                 eprintln!("owo-mux NSWorkspaceDidWakeNotification registration warning: {err}");
+                None
+            }
+        };
+        let _lock_guard = match register_screen_lock_observer(target.as_non_null()) {
+            Ok(g) => Some(g),
+            Err(err) => {
+                eprintln!("owo-mux screen-lock observer registration warning: {err}");
                 None
             }
         };
@@ -5594,6 +5790,11 @@ mod tests {
             Some(true),
             "OwoMuxWindowTarget must register windowWillStartLiveResize:, windowDidEndLiveResize:, and windowDidChangeScreen:"
         );
+        assert_eq!(
+            macos_window::target_class_registers_screensaver_power_selectors().ok(),
+            Some(true),
+            "OwoMuxWindowTarget must register workspaceScreensDidSleep: and workspaceScreensDidWake: for immediate PreventUserIdleDisplaySleep release"
+        );
         assert_eq!(macos_window::macos_special_key_name(122), Some("F1"));
         assert_eq!(macos_window::macos_special_key_name(111), Some("F12"));
         assert_eq!(macos_window::macos_special_key_name(114), Some("Insert"));
@@ -5738,6 +5939,8 @@ mod tests {
             right_panel_open: false,
             term_generation: 10,
             has_pending_chords: false,
+            display_awake_active: false,
+            screensaver_phase: owo_mux::screensaver::ScreensaverPhase::Inactive,
         };
         let make_outcome = |actions: &[&str]| ShellInjectOutcome {
             dispatched: actions
@@ -5869,6 +6072,8 @@ mod tests {
             ("detached", macos_window::LocalUiInputSnapshot { attached: false, ..base_snap }),
             ("hold_delete", macos_window::LocalUiInputSnapshot { hold_delete_active: true, ..base_snap }),
             ("pressed_keycap", macos_window::LocalUiInputSnapshot { pressed_keycap: Some(KeybarKeyId::CmdK), ..base_snap }),
+            ("display_awake", macos_window::LocalUiInputSnapshot { display_awake_active: true, ..base_snap }),
+            ("screensaver_phase", macos_window::LocalUiInputSnapshot { screensaver_phase: owo_mux::screensaver::ScreensaverPhase::Active, ..base_snap }),
         ];
         for (label, changed) in mutated_snapshots {
             assert_eq!(
