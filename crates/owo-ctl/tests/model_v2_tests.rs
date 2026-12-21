@@ -479,6 +479,7 @@ fn shared_dtos_capture_inject_draw_audio_validate_and_roundtrip() -> TestResult 
                 button: Some("left".into()),
                 count: 1,
                 target_id: Some("tile-0".into()),
+                meta: false,
             },
             InjectEvent::Scroll {
                 x: 100.0,
@@ -529,6 +530,7 @@ fn shared_dtos_capture_inject_draw_audio_validate_and_roundtrip() -> TestResult 
             button: Some("bogus".into()),
             count: 1,
             target_id: None,
+                meta: false,
         }
         .validate()
         .is_err()
@@ -540,6 +542,7 @@ fn shared_dtos_capture_inject_draw_audio_validate_and_roundtrip() -> TestResult 
             button: Some("left".into()),
             count: 1,
             target_id: Some(String::new()),
+                meta: false,
         }
         .validate()
         .is_err()

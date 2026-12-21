@@ -488,6 +488,7 @@ fn double_and_triple_click_select_word_and_line_and_unfocused_hover_scroll_works
                 button: Some("left".into()),
                 count: 2,
                 target_id: None,
+                meta: false,
             },
             InjectEvent::PointerUp {
                 x: word_pt.0,
@@ -520,6 +521,7 @@ fn double_and_triple_click_select_word_and_line_and_unfocused_hover_scroll_works
                 button: Some("left".into()),
                 count: 3,
                 target_id: None,
+                meta: false,
             },
             InjectEvent::PointerUp {
                 x: word_pt.0,
@@ -730,6 +732,7 @@ fn run_option_as_alt_parity_trace(
                         button: Some("left".into()),
                         count: 1,
                         target_id: Some(format!("settings_toggle_{key}")),
+                meta: false,
                     }]),
                     1_440,
                     900,

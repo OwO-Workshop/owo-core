@@ -20,6 +20,7 @@ fn click(s: &str) -> InjectEvent {
         button: Some("left".into()),
         count: 1,
         target_id: Some(s.into()),
+                meta: false,
     }
 }
 fn batch(events: Vec<InjectEvent>) -> InjectBatchParams {

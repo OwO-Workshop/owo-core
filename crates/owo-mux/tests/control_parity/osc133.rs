@@ -69,6 +69,7 @@ fn shift_cmd_click_batch(x: f64, y: f64) -> InjectBatchParams {
                 button: Some("left".into()),
                 count: 1,
                 target_id: None,
+                meta: false,
             },
             InjectEvent::PointerUp {
                 x,

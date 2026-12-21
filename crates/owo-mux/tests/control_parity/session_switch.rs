@@ -14,6 +14,7 @@ fn click(id: &str) -> InjectEvent {
         button: Some("left".into()),
         count: 1,
         target_id: Some(id.into()),
+                meta: false,
     }
 }
 fn key(key: &str, mods: &[&str]) -> InjectEvent {

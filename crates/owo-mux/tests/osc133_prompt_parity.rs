@@ -314,6 +314,7 @@ fn shift_cmd_click_selects_output_without_opening_link_or_clobbering_on_prompt_r
                 button: Some("left".into()),
                 count: 1,
                 target_id: None,
+                meta: false,
             },
             InjectEvent::PointerUp {
                 x: lx,

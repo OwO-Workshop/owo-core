@@ -275,6 +275,7 @@ fn run_font_family_parity_trace(entry: ParityEntry, root: &Path) -> TestResult<V
                         button: Some("left".into()),
                         count: 1,
                         target_id: Some("settings_edit_mux.font_family".into()),
+                meta: false,
                     }]),
                     1_440,
                     900,

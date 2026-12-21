@@ -327,6 +327,10 @@ pub enum PtyShellAction {
     CloseSession {
         session_id: String,
     },
+    SendInput {
+        session_id: String,
+        data: String,
+    },
     LaunchPlugin {
         service_id: String,
         action: Option<String>,
@@ -1468,6 +1472,7 @@ pub struct BoringShell {
     pending_cmd_n_deadline: Option<u64>,
     live_pty_enabled: bool,
     pending_pty_actions: Vec<PtyShellAction>,
+    broadcast_input: String,
     pending_auth_actions: Vec<AuthShellAction>,
     pending_buddy_actions: Vec<BuddyShellAction>,
     pending_monitor_actions: Vec<MonitorAction>,
@@ -1648,6 +1653,7 @@ impl BoringShell {
             pending_cmd_n_deadline: None,
             live_pty_enabled: true,
             pending_pty_actions: Vec::new(),
+            broadcast_input: String::new(),
             pending_auth_actions: Vec::new(),
             pending_buddy_actions: Vec::new(),
             pending_monitor_actions: Vec::new(),
@@ -1796,6 +1802,7 @@ impl BoringShell {
             pending_cmd_n_deadline: None,
             live_pty_enabled: false,
             pending_pty_actions: Vec::new(),
+            broadcast_input: String::new(),
             pending_auth_actions: Vec::new(),
             pending_buddy_actions: Vec::new(),
             pending_monitor_actions: Vec::new(),
@@ -2904,6 +2911,13 @@ impl BoringShell {
             next.push_str(text);
             self.monitor_wire.set_wire_filter(next);
             Ok(format!("{prefix}:wire_filter"))
+        } else if self.left_rail.is_multi_select_active()
+            && !self.any_overlay_open()
+            && self.left_rail.inline_edit().is_none()
+        {
+            let clean = sanitize_single_line_text(text);
+            self.broadcast_input.push_str(&clean);
+            Ok(format!("{prefix}:broadcast_input"))
         } else if self.is_terminal_search_open() && !self.any_overlay_open() {
             let clean = sanitize_single_line_text(text);
             let mut next = self.terminal.surface().search_state().query.clone();
@@ -7212,6 +7226,11 @@ impl BoringShell {
             self.append_left_rail_context_menu(w, h, theme, menu, scene, hit_rects);
         }
 
+        // Multi-Session Broadcast Input Overlay (`Z_POPOVER`)
+        if self.left_rail.is_multi_select_active() {
+            self.append_broadcast_overlay(layout.terminal, theme, scene, hit_rects);
+        }
+
         let any_modal_open = matches!(
             self.active_overlay,
             ActiveOverlay::CommandPalette
@@ -11248,6 +11267,7 @@ impl BoringShell {
         h.u64(u64::from(screen.in_alternate_screen()));
         h.u64(u64::from(self.terminal.is_attached()));
         h.u64(u64::from(self.is_terminal_search_open()));
+        h.u64(self.left_rail.selected_session_ids().len() as u64);
         h.0
     }
 
@@ -11558,6 +11578,7 @@ impl BoringShell {
                 button,
                 count,
                 target_id,
+                meta,
             } => {
                 let refreshed_rects;
                 let active_rects = if let Some(ref tid) = target_id {
@@ -11656,6 +11677,10 @@ impl BoringShell {
                             self.last_click_tap = None;
                             1
                         };
+                        let prev_cmd = self.left_rail.cmd_held;
+                        if *meta {
+                            self.left_rail.cmd_held = true;
+                        }
                         action = self.apply_pointer_click(
                             target,
                             effective_count,
@@ -11664,6 +11689,7 @@ impl BoringShell {
                             (logical_width, logical_height),
                             now,
                         );
+                        self.left_rail.cmd_held = prev_cmd;
                     } else {
                         self.top_bar.close_popovers();
                     }
@@ -13884,6 +13910,11 @@ impl BoringShell {
                         self.close_all_overlays();
                         return "key_tap:escape->close_overlays".to_owned();
                     }
+                    if !self.left_rail.selected_session_ids().is_empty() {
+                        self.left_rail.clear_multi_select();
+                        self.broadcast_input.clear();
+                        return "key_tap:escape->multi_select_clear".to_owned();
+                    }
                     if self.is_terminal_search_open() {
                         self.terminal.surface_mut().close_search();
                         return "key_tap:escape->terminal_search_close".to_owned();
@@ -13917,6 +13948,13 @@ impl BoringShell {
                 "enter" | "return" => {
                     if let Some(action) = self.handle_menu_enter(false, has_shift, now_ms) {
                         return action;
+                    }
+                    if self.left_rail.is_multi_select_active()
+                        && !self.any_overlay_open()
+                        && self.left_rail.inline_edit().is_none()
+                    {
+                        let sent = self.submit_broadcast_input();
+                        return format!("key_tap:enter->broadcast_send:{sent}");
                     }
                     if self.is_terminal_search_open()
                         && !self.any_overlay_open()
@@ -14004,6 +14042,13 @@ impl BoringShell {
                     if self.monitor_wire.mode() == MonitorOverlay::WireInspector {
                         self.monitor_wire.pop_wire_filter_char();
                         return "key_tap:backspace->wire_filter".to_owned();
+                    }
+                    if self.left_rail.is_multi_select_active()
+                        && !self.any_overlay_open()
+                        && self.left_rail.inline_edit().is_none()
+                    {
+                        self.broadcast_input.pop();
+                        return "key_tap:backspace->broadcast_input".to_owned();
                     }
                     if self.is_terminal_search_open()
                         && !self.any_overlay_open()
@@ -15011,6 +15056,256 @@ impl BoringShell {
         true
     }
 
+    /// Current broadcast overlay input buffer.
+    #[must_use]
+    pub fn broadcast_input(&self) -> &str {
+        &self.broadcast_input
+    }
+
+    fn submit_broadcast_input(&mut self) -> usize {
+        if self.broadcast_input.is_empty() {
+            return 0;
+        }
+        let payload = format!("{}\n", self.broadcast_input);
+        let targets: Vec<String> = self.left_rail.selected_session_ids().to_vec();
+        let count = targets.len();
+        for session_id in targets {
+            self.pending_pty_actions.push(PtyShellAction::SendInput {
+                session_id,
+                data: payload.clone(),
+            });
+        }
+        self.broadcast_input.clear();
+        count
+    }
+
+    fn close_selected_sessions(&mut self) -> usize {
+        let targets: Vec<String> = self.left_rail.selected_session_ids().to_vec();
+        let count = targets.len();
+        self.left_rail.clear_multi_select();
+        self.broadcast_input.clear();
+        for session_id in targets {
+            if !self.delete_session_and_sync(&session_id) {
+                self.pending_pty_actions
+                    .push(PtyShellAction::CloseSession { session_id });
+            }
+        }
+        count
+    }
+
+    fn append_broadcast_overlay(
+        &self,
+        terminal_rect: [f64; 4],
+        theme: &ResolvedTheme,
+        scene: &mut RenderScene,
+        hit_rects: &mut Vec<LayoutRect>,
+    ) {
+        let [tx, ty, tw, th] = terminal_rect;
+        let t = &theme.tokens;
+        let count = self.left_rail.selected_session_ids().len();
+        let card_w = (tw - 32.0).clamp(280.0, 560.0);
+        let card_h = 112.0_f64.min((th - 24.0).max(88.0));
+        let card_x = tx + ((tw - card_w) * 0.5).floor();
+        let card_y = ty + (th - card_h - 18.0).max(12.0);
+
+        scene.push_quad(
+            SceneQuad::new(
+                "broadcast_overlay",
+                "popover",
+                card_x,
+                card_y,
+                card_w,
+                card_h,
+                t.panel,
+            )
+            .with_border(t.accent, 2.0)
+            .with_z_layer(Z_POPOVER),
+        );
+        hit_rects.push(LayoutRect {
+            id: "broadcast_overlay".into(),
+            x: card_x,
+            y: card_y,
+            width: card_w,
+            height: card_h,
+            kind: Some("popover".into()),
+            extra: serde_json::Map::new(),
+        });
+
+        let pad = 12.0;
+        let header_y = card_y + 10.0;
+        scene.push_text(
+            SceneText::new(
+                "broadcast_header",
+                Rect::new(card_x + pad, header_y, card_w - 110.0, 18.0),
+                format!("{count} sessions selected"),
+                11.0,
+                true,
+                t.accent,
+                TextAlign::Left,
+            )
+            .with_z_layer(Z_POPOVER),
+        );
+
+        let clear_w = 68.0;
+        let clear_h = 22.0;
+        let clear_x = card_x + card_w - pad - clear_w;
+        let clear_y = card_y + 8.0;
+        scene.push_quad(
+            SceneQuad::new(
+                "broadcast_clear_btn",
+                "button",
+                clear_x,
+                clear_y,
+                clear_w,
+                clear_h,
+                t.panel_2,
+            )
+            .with_border(t.border, 1.0)
+            .with_z_layer(Z_POPOVER),
+        );
+        scene.push_text(
+            SceneText::new(
+                "broadcast_clear_label",
+                Rect::new(clear_x, clear_y + 4.0, clear_w, 14.0),
+                "Esc Clear",
+                10.0,
+                false,
+                t.muted,
+                TextAlign::Center,
+            )
+            .with_z_layer(Z_POPOVER),
+        );
+        hit_rects.push(LayoutRect {
+            id: "broadcast_clear_btn".into(),
+            x: clear_x,
+            y: clear_y,
+            width: clear_w,
+            height: clear_h,
+            kind: Some("button".into()),
+            extra: serde_json::Map::new(),
+        });
+
+        let input_y = card_y + 36.0;
+        let input_h = 28.0;
+        let input_w = (card_w - pad * 2.0).max(80.0);
+        scene.push_quad(
+            SceneQuad::new(
+                "broadcast_input",
+                "input",
+                card_x + pad,
+                input_y,
+                input_w,
+                input_h,
+                t.bg,
+            )
+            .with_border(t.accent, 1.0)
+            .with_z_layer(Z_POPOVER),
+        );
+        let (display_text, text_color) = if self.broadcast_input.is_empty() {
+            (
+                "Type command to broadcast to selected sessions…".to_owned(),
+                t.muted,
+            )
+        } else {
+            (format!("{}_", self.broadcast_input), t.text)
+        };
+        scene.push_text(
+            SceneText::new(
+                "broadcast_input_text",
+                Rect::new(card_x + pad + 8.0, input_y + 7.0, (input_w - 16.0).max(20.0), 16.0),
+                display_text,
+                11.0,
+                false,
+                text_color,
+                TextAlign::Left,
+            )
+            .with_z_layer(Z_POPOVER),
+        );
+        hit_rects.push(LayoutRect {
+            id: "broadcast_input".into(),
+            x: card_x + pad,
+            y: input_y,
+            width: input_w,
+            height: input_h,
+            kind: Some("input".into()),
+            extra: serde_json::Map::new(),
+        });
+
+        let btn_y = card_y + 72.0;
+        let btn_h = 26.0;
+        let send_w = 82.0;
+        let send_x = card_x + pad;
+        scene.push_quad(
+            SceneQuad::new(
+                "broadcast_send_btn",
+                "button",
+                send_x,
+                btn_y,
+                send_w,
+                btn_h,
+                t.accent,
+            )
+            .with_z_layer(Z_POPOVER),
+        );
+        scene.push_text(
+            SceneText::new(
+                "broadcast_send_label",
+                Rect::new(send_x, btn_y + 6.0, send_w, 14.0),
+                "Send",
+                11.0,
+                true,
+                contrast_on_accent(theme),
+                TextAlign::Center,
+            )
+            .with_z_layer(Z_POPOVER),
+        );
+        hit_rects.push(LayoutRect {
+            id: "broadcast_send_btn".into(),
+            x: send_x,
+            y: btn_y,
+            width: send_w,
+            height: btn_h,
+            kind: Some("button".into()),
+            extra: serde_json::Map::new(),
+        });
+
+        let close_w = 122.0;
+        let close_x = card_x + card_w - pad - close_w;
+        scene.push_quad(
+            SceneQuad::new(
+                "broadcast_close_all_btn",
+                "button",
+                close_x,
+                btn_y,
+                close_w,
+                btn_h,
+                t.err,
+            )
+            .with_z_layer(Z_POPOVER),
+        );
+        scene.push_text(
+            SceneText::new(
+                "broadcast_close_all_label",
+                Rect::new(close_x, btn_y + 6.0, close_w, 14.0),
+                format!("Close All ({count})"),
+                11.0,
+                true,
+                contrast_on_accent(theme),
+                TextAlign::Center,
+            )
+            .with_z_layer(Z_POPOVER),
+        );
+        hit_rects.push(LayoutRect {
+            id: "broadcast_close_all_btn".into(),
+            x: close_x,
+            y: btn_y,
+            width: close_w,
+            height: btn_h,
+            kind: Some("button".into()),
+            extra: serde_json::Map::new(),
+        });
+    }
+
     fn apply_pointer_click(
         &mut self,
         target_id: &str,
@@ -15022,6 +15317,23 @@ impl BoringShell {
     ) -> String {
         let (logical_width, logical_height) = viewport;
         match target_id {
+            "broadcast_send_btn" => {
+                let sent = self.submit_broadcast_input();
+                format!("click:broadcast_send:{sent}")
+            }
+            "broadcast_close_all_btn" => {
+                let closed = self.close_selected_sessions();
+                format!("click:broadcast_close_all:{closed}")
+            }
+            "broadcast_clear_btn" => {
+                self.left_rail.clear_multi_select();
+                self.broadcast_input.clear();
+                "click:broadcast_clear".to_owned()
+            }
+            "broadcast_input" | "broadcast_overlay" => {
+                self.focused_id = Some("broadcast_input".to_owned());
+                "click:broadcast_input".to_owned()
+            }
             "modal_scrim" | "ticket_modal_scrim" => {
                 self.close_all_overlays();
                 "click:modal_scrim->close".to_owned()
@@ -15854,6 +16166,14 @@ impl BoringShell {
             .strip_prefix("session_tile_")
             .or_else(|| other.strip_prefix("session_picker_item_"))
         {
+            if other.starts_with("session_tile_")
+                && self.left_rail.cmd_held
+                && self.left_rail.toggle_multi_select(sid)
+            {
+                return format!("cmd_click:session_tile:{sid}");
+            }
+            self.left_rail.clear_multi_select();
+            self.broadcast_input.clear();
             if self.left_rail.sessions().iter().any(|s| s.id == sid)
                 && self.request_selection(SessionIntent::Select(sid.to_owned()))
             {
@@ -16024,6 +16344,7 @@ fn is_non_bouncing_container(id: &str) -> bool {
             | "ticket_detail_modal"
             | "auth_popover"
             | "palette_popover"
+            | "broadcast_overlay"
     )
 }
 
@@ -17597,6 +17918,307 @@ mod helper_intent_tests {
         assert!(shell.take_pty_actions().is_empty());
 
         let _ = std::fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[test]
+    fn cmd_click_toggles_multi_select_and_plain_click_or_escape_clears(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let mut shell = BoringShell::with_v16_demo_workspace();
+        let clock = owo_ctl::UptimeClock;
+        let sessions: Vec<String> = shell
+            .left_rail()
+            .sessions()
+            .iter()
+            .map(|s| s.id.clone())
+            .collect();
+        assert!(sessions.len() >= 3);
+        let s0 = sessions[0].clone();
+        let s1 = sessions[1].clone();
+        let s2 = sessions[2].clone();
+        assert_eq!(shell.left_rail().active_session_id(), s0);
+        assert!(shell.left_rail().selected_session_ids().is_empty());
+
+        // Cmd+Click second session seeds with active session (s0) + s1.
+        let batch = InjectBatchParams {
+            surface: Some("mux".into()),
+            events: vec![InjectEvent::PointerClick {
+                x: 0.0,
+                y: 0.0,
+                button: Some("left".into()),
+                count: 1,
+                target_id: Some(format!("session_tile_{s1}")),
+                meta: true,
+            }],
+            extra: serde_json::Map::new(),
+        };
+        shell.inject_batch(&batch, &clock)?;
+        assert_eq!(shell.left_rail().selected_session_ids(), &[s0.clone(), s1.clone()]);
+
+        // Cmd+Click third session adds s2; Cmd+Click s2 again removes it.
+        let toggle_s2 = InjectBatchParams {
+            surface: Some("mux".into()),
+            events: vec![InjectEvent::PointerClick {
+                x: 0.0,
+                y: 0.0,
+                button: Some("left".into()),
+                count: 1,
+                target_id: Some(format!("session_tile_{s2}")),
+                meta: true,
+            }],
+            extra: serde_json::Map::new(),
+        };
+        shell.inject_batch(&toggle_s2, &clock)?;
+        assert_eq!(
+            shell.left_rail().selected_session_ids(),
+            &[s0.clone(), s1.clone(), s2.clone()]
+        );
+        shell.inject_batch(&toggle_s2, &clock)?;
+        assert_eq!(shell.left_rail().selected_session_ids(), &[s0.clone(), s1.clone()]);
+
+        // Escape clears multi-selection.
+        let esc = InjectBatchParams {
+            surface: Some("mux".into()),
+            events: vec![InjectEvent::KeyTap {
+                key: "Escape".into(),
+                modifiers: Vec::new(),
+                count: 1,
+            }],
+            extra: serde_json::Map::new(),
+        };
+        shell.inject_batch(&esc, &clock)?;
+        assert!(shell.left_rail().selected_session_ids().is_empty());
+
+        // Re-select 2 sessions, then plain click clears multi-selection.
+        shell.inject_batch(&batch, &clock)?;
+        assert_eq!(shell.left_rail().selected_session_ids().len(), 2);
+        let plain_click = InjectBatchParams {
+            surface: Some("mux".into()),
+            events: vec![InjectEvent::PointerClick {
+                x: 0.0,
+                y: 0.0,
+                button: Some("left".into()),
+                count: 1,
+                target_id: Some(format!("session_tile_{s2}")),
+                meta: false,
+            }],
+            extra: serde_json::Map::new(),
+        };
+        shell.inject_batch(&plain_click, &clock)?;
+        assert!(shell.left_rail().selected_session_ids().is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn broadcast_overlay_renders_and_sends_input_to_all_selected_sessions(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let mut shell = BoringShell::with_v16_demo_workspace();
+        let clock = owo_ctl::UptimeClock;
+        let s0 = shell.left_rail().sessions()[0].id.clone();
+        let s1 = shell.left_rail().sessions()[1].id.clone();
+
+        // Not visible in single-select.
+        let (scene_single, _) =
+            shell.build_scene(DEFAULT_CAPTURE_WIDTH, DEFAULT_CAPTURE_HEIGHT, 2.0, 2_000)?;
+        assert!(!scene_single.quads.iter().any(|q| q.id == "broadcast_overlay"));
+
+        // Cmd+Click s1 -> 2 sessions selected -> broadcast overlay appears.
+        shell.inject_batch(
+            &InjectBatchParams {
+                surface: Some("mux".into()),
+                events: vec![InjectEvent::PointerClick {
+                    x: 0.0,
+                    y: 0.0,
+                    button: Some("left".into()),
+                    count: 1,
+                    target_id: Some(format!("session_tile_{s1}")),
+                    meta: true,
+                }],
+                extra: serde_json::Map::new(),
+            },
+            &clock,
+        )?;
+        let (scene_multi, rects_multi) =
+            shell.build_scene(DEFAULT_CAPTURE_WIDTH, DEFAULT_CAPTURE_HEIGHT, 2.0, 2_000)?;
+        assert!(scene_multi.quads.iter().any(|q| q.id == "broadcast_overlay"));
+        assert!(scene_multi
+            .texts
+            .iter()
+            .any(|t| t.id == "broadcast_header" && t.text == "2 sessions selected"));
+        assert!(rects_multi.iter().any(|r| r.id == "broadcast_send_btn"));
+        assert!(rects_multi.iter().any(|r| r.id == "broadcast_close_all_btn"));
+        assert!(rects_multi.iter().any(|r| r.id == "broadcast_clear_btn"));
+
+        // Type "echo hix", Backspace -> "echo hi", Enter -> broadcasts "echo hi\n" to s0 and s1.
+        shell.inject_batch(
+            &InjectBatchParams {
+                surface: Some("mux".into()),
+                events: vec![
+                    InjectEvent::Text {
+                        text: "echo hix".into(),
+                    },
+                    InjectEvent::KeyTap {
+                        key: "Backspace".into(),
+                        modifiers: Vec::new(),
+                        count: 1,
+                    },
+                    InjectEvent::KeyTap {
+                        key: "Enter".into(),
+                        modifiers: Vec::new(),
+                        count: 1,
+                    },
+                ],
+                extra: serde_json::Map::new(),
+            },
+            &clock,
+        )?;
+        assert!(shell.broadcast_input().is_empty());
+        let actions = shell.take_pty_actions();
+        assert_eq!(
+            actions,
+            vec![
+                PtyShellAction::SendInput {
+                    session_id: s0.clone(),
+                    data: "echo hi\n".into(),
+                },
+                PtyShellAction::SendInput {
+                    session_id: s1.clone(),
+                    data: "echo hi\n".into(),
+                },
+            ]
+        );
+
+        // Clicking Send button also broadcasts and clears input.
+        shell.inject_batch(
+            &InjectBatchParams {
+                surface: Some("mux".into()),
+                events: vec![
+                    InjectEvent::Text {
+                        text: "pwd".into(),
+                    },
+                    InjectEvent::PointerClick {
+                        x: 0.0,
+                        y: 0.0,
+                        button: Some("left".into()),
+                        count: 1,
+                        target_id: Some("broadcast_send_btn".into()),
+                        meta: false,
+                    },
+                ],
+                extra: serde_json::Map::new(),
+            },
+            &clock,
+        )?;
+        assert!(shell.broadcast_input().is_empty());
+        let send_actions = shell.take_pty_actions();
+        assert_eq!(
+            send_actions,
+            vec![
+                PtyShellAction::SendInput {
+                    session_id: s0,
+                    data: "pwd\n".into(),
+                },
+                PtyShellAction::SendInput {
+                    session_id: s1,
+                    data: "pwd\n".into(),
+                },
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn broadcast_close_all_queues_session_close_and_clears_selection(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let mut shell = BoringShell::with_v16_demo_workspace();
+        let clock = owo_ctl::UptimeClock;
+        let s0 = shell.left_rail().sessions()[0].id.clone();
+        let s1 = shell.left_rail().sessions()[1].id.clone();
+
+        shell.inject_batch(
+            &InjectBatchParams {
+                surface: Some("mux".into()),
+                events: vec![
+                    InjectEvent::PointerClick {
+                        x: 0.0,
+                        y: 0.0,
+                        button: Some("left".into()),
+                        count: 1,
+                        target_id: Some(format!("session_tile_{s1}")),
+                        meta: true,
+                    },
+                    InjectEvent::PointerClick {
+                        x: 0.0,
+                        y: 0.0,
+                        button: Some("left".into()),
+                        count: 1,
+                        target_id: Some("broadcast_close_all_btn".into()),
+                        meta: false,
+                    },
+                ],
+                extra: serde_json::Map::new(),
+            },
+            &clock,
+        )?;
+        assert!(shell.left_rail().selected_session_ids().is_empty());
+        let closed: Vec<String> = shell
+            .take_pty_actions()
+            .into_iter()
+            .filter_map(|a| match a {
+                PtyShellAction::CloseSession { session_id } => Some(session_id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(closed, vec![s0, s1]);
+        Ok(())
+    }
+
+    #[test]
+    fn multi_select_broadcast_overlay_preserves_layout_invariance(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let mut shell = BoringShell::with_v16_demo_workspace();
+        shell.set_buddy_installed(true);
+        let clock = owo_ctl::UptimeClock;
+        let s1 = shell.left_rail().sessions()[1].id.clone();
+        shell.inject_batch(
+            &InjectBatchParams {
+                surface: Some("mux".into()),
+                events: vec![InjectEvent::PointerClick {
+                    x: 0.0,
+                    y: 0.0,
+                    button: Some("left".into()),
+                    count: 1,
+                    target_id: Some(format!("session_tile_{s1}")),
+                    meta: true,
+                }],
+                extra: serde_json::Map::new(),
+            },
+            &clock,
+        )?;
+        assert!(shell.left_rail().is_multi_select_active());
+
+        shell.set_display_mode(DisplayMode::Boring);
+        let (_, boring_rects) =
+            shell.build_scene(DEFAULT_CAPTURE_WIDTH, DEFAULT_CAPTURE_HEIGHT, 2.0, 4_000)?;
+        shell.set_display_mode(DisplayMode::Fun);
+        let (_, fun_rects) =
+            shell.build_scene(DEFAULT_CAPTURE_WIDTH, DEFAULT_CAPTURE_HEIGHT, 2.0, 4_000)?;
+
+        for id in [
+            "top_bar",
+            "left_rail",
+            "terminal_pane",
+            "right_panel",
+            "broadcast_overlay",
+            "broadcast_input",
+            "broadcast_send_btn",
+            "broadcast_close_all_btn",
+            "broadcast_clear_btn",
+        ] {
+            let b = boring_rects.iter().find(|r| r.id == id);
+            let f = fun_rects.iter().find(|r| r.id == id);
+            assert_eq!(b, f, "layout rect mismatch for {id}");
+        }
         Ok(())
     }
 }

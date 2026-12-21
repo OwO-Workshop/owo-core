@@ -2815,12 +2815,21 @@ mod macos_window {
         // terminal viewport, but forward native `clickCount >= 2` (word/line selection) whenever
         // PTY mouse reporting did not claim the press (`#348` handoff).
         if !terminal_captured_pointer_down() || (count >= 2 && !terminal_captured_pty_mouse()) {
+            let cmd_down = get_sel(c"modifierFlags")
+                .ok()
+                .map(|sel| {
+                    // SAFETY: Valid `NSEvent*` on main thread.
+                    let flags: usize = unsafe { msg_send!(ev, sel => usize) };
+                    (flags & NS_EVENT_MODIFIER_COMMAND) != 0
+                })
+                .unwrap_or(false);
             dispatch_ui_events(vec![InjectEvent::PointerClick {
                 x: pt.x,
                 y: pt.y,
                 button: Some("left".into()),
                 count,
                 target_id: None,
+                meta: cmd_down,
             }]);
         }
     }
@@ -2858,6 +2867,7 @@ mod macos_window {
                 button: Some("right".into()),
                 count: 1,
                 target_id: None,
+                meta: false,
             }]);
         }
     }
@@ -6134,6 +6144,7 @@ mod tests {
             button: Some("left".to_owned()),
             count: 1,
             target_id: None,
+                meta: false,
         }];
         assert_eq!(
             macos_window::classify_input_wake_action(
