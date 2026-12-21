@@ -931,23 +931,11 @@ struct LiveSessionTemplate {
     icon: PxIcon,
 }
 
-const LIVE_SESSION_TEMPLATES: [LiveSessionTemplate; 3] = [
-    LiveSessionTemplate {
-        id: "live-local-cwd",
-        name: "Local Shell (zsh)",
-        icon: PxIcon::Terminal,
-    },
-    LiveSessionTemplate {
-        id: "live-workspace",
-        name: "Workspace Shell",
-        icon: PxIcon::Files,
-    },
-    LiveSessionTemplate {
-        id: "live-home",
-        name: "Home Shell (~)",
-        icon: PxIcon::Terminal,
-    },
-];
+const LIVE_SESSION_TEMPLATES: [LiveSessionTemplate; 1] = [LiveSessionTemplate {
+    id: "live-local-cwd",
+    name: "Local Shell (zsh)",
+    icon: PxIcon::Terminal,
+}];
 
 /// Supported coding-agent selector pills in the live Session Picker (`Tab` / click).
 const LIVE_PICKER_AGENTS: [(&str, &str); 9] = [
@@ -965,59 +953,41 @@ const LIVE_PICKER_AGENTS: [(&str, &str); 9] = [
 #[derive(Debug, Clone, Copy)]
 struct LiveAgentPreset {
     id: &'static str,
-    agent: &'static str,
     name: &'static str,
-    icon: PxIcon,
 }
 
 const LIVE_AGENT_PRESETS: [LiveAgentPreset; 8] = [
     LiveAgentPreset {
         id: "live-agent-claude",
-        agent: "claude",
         name: "Claude Code",
-        icon: PxIcon::Terminal,
     },
     LiveAgentPreset {
         id: "live-agent-codex",
-        agent: "codex",
         name: "Codex CLI",
-        icon: PxIcon::Terminal,
     },
     LiveAgentPreset {
         id: "live-agent-agy",
-        agent: "agy",
         name: "Antigravity",
-        icon: PxIcon::Terminal,
     },
     LiveAgentPreset {
         id: "live-agent-gemini",
-        agent: "gemini",
         name: "Gemini CLI",
-        icon: PxIcon::Terminal,
     },
     LiveAgentPreset {
         id: "live-agent-opencode",
-        agent: "opencode",
         name: "OpenCode",
-        icon: PxIcon::Terminal,
     },
     LiveAgentPreset {
         id: "live-agent-aider",
-        agent: "aider",
         name: "Aider",
-        icon: PxIcon::Terminal,
     },
     LiveAgentPreset {
         id: "live-agent-kimi",
-        agent: "kimi",
         name: "Kimi CLI",
-        icon: PxIcon::Terminal,
     },
     LiveAgentPreset {
         id: "live-agent-grok",
-        agent: "grok",
         name: "Grok CLI",
-        icon: PxIcon::Terminal,
     },
 ];
 
@@ -3126,8 +3096,7 @@ impl BoringShell {
             base + extra + if creator.error.is_some() { 20.0 } else { 0.0 }
         } else if self.live_workspace {
             let custom_rows = self.custom_session_presets.len().div_ceil(3);
-            let local_agent_rows =
-                (LIVE_SESSION_TEMPLATES.len() + LIVE_AGENT_PRESETS.len()).div_ceil(3);
+            let local_agent_rows = LIVE_SESSION_TEMPLATES.len().div_ceil(3);
             let host_rows = self.live_remote_hosts.len().div_ceil(3);
             let plugin_rows = self.live_plugin_slots.len().div_ceil(3);
             let mut h = 38.0 + 32.0 + 34.0 + 22.0 + (local_agent_rows as f64) * 74.0 + 18.0;
@@ -5104,7 +5073,6 @@ impl BoringShell {
         let mut ids = Vec::with_capacity(
             self.custom_session_presets.len()
                 + LIVE_SESSION_TEMPLATES.len()
-                + LIVE_AGENT_PRESETS.len()
                 + self.live_remote_hosts.len()
                 + self.live_plugin_slots.len(),
         );
@@ -5113,9 +5081,6 @@ impl BoringShell {
         }
         for tpl in &LIVE_SESSION_TEMPLATES {
             ids.push(tpl.id.to_owned());
-        }
-        for preset in &LIVE_AGENT_PRESETS {
-            ids.push(preset.id.to_owned());
         }
         for host in &self.live_remote_hosts {
             ids.push(format!("live-host-{}", host.host_id));
@@ -9442,18 +9407,12 @@ impl BoringShell {
 
             let total_live_slots = self.custom_session_presets.len()
                 + LIVE_SESSION_TEMPLATES.len()
-                + LIVE_AGENT_PRESETS.len()
                 + self.live_remote_hosts.len()
                 + self.live_plugin_slots.len();
             let selected = self.session_picker_idx % total_live_slots.max(1);
             let card_h = 66.0;
             let active_dir_name = workspace_name_from_cwd(self.active_session_cwd());
-            let ws_dir_name = workspace_name_from_cwd(&self.workspace_root_cwd);
-            let local_subtitles = [
-                format!("{} · {}", self.local_hostname, active_dir_name),
-                format!("{} · {}", self.local_hostname, ws_dir_name),
-                format!("{} · ~", self.local_hostname),
-            ];
+            let local_subtitles = [format!("{} · {}", self.local_hostname, active_dir_name)];
             let active_default = self.effective_default_session_preset();
 
             let mut cur_y = agent_bar_y + extra_height + 30.0;
@@ -9515,21 +9474,6 @@ impl BoringShell {
                         z_layer: Z_MODAL,
                     });
                 } else {
-                    if is_default {
-                        scene.push_text(SceneText {
-                            id: format!("{card_id}_default_badge"),
-                            x: cx + 4.0,
-                            y: cy + 4.0,
-                            width: 44.0,
-                            height: 12.0,
-                            text: "★ ⌘N".into(),
-                            font_size: 7.5,
-                            bold: true,
-                            color: t.accent,
-                            align: TextAlign::Left,
-                            z_layer: Z_MODAL,
-                        });
-                    }
                     push_px_icon_themed(
                         scene,
                         theme.mode,
@@ -9686,14 +9630,14 @@ impl BoringShell {
                 global_idx += self.custom_session_presets.len();
             }
 
-            let local_agent_count = LIVE_SESSION_TEMPLATES.len() + LIVE_AGENT_PRESETS.len();
+            let local_count = LIVE_SESSION_TEMPLATES.len();
             scene.push_text(SceneText {
                 id: "session_picker_sec_lbl".into(),
                 x: mx + 14.0,
                 y: cur_y,
                 width: 220.0,
                 height: 16.0,
-                text: "LOCAL & AGENT SESSIONS".into(),
+                text: "BUILT-IN SESSION".into(),
                 font_size: 9.5,
                 bold: true,
                 color: t.muted,
@@ -9706,7 +9650,7 @@ impl BoringShell {
                 y: cur_y,
                 width: 100.0,
                 height: 16.0,
-                text: format!("{local_agent_count} SLOTS"),
+                text: format!("{local_count} SLOT"),
                 font_size: 9.5,
                 bold: true,
                 color: t.muted,
@@ -9733,33 +9677,42 @@ impl BoringShell {
                         tpl.name.to_owned(),
                         local_subtitles[li].clone(),
                     );
+                    if tpl.id == "live-local-cwd" {
+                        let show_shortcut = is_def && card_w >= 144.0;
+                        let star_width = if show_shortcut { 34.0 } else { 18.0 };
+                        let star_id = "session_picker_default_shell";
+                        let star_q = SceneQuad::new(
+                            star_id,
+                            "modal_action",
+                            cx + 4.0,
+                            cy + 4.0,
+                            star_width,
+                            16.0,
+                            if is_def { t.accent } else { pill_bg(theme) },
+                        )
+                        .with_border(if is_def { t.accent } else { t.border }, 1.0)
+                        .with_z_layer(Z_MODAL);
+                        hit_rects.push(star_q.to_layout_rect());
+                        scene.push_quad(star_q);
+                        scene.push_text(SceneText {
+                            id: format!("{star_id}_txt"),
+                            x: cx + 4.0,
+                            y: cy + 4.0,
+                            width: star_width,
+                            height: 16.0,
+                            text: if show_shortcut { "★ ⌘N" } else { "★" }.into(),
+                            font_size: 8.5,
+                            bold: true,
+                            color: if is_def { t.bg } else { t.muted },
+                            align: TextAlign::Center,
+                            z_layer: Z_MODAL,
+                        });
+                    }
                 }
                 global_idx += 1;
             }
-            for (ai, preset) in LIVE_AGENT_PRESETS.iter().enumerate() {
-                let grid_pos = LIVE_SESSION_TEMPLATES.len() + ai;
-                let cx = grid_x + ((grid_pos % cols) as f64) * (card_w + gap);
-                let cy = cur_y + ((grid_pos / cols) as f64) * (card_h + gap);
-                let is_def = active_default == preset.agent;
-                if cy + card_h <= max_modal_y {
-                    push_live_card(
-                        scene,
-                        hit_rects,
-                        format!("session_picker_core_{}", preset.id),
-                        cx,
-                        cy,
-                        global_idx == selected,
-                        is_def,
-                        preset.icon,
-                        t.text,
-                        preset.name.to_owned(),
-                        format!("{} · {}", preset.agent, active_dir_name),
-                    );
-                }
-                global_idx += 1;
-            }
-            let local_agent_rows = local_agent_count.div_ceil(cols);
-            cur_y += (local_agent_rows as f64) * (card_h + gap) + 4.0;
+            let local_rows = local_count.div_ceil(cols);
+            cur_y += (local_rows as f64) * (card_h + gap) + 4.0;
 
             if !self.live_remote_hosts.is_empty() && cur_y + 20.0 <= max_modal_y {
                 scene.push_text(SceneText {
@@ -16083,6 +16036,11 @@ impl BoringShell {
         }
         if let Some(id) = other.strip_prefix("session_picker_edit_") {
             return self.edit_session_preset(id);
+        }
+        if other == "session_picker_default_shell"
+            && self.set_default_session_preset(Some("shell"), now_ms)
+        {
+            return "click:session_picker_default_shell".to_owned();
         }
         if let Some(preset_id) = other.strip_prefix("session_picker_custom_default_") {
             if self.set_default_session_preset(Some(preset_id), now_ms) {

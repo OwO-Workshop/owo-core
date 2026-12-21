@@ -157,3 +157,95 @@ fn compact_picker_has_distinct_targets_and_keyboard_edit_cancels_cleanly() -> Re
     assert!(shell.take_pty_actions().is_empty());
     Ok(())
 }
+
+#[test]
+fn cmd_n_x2_has_single_builtin_shell_tile_and_default_picker_controls_cmd_n() -> Result {
+    let mut shell = BoringShell::with_v16_live_workspace(None, None);
+    let clock = ManualClock::new(100);
+
+    // 1. Open Cmd+N x2 launcher: exactly 1 built-in tile (shell) and no extra built-in agent tiles.
+    let res = shell.inject_batch(&batch(vec![key("n"), key("n")]), &clock)?;
+    assert!(res.session_picker_open);
+    let (_scene, rects) = shell.build_scene(1024, 768, 1.0, 100)?;
+    let core_tiles: Vec<&str> = rects
+        .iter()
+        .filter(|r| r.id.starts_with("session_picker_core_"))
+        .map(|r| r.id.as_str())
+        .collect();
+    assert_eq!(core_tiles, vec!["session_picker_core_live-local-cwd"]);
+    assert!(rects.iter().any(|r| r.id == "session_picker_default_shell"));
+    assert_eq!(shell.effective_default_session_preset(), "shell");
+
+    // 2. Add a custom preset, mark it as default via the launcher's star button, and verify single Cmd+N spawns it.
+    let custom = CustomSessionPreset {
+        id: "dev-claude".into(),
+        name: "Dev Claude".into(),
+        agent_kind: "claude".into(),
+        command: "claude".into(),
+        args: vec!["--continue".into()],
+        workspace_mode: SessionWorkspaceMode::Current,
+        setup_commands: Vec::new(),
+    };
+    shell.upsert_custom_session_preset(custom, false, 110)?;
+    shell.inject_batch(&batch(vec![click("session_picker_custom_default_dev-claude")]), &clock)?;
+    assert_eq!(shell.effective_default_session_preset(), "dev-claude");
+
+    // Close picker and trigger single Cmd+N -> spawns custom preset.
+    shell.inject_batch(
+        &batch(vec![InjectEvent::KeyTap {
+            key: "Escape".into(),
+            modifiers: Vec::new(),
+            count: 1,
+        }]),
+        &clock,
+    )?;
+    let _ = shell.take_pty_actions();
+    clock.advance_ms(100);
+    shell.inject_batch(&batch(vec![key("n")]), &clock)?;
+    assert!(shell.poll_pending_chords(200 + WINDOW));
+    let actions = shell.take_pty_actions();
+    assert!(
+        actions.iter().any(|a| matches!(
+            a,
+            PtyShellAction::CreateSession {
+                preset_id: Some(pid),
+                agent: Some(ag),
+                ..
+            } if pid == "dev-claude" && ag == "claude"
+        )),
+        "expected single Cmd+N to spawn dev-claude preset, got {actions:?}"
+    );
+
+    // 3. Reopen Cmd+N x2 and click the shell tile's star button to switch default back to shell.
+    clock.advance_ms(400);
+    shell.inject_batch(&batch(vec![key("n"), key("n")]), &clock)?;
+    clock.advance_ms(10);
+    shell.inject_batch(&batch(vec![click("session_picker_default_shell")]), &clock)?;
+    assert_eq!(shell.effective_default_session_preset(), "shell");
+    clock.advance_ms(10);
+    shell.inject_batch(
+        &batch(vec![InjectEvent::KeyTap {
+            key: "Escape".into(),
+            modifiers: Vec::new(),
+            count: 1,
+        }]),
+        &clock,
+    )?;
+    let _ = shell.take_pty_actions();
+    clock.advance_ms(80);
+    shell.inject_batch(&batch(vec![key("n")]), &clock)?;
+    assert!(shell.poll_pending_chords(700 + WINDOW));
+    let actions = shell.take_pty_actions();
+    assert!(
+        actions.iter().any(|a| matches!(
+            a,
+            PtyShellAction::CreateSession {
+                preset_id: None,
+                agent: Some(ag),
+                ..
+            } if ag == "shell"
+        )),
+        "expected single Cmd+N to spawn shell after switching default back, got {actions:?}"
+    );
+    Ok(())
+}
