@@ -3,7 +3,7 @@
 //! Renders:
 //! - Crisp `.v16-frame` outer panel at `Z_PANEL` with mixed-case `PxIcon` tabs (`Tickets`, `Speak`, `Artifacts`)
 //! - **Tickets tab** + biome-overgrown **Ticket Detail Modal** (`Z_MODAL_SCRIM` / `Z_MODAL` / `Z_MODAL_ORNAMENT`)
-//! - **Speak tab** with live Floating Pill preview (`BuddyCatalog` sprite + 8-bar pixel waveform) and 4 transcripts
+//! - **Speak tab** with **Dictate** and **Meeting** action buttons and recent transcripts
 //!   with `[← Insert into Terminal]` buttons (`speak_insert_<idx>`)
 //! - **Artifacts tab** with single-row OwO artifacts and clickable inline preview / external open state
 
@@ -12,12 +12,10 @@ use std::path::PathBuf;
 use owo_ctl::LayoutRect;
 
 use crate::anim::{derive_anim_seed, OrganicAnim, SeededAnimation};
-use crate::atlas_cache::{BuddyBadge, BuddyCatalog, BuddyPose, BuddyStyle};
+use crate::atlas_cache::{BuddyBadge, BuddyCatalog, BuddyPose};
 use crate::biome_art;
 use crate::palette::ResolvedTheme;
-use crate::px_icon::{
-    push_px_icon, px_icon_rgba, status_pip_sprite, BuddyAccessory, BuddyHat, PxIcon, StatusPipKind,
-};
+use crate::px_icon::{push_px_icon, px_icon_rgba, status_pip_sprite, PxIcon, StatusPipKind};
 use crate::render_target::{
     push_pixel_scrollbar, ColorRgba, PixelScrollbarParams, Rect, RenderScene, SceneGlow, SceneQuad,
     SceneText, TextAlign, Z_MODAL, Z_MODAL_SCRIM, Z_PANEL, PIXEL_SCROLLBAR_WIDTH,
@@ -117,7 +115,7 @@ const RIGHT_PANEL_SCROLLBAR_GUTTER: f64 = 10.0;
 const RIGHT_PANEL_PAD: f64 = 10.0;
 const RIGHT_PANEL_TAB_H: f64 = 26.0;
 const RIGHT_PANEL_SECTION_HDR_H: f64 = 24.0;
-const RIGHT_PANEL_SPEAK_STAGE_H: f64 = 58.0;
+const RIGHT_PANEL_SPEAK_STAGE_H: f64 = 36.0;
 const RIGHT_PANEL_SPEAK_STAGE_GAP: f64 = 10.0;
 const RIGHT_PANEL_ARTIFACT_PREVIEW_H: f64 = 84.0;
 const RIGHT_PANEL_ARTIFACT_PREVIEW_GAP: f64 = 8.0;
@@ -163,6 +161,8 @@ pub struct RightPanelState {
     pub is_open: bool,
     pub active_tab: RightPanelTab,
     pub speak_status: SpeakStatus,
+    /// Whether an OwO Speak meeting recording is currently active.
+    pub speak_meeting_active: bool,
     /// Whether `owo-speak` daemon is currently online (false shows `SPEAK OFFLINE` in live mode).
     pub speak_online: bool,
     /// Truthful empty-state message shown in Tickets tab when `tickets.is_empty()`.
@@ -222,6 +222,7 @@ impl RightPanelState {
             is_open: true,
             active_tab: RightPanelTab::Tickets,
             speak_status: SpeakStatus::Idle,
+            speak_meeting_active: false,
             speak_online: true,
             tickets_empty_reason: None,
             tickets_updated_unix_ms: None,
@@ -335,6 +336,7 @@ impl RightPanelState {
             is_open: true,
             active_tab: RightPanelTab::Tickets,
             speak_status: SpeakStatus::Idle,
+            speak_meeting_active: false,
             speak_online: false,
             tickets_empty_reason: Some("No open issues".into()),
             tickets_updated_unix_ms: None,
@@ -854,7 +856,7 @@ impl RightPanelState {
         width: f64,
         height: f64,
         theme: &ResolvedTheme,
-        buddy_catalog: &BuddyCatalog,
+        _buddy_catalog: &BuddyCatalog,
         scene: &mut RenderScene,
         hit_rects: &mut Vec<LayoutRect>,
     ) {
@@ -975,7 +977,6 @@ impl RightPanelState {
         let max_y = y + height - pad;
         let mut sink = SceneSink {
             theme,
-            buddy_catalog,
             scene,
             hit_rects,
         };
@@ -1169,7 +1170,6 @@ impl RightPanelState {
         let status_w = (status_raw.len() as f64 * 6.0 + 14.0).clamp(36.0, 108.0);
         let mut modal_sink = SceneSink {
             theme,
-            buddy_catalog: BuddyCatalog::global(),
             scene,
             hit_rects,
         };
@@ -1694,238 +1694,140 @@ impl RightPanelState {
         let t = &theme.tokens;
         let is_fun = theme.mode == DisplayMode::Fun;
 
-        // Section 1: OWO SPEAK FLOATING PILL | PIXEL-BIOME (or CLEAN-STUDIO)
-        let mode_tag = if is_fun {
-            "PIXEL-BIOME"
+        // Section 1: OWO SPEAK | status tag + Dictate / Meeting action buttons
+        let status_tag = if !self.speak_online {
+            "OFFLINE"
+        } else if self.speak_meeting_active {
+            "MEETING"
         } else {
-            "CLEAN-STUDIO"
+            match self.speak_status {
+                SpeakStatus::Idle => "READY",
+                SpeakStatus::Listening => "LISTENING",
+                SpeakStatus::Transcribing => "TRANSCRIBING",
+            }
         };
         row_y = append_section_header(
             sink,
-            "right_speak_pill_sec",
+            "right_speak_controls_sec",
             rx,
             row_y,
             inner_w,
-            "OWO SPEAK FLOATING PILL",
-            mode_tag,
+            "OWO SPEAK",
+            status_tag,
         );
 
-        let stage_h = 58.0;
+        let stage_h = RIGHT_PANEL_SPEAK_STAGE_H;
         if row_y + stage_h <= max_y {
-            let active = self.speak_status.is_active();
-            sink.scene.push_quad(
-                SceneQuad::new(
-                    "right_speak_pill_stage",
-                    "decoration",
-                    rx,
-                    row_y,
-                    inner_w,
-                    stage_h,
-                    stage_bg(theme),
-                )
-                .with_border(t.border_hi, 1.0)
-                .with_z_layer(Z_PANEL),
+            let btn_gap = 8.0;
+            let btn_w = ((inner_w - btn_gap) * 0.5).floor().max(60.0);
+            let btn_h = stage_h;
+            let btn_radius = if is_fun { 0.0 } else { 6.0 };
+
+            let dictate_active = self.speak_status.is_active();
+            let dictate_hovered = self.hovered_id.as_deref() == Some("right_speak_dictate_btn");
+            let dictate_x = rx;
+            let dictate_bg = if dictate_active {
+                t.accent
+            } else {
+                card_bg(theme)
+            };
+            let dictate_border = if dictate_active || dictate_hovered {
+                t.accent
+            } else {
+                t.border_hi
+            };
+            let dictate_fg = if dictate_active { t.bg } else { t.text };
+
+            let dictate_quad = SceneQuad::new(
+                "right_speak_dictate_btn",
+                "button",
+                dictate_x,
+                row_y,
+                btn_w,
+                btn_h,
+                dictate_bg,
+            )
+            .with_border(dictate_border, if dictate_active { 1.5 } else { 1.0 })
+            .with_radius(btn_radius)
+            .with_z_layer(Z_PANEL);
+            sink.hit_rects.push(dictate_quad.to_layout_rect());
+            sink.scene.push_quad(dictate_quad);
+            push_px_icon_themed(
+                sink.scene,
+                theme.mode,
+                "right_speak_dictate_icon",
+                PxIcon::Mic,
+                Rect::new(dictate_x + 10.0, row_y + (btn_h - 11.0) * 0.5, 11.0, 11.0),
+                Some(if dictate_active { t.bg } else { t.accent }),
+                Z_PANEL,
             );
-
-            let pill_w = (inner_w - 28.0).clamp(120.0, 238.0);
-            let pill_h = 38.0;
-            let px = rx + ((inner_w - pill_w) * 0.5).floor();
-            let py = row_y + ((stage_h - pill_h) * 0.5).floor();
-
-            if active {
-                sink.scene.push_quad(
-                    SceneQuad::new(
-                        "right_speak_glow",
-                        "glow",
-                        px - 3.0,
-                        py - 3.0,
-                        pill_w + 6.0,
-                        pill_h + 6.0,
-                        t.glow,
-                    )
-                    .with_radius(if is_fun { 0.0 } else { 19.0 })
-                    .with_z_layer(Z_PANEL),
-                );
-            }
-
-            let pill_quad = if is_fun {
-                SceneQuad::new(
-                    "right_speak_pill_card",
-                    "decoration",
-                    px,
-                    py,
-                    pill_w,
-                    pill_h,
-                    t.panel_2,
-                )
-                .with_border(t.accent, 2.0)
-                .with_shadow(4.0, 4.0, 165)
-                .with_z_layer(Z_PANEL)
-            } else {
-                SceneQuad::new(
-                    "right_speak_pill_card",
-                    "decoration",
-                    px,
-                    py,
-                    pill_w,
-                    pill_h,
-                    t.panel,
-                )
-                .with_border(if active { t.accent } else { t.border_hi }, 1.0)
-                .with_radius(19.0)
-                .with_shadow(0.0, 2.0, 56)
-                .with_z_layer(Z_PANEL)
-            };
-            sink.scene.push_quad(pill_quad);
-
-            // Left icon/buddy inside Floating Pill
-            let wave_x = if is_fun {
-                let pose = if active {
-                    BuddyPose::Waving
-                } else {
-                    self.buddy_pose
-                };
-                let badge = if active {
-                    BuddyBadge::None
-                } else {
-                    self.buddy_badge
-                };
-                let buddy_anim = OrganicAnim::new(pose.frame_duration_ms().saturating_mul(8), 10);
-                let buddy_seed = derive_anim_seed(sink.scene.anim_seed, "speak_pill_buddy");
-                let frame_idx =
-                    buddy_anim.step(sink.scene.frame_time_ms, buddy_seed, 8, self.reduce_motion)
-                        as u32;
-                sink.buddy_catalog.push_buddy_composite(
-                    sink.scene,
-                    "right_speak_pill_buddy",
-                    &self.speak_buddy_id,
-                    (pose, frame_idx),
-                    Rect::new(px + 10.0, py + 7.0, 24.0, 24.0),
-                    BuddyStyle {
-                        hat: BuddyHat::Auto,
-                        accessory: BuddyAccessory::None,
-                        badge,
-                        biome_id: &theme.palette_id,
-                        flip_x: false,
-                        z_layer: Z_PANEL,
-                    },
-                );
-                px + 42.0
-            } else {
-                let dot_color = if !self.speak_online {
-                    t.idle
-                } else {
-                    match self.speak_status {
-                        SpeakStatus::Idle => t.ok,
-                        SpeakStatus::Listening => t.accent,
-                        SpeakStatus::Transcribing => t.warn,
-                    }
-                };
-                sink.scene.push_quad(
-                    SceneQuad::new(
-                        "right_speak_status_dot",
-                        "decoration",
-                        px + 12.0,
-                        py + 16.0,
-                        6.0,
-                        6.0,
-                        dot_color,
-                    )
-                    .with_radius(3.0)
-                    .with_z_layer(Z_PANEL),
-                );
-                push_px_icon_themed(
-                    sink.scene,
-                    theme.mode,
-                    "right_speak_pill_mic",
-                    PxIcon::Mic,
-                    Rect::new(px + 22.0, py + 13.5, 11.0, 11.0),
-                    Some(t.accent),
-                    Z_PANEL,
-                );
-                px + 39.0
-            };
-
-            // 8-bar pixel waveform
-            let max_bar_h = 16.0;
-            let bar_base_y = py + pill_h - 10.0;
-            let wave_anim = OrganicAnim::new(1_680, 12);
-            for (bi, &raw_amp) in self.speak_bars.iter().enumerate() {
-                let eff_amp = if active {
-                    if self.reduce_motion {
-                        raw_amp.clamp(25, 95)
-                    } else {
-                        let w_seed =
-                            derive_anim_seed(sink.scene.anim_seed, &format!("speak_wave_{bi}"));
-                        let phase =
-                            wave_anim.step(sink.scene.frame_time_ms, w_seed, 8, false) as usize;
-                        let wave = [34u8, 68, 92, 54, 86, 62, 40, 74][phase];
-                        ((u16::from(raw_amp) + u16::from(wave)) / 2).clamp(22, 100) as u8
-                    }
-                } else {
-                    20
-                };
-                let bh = (max_bar_h * (f64::from(eff_amp) / 100.0)).clamp(3.0, max_bar_h);
-                sink.scene.push_quad(
-                    SceneQuad::new(
-                        format!("right_speak_wave_bar_{bi}"),
-                        "decoration",
-                        wave_x + (bi as f64) * 5.0,
-                        bar_base_y - bh,
-                        3.0,
-                        bh,
-                        t.accent,
-                    )
-                    .with_z_layer(Z_PANEL),
-                );
-            }
-
-            // Stacked Speak status headline + biome/encryption subtitle
-            let txt_x = wave_x + 44.0;
-            let txt_w = (px + pill_w - txt_x - 8.0).max(40.0);
-            let headline = if !self.speak_online {
-                "SPEAK OFFLINE"
-            } else {
-                match self.speak_status {
-                    SpeakStatus::Idle => "SPEAK READY",
-                    SpeakStatus::Listening => "SPEAK LIVE",
-                    SpeakStatus::Transcribing => "TRANSCRIBING",
-                }
-            };
-            let enc_tag = if self.speak_encrypted {
-                ".owoe · keychain"
-            } else {
-                "0600 · local"
-            };
-            let subtitle = format!("{} · {}", theme.short_label, enc_tag);
             sink.scene.push_text(SceneText {
-                id: "right_speak_pill_headline".into(),
-                x: txt_x,
-                y: py + 5.0,
-                width: txt_w,
-                height: 14.0,
-                text: headline.into(),
-                font_size: 10.5,
+                id: "right_speak_dictate_label".into(),
+                x: dictate_x + 24.0,
+                y: row_y + 10.0,
+                width: (btn_w - 30.0).max(32.0),
+                height: 16.0,
+                text: if dictate_active {
+                    "Stop Dictate".into()
+                } else {
+                    "Dictate".into()
+                },
+                font_size: 11.0,
                 bold: true,
-                color: t.text,
-                align: TextAlign::Left,
-                z_layer: Z_PANEL,
-            });
-            sink.scene.push_text(SceneText {
-                id: "right_speak_pill_sub".into(),
-                x: txt_x,
-                y: py + 20.0,
-                width: txt_w,
-                height: 12.0,
-                text: subtitle,
-                font_size: 8.5,
-                bold: false,
-                color: t.muted,
-                align: TextAlign::Left,
+                color: dictate_fg,
+                align: TextAlign::Center,
                 z_layer: Z_PANEL,
             });
 
-            row_y += stage_h + 10.0;
+            let meeting_active = self.speak_meeting_active;
+            let meeting_hovered = self.hovered_id.as_deref() == Some("right_speak_meeting_btn");
+            let meeting_x = dictate_x + btn_w + btn_gap;
+            let meeting_w = (inner_w - btn_w - btn_gap).max(60.0);
+            let meeting_bg = if meeting_active {
+                t.accent
+            } else {
+                card_bg(theme)
+            };
+            let meeting_border = if meeting_active || meeting_hovered {
+                t.accent
+            } else {
+                t.border_hi
+            };
+            let meeting_fg = if meeting_active { t.bg } else { t.text };
+
+            let meeting_quad = SceneQuad::new(
+                "right_speak_meeting_btn",
+                "button",
+                meeting_x,
+                row_y,
+                meeting_w,
+                btn_h,
+                meeting_bg,
+            )
+            .with_border(meeting_border, if meeting_active { 1.5 } else { 1.0 })
+            .with_radius(btn_radius)
+            .with_z_layer(Z_PANEL);
+            sink.hit_rects.push(meeting_quad.to_layout_rect());
+            sink.scene.push_quad(meeting_quad);
+            sink.scene.push_text(SceneText {
+                id: "right_speak_meeting_label".into(),
+                x: meeting_x + 8.0,
+                y: row_y + 10.0,
+                width: (meeting_w - 16.0).max(32.0),
+                height: 16.0,
+                text: if meeting_active {
+                    "Stop Meeting".into()
+                } else {
+                    "Meeting".into()
+                },
+                font_size: 11.0,
+                bold: true,
+                color: meeting_fg,
+                align: TextAlign::Center,
+                z_layer: Z_PANEL,
+            });
+
+            row_y += stage_h + RIGHT_PANEL_SPEAK_STAGE_GAP;
         }
 
         // Section 2: OWO SPEAK TRANSCRIPTS | N RECENT
@@ -2357,7 +2259,6 @@ impl RightPanelState {
 
 struct SceneSink<'a> {
     theme: &'a ResolvedTheme,
-    buddy_catalog: &'a BuddyCatalog,
     scene: &'a mut RenderScene,
     hit_rects: &'a mut Vec<LayoutRect>,
 }
@@ -2442,14 +2343,6 @@ pub(crate) fn pill_bg(theme: &ResolvedTheme) -> ColorRgba {
         ColorRgba::rgb(0xe2, 0xe6, 0xee)
     } else {
         ColorRgba::rgba(0, 0, 0, 97)
-    }
-}
-
-pub(crate) fn stage_bg(theme: &ResolvedTheme) -> ColorRgba {
-    if is_light_theme(theme) {
-        theme.tokens.surface
-    } else {
-        ColorRgba::rgba(0, 0, 0, 56)
     }
 }
 

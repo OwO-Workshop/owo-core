@@ -222,7 +222,7 @@ fn right_panel_speak_pill_waveforms_and_4_transcripts_with_insert_targets() -> T
     let mut panel = RightPanelState::default_seeded();
     panel.set_tab(RightPanelTab::Speak);
 
-    // Fun mode idle: PIXEL-BIOME + BuddyCatalog sprite + 8 waveform bars + SPEAK READY + Temple · 0600 · local + 4 transcripts.
+    // Fun mode idle: OWO SPEAK + READY + Dictate & Meeting buttons (zero buddy sprite) + 4 transcripts.
     let mut fun_scene = RenderScene::new(
         340,
         840,
@@ -243,29 +243,27 @@ fn right_panel_speak_pill_waveforms_and_4_transcripts_with_insert_targets() -> T
         &mut fun_hits,
     );
 
+    assert!(fun_scene.texts.iter().any(|t| t.text == "OWO SPEAK"));
+    assert!(fun_scene.texts.iter().any(|t| t.text == "READY"));
+    assert!(
+        !fun_scene
+            .sprites
+            .iter()
+            .any(|s| s.id == "right_speak_pill_buddy"),
+        "Speak tab must not render the little buddy preview"
+    );
     assert!(fun_scene
-        .texts
+        .quads
         .iter()
-        .any(|t| t.text == "OWO SPEAK FLOATING PILL"));
-    assert!(fun_scene.texts.iter().any(|t| t.text == "PIXEL-BIOME"));
+        .any(|q| q.id == "right_speak_dictate_btn"));
     assert!(fun_scene
-        .sprites
+        .quads
         .iter()
-        .any(|s| s.id == "right_speak_pill_buddy"));
-    for bi in 0..8 {
-        assert!(
-            fun_scene
-                .quads
-                .iter()
-                .any(|q| q.id == format!("right_speak_wave_bar_{bi}")),
-            "missing Speak waveform bar {bi}"
-        );
-    }
-    assert!(fun_scene.texts.iter().any(|t| t.text == "SPEAK READY"));
-    assert!(fun_scene
-        .texts
-        .iter()
-        .any(|t| t.text == "Temple · 0600 · local"));
+        .any(|q| q.id == "right_speak_meeting_btn"));
+    assert!(fun_scene.texts.iter().any(|t| t.text == "Dictate"));
+    assert!(fun_scene.texts.iter().any(|t| t.text == "Meeting"));
+    assert!(find_rect(&fun_hits, "right_speak_dictate_btn").is_some());
+    assert!(find_rect(&fun_hits, "right_speak_meeting_btn").is_some());
     assert!(fun_scene
         .texts
         .iter()
@@ -288,9 +286,9 @@ fn right_panel_speak_pill_waveforms_and_4_transcripts_with_insert_targets() -> T
     let fun_png = encode_rgba_png(fun_frame.width, fun_frame.height, &fun_frame.rgba_pixels)?;
     assert_valid_png(&fun_png);
 
-    // Boring mode Listening + encrypted vault: CLEAN-STUDIO + clean dot + SPEAK LIVE + .owoe · keychain.
+    // Boring mode Listening + active meeting: LISTENING/MEETING + Stop Dictate & Stop Meeting labels.
     panel.speak_status = SpeakStatus::Listening;
-    panel.speak_encrypted = true;
+    panel.speak_meeting_active = true;
     let mut boring_scene = RenderScene::new(
         340,
         840,
@@ -309,17 +307,11 @@ fn right_panel_speak_pill_waveforms_and_4_transcripts_with_insert_targets() -> T
         &mut boring_scene,
         &mut boring_hits,
     );
-    assert!(boring_scene.texts.iter().any(|t| t.text == "CLEAN-STUDIO"));
-    assert!(boring_scene
-        .quads
-        .iter()
-        .any(|q| q.id == "right_speak_status_dot"));
-    assert!(boring_scene.quads.iter().any(|q| q.kind == "glow"));
-    assert!(boring_scene.texts.iter().any(|t| t.text == "SPEAK LIVE"));
-    assert!(boring_scene
-        .texts
-        .iter()
-        .any(|t| t.text.contains(".owoe · keychain")));
+    assert!(boring_scene.texts.iter().any(|t| t.text == "MEETING"));
+    assert!(boring_scene.texts.iter().any(|t| t.text == "Stop Dictate"));
+    assert!(boring_scene.texts.iter().any(|t| t.text == "Stop Meeting"));
+    assert!(find_rect(&boring_hits, "right_speak_dictate_btn").is_some());
+    assert!(find_rect(&boring_hits, "right_speak_meeting_btn").is_some());
     assert!(find_rect(&boring_hits, "speak_insert_0").is_some());
     let boring_frame = target.render_frame(&boring_scene)?;
     assert!(boring_frame.has_non_empty_pixels());
@@ -1193,8 +1185,12 @@ fn ticket_134_right_panel_per_tab_scrolling_and_bounded_artifact_preview() -> Te
         s_scene
             .quads
             .iter()
-            .any(|q| q.id == "right_speak_pill_stage"),
-        "Speak Floating Pill must remain pinned at top while transcripts scroll"
+            .any(|q| q.id == "right_speak_dictate_btn")
+            && s_scene
+                .quads
+                .iter()
+                .any(|q| q.id == "right_speak_meeting_btn"),
+        "Speak Dictate and Meeting buttons must remain pinned at top while transcripts scroll"
     );
     assert!(
         s_scene.quads.iter().any(|q| q.id == "right_dict_19"),

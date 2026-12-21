@@ -402,6 +402,14 @@ pub enum BuddyShellAction {
     },
 }
 
+/// Queued `owo-speak` RPC action drained by `runtime_bridge.rs` for `owod` `service.call`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SpeakShellAction {
+    DictationToggle,
+    MeetingStart,
+    MeetingStop,
+}
+
 /// Hard character cap for secret-redacted prompts emitted on `mux.prompt_submitted`.
 pub const MAX_MUX_PROMPT_SUMMARY_CHARS: usize = 80;
 
@@ -1447,6 +1455,7 @@ pub struct BoringShell {
     pending_auth_actions: Vec<AuthShellAction>,
     pending_buddy_actions: Vec<BuddyShellAction>,
     pending_monitor_actions: Vec<MonitorAction>,
+    pending_speak_actions: Vec<SpeakShellAction>,
     pending_config_undo_actions: Vec<ConfigUndoAction>,
     pending_mux_buddy_events: Vec<MuxBuddyEvent>,
     last_mux_buddy_event: Option<(String, String, u64)>,
@@ -1628,6 +1637,7 @@ impl BoringShell {
             pending_auth_actions: Vec::new(),
             pending_buddy_actions: Vec::new(),
             pending_monitor_actions: Vec::new(),
+            pending_speak_actions: Vec::new(),
             pending_config_undo_actions: Vec::new(),
             pending_mux_buddy_events: Vec::new(),
             last_mux_buddy_event: None,
@@ -1777,6 +1787,7 @@ impl BoringShell {
             pending_auth_actions: Vec::new(),
             pending_buddy_actions: Vec::new(),
             pending_monitor_actions: Vec::new(),
+            pending_speak_actions: Vec::new(),
             pending_config_undo_actions: Vec::new(),
             pending_mux_buddy_events: Vec::new(),
             last_mux_buddy_event: None,
@@ -4222,6 +4233,12 @@ impl BoringShell {
     /// `service.stop`, `<svc>.request_permission`) for `owod` dispatch.
     pub fn take_monitor_actions(&mut self) -> Vec<MonitorAction> {
         std::mem::take(&mut self.pending_monitor_actions)
+    }
+
+    /// Drains queued `owo-speak` RPC actions (`dictation_toggle`, `meeting_start`, `meeting_stop`)
+    /// for `owod` `service.call` dispatch.
+    pub fn take_speak_actions(&mut self) -> Vec<SpeakShellAction> {
+        std::mem::take(&mut self.pending_speak_actions)
     }
 
     /// Drains queued Settings `Undo` / `Rollback` actions for `owod` `config.undo` / `config.rollback`.
@@ -16306,6 +16323,23 @@ impl BoringShell {
                 return format!("click:right_ticket:{slug}");
             }
         }
+        if other == "right_speak_dictate_btn" {
+            self.pending_speak_actions
+                .push(SpeakShellAction::DictationToggle);
+            return "click:speak_dictate_toggle".to_owned();
+        }
+        if other == "right_speak_meeting_btn" {
+            if self.right_panel.speak_meeting_active {
+                self.right_panel.speak_meeting_active = false;
+                self.pending_speak_actions
+                    .push(SpeakShellAction::MeetingStop);
+                return "click:speak_meeting_stop".to_owned();
+            }
+            self.right_panel.speak_meeting_active = true;
+            self.pending_speak_actions
+                .push(SpeakShellAction::MeetingStart);
+            return "click:speak_meeting_start".to_owned();
+        }
         if let Some(idx_str) = other.strip_prefix("right_artifact_") {
             if let Ok(idx) = idx_str.parse::<usize>() {
                 self.right_panel.select_artifact(idx);
@@ -16480,6 +16514,23 @@ impl BoringShell {
         }
         if let Some(action_id) = other.strip_prefix("cmd_palette_item_") {
             return self.execute_command_palette_action(action_id, now_ms);
+        }
+        if other == "right_speak_dictate_btn" {
+            self.pending_speak_actions
+                .push(SpeakShellAction::DictationToggle);
+            return "click:speak_dictate_toggle".to_owned();
+        }
+        if other == "right_speak_meeting_btn" {
+            if self.right_panel.speak_meeting_active {
+                self.right_panel.speak_meeting_active = false;
+                self.pending_speak_actions
+                    .push(SpeakShellAction::MeetingStop);
+                return "click:speak_meeting_stop".to_owned();
+            }
+            self.right_panel.speak_meeting_active = true;
+            self.pending_speak_actions
+                .push(SpeakShellAction::MeetingStart);
+            return "click:speak_meeting_start".to_owned();
         }
         if let Some(idx_str) = other
             .strip_prefix("speak_insert_")
