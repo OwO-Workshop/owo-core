@@ -4150,9 +4150,8 @@ impl BoringShell {
             || self.keycap_tap_until_ms.is_some()
             || (!reduce && !self.click_bounces.is_empty());
         if is_fun && !reduce {
-            if !roam_active && self.left_rail.habitat().is_moving() {
-                fast_motion = true;
-            }
+            // Habitat walking/hopping/marquee bubbles run on the 8 Hz Fun ambient cadence (#415)
+            // instead of escalating to 120 Hz CVDisplayLink.
             if self.is_helper_modal_open() {
                 let delta = self.helper_target_x - self.helper_walk_x;
                 if delta.abs() > 0.005 {
@@ -17318,6 +17317,69 @@ mod helper_intent_tests {
         let _ = shell.tick_animations(past_wander);
         assert!((shell.left_rail.habitat().x - start_x).abs() < f64::EPSILON);
         assert!((shell.left_rail.habitat().target_x - start_x).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn ticket_415_habitat_motion_stays_in_8hz_ambient_pacing() {
+        use crate::frame_pacing::{
+            compute_frame_demand, ActivityDemand, FramePacer, FunAmbientState, PresentDriver,
+            PresentWakeContext, FUN_AMBIENT_ACTIVE_HZ,
+        };
+
+        let mut shell = BoringShell::with_v16_demo_workspace();
+        shell.set_buddy_installed(true);
+        let _ = shell.set_display_mode(DisplayMode::Fun);
+        let mut sessions = shell.left_rail.sessions().to_vec();
+        for s in &mut sessions {
+            s.status = SessionStatus::Running;
+            s.link_state = SessionLinkState::Connected;
+            s.disconnected = false;
+        }
+        shell
+            .left_rail
+            .replace_sessions(shell.left_rail.folders().to_vec(), sessions, Some("mux-dev"));
+
+        // Trigger both autonomous walking and an overflowing speech bubble.
+        shell.left_rail.habitat_mut().target_x = shell.left_rail.habitat().x + 60.0;
+        shell.left_rail.habitat_mut().bubble.text =
+            Some("Deploying production microservices across all three regions now!".to_owned());
+        assert!(shell.left_rail.habitat().is_moving());
+
+        let fast_motion = shell.tick_animations(5_000);
+        assert!(
+            !fast_motion,
+            "habitat walking/bubble motion must not escalate Fun mode to 120 Hz fast_motion"
+        );
+
+        let demand = compute_frame_demand(
+            DisplayMode::Fun,
+            120,
+            false,
+            fast_motion,
+            FunAmbientState::Active,
+            false,
+            false,
+        );
+        assert_eq!(
+            demand,
+            ActivityDemand::AmbientAnimation {
+                desired_hz: FUN_AMBIENT_ACTIVE_HZ,
+            }
+        );
+
+        let pacer = FramePacer::new(120, false);
+        let driver = pacer.select_present_driver(
+            1_000_000_000,
+            demand,
+            PresentWakeContext {
+                pty_fd_wakeup_armed: true,
+                ..PresentWakeContext::default()
+            },
+        );
+        assert!(
+            matches!(driver, PresentDriver::OneShotTimer(_)),
+            "idle Fun habitat motion must use OneShotTimer (8 Hz), not CVDisplayLink: {driver:?}"
+        );
     }
 
     #[test]

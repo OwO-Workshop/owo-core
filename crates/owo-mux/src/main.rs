@@ -1400,6 +1400,9 @@ mod macos_window {
         if let Some(roam_state) = rt.shell().screensaver_roam_pacing(now_ms) {
             return roam_state;
         }
+        if rt.shell().left_rail().habitat().is_moving() {
+            return FunAmbientState::Active;
+        }
         let (pose, _) = rt
             .shell()
             .left_rail()
