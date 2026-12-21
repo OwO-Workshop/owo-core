@@ -293,7 +293,9 @@ mod macos_window {
     use owo_mux::runtime_bridge::MuxRuntime;
     use owo_mux::shell::{MuxCursorKind, PanelFocus, RefreshRequest, ShellInjectOutcome};
     use owo_mux::terminal_vt::TermModes;
-    use owo_mux::text_editor::{format_dropped_payload, resolve_dropped_payload, DroppedPayload};
+    use owo_mux::text_editor::{
+        decode_file_url, format_dropped_payload, resolve_dropped_payload, DroppedPayload,
+    };
     use serde_json::Map;
 
     /// Zero-RAM lazy capture target for `--window` mode (`A4.6`).
@@ -3202,73 +3204,123 @@ mod macos_window {
         nsstring_to_rust(ns)
     }
 
+    fn read_pasteboard_filenames(pb: NonNull<c_void>) -> Vec<String> {
+        let mut files = Vec::new();
+        let (
+            Ok(sel_plist),
+            Ok(pb_type),
+            Ok(arr_cls),
+            Ok(str_cls),
+            Ok(sel_is_kind),
+            Ok(sel_count),
+            Ok(sel_obj_at),
+        ) = (
+            get_sel(c"propertyListForType:"),
+            rust_to_nsstring("NSFilenamesPboardType"),
+            get_class(c"NSArray"),
+            get_class(c"NSString"),
+            get_sel(c"isKindOfClass:"),
+            get_sel(c"count"),
+            get_sel(c"objectAtIndex:"),
+        )
+        else {
+            return files;
+        };
+        // SAFETY: Reads `NSFilenamesPboardType` as plain `NSString` paths from the dragging
+        // pasteboard without resolving `NSURL` file-reference URLs or triggering macOS TCC.
+        unsafe {
+            let Some(plist) =
+                msg_send!(pb, sel_plist, (pb_type, NonNull<c_void>) => Option<NonNull<c_void>>)
+            else {
+                return files;
+            };
+            let is_array: i8 = msg_send!(plist, sel_is_kind, (arr_cls, NonNull<c_void>) => i8);
+            if is_array == 0 {
+                return files;
+            }
+            let count: usize = msg_send!(plist, sel_count => usize);
+            for idx in 0..count {
+                let Some(item) =
+                    msg_send!(plist, sel_obj_at, (idx, usize) => Option<NonNull<c_void>>)
+                else {
+                    continue;
+                };
+                let is_str: i8 = msg_send!(item, sel_is_kind, (str_cls, NonNull<c_void>) => i8);
+                if is_str != 0 {
+                    if let Some(path) = nsstring_to_rust(item) {
+                        if !path.is_empty() {
+                            files.push(path);
+                        }
+                    }
+                }
+            }
+        }
+        files
+    }
+
+    fn has_supported_drag_type(sender: NonNull<c_void>) -> bool {
+        let Ok(sel_pb) = get_sel(c"draggingPasteboard") else {
+            return false;
+        };
+        // SAFETY: Main-thread AppKit dragging pasteboard access.
+        let Some(pb) = (unsafe { msg_send!(sender, sel_pb => Option<NonNull<c_void>>) }) else {
+            return false;
+        };
+        let (
+            Ok(arr_cls),
+            Ok(sel_arr_cap),
+            Ok(sel_add_obj),
+            Ok(sel_avail),
+            Ok(t_file_url),
+            Ok(t_filenames),
+            Ok(t_url),
+            Ok(t_text),
+        ) = (
+            get_class(c"NSMutableArray"),
+            get_sel(c"arrayWithCapacity:"),
+            get_sel(c"addObject:"),
+            get_sel(c"availableTypeFromArray:"),
+            rust_to_nsstring("public.file-url"),
+            rust_to_nsstring("NSFilenamesPboardType"),
+            rust_to_nsstring("public.url"),
+            rust_to_nsstring("public.utf8-plain-text"),
+        )
+        else {
+            return false;
+        };
+        // SAFETY: Metadata-only pasteboard type check during drag hover; never resolves `NSURL`
+        // or touches the filesystem / macOS TCC.
+        unsafe {
+            let Some(types_arr) =
+                msg_send!(arr_cls, sel_arr_cap, (4usize, usize) => Option<NonNull<c_void>>)
+            else {
+                return false;
+            };
+            msg_send!(types_arr, sel_add_obj, (t_file_url, NonNull<c_void>) => ());
+            msg_send!(types_arr, sel_add_obj, (t_filenames, NonNull<c_void>) => ());
+            msg_send!(types_arr, sel_add_obj, (t_url, NonNull<c_void>) => ());
+            msg_send!(types_arr, sel_add_obj, (t_text, NonNull<c_void>) => ());
+            msg_send!(pb, sel_avail, (types_arr, NonNull<c_void>) => Option<NonNull<c_void>>)
+                .is_some()
+        }
+    }
+
     fn extract_dragged_payload(sender: NonNull<c_void>) -> Option<DroppedPayload> {
         let sel_pb = get_sel(c"draggingPasteboard").ok()?;
         // SAFETY: Main-thread AppKit dragging pasteboard access.
         let pb = unsafe { msg_send!(sender, sel_pb => Option<NonNull<c_void>>) }?;
 
-        let mut local_files = Vec::new();
+        // Prefer `NSFilenamesPboardType` (plain POSIX path strings) so Finder/Downloads/Desktop
+        // drops never resolve `NSURL` file-reference URLs or trigger macOS TCC folder prompts.
+        let mut local_files = read_pasteboard_filenames(pb);
         let mut remote_urls = Vec::new();
 
-        if let (
-            Ok(arr_cls),
-            Ok(sel_arr_obj),
-            Ok(url_cls),
-            Ok(sel_read),
-            Ok(sel_count),
-            Ok(sel_obj_at),
-            Ok(sel_is_file),
-            Ok(sel_path),
-            Ok(sel_abs_str),
-        ) = (
-            get_class(c"NSArray"),
-            get_sel(c"arrayWithObject:"),
-            get_class(c"NSURL"),
-            get_sel(c"readObjectsForClasses:options:"),
-            get_sel(c"count"),
-            get_sel(c"objectAtIndex:"),
-            get_sel(c"isFileURL"),
-            get_sel(c"path"),
-            get_sel(c"absoluteString"),
-        ) {
-            // SAFETY: Main-thread AppKit dragging pasteboard read for `NSURL` objects.
-            if let Some(classes) = unsafe {
-                msg_send!(arr_cls, sel_arr_obj, (url_cls, NonNull<c_void>) => Option<NonNull<c_void>>)
-            } {
-                if let Some(objs) = unsafe {
-                    msg_send!(
-                        pb,
-                        sel_read,
-                        (classes, NonNull<c_void>),
-                        (None, Option<NonNull<c_void>>) => Option<NonNull<c_void>>
-                    )
-                } {
-                    let count: usize = unsafe { msg_send!(objs, sel_count => usize) };
-                    for idx in 0..count {
-                        let Some(url) = (unsafe {
-                            msg_send!(objs, sel_obj_at, (idx, usize) => Option<NonNull<c_void>>)
-                        }) else {
-                            continue;
-                        };
-                        let is_file: i8 = unsafe { msg_send!(url, sel_is_file => i8) };
-                        if is_file != 0 {
-                            if let Some(ns_path) =
-                                unsafe { msg_send!(url, sel_path => Option<NonNull<c_void>>) }
-                            {
-                                if let Some(path) = nsstring_to_rust(ns_path) {
-                                    if !path.is_empty() {
-                                        local_files.push(path);
-                                    }
-                                }
-                            }
-                        } else if let Some(ns_abs) =
-                            unsafe { msg_send!(url, sel_abs_str => Option<NonNull<c_void>>) }
-                        {
-                            if let Some(url_str) = nsstring_to_rust(ns_abs) {
-                                if !url_str.is_empty() {
-                                    remote_urls.push(url_str);
-                                }
-                            }
+        if local_files.is_empty() {
+            if let Some(raw_file_url) = read_pasteboard_string(pb, "public.file-url") {
+                for line in raw_file_url.lines() {
+                    if let Some(path) = decode_file_url(line.trim()) {
+                        if !path.is_empty() {
+                            local_files.push(path);
                         }
                     }
                 }
@@ -3293,10 +3345,7 @@ mod macos_window {
     }
 
     fn update_file_drag_hover(this: NonNull<c_void>, sender: NonNull<c_void>) -> usize {
-        if extract_dragged_payload(sender)
-            .and_then(|p| format_dropped_payload(&p))
-            .is_none()
-        {
+        if !has_supported_drag_type(sender) {
             return NS_DRAG_OPERATION_NONE;
         }
         let pt = convert_dragging_point(this, sender).map(|p| (p.x, p.y));
