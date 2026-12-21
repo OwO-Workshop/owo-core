@@ -1048,7 +1048,8 @@ fn decode_hex_nibble(b: u8) -> Option<u8> {
     }
 }
 
-fn decode_file_url(url: &str) -> Option<String> {
+#[must_use]
+pub fn decode_file_url(url: &str) -> Option<String> {
     let prefix = url.get(..7)?;
     if !prefix.eq_ignore_ascii_case("file://") {
         return None;
@@ -1061,6 +1062,10 @@ fn decode_file_url(url: &str) -> Option<String> {
     } else {
         return None;
     };
+    // Reject macOS file-reference URLs (`file:///.file/id=...`); they are not POSIX paths.
+    if path_part.starts_with("/.file/id=") {
+        return None;
+    }
     let bytes = path_part.as_bytes();
     let mut decoded = Vec::with_capacity(bytes.len());
     let mut i = 0usize;
@@ -1628,5 +1633,29 @@ mod tests {
                 item_count: 1,
             })
         );
+    }
+
+    #[test]
+    fn dropped_nonexistent_downloads_path_formats_without_touching_filesystem() {
+        let path = "/nonexistent/Downloads/Screenshot 2026-12-21.png";
+        let payload = resolve_dropped_payload(vec![path.to_owned()], Vec::new(), None);
+        assert_eq!(
+            payload,
+            Some(DroppedPayload::LocalFiles(vec![path.to_owned()]))
+        );
+        let formatted = payload.as_ref().and_then(format_dropped_payload);
+        assert_eq!(
+            formatted,
+            Some(FormattedDrop {
+                text: "'/nonexistent/Downloads/Screenshot 2026-12-21.png'".to_owned(),
+                is_path_like: true,
+                item_count: 1,
+            })
+        );
+        assert_eq!(
+            decode_file_url("file:///nonexistent/Downloads/Screenshot%202026-12-21.png"),
+            Some(path.to_owned())
+        );
+        assert_eq!(decode_file_url("file:///.file/id=6571367.12345678"), None);
     }
 }
