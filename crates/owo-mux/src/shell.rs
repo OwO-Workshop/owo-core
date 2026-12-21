@@ -743,6 +743,7 @@ pub enum PanelFocus {
 enum ArrowSingleTapUndo {
     RightTab(RightPanelTab),
     LeftFolder(String),
+    LeftSession(String),
 }
 
 /// Single mutually-exclusive active modal/popover overlay (`A1.1`).
@@ -14660,6 +14661,7 @@ impl BoringShell {
                                     ArrowSingleTapUndo::LeftFolder(folder) => {
                                         let _ = self.left_rail.toggle_folder_collapsed(&folder);
                                     }
+                                    ArrowSingleTapUndo::LeftSession(_) => {}
                                 }
                             }
                         }
@@ -14707,8 +14709,8 @@ impl BoringShell {
                     }
                 }
                 "up" | "down" => {
-                    self.pending_arrow_undo = None;
                     if self.focused_panel == Some(PanelFocus::RightPanel) {
+                        self.pending_arrow_undo = None;
                         let idx = self.right_panel.step_focused_item(delta);
                         let (w, h) = self.last_viewport;
                         if let Some(rp) =
@@ -14719,8 +14721,46 @@ impl BoringShell {
                         }
                         return Some(format!("chord:cmd+{dir}->right_item:{idx:?}"));
                     }
+                    if is_double && self.focused_panel == Some(PanelFocus::LeftRail) {
+                        let origin_id = if let Some((undo_dir, undo, ts)) =
+                            self.pending_arrow_undo.take()
+                        {
+                            if undo_dir == dir
+                                && is_within_window(ts, now_ms, ARROW_DOUBLE_TAP_WINDOW_MS)
+                            {
+                                match undo {
+                                    ArrowSingleTapUndo::LeftSession(prev_id) => Some(prev_id),
+                                    _ => None,
+                                }
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        };
+                        let start_id = origin_id
+                            .as_deref()
+                            .unwrap_or_else(|| self.left_rail.active_session_id());
+                        let forward = dir == "down";
+                        if let Some(target_id) =
+                            self.left_rail.next_attention_session_id(start_id, forward)
+                        {
+                            self.request_selection(SessionIntent::Select(target_id.clone()));
+                            return Some(format!("chord:cmd+{dir}x2->attention:{target_id}"));
+                        }
+                        if let Some(prev_id) = origin_id {
+                            self.request_selection(SessionIntent::Select(prev_id));
+                        }
+                        return Some(format!("chord:cmd+{dir}x2->attention_noop"));
+                    }
+                    let prev_session = self.left_rail.active_session_id().to_owned();
                     self.set_focused_panel(Some(PanelFocus::LeftRail));
                     self.request_cycle(delta);
+                    self.pending_arrow_undo = Some((
+                        dir.to_owned(),
+                        ArrowSingleTapUndo::LeftSession(prev_session),
+                        now_ms,
+                    ));
                     return Some(if delta < 0 {
                         "chord:cmd+up->session_prev".to_owned()
                     } else {
@@ -18177,6 +18217,184 @@ mod helper_intent_tests {
             let f = fun_rects.iter().find(|r| r.id == id);
             assert_eq!(b, f, "layout rect mismatch for {id}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn cmd_down_and_up_double_tap_jump_attention_sessions_and_wrap(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let mut shell = BoringShell::with_v16_demo_workspace();
+        let ids: Vec<String> = shell
+            .left_rail()
+            .sessions()
+            .iter()
+            .map(|s| s.id.clone())
+            .collect();
+        assert!(ids.len() >= 5);
+        for id in &ids {
+            shell.left_rail_mut().set_session_live_status(
+                id,
+                SessionStatus::Idle,
+                crate::left_rail::SessionLinkState::Connected,
+                false,
+            );
+        }
+        shell.left_rail_mut().set_session_live_status(
+            &ids[2],
+            SessionStatus::NeedsAttention,
+            crate::left_rail::SessionLinkState::Connected,
+            false,
+        );
+        shell.left_rail_mut().set_session_live_status(
+            &ids[4],
+            SessionStatus::Error,
+            crate::left_rail::SessionLinkState::Connected,
+            false,
+        );
+        assert!(shell.select_session(&ids[0]));
+        let clock = owo_ctl::UptimeClock;
+        let cmd_tap = |key: &str| InjectEvent::KeyTap {
+            key: key.to_owned(),
+            modifiers: vec!["cmd".to_owned()],
+            count: 1,
+        };
+
+        // Cmd+Down x2 jumps from ids[0] -> ids[2] (NeedsAttention).
+        shell.inject_batch(
+            &InjectBatchParams {
+                surface: Some("mux".into()),
+                events: vec![
+                    cmd_tap("ArrowDown"),
+                    InjectEvent::AdvanceMs { ms: 80 },
+                    cmd_tap("ArrowDown"),
+                ],
+                extra: serde_json::Map::new(),
+            },
+            &clock,
+        )?;
+        assert_eq!(shell.left_rail().active_session_id(), ids[2]);
+
+        // Cmd+Down x2 again jumps ids[2] -> ids[4] (Error).
+        shell.inject_batch(
+            &InjectBatchParams {
+                surface: Some("mux".into()),
+                events: vec![
+                    InjectEvent::AdvanceMs { ms: 400 },
+                    cmd_tap("ArrowDown"),
+                    InjectEvent::AdvanceMs { ms: 80 },
+                    cmd_tap("ArrowDown"),
+                ],
+                extra: serde_json::Map::new(),
+            },
+            &clock,
+        )?;
+        assert_eq!(shell.left_rail().active_session_id(), ids[4]);
+
+        // Cmd+Down x2 wraps around from ids[4] -> ids[2].
+        shell.inject_batch(
+            &InjectBatchParams {
+                surface: Some("mux".into()),
+                events: vec![
+                    InjectEvent::AdvanceMs { ms: 400 },
+                    cmd_tap("ArrowDown"),
+                    InjectEvent::AdvanceMs { ms: 80 },
+                    cmd_tap("ArrowDown"),
+                ],
+                extra: serde_json::Map::new(),
+            },
+            &clock,
+        )?;
+        assert_eq!(shell.left_rail().active_session_id(), ids[2]);
+
+        // Cmd+Up x2 wraps backwards from ids[2] -> ids[4].
+        shell.inject_batch(
+            &InjectBatchParams {
+                surface: Some("mux".into()),
+                events: vec![
+                    InjectEvent::AdvanceMs { ms: 400 },
+                    cmd_tap("ArrowUp"),
+                    InjectEvent::AdvanceMs { ms: 80 },
+                    cmd_tap("ArrowUp"),
+                ],
+                extra: serde_json::Map::new(),
+            },
+            &clock,
+        )?;
+        assert_eq!(shell.left_rail().active_session_id(), ids[4]);
+
+        // Cmd+Up x2 jumps backwards from ids[4] -> ids[2].
+        shell.inject_batch(
+            &InjectBatchParams {
+                surface: Some("mux".into()),
+                events: vec![
+                    InjectEvent::AdvanceMs { ms: 400 },
+                    cmd_tap("ArrowUp"),
+                    InjectEvent::AdvanceMs { ms: 80 },
+                    cmd_tap("ArrowUp"),
+                ],
+                extra: serde_json::Map::new(),
+            },
+            &clock,
+        )?;
+        assert_eq!(shell.left_rail().active_session_id(), ids[2]);
+        Ok(())
+    }
+
+    #[test]
+    fn cmd_down_double_tap_is_noop_without_attention_and_preserves_single_tap(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let mut shell = BoringShell::with_v16_demo_workspace();
+        let ids: Vec<String> = shell
+            .left_rail()
+            .sessions()
+            .iter()
+            .map(|s| s.id.clone())
+            .collect();
+        assert!(ids.len() >= 3);
+        for id in &ids {
+            shell.left_rail_mut().set_session_live_status(
+                id,
+                SessionStatus::Running,
+                crate::left_rail::SessionLinkState::Connected,
+                false,
+            );
+        }
+        assert!(shell.select_session(&ids[0]));
+        assert_eq!(shell.left_rail_mut().jump_attention_session(true), None);
+        assert_eq!(shell.left_rail_mut().jump_attention_session(false), None);
+
+        let clock = owo_ctl::UptimeClock;
+        let cmd_down = || InjectEvent::KeyTap {
+            key: "ArrowDown".to_owned(),
+            modifiers: vec!["cmd".to_owned()],
+            count: 1,
+        };
+
+        // Double-tap with no attention sessions reverts tap-1 and stays on ids[0].
+        shell.inject_batch(
+            &InjectBatchParams {
+                surface: Some("mux".into()),
+                events: vec![
+                    cmd_down(),
+                    InjectEvent::AdvanceMs { ms: 80 },
+                    cmd_down(),
+                ],
+                extra: serde_json::Map::new(),
+            },
+            &clock,
+        )?;
+        assert_eq!(shell.left_rail().active_session_id(), ids[0]);
+
+        // Single-tap Cmd+Down after the double-tap window still cycles normally to ids[1].
+        shell.inject_batch(
+            &InjectBatchParams {
+                surface: Some("mux".into()),
+                events: vec![InjectEvent::AdvanceMs { ms: 400 }, cmd_down()],
+                extra: serde_json::Map::new(),
+            },
+            &clock,
+        )?;
+        assert_eq!(shell.left_rail().active_session_id(), ids[1]);
         Ok(())
     }
 }
