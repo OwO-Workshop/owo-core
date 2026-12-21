@@ -4569,6 +4569,31 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                 .set_speak_listening(status == crate::right_panel::SpeakStatus::Listening);
             self.shell.right_panel_mut().speak_status = status;
         }
+        if matches!(service_id, None | Some("print"))
+            && (key == "print" || key.starts_with("print."))
+        {
+            if removed {
+                self.shell.print_view = None;
+                self.shell.left_rail_mut().remove_print_sessions();
+            } else if let Some(obj) = payload {
+                let within_budget = serde_json::to_vec(obj)
+                    .map(|b| b.len() <= crate::print_view::PRINT_STATE_MAX_BYTES)
+                    .unwrap_or(false);
+                if within_budget {
+                    let view = self
+                        .shell
+                        .print_view
+                        .get_or_insert_with(crate::print_view::PrintViewState::default);
+                    view.apply_payload(obj);
+                    let sid = view.session_id();
+                    let name = view.device_name.clone();
+                    let state = view.state.clone();
+                    self.shell
+                        .left_rail_mut()
+                        .upsert_print_session(&sid, &name, &state);
+                }
+            }
+        }
         if service_id == Some("updater") && key == "status" {
             if removed {
                 self.shell.monitor_wire_mut().snapshot_mut().updater_running = false;
