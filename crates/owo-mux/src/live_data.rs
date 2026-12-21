@@ -31,8 +31,12 @@ use crate::top_bar::{AuthProviderStatus, AuthProviderSummary};
 /// Maximum number of OwO artifacts returned for the Right Panel Artifacts tab.
 pub const DEFAULT_MAX_ARTIFACTS: usize = 25;
 
+/// Default relative workspace folder scanned for session artifacts (`mux.artifacts_dir`).
+pub const DEFAULT_ARTIFACTS_DIR: &str = "artifacts";
+
 const SYSTEM_METRICS_INTERVAL: Duration = Duration::from_millis(1_500);
 const AGENT_TELEMETRY_INTERVAL: Duration = Duration::from_secs(2);
+const WORKSPACE_ARTIFACTS_INTERVAL: Duration = Duration::from_secs(5);
 /// Poll interval for cached owner ticket snapshots (`OwO-Workshop/owo-core-v2#120`).
 pub const GITHUB_ISSUES_INTERVAL: Duration = Duration::from_secs(10);
 const POLLER_SLEEP_SLICE: Duration = Duration::from_millis(100);
@@ -67,6 +71,15 @@ pub fn classify_ticket_status(raw_state: &str, labels: &[String]) -> TicketStatu
     let state = raw_state.trim().to_ascii_lowercase();
     if matches!(state.as_str(), "closed" | "done") {
         return TicketStatus::Done;
+    }
+    if matches!(state.as_str(), "blocked" | "needs-human" | "needs_human") {
+        return TicketStatus::Blocked;
+    }
+    if matches!(
+        state.as_str(),
+        "in_progress" | "in-progress" | "wip" | "working"
+    ) {
+        return TicketStatus::InProgress;
     }
     let has_blocked = labels.iter().any(|l| {
         let low = l.trim().to_ascii_lowercase();
@@ -763,6 +776,410 @@ fn extract_repo_from_github_url(url: &str) -> Option<String> {
     let owner = parts.next().filter(|s| !s.is_empty())?;
     let repo = parts.next().filter(|s| !s.is_empty())?;
     Some(format!("{owner}/{repo}"))
+}
+
+/// Parses a GitHub `origin` remote URL (`git@github.com:owner/repo.git`,
+/// `https://github.com/owner/repo.git`, `ssh://git@github.com/owner/repo.git`) into `"owner/repo"`.
+#[must_use]
+pub fn parse_github_remote_url(raw_url: &str) -> Option<String> {
+    let trimmed = raw_url.trim().trim_end_matches('/');
+    let rest = trimmed
+        .strip_prefix("git@github.com:")
+        .or_else(|| trimmed.strip_prefix("ssh://git@github.com/"))
+        .or_else(|| trimmed.strip_prefix("https://github.com/"))
+        .or_else(|| trimmed.strip_prefix("http://github.com/"))?;
+    let stripped = rest.strip_suffix(".git").unwrap_or(rest).trim_end_matches('/');
+    let mut parts = stripped.split('/');
+    let owner = parts.next().filter(|s| !s.is_empty() && !s.contains(char::is_whitespace))?;
+    let repo = parts.next().filter(|s| !s.is_empty() && !s.contains(char::is_whitespace))?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some(format!("{owner}/{repo}"))
+}
+
+/// Scans the configured workspace artifacts folder (default `"artifacts"`, configurable via
+/// `mux.artifacts_dir`) under `cwd` and its enclosing git workspace root.
+/// Skips dotfiles, directories, symlinks, and non-artifact files; sorted newest-first.
+#[must_use]
+pub fn scan_workspace_artifacts(
+    cwd: &Path,
+    artifacts_dir: &str,
+    max_items: usize,
+) -> Vec<ArtifactEntry> {
+    if max_items == 0 || is_placeholder_cwd(cwd) {
+        return Vec::new();
+    }
+    let dir_name = artifacts_dir.trim();
+    let effective_dir = if dir_name.is_empty() {
+        DEFAULT_ARTIFACTS_DIR
+    } else {
+        dir_name
+    };
+    let rel_or_abs = Path::new(effective_dir);
+    let mut candidate_dirs: Vec<PathBuf> = Vec::with_capacity(2);
+    if rel_or_abs.is_absolute() {
+        candidate_dirs.push(rel_or_abs.to_path_buf());
+    } else {
+        let workspace_root = resolve_workspace_root(cwd);
+        candidate_dirs.push(cwd.join(rel_or_abs));
+        candidate_dirs.push(workspace_root.join(rel_or_abs));
+    }
+
+    let mut visited_dirs: HashSet<PathBuf> = HashSet::new();
+    let mut seen_paths: HashSet<PathBuf> = HashSet::new();
+    let mut items: Vec<(SystemTime, String, &'static str, PathBuf)> = Vec::new();
+    for dir in candidate_dirs {
+        let Ok(canon_dir) = fs::canonicalize(&dir) else {
+            continue;
+        };
+        if !visited_dirs.insert(canon_dir) {
+            continue;
+        }
+        let Ok(rd) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            let name = entry.file_name();
+            let Some(name_str) = name.to_str() else {
+                continue;
+            };
+            if name_str.is_empty() || name_str.starts_with('.') {
+                continue;
+            }
+            let full = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&full) else {
+                continue;
+            };
+            if !meta.file_type().is_file() {
+                continue;
+            }
+            let Some(kind) = artifact_kind_from_path(&full) else {
+                continue;
+            };
+            let dedup_key = fs::canonicalize(&full).unwrap_or_else(|_| full.clone());
+            if !seen_paths.insert(dedup_key) {
+                continue;
+            }
+            let mtime = meta.modified().unwrap_or(UNIX_EPOCH);
+            items.push((mtime, name_str.to_owned(), kind, full));
+        }
+    }
+
+    let now = SystemTime::now();
+    items.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    items
+        .into_iter()
+        .take(max_items)
+        .map(|(mtime, title, kind, path)| {
+            let updated_label = if mtime == UNIX_EPOCH {
+                "—".to_owned()
+            } else {
+                now.duration_since(mtime).ok().map_or_else(
+                    || "just now".to_owned(),
+                    |d| format_relative_age(d.as_secs()),
+                )
+            };
+            ArtifactEntry {
+                title,
+                kind: kind.to_owned(),
+                updated_label,
+                preview: String::new(),
+                path: Some(path),
+                remote_ref: None,
+            }
+        })
+        .collect()
+}
+
+/// Parses a local markdown issue tracker (`docs/agents/issue-tracker.md`) supporting both
+/// markdown tables (`| #12 | Title | open | labels |`) and checklist items (`- [ ] #12 Title`).
+#[must_use]
+pub fn parse_issue_tracker_markdown(content: &str, repo_label: &str) -> Vec<TicketEntry> {
+    let mut tickets = Vec::new();
+    let mut next_seq = 1usize;
+
+    for raw_line in content.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        // Markdown table row: `| ID | Title | Status | Labels (optional) |`
+        if line.starts_with('|') && line.ends_with('|') {
+            let cells: Vec<&str> = line
+                .trim_matches('|')
+                .split('|')
+                .map(str::trim)
+                .collect();
+            if cells.len() < 2 {
+                continue;
+            }
+            // Skip separator rows (`|---|---|`) and header rows (`| ID | Title | ... |`).
+            if cells.iter().all(|c| {
+                !c.is_empty() && c.chars().all(|ch| matches!(ch, '-' | ':' | ' '))
+            }) {
+                continue;
+            }
+            let first_low = cells[0].to_ascii_lowercase();
+            if matches!(first_low.as_str(), "id" | "#" | "ticket" | "issue") {
+                continue;
+            }
+            let id = cells[0].trim_matches('`').to_owned();
+            let title = cells[1].to_owned();
+            if id.is_empty() || title.is_empty() {
+                continue;
+            }
+            let raw_state = cells.get(2).copied().unwrap_or("open");
+            let labels: Vec<String> = cells
+                .get(3)
+                .map(|raw| {
+                    raw.split(',')
+                        .map(|s| s.trim().trim_matches('`').to_owned())
+                        .filter(|s| !s.is_empty())
+                        .collect()
+                })
+                .unwrap_or_default();
+            let status = classify_ticket_status(raw_state, &labels)
+                .as_str()
+                .to_owned();
+            tickets.push(TicketEntry {
+                id,
+                title,
+                status,
+                repo: repo_label.to_owned(),
+                body: "Local ticket from issue-tracker.md".to_owned(),
+                labels,
+                url: None,
+            });
+            continue;
+        }
+
+        // Markdown checklist item: `- [ ] #12 Title` or `- [x] #13 Title`
+        let checklist = line
+            .strip_prefix("- [ ] ")
+            .or_else(|| line.strip_prefix("* [ ] "))
+            .map(|rest| ("open", rest))
+            .or_else(|| {
+                line.strip_prefix("- [x] ")
+                    .or_else(|| line.strip_prefix("- [X] "))
+                    .or_else(|| line.strip_prefix("* [x] "))
+                    .or_else(|| line.strip_prefix("* [X] "))
+                    .map(|rest| ("closed", rest))
+            });
+        if let Some((raw_state, rest)) = checklist {
+            let trimmed = rest.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let (id, title) = match trimmed.split_once(char::is_whitespace) {
+                Some((first, tail)) if first.starts_with('#') || first.contains('-') => {
+                    (first.trim_matches('*').trim_matches('`').to_owned(), tail.trim().to_owned())
+                }
+                _ => {
+                    let generated = format!("#{next_seq}");
+                    next_seq += 1;
+                    (generated, trimmed.to_owned())
+                }
+            };
+            if title.is_empty() {
+                continue;
+            }
+            tickets.push(TicketEntry {
+                id,
+                title,
+                status: classify_ticket_status(raw_state, &[]).as_str().to_owned(),
+                repo: repo_label.to_owned(),
+                body: "Local ticket from issue-tracker.md".to_owned(),
+                labels: Vec::new(),
+                url: None,
+            });
+        }
+    }
+
+    tickets
+}
+
+fn parse_local_ticket_file(path: &Path, repo_label: &str) -> Option<TicketEntry> {
+    let stem = path.file_stem()?.to_str()?.trim();
+    if stem.is_empty() || stem.starts_with('.') {
+        return None;
+    }
+    let content = fs::read_to_string(path).ok()?;
+    let mut title: Option<String> = None;
+    let mut raw_state = "open".to_owned();
+    let mut labels: Vec<String> = Vec::new();
+    for line in content.lines().take(24) {
+        let trimmed = line.trim();
+        if title.is_none() {
+            if let Some(h) = trimmed.strip_prefix("# ") {
+                let t = h.trim();
+                if !t.is_empty() {
+                    title = Some(t.to_owned());
+                    continue;
+                }
+            }
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        if let Some(val) = lower
+            .strip_prefix("status:")
+            .or_else(|| lower.strip_prefix("state:"))
+        {
+            let v = val.trim();
+            if !v.is_empty() {
+                raw_state = v.to_owned();
+            }
+        } else if lower.starts_with("labels:") {
+            if let Some((_, raw_labels)) = trimmed.split_once(':') {
+                labels = raw_labels
+                    .trim()
+                    .trim_matches(|c| c == '[' || c == ']')
+                    .split(',')
+                    .map(|s| s.trim().trim_matches('"').trim_matches('\'').to_owned())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+            }
+        }
+    }
+    let id = if stem.chars().all(|c| c.is_ascii_digit()) {
+        format!("#{stem}")
+    } else {
+        stem.to_owned()
+    };
+    let status = classify_ticket_status(&raw_state, &labels)
+        .as_str()
+        .to_owned();
+    let body = content.trim().to_owned();
+    Some(TicketEntry {
+        id,
+        title: title.unwrap_or_else(|| stem.to_owned()),
+        status,
+        repo: repo_label.to_owned(),
+        body: if body.is_empty() {
+            "No description provided.".to_owned()
+        } else {
+            body
+        },
+        labels,
+        url: None,
+    })
+}
+
+/// Scans `cwd` (and its enclosing git workspace root) for local tickets in
+/// `docs/agents/issue-tracker.md` or `tickets/*.md`.
+/// Returns `Some(tickets)` if a local ticket source exists, or `None` to fall back to GitHub.
+#[must_use]
+pub fn scan_local_tickets(cwd: &Path) -> Option<Vec<TicketEntry>> {
+    if is_placeholder_cwd(cwd) {
+        return None;
+    }
+    let root = resolve_workspace_root(cwd);
+    let repo_label = workspace_name_from_cwd(&root);
+
+    for base in [cwd, root.as_path()] {
+        let tracker = base.join("docs").join("agents").join("issue-tracker.md");
+        if tracker.is_file() {
+            if let Ok(content) = fs::read_to_string(&tracker) {
+                return Some(parse_issue_tracker_markdown(&content, &repo_label));
+            }
+        }
+    }
+
+    for base in [cwd, root.as_path()] {
+        let tickets_dir = base.join("tickets");
+        if tickets_dir.is_dir() {
+            let Ok(rd) = fs::read_dir(&tickets_dir) else {
+                continue;
+            };
+            let mut md_paths: Vec<PathBuf> = rd
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| {
+                    p.is_file()
+                        && p.extension()
+                            .and_then(|e| e.to_str())
+                            .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
+                })
+                .collect();
+            md_paths.sort();
+            let tickets: Vec<TicketEntry> = md_paths
+                .iter()
+                .filter_map(|p| parse_local_ticket_file(p, &repo_label))
+                .collect();
+            return Some(tickets);
+        }
+    }
+
+    None
+}
+
+/// Resolves workspace tickets for `cwd`: prefers local tickets (`docs/agents/issue-tracker.md` or
+/// `tickets/*.md`), otherwise queries open GitHub issues via `gh issue list` for the workspace's
+/// `origin` GitHub remote. Fails open cleanly when `gh` is missing or offline.
+#[must_use]
+pub fn fetch_workspace_tickets(cwd: &Path) -> IssuesRefresh {
+    if let Some(tickets) = scan_local_tickets(cwd) {
+        let empty_message = if tickets.is_empty() {
+            "No local tickets".to_owned()
+        } else {
+            String::new()
+        };
+        return IssuesRefresh {
+            tickets,
+            empty_message,
+        };
+    }
+
+    let root = resolve_workspace_root(cwd);
+    let root_str = root.to_string_lossy();
+    let (git_ok, git_out, _) =
+        run_readonly_cli("git", &["-C", root_str.as_ref(), "remote", "get-url", "origin"]);
+    let Some(repo) = git_ok
+        .then(|| parse_github_remote_url(&git_out))
+        .flatten()
+    else {
+        return IssuesRefresh {
+            tickets: Vec::new(),
+            empty_message: "No local tickets or GitHub remote".to_owned(),
+        };
+    };
+
+    let (gh_ok, gh_out, _) = run_readonly_cli(
+        "gh",
+        &[
+            "issue",
+            "list",
+            "--repo",
+            &repo,
+            "--limit",
+            "30",
+            "--json",
+            "number,title,state,labels,url",
+        ],
+    );
+    if !gh_ok {
+        return IssuesRefresh {
+            tickets: Vec::new(),
+            empty_message: "GitHub issues unavailable (gh offline or not installed)".to_owned(),
+        };
+    }
+
+    match parse_gh_issues_json(&gh_out, Some(&repo)) {
+        Ok(tickets) => {
+            let empty_message = if tickets.is_empty() {
+                "No open issues".to_owned()
+            } else {
+                String::new()
+            };
+            IssuesRefresh {
+                tickets,
+                empty_message,
+            }
+        }
+        Err(_) => IssuesRefresh {
+            tickets: Vec::new(),
+            empty_message: "Unable to parse GitHub issues".to_owned(),
+        },
+    }
 }
 
 /// Resolves the enclosing git repository root by walking `dir` and its ancestors for a `.git`
@@ -2322,24 +2739,27 @@ struct PollerSignal {
     refresh_gen: u64,
 }
 
-/// Only host metrics and local agent-session telemetry run here in production. Control supplies
-/// artifacts, auth, and tickets to [`crate::runtime_bridge::MuxRuntime`] without
-/// ever stalling the render loop.
+/// Background live-data poller for host metrics, local agent-session telemetry, workspace
+/// artifacts (configurable `mux.artifacts_dir`), and workspace tickets (local or GitHub)
+/// without ever stalling the render loop.
 pub struct LiveDataPoller {
     rx: mpsc::Receiver<LiveDataUpdate>,
     session_targets: Arc<Mutex<Vec<SessionPollTarget>>>,
+    active_workspace: Arc<Mutex<Option<(String, PathBuf)>>>,
+    artifacts_dir: Arc<Mutex<String>>,
     signal: Arc<(Mutex<PollerSignal>, Condvar)>,
     handle: Option<JoinHandle<()>>,
 }
 
 impl LiveDataPoller {
-    /// Spawns the background live-data sampler (host metrics + local agent telemetry).
+    /// Spawns the background live-data sampler (host metrics, local agent telemetry, workspace
+    /// artifacts, and workspace tickets).
     #[must_use]
     pub fn spawn(_initial_cwd: PathBuf) -> Self {
         Self::spawn_system_default()
     }
 
-    /// Compatibility entry point. The owner services now resolve all product storage.
+    /// Compatibility entry point.
     #[must_use]
     pub fn spawn_with_owo_home(_initial_cwd: PathBuf, _owo_home: Option<PathBuf>) -> Self {
         Self::spawn_system_default()
@@ -2348,7 +2768,7 @@ impl LiveDataPoller {
     /// Spawns the background sampler with an injected host-metrics probe (used by tests).
     #[must_use]
     pub fn spawn_with_metrics_probe(sample_metrics: MetricsProbe) -> Self {
-        Self::spawn_internal(sample_metrics, Box::new(|_| Vec::new()))
+        Self::spawn_internal(sample_metrics, Box::new(|_| Vec::new()), false)
     }
 
     fn spawn_system_default() -> Self {
@@ -2362,15 +2782,19 @@ impl LiveDataPoller {
                 )
             }),
             Box::new(probe_sessions_agent_telemetry),
+            true,
         )
     }
 
     fn spawn_internal(
         sample_metrics: MetricsProbe,
         probe_agent_telemetry: AgentTelemetryProbe,
+        poll_workspace: bool,
     ) -> Self {
         let (tx, rx) = mpsc::channel();
         let session_targets = Arc::new(Mutex::new(Vec::new()));
+        let active_workspace = Arc::new(Mutex::new(None));
+        let artifacts_dir = Arc::new(Mutex::new(DEFAULT_ARTIFACTS_DIR.to_owned()));
         let signal = Arc::new((
             Mutex::new(PollerSignal {
                 shutdown: false,
@@ -2380,6 +2804,8 @@ impl LiveDataPoller {
         ));
 
         let worker_sessions = Arc::clone(&session_targets);
+        let worker_workspace = Arc::clone(&active_workspace);
+        let worker_artifacts_dir = Arc::clone(&artifacts_dir);
         let worker_sig = Arc::clone(&signal);
         let handle = thread::Builder::new()
             .name("owo-mux-live-data".to_owned())
@@ -2387,9 +2813,12 @@ impl LiveDataPoller {
                 run_live_data_loop(
                     tx,
                     worker_sessions,
+                    worker_workspace,
+                    worker_artifacts_dir,
                     worker_sig,
                     sample_metrics,
                     probe_agent_telemetry,
+                    poll_workspace,
                 );
             })
             .ok();
@@ -2397,8 +2826,43 @@ impl LiveDataPoller {
         Self {
             rx,
             session_targets,
+            active_workspace,
+            artifacts_dir,
             signal,
             handle,
+        }
+    }
+
+    /// Updates the active session `(session_id, cwd)` used for workspace artifacts and tickets
+    /// polling, waking the background poller immediately when changed.
+    pub fn set_active_workspace(&self, session_id: String, cwd: PathBuf) {
+        let next = Some((session_id, cwd));
+        if let Ok(mut guard) = self.active_workspace.lock() {
+            if *guard != next {
+                *guard = next;
+                drop(guard);
+                self.trigger_refresh();
+            }
+        }
+    }
+
+    /// Updates the configured workspace artifacts directory (`mux.artifacts_dir`), waking the
+    /// background poller immediately when changed.
+    pub fn set_artifacts_dir(&self, dir: String) {
+        let normalized = {
+            let t = dir.trim();
+            if t.is_empty() {
+                DEFAULT_ARTIFACTS_DIR.to_owned()
+            } else {
+                t.to_owned()
+            }
+        };
+        if let Ok(mut guard) = self.artifacts_dir.lock() {
+            if *guard != normalized {
+                *guard = normalized;
+                drop(guard);
+                self.trigger_refresh();
+            }
         }
     }
 
@@ -2449,15 +2913,23 @@ fn poller_is_shutdown(signal: &(Mutex<PollerSignal>, Condvar)) -> bool {
     signal.0.lock().ok().is_none_or(|g| g.shutdown)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_live_data_loop(
     tx: mpsc::Sender<LiveDataUpdate>,
     session_targets: Arc<Mutex<Vec<SessionPollTarget>>>,
+    active_workspace: Arc<Mutex<Option<(String, PathBuf)>>>,
+    artifacts_dir: Arc<Mutex<String>>,
     signal: Arc<(Mutex<PollerSignal>, Condvar)>,
     mut sample_metrics: MetricsProbe,
     mut probe_agent_telemetry: AgentTelemetryProbe,
+    poll_workspace: bool,
 ) {
     let mut last_metrics_at: Option<Instant> = None;
     let mut last_agent_telemetry_at: Option<Instant> = None;
+    let mut last_artifacts_at: Option<Instant> = None;
+    let mut last_artifacts_key: Option<(String, PathBuf, String)> = None;
+    let mut last_tickets_at: Option<Instant> = None;
+    let mut last_tickets_key: Option<(String, PathBuf)> = None;
     let mut seen_refresh_gen: u64 = 0;
 
     loop {
@@ -2511,6 +2983,68 @@ fn run_live_data_loop(
                 }
             }
             last_agent_telemetry_at = Some(Instant::now());
+        }
+
+        if poller_is_shutdown(&signal) {
+            break;
+        }
+
+        if poll_workspace {
+            let ws_snap = active_workspace.lock().ok().and_then(|g| g.clone());
+            if let Some((session_id, cwd)) = ws_snap.filter(|(_, p)| !is_placeholder_cwd(p)) {
+                let art_dir = artifacts_dir
+                    .lock()
+                    .ok()
+                    .map(|g| g.clone())
+                    .unwrap_or_else(|| DEFAULT_ARTIFACTS_DIR.to_owned());
+                let art_key = (session_id.clone(), cwd.clone(), art_dir.clone());
+                let need_artifacts = force_refresh
+                    || last_artifacts_key.as_ref() != Some(&art_key)
+                    || last_artifacts_at.is_none_or(|t| {
+                        now.saturating_duration_since(t) >= WORKSPACE_ARTIFACTS_INTERVAL
+                    });
+                if need_artifacts {
+                    let files = scan_workspace_artifacts(&cwd, &art_dir, DEFAULT_MAX_ARTIFACTS);
+                    if tx
+                        .send(LiveDataUpdate::SessionArtifacts {
+                            session_id: session_id.clone(),
+                            cwd: cwd.clone(),
+                            files,
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                    last_artifacts_key = Some(art_key);
+                    last_artifacts_at = Some(Instant::now());
+                }
+
+                if poller_is_shutdown(&signal) {
+                    break;
+                }
+
+                let tkt_key = (session_id.clone(), cwd.clone());
+                let need_tickets = force_refresh
+                    || last_tickets_key.as_ref() != Some(&tkt_key)
+                    || last_tickets_at
+                        .is_none_or(|t| now.saturating_duration_since(t) >= GITHUB_ISSUES_INTERVAL);
+                if need_tickets {
+                    let refresh = fetch_workspace_tickets(&cwd);
+                    if tx
+                        .send(LiveDataUpdate::SessionGithubIssues {
+                            session_id,
+                            cwd,
+                            refresh,
+                            updated_unix_ms: current_unix_ms(),
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                    last_tickets_key = Some(tkt_key);
+                    last_tickets_at = Some(Instant::now());
+                }
+            }
         }
 
         if poller_is_shutdown(&signal) {
@@ -3064,5 +3598,122 @@ mod daemon_health_tests {
             }
             other => assert_eq!(format!("{other:?}"), "SessionAgentTelemetry"),
         }
+    }
+
+    #[test]
+    fn scan_workspace_artifacts_supports_default_and_custom_dirs() -> Result<(), std::io::Error> {
+        let root = std::env::temp_dir().join(format!(
+            "owo-mux-427-artifacts-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("artifacts"))?;
+        fs::create_dir_all(root.join("docs").join("out"))?;
+        fs::write(root.join("artifacts").join("report.md"), "# Report")?;
+        fs::write(root.join("artifacts").join(".hidden.md"), "hidden")?;
+        fs::write(root.join("docs").join("out").join("diagram.png"), [0u8; 8])?;
+
+        let default_entries = scan_workspace_artifacts(&root, DEFAULT_ARTIFACTS_DIR, 10);
+        assert_eq!(default_entries.len(), 1);
+        assert_eq!(default_entries[0].title, "report.md");
+        assert_eq!(default_entries[0].kind, "Markdown");
+
+        let custom_entries = scan_workspace_artifacts(&root, "docs/out", 10);
+        assert_eq!(custom_entries.len(), 1);
+        assert_eq!(custom_entries[0].title, "diagram.png");
+        assert_eq!(custom_entries[0].kind, "PNG");
+
+        let _ = fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[test]
+    fn parse_local_ticket_tracker_and_tickets_dir() -> Result<(), std::io::Error> {
+        let root = std::env::temp_dir().join(format!(
+            "owo-mux-427-tickets-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let tracker_dir = root.join("docs").join("agents");
+        fs::create_dir_all(&tracker_dir)?;
+        fs::write(
+            tracker_dir.join("issue-tracker.md"),
+            "\
+| ID | Title | Status | Labels |
+| --- | --- | --- | --- |
+| #10 | Add workspace artifacts | open | mux, ui |
+| #11 | Blocked migration | open | blocked |
+- [ ] #12 Wire local tickets
+- [x] #13 Shipped item
+",
+        )?;
+
+        let local = scan_local_tickets(&root);
+        assert!(local.is_some());
+        let tickets = local.unwrap_or_default();
+        assert_eq!(tickets.len(), 4);
+        assert_eq!(tickets[0].id, "#10");
+        assert_eq!(tickets[0].status, "open");
+        assert_eq!(tickets[0].labels, vec!["mux", "ui"]);
+        assert_eq!(tickets[1].id, "#11");
+        assert_eq!(tickets[1].status, "blocked");
+        assert_eq!(tickets[2].id, "#12");
+        assert_eq!(tickets[2].status, "open");
+        assert_eq!(tickets[3].id, "#13");
+        assert_eq!(tickets[3].status, "closed");
+
+        // Now test `tickets/*.md` fallback when `docs/agents/issue-tracker.md` is absent.
+        fs::remove_dir_all(root.join("docs"))?;
+        fs::create_dir_all(root.join("tickets"))?;
+        fs::write(
+            root.join("tickets").join("42.md"),
+            "# Fix right panel\nstatus: in_progress\nlabels: [mux, p1]\nDetails here.\n",
+        )?;
+        let dir_tickets = scan_local_tickets(&root).unwrap_or_default();
+        assert_eq!(dir_tickets.len(), 1);
+        assert_eq!(dir_tickets[0].id, "#42");
+        assert_eq!(dir_tickets[0].title, "Fix right panel");
+        assert_eq!(dir_tickets[0].status, "in_progress");
+        assert_eq!(dir_tickets[0].labels, vec!["mux", "p1"]);
+
+        let _ = fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[test]
+    fn parse_github_remote_url_and_gh_issue_list_json() {
+        assert_eq!(
+            parse_github_remote_url("git@github.com:OwO-Workshop/owo-core-v2.git").as_deref(),
+            Some("OwO-Workshop/owo-core-v2")
+        );
+        assert_eq!(
+            parse_github_remote_url("https://github.com/OwO-Workshop/owo-core-v2.git").as_deref(),
+            Some("OwO-Workshop/owo-core-v2")
+        );
+        assert_eq!(
+            parse_github_remote_url("ssh://git@github.com/OwO-Workshop/owo-core-v2.git").as_deref(),
+            Some("OwO-Workshop/owo-core-v2")
+        );
+        assert_eq!(
+            parse_github_remote_url("https://gitlab.com/org/repo.git"),
+            None
+        );
+
+        let sample_json = r#"[
+            {
+                "number": 427,
+                "title": "populate workspace artifacts and tickets",
+                "state": "OPEN",
+                "labels": [{"name": "bug"}, {"name": "in-progress"}],
+                "url": "https://github.com/OwO-Workshop/owo-core-v2/issues/427"
+            }
+        ]"#;
+        let parsed = parse_gh_issues_json(sample_json, Some("OwO-Workshop/owo-core-v2"));
+        assert!(parsed.is_ok());
+        let tickets = parsed.unwrap_or_default();
+        assert_eq!(tickets.len(), 1);
+        assert_eq!(tickets[0].id, "#427");
+        assert_eq!(tickets[0].status, "in_progress");
+        assert_eq!(tickets[0].repo, "OwO-Workshop/owo-core-v2");
     }
 }

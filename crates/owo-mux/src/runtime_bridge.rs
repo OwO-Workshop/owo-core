@@ -53,7 +53,7 @@ use crate::live_data::{
     reconcile_daemon_versions, resolve_workspace_root, sample_cpu_cores, sample_memory,
     sample_volumes, workspace_name_from_cwd, ComponentHealthMeta, DaemonProcessSampler,
     IssuesRefresh, LiveDataPoller, LiveDataUpdate, MetricsProbe, SessionPollTarget,
-    DEFAULT_MAX_ARTIFACTS,
+    DEFAULT_ARTIFACTS_DIR, DEFAULT_MAX_ARTIFACTS,
 };
 use crate::monitor_wire::{MonitorAction, PermissionHealthRow};
 use crate::mux_skin::{MuxSkin, MuxSkinSpec};
@@ -906,6 +906,7 @@ struct CachedSessionTickets {
 #[derive(Debug, Clone, Default)]
 struct CachedSessionArtifacts {
     owner_files: Vec<ArtifactEntry>,
+    workspace_files: Vec<ArtifactEntry>,
     live_state_artifacts: BTreeMap<String, Vec<(ArtifactRef, u64)>>,
     live_event_artifacts: Vec<(ArtifactRef, u64)>,
 }
@@ -968,6 +969,7 @@ pub struct MuxRuntime<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> {
     screensaver: ScreensaverState,
     screensaver_rpc_count: u64,
     live_poller: Option<LiveDataPoller>,
+    artifacts_dir: String,
     cli_auth_providers: Vec<AuthProviderSummary>,
     authd_providers: Vec<AuthProviderSummary>,
     authd_online: bool,
@@ -1355,6 +1357,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             screensaver: ScreensaverState::new(clock_init_ms),
             screensaver_rpc_count: 0,
             live_poller: None,
+            artifacts_dir: DEFAULT_ARTIFACTS_DIR.to_owned(),
             cli_auth_providers: Vec::new(),
             authd_providers: Vec::new(),
             authd_online: false,
@@ -2651,7 +2654,10 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
     pub fn start_live_poller(&mut self) {
         if self.live_poller.is_none() {
             let cwd = self.shell.active_session_cwd().to_path_buf();
-            let poller = LiveDataPoller::spawn_with_owo_home(cwd, self.owo_home.clone());
+            let active_sid = self.shell.left_rail().active_session_id().to_owned();
+            let poller = LiveDataPoller::spawn_with_owo_home(cwd.clone(), self.owo_home.clone());
+            poller.set_artifacts_dir(self.artifacts_dir.clone());
+            poller.set_active_workspace(active_sid, cwd);
             if !self.ptyd_session_targets.is_empty() {
                 poller.set_session_targets(self.ptyd_session_targets.clone());
             }
@@ -2856,6 +2862,9 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
 
         self.active_right_panel_session_id = active_sid.clone();
         self.active_right_panel_cwd = active_cwd.clone();
+        if let Some(ref poller) = self.live_poller {
+            poller.set_active_workspace(active_sid.clone(), active_cwd.clone());
+        }
         let live_ids: std::collections::HashSet<&str> = self
             .shell
             .left_rail()
@@ -2927,11 +2936,11 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                     Some(entry)
                 })
                 .collect();
-            merge_artifacts(
-                &cached.owner_files,
-                &live_entries,
-                DEFAULT_MAX_ARTIFACTS,
-            )
+            let mut dir_files =
+                Vec::with_capacity(cached.owner_files.len() + cached.workspace_files.len());
+            dir_files.extend(cached.owner_files.iter().cloned());
+            dir_files.extend(cached.workspace_files.iter().cloned());
+            merge_artifacts(&dir_files, &live_entries, DEFAULT_MAX_ARTIFACTS)
         } else {
             Vec::new()
         };
@@ -3168,7 +3177,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                 self.session_artifacts_cache
                     .entry(active_sid)
                     .or_default()
-                    .owner_files = files;
+                    .workspace_files = files;
                 self.sync_live_artifacts();
             }
             LiveDataUpdate::SessionArtifacts {
@@ -3178,7 +3187,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                 self.session_artifacts_cache
                     .entry(session_id)
                     .or_default()
-                    .owner_files = files;
+                    .workspace_files = files;
                 if is_active {
                     self.sync_live_artifacts();
                 }
@@ -4431,6 +4440,21 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             let _ = self
                 .shell
                 .set_default_session_preset(Some(default_preset), now);
+        }
+
+        if let Some(artifacts_dir) = cfg.get("mux.artifacts_dir").and_then(Value::as_str) {
+            let trimmed = artifacts_dir.trim();
+            let next = if trimmed.is_empty() {
+                DEFAULT_ARTIFACTS_DIR.to_owned()
+            } else {
+                trimmed.to_owned()
+            };
+            if self.artifacts_dir != next {
+                self.artifacts_dir = next.clone();
+                if let Some(ref poller) = self.live_poller {
+                    poller.set_artifacts_dir(next);
+                }
+            }
         }
 
         if let Some(ws_val) = cfg.get("mux.workspace") {
