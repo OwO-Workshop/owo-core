@@ -1282,15 +1282,19 @@ impl LivePtySession {
                 let pgrp = i32::try_from(child.id()).ok().filter(|&pid| pid > 1);
                 if let Some(pid_i32) = pgrp {
                     // SAFETY: `pid_i32 > 1` is our detached child process group leader (`setsid`).
+                    // Interactive POSIX shells ignore `SIGTERM`; send `SIGHUP` (terminal hangup)
+                    // alongside `SIGTERM` so shells exit promptly without waiting for `SIGKILL`.
                     unsafe {
+                        let _ = libc::kill(-pid_i32, libc::SIGHUP);
                         let _ = libc::kill(-pid_i32, libc::SIGTERM);
                     }
                 }
-                for _ in 0..10 {
+                let grace_deadline = Instant::now() + Duration::from_millis(100);
+                while Instant::now() < grace_deadline {
                     if matches!(child.try_wait(), Ok(Some(_))) {
                         break;
                     }
-                    thread::sleep(Duration::from_millis(10));
+                    thread::sleep(Duration::from_millis(2));
                 }
                 if matches!(child.try_wait(), Ok(None)) {
                     if let Some(pid_i32) = pgrp {
@@ -1732,7 +1736,7 @@ mod teardown {
             let cfg = PtySpawnConfig {
                 args: vec![
                     "-c".into(),
-                    format!("trap '{trap}' TERM; echo ready; while :; do read -r line; done"),
+                    format!("trap '{trap}' HUP TERM; echo ready; while :; do read -r line; done"),
                 ],
                 ..Default::default()
             };
@@ -1758,6 +1762,43 @@ mod teardown {
             } else {
                 assert_eq!(status.code(), Some(17));
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn interactive_shell_closes_promptly_without_zombies() -> Result<(), Box<dyn std::error::Error>>
+    {
+        use std::os::unix::process::ExitStatusExt;
+        let cases: &[(&str, &[&str])] = &[("/bin/sh", &["-i"]), ("/bin/zsh", &["-f", "-i"])];
+        for &(program, args) in cases {
+            if !Path::new(program).is_file() {
+                continue;
+            }
+            let cfg = PtySpawnConfig {
+                program: program.to_owned(),
+                args: args.iter().map(|s| (*s).to_owned()).collect(),
+                ..Default::default()
+            };
+            let mut session = LivePtySession::spawn("fast-close", &cfg)?;
+            // Wait briefly for the interactive shell to initialize its signal handlers.
+            thread::sleep(Duration::from_millis(80));
+            let started = Instant::now();
+            session.terminate();
+            let elapsed = started.elapsed();
+            eprintln!("interactive close latency ({program} {args:?}): {elapsed:?}");
+            assert!(
+                elapsed < Duration::from_millis(100),
+                "{program} {args:?} terminate() took {elapsed:?}, expected < 100ms"
+            );
+            assert!(!session.is_alive());
+            let status = session
+                .child
+                .lock()
+                .map_err(|_| "child lock")?
+                .try_wait()?
+                .ok_or("child left unreaped (zombie)")?;
+            assert!(status.code().is_some() || status.signal().is_some());
         }
         Ok(())
     }
