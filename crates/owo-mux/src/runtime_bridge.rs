@@ -69,8 +69,8 @@ use crate::shell::{
     load_buddy_sprite_sheet, sanitize_mux_event_summary, AuthShellAction, BoringShell,
     BuddyAskPayload, BuddyShellAction, ConfigUndoAction, HelperAgentRequest, HelperAgentResponse,
     HelperBrainSelection, LivePluginSlot, LiveRemoteHostSlot, MuxBuddyEvent, MuxSlotId,
-    PersistedMuxWorkspace, PtyShellAction, RefreshRequest, ShellInjectOutcome, WindowSurfaceSeam,
-    BUDDY_SHEET_COLS, BUDDY_SHEET_ROWS, MUX_OUTPUT_REACTION_COOLDOWN_MS,
+    PersistedMuxWorkspace, PtyShellAction, RefreshRequest, ShellInjectOutcome, SpeakShellAction,
+    WindowSurfaceSeam, BUDDY_SHEET_COLS, BUDDY_SHEET_ROWS, MUX_OUTPUT_REACTION_COOLDOWN_MS,
 };
 use crate::slot_canvas::{
     AmbientSlotDescriptor, CanvasQuadSpec, ShmSlotFrame, SlotCanvas, SlotCanvasError,
@@ -5661,6 +5661,9 @@ enum PendingMuxReq {
         service_id: String,
     },
     UpdaterCheck,
+    SpeakAction {
+        action: &'static str,
+    },
     RequestPermission {
         service_id: String,
         permission: String,
@@ -8309,7 +8312,15 @@ fn run_owod_mux_connected_session<T: MuxRenderTarget, C: Clock, B: AudioOutputBa
             (show_files, artifact_opens),
             cols,
             rows,
-            (actions, auth_actions, buddy_actions, monitor_actions, config_undo_actions, mux_buddy_events),
+            (
+                actions,
+                auth_actions,
+                buddy_actions,
+                monitor_actions,
+                speak_actions,
+                config_undo_actions,
+                mux_buddy_events,
+            ),
             (
                 force_owod_refresh,
                 ptyd_refresh_requested,
@@ -8378,6 +8389,7 @@ fn run_owod_mux_connected_session<T: MuxRenderTarget, C: Clock, B: AudioOutputBa
             let auth_actions = guard.shell_mut().take_auth_actions();
             let buddy_actions = guard.shell_mut().take_buddy_actions();
             let monitor_actions = guard.shell_mut().take_monitor_actions();
+            let speak_actions = guard.shell_mut().take_speak_actions();
             let config_undo_actions = guard.shell_mut().take_config_undo_actions();
             let mux_buddy_events = guard.shell_mut().take_mux_buddy_events();
             let force_owod_refresh = guard.take_owod_refresh_requested();
@@ -8416,6 +8428,7 @@ fn run_owod_mux_connected_session<T: MuxRenderTarget, C: Clock, B: AudioOutputBa
                     auth_actions,
                     buddy_actions,
                     monitor_actions,
+                    speak_actions,
                     config_undo_actions,
                     mux_buddy_events,
                 ),
@@ -8763,6 +8776,29 @@ fn run_owod_mux_connected_session<T: MuxRenderTarget, C: Clock, B: AudioOutputBa
                         eprintln!("owo-mux {service_id}.request_permission dispatch failed: {err}");
                     }
                 }
+            }
+        }
+
+        // Dispatch Right Panel Speak tab actions (`speak.dictation_toggle`, `speak.meeting_start`,
+        // `speak.meeting_stop`) over `owod` `service.call`.
+        for speak_action in speak_actions {
+            let action_name = match speak_action {
+                SpeakShellAction::DictationToggle => "dictation_toggle",
+                SpeakShellAction::MeetingStart => "meeting_start",
+                SpeakShellAction::MeetingStop => "meeting_stop",
+            };
+            if let Err(err) = request_service_call_empty(
+                &mut stream,
+                &mut next_req_id,
+                &mut pending,
+                max_frame_bytes,
+                "speak",
+                action_name,
+                PendingMuxReq::SpeakAction {
+                    action: action_name,
+                },
+            ) {
+                eprintln!("owo-mux speak.{action_name} dispatch failed: {err}");
             }
         }
 
@@ -10064,6 +10100,9 @@ fn run_owod_mux_connected_session<T: MuxRenderTarget, C: Clock, B: AudioOutputBa
                     PendingMuxReq::UpdaterCheck | PendingMuxReq::RequestPermission { .. } => {
                         last_health_at = None;
                     }
+                    PendingMuxReq::SpeakAction { .. } => {
+                        last_speak_at = None;
+                    }
                     PendingMuxReq::StateWatchResync => {
                         if let Some(entries) = result.get("snapshot").and_then(Value::as_array) {
                             if let Ok(mut guard) = runtime.lock() {
@@ -11155,6 +11194,12 @@ fn run_owod_mux_connected_session<T: MuxRenderTarget, C: Clock, B: AudioOutputBa
                     PendingMuxReq::UpdaterCheck => {
                         eprintln!(
                             "owo-mux updater.check rejected ({}): {}",
+                            error.code, error.message
+                        );
+                    }
+                    PendingMuxReq::SpeakAction { action } => {
+                        eprintln!(
+                            "owo-mux speak.{action} rejected ({}): {}",
                             error.code, error.message
                         );
                     }

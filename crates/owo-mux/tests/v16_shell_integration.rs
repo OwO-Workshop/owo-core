@@ -7818,3 +7818,42 @@ fn ticket_321_hit_rect_cache_and_dynamic_settings_wire_counts() -> TestResult {
     );
     Ok(())
 }
+
+#[test]
+fn right_panel_speak_tab_dictate_and_meeting_buttons_queue_speak_actions() -> TestResult {
+    let clock = ManualClock::new(10_000);
+    let mut shell = BoringShell::new();
+    shell.set_display_mode(DisplayMode::Fun);
+
+    let _ = shell.inject_batch(&batch(vec![click_target("right_tab_speak")]), &clock)?;
+    assert_eq!(shell.right_panel().active_tab, RightPanelTab::Speak);
+
+    let (scene, hits) = shell.build_scene(1_440, 900, 1.0, clock.now_ms())?;
+    assert!(
+        !scene
+            .sprites
+            .iter()
+            .any(|s| s.id == "right_speak_pill_buddy"),
+        "Speak tab must not render the little buddy preview"
+    );
+    assert!(hits.iter().any(|r| r.id == "right_speak_dictate_btn"));
+    assert!(hits.iter().any(|r| r.id == "right_speak_meeting_btn"));
+
+    let _ = shell.inject_batch(
+        &batch(vec![
+            click_target("right_speak_dictate_btn"),
+            click_target("right_speak_meeting_btn"),
+            click_target("right_speak_meeting_btn"),
+        ]),
+        &clock,
+    )?;
+    assert_eq!(
+        shell.take_speak_actions(),
+        vec![
+            owo_mux::shell::SpeakShellAction::DictationToggle,
+            owo_mux::shell::SpeakShellAction::MeetingStart,
+            owo_mux::shell::SpeakShellAction::MeetingStop,
+        ]
+    );
+    Ok(())
+}
