@@ -49,6 +49,12 @@ pub const DEFAULT_AMBIENT_TIMEOUT_MS: u64 = 3_000;
 /// Default wall-clock deadline for an interactive `buddy.ask` generation (includes cold Metal shader compile).
 pub const DEFAULT_ASK_TIMEOUT_MS: u64 = 12_000;
 
+/// Default inactivity window before unloading resident `LocalLlm` weights (`5 min`).
+pub const DEFAULT_IDLE_UNLOAD_MS: u64 = 300_000;
+
+/// `fallback_reason` recorded when `LocalLlm` weights are unloaded due to inactivity.
+pub const IDLE_UNLOAD_REASON: &str = "idle timeout";
+
 /// Bounded command channel capacity between `BuddyService` and the inference worker thread.
 pub const WORKER_QUEUE_CAPACITY: usize = 8;
 
@@ -985,6 +991,8 @@ pub struct LlmWorker {
     ask_timeout: Duration,
     last_ambient_submit_ms: Option<u64>,
     pending_ambient: Option<AmbientLlmRequest>,
+    idle_unload_ms: u64,
+    last_activity_ms: Option<u64>,
     enabled: bool,
     low_battery_override: Option<bool>,
 }
@@ -1053,6 +1061,8 @@ impl LlmWorker {
             ask_timeout,
             last_ambient_submit_ms: None,
             pending_ambient: None,
+            idle_unload_ms: DEFAULT_IDLE_UNLOAD_MS,
+            last_activity_ms: None,
             enabled: false,
             low_battery_override: None,
         }
@@ -1071,6 +1081,21 @@ impl LlmWorker {
     pub fn model_loaded(&self) -> bool {
         let snap = self.status();
         self.enabled && !snap.low_battery && snap.model_loaded
+    }
+
+    /// Returns `true` when `LocalLlm` is loaded or was only unloaded for idle timeout and can
+    /// transparently reload on demand.
+    #[must_use]
+    pub fn is_available_or_idle(&self) -> bool {
+        let snap = self.status();
+        self.enabled
+            && !snap.low_battery
+            && (snap.model_loaded || snap.fallback_reason.as_deref() == Some(IDLE_UNLOAD_REASON))
+    }
+
+    /// Configures the inactivity timeout before unloading resident weights (`0` disables idle unload).
+    pub fn set_idle_unload_ms(&mut self, idle_unload_ms: u64) {
+        self.idle_unload_ms = idle_unload_ms;
     }
 
     /// Enables or disables `LocalLlm` inference. Disabling unloads weights synchronously (`0 MB`).
@@ -1098,6 +1123,7 @@ impl LlmWorker {
             self.unload_sync("low battery (< 20% discharging)");
             return;
         }
+        self.last_activity_ms = None;
         if let Ok(mut snap) = self.status.lock() {
             if !snap.model_loaded {
                 snap.fallback_reason = Some("loading local_llm model".to_owned());
@@ -1121,6 +1147,7 @@ impl LlmWorker {
             self.unload_sync("low battery (< 20% discharging)");
             return;
         }
+        self.last_activity_ms = None;
         if let Ok(mut snap) = self.status.lock() {
             if !snap.model_loaded {
                 snap.fallback_reason = Some("loading local_llm model".to_owned());
@@ -1207,8 +1234,14 @@ impl LlmWorker {
     /// Returns `true` if dispatched immediately to the worker, `false` if coalesced/skipped.
     pub fn submit_ambient(&mut self, req: AmbientLlmRequest, now_ms: u64) -> bool {
         if !self.model_loaded() {
+            if self.is_available_or_idle() {
+                self.reload_models();
+                self.last_activity_ms = Some(now_ms);
+                self.pending_ambient = Some(req);
+            }
             return false;
         }
+        self.last_activity_ms = Some(now_ms);
         let within_cooldown = self
             .last_ambient_submit_ms
             .is_some_and(|last| now_ms.saturating_sub(last) < self.ambient_cooldown_ms);
@@ -1229,6 +1262,18 @@ impl LlmWorker {
             if cooldown_ready {
                 if let Some(pending) = self.pending_ambient.take() {
                     let _ = self.dispatch_ambient_now(pending, now_ms);
+                }
+            }
+            if self.pending_ambient.is_none() && self.idle_unload_ms > 0 {
+                let last = *self.last_activity_ms.get_or_insert(now_ms);
+                if now_ms.saturating_sub(last) >= self.idle_unload_ms {
+                    self.last_activity_ms = None;
+                    if let Some(ref tx) = self.cmd_tx {
+                        let _ = tx.try_send(WorkerCommand::Unload {
+                            reason: IDLE_UNLOAD_REASON.to_owned(),
+                            ack: None,
+                        });
+                    }
                 }
             }
         }
@@ -1257,12 +1302,16 @@ impl LlmWorker {
 
     /// Executes an interactive `buddy.ask` generation on the worker thread with a hard deadline.
     pub fn ask(&mut self, req: AskLlmRequest) -> Result<AskLlmResponse, String> {
+        if !self.model_loaded() && self.is_available_or_idle() {
+            self.reload_models_sync();
+        }
         if !self.model_loaded() {
             return Err(self
                 .status()
                 .fallback_reason
                 .unwrap_or_else(|| "local_llm model not loaded".to_owned()));
         }
+        self.last_activity_ms = None;
         let Some(ref tx) = self.cmd_tx else {
             return Err("llm worker stopped".to_owned());
         };
@@ -1611,6 +1660,109 @@ mod tests {
         assert_eq!(chat_res.brain_used, "local_llm");
         assert!(!chat_res.reply.is_empty());
         assert_eq!(chat_res.action, None);
+        Ok(())
+    }
+
+    #[test]
+    fn idle_timeout_unloads_weights_and_ask_reloads_transparently()
+    -> Result<(), Box<dyn std::error::Error>> {
+        struct StubIdleBackend {
+            loaded: bool,
+        }
+
+        impl LlmBackend for StubIdleBackend {
+            fn load(&mut self, _model: &DiscoveredModel) -> Result<InferenceDevice, String> {
+                self.loaded = true;
+                Ok(InferenceDevice::Cpu)
+            }
+
+            fn unload(&mut self) {
+                self.loaded = false;
+            }
+
+            fn is_loaded(&self) -> bool {
+                self.loaded
+            }
+
+            fn device(&self) -> InferenceDevice {
+                if self.loaded {
+                    InferenceDevice::Cpu
+                } else {
+                    InferenceDevice::None
+                }
+            }
+
+            fn generate(
+                &mut self,
+                _prompt: &str,
+                _max_tokens: usize,
+                _deadline: Instant,
+                _prefill_json_brace: bool,
+            ) -> Result<String, String> {
+                if !self.loaded {
+                    return Err("not loaded".to_owned());
+                }
+                Ok(r#"{"reply":"ready!","pose":"happy","quip":"ready!"}"#.to_owned())
+            }
+        }
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "owo-buddyd-idle-llm-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir)?;
+        std::fs::write(tmp_dir.join("tiny.gguf"), b"GGUF")?;
+        std::fs::write(tmp_dir.join("tokenizer.json"), b"{}")?;
+
+        let mut worker = LlmWorker::with_backend(
+            tmp_dir.clone(),
+            DEFAULT_MAX_MODEL_BYTES,
+            AMBIENT_COOLDOWN_MS,
+            Duration::from_millis(DEFAULT_AMBIENT_TIMEOUT_MS),
+            Duration::from_millis(DEFAULT_ASK_TIMEOUT_MS),
+            Box::new(StubIdleBackend { loaded: false }),
+        );
+        worker.set_idle_unload_ms(1_000);
+        worker.set_enabled(true);
+        worker.reload_models_sync();
+        assert!(worker.model_loaded());
+
+        // First poll seeds last_activity_ms; model stays loaded before idle_unload_ms elapses.
+        assert!(worker.poll_ambient(10_000).is_none());
+        assert!(worker.model_loaded());
+        assert!(worker.poll_ambient(10_500).is_none());
+        assert!(worker.model_loaded());
+
+        // Once idle_unload_ms elapses, worker unloads weights asynchronously.
+        assert!(worker.poll_ambient(11_000).is_none());
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while worker.model_loaded() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            !worker.model_loaded(),
+            "model must unload after idle_unload_ms"
+        );
+        assert_eq!(
+            worker.status().fallback_reason.as_deref(),
+            Some(IDLE_UNLOAD_REASON)
+        );
+        assert!(worker.is_available_or_idle());
+
+        // Interactive ask transparently reloads weights and succeeds.
+        let resp = worker.ask(AskLlmRequest {
+            prompt: "hello".to_owned(),
+            workspace_context: None,
+            buddy_id: "owo_bot".to_owned(),
+            buddy_label: "OwO Bot".to_owned(),
+            voice_prompt: None,
+            available_biomes: Vec::new(),
+            available_buddies: vec!["owo_bot".to_owned()],
+        })?;
+        assert!(resp.raw_text.contains("ready!"));
+        assert!(worker.model_loaded());
+        let _ = std::fs::remove_dir_all(&tmp_dir);
         Ok(())
     }
 }

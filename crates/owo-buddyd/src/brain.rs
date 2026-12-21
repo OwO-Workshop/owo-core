@@ -685,6 +685,11 @@ impl LocalLlmBrain {
     }
 
     #[must_use]
+    pub fn is_available_or_idle(&self) -> bool {
+        self.worker.is_available_or_idle()
+    }
+
+    #[must_use]
     pub fn status(&self) -> LlmStatusSnapshot {
         self.worker.status()
     }
@@ -957,7 +962,7 @@ impl BuddyBrainRuntime {
     pub fn note_quip_shown(&mut self, event: &BrainEvent, reaction: &BuddyReaction, now_ms: u64) {
         let seq = self.quip_seq_by_kind.entry(event.kind.clone()).or_insert(0);
         *seq = seq.wrapping_add(1);
-        if self.kind == BrainKind::LocalLlm && self.local_llm.model_loaded() {
+        if self.kind == BrainKind::LocalLlm && self.local_llm.is_available_or_idle() {
             let req = AmbientLlmRequest {
                 service: event.service.clone(),
                 event_kind: event.kind.clone(),
@@ -1001,7 +1006,7 @@ impl BuddyBrainRuntime {
             available_buddies: available_buddies.to_vec(),
         };
 
-        if self.kind == BrainKind::LocalLlm && self.local_llm.model_loaded() {
+        if self.kind == BrainKind::LocalLlm && self.local_llm.is_available_or_idle() {
             match self.local_llm.ask(prompt, workspace_context, &ctx, seed) {
                 Ok(llm_res) => return llm_res,
                 Err(reason) => {

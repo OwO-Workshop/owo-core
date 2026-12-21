@@ -851,17 +851,13 @@ impl BuddyService {
         }
 
         // 2. Declarative prop FSM `auto_next` timers.
-        let prop_ids: Vec<String> = self.props.keys().cloned().collect();
-        for id in prop_ids {
-            if let Some(fsm) = self.props.get_mut(&id) {
-                if let Some(tr) = fsm.tick(now_ms) {
-                    effects.state_dirty = true;
-                    ambient_visual_dirty = true;
-                    if let Some(ref cue) = tr.audio_cue {
-                        if let Some(cmd) = self.audio.play_cue(cue.clone(), None, Some(tr.prop_id))
-                        {
-                            effects.audio_cmds.push(cmd);
-                        }
+        for fsm in self.props.values_mut() {
+            if let Some(tr) = fsm.tick(now_ms) {
+                effects.state_dirty = true;
+                ambient_visual_dirty = true;
+                if let Some(ref cue) = tr.audio_cue {
+                    if let Some(cmd) = self.audio.play_cue(cue.clone(), None, Some(tr.prop_id)) {
+                        effects.audio_cmds.push(cmd);
                     }
                 }
             }
@@ -980,6 +976,27 @@ impl BuddyService {
         }
 
         Ok(effects)
+    }
+
+    /// Computes the IPC `wait_ready` poll timeout based on active timers.
+    ///
+    /// Backs off to `1_000 ms` (1 Hz) when completely idle (`wait_ready` still wakes immediately
+    /// on incoming IPC frames) while keeping `16 ms` for mini-games, `20 ms` for watcher debounce,
+    /// and `100 ms` for active HW display / transient pose / game-over timers.
+    #[must_use]
+    pub(crate) fn idle_poll_timeout(&self) -> Duration {
+        if self.active_minigame.is_some() {
+            Duration::from_millis(16)
+        } else if self.watcher.debounce_pending() {
+            Duration::from_millis(20)
+        } else if self.hw.hw_display_active()
+            || self.transient_pose_until_ms.is_some()
+            || self.minigame_game_over_until_ms.is_some()
+        {
+            Duration::from_millis(100)
+        } else {
+            Duration::from_millis(1_000)
+        }
     }
 
     /// Evaluates an observed log event through [`BuddyBrainRuntime`] (enforcing self-log
@@ -3324,13 +3341,7 @@ fn serve_buddy_session_inner(
 
         let poll_timeout = {
             let guard = service.lock().map_err(|_| BuddyError::LockPoisoned)?;
-            if guard.active_minigame.is_some() {
-                Duration::from_millis(16)
-            } else if guard.watcher.debounce_pending() {
-                Duration::from_millis(20)
-            } else {
-                Duration::from_millis(100)
-            }
+            guard.idle_poll_timeout()
         };
 
         match wait_ready(stream.as_raw_fd(), PollInterest::Readable, poll_timeout) {
@@ -4026,6 +4037,34 @@ mod tests {
             )),
             "pack_updated=true must emit buddy.pack.updated event"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn idle_poll_timeout_backs_off_to_1hz_when_idle() -> Result<(), Box<dyn std::error::Error>> {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "owo-buddyd-idle-poll-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir)?;
+        let clock = Arc::new(owo_ctl::UptimeClock::new());
+        let cfg = BuddyServiceConfig::new(tmp_dir.clone());
+        let (mut svc, _) = BuddyService::new_manual(cfg, clock)?;
+
+        assert_eq!(
+            svc.idle_poll_timeout(),
+            Duration::from_millis(1_000),
+            "completely idle service must back off to 1 Hz poll"
+        );
+
+        svc.transient_pose_until_ms = Some(3_500);
+        assert_eq!(
+            svc.idle_poll_timeout(),
+            Duration::from_millis(100),
+            "transient pose timer must use 100 ms poll"
+        );
+        let _ = std::fs::remove_dir_all(&tmp_dir);
         Ok(())
     }
 }
