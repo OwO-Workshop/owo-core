@@ -2489,6 +2489,49 @@ impl LeftRailState {
         Some(self.active_session_id.clone())
     }
 
+    /// Returns the ID of the next (`forward = true`) or previous (`forward = false`) session
+    /// needing attention (`NeedsAttention` or `Error`) after `from_session_id`, wrapping around.
+    /// Returns `None` if no session needs attention.
+    #[must_use]
+    pub fn next_attention_session_id(
+        &self,
+        from_session_id: &str,
+        forward: bool,
+    ) -> Option<String> {
+        let len = self.sessions.len();
+        if len == 0 {
+            return None;
+        }
+        let start_idx = self
+            .sessions
+            .iter()
+            .position(|s| s.id == from_session_id)
+            .unwrap_or(0);
+        for step in 1..=len {
+            let idx = if forward {
+                (start_idx + step) % len
+            } else {
+                (start_idx + len - (step % len)) % len
+            };
+            if matches!(
+                self.sessions[idx].status,
+                SessionStatus::NeedsAttention | SessionStatus::Error
+            ) {
+                return Some(self.sessions[idx].id.clone());
+            }
+        }
+        None
+    }
+
+    /// Jumps to the next (`forward = true`) or previous (`forward = false`) session
+    /// needing attention (`NeedsAttention` or `Error`), wrapping around.
+    /// Returns `None` without changing selection if no session needs attention.
+    pub fn jump_attention_session(&mut self, forward: bool) -> Option<String> {
+        let target = self.next_attention_session_id(&self.active_session_id, forward)?;
+        self.active_session_id = target.clone();
+        Some(target)
+    }
+
     /// Creates a new quick shell session (`Cmd+N`) in the target or active session's folder
     /// (or top-level ungrouped when `optional_folders` is enabled and no explicit folder is given).
     pub fn create_quick_session(&mut self, folder: Option<&str>) -> String {
