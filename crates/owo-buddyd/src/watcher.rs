@@ -538,6 +538,8 @@ pub struct PackWatcher {
     debouncer: TwoStageDebouncer,
     lkg: PackIndexSnapshot,
     lkg_fallback_count: u64,
+    dir_fingerprints: BTreeMap<String, String>,
+    last_scan_revalidated_packs: usize,
     models_fingerprint: String,
     models_changed: bool,
 }
@@ -557,6 +559,8 @@ impl PackWatcher {
             debouncer: TwoStageDebouncer::default(),
             lkg: PackIndexSnapshot::default(),
             lkg_fallback_count: 0,
+            dir_fingerprints: BTreeMap::new(),
+            last_scan_revalidated_packs: 0,
             models_fingerprint: initial_models_fp,
             models_changed: false,
         };
@@ -578,6 +582,11 @@ impl PackWatcher {
     #[must_use]
     pub const fn lkg_fallback_count(&self) -> u64 {
         self.lkg_fallback_count
+    }
+
+    #[must_use]
+    pub const fn last_scan_revalidated_packs(&self) -> usize {
+        self.last_scan_revalidated_packs
     }
 
     #[must_use]
@@ -616,7 +625,9 @@ impl PackWatcher {
             self.models_changed = true;
         }
 
-        let scan = scan_buddy_root(&self.buddy_root, &self.lkg)?;
+        let scan = scan_buddy_root(&self.buddy_root, &self.lkg, &self.dir_fingerprints)?;
+        self.dir_fingerprints = scan.dir_fingerprints;
+        self.last_scan_revalidated_packs = scan.revalidated_packs;
         if scan.lkg_fallbacks > 0 {
             self.lkg_fallback_count = self.lkg_fallback_count.saturating_add(scan.lkg_fallbacks);
         }
@@ -729,8 +740,66 @@ struct ScanAccumulator {
     notices: Vec<PackValidationNotice>,
     dir_to_pack: BTreeMap<String, (PackKind, String)>,
     biome_props: BTreeMap<String, Vec<PropPack>>,
+    dir_fingerprints: BTreeMap<String, String>,
+    revalidated_packs: usize,
     lkg_fallbacks: u64,
     index_blake3: String,
+}
+
+/// Computes a fast metadata-only fingerprint of a pack directory tree (zero file reads or PNG
+/// decodes) so unchanged packs can be reused from `prev_lkg` during `force_rescan`.
+fn scan_pack_dir_fingerprint(dir: &Path) -> Result<String, BuddyError> {
+    let mut rows = Vec::new();
+    collect_pack_dir_fingerprint_rows(dir, dir, &mut rows)?;
+    rows.sort();
+    Ok(blake3_hex(rows.join("\n").as_bytes()))
+}
+
+fn collect_pack_dir_fingerprint_rows(
+    base: &Path,
+    dir: &Path,
+    rows: &mut Vec<String>,
+) -> Result<(), BuddyError> {
+    let entries = fs::read_dir(dir)
+        .map_err(|err| BuddyError::io(format!("read dir '{}'", dir.display()), err))?;
+    for entry_res in entries {
+        let entry = entry_res
+            .map_err(|err| BuddyError::io(format!("iterate dir '{}'", dir.display()), err))?;
+        let path = entry.path();
+        let meta = fs::symlink_metadata(&path)
+            .map_err(|err| BuddyError::io(format!("lstat '{}'", path.display()), err))?;
+        let rel = path
+            .strip_prefix(base)
+            .unwrap_or(&path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        let kind = if meta.file_type().is_symlink() {
+            "l"
+        } else if meta.is_dir() {
+            "d"
+        } else if meta.is_file() {
+            "f"
+        } else {
+            "o"
+        };
+        let mtime_ns = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_nanos());
+        #[cfg(unix)]
+        let unix_extra = {
+            use std::os::unix::fs::MetadataExt;
+            format!(":{}:{}:{}", meta.ino(), meta.ctime(), meta.ctime_nsec())
+        };
+        #[cfg(not(unix))]
+        let unix_extra = String::new();
+        rows.push(format!("{rel}:{kind}:{}:{mtime_ns}{unix_extra}", meta.len()));
+        if meta.is_dir() && !meta.file_type().is_symlink() {
+            collect_pack_dir_fingerprint_rows(base, &path, rows)?;
+        }
+    }
+    Ok(())
 }
 
 /// Validates PNG bytes fail-closed (signature, CRC32, `IHDR`, `IDAT`, terminating `IEND`, and
@@ -817,7 +886,11 @@ pub fn validate_single_file_buddy_dir(dir: &Path) -> Result<BuddyPersonality, Bu
     Ok(*buddy)
 }
 
-fn scan_buddy_root(root: &Path, prev_lkg: &PackIndexSnapshot) -> Result<ScanAccumulator, BuddyError> {
+fn scan_buddy_root(
+    root: &Path,
+    prev_lkg: &PackIndexSnapshot,
+    prev_fingerprints: &BTreeMap<String, String>,
+) -> Result<ScanAccumulator, BuddyError> {
     let mut acc = ScanAccumulator {
         buddies: BTreeMap::new(),
         props: BTreeMap::new(),
@@ -828,6 +901,8 @@ fn scan_buddy_root(root: &Path, prev_lkg: &PackIndexSnapshot) -> Result<ScanAccu
         notices: Vec::new(),
         dir_to_pack: BTreeMap::new(),
         biome_props: BTreeMap::new(),
+        dir_fingerprints: BTreeMap::new(),
+        revalidated_packs: 0,
         lkg_fallbacks: 0,
         index_blake3: String::new(),
     };
@@ -840,6 +915,16 @@ fn scan_buddy_root(root: &Path, prev_lkg: &PackIndexSnapshot) -> Result<ScanAccu
     // 1. `~/.owo/buddy/global/buddies/<id>/` (strictly 1-file buddy.json + local PNG)
     for dir in list_pack_dirs(&root.join("global").join("buddies"))? {
         let rel = rel_display(root, &dir);
+        let fp = scan_pack_dir_fingerprint(&dir).ok();
+        if let Some(ref fp_val) = fp {
+            if prev_fingerprints.get(&rel) == Some(fp_val)
+                && reuse_cached_pack(&rel, PackKind::Buddy, prev_lkg, &mut acc)
+            {
+                acc.dir_fingerprints.insert(rel, fp_val.clone());
+                continue;
+            }
+        }
+        acc.revalidated_packs = acc.revalidated_packs.saturating_add(1);
         let result = validate_single_file_buddy_dir(&dir).and_then(|buddy| {
             let staged = stage_pack_dir_assets(root, &dir, &buddy.id, PackKind::Buddy)?;
             Ok((buddy, staged))
@@ -848,7 +933,10 @@ fn scan_buddy_root(root: &Path, prev_lkg: &PackIndexSnapshot) -> Result<ScanAccu
             Ok((buddy, staged)) => {
                 let id = buddy.id.clone();
                 acc.assets.extend(staged);
-                acc.dir_to_pack.insert(rel, (PackKind::Buddy, id.clone()));
+                acc.dir_to_pack.insert(rel.clone(), (PackKind::Buddy, id.clone()));
+                if let Some(fp_val) = fp {
+                    acc.dir_fingerprints.insert(rel, fp_val);
+                }
                 acc.buddies.insert(id, buddy);
             }
             Err(err) => apply_lkg_fallback(&rel, PackKind::Buddy, err.to_string(), prev_lkg, &mut acc),
@@ -858,6 +946,16 @@ fn scan_buddy_root(root: &Path, prev_lkg: &PackIndexSnapshot) -> Result<ScanAccu
     // 2. `~/.owo/buddy/global/props/<id>/`
     for dir in list_pack_dirs(&root.join("global").join("props"))? {
         let rel = rel_display(root, &dir);
+        let fp = scan_pack_dir_fingerprint(&dir).ok();
+        if let Some(ref fp_val) = fp {
+            if prev_fingerprints.get(&rel) == Some(fp_val)
+                && reuse_cached_pack(&rel, PackKind::Prop, prev_lkg, &mut acc)
+            {
+                acc.dir_fingerprints.insert(rel, fp_val.clone());
+                continue;
+            }
+        }
+        acc.revalidated_packs = acc.revalidated_packs.saturating_add(1);
         let result = validate_generic_pack_dir(&dir, PackKind::Prop).and_then(|manifest| {
             let PackManifest::Prop(prop) = manifest else {
                 return Err(BuddyError::PackValidation("expected owo.prop-pack.v1".into()));
@@ -869,7 +967,10 @@ fn scan_buddy_root(root: &Path, prev_lkg: &PackIndexSnapshot) -> Result<ScanAccu
             Ok((prop, staged)) => {
                 let id = prop.id.clone();
                 acc.assets.extend(staged);
-                acc.dir_to_pack.insert(rel, (PackKind::Prop, id.clone()));
+                acc.dir_to_pack.insert(rel.clone(), (PackKind::Prop, id.clone()));
+                if let Some(fp_val) = fp {
+                    acc.dir_fingerprints.insert(rel, fp_val);
+                }
                 acc.props.insert(id, prop);
             }
             Err(err) => apply_lkg_fallback(&rel, PackKind::Prop, err.to_string(), prev_lkg, &mut acc),
@@ -879,6 +980,16 @@ fn scan_buddy_root(root: &Path, prev_lkg: &PackIndexSnapshot) -> Result<ScanAccu
     // 3. `~/.owo/buddy/global/gear/` (`<id>/` or `<slot>/<id>/`)
     for dir in list_nested_pack_dirs(&root.join("global").join("gear"), 2)? {
         let rel = rel_display(root, &dir);
+        let fp = scan_pack_dir_fingerprint(&dir).ok();
+        if let Some(ref fp_val) = fp {
+            if prev_fingerprints.get(&rel) == Some(fp_val)
+                && reuse_cached_pack(&rel, PackKind::Gear, prev_lkg, &mut acc)
+            {
+                acc.dir_fingerprints.insert(rel, fp_val.clone());
+                continue;
+            }
+        }
+        acc.revalidated_packs = acc.revalidated_packs.saturating_add(1);
         let result = validate_generic_pack_dir(&dir, PackKind::Gear).and_then(|manifest| {
             let PackManifest::Gear(gear) = manifest else {
                 return Err(BuddyError::PackValidation("expected owo.gear-pack.v1".into()));
@@ -890,7 +1001,10 @@ fn scan_buddy_root(root: &Path, prev_lkg: &PackIndexSnapshot) -> Result<ScanAccu
             Ok((gear, staged)) => {
                 let id = gear.id.clone();
                 acc.assets.extend(staged);
-                acc.dir_to_pack.insert(rel, (PackKind::Gear, id.clone()));
+                acc.dir_to_pack.insert(rel.clone(), (PackKind::Gear, id.clone()));
+                if let Some(fp_val) = fp {
+                    acc.dir_fingerprints.insert(rel, fp_val);
+                }
                 acc.gear.insert(id, gear);
             }
             Err(err) => apply_lkg_fallback(&rel, PackKind::Gear, err.to_string(), prev_lkg, &mut acc),
@@ -900,6 +1014,16 @@ fn scan_buddy_root(root: &Path, prev_lkg: &PackIndexSnapshot) -> Result<ScanAccu
     // 4. `~/.owo/buddy/global/audio/<id>/`
     for dir in list_pack_dirs(&root.join("global").join("audio"))? {
         let rel = rel_display(root, &dir);
+        let fp = scan_pack_dir_fingerprint(&dir).ok();
+        if let Some(ref fp_val) = fp {
+            if prev_fingerprints.get(&rel) == Some(fp_val)
+                && reuse_cached_pack(&rel, PackKind::Audio, prev_lkg, &mut acc)
+            {
+                acc.dir_fingerprints.insert(rel, fp_val.clone());
+                continue;
+            }
+        }
+        acc.revalidated_packs = acc.revalidated_packs.saturating_add(1);
         let result = validate_generic_pack_dir(&dir, PackKind::Audio).and_then(|manifest| {
             let PackManifest::Audio(audio) = manifest else {
                 return Err(BuddyError::PackValidation("expected owo.audio-pack.v1".into()));
@@ -911,7 +1035,10 @@ fn scan_buddy_root(root: &Path, prev_lkg: &PackIndexSnapshot) -> Result<ScanAccu
             Ok((audio, staged)) => {
                 let id = audio.id.clone();
                 acc.assets.extend(staged);
-                acc.dir_to_pack.insert(rel, (PackKind::Audio, id.clone()));
+                acc.dir_to_pack.insert(rel.clone(), (PackKind::Audio, id.clone()));
+                if let Some(fp_val) = fp {
+                    acc.dir_fingerprints.insert(rel, fp_val);
+                }
                 acc.audio_packs.insert(id, audio);
             }
             Err(err) => apply_lkg_fallback(&rel, PackKind::Audio, err.to_string(), prev_lkg, &mut acc),
@@ -932,6 +1059,16 @@ fn scan_buddy_root(root: &Path, prev_lkg: &PackIndexSnapshot) -> Result<ScanAccu
     }
     for dir in biome_dirs {
         let rel = rel_display(root, &dir);
+        let fp = scan_pack_dir_fingerprint(&dir).ok();
+        if let Some(ref fp_val) = fp {
+            if prev_fingerprints.get(&rel) == Some(fp_val)
+                && reuse_cached_pack(&rel, PackKind::Biome, prev_lkg, &mut acc)
+            {
+                acc.dir_fingerprints.insert(rel, fp_val.clone());
+                continue;
+            }
+        }
+        acc.revalidated_packs = acc.revalidated_packs.saturating_add(1);
         let result = validate_generic_pack_dir(&dir, PackKind::Biome).and_then(|manifest| {
             let PackManifest::Biome(biome) = manifest else {
                 return Err(BuddyError::PackValidation(
@@ -952,7 +1089,10 @@ fn scan_buddy_root(root: &Path, prev_lkg: &PackIndexSnapshot) -> Result<ScanAccu
                 if !loaded_props.is_empty() {
                     acc.biome_props.insert(id.clone(), loaded_props);
                 }
-                acc.dir_to_pack.insert(rel, (PackKind::Biome, id.clone()));
+                acc.dir_to_pack.insert(rel.clone(), (PackKind::Biome, id.clone()));
+                if let Some(fp_val) = fp {
+                    acc.dir_fingerprints.insert(rel, fp_val);
+                }
                 acc.biomes.insert(id, biome);
             }
             Err(err) => apply_lkg_fallback(&rel, PackKind::Biome, err.to_string(), prev_lkg, &mut acc),
@@ -1001,24 +1141,19 @@ fn extract_biome_props(dir: &Path, biome: &BiomePack) -> Result<Vec<PropPack>, B
     Ok(out)
 }
 
-/// Restores the last-known-good pack, its BLAKE3 assets, and (for biomes) its embedded props
-/// whenever an on-disk pack edit fails fail-closed validation.
-fn apply_lkg_fallback(
+/// Copies a previously validated pack, its BLAKE3 assets, and (for biomes) its embedded props
+/// from `prev_lkg` into `acc`. Returns `true` if the entry existed and matched `expected_kind`.
+fn reuse_cached_pack(
     rel_dir: &str,
     expected_kind: PackKind,
-    reason: String,
     prev_lkg: &PackIndexSnapshot,
     acc: &mut ScanAccumulator,
-) {
-    acc.notices.push(PackValidationNotice {
-        pack_rel_dir: rel_dir.to_owned(),
-        reason,
-    });
+) -> bool {
     let Some((prev_kind, pack_id)) = prev_lkg.dir_to_pack.get(rel_dir) else {
-        return;
+        return false;
     };
     if *prev_kind != expected_kind {
-        return;
+        return false;
     }
 
     let restored = match expected_kind {
@@ -1047,7 +1182,6 @@ fn apply_lkg_fallback(
     };
 
     if restored.is_some() {
-        acc.lkg_fallbacks = acc.lkg_fallbacks.saturating_add(1);
         acc.dir_to_pack
             .insert(rel_dir.to_owned(), (expected_kind, pack_id.clone()));
         for (k, entry) in &prev_lkg.assets {
@@ -1055,6 +1189,27 @@ fn apply_lkg_fallback(
                 acc.assets.insert(k.clone(), entry.clone());
             }
         }
+        true
+    } else {
+        false
+    }
+}
+
+/// Restores the last-known-good pack, its BLAKE3 assets, and (for biomes) its embedded props
+/// whenever an on-disk pack edit fails fail-closed validation.
+fn apply_lkg_fallback(
+    rel_dir: &str,
+    expected_kind: PackKind,
+    reason: String,
+    prev_lkg: &PackIndexSnapshot,
+    acc: &mut ScanAccumulator,
+) {
+    acc.notices.push(PackValidationNotice {
+        pack_rel_dir: rel_dir.to_owned(),
+        reason,
+    });
+    if reuse_cached_pack(rel_dir, expected_kind, prev_lkg, acc) {
+        acc.lkg_fallbacks = acc.lkg_fallbacks.saturating_add(1);
     }
 }
 
@@ -1283,5 +1438,107 @@ mod tests {
         assert!(!is_non_symlink_dir(&link_biomes));
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn force_rescan_skips_unchanged_packs_and_revalidates_on_change() -> Result<(), BuddyError> {
+        struct TestClock;
+        impl Clock for TestClock {
+            fn now_ms(&self) -> u64 {
+                10_000
+            }
+
+            fn sleep(&self, _: std::time::Duration) {}
+        }
+
+        let base = std::env::temp_dir().join(format!(
+            "owo-buddyd-watcher-incremental-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let buddy_root = base.join("buddy");
+        let pincer_dir = buddy_root.join("global").join("buddies").join("pincer");
+        fs::create_dir_all(&pincer_dir)
+            .map_err(|err| BuddyError::io("create pincer dir", err))?;
+
+        let spec_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("spec")
+            .join("buddies")
+            .join("pincer");
+        fs::copy(spec_dir.join("buddy.json"), pincer_dir.join("buddy.json"))
+            .map_err(|err| BuddyError::io("copy buddy.json", err))?;
+        fs::copy(spec_dir.join("sheet.png"), pincer_dir.join("sheet.png"))
+            .map_err(|err| BuddyError::io("copy sheet.png", err))?;
+
+        let mut watcher = PackWatcher::with_source(
+            buddy_root.clone(),
+            Arc::new(TestClock),
+            Box::new(ManualFsEventSource::default()),
+        )?;
+        assert_eq!(watcher.pack_rev(), 1);
+        assert_eq!(watcher.last_scan_revalidated_packs(), 1);
+        assert!(watcher.snapshot().buddies.contains_key("pincer"));
+
+        // 1. Unchanged rescan skips re-decoding and completes well under 100 ms.
+        let started = std::time::Instant::now();
+        let bumped = watcher.force_rescan()?;
+        let elapsed = started.elapsed();
+        assert!(bumped.is_none());
+        assert_eq!(watcher.last_scan_revalidated_packs(), 0);
+        assert!(
+            elapsed < std::time::Duration::from_millis(100),
+            "no-op force_rescan took {elapsed:?} (budget < 100 ms)"
+        );
+
+        // 2. Modifying a pack file invalidates only that pack and bumps pack_rev.
+        let orig_json = fs::read_to_string(pincer_dir.join("buddy.json"))
+            .map_err(|err| BuddyError::io("read buddy.json", err))?;
+        let mut parsed: serde_json::Value = serde_json::from_str(&orig_json)
+            .map_err(|err| BuddyError::json("parse buddy.json", err))?;
+        if let Some(obj) = parsed.as_object_mut() {
+            obj.insert("voice_prompt".into(), serde_json::Value::String("Snappy!".into()));
+        }
+        let updated_json = serde_json::to_string_pretty(&parsed)
+            .map_err(|err| BuddyError::json("serialize buddy.json", err))?;
+        fs::write(pincer_dir.join("buddy.json"), updated_json)
+            .map_err(|err| BuddyError::io("write updated buddy.json", err))?;
+
+        let bumped = watcher.force_rescan()?;
+        assert_eq!(bumped, Some(2));
+        assert_eq!(watcher.last_scan_revalidated_packs(), 1);
+        assert_eq!(
+            watcher
+                .snapshot()
+                .buddies
+                .get("pincer")
+                .and_then(|b| b.voice_prompt.as_deref()),
+            Some("Snappy!")
+        );
+
+        // 3. Invalid pack is NOT cached and keeps emitting notices on subsequent rescans.
+        fs::write(pincer_dir.join("buddy.json"), "{invalid json")
+            .map_err(|err| BuddyError::io("write corrupt buddy.json", err))?;
+        let bumped = watcher.force_rescan()?;
+        assert!(bumped.is_none());
+        assert_eq!(watcher.last_scan_revalidated_packs(), 1);
+        assert_eq!(watcher.lkg_fallback_count(), 1);
+        assert!(!watcher.snapshot().notices.is_empty());
+
+        let bumped = watcher.force_rescan()?;
+        assert!(bumped.is_none());
+        assert_eq!(watcher.last_scan_revalidated_packs(), 1);
+        assert_eq!(watcher.lkg_fallback_count(), 2);
+
+        // 4. Deleting the pack directory removes it and bumps pack_rev.
+        fs::remove_dir_all(&pincer_dir)
+            .map_err(|err| BuddyError::io("remove pincer dir", err))?;
+        let bumped = watcher.force_rescan()?;
+        assert_eq!(bumped, Some(3));
+        assert!(watcher.snapshot().buddies.is_empty());
+
+        let _ = fs::remove_dir_all(&base);
+        Ok(())
     }
 }
