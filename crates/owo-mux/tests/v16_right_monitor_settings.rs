@@ -1759,16 +1759,10 @@ fn ticket_123_live_session_picker_agent_ssh_ssm_and_plugin_slots() -> TestResult
         );
     }
 
-    // Verify Local, Agent, SSH/SSM Host, and Plugin slot hit rects render inside modal bounds.
+    // Verify only the single built-in shell tile plus SSH/SSM Host and Plugin slots render inside modal bounds.
     for slot_id in [
         "session_picker_core_live-local-cwd",
-        "session_picker_core_live-workspace",
-        "session_picker_core_live-home",
-        "session_picker_core_live-agent-claude",
-        "session_picker_core_live-agent-codex",
-        "session_picker_core_live-agent-agy",
-        "session_picker_core_live-agent-kimi",
-        "session_picker_core_live-agent-grok",
+        "session_picker_default_shell",
         "session_picker_core_live-host-dev-box",
         "session_picker_core_live-host-edge-node",
         "session_picker_core_live-plugin-synth",
@@ -1777,6 +1771,20 @@ fn ticket_123_live_session_picker_agent_ssh_ssm_and_plugin_slots() -> TestResult
         assert!(
             r.y + r.height <= modal_rect.y + modal_rect.height + 0.5,
             "slot {slot_id} overflowed modal bottom"
+        );
+    }
+    for removed_slot_id in [
+        "session_picker_core_live-workspace",
+        "session_picker_core_live-home",
+        "session_picker_core_live-agent-claude",
+        "session_picker_core_live-agent-codex",
+        "session_picker_core_live-agent-agy",
+        "session_picker_core_live-agent-kimi",
+        "session_picker_core_live-agent-grok",
+    ] {
+        assert!(
+            find_rect(&hits, removed_slot_id).is_none(),
+            "unexpected legacy built-in slot {removed_slot_id}"
         );
     }
     assert!(scene.texts.iter().any(|t| t.text == "SSH / SSM HOSTS"));
@@ -1799,8 +1807,8 @@ fn ticket_123_live_session_picker_agent_ssh_ssm_and_plugin_slots() -> TestResult
     assert!(tab_res.session_picker_open);
     assert_eq!(shell.selected_picker_agent(), "claude");
 
-    // Clicking a direct Agent preset (`live-agent-codex`) spawns a codex PTY session cleanly.
-    let codex_res = shell.inject_batch(
+    // Clicking the built-in shell tile with `claude` selected spawns a claude PTY session cleanly.
+    let claude_res = shell.inject_batch(
         &InjectBatchParams {
             surface: Some("mux".into()),
             events: vec![InjectEvent::PointerClick {
@@ -1808,15 +1816,15 @@ fn ticket_123_live_session_picker_agent_ssh_ssm_and_plugin_slots() -> TestResult
                 y: 0.0,
                 button: Some("left".into()),
                 count: 1,
-                target_id: Some("session_picker_core_live-agent-codex".into()),
+                target_id: Some("session_picker_core_live-local-cwd".into()),
                 meta: false,
             }],
             extra: Map::new(),
         },
         &clock,
     )?;
-    assert!(!codex_res.session_picker_open);
-    assert!(!codex_res
+    assert!(!claude_res.session_picker_open);
+    assert!(!claude_res
         .dispatched
         .iter()
         .any(|d| d.action.contains("unknown")));
@@ -1829,9 +1837,9 @@ fn ticket_123_live_session_picker_agent_ssh_ssm_and_plugin_slots() -> TestResult
                 program: Some(prog),
                 host_id: None,
                 ..
-            } if ag == "codex" && prog == "codex"
+            } if ag == "claude" && prog == "claude"
         )),
-        "expected codex CreateSession action, got {actions:?}"
+        "expected claude CreateSession action, got {actions:?}"
     );
 
     // Reopen picker, select kimi agent via click, then click SSH remote host (`dev-box`).
