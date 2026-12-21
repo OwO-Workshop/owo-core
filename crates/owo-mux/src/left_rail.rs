@@ -2708,6 +2708,48 @@ impl LeftRailState {
         folder_id
     }
 
+    /// Finds an existing folder matching `name` (case-insensitive) or creates a new one
+    /// without entering inline edit mode. Returns `(folder_id, created)`.
+    pub fn ensure_folder_named(&mut self, name: &str) -> (String, bool) {
+        let trimmed = name.trim();
+        let label = if trimmed.is_empty() {
+            DEFAULT_FOLDER_NAME
+        } else {
+            trimmed
+        };
+        if let Some(existing) = self
+            .folders
+            .iter()
+            .find(|f| f.name.eq_ignore_ascii_case(label) || f.id.eq_ignore_ascii_case(label))
+        {
+            return (existing.id.clone(), false);
+        }
+        let folder_id = self.alloc_unique_folder_id(label);
+        self.folders.push(FolderGroup {
+            id: folder_id.clone(),
+            name: label.to_owned(),
+            collapsed: false,
+        });
+        (folder_id, true)
+    }
+
+    /// Programmatically renames a session (e.g. from a `⌘K ×2` helper intent).
+    /// Returns `true` when the session existed and its name changed.
+    pub fn rename_session(&mut self, session_id: &str, new_name: &str) -> bool {
+        let trimmed = new_name.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let Some(sess) = self.sessions.iter_mut().find(|s| s.id == session_id) else {
+            return false;
+        };
+        if sess.name == trimmed {
+            return false;
+        }
+        sess.name = trimmed.to_owned();
+        true
+    }
+
     pub fn toggle_folder_collapsed(&mut self, name_or_id: &str) -> bool {
         if let Some(pos) = self.find_folder_index(name_or_id) {
             self.folders[pos].collapsed = !self.folders[pos].collapsed;
