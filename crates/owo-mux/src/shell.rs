@@ -6146,7 +6146,7 @@ impl BoringShell {
                 );
                 self.push_helper_line(
                     HelperLogKind::Ok,
-                    "[OK] /new [name] · /refresh · /clear · /help · celebrate · coffee_sip · or ask in plain English",
+                    "[OK] /new [name] · /organize · /clear-sessions · /refresh · /clear · /help · or ask in plain English",
                 );
             }
             HelperIntent::Brain(arg) => self.execute_helper_brain(arg.as_deref()),
@@ -6183,6 +6183,8 @@ impl BoringShell {
                 self.push_helper_line(HelperLogKind::Ok, "[OK] live refresh triggered");
             }
             HelperIntent::NewSession(name) => self.execute_helper_new_session(name, now_ms),
+            HelperIntent::OrganizeSessions => self.execute_helper_organize_sessions(),
+            HelperIntent::ClearAllSessions => self.execute_helper_clear_all_sessions(),
             HelperIntent::Mode(arg) => {
                 self.execute_helper_mode(arg.as_deref(), is_slash, cmd, now_ms)
             }
@@ -6225,6 +6227,191 @@ impl BoringShell {
                 }
             }
         }
+    }
+
+    fn execute_helper_organize_sessions(&mut self) {
+        let snapshots: Vec<(String, String, String, String, String, Option<String>)> = self
+            .left_rail
+            .sessions()
+            .iter()
+            .map(|s| {
+                (
+                    s.id.clone(),
+                    s.name.clone(),
+                    s.folder.clone(),
+                    s.workspace.clone(),
+                    s.agent_type.clone(),
+                    self.session_cwds
+                        .get(&s.id)
+                        .map(|p| p.to_string_lossy().into_owned()),
+                )
+            })
+            .collect();
+
+        if snapshots.is_empty() {
+            self.push_helper_line(HelperLogKind::Ok, "[OK] no open sessions to organize");
+            return;
+        }
+
+        let mut name_counts: std::collections::HashMap<String, usize> =
+            std::collections::HashMap::new();
+        for (_, name, _, _, _, _) in &snapshots {
+            let key = name.trim().to_ascii_lowercase();
+            *name_counts.entry(key).or_insert(0) += 1;
+        }
+
+        let mut used_titles: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut target_folder_ids: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
+        let mut folders_created = 0usize;
+        let mut sessions_renamed = 0usize;
+        let mut sessions_moved = 0usize;
+
+        for (sid, name, current_folder, workspace, agent_type, cwd) in &snapshots {
+            let group_label =
+                derive_session_group_label(cwd.as_deref(), workspace, agent_type, name);
+            let (folder_id, created) = self.left_rail.ensure_folder_named(&group_label);
+            if created {
+                self.enqueue_created_folder(&folder_id);
+                folders_created += 1;
+            }
+            target_folder_ids.insert(folder_id.clone());
+
+            let trimmed_name = name.trim();
+            let is_duplicate = name_counts
+                .get(&trimmed_name.to_ascii_lowercase())
+                .copied()
+                .unwrap_or(0)
+                > 1;
+            let desired_title = if is_generic_session_title(trimmed_name) || is_duplicate {
+                let agent_clean = agent_type.trim();
+                let base = if !agent_clean.is_empty()
+                    && !agent_clean.eq_ignore_ascii_case("shell")
+                    && !agent_clean.eq_ignore_ascii_case("local")
+                    && !group_label.eq_ignore_ascii_case(agent_clean)
+                {
+                    format!("{group_label} ({agent_clean})")
+                } else {
+                    group_label.clone()
+                };
+                let mut candidate = base.clone();
+                let mut suffix = 2u32;
+                while used_titles.contains(&candidate.to_ascii_lowercase()) {
+                    candidate = format!("{base} #{suffix}");
+                    suffix = suffix.saturating_add(1);
+                }
+                candidate
+            } else {
+                trimmed_name.to_owned()
+            };
+            used_titles.insert(desired_title.to_ascii_lowercase());
+
+            if self.left_rail.rename_session(sid, &desired_title) {
+                self.pending_pty_actions.push(PtyShellAction::RenameSession {
+                    session_id: sid.clone(),
+                    title: desired_title,
+                });
+                sessions_renamed += 1;
+            }
+
+            if current_folder != &folder_id && self.left_rail.move_session_to_folder(sid, &folder_id)
+            {
+                self.pending_pty_actions.push(PtyShellAction::MoveSession {
+                    session_id: sid.clone(),
+                    folder_id: Some(folder_id),
+                });
+                sessions_moved += 1;
+            }
+        }
+
+        // Capture any folders auto-dissolved during moves in optional-folders mode.
+        let mut deleted_folder_ids: Vec<String> = self.left_rail.take_dissolved_folder_ids();
+        for fid in &deleted_folder_ids {
+            self.pending_pty_actions.push(PtyShellAction::DeleteFolder {
+                folder_id: fid.clone(),
+            });
+        }
+
+        // Delete any remaining empty folders (e.g. in mandatory-folder mode or pre-existing stale folders).
+        let stale_empty_ids: Vec<String> = self
+            .left_rail
+            .folders()
+            .iter()
+            .filter(|f| {
+                !target_folder_ids.contains(&f.id)
+                    && !self.left_rail.sessions().iter().any(|s| s.folder == f.id)
+            })
+            .map(|f| f.id.clone())
+            .collect();
+        for fid in stale_empty_ids {
+            if let Some(outcome) = self.left_rail.delete_folder_safe(&fid) {
+                if !deleted_folder_ids
+                    .iter()
+                    .any(|id| id == &outcome.deleted_folder_id)
+                {
+                    deleted_folder_ids.push(outcome.deleted_folder_id.clone());
+                    self.pending_pty_actions.push(PtyShellAction::DeleteFolder {
+                        folder_id: outcome.deleted_folder_id,
+                    });
+                }
+            }
+        }
+
+        self.anim_dirty = true;
+        self.push_helper_line(
+            HelperLogKind::Ok,
+            format!(
+                "[OK] organized {} sessions into {} folders ({} created, {} renamed, {} moved, {} empty removed)",
+                snapshots.len(),
+                target_folder_ids.len(),
+                folders_created,
+                sessions_renamed,
+                sessions_moved,
+                deleted_folder_ids.len()
+            ),
+        );
+    }
+
+    fn execute_helper_clear_all_sessions(&mut self) {
+        let session_ids: Vec<String> = self
+            .left_rail
+            .sessions()
+            .iter()
+            .map(|s| s.id.clone())
+            .collect();
+        if session_ids.is_empty() {
+            self.push_helper_line(HelperLogKind::Ok, "[OK] no open sessions to close");
+            return;
+        }
+
+        let mut closed = 0usize;
+        for sid in session_ids {
+            if self.left_rail.delete_session(&sid) {
+                self.session_terminals.remove(&sid);
+                self.session_cwds.remove(&sid);
+                self.pending_pty_actions.push(PtyShellAction::CloseSession {
+                    session_id: sid,
+                });
+                closed += 1;
+            }
+        }
+
+        self.terminal.detach_stream();
+        self.enqueue_dissolved_folder_deletes();
+        self.sync_terminal_session();
+        self.anim_dirty = true;
+        let now_ms = self.last_shell_now_ms;
+        self.queue_mux_buddy_event(
+            "mux.sessions_cleared",
+            "all sessions closed",
+            None,
+            None,
+            now_ms,
+        );
+        self.push_helper_line(
+            HelperLogKind::Ok,
+            format!("[OK] closed {closed} session(s)"),
+        );
     }
 
     fn execute_helper_brain(&mut self, arg: Option<&str>) {
@@ -16870,6 +17057,8 @@ enum HelperIntent {
     Settings,
     Refresh,
     NewSession(Option<String>),
+    OrganizeSessions,
+    ClearAllSessions,
     Mode(Option<String>),
     Palette(Option<String>),
     Biome(Option<String>),
@@ -16904,6 +17093,8 @@ fn parse_helper_intent(raw: &str) -> HelperIntent {
             "new" | "session" => {
                 HelperIntent::NewSession((!rest.is_empty()).then(|| rest.to_owned()))
             }
+            "organize" | "organize-sessions" => HelperIntent::OrganizeSessions,
+            "clear-sessions" | "close-all" => HelperIntent::ClearAllSessions,
             "mode" => HelperIntent::Mode(opt_arg()),
             "palette" | "theme" => HelperIntent::Palette(opt_arg()),
             "biome" => HelperIntent::Biome(opt_arg()),
@@ -16974,6 +17165,14 @@ fn parse_helper_intent(raw: &str) -> HelperIntent {
 
     if let Some(session_intent) = parse_new_session_nl(cleaned, &word_refs) {
         return session_intent;
+    }
+
+    if is_clear_all_sessions_nl(&word_refs) {
+        return HelperIntent::ClearAllSessions;
+    }
+
+    if is_organize_sessions_nl(&word_refs) {
+        return HelperIntent::OrganizeSessions;
     }
 
     if word_refs.contains(&"mode") {
@@ -17048,6 +17247,89 @@ fn parse_new_session_nl(original: &str, words: &[&str]) -> Option<HelperIntent> 
         .map(|slice| slice.join(" "))
         .filter(|s| !s.is_empty());
     Some(HelperIntent::NewSession(name))
+}
+
+fn is_clear_all_sessions_nl(words: &[&str]) -> bool {
+    let mentions_sessions = words.iter().any(|w| matches!(*w, "sessions" | "session"));
+    let mentions_all = words.contains(&"all");
+    let has_clear_verb = words
+        .iter()
+        .any(|w| matches!(*w, "clear" | "delete" | "close" | "wipe" | "remove" | "kill"));
+    mentions_sessions && mentions_all && has_clear_verb
+}
+
+fn is_organize_sessions_nl(words: &[&str]) -> bool {
+    let mentions_sessions = words.iter().any(|w| matches!(*w, "sessions" | "session"));
+    if !mentions_sessions {
+        return false;
+    }
+    words.iter().any(|w| {
+        matches!(
+            *w,
+            "organize" | "organise" | "group" | "categorize" | "categorise" | "sort" | "tidy"
+        )
+    }) || (words.contains(&"rename") && words.contains(&"all"))
+}
+
+fn derive_session_group_label(
+    cwd: Option<&str>,
+    workspace: &str,
+    agent_type: &str,
+    title: &str,
+) -> String {
+    for raw in [cwd.unwrap_or(""), workspace] {
+        let trimmed = raw.trim().trim_end_matches(['/', '\\']);
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(seg) = trimmed
+            .split(['/', '\\'])
+            .rev()
+            .find(|s| !s.is_empty() && !matches!(*s, "~" | "." | ".." | "home" | "users" | "tmp"))
+        {
+            return seg.to_owned();
+        }
+    }
+    let agent = agent_type.trim();
+    if !agent.is_empty()
+        && !agent.eq_ignore_ascii_case("shell")
+        && !agent.eq_ignore_ascii_case("local")
+    {
+        return agent.to_owned();
+    }
+    let clean_title = title.trim();
+    if !clean_title.is_empty() && !is_generic_session_title(clean_title) {
+        return clean_title.to_owned();
+    }
+    "General".to_owned()
+}
+
+fn is_generic_session_title(title: &str) -> bool {
+    let lower = title.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return true;
+    }
+    const GENERIC_PREFIXES: &[&str] = &[
+        "session",
+        "shell",
+        "terminal",
+        "term",
+        "untitled",
+        "new session",
+        "zsh",
+        "bash",
+        "tab",
+        "window",
+    ];
+    GENERIC_PREFIXES.iter().any(|prefix| {
+        lower == *prefix
+            || lower
+                .strip_prefix(prefix)
+                .is_some_and(|rest| {
+                    let r = rest.trim_start_matches([' ', '-', '_', '#']);
+                    !r.is_empty() && r.chars().all(|c| c.is_ascii_digit())
+                })
+    })
 }
 
 fn extract_nl_target(words: &[&str], noun: &str) -> Option<String> {
@@ -17462,6 +17744,132 @@ mod helper_intent_tests {
             parse_helper_intent("nonsense query"),
             HelperIntent::Unknown("nonsense query".into())
         );
+        assert_eq!(
+            parse_helper_intent(
+                "rename and organize all of my sessions by what they're working on"
+            ),
+            HelperIntent::OrganizeSessions
+        );
+        assert_eq!(
+            parse_helper_intent("organize all sessions"),
+            HelperIntent::OrganizeSessions
+        );
+        assert_eq!(
+            parse_helper_intent("group sessions by workspace"),
+            HelperIntent::OrganizeSessions
+        );
+        assert_eq!(
+            parse_helper_intent("clear all sessions"),
+            HelperIntent::ClearAllSessions
+        );
+        assert_eq!(
+            parse_helper_intent("delete all sessions"),
+            HelperIntent::ClearAllSessions
+        );
+        assert_eq!(
+            parse_helper_intent("close all sessions"),
+            HelperIntent::ClearAllSessions
+        );
+        assert_eq!(
+            parse_helper_intent("wipe all sessions"),
+            HelperIntent::ClearAllSessions
+        );
+    }
+
+    #[test]
+    fn ticket_438_helper_organize_sessions_creates_folders_renames_moves_and_prunes_empty() {
+        let mut shell = BoringShell::with_v16_demo_workspace();
+        let _ = shell.take_pty_actions();
+
+        // Add a stale empty folder and generic-titled sessions across workspaces.
+        let stale_folder_id = shell.left_rail.create_folder(Some("StaleEmpty"));
+        shell.left_rail.cancel_inline_rename();
+        let s1 = shell.left_rail.sessions()[0].id.clone();
+        let s2 = shell.left_rail.sessions()[1].id.clone();
+        let _ = shell.left_rail.rename_session(&s1, "shell 1");
+        let _ = shell.left_rail.rename_session(&s2, "shell 2");
+        shell
+            .session_cwds
+            .insert(s1.clone(), std::path::PathBuf::from("/workspace/alpha-api"));
+        shell
+            .session_cwds
+            .insert(s2.clone(), std::path::PathBuf::from("/workspace/alpha-api"));
+
+        shell.run_helper_command(
+            "rename and organize all of my sessions by what they're working on",
+            1_000,
+        );
+
+        let actions = shell.take_pty_actions();
+        assert!(
+            actions.iter().any(|a| matches!(
+                a,
+                PtyShellAction::CreateFolder { name, .. } if name == "alpha-api"
+            )),
+            "expected CreateFolder for alpha-api, got {actions:?}"
+        );
+        assert!(
+            actions.iter().any(|a| matches!(
+                a,
+                PtyShellAction::RenameSession { session_id, title }
+                    if session_id == &s1 && title.starts_with("alpha-api")
+            )),
+            "expected RenameSession for s1, got {actions:?}"
+        );
+        assert!(
+            actions.iter().any(|a| matches!(
+                a,
+                PtyShellAction::MoveSession { session_id, folder_id: Some(_) }
+                    if session_id == &s1
+            )),
+            "expected MoveSession for s1, got {actions:?}"
+        );
+        assert!(
+            actions.iter().any(|a| matches!(
+                a,
+                PtyShellAction::DeleteFolder { folder_id } if folder_id == &stale_folder_id
+            )),
+            "expected DeleteFolder for stale empty folder, got {actions:?}"
+        );
+        assert!(
+            !shell
+                .left_rail
+                .folders()
+                .iter()
+                .any(|f| f.id == stale_folder_id),
+            "stale empty folder should be removed from left rail"
+        );
+    }
+
+    #[test]
+    fn ticket_438_helper_clear_and_delete_all_sessions_closes_every_session() {
+        for prompt in ["clear all sessions", "delete all sessions"] {
+            let mut shell = BoringShell::with_v16_demo_workspace();
+            let _ = shell.take_pty_actions();
+            let expected_ids: Vec<String> = shell
+                .left_rail
+                .sessions()
+                .iter()
+                .map(|s| s.id.clone())
+                .collect();
+            assert!(!expected_ids.is_empty());
+
+            shell.run_helper_command(prompt, 2_000);
+
+            assert!(
+                shell.left_rail.sessions().is_empty(),
+                "expected all sessions cleared for `{prompt}`"
+            );
+            let closed_ids: Vec<String> = shell
+                .take_pty_actions()
+                .into_iter()
+                .filter_map(|a| match a {
+                    PtyShellAction::CloseSession { session_id } => Some(session_id),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(closed_ids, expected_ids, "for prompt `{prompt}`");
+        }
     }
 
     #[test]
