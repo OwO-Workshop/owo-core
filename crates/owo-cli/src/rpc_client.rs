@@ -53,6 +53,10 @@ pub enum RpcError {
         available: Vec<String>,
     },
     InvalidArgument(String),
+    DoctorFailed {
+        cause: String,
+        fix: String,
+    },
     Protocol(String),
     StreamPoisoned,
 }
@@ -109,6 +113,9 @@ impl RpcError {
             Self::InvalidArgument(msg) => format!(
                 "Error: Invalid CLI argument.\nCause: {msg}\nFix: Pass valid arguments and run `owo --help` for usage."
             ),
+            Self::DoctorFailed { cause, fix } => {
+                format!("Error: Health check failed.\nCause: {cause}\nFix: {fix}")
+            }
             Self::Protocol(msg) => format!(
                 "Error: Control-plane protocol violation.\nCause: {msg}\nFix: Verify `owod` and service versions match `owo-ctl` v2.0.0."
             ),

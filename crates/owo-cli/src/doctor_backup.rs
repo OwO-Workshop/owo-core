@@ -3607,15 +3607,16 @@ pub fn run_doctor_cli<W: Write>(args: &[String], stdout: &mut W) -> Result<(), R
     write_pretty_json(stdout, &report.to_json_value())?;
     if !report.ok {
         if report.failed_count > 0 {
-            return Err(RpcError::Protocol(format!(
-                "owo doctor found {} failing check(s); rerun with `owo doctor --fix`",
-                report.failed_count
-            )));
+            return Err(RpcError::DoctorFailed {
+                cause: format!("`owo doctor` found {} failing check(s).", report.failed_count),
+                fix: "Inspect the failing checks above and rerun with `owo doctor --fix`."
+                    .to_owned(),
+            });
         }
-        return Err(RpcError::Protocol(format!(
-            "owo doctor --strict failed with {} warning(s)",
-            report.warn_count
-        )));
+        return Err(RpcError::DoctorFailed {
+            cause: format!("`owo doctor --strict` found {} warning(s).", report.warn_count),
+            fix: "Resolve the warnings above or rerun without `--strict`.".to_owned(),
+        });
     }
     Ok(())
 }
@@ -4765,7 +4766,19 @@ fn check_path_exists_probe(
         };
     };
 
-    let owning_root = &manifest.owning_root;
+    let owning_root = match resolve_command_probe_root(owo_home, &manifest.owning_root) {
+        Ok(root) => root,
+        Err(err) => {
+            return DoctorCheckResult {
+                id: check_id,
+                status: "failed".to_owned(),
+                target: Some(manifest.owning_root.join(rel).display().to_string()),
+                message: format!("target path root rejected: {err}"),
+                fix_hint: probe.fix_hint.clone(),
+            };
+        }
+    };
+    let owning_root = &owning_root;
     let (candidates, missing_target) =
         if manifest.app_bundle_path.is_none() && rel.starts_with("Contents/") {
             if let Some(ref bundle_name) = manifest.bundle_name {
@@ -5814,6 +5827,73 @@ mod tests {
         // Traversal and relative entries fail closed.
         assert!(resolve_app_bundle_dirs(Some(OsStr::new("/tmp/a/../b")), None).is_err());
         assert!(resolve_app_bundle_dirs(Some(OsStr::new("relative/apps")), None).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn doctor_failed_error_formats_as_health_check_failure_not_protocol_violation() {
+        let err = RpcError::DoctorFailed {
+            cause: "`owo doctor` found 3 failing check(s).".to_owned(),
+            fix: "Inspect the failing checks above and rerun with `owo doctor --fix`.".to_owned(),
+        };
+        let rendered = err.format_three_part();
+        assert!(rendered.contains("Error: Health check failed."));
+        assert!(rendered.contains("`owo doctor` found 3 failing check(s)."));
+        assert!(!rendered.contains("Control-plane protocol violation"));
+    }
+
+    #[test]
+    fn path_exists_probe_resolves_canonical_releases_current_symlink(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let root = ScopedTempDir::new("path-exists-releases-current")?;
+        let owo_home = root.0.join("owo");
+        let release_dir = owo_home.join("global").join("releases").join("v2.0.0");
+        let bin_dir = release_dir.join("bin");
+        fs::create_dir_all(&bin_dir)?;
+        fs::write(bin_dir.join("owo-hw-broker"), b"bin")?;
+
+        let current_link = owo_home.join("global").join("releases").join("current");
+        symlink(&release_dir, &current_link)?;
+
+        let manifest = ComponentManifest {
+            service_id: "hw".to_owned(),
+            version: "2.0.0".to_owned(),
+            manifest_path: current_link.join("share/owo/components/hw.json"),
+            owning_root: current_link.clone(),
+            app_bundle_path: None,
+            executable_rel: Some("bin/owo-hw-broker".to_owned()),
+            launch_label: None,
+            launch_bin_rel: None,
+            launch_executable_rel: None,
+            launch_args: Vec::new(),
+            launch_env: BTreeMap::new(),
+            launch_keep_alive: KeepAlivePolicy::default(),
+            launch_run_at_load: false,
+            launch_on_demand: false,
+            launch_associated_bundle_identifiers: Vec::new(),
+            bundle_name: None,
+            sqlite_dbs: Vec::new(),
+            doctor_bin_rel: None,
+            doctor_args: Vec::new(),
+            doctor_supports_fix: false,
+            doctor_checks: Vec::new(),
+        };
+        let probe = ComponentDoctorCheckSpec {
+            id: "hw-broker-bin".to_owned(),
+            kind: "path_exists".to_owned(),
+            target_rel: Some("bin/owo-hw-broker".to_owned()),
+            fix_hint: None,
+        };
+
+        let result = check_path_exists_probe(
+            "component.hw.probe.hw-broker-bin".to_owned(),
+            &owo_home,
+            &[],
+            &owo_home.join("hw"),
+            &manifest,
+            &probe,
+        );
+        assert_eq!(result.status, "ok", "unexpected probe failure: {result:?}");
         Ok(())
     }
 }
