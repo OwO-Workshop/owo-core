@@ -5,7 +5,7 @@
 //!   `layout_rects`).
 //! - [`InputInjector`]: coordinate / semantic `target_id` resolution helper shared by `BoringShell`.
 
-use std::ffi::{c_int, c_ulong, CString};
+use std::ffi::{c_int, c_long, c_uint, c_ulong, c_void, CString};
 use std::fs::{self, DirBuilder, File};
 use std::io::{self, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
@@ -49,6 +49,39 @@ pub const DEFAULT_FUN_SKIN: &str = "pixel-biome";
 
 const PNG_SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
 
+/// Minimum RGBA byte count before `encode_rgba_png` fans out across worker threads.
+const PARALLEL_PNG_MIN_BYTES: usize = 256 * 1024;
+/// Minimum image height (rows) before `encode_rgba_png` fans out across worker threads.
+const PARALLEL_PNG_MIN_ROWS: usize = 128;
+/// Upper bound on worker threads for parallel PNG deflate so capture never oversubscribes.
+const PARALLEL_PNG_MAX_WORKERS: usize = 8;
+
+const Z_OK: c_int = 0;
+const Z_STREAM_END: c_int = 1;
+const Z_SYNC_FLUSH: c_int = 2;
+const Z_FINISH: c_int = 4;
+const Z_DEFLATED: c_int = 8;
+const Z_DEFAULT_STRATEGY: c_int = 0;
+const ZLIB_VERSION_CSTR: &[u8] = b"1.2.12\0";
+
+#[repr(C)]
+struct ZStream {
+    next_in: *const u8,
+    avail_in: c_uint,
+    total_in: c_ulong,
+    next_out: *mut u8,
+    avail_out: c_uint,
+    total_out: c_ulong,
+    msg: *const i8,
+    state: *mut c_void,
+    zalloc: *mut c_void,
+    zfree: *mut c_void,
+    opaque: *mut c_void,
+    data_type: c_int,
+    adler: c_ulong,
+    reserved: c_ulong,
+}
+
 #[link(name = "z")]
 unsafe extern "C" {
     fn compressBound(source_len: c_ulong) -> c_ulong;
@@ -59,6 +92,20 @@ unsafe extern "C" {
         source_len: c_ulong,
         level: c_int,
     ) -> c_int;
+    fn deflateInit2_(
+        strm: *mut ZStream,
+        level: c_int,
+        method: c_int,
+        window_bits: c_int,
+        mem_level: c_int,
+        strategy: c_int,
+        version: *const u8,
+        stream_size: c_int,
+    ) -> c_int;
+    fn deflate(strm: *mut ZStream, flush: c_int) -> c_int;
+    fn deflateEnd(strm: *mut ZStream) -> c_int;
+    fn adler32(adler: c_ulong, buf: *const u8, len: c_uint) -> c_ulong;
+    fn adler32_combine(adler1: c_ulong, adler2: c_ulong, len2: c_long) -> c_ulong;
 }
 
 /// Computes standard IEEE 802.3 CRC-32 (delegating to canonical [`owo_packs::png_crc32`]).
@@ -238,33 +285,13 @@ fn push_png_chunk(out: &mut Vec<u8>, chunk_type: [u8; 4], data: &[u8]) -> Result
     Ok(())
 }
 
-/// Encodes an RGBA8 pixel buffer (`width * height * 4` bytes) into a valid compressed PNG.
-pub fn encode_rgba_png(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, RenderError> {
-    if width == 0 || height == 0 || i32::try_from(width).is_err() || i32::try_from(height).is_err()
-    {
-        return Err(RenderError::PngEncoding(
-            "PNG dimensions must be in 1..=2147483647".into(),
-        ));
-    }
-    let row_bytes = (width as usize)
-        .checked_mul(4)
-        .ok_or_else(|| RenderError::PngEncoding("row size overflow".into()))?;
-    let expected_rgba = row_bytes
-        .checked_mul(height as usize)
-        .ok_or_else(|| RenderError::PngEncoding("framebuffer size overflow".into()))?;
-    if rgba.len() != expected_rgba {
-        return Err(RenderError::PngEncoding(format!(
-            "RGBA buffer length {} does not match {}x{}x4 ({})",
-            rgba.len(),
-            width,
-            height,
-            expected_rgba
-        )));
-    }
-
-    // Prepend PNG filter byte 0 (`None`) to each scanline.
+fn compress_scanlines_single(
+    row_bytes: usize,
+    height: usize,
+    rgba: &[u8],
+) -> Result<Vec<u8>, RenderError> {
     let raw_len = (row_bytes + 1)
-        .checked_mul(height as usize)
+        .checked_mul(height)
         .ok_or_else(|| RenderError::PngEncoding("scanline buffer size overflow".into()))?;
     let mut raw = Vec::with_capacity(raw_len);
     for row in rgba.chunks_exact(row_bytes) {
@@ -281,7 +308,7 @@ pub fn encode_rgba_png(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, 
     let mut compressed = vec![0u8; bound_usize];
     let mut dest_len = bound;
 
-    // Level 1 yields fast (~ms) compression while shrinking flat UI frames by >50x.
+    // Level 1 yields fast compression while shrinking flat UI frames by >50x.
     // SAFETY: `compressed` is writable for `dest_len` bytes; `raw` is readable for `src_len` bytes.
     let rc = unsafe {
         compress2(
@@ -292,7 +319,7 @@ pub fn encode_rgba_png(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, 
             1,
         )
     };
-    if rc != 0 {
+    if rc != Z_OK {
         return Err(RenderError::PngEncoding(format!(
             "zlib compress2 failed with code {rc}"
         )));
@@ -305,6 +332,219 @@ pub fn encode_rgba_png(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, 
         ));
     }
     compressed.truncate(final_len);
+    Ok(compressed)
+}
+
+struct DeflateChunk {
+    bytes: Vec<u8>,
+    adler: c_ulong,
+    raw_len: c_long,
+}
+
+fn compress_raw_deflate_chunk(
+    row_bytes: usize,
+    chunk_rows: usize,
+    slice: &[u8],
+    is_last: bool,
+) -> Result<DeflateChunk, RenderError> {
+    let raw_len = (row_bytes + 1)
+        .checked_mul(chunk_rows)
+        .ok_or_else(|| RenderError::PngEncoding("chunk scanline buffer size overflow".into()))?;
+    let mut raw = Vec::with_capacity(raw_len);
+    for row in slice.chunks_exact(row_bytes) {
+        raw.push(0u8);
+        raw.extend_from_slice(row);
+    }
+    let raw_len_u32 = c_uint::try_from(raw.len())
+        .map_err(|_| RenderError::PngEncoding("chunk length exceeds zlib u32 limit".into()))?;
+    let raw_len_long = c_long::try_from(raw.len())
+        .map_err(|_| RenderError::PngEncoding("chunk length exceeds zlib long limit".into()))?;
+    let src_len = c_ulong::try_from(raw.len())
+        .map_err(|_| RenderError::PngEncoding("chunk length exceeds zlib ulong limit".into()))?;
+
+    // SAFETY: `raw` is valid for `raw_len_u32` readable bytes.
+    let chunk_adler = unsafe { adler32(1, raw.as_ptr(), raw_len_u32) };
+
+    // SAFETY: `compressBound` is a pure calculation taking only the source length.
+    let bound = unsafe { compressBound(src_len) };
+    let bound_usize = usize::try_from(bound)
+        .ok()
+        .and_then(|b| b.checked_add(16))
+        .ok_or_else(|| RenderError::PngEncoding("zlib bound exceeds usize".into()))?;
+    let bound_u32 = c_uint::try_from(bound_usize)
+        .map_err(|_| RenderError::PngEncoding("zlib bound exceeds u32".into()))?;
+    let stream_size = c_int::try_from(std::mem::size_of::<ZStream>())
+        .map_err(|_| RenderError::PngEncoding("ZStream size exceeds c_int".into()))?;
+
+    let mut out: Vec<u8> = Vec::with_capacity(bound_usize);
+    let mut strm = ZStream {
+        next_in: raw.as_ptr(),
+        avail_in: raw_len_u32,
+        total_in: 0,
+        next_out: out.as_mut_ptr(),
+        avail_out: bound_u32,
+        total_out: 0,
+        msg: std::ptr::null(),
+        state: std::ptr::null_mut(),
+        zalloc: std::ptr::null_mut(),
+        zfree: std::ptr::null_mut(),
+        opaque: std::ptr::null_mut(),
+        data_type: 0,
+        adler: 0,
+        reserved: 0,
+    };
+
+    // Raw deflate (`window_bits = -15`) at level 1 so independent row stripes concatenate cleanly
+    // into a single RFC 1950 zlib stream via `Z_SYNC_FLUSH` + `adler32_combine`.
+    // SAFETY: `strm` is a valid `ZStream`, `ZLIB_VERSION_CSTR` is NUL-terminated.
+    let init_rc = unsafe {
+        deflateInit2_(
+            &raw mut strm,
+            1,
+            Z_DEFLATED,
+            -15,
+            8,
+            Z_DEFAULT_STRATEGY,
+            ZLIB_VERSION_CSTR.as_ptr(),
+            stream_size,
+        )
+    };
+    if init_rc != Z_OK {
+        return Err(RenderError::PngEncoding(format!(
+            "zlib deflateInit2_ failed with code {init_rc}"
+        )));
+    }
+
+    let flush = if is_last { Z_FINISH } else { Z_SYNC_FLUSH };
+    // SAFETY: `strm` was initialized by `deflateInit2_`; input/output buffers outlive this call.
+    let deflate_rc = unsafe { deflate(&raw mut strm, flush) };
+    let total_out = strm.total_out;
+    let remaining_in = strm.avail_in;
+    // SAFETY: `strm` was initialized by `deflateInit2_` and must be freed regardless of `deflate_rc`.
+    let _ = unsafe { deflateEnd(&raw mut strm) };
+
+    let expected_rc = if is_last { Z_STREAM_END } else { Z_OK };
+    if deflate_rc != expected_rc || remaining_in != 0 {
+        return Err(RenderError::PngEncoding(format!(
+            "zlib deflate failed (rc={deflate_rc}, expected={expected_rc}, avail_in={remaining_in})"
+        )));
+    }
+    let out_len = usize::try_from(total_out)
+        .map_err(|_| RenderError::PngEncoding("zlib output length exceeds usize".into()))?;
+    if out_len > out.capacity() {
+        return Err(RenderError::PngEncoding(
+            "zlib output length exceeded destination buffer".into(),
+        ));
+    }
+    // SAFETY: `deflate` initialized the first `out_len` bytes of `out` (`out_len <= capacity`).
+    unsafe { out.set_len(out_len) };
+    Ok(DeflateChunk {
+        bytes: out,
+        adler: chunk_adler,
+        raw_len: raw_len_long,
+    })
+}
+
+fn compress_scanlines_parallel(
+    row_bytes: usize,
+    height: usize,
+    rgba: &[u8],
+    workers: usize,
+) -> Result<Vec<u8>, RenderError> {
+    let rows_per_chunk = height.div_ceil(workers);
+    let results: Vec<Result<DeflateChunk, RenderError>> = std::thread::scope(|s| {
+        let mut handles = Vec::with_capacity(workers);
+        for chunk_idx in 0..workers {
+            let y_start = chunk_idx * rows_per_chunk;
+            if y_start >= height {
+                break;
+            }
+            let y_end = ((chunk_idx + 1) * rows_per_chunk).min(height);
+            let is_last = y_end == height;
+            let slice = &rgba[y_start * row_bytes..y_end * row_bytes];
+            handles.push(s.spawn(move || {
+                compress_raw_deflate_chunk(row_bytes, y_end - y_start, slice, is_last)
+            }));
+        }
+        handles
+            .into_iter()
+            .map(|h| {
+                h.join().unwrap_or_else(|_| {
+                    Err(RenderError::PngEncoding(
+                        "parallel PNG deflate worker panicked".into(),
+                    ))
+                })
+            })
+            .collect()
+    });
+
+    let mut chunks = Vec::with_capacity(results.len());
+    let mut total_compressed = 0usize;
+    for res in results {
+        let chunk = res?;
+        total_compressed = total_compressed
+            .checked_add(chunk.bytes.len())
+            .ok_or_else(|| RenderError::PngEncoding("compressed PNG size overflow".into()))?;
+        chunks.push(chunk);
+    }
+
+    let mut zlib = Vec::with_capacity(total_compressed + 6);
+    // RFC 1950 zlib header: CMF=0x78 (deflate, 32KiB window), FLG=0x01 (level 1, FCHECK valid).
+    zlib.push(0x78);
+    zlib.push(0x01);
+    let mut combined_adler: c_ulong = 1;
+    for chunk in &chunks {
+        zlib.extend_from_slice(&chunk.bytes);
+        // SAFETY: `adler32_combine` is a pure arithmetic function over checksum values.
+        combined_adler = unsafe { adler32_combine(combined_adler, chunk.adler, chunk.raw_len) };
+    }
+    let adler_u32 = u32::try_from(combined_adler & 0xFFFF_FFFF)
+        .map_err(|_| RenderError::PngEncoding("adler32 checksum overflow".into()))?;
+    zlib.extend_from_slice(&adler_u32.to_be_bytes());
+    Ok(zlib)
+}
+
+/// Encodes an RGBA8 pixel buffer (`width * height * 4` bytes) into a valid compressed PNG.
+pub fn encode_rgba_png(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, RenderError> {
+    if width == 0 || height == 0 || i32::try_from(width).is_err() || i32::try_from(height).is_err()
+    {
+        return Err(RenderError::PngEncoding(
+            "PNG dimensions must be in 1..=2147483647".into(),
+        ));
+    }
+    let row_bytes = (width as usize)
+        .checked_mul(4)
+        .ok_or_else(|| RenderError::PngEncoding("row size overflow".into()))?;
+    let height_usize = height as usize;
+    let expected_rgba = row_bytes
+        .checked_mul(height_usize)
+        .ok_or_else(|| RenderError::PngEncoding("framebuffer size overflow".into()))?;
+    if rgba.len() != expected_rgba {
+        return Err(RenderError::PngEncoding(format!(
+            "RGBA buffer length {} does not match {}x{}x4 ({})",
+            rgba.len(),
+            width,
+            height,
+            expected_rgba
+        )));
+    }
+
+    let workers = if expected_rgba >= PARALLEL_PNG_MIN_BYTES && height_usize >= PARALLEL_PNG_MIN_ROWS
+    {
+        std::thread::available_parallelism()
+            .map(std::num::NonZeroUsize::get)
+            .unwrap_or(1)
+            .min(PARALLEL_PNG_MAX_WORKERS)
+            .min(height_usize / 64)
+    } else {
+        1
+    };
+
+    let compressed = if workers > 1 {
+        compress_scanlines_parallel(row_bytes, height_usize, rgba, workers)?
+    } else {
+        compress_scanlines_single(row_bytes, height_usize, rgba)?
+    };
 
     let mut png = Vec::with_capacity(PNG_SIGNATURE.len() + 64 + compressed.len());
     png.extend_from_slice(&PNG_SIGNATURE);
@@ -1070,6 +1310,75 @@ mod tests {
         assert_eq!(rc, 0, "libz uncompress failed");
         assert_eq!(decoded_len as usize, expected_raw.len());
         assert_eq!(decoded, expected_raw);
+        Ok(())
+    }
+
+    #[test]
+    fn encode_rgba_png_parallel_roundtrips_pixel_exact_and_beats_single_thread()
+    -> Result<(), RenderError> {
+        // Odd height exercises non-divisible row stripes across workers.
+        let (odd_w, odd_h) = (512u32, 257u32);
+        let mut odd_rgba = vec![0u8; (odd_w as usize) * (odd_h as usize) * 4];
+        for (i, byte) in odd_rgba.iter_mut().enumerate() {
+            *byte = ((i.wrapping_mul(31).wrapping_add(7)) & 0xFF) as u8;
+        }
+        let odd_png = encode_rgba_png(odd_w, odd_h, &odd_rgba)?;
+        let decoded_odd = owo_packs::decode_png_rgba(&odd_png)
+            .map_err(|e| RenderError::PngEncoding(e.to_string()))?;
+        assert_eq!((decoded_odd.width, decoded_odd.height), (odd_w, odd_h));
+        assert_eq!(decoded_odd.rgba, odd_rgba);
+
+        // Realistic 2880x1800 UI frame: verify pixel-exact roundtrip and speedup over single-thread.
+        let (w, h) = (2880usize, 1800usize);
+        let mut rgba = vec![0u8; w * h * 4];
+        for y in 0..h {
+            let row_off = y * w * 4;
+            for x in 0..w {
+                let idx = row_off + x * 4;
+                if x > 300 && x < 2200 && y > 80 && y < 1700 && (y % 28 < 14) && (x % 14 < 8) {
+                    let v = ((x * 7 + y * 13) & 0xFF) as u8;
+                    rgba[idx] = v;
+                    rgba[idx + 1] = v.wrapping_add(30);
+                    rgba[idx + 2] = 220;
+                    rgba[idx + 3] = 255;
+                } else {
+                    rgba[idx] = 24;
+                    rgba[idx + 1] = 28;
+                    rgba[idx + 2] = 36;
+                    rgba[idx + 3] = 255;
+                }
+            }
+        }
+
+        let workers = std::thread::available_parallelism()
+            .map(std::num::NonZeroUsize::get)
+            .unwrap_or(1)
+            .min(PARALLEL_PNG_MAX_WORKERS);
+
+        let t_single = std::time::Instant::now();
+        let single_zlib = compress_scanlines_single(w * 4, h, &rgba)?;
+        let single_ms = t_single.elapsed().as_secs_f64() * 1000.0;
+
+        let t_par = std::time::Instant::now();
+        let par_zlib = compress_scanlines_parallel(w * 4, h, &rgba, workers.max(2))?;
+        let par_ms = t_par.elapsed().as_secs_f64() * 1000.0;
+
+        let par_png = encode_rgba_png(w as u32, h as u32, &rgba)?;
+        let decoded = owo_packs::decode_png_rgba_bounded(&par_png, w * h * 4)
+            .map_err(|e| RenderError::PngEncoding(e.to_string()))?;
+        assert_eq!((decoded.width as usize, decoded.height as usize), (w, h));
+        assert_eq!(decoded.rgba, rgba);
+        assert!(
+            !single_zlib.is_empty() && !par_zlib.is_empty() && par_png.len() < rgba.len() / 10,
+            "expected >10x PNG compression on UI frame (got {} bytes)",
+            par_png.len()
+        );
+        if workers >= 4 {
+            assert!(
+                par_ms < single_ms,
+                "expected parallel deflate ({par_ms:.2}ms, {workers} workers) to beat single-thread ({single_ms:.2}ms)"
+            );
+        }
         Ok(())
     }
 
