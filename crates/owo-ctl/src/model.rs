@@ -2900,6 +2900,8 @@ pub enum InjectEvent {
         count: u8,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         target_id: Option<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        meta: bool,
     },
     PointerDown {
         x: f64,
@@ -3001,6 +3003,7 @@ impl InjectEvent {
                 button,
                 count,
                 target_id,
+                ..
             } => {
                 validate_point(*x, *y)?;
                 validate_optional_pointer_button(button.as_deref())?;

@@ -437,6 +437,7 @@ fn ticket_modal_wraps_more_than_5_lines_exposes_copy_url_and_queues_clipboard() 
             button: Some("left".into()),
             count: 1,
             target_id: None,
+                meta: false,
         }]),
         &clock,
     )?;
@@ -629,6 +630,7 @@ fn modal_background_frames_never_record_click_bounce_and_chord_window_is_unified
             button: Some("left".into()),
             count: 1,
             target_id: None,
+                meta: false,
         }]),
         &clock,
     )?;
@@ -667,6 +669,7 @@ fn modal_background_frames_never_record_click_bounce_and_chord_window_is_unified
             button: Some("left".into()),
             count: 1,
             target_id: None,
+                meta: false,
         }]),
         &clock,
     )?;
@@ -695,6 +698,7 @@ fn modal_background_frames_never_record_click_bounce_and_chord_window_is_unified
                 button: Some("left".into()),
                 count: 1,
                 target_id: None,
+                meta: false,
             }]),
             &clock,
         )?;
@@ -714,6 +718,7 @@ fn modal_background_frames_never_record_click_bounce_and_chord_window_is_unified
                 button: Some("left".into()),
                 count: 1,
                 target_id: None,
+                meta: false,
             }]),
             &clock_later,
         )?;

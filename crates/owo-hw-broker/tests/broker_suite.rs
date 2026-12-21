@@ -645,6 +645,7 @@ fn headless_capture_writes_atomic_0600_600x450_png_and_rejects_traversal_and_sym
                 button: Some("left".into()),
                 count: 1,
                 target_id: None,
+                meta: false,
             }],
             extra: Map::new(),
         })?;
@@ -1351,6 +1352,7 @@ fn inject_pointer_click_and_burn_in_shift_work_deterministically() -> TestResult
                 button: Some("left".into()),
                 count: 1,
                 target_id: Some("hw.pad.k1".into()),
+                meta: false,
             },
             InjectEvent::PointerClick {
                 x: 300.0,
@@ -1358,6 +1360,7 @@ fn inject_pointer_click_and_burn_in_shift_work_deterministically() -> TestResult
                 button: Some("left".into()),
                 count: 1,
                 target_id: None,
+                meta: false,
             },
             InjectEvent::KeyTap {
                 key: "k3".into(),

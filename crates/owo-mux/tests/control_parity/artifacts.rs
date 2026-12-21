@@ -31,6 +31,7 @@ fn click(id: &str) -> InjectBatchParams {
             button: Some("left".into()),
             count: 1,
             target_id: Some(id.to_owned()),
+                meta: false,
         }],
         extra: Map::new(),
     }

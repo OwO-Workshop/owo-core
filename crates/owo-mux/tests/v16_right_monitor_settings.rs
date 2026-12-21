@@ -1809,6 +1809,7 @@ fn ticket_123_live_session_picker_agent_ssh_ssm_and_plugin_slots() -> TestResult
                 button: Some("left".into()),
                 count: 1,
                 target_id: Some("session_picker_core_live-agent-codex".into()),
+                meta: false,
             }],
             extra: Map::new(),
         },
@@ -1849,6 +1850,7 @@ fn ticket_123_live_session_picker_agent_ssh_ssm_and_plugin_slots() -> TestResult
                     button: Some("left".into()),
                     count: 1,
                     target_id: Some("session_picker_agent_kimi".into()),
+                meta: false,
                 },
                 InjectEvent::PointerClick {
                     x: 0.0,
@@ -1856,6 +1858,7 @@ fn ticket_123_live_session_picker_agent_ssh_ssm_and_plugin_slots() -> TestResult
                     button: Some("left".into()),
                     count: 1,
                     target_id: Some("session_picker_core_live-host-dev-box".into()),
+                meta: false,
                 },
             ],
             extra: Map::new(),
@@ -2264,6 +2267,7 @@ fn ticket_123_owod_loop_fetches_schema_components_discover_boxes_and_routes_pick
                     button: Some("left".into()),
                     count: 1,
                     target_id: Some("session_picker_agent_claude".into()),
+                meta: false,
                 },
                 InjectEvent::PointerClick {
                     x: 0.0,
@@ -2271,6 +2275,7 @@ fn ticket_123_owod_loop_fetches_schema_components_discover_boxes_and_routes_pick
                     button: Some("left".into()),
                     count: 1,
                     target_id: Some("session_picker_core_live-host-gpu-ssh".into()),
+                meta: false,
                 },
                 InjectEvent::KeyTap {
                     key: "p".into(),
@@ -2283,6 +2288,7 @@ fn ticket_123_owod_loop_fetches_schema_components_discover_boxes_and_routes_pick
                     button: Some("left".into()),
                     count: 1,
                     target_id: Some("session_picker_core_live-plugin-synth".into()),
+                meta: false,
                 },
             ],
             extra: Map::new(),
@@ -3316,6 +3322,7 @@ fn ticket_145_shell_keyboard_routing_for_inline_edit_and_card_activation() -> Te
             y: edit_rect.y + edit_rect.height * 0.5,
             button: Some("left".into()),
             count: 1,
+            meta: false,
         }],
     )?;
     assert_eq!(
@@ -3520,6 +3527,7 @@ fn ticket_245_cmd_n_double_tap_preset_creator_launch_default_and_delete() -> Tes
         button: Some("left".into()),
         count: 1,
         target_id: Some(id.to_owned()),
+                meta: false,
     };
     let text = |s: &str| InjectEvent::Text { text: s.to_owned() };
     let cmd_a_bs = |_: ()| {
@@ -3697,6 +3705,7 @@ fn ticket_245_settings_default_cmd_n_selector_and_preset_controls() -> TestResul
                     button: Some("left".into()),
                     count: 1,
                     target_id: Some("settings_cat_mux".into()),
+                meta: false,
                 },
             ],
             extra: Map::new(),
@@ -3731,6 +3740,7 @@ fn ticket_245_settings_default_cmd_n_selector_and_preset_controls() -> TestResul
                     button: Some("left".into()),
                     count: 1,
                     target_id: Some("settings_preset_default_agy-fast".into()),
+                meta: false,
                 },
                 InjectEvent::KeyTap {
                     key: "escape".into(),
@@ -3794,6 +3804,7 @@ fn ticket_245_settings_default_cmd_n_selector_and_preset_controls() -> TestResul
                     button: Some("left".into()),
                     count: 1,
                     target_id: Some("settings_val_mux.default_session_preset_cycle".into()),
+                meta: false,
                 },
             ],
             extra: Map::new(),
@@ -3812,6 +3823,7 @@ fn ticket_245_settings_default_cmd_n_selector_and_preset_controls() -> TestResul
                 button: Some("left".into()),
                 count: 1,
                 target_id: Some("settings_preset_delete_agy-fast".into()),
+                meta: false,
             }],
             extra: Map::new(),
         },

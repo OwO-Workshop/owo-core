@@ -83,8 +83,8 @@
     {
       "service": "mux",
       "source": "core",
-      "human": "OwO Mux settings, ⌘K Screensaver commands, session navigation, terminal links, Shift-drag, Cmd-C, Cmd-V, Shift-Cmd-Up/Down prompt jump, Shift-Cmd-Click/Shift-Cmd-A command-output selection and input",
-      "observable": "Caffeine policy and assertion, screensaver phase and PreventUserIdleDisplaySleep assertion, selected session and PTY, switch revision and action, native opener count, capture, scroll offset, selected text and PTY input",
+      "human": "OwO Mux settings, ⌘K Screensaver commands, session navigation, Cmd+Click multi-select, broadcast input and batch close, terminal links, Shift-drag, Cmd-C, Cmd-V, Shift-Cmd-Up/Down prompt jump, Shift-Cmd-Click/Shift-Cmd-A command-output selection and input",
+      "observable": "Caffeine policy and assertion, screensaver phase and PreventUserIdleDisplaySleep assertion, selected session and PTY, selected_session_ids, switch revision and action, native opener count, capture, scroll offset, selected text and PTY input",
       "actions": [
         "mux.caffeine",
         "mux.capture",

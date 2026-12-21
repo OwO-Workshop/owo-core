@@ -93,6 +93,7 @@ fn click_target(id: &str) -> InjectEvent {
         button: Some("left".into()),
         count: 1,
         target_id: Some(id.to_owned()),
+                meta: false,
     }
 }
 
@@ -567,6 +568,7 @@ fn interactive_clicks_chords_cmd_held_and_scrollback_routing() -> TestResult {
             button: Some("left".into()),
             count: 1,
             target_id: None,
+                meta: false,
         }]),
         &clock,
     )?;
@@ -1113,6 +1115,7 @@ fn wave3_habitat_settings_bidirectional_sync_pty_speak_and_drag_to_folder() -> T
                 button: Some("left".into()),
                 count: 1,
                 target_id: None,
+                meta: false,
             },
             InjectEvent::AdvanceMs { ms: 200 },
         ]),
@@ -1464,6 +1467,7 @@ fn round2_polish_hats_wire_scrub_buddy_focus_cmd_b_resize_and_biome_chrome() -> 
             button: Some("left".into()),
             count: 1,
             target_id: None,
+                meta: false,
         }]),
         &clock,
     )?;
@@ -1573,6 +1577,7 @@ fn ticket_86_wired_habitat_roams_cycles_customizes_and_helper_hallway_walks() ->
             button: Some("left".into()),
             count: 1,
             target_id: None,
+                meta: false,
         }]),
         1_440,
         900,
@@ -1603,6 +1608,7 @@ fn ticket_86_wired_habitat_roams_cycles_customizes_and_helper_hallway_walks() ->
             button: Some("left".into()),
             count: 1,
             target_id: None,
+                meta: false,
         }]),
         1_440,
         900,
@@ -1682,6 +1688,7 @@ fn ticket_86_wired_habitat_roams_cycles_customizes_and_helper_hallway_walks() ->
             button: Some("left".into()),
             count: 1,
             target_id: None,
+                meta: false,
         }]),
         1_440,
         900,
@@ -5294,6 +5301,7 @@ fn ticket_142_left_rail_right_click_session_folder_and_empty_rail_context_menus(
         button: Some("right".into()),
         count: 1,
         target_id: Some(tid.to_owned()),
+                meta: false,
     };
 
     // 1. Right-click on Session tile in Fun mode opens Z_POPOVER context menu with Session actions.
@@ -5492,6 +5500,7 @@ fn ticket_142_left_rail_right_click_session_folder_and_empty_rail_context_menus(
             button: Some("right".into()),
             count: 1,
             target_id: None,
+                meta: false,
         }]),
         &clock,
     )?;
@@ -5532,6 +5541,7 @@ fn ticket_142_left_rail_right_click_session_folder_and_empty_rail_context_menus(
                 button: Some("right".into()),
                 count: 1,
                 target_id: None,
+                meta: false,
             },
             click_target("ctx_menu_new_agent"),
         ]),
@@ -5552,6 +5562,7 @@ fn ticket_142_left_rail_right_click_session_folder_and_empty_rail_context_menus(
                 button: Some("right".into()),
                 count: 1,
                 target_id: None,
+                meta: false,
             },
             click_target("ctx_menu_new_folder"),
         ]),
@@ -5573,6 +5584,7 @@ fn ticket_142_left_rail_right_click_session_folder_and_empty_rail_context_menus(
                 button: Some("right".into()),
                 count: 1,
                 target_id: None,
+                meta: false,
             },
             click_target("ctx_menu_studio_hw-lab"),
         ]),
@@ -5590,6 +5602,7 @@ fn ticket_142_left_rail_right_click_session_folder_and_empty_rail_context_menus(
                 button: Some("right".into()),
                 count: 1,
                 target_id: None,
+                meta: false,
             },
             key_tap("Escape", &[], 1),
         ]),
@@ -6694,6 +6707,7 @@ fn ticket_209_session_picker_name_uses_unified_text_editor_cursor_selection_and_
             button: Some("left".into()),
             count: 1,
             target_id: None,
+                meta: false,
         }]),
         &clock,
     )?;
@@ -7177,6 +7191,7 @@ fn ticket_213_session_picker_auto_focuses_name_input_without_click() -> TestResu
             button: Some("left".into()),
             count: 2,
             target_id: Some("keycap_n".into()),
+                meta: false,
         }]),
         &clock,
     )?;
@@ -7339,6 +7354,7 @@ fn ticket_258_terminal_activation_only_on_release() -> TestResult {
         button: None,
         count: 1,
         target_id: None,
+                meta: false,
     };
     let up = InjectEvent::PointerUp { x, y, button: None };
     // Plain left-click does NOT open links (#321 / A7.4).

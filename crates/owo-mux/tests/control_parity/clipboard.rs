@@ -88,6 +88,7 @@ fn exercise(entry: Entry, root: &Path, paste: bool) -> Result<Value> {
                         button: None,
                         target_id: None,
                         count: 1,
+                        meta: false,
                     },
                     InjectEvent::PointerMove { x: end, y },
                     InjectEvent::KeyUp {

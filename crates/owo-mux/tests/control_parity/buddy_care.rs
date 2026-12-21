@@ -116,6 +116,7 @@ fn exercise(entry: Entry, root: &Path) -> Result<(CareTrace, Option<Value>)> {
                             button: Some("left".into()),
                             count: 1,
                             target_id: Some("habitat_hearts".into()),
+                meta: false,
                         }],
                         extra: Map::new(),
                     };
@@ -338,6 +339,7 @@ fn exercise_prop_event(entry: Entry, root: &Path) -> Result<(u8, String, Option<
                             button: Some("left".into()),
                             count: 1,
                             target_id: Some("habitat_prop_left".into()),
+                meta: false,
                         }],
                         extra: Map::new(),
                     };

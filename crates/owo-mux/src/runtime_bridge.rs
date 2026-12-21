@@ -5228,6 +5228,10 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             "terminal_scroll_offset".into(),
             json!(self.shell.terminal().screen().scroll_offset()),
         );
+        out.insert(
+            "selected_session_ids".into(),
+            json!(self.shell.left_rail().selected_session_ids()),
+        );
         // A late background stream attachment must never become the status of the active pane.
         let active = self.shell.left_rail().active_session_id();
         out.insert(
@@ -5622,6 +5626,7 @@ enum PendingMuxReq {
         cwd: String,
     },
     PtySessionClose,
+    PtySessionSend,
     PtyFolderCreate,
     PtyFolderRename,
     PtyFolderDelete,
@@ -7547,6 +7552,34 @@ fn request_pty_session_close<W: io::Write>(
         "service.call",
         params,
         PendingMuxReq::PtySessionClose,
+    )
+}
+
+fn request_pty_session_send<W: io::Write>(
+    stream: &mut W,
+    next_req_id: &mut u64,
+    pending: &mut HashMap<u64, InFlightMuxReq>,
+    max_frame_bytes: usize,
+    session_id: &str,
+    data: &str,
+) -> Result<(), CtlError> {
+    let mut args = Map::new();
+    args.insert("session_id".into(), Value::String(session_id.to_owned()));
+    args.insert("data".into(), Value::String(data.to_owned()));
+
+    let mut params = Map::new();
+    params.insert("service_id".into(), Value::String("ptyd".to_owned()));
+    params.insert("action".into(), Value::String("session_send".to_owned()));
+    params.insert("arguments".into(), Value::Object(args));
+
+    send_req(
+        stream,
+        next_req_id,
+        pending,
+        max_frame_bytes,
+        "service.call",
+        params,
+        PendingMuxReq::PtySessionSend,
     )
 }
 
@@ -9562,6 +9595,21 @@ fn run_owod_mux_connected_session<T: MuxRenderTarget, C: Clock, B: AudioOutputBa
                     ) {
                         eprintln!("owo-mux pty session_close failed: {err}");
                     }
+                }
+                PtyShellAction::SendInput { session_id, data } => {
+                    let target_pty = pty_map_snapshot
+                        .get(&session_id)
+                        .map_or(session_id.as_str(), String::as_str);
+                    if let Err(err) = request_pty_session_send(
+                        &mut stream,
+                        &mut next_req_id,
+                        &mut pending,
+                        max_frame_bytes,
+                        target_pty,
+                        &data,
+                    ) {
+                        eprintln!("owo-mux pty session_send failed: {err}");
+                    }
                     if let Ok(mut guard) = runtime.lock() {
                         guard.remove_closed_pty_mapping(&session_id, target_pty);
                     }
@@ -10061,6 +10109,7 @@ fn run_owod_mux_connected_session<T: MuxRenderTarget, C: Clock, B: AudioOutputBa
                     | PendingMuxReq::PtySessionRename
                     | PendingMuxReq::PtySessionMove
                     | PendingMuxReq::PtySessionClose
+                    | PendingMuxReq::PtySessionSend
                     | PendingMuxReq::PtyFolderCreate
                     | PendingMuxReq::PtyFolderRename
                     | PendingMuxReq::PtyFolderDelete => {}
@@ -11226,6 +11275,21 @@ fn run_owod_mux_connected_session<T: MuxRenderTarget, C: Clock, B: AudioOutputBa
                         eprintln!("owo-mux shutdown session_close failed: {err}");
                     }
                     guard.remove_closed_pty_mapping(&session_id, target_pty);
+                }
+                PtyShellAction::SendInput { session_id, data } => {
+                    let target_pty = pty_map
+                        .get(&session_id)
+                        .map_or(session_id.as_str(), String::as_str);
+                    if let Err(err) = request_pty_session_send(
+                        &mut stream,
+                        &mut next_req_id,
+                        &mut pending,
+                        max_frame_bytes,
+                        target_pty,
+                        &data,
+                    ) {
+                        eprintln!("owo-mux shutdown session_send failed: {err}");
+                    }
                 }
                 PtyShellAction::RenameSession { session_id, title } => {
                     let target_pty = pty_map
@@ -13726,6 +13790,7 @@ mod tests {
                 button: Some("left".into()),
                 count: 1,
                 target_id: Some(format!("session_tile_{s2}")),
+                meta: false,
             }],
             extra: Map::new(),
         })?;

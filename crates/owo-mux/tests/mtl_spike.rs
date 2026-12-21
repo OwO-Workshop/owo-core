@@ -416,6 +416,7 @@ fn mux_inject_and_deterministic_clock_drive_visual_state_and_layout_invariant()
                 button: Some("left".into()),
                 count: 1,
                 target_id: Some(click_target_id),
+                meta: false,
             },
             InjectEvent::KeyTap {
                 key: "m".into(),

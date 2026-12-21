@@ -767,6 +767,7 @@ fn step4_regression_guards_hex_vt100_slots_cmd_n_x2_and_settings(
             button: Some("left".into()),
             count: 1,
             target_id: Some("folder_delete_Lab".into()),
+                meta: false,
         }]),
         &clock,
     )?;
@@ -856,6 +857,7 @@ fn pointer_interactions_auth_handoff_palettes_and_window_seam(
             button: Some("left".into()),
             count: 1,
             target_id: Some("top_bar_auth".into()),
+                meta: false,
         }]),
         &clock,
     )?;
@@ -893,6 +895,7 @@ fn pointer_interactions_auth_handoff_palettes_and_window_seam(
                 button: Some("left".into()),
                 count: 1,
                 target_id: Some("top_bar_palette_picker".into()),
+                meta: false,
             },
             InjectEvent::PointerClick {
                 x: 0.0,
@@ -900,6 +903,7 @@ fn pointer_interactions_auth_handoff_palettes_and_window_seam(
                 button: Some("left".into()),
                 count: 1,
                 target_id: Some("palette_opt_paper-light".into()),
+                meta: false,
             },
         ]),
         &clock,
@@ -928,6 +932,7 @@ fn pointer_interactions_auth_handoff_palettes_and_window_seam(
                 button: Some("left".into()),
                 count: 2,
                 target_id: Some("session_tile_mux-dev".into()),
+                meta: false,
             },
             InjectEvent::Text {
                 text: "-draft".into(),
@@ -947,6 +952,7 @@ fn pointer_interactions_auth_handoff_palettes_and_window_seam(
             button: Some("left".into()),
             count: 1,
             target_id: Some("folder_delete_Lab".into()),
+                meta: false,
         }]),
         &clock,
     )?;
@@ -1118,6 +1124,7 @@ fn terminal_viewport_drag_selection_copy_bracketed_paste_and_layout_invariance(
                 button: Some("left".into()),
                 count: 1,
                 target_id: None,
+                meta: false,
             },
             InjectEvent::PointerMove { x: end_x, y: end_y },
             InjectEvent::PointerUp {
@@ -1208,6 +1215,7 @@ fn terminal_viewport_drag_selection_copy_bracketed_paste_and_layout_invariance(
                 button: Some("left".into()),
                 count: 1,
                 target_id: None,
+                meta: false,
             },
             InjectEvent::PointerUp {
                 x: start_x,

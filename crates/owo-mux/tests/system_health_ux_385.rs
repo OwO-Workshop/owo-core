@@ -228,6 +228,7 @@ fn cmd_m_system_health_versions_permissions_scroll_brand_tint_and_settings_card(
             button: Some("left".into()),
             count: 1,
             target_id: Some("settings_open_monitor".into()),
+                meta: false,
         }],
         extra: Map::new(),
     })?;
@@ -288,6 +289,7 @@ fn cmd_m_system_health_versions_permissions_scroll_brand_tint_and_settings_card(
                 button: Some("left".into()),
                 count: 1,
                 target_id: Some("monitor_update_now".into()),
+                meta: false,
             },
             InjectEvent::PointerClick {
                 x: 0.0,
@@ -295,6 +297,7 @@ fn cmd_m_system_health_versions_permissions_scroll_brand_tint_and_settings_card(
                 button: Some("left".into()),
                 count: 1,
                 target_id: Some("monitor_restart_speak".into()),
+                meta: false,
             },
             InjectEvent::PointerClick {
                 x: 0.0,
@@ -302,6 +305,7 @@ fn cmd_m_system_health_versions_permissions_scroll_brand_tint_and_settings_card(
                 button: Some("left".into()),
                 count: 1,
                 target_id: Some("monitor_perm_req_hw:input_monitoring".into()),
+                meta: false,
             },
             InjectEvent::PointerClick {
                 x: 0.0,
@@ -309,6 +313,7 @@ fn cmd_m_system_health_versions_permissions_scroll_brand_tint_and_settings_card(
                 button: Some("left".into()),
                 count: 1,
                 target_id: Some("monitor_perm_open_speak:microphone".into()),
+                meta: false,
             },
         ],
         extra: Map::new(),
@@ -560,6 +565,7 @@ fn live_owod_generic_settings_persist_undo_and_fun_mode_starts_buddy() -> TestRe
                 button: Some("left".into()),
                 count: 1,
                 target_id: Some("settings_undo".into()),
+                meta: false,
             }],
             extra: Map::new(),
         })?;
@@ -1089,6 +1095,7 @@ fn cmd_m_live_owod_dispatches_update_restart_permission_and_handles_utf8_and_res
                     button: Some("left".into()),
                     count: 1,
                     target_id: Some("monitor_update_now".into()),
+                meta: false,
                 },
                 InjectEvent::PointerClick {
                     x: 0.0,
@@ -1096,6 +1103,7 @@ fn cmd_m_live_owod_dispatches_update_restart_permission_and_handles_utf8_and_res
                     button: Some("left".into()),
                     count: 1,
                     target_id: Some("monitor_perm_req_hw:input_monitoring".into()),
+                meta: false,
                 },
             ],
             extra: Map::new(),

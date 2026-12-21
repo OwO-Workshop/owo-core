@@ -1192,6 +1192,7 @@ pub struct LeftRailState {
     next_session_seq: u64,
     next_folder_seq: u64,
     dissolved_folder_ids: Vec<String>,
+    selected_session_ids: Vec<String>,
 }
 
 impl Default for LeftRailState {
@@ -1212,6 +1213,7 @@ impl Default for LeftRailState {
             next_session_seq: 1,
             next_folder_seq: 1,
             dissolved_folder_ids: Vec::new(),
+            selected_session_ids: Vec::new(),
         }
     }
 }
@@ -1301,6 +1303,7 @@ impl LeftRailState {
             next_session_seq: 1,
             next_folder_seq: 1,
             dissolved_folder_ids: Vec::new(),
+            selected_session_ids: Vec::new(),
         }
     }
 
@@ -1436,6 +1439,7 @@ impl LeftRailState {
             next_session_seq: 1,
             next_folder_seq: 1,
             dissolved_folder_ids: Vec::new(),
+            selected_session_ids: Vec::new(),
         }
     }
 
@@ -1491,6 +1495,7 @@ impl LeftRailState {
             next_session_seq: 2,
             next_folder_seq: 1,
             dissolved_folder_ids: Vec::new(),
+            selected_session_ids: Vec::new(),
         }
     }
 
@@ -2599,7 +2604,74 @@ impl LeftRailState {
                 .map(|s| s.id.clone())
                 .unwrap_or_default();
         }
+        self.selected_session_ids.retain(|sid| sid != id);
+        if self.selected_session_ids.len() <= 1 {
+            self.selected_session_ids.clear();
+        }
         self.dissolve_folder_if_empty(&prev_folder);
+        true
+    }
+
+    /// Returns the currently multi-selected session IDs (empty when in normal single-select mode).
+    #[must_use]
+    pub fn selected_session_ids(&self) -> &[String] {
+        &self.selected_session_ids
+    }
+
+    /// Returns `true` when `session_id` is part of an active multi-selection.
+    #[must_use]
+    pub fn is_session_multi_selected(&self, session_id: &str) -> bool {
+        self.selected_session_ids
+            .iter()
+            .any(|sid| sid == session_id)
+    }
+
+    /// Returns `true` when 2 or more sessions are multi-selected.
+    #[must_use]
+    pub fn is_multi_select_active(&self) -> bool {
+        self.selected_session_ids.len() >= 2
+    }
+
+    /// Clears all multi-selected sessions, returning to normal single-select mode.
+    pub fn clear_multi_select(&mut self) {
+        self.selected_session_ids.clear();
+    }
+
+    /// Toggles `session_id` in the multi-selection set (`⌘+Click`).
+    ///
+    /// When starting from single-select, seeds the selection with the currently active session
+    /// before adding `session_id`. Collapses back to empty if fewer than 2 sessions remain.
+    pub fn toggle_multi_select(&mut self, session_id: &str) -> bool {
+        if !self.sessions.iter().any(|s| s.id == session_id) {
+            return false;
+        }
+        if self.selected_session_ids.is_empty() {
+            if !self.active_session_id.is_empty()
+                && self.sessions.iter().any(|s| s.id == self.active_session_id)
+            {
+                self.selected_session_ids
+                    .push(self.active_session_id.clone());
+            }
+            if session_id != self.active_session_id {
+                self.selected_session_ids.push(session_id.to_owned());
+            } else {
+                // Cmd+Clicking the already-active session alone stays in single-select.
+                self.selected_session_ids.clear();
+            }
+            return true;
+        }
+        if let Some(pos) = self
+            .selected_session_ids
+            .iter()
+            .position(|sid| sid == session_id)
+        {
+            self.selected_session_ids.remove(pos);
+            if self.selected_session_ids.len() <= 1 {
+                self.selected_session_ids.clear();
+            }
+        } else {
+            self.selected_session_ids.push(session_id.to_owned());
+        }
         true
     }
 
@@ -4154,6 +4226,7 @@ impl LeftRailState {
         let drop_cyan = ColorRgba::rgb(0x38, 0xbd, 0xf8);
 
         let is_active = sess.id == self.active_session_id;
+        let is_multi_selected = self.is_session_multi_selected(&sess.id);
         let is_dragged = self.dragged_session_id.as_deref() == Some(sess.id.as_str());
         let is_group_target = self.dragged_session_id.is_some()
             && matches!(
@@ -4206,8 +4279,8 @@ impl LeftRailState {
                 base_card_bg.b,
                 (u16::from(base_card_bg.a) / 2).max(48) as u8,
             )
-        } else if is_group_target {
-            blend_rgb(base_card_bg, t.accent, 0.14)
+        } else if is_group_target || is_multi_selected {
+            blend_rgb(base_card_bg, t.accent, 0.16)
         } else if tile_hovered {
             let lift = if is_light_theme(theme) {
                 ColorRgba::rgb(0, 0, 0)
@@ -4224,7 +4297,7 @@ impl LeftRailState {
             t.accent
         } else if is_dragged {
             drop_cyan
-        } else if is_active || tile_hovered {
+        } else if is_active || is_multi_selected || tile_hovered {
             t.accent
         } else {
             t.border
@@ -4243,7 +4316,7 @@ impl LeftRailState {
             .with_border(card_border, 2.0)
             .with_z_layer(Z_PANEL),
         );
-        if is_active {
+        if is_active || is_multi_selected {
             scene.push_quad(
                 SceneQuad::new(
                     format!("session_active_bar_{}", sess.id),
@@ -4252,7 +4325,11 @@ impl LeftRailState {
                     card_y + 2.0,
                     3.0,
                     SESSION_TILE_HEIGHT - 4.0,
-                    t.accent,
+                    if is_multi_selected && !is_active {
+                        t.accent_2
+                    } else {
+                        t.accent
+                    },
                 )
                 .with_z_layer(Z_PANEL),
             );

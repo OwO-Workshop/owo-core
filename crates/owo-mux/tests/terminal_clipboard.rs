@@ -95,6 +95,7 @@ fn shift_drag_overrides_tui_mouse_and_cmd_paste_stays_single_across_profiles() -
                     button: None,
                     target_id: None,
                     count: 1,
+                    meta: false,
                 },
                 InjectEvent::PointerMove { x: end, y },
                 InjectEvent::KeyUp {
@@ -211,6 +212,7 @@ fn tile_command_paste_cannot_leak_into_attached_terminal() -> Result {
         button: Some("left".into()),
         count: 1,
         target_id: Some(id.to_owned()),
+                meta: false,
     };
     let key = |key: &str, count| InjectEvent::KeyTap {
         key: key.into(),
@@ -277,6 +279,7 @@ fn double_click_triple_click_shift_extend_option_block_and_edge_autoscroll() -> 
                 button: None,
                 count: 2,
                 target_id: None,
+                meta: false,
             },
             InjectEvent::PointerUp {
                 x: w_x,
@@ -308,6 +311,7 @@ fn double_click_triple_click_shift_extend_option_block_and_edge_autoscroll() -> 
                 button: None,
                 count: 1,
                 target_id: None,
+                meta: false,
             },
             InjectEvent::PointerUp {
                 x: ext_x,
@@ -340,6 +344,7 @@ fn double_click_triple_click_shift_extend_option_block_and_edge_autoscroll() -> 
                 button: None,
                 count: 3,
                 target_id: None,
+                meta: false,
             },
             InjectEvent::PointerUp {
                 x: l_x,

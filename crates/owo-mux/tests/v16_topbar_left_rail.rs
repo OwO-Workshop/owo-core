@@ -767,6 +767,7 @@ fn ticket_139_auth_switch_confirm_setting_gates_handoff_on_click_and_enter() -> 
             y: 0.0,
             button: Some("left".to_owned()),
             count: 1,
+            meta: false,
         }],
         surface: None,
         extra: Map::new(),

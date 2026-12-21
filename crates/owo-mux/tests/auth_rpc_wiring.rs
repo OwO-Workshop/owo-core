@@ -50,6 +50,7 @@ fn click_target(id: &str) -> InjectEvent {
         y: 0.0,
         button: Some("left".to_owned()),
         count: 1,
+        meta: false,
     }
 }
 

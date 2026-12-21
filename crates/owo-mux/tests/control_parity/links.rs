@@ -108,6 +108,7 @@ fn exercise(entry: Entry, root: &Path) -> Result<Vec<Value>> {
                             button: None,
                             count: 1,
                             target_id: None,
+                meta: false,
                         },
                         InjectEvent::PointerUp { x, y, button: None },
                     ];
@@ -161,6 +162,7 @@ fn exercise(entry: Entry, root: &Path) -> Result<Vec<Value>> {
                             button: None,
                             count: 1,
                             target_id: None,
+                meta: false,
                         },
                         InjectEvent::PointerUp { x, y, button: None },
                         InjectEvent::KeyUp {
