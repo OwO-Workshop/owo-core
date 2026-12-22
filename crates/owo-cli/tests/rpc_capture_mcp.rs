@@ -644,8 +644,21 @@ fn dynamic_dispatch_connects_over_af_unix_discovers_and_invokes_service_call() -
     let bad_cmd = rpc.dispatch_dynamic("mux", "nonexistent", Map::new(), None);
     assert!(matches!(bad_cmd, Err(RpcError::CommandNotFound { .. })));
 
-    let offline_err = rpc.dispatch_dynamic("speak", "status", Map::new(), None);
-    assert!(matches!(offline_err, Err(RpcError::ServiceOffline { .. })));
+    // Offline registered service forwards `service.call` so `owod` can cold-start it (#456),
+    // while unknown actions on that offline service still fail closed with CommandNotFound.
+    let offline_bad = rpc.dispatch_dynamic("speak", "nonexistent", Map::new(), None);
+    assert!(matches!(offline_bad, Err(RpcError::CommandNotFound { .. })));
+
+    let offline_res = rpc.dispatch_dynamic("speak", "status", Map::new(), None)?;
+    assert_eq!(offline_res.get("ok"), Some(&Value::Bool(true)));
+    assert_eq!(
+        offline_res.get("service_id").and_then(Value::as_str),
+        Some("speak")
+    );
+    assert_eq!(
+        offline_res.get("action").and_then(Value::as_str),
+        Some("status")
+    );
 
     let missing_err = rpc.dispatch_dynamic("ghost", "ping", Map::new(), None);
     assert!(matches!(missing_err, Err(RpcError::ServiceNotFound { .. })));

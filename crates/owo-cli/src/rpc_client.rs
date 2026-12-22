@@ -12,10 +12,10 @@ use owo_ctl::{
     connect_verified_with_policy, is_security_error, is_valid_config_key, is_valid_service_id,
     parse_hub_draining_reconnect_ms, resolve_socket_path, validate_third_party_service_id,
     verify_client_peer_with_policy, AbilitiesGetParams, AbilitiesGetResult, ClientIdentity,
-    ConfigGetParams, ConfigSetEntry, ConfigSetParams, CtlClient, CtlError, Envelope, ErrorCode,
-    EventSubscribeParams, HelloParams, PeerAuthPolicy, PeerRole, ServiceCallParams, VerifiedPeer,
-    FEATURE_RPC_CANCEL, MAX_FRAME_BYTES, MIN_PROTOCOL_VERSION, PROTOCOL_NAME, PROTOCOL_VERSION,
-    PROTOCOL_VERSION_STR,
+    ComponentListParams, ComponentListResult, ComponentState, ConfigGetParams, ConfigSetEntry,
+    ConfigSetParams, CtlClient, CtlError, Envelope, ErrorCode, EventSubscribeParams, HelloParams,
+    PeerAuthPolicy, PeerRole, ServiceCallParams, VerifiedPeer, FEATURE_RPC_CANCEL, MAX_FRAME_BYTES,
+    MIN_PROTOCOL_VERSION, PROTOCOL_NAME, PROTOCOL_VERSION, PROTOCOL_VERSION_STR,
 };
 use serde_json::{Map, Value};
 
@@ -67,28 +67,62 @@ impl RpcError {
     pub fn format_three_part(&self) -> String {
         match self {
             Self::Ctl(err) => {
+                let mut cause = err.to_string();
                 let fix = match err {
                     CtlError::Io { .. } => {
                         "Verify `owod` is running (try `owo daemon status` or `owo doctor --fix`)."
+                            .to_owned()
                     }
                     CtlError::HandshakeRequired | CtlError::UnsupportedVersion(_) => {
-                        "Restart or upgrade `owod` so it speaks `owo-ctl` v2.0.0."
+                        "Restart or upgrade `owod` so it speaks `owo-ctl` v2.0.0.".to_owned()
                     }
                     CtlError::PeerAuth(_) => {
                         "Check socket ownership (`0700` dir, `0600` `owod.sock`) and run `owo doctor --fix`."
+                            .to_owned()
                     }
-                    CtlError::Remote(remote) => match remote.code {
-                        ErrorCode::MethodNotFound => {
-                            "Run `owo <service> --help` or `owo mcp --list-tools` to inspect supported methods."
+                    CtlError::Remote(remote) => {
+                        if let Some(tail) = remote
+                            .data
+                            .as_ref()
+                            .and_then(|d| d.get("stderr_tail"))
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            cause = format!("{cause} (stderr: {tail})");
                         }
-                        ErrorCode::Unavailable => {
-                            "Start the target service or inspect `owod` logs before retrying."
+                        if let Some(recovery_cmd) = remote
+                            .data
+                            .as_ref()
+                            .and_then(|d| d.get("recovery_cmd"))
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            format!(
+                                "Run `{recovery_cmd}` or inspect `owod` logs before retrying."
+                            )
+                        } else {
+                            match remote.code {
+                                ErrorCode::MethodNotFound => {
+                                    "Run `owo <service> --help` or `owo mcp --list-tools` to inspect supported methods."
+                                        .to_owned()
+                                }
+                                ErrorCode::Unavailable => {
+                                    "Start the target service or inspect `owod` logs before retrying."
+                                        .to_owned()
+                                }
+                                ErrorCode::Timeout => {
+                                    "Inspect service health or retry with a larger timeout."
+                                        .to_owned()
+                                }
+                                _ => "Check the command arguments and retry.".to_owned(),
+                            }
                         }
-                        _ => "Check the command arguments and retry.",
-                    },
-                    _ => "Inspect `owod` status or run `owo doctor` for diagnostics.",
+                    }
+                    _ => "Inspect `owod` status or run `owo doctor` for diagnostics.".to_owned(),
                 };
-                format!("Error: RPC call failed.\nCause: {err}\nFix: {fix}")
+                format!("Error: RPC call failed.\nCause: {cause}\nFix: {fix}")
             }
             Self::ServiceNotFound { service_id } => format!(
                 "Error: Service '{service_id}' was not found.\nCause: No registered service with ID '{service_id}' is advertised by `owod`.\nFix: Ensure the service is installed and connected to `owod.sock`."
@@ -483,8 +517,26 @@ impl<S: Read + Write> RpcClient<S> {
         self.call_raw("log.emit", params)
     }
 
-    /// Dynamically discovers `<service_id>` via `service.discover`, verifies the action is
-    /// advertised in its `AbilityManifest`, and dispatches via `service.call`.
+    /// Calls `service.component.list` and validates the returned discovered component records.
+    pub fn service_component_list(
+        &mut self,
+        include_stopped: bool,
+    ) -> Result<ComponentListResult, RpcError> {
+        let req = ComponentListParams { include_stopped };
+        let params = into_json_object(serde_json::to_value(&req), "service.component.list")?;
+        let raw_map = self.call_raw("service.component.list", params)?;
+        let result: ComponentListResult = serde_json::from_value(Value::Object(raw_map))
+            .map_err(|err| {
+                RpcError::Protocol(format!("invalid service.component.list result: {err}"))
+            })?;
+        result.validate()?;
+        Ok(result)
+    }
+
+    /// Dynamically discovers `<service_id>` via `service.discover` (falling back to
+    /// `service.component.list` for installed-but-never-registered components), verifies the
+    /// action against advertised `AbilityManifest` commands when present, and dispatches via
+    /// `service.call` so `owod` can transparently cold-start offline services.
     pub fn dispatch_dynamic(
         &mut self,
         service_id: &str,
@@ -504,43 +556,31 @@ impl<S: Read + Write> RpcClient<S> {
         }
 
         let discovered = self.service_discover(Some(service_id), true)?;
-        let Some(product) = discovered
+        let action = if let Some(product) = discovered
             .products
             .iter()
             .find(|p| p.service_id == service_id)
-        else {
-            return Err(RpcError::ServiceNotFound {
-                service_id: service_id.to_owned(),
-            });
-        };
-        if !product.online {
-            return Err(RpcError::ServiceOffline {
-                service_id: service_id.to_owned(),
-            });
-        }
-
-        let normalized = raw_action.replace('-', "_");
-        let prefix = format!("{service_id}.");
-        let mut available = Vec::new();
-        let mut resolved_action = None;
-
-        for cmd in &product.abilities.commands {
-            let Some(act) = cmd.name.strip_prefix(&prefix) else {
-                continue;
+        {
+            resolve_dynamic_action(service_id, raw_action, product)?
+        } else {
+            let installed = match self.service_component_list(true) {
+                Ok(list) => list
+                    .components
+                    .iter()
+                    .any(|c| c.service_id == service_id && c.state != ComponentState::NotInstalled),
+                Err(RpcError::Ctl(CtlError::Remote(ref err)))
+                    if err.code == ErrorCode::MethodNotFound =>
+                {
+                    false
+                }
+                Err(err) => return Err(err),
             };
-            available.push(act.to_owned());
-            if act == raw_action || act == normalized {
-                resolved_action = Some(act.to_owned());
+            if !installed {
+                return Err(RpcError::ServiceNotFound {
+                    service_id: service_id.to_owned(),
+                });
             }
-        }
-
-        let Some(action) = resolved_action else {
-            available.sort();
-            return Err(RpcError::CommandNotFound {
-                service_id: service_id.to_owned(),
-                action: raw_action.to_owned(),
-                available,
-            });
+            raw_action.replace('-', "_")
         };
 
         let call = ServiceCallParams {
@@ -785,6 +825,41 @@ pub(crate) fn parse_scalar_or_json(raw: &str) -> Value {
     serde_json::from_str::<Value>(raw).unwrap_or_else(|_| Value::String(raw.to_owned()))
 }
 
+fn resolve_dynamic_action(
+    service_id: &str,
+    raw_action: &str,
+    product: &owo_ctl::ProductAbilitiesRecord,
+) -> Result<String, RpcError> {
+    let normalized = raw_action.replace('-', "_");
+    let prefix = format!("{service_id}.");
+    let mut available = Vec::new();
+    let mut resolved_action = None;
+
+    for cmd in &product.abilities.commands {
+        let Some(act) = cmd.name.strip_prefix(&prefix) else {
+            continue;
+        };
+        available.push(act.to_owned());
+        if act == raw_action || act == normalized {
+            resolved_action = Some(act.to_owned());
+        }
+    }
+
+    if let Some(action) = resolved_action {
+        return Ok(action);
+    }
+    if !product.online && available.is_empty() {
+        return Ok(normalized);
+    }
+
+    available.sort();
+    Err(RpcError::CommandNotFound {
+        service_id: service_id.to_owned(),
+        action: raw_action.to_owned(),
+        available,
+    })
+}
+
 fn parse_abilities_result(mut raw_map: Map<String, Value>) -> Result<AbilitiesGetResult, RpcError> {
     if !raw_map.contains_key("products") {
         if let Some(services) = raw_map.remove("services") {
@@ -1016,5 +1091,113 @@ pub(crate) fn is_retryable_call_error(err: &RpcError) -> bool {
         ),
         RpcError::StreamPoisoned => true,
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use owo_ctl::{AbilityManifest, CommandSpec, ErrorObject, ProductAbilitiesRecord, RiskTier};
+
+    use super::*;
+
+    fn test_product(
+        service_id: &str,
+        online: bool,
+        commands: &[&str],
+    ) -> ProductAbilitiesRecord {
+        let specs = commands
+            .iter()
+            .map(|act| CommandSpec {
+                name: format!("{service_id}.{act}"),
+                description: format!("Run {act}"),
+                input_schema: Map::new(),
+                output_schema: Map::new(),
+                risk_tier: RiskTier::ReadOnly,
+                requires_approval: false,
+                async_job: false,
+                idempotent: true,
+                deprecated: false,
+                since_version: None,
+                reversibility: None,
+                extra: Map::new(),
+            })
+            .collect();
+        ProductAbilitiesRecord {
+            service_id: service_id.to_owned(),
+            version: "2.0.0".to_owned(),
+            online,
+            pid: online.then_some(1234),
+            protocol_version: Some("2.0.0".to_owned()),
+            negotiated_protocol_version: Some("2.0.0".to_owned()),
+            transport: None,
+            protocol_compat: None,
+            capabilities: vec!["commands".into()],
+            abilities: AbilityManifest {
+                commands: specs,
+                events: Vec::new(),
+                surfaces: Vec::new(),
+                macro_layers: Vec::new(),
+                extra: Map::new(),
+            },
+        }
+    }
+
+    #[test]
+    fn resolve_dynamic_action_handles_online_and_offline_manifests() {
+        let online = test_product("print", true, &["list_jobs", "status"]);
+        assert_eq!(
+            resolve_dynamic_action("print", "list-jobs", &online).ok(),
+            Some("list_jobs".to_owned())
+        );
+        assert!(matches!(
+            resolve_dynamic_action("print", "missing", &online),
+            Err(RpcError::CommandNotFound { .. })
+        ));
+
+        let online_empty = test_product("print", true, &[]);
+        assert!(matches!(
+            resolve_dynamic_action("print", "status", &online_empty),
+            Err(RpcError::CommandNotFound { .. })
+        ));
+
+        let offline = test_product("print", false, &["list_jobs", "status"]);
+        assert_eq!(
+            resolve_dynamic_action("print", "list-jobs", &offline).ok(),
+            Some("list_jobs".to_owned())
+        );
+        assert!(matches!(
+            resolve_dynamic_action("print", "missing", &offline),
+            Err(RpcError::CommandNotFound { .. })
+        ));
+
+        let offline_empty = test_product("print", false, &[]);
+        assert_eq!(
+            resolve_dynamic_action("print", "list-jobs", &offline_empty).ok(),
+            Some("list_jobs".to_owned())
+        );
+    }
+
+    #[test]
+    fn format_three_part_surfaces_cold_start_stderr_recovery_and_timeout() {
+        let mut data = Map::new();
+        data.insert("reason".into(), Value::String("cold_start_failed".into()));
+        data.insert("stderr_tail".into(), Value::String("permission denied".into()));
+        data.insert(
+            "recovery_cmd".into(),
+            Value::String("owo component restart print".into()),
+        );
+        let err = RpcError::Ctl(CtlError::Remote(
+            ErrorObject::new(ErrorCode::Unavailable, "cold-start failed").with_data(data),
+        ));
+        let rendered = err.format_three_part();
+        assert!(rendered.contains("Cause: UNAVAILABLE: cold-start failed (stderr: permission denied)"));
+        assert!(rendered.contains("Fix: Run `owo component restart print`"));
+
+        let timeout_err = RpcError::Ctl(CtlError::Remote(ErrorObject::new(
+            ErrorCode::Timeout,
+            "cold-start timed out",
+        )));
+        let rendered_timeout = timeout_err.format_three_part();
+        assert!(rendered_timeout.contains("Inspect service health or retry with a larger timeout."));
     }
 }
