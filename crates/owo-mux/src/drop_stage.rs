@@ -9,10 +9,10 @@
 //! inside `<owo_home>/products/mux/drops/` (`0700`) with bounded retention cleanup, while
 //! leaving regular workspace / Desktop / Downloads file paths completely untouched.
 
-use std::ffi::CString;
+use std::ffi::{CStr, CString};
 use std::fs::{self, DirBuilder, File};
 use std::io::{self, Read, Write};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Component, Path, PathBuf};
@@ -37,6 +37,7 @@ const MANAGED_DROP_PREFIX: &str = "screenshot-";
 const TEMP_FILE_PREFIX: &str = ".owo-drop-";
 const PROMISE_DIR_PREFIX: &str = ".promise-";
 const STALE_TEMP_AGE: Duration = Duration::from_secs(60 * 60);
+const MAX_CLEANUP_DEPTH: usize = 16;
 
 static DROP_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -60,33 +61,49 @@ impl Default for DropRetentionConfig {
     }
 }
 
+/// Outcome of one-shot local path drop staging.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StageDropOutcome {
+    /// Final shell-ready paths (passthrough regular paths + newly staged drop paths).
+    pub paths: Vec<String>,
+    /// Number of transient screenshot paths that could not be staged directly or via image fallback.
+    pub unresolved_transients: usize,
+}
+
+fn has_dot_or_dotdot_segment(path: &Path) -> bool {
+    path.as_os_str()
+        .as_bytes()
+        .split(|&b| b == b'/')
+        .any(|seg| seg == b"." || seg == b"..")
+}
+
 /// Returns `true` iff `path` is an absolute, traversal-free macOS transient screenshot path
-/// under `.../TemporaryItems/NSIRD_screencaptureui_*`.
+/// with an `NSIRD_screencaptureui_*` segment immediately under `TemporaryItems`.
 ///
 /// Strictly pure path inspection — performs zero filesystem I/O.
 #[must_use]
 pub fn is_transient_screenshot_path(path: &Path) -> bool {
-    if !path.is_absolute() {
+    if !path.is_absolute() || has_dot_or_dotdot_segment(path) {
         return false;
     }
-    let mut saw_temporary_items = false;
-    let mut matched = false;
+    let mut prev_was_temporary_items = false;
     for comp in path.components() {
         match comp {
-            Component::RootDir => {}
+            Component::RootDir => prev_was_temporary_items = false,
             Component::CurDir | Component::ParentDir | Component::Prefix(_) => return false,
             Component::Normal(seg) => {
                 if let Some(s) = seg.to_str() {
-                    if saw_temporary_items && s.starts_with("NSIRD_screencaptureui_") {
-                        matched = true;
-                    } else if s == "TemporaryItems" {
-                        saw_temporary_items = true;
+                    if prev_was_temporary_items && s.starts_with("NSIRD_screencaptureui_") {
+                        return true;
                     }
+                    prev_was_temporary_items = s == "TemporaryItems";
+                } else {
+                    prev_was_temporary_items = false;
                 }
             }
         }
     }
-    matched
+    false
 }
 
 fn strip_trailing_slashes(path: &Path) -> PathBuf {
@@ -98,12 +115,18 @@ fn strip_trailing_slashes(path: &Path) -> PathBuf {
     PathBuf::from(std::ffi::OsStr::from_bytes(&bytes[..end]))
 }
 
-/// Rejects relative paths, `.`/`..` segments, and any symlink component (permitting macOS
-/// `/tmp` and `/var` root system links strictly when non-terminal).
+/// Rejects relative paths, `.`/`..` segments (including interior `.`), and any symlink
+/// component (permitting macOS `/tmp` and `/var` root system links strictly when non-terminal).
 fn validate_no_symlinks_in_path(path: &Path) -> Result<(), RenderError> {
     if !path.is_absolute() {
         return Err(RenderError::PathRejected(format!(
             "drop path '{}' must be absolute",
+            path.display()
+        )));
+    }
+    if has_dot_or_dotdot_segment(path) {
+        return Err(RenderError::PathRejected(format!(
+            "drop path '{}' must not contain '.' or '..' segments",
             path.display()
         )));
     }
@@ -220,8 +243,7 @@ fn ensure_private_dir(path: &Path) -> Result<OwnedFd, RenderError> {
     Ok(dir_fd)
 }
 
-/// Ensures `<owo_home>/products/mux/drops/` exists with `0700` permissions and zero symlinks.
-pub fn ensure_drops_dir(owo_home: &Path) -> Result<PathBuf, RenderError> {
+fn ensure_drops_dir_fd(owo_home: &Path) -> Result<(PathBuf, OwnedFd), RenderError> {
     let root = strip_trailing_slashes(owo_home);
     let _ = ensure_private_dir(&root)?;
     let products_dir = root.join("products");
@@ -229,8 +251,13 @@ pub fn ensure_drops_dir(owo_home: &Path) -> Result<PathBuf, RenderError> {
     let mux_dir = products_dir.join("mux");
     let _ = ensure_private_dir(&mux_dir)?;
     let drops_dir = mux_dir.join("drops");
-    let _ = ensure_private_dir(&drops_dir)?;
-    Ok(drops_dir)
+    let drops_fd = ensure_private_dir(&drops_dir)?;
+    Ok((drops_dir, drops_fd))
+}
+
+/// Ensures `<owo_home>/products/mux/drops/` exists with `0700` permissions and zero symlinks.
+pub fn ensure_drops_dir(owo_home: &Path) -> Result<PathBuf, RenderError> {
+    ensure_drops_dir_fd(owo_home).map(|(dir, _)| dir)
 }
 
 fn sanitize_extension(raw: Option<&str>, bytes: &[u8]) -> String {
@@ -293,6 +320,7 @@ fn check_dest_absent_or_regular(dir_fd: &OwnedFd, dest_name: &CString) -> Result
 
 fn write_staged_bytes_in_drops(
     drops_dir: &Path,
+    dir_fd: &OwnedFd,
     bytes: &[u8],
     ext: &str,
     config: DropRetentionConfig,
@@ -310,14 +338,13 @@ fn write_staged_bytes_in_drops(
         )));
     }
 
-    let dir_fd = ensure_private_dir(drops_dir)?;
     let pid = std::process::id();
     let seq = DROP_SEQ.fetch_add(1, Ordering::Relaxed);
     let ts_ms = now_unix_ms();
     let final_name = format!("{MANAGED_DROP_PREFIX}{ts_ms}-{pid}-{seq:06}.{ext}");
     let final_cstr = CString::new(final_name.as_str())
         .map_err(|_| RenderError::PathRejected("invalid drop file name".into()))?;
-    check_dest_absent_or_regular(&dir_fd, &final_cstr)?;
+    check_dest_absent_or_regular(dir_fd, &final_cstr)?;
 
     let mut attempt = 0u32;
     let (tmp_cstr, mut file) = loop {
@@ -355,7 +382,7 @@ fn write_staged_bytes_in_drops(
         file.sync_all()?;
         drop(file);
 
-        check_dest_absent_or_regular(&dir_fd, &final_cstr)?;
+        check_dest_absent_or_regular(dir_fd, &final_cstr)?;
         // SAFETY: Atomic rename strictly inside pinned `dir_fd`.
         if unsafe {
             libc::renameat(
@@ -377,7 +404,9 @@ fn write_staged_bytes_in_drops(
         return Err(err);
     }
 
-    let _ = prune_drops_dir(drops_dir, config, Some(&final_name), SystemTime::now());
+    if let Err(err) = prune_drops_dir_fd(dir_fd, config, Some(&final_name), SystemTime::now()) {
+        eprintln!("owo-mux drop prune warning: {err}");
+    }
     Ok(drops_dir.join(&final_name))
 }
 
@@ -387,11 +416,12 @@ fn read_regular_file_bounded(source: &Path, max_bytes: usize) -> Result<Vec<u8>,
 
     let c_path = CString::new(clean.as_os_str().as_bytes())
         .map_err(|_| RenderError::PathRejected("source drop path contains NUL byte".into()))?;
-    // SAFETY: Opens source file with `O_NOFOLLOW | O_CLOEXEC` (fail-closed on symlinks).
+    // SAFETY: `O_NONBLOCK` prevents blocking on FIFOs/devices prior to `S_IFREG` validation;
+    // `O_NOFOLLOW` fails closed on symlinks.
     let fd = unsafe {
         libc::open(
             c_path.as_ptr(),
-            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
         )
     };
     if fd < 0 {
@@ -454,9 +484,9 @@ pub fn stage_transient_file(
     config: DropRetentionConfig,
 ) -> Result<PathBuf, RenderError> {
     let bytes = read_regular_file_bounded(source, config.max_file_bytes)?;
-    let drops_dir = ensure_drops_dir(owo_home)?;
+    let (drops_dir, dir_fd) = ensure_drops_dir_fd(owo_home)?;
     let ext = sanitize_extension(source.extension().and_then(|e| e.to_str()), &bytes);
-    write_staged_bytes_in_drops(&drops_dir, &bytes, &ext, config)
+    write_staged_bytes_in_drops(&drops_dir, &dir_fd, &bytes, &ext, config)
 }
 
 /// Stages raw pasteboard image bytes (`public.png` / `public.tiff`) atomically with `0600`
@@ -467,15 +497,15 @@ pub fn stage_image_bytes(
     preferred_ext: &str,
     config: DropRetentionConfig,
 ) -> Result<PathBuf, RenderError> {
-    let drops_dir = ensure_drops_dir(owo_home)?;
+    let (drops_dir, dir_fd) = ensure_drops_dir_fd(owo_home)?;
     let ext = sanitize_extension(Some(preferred_ext), bytes);
-    write_staged_bytes_in_drops(&drops_dir, bytes, &ext, config)
+    write_staged_bytes_in_drops(&drops_dir, &dir_fd, bytes, &ext, config)
 }
 
 /// Creates a private `0700` subdirectory inside `<owo_home>/products/mux/drops/` for
 /// `NSFilePromiseReceiver` delivery without colliding with staged drops.
 pub fn prepare_promise_dir(owo_home: &Path) -> Result<PathBuf, RenderError> {
-    let drops_dir = ensure_drops_dir(owo_home)?;
+    let (drops_dir, _) = ensure_drops_dir_fd(owo_home)?;
     let pid = std::process::id();
     for _ in 0..16 {
         let seq = DROP_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -495,19 +525,170 @@ pub fn prepare_promise_dir(owo_home: &Path) -> Result<PathBuf, RenderError> {
     ))
 }
 
-/// Re-stages a file delivered by `NSFilePromiseReceiver` atomically with `0600` permissions
-/// into `<owo_home>/products/mux/drops/` (`0700`) and prunes older drops.
+/// Verifies `delivered_file` resides directly inside `promise_dir` (matching `(st_dev, st_ino)`),
+/// then re-stages it atomically with `0600` permissions into `<owo_home>/products/mux/drops/`.
 pub fn stage_promised_file(
     owo_home: &Path,
+    promise_dir: &Path,
     delivered_file: &Path,
     config: DropRetentionConfig,
 ) -> Result<PathBuf, RenderError> {
-    stage_transient_file(owo_home, delivered_file, config)
+    let clean_delivered = strip_trailing_slashes(delivered_file);
+    validate_no_symlinks_in_path(&clean_delivered)?;
+    let parent = clean_delivered.parent().ok_or_else(|| {
+        RenderError::PathRejected("promised file must have a parent directory".into())
+    })?;
+    let expected_fd = open_dir_nofollow(promise_dir)?;
+    let actual_fd = open_dir_nofollow(parent)?;
+    let expected_st = fstat_fd(&expected_fd)?;
+    let actual_st = fstat_fd(&actual_fd)?;
+    if expected_st.st_dev != actual_st.st_dev || expected_st.st_ino != actual_st.st_ino {
+        return Err(RenderError::PathRejected(format!(
+            "promised file '{}' is outside allocated promise directory '{}'",
+            clean_delivered.display(),
+            promise_dir.display()
+        )));
+    }
+    stage_transient_file(owo_home, &clean_delivered, config)
+}
+
+struct DirStream(*mut libc::DIR);
+
+impl DirStream {
+    fn from_owned_fd(fd: OwnedFd) -> Result<Self, RenderError> {
+        let raw = fd.into_raw_fd();
+        // SAFETY: `fdopendir` takes ownership of `raw` on success; on failure we close `raw`.
+        let dir = unsafe { libc::fdopendir(raw) };
+        if dir.is_null() {
+            let err = io::Error::last_os_error();
+            // SAFETY: `fdopendir` failed so `raw` is still open and owned by us.
+            let _ = unsafe { libc::close(raw) };
+            return Err(RenderError::Io(err));
+        }
+        Ok(Self(dir))
+    }
+
+    fn as_raw_fd(&self) -> libc::c_int {
+        // SAFETY: `self.0` is an open `DIR*` valid until `Drop`.
+        unsafe { libc::dirfd(self.0) }
+    }
+
+    fn read_entry_names(&mut self) -> Vec<CString> {
+        let mut names = Vec::new();
+        loop {
+            // SAFETY: `self.0` is a valid, exclusively borrowed `DIR*`.
+            let entry = unsafe { libc::readdir(self.0) };
+            if entry.is_null() {
+                break;
+            }
+            // SAFETY: `d_name` is a NUL-terminated C string inside the returned `dirent`.
+            let c_name = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) };
+            let bytes = c_name.to_bytes();
+            if bytes == b"." || bytes == b".." {
+                continue;
+            }
+            if let Ok(owned) = CString::new(bytes) {
+                names.push(owned);
+            }
+        }
+        names
+    }
+}
+
+impl Drop for DirStream {
+    fn drop(&mut self) {
+        // SAFETY: Closes the `DIR*` (and its underlying FD) exactly once.
+        let _ = unsafe { libc::closedir(self.0) };
+    }
+}
+
+/// Removes a directory subtree strictly inside `parent_fd` without ever following symlinks
+/// (bounded depth to prevent pathological recursion).
+fn remove_dir_tree_nofollow(
+    parent_fd: &OwnedFd,
+    dir_name: &CString,
+    depth: usize,
+) -> Result<(), RenderError> {
+    if depth > MAX_CLEANUP_DEPTH {
+        return Err(RenderError::PathRejected(
+            "promise directory exceeded cleanup depth limit".into(),
+        ));
+    }
+    // SAFETY: Opens child directory strictly relative to `parent_fd` with `O_NOFOLLOW`.
+    let fd = unsafe {
+        libc::openat(
+            parent_fd.as_raw_fd(),
+            dir_name.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::NotFound {
+            return Ok(());
+        }
+        if err.raw_os_error() == Some(libc::ELOOP) || err.raw_os_error() == Some(libc::ENOTDIR) {
+            return Err(RenderError::PathRejected(
+                "promise cleanup target is a symlink or not a directory".into(),
+            ));
+        }
+        return Err(RenderError::Io(err));
+    }
+    // SAFETY: `fd >= 0` is newly opened and transferred to `DirStream`.
+    let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+    let mut stream = DirStream::from_owned_fd(owned)?;
+    let child_dir_fd = stream.as_raw_fd();
+    let names = stream.read_entry_names();
+
+    for c_name in names {
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: `child_dir_fd` is pinned and `AT_SYMLINK_NOFOLLOW` never follows symlinks.
+        if unsafe {
+            libc::fstatat(
+                child_dir_fd,
+                c_name.as_ptr(),
+                &raw mut st,
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        } != 0
+        {
+            continue;
+        }
+        if (st.st_mode & libc::S_IFMT) == libc::S_IFDIR {
+            // SAFETY: Dup FD for recursive `OwnedFd` borrow while `stream` stays alive.
+            let dup_fd = unsafe { libc::fcntl(child_dir_fd, libc::F_DUPFD_CLOEXEC, 0) };
+            if dup_fd >= 0 {
+                // SAFETY: `dup_fd` is a newly duplicated FD owned exclusively by `sub_parent`.
+                let sub_parent = unsafe { OwnedFd::from_raw_fd(dup_fd) };
+                remove_dir_tree_nofollow(&sub_parent, &c_name, depth + 1)?;
+            }
+        } else {
+            // SAFETY: Unlinks non-directory (regular file or symlink) without following it.
+            let _ = unsafe { libc::unlinkat(child_dir_fd, c_name.as_ptr(), 0) };
+        }
+    }
+    drop(stream);
+
+    // SAFETY: Removes the now-empty child directory strictly inside `parent_fd`.
+    if unsafe {
+        libc::unlinkat(
+            parent_fd.as_raw_fd(),
+            dir_name.as_ptr(),
+            libc::AT_REMOVEDIR,
+        )
+    } != 0
+    {
+        let err = io::Error::last_os_error();
+        if err.kind() != io::ErrorKind::NotFound {
+            return Err(RenderError::Io(err));
+        }
+    }
+    Ok(())
 }
 
 /// Removes a private `.promise-*` staging directory strictly inside `<owo_home>/products/mux/drops/`.
 pub fn cleanup_promise_dir(owo_home: &Path, promise_dir: &Path) -> Result<(), RenderError> {
-    let drops_dir = ensure_drops_dir(owo_home)?;
+    let (drops_dir, drops_fd) = ensure_drops_dir_fd(owo_home)?;
     let clean = strip_trailing_slashes(promise_dir);
     let Some(name) = clean.file_name().and_then(|n| n.to_str()) else {
         return Err(RenderError::PathRejected("invalid promise dir name".into()));
@@ -519,51 +700,35 @@ pub fn cleanup_promise_dir(owo_home: &Path, promise_dir: &Path) -> Result<(), Re
         )));
     }
     validate_no_symlinks_in_path(&clean)?;
-    let dir_fd = match open_dir_nofollow(&clean) {
-        Ok(fd) => fd,
-        Err(RenderError::Io(err)) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(err) => return Err(err),
-    };
-    // Remove only direct regular/symlink children via dirfd-pinned `unlinkat`, then rmdir.
-    if let Ok(entries) = fs::read_dir(&clean) {
-        for entry in entries.flatten() {
-            if let Ok(c_name) = CString::new(entry.file_name().as_bytes()) {
-                // SAFETY: Unlinks direct entry inside pinned `dir_fd` without recursing into symlinks.
-                let _ = unsafe { libc::unlinkat(dir_fd.as_raw_fd(), c_name.as_ptr(), 0) };
-            }
-        }
-    }
-    drop(dir_fd);
-    match fs::remove_dir(&clean) {
-        Ok(()) => Ok(()),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(err) => Err(RenderError::Io(err)),
-    }
+    let dir_cstr = CString::new(name.as_bytes())
+        .map_err(|_| RenderError::PathRejected("promise dir name contains NUL byte".into()))?;
+    remove_dir_tree_nofollow(&drops_fd, &dir_cstr, 0)
 }
 
-/// Prunes managed drop files inside `drops_dir` beyond `config.max_files`,
-/// `config.max_total_bytes`, or `config.max_age`, while protecting `keep_name` and never
-/// following symlinks. Returns the number of unlinked files.
-pub fn prune_drops_dir(
-    drops_dir: &Path,
+fn prune_drops_dir_fd(
+    dir_fd: &OwnedFd,
     config: DropRetentionConfig,
     keep_name: Option<&str>,
     now: SystemTime,
 ) -> Result<usize, RenderError> {
-    let dir_fd = match open_dir_nofollow(drops_dir) {
-        Ok(fd) => fd,
-        Err(RenderError::Io(err)) if err.kind() == io::ErrorKind::NotFound => return Ok(0),
-        Err(err) => return Err(err),
-    };
-    let dir_st = fstat_fd(&dir_fd)?;
+    let dir_st = fstat_fd(dir_fd)?;
     // SAFETY: `geteuid` is always safe and infallible.
     let euid = unsafe { libc::geteuid() };
     if (dir_st.st_mode & libc::S_IFMT) != libc::S_IFDIR || dir_st.st_uid != euid {
-        return Err(RenderError::PathRejected(format!(
-            "refusing to prune unowned or non-directory '{}'",
-            drops_dir.display()
-        )));
+        return Err(RenderError::PathRejected(
+            "refusing to prune unowned or non-directory drops root".into(),
+        ));
     }
+
+    // SAFETY: Duplicate `dir_fd` for `fdopendir` so `dir_fd` remains valid for caller.
+    let dup_fd = unsafe { libc::fcntl(dir_fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
+    if dup_fd < 0 {
+        return Err(RenderError::Io(io::Error::last_os_error()));
+    }
+    // SAFETY: `dup_fd >= 0` is owned exclusively by `DirStream`.
+    let mut stream = DirStream::from_owned_fd(unsafe { OwnedFd::from_raw_fd(dup_fd) })?;
+    let entry_names = stream.read_entry_names();
+    drop(stream);
 
     struct ManagedEntry {
         name: String,
@@ -574,13 +739,8 @@ pub fn prune_drops_dir(
 
     let mut managed = Vec::new();
     let mut removed = 0usize;
-    let entries = fs::read_dir(drops_dir)?;
-    for entry in entries.flatten() {
-        let os_name = entry.file_name();
-        let Some(name) = os_name.to_str().map(str::to_owned) else {
-            continue;
-        };
-        let Ok(c_name) = CString::new(os_name.as_bytes()) else {
+    for c_name in entry_names {
+        let Ok(name) = c_name.to_str().map(str::to_owned) else {
             continue;
         };
         let mut st: libc::stat = unsafe { std::mem::zeroed() };
@@ -597,10 +757,18 @@ pub fn prune_drops_dir(
             continue;
         }
         let kind = st.st_mode & libc::S_IFMT;
+        let mtime = stat_mtime(&st);
+
+        if kind == libc::S_IFDIR && name.starts_with(PROMISE_DIR_PREFIX) {
+            let age = now.duration_since(mtime).unwrap_or(Duration::ZERO);
+            if age >= STALE_TEMP_AGE && remove_dir_tree_nofollow(dir_fd, &c_name, 0).is_ok() {
+                removed += 1;
+            }
+            continue;
+        }
         if kind != libc::S_IFREG {
             continue;
         }
-        let mtime = stat_mtime(&st);
         if name.starts_with(TEMP_FILE_PREFIX) {
             let age = now.duration_since(mtime).unwrap_or(Duration::ZERO);
             if age >= STALE_TEMP_AGE {
@@ -659,6 +827,23 @@ pub fn prune_drops_dir(
     Ok(removed)
 }
 
+/// Prunes managed drop files and stale temp/promise artifacts inside `drops_dir` beyond
+/// `config.max_files`, `config.max_total_bytes`, or `config.max_age`, while protecting
+/// `keep_name` and never following symlinks. Returns the number of removed entries.
+pub fn prune_drops_dir(
+    drops_dir: &Path,
+    config: DropRetentionConfig,
+    keep_name: Option<&str>,
+    now: SystemTime,
+) -> Result<usize, RenderError> {
+    let dir_fd = match open_dir_nofollow(drops_dir) {
+        Ok(fd) => fd,
+        Err(RenderError::Io(err)) if err.kind() == io::ErrorKind::NotFound => return Ok(0),
+        Err(err) => return Err(err),
+    };
+    prune_drops_dir_fd(&dir_fd, config, keep_name, now)
+}
+
 fn stat_mtime(st: &libc::stat) -> SystemTime {
     let secs = u64::try_from(st.st_mtime).unwrap_or(0);
     let nanos = u32::try_from(st.st_mtime_nsec).unwrap_or(0);
@@ -677,21 +862,21 @@ pub fn stage_dropped_paths<F>(
     raw_paths: &[String],
     config: DropRetentionConfig,
     fallback_image: F,
-) -> Result<Vec<String>, RenderError>
+) -> Result<StageDropOutcome, RenderError>
 where
     F: FnOnce() -> Option<(Vec<u8>, &'static str)>,
 {
-    let mut fallback = Some(fallback_image);
     let mut staged = Vec::with_capacity(raw_paths.len().max(1));
-    let mut transient_failed = false;
+    let mut unresolved_transients = 0usize;
 
     for raw in raw_paths {
         let path = Path::new(raw);
         if is_transient_screenshot_path(path) {
             match stage_transient_file(owo_home, path, config) {
                 Ok(dest) => staged.push(dest.to_string_lossy().into_owned()),
-                Err(_) => {
-                    transient_failed = true;
+                Err(err) => {
+                    eprintln!("owo-mux drop stage warning for '{}': {err}", path.display());
+                    unresolved_transients += 1;
                 }
             }
         } else if !raw.is_empty() {
@@ -699,16 +884,18 @@ where
         }
     }
 
-    if (raw_paths.is_empty() || transient_failed) && fallback.is_some() {
-        if let Some(provider) = fallback.take() {
-            if let Some((bytes, ext)) = provider() {
-                let dest = stage_image_bytes(owo_home, &bytes, ext, config)?;
-                staged.push(dest.to_string_lossy().into_owned());
-            }
+    if raw_paths.is_empty() || unresolved_transients > 0 {
+        if let Some((bytes, ext)) = fallback_image() {
+            let dest = stage_image_bytes(owo_home, &bytes, ext, config)?;
+            staged.push(dest.to_string_lossy().into_owned());
+            unresolved_transients = unresolved_transients.saturating_sub(1);
         }
     }
 
-    Ok(staged)
+    Ok(StageDropOutcome {
+        paths: staged,
+        unresolved_transients,
+    })
 }
 
 #[cfg(test)]
@@ -724,16 +911,22 @@ mod tests {
             "/private/var/folders/ab/cd1234/T/TemporaryItems/NSIRD_screencaptureui_XYZ.png"
         )));
         assert!(!is_transient_screenshot_path(Path::new(
-            "/Users/dev/Desktop/Screenshot 2026-12-22.png"
+            "/tmp/Desktop/Screenshot 2026-12-22.png"
         )));
         assert!(!is_transient_screenshot_path(Path::new(
             "/var/folders/ab/cd/T/TemporaryItems/other_app_file.png"
+        )));
+        assert!(!is_transient_screenshot_path(Path::new(
+            "/var/folders/ab/cd/T/TemporaryItems/nested/NSIRD_screencaptureui_XYZ/a.png"
         )));
         assert!(!is_transient_screenshot_path(Path::new(
             "TemporaryItems/NSIRD_screencaptureui_rel/a.png"
         )));
         assert!(!is_transient_screenshot_path(Path::new(
             "/var/folders/ab/T/TemporaryItems/NSIRD_screencaptureui_x/../secret.txt"
+        )));
+        assert!(!is_transient_screenshot_path(Path::new(
+            "/var/folders/ab/T/TemporaryItems/./NSIRD_screencaptureui_x/a.png"
         )));
     }
 

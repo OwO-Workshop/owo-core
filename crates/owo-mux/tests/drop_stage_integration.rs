@@ -6,15 +6,16 @@
 //! - Pasteboard `public.png` / `public.tiff` bytes stage cleanly when a transient file is
 //!   absent or unreadable (`EPERM`/`ENOENT`).
 //! - Regular workspace / Desktop / Downloads paths pass through untouched without copying.
-//! - Bounded retention cleanup prunes older drops by file count, byte budget, and age while
-//!   preserving the newly staged file.
-//! - Fail-closed rejection of symlinks, `..` traversal, directories, and empty/oversized inputs.
-//! - `scripts/package-mux-app.sh --check` emits required Files & Folders usage descriptions in
-//!   `OwO Mux.app/Contents/Info.plist`.
+//! - Bounded retention cleanup prunes older drops and stale `.promise-*` directories by count,
+//!   byte budget, and age while preserving the newly staged file.
+//! - Fail-closed rejection of symlinks, FIFOs, `..`/`.` traversal, directories, out-of-dir
+//!   promises, and empty/oversized inputs.
 
 use std::error::Error;
+use std::ffi::CString;
 use std::fs;
 use std::io::Read;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{symlink, PermissionsExt};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -91,9 +92,12 @@ fn transient_screencaptureui_file_stages_atomically_0700_0600_and_routes_to_pty(
     assert!(!is_transient_screenshot_path(Path::new(
         "/tmp/TemporaryItems/NSIRD_screencaptureui_abc/../../etc/passwd"
     )));
+    assert!(!is_transient_screenshot_path(Path::new(
+        "/tmp/TemporaryItems/nested/NSIRD_screencaptureui_abc/shot.png"
+    )));
 
     let mut fallback_called = false;
-    let staged_paths = stage_dropped_paths(
+    let outcome = stage_dropped_paths(
         &owo_home,
         &[src_file.to_string_lossy().into_owned()],
         DropRetentionConfig::default(),
@@ -103,9 +107,10 @@ fn transient_screencaptureui_file_stages_atomically_0700_0600_and_routes_to_pty(
         },
     )?;
     assert!(!fallback_called, "readable transient file must not invoke pasteboard fallback");
-    assert_eq!(staged_paths.len(), 1);
+    assert_eq!(outcome.unresolved_transients, 0);
+    assert_eq!(outcome.paths.len(), 1);
 
-    let staged = PathBuf::from(&staged_paths[0]);
+    let staged = PathBuf::from(&outcome.paths[0]);
     let drops_dir = owo_home.join("products").join("mux").join("drops");
     assert_eq!(staged.parent(), Some(drops_dir.as_path()));
     assert_eq!(staged.extension().and_then(|e| e.to_str()), Some("png"));
@@ -135,7 +140,7 @@ fn transient_screencaptureui_file_stages_atomically_0700_0600_and_routes_to_pty(
         view_rect.y + view_rect.height * 0.5,
     );
     let action = shell.handle_dropped_payload(
-        &DroppedPayload::LocalFiles(staged_paths.clone()),
+        &DroppedPayload::LocalFiles(outcome.paths.clone()),
         view_pt,
         1_440,
         900,
@@ -145,7 +150,7 @@ fn transient_screencaptureui_file_stages_atomically_0700_0600_and_routes_to_pty(
     let mut pty_buf = vec![0u8; 512];
     let n = pty_peer.read(&mut pty_buf)?;
     let pasted = std::str::from_utf8(&pty_buf[..n])?;
-    assert_eq!(pasted, staged_paths[0]);
+    assert_eq!(pasted, outcome.paths[0]);
 
     Ok(())
 }
@@ -172,8 +177,9 @@ fn pasteboard_png_and_tiff_fallback_stages_when_transient_file_missing_or_absent
         },
     )?;
     assert_eq!(calls, 1);
-    assert_eq!(staged_from_missing.len(), 1);
-    let png_path = PathBuf::from(&staged_from_missing[0]);
+    assert_eq!(staged_from_missing.unresolved_transients, 0);
+    assert_eq!(staged_from_missing.paths.len(), 1);
+    let png_path = PathBuf::from(&staged_from_missing.paths[0]);
     assert_eq!(png_path.extension().and_then(|e| e.to_str()), Some("png"));
     assert_eq!(fs::read(&png_path)?, TINY_PNG);
     assert_eq!(
@@ -189,10 +195,25 @@ fn pasteboard_png_and_tiff_fallback_stages_when_transient_file_missing_or_absent
         DropRetentionConfig::default(),
         || Some((fake_tiff.to_vec(), "tiff")),
     )?;
-    assert_eq!(staged_tiff.len(), 1);
-    let tiff_path = PathBuf::from(&staged_tiff[0]);
+    assert_eq!(staged_tiff.unresolved_transients, 0);
+    assert_eq!(staged_tiff.paths.len(), 1);
+    let tiff_path = PathBuf::from(&staged_tiff.paths[0]);
     assert_eq!(tiff_path.extension().and_then(|e| e.to_str()), Some("tiff"));
     assert_eq!(fs::read(&tiff_path)?, fake_tiff);
+
+    // 3. Mixed regular + unreadable transient without pasteboard bytes flags unresolved_transients
+    // so the caller can dispatch NSFilePromiseReceiver while keeping the regular path.
+    let mixed_unresolved = stage_dropped_paths(
+        &owo_home,
+        &[
+            "/nonexistent/Desktop/notes.txt".to_owned(),
+            missing_transient.to_string_lossy().into_owned(),
+        ],
+        DropRetentionConfig::default(),
+        || None,
+    )?;
+    assert_eq!(mixed_unresolved.paths, vec!["/nonexistent/Desktop/notes.txt"]);
+    assert_eq!(mixed_unresolved.unresolved_transients, 1);
 
     Ok(())
 }
@@ -216,7 +237,8 @@ fn regular_workspace_and_desktop_paths_pass_through_without_copying() -> TestRes
             Some((TINY_PNG.to_vec(), "png"))
         },
     )?;
-    assert_eq!(out, regular_paths);
+    assert_eq!(out.paths, regular_paths);
+    assert_eq!(out.unresolved_transients, 0);
     assert!(!fallback_called);
     assert!(
         !owo_home.join("products").join("mux").join("drops").exists(),
@@ -236,16 +258,17 @@ fn regular_workspace_and_desktop_paths_pass_through_without_copying() -> TestRes
         transient_file.to_string_lossy().into_owned(),
     ];
     let mixed_out = stage_dropped_paths(&owo_home, &mixed, DropRetentionConfig::default(), || None)?;
-    assert_eq!(mixed_out.len(), 2);
-    assert_eq!(mixed_out[0], regular_paths[0]);
-    assert_ne!(mixed_out[1], mixed[1]);
-    assert_eq!(fs::read(&mixed_out[1])?, TINY_PNG);
+    assert_eq!(mixed_out.unresolved_transients, 0);
+    assert_eq!(mixed_out.paths.len(), 2);
+    assert_eq!(mixed_out.paths[0], regular_paths[0]);
+    assert_ne!(mixed_out.paths[1], mixed[1]);
+    assert_eq!(fs::read(&mixed_out.paths[1])?, TINY_PNG);
 
     Ok(())
 }
 
 #[test]
-fn bounded_retention_prunes_old_drops_by_count_bytes_and_age() -> TestResult {
+fn bounded_retention_prunes_old_drops_and_stale_promise_dirs() -> TestResult {
     let tmp = TempDirGuard::new("prune")?;
     let owo_home = tmp.path().join("owo-home");
     let drops_dir = ensure_drops_dir(&owo_home)?;
@@ -287,7 +310,12 @@ fn bounded_retention_prunes_old_drops_by_count_bytes_and_age() -> TestResult {
         .collect();
     assert_eq!(remaining_after_bytes, vec![newest.clone()]);
 
-    // Age pruning using synthetic future clock removes expired entries.
+    // Orphaned `.promise-*` subdir (with nested folder) is reaped once older than STALE_TEMP_AGE.
+    let orphan_promise = prepare_promise_dir(&owo_home)?;
+    fs::create_dir_all(orphan_promise.join("bundle.rtfd"))?;
+    fs::write(orphan_promise.join("bundle.rtfd").join("img.png"), TINY_PNG)?;
+
+    // Age pruning using synthetic future clock removes expired file + stale `.promise-*` tree.
     let pruned = prune_drops_dir(
         &drops_dir,
         DropRetentionConfig {
@@ -297,16 +325,18 @@ fn bounded_retention_prunes_old_drops_by_count_bytes_and_age() -> TestResult {
             max_file_bytes: 64 * 1024,
         },
         None,
-        SystemTime::now() + Duration::from_secs(120),
+        SystemTime::now() + Duration::from_secs(7200),
     )?;
-    assert_eq!(pruned, 1);
+    assert_eq!(pruned, 2);
     assert!(!newest.exists());
+    assert!(!orphan_promise.exists(), "stale .promise-* dir must be reaped");
 
     Ok(())
 }
 
 #[test]
-fn security_boundaries_reject_symlinks_traversal_empty_and_oversized_inputs() -> TestResult {
+fn security_boundaries_reject_symlinks_fifos_traversal_out_of_dir_promises_and_oversized_inputs(
+) -> TestResult {
     let tmp = TempDirGuard::new("security")?;
     let owo_home = tmp.path().join("owo-home");
     let real_file = tmp.path().join("real.png");
@@ -320,7 +350,17 @@ fn security_boundaries_reject_symlinks_traversal_empty_and_oversized_inputs() ->
         "symlink source file must be rejected"
     );
 
-    // 2. Reject `..` path traversal in source.
+    // 2. Reject FIFO (named pipe) immediately without blocking (`O_NONBLOCK` + `S_IFREG`).
+    let fifo_path = tmp.path().join("blocked.fifo");
+    let fifo_cstr = CString::new(fifo_path.as_os_str().as_bytes())?;
+    // SAFETY: Creates a test FIFO inside our private temporary directory.
+    assert_eq!(unsafe { libc::mkfifo(fifo_cstr.as_ptr(), 0o600) }, 0);
+    assert!(
+        stage_transient_file(&owo_home, &fifo_path, DropRetentionConfig::default()).is_err(),
+        "FIFO source must fail closed immediately without blocking"
+    );
+
+    // 3. Reject `..` and interior `.` path traversal in source.
     let traversal = tmp
         .path()
         .join("TemporaryItems")
@@ -330,14 +370,19 @@ fn security_boundaries_reject_symlinks_traversal_empty_and_oversized_inputs() ->
         stage_transient_file(&owo_home, &traversal, DropRetentionConfig::default()).is_err(),
         "path with '..' must be rejected"
     );
+    let dot_segment = PathBuf::from(format!("{}/./real.png", tmp.path().display()));
+    assert!(
+        stage_transient_file(&owo_home, &dot_segment, DropRetentionConfig::default()).is_err(),
+        "path with interior '.' segment must be rejected"
+    );
 
-    // 3. Reject directory as source.
+    // 4. Reject directory as source.
     assert!(
         stage_transient_file(&owo_home, tmp.path(), DropRetentionConfig::default()).is_err(),
         "directory source must be rejected"
     );
 
-    // 4. Reject empty and oversized payloads.
+    // 5. Reject empty and oversized payloads.
     assert!(
         stage_image_bytes(&owo_home, &[], "png", DropRetentionConfig::default()).is_err(),
         "empty image payload must be rejected"
@@ -351,7 +396,7 @@ fn security_boundaries_reject_symlinks_traversal_empty_and_oversized_inputs() ->
         "oversized image payload must be rejected"
     );
 
-    // 5. Reject symlinked drops directory.
+    // 6. Reject symlinked drops directory.
     let symlink_home = tmp.path().join("sym-home");
     let products_mux = symlink_home.join("products").join("mux");
     fs::create_dir_all(&products_mux)?;
@@ -363,23 +408,41 @@ fn security_boundaries_reject_symlinks_traversal_empty_and_oversized_inputs() ->
         "symlink drops directory must be rejected fail-closed"
     );
 
-    // 6. Promise directory stages delivered file atomically with 0600 and cleans up temp dir.
+    // 7. Promise staging enforces parent `(st_dev, st_ino)` == `promise_dir`, sets 0600, and
+    // cleans up nested subdirectories safely without following symlinks.
     let promise_dir = prepare_promise_dir(&owo_home)?;
     assert_eq!(
         fs::symlink_metadata(&promise_dir)?.permissions().mode() & 0o777,
         0o700
     );
+    assert!(
+        stage_promised_file(
+            &owo_home,
+            &promise_dir,
+            &real_file,
+            DropRetentionConfig::default()
+        )
+        .is_err(),
+        "promised file outside promise_dir must be rejected"
+    );
     let promised_file = promise_dir.join("Promised Screenshot.png");
     fs::write(&promised_file, TINY_PNG)?;
-    let staged_promised =
-        stage_promised_file(&owo_home, &promised_file, DropRetentionConfig::default())?;
+    let nested_dir = promise_dir.join("nested");
+    fs::create_dir_all(&nested_dir)?;
+    fs::write(nested_dir.join("extra.txt"), b"ok")?;
+    let staged_promised = stage_promised_file(
+        &owo_home,
+        &promise_dir,
+        &promised_file,
+        DropRetentionConfig::default(),
+    )?;
     assert_eq!(fs::read(&staged_promised)?, TINY_PNG);
     assert_eq!(
         fs::symlink_metadata(&staged_promised)?.permissions().mode() & 0o777,
         0o600
     );
     cleanup_promise_dir(&owo_home, &promise_dir)?;
-    assert!(!promise_dir.exists(), "promise staging subdir must be cleaned up");
+    assert!(!promise_dir.exists(), "promise staging subdir and nested children must be cleaned up");
 
     Ok(())
 }

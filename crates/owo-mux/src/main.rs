@@ -3278,20 +3278,55 @@ mod macos_window {
         PromisedAsync,
     }
 
-    struct PromiseDeliveryContext {
+    struct PromiseBatch {
         owo_home: PathBuf,
-        promise_dir: PathBuf,
         drop_point: (f64, f64),
+        pre_staged: Vec<String>,
+        staged: Mutex<Vec<String>>,
+        promise_dirs: Mutex<Vec<PathBuf>>,
+        dispatched: AtomicBool,
     }
 
-    impl Drop for PromiseDeliveryContext {
+    impl Drop for PromiseBatch {
         fn drop(&mut self) {
-            let _ = cleanup_promise_dir(&self.owo_home, &self.promise_dir);
+            if let Ok(dirs) = self.promise_dirs.lock() {
+                for dir in dirs.iter() {
+                    if let Err(err) = cleanup_promise_dir(&self.owo_home, dir) {
+                        eprintln!("owo-mux drop promise cleanup warning: {err}");
+                    }
+                }
+            }
+            if !self.dispatched.load(Ordering::Acquire) {
+                return;
+            }
+            let mut combined = std::mem::take(&mut self.pre_staged);
+            if let Ok(mut promised) = self.staged.lock() {
+                combined.append(&mut promised);
+            }
+            if !combined.is_empty() {
+                let delivery = Box::new(MainQueueDropDelivery {
+                    staged_paths: combined,
+                    drop_point: self.drop_point,
+                });
+                // SAFETY: Transfers owned box to main-queue callback `on_promised_drop_main_queue`.
+                unsafe {
+                    dispatch_async_f(
+                        std::ptr::addr_of_mut!(_dispatch_main_q),
+                        Box::into_raw(delivery).cast(),
+                        on_promised_drop_main_queue,
+                    );
+                }
+            }
         }
     }
 
+    struct PromiseReceiverContext {
+        batch: Arc<PromiseBatch>,
+        promise_dir: PathBuf,
+    }
+
     struct MainQueueDropDelivery {
-        staged_path: String,
+        staged_paths: Vec<String>,
         drop_point: (f64, f64),
     }
 
@@ -3310,7 +3345,7 @@ mod macos_window {
         reserved: i32,
         invoke: unsafe extern "C" fn(*mut c_void, Option<NonNull<c_void>>, Option<NonNull<c_void>>),
         descriptor: *const PromiseBlockDescriptor,
-        ctx: *const PromiseDeliveryContext,
+        ctx: *const PromiseReceiverContext,
     }
 
     unsafe extern "C" fn promise_block_copy(dst: *mut c_void, src: *const c_void) {
@@ -3342,9 +3377,12 @@ mod macos_window {
         if raw.is_null() {
             return;
         }
-        // SAFETY: `raw` was produced by `Box::into_raw` in `promise_block_invoke`.
+        // SAFETY: `raw` was produced by `Box::into_raw` in `PromiseBatch::drop`.
         let delivery = unsafe { Box::from_raw(raw.cast::<MainQueueDropDelivery>()) };
-        let payload = DroppedPayload::LocalFiles(vec![delivery.staged_path]);
+        if delivery.staged_paths.is_empty() {
+            return;
+        }
+        let payload = DroppedPayload::LocalFiles(delivery.staged_paths);
         if let Some(slot) = ACTIVE_MUX_UI.get() {
             if let Ok(mut guard) = slot.lock() {
                 if let Some(ref mut ui) = *guard {
@@ -3369,14 +3407,23 @@ mod macos_window {
         error_or_nil: Option<NonNull<c_void>>,
     ) {
         let _pool = AutoreleasePool::push();
-        if error_or_nil.is_some() {
+        if let Some(ns_err) = error_or_nil {
+            let desc = get_sel(c"localizedDescription")
+                .ok()
+                .and_then(|sel| {
+                    // SAFETY: `ns_err` is a valid `NSError*` passed by AppKit.
+                    unsafe { msg_send!(ns_err, sel => Option<NonNull<c_void>>) }
+                })
+                .and_then(nsstring_to_rust)
+                .unwrap_or_else(|| "unknown NSError".to_owned());
+            eprintln!("owo-mux drop promise receiver error: {desc}");
             return;
         }
         let Some(url) = file_url else {
             return;
         };
         let blk = block.cast::<PromiseReaderBlock>();
-        // SAFETY: Block runtime keeps `block` and its retained `Arc<PromiseDeliveryContext>` alive.
+        // SAFETY: Block runtime keeps `block` and its retained `Arc<PromiseReceiverContext>` alive.
         let ctx_ptr = unsafe { (*blk).ctx };
         if ctx_ptr.is_null() {
             return;
@@ -3393,22 +3440,14 @@ mod macos_window {
             return;
         };
         match stage_promised_file(
-            &ctx.owo_home,
+            &ctx.batch.owo_home,
+            &ctx.promise_dir,
             std::path::Path::new(&delivered_path),
             DropRetentionConfig::default(),
         ) {
             Ok(staged) => {
-                let delivery = Box::new(MainQueueDropDelivery {
-                    staged_path: staged.to_string_lossy().into_owned(),
-                    drop_point: ctx.drop_point,
-                });
-                // SAFETY: Transfers owned box to main-queue callback `on_promised_drop_main_queue`.
-                unsafe {
-                    dispatch_async_f(
-                        std::ptr::addr_of_mut!(_dispatch_main_q),
-                        Box::into_raw(delivery).cast(),
-                        on_promised_drop_main_queue,
-                    );
+                if let Ok(mut list) = ctx.batch.staged.lock() {
+                    list.push(staged.to_string_lossy().into_owned());
                 }
             }
             Err(err) => {
@@ -3441,12 +3480,18 @@ mod macos_window {
     }
 
     fn convert_tiff_nsdata_to_png(tiff_data: NonNull<c_void>) -> Option<Vec<u8>> {
+        let sel_len = get_sel(c"length").ok()?;
+        // SAFETY: Enforce raw byte ceiling BEFORE invoking AppKit TIFF decoding on main thread.
+        let raw_len: usize = unsafe { msg_send!(tiff_data, sel_len => usize) };
+        if raw_len == 0 || raw_len > DEFAULT_MAX_DROP_FILE_BYTES {
+            return None;
+        }
         let rep_cls = get_class(c"NSBitmapImageRep").ok()?;
         let sel_rep = get_sel(c"imageRepWithData:").ok()?;
         let sel_repr = get_sel(c"representationUsingType:properties:").ok()?;
         let dict_cls = get_class(c"NSDictionary").ok()?;
         let sel_dict = get_sel(c"dictionary").ok()?;
-        // SAFETY: Main-thread AppKit `NSBitmapImageRep` TIFF->PNG conversion.
+        // SAFETY: Main-thread AppKit `NSBitmapImageRep` TIFF->PNG conversion on bounded `NSData`.
         unsafe {
             let rep =
                 msg_send!(rep_cls, sel_rep, (tiff_data, NonNull<c_void>) => Option<NonNull<c_void>>)?;
@@ -3502,49 +3547,32 @@ mod macos_window {
     }
 
     fn read_pasteboard_image_bytes(pb: NonNull<c_void>) -> Option<(Vec<u8>, &'static str)> {
-        let (
-            Ok(arr_cls),
-            Ok(sel_arr_cap),
-            Ok(sel_add_obj),
-            Ok(sel_avail),
-            Ok(sel_data),
-            Ok(t_png),
-            Ok(t_tiff),
-        ) = (
-            get_class(c"NSMutableArray"),
-            get_sel(c"arrayWithCapacity:"),
-            get_sel(c"addObject:"),
-            get_sel(c"availableTypeFromArray:"),
+        let (Ok(sel_data), Ok(t_png), Ok(t_tiff)) = (
             get_sel(c"dataForType:"),
             rust_to_nsstring("public.png"),
             rust_to_nsstring("public.tiff"),
-        )
-        else {
+        ) else {
             return None;
         };
         // SAFETY: Invoked only once inside `performDragOperation:`, never during drag hover.
+        // Try `public.png` first and fall through to `public.tiff` if PNG is absent/empty/oversized.
         unsafe {
-            let types_arr =
-                msg_send!(arr_cls, sel_arr_cap, (2usize, usize) => Option<NonNull<c_void>>)?;
-            msg_send!(types_arr, sel_add_obj, (t_png, NonNull<c_void>) => ());
-            msg_send!(types_arr, sel_add_obj, (t_tiff, NonNull<c_void>) => ());
-            let matched =
-                msg_send!(pb, sel_avail, (types_arr, NonNull<c_void>) => Option<NonNull<c_void>>)?;
-            let matched_name = nsstring_to_rust(matched)?;
-            if matched_name == "public.png" {
-                let data =
-                    msg_send!(pb, sel_data, (t_png, NonNull<c_void>) => Option<NonNull<c_void>>)?;
-                return nsdata_to_vec_bounded(data, DEFAULT_MAX_DROP_FILE_BYTES)
-                    .map(|bytes| (bytes, "png"));
+            if let Some(png_data) =
+                msg_send!(pb, sel_data, (t_png, NonNull<c_void>) => Option<NonNull<c_void>>)
+            {
+                if let Some(bytes) = nsdata_to_vec_bounded(png_data, DEFAULT_MAX_DROP_FILE_BYTES) {
+                    return Some((bytes, "png"));
+                }
             }
-            if matched_name == "public.tiff" {
-                let data =
-                    msg_send!(pb, sel_data, (t_tiff, NonNull<c_void>) => Option<NonNull<c_void>>)?;
-                if let Some(png_bytes) = convert_tiff_nsdata_to_png(data) {
+            if let Some(tiff_data) =
+                msg_send!(pb, sel_data, (t_tiff, NonNull<c_void>) => Option<NonNull<c_void>>)
+            {
+                if let Some(png_bytes) = convert_tiff_nsdata_to_png(tiff_data) {
                     return Some((png_bytes, "png"));
                 }
-                return nsdata_to_vec_bounded(data, DEFAULT_MAX_DROP_FILE_BYTES)
-                    .map(|bytes| (bytes, "tiff"));
+                if let Some(bytes) = nsdata_to_vec_bounded(tiff_data, DEFAULT_MAX_DROP_FILE_BYTES) {
+                    return Some((bytes, "tiff"));
+                }
             }
         }
         None
@@ -3554,6 +3582,7 @@ mod macos_window {
         pb: NonNull<c_void>,
         owo_home: &std::path::Path,
         drop_point: (f64, f64),
+        pre_staged: Vec<String>,
     ) -> bool {
         let (
             Ok(promise_cls),
@@ -3620,6 +3649,15 @@ mod macos_window {
             };
             let op_queue = OwnedObjc::from_owned(q_ptr);
 
+            let batch = Arc::new(PromiseBatch {
+                owo_home: owo_home.to_path_buf(),
+                drop_point,
+                pre_staged,
+                staged: Mutex::new(Vec::with_capacity(count)),
+                promise_dirs: Mutex::new(Vec::with_capacity(count)),
+                dispatched: AtomicBool::new(false),
+            });
+
             let mut dispatched = false;
             for idx in 0..count {
                 let Some(receiver) =
@@ -3631,7 +3669,9 @@ mod macos_window {
                     continue;
                 };
                 let Ok(ns_dir) = rust_to_nsstring(&promise_dir.to_string_lossy()) else {
-                    let _ = cleanup_promise_dir(owo_home, &promise_dir);
+                    if let Err(err) = cleanup_promise_dir(owo_home, &promise_dir) {
+                        eprintln!("owo-mux drop promise cleanup warning: {err}");
+                    }
                     continue;
                 };
                 let Some(dest_url) = msg_send!(
@@ -3640,13 +3680,17 @@ mod macos_window {
                     (ns_dir, NonNull<c_void>),
                     (1i8, i8) => Option<NonNull<c_void>>
                 ) else {
-                    let _ = cleanup_promise_dir(owo_home, &promise_dir);
+                    if let Err(err) = cleanup_promise_dir(owo_home, &promise_dir) {
+                        eprintln!("owo-mux drop promise cleanup warning: {err}");
+                    }
                     continue;
                 };
-                let ctx = Arc::new(PromiseDeliveryContext {
-                    owo_home: owo_home.to_path_buf(),
+                if let Ok(mut dirs) = batch.promise_dirs.lock() {
+                    dirs.push(promise_dir.clone());
+                }
+                let ctx = Arc::new(PromiseReceiverContext {
+                    batch: Arc::clone(&batch),
                     promise_dir,
-                    drop_point,
                 });
                 let mut block = PromiseReaderBlock {
                     isa: std::ptr::addr_of!(_NSConcreteStackBlock),
@@ -3664,10 +3708,12 @@ mod macos_window {
                     (op_queue.as_non_null(), NonNull<c_void>),
                     (std::ptr::addr_of_mut!(block).cast::<c_void>(), *mut c_void) => ()
                 );
-                // Dropping `ctx` here leaves refcount >= 1 if AppKit copied the block via
-                // `promise_block_copy`, or cleanly frees & removes `promise_dir` otherwise.
+                // Dropping `ctx` leaves refcount >= 1 if AppKit copied the block via
+                // `promise_block_copy`; once all receivers finish, `PromiseBatch::drop` flushes
+                // a single space-separated `LocalFiles` payload to the main queue.
                 drop(ctx);
                 dispatched = true;
+                batch.dispatched.store(true, Ordering::Release);
             }
             dispatched
         }
@@ -3748,8 +3794,17 @@ mod macos_window {
         }
     }
 
-    fn resolve_active_drop_owo_home(explicit: Option<&std::path::Path>) -> Option<PathBuf> {
-        resolve_owo_home(explicit).ok()
+    pub(super) fn is_remote_transfer_url(raw: &str) -> bool {
+        raw.lines().map(str::trim).filter(|l| !l.is_empty()).any(|line| {
+            let Some((scheme, rest)) = line.split_once("://") else {
+                return false;
+            };
+            !rest.is_empty()
+                && matches!(
+                    scheme.to_ascii_lowercase().as_str(),
+                    "sftp" | "ssh" | "scp" | "rsync" | "ftp" | "ftps" | "smb" | "afp" | "nfs"
+                )
+        })
     }
 
     fn extract_dragged_payload(
@@ -3760,13 +3815,27 @@ mod macos_window {
         let sel_pb = get_sel(c"draggingPasteboard").ok()?;
         // SAFETY: Main-thread AppKit dragging pasteboard access (called once in `performDragOperation:`).
         let pb = unsafe { msg_send!(sender, sel_pb => Option<NonNull<c_void>>) }?;
+        let resolved_home = resolve_owo_home(owo_home).ok();
 
-        // 1. Prefer `NSFilenamesPboardType` (plain POSIX path strings) and per-item
-        // `public.file-url` strings so regular Desktop/Downloads/workspace drops never resolve
-        // `NSURL` bookmarks or touch the filesystem.
+        // 1. Collect local file paths (`NSFilenamesPboardType`, per-item `public.file-url`, or
+        // `file://` URLs in `public.url`) so all local/transient paths flow through one single
+        // fail-closed staging path.
         let mut local_files = read_pasteboard_filenames(pb);
         if local_files.is_empty() {
             local_files = read_pasteboard_file_urls(pb);
+        }
+        let raw_url = if local_files.is_empty() {
+            read_pasteboard_string(pb, "public.url")
+        } else {
+            None
+        };
+        if local_files.is_empty() {
+            if let Some(ref url_text) = raw_url {
+                let decoded_local = extract_file_url_paths(url_text);
+                if !decoded_local.is_empty() {
+                    local_files = decoded_local;
+                }
+            }
         }
 
         if !local_files.is_empty() {
@@ -3777,37 +3846,55 @@ mod macos_window {
                 return resolve_dropped_payload(local_files, Vec::new(), None)
                     .map(DropResolution::Immediate);
             }
-            if let Some(home) = resolve_active_drop_owo_home(owo_home) {
-                match stage_dropped_paths(
-                    &home,
-                    &local_files,
-                    DropRetentionConfig::default(),
-                    || read_pasteboard_image_bytes(pb),
-                ) {
-                    Ok(staged) if !staged.is_empty() => {
-                        return resolve_dropped_payload(staged, Vec::new(), None)
-                            .map(DropResolution::Immediate);
-                    }
-                    Ok(_) => {
-                        if start_file_promise_delivery(pb, &home, drop_point) {
-                            return Some(DropResolution::PromisedAsync);
-                        }
-                    }
-                    Err(err) => {
-                        eprintln!("owo-mux drop stage warning: {err}");
-                        if start_file_promise_delivery(pb, &home, drop_point) {
-                            return Some(DropResolution::PromisedAsync);
-                        }
+            let Some(ref home) = resolved_home else {
+                eprintln!("owo-mux drop stage warning: unable to resolve OWO_HOME");
+                return None;
+            };
+            let outcome = match stage_dropped_paths(
+                home,
+                &local_files,
+                DropRetentionConfig::default(),
+                || read_pasteboard_image_bytes(pb),
+            ) {
+                Ok(outcome) => outcome,
+                Err(err) => {
+                    eprintln!("owo-mux drop stage warning: {err}");
+                    owo_mux::drop_stage::StageDropOutcome {
+                        paths: Vec::new(),
+                        unresolved_transients: 1,
                     }
                 }
+            };
+            if outcome.unresolved_transients == 0 && !outcome.paths.is_empty() {
+                return resolve_dropped_payload(outcome.paths, Vec::new(), None)
+                    .map(DropResolution::Immediate);
+            }
+            if outcome.unresolved_transients > 0
+                && start_file_promise_delivery(pb, home, drop_point, outcome.paths.clone())
+            {
+                return Some(DropResolution::PromisedAsync);
+            }
+            if !outcome.paths.is_empty() {
+                return resolve_dropped_payload(outcome.paths, Vec::new(), None)
+                    .map(DropResolution::Immediate);
             }
             return None;
         }
 
-        // 2. Stage pasteboard `public.png` / `public.tiff` image bytes when no local paths exist.
+        // 2. Preserve remote file-transfer URLs (`sftp://`, `ssh://`, etc. from Transmit/Cyberduck/
+        // ForkLift) ahead of generic `NSFilePromiseReceiver` so remote URL drags never hijack into
+        // unexpected downloads.
+        if let Some(ref url_text) = raw_url {
+            if is_remote_transfer_url(url_text) {
+                return resolve_dropped_payload(Vec::new(), vec![url_text.clone()], None)
+                    .map(DropResolution::Immediate);
+            }
+        }
+
+        // 3. Stage pasteboard `public.png` / `public.tiff` image bytes when no local paths exist.
         if let Some((bytes, ext)) = read_pasteboard_image_bytes(pb) {
-            if let Some(home) = resolve_active_drop_owo_home(owo_home) {
-                match stage_image_bytes(&home, &bytes, ext, DropRetentionConfig::default()) {
+            if let Some(ref home) = resolved_home {
+                match stage_image_bytes(home, &bytes, ext, DropRetentionConfig::default()) {
                     Ok(staged) => {
                         return resolve_dropped_payload(
                             vec![staged.to_string_lossy().into_owned()],
@@ -3823,40 +3910,20 @@ mod macos_window {
             }
         }
 
-        // 3. Fulfill `NSFilePromiseReceiver` asynchronously on a background `NSOperationQueue`.
-        if let Some(home) = resolve_active_drop_owo_home(owo_home) {
-            if start_file_promise_delivery(pb, &home, drop_point) {
+        // 4. Fulfill `NSFilePromiseReceiver` asynchronously on a background `NSOperationQueue`.
+        if let Some(ref home) = resolved_home {
+            if start_file_promise_delivery(pb, home, drop_point, Vec::new()) {
                 return Some(DropResolution::PromisedAsync);
             }
         }
 
-        // 4. Remote URLs (`public.url`) and plain text (`public.utf8-plain-text`).
+        // 5. Remaining URLs (`https://`, etc.) and plain text (`public.utf8-plain-text`).
         let mut remote_urls = Vec::new();
-        if let Some(url_text) = read_pasteboard_string(pb, "public.url") {
-            let decoded_local = extract_file_url_paths(&url_text);
-            if !decoded_local.is_empty()
-                && decoded_local
-                    .iter()
-                    .any(|p| is_transient_screenshot_path(std::path::Path::new(p)))
-            {
-                if let Some(home) = resolve_active_drop_owo_home(owo_home) {
-                    if let Ok(staged) = stage_dropped_paths(
-                        &home,
-                        &decoded_local,
-                        DropRetentionConfig::default(),
-                        || read_pasteboard_image_bytes(pb),
-                    ) {
-                        if !staged.is_empty() {
-                            return resolve_dropped_payload(staged, Vec::new(), None)
-                                .map(DropResolution::Immediate);
-                        }
-                    }
-                }
-            } else if !url_text.trim().is_empty() {
+        if let Some(url_text) = raw_url {
+            if !url_text.trim().is_empty() {
                 remote_urls.push(url_text);
             }
         }
-
         let plain_text = if remote_urls.is_empty() {
             read_pasteboard_string(pb, "public.utf8-plain-text")
         } else {
@@ -4978,34 +5045,63 @@ mod macos_window {
     #[cfg(test)]
     pub(super) fn verify_promise_block_copy_and_dispose(owo_home: &std::path::Path) -> Result<bool, RenderError> {
         let _pool = AutoreleasePool::push();
-        let promise_dir = prepare_promise_dir(owo_home)?;
-        assert!(promise_dir.is_dir());
-        let ctx = Arc::new(PromiseDeliveryContext {
+        let promise_dir_1 = prepare_promise_dir(owo_home)?;
+        let promise_dir_2 = prepare_promise_dir(owo_home)?;
+        assert!(promise_dir_1.is_dir() && promise_dir_2.is_dir());
+        let batch = Arc::new(PromiseBatch {
             owo_home: owo_home.to_path_buf(),
-            promise_dir: promise_dir.clone(),
             drop_point: (100.0, 100.0),
+            pre_staged: Vec::new(),
+            staged: Mutex::new(Vec::new()),
+            promise_dirs: Mutex::new(vec![promise_dir_1.clone(), promise_dir_2.clone()]),
+            dispatched: AtomicBool::new(true),
         });
-        let block = PromiseReaderBlock {
+        let ctx1 = Arc::new(PromiseReceiverContext {
+            batch: Arc::clone(&batch),
+            promise_dir: promise_dir_1.clone(),
+        });
+        let ctx2 = Arc::new(PromiseReceiverContext {
+            batch: Arc::clone(&batch),
+            promise_dir: promise_dir_2.clone(),
+        });
+        drop(batch);
+        let blk1 = PromiseReaderBlock {
             isa: std::ptr::addr_of!(_NSConcreteStackBlock),
             flags: BLOCK_HAS_COPY_DISPOSE,
             reserved: 0,
             invoke: promise_block_invoke,
             descriptor: std::ptr::addr_of!(PROMISE_BLOCK_DESCRIPTOR),
-            ctx: Arc::as_ptr(&ctx),
+            ctx: Arc::as_ptr(&ctx1),
         };
-        // SAFETY: Copies stack block to heap via Objective-C Blocks runtime (`copy_helper` increments
-        // `Arc`), drops stack `ctx`, invokes with error=nil/url=nil (no-op), and releases heap block
-        // (`dispose_helper` drops last `Arc`, cleaning up `promise_dir`).
+        let blk2 = PromiseReaderBlock {
+            isa: std::ptr::addr_of!(_NSConcreteStackBlock),
+            flags: BLOCK_HAS_COPY_DISPOSE,
+            reserved: 0,
+            invoke: promise_block_invoke,
+            descriptor: std::ptr::addr_of!(PROMISE_BLOCK_DESCRIPTOR),
+            ctx: Arc::as_ptr(&ctx2),
+        };
+        // SAFETY: Copies both stack blocks to heap via Objective-C Blocks runtime, drops stack
+        // `Arc`s, invokes with nil args, and releases both blocks so `PromiseBatch::drop` cleans
+        // up both promise directories only after the final receiver finishes.
         unsafe {
-            let heap_blk = _Block_copy(std::ptr::addr_of!(block).cast());
-            assert!(!heap_blk.is_null());
-            assert_eq!(Arc::strong_count(&ctx), 2);
-            drop(ctx);
-            assert!(promise_dir.is_dir());
-            promise_block_invoke(heap_blk, None, None);
-            _Block_release(heap_blk);
+            let heap1 = _Block_copy(std::ptr::addr_of!(blk1).cast());
+            let heap2 = _Block_copy(std::ptr::addr_of!(blk2).cast());
+            assert!(!heap1.is_null() && !heap2.is_null());
+            assert_eq!(Arc::strong_count(&ctx1), 2);
+            assert_eq!(Arc::strong_count(&ctx2), 2);
+            drop(ctx1);
+            drop(ctx2);
+            promise_block_invoke(heap1, None, None);
+            _Block_release(heap1);
+            assert!(
+                promise_dir_1.is_dir() && promise_dir_2.is_dir(),
+                "batch cleanup must wait until final promise block disposes"
+            );
+            promise_block_invoke(heap2, None, None);
+            _Block_release(heap2);
         }
-        Ok(!promise_dir.exists())
+        Ok(!promise_dir_1.exists() && !promise_dir_2.exists())
     }
 
     #[cfg(test)]
@@ -6531,6 +6627,10 @@ mod tests {
             Some(true),
             "NSBitmapImageRep TIFF->PNG conversion must produce valid PNG bytes"
         );
+        assert!(macos_window::is_remote_transfer_url("sftp://deploy@prod/var/log/a.log"));
+        assert!(macos_window::is_remote_transfer_url("SSH://dev@box/srv/repo"));
+        assert!(!macos_window::is_remote_transfer_url("https://example.com/img.png"));
+        assert!(!macos_window::is_remote_transfer_url("file:///tmp/a.png"));
         assert_eq!(
             macos_window::view_class_registers_ime_and_mouse_selectors().ok(),
             Some(true),
