@@ -17,12 +17,16 @@
     {
       "service": "auth",
       "source": "core",
-      "human": "Account picker, workspace tickets, ⌘R and profile commands",
-      "observable": "Selected account, sessions, cached tickets, quotas, probe results and helper invocation count",
+      "human": "Account picker, workspace tickets, ⌘R, profile commands, and macOS TCC permissions registry, DR audit, and guided setup",
+      "observable": "Selected account, sessions, cached tickets, quotas, probe results, helper invocation count, host_permissions rows, DR audit verdict, guided System Settings URL, and auth:permissions.local StateTable projection",
       "actions": [
         "auth.list",
         "auth.login",
         "auth.logout",
+        "auth.perm_audit",
+        "auth.perm_guide",
+        "auth.perm_list",
+        "auth.perm_report",
         "auth.probe",
         "auth.probe_report",
         "auth.profile_upsert",

@@ -30,6 +30,14 @@ use crate::model::{
     HandoffRecord, HandoffStatus, ProfileRecord, ProfileStatus, SessionRecord, SwitchResult,
     SwitchStatus, TunnelRecord, TunnelState, AUTH_SERVICE_ID,
 };
+use crate::permissions::{
+    build_permission_guide, discover_owo_app_bundles, record_has_unstable_dr, validate_bundle_id,
+    validate_bundle_path, validate_permission_id, validate_team_id, BundleAuditEntry,
+    BundleAuditor, HostPermissionItem, HostPermissionRecord, MacOsSecurityAuditor, PermAuditRequest,
+    PermAuditResult, PermGuideRequest, PermGuideResult, PermListRequest, PermListResult,
+    PermReportRequest, PermReportResult, TccStatus, MAX_PERM_AUDIT_BUNDLES,
+    PERMISSIONS_REGISTRY_SCHEMA_VERSION, STATE_KEY_PERMISSIONS_LOCAL,
+};
 use crate::probe::ProbeObservation;
 use crate::store::{now_unix_ms, AuthStore, UpsertProfileInput};
 use crate::workspace::{
@@ -42,6 +50,10 @@ const MAX_STATE_PENDING_HANDOFFS: usize = 16;
 
 /// Hard cap on host names embedded in the `fleet` `StateTable` payload (`<= 4_096` B).
 const MAX_STATE_FLEET_HOSTS: usize = 32;
+
+/// Soft cap on permission rows embedded in `permissions.local` `StateTable` payload;
+/// dynamically tightened to guarantee `<= owo_ctl::MAX_STATE_PAYLOAD_BYTES` (`4_096` B).
+const MAX_STATE_PERMISSION_ITEMS: usize = 24;
 
 /// Metadata-only profile summary returned by `auth.list` (never contains raw credentials).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -545,6 +557,7 @@ pub struct AuthService<K: KeychainBackend> {
     probe_runner: Option<Box<dyn ProbeRunner>>,
     switch_executor: Option<Box<dyn SwitchExecutor>>,
     handoff_dispatcher: Option<Box<dyn HandoffDispatcher>>,
+    bundle_auditor: Option<Box<dyn BundleAuditor>>,
     handoff_grace_timeout: Duration,
     handoff_scratch_dir: Option<PathBuf>,
     last_handoff_summary: Option<LastHandoffSummary>,
@@ -565,6 +578,7 @@ impl<K: KeychainBackend> AuthService<K> {
             probe_runner: None,
             switch_executor: None,
             handoff_dispatcher: None,
+            bundle_auditor: None,
             handoff_grace_timeout: DEFAULT_HANDOFF_GRACE_TIMEOUT,
             handoff_scratch_dir: None,
             last_handoff_summary: None,
@@ -625,6 +639,12 @@ impl<K: KeychainBackend> AuthService<K> {
     /// Production `owo-authd --serve` installs [`SystemSwitchExecutor`]; tests can inject a mock.
     pub fn set_switch_executor(&mut self, executor: Box<dyn SwitchExecutor>) {
         self.switch_executor = Some(executor);
+    }
+
+    /// Installs a custom [`BundleAuditor`] invoked by `auth.perm_audit` (replaces the default
+    /// local macOS `Security.framework` FFI [`MacOsSecurityAuditor`]).
+    pub fn set_bundle_auditor(&mut self, auditor: Box<dyn BundleAuditor>) {
+        self.bundle_auditor = Some(auditor);
     }
 
     /// Installs a [`HandoffDispatcher`] invoked for Tier 2/3 `auth.switch` (auto-confirm) and
@@ -1803,6 +1823,237 @@ impl<K: KeychainBackend> AuthService<K> {
         self.store.remove_session(host_id, session_id)
     }
 
+    /// Lists recorded macOS TCC permissions and DR audit results (`auth.perm_list`, read-only).
+    pub fn perm_list(&self, req: &PermListRequest) -> Result<PermListResult, AuthError> {
+        let host_id = validate_query_host_id(req.host_id.as_deref())?;
+        if let Some(ref bid) = req.bundle_id {
+            validate_bundle_id(bid)?;
+        }
+        let rows = self
+            .store
+            .list_host_permissions(&host_id, req.bundle_id.as_deref())?;
+        let missing_count = rows
+            .iter()
+            .filter(|r| r.status != TccStatus::Granted)
+            .count();
+        let unstable_dr_bundles: BTreeSet<&str> = rows
+            .iter()
+            .filter(|r| record_has_unstable_dr(r))
+            .map(|r| r.bundle_id.as_str())
+            .collect();
+        let unstable_dr_count = unstable_dr_bundles.len();
+        let items = rows
+            .into_iter()
+            .map(HostPermissionItem::from_record)
+            .collect();
+        Ok(PermListResult {
+            schema_version: PERMISSIONS_REGISTRY_SCHEMA_VERSION,
+            host_id,
+            items,
+            missing_count,
+            unstable_dr_count,
+        })
+    }
+
+    /// Records live non-prompting TCC probe results self-reported by an `.app` bundle (`auth.perm_report`).
+    pub fn perm_report(&mut self, req: PermReportRequest) -> Result<PermReportResult, AuthError> {
+        let (raw_host, bundle_id, entries) = req.into_entries()?;
+        let host_id = validate_concrete_host_id(raw_host.as_deref())?;
+        let updated = self
+            .store
+            .upsert_host_permissions_batch(&host_id, &bundle_id, &entries)?;
+        let items: Vec<HostPermissionItem> = updated
+            .into_iter()
+            .map(HostPermissionItem::from_record)
+            .collect();
+        Ok(PermReportResult {
+            host_id,
+            bundle_id,
+            reported_count: items.len(),
+            items,
+        })
+    }
+
+    /// Runs a local in-process `Security.framework` DR stability audit over installed or
+    /// explicitly supplied `.app` bundles and persists results into `host_permissions` (`auth.perm_audit`).
+    pub fn perm_audit(&mut self, req: &PermAuditRequest) -> Result<PermAuditResult, AuthError> {
+        let host_id = validate_concrete_host_id(req.host_id.as_deref())?;
+        if host_id != RESERVED_HOST_LOCAL {
+            return Err(AuthError::InvalidParams(format!(
+                "auth.perm_audit only runs locally on host_id '{RESERVED_HOST_LOCAL}' (got '{host_id}')"
+            )));
+        }
+
+        let expected_team_id = match req.expected_team_id.as_deref() {
+            Some(team) => {
+                validate_team_id(team)?;
+                Some(team.to_owned())
+            }
+            None => std::env::var("OWO_TEAM_ID")
+                .ok()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty()),
+        };
+        if let Some(ref team) = expected_team_id {
+            validate_team_id(team)?;
+        }
+
+        let paths: Vec<PathBuf> = match req.bundle_paths.as_deref() {
+            Some(raw_paths) => {
+                if raw_paths.is_empty() || raw_paths.len() > MAX_PERM_AUDIT_BUNDLES {
+                    return Err(AuthError::InvalidParams(format!(
+                        "bundle_paths must contain 1..={MAX_PERM_AUDIT_BUNDLES} paths"
+                    )));
+                }
+                let mut seen = BTreeSet::new();
+                let mut validated = Vec::with_capacity(raw_paths.len());
+                for raw in raw_paths {
+                    let path = validate_bundle_path(raw)?;
+                    if seen.insert(path.clone()) {
+                        validated.push(path);
+                    }
+                }
+                validated
+            }
+            None => discover_owo_app_bundles()?,
+        };
+
+        let default_auditor = MacOsSecurityAuditor;
+        let auditor: &dyn BundleAuditor = self
+            .bundle_auditor
+            .as_deref()
+            .unwrap_or(&default_auditor);
+
+        let mut bundles: Vec<BundleAuditEntry> = Vec::with_capacity(paths.len());
+        let mut items: Vec<HostPermissionItem> = Vec::new();
+        for path in &paths {
+            let entry = auditor.audit_bundle(path, expected_team_id.as_deref())?;
+            let persisted = self.store.apply_bundle_dr_audit(
+                &host_id,
+                &entry.bundle_id,
+                entry.dr_stable,
+                &entry.dr_fingerprint,
+            )?;
+            items.extend(persisted.into_iter().map(HostPermissionItem::from_record));
+            bundles.push(entry);
+        }
+
+        let stable_count = bundles.iter().filter(|b| b.dr_stable).count();
+        let unstable_count = bundles.len().saturating_sub(stable_count);
+        Ok(PermAuditResult {
+            host_id,
+            audited_count: bundles.len(),
+            stable_count,
+            unstable_count,
+            bundles,
+            items,
+        })
+    }
+
+    /// Returns a display-blind plain-English approval walkthrough + verified System Settings
+    /// deep link for `(bundle_id, permission)` (`auth.perm_guide`, read-only).
+    pub fn perm_guide(&self, req: &PermGuideRequest) -> Result<PermGuideResult, AuthError> {
+        let host_id = validate_concrete_host_id(req.host_id.as_deref())?;
+        validate_bundle_id(&req.bundle_id)?;
+        let _ = validate_permission_id(&req.permission, true)?;
+        let existing =
+            self.store
+                .get_host_permission(&host_id, &req.bundle_id, &req.permission)?;
+        let (current_status, dr_stable) = match existing {
+            Some(rec) => {
+                let stable = if rec.dr_fingerprint.is_some()
+                    || rec.permission == crate::permissions::CODE_SIGNING_PERMISSION_ID
+                {
+                    Some(rec.dr_stable)
+                } else {
+                    None
+                };
+                (rec.status, stable)
+            }
+            None => (TccStatus::Unknown, None),
+        };
+        build_permission_guide(&req.bundle_id, &req.permission, current_status, dr_stable)
+    }
+
+    fn build_permissions_state_publication(&self) -> Result<StatePublishParams, AuthError> {
+        let mut rows = self
+            .store
+            .list_host_permissions(RESERVED_HOST_LOCAL, None)?;
+        let items_total = rows.len();
+        let missing_count = rows
+            .iter()
+            .filter(|r| r.status != TccStatus::Granted)
+            .count();
+        let unstable_dr_bundles: BTreeSet<&str> = rows
+            .iter()
+            .filter(|r| record_has_unstable_dr(r))
+            .map(|r| r.bundle_id.as_str())
+            .collect();
+        let unstable_dr_count = unstable_dr_bundles.len();
+
+        let summary_state = if rows.is_empty() {
+            SummaryState::Idle
+        } else if missing_count > 0 || unstable_dr_count > 0 {
+            SummaryState::Alert
+        } else {
+            SummaryState::Happy
+        };
+
+        // Prioritize alert/missing/unstable entries so truncation never hides actionable problems.
+        rows.sort_by(|a, b| {
+            let a_alert = a.status != TccStatus::Granted || record_has_unstable_dr(a);
+            let b_alert = b.status != TccStatus::Granted || record_has_unstable_dr(b);
+            b_alert
+                .cmp(&a_alert)
+                .then_with(|| a.bundle_id.cmp(&b.bundle_id))
+                .then_with(|| a.permission.cmp(&b.permission))
+        });
+
+        let mut compact_items: Vec<Value> = rows
+            .iter()
+            .take(MAX_STATE_PERMISSION_ITEMS)
+            .map(compact_permission_state_item)
+            .collect();
+        let mut truncated = items_total > compact_items.len();
+
+        loop {
+            let mut payload = Map::new();
+            payload.insert(
+                "schema_version".to_owned(),
+                Value::from(PERMISSIONS_REGISTRY_SCHEMA_VERSION),
+            );
+            payload.insert(
+                "host_id".to_owned(),
+                Value::String(RESERVED_HOST_LOCAL.to_owned()),
+            );
+            payload.insert("items".to_owned(), Value::Array(compact_items.clone()));
+            payload.insert("items_total".to_owned(), Value::from(items_total as u64));
+            payload.insert("items_truncated".to_owned(), Value::Bool(truncated));
+            payload.insert(
+                "missing_count".to_owned(),
+                Value::from(missing_count as u64),
+            );
+            payload.insert(
+                "unstable_dr_count".to_owned(),
+                Value::from(unstable_dr_count as u64),
+            );
+
+            let params = StatePublishParams {
+                service_id: AUTH_SERVICE_ID.to_owned(),
+                key: STATE_KEY_PERMISSIONS_LOCAL.to_owned(),
+                summary_state: Some(summary_state),
+                payload,
+                host_id: Some(RESERVED_HOST_LOCAL.to_owned()),
+            };
+            if params.validate().is_ok() || compact_items.is_empty() {
+                params.validate()?;
+                return Ok(params);
+            }
+            compact_items.pop();
+            truncated = true;
+        }
+    }
+
     /// Builds bounded, immutable read-only `StateTable` projections (`<= 4 KiB` each) under
     /// Functional State Ownership (`service_id = "auth"`), strictly metadata-only and scoped
     /// per `host_id`. Never spawns Keychain subprocesses during state projection.
@@ -1983,6 +2234,8 @@ impl<K: KeychainBackend> AuthService<K> {
         fleet_params.validate()?;
         publications.insert(0, fleet_params);
 
+        publications.push(self.build_permissions_state_publication()?);
+
         if !self.provider_quotas.is_empty() {
             let mut providers_obj = Map::new();
             let mut max_5h: Option<u8> = None;
@@ -2153,6 +2406,27 @@ impl<K: KeychainBackend> AuthService<K> {
                 self.set_provider_quota(reading.clone());
                 Ok((to_json_map(&reading)?, true))
             }
+            "perm_list" => {
+                let args: PermListRequest = parse_args(arguments, normalized)?;
+                let res = self.perm_list(&args)?;
+                Ok((to_json_map(&res)?, false))
+            }
+            "perm_report" => {
+                let args: PermReportRequest = parse_args(arguments, normalized)?;
+                let res = self.perm_report(args)?;
+                Ok((to_json_map(&res)?, true))
+            }
+            "perm_audit" => {
+                let args: PermAuditRequest = parse_args(arguments, normalized)?;
+                let res = self.perm_audit(&args)?;
+                let mutated = res.audited_count > 0;
+                Ok((to_json_map(&res)?, mutated))
+            }
+            "perm_guide" => {
+                let args: PermGuideRequest = parse_args(arguments, normalized)?;
+                let res = self.perm_guide(&args)?;
+                Ok((to_json_map(&res)?, false))
+            }
             other => Err(AuthError::InvalidParams(format!(
                 "unknown auth action '{other}'"
             ))),
@@ -2212,12 +2486,152 @@ fn workspace_command(start: bool) -> CommandSpec {
     command
 }
 
+fn perm_list_command() -> CommandSpec {
+    let mut command = cmd_spec(
+        "auth.perm_list",
+        "List per-bundle macOS TCC permission status, Designated Requirement (DR) stability, and missing grants",
+        RiskTier::ReadOnly,
+        false,
+        true,
+    );
+    command.input_schema.insert(
+        "properties".into(),
+        json!({
+            "host_id": { "type": "string", "description": "Host scope ('local', 'all', or concrete host_id)" },
+            "bundle_id": { "type": "string", "description": "Optional reverse-DNS bundle identifier filter (e.g. 'dev.owo.mux')" }
+        }),
+    );
+    command
+        .input_schema
+        .insert("additionalProperties".into(), Value::Bool(false));
+    command
+}
+
+fn perm_report_command() -> CommandSpec {
+    let mut command = cmd_spec(
+        "auth.perm_report",
+        "Record live non-prompting macOS TCC probe results self-reported by an OwO .app bundle",
+        RiskTier::Write,
+        false,
+        true,
+    );
+    command.input_schema.insert(
+        "properties".into(),
+        json!({
+            "host_id": { "type": "string", "description": "Concrete host_id (defaults to 'local')" },
+            "bundle_id": { "type": "string", "description": "Reverse-DNS bundle identifier (e.g. 'dev.owo.speak')" },
+            "permission": { "type": "string", "description": "Single canonical TCC permission slug (alternative to permissions[])" },
+            "status": { "type": "string", "enum": ["granted", "denied", "not_determined", "restricted", "unknown"] },
+            "permissions": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "permission": { "type": "string" },
+                        "status": { "type": "string", "enum": ["granted", "denied", "not_determined", "restricted", "unknown"] }
+                    },
+                    "required": ["permission", "status"],
+                    "additionalProperties": false
+                }
+            }
+        }),
+    );
+    command
+        .input_schema
+        .insert("required".into(), json!(["bundle_id"]));
+    command
+        .input_schema
+        .insert("additionalProperties".into(), Value::Bool(false));
+    command
+}
+
+fn perm_audit_command() -> CommandSpec {
+    let mut command = cmd_spec(
+        "auth.perm_audit",
+        "Audit installed OwO .app bundle code signatures and Designated Requirements offline via Security.framework",
+        RiskTier::Write,
+        false,
+        true,
+    );
+    command.input_schema.insert(
+        "properties".into(),
+        json!({
+            "host_id": { "type": "string", "description": "Must be 'local' (local Security.framework inspection)" },
+            "bundle_paths": {
+                "type": "array",
+                "items": { "type": "string" },
+                "description": "Optional explicit absolute .app bundle paths to audit"
+            },
+            "expected_team_id": { "type": "string", "description": "Optional expected Apple Team ID (subject.OU)" }
+        }),
+    );
+    command
+        .input_schema
+        .insert("additionalProperties".into(), Value::Bool(false));
+    command
+}
+
+fn perm_guide_command() -> CommandSpec {
+    let mut command = cmd_spec(
+        "auth.perm_guide",
+        "Return plain-English walkthrough steps and verified macOS System Settings deep link for a bundle permission (display-blind)",
+        RiskTier::ReadOnly,
+        false,
+        true,
+    );
+    command.input_schema.insert(
+        "properties".into(),
+        json!({
+            "host_id": { "type": "string", "description": "Concrete host_id (defaults to 'local')" },
+            "bundle_id": { "type": "string", "description": "Reverse-DNS bundle identifier (e.g. 'dev.owo.mux')" },
+            "permission": { "type": "string", "description": "Canonical macOS permission slug" }
+        }),
+    );
+    command
+        .input_schema
+        .insert("required".into(), json!(["bundle_id", "permission"]));
+    command
+        .input_schema
+        .insert("additionalProperties".into(), Value::Bool(false));
+    command
+}
+
+fn compact_permission_state_item(rec: &HostPermissionRecord) -> Value {
+    let mut obj = Map::new();
+    obj.insert("bundle_id".to_owned(), Value::String(rec.bundle_id.clone()));
+    obj.insert("id".to_owned(), Value::String(rec.permission.clone()));
+    obj.insert(
+        "status".to_owned(),
+        Value::String(rec.status.as_str().to_owned()),
+    );
+    obj.insert("dr_stable".to_owned(), Value::Bool(rec.dr_stable));
+    if let Some(ref fp) = rec.dr_fingerprint {
+        let mut end = fp.len().min(40);
+        while end > 0 && !fp.is_char_boundary(end) {
+            end -= 1;
+        }
+        obj.insert(
+            "dr_fingerprint".to_owned(),
+            Value::String(fp[..end].to_owned()),
+        );
+    }
+    obj.insert(
+        "updated_at_unix_ms".to_owned(),
+        Value::from(rec.updated_at_unix_ms),
+    );
+    Value::Object(obj)
+}
+
 /// Builds the canonical [`AbilityManifest`] advertised by `owo-authd` under `service_id = "auth"`.
 pub fn auth_ability_manifest() -> Result<AbilityManifest, AuthError> {
     let manifest = AbilityManifest {
         commands: vec![
             workspace_command(false),
             workspace_command(true),
+            perm_list_command(),
+            perm_report_command(),
+            perm_audit_command(),
+            perm_guide_command(),
             cmd_spec(
                 "auth.list",
                 "List enabled fleet auth profiles, tunnel states, and pending handoffs scoped by host_id",

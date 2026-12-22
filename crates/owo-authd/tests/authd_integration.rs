@@ -203,11 +203,11 @@ fn sqlite_store_enforces_0600_wal_pre_migration_backup_and_downgrade_refusal(
     let tmp = TempDir::new()?;
     let db_path = tmp.path().join("products").join("authd").join("authd.db");
 
-    // 1. Open genesis v1 DB and check 0700 parent, 0600 DB, header version, and .lkg.
+    // 1. Open genesis v2 DB and check 0700 parent, 0600 DB, header version, and .lkg.
     let (mut store, outcome) = AuthStore::open(&db_path)?;
     assert_eq!(outcome.previous_version, 0);
-    assert_eq!(outcome.current_version, 1);
-    assert_eq!(outcome.applied_versions, vec![1]);
+    assert_eq!(outcome.current_version, 2);
+    assert_eq!(outcome.applied_versions, vec![1, 2]);
     assert!(outcome.pre_migration_backup.is_none());
     assert_eq!(outcome.lkg_path, Some(lkg_path(&db_path)));
 
@@ -218,7 +218,7 @@ fn sqlite_store_enforces_0600_wal_pre_migration_backup_and_downgrade_refusal(
     assert_eq!(parent_mode, 0o700);
     let db_mode = fs::metadata(&db_path)?.permissions().mode() & 0o777;
     assert_eq!(db_mode, 0o600);
-    assert_eq!(read_sqlite_header_user_version(&db_path)?, 1);
+    assert_eq!(read_sqlite_header_user_version(&db_path)?, 2);
 
     let (journal_mode, fullfsync, synchronous) = store.durability_pragmas()?;
     assert!(journal_mode.eq_ignore_ascii_case("wal"));
@@ -231,9 +231,9 @@ fn sqlite_store_enforces_0600_wal_pre_migration_backup_and_downgrade_refusal(
         .join(owo_authd::DB_VERSIONS_FILENAME);
     let versions_raw = fs::read_to_string(&versions_path)?;
     assert!(versions_raw.contains("\"authd.db\""));
-    assert!(versions_raw.contains("\"user_version\": 1"));
+    assert!(versions_raw.contains("\"user_version\": 2"));
 
-    // Insert a metadata row before upgrading to v2.
+    // Insert a metadata row before upgrading to v3.
     store.upsert_profile(&UpsertProfileInput {
         host_id: "local".to_owned(),
         provider: AuthProvider::Gh,
@@ -247,26 +247,27 @@ fn sqlite_store_enforces_0600_wal_pre_migration_backup_and_downgrade_refusal(
     })?;
     drop(store);
 
-    // 2. Forward migration v1 -> v2 must create atomic 0600 VACUUM INTO .pre-v2.bak.
+    // 2. Forward migration v2 -> v3 must create atomic 0600 VACUUM INTO .pre-v3.bak.
     let v1 = authd_db_migrations()[0];
-    let v2 = Migration {
-        version: 2,
+    let v2 = authd_db_migrations()[1];
+    let v3 = Migration {
+        version: 3,
         name: "add_audit_note_column",
         sql: "ALTER TABLE auth_profiles ADD COLUMN audit_note TEXT;",
     };
-    let (store_v2, outcome_v2) = AuthStore::open_with_migrations(&db_path, &[v1, v2])?;
-    assert_eq!(outcome_v2.previous_version, 1);
-    assert_eq!(outcome_v2.current_version, 2);
-    assert_eq!(outcome_v2.applied_versions, vec![2]);
-    let bak = pre_migration_backup_path(&db_path, 2);
-    assert_eq!(outcome_v2.pre_migration_backup, Some(bak.clone()));
+    let (store_v3, outcome_v3) = AuthStore::open_with_migrations(&db_path, &[v1, v2, v3])?;
+    assert_eq!(outcome_v3.previous_version, 2);
+    assert_eq!(outcome_v3.current_version, 3);
+    assert_eq!(outcome_v3.applied_versions, vec![3]);
+    let bak = pre_migration_backup_path(&db_path, 3);
+    assert_eq!(outcome_v3.pre_migration_backup, Some(bak.clone()));
     assert!(bak.exists());
     assert_eq!(fs::metadata(&bak)?.permissions().mode() & 0o777, 0o600);
-    assert_eq!(read_sqlite_header_user_version(&bak)?, 1);
-    assert_eq!(read_sqlite_header_user_version(&db_path)?, 2);
-    drop(store_v2);
+    assert_eq!(read_sqlite_header_user_version(&bak)?, 2);
+    assert_eq!(read_sqlite_header_user_version(&db_path)?, 3);
+    drop(store_v3);
 
-    // 3. Reopening v2 DB with v1 binary must fail closed (SchemaDowngrade).
+    // 3. Reopening v3 DB with v2 binary must fail closed (SchemaDowngrade).
     let downgrade_err = match AuthStore::open(&db_path) {
         Ok(_) => return Err("expected SchemaDowngrade error".into()),
         Err(err) => err,
@@ -3324,5 +3325,220 @@ fn issue_335_tier2_tier3_handoff_delivers_keychain_env_cleans_stale_files_and_su
     assert!(!db_bytes
         .windows(fixture_val.len())
         .any(|w| w == fixture_val.as_bytes()));
+    Ok(())
+}
+
+#[test]
+fn authd_db_v1_to_v2_migration_preserves_rows_and_creates_pre_v2_backup(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let tmp = TempDir::new()?;
+    let db_path = tmp.path().join("products").join("authd").join("authd.db");
+
+    // 1. Seed a real v1 authd.db with existing profile metadata.
+    let v1_only = &authd_db_migrations()[..1];
+    let (mut store_v1, out_v1) = AuthStore::open_with_migrations(&db_path, v1_only)?;
+    assert_eq!(out_v1.current_version, 1);
+    store_v1.upsert_profile(&UpsertProfileInput {
+        host_id: "local".to_owned(),
+        provider: AuthProvider::Gh,
+        profile: "existing".to_owned(),
+        account_label: "octocat".to_owned(),
+        status: ProfileStatus::Fresh,
+        expires_at_unix_ms: None,
+        config_dir: None,
+        keychain_ref: None,
+        set_active: true,
+    })?;
+    drop(store_v1);
+
+    // 2. Open with current v2 binary -> triggers CHARTER §10.3 pre-v2 VACUUM INTO backup.
+    let (mut store_v2, out_v2) = AuthStore::open(&db_path)?;
+    assert_eq!(out_v2.previous_version, 1);
+    assert_eq!(out_v2.current_version, 2);
+    assert_eq!(out_v2.applied_versions, vec![2]);
+    let bak = pre_migration_backup_path(&db_path, 2);
+    assert_eq!(out_v2.pre_migration_backup, Some(bak.clone()));
+    assert!(bak.exists());
+    assert_eq!(fs::metadata(&bak)?.permissions().mode() & 0o777, 0o600);
+    assert_eq!(read_sqlite_header_user_version(&bak)?, 1);
+    assert_eq!(read_sqlite_header_user_version(&db_path)?, 2);
+
+    let versions_path = db_path
+        .parent()
+        .ok_or("missing parent")?
+        .join(owo_authd::DB_VERSIONS_FILENAME);
+    let versions_raw = fs::read_to_string(&versions_path)?;
+    assert!(versions_raw.contains("\"user_version\": 2"));
+    assert!(versions_raw.contains("authd.db.pre-v2.bak"));
+
+    // 3. Existing v1 rows are preserved and new host_permissions table works immediately.
+    let profiles = store_v2.list_profiles("local")?;
+    assert_eq!(profiles.len(), 1);
+    assert_eq!(profiles[0].profile, "existing");
+
+    let perms = store_v2.upsert_host_permissions_batch(
+        "local",
+        "dev.owo.mux",
+        &[owo_authd::PermReportEntry {
+            permission: "accessibility".to_owned(),
+            status: owo_authd::TccStatus::Granted,
+        }],
+    )?;
+    assert_eq!(perms.len(), 1);
+    assert_eq!(perms[0].status, owo_authd::TccStatus::Granted);
+    Ok(())
+}
+
+#[test]
+fn perm_audit_security_framework_detects_adhoc_tampered_and_team_dr(
+) -> Result<(), Box<dyn std::error::Error>> {
+    use owo_authd::{
+        evaluate_dr_stability, BundleSigningInspection, PermAuditRequest, PermGuideRequest,
+        PermListRequest, PermReportEntry, PermReportRequest, TccStatus,
+        STATE_KEY_PERMISSIONS_LOCAL,
+    };
+
+    let tmp = TempDir::new()?;
+    let db_path = tmp.path().join("authd.db");
+    let (store, _) = AuthStore::open(&db_path)?;
+    let mut svc = AuthService::new(store, MemoryKeychainBackend::new(), AuthConfig::default());
+
+    // Build a real ad-hoc signed .app bundle on macOS and audit via in-process Security.framework FFI.
+    let app_dir = tmp.path().join("OwO Mux.app");
+    let macos_dir = app_dir.join("Contents").join("MacOS");
+    fs::create_dir_all(&macos_dir)?;
+    fs::write(
+        app_dir.join("Contents").join("Info.plist"),
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>CFBundleIdentifier</key><string>dev.owo.mux</string>
+  <key>CFBundleExecutable</key><string>stub</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+</dict></plist>
+"#,
+    )?;
+    let bin = macos_dir.join("stub");
+    fs::copy("/usr/bin/true", &bin)?;
+    fs::set_permissions(&bin, fs::Permissions::from_mode(0o755))?;
+    let sign_status = std::process::Command::new("/usr/bin/codesign")
+        .args(["--force", "--sign", "-", "--identifier", "dev.owo.mux", "--"])
+        .arg(&app_dir)
+        .status()?;
+    assert!(sign_status.success(), "codesign ad-hoc fixture failed");
+
+    // Pre-report a granted permission so we verify DR audit propagates dr_stable without clobbering status.
+    svc.perm_report(PermReportRequest {
+        host_id: Some("local".into()),
+        bundle_id: "dev.owo.mux".into(),
+        permission: None,
+        status: None,
+        permissions: Some(vec![PermReportEntry {
+            permission: "accessibility".into(),
+            status: TccStatus::Granted,
+        }]),
+    })?;
+
+    let adhoc_res = svc.perm_audit(&PermAuditRequest {
+        host_id: Some("local".into()),
+        bundle_paths: Some(vec![app_dir.to_string_lossy().into_owned()]),
+        expected_team_id: None,
+    })?;
+    assert_eq!(adhoc_res.audited_count, 1);
+    assert_eq!(adhoc_res.stable_count, 0);
+    assert_eq!(adhoc_res.unstable_count, 1);
+    let b = &adhoc_res.bundles[0];
+    assert_eq!(b.bundle_id, "dev.owo.mux");
+    assert!(b.signature_valid);
+    assert!(b.is_adhoc);
+    assert!(!b.dr_stable);
+    assert!(b.cdhash.as_deref().is_some_and(|s| !s.is_empty()));
+    assert!(b.issues.iter().any(|i| i.contains("ad-hoc")));
+
+    // Existing accessibility TCC status stays Granted while dr_stable propagated as false.
+    let listed = svc.perm_list(&PermListRequest {
+        host_id: Some("local".into()),
+        bundle_id: Some("dev.owo.mux".into()),
+    })?;
+    let acc = listed
+        .items
+        .iter()
+        .find(|i| i.permission == "accessibility")
+        .ok_or("missing accessibility row")?;
+    assert_eq!(acc.status, TccStatus::Granted);
+    assert!(!acc.dr_stable);
+    assert!(acc.dr_fingerprint.is_some());
+
+    // Guide warns about unstable DR and returns verified System Settings URL without mutating state.
+    let guide = svc.perm_guide(&PermGuideRequest {
+        host_id: Some("local".into()),
+        bundle_id: "dev.owo.mux".into(),
+        permission: "accessibility".into(),
+    })?;
+    assert_eq!(
+        guide.settings_url,
+        "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
+    );
+    assert_eq!(guide.dr_stable, Some(false));
+    assert!(guide.steps.iter().any(|s| s.contains("unstable or ad-hoc")));
+
+    // Tamper with sealed Info.plist -> Security.framework detects invalid signature offline.
+    fs::write(
+        app_dir.join("Contents").join("Info.plist"),
+        "tampered-bundle-plist",
+    )?;
+    let tampered = svc.perm_audit(&PermAuditRequest {
+        host_id: Some("local".into()),
+        bundle_paths: Some(vec![app_dir.to_string_lossy().into_owned()]),
+        expected_team_id: None,
+    })?;
+    assert!(!tampered.bundles[0].signature_valid);
+    assert!(!tampered.bundles[0].dr_stable);
+
+    // Valid Apple Team-ID DR passes stability evaluator cleanly.
+    let valid_team = evaluate_dr_stability(
+        &app_dir,
+        &BundleSigningInspection {
+            bundle_id: "dev.owo.mux".into(),
+            signature_valid: true,
+            validity_status: 0,
+            is_adhoc: false,
+            signing_identifier: Some("dev.owo.mux".into()),
+            team_identifier: Some("TEAM123456".into()),
+            cdhash_bytes: Some(vec![0x01, 0x02, 0x03]),
+            designated_requirement: Some(
+                "identifier \"dev.owo.mux\" and anchor apple generic and certificate leaf[subject.OU] = \"TEAM123456\""
+                    .into(),
+            ),
+            designated_requirement_bytes: Some(b"valid-team-dr".to_vec()),
+        },
+        Some("TEAM123456"),
+    );
+    assert!(valid_team.dr_stable);
+    assert!(valid_team.issues.is_empty());
+
+    // StateTable projection stays strictly <= 4096 bytes even with 40+ permission rows.
+    for idx in 0..40 {
+        svc.perm_report(PermReportRequest {
+            host_id: Some("local".into()),
+            bundle_id: format!("dev.owo.app{idx}"),
+            permission: Some("microphone".into()),
+            status: Some(TccStatus::Granted),
+            permissions: None,
+        })?;
+    }
+    let pubs = svc.build_state_publications()?;
+    let perm_pub = pubs
+        .iter()
+        .find(|p| p.key == STATE_KEY_PERMISSIONS_LOCAL)
+        .ok_or("missing permissions.local publication")?;
+    assert_eq!(perm_pub.summary_state, Some(SummaryState::Alert));
+    let payload_bytes = serde_json::to_vec(&perm_pub.payload)?;
+    assert!(
+        payload_bytes.len() <= owo_ctl::MAX_STATE_PAYLOAD_BYTES,
+        "permissions.local payload exceeded 4 KiB: {} bytes",
+        payload_bytes.len()
+    );
+    assert_eq!(perm_pub.payload["items_truncated"], true);
     Ok(())
 }
