@@ -30,19 +30,6 @@ use crate::db_migrations::{
 /// Default hard disk cap for `~/.owo/global/db/owo-log.db` (`64 MiB`, `CHARTER.md` §10.6).
 pub const DEFAULT_LOG_DB_MAX_BYTES: u64 = 64 * 1024 * 1024;
 
-/// Default low-water mark (`48 MiB`, `3/4` of [`DEFAULT_LOG_DB_MAX_BYTES`]) pruned down to once
-/// `owo-log.db` exceeds its cap so steady-state `50ms` flushes do not thrash compaction.
-pub const DEFAULT_LOG_DB_LOW_WATER_BYTES: u64 =
-    DEFAULT_LOG_DB_MAX_BYTES - (DEFAULT_LOG_DB_MAX_BYTES / 4);
-
-/// Minimum monotonic interval (`60s`) between consecutive `logs_fts('optimize')` passes during
-/// storage-cap compaction unless [`DEFAULT_FTS_OPTIMIZE_PRUNED_ROWS`] rows have been pruned.
-pub const DEFAULT_FTS_OPTIMIZE_COOLDOWN_MS: u64 = 60_000;
-
-/// Cumulative pruned-row threshold (`10_000`) allowing an early `logs_fts('optimize')` run before
-/// [`DEFAULT_FTS_OPTIMIZE_COOLDOWN_MS`] elapses.
-pub const DEFAULT_FTS_OPTIMIZE_PRUNED_ROWS: u64 = 10_000;
-
 /// Default batched writer flush interval in milliseconds (`50ms`).
 pub const DEFAULT_BATCH_FLUSH_INTERVAL_MS: u64 = 50;
 
@@ -69,6 +56,19 @@ const READ_SNAPSHOT_PROGRESS_STEP: i32 = 100;
 
 /// Maximum compaction passes per flush cycle when enforcing `max_db_bytes`.
 const MAX_COMPACTION_PASSES: usize = 16;
+
+/// Minimum monotonic interval (`60s`) between consecutive `logs_fts('optimize')` passes during
+/// storage-cap compaction unless [`FTS_OPTIMIZE_PRUNED_ROWS`] rows have been pruned.
+const FTS_OPTIMIZE_COOLDOWN_MS: u64 = 60_000;
+
+/// Cumulative pruned-row threshold (`10_000`) allowing an early `logs_fts('optimize')` run before
+/// [`FTS_OPTIMIZE_COOLDOWN_MS`] elapses.
+const FTS_OPTIMIZE_PRUNED_ROWS: u64 = 10_000;
+
+/// Hysteresis low-water mark (`floor(3/4 * max_db_bytes)`, `48 MiB` at default `64 MiB` cap).
+const fn low_water_bytes(max_db_bytes: u64) -> u64 {
+    (max_db_bytes / 4) * 3
+}
 
 const LOG_DB_SCHEMA_V1: &str = r#"
 CREATE TABLE IF NOT EXISTS logs (
@@ -1178,9 +1178,15 @@ fn initialize_log_schema(conn: &mut Connection, db_path: &Path) -> Result<(), Lo
             }));
         }
         update_db_versions_json(db_path, OWO_LOG_DB_SCHEMA_VERSION, None)?;
+    } else {
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS owo_log_purges (name TEXT PRIMARY KEY NOT NULL);",
+        )
+        .map_err(|err| LogStoreError::sqlite("ensure owo-log purge marker table", err))?;
     }
-    purge_logged_keystrokes_once(conn, db_path)?;
-    drop_rpc_payload_from_fts_once(conn)
+    // Upgrade `logs_fts` to exclude RPC payloads before any keystroke purge rebuild/VACUUM.
+    drop_rpc_payload_from_fts_once(conn)?;
+    purge_logged_keystrokes_once(conn, db_path)
 }
 
 /// Marker recording that [`purge_logged_keystrokes_once`] finished on this database.
@@ -1196,10 +1202,6 @@ fn purge_logged_keystrokes_once(
     conn: &mut Connection,
     db_path: &Path,
 ) -> Result<(), LogStoreError> {
-    conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS owo_log_purges (name TEXT PRIMARY KEY NOT NULL);",
-    )
-    .map_err(|err| LogStoreError::sqlite("create owo-log purge marker table", err))?;
     let done: bool = conn
         .query_row(
             "SELECT EXISTS(SELECT 1 FROM owo_log_purges WHERE name = ?1)",
@@ -1234,7 +1236,7 @@ fn purge_logged_keystrokes_once(
         return Ok(());
     }
     conn.execute(
-        "INSERT INTO owo_log_purges(name) VALUES (?1)",
+        "INSERT OR IGNORE INTO owo_log_purges(name) VALUES (?1)",
         [KEYSTROKE_PURGE_MARKER],
     )
     .map_err(|err| LogStoreError::sqlite("record owo-log purge marker", err))?;
@@ -1242,14 +1244,10 @@ fn purge_logged_keystrokes_once(
 }
 
 /// One-time rollback-safe upgrade (#461): recreates `logs_fts_src`, `logs_fts`, and sync triggers
-/// so `LogKind::Rpc` rows no longer index `payload_json` into FTS5, then rebuilds `logs_fts` and
-/// best-effort reclaims freed pages. Keeps `user_version = 1` so older `owod` binaries can still
-/// open the database after a rollback.
+/// so `LogKind::Rpc` rows no longer index `payload_json` into FTS5, then rebuilds `logs_fts`.
+/// Keeps `user_version = 1` so older `owod` binaries can still open the database after a rollback,
+/// and leaves page reclamation to the background writer so boot stays within health-probe budgets.
 fn drop_rpc_payload_from_fts_once(conn: &mut Connection) -> Result<(), LogStoreError> {
-    conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS owo_log_purges (name TEXT PRIMARY KEY NOT NULL);",
-    )
-    .map_err(|err| LogStoreError::sqlite("ensure owo-log purge marker table", err))?;
     let done: bool = conn
         .query_row(
             "SELECT EXISTS(SELECT 1 FROM owo_log_purges WHERE name = ?1)",
@@ -1264,6 +1262,16 @@ fn drop_rpc_payload_from_fts_once(conn: &mut Connection) -> Result<(), LogStoreE
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|err| LogStoreError::sqlite("begin rpc FTS upgrade", err))?;
+    let done_in_tx: bool = tx
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM owo_log_purges WHERE name = ?1)",
+            [RPC_FTS_DROP_MARKER],
+            |r| r.get(0),
+        )
+        .map_err(|err| LogStoreError::sqlite("recheck rpc FTS upgrade marker", err))?;
+    if done_in_tx {
+        return Ok(());
+    }
     tx.execute_batch(
         "DROP TRIGGER IF EXISTS logs_ai;
          DROP TRIGGER IF EXISTS logs_ad;
@@ -1277,15 +1285,12 @@ fn drop_rpc_payload_from_fts_once(conn: &mut Connection) -> Result<(), LogStoreE
     tx.execute_batch("INSERT INTO logs_fts(logs_fts) VALUES('rebuild');")
         .map_err(|err| LogStoreError::sqlite("rebuild logs_fts without rpc payload", err))?;
     tx.execute(
-        "INSERT INTO owo_log_purges(name) VALUES (?1)",
+        "INSERT OR IGNORE INTO owo_log_purges(name) VALUES (?1)",
         [RPC_FTS_DROP_MARKER],
     )
     .map_err(|err| LogStoreError::sqlite("record rpc FTS upgrade marker", err))?;
     tx.commit()
         .map_err(|err| LogStoreError::sqlite("commit rpc FTS upgrade", err))?;
-
-    // Best-effort non-stalling page reclamation right after shrinking the FTS5 index.
-    let _ = run_incremental_vacuum_and_truncate(conn);
     Ok(())
 }
 
@@ -1326,9 +1331,9 @@ impl FtsOptimizeState {
         match self.last_optimize_ms {
             None => true,
             Some(last_ms) => {
-                now_ms.saturating_sub(last_ms) >= DEFAULT_FTS_OPTIMIZE_COOLDOWN_MS
+                now_ms.saturating_sub(last_ms) >= FTS_OPTIMIZE_COOLDOWN_MS
                     || self.pruned_since_optimize.saturating_add(pending_pruned)
-                        >= DEFAULT_FTS_OPTIMIZE_PRUNED_ROWS
+                        >= FTS_OPTIMIZE_PRUNED_ROWS
             }
         }
     }
@@ -1561,7 +1566,7 @@ fn enforce_storage_cap(
 
     // Hysteresis low-water mark (3/4 of cap, 48 MiB at default 64 MiB cap) so steady-state
     // 50ms flushes stop thrashing once compacted (#461).
-    let low_water = max_db_bytes - (max_db_bytes / 4);
+    let low_water = low_water_bytes(max_db_bytes);
 
     // First try reclaiming WAL + existing freelist pages without deleting rows.
     let (vac_ok, ckpt_ok) = run_incremental_vacuum_and_truncate(conn);
@@ -1572,15 +1577,28 @@ fn enforce_storage_cap(
         return;
     }
 
+    let mut optimized_this_cycle = false;
+    let mut prev_stalled = false;
     for pass in 0..MAX_COMPACTION_PASSES {
         let Ok(row_count) = conn.query_row("SELECT COUNT(*) FROM logs", [], |r| r.get::<_, i64>(0))
         else {
             break;
         };
         if row_count <= 0 {
+            let mut optimized = false;
+            if footprint > max_db_bytes && !optimized_this_cycle {
+                let now_ms = clock.now_ms();
+                if conn
+                    .execute("INSERT INTO logs_fts(logs_fts) VALUES('optimize')", [])
+                    .is_ok()
+                {
+                    fts_opt.record_prune(0, true, now_ms);
+                    optimized = true;
+                }
+            }
             let (vac_ok, ckpt_ok) = run_incremental_vacuum_and_truncate(conn);
             footprint = measure_db_footprint(db_path);
-            record_vacuum_stats(stats, vac_ok, ckpt_ok, footprint, 0, false);
+            record_vacuum_stats(stats, vac_ok, ckpt_ok, footprint, 0, optimized);
             break;
         }
 
@@ -1594,26 +1612,39 @@ fn enforce_storage_cap(
             break;
         };
 
+        let prev_footprint = footprint;
         let now_ms = clock.now_ms();
+        // Safety valve: if unmerged FTS5 tombstones keep footprint above the hard cap after deep
+        // pruning during cooldown, run one fallback optimize instead of wiping `logs` to 0 rows.
+        let force_optimize =
+            !optimized_this_cycle && footprint > max_db_bytes && pass >= 4 && prev_stalled;
         let tx_res = (|| -> Result<(u64, bool), rusqlite::Error> {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let n = tx.execute("DELETE FROM logs WHERE seq <= ?1", [cutoff])? as u64;
-            let should_opt = n > 0 && fts_opt.should_optimize(now_ms, n);
+            let should_opt = n > 0 && (force_optimize || fts_opt.should_optimize(now_ms, n));
             if should_opt {
                 tx.execute("INSERT INTO logs_fts(logs_fts) VALUES('optimize')", [])?;
             }
             tx.commit()?;
             Ok((n, should_opt))
         })();
-        let Ok((deleted_rows, optimized)) = tx_res else {
-            break;
+        let (deleted_rows, optimized) = match tx_res {
+            Ok(pair) => pair,
+            Err(err) => {
+                eprintln!("owod: owo-log cap compaction pass {pass} aborted: {err}");
+                break;
+            }
         };
         fts_opt.record_prune(deleted_rows, optimized, now_ms);
+        if optimized {
+            optimized_this_cycle = true;
+        }
 
         let (vac_ok, ckpt_ok) = run_incremental_vacuum_and_truncate(conn);
         footprint = measure_db_footprint(db_path);
         record_vacuum_stats(stats, vac_ok, ckpt_ok, footprint, deleted_rows, optimized);
-        if footprint <= low_water || !ckpt_ok {
+        prev_stalled = !optimized && footprint >= prev_footprint;
+        if footprint <= low_water || !ckpt_ok || (prev_stalled && footprint <= max_db_bytes) {
             break;
         }
     }
@@ -1865,5 +1896,42 @@ fn scrub_post_redact_value(v: Value) -> Value {
         }
         Value::String(s) => Value::String(scrub_text(&s)),
         other => other,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        low_water_bytes, FtsOptimizeState, DEFAULT_LOG_DB_MAX_BYTES, FTS_OPTIMIZE_COOLDOWN_MS,
+        FTS_OPTIMIZE_PRUNED_ROWS,
+    };
+
+    #[test]
+    fn low_water_bytes_matches_three_quarters_without_overflow() {
+        assert_eq!(low_water_bytes(DEFAULT_LOG_DB_MAX_BYTES), 48 * 1024 * 1024);
+        assert_eq!(low_water_bytes(256 * 1024), 192 * 1024);
+        assert_eq!(low_water_bytes(u64::MAX), (u64::MAX / 4) * 3);
+    }
+
+    #[test]
+    fn fts_optimize_state_enforces_exact_time_and_row_boundaries() {
+        let mut state = FtsOptimizeState::default();
+        // Initial compaction always qualifies.
+        assert!(state.should_optimize(1_000, 1));
+        state.record_prune(50, true, 1_000);
+
+        // Strictly below both 60s cooldown and 10_000 pruned rows.
+        assert!(!state.should_optimize(1_000 + FTS_OPTIMIZE_COOLDOWN_MS - 1, 9_999));
+        // Exact 60s boundary qualifies.
+        assert!(state.should_optimize(1_000 + FTS_OPTIMIZE_COOLDOWN_MS, 1));
+        // Exact 10_000 cumulative pruned rows qualifies even at 0ms elapsed.
+        state.record_prune(6_000, false, 1_500);
+        assert!(!state.should_optimize(1_500, FTS_OPTIMIZE_PRUNED_ROWS - 6_001));
+        assert!(state.should_optimize(1_500, FTS_OPTIMIZE_PRUNED_ROWS - 6_000));
+
+        // Optimizing resets cumulative row counter and updates timestamp.
+        state.record_prune(4_000, true, 2_000);
+        assert!(!state.should_optimize(2_000, 1));
+        assert!(!state.should_optimize(1_000, 1)); // saturating_sub on non-advancing clock
     }
 }
