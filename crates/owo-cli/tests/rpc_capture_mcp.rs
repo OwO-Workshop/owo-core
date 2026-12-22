@@ -945,6 +945,13 @@ fn mcp_gating_blocks_third_party_plugins_until_explicit_enable_and_handles_stdio
         Vec::new(),
     );
     assert!(!is_third_party_plugin(&print_svc));
+    let frame_svc = sample_product(
+        "frame",
+        true,
+        vec![sample_command("frame", "list", "List managed macOS windows")],
+        Vec::new(),
+    );
+    assert!(!is_third_party_plugin(&frame_svc));
 
     // Plugin ID containing a secret substring (`token-counter`) must work via `plugins.enabled`
     // without tripping `ConfigStore::is_secret_key_name`.

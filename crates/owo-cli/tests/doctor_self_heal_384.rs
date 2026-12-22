@@ -861,6 +861,14 @@ fn doctor_detects_duplicate_processes_stale_release_pids_and_dual_bundles() -> T
                 pid: 1003,
                 executable: old_rel.join("libexec/owo-authd"),
             },
+            RunningProcess {
+                pid: 1004,
+                executable: PathBuf::from("/Applications/OwO Frame.app/Contents/MacOS/owo-frame"),
+            },
+            RunningProcess {
+                pid: 1005,
+                executable: PathBuf::from("/Applications/OwO Frame.app/Contents/MacOS/owo-frame"),
+            },
         ],
         ..Default::default()
     };
@@ -878,6 +886,10 @@ fn doctor_detects_duplicate_processes_stale_release_pids_and_dual_bundles() -> T
     let rep = run_doctor_with_host(&roots, &sock, false, false, &mut ctx)?;
     assert_eq!(
         find_check(&rep.checks, "process.duplicates.owo-ptyd").map(|c| c.status.as_str()),
+        Some("failed")
+    );
+    assert_eq!(
+        find_check(&rep.checks, "process.duplicates.owo-frame").map(|c| c.status.as_str()),
         Some("failed")
     );
     assert_eq!(
@@ -1278,6 +1290,15 @@ fn doctor_aggregates_tcc_permissions_and_remediates_sequentially_on_fix() -> Tes
                                     "online": true,
                                     "status": "healthy",
                                     "owner": { "pid": 44, "pidversion": 1 },
+                                    "last_error": null
+                                },
+                                {
+                                    "service_id": "frame",
+                                    "version": "0.1.0",
+                                    "build_commit": "separate-frame-repo-sha",
+                                    "online": true,
+                                    "status": "healthy",
+                                    "owner": { "pid": 45, "pidversion": 1 },
                                     "last_error": null
                                 }
                             ],

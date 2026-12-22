@@ -941,3 +941,80 @@ fn studio_biome_palette_filter_one_click_toggle_fleet_health_and_switch_to_borin
     server.stop();
     Ok(())
 }
+
+#[test]
+fn summarize_fleet_health_reads_items_and_legacy_permissions_and_frame_commit_key() {
+    use owo_buddyd::{FleetHealthSummary, summarize_fleet_health};
+
+    let health_map = serde_json::json!({
+        "build_commit": "aaaa111",
+        "services": [
+            { "service_id": "ptyd", "online": true, "build_commit": "aaaa111" },
+            { "service_id": "frame", "online": true, "build_commit": "ffff222" }
+        ]
+    });
+    let state_entries = vec![
+        serde_json::json!({
+            "service_id": "updater",
+            "key": "status",
+            "payload": {
+                "installed_commits": {
+                    "core": "aaaa111",
+                    "frame": "ffff222"
+                }
+            }
+        }),
+        // Canonical schema_version: 1 payload using "items" (as emitted by hw/macros/speak/frame).
+        serde_json::json!({
+            "service_id": "frame",
+            "key": "permissions",
+            "payload": {
+                "schema_version": 1,
+                "service_id": "frame",
+                "gui_capable": true,
+                "items": [
+                    { "id": "accessibility", "required": true, "status": "denied", "requires_restart": false },
+                    { "id": "screen_recording", "required": false, "status": "not_determined", "requires_restart": false },
+                    { "id": "automation", "required": true, "status": "granted", "requires_restart": true },
+                    { "id": "ok_perm", "required": true, "status": "granted", "requires_restart": false }
+                ]
+            }
+        }),
+        // Legacy fallback payload using "permissions".
+        serde_json::json!({
+            "service_id": "hw",
+            "key": "permissions",
+            "payload": {
+                "permissions": [
+                    { "id": "input_monitoring", "required": true, "status": "denied", "requires_restart": false }
+                ]
+            }
+        }),
+    ];
+
+    let summary = summarize_fleet_health(health_map.as_object(), &state_entries);
+    assert_eq!(
+        summary,
+        FleetHealthSummary {
+            owod_ok: true,
+            online_daemons: 3,
+            total_daemons: 3,
+            version_mismatch_count: 0,
+            permissions_needing_action: 3,
+        }
+    );
+
+    // Frame commit skew is evaluated against installed_commits["frame"], not "core".
+    let skewed_entries = vec![serde_json::json!({
+        "service_id": "updater",
+        "key": "status",
+        "payload": {
+            "installed_commits": {
+                "core": "aaaa111",
+                "frame": "eeee999"
+            }
+        }
+    })];
+    let skewed = summarize_fleet_health(health_map.as_object(), &skewed_entries);
+    assert_eq!(skewed.version_mismatch_count, 1);
+}

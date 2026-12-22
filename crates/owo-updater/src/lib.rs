@@ -246,7 +246,7 @@ pub fn read_installed_commits(home: Option<&Path>) -> Value {
     }
 
     // 2. Merge legacy `.cutting-edge-<product>` receipts when not already populated.
-    for product in ["core", "speak", "macros"] {
+    for product in ["core", "speak", "macros", "frame"] {
         if commits.contains_key(product) {
             continue;
         }
