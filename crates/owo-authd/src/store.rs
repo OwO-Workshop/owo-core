@@ -1806,38 +1806,29 @@ impl AuthStore {
         let mut updated = Vec::with_capacity(entries.len());
 
         for entry in entries {
-            tx.execute(
-                r#"
-                INSERT INTO host_permissions (
-                    host_id, bundle_id, permission, status, dr_stable, dr_fingerprint, updated_at_unix_ms
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-                ON CONFLICT(host_id, bundle_id, permission) DO UPDATE SET
-                    status = excluded.status,
-                    updated_at_unix_ms = excluded.updated_at_unix_ms
-                "#,
-                params![
-                    host,
-                    bundle_id,
-                    entry.permission,
-                    entry.status.as_str(),
-                    dr_stable_i64,
-                    dr_fingerprint,
-                    now_i64,
-                ],
-            )
-            .map_err(|err| AuthError::sqlite("upsert host_permissions", err))?;
-
             let rec = tx
                 .query_row(
                     r#"
-                    SELECT host_id, bundle_id, permission, status, dr_stable, dr_fingerprint, updated_at_unix_ms
-                    FROM host_permissions
-                    WHERE host_id = ?1 AND bundle_id = ?2 AND permission = ?3
+                    INSERT INTO host_permissions (
+                        host_id, bundle_id, permission, status, dr_stable, dr_fingerprint, updated_at_unix_ms
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                    ON CONFLICT(host_id, bundle_id, permission) DO UPDATE SET
+                        status = excluded.status,
+                        updated_at_unix_ms = excluded.updated_at_unix_ms
+                    RETURNING host_id, bundle_id, permission, status, dr_stable, dr_fingerprint, updated_at_unix_ms
                     "#,
-                    params![host, bundle_id, entry.permission],
+                    params![
+                        host,
+                        bundle_id,
+                        entry.permission,
+                        entry.status.as_str(),
+                        dr_stable_i64,
+                        dr_fingerprint,
+                        now_i64,
+                    ],
                     row_to_host_permission,
                 )
-                .map_err(|err| AuthError::sqlite("read upserted host_permission", err))??;
+                .map_err(|err| AuthError::sqlite("upsert host_permissions", err))??;
             updated.push(rec);
         }
 
@@ -1846,9 +1837,7 @@ impl AuthStore {
         Ok(updated)
     }
 
-    /// Persists a bundle DR stability audit result into `host_permissions`, upserting the
-    /// bundle's `code_signing` row and propagating `(dr_stable, dr_fingerprint)` to all
-    /// existing TCC rows for `(host_id, bundle_id)` without altering their reported TCC `status`.
+    /// Persists a single bundle DR stability audit result into `host_permissions`.
     pub fn apply_bundle_dr_audit(
         &mut self,
         host_id: &str,
@@ -1856,63 +1845,84 @@ impl AuthStore {
         dr_stable: bool,
         dr_fingerprint: &str,
     ) -> Result<Vec<HostPermissionRecord>, AuthError> {
+        self.apply_bundle_dr_audits_batch(host_id, &[(bundle_id, dr_stable, dr_fingerprint)])
+    }
+
+    /// Atomically persists one or more bundle DR audit verdicts in a single SQLite transaction,
+    /// upserting each bundle's `code_signing` row and propagating `(dr_stable, dr_fingerprint)`
+    /// to all existing TCC rows for that bundle without altering their reported TCC `status`.
+    pub fn apply_bundle_dr_audits_batch(
+        &mut self,
+        host_id: &str,
+        audits: &[(&str, bool, &str)],
+    ) -> Result<Vec<HostPermissionRecord>, AuthError> {
         let host = validate_concrete_host_id(Some(host_id))?;
-        validate_bundle_id(bundle_id)?;
-        validate_dr_fingerprint(dr_fingerprint)?;
+        for &(bundle_id, _, dr_fingerprint) in audits {
+            validate_bundle_id(bundle_id)?;
+            validate_dr_fingerprint(dr_fingerprint)?;
+        }
+        if audits.is_empty() {
+            return Ok(Vec::new());
+        }
 
         let now = now_unix_ms();
         let now_i64 = i64::try_from(now).unwrap_or(i64::MAX);
-        let dr_stable_i64 = i64::from(dr_stable);
-        let signing_status = if dr_stable {
-            TccStatus::Granted
-        } else {
-            TccStatus::Denied
-        };
-
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(|err| AuthError::sqlite("begin apply_bundle_dr_audit", err))?;
+            .map_err(|err| AuthError::sqlite("begin apply_bundle_dr_audits_batch", err))?;
 
-        tx.execute(
-            r#"
-            INSERT INTO host_permissions (
-                host_id, bundle_id, permission, status, dr_stable, dr_fingerprint, updated_at_unix_ms
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-            ON CONFLICT(host_id, bundle_id, permission) DO UPDATE SET
-                status = excluded.status,
-                dr_stable = excluded.dr_stable,
-                dr_fingerprint = excluded.dr_fingerprint,
-                updated_at_unix_ms = excluded.updated_at_unix_ms
-            "#,
-            params![
-                host,
-                bundle_id,
-                CODE_SIGNING_PERMISSION_ID,
-                signing_status.as_str(),
-                dr_stable_i64,
-                dr_fingerprint,
-                now_i64,
-            ],
-        )
-        .map_err(|err| AuthError::sqlite("upsert code_signing host_permission", err))?;
+        let mut bundle_ids = Vec::with_capacity(audits.len());
+        for &(bundle_id, dr_stable, dr_fingerprint) in audits {
+            let dr_stable_i64 = i64::from(dr_stable);
+            let signing_status = if dr_stable {
+                TccStatus::Granted
+            } else {
+                TccStatus::Denied
+            };
 
-        tx.execute(
-            r#"
-            UPDATE host_permissions
-            SET dr_stable = ?1, dr_fingerprint = ?2, updated_at_unix_ms = ?3
-            WHERE host_id = ?4 AND bundle_id = ?5 AND permission != ?6
-            "#,
-            params![
-                dr_stable_i64,
-                dr_fingerprint,
-                now_i64,
-                host,
-                bundle_id,
-                CODE_SIGNING_PERMISSION_ID,
-            ],
-        )
-        .map_err(|err| AuthError::sqlite("propagate bundle DR audit to TCC rows", err))?;
+            tx.execute(
+                r#"
+                INSERT INTO host_permissions (
+                    host_id, bundle_id, permission, status, dr_stable, dr_fingerprint, updated_at_unix_ms
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                ON CONFLICT(host_id, bundle_id, permission) DO UPDATE SET
+                    status = excluded.status,
+                    dr_stable = excluded.dr_stable,
+                    dr_fingerprint = excluded.dr_fingerprint,
+                    updated_at_unix_ms = excluded.updated_at_unix_ms
+                "#,
+                params![
+                    host,
+                    bundle_id,
+                    CODE_SIGNING_PERMISSION_ID,
+                    signing_status.as_str(),
+                    dr_stable_i64,
+                    dr_fingerprint,
+                    now_i64,
+                ],
+            )
+            .map_err(|err| AuthError::sqlite("upsert code_signing host_permission", err))?;
+
+            tx.execute(
+                r#"
+                UPDATE host_permissions
+                SET dr_stable = ?1, dr_fingerprint = ?2, updated_at_unix_ms = ?3
+                WHERE host_id = ?4 AND bundle_id = ?5 AND permission != ?6
+                "#,
+                params![
+                    dr_stable_i64,
+                    dr_fingerprint,
+                    now_i64,
+                    host,
+                    bundle_id,
+                    CODE_SIGNING_PERMISSION_ID,
+                ],
+            )
+            .map_err(|err| AuthError::sqlite("propagate bundle DR audit to TCC rows", err))?;
+
+            bundle_ids.push(bundle_id);
+        }
 
         let mut out = Vec::new();
         {
@@ -1926,16 +1936,20 @@ impl AuthStore {
                     "#,
                 )
                 .map_err(|err| AuthError::sqlite("prepare read audited host_permissions", err))?;
-            let rows = stmt
-                .query_map(params![host, bundle_id], row_to_host_permission)
-                .map_err(|err| AuthError::sqlite("query audited host_permissions", err))?;
-            for row in rows {
-                out.push(row.map_err(|err| AuthError::sqlite("read host_permission row", err))??);
+            for bundle_id in bundle_ids {
+                let rows = stmt
+                    .query_map(params![host, bundle_id], row_to_host_permission)
+                    .map_err(|err| AuthError::sqlite("query audited host_permissions", err))?;
+                for row in rows {
+                    out.push(
+                        row.map_err(|err| AuthError::sqlite("read host_permission row", err))??,
+                    );
+                }
             }
         }
 
         tx.commit()
-            .map_err(|err| AuthError::sqlite("commit apply_bundle_dr_audit", err))?;
+            .map_err(|err| AuthError::sqlite("commit apply_bundle_dr_audits_batch", err))?;
         Ok(out)
     }
 

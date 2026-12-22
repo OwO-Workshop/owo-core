@@ -10,6 +10,7 @@ use owod::hub::{HubConfig, HubServer, MicrokernelHub};
 use serde_json::{json, Value};
 use std::fs;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -42,7 +43,6 @@ impl BundleAuditor for CountingFixtureAuditor {
                     "identifier \"dev.owo.speak\" and anchor apple generic and certificate leaf[subject.OU] = \"AB12CD34EF\""
                         .to_owned(),
                 ),
-                designated_requirement_bytes: Some(b"team-dr-speak".to_vec()),
             };
             return Ok(evaluate_dr_stability(
                 bundle_path,
@@ -103,7 +103,7 @@ fn normalize_timestamps(val: &mut Value) {
     }
 }
 
-fn read_permissions_state(observer: &mut RpcClient<std::os::unix::net::UnixStream>) -> Result<Value> {
+fn read_permissions_state(observer: &mut RpcClient<UnixStream>) -> Result<Value> {
     let params = serde_json::from_value(json!({
         "service_id": "auth",
         "key": STATE_KEY_PERMISSIONS_LOCAL
@@ -115,12 +115,7 @@ fn read_permissions_state(observer: &mut RpcClient<std::os::unix::net::UnixStrea
         .unwrap_or(Value::Null))
 }
 
-fn invoke_perm(
-    entry: Option<Entry>,
-    socket: &Path,
-    verb: &str,
-    input: Value,
-) -> Result<Value> {
+fn invoke_perm(entry: Option<Entry>, socket: &Path, verb: &str, input: Value) -> Result<Value> {
     match entry {
         Some(e) => invoke_frontend(e, socket, "auth", verb, input)?
             .ok_or_else(|| format!("missing auth.{verb} reply").into()),
@@ -135,26 +130,97 @@ fn invoke_perm(
     }
 }
 
-fn assert_invalid_rejection(val: &Value) -> Result {
+fn classify_invalid_rejection(val: &Value) -> Result<&'static str> {
     let msg = val.as_str().ok_or("expected error string on invalid input")?;
-    if !(msg.contains("INVALID_PARAMS") || msg.contains("invalid") || msg.contains("unknown")) {
-        return Err(format!("expected INVALID_PARAMS rejection, got {msg}").into());
+    if msg.contains("INVALID_PARAMS") || msg.contains("invalid") || msg.contains("unknown") {
+        return Ok("INVALID_PARAMS");
     }
-    Ok(())
+    Err(format!("expected INVALID_PARAMS rejection, got {msg}").into())
 }
 
-pub(super) fn perm_list() -> Result {
-    let run = |entry: Option<Entry>, label: &str| -> Result<Value> {
-        let root = std::env::temp_dir().join(format!("ap-list-{}-{label}", std::process::id()));
+/// Runs an isolated `owod` + `AuthDaemon` scenario identically across direct `owod`, `owo` CLI,
+/// and `owo mcp` (`owo_auth_perm_*`), asserting exact cross-entry equivalence.
+fn run_parity_case(
+    prefix: &str,
+    mut exercise: impl FnMut(&Path, Option<Entry>, &Path, &mut RpcClient<UnixStream>) -> Result<Value>,
+    mut setup: impl FnMut(&Path, &mut AuthService<MemoryKeychainBackend>) -> Result,
+) -> Result<Value> {
+    let mut traces = Vec::new();
+    for (entry, label) in [
+        (None, "owod"),
+        (Some(Entry::Cli), "CLI"),
+        (Some(Entry::Mcp), "MCP"),
+    ] {
+        let root = std::env::temp_dir().join(format!("{prefix}-{}-{label}", std::process::id()));
         fs::DirBuilder::new().mode(0o700).create(&root)?;
         let res = (|| -> Result<Value> {
             let socket = root.join("owod.sock");
             let _hub = HubServer::bind(&socket, MicrokernelHub::open(HubConfig::in_dir(&root))?)?;
-            let (mut store, _) = AuthStore::open(&root.join("authd.db"))?;
-            store.upsert_host_permissions_batch(
-                "local",
-                "dev.owo.speak",
-                &[
+            let (store, _) = AuthStore::open(&root.join("authd.db"))?;
+            let mut owner =
+                AuthService::new(store, MemoryKeychainBackend::new(), AuthConfig::default());
+            setup(&root, &mut owner)?;
+            let mut daemon = AuthDaemon::connect(&socket, LIMIT, owner)?;
+            let stop = Arc::new(AtomicBool::new(false));
+            let signal = stop.clone();
+            let worker = thread::spawn(move || daemon.run_until(&signal));
+            let trace = (|| -> Result<Value> {
+                let mut observer = RpcClient::connect(&socket, LIMIT)?;
+                until(|| Ok(!read_permissions_state(&mut observer)?.is_null()))?;
+                exercise(&root, entry, &socket, &mut observer)
+            })();
+            stop.store(true, Ordering::Release);
+            worker.join().map_err(|_| "authd thread panicked")??;
+            trace
+        })();
+        fs::remove_dir_all(&root)?;
+        traces.push(res?);
+    }
+    assert_eq!(traces[0], traces[1], "{prefix}: owod vs CLI mismatch");
+    assert_eq!(traces[1], traces[2], "{prefix}: CLI vs MCP mismatch");
+    Ok(traces.remove(1))
+}
+
+pub(super) fn perm_list() -> Result {
+    let cli = run_parity_case(
+        "ap-list",
+        |_root, entry, socket, observer| {
+            let before_state = read_permissions_state(observer)?;
+            let rejection = classify_invalid_rejection(&invoke_perm(
+                entry,
+                socket,
+                "perm_list",
+                json!({"bundle_id": "bad"}),
+            )?)?;
+
+            let mut all = invoke_perm(entry, socket, "perm_list", json!({"host_id": "local"}))?;
+            let mut filtered = invoke_perm(
+                entry,
+                socket,
+                "perm_list",
+                json!({"host_id": "local", "bundle_id": "dev.owo.speak"}),
+            )?;
+            let after_state = read_permissions_state(observer)?;
+            assert_eq!(before_state, after_state, "perm_list must be read-only");
+            assert_eq!(after_state["summary_state"], "alert");
+            assert!(serde_json::to_vec(&after_state["payload"])?.len() <= 4_096);
+
+            normalize_timestamps(&mut all);
+            normalize_timestamps(&mut filtered);
+            Ok(json!({
+                "all": all,
+                "filtered": filtered,
+                "summary_state": after_state["summary_state"],
+                "rejection": rejection,
+            }))
+        },
+        |_root, owner| {
+            owner.perm_report(owo_authd::PermReportRequest {
+                host_id: Some("local".into()),
+                bundle_id: "dev.owo.speak".into(),
+                permission: None,
+                status: None,
+                permissions: Some(vec![
                     PermReportEntry {
                         permission: "microphone".into(),
                         status: TccStatus::Granted,
@@ -163,58 +229,15 @@ pub(super) fn perm_list() -> Result {
                         permission: "accessibility".into(),
                         status: TccStatus::Denied,
                     },
-                ],
-            )?;
-            let owner = AuthService::new(store, MemoryKeychainBackend::new(), AuthConfig::default());
-            let mut daemon = AuthDaemon::connect(&socket, LIMIT, owner)?;
-            let stop = Arc::new(AtomicBool::new(false));
-            let signal = stop.clone();
-            let worker = thread::spawn(move || daemon.run_until(&signal));
-            let trace = (|| -> Result<Value> {
-                let mut observer = RpcClient::connect(&socket, LIMIT)?;
-                until(|| Ok(!read_permissions_state(&mut observer)?.is_null()))?;
-                let before_state = read_permissions_state(&mut observer)?;
+                ]),
+            })?;
+            Ok(())
+        },
+    )?;
 
-                let bad = invoke_perm(entry, &socket, "perm_list", json!({"bundle_id": "bad"}))?;
-                assert_invalid_rejection(&bad)?;
-
-                let mut all = invoke_perm(entry, &socket, "perm_list", json!({"host_id": "local"}))?;
-                let mut filtered = invoke_perm(
-                    entry,
-                    &socket,
-                    "perm_list",
-                    json!({"host_id": "local", "bundle_id": "dev.owo.speak"}),
-                )?;
-                let after_state = read_permissions_state(&mut observer)?;
-                assert_eq!(before_state, after_state, "perm_list must be read-only");
-                assert_eq!(after_state["summary_state"], "alert");
-                assert!(serde_json::to_vec(&after_state["payload"])?.len() <= 4_096);
-
-                normalize_timestamps(&mut all);
-                normalize_timestamps(&mut filtered);
-                Ok(json!({
-                    "all": all,
-                    "filtered": filtered,
-                    "summary_state": after_state["summary_state"],
-                    "invalid_rejected": true,
-                }))
-            })();
-            stop.store(true, Ordering::Release);
-            worker.join().map_err(|_| "authd thread panicked")??;
-            trace
-        })();
-        fs::remove_dir_all(&root)?;
-        res
-    };
-
-    let direct = run(None, "owod")?;
-    let cli = run(Some(Entry::Cli), "CLI")?;
-    let mcp = run(Some(Entry::Mcp), "MCP")?;
-    assert_eq!(direct, cli);
-    assert_eq!(cli, mcp);
     assert_eq!(cli["all"]["missing_count"], 1);
     assert_eq!(cli["all"]["items"].as_array().map(Vec::len), Some(2));
-    let mut divergent = mcp.clone();
+    let mut divergent = cli.clone();
     divergent["all"]["missing_count"] = json!(0);
     assert_ne!(cli, divergent);
     println!(
@@ -230,87 +253,72 @@ pub(super) fn perm_list() -> Result {
 }
 
 pub(super) fn perm_report() -> Result {
-    let run = |entry: Option<Entry>, label: &str| -> Result<Value> {
-        let root = std::env::temp_dir().join(format!("ap-report-{}-{label}", std::process::id()));
-        fs::DirBuilder::new().mode(0o700).create(&root)?;
-        let res = (|| -> Result<Value> {
-            let socket = root.join("owod.sock");
-            let _hub = HubServer::bind(&socket, MicrokernelHub::open(HubConfig::in_dir(&root))?)?;
-            let (store, _) = AuthStore::open(&root.join("authd.db"))?;
-            let owner = AuthService::new(store, MemoryKeychainBackend::new(), AuthConfig::default());
-            let mut daemon = AuthDaemon::connect(&socket, LIMIT, owner)?;
-            let stop = Arc::new(AtomicBool::new(false));
-            let signal = stop.clone();
-            let worker = thread::spawn(move || daemon.run_until(&signal));
-            let trace = (|| -> Result<Value> {
-                let mut observer = RpcClient::connect(&socket, LIMIT)?;
-                until(|| Ok(read_permissions_state(&mut observer)?["summary_state"] == "idle"))?;
-                let initial_state = read_permissions_state(&mut observer)?;
+    let cli = run_parity_case(
+        "ap-report",
+        |_root, entry, socket, observer| {
+            until(|| Ok(read_permissions_state(observer)?["summary_state"] == "idle"))?;
+            let initial_state = read_permissions_state(observer)?;
 
-                for bad_args in [
-                    json!({"bundle_id": "dev.owo.mux", "permission": "code_signing", "status": "granted"}),
-                    json!({"bundle_id": "dev.owo.mux", "permission": "bogus", "status": "granted"}),
-                    json!({"bundle_id": "dev.owo.mux", "permission": "microphone", "status": "granted", "extra": 1}),
-                ] {
-                    let rej = invoke_perm(entry, &socket, "perm_report", bad_args)?;
-                    assert_invalid_rejection(&rej)?;
-                }
-                assert_eq!(read_permissions_state(&mut observer)?, initial_state);
-
-                let mut denied = invoke_perm(
+            let mut rejections = Vec::new();
+            for bad_args in [
+                json!({"bundle_id": "dev.owo.mux", "permission": "code_signing", "status": "granted"}),
+                json!({"bundle_id": "dev.owo.mux", "permission": "bogus", "status": "granted"}),
+                json!({"bundle_id": "dev.owo.mux", "permission": "microphone", "status": "granted", "extra": 1}),
+            ] {
+                rejections.push(classify_invalid_rejection(&invoke_perm(
                     entry,
-                    &socket,
+                    socket,
                     "perm_report",
-                    json!({"host_id": "local", "bundle_id": "dev.owo.speak", "permission": "microphone", "status": "denied"}),
-                )?;
-                until(|| Ok(read_permissions_state(&mut observer)?["summary_state"] == "alert"))?;
-                let mut alert_state = read_permissions_state(&mut observer)?;
+                    bad_args,
+                )?)?);
+            }
+            assert_eq!(read_permissions_state(observer)?, initial_state);
 
-                let mut granted = invoke_perm(
-                    entry,
-                    &socket,
-                    "perm_report",
-                    json!({
-                        "host_id": "local",
-                        "bundle_id": "dev.owo.speak",
-                        "permissions": [
-                            {"permission": "microphone", "status": "granted"},
-                            {"permission": "speech_recognition", "status": "granted"}
-                        ]
-                    }),
-                )?;
-                until(|| Ok(read_permissions_state(&mut observer)?["summary_state"] == "happy"))?;
-                let mut happy_state = read_permissions_state(&mut observer)?;
+            let mut denied = invoke_perm(
+                entry,
+                socket,
+                "perm_report",
+                json!({"host_id": "local", "bundle_id": "dev.owo.speak", "permission": "microphone", "status": "denied"}),
+            )?;
+            until(|| Ok(read_permissions_state(observer)?["summary_state"] == "alert"))?;
+            let mut alert_state = read_permissions_state(observer)?;
 
-                assert!(serde_json::to_vec(&happy_state["payload"])?.len() <= 4_096);
-                normalize_timestamps(&mut denied);
-                normalize_timestamps(&mut granted);
-                normalize_timestamps(&mut alert_state);
-                normalize_timestamps(&mut happy_state);
-                Ok(json!({
-                    "denied": denied,
-                    "granted": granted,
-                    "alert_payload": alert_state["payload"],
-                    "happy_payload": happy_state["payload"],
-                    "happy_summary": happy_state["summary_state"],
-                }))
-            })();
-            stop.store(true, Ordering::Release);
-            worker.join().map_err(|_| "authd thread panicked")??;
-            trace
-        })();
-        fs::remove_dir_all(&root)?;
-        res
-    };
+            let mut granted = invoke_perm(
+                entry,
+                socket,
+                "perm_report",
+                json!({
+                    "host_id": "local",
+                    "bundle_id": "dev.owo.speak",
+                    "permissions": [
+                        {"permission": "microphone", "status": "granted"},
+                        {"permission": "speech_recognition", "status": "granted"}
+                    ]
+                }),
+            )?;
+            until(|| Ok(read_permissions_state(observer)?["summary_state"] == "happy"))?;
+            let mut happy_state = read_permissions_state(observer)?;
 
-    let direct = run(None, "owod")?;
-    let cli = run(Some(Entry::Cli), "CLI")?;
-    let mcp = run(Some(Entry::Mcp), "MCP")?;
-    assert_eq!(direct, cli);
-    assert_eq!(cli, mcp);
+            assert!(serde_json::to_vec(&happy_state["payload"])?.len() <= 4_096);
+            normalize_timestamps(&mut denied);
+            normalize_timestamps(&mut granted);
+            normalize_timestamps(&mut alert_state);
+            normalize_timestamps(&mut happy_state);
+            Ok(json!({
+                "rejections": rejections,
+                "denied": denied,
+                "granted": granted,
+                "alert_payload": alert_state["payload"],
+                "happy_payload": happy_state["payload"],
+                "happy_summary": happy_state["summary_state"],
+            }))
+        },
+        |_root, _owner| Ok(()),
+    )?;
+
     assert_eq!(cli["granted"]["reported_count"], 2);
     assert_eq!(cli["happy_summary"], "happy");
-    let mut divergent = mcp.clone();
+    let mut divergent = cli.clone();
     divergent["granted"]["reported_count"] = json!(3);
     assert_ne!(cli, divergent);
     println!(
@@ -326,106 +334,83 @@ pub(super) fn perm_report() -> Result {
 }
 
 pub(super) fn perm_audit() -> Result {
-    let run = |entry: Option<Entry>, label: &str| -> Result<Value> {
-        let root = std::env::temp_dir().join(format!("ap-audit-{}-{label}", std::process::id()));
-        fs::DirBuilder::new().mode(0o700).create(&root)?;
-        let res = (|| -> Result<Value> {
-            let socket = root.join("owod.sock");
-            let _hub = HubServer::bind(&socket, MicrokernelHub::open(HubConfig::in_dir(&root))?)?;
-            let adhoc_bundle =
-                create_adhoc_signed_test_bundle(&root, "OwO Mux.app", "dev.owo.mux")?;
+    let calls_slot = Arc::new(AtomicUsize::new(0));
+    let cli = run_parity_case(
+        "ap-audit",
+        |root, entry, socket, observer| {
+            until(|| Ok(read_permissions_state(observer)?["summary_state"] == "idle"))?;
+            let adhoc_bundle = root.join("OwO Mux.app").to_string_lossy().into_owned();
             let team_bundle = root.join("OwO Speak.app").to_string_lossy().into_owned();
-            let calls = Arc::new(AtomicUsize::new(0));
 
-            let (store, _) = AuthStore::open(&root.join("authd.db"))?;
-            let mut owner = AuthService::new(store, MemoryKeychainBackend::new(), AuthConfig::default());
+            let rejection = classify_invalid_rejection(&invoke_perm(
+                entry,
+                socket,
+                "perm_audit",
+                json!({"host_id": "box-remote", "bundle_paths": [&adhoc_bundle]}),
+            )?)?;
+            assert_eq!(calls_slot.load(Ordering::Acquire), 0);
+
+            let mut stable = invoke_perm(
+                entry,
+                socket,
+                "perm_audit",
+                json!({"bundle_paths": [&team_bundle], "expected_team_id": "AB12CD34EF"}),
+            )?;
+            assert_eq!(stable["stable_count"], 1);
+            assert_eq!(stable["unstable_count"], 0);
+            assert_eq!(stable["bundles"][0]["dr_stable"], true);
+            until(|| Ok(read_permissions_state(observer)?["summary_state"] == "happy"))?;
+
+            let mut unstable = invoke_perm(
+                entry,
+                socket,
+                "perm_audit",
+                json!({"bundle_paths": [&adhoc_bundle]}),
+            )?;
+            assert_eq!(unstable["stable_count"], 0);
+            assert_eq!(unstable["unstable_count"], 1);
+            assert_eq!(unstable["bundles"][0]["dr_stable"], false);
+            assert_eq!(unstable["bundles"][0]["is_adhoc"], true);
+            assert!(unstable["bundles"][0]["cdhash"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty()));
+            until(|| Ok(read_permissions_state(observer)?["summary_state"] == "alert"))?;
+            let state = read_permissions_state(observer)?;
+            assert!(serde_json::to_vec(&state["payload"])?.len() <= 4_096);
+
+            stable["bundles"][0]["bundle_path"] = json!("<team_bundle>");
+            unstable["bundles"][0]["bundle_path"] = json!("<adhoc_bundle>");
+            unstable["bundles"][0]["cdhash"] = json!("<cdhash>");
+            unstable["bundles"][0]["dr_fingerprint"] = json!("<dr_fp>");
+            unstable["bundles"][0]["designated_requirement"] = json!("<dr>");
+            for item in unstable["items"].as_array_mut().into_iter().flatten() {
+                item["dr_fingerprint"] = json!("<dr_fp>");
+            }
+            normalize_timestamps(&mut stable);
+            normalize_timestamps(&mut unstable);
+            Ok(json!({
+                "rejection": rejection,
+                "stable": stable,
+                "unstable": unstable,
+                "final_summary": state["summary_state"],
+                "auditor_calls": calls_slot.load(Ordering::Acquire),
+            }))
+        },
+        |root, owner| {
+            calls_slot.store(0, Ordering::Release);
+            let _ = create_adhoc_signed_test_bundle(root, "OwO Mux.app", "dev.owo.mux")?;
+            let team_bundle = root.join("OwO Speak.app").to_string_lossy().into_owned();
             owner.set_bundle_auditor(Box::new(CountingFixtureAuditor {
-                calls: Arc::clone(&calls),
-                team_bundle_path: team_bundle.clone(),
+                calls: Arc::clone(&calls_slot),
+                team_bundle_path: team_bundle,
                 fallback: MacOsSecurityAuditor,
             }));
-            let mut daemon = AuthDaemon::connect(&socket, LIMIT, owner)?;
-            let stop = Arc::new(AtomicBool::new(false));
-            let signal = stop.clone();
-            let worker = thread::spawn(move || daemon.run_until(&signal));
-            let trace = (|| -> Result<Value> {
-                let mut observer = RpcClient::connect(&socket, LIMIT)?;
-                until(|| Ok(read_permissions_state(&mut observer)?["summary_state"] == "idle"))?;
+            Ok(())
+        },
+    )?;
 
-                let bad_host = invoke_perm(
-                    entry,
-                    &socket,
-                    "perm_audit",
-                    json!({"host_id": "box-remote", "bundle_paths": [&adhoc_bundle]}),
-                )?;
-                assert_invalid_rejection(&bad_host)?;
-                assert_eq!(calls.load(Ordering::Acquire), 0);
-
-                // 1. Audit valid Team-ID DR bundle -> Happy.
-                let mut stable = invoke_perm(
-                    entry,
-                    &socket,
-                    "perm_audit",
-                    json!({"bundle_paths": [&team_bundle], "expected_team_id": "AB12CD34EF"}),
-                )?;
-                assert_eq!(stable["stable_count"], 1);
-                assert_eq!(stable["unstable_count"], 0);
-                assert_eq!(stable["bundles"][0]["dr_stable"], true);
-                until(|| Ok(read_permissions_state(&mut observer)?["summary_state"] == "happy"))?;
-
-                // 2. Audit real ad-hoc signed .app via local Security.framework FFI -> Alert.
-                let mut unstable = invoke_perm(
-                    entry,
-                    &socket,
-                    "perm_audit",
-                    json!({"bundle_paths": [&adhoc_bundle]}),
-                )?;
-                assert_eq!(unstable["stable_count"], 0);
-                assert_eq!(unstable["unstable_count"], 1);
-                assert_eq!(unstable["bundles"][0]["dr_stable"], false);
-                assert_eq!(unstable["bundles"][0]["is_adhoc"], true);
-                assert!(unstable["bundles"][0]["cdhash"].as_str().is_some_and(|s| !s.is_empty()));
-                until(|| Ok(read_permissions_state(&mut observer)?["summary_state"] == "alert"))?;
-                let state = read_permissions_state(&mut observer)?;
-                assert!(serde_json::to_vec(&state["payload"])?.len() <= 4_096);
-
-                // Normalize temp paths and timestamps for cross-entry determinism.
-                stable["bundles"][0]["bundle_path"] = json!("<team_bundle>");
-                unstable["bundles"][0]["bundle_path"] = json!("<adhoc_bundle>");
-                unstable["bundles"][0]["cdhash"] = json!("<cdhash>");
-                unstable["bundles"][0]["dr_fingerprint"] = json!("<dr_fp>");
-                unstable["bundles"][0]["designated_requirement"] = json!("<dr>");
-                for item in unstable["items"]
-                    .as_array_mut()
-                    .into_iter()
-                    .flatten()
-                {
-                    item["dr_fingerprint"] = json!("<dr_fp>");
-                }
-                normalize_timestamps(&mut stable);
-                normalize_timestamps(&mut unstable);
-                Ok(json!({
-                    "stable": stable,
-                    "unstable": unstable,
-                    "final_summary": state["summary_state"],
-                    "auditor_calls": calls.load(Ordering::Acquire),
-                }))
-            })();
-            stop.store(true, Ordering::Release);
-            worker.join().map_err(|_| "authd thread panicked")??;
-            trace
-        })();
-        fs::remove_dir_all(&root)?;
-        res
-    };
-
-    let direct = run(None, "owod")?;
-    let cli = run(Some(Entry::Cli), "CLI")?;
-    let mcp = run(Some(Entry::Mcp), "MCP")?;
-    assert_eq!(direct, cli);
-    assert_eq!(cli, mcp);
     assert_eq!(cli["auditor_calls"], 2);
-    let mut divergent = mcp.clone();
+    let mut divergent = cli.clone();
     divergent["auditor_calls"] = json!(3);
     assert_ne!(cli, divergent);
     println!(
@@ -442,85 +427,68 @@ pub(super) fn perm_audit() -> Result {
 }
 
 pub(super) fn perm_guide() -> Result {
-    let run = |entry: Option<Entry>, label: &str| -> Result<Value> {
-        let root = std::env::temp_dir().join(format!("ap-guide-{}-{label}", std::process::id()));
-        fs::DirBuilder::new().mode(0o700).create(&root)?;
-        let res = (|| -> Result<Value> {
-            let socket = root.join("owod.sock");
-            let _hub = HubServer::bind(&socket, MicrokernelHub::open(HubConfig::in_dir(&root))?)?;
-            let (mut store, _) = AuthStore::open(&root.join("authd.db"))?;
-            store.upsert_host_permissions_batch(
-                "local",
-                "dev.owo.mux",
-                &[PermReportEntry {
-                    permission: "screen_recording".into(),
-                    status: TccStatus::Denied,
-                }],
+    let cli = run_parity_case(
+        "ap-guide",
+        |_root, entry, socket, observer| {
+            let before_state = read_permissions_state(observer)?;
+            let rejection = classify_invalid_rejection(&invoke_perm(
+                entry,
+                socket,
+                "perm_guide",
+                json!({"bundle_id": "dev.owo.mux", "permission": "bogus"}),
+            )?)?;
+
+            let screen = invoke_perm(
+                entry,
+                socket,
+                "perm_guide",
+                json!({"bundle_id": "dev.owo.mux", "permission": "screen_recording"}),
             )?;
-            store.apply_bundle_dr_audit("local", "dev.owo.mux", false, "cdhash:deadbeef")?;
-            let owner = AuthService::new(store, MemoryKeychainBackend::new(), AuthConfig::default());
-            let mut daemon = AuthDaemon::connect(&socket, LIMIT, owner)?;
-            let stop = Arc::new(AtomicBool::new(false));
-            let signal = stop.clone();
-            let worker = thread::spawn(move || daemon.run_until(&signal));
-            let trace = (|| -> Result<Value> {
-                let mut observer = RpcClient::connect(&socket, LIMIT)?;
-                until(|| Ok(!read_permissions_state(&mut observer)?.is_null()))?;
-                let before_state = read_permissions_state(&mut observer)?;
+            let notif = invoke_perm(
+                entry,
+                socket,
+                "perm_guide",
+                json!({"bundle_id": "dev.owo.mux", "permission": "notifications"}),
+            )?;
+            let after_state = read_permissions_state(observer)?;
+            assert_eq!(before_state, after_state, "perm_guide must be read-only");
+            assert_eq!(
+                screen["settings_url"],
+                "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"
+            );
+            assert_eq!(
+                notif["settings_url"],
+                "x-apple.systempreferences:com.apple.Notifications-Settings.extension"
+            );
+            assert_eq!(screen["dr_stable"], false);
+            assert_eq!(notif["dr_stable"], false);
+            assert_eq!(screen["requires_app_restart"], true);
 
-                let bad = invoke_perm(
-                    entry,
-                    &socket,
-                    "perm_guide",
-                    json!({"bundle_id": "dev.owo.mux", "permission": "bogus"}),
-                )?;
-                assert_invalid_rejection(&bad)?;
+            Ok(json!({
+                "rejection": rejection,
+                "screen": screen,
+                "notif": notif,
+            }))
+        },
+        |root, owner| {
+            let adhoc_bundle = create_adhoc_signed_test_bundle(root, "OwO Mux.app", "dev.owo.mux")?;
+            owner.perm_report(owo_authd::PermReportRequest {
+                host_id: Some("local".into()),
+                bundle_id: "dev.owo.mux".into(),
+                permission: Some("screen_recording".into()),
+                status: Some(TccStatus::Denied),
+                permissions: None,
+            })?;
+            owner.perm_audit(&owo_authd::PermAuditRequest {
+                host_id: Some("local".into()),
+                bundle_paths: Some(vec![adhoc_bundle]),
+                expected_team_id: None,
+            })?;
+            Ok(())
+        },
+    )?;
 
-                let screen = invoke_perm(
-                    entry,
-                    &socket,
-                    "perm_guide",
-                    json!({"bundle_id": "dev.owo.mux", "permission": "screen_recording"}),
-                )?;
-                let notif = invoke_perm(
-                    entry,
-                    &socket,
-                    "perm_guide",
-                    json!({"bundle_id": "dev.owo.mux", "permission": "notifications"}),
-                )?;
-                let after_state = read_permissions_state(&mut observer)?;
-                assert_eq!(before_state, after_state, "perm_guide must be read-only");
-                assert_eq!(
-                    screen["settings_url"],
-                    "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"
-                );
-                assert_eq!(
-                    notif["settings_url"],
-                    "x-apple.systempreferences:com.apple.Notifications-Settings.extension"
-                );
-                assert_eq!(screen["dr_stable"], false);
-                assert_eq!(screen["requires_app_restart"], true);
-
-                Ok(json!({
-                    "screen": screen,
-                    "notif": notif,
-                    "invalid_rejected": true,
-                }))
-            })();
-            stop.store(true, Ordering::Release);
-            worker.join().map_err(|_| "authd thread panicked")??;
-            trace
-        })();
-        fs::remove_dir_all(&root)?;
-        res
-    };
-
-    let direct = run(None, "owod")?;
-    let cli = run(Some(Entry::Cli), "CLI")?;
-    let mcp = run(Some(Entry::Mcp), "MCP")?;
-    assert_eq!(direct, cli);
-    assert_eq!(cli, mcp);
-    let mut divergent = mcp.clone();
+    let mut divergent = cli.clone();
     divergent["screen"]["requires_app_restart"] = json!(false);
     assert_ne!(cli, divergent);
     println!(

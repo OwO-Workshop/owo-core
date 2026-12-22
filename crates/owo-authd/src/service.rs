@@ -1832,16 +1832,7 @@ impl<K: KeychainBackend> AuthService<K> {
         let rows = self
             .store
             .list_host_permissions(&host_id, req.bundle_id.as_deref())?;
-        let missing_count = rows
-            .iter()
-            .filter(|r| r.status != TccStatus::Granted)
-            .count();
-        let unstable_dr_bundles: BTreeSet<&str> = rows
-            .iter()
-            .filter(|r| record_has_unstable_dr(r))
-            .map(|r| r.bundle_id.as_str())
-            .collect();
-        let unstable_dr_count = unstable_dr_bundles.len();
+        let (missing_count, unstable_dr_count) = count_permission_issues(&rows);
         let items = rows
             .into_iter()
             .map(HostPermissionItem::from_record)
@@ -1875,7 +1866,10 @@ impl<K: KeychainBackend> AuthService<K> {
     }
 
     /// Runs a local in-process `Security.framework` DR stability audit over installed or
-    /// explicitly supplied `.app` bundles and persists results into `host_permissions` (`auth.perm_audit`).
+    /// explicitly supplied `.app` bundles and persists results atomically into `host_permissions`
+    /// (`auth.perm_audit`). Audits all bundles in memory before writing SQLite so mid-batch
+    /// errors leave durable state and `StateTable` untouched; duplicate `bundle_id`s across
+    /// paths aggregate fail-closed (any unstable copy marks the bundle unstable).
     pub fn perm_audit(&mut self, req: &PermAuditRequest) -> Result<PermAuditResult, AuthError> {
         let host_id = validate_concrete_host_id(req.host_id.as_deref())?;
         if host_id != RESERVED_HOST_LOCAL {
@@ -1884,17 +1878,7 @@ impl<K: KeychainBackend> AuthService<K> {
             )));
         }
 
-        let expected_team_id = match req.expected_team_id.as_deref() {
-            Some(team) => {
-                validate_team_id(team)?;
-                Some(team.to_owned())
-            }
-            None => std::env::var("OWO_TEAM_ID")
-                .ok()
-                .map(|s| s.trim().to_owned())
-                .filter(|s| !s.is_empty()),
-        };
-        if let Some(ref team) = expected_team_id {
+        if let Some(team) = req.expected_team_id.as_deref() {
             validate_team_id(team)?;
         }
 
@@ -1925,18 +1909,33 @@ impl<K: KeychainBackend> AuthService<K> {
             .unwrap_or(&default_auditor);
 
         let mut bundles: Vec<BundleAuditEntry> = Vec::with_capacity(paths.len());
-        let mut items: Vec<HostPermissionItem> = Vec::new();
         for path in &paths {
-            let entry = auditor.audit_bundle(path, expected_team_id.as_deref())?;
-            let persisted = self.store.apply_bundle_dr_audit(
-                &host_id,
-                &entry.bundle_id,
-                entry.dr_stable,
-                &entry.dr_fingerprint,
-            )?;
-            items.extend(persisted.into_iter().map(HostPermissionItem::from_record));
-            bundles.push(entry);
+            bundles.push(auditor.audit_bundle(path, req.expected_team_id.as_deref())?);
         }
+
+        // Fail-closed per-bundle aggregation: if two installed paths share a bundle_id and
+        // either copy is unstable, persist `dr_stable = false` so alerts cannot be masked.
+        let mut by_bundle: BTreeMap<&str, (bool, &str)> = BTreeMap::new();
+        for entry in &bundles {
+            by_bundle
+                .entry(entry.bundle_id.as_str())
+                .and_modify(|(stable, fp)| {
+                    if !entry.dr_stable && *stable {
+                        *stable = false;
+                        *fp = entry.dr_fingerprint.as_str();
+                    }
+                })
+                .or_insert((entry.dr_stable, entry.dr_fingerprint.as_str()));
+        }
+        let batch: Vec<(&str, bool, &str)> = by_bundle
+            .into_iter()
+            .map(|(bid, (stable, fp))| (bid, stable, fp))
+            .collect();
+        let persisted = self.store.apply_bundle_dr_audits_batch(&host_id, &batch)?;
+        let items: Vec<HostPermissionItem> = persisted
+            .into_iter()
+            .map(HostPermissionItem::from_record)
+            .collect();
 
         let stable_count = bundles.iter().filter(|b| b.dr_stable).count();
         let unstable_count = bundles.len().saturating_sub(stable_count);
@@ -1959,18 +1958,25 @@ impl<K: KeychainBackend> AuthService<K> {
         let existing =
             self.store
                 .get_host_permission(&host_id, &req.bundle_id, &req.permission)?;
-        let (current_status, dr_stable) = match existing {
-            Some(rec) => {
-                let stable = if rec.dr_fingerprint.is_some()
-                    || rec.permission == crate::permissions::CODE_SIGNING_PERMISSION_ID
-                {
-                    Some(rec.dr_stable)
-                } else {
-                    None
-                };
-                (rec.status, stable)
-            }
-            None => (TccStatus::Unknown, None),
+        let current_status = existing
+            .as_ref()
+            .map_or(TccStatus::Unknown, |rec| rec.status);
+        let dr_from_row = existing.as_ref().and_then(|rec| {
+            (rec.dr_fingerprint.is_some()
+                || rec.permission == crate::permissions::CODE_SIGNING_PERMISSION_ID)
+                .then_some(rec.dr_stable)
+        });
+        let dr_stable = match dr_from_row {
+            Some(stable) => Some(stable),
+            None if req.permission != crate::permissions::CODE_SIGNING_PERMISSION_ID => self
+                .store
+                .get_host_permission(
+                    &host_id,
+                    &req.bundle_id,
+                    crate::permissions::CODE_SIGNING_PERMISSION_ID,
+                )?
+                .map(|rec| rec.dr_stable),
+            None => None,
         };
         build_permission_guide(&req.bundle_id, &req.permission, current_status, dr_stable)
     }
@@ -1980,16 +1986,7 @@ impl<K: KeychainBackend> AuthService<K> {
             .store
             .list_host_permissions(RESERVED_HOST_LOCAL, None)?;
         let items_total = rows.len();
-        let missing_count = rows
-            .iter()
-            .filter(|r| r.status != TccStatus::Granted)
-            .count();
-        let unstable_dr_bundles: BTreeSet<&str> = rows
-            .iter()
-            .filter(|r| record_has_unstable_dr(r))
-            .map(|r| r.bundle_id.as_str())
-            .collect();
-        let unstable_dr_count = unstable_dr_bundles.len();
+        let (missing_count, unstable_dr_count) = count_permission_issues(&rows);
 
         let summary_state = if rows.is_empty() {
             SummaryState::Idle
@@ -2596,6 +2593,19 @@ fn perm_guide_command() -> CommandSpec {
     command
 }
 
+fn count_permission_issues(rows: &[HostPermissionRecord]) -> (usize, usize) {
+    let missing = rows
+        .iter()
+        .filter(|r| r.status != TccStatus::Granted)
+        .count();
+    let unstable_bundles: BTreeSet<&str> = rows
+        .iter()
+        .filter(|r| record_has_unstable_dr(r))
+        .map(|r| r.bundle_id.as_str())
+        .collect();
+    (missing, unstable_bundles.len())
+}
+
 fn compact_permission_state_item(rec: &HostPermissionRecord) -> Value {
     let mut obj = Map::new();
     obj.insert("bundle_id".to_owned(), Value::String(rec.bundle_id.clone()));
@@ -2606,13 +2616,9 @@ fn compact_permission_state_item(rec: &HostPermissionRecord) -> Value {
     );
     obj.insert("dr_stable".to_owned(), Value::Bool(rec.dr_stable));
     if let Some(ref fp) = rec.dr_fingerprint {
-        let mut end = fp.len().min(40);
-        while end > 0 && !fp.is_char_boundary(end) {
-            end -= 1;
-        }
         obj.insert(
             "dr_fingerprint".to_owned(),
-            Value::String(fp[..end].to_owned()),
+            Value::String(fp.get(..40).unwrap_or(fp).to_owned()),
         );
     }
     obj.insert(

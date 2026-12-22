@@ -384,6 +384,7 @@ impl PermissionsState {
         self.schema_version == other.schema_version
             && self.service_id == other.service_id
             && self.gui_capable == other.gui_capable
+            && self.permissions == other.permissions
             && self.items.len() == other.items.len()
             && self
                 .items

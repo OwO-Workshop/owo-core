@@ -3334,6 +3334,19 @@ fn authd_db_v1_to_v2_migration_preserves_rows_and_creates_pre_v2_backup(
     let tmp = TempDir::new()?;
     let db_path = tmp.path().join("products").join("authd").join("authd.db");
 
+    // Verify embedded owo-component.json sqlite_dbs schema_version matches AUTHD_DB_SCHEMA_VERSION.
+    let manifest = owo_authd::validate_component_manifest(owo_authd::COMPONENT_MANIFEST_JSON)?;
+    let db_schema_ver = manifest
+        .get("storage")
+        .and_then(|s| s.get("sqlite_dbs"))
+        .and_then(|a| a.get(0))
+        .and_then(|d| d.get("schema_version"))
+        .and_then(serde_json::Value::as_u64);
+    assert_eq!(
+        db_schema_ver,
+        Some(u64::from(owo_authd::AUTHD_DB_SCHEMA_VERSION))
+    );
+
     // 1. Seed a real v1 authd.db with existing profile metadata.
     let v1_only = &authd_db_migrations()[..1];
     let (mut store_v1, out_v1) = AuthStore::open_with_migrations(&db_path, v1_only)?;
@@ -3482,6 +3495,104 @@ fn perm_audit_security_framework_detects_adhoc_tampered_and_team_dr(
     assert_eq!(guide.dr_stable, Some(false));
     assert!(guide.steps.iter().any(|s| s.contains("unstable or ad-hoc")));
 
+    // Guide warns about unstable DR even for an unreported permission (falls back to code_signing row).
+    let unreported_guide = svc.perm_guide(&PermGuideRequest {
+        host_id: Some("local".into()),
+        bundle_id: "dev.owo.mux".into(),
+        permission: "screen_recording".into(),
+    })?;
+    assert_eq!(unreported_guide.current_status, TccStatus::Unknown);
+    assert_eq!(unreported_guide.dr_stable, Some(false));
+    assert!(unreported_guide
+        .steps
+        .iter()
+        .any(|s| s.contains("unstable or ad-hoc")));
+
+    // Symlink bundle (including trailing-slash lstat bypass attempt) must fail closed.
+    let link_app = tmp.path().join("OwO Link.app");
+    symlink(&app_dir, &link_app)?;
+    let trailing_slash = format!("{}/", link_app.display());
+    assert!(svc
+        .perm_audit(&PermAuditRequest {
+            host_id: Some("local".into()),
+            bundle_paths: Some(vec![trailing_slash]),
+            expected_team_id: None,
+        })
+        .is_err());
+    assert!(matches!(
+        svc.perm_audit(&PermAuditRequest {
+            host_id: Some("local".into()),
+            bundle_paths: Some(vec![link_app.to_string_lossy().into_owned()]),
+            expected_team_id: None,
+        }),
+        Err(AuthError::SymlinkRefused(_))
+    ));
+
+    // Mid-batch audit failure must leave SQLite completely untouched (no partial commit).
+    let fresh_db = tmp.path().join("atomic_audit.db");
+    let (fresh_store, _) = AuthStore::open(&fresh_db)?;
+    let mut atomic_svc = AuthService::new(fresh_store, MemoryKeychainBackend::new(), AuthConfig::default());
+    let missing_app = tmp.path().join("OwO Missing.app");
+    assert!(atomic_svc
+        .perm_audit(&PermAuditRequest {
+            host_id: Some("local".into()),
+            bundle_paths: Some(vec![
+                app_dir.to_string_lossy().into_owned(),
+                missing_app.to_string_lossy().into_owned(),
+            ]),
+            expected_team_id: None,
+        })
+        .is_err());
+    assert!(atomic_svc
+        .perm_list(&PermListRequest {
+            host_id: Some("local".into()),
+            bundle_id: None,
+        })?
+        .items
+        .is_empty());
+
+    // Duplicate bundle_id across two paths aggregates fail-closed (unstable wins over stable).
+    struct DualCopyAuditor;
+    impl owo_authd::BundleAuditor for DualCopyAuditor {
+        fn audit_bundle(
+            &self,
+            path: &std::path::Path,
+            expected_team_id: Option<&str>,
+        ) -> Result<owo_authd::BundleAuditEntry, AuthError> {
+            let is_adhoc = path.to_string_lossy().contains("adhoc");
+            let inspection = BundleSigningInspection {
+                bundle_id: "dev.owo.mux".into(),
+                signature_valid: true,
+                validity_status: 0,
+                is_adhoc,
+                signing_identifier: Some("dev.owo.mux".into()),
+                team_identifier: (!is_adhoc).then(|| "TEAM123456".into()),
+                cdhash_bytes: Some(vec![0xaa, 0xbb]),
+                designated_requirement: Some(if is_adhoc {
+                    "cdhash H\"aabb\"".into()
+                } else {
+                    "identifier \"dev.owo.mux\" and anchor apple generic and certificate leaf[subject.OU] = \"TEAM123456\"".into()
+                }),
+            };
+            Ok(evaluate_dr_stability(path, &inspection, expected_team_id))
+        }
+    }
+    atomic_svc.set_bundle_auditor(Box::new(DualCopyAuditor));
+    let dual = atomic_svc.perm_audit(&PermAuditRequest {
+        host_id: Some("local".into()),
+        bundle_paths: Some(vec![
+            "/tmp/adhoc/OwO Mux.app".into(),
+            "/tmp/prod/OwO Mux.app".into(),
+        ]),
+        expected_team_id: Some("TEAM123456".into()),
+    })?;
+    assert_eq!(dual.audited_count, 2);
+    assert_eq!(dual.stable_count, 1);
+    assert_eq!(dual.unstable_count, 1);
+    assert_eq!(dual.items.len(), 1);
+    assert!(!dual.items[0].dr_stable);
+    assert_eq!(dual.items[0].status, TccStatus::Denied);
+
     // Tamper with sealed Info.plist -> Security.framework detects invalid signature offline.
     fs::write(
         app_dir.join("Contents").join("Info.plist"),
@@ -3510,7 +3621,6 @@ fn perm_audit_security_framework_detects_adhoc_tampered_and_team_dr(
                 "identifier \"dev.owo.mux\" and anchor apple generic and certificate leaf[subject.OU] = \"TEAM123456\""
                     .into(),
             ),
-            designated_requirement_bytes: Some(b"valid-team-dr".to_vec()),
         },
         Some("TEAM123456"),
     );

@@ -2,14 +2,14 @@
 //! Requirement (DR) Auditor, and display-blind System Settings deep-link guide for `owo-authd`.
 //!
 //! Strictly Zone B1 zero-network: all `Security.framework` calls pass `kSecCSNoNetworkAccess`
-//! and zero network crates or `std::net::` calls exist anywhere in this module.
+//! and zero HTTP crates or network sockets exist anywhere in this module.
 
 use std::collections::BTreeSet;
-use std::fmt;
 use std::fs;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
+use owo_ctl::{bytes_to_lower_hex, sha256_hex};
 use serde::{Deserialize, Serialize};
 
 use crate::error::AuthError;
@@ -23,17 +23,17 @@ pub const CODE_SIGNING_PERMISSION_ID: &str = "code_signing";
 pub const STATE_KEY_PERMISSIONS_LOCAL: &str = "permissions.local";
 
 /// Canonical `permissions.local` / `auth.perm_list` schema version.
-pub const PERMISSIONS_REGISTRY_SCHEMA_VERSION: u32 = 1;
+pub(crate) const PERMISSIONS_REGISTRY_SCHEMA_VERSION: u32 = 1;
 
 /// Environment variable overriding `/Applications` + `~/Applications` bundle discovery.
 /// An explicitly empty value (`OWO_APP_BUNDLE_DIRS=""`) disables host scanning for hermetic CI.
-pub const OWO_APP_BUNDLE_DIRS_ENV: &str = "OWO_APP_BUNDLE_DIRS";
+const OWO_APP_BUNDLE_DIRS_ENV: &str = "OWO_APP_BUNDLE_DIRS";
 
 /// Maximum entries accepted in a single `auth.perm_report` batch.
-pub const MAX_PERM_REPORT_BATCH: usize = 32;
+const MAX_PERM_REPORT_BATCH: usize = 32;
 
 /// Maximum bundle paths accepted in a single `auth.perm_audit` call.
-pub const MAX_PERM_AUDIT_BUNDLES: usize = 32;
+pub(crate) const MAX_PERM_AUDIT_BUNDLES: usize = 32;
 
 /// Normalized macOS TCC / code-signing status stored in `host_permissions`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -57,12 +57,6 @@ impl TccStatus {
             Self::Restricted => "restricted",
             Self::Unknown => "unknown",
         }
-    }
-}
-
-impl fmt::Display for TccStatus {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
     }
 }
 
@@ -98,7 +92,7 @@ pub struct HostPermissionRecord {
 
 /// Static catalog entry describing a canonical macOS permission and its System Settings deep link.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PermissionGuideMeta {
+pub(crate) struct PermissionGuideMeta {
     pub id: &'static str,
     pub label: &'static str,
     pub settings_url: &'static str,
@@ -107,7 +101,7 @@ pub struct PermissionGuideMeta {
 }
 
 /// Canonical macOS permissions catalog supported by `owo-authd`.
-pub const PERMISSION_CATALOG: &[PermissionGuideMeta] = &[
+const PERMISSION_CATALOG: &[PermissionGuideMeta] = &[
     PermissionGuideMeta {
         id: "accessibility",
         label: "Accessibility",
@@ -195,18 +189,14 @@ pub const PERMISSION_CATALOG: &[PermissionGuideMeta] = &[
     },
 ];
 
-/// Looks up static metadata for a canonical permission ID.
-#[must_use]
-pub fn lookup_permission_meta(permission: &str) -> Option<&'static PermissionGuideMeta> {
+fn lookup_permission_meta(permission: &str) -> Option<&'static PermissionGuideMeta> {
     PERMISSION_CATALOG.iter().find(|meta| meta.id == permission)
 }
 
-/// Maps a known OwO bundle identifier to its friendly display name.
-#[must_use]
-pub fn app_display_name(bundle_id: &str) -> String {
+fn app_display_name(bundle_id: &str) -> String {
     match bundle_id {
         "dev.owo.mux" => "OwO Mux".to_owned(),
-        "dev.owo.speak" => "OwO Speak".to_owned(),
+        "dev.owo.speak" | "dev.owo-workshop.owo-speak" => "OwO Speak".to_owned(),
         "dev.owo.macros" | "dev.owo.macrosd" => "OwO Macros".to_owned(),
         "dev.owo.hardware" | "dev.owo.hw-broker" => "OwO Hardware".to_owned(),
         "dev.owo.print" => "OwO Print".to_owned(),
@@ -216,7 +206,7 @@ pub fn app_display_name(bundle_id: &str) -> String {
 }
 
 /// Validates a reverse-DNS bundle identifier (e.g. `dev.owo.mux`).
-pub fn validate_bundle_id(bundle_id: &str) -> Result<(), AuthError> {
+pub(crate) fn validate_bundle_id(bundle_id: &str) -> Result<(), AuthError> {
     let bytes = bundle_id.as_bytes();
     if bytes.is_empty() || bytes.len() > 128 {
         return Err(AuthError::InvalidParams(
@@ -245,7 +235,7 @@ pub fn validate_bundle_id(bundle_id: &str) -> Result<(), AuthError> {
 
 /// Validates a canonical permission identifier. When `allow_code_signing` is `false`
 /// (e.g. `auth.perm_report`), rejects `code_signing` so callers cannot spoof audit results.
-pub fn validate_permission_id(
+pub(crate) fn validate_permission_id(
     permission: &str,
     allow_code_signing: bool,
 ) -> Result<&'static PermissionGuideMeta, AuthError> {
@@ -269,7 +259,7 @@ pub fn validate_permission_id(
 }
 
 /// Validates a persisted DR fingerprint string.
-pub fn validate_dr_fingerprint(fingerprint: &str) -> Result<(), AuthError> {
+pub(crate) fn validate_dr_fingerprint(fingerprint: &str) -> Result<(), AuthError> {
     if fingerprint.is_empty() || fingerprint.len() > 128 {
         return Err(AuthError::InvalidParams(
             "dr_fingerprint length must be 1..=128 bytes".to_owned(),
@@ -288,8 +278,10 @@ pub fn validate_dr_fingerprint(fingerprint: &str) -> Result<(), AuthError> {
 }
 
 /// Validates an optional Apple Team ID (`subject.OU`) filter.
-pub fn validate_team_id(team_id: &str) -> Result<(), AuthError> {
-    if team_id.is_empty() || team_id.len() > 32 || !team_id.bytes().all(|b| b.is_ascii_alphanumeric())
+pub(crate) fn validate_team_id(team_id: &str) -> Result<(), AuthError> {
+    if team_id.is_empty()
+        || team_id.len() > 32
+        || !team_id.bytes().all(|b| b.is_ascii_alphanumeric())
     {
         return Err(AuthError::InvalidParams(format!(
             "expected_team_id '{team_id}' must be 1..=32 ASCII alphanumeric characters"
@@ -299,7 +291,8 @@ pub fn validate_team_id(team_id: &str) -> Result<(), AuthError> {
 }
 
 /// Validates an explicit `.app` bundle path passed to `auth.perm_audit`.
-pub fn validate_bundle_path(raw: &str) -> Result<PathBuf, AuthError> {
+/// Rejects trailing slashes so POSIX `lstat` cannot silently dereference a symlinked bundle.
+pub(crate) fn validate_bundle_path(raw: &str) -> Result<PathBuf, AuthError> {
     if raw.is_empty() || raw.len() > 1024 {
         return Err(AuthError::InvalidParams(
             "bundle path length must be 1..=1024 bytes".to_owned(),
@@ -310,6 +303,11 @@ pub fn validate_bundle_path(raw: &str) -> Result<PathBuf, AuthError> {
             "bundle path must not contain control characters".to_owned(),
         ));
     }
+    if raw.len() > 1 && raw.ends_with('/') {
+        return Err(AuthError::InvalidParams(format!(
+            "bundle path '{raw}' must not end with a trailing '/'"
+        )));
+    }
     reject_raw_credentials("bundle_path", raw)?;
     let path = PathBuf::from(raw);
     if !path.is_absolute() {
@@ -317,9 +315,9 @@ pub fn validate_bundle_path(raw: &str) -> Result<PathBuf, AuthError> {
             "bundle path '{raw}' must be an absolute path"
         )));
     }
-    if path.components().any(|c| matches!(c, Component::ParentDir)) {
+    if raw.split('/').any(|seg| seg == "." || seg == "..") {
         return Err(AuthError::InvalidParams(format!(
-            "bundle path '{raw}' must not contain '..' traversal segments"
+            "bundle path '{raw}' must not contain '.' or '..' segments"
         )));
     }
     Ok(path)
@@ -373,8 +371,9 @@ impl HostPermissionItem {
 
 /// Returns `true` when a persisted row indicates a broken or unstable Designated Requirement.
 #[must_use]
-pub fn record_has_unstable_dr(rec: &HostPermissionRecord) -> bool {
-    !rec.dr_stable && (rec.dr_fingerprint.is_some() || rec.permission == CODE_SIGNING_PERMISSION_ID)
+pub(crate) fn record_has_unstable_dr(rec: &HostPermissionRecord) -> bool {
+    !rec.dr_stable
+        && (rec.dr_fingerprint.is_some() || rec.permission == CODE_SIGNING_PERMISSION_ID)
 }
 
 /// Request arguments for `auth.perm_list`.
@@ -424,7 +423,9 @@ pub struct PermReportRequest {
 
 impl PermReportRequest {
     /// Normalizes single or batch request forms into a validated non-empty entry list.
-    pub fn into_entries(self) -> Result<(Option<String>, String, Vec<PermReportEntry>), AuthError> {
+    pub(crate) fn into_entries(
+        self,
+    ) -> Result<(Option<String>, String, Vec<PermReportEntry>), AuthError> {
         validate_bundle_id(&self.bundle_id)?;
         let entries = match (self.permission, self.status, self.permissions) {
             (Some(permission), Some(status), None) => vec![PermReportEntry { permission, status }],
@@ -501,7 +502,6 @@ pub struct BundleSigningInspection {
     pub team_identifier: Option<String>,
     pub cdhash_bytes: Option<Vec<u8>>,
     pub designated_requirement: Option<String>,
-    pub designated_requirement_bytes: Option<Vec<u8>>,
 }
 
 /// Structured per-bundle verdict returned by `auth.perm_audit`.
@@ -646,8 +646,7 @@ pub fn evaluate_dr_stability(
             }
             if team_ok {
                 if let Some(team) = inspection.team_identifier.as_deref() {
-                    let has_ou = dr.contains("subject.OU") && dr.contains(team);
-                    if !has_ou {
+                    if !dr_mentions_team_ou(dr, team) {
                         issues.push(format!(
                             "Designated Requirement does not pin certificate leaf[subject.OU] = \"{team}\""
                         ));
@@ -660,14 +659,12 @@ pub fn evaluate_dr_stability(
         }
     }
 
-    let cdhash = inspection.cdhash_bytes.as_deref().map(hex_encode_lower);
-    let dr_fingerprint = if let Some(ref dr_bytes) = inspection.designated_requirement_bytes {
-        format!("sha256:{}", &sha256_hex(dr_bytes)[..32])
-    } else if let Some(ref dr_text) = inspection.designated_requirement {
-        format!("sha256:{}", &sha256_hex(dr_text.as_bytes())[..32])
+    let cdhash = inspection.cdhash_bytes.as_deref().map(bytes_to_lower_hex);
+    let dr_fingerprint = if let Some(ref dr_text) = inspection.designated_requirement {
+        let digest = sha256_hex(dr_text.as_bytes());
+        format!("sha256:{}", digest.get(..32).unwrap_or(&digest))
     } else if let Some(ref hash_hex) = cdhash {
-        let end = hash_hex.len().min(32);
-        format!("cdhash:{}", &hash_hex[..end])
+        format!("cdhash:{}", hash_hex.get(..32).unwrap_or(hash_hex))
     } else {
         "unsigned".to_owned()
     };
@@ -702,8 +699,32 @@ fn dr_mentions_identifier(dr: &str, bundle_id: &str) -> bool {
     })
 }
 
+fn dr_mentions_team_ou(dr: &str, team: &str) -> bool {
+    let quoted_val = format!("\"{team}\"");
+    for (idx, _) in dr.match_indices("subject.OU]") {
+        let rest = dr[idx + "subject.OU]".len()..].trim_start();
+        let Some(after_eq) = rest.strip_prefix('=') else {
+            continue;
+        };
+        let rhs = after_eq.trim_start();
+        if rhs.starts_with(&quoted_val) {
+            return true;
+        }
+        if let Some(tail) = rhs.strip_prefix(team) {
+            if tail
+                .as_bytes()
+                .first()
+                .is_none_or(|b| b.is_ascii_whitespace() || matches!(b, b')' | b';'))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Builds a display-blind plain-English approval walkthrough + verified System Settings URL.
-pub fn build_permission_guide(
+pub(crate) fn build_permission_guide(
     bundle_id: &str,
     permission: &str,
     current_status: TccStatus,
@@ -765,7 +786,7 @@ pub fn build_permission_guide(
 
 /// Discovers installed `OwO *.app` bundles from `OWO_APP_BUNDLE_DIRS` (if set) or
 /// `/Applications` and `$HOME/Applications`. Rejects symlinks and `..` traversal.
-pub fn discover_owo_app_bundles() -> Result<Vec<PathBuf>, AuthError> {
+pub(crate) fn discover_owo_app_bundles() -> Result<Vec<PathBuf>, AuthError> {
     let dirs = resolve_app_bundle_dirs(
         std::env::var_os(OWO_APP_BUNDLE_DIRS_ENV).as_deref(),
         std::env::var_os("HOME").as_deref(),
@@ -816,9 +837,14 @@ fn resolve_app_bundle_dirs(
             if dir.as_os_str().is_empty() {
                 continue;
             }
-            if !dir.is_absolute() || dir.components().any(|c| matches!(c, Component::ParentDir)) {
+            if !dir.is_absolute()
+                || dir
+                    .to_string_lossy()
+                    .split('/')
+                    .any(|seg| seg == "." || seg == "..")
+            {
                 return Err(AuthError::InvalidParams(format!(
-                    "{OWO_APP_BUNDLE_DIRS_ENV} entry '{}' must be an absolute path without '..'",
+                    "{OWO_APP_BUNDLE_DIRS_ENV} entry '{}' must be an absolute path without '.' or '..'",
                     dir.display()
                 )));
             }
@@ -836,8 +862,9 @@ fn resolve_app_bundle_dirs(
         let home_path = PathBuf::from(home);
         if home_path.is_absolute()
             && !home_path
-                .components()
-                .any(|c| matches!(c, Component::ParentDir))
+                .to_string_lossy()
+                .split('/')
+                .any(|seg| seg == "." || seg == "..")
         {
             let user_apps = home_path.join("Applications");
             if seen.insert(user_apps.clone()) {
@@ -871,17 +898,24 @@ impl BundleAuditor for MacOsSecurityAuditor {
     }
 }
 
-/// Extracts `CFBundleIdentifier` from `<bundle>/Contents/Info.plist` when present in XML plist form.
-fn read_info_plist_bundle_id(bundle_path: &Path) -> Option<String> {
-    let plist_path = bundle_path.join("Contents").join("Info.plist");
+/// Fallback XML `Info.plist` reader for unsigned bundles where `kSecCodeInfoPList` is absent.
+/// Verifies neither `Contents` nor `Info.plist` is a symlink and requires `<string>` immediately
+/// following `<key>CFBundleIdentifier</key>`.
+fn read_xml_info_plist_bundle_id(bundle_path: &Path) -> Option<String> {
+    let contents_dir = bundle_path.join("Contents");
+    let contents_meta = fs::symlink_metadata(&contents_dir).ok()?;
+    if contents_meta.file_type().is_symlink() || !contents_meta.is_dir() {
+        return None;
+    }
+    let plist_path = contents_dir.join("Info.plist");
     let meta = fs::symlink_metadata(&plist_path).ok()?;
     if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > 256 * 1024 {
         return None;
     }
     let content = fs::read_to_string(&plist_path).ok()?;
     let key_tag = "<key>CFBundleIdentifier</key>";
-    let after_key = content.split_once(key_tag)?.1;
-    let after_str_open = after_key.split_once("<string>")?.1;
+    let after_key = content.split_once(key_tag)?.1.trim_start();
+    let after_str_open = after_key.strip_prefix("<string>")?;
     let raw_id = after_str_open.split_once("</string>")?.0.trim();
     if validate_bundle_id(raw_id).is_ok() {
         Some(raw_id.to_owned())
@@ -904,11 +938,11 @@ fn inspect_bundle_with_security_framework(
     if meta.file_type().is_symlink() {
         return Err(AuthError::SymlinkRefused(bundle_path.to_path_buf()));
     }
-    let plist_bundle_id = read_info_plist_bundle_id(bundle_path);
+    let xml_plist_bundle_id = read_xml_info_plist_bundle_id(bundle_path);
     let inspection = macos_security::inspect_static_code(
         bundle_path,
         meta.is_dir(),
-        plist_bundle_id.as_deref(),
+        xml_plist_bundle_id.as_deref(),
     )?;
     Ok(evaluate_dr_stability(
         bundle_path,
@@ -929,7 +963,7 @@ fn inspect_bundle_with_security_framework(
 
 #[cfg(target_os = "macos")]
 mod macos_security {
-    use std::ffi::{c_char, c_void, CStr};
+    use std::ffi::c_void;
     use std::os::unix::ffi::OsStrExt;
     use std::path::Path;
     use std::ptr;
@@ -941,13 +975,18 @@ mod macos_security {
     const K_SEC_CS_DEFAULT_FLAGS: u32 = 0;
     const K_SEC_CS_CHECK_ALL_ARCHITECTURES: u32 = 1 << 0;
     const K_SEC_CS_SIGNING_INFORMATION: u32 = 1 << 1;
-    const K_SEC_CS_REQUIREMENT_INFORMATION: u32 = 1 << 2;
     const K_SEC_CS_NO_NETWORK_ACCESS: u32 = 1 << 29;
     const K_SEC_CODE_SIGNATURE_ADHOC: u32 = 0x0002;
     const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
     const K_CF_NUMBER_SINT64_TYPE: isize = 4;
-    const MAX_CF_STRING_BYTES: usize = 8_192;
-    const MAX_CF_DATA_BYTES: usize = 65_536;
+    const MAX_CF_BYTES: usize = 65_536;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CFRange {
+        location: isize,
+        length: isize,
+    }
 
     #[link(name = "CoreFoundation", kind = "framework")]
     unsafe extern "C" {
@@ -959,14 +998,27 @@ mod macos_security {
             buf_len: isize,
             is_directory: u8,
         ) -> *const c_void;
+        fn CFDictionaryGetTypeID() -> usize;
         fn CFDictionaryGetValue(dict: *const c_void, key: *const c_void) -> *const c_void;
         fn CFStringGetTypeID() -> usize;
-        fn CFStringGetCString(
+        fn CFStringGetLength(the_string: *const c_void) -> isize;
+        fn CFStringGetBytes(
             the_string: *const c_void,
-            buffer: *mut c_char,
-            buffer_size: isize,
+            range: CFRange,
             encoding: u32,
-        ) -> u8;
+            loss_byte: u8,
+            is_external_representation: u8,
+            buffer: *mut u8,
+            max_buf_len: isize,
+            used_buf_len: *mut isize,
+        ) -> isize;
+        fn CFStringCreateWithBytes(
+            alloc: *const c_void,
+            bytes: *const u8,
+            num_bytes: isize,
+            encoding: u32,
+            is_external_representation: u8,
+        ) -> *const c_void;
         fn CFNumberGetTypeID() -> usize;
         fn CFNumberGetValue(number: *const c_void, the_type: isize, value_ptr: *mut c_void) -> u8;
         fn CFDataGetTypeID() -> usize;
@@ -980,6 +1032,7 @@ mod macos_security {
         static kSecCodeInfoTeamIdentifier: *const c_void;
         static kSecCodeInfoFlags: *const c_void;
         static kSecCodeInfoUnique: *const c_void;
+        static kSecCodeInfoPList: *const c_void;
 
         fn SecStaticCodeCreateWithPath(
             path: *const c_void,
@@ -1005,11 +1058,6 @@ mod macos_security {
             requirement: *const c_void,
             flags: u32,
             text: *mut *const c_void,
-        ) -> i32;
-        fn SecRequirementCopyData(
-            requirement: *const c_void,
-            flags: u32,
-            data: *mut *const c_void,
         ) -> i32;
     }
 
@@ -1046,21 +1094,55 @@ mod macos_security {
         if unsafe { CFGetTypeID(cf_str) != CFStringGetTypeID() } {
             return None;
         }
-        let mut buf = vec![0u8; MAX_CF_STRING_BYTES];
-        // SAFETY: `buf` is writable for `MAX_CF_STRING_BYTES` bytes.
-        let ok = unsafe {
-            CFStringGetCString(
-                cf_str,
-                buf.as_mut_ptr().cast::<c_char>(),
-                MAX_CF_STRING_BYTES as isize,
-                K_CF_STRING_ENCODING_UTF8,
-            )
-        };
-        if ok == 0 {
+        // SAFETY: verified CFStringRef above.
+        let char_len = unsafe { CFStringGetLength(cf_str) };
+        if char_len < 0 {
             return None;
         }
-        let cstr = CStr::from_bytes_until_nul(&buf).ok()?;
-        Some(cstr.to_string_lossy().into_owned())
+        let range = CFRange {
+            location: 0,
+            length: char_len,
+        };
+        let mut needed: isize = 0;
+        // SAFETY: passing null buffer queries exact UTF-8 byte length without writing.
+        let converted = unsafe {
+            CFStringGetBytes(
+                cf_str,
+                range,
+                K_CF_STRING_ENCODING_UTF8,
+                0,
+                0,
+                ptr::null_mut(),
+                0,
+                &mut needed,
+            )
+        };
+        if converted != char_len || needed < 0 {
+            return None;
+        }
+        let len_usize = usize::try_from(needed).ok()?;
+        if len_usize > MAX_CF_BYTES {
+            return None;
+        }
+        let mut buf = vec![0u8; len_usize];
+        let mut written: isize = 0;
+        // SAFETY: `buf` is writable for `needed` bytes.
+        let copied = unsafe {
+            CFStringGetBytes(
+                cf_str,
+                range,
+                K_CF_STRING_ENCODING_UTF8,
+                0,
+                0,
+                buf.as_mut_ptr(),
+                needed,
+                &mut written,
+            )
+        };
+        if copied != char_len || written != needed || buf.contains(&0) {
+            return None;
+        }
+        String::from_utf8(buf).ok()
     }
 
     fn cf_data_to_vec(cf_data: *const c_void) -> Option<Vec<u8>> {
@@ -1077,7 +1159,7 @@ mod macos_security {
             return None;
         }
         let len_usize = usize::try_from(len).ok()?;
-        if len_usize > MAX_CF_DATA_BYTES {
+        if len_usize > MAX_CF_BYTES {
             return None;
         }
         // SAFETY: verified non-empty CFDataRef above; pointer is valid for `len_usize` bytes.
@@ -1091,7 +1173,7 @@ mod macos_security {
     }
 
     fn cf_dict_string(dict: *const c_void, key: *const c_void) -> Option<String> {
-        // SAFETY: `dict` is a valid CFDictionaryRef and `key` is a static CFStringRef.
+        // SAFETY: `dict` is a valid CFDictionaryRef and `key` is a valid CFStringRef.
         let val = unsafe { CFDictionaryGetValue(dict, key) };
         cf_string_to_rust(val)
     }
@@ -1127,10 +1209,40 @@ mod macos_security {
         u32::try_from(num).ok()
     }
 
+    /// Reads `CFBundleIdentifier` from `kSecCodeInfoPList` (supports both XML and binary `bplist00`).
+    fn cf_info_plist_bundle_id(info_dict: *const c_void) -> Option<String> {
+        // SAFETY: `info_dict` is a valid CFDictionaryRef and `kSecCodeInfoPList` is static.
+        let plist_val = unsafe { CFDictionaryGetValue(info_dict, kSecCodeInfoPList) };
+        if plist_val.is_null() {
+            return None;
+        }
+        // SAFETY: `plist_val` is a valid CFTypeRef.
+        if unsafe { CFGetTypeID(plist_val) != CFDictionaryGetTypeID() } {
+            return None;
+        }
+        let key_bytes = b"CFBundleIdentifier";
+        // SAFETY: `key_bytes` is valid UTF-8 with length `key_bytes.len()`.
+        let cf_key = OwnedCfRef::new(unsafe {
+            CFStringCreateWithBytes(
+                ptr::null(),
+                key_bytes.as_ptr(),
+                key_bytes.len() as isize,
+                K_CF_STRING_ENCODING_UTF8,
+                0,
+            )
+        })?;
+        let candidate = cf_dict_string(plist_val, cf_key.as_ptr())?;
+        if validate_bundle_id(&candidate).is_ok() {
+            Some(candidate)
+        } else {
+            None
+        }
+    }
+
     pub(super) fn inspect_static_code(
         bundle_path: &Path,
         is_dir: bool,
-        plist_bundle_id: Option<&str>,
+        xml_plist_bundle_id: Option<&str>,
     ) -> Result<BundleSigningInspection, AuthError> {
         let raw_bytes = bundle_path.as_os_str().as_bytes();
         let buf_len = isize::try_from(raw_bytes.len()).map_err(|_| {
@@ -1158,7 +1270,7 @@ mod macos_security {
             SecStaticCodeCreateWithPath(url.as_ptr(), K_SEC_CS_DEFAULT_FLAGS, &mut static_raw)
         };
         if create_status != ERR_SEC_SUCCESS {
-            let fallback_id = resolve_bundle_id(plist_bundle_id, None, bundle_path)?;
+            let fallback_id = resolve_bundle_id(xml_plist_bundle_id, None, bundle_path)?;
             return Ok(BundleSigningInspection {
                 bundle_id: fallback_id,
                 signature_valid: false,
@@ -1168,7 +1280,6 @@ mod macos_security {
                 team_identifier: None,
                 cdhash_bytes: None,
                 designated_requirement: None,
-                designated_requirement_bytes: None,
             });
         }
         let static_code = OwnedCfRef::new(static_raw).ok_or_else(|| {
@@ -1191,30 +1302,33 @@ mod macos_security {
         let info_status = unsafe {
             SecCodeCopySigningInformation(
                 static_code.as_ptr(),
-                K_SEC_CS_SIGNING_INFORMATION | K_SEC_CS_REQUIREMENT_INFORMATION,
+                K_SEC_CS_SIGNING_INFORMATION,
                 &mut info_raw,
             )
         };
-        let (signing_identifier, team_identifier, is_adhoc, cdhash_bytes) =
+        let (signing_identifier, team_identifier, is_adhoc, cdhash_bytes, sec_plist_bundle_id) =
             if info_status == ERR_SEC_SUCCESS {
                 if let Some(info) = OwnedCfRef::new(info_raw) {
                     // SAFETY: `kSecCodeInfo*` are valid static CFStringRef symbols from Security.framework.
                     let sig_id = unsafe { cf_dict_string(info.as_ptr(), kSecCodeInfoIdentifier) };
                     let team_id =
                         unsafe { cf_dict_string(info.as_ptr(), kSecCodeInfoTeamIdentifier) };
-                    let flags = unsafe { cf_dict_u32(info.as_ptr(), kSecCodeInfoFlags) }.unwrap_or(0);
+                    let flags =
+                        unsafe { cf_dict_u32(info.as_ptr(), kSecCodeInfoFlags) }.unwrap_or(0);
                     let cdhash = unsafe { cf_dict_data(info.as_ptr(), kSecCodeInfoUnique) };
+                    let plist_id = cf_info_plist_bundle_id(info.as_ptr());
                     (
                         sig_id,
                         team_id,
                         (flags & K_SEC_CODE_SIGNATURE_ADHOC) != 0,
                         cdhash,
+                        plist_id,
                     )
                 } else {
-                    (None, None, false, None)
+                    (None, None, false, None, None)
                 }
             } else {
-                (None, None, false, None)
+                (None, None, false, None, None)
             };
 
         let mut req_raw: *const c_void = ptr::null();
@@ -1226,44 +1340,26 @@ mod macos_security {
                 &mut req_raw,
             )
         };
-        let (designated_requirement, designated_requirement_bytes) =
-            if req_status == ERR_SEC_SUCCESS {
-                if let Some(req) = OwnedCfRef::new(req_raw) {
-                    let mut text_raw: *const c_void = ptr::null();
-                    // SAFETY: `req` is a valid SecRequirementRef.
-                    let text_ok = unsafe {
-                        SecRequirementCopyString(
-                            req.as_ptr(),
-                            K_SEC_CS_DEFAULT_FLAGS,
-                            &mut text_raw,
-                        )
-                    };
-                    let dr_text = if text_ok == ERR_SEC_SUCCESS {
-                        OwnedCfRef::new(text_raw).and_then(|s| cf_string_to_rust(s.as_ptr()))
-                    } else {
-                        None
-                    };
-
-                    let mut data_raw: *const c_void = ptr::null();
-                    // SAFETY: `req` is a valid SecRequirementRef.
-                    let data_ok = unsafe {
-                        SecRequirementCopyData(req.as_ptr(), K_SEC_CS_DEFAULT_FLAGS, &mut data_raw)
-                    };
-                    let dr_bytes = if data_ok == ERR_SEC_SUCCESS {
-                        OwnedCfRef::new(data_raw).and_then(|d| cf_data_to_vec(d.as_ptr()))
-                    } else {
-                        None
-                    };
-                    (dr_text, dr_bytes)
+        let designated_requirement = if req_status == ERR_SEC_SUCCESS {
+            OwnedCfRef::new(req_raw).and_then(|req| {
+                let mut text_raw: *const c_void = ptr::null();
+                // SAFETY: `req` is a valid SecRequirementRef.
+                let text_ok = unsafe {
+                    SecRequirementCopyString(req.as_ptr(), K_SEC_CS_DEFAULT_FLAGS, &mut text_raw)
+                };
+                if text_ok == ERR_SEC_SUCCESS {
+                    OwnedCfRef::new(text_raw).and_then(|s| cf_string_to_rust(s.as_ptr()))
                 } else {
-                    (None, None)
+                    None
                 }
-            } else {
-                (None, None)
-            };
+            })
+        } else {
+            None
+        };
 
+        let effective_plist_id = sec_plist_bundle_id.as_deref().or(xml_plist_bundle_id);
         let bundle_id =
-            resolve_bundle_id(plist_bundle_id, signing_identifier.as_deref(), bundle_path)?;
+            resolve_bundle_id(effective_plist_id, signing_identifier.as_deref(), bundle_path)?;
 
         Ok(BundleSigningInspection {
             bundle_id,
@@ -1274,7 +1370,6 @@ mod macos_security {
             team_identifier,
             cdhash_bytes,
             designated_requirement,
-            designated_requirement_bytes,
         })
     }
 
@@ -1306,6 +1401,7 @@ mod macos_security {
                     '-'
                 }
             })
+            .take(120)
             .collect();
         let trimmed = sanitized.trim_matches('-');
         let fallback = if trimmed.is_empty() {
@@ -1318,116 +1414,12 @@ mod macos_security {
     }
 }
 
-fn hex_encode_lower(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(bytes.len().saturating_mul(2));
-    for &b in bytes {
-        out.push(char::from(HEX[usize::from(b >> 4)]));
-        out.push(char::from(HEX[usize::from(b & 0x0f)]));
-    }
-    out
-}
-
-/// Pure-Rust FIPS 180-4 SHA-256 returning 64 lowercase hex characters (zero external crates).
-fn sha256_hex(data: &[u8]) -> String {
-    const K: [u32; 64] = [
-        0x428a_2f98, 0x7137_4491, 0xb5c0_fbcf, 0xe9b5_dba5, 0x3956_c25b, 0x59f1_11f1, 0x923f_82a4,
-        0xab1c_5ed5, 0xd807_aa98, 0x1283_5b01, 0x2431_85be, 0x550c_7dc3, 0x72be_5d74, 0x80de_b1fe,
-        0x9bdc_06a7, 0xc19b_f174, 0xe49b_69c1, 0xefbe_4786, 0x0fc1_9dc6, 0x240c_a1cc, 0x2de9_2c6f,
-        0x4a74_84aa, 0x5cb0_a9dc, 0x76f9_88da, 0x983e_5152, 0xa831_c66d, 0xb003_27c8, 0xbf59_7fc7,
-        0xc6e0_0bf3, 0xd5a7_9147, 0x06ca_6351, 0x1429_2967, 0x27b7_0a85, 0x2e1b_2138, 0x4d2c_6dfc,
-        0x5338_0d13, 0x650a_7354, 0x766a_0abb, 0x81c2_c92e, 0x9272_2c85, 0xa2bf_e8a1, 0xa81a_664b,
-        0xc24b_8b70, 0xc76c_51a3, 0xd192_e819, 0xd699_0624, 0xf40e_3585, 0x106a_a070, 0x19a4_c116,
-        0x1e37_6c08, 0x2748_774c, 0x34b0_bcb5, 0x391c_0cb3, 0x4ed8_aa4a, 0x5b9c_ca4f, 0x682e_6ff3,
-        0x748f_82ee, 0x78a5_636f, 0x84c8_7814, 0x8cc7_0208, 0x90be_fffa, 0xa450_6ceb, 0xbef9_a3f7,
-        0xc671_78f2,
-    ];
-    let mut h: [u32; 8] = [
-        0x6a09_e667,
-        0xbb67_ae85,
-        0x3c6e_f372,
-        0xa54f_f53a,
-        0x510e_527f,
-        0x9b05_688c,
-        0x1f83_d9ab,
-        0x5be0_cd19,
-    ];
-
-    let bit_len = (data.len() as u64).wrapping_mul(8);
-    let mut msg = Vec::with_capacity(data.len().saturating_add(72));
-    msg.extend_from_slice(data);
-    msg.push(0x80);
-    while (msg.len() % 64) != 56 {
-        msg.push(0);
-    }
-    msg.extend_from_slice(&bit_len.to_be_bytes());
-
-    for chunk in msg.as_chunks::<64>().0 {
-        let mut w = [0u32; 64];
-        for (i, word) in chunk.as_chunks::<4>().0.iter().enumerate() {
-            w[i] = u32::from_be_bytes(*word);
-        }
-        for i in 16..64 {
-            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
-            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
-            w[i] = w[i - 16]
-                .wrapping_add(s0)
-                .wrapping_add(w[i - 7])
-                .wrapping_add(s1);
-        }
-        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
-        for i in 0..64 {
-            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
-            let ch = (e & f) ^ ((!e) & g);
-            let temp1 = hh
-                .wrapping_add(s1)
-                .wrapping_add(ch)
-                .wrapping_add(K[i])
-                .wrapping_add(w[i]);
-            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
-            let maj = (a & b) ^ (a & c) ^ (b & c);
-            let temp2 = s0.wrapping_add(maj);
-
-            hh = g;
-            g = f;
-            f = e;
-            e = d.wrapping_add(temp1);
-            d = c;
-            c = b;
-            b = a;
-            a = temp1.wrapping_add(temp2);
-        }
-        h[0] = h[0].wrapping_add(a);
-        h[1] = h[1].wrapping_add(b);
-        h[2] = h[2].wrapping_add(c);
-        h[3] = h[3].wrapping_add(d);
-        h[4] = h[4].wrapping_add(e);
-        h[5] = h[5].wrapping_add(f);
-        h[6] = h[6].wrapping_add(g);
-        h[7] = h[7].wrapping_add(hh);
-    }
-
-    let mut digest = [0u8; 32];
-    for (i, word) in h.iter().enumerate() {
-        digest[i * 4..(i + 1) * 4].copy_from_slice(&word.to_be_bytes());
-    }
-    hex_encode_lower(&digest)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn sha256_matches_fips_test_vector() {
-        assert_eq!(
-            sha256_hex(b"abc"),
-            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
-        );
-    }
-
-    #[test]
-    fn evaluate_dr_stability_accepts_unified_team_id_dr_and_rejects_adhoc() {
+    fn evaluate_dr_stability_accepts_unified_team_id_dr_and_rejects_adhoc_and_spoofed_ou() {
         let stable = BundleSigningInspection {
             bundle_id: "dev.owo.mux".to_owned(),
             signature_valid: true,
@@ -1440,18 +1432,45 @@ mod tests {
                 "identifier \"dev.owo.mux\" and anchor apple generic and certificate leaf[subject.OU] = \"AB12CD34EF\""
                     .to_owned(),
             ),
-            designated_requirement_bytes: Some(b"dr-bytes-team".to_vec()),
         };
-        let stable_verdict =
-            evaluate_dr_stability(Path::new("/Applications/OwO Mux.app"), &stable, Some("AB12CD34EF"));
+        let stable_verdict = evaluate_dr_stability(
+            Path::new("/Applications/OwO Mux.app"),
+            &stable,
+            Some("AB12CD34EF"),
+        );
         assert!(stable_verdict.dr_stable);
         assert!(stable_verdict.issues.is_empty());
         assert!(stable_verdict.dr_fingerprint.starts_with("sha256:"));
 
-        let mismatch_team =
-            evaluate_dr_stability(Path::new("/Applications/OwO Mux.app"), &stable, Some("ZZZZZZZZZZ"));
+        let mismatch_team = evaluate_dr_stability(
+            Path::new("/Applications/OwO Mux.app"),
+            &stable,
+            Some("ZZZZZZZZZZ"),
+        );
         assert!(!mismatch_team.dr_stable);
         assert!(mismatch_team.issues.iter().any(|i| i.contains("Team ID")));
+
+        // Loose substring collision must be rejected: wrong OU with team appearing in identifier.
+        let spoofed_ou = BundleSigningInspection {
+            bundle_id: "dev.owo.AB12CD34EF".to_owned(),
+            signature_valid: true,
+            validity_status: 0,
+            is_adhoc: false,
+            signing_identifier: Some("dev.owo.AB12CD34EF".to_owned()),
+            team_identifier: Some("AB12CD34EF".to_owned()),
+            cdhash_bytes: Some(vec![0xaa, 0xbb]),
+            designated_requirement: Some(
+                "identifier \"dev.owo.AB12CD34EF\" and anchor apple generic and certificate leaf[subject.OU] = \"OTHER99999\""
+                    .to_owned(),
+            ),
+        };
+        let spoofed_verdict =
+            evaluate_dr_stability(Path::new("/Applications/OwO Mux.app"), &spoofed_ou, None);
+        assert!(!spoofed_verdict.dr_stable);
+        assert!(spoofed_verdict
+            .issues
+            .iter()
+            .any(|i| i.contains("subject.OU")));
 
         let adhoc = BundleSigningInspection {
             bundle_id: "dev.owo.mux".to_owned(),
@@ -1462,7 +1481,6 @@ mod tests {
             team_identifier: None,
             cdhash_bytes: Some(vec![0xde, 0xad, 0xbe, 0xef]),
             designated_requirement: Some("cdhash H\"deadbeef\"".to_owned()),
-            designated_requirement_bytes: Some(b"dr-bytes-adhoc".to_vec()),
         };
         let adhoc_verdict =
             evaluate_dr_stability(Path::new("/Applications/OwO Mux.app"), &adhoc, None);
@@ -1473,7 +1491,7 @@ mod tests {
     }
 
     #[test]
-    fn perm_report_rejects_code_signing_spoofing_and_duplicates() {
+    fn perm_report_and_bundle_path_reject_spoofing_duplicates_and_trailing_slash() {
         let spoof = PermReportRequest {
             host_id: None,
             bundle_id: "dev.owo.mux".to_owned(),
@@ -1500,5 +1518,10 @@ mod tests {
             ]),
         };
         assert!(dup.into_entries().is_err());
+
+        assert!(validate_bundle_path("/Applications/OwO Mux.app/").is_err());
+        assert!(validate_bundle_path("/Applications/./OwO Mux.app").is_err());
+        assert!(validate_bundle_path("/Applications/../OwO Mux.app").is_err());
+        assert_eq!(app_display_name("dev.owo-workshop.owo-speak"), "OwO Speak");
     }
 }
