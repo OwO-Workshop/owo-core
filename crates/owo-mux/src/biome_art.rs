@@ -3330,6 +3330,85 @@ pub fn append_screensaver_poof_fx(scene: &mut RenderScene, params: PoofFxParams<
         scene.push_quad(q);
     };
 
+    // Crisp multi-lobe pixel puff-of-smoke cloud (`#446`) rendered beneath biome-specific accent
+    // particles. Uses snapped square pixel geometry (`5:61`, zero `50%` circles) so vanish and
+    // reappear beats read unmistakably as a smoke puff across both dark and light themes.
+    let smoke_fade = if progress < 0.18 {
+        0.55 + (progress / 0.18) * 0.45
+    } else if progress < 0.52 {
+        1.0
+    } else {
+        (1.0 - (progress - 0.52) / 0.48).clamp(0.0, 1.0)
+    };
+    if smoke_fade > 0.0 {
+        let smoke_hi = lerp_color(rgba(241, 245, 249, 235), c0, 0.22);
+        let smoke_mid = lerp_color(rgba(203, 213, 225, 215), c1, 0.28);
+        let smoke_edge = lerp_color(rgba(100, 116, 139, 170), c1, 0.35);
+        let expand = 0.45 + 0.65 * ease_out;
+        let shrink = (1.0 - ((progress - 0.50).max(0.0) / 0.50) * 0.42).clamp(0.55, 1.0);
+        let drift_y = -progress * 8.0;
+
+        // Center clears slightly earlier so the cloud breaks into drifting pixel wisps.
+        let core_fade = if progress < 0.42 {
+            smoke_fade
+        } else {
+            (1.0 - (progress - 0.42) / 0.43).clamp(0.0, 1.0)
+        };
+        if core_fade > 0.0 {
+            let core_w = (26.0 * expand * shrink).clamp(8.0, 32.0).round();
+            let core_h = (22.0 * expand * shrink).clamp(6.0, 28.0).round();
+            push_px(
+                scene,
+                format!("{id_prefix}_smoke_core"),
+                cx - core_w * 0.5,
+                cy - core_h * 0.5 + drift_y * 0.5,
+                core_w,
+                core_h,
+                poof_alpha(smoke_mid, core_fade * 0.94),
+                Some(poof_alpha(smoke_edge, core_fade * 0.85)),
+            );
+            let hi_w = (12.0 * expand * shrink).clamp(4.0, 16.0).round();
+            let hi_h = (8.0 * expand * shrink).clamp(4.0, 12.0).round();
+            push_px(
+                scene,
+                format!("{id_prefix}_smoke_hi"),
+                cx - core_w * 0.35,
+                cy - core_h * 0.38 + drift_y * 0.5,
+                hi_w,
+                hi_h,
+                poof_alpha(smoke_hi, core_fade),
+                None,
+            );
+        }
+
+        const SMOKE_LOBES: [(f64, f64, f64, f64, bool); 6] = [
+            (-1.57, 15.0, 18.0, 14.0, true),
+            (-2.55, 17.0, 16.0, 14.0, true),
+            (-0.59, 17.0, 16.0, 14.0, false),
+            (3.05, 18.0, 14.0, 12.0, false),
+            (0.10, 18.0, 14.0, 12.0, false),
+            (1.57, 14.0, 18.0, 12.0, false),
+        ];
+        for (i, (angle, base_dist, base_w, base_h, is_hi)) in SMOKE_LOBES.iter().enumerate() {
+            let dist = base_dist * expand + progress * 8.0;
+            let lw = (base_w * shrink).clamp(6.0, 22.0).round();
+            let lh = (base_h * shrink).clamp(4.0, 18.0).round();
+            let lx = cx + angle.cos() * dist - lw * 0.5;
+            let ly = cy + angle.sin() * dist * 0.85 + drift_y - lh * 0.5;
+            let fill = if *is_hi { smoke_hi } else { smoke_mid };
+            push_px(
+                scene,
+                format!("{id_prefix}_smoke_{i}"),
+                lx,
+                ly,
+                lw,
+                lh,
+                poof_alpha(fill, smoke_fade * 0.92),
+                Some(poof_alpha(smoke_edge, smoke_fade * 0.78)),
+            );
+        }
+    }
+
     match style {
         HabitatPoofStyle::Embers => {
             for i in 0..12usize {
@@ -3536,10 +3615,10 @@ pub fn append_screensaver_poof_fx(scene: &mut RenderScene, params: PoofFxParams<
         HabitatPoofStyle::Puff => {
             for i in 0..10usize {
                 let angle = ((i as f64) / 10.0) * TAU;
-                let dist = (9.0 + ((i % 2) as f64) * 7.0) * ease_out;
-                let size = (5.0 - progress * 2.0).max(2.0).round();
+                let dist = (12.0 + ((i % 2) as f64) * 8.0) * ease_out + progress * 6.0;
+                let size = (6.0 - progress * 3.0).max(2.0).round();
                 let px = cx + angle.cos() * dist;
-                let py = cy + angle.sin() * dist * 0.85;
+                let py = cy + angle.sin() * dist * 0.85 - progress * 10.0;
                 push_px(
                     scene,
                     format!("{id_prefix}_p_{i}"),
@@ -3672,5 +3751,76 @@ mod poof_tests {
             3
         );
         Ok(())
+    }
+
+    #[test]
+    fn poof_fx_renders_crisp_pixel_smoke_puff_cloud_on_vanish_and_reappear() {
+        let mut scene = RenderScene::new(
+            1_440,
+            900,
+            1.0,
+            ColorRgba::rgb(12, 16, 24),
+            "pixel-biome",
+            DisplayMode::Fun,
+        );
+        append_screensaver_poof_fx(
+            &mut scene,
+            PoofFxParams {
+                biome_id: "unloaded-puff-fallback",
+                id_prefix: "smoke_check",
+                center: (320.0, 240.0),
+                progress: 0.35,
+                fallback_colors: [
+                    ColorRgba::rgb(255, 160, 40),
+                    ColorRgba::rgb(251, 191, 36),
+                    ColorRgba::rgb(248, 250, 252),
+                    ColorRgba::rgb(148, 163, 184),
+                ],
+                z_layer: 25,
+            },
+        );
+        let smoke_quads: Vec<_> = scene
+            .quads
+            .iter()
+            .filter(|q| q.id.starts_with("smoke_check_smoke_"))
+            .collect();
+        assert!(
+            smoke_quads.len() >= 6,
+            "expected crisp multi-lobe pixel smoke cloud quads, got {}",
+            smoke_quads.len()
+        );
+        for q in &smoke_quads {
+            assert_eq!(q.z_layer, 25);
+            assert_eq!(q.corner_radius, 0.0, "smoke puff must use crisp square pixel geometry");
+            assert!(q.width >= 6.0 && q.height >= 4.0);
+        }
+
+        // At progress == 1.0, smoke cloud fades out completely (zero visible smoke quads).
+        let mut end_scene = RenderScene::new(
+            1_440,
+            900,
+            1.0,
+            ColorRgba::rgb(12, 16, 24),
+            "pixel-biome",
+            DisplayMode::Fun,
+        );
+        append_screensaver_poof_fx(
+            &mut end_scene,
+            PoofFxParams {
+                biome_id: "unloaded-puff-fallback",
+                id_prefix: "smoke_end",
+                center: (320.0, 240.0),
+                progress: 1.0,
+                fallback_colors: [ColorRgba::rgb(255, 255, 255); 4],
+                z_layer: 25,
+            },
+        );
+        assert!(
+            !end_scene
+                .quads
+                .iter()
+                .any(|q| q.id.starts_with("smoke_end_smoke_")),
+            "smoke cloud must fully fade out at progress == 1.0"
+        );
     }
 }

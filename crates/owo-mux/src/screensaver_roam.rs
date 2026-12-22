@@ -1,10 +1,11 @@
 //! Pure deterministic Fun-mode Screensaver Buddy window roaming, 5 dynamic layout-aware
-//! read-only interactions, and biome-dictated entry/exit poof transitions (`#404`).
+//! read-only interactions, and puff-of-smoke poof vanish/reappear transitions (`#404`, `#446`).
 //!
 //! Driven strictly by `#403`'s [`ScreensaverPhase`] transitions and monotonic `now_ms`
 //! (`InjectEvent::AdvanceMs` testable). Emits zero `hit_rects`, never mutates terminal or
-//! session state, never duplicates Buddy across habitat + canvas, and drops cleanly to
-//! `Dormant` (`0 fps`) in Boring mode or under macOS `Reduce Motion`.
+//! session state, never duplicates Buddy across habitat + canvas, never flies Buddy mid-air
+//! across the window, and drops cleanly to `Dormant` (`0 fps`) in Boring mode or under macOS
+//! `Reduce Motion`.
 
 use std::f64::consts::PI;
 
@@ -23,8 +24,11 @@ pub const Z_SCREENSAVER_OVERLAY: u8 = 25;
 /// Canonical roaming Buddy draw size in logical points (matches habitat diorama `40x40`).
 pub const ROAM_BUDDY_SIZE: f64 = 40.0;
 
-/// Duration of parabolic ledge-to-ledge hop transitions (`~320ms`, brief 60 Hz burst).
+/// Duration of in-place ledge hop antics (`~320ms`, brief 60 Hz burst).
 pub const HOP_DURATION_MS: u64 = 320;
+
+/// Default duration of puff-of-smoke vanish -> hidden beat -> reappear transitions (`#446`).
+pub const POOF_TELEPORT_DURATION_MS: u64 = 320;
 
 /// Cooldown window after recent active-terminal PTY output during which the cursor is treated
 /// as actively streaming (`Q8`: Buddy stays strictly clear of the bottom 3 cursor lines).
@@ -35,7 +39,19 @@ pub const STREAMING_CURSOR_CLEAR_LINES: f64 = 3.0;
 
 const MIN_BEHAVIOR_MS: u64 = 3_200;
 const MAX_BEHAVIOR_SPAN_MS: u64 = 2_000;
-const HOP_THRESHOLD_PX: f64 = 28.0;
+const POOF_MOVE_THRESHOLD_PX: f64 = 28.0;
+
+// Three-stage poof choreography thresholds (integer percentages for exact boundary agreement
+// between `hides_habitat_buddy`, `tick`, and `append_overlay_scene`):
+// - `0..25%`: vanish smoke swells around Buddy at origin
+// - `25..45%`: Buddy hidden while vanish smoke dissipates
+// - `45..55%`: brief empty hidden beat between puffs
+// - `55..72%`: reappear smoke swells at destination while Buddy stays hidden
+// - `72..100%`: Buddy materializes at destination while reappear smoke clears
+const POOF_VANISH_HIDE_PCT: u64 = 25;
+const POOF_VANISH_FX_END_PCT: u64 = 45;
+const POOF_REAPPEAR_FX_START_PCT: u64 = 55;
+const POOF_REAPPEAR_SHOW_PCT: u64 = 72;
 
 /// Live Mux ledge kinds extracted from current layout rects.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -140,11 +156,56 @@ pub enum RoamBehavior {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
-struct HopArc {
+struct PoofTeleport {
     started_ms: u64,
     duration_ms: u64,
     from: (f64, f64),
     to: (f64, f64),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct PoofStage {
+    vanish_fx: Option<f64>,
+    reappear_fx: Option<f64>,
+    show_origin: bool,
+    show_dest: bool,
+}
+
+fn eval_poof_stage(started_ms: u64, duration_ms: u64, now_ms: u64) -> PoofStage {
+    let dur = duration_ms.max(1);
+    let elapsed = now_ms.saturating_sub(started_ms).min(dur);
+    let pct_x100 = elapsed.saturating_mul(100);
+    let vanish_end_num = dur.saturating_mul(POOF_VANISH_FX_END_PCT);
+    let reappear_start_num = dur.saturating_mul(POOF_REAPPEAR_FX_START_PCT);
+
+    let vanish_fx = if pct_x100 < vanish_end_num {
+        let span = (dur as f64) * (POOF_VANISH_FX_END_PCT as f64 / 100.0);
+        Some(((elapsed as f64) / span.max(1.0)).clamp(0.0, 1.0))
+    } else {
+        None
+    };
+    let reappear_fx = if pct_x100 >= reappear_start_num && elapsed < dur {
+        let start_ms = (dur as f64) * (POOF_REAPPEAR_FX_START_PCT as f64 / 100.0);
+        let span = (dur as f64) * ((100 - POOF_REAPPEAR_FX_START_PCT) as f64 / 100.0);
+        Some((((elapsed as f64) - start_ms) / span.max(1.0)).clamp(0.0, 1.0))
+    } else {
+        None
+    };
+    let show_origin = pct_x100 < dur.saturating_mul(POOF_VANISH_HIDE_PCT);
+    let show_dest = pct_x100 >= dur.saturating_mul(POOF_REAPPEAR_SHOW_PCT);
+    PoofStage {
+        vanish_fx,
+        reappear_fx,
+        show_origin,
+        show_dest,
+    }
+}
+
+fn poof_center(pos: (f64, f64)) -> (f64, f64) {
+    (
+        pos.0 + ROAM_BUDDY_SIZE * 0.5,
+        pos.1 + ROAM_BUDDY_SIZE * 0.5,
+    )
 }
 
 /// Frame evaluation context passed to [`ScreensaverRoamState::sync_phase`] and [`ScreensaverRoamState::tick`].
@@ -180,7 +241,8 @@ pub struct ScreensaverRoamState {
     behavior_started_ms: u64,
     behavior_until_ms: u64,
     behavior_seq: u64,
-    hop_arc: Option<HopArc>,
+    poof_duration_ms: u64,
+    poof_teleport: Option<PoofTeleport>,
     pos: (f64, f64),
     hop_y: f64,
     facing_right: bool,
@@ -203,7 +265,8 @@ impl ScreensaverRoamState {
             behavior_started_ms: 0,
             behavior_until_ms: 0,
             behavior_seq: 0,
-            hop_arc: None,
+            poof_duration_ms: POOF_TELEPORT_DURATION_MS,
+            poof_teleport: None,
             pos: (100.0, 96.0),
             hop_y: 0.0,
             facing_right: true,
@@ -228,7 +291,8 @@ impl ScreensaverRoamState {
     }
 
     /// Single source of truth for mutual exclusion between habitat Buddy and canvas Buddy:
-    /// returns `true` iff Buddy is drawn on the roaming overlay (and hidden inside habitat).
+    /// returns `true` whenever Buddy is hidden inside the habitat diorama (vanished in smoke,
+    /// in the brief hidden beat, or roaming on the canvas overlay).
     #[must_use]
     pub fn hides_habitat_buddy(&self, now_ms: u64) -> bool {
         match self.phase {
@@ -237,21 +301,13 @@ impl ScreensaverRoamState {
                 started_ms,
                 duration_ms,
                 ..
-            } => {
-                let dur = duration_ms.max(1);
-                let elapsed = now_ms.saturating_sub(started_ms);
-                elapsed.saturating_mul(100) >= dur.saturating_mul(35)
-            }
+            } => !eval_poof_stage(started_ms, duration_ms, now_ms).show_origin,
             RoamPhase::Roaming => true,
             RoamPhase::ExitPoof {
                 started_ms,
                 duration_ms,
                 ..
-            } => {
-                let dur = duration_ms.max(1);
-                let elapsed = now_ms.saturating_sub(started_ms);
-                elapsed.saturating_mul(100) < dur.saturating_mul(45)
-            }
+            } => !eval_poof_stage(started_ms, duration_ms, now_ms).show_dest,
         }
     }
 
@@ -265,7 +321,7 @@ impl ScreensaverRoamState {
                 Some(FunAmbientState::ScreensaverBurst)
             }
             RoamPhase::Roaming => {
-                if self.hop_arc.is_some() {
+                if self.poof_teleport.is_some() {
                     return Some(FunAmbientState::ScreensaverBurst);
                 }
                 if let Some(RoamBehavior::IdleAntic {
@@ -289,7 +345,7 @@ impl ScreensaverRoamState {
         let was_active = self.is_active();
         self.phase = RoamPhase::Dormant;
         self.behavior = None;
-        self.hop_arc = None;
+        self.poof_teleport = None;
         self.hop_y = 0.0;
         self.badge = BuddyBadge::None;
         was_active
@@ -315,6 +371,7 @@ impl ScreensaverRoamState {
             return self.reset_dormant();
         }
         let dur = poof_duration_ms.clamp(160, 600);
+        self.poof_duration_ms = dur;
         match screensaver_phase {
             ScreensaverPhase::Active => match self.phase {
                 RoamPhase::Dormant | RoamPhase::ExitPoof { .. } => {
@@ -333,7 +390,7 @@ impl ScreensaverRoamState {
                     self.behavior_until_ms = self
                         .behavior_started_ms
                         .saturating_add(behavior_duration_ms(anim_seed, 0));
-                    self.hop_arc = None;
+                    self.poof_teleport = None;
                     self.pos = origin;
                     self.hop_y = 0.0;
                     self.facing_right = landing.0 >= origin.0;
@@ -356,7 +413,7 @@ impl ScreensaverRoamState {
                         habitat_pos,
                     };
                     self.behavior = None;
-                    self.hop_arc = None;
+                    self.poof_teleport = None;
                     self.hop_y = 0.0;
                     self.pos = roam_pos;
                     self.pose = BuddyPose::Waving;
@@ -419,14 +476,21 @@ impl ScreensaverRoamState {
                     self.apply_behavior_frame(now_ms, layout);
                     return true;
                 }
-                let t = (elapsed as f64) / (dur as f64);
-                let hop_t = ((t - 0.35) / 0.65).clamp(0.0, 1.0);
-                let (x, y) = parabolic_arc(origin_pos, landing_pos, hop_t);
-                self.pos = clamp_buddy_pos((x, y), layout);
+                let stage = eval_poof_stage(started_ms, dur, now_ms);
+                // Snap position during the hidden beat so Buddy is never at a mid-air arc point.
+                self.pos = if elapsed.saturating_mul(2) < dur {
+                    clamp_buddy_pos(origin_pos, layout)
+                } else {
+                    clamp_buddy_pos(landing_pos, layout)
+                };
                 self.hop_y = 0.0;
                 self.facing_right = landing_pos.0 >= origin_pos.0;
                 self.pose = BuddyPose::Waving;
-                self.badge = BuddyBadge::Star;
+                self.badge = if stage.show_dest {
+                    BuddyBadge::Star
+                } else {
+                    BuddyBadge::None
+                };
                 true
             }
             RoamPhase::ExitPoof {
@@ -450,20 +514,24 @@ impl ScreensaverRoamState {
                         habitat_pos: live_habitat,
                     };
                 }
-                self.pos = clamp_buddy_pos(roam_pos, layout);
+                self.pos = if elapsed.saturating_mul(2) < dur {
+                    clamp_buddy_pos(roam_pos, layout)
+                } else {
+                    live_habitat
+                };
                 self.hop_y = 0.0;
                 self.pose = BuddyPose::Waving;
                 true
             }
             RoamPhase::Roaming => {
                 // Q8 guardrail across ALL behaviors: if PTY streaming is active and Buddy is
-                // standing in (or hopping toward) the forbidden bottom-3-line cursor zone,
-                // immediately relocate to a safe perch/ledge without resetting an already-safe
-                // in-flight escape hop.
-                let hop_dest_safe = self
-                    .hop_arc
-                    .is_some_and(|arc| is_point_clear_of_streaming_cursor(arc.to, layout));
-                let streaming_unsafe = if !layout.terminal_streaming_active || hop_dest_safe {
+                // standing in (or poof-teleporting toward) the forbidden bottom-3-line cursor
+                // zone, immediately relocate to a safe perch/ledge without resetting an
+                // already-safe in-flight escape teleport.
+                let teleport_dest_safe = self
+                    .poof_teleport
+                    .is_some_and(|tp| is_point_clear_of_streaming_cursor(tp.to, layout));
+                let streaming_unsafe = if !layout.terminal_streaming_active || teleport_dest_safe {
                     false
                 } else {
                     let behavior_unsafe = match self.behavior {
@@ -487,7 +555,7 @@ impl ScreensaverRoamState {
                         }) => !is_point_clear_of_streaming_cursor((anchor_x, anchor_y), layout),
                         _ => false,
                     };
-                    let pos_unsafe = self.hop_arc.is_none()
+                    let pos_unsafe = self.poof_teleport.is_none()
                         && !is_point_clear_of_streaming_cursor(
                             (self.pos.0, self.pos.1 + self.hop_y),
                             layout,
@@ -507,38 +575,44 @@ impl ScreensaverRoamState {
                         self.pick_behavior(next_seq, anim_seed, layout, self.pos)
                     };
                     let entry = clamp_buddy_pos(behavior_entry_pos(&next), layout);
-                    let dist = (entry.0 - self.pos.0).hypot(entry.1 - self.pos.1);
-                    if dist > HOP_THRESHOLD_PX {
-                        self.hop_arc = Some(HopArc {
+                    let from = clamp_buddy_pos(self.pos, layout);
+                    let dist = (entry.0 - from.0).hypot(entry.1 - from.1);
+                    let dur_behavior = behavior_duration_ms(anim_seed, next_seq);
+                    if dist > POOF_MOVE_THRESHOLD_PX {
+                        let tp_dur = self.poof_duration_ms.clamp(160, 600);
+                        self.poof_teleport = Some(PoofTeleport {
                             started_ms: now_ms,
-                            duration_ms: HOP_DURATION_MS,
-                            from: self.pos,
+                            duration_ms: tp_dur,
+                            from,
                             to: entry,
                         });
+                        self.behavior_started_ms = now_ms.saturating_add(tp_dur);
+                        self.behavior_until_ms = self.behavior_started_ms.saturating_add(dur_behavior);
                     } else {
-                        self.hop_arc = None;
+                        self.poof_teleport = None;
                         self.pos = entry;
+                        self.behavior_started_ms = now_ms;
+                        self.behavior_until_ms = now_ms.saturating_add(dur_behavior);
                     }
                     self.behavior = Some(next);
                     self.behavior_seq = next_seq;
-                    self.behavior_started_ms = now_ms;
-                    self.behavior_until_ms =
-                        now_ms.saturating_add(behavior_duration_ms(anim_seed, next_seq));
                 }
 
-                if let Some(arc) = self.hop_arc {
-                    let dur = arc.duration_ms.max(1);
-                    let elapsed = now_ms.saturating_sub(arc.started_ms);
+                if let Some(tp) = self.poof_teleport {
+                    let dur = tp.duration_ms.max(1);
+                    let elapsed = now_ms.saturating_sub(tp.started_ms);
                     if elapsed >= dur {
-                        self.pos = clamp_buddy_pos(arc.to, layout);
+                        self.pos = clamp_buddy_pos(tp.to, layout);
                         self.hop_y = 0.0;
-                        self.hop_arc = None;
+                        self.poof_teleport = None;
                     } else {
-                        let t = (elapsed as f64) / (dur as f64);
-                        let (x, y) = parabolic_arc(arc.from, arc.to, t);
-                        self.pos = clamp_buddy_pos((x, y), layout);
+                        self.pos = if elapsed.saturating_mul(2) < dur {
+                            clamp_buddy_pos(tp.from, layout)
+                        } else {
+                            clamp_buddy_pos(tp.to, layout)
+                        };
                         self.hop_y = 0.0;
-                        self.facing_right = arc.to.0 >= arc.from.0;
+                        self.facing_right = tp.to.0 >= tp.from.0;
                         self.pose = BuddyPose::Waving;
                         self.badge = BuddyBadge::None;
                         return true;
@@ -712,38 +786,31 @@ impl ScreensaverRoamState {
                 origin_pos,
                 landing_pos,
             } => {
-                let dur = duration_ms.max(1) as f64;
-                let progress =
-                    ((params.now_ms.saturating_sub(started_ms) as f64) / dur).clamp(0.0, 1.0);
-                biome_art::append_screensaver_poof_fx(
-                    scene,
-                    biome_art::PoofFxParams {
-                        biome_id: params.biome_id,
-                        id_prefix: "screensaver_poof_entry_habitat",
-                        center: (
-                            origin_pos.0 + ROAM_BUDDY_SIZE * 0.5,
-                            origin_pos.1 + ROAM_BUDDY_SIZE * 0.5,
-                        ),
-                        progress,
-                        fallback_colors: params.fallback_poof_colors,
-                        z_layer: Z_SCREENSAVER_OVERLAY,
-                    },
-                );
-                if self.hides_habitat_buddy(params.now_ms) {
-                    self.push_roaming_buddy(scene, params);
+                let stage = eval_poof_stage(started_ms, duration_ms, params.now_ms);
+                if let Some(vanish_p) = stage.vanish_fx {
+                    biome_art::append_screensaver_poof_fx(
+                        scene,
+                        biome_art::PoofFxParams {
+                            biome_id: params.biome_id,
+                            id_prefix: "screensaver_poof_entry_habitat",
+                            center: poof_center(origin_pos),
+                            progress: vanish_p,
+                            fallback_colors: params.fallback_poof_colors,
+                            z_layer: Z_SCREENSAVER_OVERLAY,
+                        },
+                    );
                 }
-                if progress >= 0.55 {
-                    let land_p = ((progress - 0.55) / 0.45).clamp(0.0, 1.0);
+                if stage.show_dest {
+                    self.push_roaming_buddy_at(scene, params, landing_pos, 0.0, true);
+                }
+                if let Some(reappear_p) = stage.reappear_fx {
                     biome_art::append_screensaver_poof_fx(
                         scene,
                         biome_art::PoofFxParams {
                             biome_id: params.biome_id,
                             id_prefix: "screensaver_poof_entry_land",
-                            center: (
-                                landing_pos.0 + ROAM_BUDDY_SIZE * 0.5,
-                                landing_pos.1 + ROAM_BUDDY_SIZE * 0.5,
-                            ),
-                            progress: land_p,
+                            center: poof_center(landing_pos),
+                            progress: reappear_p,
                             fallback_colors: params.fallback_poof_colors,
                             z_layer: Z_SCREENSAVER_OVERLAY,
                         },
@@ -751,7 +818,42 @@ impl ScreensaverRoamState {
                 }
             }
             RoamPhase::Roaming => {
-                self.push_roaming_buddy(scene, params);
+                if let Some(tp) = self.poof_teleport {
+                    let stage = eval_poof_stage(tp.started_ms, tp.duration_ms, params.now_ms);
+                    if stage.show_origin {
+                        self.push_roaming_buddy_at(scene, params, tp.from, 0.0, true);
+                    } else if stage.show_dest {
+                        self.push_roaming_buddy_at(scene, params, tp.to, 0.0, true);
+                    }
+                    if let Some(vanish_p) = stage.vanish_fx {
+                        biome_art::append_screensaver_poof_fx(
+                            scene,
+                            biome_art::PoofFxParams {
+                                biome_id: params.biome_id,
+                                id_prefix: "screensaver_poof_move_from",
+                                center: poof_center(tp.from),
+                                progress: vanish_p,
+                                fallback_colors: params.fallback_poof_colors,
+                                z_layer: Z_SCREENSAVER_OVERLAY,
+                            },
+                        );
+                    }
+                    if let Some(reappear_p) = stage.reappear_fx {
+                        biome_art::append_screensaver_poof_fx(
+                            scene,
+                            biome_art::PoofFxParams {
+                                biome_id: params.biome_id,
+                                id_prefix: "screensaver_poof_move_to",
+                                center: poof_center(tp.to),
+                                progress: reappear_p,
+                                fallback_colors: params.fallback_poof_colors,
+                                z_layer: Z_SCREENSAVER_OVERLAY,
+                            },
+                        );
+                    }
+                } else {
+                    self.push_roaming_buddy_at(scene, params, self.pos, self.hop_y, true);
+                }
             }
             RoamPhase::ExitPoof {
                 started_ms,
@@ -759,54 +861,57 @@ impl ScreensaverRoamState {
                 roam_pos,
                 habitat_pos,
             } => {
-                let dur = duration_ms.max(1) as f64;
-                let progress =
-                    ((params.now_ms.saturating_sub(started_ms) as f64) / dur).clamp(0.0, 1.0);
-                if self.hides_habitat_buddy(params.now_ms) {
-                    self.push_roaming_buddy(scene, params);
+                let stage = eval_poof_stage(started_ms, duration_ms, params.now_ms);
+                if stage.show_origin {
+                    self.push_roaming_buddy_at(scene, params, roam_pos, 0.0, false);
                 }
-                biome_art::append_screensaver_poof_fx(
-                    scene,
-                    biome_art::PoofFxParams {
-                        biome_id: params.biome_id,
-                        id_prefix: "screensaver_poof_exit_roam",
-                        center: (
-                            roam_pos.0 + ROAM_BUDDY_SIZE * 0.5,
-                            roam_pos.1 + ROAM_BUDDY_SIZE * 0.5,
-                        ),
-                        progress,
-                        fallback_colors: params.fallback_poof_colors,
-                        z_layer: Z_SCREENSAVER_OVERLAY,
-                    },
-                );
-                biome_art::append_screensaver_poof_fx(
-                    scene,
-                    biome_art::PoofFxParams {
-                        biome_id: params.biome_id,
-                        id_prefix: "screensaver_poof_exit_habitat",
-                        center: (
-                            habitat_pos.0 + ROAM_BUDDY_SIZE * 0.5,
-                            habitat_pos.1 + ROAM_BUDDY_SIZE * 0.5,
-                        ),
-                        progress,
-                        fallback_colors: params.fallback_poof_colors,
-                        z_layer: Z_SCREENSAVER_OVERLAY,
-                    },
-                );
+                if let Some(vanish_p) = stage.vanish_fx {
+                    biome_art::append_screensaver_poof_fx(
+                        scene,
+                        biome_art::PoofFxParams {
+                            biome_id: params.biome_id,
+                            id_prefix: "screensaver_poof_exit_roam",
+                            center: poof_center(roam_pos),
+                            progress: vanish_p,
+                            fallback_colors: params.fallback_poof_colors,
+                            z_layer: Z_SCREENSAVER_OVERLAY,
+                        },
+                    );
+                }
+                if let Some(reappear_p) = stage.reappear_fx {
+                    biome_art::append_screensaver_poof_fx(
+                        scene,
+                        biome_art::PoofFxParams {
+                            biome_id: params.biome_id,
+                            id_prefix: "screensaver_poof_exit_habitat",
+                            center: poof_center(habitat_pos),
+                            progress: reappear_p,
+                            fallback_colors: params.fallback_poof_colors,
+                            z_layer: Z_SCREENSAVER_OVERLAY,
+                        },
+                    );
+                }
             }
         }
     }
 
-    fn push_roaming_buddy(&self, scene: &mut RenderScene, params: &RoamRenderParams<'_>) {
-        let bx = self.pos.0.round();
-        let by = (self.pos.1 + self.hop_y).round();
-        if matches!(self.phase, RoamPhase::Roaming) && self.hop_arc.is_none() {
+    fn push_roaming_buddy_at(
+        &self,
+        scene: &mut RenderScene,
+        params: &RoamRenderParams<'_>,
+        anchor_pos: (f64, f64),
+        hop_y: f64,
+        draw_ground_shadow: bool,
+    ) {
+        let bx = anchor_pos.0.round();
+        let by = (anchor_pos.1 + hop_y).round();
+        if draw_ground_shadow {
             scene.push_quad(
                 SceneQuad::new(
                     "screensaver_buddy_ground_shadow",
                     "decoration",
                     bx + 9.0,
-                    self.pos.1.round() + ROAM_BUDDY_SIZE - 3.0,
+                    anchor_pos.1.round() + ROAM_BUDDY_SIZE - 3.0,
                     22.0,
                     3.0,
                     ColorRgba::rgba(0, 0, 0, 128),
@@ -1106,20 +1211,6 @@ fn build_idle_antic_behavior(
     }
 }
 
-fn parabolic_arc(from: (f64, f64), to: (f64, f64), t: f64) -> (f64, f64) {
-    let t = safe_clamp(t, 0.0, 1.0);
-    let fx = finite_or(from.0, 0.0);
-    let fy = finite_or(from.1, 0.0);
-    let tx = finite_or(to.0, fx);
-    let ty = finite_or(to.1, fy);
-    let x = fx + (tx - fx) * t;
-    let base_y = fy + (ty - fy) * t;
-    let dist = (tx - fx).hypot(ty - fy);
-    let peak = safe_clamp(dist * 0.22, 18.0, 72.0);
-    let lift = (t * PI).sin() * peak;
-    (x, base_y - lift)
-}
-
 fn clamp_buddy_pos(pos: (f64, f64), layout: &RoamLayoutSnapshot) -> (f64, f64) {
     let (vw, vh) = safe_viewport(layout);
     let max_x = (vw - ROAM_BUDDY_SIZE).max(0.0);
@@ -1254,8 +1345,9 @@ mod tests {
         ));
         assert!(matches!(roam.phase(), RoamPhase::ExitPoof { .. }));
         assert_eq!(roam.pacing_state(2_050), Some(FunAmbientState::ScreensaverBurst));
-        assert!(roam.hides_habitat_buddy(2_050));
-        assert!(!roam.hides_habitat_buddy(2_160));
+        assert!(roam.hides_habitat_buddy(2_050)); // vanish stage (15.6%)
+        assert!(roam.hides_habitat_buddy(2_160)); // hidden beat (50%)
+        assert!(!roam.hides_habitat_buddy(2_240)); // reappear stage (75%)
 
         assert!(!roam.tick(ctx(true, false, 2_320, 42, &layout)));
         assert_eq!(roam.phase(), RoamPhase::Dormant);
@@ -1431,5 +1523,93 @@ mod tests {
             roam.tick(ctx(true, false, ms, 1, &hostile));
             assert!(roam.pos.0.is_finite() && roam.pos.1.is_finite() && roam.hop_y.is_finite());
         }
+    }
+
+    #[test]
+    fn entry_relocation_and_exit_poof_never_fly_mid_air_and_have_hidden_beat() {
+        let mut roam = ScreensaverRoamState::new();
+        let layout = rich_layout(false);
+        let dur = 320u64;
+
+        // 1. EntryPoof: pos must only ever be origin_pos or landing_pos (never mid-air arc!),
+        //    and hides_habitat_buddy flips true at 25% while Buddy stays hidden until 72%.
+        assert!(roam.sync_phase(
+            ScreensaverPhase::Active,
+            dur,
+            ctx(true, false, 1_000, 42, &layout)
+        ));
+        let RoamPhase::EntryPoof {
+            origin_pos,
+            landing_pos,
+            ..
+        } = roam.phase()
+        else {
+            assert!(
+                matches!(roam.phase(), RoamPhase::EntryPoof { .. }),
+                "expected EntryPoof"
+            );
+            return;
+        };
+        assert!((landing_pos.0 - origin_pos.0).hypot(landing_pos.1 - origin_pos.1) > 20.0);
+
+        for offset in (0..dur).step_by(16) {
+            let t = 1_000 + offset;
+            roam.tick(ctx(true, false, t, 42, &layout));
+            let at_origin = (roam.pos.0 - origin_pos.0).abs() < 0.01
+                && (roam.pos.1 - origin_pos.1).abs() < 0.01;
+            let at_landing = (roam.pos.0 - landing_pos.0).abs() < 0.01
+                && (roam.pos.1 - landing_pos.1).abs() < 0.01;
+            assert!(
+                at_origin || at_landing,
+                "EntryPoof at +{offset}ms flew to mid-air pos {:?} (origin={origin_pos:?}, landing={landing_pos:?})",
+                roam.pos
+            );
+        }
+
+        // Complete EntryPoof -> Roaming.
+        roam.tick(ctx(true, false, 1_000 + dur, 42, &layout));
+        assert_eq!(roam.phase(), RoamPhase::Roaming);
+
+        // 2. Inter-spot relocation: advance until behavior changes to a far-away spot and sample
+        //    every 16ms during the transition; pos must NEVER be an interpolated mid-air point.
+        let before_pos = roam.pos;
+        let switch_t = 1_000 + dur + 6_000;
+        roam.tick(ctx(true, false, switch_t, 42, &layout));
+        let target_pos = clamp_buddy_pos(
+            behavior_entry_pos(roam.behavior().as_ref().unwrap_or(&RoamBehavior::IdleAntic {
+                kind: IdleAnticKind::Stretch,
+                anchor_x: before_pos.0,
+                anchor_y: before_pos.1,
+            })),
+            &layout,
+        );
+        assert!(
+            (target_pos.0 - before_pos.0).hypot(target_pos.1 - before_pos.1) > 28.0,
+            "expected far-away behavior switch for poof relocation test"
+        );
+        for offset in (0..dur).step_by(16) {
+            let t = switch_t + offset;
+            roam.tick(ctx(true, false, t, 42, &layout));
+            let at_from = (roam.pos.0 - before_pos.0).abs() < 0.01
+                && (roam.pos.1 - before_pos.1).abs() < 0.01;
+            let at_to = (roam.pos.0 - target_pos.0).abs() < 0.01
+                && (roam.pos.1 - target_pos.1).abs() < 0.01;
+            assert!(
+                at_from || at_to,
+                "Spot relocation at +{offset}ms flew to mid-air pos {:?} (from={before_pos:?}, to={target_pos:?})",
+                roam.pos
+            );
+        }
+
+        // 3. ExitPoof: hides_habitat_buddy stays true through hidden beat (< 72%) and restores >= 72%.
+        let exit_t = switch_t + dur + 100;
+        assert!(roam.sync_phase(
+            ScreensaverPhase::Inactive,
+            dur,
+            ctx(true, false, exit_t, 42, &layout)
+        ));
+        assert!(roam.hides_habitat_buddy(exit_t + 40)); // vanish stage (12.5%)
+        assert!(roam.hides_habitat_buddy(exit_t + 160)); // hidden beat (50%)
+        assert!(!roam.hides_habitat_buddy(exit_t + 250)); // reappear stage (78%)
     }
 }
