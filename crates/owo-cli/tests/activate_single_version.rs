@@ -742,9 +742,9 @@ fn review_ratchet_homebrew_ignores_unrelated_libexec_from_dir_rejects_symlink_su
 fn lifecycle_dr_verifier_fails_closed_on_ou_mismatch_and_safely_heals_legacy_install() -> TestResult
 {
     let target = Path::new("/tmp/OwO Mux.app");
-    let valid_dvv = "Identifier=dev.owo.mux\nTeamIdentifier=8LQ6QL6WKH\nCodeDirectory v=20500 size=100 flags=0x10000(runtime)\n";
-    let matching_dr = "designated => identifier \"dev.owo.mux\" and anchor apple generic and certificate leaf[subject.OU] = \"8LQ6QL6WKH\"\n";
-    let mismatched_dr = "designated => identifier \"dev.owo.mux\" and anchor apple generic and certificate leaf[subject.OU] = \"6X2A22398W\"\n";
+    let valid_dvv = "Identifier=dev.owo.mux\nTeamIdentifier=TEAM123456\nCodeDirectory v=20500 size=100 flags=0x10000(runtime)\n";
+    let matching_dr = "designated => identifier \"dev.owo.mux\" and anchor apple generic and certificate leaf[subject.OU] = \"TEAM123456\"\n";
+    let mismatched_dr = "designated => identifier \"dev.owo.mux\" and anchor apple generic and certificate leaf[subject.OU] = \"USER654321\"\n";
 
     // 1. Verifier passes when DR OU == TeamIdentifier, fails closed on mismatch or missing team.
     assert!(verify_bundle_dr_matches_team_id(target, valid_dvv, matching_dr).is_ok());
@@ -753,8 +753,8 @@ fn lifecycle_dr_verifier_fails_closed_on_ou_mismatch_and_safely_heals_legacy_ins
         return Err("DR OU != TeamIdentifier must fail closed".into());
     };
     assert!(
-        mismatch_err.to_string().contains("6X2A22398W")
-            && mismatch_err.to_string().contains("8LQ6QL6WKH"),
+        mismatch_err.to_string().contains("USER654321")
+            && mismatch_err.to_string().contains("TEAM123456"),
         "unexpected error: {mismatch_err}"
     );
     assert!(
@@ -779,7 +779,7 @@ fn lifecycle_dr_verifier_fails_closed_on_ou_mismatch_and_safely_heals_legacy_ins
     assert_eq!(
         healthy.as_deref(),
         Some(
-            "identifier \"dev.owo.mux\" and anchor apple generic and certificate leaf[subject.OU] = \"8LQ6QL6WKH\""
+            "identifier \"dev.owo.mux\" and anchor apple generic and certificate leaf[subject.OU] = \"TEAM123456\""
         )
     );
 
@@ -789,7 +789,7 @@ fn lifecycle_dr_verifier_fails_closed_on_ou_mismatch_and_safely_heals_legacy_ins
     assert_eq!(
         healed.as_deref(),
         Some(
-            "identifier \"dev.owo.mux\" and anchor apple generic and certificate leaf[subject.OU] = \"8LQ6QL6WKH\""
+            "identifier \"dev.owo.mux\" and anchor apple generic and certificate leaf[subject.OU] = \"TEAM123456\""
         )
     );
 
@@ -798,8 +798,17 @@ fn lifecycle_dr_verifier_fails_closed_on_ou_mismatch_and_safely_heals_legacy_ins
     assert_eq!(
         tampered.as_deref(),
         Some(
-            "identifier \"dev.owo.mux\" and anchor apple generic and certificate leaf[subject.OU] = \"6X2A22398W\""
+            "identifier \"dev.owo.mux\" and anchor apple generic and certificate leaf[subject.OU] = \"USER654321\""
         )
+    );
+
+    // 5. Non-Apple DR (lacking `anchor apple generic`) must NOT be rewritten to Apple-anchored DR.
+    let non_apple_dr =
+        "designated => identifier \"dev.owo.mux\" and certificate leaf[subject.OU] = \"USER654321\"\n";
+    let non_apple = select_continuity_dr(non_apple_dr, valid_dvv, true, false);
+    assert_eq!(
+        non_apple.as_deref(),
+        Some("identifier \"dev.owo.mux\" and certificate leaf[subject.OU] = \"USER654321\"")
     );
 
     Ok(())

@@ -633,36 +633,93 @@ pub fn parse_codesign_output(verify_ok: bool, dvv_output: &str, dr_output: &str)
 
 /// Extracts a single consistent `subject.OU` value from a macOS Designated Requirement string.
 ///
-/// Accepts both quoted (`certificate leaf[subject.OU] = "8LQ6QL6WKH"`) and unquoted
-/// (`certificate leaf[subject.OU] = 8LQ6QL6WKH`) forms produced by `codesign -d -r-`.
-/// Fails closed (`None`) if any `subject.OU` clause is malformed or if multiple clauses disagree.
+/// Accepts both quoted (`certificate leaf[subject.OU] = "TEAM123456"`) and unquoted
+/// (`certificate leaf[subject.OU] = TEAM123456`) forms produced by `codesign -d -r-`.
+/// Skips quoted string literals and `/* ... */` comments so embedded text cannot spoof a clause,
+/// and fails closed (`None`) if any `subject.OU` clause is malformed or if clauses disagree.
 #[must_use]
 pub fn extract_dr_subject_ou(dr: &str) -> Option<String> {
-    const NEEDLE: &str = "subject.OU]";
-    let mut rest = dr;
+    const KEY: &[u8] = b"subject.OU";
+    let bytes = dr.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
     let mut found: Option<String> = None;
 
-    while let Some(idx) = rest.find(NEEDLE) {
-        let after_key = rest[idx + NEEDLE.len()..].trim_start();
-        let after_eq = after_key.strip_prefix('=')?.trim_start();
-        let (token, remaining) = if let Some(quoted) = after_eq.strip_prefix('"') {
-            let end = quoted.find('"')?;
-            (&quoted[..end], &quoted[end + 1..])
-        } else {
-            let end = after_eq
-                .find(|c: char| !c.is_ascii_alphanumeric())
-                .unwrap_or(after_eq.len());
-            (&after_eq[..end], &after_eq[end..])
-        };
-        if token.is_empty() || !token.bytes().all(|b| b.is_ascii_alphanumeric()) {
-            return None;
+    while i < len {
+        let b = bytes[i];
+        if b == b'"' {
+            i += 1;
+            while i < len {
+                if bytes[i] == b'\\' && i + 1 < len {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == b'"' {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
         }
-        match &found {
-            Some(prev) if prev != token => return None,
-            None => found = Some(token.to_owned()),
-            Some(_) => {}
+        if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+            let close = dr[i + 2..].find("*/")?;
+            i = i + 2 + close + 2;
+            continue;
         }
-        rest = remaining;
+        if bytes[i..].starts_with(KEY) {
+            if i == 0 || bytes[i - 1] != b'[' {
+                return None;
+            }
+            let after_key = i + KEY.len();
+            if bytes.get(after_key) != Some(&b']') {
+                return None;
+            }
+            let mut j = after_key + 1;
+            while j < len && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if bytes.get(j) != Some(&b'=') {
+                return None;
+            }
+            j += 1;
+            while j < len && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            let token = if bytes.get(j) == Some(&b'"') {
+                j += 1;
+                let start = j;
+                let end_rel = dr[start..].find('"')?;
+                let tok = &dr[start..start + end_rel];
+                j = start + end_rel + 1;
+                tok
+            } else {
+                let start = j;
+                while j < len && bytes[j].is_ascii_alphanumeric() {
+                    j += 1;
+                }
+                let tok = &dr[start..j];
+                if j < len
+                    && !(bytes[j].is_ascii_whitespace()
+                        || bytes[j] == b')'
+                        || dr[j..].starts_with("/*"))
+                {
+                    return None;
+                }
+                tok
+            };
+            if token.is_empty() || !token.bytes().all(|c| c.is_ascii_alphanumeric()) {
+                return None;
+            }
+            match &found {
+                Some(prev) if prev != token => return None,
+                None => found = Some(token.to_owned()),
+                Some(_) => {}
+            }
+            i = j;
+            continue;
+        }
+        i += 1;
     }
 
     found

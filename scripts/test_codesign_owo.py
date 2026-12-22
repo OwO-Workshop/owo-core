@@ -137,6 +137,8 @@ if args[:3] == ["x509", "-noout", "-subject"]:
     ou = parts.get("OU", "")
     if fmt == "openssl3":
         print(f"subject=UID = USER123456, CN = {{cn}}, OU = {{ou}}, O = OwO Test Org, C = US")
+    elif fmt == "leading_ou":
+        print(f"subject=OU = {{ou}}, CN = {{cn}}, O = OwO Test Org, C = US")
     else:
         print(f"subject= /UID=USER123456/CN={{cn}}/OU={{ou}}/O=OwO Test Org/C=US")
     sys.exit(0)
@@ -292,6 +294,7 @@ class CodesignOwoTests(unittest.TestCase):
                 (DEV_ID_HASH, DEV_ID_NAME),
                 (OWO_DEV_HASH, OWO_DEV_NAME),
             ],
+            cert_ous={APPLE_DEV_HASH: TEAM_ID, DEV_ID_HASH: TEAM_ID},
         )
         res = subprocess.run(
             ["bash", str(CODESIGN_SCRIPT), str(target)],
@@ -337,6 +340,7 @@ class CodesignOwoTests(unittest.TestCase):
             self.bin_dir,
             self.log_path,
             [(APPLE_DEV_HASH, APPLE_DEV_NAME)],
+            cert_ous={APPLE_DEV_HASH: TEAM_ID},
         )
         res = subprocess.run(
             ["bash", str(CODESIGN_SCRIPT), str(target)],
@@ -639,11 +643,11 @@ class CodesignOwoTests(unittest.TestCase):
     def test_subject_ou_extracted_before_cn_parenthetical(self) -> None:
         """Issue #444: X.509 subject.OU MUST take precedence over Apple Development CN user ID."""
         target = self.make_target("owo-mux")
-        user_id_in_cn = "6X2A22398W"
-        real_team_ou = "8LQ6QL6WKH"
+        user_id_in_cn = "USER654321"
+        real_team_ou = TEAM_ID
         apple_dev_cn = f"Apple Development: Test Developer ({user_id_in_cn})"
 
-        for fmt in ("libressl", "openssl3"):
+        for fmt in ("libressl", "openssl3", "leading_ou"):
             with self.subTest(openssl_format=fmt):
                 self.log_path.unlink(missing_ok=True)
                 make_fake_toolchain(
@@ -676,11 +680,27 @@ class CodesignOwoTests(unittest.TestCase):
                 self.assertEqual(res_filtered.returncode, 0, msg=res_filtered.stderr)
                 self.assertIn(f"team_id={real_team_ou}", res_filtered.stdout)
 
+        # Apple Development cert with unavailable X.509 cert MUST fail closed rather than
+        # falling back to the personal User ID inside the CN parenthetical.
+        self.log_path.unlink(missing_ok=True)
+        make_fake_toolchain(
+            self.bin_dir,
+            self.log_path,
+            [(APPLE_DEV_HASH, apple_dev_cn)],
+        )
+        res_no_cert = subprocess.run(
+            ["bash", str(CODESIGN_SCRIPT), "--dry-run", str(target)],
+            env=clean_env(self.bin_dir),
+            capture_output=True,
+            text=True,
+        )
+        self.assertNotEqual(res_no_cert.returncode, 0, "Apple Development cert must not fall back to CN User ID")
+
     def test_post_sign_verification_requires_verbose_v_and_dr_ou_matches_team_id(self) -> None:
         """Issue #444: post-sign verify must pass -v and fail closed when DR OU != TeamIdentifier."""
         target = self.make_target("owod")
-        real_team_ou = "8LQ6QL6WKH"
-        wrong_ou = "6X2A22398W"
+        real_team_ou = TEAM_ID
+        wrong_ou = "USER654321"
 
         # 1. Verify invocation MUST include -v and fail when -v fails (even if non-verbose passes).
         make_fake_toolchain(
@@ -728,10 +748,35 @@ class CodesignOwoTests(unittest.TestCase):
         )
         self.assertNotEqual(res_mismatch.returncode, 0, "must fail closed when DR OU != TeamIdentifier")
 
+        # 3. Fail closed when DR contains an extra malformed subject.OU clause.
+        self.log_path.unlink(missing_ok=True)
+        make_fake_toolchain(
+            self.bin_dir,
+            self.log_path,
+            [(DEV_ID_HASH, f"Developer ID Application: Test Org ({real_team_ou})")],
+            cert_ous={DEV_ID_HASH: real_team_ou},
+            dvv_team_override=real_team_ou,
+            dr_override=(
+                f'designated => identifier "dev.owo.owod" and anchor apple generic and '
+                f'certificate leaf[subject.OU] = "{real_team_ou}" or certificate leaf[subject.OU] = "" and '
+                f'(certificate 1[field.1.2.840.113635.100.6.2.6] and '
+                f'certificate leaf[field.1.2.840.113635.100.6.1.13] or '
+                f'certificate 1[field.1.2.840.113635.100.6.2.1] and '
+                f'certificate leaf[field.1.2.840.113635.100.6.1.2])'
+            ),
+        )
+        res_malformed = subprocess.run(
+            ["bash", str(CODESIGN_SCRIPT), str(target)],
+            env=clean_env(self.bin_dir),
+            capture_output=True,
+            text=True,
+        )
+        self.assertNotEqual(res_malformed.returncode, 0, "must fail closed on malformed extra subject.OU clause")
+
     def test_heal_installed_repairs_legacy_broken_installs_safely(self) -> None:
         """Issue #444: --heal-installed safely repairs legacy DR-mismatched targets and skips healthy ones."""
-        real_team_ou = "8LQ6QL6WKH"
-        wrong_ou = "6X2A22398W"
+        real_team_ou = TEAM_ID
+        wrong_ou = "USER654321"
 
         owo_home = self.tmp / "owo-home"
         rel_dir = owo_home / "global" / "releases" / "20261222T000000Z"
@@ -743,9 +788,11 @@ class CodesignOwoTests(unittest.TestCase):
 
         healthy_owo = rel_dir / "bin" / "owo"
         broken_owod = rel_dir / "bin" / "owod"
+        no_runtime_stats = rel_dir / "libexec" / "owo-stats"
         broken_mux = apps_dir / "OwO Mux.app"
         write_executable(healthy_owo, "#!/bin/sh\nexit 0\n")
         write_executable(broken_owod, "#!/bin/sh\nexit 0\n")
+        write_executable(no_runtime_stats, "#!/bin/sh\nexit 0\n")
         (broken_mux / "Contents" / "MacOS").mkdir(parents=True)
         write_executable(broken_mux / "Contents" / "MacOS" / "owo-mux", "#!/bin/sh\nexit 0\n")
 
@@ -759,6 +806,7 @@ class CodesignOwoTests(unittest.TestCase):
         )
         broken_dr_owod = valid_dr.replace("dev.owo.cli", "dev.owo.owod").replace(real_team_ou, wrong_ou)
         broken_dr_mux = valid_dr.replace("dev.owo.cli", "dev.owo.mux").replace(real_team_ou, wrong_ou)
+        stats_dr = valid_dr.replace("dev.owo.cli", "dev.owo.stats")
 
         preexisting = {
             str(healthy_owo): {
@@ -772,6 +820,13 @@ class CodesignOwoTests(unittest.TestCase):
                 "team_id": real_team_ou,
                 "requirements": broken_dr_owod,
                 "verify_v_fail": True,
+            },
+            str(no_runtime_stats): {
+                "identifier": "dev.owo.stats",
+                "team_id": real_team_ou,
+                "requirements": stats_dr,
+                "flags": "flags=0x0(none)",
+                "verify_v_fail": False,
             },
             str(broken_mux): {
                 "identifier": "dev.owo.mux",
@@ -788,7 +843,17 @@ class CodesignOwoTests(unittest.TestCase):
             preexisting_state=preexisting,
         )
 
+        # --owo-home without --heal-installed must fail closed.
+        res_flag = subprocess.run(
+            ["bash", str(CODESIGN_SCRIPT), "--owo-home", str(owo_home), str(healthy_owo)],
+            env=clean_env(self.bin_dir),
+            capture_output=True,
+            text=True,
+        )
+        self.assertNotEqual(res_flag.returncode, 0, "--owo-home without --heal-installed must fail closed")
+
         # Dry-run reports targets to heal without signing anything.
+        self.log_path.unlink(missing_ok=True)
         res_dry = subprocess.run(
             [
                 "bash",
@@ -807,7 +872,7 @@ class CodesignOwoTests(unittest.TestCase):
         self.assertEqual(res_dry.returncode, 0, msg=res_dry.stderr)
         self.assertFalse(any("--sign" in c for c in self.read_codesign_calls()))
 
-        # Real heal re-signs ONLY broken_owod and broken_mux, leaving healthy_owo untouched.
+        # Real heal re-signs broken_owod, broken_mux, and no_runtime_stats, leaving healthy_owo untouched.
         self.log_path.unlink(missing_ok=True)
         res_heal = subprocess.run(
             [
@@ -827,8 +892,9 @@ class CodesignOwoTests(unittest.TestCase):
         signed_paths = [str(Path(c[-1]).resolve()) for c in self.read_codesign_calls() if "--sign" in c]
         self.assertNotIn(str(healthy_owo.resolve()), signed_paths)
         self.assertIn(str(broken_owod.resolve()), signed_paths)
+        self.assertIn(str(no_runtime_stats.resolve()), signed_paths)
         self.assertIn(str(broken_mux.resolve()), signed_paths)
-        self.assertIn("healed=2", res_heal.stdout)
+        self.assertIn("healed=3", res_heal.stdout)
         self.assertIn("already_ok=1", res_heal.stdout)
 
         # Cross-team installed binary MUST fail closed during --heal-installed.
@@ -863,6 +929,60 @@ class CodesignOwoTests(unittest.TestCase):
         )
         self.assertNotEqual(res_foreign.returncode, 0, "must refuse cross-team re-sign during heal")
         foreign_bin.unlink()
+
+        # Tampered binary (on-disk cryptographic seal invalid) MUST fail closed during --heal-installed.
+        tampered_bin = rel_dir / "libexec" / "owo-authd"
+        write_executable(tampered_bin, "#!/bin/sh\nexit 0\n")
+        preexisting[str(tampered_bin)] = {
+            "identifier": "dev.owo.authd",
+            "team_id": real_team_ou,
+            "requirements": broken_dr_owod.replace("dev.owo.owod", "dev.owo.authd"),
+            "verify_fail": True,
+            "verify_v_fail": True,
+        }
+        make_fake_toolchain(
+            self.bin_dir,
+            self.log_path,
+            [(APPLE_DEV_HASH, f"Apple Development: Test ({wrong_ou})")],
+            cert_ous={APPLE_DEV_HASH: real_team_ou},
+            preexisting_state=preexisting,
+        )
+        res_tampered = subprocess.run(
+            [
+                "bash",
+                str(CODESIGN_SCRIPT),
+                "--heal-installed",
+                "--owo-home",
+                str(owo_home),
+                "--apps-dir",
+                str(apps_dir),
+            ],
+            env=clean_env(self.bin_dir),
+            capture_output=True,
+            text=True,
+        )
+        self.assertNotEqual(res_tampered.returncode, 0, "must refuse tampered artifact during heal")
+        tampered_bin.unlink()
+
+        # Dangling symlink candidate MUST fail closed during --heal-installed.
+        dangling_bin = rel_dir / "libexec" / "owo-buddyd"
+        dangling_bin.symlink_to("/tmp/nonexistent-owo-buddyd-target")
+        res_symlink = subprocess.run(
+            [
+                "bash",
+                str(CODESIGN_SCRIPT),
+                "--heal-installed",
+                "--owo-home",
+                str(owo_home),
+                "--apps-dir",
+                str(apps_dir),
+            ],
+            env=clean_env(self.bin_dir),
+            capture_output=True,
+            text=True,
+        )
+        self.assertNotEqual(res_symlink.returncode, 0, "must refuse dangling symlink candidate during heal")
+        dangling_bin.unlink()
 
         # SystemExtension bundle MUST fail closed during --heal-installed.
         sysx_dir = broken_mux / "Contents" / "Library" / "SystemExtensions"

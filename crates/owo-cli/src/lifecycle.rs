@@ -2020,7 +2020,12 @@ pub fn select_continuity_dr(
                     .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
             let team_valid = !team_id.is_empty()
                 && team_id.bytes().all(|b| b.is_ascii_alphanumeric());
-            if dr_ou != team_id && id_valid && team_valid {
+            if !info.is_adhoc
+                && expr.contains("anchor apple generic")
+                && dr_ou != team_id
+                && id_valid
+                && team_valid
+            {
                 return Some(format!(
                     "identifier \"{identifier}\" and anchor apple generic and certificate leaf[subject.OU] = \"{team_id}\""
                 ));
@@ -2049,24 +2054,36 @@ impl AppSwapSystem for SystemAppSwapper {
             .arg(staged_app)
             .output()
             .map_err(|err| io_err("run codesign -dvv", err))?;
+        if !dvv_out.status.success() {
+            let stderr = String::from_utf8_lossy(&dvv_out.stderr).trim().to_owned();
+            return Err(RpcError::Protocol(format!(
+                "staged bundle '{}' failed codesign -dvv metadata inspection: {stderr}",
+                staged_app.display()
+            )));
+        }
         let dr_out = Command::new("/usr/bin/codesign")
             .args(["-d", "-r-", "--"])
             .arg(staged_app)
             .output()
             .map_err(|err| io_err("run codesign -d -r-", err))?;
-        if dvv_out.status.success() && dr_out.status.success() {
-            let dvv_text = format!(
-                "{}\n{}",
-                String::from_utf8_lossy(&dvv_out.stdout),
-                String::from_utf8_lossy(&dvv_out.stderr)
-            );
-            let dr_text = format!(
-                "{}\n{}",
-                String::from_utf8_lossy(&dr_out.stdout),
-                String::from_utf8_lossy(&dr_out.stderr)
-            );
-            verify_bundle_dr_matches_team_id(staged_app, &dvv_text, &dr_text)?;
+        if !dr_out.status.success() {
+            let stderr = String::from_utf8_lossy(&dr_out.stderr).trim().to_owned();
+            return Err(RpcError::Protocol(format!(
+                "staged bundle '{}' failed codesign -d -r- DR inspection: {stderr}",
+                staged_app.display()
+            )));
         }
+        let dvv_text = format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&dvv_out.stdout),
+            String::from_utf8_lossy(&dvv_out.stderr)
+        );
+        let dr_text = format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&dr_out.stdout),
+            String::from_utf8_lossy(&dr_out.stderr)
+        );
+        verify_bundle_dr_matches_team_id(staged_app, &dvv_text, &dr_text)?;
         Ok(())
     }
 
@@ -2088,38 +2105,36 @@ impl AppSwapSystem for SystemAppSwapper {
             String::from_utf8_lossy(&out.stdout),
             String::from_utf8_lossy(&out.stderr)
         );
-        let strict_v_ok = Command::new("/usr/bin/codesign")
+        let strict_v_out = Command::new("/usr/bin/codesign")
             .args(["--verify", "--deep", "--strict", "-v", "--"])
             .arg(existing_app)
             .output()
-            .is_ok_and(|o| o.status.success());
-        if strict_v_ok {
+            .map_err(|err| io_err("run codesign --verify -v", err))?;
+        if strict_v_out.status.success() {
             return Ok(Self::extract_dr_expression(&dr_raw));
         }
-        let strict_seal_ok = Command::new("/usr/bin/codesign")
+        let strict_seal_out = Command::new("/usr/bin/codesign")
             .args(["--verify", "--deep", "--strict", "--"])
             .arg(existing_app)
             .output()
-            .is_ok_and(|o| o.status.success());
-        let dvv_text = Command::new("/usr/bin/codesign")
+            .map_err(|err| io_err("run codesign --verify", err))?;
+        if !strict_seal_out.status.success() {
+            return Ok(Self::extract_dr_expression(&dr_raw));
+        }
+        let dvv_out = Command::new("/usr/bin/codesign")
             .args(["-dvv", "--"])
             .arg(existing_app)
             .output()
-            .ok()
-            .map(|o| {
-                format!(
-                    "{}\n{}",
-                    String::from_utf8_lossy(&o.stdout),
-                    String::from_utf8_lossy(&o.stderr)
-                )
-            })
-            .unwrap_or_default();
-        Ok(select_continuity_dr(
-            &dr_raw,
-            &dvv_text,
-            strict_seal_ok,
-            strict_v_ok,
-        ))
+            .map_err(|err| io_err("run codesign -dvv", err))?;
+        if !dvv_out.status.success() {
+            return Ok(Self::extract_dr_expression(&dr_raw));
+        }
+        let dvv_text = format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&dvv_out.stdout),
+            String::from_utf8_lossy(&dvv_out.stderr)
+        );
+        Ok(select_continuity_dr(&dr_raw, &dvv_text, true, false))
     }
 
     fn verify_dr_continuity(

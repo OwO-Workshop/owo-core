@@ -697,21 +697,44 @@ fn doctor_codesign_and_team_alignment_detect_adhoc_cdhash_and_team_skew() -> Tes
     // Issue #444: DR subject.OU != TeamIdentifier MUST fail closed even if valid=true.
     assert_eq!(
         extract_dr_subject_ou(
-            "identifier \"dev.owo.mux\" and anchor apple generic and certificate leaf[subject.OU] = \"8LQ6QL6WKH\""
+            "identifier \"dev.owo.mux\" and anchor apple generic and certificate leaf[subject.OU] = \"TEAM123456\""
         )
         .as_deref(),
-        Some("8LQ6QL6WKH")
+        Some("TEAM123456")
     );
     assert_eq!(
         extract_dr_subject_ou(
-            "identifier owod and anchor apple generic and certificate leaf[subject.OU] = 8LQ6QL6WKH"
+            "identifier owod and anchor apple generic and certificate leaf[subject.OU] = TEAM123456"
         )
         .as_deref(),
-        Some("8LQ6QL6WKH")
+        Some("TEAM123456")
     );
     assert_eq!(
         extract_dr_subject_ou(
-            "certificate leaf[subject.OU] = \"8LQ6QL6WKH\" or certificate leaf[subject.OU] = \"6X2A22398W\""
+            "certificate leaf[subject.OU] = \"TEAM123456\" or certificate leaf[subject.OU] = \"USER654321\""
+        ),
+        None
+    );
+    // Spoofed subject.OU inside string literals or comments, or malformed tokens, must fail closed.
+    assert_eq!(
+        extract_dr_subject_ou("identifier \"spoof[subject.OU] = TEAM123456\""),
+        None
+    );
+    assert_eq!(
+        extract_dr_subject_ou("identifier \"dev.owo.mux\" /* [subject.OU] = \"TEAM123456\" */"),
+        None
+    );
+    assert_eq!(
+        extract_dr_subject_ou("certificate leaf[subject.OU] = TEAM123456\""),
+        None
+    );
+    assert_eq!(
+        extract_dr_subject_ou("certificate leaf[subject.OU] = TEAM123456.evil"),
+        None
+    );
+    assert_eq!(
+        extract_dr_subject_ou(
+            "certificate leaf[subject.OU] = \"TEAM123456\" or certificate leaf[subject.OU = \"OTHER99999\""
         ),
         None
     );
@@ -720,7 +743,7 @@ fn doctor_codesign_and_team_alignment_detect_adhoc_cdhash_and_team_skew() -> Tes
     let mux_app_path = roots.app_bundle_dirs[0].join("OwO Mux.app");
     inspector.codesign.insert(
         owod_bin,
-        FakeHostInspector::valid_apple("dev.owo.owod", "8LQ6QL6WKH"),
+        FakeHostInspector::valid_apple("dev.owo.owod", "TEAM123456"),
     );
     inspector.codesign.insert(
         mux_app_path,
@@ -728,10 +751,10 @@ fn doctor_codesign_and_team_alignment_detect_adhoc_cdhash_and_team_skew() -> Tes
             valid: true,
             is_adhoc: false,
             identifier: Some("dev.owo.mux".to_owned()),
-            team_id: Some("8LQ6QL6WKH".to_owned()),
+            team_id: Some("TEAM123456".to_owned()),
             hardened_runtime: true,
             designated_requirement: Some(
-                "identifier \"dev.owo.mux\" and anchor apple generic and certificate leaf[subject.OU] = \"6X2A22398W\"".to_owned(),
+                "identifier \"dev.owo.mux\" and anchor apple generic and certificate leaf[subject.OU] = \"USER654321\"".to_owned(),
             ),
             detail: "codesign --verify --deep --strict -v passed".to_owned(),
         },
@@ -751,7 +774,7 @@ fn doctor_codesign_and_team_alignment_detect_adhoc_cdhash_and_team_skew() -> Tes
         .ok_or("missing codesign.OwO_Mux.app check")?;
     assert_eq!(mux_check.status, "failed");
     assert!(
-        mux_check.message.contains("6X2A22398W") && mux_check.message.contains("8LQ6QL6WKH"),
+        mux_check.message.contains("USER654321") && mux_check.message.contains("TEAM123456"),
         "expected DR OU vs TeamIdentifier mismatch detail, got: {}",
         mux_check.message
     );
