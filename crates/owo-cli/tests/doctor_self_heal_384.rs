@@ -18,10 +18,10 @@ use owo_cli::daemon_cmd::{
     PTYD_LAUNCHD_LABEL, UPDATER_ENV_FILENAME, UPDATER_LAUNCHD_LABEL,
 };
 use owo_cli::doctor_backup::{
-    check_app_launch_env, discover_component_manifests_in_roots, is_valid_settings_url,
-    parse_codesign_output, parse_ps_output, run_command_probe_bounded, run_doctor_with_host,
-    run_doctor_with_roots, CodesignInfo, CommandProbeOutput, DoctorCheckResult, DoctorHostContext,
-    HostInspector, ManifestDiscoveryRoots, RunningProcess,
+    check_app_launch_env, discover_component_manifests_in_roots, extract_dr_subject_ou,
+    is_valid_settings_url, parse_codesign_output, parse_ps_output, run_command_probe_bounded,
+    run_doctor_with_host, run_doctor_with_roots, CodesignInfo, CommandProbeOutput,
+    DoctorCheckResult, DoctorHostContext, HostInspector, ManifestDiscoveryRoots, RunningProcess,
 };
 use owo_cli::rpc_client::RpcError;
 use owo_ctl::{
@@ -694,6 +694,69 @@ fn doctor_codesign_and_team_alignment_detect_adhoc_cdhash_and_team_skew() -> Tes
     );
     assert!(!bad_rep.ok);
 
+    // Issue #444: DR subject.OU != TeamIdentifier MUST fail closed even if valid=true.
+    assert_eq!(
+        extract_dr_subject_ou(
+            "identifier \"dev.owo.mux\" and anchor apple generic and certificate leaf[subject.OU] = \"8LQ6QL6WKH\""
+        )
+        .as_deref(),
+        Some("8LQ6QL6WKH")
+    );
+    assert_eq!(
+        extract_dr_subject_ou(
+            "identifier owod and anchor apple generic and certificate leaf[subject.OU] = 8LQ6QL6WKH"
+        )
+        .as_deref(),
+        Some("8LQ6QL6WKH")
+    );
+    assert_eq!(
+        extract_dr_subject_ou(
+            "certificate leaf[subject.OU] = \"8LQ6QL6WKH\" or certificate leaf[subject.OU] = \"6X2A22398W\""
+        ),
+        None
+    );
+
+    drop(ctx_bad);
+    let mux_app_path = roots.app_bundle_dirs[0].join("OwO Mux.app");
+    inspector.codesign.insert(
+        owod_bin,
+        FakeHostInspector::valid_apple("dev.owo.owod", "8LQ6QL6WKH"),
+    );
+    inspector.codesign.insert(
+        mux_app_path,
+        CodesignInfo {
+            valid: true,
+            is_adhoc: false,
+            identifier: Some("dev.owo.mux".to_owned()),
+            team_id: Some("8LQ6QL6WKH".to_owned()),
+            hardened_runtime: true,
+            designated_requirement: Some(
+                "identifier \"dev.owo.mux\" and anchor apple generic and certificate leaf[subject.OU] = \"6X2A22398W\"".to_owned(),
+            ),
+            detail: "codesign --verify --deep --strict -v passed".to_owned(),
+        },
+    );
+    let mut ctx_dr_mismatch = DoctorHostContext {
+        home: None,
+        homebrew_prefix: None,
+        daemon_env: None,
+        launchctl: None,
+        check_launchd_loaded: false,
+        inspect_live_processes: false,
+        run_codesign: true,
+        inspector: &mut inspector,
+    };
+    let dr_mismatch_rep = run_doctor_with_host(&roots, &sock, false, false, &mut ctx_dr_mismatch)?;
+    let mux_check = find_check(&dr_mismatch_rep.checks, "codesign.OwO_Mux.app")
+        .ok_or("missing codesign.OwO_Mux.app check")?;
+    assert_eq!(mux_check.status, "failed");
+    assert!(
+        mux_check.message.contains("6X2A22398W") && mux_check.message.contains("8LQ6QL6WKH"),
+        "expected DR OU vs TeamIdentifier mismatch detail, got: {}",
+        mux_check.message
+    );
+    assert!(!dr_mismatch_rep.ok);
+
     Ok(())
 }
 
@@ -1365,6 +1428,30 @@ fn doctor_aggregates_tcc_permissions_and_remediates_sequentially_on_fix() -> Tes
                                                 "watching": false,
                                                 "affects": ["None"],
                                                 "checked_at_unix_ms": 1700000000000u64
+                                            },
+                                            {
+                                                "id": "camera",
+                                                "label": "Camera",
+                                                "required": false,
+                                                "status": "not_determined",
+                                                "can_prompt": true,
+                                                "settings_url": "x-apple.systempreferences:com.apple.preference.security?Privacy_Camera",
+                                                "requires_restart": false,
+                                                "watching": false,
+                                                "affects": ["speak.camera_overlay"],
+                                                "checked_at_unix_ms": 1700000000000u64
+                                            },
+                                            {
+                                                "id": "camera_extension",
+                                                "label": "Virtual Camera Extension",
+                                                "required": false,
+                                                "status": "restricted",
+                                                "can_prompt": false,
+                                                "settings_url": "x-apple.systempreferences:com.apple.LoginItems-Settings.extension",
+                                                "requires_restart": false,
+                                                "watching": false,
+                                                "affects": ["speak.camera_overlay"],
+                                                "checked_at_unix_ms": 1700000000000u64
                                             }
                                         ]
                                     }
@@ -1389,7 +1476,12 @@ fn doctor_aggregates_tcc_permissions_and_remediates_sequentially_on_fix() -> Tes
                             );
                             continue;
                         };
-                        req_perm_calls.push(format!("{}:{}", call.service_id, call.action));
+                        let perm_arg = call
+                            .arguments
+                            .get("permission")
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        req_perm_calls.push(format!("{}:{}:{perm_arg}", call.service_id, call.action));
                         if call.service_id == "hw" {
                             // Canonical `#382` `RequestPermissionOutcome` payload.
                             let res: Map<String, Value> = serde_json::from_value(json!({
@@ -1462,10 +1554,27 @@ fn doctor_aggregates_tcc_permissions_and_remediates_sequentially_on_fix() -> Tes
         find_check(&check_rep.checks, "tcc.speak.microphone").map(|c| c.status.as_str()),
         Some("ok")
     );
+    // Issue #444: Optional camera & CMIO camera_extension stay warn and do NOT recommend `owo doctor --fix`.
+    let cam_check = find_check(&check_rep.checks, "tcc.speak.camera")
+        .ok_or("missing tcc.speak.camera check")?;
+    assert_eq!(cam_check.status, "warn");
+    assert!(
+        !cam_check
+            .fix_hint
+            .as_deref()
+            .unwrap_or("")
+            .contains("owo doctor --fix"),
+        "optional camera check should not suggest owo doctor --fix: {:?}",
+        cam_check.fix_hint
+    );
+    let cmio_check = find_check(&check_rep.checks, "tcc.speak.camera_extension")
+        .ok_or("missing tcc.speak.camera_extension check")?;
+    assert_eq!(cmio_check.status, "warn");
     assert!(inspector.opened_urls.is_empty());
 
-    // Run 2: --fix sequentially invokes typed `service.call` (`action: "request_permission"`) and
-    // falls back to validated settings_url.
+    // Run 2: --fix sequentially invokes typed `service.call` (`action: "request_permission"`) for
+    // REQUIRED permissions only, and falls back to validated settings_url. Optional Camera/CMIO
+    // permissions MUST NOT be eagerly prompted or opened in System Settings.
     let mut ctx_fix = DoctorHostContext {
         home: None,
         homebrew_prefix: None,
@@ -1493,6 +1602,14 @@ fn doctor_aggregates_tcc_permissions_and_remediates_sequentially_on_fix() -> Tes
         Some("failed")
     );
     assert_eq!(
+        find_check(&fix_rep.checks, "tcc.speak.camera").map(|c| c.status.as_str()),
+        Some("warn")
+    );
+    assert_eq!(
+        find_check(&fix_rep.checks, "tcc.speak.camera_extension").map(|c| c.status.as_str()),
+        Some("warn")
+    );
+    assert_eq!(
         inspector.opened_urls,
         vec![
             "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
@@ -1502,9 +1619,9 @@ fn doctor_aggregates_tcc_permissions_and_remediates_sequentially_on_fix() -> Tes
     assert_eq!(
         calls,
         vec![
-            "hw:request_permission".to_owned(),
-            "macros:request_permission".to_owned(),
-            "speak:request_permission".to_owned(),
+            "hw:request_permission:input_monitoring".to_owned(),
+            "macros:request_permission:accessibility".to_owned(),
+            "speak:request_permission:bad_scheme".to_owned(),
         ]
     );
 

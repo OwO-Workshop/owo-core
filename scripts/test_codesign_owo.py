@@ -66,70 +66,176 @@ def make_fake_toolchain(
     *,
     dvv_flags: str = "flags=0x10000(runtime)",
     dvv_identifier_override: str | None = None,
+    dvv_team_override: str | None = None,
     dr_override: str | None = None,
+    cert_ous: dict[str, str] | None = None,
+    openssl_format: str = "libressl",
+    verify_fail_on_v: bool = False,
+    preexisting_state: dict[str, dict[str, object]] | None = None,
 ) -> None:
-    """Install fake `security` and `codesign` shims that log invocations to `log_path`."""
+    """Install fake `security`, `openssl`, and `codesign` shims that log invocations to `log_path`."""
     lines = []
     for idx, (sha1, label) in enumerate(identities, start=1):
         lines.append(f'  {idx}) {sha1} "{label}"')
     lines.append(f"     {len(identities)} valid identities found")
     ident_output = "\n".join(lines)
+    cert_ous_map = {k.upper(): v for k, v in (cert_ous or {}).items()}
+    ident_cn_by_sha = {sha1.upper(): label for sha1, label in identities}
 
     write_executable(
         bin_dir / "security",
         f"""#!/usr/bin/env python3
-import sys
+import base64, sys
 args = sys.argv[1:]
+ident_cn_by_sha = {ident_cn_by_sha!r}
+cert_ous = {cert_ous_map!r}
 if args[:3] == ["find-identity", "-v", "-p"] and len(args) >= 4 and args[3] == "codesigning":
     print({ident_output!r})
     sys.exit(0)
 if args[:1] == ["find-certificate"]:
+    cn_filter = None
+    if "-c" in args:
+        idx = args.index("-c")
+        if idx + 1 < len(args):
+            cn_filter = args[idx + 1]
+    out_blocks = []
+    for sha, cn in ident_cn_by_sha.items():
+        if cn_filter and cn_filter not in cn:
+            continue
+        if sha not in cert_ous:
+            continue
+        payload = base64.b64encode(f"CN={{cn}}|OU={{cert_ous[sha]}}".encode("utf-8")).decode("ascii")
+        out_blocks.append(
+            f"SHA-1 hash: {{sha}}\\n-----BEGIN CERTIFICATE-----\\n{{payload}}\\n-----END CERTIFICATE-----\\n"
+        )
+    if out_blocks:
+        sys.stdout.write("".join(out_blocks))
+        sys.exit(0)
     sys.exit(1)
 sys.stderr.write(f"unexpected security args: {{args}}\\n")
 sys.exit(1)
 """,
     )
 
+    if cert_ous_map:
+        write_executable(
+            bin_dir / "openssl",
+            f"""#!/usr/bin/env python3
+import base64, sys
+args = sys.argv[1:]
+fmt = {openssl_format!r}
+if args[:3] == ["x509", "-noout", "-subject"]:
+    pem = sys.stdin.read()
+    body = "".join(
+        line.strip()
+        for line in pem.splitlines()
+        if line.strip() and not line.startswith("-----")
+    )
+    decoded = base64.b64decode(body).decode("utf-8")
+    parts = dict(item.split("=", 1) for item in decoded.split("|") if "=" in item)
+    cn = parts.get("CN", "")
+    ou = parts.get("OU", "")
+    if fmt == "openssl3":
+        print(f"subject=UID = USER123456, CN = {{cn}}, OU = {{ou}}, O = OwO Test Org, C = US")
+    else:
+        print(f"subject= /UID=USER123456/CN={{cn}}/OU={{ou}}/O=OwO Test Org/C=US")
+    sys.exit(0)
+sys.stderr.write(f"unexpected openssl args: {{args}}\\n")
+sys.exit(1)
+""",
+        )
+
     state_path = bin_dir / "codesign_state.json"
+    init_state: dict[str, dict[str, object]] = {}
+    for target_key, entry in (preexisting_state or {}).items():
+        init_state[str(Path(target_key).resolve())] = dict(entry)
+    state_path.write_text(json.dumps(init_state), encoding="utf-8")
+
     write_executable(
         bin_dir / "codesign",
         f"""#!/usr/bin/env python3
-import json, pathlib, sys
+import json, pathlib, re, sys
 
 log_path = pathlib.Path({str(log_path)!r})
 state_path = pathlib.Path({str(state_path)!r})
+cert_ous = {cert_ous_map!r}
+ident_cn_by_sha = {ident_cn_by_sha!r}
 args = sys.argv[1:]
 
 with log_path.open("a", encoding="utf-8") as fh:
     fh.write(json.dumps(args) + "\\n")
 
+target_key = str(pathlib.Path(args[-1]).resolve()) if args else ""
+
+def load_all():
+    if not state_path.is_file():
+        return {{}}
+    return json.loads(state_path.read_text(encoding="utf-8"))
+
+def get_entry():
+    data = load_all()
+    return data.get(target_key, data.get("_last", {{}}))
+
 if "--verify" in args:
+    entry = get_entry()
+    has_v = any(tok == "-v" or tok == "--verbose" or (tok.startswith("-v") and tok[1:] == "v" * (len(tok) - 1)) for tok in args)
+    if has_v and ({verify_fail_on_v!r} or entry.get("verify_v_fail")):
+        sys.stderr.write(f"{{args[-1]}}: valid on disk\\n{{args[-1]}}: does not satisfy its designated Requirement\\n")
+        sys.exit(3)
+    if entry.get("verify_fail"):
+        sys.stderr.write(f"{{args[-1]}}: invalid signature\\n")
+        sys.exit(1)
     sys.exit(0)
 
 if "-dvv" in args:
-    state = json.loads(state_path.read_text(encoding="utf-8")) if state_path.is_file() else {{}}
-    ident = {dvv_identifier_override!r} or state.get("identifier", "unknown")
-    flags = {dvv_flags!r}
-    sys.stderr.write(f"Executable={{args[-1]}}\\nIdentifier={{ident}}\\nCodeDirectory v=20500 size=100 {{flags}}\\n")
+    entry = get_entry()
+    ident = {dvv_identifier_override!r} or entry.get("identifier", "unknown")
+    flags = entry.get("flags", {dvv_flags!r})
+    team = {dvv_team_override!r}
+    if team is None:
+        team = entry.get("team_id")
+    team_line = f"TeamIdentifier={{team}}\\n" if team else "TeamIdentifier=not set\\n"
+    sys.stderr.write(f"Executable={{args[-1]}}\\nIdentifier={{ident}}\\nCodeDirectory v=20500 size=100 {{flags}}\\n{{team_line}}")
     sys.exit(0)
 
 if "-d" in args and "-r-" in args:
-    state = json.loads(state_path.read_text(encoding="utf-8")) if state_path.is_file() else {{}}
+    entry = get_entry()
     dr = {dr_override!r}
     if dr is None:
-        raw_req = state.get("requirements", "")
+        raw_req = entry.get("requirements", "")
         dr = raw_req[1:] if raw_req.startswith("=") else raw_req
     sys.stdout.write(dr + "\\n")
     sys.exit(0)
 
-# Sign invocation: record identifier and requirements for subsequent -dvv / -r- checks.
-state = {{}}
+# Sign invocation: record identifier, team_id, and requirements for subsequent -dvv / -r- checks.
+entry = {{}}
+sign_id = ""
 for i, tok in enumerate(args):
     if tok in ("--identifier", "-i") and i + 1 < len(args):
-        state["identifier"] = args[i + 1]
+        entry["identifier"] = args[i + 1]
     elif tok in ("--requirements", "-r") and i + 1 < len(args):
-        state["requirements"] = args[i + 1]
-state_path.write_text(json.dumps(state), encoding="utf-8")
+        entry["requirements"] = args[i + 1]
+    elif tok in ("--sign", "-s") and i + 1 < len(args):
+        sign_id = args[i + 1]
+
+if sign_id != "-":
+    sha_upper = sign_id.upper()
+    if sha_upper in cert_ous:
+        entry["team_id"] = cert_ous[sha_upper]
+    else:
+        cn = ident_cn_by_sha.get(sha_upper, sign_id)
+        m = re.search(r"\\(([A-Z0-9]{{10}})\\)\\s*$", cn)
+        if m:
+            entry["team_id"] = m.group(1)
+        elif "subject.OU" in entry.get("requirements", ""):
+            m_ou = re.search(r'subject\\.OU\\]\\s*=\\s*"?([A-Z0-9]{{10}})"?', entry["requirements"])
+            if m_ou:
+                entry["team_id"] = m_ou.group(1)
+
+data = load_all()
+data[target_key] = entry
+data["_last"] = entry
+state_path.write_text(json.dumps(data), encoding="utf-8")
 sys.exit(0)
 """,
     )
@@ -529,6 +635,253 @@ class CodesignOwoTests(unittest.TestCase):
             text=True,
         )
         self.assertNotEqual(res.returncode, 0, "must fail if post-sign -dvv lacks runtime flag")
+
+    def test_subject_ou_extracted_before_cn_parenthetical(self) -> None:
+        """Issue #444: X.509 subject.OU MUST take precedence over Apple Development CN user ID."""
+        target = self.make_target("owo-mux")
+        user_id_in_cn = "6X2A22398W"
+        real_team_ou = "8LQ6QL6WKH"
+        apple_dev_cn = f"Apple Development: Test Developer ({user_id_in_cn})"
+
+        for fmt in ("libressl", "openssl3"):
+            with self.subTest(openssl_format=fmt):
+                self.log_path.unlink(missing_ok=True)
+                make_fake_toolchain(
+                    self.bin_dir,
+                    self.log_path,
+                    [(APPLE_DEV_HASH, apple_dev_cn)],
+                    cert_ous={APPLE_DEV_HASH: real_team_ou},
+                    openssl_format=fmt,
+                )
+                res = subprocess.run(
+                    ["bash", str(CODESIGN_SCRIPT), str(target)],
+                    env=clean_env(self.bin_dir),
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(res.returncode, 0, msg=res.stderr)
+                sign_call = self.read_codesign_calls()[0]
+                req = sign_call[sign_call.index("--requirements") + 1]
+                self.assertIn(f'certificate leaf[subject.OU] = "{real_team_ou}"', req)
+                self.assertNotIn(user_id_in_cn, req)
+
+                # --team-id <real_team_ou> must also match via X.509 subject.OU even though CN has user_id.
+                self.log_path.unlink(missing_ok=True)
+                res_filtered = subprocess.run(
+                    ["bash", str(CODESIGN_SCRIPT), "--team-id", real_team_ou, "--dry-run", str(target)],
+                    env=clean_env(self.bin_dir),
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(res_filtered.returncode, 0, msg=res_filtered.stderr)
+                self.assertIn(f"team_id={real_team_ou}", res_filtered.stdout)
+
+    def test_post_sign_verification_requires_verbose_v_and_dr_ou_matches_team_id(self) -> None:
+        """Issue #444: post-sign verify must pass -v and fail closed when DR OU != TeamIdentifier."""
+        target = self.make_target("owod")
+        real_team_ou = "8LQ6QL6WKH"
+        wrong_ou = "6X2A22398W"
+
+        # 1. Verify invocation MUST include -v and fail when -v fails (even if non-verbose passes).
+        make_fake_toolchain(
+            self.bin_dir,
+            self.log_path,
+            [(APPLE_DEV_HASH, f"Apple Development: Test ({wrong_ou})")],
+            cert_ous={APPLE_DEV_HASH: real_team_ou},
+            verify_fail_on_v=True,
+        )
+        res = subprocess.run(
+            ["bash", str(CODESIGN_SCRIPT), str(target)],
+            env=clean_env(self.bin_dir),
+            capture_output=True,
+            text=True,
+        )
+        self.assertNotEqual(res.returncode, 0, "must fail closed when codesign --verify -v fails")
+        verify_calls = [c for c in self.read_codesign_calls() if "--verify" in c]
+        self.assertTrue(
+            any("--deep" in c and "--strict" in c and "-v" in c for c in verify_calls),
+            msg=f"expected --verify --deep --strict -v in {verify_calls}",
+        )
+
+        # 2. Fail closed when DR subject.OU disagrees with TeamIdentifier from codesign -dvv.
+        self.log_path.unlink(missing_ok=True)
+        make_fake_toolchain(
+            self.bin_dir,
+            self.log_path,
+            [(DEV_ID_HASH, f"Developer ID Application: Test Org ({real_team_ou})")],
+            cert_ous={DEV_ID_HASH: real_team_ou},
+            dvv_team_override=real_team_ou,
+            dr_override=(
+                f'designated => identifier "dev.owo.owod" and anchor apple generic and '
+                f'certificate leaf[subject.OU] = "{wrong_ou}" and '
+                f'(certificate 1[field.1.2.840.113635.100.6.2.6] and '
+                f'certificate leaf[field.1.2.840.113635.100.6.1.13] or '
+                f'certificate 1[field.1.2.840.113635.100.6.2.1] and '
+                f'certificate leaf[field.1.2.840.113635.100.6.1.2])'
+            ),
+        )
+        res_mismatch = subprocess.run(
+            ["bash", str(CODESIGN_SCRIPT), str(target)],
+            env=clean_env(self.bin_dir),
+            capture_output=True,
+            text=True,
+        )
+        self.assertNotEqual(res_mismatch.returncode, 0, "must fail closed when DR OU != TeamIdentifier")
+
+    def test_heal_installed_repairs_legacy_broken_installs_safely(self) -> None:
+        """Issue #444: --heal-installed safely repairs legacy DR-mismatched targets and skips healthy ones."""
+        real_team_ou = "8LQ6QL6WKH"
+        wrong_ou = "6X2A22398W"
+
+        owo_home = self.tmp / "owo-home"
+        rel_dir = owo_home / "global" / "releases" / "20261222T000000Z"
+        (rel_dir / "bin").mkdir(parents=True)
+        (rel_dir / "libexec").mkdir(parents=True)
+        (owo_home / "global" / "releases" / "current").symlink_to(rel_dir.name)
+        apps_dir = self.tmp / "Applications"
+        apps_dir.mkdir()
+
+        healthy_owo = rel_dir / "bin" / "owo"
+        broken_owod = rel_dir / "bin" / "owod"
+        broken_mux = apps_dir / "OwO Mux.app"
+        write_executable(healthy_owo, "#!/bin/sh\nexit 0\n")
+        write_executable(broken_owod, "#!/bin/sh\nexit 0\n")
+        (broken_mux / "Contents" / "MacOS").mkdir(parents=True)
+        write_executable(broken_mux / "Contents" / "MacOS" / "owo-mux", "#!/bin/sh\nexit 0\n")
+
+        valid_dr = (
+            f'=designated => identifier "dev.owo.cli" and anchor apple generic and '
+            f'certificate leaf[subject.OU] = "{real_team_ou}" and '
+            f'(certificate 1[field.1.2.840.113635.100.6.2.6] and '
+            f'certificate leaf[field.1.2.840.113635.100.6.1.13] or '
+            f'certificate 1[field.1.2.840.113635.100.6.2.1] and '
+            f'certificate leaf[field.1.2.840.113635.100.6.1.2])'
+        )
+        broken_dr_owod = valid_dr.replace("dev.owo.cli", "dev.owo.owod").replace(real_team_ou, wrong_ou)
+        broken_dr_mux = valid_dr.replace("dev.owo.cli", "dev.owo.mux").replace(real_team_ou, wrong_ou)
+
+        preexisting = {
+            str(healthy_owo): {
+                "identifier": "dev.owo.cli",
+                "team_id": real_team_ou,
+                "requirements": valid_dr,
+                "verify_v_fail": False,
+            },
+            str(broken_owod): {
+                "identifier": "dev.owo.owod",
+                "team_id": real_team_ou,
+                "requirements": broken_dr_owod,
+                "verify_v_fail": True,
+            },
+            str(broken_mux): {
+                "identifier": "dev.owo.mux",
+                "team_id": real_team_ou,
+                "requirements": broken_dr_mux,
+                "verify_v_fail": True,
+            },
+        }
+        make_fake_toolchain(
+            self.bin_dir,
+            self.log_path,
+            [(APPLE_DEV_HASH, f"Apple Development: Test ({wrong_ou})")],
+            cert_ous={APPLE_DEV_HASH: real_team_ou},
+            preexisting_state=preexisting,
+        )
+
+        # Dry-run reports targets to heal without signing anything.
+        res_dry = subprocess.run(
+            [
+                "bash",
+                str(CODESIGN_SCRIPT),
+                "--heal-installed",
+                "--owo-home",
+                str(owo_home),
+                "--apps-dir",
+                str(apps_dir),
+                "--dry-run",
+            ],
+            env=clean_env(self.bin_dir),
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(res_dry.returncode, 0, msg=res_dry.stderr)
+        self.assertFalse(any("--sign" in c for c in self.read_codesign_calls()))
+
+        # Real heal re-signs ONLY broken_owod and broken_mux, leaving healthy_owo untouched.
+        self.log_path.unlink(missing_ok=True)
+        res_heal = subprocess.run(
+            [
+                "bash",
+                str(CODESIGN_SCRIPT),
+                "--heal-installed",
+                "--owo-home",
+                str(owo_home),
+                "--apps-dir",
+                str(apps_dir),
+            ],
+            env=clean_env(self.bin_dir),
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(res_heal.returncode, 0, msg=f"stdout={res_heal.stdout}\nstderr={res_heal.stderr}")
+        signed_paths = [str(Path(c[-1]).resolve()) for c in self.read_codesign_calls() if "--sign" in c]
+        self.assertNotIn(str(healthy_owo.resolve()), signed_paths)
+        self.assertIn(str(broken_owod.resolve()), signed_paths)
+        self.assertIn(str(broken_mux.resolve()), signed_paths)
+        self.assertIn("healed=2", res_heal.stdout)
+        self.assertIn("already_ok=1", res_heal.stdout)
+
+        # Cross-team installed binary MUST fail closed during --heal-installed.
+        foreign_bin = rel_dir / "libexec" / "owo-ptyd"
+        write_executable(foreign_bin, "#!/bin/sh\nexit 0\n")
+        preexisting[str(foreign_bin)] = {
+            "identifier": "dev.owo.ptyd",
+            "team_id": "FOREIGN999",
+            "requirements": broken_dr_owod.replace("dev.owo.owod", "dev.owo.ptyd"),
+            "verify_v_fail": True,
+        }
+        make_fake_toolchain(
+            self.bin_dir,
+            self.log_path,
+            [(APPLE_DEV_HASH, f"Apple Development: Test ({wrong_ou})")],
+            cert_ous={APPLE_DEV_HASH: real_team_ou},
+            preexisting_state=preexisting,
+        )
+        res_foreign = subprocess.run(
+            [
+                "bash",
+                str(CODESIGN_SCRIPT),
+                "--heal-installed",
+                "--owo-home",
+                str(owo_home),
+                "--apps-dir",
+                str(apps_dir),
+            ],
+            env=clean_env(self.bin_dir),
+            capture_output=True,
+            text=True,
+        )
+        self.assertNotEqual(res_foreign.returncode, 0, "must refuse cross-team re-sign during heal")
+        foreign_bin.unlink()
+
+        # SystemExtension bundle MUST fail closed during --heal-installed.
+        sysx_dir = broken_mux / "Contents" / "Library" / "SystemExtensions"
+        sysx_dir.mkdir(parents=True)
+        res_sysx = subprocess.run(
+            [
+                "bash",
+                str(CODESIGN_SCRIPT),
+                "--heal-installed",
+                "--owo-home",
+                str(owo_home),
+                "--apps-dir",
+                str(apps_dir),
+            ],
+            env=clean_env(self.bin_dir),
+            capture_output=True,
+            text=True,
+        )
+        self.assertNotEqual(res_sysx.returncode, 0, "must refuse SystemExtension bundle during heal")
 
     @unittest.skipUnless(sys.platform == "darwin" and shutil.which("codesign"), "macOS codesign smoke test")
     def test_real_macos_adhoc_smoke_sign_and_verify(self) -> None:

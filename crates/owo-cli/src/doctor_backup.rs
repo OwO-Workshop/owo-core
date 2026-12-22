@@ -350,7 +350,7 @@ impl SystemHostInspector {
 impl HostInspector for SystemHostInspector {
     fn inspect_codesign(&mut self, target: &Path) -> Result<CodesignInfo, RpcError> {
         let verify_out = Command::new("/usr/bin/codesign")
-            .args(["--verify", "--deep", "--strict", "--"])
+            .args(["--verify", "--deep", "--strict", "-v", "--"])
             .arg(target)
             .stdin(Stdio::null())
             .output()
@@ -615,9 +615,9 @@ pub fn parse_codesign_output(verify_ok: bool, dvv_output: &str, dr_output: &str)
     }
 
     let detail = if verify_ok {
-        "codesign --verify --deep --strict passed".to_owned()
+        "codesign --verify --deep --strict -v passed".to_owned()
     } else {
-        "codesign --verify --deep --strict failed".to_owned()
+        "codesign --verify --deep --strict -v failed".to_owned()
     };
 
     CodesignInfo {
@@ -629,6 +629,43 @@ pub fn parse_codesign_output(verify_ok: bool, dvv_output: &str, dr_output: &str)
         designated_requirement,
         detail,
     }
+}
+
+/// Extracts a single consistent `subject.OU` value from a macOS Designated Requirement string.
+///
+/// Accepts both quoted (`certificate leaf[subject.OU] = "8LQ6QL6WKH"`) and unquoted
+/// (`certificate leaf[subject.OU] = 8LQ6QL6WKH`) forms produced by `codesign -d -r-`.
+/// Fails closed (`None`) if any `subject.OU` clause is malformed or if multiple clauses disagree.
+#[must_use]
+pub fn extract_dr_subject_ou(dr: &str) -> Option<String> {
+    const NEEDLE: &str = "subject.OU]";
+    let mut rest = dr;
+    let mut found: Option<String> = None;
+
+    while let Some(idx) = rest.find(NEEDLE) {
+        let after_key = rest[idx + NEEDLE.len()..].trim_start();
+        let after_eq = after_key.strip_prefix('=')?.trim_start();
+        let (token, remaining) = if let Some(quoted) = after_eq.strip_prefix('"') {
+            let end = quoted.find('"')?;
+            (&quoted[..end], &quoted[end + 1..])
+        } else {
+            let end = after_eq
+                .find(|c: char| !c.is_ascii_alphanumeric())
+                .unwrap_or(after_eq.len());
+            (&after_eq[..end], &after_eq[end..])
+        };
+        if token.is_empty() || !token.bytes().all(|b| b.is_ascii_alphanumeric()) {
+            return None;
+        }
+        match &found {
+            Some(prev) if prev != token => return None,
+            None => found = Some(token.to_owned()),
+            Some(_) => {}
+        }
+        rest = remaining;
+    }
+
+    found
 }
 
 /// Pure parser for `/bin/ps -x -U <uid> -o pid=,comm=` (and `pid=,command=` fallback).
@@ -2120,7 +2157,24 @@ fn check_or_fix_tcc_permissions(
             continue;
         }
 
-        let fail_status = if item.required { "failed" } else { "warn" };
+        if !item.required {
+            checks.push(DoctorCheckResult {
+                id: check_id,
+                status: "warn".to_owned(),
+                target,
+                message: format!(
+                    "optional {} permission status is '{}' (not auto-prompted by doctor)",
+                    item.label, item.status
+                ),
+                fix_hint: Some(format!(
+                    "Optional: run `owo {} request_permission permission={}` if you use this feature",
+                    item.service_id, item.id
+                )),
+            });
+            continue;
+        }
+
+        let fail_status = "failed";
         if !fix {
             checks.push(DoctorCheckResult {
                 id: check_id,
@@ -2699,11 +2753,18 @@ fn check_codesign_and_team_alignment(
                         if dr.contains("cdhash") {
                             problems.push("Designated Requirement uses fragile cdhash".to_owned());
                         }
-                        if !dr.contains("identifier") || !dr.contains("subject.OU") {
+                        let dr_ou = extract_dr_subject_ou(dr);
+                        if !dr.contains("identifier") || dr_ou.is_none() {
                             problems.push(
                                 "Designated Requirement missing stable identifier + subject.OU"
                                     .to_owned(),
                             );
+                        } else if let (Some(ref tid), Some(ref ou)) = (&info.team_id, &dr_ou) {
+                            if ou != tid {
+                                problems.push(format!(
+                                    "Designated Requirement subject.OU '{ou}' does not match TeamIdentifier '{tid}'"
+                                ));
+                            }
                         }
                     }
                     None => problems.push("missing Designated Requirement".to_owned()),

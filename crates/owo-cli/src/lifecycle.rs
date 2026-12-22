@@ -1956,10 +1956,84 @@ impl SystemAppSwapper {
     }
 }
 
+/// Verifies that any `subject.OU` embedded in a bundle's Designated Requirement agrees with
+/// `TeamIdentifier` from `codesign -dvv`. Fails closed on mismatched, malformed, or conflicting OU.
+pub fn verify_bundle_dr_matches_team_id(
+    staged_app: &Path,
+    dvv_output: &str,
+    dr_output: &str,
+) -> Result<(), RpcError> {
+    let info = crate::doctor_backup::parse_codesign_output(true, dvv_output, dr_output);
+    let Some(dr) = info.designated_requirement.as_deref() else {
+        return Ok(());
+    };
+    if !dr.contains("subject.OU") {
+        return Ok(());
+    }
+    let Some(dr_ou) = crate::doctor_backup::extract_dr_subject_ou(dr) else {
+        return Err(RpcError::Protocol(format!(
+            "staged bundle '{}' has malformed or conflicting subject.OU in Designated Requirement",
+            staged_app.display()
+        )));
+    };
+    match info.team_id.as_deref() {
+        Some(tid) if tid == dr_ou => Ok(()),
+        Some(tid) => Err(RpcError::Protocol(format!(
+            "staged bundle '{}' Designated Requirement subject.OU '{}' does not match TeamIdentifier '{}'",
+            staged_app.display(),
+            dr_ou,
+            tid
+        ))),
+        None => Err(RpcError::Protocol(format!(
+            "staged bundle '{}' Designated Requirement requires subject.OU '{}' but TeamIdentifier is unset",
+            staged_app.display(),
+            dr_ou
+        ))),
+    }
+}
+
+/// Selects the pre-swap Designated Requirement continuity constraint for an existing `.app` bundle.
+///
+/// Healthy installs preserve their exact existing DR. Legacy broken installs whose cryptographic
+/// on-disk seal is intact (`strict_seal_ok`) but whose own DR fails `-v` (`!strict_v_ok`) solely
+/// because `DR subject.OU != TeamIdentifier` synthesize a strict same-Identifier + same-TeamID
+/// continuity requirement so a valid build from the same Apple Team heals the install in one shot
+/// while still rejecting cross-team or wrong-identifier swaps.
+#[must_use]
+pub fn select_continuity_dr(
+    existing_dr_raw: &str,
+    existing_dvv: &str,
+    strict_seal_ok: bool,
+    strict_v_ok: bool,
+) -> Option<String> {
+    let expr = SystemAppSwapper::extract_dr_expression(existing_dr_raw)?;
+    if !strict_v_ok && strict_seal_ok {
+        let info = crate::doctor_backup::parse_codesign_output(false, existing_dvv, existing_dr_raw);
+        if let (Some(dr_ou), Some(team_id), Some(identifier)) = (
+            crate::doctor_backup::extract_dr_subject_ou(&expr),
+            info.team_id.as_deref(),
+            info.identifier.as_deref(),
+        ) {
+            let id_valid = !identifier.is_empty()
+                && identifier
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
+            let team_valid = !team_id.is_empty()
+                && team_id.bytes().all(|b| b.is_ascii_alphanumeric());
+            if dr_ou != team_id && id_valid && team_valid {
+                return Some(format!(
+                    "identifier \"{identifier}\" and anchor apple generic and certificate leaf[subject.OU] = \"{team_id}\""
+                ));
+            }
+        }
+    }
+    Some(expr)
+}
+
 impl AppSwapSystem for SystemAppSwapper {
     fn verify_bundle_signature(&mut self, staged_app: &Path) -> Result<(), RpcError> {
         let out = Command::new("/usr/bin/codesign")
-            .args(["--verify", "--deep", "--strict", "--"])
+            .args(["--verify", "--deep", "--strict", "-v", "--"])
             .arg(staged_app)
             .output()
             .map_err(|err| io_err("run codesign --verify", err))?;
@@ -1969,6 +2043,29 @@ impl AppSwapSystem for SystemAppSwapper {
                 "staged bundle '{}' failed strict codesign verification: {stderr}",
                 staged_app.display()
             )));
+        }
+        let dvv_out = Command::new("/usr/bin/codesign")
+            .args(["-dvv", "--"])
+            .arg(staged_app)
+            .output()
+            .map_err(|err| io_err("run codesign -dvv", err))?;
+        let dr_out = Command::new("/usr/bin/codesign")
+            .args(["-d", "-r-", "--"])
+            .arg(staged_app)
+            .output()
+            .map_err(|err| io_err("run codesign -d -r-", err))?;
+        if dvv_out.status.success() && dr_out.status.success() {
+            let dvv_text = format!(
+                "{}\n{}",
+                String::from_utf8_lossy(&dvv_out.stdout),
+                String::from_utf8_lossy(&dvv_out.stderr)
+            );
+            let dr_text = format!(
+                "{}\n{}",
+                String::from_utf8_lossy(&dr_out.stdout),
+                String::from_utf8_lossy(&dr_out.stderr)
+            );
+            verify_bundle_dr_matches_team_id(staged_app, &dvv_text, &dr_text)?;
         }
         Ok(())
     }
@@ -1986,10 +2083,43 @@ impl AppSwapSystem for SystemAppSwapper {
             // Unsigned existing app has no DR continuity requirement to preserve.
             return Ok(None);
         }
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        Ok(Self::extract_dr_expression(&stdout)
-            .or_else(|| Self::extract_dr_expression(&stderr)))
+        let dr_raw = format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let strict_v_ok = Command::new("/usr/bin/codesign")
+            .args(["--verify", "--deep", "--strict", "-v", "--"])
+            .arg(existing_app)
+            .output()
+            .is_ok_and(|o| o.status.success());
+        if strict_v_ok {
+            return Ok(Self::extract_dr_expression(&dr_raw));
+        }
+        let strict_seal_ok = Command::new("/usr/bin/codesign")
+            .args(["--verify", "--deep", "--strict", "--"])
+            .arg(existing_app)
+            .output()
+            .is_ok_and(|o| o.status.success());
+        let dvv_text = Command::new("/usr/bin/codesign")
+            .args(["-dvv", "--"])
+            .arg(existing_app)
+            .output()
+            .ok()
+            .map(|o| {
+                format!(
+                    "{}\n{}",
+                    String::from_utf8_lossy(&o.stdout),
+                    String::from_utf8_lossy(&o.stderr)
+                )
+            })
+            .unwrap_or_default();
+        Ok(select_continuity_dr(
+            &dr_raw,
+            &dvv_text,
+            strict_seal_ok,
+            strict_v_ok,
+        ))
     }
 
     fn verify_dr_continuity(
@@ -1999,7 +2129,7 @@ impl AppSwapSystem for SystemAppSwapper {
     ) -> Result<(), RpcError> {
         let req_flag = format!("-R={existing_dr}");
         let out = Command::new("/usr/bin/codesign")
-            .args(["--verify", &req_flag, "--"])
+            .args(["--verify", "--deep", "--strict", "-v", &req_flag, "--"])
             .arg(staged_app)
             .output()
             .map_err(|err| io_err("run codesign --verify -R", err))?;
