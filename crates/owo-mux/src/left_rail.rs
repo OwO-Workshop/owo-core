@@ -173,7 +173,7 @@ pub struct BuddyAmbientProjection {
 }
 
 /// Canonical session workload kind mapped to Boring `3`-char monograms
-/// (`SHE`/`CLA`/`COD`/`AGY`/`GEM`/`OPC`/`AID`).
+/// (`SHE`/`CLA`/`COD`/`AGY`/`GEM`/`OPC`/`AID`/`PRT`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SessionKind {
@@ -185,10 +185,11 @@ pub enum SessionKind {
     Gemini,
     OpenCode,
     Aider,
+    Print,
 }
 
 impl SessionKind {
-    /// Crisp 3-character Boring monogram (`SHE`, `CLA`, `COD`, `AGY`, `GEM`, `OPC`, `AID`).
+    /// Crisp 3-character Boring monogram (`SHE`, `CLA`, `COD`, `AGY`, `GEM`, `OPC`, `AID`, `PRT`).
     #[must_use]
     pub const fn monogram(self) -> &'static str {
         match self {
@@ -199,6 +200,7 @@ impl SessionKind {
             Self::Gemini => "GEM",
             Self::OpenCode => "OPC",
             Self::Aider => "AID",
+            Self::Print => "PRT",
         }
     }
 
@@ -212,6 +214,7 @@ impl SessionKind {
             "gemini" => Self::Gemini,
             "opencode" => Self::OpenCode,
             "aider" => Self::Aider,
+            "print" => Self::Print,
             _ => {
                 let lower = agent_type.trim().to_ascii_lowercase();
                 if lower.starts_with("cla") {
@@ -226,6 +229,8 @@ impl SessionKind {
                     Self::OpenCode
                 } else if lower.starts_with("aid") {
                     Self::Aider
+                } else if lower == "print" || lower == "prt" || lower.starts_with("print") {
+                    Self::Print
                 } else {
                     Self::Shell
                 }
@@ -2614,6 +2619,65 @@ impl LeftRailState {
         }
         self.bump_next_session_seq_past([new_id]);
         true
+    }
+
+    /// Upserts a read-only `SessionKind::Print` tile in the left rail (selectable via existing
+    /// OwO Control `session_select` / `next` / `prev`).
+    pub fn upsert_print_session(&mut self, id: &str, name: &str, state: &str) {
+        let status = match state.trim().to_ascii_lowercase().as_str() {
+            "printing" | "running" | "heating" | "preparing" => SessionStatus::Running,
+            "paused" => SessionStatus::NeedsAttention,
+            "error" | "failed" => SessionStatus::Error,
+            _ => SessionStatus::Idle,
+        };
+        let disconnected = state.eq_ignore_ascii_case("offline");
+        if let Some(existing) = self.sessions.iter_mut().find(|s| s.id == id) {
+            existing.name = name.to_owned();
+            existing.workspace = state.to_owned();
+            existing.kind = SessionKind::Print;
+            existing.agent_type = "print".to_owned();
+            existing.status = status;
+            existing.disconnected = disconnected;
+            existing.link_state = if disconnected {
+                SessionLinkState::Disconnected
+            } else {
+                SessionLinkState::Connected
+            };
+            return;
+        }
+        self.sessions.push(SessionItem {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            folder: String::new(),
+            host: "print".to_owned(),
+            workspace: state.to_owned(),
+            agent_type: "print".to_owned(),
+            kind: SessionKind::Print,
+            status,
+            link_state: if disconnected {
+                SessionLinkState::Disconnected
+            } else {
+                SessionLinkState::Connected
+            },
+            disconnected,
+            ctx_pct: None,
+            buddy_id: String::new(),
+            hat: BuddyHat::None,
+            accessory: BuddyAccessory::None,
+        });
+    }
+
+    /// Removes all `SessionKind::Print` tiles from the left rail, updating active selection if needed.
+    pub fn remove_print_sessions(&mut self) {
+        let print_ids: Vec<String> = self
+            .sessions
+            .iter()
+            .filter(|s| s.kind == SessionKind::Print)
+            .map(|s| s.id.clone())
+            .collect();
+        for id in print_ids {
+            let _ = self.delete_session(&id);
+        }
     }
 
     /// Removes a session safely (used by `1600ms` hold-to-delete) and updates active selection.

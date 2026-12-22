@@ -16,6 +16,7 @@ pub mod monitor_wire;
 pub mod mux_skin;
 pub mod pack_loader;
 pub mod palette;
+pub mod print_view;
 pub mod pty_transport;
 pub mod px_icon;
 pub mod raster;

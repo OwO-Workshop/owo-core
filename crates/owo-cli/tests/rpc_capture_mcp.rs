@@ -925,6 +925,13 @@ fn mcp_gating_blocks_third_party_plugins_until_explicit_enable_and_handles_stdio
         .insert("third_party".into(), Value::Bool(false));
     assert!(is_third_party_plugin(&synth));
     assert!(!is_third_party_plugin(&mux));
+    let print_svc = sample_product(
+        "print",
+        true,
+        vec![sample_command("print", "status", "Read printer status")],
+        Vec::new(),
+    );
+    assert!(!is_third_party_plugin(&print_svc));
 
     // Plugin ID containing a secret substring (`token-counter`) must work via `plugins.enabled`
     // without tripping `ConfigStore::is_secret_key_name`.

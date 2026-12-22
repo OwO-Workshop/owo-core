@@ -1468,6 +1468,7 @@ pub struct BoringShell {
     live_ptyd_folders: Option<Vec<LivePtyFolderMeta>>,
     terminal_status: TerminalBootstrapStatus,
     habitat_slot: Box<dyn MuxSlotBridge>,
+    pub print_view: Option<crate::print_view::PrintViewState>,
 }
 
 impl Default for BoringShell {
@@ -1650,6 +1651,7 @@ impl BoringShell {
             live_ptyd_folders: None,
             terminal_status: TerminalBootstrapStatus::default(),
             habitat_slot: Box::new(BoringSlotBridge),
+            print_view: None,
         }
     }
 
@@ -1800,6 +1802,7 @@ impl BoringShell {
             live_ptyd_folders: None,
             terminal_status: TerminalBootstrapStatus::default(),
             habitat_slot: Box::new(BoringSlotBridge),
+            print_view: None,
         }
     }
 
@@ -2909,6 +2912,9 @@ impl BoringShell {
         } else if is_paste && self.any_overlay_open() {
             Ok("paste:blocked".to_owned())
         } else if !self.any_overlay_open() {
+            if self.is_active_session_print() {
+                return Ok(format!("{prefix}:print_readonly"));
+            }
             if self.focused_panel.is_some() {
                 self.set_focused_panel(None);
             }
@@ -5868,7 +5874,17 @@ impl BoringShell {
         active_res.map(|n| n.saturating_add(bg_total))
     }
 
+    #[must_use]
+    pub fn is_active_session_print(&self) -> bool {
+        self.left_rail
+            .active_session()
+            .is_some_and(|s| s.kind == SessionKind::Print)
+    }
+
     pub fn send_terminal_input(&mut self, bytes: &[u8]) -> Result<usize, TerminalError> {
+        if self.is_active_session_print() {
+            return Ok(0);
+        }
         let written = self.terminal.send_input(bytes)?;
         self.record_cursor_activity(self.last_shell_now_ms);
         Ok(written)
@@ -6853,11 +6869,16 @@ impl BoringShell {
         let online_daemons = snap.daemons.iter().filter(|d| d.online).count();
         let total_daemons = snap.daemons.len();
         let tickets = self.right_panel.tickets.len();
-        format!(
+        let mut summary = format!(
             "mode={mode} theme={active_theme} cwd={cwd} sessions={} ({}) daemons={online_daemons}/{total_daemons} tickets={tickets}",
             self.left_rail.sessions().len(),
             sess_list.join(", ")
-        )
+        );
+        if let Some(pv) = self.print_view.as_ref() {
+            summary.push(' ');
+            summary.push_str(&pv.helper_summary());
+        }
+        summary
     }
 
     fn queue_helper_agent_request(&mut self, prompt: &str) {
@@ -6880,12 +6901,17 @@ impl BoringShell {
                 .take(12)
                 .map(|s| Value::String(s.name.clone()))
                 .collect();
-            let workspace_context = json!({
+            let mut workspace_context = json!({
                 "biome": self.fun_biome_id(),
                 "mode": self.effective_display_mode().as_str(),
                 "active_buddy": self.left_rail.habitat().helper_buddy_id(),
                 "sessions": sessions,
             });
+            if let Some(pv) = self.print_view.as_ref() {
+                if let Some(obj) = workspace_context.as_object_mut() {
+                    obj.insert("print".to_owned(), pv.helper_context_json());
+                }
+            }
             self.pending_buddy_actions.push(BuddyShellAction::Ask {
                 request_id,
                 prompt: prompt.to_owned(),
@@ -7307,19 +7333,29 @@ impl BoringShell {
 
         // 3. Center flush Terminal + 8px gap + flush 6-gauge #v16Telemetry Strip
         let [cx, cy, cw, ch] = layout.terminal;
-        let cursor_blink_visible = self.is_terminal_cursor_blink_visible(now_ms);
-        let empty_placeholder = self.empty_terminal_placeholder();
-        self.terminal.append_terminal_scene_with_options(
-            Rect::new(cx, cy, cw, ch),
-            theme,
-            TerminalRenderOptions {
-                viewport_focused: self.terminal_viewport_focused(),
-                cursor_blink_visible,
-                empty_placeholder: empty_placeholder.as_deref(),
-            },
-            scene,
-            hit_rects,
-        );
+        if self.is_active_session_print() {
+            crate::print_view::append_print_center_scene(
+                Rect::new(cx, cy, cw, ch),
+                self.print_view.as_ref(),
+                theme,
+                scene,
+                hit_rects,
+            );
+        } else {
+            let cursor_blink_visible = self.is_terminal_cursor_blink_visible(now_ms);
+            let empty_placeholder = self.empty_terminal_placeholder();
+            self.terminal.append_terminal_scene_with_options(
+                Rect::new(cx, cy, cw, ch),
+                theme,
+                TerminalRenderOptions {
+                    viewport_focused: self.terminal_viewport_focused(),
+                    cursor_blink_visible,
+                    empty_placeholder: empty_placeholder.as_deref(),
+                },
+                scene,
+                hit_rects,
+            );
+        }
 
         if self.file_drag_hover {
             let pane_rect = Rect::new(cx, cy, cw, ch);
@@ -12514,6 +12550,9 @@ impl BoringShell {
     }
 
     fn write_pty_or_mark_offline(&mut self, bytes: &[u8]) {
+        if self.is_active_session_print() {
+            return;
+        }
         if let Err(err) = self.terminal.send_input(bytes) {
             eprintln!("owo-mux pty write error: {err}");
             self.mark_active_session_offline_if_needed();
@@ -12523,6 +12562,9 @@ impl BoringShell {
     }
 
     fn paste_pty_or_mark_offline(&mut self, text: &str) {
+        if self.is_active_session_print() {
+            return;
+        }
         if let Err(err) = self.terminal.send_paste(text) {
             eprintln!("owo-mux pty paste error: {err}");
             self.mark_active_session_offline_if_needed();
