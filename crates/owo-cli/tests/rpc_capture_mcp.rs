@@ -640,7 +640,7 @@ fn dynamic_dispatch_connects_over_af_unix_discovers_and_invokes_service_call() -
     let notes = rpc.drain_notifications();
     assert_eq!(notes, vec!["registry.changed".to_owned()]);
 
-    // Fail closed on unknown command, offline service, and unknown service.
+    // Fail closed on unknown command and unknown service.
     let bad_cmd = rpc.dispatch_dynamic("mux", "nonexistent", Map::new(), None);
     assert!(matches!(bad_cmd, Err(RpcError::CommandNotFound { .. })));
 

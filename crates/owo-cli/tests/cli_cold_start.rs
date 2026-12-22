@@ -431,6 +431,13 @@ fn dispatch_dynamic_cold_starts_registered_offline_service_with_kebab_action() -
         .lock()
         .map_err(|_| std::io::Error::other("lock poisoned"))?;
     assert_eq!(guard.cold_start_count, 1);
+    assert!(
+        !guard
+            .calls_seen
+            .iter()
+            .any(|m| m == "service.component.list"),
+        "registered offline service should not need service.component.list fallback"
+    );
     assert_eq!(guard.service_calls_seen.len(), 1);
     assert_eq!(guard.service_calls_seen[0].service_id, "print");
     assert_eq!(guard.service_calls_seen[0].action, "list_jobs");
@@ -499,6 +506,50 @@ fn dispatch_dynamic_rejects_unknown_service_without_service_call() -> TestResult
         err,
         Err(RpcError::ServiceNotFound { ref service_id }) if service_id == "ghost"
     ));
+
+    let guard = hub
+        .state
+        .lock()
+        .map_err(|_| std::io::Error::other("lock poisoned"))?;
+    assert!(guard.service_calls_seen.is_empty());
+    Ok(())
+}
+
+#[test]
+fn dispatch_dynamic_returns_offline_for_third_party_and_non_cold_startable_components() -> TestResult
+{
+    let offline_plugin = sample_product(
+        "acme-plug",
+        false,
+        vec![sample_command("acme-plug", "ping", "Third-party ping")],
+    );
+    let stopped_manual = sample_component("print", ComponentState::Stopped, false);
+    let hub = ColdStartHub::start(
+        "no-cold",
+        ColdStartHubState::new(vec![offline_plugin], vec![stopped_manual]),
+    )?;
+    let mut rpc = hub.connect()?;
+
+    let plugin_err = rpc.dispatch_dynamic("acme-plug", "ping", Map::new(), None);
+    assert!(matches!(
+        plugin_err,
+        Err(RpcError::ServiceOffline { ref service_id }) if service_id == "acme-plug"
+    ));
+
+    let manual_err = rpc.dispatch_dynamic("print", "status", Map::new(), None);
+    assert!(matches!(
+        manual_err,
+        Err(RpcError::ServiceOffline { ref service_id }) if service_id == "print"
+    ));
+
+    // Malformed actions fail fast with InvalidArgument before issuing any service.call.
+    for bad_action in ["   ", "--help", "ListJobs", "a;b"] {
+        let err = rpc.dispatch_dynamic("print", bad_action, Map::new(), None);
+        assert!(
+            matches!(err, Err(RpcError::InvalidArgument(_))),
+            "expected InvalidArgument for '{bad_action}', got {err:?}"
+        );
+    }
 
     let guard = hub
         .state
