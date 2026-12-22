@@ -31,9 +31,7 @@ use crate::render_target::{
 use crate::right_panel::{
     contrast_on_accent, is_light_theme, modal_scrim_color, push_px_icon_themed,
 };
-use crate::session_presets::{
-    builtin_preset_display_name, parse_presets_json, CustomSessionPreset, BUILTIN_SESSION_PRESETS,
-};
+use crate::session_presets::{parse_presets_json, CustomSessionPreset};
 use crate::DisplayMode;
 
 /// Scope hint from `x-owo-scope` (`owo-component.schema.json`).
@@ -281,8 +279,7 @@ impl SettingsViewState {
             last_visible_cards: Cell::new(5),
         };
 
-        let builtin_preset_ids: Vec<&str> =
-            BUILTIN_SESSION_PRESETS.iter().map(|(id, _)| *id).collect();
+        let builtin_preset_ids: Vec<&str> = vec!["shell"];
 
         let core_schema = json!({
             "fields": [
@@ -391,7 +388,7 @@ impl SettingsViewState {
                     "title": "Default ⌘N Action",
                     "value_type": { "enum": builtin_preset_ids },
                     "default_value": "shell",
-                    "description": "Session launched on single-tap ⌘N (Shell, built-in agent, or named custom preset)."
+                    "description": "Session tile launched on single-tap ⌘N (Shell or any saved custom tile)."
                 },
                 {
                     "key": "mux.session_presets",
@@ -704,7 +701,7 @@ impl SettingsViewState {
         &self.custom_session_presets
     }
 
-    /// Returns the human display name for any built-in or custom session preset ID.
+    /// Returns the human display name for the built-in shell tile or any saved custom tile ID.
     #[must_use]
     pub fn session_preset_display_name(&self, preset_id: &str) -> String {
         if let Some(custom) = self
@@ -714,16 +711,11 @@ impl SettingsViewState {
         {
             return custom.name.clone();
         }
-        builtin_preset_display_name(preset_id)
-            .map(str::to_owned)
-            .unwrap_or_else(|| "Shell (zsh)".to_owned())
+        "Shell (zsh)".to_owned()
     }
 
     fn rebuild_default_preset_options(&mut self) {
-        let mut opts: Vec<String> = BUILTIN_SESSION_PRESETS
-            .iter()
-            .map(|(id, _)| (*id).to_owned())
-            .collect();
+        let mut opts: Vec<String> = vec!["shell".to_owned()];
         for preset in &self.custom_session_presets {
             if !opts.iter().any(|o| o == &preset.id) {
                 opts.push(preset.id.clone());

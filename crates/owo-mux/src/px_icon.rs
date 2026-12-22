@@ -127,6 +127,24 @@ impl PxIcon {
         Self::BiomeHalloween,
     ];
 
+    /// Maps an optional canonical session preset icon slug to its crisp [`PxIcon`].
+    /// Falls back to [`PxIcon::Terminal`] when `None` or unrecognized.
+    #[must_use]
+    pub fn from_preset_icon_slug(slug: Option<&str>) -> Self {
+        match slug {
+            Some("helper") => Self::Helper,
+            Some("buddy") => Self::Buddy,
+            Some("folder") => Self::Folder,
+            Some("files") => Self::Files,
+            Some("ticket") => Self::Ticket,
+            Some("gear") => Self::Gear,
+            Some("hardware") => Self::Hardware,
+            Some("macros") => Self::Macros,
+            Some("plug") => Self::Plug,
+            _ => Self::Terminal,
+        }
+    }
+
     /// Maps a canonical Fun biome slug to its multi-color `12x12` pixel-art biome icon.
     #[must_use]
     pub fn for_biome(biome_id: &str) -> Self {
@@ -1501,4 +1519,31 @@ pub fn buddy_accessory_preview_sprite(
         }
     }
     SceneSprite::new(id, Rect::new(x, y, size, size), 16, 16, c.into_arc()).with_z_layer(z_layer)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    #[test]
+    fn preset_icon_slugs_map_to_distinct_px_icons() {
+        let mut seen = HashSet::new();
+        for (slug, _) in crate::session_presets::PRESET_ICON_SLUGS {
+            let icon = PxIcon::from_preset_icon_slug(Some(slug));
+            assert!(
+                seen.insert(icon),
+                "preset icon slug '{slug}' mapped to duplicate PxIcon {icon:?}"
+            );
+            assert!(
+                !icon.is_multicolor(),
+                "preset tile icon '{slug}' should be monochrome for theme tinting"
+            );
+        }
+        assert_eq!(PxIcon::from_preset_icon_slug(None), PxIcon::Terminal);
+        assert_eq!(
+            PxIcon::from_preset_icon_slug(Some("unknown")),
+            PxIcon::Terminal
+        );
+    }
 }

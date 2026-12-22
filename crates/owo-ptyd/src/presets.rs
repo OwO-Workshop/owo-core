@@ -436,4 +436,54 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
         Ok(())
     }
+
+    #[test]
+    fn preset_icon_persists_roundtrips_and_rejects_unknown_slug() -> TestResult {
+        let root = std::env::temp_dir().join(format!(
+            "owo-preset-icon-test-{}-{}",
+            std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()
+        ));
+        fs::create_dir_all(&root)?;
+        let catalog = Catalog::beside(&root.join("ptyd.db"));
+
+        // Valid allowlisted icon persists to session-presets.json and round-trips via list/get.
+        let saved = catalog.dispatch(json!({
+            "op": "upsert",
+            "preset": {
+                "id": "bot-dev",
+                "name": "Bot Dev",
+                "agent_kind": "shell",
+                "icon": "helper",
+                "command": "zsh"
+            }
+        }))?;
+        assert_eq!(saved["presets"][0]["icon"], "helper");
+        let got = catalog.dispatch(json!({"op": "get", "id": "bot-dev"}))?;
+        assert_eq!(got["preset"]["icon"], "helper");
+        let raw_disk = fs::read_to_string(&catalog.0)?;
+        assert!(raw_disk.contains("\"icon\": \"helper\""), "{raw_disk}");
+
+        // Unknown icon slug fails closed without mutating session-presets.json.
+        let Err(err) = catalog.dispatch(json!({
+            "op": "upsert",
+            "preset": {
+                "id": "bot-dev",
+                "name": "Bot Dev",
+                "agent_kind": "shell",
+                "icon": "not-allowlisted",
+                "command": "zsh"
+            }
+        })) else {
+            return Err("invalid icon must fail closed".into());
+        };
+        assert!(
+            matches!(err, PtydError::InvalidParams(ref msg) if msg.contains("unsupported preset icon")),
+            "{err}"
+        );
+        assert_eq!(fs::read_to_string(&catalog.0)?, raw_disk);
+
+        let _ = fs::remove_dir_all(&root);
+        Ok(())
+    }
 }

@@ -6717,14 +6717,12 @@ fn ticket_209_session_picker_name_uses_unified_text_editor_cursor_selection_and_
     )?;
     assert_eq!(shell.session_picker_name_draft(), "api2-prod");
 
-    // Tab still cycles agent and Down still moves slot selection without closing picker.
-    let agent_before = shell.selected_picker_agent().to_owned();
+    // Tab and Down navigate tile slots without closing the picker.
     let nav = shell.inject_batch(
         &batch(vec![key_tap("Tab", &[], 1), key_tap("ArrowDown", &[], 1)]),
         &clock,
     )?;
     assert!(nav.session_picker_open);
-    assert_ne!(shell.selected_picker_agent(), agent_before);
 
     // Enter spawns the session using the edited custom name and closes the picker.
     let submit = shell.inject_batch(&batch(vec![key_tap("Enter", &[], 1)]), &clock)?;
@@ -7160,8 +7158,7 @@ fn ticket_213_session_picker_auto_focuses_name_input_without_click() -> TestResu
     assert!(typed.session_picker_open);
     assert_eq!(shell.session_picker_name_draft(), "deploy-Api2");
 
-    // Up/Down navigate slots, Tab cycles agent, Escape closes.
-    let agent_before = shell.selected_picker_agent().to_owned();
+    // Up/Down/Tab navigate tile slots without closing the picker.
     let nav = shell.inject_batch(
         &batch(vec![
             key_tap("Tab", &[], 1),
@@ -7171,7 +7168,6 @@ fn ticket_213_session_picker_auto_focuses_name_input_without_click() -> TestResu
         &clock,
     )?;
     assert!(nav.session_picker_open);
-    assert_ne!(shell.selected_picker_agent(), agent_before);
 
     // Enter spawns with the typed custom name.
     let spawned = shell.inject_batch(&batch(vec![key_tap("Enter", &[], 1)]), &clock)?;
@@ -7310,16 +7306,15 @@ fn ticket_230_tab_and_shift_tab_cycle_sessions_and_preserve_modal_slash_pty() ->
     assert_eq!(drain_pty_nonblocking(&mut pty_peer)?, b"\t");
     assert_eq!(shell.left_rail().active_session_id(), before_pty);
 
-    // 6. Session Picker open in live workspace: Tab cycles picker agent, not active session.
+    // 6. Session Picker open in live workspace: Tab stays in picker (cycles tiles), not active session.
     let mut live_shell = BoringShell::with_v16_live_workspace(Some(std::env::temp_dir()), None);
     let _ = live_shell.left_rail_mut().create_quick_session(None);
     let _ = live_shell.left_rail_mut().create_quick_session(None);
     let picker_open = live_shell.inject_batch(&batch(vec![key_tap("p", &["cmd"], 1)]), &clock)?;
     assert!(picker_open.session_picker_open);
-    let agent_before = live_shell.selected_picker_agent().to_owned();
     let live_sid_before = live_shell.left_rail().active_session_id().to_owned();
-    let _ = live_shell.inject_batch(&batch(vec![key_tap("Tab", &[], 1)]), &clock)?;
-    assert_ne!(live_shell.selected_picker_agent(), agent_before);
+    let tab_res = live_shell.inject_batch(&batch(vec![key_tap("Tab", &[], 1)]), &clock)?;
+    assert!(tab_res.session_picker_open);
     assert_eq!(live_shell.left_rail().active_session_id(), live_sid_before);
 
     Ok(())

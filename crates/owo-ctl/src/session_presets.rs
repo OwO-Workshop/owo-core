@@ -38,6 +38,20 @@ pub const BUILTIN_SESSION_PRESETS: [(&str, &str); 9] = [
     ("grok", "Grok CLI"),
 ];
 
+/// Canonical allowlisted tile icon slugs for [`CustomSessionPreset::icon`].
+pub const PRESET_ICON_SLUGS: [(&str, &str); 10] = [
+    ("terminal", "Terminal"),
+    ("helper", "Agent"),
+    ("buddy", "Spark"),
+    ("folder", "Folder"),
+    ("files", "Files"),
+    ("ticket", "Ticket"),
+    ("gear", "Gear"),
+    ("hardware", "Hardware"),
+    ("macros", "Macros"),
+    ("plug", "Plug"),
+];
+
 /// Workspace directory strategy when launching a [`CustomSessionPreset`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -61,6 +75,9 @@ pub struct CustomSessionPreset {
     /// Canonical agent category (`shell|agy|claude|codex|gemini|opencode|aider|kimi|grok`).
     #[serde(default = "default_agent_kind")]
     pub agent_kind: String,
+    /// Optional allowlisted tile icon slug (`PRESET_ICON_SLUGS`; `None` renders `"terminal"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
     /// Working directory resolution strategy.
     #[serde(default)]
     pub workspace_mode: SessionWorkspaceMode,
@@ -119,6 +136,12 @@ pub fn builtin_preset_display_name(id: &str) -> Option<&'static str> {
 #[must_use]
 pub fn is_valid_agent_kind(agent_kind: &str) -> bool {
     is_builtin_preset_id(agent_kind)
+}
+
+/// Returns `true` if `icon` is an allowlisted session tile icon slug.
+#[must_use]
+pub fn is_valid_preset_icon(icon: &str) -> bool {
+    PRESET_ICON_SLUGS.iter().any(|(slug, _)| *slug == icon)
 }
 
 fn contains_disallowed_control_chars(raw: &str) -> bool {
@@ -267,6 +290,14 @@ impl CustomSessionPreset {
             )));
         }
 
+        if let Some(icon) = self.icon.as_deref()
+            && !is_valid_preset_icon(icon)
+        {
+            return Err(SessionPresetError::InvalidField(format!(
+                "unsupported preset icon '{icon}'"
+            )));
+        }
+
         let cmd = self.command.trim();
         if cmd.is_empty() || cmd.len() > 256 || contains_disallowed_control_chars(cmd) {
             return Err(SessionPresetError::InvalidCommand(
@@ -328,6 +359,12 @@ impl CustomSessionPreset {
         }
 
         Ok(())
+    }
+
+    /// Returns the effective tile icon slug (`"terminal"` when unset).
+    #[must_use]
+    pub fn effective_icon(&self) -> &str {
+        self.icon.as_deref().unwrap_or("terminal")
     }
 
     /// Returns a compact human subtitle for cards/lists (e.g. `"agy · new folder · +1 setup"`).
@@ -550,6 +587,7 @@ mod tests {
             id: "agy-matt-pocock".into(),
             name: "Agy + Matt Pocock Skills".into(),
             agent_kind: "agy".into(),
+            icon: Some("helper".into()),
             workspace_mode: SessionWorkspaceMode::NewFolder {
                 parent_dir: "~/Documents/workspace".into(),
                 prefix: "agy-ws".into(),
@@ -568,10 +606,24 @@ mod tests {
         let preset = sample_agy_preset();
         preset.validate()?;
         validate_preset_list(std::slice::from_ref(&preset))?;
+        assert_eq!(preset.effective_icon(), "helper");
 
         let raw = serde_json::to_value(vec![preset.clone()])?;
+        assert_eq!(raw[0]["icon"], "helper");
         let parsed = parse_presets_json(&raw);
         assert_eq!(parsed, vec![preset]);
+
+        // Legacy preset JSON without `icon` deserializes cleanly with `None` -> `"terminal"`.
+        let legacy = serde_json::json!([{
+            "id": "legacy-shell",
+            "name": "Legacy Shell",
+            "command": "zsh"
+        }]);
+        let legacy_parsed = parse_presets_json(&legacy);
+        assert_eq!(legacy_parsed.len(), 1);
+        assert_eq!(legacy_parsed[0].icon, None);
+        assert_eq!(legacy_parsed[0].effective_icon(), "terminal");
+        assert!(serde_json::to_value(&legacy_parsed[0])?.get("icon").is_none());
         Ok(())
     }
 
@@ -588,6 +640,12 @@ mod tests {
         let mut bad_agent = sample_agy_preset();
         bad_agent.agent_kind = "unknown-agent".into();
         assert!(bad_agent.validate().is_err());
+
+        for bad_icon in ["", " ", "unknown", "../evil", "TERMINAL"] {
+            let mut invalid_icon = sample_agy_preset();
+            invalid_icon.icon = Some(bad_icon.into());
+            assert!(invalid_icon.validate().is_err(), "expected '{bad_icon}' rejected");
+        }
 
         let mut too_many_setup = sample_agy_preset();
         too_many_setup.setup_commands = (0..9).map(|i| format!("echo {i}")).collect();

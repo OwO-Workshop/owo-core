@@ -1742,18 +1742,17 @@ fn ticket_123_live_session_picker_agent_ssh_ssm_and_plugin_slots() -> TestResult
         shell.build_scene(DEFAULT_CAPTURE_WIDTH, DEFAULT_CAPTURE_HEIGHT, 1.0, 10_100)?;
     let modal_rect = find_rect(&hits, "session_picker").ok_or("missing session_picker")?;
 
-    // Verify all 6 agent selector pills render inside modal bounds.
-    for agent in ["shell", "claude", "codex", "agy", "kimi", "grok"] {
-        let pill = find_rect(&hits, &format!("session_picker_agent_{agent}"))
-            .ok_or_else(|| format!("missing agent pill {agent}"))?;
-        assert!(
-            pill.x >= modal_rect.x
-                && pill.y >= modal_rect.y
-                && pill.x + pill.width <= modal_rect.x + modal_rect.width + 0.5
-                && pill.y + pill.height <= modal_rect.y + modal_rect.height + 0.5,
-            "agent pill {agent} overflowed modal bounds"
-        );
-    }
+    // Verify zero legacy 9-model AGENT selector pills render in the live Session Picker.
+    assert!(
+        !hits
+            .iter()
+            .any(|r| r.id.starts_with("session_picker_agent_")),
+        "live Session Picker must not render legacy 9-model AGENT pills"
+    );
+    assert!(
+        !scene.texts.iter().any(|t| t.id == "session_picker_agent_lbl"),
+        "live Session Picker must not render AGENT label"
+    );
 
     // Verify only the single built-in shell tile plus SSH/SSM Host and Plugin slots render inside modal bounds.
     for slot_id in [
@@ -1786,8 +1785,8 @@ fn ticket_123_live_session_picker_agent_ssh_ssm_and_plugin_slots() -> TestResult
     assert!(scene.texts.iter().any(|t| t.text == "SSH / SSM HOSTS"));
     assert!(scene.texts.iter().any(|t| t.text == "PLUGIN SLOTS"));
 
-    // Tab cycles agent selector (shell -> claude) while keeping picker open.
-    assert_eq!(shell.selected_picker_agent(), "shell");
+    // Tab cycles tile selection (0 -> 1) while keeping picker open.
+    assert_eq!(shell.session_picker_selected_idx(), 0);
     let tab_res = shell.inject_batch(
         &InjectBatchParams {
             surface: Some("mux".into()),
@@ -1801,10 +1800,10 @@ fn ticket_123_live_session_picker_agent_ssh_ssm_and_plugin_slots() -> TestResult
         &clock,
     )?;
     assert!(tab_res.session_picker_open);
-    assert_eq!(shell.selected_picker_agent(), "claude");
+    assert_eq!(shell.session_picker_selected_idx(), 1);
 
-    // Clicking the built-in shell tile with `claude` selected spawns a claude PTY session cleanly.
-    let claude_res = shell.inject_batch(
+    // Clicking the built-in shell tile spawns a local shell PTY session cleanly.
+    let shell_res = shell.inject_batch(
         &InjectBatchParams {
             surface: Some("mux".into()),
             events: vec![InjectEvent::PointerClick {
@@ -1819,8 +1818,8 @@ fn ticket_123_live_session_picker_agent_ssh_ssm_and_plugin_slots() -> TestResult
         },
         &clock,
     )?;
-    assert!(!claude_res.session_picker_open);
-    assert!(!claude_res
+    assert!(!shell_res.session_picker_open);
+    assert!(!shell_res
         .dispatched
         .iter()
         .any(|d| d.action.contains("unknown")));
@@ -1830,15 +1829,15 @@ fn ticket_123_live_session_picker_agent_ssh_ssm_and_plugin_slots() -> TestResult
             a,
             PtyShellAction::CreateSession {
                 agent: Some(ag),
-                program: Some(prog),
+                program: None,
                 host_id: None,
                 ..
-            } if ag == "claude" && prog == "claude"
+            } if ag == "shell"
         )),
-        "expected claude CreateSession action, got {actions:?}"
+        "expected shell CreateSession action, got {actions:?}"
     );
 
-    // Reopen picker, select kimi agent via click, then click SSH remote host (`dev-box`).
+    // Reopen picker and click SSH remote host (`dev-box`).
     let _ = shell.inject_batch(
         &InjectBatchParams {
             surface: Some("mux".into()),
@@ -1847,14 +1846,6 @@ fn ticket_123_live_session_picker_agent_ssh_ssm_and_plugin_slots() -> TestResult
                     key: "p".into(),
                     modifiers: vec!["cmd".into()],
                     count: 1,
-                },
-                InjectEvent::PointerClick {
-                    x: 0.0,
-                    y: 0.0,
-                    button: Some("left".into()),
-                    count: 1,
-                    target_id: Some("session_picker_agent_kimi".into()),
-                meta: false,
                 },
                 InjectEvent::PointerClick {
                     x: 0.0,
@@ -1880,7 +1871,7 @@ fn ticket_123_live_session_picker_agent_ssh_ssm_and_plugin_slots() -> TestResult
                 agent: Some(ag),
                 program: None,
                 ..
-            } if h == "dev-box" && tr == "ssh" && tgt == "dev@10.0.0.5" && ag == "kimi"
+            } if h == "dev-box" && tr == "ssh" && tgt == "dev@10.0.0.5" && ag == "shell"
         )),
         "expected SSH CreateSession with host_id/transport/ssh_target/agent, got {ssh_actions:?}"
     );
@@ -2270,14 +2261,6 @@ fn ticket_123_owod_loop_fetches_schema_components_discover_boxes_and_routes_pick
                     y: 0.0,
                     button: Some("left".into()),
                     count: 1,
-                    target_id: Some("session_picker_agent_claude".into()),
-                meta: false,
-                },
-                InjectEvent::PointerClick {
-                    x: 0.0,
-                    y: 0.0,
-                    button: Some("left".into()),
-                    count: 1,
                     target_id: Some("session_picker_core_live-host-gpu-ssh".into()),
                 meta: false,
                 },
@@ -2316,10 +2299,7 @@ fn ticket_123_owod_loop_fetches_schema_components_discover_boxes_and_routes_pick
                         .and_then(|a| a.get("transport"))
                         .and_then(Value::as_str)
                         == Some("ssh")
-                    && p.get("arguments")
-                        .and_then(|a| a.get("provider"))
-                        .and_then(Value::as_str)
-                        == Some("claude")
+                    && p.get("arguments").and_then(|a| a.get("provider")).is_none()
                     && p.get("arguments").and_then(|a| a.get("program")).is_none()
             });
             saw_plugin_call = calls.iter().any(|(m, p)| {
@@ -3565,6 +3545,7 @@ fn ticket_245_cmd_n_double_tap_preset_creator_launch_default_and_delete() -> Tes
     create_events.push(text("agy-ws"));
     create_events.push(click("session_picker_preset_setup"));
     create_events.push(text("mkdir -p .skills && echo ready > .skills/ok"));
+    create_events.push(click("session_picker_preset_icon_helper"));
     create_events.push(click("session_picker_preset_default_toggle"));
     create_events.push(click("session_picker_preset_save"));
 
@@ -3581,15 +3562,20 @@ fn ticket_245_cmd_n_double_tap_preset_creator_launch_default_and_delete() -> Tes
     assert_eq!(shell.custom_session_presets().len(), 1);
     let preset_id = shell.custom_session_presets()[0].id.clone();
     assert_eq!(preset_id, "agy-matt-pocock-skills");
+    assert_eq!(
+        shell.custom_session_presets()[0].icon.as_deref(),
+        Some("helper")
+    );
     assert_eq!(shell.default_session_preset(), Some(preset_id.as_str()));
 
-    // Verify custom preset card, ★ default button, and × delete button render inside modal bounds.
+    // Verify custom preset card, ★ default button, Edit, × delete button, and icon render inside modal bounds.
     let (scene, hits) =
         shell.build_scene(DEFAULT_CAPTURE_WIDTH, DEFAULT_CAPTURE_HEIGHT, 1.0, 1_770_000_010_100)?;
     let modal_rect = find_rect(&hits, "session_picker").ok_or("missing session_picker")?;
     for id in [
         format!("session_picker_custom_{preset_id}"),
         format!("session_picker_custom_default_{preset_id}"),
+        format!("session_picker_edit_{preset_id}"),
         format!("session_picker_custom_del_{preset_id}"),
     ] {
         let r = find_rect(&hits, &id).ok_or_else(|| format!("missing hit rect {id}"))?;
@@ -3601,6 +3587,13 @@ fn ticket_245_cmd_n_double_tap_preset_creator_launch_default_and_delete() -> Tes
             "hit rect {id} overflowed modal bounds"
         );
     }
+    let icon_id = format!("session_picker_custom_{preset_id}_icon");
+    let icon_px_prefix = format!("{icon_id}_px_");
+    assert!(
+        scene.sprites.iter().any(|s| s.id == icon_id)
+            || scene.quads.iter().any(|q| q.id.starts_with(&icon_px_prefix)),
+        "custom tile card must render its chosen PxIcon"
+    );
     assert!(scene.texts.iter().any(|t| t.text == "CUSTOM PRESETS"));
     assert!(scene.texts.iter().any(|t| t.text == "★ ⌘N"));
 
@@ -3685,6 +3678,7 @@ fn ticket_245_settings_default_cmd_n_selector_and_preset_controls() -> TestResul
         id: "agy-fast".into(),
         name: "Agy Fast".into(),
         agent_kind: "agy".into(),
+        icon: Some("buddy".into()),
         workspace_mode: owo_mux::session_presets::SessionWorkspaceMode::Current,
         setup_commands: Vec::new(),
         command: "agy".into(),
@@ -3692,6 +3686,17 @@ fn ticket_245_settings_default_cmd_n_selector_and_preset_controls() -> TestResul
     };
     shell.upsert_custom_session_preset(custom, false, 20_000)?;
     assert_eq!(shell.default_session_preset(), None);
+    let default_entry = shell
+        .settings()
+        .entries()
+        .iter()
+        .find(|e| e.key == "mux.default_session_preset")
+        .ok_or("missing mux.default_session_preset entry")?;
+    assert_eq!(
+        default_entry.options,
+        vec!["shell".to_owned(), "agy-fast".to_owned()],
+        "Settings default preset options must list only real tiles (shell + custom presets), not 9 models"
+    );
 
     // Open Global Settings (Cmd+,) and select OwO Mux category.
     let _ = shell.inject_batch(
