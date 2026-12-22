@@ -275,7 +275,13 @@ mod macos_window {
     use owo_ctl::{InjectBatchParams, InjectEvent, UptimeClock};
     use owo_mux::atlas_cache::BuddyPose;
     use owo_mux::audio_queue::CoreAudioBackend;
+    use owo_mux::drop_stage::{
+        cleanup_promise_dir, is_transient_screenshot_path, prepare_promise_dir,
+        stage_dropped_paths, stage_image_bytes, stage_promised_file, DropRetentionConfig,
+        DEFAULT_MAX_DROP_FILE_BYTES,
+    };
     use owo_mux::fps_overlay::{append_fps_overlay_with_usage, FpsHistory, ProcessUsageSampler};
+    use owo_mux::headless::resolve_owo_home;
     use owo_mux::frame_pacing::{
         compute_frame_demand, ActivityDemand, FrameAction, FunAmbientState, PresentDriver,
         PresentWakeContext, PtyFdWakeup, WindowOcclusionState, PROMOTION_MAX_HZ,
@@ -294,7 +300,7 @@ mod macos_window {
     use owo_mux::shell::{MuxCursorKind, PanelFocus, RefreshRequest, ShellInjectOutcome};
     use owo_mux::terminal_vt::TermModes;
     use owo_mux::text_editor::{
-        decode_file_url, format_dropped_payload, resolve_dropped_payload, DroppedPayload,
+        extract_file_url_paths, format_dropped_payload, resolve_dropped_payload, DroppedPayload,
     };
     use serde_json::Map;
 
@@ -462,6 +468,11 @@ mod macos_window {
             context: *mut c_void,
             work: unsafe extern "C" fn(*mut c_void),
         );
+        static _NSConcreteStackBlock: c_void;
+        #[cfg(test)]
+        fn _Block_copy(block: *const c_void) -> *mut c_void;
+        #[cfg(test)]
+        fn _Block_release(block: *const c_void);
     }
 
     macro_rules! msg_send {
@@ -1382,6 +1393,7 @@ mod macos_window {
         binary_watch: BinaryWatch,
         reload_target: Option<PathBuf>,
         last_cursor_kind: MuxCursorKind,
+        owo_home: Option<PathBuf>,
     }
 
     static ACTIVE_MUX_UI: OnceLock<Mutex<Option<ActiveWindowUi>>> = OnceLock::new();
@@ -3258,90 +3270,608 @@ mod macos_window {
         files
     }
 
-    fn has_supported_drag_type(sender: NonNull<c_void>) -> bool {
-        let Ok(sel_pb) = get_sel(c"draggingPasteboard") else {
-            return false;
+    const BLOCK_HAS_COPY_DISPOSE: i32 = 1 << 25;
+    const NS_BITMAP_IMAGE_FILE_TYPE_PNG: usize = 4;
+
+    enum DropResolution {
+        Immediate(DroppedPayload),
+        PromisedAsync,
+    }
+
+    struct PromiseDeliveryContext {
+        owo_home: PathBuf,
+        promise_dir: PathBuf,
+        drop_point: (f64, f64),
+    }
+
+    impl Drop for PromiseDeliveryContext {
+        fn drop(&mut self) {
+            let _ = cleanup_promise_dir(&self.owo_home, &self.promise_dir);
+        }
+    }
+
+    struct MainQueueDropDelivery {
+        staged_path: String,
+        drop_point: (f64, f64),
+    }
+
+    #[repr(C)]
+    struct PromiseBlockDescriptor {
+        reserved: usize,
+        size: usize,
+        copy_helper: unsafe extern "C" fn(*mut c_void, *const c_void),
+        dispose_helper: unsafe extern "C" fn(*const c_void),
+    }
+
+    #[repr(C)]
+    struct PromiseReaderBlock {
+        isa: *const c_void,
+        flags: i32,
+        reserved: i32,
+        invoke: unsafe extern "C" fn(*mut c_void, Option<NonNull<c_void>>, Option<NonNull<c_void>>),
+        descriptor: *const PromiseBlockDescriptor,
+        ctx: *const PromiseDeliveryContext,
+    }
+
+    unsafe extern "C" fn promise_block_copy(dst: *mut c_void, src: *const c_void) {
+        let src_blk = src.cast::<PromiseReaderBlock>();
+        let dst_blk = dst.cast::<PromiseReaderBlock>();
+        // SAFETY: Clang Block runtime passes valid aligned `PromiseReaderBlock` pointers.
+        unsafe {
+            let ctx = (*src_blk).ctx;
+            if !ctx.is_null() {
+                Arc::increment_strong_count(ctx);
+                (*dst_blk).ctx = ctx;
+            }
+        }
+    }
+
+    unsafe extern "C" fn promise_block_dispose(src: *const c_void) {
+        let blk = src.cast::<PromiseReaderBlock>();
+        // SAFETY: Matches `Arc::increment_strong_count` in `promise_block_copy` when heap block dies.
+        unsafe {
+            let ctx = (*blk).ctx;
+            if !ctx.is_null() {
+                drop(Arc::from_raw(ctx));
+            }
+        }
+    }
+
+    unsafe extern "C" fn on_promised_drop_main_queue(raw: *mut c_void) {
+        let _pool = AutoreleasePool::push();
+        if raw.is_null() {
+            return;
+        }
+        // SAFETY: `raw` was produced by `Box::into_raw` in `promise_block_invoke`.
+        let delivery = unsafe { Box::from_raw(raw.cast::<MainQueueDropDelivery>()) };
+        let payload = DroppedPayload::LocalFiles(vec![delivery.staged_path]);
+        if let Some(slot) = ACTIVE_MUX_UI.get() {
+            if let Ok(mut guard) = slot.lock() {
+                if let Some(ref mut ui) = *guard {
+                    let (w, h) = ui.surface.logical_size();
+                    if let Ok(mut rt) = ui.runtime.lock() {
+                        let _ = rt.shell_mut().handle_dropped_payload(
+                            &payload,
+                            delivery.drop_point,
+                            w,
+                            h,
+                        );
+                        ui.sched.wake_for_dirty(&rt, true);
+                    }
+                }
+            }
+        }
+    }
+
+    unsafe extern "C" fn promise_block_invoke(
+        block: *mut c_void,
+        file_url: Option<NonNull<c_void>>,
+        error_or_nil: Option<NonNull<c_void>>,
+    ) {
+        let _pool = AutoreleasePool::push();
+        if error_or_nil.is_some() {
+            return;
+        }
+        let Some(url) = file_url else {
+            return;
         };
-        // SAFETY: Main-thread AppKit dragging pasteboard access.
-        let Some(pb) = (unsafe { msg_send!(sender, sel_pb => Option<NonNull<c_void>>) }) else {
-            return false;
+        let blk = block.cast::<PromiseReaderBlock>();
+        // SAFETY: Block runtime keeps `block` and its retained `Arc<PromiseDeliveryContext>` alive.
+        let ctx_ptr = unsafe { (*blk).ctx };
+        if ctx_ptr.is_null() {
+            return;
+        }
+        let ctx = unsafe { &*ctx_ptr };
+        let Ok(sel_path) = get_sel(c"path") else {
+            return;
         };
+        // SAFETY: `url` is a valid `NSURL*` passed by `NSFilePromiseReceiver`.
+        let Some(ns_path) = (unsafe { msg_send!(url, sel_path => Option<NonNull<c_void>>) }) else {
+            return;
+        };
+        let Some(delivered_path) = nsstring_to_rust(ns_path) else {
+            return;
+        };
+        match stage_promised_file(
+            &ctx.owo_home,
+            std::path::Path::new(&delivered_path),
+            DropRetentionConfig::default(),
+        ) {
+            Ok(staged) => {
+                let delivery = Box::new(MainQueueDropDelivery {
+                    staged_path: staged.to_string_lossy().into_owned(),
+                    drop_point: ctx.drop_point,
+                });
+                // SAFETY: Transfers owned box to main-queue callback `on_promised_drop_main_queue`.
+                unsafe {
+                    dispatch_async_f(
+                        std::ptr::addr_of_mut!(_dispatch_main_q),
+                        Box::into_raw(delivery).cast(),
+                        on_promised_drop_main_queue,
+                    );
+                }
+            }
+            Err(err) => {
+                eprintln!("owo-mux drop promise stage warning: {err}");
+            }
+        }
+    }
+
+    static PROMISE_BLOCK_DESCRIPTOR: PromiseBlockDescriptor = PromiseBlockDescriptor {
+        reserved: 0,
+        size: std::mem::size_of::<PromiseReaderBlock>(),
+        copy_helper: promise_block_copy,
+        dispose_helper: promise_block_dispose,
+    };
+
+    fn nsdata_to_vec_bounded(data: NonNull<c_void>, max_bytes: usize) -> Option<Vec<u8>> {
+        let sel_len = get_sel(c"length").ok()?;
+        let sel_bytes = get_sel(c"bytes").ok()?;
+        // SAFETY: Valid `NSData*` query on main thread.
+        let len: usize = unsafe { msg_send!(data, sel_len => usize) };
+        if len == 0 || len > max_bytes {
+            return None;
+        }
+        let ptr: *const u8 = unsafe { msg_send!(data, sel_bytes => *const u8) };
+        if ptr.is_null() {
+            return None;
+        }
+        // SAFETY: `NSData` guarantees `ptr` is valid for `len` bytes for the pool lifetime.
+        Some(unsafe { std::slice::from_raw_parts(ptr, len) }.to_vec())
+    }
+
+    fn convert_tiff_nsdata_to_png(tiff_data: NonNull<c_void>) -> Option<Vec<u8>> {
+        let rep_cls = get_class(c"NSBitmapImageRep").ok()?;
+        let sel_rep = get_sel(c"imageRepWithData:").ok()?;
+        let sel_repr = get_sel(c"representationUsingType:properties:").ok()?;
+        let dict_cls = get_class(c"NSDictionary").ok()?;
+        let sel_dict = get_sel(c"dictionary").ok()?;
+        // SAFETY: Main-thread AppKit `NSBitmapImageRep` TIFF->PNG conversion.
+        unsafe {
+            let rep =
+                msg_send!(rep_cls, sel_rep, (tiff_data, NonNull<c_void>) => Option<NonNull<c_void>>)?;
+            let empty_dict = msg_send!(dict_cls, sel_dict => Option<NonNull<c_void>>)?;
+            let png_data = msg_send!(
+                rep,
+                sel_repr,
+                (NS_BITMAP_IMAGE_FILE_TYPE_PNG, usize),
+                (empty_dict, NonNull<c_void>) => Option<NonNull<c_void>>
+            )?;
+            nsdata_to_vec_bounded(png_data, DEFAULT_MAX_DROP_FILE_BYTES)
+        }
+    }
+
+    fn read_pasteboard_file_urls(pb: NonNull<c_void>) -> Vec<String> {
+        let mut files = Vec::new();
+        if let (Ok(sel_items), Ok(sel_count), Ok(sel_obj_at), Ok(sel_str), Ok(pb_type)) = (
+            get_sel(c"pasteboardItems"),
+            get_sel(c"count"),
+            get_sel(c"objectAtIndex:"),
+            get_sel(c"stringForType:"),
+            rust_to_nsstring("public.file-url"),
+        ) {
+            // SAFETY: Reads per-item `public.file-url` strings without resolving `NSURL` bookmarks.
+            unsafe {
+                if let Some(items) = msg_send!(pb, sel_items => Option<NonNull<c_void>>) {
+                    let count: usize = msg_send!(items, sel_count => usize);
+                    for idx in 0..count {
+                        let Some(item) =
+                            msg_send!(items, sel_obj_at, (idx, usize) => Option<NonNull<c_void>>)
+                        else {
+                            continue;
+                        };
+                        if let Some(ns_str) = msg_send!(
+                            item,
+                            sel_str,
+                            (pb_type, NonNull<c_void>) => Option<NonNull<c_void>>
+                        ) {
+                            if let Some(raw) = nsstring_to_rust(ns_str) {
+                                files.extend(extract_file_url_paths(&raw));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if files.is_empty() {
+            if let Some(raw_file_url) = read_pasteboard_string(pb, "public.file-url") {
+                files.extend(extract_file_url_paths(&raw_file_url));
+            }
+        }
+        files
+    }
+
+    fn read_pasteboard_image_bytes(pb: NonNull<c_void>) -> Option<(Vec<u8>, &'static str)> {
         let (
             Ok(arr_cls),
             Ok(sel_arr_cap),
             Ok(sel_add_obj),
             Ok(sel_avail),
+            Ok(sel_data),
+            Ok(t_png),
+            Ok(t_tiff),
+        ) = (
+            get_class(c"NSMutableArray"),
+            get_sel(c"arrayWithCapacity:"),
+            get_sel(c"addObject:"),
+            get_sel(c"availableTypeFromArray:"),
+            get_sel(c"dataForType:"),
+            rust_to_nsstring("public.png"),
+            rust_to_nsstring("public.tiff"),
+        )
+        else {
+            return None;
+        };
+        // SAFETY: Invoked only once inside `performDragOperation:`, never during drag hover.
+        unsafe {
+            let types_arr =
+                msg_send!(arr_cls, sel_arr_cap, (2usize, usize) => Option<NonNull<c_void>>)?;
+            msg_send!(types_arr, sel_add_obj, (t_png, NonNull<c_void>) => ());
+            msg_send!(types_arr, sel_add_obj, (t_tiff, NonNull<c_void>) => ());
+            let matched =
+                msg_send!(pb, sel_avail, (types_arr, NonNull<c_void>) => Option<NonNull<c_void>>)?;
+            let matched_name = nsstring_to_rust(matched)?;
+            if matched_name == "public.png" {
+                let data =
+                    msg_send!(pb, sel_data, (t_png, NonNull<c_void>) => Option<NonNull<c_void>>)?;
+                return nsdata_to_vec_bounded(data, DEFAULT_MAX_DROP_FILE_BYTES)
+                    .map(|bytes| (bytes, "png"));
+            }
+            if matched_name == "public.tiff" {
+                let data =
+                    msg_send!(pb, sel_data, (t_tiff, NonNull<c_void>) => Option<NonNull<c_void>>)?;
+                if let Some(png_bytes) = convert_tiff_nsdata_to_png(data) {
+                    return Some((png_bytes, "png"));
+                }
+                return nsdata_to_vec_bounded(data, DEFAULT_MAX_DROP_FILE_BYTES)
+                    .map(|bytes| (bytes, "tiff"));
+            }
+        }
+        None
+    }
+
+    fn start_file_promise_delivery(
+        pb: NonNull<c_void>,
+        owo_home: &std::path::Path,
+        drop_point: (f64, f64),
+    ) -> bool {
+        let (
+            Ok(promise_cls),
+            Ok(arr_cls),
+            Ok(sel_arr_obj),
+            Ok(sel_read_objs),
+            Ok(sel_count),
+            Ok(sel_obj_at),
+            Ok(url_cls),
+            Ok(sel_file_url_dir),
+            Ok(dict_cls),
+            Ok(sel_dict),
+            Ok(queue_cls),
+            Ok(sel_alloc),
+            Ok(sel_init),
+            Ok(sel_receive),
+        ) = (
+            get_class(c"NSFilePromiseReceiver"),
+            get_class(c"NSArray"),
+            get_sel(c"arrayWithObject:"),
+            get_sel(c"readObjectsForClasses:options:"),
+            get_sel(c"count"),
+            get_sel(c"objectAtIndex:"),
+            get_class(c"NSURL"),
+            get_sel(c"fileURLWithPath:isDirectory:"),
+            get_class(c"NSDictionary"),
+            get_sel(c"dictionary"),
+            get_class(c"NSOperationQueue"),
+            get_sel(c"alloc"),
+            get_sel(c"init"),
+            get_sel(c"receivePromisedFilesAtDestination:options:operationQueue:reader:"),
+        )
+        else {
+            return false;
+        };
+        // SAFETY: Main-thread `NSFilePromiseReceiver` extraction and non-blocking async delivery
+        // onto a background `NSOperationQueue` (never waits synchronously inside `performDragOperation:`).
+        unsafe {
+            let Some(classes_arr) =
+                msg_send!(arr_cls, sel_arr_obj, (promise_cls, NonNull<c_void>) => Option<NonNull<c_void>>)
+            else {
+                return false;
+            };
+            let Some(receivers) = msg_send!(
+                pb,
+                sel_read_objs,
+                (classes_arr, NonNull<c_void>),
+                (None, Option<NonNull<c_void>>) => Option<NonNull<c_void>>
+            ) else {
+                return false;
+            };
+            let count: usize = msg_send!(receivers, sel_count => usize);
+            if count == 0 {
+                return false;
+            }
+            let Some(empty_opts) = msg_send!(dict_cls, sel_dict => Option<NonNull<c_void>>) else {
+                return false;
+            };
+            let Some(raw_q) = msg_send!(queue_cls, sel_alloc => Option<NonNull<c_void>>) else {
+                return false;
+            };
+            let Some(q_ptr) = msg_send!(raw_q, sel_init => Option<NonNull<c_void>>) else {
+                return false;
+            };
+            let op_queue = OwnedObjc::from_owned(q_ptr);
+
+            let mut dispatched = false;
+            for idx in 0..count {
+                let Some(receiver) =
+                    msg_send!(receivers, sel_obj_at, (idx, usize) => Option<NonNull<c_void>>)
+                else {
+                    continue;
+                };
+                let Ok(promise_dir) = prepare_promise_dir(owo_home) else {
+                    continue;
+                };
+                let Ok(ns_dir) = rust_to_nsstring(&promise_dir.to_string_lossy()) else {
+                    let _ = cleanup_promise_dir(owo_home, &promise_dir);
+                    continue;
+                };
+                let Some(dest_url) = msg_send!(
+                    url_cls,
+                    sel_file_url_dir,
+                    (ns_dir, NonNull<c_void>),
+                    (1i8, i8) => Option<NonNull<c_void>>
+                ) else {
+                    let _ = cleanup_promise_dir(owo_home, &promise_dir);
+                    continue;
+                };
+                let ctx = Arc::new(PromiseDeliveryContext {
+                    owo_home: owo_home.to_path_buf(),
+                    promise_dir,
+                    drop_point,
+                });
+                let mut block = PromiseReaderBlock {
+                    isa: std::ptr::addr_of!(_NSConcreteStackBlock),
+                    flags: BLOCK_HAS_COPY_DISPOSE,
+                    reserved: 0,
+                    invoke: promise_block_invoke,
+                    descriptor: std::ptr::addr_of!(PROMISE_BLOCK_DESCRIPTOR),
+                    ctx: Arc::as_ptr(&ctx),
+                };
+                msg_send!(
+                    receiver,
+                    sel_receive,
+                    (dest_url, NonNull<c_void>),
+                    (empty_opts, NonNull<c_void>),
+                    (op_queue.as_non_null(), NonNull<c_void>),
+                    (std::ptr::addr_of_mut!(block).cast::<c_void>(), *mut c_void) => ()
+                );
+                // Dropping `ctx` here leaves refcount >= 1 if AppKit copied the block via
+                // `promise_block_copy`, or cleanly frees & removes `promise_dir` otherwise.
+                drop(ctx);
+                dispatched = true;
+            }
+            dispatched
+        }
+    }
+
+    fn build_supported_drag_types_array(include_legacy_filenames: bool) -> Option<NonNull<c_void>> {
+        let (
+            Ok(arr_cls),
+            Ok(sel_arr_cap),
+            Ok(sel_add_obj),
+            Ok(sel_add_arr),
             Ok(t_file_url),
-            Ok(t_filenames),
+            Ok(t_png),
+            Ok(t_tiff),
             Ok(t_url),
             Ok(t_text),
         ) = (
             get_class(c"NSMutableArray"),
             get_sel(c"arrayWithCapacity:"),
             get_sel(c"addObject:"),
-            get_sel(c"availableTypeFromArray:"),
+            get_sel(c"addObjectsFromArray:"),
             rust_to_nsstring("public.file-url"),
-            rust_to_nsstring("NSFilenamesPboardType"),
+            rust_to_nsstring("public.png"),
+            rust_to_nsstring("public.tiff"),
             rust_to_nsstring("public.url"),
             rust_to_nsstring("public.utf8-plain-text"),
         )
         else {
-            return false;
+            return None;
         };
-        // SAFETY: Metadata-only pasteboard type check during drag hover; never resolves `NSURL`
-        // or touches the filesystem / macOS TCC.
+        // SAFETY: Builds an autoreleased `NSMutableArray<NSPasteboardType>*` using only
+        // static UTIs and `+[NSFilePromiseReceiver readableDraggedTypes]` (zero filesystem I/O).
         unsafe {
-            let Some(types_arr) =
-                msg_send!(arr_cls, sel_arr_cap, (4usize, usize) => Option<NonNull<c_void>>)
-            else {
-                return false;
-            };
+            let types_arr =
+                msg_send!(arr_cls, sel_arr_cap, (10usize, usize) => Option<NonNull<c_void>>)?;
             msg_send!(types_arr, sel_add_obj, (t_file_url, NonNull<c_void>) => ());
-            msg_send!(types_arr, sel_add_obj, (t_filenames, NonNull<c_void>) => ());
+            if include_legacy_filenames {
+                if let Ok(t_filenames) = rust_to_nsstring("NSFilenamesPboardType") {
+                    msg_send!(types_arr, sel_add_obj, (t_filenames, NonNull<c_void>) => ());
+                }
+            }
+            if let (Ok(promise_cls), Ok(sel_readable)) = (
+                get_class(c"NSFilePromiseReceiver"),
+                get_sel(c"readableDraggedTypes"),
+            ) {
+                if let Some(promise_types) =
+                    msg_send!(promise_cls, sel_readable => Option<NonNull<c_void>>)
+                {
+                    msg_send!(types_arr, sel_add_arr, (promise_types, NonNull<c_void>) => ());
+                }
+            }
+            msg_send!(types_arr, sel_add_obj, (t_png, NonNull<c_void>) => ());
+            msg_send!(types_arr, sel_add_obj, (t_tiff, NonNull<c_void>) => ());
             msg_send!(types_arr, sel_add_obj, (t_url, NonNull<c_void>) => ());
             msg_send!(types_arr, sel_add_obj, (t_text, NonNull<c_void>) => ());
+            Some(types_arr)
+        }
+    }
+
+    fn has_supported_drag_type(sender: NonNull<c_void>) -> bool {
+        let Ok(sel_pb) = get_sel(c"draggingPasteboard") else {
+            return false;
+        };
+        let Ok(sel_avail) = get_sel(c"availableTypeFromArray:") else {
+            return false;
+        };
+        // SAFETY: Metadata-only pasteboard type check during drag hover; never resolves `NSURL`,
+        // reads pasteboard image data, fulfills promises, or touches the filesystem / macOS TCC.
+        unsafe {
+            let Some(pb) = msg_send!(sender, sel_pb => Option<NonNull<c_void>>) else {
+                return false;
+            };
+            let Some(types_arr) = build_supported_drag_types_array(true) else {
+                return false;
+            };
             msg_send!(pb, sel_avail, (types_arr, NonNull<c_void>) => Option<NonNull<c_void>>)
                 .is_some()
         }
     }
 
-    fn extract_dragged_payload(sender: NonNull<c_void>) -> Option<DroppedPayload> {
+    fn resolve_active_drop_owo_home(explicit: Option<&std::path::Path>) -> Option<PathBuf> {
+        resolve_owo_home(explicit).ok()
+    }
+
+    fn extract_dragged_payload(
+        sender: NonNull<c_void>,
+        owo_home: Option<&std::path::Path>,
+        drop_point: (f64, f64),
+    ) -> Option<DropResolution> {
         let sel_pb = get_sel(c"draggingPasteboard").ok()?;
-        // SAFETY: Main-thread AppKit dragging pasteboard access.
+        // SAFETY: Main-thread AppKit dragging pasteboard access (called once in `performDragOperation:`).
         let pb = unsafe { msg_send!(sender, sel_pb => Option<NonNull<c_void>>) }?;
 
-        // Prefer `NSFilenamesPboardType` (plain POSIX path strings) so Finder/Downloads/Desktop
-        // drops never resolve `NSURL` file-reference URLs or trigger macOS TCC folder prompts.
+        // 1. Prefer `NSFilenamesPboardType` (plain POSIX path strings) and per-item
+        // `public.file-url` strings so regular Desktop/Downloads/workspace drops never resolve
+        // `NSURL` bookmarks or touch the filesystem.
         let mut local_files = read_pasteboard_filenames(pb);
-        let mut remote_urls = Vec::new();
-
         if local_files.is_empty() {
-            if let Some(raw_file_url) = read_pasteboard_string(pb, "public.file-url") {
-                for line in raw_file_url.lines() {
-                    if let Some(path) = decode_file_url(line.trim()) {
-                        if !path.is_empty() {
-                            local_files.push(path);
+            local_files = read_pasteboard_file_urls(pb);
+        }
+
+        if !local_files.is_empty() {
+            let has_transient = local_files
+                .iter()
+                .any(|p| is_transient_screenshot_path(std::path::Path::new(p)));
+            if !has_transient {
+                return resolve_dropped_payload(local_files, Vec::new(), None)
+                    .map(DropResolution::Immediate);
+            }
+            if let Some(home) = resolve_active_drop_owo_home(owo_home) {
+                match stage_dropped_paths(
+                    &home,
+                    &local_files,
+                    DropRetentionConfig::default(),
+                    || read_pasteboard_image_bytes(pb),
+                ) {
+                    Ok(staged) if !staged.is_empty() => {
+                        return resolve_dropped_payload(staged, Vec::new(), None)
+                            .map(DropResolution::Immediate);
+                    }
+                    Ok(_) => {
+                        if start_file_promise_delivery(pb, &home, drop_point) {
+                            return Some(DropResolution::PromisedAsync);
                         }
+                    }
+                    Err(err) => {
+                        eprintln!("owo-mux drop stage warning: {err}");
+                        if start_file_promise_delivery(pb, &home, drop_point) {
+                            return Some(DropResolution::PromisedAsync);
+                        }
+                    }
+                }
+            }
+            return None;
+        }
+
+        // 2. Stage pasteboard `public.png` / `public.tiff` image bytes when no local paths exist.
+        if let Some((bytes, ext)) = read_pasteboard_image_bytes(pb) {
+            if let Some(home) = resolve_active_drop_owo_home(owo_home) {
+                match stage_image_bytes(&home, &bytes, ext, DropRetentionConfig::default()) {
+                    Ok(staged) => {
+                        return resolve_dropped_payload(
+                            vec![staged.to_string_lossy().into_owned()],
+                            Vec::new(),
+                            None,
+                        )
+                        .map(DropResolution::Immediate);
+                    }
+                    Err(err) => {
+                        eprintln!("owo-mux pasteboard image stage warning: {err}");
                     }
                 }
             }
         }
 
-        if local_files.is_empty() && remote_urls.is_empty() {
-            if let Some(url_text) = read_pasteboard_string(pb, "public.url") {
-                if !url_text.trim().is_empty() {
-                    remote_urls.push(url_text);
-                }
+        // 3. Fulfill `NSFilePromiseReceiver` asynchronously on a background `NSOperationQueue`.
+        if let Some(home) = resolve_active_drop_owo_home(owo_home) {
+            if start_file_promise_delivery(pb, &home, drop_point) {
+                return Some(DropResolution::PromisedAsync);
             }
         }
 
-        let plain_text = if local_files.is_empty() && remote_urls.is_empty() {
+        // 4. Remote URLs (`public.url`) and plain text (`public.utf8-plain-text`).
+        let mut remote_urls = Vec::new();
+        if let Some(url_text) = read_pasteboard_string(pb, "public.url") {
+            let decoded_local = extract_file_url_paths(&url_text);
+            if !decoded_local.is_empty()
+                && decoded_local
+                    .iter()
+                    .any(|p| is_transient_screenshot_path(std::path::Path::new(p)))
+            {
+                if let Some(home) = resolve_active_drop_owo_home(owo_home) {
+                    if let Ok(staged) = stage_dropped_paths(
+                        &home,
+                        &decoded_local,
+                        DropRetentionConfig::default(),
+                        || read_pasteboard_image_bytes(pb),
+                    ) {
+                        if !staged.is_empty() {
+                            return resolve_dropped_payload(staged, Vec::new(), None)
+                                .map(DropResolution::Immediate);
+                        }
+                    }
+                }
+            } else if !url_text.trim().is_empty() {
+                remote_urls.push(url_text);
+            }
+        }
+
+        let plain_text = if remote_urls.is_empty() {
             read_pasteboard_string(pb, "public.utf8-plain-text")
         } else {
             None
         };
 
-        resolve_dropped_payload(local_files, remote_urls, plain_text)
+        resolve_dropped_payload(Vec::new(), remote_urls, plain_text).map(DropResolution::Immediate)
+    }
+
+    unsafe extern "C" fn view_wants_periodic_dragging_updates(
+        _this: NonNull<c_void>,
+        _cmd: NonNull<c_void>,
+    ) -> i8 {
+        // Return NO so AppKit never sends periodic draggingUpdated: ticks while stationary.
+        0
     }
 
     fn update_file_drag_hover(this: NonNull<c_void>, sender: NonNull<c_void>) -> usize {
@@ -3417,25 +3947,44 @@ mod macos_window {
         let Some(sender) = sender else {
             return 0;
         };
-        let payload =
-            extract_dragged_payload(sender).filter(|p| format_dropped_payload(p).is_some());
         let pt = convert_dragging_point(this, sender).unwrap_or(NSPoint { x: 0.0, y: 0.0 });
+        let owo_home = ACTIVE_MUX_UI.get().and_then(|slot| {
+            slot.lock()
+                .ok()
+                .and_then(|guard| guard.as_ref().and_then(|ui| ui.owo_home.clone()))
+        });
+        let resolution = extract_dragged_payload(sender, owo_home.as_deref(), (pt.x, pt.y));
         if let Some(slot) = ACTIVE_MUX_UI.get() {
             if let Ok(mut guard) = slot.lock() {
                 if let Some(ref mut ui) = *guard {
                     let (w, h) = ui.surface.logical_size();
                     if let Ok(mut rt) = ui.runtime.lock() {
-                        let Some(ref drop_payload) = payload else {
-                            if rt.shell_mut().set_file_drag_hover(false, None, w, h) {
-                                ui.sched.wake_for_dirty(&rt, false);
+                        match resolution {
+                            Some(DropResolution::Immediate(ref drop_payload))
+                                if format_dropped_payload(drop_payload).is_some() =>
+                            {
+                                let _ = rt.shell_mut().handle_dropped_payload(
+                                    drop_payload,
+                                    (pt.x, pt.y),
+                                    w,
+                                    h,
+                                );
+                                ui.sched.wake_for_dirty(&rt, true);
+                                return 1;
                             }
-                            return 0;
-                        };
-                        let _ =
-                            rt.shell_mut()
-                                .handle_dropped_payload(drop_payload, (pt.x, pt.y), w, h);
-                        ui.sched.wake_for_dirty(&rt, true);
-                        return 1;
+                            Some(DropResolution::PromisedAsync) => {
+                                if rt.shell_mut().set_file_drag_hover(false, None, w, h) {
+                                    ui.sched.wake_for_dirty(&rt, false);
+                                }
+                                return 1;
+                            }
+                            _ => {
+                                if rt.shell_mut().set_file_drag_hover(false, None, w, h) {
+                                    ui.sched.wake_for_dirty(&rt, false);
+                                }
+                                return 0;
+                            }
+                        }
                     }
                 }
             }
@@ -4305,6 +4854,12 @@ mod macos_window {
             )?;
             add_objc_method(
                 cls,
+                c"wantsPeriodicDraggingUpdates",
+                view_wants_periodic_dragging_updates as *const c_void,
+                c"c@:",
+            )?;
+            add_objc_method(
+                cls,
                 c"draggingEntered:",
                 view_dragging_entered as *const c_void,
                 c"Q@:@",
@@ -4382,6 +4937,114 @@ mod macos_window {
             }
         }
         Ok(true)
+    }
+
+    #[cfg(test)]
+    pub(super) fn view_class_disables_periodic_dragging_updates() -> Result<bool, RenderError> {
+        let cls = ensure_view_class()?;
+        let sel = get_sel(c"wantsPeriodicDraggingUpdates")?;
+        // SAFETY: `cls` is registered by `ensure_view_class` and `sel` is a valid ObjC selector.
+        let imp = unsafe { class_getMethodImplementation(cls, sel) };
+        Ok(imp == view_wants_periodic_dragging_updates as *const c_void
+            && unsafe { view_wants_periodic_dragging_updates(cls, sel) } == 0)
+    }
+
+    #[cfg(test)]
+    pub(super) fn supported_drag_type_names() -> Vec<String> {
+        let _pool = AutoreleasePool::push();
+        let Some(types_arr) = build_supported_drag_types_array(false) else {
+            return Vec::new();
+        };
+        let (Ok(sel_count), Ok(sel_obj_at)) = (get_sel(c"count"), get_sel(c"objectAtIndex:")) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        // SAFETY: `types_arr` is a valid autoreleased `NSMutableArray<NSString*>*`.
+        unsafe {
+            let count: usize = msg_send!(types_arr, sel_count => usize);
+            for idx in 0..count {
+                if let Some(item) =
+                    msg_send!(types_arr, sel_obj_at, (idx, usize) => Option<NonNull<c_void>>)
+                {
+                    if let Some(name) = nsstring_to_rust(item) {
+                        out.push(name);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    #[cfg(test)]
+    pub(super) fn verify_promise_block_copy_and_dispose(owo_home: &std::path::Path) -> Result<bool, RenderError> {
+        let _pool = AutoreleasePool::push();
+        let promise_dir = prepare_promise_dir(owo_home)?;
+        assert!(promise_dir.is_dir());
+        let ctx = Arc::new(PromiseDeliveryContext {
+            owo_home: owo_home.to_path_buf(),
+            promise_dir: promise_dir.clone(),
+            drop_point: (100.0, 100.0),
+        });
+        let block = PromiseReaderBlock {
+            isa: std::ptr::addr_of!(_NSConcreteStackBlock),
+            flags: BLOCK_HAS_COPY_DISPOSE,
+            reserved: 0,
+            invoke: promise_block_invoke,
+            descriptor: std::ptr::addr_of!(PROMISE_BLOCK_DESCRIPTOR),
+            ctx: Arc::as_ptr(&ctx),
+        };
+        // SAFETY: Copies stack block to heap via Objective-C Blocks runtime (`copy_helper` increments
+        // `Arc`), drops stack `ctx`, invokes with error=nil/url=nil (no-op), and releases heap block
+        // (`dispose_helper` drops last `Arc`, cleaning up `promise_dir`).
+        unsafe {
+            let heap_blk = _Block_copy(std::ptr::addr_of!(block).cast());
+            assert!(!heap_blk.is_null());
+            assert_eq!(Arc::strong_count(&ctx), 2);
+            drop(ctx);
+            assert!(promise_dir.is_dir());
+            promise_block_invoke(heap_blk, None, None);
+            _Block_release(heap_blk);
+        }
+        Ok(!promise_dir.exists())
+    }
+
+    #[cfg(test)]
+    pub(super) fn verify_tiff_to_png_conversion() -> Result<bool, RenderError> {
+        let _pool = AutoreleasePool::push();
+        let tiny_png: &[u8] = &[
+            0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, b'I', b'H',
+            b'D', b'R', 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00,
+            0x00, 0x1F, 0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0A, b'I', b'D', b'A', b'T', 0x78,
+            0x9C, 0x63, 0x00, 0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, b'\xB4',
+            0x00, 0x00, 0x00, 0x00, b'I', b'E', b'N', b'D', 0xAE, 0x42, 0x60, 0x82,
+        ];
+        let data_cls = get_class(c"NSData")?;
+        let sel_data_bytes = get_sel(c"dataWithBytes:length:")?;
+        let rep_cls = get_class(c"NSBitmapImageRep")?;
+        let sel_rep = get_sel(c"imageRepWithData:")?;
+        let sel_tiff = get_sel(c"TIFFRepresentation")?;
+        // SAFETY: Roundtrips a 1x1 PNG -> NSBitmapImageRep -> TIFF NSData -> convert_tiff_nsdata_to_png.
+        let png_out = unsafe {
+            let png_ns = msg_send!(
+                data_cls,
+                sel_data_bytes,
+                (tiny_png.as_ptr().cast::<c_void>(), *const c_void),
+                (tiny_png.len(), usize) => Option<NonNull<c_void>>
+            )
+            .ok_or_else(|| RenderError::CommandExecution("NSData init nil".into()))?;
+            let rep = msg_send!(
+                rep_cls,
+                sel_rep,
+                (png_ns, NonNull<c_void>) => Option<NonNull<c_void>>
+            )
+            .ok_or_else(|| RenderError::CommandExecution("NSBitmapImageRep nil".into()))?;
+            let tiff_ns = msg_send!(rep, sel_tiff => Option<NonNull<c_void>>)
+                .ok_or_else(|| RenderError::CommandExecution("TIFFRepresentation nil".into()))?;
+            convert_tiff_nsdata_to_png(tiff_ns)
+        };
+        Ok(png_out
+            .as_deref()
+            .is_some_and(|b| b.starts_with(b"\x89PNG\r\n\x1a\n")))
     }
 
     #[cfg(test)]
@@ -4660,6 +5323,7 @@ mod macos_window {
         shutdown: Arc<AtomicBool>,
         binary_watch: BinaryWatch,
         show_fps_overlay: bool,
+        owo_home: Option<PathBuf>,
     ) -> Result<WindowExit, RenderError> {
         let _pool = AutoreleasePool::push();
         disable_press_and_hold_defaults();
@@ -4884,40 +5548,19 @@ mod macos_window {
                 }
             }
         }
-        if let (
-            Ok(arr_cls),
-            Ok(sel_arr_cap),
-            Ok(sel_add_obj),
-            Ok(sel_reg_drag),
-            Ok(file_url_type),
-            Ok(url_type),
-            Ok(plain_text_type),
-        ) = (
-            get_class(c"NSMutableArray"),
-            get_sel(c"arrayWithCapacity:"),
-            get_sel(c"addObject:"),
+        if let (Ok(sel_reg_drag), Some(types_arr)) = (
             get_sel(c"registerForDraggedTypes:"),
-            rust_to_nsstring("public.file-url"),
-            rust_to_nsstring("public.url"),
-            rust_to_nsstring("public.utf8-plain-text"),
+            build_supported_drag_types_array(false),
         ) {
             // SAFETY: Registers `OwoMuxView` as a native macOS drop target for local files,
-            // remote URLs (`sftp://`, `ssh://`, etc.), and plain text / remote paths.
+            // `NSFilePromiseReceiver` promises, `public.png`/`public.tiff` images, remote URLs,
+            // and plain text / remote paths.
             unsafe {
-                if let Some(types_arr) = msg_send!(
-                    arr_cls,
-                    sel_arr_cap,
-                    (3usize, usize) => Option<NonNull<c_void>>
-                ) {
-                    msg_send!(types_arr, sel_add_obj, (file_url_type, NonNull<c_void>) => ());
-                    msg_send!(types_arr, sel_add_obj, (url_type, NonNull<c_void>) => ());
-                    msg_send!(types_arr, sel_add_obj, (plain_text_type, NonNull<c_void>) => ());
-                    msg_send!(
-                        mux_view.as_non_null(),
-                        sel_reg_drag,
-                        (types_arr, NonNull<c_void>) => ()
-                    );
-                }
+                msg_send!(
+                    mux_view.as_non_null(),
+                    sel_reg_drag,
+                    (types_arr, NonNull<c_void>) => ()
+                );
             }
         }
 
@@ -4994,6 +5637,7 @@ mod macos_window {
                 binary_watch,
                 reload_target: None,
                 last_cursor_kind: MuxCursorKind::Arrow,
+                owo_home,
             };
             if let Ok(rt) = ui.runtime.lock() {
                 ui.sched.sync_pty_fds(&rt, false);
@@ -5498,6 +6142,7 @@ fn main() -> ExitCode {
                 Arc::clone(&shutdown),
                 binary_watch,
                 opts.show_fps_overlay,
+                opts.owo_home.clone(),
             );
             shutdown.store(true, Ordering::Release);
             if let Some(h) = worker {
@@ -5847,6 +6492,44 @@ mod tests {
             macos_window::view_class_registers_right_mouse_down().ok(),
             Some(true),
             "OwoMuxView must register rightMouseDown: selector"
+        );
+        assert_eq!(
+            macos_window::view_class_disables_periodic_dragging_updates().ok(),
+            Some(true),
+            "OwoMuxView must register wantsPeriodicDraggingUpdates returning NO (0i8)"
+        );
+        let drag_types = macos_window::supported_drag_type_names();
+        for required in [
+            "public.file-url",
+            "public.png",
+            "public.tiff",
+            "public.url",
+            "public.utf8-plain-text",
+        ] {
+            assert!(
+                drag_types.iter().any(|t| t == required),
+                "registered dragged types must include {required}, got {drag_types:?}"
+            );
+        }
+        assert!(
+            drag_types.iter().any(|t| t.contains("promise") || t.contains("Promise")),
+            "registered dragged types must include NSFilePromiseReceiver.readableDraggedTypes, got {drag_types:?}"
+        );
+        let promise_root = std::env::temp_dir().join(format!(
+            "owo-mux-promise-block-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&promise_root);
+        assert_eq!(
+            macos_window::verify_promise_block_copy_and_dispose(&promise_root).ok(),
+            Some(true),
+            "PromiseReaderBlock copy/dispose lifecycle must clean up promise staging dir"
+        );
+        let _ = std::fs::remove_dir_all(&promise_root);
+        assert_eq!(
+            macos_window::verify_tiff_to_png_conversion().ok(),
+            Some(true),
+            "NSBitmapImageRep TIFF->PNG conversion must produce valid PNG bytes"
         );
         assert_eq!(
             macos_window::view_class_registers_ime_and_mouse_selectors().ok(),

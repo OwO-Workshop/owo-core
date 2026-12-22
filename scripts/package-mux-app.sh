@@ -154,6 +154,9 @@ plist_data = {
     "CFBundleShortVersionString": version,
     "CFBundleVersion": bundle_version,
     "LSMinimumSystemVersion": "15.0",
+    "NSDesktopFolderUsageDescription": "OwO Mux accesses files in Desktop when you drag and drop them into a terminal session or open workspace folders.",
+    "NSDocumentsFolderUsageDescription": "OwO Mux accesses files in Documents when you drag and drop them into a terminal session or open workspace folders.",
+    "NSDownloadsFolderUsageDescription": "OwO Mux accesses files in Downloads when you drag and drop them into a terminal session or open workspace folders.",
     "NSHighResolutionCapable": True,
 }
 with plist_path.open("wb") as fh:
@@ -249,6 +252,13 @@ assert loaded["CFBundleVersion"] == bundle_version
 assert loaded["CFBundleShortVersionString"] == version
 assert loaded["CFBundlePackageType"] == "APPL"
 assert loaded["LSMinimumSystemVersion"] == "15.0"
+for usage_key in (
+    "NSDesktopFolderUsageDescription",
+    "NSDocumentsFolderUsageDescription",
+    "NSDownloadsFolderUsageDescription",
+):
+    desc = loaded.get(usage_key)
+    assert isinstance(desc, str) and desc.strip(), f"missing or empty {usage_key} in Info.plist"
 assert loaded["NSHighResolutionCapable"] is True
 
 with dest_manifest.open("r", encoding="utf-8") as fh:

@@ -1055,8 +1055,11 @@ pub fn decode_file_url(url: &str) -> Option<String> {
         return None;
     }
     let rest = url.get(7..)?;
-    let path_part = if let Some(after_host) = rest.strip_prefix("localhost/") {
-        format!("/{after_host}")
+    let path_part = if rest
+        .get(..10)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("localhost/"))
+    {
+        format!("/{}", &rest[10..])
     } else if rest.starts_with('/') {
         rest.to_owned()
     } else {
@@ -1087,6 +1090,16 @@ pub fn decode_file_url(url: &str) -> Option<String> {
         i += 1;
     }
     String::from_utf8(decoded).ok().filter(|p| !p.is_empty())
+}
+
+/// Decodes one or more newline-delimited `file://` URLs (ignoring macOS file-reference URLs
+/// and blank lines) into POSIX filesystem paths without touching the filesystem.
+#[must_use]
+pub fn extract_file_url_paths(raw: &str) -> Vec<String> {
+    sanitize_dropped_text(raw)
+        .lines()
+        .filter_map(|line| decode_file_url(line.trim()))
+        .collect()
 }
 
 fn is_remote_host_byte(b: u8) -> bool {
