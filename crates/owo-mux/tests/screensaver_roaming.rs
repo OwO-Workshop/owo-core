@@ -537,21 +537,28 @@ fn screensaver_poof_teleport_has_zero_mid_air_flight_across_entry_relocation_and
         let (scene, _) = rt.build_scene(DEFAULT_CAPTURE_WIDTH, DEFAULT_CAPTURE_HEIGHT, 2.0)?;
         let (hab, roam) = buddy_counts(&scene);
         assert!(hab + roam <= 1, "Buddy duplicated during EntryPoof: hab={hab}, roam={roam}");
-        if scene
+        let has_vanish = scene
             .quads
             .iter()
-            .any(|q| q.id.starts_with("screensaver_poof_entry_habitat_smoke_"))
-        {
+            .any(|q| q.id.starts_with("screensaver_poof_entry_habitat_smoke_"));
+        let has_reappear = scene
+            .quads
+            .iter()
+            .any(|q| q.id.starts_with("screensaver_poof_entry_land_smoke_"));
+        assert!(
+            !(has_vanish && has_reappear),
+            "EntryPoof vanish and reappear smoke must not overlap"
+        );
+        if has_vanish {
+            assert!(!saw_entry_reappear, "EntryPoof vanish must precede reappear");
             saw_entry_vanish = true;
         }
-        if hab == 0 && roam == 0 {
+        if hab == 0 && roam == 0 && !has_vanish && !has_reappear {
+            assert!(saw_entry_vanish && !saw_entry_reappear, "EntryPoof hidden beat must sit between vanish and reappear");
             saw_entry_hidden = true;
         }
-        if scene
-            .quads
-            .iter()
-            .any(|q| q.id.starts_with("screensaver_poof_entry_land_smoke_"))
-        {
+        if has_reappear {
+            assert!(saw_entry_vanish, "EntryPoof reappear must follow vanish");
             saw_entry_reappear = true;
         }
         if let Some(spr) = scene
@@ -597,12 +604,17 @@ fn screensaver_poof_teleport_has_zero_mid_air_flight_across_entry_relocation_and
             .quads
             .iter()
             .any(|q| q.id.starts_with("screensaver_poof_move_to_smoke_"));
+        assert!(
+            !(has_from && has_to),
+            "Inter-spot vanish and reappear smoke must not overlap"
+        );
         if has_from {
             in_move_window = true;
             saw_move_vanish = true;
         }
         if in_move_window {
-            if roam == 0 {
+            if roam == 0 && !has_from && !has_to {
+                assert!(saw_move_vanish && !saw_move_reappear, "Inter-spot hidden beat must sit between vanish and reappear");
                 saw_move_hidden = true;
             } else if let Some(spr) = scene
                 .sprites
@@ -615,6 +627,7 @@ fn screensaver_poof_teleport_has_zero_mid_air_flight_across_entry_relocation_and
                 }
             }
             if has_to {
+                assert!(saw_move_vanish, "Inter-spot reappear must follow vanish");
                 saw_move_reappear = true;
             }
             if saw_move_reappear && !has_to && roam == 1 {
@@ -650,21 +663,28 @@ fn screensaver_poof_teleport_has_zero_mid_air_flight_across_entry_relocation_and
         let (scene, _) = rt.build_scene(DEFAULT_CAPTURE_WIDTH, DEFAULT_CAPTURE_HEIGHT, 2.0)?;
         let (hab, roam) = buddy_counts(&scene);
         assert!(hab + roam <= 1, "Buddy duplicated during ExitPoof: hab={hab}, roam={roam}");
-        if scene
+        let has_vanish = scene
             .quads
             .iter()
-            .any(|q| q.id.starts_with("screensaver_poof_exit_roam_smoke_"))
-        {
+            .any(|q| q.id.starts_with("screensaver_poof_exit_roam_smoke_"));
+        let has_reappear = scene
+            .quads
+            .iter()
+            .any(|q| q.id.starts_with("screensaver_poof_exit_habitat_smoke_"));
+        assert!(
+            !(has_vanish && has_reappear),
+            "ExitPoof vanish and reappear smoke must not overlap"
+        );
+        if has_vanish {
+            assert!(!saw_exit_reappear, "ExitPoof vanish must precede reappear");
             saw_exit_vanish = true;
         }
-        if hab == 0 && roam == 0 {
+        if hab == 0 && roam == 0 && !has_vanish && !has_reappear {
+            assert!(saw_exit_vanish && !saw_exit_reappear, "ExitPoof hidden beat must sit between vanish and reappear");
             saw_exit_hidden = true;
         }
-        if scene
-            .quads
-            .iter()
-            .any(|q| q.id.starts_with("screensaver_poof_exit_habitat_smoke_"))
-        {
+        if has_reappear {
+            assert!(saw_exit_vanish, "ExitPoof reappear must follow vanish");
             saw_exit_reappear = true;
         }
         if let Some(spr) = scene
@@ -735,25 +755,49 @@ fn metal_capture_proof_frames_across_biomes_and_boring_mode() -> TestResult {
         let clock = ManualClock::new(50_000);
         let mut rt = new_fun_runtime(clock, biome_id)?;
         let _ = rt.build_scene(DEFAULT_CAPTURE_WIDTH, DEFAULT_CAPTURE_HEIGHT, 1.0)?;
+        let dur = biome_art::biome_poof_duration_ms(biome_id);
+        let t_vanish = dur * 28 / 100;
+        let t_hidden = dur * 50 / 100;
+        let t_reappear = dur * 78 / 100;
         let _ = rt.start_screensaver(ScreensaverTrigger::Manual);
 
-        inject_events(&mut rt, vec![InjectEvent::AdvanceMs { ms: 90 }])?;
+        inject_events(&mut rt, vec![InjectEvent::AdvanceMs { ms: t_vanish }])?;
         let entry_vanish_res = capture_to(&mut rt, &format!("446_{slug}_entry_vanish_poof.png"))?;
         assert_eq!(entry_vanish_res.width, DEFAULT_CAPTURE_WIDTH);
 
         if full_storyboard {
-            inject_events(&mut rt, vec![InjectEvent::AdvanceMs { ms: 70 }])?;
+            inject_events(
+                &mut rt,
+                vec![InjectEvent::AdvanceMs {
+                    ms: t_hidden.saturating_sub(t_vanish),
+                }],
+            )?;
             let entry_hidden_res =
                 capture_to(&mut rt, &format!("446_{slug}_entry_hidden_beat.png"))?;
             assert_eq!(entry_hidden_res.width, DEFAULT_CAPTURE_WIDTH);
 
-            inject_events(&mut rt, vec![InjectEvent::AdvanceMs { ms: 75 }])?;
+            inject_events(
+                &mut rt,
+                vec![InjectEvent::AdvanceMs {
+                    ms: t_reappear.saturating_sub(t_hidden),
+                }],
+            )?;
             let entry_reappear_res =
                 capture_to(&mut rt, &format!("446_{slug}_entry_reappear_poof.png"))?;
             assert_eq!(entry_reappear_res.width, DEFAULT_CAPTURE_WIDTH);
-            inject_events(&mut rt, vec![InjectEvent::AdvanceMs { ms: 165 }])?;
+            inject_events(
+                &mut rt,
+                vec![InjectEvent::AdvanceMs {
+                    ms: dur.saturating_sub(t_reappear) + 40,
+                }],
+            )?;
         } else {
-            inject_events(&mut rt, vec![InjectEvent::AdvanceMs { ms: 310 }])?;
+            inject_events(
+                &mut rt,
+                vec![InjectEvent::AdvanceMs {
+                    ms: dur.saturating_sub(t_vanish) + 40,
+                }],
+            )?;
         }
 
         // Advance into Roaming + next interaction so Buddy is visibly roaming across the canvas!
@@ -764,11 +808,16 @@ fn metal_capture_proof_frames_across_biomes_and_boring_mode() -> TestResult {
         assert_eq!(roam_res.width, DEFAULT_CAPTURE_WIDTH);
 
         let _ = rt.stop_screensaver(ScreensaverStopReason::HumanInput);
-        inject_events(&mut rt, vec![InjectEvent::AdvanceMs { ms: 90 }])?;
+        inject_events(&mut rt, vec![InjectEvent::AdvanceMs { ms: t_vanish }])?;
         let exit_res = capture_to(&mut rt, &format!("446_{slug}_exit_vanish_poof.png"))?;
         assert_eq!(exit_res.width, DEFAULT_CAPTURE_WIDTH);
         if full_storyboard {
-            inject_events(&mut rt, vec![InjectEvent::AdvanceMs { ms: 155 }])?;
+            inject_events(
+                &mut rt,
+                vec![InjectEvent::AdvanceMs {
+                    ms: t_reappear.saturating_sub(t_vanish),
+                }],
+            )?;
             let exit_reappear_res =
                 capture_to(&mut rt, &format!("446_{slug}_exit_reappear_poof.png"))?;
             assert_eq!(exit_reappear_res.width, DEFAULT_CAPTURE_WIDTH);
