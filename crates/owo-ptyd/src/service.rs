@@ -762,6 +762,8 @@ struct ForwardedServiceCallParams {
     action: String,
     #[serde(default)]
     arguments: Map<String, Value>,
+    #[serde(default)]
+    approval_token: Option<String>,
 }
 
 fn schema_obj(val: Value) -> Map<String, Value> {
@@ -2264,6 +2266,24 @@ impl PtydService {
         action: &str,
         arguments: Map<String, Value>,
     ) -> Result<Map<String, Value>, PtydError> {
+        self.dispatch_action_with_approval(action, arguments, None)
+    }
+
+    /// Dispatches a `service.call` action against this [`PtydService`] with an optional Pillar 5
+    /// single-use `approval_token` forwarded from `owod`.
+    pub fn dispatch_action_with_approval(
+        &mut self,
+        action: &str,
+        arguments: Map<String, Value>,
+        approval_token: Option<&str>,
+    ) -> Result<Map<String, Value>, PtydError> {
+        if let Some(token) = approval_token {
+            if !owo_ctl::is_valid_approval_id(token) {
+                return Err(PtydError::InvalidParams(
+                    "invalid approval_token: expected apr_<16..64 lowercase hex>".into(),
+                ));
+            }
+        }
         let _metric = owo_ctl::metrics::span("ptyd", "ptyd.action").with_field("action", action);
         let val = Value::Object(arguments);
         match action {
@@ -3301,7 +3321,11 @@ fn handle_service_call(
         && matches!(call.arguments.get("op").and_then(Value::as_str), Some("upsert" | "remove"));
     let action_name = call.action.clone();
     let outcome = match service.lock() {
-        Ok(mut guard) => guard.dispatch_action(&call.action, call.arguments),
+        Ok(mut guard) => guard.dispatch_action_with_approval(
+            &call.action,
+            call.arguments,
+            call.approval_token.as_deref(),
+        ),
         Err(_) => Err(PtydError::LockPoisoned),
     };
     match outcome {
@@ -3506,6 +3530,62 @@ mod set_cwd_tests {
             svc.session_view("local-1")?.session.cwd.as_deref(),
             Some(dir_b_str.as_str())
         );
+
+        let _ = fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[test]
+    fn handle_service_call_plumbs_and_validates_approval_token(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let root = std::env::temp_dir().join(format!("owo-ptyd-apr475-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root)?;
+        let svc = Arc::new(Mutex::new(PtydService::open(PtydConfig::in_dir(
+            &root.join("ptyd"),
+        ))?));
+
+        // 1. Valid approval_token arrives intact inside dispatch_action_with_approval.
+        let mut ok_params = Map::new();
+        ok_params.insert("service_id".into(), Value::String(SERVICE_ID.to_owned()));
+        ok_params.insert("action".into(), Value::String("session_list".to_owned()));
+        ok_params.insert("arguments".into(), Value::Object(Map::new()));
+        ok_params.insert(
+            "approval_token".into(),
+            Value::String("apr_0123456789abcdef".to_owned()),
+        );
+        let (env, _) = handle_service_call(1, ok_params, &svc);
+        assert!(matches!(env, Envelope::ResOk { id: 1, .. }));
+
+        // 2. Malformed/bidi approval_token fails closed inside dispatch_action_with_approval
+        //    BEFORE mutating state (proving handle_service_call forwards call.approval_token).
+        let mut bad_params = Map::new();
+        bad_params.insert("service_id".into(), Value::String(SERVICE_ID.to_owned()));
+        bad_params.insert("action".into(), Value::String("folder_create".to_owned()));
+        bad_params.insert("arguments".into(), json!({ "name": "should-not-create" }));
+        bad_params.insert(
+            "approval_token".into(),
+            Value::String("apr_0123456789abcdef\u{202E}".to_owned()),
+        );
+        let (err_env, topic) = handle_service_call(2, bad_params, &svc);
+        assert!(topic.is_none());
+        assert!(matches!(
+            err_env,
+            Envelope::ResErr {
+                id: 2,
+                error: ErrorObject {
+                    code: ErrorCode::InvalidParams,
+                    ..
+                }
+            }
+        ));
+        {
+            let guard = svc.lock().map_err(|_| "lock poisoned")?;
+            assert!(
+                guard.list_folders()?.is_empty(),
+                "rejected approval_token must not mutate state"
+            );
+        }
 
         let _ = fs::remove_dir_all(&root);
         Ok(())
