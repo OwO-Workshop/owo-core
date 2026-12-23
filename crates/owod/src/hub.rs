@@ -2988,7 +2988,16 @@ impl WorkerPool {
             let worker_shared = Arc::clone(&shared);
             match thread::Builder::new()
                 .name(format!("owod-worker-{idx}"))
-                .spawn(move || run_worker_loop(&worker_shared))
+                .spawn(move || {
+                    if let Err(err) =
+                        owo_ctl::set_current_thread_qos(owo_ctl::ThreadQos::UserInitiated)
+                    {
+                        eprintln!(
+                            "owod: failed to set UserInitiated QoS on owod-worker-{idx}: {err}"
+                        );
+                    }
+                    run_worker_loop(&worker_shared);
+                })
             {
                 Ok(handle) => handles.push(handle),
                 Err(err) => {
@@ -3450,6 +3459,11 @@ impl HubServer {
         let reactor_thread = thread::Builder::new()
             .name("owod-reactor".to_owned())
             .spawn(move || {
+                if let Err(err) =
+                    owo_ctl::set_current_thread_qos(owo_ctl::ThreadQos::UserInteractive)
+                {
+                    eprintln!("owod: failed to set UserInteractive QoS on owod-reactor: {err}");
+                }
                 let mut runtime = ReactorRuntime {
                     listener,
                     reactor,

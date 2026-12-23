@@ -142,6 +142,43 @@ impl Default for KeepAlivePolicy {
     }
 }
 
+/// Parsed macOS `launchd` `ProcessType` scheduling hint (`launch.process_type`).
+///
+/// Defaults to [`ProcessType::Background`] when omitted from a component manifest.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ProcessType {
+    Interactive,
+    Standard,
+    Adaptive,
+    #[default]
+    Background,
+}
+
+impl ProcessType {
+    /// Parses a strict `launch.process_type` string (case-sensitive, fail-closed).
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "Interactive" => Some(Self::Interactive),
+            "Standard" => Some(Self::Standard),
+            "Adaptive" => Some(Self::Adaptive),
+            "Background" => Some(Self::Background),
+            _ => None,
+        }
+    }
+
+    /// Returns the canonical macOS `launchd` plist string for this `ProcessType`.
+    #[must_use]
+    pub const fn as_plist_str(self) -> &'static str {
+        match self {
+            Self::Interactive => "Interactive",
+            Self::Standard => "Standard",
+            Self::Adaptive => "Adaptive",
+            Self::Background => "Background",
+        }
+    }
+}
+
 /// Validated `owo-component.json` v2 manifest subset needed for doctor, rollback, backup,
 /// and declarative LaunchAgent bootstrap.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -160,6 +197,7 @@ pub struct ComponentManifest {
     pub launch_keep_alive: KeepAlivePolicy,
     pub launch_run_at_load: bool,
     pub launch_on_demand: bool,
+    pub launch_process_type: ProcessType,
     pub launch_associated_bundle_identifiers: Vec<String>,
     pub bundle_name: Option<String>,
     pub sqlite_dbs: Vec<ComponentSqliteDbSpec>,
@@ -4091,6 +4129,21 @@ fn load_component_manifest(
         .get("on_demand")
         .and_then(Value::as_bool)
         .unwrap_or(false);
+    let launch_process_type = match launch_obj.get("process_type") {
+        None => ProcessType::Background,
+        Some(Value::String(s)) => ProcessType::parse(s).ok_or_else(|| {
+            RpcError::InvalidArgument(format!(
+                "component manifest '{}' has invalid launch.process_type '{s}' (expected Interactive, Standard, Adaptive, or Background)",
+                path.display()
+            ))
+        })?,
+        Some(_) => {
+            return Err(RpcError::InvalidArgument(format!(
+                "component manifest '{}' field 'launch.process_type' must be a string",
+                path.display()
+            )));
+        }
+    };
     let mut launch_associated_bundle_identifiers = Vec::new();
     if let Some(assoc_val) = launch_obj.get("associated_bundle_identifiers") {
         let Some(arr) = assoc_val.as_array() else {
@@ -4155,6 +4208,7 @@ fn load_component_manifest(
         launch_keep_alive,
         launch_run_at_load,
         launch_on_demand,
+        launch_process_type,
         launch_associated_bundle_identifiers,
         bundle_name,
         sqlite_dbs,
@@ -5989,6 +6043,7 @@ mod tests {
             launch_keep_alive: KeepAlivePolicy::default(),
             launch_run_at_load: false,
             launch_on_demand: false,
+            launch_process_type: ProcessType::default(),
             launch_associated_bundle_identifiers: Vec::new(),
             bundle_name: None,
             sqlite_dbs: Vec::new(),

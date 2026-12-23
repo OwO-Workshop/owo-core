@@ -481,7 +481,7 @@ pub fn render_owod_plist(env: &DaemonEnv) -> Result<String, RpcError> {
   <key>RunAtLoad</key>
   <false/>
   <key>ProcessType</key>
-  <string>Background</string>
+  <string>Standard</string>
 </dict>
 </plist>
 "#
@@ -590,6 +590,7 @@ pub fn render_component_plist(
     } else {
         ""
     };
+    let process_type = manifest.launch_process_type.as_plist_str();
 
     Ok(format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -609,7 +610,7 @@ pub fn render_component_plist(
   <key>RunAtLoad</key>
   {run_at_load}
 {abandon_process_group_xml}  <key>ProcessType</key>
-  <string>Background</string>
+  <string>{process_type}</string>
 </dict>
 </plist>
 "#
@@ -1402,6 +1403,16 @@ fn plist_drift_reasons(
         if !raw.contains("<key>SockPathName</key>") || !raw.contains(&sock_str) {
             reasons.push("Sockets.owod.SockPathName drifted".to_owned());
         }
+    }
+    let expected_process_type =
+        crate::doctor_backup::extract_plist_string_key(canonical_xml, "ProcessType");
+    let cur_process_type = crate::doctor_backup::extract_plist_string_key(raw, "ProcessType");
+    if cur_process_type != expected_process_type {
+        reasons.push(format!(
+            "ProcessType drifted (found {}, expected {})",
+            cur_process_type.as_deref().unwrap_or("missing"),
+            expected_process_type.as_deref().unwrap_or("missing")
+        ));
     }
     (reasons, bin_changed)
 }

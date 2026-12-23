@@ -3852,6 +3852,9 @@ impl PtydDaemon {
         let worker = thread::Builder::new()
             .name("owo-ptyd-host".to_owned())
             .spawn(move || {
+                if let Err(err) = owo_ctl::set_current_thread_qos(owo_ctl::ThreadQos::UserInteractive) {
+                    eprintln!("owo-ptyd: failed to set UserInteractive QoS on owo-ptyd-host: {err}");
+                }
                 daemon_reconnect_loop(ctx);
             })
             .map_err(|source| PtydError::Io {

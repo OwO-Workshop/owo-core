@@ -975,10 +975,17 @@ impl LivePtySession {
             .stderr(Stdio::null());
 
         let slave_raw = slave_fd.as_raw_fd();
-        // SAFETY: `pre_exec` executes only async-signal-safe POSIX syscalls (`signal`, `setsid`,
-        // `ioctl`, `dup2`, `fcntl`, `close`) between `fork` and `exec`.
+        // SAFETY: `pre_exec` executes only async-signal-safe POSIX/Darwin syscalls (`setpriority`,
+        // `signal`, `setsid`, `ioctl`, `dup2`, `fcntl`, `close`) between `fork` and `exec`.
         unsafe {
             cmd.pre_exec(move || {
+                #[cfg(target_os = "macos")]
+                {
+                    // Clear any inherited Darwin background throttling (`PRIO_DARWIN_BG`) on both
+                    // process and thread so child shells, agents, and builds are P-core eligible.
+                    let _ = libc::setpriority(libc::PRIO_DARWIN_PROCESS, 0, 0);
+                    let _ = libc::setpriority(libc::PRIO_DARWIN_THREAD, 0, 0);
+                }
                 // Restore default signal dispositions so children never inherit `SIGHUP = SIG_IGN`.
                 let _ = libc::signal(libc::SIGHUP, libc::SIG_DFL);
                 let _ = libc::signal(libc::SIGINT, libc::SIG_DFL);

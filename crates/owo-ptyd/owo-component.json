@@ -13,6 +13,7 @@
     "args": ["serve"],
     "keep_alive": { "SuccessfulExit": false },
     "run_at_load": true,
+    "process_type": "Interactive",
     "associated_bundle_identifiers": ["dev.owo.mux"]
   },
   "storage": {

@@ -18,6 +18,7 @@ pub mod logging;
 pub mod metrics;
 pub mod model;
 pub mod peer;
+pub mod qos;
 pub mod reconnect;
 pub mod server;
 pub mod session_presets;
@@ -152,6 +153,7 @@ pub use peer::{
     validate_launchd_activation_peer, validate_peer_code_signing, verify_client_peer_with_policy,
     verify_peer, verify_peer_with_policy,
 };
+pub use qos::{ThreadQos, set_current_thread_qos};
 pub use reconnect::{
     BackoffConfig, DEFAULT_DRAIN_RECONNECT_MS, ProductDaemonRunner, ReconnectMachine,
     ReconnectState, RunnerExit, SessionExit, WAKE_JITTER_MAX_MS, WAKE_JITTER_MIN_MS,
