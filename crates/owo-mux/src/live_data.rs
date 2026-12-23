@@ -1775,18 +1775,18 @@ pub fn map_service_health_to_daemons_with_sampler(
 }
 
 fn auth_provider_meta(id: &str) -> (&'static str, &'static str, AuthSwitchTier) {
-    let tier = AuthSwitchTier::default_for_provider(id);
-    match id {
-        "gh" | "github" => ("GH", "GitHub CLI & SSH signing", tier),
-        "aws" => ("AWS", "AWS SSO / STS session", tier),
-        "ts" | "tailscale" => ("TS", "Tailscale mesh identity", tier),
-        "agy" | "gemini" => ("AGY", "Antigravity agent OAuth", tier),
-        "claude" => ("Claude", "Claude Code CLI session", tier),
-        "codex" => ("Codex", "OpenAI Codex CLI token", tier),
-        "kimi" => ("Kimi", "Kimi agent CLI token", tier),
-        "grok" => ("Grok", "Grok agent CLI token", tier),
-        _ => ("Auth", "Fleet auth provider", tier),
-    }
+    let (label, desc) = match id {
+        "gh" | "github" => ("GH", "GitHub CLI & SSH signing"),
+        "aws" => ("AWS", "AWS SSO / STS session"),
+        "ts" | "tailscale" => ("TS", "Tailscale mesh identity"),
+        "agy" | "gemini" => ("AGY", "Antigravity agent OAuth"),
+        "claude" => ("Claude", "Claude Code CLI session"),
+        "codex" => ("Codex", "OpenAI Codex CLI token"),
+        "kimi" => ("Kimi", "Kimi agent CLI token"),
+        "grok" => ("Grok", "Grok agent CLI token"),
+        _ => ("Auth", "Fleet auth provider"),
+    };
+    (label, desc, AuthSwitchTier::default_for_provider(id))
 }
 
 /// Normalizes fleet auth provider aliases (`gh`/`github`, `agy`/`gemini`, `ts`/`tailscale`)

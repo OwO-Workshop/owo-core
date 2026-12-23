@@ -3764,5 +3764,18 @@ fn issue_474_canonical_wire_tiers_and_legacy_tier2_resume_compat(
         .ok_or("legacy handoff missing")?;
     assert_eq!(legacy.tier, SwitchTier::Tier2Handoff);
     assert_eq!(serde_json::to_value(legacy.tier)?, json!("tier2_handoff"));
+
+    // Corrupt SQLite tier row must return AuthError::InvalidParams (not AuthError::Ctl) so
+    // AuthDaemon::run_reconnecting fails fast instead of looping as a retryable hub error.
+    let conn = rusqlite::Connection::open(&db_path)?;
+    conn.execute(
+        "UPDATE auth_handoffs SET tier = 'corrupt_tier_99' WHERE handoff_id = 'hnd_legacy_tier2'",
+        [],
+    )?;
+    drop(conn);
+    assert!(matches!(
+        svc.store().list_pending_handoffs("local"),
+        Err(AuthError::InvalidParams(_))
+    ));
     Ok(())
 }

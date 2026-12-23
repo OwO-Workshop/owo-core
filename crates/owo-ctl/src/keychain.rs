@@ -46,7 +46,158 @@ pub fn is_safe_keychain_segment(seg: &str) -> bool {
         .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b':' | b'@'))
 }
 
+/// Case-insensitive raw credential prefix markers forbidden in Keychain refs and metadata.
+const FORBIDDEN_CI_PREFIXES: &[&str] = &[
+    "ghp_",
+    "gho_",
+    "ghu_",
+    "ghs_",
+    "ghr_",
+    "github_pat_",
+    "sk-ant-",
+    "sk-proj-",
+    "sk-live-",
+    "sk-test-",
+    "sk-",
+    "xai-",
+    "tskey-",
+    "-----begin ",
+];
+
+/// Case-sensitive raw credential prefix markers (AWS access/STS keys, Google API keys, JWTs).
+const FORBIDDEN_CS_PREFIXES: &[&str] = &["AKIA", "ASIA", "AIza", "eyJ"];
+
+/// Returns `true` when `text` contains recognized raw credential material across all OwO
+/// secret classes (`ghp_`/`gho_`/`ghu_`/`ghs_`/`ghr_`, `github_pat_`, `sk-*`, `xai-`,
+/// `tskey-`, PEM blocks, `Bearer`/`Basic` auth headers, AWS `AKIA`/`ASIA`, `AIza`, JWTs,
+/// and `owo_ctl::logging::contains_raw_secret`).
+#[must_use]
+pub fn contains_raw_credential(text: &str) -> bool {
+    if contains_raw_secret(text) {
+        return true;
+    }
+    let lower = text.to_ascii_lowercase();
+    for marker in FORBIDDEN_CI_PREFIXES {
+        if contains_ci_marker(&lower, marker) {
+            return true;
+        }
+    }
+    if contains_auth_header_scheme(&lower, "bearer")
+        || contains_auth_header_scheme(&lower, "basic")
+    {
+        return true;
+    }
+    for marker in FORBIDDEN_CS_PREFIXES {
+        if contains_cs_marker(text, marker) {
+            return true;
+        }
+    }
+    false
+}
+
+fn contains_ci_marker(haystack_lower: &str, marker: &str) -> bool {
+    let mut start = 0usize;
+    while let Some(rel) = haystack_lower[start..].find(marker) {
+        let abs = start + rel;
+        let boundary_ok =
+            abs == 0 || !haystack_lower.as_bytes()[abs - 1].is_ascii_alphanumeric();
+        let after = abs + marker.len();
+        let has_payload = match marker {
+            "-----begin " => haystack_lower[after..].trim_start().len() >= 4,
+            "sk-" => {
+                haystack_lower[after..]
+                    .bytes()
+                    .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+                    .count()
+                    >= 8
+            }
+            _ => {
+                haystack_lower[after..]
+                    .bytes()
+                    .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+                    .count()
+                    >= 4
+            }
+        };
+        if boundary_ok && has_payload {
+            return true;
+        }
+        start = abs.saturating_add(1);
+    }
+    false
+}
+
+fn contains_auth_header_scheme(haystack_lower: &str, scheme: &str) -> bool {
+    let mut start = 0usize;
+    while let Some(rel) = haystack_lower[start..].find(scheme) {
+        let abs = start + rel;
+        let boundary_ok =
+            abs == 0 || !haystack_lower.as_bytes()[abs - 1].is_ascii_alphanumeric();
+        let after = abs + scheme.len();
+        let rest = &haystack_lower[after..];
+        let starts_with_ws = rest
+            .as_bytes()
+            .first()
+            .is_some_and(|b| matches!(b, b' ' | b'\t'));
+        if boundary_ok && starts_with_ws {
+            let token_len = rest
+                .trim_start_matches([' ', '\t'])
+                .bytes()
+                .take_while(|b| !b.is_ascii_whitespace())
+                .count();
+            if token_len >= 8 {
+                return true;
+            }
+        }
+        start = abs.saturating_add(1);
+    }
+    false
+}
+
+fn contains_cs_marker(haystack: &str, marker: &str) -> bool {
+    let mut start = 0usize;
+    while let Some(rel) = haystack[start..].find(marker) {
+        let abs = start + rel;
+        let boundary_ok = abs == 0 || !haystack.as_bytes()[abs - 1].is_ascii_alphanumeric();
+        let after = abs + marker.len();
+        let rest = &haystack[after..];
+        let matched = match marker {
+            "AKIA" | "ASIA" => {
+                rest.bytes()
+                    .take_while(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+                    .count()
+                    >= 16
+            }
+            "AIza" => {
+                rest.bytes()
+                    .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+                    .count()
+                    >= 20
+            }
+            "eyJ" => {
+                let seg_len = rest
+                    .bytes()
+                    .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+                    .count();
+                seg_len >= 10 && rest.as_bytes().get(seg_len) == Some(&b'.')
+            }
+            _ => false,
+        };
+        if boundary_ok && matched {
+            return true;
+        }
+        start = abs.saturating_add(1);
+    }
+    false
+}
+
 fn validate_keychain_slug(field: &str, value: &str) -> Result<(), CtlError> {
+    if contains_raw_credential(value) {
+        return Err(CtlError::stream(
+            ErrorCode::SecretRejected,
+            format!("raw credential material is forbidden in '{field}'"),
+        ));
+    }
     let bytes = value.as_bytes();
     if bytes.is_empty() || bytes.len() > 64 {
         return Err(CtlError::InvalidParams(format!(
@@ -55,7 +206,7 @@ fn validate_keychain_slug(field: &str, value: &str) -> Result<(), CtlError> {
     }
     if !bytes[0].is_ascii_alphanumeric() {
         return Err(CtlError::InvalidParams(format!(
-            "{field} '{value}' must start with an ASCII letter or digit"
+            "{field} must start with an ASCII letter or digit"
         )));
     }
     if !bytes
@@ -63,25 +214,19 @@ fn validate_keychain_slug(field: &str, value: &str) -> Result<(), CtlError> {
         .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'@' | b':'))
     {
         return Err(CtlError::InvalidParams(format!(
-            "{field} '{value}' contains forbidden characters"
+            "{field} contains forbidden characters"
         )));
-    }
-    if contains_raw_secret(value) {
-        return Err(CtlError::stream(
-            ErrorCode::SecretRejected,
-            format!("raw credential material is forbidden in '{field}'"),
-        ));
     }
     Ok(())
 }
 
-fn validate_keychain_uri(uri: &str) -> Result<(), CtlError> {
+fn validate_keychain_uri(uri: &str) -> Result<(&str, &str), CtlError> {
     if uri.bytes().any(|b| b == 0) {
         return Err(CtlError::InvalidParams(
             "keychain_ref must not contain NUL bytes".to_owned(),
         ));
     }
-    if contains_raw_secret(uri) {
+    if contains_raw_credential(uri) {
         return Err(CtlError::stream(
             ErrorCode::SecretRejected,
             "raw credential material is forbidden in keychain_ref",
@@ -107,7 +252,7 @@ fn validate_keychain_uri(uri: &str) -> Result<(), CtlError> {
         ));
     }
     validate_secret_config_write(true, &Value::String(uri.to_owned()))?;
-    Ok(())
+    Ok((svc, acct))
 }
 
 /// Pure metadata-only descriptor of the macOS Keychain item attribute dictionary constructed by
@@ -153,35 +298,34 @@ impl KeychainRef {
 
     /// Constructs and validates an explicit [`KeychainRef`].
     pub fn new(service: String, account: String) -> Result<Self, CtlError> {
+        if contains_raw_credential(&service) || contains_raw_credential(&account) {
+            return Err(CtlError::stream(
+                ErrorCode::SecretRejected,
+                "raw credential material is forbidden in keychain_ref",
+            ));
+        }
         if !is_safe_keychain_segment(&service) {
-            return Err(CtlError::InvalidParams(format!(
-                "invalid keychain service segment '{service}'"
-            )));
+            return Err(CtlError::InvalidParams(
+                "invalid keychain service segment".to_owned(),
+            ));
         }
         if !is_safe_keychain_segment(&account) {
-            return Err(CtlError::InvalidParams(format!(
-                "invalid keychain account segment '{account}'"
-            )));
+            return Err(CtlError::InvalidParams(
+                "invalid keychain account segment".to_owned(),
+            ));
         }
         let candidate = Self { service, account };
-        validate_keychain_uri(&candidate.to_uri())?;
+        let _ = validate_keychain_uri(&candidate.to_uri())?;
         Ok(candidate)
     }
 
     /// Parses a persisted `keychain://<service>/<account>` URI back into a [`KeychainRef`].
     pub fn parse_uri(uri: &str) -> Result<Self, CtlError> {
-        validate_keychain_uri(uri)?;
-        let Some(rest) = uri.strip_prefix("keychain://") else {
-            return Err(CtlError::InvalidParams(
-                "missing keychain:// prefix".to_owned(),
-            ));
-        };
-        let Some((svc, acct)) = rest.split_once('/') else {
-            return Err(CtlError::InvalidParams(
-                "keychain URI missing '/' separator".to_owned(),
-            ));
-        };
-        Self::new(svc.to_owned(), acct.to_owned())
+        let (svc, acct) = validate_keychain_uri(uri)?;
+        Ok(Self {
+            service: svc.to_owned(),
+            account: acct.to_owned(),
+        })
     }
 
     /// Formats this reference as the metadata-safe URI stored in metadata databases.
@@ -472,16 +616,17 @@ mod macos_sec_ffi {
         attrs: &KeychainItemAttributes,
         blob: &CredentialBlob,
     ) -> Result<CfOwned, CtlError> {
+        if attrs.synchronizable {
+            return Err(CtlError::Keychain {
+                context: "build_add_cf_dictionary".to_owned(),
+                details: "synchronizable Keychain items are forbidden".to_owned(),
+            });
+        }
         let service = cf_string(&attrs.service, "build_add_cf_dictionary")?;
         let account = cf_string(&attrs.account, "build_add_cf_dictionary")?;
         let value_data = cf_data(blob.as_bytes(), "build_add_cf_dictionary")?;
         // SAFETY: static `kSec*` and `kCFBoolean*` symbols are valid immutable CFType pointers.
         let (keys, values) = unsafe {
-            let sync_val = if attrs.synchronizable {
-                kCFBooleanTrue
-            } else {
-                kCFBooleanFalse
-            };
             (
                 [
                     kSecClass,
@@ -496,7 +641,7 @@ mod macos_sec_ffi {
                     service.as_ptr(),
                     account.as_ptr(),
                     kSecAttrAccessibleWhenUnlockedThisDeviceOnly,
-                    sync_val,
+                    kCFBooleanFalse,
                     value_data.as_ptr(),
                 ],
             )
@@ -508,15 +653,16 @@ mod macos_sec_ffi {
         attrs: &KeychainItemAttributes,
         context: &str,
     ) -> Result<CfOwned, CtlError> {
+        if attrs.synchronizable {
+            return Err(CtlError::Keychain {
+                context: context.to_owned(),
+                details: "synchronizable Keychain items are forbidden".to_owned(),
+            });
+        }
         let service = cf_string(&attrs.service, context)?;
         let account = cf_string(&attrs.account, context)?;
         // SAFETY: static `kSec*` and `kCFBoolean*` symbols are valid immutable CFType pointers.
         let (keys, values) = unsafe {
-            let sync_val = if attrs.synchronizable {
-                kCFBooleanTrue
-            } else {
-                kCFBooleanFalse
-            };
             (
                 [
                     kSecClass,
@@ -528,7 +674,7 @@ mod macos_sec_ffi {
                     kSecClassGenericPassword,
                     service.as_ptr(),
                     account.as_ptr(),
-                    sync_val,
+                    kCFBooleanFalse,
                 ],
             )
         };
@@ -555,15 +701,16 @@ mod macos_sec_ffi {
         return_data: bool,
         context: &str,
     ) -> Result<CfOwned, CtlError> {
+        if attrs.synchronizable {
+            return Err(CtlError::Keychain {
+                context: context.to_owned(),
+                details: "synchronizable Keychain items are forbidden".to_owned(),
+            });
+        }
         let service = cf_string(&attrs.service, context)?;
         let account = cf_string(&attrs.account, context)?;
         // SAFETY: static `kSec*` and `kCFBoolean*` symbols are valid immutable CFType pointers.
         let (keys, values) = unsafe {
-            let sync_val = if attrs.synchronizable {
-                kCFBooleanTrue
-            } else {
-                kCFBooleanFalse
-            };
             let ret_val = if return_data {
                 kCFBooleanTrue
             } else {
@@ -582,7 +729,7 @@ mod macos_sec_ffi {
                     kSecClassGenericPassword,
                     service.as_ptr(),
                     account.as_ptr(),
-                    sync_val,
+                    kCFBooleanFalse,
                     ret_val,
                     kSecMatchLimitOne,
                 ],
@@ -926,6 +1073,51 @@ mod tests {
         assert!(KeychainRef::new("svc".to_owned(), "-flag".to_owned()).is_err());
         let raw_token = format!("{}{}", ["g", "h", "p", "_"].concat(), "RawSecret1234567890");
         assert!(KeychainRef::parse_uri(&format!("keychain://svc/{raw_token}")).is_err());
+
+        // Full raw-secret corpus parity (Grok xai-, GitHub ghu_/ghs_/ghr_, AWS STS ASIA,
+        // uppercase prefixes, and whitespace-containing auth headers never echoed in errors).
+        let xai_tok = format!("{}{}", ["x", "a", "i", "-"].concat(), "GrokSecret123456");
+        let ghu_tok = format!("{}{}", ["g", "h", "u", "_"].concat(), "UserSecret123456");
+        let ghs_tok = format!("{}{}", ["g", "h", "s", "_"].concat(), "ServerSecret1234");
+        let ghr_tok = format!("{}{}", ["g", "h", "r", "_"].concat(), "RefreshSecret123");
+        let upper_ghp = format!("{}{}", ["G", "H", "P", "_"].concat(), "UpperSecret12345");
+        let asia_tok = format!("{}{}", ["A", "S", "I", "A"].concat(), "IOSFODNN7EXAMPLE");
+        for secret in [&xai_tok, &ghu_tok, &ghs_tok, &ghr_tok, &upper_ghp, &asia_tok] {
+            let uri_err = KeychainRef::parse_uri(&format!("keychain://svc/{secret}"));
+            assert_eq!(
+                uri_err.as_ref().err().map(CtlError::error_code),
+                Some(ErrorCode::SecretRejected)
+            );
+            let prof_err = KeychainRef::for_profile("local", "grok", secret);
+            assert_eq!(
+                prof_err.as_ref().err().map(CtlError::error_code),
+                Some(ErrorCode::SecretRejected)
+            );
+            let new_err = KeychainRef::new("svc".to_owned(), secret.clone());
+            assert_eq!(
+                new_err.as_ref().err().map(CtlError::error_code),
+                Some(ErrorCode::SecretRejected)
+            );
+            assert!(!new_err.err().map(|e| e.to_string()).unwrap_or_default().contains(secret.as_str()));
+        }
+
+        // Whitespace-containing secrets (Bearer / PEM) must fail with SecretRejected and never echo.
+        let bearer_tok = format!("{} SecretBearerPayload12345", ["B", "e", "a", "r", "e", "r"].concat());
+        let bearer_err = KeychainRef::new("svc".to_owned(), bearer_tok.clone());
+        assert_eq!(
+            bearer_err.as_ref().err().map(CtlError::error_code),
+            Some(ErrorCode::SecretRejected)
+        );
+        assert!(
+            !bearer_err
+                .err()
+                .map(|e| e.to_string())
+                .unwrap_or_default()
+                .contains("SecretBearerPayload12345")
+        );
+
+        // Benign lowercase `asia*` slugs must not false-positive as AWS STS ASIA keys.
+        assert!(KeychainRef::for_profile("local", "aws", "asiapacificprod1").is_ok());
         Ok(())
     }
 

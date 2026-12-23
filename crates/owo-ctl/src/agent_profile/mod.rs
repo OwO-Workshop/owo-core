@@ -74,9 +74,7 @@ impl AuthSwitchTier {
             "agy" | "antigravity" | "gemini" | "gemini-cli" | "claude" | "claude-code" => {
                 Self::Tier2Handoff
             }
-            "codex" | "codex-cli" | "kimi" | "kimi-cli" | "grok" | "grok-cli" => {
-                Self::Tier3Handoff
-            }
+            // `codex`, `kimi`, `grok`, and open/unknown providers all default to Tier 3 handoff.
             _ => Self::Tier3Handoff,
         }
     }

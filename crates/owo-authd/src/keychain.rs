@@ -5,7 +5,7 @@
 pub use owo_ctl::keychain::*;
 
 use crate::error::AuthError;
-use crate::model::{validate_concrete_host_id, validate_slug, AuthProvider};
+use crate::model::AuthProvider;
 
 /// Constructs a canonical `owo-authd` [`KeychainRef`] scoped by `(host_id, provider, profile)`.
 pub fn for_profile(
@@ -13,9 +13,7 @@ pub fn for_profile(
     provider: AuthProvider,
     profile: &str,
 ) -> Result<KeychainRef, AuthError> {
-    let host = validate_concrete_host_id(Some(host_id))?;
-    validate_slug("profile", profile)?;
-    Ok(KeychainRef::for_profile(&host, provider, profile)?)
+    Ok(KeychainRef::for_profile(host_id, provider, profile)?)
 }
 
 #[cfg(test)]
