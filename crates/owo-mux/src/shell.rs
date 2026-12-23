@@ -4203,11 +4203,6 @@ impl BoringShell {
         self.settings.set_mac_permissions(perms, guide);
     }
 
-    /// Queues a [`MonitorAction`] for dispatch through `owod` (`runtime_bridge.rs`).
-    pub fn push_monitor_action(&mut self, action: MonitorAction) {
-        self.pending_monitor_actions.push(action);
-    }
-
     /// Detaches the live PTY stream for `session_id` (preserving scrollback) after `stream.close`.
     pub fn detach_pty_stream(&mut self, session_id: &str) {
         if self.left_rail.active_session_id() == session_id {
@@ -15978,8 +15973,6 @@ impl BoringShell {
             "monitor_perm_guide_close" | "settings_perm_guide_close" => {
                 self.monitor_wire.snapshot_mut().active_permission_guide = None;
                 self.sync_system_health_surfaces();
-                self.pending_monitor_actions
-                    .push(MonitorAction::DismissPermissionGuide);
                 format!("click:{target_id}")
             }
             "settings_open_monitor" => {
@@ -16215,21 +16208,27 @@ impl BoringShell {
     }
 
     fn apply_prefixed_click(&mut self, other: &str, count: u8, now_ms: u64) -> String {
-        if let Some(service_id) = other.strip_prefix("monitor_restart_") {
-            if !service_id.is_empty() && service_id != "owod" {
-                let online = self
-                    .monitor_wire
-                    .snapshot()
-                    .daemons
-                    .iter()
-                    .find(|d| d.service_id == service_id)
-                    .is_some_and(|d| d.online);
-                self.pending_monitor_actions
-                    .push(MonitorAction::RestartService {
-                        service_id: service_id.to_owned(),
-                        online,
-                    });
-                return format!("click:monitor_restart:{service_id}");
+        for prefix in [
+            "monitor_restart_",
+            "monitor_perm_restart_",
+            "settings_perm_restart_",
+        ] {
+            if let Some(service_id) = other.strip_prefix(prefix) {
+                if !service_id.is_empty() && service_id != "owod" {
+                    let online = self
+                        .monitor_wire
+                        .snapshot()
+                        .daemons
+                        .iter()
+                        .find(|d| d.service_id == service_id)
+                        .is_some_and(|d| d.online);
+                    self.pending_monitor_actions
+                        .push(MonitorAction::RestartService {
+                            service_id: service_id.to_owned(),
+                            online,
+                        });
+                    return format!("click:monitor_restart:{service_id}");
+                }
             }
         }
         for (prefix, mode, tag) in [
@@ -16250,9 +16249,10 @@ impl BoringShell {
                 }
             }
         }
-        for (prefix, tag) in [
-            ("monitor_perm_guide_", "monitor_perm_guide"),
-            ("settings_perm_guide_", "settings_perm_guide"),
+        for (prefix, auto_open, tag) in [
+            ("monitor_perm_guide_only_", false, "monitor_perm_guide_only"),
+            ("monitor_perm_guide_", true, "monitor_perm_guide"),
+            ("settings_perm_guide_", true, "settings_perm_guide"),
         ] {
             if let Some(rest) = other.strip_prefix(prefix) {
                 if let Some((bundle_id, perm)) = rest.split_once(':') {
@@ -16261,7 +16261,7 @@ impl BoringShell {
                             .push(MonitorAction::OpenPermissionGuide {
                                 bundle_id: bundle_id.to_owned(),
                                 permission: perm.to_owned(),
-                                open_settings: true,
+                                open_settings: auto_open && perm != "code_signing",
                             });
                         return format!("click:{tag}:{bundle_id}:{perm}");
                     }
@@ -16269,6 +16269,8 @@ impl BoringShell {
             }
         }
         for (prefix, tag) in [
+            ("monitor_perm_unlock_banner_", "monitor_perm_unlock_banner"),
+            ("settings_perm_unlock_banner_", "settings_perm_unlock_banner"),
             ("monitor_perm_unlock_", "monitor_perm_unlock"),
             ("settings_perm_unlock_", "settings_perm_unlock"),
         ] {

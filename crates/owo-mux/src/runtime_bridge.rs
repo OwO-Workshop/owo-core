@@ -47,20 +47,21 @@ use crate::headless::{
 use crate::left_rail::{SessionLinkState, SessionStatus};
 use crate::live_data::{
     artifact_entry_from_ref, build_dr_blocked_unlock_guide, build_fallback_folder_unlock_guide,
-    current_unix_ms, extract_artifact_refs, extract_installed_commits, is_placeholder_cwd,
-    map_auth_list_to_providers, map_ptyd_folders, map_ptyd_sessions,
-    map_service_health_to_daemons_with_sampler, map_speak_dictations, merge_artifacts,
-    merge_auth_providers, merge_permission_health_rows, parse_auth_permissions_local,
-    parse_perm_guide_response, parse_permissions_state_entry, parse_ptyd_link_state,
-    probe_mux_tcc_permissions, probe_process_cwd, reconcile_daemon_versions,
-    resolve_workspace_root, sample_cpu_cores, sample_memory, sample_volumes,
-    unstable_dr_offenders_in_audit, validate_system_settings_url, workspace_name_from_cwd,
-    ComponentHealthMeta, DaemonProcessSampler, IssuesRefresh, LiveDataPoller, LiveDataUpdate,
-    MetricsProbe, SessionPollTarget, DEFAULT_ARTIFACTS_DIR, DEFAULT_MAX_ARTIFACTS,
+    build_perm_guide_error_state, current_unix_ms, extract_artifact_refs,
+    extract_installed_commits, is_placeholder_cwd, map_auth_list_to_providers, map_ptyd_folders,
+    map_ptyd_sessions, map_service_health_to_daemons_with_sampler, map_speak_dictations,
+    merge_artifacts, merge_auth_providers, merge_permission_health_rows,
+    parse_auth_permissions_local, parse_perm_guide_response, parse_permissions_state_entry,
+    parse_ptyd_link_state, probe_mux_tcc_permissions, probe_process_cwd,
+    reconcile_daemon_versions, reconcile_mux_tcc_revocations, resolve_workspace_root,
+    sample_cpu_cores, sample_memory, sample_volumes, validate_system_settings_url,
+    verify_unlock_dr_audit, workspace_name_from_cwd, ComponentHealthMeta, DaemonProcessSampler,
+    IssuesRefresh, LiveDataPoller, LiveDataUpdate, MetricsProbe, SessionPollTarget,
+    DEFAULT_ARTIFACTS_DIR, DEFAULT_MAX_ARTIFACTS,
 };
 use crate::monitor_wire::{
-    canonical_bundle_id_for_service, MonitorAction, MuxTccProbeEntry, PermissionGuideState,
-    PermissionHealthRow,
+    canonical_bundle_id_for_service, service_id_for_bundle, MonitorAction, MuxTccProbeEntry,
+    PermissionGuideState, PermissionHealthRow,
 };
 use crate::mux_skin::{MuxSkin, MuxSkinSpec};
 use crate::palette::{PaletteRegistry, DEFAULT_BORING_PALETTE, DEFAULT_FUN_BIOME};
@@ -3426,35 +3427,33 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         self.mux_tcc_probe_override = Some(entries);
     }
 
-    /// Returns the Mux TCC entries to self-report via `auth.perm_report`.
+    /// Returns the Mux TCC entries to self-report via `auth.perm_report`, including revocations
+    /// when a previously granted optional preflight permission is no longer granted.
     #[must_use]
     pub fn mux_tcc_report_entries(&self) -> Vec<MuxTccProbeEntry> {
-        self.mux_tcc_probe_override
-            .clone()
-            .unwrap_or_else(probe_mux_tcc_permissions)
+        if let Some(ref entries) = self.mux_tcc_probe_override {
+            return entries.clone();
+        }
+        reconcile_mux_tcc_revocations(probe_mux_tcc_permissions(), &self.auth_permissions_local)
     }
 
-    /// Validates `raw_url` strictly (`x-apple.systempreferences:` only) and opens it via the
-    /// configured [`LinkOpener`] or `/usr/bin/open`.
+    /// Clones the configured injectable System Settings URL opener (if any) so callers can invoke
+    /// [`open_validated_settings_url_with`] after releasing `runtime.lock()`.
+    #[must_use]
+    pub fn permission_url_opener(&self) -> Option<LinkOpener> {
+        self.permission_url_opener.clone()
+    }
+
+    /// Validates `raw_url` strictly (`x-apple.systempreferences:com.apple.*` only), enforces
+    /// `OWO_APP_LAUNCH=forbid`, and opens it via the configured [`LinkOpener`] or `/usr/bin/open`.
     pub fn open_validated_settings_url(&self, raw_url: &str) -> Result<String, String> {
-        let valid = validate_system_settings_url(raw_url).map_err(str::to_owned)?;
-        if let Some(ref opener) = self.permission_url_opener {
-            opener(valid).map_err(|err| format!("System Settings opener failed: {err}"))?;
-            return Ok(valid.to_owned());
-        }
-        std::process::Command::new("/usr/bin/open")
-            .arg(valid)
-            .spawn()
-            .map_err(|err| format!("failed to launch /usr/bin/open: {err}"))?;
-        Ok(valid.to_owned())
+        open_validated_settings_url_with(self.permission_url_opener.as_ref(), raw_url)
     }
 
     /// Applies an `auth:permissions.local` / `auth.perm_list` / `auth.perm_audit` payload into
     /// the unified permissions projection and refreshes `⌘M` + Settings surfaces.
     pub fn apply_auth_permissions_payload(&mut self, payload: &Map<String, Value>) {
-        let rows = parse_auth_permissions_local(payload);
-        self.auth_permissions_local = rows;
-        self.reconcile_active_permission_guide();
+        self.auth_permissions_local = parse_auth_permissions_local(payload);
         self.refresh_monitor_health_and_surfaces();
     }
 
@@ -3468,7 +3467,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         self.shell.sync_system_health_surfaces();
     }
 
-    fn reconcile_active_permission_guide(&mut self) {
+    fn reconcile_active_permission_guide(&mut self, merged: &[PermissionHealthRow]) {
         let Some(mut guide) = self
             .shell
             .monitor_wire()
@@ -3478,16 +3477,56 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         else {
             return;
         };
-        if let Some(row) = self
-            .auth_permissions_local
-            .iter()
-            .find(|r| r.bundle_id == guide.bundle_id && r.id == guide.permission)
-        {
+        let target_canon =
+            canonical_bundle_id_for_service(&service_id_for_bundle(&guide.bundle_id));
+        let matching_row = merged.iter().find(|r| {
+            r.id == guide.permission
+                && (r.bundle_id == guide.bundle_id
+                    || canonical_bundle_id_for_service(&service_id_for_bundle(&r.bundle_id))
+                        == target_canon)
+        });
+        if let Some(row) = matching_row {
             guide.current_status = row.status.clone();
             if row.dr_stable.is_some() {
                 guide.dr_stable = row.dr_stable;
             }
-            if row.status == "granted" && !row.is_latched_folder() {
+        }
+        // Reconcile DR-blocked unlock guides once `Re-Audit DR` confirms stable signatures for
+        // the target bundle and zero unstable bare daemons remain.
+        if guide.dr_blocked {
+            let target_dr_stable = merged.iter().any(|r| {
+                r.dr_stable == Some(true)
+                    && (r.bundle_id == guide.bundle_id
+                        || canonical_bundle_id_for_service(&service_id_for_bundle(&r.bundle_id))
+                            == target_canon)
+            });
+            let any_unstable = merged.iter().any(|r| {
+                r.has_unstable_dr()
+                    && (r.is_bare_daemon
+                        || r.bundle_id == guide.bundle_id
+                        || canonical_bundle_id_for_service(&service_id_for_bundle(&r.bundle_id))
+                            == target_canon)
+            });
+            if target_dr_stable && !any_unstable {
+                if let Some(ref folder) = guide.unlock_folder {
+                    guide = build_fallback_folder_unlock_guide(
+                        &guide.bundle_id,
+                        &guide.permission,
+                        folder,
+                        Some(
+                            "Code signing DR verified — open System Settings to enable folder access."
+                                .to_owned(),
+                        ),
+                    );
+                } else {
+                    guide.dr_blocked = false;
+                    guide.dr_stable = Some(true);
+                    guide.status_note = Some("Code signing DR verified.".to_owned());
+                }
+            }
+        }
+        if let Some(row) = matching_row {
+            if row.status == "granted" && !row.is_latched_folder() && !row.has_unstable_dr() {
                 guide.dr_blocked = false;
                 if let Some(ref folder) = guide.unlock_folder {
                     guide.status_note = Some(format!(
@@ -3511,6 +3550,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             .flat_map(|rows| rows.iter().cloned())
             .collect();
         let perms = merge_permission_health_rows(&self.auth_permissions_local, &service_rows);
+        self.reconcile_active_permission_guide(&perms);
         {
             let snap = self.shell.monitor_wire_mut().snapshot_mut();
             let commits = snap.installed_commits.clone();
@@ -4774,7 +4814,6 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                     self.auth_permissions_local.clear();
                 } else if let Some(obj) = payload {
                     self.auth_permissions_local = parse_auth_permissions_local(obj);
-                    self.reconcile_active_permission_guide();
                 }
                 self.refresh_monitor_health_and_surfaces();
             } else if key == "permissions" || key.ends_with(":permissions") {
@@ -7306,6 +7345,91 @@ fn request_pty_session_create<W: io::Write>(
     )
 }
 
+/// Validates `raw_url` strictly (`x-apple.systempreferences:com.apple.*` only), honors
+/// `OWO_APP_LAUNCH=forbid` for hermetic CI, and opens it via `opener` or `/usr/bin/open --`.
+/// Must be called without holding `runtime.lock()`.
+pub fn open_validated_settings_url_with(
+    opener: Option<&LinkOpener>,
+    raw_url: &str,
+) -> Result<String, String> {
+    let valid = validate_system_settings_url(raw_url).map_err(str::to_owned)?;
+    if let Some(cb) = opener {
+        cb(valid).map_err(|err| format!("System Settings opener failed: {err}"))?;
+        return Ok(valid.to_owned());
+    }
+    if std::env::var("OWO_APP_LAUNCH").ok().as_deref() == Some("forbid") {
+        return Err("System Settings launch blocked by OWO_APP_LAUNCH=forbid".to_owned());
+    }
+    let status = std::process::Command::new("/usr/bin/open")
+        .arg("--")
+        .arg(valid)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map_err(|err| format!("failed to launch /usr/bin/open: {err}"))?;
+    if !status.success() {
+        return Err(format!("/usr/bin/open exited with status {status}"));
+    }
+    Ok(valid.to_owned())
+}
+
+fn send_auth_perm_call<W: io::Write>(
+    stream: &mut W,
+    next_req_id: &mut u64,
+    pending: &mut HashMap<u64, InFlightMuxReq>,
+    max_frame_bytes: usize,
+    action: &str,
+    arguments: Value,
+    kind: PendingMuxReq,
+) -> Result<(), CtlError> {
+    let timeout_ms: u64 = if action == "perm_audit" {
+        15_000
+    } else {
+        10_000
+    };
+    let mut params = Map::new();
+    params.insert("service_id".into(), Value::String("auth".into()));
+    params.insert("action".into(), Value::String(action.to_owned()));
+    params.insert("arguments".into(), arguments);
+    params.insert("timeout_ms".into(), Value::from(timeout_ms));
+    send_req(
+        stream,
+        next_req_id,
+        pending,
+        max_frame_bytes,
+        "service.call",
+        params,
+        kind,
+    )
+}
+
+fn send_mux_perm_report<W: io::Write>(
+    stream: &mut W,
+    next_req_id: &mut u64,
+    pending: &mut HashMap<u64, InFlightMuxReq>,
+    max_frame_bytes: usize,
+    entries: Vec<MuxTccProbeEntry>,
+) -> Result<(), CtlError> {
+    let perms_json: Vec<Value> = entries
+        .into_iter()
+        .map(|e| json!({ "permission": e.permission, "status": e.status }))
+        .collect();
+    send_auth_perm_call(
+        stream,
+        next_req_id,
+        pending,
+        max_frame_bytes,
+        "perm_report",
+        json!({
+            "host_id": "local",
+            "bundle_id": "dev.owo.mux",
+            "permissions": perms_json,
+        }),
+        PendingMuxReq::AuthPermReport,
+    )
+}
+
 fn request_plugin_launch<W: io::Write>(
     stream: &mut W,
     next_req_id: &mut u64,
@@ -8319,6 +8443,8 @@ fn run_owod_mux_connected_session<T: MuxRenderTarget, C: Clock, B: AudioOutputBa
         let mut guard = runtime
             .lock()
             .map_err(|_| RenderError::CommandExecution("mux runtime lock poisoned".into()))?;
+        guard.permissions_by_service.clear();
+        guard.auth_permissions_local.clear();
         for entry in entries {
             if let Some(obj) = entry.as_object() {
                 let svc_id = obj.get("service_id").and_then(Value::as_str);
@@ -8958,32 +9084,26 @@ fn run_owod_mux_connected_session<T: MuxRenderTarget, C: Clock, B: AudioOutputBa
                     }
                     if mode == "open_settings" && auth_online {
                         let bundle_id = canonical_bundle_id_for_service(&service_id);
-                        let mut gparams = Map::new();
-                        gparams.insert("service_id".into(), Value::String("auth".into()));
-                        gparams.insert("action".into(), Value::String("perm_guide".into()));
-                        gparams.insert(
-                            "arguments".into(),
+                        if let Err(err) = send_auth_perm_call(
+                            &mut stream,
+                            &mut next_req_id,
+                            &mut pending,
+                            max_frame_bytes,
+                            "perm_guide",
                             json!({
                                 "host_id": "local",
                                 "bundle_id": bundle_id,
                                 "permission": permission,
                             }),
-                        );
-                        gparams.insert("timeout_ms".into(), Value::from(10_000_u64));
-                        let _ = send_req(
-                            &mut stream,
-                            &mut next_req_id,
-                            &mut pending,
-                            max_frame_bytes,
-                            "service.call",
-                            gparams,
                             PendingMuxReq::AuthPermGuide {
                                 bundle_id,
                                 permission,
                                 open_settings: false,
                                 unlock_folder: None,
                             },
-                        );
+                        ) {
+                            eprintln!("owo-mux auth.perm_guide dispatch failed: {err}");
+                        }
                     }
                 }
                 MonitorAction::RefreshPermissions => {
@@ -8993,69 +9113,35 @@ fn run_owod_mux_connected_session<T: MuxRenderTarget, C: Clock, B: AudioOutputBa
                         .map(|g| g.mux_tcc_report_entries())
                         .unwrap_or_default();
                     if !report_entries.is_empty() {
-                        let perms_json: Vec<Value> = report_entries
-                            .into_iter()
-                            .map(|e| {
-                                json!({
-                                    "permission": e.permission,
-                                    "status": e.status,
-                                })
-                            })
-                            .collect();
-                        let mut rparams = Map::new();
-                        rparams.insert("service_id".into(), Value::String("auth".into()));
-                        rparams.insert("action".into(), Value::String("perm_report".into()));
-                        rparams.insert(
-                            "arguments".into(),
-                            json!({
-                                "host_id": "local",
-                                "bundle_id": "dev.owo.mux",
-                                "permissions": perms_json,
-                            }),
-                        );
-                        rparams.insert("timeout_ms".into(), Value::from(10_000_u64));
-                        if let Err(err) = send_req(
+                        if let Err(err) = send_mux_perm_report(
                             &mut stream,
                             &mut next_req_id,
                             &mut pending,
                             max_frame_bytes,
-                            "service.call",
-                            rparams,
-                            PendingMuxReq::AuthPermReport,
+                            report_entries,
                         ) {
                             eprintln!("owo-mux auth.perm_report dispatch failed: {err}");
                         }
-                    }
-                    let mut lparams = Map::new();
-                    lparams.insert("service_id".into(), Value::String("auth".into()));
-                    lparams.insert("action".into(), Value::String("perm_list".into()));
-                    lparams.insert("arguments".into(), json!({ "host_id": "local" }));
-                    lparams.insert("timeout_ms".into(), Value::from(10_000_u64));
-                    if let Err(err) = send_req(
+                    } else if let Err(err) = send_auth_perm_call(
                         &mut stream,
                         &mut next_req_id,
                         &mut pending,
                         max_frame_bytes,
-                        "service.call",
-                        lparams,
+                        "perm_list",
+                        json!({ "host_id": "local" }),
                         PendingMuxReq::AuthPermList,
                     ) {
                         eprintln!("owo-mux auth.perm_list dispatch failed: {err}");
                     }
                 }
                 MonitorAction::AuditPermissions => {
-                    let mut aparams = Map::new();
-                    aparams.insert("service_id".into(), Value::String("auth".into()));
-                    aparams.insert("action".into(), Value::String("perm_audit".into()));
-                    aparams.insert("arguments".into(), json!({ "host_id": "local" }));
-                    aparams.insert("timeout_ms".into(), Value::from(15_000_u64));
-                    if let Err(err) = send_req(
+                    if let Err(err) = send_auth_perm_call(
                         &mut stream,
                         &mut next_req_id,
                         &mut pending,
                         max_frame_bytes,
-                        "service.call",
-                        aparams,
+                        "perm_audit",
+                        json!({ "host_id": "local" }),
                         PendingMuxReq::AuthPermAudit,
                     ) {
                         eprintln!("owo-mux auth.perm_audit dispatch failed: {err}");
@@ -9066,25 +9152,17 @@ fn run_owod_mux_connected_session<T: MuxRenderTarget, C: Clock, B: AudioOutputBa
                     permission,
                     open_settings,
                 } => {
-                    let mut gparams = Map::new();
-                    gparams.insert("service_id".into(), Value::String("auth".into()));
-                    gparams.insert("action".into(), Value::String("perm_guide".into()));
-                    gparams.insert(
-                        "arguments".into(),
+                    if let Err(err) = send_auth_perm_call(
+                        &mut stream,
+                        &mut next_req_id,
+                        &mut pending,
+                        max_frame_bytes,
+                        "perm_guide",
                         json!({
                             "host_id": "local",
                             "bundle_id": bundle_id,
                             "permission": permission,
                         }),
-                    );
-                    gparams.insert("timeout_ms".into(), Value::from(10_000_u64));
-                    if let Err(err) = send_req(
-                        &mut stream,
-                        &mut next_req_id,
-                        &mut pending,
-                        max_frame_bytes,
-                        "service.call",
-                        gparams,
                         PendingMuxReq::AuthPermGuide {
                             bundle_id,
                             permission,
@@ -9117,6 +9195,8 @@ fn run_owod_mux_connected_session<T: MuxRenderTarget, C: Clock, B: AudioOutputBa
                                         && (r.bundle_id == bundle_id || r.is_bare_daemon)
                                 })
                                 .map(|r| r.app_name.clone())
+                                .collect::<std::collections::BTreeSet<_>>()
+                                .into_iter()
                                 .collect()
                         })
                         .unwrap_or_default();
@@ -9131,95 +9211,55 @@ fn run_owod_mux_connected_session<T: MuxRenderTarget, C: Clock, B: AudioOutputBa
                             guard.set_active_permission_guide(Some(blocked));
                             guard.notify_host_wake();
                         }
-                    } else {
-                        let mut aparams = Map::new();
-                        aparams.insert("service_id".into(), Value::String("auth".into()));
-                        aparams.insert("action".into(), Value::String("perm_audit".into()));
-                        aparams.insert("arguments".into(), json!({ "host_id": "local" }));
-                        aparams.insert("timeout_ms".into(), Value::from(15_000_u64));
-                        if let Err(err) = send_req(
-                            &mut stream,
-                            &mut next_req_id,
-                            &mut pending,
-                            max_frame_bytes,
-                            "service.call",
-                            aparams,
-                            PendingMuxReq::AuthPermAuditForUnlock {
-                                bundle_id,
-                                permission,
-                                folder_label,
-                            },
-                        ) {
-                            eprintln!("owo-mux auth.perm_audit (unlock) dispatch failed: {err}");
+                    } else if let Err(err) = send_auth_perm_call(
+                        &mut stream,
+                        &mut next_req_id,
+                        &mut pending,
+                        max_frame_bytes,
+                        "perm_audit",
+                        json!({ "host_id": "local" }),
+                        PendingMuxReq::AuthPermAuditForUnlock {
+                            bundle_id: bundle_id.clone(),
+                            permission: permission.clone(),
+                            folder_label: folder_label.clone(),
+                        },
+                    ) {
+                        eprintln!("owo-mux auth.perm_audit (unlock) dispatch failed: {err}");
+                        if let Ok(mut guard) = runtime.lock() {
+                            let blocked = build_dr_blocked_unlock_guide(
+                                &bundle_id,
+                                &permission,
+                                &folder_label,
+                                &[format!("DR audit dispatch failed: {err}")],
+                            );
+                            guard.set_active_permission_guide(Some(blocked));
+                            guard.notify_host_wake();
                         }
                     }
                 }
                 MonitorAction::OpenGuideSettingsUrl => {
-                    if let Ok(mut guard) = runtime.lock() {
-                        if let Some(mut guide) = guard
+                    let pending_open = runtime.lock().ok().and_then(|guard| {
+                        let guide = guard
                             .shell
                             .monitor_wire()
                             .snapshot()
                             .active_permission_guide
-                            .clone()
-                        {
-                            if !guide.dr_blocked {
-                                match guard.open_validated_settings_url(&guide.settings_url) {
-                                    Ok(_) => {
-                                        guide.status_note = Some(format!(
-                                            "Opened System Settings -> {}",
-                                            guide.settings_pane
-                                        ));
-                                    }
-                                    Err(err) => {
-                                        guide.status_note = Some(err);
-                                    }
-                                }
-                                guard.set_active_permission_guide(Some(guide));
-                                guard.notify_host_wake();
-                            }
+                            .clone()?;
+                        if guide.dr_blocked {
+                            return None;
                         }
-                    }
-                }
-                MonitorAction::DismissPermissionGuide => {
-                    if let Ok(mut guard) = runtime.lock() {
-                        guard.set_active_permission_guide(None);
-                        guard.notify_host_wake();
-                    }
-                }
-                MonitorAction::ReportMuxPermissions(entries) => {
-                    if !entries.is_empty() {
-                        let perms_json: Vec<Value> = entries
-                            .into_iter()
-                            .map(|e| {
-                                json!({
-                                    "permission": e.permission,
-                                    "status": e.status,
-                                })
-                            })
-                            .collect();
-                        let mut rparams = Map::new();
-                        rparams.insert("service_id".into(), Value::String("auth".into()));
-                        rparams.insert("action".into(), Value::String("perm_report".into()));
-                        rparams.insert(
-                            "arguments".into(),
-                            json!({
-                                "host_id": "local",
-                                "bundle_id": "dev.owo.mux",
-                                "permissions": perms_json,
-                            }),
-                        );
-                        rparams.insert("timeout_ms".into(), Value::from(10_000_u64));
-                        if let Err(err) = send_req(
-                            &mut stream,
-                            &mut next_req_id,
-                            &mut pending,
-                            max_frame_bytes,
-                            "service.call",
-                            rparams,
-                            PendingMuxReq::AuthPermReport,
-                        ) {
-                            eprintln!("owo-mux auth.perm_report dispatch failed: {err}");
+                        Some((guide, guard.permission_url_opener()))
+                    });
+                    if let Some((mut guide, opener)) = pending_open {
+                        let open_res =
+                            open_validated_settings_url_with(opener.as_ref(), &guide.settings_url);
+                        guide.status_note = Some(match open_res {
+                            Ok(_) => format!("Opened System Settings -> {}", guide.settings_pane),
+                            Err(err) => err,
+                        });
+                        if let Ok(mut guard) = runtime.lock() {
+                            guard.set_active_permission_guide(Some(guide));
+                            guard.notify_host_wake();
                         }
                     }
                 }
@@ -9528,51 +9568,22 @@ fn run_owod_mux_connected_session<T: MuxRenderTarget, C: Clock, B: AudioOutputBa
                 .map(|g| g.mux_tcc_report_entries())
                 .unwrap_or_default();
             if !report_entries.is_empty() {
-                let perms_json: Vec<Value> = report_entries
-                    .into_iter()
-                    .map(|e| {
-                        json!({
-                            "permission": e.permission,
-                            "status": e.status,
-                        })
-                    })
-                    .collect();
-                let mut rparams = Map::new();
-                rparams.insert("service_id".into(), Value::String("auth".into()));
-                rparams.insert("action".into(), Value::String("perm_report".into()));
-                rparams.insert(
-                    "arguments".into(),
-                    json!({
-                        "host_id": "local",
-                        "bundle_id": "dev.owo.mux",
-                        "permissions": perms_json,
-                    }),
-                );
-                rparams.insert("timeout_ms".into(), Value::from(10_000_u64));
-                if let Err(err) = send_req(
+                if let Err(err) = send_mux_perm_report(
                     &mut stream,
                     &mut next_req_id,
                     &mut pending,
                     max_frame_bytes,
-                    "service.call",
-                    rparams,
-                    PendingMuxReq::AuthPermReport,
+                    report_entries,
                 ) {
                     eprintln!("owo-mux startup auth.perm_report dispatch failed: {err}");
                 }
-            }
-            let mut lparams = Map::new();
-            lparams.insert("service_id".into(), Value::String("auth".into()));
-            lparams.insert("action".into(), Value::String("perm_list".into()));
-            lparams.insert("arguments".into(), json!({ "host_id": "local" }));
-            lparams.insert("timeout_ms".into(), Value::from(10_000_u64));
-            if let Err(err) = send_req(
+            } else if let Err(err) = send_auth_perm_call(
                 &mut stream,
                 &mut next_req_id,
                 &mut pending,
                 max_frame_bytes,
-                "service.call",
-                lparams,
+                "perm_list",
+                json!({ "host_id": "local" }),
                 PendingMuxReq::AuthPermList,
             ) {
                 eprintln!("owo-mux startup auth.perm_list dispatch failed: {err}");
@@ -10628,85 +10639,60 @@ fn run_owod_mux_connected_session<T: MuxRenderTarget, C: Clock, B: AudioOutputBa
                             guard.notify_host_wake();
                         }
                     }
-                    PendingMuxReq::AuthPermReport => {
-                        let mut lparams = Map::new();
-                        lparams.insert("service_id".into(), Value::String("auth".into()));
-                        lparams.insert("action".into(), Value::String("perm_list".into()));
-                        lparams.insert("arguments".into(), json!({ "host_id": "local" }));
-                        lparams.insert("timeout_ms".into(), Value::from(10_000_u64));
-                        let _ = send_req(
+                    PendingMuxReq::AuthPermReport | PendingMuxReq::AuthPermAudit => {
+                        if let Err(err) = send_auth_perm_call(
                             &mut stream,
                             &mut next_req_id,
                             &mut pending,
                             max_frame_bytes,
-                            "service.call",
-                            lparams,
+                            "perm_list",
+                            json!({ "host_id": "local" }),
                             PendingMuxReq::AuthPermList,
-                        );
-                    }
-                    PendingMuxReq::AuthPermAudit => {
-                        let mut lparams = Map::new();
-                        lparams.insert("service_id".into(), Value::String("auth".into()));
-                        lparams.insert("action".into(), Value::String("perm_list".into()));
-                        lparams.insert("arguments".into(), json!({ "host_id": "local" }));
-                        lparams.insert("timeout_ms".into(), Value::from(10_000_u64));
-                        let _ = send_req(
-                            &mut stream,
-                            &mut next_req_id,
-                            &mut pending,
-                            max_frame_bytes,
-                            "service.call",
-                            lparams,
-                            PendingMuxReq::AuthPermList,
-                        );
+                        ) {
+                            eprintln!("owo-mux post-perm auth.perm_list dispatch failed: {err}");
+                        }
                     }
                     PendingMuxReq::AuthPermAuditForUnlock {
                         bundle_id,
                         permission,
                         folder_label,
                     } => {
-                        let offenders = unstable_dr_offenders_in_audit(&result, &bundle_id);
-                        if !offenders.is_empty() {
-                            if let Ok(mut guard) = runtime.lock() {
-                                let blocked = build_dr_blocked_unlock_guide(
-                                    &bundle_id,
-                                    &permission,
-                                    &folder_label,
-                                    &offenders,
-                                );
-                                guard.set_active_permission_guide(Some(blocked));
-                                guard.notify_host_wake();
+                        match verify_unlock_dr_audit(&result, &bundle_id) {
+                            Err(offenders) => {
+                                if let Ok(mut guard) = runtime.lock() {
+                                    let blocked = build_dr_blocked_unlock_guide(
+                                        &bundle_id,
+                                        &permission,
+                                        &folder_label,
+                                        &offenders,
+                                    );
+                                    guard.set_active_permission_guide(Some(blocked));
+                                    guard.notify_host_wake();
+                                }
                             }
-                        } else {
-                            let mut gparams = Map::new();
-                            gparams.insert("service_id".into(), Value::String("auth".into()));
-                            gparams.insert("action".into(), Value::String("perm_guide".into()));
-                            gparams.insert(
-                                "arguments".into(),
-                                json!({
-                                    "host_id": "local",
-                                    "bundle_id": bundle_id,
-                                    "permission": permission,
-                                }),
-                            );
-                            gparams.insert("timeout_ms".into(), Value::from(10_000_u64));
-                            if let Err(err) = send_req(
-                                &mut stream,
-                                &mut next_req_id,
-                                &mut pending,
-                                max_frame_bytes,
-                                "service.call",
-                                gparams,
-                                PendingMuxReq::AuthPermGuide {
-                                    bundle_id,
-                                    permission,
-                                    open_settings: true,
-                                    unlock_folder: Some(folder_label),
-                                },
-                            ) {
-                                eprintln!(
-                                    "owo-mux auth.perm_guide (unlock) dispatch failed: {err}"
-                                );
+                            Ok(()) => {
+                                if let Err(err) = send_auth_perm_call(
+                                    &mut stream,
+                                    &mut next_req_id,
+                                    &mut pending,
+                                    max_frame_bytes,
+                                    "perm_guide",
+                                    json!({
+                                        "host_id": "local",
+                                        "bundle_id": bundle_id,
+                                        "permission": permission,
+                                    }),
+                                    PendingMuxReq::AuthPermGuide {
+                                        bundle_id,
+                                        permission,
+                                        open_settings: true,
+                                        unlock_folder: Some(folder_label),
+                                    },
+                                ) {
+                                    eprintln!(
+                                        "owo-mux auth.perm_guide (unlock) dispatch failed: {err}"
+                                    );
+                                }
                             }
                         }
                     }
@@ -10715,26 +10701,29 @@ fn run_owod_mux_connected_session<T: MuxRenderTarget, C: Clock, B: AudioOutputBa
                         unlock_folder,
                         ..
                     } => {
-                        if let Ok(mut guard) = runtime.lock() {
-                            if let Some(mut guide) = parse_perm_guide_response(
-                                &result,
-                                unlock_folder,
-                                false,
-                                None,
-                            ) {
-                                if open_settings {
-                                    match guard.open_validated_settings_url(&guide.settings_url) {
-                                        Ok(_) => {
-                                            guide.status_note = Some(format!(
-                                                "Opened System Settings -> {}",
-                                                guide.settings_pane
-                                            ));
-                                        }
-                                        Err(err) => {
-                                            guide.status_note = Some(err);
-                                        }
+                        if let Some(mut guide) =
+                            parse_perm_guide_response(&result, unlock_folder, false, None)
+                        {
+                            let should_open = open_settings
+                                && guide.permission != "code_signing"
+                                && guide.dr_stable != Some(false);
+                            if should_open {
+                                let opener = runtime
+                                    .lock()
+                                    .ok()
+                                    .and_then(|g| g.permission_url_opener());
+                                let open_res = open_validated_settings_url_with(
+                                    opener.as_ref(),
+                                    &guide.settings_url,
+                                );
+                                guide.status_note = Some(match open_res {
+                                    Ok(_) => {
+                                        format!("Opened System Settings -> {}", guide.settings_pane)
                                     }
-                                }
+                                    Err(err) => err,
+                                });
+                            }
+                            if let Ok(mut guard) = runtime.lock() {
                                 guard.set_active_permission_guide(Some(guide));
                                 guard.notify_host_wake();
                             }
@@ -11854,9 +11843,24 @@ fn run_owod_mux_connected_session<T: MuxRenderTarget, C: Clock, B: AudioOutputBa
                             error.code, error.message
                         );
                     }
-                    PendingMuxReq::AuthPermList
-                    | PendingMuxReq::AuthPermReport
-                    | PendingMuxReq::AuthPermAudit => {
+                    PendingMuxReq::AuthPermReport => {
+                        eprintln!(
+                            "owo-mux auth.perm_report rejected ({}): {}",
+                            error.code, error.message
+                        );
+                        if let Err(err) = send_auth_perm_call(
+                            &mut stream,
+                            &mut next_req_id,
+                            &mut pending,
+                            max_frame_bytes,
+                            "perm_list",
+                            json!({ "host_id": "local" }),
+                            PendingMuxReq::AuthPermList,
+                        ) {
+                            eprintln!("owo-mux fallback auth.perm_list dispatch failed: {err}");
+                        }
+                    }
+                    PendingMuxReq::AuthPermList | PendingMuxReq::AuthPermAudit => {
                         eprintln!(
                             "owo-mux auth permission RPC '{}' rejected ({}): {}",
                             entry.method, error.code, error.message
@@ -11892,30 +11896,44 @@ fn run_owod_mux_connected_session<T: MuxRenderTarget, C: Clock, B: AudioOutputBa
                             "owo-mux auth.perm_guide({bundle_id}, {permission}) rejected ({}): {}",
                             error.code, error.message
                         );
-                        if let Some(folder_label) = unlock_folder {
-                            if let Ok(mut guard) = runtime.lock() {
-                                let mut guide = build_fallback_folder_unlock_guide(
-                                    &bundle_id,
-                                    &permission,
-                                    &folder_label,
-                                    None,
+                        let unknown_folder_slug = unlock_folder.is_some()
+                            && error.code == ErrorCode::InvalidParams
+                            && error.message.contains("unknown permission");
+                        if let (Some(folder_label), true) = (unlock_folder, unknown_folder_slug) {
+                            let mut guide = build_fallback_folder_unlock_guide(
+                                &bundle_id,
+                                &permission,
+                                &folder_label,
+                                None,
+                            );
+                            if open_settings {
+                                let opener = runtime
+                                    .lock()
+                                    .ok()
+                                    .and_then(|g| g.permission_url_opener());
+                                let open_res = open_validated_settings_url_with(
+                                    opener.as_ref(),
+                                    &guide.settings_url,
                                 );
-                                if open_settings {
-                                    match guard.open_validated_settings_url(&guide.settings_url) {
-                                        Ok(_) => {
-                                            guide.status_note = Some(format!(
-                                                "Opened System Settings -> {}",
-                                                guide.settings_pane
-                                            ));
-                                        }
-                                        Err(err) => {
-                                            guide.status_note = Some(err);
-                                        }
+                                guide.status_note = Some(match open_res {
+                                    Ok(_) => {
+                                        format!("Opened System Settings -> {}", guide.settings_pane)
                                     }
-                                }
+                                    Err(err) => err,
+                                });
+                            }
+                            if let Ok(mut guard) = runtime.lock() {
                                 guard.set_active_permission_guide(Some(guide));
                                 guard.notify_host_wake();
                             }
+                        } else if let Ok(mut guard) = runtime.lock() {
+                            let err_guide = build_perm_guide_error_state(
+                                &bundle_id,
+                                &permission,
+                                &format!("{}: {}", error.code, error.message),
+                            );
+                            guard.set_active_permission_guide(Some(err_guide));
+                            guard.notify_host_wake();
                         }
                     }
                     PendingMuxReq::PtyReconnect {

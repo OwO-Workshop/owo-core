@@ -2,7 +2,9 @@
 //! Unified OwO Mac Permissions checklist, DR & bare-daemon warnings, latched folder-scope
 //! `Unlock <Folder> Access`, guided approval walkthroughs, and `items[]` parsing in `OwO Mux`.
 
+use std::collections::HashSet;
 use std::error::Error;
+use std::ffi::OsString;
 use std::fs;
 use std::os::unix::fs::DirBuilderExt;
 use std::path::Path;
@@ -20,16 +22,44 @@ use owo_mux::audio_queue::MockAudioBackend;
 use owo_mux::clock::ManualClock;
 use owo_mux::live_data::{
     classify_mux_tcc_preflight, merge_permission_health_rows, parse_auth_permissions_local,
-    parse_permissions_state_entry, validate_system_settings_url,
+    parse_permissions_state_entry, reconcile_mux_tcc_revocations, validate_system_settings_url,
+    verify_unlock_dr_audit,
 };
 use owo_mux::monitor_wire::{FleetAttention, MonitorAction, MuxTccProbeEntry};
 use owo_mux::render_target::MetalOffscreenTarget;
-use owo_mux::runtime_bridge::{run_owod_mux_loop, MuxRuntime};
+use owo_mux::runtime_bridge::{
+    open_validated_settings_url_with, run_owod_mux_loop, MuxRuntime,
+};
 use owo_mux::MonitorOverlay;
 use owod::hub::{HubConfig, HubServer, MicrokernelHub};
 use serde_json::{json, Map, Value};
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
+
+static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+struct EnvGuard {
+    key: &'static str,
+    prev: Option<OsString>,
+}
+
+impl EnvGuard {
+    fn set(key: &'static str, val: &str) -> Self {
+        let prev = std::env::var_os(key);
+        std::env::set_var(key, val);
+        Self { key, prev }
+    }
+}
+
+impl Drop for EnvGuard {
+    fn drop(&mut self) {
+        if let Some(ref val) = self.prev {
+            std::env::set_var(self.key, val);
+        } else {
+            std::env::remove_var(self.key);
+        }
+    }
+}
 
 struct ControlledAuditor {
     calls: Arc<AtomicUsize>,
@@ -89,6 +119,37 @@ fn wait_until(timeout: Duration, mut pred: impl FnMut() -> bool) -> bool {
     pred()
 }
 
+fn assert_unique_scene_ids(
+    scene: &owo_mux::render_target::RenderScene,
+    rects: &[owo_ctl::LayoutRect],
+    label: &str,
+) {
+    let mut quad_ids = HashSet::new();
+    for q in &scene.quads {
+        assert!(
+            quad_ids.insert(q.id.as_str()),
+            "{label}: duplicate SceneQuad id '{}'",
+            q.id
+        );
+    }
+    let mut text_ids = HashSet::new();
+    for t in &scene.texts {
+        assert!(
+            text_ids.insert(t.id.as_str()),
+            "{label}: duplicate SceneText id '{}'",
+            t.id
+        );
+    }
+    let mut rect_ids = HashSet::new();
+    for r in rects {
+        assert!(
+            rect_ids.insert(r.id.as_str()),
+            "{label}: duplicate HitRect id '{}'",
+            r.id
+        );
+    }
+}
+
 #[test]
 fn items_schema_merge_dr_banners_latched_folders_and_why_copy() -> TestResult {
     // 1. Validate strict System Settings deep-link boundary (positive + negative cases).
@@ -99,12 +160,69 @@ fn items_schema_merge_dr_banners_latched_folders_and_why_copy() -> TestResult {
     assert!(validate_system_settings_url("https://evil.example/phish").is_err());
     assert!(validate_system_settings_url("file:///etc/passwd").is_err());
     assert!(validate_system_settings_url("x-apple.systempreferences:").is_err());
+    assert!(validate_system_settings_url("x-apple.systempreferences://evil.com").is_err());
+    assert!(validate_system_settings_url("x-apple.systempreferences:com.apple.foo/../bar").is_err());
+    assert!(validate_system_settings_url("x-apple.systempreferences:org.other.pane").is_err());
     assert!(validate_system_settings_url(
-        "x-apple.systempreferences:com.apple.preference.security?Privacy\nopen"
+        "x-apple.systempreferences:com.apple.preference.security?Privacy\n"
     )
     .is_err());
 
-    // 2. Non-prompting Mux TCC preflight classifier never fabricates false-positive missing alerts.
+    // Verify OWO_APP_LAUNCH=forbid blocks /usr/bin/open when no opener is injected.
+    {
+        let _lock = ENV_LOCK.lock().map_err(|_| "env lock poisoned")?;
+        let _guard = EnvGuard::set("OWO_APP_LAUNCH", "forbid");
+        let err = open_validated_settings_url_with(
+            None,
+            "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone",
+        )
+        .err()
+        .unwrap_or_default();
+        assert!(
+            err.contains("OWO_APP_LAUNCH=forbid"),
+            "expected OWO_APP_LAUNCH=forbid block, got '{err}'"
+        );
+    }
+
+    // 2. Fail-closed DR audit verification: empty bundles, missing target, omitted dr_stable all reject.
+    assert!(verify_unlock_dr_audit(
+        json!({ "bundles": [], "items": [] })
+            .as_object()
+            .ok_or("obj")?,
+        "dev.owo.mux"
+    )
+    .is_err());
+    assert!(verify_unlock_dr_audit(
+        json!({ "bundles": [{ "bundle_id": "dev.owo.mux" }], "items": [] })
+            .as_object()
+            .ok_or("obj")?,
+        "dev.owo.mux"
+    )
+    .is_err());
+    assert!(verify_unlock_dr_audit(
+        json!({
+            "bundles": [{ "bundle_id": "dev.owo.speak", "dr_stable": true }],
+            "items": []
+        })
+        .as_object()
+        .ok_or("obj")?,
+        "dev.owo.mux"
+    )
+    .is_err());
+    assert!(verify_unlock_dr_audit(
+        json!({
+            "bundles": [{ "bundle_id": "dev.owo.mux", "dr_stable": true }],
+            "items": []
+        })
+        .as_object()
+        .ok_or("obj")?,
+        "dev.owo.mux"
+    )
+    .is_ok());
+
+    // 3. Non-prompting Mux TCC preflight never fabricates false-positive missing/denied alerts,
+    //    and propagates revocations when a previously granted optional permission is revoked.
+    assert!(classify_mux_tcc_preflight(1, false, false).is_empty());
     assert!(classify_mux_tcc_preflight(2, false, false).is_empty());
     let observed = classify_mux_tcc_preflight(0, true, false);
     assert_eq!(observed.len(), 2);
@@ -112,9 +230,22 @@ fn items_schema_merge_dr_banners_latched_folders_and_why_copy() -> TestResult {
     assert_eq!(observed[0].status, "granted");
     assert_eq!(observed[1].permission, "accessibility");
     assert_eq!(observed[1].status, "granted");
+    let prev_auth = parse_auth_permissions_local(
+        json!({
+            "items": [
+                { "bundle_id": "dev.owo.mux", "id": "accessibility", "status": "granted", "dr_stable": true }
+            ]
+        })
+        .as_object()
+        .ok_or("prev auth obj")?,
+    );
+    let revocations = reconcile_mux_tcc_revocations(Vec::new(), &prev_auth);
+    assert_eq!(revocations.len(), 1);
+    assert_eq!(revocations[0].permission, "accessibility");
+    assert_eq!(revocations[0].status, "not_determined");
 
-    // 3. Unify `auth:permissions.local` (`items[]`, DR drift, bare-daemon warning, latched folder)
-    //    with `hw:permissions` (`items[]`) without duplicating `input_monitoring`.
+    // 4. Unify `auth:permissions.local` (`items[]`, DR drift, bare-daemon warning, latched folder,
+    //    unaudited bare daemon, real bundle aliases) with `<svc>:permissions` (`items[]`).
     let hw_payload = json!({
         "schema_version": 1,
         "items": [
@@ -122,8 +253,20 @@ fn items_schema_merge_dr_banners_latched_folders_and_why_copy() -> TestResult {
                 "id": "input_monitoring",
                 "label": "Input Monitoring",
                 "required": true,
-                "status": "denied",
+                "status": "granted",
                 "requires_restart": true
+            }
+        ]
+    });
+    let speak_payload = json!({
+        "schema_version": 1,
+        "items": [
+            {
+                "id": "microphone",
+                "label": "Microphone",
+                "required": true,
+                "status": "granted",
+                "requires_restart": false
             }
         ]
     });
@@ -131,17 +274,28 @@ fn items_schema_merge_dr_banners_latched_folders_and_why_copy() -> TestResult {
         "schema_version": 1,
         "host_id": "local",
         "items": [
+            // Alias dev.owo.hardware + stale authd status "denied" -> must dedup with hw:permissions
+            // and take live status "granted" + requires_restart: true!
             {
-                "bundle_id": "dev.owo.hw-broker",
+                "bundle_id": "dev.owo.hardware",
                 "id": "input_monitoring",
                 "status": "denied",
                 "dr_stable": true
             },
+            // Real bundle alias dev.owo-workshop.owo-speak -> must dedup with speak:permissions!
             {
-                "bundle_id": "dev.owo.speak",
+                "bundle_id": "dev.owo-workshop.owo-speak",
                 "id": "microphone",
                 "status": "granted",
                 "dr_stable": true
+            },
+            // Unaudited bare daemon (dr_stable: false, no dr_fingerprint, id != code_signing) ->
+            // must NOT falsely trip DR UNSTABLE!
+            {
+                "bundle_id": "dev.owo.authd",
+                "id": "local_network",
+                "status": "granted",
+                "dr_stable": false
             },
             {
                 "bundle_id": "dev.owo.mux",
@@ -168,28 +322,41 @@ fn items_schema_merge_dr_banners_latched_folders_and_why_copy() -> TestResult {
         ]
     });
 
-    let hw_rows = parse_permissions_state_entry(
+    let mut svc_rows = parse_permissions_state_entry(
         "hw",
         hw_payload.as_object().ok_or("hw payload object")?,
     );
+    svc_rows.extend(parse_permissions_state_entry(
+        "speak",
+        speak_payload.as_object().ok_or("speak payload object")?,
+    ));
     let auth_rows = parse_auth_permissions_local(
         auth_payload.as_object().ok_or("auth payload object")?,
     );
-    let merged = merge_permission_health_rows(&auth_rows, &hw_rows);
+    let merged = merge_permission_health_rows(&auth_rows, &svc_rows);
     assert_eq!(
         merged.len(),
-        5,
-        "hw:permissions and auth:permissions.local must deduplicate input_monitoring"
+        6,
+        "bundle aliases (dev.owo.hardware, dev.owo-workshop.owo-speak) must deduplicate"
     );
     let hw_merged = merged
         .iter()
-        .find(|r| r.bundle_id == "dev.owo.hw-broker" && r.id == "input_monitoring")
+        .find(|r| r.id == "input_monitoring")
         .ok_or("missing merged hw input_monitoring row")?;
     assert!(hw_merged.from_service_permissions);
     assert!(hw_merged.from_auth_registry);
+    assert_eq!(hw_merged.status, "granted");
     assert!(hw_merged.requires_restart);
+    let unaudited_authd = merged
+        .iter()
+        .find(|r| r.bundle_id == "dev.owo.authd" && r.id == "local_network")
+        .ok_or("missing unaudited authd row")?;
+    assert!(
+        !unaudited_authd.has_unstable_dr(),
+        "unaudited bare daemon without dr_fingerprint must never falsely trip DR UNSTABLE"
+    );
 
-    // 4. Apply live StateTable deltas to MuxRuntime and inspect BOTH ⌘M Health and Settings -> Auth.
+    // 5. Apply live StateTable deltas to MuxRuntime and inspect BOTH ⌘M Health and Settings -> Auth.
     let mut rt = MuxRuntime::new(
         ManualClock::new(10_000),
         MetalOffscreenTarget::new()?,
@@ -197,6 +364,7 @@ fn items_schema_merge_dr_banners_latched_folders_and_why_copy() -> TestResult {
         false,
     )?;
     rt.apply_state_delta(Some("hw"), "permissions", false, hw_payload.as_object());
+    rt.apply_state_delta(Some("speak"), "permissions", false, speak_payload.as_object());
     rt.apply_state_delta(
         Some("auth"),
         "permissions.local",
@@ -229,6 +397,7 @@ fn items_schema_merge_dr_banners_latched_folders_and_why_copy() -> TestResult {
     let max_off = rt.shell().monitor_wire().max_monitor_scroll_offset();
     let _ = rt.shell_mut().monitor_wire_mut().scroll_monitor_by(max_off);
     let (mon_scene, mon_rects) = rt.shell_mut().build_scene(1440, 900, 1.0, 10_200)?;
+    assert_unique_scene_ids(&mon_scene, &mon_rects, "⌘M Monitor");
 
     assert!(mon_scene
         .quads
@@ -248,6 +417,9 @@ fn items_schema_merge_dr_banners_latched_folders_and_why_copy() -> TestResult {
         .any(|t| t.text.contains("Lets OwO Speak capture voice dictation")));
     assert!(mon_rects
         .iter()
+        .any(|r| r.id == "monitor_perm_unlock_banner_dev.owo.mux:documents_folder"));
+    assert!(mon_rects
+        .iter()
         .any(|r| r.id == "monitor_perm_unlock_dev.owo.mux:documents_folder"));
     assert!(mon_rects.iter().any(|r| r.id == "monitor_perm_audit"));
     assert!(mon_rects.iter().any(|r| r.id == "monitor_perm_refresh"));
@@ -257,6 +429,7 @@ fn items_schema_merge_dr_banners_latched_folders_and_why_copy() -> TestResult {
     rt.shell_mut().settings_mut().is_open = true;
     rt.shell_mut().settings_mut().select_category("auth");
     let (set_scene, set_rects) = rt.shell_mut().build_scene(1440, 900, 1.0, 10_300)?;
+    assert_unique_scene_ids(&set_scene, &set_rects, "Settings Auth");
     assert!(set_scene
         .quads
         .iter()
@@ -267,7 +440,15 @@ fn items_schema_merge_dr_banners_latched_folders_and_why_copy() -> TestResult {
         .any(|q| q.id == "settings_perm_latch_banner"));
     assert!(set_rects
         .iter()
+        .any(|r| r.id == "settings_perm_unlock_banner_dev.owo.mux:documents_folder"));
+    assert!(set_rects
+        .iter()
         .any(|r| r.id == "settings_perm_unlock_dev.owo.mux:documents_folder"));
+    // Granted row with requires_restart in Settings must emit settings_perm_restart_hw, not Open Settings!
+    assert!(
+        set_rects.iter().any(|r| r.id == "settings_perm_restart_hw"),
+        "Settings RESTART row must emit settings_perm_restart_hw"
+    );
     assert!(set_rects.iter().any(|r| r.id == "settings_perm_audit"));
     assert!(set_rects.iter().any(|r| r.id == "settings_perm_refresh"));
     assert!(set_scene
@@ -275,7 +456,7 @@ fn items_schema_merge_dr_banners_latched_folders_and_why_copy() -> TestResult {
         .iter()
         .any(|t| t.text.contains("Lets OwO Macros and OwO Hardware read global hotkeys")));
 
-    // Click Settings Audit DR + Unlock Documents Access and verify exact MonitorActions queued.
+    // Click Settings Audit DR + Unlock Documents Access (banner) + Restart hw and verify MonitorActions.
     let _ = rt.inject(&InjectBatchParams {
         surface: Some("mux".into()),
         events: vec![
@@ -292,7 +473,15 @@ fn items_schema_merge_dr_banners_latched_folders_and_why_copy() -> TestResult {
                 y: 0.0,
                 button: Some("left".into()),
                 count: 1,
-                target_id: Some("settings_perm_unlock_dev.owo.mux:documents_folder".into()),
+                target_id: Some("settings_perm_unlock_banner_dev.owo.mux:documents_folder".into()),
+                meta: false,
+            },
+            InjectEvent::PointerClick {
+                x: 0.0,
+                y: 0.0,
+                button: Some("left".into()),
+                count: 1,
+                target_id: Some("settings_perm_restart_hw".into()),
                 meta: false,
             },
         ],
@@ -307,6 +496,10 @@ fn items_schema_merge_dr_banners_latched_folders_and_why_copy() -> TestResult {
                 bundle_id: "dev.owo.mux".into(),
                 permission: "documents_folder".into(),
                 folder_label: "Documents".into(),
+            },
+            MonitorAction::RestartService {
+                service_id: "hw".into(),
+                online: true,
             },
         ]
     );
@@ -323,7 +516,11 @@ fn live_owod_authd_mux_perm_report_list_audit_guide_and_deep_link() -> TestResul
         let mut server = HubServer::bind(&socket, MicrokernelHub::open(HubConfig::in_dir(&root))?)?;
 
         let (store, _) = AuthStore::open(&root.join("authd.db"))?;
-        let mut owner = AuthService::new(store, owo_authd::MemoryKeychainBackend::new(), AuthConfig::default());
+        let mut owner = AuthService::new(
+            store,
+            owo_authd::MemoryKeychainBackend::new(),
+            AuthConfig::default(),
+        );
         owner.perm_report(owo_authd::PermReportRequest {
             host_id: Some("local".into()),
             bundle_id: "dev.owo.speak".into(),
@@ -373,12 +570,15 @@ fn live_owod_authd_mux_perm_report_list_audit_guide_and_deep_link() -> TestResul
         let hydrated = wait_until(Duration::from_secs(5), || {
             shared_rt.lock().ok().is_some_and(|g| {
                 let perms = &g.shell().monitor_wire().snapshot().permissions;
-                perms
-                    .iter()
-                    .any(|p| p.bundle_id == "dev.owo.speak" && p.id == "microphone" && p.status == "denied")
-                    && perms
-                        .iter()
-                        .any(|p| p.bundle_id == "dev.owo.mux" && p.id == "notifications" && p.status == "granted")
+                perms.iter().any(|p| {
+                    p.bundle_id == "dev.owo.speak"
+                        && p.id == "microphone"
+                        && p.status == "denied"
+                }) && perms.iter().any(|p| {
+                    p.bundle_id == "dev.owo.mux"
+                        && p.id == "notifications"
+                        && p.status == "granted"
+                })
             })
         });
         assert!(
@@ -391,6 +591,10 @@ fn live_owod_authd_mux_perm_report_list_audit_guide_and_deep_link() -> TestResul
             let mut g = shared_rt.lock().map_err(|_| "rt poisoned")?;
             g.shell_mut().settings_mut().is_open = true;
             g.shell_mut().settings_mut().select_category("auth");
+            let (_, rects) = g.shell_mut().build_scene(1440, 900, 1.0, 20_100)?;
+            assert!(rects
+                .iter()
+                .any(|r| r.id == "settings_perm_guide_dev.owo.speak:microphone"));
             let _ = g.inject(&InjectBatchParams {
                 surface: Some("mux".into()),
                 events: vec![InjectEvent::PointerClick {
@@ -418,7 +622,10 @@ fn live_owod_authd_mux_perm_report_list_audit_guide_and_deep_link() -> TestResul
                     })
             })
         });
-        assert!(guide_ready, "expected auth.perm_guide walkthrough in Settings");
+        assert!(
+            guide_ready,
+            "expected auth.perm_guide walkthrough in Settings"
+        );
         let urls = opened_urls.lock().map_err(|_| "urls poisoned")?.clone();
         assert_eq!(
             urls,
@@ -428,10 +635,11 @@ fn live_owod_authd_mux_perm_report_list_audit_guide_and_deep_link() -> TestResul
             ]
         );
 
-        // Verify walkthrough panel renders in Settings scene.
+        // Verify walkthrough panel renders in Settings scene with unique IDs.
         {
             let mut g = shared_rt.lock().map_err(|_| "rt poisoned")?;
             let (scene, rects) = g.shell_mut().build_scene(1440, 900, 1.0, 20_500)?;
+            assert_unique_scene_ids(&scene, &rects, "Settings Guide Open");
             assert!(scene
                 .quads
                 .iter()
@@ -488,15 +696,25 @@ fn live_owod_authd_mux_perm_report_list_audit_guide_and_deep_link() -> TestResul
 
 #[test]
 fn unlock_folder_scope_verifies_dr_first_then_guides_and_clears_latch_on_grant() -> TestResult {
+    let _env_lock = ENV_LOCK.lock().map_err(|_| "env lock poisoned")?;
     let root = std::env::temp_dir().join(format!("owo-mux-451-unlock-{}", std::process::id()));
     let _ = fs::remove_dir_all(&root);
     fs::DirBuilder::new().mode(0o700).create(&root)?;
     let res = (|| -> TestResult {
+        // Create an isolated apps directory with a dummy `OwO Mux.app` so `auth.perm_audit`
+        // genuinely invokes ControlledAuditor even under `scripts/ci.sh` (`OWO_APP_BUNDLE_DIRS=""`).
+        let apps_dir = root.join("Apps");
+        fs::create_dir_all(apps_dir.join("OwO Mux.app"))?;
+
         let socket = root.join("owod.sock");
         let mut server = HubServer::bind(&socket, MicrokernelHub::open(HubConfig::in_dir(&root))?)?;
 
         let (store, _) = AuthStore::open(&root.join("authd.db"))?;
-        let mut owner = AuthService::new(store, owo_authd::MemoryKeychainBackend::new(), AuthConfig::default());
+        let mut owner = AuthService::new(
+            store,
+            owo_authd::MemoryKeychainBackend::new(),
+            AuthConfig::default(),
+        );
         let audit_calls = Arc::new(AtomicUsize::new(0));
         let audit_stable = Arc::new(AtomicBool::new(false));
         owner.set_bundle_auditor(Box::new(ControlledAuditor {
@@ -531,7 +749,6 @@ fn unlock_folder_scope_verifies_dr_first_then_guides_and_clears_latch_on_grant()
         let mux_rt = Arc::clone(&shared_rt);
         let mux_h = thread::spawn(move || run_owod_mux_loop(&mux_sock, mux_rt, mux_sig));
 
-        // Wait for authd to be seen online by Mux.
         let ready = wait_until(Duration::from_secs(4), || {
             shared_rt.lock().ok().is_some_and(|g| {
                 g.shell()
@@ -544,8 +761,70 @@ fn unlock_folder_scope_verifies_dr_first_then_guides_and_clears_latch_on_grant()
         });
         assert!(ready, "expected owo-authd online in Mux");
 
-        // Case A: Latched Documents folder + unstable DR -> clicking Unlock MUST block on DR
-        //         and open ZERO System Settings URLs!
+        // Case A0: Empty bundle discovery (`OWO_APP_BUNDLE_DIRS=""`) -> MUST FAIL CLOSED!
+        {
+            let _empty_env = EnvGuard::set("OWO_APP_BUNDLE_DIRS", "");
+            let unaudited_latched = json!({
+                "schema_version": 1,
+                "host_id": "local",
+                "items": [
+                    {
+                        "bundle_id": "dev.owo.mux",
+                        "id": "documents_folder",
+                        "status": "paused",
+                        "latched": true
+                    }
+                ]
+            });
+            {
+                let mut g = shared_rt.lock().map_err(|_| "rt poisoned")?;
+                g.apply_state_delta(
+                    Some("auth"),
+                    "permissions.local",
+                    false,
+                    unaudited_latched.as_object(),
+                );
+                g.shell_mut().settings_mut().is_open = true;
+                g.shell_mut().settings_mut().select_category("auth");
+                let _ = g.inject(&InjectBatchParams {
+                    surface: Some("mux".into()),
+                    events: vec![InjectEvent::PointerClick {
+                        x: 0.0,
+                        y: 0.0,
+                        button: Some("left".into()),
+                        count: 1,
+                        target_id: Some(
+                            "settings_perm_unlock_banner_dev.owo.mux:documents_folder".into(),
+                        ),
+                        meta: false,
+                    }],
+                    extra: Map::new(),
+                })?;
+            }
+            let blocked_unaudited = wait_until(Duration::from_secs(4), || {
+                shared_rt.lock().ok().is_some_and(|g| {
+                    g.shell()
+                        .monitor_wire()
+                        .snapshot()
+                        .active_permission_guide
+                        .as_ref()
+                        .is_some_and(|guide| {
+                            guide.dr_blocked
+                                && guide.unlock_folder.as_deref() == Some("Documents")
+                        })
+                })
+            });
+            assert!(
+                blocked_unaudited,
+                "unlock MUST fail closed when perm_audit audits 0 bundles"
+            );
+            assert!(opened_urls.lock().map_err(|_| "urls poisoned")?.is_empty());
+        }
+
+        // Now point OWO_APP_BUNDLE_DIRS at our isolated temp Apps dir with `OwO Mux.app`.
+        let _apps_env = EnvGuard::set("OWO_APP_BUNDLE_DIRS", &apps_dir.to_string_lossy());
+
+        // Case A1: Unstable DR -> clicking Re-Audit DR after fixing DR clears `dr_blocked`!
         let unstable_latched = json!({
             "schema_version": 1,
             "host_id": "local",
@@ -574,8 +853,6 @@ fn unlock_folder_scope_verifies_dr_first_then_guides_and_clears_latch_on_grant()
                 false,
                 unstable_latched.as_object(),
             );
-            g.shell_mut().settings_mut().is_open = true;
-            g.shell_mut().settings_mut().select_category("auth");
             let _ = g.inject(&InjectBatchParams {
                 surface: Some("mux".into()),
                 events: vec![InjectEvent::PointerClick {
@@ -596,21 +873,54 @@ fn unlock_folder_scope_verifies_dr_first_then_guides_and_clears_latch_on_grant()
                     .snapshot()
                     .active_permission_guide
                     .as_ref()
-                    .is_some_and(|guide| {
-                        guide.dr_blocked && guide.unlock_folder.as_deref() == Some("Documents")
-                    })
+                    .is_some_and(|guide| guide.dr_blocked)
             })
         });
         assert!(dr_blocked, "unlock must fail closed when DR is unstable");
+
+        // Now flip auditor to healthy Team-ID DR and click `Re-Audit DR` inside the blocked guide!
+        audit_stable.store(true, Ordering::Release);
+        {
+            let mut g = shared_rt.lock().map_err(|_| "rt poisoned")?;
+            let _ = g.inject(&InjectBatchParams {
+                surface: Some("mux".into()),
+                events: vec![InjectEvent::PointerClick {
+                    x: 0.0,
+                    y: 0.0,
+                    button: Some("left".into()),
+                    count: 1,
+                    target_id: Some("settings_perm_audit_guide".into()),
+                    meta: false,
+                }],
+                extra: Map::new(),
+            })?;
+        }
+        let unblocked = wait_until(Duration::from_secs(4), || {
+            shared_rt.lock().ok().is_some_and(|g| {
+                g.shell()
+                    .monitor_wire()
+                    .snapshot()
+                    .active_permission_guide
+                    .as_ref()
+                    .is_some_and(|guide| {
+                        !guide.dr_blocked
+                            && guide.settings_url.contains("Privacy_FilesAndFolders")
+                    })
+            })
+        });
         assert!(
-            opened_urls.lock().map_err(|_| "urls poisoned")?.is_empty(),
-            "unstable DR must never open System Settings URL"
+            unblocked,
+            "clicking Re-Audit DR after re-signing must clear dr_blocked on active unlock guide"
+        );
+        assert!(
+            audit_calls.load(Ordering::Acquire) >= 1,
+            "Re-Audit DR must have actually invoked BundleAuditor"
         );
 
         // Case B: Healthy DR + latched Documents folder -> clicking Unlock verifies DR via
         //         `auth.perm_audit`, opens verified Privacy_FilesAndFolders deep link, and clears
         //         the latch once `documents_folder` transitions to `granted`!
-        audit_stable.store(true, Ordering::Release);
+        let before_audit_calls = audit_calls.load(Ordering::Acquire);
         let healthy_latched = json!({
             "schema_version": 1,
             "host_id": "local",
@@ -653,22 +963,15 @@ fn unlock_folder_scope_verifies_dr_first_then_guides_and_clears_latch_on_grant()
             })?;
         }
         let unlocked_guide = wait_until(Duration::from_secs(4), || {
-            shared_rt.lock().ok().is_some_and(|g| {
-                g.shell()
-                    .monitor_wire()
-                    .snapshot()
-                    .active_permission_guide
-                    .as_ref()
-                    .is_some_and(|guide| {
-                        !guide.dr_blocked
-                            && guide.unlock_folder.as_deref() == Some("Documents")
-                            && guide.settings_url.contains("Privacy_FilesAndFolders")
-                    })
-            })
+            opened_urls.lock().ok().is_some_and(|v| !v.is_empty())
         });
         assert!(
             unlocked_guide,
             "expected healthy DR unlock to open Files & Folders guided walkthrough"
+        );
+        assert!(
+            audit_calls.load(Ordering::Acquire) > before_audit_calls,
+            "UnlockFolderScope must invoke auth.perm_audit before opening System Settings"
         );
         let urls = opened_urls.lock().map_err(|_| "urls poisoned")?.clone();
         assert_eq!(

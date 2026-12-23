@@ -101,8 +101,6 @@ pub enum MonitorAction {
         folder_label: String,
     },
     OpenGuideSettingsUrl,
-    DismissPermissionGuide,
-    ReportMuxPermissions(Vec<MuxTccProbeEntry>),
 }
 
 /// Maps a canonical OwO service ID to its reverse-DNS macOS bundle identifier.
@@ -290,12 +288,12 @@ pub struct PermissionHealthRow {
 
 impl PermissionHealthRow {
     /// Returns `true` when this row carries an audited broken/ad-hoc Designated Requirement.
+    /// Matches `owo-authd::record_has_unstable_dr`: unaudited rows (`dr_fingerprint: None` and
+    /// `id != "code_signing"`) never falsely trigger unstable DR.
     #[must_use]
     pub fn has_unstable_dr(&self) -> bool {
         self.dr_stable == Some(false)
-            && (self.dr_fingerprint.is_some()
-                || self.id == "code_signing"
-                || self.is_bare_daemon)
+            && (self.dr_fingerprint.is_some() || self.id == "code_signing")
     }
 
     /// Returns the macOS folder display name (`"Documents"`, `"Downloads"`, `"Desktop"`) if applicable.
@@ -304,10 +302,11 @@ impl PermissionHealthRow {
         tcc_folder_display_name(&self.id)
     }
 
-    /// Returns `true` when this row represents a latched/paused TCC folder scope.
+    /// Returns `true` when this row represents a latched/paused TCC folder scope that is not yet granted.
     #[must_use]
     pub fn is_latched_folder(&self) -> bool {
-        self.folder_display_name().is_some()
+        self.status != "granted"
+            && self.folder_display_name().is_some()
             && (self.latched || matches!(self.status.as_str(), "latched" | "paused"))
     }
 
@@ -315,6 +314,20 @@ impl PermissionHealthRow {
     #[must_use]
     pub fn why_copy(&self) -> &'static str {
         permission_why_copy(&self.id)
+    }
+
+    /// Shared row subtitle rendered in both `⌘M` System Health and Settings -> Auth & Permissions.
+    #[must_use]
+    pub fn row_subtitle(&self) -> &'static str {
+        if self.has_unstable_dr() {
+            if self.is_bare_daemon {
+                "Bare daemon has unstable DR — re-sign before unlocking protected folders."
+            } else {
+                "Unstable/ad-hoc code signature — macOS updates will wipe privacy grants."
+            }
+        } else {
+            self.why_copy()
+        }
     }
 
     /// Returns `true` when this permission needs user action (missing/denied required permission,
@@ -2731,7 +2744,7 @@ impl MonitorWireState {
                 append_monitor_action_button(
                     sink,
                     &format!(
-                        "monitor_perm_unlock_{}:{}",
+                        "monitor_perm_unlock_banner_{}:{}",
                         first_latched.bundle_id, first_latched.id
                     ),
                     Rect::new(bx + bw - 16.0 - btn_w, row_y + 6.0, btn_w, 18.0),
@@ -2853,15 +2866,7 @@ impl MonitorWireState {
                         align: TextAlign::Left,
                         z_layer: Z_MODAL,
                     });
-                    let subtitle = if perm.has_unstable_dr() {
-                        if perm.is_bare_daemon {
-                            "Bare daemon has unstable DR — re-sign before unlocking protected folders."
-                        } else {
-                            "Unstable/ad-hoc code signature — macOS updates will wipe privacy grants."
-                        }
-                    } else {
-                        perm.why_copy()
-                    };
+                    let subtitle = perm.row_subtitle();
                     sink.scene.push_text(SceneText {
                         id: format!("monitor_perm_why_{key_id}"),
                         x: bx + 30.0,
@@ -2910,7 +2915,7 @@ impl MonitorWireState {
                     } else if show_restart_btn {
                         append_monitor_action_button(
                             sink,
-                            &format!("monitor_restart_{}", perm.service_id),
+                            &format!("monitor_perm_restart_{}", perm.service_id),
                             Rect::new(primary_x, row_y + 8.0, btn_w, 18.0),
                             "Restart",
                             true,
@@ -2919,7 +2924,7 @@ impl MonitorWireState {
                         if show_secondary_guide {
                             append_monitor_action_button(
                                 sink,
-                                &format!("monitor_perm_guide_{bundle_key}"),
+                                &format!("monitor_perm_guide_only_{bundle_key}"),
                                 Rect::new(
                                     primary_x - guide_btn_w - 4.0,
                                     row_y + 8.0,
@@ -3061,7 +3066,10 @@ impl MonitorWireState {
                     sy += 14.0;
                 }
                 let btn_y = sy + 4.0;
-                if guide.dr_blocked {
+                let dr_remediation_only = guide.dr_blocked
+                    || guide.permission == "code_signing"
+                    || guide.dr_stable == Some(false);
+                if dr_remediation_only {
                     append_monitor_action_button(
                         sink,
                         "monitor_perm_audit_guide",
