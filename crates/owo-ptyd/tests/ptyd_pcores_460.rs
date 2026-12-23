@@ -39,24 +39,41 @@ fn pty_child_clears_inherited_prio_darwin_bg_worker() -> TestResult {
         return Ok(());
     }
 
-    // SAFETY: `setpriority` / `getpriority` with `PRIO_DARWIN_PROCESS` and `who = 0` operate only
-    // on this isolated child test process.
-    let set_rc = unsafe { libc::setpriority(libc::PRIO_DARWIN_PROCESS, 0, libc::PRIO_DARWIN_BG) };
-    if set_rc != 0 {
+    // SAFETY: `setpriority(PRIO_DARWIN_PROCESS, 0, PRIO_DARWIN_BG)` operates only on this
+    // isolated child test process.
+    let proc_rc = unsafe { libc::setpriority(libc::PRIO_DARWIN_PROCESS, 0, libc::PRIO_DARWIN_BG) };
+    if proc_rc != 0 {
         return Err(format!(
             "setpriority(PRIO_DARWIN_PROCESS, 0, PRIO_DARWIN_BG) failed: {}",
             std::io::Error::last_os_error()
         )
         .into());
     }
-    let parent_prio = unsafe { libc::getpriority(libc::PRIO_DARWIN_PROCESS, 0) };
+    // SAFETY: `setpriority(PRIO_DARWIN_THREAD, 0, PRIO_DARWIN_BG)` operates only on this
+    // isolated worker thread.
+    let thr_rc = unsafe { libc::setpriority(libc::PRIO_DARWIN_THREAD, 0, libc::PRIO_DARWIN_BG) };
+    if thr_rc != 0 {
+        return Err(format!(
+            "setpriority(PRIO_DARWIN_THREAD, 0, PRIO_DARWIN_BG) failed: {}",
+            std::io::Error::last_os_error()
+        )
+        .into());
+    }
+    // SAFETY: `getpriority` with `who = 0` queries only the calling process's background state.
+    let parent_proc = unsafe { libc::getpriority(libc::PRIO_DARWIN_PROCESS, 0) };
     assert_eq!(
-        parent_prio, 1,
-        "precondition failed: worker process must have PRIO_DARWIN_BG=1 before spawning PTY"
+        parent_proc, 1,
+        "precondition failed: worker process must have PRIO_DARWIN_PROCESS=1 before spawning PTY"
+    );
+    // SAFETY: `getpriority` with `who = 0` queries only the calling thread's background state.
+    let parent_thr = unsafe { libc::getpriority(libc::PRIO_DARWIN_THREAD, 0) };
+    assert_eq!(
+        parent_thr, 1,
+        "precondition failed: worker thread must have PRIO_DARWIN_THREAD=1 before spawning PTY"
     );
 
     let script = format!(
-        "import ctypes; lib = ctypes.CDLL(None); print('PRIO_PROC=' + str(lib.getpriority({}, 0)) + ' PRIO_THR=' + str(lib.getpriority({}, 0)))",
+        "import ctypes; lib = ctypes.CDLL(None); print('PRIO_PROC=' + str(lib.getpriority({}, 0)) + ' PRIO_THR=' + str(lib.getpriority({}, 0)) + ' DONE')",
         libc::PRIO_DARWIN_PROCESS,
         libc::PRIO_DARWIN_THREAD
     );
@@ -72,7 +89,7 @@ fn pty_child_clears_inherited_prio_darwin_bg_worker() -> TestResult {
     while Instant::now() < deadline {
         if let Ok(snap) = session.scrollback_snapshot() {
             observed = String::from_utf8_lossy(&snap).into_owned();
-            if observed.contains("PRIO_PROC=") {
+            if observed.contains("DONE") {
                 break;
             }
         }
@@ -81,7 +98,7 @@ fn pty_child_clears_inherited_prio_darwin_bg_worker() -> TestResult {
     session.terminate();
 
     assert!(
-        observed.contains("PRIO_PROC=0 PRIO_THR=0"),
+        observed.contains("PRIO_PROC=0 PRIO_THR=0 DONE"),
         "expected PTY child to clear inherited PRIO_DARWIN_BG on both process and thread, got output: {observed:?}"
     );
     Ok(())

@@ -1,0 +1,10 @@
+{
+  "schema_version": 2,
+  "service_id": "ptyd-bad-pt",
+  "version": "2.0.0",
+  "launch": {
+    "bin_rel": "libexec/owo-ptyd",
+    "label": "dev.owo.ptyd-bad-pt",
+    "process_type": "Realtime"
+  }
+}

@@ -1419,7 +1419,8 @@ fn plist_drift_reasons(
 
 /// Comprehensive `owo doctor` LaunchAgent health check and `--fix` remediation:
 /// - Verifies missing, stale, or drifted plists (structurally checking `Label`, binary path,
-///   `PATH`, `AssociatedBundleIdentifiers`, and `updater-env.json` preservation) and `0600` mode.
+///   `PATH`, `ProcessType`, `AssociatedBundleIdentifiers`, and `updater-env.json` preservation)
+///   and `0600` mode.
 /// - Protects active `dev.owo.ptyd` terminal sessions from unnecessary `bootout` when only
 ///   non-binary plist metadata changes.
 /// - Optionally checks `launchctl print gui/<uid>/<label>` loaded state (`check_loaded`).

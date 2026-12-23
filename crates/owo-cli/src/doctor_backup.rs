@@ -819,18 +819,35 @@ pub fn parse_ps_output(raw: &str) -> Vec<RunningProcess> {
     out
 }
 
+/// Extracts the `<string>` value of a top-level plist `<dict>` key (nesting depth 1).
+///
+/// Ignores nested `<dict>` entries (e.g. `EnvironmentVariables`) and requires `<string>` to
+/// immediately follow `</key>` so malformed or shadowed keys never mask plist drift.
 pub(crate) fn extract_plist_string_key(xml: &str, key: &str) -> Option<String> {
-    let tag = format!("<key>{key}</key>");
-    let key_idx = xml.find(&tag)?;
-    let after_key = &xml[key_idx + tag.len()..];
-    let open_idx = after_key.find("<string>")?;
-    if after_key[..open_idx].contains("<key>") {
-        return None;
+    let target_tag = format!("<key>{key}</key>");
+    let mut dict_depth: usize = 0;
+    let mut rest = xml;
+    while let Some(lt) = rest.find('<') {
+        let after_lt = &rest[lt..];
+        if let Some(after) = after_lt.strip_prefix("<dict>") {
+            dict_depth = dict_depth.saturating_add(1);
+            rest = after;
+        } else if let Some(after) = after_lt.strip_prefix("</dict>") {
+            dict_depth = dict_depth.saturating_sub(1);
+            rest = after;
+        } else if dict_depth == 1 {
+            if let Some(after_key) = after_lt.strip_prefix(&target_tag) {
+                let after_open = after_key.trim_start().strip_prefix("<string>")?;
+                let close_idx = after_open.find("</string>")?;
+                let val = crate::daemon_cmd::xml_unescape(&after_open[..close_idx]);
+                return (!val.is_empty()).then_some(val);
+            }
+            rest = &after_lt[1..];
+        } else {
+            rest = &after_lt[1..];
+        }
     }
-    let after_open = &after_key[open_idx + "<string>".len()..];
-    let close_idx = after_open.find("</string>")?;
-    let val = crate::daemon_cmd::xml_unescape(after_open[..close_idx].trim());
-    (!val.is_empty()).then_some(val)
+    None
 }
 
 /// Executes a validated `kind: "command"` probe binary directly (never via shell) with `O_NOFOLLOW`
