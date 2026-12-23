@@ -8328,6 +8328,7 @@ fn run_owod_mux_connected_session<T: MuxRenderTarget, C: Clock, B: AudioOutputBa
             buddy_enabled,
             pty_attached,
             active_pty_detached,
+            active_is_print,
             is_live_ws,
             active_ui_id,
             active_cwd,
@@ -8378,6 +8379,7 @@ fn run_owod_mux_connected_session<T: MuxRenderTarget, C: Clock, B: AudioOutputBa
             let buddy_installed = buddy_seen || guard.buddy_installed();
             let buddy_enabled = guard.buddy_enabled();
             let pty_attached = guard.shell().terminal().is_attached();
+            let active_is_print = guard.shell().is_active_session_print();
             let is_live_ws = guard.shell().is_live_workspace();
             let active_ui_id = guard.shell().left_rail().active_session_id().to_owned();
             let active_cwd = guard
@@ -8434,6 +8436,7 @@ fn run_owod_mux_connected_session<T: MuxRenderTarget, C: Clock, B: AudioOutputBa
                 buddy_enabled,
                 pty_attached,
                 active_pty_detached,
+                active_is_print,
                 is_live_ws,
                 active_ui_id,
                 active_cwd,
@@ -9219,6 +9222,8 @@ fn run_owod_mux_connected_session<T: MuxRenderTarget, C: Clock, B: AudioOutputBa
                 } else {
                     None
                 }
+            } else if active_is_print {
+                None
             } else if let Some(ref sid) = live_pty_id {
                     Some(request_pty_stream_open(
                         &mut stream,
@@ -9534,6 +9539,16 @@ fn run_owod_mux_connected_session<T: MuxRenderTarget, C: Clock, B: AudioOutputBa
                     }
                 }
                 PtyShellAction::ReconnectActive { session_id } => {
+                    let is_print_session = runtime.lock().ok().is_some_and(|g| {
+                        g.shell()
+                            .left_rail()
+                            .sessions()
+                            .iter()
+                            .any(|s| s.id == session_id && s.kind == crate::left_rail::SessionKind::Print)
+                    });
+                    if is_print_session {
+                        continue;
+                    }
                     let remote_host = runtime
                         .lock()
                         .ok()
@@ -10514,6 +10529,7 @@ fn run_owod_mux_connected_session<T: MuxRenderTarget, C: Clock, B: AudioOutputBa
                             let attach = if had_live
                                 && can_attach
                                 && !guard.shell().terminal().is_attached()
+                                && !guard.shell().is_active_session_print()
                             {
                                 Some(guard.shell().left_rail().active_session_id().to_owned())
                             } else {
@@ -14168,5 +14184,184 @@ mod tests {
             "repeated poll_live_data ticks while CWD stays '/' must not run proc_pidinfo per frame"
         );
         Ok(())
+    }
+
+    #[test]
+    fn ticket_455_active_print_tile_skips_pty_bootstrap_and_survives_live_ptyd_refresh(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use owo_ptyd::{PtydConfig, PtydDaemon, PtydService};
+        use owod::hub::{HubConfig, HubServer, MicrokernelHub};
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("owo-455-print-{}-{nanos}", std::process::id()));
+        let hub_dir = root.join("hub");
+        let ptyd_dir = root.join("ptyd");
+        std::fs::create_dir_all(&hub_dir)?;
+        std::fs::create_dir_all(&ptyd_dir)?;
+        let socket = root.join("owod.sock");
+
+        let mut server = HubServer::bind(&socket, MicrokernelHub::open(HubConfig::in_dir(&hub_dir))?)?;
+        let mut ptyd = PtydDaemon::start(
+            socket.clone(),
+            PtydService::open(PtydConfig::in_dir(&ptyd_dir))?,
+        )?;
+        let start = Instant::now();
+        while !ptyd.is_connected() && start.elapsed() < Duration::from_secs(3) {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(ptyd.is_connected(), "ptyd failed to connect: {:?}", ptyd.last_error());
+
+        let mut runtime = MuxRuntime::new_live(
+            ManualClock::new(1_000),
+            crate::raster::SceneRasterTarget::new()?,
+            MockAudioBackend::new(),
+            false,
+            Some(root.clone()),
+        )?
+        .with_owo_home(root.clone());
+        runtime
+            .shell_mut()
+            .left_rail_mut()
+            .upsert_print_session("print:x1c-lab", "X1C Lab", "printing");
+        assert!(runtime.shell_mut().select_session("print:x1c-lab"));
+        assert!(runtime.shell().is_active_session_print());
+
+        let shared = Arc::new(Mutex::new(runtime));
+        let stop = Arc::new(AtomicBool::new(false));
+        let worker = {
+            let sock = socket.clone();
+            let rt = Arc::clone(&shared);
+            let sig = Arc::clone(&stop);
+            thread::spawn(move || run_owod_mux_loop(&sock, rt, sig))
+        };
+
+        let test_res = (|| -> Result<(), Box<dyn std::error::Error>> {
+            // Wait for mux bridge to connect to owod.
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < deadline {
+                if shared
+                    .lock()
+                    .is_ok_and(|g| g.is_session_control_connected())
+                {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(15));
+            }
+            assert!(shared
+                .lock()
+                .map_err(|_| "runtime lock")?
+                .is_session_control_connected());
+
+            // Let several bridge ticks elapse while active session is SessionKind::Print and
+            // !bootstrapped_initial_pty. Zero ptyd.session_create calls may be dispatched.
+            thread::sleep(Duration::from_millis(300));
+
+            let mut ctl = connect_config_client(&socket, "owo-455-probe")?;
+            let mut list_params = Map::new();
+            list_params.insert("service_id".into(), Value::String("ptyd".into()));
+            list_params.insert("action".into(), Value::String("session_list".into()));
+            list_params.insert("arguments".into(), Value::Object(Map::new()));
+            let list_res = ctl.call("service.call", list_params.clone())?;
+            let sessions = list_res
+                .get("sessions")
+                .and_then(Value::as_array)
+                .ok_or("missing sessions array from ptyd.session_list")?;
+            assert!(
+                sessions.is_empty(),
+                "active SessionKind::Print with !bootstrapped_initial_pty must never dispatch ptyd.session_create; got sessions={sessions:?}"
+            );
+            {
+                let guard = shared.lock().map_err(|_| "runtime lock")?;
+                assert_eq!(guard.shell().left_rail().active_session_id(), "print:x1c-lab");
+                assert!(guard.shell().is_active_session_print());
+            }
+
+            // Now create a real PTY session externally and trigger a live ptyd refresh in Mux.
+            let mut create_args = Map::new();
+            create_args.insert("title".into(), Value::String("ext-shell".into()));
+            create_args.insert("cols".into(), json!(80));
+            create_args.insert("rows".into(), json!(24));
+            let mut create_params = Map::new();
+            create_params.insert("service_id".into(), Value::String("ptyd".into()));
+            create_params.insert("action".into(), Value::String("session_create".into()));
+            create_params.insert("arguments".into(), Value::Object(create_args));
+            let created = ctl.call("service.call", create_params)?;
+            let ext_id = created
+                .get("session")
+                .and_then(|s| s.get("session_id"))
+                .or_else(|| created.get("session_id"))
+                .and_then(Value::as_str)
+                .ok_or("missing session_id from external session_create")?
+                .to_owned();
+
+            {
+                let mut guard = shared.lock().map_err(|_| "runtime lock")?;
+                guard.pending_ptyd_refresh = true;
+            }
+
+            let refresh_deadline = Instant::now() + Duration::from_secs(3);
+            let mut hydrated_ext = false;
+            while Instant::now() < refresh_deadline {
+                if let Ok(guard) = shared.lock() {
+                    if guard
+                        .shell()
+                        .left_rail()
+                        .sessions()
+                        .iter()
+                        .any(|s| s.id == ext_id)
+                    {
+                        hydrated_ext = true;
+                        break;
+                    }
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+            assert!(hydrated_ext, "expected live ptyd refresh to hydrate {ext_id}");
+
+            // Let one more bridge tick settle, then verify Print tile & focus survived AND no
+            // extra PTY was auto-created or errored via stream.open on print:x1c-lab.
+            thread::sleep(Duration::from_millis(120));
+            let list_after = ctl.call("service.call", list_params)?;
+            let sessions_after = list_after
+                .get("sessions")
+                .and_then(Value::as_array)
+                .ok_or("missing sessions array after refresh")?;
+            assert_eq!(
+                sessions_after.len(),
+                1,
+                "expected only the 1 external PTY session; got {sessions_after:?}"
+            );
+            {
+                let guard = shared.lock().map_err(|_| "runtime lock")?;
+                let rail_ids: Vec<&str> = guard
+                    .shell()
+                    .left_rail()
+                    .sessions()
+                    .iter()
+                    .map(|s| s.id.as_str())
+                    .collect();
+                assert!(
+                    rail_ids.contains(&ext_id.as_str()) && rail_ids.contains(&"print:x1c-lab"),
+                    "expected both external PTY and print tile in rail; got {rail_ids:?}"
+                );
+                assert_eq!(guard.shell().left_rail().active_session_id(), "print:x1c-lab");
+                assert!(guard.shell().is_active_session_print());
+                assert_eq!(
+                    guard.last_ptyd_error(),
+                    None,
+                    "print focus across ptyd refresh must not emit spurious ptyd/stream.open error"
+                );
+            }
+            Ok(())
+        })();
+
+        stop.store(true, Ordering::Release);
+        let _ = worker.join();
+        ptyd.stop();
+        server.stop();
+        let _ = std::fs::remove_dir_all(&root);
+        test_res
     }
 }
