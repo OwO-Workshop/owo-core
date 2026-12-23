@@ -13,6 +13,8 @@ mod helper;
 mod osc133;
 #[path = "control_parity/screensaver.rs"]
 mod screensaver;
+#[path = "control_parity/telemetry.rs"]
+mod telemetry;
 use std::collections::BTreeSet;
 use std::fs;
 use std::io::Cursor;
@@ -383,6 +385,7 @@ const CASES: &[Case] = &[
     ("ptyd.session_create", presets::launch),
     ("ptyd.session_close", presets::close),
     ("ptyd.session_set_cwd", artifacts::set_cwd),
+    ("ptyd.session_telemetry", telemetry::replay),
     ("ptyd.artifact_list", artifacts::list),
     ("ptyd.artifact_open", artifacts::open),
     ("mux.open_link", links::replay),
@@ -673,4 +676,9 @@ fn auth_permissions_tier5_parity() -> Result {
     auth_permissions::perm_audit()?;
     auth_permissions::perm_guide()?;
     Ok(())
+}
+
+#[test]
+fn ptyd_session_telemetry_feeds_owo_stats_snapshot_without_legacy_scraping() -> Result {
+    telemetry::ptyd_session_telemetry_feeds_owo_stats_snapshot_without_legacy_scraping()
 }

@@ -20,7 +20,11 @@ use std::time::{Duration, Instant};
 use owo_ctl::{set_fd_cloexec, set_nosigpipe, wait_ready, ErrorCode, PollInterest};
 use serde_json::{json, Value};
 
-use crate::agent_profile::probe_foreground_process_name;
+use crate::agent_profile::{
+    parse_osc_program_status, parse_osc_session_resume, parse_osc_telemetry_payload,
+    probe_foreground_process_name, OscProgramStatus, OscSessionResume, SessionTelemetry,
+    MAX_OSC_PAYLOAD_BYTES,
+};
 use crate::ring::{
     redact_log_chunk, ScrollbackRing, DEFAULT_MAX_RING_BYTES, DEFAULT_MAX_RING_LINES,
 };
@@ -98,8 +102,8 @@ const SEMANTIC_EVENT_MIN_INTERVAL: Duration = Duration::from_secs(1);
 /// Quiescence duration after last output before transitioning `agent_state` from `busy` to `idle`.
 const IDLE_QUIESCENCE: Duration = Duration::from_secs(2);
 
-/// Maximum OSC payload bytes buffered across PTY read chunks while scanning for OSC 0/2/133.
-const MAX_OSC_BUF_BYTES: usize = 256;
+/// Maximum OSC payload bytes buffered across PTY read chunks while scanning for OSC 0/2/133/7501/7577/21337.
+const MAX_OSC_BUF_BYTES: usize = MAX_OSC_PAYLOAD_BYTES;
 
 /// Maximum characters preserved in a redacted `title_changed` semantic event.
 const MAX_SEMANTIC_TITLE_CHARS: usize = 128;
@@ -224,6 +228,24 @@ pub struct PtyLogChunk {
     pub direction: PtyLogDirection,
     pub message: String,
     pub payload: Value,
+}
+
+/// Explicit Open Telemetry update extracted from live PTY OSC sequences (`7501`/`7577`/`21337`)
+/// or natural child process exit.
+#[derive(Debug, Clone, PartialEq)]
+pub enum PtyTelemetryUpdate {
+    ProgramStatus(OscProgramStatus),
+    SessionResume(OscSessionResume),
+    CompactTelemetry(Box<SessionTelemetry>),
+    ChildExited,
+}
+
+/// Non-blocking telemetry update emitted by a live PTY reader thread for `owo-ptyd`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PtyTelemetryEvent {
+    pub session_id: String,
+    pub child_pid: u32,
+    pub update: PtyTelemetryUpdate,
 }
 
 /// Snapshot of live PTY metrics (scrollback bounds, attached viewers, dropped log count).
@@ -378,6 +400,7 @@ fn build_default_pty_env(
         ("COLORTERM", "truecolor"),
         ("TERM_PROGRAM", DEFAULT_TERM_PROGRAM),
         ("TERM_PROGRAM_VERSION", env!("CARGO_PKG_VERSION")),
+        ("PI_PROGRAM_STATUS", "1"),
     ];
     let caller_sets_locale = caller_env
         .iter()
@@ -505,6 +528,31 @@ impl PtyLogSink {
     }
 }
 
+struct PtyTelemetrySink {
+    session_id: String,
+    child_pid: u32,
+    tx: Option<SyncSender<PtyTelemetryEvent>>,
+    dropped: Arc<AtomicU64>,
+}
+
+impl PtyTelemetrySink {
+    fn emit(&self, update: PtyTelemetryUpdate) {
+        let Some(tx) = self.tx.as_ref() else {
+            return;
+        };
+        if tx
+            .try_send(PtyTelemetryEvent {
+                session_id: self.session_id.clone(),
+                child_pid: self.child_pid,
+                update,
+            })
+            .is_err()
+        {
+            self.dropped.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum OscState {
     Normal,
@@ -560,7 +608,13 @@ impl SemanticEventExtractor {
         }
     }
 
-    fn feed_chunk(&mut self, chunk: &[u8], now: Instant, out: &mut Vec<SemanticEvent>) {
+    fn feed_chunk(
+        &mut self,
+        chunk: &[u8],
+        now: Instant,
+        out: &mut Vec<SemanticEvent>,
+        telemetry_out: &mut Vec<PtyTelemetryUpdate>,
+    ) {
         let mut saw_non_osc_visible = false;
 
         for &b in chunk {
@@ -587,7 +641,7 @@ impl SemanticEventExtractor {
                 }
                 OscState::Osc => match b {
                     0x07 => {
-                        self.finish_osc(now, out);
+                        self.finish_osc(now, out, telemetry_out);
                         self.osc_state = OscState::Normal;
                     }
                     0x1b => {
@@ -603,7 +657,7 @@ impl SemanticEventExtractor {
                 },
                 OscState::OscEsc => {
                     if b == b'\\' {
-                        self.finish_osc(now, out);
+                        self.finish_osc(now, out, telemetry_out);
                         self.osc_state = OscState::Normal;
                     } else {
                         self.osc_buf.clear();
@@ -695,15 +749,20 @@ impl SemanticEventExtractor {
         }
     }
 
-    fn finish_osc(&mut self, now: Instant, out: &mut Vec<SemanticEvent>) {
+    fn finish_osc(
+        &mut self,
+        now: Instant,
+        out: &mut Vec<SemanticEvent>,
+        telemetry_out: &mut Vec<PtyTelemetryUpdate>,
+    ) {
         if self.osc_overflow || self.osc_buf.is_empty() {
             self.osc_buf.clear();
             self.osc_overflow = false;
             return;
         }
-        let raw = String::from_utf8_lossy(&self.osc_buf).into_owned();
-        self.osc_buf.clear();
-        let Some((code, body)) = raw.split_once(';') else {
+        let buf = std::mem::take(&mut self.osc_buf);
+        let raw_lossy = String::from_utf8_lossy(&buf);
+        let Some((code, body)) = raw_lossy.split_once(';') else {
             return;
         };
         match code {
@@ -768,6 +827,38 @@ impl SemanticEventExtractor {
                     });
                 }
             }
+            "7501" => {
+                if let Ok(strict) = std::str::from_utf8(&buf) {
+                    if let Some(status) = parse_osc_program_status(strict) {
+                        telemetry_out.push(PtyTelemetryUpdate::ProgramStatus(status));
+                    }
+                }
+            }
+            "7577" => {
+                if let Ok(strict) = std::str::from_utf8(&buf) {
+                    if let Some(resume) = parse_osc_session_resume(strict) {
+                        telemetry_out.push(PtyTelemetryUpdate::SessionResume(resume));
+                    }
+                }
+            }
+            "21337" => {
+                let Ok(strict) = std::str::from_utf8(&buf) else {
+                    return;
+                };
+                let is_versioned = strict
+                    .strip_prefix("21337;")
+                    .and_then(|rest| rest.split(';').next())
+                    .and_then(|seg| seg.split_once('='))
+                    .is_some_and(|(k, _)| k.trim().eq_ignore_ascii_case("v"));
+                if is_versioned {
+                    if let Some(telemetry) = parse_osc_telemetry_payload(strict) {
+                        telemetry_out
+                            .push(PtyTelemetryUpdate::CompactTelemetry(Box::new(telemetry)));
+                    }
+                } else if let Some(status) = parse_osc_program_status(strict) {
+                    telemetry_out.push(PtyTelemetryUpdate::ProgramStatus(status));
+                }
+            }
             _ => {}
         }
     }
@@ -814,6 +905,17 @@ impl LivePtySession {
         session_id: impl Into<String>,
         config: &PtySpawnConfig,
         log_tx: Option<SyncSender<PtyLogChunk>>,
+    ) -> Result<Self, PtyError> {
+        Self::spawn_with_sinks(session_id, config, log_tx, None)
+    }
+
+    /// Spawns a new real POSIX PTY child process with optional non-blocking semantic log and
+    /// explicit OSC telemetry sinks (`OSC 7501` / `OSC 7577` / `OSC 21337;v=2` + child exit).
+    pub fn spawn_with_sinks(
+        session_id: impl Into<String>,
+        config: &PtySpawnConfig,
+        log_tx: Option<SyncSender<PtyLogChunk>>,
+        telemetry_tx: Option<SyncSender<PtyTelemetryEvent>>,
     ) -> Result<Self, PtyError> {
         let session_id = session_id.into();
         if config.program.trim().is_empty() {
@@ -943,6 +1045,12 @@ impl LivePtySession {
             tx: log_tx,
             dropped: Arc::clone(&dropped_log_chunks),
         };
+        let telemetry_sink = PtyTelemetrySink {
+            session_id: session_id.clone(),
+            child_pid,
+            tx: telemetry_tx,
+            dropped: Arc::clone(&dropped_log_chunks),
+        };
         let reader_name = format!("ptyd-read-{child_pid}");
         let reader_thread = match thread::Builder::new().name(reader_name).spawn(move || {
             pty_reader_loop(
@@ -952,6 +1060,7 @@ impl LivePtySession {
                 alive_clone,
                 shutdown_clone,
                 reader_sink,
+                telemetry_sink,
             );
         }) {
             Ok(h) => h,
@@ -1366,6 +1475,7 @@ fn pty_reader_loop(
     alive: Arc<AtomicBool>,
     shutdown: Arc<AtomicBool>,
     log_sink: PtyLogSink,
+    telemetry_sink: PtyTelemetrySink,
 ) {
     let mut buf = [0u8; PTY_READ_BUF_BYTES];
     let raw_fd = master_read_fd.as_raw_fd();
@@ -1373,6 +1483,7 @@ fn pty_reader_loop(
     let mut dead_viewers: Vec<u64> = Vec::new();
     let mut extractor = SemanticEventExtractor::new();
     let mut semantic_events: Vec<SemanticEvent> = Vec::new();
+    let mut telemetry_updates: Vec<PtyTelemetryUpdate> = Vec::new();
 
     while !shutdown.load(Ordering::Acquire) {
         match wait_ready(raw_fd, PollInterest::Readable, Duration::from_millis(50)) {
@@ -1411,9 +1522,18 @@ fn pty_reader_loop(
                 }
             }
             semantic_events.clear();
-            extractor.feed_chunk(chunk, Instant::now(), &mut semantic_events);
+            telemetry_updates.clear();
+            extractor.feed_chunk(
+                chunk,
+                Instant::now(),
+                &mut semantic_events,
+                &mut telemetry_updates,
+            );
             for ev in semantic_events.drain(..) {
                 log_sink.emit_event(ev.name, ev.payload);
+            }
+            for upd in telemetry_updates.drain(..) {
+                telemetry_sink.emit(upd);
             }
         } else if n == 0 {
             break;
@@ -1454,6 +1574,7 @@ fn pty_reader_loop(
             None => json!({ "event": "session_exited" }),
         };
         log_sink.emit_event("session_exited", payload);
+        telemetry_sink.emit(PtyTelemetryUpdate::ChildExited);
     }
     if let Ok(mut guard) = output.lock() {
         for viewer in guard.viewers.drain(..) {
@@ -1838,6 +1959,7 @@ mod teardown {
         assert!(unset.contains(&("COLORTERM", "truecolor")));
         assert!(unset.contains(&("TERM_PROGRAM", "OwO-Mux")));
         assert!(unset.contains(&("TERM_PROGRAM_VERSION", env!("CARGO_PKG_VERSION"))));
+        assert!(unset.contains(&("PI_PROGRAM_STATUS", "1")));
         assert!(unset.contains(&("LANG", "en_US.UTF-8")));
 
         let empty_parent = build_default_pty_env(Some(OsStr::new("")), Some(OsStr::new("")), &[]);
@@ -2144,6 +2266,7 @@ mod teardown {
     fn semantic_event_extractor_parses_osc133_rate_limits_spinners_and_redacts_titles() {
         let mut ex = SemanticEventExtractor::new();
         let mut events = Vec::new();
+        let mut telemetry = Vec::new();
         let t0 = Instant::now();
 
         // 50 spinner redraws emit only the first `agent_state` (`busy`) transition.
@@ -2152,11 +2275,13 @@ mod teardown {
                 format!("\r·{i} Thinking…").as_bytes(),
                 t0 + Duration::from_millis(u64::from(i) * 40),
                 &mut events,
+                &mut telemetry,
             );
         }
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].name, "agent_state");
         assert_eq!(events[0].payload["state"], "busy");
+        assert!(telemetry.is_empty());
 
         // After idle quiescence, transitions once to `idle`.
         events.clear();
@@ -2168,8 +2293,8 @@ mod teardown {
         // OSC 133;C and 133;D;1 split across chunks emit `command_started` + `command_finished(1)`.
         events.clear();
         let t1 = t0 + Duration::from_secs(7);
-        ex.feed_chunk(b"\x1b]133;", t1, &mut events);
-        ex.feed_chunk(b"C\x07\x1b]133;D;1\x1b\\", t1, &mut events);
+        ex.feed_chunk(b"\x1b]133;", t1, &mut events, &mut telemetry);
+        ex.feed_chunk(b"C\x07\x1b]133;D;1\x1b\\", t1, &mut events, &mut telemetry);
         assert_eq!(events.len(), 2);
         assert_eq!(events[0].name, "command_started");
         assert_eq!(events[1].name, "command_finished");
@@ -2177,23 +2302,119 @@ mod teardown {
 
         // Standalone bells in a burst are rate-limited to 1/s.
         events.clear();
-        ex.feed_chunk(b"\x07\x07\x07\x07", t1, &mut events);
+        ex.feed_chunk(b"\x07\x07\x07\x07", t1, &mut events, &mut telemetry);
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].name, "bell");
 
         // Title change redacts secrets and deduplicates identical titles.
         events.clear();
         let t2 = t1 + Duration::from_secs(2);
-        ex.feed_chunk(b"\x1b]2;deploy sk-secret1234567890\x07", t2, &mut events);
+        ex.feed_chunk(
+            b"\x1b]2;deploy sk-secret1234567890\x07",
+            t2,
+            &mut events,
+            &mut telemetry,
+        );
         ex.feed_chunk(
             b"\x1b]2;deploy sk-secret1234567890\x07",
             t2 + Duration::from_secs(2),
             &mut events,
+            &mut telemetry,
         );
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].name, "title_changed");
         let title = events[0].payload["title"].as_str().unwrap_or("");
         assert!(!title.contains("sk-secret1234567890"));
         assert!(title.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn semantic_event_extractor_extracts_osc_7501_7577_and_21337_v2_across_chunks()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::agent_profile::{OscProgramStatusKind, OscProgramStatusState};
+
+        let mut ex = SemanticEventExtractor::new();
+        let mut events = Vec::new();
+        let mut telemetry = Vec::new();
+        let t0 = Instant::now();
+
+        // 1. OSC 7501 blocked/permission with base64 message ("Allow bash?") split across chunks.
+        ex.feed_chunk(
+            b"\x1b]7501;state=blocked:kind=permission:app=pi:",
+            t0,
+            &mut events,
+            &mut telemetry,
+        );
+        ex.feed_chunk(
+            b"progress=40:msg=QWxsb3cgYmFzaD8=\x07",
+            t0,
+            &mut events,
+            &mut telemetry,
+        );
+        assert_eq!(telemetry.len(), 1);
+        let PtyTelemetryUpdate::ProgramStatus(status) = &telemetry[0] else {
+            return Err(format!("expected ProgramStatus, got {:?}", telemetry[0]).into());
+        };
+        assert_eq!(status.state, OscProgramStatusState::Blocked);
+        assert_eq!(status.kind, OscProgramStatusKind::Permission);
+        assert_eq!(status.app.as_deref(), Some("pi"));
+        assert_eq!(status.progress, Some(40));
+        assert_eq!(status.message.as_deref(), Some("Allow bash?"));
+
+        // 2. OSC 7577 session resume (ST terminated).
+        telemetry.clear();
+        ex.feed_chunk(
+            b"\x1b]7577;app=pi:session_id=pi-sess-1:resume=res_tok_99\x1b\\",
+            t0,
+            &mut events,
+            &mut telemetry,
+        );
+        assert_eq!(telemetry.len(), 1);
+        let PtyTelemetryUpdate::SessionResume(res) = &telemetry[0] else {
+            return Err(format!("expected SessionResume, got {:?}", telemetry[0]).into());
+        };
+        assert_eq!(res.app.as_deref(), Some("pi"));
+        assert_eq!(res.session_id.as_deref(), Some("pi-sess-1"));
+        assert_eq!(res.resume.as_deref(), Some("res_tok_99"));
+        assert!(!res.clear);
+
+        // 3. Compact OSC 21337;v=2 telemetry > 256 bytes (verifying MAX_OSC_PAYLOAD_BYTES buffer).
+        telemetry.clear();
+        let long_msg = "A".repeat(240);
+        // Base64 of 240 'A's is 80 * "QUFB" = 320 bytes (> legacy 256 B cap).
+        let b64_long = "QUFB".repeat(80);
+        let osc_v2 = format!(
+            "\x1b]21337;v=2;agent=pi;provider=anthropic;model=claude-sonnet-4-6;used=6400;win=10000;cost=0.42;status=working;msg={b64_long}\x07"
+        );
+        assert!(osc_v2.len() > 350);
+        ex.feed_chunk(osc_v2.as_bytes(), t0, &mut events, &mut telemetry);
+        assert_eq!(telemetry.len(), 1);
+        let PtyTelemetryUpdate::CompactTelemetry(t) = &telemetry[0] else {
+            return Err(format!("expected CompactTelemetry, got {:?}", telemetry[0]).into());
+        };
+        assert_eq!(t.agent.as_deref(), Some("pi"));
+        assert_eq!(t.provider.as_deref(), Some("anthropic"));
+        assert_eq!(t.model.as_deref(), Some("claude-sonnet-4-6"));
+        assert_eq!(t.ctx_pct, Some(64));
+        assert_eq!(t.cost_usd, Some(0.42));
+        assert_eq!(t.status, Some(OscProgramStatusState::Working));
+        assert_eq!(t.attention_message.as_deref(), Some(long_msg.as_str()));
+
+        // 4. Malformed / out-of-range / unsupported-version / invalid-UTF8 OSC 21337;v=*
+        //    must fail closed even when a valid `status=` field is also present.
+        for bad in [
+            b"\x1b]21337;v=2;ctx=101;cost=-1.0\x07".as_slice(),
+            b"\x1b]21337;v=2;status=blocked;ctx=101;cost=-1.0\x07".as_slice(),
+            b"\x1b]21337;v=99;status=blocked\x07".as_slice(),
+            b"\x1b]21337;v=2;agent=pi\xff;status=working\x07".as_slice(),
+        ] {
+            telemetry.clear();
+            ex.feed_chunk(bad, t0, &mut events, &mut telemetry);
+            assert!(
+                telemetry.is_empty(),
+                "expected malformed OSC 21337 to fail closed, got {telemetry:?}"
+            );
+        }
+        Ok(())
     }
 }

@@ -33,6 +33,9 @@ pub const STATE_KEY_HW_DISPLAY_ACTIVE: &str = "hw.display_active";
 /// Authoritative `StateTable` key published by `owo-ptyd`.
 pub const STATE_KEY_PTYD_OVERVIEW: &str = "overview";
 
+/// Authoritative `StateTable` usage summary key published by `owo-ptyd` (`ptyd.usage`).
+pub const STATE_KEY_PTYD_USAGE: &str = "usage";
+
 /// Retained `StateTable` key published by `owo-stats` (`stats.card`).
 pub const STATE_KEY_STATS_CARD: &str = "card";
 
@@ -270,6 +273,9 @@ pub struct StatsEngine {
     cadence_ms: u64,
     gate: DisplayGateState,
     usage: UsageMetrics,
+    ctx_from_ptyd: bool,
+    window_5h_from_ptyd: bool,
+    window_7d_from_ptyd: bool,
     sessions: SessionsSummary,
     sessions_from_ptyd: bool,
     next_tick_mono_ms: Option<u64>,
@@ -288,6 +294,9 @@ impl StatsEngine {
             cadence_ms: config.cadence_ms,
             gate: DisplayGateState::default(),
             usage: UsageMetrics::default(),
+            ctx_from_ptyd: false,
+            window_5h_from_ptyd: false,
+            window_7d_from_ptyd: false,
             sessions: SessionsSummary::default(),
             sessions_from_ptyd: false,
             next_tick_mono_ms: None,
@@ -377,6 +386,7 @@ impl StatsEngine {
     pub fn apply_state_snapshot(&mut self, entries: &[StateEntry]) -> bool {
         let mut saw_hw_display = false;
         let mut saw_ptyd_overview = false;
+        let mut saw_ptyd_usage = false;
         let mut changed = false;
 
         for entry in entries {
@@ -388,6 +398,9 @@ impl StatsEngine {
             } else {
                 if entry.service_id == PTYD_SERVICE_ID && entry.key == STATE_KEY_PTYD_OVERVIEW {
                     saw_ptyd_overview = true;
+                }
+                if entry.service_id == PTYD_SERVICE_ID && entry.key == STATE_KEY_PTYD_USAGE {
+                    saw_ptyd_usage = true;
                 }
                 if self.apply_aux_payload(&entry.service_id, &entry.key, &entry.payload) {
                     changed = true;
@@ -405,6 +418,9 @@ impl StatsEngine {
                 self.sessions = empty;
                 changed = true;
             }
+        }
+        if !saw_ptyd_usage && self.clear_ptyd_owned_usage() {
+            changed = true;
         }
 
         changed
@@ -433,6 +449,9 @@ impl StatsEngine {
                     return true;
                 }
             }
+            if delta.service_id == PTYD_SERVICE_ID && delta.key == STATE_KEY_PTYD_USAGE {
+                return self.clear_ptyd_owned_usage();
+            }
             return false;
         }
 
@@ -440,6 +459,23 @@ impl StatsEngine {
             return self.apply_aux_payload(&delta.service_id, &delta.key, payload);
         }
         false
+    }
+
+    fn clear_ptyd_owned_usage(&mut self) -> bool {
+        let prev = self.usage;
+        if self.ctx_from_ptyd {
+            self.usage.ctx_pct = None;
+            self.ctx_from_ptyd = false;
+        }
+        if self.window_5h_from_ptyd {
+            self.usage.window_5h_pct = None;
+            self.window_5h_from_ptyd = false;
+        }
+        if self.window_7d_from_ptyd {
+            self.usage.window_7d_pct = None;
+            self.window_7d_from_ptyd = false;
+        }
+        self.usage != prev
     }
 
     fn apply_aux_payload(
@@ -460,8 +496,59 @@ impl StatsEngine {
             }
             return false;
         }
+        if service_id == PTYD_SERVICE_ID && key == STATE_KEY_PTYD_USAGE {
+            let prev = self.usage;
+            let explicit_clear = payload
+                .get("clear")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if explicit_clear {
+                let _ = self.clear_ptyd_owned_usage();
+                return self.usage != prev;
+            }
+            apply_ptyd_usage_field(
+                payload,
+                &["ctx_pct", "context_pct", "ctx"],
+                &mut self.usage.ctx_pct,
+                &mut self.ctx_from_ptyd,
+                true,
+            );
+            apply_ptyd_usage_field(
+                payload,
+                &["window_5h_pct", "usage_5h_pct", "5h_pct", "5h"],
+                &mut self.usage.window_5h_pct,
+                &mut self.window_5h_from_ptyd,
+                false,
+            );
+            apply_ptyd_usage_field(
+                payload,
+                &["window_7d_pct", "usage_7d_pct", "7d_pct", "7d"],
+                &mut self.usage.window_7d_pct,
+                &mut self.window_7d_from_ptyd,
+                false,
+            );
+            return self.usage != prev;
+        }
         if matches!(key, "usage" | "quota" | "metrics" | "context") {
+            let parsed_ctx = extract_opt_pct_field(payload, &["ctx_pct", "context_pct", "ctx"]);
+            let parsed_5h = extract_opt_pct_field(
+                payload,
+                &["window_5h_pct", "usage_5h_pct", "5h_pct", "5h"],
+            );
+            let parsed_7d = extract_opt_pct_field(
+                payload,
+                &["window_7d_pct", "usage_7d_pct", "7d_pct", "7d"],
+            );
             if let Some(next_usage) = self.usage.merge_from_map(payload) {
+                if parsed_ctx.is_some() {
+                    self.ctx_from_ptyd = false;
+                }
+                if parsed_5h.is_some() {
+                    self.window_5h_from_ptyd = false;
+                }
+                if parsed_7d.is_some() {
+                    self.window_7d_from_ptyd = false;
+                }
                 if next_usage != self.usage {
                     self.usage = next_usage;
                     return true;
@@ -520,12 +607,15 @@ impl StatsEngine {
     pub fn set_usage(&mut self, params: SetUsageParams) {
         if let Some(v) = params.ctx_pct {
             self.usage.ctx_pct = Some(clamp_pct(v));
+            self.ctx_from_ptyd = false;
         }
         if let Some(v) = params.window_5h_pct {
             self.usage.window_5h_pct = Some(clamp_pct(v));
+            self.window_5h_from_ptyd = false;
         }
         if let Some(v) = params.window_7d_pct {
             self.usage.window_7d_pct = Some(clamp_pct(v));
+            self.window_7d_from_ptyd = false;
         }
         if let Some(active) = params.active_sessions {
             self.sessions_from_ptyd = false;
@@ -689,6 +779,47 @@ impl StatsEngine {
 
 fn is_hw_display_key(service_id: &str, key: &str) -> bool {
     service_id == HW_SERVICE_ID && matches!(key, STATE_KEY_HW_DISPLAY_ACTIVE | "display_active")
+}
+
+fn extract_opt_pct_field(map: &Map<String, Value>, keys: &[&str]) -> Option<Option<f32>> {
+    for &key in keys {
+        if let Some(val) = map.get(key) {
+            if val.is_null() {
+                return Some(None);
+            }
+            if let Some(num) = val.as_f64() {
+                return Some(Some(clamp_pct(num as f32)));
+            }
+        }
+    }
+    None
+}
+
+fn apply_ptyd_usage_field(
+    payload: &Map<String, Value>,
+    keys: &[&str],
+    slot: &mut Option<f32>,
+    owned_by_ptyd: &mut bool,
+    null_clears_unowned: bool,
+) {
+    match extract_opt_pct_field(payload, keys) {
+        Some(Some(val)) => {
+            *slot = Some(val);
+            *owned_by_ptyd = true;
+        }
+        Some(None) => {
+            if *owned_by_ptyd || null_clears_unowned {
+                *slot = None;
+                *owned_by_ptyd = false;
+            }
+        }
+        None => {
+            if *owned_by_ptyd {
+                *slot = None;
+                *owned_by_ptyd = false;
+            }
+        }
+    }
 }
 
 pub(crate) fn to_json_map<T: Serialize>(value: &T) -> Result<Map<String, Value>, StatsError> {
