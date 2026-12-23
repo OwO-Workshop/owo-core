@@ -26,6 +26,9 @@ class CompanionAudit(unittest.TestCase):
         sample = '''
 fn cmd(name: &str) -> CommandSpec { CommandSpec { name: name.to_owned() } }
 pub fn print_ability_manifest() -> AbilityManifest {
+    // cmd("print.commented_out", "ignored")
+    /* cmd("print.block_commented", "ignored") */
+    let _ = self.cmd("ignored");
     let commands = vec![
         cmd(
             "print.list_printers",
@@ -35,6 +38,10 @@ pub fn print_ability_manifest() -> AbilityManifest {
     ];
     let _ = self.call_simple_cmd(args);
 }
+#[cfg(test)]
+mod tests {
+    fn helper() { cmd("print.test_only"); }
+}
 '''
         self.assertEqual(declarations("print", sample), ["print.list_printers", "print.slice"])
 
@@ -42,11 +49,15 @@ pub fn print_ability_manifest() -> AbilityManifest {
         with self.assertRaises(ValueError):
             declarations("speak", 'CommandSpec(name: "speak.status"), CommandSpec(name: variable)')
         with self.assertRaises(ValueError):
-            declarations("print", 'fn cmd(n: &str) {}\ncmd("print.slice"), cmd(variable)')
+            declarations("print", 'pub fn print_ability_manifest() { cmd("print.slice"); cmd(variable); }')
         with self.assertRaises(ValueError):
-            declarations("print", 'fn cmd(n: &str) {}\ncmd("other.slice")')
+            declarations("print", 'pub fn print_ability_manifest() { cmd("other.slice"); }')
         with self.assertRaises(ValueError):
-            declarations("print", 'fn cmd(n: &str) {}')
+            declarations("print", 'pub fn print_ability_manifest() { cmd("print.slice"); CommandSpec { name: "print.extra".into() }; }')
+        with self.assertRaises(ValueError):
+            declarations("print", 'pub fn print_ability_manifest() {}')
+        with self.assertRaises(ValueError):
+            declarations("print", 'fn other() { cmd("print.slice"); }')
 
     def test_drift_in_either_direction_or_revision(self):
         snapshot = {"actions": ["speak.status"], "source": "rev"}
@@ -62,7 +73,7 @@ pub fn print_ability_manifest() -> AbilityManifest {
             repo = root / "owo-print-v2"
             (repo / "src").mkdir(parents=True)
             (repo / "src/service.rs").write_text(
-                'fn cmd(n: &str) {}\nfn m() { cmd("print.get_status"); }\n',
+                'fn cmd(n: &str) {}\npub fn print_ability_manifest() { cmd("print.get_status"); }\n',
                 encoding="utf-8",
             )
             subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)

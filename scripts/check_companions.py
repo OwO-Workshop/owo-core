@@ -17,10 +17,63 @@ SOURCES = {
 INVENTORY = Path(__file__).resolve().parents[1] / "spec/control-parity/inventory.json"
 
 
+def _rust_fn_body(text, fn_name):
+    """Extract a Rust function's brace-delimited body with comments stripped."""
+    match = re.search(rf"\bfn\s+{re.escape(fn_name)}\b", text)
+    if not match:
+        return None
+    i, n = match.end(), len(text)
+    out = []
+    depth = 0
+    started = False
+    while i < n:
+        ch = text[i]
+        nxt = text[i + 1] if i + 1 < n else ""
+        if ch == "/" and nxt == "/":
+            end = text.find("\n", i + 2)
+            i = n if end == -1 else end + 1
+            if started:
+                out.append("\n")
+            continue
+        if ch == "/" and nxt == "*":
+            end = text.find("*/", i + 2)
+            if end == -1:
+                return None
+            i = end + 2
+            continue
+        if ch == '"':
+            j = i + 1
+            while j < n:
+                if text[j] == "\\":
+                    j += 2
+                    continue
+                if text[j] == '"':
+                    j += 1
+                    break
+                j += 1
+            if started:
+                out.append(text[i:j])
+            i = j
+            continue
+        if ch == "{":
+            depth += 1
+            started = True
+        elif ch == "}":
+            depth -= 1
+            if started and depth == 0:
+                return "".join(out)
+        if started:
+            out.append(ch)
+        i += 1
+    return None
+
+
 def declarations(service, text):
     if service == "print":
-        body = re.sub(r"\bfn\s+cmd\s*\(", "", text)
-        constructor = r"\bcmd\s*\("
+        body = _rust_fn_body(text, "print_ability_manifest")
+        if body is None or re.search(r"\bCommandSpec\s*\{", body):
+            raise ValueError(f"{service}: inspect changed command declarations in {SOURCES[service]}")
+        constructor = r"(?<![.:])\bcmd\s*\("
         pattern = constructor + r'\s*"print\.([a-z0-9_]+)"'
     else:
         harness = service == "harness"

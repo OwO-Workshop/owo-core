@@ -461,21 +461,19 @@ def stage(product, source, destination):
     binary = PRODUCTS[product]
     if product == 'print':
         run('cargo', 'build', '--locked', '--release', '--bin', binary)
-        if not os.access(source / 'target/release' / binary, os.X_OK):
+        print_bin = source / 'target/release' / binary
+        if not (print_bin.is_file() and os.access(print_bin, os.X_OK)):
             raise RuntimeError('missing print executable')
         run('bash', 'scripts/package-app.sh', '--sign', '--bundle-version', bundle_version,
-            '--binary', source / 'target/release' / binary, '--out', staged_apps_dir)
-        run('codesign', '--verify', '--deep', '--strict', app)
-        (destination / binary).unlink(missing_ok=True)
-        (destination / 'libexec' / binary).unlink(missing_ok=True)
-        return
-    targets = [binary] + (['owo-core-xpc'] if product == 'speak' else [])
-    for name in targets:
-        run('swift', 'build', '-c', 'release', '--product', name)
-    run('bash', 'scripts/bundle-app.sh', *(source / '.build/release' / name for name in targets), staged_apps_dir)
-    # Both owo-speak and owo-macros (since owo-macros#36/#38) sign inside scripts/bundle-app.sh
-    # with Hardened Runtime, unified Dev<->Prod DR, and entitlements; never re-sign and strip them.
-    run('codesign', '--verify', '--deep', '--strict', app)
+            '--binary', print_bin, '--out', staged_apps_dir)
+    else:
+        targets = [binary] + (['owo-core-xpc'] if product == 'speak' else [])
+        for name in targets:
+            run('swift', 'build', '-c', 'release', '--product', name)
+        run('bash', 'scripts/bundle-app.sh', *(source / '.build/release' / name for name in targets), staged_apps_dir)
+    # Companion packaging scripts sign with Hardened Runtime, unified Dev<->Prod DR, and
+    # entitlements; never re-sign and strip them. Verify with `-v` so DRs are checked too.
+    run('codesign', '--verify', '--deep', '--strict', '-v', '--', app)
     (destination / binary).unlink(missing_ok=True)
     (destination / 'libexec' / binary).unlink(missing_ok=True)
 
@@ -873,7 +871,7 @@ def _resolve_target_exe(new, binary, relative, swapped_apps=None):
 
 
 def _check_launchd_program_exists_in_new(stdout, releases_root, new_release, binary):
-    """Fail closed before swapping if a launchd plist points at a legacy root path absent from `new`."""
+    """Fail closed before swapping if a launchd plist points at a path invalidated by `new`."""
     current_prefix = f'{releases_root}/current/'
     for line in stdout.splitlines():
         stripped = line.strip()
@@ -884,6 +882,12 @@ def _check_launchd_program_exists_in_new(stdout, releases_root, new_release, bin
                 # Only reject when `new` actually has canonical layout populated (non-empty) and
                 # lacks `rel` (keeps minimal test fixtures without copied binaries unaffected).
                 if (new_release / 'bin').is_dir() and not (new_release / rel).exists():
+                    raise RuntimeError(f'legacy LaunchAgent path for {binary}; run owo daemon install')
+            elif binary in BINARY_APPS and (new_release / STAGED_APPS_DIRNAME / BINARY_APPS[binary]).is_dir():
+                user_bundle_prefix = f'{Path.home() / "Applications" / BINARY_APPS[binary]}/'
+                sys_apps = Path('/Applications')
+                if (prog.startswith(user_bundle_prefix) and sys_apps.is_dir()
+                        and not sys_apps.is_symlink() and os.access(sys_apps, os.W_OK)):
                     raise RuntimeError(f'legacy LaunchAgent path for {binary}; run owo daemon install')
 
 
@@ -903,6 +907,13 @@ def restart(product, old, new, swapped_apps=None):
     if (product == 'macros' and active) or 'macros' in online:
         if control(old, 'macros', 'status').get('capturing') is not False:
             raise RuntimeError('Macros is capturing')
+    if (product == 'print' and active) or 'print' in online:
+        printers = control(old, 'print', 'list_printers').get('printers')
+        if not isinstance(printers, list) or any(
+            not isinstance(p, dict) or p.get('state') not in ('idle', 'finish', 'failed', 'offline')
+            for p in printers
+        ):
+            raise RuntimeError('Print is busy')
 
     # Auto-restart owo-ptyd only when strictly 0 live PTY sessions exist.
     if product == 'core' and 'ptyd' in online and _ptyd_has_zero_live_sessions(old):
@@ -939,7 +950,9 @@ def restart(product, old, new, swapped_apps=None):
                 if f'pid = {active[binary][0]}\n' not in result.stdout:
                     if binary == 'owod':
                         raise RuntimeError('different launchd hub')
-                    if 'program = ' in result.stdout and str(old.parent) not in result.stdout:
+                    if ('program = ' in result.stdout
+                            and str(old.parent) not in result.stdout
+                            and str(active[binary][1]) not in result.stdout):
                         continue
                     raise RuntimeError(f'different launchd {binary}')
                 _check_launchd_program_exists_in_new(result.stdout, old.parent, new, binary)
