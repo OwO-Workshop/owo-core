@@ -358,6 +358,17 @@ pub fn decode_owor_rgba8_frame(bytes: &[u8]) -> Option<PrintCameraFrame> {
     })
 }
 
+/// Outcome of polling an attached `OWOR` camera [`ShmRegion`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PrintShmPoll {
+    /// No newly committed seqlock frame (detached, seq == 0, writer in progress, or unchanged).
+    Unchanged,
+    /// A newly committed valid `OWOR` RGBA8 frame was decoded.
+    Frame(PrintCameraFrame),
+    /// A newly committed seqlock payload failed `OWOR` validation (fail closed).
+    Malformed,
+}
+
 /// Read-only `ShmRegion` receiver for `owo-printd` `OWOR` RGBA8 camera frames.
 pub struct PrintShmReceiver {
     region: Option<ShmRegion>,
@@ -398,21 +409,35 @@ impl PrintShmReceiver {
         self.region.is_some()
     }
 
-    /// Polls the attached `ShmRegion` seqlock without decoding when the sequence is unchanged.
-    pub fn poll_frame(&mut self) -> Option<PrintCameraFrame> {
-        let region = self.region.as_ref()?;
+    /// Polls the attached `ShmRegion` seqlock, distinguishing idle/unchanged frames from
+    /// newly committed malformed `OWOR` payloads so callers can fail closed with backoff.
+    pub fn poll_frame_status(&mut self) -> PrintShmPoll {
+        let Some(region) = self.region.as_ref() else {
+            return PrintShmPoll::Unchanged;
+        };
         let current_seq = region.seq();
         if current_seq == 0 || (current_seq & 1) != 0 || current_seq == self.last_seq {
-            return None;
+            return PrintShmPoll::Unchanged;
         }
         let Ok((seq, _flags)) = region.read_slot(&mut self.scratch, 64) else {
-            return None;
+            return PrintShmPoll::Unchanged;
         };
         if seq == 0 || seq == self.last_seq {
-            return None;
+            return PrintShmPoll::Unchanged;
         }
         self.last_seq = seq;
-        decode_owor_rgba8_frame(&self.scratch)
+        match decode_owor_rgba8_frame(&self.scratch) {
+            Some(frame) => PrintShmPoll::Frame(frame),
+            None => PrintShmPoll::Malformed,
+        }
+    }
+
+    /// Polls the attached `ShmRegion` seqlock without decoding when the sequence is unchanged.
+    pub fn poll_frame(&mut self) -> Option<PrintCameraFrame> {
+        match self.poll_frame_status() {
+            PrintShmPoll::Frame(frame) => Some(frame),
+            PrintShmPoll::Unchanged | PrintShmPoll::Malformed => None,
+        }
     }
 }
 
@@ -854,5 +879,51 @@ mod tests {
             assert!(scene.quads.iter().any(|q| q.id == "print_ams_swatch_1"));
             assert!(scene.texts.iter().any(|t| t.id == "print_telemetry_temps"));
         }
+    }
+
+    #[test]
+    fn print_shm_receiver_poll_frame_status_distinguishes_unchanged_valid_and_malformed(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = std::env::temp_dir().join(format!(
+            "owo-mux-print-shm-unit-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir)?;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
+        let (writer, fd) = ShmRegion::create_unlinked(&dir, 4_096)?;
+
+        let mut rx = PrintShmReceiver::new();
+        assert_eq!(rx.poll_frame_status(), PrintShmPoll::Unchanged);
+        rx.attach_shm_fd(&fd)?;
+        drop(fd);
+        assert!(rx.is_attached());
+        assert_eq!(rx.poll_frame_status(), PrintShmPoll::Unchanged);
+
+        let rgba = vec![0xABu8; 4 * 2 * 4];
+        let valid = encode_owor(4, 2, 77_001, &rgba);
+        writer.write_slot(&valid, 0)?;
+
+        match rx.poll_frame_status() {
+            PrintShmPoll::Frame(frame) => {
+                assert_eq!(frame.width, 4);
+                assert_eq!(frame.height, 2);
+                assert_eq!(frame.timestamp_ms, 77_001);
+                assert_eq!(frame.rgba.as_slice(), rgba.as_slice());
+            }
+            other => return Err(format!("expected valid OWOR frame, got {other:?}").into()),
+        }
+        // Same seqlock seq must not re-decode.
+        assert_eq!(rx.poll_frame_status(), PrintShmPoll::Unchanged);
+
+        // Corrupt OWOR payload must report Malformed (fail closed).
+        writer.write_slot(b"BAD!corrupt_payload", 0)?;
+        assert_eq!(rx.poll_frame_status(), PrintShmPoll::Malformed);
+
+        rx.detach();
+        assert!(!rx.is_attached());
+        assert_eq!(rx.poll_frame_status(), PrintShmPoll::Unchanged);
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
     }
 }

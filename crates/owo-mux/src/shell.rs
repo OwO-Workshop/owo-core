@@ -5257,11 +5257,19 @@ impl BoringShell {
         self.session_picker_idx
     }
 
+    /// Returns the active printer `device_id` when a `print:<device_id>` tile is focused.
+    #[must_use]
+    pub fn active_print_device_id(&self) -> Option<&str> {
+        self.left_rail
+            .active_session_id()
+            .strip_prefix(crate::print_view::PRINT_SESSION_ID_PREFIX)
+            .filter(|id| !id.is_empty())
+    }
+
     /// Returns the active [`crate::print_view::PrintViewState`] when a `print:<device_id>` tile is focused.
     #[must_use]
     pub fn active_print_view(&self) -> Option<&crate::print_view::PrintViewState> {
-        let sid = self.left_rail.active_session_id();
-        let device_id = sid.strip_prefix(crate::print_view::PRINT_SESSION_ID_PREFIX)?;
+        let device_id = self.active_print_device_id()?;
         self.print_views.get(device_id)
     }
 
@@ -19996,5 +20004,26 @@ mod helper_intent_tests {
             } if service_id == "print"
         ));
         Ok(())
+    }
+
+    #[test]
+    fn ticket_458_active_print_device_id_tracks_print_tile_focus() {
+        let mut shell = BoringShell::new();
+        let initial_sid = shell.left_rail().active_session_id().to_owned();
+        assert_eq!(shell.active_print_device_id(), None);
+        let x1c = crate::print_view::PrintViewState {
+            device_id: "x1c-lab".into(),
+            device_name: "Bambu X1C".into(),
+            state: "printing".into(),
+            ..crate::print_view::PrintViewState::default()
+        };
+        shell.print_views.insert("x1c-lab".into(), x1c);
+        shell
+            .left_rail_mut()
+            .upsert_print_session("print:x1c-lab", "Bambu X1C", "printing");
+        assert!(shell.select_session("print:x1c-lab"));
+        assert_eq!(shell.active_print_device_id(), Some("x1c-lab"));
+        assert!(shell.select_session(&initial_sid));
+        assert_eq!(shell.active_print_device_id(), None);
     }
 }

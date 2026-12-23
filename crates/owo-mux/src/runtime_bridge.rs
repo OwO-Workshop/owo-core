@@ -390,6 +390,7 @@ fn output_reaction_hash(topic: &str, summary: &str) -> u64 {
 }
 
 const DEFAULT_SHM_REQUEST_BYTES: u32 = 64 * 1024;
+const PRINT_CAMERA_SHM_REQUEST_BYTES: u32 = 16 * 1024 * 1024;
 const HABITAT_X: f64 = SHELL_PAD_X + 10.0;
 const HABITAT_Y: f64 = SHELL_PAD_Y + TOP_BAR_HEIGHT + SHELL_GAP_Y + 10.0;
 const HABITAT_W: f64 = LEFT_RAIL_WIDTH - 20.0;
@@ -997,6 +998,14 @@ pub struct MuxRuntime<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> {
     hub_connection_state: HubConnectionState,
     hub_status_message: Option<String>,
     last_shm_error: Option<String>,
+    print_shm_receiver: crate::print_view::PrintShmReceiver,
+    print_shm_stream_id: Option<u32>,
+    print_shm_device_id: Option<String>,
+    print_shm_backoff: ReconnectMachine,
+    print_shm_retry_after: Option<Instant>,
+    last_print_shm_error: Option<String>,
+    corrupt_print_shm_frames: u64,
+    pending_print_shm_close: Option<(u32, &'static str)>,
     minigame_active: bool,
     skin_fallback_notice: Option<String>,
     prev_cpu_ticks: Option<Vec<[u32; 4]>>,
@@ -1389,6 +1398,21 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             hub_connection_state: HubConnectionState::Disconnected,
             hub_status_message: None,
             last_shm_error: None,
+            print_shm_receiver: crate::print_view::PrintShmReceiver::new(),
+            print_shm_stream_id: None,
+            print_shm_device_id: None,
+            print_shm_backoff: ReconnectMachine::new(
+                BackoffConfig {
+                    initial_ms: 500,
+                    max_ms: 10_000,
+                    jitter_pct: 25,
+                },
+                u64::from(std::process::id()) ^ 0x5052_494E,
+            ),
+            print_shm_retry_after: None,
+            last_print_shm_error: None,
+            corrupt_print_shm_frames: 0,
+            pending_print_shm_close: None,
             minigame_active: false,
             skin_fallback_notice: None,
             prev_cpu_ticks: None,
@@ -2514,6 +2538,142 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         }
     }
 
+    #[must_use]
+    pub fn is_print_shm_attached(&self) -> bool {
+        self.print_shm_receiver.is_attached()
+    }
+
+    #[must_use]
+    pub const fn print_shm_stream_id(&self) -> Option<u32> {
+        self.print_shm_stream_id
+    }
+
+    #[must_use]
+    pub fn print_shm_device_id(&self) -> Option<&str> {
+        self.print_shm_device_id.as_deref()
+    }
+
+    #[must_use]
+    pub fn last_print_shm_error(&self) -> Option<&str> {
+        self.last_print_shm_error.as_deref()
+    }
+
+    #[must_use]
+    pub const fn corrupt_print_shm_frames(&self) -> u64 {
+        self.corrupt_print_shm_frames
+    }
+
+    #[must_use]
+    pub const fn print_shm_retry_after(&self) -> Option<Instant> {
+        self.print_shm_retry_after
+    }
+
+    #[must_use]
+    pub const fn print_shm_backoff_attempt(&self) -> u32 {
+        self.print_shm_backoff.attempt()
+    }
+
+    pub fn reset_print_shm_backoff(&mut self) {
+        self.print_shm_backoff.on_handshake_complete();
+        self.print_shm_retry_after = None;
+    }
+
+    pub fn set_last_print_shm_error(&mut self, err: Option<String>) {
+        if self.last_print_shm_error != err {
+            self.last_print_shm_error = err;
+            self.pending_session_status_dirty = true;
+        }
+    }
+
+    pub fn record_print_shm_failure(&mut self, err: String) -> Duration {
+        let delay = self.print_shm_backoff.on_failure();
+        self.print_shm_retry_after = Some(Instant::now() + delay);
+        self.last_print_shm_error = Some(err);
+        self.pending_session_status_dirty = true;
+        delay
+    }
+
+    pub fn attach_print_shm_fd(
+        &mut self,
+        fd: &OwnedFd,
+        stream_id: u32,
+        device_id: impl Into<String>,
+    ) -> Result<Option<u32>, RenderError> {
+        self.print_shm_receiver
+            .attach_shm_fd(fd)
+            .map_err(|e| RenderError::CommandExecution(e.to_string()))?;
+        let device_id = device_id.into();
+        if let Some(prev_dev) = self.print_shm_device_id.as_deref() {
+            if prev_dev != device_id {
+                if let Some(prev_view) = self.shell.print_views.get_mut(prev_dev) {
+                    prev_view.camera_frame = None;
+                }
+            }
+        }
+        let replaced = self
+            .print_shm_stream_id
+            .replace(stream_id)
+            .filter(|&old| old != stream_id);
+        self.print_shm_device_id = Some(device_id);
+        self.print_shm_backoff.on_handshake_complete();
+        self.print_shm_retry_after = None;
+        self.last_print_shm_error = None;
+        self.pending_session_status_dirty = true;
+        let _ = self.poll_print_shm();
+        Ok(replaced)
+    }
+
+    pub fn detach_print_shm(&mut self) -> Option<u32> {
+        self.print_shm_receiver.detach();
+        if let Some(dev_id) = self.print_shm_device_id.take() {
+            if let Some(view) = self.shell.print_views.get_mut(&dev_id) {
+                if view.camera_frame.take().is_some() {
+                    self.pending_session_status_dirty = true;
+                }
+            }
+        }
+        self.print_shm_stream_id.take()
+    }
+
+    pub fn take_pending_print_shm_close(&mut self) -> Option<(u32, &'static str)> {
+        self.pending_print_shm_close.take()
+    }
+
+    /// Polls the attached `print_camera` `ShmRegion` seqlock and updates
+    /// `print_views[device_id].camera_frame`. Malformed `OWOR` payloads fail closed by
+    /// detaching, clearing `camera_frame` back to `CAMERA_OFFLINE_PLACEHOLDER`, queuing
+    /// `stream.close`, and advancing exponential backoff.
+    pub fn poll_print_shm(&mut self) -> bool {
+        if !self.print_shm_receiver.is_attached() {
+            return false;
+        }
+        match self.print_shm_receiver.poll_frame_status() {
+            crate::print_view::PrintShmPoll::Unchanged => false,
+            crate::print_view::PrintShmPoll::Frame(frame) => {
+                let Some(dev_id) = self.print_shm_device_id.as_deref() else {
+                    return false;
+                };
+                if let Some(view) = self.shell.print_views.get_mut(dev_id) {
+                    view.camera_frame = Some(frame);
+                    self.pending_session_status_dirty = true;
+                    true
+                } else {
+                    false
+                }
+            }
+            crate::print_view::PrintShmPoll::Malformed => {
+                self.corrupt_print_shm_frames = self.corrupt_print_shm_frames.saturating_add(1);
+                if let Some(sid) = self.detach_print_shm() {
+                    self.pending_print_shm_close = Some((sid, "malformed_owor_frame"));
+                }
+                let _ = self.record_print_shm_failure(
+                    "malformed OWOR camera frame; detaching print SHM with backoff".to_owned(),
+                );
+                true
+            }
+        }
+    }
+
     pub fn notify_pack_rev(&mut self, pack_rev: u64) {
         if self.last_loaded_pack_rev == Some(pack_rev) {
             return;
@@ -3350,11 +3510,13 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
     pub fn poll_live_data(&mut self) -> bool {
         let helper_changed = self.poll_helper_agent();
         let scope_changed = self.sync_active_session_scope();
+        let print_shm_changed = self.poll_print_shm();
         let mut status_changed = self.sync_live_session_statuses(0)
             | std::mem::take(&mut self.pending_session_status_dirty)
             | std::mem::take(&mut self.pending_terminal_dirty)
             | helper_changed
-            | scope_changed;
+            | scope_changed
+            | print_shm_changed;
         let tickets_visible = self.shell.right_panel().open_ticket_idx.is_some()
             || (self.shell.right_panel().is_open
                 && self.shell.right_panel().active_tab == crate::right_panel::RightPanelTab::Tickets);
@@ -5143,6 +5305,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         scale: f64,
     ) -> Result<(RenderScene, Vec<LayoutRect>), RenderError> {
         let _metric = owo_ctl::metrics::span("mux", "mux.build_scene");
+        let _ = self.poll_print_shm();
         let _ = self.sync_active_session_scope();
         let _ = self.sync_live_session_statuses(0);
         self.pending_session_status_dirty = false;
@@ -5453,6 +5616,22 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         out.insert("pack_rev".into(), Value::from(self.bridge.pack_rev()));
         out.insert("shm_attached".into(), Value::Bool(self.is_shm_attached()));
         out.insert("last_shm_error".into(), json!(self.last_shm_error));
+        out.insert(
+            "print_shm_attached".into(),
+            Value::Bool(self.is_print_shm_attached()),
+        );
+        out.insert(
+            "print_shm_device_id".into(),
+            json!(self.print_shm_device_id),
+        );
+        out.insert(
+            "last_print_shm_error".into(),
+            json!(self.last_print_shm_error),
+        );
+        out.insert(
+            "corrupt_print_shm_frames".into(),
+            Value::from(self.corrupt_print_shm_frames),
+        );
         out.insert(
             "hub_connected".into(),
             Value::Bool(self.hub_connection_state == HubConnectionState::Connected),
@@ -5871,6 +6050,9 @@ enum PendingMuxReq {
     PtyBoxStatus,
     PtyBoxWake,
     StreamOpenBuddyShm,
+    StreamOpenPrintShm {
+        device_id: String,
+    },
     PtySessionCreate {
         ui_session_id: String,
         is_auto_bootstrap: bool,
@@ -5964,6 +6146,7 @@ struct BridgePendingFlags {
     log_sub_retry_after: Option<Instant>,
     shm_pending: bool,
     shm_retry_after: Option<Instant>,
+    print_shm_pending: bool,
     pty_bootstrap_pending: bool,
     pty_retry_after: Option<Instant>,
     pty_list_pending: bool,
@@ -5981,13 +6164,20 @@ struct BridgePendingFlags {
     buddy_start_in_flight: bool,
 }
 
+struct ExpiredPendingSweep {
+    buddy_asks: Vec<u64>,
+    shm_timeout_err: Option<String>,
+    print_shm_timeout_err: Option<String>,
+    preset_sync: Option<bool>,
+}
+
 fn sweep_expired_pending_reqs(
     pending: &mut HashMap<u64, InFlightMuxReq>,
     flags: &mut BridgePendingFlags,
     shm_backoff: &mut ReconnectMachine,
     now: Instant,
     timeout: Duration,
-) -> (Vec<u64>, Option<String>, Option<bool>) {
+) -> ExpiredPendingSweep {
     let expired_ids: Vec<u64> = pending
         .iter()
         .filter_map(|(&id, req)| {
@@ -5996,6 +6186,7 @@ fn sweep_expired_pending_reqs(
         .collect();
     let mut expired_buddy_asks = Vec::new();
     let mut shm_timeout_err = None;
+    let mut print_shm_timeout_err = None;
     let mut expired_preset_sync = None;
     for id in expired_ids {
         let Some(req) = pending.remove(&id) else {
@@ -6017,6 +6208,12 @@ fn sweep_expired_pending_reqs(
                 flags.shm_retry_after = Some(now + delay);
                 shm_timeout_err = Some(format!(
                     "stream.open for buddy SHM timed out after {elapsed_ms}ms"
+                ));
+            }
+            PendingMuxReq::StreamOpenPrintShm { device_id } => {
+                flags.print_shm_pending = false;
+                print_shm_timeout_err = Some(format!(
+                    "stream.open for print SHM ({device_id}) timed out after {elapsed_ms}ms"
                 ));
             }
             PendingMuxReq::ServiceHealth => flags.health_pending = false,
@@ -6063,7 +6260,12 @@ fn sweep_expired_pending_reqs(
             _ => {}
         }
     }
-    (expired_buddy_asks, shm_timeout_err, expired_preset_sync)
+    ExpiredPendingSweep {
+        buddy_asks: expired_buddy_asks,
+        shm_timeout_err,
+        print_shm_timeout_err,
+        preset_sync: expired_preset_sync,
+    }
 }
 
 fn send_stream_close<W: io::Write>(
@@ -7262,6 +7464,85 @@ fn send_service_start<W: io::Write>(
     )
 }
 
+fn service_health_is_online(health_map: &Map<String, Value>, target_service_id: &str) -> bool {
+    health_map
+        .get("services")
+        .and_then(Value::as_array)
+        .is_some_and(|services| {
+            services.iter().any(|svc| {
+                let Some(obj) = svc.as_object() else {
+                    return false;
+                };
+                let sid = obj
+                    .get("service_id")
+                    .or_else(|| obj.get("id"))
+                    .and_then(Value::as_str);
+                let online = obj.get("online").and_then(Value::as_bool).unwrap_or(false);
+                sid == Some(target_service_id) && online
+            })
+        })
+}
+
+fn service_discover_is_online(discover_map: &Map<String, Value>, target_service_id: &str) -> bool {
+    discover_map
+        .get("products")
+        .and_then(Value::as_array)
+        .is_some_and(|products| {
+            products.iter().any(|prod| {
+                let Some(obj) = prod.as_object() else {
+                    return false;
+                };
+                let sid = obj
+                    .get("service_id")
+                    .or_else(|| obj.get("id"))
+                    .and_then(Value::as_str);
+                let online = obj.get("online").and_then(Value::as_bool).unwrap_or(true);
+                sid == Some(target_service_id) && online
+            })
+        })
+}
+
+fn request_print_camera_shm<W: io::Write>(
+    stream: &mut W,
+    next_req_id: &mut u64,
+    pending: &mut HashMap<u64, InFlightMuxReq>,
+    max_frame_bytes: usize,
+    device_id: &str,
+    print_shm_pending: &mut bool,
+) -> Result<(), CtlError> {
+    let mut extra = Map::new();
+    extra.insert("device_id".into(), Value::String(device_id.to_owned()));
+    let open = StreamOpenParams {
+        service_id: "print".to_owned(),
+        purpose: "print_camera".to_owned(),
+        transports: vec![StreamTransport::Shm],
+        fd_kind: Some(StreamFdKind::Shm),
+        max_bytes: Some(u64::from(PRINT_CAMERA_SHM_REQUEST_BYTES)),
+        host_id: None,
+        extra,
+    };
+    let map = match serde_json::to_value(&open) {
+        Ok(Value::Object(m)) => m,
+        _ => {
+            return Err(CtlError::InvalidParams(
+                "serialize print stream.open params failed".into(),
+            ));
+        }
+    };
+    *print_shm_pending = true;
+    send_req(
+        stream,
+        next_req_id,
+        pending,
+        max_frame_bytes,
+        "stream.open",
+        map,
+        PendingMuxReq::StreamOpenPrintShm {
+            device_id: device_id.to_owned(),
+        },
+    )
+}
+
 fn request_buddy_shm<W: io::Write>(
     stream: &mut W,
     next_req_id: &mut u64,
@@ -8291,6 +8572,7 @@ struct SessionControlGuard<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> 
 impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> Drop for SessionControlGuard<T, C, B> {
     fn drop(&mut self) {
         if let Ok(mut guard) = self.runtime.lock() {
+            let _ = guard.detach_print_shm();
             if self.clean_shutdown {
                 guard.shell.require_selection_control();
                 guard.hub_connection_state = HubConnectionState::Disconnected;
@@ -8506,6 +8788,9 @@ fn run_owod_mux_connected_session<T: MuxRenderTarget, C: Clock, B: AudioOutputBa
     session.cursor.clear_resync();
     let mut buddy_seen = false;
     let mut ptyd_seen = false;
+    let mut print_online = startup_discover
+        .as_ref()
+        .is_some_and(|d| service_discover_is_online(d, "print"));
     if let Some(entries) = watch_res.get("snapshot").and_then(Value::as_array) {
         let mut guard = runtime
             .lock()
@@ -8524,6 +8809,9 @@ fn run_owod_mux_connected_session<T: MuxRenderTarget, C: Clock, B: AudioOutputBa
                 if svc_id == Some("ptyd") {
                     ptyd_seen = true;
                     guard.set_ptyd_available(true);
+                }
+                if svc_id == Some("print") {
+                    print_online = true;
                 }
                 if is_print_state_key(svc_id, key) {
                     seen_print_keys.insert(key.to_owned());
@@ -8680,6 +8968,13 @@ fn run_owod_mux_connected_session<T: MuxRenderTarget, C: Clock, B: AudioOutputBa
             pty_attached,
             active_pty_detached,
             active_is_print,
+            (
+                active_print_device,
+                mut print_shm_attached,
+                attached_print_device,
+                mut print_shm_retry_ready,
+                pending_print_close,
+            ),
             is_live_ws,
             active_ui_id,
             active_cwd,
@@ -8725,12 +9020,22 @@ fn run_owod_mux_connected_session<T: MuxRenderTarget, C: Clock, B: AudioOutputBa
             } else if let Err(err) = guard.poll_active_terminal_from_bridge() {
                 eprintln!("owo-mux active terminal poll error: {err}");
             }
+            if guard.poll_print_shm() {
+                guard.notify_host_wake();
+            }
             let mode = guard.display_mode();
             let shm_attached = guard.is_shm_attached();
             let buddy_installed = buddy_seen || guard.buddy_installed();
             let buddy_enabled = guard.buddy_enabled();
             let pty_attached = guard.shell().terminal().is_attached();
             let active_is_print = guard.shell().is_active_session_print();
+            let active_print_device = guard.shell().active_print_device_id().map(ToOwned::to_owned);
+            let print_shm_attached = guard.is_print_shm_attached();
+            let attached_print_device = guard.print_shm_device_id().map(ToOwned::to_owned);
+            let print_shm_retry_ready = guard
+                .print_shm_retry_after()
+                .is_none_or(|t| Instant::now() >= t);
+            let pending_print_close = guard.take_pending_print_shm_close();
             let is_live_ws = guard.shell().is_live_workspace();
             let active_ui_id = guard.shell().left_rail().active_session_id().to_owned();
             let active_cwd = guard
@@ -8788,6 +9093,13 @@ fn run_owod_mux_connected_session<T: MuxRenderTarget, C: Clock, B: AudioOutputBa
                 pty_attached,
                 active_pty_detached,
                 active_is_print,
+                (
+                    active_print_device,
+                    print_shm_attached,
+                    attached_print_device,
+                    print_shm_retry_ready,
+                    pending_print_close,
+                ),
                 is_live_ws,
                 active_ui_id,
                 active_cwd,
@@ -8832,16 +9144,20 @@ fn run_owod_mux_connected_session<T: MuxRenderTarget, C: Clock, B: AudioOutputBa
             }
         }
 
+        if let Some((sid, reason)) = pending_print_close {
+            send_stream_close(&mut stream, max_frame_bytes, sid, reason);
+        }
+
         // Sweep stalled in-flight RPCs so no `*_pending` bool wedges forever.
         let mut preset_edit_failed = false;
-        let (expired_buddy_asks, shm_timeout_err, expired_preset_sync) = sweep_expired_pending_reqs(
+        let sweep = sweep_expired_pending_reqs(
             &mut pending,
             &mut flags,
             &mut shm_backoff,
             Instant::now(),
             PENDING_RPC_TIMEOUT,
         );
-        if let Some(is_edit) = expired_preset_sync {
+        if let Some(is_edit) = sweep.preset_sync {
             if is_edit {
                 preset_edit_failed = true;
             }
@@ -8854,18 +9170,24 @@ fn run_owod_mux_connected_session<T: MuxRenderTarget, C: Clock, B: AudioOutputBa
                 "Preset sync timed out.",
             );
         }
-        if !expired_buddy_asks.is_empty() || shm_timeout_err.is_some() {
+        if !sweep.buddy_asks.is_empty()
+            || sweep.shm_timeout_err.is_some()
+            || sweep.print_shm_timeout_err.is_some()
+        {
             if let Ok(mut guard) = runtime.lock() {
                 let now_ms = guard.clock.now_ms();
-                for request_id in expired_buddy_asks {
+                for request_id in sweep.buddy_asks {
                     let _ = guard.shell_mut().apply_buddy_ask_response(
                         request_id,
                         Err("Buddy request timed out.".to_owned()),
                         now_ms,
                     );
                 }
-                if let Some(err_msg) = shm_timeout_err {
+                if let Some(err_msg) = sweep.shm_timeout_err {
                     guard.set_last_shm_error(Some(err_msg));
+                }
+                if let Some(err_msg) = sweep.print_shm_timeout_err {
+                    let _ = guard.record_print_shm_failure(err_msg);
                 }
             }
         }
@@ -9401,6 +9723,9 @@ fn run_owod_mux_connected_session<T: MuxRenderTarget, C: Clock, B: AudioOutputBa
             flags.pty_retry_after = None;
             flags.shm_retry_after = None;
             shm_backoff.on_handshake_complete();
+            if let Ok(mut guard) = runtime.lock() {
+                guard.reset_print_shm_backoff();
+            }
             for (method, kind) in [
                 ("config.schema", PendingMuxReq::ConfigSchema),
                 ("service.component.list", PendingMuxReq::ComponentList),
@@ -9735,6 +10060,81 @@ fn run_owod_mux_connected_session<T: MuxRenderTarget, C: Clock, B: AudioOutputBa
                     max_frame_bytes,
                     &mut flags.shm_pending,
                 )?;
+            }
+        }
+
+        // 1b. Print camera SHM stream attach strictly gated on active `print:<device_id>` tile +
+        // `print` service online. Switching away, switching printers, or `print` going offline
+        // closes the prior stream and reverts the viewport to `CAMERA_OFFLINE_PLACEHOLDER`.
+        let want_print_device = if print_online {
+            active_print_device.as_deref()
+        } else {
+            None
+        };
+        match want_print_device {
+            None => {
+                let close_reason = if active_print_device.is_some() {
+                    "print_offline"
+                } else {
+                    "print_inactive"
+                };
+                let mut close_sid = None;
+                if let Ok(mut guard) = runtime.lock() {
+                    close_sid = guard.detach_print_shm();
+                    if close_sid.is_some() || print_shm_attached {
+                        guard.notify_host_wake();
+                    }
+                    guard.reset_print_shm_backoff();
+                    guard.set_last_print_shm_error(None);
+                }
+                if let Some(old_sid) = close_sid {
+                    send_stream_close(&mut stream, max_frame_bytes, old_sid, close_reason);
+                }
+            }
+            Some(target_dev) => {
+                if attached_print_device.as_deref() != Some(target_dev)
+                    && (print_shm_attached || attached_print_device.is_some())
+                {
+                    let mut close_sid = None;
+                    if let Ok(mut guard) = runtime.lock() {
+                        close_sid = guard.detach_print_shm();
+                        guard.reset_print_shm_backoff();
+                        guard.set_last_print_shm_error(None);
+                        guard.notify_host_wake();
+                    }
+                    if let Some(old_sid) = close_sid {
+                        send_stream_close(
+                            &mut stream,
+                            max_frame_bytes,
+                            old_sid,
+                            "print_device_switched",
+                        );
+                    }
+                    print_shm_attached = false;
+                    print_shm_retry_ready = true;
+                }
+                if !print_shm_attached && !flags.print_shm_pending && print_shm_retry_ready {
+                    let orphan_sid = runtime
+                        .lock()
+                        .ok()
+                        .and_then(|mut g| g.detach_print_shm());
+                    if let Some(old_sid) = orphan_sid {
+                        send_stream_close(
+                            &mut stream,
+                            max_frame_bytes,
+                            old_sid,
+                            "print_shm_reattach",
+                        );
+                    }
+                    request_print_camera_shm(
+                        &mut stream,
+                        &mut next_req_id,
+                        &mut pending,
+                        max_frame_bytes,
+                        target_dev,
+                        &mut flags.print_shm_pending,
+                    )?;
+                }
             }
         }
 
@@ -10401,6 +10801,20 @@ fn run_owod_mux_connected_session<T: MuxRenderTarget, C: Clock, B: AudioOutputBa
                         shm_stream_id = None;
                         flags.shm_pending = false;
                     }
+                    if let Ok(mut guard) = runtime.lock() {
+                        if closed_id.is_none() || closed_id == guard.print_shm_stream_id() {
+                            let was_attached = guard.is_print_shm_attached()
+                                || guard.print_shm_stream_id().is_some();
+                            let _ = guard.detach_print_shm();
+                            flags.print_shm_pending = false;
+                            if was_attached {
+                                let _ = guard.record_print_shm_failure(format!(
+                                    "print camera SHM stream closed ({reason})"
+                                ));
+                                guard.notify_host_wake();
+                            }
+                        }
+                    }
                     if let Some(cid) = closed_id {
                         let closed_sessions: Vec<String> = pty_stream_ids
                             .iter()
@@ -10463,7 +10877,15 @@ fn run_owod_mux_connected_session<T: MuxRenderTarget, C: Clock, B: AudioOutputBa
                         workspace_auto_primed.clear();
                         workspace_last = None;
                     }
+                    let mut print_went_online = false;
+                    if svc_id == Some("print") && !removed && !print_online {
+                        print_online = true;
+                        print_went_online = true;
+                    }
                     if let Ok(mut guard) = runtime.lock() {
+                        if print_went_online {
+                            guard.reset_print_shm_backoff();
+                        }
                         if svc_id == Some("ptyd") {
                             if !removed {
                                 guard.set_ptyd_available(true);
@@ -10656,8 +11078,13 @@ fn run_owod_mux_connected_session<T: MuxRenderTarget, C: Clock, B: AudioOutputBa
                         }
                     }
                     PendingMuxReq::ServiceDiscover => {
+                        let print_disc_on = service_discover_is_online(&result, "print");
                         if let Ok(mut guard) = runtime.lock() {
                             let _ = guard.apply_service_discover(&result);
+                            if print_disc_on && !print_online {
+                                print_online = true;
+                                guard.reset_print_shm_backoff();
+                            }
                         }
                     }
                     PendingMuxReq::PtyBoxStatus => {
@@ -10829,6 +11256,12 @@ fn run_owod_mux_connected_session<T: MuxRenderTarget, C: Clock, B: AudioOutputBa
                                             ptyd_online = true;
                                             guard.set_ptyd_available(true);
                                         }
+                                        if svc_id == Some("print") {
+                                            if !print_online {
+                                                guard.reset_print_shm_backoff();
+                                            }
+                                            print_online = true;
+                                        }
                                         if is_print_state_key(svc_id, key) {
                                             seen_print_keys.insert(key.to_owned());
                                         }
@@ -10964,6 +11397,7 @@ fn run_owod_mux_connected_session<T: MuxRenderTarget, C: Clock, B: AudioOutputBa
                     PendingMuxReq::ServiceHealth => {
                         flags.health_pending = false;
                         let mut close_buddy_sid: Option<u32> = None;
+                        let mut close_print_sid: Option<u32> = None;
                         if let Ok(mut guard) = runtime.lock() {
                             let (auth_on, speak_on, ptyd_on) =
                                 guard.apply_service_health(&result, true);
@@ -10974,6 +11408,7 @@ fn run_owod_mux_connected_session<T: MuxRenderTarget, C: Clock, B: AudioOutputBa
                                 .daemons
                                 .iter()
                                 .any(|d| d.name == "owo-buddyd" && d.online);
+                            let print_now_on = service_health_is_online(&result, "print");
                             let prev_auth_online = auth_online;
                             auth_online = auth_on;
                             if auth_on && !prev_auth_online {
@@ -11009,6 +11444,16 @@ fn run_owod_mux_connected_session<T: MuxRenderTarget, C: Clock, B: AudioOutputBa
                                 guard.detach_shm();
                             }
                             buddy_online = buddy_now_on;
+                            if print_now_on && !print_online {
+                                guard.reset_print_shm_backoff();
+                            } else if !print_now_on && print_online {
+                                close_print_sid = guard.detach_print_shm();
+                                guard.set_last_print_shm_error(None);
+                                if close_print_sid.is_some() {
+                                    guard.notify_host_wake();
+                                }
+                            }
+                            print_online = print_now_on;
                         }
                         if let Some(old_sid) = close_buddy_sid {
                             send_stream_close(
@@ -11016,6 +11461,14 @@ fn run_owod_mux_connected_session<T: MuxRenderTarget, C: Clock, B: AudioOutputBa
                                 max_frame_bytes,
                                 old_sid,
                                 "buddy_offline",
+                            );
+                        }
+                        if let Some(old_sid) = close_print_sid {
+                            send_stream_close(
+                                &mut stream,
+                                max_frame_bytes,
+                                old_sid,
+                                "print_offline",
                             );
                         }
                     }
@@ -11304,6 +11757,111 @@ fn run_owod_mux_connected_session<T: MuxRenderTarget, C: Clock, B: AudioOutputBa
                                 flags.shm_retry_after = Some(Instant::now() + delay);
                                 if let Ok(mut guard) = runtime.lock() {
                                     guard.set_last_shm_error(Some(err_msg));
+                                }
+                            }
+                        }
+                    }
+                    PendingMuxReq::StreamOpenPrintShm { device_id } => {
+                        flags.print_shm_pending = false;
+                        let transport = result.get("transport").and_then(Value::as_str);
+                        let stream_id = result
+                            .get("stream_id")
+                            .and_then(Value::as_u64)
+                            .and_then(|v| u32::try_from(v).ok());
+                        enum PrintAttachOutcome {
+                            Attached(Option<u32>),
+                            StaleClose { sid: u32, reason: &'static str },
+                            Failed(String),
+                        }
+                        let outcome = if transport != Some("shm") {
+                            PrintAttachOutcome::Failed(format!(
+                                "unexpected transport {transport:?} (expected \"shm\")"
+                            ))
+                        } else if let Some(sid) = stream_id {
+                            let mut tag = [0u8; 4];
+                            match recv_stream_fd(stream.as_raw_fd(), &mut tag, StreamFdKind::Shm) {
+                                Ok((n, fd)) => {
+                                    let got_tag = u32::from_be_bytes(tag);
+                                    if n != 4 || got_tag != sid {
+                                        drop(fd);
+                                        PrintAttachOutcome::Failed(format!(
+                                            "SCM_RIGHTS tag mismatch for print stream_id={sid}: read {n} bytes (tag={got_tag})"
+                                        ))
+                                    } else {
+                                        match runtime.lock() {
+                                            Ok(mut guard) => {
+                                                let still_active = print_online
+                                                    && guard.shell().active_print_device_id()
+                                                        == Some(device_id.as_str());
+                                                if !still_active {
+                                                    drop(fd);
+                                                    PrintAttachOutcome::StaleClose {
+                                                        sid,
+                                                        reason: if print_online {
+                                                            "print_tile_changed"
+                                                        } else {
+                                                            "print_offline"
+                                                        },
+                                                    }
+                                                } else {
+                                                    match guard.attach_print_shm_fd(
+                                                        &fd,
+                                                        sid,
+                                                        device_id.clone(),
+                                                    ) {
+                                                        Ok(replaced) => {
+                                                            guard.notify_host_wake();
+                                                            PrintAttachOutcome::Attached(replaced)
+                                                        }
+                                                        Err(err) => PrintAttachOutcome::Failed(
+                                                            format!(
+                                                                "attach_print_shm_fd(stream_id={sid}) failed: {err}"
+                                                            ),
+                                                        ),
+                                                    }
+                                                }
+                                            }
+                                            Err(_) => PrintAttachOutcome::Failed(format!(
+                                                "mux runtime lock poisoned during attach_print_shm_fd(stream_id={sid})"
+                                            )),
+                                        }
+                                    }
+                                }
+                                Err(err) => PrintAttachOutcome::Failed(format!(
+                                    "recv_stream_fd(print stream_id={sid}) failed: {err}"
+                                )),
+                            }
+                        } else {
+                            PrintAttachOutcome::Failed(
+                                "missing or invalid stream_id in print stream.open response"
+                                    .to_owned(),
+                            )
+                        };
+                        match outcome {
+                            PrintAttachOutcome::Attached(Some(old_sid)) => {
+                                send_stream_close(
+                                    &mut stream,
+                                    max_frame_bytes,
+                                    old_sid,
+                                    "print_shm_replaced",
+                                );
+                            }
+                            PrintAttachOutcome::Attached(None) => {}
+                            PrintAttachOutcome::StaleClose { sid, reason } => {
+                                send_stream_close(&mut stream, max_frame_bytes, sid, reason);
+                            }
+                            PrintAttachOutcome::Failed(err_msg) => {
+                                eprintln!("owo-mux print shm attach failed: {err_msg}");
+                                if let Some(sid) = stream_id {
+                                    send_stream_close(
+                                        &mut stream,
+                                        max_frame_bytes,
+                                        sid,
+                                        "print_shm_attach_failed",
+                                    );
+                                }
+                                if let Ok(mut guard) = runtime.lock() {
+                                    let _ = guard.record_print_shm_failure(err_msg);
                                 }
                             }
                         }
@@ -11645,6 +12203,17 @@ fn run_owod_mux_connected_session<T: MuxRenderTarget, C: Clock, B: AudioOutputBa
                         flags.shm_retry_after = Some(Instant::now() + delay);
                         if let Ok(mut guard) = runtime.lock() {
                             guard.set_last_shm_error(Some(err_msg));
+                        }
+                    }
+                    PendingMuxReq::StreamOpenPrintShm { device_id } => {
+                        flags.print_shm_pending = false;
+                        let err_msg = format!(
+                            "print({device_id}) stream.open rejected ({}): {}",
+                            error.code, error.message
+                        );
+                        eprintln!("owo-mux print shm attach failed: {err_msg}");
+                        if let Ok(mut guard) = runtime.lock() {
+                            let _ = guard.record_print_shm_failure(err_msg);
                         }
                     }
                     PendingMuxReq::ServiceHealth => {
@@ -12110,6 +12679,14 @@ fn run_owod_mux_connected_session<T: MuxRenderTarget, C: Clock, B: AudioOutputBa
     // Final flush on clean shutdown so last close / display / workspace edits are never lost.
     if let Some(sid) = shm_stream_id.take() {
         send_stream_close(&mut stream, max_frame_bytes, sid, "mux_shutdown");
+    }
+    if let Ok(mut guard) = runtime.lock() {
+        if let Some((sid, _)) = guard.take_pending_print_shm_close() {
+            send_stream_close(&mut stream, max_frame_bytes, sid, "mux_shutdown");
+        }
+        if let Some(sid) = guard.detach_print_shm() {
+            send_stream_close(&mut stream, max_frame_bytes, sid, "mux_shutdown");
+        }
     }
     for (_, sid) in pty_stream_ids.drain() {
         send_stream_close(&mut stream, max_frame_bytes, sid, "mux_shutdown");
@@ -14096,9 +14673,14 @@ mod tests {
         };
         let mut shm_backoff = ReconnectMachine::new(BackoffConfig::default(), 7);
 
-        let (expired_asks, shm_err, expired_preset_sync) =
-            sweep_expired_pending_reqs(&mut pending, &mut flags, &mut shm_backoff, now, PENDING_RPC_TIMEOUT);
-        assert_eq!(expired_preset_sync, None);
+        let sweep = sweep_expired_pending_reqs(
+            &mut pending,
+            &mut flags,
+            &mut shm_backoff,
+            now,
+            PENDING_RPC_TIMEOUT,
+        );
+        assert_eq!(sweep.preset_sync, None);
 
         assert!(!flags.log_sub_pending);
         assert!(!flags.shm_pending);
@@ -14108,8 +14690,8 @@ mod tests {
         assert!(!flags.auth_pending);
         assert!(flags.speak_pending, "fresh RPC must remain pending");
         assert_eq!(pending.len(), 1);
-        assert_eq!(expired_asks, vec![42]);
-        assert!(shm_err.is_some());
+        assert_eq!(sweep.buddy_asks, vec![42]);
+        assert!(sweep.shm_timeout_err.is_some());
         assert_eq!(shm_backoff.attempt(), 1);
     }
 
@@ -15499,5 +16081,956 @@ mod tests {
             "expected LaunchPlugin(print, None) to trigger service.start; got {actions:?}"
         );
         Ok(())
+    }
+
+    fn encode_test_owor_frame(width: u32, height: u32, timestamp_ms: u64, fill: [u8; 4]) -> Vec<u8> {
+        let pixel_count = (width as usize).saturating_mul(height as usize);
+        let mut buf = Vec::with_capacity(
+            crate::print_view::OWOR_HEADER_BYTES + pixel_count.saturating_mul(4),
+        );
+        buf.extend_from_slice(crate::print_view::OWOR_MAGIC);
+        buf.extend_from_slice(&1u32.to_le_bytes());
+        buf.extend_from_slice(&width.to_le_bytes());
+        buf.extend_from_slice(&height.to_le_bytes());
+        buf.extend_from_slice(&1u32.to_le_bytes());
+        buf.extend_from_slice(&timestamp_ms.to_le_bytes());
+        for _ in 0..pixel_count {
+            buf.extend_from_slice(&fill);
+        }
+        buf
+    }
+
+    fn unique_test_dir_458(prefix: &str) -> Result<PathBuf, Box<dyn std::error::Error>> {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .subsec_nanos();
+        Ok(std::env::temp_dir().join(format!("{prefix}-{}-{nanos}", std::process::id())))
+    }
+
+    #[test]
+    fn ticket_458_poll_print_shm_malformed_owor_fails_closed_with_backoff_and_placeholder(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let root = unique_test_dir_458("owo-458-unit")?;
+        std::fs::create_dir_all(&root)?;
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700))?;
+        let (writer, fd) = owo_ctl::ShmRegion::create_unlinked(&root, 8_192)?;
+
+        let mut runtime = MuxRuntime::new_live(
+            ManualClock::new(3_000),
+            crate::raster::SceneRasterTarget::new()?,
+            MockAudioBackend::new(),
+            false,
+            None,
+        )?;
+        let x1c_payload = json!({
+            "device_id": "x1c-lab",
+            "device_name": "Bambu X1C",
+            "state": "printing",
+            "progress_pct": 50
+        });
+        runtime.apply_state_delta(Some("print"), "print.x1c-lab", false, x1c_payload.as_object());
+        assert!(runtime.shell_mut().select_session("print:x1c-lab"));
+
+        // Attach SHM FD and immediately drop the OwnedFd; PrintShmReceiver maps via mmap and
+        // retains no file descriptor while remaining readable after fd is closed.
+        let replaced = runtime.attach_print_shm_fd(&fd, 42, "x1c-lab")?;
+        assert_eq!(replaced, None);
+        drop(fd);
+        assert!(runtime.is_print_shm_attached());
+        assert_eq!(runtime.print_shm_stream_id(), Some(42));
+        assert_eq!(runtime.print_shm_device_id(), Some("x1c-lab"));
+
+        // Write valid OWOR RGBA8 frame and verify poll_live_data + build_scene render SceneSprite.
+        let frame_bytes = encode_test_owor_frame(16, 8, 9_001, [0xDE, 0xAD, 0xBE, 0xFF]);
+        writer.write_slot(&frame_bytes, 0)?;
+        assert!(runtime.poll_live_data());
+        let (scene_live, _) = runtime.build_scene(1200, 800, 1.0)?;
+        let sprite = scene_live
+            .sprites
+            .iter()
+            .find(|s| s.id == "print_camera_frame")
+            .ok_or("expected print_camera_frame SceneSprite after valid OWOR frame")?;
+        assert_eq!(sprite.tex_w, 16);
+        assert_eq!(sprite.tex_h, 8);
+        assert_eq!(&sprite.rgba_pixels[0..4], &[0xDE, 0xAD, 0xBE, 0xFF]);
+
+        // Status telemetry exposes read-only print SHM state.
+        let status = runtime.status();
+        assert_eq!(status.get("print_shm_attached"), Some(&Value::Bool(true)));
+        assert_eq!(
+            status.get("print_shm_device_id"),
+            Some(&Value::String("x1c-lab".into()))
+        );
+        assert_eq!(status.get("corrupt_print_shm_frames"), Some(&json!(0)));
+
+        // Write malformed OWOR payload: poll_print_shm must fail closed with backoff & placeholder.
+        writer.write_slot(b"NOPE_corrupt_owor", 0)?;
+        assert!(runtime.poll_print_shm());
+        assert!(!runtime.is_print_shm_attached());
+        assert_eq!(runtime.print_shm_stream_id(), None);
+        assert_eq!(runtime.print_shm_device_id(), None);
+        assert_eq!(runtime.corrupt_print_shm_frames(), 1);
+        assert_eq!(runtime.print_shm_backoff_attempt(), 1);
+        assert!(runtime.print_shm_retry_after().is_some());
+        assert!(runtime.last_print_shm_error().is_some());
+        assert_eq!(
+            runtime.take_pending_print_shm_close(),
+            Some((42, "malformed_owor_frame"))
+        );
+
+        let (scene_offline, _) = runtime.build_scene(1200, 800, 1.0)?;
+        assert!(
+            !scene_offline
+                .sprites
+                .iter()
+                .any(|s| s.id == "print_camera_frame"),
+            "malformed OWOR must clear camera_frame"
+        );
+        assert!(
+            scene_offline
+                .texts
+                .iter()
+                .any(|t| t.text == crate::print_view::CAMERA_OFFLINE_PLACEHOLDER),
+            "malformed OWOR must revert viewport to CAMERA_OFFLINE_PLACEHOLDER"
+        );
+
+        // Sweep timeout for PendingMuxReq::StreamOpenPrintShm unwedges print_shm_pending.
+        let now = Instant::now();
+        let mut pending = HashMap::new();
+        pending.insert(
+            77,
+            InFlightMuxReq {
+                kind: PendingMuxReq::StreamOpenPrintShm {
+                    device_id: "x1c-lab".into(),
+                },
+                method: "stream.open".into(),
+                dst: "print".into(),
+                sent_at: now - Duration::from_secs(20),
+                req_bytes: 64,
+            },
+        );
+        let mut flags = BridgePendingFlags {
+            print_shm_pending: true,
+            ..BridgePendingFlags::default()
+        };
+        let mut buddy_backoff = ReconnectMachine::new(BackoffConfig::default(), 11);
+        let sweep = sweep_expired_pending_reqs(
+            &mut pending,
+            &mut flags,
+            &mut buddy_backoff,
+            now,
+            PENDING_RPC_TIMEOUT,
+        );
+        assert!(!flags.print_shm_pending);
+        assert!(sweep
+            .print_shm_timeout_err
+            .as_deref()
+            .is_some_and(|e| e.contains("x1c-lab")));
+
+        let _ = std::fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[test]
+    fn ticket_458_live_owod_print_camera_shm_attach_switch_malformed_and_offline(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::fd::AsRawFd as _;
+        use std::os::unix::fs::PermissionsExt as _;
+        use owod::hub::{HubConfig, HubServer, MicrokernelHub};
+
+        let root = unique_test_dir_458("o458l")?;
+        let hub_dir = root.join("h");
+        std::fs::create_dir_all(&hub_dir)?;
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700))?;
+        std::fs::set_permissions(&hub_dir, std::fs::Permissions::from_mode(0o700))?;
+        let socket = root.join("o.sock");
+
+        let mut server =
+            HubServer::bind(&socket, MicrokernelHub::open(HubConfig::in_dir(&hub_dir))?)?;
+
+        let opened_streams: Arc<Mutex<Vec<(u32, String)>>> = Arc::new(Mutex::new(Vec::new()));
+        let closed_streams: Arc<Mutex<Vec<(u32, String)>>> = Arc::new(Mutex::new(Vec::new()));
+        let active_writers: Arc<Mutex<HashMap<u32, owo_ctl::ShmRegion>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let print_stop = Arc::new(AtomicBool::new(false));
+        let print_ready = Arc::new(AtomicBool::new(false));
+
+        let print_thread = {
+            let sock = socket.clone();
+            let opened = Arc::clone(&opened_streams);
+            let closed = Arc::clone(&closed_streams);
+            let writers = Arc::clone(&active_writers);
+            let stop = Arc::clone(&print_stop);
+            let ready = Arc::clone(&print_ready);
+            thread::spawn(move || -> Result<(), String> {
+                let hello_params = HelloParams {
+                    protocol: PROTOCOL_NAME.to_owned(),
+                    protocol_version: PROTOCOL_VERSION,
+                    min_protocol_version: MIN_PROTOCOL_VERSION,
+                    spec_version: Some(PROTOCOL_VERSION_STR.to_owned()),
+                    max_frame_bytes: MAX_FRAME_BYTES as u32,
+                    role: PeerRole::Product,
+                    client: ClientIdentity {
+                        service_id: Some("print".to_owned()),
+                        version: "2.0.0".to_owned(),
+                        pid: std::process::id(),
+                        instance_id: "fake-print-458".to_owned(),
+                    },
+                    capabilities: vec!["commands".into(), "state".into(), "events".into()],
+                    features: vec![FEATURE_SCM_RIGHTS.into()],
+                    required_features: Vec::new(),
+                };
+                let mut session = DaemonSession::connect(
+                    &sock,
+                    Duration::from_secs(3),
+                    &PeerAuthPolicy::default(),
+                    &hello_params,
+                    SyncCursor::new(),
+                )
+                .map_err(|e| format!("print connect: {e}"))?;
+
+                let reg = RegisterParams {
+                    service_id: "print".to_owned(),
+                    version: "2.0.0".to_owned(),
+                    pid: std::process::id(),
+                    host_id: None,
+                    capabilities: vec!["commands".into(), "state".into()],
+                    abilities: AbilityManifest::default(),
+                    extra: Map::new(),
+                };
+                let reg_map = match serde_json::to_value(&reg) {
+                    Ok(Value::Object(m)) => m,
+                    _ => return Err("serialize reg".into()),
+                };
+                let _ = session
+                    .call_buffering("service.register", reg_map)
+                    .map_err(|e| format!("print register: {e}"))?;
+
+                for (key, dev_id, name, state) in [
+                    ("print.x1c-lab", "x1c-lab", "Bambu X1C", "printing"),
+                    ("print.a1-mini", "a1-mini", "A1 Mini", "idle"),
+                ] {
+                    let mut p = Map::new();
+                    p.insert("service_id".into(), Value::String("print".into()));
+                    p.insert("key".into(), Value::String(key.into()));
+                    p.insert(
+                        "payload".into(),
+                        json!({
+                            "device_id": dev_id,
+                            "device_name": name,
+                            "state": state,
+                            "progress_pct": 42
+                        }),
+                    );
+                    let _ = session
+                        .call_buffering("state.publish", p)
+                        .map_err(|e| format!("print state.publish({key}): {e}"))?;
+                }
+                ready.store(true, Ordering::Release);
+
+                let mut stream = session.client.into_inner();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .map_err(|e| e.to_string())?;
+                stream
+                    .set_write_timeout(Some(Duration::from_secs(2)))
+                    .map_err(|e| e.to_string())?;
+
+                let mut open_seq = 0u8;
+                while !stop.load(Ordering::Acquire) {
+                    match wait_ready(
+                        stream.as_raw_fd(),
+                        PollInterest::Readable,
+                        Duration::from_millis(25),
+                    ) {
+                        Ok(r) if r.readable || r.hangup => {}
+                        _ => continue,
+                    }
+                    let env = match owo_ctl::read_frame(&mut stream, MAX_FRAME_BYTES) {
+                        Ok(e) => e,
+                        Err(_) => break,
+                    };
+                    match env {
+                        Envelope::Ping { ts_ms } => {
+                            let _ = write_frame(
+                                &mut stream,
+                                &Envelope::Pong { ts_ms },
+                                MAX_FRAME_BYTES,
+                            );
+                        }
+                        Envelope::Notify { method, params, .. } if method == "stream.open" => {
+                            let sid = params
+                                .get("stream_id")
+                                .and_then(Value::as_u64)
+                                .and_then(|v| u32::try_from(v).ok())
+                                .ok_or("missing stream_id")?;
+                            let purpose = params
+                                .get("purpose")
+                                .and_then(Value::as_str)
+                                .unwrap_or_default()
+                                .to_owned();
+                            let mut tag = [0u8; 4];
+                            let (n, fd) =
+                                recv_stream_fd(stream.as_raw_fd(), &mut tag, StreamFdKind::Shm)
+                                    .map_err(|e| e.to_string())?;
+                            if n != 4 || u32::from_be_bytes(tag) != sid {
+                                return Err(format!("print peer tag mismatch for sid={sid}"));
+                            }
+                            let region =
+                                owo_ctl::ShmRegion::map_from_fd(&fd, true).map_err(|e| e.to_string())?;
+                            drop(fd);
+                            open_seq = open_seq.saturating_add(1);
+                            let frame = encode_test_owor_frame(
+                                8,
+                                4,
+                                10_000 + u64::from(open_seq),
+                                [open_seq, 0xAA, 0x55, 0xFF],
+                            );
+                            region.write_slot(&frame, 0).map_err(|e| e.to_string())?;
+                            if let Ok(mut w) = writers.lock() {
+                                w.insert(sid, region);
+                            }
+                            if let Ok(mut o) = opened.lock() {
+                                o.push((sid, purpose));
+                            }
+                        }
+                        Envelope::Notify { method, params, .. } if method == "stream.close" => {
+                            let sid = params
+                                .get("stream_id")
+                                .and_then(Value::as_u64)
+                                .and_then(|v| u32::try_from(v).ok())
+                                .unwrap_or(0);
+                            let reason = params
+                                .get("reason")
+                                .and_then(Value::as_str)
+                                .unwrap_or_default()
+                                .to_owned();
+                            if let Ok(mut w) = writers.lock() {
+                                w.remove(&sid);
+                            }
+                            if let Ok(mut c) = closed.lock() {
+                                c.push((sid, reason));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                Ok(())
+            })
+        };
+
+        let ready_dl = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < ready_dl && !print_ready.load(Ordering::Acquire) {
+            thread::sleep(Duration::from_millis(10));
+        }
+        if !print_ready.load(Ordering::Acquire) {
+            print_stop.store(true, Ordering::Release);
+            let join_res = print_thread.join();
+            server.stop();
+            let _ = std::fs::remove_dir_all(&root);
+            return Err(format!("fake print peer failed to register: {join_res:?}").into());
+        }
+
+        let runtime = MuxRuntime::new_live(
+            ManualClock::new(4_000),
+            crate::raster::SceneRasterTarget::new()?,
+            MockAudioBackend::new(),
+            false,
+            None,
+        )?;
+        let shared = Arc::new(Mutex::new(runtime));
+        let stop = Arc::new(AtomicBool::new(false));
+        let worker = {
+            let sock = socket.clone();
+            let rt = Arc::clone(&shared);
+            let sig = Arc::clone(&stop);
+            thread::spawn(move || run_owod_mux_loop(&sock, rt, sig))
+        };
+
+        let test_res = (|| -> Result<(), Box<dyn std::error::Error>> {
+            // Wait for Mux to hydrate both printers from state.watch snapshot.
+            let dl = Instant::now() + Duration::from_secs(3);
+            let mut hydrated = false;
+            while Instant::now() < dl {
+                if shared.lock().is_ok_and(|g| {
+                    g.is_session_control_connected()
+                        && g.shell().print_views.contains_key("x1c-lab")
+                        && g.shell().print_views.contains_key("a1-mini")
+                }) {
+                    hydrated = true;
+                    break;
+                }
+                thread::sleep(Duration::from_millis(15));
+            }
+            if !hydrated {
+                let g = shared.lock().map_err(|_| "lock")?;
+                return Err(format!(
+                    "mux failed to hydrate printers: connected={} print_views={:?} rail={:?} worker_done={}",
+                    g.is_session_control_connected(),
+                    g.shell().print_views.keys().collect::<Vec<_>>(),
+                    g.shell()
+                        .left_rail()
+                        .sessions()
+                        .iter()
+                        .map(|s| s.id.as_str())
+                        .collect::<Vec<_>>(),
+                    worker.is_finished(),
+                )
+                .into());
+            }
+
+            // 1. Not on a print tile -> zero print_camera streams opened.
+            thread::sleep(Duration::from_millis(80));
+            assert!(opened_streams.lock().map_err(|_| "lock")?.is_empty());
+
+            // 2. Focus print:x1c-lab -> attaches print_camera SHM and renders OWOR SceneSprite.
+            {
+                let mut g = shared.lock().map_err(|_| "lock")?;
+                let rail_ids: Vec<String> = g
+                    .shell()
+                    .left_rail()
+                    .sessions()
+                    .iter()
+                    .map(|s| s.id.clone())
+                    .collect();
+                assert!(
+                    g.shell_mut().select_session("print:x1c-lab"),
+                    "select_session(print:x1c-lab) failed; rail={rail_ids:?} print_views={:?}",
+                    g.shell().print_views.keys().collect::<Vec<_>>()
+                );
+            }
+            let dl = Instant::now() + Duration::from_secs(3);
+            let mut x1c_sid = None;
+            while Instant::now() < dl {
+                if let Ok(mut g) = shared.lock() {
+                    let _ = g.poll_print_shm();
+                    if g.is_print_shm_attached()
+                        && g.print_shm_device_id() == Some("x1c-lab")
+                        && g.shell()
+                            .print_views
+                            .get("x1c-lab")
+                            .and_then(|v| v.camera_frame.as_ref())
+                            .is_some()
+                    {
+                        x1c_sid = g.print_shm_stream_id();
+                        break;
+                    }
+                }
+                thread::sleep(Duration::from_millis(15));
+            }
+            let x1c_sid = x1c_sid.ok_or("x1c-lab print SHM failed to attach/render")?;
+            {
+                let mut g = shared.lock().map_err(|_| "lock")?;
+                let (scene, _) = g.build_scene(1200, 800, 1.0)?;
+                let sprite = scene
+                    .sprites
+                    .iter()
+                    .find(|s| s.id == "print_camera_frame")
+                    .ok_or("missing print_camera_frame sprite on x1c-lab")?;
+                assert_eq!(sprite.tex_w, 8);
+                assert_eq!(sprite.tex_h, 4);
+                assert_eq!(sprite.rgba_pixels[0], 1);
+            }
+
+            // 3. Switch to print:a1-mini -> closes x1c-lab stream, attaches a1-mini stream.
+            {
+                let mut g = shared.lock().map_err(|_| "lock")?;
+                assert!(g.shell_mut().select_session("print:a1-mini"));
+            }
+            let dl = Instant::now() + Duration::from_secs(3);
+            let mut a1_sid = None;
+            while Instant::now() < dl {
+                let x1c_closed = closed_streams
+                    .lock()
+                    .map_err(|_| "lock")?
+                    .iter()
+                    .any(|(sid, _)| *sid == x1c_sid);
+                if x1c_closed {
+                    if let Ok(mut g) = shared.lock() {
+                        let _ = g.poll_print_shm();
+                        if g.is_print_shm_attached()
+                            && g.print_shm_device_id() == Some("a1-mini")
+                            && g.shell()
+                                .print_views
+                                .get("a1-mini")
+                                .and_then(|v| v.camera_frame.as_ref())
+                                .is_some()
+                        {
+                            a1_sid = g.print_shm_stream_id();
+                            break;
+                        }
+                    }
+                }
+                thread::sleep(Duration::from_millis(15));
+            }
+            let a1_sid = a1_sid.ok_or("switching to a1-mini did not close x1c and attach a1")?;
+            assert_ne!(a1_sid, x1c_sid);
+            {
+                let mut g = shared.lock().map_err(|_| "lock")?;
+                assert!(
+                    g.shell()
+                        .print_views
+                        .get("x1c-lab")
+                        .and_then(|v| v.camera_frame.as_ref())
+                        .is_none(),
+                    "prior printer x1c-lab must clear camera_frame on switch"
+                );
+                let (scene, _) = g.build_scene(1200, 800, 1.0)?;
+                let sprite = scene
+                    .sprites
+                    .iter()
+                    .find(|s| s.id == "print_camera_frame")
+                    .ok_or("missing print_camera_frame sprite on a1-mini")?;
+                assert_eq!(sprite.rgba_pixels[0], 2);
+            }
+
+            // 4. Write malformed OWOR payload into a1-mini SHM -> fails closed with stream.close + backoff.
+            if let Some(region) = active_writers.lock().map_err(|_| "lock")?.get(&a1_sid) {
+                region.write_slot(b"CORRUPT_OWOR_PAYLOAD", 0)?;
+            } else {
+                return Err("missing active writer for a1_sid".into());
+            }
+            let dl = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < dl {
+                let a1_closed = closed_streams
+                    .lock()
+                    .map_err(|_| "lock")?
+                    .iter()
+                    .any(|(sid, reason)| *sid == a1_sid && reason == "malformed_owor_frame");
+                if a1_closed
+                    && shared.lock().is_ok_and(|g| {
+                        !g.is_print_shm_attached()
+                            && g.corrupt_print_shm_frames() >= 1
+                            && g.print_shm_backoff_attempt() >= 1
+                    })
+                {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(15));
+            }
+            {
+                let mut g = shared.lock().map_err(|_| "lock")?;
+                assert!(!g.is_print_shm_attached());
+                assert!(g.corrupt_print_shm_frames() >= 1);
+                assert!(g.print_shm_backoff_attempt() >= 1);
+                let (scene, _) = g.build_scene(1200, 800, 1.0)?;
+                assert!(
+                    scene
+                        .texts
+                        .iter()
+                        .any(|t| t.text == crate::print_view::CAMERA_OFFLINE_PLACEHOLDER),
+                    "malformed OWOR must revert to CAMERA_OFFLINE_PLACEHOLDER"
+                );
+            }
+
+            // 5. Switch to x1c-lab (resets backoff & attaches), then switch away to terminal -> closes stream.
+            {
+                let mut g = shared.lock().map_err(|_| "lock")?;
+                g.reset_print_shm_backoff();
+                assert!(g.shell_mut().select_session("print:x1c-lab"));
+            }
+            let dl = Instant::now() + Duration::from_secs(3);
+            let mut x1c_sid_2 = None;
+            while Instant::now() < dl {
+                if let Ok(g) = shared.lock() {
+                    if g.is_print_shm_attached() && g.print_shm_device_id() == Some("x1c-lab") {
+                        x1c_sid_2 = g.print_shm_stream_id();
+                        break;
+                    }
+                }
+                thread::sleep(Duration::from_millis(15));
+            }
+            let x1c_sid_2 = x1c_sid_2.ok_or("x1c-lab did not reattach after switch")?;
+            {
+                let mut g = shared.lock().map_err(|_| "lock")?;
+                let non_print_id = g
+                    .shell()
+                    .left_rail()
+                    .sessions()
+                    .iter()
+                    .find(|s| s.kind != crate::left_rail::SessionKind::Print)
+                    .map(|s| s.id.clone())
+                    .ok_or("expected initial non-print session in left rail")?;
+                assert!(g.shell_mut().select_session(&non_print_id));
+            }
+            let dl = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < dl {
+                let closed_2 = closed_streams
+                    .lock()
+                    .map_err(|_| "lock")?
+                    .iter()
+                    .any(|(sid, _)| *sid == x1c_sid_2);
+                if closed_2 && shared.lock().is_ok_and(|g| !g.is_print_shm_attached()) {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(15));
+            }
+            assert!(
+                closed_streams
+                    .lock()
+                    .map_err(|_| "lock")?
+                    .iter()
+                    .any(|(sid, _)| *sid == x1c_sid_2),
+                "switching away from Print tile must send stream.close"
+            );
+            // Every opened stream so far (x1c_sid, a1_sid, x1c_sid_2) must have been closed.
+            {
+                let opened_len = opened_streams.lock().map_err(|_| "lock")?.len();
+                let closed_len = closed_streams.lock().map_err(|_| "lock")?.len();
+                assert_eq!(
+                    opened_len, closed_len,
+                    "every opened print_camera stream must have a matching stream.close"
+                );
+            }
+
+            // 6. Focus x1c-lab again, then stop `print` service -> detaches cleanly & reverts to placeholder.
+            {
+                let mut g = shared.lock().map_err(|_| "lock")?;
+                let rail_ids: Vec<String> = g
+                    .shell()
+                    .left_rail()
+                    .sessions()
+                    .iter()
+                    .map(|s| s.id.clone())
+                    .collect();
+                assert!(
+                    g.shell_mut().select_session("print:x1c-lab"),
+                    "select_session(print:x1c-lab) failed; rail={rail_ids:?} print_views={:?}",
+                    g.shell().print_views.keys().collect::<Vec<_>>()
+                );
+            }
+            let dl = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < dl {
+                if shared.lock().is_ok_and(|g| g.is_print_shm_attached()) {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(15));
+            }
+            assert!(shared.lock().map_err(|_| "lock")?.is_print_shm_attached());
+
+            print_stop.store(true, Ordering::Release);
+            let dl = Instant::now() + Duration::from_secs(4);
+            while Instant::now() < dl {
+                if shared.lock().is_ok_and(|g| !g.is_print_shm_attached()) {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+            assert!(
+                !shared.lock().map_err(|_| "lock")?.is_print_shm_attached(),
+                "print going offline must detach PrintShmReceiver"
+            );
+            Ok(())
+        })();
+
+        print_stop.store(true, Ordering::Release);
+        stop.store(true, Ordering::Release);
+        let _ = worker.join();
+        let _ = print_thread.join();
+        server.stop();
+        let _ = std::fs::remove_dir_all(&root);
+        test_res
+    }
+
+    #[test]
+    fn ticket_458_print_shm_tag_mismatch_fails_closed_with_stream_close_and_backoff(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::fd::{AsFd as _, AsRawFd as _};
+        use std::os::unix::fs::PermissionsExt as _;
+        use std::os::unix::net::UnixListener;
+
+        let root = unique_test_dir_458("o458m")?;
+        std::fs::create_dir_all(&root)?;
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700))?;
+        let socket = root.join("m.sock");
+        let listener = UnixListener::bind(&socket)?;
+        std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600))?;
+        listener.set_nonblocking(true)?;
+
+        let captured_open: Arc<Mutex<Option<Map<String, Value>>>> = Arc::new(Mutex::new(None));
+        let captured_close: Arc<Mutex<Option<(u32, String)>>> = Arc::new(Mutex::new(None));
+        let mock_stop = Arc::new(AtomicBool::new(false));
+
+        let mock_hub = {
+            let root_dir = root.clone();
+            let cap_open = Arc::clone(&captured_open);
+            let cap_close = Arc::clone(&captured_close);
+            let stop = Arc::clone(&mock_stop);
+            thread::spawn(move || -> Result<(), String> {
+                let mut mux_conn: Option<UnixStream> = None;
+                let dl = Instant::now() + Duration::from_secs(3);
+                while Instant::now() < dl && !stop.load(Ordering::Acquire) {
+                    match listener.accept() {
+                        Ok((s, _)) => {
+                            s.set_read_timeout(Some(Duration::from_secs(2)))
+                                .map_err(|e| e.to_string())?;
+                            s.set_write_timeout(Some(Duration::from_secs(2)))
+                                .map_err(|e| e.to_string())?;
+                            mux_conn = Some(s);
+                            break;
+                        }
+                        Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                            thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(err) => return Err(err.to_string()),
+                    }
+                }
+                let mut stream = mux_conn.ok_or("mock hub did not receive connection")?;
+                while !stop.load(Ordering::Acquire) {
+                    match wait_ready(
+                        stream.as_raw_fd(),
+                        PollInterest::Readable,
+                        Duration::from_millis(25),
+                    ) {
+                        Ok(r) if r.readable || r.hangup => {}
+                        _ => continue,
+                    }
+                    let env = match owo_ctl::read_frame(&mut stream, MAX_FRAME_BYTES) {
+                        Ok(e) => e,
+                        Err(_) => break,
+                    };
+                    match env {
+                            Envelope::Req { id, method, params, .. } => match method.as_str() {
+                                "hello" => {
+                                    let hello_res = owo_ctl::HelloResult {
+                                        protocol: PROTOCOL_NAME.to_owned(),
+                                        negotiated_protocol_version: PROTOCOL_VERSION,
+                                        server_protocol_version: PROTOCOL_VERSION,
+                                        server_min_protocol_version: MIN_PROTOCOL_VERSION,
+                                        protocol_compat: None,
+                                        daemon_version: "2.0.0".to_owned(),
+                                        session_id: "ses_0123456789abcdef0123456789abcdef".to_owned(),
+                                        max_frame_bytes: MAX_FRAME_BYTES as u32,
+                                        ping_interval_ms: 15_000,
+                                        idle_timeout_ms: 60_000,
+                                        capabilities: vec![
+                                            "commands".into(),
+                                            "state".into(),
+                                            "events".into(),
+                                        ],
+                                        snapshot: owo_ctl::HelloSnapshot::default(),
+                                        features: vec![FEATURE_SCM_RIGHTS.into()],
+                                        client_id: None,
+                                        hub_epoch: Some(1),
+                                    };
+                                    let map = match serde_json::to_value(&hello_res) {
+                                        Ok(Value::Object(m)) => m,
+                                        _ => Map::new(),
+                                    };
+                                    let _ = write_frame(
+                                        &mut stream,
+                                        &Envelope::ResOk { id, result: map },
+                                        MAX_FRAME_BYTES,
+                                    );
+                                }
+                                "config.get" => {
+                                    let res = json!({ "config": {}, "config_rev": 1 });
+                                    let _ = write_frame(
+                                        &mut stream,
+                                        &Envelope::ResOk {
+                                            id,
+                                            result: res.as_object().cloned().unwrap_or_default(),
+                                        },
+                                        MAX_FRAME_BYTES,
+                                    );
+                                }
+                                "state.watch" => {
+                                    let res = json!({
+                                        "snapshot": [{
+                                            "service_id": "print",
+                                            "key": "print.x1c-lab",
+                                            "payload": {
+                                                "device_id": "x1c-lab",
+                                                "device_name": "Bambu X1C",
+                                                "state": "printing"
+                                            }
+                                        }]
+                                    });
+                                    let _ = write_frame(
+                                        &mut stream,
+                                        &Envelope::ResOk {
+                                            id,
+                                            result: res.as_object().cloned().unwrap_or_default(),
+                                        },
+                                        MAX_FRAME_BYTES,
+                                    );
+                                }
+                                "service.health" => {
+                                    let res = json!({
+                                        "services": [{ "service_id": "print", "online": true }]
+                                    });
+                                    let _ = write_frame(
+                                        &mut stream,
+                                        &Envelope::ResOk {
+                                            id,
+                                            result: res.as_object().cloned().unwrap_or_default(),
+                                        },
+                                        MAX_FRAME_BYTES,
+                                    );
+                                }
+                                "stream.open" => {
+                                    if let Ok(mut g) = cap_open.lock() {
+                                        *g = Some(params.clone());
+                                    }
+                                    let (_region, shm_fd) =
+                                        owo_ctl::ShmRegion::create_unlinked(&root_dir, 4_096)
+                                            .map_err(|e| e.to_string())?;
+                                    let res = json!({
+                                        "stream_id": 77,
+                                        "transport": "shm",
+                                        "fd_kind": "shm",
+                                        "shm_bytes": 4_112
+                                    });
+                                    write_frame(
+                                        &mut stream,
+                                        &Envelope::ResOk {
+                                            id,
+                                            result: res.as_object().cloned().unwrap_or_default(),
+                                        },
+                                        MAX_FRAME_BYTES,
+                                    )
+                                    .map_err(|e| e.to_string())?;
+                                    // Deliberately send WRONG 4-byte BE stream_id tag (99 != 77).
+                                    let bad_tag = 99u32.to_be_bytes();
+                                    owo_ctl::send_stream_fd(
+                                        stream.as_raw_fd(),
+                                        &bad_tag,
+                                        shm_fd.as_fd(),
+                                    )
+                                    .map_err(|e| e.to_string())?;
+                                    drop(shm_fd);
+                                }
+                                _ => {
+                                    let _ = write_frame(
+                                        &mut stream,
+                                        &Envelope::ResOk {
+                                            id,
+                                            result: Map::new(),
+                                        },
+                                        MAX_FRAME_BYTES,
+                                    );
+                                }
+                            },
+                            Envelope::Notify { method, params, .. } if method == "stream.close" => {
+                                let sid = params
+                                    .get("stream_id")
+                                    .and_then(Value::as_u64)
+                                    .and_then(|v| u32::try_from(v).ok())
+                                    .unwrap_or(0);
+                                let reason = params
+                                    .get("reason")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or_default()
+                                    .to_owned();
+                                if let Ok(mut g) = cap_close.lock() {
+                                    *g = Some((sid, reason));
+                                }
+                            }
+                            _ => {}
+                        }
+                }
+                Ok(())
+            })
+        };
+
+        let runtime = MuxRuntime::new_live(
+            ManualClock::new(5_000),
+            crate::raster::SceneRasterTarget::new()?,
+            MockAudioBackend::new(),
+            false,
+            None,
+        )?;
+        let shared = Arc::new(Mutex::new(runtime));
+        let stop = Arc::new(AtomicBool::new(false));
+        let worker = {
+            let sock = socket.clone();
+            let rt = Arc::clone(&shared);
+            let sig = Arc::clone(&stop);
+            thread::spawn(move || run_owod_mux_loop(&sock, rt, sig))
+        };
+
+        let test_res = (|| -> Result<(), Box<dyn std::error::Error>> {
+            let dl = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < dl {
+                if shared
+                    .lock()
+                    .is_ok_and(|g| g.shell().print_views.contains_key("x1c-lab"))
+                {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(15));
+            }
+            {
+                let mut g = shared.lock().map_err(|_| "lock")?;
+                let rail_ids: Vec<String> = g
+                    .shell()
+                    .left_rail()
+                    .sessions()
+                    .iter()
+                    .map(|s| s.id.clone())
+                    .collect();
+                assert!(
+                    g.shell_mut().select_session("print:x1c-lab"),
+                    "select_session(print:x1c-lab) failed; rail={rail_ids:?} print_views={:?}",
+                    g.shell().print_views.keys().collect::<Vec<_>>()
+                );
+            }
+
+            let dl = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < dl {
+                let got_close = captured_close.lock().map_err(|_| "lock")?.is_some();
+                if got_close
+                    && shared.lock().is_ok_and(|g| {
+                        g.print_shm_backoff_attempt() >= 1 && g.last_print_shm_error().is_some()
+                    })
+                {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(15));
+            }
+
+            // Verify exact stream.open wire contract (including extra.device_id).
+            let open_params = captured_open
+                .lock()
+                .map_err(|_| "lock")?
+                .clone()
+                .ok_or("missing stream.open request")?;
+            assert_eq!(open_params.get("service_id"), Some(&json!("print")));
+            assert_eq!(open_params.get("purpose"), Some(&json!("print_camera")));
+            assert_eq!(open_params.get("transports"), Some(&json!(["shm"])));
+            assert_eq!(open_params.get("fd_kind"), Some(&json!("shm")));
+            assert_eq!(open_params.get("device_id"), Some(&json!("x1c-lab")));
+
+            // Verify tag mismatch failed closed with stream.close + backoff + zero attach.
+            let close_pair = captured_close
+                .lock()
+                .map_err(|_| "lock")?
+                .clone()
+                .ok_or("missing stream.close after tag mismatch")?;
+            assert_eq!(close_pair.0, 77);
+            assert_eq!(close_pair.1, "print_shm_attach_failed");
+
+            let g = shared.lock().map_err(|_| "lock")?;
+            assert!(!g.is_print_shm_attached());
+            assert_eq!(g.print_shm_stream_id(), None);
+            assert!(g.print_shm_backoff_attempt() >= 1);
+            assert!(g.print_shm_retry_after().is_some());
+            assert!(
+                g.last_print_shm_error()
+                    .is_some_and(|e| e.contains("tag mismatch")),
+                "expected tag mismatch error, got {:?}",
+                g.last_print_shm_error()
+            );
+            Ok(())
+        })();
+
+        mock_stop.store(true, Ordering::Release);
+        stop.store(true, Ordering::Release);
+        let _ = worker.join();
+        let _ = mock_hub.join();
+        let _ = std::fs::remove_dir_all(&root);
+        test_res
     }
 }
