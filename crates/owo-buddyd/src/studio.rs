@@ -491,7 +491,8 @@ pub fn summarize_fleet_health(
     let mut online_daemons = 1usize; // owod itself answered
     let mut total_daemons = 1usize;
     let mut installed_commits: BTreeMap<String, String> = BTreeMap::new();
-    let mut permissions_needing_action = 0usize;
+    let mut permissions_needing_action_keys: std::collections::BTreeSet<(String, String)> =
+        std::collections::BTreeSet::new();
 
     for entry in state_entries {
         let Some(obj) = entry.as_object() else {
@@ -512,7 +513,8 @@ pub fn summarize_fleet_health(
                 }
             }
         }
-        if key == "permissions" || key.ends_with(":permissions") {
+        let is_auth_perms = svc == "auth" && key == "permissions.local";
+        if is_auth_perms || key == "permissions" || key.ends_with(":permissions") {
             let perms = payload
                 .get("items")
                 .and_then(Value::as_array)
@@ -522,20 +524,51 @@ pub fn summarize_fleet_health(
                     let Some(pobj) = perm.as_object() else {
                         continue;
                     };
+                    let perm_id = pobj
+                        .get("id")
+                        .or_else(|| pobj.get("permission"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("unknown");
+                    let owner_key = pobj
+                        .get("bundle_id")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map_or_else(|| canonical_perm_owner_for_service(svc), str::to_owned);
                     let required = pobj.get("required").and_then(Value::as_bool).unwrap_or(true);
                     let status = pobj.get("status").and_then(Value::as_str).unwrap_or("unknown");
                     let requires_restart = pobj
                         .get("requires_restart")
+                        .or_else(|| pobj.get("requires_app_restart"))
                         .and_then(Value::as_bool)
                         .unwrap_or(false);
-                    if (required && status != "granted") || (status == "granted" && requires_restart)
+                    let dr_unstable = pobj.get("dr_stable").and_then(Value::as_bool)
+                        == Some(false)
+                        && (pobj
+                            .get("dr_fingerprint")
+                            .and_then(Value::as_str)
+                            .is_some_and(|s| !s.trim().is_empty())
+                            || perm_id == "code_signing");
+                    let latched = pobj
+                        .get("latched")
+                        .or_else(|| pobj.get("paused"))
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false)
+                        || matches!(status, "latched" | "paused");
+                    if (required && status != "granted")
+                        || (status == "granted" && requires_restart)
+                        || dr_unstable
+                        || latched
                     {
-                        permissions_needing_action = permissions_needing_action.saturating_add(1);
+                        permissions_needing_action_keys.insert((owner_key, perm_id.to_owned()));
                     }
                 }
             }
         }
     }
+    let permissions_needing_action = permissions_needing_action_keys.len();
 
     let mut version_mismatch_count = 0usize;
     let hub_commit = health_map
@@ -589,6 +622,21 @@ pub fn summarize_fleet_health(
         total_daemons,
         version_mismatch_count,
         permissions_needing_action,
+    }
+}
+
+fn canonical_perm_owner_for_service(svc: &str) -> String {
+    match svc {
+        "mux" => "dev.owo.mux".to_owned(),
+        "speak" => "dev.owo.speak".to_owned(),
+        "macros" => "dev.owo.macros".to_owned(),
+        "hw" | "hardware" => "dev.owo.hw-broker".to_owned(),
+        "print" => "dev.owo.print".to_owned(),
+        "frame" => "dev.owo.frame".to_owned(),
+        "buddy" => "dev.owo.buddy".to_owned(),
+        "ptyd" => "dev.owo.ptyd".to_owned(),
+        "auth" => "dev.owo.authd".to_owned(),
+        other => other.to_owned(),
     }
 }
 

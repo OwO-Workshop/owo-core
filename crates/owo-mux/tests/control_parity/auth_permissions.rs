@@ -14,8 +14,15 @@ use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::{Duration, Instant};
+
+use owo_ctl::{InjectBatchParams, InjectEvent};
+use owo_mux::audio_queue::MockAudioBackend;
+use owo_mux::clock::ManualClock;
+use owo_mux::render_target::MetalOffscreenTarget;
+use owo_mux::runtime_bridge::{run_owod_mux_loop, MuxRuntime};
 
 struct CountingFixtureAuditor {
     calls: Arc<AtomicUsize>,
@@ -491,11 +498,140 @@ pub(super) fn perm_guide() -> Result {
     let mut divergent = cli.clone();
     divergent["screen"]["requires_app_restart"] = json!(false);
     assert_ne!(cli, divergent);
+
+    // Production Mux UI human-entry replay: clicking `settings_perm_guide_dev.owo.mux:screen_recording`
+    // in `MuxRuntime` through `owod` must produce the exact same System Settings URL, steps, DR flag,
+    // and zero StateTable mutation as CLI and MCP.
+    let mux_root = std::env::temp_dir().join(format!("ap-guide-mux-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&mux_root);
+    fs::DirBuilder::new().mode(0o700).create(&mux_root)?;
+    let mux_res = (|| -> Result<Value> {
+        let socket = mux_root.join("owod.sock");
+        let _hub = HubServer::bind(&socket, MicrokernelHub::open(HubConfig::in_dir(&mux_root))?)?;
+        let (store, _) = AuthStore::open(&mux_root.join("authd.db"))?;
+        let mut owner = AuthService::new(store, MemoryKeychainBackend::new(), AuthConfig::default());
+        let adhoc_bundle =
+            create_adhoc_signed_test_bundle(&mux_root, "OwO Mux.app", "dev.owo.mux")?;
+        owner.perm_report(owo_authd::PermReportRequest {
+            host_id: Some("local".into()),
+            bundle_id: "dev.owo.mux".into(),
+            permission: Some("screen_recording".into()),
+            status: Some(TccStatus::Denied),
+            permissions: None,
+        })?;
+        owner.perm_audit(&owo_authd::PermAuditRequest {
+            host_id: Some("local".into()),
+            bundle_paths: Some(vec![adhoc_bundle]),
+            expected_team_id: None,
+        })?;
+        let mut daemon = AuthDaemon::connect(&socket, LIMIT, owner)?;
+        let auth_stop = Arc::new(AtomicBool::new(false));
+        let auth_sig = Arc::clone(&auth_stop);
+        let auth_h = thread::spawn(move || daemon.run_until(&auth_sig));
+
+        let opened: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let opened_cap = Arc::clone(&opened);
+        let mut rt = MuxRuntime::new_live(
+            ManualClock::new(40_000),
+            MetalOffscreenTarget::new()?,
+            MockAudioBackend::default(),
+            false,
+            Some(mux_root.clone()),
+        )?;
+        rt.set_permission_url_opener(Arc::new(move |url| {
+            if let Ok(mut g) = opened_cap.lock() {
+                g.push(url.to_owned());
+            }
+            Ok(())
+        }));
+        rt.set_mux_tcc_probe_override(Vec::new());
+        let shared = Arc::new(Mutex::new(rt));
+        let mux_stop = Arc::new(AtomicBool::new(false));
+        let mux_sig = Arc::clone(&mux_stop);
+        let mux_sock = socket.clone();
+        let mux_rt = Arc::clone(&shared);
+        let mux_h = thread::spawn(move || run_owod_mux_loop(&mux_sock, mux_rt, mux_sig));
+
+        let trace = (|| -> Result<Value> {
+            let mut observer = RpcClient::connect(&socket, LIMIT)?;
+            until(|| Ok(!read_permissions_state(&mut observer)?.is_null()))?;
+            until(|| {
+                Ok(shared.lock().ok().is_some_and(|g| {
+                    g.shell()
+                        .settings()
+                        .mac_permissions()
+                        .iter()
+                        .any(|p| p.bundle_id == "dev.owo.mux" && p.id == "screen_recording")
+                }))
+            })?;
+            let before_state = read_permissions_state(&mut observer)?;
+            {
+                let mut g = shared.lock().map_err(|_| "mux rt poisoned")?;
+                g.shell_mut().settings_mut().is_open = true;
+                g.shell_mut().settings_mut().select_category("auth");
+                let _ = g.inject(&InjectBatchParams {
+                    surface: Some("mux".into()),
+                    events: vec![InjectEvent::PointerClick {
+                        x: 0.0,
+                        y: 0.0,
+                        button: Some("left".into()),
+                        count: 1,
+                        target_id: Some(
+                            "settings_perm_guide_dev.owo.mux:screen_recording".into(),
+                        ),
+                        meta: false,
+                    }],
+                    extra: serde_json::Map::new(),
+                })?;
+            }
+            let dl = Instant::now() + Duration::from_secs(4);
+            let guide = loop {
+                if let Ok(g) = shared.lock() {
+                    if let Some(guide) = g.shell().settings().active_permission_guide().cloned() {
+                        break guide;
+                    }
+                }
+                if Instant::now() >= dl {
+                    return Err("timed out waiting for Mux auth.perm_guide reply".into());
+                }
+                thread::sleep(Duration::from_millis(15));
+            };
+            let after_state = read_permissions_state(&mut observer)?;
+            assert_eq!(before_state, after_state, "Mux perm_guide must be read-only");
+            let urls = opened.lock().map_err(|_| "opened lock poisoned")?.clone();
+            assert_eq!(urls.len(), 1, "Mux perm_guide must open deep link exactly once");
+            Ok(json!({
+                "bundle_id": guide.bundle_id,
+                "permission": guide.permission,
+                "settings_url": guide.settings_url,
+                "opened_url": urls[0],
+                "dr_stable": guide.dr_stable,
+                "requires_app_restart": guide.requires_app_restart,
+                "steps": guide.steps,
+            }))
+        })();
+        mux_stop.store(true, Ordering::Release);
+        auth_stop.store(true, Ordering::Release);
+        let _ = mux_h.join();
+        auth_h.join().map_err(|_| "authd thread panicked")??;
+        trace
+    })();
+    let _ = fs::remove_dir_all(&mux_root);
+    let mux_trace = mux_res?;
+    assert_eq!(mux_trace["settings_url"], cli["screen"]["settings_url"]);
+    assert_eq!(mux_trace["opened_url"], cli["screen"]["settings_url"]);
+    assert_eq!(mux_trace["dr_stable"], cli["screen"]["dr_stable"]);
+    assert_eq!(
+        mux_trace["requires_app_restart"],
+        cli["screen"]["requires_app_restart"]
+    );
+    assert_eq!(mux_trace["steps"], cli["screen"]["steps"]);
+
     println!(
         "{}",
         json!({
             "action": "auth.perm_guide",
-            "case": "Display-blind System Settings deep link + steps match across owod, CLI, and MCP with zero mutation",
+            "case": "Display-blind System Settings deep link + steps match across Mux UI, owod, CLI, and MCP with zero mutation",
             "status": "verified",
             "duplicate_control": "detected"
         })

@@ -44,7 +44,38 @@ pub enum FleetAttention {
     Critical,
 }
 
-/// Interactive control-plane action triggered from the `Cmd+M` System Health & Permissions modal.
+/// Single non-prompting macOS TCC preflight entry self-reported by `OwO Mux` via `auth.perm_report`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MuxTccProbeEntry {
+    pub permission: String,
+    pub status: String,
+}
+
+/// Guided macOS System Settings approval walkthrough returned by `auth.perm_guide` (and rendered
+/// inside both `⌘M` System Health and Settings -> Auth & Permissions).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PermissionGuideState {
+    pub bundle_id: String,
+    pub app_name: String,
+    pub permission: String,
+    pub label: String,
+    pub settings_url: String,
+    pub settings_pane: String,
+    pub current_status: String,
+    pub dr_stable: Option<bool>,
+    pub requires_app_restart: bool,
+    pub why: String,
+    pub steps: Vec<String>,
+    /// Present when opened via `Unlock <Folder> Access` (`"Documents"`, `"Downloads"`, `"Desktop"`).
+    pub unlock_folder: Option<String>,
+    /// True when unhealthy/ad-hoc DR blocks unlocking a latched TCC folder scope.
+    pub dr_blocked: bool,
+    /// Optional status note (e.g. `"Opened System Settings"` or `"Access granted — latch cleared"`).
+    pub status_note: Option<String>,
+}
+
+/// Interactive control-plane action triggered from the `Cmd+M` System Health & Permissions modal
+/// and Settings -> Auth & Permissions.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MonitorAction {
     UpdateNow,
@@ -57,25 +88,242 @@ pub enum MonitorAction {
         permission: String,
         mode: String,
     },
+    RefreshPermissions,
+    AuditPermissions,
+    OpenPermissionGuide {
+        bundle_id: String,
+        permission: String,
+        open_settings: bool,
+    },
+    UnlockFolderScope {
+        bundle_id: String,
+        permission: String,
+        folder_label: String,
+    },
+    OpenGuideSettingsUrl,
+    DismissPermissionGuide,
+    ReportMuxPermissions(Vec<MuxTccProbeEntry>),
 }
 
-/// Single macOS TCC permission entry aggregated from `StateTable` `<svc>:permissions`.
+/// Maps a canonical OwO service ID to its reverse-DNS macOS bundle identifier.
+#[must_use]
+pub fn canonical_bundle_id_for_service(service_id: &str) -> String {
+    match service_id {
+        "mux" => "dev.owo.mux".to_owned(),
+        "speak" => "dev.owo.speak".to_owned(),
+        "macros" => "dev.owo.macros".to_owned(),
+        "hw" | "hardware" => "dev.owo.hw-broker".to_owned(),
+        "print" => "dev.owo.print".to_owned(),
+        "frame" => "dev.owo.frame".to_owned(),
+        "buddy" => "dev.owo.buddy".to_owned(),
+        "ptyd" => "dev.owo.ptyd".to_owned(),
+        "auth" => "dev.owo.authd".to_owned(),
+        "owod" => "dev.owo.owod".to_owned(),
+        other if other.contains('.') => other.to_owned(),
+        other => format!("dev.owo.{other}"),
+    }
+}
+
+/// Maps a reverse-DNS macOS bundle identifier to its OwO service ID.
+#[must_use]
+pub fn service_id_for_bundle(bundle_id: &str) -> String {
+    match bundle_id {
+        "dev.owo.mux" => "mux".to_owned(),
+        "dev.owo.speak" | "dev.owo-workshop.owo-speak" => "speak".to_owned(),
+        "dev.owo.macros" | "dev.owo.macrosd" => "macros".to_owned(),
+        "dev.owo.hardware" | "dev.owo.hw-broker" => "hw".to_owned(),
+        "dev.owo.print" => "print".to_owned(),
+        "dev.owo.frame" => "frame".to_owned(),
+        "dev.owo.buddy" | "dev.owo.buddyd" => "buddy".to_owned(),
+        "dev.owo.ptyd" => "ptyd".to_owned(),
+        "dev.owo.authd" => "auth".to_owned(),
+        "dev.owo.owod" => "owod".to_owned(),
+        other => other
+            .rsplit('.')
+            .next()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(other)
+            .to_owned(),
+    }
+}
+
+/// Maps a reverse-DNS macOS bundle identifier to its human-readable OwO app/daemon display name.
+#[must_use]
+pub fn app_display_name_for_bundle(bundle_id: &str) -> String {
+    match bundle_id {
+        "dev.owo.mux" => "OwO Mux".to_owned(),
+        "dev.owo.speak" | "dev.owo-workshop.owo-speak" => "OwO Speak".to_owned(),
+        "dev.owo.macros" | "dev.owo.macrosd" => "OwO Macros".to_owned(),
+        "dev.owo.hardware" | "dev.owo.hw-broker" => "OwO Hardware".to_owned(),
+        "dev.owo.print" => "OwO Print".to_owned(),
+        "dev.owo.frame" => "OwO Frame".to_owned(),
+        "dev.owo.buddy" => "OwO Buddy".to_owned(),
+        "dev.owo.ptyd" => "owo-ptyd".to_owned(),
+        "dev.owo.authd" => "owo-authd".to_owned(),
+        "dev.owo.owod" => "owod".to_owned(),
+        "dev.owo.buddyd" => "owo-buddyd".to_owned(),
+        "dev.owo.stats" => "owo-stats".to_owned(),
+        "dev.owo.ssh-bridge" => "owo-ssh-bridge".to_owned(),
+        other => other.to_owned(),
+    }
+}
+
+/// Returns `true` when `bundle_id` identifies an installed bare daemon binary rather than an `.app`.
+#[must_use]
+pub fn is_bare_daemon_bundle_id(bundle_id: &str) -> bool {
+    matches!(
+        bundle_id,
+        "dev.owo.ptyd"
+            | "dev.owo.authd"
+            | "dev.owo.owod"
+            | "dev.owo.buddyd"
+            | "dev.owo.hw-broker"
+            | "dev.owo.stats"
+            | "dev.owo.ssh-bridge"
+            | "dev.owo.updater"
+    )
+}
+
+/// Maps a macOS TCC folder permission slug to its plain-English folder display name.
+#[must_use]
+pub fn tcc_folder_display_name(permission_id: &str) -> Option<&'static str> {
+    match permission_id {
+        "documents_folder" | "documents" => Some("Documents"),
+        "downloads_folder" | "downloads" => Some("Downloads"),
+        "desktop_folder" | "desktop" => Some("Desktop"),
+        _ => None,
+    }
+}
+
+/// Plain-English "Why we need this" explanation for each canonical macOS TCC permission slug.
+#[must_use]
+pub fn permission_why_copy(permission_id: &str) -> &'static str {
+    match permission_id {
+        "accessibility" => {
+            "Lets OwO Speak paste dictated text and OwO Macros trigger global shortcuts."
+        }
+        "input_monitoring" => {
+            "Lets OwO Macros and OwO Hardware read global hotkeys and OwO Pad keys."
+        }
+        "microphone" => "Lets OwO Speak capture voice dictation locally on Apple Silicon.",
+        "speech_recognition" => {
+            "Lets OwO Speak transcribe dictation on-device with zero cloud uploads."
+        }
+        "screen_recording" => {
+            "Lets OwO capture window context only when explicitly requested by a tool."
+        }
+        "camera" => "Lets OwO Frame capture local camera feeds when you enable it.",
+        "automation" => "Lets OwO coordinate macOS app actions you explicitly trigger.",
+        "full_disk_access" => {
+            "Optional broad disk access for backups and protected system folders."
+        }
+        "local_network" => "Lets OwO discover local devices such as printers and LAN boxes.",
+        "bluetooth" => "Lets OwO connect to nearby Bluetooth peripherals when enabled.",
+        "notifications" => "Shows completion alerts for builds, updates, and long agent runs.",
+        "documents_folder" | "documents" => {
+            "Lets OwO read workspace git repos, artifacts, and dragged files in Documents."
+        }
+        "downloads_folder" | "downloads" => {
+            "Lets OwO read dragged files and workspace items inside Downloads."
+        }
+        "desktop_folder" | "desktop" => {
+            "Lets OwO read dragged files and workspace items on your Desktop."
+        }
+        "developer_tools" => {
+            "Lets OwO run local developer tooling without repeated Gatekeeper checks."
+        }
+        "code_signing" => {
+            "Stable Apple Team-ID signing keeps macOS privacy grants across updates."
+        }
+        _ => "Required by this OwO app to perform macOS system actions on your behalf.",
+    }
+}
+
+/// Maps a canonical permission slug to its human-readable label when omitted in compact payloads.
+#[must_use]
+pub fn canonical_permission_label(permission_id: &str) -> &'static str {
+    match permission_id {
+        "accessibility" => "Accessibility",
+        "input_monitoring" => "Input Monitoring",
+        "microphone" => "Microphone",
+        "speech_recognition" => "Speech Recognition",
+        "screen_recording" => "Screen & System Audio Recording",
+        "camera" => "Camera",
+        "automation" => "Automation",
+        "full_disk_access" => "Full Disk Access",
+        "local_network" => "Local Network",
+        "bluetooth" => "Bluetooth",
+        "notifications" => "Notifications",
+        "documents_folder" | "documents" => "Documents Folder",
+        "downloads_folder" | "downloads" => "Downloads Folder",
+        "desktop_folder" | "desktop" => "Desktop Folder",
+        "developer_tools" => "Developer Tools",
+        "code_signing" => "Code Signing (DR)",
+        _ => "",
+    }
+}
+
+/// Single macOS TCC permission entry unified from `auth:permissions.local` and `<svc>:permissions`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PermissionHealthRow {
     pub service_id: String,
+    pub bundle_id: String,
+    pub app_name: String,
     pub id: String,
     pub label: String,
     pub required: bool,
     pub status: String,
     pub requires_restart: bool,
+    /// `Some(true)` = audited stable DR, `Some(false)` = audited unstable/ad-hoc DR, `None` = unaudited.
+    pub dr_stable: Option<bool>,
+    pub dr_fingerprint: Option<String>,
+    pub settings_url: Option<String>,
+    /// True when this entry represents a bare daemon binary (e.g. `owo-ptyd`, `owo-authd`).
+    pub is_bare_daemon: bool,
+    /// True when a TCC folder scope is latched/paused to prevent macOS prompt storms.
+    pub latched: bool,
+    /// True when populated by a service's `<svc>:permissions` StateTable projection.
+    pub from_service_permissions: bool,
+    /// True when populated by `owo-authd` (`auth:permissions.local` / `auth.perm_list` / `auth.perm_audit`).
+    pub from_auth_registry: bool,
 }
 
 impl PermissionHealthRow {
-    /// Returns `true` when this permission needs user action (missing/denied required permission
-    /// or granted permission pending a daemon restart).
+    /// Returns `true` when this row carries an audited broken/ad-hoc Designated Requirement.
+    #[must_use]
+    pub fn has_unstable_dr(&self) -> bool {
+        self.dr_stable == Some(false)
+            && (self.dr_fingerprint.is_some()
+                || self.id == "code_signing"
+                || self.is_bare_daemon)
+    }
+
+    /// Returns the macOS folder display name (`"Documents"`, `"Downloads"`, `"Desktop"`) if applicable.
+    #[must_use]
+    pub fn folder_display_name(&self) -> Option<&'static str> {
+        tcc_folder_display_name(&self.id)
+    }
+
+    /// Returns `true` when this row represents a latched/paused TCC folder scope.
+    #[must_use]
+    pub fn is_latched_folder(&self) -> bool {
+        self.folder_display_name().is_some()
+            && (self.latched || matches!(self.status.as_str(), "latched" | "paused"))
+    }
+
+    /// Plain-English "Why we need this" copy for this permission.
+    #[must_use]
+    pub fn why_copy(&self) -> &'static str {
+        permission_why_copy(&self.id)
+    }
+
+    /// Returns `true` when this permission needs user action (missing/denied required permission,
+    /// unstable DR, latched folder scope, or granted permission pending a daemon restart).
     #[must_use]
     pub fn needs_action(&self) -> bool {
-        (self.required && self.status != "granted")
+        self.has_unstable_dr()
+            || self.is_latched_folder()
+            || (self.required && self.status != "granted")
             || (self.status == "granted" && self.requires_restart)
     }
 
@@ -92,7 +340,9 @@ impl PermissionHealthRow {
     /// Compact button label for the `MACOS PERMISSIONS` action button.
     #[must_use]
     pub fn button_label(&self) -> &'static str {
-        if matches!(self.status.as_str(), "denied" | "restricted") {
+        if self.has_unstable_dr() {
+            "Fix DR"
+        } else if matches!(self.status.as_str(), "denied" | "restricted") {
             "Open Settings"
         } else {
             "Request"
@@ -161,6 +411,7 @@ pub struct MonitorSnapshot {
     pub pace_7d_reset: Option<String>,
     pub daemons: Vec<DaemonHealthRow>,
     pub permissions: Vec<PermissionHealthRow>,
+    pub active_permission_guide: Option<PermissionGuideState>,
     pub updater_running: bool,
     pub updater_cutting_edge: bool,
     pub installed_commits: BTreeMap<String, String>,
@@ -211,6 +462,7 @@ impl MonitorSnapshot {
                 mk("macros", "owo-macros", 0.3, 19),
             ],
             permissions: Vec::new(),
+            active_permission_guide: None,
             updater_running: false,
             updater_cutting_edge: false,
             installed_commits: BTreeMap::new(),
@@ -255,6 +507,7 @@ impl MonitorSnapshot {
                 })
                 .collect(),
             permissions: Vec::new(),
+            active_permission_guide: None,
             updater_running: false,
             updater_cutting_edge: false,
             installed_commits: BTreeMap::new(),
@@ -270,11 +523,56 @@ impl MonitorSnapshot {
             .count()
     }
 
-    /// Count of macOS TCC permissions requiring user action (missing/denied required permission
-    /// or granted permission pending daemon restart).
+    /// Count of macOS TCC permissions requiring user action (missing/denied required permission,
+    /// unstable DR, latched folder scope, or granted permission pending daemon restart).
     #[must_use]
     pub fn permissions_needing_action_count(&self) -> usize {
         self.permissions.iter().filter(|p| p.needs_action()).count()
+    }
+
+    /// Count of unique bundles or bare daemons reporting an unstable/ad-hoc Designated Requirement.
+    #[must_use]
+    pub fn unstable_dr_bundle_count(&self) -> usize {
+        let mut bundles = std::collections::BTreeSet::new();
+        for p in &self.permissions {
+            if p.has_unstable_dr() {
+                bundles.insert(p.bundle_id.as_str());
+            }
+        }
+        bundles.len()
+    }
+
+    /// Returns unique display names for bare daemons reporting unstable Designated Requirements.
+    #[must_use]
+    pub fn bare_daemon_dr_warning_names(&self) -> Vec<String> {
+        let mut names = std::collections::BTreeSet::new();
+        for p in &self.permissions {
+            if p.is_bare_daemon && p.has_unstable_dr() {
+                names.insert(p.app_name.clone());
+            }
+        }
+        names.into_iter().collect()
+    }
+
+    /// Returns unique display names for app bundles reporting unstable Designated Requirements.
+    #[must_use]
+    pub fn app_bundle_dr_warning_names(&self) -> Vec<String> {
+        let mut names = std::collections::BTreeSet::new();
+        for p in &self.permissions {
+            if !p.is_bare_daemon && p.has_unstable_dr() {
+                names.insert(p.app_name.clone());
+            }
+        }
+        names.into_iter().collect()
+    }
+
+    /// Returns all currently latched/paused macOS TCC folder scope rows.
+    #[must_use]
+    pub fn latched_folder_rows(&self) -> Vec<&PermissionHealthRow> {
+        self.permissions
+            .iter()
+            .filter(|p| p.is_latched_folder())
+            .collect()
     }
 
     /// Aggregate fleet attention level used to tint `top_bar_brand_dot` and Settings health card.
@@ -289,7 +587,8 @@ impl MonitorSnapshot {
             .permissions
             .iter()
             .any(|p| p.required && matches!(p.status.as_str(), "denied" | "restricted"));
-        if owod_offline || perm_denied {
+        let dr_unstable = self.unstable_dr_bundle_count() > 0;
+        if owod_offline || perm_denied || dr_unstable {
             return FleetAttention::Critical;
         }
         let any_mismatch = self.mismatch_count() > 0;
@@ -313,14 +612,22 @@ impl MonitorSnapshot {
         let total = self.daemons.len();
         let mismatches = self.mismatch_count();
         let perm_actions = self.permissions_needing_action_count();
+        let dr_unstable = self.unstable_dr_bundle_count();
+        let latched = self.latched_folder_rows().len();
         let mut parts = vec![format!("{online}/{total} online")];
         if mismatches > 0 {
             parts.push(format!("{mismatches} version skew"));
         }
+        if dr_unstable > 0 {
+            parts.push(format!("{dr_unstable} DR warn"));
+        }
+        if latched > 0 {
+            parts.push(format!("{latched} folder paused"));
+        }
         if perm_actions > 0 {
             parts.push(format!("{perm_actions} perm action"));
         }
-        if mismatches == 0 && perm_actions == 0 {
+        if mismatches == 0 && perm_actions == 0 && dr_unstable == 0 && latched == 0 {
             parts.push("healthy".to_owned());
         }
         parts.join(" · ")
@@ -1370,8 +1677,23 @@ impl MonitorWireState {
     }
 
     fn monitor_permissions_section_height(&self) -> f64 {
-        let rows = self.snapshot.permissions.len().max(1) as f64;
-        38.0 + rows * 26.0
+        let mut h = 38.0;
+        if self.snapshot.unstable_dr_bundle_count() > 0 {
+            h += 38.0;
+        }
+        if !self.snapshot.latched_folder_rows().is_empty() {
+            h += 34.0;
+        }
+        if self.snapshot.permissions.is_empty() {
+            h += 28.0;
+        } else {
+            h += (self.snapshot.permissions.len() as f64) * 38.0;
+        }
+        if let Some(ref guide) = self.snapshot.active_permission_guide {
+            let steps = guide.steps.len().min(4) as f64;
+            h += 76.0 + steps * 14.0 + if guide.status_note.is_some() { 14.0 } else { 0.0 };
+        }
+        h + 6.0
     }
 
     fn monitor_content_total_height(&self) -> f64 {
@@ -2258,7 +2580,7 @@ impl MonitorWireState {
             .snapshot
             .permissions
             .iter()
-            .filter(|p| p.status == "granted" && !p.requires_restart)
+            .filter(|p| p.status == "granted" && !p.requires_restart && !p.has_unstable_dr())
             .count();
         let hdr_right = if total == 0 {
             "NONE REPORTED".to_owned()
@@ -2268,29 +2590,171 @@ impl MonitorWireState {
         let hdr_y = cy + 7.0;
         let mut row_y = cy + 31.0;
         if hdr_y >= min_y && hdr_y + 22.0 <= max_y {
+            let audit_w = 66.0;
+            let refresh_w = 56.0;
+            let btns_w = audit_w + refresh_w + 10.0;
             row_y = append_modal_section_header(
                 sink,
                 "monitor_permissions",
                 bx + 10.0,
                 hdr_y,
-                (bw - 20.0).max(24.0),
+                (bw - 20.0 - btns_w).max(24.0),
                 "MACOS PERMISSIONS",
                 &hdr_right,
             );
+            append_monitor_action_button(
+                sink,
+                "monitor_perm_audit",
+                Rect::new(bx + bw - 10.0 - refresh_w - 4.0 - audit_w, hdr_y, audit_w, 18.0),
+                "Audit DR",
+                self.snapshot.unstable_dr_bundle_count() > 0,
+            );
+            append_monitor_action_button(
+                sink,
+                "monitor_perm_refresh",
+                Rect::new(bx + bw - 10.0 - refresh_w, hdr_y, refresh_w, 18.0),
+                "Refresh",
+                false,
+            );
         }
 
-        let row_h = 22.0;
+        // Stale-DR and bare-daemon DR warning banner (`auth:permissions.local`).
+        let app_dr_warns = self.snapshot.app_bundle_dr_warning_names();
+        let daemon_dr_warns = self.snapshot.bare_daemon_dr_warning_names();
+        if !app_dr_warns.is_empty() || !daemon_dr_warns.is_empty() {
+            let banner_h = 34.0;
+            if row_y >= min_y && row_y + banner_h <= max_y {
+                sink.scene.push_quad(
+                    SceneQuad::new(
+                        "monitor_perm_dr_banner",
+                        "decoration",
+                        bx + 10.0,
+                        row_y,
+                        (bw - 20.0).max(24.0),
+                        banner_h,
+                        daemon_row_bg(sink.theme),
+                    )
+                    .with_border(t.err, 1.0)
+                    .with_z_layer(Z_MODAL),
+                );
+                let mut headline = String::new();
+                if !daemon_dr_warns.is_empty() {
+                    headline.push_str(&format!(
+                        "BARE-DAEMON DR WARNING: {}",
+                        daemon_dr_warns.join(", ")
+                    ));
+                }
+                if !app_dr_warns.is_empty() {
+                    if !headline.is_empty() {
+                        headline.push_str(" · ");
+                    }
+                    headline.push_str(&format!("STALE DR: {}", app_dr_warns.join(", ")));
+                }
+                let btn_w = 88.0;
+                let text_w = (bw - 36.0 - btn_w).max(80.0);
+                sink.scene.push_text(SceneText {
+                    id: "monitor_perm_dr_banner_title".into(),
+                    x: bx + 18.0,
+                    y: row_y + 3.0,
+                    width: text_w,
+                    height: 14.0,
+                    text: headline,
+                    font_size: 8.5,
+                    bold: true,
+                    color: t.err,
+                    align: TextAlign::Left,
+                    z_layer: Z_MODAL,
+                });
+                sink.scene.push_text(SceneText {
+                    id: "monitor_perm_dr_banner_desc".into(),
+                    x: bx + 18.0,
+                    y: row_y + 17.0,
+                    width: text_w,
+                    height: 14.0,
+                    text: "Re-sign with your Apple Team ID before granting so macOS updates keep TCC grants."
+                        .into(),
+                    font_size: 8.0,
+                    bold: false,
+                    color: t.muted,
+                    align: TextAlign::Left,
+                    z_layer: Z_MODAL,
+                });
+                append_monitor_action_button(
+                    sink,
+                    "monitor_perm_audit_banner",
+                    Rect::new(bx + bw - 16.0 - btn_w, row_y + 8.0, btn_w, 18.0),
+                    "Re-Audit DR",
+                    true,
+                );
+            }
+            row_y += banner_h + 4.0;
+        }
+
+        // Single non-intrusive Unlock `<Folder>` Access banner for latched/paused TCC folder scopes.
+        let latched_rows = self.snapshot.latched_folder_rows();
+        if let Some(first_latched) = latched_rows.first() {
+            let banner_h = 30.0;
+            if row_y >= min_y && row_y + banner_h <= max_y {
+                let folder_name = first_latched.folder_display_name().unwrap_or("Folder");
+                sink.scene.push_quad(
+                    SceneQuad::new(
+                        "monitor_perm_latch_banner",
+                        "decoration",
+                        bx + 10.0,
+                        row_y,
+                        (bw - 20.0).max(24.0),
+                        banner_h,
+                        daemon_row_bg(sink.theme),
+                    )
+                    .with_border(t.warn, 1.0)
+                    .with_z_layer(Z_MODAL),
+                );
+                let btn_label = format!("Unlock {folder_name} Access");
+                let btn_w = 148.0;
+                let text_w = (bw - 36.0 - btn_w).max(80.0);
+                sink.scene.push_text(SceneText {
+                    id: "monitor_perm_latch_banner_txt".into(),
+                    x: bx + 18.0,
+                    y: row_y + 7.0,
+                    width: text_w,
+                    height: 16.0,
+                    text: format!(
+                        "Workspace scan paused for {folder_name} ({}) to prevent macOS prompt storms.",
+                        first_latched.app_name
+                    ),
+                    font_size: 8.5,
+                    bold: true,
+                    color: t.warn,
+                    align: TextAlign::Left,
+                    z_layer: Z_MODAL,
+                });
+                append_monitor_action_button(
+                    sink,
+                    &format!(
+                        "monitor_perm_unlock_{}:{}",
+                        first_latched.bundle_id, first_latched.id
+                    ),
+                    Rect::new(bx + bw - 16.0 - btn_w, row_y + 6.0, btn_w, 18.0),
+                    &btn_label,
+                    true,
+                );
+            }
+            row_y += banner_h + 4.0;
+        }
+
+        let row_h = 34.0;
         let row_gap = 4.0;
         let row_bg = daemon_row_bg(sink.theme);
         if self.snapshot.permissions.is_empty() {
-            if row_y >= min_y && row_y + row_h <= max_y {
+            if row_y >= min_y && row_y + 22.0 <= max_y {
                 sink.scene.push_text(SceneText {
                     id: "monitor_permissions_empty".into(),
                     x: bx + 14.0,
                     y: row_y + 3.0,
                     width: (bw - 28.0).max(24.0),
                     height: 16.0,
-                    text: "No macOS TCC permissions published yet (speak, macros, hw).".into(),
+                    text: "No macOS TCC permissions published yet (auth:permissions.local, speak, macros, hw)."
+                        .into(),
                     font_size: 9.0,
                     bold: false,
                     color: t.muted,
@@ -2298,15 +2762,18 @@ impl MonitorWireState {
                     z_layer: Z_MODAL,
                 });
             }
-            return;
-        }
-
-        let btn_w = 94.0;
-        let status_w = 96.0;
-        for perm in &self.snapshot.permissions {
-            if row_y >= min_y && row_y + row_h <= max_y {
-                let (pip_col, status_lbl, status_col) =
-                    if perm.status == "granted" && !perm.requires_restart {
+            row_y += 28.0;
+        } else {
+            let btn_w = 94.0;
+            let guide_btn_w = 48.0;
+            let status_w = 88.0;
+            for perm in &self.snapshot.permissions {
+                if row_y >= min_y && row_y + row_h <= max_y {
+                    let (pip_col, status_lbl, status_col) = if perm.has_unstable_dr() {
+                        (t.err, "DR UNSTABLE", t.err)
+                    } else if perm.is_latched_folder() {
+                        (t.warn, "PAUSED", t.warn)
+                    } else if perm.status == "granted" && !perm.requires_restart {
                         (t.ok, "GRANTED", t.ok)
                     } else if perm.status == "granted" && perm.requires_restart {
                         (t.warn, "RESTART REQ", t.warn)
@@ -2315,92 +2782,310 @@ impl MonitorWireState {
                     } else {
                         (t.warn, "NOT GRANTED", t.warn)
                     };
-                let key_id = format!("{}:{}", perm.service_id, perm.id);
+                    let key_id = if perm.from_service_permissions {
+                        format!("{}:{}", perm.service_id, perm.id)
+                    } else {
+                        format!("{}:{}", perm.bundle_id, perm.id)
+                    };
+                    let bundle_key = format!("{}:{}", perm.bundle_id, perm.id);
+                    sink.scene.push_quad(
+                        SceneQuad::new(
+                            format!("monitor_perm_row_{key_id}"),
+                            "decoration",
+                            bx + 10.0,
+                            row_y,
+                            (bw - 20.0).max(24.0),
+                            row_h,
+                            row_bg,
+                        )
+                        .with_border(if perm.needs_action() { pip_col } else { t.border }, 1.0)
+                        .with_z_layer(Z_MODAL),
+                    );
+                    sink.scene.push_quad(
+                        SceneQuad::new(
+                            format!("monitor_perm_pip_{key_id}"),
+                            "decoration",
+                            bx + 18.0,
+                            row_y + 9.0,
+                            6.0,
+                            6.0,
+                            pip_col,
+                        )
+                        .with_z_layer(Z_MODAL),
+                    );
+                    let show_restart_btn = perm.status == "granted"
+                        && perm.requires_restart
+                        && perm.service_id != "owod"
+                        && !perm.has_unstable_dr();
+                    let show_unlock_btn = perm.is_latched_folder();
+                    let show_primary_btn = perm.status != "granted"
+                        || show_restart_btn
+                        || perm.has_unstable_dr()
+                        || show_unlock_btn;
+                    let show_secondary_guide = show_primary_btn
+                        && perm.from_service_permissions
+                        && !show_restart_btn
+                        && !show_unlock_btn
+                        && !perm.has_unstable_dr();
+                    let right_reserve = status_w
+                        + if show_primary_btn { btn_w + 10.0 } else { 0.0 }
+                        + if show_secondary_guide {
+                            guide_btn_w + 4.0
+                        } else {
+                            0.0
+                        };
+                    let label_w = (bw - 44.0 - right_reserve).max(80.0);
+                    let title = if perm.app_name.is_empty() {
+                        format!("{} ({})", perm.label, perm.service_id)
+                    } else {
+                        format!("{} · {}", perm.app_name, perm.label)
+                    };
+                    sink.scene.push_text(SceneText {
+                        id: format!("monitor_perm_lbl_{key_id}"),
+                        x: bx + 30.0,
+                        y: row_y + 3.0,
+                        width: label_w,
+                        height: 15.0,
+                        text: title,
+                        font_size: 9.0,
+                        bold: true,
+                        color: t.text,
+                        align: TextAlign::Left,
+                        z_layer: Z_MODAL,
+                    });
+                    let subtitle = if perm.has_unstable_dr() {
+                        if perm.is_bare_daemon {
+                            "Bare daemon has unstable DR — re-sign before unlocking protected folders."
+                        } else {
+                            "Unstable/ad-hoc code signature — macOS updates will wipe privacy grants."
+                        }
+                    } else {
+                        perm.why_copy()
+                    };
+                    sink.scene.push_text(SceneText {
+                        id: format!("monitor_perm_why_{key_id}"),
+                        x: bx + 30.0,
+                        y: row_y + 18.0,
+                        width: label_w,
+                        height: 13.0,
+                        text: subtitle.to_owned(),
+                        font_size: 8.0,
+                        bold: false,
+                        color: t.muted,
+                        align: TextAlign::Left,
+                        z_layer: Z_MODAL,
+                    });
+                    let status_x = bx + bw - 18.0 - right_reserve;
+                    sink.scene.push_text(SceneText {
+                        id: format!("monitor_perm_status_{key_id}"),
+                        x: status_x,
+                        y: row_y + 9.0,
+                        width: status_w,
+                        height: 16.0,
+                        text: status_lbl.to_owned(),
+                        font_size: 8.5,
+                        bold: true,
+                        color: status_col,
+                        align: TextAlign::Right,
+                        z_layer: Z_MODAL,
+                    });
+                    let primary_x = bx + bw - 16.0 - btn_w;
+                    if show_unlock_btn {
+                        let folder = perm.folder_display_name().unwrap_or("Folder");
+                        append_monitor_action_button(
+                            sink,
+                            &format!("monitor_perm_unlock_{bundle_key}"),
+                            Rect::new(primary_x, row_y + 8.0, btn_w, 18.0),
+                            &format!("Unlock {folder}"),
+                            true,
+                        );
+                    } else if perm.has_unstable_dr() {
+                        append_monitor_action_button(
+                            sink,
+                            &format!("monitor_perm_guide_{bundle_key}"),
+                            Rect::new(primary_x, row_y + 8.0, btn_w, 18.0),
+                            "Fix DR Guide",
+                            true,
+                        );
+                    } else if show_restart_btn {
+                        append_monitor_action_button(
+                            sink,
+                            &format!("monitor_restart_{}", perm.service_id),
+                            Rect::new(primary_x, row_y + 8.0, btn_w, 18.0),
+                            "Restart",
+                            true,
+                        );
+                    } else if show_primary_btn && perm.from_service_permissions {
+                        if show_secondary_guide {
+                            append_monitor_action_button(
+                                sink,
+                                &format!("monitor_perm_guide_{bundle_key}"),
+                                Rect::new(
+                                    primary_x - guide_btn_w - 4.0,
+                                    row_y + 8.0,
+                                    guide_btn_w,
+                                    18.0,
+                                ),
+                                "Guide",
+                                false,
+                            );
+                        }
+                        let prefix = if perm.request_mode() == "open_settings" {
+                            "monitor_perm_open_"
+                        } else {
+                            "monitor_perm_req_"
+                        };
+                        append_monitor_action_button(
+                            sink,
+                            &format!("{prefix}{key_id}"),
+                            Rect::new(primary_x, row_y + 8.0, btn_w, 18.0),
+                            perm.button_label(),
+                            perm.required,
+                        );
+                    } else if show_primary_btn {
+                        append_monitor_action_button(
+                            sink,
+                            &format!("monitor_perm_guide_{bundle_key}"),
+                            Rect::new(primary_x, row_y + 8.0, btn_w, 18.0),
+                            "Open Settings",
+                            true,
+                        );
+                    }
+                }
+                row_y += row_h + row_gap;
+            }
+        }
+
+        // Inline Guided Approval Walkthrough panel (`auth.perm_guide`).
+        if let Some(ref guide) = self.snapshot.active_permission_guide {
+            let steps_shown = guide.steps.len().min(4);
+            let panel_h = 72.0
+                + (steps_shown as f64) * 14.0
+                + if guide.status_note.is_some() { 14.0 } else { 0.0 };
+            if row_y >= min_y && row_y + panel_h <= max_y {
+                let border_col = if guide.dr_blocked || guide.dr_stable == Some(false) {
+                    t.err
+                } else {
+                    t.accent
+                };
                 sink.scene.push_quad(
                     SceneQuad::new(
-                        format!("monitor_perm_row_{key_id}"),
+                        "monitor_perm_guide_panel",
                         "decoration",
                         bx + 10.0,
                         row_y,
                         (bw - 20.0).max(24.0),
-                        row_h,
+                        panel_h,
                         row_bg,
                     )
-                    .with_border(if perm.needs_action() { pip_col } else { t.border }, 1.0)
+                    .with_border(border_col, 1.0)
                     .with_z_layer(Z_MODAL),
                 );
-                sink.scene.push_quad(
-                    SceneQuad::new(
-                        format!("monitor_perm_pip_{key_id}"),
-                        "decoration",
-                        bx + 18.0,
-                        row_y + 8.0,
-                        6.0,
-                        6.0,
-                        pip_col,
-                    )
-                    .with_z_layer(Z_MODAL),
-                );
-                let show_restart_btn =
-                    perm.status == "granted" && perm.requires_restart && perm.service_id != "owod";
-                let show_btn = perm.status != "granted" || show_restart_btn;
-                let label_w = (bw - 44.0 - status_w - if show_btn { btn_w + 10.0 } else { 0.0 })
-                    .max(80.0);
+                let heading = if guide.dr_blocked {
+                    format!("UNLOCK BLOCKED (UNSTABLE DR) · {} — {}", guide.app_name, guide.label)
+                } else {
+                    format!("GUIDED APPROVAL · {} — {}", guide.app_name, guide.label)
+                };
                 sink.scene.push_text(SceneText {
-                    id: format!("monitor_perm_lbl_{key_id}"),
-                    x: bx + 30.0,
-                    y: row_y + 3.0,
-                    width: label_w,
-                    height: 16.0,
-                    text: format!("{} ({})", perm.label, perm.service_id),
-                    font_size: 9.5,
+                    id: "monitor_perm_guide_title".into(),
+                    x: bx + 18.0,
+                    y: row_y + 5.0,
+                    width: (bw - 110.0).max(80.0),
+                    height: 15.0,
+                    text: heading,
+                    font_size: 9.0,
                     bold: true,
-                    color: t.text,
+                    color: border_col,
                     align: TextAlign::Left,
                     z_layer: Z_MODAL,
                 });
-                let status_x = if show_btn {
-                    bx + bw - 18.0 - btn_w - 6.0 - status_w
+                append_monitor_action_button(
+                    sink,
+                    "monitor_perm_guide_close",
+                    Rect::new(bx + bw - 74.0, row_y + 4.0, 56.0, 16.0),
+                    "Dismiss",
+                    false,
+                );
+                let pane_line = if guide.requires_app_restart {
+                    format!(
+                        "Pane: {} · Restart required · Why: {}",
+                        guide.settings_pane, guide.why
+                    )
                 } else {
-                    bx + bw - 18.0 - status_w
+                    format!("Pane: {} · Why: {}", guide.settings_pane, guide.why)
                 };
                 sink.scene.push_text(SceneText {
-                    id: format!("monitor_perm_status_{key_id}"),
-                    x: status_x,
-                    y: row_y + 3.0,
-                    width: status_w,
-                    height: 16.0,
-                    text: status_lbl.to_owned(),
-                    font_size: 8.5,
-                    bold: true,
-                    color: status_col,
-                    align: TextAlign::Right,
+                    id: "monitor_perm_guide_meta".into(),
+                    x: bx + 18.0,
+                    y: row_y + 21.0,
+                    width: (bw - 36.0).max(80.0),
+                    height: 14.0,
+                    text: pane_line,
+                    font_size: 8.0,
+                    bold: false,
+                    color: t.muted,
+                    align: TextAlign::Left,
                     z_layer: Z_MODAL,
                 });
-                if show_restart_btn {
+                let mut sy = row_y + 37.0;
+                for (si, step) in guide.steps.iter().take(4).enumerate() {
+                    sink.scene.push_text(SceneText {
+                        id: format!("monitor_perm_guide_step_{si}"),
+                        x: bx + 20.0,
+                        y: sy,
+                        width: (bw - 40.0).max(80.0),
+                        height: 13.0,
+                        text: format!("{}. {}", si + 1, step),
+                        font_size: 8.0,
+                        bold: false,
+                        color: t.text,
+                        align: TextAlign::Left,
+                        z_layer: Z_MODAL,
+                    });
+                    sy += 14.0;
+                }
+                if let Some(ref note) = guide.status_note {
+                    sink.scene.push_text(SceneText {
+                        id: "monitor_perm_guide_note".into(),
+                        x: bx + 20.0,
+                        y: sy,
+                        width: (bw - 40.0).max(80.0),
+                        height: 13.0,
+                        text: note.clone(),
+                        font_size: 8.0,
+                        bold: true,
+                        color: if guide.dr_blocked { t.err } else { t.ok },
+                        align: TextAlign::Left,
+                        z_layer: Z_MODAL,
+                    });
+                    sy += 14.0;
+                }
+                let btn_y = sy + 4.0;
+                if guide.dr_blocked {
                     append_monitor_action_button(
                         sink,
-                        &format!("monitor_restart_{}", perm.service_id),
-                        Rect::new(bx + bw - 16.0 - btn_w, row_y + 2.0, btn_w, 18.0),
-                        "Restart",
+                        "monitor_perm_audit_guide",
+                        Rect::new(bx + 18.0, btn_y, 118.0, 18.0),
+                        "Re-Audit DR",
                         true,
                     );
-                } else if show_btn {
-                    let prefix = if perm.request_mode() == "open_settings" {
-                        "monitor_perm_open_"
-                    } else {
-                        "monitor_perm_req_"
-                    };
+                } else {
                     append_monitor_action_button(
                         sink,
-                        &format!("{prefix}{key_id}"),
-                        Rect::new(bx + bw - 16.0 - btn_w, row_y + 2.0, btn_w, 18.0),
-                        perm.button_label(),
-                        perm.required,
+                        "monitor_perm_open_url",
+                        Rect::new(bx + 18.0, btn_y, 146.0, 18.0),
+                        "Open System Settings",
+                        true,
                     );
                 }
+                append_monitor_action_button(
+                    sink,
+                    "monitor_perm_refresh_guide",
+                    Rect::new(bx + 172.0, btn_y, 82.0, 18.0),
+                    "Re-check",
+                    false,
+                );
             }
-            row_y += row_h + row_gap;
         }
     }
 

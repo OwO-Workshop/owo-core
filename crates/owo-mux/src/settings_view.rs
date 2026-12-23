@@ -18,6 +18,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
 use crate::biome_art::{self, ALL_BIOME_IDS};
+use crate::monitor_wire::{PermissionGuideState, PermissionHealthRow};
 use crate::palette::ResolvedTheme;
 use crate::px_icon::PxIcon;
 use crate::raster::{
@@ -246,6 +247,8 @@ pub struct SettingsViewState {
     active_edit: Option<SettingEditDraft>,
     buddy_brain_status_badge: Option<String>,
     custom_session_presets: Vec<CustomSessionPreset>,
+    mac_permissions: Vec<PermissionHealthRow>,
+    active_permission_guide: Option<PermissionGuideState>,
     last_visible_cards: Cell<usize>,
 }
 
@@ -256,7 +259,7 @@ impl Default for SettingsViewState {
 }
 
 impl SettingsViewState {
-    /// Seeds Unified Settings with all 25 Variant `#16` OwO v2 core schema keys across all 8
+    /// Seeds Unified Settings with all 33 Variant `#16` OwO v2 core schema keys across all 8
     /// canonical categories (`Display & Identity` through `Control Plane / owod`).
     #[must_use]
     pub fn with_core_defaults() -> Self {
@@ -276,6 +279,8 @@ impl SettingsViewState {
             active_edit: None,
             buddy_brain_status_badge: None,
             custom_session_presets: Vec::new(),
+            mac_permissions: Vec::new(),
+            active_permission_guide: None,
             last_visible_cards: Cell::new(5),
         };
 
@@ -336,6 +341,14 @@ impl SettingsViewState {
                     "value_type": "bool",
                     "default_value": true,
                     "description": "Require 1-click confirmation of <scratch>/handoff-<session>.md before switching agent auth profiles."
+                },
+                {
+                    "key": "auth.mac_permissions",
+                    "title": "Mac Permissions & Guided Approval",
+                    "value_type": "string",
+                    "default_value": "No permissions reported yet",
+                    "description": "Live per-app macOS TCC permissions, DR signing health, latched folder scopes, and System Settings walkthroughs.",
+                    "readOnly": true
                 },
                 {
                     "key": "mux.font_family",
@@ -563,6 +576,55 @@ impl SettingsViewState {
         {
             entry.current_value = Value::String(summary.into());
         }
+    }
+
+    /// Updates the unified Mac Permissions checklist & active guided approval walkthrough
+    /// mirrored from `auth:permissions.local` and `<svc>:permissions`.
+    pub fn set_mac_permissions(
+        &mut self,
+        rows: Vec<PermissionHealthRow>,
+        guide: Option<PermissionGuideState>,
+    ) {
+        let total = rows.len();
+        let granted = rows
+            .iter()
+            .filter(|r| r.status == "granted" && !r.requires_restart && !r.has_unstable_dr())
+            .count();
+        let dr_warns = rows.iter().filter(|r| r.has_unstable_dr()).count();
+        let latched = rows.iter().filter(|r| r.is_latched_folder()).count();
+        let summary = if total == 0 {
+            "No permissions reported yet".to_owned()
+        } else {
+            let mut parts = vec![format!("{granted}/{total} granted")];
+            if dr_warns > 0 {
+                parts.push(format!("{dr_warns} DR warn"));
+            }
+            if latched > 0 {
+                parts.push(format!("{latched} folder paused"));
+            }
+            parts.join(" · ")
+        };
+        if let Some(entry) = self
+            .entries
+            .iter_mut()
+            .find(|e| e.key == "auth.mac_permissions")
+        {
+            entry.current_value = Value::String(summary);
+        }
+        self.mac_permissions = rows;
+        self.active_permission_guide = guide;
+    }
+
+    /// Returns the mirrored unified Mac Permissions rows rendered in Settings -> Auth.
+    #[must_use]
+    pub fn mac_permissions(&self) -> &[PermissionHealthRow] {
+        &self.mac_permissions
+    }
+
+    /// Returns the active guided approval walkthrough mirrored in Settings -> Auth.
+    #[must_use]
+    pub const fn active_permission_guide(&self) -> Option<&PermissionGuideState> {
+        self.active_permission_guide.as_ref()
     }
 
     /// Returns a snapshot of ALL writable generic Settings entries suitable for `owod` `config.set`
@@ -2767,6 +2829,8 @@ impl SettingsViewState {
         let entry_height = |e: &SettingEntry| {
             if e.key == "auth.enabled_providers" {
                 104.0
+            } else if e.key == "auth.mac_permissions" {
+                self.mac_permissions_card_height(visible_h)
             } else if e.key == "mux.session_presets" {
                 let rows = self.custom_session_presets.len().min(max_preset_rows);
                 if rows == 0 {
@@ -2855,6 +2919,451 @@ impl SettingsViewState {
         }
     }
 
+    fn mac_permissions_card_height(&self, visible_h: f64) -> f64 {
+        let mut h = 62.0;
+        let has_dr_warn = self.mac_permissions.iter().any(|r| r.has_unstable_dr());
+        if has_dr_warn {
+            h += 34.0;
+        }
+        let has_latched = self.mac_permissions.iter().any(|r| r.is_latched_folder());
+        if has_latched {
+            h += 30.0;
+        }
+        let max_rows = if self.active_permission_guide.is_some() {
+            3
+        } else {
+            6
+        };
+        let shown_rows = self.mac_permissions.len().min(max_rows);
+        if shown_rows == 0 {
+            h += 24.0;
+        } else {
+            h += (shown_rows as f64) * 36.0;
+        }
+        if let Some(ref guide) = self.active_permission_guide {
+            let steps = guide.steps.len().min(3) as f64;
+            h += 66.0 + steps * 13.0 + if guide.status_note.is_some() { 13.0 } else { 0.0 };
+        }
+        h.min(visible_h.max(120.0))
+    }
+
+    fn append_mac_permissions_card(&self, rect: Rect, sink: &mut SettingsSink<'_>) {
+        let t = &sink.theme.tokens;
+        let inner_x = rect.x + 11.0;
+        let inner_w = (rect.width - 22.0).max(80.0);
+        let max_y = rect.bottom() - 6.0;
+
+        // Top-right action buttons ("Audit DR", "Refresh") aligned with the card header.
+        let refresh_w = 56.0;
+        let audit_w = 66.0;
+        push_seg_button(
+            sink,
+            "settings_perm_audit",
+            Rect::new(
+                rect.right() - 11.0 - refresh_w - 4.0 - audit_w,
+                rect.y + 8.0,
+                audit_w,
+                20.0,
+            ),
+            "Audit DR",
+            self.mac_permissions.iter().any(|r| r.has_unstable_dr()),
+        );
+        push_seg_button(
+            sink,
+            "settings_perm_refresh",
+            Rect::new(rect.right() - 11.0 - refresh_w, rect.y + 8.0, refresh_w, 20.0),
+            "Refresh",
+            false,
+        );
+
+        let mut cy = rect.y + 58.0;
+
+        // Stale-DR and bare-daemon DR warning banner.
+        let mut daemon_names = std::collections::BTreeSet::new();
+        let mut app_names = std::collections::BTreeSet::new();
+        for row in &self.mac_permissions {
+            if row.has_unstable_dr() {
+                if row.is_bare_daemon {
+                    daemon_names.insert(row.app_name.clone());
+                } else {
+                    app_names.insert(row.app_name.clone());
+                }
+            }
+        }
+        if (!daemon_names.is_empty() || !app_names.is_empty()) && cy + 30.0 <= max_y {
+            let banner_h = 30.0;
+            sink.scene.push_quad(
+                SceneQuad::new(
+                    "settings_perm_dr_banner",
+                    "decoration",
+                    inner_x,
+                    cy,
+                    inner_w,
+                    banner_h,
+                    t.panel_2,
+                )
+                .with_border(t.err, 1.0)
+                .with_z_layer(Z_MODAL),
+            );
+            let mut headline = String::new();
+            if !daemon_names.is_empty() {
+                let list: Vec<String> = daemon_names.into_iter().collect();
+                headline.push_str(&format!("BARE-DAEMON DR: {}", list.join(", ")));
+            }
+            if !app_names.is_empty() {
+                let list: Vec<String> = app_names.into_iter().collect();
+                if !headline.is_empty() {
+                    headline.push_str(" · ");
+                }
+                headline.push_str(&format!("STALE DR: {}", list.join(", ")));
+            }
+            let btn_w = 82.0;
+            sink.scene.push_text(SceneText {
+                id: "settings_perm_dr_banner_txt".into(),
+                x: inner_x + 8.0,
+                y: cy + 7.0,
+                width: (inner_w - btn_w - 20.0).max(40.0),
+                height: 15.0,
+                text: truncate_setting_text(&headline, 62),
+                font_size: 8.5,
+                bold: true,
+                color: t.err,
+                align: TextAlign::Left,
+                z_layer: Z_MODAL,
+            });
+            push_seg_button(
+                sink,
+                "settings_perm_audit_banner",
+                Rect::new(inner_x + inner_w - btn_w - 6.0, cy + 5.0, btn_w, 20.0),
+                "Re-Audit DR",
+                true,
+            );
+            cy += banner_h + 4.0;
+        }
+
+        // Single non-intrusive Unlock `<Folder>` Access banner when workspace scans are paused.
+        if let Some(latched) = self.mac_permissions.iter().find(|r| r.is_latched_folder()) {
+            if cy + 26.0 <= max_y {
+                let folder = latched.folder_display_name().unwrap_or("Folder");
+                let banner_h = 26.0;
+                sink.scene.push_quad(
+                    SceneQuad::new(
+                        "settings_perm_latch_banner",
+                        "decoration",
+                        inner_x,
+                        cy,
+                        inner_w,
+                        banner_h,
+                        t.panel_2,
+                    )
+                    .with_border(t.warn, 1.0)
+                    .with_z_layer(Z_MODAL),
+                );
+                let btn_w = 144.0;
+                sink.scene.push_text(SceneText {
+                    id: "settings_perm_latch_banner_txt".into(),
+                    x: inner_x + 8.0,
+                    y: cy + 6.0,
+                    width: (inner_w - btn_w - 20.0).max(40.0),
+                    height: 14.0,
+                    text: truncate_setting_text(
+                        &format!(
+                            "Background {folder} scan paused ({}) — unlock after DR check.",
+                            latched.app_name
+                        ),
+                        54,
+                    ),
+                    font_size: 8.5,
+                    bold: true,
+                    color: t.warn,
+                    align: TextAlign::Left,
+                    z_layer: Z_MODAL,
+                });
+                push_seg_button(
+                    sink,
+                    &format!("settings_perm_unlock_{}:{}", latched.bundle_id, latched.id),
+                    Rect::new(inner_x + inner_w - btn_w - 6.0, cy + 3.0, btn_w, 20.0),
+                    &format!("Unlock {folder} Access"),
+                    true,
+                );
+                cy += banner_h + 4.0;
+            }
+        }
+
+        // Unified per-app Mac Permissions checklist rows.
+        if self.mac_permissions.is_empty() {
+            if cy + 18.0 <= max_y {
+                sink.scene.push_text(SceneText {
+                    id: "settings_perm_empty".into(),
+                    x: inner_x + 4.0,
+                    y: cy + 2.0,
+                    width: (inner_w - 8.0).max(40.0),
+                    height: 16.0,
+                    text: "No macOS permissions reported yet — click Refresh or Audit DR.".into(),
+                    font_size: 8.5,
+                    bold: false,
+                    color: t.muted,
+                    align: TextAlign::Left,
+                    z_layer: Z_MODAL,
+                });
+            }
+            return;
+        }
+
+        let max_rows = if self.active_permission_guide.is_some() {
+            3
+        } else {
+            6
+        };
+        let row_h = 32.0;
+        let btn_w = 96.0;
+        let status_w = 78.0;
+        for perm in self.mac_permissions.iter().take(max_rows) {
+            if cy + row_h > max_y {
+                break;
+            }
+            let (pip_col, status_lbl) = if perm.has_unstable_dr() {
+                (t.err, "DR UNSTABLE")
+            } else if perm.is_latched_folder() {
+                (t.warn, "PAUSED")
+            } else if perm.status == "granted" && !perm.requires_restart {
+                (t.ok, "GRANTED")
+            } else if perm.status == "granted" && perm.requires_restart {
+                (t.warn, "RESTART")
+            } else if matches!(perm.status.as_str(), "denied" | "restricted") {
+                (t.err, "DENIED")
+            } else {
+                (t.warn, "PENDING")
+            };
+            let bundle_key = format!("{}:{}", perm.bundle_id, perm.id);
+            sink.scene.push_quad(
+                SceneQuad::new(
+                    format!("settings_perm_row_{bundle_key}"),
+                    "decoration",
+                    inner_x,
+                    cy,
+                    inner_w,
+                    row_h,
+                    pill_bg(sink.theme),
+                )
+                .with_border(if perm.needs_action() { pip_col } else { t.border }, 1.0)
+                .with_z_layer(Z_MODAL),
+            );
+            sink.scene.push_quad(
+                SceneQuad::new(
+                    format!("settings_perm_pip_{bundle_key}"),
+                    "decoration",
+                    inner_x + 7.0,
+                    cy + 8.0,
+                    6.0,
+                    6.0,
+                    pip_col,
+                )
+                .with_z_layer(Z_MODAL),
+            );
+            let show_btn = perm.needs_action() || perm.status != "granted";
+            let right_reserve = status_w + if show_btn { btn_w + 10.0 } else { 0.0 };
+            let text_w = (inner_w - 28.0 - right_reserve).max(60.0);
+            let max_chars = (text_w / 5.5).floor().max(16.0) as usize;
+            sink.scene.push_text(SceneText {
+                id: format!("settings_perm_lbl_{bundle_key}"),
+                x: inner_x + 18.0,
+                y: cy + 2.0,
+                width: text_w,
+                height: 14.0,
+                text: truncate_setting_text(
+                    &format!("{} · {}", perm.app_name, perm.label),
+                    max_chars,
+                ),
+                font_size: 9.0,
+                bold: true,
+                color: t.text,
+                align: TextAlign::Left,
+                z_layer: Z_MODAL,
+            });
+            sink.scene.push_text(SceneText {
+                id: format!("settings_perm_why_{bundle_key}"),
+                x: inner_x + 18.0,
+                y: cy + 16.0,
+                width: text_w,
+                height: 13.0,
+                text: truncate_setting_text(perm.why_copy(), max_chars + 6),
+                font_size: 8.0,
+                bold: false,
+                color: t.muted,
+                align: TextAlign::Left,
+                z_layer: Z_MODAL,
+            });
+            let status_x = inner_x + inner_w - 8.0 - right_reserve;
+            sink.scene.push_text(SceneText {
+                id: format!("settings_perm_status_{bundle_key}"),
+                x: status_x,
+                y: cy + 8.0,
+                width: status_w,
+                height: 15.0,
+                text: status_lbl.to_owned(),
+                font_size: 8.0,
+                bold: true,
+                color: pip_col,
+                align: TextAlign::Right,
+                z_layer: Z_MODAL,
+            });
+            if show_btn {
+                let (btn_id, btn_lbl) = if perm.is_latched_folder() {
+                    let folder = perm.folder_display_name().unwrap_or("Folder");
+                    (
+                        format!("settings_perm_unlock_{bundle_key}"),
+                        format!("Unlock {folder}"),
+                    )
+                } else if perm.has_unstable_dr() {
+                    (
+                        format!("settings_perm_guide_{bundle_key}"),
+                        "Fix DR Guide".to_owned(),
+                    )
+                } else {
+                    (
+                        format!("settings_perm_guide_{bundle_key}"),
+                        "Open Settings".to_owned(),
+                    )
+                };
+                push_seg_button(
+                    sink,
+                    &btn_id,
+                    Rect::new(inner_x + inner_w - btn_w - 6.0, cy + 6.0, btn_w, 20.0),
+                    &btn_lbl,
+                    true,
+                );
+            }
+            cy += row_h + 4.0;
+        }
+
+        // Inline Guided Approval Walkthrough panel inside Settings -> Auth.
+        if let Some(ref guide) = self.active_permission_guide {
+            let steps_shown = guide.steps.len().min(3);
+            let panel_h = 62.0
+                + (steps_shown as f64) * 13.0
+                + if guide.status_note.is_some() { 13.0 } else { 0.0 };
+            if cy + panel_h <= max_y + 2.0 {
+                let border_col = if guide.dr_blocked || guide.dr_stable == Some(false) {
+                    t.err
+                } else {
+                    t.accent
+                };
+                sink.scene.push_quad(
+                    SceneQuad::new(
+                        "settings_perm_guide_panel",
+                        "decoration",
+                        inner_x,
+                        cy,
+                        inner_w,
+                        panel_h,
+                        t.panel_2,
+                    )
+                    .with_border(border_col, 1.0)
+                    .with_z_layer(Z_MODAL),
+                );
+                let title = if guide.dr_blocked {
+                    format!("UNLOCK BLOCKED (UNSTABLE DR) · {}", guide.app_name)
+                } else {
+                    format!("WALKTHROUGH · {} — {}", guide.app_name, guide.label)
+                };
+                sink.scene.push_text(SceneText {
+                    id: "settings_perm_guide_title".into(),
+                    x: inner_x + 8.0,
+                    y: cy + 4.0,
+                    width: (inner_w - 76.0).max(60.0),
+                    height: 14.0,
+                    text: truncate_setting_text(&title, 58),
+                    font_size: 8.5,
+                    bold: true,
+                    color: border_col,
+                    align: TextAlign::Left,
+                    z_layer: Z_MODAL,
+                });
+                push_seg_button(
+                    sink,
+                    "settings_perm_guide_close",
+                    Rect::new(inner_x + inner_w - 60.0, cy + 3.0, 54.0, 16.0),
+                    "Dismiss",
+                    false,
+                );
+                sink.scene.push_text(SceneText {
+                    id: "settings_perm_guide_pane".into(),
+                    x: inner_x + 8.0,
+                    y: cy + 19.0,
+                    width: (inner_w - 16.0).max(60.0),
+                    height: 13.0,
+                    text: truncate_setting_text(
+                        &format!("Pane: {} · Why: {}", guide.settings_pane, guide.why),
+                        76,
+                    ),
+                    font_size: 8.0,
+                    bold: false,
+                    color: t.muted,
+                    align: TextAlign::Left,
+                    z_layer: Z_MODAL,
+                });
+                let mut sy = cy + 33.0;
+                for (si, step) in guide.steps.iter().take(3).enumerate() {
+                    sink.scene.push_text(SceneText {
+                        id: format!("settings_perm_guide_step_{si}"),
+                        x: inner_x + 10.0,
+                        y: sy,
+                        width: (inner_w - 20.0).max(60.0),
+                        height: 13.0,
+                        text: truncate_setting_text(&format!("{}. {}", si + 1, step), 76),
+                        font_size: 8.0,
+                        bold: false,
+                        color: t.text,
+                        align: TextAlign::Left,
+                        z_layer: Z_MODAL,
+                    });
+                    sy += 13.0;
+                }
+                if let Some(ref note) = guide.status_note {
+                    sink.scene.push_text(SceneText {
+                        id: "settings_perm_guide_note".into(),
+                        x: inner_x + 10.0,
+                        y: sy,
+                        width: (inner_w - 20.0).max(60.0),
+                        height: 13.0,
+                        text: truncate_setting_text(note, 76),
+                        font_size: 8.0,
+                        bold: true,
+                        color: if guide.dr_blocked { t.err } else { t.ok },
+                        align: TextAlign::Left,
+                        z_layer: Z_MODAL,
+                    });
+                    sy += 13.0;
+                }
+                if guide.dr_blocked {
+                    push_seg_button(
+                        sink,
+                        "settings_perm_audit_guide",
+                        Rect::new(inner_x + 8.0, sy + 3.0, 108.0, 18.0),
+                        "Re-Audit DR",
+                        true,
+                    );
+                } else {
+                    push_seg_button(
+                        sink,
+                        "settings_perm_open_url",
+                        Rect::new(inner_x + 8.0, sy + 3.0, 140.0, 18.0),
+                        "Open System Settings",
+                        true,
+                    );
+                }
+                push_seg_button(
+                    sink,
+                    "settings_perm_refresh_guide",
+                    Rect::new(inner_x + 154.0, sy + 3.0, 76.0, 18.0),
+                    "Re-check",
+                    false,
+                );
+            }
+        }
+    }
+
     fn append_setting_card(
         &self,
         entry: &SettingEntry,
@@ -2907,7 +3416,7 @@ impl SettingsViewState {
             "speak.encrypt" => (rect.width * 0.42).clamp(140.0, 210.0),
             "display.biome" => 154.0,
             "mux.default_session_preset" => 176.0,
-            "auth.enabled_providers" | "mux.session_presets" => 0.0,
+            "auth.enabled_providers" | "auth.mac_permissions" | "mux.session_presets" => 0.0,
             _ if !entry.read_only
                 && matches!(
                     entry.widget,
@@ -2959,6 +3468,7 @@ impl SettingsViewState {
             &entry.description,
             max_desc_chars,
             if entry.key == "auth.enabled_providers"
+                || entry.key == "auth.mac_permissions"
                 || entry.key == "mux.session_presets"
                 || draft_err.is_some()
             {
@@ -3406,6 +3916,9 @@ impl SettingsViewState {
                         z_layer: Z_MODAL,
                     });
                 }
+            }
+            "auth.mac_permissions" => {
+                self.append_mac_permissions_card(rect, sink);
             }
             "owod.system_health" => {
                 let btn_w = 132.0_f64.min((rect.width - 22.0).max(40.0));

@@ -4191,13 +4191,21 @@ impl BoringShell {
         std::mem::take(&mut self.pending_config_undo_actions)
     }
 
-    /// Synchronizes the `top_bar_brand_dot` attention tint and Settings `owod.system_health` card
-    /// from the live [`MonitorSnapshot`].
+    /// Synchronizes the `top_bar_brand_dot` attention tint, Settings `owod.system_health` card,
+    /// and Settings `auth.mac_permissions` checklist + walkthrough from the live [`MonitorSnapshot`].
     pub fn sync_system_health_surfaces(&mut self) {
         let attention = self.monitor_wire.snapshot().fleet_attention();
         let summary = self.monitor_wire.snapshot().health_summary_line();
+        let perms = self.monitor_wire.snapshot().permissions.clone();
+        let guide = self.monitor_wire.snapshot().active_permission_guide.clone();
         self.top_bar.system_attention = attention;
         self.settings.set_system_health_summary(summary);
+        self.settings.set_mac_permissions(perms, guide);
+    }
+
+    /// Queues a [`MonitorAction`] for dispatch through `owod` (`runtime_bridge.rs`).
+    pub fn push_monitor_action(&mut self, action: MonitorAction) {
+        self.pending_monitor_actions.push(action);
     }
 
     /// Detaches the live PTY stream for `session_id` (preserving scrollback) after `stream.close`.
@@ -15944,6 +15952,36 @@ impl BoringShell {
                 self.pending_monitor_actions.push(MonitorAction::UpdateNow);
                 "click:monitor_update_now".to_owned()
             }
+            "monitor_perm_audit"
+            | "monitor_perm_audit_banner"
+            | "monitor_perm_audit_guide"
+            | "settings_perm_audit"
+            | "settings_perm_audit_banner"
+            | "settings_perm_audit_guide" => {
+                self.pending_monitor_actions
+                    .push(MonitorAction::AuditPermissions);
+                format!("click:{target_id}")
+            }
+            "monitor_perm_refresh"
+            | "monitor_perm_refresh_guide"
+            | "settings_perm_refresh"
+            | "settings_perm_refresh_guide" => {
+                self.pending_monitor_actions
+                    .push(MonitorAction::RefreshPermissions);
+                format!("click:{target_id}")
+            }
+            "monitor_perm_open_url" | "settings_perm_open_url" => {
+                self.pending_monitor_actions
+                    .push(MonitorAction::OpenGuideSettingsUrl);
+                format!("click:{target_id}")
+            }
+            "monitor_perm_guide_close" | "settings_perm_guide_close" => {
+                self.monitor_wire.snapshot_mut().active_permission_guide = None;
+                self.sync_system_health_surfaces();
+                self.pending_monitor_actions
+                    .push(MonitorAction::DismissPermissionGuide);
+                format!("click:{target_id}")
+            }
             "settings_open_monitor" => {
                 self.settings.close();
                 if self.monitor_wire.mode() != MonitorOverlay::Monitor {
@@ -16208,6 +16246,45 @@ impl BoringShell {
                                 mode: mode.to_owned(),
                             });
                         return format!("click:{tag}:{svc}:{perm}");
+                    }
+                }
+            }
+        }
+        for (prefix, tag) in [
+            ("monitor_perm_guide_", "monitor_perm_guide"),
+            ("settings_perm_guide_", "settings_perm_guide"),
+        ] {
+            if let Some(rest) = other.strip_prefix(prefix) {
+                if let Some((bundle_id, perm)) = rest.split_once(':') {
+                    if !bundle_id.is_empty() && !perm.is_empty() {
+                        self.pending_monitor_actions
+                            .push(MonitorAction::OpenPermissionGuide {
+                                bundle_id: bundle_id.to_owned(),
+                                permission: perm.to_owned(),
+                                open_settings: true,
+                            });
+                        return format!("click:{tag}:{bundle_id}:{perm}");
+                    }
+                }
+            }
+        }
+        for (prefix, tag) in [
+            ("monitor_perm_unlock_", "monitor_perm_unlock"),
+            ("settings_perm_unlock_", "settings_perm_unlock"),
+        ] {
+            if let Some(rest) = other.strip_prefix(prefix) {
+                if let Some((bundle_id, perm)) = rest.split_once(':') {
+                    if !bundle_id.is_empty() && !perm.is_empty() {
+                        let folder_label = crate::monitor_wire::tcc_folder_display_name(perm)
+                            .unwrap_or("Folder")
+                            .to_owned();
+                        self.pending_monitor_actions
+                            .push(MonitorAction::UnlockFolderScope {
+                                bundle_id: bundle_id.to_owned(),
+                                permission: perm.to_owned(),
+                                folder_label,
+                            });
+                        return format!("click:{tag}:{bundle_id}:{perm}");
                     }
                 }
             }

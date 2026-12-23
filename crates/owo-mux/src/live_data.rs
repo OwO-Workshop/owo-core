@@ -23,7 +23,11 @@ use owo_ctl::agent_profile::{
 use owo_ctl::{ArtifactKind, ArtifactRef};
 use serde_json::{Map, Value};
 
-use crate::monitor_wire::{DaemonHealthRow, PermissionHealthRow};
+use crate::monitor_wire::{
+    app_display_name_for_bundle, canonical_bundle_id_for_service, canonical_permission_label,
+    is_bare_daemon_bundle_id, permission_why_copy, service_id_for_bundle, tcc_folder_display_name,
+    DaemonHealthRow, MuxTccProbeEntry, PermissionGuideState, PermissionHealthRow,
+};
 use crate::left_rail::SessionLinkState;
 use crate::right_panel::{ArtifactEntry, DictationEntry, TicketEntry};
 use crate::top_bar::{AuthProviderStatus, AuthProviderSummary};
@@ -1479,6 +1483,7 @@ pub fn parse_permissions_state_entry(
     else {
         return Vec::new();
     };
+    let default_bundle = canonical_bundle_id_for_service(service_id);
     let mut rows = Vec::with_capacity(perms.len());
     for item in perms {
         let Some(obj) = item.as_object() else {
@@ -1486,18 +1491,36 @@ pub fn parse_permissions_state_entry(
         };
         let Some(id) = obj
             .get("id")
+            .or_else(|| obj.get("permission"))
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
         else {
             continue;
         };
+        let bundle_id = obj
+            .get("bundle_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map_or_else(|| default_bundle.clone(), str::to_owned);
+        let app_name = obj
+            .get("app_name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map_or_else(|| app_display_name_for_bundle(&bundle_id), str::to_owned);
+        let canonical_lbl = canonical_permission_label(id);
         let label = obj
             .get("label")
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .unwrap_or(id)
+            .unwrap_or(if canonical_lbl.is_empty() {
+                id
+            } else {
+                canonical_lbl
+            })
             .to_owned();
         let required = obj.get("required").and_then(Value::as_bool).unwrap_or(true);
         let status = obj
@@ -1509,18 +1532,714 @@ pub fn parse_permissions_state_entry(
             .to_ascii_lowercase();
         let requires_restart = obj
             .get("requires_restart")
+            .or_else(|| obj.get("requires_app_restart"))
             .and_then(Value::as_bool)
             .unwrap_or(false);
+        let dr_fingerprint = obj
+            .get("dr_fingerprint")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let is_bare_daemon = detect_bare_daemon(obj, &bundle_id);
+        let dr_stable = parse_dr_stable_field(obj, id, dr_fingerprint.is_some(), is_bare_daemon);
+        let settings_url = obj
+            .get("settings_url")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let latched = obj
+            .get("latched")
+            .or_else(|| obj.get("paused"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+            || matches!(status.as_str(), "latched" | "paused");
         rows.push(PermissionHealthRow {
             service_id: service_id.to_owned(),
+            bundle_id,
+            app_name,
             id: id.to_owned(),
             label,
             required,
             status,
             requires_restart,
+            dr_stable,
+            dr_fingerprint,
+            settings_url,
+            is_bare_daemon,
+            latched,
+            from_service_permissions: true,
+            from_auth_registry: false,
         });
     }
     rows
+}
+
+fn detect_bare_daemon(obj: &Map<String, Value>, bundle_id: &str) -> bool {
+    if obj
+        .get("is_bare_daemon")
+        .or_else(|| obj.get("bare_daemon"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        return true;
+    }
+    if obj
+        .get("target_kind")
+        .or_else(|| obj.get("kind"))
+        .and_then(Value::as_str)
+        .is_some_and(|k| k.eq_ignore_ascii_case("daemon") || k.eq_ignore_ascii_case("bare_daemon"))
+    {
+        return true;
+    }
+    if obj
+        .get("bundle_path")
+        .and_then(Value::as_str)
+        .is_some_and(|p| (p.contains("/bin/") || p.contains("/libexec/")) && !p.contains(".app"))
+    {
+        return true;
+    }
+    is_bare_daemon_bundle_id(bundle_id)
+}
+
+fn parse_dr_stable_field(
+    obj: &Map<String, Value>,
+    perm_id: &str,
+    has_fingerprint: bool,
+    is_bare_daemon: bool,
+) -> Option<bool> {
+    match obj.get("dr_stable").and_then(Value::as_bool) {
+        Some(true) => Some(true),
+        Some(false) if has_fingerprint || perm_id == "code_signing" || is_bare_daemon => {
+            Some(false)
+        }
+        _ => None,
+    }
+}
+
+/// Parses an `owo-authd` `auth:permissions.local` `StateTable` payload or `auth.perm_list` /
+/// `auth.perm_audit` RPC result (`items[]`, plus optional `latched_folders` / `paused_scopes` and
+/// `bare_daemon_warnings` extensions) into canonical [`PermissionHealthRow`]s.
+#[must_use]
+pub fn parse_auth_permissions_local(payload: &Map<String, Value>) -> Vec<PermissionHealthRow> {
+    let mut rows = Vec::new();
+    let mut seen: HashSet<(String, String)> = HashSet::new();
+
+    if let Some(items) = payload.get("items").and_then(Value::as_array) {
+        for item in items {
+            let Some(obj) = item.as_object() else {
+                continue;
+            };
+            let Some(id) = obj
+                .get("id")
+                .or_else(|| obj.get("permission"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            let bundle_id = obj
+                .get("bundle_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("dev.owo.mux")
+                .to_owned();
+            let service_id = service_id_for_bundle(&bundle_id);
+            let app_name = obj
+                .get("app_name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map_or_else(|| app_display_name_for_bundle(&bundle_id), str::to_owned);
+            let canonical_lbl = canonical_permission_label(id);
+            let label = obj
+                .get("label")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(if canonical_lbl.is_empty() {
+                    id
+                } else {
+                    canonical_lbl
+                })
+                .to_owned();
+            let status = obj
+                .get("status")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("unknown")
+                .to_ascii_lowercase();
+            let requires_restart = obj
+                .get("requires_restart")
+                .or_else(|| obj.get("requires_app_restart"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let dr_fingerprint = obj
+                .get("dr_fingerprint")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let is_bare_daemon = detect_bare_daemon(obj, &bundle_id);
+            let dr_stable =
+                parse_dr_stable_field(obj, id, dr_fingerprint.is_some(), is_bare_daemon);
+            let settings_url = obj
+                .get("settings_url")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let latched = obj
+                .get("latched")
+                .or_else(|| obj.get("paused"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+                || matches!(status.as_str(), "latched" | "paused");
+
+            seen.insert((bundle_id.clone(), id.to_owned()));
+            rows.push(PermissionHealthRow {
+                service_id,
+                bundle_id,
+                app_name,
+                id: id.to_owned(),
+                label,
+                required: obj.get("required").and_then(Value::as_bool).unwrap_or(true),
+                status,
+                requires_restart,
+                dr_stable,
+                dr_fingerprint,
+                settings_url,
+                is_bare_daemon,
+                latched,
+                from_service_permissions: false,
+                from_auth_registry: true,
+            });
+        }
+    }
+
+    // Forward-tolerant ingestion of optional top-level `latched_folders` / `paused_scopes`
+    // (coordinated with #470).
+    for array_key in ["latched_folders", "paused_scopes"] {
+        let Some(entries) = payload.get(array_key).and_then(Value::as_array) else {
+            continue;
+        };
+        for entry in entries {
+            let (bundle_id, perm_id) = match entry {
+                Value::String(s) => {
+                    let norm = normalize_folder_scope_slug(s);
+                    ("dev.owo.mux".to_owned(), norm)
+                }
+                Value::Object(obj) => {
+                    let raw_perm = obj
+                        .get("permission")
+                        .or_else(|| obj.get("id"))
+                        .or_else(|| obj.get("scope"))
+                        .or_else(|| obj.get("folder"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let norm = normalize_folder_scope_slug(raw_perm);
+                    let bid = obj
+                        .get("bundle_id")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("dev.owo.mux")
+                        .to_owned();
+                    (bid, norm)
+                }
+                _ => continue,
+            };
+            if perm_id.is_empty() {
+                continue;
+            }
+            if let Some(existing) = rows
+                .iter_mut()
+                .find(|r| r.bundle_id == bundle_id && r.id == perm_id)
+            {
+                if existing.status != "granted" {
+                    existing.latched = true;
+                }
+            } else if seen.insert((bundle_id.clone(), perm_id.clone())) {
+                let canonical_lbl = canonical_permission_label(&perm_id);
+                rows.push(PermissionHealthRow {
+                    service_id: service_id_for_bundle(&bundle_id),
+                    app_name: app_display_name_for_bundle(&bundle_id),
+                    bundle_id,
+                    label: if canonical_lbl.is_empty() {
+                        perm_id.clone()
+                    } else {
+                        canonical_lbl.to_owned()
+                    },
+                    id: perm_id,
+                    required: true,
+                    status: "paused".to_owned(),
+                    requires_restart: false,
+                    dr_stable: None,
+                    dr_fingerprint: None,
+                    settings_url: Some(
+                        "x-apple.systempreferences:com.apple.preference.security?Privacy_FilesAndFolders"
+                            .to_owned(),
+                    ),
+                    is_bare_daemon: false,
+                    latched: true,
+                    from_service_permissions: false,
+                    from_auth_registry: true,
+                });
+            }
+        }
+    }
+
+    // Forward-tolerant ingestion of optional top-level `bare_daemon_warnings`.
+    if let Some(daemons) = payload.get("bare_daemon_warnings").and_then(Value::as_array) {
+        for entry in daemons {
+            let (bundle_id, fingerprint) = match entry {
+                Value::String(s) if !s.trim().is_empty() => (s.trim().to_owned(), None),
+                Value::Object(obj) => {
+                    let Some(bid) = obj
+                        .get("bundle_id")
+                        .or_else(|| obj.get("daemon"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    else {
+                        continue;
+                    };
+                    let fp = obj
+                        .get("dr_fingerprint")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned);
+                    (bid.to_owned(), fp)
+                }
+                _ => continue,
+            };
+            if let Some(existing) = rows
+                .iter_mut()
+                .find(|r| r.bundle_id == bundle_id && r.id == "code_signing")
+            {
+                existing.is_bare_daemon = true;
+                existing.dr_stable = Some(false);
+            } else if seen.insert((bundle_id.clone(), "code_signing".to_owned())) {
+                rows.push(PermissionHealthRow {
+                    service_id: service_id_for_bundle(&bundle_id),
+                    app_name: app_display_name_for_bundle(&bundle_id),
+                    bundle_id,
+                    id: "code_signing".to_owned(),
+                    label: "Code Signing (DR)".to_owned(),
+                    required: true,
+                    status: "denied".to_owned(),
+                    requires_restart: false,
+                    dr_stable: Some(false),
+                    dr_fingerprint: fingerprint.or_else(|| Some("bare-daemon".to_owned())),
+                    settings_url: Some(
+                        "x-apple.systempreferences:com.apple.preference.security?Privacy"
+                            .to_owned(),
+                    ),
+                    is_bare_daemon: true,
+                    latched: false,
+                    from_service_permissions: false,
+                    from_auth_registry: true,
+                });
+            }
+        }
+    }
+
+    rows
+}
+
+fn normalize_folder_scope_slug(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "documents" | "documents_folder" => "documents_folder".to_owned(),
+        "downloads" | "downloads_folder" => "downloads_folder".to_owned(),
+        "desktop" | "desktop_folder" => "desktop_folder".to_owned(),
+        other => other.to_owned(),
+    }
+}
+
+/// Unifies canonical `auth:permissions.local` rows with per-service `<svc>:permissions` rows
+/// without duplicate entries, preserving DR health, latch flags, and service restart metadata.
+#[must_use]
+pub fn merge_permission_health_rows(
+    auth_rows: &[PermissionHealthRow],
+    service_rows: &[PermissionHealthRow],
+) -> Vec<PermissionHealthRow> {
+    let mut by_key: BTreeMap<(String, String), PermissionHealthRow> = BTreeMap::new();
+    for row in auth_rows {
+        by_key.insert((row.bundle_id.clone(), row.id.clone()), row.clone());
+    }
+    for srow in service_rows {
+        let key = (srow.bundle_id.clone(), srow.id.clone());
+        if let Some(existing) = by_key.get_mut(&key) {
+            existing.from_service_permissions = true;
+            existing.service_id = srow.service_id.clone();
+            existing.required = srow.required;
+            existing.requires_restart = existing.requires_restart || srow.requires_restart;
+            if existing.label.is_empty() || existing.label == existing.id {
+                existing.label = srow.label.clone();
+            }
+            if existing.status == "unknown" && srow.status != "unknown" {
+                existing.status = srow.status.clone();
+            }
+            if existing.settings_url.is_none() {
+                existing.settings_url = srow.settings_url.clone();
+            }
+            existing.latched = existing.latched || srow.latched;
+            existing.is_bare_daemon = existing.is_bare_daemon || srow.is_bare_daemon;
+        } else {
+            by_key.insert(key, srow.clone());
+        }
+    }
+    let mut merged: Vec<PermissionHealthRow> = by_key.into_values().collect();
+    merged.sort_by(|a, b| {
+        b.has_unstable_dr()
+            .cmp(&a.has_unstable_dr())
+            .then_with(|| b.is_latched_folder().cmp(&a.is_latched_folder()))
+            .then_with(|| b.needs_action().cmp(&a.needs_action()))
+            .then_with(|| a.app_name.cmp(&b.app_name))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    merged
+}
+
+/// Strictly validates a macOS System Settings deep link before passing it to `/usr/bin/open`.
+/// Rejects any non-`x-apple.systempreferences:` scheme, empty target, oversized string, or
+/// whitespace/control characters.
+pub fn validate_system_settings_url(raw: &str) -> Result<&str, &'static str> {
+    let trimmed = raw.trim();
+    const PREFIX: &str = "x-apple.systempreferences:";
+    let Some(rest) = trimmed.strip_prefix(PREFIX) else {
+        return Err("deep link must use x-apple.systempreferences: scheme");
+    };
+    if rest.is_empty() || trimmed.len() > 256 {
+        return Err("System Settings deep link length is invalid");
+    }
+    if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err("System Settings deep link contains forbidden whitespace or control chars");
+    }
+    Ok(trimmed)
+}
+
+/// Parses an `owo-authd` `auth.perm_guide` JSON result into a [`PermissionGuideState`].
+#[must_use]
+pub fn parse_perm_guide_response(
+    payload: &Map<String, Value>,
+    unlock_folder: Option<String>,
+    dr_blocked: bool,
+    status_note: Option<String>,
+) -> Option<PermissionGuideState> {
+    let bundle_id = payload
+        .get("bundle_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?
+        .to_owned();
+    let permission = payload
+        .get("permission")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?
+        .to_owned();
+    let app_name = payload
+        .get("app_name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map_or_else(|| app_display_name_for_bundle(&bundle_id), str::to_owned);
+    let canonical_lbl = canonical_permission_label(&permission);
+    let label = payload
+        .get("label")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(if canonical_lbl.is_empty() {
+            permission.as_str()
+        } else {
+            canonical_lbl
+        })
+        .to_owned();
+    let settings_url = payload
+        .get("settings_url")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?
+        .to_owned();
+    let settings_pane = payload
+        .get("settings_pane")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Privacy & Security")
+        .to_owned();
+    let current_status = payload
+        .get("current_status")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("unknown")
+        .to_ascii_lowercase();
+    let dr_stable = payload.get("dr_stable").and_then(Value::as_bool);
+    let requires_app_restart = payload
+        .get("requires_app_restart")
+        .or_else(|| payload.get("requires_restart"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let steps: Vec<String> = payload
+        .get("steps")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    Some(PermissionGuideState {
+        why: permission_why_copy(&permission).to_owned(),
+        bundle_id,
+        app_name,
+        permission,
+        label,
+        settings_url,
+        settings_pane,
+        current_status,
+        dr_stable,
+        requires_app_restart,
+        steps,
+        unlock_folder,
+        dr_blocked,
+        status_note,
+    })
+}
+
+/// Builds a DR-blocked walkthrough when `Unlock <Folder> Access` detects an unstable bundle or
+/// bare-daemon Designated Requirement during pre-unlock `auth.perm_audit`.
+#[must_use]
+pub fn build_dr_blocked_unlock_guide(
+    bundle_id: &str,
+    permission: &str,
+    folder_label: &str,
+    offenders: &[String],
+) -> PermissionGuideState {
+    let app_name = app_display_name_for_bundle(bundle_id);
+    let target_desc = if offenders.is_empty() {
+        app_name.clone()
+    } else {
+        offenders.join(", ")
+    };
+    let canonical_lbl = canonical_permission_label(permission);
+    PermissionGuideState {
+        bundle_id: bundle_id.to_owned(),
+        app_name,
+        permission: permission.to_owned(),
+        label: if canonical_lbl.is_empty() {
+            format!("{folder_label} Folder")
+        } else {
+            canonical_lbl.to_owned()
+        },
+        settings_url: "x-apple.systempreferences:com.apple.preference.security?Privacy".to_owned(),
+        settings_pane: "Privacy & Security -> Files & Folders".to_owned(),
+        current_status: "paused".to_owned(),
+        dr_stable: Some(false),
+        requires_app_restart: false,
+        why: permission_why_copy(permission).to_owned(),
+        steps: vec![
+            format!(
+                "Blocked unlocking {folder_label}: unstable Designated Requirement on {target_desc}."
+            ),
+            "Re-sign OwO apps and daemons with your Apple Team ID (`scripts/codesign-owo.sh`) so macOS retains folder grants across updates."
+                .to_owned(),
+            "Click 'Re-Audit DR' to confirm healthy signatures before opening System Settings."
+                .to_owned(),
+        ],
+        unlock_folder: Some(folder_label.to_owned()),
+        dr_blocked: true,
+        status_note: Some("Unlock paused until code-signing DR is stable.".to_owned()),
+    }
+}
+
+/// Builds a verified Files & Folders walkthrough when `owo-authd` has not yet added folder slugs
+/// to its catalog (after DR health has already been verified).
+#[must_use]
+pub fn build_fallback_folder_unlock_guide(
+    bundle_id: &str,
+    permission: &str,
+    folder_label: &str,
+    status_note: Option<String>,
+) -> PermissionGuideState {
+    let app_name = app_display_name_for_bundle(bundle_id);
+    let canonical_lbl = canonical_permission_label(permission);
+    PermissionGuideState {
+        bundle_id: bundle_id.to_owned(),
+        app_name: app_name.clone(),
+        permission: permission.to_owned(),
+        label: if canonical_lbl.is_empty() {
+            format!("{folder_label} Folder")
+        } else {
+            canonical_lbl.to_owned()
+        },
+        settings_url:
+            "x-apple.systempreferences:com.apple.preference.security?Privacy_FilesAndFolders"
+                .to_owned(),
+        settings_pane: "Privacy & Security -> Files & Folders".to_owned(),
+        current_status: "paused".to_owned(),
+        dr_stable: Some(true),
+        requires_app_restart: false,
+        why: permission_why_copy(permission).to_owned(),
+        steps: vec![
+            format!("Verified healthy Designated Requirement for {app_name}."),
+            "Open System Settings -> Privacy & Security -> Files & Folders.".to_owned(),
+            format!("Enable {folder_label} Folder under {app_name} ({bundle_id})."),
+            "Click 'Re-check' once enabled to clear the pause latch and resume workspace scans."
+                .to_owned(),
+        ],
+        unlock_folder: Some(folder_label.to_owned()),
+        dr_blocked: false,
+        status_note,
+    }
+}
+
+/// Pure classifier mapping raw macOS non-prompting preflight values into [`MuxTccProbeEntry`]
+/// items for `auth.perm_report` (`dev.owo.mux`).
+///
+/// Only affirmatively observed `granted` or `denied` states are emitted so clean installs never
+/// surface false-positive alerts for optional permissions `OwO Mux` does not require.
+#[must_use]
+pub fn classify_mux_tcc_preflight(
+    input_monitoring_access: u32,
+    accessibility_trusted: bool,
+    screen_capture_preflight: bool,
+) -> Vec<MuxTccProbeEntry> {
+    let mut out = Vec::new();
+    match input_monitoring_access {
+        0 => out.push(MuxTccProbeEntry {
+            permission: "input_monitoring".to_owned(),
+            status: "granted".to_owned(),
+        }),
+        1 => out.push(MuxTccProbeEntry {
+            permission: "input_monitoring".to_owned(),
+            status: "denied".to_owned(),
+        }),
+        _ => {}
+    }
+    if accessibility_trusted {
+        out.push(MuxTccProbeEntry {
+            permission: "accessibility".to_owned(),
+            status: "granted".to_owned(),
+        });
+    }
+    if screen_capture_preflight {
+        out.push(MuxTccProbeEntry {
+            permission: "screen_recording".to_owned(),
+            status: "granted".to_owned(),
+        });
+    }
+    out
+}
+
+/// Performs strictly read-only, non-prompting macOS TCC preflight checks for `OwO Mux`
+/// (`dev.owo.mux`). Never triggers OS permission dialogs or touches protected user folders.
+#[must_use]
+pub fn probe_mux_tcc_permissions() -> Vec<MuxTccProbeEntry> {
+    #[cfg(target_os = "macos")]
+    {
+        const K_IO_HID_REQUEST_TYPE_LISTEN_EVENT: u32 = 1;
+        #[link(name = "IOKit", kind = "framework")]
+        extern "C" {
+            fn IOHIDCheckAccess(request_type: u32) -> u32;
+        }
+        #[link(name = "ApplicationServices", kind = "framework")]
+        extern "C" {
+            fn AXIsProcessTrusted() -> bool;
+        }
+        #[link(name = "CoreGraphics", kind = "framework")]
+        extern "C" {
+            fn CGPreflightScreenCaptureAccess() -> bool;
+        }
+        // SAFETY: All three macOS preflight functions are documented read-only queries taking
+        // constant/no arguments and never trigger interactive TCC permission prompts.
+        let hid_raw = unsafe { IOHIDCheckAccess(K_IO_HID_REQUEST_TYPE_LISTEN_EVENT) };
+        let ax_ok = unsafe { AXIsProcessTrusted() };
+        let sc_ok = unsafe { CGPreflightScreenCaptureAccess() };
+        classify_mux_tcc_preflight(hid_raw, ax_ok, sc_ok)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Vec::new()
+    }
+}
+
+/// Checks whether a parsed `auth.perm_audit` payload reports any unstable DR for `bundle_id`
+/// or any bare daemon binary. Returns offending display names.
+#[must_use]
+pub fn unstable_dr_offenders_in_audit(
+    audit_payload: &Map<String, Value>,
+    target_bundle_id: &str,
+) -> Vec<String> {
+    let mut offenders = Vec::new();
+    let mut seen = HashSet::new();
+    if let Some(bundles) = audit_payload.get("bundles").and_then(Value::as_array) {
+        for b in bundles {
+            let Some(obj) = b.as_object() else {
+                continue;
+            };
+            let bid = obj
+                .get("bundle_id")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            let stable = obj.get("dr_stable").and_then(Value::as_bool).unwrap_or(true);
+            let bare = detect_bare_daemon(obj, bid);
+            if !stable && (bid == target_bundle_id || bare) {
+                let name = app_display_name_for_bundle(bid);
+                if seen.insert(name.clone()) {
+                    offenders.push(name);
+                }
+            }
+        }
+    }
+    if let Some(items) = audit_payload.get("items").and_then(Value::as_array) {
+        for item in items {
+            let Some(obj) = item.as_object() else {
+                continue;
+            };
+            let bid = obj
+                .get("bundle_id")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            let id = obj
+                .get("id")
+                .or_else(|| obj.get("permission"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let bare = detect_bare_daemon(obj, bid);
+            let has_fp = obj
+                .get("dr_fingerprint")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty());
+            let unstable = parse_dr_stable_field(obj, id, has_fp, bare) == Some(false);
+            if unstable && (bid == target_bundle_id || bare) {
+                let name = app_display_name_for_bundle(bid);
+                if seen.insert(name.clone()) {
+                    offenders.push(name);
+                }
+            }
+        }
+    }
+    offenders
+}
+
+/// Checks if a bundle has a valid folder permission slug (`documents_folder` etc.).
+#[must_use]
+pub fn is_folder_scope_permission(permission_id: &str) -> bool {
+    tcc_folder_display_name(permission_id).is_some()
 }
 
 /// Enriches daemon rows with `service.component.list` versions and `updater:status`
