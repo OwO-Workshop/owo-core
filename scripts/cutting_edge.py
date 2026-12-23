@@ -13,14 +13,21 @@ import tempfile
 import time
 from pathlib import Path
 
-PRODUCTS = {'core': 'owod', 'speak': 'owo-speak', 'macros': 'owo-macrosd'}
-APPS = {'core': 'OwO Mux.app', 'speak': 'OwO Speak.app', 'macros': 'OwO Macros.app'}
+PRODUCTS = {'core': 'owod', 'speak': 'owo-speak', 'macros': 'owo-macrosd', 'print': 'owo-printd'}
+APPS = {'core': 'OwO Mux.app', 'speak': 'OwO Speak.app', 'macros': 'OwO Macros.app', 'print': 'OwO Print.app'}
 CORE_APPS = ('OwO Mux.app', 'OwO Buddy.app')
 BINARY_APPS = {
     'owo-mux': 'OwO Mux.app',
     'owo-buddy-app': 'OwO Buddy.app',
     'owo-speak': 'OwO Speak.app',
     'owo-macrosd': 'OwO Macros.app',
+    'owo-printd': 'OwO Print.app',
+}
+PRODUCT_REPOS = {
+    'core': 'OwO-Workshop/owo-core.git',
+    'speak': 'OwO-Workshop/owo-speak.git',
+    'macros': 'OwO-Workshop/owo-macros.git',
+    'print': 'OwO-Workshop/owo-print-v2.git',
 }
 GUI_BINARIES = frozenset(BINARY_APPS.keys())
 BIN_DIR_BINARIES = frozenset({'owo', 'owod'})
@@ -84,7 +91,8 @@ def query(*args, cwd=None, timeout=30):
 
 
 def remote(product):
-    return f'https://github.com/OwO-Workshop/owo-{product}.git'
+    repo = PRODUCT_REPOS.get(product, f'OwO-Workshop/owo-{product}.git')
+    return f'https://github.com/{repo}'
 
 
 def head(product):
@@ -451,13 +459,21 @@ def stage(product, source, destination):
 
     app = staged_apps_dir / APPS[product]
     binary = PRODUCTS[product]
-    targets = [binary] + (['owo-core-xpc'] if product == 'speak' else [])
-    for name in targets:
-        run('swift', 'build', '-c', 'release', '--product', name)
-    run('bash', 'scripts/bundle-app.sh', *(source / '.build/release' / name for name in targets), staged_apps_dir)
-    # Both owo-speak and owo-macros (since owo-macros#36/#38) sign inside scripts/bundle-app.sh
-    # with Hardened Runtime, unified Dev<->Prod DR, and entitlements; never re-sign and strip them.
-    run('codesign', '--verify', '--deep', '--strict', app)
+    if product == 'print':
+        run('cargo', 'build', '--locked', '--release', '--bin', binary)
+        print_bin = source / 'target/release' / binary
+        if not (print_bin.is_file() and os.access(print_bin, os.X_OK)):
+            raise RuntimeError('missing print executable')
+        run('bash', 'scripts/package-app.sh', '--sign', '--bundle-version', bundle_version,
+            '--binary', print_bin, '--out', staged_apps_dir)
+    else:
+        targets = [binary] + (['owo-core-xpc'] if product == 'speak' else [])
+        for name in targets:
+            run('swift', 'build', '-c', 'release', '--product', name)
+        run('bash', 'scripts/bundle-app.sh', *(source / '.build/release' / name for name in targets), staged_apps_dir)
+    # Companion packaging scripts sign with Hardened Runtime, unified Dev<->Prod DR, and
+    # entitlements; never re-sign and strip them. Verify with `-v` so DRs are checked too.
+    run('codesign', '--verify', '--deep', '--strict', '-v', '--', app)
     (destination / binary).unlink(missing_ok=True)
     (destination / 'libexec' / binary).unlink(missing_ok=True)
 
@@ -478,6 +494,7 @@ LAUNCHD_LABELS = {
     'owo-hw-broker': 'dev.owo.hw-broker',
     'owo-buddyd': 'dev.owo.buddyd',
     'owo-ptyd': 'dev.owo.ptyd',
+    'owo-printd': 'dev.owo.printd',
 }
 
 
@@ -854,7 +871,7 @@ def _resolve_target_exe(new, binary, relative, swapped_apps=None):
 
 
 def _check_launchd_program_exists_in_new(stdout, releases_root, new_release, binary):
-    """Fail closed before swapping if a launchd plist points at a legacy root path absent from `new`."""
+    """Fail closed before swapping if a launchd plist points at a path invalidated by `new`."""
     current_prefix = f'{releases_root}/current/'
     for line in stdout.splitlines():
         stripped = line.strip()
@@ -865,6 +882,12 @@ def _check_launchd_program_exists_in_new(stdout, releases_root, new_release, bin
                 # Only reject when `new` actually has canonical layout populated (non-empty) and
                 # lacks `rel` (keeps minimal test fixtures without copied binaries unaffected).
                 if (new_release / 'bin').is_dir() and not (new_release / rel).exists():
+                    raise RuntimeError(f'legacy LaunchAgent path for {binary}; run owo daemon install')
+            elif binary in BINARY_APPS and (new_release / STAGED_APPS_DIRNAME / BINARY_APPS[binary]).is_dir():
+                user_bundle_prefix = f'{Path.home() / "Applications" / BINARY_APPS[binary]}/'
+                sys_apps = Path('/Applications')
+                if (prog.startswith(user_bundle_prefix) and sys_apps.is_dir()
+                        and not sys_apps.is_symlink() and os.access(sys_apps, os.W_OK)):
                     raise RuntimeError(f'legacy LaunchAgent path for {binary}; run owo daemon install')
 
 
@@ -884,6 +907,13 @@ def restart(product, old, new, swapped_apps=None):
     if (product == 'macros' and active) or 'macros' in online:
         if control(old, 'macros', 'status').get('capturing') is not False:
             raise RuntimeError('Macros is capturing')
+    if (product == 'print' and active) or 'print' in online:
+        printers = control(old, 'print', 'list_printers').get('printers')
+        if not isinstance(printers, list) or any(
+            not isinstance(p, dict) or p.get('state') not in ('idle', 'finish', 'failed', 'offline')
+            for p in printers
+        ):
+            raise RuntimeError('Print is busy')
 
     # Auto-restart owo-ptyd only when strictly 0 live PTY sessions exist.
     if product == 'core' and 'ptyd' in online and _ptyd_has_zero_live_sessions(old):
@@ -896,7 +926,7 @@ def restart(product, old, new, swapped_apps=None):
     if 'owo-buddy-app' in active and 'buddy' in online:
         required.add('buddy')
     if 'owod' in active:
-        required.update(online & {'speak', 'macros', 'ptyd'})
+        required.update(online & {'speak', 'macros', 'print', 'ptyd'})
 
     # Probe with `new`'s `owo` binary first so first-time upgrades from pre-#383 still verify
     # `(hub_pid, hub_epoch)` continuity.
@@ -920,7 +950,9 @@ def restart(product, old, new, swapped_apps=None):
                 if f'pid = {active[binary][0]}\n' not in result.stdout:
                     if binary == 'owod':
                         raise RuntimeError('different launchd hub')
-                    if 'program = ' in result.stdout and str(old.parent) not in result.stdout:
+                    if ('program = ' in result.stdout
+                            and str(old.parent) not in result.stdout
+                            and str(active[binary][1]) not in result.stdout):
                         continue
                     raise RuntimeError(f'different launchd {binary}')
                 _check_launchd_program_exists_in_new(result.stdout, old.parent, new, binary)
@@ -968,7 +1000,7 @@ def restart(product, old, new, swapped_apps=None):
             if 'owod' not in managed:
                 _, _, relative, flags = active['owod']
                 started.append(start(_resolve_target_exe(new, 'owod', relative, swapped_apps), flags))
-            ready(new, online & {'ptyd', 'speak', 'macros'} - ({'ptyd'} if 'owo-ptyd' in active else set()),
+            ready(new, online & {'ptyd', 'speak', 'macros', 'print'} - ({'ptyd'} if 'owo-ptyd' in active else set()),
                   previous_hub_identity=pre_hub_identity)
 
         # Start non-GUI daemons before GUI apps so buddy is registered before OwO Buddy.app opens.
@@ -1045,7 +1077,7 @@ def prune(root):
         if meta is not None and meta.get('source') == 'cutting-edge':
             owned.append(directory)
             continue
-        match = re.fullmatch(r'edge-(core|speak|macros)-([0-9a-f]{12})-[a-z0-9_]{8}', directory.name)
+        match = re.fullmatch(r'edge-(core|speak|macros|print)-([0-9a-f]{12})-[a-z0-9_]{8}', directory.name)
         if match:
             receipt = directory / ('.cutting-edge-' + match[1])
             if receipt.is_file() and re.fullmatch(match[2] + r'[a-f0-9]{28}', receipt.read_text().strip()):
