@@ -9539,20 +9539,23 @@ fn run_owod_mux_connected_session<T: MuxRenderTarget, C: Clock, B: AudioOutputBa
                     }
                 }
                 PtyShellAction::ReconnectActive { session_id } => {
-                    let is_print_session = runtime.lock().ok().is_some_and(|g| {
-                        g.shell()
-                            .left_rail()
-                            .sessions()
-                            .iter()
-                            .any(|s| s.id == session_id && s.kind == crate::left_rail::SessionKind::Print)
-                    });
+                    if session_id.starts_with(crate::print_view::PRINT_SESSION_ID_PREFIX) {
+                        continue;
+                    }
+                    let (is_print_session, remote_host) =
+                        runtime.lock().ok().map_or((false, None), |g| {
+                            let is_print = g.shell().left_rail().sessions().iter().any(|s| {
+                                s.id == session_id
+                                    && s.kind == crate::left_rail::SessionKind::Print
+                            });
+                            let host = (!is_print)
+                                .then(|| g.remote_host_id_for_session(&session_id))
+                                .flatten();
+                            (is_print, host)
+                        });
                     if is_print_session {
                         continue;
                     }
-                    let remote_host = runtime
-                        .lock()
-                        .ok()
-                        .and_then(|g| g.remote_host_id_for_session(&session_id));
                     let res = if let Some(host_id) = remote_host {
                         request_pty_reconnect(
                             &mut stream,
@@ -14249,14 +14252,33 @@ mod tests {
                 }
                 thread::sleep(Duration::from_millis(15));
             }
-            assert!(shared
+            if !shared
                 .lock()
                 .map_err(|_| "runtime lock")?
-                .is_session_control_connected());
+                .is_session_control_connected()
+            {
+                return Err("mux bridge failed to connect to owod".into());
+            }
 
-            // Let several bridge ticks elapse while active session is SessionKind::Print and
-            // !bootstrapped_initial_pty. Zero ptyd.session_create calls may be dispatched.
-            thread::sleep(Duration::from_millis(300));
+            // Trigger and await a full ptyd refresh cycle so we deterministically prove the
+            // bridge processed live ptyd ticks while active_is_print && !bootstrapped_initial_pty.
+            {
+                let mut guard = shared.lock().map_err(|_| "runtime lock")?;
+                guard.pending_ptyd_refresh = true;
+            }
+            let tick_deadline = Instant::now() + Duration::from_secs(3);
+            let mut consumed_refresh = false;
+            while Instant::now() < tick_deadline {
+                if shared.lock().is_ok_and(|g| !g.pending_ptyd_refresh) {
+                    consumed_refresh = true;
+                    break;
+                }
+                thread::sleep(Duration::from_millis(15));
+            }
+            if !consumed_refresh {
+                return Err("bridge never consumed initial pending_ptyd_refresh".into());
+            }
+            thread::sleep(Duration::from_millis(150));
 
             let mut ctl = connect_config_client(&socket, "owo-455-probe")?;
             let mut list_params = Map::new();
@@ -14268,14 +14290,23 @@ mod tests {
                 .get("sessions")
                 .and_then(Value::as_array)
                 .ok_or("missing sessions array from ptyd.session_list")?;
-            assert!(
-                sessions.is_empty(),
-                "active SessionKind::Print with !bootstrapped_initial_pty must never dispatch ptyd.session_create; got sessions={sessions:?}"
-            );
+            if !sessions.is_empty() {
+                return Err(format!(
+                    "active SessionKind::Print with !bootstrapped_initial_pty must never dispatch ptyd.session_create; got sessions={sessions:?}"
+                )
+                .into());
+            }
             {
                 let guard = shared.lock().map_err(|_| "runtime lock")?;
-                assert_eq!(guard.shell().left_rail().active_session_id(), "print:x1c-lab");
-                assert!(guard.shell().is_active_session_print());
+                if guard.shell().left_rail().active_session_id() != "print:x1c-lab"
+                    || !guard.shell().is_active_session_print()
+                {
+                    return Err(format!(
+                        "expected print:x1c-lab focus retained, got '{}'",
+                        guard.shell().left_rail().active_session_id()
+                    )
+                    .into());
+                }
             }
 
             // Now create a real PTY session externally and trigger a live ptyd refresh in Mux.
@@ -14318,7 +14349,9 @@ mod tests {
                 }
                 thread::sleep(Duration::from_millis(20));
             }
-            assert!(hydrated_ext, "expected live ptyd refresh to hydrate {ext_id}");
+            if !hydrated_ext {
+                return Err(format!("expected live ptyd refresh to hydrate {ext_id}").into());
+            }
 
             // Let one more bridge tick settle, then verify Print tile & focus survived AND no
             // extra PTY was auto-created or errored via stream.open on print:x1c-lab.
@@ -14328,11 +14361,12 @@ mod tests {
                 .get("sessions")
                 .and_then(Value::as_array)
                 .ok_or("missing sessions array after refresh")?;
-            assert_eq!(
-                sessions_after.len(),
-                1,
-                "expected only the 1 external PTY session; got {sessions_after:?}"
-            );
+            if sessions_after.len() != 1 {
+                return Err(format!(
+                    "expected only the 1 external PTY session; got {sessions_after:?}"
+                )
+                .into());
+            }
             {
                 let guard = shared.lock().map_err(|_| "runtime lock")?;
                 let rail_ids: Vec<&str> = guard
@@ -14342,17 +14376,27 @@ mod tests {
                     .iter()
                     .map(|s| s.id.as_str())
                     .collect();
-                assert!(
-                    rail_ids.contains(&ext_id.as_str()) && rail_ids.contains(&"print:x1c-lab"),
-                    "expected both external PTY and print tile in rail; got {rail_ids:?}"
-                );
-                assert_eq!(guard.shell().left_rail().active_session_id(), "print:x1c-lab");
-                assert!(guard.shell().is_active_session_print());
-                assert_eq!(
-                    guard.last_ptyd_error(),
-                    None,
-                    "print focus across ptyd refresh must not emit spurious ptyd/stream.open error"
-                );
+                if !rail_ids.contains(&ext_id.as_str()) || !rail_ids.contains(&"print:x1c-lab") {
+                    return Err(format!(
+                        "expected both external PTY and print tile in rail; got {rail_ids:?}"
+                    )
+                    .into());
+                }
+                if guard.shell().left_rail().active_session_id() != "print:x1c-lab"
+                    || !guard.shell().is_active_session_print()
+                {
+                    return Err(format!(
+                        "expected print:x1c-lab focus retained after refresh; got '{}'",
+                        guard.shell().left_rail().active_session_id()
+                    )
+                    .into());
+                }
+                if let Some(err) = guard.last_ptyd_error() {
+                    return Err(format!(
+                        "print focus across ptyd refresh emitted spurious ptyd error: {err}"
+                    )
+                    .into());
+                }
             }
             Ok(())
         })();

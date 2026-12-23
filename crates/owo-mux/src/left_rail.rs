@@ -2437,12 +2437,10 @@ impl LeftRailState {
         sessions: Vec<SessionItem>,
         active_id: Option<&str>,
     ) {
-        let prev_active_id = self.active_session_id.clone();
-        let preserved_prints: Vec<SessionItem> = self
-            .sessions
-            .iter()
+        let prev_active_id = std::mem::take(&mut self.active_session_id);
+        let preserved_prints: Vec<SessionItem> = std::mem::take(&mut self.sessions)
+            .into_iter()
             .filter(|s| s.kind == SessionKind::Print)
-            .cloned()
             .collect();
         self.folders = folders;
         if let Some(max_fseq) = self
@@ -2457,22 +2455,23 @@ impl LeftRailState {
             std::collections::HashSet::with_capacity(sessions.len() + preserved_prints.len());
         self.sessions = sessions
             .into_iter()
+            .chain(preserved_prints)
             .filter(|s| seen_ids.insert(s.id.clone()))
             .collect();
-        for print_tile in preserved_prints {
-            if seen_ids.insert(print_tile.id.clone()) {
-                self.sessions.push(print_tile);
-            }
-        }
         if let Some(max_seq) =
             max_generated_session_seq(self.sessions.iter().map(|s| s.id.as_str()))
         {
             self.next_session_seq = self.next_session_seq.max(max_seq.saturating_add(1));
         }
         for s in &mut self.sessions {
-            if s.kind == SessionKind::Print && s.folder.trim().is_empty() {
+            if s.kind == SessionKind::Print
+                && self.optional_folders
+                && !self.folders.iter().any(|f| f.id == s.folder)
+            {
                 s.folder.clear();
-            } else if !s.folder.trim().is_empty() || !self.optional_folders {
+            } else if !s.folder.trim().is_empty()
+                || (!self.optional_folders && s.kind != SessionKind::Print)
+            {
                 s.folder = ensure_folder_in(&mut self.folders, &s.folder);
             } else {
                 s.folder.clear();
@@ -5833,6 +5832,22 @@ mod v16_session_card_layout_tests {
         rail.remove_print_sessions();
         assert!(!rail.sessions().iter().any(|s| s.id == "print:x1c-lab"));
         assert_eq!(rail.active_session_id(), "local-1");
+
+        // Non-optional-folders mode must keep ungrouped print tiles ungrouped (not forced into General).
+        let mut demo_rail = LeftRailState::with_v16_demo_sessions();
+        demo_rail.upsert_print_session("print:demo-x1c", "Demo X1C", "idle");
+        assert!(demo_rail.select_session("print:demo-x1c"));
+        demo_rail.replace_sessions(Vec::new(), Vec::new(), None);
+        let demo_print = demo_rail
+            .sessions()
+            .iter()
+            .find(|s| s.id == "print:demo-x1c")
+            .ok_or("demo print tile preserved")?;
+        assert!(
+            demo_print.folder.is_empty(),
+            "ungrouped print tile must remain ungrouped even when optional_folders=false"
+        );
+        assert_eq!(demo_rail.active_session_id(), "print:demo-x1c");
         Ok(())
     }
 }
