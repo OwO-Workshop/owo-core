@@ -9749,7 +9749,8 @@ impl BoringShell {
 
                         let del_x = cx + card_w - 22.0;
                         let max_edit_w = (del_x - 3.0 - (cx + 4.0 + star_width + 2.0)).max(16.0);
-                        let edit_w = (if card_w >= 136.0 { 34.0 } else { 24.0 }).min(max_edit_w);
+                        let edit_w =
+                            (if card_w >= 136.0 { 34.0_f64 } else { 24.0_f64 }).min(max_edit_w);
                         let edit_x = (del_x - 3.0 - edit_w).max(cx + 4.0 + star_width + 2.0);
                         let edit_id = format!("session_picker_edit_{}", preset.id);
                         let edit_q = SceneQuad::new(
