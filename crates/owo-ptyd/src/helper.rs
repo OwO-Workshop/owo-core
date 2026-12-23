@@ -987,11 +987,9 @@ impl PiRpcSession {
         ) {
             return;
         }
+        // Do not stop on try_wait(): a fast-exiting child can exit before buffered stdout drains.
         self.drain_until(stats_deadline, |s| {
-            stop.load(Ordering::Acquire)
-                || s.parser.stats_received
-                || s.stdout_eof
-                || matches!(s.guard.try_wait(), Ok(Some(_)))
+            stop.load(Ordering::Acquire) || s.parser.stats_received || s.stdout_eof
         });
     }
 }
@@ -1953,6 +1951,50 @@ printf '\n'
         assert!(err.contains("exceeded"), "{err}");
 
         std::fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ticket_497_fetch_session_stats_drains_stdout_after_fast_child_exit(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let mut command = Command::new("/bin/sh");
+        command
+            .args([
+                "-c",
+                concat!(
+                    "exec 3<&0; cat <&3 3<&- >/dev/null 2>&1 & ",
+                    r#"printf '{"type":"response","command":"get_session_stats","success":true,"data":{"tokens":{"total":42},"cost":0.01,"contextUsage":{"percent":2.5}}}\n'; "#,
+                    "exit 0",
+                ),
+            ])
+            .process_group(0)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        let mut session = PiRpcSession::spawn(&mut command)?;
+        let exit_deadline = Instant::now() + Duration::from_secs(3);
+        while session.guard.try_wait()?.is_none() {
+            if Instant::now() >= exit_deadline {
+                return Err("child did not exit before fetch_session_stats".into());
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        let stop = AtomicBool::new(false);
+        session.fetch_session_stats(&stop);
+        drop(session.stdin.take());
+
+        assert!(session.parser.stats_received);
+        assert_eq!(
+            session.parser.usage,
+            Some(HelperUsage {
+                tokens: Some(42),
+                cost: Some(0.01),
+                context_pct: Some(2.5),
+            })
+        );
         Ok(())
     }
 }
