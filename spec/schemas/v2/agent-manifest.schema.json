@@ -1,0 +1,121 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://owo-workshop.github.io/owo-spec/schemas/v2/agent-manifest.schema.json",
+  "title": "OwO Agent Manifest v1",
+  "description": "Declarative open coding-agent manifest ($OWO_HOME/agents/<id>.json) registering custom CLI agents for session launch, process detection, Boring monograms, and picker menus.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "id",
+    "name"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": 1,
+      "description": "Agent manifest schema version. Must be 1."
+    },
+    "id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64,
+      "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$",
+      "not": {
+        "enum": [
+          "shell",
+          "print",
+          "generic_shell"
+        ]
+      },
+      "description": "Unique lowercase agent slug (cannot override reserved shell/print/generic_shell IDs)."
+    },
+    "name": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 80,
+      "pattern": "^[^\\u0000-\\u001f\\u007f]*[^\\s\\u0000-\\u001f\\u007f][^\\u0000-\\u001f\\u007f]*$",
+      "description": "Human-readable agent display name."
+    },
+    "short_label": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 24,
+      "pattern": "^[^\\u0000-\\u001f\\u007f]*[^\\s\\u0000-\\u001f\\u007f][^\\u0000-\\u001f\\u007f]*$",
+      "description": "Optional compact display label for pills and badges."
+    },
+    "monogram": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 3,
+      "pattern": "^[A-Z0-9]{1,3}$",
+      "description": "Optional 1..=3 character uppercase ASCII alphanumeric Boring monogram."
+    },
+    "command": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 256,
+      "pattern": "^[^\\u0000-\\u001f\\u007f]*[^\\s\\u0000-\\u001f\\u007f][^\\u0000-\\u001f\\u007f]*$",
+      "description": "Optional default program/command launched for this agent."
+    },
+    "args": {
+      "type": "array",
+      "maxItems": 32,
+      "items": {
+        "type": "string",
+        "maxLength": 256,
+        "pattern": "^[^\\u0000\\r\\n]*$"
+      },
+      "description": "Optional default CLI arguments passed to command."
+    },
+    "process_aliases": {
+      "type": "array",
+      "maxItems": 16,
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 64,
+        "pattern": "^[A-Za-z0-9@][A-Za-z0-9._/@-]{0,63}$",
+        "not": {
+          "anyOf": [
+            {
+              "pattern": "\\.\\."
+            },
+            {
+              "pattern": "/$"
+            }
+          ]
+        }
+      },
+      "description": "Executable names or package runner hints used to detect running sessions."
+    },
+    "icon": {
+      "type": "string",
+      "enum": [
+        "terminal",
+        "helper",
+        "buddy",
+        "folder",
+        "files",
+        "ticket",
+        "gear",
+        "hardware",
+        "macros",
+        "plug"
+      ],
+      "description": "Optional allowlisted tile icon slug."
+    },
+    "auth_provider": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64,
+      "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$",
+      "description": "Optional default auth provider slug."
+    },
+    "show_in_picker": {
+      "type": "boolean",
+      "default": true,
+      "description": "Whether this agent appears in session pickers and launch menus."
+    }
+  }
+}

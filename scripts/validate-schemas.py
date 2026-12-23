@@ -24,6 +24,7 @@ from typing import Any
 
 EXPECTED_SCHEMA_STEMS = (
     "owo-component",
+    "agent-manifest",
     "sprite",
     "biome-pack",
     "buddy-personality",

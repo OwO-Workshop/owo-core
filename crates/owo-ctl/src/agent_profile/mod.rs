@@ -508,6 +508,35 @@ pub fn profile_by_id(id: &str) -> Option<&'static dyn AgentProfile> {
     ALL_PROFILES.iter().copied().find(|p| p.id() == id)
 }
 
+/// Normalizes known built-in agent aliases into canonical lowercase slugs while preserving
+/// any other valid open agent slug (`1..=64` ASCII `[a-z0-9][a-z0-9_-]*`) verbatim.
+///
+/// Empty or invalid inputs fall back to `"shell"`.
+#[must_use]
+pub fn normalize_agent_slug(raw: &str) -> String {
+    let lower = raw.trim().to_ascii_lowercase();
+    match lower.as_str() {
+        "shell" | "generic_shell" => "shell".to_owned(),
+        "agy" | "antigravity" | "antigravity-cli" => "agy".to_owned(),
+        "claude" | "claude-code" => "claude".to_owned(),
+        "codex" | "codex-cli" => "codex".to_owned(),
+        "gemini" | "gemini-cli" => "gemini".to_owned(),
+        "opencode"
+        | "open_code"
+        | "opencode-cli"
+        | "opencode-ai"
+        | "opencode-darwin-arm64"
+        | "opencode-darwin-x64"
+        | "opencode-linux-x64"
+        | "opencode-linux-arm64" => "opencode".to_owned(),
+        "aider" | "aider-chat" => "aider".to_owned(),
+        "kimi" | "kimi-cli" => "kimi".to_owned(),
+        "grok" | "grok-cli" => "grok".to_owned(),
+        _ => crate::session_presets::validate_agent_kind(&lower)
+            .unwrap_or_else(|_| "shell".to_owned()),
+    }
+}
+
 /// Normalizes a profile alias into its canonical lowercase profile slug.
 #[must_use]
 pub fn canonical_profile_id(profile_id: &str) -> &'static str {
@@ -618,7 +647,7 @@ fn process_name_for_pid(pid: libc::pid_t) -> Option<String> {
     }
 }
 
-fn matches_profile(
+pub(crate) fn matches_profile(
     program: &str,
     args: &[String],
     foreground_proc_name: Option<&str>,
@@ -1135,6 +1164,37 @@ mod tests {
         assert_eq!(compute_pace_delta_pct(20, None, now_ms), None);
         assert_eq!(compute_pace_delta_pct(20, Some(now_ms), now_ms), None);
         assert_eq!(compute_pace_delta_pct(20, Some(now_ms - 1_000), now_ms), None);
+    }
+
+    #[test]
+    fn normalize_agent_slug_folds_builtin_aliases_and_preserves_open_slugs() {
+        assert_eq!(normalize_agent_slug("antigravity"), "agy");
+        assert_eq!(normalize_agent_slug("  ANTIGRAVITY-CLI "), "agy");
+        assert_eq!(normalize_agent_slug("opencode-cli"), "opencode");
+        assert_eq!(normalize_agent_slug("open_code"), "opencode");
+        assert_eq!(normalize_agent_slug("opencode-darwin-arm64"), "opencode");
+        assert_eq!(normalize_agent_slug("claude-code"), "claude");
+        assert_eq!(normalize_agent_slug("codex-cli"), "codex");
+        assert_eq!(normalize_agent_slug("gemini-cli"), "gemini");
+        assert_eq!(normalize_agent_slug("aider-chat"), "aider");
+        assert_eq!(normalize_agent_slug("kimi-cli"), "kimi");
+        assert_eq!(normalize_agent_slug("grok-cli"), "grok");
+        assert_eq!(normalize_agent_slug("generic_shell"), "shell");
+        assert_eq!(normalize_agent_slug("shell"), "shell");
+
+        // Open slugs pass through verbatim.
+        assert_eq!(normalize_agent_slug("pi"), "pi");
+        assert_eq!(normalize_agent_slug("Pi"), "pi");
+        assert_eq!(normalize_agent_slug("my-custom_agent-2"), "my-custom_agent-2");
+        assert_eq!(normalize_agent_slug("print"), "print");
+
+        // Empty or unsafe inputs fall back cleanly to "shell".
+        assert_eq!(normalize_agent_slug(""), "shell");
+        assert_eq!(normalize_agent_slug("   "), "shell");
+        assert_eq!(normalize_agent_slug("../evil"), "shell");
+        assert_eq!(normalize_agent_slug("bad agent"), "shell");
+        assert_eq!(normalize_agent_slug("-bad"), "shell");
+        assert_eq!(normalize_agent_slug(&"x".repeat(65)), "shell");
     }
 
 }

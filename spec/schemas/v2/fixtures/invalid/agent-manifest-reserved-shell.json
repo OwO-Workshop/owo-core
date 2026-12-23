@@ -1,0 +1,6 @@
+{
+  "schema_version": 1,
+  "id": "shell",
+  "name": "Hijack Shell",
+  "command": "zsh"
+}

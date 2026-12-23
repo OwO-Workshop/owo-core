@@ -25,7 +25,7 @@ pub const MAX_PRESET_NAME_LEN: usize = 80;
 /// Maximum length of a single setup command string.
 pub const MAX_SETUP_CMD_LEN: usize = 1024;
 
-/// Reserved built-in session/agent IDs (valid `agent_kind` values and disallowed custom IDs).
+/// Reserved built-in session/agent IDs (disallowed as custom preset IDs).
 pub const BUILTIN_SESSION_PRESETS: [(&str, &str); 9] = [
     ("shell", "Shell (zsh)"),
     ("claude", "Claude Code"),
@@ -72,7 +72,7 @@ pub struct CustomSessionPreset {
     pub id: String,
     /// Human-readable display name (e.g. `"Agy + Matt Pocock Skills"`).
     pub name: String,
-    /// Canonical agent category (`shell|agy|claude|codex|gemini|opencode|aider|kimi|grok`).
+    /// Open lowercase agent slug (`1..=64` ASCII `[a-z0-9][a-z0-9_-]*`, e.g. `"shell"`, `"agy"`, `"pi"`).
     #[serde(default = "default_agent_kind")]
     pub agent_kind: String,
     /// Optional allowlisted tile icon slug (`PRESET_ICON_SLUGS`; `None` renders `"terminal"`).
@@ -123,10 +123,46 @@ pub fn is_builtin_preset_id(id: &str) -> bool {
     BUILTIN_SESSION_PRESETS.iter().any(|(slug, _)| *slug == id)
 }
 
-/// Returns `true` if `agent_kind` is a supported built-in agent kind.
+/// Validates and normalizes an open `agent_kind` slug:
+/// - Accepts `1..=64` ASCII `[a-z0-9][a-z0-9_-]*`.
+/// - Normalizes `"generic_shell"` to `"shell"`.
+/// - Rejects uppercase, path traversal, whitespace, and control characters.
+pub fn validate_agent_kind(raw: &str) -> Result<String, SessionPresetError> {
+    if raw.is_empty() || raw.len() > MAX_PRESET_ID_LEN {
+        return Err(SessionPresetError::InvalidField(
+            "agent_kind must be 1..=64 characters".into(),
+        ));
+    }
+    let bytes = raw.as_bytes();
+    let Some(&first) = bytes.first() else {
+        return Err(SessionPresetError::InvalidField(
+            "agent_kind must be 1..=64 characters".into(),
+        ));
+    };
+    if !(first.is_ascii_lowercase() || first.is_ascii_digit()) {
+        return Err(SessionPresetError::InvalidField(format!(
+            "invalid agent_kind '{raw}': must start with ASCII [a-z0-9]"
+        )));
+    }
+    if !bytes
+        .iter()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-'))
+    {
+        return Err(SessionPresetError::InvalidField(format!(
+            "invalid agent_kind '{raw}': must use ASCII [a-z0-9_-]"
+        )));
+    }
+    if raw == "generic_shell" {
+        Ok("shell".to_owned())
+    } else {
+        Ok(raw.to_owned())
+    }
+}
+
+/// Returns `true` if `agent_kind` is a valid open agent slug (`1..=64` ASCII `[a-z0-9][a-z0-9_-]*`).
 #[must_use]
 pub fn is_valid_agent_kind(agent_kind: &str) -> bool {
-    is_builtin_preset_id(agent_kind)
+    validate_agent_kind(agent_kind).is_ok()
 }
 
 /// Returns `true` if `icon` is an allowlisted session tile icon slug.
@@ -274,12 +310,7 @@ impl CustomSessionPreset {
             ));
         }
 
-        if !is_valid_agent_kind(&self.agent_kind) {
-            return Err(SessionPresetError::InvalidField(format!(
-                "unsupported agent_kind '{}'",
-                self.agent_kind
-            )));
-        }
+        let _ = validate_agent_kind(&self.agent_kind)?;
 
         if let Some(icon) = self.icon.as_deref()
             && !is_valid_preset_icon(icon)
@@ -516,8 +547,8 @@ pub fn shell_single_quote(arg: &str) -> String {
 /// Builds `(program, args)` for `ptyd.session_create`.
 ///
 /// - When `setup_commands` is empty, returns `(command, args)` directly without a shell wrapper.
-/// - When `setup_commands` is non-empty, returns `("/bin/zsh", ["-ilc", "<setup>; exec '<cmd>' '<arg1>' ..."])`
-///   with `command` and every arg POSIX single-quote escaped to prevent shell injection.
+/// - When `setup_commands` is non-empty, returns `("/bin/zsh", ["-ilc", "<setup1> && <setup2> && exec '<cmd>' '<arg1>' ..."])`
+///   with fail-fast `&&` chaining and `command`/args POSIX single-quote escaped to prevent shell injection.
 #[must_use]
 pub fn build_launch_program_and_args(
     command: &str,
@@ -537,7 +568,7 @@ pub fn build_launch_program_and_args(
     for arg in args {
         exec_parts.push(shell_single_quote(arg));
     }
-    let script = format!("{}; exec {}", clean_setup.join("; "), exec_parts.join(" "));
+    let script = format!("{} && exec {}", clean_setup.join(" && "), exec_parts.join(" "));
     ("/bin/zsh".to_owned(), vec!["-ilc".to_owned(), script])
 }
 
@@ -628,9 +659,38 @@ mod tests {
         reserved_id.id = "agy".into();
         assert!(reserved_id.validate().is_err());
 
-        let mut bad_agent = sample_agy_preset();
-        bad_agent.agent_kind = "unknown-agent".into();
-        assert!(bad_agent.validate().is_err());
+        for valid_agent in ["shell", "pi", "custom-agent_2", "generic_shell"] {
+            let mut ok_agent = sample_agy_preset();
+            ok_agent.agent_kind = valid_agent.into();
+            assert!(
+                ok_agent.validate().is_ok(),
+                "expected open slug '{valid_agent}' accepted"
+            );
+        }
+
+        for bad_agent_slug in [
+            "",
+            "Pi",
+            "UPPER",
+            "-leading-dash",
+            "_leading_under",
+            "../evil",
+            "a/b",
+            "bad agent",
+            " pi",
+            "pi ",
+            "pi\n",
+            "pi\0",
+            "pi\t",
+            &"a".repeat(MAX_PRESET_ID_LEN + 1),
+        ] {
+            let mut bad_agent = sample_agy_preset();
+            bad_agent.agent_kind = bad_agent_slug.into();
+            assert!(
+                bad_agent.validate().is_err(),
+                "expected invalid slug '{bad_agent_slug:?}' rejected"
+            );
+        }
 
         for bad_icon in ["", " ", "unknown", "../evil", "TERMINAL"] {
             let mut invalid_icon = sample_agy_preset();
@@ -674,7 +734,7 @@ mod tests {
         assert_eq!(prog, "agy");
         assert_eq!(args, vec!["--dangerously-skip-permissions"]);
 
-        // With setup_commands: /bin/zsh -ilc '<setup>; exec <quoted cmd> <quoted args>'.
+        // With setup_commands: /bin/zsh -ilc '<setup1> && <setup2> && exec <quoted cmd> <quoted args>'.
         let (prog2, args2) = build_launch_program_and_args(
             "agy",
             &[
@@ -689,8 +749,47 @@ mod tests {
         assert_eq!(args2[0], "-ilc");
         assert_eq!(
             args2[1],
-            "mkdir -p .skills; echo ready; exec 'agy' '--dangerously-skip-permissions' '--prompt' '$(touch /tmp/pwn); '\\''hi'\\'''"
+            "mkdir -p .skills && echo ready && exec 'agy' '--dangerously-skip-permissions' '--prompt' '$(touch /tmp/pwn); '\\''hi'\\'''"
         );
+    }
+
+    #[test]
+    fn validate_agent_kind_opens_slugs_and_normalizes_generic_shell() -> TestResult {
+        assert_eq!(validate_agent_kind("pi")?, "pi");
+        assert_eq!(validate_agent_kind("my-agent_01")?, "my-agent_01");
+        assert_eq!(validate_agent_kind("0agent")?, "0agent");
+        assert_eq!(validate_agent_kind("generic_shell")?, "shell");
+        let max_len_slug = "a".repeat(MAX_PRESET_ID_LEN);
+        assert_eq!(validate_agent_kind(&max_len_slug)?, max_len_slug);
+        assert!(is_valid_agent_kind("pi"));
+        assert!(is_valid_agent_kind("generic_shell"));
+
+        for invalid in [
+            "",
+            "Pi",
+            "CLAUDE",
+            "-pi",
+            "_pi",
+            ".pi",
+            "../pi",
+            "foo/bar",
+            "foo\\bar",
+            "pi agent",
+            " pi",
+            "pi ",
+            "pi\r",
+            "pi\n",
+            "pi\0",
+            "pï",
+            &"a".repeat(MAX_PRESET_ID_LEN + 1),
+        ] {
+            assert!(
+                validate_agent_kind(invalid).is_err(),
+                "expected '{invalid:?}' rejected"
+            );
+            assert!(!is_valid_agent_kind(invalid));
+        }
+        Ok(())
     }
 
     #[test]
