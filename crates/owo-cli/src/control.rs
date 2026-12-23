@@ -5,7 +5,9 @@ use std::io::{Read, Write};
 use owo_ctl::{is_valid_state_key, ProductAbilitiesRecord, StateGetParams, StateGetResult};
 use serde_json::{json, Map, Value};
 
-use crate::mcp::{build_mcp_catalog, is_third_party_plugin, object_schema, McpToolEntry};
+use crate::mcp::{
+    build_mcp_catalog, is_third_party_plugin, object_schema, McpToolAnnotations, McpToolEntry,
+};
 use crate::rpc_client::{RpcClient, RpcError};
 
 fn tool(action: &str, description: &str, input: Value, output: Value) -> McpToolEntry {
@@ -16,6 +18,7 @@ fn tool(action: &str, description: &str, input: Value, output: Value) -> McpTool
         description: description.into(),
         input_schema: input.as_object().cloned().unwrap_or_default(),
         output_schema: output.as_object().cloned(),
+        annotations: McpToolAnnotations::read_only(),
         is_third_party: false,
     }
 }

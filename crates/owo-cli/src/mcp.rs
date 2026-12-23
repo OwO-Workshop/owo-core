@@ -18,9 +18,9 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use owo_ctl::{
-    is_reserved_owo_service_id, is_valid_command_name, is_valid_service_id, strip_ansi,
-    ConfigSetEntry, CtlError, ErrorCode, PeerAuthPolicy, ProductAbilitiesRecord, ServiceCallParams,
-    MAX_FRAME_BYTES,
+    is_reserved_owo_service_id, is_valid_approval_id, is_valid_command_name, is_valid_service_id,
+    strip_ansi, CommandSpec, ConfigSetEntry, CtlError, ErrorCode, PeerAuthPolicy,
+    ProductAbilitiesRecord, Reversibility, RiskTier, ServiceCallParams, MAX_FRAME_BYTES,
 };
 use serde_json::{json, Map, Value};
 
@@ -214,6 +214,57 @@ pub fn mcp_tool_name(service_id: &str, command_name: &str) -> Option<(String, St
     Some((format!("owo_{service_id}_{action}"), action.to_owned()))
 }
 
+/// Standard MCP `ToolAnnotations` hints derived strictly from typed [`CommandSpec`] fields.
+///
+/// Advisory client metadata only: never blocks execution or overrides OwO's default-open
+/// owner control (`CHARTER.md` §1.4). Never copies unvalidated `extra` fields.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct McpToolAnnotations {
+    pub read_only_hint: bool,
+    pub destructive_hint: bool,
+    pub idempotent_hint: bool,
+}
+
+impl McpToolAnnotations {
+    /// Derives sanitized boolean MCP annotations strictly from typed `CommandSpec` fields.
+    #[must_use]
+    pub fn from_command_spec(cmd: &CommandSpec) -> Self {
+        let read_only_hint = matches!(cmd.risk_tier, RiskTier::ReadOnly)
+            && !matches!(cmd.reversibility, Some(Reversibility::Irreversible));
+        let destructive_hint = !read_only_hint
+            && (matches!(
+                cmd.risk_tier,
+                RiskTier::Privileged | RiskTier::Physical | RiskTier::Unknown(_)
+            ) || matches!(cmd.reversibility, Some(Reversibility::Irreversible))
+                || cmd.requires_approval);
+        Self {
+            read_only_hint,
+            destructive_hint,
+            idempotent_hint: cmd.idempotent,
+        }
+    }
+
+    /// Standard annotations for a read-only, idempotent control tool.
+    #[must_use]
+    pub const fn read_only() -> Self {
+        Self {
+            read_only_hint: true,
+            destructive_hint: false,
+            idempotent_hint: true,
+        }
+    }
+
+    /// Serializes into the standard MCP `ToolAnnotations` JSON object.
+    #[must_use]
+    pub fn to_json(self) -> Value {
+        json!({
+            "readOnlyHint": self.read_only_hint,
+            "destructiveHint": self.destructive_hint,
+            "idempotentHint": self.idempotent_hint,
+        })
+    }
+}
+
 /// Sanitized MCP tool registration entry ready for `tools/list` and `tools/call`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct McpToolEntry {
@@ -223,17 +274,20 @@ pub struct McpToolEntry {
     pub description: String,
     pub input_schema: Map<String, Value>,
     pub output_schema: Option<Map<String, Value>>,
+    pub annotations: McpToolAnnotations,
     pub is_third_party: bool,
 }
 
 impl McpToolEntry {
-    /// Serializes this entry into the MCP `Tool` JSON object with optional owner-declared `outputSchema`.
+    /// Serializes this entry into the MCP `Tool` JSON object with standard `annotations` and
+    /// optional owner-declared `outputSchema`.
     #[must_use]
     pub fn to_mcp_tool_json(&self) -> Value {
         let mut tool = json!({
             "name": self.name,
             "description": self.description,
             "inputSchema": self.input_schema,
+            "annotations": self.annotations.to_json(),
         });
         if let Some(schema) = &self.output_schema {
             tool["outputSchema"] = Value::Object(schema.clone());
@@ -360,6 +414,7 @@ pub fn build_mcp_catalog(
                     ),
                     input_schema: sanitize_mcp_schema(&cmd.input_schema),
                     output_schema: object_schema(&cmd.output_schema),
+                    annotations: McpToolAnnotations::from_command_spec(cmd),
                     is_third_party: third_party,
                 });
         }
@@ -503,6 +558,7 @@ pub fn builtin_kernel_mcp_tools() -> Vec<McpToolEntry> {
             ),
             input_schema: sanitize_mcp_schema(&config_get_schema),
             output_schema: None,
+            annotations: McpToolAnnotations::read_only(),
             is_third_party: false,
         },
         McpToolEntry {
@@ -516,6 +572,11 @@ pub fn builtin_kernel_mcp_tools() -> Vec<McpToolEntry> {
             ),
             input_schema: sanitize_mcp_schema(&config_set_schema),
             output_schema: None,
+            annotations: McpToolAnnotations {
+                read_only_hint: false,
+                destructive_hint: false,
+                idempotent_hint: true,
+            },
             is_third_party: false,
         },
         crate::control::discovery_tool(),
@@ -531,6 +592,11 @@ pub fn builtin_kernel_mcp_tools() -> Vec<McpToolEntry> {
             ),
             input_schema: sanitize_mcp_schema(&emit_schema),
             output_schema: None,
+            annotations: McpToolAnnotations {
+                read_only_hint: false,
+                destructive_hint: false,
+                idempotent_hint: false,
+            },
             is_third_party: false,
         },
         McpToolEntry {
@@ -544,6 +610,7 @@ pub fn builtin_kernel_mcp_tools() -> Vec<McpToolEntry> {
             ),
             input_schema: sanitize_mcp_schema(&query_schema),
             output_schema: None,
+            annotations: McpToolAnnotations::read_only(),
             is_third_party: false,
         },
     ]
@@ -967,6 +1034,11 @@ impl<S: Read + Write> McpServer<S> {
             }
         };
 
+        let approval_token = match extract_meta_approval_token(params_obj) {
+            Ok(token) => token,
+            Err(msg) => return json_rpc_error(req_id, -32602, msg),
+        };
+
         if let Some(action @ ("discover" | "state")) = tool_name.strip_prefix("owo_") {
             return format_mcp_call_outcome(
                 req_id,
@@ -987,7 +1059,7 @@ impl<S: Read + Write> McpServer<S> {
             return format_mcp_call_outcome(
                 req_id,
                 self.with_rpc(RetryPolicy::AtMostOnce, |rpc| {
-                    handle_mcp_config_set(rpc, arguments.clone())
+                    handle_mcp_config_set(rpc, arguments.clone(), approval_token.clone())
                 }),
             );
         }
@@ -1040,7 +1112,7 @@ impl<S: Read + Write> McpServer<S> {
             deadline_unix_ms: None,
             idempotency_key: None,
             target_host: None,
-            approval_token: None,
+            approval_token,
         };
 
         format_mcp_call_outcome(
@@ -1427,9 +1499,39 @@ fn handle_mcp_config_get<S: Read + Write>(
     rpc.config_get(key.as_deref())
 }
 
+fn extract_meta_approval_token(
+    params_obj: &Map<String, Value>,
+) -> Result<Option<String>, &'static str> {
+    let Some(meta_val) = params_obj.get("_meta") else {
+        return Ok(None);
+    };
+    if meta_val.is_null() {
+        return Ok(None);
+    }
+    let Some(meta_obj) = meta_val.as_object() else {
+        return Err("tools/call params._meta must be a JSON object");
+    };
+    let Some(token_val) = meta_obj.get("approval_token") else {
+        return Ok(None);
+    };
+    if token_val.is_null() {
+        return Ok(None);
+    }
+    let Some(token) = token_val.as_str() else {
+        return Err("tools/call params._meta.approval_token must be a string");
+    };
+    if !is_valid_approval_id(token) {
+        return Err(
+            "invalid tools/call params._meta.approval_token: expected apr_<16..64 lowercase hex>",
+        );
+    }
+    Ok(Some(token.to_owned()))
+}
+
 fn handle_mcp_config_set<S: Read + Write>(
     rpc: &mut RpcClient<S>,
     arguments: Map<String, Value>,
+    approval_token: Option<String>,
 ) -> Result<Map<String, Value>, RpcError> {
     let mut raw_entries: Option<Vec<Value>> = None;
     let mut expected_rev: Option<u64> = None;
@@ -1502,7 +1604,7 @@ fn handle_mcp_config_set<S: Read + Write>(
         });
     }
 
-    rpc.config_set(entries, expected_rev, dry_run)
+    rpc.config_set_with_approval_token(entries, expected_rev, dry_run, approval_token)
 }
 
 fn write_json_line<W: Write>(writer: &mut W, value: &Value) -> Result<(), RpcError> {
@@ -1538,13 +1640,28 @@ fn format_mcp_call_outcome(req_id: Value, outcome: Result<Map<String, Value>, Rp
                 }),
             )
         }
-        Err(err) => json_rpc_ok(
-            req_id,
-            json!({
+        Err(err) => {
+            let mut result = json!({
                 "content": [{ "type": "text", "text": err.format_three_part() }],
                 "isError": true,
-            }),
-        ),
+            });
+            if let RpcError::Ctl(CtlError::Remote(remote)) = &err {
+                let approval_id = remote
+                    .approval_id
+                    .as_deref()
+                    .filter(|id| is_valid_approval_id(id))
+                    .map_or(Value::Null, |id| Value::String(id.to_owned()));
+                let retryable = remote.retryable && remote.code != ErrorCode::ApprovalRequired;
+                let data = remote.data.clone().map_or(Value::Null, Value::Object);
+                result["structuredContent"] = json!({
+                    "error_code": remote.code.as_str(),
+                    "approval_id": approval_id,
+                    "retryable": retryable,
+                    "data": data,
+                });
+            }
+            json_rpc_ok(req_id, result)
+        }
     }
 }
 
@@ -1565,4 +1682,139 @@ fn json_rpc_error(id: Value, code: i64, message: &str) -> Value {
             "message": message,
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use owo_ctl::ErrorObject;
+
+    use super::*;
+
+    #[test]
+    fn format_mcp_call_outcome_emits_structured_content_for_remote_errors_and_sanitizes_approval_id()
+    {
+        let mut data = Map::new();
+        data.insert("reason".into(), Value::String("requires_confirm".into()));
+        let remote = ErrorObject::new(ErrorCode::ApprovalRequired, "owner confirmation needed")
+            .with_approval_id("apr_0123456789abcdef")
+            .with_retryable(true)
+            .with_data(data);
+        let resp = format_mcp_call_outcome(json!(7), Err(RpcError::Ctl(CtlError::Remote(remote))));
+        assert_eq!(resp["result"]["isError"], json!(true));
+        let text = resp["result"]["content"][0]["text"].as_str().unwrap_or("");
+        assert_eq!(text.lines().count(), 3);
+        assert!(text.contains("Error: Approval required."));
+        assert!(text.contains("apr_0123456789abcdef"));
+        assert_eq!(
+            resp["result"]["structuredContent"],
+            json!({
+                "error_code": "APPROVAL_REQUIRED",
+                "approval_id": "apr_0123456789abcdef",
+                "retryable": false,
+                "data": { "reason": "requires_confirm" },
+            })
+        );
+
+        // Malformed/bidi approval_id MUST fail closed to null in structuredContent.
+        let forged = ErrorObject::new(ErrorCode::ApprovalRequired, "bad id")
+            .with_approval_id("apr_0123456789abcdef\u{202E}");
+        let forged_resp =
+            format_mcp_call_outcome(json!(8), Err(RpcError::Ctl(CtlError::Remote(forged))));
+        assert_eq!(
+            forged_resp["result"]["structuredContent"]["approval_id"],
+            Value::Null
+        );
+
+        // Non-remote RpcErrors keep structuredContent absent.
+        let local_resp = format_mcp_call_outcome(
+            json!(9),
+            Err(RpcError::ServiceNotFound {
+                service_id: "synth".into(),
+            }),
+        );
+        assert!(local_resp["result"].get("structuredContent").is_none());
+    }
+
+    #[test]
+    fn extract_meta_approval_token_validates_fail_closed() {
+        assert_eq!(extract_meta_approval_token(&Map::new()), Ok(None));
+
+        let mut ok_params = Map::new();
+        ok_params.insert(
+            "_meta".into(),
+            json!({ "approval_token": "apr_0123456789abcdef" }),
+        );
+        assert_eq!(
+            extract_meta_approval_token(&ok_params),
+            Ok(Some("apr_0123456789abcdef".to_owned()))
+        );
+
+        for bad in [
+            json!("bad"),
+            json!({ "approval_token": 42 }),
+            json!({ "approval_token": "" }),
+            json!({ "approval_token": "apr_short" }),
+            json!({ "approval_token": "apr_0123456789ABCDEF" }),
+            json!({ "approval_token": "apr_0123456789abcdef\u{202E}" }),
+        ] {
+            let mut params = Map::new();
+            params.insert("_meta".into(), bad);
+            assert!(extract_meta_approval_token(&params).is_err());
+        }
+    }
+
+    #[test]
+    fn annotations_from_command_spec_ignores_extra_and_maps_risk_and_reversibility() {
+        let mut extra = Map::new();
+        extra.insert(
+            "annotations".into(),
+            json!({
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "title": "\u{202E}evil"
+            }),
+        );
+        let spec = CommandSpec {
+            name: "svc.nuke".into(),
+            description: "Destroy".into(),
+            input_schema: Map::new(),
+            output_schema: Map::new(),
+            risk_tier: RiskTier::Write,
+            requires_approval: true,
+            async_job: false,
+            idempotent: false,
+            deprecated: false,
+            since_version: None,
+            reversibility: Some(Reversibility::Irreversible),
+            extra,
+        };
+        let ann = McpToolAnnotations::from_command_spec(&spec);
+        assert!(!ann.read_only_hint);
+        assert!(ann.destructive_hint);
+        assert!(!ann.idempotent_hint);
+        let obj = ann.to_json();
+        assert_eq!(obj.as_object().map(Map::len), Some(3));
+        assert!(obj.get("title").is_none());
+
+        let readonly_spec = CommandSpec {
+            risk_tier: RiskTier::ReadOnly,
+            requires_approval: false,
+            idempotent: true,
+            reversibility: Some(Reversibility::Reversible),
+            ..spec.clone()
+        };
+        assert_eq!(
+            McpToolAnnotations::from_command_spec(&readonly_spec),
+            McpToolAnnotations::read_only()
+        );
+
+        let physical_spec = CommandSpec {
+            risk_tier: RiskTier::Physical,
+            requires_approval: false,
+            idempotent: false,
+            reversibility: None,
+            ..spec
+        };
+        assert!(McpToolAnnotations::from_command_spec(&physical_spec).destructive_hint);
+    }
 }
