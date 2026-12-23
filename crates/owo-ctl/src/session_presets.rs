@@ -25,7 +25,7 @@ pub const MAX_PRESET_NAME_LEN: usize = 80;
 /// Maximum length of a single setup command string.
 pub const MAX_SETUP_CMD_LEN: usize = 1024;
 
-/// Built-in preset IDs selectable as `mux.default_session_preset`.
+/// Reserved built-in session/agent IDs (valid `agent_kind` values and disallowed custom IDs).
 pub const BUILTIN_SESSION_PRESETS: [(&str, &str); 9] = [
     ("shell", "Shell (zsh)"),
     ("claude", "Claude Code"),
@@ -39,17 +39,17 @@ pub const BUILTIN_SESSION_PRESETS: [(&str, &str); 9] = [
 ];
 
 /// Canonical allowlisted tile icon slugs for [`CustomSessionPreset::icon`].
-pub const PRESET_ICON_SLUGS: [(&str, &str); 10] = [
-    ("terminal", "Terminal"),
-    ("helper", "Agent"),
-    ("buddy", "Spark"),
-    ("folder", "Folder"),
-    ("files", "Files"),
-    ("ticket", "Ticket"),
-    ("gear", "Gear"),
-    ("hardware", "Hardware"),
-    ("macros", "Macros"),
-    ("plug", "Plug"),
+pub const PRESET_ICON_SLUGS: [&str; 10] = [
+    "terminal",
+    "helper",
+    "buddy",
+    "folder",
+    "files",
+    "ticket",
+    "gear",
+    "hardware",
+    "macros",
+    "plug",
 ];
 
 /// Workspace directory strategy when launching a [`CustomSessionPreset`].
@@ -123,15 +123,6 @@ pub fn is_builtin_preset_id(id: &str) -> bool {
     BUILTIN_SESSION_PRESETS.iter().any(|(slug, _)| *slug == id)
 }
 
-/// Returns the human display name for a built-in preset ID, if any.
-#[must_use]
-pub fn builtin_preset_display_name(id: &str) -> Option<&'static str> {
-    BUILTIN_SESSION_PRESETS
-        .iter()
-        .find(|(slug, _)| *slug == id)
-        .map(|(_, label)| *label)
-}
-
 /// Returns `true` if `agent_kind` is a supported built-in agent kind.
 #[must_use]
 pub fn is_valid_agent_kind(agent_kind: &str) -> bool {
@@ -141,7 +132,7 @@ pub fn is_valid_agent_kind(agent_kind: &str) -> bool {
 /// Returns `true` if `icon` is an allowlisted session tile icon slug.
 #[must_use]
 pub fn is_valid_preset_icon(icon: &str) -> bool {
-    PRESET_ICON_SLUGS.iter().any(|(slug, _)| *slug == icon)
+    PRESET_ICON_SLUGS.contains(&icon)
 }
 
 fn contains_disallowed_control_chars(raw: &str) -> bool {

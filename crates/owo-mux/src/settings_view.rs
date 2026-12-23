@@ -279,8 +279,6 @@ impl SettingsViewState {
             last_visible_cards: Cell::new(5),
         };
 
-        let builtin_preset_ids: Vec<&str> = vec!["shell"];
-
         let core_schema = json!({
             "fields": [
                 {
@@ -386,7 +384,7 @@ impl SettingsViewState {
                 {
                     "key": "mux.default_session_preset",
                     "title": "Default ⌘N Action",
-                    "value_type": { "enum": builtin_preset_ids },
+                    "value_type": { "enum": ["shell"] },
                     "default_value": "shell",
                     "description": "Session tile launched on single-tap ⌘N (Shell or any saved custom tile)."
                 },
@@ -762,7 +760,7 @@ impl SettingsViewState {
         )
     }
 
-    /// Cycles `mux.default_session_preset` across built-in `Shell`, built-in agents, and custom presets.
+    /// Cycles `mux.default_session_preset` across built-in `Shell` and saved custom tiles.
     pub fn cycle_default_session_preset(&mut self, ts_ms: u64) -> Result<u64, SettingsError> {
         self.rebuild_default_preset_options();
         let next = self

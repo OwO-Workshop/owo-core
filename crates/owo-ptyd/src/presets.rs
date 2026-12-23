@@ -464,6 +464,20 @@ mod tests {
         let raw_disk = fs::read_to_string(&catalog.0)?;
         assert!(raw_disk.contains("\"icon\": \"helper\""), "{raw_disk}");
 
+        // Legacy session-presets.json without `icon` loads cleanly via list/get with icon omitted.
+        let legacy_dir = root.join("legacy");
+        fs::create_dir_all(&legacy_dir)?;
+        let legacy_catalog = Catalog::beside(&legacy_dir.join("ptyd.db"));
+        fs::write(
+            &legacy_catalog.0,
+            r#"[{"id":"legacy-sh","name":"Legacy Shell","agent_kind":"shell","workspace_mode":"current","command":"zsh"}]"#,
+        )?;
+        let legacy_list = legacy_catalog.dispatch(json!({"op": "list"}))?;
+        assert_eq!(legacy_list["presets"][0]["id"], "legacy-sh");
+        assert!(legacy_list["presets"][0].get("icon").is_none());
+        let legacy_get = legacy_catalog.dispatch(json!({"op": "get", "id": "legacy-sh"}))?;
+        assert!(legacy_get["preset"].get("icon").is_none());
+
         // Unknown icon slug fails closed without mutating session-presets.json.
         let Err(err) = catalog.dispatch(json!({
             "op": "upsert",

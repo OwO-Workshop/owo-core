@@ -315,10 +315,82 @@ fn cmd_n_x2_icon_picker_create_edit_and_keyboard_default_toggle() -> Result {
         Some("folder")
     );
 
-    // 3. Keyboard Cmd+D toggles selected tile (index 0 -> bot-runner) as default and back to shell.
-    shell.inject_batch(&batch(vec![key("d")]), &clock)?;
+    // 3. Unmodified `d` KeyTap MUST NOT toggle default or emit chord:cmd+d.
+    let plain_d = shell.inject_batch(
+        &batch(vec![InjectEvent::KeyTap {
+            key: "d".into(),
+            modifiers: Vec::new(),
+            count: 1,
+        }]),
+        &clock,
+    )?;
+    assert_eq!(shell.effective_default_session_preset(), "shell");
+    assert!(
+        !plain_d
+            .dispatched
+            .iter()
+            .any(|d| d.action.contains("chord:cmd+d")),
+        "unmodified 'd' must never emit chord:cmd+d: {:?}",
+        plain_d.dispatched
+    );
+
+    // 4. Keyboard Cmd+Shift+Enter (AppKit-intercepted) and Cmd+D toggle selected tile default.
+    shell.inject_batch(
+        &batch(vec![InjectEvent::KeyTap {
+            key: "enter".into(),
+            modifiers: vec!["cmd".into(), "shift".into()],
+            count: 1,
+        }]),
+        &clock,
+    )?;
     assert_eq!(shell.effective_default_session_preset(), "bot-runner");
     shell.inject_batch(&batch(vec![key("d")]), &clock)?;
     assert_eq!(shell.effective_default_session_preset(), "shell");
+
+    // 5. Legacy built-in agent default (e.g. `"claude"` from an older owo.db) normalizes to `"shell"`.
+    assert!(shell.set_default_session_preset(Some("bot-runner"), 510));
+    assert_eq!(shell.effective_default_session_preset(), "bot-runner");
+    assert!(shell.set_default_session_preset(Some("claude"), 520));
+    assert_eq!(shell.effective_default_session_preset(), "shell");
+    assert_eq!(shell.default_session_preset(), None);
+
+    // 6. Live empty-rail context menu omits legacy 8-model list and offers saved custom tiles.
+    shell.inject_batch(
+        &batch(vec![InjectEvent::KeyTap {
+            key: "Escape".into(),
+            modifiers: Vec::new(),
+            count: 1,
+        }]),
+        &clock,
+    )?;
+    let (_scene, base_rects) = shell.build_scene(1024, 768, 1.0, 530)?;
+    let rail = base_rects
+        .iter()
+        .find(|r| r.id == "left_rail")
+        .ok_or("missing left_rail")?;
+    shell.inject_batch(
+        &batch(vec![InjectEvent::PointerClick {
+            x: rail.x + 20.0,
+            y: rail.y + rail.height - 80.0,
+            button: Some("right".into()),
+            count: 1,
+            target_id: None,
+            meta: false,
+        }]),
+        &clock,
+    )?;
+    let (_ctx_scene, ctx_rects) = shell.build_scene(1024, 768, 1.0, 540)?;
+    assert!(
+        !ctx_rects
+            .iter()
+            .any(|r| r.id.starts_with("ctx_menu_studio_live-agent-")),
+        "live empty-rail menu must not list legacy hardcoded models"
+    );
+    assert!(
+        ctx_rects
+            .iter()
+            .any(|r| r.id == "ctx_menu_studio_custom-bot-runner"),
+        "live empty-rail menu should expose saved custom tile"
+    );
     Ok(())
 }

@@ -817,14 +817,19 @@ pub fn build_ability_manifest() -> AbilityManifest {
     };
 
     let preset_schema = {
-        let mut s = schema(
-            &["op"],
-            &[("op", "string"), ("id", "string"), ("preset", "object")],
-        );
+        let mut s = schema(&["op"], &[("op", "string"), ("id", "string")]);
         if let Some(props) = s.get_mut("properties").and_then(Value::as_object_mut) {
             props.insert(
                 "preset".into(),
-                json!({ "type": "object", "properties": { "icon": { "type": "string" } } }),
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "icon": {
+                            "type": "string",
+                            "enum": owo_ctl::session_presets::PRESET_ICON_SLUGS
+                        }
+                    }
+                }),
             );
         }
         s

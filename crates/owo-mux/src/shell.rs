@@ -66,8 +66,8 @@ pub use crate::session_presets::{
     CustomSessionPreset, SessionPresetError, SessionWorkspaceMode,
 };
 use crate::session_presets::{
-    is_valid_agent_kind, is_valid_preset_icon, sanitize_folder_prefix, slugify_preset_id,
-    split_command_args, validate_preset_list, PRESET_ICON_SLUGS,
+    is_builtin_preset_id, is_valid_agent_kind, is_valid_preset_icon, sanitize_folder_prefix,
+    slugify_preset_id, split_command_args, validate_preset_list, PRESET_ICON_SLUGS,
 };
 use crate::settings_view::SettingsViewState;
 use crate::terminal_input::{
@@ -5043,6 +5043,33 @@ impl BoringShell {
         ids
     }
 
+    fn selected_live_picker_slot(&self) -> Option<String> {
+        let slots = self.live_picker_slot_ids();
+        let idx = self.session_picker_idx % slots.len().max(1);
+        slots.get(idx).cloned()
+    }
+
+    fn toggle_selected_session_picker_default(&mut self, prefix: &str, now_ms: u64) -> String {
+        if let Some(slot) = self.selected_live_picker_slot() {
+            if let Some(pid) = slot.strip_prefix("custom-") {
+                let target = if self.default_session_preset() == Some(pid) {
+                    None
+                } else {
+                    Some(pid)
+                };
+                let _ = self.set_default_session_preset(target, now_ms);
+                return format!(
+                    "{prefix}->session_picker_default:{}",
+                    self.effective_default_session_preset()
+                );
+            } else if slot == "live-local-cwd" {
+                let _ = self.set_default_session_preset(Some("shell"), now_ms);
+                return format!("{prefix}->session_picker_default:shell");
+            }
+        }
+        format!("{prefix}->session_picker_default:noop")
+    }
+
     /// Returns the configured default `⌘N` session preset ID (`None` means quick shell).
     #[must_use]
     pub fn default_session_preset(&self) -> Option<&str> {
@@ -5067,8 +5094,8 @@ impl BoringShell {
         self.session_picker_preset_creator.is_some()
     }
 
-    /// Sets `mux.default_session_preset` if it refers to `"shell"` or a saved custom tile;
-    /// syncs `SettingsViewState`.
+    /// Sets `mux.default_session_preset` if it refers to `"shell"` or a saved custom tile
+    /// (normalizing legacy built-in agent IDs cleanly to `"shell"`); syncs `SettingsViewState`.
     pub fn set_default_session_preset(&mut self, preset_id: Option<&str>, now_ms: u64) -> bool {
         let normalized = preset_id.map(str::trim).filter(|s| !s.is_empty());
         let resolved = match normalized {
@@ -5076,6 +5103,7 @@ impl BoringShell {
             Some(id) if self.custom_session_presets.iter().any(|p| p.id == id) => {
                 Some(id.to_owned())
             }
+            Some(id) if is_builtin_preset_id(id) => None,
             Some(_) => return false,
         };
         self.default_session_preset = resolved;
@@ -9362,7 +9390,7 @@ impl BoringShell {
             let icon_cols = Self::preset_icon_grid_cols(modal_w);
             let icon_rows = PRESET_ICON_SLUGS.len().div_ceil(icon_cols);
             let active_icon = creator.effective_icon();
-            for (idx, (slug, _label)) in PRESET_ICON_SLUGS.iter().enumerate() {
+            for (idx, slug) in PRESET_ICON_SLUGS.iter().enumerate() {
                 let bx = box_x + ((idx % icon_cols) as f64) * (icon_btn_size + icon_gap);
                 let by = y + ((idx / icon_cols) as f64) * (icon_btn_size + icon_gap);
                 let is_sel = active_icon == *slug;
@@ -9557,8 +9585,8 @@ impl BoringShell {
             scene,
         );
 
-        // Section Header & template cards: live mode shows Agent selector + Local/Agent/SSH/SSM/Plugin
-        // slots; demo mode preserves the 6 Core v2 showcase cards for visual regression parity.
+        // Section header & tile cards: live mode shows saved custom tiles, built-in Shell,
+        // SSH/SSM hosts, and plugin slots; demo mode preserves the 6 Core v2 showcase cards.
         let gap = 8.0;
         let cols = 3usize;
         let grid_x = mx + 14.0;
@@ -9720,7 +9748,8 @@ impl BoringShell {
                         });
 
                         let del_x = cx + card_w - 22.0;
-                        let edit_w = if card_w >= 136.0 { 34.0 } else { 24.0 };
+                        let max_edit_w = (del_x - 3.0 - (cx + 4.0 + star_width + 2.0)).max(16.0);
+                        let edit_w = (if card_w >= 136.0 { 34.0 } else { 24.0 }).min(max_edit_w);
                         let edit_x = (del_x - 3.0 - edit_w).max(cx + 4.0 + star_width + 2.0);
                         let edit_id = format!("session_picker_edit_{}", preset.id);
                         let edit_q = SceneQuad::new(
@@ -13204,10 +13233,6 @@ impl BoringShell {
                 {
                     return self.spawn_custom_session_preset(&preset, None, folder, now_ms);
                 }
-                if is_valid_agent_kind(&default_id) {
-                    let dir = self.active_session_cwd().to_path_buf();
-                    return self.spawn_live_local_session_in_folder(dir, &default_id, None, folder);
-                }
             }
         }
         if self.live_workspace {
@@ -13934,34 +13959,24 @@ impl BoringShell {
                     && self.session_picker_preset_creator.is_none()
                     && self.live_workspace =>
                 {
-                    let slots = self.live_picker_slot_ids();
-                    let idx = self.session_picker_idx % slots.len().max(1);
-                    if let Some(slot) = slots.get(idx).cloned() {
-                        if let Some(pid) = slot.strip_prefix("custom-") {
-                            let target = if self.default_session_preset() == Some(pid) {
-                                None
-                            } else {
-                                Some(pid)
-                            };
-                            let _ = self.set_default_session_preset(target, now_ms);
-                            return format!(
-                                "chord:cmd+d->session_picker_default:{}",
-                                self.effective_default_session_preset()
-                            );
-                        } else if slot == "live-local-cwd" {
-                            let _ = self.set_default_session_preset(Some("shell"), now_ms);
-                            return "chord:cmd+d->session_picker_default:shell".to_owned();
-                        }
-                    }
-                    return "chord:cmd+d->session_picker_default:noop".to_owned();
+                    return self.toggle_selected_session_picker_default("chord:cmd+d", now_ms);
                 }
                 "enter" | "return" => {
-                    if self.is_session_picker_open() && self.session_picker_preset_creator.is_none()
+                    if self.is_session_picker_open()
+                        && self.session_picker_preset_creator.is_none()
+                        && self.live_workspace
                     {
+                        if has_shift {
+                            return self.toggle_selected_session_picker_default(
+                                "chord:cmd+shift+enter",
+                                now_ms,
+                            );
+                        }
                         if let Some(id) = self
-                            .custom_session_presets
-                            .get(self.session_picker_idx)
-                            .map(|p| p.id.clone())
+                            .selected_live_picker_slot()
+                            .as_deref()
+                            .and_then(|s| s.strip_prefix("custom-"))
+                            .map(str::to_owned)
                         {
                             return self.edit_session_preset(&id);
                         }
@@ -14078,31 +14093,6 @@ impl BoringShell {
                         return "key_tap:escape->clear_focus".to_owned();
                     }
                     return "key_tap:escape->close_overlays".to_owned();
-                }
-                "d" if self.is_session_picker_open()
-                    && self.session_picker_preset_creator.is_none()
-                    && self.live_workspace =>
-                {
-                    let slots = self.live_picker_slot_ids();
-                    let idx = self.session_picker_idx % slots.len().max(1);
-                    if let Some(slot) = slots.get(idx).cloned() {
-                        if let Some(pid) = slot.strip_prefix("custom-") {
-                            let target = if self.default_session_preset() == Some(pid) {
-                                None
-                            } else {
-                                Some(pid)
-                            };
-                            let _ = self.set_default_session_preset(target, now_ms);
-                            return format!(
-                                "chord:cmd+d->session_picker_default:{}",
-                                self.effective_default_session_preset()
-                            );
-                        } else if slot == "live-local-cwd" {
-                            let _ = self.set_default_session_preset(Some("shell"), now_ms);
-                            return "chord:cmd+d->session_picker_default:shell".to_owned();
-                        }
-                    }
-                    return "chord:cmd+d->session_picker_default:noop".to_owned();
                 }
                 "enter" | "return" => {
                     if let Some(action) = self.handle_menu_enter(false, has_shift, now_ms) {
@@ -15150,11 +15140,7 @@ impl BoringShell {
                 return Some(self.commit_session_preset_creator(now_ms));
             }
             let tpl_id = if self.live_workspace {
-                let slots = self.live_picker_slot_ids();
-                let idx = self.session_picker_idx % slots.len().max(1);
-                slots
-                    .get(idx)
-                    .cloned()
+                self.selected_live_picker_slot()
                     .unwrap_or_else(|| "live-local-cwd".to_owned())
             } else {
                 let idx = self.session_picker_idx % CORE_V2_SESSIONS.len();

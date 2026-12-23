@@ -1529,7 +1529,7 @@ mod tests {
     #[test]
     fn preset_icon_slugs_map_to_distinct_px_icons() {
         let mut seen = HashSet::new();
-        for (slug, _) in crate::session_presets::PRESET_ICON_SLUGS {
+        for slug in crate::session_presets::PRESET_ICON_SLUGS {
             let icon = PxIcon::from_preset_icon_slug(Some(slug));
             assert!(
                 seen.insert(icon),
