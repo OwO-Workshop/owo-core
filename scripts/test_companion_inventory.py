@@ -1,6 +1,19 @@
 """Exercise drift detection without checking out another repository."""
+import io
+import json
+import subprocess
+import sys
+import tempfile
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
+from unittest.mock import patch
 
+SCRIPTS_DIR = str(Path(__file__).resolve().parent)
+if SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, SCRIPTS_DIR)
+
+import check_companions
 from check_companions import compare, declarations
 
 
@@ -9,9 +22,31 @@ class CompanionAudit(unittest.TestCase):
         self.assertEqual(declarations("macros", 'CommandSpec(\n name: "macros.set_paused",'), ["macros.set_paused"])
         self.assertEqual(declarations("harness", 'ServiceToolDef { name: "owo_harness_info".to_string(),'), ["harness.info"])
 
+    def test_print_rust_declarations(self):
+        sample = '''
+fn cmd(name: &str) -> CommandSpec { CommandSpec { name: name.to_owned() } }
+pub fn print_ability_manifest() -> AbilityManifest {
+    let commands = vec![
+        cmd(
+            "print.list_printers",
+            "List printers",
+        ),
+        cmd("print.slice", "Slice model"),
+    ];
+    let _ = self.call_simple_cmd(args);
+}
+'''
+        self.assertEqual(declarations("print", sample), ["print.list_printers", "print.slice"])
+
     def test_changed_constructor_format_requires_review(self):
         with self.assertRaises(ValueError):
             declarations("speak", 'CommandSpec(name: "speak.status"), CommandSpec(name: variable)')
+        with self.assertRaises(ValueError):
+            declarations("print", 'fn cmd(n: &str) {}\ncmd("print.slice"), cmd(variable)')
+        with self.assertRaises(ValueError):
+            declarations("print", 'fn cmd(n: &str) {}\ncmd("other.slice")')
+        with self.assertRaises(ValueError):
+            declarations("print", 'fn cmd(n: &str) {}')
 
     def test_drift_in_either_direction_or_revision(self):
         snapshot = {"actions": ["speak.status"], "source": "rev"}
@@ -20,6 +55,44 @@ class CompanionAudit(unittest.TestCase):
         self.assertTrue(compare(snapshot, "rev", ["speak.status", "speak.new"]))
         self.assertTrue(compare(snapshot, "rev", []))
         self.assertTrue(compare(snapshot, "rev", ["speak.status"] * 2))
+
+    def test_cli_single_companion_flag_and_empty_args_rejection(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "owo-print-v2"
+            (repo / "src").mkdir(parents=True)
+            (repo / "src/service.rs").write_text(
+                'fn cmd(n: &str) {}\nfn m() { cmd("print.get_status"); }\n',
+                encoding="utf-8",
+            )
+            subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+            subprocess.run(["git", "-C", str(repo), "add", "src/service.rs"], check=True)
+            subprocess.run(
+                [
+                    "git", "-C", str(repo),
+                    "-c", "user.name=Test",
+                    "-c", "user.email=test@example.invalid",
+                    "-c", "commit.gpgsign=false",
+                    "commit", "-qm", "seed",
+                ],
+                check=True,
+            )
+            rev = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+            inv = root / "inventory.json"
+            inv.write_text(
+                json.dumps({"services": [{"service": "print", "source": rev, "actions": ["print.get_status"]}]}),
+                encoding="utf-8",
+            )
+            buf = io.StringIO()
+            with patch.object(check_companions, "INVENTORY", inv), redirect_stdout(buf):
+                check_companions.main(["--print", str(repo)])
+            self.assertIn(f"print {rev} 1 declared-only", buf.getvalue())
+
+            err = io.StringIO()
+            with redirect_stderr(err), self.assertRaises(SystemExit) as ctx:
+                check_companions.main([])
+            self.assertNotEqual(ctx.exception.code, 0)
+            self.assertIn("pass at least one companion repo flag", err.getvalue())
 
 
 if __name__ == "__main__":

@@ -235,6 +235,27 @@
         "harness.sync",
         "harness.ticket"
       ]
+    },
+    {
+      "service": "print",
+      "source": "aeb0509c8a72d9ba2f8cbf8a22badbfb5a47f1e5",
+      "human": "OwO Mux read-only Print view (camera and telemetry strip), CLI onboarding/doctor, and terminal/MCP printer control",
+      "observable": "Live print.status StateTable snapshot, OWOR SHM camera frames, model and profile catalogs, sliced .gcode.3mf archives, job state, temperatures, speed, and auxiliary peripherals",
+      "actions": [
+        "print.cancel_job",
+        "print.control_aux",
+        "print.get_camera_frame",
+        "print.get_status",
+        "print.list_models",
+        "print.list_printers",
+        "print.list_profiles",
+        "print.pause_job",
+        "print.resume_job",
+        "print.set_speed",
+        "print.set_temperatures",
+        "print.slice",
+        "print.start_job"
+      ]
     }
   ],
   "gaps": [
@@ -261,6 +282,12 @@
       "human": "Native setup, Monitor and local artifact opening",
       "status": "blocked",
       "reason": "The web panel is retired. Isolated sync and viewer fixtures leave real upgrades, desktop associations and other tool effects unverified."
+    },
+    {
+      "product": "print",
+      "human": "OwO Mux read-only Print view, physical Bambu Lab H2C LAN printer control, and live macOS Local Network TCC approval",
+      "status": "blocked",
+      "reason": "Offline conformance and loopback TLS fixtures exercise owod/owo/MCP registration, print.status StateTable, and OWOR SHM camera frames. Physical Bambu Lab H2C LAN MQTT/FTPS/RTSPS hardware, live macOS Sequoia Local Network TCC approval, and Pillar 5 physical-risk approval prompts remain unverified."
     },
     {
       "product": "owo-hardware",

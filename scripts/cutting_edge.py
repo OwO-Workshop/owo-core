@@ -13,14 +13,21 @@ import tempfile
 import time
 from pathlib import Path
 
-PRODUCTS = {'core': 'owod', 'speak': 'owo-speak', 'macros': 'owo-macrosd'}
-APPS = {'core': 'OwO Mux.app', 'speak': 'OwO Speak.app', 'macros': 'OwO Macros.app'}
+PRODUCTS = {'core': 'owod', 'speak': 'owo-speak', 'macros': 'owo-macrosd', 'print': 'owo-printd'}
+APPS = {'core': 'OwO Mux.app', 'speak': 'OwO Speak.app', 'macros': 'OwO Macros.app', 'print': 'OwO Print.app'}
 CORE_APPS = ('OwO Mux.app', 'OwO Buddy.app')
 BINARY_APPS = {
     'owo-mux': 'OwO Mux.app',
     'owo-buddy-app': 'OwO Buddy.app',
     'owo-speak': 'OwO Speak.app',
     'owo-macrosd': 'OwO Macros.app',
+    'owo-printd': 'OwO Print.app',
+}
+PRODUCT_REPOS = {
+    'core': 'OwO-Workshop/owo-core.git',
+    'speak': 'OwO-Workshop/owo-speak.git',
+    'macros': 'OwO-Workshop/owo-macros.git',
+    'print': 'OwO-Workshop/owo-print-v2.git',
 }
 GUI_BINARIES = frozenset(BINARY_APPS.keys())
 BIN_DIR_BINARIES = frozenset({'owo', 'owod'})
@@ -84,7 +91,8 @@ def query(*args, cwd=None, timeout=30):
 
 
 def remote(product):
-    return f'https://github.com/OwO-Workshop/owo-{product}.git'
+    repo = PRODUCT_REPOS.get(product, f'OwO-Workshop/owo-{product}.git')
+    return f'https://github.com/{repo}'
 
 
 def head(product):
@@ -451,6 +459,16 @@ def stage(product, source, destination):
 
     app = staged_apps_dir / APPS[product]
     binary = PRODUCTS[product]
+    if product == 'print':
+        run('cargo', 'build', '--locked', '--release', '--bin', binary)
+        if not os.access(source / 'target/release' / binary, os.X_OK):
+            raise RuntimeError('missing print executable')
+        run('bash', 'scripts/package-app.sh', '--sign', '--bundle-version', bundle_version,
+            '--binary', source / 'target/release' / binary, '--out', staged_apps_dir)
+        run('codesign', '--verify', '--deep', '--strict', app)
+        (destination / binary).unlink(missing_ok=True)
+        (destination / 'libexec' / binary).unlink(missing_ok=True)
+        return
     targets = [binary] + (['owo-core-xpc'] if product == 'speak' else [])
     for name in targets:
         run('swift', 'build', '-c', 'release', '--product', name)
@@ -478,6 +496,7 @@ LAUNCHD_LABELS = {
     'owo-hw-broker': 'dev.owo.hw-broker',
     'owo-buddyd': 'dev.owo.buddyd',
     'owo-ptyd': 'dev.owo.ptyd',
+    'owo-printd': 'dev.owo.printd',
 }
 
 
@@ -896,7 +915,7 @@ def restart(product, old, new, swapped_apps=None):
     if 'owo-buddy-app' in active and 'buddy' in online:
         required.add('buddy')
     if 'owod' in active:
-        required.update(online & {'speak', 'macros', 'ptyd'})
+        required.update(online & {'speak', 'macros', 'print', 'ptyd'})
 
     # Probe with `new`'s `owo` binary first so first-time upgrades from pre-#383 still verify
     # `(hub_pid, hub_epoch)` continuity.
@@ -968,7 +987,7 @@ def restart(product, old, new, swapped_apps=None):
             if 'owod' not in managed:
                 _, _, relative, flags = active['owod']
                 started.append(start(_resolve_target_exe(new, 'owod', relative, swapped_apps), flags))
-            ready(new, online & {'ptyd', 'speak', 'macros'} - ({'ptyd'} if 'owo-ptyd' in active else set()),
+            ready(new, online & {'ptyd', 'speak', 'macros', 'print'} - ({'ptyd'} if 'owo-ptyd' in active else set()),
                   previous_hub_identity=pre_hub_identity)
 
         # Start non-GUI daemons before GUI apps so buddy is registered before OwO Buddy.app opens.
@@ -1045,7 +1064,7 @@ def prune(root):
         if meta is not None and meta.get('source') == 'cutting-edge':
             owned.append(directory)
             continue
-        match = re.fullmatch(r'edge-(core|speak|macros)-([0-9a-f]{12})-[a-z0-9_]{8}', directory.name)
+        match = re.fullmatch(r'edge-(core|speak|macros|print)-([0-9a-f]{12})-[a-z0-9_]{8}', directory.name)
         if match:
             receipt = directory / ('.cutting-edge-' + match[1])
             if receipt.is_file() and re.fullmatch(match[2] + r'[a-f0-9]{28}', receipt.read_text().strip()):

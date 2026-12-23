@@ -12,17 +12,24 @@ SOURCES = {
     "speak": "Sources/OwoSpeakCore/SpeakController.swift",
     "macros": "Sources/OwoMacros/Core/MacroDispatcher.swift",
     "harness": "tools/mcp/src/tools.rs",
+    "print": "src/service.rs",
 }
 INVENTORY = Path(__file__).resolve().parents[1] / "spec/control-parity/inventory.json"
 
 
 def declarations(service, text):
-    harness = service == "harness"
-    constructor = r"\bServiceToolDef\s*\{" if harness else r"\bCommandSpec\s*\("
-    prefix = "owo_harness_" if harness else service + "."
-    pattern = constructor + r'\s*name:\s*"' + re.escape(prefix) + r'([a-z0-9_]+)"'
-    verbs = re.findall(pattern, text)
-    if not verbs or len(verbs) != len(re.findall(constructor, text)):
+    if service == "print":
+        body = re.sub(r"\bfn\s+cmd\s*\(", "", text)
+        constructor = r"\bcmd\s*\("
+        pattern = constructor + r'\s*"print\.([a-z0-9_]+)"'
+    else:
+        harness = service == "harness"
+        constructor = r"\bServiceToolDef\s*\{" if harness else r"\bCommandSpec\s*\("
+        prefix = "owo_harness_" if harness else service + "."
+        pattern = constructor + r'\s*name:\s*"' + re.escape(prefix) + r'([a-z0-9_]+)"'
+        body = text
+    verbs = re.findall(pattern, body)
+    if not verbs or len(verbs) != len(re.findall(constructor, body)):
         raise ValueError(f"{service}: inspect changed command declarations in {SOURCES[service]}")
     return [service + "." + verb for verb in verbs]
 
@@ -42,15 +49,21 @@ def git(repo, *args):
     return subprocess.check_output(["git", "-C", repo, *args], text=True)
 
 
-def main():
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     for service in SOURCES:
-        parser.add_argument("--" + service, required=True, type=Path)
-    args = parser.parse_args()
+        parser.add_argument("--" + service, type=Path)
+    args = parser.parse_args(argv)
+    selected = [
+        (service, path, getattr(args, service))
+        for service, path in SOURCES.items()
+        if getattr(args, service) is not None
+    ]
+    if not selected:
+        parser.error("pass at least one companion repo flag: " + ", ".join("--" + s for s in SOURCES))
     services = json.loads(INVENTORY.read_text())["services"]
     failed = False
-    for service, path in SOURCES.items():
-        repo = getattr(args, service)
+    for service, path, repo in selected:
         snapshot, = (entry for entry in services if entry["service"] == service)
         revision = git(repo, "rev-parse", "--verify", "HEAD").strip()
         actions = declarations(service, git(repo, "show", f"{revision}:{path}"))

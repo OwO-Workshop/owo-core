@@ -4,11 +4,16 @@ import os
 import shutil
 import signal
 import subprocess
+import sys
 import tempfile
 import threading
 import unittest
 from pathlib import Path
 from unittest.mock import MagicMock, call, patch
+
+SCRIPTS_DIR = str(Path(__file__).resolve().parent)
+if SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, SCRIPTS_DIR)
 
 import cutting_edge as edge
 
@@ -1012,6 +1017,97 @@ class Activation(unittest.TestCase):
             self.assertEqual(len(verify_cmds), 1)
             self.assertTrue(verify_cmds[0][-1].endswith(f'{edge.STAGED_APPS_DIRNAME}/OwO Macros.app'))
             self.assertFalse((dest / 'libexec/owo-macrosd').exists())
+
+    def test_print_product_registration_and_remote(self):
+        self.assertEqual(edge.PRODUCTS['print'], 'owo-printd')
+        self.assertEqual(edge.APPS['print'], 'OwO Print.app')
+        self.assertEqual(edge.BINARY_APPS['owo-printd'], 'OwO Print.app')
+        self.assertEqual(edge.PRODUCT_REPOS['print'], 'OwO-Workshop/owo-print-v2.git')
+        self.assertEqual(edge.remote('print'), 'https://github.com/OwO-Workshop/owo-print-v2.git')
+        self.assertEqual(edge.remote('core'), 'https://github.com/OwO-Workshop/owo-core.git')
+        self.assertEqual(edge.LAUNCHD_LABELS['owo-printd'], 'dev.owo.printd')
+
+    def test_stage_print_builds_rust_binary_packages_and_verifies_without_resigning(self):
+        with tempfile.TemporaryDirectory(dir=self.root) as tmp:
+            source = Path(tmp) / 'source'
+            release_bins = source / 'target/release'
+            release_bins.mkdir(parents=True)
+            printd = release_bins / 'owo-printd'
+            printd.write_text('bin-printd')
+            printd.chmod(0o755)
+
+            dest = self.root / 'staged-print'
+            dest.mkdir()
+            (dest / 'owo-printd').write_text('stale-root')
+            (dest / 'libexec').mkdir()
+            (dest / 'libexec/owo-printd').write_text('stale-libexec')
+
+            commands = []
+
+            def fake_run(args, **kwargs):
+                commands.append(tuple(str(a) for a in args))
+                return MagicMock(returncode=0)
+
+            with patch.object(edge.subprocess, 'run', side_effect=fake_run):
+                edge.stage('print', source, dest)
+
+            self.assertEqual(commands[0], ('cargo', 'build', '--locked', '--release', '--bin', 'owo-printd'))
+            self.assertFalse(any(c[0] == 'swift' for c in commands))
+            pkg_cmds = [c for c in commands if len(c) > 1 and c[1] == 'scripts/package-app.sh']
+            self.assertEqual(len(pkg_cmds), 1)
+            self.assertIn('--sign', pkg_cmds[0])
+            self.assertIn('--bundle-version', pkg_cmds[0])
+            self.assertIn(str(printd), pkg_cmds[0])
+            self.assertEqual(pkg_cmds[0][-1], str(dest / edge.STAGED_APPS_DIRNAME))
+            self.assertFalse(any(c[:2] == ('codesign', '--force') for c in commands))
+            verify_cmds = [c for c in commands if c[:4] == ('codesign', '--verify', '--deep', '--strict')]
+            self.assertEqual(len(verify_cmds), 1)
+            self.assertTrue(verify_cmds[0][-1].endswith(f'{edge.STAGED_APPS_DIRNAME}/OwO Print.app'))
+            self.assertFalse((dest / 'owo-printd').exists())
+            self.assertFalse((dest / 'libexec/owo-printd').exists())
+
+            printd.unlink()
+            with patch.object(edge.subprocess, 'run', side_effect=fake_run):
+                with self.assertRaisesRegex(RuntimeError, 'missing print executable'):
+                    edge.stage('print', source, dest)
+
+    def test_running_tracks_print_app_bundle_and_restart_kickstarts_launchd(self):
+        apps_dir = self.home / 'Applications'
+        _, print_exe = self._make_app_bundle(apps_dir, 'OwO Print.app', 'owo-printd')
+        uid = os.getuid()
+
+        def fake_ps(*args, **kwargs):
+            if '-o' in args and 'pid=,comm=' in args:
+                return f'410 {print_exe}\n'
+            if '-p' in args and '410' in args:
+                return f'{print_exe} --socket {self.home}/global/run/owod.sock'
+            raise AssertionError(f'unexpected query: {args}')
+
+        with patch.dict(os.environ, {'OWO_HOME': str(self.home), 'OWO_CTL_SOCK': ''}), \
+                patch.object(edge, 'query', side_effect=fake_ps):
+            found = edge.running(self.root, {'owo-printd': 'print'}, app_dirs=(apps_dir,))
+        self.assertEqual(found['owo-printd'][0], 410)
+        self.assertEqual(found['owo-printd'][2], str(print_exe))
+
+        def fake_launchctl_print(cmd, **kwargs):
+            if cmd[2].endswith('/dev.owo.printd'):
+                return MagicMock(returncode=0, stdout=f'\tprogram = {print_exe}\n\tpid = 410\n')
+            return MagicMock(returncode=113, stdout='')
+
+        with patch.dict(os.environ, {'OWO_LAUNCHCTL': '', 'OWO_APP_LAUNCH': ''}), \
+                patch.object(edge, 'running', return_value=found), \
+                patch.object(edge.subprocess, 'run', side_effect=fake_launchctl_print), \
+                patch.object(edge, 'query') as query_mock, \
+                patch.object(edge, 'stop') as stop_mock, \
+                patch.object(edge, 'start') as start_mock, \
+                patch.object(edge, 'ready') as ready_mock:
+            edge.restart('print', self.old, self.new)
+
+        self.assertEqual(self.current.resolve(), self.new)
+        stop_mock.assert_not_called()
+        start_mock.assert_not_called()
+        query_mock.assert_called_once_with('launchctl', 'kickstart', '-k', f'gui/{uid}/dev.owo.printd')
+        ready_mock.assert_called_once_with(self.new, {'print'})
 
     def test_chronological_release_ids_release_json_and_prune(self):
         releases = []
