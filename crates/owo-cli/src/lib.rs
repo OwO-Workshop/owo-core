@@ -970,87 +970,34 @@ enum ParsedServiceCmd {
 }
 
 fn parse_service_cmd(action: &str, args: &[String]) -> Result<ParsedServiceCmd, RpcError> {
-    let args = expand_eq_flags(args);
-    match action {
-        "list" => {
-            let mut include_stopped = true;
-            let mut idx = 0usize;
-            while let Some(arg) = args.get(idx) {
-                match arg.as_str() {
-                    "--running-only" => {
-                        include_stopped = false;
-                        idx += 1;
-                    }
-                    "--include-stopped" => match args.get(idx + 1).map(String::as_str) {
-                        Some("true") => {
-                            include_stopped = true;
-                            idx += 2;
-                        }
-                        Some("false") => {
-                            include_stopped = false;
-                            idx += 2;
-                        }
-                        Some(other) if !other.starts_with("--") => {
-                            return Err(RpcError::InvalidArgument(format!(
-                                "invalid --include-stopped value '{other}' (expected true or false)"
-                            )));
-                        }
-                        _ => {
-                            include_stopped = true;
-                            idx += 1;
-                        }
-                    },
-                    other => {
-                        return Err(RpcError::InvalidArgument(format!(
-                            "unexpected argument '{other}' for 'owo service list' (expected --running-only or --include-stopped <true|false>)"
-                        )));
-                    }
-                }
-            }
-            Ok(ParsedServiceCmd::List { include_stopped })
-        }
-        "start" => {
-            let mut service_id: Option<String> = None;
-            let mut idx = 0usize;
-            while let Some(arg) = args.get(idx) {
-                if arg == "--service-id" {
-                    let Some(val) = args.get(idx + 1) else {
-                        return Err(RpcError::InvalidArgument(
-                            "--service-id requires a component service_id".to_owned(),
-                        ));
-                    };
-                    if service_id.is_some() {
-                        return Err(RpcError::InvalidArgument(
-                            "service_id specified more than once".to_owned(),
-                        ));
-                    }
-                    service_id = Some(val.clone());
-                    idx += 2;
-                } else if !arg.starts_with('-') && service_id.is_none() {
-                    service_id = Some(arg.clone());
-                    idx += 1;
-                } else {
-                    return Err(RpcError::InvalidArgument(format!(
-                        "unexpected argument '{arg}' for 'owo service start <service_id>'"
-                    )));
-                }
-            }
-            let Some(service_id) = service_id else {
-                return Err(RpcError::InvalidArgument(
-                    "usage: owo service start <service_id>".to_owned(),
-                ));
-            };
-            if !is_valid_service_id(&service_id) {
+    let borrowed: Vec<&str> = args.iter().map(String::as_str).collect();
+    match (action, borrowed.as_slice()) {
+        ("list", []) => Ok(ParsedServiceCmd::List {
+            include_stopped: true,
+        }),
+        ("list", ["--running-only"]) => Ok(ParsedServiceCmd::List {
+            include_stopped: false,
+        }),
+        ("list", _) => Err(RpcError::InvalidArgument(
+            "usage: owo service list [--running-only]".to_owned(),
+        )),
+        ("start", [service_id]) if !service_id.starts_with('-') => {
+            if !is_valid_service_id(service_id) {
                 return Err(RpcError::InvalidArgument(format!(
                     "invalid service_id '{service_id}' (expected lowercase letters, digits, or '-')"
                 )));
             }
-            Ok(ParsedServiceCmd::Start { service_id })
+            Ok(ParsedServiceCmd::Start {
+                service_id: (*service_id).to_owned(),
+            })
         }
-        "" => Err(RpcError::InvalidArgument(
+        ("start", _) => Err(RpcError::InvalidArgument(
+            "usage: owo service start <service_id>".to_owned(),
+        )),
+        ("", _) => Err(RpcError::InvalidArgument(
             "usage: owo service <list [--running-only] | start <service_id>>".to_owned(),
         )),
-        other => Err(RpcError::InvalidArgument(format!(
+        (other, _) => Err(RpcError::InvalidArgument(format!(
             "unknown service subcommand '{other}' (expected list or start)"
         ))),
     }

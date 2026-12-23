@@ -362,6 +362,7 @@ const CASES: &[Case] = &[
     ("mux.screensaver_start", screensaver::start),
     ("mux.screensaver_stop", screensaver::stop),
     ("mux.screensaver_status", screensaver::status),
+    ("buddy.ask", components_and_tiles::buddy_ask_parity),
     ("buddy.care", buddy_care::replay),
     ("buddy.prop_event", buddy_care::prop_event_replay),
     ("hw.inject", hw_inject_k1_parity),

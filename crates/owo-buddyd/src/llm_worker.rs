@@ -1616,6 +1616,7 @@ mod tests {
         let (reply, pose, quip, action) = crate::brain::parse_and_validate_ask_json(
             &warm_raw,
             &ask_req.available_biomes,
+            ask_req.workspace_context.as_ref(),
             "fallback",
         )?;
         println!(

@@ -2177,12 +2177,20 @@ fn owo_service_cli_and_mcp_route_component_list_and_start_with_plugin_gating() -
                             .get("include_stopped")
                             .and_then(Value::as_bool)
                             .unwrap_or(true);
-                        let mut components = vec![json!({
-                            "service_id": "speak",
-                            "display_name": "OwO Speak",
-                            "state": "stopped",
-                            "cold_start_supported": true
-                        })];
+                        let mut components = vec![
+                            json!({
+                                "service_id": "speak",
+                                "display_name": "OwO Speak",
+                                "state": "stopped",
+                                "cold_start_supported": true
+                            }),
+                            json!({
+                                "service_id": "synth",
+                                "display_name": "Third Party Synth",
+                                "state": "stopped",
+                                "cold_start_supported": true
+                            }),
+                        ];
                         if !include_stopped {
                             components.clear();
                         }
@@ -2266,10 +2274,11 @@ fn owo_service_cli_and_mcp_route_component_list_and_start_with_plugin_gating() -
         .collect::<Result<_, _>>()?;
     assert_eq!(replies.len(), 3);
     assert_eq!(replies[0]["result"]["isError"], json!(false));
-    assert_eq!(
-        replies[0]["result"]["structuredContent"]["components"][0]["service_id"],
-        json!("speak")
-    );
+    let mcp_comps = replies[0]["result"]["structuredContent"]["components"]
+        .as_array()
+        .ok_or("missing MCP components array")?;
+    assert_eq!(mcp_comps.len(), 1);
+    assert_eq!(mcp_comps[0]["service_id"], json!("speak"));
     assert_eq!(replies[1]["result"]["isError"], json!(false));
     assert_eq!(
         replies[1]["result"]["structuredContent"]["service_id"],

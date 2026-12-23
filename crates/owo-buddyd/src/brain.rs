@@ -10,10 +10,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::time::Instant;
 
-use owo_ctl::is_valid_service_id;
+use owo_ctl::helper::matches_component_query;
+pub use owo_ctl::helper::WorkspaceAction;
 use owo_ctl::session_presets::{
-    is_builtin_preset_id, is_valid_preset_icon, MAX_PRESET_ARGS, MAX_PRESET_ID_LEN,
-    MAX_PRESET_NAME_LEN, MAX_PRESET_SETUP_COMMANDS, MAX_SETUP_CMD_LEN,
+    contains_disallowed_control_chars, is_valid_custom_preset_id, is_valid_preset_icon,
+    MAX_PRESET_ARGS, MAX_PRESET_NAME_LEN, MAX_PRESET_SETUP_COMMANDS, MAX_SETUP_CMD_LEN,
 };
 use owo_packs::BuddyQuips;
 use serde::{Deserialize, Serialize};
@@ -145,37 +146,6 @@ pub struct BuddyReaction {
     pub audio_cue: Option<String>,
     pub xp_delta: u64,
     pub happiness_delta: i32,
-}
-
-/// Safe workspace intent action returned by `buddy.ask` (tagged JSON).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum WorkspaceAction {
-    SetBiome { biome: String },
-    SetMode { mode: String },
-    SelectBuddy { buddy_id: String },
-    Care { action: String },
-    OpenSettings,
-    ShowTickets,
-    ShowArtifacts,
-    NewSession,
-    LaunchComponent { service_id: String },
-    UpsertTile {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        id: Option<String>,
-        name: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        command: Option<String>,
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        args: Vec<String>,
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        setup_commands: Vec<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        icon: Option<String>,
-        #[serde(default)]
-        set_as_default: bool,
-    },
-    SetDefaultTile { tile_id: String },
 }
 
 /// Structured output returned by `buddy.ask`.
@@ -460,19 +430,19 @@ impl CodeBrain {
 
         // 0b. Create or edit a custom session tile (name, script/command, icon, default).
         if let Some(action) = match_upsert_tile_intent(prompt, &lower, &words, workspace_context) {
-            let reply = match &action {
-                WorkspaceAction::UpsertTile {
-                    name,
-                    set_as_default,
-                    ..
-                } => {
-                    if *set_as_default {
-                        format!("{buddy_name}: Saving tile '{name}' and setting it as default!")
-                    } else {
-                        format!("{buddy_name}: Saving tile '{name}'!")
-                    }
+            let reply = if let WorkspaceAction::UpsertTile {
+                ref name,
+                set_as_default,
+                ..
+            } = action
+            {
+                if set_as_default {
+                    format!("{buddy_name}: Saving tile '{name}' and setting it as default!")
+                } else {
+                    format!("{buddy_name}: Saving tile '{name}'!")
                 }
-                _ => format!("{buddy_name}: Updating your tile!"),
+            } else {
+                String::new()
             };
             let quip = react_quip.unwrap_or_else(|| "tile saved!".to_owned());
             return BuddyAskResult {
@@ -810,7 +780,7 @@ impl LocalLlmBrain {
             .as_ref()
             .and_then(|q| pick_sanitized_quip(&q.react, seed))
             .unwrap_or_else(|| "on it!".to_owned());
-        let (reply, pose, quip, action) = parse_and_validate_ask_json_with_context(
+        let (reply, pose, quip, action) = parse_and_validate_ask_json(
             &resp.raw_text,
             &ctx.available_biomes,
             workspace_context,
@@ -1119,18 +1089,9 @@ pub fn pick_sanitized_quip(pool: &[String], seed: u64) -> Option<String> {
     None
 }
 
-/// Fail-closed parser & validator for structured JSON emitted by `LocalLlm` during `buddy.ask`.
-pub fn parse_and_validate_ask_json(
-    raw: &str,
-    available_biomes: &[String],
-    fallback_quip: &str,
-) -> Result<(String, String, String, Option<WorkspaceAction>), String> {
-    parse_and_validate_ask_json_with_context(raw, available_biomes, None, fallback_quip)
-}
-
 /// Fail-closed parser & validator for structured JSON emitted by `LocalLlm` during `buddy.ask`,
-/// enforcing allowlists from `workspace_context` (`components`, `tiles`) when provided.
-pub fn parse_and_validate_ask_json_with_context(
+/// enforcing allowlists from `available_biomes` and optional `workspace_context` (`components`, `tiles`).
+pub fn parse_and_validate_ask_json(
     raw: &str,
     available_biomes: &[String],
     workspace_context: Option<&Value>,
@@ -1171,27 +1132,16 @@ pub fn parse_and_validate_ask_json_with_context(
         None | Some(Value::Null) => None,
         Some(action_val) => serde_json::from_value::<WorkspaceAction>(action_val.clone())
             .ok()
-            .and_then(|act| {
-                validate_workspace_action_with_context(act, available_biomes, workspace_context)
-            }),
+            .and_then(|act| validate_workspace_action(act, available_biomes, workspace_context)),
     };
 
     Ok((reply, pose, quip, action))
 }
 
-/// Validates a parsed [`WorkspaceAction`] fail-closed against OwO allowlists.
-#[must_use]
-pub fn validate_workspace_action(
-    action: WorkspaceAction,
-    available_biomes: &[String],
-) -> Option<WorkspaceAction> {
-    validate_workspace_action_with_context(action, available_biomes, None)
-}
-
 /// Validates a parsed [`WorkspaceAction`] fail-closed against OwO allowlists and optional
 /// `workspace_context` (`components` and `tiles`).
 #[must_use]
-pub fn validate_workspace_action_with_context(
+pub fn validate_workspace_action(
     action: WorkspaceAction,
     available_biomes: &[String],
     workspace_context: Option<&Value>,
@@ -1226,14 +1176,17 @@ pub fn validate_workspace_action_with_context(
                 return None;
             }
             if let Some(components) = extract_context_components(workspace_context) {
-                let matched = resolve_component_in_list(&norm, &components)?;
+                let matched = components
+                    .into_iter()
+                    .find(|c| matches_component_query(&norm, &c.service_id, &c.display_name))?;
                 return Some(WorkspaceAction::LaunchComponent {
                     service_id: matched.service_id,
                 });
             }
-            let normalized = normalize_fallback_component_id(&norm);
-            is_valid_service_id(&normalized).then_some(WorkspaceAction::LaunchComponent {
-                service_id: normalized,
+            // Fail closed when workspace_context omits `components`: allow only known first-party apps.
+            let known = resolve_fallback_first_party_app(&norm)?;
+            Some(WorkspaceAction::LaunchComponent {
+                service_id: known.to_owned(),
             })
         }
         WorkspaceAction::UpsertTile {
@@ -1248,7 +1201,7 @@ pub fn validate_workspace_action_with_context(
             let clean_name = name.trim().to_owned();
             if clean_name.is_empty()
                 || clean_name.len() > MAX_PRESET_NAME_LEN
-                || contains_disallowed_control(&clean_name)
+                || contains_disallowed_control_chars(&clean_name)
             {
                 return None;
             }
@@ -1258,7 +1211,7 @@ pub fn validate_workspace_action_with_context(
                     let norm = raw.trim().to_ascii_lowercase();
                     if norm.is_empty() {
                         None
-                    } else if is_valid_tile_id(&norm) {
+                    } else if is_valid_custom_preset_id(&norm) {
                         Some(norm)
                     } else {
                         return None;
@@ -1272,7 +1225,7 @@ pub fn validate_workspace_action_with_context(
                     if trimmed.is_empty() {
                         None
                     } else if trimmed.len() > MAX_SETUP_CMD_LEN
-                        || contains_disallowed_control(&trimmed)
+                        || contains_disallowed_control_chars(&trimmed)
                     {
                         return None;
                     } else {
@@ -1285,7 +1238,7 @@ pub fn validate_workspace_action_with_context(
             }
             let mut clean_args = Vec::with_capacity(args.len());
             for arg in args {
-                if arg.len() > MAX_SETUP_CMD_LEN || contains_disallowed_control(&arg) {
+                if arg.len() > MAX_SETUP_CMD_LEN || contains_disallowed_control_chars(&arg) {
                     return None;
                 }
                 clean_args.push(arg);
@@ -1296,7 +1249,7 @@ pub fn validate_workspace_action_with_context(
                 if trimmed.is_empty() {
                     continue;
                 }
-                if trimmed.len() > MAX_SETUP_CMD_LEN || contains_disallowed_control(trimmed) {
+                if trimmed.len() > MAX_SETUP_CMD_LEN || contains_disallowed_control_chars(trimmed) {
                     return None;
                 }
                 clean_setup.push(trimmed.to_owned());
@@ -1318,10 +1271,10 @@ pub fn validate_workspace_action_with_context(
                 }
             };
             if clean_command.is_none()
+                && clean_args.is_empty()
                 && clean_setup.is_empty()
                 && clean_icon.is_none()
                 && !set_as_default
-                && clean_id.is_none()
             {
                 return None;
             }
@@ -1353,7 +1306,8 @@ pub fn validate_workspace_action_with_context(
                     tile_id: found.id.clone(),
                 });
             }
-            is_valid_tile_id(&norm).then_some(WorkspaceAction::SetDefaultTile { tile_id: norm })
+            is_valid_custom_preset_id(&norm)
+                .then_some(WorkspaceAction::SetDefaultTile { tile_id: norm })
         }
         other @ (WorkspaceAction::OpenSettings
         | WorkspaceAction::ShowTickets
@@ -1380,7 +1334,7 @@ fn extract_context_components(workspace_context: Option<&Value>) -> Option<Vec<C
     for item in arr {
         if let Some(s) = item.as_str() {
             let sid = s.trim().to_ascii_lowercase();
-            if is_valid_service_id(&sid) {
+            if owo_ctl::is_valid_service_id(&sid) {
                 out.push(ContextComponent {
                     display_name: sid.clone(),
                     service_id: sid,
@@ -1391,7 +1345,7 @@ fn extract_context_components(workspace_context: Option<&Value>) -> Option<Vec<C
                 .get("service_id")
                 .and_then(Value::as_str)
                 .map(|s| s.trim().to_ascii_lowercase())
-                .filter(|s| is_valid_service_id(s))
+                .filter(|s| owo_ctl::is_valid_service_id(s))
             else {
                 continue;
             };
@@ -1449,88 +1403,60 @@ fn extract_context_tiles(workspace_context: Option<&Value>) -> Option<Vec<Contex
     Some(out)
 }
 
-fn normalize_fallback_component_id(raw: &str) -> String {
+fn resolve_fallback_first_party_app(raw: &str) -> Option<&'static str> {
     let norm = raw.trim().to_ascii_lowercase();
-    if let Some(stripped) = norm.strip_prefix("owo-") {
-        if matches!(
-            stripped,
-            "speak" | "macros" | "print" | "frame" | "hw" | "hardware" | "harness"
-        ) {
-            return if stripped == "hardware" {
-                "hw".to_owned()
-            } else {
-                stripped.to_owned()
-            };
-        }
-    }
-    norm
-}
-
-fn resolve_component_in_list(
-    raw_query: &str,
-    components: &[ContextComponent],
-) -> Option<ContextComponent> {
-    let query = raw_query.trim().to_ascii_lowercase();
-    if query.is_empty() {
-        return None;
-    }
-    let stripped = query
+    let stripped = norm
         .strip_prefix("owo-")
-        .or_else(|| query.strip_prefix("owo "))
-        .unwrap_or(&query)
+        .or_else(|| norm.strip_prefix("owo "))
+        .unwrap_or(&norm)
         .trim();
-    for comp in components {
-        let sid = comp.service_id.to_ascii_lowercase();
-        let dname = comp.display_name.to_ascii_lowercase();
-        let dname_slug = dname.replace(' ', "-");
-        if query == sid
-            || stripped == sid
-            || query == format!("owo-{sid}")
-            || query == format!("owo {sid}")
-            || query == dname
-            || query == dname_slug
-            || (!stripped.is_empty() && (stripped == dname || stripped == dname_slug))
-        {
-            return Some(comp.clone());
-        }
+    match stripped {
+        "speak" => Some("speak"),
+        "macros" => Some("macros"),
+        "print" => Some("print"),
+        "frame" => Some("frame"),
+        "hw" | "hardware" => Some("hw"),
+        "harness" => Some("harness"),
+        _ => None,
     }
-    None
 }
 
-fn contains_disallowed_control(s: &str) -> bool {
-    s.chars()
-        .any(|c| c == '\0' || c == '\n' || c == '\r' || (c.is_control() && c != '\t'))
+fn split_ascii_words(raw: &str) -> Vec<String> {
+    raw.to_ascii_lowercase()
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_')
+        .filter(|w| !w.is_empty())
+        .map(str::to_owned)
+        .collect()
 }
 
-fn is_valid_tile_id(id: &str) -> bool {
-    !id.is_empty()
-        && id.len() <= MAX_PRESET_ID_LEN
-        && id
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_'))
-        && !is_builtin_preset_id(id)
-        && id != "default"
+fn words_contain_phrase(words: &[&str], phrase: &str) -> bool {
+    let needle = split_ascii_words(phrase);
+    if needle.is_empty() || needle.len() > words.len() {
+        return false;
+    }
+    words
+        .windows(needle.len())
+        .any(|win| win.iter().zip(needle.iter()).all(|(w, n)| *w == n.as_str()))
 }
 
 fn match_launch_component_intent(
-    lower: &str,
+    _lower: &str,
     words: &[&str],
     workspace_context: Option<&Value>,
 ) -> Option<(String, String)> {
-    let has_launch_verb = words.iter().any(|w| {
-        matches!(
-            *w,
-            "launch" | "start" | "open" | "run" | "boot" | "spin" | "activate"
-        )
-    });
-    if !has_launch_verb {
+    let has_strong_launch_verb = words
+        .iter()
+        .any(|w| matches!(*w, "launch" | "start" | "run" | "boot" | "spin" | "activate"));
+    let has_open_verb = words.contains(&"open");
+    if !has_strong_launch_verb && !has_open_verb {
         return None;
     }
-    // Never hijack core UI or session-creation prompts as component launches.
+    // Never hijack core UI or session/tile creation prompts as component launches.
     if words.iter().any(|w| {
         matches!(
             *w,
-            "tile" | "preset" | "session" | "terminal" | "settings" | "tickets" | "artifacts"
+            "tile" | "tiles" | "preset" | "presets" | "session" | "terminal" | "settings"
+                | "tickets" | "artifacts"
         )
     }) {
         return None;
@@ -1539,14 +1465,15 @@ fn match_launch_component_intent(
     if let Some(components) = extract_context_components(workspace_context) {
         for comp in &components {
             let sid = comp.service_id.to_ascii_lowercase();
-            let dname = comp.display_name.to_ascii_lowercase();
             let owo_prefixed = format!("owo-{sid}");
             let owo_spaced = format!("owo {sid}");
-            if words.contains(&sid.as_str())
-                || words.contains(&owo_prefixed.as_str())
-                || lower.contains(&owo_spaced)
-                || (!dname.is_empty() && lower.contains(&dname))
-            {
+            let dname_words = split_ascii_words(&comp.display_name);
+            let explicit_brand_match = words.contains(&owo_prefixed.as_str())
+                || words_contain_phrase(words, &owo_spaced)
+                || (dname_words.len() >= 2 && words_contain_phrase(words, &comp.display_name));
+            let short_match = words.contains(&sid.as_str())
+                || (!comp.display_name.is_empty() && words_contain_phrase(words, &comp.display_name));
+            if explicit_brand_match || (has_strong_launch_verb && short_match) {
                 return Some((comp.service_id.clone(), comp.display_name.clone()));
             }
         }
@@ -1564,8 +1491,8 @@ fn match_launch_component_intent(
         let owo_prefixed = format!("owo-{sid}");
         let owo_spaced = format!("owo {sid}");
         if words.contains(&owo_prefixed.as_str())
-            || lower.contains(&owo_spaced)
-            || (words.contains(&sid) && words.iter().any(|w| matches!(*w, "launch" | "start" | "run")))
+            || words_contain_phrase(words, &owo_spaced)
+            || (has_strong_launch_verb && words.contains(&sid))
         {
             return Some((sid.to_owned(), label.to_owned()));
         }
@@ -1594,9 +1521,16 @@ fn normalize_icon_synonym(raw: &str) -> Option<String> {
     Some(mapped.to_owned())
 }
 
-fn tokenize_preserving_quotes(raw: &str) -> Vec<String> {
+#[derive(Debug, Clone)]
+struct ParsedToken {
+    text: String,
+    quoted: bool,
+}
+
+fn tokenize_preserving_quotes(raw: &str) -> Vec<ParsedToken> {
     let mut tokens = Vec::new();
     let mut current = String::new();
+    let mut current_quoted = false;
     let mut quote: Option<char> = None;
     for ch in raw.chars() {
         if let Some(q) = quote {
@@ -1609,22 +1543,47 @@ fn tokenize_preserving_quotes(raw: &str) -> Vec<String> {
         }
         if ch == '\'' || ch == '"' {
             quote = Some(ch);
+            current_quoted = true;
         } else if ch.is_whitespace() || ch == ',' {
             if !current.is_empty() {
-                tokens.push(std::mem::take(&mut current));
+                tokens.push(ParsedToken {
+                    text: std::mem::take(&mut current),
+                    quoted: current_quoted,
+                });
+                current_quoted = false;
             }
         } else {
             current.push(ch);
         }
     }
     if !current.is_empty() {
-        tokens.push(current);
+        tokens.push(ParsedToken {
+            text: current,
+            quoted: current_quoted,
+        });
     }
     tokens
 }
 
-fn strip_trailing_punct(tok: &str) -> &str {
-    tok.trim_end_matches(['.', '!', '?', ';'])
+fn strip_trailing_punct(tok: &ParsedToken) -> &str {
+    if tok.quoted {
+        tok.text.as_str()
+    } else {
+        tok.text.trim_end_matches(['.', '!', '?', ';'])
+    }
+}
+
+fn split_tile_kv(tok: &ParsedToken) -> Option<(&str, &str)> {
+    if tok.quoted {
+        return None;
+    }
+    let text = strip_trailing_punct(tok);
+    let (k, v) = text.split_once('=')?;
+    match k.to_ascii_lowercase().as_str() {
+        "name" | "title" | "command" | "cmd" | "script" | "setup" | "icon" | "default"
+        | "set_as_default" => Some((k, v.trim())),
+        _ => None,
+    }
 }
 
 fn is_tile_clause_keyword(lower_tok: &str) -> bool {
@@ -1651,6 +1610,26 @@ fn is_tile_clause_keyword(lower_tok: &str) -> bool {
     )
 }
 
+fn is_default_tail_start(tokens: &[ParsedToken], idx: usize) -> bool {
+    let Some(tok) = tokens.get(idx) else {
+        return false;
+    };
+    if tok.quoted {
+        return false;
+    }
+    let cur = strip_trailing_punct(tok).to_ascii_lowercase();
+    if !matches!(cur.as_str(), "set" | "make" | "mark") {
+        return false;
+    }
+    tokens.get(idx + 1).is_some_and(|next| {
+        !next.quoted
+            && matches!(
+                strip_trailing_punct(next).to_ascii_lowercase().as_str(),
+                "default" | "it" | "as" | "the"
+            )
+    })
+}
+
 fn match_upsert_tile_intent(
     raw_prompt: &str,
     lower: &str,
@@ -1663,12 +1642,12 @@ fn match_upsert_tile_intent(
     if !mentions_tile {
         return None;
     }
-    let has_create_or_edit_verb = words.iter().any(|w| {
-        matches!(
-            *w,
-            "create" | "add" | "new" | "edit" | "update" | "modify" | "change" | "save" | "make"
-        )
-    });
+    let has_create_verb = words
+        .iter()
+        .any(|w| matches!(*w, "create" | "add" | "new" | "save"));
+    let has_edit_verb = words
+        .iter()
+        .any(|w| matches!(*w, "edit" | "update" | "modify" | "change" | "make"));
     let has_tile_fields = words.iter().any(|w| {
         matches!(
             *w,
@@ -1676,23 +1655,20 @@ fn match_upsert_tile_intent(
         )
     }) || lower.contains("command=")
         || lower.contains("script=")
-        || lower.contains("icon=");
+        || lower.contains("icon=")
+        || lower.contains("setup=");
 
-    if !has_create_or_edit_verb {
+    if !has_create_verb && !has_edit_verb {
         return None;
     }
-    // Pure "make X default tile" without create/edit/fields belongs to SetDefaultTile.
-    let only_default_make = words.contains(&"make")
-        && !words
-            .iter()
-            .any(|w| matches!(*w, "create" | "add" | "new" | "edit" | "update" | "modify" | "save"))
-        && !has_tile_fields;
-    if only_default_make {
+    // Pure "make/change default tile <id>" without create verbs or tile fields belongs to SetDefaultTile.
+    if !has_create_verb && !has_tile_fields && words.contains(&"default") {
         return None;
     }
 
     let tokens = tokenize_preserving_quotes(raw_prompt);
     let mut name: Option<String> = None;
+    let mut explicit_rename = false;
     let mut command: Option<String> = None;
     let mut setup_commands: Vec<String> = Vec::new();
     let mut icon: Option<String> = None;
@@ -1700,22 +1676,24 @@ fn match_upsert_tile_intent(
 
     let mut i = 0usize;
     while i < tokens.len() {
-        let tok = strip_trailing_punct(&tokens[i]);
-        let tok_lower = tok.to_ascii_lowercase();
+        let tok = &tokens[i];
+        let text = strip_trailing_punct(tok);
+        let tok_lower = text.to_ascii_lowercase();
 
-        // Handle key=value form (`name=...`, `command=...`, `script=...`, `icon=...`, `default=...`).
-        if let Some((k, v)) = tok.split_once('=') {
-            let kl = k.to_ascii_lowercase();
-            let val = strip_trailing_punct(v).trim();
-            match kl.as_str() {
-                "name" | "title" if !val.is_empty() => name = Some(val.to_owned()),
+        if let Some((k, val)) = split_tile_kv(tok) {
+            match k.to_ascii_lowercase().as_str() {
+                "name" | "title" if !val.is_empty() => {
+                    name = Some(val.to_owned());
+                    explicit_rename = true;
+                }
                 "command" | "cmd" | "script" if !val.is_empty() => command = Some(val.to_owned()),
                 "setup" if !val.is_empty() => setup_commands.push(val.to_owned()),
                 "icon" if !val.is_empty() => {
                     icon = Some(normalize_icon_synonym(val).unwrap_or_else(|| val.to_owned()));
                 }
                 "default" | "set_as_default" => {
-                    set_as_default = matches!(val.to_ascii_lowercase().as_str(), "true" | "1" | "yes");
+                    set_as_default =
+                        matches!(val.to_ascii_lowercase().as_str(), "true" | "1" | "yes");
                 }
                 _ => {}
             }
@@ -1723,32 +1701,52 @@ fn match_upsert_tile_intent(
             continue;
         }
 
-        if tok_lower == "default" {
-            set_as_default = true;
+        if !tok.quoted && tok_lower == "default" {
+            let negated = i > 0
+                && !tokens[i - 1].quoted
+                && matches!(
+                    strip_trailing_punct(&tokens[i - 1])
+                        .to_ascii_lowercase()
+                        .as_str(),
+                    "not" | "no" | "non"
+                );
+            if !negated {
+                set_as_default = true;
+            }
             i += 1;
             continue;
         }
 
-        if matches!(tok_lower.as_str(), "named" | "called")
-            || (matches!(tok_lower.as_str(), "tile" | "preset") && name.is_none())
+        if !tok.quoted
+            && (matches!(tok_lower.as_str(), "named" | "called")
+                || (matches!(tok_lower.as_str(), "tile" | "preset") && name.is_none()))
         {
             let mut j = i + 1;
+            let mut renamed_here = matches!(tok_lower.as_str(), "named" | "called");
             if j < tokens.len()
+                && !tokens[j].quoted
                 && matches!(
                     strip_trailing_punct(&tokens[j]).to_ascii_lowercase().as_str(),
                     "named" | "called"
                 )
             {
+                renamed_here = true;
                 j += 1;
             }
             let mut parts = Vec::new();
             while j < tokens.len() {
-                let candidate = strip_trailing_punct(&tokens[j]);
+                let cand_tok = &tokens[j];
+                let candidate = strip_trailing_punct(cand_tok);
                 let cand_lower = candidate.to_ascii_lowercase();
-                if candidate.contains('=') || is_tile_clause_keyword(&cand_lower) {
+                if !cand_tok.quoted
+                    && (split_tile_kv(cand_tok).is_some() || is_tile_clause_keyword(&cand_lower))
+                {
                     break;
                 }
-                if matches!(cand_lower.as_str(), "to" | "the" | "a" | "an") && parts.is_empty() {
+                if !cand_tok.quoted
+                    && matches!(cand_lower.as_str(), "the" | "a" | "an")
+                    && parts.is_empty()
+                {
                     j += 1;
                     continue;
                 }
@@ -1757,28 +1755,35 @@ fn match_upsert_tile_intent(
             }
             if !parts.is_empty() {
                 name = Some(parts.join(" "));
+                explicit_rename = explicit_rename || renamed_here;
                 i = j;
                 continue;
             }
         }
 
-        if matches!(tok_lower.as_str(), "script" | "command" | "cmd" | "running" | "run") {
+        if !tok.quoted
+            && matches!(tok_lower.as_str(), "script" | "command" | "cmd" | "running" | "run")
+        {
             let mut j = i + 1;
             let mut parts = Vec::new();
             while j < tokens.len() {
-                let candidate = strip_trailing_punct(&tokens[j]);
+                let cand_tok = &tokens[j];
+                let candidate = strip_trailing_punct(cand_tok);
                 let cand_lower = candidate.to_ascii_lowercase();
-                if candidate.contains('=')
-                    || matches!(
-                        cand_lower.as_str(),
-                        "icon" | "setup" | "and" | "with" | "default" | "set" | "make" | "mark"
-                    )
-                {
-                    break;
-                }
-                if parts.is_empty() && matches!(cand_lower.as_str(), "to" | "is" | "as") {
-                    j += 1;
-                    continue;
+                if !cand_tok.quoted {
+                    if split_tile_kv(cand_tok).is_some()
+                        || matches!(
+                            cand_lower.as_str(),
+                            "icon" | "setup" | "and" | "with" | "default"
+                        )
+                        || (!parts.is_empty() && is_default_tail_start(&tokens, j))
+                    {
+                        break;
+                    }
+                    if parts.is_empty() && matches!(cand_lower.as_str(), "to" | "is" | "as") {
+                        j += 1;
+                        continue;
+                    }
                 }
                 parts.push(candidate.to_owned());
                 j += 1;
@@ -1790,17 +1795,20 @@ fn match_upsert_tile_intent(
             }
         }
 
-        if tok_lower == "setup" {
+        if !tok.quoted && tok_lower == "setup" {
             let mut j = i + 1;
             let mut parts = Vec::new();
             while j < tokens.len() {
-                let candidate = strip_trailing_punct(&tokens[j]);
+                let cand_tok = &tokens[j];
+                let candidate = strip_trailing_punct(cand_tok);
                 let cand_lower = candidate.to_ascii_lowercase();
-                if candidate.contains('=')
-                    || matches!(
-                        cand_lower.as_str(),
-                        "icon" | "command" | "script" | "and" | "with" | "default" | "set" | "make"
-                    )
+                if !cand_tok.quoted
+                    && (split_tile_kv(cand_tok).is_some()
+                        || matches!(
+                            cand_lower.as_str(),
+                            "icon" | "command" | "cmd" | "script" | "and" | "with" | "default"
+                        )
+                        || (!parts.is_empty() && is_default_tail_start(&tokens, j)))
                 {
                     break;
                 }
@@ -1814,12 +1822,19 @@ fn match_upsert_tile_intent(
             }
         }
 
-        if tok_lower == "icon" {
-            let next_opt = tokens.get(i + 1).map(|s| strip_trailing_punct(s));
+        if !tok.quoted && tok_lower == "icon" {
+            let next_tok = tokens.get(i + 1);
+            let next_opt = next_tok.map(strip_trailing_punct);
             let next_lower = next_opt.map(str::to_ascii_lowercase);
-            let (val, advance) = match next_lower.as_deref() {
-                Some("to" | "as" | "is") => (tokens.get(i + 2).map(|s| strip_trailing_punct(s)), 3),
-                Some(w) if !is_tile_clause_keyword(w) && !w.contains('=') => (next_opt, 2),
+            let (val, advance) = match (next_tok, next_lower.as_deref()) {
+                (Some(t), Some("to" | "as" | "is")) if !t.quoted => {
+                    (tokens.get(i + 2).map(strip_trailing_punct), 3)
+                }
+                (Some(t), Some(w))
+                    if t.quoted || (!is_tile_clause_keyword(w) && split_tile_kv(t).is_none()) =>
+                {
+                    (next_opt, 2)
+                }
                 _ => (None, 1),
             };
             if let Some(icon_raw) = val.filter(|s| !s.is_empty()) {
@@ -1841,26 +1856,37 @@ fn match_upsert_tile_intent(
         i += 1;
     }
 
-    let tile_name = name?;
+    let raw_name = name?;
     let matched_existing = extract_context_tiles(workspace_context).and_then(|tiles| {
         tiles
             .into_iter()
-            .find(|t| t.id.eq_ignore_ascii_case(&tile_name) || t.name.eq_ignore_ascii_case(&tile_name))
+            .find(|t| t.id.eq_ignore_ascii_case(&raw_name) || t.name.eq_ignore_ascii_case(&raw_name))
     });
+    let (id, final_name) = match matched_existing {
+        Some(existing) => {
+            let kept_name = if explicit_rename {
+                raw_name
+            } else {
+                existing.name
+            };
+            (Some(existing.id), kept_name)
+        }
+        None => (None, raw_name),
+    };
     let action = WorkspaceAction::UpsertTile {
-        id: matched_existing.map(|t| t.id),
-        name: tile_name,
+        id,
+        name: final_name,
         command,
         args: Vec::new(),
         setup_commands,
         icon,
         set_as_default,
     };
-    validate_workspace_action_with_context(action, &[], workspace_context)
+    validate_workspace_action(action, &[], workspace_context)
 }
 
 fn match_set_default_tile_intent(
-    lower: &str,
+    _lower: &str,
     words: &[&str],
     workspace_context: Option<&Value>,
 ) -> Option<String> {
@@ -1883,8 +1909,7 @@ fn match_set_default_tile_intent(
     if let Some(tiles) = extract_context_tiles(workspace_context) {
         for tile in &tiles {
             let id_l = tile.id.to_ascii_lowercase();
-            let name_l = tile.name.to_ascii_lowercase();
-            if words.contains(&id_l.as_str()) || lower.contains(&name_l) {
+            if words.contains(&id_l.as_str()) || words_contain_phrase(words, &tile.name) {
                 return Some(tile.id.clone());
             }
         }
@@ -1898,7 +1923,7 @@ fn match_set_default_tile_intent(
     let candidate = words
         .iter()
         .copied()
-        .find(|w| !stop.contains(w) && is_valid_tile_id(w))?;
+        .find(|w| !stop.contains(w) && is_valid_custom_preset_id(w))?;
     Some(candidate.to_owned())
 }
 

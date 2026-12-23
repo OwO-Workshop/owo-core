@@ -1839,6 +1839,7 @@ fn buddy_ask_rpc_structured_actions_fuzzy_fallback_prompt_sanitization_and_enric
     let (reply, pose, quip, action) = parse_and_validate_ask_json(
         "```json\n{\"reply\":\"Spooky time!\",\"pose\":\"excited\",\"quip\":\"boo!\\nextra\",\"action\":{\"type\":\"set_biome\",\"biome\":\"halloween\"}}\n```",
         &["halloween".into()],
+        None,
         "fallback",
     )?;
     assert_eq!(reply, "Spooky time!");
@@ -1855,6 +1856,7 @@ fn buddy_ask_rpc_structured_actions_fuzzy_fallback_prompt_sanitization_and_enric
     let (_, bad_pose, bad_quip, bad_action) = parse_and_validate_ask_json(
         r#"{"reply":"Hello","pose":"evil_pose","quip":"  \"clean quip\"  ","action":{"type":"set_biome","biome":"rm -rf /"}}"#,
         &["halloween".into()],
+        None,
         "fallback",
     )?;
     assert_eq!(bad_pose, "reacting");
@@ -1975,7 +1977,7 @@ fn buddy_ask_launch_component_and_tile_actions_code_and_local_llm_fail_closed()
 -> Result<(), Box<dyn std::error::Error>> {
     use owo_buddyd::{
         BuddyAskContext, CodeBrain, WorkspaceAction, build_ask_prompt,
-        parse_and_validate_ask_json_with_context,
+        parse_and_validate_ask_json, validate_workspace_action,
     };
 
     let ctx = BuddyAskContext {
@@ -1989,15 +1991,18 @@ fn buddy_ask_launch_component_and_tile_actions_code_and_local_llm_fail_closed()
     let ws_ctx = json!({
         "components": [
             {"service_id": "speak", "display_name": "OwO Speak", "running": false},
-            {"service_id": "macros", "display_name": "OwO Macros", "running": true}
+            {"service_id": "macros", "display_name": "OwO Macros", "running": true},
+            {"service_id": "print", "display_name": "Print", "running": false}
         ],
         "tiles": [
-            {"id": "deploy", "name": "Deploy", "command": "./deploy.sh", "icon": "gear", "default": false}
+            {"id": "dev", "name": "Dev", "command": "zsh", "icon": "terminal", "default": false},
+            {"id": "devops", "name": "DevOps", "command": "./ops.sh", "icon": "gear", "default": false},
+            {"id": "deploy-prod", "name": "Deploy Production", "command": "./deploy.sh", "icon": "gear", "default": false}
         ],
         "default_tile": "shell"
     });
 
-    // 1. CodeBrain launches discovered installed components and fails closed on uninstalled ones.
+    // 1. CodeBrain launches discovered installed components and fails closed on uninstalled or substring matches.
     let launch_speak = CodeBrain::ask("launch owo-speak", Some(&ws_ctx), &ctx, 1);
     assert_eq!(
         launch_speak.action,
@@ -2005,12 +2010,30 @@ fn buddy_ask_launch_component_and_tile_actions_code_and_local_llm_fail_closed()
             service_id: "speak".to_owned()
         })
     );
-    let launch_missing = CodeBrain::ask("launch nonexistent-app", Some(&ws_ctx), &ctx, 2);
-    assert_eq!(launch_missing.action, None);
+    assert_eq!(
+        CodeBrain::ask("launch nonexistent-app", Some(&ws_ctx), &ctx, 2).action,
+        None
+    );
+    // Word-boundary guard: "sprint" must NOT match component "Print".
+    assert_eq!(
+        CodeBrain::ask("start sprint planning", Some(&ws_ctx), &ctx, 2).action,
+        None
+    );
+    // Bare "open speak" stays distinct from "open owo-speak".
+    assert_eq!(
+        CodeBrain::ask("open speak", Some(&ws_ctx), &ctx, 2).action,
+        None
+    );
+    assert_eq!(
+        CodeBrain::ask("open owo-speak", Some(&ws_ctx), &ctx, 2).action,
+        Some(WorkspaceAction::LaunchComponent {
+            service_id: "speak".to_owned()
+        })
+    );
 
-    // 2. CodeBrain creates a tile with script, icon, and default flag.
+    // 2. CodeBrain creates tiles with `=` flags, quoted setup env assignments, `make` commands, icon, and default flag.
     let create_tile = CodeBrain::ask(
-        "create tile Build with script cargo build --release icon hardware and set as default",
+        "create tile Build with script make release --env=staging setup 'export ENV=staging' icon hardware and set as default",
         Some(&ws_ctx),
         &ctx,
         3,
@@ -2020,17 +2043,37 @@ fn buddy_ask_launch_component_and_tile_actions_code_and_local_llm_fail_closed()
         Some(WorkspaceAction::UpsertTile {
             id: None,
             name: "Build".to_owned(),
-            command: Some("cargo build --release".to_owned()),
+            command: Some("make release --env=staging".to_owned()),
             args: Vec::new(),
-            setup_commands: Vec::new(),
+            setup_commands: vec!["export ENV=staging".to_owned()],
             icon: Some("hardware".to_owned()),
             set_as_default: true,
         })
     );
 
-    // 3. CodeBrain edits an existing tile preserving its ID from workspace_context.
+    // Negated "not default" stays false.
+    let not_default = CodeBrain::ask(
+        "create tile Scratch with script ./scratch.sh icon terminal not default",
+        Some(&ws_ctx),
+        &ctx,
+        3,
+    );
+    assert_eq!(
+        not_default.action,
+        Some(WorkspaceAction::UpsertTile {
+            id: None,
+            name: "Scratch".to_owned(),
+            command: Some("./scratch.sh".to_owned()),
+            args: Vec::new(),
+            setup_commands: Vec::new(),
+            icon: Some("terminal".to_owned()),
+            set_as_default: false,
+        })
+    );
+
+    // 3. Partial edit by ID preserves display name ("Deploy Production") from workspace_context.
     let edit_tile = CodeBrain::ask(
-        "edit tile Deploy to use plug icon and make it default",
+        "edit tile deploy-prod to use plug icon and make it default",
         Some(&ws_ctx),
         &ctx,
         4,
@@ -2038,8 +2081,8 @@ fn buddy_ask_launch_component_and_tile_actions_code_and_local_llm_fail_closed()
     assert_eq!(
         edit_tile.action,
         Some(WorkspaceAction::UpsertTile {
-            id: Some("deploy".to_owned()),
-            name: "Deploy".to_owned(),
+            id: Some("deploy-prod".to_owned()),
+            name: "Deploy Production".to_owned(),
             command: None,
             args: Vec::new(),
             setup_commands: Vec::new(),
@@ -2048,17 +2091,17 @@ fn buddy_ask_launch_component_and_tile_actions_code_and_local_llm_fail_closed()
         })
     );
 
-    // 4. CodeBrain sets default tile by name or to shell.
-    let set_def = CodeBrain::ask("make Deploy the default tile", Some(&ws_ctx), &ctx, 5);
+    // 4. Word-boundary default tile matching ("DevOps" must NOT match "Dev") and "change default tile shell".
+    let set_devops = CodeBrain::ask("set default tile to DevOps", Some(&ws_ctx), &ctx, 5);
     assert_eq!(
-        set_def.action,
+        set_devops.action,
         Some(WorkspaceAction::SetDefaultTile {
-            tile_id: "deploy".to_owned()
+            tile_id: "devops".to_owned()
         })
     );
-    let set_shell = CodeBrain::ask("set default tile to shell", Some(&ws_ctx), &ctx, 6);
+    let change_shell = CodeBrain::ask("change default tile shell", Some(&ws_ctx), &ctx, 6);
     assert_eq!(
-        set_shell.action,
+        change_shell.action,
         Some(WorkspaceAction::SetDefaultTile {
             tile_id: "shell".to_owned()
         })
@@ -2079,8 +2122,8 @@ fn buddy_ask_launch_component_and_tile_actions_code_and_local_llm_fail_closed()
     assert!(ask_prompt.contains("set_default_tile"));
     assert!(ask_prompt.contains("OwO Speak"));
 
-    // 6. LocalLlm JSON validation accepts valid actions and rejects invalid icons / uninstalled apps.
-    let (_, _, _, ok_launch) = parse_and_validate_ask_json_with_context(
+    // 6. LocalLlm JSON validation accepts valid actions and rejects invalid icons, no-op edits, and uninstalled/unknown apps.
+    let (_, _, _, ok_launch) = parse_and_validate_ask_json(
         r#"{"reply":"Starting Speak!","pose":"excited","quip":"speak up!","action":{"type":"launch_component","service_id":"owo-speak"}}"#,
         &[],
         Some(&ws_ctx),
@@ -2093,7 +2136,7 @@ fn buddy_ask_launch_component_and_tile_actions_code_and_local_llm_fail_closed()
         })
     );
 
-    let (_, _, _, bad_launch) = parse_and_validate_ask_json_with_context(
+    let (_, _, _, bad_launch) = parse_and_validate_ask_json(
         r#"{"reply":"Starting evil!","pose":"excited","quip":"nope","action":{"type":"launch_component","service_id":"evil-uninstalled"}}"#,
         &[],
         Some(&ws_ctx),
@@ -2101,7 +2144,37 @@ fn buddy_ask_launch_component_and_tile_actions_code_and_local_llm_fail_closed()
     )?;
     assert_eq!(bad_launch, None);
 
-    let (_, _, _, bad_icon) = parse_and_validate_ask_json_with_context(
+    // Without workspace_context, unknown/third-party service_id fails closed.
+    assert_eq!(
+        validate_workspace_action(
+            WorkspaceAction::LaunchComponent {
+                service_id: "untrusted-plugin".into(),
+            },
+            &[],
+            None,
+        ),
+        None
+    );
+
+    // No-op tile edit (existing ID with no fields) fails closed.
+    assert_eq!(
+        validate_workspace_action(
+            WorkspaceAction::UpsertTile {
+                id: Some("deploy-prod".into()),
+                name: "Deploy Production".into(),
+                command: None,
+                args: Vec::new(),
+                setup_commands: Vec::new(),
+                icon: None,
+                set_as_default: false,
+            },
+            &[],
+            Some(&ws_ctx),
+        ),
+        None
+    );
+
+    let (_, _, _, bad_icon) = parse_and_validate_ask_json(
         r#"{"reply":"Saving tile","pose":"excited","quip":"tile!","action":{"type":"upsert_tile","name":"Bad","command":"zsh","icon":"../../etc"}}"#,
         &[],
         Some(&ws_ctx),
@@ -2109,7 +2182,7 @@ fn buddy_ask_launch_component_and_tile_actions_code_and_local_llm_fail_closed()
     )?;
     assert_eq!(bad_icon, None);
 
-    let (_, _, _, ok_tile) = parse_and_validate_ask_json_with_context(
+    let (_, _, _, ok_tile) = parse_and_validate_ask_json(
         r#"{"reply":"Saving tile","pose":"excited","quip":"tile!","action":{"type":"upsert_tile","name":"Deploy","command":"./deploy.sh","icon":"gear","set_as_default":true}}"#,
         &[],
         Some(&ws_ctx),
@@ -2273,6 +2346,7 @@ fn disk_biome_allowlist_normalizes_dedupes_sorts_and_rejects_uninstalled()
                 biome: "halloween".into(),
             },
             &empty_resolved,
+            None,
         ),
         None
     );
@@ -2311,6 +2385,7 @@ fn disk_biome_allowlist_normalizes_dedupes_sorts_and_rejects_uninstalled()
                 biome: "  Halloween ".into(),
             },
             &installed,
+            None,
         ),
         Some(WorkspaceAction::SetBiome {
             biome: "halloween".into(),
@@ -2322,6 +2397,7 @@ fn disk_biome_allowlist_normalizes_dedupes_sorts_and_rejects_uninstalled()
                 biome: "neon-desert".into(),
             },
             &installed,
+            None,
         ),
         Some(WorkspaceAction::SetBiome {
             biome: "neon-desert".into(),
@@ -2333,6 +2409,7 @@ fn disk_biome_allowlist_normalizes_dedupes_sorts_and_rejects_uninstalled()
                 biome: "ancient-temple".into(),
             },
             &installed,
+            None,
         ),
         None
     );
@@ -2342,6 +2419,7 @@ fn disk_biome_allowlist_normalizes_dedupes_sorts_and_rejects_uninstalled()
                 biome: "halloween".into(),
             },
             &installed,
+            None,
         ),
         Some(WorkspaceAction::SetBiome {
             biome: "halloween".into(),
@@ -2356,12 +2434,14 @@ fn disk_biome_allowlist_normalizes_dedupes_sorts_and_rejects_uninstalled()
                 biome: "atlantis".into(),
             },
             &custom_union,
+            None,
         ),
         None
     );
     let (_, _, _, parsed_unknown) = parse_and_validate_ask_json(
         r#"{"reply":"Heading to Atlantis!","pose":"excited","quip":"splash!","action":{"type":"set_biome","biome":"atlantis"}}"#,
         &custom_union,
+        None,
         "fallback",
     )?;
     assert_eq!(parsed_unknown, None);

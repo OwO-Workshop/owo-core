@@ -4,6 +4,70 @@ use std::ffi::OsStr;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+
+/// Safe workspace intent action returned by `owo-buddyd` `buddy.ask` and executed by `owo-mux`
+/// (single canonical wire type shared across crates so schemas cannot drift).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum WorkspaceAction {
+    SetBiome { biome: String },
+    SetMode { mode: String },
+    SelectBuddy { buddy_id: String },
+    Care { action: String },
+    OpenSettings,
+    ShowTickets,
+    ShowArtifacts,
+    NewSession,
+    LaunchComponent { service_id: String },
+    UpsertTile {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        command: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        args: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        setup_commands: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        icon: Option<String>,
+        #[serde(default)]
+        set_as_default: bool,
+    },
+    SetDefaultTile { tile_id: String },
+}
+
+/// Returns `true` when `raw_query` (e.g. `"owo-speak"`, `"owo speak"`, `"speak"`, `"OwO Speak"`)
+/// matches a discovered component's `service_id` or `display_name` case-insensitively.
+#[must_use]
+pub fn matches_component_query(raw_query: &str, service_id: &str, display_name: &str) -> bool {
+    let query = raw_query.trim().to_ascii_lowercase();
+    if query.is_empty() {
+        return false;
+    }
+    let stripped = query
+        .strip_prefix("owo-")
+        .or_else(|| query.strip_prefix("owo "))
+        .unwrap_or(&query)
+        .trim();
+    let sid = service_id.trim().to_ascii_lowercase();
+    if sid.is_empty() {
+        return false;
+    }
+    if query == sid || stripped == sid {
+        return true;
+    }
+    let dname = display_name.trim().to_ascii_lowercase();
+    if dname.is_empty() {
+        return false;
+    }
+    let dname_slug = dname.replace(' ', "-");
+    query == dname
+        || query == dname_slug
+        || (!stripped.is_empty() && (stripped == dname || stripped == dname_slug))
+}
 /// Queued non-blocking natural-language prompt from Master OwO Helper (`OwO-Workshop/owo-core-v2#189`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HelperAgentRequest {

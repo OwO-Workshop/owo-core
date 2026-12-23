@@ -406,6 +406,22 @@ pub(crate) fn visible_plugins<S: Read + Write>(rpc: &mut RpcClient<S>) -> BTreeS
     })
 }
 
+/// Reads enabled third-party plugins, propagating retryable/poisoned transport errors so
+/// `McpServer::with_rpc` can reconnect instead of falsely treating enabled plugins as disabled,
+/// while failing closed (empty set) on non-retryable config lookup errors.
+fn visible_plugins_retryable<S: Read + Write>(
+    rpc: &mut RpcClient<S>,
+) -> Result<BTreeSet<String>, RpcError> {
+    match rpc.get_enabled_plugins() {
+        Ok(set) => Ok(set),
+        Err(err) if rpc.is_poisoned() || is_retryable_call_error(&err) => Err(err),
+        Err(err) => {
+            eprintln!("Cannot read plugin visibility; hiding third-party services: {err}");
+            Ok(BTreeSet::new())
+        }
+    }
+}
+
 /// Builds a sanitized, policy-gated [`McpCatalog`] from `service.discover` output and the set of
 /// explicitly enabled third-party plugins.
 #[must_use]
@@ -1040,20 +1056,13 @@ impl<S: Read + Write> McpServer<S> {
 
     /// Queries `service.discover` and `config.get` (`plugins.enabled`) and builds the sanitized
     /// MCP tool catalog, including built-in first-party `owod` kernel tools (`owo_config_get`,
-    /// `owo_config_set`, `owo_discover`, `owo_state`, `owo_log_query`, and `owo_log_emit`). Fails
-    /// closed on config lookup errors (zero third-party plugins exposed when opt-in state cannot be
-    /// read).
+    /// `owo_config_set`, `owo_discover`, `owo_state`, `owo_log_query`, `owo_log_emit`,
+    /// `owo_service_list`, and `owo_service_start`). Fails closed on config lookup errors (zero
+    /// third-party plugins exposed when opt-in state cannot be read).
     pub fn list_tools(&mut self) -> Result<McpCatalog, RpcError> {
         self.with_rpc(RetryPolicy::Idempotent, |rpc| {
             let discovered = rpc.service_discover(None, false)?;
-            let enabled = match rpc.get_enabled_plugins() {
-                Ok(set) => set,
-                Err(err) if rpc.is_poisoned() || is_retryable_call_error(&err) => return Err(err),
-                Err(err) => {
-                    eprintln!("Cannot read plugin visibility; hiding third-party services: {err}");
-                    BTreeSet::new()
-                }
-            };
+            let enabled = visible_plugins_retryable(rpc)?;
             let mut catalog = build_mcp_catalog(&discovered.products, &enabled);
 
             let mut merged: BTreeMap<String, McpToolEntry> = BTreeMap::new();
@@ -1209,9 +1218,8 @@ impl<S: Read + Write> McpServer<S> {
                 Err(err) => return format_mcp_call_outcome(req_id, Err(err)),
             };
             if !is_first_party_service_id(&service_id) {
-                let enabled = match self.with_rpc(RetryPolicy::Idempotent, |rpc| {
-                    Ok(visible_plugins(rpc))
-                }) {
+                let enabled = match self.with_rpc(RetryPolicy::Idempotent, visible_plugins_retryable)
+                {
                     Ok(set) => set,
                     Err(err) => return json_rpc_error(req_id, -32000, &err.format_three_part()),
                 };
@@ -1650,7 +1658,7 @@ fn handle_mcp_service_list<S: Read + Write>(
         include_stopped = flag;
     }
     let mut list = rpc.service_component_list(include_stopped)?;
-    let enabled = visible_plugins(rpc);
+    let enabled = visible_plugins_retryable(rpc)?;
     list.components
         .retain(|c| is_first_party_service_id(&c.service_id) || enabled.contains(&c.service_id));
     match serde_json::to_value(&list) {

@@ -611,36 +611,8 @@ impl HelperBrainSelection {
 }
 
 /// Structured workspace action returned by `owo-buddyd` `buddy.ask`
-/// (wire-compatible with `owo_buddyd::brain::WorkspaceAction`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum HelperWorkspaceAction {
-    SetBiome { biome: String },
-    SetMode { mode: String },
-    SelectBuddy { buddy_id: String },
-    Care { action: String },
-    OpenSettings,
-    ShowTickets,
-    ShowArtifacts,
-    NewSession,
-    LaunchComponent { service_id: String },
-    UpsertTile {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        id: Option<String>,
-        name: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        command: Option<String>,
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        args: Vec<String>,
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        setup_commands: Vec<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        icon: Option<String>,
-        #[serde(default)]
-        set_as_default: bool,
-    },
-    SetDefaultTile { tile_id: String },
-}
+/// (shared canonical wire type from `owo_ctl::helper::WorkspaceAction`).
+pub use owo_ctl::helper::WorkspaceAction as HelperWorkspaceAction;
 
 /// Decoded `buddy.ask` response returned by `owo-buddyd`
 /// (wire-compatible with `owo_buddyd::brain::BuddyAskResult`).
@@ -3924,26 +3896,8 @@ impl BoringShell {
     }
 
     fn find_live_plugin_slot(&self, query: &str) -> Option<&LivePluginSlot> {
-        let norm = query.trim().to_ascii_lowercase();
-        if norm.is_empty() {
-            return None;
-        }
-        let stripped = norm
-            .strip_prefix("owo-")
-            .or_else(|| norm.strip_prefix("owo "))
-            .unwrap_or(&norm)
-            .trim();
         self.live_plugin_slots.iter().find(|slot| {
-            let sid = slot.service_id.to_ascii_lowercase();
-            let dname = slot.display_name.to_ascii_lowercase();
-            let dname_slug = dname.replace(' ', "-");
-            norm == sid
-                || stripped == sid
-                || norm == format!("owo-{sid}")
-                || norm == format!("owo {sid}")
-                || norm == dname
-                || norm == dname_slug
-                || (!stripped.is_empty() && (stripped == dname || stripped == dname_slug))
+            owo_ctl::helper::matches_component_query(query, &slot.service_id, &slot.display_name)
         })
     }
 
@@ -4007,9 +3961,10 @@ impl BoringShell {
                     .find(|p| p.id.eq_ignore_ascii_case(eid))
             })
             .or_else(|| {
-                self.custom_session_presets
-                    .iter()
-                    .find(|p| p.name.eq_ignore_ascii_case(&clean_name))
+                self.custom_session_presets.iter().find(|p| {
+                    p.name.eq_ignore_ascii_case(&clean_name)
+                        || p.id.eq_ignore_ascii_case(&clean_name)
+                })
             })
             .cloned();
 
@@ -4062,7 +4017,7 @@ impl BoringShell {
                 let explicit_id = id
                     .as_deref()
                     .map(|s| s.trim().to_ascii_lowercase())
-                    .filter(|s| !s.is_empty() && !is_builtin_preset_id(s) && s != "default");
+                    .filter(|s| owo_ctl::session_presets::is_valid_custom_preset_id(s));
                 let tile_id = explicit_id
                     .unwrap_or_else(|| slugify_preset_id(&clean_name, &self.custom_session_presets));
                 let agent_kind = if is_builtin_preset_id(&cmd_stem) {
@@ -6451,12 +6406,9 @@ impl BoringShell {
             }
             HelperIntent::NewSession(name) => self.execute_helper_new_session(name, now_ms),
             HelperIntent::LaunchComponent(target) => {
-                if !self.launch_discovered_component(&target, is_slash) {
-                    if !is_slash && self.can_route_to_helper_brain() {
-                        self.queue_helper_agent_request(cmd);
-                    } else if !is_slash {
-                        let _ = self.launch_discovered_component(&target, true);
-                    }
+                let fallback = !is_slash && self.can_route_to_helper_brain();
+                if !self.launch_discovered_component(&target, !fallback) && fallback {
+                    self.queue_helper_agent_request(cmd);
                 }
             }
             HelperIntent::OrganizeSessions => self.execute_helper_organize_sessions(),
@@ -17655,6 +17607,14 @@ fn parse_helper_intent(raw: &str) -> HelperIntent {
         return HelperIntent::OrganizeSessions;
     }
 
+    // Never hijack tile/preset prompts (e.g. `icon buddy`, `theme`, `mode`) as mode/biome/buddy shortcuts.
+    if word_refs
+        .iter()
+        .any(|w| matches!(*w, "tile" | "tiles" | "preset" | "presets"))
+    {
+        return HelperIntent::Unknown(cmd.to_owned());
+    }
+
     if word_refs.contains(&"mode") {
         if word_refs
             .iter()
@@ -17766,13 +17726,6 @@ fn parse_launch_component_nl(words: &[&str]) -> Option<HelperIntent> {
     }) {
         return None;
     }
-    // For "open ...", require an explicit "owo-*" or "owo <name>" target so "open speak" keeps
-    // opening the Speak Right Panel tab while "open owo-speak" launches OwO Speak.
-    if first == "open"
-        && !(rest[0].starts_with("owo-") || (rest[0] == "owo" && rest.len() >= 2))
-    {
-        return None;
-    }
     let mut target_tokens: Vec<&str> = rest
         .iter()
         .copied()
@@ -17785,6 +17738,14 @@ fn parse_launch_component_nl(words: &[&str]) -> Option<HelperIntent> {
         target_tokens.pop();
     }
     if target_tokens.is_empty() || target_tokens.len() > 3 {
+        return None;
+    }
+    // For "open ...", require an explicit "owo-*" or "owo <name>" target so "open speak" keeps
+    // opening the Speak Right Panel tab while "open owo-speak" / "open the owo-speak app" launches OwO Speak.
+    if first == "open"
+        && !(target_tokens[0].starts_with("owo-")
+            || (target_tokens[0] == "owo" && target_tokens.len() >= 2))
+    {
         return None;
     }
     Some(HelperIntent::LaunchComponent(target_tokens.join(" ")))
@@ -18330,6 +18291,10 @@ mod helper_intent_tests {
             HelperIntent::LaunchComponent("owo-speak".into())
         );
         assert_eq!(
+            parse_helper_intent("open the owo-speak app"),
+            HelperIntent::LaunchComponent("owo-speak".into())
+        );
+        assert_eq!(
             parse_helper_intent("/launch speak"),
             HelperIntent::LaunchComponent("speak".into())
         );
@@ -18339,6 +18304,14 @@ mod helper_intent_tests {
         );
         assert!(matches!(
             parse_helper_intent("create tile Deploy with script ./deploy.sh icon gear"),
+            HelperIntent::Unknown(_)
+        ));
+        assert!(matches!(
+            parse_helper_intent("create tile Agent with script ./agent.sh icon buddy"),
+            HelperIntent::Unknown(_)
+        ));
+        assert!(matches!(
+            parse_helper_intent("edit tile Deploy icon=buddy"),
             HelperIntent::Unknown(_)
         ));
     }
