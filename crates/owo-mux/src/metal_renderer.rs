@@ -16,8 +16,16 @@
 //!    color-emoji GPU shelf-LRU atlas (4 MiB) with dim/alpha scaling.
 //! 6. `Undercurl`: analytical anti-aliased sine-wave undercurl fragment shader matching CPU parity.
 
-/// Total GPU texture atlas + dedicated sprite/Kitty cache budget (`CHARTER.md` §10.6: `64 MiB`).
-pub const MAX_GPU_ATLAS_BUDGET_BYTES: usize = 64 * 1024 * 1024;
+/// Total GPU texture atlas + dedicated sprite/Kitty cache budget (`32 MiB`; combined with
+/// `16 MiB` `AtlasCache` and `12 MiB` decoded Buddy frames stays `<= 60 MiB < 64 MiB`,
+/// `CHARTER.md` §10.6).
+pub const MAX_GPU_ATLAS_BUDGET_BYTES: usize = 32 * 1024 * 1024;
+
+/// Double-buffered `CAMetalLayer.maximumDrawableCount` ceiling (avoids triple-buffered IOSurface bloat).
+pub const MAX_METAL_DRAWABLE_COUNT: usize = 2;
+
+/// Double-buffered per-frame shared `MTLBuffer` staging ring length matching [`MAX_METAL_DRAWABLE_COUNT`].
+pub const FRAME_BUFFER_RING_LEN: usize = 2;
 
 /// Read-only residency and frame telemetry snapshot exposed by [`MetalSceneRenderer`].
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -35,6 +43,7 @@ pub struct MetalRendererStats {
     pub dedicated_sprite_bytes: usize,
     pub dedicated_sprite_evictions: u64,
     pub total_gpu_atlas_bytes: usize,
+    pub purge_rebuilds: u64,
     pub last_draw_calls: usize,
     pub last_gpu_ms: Option<f32>,
 }
@@ -67,7 +76,10 @@ mod macos_gpu {
         TextAlign, UndercurlGeometry,
     };
 
-    use super::{MetalRendererStats, OffscreenGpuTimings, MAX_GPU_ATLAS_BUDGET_BYTES};
+    use super::{
+        MetalRendererStats, OffscreenGpuTimings, FRAME_BUFFER_RING_LEN,
+        MAX_GPU_ATLAS_BUDGET_BYTES,
+    };
 
     /// `MTLPixelFormatR8Unorm` (alpha mask glyph atlas: 2048x2048 = 4 MiB).
     const MTL_PIXEL_FORMAT_R8_UNORM: usize = 10;
@@ -90,11 +102,17 @@ mod macos_gpu {
     const MTL_BLEND_FACTOR_ONE_MINUS_SOURCE_ALPHA: usize = 5;
     const MTL_SAMPLER_FILTER_NEAREST: usize = 0;
     const MTL_SAMPLER_ADDRESS_CLAMP_TO_EDGE: usize = 0;
+    const MTL_PURGEABLE_STATE_KEEP_CURRENT: usize = 1;
+    const MTL_PURGEABLE_STATE_NON_VOLATILE: usize = 2;
+    const MTL_PURGEABLE_STATE_VOLATILE: usize = 3;
+    const MTL_PURGEABLE_STATE_EMPTY: usize = 4;
 
-    /// Square dimension for the `R8Unorm` glyph atlas (4 MiB) and `RGBA8Unorm` sprite atlas (16 MiB).
+    /// Square dimension for the `R8Unorm` glyph atlas (2048x2048 = 4 MiB).
     const ATLAS_DIM: u32 = 2048;
     /// Square dimension for the `BGRA8Unorm` color-glyph shelf atlas (1024x1024 = 4 MiB).
     const COLOR_ATLAS_DIM: u32 = 1024;
+    /// Square dimension for the `RGBA8Unorm` pixel-art sprite shelf atlas (1024x1024 = 4 MiB).
+    const SPRITE_ATLAS_DIM: u32 = 1024;
     /// Gutter pixels between packed shelf tiles to prevent edge bleed.
     const ATLAS_GUTTER: u32 = 1;
     /// Maximum cached monochrome glyph entries before non-blocking shelf-LRU eviction.
@@ -105,18 +123,17 @@ mod macos_gpu {
     const MAX_SPRITE_ATLAS_ENTRIES: usize = 1024;
     /// Sprites larger than this threshold use the bounded dedicated `MTLTexture` LRU instead of the shelf atlas.
     const MAX_SHELF_SPRITE_DIM: u32 = 512;
-    /// Fixed GPU residency of the three persistent shelf atlases (`4 MiB` mono + `4 MiB` color + `16 MiB` sprite = `24 MiB`).
+    /// Fixed GPU residency of the three persistent shelf atlases (`4 MiB` mono + `4 MiB` color + `4 MiB` sprite = `12 MiB`).
     const FIXED_GPU_ATLAS_BYTES: usize = (ATLAS_DIM as usize) * (ATLAS_DIM as usize)
         + (COLOR_ATLAS_DIM as usize) * (COLOR_ATLAS_DIM as usize) * 4
-        + (ATLAS_DIM as usize) * (ATLAS_DIM as usize) * 4;
-    /// Byte ceiling for dedicated `MTLTexture` LRU entries so total GPU cache strictly obeys `CHARTER.md` §10.6 `64 MiB`.
+        + (SPRITE_ATLAS_DIM as usize) * (SPRITE_ATLAS_DIM as usize) * 4;
+    /// Byte ceiling for dedicated `MTLTexture` LRU entries (`20 MiB` >= `16 MiB` max Kitty/pack RGBA sheet)
+    /// so total GPU cache strictly obeys the `32 MiB` GPU budget.
     const MAX_DEDICATED_SPRITE_BYTES: usize = MAX_GPU_ATLAS_BUDGET_BYTES - FIXED_GPU_ATLAS_BYTES;
     /// Bounded LRU entry capacity for oversized dedicated sprite/Kitty textures.
     const MAX_DEDICATED_SPRITE_TEXTURES: usize = 32;
     /// Maximum in-flight command buffers retained for non-blocking `GPUStartTime`/`GPUEndTime` readback.
     const MAX_PENDING_CMD_BUFS: usize = 4;
-    /// Triple-buffered per-frame shared `MTLBuffer` ring length.
-    const FRAME_BUFFER_RING_LEN: usize = 3;
     /// Initial capacity per ring buffer slot (256 KiB covers typical 2880x1800 scenes without growth).
     const INITIAL_FRAME_BUF_BYTES: usize = 256 * 1024;
     /// Metal buffer offset alignment (256 bytes satisfies both Apple Silicon and Intel `constant`/`device` rules).
@@ -846,6 +863,7 @@ fragment float4 undercurl_frag(UndercurlOut in [[stage_in]]) {
         sel_buf_contents: NonNull<c_void>,
         sel_replace_region: NonNull<c_void>,
         sel_get_bytes: NonNull<c_void>,
+        sel_set_purgeable_state: NonNull<c_void>,
     }
 
     // SAFETY: Objective-C Class and SEL pointers are immutable process-global runtime identifiers.
@@ -893,8 +911,18 @@ fragment float4 undercurl_frag(UndercurlOut in [[stage_in]]) {
                 sel_buf_contents: get_sel(c"contents")?,
                 sel_replace_region: get_sel(c"replaceRegion:mipmapLevel:withBytes:bytesPerRow:")?,
                 sel_get_bytes: get_sel(c"getBytes:bytesPerRow:fromRegion:mipmapLevel:")?,
+                sel_set_purgeable_state: get_sel(c"setPurgeableState:")?,
             })
         }
+    }
+
+    fn set_resource_purgeable_state(
+        resource: NonNull<c_void>,
+        sel_set_purgeable_state: NonNull<c_void>,
+        state: usize,
+    ) -> usize {
+        // SAFETY: Valid retained `id<MTLResource>` and `setPurgeableState:` selector.
+        unsafe { msg_send!(resource, sel_set_purgeable_state, (state, usize) => usize) }
     }
 
     /// Bounded 2D shelf atlas allocator with 1px gutters.
@@ -1045,6 +1073,20 @@ fragment float4 undercurl_frag(UndercurlOut in [[stage_in]]) {
             self.bytes.clear();
             self.ops.clear();
         }
+
+        fn purge(&mut self) {
+            self.bytes.clear();
+            self.bytes.shrink_to_fit();
+            self.ops.clear();
+            self.ops.shrink_to_fit();
+        }
+
+        fn drop_for_texture(&mut self, texture: NonNull<c_void>) {
+            self.ops.retain(|op| op.texture.as_non_null() != texture);
+            if self.ops.is_empty() {
+                self.bytes.clear();
+            }
+        }
     }
 
     fn reclaim_retired_textures(retired: &mut VecDeque<(u64, OwnedObjc)>, completed_frame: u64) {
@@ -1137,6 +1179,20 @@ fragment float4 undercurl_frag(UndercurlOut in [[stage_in]]) {
             reclaim_retired_textures(&mut self.retired, completed_frame);
         }
 
+        fn clear_metadata(&mut self) {
+            self.entries.clear();
+            self.shelves.clear();
+            self.entry_count = 0;
+            self.next_y = Self::reserved_y(self.cfg);
+        }
+
+        fn reset_in_place(&mut self, sel_replace_region: NonNull<c_void>) {
+            self.clear_metadata();
+            if self.cfg.pin_solid_patch {
+                upload_solid_patch(self.texture.as_non_null(), sel_replace_region);
+            }
+        }
+
         fn lookup(&mut self, style: TextMaskStyleKey, text: &str, current_frame: u64) -> Option<CachedGlyphTile> {
             let tile = *self.entries.get(&style).and_then(|m| m.get(text))?;
             if let Some(shelf) = self.shelves.get_mut(tile.shelf_idx) {
@@ -1226,10 +1282,7 @@ fragment float4 undercurl_frag(UndercurlOut in [[stage_in]]) {
             let old_tex = std::mem::replace(&mut self.texture, new_tex);
             self.retired.push_back((ctx.current_frame, old_tex));
             self.evictions = self.evictions.saturating_add(self.entry_count as u64);
-            self.entries.clear();
-            self.shelves.clear();
-            self.entry_count = 0;
-            self.next_y = Self::reserved_y(self.cfg);
+            self.clear_metadata();
             self.resets = self.resets.saturating_add(1);
             Ok(())
         }
@@ -1478,6 +1531,14 @@ fragment float4 undercurl_frag(UndercurlOut in [[stage_in]]) {
             self.color.reclaim_retired(completed_frame);
         }
 
+        fn clear_all_caches(&mut self) {
+            self.mono.clear_metadata();
+            self.color.clear_metadata();
+            self.empty_entries.clear();
+            self.empty_count = 0;
+            self.coretext.purge_caches();
+        }
+
         fn font_metrics(&mut self, style: TextMaskStyleKey) -> Result<(f64, f64), RenderError> {
             self.coretext
                 .font_metrics(style.bold, style.italic, style.phys_size_tenths)
@@ -1657,13 +1718,13 @@ fragment float4 undercurl_frag(UndercurlOut in [[stage_in]]) {
             let atlas = create_2d_texture(
                 device,
                 MTL_PIXEL_FORMAT_RGBA8_UNORM,
-                ATLAS_DIM,
-                ATLAS_DIM,
+                SPRITE_ATLAS_DIM,
+                SPRITE_ATLAS_DIM,
                 MTL_TEXTURE_USAGE_SHADER_READ,
             )?;
             Ok(Self {
                 atlas,
-                packer: ShelfPacker::new(ATLAS_DIM, ATLAS_DIM, ATLAS_GUTTER),
+                packer: ShelfPacker::new(SPRITE_ATLAS_DIM, SPRITE_ATLAS_DIM, ATLAS_GUTTER),
                 ptr_cache: HashMap::new(),
                 content_cache: HashMap::new(),
                 dedicated: HashMap::new(),
@@ -1694,6 +1755,21 @@ fragment float4 undercurl_frag(UndercurlOut in [[stage_in]]) {
                 .saturating_add(self.retired_dedicated_bytes)
         }
 
+        fn reset_atlas_metadata(&mut self) {
+            self.ptr_cache
+                .retain(|_, v| matches!(v.resolved, ResolvedSprite::Dedicated(_)));
+            self.content_cache.clear();
+            self.packer.reset();
+        }
+
+        fn clear_all(&mut self) {
+            self.dedicated.clear();
+            self.dedicated_bytes = 0;
+            self.ptr_cache.clear();
+            self.content_cache.clear();
+            self.packer.reset();
+        }
+
         fn rotate_atlas(
             &mut self,
             device: NonNull<c_void>,
@@ -1704,16 +1780,13 @@ fragment float4 undercurl_frag(UndercurlOut in [[stage_in]]) {
             let new_tex = create_2d_texture(
                 device,
                 MTL_PIXEL_FORMAT_RGBA8_UNORM,
-                ATLAS_DIM,
-                ATLAS_DIM,
+                SPRITE_ATLAS_DIM,
+                SPRITE_ATLAS_DIM,
                 MTL_TEXTURE_USAGE_SHADER_READ,
             )?;
             let old_tex = std::mem::replace(&mut self.atlas, new_tex);
             self.retired.push_back((current_frame, 0, old_tex));
-            self.ptr_cache
-                .retain(|_, v| matches!(v.resolved, ResolvedSprite::Dedicated(_)));
-            self.content_cache.clear();
-            self.packer.reset();
+            self.reset_atlas_metadata();
             self.resets = self.resets.saturating_add(1);
             Ok(())
         }
@@ -1814,7 +1887,7 @@ fragment float4 undercurl_frag(UndercurlOut in [[stage_in]]) {
                 let Some((atlas_x, atlas_y)) = pos else {
                     return Err(RenderError::CommandExecution(format!(
                         "sprite {}x{} exceeds {}x{} atlas",
-                        sprite.tex_w, sprite.tex_h, ATLAS_DIM, ATLAS_DIM
+                        sprite.tex_w, sprite.tex_h, SPRITE_ATLAS_DIM, SPRITE_ATLAS_DIM
                     )));
                 };
 
@@ -1946,7 +2019,7 @@ fragment float4 undercurl_frag(UndercurlOut in [[stage_in]]) {
     // no GPU command buffer still reads from this ring slot.
     unsafe impl Send for FrameBufferSlot {}
 
-    /// Triple-buffered ring of shared `MTLBuffer`s eliminating per-frame `newBufferWithBytes`.
+    /// Double-buffered ring of shared `MTLBuffer`s eliminating per-frame `newBufferWithBytes`.
     struct FrameBufferRing {
         slots: [Option<FrameBufferSlot>; FRAME_BUFFER_RING_LEN],
         cursor: usize,
@@ -1956,10 +2029,17 @@ fragment float4 undercurl_frag(UndercurlOut in [[stage_in]]) {
     impl FrameBufferRing {
         const fn new() -> Self {
             Self {
-                slots: [None, None, None],
+                slots: [const { None }; FRAME_BUFFER_RING_LEN],
                 cursor: 0,
                 allocations: 0,
             }
+        }
+
+        fn clear(&mut self) {
+            for slot in &mut self.slots {
+                *slot = None;
+            }
+            self.cursor = 0;
         }
 
         fn slot_is_free(slot: &FrameBufferSlot, sel_status: NonNull<c_void>) -> bool {
@@ -2276,6 +2356,8 @@ fragment float4 undercurl_frag(UndercurlOut in [[stage_in]]) {
         completed_frame_seq: u64,
         atlas_wait_stalls: u64,
         offscreen_texture: Option<(u32, u32, OwnedObjc)>,
+        resources_volatile: bool,
+        purge_rebuilds: u64,
         device_name: String,
         last_draw_calls: usize,
         last_gpu_ms: Option<f32>,
@@ -2392,10 +2474,226 @@ fragment float4 undercurl_frag(UndercurlOut in [[stage_in]]) {
                 completed_frame_seq: 0,
                 atlas_wait_stalls: 0,
                 offscreen_texture: None,
+                resources_volatile: false,
+                purge_rebuilds: 0,
                 device_name,
                 last_draw_calls: 0,
                 last_gpu_ms: None,
             })
+        }
+
+        /// Returns `true` when an offscreen readback texture is currently allocated.
+        #[doc(hidden)]
+        #[must_use]
+        pub const fn has_offscreen_texture(&self) -> bool {
+            self.offscreen_texture.is_some()
+        }
+
+        /// Returns `true` when GPU atlases and dedicated textures are currently marked volatile/empty.
+        #[must_use]
+        pub const fn is_resources_volatile(&self) -> bool {
+            self.resources_volatile
+        }
+
+        fn tracked_textures(&self) -> impl Iterator<Item = NonNull<c_void>> + '_ {
+            [
+                self.text_atlas.mono.texture.as_non_null(),
+                self.text_atlas.color.texture.as_non_null(),
+                self.sprite_cache.atlas.as_non_null(),
+            ]
+            .into_iter()
+            .chain(
+                self.sprite_cache
+                    .dedicated
+                    .values()
+                    .map(|entry| entry.texture.as_non_null()),
+            )
+        }
+
+        /// Blocks until all in-flight command buffers finish and reclaims all retired textures so
+        /// `setPurgeableState:` never runs on a resource still referenced by the GPU.
+        fn wait_for_in_flight_gpu_work(&mut self) {
+            while let Some((seq, cmd)) = self.pending_cmd_bufs.pop_front() {
+                // SAFETY: `cmd` is a retained `id<MTLCommandBuffer>`.
+                let status: usize =
+                    unsafe { msg_send!(cmd.as_non_null(), self.selectors.sel_status => usize) };
+                if status != MTL_COMMAND_BUFFER_STATUS_COMPLETED
+                    && status != MTL_COMMAND_BUFFER_STATUS_ERROR
+                {
+                    // SAFETY: Valid retained `id<MTLCommandBuffer>`.
+                    unsafe { msg_send!(cmd.as_non_null(), self.selectors.sel_wait => ()) };
+                }
+                if seq > self.completed_frame_seq {
+                    self.completed_frame_seq = seq;
+                }
+                let final_status: usize =
+                    unsafe { msg_send!(cmd.as_non_null(), self.selectors.sel_status => usize) };
+                if final_status == MTL_COMMAND_BUFFER_STATUS_COMPLETED {
+                    self.record_cmd_buf_gpu_time(cmd.as_non_null());
+                }
+            }
+            if self.frame_seq > self.completed_frame_seq {
+                self.completed_frame_seq = self.frame_seq;
+            }
+            self.text_atlas.reclaim_retired(self.completed_frame_seq);
+            self.sprite_cache.reclaim_retired(self.completed_frame_seq);
+        }
+
+        /// Marks persistent GPU atlases and dedicated textures `MTLPurgeableStateVolatile` while
+        /// the window is occluded so macOS can reclaim IOAccelerator pages under memory pressure.
+        pub fn mark_resources_volatile(&mut self) {
+            if self.resources_volatile {
+                return;
+            }
+            self.wait_for_in_flight_gpu_work();
+            self.offscreen_texture = None;
+            let sel = self.selectors.sel_set_purgeable_state;
+            for tex in self.tracked_textures() {
+                let _ = set_resource_purgeable_state(tex, sel, MTL_PURGEABLE_STATE_VOLATILE);
+            }
+            self.resources_volatile = true;
+        }
+
+        /// Restores GPU textures to `MTLPurgeableStateNonVolatile` before encoding.
+        ///
+        /// Returns `true` if any texture had been purged by macOS (`MTLPurgeableStateEmpty`) and
+        /// had its cache metadata reset for clean repopulation on the upcoming frame.
+        pub fn restore_resources_non_volatile(&mut self) -> bool {
+            if !self.resources_volatile {
+                return false;
+            }
+            let sel = self.selectors.sel_set_purgeable_state;
+            let mut rebuilt = false;
+
+            let mono_tex = self.text_atlas.mono.texture.as_non_null();
+            if set_resource_purgeable_state(mono_tex, sel, MTL_PURGEABLE_STATE_NON_VOLATILE)
+                == MTL_PURGEABLE_STATE_EMPTY
+            {
+                self.pending_uploads.drop_for_texture(mono_tex);
+                self.text_atlas
+                    .mono
+                    .reset_in_place(self.selectors.sel_replace_region);
+                self.purge_rebuilds = self.purge_rebuilds.saturating_add(1);
+                rebuilt = true;
+            } else if self.text_atlas.mono.entry_count == 0 && self.text_atlas.mono.shelves.is_empty()
+            {
+                // Ensure the pinned 2x2 solid-alpha patch is resident after `purge_caches()` even
+                // if the driver kept backing pages intact.
+                upload_solid_patch(mono_tex, self.selectors.sel_replace_region);
+            }
+            let color_tex = self.text_atlas.color.texture.as_non_null();
+            if set_resource_purgeable_state(color_tex, sel, MTL_PURGEABLE_STATE_NON_VOLATILE)
+                == MTL_PURGEABLE_STATE_EMPTY
+            {
+                self.pending_uploads.drop_for_texture(color_tex);
+                self.text_atlas
+                    .color
+                    .reset_in_place(self.selectors.sel_replace_region);
+                self.purge_rebuilds = self.purge_rebuilds.saturating_add(1);
+                rebuilt = true;
+            }
+            let sprite_tex = self.sprite_cache.atlas.as_non_null();
+            if set_resource_purgeable_state(sprite_tex, sel, MTL_PURGEABLE_STATE_NON_VOLATILE)
+                == MTL_PURGEABLE_STATE_EMPTY
+            {
+                self.pending_uploads.drop_for_texture(sprite_tex);
+                self.sprite_cache.reset_atlas_metadata();
+                self.purge_rebuilds = self.purge_rebuilds.saturating_add(1);
+                rebuilt = true;
+            }
+
+            let mut emptied_dedicated = Vec::new();
+            for (&key, entry) in &self.sprite_cache.dedicated {
+                let tex = entry.texture.as_non_null();
+                if set_resource_purgeable_state(tex, sel, MTL_PURGEABLE_STATE_NON_VOLATILE)
+                    == MTL_PURGEABLE_STATE_EMPTY
+                {
+                    emptied_dedicated.push((key, tex));
+                }
+            }
+            if !emptied_dedicated.is_empty() {
+                for &(key, tex) in &emptied_dedicated {
+                    self.pending_uploads.drop_for_texture(tex);
+                    if let Some(removed) = self.sprite_cache.dedicated.remove(&key) {
+                        self.sprite_cache.dedicated_bytes = self
+                            .sprite_cache
+                            .dedicated_bytes
+                            .saturating_sub(removed.byte_len);
+                        self.purge_rebuilds = self.purge_rebuilds.saturating_add(1);
+                    }
+                }
+                self.sprite_cache.ptr_cache.retain(|_, v| {
+                    !matches!(
+                        v.resolved,
+                        ResolvedSprite::Dedicated(k)
+                            if emptied_dedicated.iter().any(|(ek, _)| *ek == k)
+                    )
+                });
+                rebuilt = true;
+            }
+
+            self.resources_volatile = false;
+            rebuilt
+        }
+
+        /// Aggressively purges Metal glyph/sprite/dedicated/staging caches on macOS memory
+        /// pressure (`WARN | CRITICAL`), immediately releasing dedicated textures, staging
+        /// buffers, pending uploads, and offscreen textures and marking persistent atlases
+        /// `MTLPurgeableStateEmpty`.
+        pub fn purge_caches(&mut self) {
+            self.wait_for_in_flight_gpu_work();
+            self.offscreen_texture = None;
+            self.pending_uploads.purge();
+            self.frame_buffers.clear();
+            self.prepared.clear();
+            self.sprite_cache.clear_all();
+            self.text_atlas.clear_all_caches();
+            let sel = self.selectors.sel_set_purgeable_state;
+            for tex in self.tracked_textures() {
+                let _ = set_resource_purgeable_state(tex, sel, MTL_PURGEABLE_STATE_EMPTY);
+            }
+            self.resources_volatile = true;
+        }
+
+        /// Queries current `MTLPurgeableState` values (`2=NonVolatile`, `3=Volatile`, `4=Empty`)
+        /// for all persistent atlas and dedicated textures without mutating state.
+        #[doc(hidden)]
+        #[must_use]
+        pub fn query_purgeable_states(&self) -> Vec<usize> {
+            let sel = self.selectors.sel_set_purgeable_state;
+            self.tracked_textures()
+                .map(|tex| {
+                    set_resource_purgeable_state(tex, sel, MTL_PURGEABLE_STATE_KEEP_CURRENT)
+                })
+                .collect()
+        }
+
+        /// Transitions all tracked atlas and dedicated textures to `MTLPurgeableStateEmpty` via
+        /// Metal's real `setPurgeableState:` API so tests can deterministically verify OS-purge
+        /// recovery without blank textures.
+        #[doc(hidden)]
+        pub fn simulate_os_purge_empty(&mut self) {
+            self.wait_for_in_flight_gpu_work();
+            let sel = self.selectors.sel_set_purgeable_state;
+            for tex in self.tracked_textures() {
+                let _ = set_resource_purgeable_state(tex, sel, MTL_PURGEABLE_STATE_EMPTY);
+            }
+            self.resources_volatile = true;
+        }
+
+        #[cfg(test)]
+        pub(super) fn test_prepare_scene_and_pending_upload_count(
+            &mut self,
+            scene: &RenderScene,
+        ) -> Result<usize, RenderError> {
+            let (phys_w, phys_h) = scene.physical_dimensions()?;
+            self.prepare_scene(scene, phys_w, phys_h)?;
+            Ok(self.pending_uploads.ops.len())
+        }
+
+        #[cfg(test)]
+        pub(super) fn test_pending_upload_count(&self) -> usize {
+            self.pending_uploads.ops.len()
         }
 
         /// Returns the raw `id<MTLDevice>` pointer for configuring `CAMetalLayer.device`.
@@ -2439,6 +2737,7 @@ fragment float4 undercurl_frag(UndercurlOut in [[stage_in]]) {
                 dedicated_sprite_evictions: self.sprite_cache.dedicated_evictions,
                 total_gpu_atlas_bytes: FIXED_GPU_ATLAS_BYTES
                     .saturating_add(self.sprite_cache.live_dedicated_bytes()),
+                purge_rebuilds: self.purge_rebuilds,
                 last_draw_calls: self.last_draw_calls,
                 last_gpu_ms: self.last_gpu_ms,
             }
@@ -2488,6 +2787,7 @@ fragment float4 undercurl_frag(UndercurlOut in [[stage_in]]) {
             phys_w: u32,
             phys_h: u32,
         ) -> Result<(), RenderError> {
+            let _ = self.restore_resources_non_volatile();
             self.frame_seq = self.frame_seq.saturating_add(1);
             let current_frame = self.frame_seq;
             let completed_frame = self.completed_frame_seq;
@@ -2854,7 +3154,7 @@ fragment float4 undercurl_frag(UndercurlOut in [[stage_in]]) {
             phys_h: u32,
             clear_color: ColorRgba,
         ) -> Result<usize, RenderError> {
-            // Append queued GPU texture uploads into the same triple-buffered staging buffer so
+            // Append queued GPU texture uploads into the same double-buffered staging buffer so
             // `MTLBlitCommandEncoder` copies them in strict GPU command-queue order (zero races).
             let upload_base = if !self.pending_uploads.ops.is_empty() {
                 let base = align_vec(&mut self.prepared.staging, 16);
@@ -3233,9 +3533,12 @@ fragment float4 undercurl_frag(UndercurlOut in [[stage_in]]) {
             let (phys_w, phys_h) = scene.physical_dimensions()?;
             let _pool = AutoreleasePool::push();
 
-            let timings = self.render_to_offscreen_texture_no_readback(scene)?;
-            let texture = self
-                .offscreen_texture
+            let timings_res = self.render_to_offscreen_texture_no_readback(scene);
+            // Release offscreen readback texture unconditionally (including error paths) so idle
+            // captures retain 0 extra VRAM.
+            let offscreen = self.offscreen_texture.take();
+            let timings = timings_res?;
+            let texture = offscreen
                 .as_ref()
                 .map(|(_, _, tex)| tex.as_non_null())
                 .ok_or_else(|| {
@@ -3344,11 +3647,12 @@ fragment float4 undercurl_frag(UndercurlOut in [[stage_in]]) {
                     describe_nserror(err)
                 )));
             }
-            if self.frame_seq > self.completed_frame_seq {
+            self.poll_completed_gpu_timings();
+            if self.pending_cmd_bufs.is_empty() && self.frame_seq > self.completed_frame_seq {
                 self.completed_frame_seq = self.frame_seq;
+                self.text_atlas.reclaim_retired(self.completed_frame_seq);
+                self.sprite_cache.reclaim_retired(self.completed_frame_seq);
             }
-            self.text_atlas.reclaim_retired(self.completed_frame_seq);
-            self.sprite_cache.reclaim_retired(self.completed_frame_seq);
             self.record_cmd_buf_gpu_time(cmd_buf);
 
             Ok(OffscreenGpuTimings {
@@ -3908,7 +4212,7 @@ fragment float4 undercurl_frag(UndercurlOut in [[stage_in]]) {
         src_bounds: [f32; 4],
         flip_x: bool,
     ) -> SpriteInstance {
-        let inv = 1.0 / (ATLAS_DIM as f32);
+        let inv = 1.0 / (SPRITE_ATLAS_DIM as f32);
         let ax = tile.atlas_x as f32;
         let ay = tile.atlas_y as f32;
         let u_min = (ax + src_bounds[0]) * inv;
@@ -4190,6 +4494,13 @@ mod macos_gpu {
         }
 
         #[must_use]
+        pub const fn is_resources_volatile(&self) -> bool {
+            false
+        }
+
+        pub fn mark_resources_volatile(&mut self) {}
+
+        #[must_use]
         pub fn stats(&self) -> MetalRendererStats {
             MetalRendererStats {
                 text_atlas_entries: 0,
@@ -4205,6 +4516,7 @@ mod macos_gpu {
                 dedicated_sprite_bytes: 0,
                 dedicated_sprite_evictions: 0,
                 total_gpu_atlas_bytes: 0,
+                purge_rebuilds: 0,
                 last_draw_calls: 0,
                 last_gpu_ms: None,
             }
@@ -4243,6 +4555,58 @@ mod macos_gpu {
 }
 
 pub use macos_gpu::{MetalSceneRenderer, MTL_PIXEL_FORMAT_BGRA8_UNORM};
+
+/// [`crate::render_target::MuxRenderTarget`] wrapper sharing a single
+/// `Arc<Mutex<MetalSceneRenderer>>` across live window presentation and on-demand `mux.capture`
+/// readbacks so `--window` mode never spawns a duplicate Metal renderer.
+#[derive(Clone, Debug)]
+pub struct SharedMetalRenderTarget {
+    renderer: std::sync::Arc<std::sync::Mutex<MetalSceneRenderer>>,
+    device_name: String,
+}
+
+impl SharedMetalRenderTarget {
+    /// Wraps an already-initialized shared [`MetalSceneRenderer`].
+    #[must_use]
+    pub fn new(renderer: std::sync::Arc<std::sync::Mutex<MetalSceneRenderer>>) -> Self {
+        let device_name = renderer
+            .lock()
+            .map_or_else(|_| "Metal(shared)".to_owned(), |g| g.device_name().to_owned());
+        Self {
+            renderer,
+            device_name,
+        }
+    }
+
+    /// Returns the shared `Arc<Mutex<MetalSceneRenderer>>` handle.
+    #[must_use]
+    pub const fn shared_renderer(&self) -> &std::sync::Arc<std::sync::Mutex<MetalSceneRenderer>> {
+        &self.renderer
+    }
+}
+
+impl crate::render_target::MuxRenderTarget for SharedMetalRenderTarget {
+    fn render_frame(
+        &mut self,
+        scene: &crate::render_target::RenderScene,
+    ) -> Result<crate::render_target::RenderedFrame, crate::render_target::RenderError> {
+        let mut guard = self.renderer.lock().map_err(|_| {
+            crate::render_target::RenderError::CommandExecution(
+                "shared MetalSceneRenderer lock poisoned".into(),
+            )
+        })?;
+        let was_volatile = guard.is_resources_volatile();
+        let res = guard.render_to_offscreen_texture(scene).map(|(frame, _)| frame);
+        if was_volatile {
+            guard.mark_resources_volatile();
+        }
+        res
+    }
+
+    fn backend_name(&self) -> &str {
+        &self.device_name
+    }
+}
 
 #[cfg(all(test, target_os = "macos"))]
 mod tests {
@@ -4347,6 +4711,64 @@ mod tests {
         backing.reclaim_retired(3);
         let (_, _, _, retired_after, _) = backing.debug_counts();
         assert_eq!(retired_after, 0, "retired texture must be reclaimed after completion");
+        Ok(())
+    }
+
+    #[test]
+    fn pending_uploads_cleared_on_purge_caches_and_empty_recovery()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::sync::Arc;
+        use crate::render_target::{ColorRgba, Rect, RenderScene, SceneSprite, SceneText, TextAlign};
+        use crate::DisplayMode;
+
+        let mut gpu = MetalSceneRenderer::new()?;
+        let mut scene = RenderScene::new(
+            256,
+            128,
+            1.0,
+            ColorRgba::rgb(0, 0, 0),
+            "clean-studio",
+            DisplayMode::Boring,
+        );
+        scene.push_text(SceneText::new(
+            "t",
+            Rect::new(8.0, 8.0, 120.0, 20.0),
+            "Pending",
+            14.0,
+            false,
+            ColorRgba::rgb(255, 255, 255),
+            TextAlign::Left,
+        ));
+        scene.push_sprite(SceneSprite::new(
+            "big",
+            Rect::new(8.0, 32.0, 64.0, 64.0),
+            640,
+            640,
+            Arc::new(vec![200u8; 640 * 640 * 4]),
+        ));
+
+        // Simulate `prepare_scene` followed by `nextDrawable == nil` (pending uploads not flushed).
+        let queued = gpu.test_prepare_scene_and_pending_upload_count(&scene)?;
+        assert!(queued >= 2, "expected queued uploads for text + dedicated sprite");
+
+        // 1. `purge_caches()` must drop all staged uploads so no emptied/dropped texture is blitted.
+        gpu.purge_caches();
+        assert_eq!(
+            gpu.test_pending_upload_count(),
+            0,
+            "purge_caches() must clear pending_uploads"
+        );
+
+        // 2. OS `Empty` purge during occlusion must also drop stale ops for emptied textures.
+        let queued2 = gpu.test_prepare_scene_and_pending_upload_count(&scene)?;
+        assert!(queued2 >= 2);
+        gpu.simulate_os_purge_empty();
+        assert!(gpu.restore_resources_non_volatile());
+        assert_eq!(
+            gpu.test_pending_upload_count(),
+            0,
+            "restore_resources_non_volatile() must drop pending ops for textures that returned Empty"
+        );
         Ok(())
     }
 }

@@ -2629,6 +2629,21 @@ mod macos_text {
             })
         }
 
+        /// Clears cached glyph bitmaps, shaped line entries, and row scratch under memory pressure.
+        pub(crate) fn purge_caches(&mut self) {
+            self.runs.clear();
+            self.run_entries = 0;
+            self.run_bytes = 0;
+            self.shape_cache.clear();
+            self.shape_cache_entries = 0;
+            self.shape_cache_glyphs = 0;
+            self.shape_key_scratch.clear();
+            self.shape_key_scratch.shrink_to_fit();
+            self.row_scratch.clear();
+            self.row_scratch.shrink_to_fit();
+            self.last_gamma_lut = None;
+        }
+
         fn evict_shape_cache_lru_until(&mut self, incoming_glyphs: usize) {
             let max_entries = self.max_shape_cache_entries;
             let max_glyphs = self.max_shape_cache_glyphs;
