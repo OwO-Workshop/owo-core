@@ -1,0 +1,16 @@
+{
+  "schema_version": 1,
+  "id": "pi",
+  "name": "Pi Coding Agent",
+  "short_label": "Pi",
+  "monogram": "PI",
+  "command": "pi",
+  "args": [],
+  "process_aliases": [
+    "pi",
+    "pi-coding-agent",
+    "@mariozechner/pi-coding-agent"
+  ],
+  "icon": "helper",
+  "show_in_picker": true
+}

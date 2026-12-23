@@ -4,7 +4,7 @@
 Validates:
 1. Built-in validator self-checks (bool-vs-int, trailing newline '$' anchor,
    uniqueItems equality, nested prop/sprite semantic invariants, and non-finite JSON rejection).
-2. All 7 v2 schemas in spec/schemas/v2/*.schema.json (JSON syntax, Draft 2020-12 metadata,
+2. All v2 schemas in spec/schemas/v2/*.schema.json (JSON syntax, Draft 2020-12 metadata,
    resolvable $ref targets, compilable regex patterns, and ADR-0002 path hygiene).
 3. All fixtures in spec/schemas/v2/fixtures/valid/*.json pass their target schema and
    cross-field semantic checks, with >= 1 valid fixture per schema.
@@ -24,6 +24,7 @@ from typing import Any
 
 EXPECTED_SCHEMA_STEMS = (
     "owo-component",
+    "agent-manifest",
     "sprite",
     "biome-pack",
     "buddy-personality",
