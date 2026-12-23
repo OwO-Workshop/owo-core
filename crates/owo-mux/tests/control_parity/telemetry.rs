@@ -210,6 +210,9 @@ fn exercise(entry: TelemetryEntry, root: &Path) -> Result<Value> {
             "overview": overview_after_patch,
             "telemetry": telemetry_after_patch,
             "usage": usage_after_patch,
+            "bad_ctx_rejected": bad_ctx.as_str().is_some_and(|s| s.contains("ctx_pct")),
+            "bad_cost_rejected": bad_cost.as_str().is_some_and(|s| s.contains("cost_usd")),
+            "bad_sid_rejected": bad_sid.as_str().is_some_and(|s| s.to_ascii_lowercase().contains("not found")),
             "cleared": cleared,
             "telemetry_after_clear": telemetry_after_clear,
             "usage_after_clear": usage_after_clear,
@@ -427,10 +430,13 @@ pub(super) fn ptyd_session_telemetry_feeds_owo_stats_snapshot_without_legacy_scr
     })();
 
     stats_wake.wake();
-    let _ = stats_thread.join();
+    let stats_join = stats_thread.join();
     hw_stop.store(true, Ordering::SeqCst);
-    let _ = hw_thread.join();
+    let hw_join = hw_thread.join();
     ptyd.stop();
     let _ = fs::remove_dir_all(&root);
-    outcome
+    outcome?;
+    stats_join.map_err(|_| "stats thread panicked")??;
+    hw_join.map_err(|_| "hw broker thread panicked")??;
+    Ok(())
 }

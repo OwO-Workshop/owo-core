@@ -616,6 +616,16 @@ pub enum PatchField<T> {
     Set(T),
 }
 
+impl<T> PatchField<T> {
+    fn apply(self, slot: &mut Option<T>) {
+        match self {
+            Self::Unchanged => {}
+            Self::Clear => *slot = None,
+            Self::Set(v) => *slot = Some(v),
+        }
+    }
+}
+
 impl<'de, T: Deserialize<'de>> Deserialize<'de> for PatchField<T> {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         Option::<T>::deserialize(deserializer).map(|opt| match opt {
@@ -866,8 +876,8 @@ struct ForwardedServiceCallParams {
 }
 
 /// Builds the canonical v2 [`AbilityManifest`] registered with `owod` under `service_id = "ptyd"`,
-/// with compact JSON Schema input/output definitions for full Pillar 5 CLI + MCP parity.
-// shortcut: keep register frame < 8 KiB Darwin AF_UNIX sendspace until `owo-ctl::accept_verified` clears inherited `O_NONBLOCK` on accepted sockets.
+/// with compact JSON Schema input definitions for full Pillar 5 CLI + MCP parity.
+// shortcut: keep service.register frame < 8 KiB Darwin AF_UNIX sendspace (owod uses O_NONBLOCK reactor); omits output_schema and lists core session_telemetry keys.
 #[must_use]
 pub fn build_ability_manifest() -> AbilityManifest {
     let schema = |req: &[&str], props: &[(&str, &str)]| -> Map<String, Value> {
@@ -1564,16 +1574,7 @@ impl PtydService {
                 record.provider.as_deref(),
                 registry,
             );
-            if agent_profile == "generic_shell" {
-                if let Some(explicit_agent) = explicit_telemetry
-                    .as_ref()
-                    .and_then(|t| t.agent.as_deref())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    agent_profile = explicit_agent.to_owned();
-                }
-            }
+            apply_explicit_agent_profile(&mut agent_profile, explicit_telemetry.as_ref());
             let (ctx_pct, telemetry_source) = if let Some(ref explicit) = explicit_telemetry {
                 (explicit.effective_ctx_pct(), Some(explicit.source))
             } else if metrics.alive && profile.capabilities().supports_ctx {
@@ -1666,16 +1667,7 @@ impl PtydService {
                 record.provider.as_deref(),
                 registry,
             );
-            if agent_profile == "generic_shell" {
-                if let Some(explicit_agent) = explicit_telemetry
-                    .as_ref()
-                    .and_then(|t| t.agent.as_deref())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    agent_profile = explicit_agent.to_owned();
-                }
-            }
+            apply_explicit_agent_profile(&mut agent_profile, explicit_telemetry.as_ref());
             let (ctx_pct, telemetry_source) = match explicit_telemetry.as_ref() {
                 Some(explicit) => (explicit.effective_ctx_pct(), Some(explicit.source)),
                 None => (None, None),
@@ -1764,6 +1756,12 @@ impl PtydService {
 
         self.drain_pty_telemetry_at(now);
 
+        if !patch.clear && !patch.has_any_field() {
+            return Err(PtydError::InvalidParams(
+                "session_telemetry requires at least one field or clear=true".into(),
+            ));
+        }
+
         if patch.clear && !patch.has_any_field() {
             let _ = self.telemetry.remove(&canonical_id);
             self.ever_published_usage = true;
@@ -1787,36 +1785,57 @@ impl PtydService {
         };
         candidate.source = TelemetrySource::Explicit;
 
-        apply_non_empty_patch_text("agent", &patch.agent, &mut candidate.agent)?;
-        apply_non_empty_patch_text("provider", &patch.provider, &mut candidate.provider)?;
-        apply_non_empty_patch_text("model", &patch.model, &mut candidate.model)?;
+        let SessionTelemetryPatch {
+            clear: patch_clear,
+            agent,
+            provider,
+            model,
+            ctx_pct,
+            tokens,
+            cost_usd,
+            status,
+            attention_kind,
+            attention_message,
+            progress,
+            resume_id,
+            quota,
+            ..
+        } = patch;
 
-        match &patch.tokens {
+        apply_non_empty_patch_text("agent", &agent, &mut candidate.agent)?;
+        apply_non_empty_patch_text("provider", &provider, &mut candidate.provider)?;
+        apply_non_empty_patch_text("model", &model, &mut candidate.model)?;
+
+        let incoming_ctx_tokens = match &tokens {
+            PatchField::Set(inc) => inc.context_used.is_some() || inc.context_window.is_some(),
+            _ => false,
+        };
+        let incoming_has_context_used = match &tokens {
+            PatchField::Set(inc) => inc.context_used.is_some(),
+            _ => false,
+        };
+        match tokens {
             PatchField::Unchanged => {}
             PatchField::Clear => candidate.tokens = None,
             PatchField::Set(inc) => {
                 let mut merged = candidate.tokens.unwrap_or_default();
-                merge_token_usage(&mut merged, *inc);
+                merge_token_usage(&mut merged, inc);
                 candidate.tokens = (!merged.is_empty()).then_some(merged);
             }
         }
 
-        match patch.ctx_pct {
+        let explicit_ctx_clear = matches!(ctx_pct, PatchField::Clear);
+        match ctx_pct {
             PatchField::Unchanged => {
-                if let PatchField::Set(inc) = &patch.tokens {
-                    if inc.context_used.is_some() || inc.context_window.is_some() {
-                        if let Some(derived) =
-                            candidate.tokens.as_ref().and_then(TokenUsage::derived_ctx_pct)
-                        {
-                            candidate.ctx_pct = Some(derived);
-                        }
-                    }
+                if incoming_ctx_tokens {
+                    candidate.ctx_pct =
+                        candidate.tokens.as_ref().and_then(TokenUsage::derived_ctx_pct);
                 }
             }
             PatchField::Clear => {
                 candidate.ctx_pct = None;
                 // Keep `effective_ctx_pct()` truthful after an explicit `ctx_pct: null` clear.
-                if matches!(patch.tokens, PatchField::Unchanged) {
+                if !incoming_has_context_used {
                     if let Some(ref mut tok) = candidate.tokens {
                         tok.context_used = None;
                         if tok.is_empty() {
@@ -1828,74 +1847,42 @@ impl PtydService {
             PatchField::Set(pct) => candidate.ctx_pct = Some(pct),
         }
 
-        match patch.cost_usd {
-            PatchField::Unchanged => {}
-            PatchField::Clear => candidate.cost_usd = None,
-            PatchField::Set(cost) => candidate.cost_usd = Some(cost),
-        }
-
-        match patch.status {
-            PatchField::Unchanged => {}
-            PatchField::Clear | PatchField::Set(OscProgramStatusState::Clear) => {
-                candidate.status = None;
-                candidate.attention_kind = None;
-                candidate.attention_message = None;
-                candidate.progress = None;
-            }
-            PatchField::Set(status) => {
-                candidate.status = Some(status);
-                if status != OscProgramStatusState::Blocked
-                    && matches!(patch.attention_kind, PatchField::Unchanged)
-                {
-                    candidate.attention_kind = None;
-                }
-                if !matches!(
-                    status,
-                    OscProgramStatusState::Blocked | OscProgramStatusState::Error
-                ) && matches!(patch.attention_message, PatchField::Unchanged)
-                {
-                    candidate.attention_message = None;
-                }
-                if !matches!(
-                    status,
-                    OscProgramStatusState::Working | OscProgramStatusState::Blocked
-                ) && matches!(patch.progress, PatchField::Unchanged)
-                {
-                    candidate.progress = None;
-                }
-            }
-        }
-
-        match patch.attention_kind {
+        cost_usd.apply(&mut candidate.cost_usd);
+        let kind_changed = !matches!(attention_kind, PatchField::Unchanged);
+        match attention_kind {
             PatchField::Unchanged => {}
             PatchField::Clear | PatchField::Set(OscProgramStatusKind::None) => {
                 candidate.attention_kind = None;
             }
             PatchField::Set(kind) => candidate.attention_kind = Some(kind),
         }
+        let msg_changed = !matches!(attention_message, PatchField::Unchanged);
+        attention_message.apply(&mut candidate.attention_message);
+        let progress_changed = !matches!(progress, PatchField::Unchanged);
+        progress.apply(&mut candidate.progress);
+        resume_id.apply(&mut candidate.resume_id);
+        quota.apply(&mut candidate.quota);
 
-        match &patch.attention_message {
+        match status {
             PatchField::Unchanged => {}
-            PatchField::Clear => candidate.attention_message = None,
-            PatchField::Set(msg) => candidate.attention_message = Some(msg.clone()),
-        }
-
-        match patch.progress {
-            PatchField::Unchanged => {}
-            PatchField::Clear => candidate.progress = None,
-            PatchField::Set(p) => candidate.progress = Some(p),
-        }
-
-        match &patch.resume_id {
-            PatchField::Unchanged => {}
-            PatchField::Clear => candidate.resume_id = None,
-            PatchField::Set(r) => candidate.resume_id = Some(r.clone()),
-        }
-
-        match &patch.quota {
-            PatchField::Unchanged => {}
-            PatchField::Clear => candidate.quota = None,
-            PatchField::Set(q) => candidate.quota = Some(q.clone()),
+            PatchField::Clear => {
+                apply_status_transition(
+                    &mut candidate,
+                    OscProgramStatusState::Clear,
+                    false,
+                    false,
+                    false,
+                );
+            }
+            PatchField::Set(next_status) => {
+                apply_status_transition(
+                    &mut candidate,
+                    next_status,
+                    kind_changed,
+                    msg_changed,
+                    progress_changed,
+                );
+            }
         }
 
         candidate
@@ -1906,18 +1893,17 @@ impl PtydService {
                 candidate.cost_usd = Some(0.0);
             }
         }
-        if candidate.ctx_pct.is_none() && !matches!(patch.ctx_pct, PatchField::Clear) {
+        if candidate.ctx_pct.is_none() && !explicit_ctx_clear {
             candidate.ctx_pct = candidate.tokens.as_ref().and_then(TokenUsage::derived_ctx_pct);
         }
         candidate.updated_unix_ms = crate::db::now_unix_ms();
 
-        let immediate = patch.clear
+        let immediate = patch_clear
             || prev_status != candidate.status
             || prev_attention_kind != candidate.attention_kind
             || prev_attention_message != candidate.attention_message;
 
         self.telemetry.insert(canonical_id.clone(), candidate.clone());
-        self.exited_telemetry_cleared.remove(&canonical_id);
         self.ever_published_usage = true;
         self.mark_telemetry_dirty(immediate, now);
 
@@ -1963,6 +1949,14 @@ impl PtydService {
 
     fn apply_pty_telemetry_event(&mut self, ev: PtyTelemetryEvent, now: Instant) -> bool {
         let sid = ev.session_id;
+        // Ignore stale events from a previously closed or respawned PTY sharing the same session_id.
+        if !self
+            .live_ptys
+            .get(&sid)
+            .is_some_and(|pty| pty.child_pid() == ev.child_pid)
+        {
+            return false;
+        }
         match ev.update {
             PtyTelemetryUpdate::ChildExited => {
                 self.exited_telemetry_cleared.insert(sid.clone());
@@ -1974,21 +1968,12 @@ impl PtydService {
                 false
             }
             PtyTelemetryUpdate::ProgramStatus(status) => {
-                if !self.live_ptys.contains_key(&sid) {
-                    return false;
-                }
                 self.apply_osc_program_status(&sid, status, now)
             }
             PtyTelemetryUpdate::SessionResume(resume) => {
-                if !self.live_ptys.contains_key(&sid) {
-                    return false;
-                }
                 self.apply_osc_session_resume(&sid, resume, now)
             }
             PtyTelemetryUpdate::CompactTelemetry(incoming) => {
-                if !self.live_ptys.contains_key(&sid) {
-                    return false;
-                }
                 self.apply_osc_compact_telemetry(&sid, *incoming, now)
             }
         }
@@ -2008,10 +1993,7 @@ impl PtydService {
                 || entry.attention_kind.is_some()
                 || entry.attention_message.is_some()
                 || entry.progress.is_some();
-            entry.status = None;
-            entry.attention_kind = None;
-            entry.attention_message = None;
-            entry.progress = None;
+            apply_status_transition(entry, OscProgramStatusState::Clear, false, false, false);
             entry.updated_unix_ms = crate::db::now_unix_ms();
             if is_telemetry_empty(entry) {
                 self.telemetry.remove(sid);
@@ -2023,26 +2005,14 @@ impl PtydService {
             return had_status;
         }
 
-        let entry = self
-            .telemetry
-            .entry(sid.to_owned())
-            .or_insert_with(|| SessionTelemetry {
-                source: TelemetrySource::Explicit,
-                ..SessionTelemetry::default()
-            });
+        let entry = self.telemetry.entry(sid.to_owned()).or_default();
         entry.source = TelemetrySource::Explicit;
         entry.status = Some(status.state);
         entry.attention_kind = (status.state == OscProgramStatusState::Blocked
             && status.kind != OscProgramStatusKind::None)
             .then_some(status.kind);
-        if status.message.is_some() {
-            entry.attention_message = status.message;
-        } else if !matches!(
-            status.state,
-            OscProgramStatusState::Blocked | OscProgramStatusState::Error
-        ) {
-            entry.attention_message = None;
-        }
+        // OSC 7501 is a full status report; replace attention_message unconditionally.
+        entry.attention_message = status.message;
         entry.progress = status.progress;
         if let Some(app) = status.app {
             entry.agent = Some(app);
@@ -2074,13 +2044,7 @@ impl PtydService {
             return had_resume;
         }
 
-        let entry = self
-            .telemetry
-            .entry(sid.to_owned())
-            .or_insert_with(|| SessionTelemetry {
-                source: TelemetrySource::Explicit,
-                ..SessionTelemetry::default()
-            });
+        let entry = self.telemetry.entry(sid.to_owned()).or_default();
         entry.source = TelemetrySource::Explicit;
         if let Some(tok) = resume.resume.or(resume.session_id) {
             entry.resume_id = Some(tok);
@@ -2107,13 +2071,7 @@ impl PtydService {
         let prev_kind = prev.and_then(|t| t.attention_kind);
         let prev_msg = prev.and_then(|t| t.attention_message.clone());
 
-        let entry = self
-            .telemetry
-            .entry(sid.to_owned())
-            .or_insert_with(|| SessionTelemetry {
-                source: TelemetrySource::Explicit,
-                ..SessionTelemetry::default()
-            });
+        let entry = self.telemetry.entry(sid.to_owned()).or_default();
         entry.source = TelemetrySource::Explicit;
         if let Some(agent) = incoming.agent {
             entry.agent = Some(agent);
@@ -2124,6 +2082,9 @@ impl PtydService {
         if let Some(model) = incoming.model {
             entry.model = Some(model);
         }
+        let incoming_ctx_tokens = incoming
+            .tokens
+            .is_some_and(|t| t.context_used.is_some() || t.context_window.is_some());
         if let Some(inc_tokens) = incoming.tokens {
             let mut merged = entry.tokens.unwrap_or_default();
             merge_token_usage(&mut merged, inc_tokens);
@@ -2131,40 +2092,26 @@ impl PtydService {
         }
         if let Some(pct) = incoming.ctx_pct {
             entry.ctx_pct = Some(pct);
-        } else if let Some(derived) = entry.tokens.as_ref().and_then(TokenUsage::derived_ctx_pct) {
-            entry.ctx_pct = Some(derived);
+        } else if incoming_ctx_tokens || entry.ctx_pct.is_none() {
+            entry.ctx_pct = entry.tokens.as_ref().and_then(TokenUsage::derived_ctx_pct);
         }
         if let Some(cost) = incoming.cost_usd {
             entry.cost_usd = Some(cost);
         }
-        if let Some(status) = incoming.status {
-            if status.is_clear() {
-                entry.status = None;
-                entry.attention_kind = None;
-                entry.attention_message = None;
-                entry.progress = None;
-            } else {
-                entry.status = Some(status);
-                if status != OscProgramStatusState::Blocked && incoming.attention_kind.is_none() {
-                    entry.attention_kind = None;
-                }
-                if !matches!(
-                    status,
-                    OscProgramStatusState::Blocked | OscProgramStatusState::Error
-                ) && incoming.attention_message.is_none()
-                {
-                    entry.attention_message = None;
-                }
-            }
-        }
+        let has_kind = incoming.attention_kind.is_some();
         if let Some(kind) = incoming.attention_kind {
             entry.attention_kind = (kind != OscProgramStatusKind::None).then_some(kind);
         }
+        let has_msg = incoming.attention_message.is_some();
         if let Some(msg) = incoming.attention_message {
             entry.attention_message = Some(msg);
         }
+        let has_progress = incoming.progress.is_some();
         if let Some(p) = incoming.progress {
             entry.progress = Some(p);
+        }
+        if let Some(status) = incoming.status {
+            apply_status_transition(entry, status, has_kind, has_msg, has_progress);
         }
         if let Some(r) = incoming.resume_id {
             entry.resume_id = Some(r);
@@ -2178,9 +2125,15 @@ impl PtydService {
             crate::db::now_unix_ms()
         };
 
-        let immediate = prev_status != entry.status
-            || prev_kind != entry.attention_kind
-            || prev_msg != entry.attention_message;
+        let next_status = entry.status;
+        let next_kind = entry.attention_kind;
+        let next_msg = entry.attention_message.clone();
+        if is_telemetry_empty(entry) {
+            self.telemetry.remove(sid);
+        }
+
+        let immediate =
+            prev_status != next_status || prev_kind != next_kind || prev_msg != next_msg;
         self.ever_published_usage = true;
         self.mark_telemetry_dirty(immediate, now);
         true
@@ -2687,6 +2640,10 @@ impl PtydService {
                     cfg.initial_scrollback = snap;
                 }
                 prev.terminate();
+                if self.telemetry.remove(&sid).is_some() {
+                    self.ever_published_usage = true;
+                    self.mark_telemetry_dirty(true, Instant::now());
+                }
             } else if let Ok(Some(saved)) = self.store.load_session_scrollback(&sid) {
                 cfg.initial_scrollback = saved;
             }
@@ -2840,6 +2797,10 @@ impl PtydService {
                 }
                 pty.terminate();
                 stopped_live_ids.push(sid.clone());
+            }
+            if self.telemetry.remove(sid).is_some() {
+                self.ever_published_usage = true;
+                self.mark_telemetry_dirty(true, Instant::now());
             }
         }
 
@@ -3445,36 +3406,25 @@ impl PtydService {
         &mut self,
     ) -> Result<(SummaryState, Map<String, Value>), PtydError> {
         self.drain_pty_telemetry();
+        let rank = |sid: &str, t: &SessionTelemetry| {
+            (
+                self.live_ptys
+                    .get(sid)
+                    .is_some_and(LivePtySession::is_alive),
+                t.effective_ctx_pct().is_some() || t.quota.is_some(),
+                t.updated_unix_ms,
+                Reverse(sid.to_owned()),
+            )
+        };
         let selected = self
             .telemetry
             .iter()
-            .max_by(|(sid_a, a), (sid_b, b)| {
-                let key_a = (
-                    self.live_ptys
-                        .get(sid_a.as_str())
-                        .is_some_and(LivePtySession::is_alive),
-                    a.effective_ctx_pct().is_some() || a.quota.is_some(),
-                    a.updated_unix_ms,
-                    Reverse(sid_a.as_str()),
-                );
-                let key_b = (
-                    self.live_ptys
-                        .get(sid_b.as_str())
-                        .is_some_and(LivePtySession::is_alive),
-                    b.effective_ctx_pct().is_some() || b.quota.is_some(),
-                    b.updated_unix_ms,
-                    Reverse(sid_b.as_str()),
-                );
-                key_a.cmp(&key_b)
-            })
+            .max_by_key(|(sid, t)| rank(sid.as_str(), t))
             .map(|(sid, t)| (sid.clone(), t.clone()));
 
         let mut payload = Map::new();
         payload.insert("service_id".into(), Value::String(SERVICE_ID.to_owned()));
-        payload.insert(
-            "source".into(),
-            json!(TelemetrySource::Explicit),
-        );
+        payload.insert("source".into(), json!(TelemetrySource::Explicit));
 
         let summary_state = match selected {
             Some((sid, t)) => {
@@ -3500,21 +3450,11 @@ impl PtydService {
                     }
                 }
                 if let Some(ref quota) = t.quota {
-                    match quota.five_h_pct {
-                        Some(v) => {
-                            payload.insert("window_5h_pct".into(), Value::from(v));
-                        }
-                        None => {
-                            payload.insert("window_5h_pct".into(), Value::Null);
-                        }
+                    if let Some(v) = quota.five_h_pct {
+                        payload.insert("window_5h_pct".into(), Value::from(v));
                     }
-                    match quota.seven_d_pct {
-                        Some(v) => {
-                            payload.insert("window_7d_pct".into(), Value::from(v));
-                        }
-                        None => {
-                            payload.insert("window_7d_pct".into(), Value::Null);
-                        }
+                    if let Some(v) = quota.seven_d_pct {
+                        payload.insert("window_7d_pct".into(), Value::from(v));
                     }
                 }
                 if let Some(cost) = t.cost_usd {
@@ -3543,8 +3483,6 @@ impl PtydService {
                 payload.insert("clear".into(), Value::Bool(true));
                 payload.insert("session_id".into(), Value::Null);
                 payload.insert("ctx_pct".into(), Value::Null);
-                payload.insert("window_5h_pct".into(), Value::Null);
-                payload.insert("window_7d_pct".into(), Value::Null);
                 payload.insert(
                     "updated_unix_ms".into(),
                     Value::from(crate::db::now_unix_ms()),
@@ -3573,6 +3511,55 @@ impl Drop for PtydService {
         if let Err(err) = self.flush_dirty_sizes() {
             eprintln!("owo-ptyd: failed to flush dirty session sizes on drop: {err}");
         }
+    }
+}
+
+fn apply_explicit_agent_profile(
+    agent_profile: &mut String,
+    explicit: Option<&SessionTelemetry>,
+) {
+    if agent_profile == "generic_shell" {
+        if let Some(agent) = explicit
+            .and_then(|t| t.agent.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            *agent_profile = agent.to_owned();
+        }
+    }
+}
+
+fn apply_status_transition(
+    entry: &mut SessionTelemetry,
+    status: OscProgramStatusState,
+    preserve_kind: bool,
+    preserve_msg: bool,
+    preserve_progress: bool,
+) {
+    if status.is_clear() {
+        entry.status = None;
+        entry.attention_kind = None;
+        entry.attention_message = None;
+        entry.progress = None;
+        return;
+    }
+    entry.status = Some(status);
+    if status != OscProgramStatusState::Blocked && !preserve_kind {
+        entry.attention_kind = None;
+    }
+    if !matches!(
+        status,
+        OscProgramStatusState::Blocked | OscProgramStatusState::Error
+    ) && !preserve_msg
+    {
+        entry.attention_message = None;
+    }
+    if !matches!(
+        status,
+        OscProgramStatusState::Working | OscProgramStatusState::Blocked
+    ) && !preserve_progress
+    {
+        entry.progress = None;
     }
 }
 
@@ -4440,29 +4427,11 @@ fn emit_domain_event_notify(stream: &mut UnixStream, topic: &str, action: &str) 
     );
 }
 
-fn publish_state_call(
-    client: &mut CtlClient<UnixStream>,
+fn state_publish_params(
     key: &str,
     summary_state: SummaryState,
     payload: Map<String, Value>,
-) {
-    let mut state_params = Map::new();
-    state_params.insert("service_id".into(), Value::String(SERVICE_ID.to_owned()));
-    state_params.insert("key".into(), Value::String(key.to_owned()));
-    state_params.insert(
-        "summary_state".into(),
-        serde_json::to_value(summary_state).unwrap_or(Value::String("idle".into())),
-    );
-    state_params.insert("payload".into(), Value::Object(payload));
-    let _ = client.call("state.publish", state_params);
-}
-
-fn write_state_publish_notify(
-    stream: &mut UnixStream,
-    key: &str,
-    summary_state: SummaryState,
-    payload: Map<String, Value>,
-) {
+) -> Map<String, Value> {
     let mut params = Map::new();
     params.insert("service_id".into(), Value::String(SERVICE_ID.to_owned()));
     params.insert("key".into(), Value::String(key.to_owned()));
@@ -4471,13 +4440,34 @@ fn write_state_publish_notify(
         serde_json::to_value(summary_state).unwrap_or(Value::String("idle".into())),
     );
     params.insert("payload".into(), Value::Object(payload));
+    params
+}
+
+fn publish_state_call(
+    client: &mut CtlClient<UnixStream>,
+    key: &str,
+    summary_state: SummaryState,
+    payload: Map<String, Value>,
+) {
+    let _ = client.call(
+        "state.publish",
+        state_publish_params(key, summary_state, payload),
+    );
+}
+
+fn write_state_publish_notify(
+    stream: &mut UnixStream,
+    key: &str,
+    summary_state: SummaryState,
+    payload: Map<String, Value>,
+) {
     let _ = write_frame(
         stream,
         &Envelope::Notify {
             method: "state.publish".to_owned(),
             seq: None,
             ts_ms: None,
-            params,
+            params: state_publish_params(key, summary_state, payload),
         },
         MAX_FRAME_BYTES,
     );
@@ -4487,7 +4477,10 @@ fn publish_state_notify(stream: &mut UnixStream, service: &Arc<Mutex<PtydService
     let (summary_state, payload) = match service.lock() {
         Ok(mut guard) => match guard.build_state_projection() {
             Ok(pair) => pair,
-            Err(_) => return,
+            Err(err) => {
+                eprintln!("owo-ptyd: failed to build ptyd.overview projection: {err}");
+                return;
+            }
         },
         Err(_) => return,
     };
@@ -4497,10 +4490,28 @@ fn publish_state_notify(stream: &mut UnixStream, service: &Arc<Mutex<PtydService
 fn publish_telemetry_bundle_notify(stream: &mut UnixStream, service: &Arc<Mutex<PtydService>>) {
     let (overview, telemetry, usage) = match service.lock() {
         Ok(mut guard) => {
-            let overview = guard.build_state_projection().ok();
-            let telemetry = guard.build_telemetry_projection().ok();
+            let overview = match guard.build_state_projection() {
+                Ok(v) => Some(v),
+                Err(err) => {
+                    eprintln!("owo-ptyd: failed to build ptyd.overview projection: {err}");
+                    None
+                }
+            };
+            let telemetry = match guard.build_telemetry_projection() {
+                Ok(v) => Some(v),
+                Err(err) => {
+                    eprintln!("owo-ptyd: failed to build ptyd.telemetry projection: {err}");
+                    None
+                }
+            };
             let usage = if guard.should_publish_usage() {
-                guard.build_usage_projection().ok()
+                match guard.build_usage_projection() {
+                    Ok(v) => Some(v),
+                    Err(err) => {
+                        eprintln!("owo-ptyd: failed to build ptyd.usage projection: {err}");
+                        None
+                    }
+                }
             } else {
                 None
             };

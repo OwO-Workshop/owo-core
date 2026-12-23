@@ -244,6 +244,7 @@ pub enum PtyTelemetryUpdate {
 #[derive(Debug, Clone, PartialEq)]
 pub struct PtyTelemetryEvent {
     pub session_id: String,
+    pub child_pid: u32,
     pub update: PtyTelemetryUpdate,
 }
 
@@ -529,16 +530,25 @@ impl PtyLogSink {
 
 struct PtyTelemetrySink {
     session_id: String,
+    child_pid: u32,
     tx: Option<SyncSender<PtyTelemetryEvent>>,
+    dropped: Arc<AtomicU64>,
 }
 
 impl PtyTelemetrySink {
     fn emit(&self, update: PtyTelemetryUpdate) {
-        if let Some(tx) = self.tx.as_ref() {
-            let _ = tx.try_send(PtyTelemetryEvent {
+        let Some(tx) = self.tx.as_ref() else {
+            return;
+        };
+        if tx
+            .try_send(PtyTelemetryEvent {
                 session_id: self.session_id.clone(),
+                child_pid: self.child_pid,
                 update,
-            });
+            })
+            .is_err()
+        {
+            self.dropped.fetch_add(1, Ordering::Relaxed);
         }
     }
 }
@@ -750,9 +760,9 @@ impl SemanticEventExtractor {
             self.osc_overflow = false;
             return;
         }
-        let raw = String::from_utf8_lossy(&self.osc_buf).into_owned();
-        self.osc_buf.clear();
-        let Some((code, body)) = raw.split_once(';') else {
+        let buf = std::mem::take(&mut self.osc_buf);
+        let raw_lossy = String::from_utf8_lossy(&buf);
+        let Some((code, body)) = raw_lossy.split_once(';') else {
             return;
         };
         match code {
@@ -818,19 +828,34 @@ impl SemanticEventExtractor {
                 }
             }
             "7501" => {
-                if let Some(status) = parse_osc_program_status(&raw) {
-                    telemetry_out.push(PtyTelemetryUpdate::ProgramStatus(status));
+                if let Ok(strict) = std::str::from_utf8(&buf) {
+                    if let Some(status) = parse_osc_program_status(strict) {
+                        telemetry_out.push(PtyTelemetryUpdate::ProgramStatus(status));
+                    }
                 }
             }
             "7577" => {
-                if let Some(resume) = parse_osc_session_resume(&raw) {
-                    telemetry_out.push(PtyTelemetryUpdate::SessionResume(resume));
+                if let Ok(strict) = std::str::from_utf8(&buf) {
+                    if let Some(resume) = parse_osc_session_resume(strict) {
+                        telemetry_out.push(PtyTelemetryUpdate::SessionResume(resume));
+                    }
                 }
             }
             "21337" => {
-                if let Some(telemetry) = parse_osc_telemetry_payload(&raw) {
-                    telemetry_out.push(PtyTelemetryUpdate::CompactTelemetry(Box::new(telemetry)));
-                } else if let Some(status) = parse_osc_program_status(&raw) {
+                let Ok(strict) = std::str::from_utf8(&buf) else {
+                    return;
+                };
+                let is_versioned = strict
+                    .strip_prefix("21337;")
+                    .and_then(|rest| rest.split(';').next())
+                    .and_then(|seg| seg.split_once('='))
+                    .is_some_and(|(k, _)| k.trim().eq_ignore_ascii_case("v"));
+                if is_versioned {
+                    if let Some(telemetry) = parse_osc_telemetry_payload(strict) {
+                        telemetry_out
+                            .push(PtyTelemetryUpdate::CompactTelemetry(Box::new(telemetry)));
+                    }
+                } else if let Some(status) = parse_osc_program_status(strict) {
                     telemetry_out.push(PtyTelemetryUpdate::ProgramStatus(status));
                 }
             }
@@ -1022,7 +1047,9 @@ impl LivePtySession {
         };
         let telemetry_sink = PtyTelemetrySink {
             session_id: session_id.clone(),
+            child_pid,
             tx: telemetry_tx,
+            dropped: Arc::clone(&dropped_log_chunks),
         };
         let reader_name = format!("ptyd-read-{child_pid}");
         let reader_thread = match thread::Builder::new().name(reader_name).spawn(move || {
@@ -2373,15 +2400,21 @@ mod teardown {
         assert_eq!(t.status, Some(OscProgramStatusState::Working));
         assert_eq!(t.attention_message.as_deref(), Some(long_msg.as_str()));
 
-        // 4. Malformed / out-of-range OSC 21337;v=2 fails closed with zero emission.
-        telemetry.clear();
-        ex.feed_chunk(
-            b"\x1b]21337;v=2;ctx=101;cost=-1.0\x07",
-            t0,
-            &mut events,
-            &mut telemetry,
-        );
-        assert!(telemetry.is_empty());
+        // 4. Malformed / out-of-range / unsupported-version / invalid-UTF8 OSC 21337;v=*
+        //    must fail closed even when a valid `status=` field is also present.
+        for bad in [
+            b"\x1b]21337;v=2;ctx=101;cost=-1.0\x07".as_slice(),
+            b"\x1b]21337;v=2;status=blocked;ctx=101;cost=-1.0\x07".as_slice(),
+            b"\x1b]21337;v=99;status=blocked\x07".as_slice(),
+            b"\x1b]21337;v=2;agent=pi\xff;status=working\x07".as_slice(),
+        ] {
+            telemetry.clear();
+            ex.feed_chunk(bad, t0, &mut events, &mut telemetry);
+            assert!(
+                telemetry.is_empty(),
+                "expected malformed OSC 21337 to fail closed, got {telemetry:?}"
+            );
+        }
         Ok(())
     }
 }

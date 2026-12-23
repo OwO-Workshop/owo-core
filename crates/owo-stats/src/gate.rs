@@ -503,60 +503,50 @@ impl StatsEngine {
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
             if explicit_clear {
-                self.usage.ctx_pct = None;
-                self.ctx_from_ptyd = false;
-                if self.window_5h_from_ptyd {
-                    self.usage.window_5h_pct = None;
-                    self.window_5h_from_ptyd = false;
-                }
-                if self.window_7d_from_ptyd {
-                    self.usage.window_7d_pct = None;
-                    self.window_7d_from_ptyd = false;
-                }
+                let _ = self.clear_ptyd_owned_usage();
+                return self.usage != prev;
             }
-            let has_ctx_key = has_any_key(payload, &["ctx_pct", "context_pct", "ctx"]);
-            let has_5h_key =
-                has_any_key(payload, &["window_5h_pct", "usage_5h_pct", "5h_pct", "5h"]);
-            let has_7d_key =
-                has_any_key(payload, &["window_7d_pct", "usage_7d_pct", "7d_pct", "7d"]);
-
-            if let Some(next_usage) = self.usage.merge_from_map(payload) {
-                self.usage = next_usage;
-            }
-            if has_ctx_key {
-                self.ctx_from_ptyd = self.usage.ctx_pct.is_some();
-            } else if self.ctx_from_ptyd {
-                self.usage.ctx_pct = None;
-                self.ctx_from_ptyd = false;
-            }
-            if has_5h_key {
-                self.window_5h_from_ptyd = self.usage.window_5h_pct.is_some();
-            } else if self.window_5h_from_ptyd {
-                self.usage.window_5h_pct = None;
-                self.window_5h_from_ptyd = false;
-            }
-            if has_7d_key {
-                self.window_7d_from_ptyd = self.usage.window_7d_pct.is_some();
-            } else if self.window_7d_from_ptyd {
-                self.usage.window_7d_pct = None;
-                self.window_7d_from_ptyd = false;
-            }
+            apply_ptyd_usage_field(
+                payload,
+                &["ctx_pct", "context_pct", "ctx"],
+                &mut self.usage.ctx_pct,
+                &mut self.ctx_from_ptyd,
+                true,
+            );
+            apply_ptyd_usage_field(
+                payload,
+                &["window_5h_pct", "usage_5h_pct", "5h_pct", "5h"],
+                &mut self.usage.window_5h_pct,
+                &mut self.window_5h_from_ptyd,
+                false,
+            );
+            apply_ptyd_usage_field(
+                payload,
+                &["window_7d_pct", "usage_7d_pct", "7d_pct", "7d"],
+                &mut self.usage.window_7d_pct,
+                &mut self.window_7d_from_ptyd,
+                false,
+            );
             return self.usage != prev;
         }
         if matches!(key, "usage" | "quota" | "metrics" | "context") {
-            let has_ctx_key = has_any_key(payload, &["ctx_pct", "context_pct", "ctx"]);
-            let has_5h_key =
-                has_any_key(payload, &["window_5h_pct", "usage_5h_pct", "5h_pct", "5h"]);
-            let has_7d_key =
-                has_any_key(payload, &["window_7d_pct", "usage_7d_pct", "7d_pct", "7d"]);
+            let parsed_ctx = extract_opt_pct_field(payload, &["ctx_pct", "context_pct", "ctx"]);
+            let parsed_5h = extract_opt_pct_field(
+                payload,
+                &["window_5h_pct", "usage_5h_pct", "5h_pct", "5h"],
+            );
+            let parsed_7d = extract_opt_pct_field(
+                payload,
+                &["window_7d_pct", "usage_7d_pct", "7d_pct", "7d"],
+            );
             if let Some(next_usage) = self.usage.merge_from_map(payload) {
-                if has_ctx_key {
+                if parsed_ctx.is_some() {
                     self.ctx_from_ptyd = false;
                 }
-                if has_5h_key {
+                if parsed_5h.is_some() {
                     self.window_5h_from_ptyd = false;
                 }
-                if has_7d_key {
+                if parsed_7d.is_some() {
                     self.window_7d_from_ptyd = false;
                 }
                 if next_usage != self.usage {
@@ -791,8 +781,45 @@ fn is_hw_display_key(service_id: &str, key: &str) -> bool {
     service_id == HW_SERVICE_ID && matches!(key, STATE_KEY_HW_DISPLAY_ACTIVE | "display_active")
 }
 
-fn has_any_key(map: &Map<String, Value>, keys: &[&str]) -> bool {
-    keys.iter().any(|k| map.contains_key(*k))
+fn extract_opt_pct_field(map: &Map<String, Value>, keys: &[&str]) -> Option<Option<f32>> {
+    for &key in keys {
+        if let Some(val) = map.get(key) {
+            if val.is_null() {
+                return Some(None);
+            }
+            if let Some(num) = val.as_f64() {
+                return Some(Some(clamp_pct(num as f32)));
+            }
+        }
+    }
+    None
+}
+
+fn apply_ptyd_usage_field(
+    payload: &Map<String, Value>,
+    keys: &[&str],
+    slot: &mut Option<f32>,
+    owned_by_ptyd: &mut bool,
+    null_clears_unowned: bool,
+) {
+    match extract_opt_pct_field(payload, keys) {
+        Some(Some(val)) => {
+            *slot = Some(val);
+            *owned_by_ptyd = true;
+        }
+        Some(None) => {
+            if *owned_by_ptyd || null_clears_unowned {
+                *slot = None;
+                *owned_by_ptyd = false;
+            }
+        }
+        None => {
+            if *owned_by_ptyd {
+                *slot = None;
+                *owned_by_ptyd = false;
+            }
+        }
+    }
 }
 
 pub(crate) fn to_json_map<T: Serialize>(value: &T) -> Result<Map<String, Value>, StatsError> {

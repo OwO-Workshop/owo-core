@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use owo_ctl::agent_profile::{
     OscProgramStatusKind, OscProgramStatusState, ProviderQuotaReading, TelemetrySource, TokenUsage,
 };
-use owo_ctl::{MAX_STATE_PAYLOAD_BYTES, RegisterParams};
+use owo_ctl::{Envelope, FRAME_HEADER_LEN, MAX_STATE_PAYLOAD_BYTES, RegisterParams};
 use owo_ptyd::{
     build_ability_manifest, CreateSessionParams, LivePtySession, PatchField, PtySpawnConfig,
     PtydConfig, PtydError, PtydService, SessionTelemetryPatch, SERVICE_ID,
@@ -249,12 +249,28 @@ fn session_telemetry_validation_partial_patch_clear_and_generic_shell_precedence
         "rejected patches must not mutate telemetry"
     );
 
-    // Explicit `ctx_pct: null` clears ctx_pct even when `tokens` previously derived it.
+    // Empty no-op patch (`clear: false` with zero fields) fails closed.
+    assert!(
+        svc.dispatch_action("session_telemetry", to_map(json!({ "session_id": "shell-1" }))?)
+            .is_err()
+    );
+
+    // Explicit `ctx_pct: null` combined with a `tokens` PATCH clears `effective_ctx_pct()`
+    // and stays cleared across subsequent unrelated patches.
     let nulled = svc.dispatch_action(
         "session_telemetry",
-        to_map(json!({ "session_id": "shell-1", "ctx_pct": null }))?,
+        to_map(json!({
+            "session_id": "shell-1",
+            "ctx_pct": null,
+            "tokens": { "output": 777 }
+        }))?,
     )?;
     assert!(nulled["telemetry"].get("ctx_pct").is_none());
+    let _ = svc.dispatch_action(
+        "session_telemetry",
+        to_map(json!({ "session_id": "shell-1", "cost_usd": 0.25 }))?,
+    )?;
+    assert_eq!(svc.session_view("shell-1")?.ctx_pct, None);
     let (_, usage_null) = svc.build_usage_projection()?;
     assert_eq!(usage_null.get("ctx_pct"), Some(&Value::Null));
 
@@ -455,7 +471,7 @@ fn state_projections_and_register_manifest_stay_within_hard_byte_budgets_under_5
         "ptyd.usage ({usage_bytes} B) exceeded {MAX_STATE_PAYLOAD_BYTES} B"
     );
 
-    // Full RegisterParams frame must stay strictly < 8 KiB Darwin AF_UNIX sendspace.
+    // Full `service.register` wire frame (including Envelope + header) must stay strictly < 8 KiB.
     let reg = RegisterParams {
         service_id: SERVICE_ID.to_owned(),
         version: env!("CARGO_PKG_VERSION").to_owned(),
@@ -465,10 +481,19 @@ fn state_projections_and_register_manifest_stay_within_hard_byte_budgets_under_5
         abilities: build_ability_manifest(),
         extra: Map::new(),
     };
-    let reg_bytes = serde_json::to_vec(&reg)?.len();
+    let reg_map = match serde_json::to_value(&reg)? {
+        Value::Object(m) => m,
+        _ => return Err("RegisterParams must serialize as object".into()),
+    };
+    let reg_env = Envelope::Req {
+        id: 1,
+        method: "service.register".to_owned(),
+        params: reg_map,
+    };
+    let reg_frame_bytes = serde_json::to_vec(&reg_env)?.len() + FRAME_HEADER_LEN;
     assert!(
-        reg_bytes < 8_192,
-        "RegisterParams ({reg_bytes} B) must stay under 8 KiB"
+        reg_frame_bytes < 8_192,
+        "full service.register wire frame ({reg_frame_bytes} B) must stay under 8 KiB"
     );
     Ok(())
 }
@@ -539,7 +564,22 @@ fn live_pty_osc_7501_7577_21337_v2_extracts_and_auto_clears_on_child_exit_and_cl
     let (_, usage_after_exit) = svc.build_usage_projection()?;
     assert_eq!(usage_after_exit.get("ctx_pct"), Some(&Value::Null));
 
-    // Also verify `session_close` auto-clears telemetry immediately on a running session.
+    // Patching telemetry on an already-exited session must NOT be wiped by subsequent drains.
+    let _ = svc.update_session_telemetry(SessionTelemetryPatch {
+        session_id: "osc-live".into(),
+        ctx_pct: PatchField::Set(33),
+        ..SessionTelemetryPatch::default()
+    })?;
+    let _ = svc.drain_pty_telemetry();
+    assert_eq!(
+        svc.get_session_telemetry("osc-live").and_then(|t| t.ctx_pct),
+        Some(33),
+        "accepted RPC patch on exited session must survive subsequent drain"
+    );
+    assert!(svc.close_session("osc-live")?);
+
+    // Also verify `session_close` auto-clears telemetry immediately on a running session,
+    // and recreating with the same session_id ignores stale OSC/exit events from the old PID.
     let _ = svc.create_session(CreateSessionParams {
         session_id: Some("close-clear".into()),
         title: "Close Clear".into(),
@@ -570,5 +610,54 @@ fn live_pty_osc_7501_7577_21337_v2_extracts_and_auto_clears_on_child_exit_and_cl
     assert!(svc.get_session_telemetry("close-clear").is_none());
     let (_, usage_after_close) = svc.build_usage_projection()?;
     assert_eq!(usage_after_close.get("ctx_pct"), Some(&Value::Null));
+    Ok(())
+}
+
+#[test]
+fn osc_21337_v2_preserves_explicit_ctx_clears_progress_and_prunes_empty_clear() -> TestResult {
+    let scratch = ScratchDir::new("osc-v2-edge")?;
+    let mut svc = PtydService::open(PtydConfig::in_dir(scratch.path()))?;
+
+    // Sequence: used/win -> explicit ctx=65 + working + progress=50 -> cost-only -> done (progress clears).
+    let script = concat!(
+        "printf '\\033]21337;v=2;used=4000;win=10000;status=working;progress=50\\007';",
+        "printf '\\033]21337;v=2;ctx=65\\007';",
+        "printf '\\033]21337;v=2;cost=0.50\\007';",
+        "printf '\\033]21337;v=2;status=done\\007';",
+        "while :; do read -r line; done"
+    );
+    let _ = svc.create_session(CreateSessionParams {
+        session_id: Some("v2-edge".into()),
+        title: "v2 Edge".into(),
+        folder_id: None,
+        host_id: None,
+        transport: None,
+        ssh_target: None,
+        program: "/bin/sh".into(),
+        args: vec!["-c".into(), script.into()],
+        cwd: None,
+        env: Vec::new(),
+        cols: 80,
+        rows: 24,
+        provider: None,
+        auth_profile: None,
+        spawn_pty: true,
+    })?;
+
+    wait_until(Duration::from_secs(5), || {
+        let t = svc.get_session_telemetry("v2-edge");
+        Ok(t.as_ref().and_then(|v| v.status) == Some(OscProgramStatusState::Done))
+    })?;
+    let t = svc
+        .get_session_telemetry("v2-edge")
+        .ok_or("missing telemetry")?;
+    assert_eq!(
+        t.ctx_pct,
+        Some(65),
+        "cost-only OSC 21337;v=2 must not revert explicit ctx_pct=65 back to 40"
+    );
+    assert_eq!(t.cost_usd, Some(0.50));
+    assert_eq!(t.progress, None, "progress must clear on status=done");
+    let _ = svc.close_session("v2-edge")?;
     Ok(())
 }

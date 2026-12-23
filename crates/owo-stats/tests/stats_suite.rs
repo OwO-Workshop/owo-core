@@ -1082,22 +1082,72 @@ fn ptyd_usage_updates_and_clears_stale_ctx_pct_across_null_clear_remove_and_snap
         "ptyd-owned 7D must clear when omitted from ptyd.usage"
     );
 
-    // 3. Re-populate via `ptyd.usage`, then clear via `clear: true`.
+    // 3. Re-populate via `ptyd.usage`, then clear via the exact `build_usage_projection()` clear
+    //    payload (`clear: true` + `ctx_pct: null`) and verify `auth.quota` 5H survives intact.
     assert!(engine.apply_state_delta(&ptyd_usage_set));
     let ptyd_usage_clear = mk_delta(
         PTYD_SERVICE_ID,
         owo_stats::STATE_KEY_PTYD_USAGE,
         false,
         Some(SummaryState::Idle),
-        Some(json!({ "clear": true })),
+        Some(json!({
+            "service_id": "ptyd",
+            "source": "explicit",
+            "clear": true,
+            "session_id": null,
+            "ctx_pct": null,
+            "window_5h_pct": null,
+            "window_7d_pct": null
+        })),
         4,
     )?;
     assert!(engine.apply_state_delta(&ptyd_usage_clear));
     let card3 = engine.build_state_publication()?;
     assert!(card3.payload.get("ctx_pct").is_none());
     assert_eq!(card3.payload.get("window_5h_pct").and_then(Value::as_f64), Some(31.0));
+    assert!(card3.payload.get("window_7d_pct").is_none());
 
-    // 4. Re-populate via `ptyd.usage`, then clear via `delta.removed = true`.
+    // 4. BTreeMap-ordered `apply_state_snapshot` (`auth.quota` before cleared `ptyd.usage`)
+    //    must preserve `auth.quota` 5H and manual `stats.set_usage`.
+    engine.set_usage(SetUsageParams {
+        ctx_pct: Some(44.0),
+        ..SetUsageParams::default()
+    });
+    let auth_entry = StateEntry {
+        service_id: "auth".to_owned(),
+        key: "quota".to_owned(),
+        summary_state: Some(SummaryState::Working),
+        payload: serde_json::from_value(json!({ "window_5h_pct": 31.0 }))?,
+        updated_at_unix_ms: 100,
+        host_id: None,
+    };
+    let cleared_ptyd_entry = StateEntry {
+        service_id: PTYD_SERVICE_ID.to_owned(),
+        key: owo_stats::STATE_KEY_PTYD_USAGE.to_owned(),
+        summary_state: Some(SummaryState::Idle),
+        payload: serde_json::from_value(json!({
+            "clear": true,
+            "ctx_pct": null,
+            "window_5h_pct": null,
+            "window_7d_pct": null
+        }))?,
+        updated_at_unix_ms: 101,
+        host_id: None,
+    };
+    let _ = engine.apply_state_snapshot(&[auth_entry, cleared_ptyd_entry]);
+    let card_snap = engine.build_state_publication()?;
+    assert_eq!(
+        card_snap.payload.get("window_5h_pct").and_then(Value::as_f64),
+        Some(31.0),
+        "cleared ptyd.usage in snapshot must not wipe auth.quota 5H"
+    );
+    assert_eq!(
+        card_snap.payload.get("ctx_pct").and_then(Value::as_f64),
+        Some(44.0),
+        "cleared ptyd.usage must not wipe manual stats.set_usage"
+    );
+
+    // 5. Re-populate via `ptyd.usage`, then clear via `delta.removed = true`.
     assert!(engine.apply_state_delta(&ptyd_usage_set));
     let ptyd_usage_removed = mk_delta(
         PTYD_SERVICE_ID,
@@ -1111,7 +1161,7 @@ fn ptyd_usage_updates_and_clears_stale_ctx_pct_across_null_clear_remove_and_snap
     let card4 = engine.build_state_publication()?;
     assert!(card4.payload.get("ctx_pct").is_none());
 
-    // 5. Snapshot absence clears ptyd-owned `ctx_pct`, while manual `stats.set_usage` survives.
+    // 6. Snapshot absence clears ptyd-owned `ctx_pct`, while manual `stats.set_usage` survives.
     assert!(engine.apply_state_delta(&ptyd_usage_set));
     assert!(engine.apply_state_snapshot(&[]));
     assert!(engine.build_state_publication()?.payload.get("ctx_pct").is_none());
