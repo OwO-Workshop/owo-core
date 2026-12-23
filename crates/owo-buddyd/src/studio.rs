@@ -491,7 +491,16 @@ pub fn summarize_fleet_health(
     let mut online_daemons = 1usize; // owod itself answered
     let mut total_daemons = 1usize;
     let mut installed_commits: BTreeMap<String, String> = BTreeMap::new();
-    let mut permissions_needing_action = 0usize;
+    // Deduplicate permission status across `auth:permissions.local` and `<svc>:permissions`,
+    // letting explicit `required: false` from a service override `auth:permissions.local`'s default.
+    struct PermActionAgg {
+        required_override: Option<bool>,
+        non_granted: bool,
+        requires_restart_granted: bool,
+        dr_unstable: bool,
+        latched: bool,
+    }
+    let mut perm_aggs: BTreeMap<(String, String), PermActionAgg> = BTreeMap::new();
 
     for entry in state_entries {
         let Some(obj) = entry.as_object() else {
@@ -512,7 +521,8 @@ pub fn summarize_fleet_health(
                 }
             }
         }
-        if key == "permissions" || key.ends_with(":permissions") {
+        let is_auth_perms = svc == "auth" && key == "permissions.local";
+        if is_auth_perms || key == "permissions" || key.ends_with(":permissions") {
             let perms = payload
                 .get("items")
                 .and_then(Value::as_array)
@@ -522,20 +532,164 @@ pub fn summarize_fleet_health(
                     let Some(pobj) = perm.as_object() else {
                         continue;
                     };
-                    let required = pobj.get("required").and_then(Value::as_bool).unwrap_or(true);
-                    let status = pobj.get("status").and_then(Value::as_str).unwrap_or("unknown");
+                    let perm_id = pobj
+                        .get("id")
+                        .or_else(|| pobj.get("permission"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("unknown");
+                    let owner_key = pobj
+                        .get("bundle_id")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map_or_else(
+                            || canonical_perm_owner_for_service(svc),
+                            canonical_perm_owner_for_bundle,
+                        );
+                    let required_explicit = pobj.get("required").and_then(Value::as_bool);
+                    let status = pobj
+                        .get("status")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("unknown")
+                        .to_ascii_lowercase();
                     let requires_restart = pobj
                         .get("requires_restart")
+                        .or_else(|| pobj.get("requires_app_restart"))
                         .and_then(Value::as_bool)
                         .unwrap_or(false);
-                    if (required && status != "granted") || (status == "granted" && requires_restart)
-                    {
-                        permissions_needing_action = permissions_needing_action.saturating_add(1);
+                    let dr_unstable = pobj.get("dr_stable").and_then(Value::as_bool)
+                        == Some(false)
+                        && (pobj
+                            .get("dr_fingerprint")
+                            .and_then(Value::as_str)
+                            .is_some_and(|s| !s.trim().is_empty())
+                            || perm_id == "code_signing");
+                    let latched = status != "granted"
+                        && (pobj
+                            .get("latched")
+                            .or_else(|| pobj.get("paused"))
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false)
+                            || matches!(status.as_str(), "latched" | "paused"));
+                    let agg = perm_aggs
+                        .entry((owner_key, perm_id.to_owned()))
+                        .or_insert(PermActionAgg {
+                            required_override: None,
+                            non_granted: false,
+                            requires_restart_granted: false,
+                            dr_unstable: false,
+                            latched: false,
+                        });
+                    if let Some(req) = required_explicit {
+                        agg.required_override = Some(req);
+                    }
+                    if !is_auth_perms {
+                        agg.non_granted = status != "granted";
+                        agg.requires_restart_granted = status == "granted" && requires_restart;
+                        agg.latched = status != "granted" && (agg.latched || latched);
+                    } else {
+                        agg.non_granted = agg.non_granted || status != "granted";
+                        agg.requires_restart_granted =
+                            agg.requires_restart_granted || (status == "granted" && requires_restart);
+                        agg.latched = agg.latched || latched;
+                    }
+                    agg.dr_unstable = agg.dr_unstable || dr_unstable;
+                }
+            }
+            if is_auth_perms {
+                for arr_key in ["latched_folders", "paused_scopes"] {
+                    if let Some(entries) = payload.get(arr_key).and_then(Value::as_array) {
+                        for item in entries {
+                            let (owner_key, perm_id) = match item {
+                                Value::String(s) => (
+                                    "dev.owo.mux".to_owned(),
+                                    normalize_folder_slug(s),
+                                ),
+                                Value::Object(m) => {
+                                    let bid = m
+                                        .get("bundle_id")
+                                        .and_then(Value::as_str)
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                        .map_or_else(
+                                            || "dev.owo.mux".to_owned(),
+                                            canonical_perm_owner_for_bundle,
+                                        );
+                                    let raw = m
+                                        .get("permission")
+                                        .or_else(|| m.get("id"))
+                                        .or_else(|| m.get("scope"))
+                                        .or_else(|| m.get("folder"))
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("");
+                                    (bid, normalize_folder_slug(raw))
+                                }
+                                _ => continue,
+                            };
+                            if perm_id.is_empty() {
+                                continue;
+                            }
+                            let agg = perm_aggs
+                                .entry((owner_key, perm_id))
+                                .or_insert(PermActionAgg {
+                                    required_override: Some(true),
+                                    non_granted: true,
+                                    requires_restart_granted: false,
+                                    dr_unstable: false,
+                                    latched: true,
+                                });
+                            agg.latched = true;
+                        }
+                    }
+                }
+                if let Some(daemons) = payload.get("bare_daemon_warnings").and_then(Value::as_array)
+                {
+                    for item in daemons {
+                        let bid = match item {
+                            Value::String(s) if !s.trim().is_empty() => {
+                                canonical_perm_owner_for_bundle(s.trim())
+                            }
+                            Value::Object(m) => match m
+                                .get("bundle_id")
+                                .or_else(|| m.get("daemon"))
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                            {
+                                Some(b) => canonical_perm_owner_for_bundle(b),
+                                None => continue,
+                            },
+                            _ => continue,
+                        };
+                        let agg = perm_aggs
+                            .entry((bid, "code_signing".to_owned()))
+                            .or_insert(PermActionAgg {
+                                required_override: Some(true),
+                                non_granted: true,
+                                requires_restart_granted: false,
+                                dr_unstable: true,
+                                latched: false,
+                            });
+                        agg.dr_unstable = true;
                     }
                 }
             }
         }
     }
+    let permissions_needing_action = perm_aggs
+        .values()
+        .filter(|agg| {
+            let required = agg.required_override.unwrap_or(true);
+            (required && agg.non_granted)
+                || agg.requires_restart_granted
+                || agg.dr_unstable
+                || agg.latched
+        })
+        .count();
 
     let mut version_mismatch_count = 0usize;
     let hub_commit = health_map
@@ -589,6 +743,42 @@ pub fn summarize_fleet_health(
         total_daemons,
         version_mismatch_count,
         permissions_needing_action,
+    }
+}
+
+fn canonical_perm_owner_for_service(svc: &str) -> String {
+    match svc {
+        "mux" => "dev.owo.mux".to_owned(),
+        "speak" => "dev.owo.speak".to_owned(),
+        "macros" => "dev.owo.macros".to_owned(),
+        "hw" | "hardware" => "dev.owo.hw-broker".to_owned(),
+        "print" => "dev.owo.print".to_owned(),
+        "frame" => "dev.owo.frame".to_owned(),
+        "buddy" => "dev.owo.buddy".to_owned(),
+        "ptyd" => "dev.owo.ptyd".to_owned(),
+        "auth" => "dev.owo.authd".to_owned(),
+        "owod" => "dev.owo.owod".to_owned(),
+        other if other.contains('.') => other.to_owned(),
+        other => format!("dev.owo.{other}"),
+    }
+}
+
+fn canonical_perm_owner_for_bundle(bundle_id: &str) -> String {
+    match bundle_id {
+        "dev.owo-workshop.owo-speak" => "dev.owo.speak".to_owned(),
+        "dev.owo.macrosd" => "dev.owo.macros".to_owned(),
+        "dev.owo.hardware" => "dev.owo.hw-broker".to_owned(),
+        "dev.owo.buddyd" => "dev.owo.buddy".to_owned(),
+        other => other.to_owned(),
+    }
+}
+
+fn normalize_folder_slug(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "documents" | "documents_folder" => "documents_folder".to_owned(),
+        "downloads" | "downloads_folder" => "downloads_folder".to_owned(),
+        "desktop" | "desktop_folder" => "desktop_folder".to_owned(),
+        other => other.to_owned(),
     }
 }
 

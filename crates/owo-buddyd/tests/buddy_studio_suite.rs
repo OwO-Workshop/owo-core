@@ -1018,3 +1018,66 @@ fn summarize_fleet_health_reads_items_and_legacy_permissions_and_frame_commit_ke
     let skewed = summarize_fleet_health(health_map.as_object(), &skewed_entries);
     assert_eq!(skewed.version_mismatch_count, 1);
 }
+
+#[test]
+fn summarize_fleet_health_unifies_auth_permissions_local_without_double_counting() {
+    use owo_buddyd::summarize_fleet_health;
+
+    let health_map = serde_json::json!({
+        "build_commit": "aaaa111",
+        "services": [
+            { "service_id": "auth", "online": true, "build_commit": "aaaa111" },
+            { "service_id": "hw", "online": true, "build_commit": "aaaa111" }
+        ]
+    });
+    let state_entries = vec![
+        serde_json::json!({
+            "service_id": "hw",
+            "key": "permissions",
+            "payload": {
+                "schema_version": 1,
+                "items": [
+                    { "id": "input_monitoring", "required": true, "status": "denied", "requires_restart": false }
+                ]
+            }
+        }),
+        serde_json::json!({
+            "service_id": "speak",
+            "key": "permissions",
+            "payload": {
+                "schema_version": 1,
+                "items": [
+                    { "id": "microphone", "required": true, "status": "granted", "requires_restart": false },
+                    { "id": "optional_probe", "required": false, "status": "not_determined", "requires_restart": false }
+                ]
+            }
+        }),
+        serde_json::json!({
+            "service_id": "auth",
+            "key": "permissions.local",
+            "payload": {
+                "schema_version": 1,
+                "host_id": "local",
+                "items": [
+                    // Duplicate of hw:permissions input_monitoring (via alias dev.owo.hardware) -> counts once.
+                    { "bundle_id": "dev.owo.hardware", "id": "input_monitoring", "status": "denied", "dr_stable": true },
+                    // Granted but unstable audited DR -> counts as 1 action.
+                    { "bundle_id": "dev.owo.mux", "id": "code_signing", "status": "granted", "dr_stable": false, "dr_fingerprint": "cdhash:abc" },
+                    // Latched folder scope -> counts as 1 action.
+                    { "bundle_id": "dev.owo.mux", "id": "documents_folder", "status": "paused", "latched": true, "dr_stable": true },
+                    // Healthy granted permission via real bundle alias -> 0 actions.
+                    { "bundle_id": "dev.owo-workshop.owo-speak", "id": "microphone", "status": "granted", "dr_stable": true },
+                    // Optional permission marked required: false by speak:permissions -> 0 actions.
+                    { "bundle_id": "dev.owo-workshop.owo-speak", "id": "optional_probe", "status": "not_determined", "dr_stable": true }
+                ],
+                "latched_folders": ["downloads"],
+                "bare_daemon_warnings": ["dev.owo.ptyd"]
+            }
+        }),
+    ];
+
+    let summary = summarize_fleet_health(health_map.as_object(), &state_entries);
+    // 1 (hw input_monitoring) + 1 (mux code_signing DR) + 1 (documents_folder)
+    // + 1 (top-level downloads_folder) + 1 (bare daemon dev.owo.ptyd DR) = 5.
+    assert_eq!(summary.permissions_needing_action, 5);
+}
