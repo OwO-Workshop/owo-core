@@ -273,7 +273,7 @@ mod macos_window {
     use std::time::{Duration, Instant};
 
     use owo_ctl::{InjectBatchParams, InjectEvent, UptimeClock};
-    use owo_mux::atlas_cache::BuddyPose;
+    use owo_mux::atlas_cache::{BuddyCatalog, BuddyPose};
     use owo_mux::audio_queue::CoreAudioBackend;
     use owo_mux::drop_stage::{
         cleanup_promise_dir, is_transient_screenshot_path, prepare_promise_dir,
@@ -289,12 +289,14 @@ mod macos_window {
     };
     use owo_mux::left_rail::KeybarKeyId;
     use owo_mux::live_data::BinaryWatch;
-    use owo_mux::metal_renderer::{MetalSceneRenderer, MTL_PIXEL_FORMAT_BGRA8_UNORM};
+    use owo_mux::metal_renderer::{
+        MetalSceneRenderer, SharedMetalRenderTarget, MAX_METAL_DRAWABLE_COUNT,
+        MTL_PIXEL_FORMAT_BGRA8_UNORM,
+    };
     use owo_mux::monitor_wire::MuxFrameStats;
     use owo_mux::MonitorOverlay;
     use owo_mux::render_target::{
-        MuxRenderTarget, Rect, RenderError, RenderScene, RenderedFrame, DEFAULT_CAPTURE_HEIGHT,
-        DEFAULT_CAPTURE_WIDTH,
+        Rect, RenderError, RenderScene, DEFAULT_CAPTURE_HEIGHT, DEFAULT_CAPTURE_WIDTH,
     };
     use owo_mux::runtime_bridge::MuxRuntime;
     use owo_mux::shell::{MuxCursorKind, PanelFocus, RefreshRequest, ShellInjectOutcome};
@@ -304,31 +306,9 @@ mod macos_window {
     };
     use serde_json::Map;
 
-    /// Zero-RAM lazy capture target for `--window` mode (`A4.6`).
-    ///
-    /// Avoids eagerly allocating an unused CPU `SceneRasterTarget` (~52 MiB) during live Metal
-    /// windowing while preserving full `mux.capture` RPC support on demand.
-    #[derive(Default)]
-    pub(super) struct WindowCaptureTarget(Option<Box<MetalSceneRenderer>>);
-
-    impl MuxRenderTarget for WindowCaptureTarget {
-        fn render_frame(&mut self, scene: &RenderScene) -> Result<RenderedFrame, RenderError> {
-            let renderer = match self.0.as_mut() {
-                Some(existing) => existing,
-                None => {
-                    let created = Box::new(MetalSceneRenderer::new()?);
-                    self.0.insert(created)
-                }
-            };
-            renderer.render_frame(scene)
-        }
-
-        fn backend_name(&self) -> &str {
-            self.0
-                .as_deref()
-                .map_or("Metal(lazy)", MetalSceneRenderer::device_name)
-        }
-    }
+    /// Capture target for `--window` mode sharing the single `Arc<Mutex<MetalSceneRenderer>>`
+    /// with [`AppKitWindowSurface`] so `mux.capture` never allocates a second GPU renderer.
+    pub(super) type WindowCaptureTarget = SharedMetalRenderTarget;
 
     /// Reason the live macOS AppKit window event loop exited.
     #[derive(Debug, Clone, PartialEq, Eq)]
@@ -463,16 +443,112 @@ mod macos_window {
 
     unsafe extern "C" {
         static mut _dispatch_main_q: c_void;
+        static _dispatch_source_type_memorypressure: c_void;
         fn dispatch_async_f(
             queue: *mut c_void,
             context: *mut c_void,
             work: unsafe extern "C" fn(*mut c_void),
         );
+        fn dispatch_source_create(
+            source_type: *const c_void,
+            handle: usize,
+            mask: usize,
+            queue: *mut c_void,
+        ) -> *mut c_void;
+        fn dispatch_source_set_event_handler_f(
+            source: *mut c_void,
+            handler: unsafe extern "C" fn(*mut c_void),
+        );
+        fn dispatch_source_get_data(source: *mut c_void) -> usize;
+        fn dispatch_set_context(object: *mut c_void, context: *mut c_void);
+        fn dispatch_resume(object: *mut c_void);
+        fn dispatch_source_cancel(source: *mut c_void);
+        fn dispatch_release(object: *mut c_void);
         static _NSConcreteStackBlock: c_void;
         #[cfg(test)]
         fn _Block_copy(block: *const c_void) -> *mut c_void;
         #[cfg(test)]
         fn _Block_release(block: *const c_void);
+    }
+
+    const DISPATCH_MEMORYPRESSURE_WARN: usize = 0x02;
+    const DISPATCH_MEMORYPRESSURE_CRITICAL: usize = 0x04;
+
+    pub(super) struct MemoryPressureGuard {
+        source: NonNull<c_void>,
+    }
+
+    impl Drop for MemoryPressureGuard {
+        fn drop(&mut self) {
+            // SAFETY: Valid `dispatch_source_t` created by `dispatch_source_create`.
+            unsafe {
+                dispatch_source_cancel(self.source.as_ptr());
+                dispatch_release(self.source.as_ptr());
+            }
+        }
+    }
+
+    pub(super) fn register_memory_pressure_source() -> Result<MemoryPressureGuard, RenderError> {
+        let mask = DISPATCH_MEMORYPRESSURE_WARN | DISPATCH_MEMORYPRESSURE_CRITICAL;
+        // SAFETY: Creates a `DISPATCH_SOURCE_TYPE_MEMORYPRESSURE` source on `_dispatch_main_q`.
+        let raw = unsafe {
+            dispatch_source_create(
+                std::ptr::addr_of!(_dispatch_source_type_memorypressure),
+                0,
+                mask,
+                std::ptr::addr_of_mut!(_dispatch_main_q),
+            )
+        };
+        let source = NonNull::new(raw).ok_or_else(|| {
+            RenderError::CommandExecution(
+                "dispatch_source_create(DISPATCH_SOURCE_TYPE_MEMORYPRESSURE) returned nil".into(),
+            )
+        })?;
+        // SAFETY: Stores `source` as context for `dispatch_source_get_data` and resumes dispatch.
+        unsafe {
+            dispatch_set_context(source.as_ptr(), source.as_ptr());
+            dispatch_source_set_event_handler_f(source.as_ptr(), on_memory_pressure_event);
+            dispatch_resume(source.as_ptr());
+        }
+        Ok(MemoryPressureGuard { source })
+    }
+
+    unsafe extern "C" fn on_memory_pressure_event(ctx: *mut c_void) {
+        let flags = if ctx.is_null() {
+            0
+        } else {
+            // SAFETY: `ctx` is the live `dispatch_source_t` firing on `_dispatch_main_q`.
+            unsafe { dispatch_source_get_data(ctx) }
+        };
+        if flags & (DISPATCH_MEMORYPRESSURE_WARN | DISPATCH_MEMORYPRESSURE_CRITICAL) == 0 {
+            return;
+        }
+        let _pool = AutoreleasePool::push();
+        handle_memory_pressure_on_main_thread();
+    }
+
+    fn handle_memory_pressure_on_main_thread() {
+        let _ = BuddyCatalog::global().purge_decoded_frames();
+        if let Some(slot) = ACTIVE_MUX_UI.get() {
+            if let Ok(mut guard) = slot.lock() {
+                if let Some(ref mut ui) = *guard {
+                    let is_occluded = if let Ok(rt) = ui.runtime.lock() {
+                        let _ = rt.shell().buddy_catalog().purge_decoded_frames();
+                        let _ = rt.bridge().purge_atlas();
+                        rt.pacer().is_occluded()
+                    } else {
+                        false
+                    };
+                    ui.surface.purge_gpu_caches();
+                    if !is_occluded {
+                        ui.sched.dirty = true;
+                        if let Ok(rt) = ui.runtime.lock() {
+                            ui.sched.wake_for_dirty(&rt, false);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     macro_rules! msg_send {
@@ -721,7 +797,7 @@ mod macos_window {
     /// Live macOS AppKit `OwoMuxView` Metal surface presenting directly via Apple Silicon
     /// `CAMetalLayer` (`BGRA8Unorm`, zero `SceneRasterTarget` fallback).
     struct AppKitWindowSurface {
-        renderer: Box<MetalSceneRenderer>,
+        renderer: Arc<Mutex<MetalSceneRenderer>>,
         /// Retained (+1) `CAMetalLayer*` attached to `OwoMuxView` (released in `Drop`).
         metal_layer_ptr: usize,
         drawable_w: u32,
@@ -911,12 +987,33 @@ mod macos_window {
             }
         }
 
+        fn mark_gpu_resources_volatile(&mut self) {
+            if let Ok(mut renderer) = self.renderer.lock() {
+                if !renderer.is_resources_volatile() {
+                    renderer.mark_resources_volatile();
+                }
+            }
+        }
+
+        fn restore_gpu_resources_non_volatile(&mut self) -> bool {
+            self.renderer
+                .lock()
+                .ok()
+                .is_some_and(|mut renderer| renderer.restore_resources_non_volatile())
+        }
+
+        fn purge_gpu_caches(&mut self) {
+            if let Ok(mut renderer) = self.renderer.lock() {
+                renderer.purge_caches();
+            }
+        }
+
         /// Presents `scene` directly to the attached `CAMetalLayer`, appending the `--fps-overlay`
         /// in-place on `scene` without cloning the scene graph.
         fn present_scene(&mut self, scene: &mut RenderScene) -> Result<(), RenderError> {
             let present_started = Instant::now();
             if self.show_fps_overlay {
-                let gpu_ms = self.renderer.last_gpu_ms();
+                let gpu_ms = self.renderer.lock().ok().and_then(|g| g.last_gpu_ms());
                 let process_usage = self.process_usage.sample_if_due(present_started);
                 append_fps_overlay_with_usage(
                     scene,
@@ -944,11 +1041,16 @@ mod macos_window {
                 self.drawable_h = phys_h;
                 self.drawable_scale = scene.scale;
             }
-            let presented = self.renderer.present_to_metal_layer_with_transaction(
-                metal_layer,
-                scene,
-                self.presents_with_transaction,
-            )?;
+            let presented = {
+                let mut renderer = self.renderer.lock().map_err(|_| {
+                    RenderError::CommandExecution("shared MetalSceneRenderer lock poisoned".into())
+                })?;
+                renderer.present_to_metal_layer_with_transaction(
+                    metal_layer,
+                    scene,
+                    self.presents_with_transaction,
+                )?
+            };
 
             if presented {
                 let now = Instant::now();
@@ -4125,21 +4227,32 @@ mod macos_window {
                 if let Some(ref mut ui) = *guard {
                     let occ = ui.surface.query_occlusion();
                     let occluded = occ == WindowOcclusionState::Occluded;
-                    if let Ok(mut rt) = ui.runtime.lock() {
-                        let was_occluded = rt.pacer().is_occluded();
+                    let was_occluded = if let Ok(mut rt) = ui.runtime.lock() {
+                        let prev = rt.pacer().is_occluded();
                         rt.pacer_mut().set_occluded(occluded);
-                        if occluded {
-                            ui.sched.park_for_occlusion();
-                        } else {
-                            ui.sched.resume_from_occlusion();
-                            if was_occluded
-                                || (ui.sched.timer.is_none()
-                                    && ui
-                                        .sched
-                                        .display_link
-                                        .as_ref()
-                                        .is_none_or(|dl| !dl.is_running()))
-                            {
+                        prev
+                    } else {
+                        false
+                    };
+                    if occluded {
+                        ui.sched.park_for_occlusion();
+                        ui.surface.mark_gpu_resources_volatile();
+                    } else {
+                        let rebuilt = ui.surface.restore_gpu_resources_non_volatile();
+                        ui.sched.resume_from_occlusion();
+                        if rebuilt {
+                            ui.sched.dirty = true;
+                        }
+                        if was_occluded
+                            || rebuilt
+                            || (ui.sched.timer.is_none()
+                                && ui
+                                    .sched
+                                    .display_link
+                                    .as_ref()
+                                    .is_none_or(|dl| !dl.is_running()))
+                        {
+                            if let Ok(rt) = ui.runtime.lock() {
                                 ui.sched.wake_for_dirty(&rt, false);
                             }
                         }
@@ -4446,6 +4559,7 @@ mod macos_window {
                             rt.pacer_mut().set_occluded(true);
                         }
                         ui.sched.park_for_occlusion();
+                        ui.surface.mark_gpu_resources_volatile();
                         return;
                     }
 
@@ -5416,6 +5530,7 @@ mod macos_window {
 
     pub fn run_live_appkit_window(
         runtime: Arc<Mutex<MuxRuntime<WindowCaptureTarget, UptimeClock, CoreAudioBackend>>>,
+        shared_renderer: Arc<Mutex<MetalSceneRenderer>>,
         shutdown: Arc<AtomicBool>,
         binary_watch: BinaryWatch,
         show_fps_overlay: bool,
@@ -5503,6 +5618,13 @@ mod macos_window {
                 None
             }
         };
+        let _memory_pressure_guard = match register_memory_pressure_source() {
+            Ok(g) => Some(g),
+            Err(err) => {
+                eprintln!("owo-mux memory-pressure dispatch source warning: {err}");
+                None
+            }
+        };
         unsafe {
             if let (Ok(color_cls), Ok(sel_rgba)) = (
                 get_class(c"NSColor"),
@@ -5551,8 +5673,13 @@ mod macos_window {
         let sel_set_layer = get_sel(c"setLayer:")?;
         let sel_set_wants_layer = get_sel(c"setWantsLayer:")?;
 
-        // Direct Apple Silicon Metal presentation (`CAMetalLayer`, BGRA8Unorm, triple-buffered).
-        let metal_renderer = MetalSceneRenderer::new()?;
+        // Direct Apple Silicon Metal presentation (`CAMetalLayer`, BGRA8Unorm, double-buffered).
+        let metal_device_ptr = shared_renderer
+            .lock()
+            .map_err(|_| {
+                RenderError::CommandExecution("shared MetalSceneRenderer lock poisoned".into())
+            })?
+            .device_ptr();
         let metal_layer_cls = get_class(c"CAMetalLayer")?;
         let sel_set_device = get_sel(c"setDevice:")?;
         let sel_set_pf = get_sel(c"setPixelFormat:")?;
@@ -5561,7 +5688,7 @@ mod macos_window {
         let sel_set_display_sync = get_sel(c"setDisplaySyncEnabled:")?;
         let sel_responds = get_sel(c"respondsToSelector:")?;
 
-        // SAFETY: Allocates autoreleased `CAMetalLayer`, configures BGRA8Unorm + triple
+        // SAFETY: Allocates autoreleased `CAMetalLayer`, configures BGRA8Unorm + double
         // buffering + ProMotion display sync, and attaches before `setWantsLayer:YES`.
         let metal_layer =
             unsafe { msg_send!(metal_layer_cls, sel_layer => Option<NonNull<c_void>>) }.ok_or_else(
@@ -5573,7 +5700,7 @@ mod macos_window {
             msg_send!(
                 metal_layer,
                 sel_set_device,
-                (metal_renderer.device_ptr(), NonNull<c_void>) => ()
+                (metal_device_ptr, NonNull<c_void>) => ()
             );
             msg_send!(
                 metal_layer,
@@ -5582,7 +5709,11 @@ mod macos_window {
             );
             msg_send!(metal_layer, sel_set_fb_only, (1i8, i8) => ());
             msg_send!(metal_layer, sel_set_opaque, (1i8, i8) => ());
-            msg_send!(metal_layer, sel_set_max_drawables, (3usize, usize) => ());
+            msg_send!(
+                metal_layer,
+                sel_set_max_drawables,
+                (MAX_METAL_DRAWABLE_COUNT, usize) => ()
+            );
             let has_sync: i8 = msg_send!(
                 metal_layer,
                 sel_responds,
@@ -5661,7 +5792,7 @@ mod macos_window {
         }
 
         let mut surface = AppKitWindowSurface {
-            renderer: Box::new(metal_renderer),
+            renderer: shared_renderer,
             metal_layer_ptr: retained_metal_layer.as_ptr() as usize,
             drawable_w: phys_w,
             drawable_h: phys_h,
@@ -6145,7 +6276,14 @@ fn main() -> ExitCode {
     if opts.window {
         #[cfg(target_os = "macos")]
         {
-            let target = macos_window::WindowCaptureTarget::default();
+            let shared_renderer = match MetalSceneRenderer::new() {
+                Ok(renderer) => Arc::new(Mutex::new(renderer)),
+                Err(err) => {
+                    eprintln!("owo-mux Metal renderer init error: {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let target = macos_window::WindowCaptureTarget::new(Arc::clone(&shared_renderer));
             let clock = UptimeClock::new();
             let init_ms = clock.now_ms();
             let mut rt = match MuxRuntime::new_live(
@@ -6235,6 +6373,7 @@ fn main() -> ExitCode {
             );
             let res = macos_window::run_live_appkit_window(
                 Arc::clone(&rt_arc),
+                shared_renderer,
                 Arc::clone(&shutdown),
                 binary_watch,
                 opts.show_fps_overlay,
@@ -6741,9 +6880,17 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
-    fn window_capture_target_starts_lazy_with_zero_eager_renderer_allocation() {
-        let target = macos_window::WindowCaptureTarget::default();
-        assert_eq!(target.backend_name(), "Metal(lazy)");
+    fn window_capture_target_shares_single_metal_renderer_and_registers_memory_pressure()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let shared = Arc::new(Mutex::new(MetalSceneRenderer::new()?));
+        let target = macos_window::WindowCaptureTarget::new(Arc::clone(&shared));
+        assert!(Arc::ptr_eq(target.shared_renderer(), &shared));
+        assert_eq!(Arc::strong_count(&shared), 2);
+        assert!(!target.backend_name().is_empty());
+
+        let guard = macos_window::register_memory_pressure_source()?;
+        drop(guard);
+        Ok(())
     }
 
     #[cfg(target_os = "macos")]

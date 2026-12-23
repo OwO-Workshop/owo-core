@@ -500,6 +500,7 @@ struct HabitatBridgeState {
     last_raw_shm_seq: u64,
     corrupt_shm_frames: u64,
     ambient_frame_seq: u64,
+    atlas_purged: bool,
 }
 
 impl HabitatBridgeState {
@@ -530,6 +531,7 @@ impl HabitatBridgeState {
             last_raw_shm_seq: 0,
             corrupt_shm_frames: 0,
             ambient_frame_seq: 0,
+            atlas_purged: false,
         }
     }
 
@@ -721,6 +723,7 @@ impl WiredHabitatSlotBridge {
             if load_habitat_atlas(&mut guard.canvas, home.as_deref(), &bid, rev).is_err() {
                 guard.canvas.atlas_mut().clear();
             }
+            guard.atlas_purged = false;
         }
     }
 
@@ -819,6 +822,7 @@ impl WiredHabitatSlotBridge {
             let bid = guard.active_buddy_id.clone();
             let home = guard.owo_home.clone();
             let _ = load_habitat_atlas(&mut guard.canvas, home.as_deref(), &bid, rev);
+            guard.atlas_purged = false;
         }
         if let Some(biome) = payload.get("display_biome").and_then(Value::as_str) {
             guard.active_biome = biome.to_owned();
@@ -846,6 +850,27 @@ impl WiredHabitatSlotBridge {
         }
         Ok(())
     }
+
+    /// Evicts cached `SlotCanvas` atlas sheets under memory pressure; Fun mode reloads lazily on
+    /// the next [`MuxSlotBridge::sync_frame`] call so sprites recover cleanly without blank tiles.
+    #[must_use]
+    pub fn purge_atlas(&self) -> usize {
+        let Ok(mut guard) = self.inner.lock() else {
+            return 0;
+        };
+        let freed = guard.canvas.atlas_mut().used_bytes();
+        guard.canvas.atlas_mut().clear();
+        guard.atlas_purged = true;
+        freed
+    }
+
+    /// Current byte residency of the habitat `SlotCanvas` atlas cache.
+    #[must_use]
+    pub fn atlas_used_bytes(&self) -> usize {
+        self.inner
+            .lock()
+            .map_or(0, |mut g| g.canvas.atlas_mut().used_bytes())
+    }
 }
 
 impl Default for WiredHabitatSlotBridge {
@@ -871,6 +896,15 @@ impl MuxSlotBridge for WiredHabitatSlotBridge {
         if display_mode == DisplayMode::Boring {
             return guard.canvas.sync_frame(now_ms, DisplayMode::Boring);
         }
+        if guard.atlas_purged {
+            guard.atlas_purged = false;
+            if guard.owo_home.is_some() {
+                let rev = guard.pack_rev;
+                let bid = guard.active_buddy_id.clone();
+                let home = guard.owo_home.clone();
+                let _ = load_habitat_atlas(&mut guard.canvas, home.as_deref(), &bid, rev);
+            }
+        }
         guard
             .poll_attached_shm()
             .map_err(|e| RenderError::CommandExecution(e.to_string()))?;
@@ -886,6 +920,7 @@ impl MuxSlotBridge for WiredHabitatSlotBridge {
             let bid = guard.active_buddy_id.clone();
             let home = guard.owo_home.clone();
             let _ = load_habitat_atlas(&mut guard.canvas, home.as_deref(), &bid, pack_rev);
+            guard.atlas_purged = false;
         }
     }
 }

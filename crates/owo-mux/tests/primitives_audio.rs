@@ -233,25 +233,25 @@ fn mux_skin_applies_tokens_without_mutating_layout_geometry_and_falls_back_to_bo
 }
 
 #[test]
-fn atlas_cache_enforces_exact_64_mib_lru_budget_and_pack_rev_invalidation() -> TestResult {
-    assert_eq!(DEFAULT_ATLAS_BUDGET_BYTES, 64 * 1024 * 1024);
+fn atlas_cache_enforces_exact_16_mib_lru_budget_and_pack_rev_invalidation() -> TestResult {
+    assert_eq!(DEFAULT_ATLAS_BUDGET_BYTES, 16 * 1024 * 1024);
 
-    // Exact 64 MiB boundary test with 16 MiB sprite sheets (2048x2048 RGBA8 = 16 MiB each).
+    // Exact 16 MiB boundary test with 4 MiB sprite sheets (1024x1024 RGBA8 = 4 MiB each).
     let mut cache = AtlasCache::new();
     assert_eq!(cache.max_bytes(), DEFAULT_ATLAS_BUDGET_BYTES);
     let _ = cache.sync_pack_rev(1, None);
 
-    let sixteen_mib = 16 * 1024 * 1024;
+    let four_mib = 4 * 1024 * 1024;
     for i in 0..4u32 {
         let sheet = make_sheet(
             &format!("atlas-{i}"),
             1,
-            2048,
-            2048,
+            1024,
+            1024,
             4,
             [i as u8, 128, 64, 255],
         )?;
-        assert_eq!(sheet.byte_size(), sixteen_mib);
+        assert_eq!(sheet.byte_size(), four_mib);
         let evicted = cache.insert(sheet)?;
         assert_eq!(evicted, 0);
     }
@@ -265,8 +265,8 @@ fn atlas_cache_enforces_exact_64_mib_lru_budget_and_pack_rev_invalidation() -> T
         vec!["atlas-0", "atlas-3", "atlas-2", "atlas-1"]
     );
 
-    // Inserting a 5th 16 MiB sheet must evict strictly LRU (`atlas-1`) and stay <= 64 MiB.
-    let fifth = make_sheet("atlas-4", 1, 2048, 2048, 4, [200, 100, 50, 255])?;
+    // Inserting a 5th 4 MiB sheet must evict strictly LRU (`atlas-1`) and stay <= 16 MiB.
+    let fifth = make_sheet("atlas-4", 1, 1024, 1024, 4, [200, 100, 50, 255])?;
     let evicted = cache.insert(fifth)?;
     assert_eq!(evicted, 1);
     assert_eq!(cache.evictions(), 1);
@@ -296,8 +296,8 @@ fn atlas_cache_enforces_exact_64_mib_lru_budget_and_pack_rev_invalidation() -> T
     assert_eq!(sync.active_rev, 2);
     assert_eq!(sync.retained_entries, 1);
     assert_eq!(sync.invalidated_entries, 3);
-    assert_eq!(sync.freed_bytes, 3 * sixteen_mib);
-    assert_eq!(cache.used_bytes(), sixteen_mib);
+    assert_eq!(sync.freed_bytes, 3 * four_mib);
+    assert_eq!(cache.used_bytes(), four_mib);
     assert_eq!(
         cache.get("atlas-0").map(AtlasSpriteSheet::pack_rev),
         Some(2)

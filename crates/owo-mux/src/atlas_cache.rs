@@ -9,6 +9,7 @@ use std::error::Error;
 use std::ffi::{c_int, c_ulong};
 use std::fmt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 
 use crate::px_icon::{
@@ -19,8 +20,13 @@ use crate::render_target::{
 };
 use crate::DisplayMode;
 
-/// Hard 30-day memory ceiling for `OwO Mux` sprite/atlas textures (`64 MiB`, `CHARTER.md` §10.6).
-pub const DEFAULT_ATLAS_BUDGET_BYTES: usize = 64 * 1024 * 1024;
+/// Hard 30-day memory ceiling for `OwO Mux` CPU sprite/atlas cache (`16 MiB`; combined with
+/// `32 MiB` GPU atlases and `12 MiB` decoded Buddy frames stays `<= 60 MiB < 64 MiB`,
+/// `CHARTER.md` §10.6).
+pub const DEFAULT_ATLAS_BUDGET_BYTES: usize = 16 * 1024 * 1024;
+
+/// Maximum decoded RGBA8 frame + silhouette-shadow cache residency in [`BuddyCatalog`] (`12 MiB`).
+pub const MAX_BUDDY_DECODED_FRAMES_BYTES: usize = 12 * 1024 * 1024;
 
 /// Errors returned when validating or inserting an [`AtlasSpriteSheet`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1195,22 +1201,127 @@ struct RuntimeBuddyRecord {
     sheet: AtlasSpriteSheet,
 }
 
-type BuddyFrameMap = HashMap<(usize, u32), Arc<Vec<u8>>>;
-type RuntimeFrameMap = HashMap<(String, u32), (u32, u32, Arc<Vec<u8>>)>;
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum BuddyFrameKey {
+    Canonical {
+        index: usize,
+        linear_frame: u32,
+        shadow: bool,
+    },
+    Runtime {
+        id: String,
+        linear_frame: u32,
+        shadow: bool,
+    },
+}
+
+#[derive(Debug)]
+struct CachedBuddyFrame {
+    width: u32,
+    height: u32,
+    rgba: Arc<Vec<u8>>,
+    byte_len: usize,
+    last_used: AtomicU64,
+}
+
+#[derive(Debug)]
+struct BuddyFrameLru {
+    max_bytes: usize,
+    used_bytes: usize,
+    evictions: u64,
+    entries: HashMap<BuddyFrameKey, CachedBuddyFrame>,
+}
+
+impl BuddyFrameLru {
+    fn new(max_bytes: usize) -> Self {
+        Self {
+            max_bytes,
+            used_bytes: 0,
+            evictions: 0,
+            entries: HashMap::new(),
+        }
+    }
+
+    fn get(&self, key: &BuddyFrameKey, tick: u64) -> Option<(u32, u32, Arc<Vec<u8>>)> {
+        let entry = self.entries.get(key)?;
+        entry.last_used.store(tick, Ordering::Relaxed);
+        Some((entry.width, entry.height, Arc::clone(&entry.rgba)))
+    }
+
+    fn insert(
+        &mut self,
+        key: BuddyFrameKey,
+        width: u32,
+        height: u32,
+        rgba: Arc<Vec<u8>>,
+        tick: u64,
+    ) {
+        let byte_len = rgba.len();
+        if byte_len == 0 || byte_len > self.max_bytes {
+            return;
+        }
+        if let Some(prev) = self.entries.remove(&key) {
+            self.used_bytes = self.used_bytes.saturating_sub(prev.byte_len);
+        }
+        while !self.entries.is_empty()
+            && self.used_bytes.saturating_add(byte_len) > self.max_bytes
+        {
+            let Some(victim_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_used.load(Ordering::Relaxed))
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            if let Some(removed) = self.entries.remove(&victim_key) {
+                self.used_bytes = self.used_bytes.saturating_sub(removed.byte_len);
+                self.evictions = self.evictions.saturating_add(1);
+            }
+        }
+        if self.used_bytes.saturating_add(byte_len) <= self.max_bytes {
+            self.used_bytes = self.used_bytes.saturating_add(byte_len);
+            self.entries.insert(
+                key,
+                CachedBuddyFrame {
+                    width,
+                    height,
+                    rgba,
+                    byte_len,
+                    last_used: AtomicU64::new(tick),
+                },
+            );
+        }
+    }
+
+    fn invalidate_runtime_buddy(&mut self, buddy_id: &str) {
+        self.entries.retain(|k, _| {
+            !matches!(k, BuddyFrameKey::Runtime { id, .. } if id == buddy_id)
+        });
+        self.used_bytes = self.entries.values().map(|e| e.byte_len).sum();
+    }
+
+    fn clear(&mut self) -> usize {
+        let freed = self.used_bytes;
+        self.entries.clear();
+        self.used_bytes = 0;
+        freed
+    }
+}
 
 /// Fast cached catalog of OwO Buddy RGBA8 PNG-32 sprite sheets.
 ///
 /// - Loads runtime buddy packs from `$OWO_HOME/packs/` and `$OWO_HOME/buddy/global/buddies/`.
 /// - Ships ZERO embedded PNG bytes and starts empty until runtime packs are loaded from disk (`CHARTER.md` §5).
+/// - Bounds extracted RGBA frames and drop-shadow silhouettes to `<= 12 MiB` LRU
+///   ([`MAX_BUDDY_DECODED_FRAMES_BYTES`]).
 #[derive(Debug)]
 pub struct BuddyCatalog {
     owo_home: Option<PathBuf>,
     sheets: [OnceLock<Option<AtlasSpriteSheet>>; 16],
-    frames: RwLock<BuddyFrameMap>,
-    shadow_frames: RwLock<BuddyFrameMap>,
     runtime: RwLock<Vec<RuntimeBuddyRecord>>,
-    runtime_frames: RwLock<RuntimeFrameMap>,
-    runtime_shadow_frames: RwLock<RuntimeFrameMap>,
+    frames_lru: RwLock<BuddyFrameLru>,
+    frame_clock: AtomicU64,
 }
 
 impl Default for BuddyCatalog {
@@ -1243,12 +1354,56 @@ impl BuddyCatalog {
         Self {
             owo_home: owo_home.map(Path::to_path_buf),
             sheets: std::array::from_fn(|_| OnceLock::new()),
-            frames: RwLock::new(HashMap::new()),
-            shadow_frames: RwLock::new(HashMap::new()),
             runtime: RwLock::new(Vec::new()),
-            runtime_frames: RwLock::new(HashMap::new()),
-            runtime_shadow_frames: RwLock::new(HashMap::new()),
+            frames_lru: RwLock::new(BuddyFrameLru::new(MAX_BUDDY_DECODED_FRAMES_BYTES)),
+            frame_clock: AtomicU64::new(0),
         }
+    }
+
+    /// Overrides the decoded-frame LRU byte ceiling (useful for tests or tighter budgets).
+    #[must_use]
+    pub fn with_decoded_frame_budget(self, max_bytes: usize) -> Self {
+        if let Ok(mut guard) = self.frames_lru.write() {
+            guard.max_bytes = max_bytes;
+            let _ = guard.clear();
+        }
+        self
+    }
+
+    /// Configured byte ceiling for the decoded-frame LRU cache.
+    #[must_use]
+    pub fn decoded_frame_budget_bytes(&self) -> usize {
+        self.frames_lru
+            .read()
+            .map_or(MAX_BUDDY_DECODED_FRAMES_BYTES, |g| g.max_bytes)
+    }
+
+    /// Current byte residency of cached decoded Buddy frames and shadows.
+    #[must_use]
+    pub fn decoded_frame_bytes(&self) -> usize {
+        self.frames_lru.read().map_or(0, |g| g.used_bytes)
+    }
+
+    /// Number of decoded Buddy frames currently cached.
+    #[must_use]
+    pub fn decoded_frame_count(&self) -> usize {
+        self.frames_lru.read().map_or(0, |g| g.entries.len())
+    }
+
+    /// Cumulative LRU evictions performed on the decoded-frame cache.
+    #[must_use]
+    pub fn decoded_frame_evictions(&self) -> u64 {
+        self.frames_lru.read().map_or(0, |g| g.evictions)
+    }
+
+    /// Evicts all cached decoded RGBA frames and drop-shadow silhouettes under memory pressure,
+    /// returning the number of freed bytes. Subsequent lookups re-extract cleanly on demand.
+    pub fn purge_decoded_frames(&self) -> usize {
+        self.frames_lru.write().map_or(0, |mut g| g.clear())
+    }
+
+    fn next_frame_tick(&self) -> u64 {
+        self.frame_clock.fetch_add(1, Ordering::Relaxed).wrapping_add(1)
     }
 
     /// Looks up a canonical [`BuddySpec`] by slug (`"pincer"`..`"cloud"`).
@@ -1287,11 +1442,8 @@ impl BuddyCatalog {
                 guard.push(record);
             }
         }
-        if let Ok(mut fguard) = self.runtime_frames.write() {
-            fguard.retain(|(cached_id, _), _| cached_id != &id);
-        }
-        if let Ok(mut sguard) = self.runtime_shadow_frames.write() {
-            sguard.retain(|(cached_id, _), _| cached_id != &id);
+        if let Ok(mut fguard) = self.frames_lru.write() {
+            fguard.invalidate_runtime_buddy(&id);
         }
     }
 
@@ -1410,10 +1562,15 @@ impl BuddyCatalog {
             let row = pose.row().min(rows - 1);
             row.saturating_mul(cols).saturating_add(frame_idx % cols)
         };
-        let key = (buddy_id.to_owned(), linear_frame);
-        if let Ok(fguard) = self.runtime_frames.read() {
-            if let Some((fw, fh, cached)) = fguard.get(&key) {
-                return Some((*fw, *fh, Arc::clone(cached)));
+        let key = BuddyFrameKey::Runtime {
+            id: buddy_id.to_owned(),
+            linear_frame,
+            shadow: false,
+        };
+        let tick = self.next_frame_tick();
+        if let Ok(fguard) = self.frames_lru.read() {
+            if let Some(hit) = fguard.get(&key, tick) {
+                return Some(hit);
             }
         }
         let (fw, fh, extracted) = {
@@ -1422,8 +1579,8 @@ impl BuddyCatalog {
             let (_, _, fw, fh) = rec.sheet.frame_rect(linear_frame);
             (fw, fh, Arc::new(rec.sheet.extract_frame_rgba(linear_frame)))
         };
-        if let Ok(mut fguard) = self.runtime_frames.write() {
-            fguard.insert(key, (fw, fh, Arc::clone(&extracted)));
+        if let Ok(mut fguard) = self.frames_lru.write() {
+            fguard.insert(key, fw, fh, Arc::clone(&extracted), tick);
         }
         Some((fw, fh, extracted))
     }
@@ -1442,18 +1599,23 @@ impl BuddyCatalog {
 
         let idx = Self::index_of(buddy_id)?;
         let linear_frame = pose.row() * 8 + (frame_idx % 8);
-        let key = (idx, linear_frame);
+        let key = BuddyFrameKey::Canonical {
+            index: idx,
+            linear_frame,
+            shadow: false,
+        };
+        let tick = self.next_frame_tick();
 
-        if let Ok(guard) = self.frames.read() {
-            if let Some(cached) = guard.get(&key) {
-                return Some((64, 64, Arc::clone(cached)));
+        if let Ok(guard) = self.frames_lru.read() {
+            if let Some(hit) = guard.get(&key, tick) {
+                return Some(hit);
             }
         }
 
         let sheet = self.load_sheet_for_index(idx)?;
         let extracted = Arc::new(sheet.extract_frame_rgba(linear_frame));
-        if let Ok(mut guard) = self.frames.write() {
-            guard.insert(key, Arc::clone(&extracted));
+        if let Ok(mut guard) = self.frames_lru.write() {
+            guard.insert(key, 64, 64, Arc::clone(&extracted), tick);
         }
         Some((64, 64, extracted))
     }
@@ -1479,51 +1641,40 @@ impl BuddyCatalog {
         fh: u32,
         rgba: &[u8],
     ) -> Arc<Vec<u8>> {
-        let is_runtime = self
-            .runtime
-            .read()
-            .ok()
-            .is_some_and(|g| g.iter().any(|r| r.meta.id == buddy_id));
-        if is_runtime {
-            let linear_frame = self
-                .runtime
-                .read()
-                .ok()
-                .and_then(|g| {
-                    let rec = g.iter().find(|r| r.meta.id == buddy_id)?;
-                    let cols = rec.sheet.cols().max(1);
-                    let rows = rec.sheet.rows().max(1);
-                    let row = pose.row().min(rows - 1);
-                    Some(row.saturating_mul(cols).saturating_add(frame_idx % cols))
-                })
-                .unwrap_or(0);
-            let key = (buddy_id.to_owned(), linear_frame);
-            if let Ok(guard) = self.runtime_shadow_frames.read() {
-                if let Some((_, _, cached)) = guard.get(&key) {
-                    return Arc::clone(cached);
-                }
+        let runtime_linear = self.runtime.read().ok().and_then(|g| {
+            let rec = g.iter().find(|r| r.meta.id == buddy_id)?;
+            let cols = rec.sheet.cols().max(1);
+            let rows = rec.sheet.rows().max(1);
+            let row = pose.row().min(rows - 1);
+            Some(row.saturating_mul(cols).saturating_add(frame_idx % cols))
+        });
+        let key = if let Some(linear_frame) = runtime_linear {
+            BuddyFrameKey::Runtime {
+                id: buddy_id.to_owned(),
+                linear_frame,
+                shadow: true,
             }
-            let shadow = build_silhouette_shadow(rgba);
-            if let Ok(mut guard) = self.runtime_shadow_frames.write() {
-                guard.insert(key, (fw, fh, Arc::clone(&shadow)));
-            }
-            return shadow;
-        }
-        if let Some(idx) = Self::index_of(buddy_id) {
+        } else if let Some(idx) = Self::index_of(buddy_id) {
             let linear_frame = pose.row() * 8 + (frame_idx % 8);
-            let key = (idx, linear_frame);
-            if let Ok(guard) = self.shadow_frames.read() {
-                if let Some(cached) = guard.get(&key) {
-                    return Arc::clone(cached);
-                }
+            BuddyFrameKey::Canonical {
+                index: idx,
+                linear_frame,
+                shadow: true,
             }
-            let shadow = build_silhouette_shadow(rgba);
-            if let Ok(mut guard) = self.shadow_frames.write() {
-                guard.insert(key, Arc::clone(&shadow));
+        } else {
+            return build_silhouette_shadow(rgba);
+        };
+        let tick = self.next_frame_tick();
+        if let Ok(guard) = self.frames_lru.read() {
+            if let Some((_, _, cached)) = guard.get(&key, tick) {
+                return cached;
             }
-            return shadow;
         }
-        build_silhouette_shadow(rgba)
+        let shadow = build_silhouette_shadow(rgba);
+        if let Ok(mut guard) = self.frames_lru.write() {
+            guard.insert(key, fw, fh, Arc::clone(&shadow), tick);
+        }
+        shadow
     }
 
     /// Pushes a buddy sprite together with Fun-mode `2px` drop shadow, subtle biome rim glow,
