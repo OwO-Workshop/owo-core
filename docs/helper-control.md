@@ -19,7 +19,7 @@ The turn accepts an optional `workspace_summary`. The default timeout is 90 seco
 
 When `agent` resolves to `pi`, `owo-ptyd` runs a per-turn `pi --mode rpc --no-session` subprocess in `cwd` inside its own process group (`process_group(0)`):
 
-- **Framing:** Commands written to stdin (`prompt`, `abort`, `get_session_stats`) are terminated strictly by raw `0x0A` (LF, never CRLF). Stdout is framed strictly on raw `0x0A` bytes with a `1 MiB` per-frame cap and no 64 KiB plain-text reply truncation. Stderr is drained into a bounded `8 KiB` tail for error diagnostics.
+- **Framing:** Commands written to stdin (`prompt`, `abort`, `get_session_stats`) are terminated strictly by raw `0x0A` (LF, never CRLF). Stdout is framed strictly on raw `0x0A` bytes with a `1 MiB` per-frame and cumulative reply cap (lifting the 64 KiB plain-text truncation limit; responses transported over `owod.sock` remain bounded by `owo-ctl`'s `256 KiB` wire frame ceiling). Stderr is drained into a bounded `8 KiB` tail for error diagnostics.
 - **Usage telemetry:** After `agent_settled`, `owo-ptyd` issues `{"type":"get_session_stats"}` (bounded 500 ms read) and, when available, attaches an optional `usage` object to `op: "result"`:
 
 ```json

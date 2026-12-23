@@ -5,7 +5,7 @@ use owo_ctl::helper::{
     build_helper_agent_argv, find_executable_in_path, format_helper_agent_prompt,
     HelperAgentKind as Kind, HelperAgentRequest, HelperTransport,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::{
     collections::VecDeque,
@@ -23,49 +23,26 @@ use std::{
 };
 
 const PI_RPC_MAX_FRAME_BYTES: usize = 1024 * 1024;
+const PI_RPC_MAX_REPLY_BYTES: usize = PI_RPC_MAX_FRAME_BYTES;
 const PI_RPC_STDERR_TAIL_BYTES: usize = 8 * 1024;
 const PI_RPC_GRACE_TIMEOUT: Duration = Duration::from_millis(500);
 const PI_RPC_SETTLED_EXIT_GRACE: Duration = Duration::from_millis(50);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum BackendDriver {
-    PlainTextCli,
-    PiRpc,
-}
+type BackendDriver = HelperTransport;
 
-impl From<HelperTransport> for BackendDriver {
-    fn from(transport: HelperTransport) -> Self {
-        match transport {
-            HelperTransport::PlainTextCli => Self::PlainTextCli,
-            HelperTransport::PiRpc => Self::PiRpc,
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 struct HelperUsage {
+    #[serde(skip_serializing_if = "Option::is_none")]
     tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     cost: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     context_pct: Option<f64>,
 }
 
 impl HelperUsage {
     fn is_empty(&self) -> bool {
         self.tokens.is_none() && self.cost.is_none() && self.context_pct.is_none()
-    }
-
-    fn to_value(&self) -> Value {
-        let mut map = Map::new();
-        if let Some(tokens) = self.tokens {
-            map.insert("tokens".into(), Value::from(tokens));
-        }
-        if let Some(cost) = self.cost.filter(|v| v.is_finite()) {
-            map.insert("cost".into(), Value::from(cost));
-        }
-        if let Some(context_pct) = self.context_pct.filter(|v| v.is_finite()) {
-            map.insert("context_pct".into(), Value::from(context_pct));
-        }
-        Value::Object(map)
     }
 }
 
@@ -152,8 +129,10 @@ impl Helpers {
         match &job.outcome {
             Some(Ok(turn_reply)) => {
                 response.insert("reply".into(), json!(turn_reply.reply));
-                if let Some(usage) = turn_reply.usage.as_ref().filter(|u| !u.is_empty()) {
-                    response.insert("usage".into(), usage.to_value());
+                if let Some(usage) = &turn_reply.usage {
+                    if let Ok(value) = serde_json::to_value(usage) {
+                        response.insert("usage".into(), value);
+                    }
                 }
             }
             Some(Err(error)) => {
@@ -197,7 +176,7 @@ impl Helpers {
             workspace_summary: turn.workspace_summary,
         };
         let timeout = Duration::from_millis(timeout);
-        let driver = BackendDriver::from(agent.transport());
+        let driver: BackendDriver = agent.transport();
         let cancel = Arc::new(AtomicBool::new(false));
         let stop = cancel.clone();
         let worker = thread::Builder::new()
@@ -253,15 +232,11 @@ fn resolve_helper_agent(
     search: Option<&OsStr>,
 ) -> Result<(Kind, PathBuf), PtydError> {
     let trimmed = requested.trim();
-    let candidates: Vec<Kind> = if trimmed.eq_ignore_ascii_case("auto") {
-        Kind::CLI_AUTO_ORDER.to_vec()
-    } else if let Some(kind) = Kind::parse_cli(trimmed) {
-        vec![kind]
-    } else {
-        Vec::new()
-    };
-    candidates
+    let auto = trimmed.eq_ignore_ascii_case("auto");
+    let forced = if auto { None } else { Kind::parse_cli(trimmed) };
+    Kind::CLI_AUTO_ORDER
         .into_iter()
+        .filter(|k| auto || forced == Some(*k))
         .find_map(|k| find_executable_in_path(k.program(), search).map(|p| (k, p)))
         .ok_or_else(|| {
             PtydError::InvalidParams(
@@ -385,10 +360,7 @@ impl LfFramer {
                     self.buf.clear();
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
-                        format!(
-                            "rpc frame exceeded {} byte limit",
-                            self.max_frame_bytes
-                        ),
+                        format!("rpc frame exceeded {} byte limit", self.max_frame_bytes),
                     ));
                 }
                 self.buf.extend_from_slice(&chunk[..pos]);
@@ -400,10 +372,7 @@ impl LfFramer {
                     self.buf.clear();
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
-                        format!(
-                            "rpc frame exceeded {} byte limit",
-                            self.max_frame_bytes
-                        ),
+                        format!("rpc frame exceeded {} byte limit", self.max_frame_bytes),
                     ));
                 }
                 self.buf.extend_from_slice(chunk);
@@ -422,16 +391,16 @@ impl LfFramer {
     }
 }
 
-/// Fixed-capacity byte ring that retains only the newest `cap` bytes of stderr.
+/// Fixed-capacity byte buffer that retains only the newest `cap` bytes of stderr.
 struct TailBuffer {
-    buf: VecDeque<u8>,
+    buf: Vec<u8>,
     cap: usize,
 }
 
 impl TailBuffer {
     fn new(cap: usize) -> Self {
         Self {
-            buf: VecDeque::new(),
+            buf: Vec::new(),
             cap,
         }
     }
@@ -442,7 +411,7 @@ impl TailBuffer {
         }
         if bytes.len() >= self.cap {
             self.buf.clear();
-            self.buf.extend(&bytes[bytes.len() - self.cap..]);
+            self.buf.extend_from_slice(&bytes[bytes.len() - self.cap..]);
             return;
         }
         let overflow = self
@@ -453,15 +422,11 @@ impl TailBuffer {
         if overflow > 0 {
             self.buf.drain(..overflow);
         }
-        self.buf.extend(bytes);
+        self.buf.extend_from_slice(bytes);
     }
 
     fn to_lossy_string(&self) -> String {
-        let (head, tail) = self.buf.as_slices();
-        let mut combined = Vec::with_capacity(head.len() + tail.len());
-        combined.extend_from_slice(head);
-        combined.extend_from_slice(tail);
-        String::from_utf8_lossy(&combined).into_owned()
+        String::from_utf8_lossy(&self.buf).into_owned()
     }
 }
 
@@ -469,6 +434,7 @@ impl TailBuffer {
 struct PiRpcParser {
     completed_messages: Vec<String>,
     current_message_deltas: String,
+    completed_bytes: usize,
     settled: bool,
     stats_received: bool,
     usage: Option<HelperUsage>,
@@ -477,6 +443,27 @@ struct PiRpcParser {
 }
 
 impl PiRpcParser {
+    fn check_reply_budget(&mut self, added_bytes: usize) -> bool {
+        let total = self
+            .completed_bytes
+            .saturating_add(self.current_message_deltas.len())
+            .saturating_add(added_bytes);
+        if total > PI_RPC_MAX_REPLY_BYTES {
+            self.fatal_error = Some(format!(
+                "rpc reply exceeded {PI_RPC_MAX_REPLY_BYTES} byte limit"
+            ));
+            return false;
+        }
+        true
+    }
+
+    fn push_completed(&mut self, text: String) {
+        if self.check_reply_budget(text.len()) {
+            self.completed_bytes = self.completed_bytes.saturating_add(text.len());
+            self.completed_messages.push(text);
+        }
+    }
+
     fn ingest_frame(&mut self, frame: &[u8]) {
         if frame.iter().all(u8::is_ascii_whitespace) {
             return;
@@ -497,7 +484,7 @@ impl PiRpcParser {
                     && !self.current_message_deltas.is_empty()
                 {
                     let flushed = std::mem::take(&mut self.current_message_deltas);
-                    self.completed_messages.push(flushed);
+                    self.push_completed(flushed);
                 }
             }
             "message_update" => {
@@ -505,14 +492,17 @@ impl PiRpcParser {
                     match event.get("type").and_then(Value::as_str) {
                         Some("text_delta") => {
                             if let Some(delta) = event.get("delta").and_then(Value::as_str) {
-                                self.current_message_deltas.push_str(delta);
+                                if self.check_reply_budget(delta.len()) {
+                                    self.current_message_deltas.push_str(delta);
+                                }
                             }
                         }
                         Some("error") => {
                             let detail = event
-                                .get("reason")
-                                .or_else(|| event.get("error"))
+                                .get("error")
+                                .and_then(|e| e.get("errorMessage").or(Some(e)))
                                 .and_then(Value::as_str)
+                                .or_else(|| event.get("reason").and_then(Value::as_str))
                                 .map(str::trim)
                                 .filter(|s| !s.is_empty());
                             if let Some(detail) = detail {
@@ -522,7 +512,9 @@ impl PiRpcParser {
                         _ => {}
                     }
                 } else if let Some(delta) = value.get("delta").and_then(Value::as_str) {
-                    self.current_message_deltas.push_str(delta);
+                    if self.check_reply_budget(delta.len()) {
+                        self.current_message_deltas.push_str(delta);
+                    }
                 }
             }
             "message_end" => {
@@ -539,13 +531,16 @@ impl PiRpcParser {
                     .filter(|s| !s.is_empty())
                 {
                     self.assistant_error = Some(err.to_owned());
+                } else if message.get("stopReason").and_then(Value::as_str) != Some("error") {
+                    // A clean finalized assistant message supersedes any earlier retried error.
+                    self.assistant_error = None;
                 }
                 let extracted = extract_assistant_content_text(message.get("content"));
                 let streamed = std::mem::take(&mut self.current_message_deltas);
                 if !extracted.is_empty() {
-                    self.completed_messages.push(extracted);
+                    self.push_completed(extracted);
                 } else if !streamed.is_empty() {
-                    self.completed_messages.push(streamed);
+                    self.push_completed(streamed);
                 }
             }
             "agent_settled" | "agent_end" => {
@@ -553,7 +548,10 @@ impl PiRpcParser {
             }
             "response" => {
                 let command = value.get("command").and_then(Value::as_str);
-                let success = value.get("success").and_then(Value::as_bool).unwrap_or(false);
+                let success = value
+                    .get("success")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
                 match command {
                     Some("prompt") if !success => {
                         let err = value
@@ -618,28 +616,26 @@ fn extract_assistant_content_text(content: Option<&Value>) -> String {
 }
 
 fn parse_session_stats_usage(data: &Value) -> Option<HelperUsage> {
-    let tokens = data
-        .get("tokens")
-        .and_then(|t| {
-            t.as_u64()
-                .or_else(|| t.get("total").and_then(Value::as_u64))
-                .or_else(|| {
-                    let input = t.get("input").and_then(Value::as_u64);
-                    let output = t.get("output").and_then(Value::as_u64);
-                    let cache_read = t.get("cacheRead").and_then(Value::as_u64).unwrap_or(0);
-                    let cache_write = t.get("cacheWrite").and_then(Value::as_u64).unwrap_or(0);
-                    match (input, output) {
-                        (None, None) => None,
-                        _ => Some(
-                            input
-                                .unwrap_or(0)
-                                .saturating_add(output.unwrap_or(0))
-                                .saturating_add(cache_read)
-                                .saturating_add(cache_write),
-                        ),
-                    }
-                })
-        });
+    let tokens = data.get("tokens").and_then(|t| {
+        t.as_u64()
+            .or_else(|| t.get("total").and_then(Value::as_u64))
+            .or_else(|| {
+                let input = t.get("input").and_then(Value::as_u64);
+                let output = t.get("output").and_then(Value::as_u64);
+                let cache_read = t.get("cacheRead").and_then(Value::as_u64).unwrap_or(0);
+                let cache_write = t.get("cacheWrite").and_then(Value::as_u64).unwrap_or(0);
+                match (input, output) {
+                    (None, None) => None,
+                    _ => Some(
+                        input
+                            .unwrap_or(0)
+                            .saturating_add(output.unwrap_or(0))
+                            .saturating_add(cache_read)
+                            .saturating_add(cache_write),
+                    ),
+                }
+            })
+    });
     let cost = data
         .get("cost")
         .and_then(|c| {
@@ -667,11 +663,7 @@ fn parse_session_stats_usage(data: &Value) -> Option<HelperUsage> {
         cost,
         context_pct,
     };
-    if usage.is_empty() {
-        None
-    } else {
-        Some(usage)
-    }
+    (!usage.is_empty()).then_some(usage)
 }
 
 fn encode_rpc_command(payload: &Value) -> io::Result<Vec<u8>> {
@@ -685,35 +677,6 @@ fn encode_rpc_command(payload: &Value) -> io::Result<Vec<u8>> {
 enum WriteOutcome {
     Written,
     BrokenPipe,
-}
-
-fn write_rpc_command(
-    stdin: &mut ChildStdin,
-    payload: &Value,
-    deadline: Instant,
-    check_stop: Option<&AtomicBool>,
-) -> io::Result<WriteOutcome> {
-    let bytes = encode_rpc_command(payload)?;
-    let mut written = 0;
-    while written < bytes.len() {
-        if check_stop.is_some_and(|stop| stop.load(Ordering::Acquire)) {
-            return Err(io::Error::other("cancelled"));
-        }
-        if Instant::now() >= deadline {
-            return Err(io::Error::other("timed out writing rpc command"));
-        }
-        match stdin.write(&bytes[written..]) {
-            Ok(0) => return Ok(WriteOutcome::BrokenPipe),
-            Ok(n) => written += n,
-            Err(e) if e.kind() == io::ErrorKind::BrokenPipe => return Ok(WriteOutcome::BrokenPipe),
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                thread::sleep(Duration::from_millis(2));
-            }
-            Err(e) => return Err(e),
-        }
-    }
-    Ok(WriteOutcome::Written)
 }
 
 struct ChildGuard {
@@ -766,96 +729,6 @@ impl Drop for ChildGuard {
     }
 }
 
-fn poll_pipes(
-    stdout_fd: Option<i32>,
-    stderr_fd: Option<i32>,
-    timeout: Duration,
-) -> io::Result<()> {
-    let mut fds = [
-        libc::pollfd {
-            fd: stdout_fd.unwrap_or(-1),
-            events: libc::POLLIN,
-            revents: 0,
-        },
-        libc::pollfd {
-            fd: stderr_fd.unwrap_or(-1),
-            events: libc::POLLIN,
-            revents: 0,
-        },
-    ];
-    if fds.iter().all(|p| p.fd < 0) {
-        thread::sleep(timeout.min(Duration::from_millis(10)));
-        return Ok(());
-    }
-    let timeout_ms = i32::try_from(timeout.as_millis().min(10)).unwrap_or(10);
-    // SAFETY: `fds` is a valid stack array of length 2 for the duration of `poll`.
-    let rc = unsafe { libc::poll(fds.as_mut_ptr(), 2, timeout_ms) };
-    if rc < 0 {
-        let err = io::Error::last_os_error();
-        if err.kind() != io::ErrorKind::Interrupted {
-            return Err(err);
-        }
-    }
-    Ok(())
-}
-
-fn drain_pi_stdout(
-    pipe: &mut ChildStdout,
-    eof: &mut bool,
-    framer: &mut LfFramer,
-    parser: &mut PiRpcParser,
-) -> io::Result<()> {
-    if *eof {
-        return Ok(());
-    }
-    let mut buf = [0_u8; 8192];
-    for _ in 0..64 {
-        match pipe.read(&mut buf) {
-            Ok(0) => {
-                *eof = true;
-                if let Some(trailing) = framer.finish() {
-                    parser.ingest_frame(&trailing);
-                }
-                break;
-            }
-            Ok(n) => {
-                let frames = framer.push(&buf[..n])?;
-                for frame in frames {
-                    parser.ingest_frame(&frame);
-                }
-            }
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e),
-        }
-    }
-    Ok(())
-}
-
-fn drain_stderr_tail(
-    pipe: &mut ChildStderr,
-    eof: &mut bool,
-    tail: &mut TailBuffer,
-) -> io::Result<()> {
-    if *eof {
-        return Ok(());
-    }
-    let mut buf = [0_u8; 8192];
-    for _ in 0..32 {
-        match pipe.read(&mut buf) {
-            Ok(0) => {
-                *eof = true;
-                break;
-            }
-            Ok(n) => tail.push(&buf[..n]),
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e),
-        }
-    }
-    Ok(())
-}
-
 struct PiRpcSession {
     guard: ChildGuard,
     stdin: Option<ChildStdin>,
@@ -902,52 +775,193 @@ impl PiRpcSession {
         })
     }
 
-    fn drain_stdout(&mut self) -> io::Result<()> {
-        drain_pi_stdout(
-            &mut self.stdout,
-            &mut self.stdout_eof,
-            &mut self.framer,
-            &mut self.parser,
-        )
+    fn drain_stdout(&mut self) -> io::Result<usize> {
+        if self.stdout_eof {
+            return Ok(0);
+        }
+        let mut buf = [0_u8; 8192];
+        let mut reads = 0;
+        let mut total = 0;
+        while reads < 64 {
+            match self.stdout.read(&mut buf) {
+                Ok(0) => {
+                    self.stdout_eof = true;
+                    if let Some(trailing) = self.framer.finish() {
+                        self.parser.ingest_frame(&trailing);
+                    }
+                    break;
+                }
+                Ok(n) => {
+                    reads += 1;
+                    total += n;
+                    let frames = self.framer.push(&buf[..n])?;
+                    for frame in frames {
+                        self.parser.ingest_frame(&frame);
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(total)
     }
 
-    fn drain_stderr(&mut self) -> io::Result<()> {
-        drain_stderr_tail(&mut self.stderr, &mut self.stderr_eof, &mut self.stderr_tail)
+    fn drain_stderr(&mut self) -> io::Result<usize> {
+        if self.stderr_eof {
+            return Ok(0);
+        }
+        let mut buf = [0_u8; 8192];
+        let mut reads = 0;
+        let mut total = 0;
+        while reads < 32 {
+            match self.stderr.read(&mut buf) {
+                Ok(0) => {
+                    self.stderr_eof = true;
+                    break;
+                }
+                Ok(n) => {
+                    reads += 1;
+                    total += n;
+                    self.stderr_tail.push(&buf[..n]);
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(total)
     }
 
-    fn poll(&self, timeout: Duration) -> io::Result<()> {
-        poll_pipes(
-            (!self.stdout_eof).then_some(self.stdout.as_raw_fd()),
-            (!self.stderr_eof).then_some(self.stderr.as_raw_fd()),
-            timeout,
-        )
+    fn drain_all_after_exit(&mut self) -> io::Result<()> {
+        while !self.stdout_eof && self.drain_stdout()? > 0 {}
+        while !self.stderr_eof && self.drain_stderr().unwrap_or(0) > 0 {}
+        Ok(())
+    }
+
+    fn poll(&self, timeout: Duration, watch_stdin: bool) -> io::Result<()> {
+        let stdin_fd = if watch_stdin {
+            self.stdin.as_ref().map(AsRawFd::as_raw_fd).unwrap_or(-1)
+        } else {
+            -1
+        };
+        let mut fds = [
+            libc::pollfd {
+                fd: if self.stdout_eof {
+                    -1
+                } else {
+                    self.stdout.as_raw_fd()
+                },
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: if self.stderr_eof {
+                    -1
+                } else {
+                    self.stderr.as_raw_fd()
+                },
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: stdin_fd,
+                events: libc::POLLOUT,
+                revents: 0,
+            },
+        ];
+        if fds.iter().all(|p| p.fd < 0) {
+            thread::sleep(timeout.min(Duration::from_millis(10)));
+            return Ok(());
+        }
+        // Clamp non-zero remaining time to >=1 ms so sub-ms deadlines never busy-spin poll(..., 0).
+        let timeout_ms = if timeout.is_zero() {
+            0
+        } else {
+            i32::try_from(timeout.as_millis().clamp(1, 10)).unwrap_or(10)
+        };
+        // SAFETY: `fds` is a valid stack array of length 3 for the duration of `poll`.
+        let rc = unsafe { libc::poll(fds.as_mut_ptr(), 3, timeout_ms) };
+        if rc < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() != io::ErrorKind::Interrupted {
+                return Err(err);
+            }
+        }
+        Ok(())
+    }
+
+    fn write_command(
+        &mut self,
+        payload: &Value,
+        deadline: Instant,
+        check_stop: Option<&AtomicBool>,
+    ) -> io::Result<WriteOutcome> {
+        let bytes = encode_rpc_command(payload)?;
+        let mut written = 0;
+        while written < bytes.len() {
+            if check_stop.is_some_and(|stop| stop.load(Ordering::Acquire)) {
+                return Err(io::Error::other("cancelled"));
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(io::Error::other("timed out writing rpc command"));
+            }
+            let Some(child_stdin) = self.stdin.as_mut() else {
+                return Ok(WriteOutcome::BrokenPipe);
+            };
+            match child_stdin.write(&bytes[written..]) {
+                Ok(0) => return Ok(WriteOutcome::BrokenPipe),
+                Ok(n) => written += n,
+                Err(e) if e.kind() == io::ErrorKind::BrokenPipe => {
+                    return Ok(WriteOutcome::BrokenPipe);
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    // Drain stdout/stderr while blocked on stdin to prevent pipe-buffer deadlock.
+                    self.drain_stdout()?;
+                    if self.drain_stderr().is_err() {
+                        self.stderr_eof = true;
+                    }
+                    self.poll(remaining, true)?;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(WriteOutcome::Written)
+    }
+
+    fn drain_until(&mut self, deadline: Instant, mut done: impl FnMut(&mut Self) -> bool) {
+        while Instant::now() < deadline {
+            if done(self) {
+                break;
+            }
+            if self.drain_stdout().is_err() {
+                self.stdout_eof = true;
+                break;
+            }
+            if self.drain_stderr().is_err() {
+                self.stderr_eof = true;
+            }
+            if done(self) {
+                break;
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            if self.poll(remaining, false).is_err() {
+                break;
+            }
+        }
     }
 
     fn abort_and_reap(&mut self) {
         let grace_deadline = Instant::now() + PI_RPC_GRACE_TIMEOUT;
-        if let Some(child_stdin) = self.stdin.as_mut() {
-            let _ = write_rpc_command(
-                child_stdin,
-                &json!({ "type": "abort" }),
-                grace_deadline,
-                None,
-            );
-        }
-        while Instant::now() < grace_deadline {
-            if self.parser.settled || matches!(self.guard.try_wait(), Ok(Some(_))) {
-                break;
-            }
-            let _ = self.drain_stdout();
-            let _ = self.drain_stderr();
-            if self.parser.settled || matches!(self.guard.try_wait(), Ok(Some(_))) {
-                break;
-            }
-            let remaining = grace_deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                break;
-            }
-            let _ = self.poll(remaining);
-        }
+        let _ = self.write_command(&json!({ "type": "abort" }), grace_deadline, None);
+        self.drain_until(grace_deadline, |s| {
+            s.parser.settled || matches!(s.guard.try_wait(), Ok(Some(_)))
+        });
         drop(self.stdin.take());
         if self.parser.settled {
             let exit_deadline = Instant::now() + PI_RPC_SETTLED_EXIT_GRACE;
@@ -963,12 +977,8 @@ impl PiRpcSession {
 
     fn fetch_session_stats(&mut self, stop: &AtomicBool) {
         let stats_deadline = Instant::now() + PI_RPC_GRACE_TIMEOUT;
-        let Some(child_stdin) = self.stdin.as_mut() else {
-            return;
-        };
         if !matches!(
-            write_rpc_command(
-                child_stdin,
+            self.write_command(
                 &json!({ "type": "get_session_stats" }),
                 stats_deadline,
                 Some(stop),
@@ -977,26 +987,12 @@ impl PiRpcSession {
         ) {
             return;
         }
-        while Instant::now() < stats_deadline {
-            if stop.load(Ordering::Acquire) || self.parser.stats_received {
-                break;
-            }
-            if self.drain_stdout().is_err() {
-                break;
-            }
-            let _ = self.drain_stderr();
-            if self.parser.stats_received
-                || self.stdout_eof
-                || matches!(self.guard.try_wait(), Ok(Some(_)))
-            {
-                break;
-            }
-            let remaining = stats_deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                break;
-            }
-            let _ = self.poll(remaining);
-        }
+        self.drain_until(stats_deadline, |s| {
+            stop.load(Ordering::Acquire)
+                || s.parser.stats_received
+                || s.stdout_eof
+                || matches!(s.guard.try_wait(), Ok(Some(_)))
+        });
     }
 }
 
@@ -1028,19 +1024,18 @@ fn run_pi_rpc(
     let deadline = Instant::now() + timeout;
     let mut session = PiRpcSession::spawn(command)?;
 
-    if let Some(child_stdin) = session.stdin.as_mut() {
-        if let Err(err) = write_rpc_command(
-            child_stdin,
-            &json!({ "type": "prompt", "message": prompt }),
-            deadline,
-            Some(stop),
-        ) {
-            session.abort_and_reap();
-            return Err(err);
-        }
+    if let Err(err) = session.write_command(
+        &json!({ "type": "prompt", "message": prompt }),
+        deadline,
+        Some(stop),
+    ) {
+        // Avoid writing `abort` onto a partial/full prompt frame; close stdin and reap directly.
+        drop(session.stdin.take());
+        let _ = session.guard.kill_group_and_reap();
+        return Err(err);
     }
 
-    let mut exited_before_settled = None;
+    let mut natural_exit = None;
     loop {
         if stop.load(Ordering::Acquire) {
             session.abort_and_reap();
@@ -1056,22 +1051,17 @@ fn run_pi_rpc(
             let _ = session.guard.kill_group_and_reap();
             return Err(err);
         }
-        let _ = session.drain_stderr();
+        if session.drain_stderr().is_err() {
+            session.stderr_eof = true;
+        }
 
         if session.parser.fatal_error.is_some() || session.parser.settled {
             break;
         }
 
         if let Some(status) = session.guard.try_wait()? {
-            while !session.stdout_eof {
-                let prev = session.stdout_eof;
-                session.drain_stdout()?;
-                if prev == session.stdout_eof {
-                    break;
-                }
-            }
-            let _ = session.drain_stderr();
-            exited_before_settled = Some(status);
+            session.drain_all_after_exit()?;
+            natural_exit = Some(status);
             break;
         }
 
@@ -1079,7 +1069,7 @@ fn run_pi_rpc(
         if remaining.is_zero() {
             continue;
         }
-        session.poll(remaining)?;
+        session.poll(remaining, false)?;
     }
 
     if let Some(fatal) = session.parser.fatal_error.take() {
@@ -1092,20 +1082,15 @@ fn run_pi_rpc(
         session.fetch_session_stats(stop);
         drop(session.stdin.take());
         let reap_deadline = Instant::now() + PI_RPC_GRACE_TIMEOUT;
-        while Instant::now() < reap_deadline {
-            let _ = session.drain_stdout();
-            let _ = session.drain_stderr();
-            if matches!(session.guard.try_wait(), Ok(Some(_))) {
-                break;
-            }
-            let remaining = reap_deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                break;
-            }
-            let _ = session.poll(remaining);
+        session.drain_until(reap_deadline, |s| {
+            matches!(s.guard.try_wait(), Ok(Some(_)))
+        });
+        if let Ok(Some(status)) = session.guard.try_wait() {
+            natural_exit = Some(status);
+        } else {
+            let _ = session.guard.kill_group_and_reap();
         }
-        let _ = session.guard.kill_group_and_reap();
-    } else if let Some(status) = exited_before_settled {
+    } else if let Some(status) = natural_exit {
         drop(session.stdin.take());
         if !status.success() {
             return Err(format_exit_error(
@@ -1116,10 +1101,18 @@ fn run_pi_rpc(
         }
     }
 
+    if let Some(err) = session.parser.assistant_error.take() {
+        return Err(io::Error::other(err));
+    }
+
     let reply = session.parser.final_reply();
     if reply.is_empty() {
-        if let Some(err) = session.parser.assistant_error {
-            return Err(io::Error::other(err));
+        if let Some(status) = natural_exit.filter(|s| !s.success()) {
+            return Err(format_exit_error(
+                status,
+                &session.stderr_tail,
+                &session.parser,
+            ));
         }
         return Err(io::Error::other("returned an empty reply"));
     }
@@ -1278,6 +1271,32 @@ mod tests {
         assert_eq!(fallback.tokens, Some(50));
         assert_eq!(fallback.cost, Some(0.05));
         assert_eq!(fallback.context_pct, Some(25.0));
+
+        // Mid-stream nested error is captured even after partial text, and cleared on clean retry.
+        let mut err_parser = PiRpcParser::default();
+        err_parser.ingest_frame(br#"{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"partial..."}}"#);
+        err_parser.ingest_frame(br#"{"type":"message_update","assistantMessageEvent":{"type":"error","error":{"errorMessage":"rate limit exceeded"}}}"#);
+        assert_eq!(
+            err_parser.assistant_error.as_deref(),
+            Some("rate limit exceeded")
+        );
+        err_parser.ingest_frame(br#"{"type":"message_end","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"recovered"}]}}"#);
+        assert_eq!(err_parser.assistant_error, None);
+        assert_eq!(err_parser.final_reply(), "recovered");
+
+        // Cumulative multi-frame reply cap prevents unbounded memory growth.
+        let mut cap_parser = PiRpcParser::default();
+        let big_delta = format!(
+            r#"{{"type":"message_update","assistantMessageEvent":{{"type":"text_delta","delta":"{}"}}}}"#,
+            "A".repeat(65_536)
+        );
+        for _ in 0..17 {
+            cap_parser.ingest_frame(big_delta.as_bytes());
+        }
+        assert!(cap_parser
+            .fatal_error
+            .as_deref()
+            .is_some_and(|e| e.contains("exceeded")));
         Ok(())
     }
 
@@ -1496,6 +1515,41 @@ exit 3
 
     #[cfg(unix)]
     #[test]
+    fn ticket_472_pi_rpc_partial_text_with_assistant_error_fails(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let dir = temp_test_dir("pi_partial_err")?;
+        let fake_pi = dir.join("pi");
+        write_exec(
+            &fake_pi,
+            r#"#!/bin/sh
+IFS= read -r _prompt
+printf '{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"partial answer "}}\n'
+printf '{"type":"message_end","message":{"role":"assistant","stopReason":"error","errorMessage":"provider rate limit","content":[{"type":"text","text":"partial answer"}]}}\n'
+printf '{"type":"agent_settled"}\n'
+"#,
+        )?;
+        let mut helpers = Helpers {
+            search: Some(dir.as_os_str().to_owned()),
+            ..Helpers::default()
+        };
+        let started = helpers.dispatch(json!({
+            "op": "start",
+            "turn": { "agent": "pi", "prompt": "partial", "cwd": dir, "timeout_ms": 5000 }
+        }))?;
+        let id = started.get("id").and_then(Value::as_u64).ok_or("missing id")?;
+        let outcome = wait_for_turn(&mut helpers, id, Duration::from_secs(5))?;
+        std::fs::remove_dir_all(&dir)?;
+        assert!(outcome.get("reply").is_none());
+        let err = outcome
+            .get("error")
+            .and_then(Value::as_str)
+            .ok_or("expected assistant error")?;
+        assert!(err.contains("provider rate limit"), "{err}");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn ticket_472_pi_rpc_cancel_sends_graceful_abort() -> Result<(), Box<dyn std::error::Error>> {
         let dir = temp_test_dir("pi_cancel")?;
         let fake_pi = dir.join("pi");
@@ -1600,22 +1654,19 @@ wait
             .ok_or("expected timeout error")?;
         assert!(err.contains("timed out after 1s"), "{err}");
 
-        if let Ok(pid_str) = std::fs::read_to_string(&child_pid_file) {
-            if let Ok(child_pid) = pid_str.trim().parse::<i32>() {
-                // Give kernel a brief moment to complete SIGKILL teardown on group member.
-                let kill_deadline = Instant::now() + Duration::from_secs(1);
-                loop {
-                    // SAFETY: signal 0 only probes process existence.
-                    let rc = unsafe { libc::kill(child_pid, 0) };
-                    if rc != 0 && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
-                        break;
-                    }
-                    if Instant::now() >= kill_deadline {
-                        return Err(format!("hung child pid {child_pid} survived SIGKILL").into());
-                    }
-                    thread::sleep(Duration::from_millis(10));
-                }
+        let pid_str = std::fs::read_to_string(&child_pid_file)?;
+        let child_pid = pid_str.trim().parse::<i32>()?;
+        let kill_deadline = Instant::now() + Duration::from_secs(1);
+        loop {
+            // SAFETY: signal 0 only probes process existence.
+            let rc = unsafe { libc::kill(child_pid, 0) };
+            if rc != 0 && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+                break;
             }
+            if Instant::now() >= kill_deadline {
+                return Err(format!("hung child pid {child_pid} survived SIGKILL").into());
+            }
+            thread::sleep(Duration::from_millis(10));
         }
         std::fs::remove_dir_all(&dir)?;
         Ok(())
