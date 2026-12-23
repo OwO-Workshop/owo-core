@@ -13,16 +13,29 @@ pub struct HelperAgentRequest {
     pub workspace_summary: String,
 }
 
-/// Supported local agent backends for Master OwO Helper (`OwO-Workshop/owo-core-v2#189`, `#213`).
+/// Wire transport used by `owo-ptyd` to drive a [`HelperAgentKind`] backend.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HelperTransport {
+    /// One-shot non-interactive CLI reading plain-text stdout.
+    PlainTextCli,
+    /// Per-turn `pi --mode rpc --no-session` LF-delimited JSONL RPC over stdin/stdout.
+    PiRpc,
+}
+
+/// Supported local agent backends for Master OwO Helper (`OwO-Workshop/owo-core-v2#189`, `#213`, `#472`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HelperAgentKind {
     Buddy,
     Agy,
     Claude,
     Codex,
+    Pi,
 }
 
 impl HelperAgentKind {
+    /// Auto-detection priority order for external helper CLIs on the PTY host.
+    pub const CLI_AUTO_ORDER: [Self; 4] = [Self::Agy, Self::Claude, Self::Codex, Self::Pi];
+
     /// Canonical executable or service name (`buddy` routes via `owod.sock` `buddy.ask`).
     #[must_use]
     pub const fn program(self) -> &'static str {
@@ -31,6 +44,7 @@ impl HelperAgentKind {
             Self::Agy => "agy",
             Self::Claude => "claude",
             Self::Codex => "codex",
+            Self::Pi => "pi",
         }
     }
 
@@ -42,6 +56,42 @@ impl HelperAgentKind {
             Self::Agy => "AGY",
             Self::Claude => "CLAUDE",
             Self::Codex => "CODEX",
+            Self::Pi => "PI",
+        }
+    }
+
+    /// Wire transport used by `owo-ptyd` to execute turns for this backend.
+    #[must_use]
+    pub const fn transport(self) -> HelperTransport {
+        match self {
+            Self::Pi => HelperTransport::PiRpc,
+            Self::Buddy | Self::Agy | Self::Claude | Self::Codex => HelperTransport::PlainTextCli,
+        }
+    }
+
+    /// Parses an external helper CLI name (`agy`, `claude`, `codex`, `pi`) case-insensitively.
+    #[must_use]
+    pub fn parse_cli(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "agy" => Some(Self::Agy),
+            "claude" => Some(Self::Claude),
+            "codex" => Some(Self::Codex),
+            "pi" => Some(Self::Pi),
+            _ => None,
+        }
+    }
+
+    /// Parses a `helper.agent` backend preference token (including `buddy` and aliases),
+    /// returning `None` for non-forced values (`auto`, `off`, unknown).
+    #[must_use]
+    pub fn parse_preference(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "buddy" | "local" | "local_llm" => Some(Self::Buddy),
+            "agy" | "gemini" => Some(Self::Agy),
+            "claude" => Some(Self::Claude),
+            "codex" => Some(Self::Codex),
+            "pi" => Some(Self::Pi),
+            _ => None,
         }
     }
 }
@@ -98,6 +148,14 @@ pub fn build_helper_agent_argv(
             kind.program(),
             vec!["exec".to_owned(), prompt_with_context.to_owned()],
         ),
+        HelperAgentKind::Pi => (
+            kind.program(),
+            vec![
+                "--mode".to_owned(),
+                "rpc".to_owned(),
+                "--no-session".to_owned(),
+            ],
+        ),
     }
 }
 
@@ -131,5 +189,58 @@ fn is_executable_file(path: &Path) -> bool {
     #[cfg(not(unix))]
     {
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pi_registry_transport_and_argv_contract() {
+        assert_eq!(HelperAgentKind::Pi.program(), "pi");
+        assert_eq!(HelperAgentKind::Pi.badge_label(), "PI");
+        assert_eq!(HelperAgentKind::Pi.transport(), HelperTransport::PiRpc);
+        assert_eq!(HelperAgentKind::Agy.transport(), HelperTransport::PlainTextCli);
+        assert_eq!(HelperAgentKind::Claude.transport(), HelperTransport::PlainTextCli);
+        assert_eq!(HelperAgentKind::Codex.transport(), HelperTransport::PlainTextCli);
+        assert_eq!(HelperAgentKind::Buddy.transport(), HelperTransport::PlainTextCli);
+
+        assert_eq!(
+            HelperAgentKind::CLI_AUTO_ORDER,
+            [
+                HelperAgentKind::Agy,
+                HelperAgentKind::Claude,
+                HelperAgentKind::Codex,
+                HelperAgentKind::Pi,
+            ]
+        );
+
+        assert_eq!(HelperAgentKind::parse_cli("pi"), Some(HelperAgentKind::Pi));
+        assert_eq!(HelperAgentKind::parse_cli("  PI "), Some(HelperAgentKind::Pi));
+        assert_eq!(HelperAgentKind::parse_cli("agy"), Some(HelperAgentKind::Agy));
+        assert_eq!(HelperAgentKind::parse_cli("claude"), Some(HelperAgentKind::Claude));
+        assert_eq!(HelperAgentKind::parse_cli("codex"), Some(HelperAgentKind::Codex));
+        assert_eq!(HelperAgentKind::parse_cli("buddy"), None);
+        assert_eq!(HelperAgentKind::parse_cli("auto"), None);
+        assert_eq!(HelperAgentKind::parse_cli(""), None);
+
+        assert_eq!(HelperAgentKind::parse_preference("pi"), Some(HelperAgentKind::Pi));
+        assert_eq!(HelperAgentKind::parse_preference("buddy"), Some(HelperAgentKind::Buddy));
+        assert_eq!(HelperAgentKind::parse_preference("local_llm"), Some(HelperAgentKind::Buddy));
+        assert_eq!(HelperAgentKind::parse_preference("gemini"), Some(HelperAgentKind::Agy));
+        assert_eq!(HelperAgentKind::parse_preference("claude"), Some(HelperAgentKind::Claude));
+        assert_eq!(HelperAgentKind::parse_preference("codex"), Some(HelperAgentKind::Codex));
+        assert_eq!(HelperAgentKind::parse_preference("auto"), None);
+        assert_eq!(HelperAgentKind::parse_preference("off"), None);
+
+        let (prog, argv) = build_helper_agent_argv(
+            HelperAgentKind::Pi,
+            "sensitive prompt stays on stdin",
+            Some("conv-1"),
+            Duration::from_secs(45),
+        );
+        assert_eq!(prog, "pi");
+        assert_eq!(argv, vec!["--mode", "rpc", "--no-session"]);
     }
 }

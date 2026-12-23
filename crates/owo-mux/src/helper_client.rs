@@ -87,12 +87,11 @@ impl HelperAgentRunner for ControlHelper {
         if let Some(error) = result.get("error").and_then(Value::as_str) {
             return Err(error.to_owned());
         }
-        let kind = match result.get("agent").and_then(Value::as_str) {
-            Some("agy") => Kind::Agy,
-            Some("claude") => Kind::Claude,
-            Some("codex") => Kind::Codex,
-            _ => return Err("Unknown helper backend".into()),
-        };
+        let kind = result
+            .get("agent")
+            .and_then(Value::as_str)
+            .and_then(Kind::parse_cli)
+            .ok_or("Unknown helper backend")?;
         let reply = result
             .get("reply")
             .and_then(Value::as_str)
