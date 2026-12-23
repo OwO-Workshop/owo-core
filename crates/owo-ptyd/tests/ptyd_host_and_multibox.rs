@@ -1906,10 +1906,10 @@ fn ticket_243_scrollback_strip_ansi_overview_folders_auto_folder_id_and_manifest
         method: "service.register".to_owned(),
         params: reg_map,
     };
-    let reg_frame_len = serde_json::to_vec(&reg_env)?.len();
+    let reg_frame_len = serde_json::to_vec(&reg_env)?.len() + owo_ctl::FRAME_HEADER_LEN;
     assert!(
         reg_frame_len < 8_192,
-        "full service.register frame ({reg_frame_len} B) must stay strictly < 8 KiB"
+        "full service.register wire frame ({reg_frame_len} B) must stay strictly < 8 KiB"
     );
 
     // 5. Many long folders still stay bounded <= MAX_STATE_PAYLOAD_BYTES.

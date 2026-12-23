@@ -197,10 +197,6 @@ impl Catalog {
 
         if let Some(manifest) = agents.list().iter().find(|m| m.id == id) {
             if manifest.id == "shell" {
-                if let Some(cmd) = manifest.command.as_deref() {
-                    (params.program, params.args) =
-                        build_launch_program_and_args(cmd, &manifest.args, &[]);
-                }
                 params.provider = None;
             } else {
                 let cmd = manifest.command.as_deref().ok_or_else(|| {

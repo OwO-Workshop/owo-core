@@ -886,7 +886,7 @@ pub fn build_ability_manifest() -> AbilityManifest {
             ),
             cmd(
                 "session_list",
-                "Sessions and links",
+                "List",
                 RiskTier::ReadOnly,
                 Reversibility::Reversible,
                 true,
@@ -978,7 +978,7 @@ pub fn build_ability_manifest() -> AbilityManifest {
             ),
             cmd(
                 "session_close",
-                "Stop and delete",
+                "Close",
                 RiskTier::Write,
                 Reversibility::Irreversible,
                 false,
@@ -986,7 +986,7 @@ pub fn build_ability_manifest() -> AbilityManifest {
             ),
             cmd(
                 "folder_create",
-                "Create folder",
+                "Create",
                 RiskTier::Write,
                 Reversibility::Reversible,
                 false,
@@ -1001,7 +1001,7 @@ pub fn build_ability_manifest() -> AbilityManifest {
             ),
             cmd(
                 "folder_list",
-                "List folders",
+                "List",
                 RiskTier::ReadOnly,
                 Reversibility::Reversible,
                 true,
@@ -1020,7 +1020,7 @@ pub fn build_ability_manifest() -> AbilityManifest {
             ),
             cmd(
                 "folder_delete",
-                "Delete and ungroup",
+                "Delete",
                 RiskTier::Write,
                 Reversibility::Compensatable,
                 false,
@@ -1028,7 +1028,7 @@ pub fn build_ability_manifest() -> AbilityManifest {
             ),
             cmd(
                 "box_register",
-                "Add SSH/SSM host",
+                "Add host",
                 RiskTier::Write,
                 Reversibility::Reversible,
                 true,
@@ -1043,7 +1043,7 @@ pub fn build_ability_manifest() -> AbilityManifest {
             ),
             cmd(
                 "box_status",
-                "Link and wake",
+                "Status",
                 RiskTier::ReadOnly,
                 Reversibility::Reversible,
                 true,
@@ -1051,7 +1051,7 @@ pub fn build_ability_manifest() -> AbilityManifest {
             ),
             cmd(
                 "box_wake",
-                "Arm 3s grace",
+                "Wake",
                 RiskTier::Write,
                 Reversibility::Reversible,
                 true,
@@ -1059,7 +1059,7 @@ pub fn build_ability_manifest() -> AbilityManifest {
             ),
             cmd(
                 "box_probe",
-                "Record probe",
+                "Probe",
                 RiskTier::Write,
                 Reversibility::Reversible,
                 false,
@@ -1074,7 +1074,7 @@ pub fn build_ability_manifest() -> AbilityManifest {
             ),
             cmd(
                 "reconnect",
-                "SSH/SSM reconnect",
+                "Reconnect",
                 RiskTier::Write,
                 Reversibility::Reversible,
                 true,
@@ -1550,7 +1550,7 @@ impl PtydService {
                 .session_scrollback_len(&record.session_id)?
                 .unwrap_or(0)
         };
-        let registry = AgentCatalog::in_home(&self.config.artifact_home).load_registry();
+        let registry = AgentRegistry::load_from_owo_home(&self.config.artifact_home);
         self.build_session_view(record, saved_len, &registry)
     }
 
@@ -1558,7 +1558,7 @@ impl PtydService {
     /// in a single SQL query (zero N+1 queries and zero 4 MiB BLOB reads).
     pub fn list_sessions(&mut self) -> Result<Vec<SessionView>, PtydError> {
         let rows = self.store.list_sessions_with_scrollback_len()?;
-        let registry = AgentCatalog::in_home(&self.config.artifact_home).load_registry();
+        let registry = AgentRegistry::load_from_owo_home(&self.config.artifact_home);
         let mut out = Vec::with_capacity(rows.len());
         for (rec, saved_len) in rows {
             out.push(self.build_session_view(rec, saved_len, &registry)?);
@@ -2336,7 +2336,7 @@ impl PtydService {
                             return Err(PtydError::InvalidParams("duplicate session_id".into()));
                         }
                     }
-                    let registry = AgentCatalog::in_home(&self.config.artifact_home).load_registry();
+                    let registry = AgentRegistry::load_from_owo_home(&self.config.artifact_home);
                     created =
                         Catalog::beside(&self.config.db_path).prepare(id, &registry, &mut params)?;
                 }
