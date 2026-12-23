@@ -643,3 +643,12 @@ fn git_workspace_auto_primes_once_and_wakes_host() -> Result {
 fn artifact_list_retries_after_ptyd_reconnect() -> Result {
     artifacts::artifact_list_retries_after_ptyd_reconnect()
 }
+
+#[test]
+fn auth_permissions_tier5_parity() -> Result {
+    auth_permissions::perm_list()?;
+    auth_permissions::perm_report()?;
+    auth_permissions::perm_audit()?;
+    auth_permissions::perm_guide()?;
+    Ok(())
+}
