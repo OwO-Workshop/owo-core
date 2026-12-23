@@ -32,7 +32,7 @@ use crate::model::{
 };
 use crate::secret_guard::{
     reject_anthropic_consumer_oauth, reject_raw_credentials, validate_keychain_uri,
-    validate_metadata_map,
+    validate_metadata_entry, validate_metadata_map,
 };
 use crate::permissions::{
     build_permission_guide, discover_owo_app_bundles, record_has_unstable_dr, validate_bundle_id,
@@ -788,6 +788,10 @@ impl<K: KeychainBackend> AuthService<K> {
         &mut self,
         input: &UpsertProfileInput,
     ) -> Result<ProfileRecord, AuthError> {
+        if let Some(ref metadata) = input.metadata {
+            validate_metadata_map("metadata_json", metadata)?;
+            validate_no_conflicting_env_aliases(input.provider, metadata)?;
+        }
         self.store.upsert_profile(input)
     }
 
@@ -1528,17 +1532,38 @@ impl<K: KeychainBackend> AuthService<K> {
                     ))
                 })?,
         };
-        if let Some(ref uri) = rec.keychain_ref {
-            validate_keychain_uri("keychain_ref", uri)?;
-        }
+        let keychain_ref = match rec.keychain_ref.as_deref() {
+            Some(uri) => {
+                validate_keychain_uri("keychain_ref", uri)?;
+                let parsed = KeychainRef::parse_uri(uri)?;
+                let expected = KeychainRef::for_profile(&rec.host_id, rec.provider, &rec.profile)?;
+                if parsed != expected {
+                    return Err(AuthError::SecretRejected {
+                        field: "keychain_ref".to_owned(),
+                        reason: "persisted keychain_ref does not match target profile".to_owned(),
+                    });
+                }
+                if self.keychain.has_credential(&parsed)? {
+                    Some(uri.to_owned())
+                } else {
+                    None
+                }
+            }
+            None => None,
+        };
         let non_secret_env = build_non_secret_env(&rec)?;
+        let env_var = if rec.provider == ProviderId::Local && keychain_ref.is_some() {
+            "OPENAI_API_KEY".to_owned()
+        } else {
+            rec.provider.child_env_var().to_owned()
+        };
         let result = ResolveRefResult {
             host_id: rec.host_id,
             provider: rec.provider,
             profile: rec.profile,
             provider_kind: rec.provider.kind(),
-            env_var: rec.provider.child_env_var().to_owned(),
-            keychain_ref: rec.keychain_ref,
+            env_var,
+            keychain_ref,
             non_secret_env,
         };
         // Defense in depth: guarantee zero raw secret material ever leaves over owod.sock.
@@ -1612,6 +1637,7 @@ impl<K: KeychainBackend> AuthService<K> {
         }
         if let Some(ref metadata) = req.metadata {
             validate_metadata_map("metadata_json", metadata)?;
+            validate_no_conflicting_env_aliases(req.provider, metadata)?;
         }
 
         let existing = self
@@ -1691,11 +1717,8 @@ impl<K: KeychainBackend> AuthService<K> {
                 .metadata
                 .as_ref()
                 .or_else(|| existing.as_ref().map(|p| &p.metadata));
-            let has_non_secret_auth = effective_meta.is_some_and(|meta| {
-                (req.provider == ProviderId::Local && has_local_endpoint_metadata(meta))
-                    || (req.provider.kind() == ProviderKind::CloudAuth
-                        && has_cloud_auth_metadata(req.provider, meta))
-            });
+            let has_non_secret_auth = effective_meta
+                .is_some_and(|meta| has_non_secret_auth_metadata(req.provider, meta));
             let target_status = req.status.unwrap_or(
                 if has_existing_cred || has_non_secret_auth {
                     ProfileStatus::Fresh
@@ -2202,30 +2225,28 @@ impl<K: KeychainBackend> AuthService<K> {
             let tunnels = self.store.list_tunnel_states(host_id)?;
             let pending = self.store.list_pending_handoffs(host_id)?;
 
-            let mut active_by_provider = Map::new();
-            let mut host_alerts = 0usize;
-            let mut host_fresh = 0usize;
-            for p in profiles
+            let mut active_entries: Vec<&ProfileRecord> = profiles
                 .iter()
                 .filter(|p| p.is_active && self.config.is_provider_enabled(p.provider))
-            {
+                .collect();
+            let mut host_alerts = 0usize;
+            let mut host_fresh = 0usize;
+            for p in &active_entries {
                 if p.status == ProfileStatus::NeedsLogin {
                     host_alerts = host_alerts.saturating_add(1);
                 } else if p.status == ProfileStatus::Fresh {
                     host_fresh = host_fresh.saturating_add(1);
                 }
-                active_by_provider.insert(
-                    p.provider.as_str().to_owned(),
-                    json!({
-                        "profile": p.profile,
-                        "account_label": p.account_label,
-                        "status": p.status.as_str(),
-                        "provider_kind": p.provider.kind().as_str(),
-                        "tier": p.provider.switch_tier().as_str(),
-                        "has_credential": p.keychain_ref.is_some(),
-                    }),
-                );
             }
+            // Prioritize alert/expiring/reconnecting active profiles so compaction never hides
+            // actionable auth problems when all 17 providers are active with long labels.
+            active_entries.sort_by(|a, b| {
+                let a_alert = a.status != ProfileStatus::Fresh;
+                let b_alert = b.status != ProfileStatus::Fresh;
+                b_alert
+                    .cmp(&a_alert)
+                    .then_with(|| a.provider.as_str().cmp(b.provider.as_str()))
+            });
 
             let mut tunnels_map = Map::new();
             let mut host_reconnecting = 0usize;
@@ -2274,43 +2295,16 @@ impl<K: KeychainBackend> AuthService<K> {
                 SummaryState::Idle
             };
 
-            let mut payload = Map::new();
-            payload.insert("host_id".to_owned(), Value::String(host_id.clone()));
-            payload.insert(
-                "enabled_providers".to_owned(),
-                json!(self.config.enabled_provider_names()),
-            );
-            payload.insert(
-                "switch_confirm".to_owned(),
-                Value::Bool(self.config.switch_confirm),
-            );
-            payload.insert(
-                "active_profiles".to_owned(),
-                Value::Object(active_by_provider),
-            );
-            payload.insert("tunnels".to_owned(), Value::Object(tunnels_map));
-            payload.insert(
-                "reconnecting".to_owned(),
-                Value::Bool(host_reconnecting > 0),
-            );
-            payload.insert("pending_handoffs".to_owned(), Value::Array(pending_ids));
-            payload.insert(
-                "pending_handoffs_count".to_owned(),
-                Value::from(pending_total as u64),
-            );
-            payload.insert(
-                "pending_handoffs_truncated".to_owned(),
-                Value::Bool(pending_total > MAX_STATE_PENDING_HANDOFFS),
-            );
-
-            let params = StatePublishParams {
-                service_id: AUTH_SERVICE_ID.to_owned(),
-                key: format!("host.{host_id}"),
-                summary_state: Some(summary_state),
-                payload,
-                host_id: Some(host_id.clone()),
-            };
-            params.validate()?;
+            let params = build_bounded_host_state_publication(HostStateSnapshot {
+                host_id,
+                summary_state,
+                config: &self.config,
+                active_entries: &active_entries,
+                tunnels_map: &tunnels_map,
+                reconnecting: host_reconnecting > 0,
+                pending_ids,
+                pending_total,
+            })?;
             publications.push(params);
         }
 
@@ -3015,23 +3009,133 @@ fn is_safe_rel_path(path: &str) -> bool {
     })
 }
 
-fn normalize_metadata_env_key(provider: ProviderId, raw_key: &str) -> Option<String> {
+fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+struct HostStateSnapshot<'a> {
+    host_id: &'a str,
+    summary_state: SummaryState,
+    config: &'a AuthConfig,
+    active_entries: &'a [&'a ProfileRecord],
+    tunnels_map: &'a Map<String, Value>,
+    reconnecting: bool,
+    pending_ids: Vec<Value>,
+    pending_total: usize,
+}
+
+fn build_bounded_host_state_publication(
+    mut snap: HostStateSnapshot<'_>,
+) -> Result<StatePublishParams, AuthError> {
+    let enabled_names = snap.config.enabled_provider_names();
+    let mut label_cap: Option<usize> = Some(128);
+    let mut active_limit = snap.active_entries.len();
+
+    loop {
+        let mut active_by_provider = Map::new();
+        for p in snap.active_entries.iter().take(active_limit) {
+            let mut entry = Map::new();
+            entry.insert("profile".to_owned(), Value::String(p.profile.clone()));
+            if let Some(cap) = label_cap {
+                entry.insert(
+                    "account_label".to_owned(),
+                    Value::String(truncate_utf8(&p.account_label, cap).to_owned()),
+                );
+            }
+            entry.insert(
+                "status".to_owned(),
+                Value::String(p.status.as_str().to_owned()),
+            );
+            entry.insert(
+                "provider_kind".to_owned(),
+                Value::String(p.provider.kind().as_str().to_owned()),
+            );
+            entry.insert(
+                "tier".to_owned(),
+                Value::String(p.provider.switch_tier().as_str().to_owned()),
+            );
+            entry.insert(
+                "has_credential".to_owned(),
+                Value::Bool(p.keychain_ref.is_some()),
+            );
+            active_by_provider.insert(p.provider.as_str().to_owned(), Value::Object(entry));
+        }
+
+        let mut payload = Map::new();
+        payload.insert("host_id".to_owned(), Value::String(snap.host_id.to_owned()));
+        payload.insert("enabled_providers".to_owned(), json!(enabled_names));
+        payload.insert(
+            "switch_confirm".to_owned(),
+            Value::Bool(snap.config.switch_confirm),
+        );
+        payload.insert(
+            "active_profiles".to_owned(),
+            Value::Object(active_by_provider),
+        );
+        if active_limit < snap.active_entries.len() {
+            payload.insert("active_profiles_truncated".to_owned(), Value::Bool(true));
+        }
+        payload.insert("tunnels".to_owned(), Value::Object(snap.tunnels_map.clone()));
+        payload.insert("reconnecting".to_owned(), Value::Bool(snap.reconnecting));
+        payload.insert(
+            "pending_handoffs".to_owned(),
+            Value::Array(snap.pending_ids.clone()),
+        );
+        payload.insert(
+            "pending_handoffs_count".to_owned(),
+            Value::from(snap.pending_total as u64),
+        );
+        payload.insert(
+            "pending_handoffs_truncated".to_owned(),
+            Value::Bool(snap.pending_total > snap.pending_ids.len()),
+        );
+
+        let params = StatePublishParams {
+            service_id: AUTH_SERVICE_ID.to_owned(),
+            key: format!("host.{}", snap.host_id),
+            summary_state: Some(snap.summary_state),
+            payload,
+            host_id: Some(snap.host_id.to_owned()),
+        };
+        if params.validate().is_ok() {
+            return Ok(params);
+        }
+
+        // Progressively tighten payload to stay within `owo_ctl::MAX_STATE_PAYLOAD_BYTES` (4 KiB):
+        // 1) trim pending handoff IDs, 2) shorten/omit account_label, 3) drop tail non-alert profiles.
+        if !snap.pending_ids.is_empty() {
+            snap.pending_ids.pop();
+        } else if label_cap == Some(128) {
+            label_cap = Some(32);
+        } else if label_cap == Some(32) {
+            label_cap = None;
+        } else if active_limit > 0 {
+            active_limit -= 1;
+        } else {
+            params.validate()?;
+            return Ok(params);
+        }
+    }
+}
+
+fn normalize_metadata_env_key(provider: ProviderId, raw_key: &str) -> Option<&str> {
     let lower = raw_key.to_ascii_lowercase();
     match (provider, lower.as_str()) {
-        (ProviderId::Aws | ProviderId::Bedrock, "aws_profile" | "profile") => {
-            Some("AWS_PROFILE".to_owned())
-        }
-        (ProviderId::Aws | ProviderId::Bedrock, "aws_region" | "region") => {
-            Some("AWS_REGION".to_owned())
-        }
-        (ProviderId::Vertex, "google_cloud_project" | "project") => {
-            Some("GOOGLE_CLOUD_PROJECT".to_owned())
-        }
+        (ProviderId::Aws | ProviderId::Bedrock, "aws_profile" | "profile") => Some("AWS_PROFILE"),
+        (ProviderId::Aws | ProviderId::Bedrock, "aws_region" | "region") => Some("AWS_REGION"),
+        (ProviderId::Vertex, "google_cloud_project" | "project") => Some("GOOGLE_CLOUD_PROJECT"),
         (ProviderId::Vertex, "google_cloud_location" | "location" | "region") => {
-            Some("GOOGLE_CLOUD_LOCATION".to_owned())
+            Some("GOOGLE_CLOUD_LOCATION")
         }
-        (ProviderId::Local, "openai_base_url" | "base_url") => Some("OPENAI_BASE_URL".to_owned()),
-        (ProviderId::Local, "ollama_host") => Some("OLLAMA_HOST".to_owned()),
+        (ProviderId::Local, "openai_base_url" | "base_url") => Some("OPENAI_BASE_URL"),
+        (ProviderId::Local, "ollama_host") => Some("OLLAMA_HOST"),
         _ => {
             if !raw_key.is_empty()
                 && raw_key.as_bytes()[0].is_ascii_uppercase()
@@ -3039,7 +3143,7 @@ fn normalize_metadata_env_key(provider: ProviderId, raw_key: &str) -> Option<Str
                     .bytes()
                     .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
             {
-                Some(raw_key.to_owned())
+                Some(raw_key)
             } else {
                 None
             }
@@ -3047,97 +3151,98 @@ fn normalize_metadata_env_key(provider: ProviderId, raw_key: &str) -> Option<Str
     }
 }
 
+fn validate_no_conflicting_env_aliases(
+    provider: ProviderId,
+    metadata: &BTreeMap<String, String>,
+) -> Result<(), AuthError> {
+    let mut seen: BTreeMap<&str, (&str, &str)> = BTreeMap::new();
+    for (raw_key, val) in metadata {
+        if let Some(env_key) = normalize_metadata_env_key(provider, raw_key) {
+            if let Some(&(prev_key, prev_val)) = seen.get(env_key) {
+                if prev_val != val.as_str() {
+                    return Err(AuthError::InvalidParams(format!(
+                        "conflicting metadata keys '{prev_key}' and '{raw_key}' both map to '{env_key}'"
+                    )));
+                }
+            } else {
+                seen.insert(env_key, (raw_key.as_str(), val.as_str()));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn build_non_secret_env(rec: &ProfileRecord) -> Result<BTreeMap<String, String>, AuthError> {
+    validate_no_conflicting_env_aliases(rec.provider, &rec.metadata)?;
     let mut env = BTreeMap::new();
     for (raw_key, val) in &rec.metadata {
         if let Some(env_key) = normalize_metadata_env_key(rec.provider, raw_key) {
-            env.insert(env_key, val.clone());
+            env.insert(env_key.to_owned(), val.clone());
         }
     }
     if let Some(dir) = rec.config_dir.as_deref().filter(|d| !d.is_empty()) {
-        match rec.provider {
-            ProviderId::Claude => {
-                env.entry("CLAUDE_CONFIG_DIR".to_owned())
-                    .or_insert_with(|| dir.to_owned());
+        let derived_key = match rec.provider {
+            ProviderId::Claude => Some("CLAUDE_CONFIG_DIR"),
+            ProviderId::Codex => Some("CODEX_HOME"),
+            _ => None,
+        };
+        if let Some(key) = derived_key {
+            if !env.contains_key(key) {
+                validate_metadata_entry("non_secret_env", key, dir)?;
+                env.insert(key.to_owned(), dir.to_owned());
             }
-            ProviderId::Codex => {
-                env.entry("CODEX_HOME".to_owned())
-                    .or_insert_with(|| dir.to_owned());
-            }
-            _ => {}
         }
-    }
-    if !env.is_empty() {
-        validate_metadata_map("non_secret_env", &env)?;
     }
     Ok(env)
 }
 
-fn has_local_endpoint_metadata(metadata: &BTreeMap<String, String>) -> bool {
+fn has_non_secret_auth_metadata(provider: ProviderId, metadata: &BTreeMap<String, String>) -> bool {
     metadata.iter().any(|(k, v)| {
         !v.trim().is_empty()
             && matches!(
-                normalize_metadata_env_key(ProviderId::Local, k).as_deref(),
-                Some("OPENAI_BASE_URL" | "OLLAMA_HOST")
+                (provider, normalize_metadata_env_key(provider, k)),
+                (ProviderId::Local, Some("OPENAI_BASE_URL" | "OLLAMA_HOST"))
+                    | (ProviderId::Bedrock, Some("AWS_PROFILE" | "AWS_REGION"))
+                    | (ProviderId::Vertex, Some("GOOGLE_CLOUD_PROJECT"))
             )
     })
 }
 
-fn has_cloud_auth_metadata(provider: ProviderId, metadata: &BTreeMap<String, String>) -> bool {
-    match provider {
-        ProviderId::Bedrock => metadata.iter().any(|(k, v)| {
-            !v.trim().is_empty()
-                && matches!(
-                    normalize_metadata_env_key(ProviderId::Bedrock, k).as_deref(),
-                    Some("AWS_PROFILE" | "AWS_REGION")
-                )
-        }),
-        ProviderId::Vertex => metadata.iter().any(|(k, v)| {
-            !v.trim().is_empty()
-                && matches!(
-                    normalize_metadata_env_key(ProviderId::Vertex, k).as_deref(),
-                    Some("GOOGLE_CLOUD_PROJECT")
-                )
-        }),
-        _ => false,
+fn classify_expiry_status(expires_at_unix_ms: Option<u64>, now_ms: u64) -> ProfileStatus {
+    const EXPIRING_WINDOW_MS: u64 = 3_600_000;
+    match expires_at_unix_ms {
+        Some(exp) if exp <= now_ms => ProfileStatus::NeedsLogin,
+        Some(exp) if exp.saturating_sub(now_ms) <= EXPIRING_WINDOW_MS => ProfileStatus::Expiring,
+        _ => ProfileStatus::Fresh,
     }
 }
 
 fn evaluate_local_probe(target: &ProbeTarget, now_ms: u64) -> ProbeOutcome {
-    const EXPIRING_WINDOW_MS: u64 = 3_600_000;
     let status = if target.current_status == ProfileStatus::Reconnecting {
         ProfileStatus::Reconnecting
     } else if matches!(
         target.provider_kind,
         ProviderKind::ModelApi | ProviderKind::CloudAuth
     ) {
+        let logged_out_non_keychain = !target.has_credential
+            && !target.is_active
+            && target.current_status == ProfileStatus::NeedsLogin;
         let has_material = target.has_credential
-            || (target.provider == ProviderId::Local
-                && has_local_endpoint_metadata(&target.metadata))
-            || (target.provider_kind == ProviderKind::CloudAuth
-                && has_cloud_auth_metadata(target.provider, &target.metadata));
+            || (!logged_out_non_keychain
+                && has_non_secret_auth_metadata(target.provider, &target.metadata));
         if !has_material {
             ProfileStatus::NeedsLogin
-        } else if let Some(exp) = target.expires_at_unix_ms {
-            if exp <= now_ms {
-                ProfileStatus::NeedsLogin
-            } else if exp.saturating_sub(now_ms) <= EXPIRING_WINDOW_MS {
-                ProfileStatus::Expiring
-            } else {
-                ProfileStatus::Fresh
-            }
         } else {
-            ProfileStatus::Fresh
+            classify_expiry_status(target.expires_at_unix_ms, now_ms)
         }
     } else if let Some(exp) = target.expires_at_unix_ms {
-        if exp <= now_ms {
+        let exp_status = classify_expiry_status(Some(exp), now_ms);
+        if exp_status == ProfileStatus::Fresh
+            && !(target.has_credential || target.current_status == ProfileStatus::Fresh)
+        {
             ProfileStatus::NeedsLogin
-        } else if exp.saturating_sub(now_ms) <= EXPIRING_WINDOW_MS {
-            ProfileStatus::Expiring
-        } else if target.has_credential || target.current_status == ProfileStatus::Fresh {
-            ProfileStatus::Fresh
         } else {
-            ProfileStatus::NeedsLogin
+            exp_status
         }
     } else if target.has_credential {
         match target.current_status {

@@ -29,7 +29,7 @@ pub use model::{
     switch_tier_for_provider, validate_concrete_host_id, validate_query_host_id, validate_slug,
     AuthConfig, AuthProvider, HandoffRecord, HandoffStatus, ProfileRecord, ProfileStatus,
     ProviderId, ProviderKind, SessionRecord, SwitchResult, SwitchStatus, SwitchTier, TunnelRecord,
-    TunnelState, ALL_PROVIDERS, AUTH_SERVICE_ID, LEGACY_PROVIDERS,
+    TunnelState, ALL_PROVIDERS, AUTH_SERVICE_ID,
 };
 pub use permissions::{
     evaluate_dr_stability, BundleAuditEntry, BundleAuditor, BundleSigningInspection,
@@ -38,12 +38,7 @@ pub use permissions::{
     PermReportEntry, PermReportRequest, PermReportResult, TccStatus, CODE_SIGNING_PERMISSION_ID,
     STATE_KEY_PERMISSIONS_LOCAL,
 };
-pub use secret_guard::{
-    is_anthropic_consumer_oauth_token, is_safe_keychain_segment, reject_anthropic_consumer_oauth,
-    reject_raw_credentials, validate_keychain_uri, validate_metadata_map,
-    ANTHROPIC_CONSUMER_OAUTH_PREFIX, ANTHROPIC_OAUTH_REJECTION_REASON, MAX_METADATA_ENTRIES,
-    MAX_METADATA_JSON_BYTES,
-};
+pub use secret_guard::{is_safe_keychain_segment, reject_raw_credentials, validate_keychain_uri};
 pub use service::{
     auth_ability_manifest, build_tier1_switch_command, validate_component_manifest, AuthListResult,
     AuthService, HelperProbeRunner, LoginRequest, LoginResult, LogoutRequest, LogoutResult,

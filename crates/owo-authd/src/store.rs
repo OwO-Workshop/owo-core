@@ -910,7 +910,7 @@ impl AuthStore {
     ) -> Result<(Self, MigrationOutcome), AuthError> {
         let mut conn = open_hardened_connection(db_path)?;
         let outcome = apply_migrations(&mut conn, db_path, migrations)?;
-        let has_metadata_json = table_has_column(&conn, "auth_profiles", "metadata_json")?;
+        let has_metadata_json = has_metadata_json_column(&conn)?;
         Ok((
             Self {
                 path: db_path.to_path_buf(),
@@ -1017,78 +1017,52 @@ impl AuthStore {
         let now_i64 = i64::try_from(now)
             .map_err(|_| AuthError::InvalidParams("timestamp overflow".to_owned()))?;
 
+        tx.execute(
+            r#"
+            INSERT INTO auth_profiles (
+                host_id, provider, profile, account_label, status,
+                expires_at_unix_ms, config_dir, keychain_ref, is_active, updated_at_unix_ms
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+            ON CONFLICT(host_id, provider, profile) DO UPDATE SET
+                account_label = excluded.account_label,
+                status = excluded.status,
+                expires_at_unix_ms = excluded.expires_at_unix_ms,
+                config_dir = excluded.config_dir,
+                keychain_ref = COALESCE(excluded.keychain_ref, auth_profiles.keychain_ref),
+                is_active = CASE WHEN excluded.is_active = 1 THEN 1 ELSE auth_profiles.is_active END,
+                updated_at_unix_ms = excluded.updated_at_unix_ms
+            "#,
+            params![
+                host_id,
+                input.provider.as_str(),
+                input.profile,
+                input.account_label,
+                input.status.as_str(),
+                expires_i64,
+                input.config_dir,
+                input.keychain_ref,
+                active_flag,
+                now_i64,
+            ],
+        )
+        .map_err(|err| AuthError::sqlite("upsert auth_profiles", err))?;
+
         if self.has_metadata_json {
-            let replace_metadata: i64 = i64::from(input.metadata.is_some());
-            let metadata_json: Option<String> = match input.metadata.as_ref() {
-                Some(map) if !map.is_empty() => Some(
-                    serde_json::to_string(map)
-                        .map_err(|err| AuthError::json("serialize metadata_json", err))?,
-                ),
-                _ => None,
-            };
-            tx.execute(
-                r#"
-                INSERT INTO auth_profiles (
-                    host_id, provider, profile, account_label, status,
-                    expires_at_unix_ms, config_dir, keychain_ref, is_active, updated_at_unix_ms,
-                    metadata_json
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
-                ON CONFLICT(host_id, provider, profile) DO UPDATE SET
-                    account_label = excluded.account_label,
-                    status = excluded.status,
-                    expires_at_unix_ms = excluded.expires_at_unix_ms,
-                    config_dir = excluded.config_dir,
-                    keychain_ref = COALESCE(excluded.keychain_ref, auth_profiles.keychain_ref),
-                    is_active = CASE WHEN excluded.is_active = 1 THEN 1 ELSE auth_profiles.is_active END,
-                    updated_at_unix_ms = excluded.updated_at_unix_ms,
-                    metadata_json = CASE WHEN ?12 = 1 THEN excluded.metadata_json ELSE auth_profiles.metadata_json END
-                "#,
-                params![
-                    host_id,
-                    input.provider.as_str(),
-                    input.profile,
-                    input.account_label,
-                    input.status.as_str(),
-                    expires_i64,
-                    input.config_dir,
-                    input.keychain_ref,
-                    active_flag,
-                    now_i64,
-                    metadata_json,
-                    replace_metadata,
-                ],
-            )
-            .map_err(|err| AuthError::sqlite("upsert auth_profiles", err))?;
-        } else {
-            tx.execute(
-                r#"
-                INSERT INTO auth_profiles (
-                    host_id, provider, profile, account_label, status,
-                    expires_at_unix_ms, config_dir, keychain_ref, is_active, updated_at_unix_ms
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
-                ON CONFLICT(host_id, provider, profile) DO UPDATE SET
-                    account_label = excluded.account_label,
-                    status = excluded.status,
-                    expires_at_unix_ms = excluded.expires_at_unix_ms,
-                    config_dir = excluded.config_dir,
-                    keychain_ref = COALESCE(excluded.keychain_ref, auth_profiles.keychain_ref),
-                    is_active = CASE WHEN excluded.is_active = 1 THEN 1 ELSE auth_profiles.is_active END,
-                    updated_at_unix_ms = excluded.updated_at_unix_ms
-                "#,
-                params![
-                    host_id,
-                    input.provider.as_str(),
-                    input.profile,
-                    input.account_label,
-                    input.status.as_str(),
-                    expires_i64,
-                    input.config_dir,
-                    input.keychain_ref,
-                    active_flag,
-                    now_i64,
-                ],
-            )
-            .map_err(|err| AuthError::sqlite("upsert auth_profiles", err))?;
+            if let Some(ref map) = input.metadata {
+                let metadata_json: Option<String> = if map.is_empty() {
+                    None
+                } else {
+                    Some(
+                        serde_json::to_string(map)
+                            .map_err(|err| AuthError::json("serialize metadata_json", err))?,
+                    )
+                };
+                tx.execute(
+                    "UPDATE auth_profiles SET metadata_json = ?1 WHERE host_id = ?2 AND provider = ?3 AND profile = ?4",
+                    params![metadata_json, host_id, input.provider.as_str(), input.profile],
+                )
+                .map_err(|err| AuthError::sqlite("update auth_profiles.metadata_json", err))?;
+            }
         }
 
         let record = query_profile_conn(
@@ -1336,25 +1310,12 @@ impl AuthStore {
         provider: AuthProvider,
     ) -> Result<Option<ProfileRecord>, AuthError> {
         let host = validate_concrete_host_id(Some(host_id))?;
-        let sql = if self.has_metadata_json {
-            r#"
-            SELECT host_id, provider, profile, account_label, status,
-                   expires_at_unix_ms, config_dir, keychain_ref, is_active, updated_at_unix_ms,
-                   metadata_json
-            FROM auth_profiles
-            WHERE host_id = ?1 AND provider = ?2 AND is_active = 1
-            "#
-        } else {
-            r#"
-            SELECT host_id, provider, profile, account_label, status,
-                   expires_at_unix_ms, config_dir, keychain_ref, is_active, updated_at_unix_ms,
-                   NULL AS metadata_json
-            FROM auth_profiles
-            WHERE host_id = ?1 AND provider = ?2 AND is_active = 1
-            "#
-        };
+        let cols = profile_select_cols(self.has_metadata_json);
+        let sql = format!(
+            "SELECT {cols} FROM auth_profiles WHERE host_id = ?1 AND provider = ?2 AND is_active = 1"
+        );
         self.conn
-            .query_row(sql, params![host, provider.as_str()], row_to_profile)
+            .query_row(&sql, params![host, provider.as_str()], row_to_profile)
             .optional()
             .map_err(|err| AuthError::sqlite("query active profile", err))?
             .transpose()
@@ -1363,28 +1324,13 @@ impl AuthStore {
     /// Lists all metadata profiles matching `host_id` (`"all"` returns across every host).
     pub fn list_profiles(&self, host_id: &str) -> Result<Vec<ProfileRecord>, AuthError> {
         let host = validate_query_host_id(Some(host_id))?;
-        let sql = if self.has_metadata_json {
-            r#"
-            SELECT host_id, provider, profile, account_label, status,
-                   expires_at_unix_ms, config_dir, keychain_ref, is_active, updated_at_unix_ms,
-                   metadata_json
-            FROM auth_profiles
-            WHERE (?1 = 'all' OR host_id = ?1)
-            ORDER BY host_id ASC, provider ASC, profile ASC
-            "#
-        } else {
-            r#"
-            SELECT host_id, provider, profile, account_label, status,
-                   expires_at_unix_ms, config_dir, keychain_ref, is_active, updated_at_unix_ms,
-                   NULL AS metadata_json
-            FROM auth_profiles
-            WHERE (?1 = 'all' OR host_id = ?1)
-            ORDER BY host_id ASC, provider ASC, profile ASC
-            "#
-        };
+        let cols = profile_select_cols(self.has_metadata_json);
+        let sql = format!(
+            "SELECT {cols} FROM auth_profiles WHERE (?1 = 'all' OR host_id = ?1) ORDER BY host_id ASC, provider ASC, profile ASC"
+        );
         let mut stmt = self
             .conn
-            .prepare(sql)
+            .prepare(&sql)
             .map_err(|err| AuthError::sqlite("prepare list_profiles", err))?;
         let rows = stmt
             .query_map([host], row_to_profile)
@@ -2290,16 +2236,24 @@ fn upsert_tunnel_tx(tx: &Transaction<'_>, record: &TunnelRecord) -> Result<(), A
     Ok(())
 }
 
-fn table_has_column(conn: &Connection, table: &str, column: &str) -> Result<bool, AuthError> {
+const fn profile_select_cols(has_metadata_json: bool) -> &'static str {
+    if has_metadata_json {
+        "host_id, provider, profile, account_label, status, expires_at_unix_ms, config_dir, keychain_ref, is_active, updated_at_unix_ms, metadata_json"
+    } else {
+        "host_id, provider, profile, account_label, status, expires_at_unix_ms, config_dir, keychain_ref, is_active, updated_at_unix_ms, NULL AS metadata_json"
+    }
+}
+
+fn has_metadata_json_column(conn: &Connection) -> Result<bool, AuthError> {
     let mut stmt = conn
-        .prepare(&format!("PRAGMA table_info({table});"))
-        .map_err(|err| AuthError::sqlite(format!("prepare PRAGMA table_info({table})"), err))?;
+        .prepare("PRAGMA table_info(auth_profiles);")
+        .map_err(|err| AuthError::sqlite("prepare PRAGMA table_info(auth_profiles)", err))?;
     let rows = stmt
         .query_map([], |row| row.get::<_, String>(1))
-        .map_err(|err| AuthError::sqlite(format!("query PRAGMA table_info({table})"), err))?;
+        .map_err(|err| AuthError::sqlite("query PRAGMA table_info(auth_profiles)", err))?;
     for row in rows {
         let name = row.map_err(|err| AuthError::sqlite("read table_info column", err))?;
-        if name == column {
+        if name == "metadata_json" {
             return Ok(true);
         }
     }
@@ -2313,27 +2267,18 @@ fn query_profile_conn(
     profile: &str,
     has_metadata_json: bool,
 ) -> Result<Option<ProfileRecord>, AuthError> {
-    let sql = if has_metadata_json {
-        r#"
-        SELECT host_id, provider, profile, account_label, status,
-               expires_at_unix_ms, config_dir, keychain_ref, is_active, updated_at_unix_ms,
-               metadata_json
-        FROM auth_profiles
-        WHERE host_id = ?1 AND provider = ?2 AND profile = ?3
-        "#
-    } else {
-        r#"
-        SELECT host_id, provider, profile, account_label, status,
-               expires_at_unix_ms, config_dir, keychain_ref, is_active, updated_at_unix_ms,
-               NULL AS metadata_json
-        FROM auth_profiles
-        WHERE host_id = ?1 AND provider = ?2 AND profile = ?3
-        "#
-    };
-    conn.query_row(sql, params![host_id, provider.as_str(), profile], row_to_profile)
-        .optional()
-        .map_err(|err| AuthError::sqlite("query profile", err))?
-        .transpose()
+    let cols = profile_select_cols(has_metadata_json);
+    let sql = format!(
+        "SELECT {cols} FROM auth_profiles WHERE host_id = ?1 AND provider = ?2 AND profile = ?3"
+    );
+    conn.query_row(
+        &sql,
+        params![host_id, provider.as_str(), profile],
+        row_to_profile,
+    )
+    .optional()
+    .map_err(|err| AuthError::sqlite("query profile", err))?
+    .transpose()
 }
 
 fn row_to_profile(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<ProfileRecord, AuthError>> {

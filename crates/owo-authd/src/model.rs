@@ -55,22 +55,6 @@ impl fmt::Display for ProviderKind {
     }
 }
 
-impl FromStr for ProviderKind {
-    type Err = AuthError;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s {
-            "infra_cli" => Ok(Self::InfraCli),
-            "model_api" => Ok(Self::ModelApi),
-            "cloud_auth" => Ok(Self::CloudAuth),
-            "agent_session" => Ok(Self::AgentSession),
-            other => Err(AuthError::InvalidParams(format!(
-                "unknown provider_kind '{other}'; expected one of: infra_cli, model_api, cloud_auth, agent_session"
-            ))),
-        }
-    }
-}
-
 /// All 17 supported fleet authentication providers in canonical display order.
 pub const ALL_PROVIDERS: [ProviderId; 17] = [
     ProviderId::Gh,
@@ -89,19 +73,6 @@ pub const ALL_PROVIDERS: [ProviderId; 17] = [
     ProviderId::Gemini,
     ProviderId::Claude,
     ProviderId::Codex,
-    ProviderId::Grok,
-];
-
-/// The 9 legacy fleet authentication providers preserved with 100% Keychain compatibility.
-pub const LEGACY_PROVIDERS: [ProviderId; 9] = [
-    ProviderId::Gh,
-    ProviderId::Aws,
-    ProviderId::Tailscale,
-    ProviderId::Agy,
-    ProviderId::Gemini,
-    ProviderId::Claude,
-    ProviderId::Codex,
-    ProviderId::Kimi,
     ProviderId::Grok,
 ];
 
@@ -224,27 +195,6 @@ impl ProviderId {
             Self::Kimi => "MOONSHOT_API_KEY",
             Self::Local => "OPENAI_BASE_URL",
         }
-    }
-
-    /// Canonical non-secret environment variable keys associated with this provider.
-    #[must_use]
-    pub const fn non_secret_env_keys(self) -> &'static [&'static str] {
-        match self {
-            Self::Aws | Self::Bedrock => &["AWS_PROFILE", "AWS_REGION"],
-            Self::Vertex => &["GOOGLE_CLOUD_PROJECT", "GOOGLE_CLOUD_LOCATION"],
-            Self::Local => &["OPENAI_BASE_URL", "OLLAMA_HOST"],
-            Self::Claude => &["CLAUDE_CONFIG_DIR"],
-            Self::Codex => &["CODEX_HOME"],
-            _ => &[],
-        }
-    }
-
-    /// Returns `true` when this provider is probed via a read-only CLI command (`InfraCli` or
-    /// legacy `AgentSession`), and `false` for `ModelApi` / `CloudAuth` providers probed via
-    /// Keychain presence + `expires_at_unix_ms` + non-secret metadata.
-    #[must_use]
-    pub const fn uses_cli_probe(self) -> bool {
-        matches!(self.kind(), ProviderKind::InfraCli | ProviderKind::AgentSession)
     }
 }
 

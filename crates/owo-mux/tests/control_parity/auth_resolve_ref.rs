@@ -1,14 +1,16 @@
 //! Tier 5 parity replay for `auth.resolve_ref` (#478) plus `auth.login`, `auth.list`, and
 //! `auth.switch` across `owo` CLI and `owo mcp` on an isolated `owod` hub + `owo-authd`
-//! backed by `MemoryKeychainBackend`. Verifies identical metadata-only traces and zero raw
-//! credential bytes in CLI/MCP replies, `authd.db`, and `owo-log.db`.
-use super::{invoke_frontend, Entry, Result, LIMIT};
+//! backed by `MemoryKeychainBackend`. Verifies identical metadata-only traces, unchanged
+//! `StateTable` state via an independent `RpcClient` observer, rejected `auth.resolve_ref`
+//! parity, and zero raw credential bytes in CLI/MCP replies, `StateTable`, `authd.db`, and
+//! `owo-log.db`.
+use super::{invoke_frontend, Entry, Result, RpcClient, LIMIT};
 use owo_authd::{AuthConfig, AuthDaemon, AuthService, AuthStore, MemoryKeychainBackend};
 use owod::hub::{HubConfig, HubServer, MicrokernelHub};
 use serde_json::{json, Value};
 use std::{
     fs,
-    os::unix::fs::DirBuilderExt,
+    os::unix::{fs::DirBuilderExt, net::UnixStream},
     path::Path,
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -25,6 +27,18 @@ fn synthetic_anthropic_api_key(tag: &str) -> String {
 fn synthetic_anthropic_oauth_token() -> String {
     let prefix = ["s", "k", "-", "a", "n", "t", "-", "o", "a", "t"].concat();
     format!("{prefix}01-ConsumerOAuthParity0123456789")
+}
+
+fn read_host_state(observer: &mut RpcClient<UnixStream>) -> Result<Value> {
+    let params = serde_json::from_value(json!({
+        "service_id": "auth",
+        "key": "host.local"
+    }))?;
+    let res = observer.call_raw("state.get", params)?;
+    Ok(Value::Object(res)["entries"]
+        .get(0)
+        .cloned()
+        .unwrap_or(Value::Null))
 }
 
 fn exercise(root: &Path, entry: Entry) -> Result<Value> {
@@ -52,6 +66,8 @@ fn exercise(root: &Path, entry: Entry) -> Result<Value> {
     let oauth_secret = synthetic_anthropic_oauth_token();
 
     let result = (|| -> Result<Value> {
+        let mut observer = RpcClient::connect(&socket, LIMIT)?;
+
         // 1. Fail-closed sk-ant-oat* rejection via auth.login for anthropic.
         let oauth_reply = invoke_frontend(
             entry,
@@ -119,7 +135,8 @@ fn exercise(root: &Path, entry: Entry) -> Result<Value> {
         )?
         .ok_or("missing bedrock login reply")?;
 
-        // 3. auth.resolve_ref before switch resolves active anthropic profile ('work') + bedrock metadata.
+        // 3. Read retained StateTable via independent observer BEFORE read-only auth.resolve_ref.
+        let state_before_ref = read_host_state(&mut observer)?;
         let ref_before = invoke_frontend(
             entry,
             &socket,
@@ -137,7 +154,38 @@ fn exercise(root: &Path, entry: Entry) -> Result<Value> {
         )?
         .ok_or("missing bedrock resolve_ref")?;
 
-        // 4. auth.switch anthropic -> backup and re-query auth.list + auth.resolve_ref.
+        // 4. Rejected auth.resolve_ref inputs (wildcard host_id = 'all' and missing profile)
+        // must fail closed identically across CLI and MCP with zero StateTable mutation.
+        let rejected_wildcard = invoke_frontend(
+            entry,
+            &socket,
+            "auth",
+            "resolve_ref",
+            json!({"host_id": "all", "provider": "anthropic"}),
+        )?;
+        let wildcard_rejected = rejected_wildcard
+            .as_ref()
+            .and_then(Value::as_str)
+            .is_some_and(|e| e.to_lowercase().contains("all"));
+        let rejected_missing = invoke_frontend(
+            entry,
+            &socket,
+            "auth",
+            "resolve_ref",
+            json!({"host_id": "local", "provider": "anthropic", "profile": "ghost"}),
+        )?;
+        let missing_rejected = rejected_missing
+            .as_ref()
+            .and_then(Value::as_str)
+            .is_some_and(|e| e.to_lowercase().contains("not found"));
+
+        let state_after_ref = read_host_state(&mut observer)?;
+        assert_eq!(
+            state_before_ref, state_after_ref,
+            "read-only auth.resolve_ref mutated StateTable"
+        );
+
+        // 5. auth.switch anthropic -> backup and re-query auth.list + auth.resolve_ref.
         let switched = invoke_frontend(
             entry,
             &socket,
@@ -150,6 +198,7 @@ fn exercise(root: &Path, entry: Entry) -> Result<Value> {
             }),
         )?
         .ok_or("missing auth.switch reply")?;
+        let state_before_ref2 = read_host_state(&mut observer)?;
         let ref_after = invoke_frontend(
             entry,
             &socket,
@@ -158,6 +207,11 @@ fn exercise(root: &Path, entry: Entry) -> Result<Value> {
             json!({"host_id": "local", "provider": "anthropic"}),
         )?
         .ok_or("missing resolve_ref after switch")?;
+        let state_after_ref2 = read_host_state(&mut observer)?;
+        assert_eq!(
+            state_before_ref2, state_after_ref2,
+            "read-only auth.resolve_ref mutated StateTable after switch"
+        );
         let listed = invoke_frontend(
             entry,
             &socket,
@@ -167,7 +221,7 @@ fn exercise(root: &Path, entry: Entry) -> Result<Value> {
         )?
         .ok_or("missing auth.list reply")?;
 
-        // Zero raw secret bytes in any wire reply!
+        // Zero raw secret bytes in any wire reply or retained StateTable entry!
         for wire in [
             &login_work,
             &login_backup,
@@ -177,10 +231,12 @@ fn exercise(root: &Path, entry: Entry) -> Result<Value> {
             &switched,
             &ref_after,
             &listed,
+            &state_after_ref,
+            &state_after_ref2,
         ] {
             let s = serde_json::to_string(wire)?;
             for secret in [&work_secret, &backup_secret, &oauth_secret] {
-                assert!(!s.contains(secret), "secret leaked in wire response");
+                assert!(!s.contains(secret), "secret leaked in wire/state response");
             }
         }
 
@@ -202,6 +258,9 @@ fn exercise(root: &Path, entry: Entry) -> Result<Value> {
 
         Ok(json!({
             "oauth_rejected_with_fix": oauth_has_three_part_fix,
+            "wildcard_rejected": wildcard_rejected,
+            "missing_rejected": missing_rejected,
+            "readonly_state_unchanged": state_before_ref == state_after_ref && state_before_ref2 == state_after_ref2,
             "ref_before": ref_before,
             "ref_after": ref_after,
             "ref_bedrock": ref_bedrock,
@@ -239,6 +298,9 @@ fn exercise(root: &Path, entry: Entry) -> Result<Value> {
 pub(super) fn replay() -> Result {
     let expected = json!({
         "oauth_rejected_with_fix": true,
+        "wildcard_rejected": true,
+        "missing_rejected": true,
+        "readonly_state_unchanged": true,
         "ref_before": {
             "host_id": "local",
             "provider": "anthropic",
@@ -294,7 +356,7 @@ pub(super) fn replay() -> Result {
     }
     println!(
         "{}",
-        json!({"action":"auth.resolve_ref","case":"Decoupled ModelApi + CloudAuth login/list/switch/resolve_ref + sk-ant-oat* rejection via CLI and MCP with zero secret leakage","status":"verified"})
+        json!({"action":"auth.resolve_ref","case":"Decoupled ModelApi + CloudAuth login/list/switch/resolve_ref + sk-ant-oat* & invalid-resolve_ref rejection + unchanged StateTable via CLI and MCP","status":"verified"})
     );
     Ok(())
 }

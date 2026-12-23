@@ -31,7 +31,7 @@ use owo_authd::{
     ReconnectCompleteRequest, ReconnectFailRequest, ResolveRefRequest, SessionRecord,
     SwitchCommandOutput, SwitchConfirmRequest, SwitchExecutor, SwitchRequest, SwitchStatus,
     SwitchTier, TunnelState, UpsertProfileInput, ALL_PROVIDERS, AUTH_SERVICE_ID,
-    COMPONENT_MANIFEST_JSON, LEGACY_PROVIDERS,
+    COMPONENT_MANIFEST_JSON,
 };
 use owo_ctl::{
     connect_verified, ClientIdentity, CtlClient, ErrorCode, HelloParams, PeerRole,
@@ -119,7 +119,6 @@ fn connect_client(
 #[test]
 fn provider_catalog_tiers_and_manifest_are_valid() -> Result<(), Box<dyn std::error::Error>> {
     assert_eq!(ALL_PROVIDERS.len(), 17);
-    assert_eq!(LEGACY_PROVIDERS.len(), 9);
     assert_eq!(
         switch_tier_for_provider("gh"),
         Some(SwitchTier::Tier1Instant)
@@ -4678,6 +4677,198 @@ fn adversarial_slug_metadata_and_resolve_ref_fuzzing_478() -> Result<(), Box<dyn
             Err(AuthError::SecretRejected { .. })
         ));
     }
+
+    Ok(())
+}
+
+#[test]
+fn review_ratchet_state_bounds_logout_probe_aliases_and_resolve_ref_ownership_478(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let tmp = TempDir::new()?;
+    let db_path = tmp.path().join("authd.db");
+    let (store, _) = AuthStore::open(&db_path)?;
+    let mut svc = AuthService::new(store, MemoryKeychainBackend::new(), AuthConfig::default());
+
+    // 1. All 17 providers active with max-length profile (64B) & account_label (128B)
+    // MUST still produce valid <= 4 KiB StateTable publications!
+    let long_profile = "p".repeat(64);
+    let long_label = "L".repeat(128);
+    for prov in ALL_PROVIDERS {
+        svc.upsert_profile(&UpsertProfileInput {
+            host_id: "local".to_owned(),
+            provider: prov,
+            profile: long_profile.clone(),
+            account_label: long_label.clone(),
+            status: ProfileStatus::Fresh,
+            expires_at_unix_ms: None,
+            config_dir: None,
+            keychain_ref: None,
+            metadata: None,
+            set_active: true,
+        })?;
+    }
+    let pubs = svc.build_state_publications()?;
+    assert!(pubs.iter().any(|p| p.key == "host.local"));
+    assert!(pubs.iter().any(|p| p.key == "fleet"));
+    for p in &pubs {
+        p.validate()?;
+    }
+
+    // 2. auth.logout followed by auth.probe MUST NOT resurrect CloudAuth/Local back to Fresh.
+    let _ = svc.login(&LoginRequest {
+        host_id: Some("local".to_owned()),
+        provider: ProviderId::Bedrock,
+        profile: "logout-check".to_owned(),
+        account_label: None,
+        config_dir: None,
+        expires_at_unix_ms: None,
+        status: None,
+        set_active: Some(false),
+        metadata: Some(BTreeMap::from([
+            ("AWS_PROFILE".to_owned(), "prod".to_owned()),
+            ("AWS_REGION".to_owned(), "us-east-1".to_owned()),
+        ])),
+        credential: None,
+    })?;
+    let _ = svc.logout(&LogoutRequest {
+        host_id: Some("local".to_owned()),
+        provider: ProviderId::Bedrock,
+        profile: Some("logout-check".to_owned()),
+    })?;
+    let probed_after_logout = svc.probe(&ProbeRequest {
+        host_id: Some("local".to_owned()),
+        provider: Some(ProviderId::Bedrock),
+        profile: Some("logout-check".to_owned()),
+    })?;
+    assert_eq!(
+        probed_after_logout.results[0].status,
+        ProfileStatus::NeedsLogin
+    );
+
+    // 3. Conflicting canonical vs alias metadata keys fail closed on login & upsert_profile.
+    let alias_conflict = svc.login(&LoginRequest {
+        host_id: Some("local".to_owned()),
+        provider: ProviderId::Bedrock,
+        profile: "alias-conflict".to_owned(),
+        account_label: None,
+        config_dir: None,
+        expires_at_unix_ms: None,
+        status: None,
+        set_active: Some(false),
+        metadata: Some(BTreeMap::from([
+            ("AWS_REGION".to_owned(), "us-east-1".to_owned()),
+            ("region".to_owned(), "eu-west-1".to_owned()),
+        ])),
+        credential: None,
+    });
+    assert!(matches!(alias_conflict, Err(AuthError::InvalidParams(_))));
+
+    // 4. auth.resolve_ref omits stale keychain_ref when Keychain entry is deleted out-of-band,
+    // and rejects a tampered cross-profile keychain_ref row fail-closed.
+    let api_key = format!(
+        "{}03-OwnershipCheckFixture0123456789",
+        ["s", "k", "-", "a", "n", "t", "-", "a", "p", "i"].concat()
+    );
+    let _ = svc.login(&LoginRequest {
+        host_id: Some("local".to_owned()),
+        provider: ProviderId::Anthropic,
+        profile: "stale-kc".to_owned(),
+        account_label: None,
+        config_dir: None,
+        expires_at_unix_ms: None,
+        status: None,
+        set_active: Some(false),
+        metadata: None,
+        credential: Some(CredentialBlob::from_utf8(api_key.clone())?),
+    })?;
+    let kc_ref = KeychainRef::for_profile("local", ProviderId::Anthropic, "stale-kc")?;
+    assert!(svc.keychain().delete_credential(&kc_ref)?);
+    let resolved_stale = svc.resolve_ref(&ResolveRefRequest {
+        host_id: Some("local".to_owned()),
+        provider: ProviderId::Anthropic,
+        profile: Some("stale-kc".to_owned()),
+    })?;
+    assert!(resolved_stale.keychain_ref.is_none());
+
+    // Tamper DB row to point at another profile's Keychain ref -> resolve_ref rejects fail-closed.
+    let conn = rusqlite::Connection::open(&db_path)?;
+    conn.execute(
+        "UPDATE auth_profiles SET keychain_ref = 'keychain://dev.owo.authd.local.anthropic/other' WHERE host_id = 'local' AND provider = 'anthropic' AND profile = 'stale-kc'",
+        [],
+    )?;
+    drop(conn);
+    assert!(matches!(
+        svc.resolve_ref(&ResolveRefRequest {
+            host_id: Some("local".to_owned()),
+            provider: ProviderId::Anthropic,
+            profile: Some("stale-kc".to_owned()),
+        }),
+        Err(AuthError::SecretRejected { .. })
+    ));
+
+    // 5. Local provider with optional Keychain secret returns OPENAI_API_KEY (never clobbers OPENAI_BASE_URL).
+    let _ = svc.login(&LoginRequest {
+        host_id: Some("local".to_owned()),
+        provider: ProviderId::Local,
+        profile: "vllm-auth".to_owned(),
+        account_label: None,
+        config_dir: None,
+        expires_at_unix_ms: None,
+        status: None,
+        set_active: Some(false),
+        metadata: Some(BTreeMap::from([(
+            "OPENAI_BASE_URL".to_owned(),
+            "http://127.0.0.1:8000/v1".to_owned(),
+        )])),
+        credential: Some(CredentialBlob::from_utf8("local-vllm-key-123456")?),
+    })?;
+    let local_with_key = svc.resolve_ref(&ResolveRefRequest {
+        host_id: Some("local".to_owned()),
+        provider: ProviderId::Local,
+        profile: Some("vllm-auth".to_owned()),
+    })?;
+    assert_eq!(local_with_key.env_var, "OPENAI_API_KEY");
+    assert_eq!(
+        local_with_key.keychain_ref.as_deref(),
+        Some("keychain://dev.owo.authd.local.local/vllm-auth")
+    );
+    assert_eq!(
+        local_with_key
+            .non_secret_env
+            .get("OPENAI_BASE_URL")
+            .map(String::as_str),
+        Some("http://127.0.0.1:8000/v1")
+    );
+
+    // 6. Claude profile with 32 metadata entries + config_dir still resolves cleanly.
+    let max_meta: BTreeMap<String, String> = (0..32)
+        .map(|i| (format!("META_KEY_{i:02}"), format!("val-{i}")))
+        .collect();
+    let _ = svc.login(&LoginRequest {
+        host_id: Some("local".to_owned()),
+        provider: ProviderId::Claude,
+        profile: "max-meta".to_owned(),
+        account_label: None,
+        config_dir: Some("~/.claude-max".to_owned()),
+        expires_at_unix_ms: None,
+        status: None,
+        set_active: Some(false),
+        metadata: Some(max_meta),
+        credential: Some(CredentialBlob::from_utf8(api_key)?),
+    })?;
+    let max_resolved = svc.resolve_ref(&ResolveRefRequest {
+        host_id: Some("local".to_owned()),
+        provider: ProviderId::Claude,
+        profile: Some("max-meta".to_owned()),
+    })?;
+    assert_eq!(
+        max_resolved
+            .non_secret_env
+            .get("CLAUDE_CONFIG_DIR")
+            .map(String::as_str),
+        Some("~/.claude-max")
+    );
+    assert_eq!(max_resolved.non_secret_env.len(), 33);
 
     Ok(())
 }

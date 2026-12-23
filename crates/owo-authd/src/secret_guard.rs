@@ -10,22 +10,22 @@ use owo_ctl::keychain::{contains_raw_credential, KeychainRef};
 use crate::error::AuthError;
 
 /// Prefix of Anthropic consumer OAuth tokens rejected fail-closed for decoupled `anthropic` auth.
-pub const ANTHROPIC_CONSUMER_OAUTH_PREFIX: &str = "sk-ant-oat";
+pub(crate) const ANTHROPIC_CONSUMER_OAUTH_PREFIX: &str = "sk-ant-oat";
 
 /// 3-part fail-closed remediation for rejected `sk-ant-oat*` consumer OAuth tokens.
-pub const ANTHROPIC_OAUTH_REJECTION_REASON: &str = "Anthropic consumer OAuth tokens (sk-ant-oat*) are rejected fail-closed for provider 'anthropic'. Fix: (1) use a standard Anthropic API key (sk-ant-api*) with provider 'anthropic', (2) switch to AWS Bedrock ('bedrock' with AWS_PROFILE/AWS_REGION), or (3) switch to Google Vertex AI ('vertex' with GOOGLE_CLOUD_PROJECT/GOOGLE_CLOUD_LOCATION).";
+pub(crate) const ANTHROPIC_OAUTH_REJECTION_REASON: &str = "Anthropic consumer OAuth tokens (sk-ant-oat*) are rejected fail-closed for provider 'anthropic'. Fix: (1) use a standard Anthropic API key (sk-ant-api*) with provider 'anthropic', (2) switch to AWS Bedrock ('bedrock' with AWS_PROFILE/AWS_REGION), or (3) switch to Google Vertex AI ('vertex' with GOOGLE_CLOUD_PROJECT/GOOGLE_CLOUD_LOCATION).";
 
 /// Hard upper bound on non-secret metadata entries stored per auth profile (`metadata_json`).
-pub const MAX_METADATA_ENTRIES: usize = 32;
+pub(crate) const MAX_METADATA_ENTRIES: usize = 32;
 
 /// Hard upper bound on serialized `metadata_json` bytes stored per auth profile.
-pub const MAX_METADATA_JSON_BYTES: usize = 4_096;
+pub(crate) const MAX_METADATA_JSON_BYTES: usize = 4_096;
 
 const MAX_METADATA_KEY_LEN: usize = 64;
 const MAX_METADATA_VALUE_LEN: usize = 512;
 
-/// Uppercase key-name markers forbidden inside non-secret profile metadata (`metadata_json` and
-/// `non_secret_env`) so credential material cannot be smuggled under custom keys.
+/// Normalized uppercase markers forbidden inside non-secret metadata key names (checked after
+/// collapsing `-` and `.` to `_`, and in separator-stripped compact form).
 const FORBIDDEN_METADATA_KEY_MARKERS: &[&str] = &[
     "API_KEY",
     "SECRET",
@@ -41,14 +41,25 @@ const FORBIDDEN_METADATA_KEY_MARKERS: &[&str] = &[
     "BEARER",
 ];
 
+const FORBIDDEN_METADATA_COMPACT_MARKERS: &[&str] = &[
+    "APIKEY",
+    "PRIVATEKEY",
+    "AUTHKEY",
+    "ACCESSKEY",
+    "SECRET",
+    "TOKEN",
+    "PASSWORD",
+    "PASSWD",
+    "CREDENTIAL",
+    "COOKIE",
+    "BEARER",
+];
+
 /// Returns `true` when `text` starts with or contains an Anthropic consumer OAuth token marker
 /// (`sk-ant-oat*`, case-insensitive on token boundaries).
 #[must_use]
-pub fn is_anthropic_consumer_oauth_token(text: &str) -> bool {
+pub(crate) fn is_anthropic_consumer_oauth_token(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
-    if lower.trim_start().starts_with(ANTHROPIC_CONSUMER_OAUTH_PREFIX) {
-        return true;
-    }
     let mut start = 0usize;
     while let Some(rel) = lower[start..].find(ANTHROPIC_CONSUMER_OAUTH_PREFIX) {
         let abs = start + rel;
@@ -63,7 +74,7 @@ pub fn is_anthropic_consumer_oauth_token(text: &str) -> bool {
 
 /// Rejects Anthropic consumer OAuth tokens (`sk-ant-oat*`) fail-closed with a 3-part fix
 /// pointing to standard Anthropic API keys, `bedrock`, or `vertex`. Never echoes raw input.
-pub fn reject_anthropic_consumer_oauth(field: &str, text: &str) -> Result<(), AuthError> {
+pub(crate) fn reject_anthropic_consumer_oauth(field: &str, text: &str) -> Result<(), AuthError> {
     if text.bytes().any(|b| b == 0) {
         return Err(AuthError::InvalidParams(format!(
             "{field} must not contain NUL bytes"
@@ -87,10 +98,69 @@ pub fn reject_raw_credentials(field: &str, text: &str) -> Result<(), AuthError> 
     Ok(())
 }
 
+/// Validates a single non-secret metadata key/value entry fail-closed.
+pub(crate) fn validate_metadata_entry(
+    field: &str,
+    key: &str,
+    value: &str,
+) -> Result<(), AuthError> {
+    let key_bytes = key.as_bytes();
+    if key_bytes.is_empty() || key_bytes.len() > MAX_METADATA_KEY_LEN {
+        return Err(AuthError::InvalidParams(format!(
+            "{field} key length must be 1..={MAX_METADATA_KEY_LEN} bytes"
+        )));
+    }
+    if !(key_bytes[0].is_ascii_alphabetic() || key_bytes[0] == b'_')
+        || !key_bytes
+            .iter()
+            .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+    {
+        return Err(AuthError::InvalidParams(format!(
+            "{field} key '{key}' contains forbidden characters"
+        )));
+    }
+    reject_raw_credentials(field, key)?;
+    let upper_norm: String = key
+        .chars()
+        .map(|c| match c {
+            '-' | '.' => '_',
+            other => other.to_ascii_uppercase(),
+        })
+        .collect();
+    let upper_compact: String = upper_norm.chars().filter(|&c| c != '_').collect();
+    if FORBIDDEN_METADATA_KEY_MARKERS
+        .iter()
+        .any(|marker| upper_norm.contains(marker))
+        || FORBIDDEN_METADATA_COMPACT_MARKERS
+            .iter()
+            .any(|marker| upper_compact.contains(marker))
+    {
+        return Err(AuthError::SecretRejected {
+            field: field.to_owned(),
+            reason: format!(
+                "metadata key '{key}' looks like a secret; store credentials exclusively in macOS Keychain"
+            ),
+        });
+    }
+
+    if value.is_empty() || value.len() > MAX_METADATA_VALUE_LEN {
+        return Err(AuthError::InvalidParams(format!(
+            "{field}['{key}'] value length must be 1..={MAX_METADATA_VALUE_LEN} bytes"
+        )));
+    }
+    if value.bytes().any(|b| b < 0x20 || b == 0x7F) {
+        return Err(AuthError::InvalidParams(format!(
+            "{field}['{key}'] value must not contain control characters"
+        )));
+    }
+    reject_raw_credentials(field, value)?;
+    Ok(())
+}
+
 /// Validates a non-secret profile metadata map (`metadata_json` / `non_secret_env`) fail-closed:
 /// enforces entry/size bounds, rejects secret-looking key names, rejects control characters,
 /// and scans every key, value, and serialized JSON representation for raw credentials.
-pub fn validate_metadata_map(
+pub(crate) fn validate_metadata_map(
     field: &str,
     metadata: &BTreeMap<String, String>,
 ) -> Result<(), AuthError> {
@@ -100,46 +170,7 @@ pub fn validate_metadata_map(
         )));
     }
     for (key, value) in metadata {
-        let key_bytes = key.as_bytes();
-        if key_bytes.is_empty() || key_bytes.len() > MAX_METADATA_KEY_LEN {
-            return Err(AuthError::InvalidParams(format!(
-                "{field} key length must be 1..={MAX_METADATA_KEY_LEN} bytes"
-            )));
-        }
-        if !(key_bytes[0].is_ascii_alphabetic() || key_bytes[0] == b'_')
-            || !key_bytes
-                .iter()
-                .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
-        {
-            return Err(AuthError::InvalidParams(format!(
-                "{field} key '{key}' contains forbidden characters"
-            )));
-        }
-        reject_raw_credentials(field, key)?;
-        let upper_key = key.to_ascii_uppercase();
-        if FORBIDDEN_METADATA_KEY_MARKERS
-            .iter()
-            .any(|marker| upper_key.contains(marker))
-        {
-            return Err(AuthError::SecretRejected {
-                field: field.to_owned(),
-                reason: format!(
-                    "metadata key '{key}' looks like a secret; store credentials exclusively in macOS Keychain"
-                ),
-            });
-        }
-
-        if value.is_empty() || value.len() > MAX_METADATA_VALUE_LEN {
-            return Err(AuthError::InvalidParams(format!(
-                "{field}['{key}'] value length must be 1..={MAX_METADATA_VALUE_LEN} bytes"
-            )));
-        }
-        if value.bytes().any(|b| b < 0x20 || b == 0x7F) {
-            return Err(AuthError::InvalidParams(format!(
-                "{field}['{key}'] value must not contain control characters"
-            )));
-        }
-        reject_raw_credentials(field, value)?;
+        validate_metadata_entry(field, key, value)?;
     }
 
     let serialized = serde_json::to_string(metadata)
@@ -301,12 +332,28 @@ mod tests {
         ]);
         validate_metadata_map("metadata_json", &valid)?;
 
-        // Rejects secret-looking key names.
-        let secret_key = BTreeMap::from([("ANTHROPIC_API_KEY".to_owned(), "placeholder".to_owned())]);
-        assert!(matches!(
-            validate_metadata_map("metadata_json", &secret_key),
-            Err(AuthError::SecretRejected { .. })
-        ));
+        // Rejects secret-looking key names (including hyphenated, dotted, and compact variants).
+        for bad_secret_key in [
+            "ANTHROPIC_API_KEY",
+            "api-key",
+            "anthropic-api-key",
+            "aws.access.key",
+            "private-key",
+            "auth-key",
+            "APIKEY",
+            "ACCESSKEY",
+            "PRIVATEKEY",
+        ] {
+            let secret_key =
+                BTreeMap::from([(bad_secret_key.to_owned(), "placeholder".to_owned())]);
+            assert!(
+                matches!(
+                    validate_metadata_map("metadata_json", &secret_key),
+                    Err(AuthError::SecretRejected { .. })
+                ),
+                "expected secret key '{bad_secret_key}' to be rejected"
+            );
+        }
 
         // Rejects raw credentials inside otherwise benign keys.
         let raw_val = format!(

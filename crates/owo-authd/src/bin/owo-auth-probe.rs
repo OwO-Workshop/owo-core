@@ -1,8 +1,10 @@
 //! `owo-auth-probe` — Read-only fleet auth expiry/login probe helper.
 //!
-//! Probes configured CLI auth providers (`gh`, `tailscale`, `agy`, `aws`, `claude`, `codex`,
-//! `gemini`, `kimi`, `grok`), parses metadata-only status and expiry without touching raw
-//! credentials, and submits `auth.probe_report` RPCs to `owod` (`service_id = "auth"`).
+//! Probes configured CLI auth providers (`InfraCli`: `gh`, `tailscale`, `aws`; legacy
+//! `AgentSession`: `agy`, `claude`, `codex`, `gemini`, `grok`), parses metadata-only status
+//! and expiry without touching raw credentials, and submits `auth.probe_report` RPCs to `owod`
+//! (`service_id = "auth"`). `ModelApi` and `CloudAuth` providers are probed inside `owo-authd`
+//! by Keychain presence and expiry rather than CLI subprocesses.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -99,9 +101,6 @@ fn collect_observations(
 ) -> Vec<ProbeObservation> {
     let mut out = Vec::new();
     for &provider in providers {
-        if !provider.uses_cli_probe() {
-            continue;
-        }
         let known = profiles_by_provider
             .get(&provider)
             .map(Vec::as_slice)
