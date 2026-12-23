@@ -436,4 +436,68 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
         Ok(())
     }
+
+    #[test]
+    fn preset_icon_persists_roundtrips_and_rejects_unknown_slug() -> TestResult {
+        let root = std::env::temp_dir().join(format!(
+            "owo-preset-icon-test-{}-{}",
+            std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()
+        ));
+        fs::create_dir_all(&root)?;
+        let catalog = Catalog::beside(&root.join("ptyd.db"));
+
+        // Valid allowlisted icon persists to session-presets.json and round-trips via list/get.
+        let saved = catalog.dispatch(json!({
+            "op": "upsert",
+            "preset": {
+                "id": "bot-dev",
+                "name": "Bot Dev",
+                "agent_kind": "shell",
+                "icon": "helper",
+                "command": "zsh"
+            }
+        }))?;
+        assert_eq!(saved["presets"][0]["icon"], "helper");
+        let got = catalog.dispatch(json!({"op": "get", "id": "bot-dev"}))?;
+        assert_eq!(got["preset"]["icon"], "helper");
+        let raw_disk = fs::read_to_string(&catalog.0)?;
+        assert!(raw_disk.contains("\"icon\": \"helper\""), "{raw_disk}");
+
+        // Legacy session-presets.json without `icon` loads cleanly via list/get with icon omitted.
+        let legacy_dir = root.join("legacy");
+        fs::create_dir_all(&legacy_dir)?;
+        let legacy_catalog = Catalog::beside(&legacy_dir.join("ptyd.db"));
+        fs::write(
+            &legacy_catalog.0,
+            r#"[{"id":"legacy-sh","name":"Legacy Shell","agent_kind":"shell","workspace_mode":"current","command":"zsh"}]"#,
+        )?;
+        let legacy_list = legacy_catalog.dispatch(json!({"op": "list"}))?;
+        assert_eq!(legacy_list["presets"][0]["id"], "legacy-sh");
+        assert!(legacy_list["presets"][0].get("icon").is_none());
+        let legacy_get = legacy_catalog.dispatch(json!({"op": "get", "id": "legacy-sh"}))?;
+        assert!(legacy_get["preset"].get("icon").is_none());
+
+        // Unknown icon slug fails closed without mutating session-presets.json.
+        let Err(err) = catalog.dispatch(json!({
+            "op": "upsert",
+            "preset": {
+                "id": "bot-dev",
+                "name": "Bot Dev",
+                "agent_kind": "shell",
+                "icon": "not-allowlisted",
+                "command": "zsh"
+            }
+        })) else {
+            return Err("invalid icon must fail closed".into());
+        };
+        assert!(
+            matches!(err, PtydError::InvalidParams(ref msg) if msg.contains("unsupported preset icon")),
+            "{err}"
+        );
+        assert_eq!(fs::read_to_string(&catalog.0)?, raw_disk);
+
+        let _ = fs::remove_dir_all(&root);
+        Ok(())
+    }
 }

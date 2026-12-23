@@ -13094,6 +13094,7 @@ mod tests {
             id: "agy-matt-pocock".into(),
             name: "Agy + Matt Pocock Skills".into(),
             agent_kind: "agy".into(),
+            icon: None,
             workspace_mode: crate::session_presets::SessionWorkspaceMode::NewFolder {
                 parent_dir: parent_dir.to_string_lossy().into_owned(),
                 prefix: "agy-ws".into(),

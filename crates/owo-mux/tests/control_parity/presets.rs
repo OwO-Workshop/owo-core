@@ -94,7 +94,7 @@ enum Scenario {
     Timeout,
 }
 
-fn edit(mux: &Shared, name: &str, command: &str) -> Result {
+fn edit(mux: &Shared, name: &str, command: &str, icon: &str) -> Result {
     let mut actions = if name == "Check" {
         vec![tap(2), click("session_picker_new_preset")]
     } else {
@@ -113,6 +113,7 @@ fn edit(mux: &Shared, name: &str, command: &str) -> Result {
         InjectEvent::Text {
             text: command.into(),
         },
+        click(&format!("session_picker_preset_icon_{icon}")),
         click("session_picker_preset_save"),
     ]);
     mux.lock()
@@ -272,8 +273,9 @@ fn exercise(entry: Entry, root: &Path, scenario: Scenario) -> Result<Value> {
                 })?;
             }
         } else {
-            for name in ["Check", "Renamed"] {
+            for (name, icon) in [("Check", "helper"), ("Renamed", "folder")] {
                 preset["name"] = json!(name);
+                preset["icon"] = json!(icon);
                 preset["command"] = json!(if name == "Check" {
                     "/bin/sh"
                 } else {
@@ -288,6 +290,7 @@ fn exercise(entry: Entry, root: &Path, scenario: Scenario) -> Result<Value> {
                             "{} -c 'echo two words' ''",
                             preset["command"].as_str().ok_or("command")?
                         ),
+                        icon,
                     )?;
                 } else {
                     let saved = frontend("preset", json!({"op":"upsert","preset":preset}))?;
@@ -317,12 +320,20 @@ fn exercise(entry: Entry, root: &Path, scenario: Scenario) -> Result<Value> {
             }
             let mut bad = preset.clone();
             bad["command"] = json!("");
+            let mut bad_icon = preset.clone();
+            bad_icon["icon"] = json!("not-allowlisted");
             if matches!(entry, Entry::Simulator) {
                 assert!(mux
                     .lock()
                     .map_err(|_| "mux lock")?
                     .shell_mut()
                     .upsert_custom_session_preset(serde_json::from_value(bad)?, false, 1001)
+                    .is_err());
+                assert!(mux
+                    .lock()
+                    .map_err(|_| "mux lock")?
+                    .shell_mut()
+                    .upsert_custom_session_preset(serde_json::from_value(bad_icon)?, false, 1002)
                     .is_err());
             } else {
                 let rejected = frontend("preset", json!({"op":"upsert","preset":bad}))?;
@@ -331,6 +342,13 @@ fn exercise(entry: Entry, root: &Path, scenario: Scenario) -> Result<Value> {
                         .as_str()
                         .is_some_and(|s| s.contains("command must")),
                     "{rejected}"
+                );
+                let rejected_icon = frontend("preset", json!({"op":"upsert","preset":bad_icon}))?;
+                assert!(
+                    rejected_icon
+                        .as_str()
+                        .is_some_and(|s| s.contains("unsupported preset icon")),
+                    "{rejected_icon}"
                 );
             }
             assert_eq!(observed(&mux)?, json!([preset]));

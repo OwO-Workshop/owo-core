@@ -816,6 +816,25 @@ pub fn build_ability_manifest() -> AbilityManifest {
         extra: Map::new(),
     };
 
+    let preset_schema = {
+        let mut s = schema(&["op"], &[("op", "string"), ("id", "string")]);
+        if let Some(props) = s.get_mut("properties").and_then(Value::as_object_mut) {
+            props.insert(
+                "preset".into(),
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "icon": {
+                            "type": "string",
+                            "enum": owo_ctl::session_presets::PRESET_ICON_SLUGS
+                        }
+                    }
+                }),
+            );
+        }
+        s
+    };
+
     AbilityManifest {
         commands: vec![
             cmd(
@@ -824,7 +843,7 @@ pub fn build_ability_manifest() -> AbilityManifest {
                 RiskTier::Write,
                 Reversibility::Reversible,
                 false,
-                schema(&["op"], &[("op", "string"), ("id", "string"), ("preset", "object")]),
+                preset_schema,
             ),
             cmd(
                 "session_create",

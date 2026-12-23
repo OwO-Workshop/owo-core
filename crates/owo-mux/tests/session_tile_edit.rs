@@ -69,6 +69,7 @@ fn editing_tile_retains_identity_workspace_and_command_boundaries() -> Result {
         id: "stable".into(),
         name: "Before".into(),
         agent_kind: "codex".into(),
+        icon: Some("helper".into()),
         command: "my wrapper".into(),
         args: vec!["".into(), "we're here".into(), "a\\b".into()],
         workspace_mode: SessionWorkspaceMode::NewFolder {
@@ -105,6 +106,7 @@ fn compact_picker_has_distinct_targets_and_keyboard_edit_cancels_cleanly() -> Re
         id: "saved".into(),
         name: "Workspace with a very long saved session title".into(),
         agent_kind: "shell".into(),
+        icon: Some("folder".into()),
         command: "zsh".into(),
         args: vec!["-l".into()],
         workspace_mode: SessionWorkspaceMode::Current,
@@ -120,19 +122,40 @@ fn compact_picker_has_distinct_targets_and_keyboard_edit_cancels_cleanly() -> Re
                 .find(|r| r.id == id)
                 .ok_or("missing tile target")
         };
-        for pill in rects
+        assert!(
+            !rects
+                .iter()
+                .any(|r| r.id.starts_with("session_picker_agent_")),
+            "live Cmd+N x2 picker must not render the legacy 9-model AGENT pill bar"
+        );
+        assert!(
+            !scene.texts.iter().any(|t| t.id == "session_picker_agent_lbl"),
+            "live Cmd+N x2 picker must not render AGENT label"
+        );
+        let icon_top_y = scene
+            .sprites
             .iter()
-            .filter(|r| r.id.starts_with("session_picker_agent_"))
-        {
-            assert!(
-                pill.width >= 46.0 && pill.x + pill.width < f64::from(width),
-                "{pill:?}"
-            );
-        }
+            .find(|s| s.id == "session_picker_custom_saved_icon")
+            .map(|s| s.y)
+            .or_else(|| {
+                scene
+                    .quads
+                    .iter()
+                    .filter(|q| q.id.starts_with("session_picker_custom_saved_icon_px_"))
+                    .map(|q| q.y)
+                    .reduce(f64::min)
+            })
+            .ok_or("custom tile card must visibly render its PxIcon alongside ★, Edit, and ×")?;
         let star = rect("session_picker_custom_default_saved")?;
         let edit = rect("session_picker_edit_saved")?;
         let delete = rect("session_picker_custom_del_saved")?;
         assert!(star.x + star.width <= edit.x && edit.x + edit.width <= delete.x);
+        assert!(
+            star.y + star.height <= icon_top_y
+                && edit.y + edit.height <= icon_top_y
+                && delete.y + delete.height <= icon_top_y,
+            "tile icon must sit cleanly below top action controls without overlap"
+        );
         let label = scene
             .texts
             .iter()
@@ -181,6 +204,7 @@ fn cmd_n_x2_has_single_builtin_shell_tile_and_default_picker_controls_cmd_n() ->
         id: "dev-claude".into(),
         name: "Dev Claude".into(),
         agent_kind: "claude".into(),
+        icon: Some("helper".into()),
         command: "claude".into(),
         args: vec!["--continue".into()],
         workspace_mode: SessionWorkspaceMode::Current,
@@ -246,6 +270,127 @@ fn cmd_n_x2_has_single_builtin_shell_tile_and_default_picker_controls_cmd_n() ->
             } if ag == "shell"
         )),
         "expected single Cmd+N to spawn shell after switching default back, got {actions:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn cmd_n_x2_icon_picker_create_edit_and_keyboard_default_toggle() -> Result {
+    let mut shell = BoringShell::with_v16_live_workspace(None, None);
+    let clock = ManualClock::new(500);
+
+    // 1. Open Cmd+N x2, create a custom tile with explicit icon `helper`.
+    shell.inject_batch(
+        &batch(vec![
+            key("n"),
+            key("n"),
+            click("session_picker_new_preset"),
+            InjectEvent::Text {
+                text: "Bot Runner".into(),
+            },
+            click("session_picker_preset_icon_helper"),
+            click("session_picker_preset_save"),
+        ]),
+        &clock,
+    )?;
+    assert_eq!(shell.custom_session_presets().len(), 1);
+    assert_eq!(shell.custom_session_presets()[0].id, "bot-runner");
+    assert_eq!(
+        shell.custom_session_presets()[0].icon.as_deref(),
+        Some("helper")
+    );
+    assert_eq!(shell.effective_default_session_preset(), "shell");
+
+    // 2. Edit the tile and switch its icon to `folder`.
+    shell.inject_batch(
+        &batch(vec![
+            click("session_picker_edit_bot-runner"),
+            click("session_picker_preset_icon_folder"),
+            click("session_picker_preset_save"),
+        ]),
+        &clock,
+    )?;
+    assert_eq!(
+        shell.custom_session_presets()[0].icon.as_deref(),
+        Some("folder")
+    );
+
+    // 3. Unmodified `d` KeyTap MUST NOT toggle default or emit chord:cmd+d.
+    let plain_d = shell.inject_batch(
+        &batch(vec![InjectEvent::KeyTap {
+            key: "d".into(),
+            modifiers: Vec::new(),
+            count: 1,
+        }]),
+        &clock,
+    )?;
+    assert_eq!(shell.effective_default_session_preset(), "shell");
+    assert!(
+        !plain_d
+            .dispatched
+            .iter()
+            .any(|d| d.action.contains("chord:cmd+d")),
+        "unmodified 'd' must never emit chord:cmd+d: {:?}",
+        plain_d.dispatched
+    );
+
+    // 4. Keyboard Cmd+Shift+Enter (AppKit-intercepted) and Cmd+D toggle selected tile default.
+    shell.inject_batch(
+        &batch(vec![InjectEvent::KeyTap {
+            key: "enter".into(),
+            modifiers: vec!["cmd".into(), "shift".into()],
+            count: 1,
+        }]),
+        &clock,
+    )?;
+    assert_eq!(shell.effective_default_session_preset(), "bot-runner");
+    shell.inject_batch(&batch(vec![key("d")]), &clock)?;
+    assert_eq!(shell.effective_default_session_preset(), "shell");
+
+    // 5. Legacy built-in agent default (e.g. `"claude"` from an older owo.db) normalizes to `"shell"`.
+    assert!(shell.set_default_session_preset(Some("bot-runner"), 510));
+    assert_eq!(shell.effective_default_session_preset(), "bot-runner");
+    assert!(shell.set_default_session_preset(Some("claude"), 520));
+    assert_eq!(shell.effective_default_session_preset(), "shell");
+    assert_eq!(shell.default_session_preset(), None);
+
+    // 6. Live empty-rail context menu omits legacy 8-model list and offers saved custom tiles.
+    shell.inject_batch(
+        &batch(vec![InjectEvent::KeyTap {
+            key: "Escape".into(),
+            modifiers: Vec::new(),
+            count: 1,
+        }]),
+        &clock,
+    )?;
+    let (_scene, base_rects) = shell.build_scene(1024, 768, 1.0, 530)?;
+    let rail = base_rects
+        .iter()
+        .find(|r| r.id == "left_rail")
+        .ok_or("missing left_rail")?;
+    shell.inject_batch(
+        &batch(vec![InjectEvent::PointerClick {
+            x: rail.x + 20.0,
+            y: rail.y + rail.height - 80.0,
+            button: Some("right".into()),
+            count: 1,
+            target_id: None,
+            meta: false,
+        }]),
+        &clock,
+    )?;
+    let (_ctx_scene, ctx_rects) = shell.build_scene(1024, 768, 1.0, 540)?;
+    assert!(
+        !ctx_rects
+            .iter()
+            .any(|r| r.id.starts_with("ctx_menu_studio_live-agent-")),
+        "live empty-rail menu must not list legacy hardcoded models"
+    );
+    assert!(
+        ctx_rects
+            .iter()
+            .any(|r| r.id == "ctx_menu_studio_custom-bot-runner"),
+        "live empty-rail menu should expose saved custom tile"
     );
     Ok(())
 }

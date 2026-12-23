@@ -6,7 +6,7 @@ Press ⌘N once to start a terminal. Mux waits 300 ms for a second press. A seco
 
 The default is a local shell. If you starred a preset or chose a default in settings, ⌘N still uses that selection.
 
-In the picker, choose **+ New Preset** to name a command. Select **Edit** on a saved tile or use the arrow keys and ⌘Return. Change the name, command or workspace, then choose **Save Preset**. Cancel discards changes. Clicking the tile itself runs the saved command. The star chooses a default and × deletes the definition.
+In the picker, choose **+ New Preset** to name a command. Select **Edit** on a saved tile or use the arrow keys and ⌘Return. Change the name, command, workspace, or tile icon, then choose **Save Preset**. Cancel discards changes. Clicking the tile itself runs the saved command. The star (or ⌘⇧Return on the selected tile) chooses a default and × deletes the definition.
 
 ## OwO Control
 
@@ -36,7 +36,10 @@ The owner rereads the file for each operation. After a manual edit, refresh
 Mux or reopen it. Invalid contents cause an error and are preserved for repair.
 
 Each entry has an `id`, `name`, and `command`. The optional `args` array
-preserves argument boundaries. Optional `setup_commands` run as shell code
+preserves argument boundaries. The optional `icon` field selects an allowlisted
+monochrome tile icon (`terminal`, `helper`, `buddy`, `folder`, `files`,
+`ticket`, `gear`, `hardware`, `macros`, or `plug`; omitted defaults to
+`terminal`). Optional `setup_commands` run as shell code
 before the command. Review them before launching. The optional `workspace_mode`
 controls where the command runs.
 
