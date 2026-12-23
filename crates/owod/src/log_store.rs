@@ -1584,7 +1584,7 @@ fn enforce_storage_cap(
         else {
             break;
         };
-        if row_count <= 0 {
+        if row_count <= 1 {
             let mut optimized = false;
             if footprint > max_db_bytes && !optimized_this_cycle {
                 let now_ms = clock.now_ms();
@@ -1603,7 +1603,7 @@ fn enforce_storage_cap(
         }
 
         let divisor = if pass < 3 { 4 } else { 2 };
-        let delete_count = (row_count / divisor).max(1);
+        let delete_count = (row_count / divisor).max(1).min(row_count - 1);
         let Ok(cutoff) = conn.query_row(
             "SELECT seq FROM logs ORDER BY seq ASC LIMIT 1 OFFSET ?1",
             [delete_count - 1],
@@ -1615,7 +1615,7 @@ fn enforce_storage_cap(
         let prev_footprint = footprint;
         let now_ms = clock.now_ms();
         // Safety valve: if unmerged FTS5 tombstones keep footprint above the hard cap after deep
-        // pruning during cooldown, run one fallback optimize instead of wiping `logs` to 0 rows.
+        // pruning during cooldown, run one fallback optimize instead of wiping recent logs.
         let force_optimize =
             !optimized_this_cycle && footprint > max_db_bytes && pass >= 4 && prev_stalled;
         let tx_res = (|| -> Result<(u64, bool), rusqlite::Error> {
@@ -1644,7 +1644,10 @@ fn enforce_storage_cap(
         footprint = measure_db_footprint(db_path);
         record_vacuum_stats(stats, vac_ok, ckpt_ok, footprint, deleted_rows, optimized);
         prev_stalled = !optimized && footprint >= prev_footprint;
-        if footprint <= low_water || !ckpt_ok || (prev_stalled && footprint <= max_db_bytes) {
+        if footprint <= low_water
+            || !ckpt_ok
+            || (!optimized_this_cycle && footprint <= max_db_bytes && (prev_stalled || pass >= 2))
+        {
             break;
         }
     }
