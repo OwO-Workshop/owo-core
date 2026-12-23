@@ -65,10 +65,12 @@ def _build_jobs(env, prefer_canonical=True):
     prefix = _resolve_current_bin('owo-updater', 'libexec', prefer_canonical=prefer_canonical)
     owo_cli = _resolve_current_bin('owo', 'bin', prefer_canonical=prefer_canonical)
     return [
-        dict(Label='dev.owo.updater', ProgramArguments=[str(prefix)],
+        dict(Label='dev.owo.updater', AssociatedBundleIdentifiers=['dev.owo.mux'],
+             ProgramArguments=[str(prefix)],
              EnvironmentVariables=dict(env, OWO_UPDATER_EXEC=str(prefix)),
              KeepAlive=True, AbandonProcessGroup=True, ProcessType='Background'),
-        dict(Label='dev.owo.updater.check', ProgramArguments=[str(owo_cli), 'updater', 'check'],
+        dict(Label='dev.owo.updater.check', AssociatedBundleIdentifiers=['dev.owo.mux'],
+             ProgramArguments=[str(owo_cli), 'updater', 'check'],
              EnvironmentVariables=env, StartCalendarInterval={'Minute': 0}, ProcessType='Background'),
     ]
 

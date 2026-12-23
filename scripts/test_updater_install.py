@@ -57,7 +57,45 @@ esac
             self.assertTrue((current / 'cutting_edge.py').is_file())
             self.assertFalse((release / 'owo').exists())
             plist = home / 'Library/LaunchAgents/dev.owo.updater.check.plist'
-            self.assertEqual(plistlib.loads(plist.read_bytes())['StartCalendarInterval'], {'Minute': 0})
+            check_data = plistlib.loads(plist.read_bytes())
+            self.assertEqual(check_data['StartCalendarInterval'], {'Minute': 0})
+            self.assertEqual(check_data['AssociatedBundleIdentifiers'], ['dev.owo.mux'])
+            updater_plist = home / 'Library/LaunchAgents/dev.owo.updater.plist'
+            updater_data = plistlib.loads(updater_plist.read_bytes())
+            self.assertEqual(updater_data['AssociatedBundleIdentifiers'], ['dev.owo.mux'])
+
+    def test_canonical_release_points_updater_check_at_current_bin_owo(self):
+        installer = Path(__file__).resolve().with_name('install-updater.sh')
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            root = home / '.owo/global/releases'
+            release = root / '20261223T000000Z-0001-abcdef123456'
+            (release / 'bin').mkdir(parents=True)
+            (release / 'libexec').mkdir(parents=True)
+            (release / 'bin/owod').touch()
+            current = root / 'current'
+            current.symlink_to(release.name)
+            tools = home / 'tools'
+            tools.mkdir()
+            for name in ('owo', 'owo-updater', 'codesign'):
+                file = tools / name
+                file.write_text('#!/bin/sh\nexit 0\n')
+                file.chmod(0o700)
+            launchctl = tools / 'launchctl'
+            launchctl.write_text("#!/bin/sh\nexit 0\n")
+            launchctl.chmod(0o700)
+            for name in ('dirname', 'python3'):
+                (tools / name).symlink_to(shutil.which(name))
+            env = {'HOME': str(home), 'PATH': str(tools)}
+            subprocess.run(['/bin/bash', installer, '--from', tools], env=env, check=True)
+            check_plist = home / 'Library/LaunchAgents/dev.owo.updater.check.plist'
+            check_data = plistlib.loads(check_plist.read_bytes())
+            self.assertTrue(
+                check_data['ProgramArguments'][0].endswith('/global/releases/current/bin/owo'),
+                check_data['ProgramArguments'],
+            )
+            self.assertEqual(check_data['ProgramArguments'][1:], ['updater', 'check'])
+            self.assertEqual(check_data['AssociatedBundleIdentifiers'], ['dev.owo.mux'])
 
 
 if __name__ == '__main__':

@@ -467,9 +467,20 @@ fn resolve_active_release_bin_dir(
             && !has_parent_traversal(&release_dir)
             && symlink_safe
             && release_dir.is_dir()
-            && release_dir.join("owo").is_file()
         {
-            return Some(release_dir);
+            // Canonical releases place `owo` in `releases/current/bin/owo`; check it before
+            // legacy flat `releases/current/owo` so bundled `OwO Pty.app` shells keep `owo` on PATH.
+            let canonical_bin = release_dir.join("bin");
+            let bin_symlink_safe = match std::fs::read_link(&canonical_bin) {
+                Ok(target) => !has_parent_traversal(&target),
+                Err(_) => true,
+            };
+            if bin_symlink_safe && canonical_bin.is_dir() && canonical_bin.join("owo").is_file() {
+                return Some(canonical_bin);
+            }
+            if release_dir.join("owo").is_file() {
+                return Some(release_dir);
+            }
         }
     }
 

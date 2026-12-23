@@ -6,7 +6,10 @@ use owo_ctl::{
     resolve_socket_path, ClientIdentity, CtlClient, HelloParams, PeerRole, ServiceInstanceLock,
     MAX_FRAME_BYTES, MIN_PROTOCOL_VERSION, PROTOCOL_NAME, PROTOCOL_VERSION, PROTOCOL_VERSION_STR,
 };
-use owo_ptyd::{LinkState, PtydConfig, PtydDaemon, PtydService, SERVICE_ID, TransportKind};
+use owo_ptyd::{
+    detect_tcc_attribution, LinkState, PtydConfig, PtydDaemon, PtydService, PtydTccAttribution,
+    TccAttributionMode, TransportKind, SERVICE_ID,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
@@ -23,6 +26,8 @@ pub struct SessionStatus {
     pub version: String,
     pub link_state: LinkState,
     pub transport: TransportKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tcc_attribution: Option<PtydTccAttribution>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -126,6 +131,15 @@ fn run_serve(socket_path: Option<PathBuf>, data_dir: Option<PathBuf>) -> Result<
         Some(dir) => PtydConfig::in_dir(&dir),
         None => PtydConfig::default_production().map_err(|err| format!("resolve config: {err}"))?,
     };
+    if let Ok(exe_path) = std::env::current_exe() {
+        let attribution = detect_tcc_attribution(&exe_path);
+        if attribution.mode == TccAttributionMode::BareExecutable || !attribution.stable_path {
+            eprintln!(
+                "owo-ptyd: running outside a stable .app bundle; run `owo daemon install` with OwO Mux.app installed for update-proof macOS TCC attribution"
+            );
+        }
+    }
+
     let service = PtydService::open(cfg).map_err(|err| format!("open ptyd service: {err}"))?;
     let mut daemon =
         PtydDaemon::start(sock, service).map_err(|err| format!("start ptyd daemon: {err}"))?;
@@ -218,12 +232,16 @@ fn probe_hub_link_state(socket_path: Option<&std::path::Path>) -> LinkState {
 fn main() {
     match parse_args(std::env::args()) {
         Ok(CliCommand::Health { socket_path }) => {
+            let tcc_attribution = std::env::current_exe()
+                .ok()
+                .map(|exe| detect_tcc_attribution(&exe));
             let status = SessionStatus {
                 service: "owo-ptyd".to_owned(),
                 service_id: SERVICE_ID.to_owned(),
                 version: env!("CARGO_PKG_VERSION").to_owned(),
                 link_state: probe_hub_link_state(socket_path.as_deref()),
                 transport: TransportKind::Local,
+                tcc_attribution,
             };
             match serde_json::to_string(&status) {
                 Ok(json) => println!("{json}"),
@@ -261,6 +279,12 @@ mod tests {
             version: env!("CARGO_PKG_VERSION").to_owned(),
             link_state: LinkState::Disconnected,
             transport: TransportKind::Ssh,
+            tcc_attribution: Some(PtydTccAttribution {
+                mode: TccAttributionMode::Bundle,
+                bundle_id: Some("dev.owo.ptyd".to_owned()),
+                bundle_path: Some("/Applications/OwO Mux.app/Contents/Helpers/OwO Pty.app".to_owned()),
+                stable_path: true,
+            }),
         };
         let encoded = serde_json::to_string(&status)?;
         let decoded: SessionStatus = serde_json::from_str(&encoded)?;
