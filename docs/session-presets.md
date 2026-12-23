@@ -51,3 +51,36 @@ controls where the command runs.
 Saving, inspecting and cancelling a picker never create a workspace. The owner
 resolves the command and directory for local sessions. Remote launches remain
 on the explicit SSH and SSM paths.
+
+## Open agent manifests (`ptyd.agent`)
+
+`owo-ptyd` also owns declarative coding-agent manifests stored under
+`$OWO_HOME/agents/<id>.json` (normally `~/.owo/agents/<id>.json`), written
+atomically with `0600` permissions and `O_NOFOLLOW`. OwO Control exposes CRUD
+through `owo ptyd agent` and MCP tool `owo_ptyd_agent`:
+
+```sh
+owo ptyd agent --op list
+owo ptyd agent --op get --id pi
+owo ptyd agent --json '{"op":"upsert","agent":{"schema_version":1,"id":"pi","name":"Pi Coding Agent","short_label":"Pi","monogram":"PI","command":"pi","process_aliases":["pi","pi-coding-agent","@mariozechner/pi-coding-agent"],"icon":"helper"}}'
+owo ptyd session_create --title "Pi" --preset-id pi --cwd "$PWD"
+owo ptyd agent --op remove --id pi
+```
+
+Upsert validates `schema_version: 1`, open lowercase `[a-z0-9][a-z0-9_-]*` IDs,
+and rejects reserved IDs (`shell`, `print`, `generic_shell`), symlinks,
+oversize files (`>16 KiB`), and more than 64 custom manifests. Upsert accepts
+either `"agent"` or `"manifest"` as the payload key. Removing a built-in
+override deletes `$OWO_HOME/agents/<id>.json` and restores the built-in entry.
+
+When launching `ptyd.session_create --preset-id <id>`, `owo-ptyd` resolves:
+
+1. A matching custom preset in `session-presets.json` first (so user presets
+   with the same ID override an agent manifest).
+2. Otherwise, a registered `AgentManifest` with that exact `id`, applying its
+   `command`, `args`, and agent `provider` slug.
+
+`ptyd.session_list` projects `agent_profile` in four steps: built-in profile
+detection when not `"generic_shell"`, `AgentRegistry::match_process` against
+registered manifests, `record.provider` if it is a valid non-`"shell"` slug,
+and finally `"generic_shell"`.

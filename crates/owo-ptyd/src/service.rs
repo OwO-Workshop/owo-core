@@ -23,9 +23,12 @@ use owo_ctl::{
     MAX_FRAME_BYTES, MAX_STATE_PAYLOAD_BYTES, METHOD_STREAM_CLOSE, PROTOCOL_NAME, PROTOCOL_VERSION,
     RESERVED_HOST_ALL, RESERVED_HOST_LOCAL,
 };
+use owo_ctl::agent_registry::AgentRegistry;
+use owo_ctl::session_presets::validate_agent_kind;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
+use crate::agents::AgentCatalog;
 use crate::presets::Catalog;
 use crate::agent_profile::{
     detect_agent_profile, parse_ctx_pct_for_profile, probe_local_ctx_for_profile,
@@ -840,8 +843,16 @@ pub fn build_ability_manifest() -> AbilityManifest {
     AbilityManifest {
         commands: vec![
             cmd(
+                "agent",
+                "Agent CRUD",
+                RiskTier::Write,
+                Reversibility::Reversible,
+                false,
+                schema(&["op"], &[("op", "string"), ("id", "string"), ("agent", "object")]),
+            ),
+            cmd(
                 "preset",
-                "List/get/upsert/remove",
+                "Preset CRUD",
                 RiskTier::Write,
                 Reversibility::Reversible,
                 false,
@@ -849,7 +860,7 @@ pub fn build_ability_manifest() -> AbilityManifest {
             ),
             cmd(
                 "session_create",
-                "Create, optional PTY",
+                "Create PTY",
                 RiskTier::Write,
                 Reversibility::Reversible,
                 false,
@@ -905,7 +916,7 @@ pub fn build_ability_manifest() -> AbilityManifest {
             ),
             cmd(
                 "session_set_cwd",
-                "Update local session CWD",
+                "Set CWD",
                 RiskTier::Write,
                 Reversibility::Reversible,
                 true,
@@ -916,7 +927,7 @@ pub fn build_ability_manifest() -> AbilityManifest {
             ),
             cmd(
                 "helper",
-                "Start turn (agent, prompt, cwd), result or cancel by id.",
+                "Helper turn",
                 RiskTier::Write,
                 Reversibility::Irreversible,
                 false,
@@ -1071,7 +1082,7 @@ pub fn build_ability_manifest() -> AbilityManifest {
             ),
             cmd(
                 "artifact_list",
-                "List session or global files.",
+                "List files",
                 RiskTier::ReadOnly,
                 Reversibility::Reversible,
                 true,
@@ -1079,7 +1090,7 @@ pub fn build_ability_manifest() -> AbilityManifest {
             ),
             cmd(
                 "artifact_open",
-                "Open HTML/PDF/PNG or preview text.",
+                "Open file",
                 RiskTier::Write,
                 Reversibility::Irreversible,
                 false,
@@ -1399,6 +1410,7 @@ impl PtydService {
         &mut self,
         mut record: SessionRecord,
         saved_scrollback_len: usize,
+        registry: &AgentRegistry,
     ) -> Result<SessionView, PtydError> {
         if let Some(&(cols, rows)) = self.dirty_sizes.get(&record.session_id) {
             record.cols = cols;
@@ -1419,6 +1431,14 @@ impl PtydService {
             let metrics = pty.metrics()?;
             let fg_proc = pty.foreground_process_name();
             let profile = detect_agent_profile(&program, &args, fg_proc.as_deref());
+            let agent_profile = resolve_agent_profile(
+                profile.id(),
+                &program,
+                &args,
+                fg_proc.as_deref(),
+                record.provider.as_deref(),
+                registry,
+            );
             let ctx_pct = if metrics.alive && profile.capabilities().supports_ctx {
                 let layer_a = pty
                     .scrollback_tail(6)
@@ -1487,12 +1507,20 @@ impl PtydService {
                 ring_bytes: metrics.ring_bytes,
                 ring_lines: metrics.ring_lines,
                 attached_viewers: metrics.attached_viewers,
-                agent_profile: profile.id().to_owned(),
+                agent_profile,
                 agent_capabilities: profile.capabilities(),
                 ctx_pct,
             })
         } else {
             let profile = detect_agent_profile(&program, &args, None);
+            let agent_profile = resolve_agent_profile(
+                profile.id(),
+                &program,
+                &args,
+                None,
+                record.provider.as_deref(),
+                registry,
+            );
             Ok(SessionView {
                 session: record,
                 live: false,
@@ -1501,7 +1529,7 @@ impl PtydService {
                 ring_bytes: saved_scrollback_len,
                 ring_lines: 0,
                 attached_viewers: 0,
-                agent_profile: profile.id().to_owned(),
+                agent_profile,
                 agent_capabilities: profile.capabilities(),
                 ctx_pct: None,
             })
@@ -1522,16 +1550,18 @@ impl PtydService {
                 .session_scrollback_len(&record.session_id)?
                 .unwrap_or(0)
         };
-        self.build_session_view(record, saved_len)
+        let registry = AgentCatalog::in_home(&self.config.artifact_home).load_registry();
+        self.build_session_view(record, saved_len, &registry)
     }
 
     /// Lists all persisted sessions enriched with live PTY metrics and per-box `link_state`
     /// in a single SQL query (zero N+1 queries and zero 4 MiB BLOB reads).
     pub fn list_sessions(&mut self) -> Result<Vec<SessionView>, PtydError> {
         let rows = self.store.list_sessions_with_scrollback_len()?;
+        let registry = AgentCatalog::in_home(&self.config.artifact_home).load_registry();
         let mut out = Vec::with_capacity(rows.len());
         for (rec, saved_len) in rows {
-            out.push(self.build_session_view(rec, saved_len)?);
+            out.push(self.build_session_view(rec, saved_len, &registry)?);
         }
         Ok(out)
     }
@@ -2287,6 +2317,7 @@ impl PtydService {
         let _metric = owo_ctl::metrics::span("ptyd", "ptyd.action").with_field("action", action);
         let val = Value::Object(arguments);
         match action {
+            "agent" => AgentCatalog::in_home(&self.config.artifact_home).dispatch(val),
             "helper" => self.helpers.dispatch(val),
             "preset" => Catalog::beside(&self.config.db_path).dispatch(val),
             "session_create" => {
@@ -2305,7 +2336,9 @@ impl PtydService {
                             return Err(PtydError::InvalidParams("duplicate session_id".into()));
                         }
                     }
-                    created = Catalog::beside(&self.config.db_path).prepare(id, &mut params)?;
+                    let registry = AgentCatalog::in_home(&self.config.artifact_home).load_registry();
+                    created =
+                        Catalog::beside(&self.config.db_path).prepare(id, &registry, &mut params)?;
                 }
                 match self.create_session(params) {
                     Ok(view) => to_map(&view),
@@ -2651,6 +2684,30 @@ impl Drop for PtydService {
             eprintln!("owo-ptyd: failed to flush dirty session sizes on drop: {err}");
         }
     }
+}
+
+fn resolve_agent_profile(
+    builtin_id: &str,
+    program: &str,
+    args: &[String],
+    fg_proc: Option<&str>,
+    provider: Option<&str>,
+    registry: &AgentRegistry,
+) -> String {
+    if builtin_id != "generic_shell" {
+        return builtin_id.to_owned();
+    }
+    if let Some(manifest) = registry.match_process(program, args, fg_proc) {
+        return manifest.id.clone();
+    }
+    if let Some(raw_provider) = provider {
+        if let Ok(slug) = validate_agent_kind(raw_provider) {
+            if slug != "shell" {
+                return slug;
+            }
+        }
+    }
+    "generic_shell".to_owned()
 }
 
 fn parse_stream_purpose(purpose: &str) -> (&str, ReplayFraming) {
@@ -3317,8 +3374,11 @@ fn handle_service_call(
         );
     }
 
-    let preset_changed = call.action == "preset"
-        && matches!(call.arguments.get("op").and_then(Value::as_str), Some("upsert" | "remove"));
+    let catalog_changed = matches!(call.action.as_str(), "preset" | "agent")
+        && matches!(
+            call.arguments.get("op").and_then(Value::as_str),
+            Some("upsert" | "remove")
+        );
     let action_name = call.action.clone();
     let outcome = match service.lock() {
         Ok(mut guard) => guard.dispatch_action_with_approval(
@@ -3330,7 +3390,7 @@ fn handle_service_call(
     };
     match outcome {
         Ok(result) => {
-            let topic = if preset_changed {
+            let topic = if catalog_changed {
                 Some(("ptyd.session.changed", action_name))
             } else {
                 mutation_event_topic(&action_name).map(|t| (t, action_name))

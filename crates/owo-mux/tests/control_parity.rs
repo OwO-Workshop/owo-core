@@ -373,6 +373,7 @@ const CASES: &[Case] = &[
     ("auth.perm_report", auth_permissions::perm_report),
     ("auth.perm_audit", auth_permissions::perm_audit),
     ("auth.perm_guide", auth_permissions::perm_guide),
+    ("ptyd.agent", presets::agent),
     ("ptyd.preset", presets::catalog),
     ("ptyd.helper", helper::replay),
     ("ptyd.session_create", presets::launch),

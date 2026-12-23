@@ -2801,3 +2801,415 @@ fn a2_2_ptyd_emits_stream_close_on_viewer_disconnect_releasing_hub_quota() -> Te
     server.stop();
     Ok(())
 }
+
+/// Issue #476: `ptyd.agent` CRUD (`0600` atomic writes), manifest-aware `session_create --preset-id`,
+/// custom-overrides-manifest precedence, and 4-step open `agent_profile` projection.
+#[test]
+fn issue_476_agent_crud_manifest_session_create_and_open_agent_profile_projection() -> TestResult {
+    let scratch = ScratchDir::new("t476-agent")?;
+    let hub_dir = scratch.path().join("hub");
+    let ptyd_dir = scratch.path().join("ptyd");
+    fs::create_dir_all(&hub_dir)?;
+    fs::create_dir_all(&ptyd_dir)?;
+    let sock_path = scratch.path().join("owod.sock");
+
+    let mut server = HubServer::bind(
+        &sock_path,
+        MicrokernelHub::open(HubConfig::in_dir(&hub_dir))?,
+    )?;
+    let mut daemon = PtydDaemon::start(
+        sock_path.clone(),
+        PtydService::open(PtydConfig::in_dir(&ptyd_dir))?,
+    )?;
+    assert!(
+        wait_until(Duration::from_secs(3), || daemon.is_connected()),
+        "ptyd failed to register: {:?}",
+        daemon.last_error()
+    );
+
+    let mut admin = connect_mux_client(&sock_path, "admin-476")?;
+
+    // 1. Register `pi` via `ptyd.agent --op upsert` and confirm 0600 disk permissions.
+    let pi_manifest = json!({
+        "schema_version": 1,
+        "id": "pi",
+        "name": "Pi Coding Agent",
+        "short_label": "Pi",
+        "monogram": "PI",
+        "command": "/bin/sh",
+        "args": ["-c", "echo FROM_MANIFEST; exec /bin/cat"],
+        "process_aliases": ["pi", "pi-coding-agent", "@mariozechner/pi-coding-agent"],
+        "icon": "helper",
+        "show_in_picker": true
+    });
+    let upserted = admin.call(
+        "service.call",
+        to_map(json!({
+            "service_id": SERVICE_ID,
+            "action": "agent",
+            "arguments": { "op": "upsert", "agent": pi_manifest }
+        }))?,
+    )?;
+    assert_eq!(upserted["agent"]["id"], json!("pi"));
+    assert_eq!(
+        upserted["agents"].as_array().map(Vec::len),
+        Some(10),
+        "expected 9 built-ins + pi"
+    );
+
+    let pi_file = ptyd_dir.join("agents/pi.json");
+    assert_eq!(fs::metadata(&pi_file)?.permissions().mode() & 0o777, 0o600);
+
+    // 2. Launch via `--preset-id pi` with NO custom preset: resolves registered `AgentManifest`.
+    let from_manifest = admin.call(
+        "service.call",
+        to_map(json!({
+            "service_id": SERVICE_ID,
+            "action": "session_create",
+            "arguments": {
+                "session_id": "ses-pi-manifest",
+                "title": "Pi From Manifest",
+                "preset_id": "pi",
+                "spawn_pty": true
+            }
+        }))?,
+    )?;
+    assert_eq!(from_manifest["agent_profile"], json!("pi"));
+    assert_eq!(from_manifest["session"]["provider"], json!("pi"));
+    assert!(wait_until(Duration::from_secs(3), || {
+        admin
+            .call(
+                "service.call",
+                to_map(json!({
+                    "service_id": SERVICE_ID,
+                    "action": "session_scrollback",
+                    "arguments": { "session_id": "ses-pi-manifest" }
+                }))
+                .unwrap_or_default(),
+            )
+            .ok()
+            .and_then(|r| r["text"].as_str().map(|t| t.contains("FROM_MANIFEST")))
+            .unwrap_or(false)
+    }));
+
+    // 3. Upsert a custom preset with id="pi" and agent_kind="pi": overrides manifest on launch.
+    let _ = admin.call(
+        "service.call",
+        to_map(json!({
+            "service_id": SERVICE_ID,
+            "action": "preset",
+            "arguments": {
+                "op": "upsert",
+                "preset": {
+                    "id": "pi",
+                    "name": "Custom Pi Preset",
+                    "agent_kind": "pi",
+                    "command": "/bin/sh",
+                    "args": ["-c", "echo FROM_CUSTOM_PRESET; exec /bin/cat"]
+                }
+            }
+        }))?,
+    )?;
+    let from_custom = admin.call(
+        "service.call",
+        to_map(json!({
+            "service_id": SERVICE_ID,
+            "action": "session_create",
+            "arguments": {
+                "session_id": "ses-pi-custom",
+                "title": "Pi From Custom Preset",
+                "preset_id": "pi",
+                "spawn_pty": true
+            }
+        }))?,
+    )?;
+    assert_eq!(from_custom["agent_profile"], json!("pi"));
+    assert!(wait_until(Duration::from_secs(3), || {
+        admin
+            .call(
+                "service.call",
+                to_map(json!({
+                    "service_id": SERVICE_ID,
+                    "action": "session_scrollback",
+                    "arguments": { "session_id": "ses-pi-custom" }
+                }))
+                .unwrap_or_default(),
+            )
+            .ok()
+            .and_then(|r| r["text"].as_str().map(|t| t.contains("FROM_CUSTOM_PRESET")))
+            .unwrap_or(false)
+    }));
+
+    // 4. Open `agent_profile` projection precedence:
+    //    (1) built-in detect_agent_profile > (2) AgentRegistry::match_process > (3) record.provider > (4) generic_shell.
+    let _ = admin.call(
+        "service.call",
+        to_map(json!({
+            "service_id": SERVICE_ID,
+            "action": "session_create",
+            "arguments": {
+                "session_id": "ses-builtin-wins",
+                "title": "Built-in Wins",
+                "program": "claude",
+                "provider": "pi",
+                "spawn_pty": false
+            }
+        }))?,
+    )?;
+    let _ = admin.call(
+        "service.call",
+        to_map(json!({
+            "service_id": SERVICE_ID,
+            "action": "session_create",
+            "arguments": {
+                "session_id": "ses-match-process",
+                "title": "Match Process",
+                "program": "node",
+                "args": ["/opt/node_modules/@mariozechner/pi-coding-agent/cli.js"],
+                "spawn_pty": false
+            }
+        }))?,
+    )?;
+    let _ = admin.call(
+        "service.call",
+        to_map(json!({
+            "service_id": SERVICE_ID,
+            "action": "session_create",
+            "arguments": {
+                "session_id": "ses-invalid-provider",
+                "title": "Invalid Provider Fallback",
+                "program": "/bin/zsh",
+                "provider": "INVALID/SLUG",
+                "spawn_pty": false
+            }
+        }))?,
+    )?;
+    let _ = admin.call(
+        "service.call",
+        to_map(json!({
+            "service_id": SERVICE_ID,
+            "action": "session_create",
+            "arguments": {
+                "session_id": "ses-shell-provider",
+                "title": "Shell Provider Fallback",
+                "program": "/bin/zsh",
+                "provider": "shell",
+                "spawn_pty": false
+            }
+        }))?,
+    )?;
+
+    let listed = admin.call(
+        "service.call",
+        to_map(json!({
+            "service_id": SERVICE_ID,
+            "action": "session_list",
+            "arguments": {}
+        }))?,
+    )?;
+    let sessions = listed["sessions"].as_array().ok_or("sessions array")?;
+    let profile_of = |sid: &str| -> Option<String> {
+        sessions
+            .iter()
+            .find(|s| s["session"]["session_id"].as_str() == Some(sid))
+            .and_then(|s| s["agent_profile"].as_str())
+            .map(str::to_owned)
+    };
+    assert_eq!(profile_of("ses-pi-manifest").as_deref(), Some("pi"));
+    assert_eq!(profile_of("ses-pi-custom").as_deref(), Some("pi"));
+    assert_eq!(profile_of("ses-builtin-wins").as_deref(), Some("claude"));
+    assert_eq!(profile_of("ses-match-process").as_deref(), Some("pi"));
+    assert_eq!(
+        profile_of("ses-invalid-provider").as_deref(),
+        Some("generic_shell")
+    );
+    assert_eq!(
+        profile_of("ses-shell-provider").as_deref(),
+        Some("generic_shell")
+    );
+
+    // 5. Remove `pi` manifest cleanly via `ptyd.agent --op remove`.
+    let removed = admin.call(
+        "service.call",
+        to_map(json!({
+            "service_id": SERVICE_ID,
+            "action": "agent",
+            "arguments": { "op": "remove", "id": "pi" }
+        }))?,
+    )?;
+    assert_eq!(removed["removed"], json!("pi"));
+    assert!(!pi_file.exists());
+
+    drop(admin);
+    daemon.stop();
+    server.stop();
+    Ok(())
+}
+
+/// Issue #476 Tier 5: Exercise `ptyd.agent`, `ptyd.preset`, and `ptyd.session_create --preset-id pi`
+/// through raw `owod` RPC, `owo ptyd` CLI, and `owo mcp` (`owo_ptyd_agent`, `owo_ptyd_preset`,
+/// `owo_ptyd_session_create`).
+#[test]
+fn issue_476_agent_and_preset_tier5_rpc_cli_mcp_parity() -> TestResult {
+    use owo_cli::{
+        mcp::McpServer,
+        rpc_client::{parse_cli_arguments, RpcClient},
+    };
+
+    let dir = ScratchDir::new("t476-tier5")?;
+    let socket = dir.path().join("owod.sock");
+    let data = dir.path().join("ptyd");
+    let hub = dir.path().join("hub");
+    fs::create_dir_all(&data)?;
+    fs::create_dir_all(&hub)?;
+    let _server = HubServer::bind(&socket, MicrokernelHub::open(HubConfig::in_dir(&hub))?)?;
+    let mut daemon = PtydDaemon::start(
+        socket.clone(),
+        PtydService::open(PtydConfig::in_dir(&data))?,
+    )?;
+    assert!(
+        wait_until(Duration::from_secs(3), || daemon.is_connected()),
+        "{:?}",
+        daemon.last_error()
+    );
+
+    let mut raw_rpc = connect_mux_client(&socket, "raw-476")?;
+    let mut cli = RpcClient::connect(&socket, Duration::from_secs(2))?;
+    let mut mcp = McpServer::new(RpcClient::connect(&socket, Duration::from_secs(2))?);
+
+    // Confirm `owo_ptyd_agent` is advertised in MCP `tools/list`.
+    let tools_list = mcp
+        .handle_json_rpc(&json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}))
+        .ok_or("missing MCP tools/list reply")?;
+    let tool_names: Vec<&str> = tools_list["result"]["tools"]
+        .as_array()
+        .ok_or("missing tools array")?
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    assert!(tool_names.contains(&"owo_ptyd_agent"), "{tool_names:?}");
+    assert!(tool_names.contains(&"owo_ptyd_preset"), "{tool_names:?}");
+    assert!(
+        tool_names.contains(&"owo_ptyd_session_create"),
+        "{tool_names:?}"
+    );
+
+    // 1. CLI upserts `pi` agent manifest (`owo ptyd agent --json ...`).
+    let pi_upsert = json!({
+        "op": "upsert",
+        "agent": {
+            "schema_version": 1,
+            "id": "pi",
+            "name": "Pi Coding Agent",
+            "short_label": "Pi",
+            "monogram": "PI",
+            "command": "/bin/sh",
+            "args": ["-c", "echo MANIFEST_PI > manifest_ok; exec /bin/cat"],
+            "process_aliases": ["pi", "pi-coding-agent"],
+            "icon": "helper",
+            "show_in_picker": true
+        }
+    });
+    let cli_args = parse_cli_arguments(&["--json".to_owned(), pi_upsert.to_string()])?;
+    let cli_upserted = cli.dispatch_dynamic("ptyd", "agent", cli_args, None)?;
+    assert_eq!(cli_upserted["agent"]["id"], json!("pi"));
+
+    // 2. Raw RPC verifies `ptyd.agent --op get --id pi`.
+    let raw_got = raw_rpc.call(
+        "service.call",
+        to_map(json!({
+            "service_id": SERVICE_ID,
+            "action": "agent",
+            "arguments": { "op": "get", "id": "pi" }
+        }))?,
+    )?;
+    assert_eq!(raw_got["agent"]["monogram"], json!("PI"));
+
+    // 3. MCP launches `owo_ptyd_session_create` with `preset_id: "pi"` (resolving manifest).
+    let mcp_create = mcp
+        .handle_json_rpc(&json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "owo_ptyd_session_create",
+                "arguments": {
+                    "session_id": "tier5-pi-manifest",
+                    "title": "Pi Manifest",
+                    "preset_id": "pi",
+                    "cwd": data
+                }
+            }
+        }))
+        .ok_or("missing MCP create reply")?;
+    assert_eq!(mcp_create["result"]["isError"], json!(false), "{mcp_create}");
+    assert!(wait_until(Duration::from_secs(3), || {
+        fs::read_to_string(data.join("manifest_ok"))
+            .is_ok_and(|s| s.trim() == "MANIFEST_PI")
+    }));
+
+    // 4. MCP upserts a custom `pi` preset (`owo_ptyd_preset`), then CLI launches `--preset-id pi`.
+    let mcp_preset = mcp
+        .handle_json_rpc(&json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "owo_ptyd_preset",
+                "arguments": {
+                    "op": "upsert",
+                    "preset": {
+                        "id": "pi",
+                        "name": "Pi Override",
+                        "agent_kind": "pi",
+                        "command": "/bin/sh",
+                        "args": ["-c", "echo CUSTOM_PI > custom_ok; exec /bin/cat"]
+                    }
+                }
+            }
+        }))
+        .ok_or("missing MCP preset reply")?;
+    assert_eq!(mcp_preset["result"]["isError"], json!(false), "{mcp_preset}");
+
+    let cli_create_args = parse_cli_arguments(&[
+        "--session-id".to_owned(),
+        "tier5-pi-custom".to_owned(),
+        "--title".to_owned(),
+        "Pi Custom".to_owned(),
+        "--preset-id".to_owned(),
+        "pi".to_owned(),
+        "--cwd".to_owned(),
+        data.to_string_lossy().into_owned(),
+    ])?;
+    let cli_created = cli.dispatch_dynamic("ptyd", "session_create", cli_create_args, None)?;
+    assert_eq!(cli_created["agent_profile"], json!("pi"));
+    assert!(wait_until(Duration::from_secs(3), || {
+        fs::read_to_string(data.join("custom_ok"))
+            .is_ok_and(|s| s.trim() == "CUSTOM_PI")
+    }));
+
+    // 5. MCP removes `pi` agent (`owo_ptyd_agent`), CLI verifies `list` back to 9 built-ins.
+    let mcp_rm = mcp
+        .handle_json_rpc(&json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {
+                "name": "owo_ptyd_agent",
+                "arguments": { "op": "remove", "id": "pi" }
+            }
+        }))
+        .ok_or("missing MCP remove reply")?;
+    assert_eq!(mcp_rm["result"]["isError"], json!(false), "{mcp_rm}");
+
+    let cli_listed = cli.dispatch_dynamic(
+        "ptyd",
+        "agent",
+        parse_cli_arguments(&["--op".to_owned(), "list".to_owned()])?,
+        None,
+    )?;
+    assert_eq!(cli_listed["agents"].as_array().map(Vec::len), Some(9));
+
+    daemon.stop();
+    Ok(())
+}

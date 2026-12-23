@@ -6,9 +6,11 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use owo_ctl::agent_registry::AgentRegistry;
 use owo_ctl::session_presets::{
-    CustomSessionPreset, SessionPresetError, SessionWorkspaceMode, expand_tilde_path,
-    sanitize_folder_prefix, validate_folder_prefix, validate_preset_list,
+    CustomSessionPreset, SessionPresetError, SessionWorkspaceMode, build_launch_program_and_args,
+    expand_tilde_path, sanitize_folder_prefix, validate_agent_kind, validate_folder_prefix,
+    validate_preset_list,
 };
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -145,6 +147,7 @@ impl Catalog {
     pub(super) fn prepare(
         &self,
         id: &str,
+        agents: &AgentRegistry,
         params: &mut CreateSessionParams,
     ) -> Result<Option<PathBuf>, PtydError> {
         if params
@@ -158,74 +161,60 @@ impl Catalog {
             return Err(invalid("session presets require a local PTY"));
         }
         let entries = self.read()?;
-        let preset = lookup(&entries, id)?;
-        let home = std::env::var_os("HOME").map(PathBuf::from);
-        let mut created = None;
-        match &preset.workspace_mode {
-            SessionWorkspaceMode::Current => (),
-            SessionWorkspaceMode::FixedPath(raw) => {
-                let dir = expand_tilde_path(raw, home.as_deref()).map_err(invalid)?;
-                if !dir.is_dir() {
-                    return Err(invalid("workspace is not a directory"));
+        if let Some(preset) = entries.iter().find(|p| p.id == id) {
+            let home = std::env::var_os("HOME").map(PathBuf::from);
+            let mut created = None;
+            match &preset.workspace_mode {
+                SessionWorkspaceMode::Current => (),
+                SessionWorkspaceMode::FixedPath(raw) => {
+                    let dir = expand_tilde_path(raw, home.as_deref()).map_err(invalid)?;
+                    if !dir.is_dir() {
+                        return Err(invalid("workspace is not a directory"));
+                    }
+                    params.cwd = Some(dir.to_string_lossy().into_owned());
                 }
-                params.cwd = Some(dir.to_string_lossy().into_owned());
+                SessionWorkspaceMode::NewFolder { parent_dir, prefix } => {
+                    let parent = expand_tilde_path(parent_dir, home.as_deref()).map_err(invalid)?;
+                    let effective = if params.title == preset.name {
+                        prefix.clone()
+                    } else {
+                        sanitize_folder_prefix(&params.title, prefix)
+                    };
+                    let dir = create_unique_workspace_dir(&parent, &effective, 0).map_err(invalid)?;
+                    params.cwd = Some(dir.to_string_lossy().into_owned());
+                    created = Some(dir);
+                }
             }
-            SessionWorkspaceMode::NewFolder { parent_dir, prefix } => {
-                let parent = expand_tilde_path(parent_dir, home.as_deref()).map_err(invalid)?;
-                let effective = if params.title == preset.name {
-                    prefix.clone()
-                } else {
-                    sanitize_folder_prefix(&params.title, prefix)
-                };
-                let dir = create_unique_workspace_dir(&parent, &effective, 0).map_err(invalid)?;
-                params.cwd = Some(dir.to_string_lossy().into_owned());
-                created = Some(dir);
+            (params.program, params.args) = build_launch_program_and_args(
+                &preset.command,
+                &preset.args,
+                &preset.setup_commands,
+            );
+            let normalized_kind = validate_agent_kind(&preset.agent_kind).map_err(invalid)?;
+            params.provider = (normalized_kind != "shell").then_some(normalized_kind);
+            return Ok(created);
+        }
+
+        if let Some(manifest) = agents.list().iter().find(|m| m.id == id) {
+            if manifest.id == "shell" {
+                if let Some(cmd) = manifest.command.as_deref() {
+                    (params.program, params.args) =
+                        build_launch_program_and_args(cmd, &manifest.args, &[]);
+                }
+                params.provider = None;
+            } else {
+                let cmd = manifest.command.as_deref().ok_or_else(|| {
+                    invalid(format!("agent '{}' has no launch command", manifest.id))
+                })?;
+                (params.program, params.args) =
+                    build_launch_program_and_args(cmd, &manifest.args, &[]);
+                params.provider = Some(manifest.id.clone());
             }
+            return Ok(None);
         }
-        (params.program, params.args) = build_preset_launch_program_and_args(
-            &preset.command,
-            &preset.args,
-            &preset.setup_commands,
-        );
-        params.provider = (preset.agent_kind != "shell").then(|| preset.agent_kind.clone());
-        Ok(created)
-    }
-}
 
-fn shell_single_quote(arg: &str) -> String {
-    let mut out = String::with_capacity(arg.len() + 2);
-    out.push('\'');
-    for ch in arg.chars() {
-        if ch == '\'' {
-            out.push_str("'\\''");
-        } else {
-            out.push(ch);
-        }
+        Err(PtydError::NotFound(format!("session preset or agent {id}")))
     }
-    out.push('\'');
-    out
-}
-
-fn build_preset_launch_program_and_args(
-    command: &str,
-    args: &[String],
-    setup_commands: &[String],
-) -> (String, Vec<String>) {
-    let clean_setup: Vec<&str> = setup_commands
-        .iter()
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty())
-        .collect();
-    if clean_setup.is_empty() {
-        return (command.trim().to_owned(), args.to_vec());
-    }
-    let mut exec_parts = Vec::with_capacity(1 + args.len());
-    exec_parts.push(shell_single_quote(command.trim()));
-    for arg in args {
-        exec_parts.push(shell_single_quote(arg));
-    }
-    let script = format!("{} && exec {}", clean_setup.join(" && "), exec_parts.join(" "));
-    ("/bin/zsh".to_owned(), vec!["-ilc".to_owned(), script])
 }
 
 fn lookup<'a>(
@@ -420,7 +409,7 @@ mod tests {
         }
 
         // `setup_commands` join with `&&` so failing setup aborts before `exec`.
-        let (prog, args) = build_preset_launch_program_and_args(
+        let (prog, args) = build_launch_program_and_args(
             "claude",
             &["--model".into(), "sonnet".into()],
             &["mkdir -p .work".into(), "cd .work".into()],
@@ -496,6 +485,93 @@ mod tests {
             "{err}"
         );
         assert_eq!(fs::read_to_string(&catalog.0)?, raw_disk);
+
+        let _ = fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[test]
+    fn prepare_falls_back_to_agent_manifest_and_prefers_custom_preset() -> TestResult {
+        use owo_ctl::agent_registry::AgentManifest;
+
+        let root = std::env::temp_dir().join(format!(
+            "owo-preset-manifest-test-{}-{}",
+            std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()
+        ));
+        fs::create_dir_all(&root)?;
+        let catalog = Catalog::beside(&root.join("ptyd.db"));
+
+        let pi_manifest = AgentManifest {
+            schema_version: 1,
+            id: "pi".into(),
+            name: "Pi Coding Agent".into(),
+            short_label: Some("Pi".into()),
+            monogram: Some("PI".into()),
+            command: Some("pi".into()),
+            args: vec!["--flag".into()],
+            process_aliases: vec!["pi".into()],
+            icon: Some("helper".into()),
+            auth_provider: None,
+            show_in_picker: true,
+        };
+        let no_cmd_manifest = AgentManifest {
+            schema_version: 1,
+            id: "detect-only".into(),
+            name: "Detect Only".into(),
+            short_label: None,
+            monogram: None,
+            command: None,
+            args: Vec::new(),
+            process_aliases: vec!["detect-only".into()],
+            icon: None,
+            auth_provider: None,
+            show_in_picker: false,
+        };
+        let registry = AgentRegistry::from_manifests([pi_manifest, no_cmd_manifest]);
+
+        let blank_params = || -> Result<CreateSessionParams, serde_json::Error> {
+            serde_json::from_value(json!({"title": "Pi", "spawn_pty": false}))
+        };
+
+        // 1. Falls back to AgentManifest when no custom preset with id "pi" exists.
+        let mut p1 = blank_params()?;
+        assert!(catalog.prepare("pi", &registry, &mut p1)?.is_none());
+        assert_eq!(p1.program, "pi");
+        assert_eq!(p1.args, vec!["--flag"]);
+        assert_eq!(p1.provider.as_deref(), Some("pi"));
+
+        // 2. Manifest without `command` fails closed instead of guessing binary.
+        let mut p_no_cmd = blank_params()?;
+        assert!(catalog.prepare("detect-only", &registry, &mut p_no_cmd).is_err());
+
+        // 3. Built-in `shell` manifest resolves cleanly with provider = None.
+        let mut p_shell = blank_params()?;
+        assert!(catalog.prepare("shell", &registry, &mut p_shell)?.is_none());
+        assert_eq!(p_shell.program, "/bin/sh");
+        assert_eq!(p_shell.provider, None);
+
+        // 4. Custom preset with same id "pi" overrides AgentManifest.
+        catalog.dispatch(json!({
+            "op": "upsert",
+            "preset": {
+                "id": "pi",
+                "name": "Custom Pi",
+                "agent_kind": "pi",
+                "command": "/bin/sh",
+                "args": ["-c", "exec /bin/cat"]
+            }
+        }))?;
+        let mut p2 = blank_params()?;
+        assert!(catalog.prepare("pi", &registry, &mut p2)?.is_none());
+        assert_eq!(p2.program, "/bin/sh");
+        assert_eq!(p2.args, vec!["-c", "exec /bin/cat"]);
+        assert_eq!(p2.provider.as_deref(), Some("pi"));
+
+        // 5. Corrupt session-presets.json fails closed instead of silently falling back.
+        fs::write(&catalog.0, b"{corrupt")?;
+        let mut p3 = blank_params()?;
+        assert!(catalog.prepare("pi", &registry, &mut p3).is_err());
 
         let _ = fs::remove_dir_all(&root);
         Ok(())
