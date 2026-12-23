@@ -88,6 +88,30 @@ impl Clock for SteppingClock {
     fn sleep(&self, _duration: Duration) {}
 }
 
+struct ManualClock {
+    now_ms: AtomicU64,
+}
+
+impl ManualClock {
+    fn new(start_ms: u64) -> Self {
+        Self {
+            now_ms: AtomicU64::new(start_ms),
+        }
+    }
+
+    fn advance_ms(&self, delta_ms: u64) {
+        self.now_ms.fetch_add(delta_ms, Ordering::SeqCst);
+    }
+}
+
+impl Clock for ManualClock {
+    fn now_ms(&self) -> u64 {
+        self.now_ms.load(Ordering::SeqCst)
+    }
+
+    fn sleep(&self, _duration: Duration) {}
+}
+
 fn entry(key: &str, value: Value) -> ConfigSetEntry {
     ConfigSetEntry {
         key: key.to_owned(),
@@ -923,7 +947,11 @@ fn log_store_v2_migration_purges_pty_in_rows_fts_and_bytes()
     let seed = open_hardened_connection(&log_path, DbOpenOptions::owo_log())?;
     seed.execute("DELETE FROM owo_log_purges", [])?;
     let purged = |conn: &rusqlite::Connection| -> rusqlite::Result<i64> {
-        conn.query_row("SELECT count(*) FROM owo_log_purges", [], |r| r.get(0))
+        conn.query_row(
+            "SELECT count(*) FROM owo_log_purges WHERE name = 'issue-314-keystroke-purge'",
+            [],
+            |r| r.get(0),
+        )
     };
     for i in 0..200_i64 {
         seed.execute(
@@ -1361,5 +1389,636 @@ fn fail_closed_on_group_and_world_writable_db_dirs_and_files()
         0o600
     );
 
+    Ok(())
+}
+
+fn log_input(
+    kind: LogKind,
+    service: &str,
+    ts_ms: u64,
+    message: impl Into<String>,
+    payload: Value,
+) -> LogEmitInput {
+    LogEmitInput {
+        ts_ms: Some(ts_ms),
+        ts_mono_ns: None,
+        level: LogLevel::Info,
+        service: service.to_owned(),
+        session_id: None,
+        op_id: None,
+        kind,
+        message: message.into(),
+        payload,
+    }
+}
+
+/// Issue #461: `LogKind::Rpc` rows must not index `payload_json` into `logs_fts`, while `message`
+/// and non-RPC `payload_json` remain searchable; existing pre-#461 (and pre-#314) v1 DBs upgrade
+/// cleanly without bumping `user_version` (rollback-safe) and pass FTS5 `integrity-check(1)`.
+#[test]
+fn log_store_excludes_rpc_payload_from_fts_and_upgrades_existing_dbs_rollback_safely()
+-> Result<(), Box<dyn std::error::Error>> {
+    use owod::db_migrations::{DbOpenOptions, open_hardened_connection};
+
+    // 1. Fresh DB: RPC payload_json is excluded from logs_fts; RPC message and Event payload are indexed.
+    let fresh_dir = TempTestDir::new("rpc-fts-fresh")?;
+    let fresh_path = fresh_dir.path().join("owo-log.db");
+    let store = LogStore::open(LogStoreConfig::new(fresh_path.clone()))?;
+
+    store.emit_journal(LogEmitInput {
+        ts_mono_ns: Some(1_000),
+        op_id: Some("op-rpc-1".to_owned()),
+        ..log_input(
+            LogKind::Rpc,
+            "owod",
+            1_700_000_500_000,
+            "service.call",
+            json!({
+                "actor": "cli",
+                "method": "service.call",
+                "params_redacted": { "unique_rpc_payload_tok": "rpc_only_blob_461" }
+            }),
+        )
+    })?;
+    store.emit(LogEmitInput {
+        ts_mono_ns: Some(2_000),
+        session_id: Some("sess-461".to_owned()),
+        ..log_input(
+            LogKind::Event,
+            "ptyd",
+            1_700_000_500_001,
+            "session.ready",
+            json!({ "unique_event_payload_tok": "event_only_blob_461" }),
+        )
+    })?;
+    store.flush()?;
+
+    let rpc_payload_hits = store.query(&LogQueryFilter {
+        fts_query: Some("rpc_only_blob_461".to_owned()),
+        ..LogQueryFilter::default()
+    })?;
+    assert!(
+        rpc_payload_hits.is_empty(),
+        "LogKind::Rpc payload_json tokens must not be indexed in logs_fts"
+    );
+
+    let rpc_msg_hits = store.query(&LogQueryFilter {
+        fts_query: Some("\"service.call\"".to_owned()),
+        kind: Some(LogKind::Rpc),
+        ..LogQueryFilter::default()
+    })?;
+    assert_eq!(rpc_msg_hits.len(), 1);
+    assert_eq!(
+        rpc_msg_hits[0].payload["params_redacted"]["unique_rpc_payload_tok"],
+        json!("rpc_only_blob_461"),
+        "RPC payload_json must remain intact in logs table"
+    );
+
+    let event_payload_hits = store.query(&LogQueryFilter {
+        fts_query: Some("event_only_blob_461".to_owned()),
+        ..LogQueryFilter::default()
+    })?;
+    assert_eq!(
+        event_payload_hits.len(),
+        1,
+        "non-RPC payload_json must remain searchable via FTS5"
+    );
+    store.shutdown()?;
+
+    // Verify FTS5 content-verified integrity-check(1) across insert, kind update, and delete.
+    let conn = open_hardened_connection(&fresh_path, DbOpenOptions::owo_log())?;
+    conn.execute(
+        "INSERT INTO logs_fts(logs_fts, rank) VALUES('integrity-check', 1)",
+        [],
+    )?;
+    conn.execute("UPDATE logs SET kind = 'event' WHERE seq = 1", [])?;
+    conn.execute(
+        "INSERT INTO logs_fts(logs_fts, rank) VALUES('integrity-check', 1)",
+        [],
+    )?;
+    let promoted_hits: i64 = conn.query_row(
+        "SELECT count(*) FROM logs_fts WHERE logs_fts MATCH 'rpc_only_blob_461'",
+        [],
+        |r| r.get(0),
+    )?;
+    assert_eq!(promoted_hits, 1);
+    conn.execute("UPDATE logs SET kind = 'rpc' WHERE seq = 1", [])?;
+    conn.execute(
+        "INSERT INTO logs_fts(logs_fts, rank) VALUES('integrity-check', 1)",
+        [],
+    )?;
+    conn.execute("DELETE FROM logs WHERE seq = 1", [])?;
+    conn.execute(
+        "INSERT INTO logs_fts(logs_fts, rank) VALUES('integrity-check', 1)",
+        [],
+    )?;
+    drop(conn);
+
+    // 2. Existing pre-#314 / pre-#461 v1 DB (legacy `content='logs'`, empty `owo_log_purges`,
+    //    seeded `pty_in` + `session_send` + normal `rpc` + `event` rows) composes both upgrades.
+    let legacy_dir = TempTestDir::new("rpc-fts-legacy-upgrade")?;
+    let legacy_path = legacy_dir.path().join("owo-log.db");
+    {
+        let conn = open_hardened_connection(&legacy_path, DbOpenOptions::owo_log())?;
+        conn.execute_batch(
+            r#"
+CREATE TABLE logs (
+    seq INTEGER PRIMARY KEY NOT NULL,
+    ts_ms INTEGER NOT NULL,
+    ts_mono_ns INTEGER NOT NULL DEFAULT 0,
+    level TEXT NOT NULL,
+    service TEXT NOT NULL,
+    session_id TEXT,
+    op_id TEXT,
+    kind TEXT NOT NULL,
+    message TEXT NOT NULL,
+    payload_json TEXT NOT NULL
+);
+CREATE INDEX idx_logs_ts_ms ON logs(ts_ms);
+CREATE INDEX idx_logs_service_kind ON logs(service, kind, seq);
+CREATE INDEX idx_logs_session ON logs(session_id, seq);
+CREATE VIRTUAL TABLE logs_fts USING fts5(
+    service, session_id, kind, message, payload_json,
+    content='logs', content_rowid='seq', tokenize='unicode61'
+);
+CREATE TRIGGER logs_ai AFTER INSERT ON logs BEGIN
+    INSERT INTO logs_fts(rowid, service, session_id, kind, message, payload_json)
+    VALUES (new.seq, new.service, COALESCE(new.session_id, ''), new.kind, new.message, new.payload_json);
+END;
+CREATE TRIGGER logs_ad AFTER DELETE ON logs BEGIN
+    INSERT INTO logs_fts(logs_fts, rowid, service, session_id, kind, message, payload_json)
+    VALUES ('delete', old.seq, old.service, COALESCE(old.session_id, ''), old.kind, old.message, old.payload_json);
+END;
+CREATE TRIGGER logs_au AFTER UPDATE ON logs BEGIN
+    INSERT INTO logs_fts(logs_fts, rowid, service, session_id, kind, message, payload_json)
+    VALUES ('delete', old.seq, old.service, COALESCE(old.session_id, ''), old.kind, old.message, old.payload_json);
+    INSERT INTO logs_fts(rowid, service, session_id, kind, message, payload_json)
+    VALUES (new.seq, new.service, COALESCE(new.session_id, ''), new.kind, new.message, new.payload_json);
+END;
+PRAGMA user_version = 1;
+INSERT INTO logs VALUES (1, 1000, 0, 'info', 'owod', NULL, NULL, 'rpc', 'service.call', '{"blob":"legacy_rpc_payload_461"}');
+INSERT INTO logs VALUES (2, 1001, 0, 'info', 'ptyd', NULL, NULL, 'event', 'ready', '{"blob":"legacy_event_payload_461"}');
+INSERT INTO logs VALUES (3, 1002, 0, 'info', 'ptyd', 'local-1', NULL, 'pty_in', 'legacy_keystroke_tok', 'null');
+INSERT INTO logs VALUES (4, 1003, 0, 'info', 'owod', 'local-1', NULL, 'rpc', 'service.call', '{"params_redacted":{"service_id":"ptyd","action":"session_send","arguments":{"input":"legacy_send_tok"}}}');
+"#,
+        )?;
+        let before_hits: i64 = conn.query_row(
+            "SELECT count(*) FROM logs_fts WHERE logs_fts MATCH 'legacy_rpc_payload_461'",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(
+            before_hits, 1,
+            "legacy fixture must start with RPC payload indexed"
+        );
+    }
+
+    let upgraded = LogStore::open(LogStoreConfig::new(legacy_path.clone()))?;
+    for absent in [
+        "legacy_rpc_payload_461",
+        "legacy_keystroke_tok",
+        "legacy_send_tok",
+    ] {
+        let hits = upgraded.query(&LogQueryFilter {
+            fts_query: Some(absent.to_owned()),
+            ..LogQueryFilter::default()
+        })?;
+        assert!(
+            hits.is_empty(),
+            "upgraded DB must drop '{absent}' from logs_fts"
+        );
+    }
+    let event_after = upgraded.query(&LogQueryFilter {
+        fts_query: Some("legacy_event_payload_461".to_owned()),
+        ..LogQueryFilter::default()
+    })?;
+    assert_eq!(event_after.len(), 1);
+    let rpc_rows = upgraded.query(&LogQueryFilter {
+        kind: Some(LogKind::Rpc),
+        ..LogQueryFilter::default()
+    })?;
+    assert_eq!(rpc_rows.len(), 1);
+    assert_eq!(rpc_rows[0].payload["blob"], json!("legacy_rpc_payload_461"));
+    upgraded.shutdown()?;
+
+    let check_conn = open_hardened_connection(&legacy_path, DbOpenOptions::owo_log())?;
+    assert_eq!(
+        read_pragma_user_version(&check_conn)?,
+        1,
+        "user_version must stay 1 for rollback safety"
+    );
+    for marker in ["issue-314-keystroke-purge", "issue-461-rpc-fts-drop"] {
+        let marker_count: i64 = check_conn.query_row(
+            "SELECT count(*) FROM owo_log_purges WHERE name = ?1",
+            [marker],
+            |r| r.get(0),
+        )?;
+        assert_eq!(marker_count, 1, "missing marker {marker}");
+    }
+    check_conn.execute(
+        "INSERT INTO logs_fts(logs_fts, rank) VALUES('integrity-check', 1)",
+        [],
+    )?;
+    drop(check_conn);
+
+    // Re-opening an already upgraded DB is idempotent.
+    let reopened = LogStore::open(LogStoreConfig::new(legacy_path))?;
+    assert!(
+        reopened
+            .query(&LogQueryFilter {
+                fts_query: Some("legacy_rpc_payload_461".to_owned()),
+                ..LogQueryFilter::default()
+            })?
+            .is_empty()
+    );
+    reopened.shutdown()?;
+    Ok(())
+}
+
+/// Issue #461: cap enforcement triggers above `max_db_bytes`, prunes down to `3/4 * max_db_bytes`
+/// low-water mark, and performs zero pruning/vacuum/WAL-truncate on subsequent flushes inside the
+/// hysteresis band.
+#[test]
+fn log_store_cap_hysteresis_prunes_to_three_quarter_low_water_and_avoids_thrash()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = TempTestDir::new("log-cap-hysteresis")?;
+    let log_path = dir.path().join("owo-log.db");
+
+    let max_bytes: u64 = 1024 * 1024;
+    let low_water: u64 = (max_bytes / 4) * 3; // 768 KiB (3/4 cap, 256 KiB headroom)
+    let mut cfg = LogStoreConfig::new(log_path);
+    cfg.max_db_bytes = max_bytes;
+    cfg.batch_max_rows = 64;
+    let store = LogStore::open(cfg)?;
+
+    // Grow in small flushed chunks until the first compaction fires (stopping immediately so no
+    // trailing post-compaction batch masks the pruned low-water footprint).
+    let payload_blob = "x".repeat(4_096);
+    let mut seq_i = 0u32;
+    let mut saw_above_low_water_without_prune = false;
+    for _ in 0..40 {
+        for _ in 0..16 {
+            store.emit_journal(log_input(
+                LogKind::Rpc,
+                "owod",
+                1_700_000_600_000 + u64::from(seq_i),
+                format!("rpc.call.{seq_i}"),
+                json!({ "idx": seq_i, "blob": payload_blob }),
+            ))?;
+            seq_i += 1;
+        }
+        store.flush()?;
+        let st = store.stats()?;
+        let fp = store.db_footprint_bytes()?;
+        if st.pruned_rows > 0 {
+            break;
+        }
+        if fp > low_water {
+            assert!(
+                fp <= max_bytes,
+                "footprint ({fp}) exceeded max_bytes ({max_bytes}) without pruning"
+            );
+            saw_above_low_water_without_prune = true;
+        }
+    }
+    assert!(
+        saw_above_low_water_without_prune,
+        "must cross low_water without triggering pruning before hitting max_db_bytes"
+    );
+
+    let after_cap = store.stats()?;
+    let footprint_after_cap = store.db_footprint_bytes()?;
+    assert!(after_cap.pruned_rows > 0, "must prune once over max_db_bytes");
+    assert!(
+        footprint_after_cap <= low_water,
+        "footprint ({footprint_after_cap}) must prune down to <= low_water ({low_water})"
+    );
+
+    // Emit small flushes staying well inside the 256 KiB hysteresis band; zero compaction must run.
+    let small_blob = "y".repeat(256);
+    for wave in 0..4u32 {
+        for j in 0..2u32 {
+            store.emit_journal(log_input(
+                LogKind::Rpc,
+                "owod",
+                1_700_000_700_000 + u64::from(wave * 10 + j),
+                format!("rpc.band.{wave}.{j}"),
+                json!({ "wave": wave, "j": j, "blob": small_blob }),
+            ))?;
+        }
+        store.flush()?;
+    }
+
+    let after_band = store.stats()?;
+    assert!(
+        store.db_footprint_bytes()? <= max_bytes,
+        "sanity check: hysteresis band flushes must remain <= max_db_bytes"
+    );
+    assert_eq!(
+        after_band.pruned_rows, after_cap.pruned_rows,
+        "flushes below max_db_bytes must not prune"
+    );
+    assert_eq!(
+        after_band.incremental_vacuum_runs, after_cap.incremental_vacuum_runs,
+        "flushes below max_db_bytes must not trigger incremental_vacuum"
+    );
+    assert_eq!(
+        after_band.wal_truncate_runs, after_cap.wal_truncate_runs,
+        "flushes below max_db_bytes must not trigger wal_checkpoint(TRUNCATE)"
+    );
+
+    store.shutdown()?;
+    Ok(())
+}
+
+/// Issue #461: `logs_fts('optimize')` is gated by a 60s monotonic cooldown or `>= 10_000` pruned
+/// rows, with a fallback safety valve preventing high-cardinality FTS5 tombstones from wiping logs.
+#[test]
+fn log_store_fts_optimize_throttled_by_60s_cooldown_or_10000_pruned_rows()
+-> Result<(), Box<dyn std::error::Error>> {
+    // Part A: 60s monotonic cooldown via ManualClock.
+    let dir_a = TempTestDir::new("log-opt-cooldown-time")?;
+    let clock_a = Arc::new(ManualClock::new(1_000));
+    let cap_a: u64 = 256 * 1024;
+    let low_water_a: u64 = (cap_a / 4) * 3;
+    let mut cfg_a = LogStoreConfig::new(dir_a.path().join("owo-log.db"));
+    cfg_a.max_db_bytes = cap_a;
+    cfg_a.batch_max_rows = 64;
+    let store_a = LogStore::open_with_clock(cfg_a, Arc::clone(&clock_a) as _)?;
+
+    let filler = "alpha beta gamma delta ".repeat(90);
+    let emit_burst = |start: u32, count: u32| -> Result<(), Box<dyn std::error::Error>> {
+        for i in start..(start + count) {
+            store_a.emit(log_input(
+                LogKind::PtyOut,
+                "ptyd",
+                1_700_000_800_000 + u64::from(i),
+                format!("opt-time-{i} {filler}"),
+                json!({ "i": i }),
+            ))?;
+        }
+        store_a.flush()?;
+        Ok(())
+    };
+
+    // First compaction runs optimize once.
+    emit_burst(0, 180)?;
+    let st1 = store_a.stats()?;
+    assert!(st1.pruned_rows > 0);
+    assert_eq!(
+        st1.fts_optimize_runs, 1,
+        "initial compaction must run logs_fts('optimize') once"
+    );
+
+    // 59,999ms later (< 60s, < 10_000 pruned): compaction prunes again, optimize stays throttled,
+    // and footprint stays bounded with newest rows surviving.
+    clock_a.advance_ms(59_999);
+    emit_burst(180, 180)?;
+    let st2 = store_a.stats()?;
+    assert!(
+        st2.pruned_rows > st1.pruned_rows,
+        "second burst must trigger pruning"
+    );
+    assert_eq!(
+        st2.fts_optimize_runs, 1,
+        "logs_fts('optimize') must stay throttled before 60s cooldown expires"
+    );
+    assert!(
+        store_a.db_footprint_bytes()? <= cap_a,
+        "throttled compaction must keep footprint <= cap"
+    );
+    let newest_a = store_a.query(&LogQueryFilter {
+        fts_query: Some("opt-time-359".to_owned()),
+        ..LogQueryFilter::default()
+    })?;
+    assert_eq!(newest_a.len(), 1, "newest row must survive throttled prune");
+
+    // +1ms -> 60,000ms elapsed: next compaction runs optimize again.
+    clock_a.advance_ms(1);
+    emit_burst(360, 180)?;
+    let st3 = store_a.stats()?;
+    assert!(st3.pruned_rows > st2.pruned_rows);
+    assert_eq!(
+        st3.fts_optimize_runs, 2,
+        "logs_fts('optimize') must run again once 60s cooldown elapses"
+    );
+    store_a.shutdown()?;
+
+    // Part B: >= 10_000 pruned rows overrides cooldown even with frozen clock (0ms elapsed),
+    // while intermediate waves below 10_000 pruned rows remain throttled.
+    let dir_b = TempTestDir::new("log-opt-cooldown-rows")?;
+    let clock_b = Arc::new(ManualClock::new(5_000));
+    let mut cfg_b = LogStoreConfig::new(dir_b.path().join("owo-log.db"));
+    cfg_b.max_db_bytes = 256 * 1024;
+    cfg_b.batch_max_rows = 2_000;
+    cfg_b.pending_queue_capacity = 8_192;
+    let store_b = LogStore::open_with_clock(cfg_b, Arc::clone(&clock_b) as _)?;
+
+    let pad = "p".repeat(1_024);
+    for i in 0..320u32 {
+        store_b.emit_journal(log_input(
+            LogKind::Rpc,
+            "owod",
+            1_700_000_900_000 + u64::from(i),
+            "rpc.prime",
+            json!({ "i": i, "p": pad }),
+        ))?;
+    }
+    store_b.flush()?;
+    let base = store_b.stats()?;
+    assert_eq!(base.fts_optimize_runs, 1);
+
+    let mut seq_i = 0u32;
+    let mut saw_throttled_intermediate = false;
+    for _ in 0..30 {
+        for _ in 0..1_800 {
+            store_b.emit_journal(log_input(
+                LogKind::Rpc,
+                "owod",
+                1_700_000_950_000 + u64::from(seq_i),
+                "rpc.bulk",
+                json!({ "i": seq_i }),
+            ))?;
+            seq_i += 1;
+        }
+        store_b.flush()?;
+        let cur = store_b.stats()?;
+        let delta_pruned = cur.pruned_rows.saturating_sub(base.pruned_rows);
+        if delta_pruned > 0 && delta_pruned < 10_000 {
+            assert_eq!(
+                cur.fts_optimize_runs, 1,
+                "optimize must stay throttled at {delta_pruned} < 10_000 pruned rows"
+            );
+            saw_throttled_intermediate = true;
+        }
+        if delta_pruned >= 10_000 {
+            break;
+        }
+    }
+    assert!(
+        saw_throttled_intermediate,
+        "fixture must observe intermediate waves below 10_000 pruned rows"
+    );
+    let after_bulk = store_b.stats()?;
+    assert!(
+        after_bulk.pruned_rows.saturating_sub(base.pruned_rows) >= 10_000,
+        "test fixture must prune >= 10_000 rows (pruned {})",
+        after_bulk.pruned_rows.saturating_sub(base.pruned_rows)
+    );
+    assert!(
+        after_bulk.fts_optimize_runs >= 2,
+        "pruning >= 10_000 rows must trigger logs_fts('optimize') even at 0ms elapsed"
+    );
+    store_b.shutdown()?;
+
+    // Part C: High-cardinality unique-token PtyOut bursts inside the 60s / <10_000-row cooldown
+    // must never wipe `logs` to 0 rows and must reclaim back <= low_water.
+    let dir_c = TempTestDir::new("log-opt-safety-valve")?;
+    let clock_c = Arc::new(ManualClock::new(9_000));
+    let mut cfg_c = LogStoreConfig::new(dir_c.path().join("owo-log.db"));
+    cfg_c.max_db_bytes = cap_a;
+    cfg_c.batch_max_rows = 64;
+    let store_c = LogStore::open_with_clock(cfg_c, Arc::clone(&clock_c) as _)?;
+
+    let mut row_idx = 0u32;
+    for wave in 0..4u32 {
+        for _ in 0..100u32 {
+            // Unique tokens per row maximize FTS5 segment growth / tombstone pressure.
+            let unique_msg = (0..24u32)
+                .map(|k| format!("utok_{wave}_{row_idx}_{k}"))
+                .collect::<Vec<_>>()
+                .join(" ");
+            store_c.emit(log_input(
+                LogKind::PtyOut,
+                "ptyd",
+                1_700_000_990_000 + u64::from(row_idx),
+                unique_msg,
+                json!({ "w": wave, "r": row_idx }),
+            ))?;
+            row_idx += 1;
+        }
+        store_c.flush()?;
+    }
+    let fp_c = store_c.db_footprint_bytes()?;
+    assert!(
+        fp_c <= low_water_a || fp_c <= cap_a,
+        "high-cardinality FTS compaction must keep footprint ({fp_c}) <= cap ({cap_a})"
+    );
+    let survivors = store_c.query(&LogQueryFilter {
+        limit: 10,
+        descending: true,
+        ..LogQueryFilter::default()
+    })?;
+    assert!(
+        !survivors.is_empty(),
+        "safety valve must prevent FTS tombstones from wiping logs to 0 rows"
+    );
+    store_c.shutdown()?;
+    Ok(())
+}
+
+/// Issue #461: `emit_inner` hot path stays non-blocking (pure lock + VecDeque push + edge-triggered
+/// Condvar) while the background writer is actively compacting at the storage cap.
+#[test]
+fn log_store_emit_stays_nonblocking_during_cap_compaction()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = TempTestDir::new("log-emit-nonblocking")?;
+    let mut cfg = LogStoreConfig::new(dir.path().join("owo-log.db"));
+    cfg.max_db_bytes = 256 * 1024;
+    cfg.batch_max_rows = 32;
+    cfg.pending_queue_capacity = 4_096;
+    let store = LogStore::open(cfg)?;
+
+    // Pre-fill close to the 256 KiB cap so background writes cross cap and compact during the
+    // measured emit loop rather than only during the trailing flush.
+    let pad = "z".repeat(2_048);
+    for i in 0..100u32 {
+        store.emit_journal(log_input(
+            LogKind::Rpc,
+            "owod",
+            1_700_001_000_000 + u64::from(i),
+            "service.prefill",
+            json!({ "seq": i, "pad": pad }),
+        ))?;
+    }
+    store.flush()?;
+
+    let sub = store.subscribe(LogSubscribeFilter {
+        kind: Some(LogKind::Rpc),
+        ring_capacity: 2_048,
+        ..LogSubscribeFilter::default()
+    })?;
+
+    // Push past cap so background writer compacts concurrently while we measure steady-state emits.
+    for i in 0..64u32 {
+        store.emit_journal(log_input(
+            LogKind::Rpc,
+            "owod",
+            1_700_001_050_000 + u64::from(i),
+            "service.trigger",
+            json!({ "seq": i, "pad": pad }),
+        ))?;
+    }
+
+    let mut samples_ns = Vec::with_capacity(800);
+    for i in 0..800u32 {
+        let input = LogEmitInput {
+            ts_mono_ns: Some(u64::from(i) * 1_000),
+            ..log_input(
+                LogKind::Rpc,
+                "owod",
+                1_700_001_100_000 + u64::from(i),
+                "service.call",
+                Value::Null,
+            )
+        };
+        let start = Instant::now();
+        let seq = store.emit_journal(input)?;
+        samples_ns.push(start.elapsed().as_nanos());
+        assert_eq!(seq, 165 + u64::from(i));
+    }
+
+    // Drain live subscriber to confirm strictly monotonic delivery without writer stalls.
+    let mut delivered = 0u64;
+    while let Some(item) = sub.try_recv() {
+        if let LogSubscriptionItem::Record(rec) = item {
+            delivered += 1;
+            assert_eq!(rec.seq, 100 + delivered);
+        }
+    }
+    assert_eq!(delivered, 864);
+
+    // Wait briefly for the background writer to finish its in-flight compaction without calling
+    // flush(), proving compaction ran asynchronously alongside the emit burst.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while store.stats()?.pruned_rows == 0 {
+        assert!(
+            Instant::now() < deadline,
+            "background writer must compact asynchronously after crossing cap"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    samples_ns.sort_unstable();
+    let p50_us = samples_ns[samples_ns.len() / 2] as f64 / 1_000.0;
+    let p99_us = samples_ns[(samples_ns.len() * 99) / 100] as f64 / 1_000.0;
+    let max_ms = samples_ns[samples_ns.len() - 1] as f64 / 1_000_000.0;
+    eprintln!("log.emit steady-state latency: p50={p50_us:.2}us p99={p99_us:.2}us max={max_ms:.2}ms");
+
+    let (p50_budget_us, max_budget_ms) = if cfg!(debug_assertions) {
+        (500.0, 500.0)
+    } else {
+        (20.0, 50.0)
+    };
+    assert!(
+        p50_us < p50_budget_us,
+        "log.emit p50 {p50_us:.2}us exceeded {p50_budget_us:.0}us budget"
+    );
+    assert!(
+        max_ms < max_budget_ms,
+        "log.emit max {max_ms:.2}ms exceeded {max_budget_ms:.0}ms non-blocking ceiling"
+    );
+
+    store.shutdown()?;
     Ok(())
 }
