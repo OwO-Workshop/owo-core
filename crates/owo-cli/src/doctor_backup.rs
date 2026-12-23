@@ -71,7 +71,7 @@ const OWO_APP_LAUNCH_ENV: &str = "OWO_APP_LAUNCH";
 static SHIM_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// First-party `owo-core` service IDs expected to share the same release version and `build_commit`.
-/// Companion repos (`speak`, `macros`, `harness`) and third-party plugins version independently.
+/// Companion repos (`speak`, `macros`, `harness`, `frame`) and third-party plugins version independently.
 const CORE_ALIGNMENT_SERVICE_IDS: &[&str] =
     &["ptyd", "auth", "buddy", "hw", "stats", "mux", "updater"];
 
@@ -89,6 +89,7 @@ const KNOWN_OWO_PROCESS_NAMES: &[&str] = &[
     "owo-speak",
     "owo-speakd",
     "owo-macrosd",
+    "owo-frame",
 ];
 
 /// Maximum `archive_rel_path` length (`"dbs/"` + `service_id` (<=32) + `"/"` + `rel_path` (<=256)).
@@ -3083,7 +3084,7 @@ fn check_processes_and_version_alignment(
                     .get("service_id")
                     .and_then(Value::as_str)
                     .unwrap_or("unknown");
-                // Only align core workspace services; companion repos (`speak`, `macros`, `harness`)
+                // Only align core workspace services; companion repos (`speak`, `macros`, `harness`, `frame`)
                 // and third-party plugins carry independent repo versions and commits.
                 if !CORE_ALIGNMENT_SERVICE_IDS.contains(&sid) {
                     continue;

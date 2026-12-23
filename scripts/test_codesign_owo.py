@@ -51,6 +51,8 @@ ALL_CANONICAL_TARGETS = [
     ("owo-macrosd", "dev.owo.macrosd"),
     ("OwO Speak.app", "dev.owo-workshop.owo-speak"),
     ("owo-speak", "dev.owo-workshop.owo-speak"),
+    ("OwO Frame.app", "dev.owo.frame"),
+    ("owo-frame", "dev.owo.frame"),
 ]
 
 

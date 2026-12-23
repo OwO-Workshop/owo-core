@@ -1447,6 +1447,7 @@ pub fn product_key_for_service(service_id: &str) -> &'static str {
         "speak" => "speak",
         "macros" => "macros",
         "harness" => "harness",
+        "frame" => "frame",
         _ => "core",
     }
 }
@@ -1471,7 +1472,11 @@ pub fn parse_permissions_state_entry(
     service_id: &str,
     payload: &Map<String, Value>,
 ) -> Vec<PermissionHealthRow> {
-    let Some(perms) = payload.get("permissions").and_then(Value::as_array) else {
+    let Some(perms) = payload
+        .get("items")
+        .and_then(Value::as_array)
+        .or_else(|| payload.get("permissions").and_then(Value::as_array))
+    else {
         return Vec::new();
     };
     let mut rows = Vec::with_capacity(perms.len());
@@ -3715,5 +3720,83 @@ mod daemon_health_tests {
         assert_eq!(tickets[0].id, "#427");
         assert_eq!(tickets[0].status, "in_progress");
         assert_eq!(tickets[0].repo, "OwO-Workshop/owo-core-v2");
+    }
+
+    #[test]
+    fn parse_permissions_reads_items_with_legacy_fallback_and_frame_product_key() {
+        let items_payload: Map<String, Value> = match serde_json::json!({
+            "schema_version": 1,
+            "service_id": "frame",
+            "gui_capable": true,
+            "items": [
+                {
+                    "id": "accessibility",
+                    "label": "Accessibility",
+                    "required": true,
+                    "status": "denied",
+                    "requires_restart": false
+                },
+                {
+                    "id": "screen_recording",
+                    "label": "Screen Recording",
+                    "required": true,
+                    "status": "granted",
+                    "requires_restart": true
+                },
+                {
+                    "id": "optional_probe",
+                    "label": "Optional Probe",
+                    "required": false,
+                    "status": "not_determined",
+                    "requires_restart": false
+                },
+                {
+                    "id": "ready_perm",
+                    "label": "Ready",
+                    "required": true,
+                    "status": "granted",
+                    "requires_restart": false
+                }
+            ]
+        }) {
+            Value::Object(m) => m,
+            _ => Map::new(),
+        };
+
+        let rows = parse_permissions_state_entry("frame", &items_payload);
+        assert_eq!(rows.len(), 4);
+        assert_eq!(rows[0].service_id, "frame");
+        assert_eq!(rows[0].id, "accessibility");
+        assert!(rows[0].needs_action());
+        assert_eq!(rows[1].id, "screen_recording");
+        assert!(rows[1].requires_restart);
+        assert!(rows[1].needs_action());
+        assert_eq!(rows[2].id, "optional_probe");
+        assert!(!rows[2].needs_action());
+        assert_eq!(rows[3].id, "ready_perm");
+        assert!(!rows[3].needs_action());
+
+        // Legacy "permissions" key still parses when "items" is absent.
+        let legacy_payload: Map<String, Value> = match serde_json::json!({
+            "permissions": [
+                {
+                    "id": "input_monitoring",
+                    "label": "Input Monitoring",
+                    "required": true,
+                    "status": "denied",
+                    "requires_restart": false
+                }
+            ]
+        }) {
+            Value::Object(m) => m,
+            _ => Map::new(),
+        };
+        let legacy_rows = parse_permissions_state_entry("hw", &legacy_payload);
+        assert_eq!(legacy_rows.len(), 1);
+        assert_eq!(legacy_rows[0].id, "input_monitoring");
+        assert!(legacy_rows[0].needs_action());
+
+        // "frame" maps to its own independent commit key, never "core".
+        assert_eq!(product_key_for_service("frame"), "frame");
     }
 }

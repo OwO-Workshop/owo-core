@@ -513,7 +513,11 @@ pub fn summarize_fleet_health(
             }
         }
         if key == "permissions" || key.ends_with(":permissions") {
-            if let Some(perms) = payload.get("permissions").and_then(Value::as_array) {
+            let perms = payload
+                .get("items")
+                .and_then(Value::as_array)
+                .or_else(|| payload.get("permissions").and_then(Value::as_array));
+            if let Some(perms) = perms {
                 for perm in perms {
                     let Some(pobj) = perm.as_object() else {
                         continue;
@@ -565,6 +569,7 @@ pub fn summarize_fleet_health(
                     "speak" => "speak",
                     "macros" => "macros",
                     "harness" => "harness",
+                    "frame" => "frame",
                     _ => "core",
                 };
                 if let (Some(running), Some(expected)) =

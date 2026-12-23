@@ -75,7 +75,13 @@ pub const OWO_APP_LAUNCH_ENV: &str = "OWO_APP_LAUNCH";
 
 /// GUI app binaries that MUST live exclusively inside `/Applications/OwO *.app/Contents/MacOS/`
 /// and MUST NOT be hardlinked or copied into `releases/<id>/libexec/`.
-pub const GUI_APP_BINARIES: &[&str] = &["owo-mux", "owo-buddy-app", "owo-speak", "owo-macrosd"];
+pub const GUI_APP_BINARIES: &[&str] = &[
+    "owo-mux",
+    "owo-buddy-app",
+    "owo-speak",
+    "owo-macrosd",
+    "owo-frame",
+];
 
 /// Canonical OwO macOS `.app` bundle names managed by One Canonical Version.
 pub const MANAGED_APP_BUNDLES: &[&str] = &[
@@ -83,6 +89,7 @@ pub const MANAGED_APP_BUNDLES: &[&str] = &[
     "OwO Buddy.app",
     "OwO Speak.app",
     "OwO Macros.app",
+    "OwO Frame.app",
 ];
 
 const FLOCK_LOCK_EX: i32 = 0x02;
@@ -3009,7 +3016,7 @@ fn materialize_canonical_release(
     }
 
     // 2. Canonical daemons & updater helpers -> `libexec/<daemon>` (STRICTLY omitting GUI app
-    //    binaries `owo-mux`, `owo-buddy-app`, `owo-speak`, `owo-macrosd` and root-level dupes).
+    //    binaries `owo-mux`, `owo-buddy-app`, `owo-speak`, `owo-macrosd`, `owo-frame` and root-level dupes).
     let mut libexec_dirs: Vec<PathBuf> = Vec::new();
     let direct_libexec = src_root.join("libexec");
     if check_source_subdir(&direct_libexec, from_homebrew)? {
