@@ -31,6 +31,10 @@ use crate::model::{
     HandoffStatus, ProfileRecord, ProfileStatus, SessionRecord, SwitchTier, TunnelRecord,
     TunnelState,
 };
+use crate::permissions::{
+    validate_bundle_id, validate_dr_fingerprint, validate_permission_id, HostPermissionRecord,
+    PermReportEntry, TccStatus, CODE_SIGNING_PERMISSION_ID,
+};
 use crate::secret_guard::{reject_raw_credentials, validate_keychain_uri};
 
 /// Canonical database filename under `~/.owo/products/authd/`.
@@ -40,7 +44,7 @@ pub const AUTHD_DB_FILENAME: &str = "authd.db";
 pub const DB_VERSIONS_FILENAME: &str = "db-versions.json";
 
 /// Current `PRAGMA user_version` schema version for `authd.db`.
-pub const AUTHD_DB_SCHEMA_VERSION: u32 = 1;
+pub const AUTHD_DB_SCHEMA_VERSION: u32 = 2;
 
 /// SQLite 3 file header magic bytes (`[0..16]`).
 pub const SQLITE_MAGIC: &[u8; 16] = b"SQLite format 3\0";
@@ -89,11 +93,12 @@ pub struct DbVersionRecord {
     pub extra: Map<String, Value>,
 }
 
-/// Genesis (`v1`) metadata-only schema for `authd.db` (zero raw credential columns).
-const AUTHD_DB_MIGRATIONS: [Migration; 1] = [Migration {
-    version: AUTHD_DB_SCHEMA_VERSION,
-    name: "genesis_auth_metadata",
-    sql: r#"
+/// Forward-only metadata-only migrations for `authd.db` (zero raw credential columns).
+const AUTHD_DB_MIGRATIONS: [Migration; 2] = [
+    Migration {
+        version: 1,
+        name: "genesis_auth_metadata",
+        sql: r#"
 CREATE TABLE IF NOT EXISTS auth_profiles (
     host_id TEXT NOT NULL,
     provider TEXT NOT NULL,
@@ -153,7 +158,27 @@ CREATE TABLE IF NOT EXISTS auth_tunnel_states (
     PRIMARY KEY (host_id, provider)
 );
 "#,
-}];
+    },
+    Migration {
+        version: AUTHD_DB_SCHEMA_VERSION,
+        name: "host_permissions_registry",
+        sql: r#"
+CREATE TABLE IF NOT EXISTS host_permissions (
+    host_id TEXT NOT NULL,
+    bundle_id TEXT NOT NULL,
+    permission TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'unknown',
+    dr_stable INTEGER NOT NULL DEFAULT 0 CHECK (dr_stable IN (0, 1)),
+    dr_fingerprint TEXT,
+    updated_at_unix_ms INTEGER NOT NULL,
+    PRIMARY KEY (host_id, bundle_id, permission)
+);
+
+CREATE INDEX IF NOT EXISTS idx_host_permissions_host
+    ON host_permissions(host_id);
+"#,
+    },
+];
 
 /// Returns the canonical forward-only migration table for `authd.db`.
 #[must_use]
@@ -1735,6 +1760,256 @@ impl AuthStore {
         }
         Ok(out)
     }
+
+    /// Atomically upserts one or more TCC permission self-reports for `(host_id, bundle_id)`,
+    /// preserving any previously audited `(dr_stable, dr_fingerprint)` for that bundle.
+    pub fn upsert_host_permissions_batch(
+        &mut self,
+        host_id: &str,
+        bundle_id: &str,
+        entries: &[PermReportEntry],
+    ) -> Result<Vec<HostPermissionRecord>, AuthError> {
+        let host = validate_concrete_host_id(Some(host_id))?;
+        validate_bundle_id(bundle_id)?;
+        if entries.is_empty() {
+            return Err(AuthError::InvalidParams(
+                "permission report batch must not be empty".to_owned(),
+            ));
+        }
+        for entry in entries {
+            let _ = validate_permission_id(&entry.permission, false)?;
+        }
+
+        let now = now_unix_ms();
+        let now_i64 = i64::try_from(now).unwrap_or(i64::MAX);
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|err| AuthError::sqlite("begin upsert_host_permissions_batch", err))?;
+
+        let existing_dr: Option<(i64, Option<String>)> = tx
+            .query_row(
+                r#"
+                SELECT dr_stable, dr_fingerprint
+                FROM host_permissions
+                WHERE host_id = ?1 AND bundle_id = ?2
+                ORDER BY CASE WHEN permission = ?3 THEN 0 ELSE 1 END, updated_at_unix_ms DESC
+                LIMIT 1
+                "#,
+                params![host, bundle_id, CODE_SIGNING_PERMISSION_ID],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(|err| AuthError::sqlite("lookup existing bundle DR state", err))?;
+
+        let (dr_stable_i64, dr_fingerprint) = existing_dr.unwrap_or((0, None));
+        let mut updated = Vec::with_capacity(entries.len());
+
+        for entry in entries {
+            let rec = tx
+                .query_row(
+                    r#"
+                    INSERT INTO host_permissions (
+                        host_id, bundle_id, permission, status, dr_stable, dr_fingerprint, updated_at_unix_ms
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                    ON CONFLICT(host_id, bundle_id, permission) DO UPDATE SET
+                        status = excluded.status,
+                        updated_at_unix_ms = excluded.updated_at_unix_ms
+                    RETURNING host_id, bundle_id, permission, status, dr_stable, dr_fingerprint, updated_at_unix_ms
+                    "#,
+                    params![
+                        host,
+                        bundle_id,
+                        entry.permission,
+                        entry.status.as_str(),
+                        dr_stable_i64,
+                        dr_fingerprint,
+                        now_i64,
+                    ],
+                    row_to_host_permission,
+                )
+                .map_err(|err| AuthError::sqlite("upsert host_permissions", err))??;
+            updated.push(rec);
+        }
+
+        tx.commit()
+            .map_err(|err| AuthError::sqlite("commit upsert_host_permissions_batch", err))?;
+        Ok(updated)
+    }
+
+    /// Persists a single bundle DR stability audit result into `host_permissions`.
+    pub fn apply_bundle_dr_audit(
+        &mut self,
+        host_id: &str,
+        bundle_id: &str,
+        dr_stable: bool,
+        dr_fingerprint: &str,
+    ) -> Result<Vec<HostPermissionRecord>, AuthError> {
+        self.apply_bundle_dr_audits_batch(host_id, &[(bundle_id, dr_stable, dr_fingerprint)])
+    }
+
+    /// Atomically persists one or more bundle DR audit verdicts in a single SQLite transaction,
+    /// upserting each bundle's `code_signing` row and propagating `(dr_stable, dr_fingerprint)`
+    /// to all existing TCC rows for that bundle without altering their reported TCC `status`.
+    pub fn apply_bundle_dr_audits_batch(
+        &mut self,
+        host_id: &str,
+        audits: &[(&str, bool, &str)],
+    ) -> Result<Vec<HostPermissionRecord>, AuthError> {
+        let host = validate_concrete_host_id(Some(host_id))?;
+        for &(bundle_id, _, dr_fingerprint) in audits {
+            validate_bundle_id(bundle_id)?;
+            validate_dr_fingerprint(dr_fingerprint)?;
+        }
+        if audits.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let now = now_unix_ms();
+        let now_i64 = i64::try_from(now).unwrap_or(i64::MAX);
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|err| AuthError::sqlite("begin apply_bundle_dr_audits_batch", err))?;
+
+        let mut bundle_ids = Vec::with_capacity(audits.len());
+        for &(bundle_id, dr_stable, dr_fingerprint) in audits {
+            let dr_stable_i64 = i64::from(dr_stable);
+            let signing_status = if dr_stable {
+                TccStatus::Granted
+            } else {
+                TccStatus::Denied
+            };
+
+            tx.execute(
+                r#"
+                INSERT INTO host_permissions (
+                    host_id, bundle_id, permission, status, dr_stable, dr_fingerprint, updated_at_unix_ms
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                ON CONFLICT(host_id, bundle_id, permission) DO UPDATE SET
+                    status = excluded.status,
+                    dr_stable = excluded.dr_stable,
+                    dr_fingerprint = excluded.dr_fingerprint,
+                    updated_at_unix_ms = excluded.updated_at_unix_ms
+                "#,
+                params![
+                    host,
+                    bundle_id,
+                    CODE_SIGNING_PERMISSION_ID,
+                    signing_status.as_str(),
+                    dr_stable_i64,
+                    dr_fingerprint,
+                    now_i64,
+                ],
+            )
+            .map_err(|err| AuthError::sqlite("upsert code_signing host_permission", err))?;
+
+            tx.execute(
+                r#"
+                UPDATE host_permissions
+                SET dr_stable = ?1, dr_fingerprint = ?2, updated_at_unix_ms = ?3
+                WHERE host_id = ?4 AND bundle_id = ?5 AND permission != ?6
+                "#,
+                params![
+                    dr_stable_i64,
+                    dr_fingerprint,
+                    now_i64,
+                    host,
+                    bundle_id,
+                    CODE_SIGNING_PERMISSION_ID,
+                ],
+            )
+            .map_err(|err| AuthError::sqlite("propagate bundle DR audit to TCC rows", err))?;
+
+            bundle_ids.push(bundle_id);
+        }
+
+        let mut out = Vec::new();
+        {
+            let mut stmt = tx
+                .prepare(
+                    r#"
+                    SELECT host_id, bundle_id, permission, status, dr_stable, dr_fingerprint, updated_at_unix_ms
+                    FROM host_permissions
+                    WHERE host_id = ?1 AND bundle_id = ?2
+                    ORDER BY permission ASC
+                    "#,
+                )
+                .map_err(|err| AuthError::sqlite("prepare read audited host_permissions", err))?;
+            for bundle_id in bundle_ids {
+                let rows = stmt
+                    .query_map(params![host, bundle_id], row_to_host_permission)
+                    .map_err(|err| AuthError::sqlite("query audited host_permissions", err))?;
+                for row in rows {
+                    out.push(
+                        row.map_err(|err| AuthError::sqlite("read host_permission row", err))??,
+                    );
+                }
+            }
+        }
+
+        tx.commit()
+            .map_err(|err| AuthError::sqlite("commit apply_bundle_dr_audits_batch", err))?;
+        Ok(out)
+    }
+
+    /// Lists persisted `host_permissions` rows scoped by `host_id` (`"all"` returns all hosts)
+    /// and optional `bundle_id` filter.
+    pub fn list_host_permissions(
+        &self,
+        host_id: &str,
+        bundle_id: Option<&str>,
+    ) -> Result<Vec<HostPermissionRecord>, AuthError> {
+        let host = validate_query_host_id(Some(host_id))?;
+        if let Some(bid) = bundle_id {
+            validate_bundle_id(bid)?;
+        }
+        let mut stmt = self
+            .conn
+            .prepare(
+                r#"
+                SELECT host_id, bundle_id, permission, status, dr_stable, dr_fingerprint, updated_at_unix_ms
+                FROM host_permissions
+                WHERE (?1 = 'all' OR host_id = ?1)
+                  AND (?2 IS NULL OR bundle_id = ?2)
+                ORDER BY host_id ASC, bundle_id ASC, permission ASC
+                "#,
+            )
+            .map_err(|err| AuthError::sqlite("prepare list_host_permissions", err))?;
+        let rows = stmt
+            .query_map(params![host, bundle_id], row_to_host_permission)
+            .map_err(|err| AuthError::sqlite("query list_host_permissions", err))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(|err| AuthError::sqlite("read host_permission row", err))??);
+        }
+        Ok(out)
+    }
+
+    /// Retrieves a single `host_permissions` row for `(host_id, bundle_id, permission)`.
+    pub fn get_host_permission(
+        &self,
+        host_id: &str,
+        bundle_id: &str,
+        permission: &str,
+    ) -> Result<Option<HostPermissionRecord>, AuthError> {
+        let host = validate_concrete_host_id(Some(host_id))?;
+        validate_bundle_id(bundle_id)?;
+        let _ = validate_permission_id(permission, true)?;
+        self.conn
+            .query_row(
+                r#"
+                SELECT host_id, bundle_id, permission, status, dr_stable, dr_fingerprint, updated_at_unix_ms
+                FROM host_permissions
+                WHERE host_id = ?1 AND bundle_id = ?2 AND permission = ?3
+                "#,
+                params![host, bundle_id, permission],
+                row_to_host_permission,
+            )
+            .optional()
+            .map_err(|err| AuthError::sqlite("query get_host_permission", err))?
+            .transpose()
+    }
 }
 
 fn validate_metadata_text(field: &str, text: &str, max_len: usize) -> Result<(), AuthError> {
@@ -2064,6 +2339,33 @@ fn row_to_tunnel(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<TunnelRecor
             target_profile,
             switch_id,
             reason,
+            updated_at_unix_ms,
+        })
+    })())
+}
+
+fn row_to_host_permission(
+    row: &rusqlite::Row<'_>,
+) -> rusqlite::Result<Result<HostPermissionRecord, AuthError>> {
+    let host_id: String = row.get(0)?;
+    let bundle_id: String = row.get(1)?;
+    let permission: String = row.get(2)?;
+    let status_s: String = row.get(3)?;
+    let dr_stable_i: i64 = row.get(4)?;
+    let dr_fingerprint: Option<String> = row.get(5)?;
+    let updated_i: i64 = row.get(6)?;
+
+    Ok((|| {
+        let status = TccStatus::from_str(&status_s)?;
+        let updated_at_unix_ms = u64::try_from(updated_i)
+            .map_err(|_| AuthError::InvalidParams("negative updated_at_unix_ms".to_owned()))?;
+        Ok(HostPermissionRecord {
+            host_id,
+            bundle_id,
+            permission,
+            status,
+            dr_stable: dr_stable_i != 0,
+            dr_fingerprint,
             updated_at_unix_ms,
         })
     })())

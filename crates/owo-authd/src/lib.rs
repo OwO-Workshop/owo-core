@@ -7,6 +7,7 @@ pub mod error;
 pub mod handoff;
 pub mod keychain;
 pub mod model;
+pub mod permissions;
 pub mod probe;
 pub mod secret_guard;
 pub mod service;
@@ -29,6 +30,13 @@ pub use model::{
     AuthConfig, AuthProvider, HandoffRecord, HandoffStatus, ProfileRecord, ProfileStatus,
     SessionRecord, SwitchResult, SwitchStatus, SwitchTier, TunnelRecord, TunnelState,
     ALL_PROVIDERS, AUTH_SERVICE_ID,
+};
+pub use permissions::{
+    evaluate_dr_stability, BundleAuditEntry, BundleAuditor, BundleSigningInspection,
+    HostPermissionItem, HostPermissionRecord, MacOsSecurityAuditor, PermAuditRequest,
+    PermAuditResult, PermGuideRequest, PermGuideResult, PermListRequest, PermListResult,
+    PermReportEntry, PermReportRequest, PermReportResult, TccStatus, CODE_SIGNING_PERMISSION_ID,
+    STATE_KEY_PERMISSIONS_LOCAL,
 };
 pub use secret_guard::{is_safe_keychain_segment, reject_raw_credentials, validate_keychain_uri};
 pub use service::{

@@ -36,6 +36,8 @@ use serde_json::{json, Value};
 
 #[path = "control_parity/artifacts.rs"]
 mod artifacts;
+#[path = "control_parity/auth_permissions.rs"]
+mod auth_permissions;
 #[path = "control_parity/buddy_care.rs"]
 mod buddy_care;
 #[path = "control_parity/hw_permissions.rs"]
@@ -367,6 +369,10 @@ const CASES: &[Case] = &[
     ("auth.workspace_status", workspace::status),
     ("auth.workspace_refresh", workspace::refresh),
     ("auth.probe_report", probe_report::replay),
+    ("auth.perm_list", auth_permissions::perm_list),
+    ("auth.perm_report", auth_permissions::perm_report),
+    ("auth.perm_audit", auth_permissions::perm_audit),
+    ("auth.perm_guide", auth_permissions::perm_guide),
     ("ptyd.preset", presets::catalog),
     ("ptyd.helper", helper::replay),
     ("ptyd.session_create", presets::launch),
@@ -636,4 +642,13 @@ fn git_workspace_auto_primes_once_and_wakes_host() -> Result {
 #[test]
 fn artifact_list_retries_after_ptyd_reconnect() -> Result {
     artifacts::artifact_list_retries_after_ptyd_reconnect()
+}
+
+#[test]
+fn auth_permissions_tier5_parity() -> Result {
+    auth_permissions::perm_list()?;
+    auth_permissions::perm_report()?;
+    auth_permissions::perm_audit()?;
+    auth_permissions::perm_guide()?;
+    Ok(())
 }

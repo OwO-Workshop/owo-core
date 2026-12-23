@@ -340,6 +340,32 @@ impl PermissionItem {
     }
 }
 
+/// Compact non-volatile summary mirrored under `payload.permissions` alongside canonical
+/// `payload.items` so legacy `*:permissions` subscribers (`OwO Mux`, `OwO Buddy`) and canonical
+/// `items[]` consumers (`owo doctor`, `owo-authd`) observe identical status without duplicate drift.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PermissionSummaryItem {
+    pub id: String,
+    pub label: String,
+    pub required: bool,
+    pub status: PermissionStatus,
+    pub settings_url: String,
+    pub requires_restart: bool,
+}
+
+impl From<&PermissionItem> for PermissionSummaryItem {
+    fn from(item: &PermissionItem) -> Self {
+        Self {
+            id: item.id.clone(),
+            label: item.label.clone(),
+            required: item.required,
+            status: item.status,
+            settings_url: item.settings_url.clone(),
+            requires_restart: item.requires_restart,
+        }
+    }
+}
+
 /// Unified `StateTable` payload published under `service_id = "hw"`, `key = "permissions"`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PermissionsState {
@@ -347,6 +373,8 @@ pub struct PermissionsState {
     pub service_id: String,
     pub gui_capable: bool,
     pub items: Vec<PermissionItem>,
+    #[serde(default)]
+    pub permissions: Vec<PermissionSummaryItem>,
 }
 
 impl PermissionsState {
@@ -356,6 +384,7 @@ impl PermissionsState {
         self.schema_version == other.schema_version
             && self.service_id == other.service_id
             && self.gui_capable == other.gui_capable
+            && self.permissions == other.permissions
             && self.items.len() == other.items.len()
             && self
                 .items
@@ -793,22 +822,25 @@ impl HwBroker {
     /// Builds the unified `hw:permissions` `StateTable` projection (`schema_version = 1`).
     #[must_use]
     pub fn permissions_state(&self) -> PermissionsState {
+        let items = vec![PermissionItem {
+            id: INPUT_MONITORING_PERMISSION_ID.to_owned(),
+            label: "Input Monitoring".to_owned(),
+            required: true,
+            status: self.input_monitoring_status,
+            can_prompt: self.input_monitoring_status == PermissionStatus::NotDetermined,
+            settings_url: INPUT_MONITORING_SETTINGS_URL.to_owned(),
+            requires_restart: self.input_monitoring_requires_restart,
+            watching: self.permission_watch.is_some(),
+            affects: vec!["hw.pad_input".to_owned()],
+            checked_at_unix_ms: self.input_monitoring_checked_at_unix_ms,
+        }];
+        let permissions = items.iter().map(PermissionSummaryItem::from).collect();
         PermissionsState {
             schema_version: PERMISSIONS_SCHEMA_VERSION,
             service_id: HW_SERVICE_ID.to_owned(),
             gui_capable: false,
-            items: vec![PermissionItem {
-                id: INPUT_MONITORING_PERMISSION_ID.to_owned(),
-                label: "Input Monitoring".to_owned(),
-                required: true,
-                status: self.input_monitoring_status,
-                can_prompt: self.input_monitoring_status == PermissionStatus::NotDetermined,
-                settings_url: INPUT_MONITORING_SETTINGS_URL.to_owned(),
-                requires_restart: self.input_monitoring_requires_restart,
-                watching: self.permission_watch.is_some(),
-                affects: vec!["hw.pad_input".to_owned()],
-                checked_at_unix_ms: self.input_monitoring_checked_at_unix_ms,
-            }],
+            items,
+            permissions,
         }
     }
 
@@ -2610,6 +2642,39 @@ mod tests {
         assert_eq!(decoded, rgba);
 
         assert!(decode_rgba_png(b"not-a-png").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn permissions_state_mirrors_canonical_items_and_compat_permissions() -> Result<(), HwError> {
+        let clock = Arc::new(owo_ctl::UptimeClock);
+        let broker = HwBroker::with_transports(
+            AdapterMode::HeadlessVirtual,
+            clock,
+            Box::new(VirtualPadTransport::new("test-pad")),
+            Box::new(VirtualTerminalTransport::new("test-term")),
+            None,
+            DEFAULT_PSRAM_BUDGET_BYTES,
+            false,
+            1_000,
+        )?;
+        let state = broker.permissions_state();
+        let json = serde_json::to_value(&state)
+            .map_err(|err| HwError::InvalidParams(err.to_string()))?;
+        assert_eq!(state.items.len(), 1);
+        assert_eq!(state.permissions.len(), 1);
+        assert_eq!(json["items"][0]["id"], json["permissions"][0]["id"]);
+        assert_eq!(json["items"][0]["label"], json["permissions"][0]["label"]);
+        assert_eq!(json["items"][0]["status"], json["permissions"][0]["status"]);
+        assert_eq!(
+            json["items"][0]["settings_url"],
+            json["permissions"][0]["settings_url"]
+        );
+        assert_eq!(
+            json["items"][0]["requires_restart"],
+            json["permissions"][0]["requires_restart"]
+        );
+        assert!(json["permissions"][0].get("checked_at_unix_ms").is_none());
         Ok(())
     }
 }
