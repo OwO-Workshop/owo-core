@@ -1,8 +1,9 @@
-//! Canonical domain model for `owo-authd`: the 9 fleet auth providers, 3-tier switch
-//! classification, configurable `auth.enabled_providers` / `auth.switch_confirm`, strict
-//! `host_id` scoping via `owo-ctl`, and tunnel `reconnecting` state machine types.
+//! Canonical domain model for `owo-authd`: decoupled [`ProviderId`] + [`ProviderKind`]
+//! (`InfraCli` | `ModelApi` | `CloudAuth` | `AgentSession`), 3-tier switch classification,
+//! configurable `auth.enabled_providers` / `auth.switch_confirm`, strict `host_id` scoping
+//! via `owo-ctl`, and tunnel `reconnecting` state machine types.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::str::FromStr;
 
@@ -19,35 +20,122 @@ pub type SwitchTier = AuthSwitchTier;
 /// and `auth.*` config write ownership).
 pub const AUTH_SERVICE_ID: &str = "auth";
 
-/// All 9 supported fleet authentication providers in canonical display order.
-pub const ALL_PROVIDERS: [AuthProvider; 9] = [
-    AuthProvider::Gh,
-    AuthProvider::Aws,
-    AuthProvider::Tailscale,
-    AuthProvider::Agy,
-    AuthProvider::Gemini,
-    AuthProvider::Claude,
-    AuthProvider::Codex,
-    AuthProvider::Kimi,
-    AuthProvider::Grok,
+/// Orthogonal provider category separating infra CLIs, decoupled model API keys,
+/// cloud IAM auth, and legacy agent-binary sessions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProviderKind {
+    /// Local infrastructure CLI login (`gh`, `aws`, `tailscale`).
+    InfraCli,
+    /// Decoupled model API key or local endpoint (`anthropic`, `openai`, `google`,
+    /// `openrouter`, `xai`, `kimi`, `local`).
+    ModelApi,
+    /// Cloud IAM / ADC configuration (`bedrock`, `vertex`).
+    CloudAuth,
+    /// Legacy agent-binary session (`agy`, `gemini`, `claude`, `codex`, `grok`).
+    AgentSession,
+}
+
+impl ProviderKind {
+    /// Canonical lowercase wire identifier.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::InfraCli => "infra_cli",
+            Self::ModelApi => "model_api",
+            Self::CloudAuth => "cloud_auth",
+            Self::AgentSession => "agent_session",
+        }
+    }
+}
+
+impl fmt::Display for ProviderKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for ProviderKind {
+    type Err = AuthError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "infra_cli" => Ok(Self::InfraCli),
+            "model_api" => Ok(Self::ModelApi),
+            "cloud_auth" => Ok(Self::CloudAuth),
+            "agent_session" => Ok(Self::AgentSession),
+            other => Err(AuthError::InvalidParams(format!(
+                "unknown provider_kind '{other}'; expected one of: infra_cli, model_api, cloud_auth, agent_session"
+            ))),
+        }
+    }
+}
+
+/// All 17 supported fleet authentication providers in canonical display order.
+pub const ALL_PROVIDERS: [ProviderId; 17] = [
+    ProviderId::Gh,
+    ProviderId::Aws,
+    ProviderId::Tailscale,
+    ProviderId::Anthropic,
+    ProviderId::Openai,
+    ProviderId::Google,
+    ProviderId::Bedrock,
+    ProviderId::Vertex,
+    ProviderId::Openrouter,
+    ProviderId::Xai,
+    ProviderId::Kimi,
+    ProviderId::Local,
+    ProviderId::Agy,
+    ProviderId::Gemini,
+    ProviderId::Claude,
+    ProviderId::Codex,
+    ProviderId::Grok,
+];
+
+/// The 9 legacy fleet authentication providers preserved with 100% Keychain compatibility.
+pub const LEGACY_PROVIDERS: [ProviderId; 9] = [
+    ProviderId::Gh,
+    ProviderId::Aws,
+    ProviderId::Tailscale,
+    ProviderId::Agy,
+    ProviderId::Gemini,
+    ProviderId::Claude,
+    ProviderId::Codex,
+    ProviderId::Kimi,
+    ProviderId::Grok,
 ];
 
 /// Supported fleet authentication providers (`auth.enabled_providers`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum AuthProvider {
+pub enum ProviderId {
+    // InfraCli
     Gh,
     Aws,
     Tailscale,
+    // ModelApi
+    Anthropic,
+    Openai,
+    Google,
+    Openrouter,
+    Xai,
+    Kimi,
+    Local,
+    // CloudAuth
+    Bedrock,
+    Vertex,
+    // Legacy AgentSession
     Agy,
     Gemini,
     Claude,
     Codex,
-    Kimi,
     Grok,
 }
 
-impl AuthProvider {
+/// Backward-compatible alias for [`ProviderId`].
+pub type AuthProvider = ProviderId;
+
+impl ProviderId {
     /// Canonical lowercase wire identifier.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
@@ -55,22 +143,60 @@ impl AuthProvider {
             Self::Gh => "gh",
             Self::Aws => "aws",
             Self::Tailscale => "tailscale",
+            Self::Anthropic => "anthropic",
+            Self::Openai => "openai",
+            Self::Google => "google",
+            Self::Bedrock => "bedrock",
+            Self::Vertex => "vertex",
+            Self::Openrouter => "openrouter",
+            Self::Xai => "xai",
+            Self::Kimi => "kimi",
+            Self::Local => "local",
             Self::Agy => "agy",
             Self::Gemini => "gemini",
             Self::Claude => "claude",
             Self::Codex => "codex",
-            Self::Kimi => "kimi",
             Self::Grok => "grok",
         }
     }
 
-    /// 3-tier switching classification for this provider (`v2-master.md` §8).
+    /// Orthogonal category for this provider (`InfraCli`, `ModelApi`, `CloudAuth`, `AgentSession`).
+    #[must_use]
+    pub const fn kind(self) -> ProviderKind {
+        match self {
+            Self::Gh | Self::Aws | Self::Tailscale => ProviderKind::InfraCli,
+            Self::Anthropic
+            | Self::Openai
+            | Self::Google
+            | Self::Openrouter
+            | Self::Xai
+            | Self::Kimi
+            | Self::Local => ProviderKind::ModelApi,
+            Self::Bedrock | Self::Vertex => ProviderKind::CloudAuth,
+            Self::Agy | Self::Gemini | Self::Claude | Self::Codex | Self::Grok => {
+                ProviderKind::AgentSession
+            }
+        }
+    }
+
+    /// 3-tier switching classification for this provider (`v2-master.md` §8), matching
+    /// [`owo_ctl::agent_profile::AuthSwitchTier::default_for_provider`].
     #[must_use]
     pub const fn switch_tier(self) -> SwitchTier {
         match self {
             Self::Gh | Self::Aws | Self::Tailscale => SwitchTier::Tier1Instant,
             Self::Agy | Self::Gemini | Self::Claude => SwitchTier::Tier2Handoff,
-            Self::Codex | Self::Kimi | Self::Grok => SwitchTier::Tier3Handoff,
+            Self::Anthropic
+            | Self::Openai
+            | Self::Google
+            | Self::Bedrock
+            | Self::Vertex
+            | Self::Openrouter
+            | Self::Xai
+            | Self::Kimi
+            | Self::Local
+            | Self::Codex
+            | Self::Grok => SwitchTier::Tier3Handoff,
         }
     }
 
@@ -81,36 +207,60 @@ impl AuthProvider {
         matches!(self, Self::Aws | Self::Tailscale)
     }
 
-    /// Default environment variable name used when injecting a Keychain credential directly
-    /// into a child process environment (`v2-master.md` §3.3, `v2-auth-feasibility.html`).
+    /// Default environment variable name used when injecting a Keychain credential or
+    /// primary endpoint/profile directly into a child process environment.
     #[must_use]
     pub const fn child_env_var(self) -> &'static str {
         match self {
             Self::Gh => "GH_TOKEN",
-            Self::Aws => "AWS_PROFILE",
+            Self::Aws | Self::Bedrock => "AWS_PROFILE",
             Self::Tailscale => "TS_AUTHKEY",
-            Self::Agy | Self::Gemini => "GEMINI_API_KEY",
-            Self::Claude => "ANTHROPIC_API_KEY",
-            Self::Codex => "OPENAI_API_KEY",
-            Self::Kimi => "KIMI_API_KEY",
-            Self::Grok => "XAI_API_KEY",
+            Self::Anthropic | Self::Claude => "ANTHROPIC_API_KEY",
+            Self::Openai | Self::Codex => "OPENAI_API_KEY",
+            Self::Google | Self::Agy | Self::Gemini => "GEMINI_API_KEY",
+            Self::Vertex => "GOOGLE_CLOUD_PROJECT",
+            Self::Openrouter => "OPENROUTER_API_KEY",
+            Self::Xai | Self::Grok => "XAI_API_KEY",
+            Self::Kimi => "MOONSHOT_API_KEY",
+            Self::Local => "OPENAI_BASE_URL",
         }
+    }
+
+    /// Canonical non-secret environment variable keys associated with this provider.
+    #[must_use]
+    pub const fn non_secret_env_keys(self) -> &'static [&'static str] {
+        match self {
+            Self::Aws | Self::Bedrock => &["AWS_PROFILE", "AWS_REGION"],
+            Self::Vertex => &["GOOGLE_CLOUD_PROJECT", "GOOGLE_CLOUD_LOCATION"],
+            Self::Local => &["OPENAI_BASE_URL", "OLLAMA_HOST"],
+            Self::Claude => &["CLAUDE_CONFIG_DIR"],
+            Self::Codex => &["CODEX_HOME"],
+            _ => &[],
+        }
+    }
+
+    /// Returns `true` when this provider is probed via a read-only CLI command (`InfraCli` or
+    /// legacy `AgentSession`), and `false` for `ModelApi` / `CloudAuth` providers probed via
+    /// Keychain presence + `expires_at_unix_ms` + non-secret metadata.
+    #[must_use]
+    pub const fn uses_cli_probe(self) -> bool {
+        matches!(self.kind(), ProviderKind::InfraCli | ProviderKind::AgentSession)
     }
 }
 
-impl AsRef<str> for AuthProvider {
+impl AsRef<str> for ProviderId {
     fn as_ref(&self) -> &str {
         self.as_str()
     }
 }
 
-impl fmt::Display for AuthProvider {
+impl fmt::Display for ProviderId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.as_str())
     }
 }
 
-impl FromStr for AuthProvider {
+impl FromStr for ProviderId {
     type Err = AuthError;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
@@ -118,14 +268,22 @@ impl FromStr for AuthProvider {
             "gh" => Ok(Self::Gh),
             "aws" => Ok(Self::Aws),
             "tailscale" => Ok(Self::Tailscale),
+            "anthropic" => Ok(Self::Anthropic),
+            "openai" => Ok(Self::Openai),
+            "google" => Ok(Self::Google),
+            "bedrock" => Ok(Self::Bedrock),
+            "vertex" => Ok(Self::Vertex),
+            "openrouter" => Ok(Self::Openrouter),
+            "xai" => Ok(Self::Xai),
+            "kimi" => Ok(Self::Kimi),
+            "local" => Ok(Self::Local),
             "agy" => Ok(Self::Agy),
             "gemini" => Ok(Self::Gemini),
             "claude" => Ok(Self::Claude),
             "codex" => Ok(Self::Codex),
-            "kimi" => Ok(Self::Kimi),
             "grok" => Ok(Self::Grok),
             other => Err(AuthError::InvalidParams(format!(
-                "unknown auth provider '{other}'; expected one of: gh, aws, tailscale, agy, gemini, claude, codex, kimi, grok"
+                "unknown auth provider '{other}'; expected one of: gh, aws, tailscale, anthropic, openai, google, bedrock, vertex, openrouter, xai, kimi, local, agy, gemini, claude, codex, grok"
             ))),
         }
     }
@@ -279,6 +437,8 @@ pub struct ProfileRecord {
     pub config_dir: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keychain_ref: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub metadata: BTreeMap<String, String>,
     pub is_active: bool,
     pub updated_at_unix_ms: u64,
 }

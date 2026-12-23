@@ -19,7 +19,7 @@
       {
         "name": "authd.db",
         "rel_path": "authd.db",
-        "schema_version": 2,
+        "schema_version": 3,
         "backup": true,
         "rollback": true
       }

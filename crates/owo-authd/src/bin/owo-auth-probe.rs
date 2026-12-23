@@ -16,7 +16,8 @@ use owo_authd::probe::{
     SystemCliProbeExecutor,
 };
 use owo_authd::{
-    validate_concrete_host_id, validate_slug, AuthProvider, ProfileStatus, ALL_PROVIDERS,
+    validate_concrete_host_id, validate_slug, AuthProvider, ProfileStatus, ProviderKind,
+    ALL_PROVIDERS,
 };
 use owo_ctl::RESERVED_HOST_LOCAL;
 use serde_json::Value;
@@ -98,6 +99,9 @@ fn collect_observations(
 ) -> Vec<ProbeObservation> {
     let mut out = Vec::new();
     for &provider in providers {
+        if !provider.uses_cli_probe() {
+            continue;
+        }
         let known = profiles_by_provider
             .get(&provider)
             .map(Vec::as_slice)
@@ -273,7 +277,7 @@ fn is_reportable(obs: &ProbeObservation, known: &BTreeMap<AuthProvider, Vec<Stri
     let registered = known
         .get(&obs.provider)
         .is_some_and(|profiles| profiles.contains(&obs.profile));
-    let discoverable = !obs.provider.switch_tier().requires_handoff()
+    let discoverable = obs.provider.kind() == ProviderKind::InfraCli
         && matches!(obs.status, ProfileStatus::Fresh | ProfileStatus::Expiring);
     registered || discoverable
 }

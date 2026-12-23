@@ -32,6 +32,7 @@
         "auth.profile_upsert",
         "auth.reconnect_complete",
         "auth.reconnect_fail",
+        "auth.resolve_ref",
         "auth.session_register",
         "auth.session_remove",
         "auth.switch",

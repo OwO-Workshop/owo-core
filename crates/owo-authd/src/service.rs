@@ -27,8 +27,12 @@ use crate::handoff::{
 use crate::keychain::{CredentialBlob, KeychainBackend, KeychainRef};
 use crate::model::{
     validate_concrete_host_id, validate_query_host_id, validate_slug, AuthConfig, AuthProvider,
-    HandoffRecord, HandoffStatus, ProfileRecord, ProfileStatus, SessionRecord, SwitchResult,
-    SwitchStatus, TunnelRecord, TunnelState, AUTH_SERVICE_ID,
+    HandoffRecord, HandoffStatus, ProfileRecord, ProfileStatus, ProviderId, ProviderKind,
+    SessionRecord, SwitchResult, SwitchStatus, TunnelRecord, TunnelState, AUTH_SERVICE_ID,
+};
+use crate::secret_guard::{
+    reject_anthropic_consumer_oauth, reject_raw_credentials, validate_keychain_uri,
+    validate_metadata_map,
 };
 use crate::permissions::{
     build_permission_guide, discover_owo_app_bundles, record_has_unstable_dr, validate_bundle_id,
@@ -60,6 +64,7 @@ const MAX_STATE_PERMISSION_ITEMS: usize = 24;
 pub struct ProfileView {
     pub host_id: String,
     pub provider: AuthProvider,
+    pub provider_kind: ProviderKind,
     pub tier: String,
     pub profile: String,
     pub account_label: String,
@@ -68,6 +73,8 @@ pub struct ProfileView {
     pub expires_at_unix_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub config_dir: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub metadata: BTreeMap<String, String>,
     pub has_credential: bool,
     pub is_active: bool,
     pub updated_at_unix_ms: u64,
@@ -144,6 +151,7 @@ pub struct LoginRequest {
     pub expires_at_unix_ms: Option<u64>,
     pub status: Option<ProfileStatus>,
     pub set_active: Option<bool>,
+    pub metadata: Option<BTreeMap<String, String>>,
     pub credential: Option<CredentialBlob>,
 }
 
@@ -152,6 +160,7 @@ pub struct LoginRequest {
 pub struct LoginResult {
     pub host_id: String,
     pub provider: AuthProvider,
+    pub provider_kind: ProviderKind,
     pub profile: String,
     pub account_label: String,
     pub status: ProfileStatus,
@@ -163,7 +172,36 @@ pub struct LoginResult {
     pub expires_at_unix_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub config_dir: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub metadata: BTreeMap<String, String>,
     pub updated_at_unix_ms: u64,
+}
+
+/// Request arguments for read-only, metadata-only `auth.resolve_ref`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResolveRefRequest {
+    #[serde(default)]
+    pub host_id: Option<String>,
+    pub provider: ProviderId,
+    #[serde(default)]
+    pub profile: Option<String>,
+}
+
+/// Read-only, metadata-only reference returned by `auth.resolve_ref`.
+/// Never contains raw credential bytes — consumers read the Keychain item in-process via
+/// `owo_ctl::keychain` using `keychain_ref`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResolveRefResult {
+    pub host_id: String,
+    pub provider: ProviderId,
+    pub profile: String,
+    pub provider_kind: ProviderKind,
+    pub env_var: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keychain_ref: Option<String>,
+    #[serde(default)]
+    pub non_secret_env: BTreeMap<String, String>,
 }
 
 /// Request arguments for `auth.logout`.
@@ -205,11 +243,13 @@ pub struct ProbeRequest {
 pub struct ProbeTarget {
     pub host_id: String,
     pub provider: AuthProvider,
+    pub provider_kind: ProviderKind,
     pub profile: String,
     pub account_label: String,
     pub current_status: ProfileStatus,
     pub expires_at_unix_ms: Option<u64>,
     pub config_dir: Option<String>,
+    pub metadata: BTreeMap<String, String>,
     pub has_credential: bool,
     pub is_active: bool,
 }
@@ -287,7 +327,7 @@ impl ProbeRunner for HelperProbeRunner {
         provider: AuthProvider,
         known_profiles: &[String],
     ) -> Result<Option<Vec<ProbeObservation>>, AuthError> {
-        if host_id != RESERVED_HOST_LOCAL || provider.switch_tier().requires_handoff() {
+        if host_id != RESERVED_HOST_LOCAL || provider.kind() != ProviderKind::InfraCli {
             return Ok(None);
         }
         let helper = match &self.helper_override {
@@ -403,7 +443,15 @@ pub fn build_tier1_switch_command(
                 profile.to_owned(),
             ],
         )),
-        AuthProvider::Agy
+        AuthProvider::Anthropic
+        | AuthProvider::Openai
+        | AuthProvider::Google
+        | AuthProvider::Bedrock
+        | AuthProvider::Vertex
+        | AuthProvider::Openrouter
+        | AuthProvider::Xai
+        | AuthProvider::Local
+        | AuthProvider::Agy
         | AuthProvider::Gemini
         | AuthProvider::Claude
         | AuthProvider::Codex
@@ -451,6 +499,8 @@ struct LoginArgs {
     status: Option<ProfileStatus>,
     #[serde(default)]
     set_active: Option<bool>,
+    #[serde(default)]
+    metadata: Option<BTreeMap<String, String>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -474,6 +524,8 @@ struct ProfileUpsertArgs {
     expires_at_unix_ms: Option<u64>,
     #[serde(default)]
     config_dir: Option<String>,
+    #[serde(default)]
+    metadata: Option<BTreeMap<String, String>>,
     #[serde(default)]
     set_active: bool,
 }
@@ -750,6 +802,9 @@ impl<K: KeychainBackend> AuthService<K> {
     ) -> Result<ProfileRecord, AuthError> {
         let host = validate_concrete_host_id(Some(host_id))?;
         validate_slug("profile", profile)?;
+        if provider == ProviderId::Anthropic {
+            reject_anthropic_consumer_oauth("credential", blob.as_str()?)?;
+        }
         if self.store.get_profile(&host, provider, profile)?.is_none() {
             return Err(AuthError::NotFound(format!(
                 "profile '{profile}' not found for provider '{}' on host '{host}'",
@@ -829,12 +884,14 @@ impl<K: KeychainBackend> AuthService<K> {
             profiles.push(ProfileView {
                 host_id: rec.host_id,
                 provider: rec.provider,
+                provider_kind: rec.provider.kind(),
                 tier: rec.provider.switch_tier().as_str().to_owned(),
                 profile: rec.profile,
                 account_label: rec.account_label,
                 status: rec.status,
                 expires_at_unix_ms: rec.expires_at_unix_ms,
                 config_dir: rec.config_dir,
+                metadata: rec.metadata,
                 has_credential,
                 is_active: rec.is_active,
                 updated_at_unix_ms: rec.updated_at_unix_ms,
@@ -1440,6 +1497,57 @@ impl<K: KeychainBackend> AuthService<K> {
         )
     }
 
+    /// Resolves a read-only, metadata-only reference (`auth.resolve_ref`) for a concrete
+    /// `(host_id, provider, profile?)`. Never loads or returns raw Keychain credential bytes.
+    pub fn resolve_ref(&self, req: &ResolveRefRequest) -> Result<ResolveRefResult, AuthError> {
+        let host_id = validate_concrete_host_id(req.host_id.as_deref())?;
+        if !self.config.is_provider_enabled(req.provider) {
+            return Err(AuthError::ProviderDisabled {
+                provider: req.provider.as_str().to_owned(),
+            });
+        }
+        let rec = match req.profile.as_deref() {
+            Some(profile) => {
+                validate_slug("profile", profile)?;
+                self.store
+                    .get_profile(&host_id, req.provider, profile)?
+                    .ok_or_else(|| {
+                        AuthError::NotFound(format!(
+                            "profile '{profile}' not found for provider '{}' on host '{host_id}'",
+                            req.provider.as_str()
+                        ))
+                    })?
+            }
+            None => self
+                .store
+                .get_active_profile(&host_id, req.provider)?
+                .ok_or_else(|| {
+                    AuthError::NotFound(format!(
+                        "no active profile found for provider '{}' on host '{host_id}'",
+                        req.provider.as_str()
+                    ))
+                })?,
+        };
+        if let Some(ref uri) = rec.keychain_ref {
+            validate_keychain_uri("keychain_ref", uri)?;
+        }
+        let non_secret_env = build_non_secret_env(&rec)?;
+        let result = ResolveRefResult {
+            host_id: rec.host_id,
+            provider: rec.provider,
+            profile: rec.profile,
+            provider_kind: rec.provider.kind(),
+            env_var: rec.provider.child_env_var().to_owned(),
+            keychain_ref: rec.keychain_ref,
+            non_secret_env,
+        };
+        // Defense in depth: guarantee zero raw secret material ever leaves over owod.sock.
+        let serialized = serde_json::to_string(&result)
+            .map_err(|err| AuthError::json("serialize resolve_ref result", err))?;
+        reject_raw_credentials("resolve_ref", &serialized)?;
+        Ok(result)
+    }
+
     /// Applies an online expiry probe report from Zone B2 `owo-auth-probe` (disabled providers
     /// fail closed with [`AuthError::ProviderDisabled`]).
     ///
@@ -1461,7 +1569,7 @@ impl<K: KeychainBackend> AuthService<K> {
                 provider: provider.as_str().to_owned(),
             });
         }
-        let is_tier1 = !provider.switch_tier().requires_handoff();
+        let is_tier1 = provider.kind() == ProviderKind::InfraCli;
         let logged_in = matches!(status, ProfileStatus::Fresh | ProfileStatus::Expiring);
         if is_tier1 && logged_in {
             return self.store.record_discovered_profile(
@@ -1496,6 +1604,14 @@ impl<K: KeychainBackend> AuthService<K> {
             return Err(AuthError::ProviderDisabled {
                 provider: req.provider.as_str().to_owned(),
             });
+        }
+        if req.provider == ProviderId::Anthropic {
+            if let Some(ref blob) = req.credential {
+                reject_anthropic_consumer_oauth("credential", blob.as_str()?)?;
+            }
+        }
+        if let Some(ref metadata) = req.metadata {
+            validate_metadata_map("metadata_json", metadata)?;
         }
 
         let existing = self
@@ -1546,6 +1662,7 @@ impl<K: KeychainBackend> AuthService<K> {
                 expires_at_unix_ms,
                 config_dir,
                 keychain_ref: Some(uri),
+                metadata: req.metadata.clone(),
                 set_active,
             };
             // Validate all metadata fields before writing the credential to Keychain.
@@ -1570,11 +1687,22 @@ impl<K: KeychainBackend> AuthService<K> {
                 }
                 None => false,
             };
-            let target_status = req.status.unwrap_or(if has_existing_cred {
-                ProfileStatus::Fresh
-            } else {
-                ProfileStatus::NeedsLogin
+            let effective_meta = req
+                .metadata
+                .as_ref()
+                .or_else(|| existing.as_ref().map(|p| &p.metadata));
+            let has_non_secret_auth = effective_meta.is_some_and(|meta| {
+                (req.provider == ProviderId::Local && has_local_endpoint_metadata(meta))
+                    || (req.provider.kind() == ProviderKind::CloudAuth
+                        && has_cloud_auth_metadata(req.provider, meta))
             });
+            let target_status = req.status.unwrap_or(
+                if has_existing_cred || has_non_secret_auth {
+                    ProfileStatus::Fresh
+                } else {
+                    ProfileStatus::NeedsLogin
+                },
+            );
             let updated = self.store.upsert_profile(&UpsertProfileInput {
                 host_id: host_id.clone(),
                 provider: req.provider,
@@ -1584,6 +1712,7 @@ impl<K: KeychainBackend> AuthService<K> {
                 expires_at_unix_ms,
                 config_dir,
                 keychain_ref: None,
+                metadata: req.metadata.clone(),
                 set_active,
             })?;
             (updated, has_existing_cred)
@@ -1592,6 +1721,7 @@ impl<K: KeychainBackend> AuthService<K> {
         Ok(LoginResult {
             host_id: record.host_id,
             provider: record.provider,
+            provider_kind: record.provider.kind(),
             profile: record.profile,
             account_label: record.account_label,
             status: record.status,
@@ -1600,6 +1730,7 @@ impl<K: KeychainBackend> AuthService<K> {
             is_active: record.is_active,
             expires_at_unix_ms: record.expires_at_unix_ms,
             config_dir: record.config_dir,
+            metadata: record.metadata,
             updated_at_unix_ms: record.updated_at_unix_ms,
         })
     }
@@ -1686,14 +1817,14 @@ impl<K: KeychainBackend> AuthService<K> {
         if let Some(runner) = self.probe_runner.as_deref() {
             if host_id == RESERVED_HOST_LOCAL || host_id == RESERVED_HOST_ALL {
                 let tier1_targets: Vec<AuthProvider> = match req.provider {
-                    Some(prov) if !prov.switch_tier().requires_handoff() => vec![prov],
+                    Some(prov) if prov.kind() == ProviderKind::InfraCli => vec![prov],
                     Some(_) => Vec::new(),
                     None => self
                         .config
                         .enabled_providers
                         .iter()
                         .copied()
-                        .filter(|prov| !prov.switch_tier().requires_handoff())
+                        .filter(|prov| prov.kind() == ProviderKind::InfraCli)
                         .collect(),
                 };
                 let local_profiles = if tier1_targets.is_empty() {
@@ -1774,11 +1905,13 @@ impl<K: KeychainBackend> AuthService<K> {
                 let target = ProbeTarget {
                     host_id: rec.host_id.clone(),
                     provider: rec.provider,
+                    provider_kind: rec.provider.kind(),
                     profile: rec.profile.clone(),
                     account_label: rec.account_label.clone(),
                     current_status: rec.status,
                     expires_at_unix_ms: rec.expires_at_unix_ms,
                     config_dir: rec.config_dir.clone(),
+                    metadata: rec.metadata.clone(),
                     has_credential,
                     is_active: rec.is_active,
                 };
@@ -2087,6 +2220,7 @@ impl<K: KeychainBackend> AuthService<K> {
                         "profile": p.profile,
                         "account_label": p.account_label,
                         "status": p.status.as_str(),
+                        "provider_kind": p.provider.kind().as_str(),
                         "tier": p.provider.switch_tier().as_str(),
                         "has_credential": p.keychain_ref.is_some(),
                     }),
@@ -2293,6 +2427,11 @@ impl<K: KeychainBackend> AuthService<K> {
                 let res = self.list(args.host_id.as_deref(), args.include_disabled)?;
                 Ok((to_json_map(&res)?, false))
             }
+            "resolve_ref" => {
+                let args: ResolveRefRequest = parse_args(arguments, normalized)?;
+                let res = self.resolve_ref(&args)?;
+                Ok((to_json_map(&res)?, false))
+            }
             "profile_upsert" => {
                 let args: ProfileUpsertArgs = parse_args(arguments, normalized)?;
                 if args.set_active && !self.config.is_provider_enabled(args.provider) {
@@ -2310,6 +2449,7 @@ impl<K: KeychainBackend> AuthService<K> {
                     expires_at_unix_ms: args.expires_at_unix_ms,
                     config_dir: args.config_dir,
                     keychain_ref: None,
+                    metadata: args.metadata,
                     set_active: args.set_active,
                 })?;
                 Ok((to_json_map(&rec)?, true))
@@ -2347,6 +2487,7 @@ impl<K: KeychainBackend> AuthService<K> {
                     expires_at_unix_ms: args.expires_at_unix_ms,
                     status: args.status,
                     set_active: args.set_active,
+                    metadata: args.metadata,
                     credential,
                 };
                 let res = self.login(&req)?;
@@ -2628,6 +2769,43 @@ fn compact_permission_state_item(rec: &HostPermissionRecord) -> Value {
     Value::Object(obj)
 }
 
+fn resolve_ref_command() -> CommandSpec {
+    let mut command = cmd_spec(
+        "auth.resolve_ref",
+        "Resolve read-only, metadata-only Keychain reference URI and non-secret env vars for a concrete (host_id, provider, profile?)",
+        RiskTier::ReadOnly,
+        false,
+        true,
+    );
+    command.input_schema.insert(
+        "properties".into(),
+        json!({
+            "host_id": { "type": "string", "description": "Concrete host_id (defaults to 'local'; 'all' is forbidden)" },
+            "provider": { "type": "string", "description": "Provider slug (e.g. 'anthropic', 'openai', 'bedrock', 'vertex', 'claude')" },
+            "profile": { "type": "string", "description": "Optional profile slug (defaults to active profile for provider on host_id)" }
+        }),
+    );
+    command
+        .input_schema
+        .insert("required".into(), json!(["provider"]));
+    command
+        .input_schema
+        .insert("additionalProperties".into(), Value::Bool(false));
+    command.output_schema.insert(
+        "properties".into(),
+        json!({
+            "host_id": { "type": "string" },
+            "provider": { "type": "string" },
+            "profile": { "type": "string" },
+            "provider_kind": { "type": "string", "enum": ["infra_cli", "model_api", "cloud_auth", "agent_session"] },
+            "env_var": { "type": "string" },
+            "keychain_ref": { "type": "string" },
+            "non_secret_env": { "type": "object", "additionalProperties": { "type": "string" } }
+        }),
+    );
+    command
+}
+
 /// Builds the canonical [`AbilityManifest`] advertised by `owo-authd` under `service_id = "auth"`.
 pub fn auth_ability_manifest() -> Result<AbilityManifest, AuthError> {
     let manifest = AbilityManifest {
@@ -2638,6 +2816,7 @@ pub fn auth_ability_manifest() -> Result<AbilityManifest, AuthError> {
             perm_report_command(),
             perm_audit_command(),
             perm_guide_command(),
+            resolve_ref_command(),
             cmd_spec(
                 "auth.list",
                 "List enabled fleet auth profiles, tunnel states, and pending handoffs scoped by host_id",
@@ -2836,10 +3015,120 @@ fn is_safe_rel_path(path: &str) -> bool {
     })
 }
 
+fn normalize_metadata_env_key(provider: ProviderId, raw_key: &str) -> Option<String> {
+    let lower = raw_key.to_ascii_lowercase();
+    match (provider, lower.as_str()) {
+        (ProviderId::Aws | ProviderId::Bedrock, "aws_profile" | "profile") => {
+            Some("AWS_PROFILE".to_owned())
+        }
+        (ProviderId::Aws | ProviderId::Bedrock, "aws_region" | "region") => {
+            Some("AWS_REGION".to_owned())
+        }
+        (ProviderId::Vertex, "google_cloud_project" | "project") => {
+            Some("GOOGLE_CLOUD_PROJECT".to_owned())
+        }
+        (ProviderId::Vertex, "google_cloud_location" | "location" | "region") => {
+            Some("GOOGLE_CLOUD_LOCATION".to_owned())
+        }
+        (ProviderId::Local, "openai_base_url" | "base_url") => Some("OPENAI_BASE_URL".to_owned()),
+        (ProviderId::Local, "ollama_host") => Some("OLLAMA_HOST".to_owned()),
+        _ => {
+            if !raw_key.is_empty()
+                && raw_key.as_bytes()[0].is_ascii_uppercase()
+                && raw_key
+                    .bytes()
+                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+            {
+                Some(raw_key.to_owned())
+            } else {
+                None
+            }
+        }
+    }
+}
+
+fn build_non_secret_env(rec: &ProfileRecord) -> Result<BTreeMap<String, String>, AuthError> {
+    let mut env = BTreeMap::new();
+    for (raw_key, val) in &rec.metadata {
+        if let Some(env_key) = normalize_metadata_env_key(rec.provider, raw_key) {
+            env.insert(env_key, val.clone());
+        }
+    }
+    if let Some(dir) = rec.config_dir.as_deref().filter(|d| !d.is_empty()) {
+        match rec.provider {
+            ProviderId::Claude => {
+                env.entry("CLAUDE_CONFIG_DIR".to_owned())
+                    .or_insert_with(|| dir.to_owned());
+            }
+            ProviderId::Codex => {
+                env.entry("CODEX_HOME".to_owned())
+                    .or_insert_with(|| dir.to_owned());
+            }
+            _ => {}
+        }
+    }
+    if !env.is_empty() {
+        validate_metadata_map("non_secret_env", &env)?;
+    }
+    Ok(env)
+}
+
+fn has_local_endpoint_metadata(metadata: &BTreeMap<String, String>) -> bool {
+    metadata.iter().any(|(k, v)| {
+        !v.trim().is_empty()
+            && matches!(
+                normalize_metadata_env_key(ProviderId::Local, k).as_deref(),
+                Some("OPENAI_BASE_URL" | "OLLAMA_HOST")
+            )
+    })
+}
+
+fn has_cloud_auth_metadata(provider: ProviderId, metadata: &BTreeMap<String, String>) -> bool {
+    match provider {
+        ProviderId::Bedrock => metadata.iter().any(|(k, v)| {
+            !v.trim().is_empty()
+                && matches!(
+                    normalize_metadata_env_key(ProviderId::Bedrock, k).as_deref(),
+                    Some("AWS_PROFILE" | "AWS_REGION")
+                )
+        }),
+        ProviderId::Vertex => metadata.iter().any(|(k, v)| {
+            !v.trim().is_empty()
+                && matches!(
+                    normalize_metadata_env_key(ProviderId::Vertex, k).as_deref(),
+                    Some("GOOGLE_CLOUD_PROJECT")
+                )
+        }),
+        _ => false,
+    }
+}
+
 fn evaluate_local_probe(target: &ProbeTarget, now_ms: u64) -> ProbeOutcome {
     const EXPIRING_WINDOW_MS: u64 = 3_600_000;
     let status = if target.current_status == ProfileStatus::Reconnecting {
         ProfileStatus::Reconnecting
+    } else if matches!(
+        target.provider_kind,
+        ProviderKind::ModelApi | ProviderKind::CloudAuth
+    ) {
+        let has_material = target.has_credential
+            || (target.provider == ProviderId::Local
+                && has_local_endpoint_metadata(&target.metadata))
+            || (target.provider_kind == ProviderKind::CloudAuth
+                && has_cloud_auth_metadata(target.provider, &target.metadata));
+        if !has_material {
+            ProfileStatus::NeedsLogin
+        } else if let Some(exp) = target.expires_at_unix_ms {
+            if exp <= now_ms {
+                ProfileStatus::NeedsLogin
+            } else if exp.saturating_sub(now_ms) <= EXPIRING_WINDOW_MS {
+                ProfileStatus::Expiring
+            } else {
+                ProfileStatus::Fresh
+            }
+        } else {
+            ProfileStatus::Fresh
+        }
     } else if let Some(exp) = target.expires_at_unix_ms {
         if exp <= now_ms {
             ProfileStatus::NeedsLogin

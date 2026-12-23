@@ -38,6 +38,8 @@ use serde_json::{json, Value};
 mod artifacts;
 #[path = "control_parity/auth_permissions.rs"]
 mod auth_permissions;
+#[path = "control_parity/auth_resolve_ref.rs"]
+mod auth_resolve_ref;
 #[path = "control_parity/buddy_care.rs"]
 mod buddy_care;
 #[path = "control_parity/hw_permissions.rs"]
@@ -373,6 +375,7 @@ const CASES: &[Case] = &[
     ("auth.perm_report", auth_permissions::perm_report),
     ("auth.perm_audit", auth_permissions::perm_audit),
     ("auth.perm_guide", auth_permissions::perm_guide),
+    ("auth.resolve_ref", auth_resolve_ref::replay),
     ("ptyd.agent", presets::agent),
     ("ptyd.preset", presets::catalog),
     ("ptyd.helper", helper::replay),

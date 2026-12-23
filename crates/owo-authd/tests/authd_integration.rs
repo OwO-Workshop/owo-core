@@ -6,16 +6,20 @@
 //! - Strict concrete `host_id` scoping and tunnel `reconnecting` state machine
 //! - Live `owod::hub::HubServer` integration (`service.register`, `service.call`, `config.get`, Functional State Ownership `state.publish`/`state.get`)
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::os::unix::fs::{symlink, PermissionsExt};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
-use owo_authd::probe::{parse_gh_status, submit_probe_reports_to_owod, ProbeObservation};
+use owo_authd::probe::{
+    parse_gh_status, probe_provider_with_executor, submit_probe_reports_to_owod, CliProbeExecutor,
+    CliProbeOutput, ProbeObservation,
+};
 use owo_authd::{
     auth_ability_manifest, authd_db_migrations, build_tier1_switch_command, lkg_path,
     pre_migration_backup_path, read_sqlite_header_user_version, reject_raw_credentials,
@@ -23,10 +27,11 @@ use owo_authd::{
     validate_keychain_uri, AuthConfig, AuthDaemon, AuthError, AuthProvider, AuthService, AuthStore,
     CredentialBlob, HandoffStatus, HelperProbeRunner, KeychainBackend, KeychainRef, LoginRequest,
     LogoutRequest, MacOsKeychainBackend, MemoryKeychainBackend, Migration, ProbeOutcome,
-    ProbeRequest, ProbeRunner, ProbeSchedule, ProbeTarget, ProfileStatus,
-    ReconnectCompleteRequest, ReconnectFailRequest, SessionRecord, SwitchCommandOutput,
-    SwitchConfirmRequest, SwitchExecutor, SwitchRequest, SwitchStatus, SwitchTier, TunnelState,
-    UpsertProfileInput, ALL_PROVIDERS, AUTH_SERVICE_ID, COMPONENT_MANIFEST_JSON,
+    ProbeRequest, ProbeRunner, ProbeSchedule, ProbeTarget, ProfileStatus, ProviderId, ProviderKind,
+    ReconnectCompleteRequest, ReconnectFailRequest, ResolveRefRequest, SessionRecord,
+    SwitchCommandOutput, SwitchConfirmRequest, SwitchExecutor, SwitchRequest, SwitchStatus,
+    SwitchTier, TunnelState, UpsertProfileInput, ALL_PROVIDERS, AUTH_SERVICE_ID,
+    COMPONENT_MANIFEST_JSON, LEGACY_PROVIDERS,
 };
 use owo_ctl::{
     connect_verified, ClientIdentity, CtlClient, ErrorCode, HelloParams, PeerRole,
@@ -113,7 +118,8 @@ fn connect_client(
 
 #[test]
 fn provider_catalog_tiers_and_manifest_are_valid() -> Result<(), Box<dyn std::error::Error>> {
-    assert_eq!(ALL_PROVIDERS.len(), 9);
+    assert_eq!(ALL_PROVIDERS.len(), 17);
+    assert_eq!(LEGACY_PROVIDERS.len(), 9);
     assert_eq!(
         switch_tier_for_provider("gh"),
         Some(SwitchTier::Tier1Instant)
@@ -140,19 +146,50 @@ fn provider_catalog_tiers_and_manifest_are_valid() -> Result<(), Box<dyn std::er
         switch_tier_for_provider("claude"),
         Some(SwitchTier::Tier2Handoff)
     );
-    assert_eq!(
-        switch_tier_for_provider("kimi"),
-        Some(SwitchTier::Tier3Handoff)
-    );
-    assert_eq!(
-        switch_tier_for_provider("grok"),
-        Some(SwitchTier::Tier3Handoff)
-    );
-    assert_eq!(
-        switch_tier_for_provider("codex"),
-        Some(SwitchTier::Tier3Handoff)
-    );
+    for prov in [
+        "anthropic",
+        "openai",
+        "google",
+        "bedrock",
+        "vertex",
+        "openrouter",
+        "xai",
+        "kimi",
+        "local",
+        "grok",
+        "codex",
+    ] {
+        assert_eq!(
+            switch_tier_for_provider(prov),
+            Some(SwitchTier::Tier3Handoff),
+            "tier mismatch for {prov}"
+        );
+    }
     assert_eq!(switch_tier_for_provider("unknown"), None);
+
+    // ProviderKind classification across all 17 providers.
+    for (prov, expected_kind) in [
+        (ProviderId::Gh, ProviderKind::InfraCli),
+        (ProviderId::Aws, ProviderKind::InfraCli),
+        (ProviderId::Tailscale, ProviderKind::InfraCli),
+        (ProviderId::Anthropic, ProviderKind::ModelApi),
+        (ProviderId::Openai, ProviderKind::ModelApi),
+        (ProviderId::Google, ProviderKind::ModelApi),
+        (ProviderId::Openrouter, ProviderKind::ModelApi),
+        (ProviderId::Xai, ProviderKind::ModelApi),
+        (ProviderId::Kimi, ProviderKind::ModelApi),
+        (ProviderId::Local, ProviderKind::ModelApi),
+        (ProviderId::Bedrock, ProviderKind::CloudAuth),
+        (ProviderId::Vertex, ProviderKind::CloudAuth),
+        (ProviderId::Agy, ProviderKind::AgentSession),
+        (ProviderId::Gemini, ProviderKind::AgentSession),
+        (ProviderId::Claude, ProviderKind::AgentSession),
+        (ProviderId::Codex, ProviderKind::AgentSession),
+        (ProviderId::Grok, ProviderKind::AgentSession),
+    ] {
+        assert_eq!(prov.kind(), expected_kind, "kind mismatch for {prov}");
+        assert_eq!(prov.as_str().parse::<ProviderId>()?, prov);
+    }
 
     // Cross-crate tier parity: owo-authd AuthProvider::switch_tier must match canonical
     // owo_ctl::agent_profile::AuthSwitchTier defaults and built-in AgentProfile capabilities.
@@ -187,15 +224,23 @@ fn provider_catalog_tiers_and_manifest_are_valid() -> Result<(), Box<dyn std::er
         SwitchTier::Tier2Handoff
     );
 
-    // Canonical child process environment variable names (v2-master.md & v2-auth-feasibility.html).
+    // Canonical child process environment variable names (v2-master.md & #478 decoupled providers).
     assert_eq!(AuthProvider::Gh.child_env_var(), "GH_TOKEN");
     assert_eq!(AuthProvider::Aws.child_env_var(), "AWS_PROFILE");
     assert_eq!(AuthProvider::Tailscale.child_env_var(), "TS_AUTHKEY");
+    assert_eq!(AuthProvider::Anthropic.child_env_var(), "ANTHROPIC_API_KEY");
+    assert_eq!(AuthProvider::Openai.child_env_var(), "OPENAI_API_KEY");
+    assert_eq!(AuthProvider::Google.child_env_var(), "GEMINI_API_KEY");
+    assert_eq!(AuthProvider::Bedrock.child_env_var(), "AWS_PROFILE");
+    assert_eq!(AuthProvider::Vertex.child_env_var(), "GOOGLE_CLOUD_PROJECT");
+    assert_eq!(AuthProvider::Openrouter.child_env_var(), "OPENROUTER_API_KEY");
+    assert_eq!(AuthProvider::Xai.child_env_var(), "XAI_API_KEY");
+    assert_eq!(AuthProvider::Kimi.child_env_var(), "MOONSHOT_API_KEY");
+    assert_eq!(AuthProvider::Local.child_env_var(), "OPENAI_BASE_URL");
     assert_eq!(AuthProvider::Agy.child_env_var(), "GEMINI_API_KEY");
     assert_eq!(AuthProvider::Gemini.child_env_var(), "GEMINI_API_KEY");
     assert_eq!(AuthProvider::Claude.child_env_var(), "ANTHROPIC_API_KEY");
     assert_eq!(AuthProvider::Codex.child_env_var(), "OPENAI_API_KEY");
-    assert_eq!(AuthProvider::Kimi.child_env_var(), "KIMI_API_KEY");
     assert_eq!(AuthProvider::Grok.child_env_var(), "XAI_API_KEY");
 
     let manifest = validate_component_manifest(COMPONENT_MANIFEST_JSON)?;
@@ -227,6 +272,10 @@ fn provider_catalog_tiers_and_manifest_are_valid() -> Result<(), Box<dyn std::er
     assert!(abilities.commands.iter().any(|c| c.name == "auth.login"));
     assert!(abilities.commands.iter().any(|c| c.name == "auth.logout"));
     assert!(abilities.commands.iter().any(|c| c.name == "auth.probe"));
+    assert!(abilities
+        .commands
+        .iter()
+        .any(|c| c.name == "auth.resolve_ref"));
     Ok(())
 }
 
@@ -236,11 +285,11 @@ fn sqlite_store_enforces_0600_wal_pre_migration_backup_and_downgrade_refusal(
     let tmp = TempDir::new()?;
     let db_path = tmp.path().join("products").join("authd").join("authd.db");
 
-    // 1. Open genesis v2 DB and check 0700 parent, 0600 DB, header version, and .lkg.
+    // 1. Open genesis v3 DB and check 0700 parent, 0600 DB, header version, and .lkg.
     let (mut store, outcome) = AuthStore::open(&db_path)?;
     assert_eq!(outcome.previous_version, 0);
-    assert_eq!(outcome.current_version, 2);
-    assert_eq!(outcome.applied_versions, vec![1, 2]);
+    assert_eq!(outcome.current_version, 3);
+    assert_eq!(outcome.applied_versions, vec![1, 2, 3]);
     assert!(outcome.pre_migration_backup.is_none());
     assert_eq!(outcome.lkg_path, Some(lkg_path(&db_path)));
 
@@ -251,7 +300,7 @@ fn sqlite_store_enforces_0600_wal_pre_migration_backup_and_downgrade_refusal(
     assert_eq!(parent_mode, 0o700);
     let db_mode = fs::metadata(&db_path)?.permissions().mode() & 0o777;
     assert_eq!(db_mode, 0o600);
-    assert_eq!(read_sqlite_header_user_version(&db_path)?, 2);
+    assert_eq!(read_sqlite_header_user_version(&db_path)?, 3);
 
     let (journal_mode, fullfsync, synchronous) = store.durability_pragmas()?;
     assert!(journal_mode.eq_ignore_ascii_case("wal"));
@@ -264,9 +313,9 @@ fn sqlite_store_enforces_0600_wal_pre_migration_backup_and_downgrade_refusal(
         .join(owo_authd::DB_VERSIONS_FILENAME);
     let versions_raw = fs::read_to_string(&versions_path)?;
     assert!(versions_raw.contains("\"authd.db\""));
-    assert!(versions_raw.contains("\"user_version\": 2"));
+    assert!(versions_raw.contains("\"user_version\": 3"));
 
-    // Insert a metadata row before upgrading to v3.
+    // Insert a metadata row before upgrading to v4.
     store.upsert_profile(&UpsertProfileInput {
         host_id: "local".to_owned(),
         provider: AuthProvider::Gh,
@@ -276,31 +325,33 @@ fn sqlite_store_enforces_0600_wal_pre_migration_backup_and_downgrade_refusal(
         expires_at_unix_ms: None,
         config_dir: None,
         keychain_ref: None,
+        metadata: None,
         set_active: true,
     })?;
     drop(store);
 
-    // 2. Forward migration v2 -> v3 must create atomic 0600 VACUUM INTO .pre-v3.bak.
+    // 2. Forward migration v3 -> v4 must create atomic 0600 VACUUM INTO .pre-v4.bak.
     let v1 = authd_db_migrations()[0];
     let v2 = authd_db_migrations()[1];
-    let v3 = Migration {
-        version: 3,
+    let v3 = authd_db_migrations()[2];
+    let v4 = Migration {
+        version: 4,
         name: "add_audit_note_column",
         sql: "ALTER TABLE auth_profiles ADD COLUMN audit_note TEXT;",
     };
-    let (store_v3, outcome_v3) = AuthStore::open_with_migrations(&db_path, &[v1, v2, v3])?;
-    assert_eq!(outcome_v3.previous_version, 2);
-    assert_eq!(outcome_v3.current_version, 3);
-    assert_eq!(outcome_v3.applied_versions, vec![3]);
-    let bak = pre_migration_backup_path(&db_path, 3);
-    assert_eq!(outcome_v3.pre_migration_backup, Some(bak.clone()));
+    let (store_v4, outcome_v4) = AuthStore::open_with_migrations(&db_path, &[v1, v2, v3, v4])?;
+    assert_eq!(outcome_v4.previous_version, 3);
+    assert_eq!(outcome_v4.current_version, 4);
+    assert_eq!(outcome_v4.applied_versions, vec![4]);
+    let bak = pre_migration_backup_path(&db_path, 4);
+    assert_eq!(outcome_v4.pre_migration_backup, Some(bak.clone()));
     assert!(bak.exists());
     assert_eq!(fs::metadata(&bak)?.permissions().mode() & 0o777, 0o600);
-    assert_eq!(read_sqlite_header_user_version(&bak)?, 2);
-    assert_eq!(read_sqlite_header_user_version(&db_path)?, 3);
-    drop(store_v3);
+    assert_eq!(read_sqlite_header_user_version(&bak)?, 3);
+    assert_eq!(read_sqlite_header_user_version(&db_path)?, 4);
+    drop(store_v4);
 
-    // 3. Reopening v3 DB with v2 binary must fail closed (SchemaDowngrade).
+    // 3. Reopening v4 DB with v3 binary must fail closed (SchemaDowngrade).
     let downgrade_err = match AuthStore::open(&db_path) {
         Ok(_) => return Err("expected SchemaDowngrade error".into()),
         Err(err) => err,
@@ -339,6 +390,7 @@ fn keychain_only_secret_boundary_keeps_zero_raw_credentials_in_sqlite_and_logs(
         expires_at_unix_ms: None,
         config_dir: None,
         keychain_ref: None,
+        metadata: None,
         set_active: true,
     })?;
 
@@ -386,6 +438,7 @@ fn keychain_only_secret_boundary_keeps_zero_raw_credentials_in_sqlite_and_logs(
         expires_at_unix_ms: None,
         config_dir: None,
         keychain_ref: None,
+        metadata: None,
         set_active: false,
     });
     assert!(matches!(label_err, Err(AuthError::SecretRejected { .. })));
@@ -408,6 +461,7 @@ fn keychain_only_secret_boundary_keeps_zero_raw_credentials_in_sqlite_and_logs(
             expires_at_unix_ms: None,
             config_dir: None,
             keychain_ref: None,
+            metadata: None,
             set_active: false,
         }),
         Err(AuthError::SecretRejected { .. })
@@ -463,6 +517,7 @@ fn enabled_providers_filters_active_providers_and_rejects_disabled_switches(
             expires_at_unix_ms: None,
             config_dir: None,
             keychain_ref: None,
+            metadata: None,
             set_active: true,
         })?;
     }
@@ -533,6 +588,7 @@ fn three_tier_switch_agent_handoff_and_fail_closed_switch_confirm(
             expires_at_unix_ms: None,
             config_dir: None,
             keychain_ref: None,
+            metadata: None,
             set_active: true,
         })?;
         svc.upsert_profile(&UpsertProfileInput {
@@ -544,6 +600,7 @@ fn three_tier_switch_agent_handoff_and_fail_closed_switch_confirm(
             expires_at_unix_ms: None,
             config_dir: dir.map(str::to_owned),
             keychain_ref: None,
+            metadata: None,
             set_active: false,
         })?;
     }
@@ -733,6 +790,7 @@ fn host_id_scoping_and_tunnel_reconnecting_state_transitions(
                 expires_at_unix_ms: None,
                 config_dir: None,
                 keychain_ref: None,
+                metadata: None,
                 set_active: true,
             })?;
             svc.upsert_profile(&UpsertProfileInput {
@@ -744,6 +802,7 @@ fn host_id_scoping_and_tunnel_reconnecting_state_transitions(
                 expires_at_unix_ms: None,
                 config_dir: None,
                 keychain_ref: None,
+                metadata: None,
                 set_active: false,
             })?;
         }
@@ -1024,6 +1083,7 @@ fn regression_utf8_error_truncation_upsert_bypass_and_state_payload_bounds(
         expires_at_unix_ms: None,
         config_dir: None,
         keychain_ref: None,
+        metadata: None,
         set_active: true,
     })?;
     let bypass = svc.upsert_profile(&UpsertProfileInput {
@@ -1035,6 +1095,7 @@ fn regression_utf8_error_truncation_upsert_bypass_and_state_payload_bounds(
         expires_at_unix_ms: None,
         config_dir: None,
         keychain_ref: None,
+        metadata: None,
         set_active: true,
     });
     assert!(matches!(bypass, Err(AuthError::Conflict(_))));
@@ -1055,6 +1116,7 @@ fn regression_utf8_error_truncation_upsert_bypass_and_state_payload_bounds(
         expires_at_unix_ms: None,
         config_dir: None,
         keychain_ref: None,
+        metadata: None,
         set_active: false,
     })?;
     for _ in 0..40 {
@@ -1076,6 +1138,7 @@ fn regression_utf8_error_truncation_upsert_bypass_and_state_payload_bounds(
             expires_at_unix_ms: None,
             config_dir: None,
             keychain_ref: None,
+            metadata: None,
             set_active: true,
         })?;
     }
@@ -1199,7 +1262,7 @@ fn auth_login_logout_probe_rpcs_and_gemini_env_vars_work_end_to_end(
     for (provider, expected_env, sample_val) in [
         (AuthProvider::Agy, "GEMINI_API_KEY", "agy-sample-token-1234"),
         (AuthProvider::Aws, "AWS_PROFILE", "prod-sso-profile"),
-        (AuthProvider::Kimi, "KIMI_API_KEY", "kimi-sample-token-5678"),
+        (AuthProvider::Kimi, "MOONSHOT_API_KEY", "kimi-sample-token-5678"),
     ] {
         let _ = svc.login(&LoginRequest {
             host_id: Some("local".to_owned()),
@@ -1210,6 +1273,7 @@ fn auth_login_logout_probe_rpcs_and_gemini_env_vars_work_end_to_end(
             expires_at_unix_ms: None,
             status: None,
             set_active: None,
+            metadata: None,
             credential: Some(CredentialBlob::from_utf8(sample_val)?),
         })?;
         let (resolved_env, resolved_blob) = svc
@@ -1250,6 +1314,7 @@ fn auth_login_logout_probe_rpcs_and_gemini_env_vars_work_end_to_end(
         expires_at_unix_ms: Some(1_000),
         status: Some(ProfileStatus::Fresh),
         set_active: Some(false),
+        metadata: None,
         credential: Some(CredentialBlob::from_utf8("gh-expired-sample-1234")?),
     })?;
     let local_probe = svc.probe(&ProbeRequest {
@@ -1685,6 +1750,7 @@ fn tier1_cli_switch_runner_executes_validated_args_and_rolls_back_on_failure(
             expires_at_unix_ms: None,
             config_dir: None,
             keychain_ref: None,
+            metadata: None,
             set_active: active,
         })?;
     }
@@ -1957,6 +2023,7 @@ fn live_owod_auth_switch_dispatches_ptyd_auth_handoff_and_accepts_probe_reports(
         expires_at_unix_ms: None,
         config_dir: Some("/tmp/claude-personal".into()),
         keychain_ref: None,
+        metadata: None,
         set_active: true,
     })?;
     let _ = svc.upsert_profile(&UpsertProfileInput {
@@ -1968,6 +2035,7 @@ fn live_owod_auth_switch_dispatches_ptyd_auth_handoff_and_accepts_probe_reports(
         expires_at_unix_ms: None,
         config_dir: Some("/tmp/claude-team".into()),
         keychain_ref: None,
+        metadata: None,
         set_active: false,
     })?;
 
@@ -2155,6 +2223,7 @@ fn placeholder_profile(provider: AuthProvider, keychain_ref: Option<&str>) -> Up
         expires_at_unix_ms: None,
         config_dir: None,
         keychain_ref: keychain_ref.map(str::to_owned),
+        metadata: None,
         set_active: true,
     }
 }
@@ -2664,6 +2733,7 @@ fn issue_303_auth_probe_invokes_helper_for_tier1_and_reports_failures_and_timeou
         expires_at_unix_ms: None,
         status: Some(ProfileStatus::Fresh),
         set_active: Some(true),
+        metadata: None,
         credential: Some(CredentialBlob::from_utf8(synthetic_api_fixture("Tier2"))?),
     })?;
     svc.set_probe_runner(Box::new(HelperProbeRunner::with_helper(
@@ -2952,6 +3022,7 @@ fn issue_335_failed_tier1_tunnel_switch_restores_prior_tunnel_record_and_clears_
             expires_at_unix_ms: None,
             config_dir: None,
             keychain_ref: None,
+            metadata: None,
             set_active: active,
         })?;
     }
@@ -3227,6 +3298,7 @@ fn issue_335_tier2_tier3_handoff_delivers_keychain_env_cleans_stale_files_and_su
             expires_at_unix_ms: None,
             config_dir: Some(dir_hint.into()),
             keychain_ref: None,
+            metadata: None,
             set_active: active,
         })?;
     }
@@ -3396,36 +3468,38 @@ fn authd_db_v1_to_v2_migration_preserves_rows_and_creates_pre_v2_backup(
         expires_at_unix_ms: None,
         config_dir: None,
         keychain_ref: None,
+        metadata: None,
         set_active: true,
     })?;
     drop(store_v1);
 
-    // 2. Open with current v2 binary -> triggers CHARTER §10.3 pre-v2 VACUUM INTO backup.
-    let (mut store_v2, out_v2) = AuthStore::open(&db_path)?;
-    assert_eq!(out_v2.previous_version, 1);
-    assert_eq!(out_v2.current_version, 2);
-    assert_eq!(out_v2.applied_versions, vec![2]);
-    let bak = pre_migration_backup_path(&db_path, 2);
-    assert_eq!(out_v2.pre_migration_backup, Some(bak.clone()));
+    // 2. Open with current v3 binary -> triggers CHARTER §10.3 pre-v3 VACUUM INTO backup.
+    let (mut store_v3, out_v3) = AuthStore::open(&db_path)?;
+    assert_eq!(out_v3.previous_version, 1);
+    assert_eq!(out_v3.current_version, 3);
+    assert_eq!(out_v3.applied_versions, vec![2, 3]);
+    let bak = pre_migration_backup_path(&db_path, 3);
+    assert_eq!(out_v3.pre_migration_backup, Some(bak.clone()));
     assert!(bak.exists());
     assert_eq!(fs::metadata(&bak)?.permissions().mode() & 0o777, 0o600);
     assert_eq!(read_sqlite_header_user_version(&bak)?, 1);
-    assert_eq!(read_sqlite_header_user_version(&db_path)?, 2);
+    assert_eq!(read_sqlite_header_user_version(&db_path)?, 3);
 
     let versions_path = db_path
         .parent()
         .ok_or("missing parent")?
         .join(owo_authd::DB_VERSIONS_FILENAME);
     let versions_raw = fs::read_to_string(&versions_path)?;
-    assert!(versions_raw.contains("\"user_version\": 2"));
-    assert!(versions_raw.contains("authd.db.pre-v2.bak"));
+    assert!(versions_raw.contains("\"user_version\": 3"));
+    assert!(versions_raw.contains("authd.db.pre-v3.bak"));
 
-    // 3. Existing v1 rows are preserved and new host_permissions table works immediately.
-    let profiles = store_v2.list_profiles("local")?;
+    // 3. Existing v1 rows are preserved and new host_permissions + metadata_json work immediately.
+    let profiles = store_v3.list_profiles("local")?;
     assert_eq!(profiles.len(), 1);
     assert_eq!(profiles[0].profile, "existing");
+    assert!(profiles[0].metadata.is_empty());
 
-    let perms = store_v2.upsert_host_permissions_batch(
+    let perms = store_v3.upsert_host_permissions_batch(
         "local",
         "dev.owo.mux",
         &[owo_authd::PermReportEntry {
@@ -3712,6 +3786,7 @@ fn issue_474_canonical_wire_tiers_and_legacy_tier2_resume_compat(
             expires_at_unix_ms: None,
             config_dir: None,
             keychain_ref: None,
+            metadata: None,
             set_active: false,
         })?;
     }
@@ -3777,5 +3852,832 @@ fn issue_474_canonical_wire_tiers_and_legacy_tier2_resume_compat(
         svc.store().list_pending_handoffs("local"),
         Err(AuthError::InvalidParams(_))
     ));
+    Ok(())
+}
+
+#[test]
+fn decoupled_providers_resolve_ref_and_metadata_secret_guard_478(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let tmp = TempDir::new()?;
+    let db_path = tmp.path().join("authd.db");
+    let (store, _) = AuthStore::open(&db_path)?;
+    let mut svc = AuthService::new(store, MemoryKeychainBackend::new(), AuthConfig::default());
+
+    let api_key = format!(
+        "{}03-DecoupledResolveRefFixture0123456789",
+        ["s", "k", "-", "a", "n", "t", "-", "a", "p", "i"].concat()
+    );
+    let _ = svc.login(&LoginRequest {
+        host_id: Some("local".to_owned()),
+        provider: ProviderId::Anthropic,
+        profile: "prod".to_owned(),
+        account_label: Some("Anthropic Prod".to_owned()),
+        config_dir: None,
+        expires_at_unix_ms: None,
+        status: None,
+        set_active: Some(true),
+        metadata: Some(BTreeMap::from([(
+            "ANTHROPIC_BASE_URL".to_owned(),
+            "https://api.anthropic.com".to_owned(),
+        )])),
+        credential: Some(CredentialBlob::from_utf8(api_key.clone())?),
+    })?;
+
+    // CloudAuth bedrock & vertex + ModelApi local with non-secret metadata.
+    let _ = svc.login(&LoginRequest {
+        host_id: Some("local".to_owned()),
+        provider: ProviderId::Bedrock,
+        profile: "corp".to_owned(),
+        account_label: Some("Bedrock Corp".to_owned()),
+        config_dir: None,
+        expires_at_unix_ms: None,
+        status: None,
+        set_active: Some(true),
+        metadata: Some(BTreeMap::from([
+            ("aws_profile".to_owned(), "corp-bedrock".to_owned()),
+            ("aws_region".to_owned(), "us-west-2".to_owned()),
+        ])),
+        credential: None,
+    })?;
+    let _ = svc.login(&LoginRequest {
+        host_id: Some("local".to_owned()),
+        provider: ProviderId::Vertex,
+        profile: "gcp".to_owned(),
+        account_label: Some("Vertex GCP".to_owned()),
+        config_dir: None,
+        expires_at_unix_ms: None,
+        status: None,
+        set_active: Some(true),
+        metadata: Some(BTreeMap::from([
+            ("project".to_owned(), "owo-vertex-prod".to_owned()),
+            ("location".to_owned(), "us-central1".to_owned()),
+        ])),
+        credential: None,
+    })?;
+    let _ = svc.login(&LoginRequest {
+        host_id: Some("local".to_owned()),
+        provider: ProviderId::Local,
+        profile: "ollama".to_owned(),
+        account_label: Some("Local Ollama".to_owned()),
+        config_dir: None,
+        expires_at_unix_ms: None,
+        status: None,
+        set_active: Some(true),
+        metadata: Some(BTreeMap::from([
+            (
+                "OPENAI_BASE_URL".to_owned(),
+                "http://127.0.0.1:11434/v1".to_owned(),
+            ),
+            ("OLLAMA_HOST".to_owned(), "http://127.0.0.1:11434".to_owned()),
+        ])),
+        credential: None,
+    })?;
+    let _ = svc.login(&LoginRequest {
+        host_id: Some("local".to_owned()),
+        provider: ProviderId::Claude,
+        profile: "legacy".to_owned(),
+        account_label: Some("Claude Legacy".to_owned()),
+        config_dir: Some("~/.claude-legacy".to_owned()),
+        expires_at_unix_ms: None,
+        status: None,
+        set_active: Some(true),
+        metadata: None,
+        credential: Some(CredentialBlob::from_utf8(api_key.clone())?),
+    })?;
+
+    let anth_ref = svc.resolve_ref(&ResolveRefRequest {
+        host_id: Some("local".to_owned()),
+        provider: ProviderId::Anthropic,
+        profile: None,
+    })?;
+    assert_eq!(anth_ref.provider_kind, ProviderKind::ModelApi);
+    assert_eq!(anth_ref.env_var, "ANTHROPIC_API_KEY");
+    assert_eq!(
+        anth_ref.keychain_ref.as_deref(),
+        Some("keychain://dev.owo.authd.local.anthropic/prod")
+    );
+    assert_eq!(
+        anth_ref.non_secret_env.get("ANTHROPIC_BASE_URL").map(String::as_str),
+        Some("https://api.anthropic.com")
+    );
+    assert!(!serde_json::to_string(&anth_ref)?.contains(&api_key));
+
+    let bedrock_ref = svc.resolve_ref(&ResolveRefRequest {
+        host_id: Some("local".to_owned()),
+        provider: ProviderId::Bedrock,
+        profile: None,
+    })?;
+    assert_eq!(bedrock_ref.provider_kind, ProviderKind::CloudAuth);
+    assert_eq!(bedrock_ref.env_var, "AWS_PROFILE");
+    assert!(bedrock_ref.keychain_ref.is_none());
+    assert_eq!(
+        bedrock_ref.non_secret_env.get("AWS_PROFILE").map(String::as_str),
+        Some("corp-bedrock")
+    );
+    assert_eq!(
+        bedrock_ref.non_secret_env.get("AWS_REGION").map(String::as_str),
+        Some("us-west-2")
+    );
+
+    let vertex_ref = svc.resolve_ref(&ResolveRefRequest {
+        host_id: Some("local".to_owned()),
+        provider: ProviderId::Vertex,
+        profile: None,
+    })?;
+    assert_eq!(vertex_ref.provider_kind, ProviderKind::CloudAuth);
+    assert_eq!(vertex_ref.env_var, "GOOGLE_CLOUD_PROJECT");
+    assert_eq!(
+        vertex_ref
+            .non_secret_env
+            .get("GOOGLE_CLOUD_PROJECT")
+            .map(String::as_str),
+        Some("owo-vertex-prod")
+    );
+    assert_eq!(
+        vertex_ref
+            .non_secret_env
+            .get("GOOGLE_CLOUD_LOCATION")
+            .map(String::as_str),
+        Some("us-central1")
+    );
+
+    let local_ref = svc.resolve_ref(&ResolveRefRequest {
+        host_id: Some("local".to_owned()),
+        provider: ProviderId::Local,
+        profile: None,
+    })?;
+    assert_eq!(local_ref.provider_kind, ProviderKind::ModelApi);
+    assert_eq!(local_ref.env_var, "OPENAI_BASE_URL");
+    assert_eq!(
+        local_ref
+            .non_secret_env
+            .get("OPENAI_BASE_URL")
+            .map(String::as_str),
+        Some("http://127.0.0.1:11434/v1")
+    );
+    assert_eq!(
+        local_ref.non_secret_env.get("OLLAMA_HOST").map(String::as_str),
+        Some("http://127.0.0.1:11434")
+    );
+
+    // Legacy AgentSession retains 100% unchanged Keychain URI and emits CLAUDE_CONFIG_DIR.
+    let claude_ref = svc.resolve_ref(&ResolveRefRequest {
+        host_id: Some("local".to_owned()),
+        provider: ProviderId::Claude,
+        profile: None,
+    })?;
+    assert_eq!(claude_ref.provider_kind, ProviderKind::AgentSession);
+    assert_eq!(
+        claude_ref.keychain_ref.as_deref(),
+        Some("keychain://dev.owo.authd.local.claude/legacy")
+    );
+    assert_eq!(
+        claude_ref
+            .non_secret_env
+            .get("CLAUDE_CONFIG_DIR")
+            .map(String::as_str),
+        Some("~/.claude-legacy")
+    );
+
+    // metadata_json secret-guard rejects both secret key names and raw credential values.
+    let bad_meta_key = svc.login(&LoginRequest {
+        host_id: Some("local".to_owned()),
+        provider: ProviderId::Bedrock,
+        profile: "bad-key".to_owned(),
+        account_label: None,
+        config_dir: None,
+        expires_at_unix_ms: None,
+        status: None,
+        set_active: Some(false),
+        metadata: Some(BTreeMap::from([(
+            "AWS_SECRET_ACCESS_KEY".to_owned(),
+            "not-a-secret".to_owned(),
+        )])),
+        credential: None,
+    });
+    assert!(matches!(bad_meta_key, Err(AuthError::SecretRejected { .. })));
+
+    let bad_meta_val = svc.login(&LoginRequest {
+        host_id: Some("local".to_owned()),
+        provider: ProviderId::Local,
+        profile: "bad-val".to_owned(),
+        account_label: None,
+        config_dir: None,
+        expires_at_unix_ms: None,
+        status: None,
+        set_active: Some(false),
+        metadata: Some(BTreeMap::from([(
+            "OPENAI_BASE_URL".to_owned(),
+            api_key.clone(),
+        )])),
+        credential: None,
+    });
+    assert!(matches!(bad_meta_val, Err(AuthError::SecretRejected { .. })));
+
+    // Flush WAL and confirm zero raw API key bytes entered authd.db.
+    assert!(svc.store().checkpoint_truncate()?);
+    let db_bytes = fs::read(&db_path)?;
+    assert!(
+        !db_bytes
+            .windows(api_key.len())
+            .any(|w| w == api_key.as_bytes()),
+        "raw credential leaked into authd.db"
+    );
+    Ok(())
+}
+
+#[test]
+fn anthropic_rejects_sk_ant_oat_consumer_oauth_with_three_part_fix_478(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let tmp = TempDir::new()?;
+    let (store, _) = AuthStore::open(&tmp.path().join("authd.db"))?;
+    let mut svc = AuthService::new(store, MemoryKeychainBackend::new(), AuthConfig::default());
+
+    let oauth_token = format!(
+        "{}01-ConsumerOAuthBlocked0123456789",
+        ["s", "k", "-", "a", "n", "t", "-", "o", "a", "t"].concat()
+    );
+    let oauth_upper = oauth_token.to_ascii_uppercase();
+
+    for candidate in [&oauth_token, &oauth_upper] {
+        let err = match svc.login(&LoginRequest {
+            host_id: Some("local".to_owned()),
+            provider: ProviderId::Anthropic,
+            profile: "consumer".to_owned(),
+            account_label: Some("Anthropic Consumer".to_owned()),
+            config_dir: None,
+            expires_at_unix_ms: None,
+            status: None,
+            set_active: Some(true),
+            metadata: None,
+            credential: Some(CredentialBlob::from_utf8(candidate.clone())?),
+        }) {
+            Err(e) => e,
+            Ok(_) => return Err("expected sk-ant-oat* to be rejected for anthropic".into()),
+        };
+        assert_eq!(err.error_code(), ErrorCode::SecretRejected);
+        let msg = err.to_string();
+        assert!(!msg.contains(candidate), "raw token echoed in error: {msg}");
+        assert!(msg.contains("sk-ant-api*"), "missing API key fix: {msg}");
+        assert!(msg.contains("bedrock"), "missing bedrock fix: {msg}");
+        assert!(msg.contains("vertex"), "missing vertex fix: {msg}");
+    }
+
+    // Fail-closed: neither Keychain nor SQLite was written.
+    assert_eq!(svc.keychain().entry_count()?, 0);
+    assert!(svc
+        .store()
+        .get_profile("local", ProviderId::Anthropic, "consumer")?
+        .is_none());
+
+    // Direct store_credential path also rejects sk-ant-oat* for anthropic.
+    svc.upsert_profile(&UpsertProfileInput {
+        host_id: "local".to_owned(),
+        provider: ProviderId::Anthropic,
+        profile: "existing".to_owned(),
+        account_label: "Existing Anthropic".to_owned(),
+        status: ProfileStatus::NeedsLogin,
+        expires_at_unix_ms: None,
+        config_dir: None,
+        keychain_ref: None,
+        metadata: None,
+        set_active: true,
+    })?;
+    let store_err = svc.store_credential(
+        "local",
+        ProviderId::Anthropic,
+        "existing",
+        &CredentialBlob::from_utf8(oauth_token.clone())?,
+    );
+    assert!(matches!(store_err, Err(AuthError::SecretRejected { .. })));
+    assert_eq!(svc.keychain().entry_count()?, 0);
+
+    // Standard Anthropic API key (sk-ant-api*) succeeds cleanly.
+    let standard_api = format!(
+        "{}03-StandardAnthropicKey0123456789",
+        ["s", "k", "-", "a", "n", "t", "-", "a", "p", "i"].concat()
+    );
+    let login_ok = svc.login(&LoginRequest {
+        host_id: Some("local".to_owned()),
+        provider: ProviderId::Anthropic,
+        profile: "existing".to_owned(),
+        account_label: None,
+        config_dir: None,
+        expires_at_unix_ms: None,
+        status: None,
+        set_active: Some(true),
+        metadata: None,
+        credential: Some(CredentialBlob::from_utf8(standard_api)?),
+    })?;
+    assert!(login_ok.has_credential);
+    assert_eq!(login_ok.status, ProfileStatus::Fresh);
+    assert_eq!(svc.keychain().entry_count()?, 1);
+
+    Ok(())
+}
+
+#[test]
+fn model_api_and_cloud_auth_probing_skips_fake_cli_version_and_checks_keychain_and_expiry_478(
+) -> Result<(), Box<dyn std::error::Error>> {
+    struct CountingProbeExecutor {
+        calls: AtomicUsize,
+    }
+    impl CliProbeExecutor for CountingProbeExecutor {
+        fn run_probe(&self, _program: &str, _args: &[&str]) -> CliProbeOutput {
+            self.calls.fetch_add(1, Ordering::AcqRel);
+            CliProbeOutput {
+                exit_ok: true,
+                stdout: "1.0.0".to_owned(),
+                stderr: String::new(),
+            }
+        }
+    }
+
+    // 1. CLI probe runner MUST NOT spawn fake `<bin> --version` subprocesses for ModelApi or CloudAuth.
+    let exec = CountingProbeExecutor {
+        calls: AtomicUsize::new(0),
+    };
+    for prov in [
+        ProviderId::Anthropic,
+        ProviderId::Openai,
+        ProviderId::Google,
+        ProviderId::Bedrock,
+        ProviderId::Vertex,
+        ProviderId::Openrouter,
+        ProviderId::Xai,
+        ProviderId::Kimi,
+        ProviderId::Local,
+    ] {
+        let obs = probe_provider_with_executor(&exec, prov, &["main".to_owned()], 1_800_000_000_000);
+        assert!(obs.is_empty(), "expected zero CLI probes for {prov}");
+    }
+    assert_eq!(exec.calls.load(Ordering::Acquire), 0);
+
+    // 2. auth.probe evaluates ModelApi strictly by Keychain presence + expires_at_unix_ms.
+    let tmp = TempDir::new()?;
+    let (store, _) = AuthStore::open(&tmp.path().join("authd.db"))?;
+    let mut svc = AuthService::new(store, MemoryKeychainBackend::new(), AuthConfig::default());
+
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_millis() as u64;
+    let fresh_exp = now_ms + 7_200_000;
+    let expiring_exp = now_ms + 600_000;
+    let expired_exp = now_ms.saturating_sub(60_000);
+
+    let sample_key = format!(
+        "{}03-ProbeFixtureKey0123456789abcd",
+        ["s", "k", "-", "a", "n", "t", "-", "a", "p", "i"].concat()
+    );
+    let _ = svc.login(&LoginRequest {
+        host_id: Some("local".to_owned()),
+        provider: ProviderId::Anthropic,
+        profile: "fresh".to_owned(),
+        account_label: None,
+        config_dir: None,
+        expires_at_unix_ms: Some(fresh_exp),
+        status: Some(ProfileStatus::Unknown),
+        set_active: Some(true),
+        metadata: None,
+        credential: Some(CredentialBlob::from_utf8(sample_key.clone())?),
+    })?;
+    let _ = svc.login(&LoginRequest {
+        host_id: Some("local".to_owned()),
+        provider: ProviderId::Openai,
+        profile: "expiring".to_owned(),
+        account_label: None,
+        config_dir: None,
+        expires_at_unix_ms: Some(expiring_exp),
+        status: Some(ProfileStatus::Fresh),
+        set_active: Some(true),
+        metadata: None,
+        credential: Some(CredentialBlob::from_utf8("openai-fixture-secret-1234")?),
+    })?;
+    let _ = svc.login(&LoginRequest {
+        host_id: Some("local".to_owned()),
+        provider: ProviderId::Kimi,
+        profile: "expired".to_owned(),
+        account_label: None,
+        config_dir: None,
+        expires_at_unix_ms: Some(expired_exp),
+        status: Some(ProfileStatus::Fresh),
+        set_active: Some(true),
+        metadata: None,
+        credential: Some(CredentialBlob::from_utf8("moonshot-fixture-secret-1234")?),
+    })?;
+    // ModelApi profile marked Fresh in SQLite but missing Keychain item must probe NeedsLogin!
+    svc.upsert_profile(&UpsertProfileInput {
+        host_id: "local".to_owned(),
+        provider: ProviderId::Openrouter,
+        profile: "missing-kc".to_owned(),
+        account_label: "Missing Keychain".to_owned(),
+        status: ProfileStatus::Fresh,
+        expires_at_unix_ms: Some(fresh_exp),
+        config_dir: None,
+        keychain_ref: None,
+        metadata: None,
+        set_active: true,
+    })?;
+    // Local ModelApi with OPENAI_BASE_URL metadata (no Keychain secret) probes Fresh.
+    let _ = svc.login(&LoginRequest {
+        host_id: Some("local".to_owned()),
+        provider: ProviderId::Local,
+        profile: "ollama".to_owned(),
+        account_label: None,
+        config_dir: None,
+        expires_at_unix_ms: None,
+        status: None,
+        set_active: Some(true),
+        metadata: Some(BTreeMap::from([(
+            "OPENAI_BASE_URL".to_owned(),
+            "http://127.0.0.1:11434/v1".to_owned(),
+        )])),
+        credential: None,
+    })?;
+    // CloudAuth Bedrock with AWS_PROFILE/AWS_REGION probes Fresh; empty Vertex probes NeedsLogin.
+    let _ = svc.login(&LoginRequest {
+        host_id: Some("local".to_owned()),
+        provider: ProviderId::Bedrock,
+        profile: "prod".to_owned(),
+        account_label: None,
+        config_dir: None,
+        expires_at_unix_ms: None,
+        status: None,
+        set_active: Some(true),
+        metadata: Some(BTreeMap::from([
+            ("AWS_PROFILE".to_owned(), "prod".to_owned()),
+            ("AWS_REGION".to_owned(), "us-east-1".to_owned()),
+        ])),
+        credential: None,
+    })?;
+    svc.upsert_profile(&UpsertProfileInput {
+        host_id: "local".to_owned(),
+        provider: ProviderId::Vertex,
+        profile: "empty".to_owned(),
+        account_label: "Empty Vertex".to_owned(),
+        status: ProfileStatus::Fresh,
+        expires_at_unix_ms: None,
+        config_dir: None,
+        keychain_ref: None,
+        metadata: None,
+        set_active: true,
+    })?;
+
+    let probed = svc.probe(&ProbeRequest {
+        host_id: Some("local".to_owned()),
+        provider: None,
+        profile: None,
+    })?;
+    let status_of = |prov: ProviderId, prof: &str| {
+        probed
+            .results
+            .iter()
+            .find(|e| e.provider == prov && e.profile == prof)
+            .map(|e| e.status)
+    };
+    assert_eq!(status_of(ProviderId::Anthropic, "fresh"), Some(ProfileStatus::Fresh));
+    assert_eq!(status_of(ProviderId::Openai, "expiring"), Some(ProfileStatus::Expiring));
+    assert_eq!(status_of(ProviderId::Kimi, "expired"), Some(ProfileStatus::NeedsLogin));
+    assert_eq!(
+        status_of(ProviderId::Openrouter, "missing-kc"),
+        Some(ProfileStatus::NeedsLogin)
+    );
+    assert_eq!(status_of(ProviderId::Local, "ollama"), Some(ProfileStatus::Fresh));
+    assert_eq!(status_of(ProviderId::Bedrock, "prod"), Some(ProfileStatus::Fresh));
+    assert_eq!(status_of(ProviderId::Vertex, "empty"), Some(ProfileStatus::NeedsLogin));
+    Ok(())
+}
+
+#[test]
+fn authd_db_v2_to_v3_migration_and_rollback_preserves_rows_and_permissions_478(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let tmp = TempDir::new()?;
+    let db_path = tmp.path().join("products").join("authd").join("authd.db");
+
+    // 1. Seed a real v2 authd.db (with #447 host_permissions + auth_profiles).
+    let v2_only = &authd_db_migrations()[..2];
+    let (mut store_v2, out_v2) = AuthStore::open_with_migrations(&db_path, v2_only)?;
+    assert_eq!(out_v2.current_version, 2);
+    store_v2.upsert_profile(&UpsertProfileInput {
+        host_id: "local".to_owned(),
+        provider: ProviderId::Claude,
+        profile: "legacy-v2".to_owned(),
+        account_label: "Claude v2".to_owned(),
+        status: ProfileStatus::Fresh,
+        expires_at_unix_ms: None,
+        config_dir: Some("~/.claude-v2".to_owned()),
+        keychain_ref: Some("keychain://dev.owo.authd.local.claude/legacy-v2".to_owned()),
+        metadata: None,
+        set_active: true,
+    })?;
+    let _ = store_v2.upsert_host_permissions_batch(
+        "local",
+        "dev.owo.mux",
+        &[owo_authd::PermReportEntry {
+            permission: "accessibility".to_owned(),
+            status: owo_authd::TccStatus::Granted,
+        }],
+    )?;
+    drop(store_v2);
+
+    // 2. Open with v3 binary -> creates 0600 VACUUM INTO .pre-v3.bak with v2 header & updates db-versions.json.
+    let (mut store_v3, out_v3) = AuthStore::open(&db_path)?;
+    assert_eq!(out_v3.previous_version, 2);
+    assert_eq!(out_v3.current_version, 3);
+    assert_eq!(out_v3.applied_versions, vec![3]);
+    let bak = pre_migration_backup_path(&db_path, 3);
+    assert_eq!(out_v3.pre_migration_backup, Some(bak.clone()));
+    assert!(bak.exists());
+    assert_eq!(fs::metadata(&bak)?.permissions().mode() & 0o777, 0o600);
+    assert_eq!(read_sqlite_header_user_version(&bak)?, 2);
+    assert_eq!(read_sqlite_header_user_version(&db_path)?, 3);
+
+    // Existing v2 rows + permissions survive; new metadata_json writes work immediately.
+    let legacy = store_v3
+        .get_profile("local", ProviderId::Claude, "legacy-v2")?
+        .ok_or("legacy-v2 profile lost")?;
+    assert_eq!(legacy.config_dir.as_deref(), Some("~/.claude-v2"));
+    assert!(legacy.metadata.is_empty());
+    assert_eq!(store_v3.list_host_permissions("local", None)?.len(), 1);
+
+    let bedrock = store_v3.upsert_profile(&UpsertProfileInput {
+        host_id: "local".to_owned(),
+        provider: ProviderId::Bedrock,
+        profile: "prod".to_owned(),
+        account_label: "Bedrock Prod".to_owned(),
+        status: ProfileStatus::Fresh,
+        expires_at_unix_ms: None,
+        config_dir: None,
+        keychain_ref: None,
+        metadata: Some(BTreeMap::from([
+            ("AWS_PROFILE".to_owned(), "prod".to_owned()),
+            ("AWS_REGION".to_owned(), "us-east-1".to_owned()),
+        ])),
+        set_active: true,
+    })?;
+    assert_eq!(
+        bedrock.metadata.get("AWS_REGION").map(String::as_str),
+        Some("us-east-1")
+    );
+    drop(store_v3);
+
+    // 3. Rollback simulation: restore .pre-v3.bak to a clean path and open with v2 binary.
+    let rolled_back = tmp.path().join("rollback").join("authd.db");
+    fs::create_dir_all(rolled_back.parent().ok_or("missing parent")?)?;
+    fs::set_permissions(
+        rolled_back.parent().ok_or("missing parent")?,
+        fs::Permissions::from_mode(0o700),
+    )?;
+    fs::copy(&bak, &rolled_back)?;
+    fs::set_permissions(&rolled_back, fs::Permissions::from_mode(0o600))?;
+    let (restored_v2, out_rb) = AuthStore::open_with_migrations(&rolled_back, v2_only)?;
+    assert_eq!(out_rb.current_version, 2);
+    assert!(restored_v2
+        .get_profile("local", ProviderId::Claude, "legacy-v2")?
+        .is_some());
+    assert!(restored_v2
+        .get_profile("local", ProviderId::Bedrock, "prod")?
+        .is_none());
+    assert_eq!(restored_v2.list_host_permissions("local", None)?.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn live_owod_resolve_ref_and_decoupled_auth_keeps_zero_secrets_in_wire_state_and_logs_478(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let tmp = TempDir::new()?;
+    let sock_path = tmp.path().join("owod.sock");
+    let hub_dir = tmp.path().join("hub");
+    let hub = MicrokernelHub::open(HubConfig::in_dir(&hub_dir))?;
+    let mut server = HubServer::bind(&sock_path, hub)?;
+
+    let db_path = tmp.path().join("authd").join("authd.db");
+    let (store, _) = AuthStore::open(&db_path)?;
+    let svc = AuthService::new(store, MemoryKeychainBackend::new(), AuthConfig::default());
+    let mut daemon = AuthDaemon::connect(&sock_path, Duration::from_secs(2), svc)?;
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_bg = Arc::clone(&stop);
+    let auth_thread = thread::spawn(move || daemon.run_until(&stop_bg));
+
+    let api_secret = format!(
+        "{}03-LiveHubResolveRefFixture0123456789",
+        ["s", "k", "-", "a", "n", "t", "-", "a", "p", "i"].concat()
+    );
+    let oauth_secret = format!(
+        "{}01-LiveHubOAuthBlocked0123456789",
+        ["s", "k", "-", "a", "n", "t", "-", "o", "a", "t"].concat()
+    );
+
+    let mut cli = connect_client(&sock_path, PeerRole::Client, "cli-478-test", None)?;
+
+    // 1. Login anthropic ModelApi profile with API key.
+    let login_res = cli.call(
+        "service.call",
+        to_map(json!({
+            "service_id": "auth",
+            "action": "login",
+            "arguments": {
+                "host_id": "local",
+                "provider": "anthropic",
+                "profile": "team",
+                "credential": api_secret,
+            }
+        }))?,
+    )?;
+    assert_eq!(login_res.get("provider_kind").and_then(Value::as_str), Some("model_api"));
+    assert_eq!(login_res.get("has_credential").and_then(Value::as_bool), Some(true));
+    assert!(!serde_json::to_string(&login_res)?.contains(&api_secret));
+
+    // 2. Reject sk-ant-oat* over live owod.sock with SecretRejected.
+    let oauth_err = cli.call(
+        "service.call",
+        to_map(json!({
+            "service_id": "auth",
+            "action": "login",
+            "arguments": {
+                "host_id": "local",
+                "provider": "anthropic",
+                "profile": "blocked",
+                "credential": oauth_secret,
+            }
+        }))?,
+    );
+    match oauth_err {
+        Err(err) => {
+            assert_eq!(err.error_code(), ErrorCode::SecretRejected);
+            let s = err.to_string();
+            assert!(!s.contains(&oauth_secret));
+            assert!(s.contains("bedrock"));
+            assert!(s.contains("vertex"));
+        }
+        Ok(_) => return Err("expected SecretRejected over owod.sock".into()),
+    }
+
+    // 3. Call auth.resolve_ref over live owod.sock and verify metadata-only response.
+    let resolved = cli.call(
+        "service.call",
+        to_map(json!({
+            "service_id": "auth",
+            "action": "resolve_ref",
+            "arguments": {
+                "host_id": "local",
+                "provider": "anthropic"
+            }
+        }))?,
+    )?;
+    assert_eq!(resolved.get("provider").and_then(Value::as_str), Some("anthropic"));
+    assert_eq!(resolved.get("profile").and_then(Value::as_str), Some("team"));
+    assert_eq!(resolved.get("provider_kind").and_then(Value::as_str), Some("model_api"));
+    assert_eq!(resolved.get("env_var").and_then(Value::as_str), Some("ANTHROPIC_API_KEY"));
+    assert_eq!(
+        resolved.get("keychain_ref").and_then(Value::as_str),
+        Some("keychain://dev.owo.authd.local.anthropic/team")
+    );
+    assert!(!serde_json::to_string(&resolved)?.contains(&api_secret));
+
+    // 4. Inspect StateTable via state.get — zero raw secrets!
+    let state = cli.call(
+        "state.get",
+        to_map(json!({ "service_id": "auth", "key": "host.local" }))?,
+    )?;
+    let state_str = serde_json::to_string(&state)?;
+    assert!(!state_str.contains(&api_secret));
+    assert!(!state_str.contains(&oauth_secret));
+
+    drop(cli);
+    stop.store(true, Ordering::SeqCst);
+    auth_thread
+        .join()
+        .map_err(|_| "authd thread panicked")??;
+    server.stop();
+
+    // 5. Inspect authd.db, owo.db, and owo-log.db bytes on disk: ZERO raw secrets!
+    for path in [db_path, hub_dir.join("owo.db"), hub_dir.join("owo-log.db")] {
+        if path.exists() {
+            let bytes = fs::read(&path)?;
+            for secret in [&api_secret, &oauth_secret] {
+                assert!(
+                    !bytes
+                        .windows(secret.len())
+                        .any(|w| w == secret.as_bytes()),
+                    "raw secret leaked into {}",
+                    path.display()
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn adversarial_slug_metadata_and_resolve_ref_fuzzing_478() -> Result<(), Box<dyn std::error::Error>>
+{
+    let tmp = TempDir::new()?;
+    let (store, _) = AuthStore::open(&tmp.path().join("authd.db"))?;
+    let cfg = AuthConfig::from_provider_names(["anthropic", "bedrock"], true)?;
+    let mut svc = AuthService::new(store, MemoryKeychainBackend::new(), cfg);
+
+    // 1. Host wildcard 'all' rejected on resolve_ref.
+    assert!(matches!(
+        svc.resolve_ref(&ResolveRefRequest {
+            host_id: Some("all".to_owned()),
+            provider: ProviderId::Anthropic,
+            profile: None,
+        }),
+        Err(AuthError::InvalidParams(_))
+    ));
+
+    // 2. Disabled provider rejected fail-closed on resolve_ref.
+    assert!(matches!(
+        svc.resolve_ref(&ResolveRefRequest {
+            host_id: Some("local".to_owned()),
+            provider: ProviderId::Openai,
+            profile: None,
+        }),
+        Err(AuthError::ProviderDisabled { .. })
+    ));
+
+    // 3. Unknown extra fields rejected by deny_unknown_fields on resolve_ref.
+    assert!(matches!(
+        svc.dispatch_action(
+            "auth.resolve_ref",
+            json!({
+                "host_id": "local",
+                "provider": "anthropic",
+                "return_raw_secret": true
+            })
+        ),
+        Err(AuthError::InvalidParams(_))
+    ));
+
+    // 4. Adversarial profile slugs (path traversal, leading dash, NUL, raw token markers).
+    let raw_gh = synthetic_bearer_fixture("Fuzz");
+    let raw_oat = format!(
+        "{}01-FuzzOAuthToken0123456789",
+        ["s", "k", "-", "a", "n", "t", "-", "o", "a", "t"].concat()
+    );
+    for bad_slug in [
+        "",
+        "-leading-dash",
+        "../etc/passwd",
+        "bad\0nul",
+        "spaces not allowed",
+        &raw_gh,
+        &raw_oat,
+    ] {
+        assert!(
+            svc.resolve_ref(&ResolveRefRequest {
+                host_id: Some("local".to_owned()),
+                provider: ProviderId::Anthropic,
+                profile: Some(bad_slug.to_owned()),
+            })
+            .is_err(),
+            "expected adversarial slug to fail: {bad_slug:?}"
+        );
+    }
+
+    // 5. Adversarial metadata payloads (secret keys, embedded JWT/Bearer/OAuth, oversized >4 KiB).
+    let oversized_meta: BTreeMap<String, String> = (0..20)
+        .map(|i| (format!("KEY_{i}"), "a".repeat(300)))
+        .collect();
+    assert!(matches!(
+        svc.login(&LoginRequest {
+            host_id: Some("local".to_owned()),
+            provider: ProviderId::Bedrock,
+            profile: "oversize".to_owned(),
+            account_label: None,
+            config_dir: None,
+            expires_at_unix_ms: None,
+            status: None,
+            set_active: Some(false),
+            metadata: Some(oversized_meta),
+            credential: None,
+        }),
+        Err(AuthError::InvalidParams(_))
+    ));
+
+    let jwt = format!(
+        "{}hbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.sig",
+        ["e", "y", "J"].concat()
+    );
+    let bearer = format!("{} SuperSecretBearerToken12345", ["B", "e", "a", "r", "e", "r"].concat());
+    for secret_val in [jwt, bearer, raw_oat] {
+        assert!(matches!(
+            svc.login(&LoginRequest {
+                host_id: Some("local".to_owned()),
+                provider: ProviderId::Bedrock,
+                profile: "fuzz-secret".to_owned(),
+                account_label: None,
+                config_dir: None,
+                expires_at_unix_ms: None,
+                status: None,
+                set_active: Some(false),
+                metadata: Some(BTreeMap::from([("AWS_REGION".to_owned(), secret_val)])),
+                credential: None,
+            }),
+            Err(AuthError::SecretRejected { .. })
+        ));
+    }
+
     Ok(())
 }

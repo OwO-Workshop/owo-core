@@ -49,6 +49,7 @@ fn exercise(root: &Path, entry: Option<Entry>) -> Result<Value> {
         expires_at_unix_ms: None,
         config_dir: None,
         keychain_ref: None,
+        metadata: None,
         set_active: true,
     })?;
     let mut daemon = AuthDaemon::connect(&socket, LIMIT, owner)?;
@@ -132,6 +133,7 @@ fn exercise_auth_probe(root: &Path, entry: Entry) -> Result<Value> {
         expires_at_unix_ms: None,
         config_dir: None,
         keychain_ref: None,
+        metadata: None,
         set_active: true,
     })?;
     owner.set_probe_runner(Box::new(HelperProbeRunner::with_helper(helper, LIMIT)));
