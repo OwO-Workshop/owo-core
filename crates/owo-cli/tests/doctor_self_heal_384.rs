@@ -21,7 +21,8 @@ use owo_cli::doctor_backup::{
     check_app_launch_env, discover_component_manifests_in_roots, extract_dr_subject_ou,
     is_valid_settings_url, parse_codesign_output, parse_ps_output, run_command_probe_bounded,
     run_doctor_with_host, run_doctor_with_roots, CodesignInfo, CommandProbeOutput,
-    DoctorCheckResult, DoctorHostContext, HostInspector, ManifestDiscoveryRoots, RunningProcess,
+    DoctorCheckResult, DoctorHostContext, HostInspector, ManifestDiscoveryRoots, ProcessType,
+    RunningProcess,
 };
 use owo_cli::rpc_client::RpcError;
 use owo_ctl::{
@@ -1839,6 +1840,275 @@ fn review_ratchets_app_launch_ps_cellar_sandbox_and_ptyd_protection() -> TestRes
         ptyd_runner.calls
     );
     assert!(fs::read_to_string(&ptyd_plist)?.contains("<key>AssociatedBundleIdentifiers</key>"));
+
+    Ok(())
+}
+
+#[test]
+fn process_type_parses_valid_variants_and_fails_closed_on_invalid_inputs() -> TestResult {
+    let tmp = ScopedDir::new("pcores-parse-valid")?;
+    let owo_home = tmp.path().join("owo");
+    let prefix = tmp.path().join("prefix");
+    setup_owo_home(&owo_home)?;
+
+    let cases = [
+        ("svc-interactive", Some("Interactive"), ProcessType::Interactive),
+        ("svc-standard", Some("Standard"), ProcessType::Standard),
+        ("svc-adaptive", Some("Adaptive"), ProcessType::Adaptive),
+        ("svc-background", Some("Background"), ProcessType::Background),
+        ("svc-default", None, ProcessType::Background),
+    ];
+    for (svc_id, raw_pt, _) in &cases {
+        let mut launch = json!({
+            "label": format!("dev.owo.{svc_id}"),
+            "bin_rel": format!("libexec/{svc_id}")
+        });
+        if let Some(pt) = raw_pt {
+            if let Some(obj) = launch.as_object_mut() {
+                obj.insert("process_type".to_owned(), json!(pt));
+            }
+        }
+        write_json_0600(
+            &prefix.join(format!("share/owo/components/{svc_id}.json")),
+            &json!({
+                "schema_version": 2,
+                "service_id": svc_id,
+                "version": "2.0.0",
+                "launch": launch
+            }),
+        )?;
+    }
+
+    let roots = common::isolated_roots(&owo_home, Some(prefix.clone()));
+    let manifests = discover_component_manifests_in_roots(&roots)?;
+    let env = DaemonEnv {
+        owo_home: owo_home.clone(),
+        plist_dir: tmp.path().join("LaunchAgents"),
+        uid: 501,
+        owod_bin: prefix.join("bin/owod"),
+        socket_path: owo_home.join("global/run/owod.sock"),
+        label: OWOD_LAUNCHD_LABEL.to_owned(),
+        path: "/usr/bin:/bin".to_owned(),
+    };
+
+    for (svc_id, _, expected) in cases {
+        let m = manifests
+            .iter()
+            .find(|m| m.service_id == svc_id)
+            .ok_or_else(|| format!("missing discovered manifest for {svc_id}"))?;
+        assert_eq!(m.launch_process_type, expected);
+        let xml = render_component_plist(&env, m, &prefix.join(format!("libexec/{svc_id}")))?;
+        let expected_tag = format!(
+            "<key>ProcessType</key>\n  <string>{}</string>",
+            expected.as_plist_str()
+        );
+        assert!(
+            xml.contains(&expected_tag),
+            "plist for {svc_id} missing '{expected_tag}':\n{xml}"
+        );
+    }
+
+    for (idx, bad_val) in [
+        json!("interactive"),
+        json!("Realtime"),
+        json!(""),
+        json!(null),
+        json!(42),
+        json!(true),
+        json!(["Interactive"]),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let bad_tmp = ScopedDir::new(&format!("pcores-parse-bad-{idx}"))?;
+        let bad_home = bad_tmp.path().join("owo");
+        let bad_prefix = bad_tmp.path().join("prefix");
+        setup_owo_home(&bad_home)?;
+        write_json_0600(
+            &bad_prefix.join("share/owo/components/bad.json"),
+            &json!({
+                "schema_version": 2,
+                "service_id": "bad",
+                "version": "2.0.0",
+                "launch": {
+                    "label": "dev.owo.bad",
+                    "bin_rel": "libexec/owo-bad",
+                    "process_type": bad_val
+                }
+            }),
+        )?;
+        let bad_roots = common::isolated_roots(&bad_home, Some(bad_prefix));
+        match discover_component_manifests_in_roots(&bad_roots) {
+            Err(RpcError::InvalidArgument(msg)) => {
+                assert!(
+                    msg.contains("launch.process_type"),
+                    "expected launch.process_type error for {bad_val}, got: {msg}"
+                );
+            }
+            other => {
+                return Err(format!(
+                    "expected InvalidArgument for launch.process_type={bad_val}, got: {other:?}"
+                )
+                .into());
+            }
+        }
+    }
+
+    Ok(())
+}
+
+#[test]
+fn owod_standard_ptyd_interactive_and_doctor_detects_process_type_drift_edge_cases() -> TestResult {
+    let tmp = ScopedDir::new("pcores-drift")?;
+    let owo_home = tmp.path().join("owo");
+    let plist_dir = tmp.path().join("LaunchAgents");
+    let prefix = tmp.path().join("prefix");
+    setup_owo_home(&owo_home)?;
+    fs::create_dir_all(&plist_dir)?;
+    write_exec_script(&prefix.join("bin/owod"), "#!/bin/sh\nexit 0\n")?;
+    write_exec_script(&prefix.join("libexec/owo-ptyd"), "#!/bin/sh\nexit 0\n")?;
+
+    // Copy the real workspace `crates/owo-ptyd/owo-component.json` manifest into the staged prefix.
+    let workspace_ptyd_manifest =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../owo-ptyd/owo-component.json");
+    let staged_ptyd_manifest = prefix.join("share/owo/components/ptyd.json");
+    if let Some(parent) = staged_ptyd_manifest.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(&staged_ptyd_manifest, fs::read_to_string(&workspace_ptyd_manifest)?)?;
+    fs::set_permissions(&staged_ptyd_manifest, fs::Permissions::from_mode(0o600))?;
+
+    let env = DaemonEnv {
+        owo_home: owo_home.clone(),
+        plist_dir: plist_dir.clone(),
+        uid: 501,
+        owod_bin: prefix.join("bin/owod"),
+        socket_path: owo_home.join("global/run/owod.sock"),
+        label: OWOD_LAUNCHD_LABEL.to_owned(),
+        path: "/usr/bin:/bin".to_owned(),
+    };
+    let roots = common::isolated_roots(&owo_home, Some(prefix.clone()));
+    let manifests = discover_component_manifests_in_roots(&roots)?;
+    let ptyd_manifest = manifests
+        .iter()
+        .find(|m| m.service_id == "ptyd")
+        .ok_or("missing staged ptyd manifest")?;
+    assert_eq!(ptyd_manifest.launch_process_type, ProcessType::Interactive);
+
+    let hub_xml = render_owod_plist(&env)?;
+    assert!(hub_xml.contains("<key>ProcessType</key>\n  <string>Standard</string>"));
+    assert!(!hub_xml.contains("<string>Background</string>"));
+
+    let ptyd_xml = render_component_plist(&env, ptyd_manifest, &prefix.join("libexec/owo-ptyd"))?;
+    assert!(ptyd_xml.contains("<key>ProcessType</key>\n  <string>Interactive</string>"));
+    assert!(!ptyd_xml.contains("<string>Background</string>"));
+
+    let ptyd_plist_path = plist_dir.join(format!("{PTYD_LAUNCHD_LABEL}.plist"));
+
+    // 1. Legacy Background plists trigger ProcessType drift on both owod and ptyd.
+    let legacy_hub = hub_xml.replace(
+        "<key>ProcessType</key>\n  <string>Standard</string>",
+        "<key>ProcessType</key>\n  <string>Background</string>",
+    );
+    let legacy_ptyd = ptyd_xml.replace(
+        "<key>ProcessType</key>\n  <string>Interactive</string>",
+        "<key>ProcessType</key>\n  <string>Background</string>",
+    );
+    fs::write(env.plist_path(), &legacy_hub)?;
+    fs::set_permissions(env.plist_path(), fs::Permissions::from_mode(0o600))?;
+    fs::write(&ptyd_plist_path, &legacy_ptyd)?;
+    fs::set_permissions(&ptyd_plist_path, fs::Permissions::from_mode(0o600))?;
+
+    let mut check_runner = FakeLaunchctl::new(Vec::new());
+    let checks = check_launch_agents_full(&env, &roots, false, &mut check_runner, false);
+    assert!(find_check(&checks, "launchd.dev.owo.owod.plist")
+        .is_some_and(|c| c.status == "failed" && c.message.contains("ProcessType drifted")));
+    assert!(find_check(&checks, "launchd.dev.owo.ptyd.plist")
+        .is_some_and(|c| c.status == "failed" && c.message.contains("ProcessType drifted")));
+
+    // 2. Missing ProcessType, malformed <array><string>, padded whitespace, and nested
+    //    EnvironmentVariables.ProcessType shadowing must all still be caught as drift.
+    let shadowed_missing_hub = hub_xml
+        .replace(
+            "<key>OWO_HOME</key>",
+            "<key>ProcessType</key>\n    <string>Standard</string>\n    <key>OWO_HOME</key>",
+        )
+        .replace("<key>ProcessType</key>\n  <string>Standard</string>", "");
+    let malformed_ptyd = ptyd_xml.replace(
+        "<key>ProcessType</key>\n  <string>Interactive</string>",
+        "<key>ProcessType</key>\n  <array><string>Interactive</string></array>",
+    );
+    fs::write(env.plist_path(), &shadowed_missing_hub)?;
+    fs::write(&ptyd_plist_path, &malformed_ptyd)?;
+    let edge_checks = check_launch_agents_full(&env, &roots, false, &mut check_runner, false);
+    assert!(find_check(&edge_checks, "launchd.dev.owo.owod.plist")
+        .is_some_and(|c| c.status == "failed" && c.message.contains("found missing")));
+    assert!(find_check(&edge_checks, "launchd.dev.owo.ptyd.plist")
+        .is_some_and(|c| c.status == "failed" && c.message.contains("found missing")));
+
+    let padded_hub = hub_xml.replace("<string>Standard</string>", "<string> Standard </string>");
+    fs::write(env.plist_path(), &padded_hub)?;
+    let padded_checks = check_launch_agents_full(&env, &roots, false, &mut check_runner, false);
+    assert!(find_check(&padded_checks, "launchd.dev.owo.owod.plist")
+        .is_some_and(|c| c.status == "failed" && c.message.contains("ProcessType drifted")));
+
+    // 3. --fix repairs both legacy Background plists: reloads dev.owo.owod and updates
+    //    dev.owo.ptyd on disk at 0600 without booting out live PTY sessions.
+    fs::write(env.plist_path(), &legacy_hub)?;
+    fs::write(&ptyd_plist_path, &legacy_ptyd)?;
+    let mut fix_runner = FakeLaunchctl::new(vec![
+        CommandOutput {
+            exit_code: 0,
+            stdout: String::new(),
+            stderr: String::new(),
+        },
+        CommandOutput {
+            exit_code: 0,
+            stdout: String::new(),
+            stderr: String::new(),
+        },
+    ]);
+    let fixed = check_launch_agents_full(&env, &roots, true, &mut fix_runner, false);
+    assert_eq!(
+        find_check(&fixed, "launchd.dev.owo.owod.plist").map(|c| c.status.as_str()),
+        Some("fixed")
+    );
+    assert_eq!(
+        find_check(&fixed, "launchd.dev.owo.ptyd.plist").map(|c| c.status.as_str()),
+        Some("fixed")
+    );
+    assert!(
+        fix_runner
+            .calls
+            .iter()
+            .any(|call| call.iter().any(|arg| arg.contains(OWOD_LAUNCHD_LABEL))),
+        "expected dev.owo.owod to be reloaded on ProcessType repair: {:?}",
+        fix_runner.calls
+    );
+    assert!(
+        fix_runner
+            .calls
+            .iter()
+            .all(|call| !call.iter().any(|arg| arg.contains(PTYD_LAUNCHD_LABEL))),
+        "dev.owo.ptyd metadata repair must never boot out live PTY sessions: {:?}",
+        fix_runner.calls
+    );
+    assert!(fs::read_to_string(env.plist_path())?
+        .contains("<key>ProcessType</key>\n  <string>Standard</string>"));
+    assert!(fs::read_to_string(&ptyd_plist_path)?
+        .contains("<key>ProcessType</key>\n  <string>Interactive</string>"));
+
+    // 4. Subsequent check-only pass reports both plists ok.
+    let mut verify_runner = FakeLaunchctl::new(Vec::new());
+    let rechecked = check_launch_agents_full(&env, &roots, false, &mut verify_runner, false);
+    assert_eq!(
+        find_check(&rechecked, "launchd.dev.owo.owod.plist").map(|c| c.status.as_str()),
+        Some("ok")
+    );
+    assert_eq!(
+        find_check(&rechecked, "launchd.dev.owo.ptyd.plist").map(|c| c.status.as_str()),
+        Some("ok")
+    );
 
     Ok(())
 }

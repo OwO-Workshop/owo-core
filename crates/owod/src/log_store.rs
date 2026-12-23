@@ -706,6 +706,9 @@ impl LogStore {
         let handle = thread::Builder::new()
             .name("owod-log-writer".to_owned())
             .spawn(move || {
+                if let Err(err) = owo_ctl::set_current_thread_qos(owo_ctl::ThreadQos::Utility) {
+                    eprintln!("owod: failed to set Utility QoS on owod-log-writer: {err}");
+                }
                 run_writer_loop(
                     conn,
                     &writer_db_path,
