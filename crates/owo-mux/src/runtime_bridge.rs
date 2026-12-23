@@ -13890,6 +13890,7 @@ mod tests {
             setup_commands: vec!["mkdir -p .skills && echo ok > .skills/matt".into()],
             command: "agy".into(),
             args: vec!["--dangerously-skip-permissions".into()],
+            auth_providers: Vec::new(),
         };
 
         // 1. Hydrate from owod config map (mux.session_presets + mux.default_session_preset).

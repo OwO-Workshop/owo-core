@@ -25,7 +25,7 @@ static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
 enum Operation {
     List,
     Get { id: String },
-    Upsert { preset: CustomSessionPreset },
+    Upsert { preset: Box<CustomSessionPreset> },
     Remove { id: String },
 }
 
@@ -127,6 +127,7 @@ impl Catalog {
                 return Ok(out);
             }
             Operation::Upsert { preset } => {
+                let preset = *preset;
                 if let Some(entry) = entries.iter_mut().find(|p| p.id == preset.id) {
                     *entry = preset;
                 } else {
@@ -191,12 +192,30 @@ impl Catalog {
                 &preset.setup_commands,
             );
             let normalized_kind = validate_agent_kind(&preset.agent_kind).map_err(invalid)?;
-            params.provider = (normalized_kind != "shell").then_some(normalized_kind);
+            params.agent_kind = (normalized_kind != "shell").then_some(normalized_kind.clone());
+            if !preset.auth_providers.is_empty() && params.auth_bindings.is_empty() {
+                params.auth_bindings = preset
+                    .auth_providers
+                    .iter()
+                    .map(|p| crate::db::AuthBinding {
+                        provider: p.clone(),
+                        profile: None,
+                    })
+                    .collect();
+            }
+            // Only populate legacy `provider` when no decoupled `auth_bindings` are active so
+            // legacy `auth_handoff` on `agent_kind` never falsely restarts decoupled sessions.
+            params.provider = if params.auth_bindings.is_empty() && normalized_kind != "shell" {
+                Some(normalized_kind)
+            } else {
+                None
+            };
             return Ok(created);
         }
 
         if let Some(manifest) = agents.list().iter().find(|m| m.id == id) {
             if manifest.id == "shell" {
+                params.agent_kind = None;
                 params.provider = None;
             } else {
                 let cmd = manifest.command.as_deref().ok_or_else(|| {
@@ -204,7 +223,11 @@ impl Catalog {
                 })?;
                 (params.program, params.args) =
                     build_launch_program_and_args(cmd, &manifest.args, &[]);
-                params.provider = Some(manifest.id.clone());
+                params.agent_kind = Some(manifest.id.clone());
+                params.provider = params
+                    .auth_bindings
+                    .is_empty()
+                    .then(|| manifest.id.clone());
             }
             return Ok(None);
         }

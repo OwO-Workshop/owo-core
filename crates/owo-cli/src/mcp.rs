@@ -422,6 +422,10 @@ fn visible_plugins_retryable<S: Read + Write>(
     }
 }
 
+/// Local CLI-only raw-secret commands that MUST NEVER be exposed via `owo mcp` (`CHARTER.md` §10.6),
+/// even if a misconfigured or spoofed service advertises them in `service.discover`.
+const FORBIDDEN_MCP_TOOLS: &[&str] = &["owo_auth_key", "owo_auth_exec"];
+
 /// Builds a sanitized, policy-gated [`McpCatalog`] from `service.discover` output and the set of
 /// explicitly enabled third-party plugins.
 #[must_use]
@@ -468,8 +472,10 @@ pub fn build_mcp_catalog(
             let Some((tool_name, action)) = mcp_tool_name(&product.service_id, &cmd.name) else {
                 continue;
             };
-            // Discovery must agree with tools/call when a product claims a kernel route.
-            if reserved_kernel_tools.contains(&tool_name) {
+            // Discovery must agree with tools/call when a product claims a kernel route or forbidden raw-secret tool.
+            if reserved_kernel_tools.contains(&tool_name)
+                || FORBIDDEN_MCP_TOOLS.contains(&tool_name.as_str())
+            {
                 continue;
             }
             by_name
@@ -1147,6 +1153,13 @@ impl<S: Read + Write> McpServer<S> {
         let Some(tool_name) = params_obj.get("name").and_then(Value::as_str) else {
             return json_rpc_error(req_id, -32602, "tools/call requires string params.name");
         };
+        if FORBIDDEN_MCP_TOOLS.contains(&tool_name) {
+            return json_rpc_error(
+                req_id,
+                -32601,
+                &format!("tool '{tool_name}' is CLI-only and forbidden over MCP"),
+            );
+        }
         let arguments = match params_obj.get("arguments") {
             None | Some(Value::Null) => Map::new(),
             Some(Value::Object(map)) => map.clone(),

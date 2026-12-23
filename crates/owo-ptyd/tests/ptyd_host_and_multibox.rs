@@ -722,6 +722,8 @@ fn auth_handoff_hook_supports_tier1_instant_and_tier2_tier3_markdown_respawn() -
         rows: 24,
         provider: Some("gh".into()),
         auth_profile: Some("personal".into()),
+        agent_kind: None,
+        auth_bindings: Vec::new(),
         spawn_pty: true,
     })?;
     let claude_view = svc.create_session(CreateSessionParams {
@@ -739,6 +741,8 @@ fn auth_handoff_hook_supports_tier1_instant_and_tier2_tier3_markdown_respawn() -
         rows: 24,
         provider: Some("claude".into()),
         auth_profile: Some("personal".into()),
+        agent_kind: None,
+        auth_bindings: Vec::new(),
         spawn_pty: true,
     })?;
 
@@ -842,6 +846,8 @@ fn regression_state_budget_trimmed_ids_persisted_tail_and_handoff_recovery() -> 
         rows: 24,
         provider: Some("claude".into()),
         auth_profile: Some("personal".into()),
+        agent_kind: None,
+        auth_bindings: Vec::new(),
         spawn_pty: true,
     })?;
     assert_eq!(padded.session.session_id, "s-pad");
@@ -870,6 +876,8 @@ fn regression_state_budget_trimmed_ids_persisted_tail_and_handoff_recovery() -> 
         rows: 24,
         provider: None,
         auth_profile: None,
+        agent_kind: None,
+        auth_bindings: Vec::new(),
         spawn_pty: false,
     })?;
     let big_scrollback = "line-a\nline-b\nline-c\n".repeat(12_000); // ~252 KiB > 192 KiB RPC cap
@@ -906,6 +914,8 @@ fn regression_state_budget_trimmed_ids_persisted_tail_and_handoff_recovery() -> 
             rows: 24,
             provider: None,
             auth_profile: None,
+            agent_kind: None,
+            auth_bindings: Vec::new(),
             spawn_pty: false,
         })?;
     }
@@ -1220,6 +1230,8 @@ fn pty_log_bounded_queue_never_blocks_when_owod_disconnected() -> TestResult {
         rows: 24,
         provider: None,
         auth_profile: None,
+        agent_kind: None,
+        auth_bindings: Vec::new(),
         spawn_pty: true,
     })?;
     assert!(view.live);
@@ -1660,6 +1672,8 @@ fn issue_150_reconnect_clears_stale_controlmaster_and_handles_ssm() -> TestResul
         rows: 24,
         provider: None,
         auth_profile: None,
+        agent_kind: None,
+        auth_bindings: Vec::new(),
         spawn_pty: true,
     })?;
     let ssm_connected = svc.reconnect_box("ssm-box")?;
@@ -2549,6 +2563,8 @@ fn a8_2_and_a8_4_command_timeout_killpg_and_reconnect_polls_and_replaces_stale_s
         rows: 24,
         provider: None,
         auth_profile: None,
+        agent_kind: None,
+        auth_bindings: Vec::new(),
         spawn_pty: true,
     })?;
     assert!(before.live);

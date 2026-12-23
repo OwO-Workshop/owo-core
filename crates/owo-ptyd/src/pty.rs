@@ -171,6 +171,34 @@ impl std::error::Error for PtyError {
     }
 }
 
+/// Zeroizing in-memory secret env-var bundle injected into `Command::env(...)` right before
+/// PTY spawn and dropped immediately afterward. Never stored in `PtySpawnConfig`,
+/// `spawn_configs`, `ptyd.db`, `StateTable`, or logs.
+#[derive(Default)]
+pub struct EphemeralSecretEnv {
+    entries: Vec<(String, owo_ctl::keychain::CredentialBlob)>,
+}
+
+impl EphemeralSecretEnv {
+    /// Creates an empty zeroizing secret env bundle.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Inserts or replaces an env var binding with a zeroizing [`CredentialBlob`].
+    pub fn push(&mut self, env_name: String, cred: owo_ctl::keychain::CredentialBlob) {
+        self.entries.retain(|(existing, _)| existing != &env_name);
+        self.entries.push((env_name, cred));
+    }
+}
+
+impl fmt::Debug for EphemeralSecretEnv {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "EphemeralSecretEnv(count={})", self.entries.len())
+    }
+}
+
 /// Configuration for spawning a live POSIX PTY child process.
 #[derive(Debug, Clone)]
 pub struct PtySpawnConfig {
@@ -917,6 +945,28 @@ impl LivePtySession {
         log_tx: Option<SyncSender<PtyLogChunk>>,
         telemetry_tx: Option<SyncSender<PtyTelemetryEvent>>,
     ) -> Result<Self, PtyError> {
+        Self::spawn_with_sinks_and_ephemeral_env(
+            session_id,
+            config,
+            &[],
+            EphemeralSecretEnv::new(),
+            log_tx,
+            telemetry_tx,
+        )
+    }
+
+    /// Spawns a new real POSIX PTY child process, injecting transient `ephemeral_non_secret_env`
+    /// and zeroizing [`EphemeralSecretEnv`] directly into `Command::env(...)` right before
+    /// `spawn()` and dropping/zeroizing all secret blobs immediately after spawn without storing
+    /// them in `PtySpawnConfig`.
+    pub fn spawn_with_sinks_and_ephemeral_env(
+        session_id: impl Into<String>,
+        config: &PtySpawnConfig,
+        ephemeral_non_secret_env: &[(String, String)],
+        ephemeral_secrets: EphemeralSecretEnv,
+        log_tx: Option<SyncSender<PtyLogChunk>>,
+        telemetry_tx: Option<SyncSender<PtyTelemetryEvent>>,
+    ) -> Result<Self, PtyError> {
         let session_id = session_id.into();
         if config.program.trim().is_empty() {
             return Err(PtyError::InvalidParams(
@@ -954,6 +1004,15 @@ impl LivePtySession {
         // `Command::new` inherits parent `OWO_HOME` / `OWO_CTL_SOCK`; caller overrides apply here.
         for (k, v) in &config.env {
             cmd.env(k, v);
+        }
+        for (k, v) in ephemeral_non_secret_env {
+            cmd.env(k, v);
+        }
+        for (env_name, cred_blob) in &ephemeral_secrets.entries {
+            let val = cred_blob
+                .as_str()
+                .map_err(|_| PtyError::InvalidParams("credential payload is not valid UTF-8".into()))?;
+            cmd.env(env_name, val);
         }
         // Authoritative session ID always wins over any inherited or caller-forwarded stale value.
         if !session_id.is_empty() {
@@ -1020,9 +1079,13 @@ impl LivePtySession {
             });
         }
 
-        let child = cmd
+        let spawn_result = cmd
             .spawn()
-            .map_err(|err| PtyError::io(format!("spawn PTY '{}'", config.program), err))?;
+            .map_err(|err| PtyError::io(format!("spawn PTY '{}'", config.program), err));
+        // Drop `Command` env copies and volatile-zeroize all Keychain `CredentialBlob`s immediately.
+        drop(cmd);
+        drop(ephemeral_secrets);
+        let child = spawn_result?;
         let child_pid = child.id();
 
         // Close parent's copy of the slave PTY so child exit produces prompt EOF on master.

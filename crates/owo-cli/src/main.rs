@@ -14,6 +14,7 @@ fn main() -> ExitCode {
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
+        Err(owo_cli::rpc_client::RpcError::ChildExited(code)) => ExitCode::from(code),
         Err(err) => {
             eprintln!("{}", err.format_three_part());
             ExitCode::FAILURE

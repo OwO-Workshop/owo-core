@@ -77,6 +77,7 @@ fn editing_tile_retains_identity_workspace_and_command_boundaries() -> Result {
             prefix: "demo".into(),
         },
         setup_commands: vec!["echo done".into()],
+        auth_providers: vec!["anthropic".into(), "openai".into()],
     };
     shell.upsert_custom_session_preset(tile.clone(), true, 10)?;
     let edit = "session_picker_edit_stable";
@@ -111,6 +112,7 @@ fn compact_picker_has_distinct_targets_and_keyboard_edit_cancels_cleanly() -> Re
         args: vec!["-l".into()],
         workspace_mode: SessionWorkspaceMode::Current,
         setup_commands: Vec::new(),
+        auth_providers: Vec::new(),
     };
     shell.upsert_custom_session_preset(tile.clone(), true, 10)?;
     shell.inject_batch(&batch(vec![key("n"), key("n")]), &clock)?;
@@ -209,6 +211,7 @@ fn cmd_n_x2_has_single_builtin_shell_tile_and_default_picker_controls_cmd_n() ->
         args: vec!["--continue".into()],
         workspace_mode: SessionWorkspaceMode::Current,
         setup_commands: Vec::new(),
+        auth_providers: Vec::new(),
     };
     shell.upsert_custom_session_preset(custom, false, 110)?;
     shell.inject_batch(&batch(vec![click("session_picker_custom_default_dev-claude")]), &clock)?;

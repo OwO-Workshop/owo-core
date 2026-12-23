@@ -1,6 +1,6 @@
 //! Thin `owod.sock` RPC client wrapper for `owo-cli` (zero `rusqlite` dependency).
 
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::io::{ErrorKind, Read, Write};
 use std::os::fd::{AsRawFd, RawFd};
@@ -10,13 +10,13 @@ use std::time::Duration;
 
 use owo_ctl::{
     connect_verified_with_policy, is_security_error, is_valid_approval_id, is_valid_config_key,
-    is_valid_service_id, parse_hub_draining_reconnect_ms, resolve_socket_path,
+    is_valid_service_id, parse_hub_draining_reconnect_ms, resolve_socket_path, validate_host_id,
     validate_third_party_service_id, verify_client_peer_with_policy, AbilitiesGetParams,
     AbilitiesGetResult, ClientIdentity, ComponentListParams, ComponentListResult, ComponentState,
     ConfigGetParams, ConfigSetEntry, ConfigSetParams, CtlClient, CtlError, Envelope, ErrorCode,
     EventSubscribeParams, HelloParams, PeerAuthPolicy, PeerRole, ServiceCallParams, VerifiedPeer,
     FEATURE_RPC_CANCEL, MAX_FRAME_BYTES, MIN_PROTOCOL_VERSION, PROTOCOL_NAME, PROTOCOL_VERSION,
-    PROTOCOL_VERSION_STR,
+    PROTOCOL_VERSION_STR, RESERVED_HOST_ALL,
 };
 use serde_json::{Map, Value};
 
@@ -61,6 +61,8 @@ pub enum RpcError {
     },
     Protocol(String),
     StreamPoisoned,
+    /// Local child process spawned by `owo auth exec` exited with non-zero status code.
+    ChildExited(u8),
 }
 
 impl RpcError {
@@ -177,6 +179,9 @@ impl RpcError {
             Self::StreamPoisoned => {
                 "Error: Control-plane RPC stream is poisoned.\nCause: An earlier timeout or framing error desynchronized the `owod.sock` stream.\nFix: Reconnect to `owod.sock` and retry.".to_owned()
             }
+            Self::ChildExited(code) => format!(
+                "Error: Child command exited with status {code}.\nCause: The command executed by `owo auth exec` returned a non-zero exit code.\nFix: Inspect the child command output and retry."
+            ),
         }
     }
 }
@@ -523,6 +528,42 @@ impl<S: Read + Write> RpcClient<S> {
         self.call_raw("service.call", map)
     }
 
+    /// Queries read-only, metadata-only `auth.resolve_ref` from `owo-authd` over `owod.sock`
+    /// and validates the returned `keychain_ref` ownership and `non_secret_env` bounds.
+    pub fn resolve_auth_ref(
+        &mut self,
+        host_id: &str,
+        provider: &str,
+        profile: Option<&str>,
+    ) -> Result<ResolvedAuthRef, RpcError> {
+        if host_id == RESERVED_HOST_ALL {
+            return Err(RpcError::InvalidArgument(
+                "host_id 'all' is forbidden for auth.resolve_ref; specify a concrete host"
+                    .to_owned(),
+            ));
+        }
+        validate_host_id(host_id, true)?;
+        let mut arguments = Map::new();
+        arguments.insert("host_id".to_owned(), Value::String(host_id.to_owned()));
+        arguments.insert("provider".to_owned(), Value::String(provider.to_owned()));
+        if let Some(p) = profile {
+            arguments.insert("profile".to_owned(), Value::String(p.to_owned()));
+        }
+        let call = ServiceCallParams {
+            service_id: "auth".to_owned(),
+            action: "resolve_ref".to_owned(),
+            arguments,
+            timeout_ms: None,
+            call_stack: Vec::new(),
+            deadline_unix_ms: None,
+            idempotency_key: None,
+            target_host: None,
+            approval_token: None,
+        };
+        let raw = self.service_call(&call)?;
+        parse_resolved_auth_ref(&raw, host_id, provider, profile)
+    }
+
     /// Queries structured records from `owo-log.db` via the frozen `owod` `log.query` primitive
     /// over `owod.sock` (zero direct SQLite access).
     pub fn log_query(
@@ -775,6 +816,226 @@ impl<S: Read + Write> RpcClient<S> {
             None,
         )
     }
+}
+
+/// Read-only, metadata-only reference returned by `owo-authd` (`auth.resolve_ref`).
+/// Never contains raw Keychain credential bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedAuthRef {
+    pub host_id: String,
+    pub provider: String,
+    pub profile: String,
+    pub provider_kind: String,
+    pub env_var: String,
+    pub keychain_ref: Option<owo_ctl::keychain::KeychainRef>,
+    pub non_secret_env: BTreeMap<String, String>,
+}
+
+const FORBIDDEN_AUTH_EXEC_ENV_VARS: &[&str] = &[
+    "PATH",
+    "IFS",
+    "ENV",
+    "BASH_ENV",
+    "ZDOTDIR",
+    "SHELLOPTS",
+    "PS4",
+    "CDPATH",
+    "HOME",
+    "USER",
+    "SHELL",
+    "TMPDIR",
+    "PROMPT_COMMAND",
+    "FPATH",
+    "GLOBIGNORE",
+    "OWO_HOME",
+    "OWO_CTL_SOCK",
+    "OWO_SESSION_ID",
+    "NODE_OPTIONS",
+    "PYTHONSTARTUP",
+    "PYTHONPATH",
+    "PYTHONHOME",
+    "RUBYOPT",
+    "RUBYLIB",
+    "PERL5OPT",
+    "PERL5LIB",
+    "JAVA_TOOL_OPTIONS",
+    "_JAVA_OPTIONS",
+    "GIT_SSH_COMMAND",
+    "GIT_EXEC_PATH",
+    "SSH_AUTH_SOCK",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "NODE_EXTRA_CA_CERTS",
+    "CURL_CA_BUNDLE",
+    "REQUESTS_CA_BUNDLE",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "NO_PROXY",
+];
+
+fn validate_injected_env_var_name(name: &str) -> Result<(), RpcError> {
+    let bytes = name.as_bytes();
+    if bytes.is_empty()
+        || bytes.len() > 64
+        || !(bytes[0].is_ascii_uppercase() || bytes[0] == b'_')
+        || !bytes
+            .iter()
+            .all(|&b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+    {
+        return Err(RpcError::Protocol(
+            "invalid environment variable name in auth.resolve_ref response".to_owned(),
+        ));
+    }
+    if name.starts_with("LD_")
+        || name.starts_with("DYLD_")
+        || name.starts_with("BASH_FUNC_")
+        || FORBIDDEN_AUTH_EXEC_ENV_VARS.contains(&name)
+    {
+        return Err(RpcError::Protocol(format!(
+            "forbidden environment variable '{name}' in auth.resolve_ref response"
+        )));
+    }
+    if owo_ctl::keychain::contains_raw_credential(name) {
+        return Err(RpcError::Protocol(
+            "raw credential material is forbidden in env var name".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_resolved_profile_slug(profile: &str) -> Result<(), RpcError> {
+    let bytes = profile.as_bytes();
+    if bytes.is_empty()
+        || bytes.len() > 64
+        || !bytes[0].is_ascii_alphanumeric()
+        || !bytes
+            .iter()
+            .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'@' | b':'))
+    {
+        return Err(RpcError::Protocol(
+            "invalid profile slug in auth.resolve_ref response".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+fn parse_resolved_auth_ref(
+    map: &Map<String, Value>,
+    expected_host_id: &str,
+    expected_provider: &str,
+    expected_profile: Option<&str>,
+) -> Result<ResolvedAuthRef, RpcError> {
+    let req_str = |field: &str| -> Result<String, RpcError> {
+        let s = map
+            .get(field)
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                RpcError::Protocol(format!("auth.resolve_ref missing string field '{field}'"))
+            })?;
+        if owo_ctl::keychain::contains_raw_credential(s) {
+            return Err(RpcError::Protocol(format!(
+                "raw credential material is forbidden in auth.resolve_ref field '{field}'"
+            )));
+        }
+        Ok(s.to_owned())
+    };
+
+    let host_id = req_str("host_id")?;
+    if host_id == RESERVED_HOST_ALL {
+        return Err(RpcError::Protocol(
+            "auth.resolve_ref returned wildcard host_id 'all'".to_owned(),
+        ));
+    }
+    validate_host_id(&host_id, true)?;
+    let provider = req_str("provider")?;
+    let profile = req_str("profile")?;
+    validate_resolved_profile_slug(&profile)?;
+    if host_id != expected_host_id
+        || provider != expected_provider
+        || expected_profile.is_some_and(|p| profile != p)
+    {
+        return Err(RpcError::Protocol(
+            "auth.resolve_ref target does not match requested (host_id, provider, profile)"
+                .to_owned(),
+        ));
+    }
+    let provider_kind = req_str("provider_kind")?;
+    let env_var = match map.get("env_var") {
+        Some(Value::String(s)) => {
+            if !s.is_empty() {
+                validate_injected_env_var_name(s)?;
+            }
+            s.clone()
+        }
+        None => String::new(),
+        Some(_) => {
+            return Err(RpcError::Protocol(
+                "auth.resolve_ref field 'env_var' must be a string".to_owned(),
+            ));
+        }
+    };
+
+    let keychain_ref = match map.get("keychain_ref") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(uri)) => {
+            if env_var.is_empty() {
+                return Err(RpcError::Protocol(
+                    "auth.resolve_ref returned keychain_ref without env_var".to_owned(),
+                ));
+            }
+            let parsed = owo_ctl::keychain::KeychainRef::parse_uri(uri)?;
+            let expected =
+                owo_ctl::keychain::KeychainRef::for_profile(&host_id, &provider, &profile)?;
+            if parsed != expected {
+                return Err(RpcError::Protocol(
+                    "auth.resolve_ref keychain_ref does not match resolved profile".to_owned(),
+                ));
+            }
+            Some(parsed)
+        }
+        Some(_) => {
+            return Err(RpcError::Protocol(
+                "auth.resolve_ref field 'keychain_ref' must be a string".to_owned(),
+            ));
+        }
+    };
+
+    let mut non_secret_env = BTreeMap::new();
+    if let Some(val) = map.get("non_secret_env") {
+        let Some(obj) = val.as_object() else {
+            return Err(RpcError::Protocol(
+                "auth.resolve_ref field 'non_secret_env' must be an object".to_owned(),
+            ));
+        };
+        for (env_name, raw_val) in obj {
+            validate_injected_env_var_name(env_name)?;
+            let Some(env_val) = raw_val.as_str() else {
+                return Err(RpcError::Protocol(format!(
+                    "auth.resolve_ref non_secret_env['{env_name}'] must be a string"
+                )));
+            };
+            if env_val.len() > 1024
+                || env_val.bytes().any(|b| b == 0 || b == b'\r' || b == b'\n')
+                || owo_ctl::keychain::contains_raw_credential(env_val)
+            {
+                return Err(RpcError::Protocol(format!(
+                    "unsafe non_secret_env value for '{env_name}'"
+                )));
+            }
+            non_secret_env.insert(env_name.clone(), env_val.to_owned());
+        }
+    }
+
+    Ok(ResolvedAuthRef {
+        host_id,
+        provider,
+        profile,
+        provider_kind,
+        env_var,
+        keychain_ref,
+        non_secret_env,
+    })
 }
 
 /// Converts a `serde_json::to_value` result into a JSON object map without requiring direct `serde`.

@@ -1266,6 +1266,224 @@ fn validate_local_upload_file(path: &Path) -> Result<(String, u64, String), Mult
 /// canonically defined in `owo_ctl::agent_profile`.
 pub use owo_ctl::agent_profile::AuthSwitchTier;
 
+/// Read-only, metadata-only reference returned by `owo-authd` (`auth.resolve_ref`).
+/// Never carries raw Keychain credential bytes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResolvedAuthRef {
+    pub host_id: String,
+    pub provider: String,
+    pub profile: String,
+    pub provider_kind: String,
+    #[serde(default)]
+    pub env_var: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keychain_ref: Option<String>,
+    #[serde(default)]
+    pub non_secret_env: BTreeMap<String, String>,
+}
+
+/// Dangerous environment variables that `auth.resolve_ref` MUST NEVER inject into child processes
+/// (linker/runtime code-injection hooks, shell hijacks, git/SSH overrides, CA/TLS overrides, proxies,
+/// and OwO control-plane internals).
+const FORBIDDEN_INJECTED_ENV_VARS: &[&str] = &[
+    "PATH",
+    "IFS",
+    "ENV",
+    "BASH_ENV",
+    "ZDOTDIR",
+    "SHELLOPTS",
+    "PS4",
+    "CDPATH",
+    "HOME",
+    "USER",
+    "SHELL",
+    "TMPDIR",
+    "PROMPT_COMMAND",
+    "FPATH",
+    "GLOBIGNORE",
+    "OWO_HOME",
+    "OWO_CTL_SOCK",
+    "OWO_SESSION_ID",
+    "NODE_OPTIONS",
+    "PYTHONSTARTUP",
+    "PYTHONPATH",
+    "PYTHONHOME",
+    "RUBYOPT",
+    "RUBYLIB",
+    "PERL5OPT",
+    "PERL5LIB",
+    "JAVA_TOOL_OPTIONS",
+    "_JAVA_OPTIONS",
+    "GIT_SSH_COMMAND",
+    "GIT_EXEC_PATH",
+    "SSH_AUTH_SOCK",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "NODE_EXTRA_CA_CERTS",
+    "CURL_CA_BUNDLE",
+    "REQUESTS_CA_BUNDLE",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "NO_PROXY",
+];
+
+/// Validates an environment variable name returned by `auth.resolve_ref` before child injection.
+pub fn validate_injected_env_var_name(name: &str) -> Result<(), MultiBoxError> {
+    let bytes = name.as_bytes();
+    if bytes.is_empty()
+        || bytes.len() > 64
+        || !(bytes[0].is_ascii_uppercase() || bytes[0] == b'_')
+        || !bytes
+            .iter()
+            .all(|&b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+    {
+        return Err(MultiBoxError::InvalidInput(
+            "invalid environment variable name in auth.resolve_ref".into(),
+        ));
+    }
+    if name.starts_with("LD_")
+        || name.starts_with("DYLD_")
+        || name.starts_with("BASH_FUNC_")
+        || FORBIDDEN_INJECTED_ENV_VARS.contains(&name)
+    {
+        return Err(MultiBoxError::InvalidInput(format!(
+            "forbidden environment variable '{name}' in auth.resolve_ref"
+        )));
+    }
+    if owo_ctl::keychain::contains_raw_credential(name) {
+        return Err(MultiBoxError::InvalidInput(
+            "raw credential material is forbidden in env var name".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_resolved_profile_slug(profile: &str) -> Result<(), MultiBoxError> {
+    let bytes = profile.as_bytes();
+    if bytes.is_empty()
+        || bytes.len() > 64
+        || !bytes[0].is_ascii_alphanumeric()
+        || !bytes
+            .iter()
+            .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'@' | b':'))
+    {
+        return Err(MultiBoxError::InvalidInput(
+            "invalid profile slug in auth.resolve_ref".into(),
+        ));
+    }
+    Ok(())
+}
+
+impl ResolvedAuthRef {
+    /// Validates all metadata fields, requested `(expected_host_id, expected_provider, expected_profile)`
+    /// binding, `keychain_ref` ownership, and `non_secret_env` entries fail-closed before reading
+    /// Keychain or injecting into a child process. Returns the verified [`KeychainRef`] when present.
+    pub fn validate_for(
+        &self,
+        expected_host_id: &str,
+        expected_provider: &str,
+        expected_profile: Option<&str>,
+    ) -> Result<Option<owo_ctl::keychain::KeychainRef>, MultiBoxError> {
+        validate_box_host_id(&self.host_id)?;
+        let _ = validate_auth_label(&self.provider, "provider")?;
+        validate_resolved_profile_slug(&self.profile)?;
+        if owo_ctl::keychain::contains_raw_credential(&self.host_id)
+            || owo_ctl::keychain::contains_raw_credential(&self.provider)
+            || owo_ctl::keychain::contains_raw_credential(&self.profile)
+            || owo_ctl::keychain::contains_raw_credential(&self.provider_kind)
+        {
+            return Err(MultiBoxError::InvalidInput(
+                "raw credential material is forbidden in auth.resolve_ref metadata".into(),
+            ));
+        }
+        if self.host_id != expected_host_id
+            || self.provider != expected_provider
+            || expected_profile.is_some_and(|p| self.profile != p)
+        {
+            return Err(MultiBoxError::InvalidInput(
+                "auth.resolve_ref target does not match requested (host_id, provider, profile)"
+                    .into(),
+            ));
+        }
+        if !self.env_var.is_empty() {
+            validate_injected_env_var_name(&self.env_var)?;
+        }
+        let verified_ref = if let Some(ref uri) = self.keychain_ref {
+            if self.env_var.is_empty() {
+                return Err(MultiBoxError::InvalidInput(
+                    "auth.resolve_ref returned keychain_ref without env_var".into(),
+                ));
+            }
+            let parsed = owo_ctl::keychain::KeychainRef::parse_uri(uri)
+                .map_err(|err| MultiBoxError::InvalidInput(err.to_string()))?;
+            let expected = owo_ctl::keychain::KeychainRef::for_profile(
+                &self.host_id,
+                &self.provider,
+                &self.profile,
+            )
+            .map_err(|err| MultiBoxError::InvalidInput(err.to_string()))?;
+            if parsed != expected {
+                return Err(MultiBoxError::InvalidInput(
+                    "keychain_ref does not match resolved (host_id, provider, profile)".into(),
+                ));
+            }
+            Some(parsed)
+        } else {
+            None
+        };
+        for (env_name, env_val) in &self.non_secret_env {
+            validate_injected_env_var_name(env_name)?;
+            if env_val.len() > 1024
+                || env_val.bytes().any(|b| b == 0 || b == b'\r' || b == b'\n')
+                || owo_ctl::keychain::contains_raw_credential(env_val)
+            {
+                return Err(MultiBoxError::InvalidInput(format!(
+                    "unsafe non_secret_env value for '{env_name}'"
+                )));
+            }
+        }
+        Ok(verified_ref)
+    }
+}
+
+/// Injectable metadata-only seam querying `owo-authd` (`auth.resolve_ref`) over `owod.sock`.
+pub trait AuthRefResolver: Send + Sync {
+    fn resolve_ref(
+        &self,
+        host_id: &str,
+        provider: &str,
+        profile: Option<&str>,
+    ) -> Result<ResolvedAuthRef, MultiBoxError>;
+
+    /// Returns `true` only for [`UnconfiguredAuthRefResolver`] so [`crate::PtydDaemon::start`]
+    /// auto-wires the live `owod.sock` resolver without overriding custom test doubles.
+    fn is_unconfigured(&self) -> bool {
+        false
+    }
+}
+
+/// Default unconfigured [`AuthRefResolver`] used in standalone unit tests without a hub.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct UnconfiguredAuthRefResolver;
+
+impl AuthRefResolver for UnconfiguredAuthRefResolver {
+    fn resolve_ref(
+        &self,
+        host_id: &str,
+        provider: &str,
+        _profile: Option<&str>,
+    ) -> Result<ResolvedAuthRef, MultiBoxError> {
+        Err(MultiBoxError::AuthHandoffFailed(format!(
+            "auth.resolve_ref unavailable for provider '{provider}' on host '{host_id}' (no owod resolver configured)"
+        )))
+    }
+
+    fn is_unconfigured(&self) -> bool {
+        true
+    }
+}
+
 /// Injectable auth rotation hook invoked between stopping Tier 2/3 sessions and respawning
 /// them under the rotated account/profile (wired to `owo-authd` in production).
 pub trait AuthRotationHook: Send + Sync {
