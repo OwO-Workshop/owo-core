@@ -193,7 +193,6 @@ impl Catalog {
             );
             let normalized_kind = validate_agent_kind(&preset.agent_kind).map_err(invalid)?;
             params.agent_kind = (normalized_kind != "shell").then_some(normalized_kind.clone());
-            params.provider = (normalized_kind != "shell").then_some(normalized_kind);
             if !preset.auth_providers.is_empty() && params.auth_bindings.is_empty() {
                 params.auth_bindings = preset
                     .auth_providers
@@ -204,6 +203,13 @@ impl Catalog {
                     })
                     .collect();
             }
+            // Only populate legacy `provider` when no decoupled `auth_bindings` are active so
+            // legacy `auth_handoff` on `agent_kind` never falsely restarts decoupled sessions.
+            params.provider = if params.auth_bindings.is_empty() && normalized_kind != "shell" {
+                Some(normalized_kind)
+            } else {
+                None
+            };
             return Ok(created);
         }
 
@@ -218,7 +224,10 @@ impl Catalog {
                 (params.program, params.args) =
                     build_launch_program_and_args(cmd, &manifest.args, &[]);
                 params.agent_kind = Some(manifest.id.clone());
-                params.provider = Some(manifest.id.clone());
+                params.provider = params
+                    .auth_bindings
+                    .is_empty()
+                    .then(|| manifest.id.clone());
             }
             return Ok(None);
         }

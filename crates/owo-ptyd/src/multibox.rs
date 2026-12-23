@@ -1282,7 +1282,9 @@ pub struct ResolvedAuthRef {
     pub non_secret_env: BTreeMap<String, String>,
 }
 
-/// Dangerous environment variables that `auth.resolve_ref` MUST NEVER inject into child processes.
+/// Dangerous environment variables that `auth.resolve_ref` MUST NEVER inject into child processes
+/// (linker/runtime code-injection hooks, shell hijacks, git/SSH overrides, CA/TLS overrides, proxies,
+/// and OwO control-plane internals).
 const FORBIDDEN_INJECTED_ENV_VARS: &[&str] = &[
     "PATH",
     "IFS",
@@ -1294,9 +1296,36 @@ const FORBIDDEN_INJECTED_ENV_VARS: &[&str] = &[
     "CDPATH",
     "HOME",
     "USER",
+    "SHELL",
+    "TMPDIR",
+    "PROMPT_COMMAND",
+    "FPATH",
+    "GLOBIGNORE",
     "OWO_HOME",
     "OWO_CTL_SOCK",
     "OWO_SESSION_ID",
+    "NODE_OPTIONS",
+    "PYTHONSTARTUP",
+    "PYTHONPATH",
+    "PYTHONHOME",
+    "RUBYOPT",
+    "RUBYLIB",
+    "PERL5OPT",
+    "PERL5LIB",
+    "JAVA_TOOL_OPTIONS",
+    "_JAVA_OPTIONS",
+    "GIT_SSH_COMMAND",
+    "GIT_EXEC_PATH",
+    "SSH_AUTH_SOCK",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "NODE_EXTRA_CA_CERTS",
+    "CURL_CA_BUNDLE",
+    "REQUESTS_CA_BUNDLE",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "NO_PROXY",
 ];
 
 /// Validates an environment variable name returned by `auth.resolve_ref` before child injection.
@@ -1315,6 +1344,7 @@ pub fn validate_injected_env_var_name(name: &str) -> Result<(), MultiBoxError> {
     }
     if name.starts_with("LD_")
         || name.starts_with("DYLD_")
+        || name.starts_with("BASH_FUNC_")
         || FORBIDDEN_INJECTED_ENV_VARS.contains(&name)
     {
         return Err(MultiBoxError::InvalidInput(format!(
@@ -1329,13 +1359,35 @@ pub fn validate_injected_env_var_name(name: &str) -> Result<(), MultiBoxError> {
     Ok(())
 }
 
+fn validate_resolved_profile_slug(profile: &str) -> Result<(), MultiBoxError> {
+    let bytes = profile.as_bytes();
+    if bytes.is_empty()
+        || bytes.len() > 64
+        || !bytes[0].is_ascii_alphanumeric()
+        || !bytes
+            .iter()
+            .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'@' | b':'))
+    {
+        return Err(MultiBoxError::InvalidInput(
+            "invalid profile slug in auth.resolve_ref".into(),
+        ));
+    }
+    Ok(())
+}
+
 impl ResolvedAuthRef {
-    /// Validates all metadata fields, `keychain_ref` ownership, and `non_secret_env` entries
-    /// fail-closed before reading Keychain or injecting into a child process.
-    pub fn validate(&self) -> Result<(), MultiBoxError> {
+    /// Validates all metadata fields, requested `(expected_host_id, expected_provider, expected_profile)`
+    /// binding, `keychain_ref` ownership, and `non_secret_env` entries fail-closed before reading
+    /// Keychain or injecting into a child process. Returns the verified [`KeychainRef`] when present.
+    pub fn validate_for(
+        &self,
+        expected_host_id: &str,
+        expected_provider: &str,
+        expected_profile: Option<&str>,
+    ) -> Result<Option<owo_ctl::keychain::KeychainRef>, MultiBoxError> {
         validate_box_host_id(&self.host_id)?;
         let _ = validate_auth_label(&self.provider, "provider")?;
-        let _ = validate_auth_label(&self.profile, "profile")?;
+        validate_resolved_profile_slug(&self.profile)?;
         if owo_ctl::keychain::contains_raw_credential(&self.host_id)
             || owo_ctl::keychain::contains_raw_credential(&self.provider)
             || owo_ctl::keychain::contains_raw_credential(&self.profile)
@@ -1345,10 +1397,19 @@ impl ResolvedAuthRef {
                 "raw credential material is forbidden in auth.resolve_ref metadata".into(),
             ));
         }
+        if self.host_id != expected_host_id
+            || self.provider != expected_provider
+            || expected_profile.is_some_and(|p| self.profile != p)
+        {
+            return Err(MultiBoxError::InvalidInput(
+                "auth.resolve_ref target does not match requested (host_id, provider, profile)"
+                    .into(),
+            ));
+        }
         if !self.env_var.is_empty() {
             validate_injected_env_var_name(&self.env_var)?;
         }
-        if let Some(ref uri) = self.keychain_ref {
+        let verified_ref = if let Some(ref uri) = self.keychain_ref {
             if self.env_var.is_empty() {
                 return Err(MultiBoxError::InvalidInput(
                     "auth.resolve_ref returned keychain_ref without env_var".into(),
@@ -1367,7 +1428,10 @@ impl ResolvedAuthRef {
                     "keychain_ref does not match resolved (host_id, provider, profile)".into(),
                 ));
             }
-        }
+            Some(parsed)
+        } else {
+            None
+        };
         for (env_name, env_val) in &self.non_secret_env {
             validate_injected_env_var_name(env_name)?;
             if env_val.len() > 1024
@@ -1379,7 +1443,7 @@ impl ResolvedAuthRef {
                 )));
             }
         }
-        Ok(())
+        Ok(verified_ref)
     }
 }
 

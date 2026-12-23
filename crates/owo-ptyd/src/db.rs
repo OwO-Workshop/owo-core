@@ -301,7 +301,7 @@ pub fn validate_auth_bindings(bindings: &[AuthBinding]) -> Result<Vec<AuthBindin
         }
         let normalized_provider = owo_ctl::session_presets::validate_agent_kind(provider)
             .map_err(|_| DbError::InvalidInput("invalid auth_bindings provider slug".into()))?;
-        if normalized_provider == "shell" || provider == "generic_shell" {
+        if normalized_provider == "shell" {
             return Err(DbError::InvalidInput(
                 "invalid auth_bindings provider slug".into(),
             ));

@@ -77,7 +77,7 @@ fn editing_tile_retains_identity_workspace_and_command_boundaries() -> Result {
             prefix: "demo".into(),
         },
         setup_commands: vec!["echo done".into()],
-        auth_providers: Vec::new(),
+        auth_providers: vec!["anthropic".into(), "openai".into()],
     };
     shell.upsert_custom_session_preset(tile.clone(), true, 10)?;
     let edit = "session_picker_edit_stable";

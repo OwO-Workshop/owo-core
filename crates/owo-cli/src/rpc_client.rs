@@ -61,6 +61,8 @@ pub enum RpcError {
     },
     Protocol(String),
     StreamPoisoned,
+    /// Local child process spawned by `owo auth exec` exited with non-zero status code.
+    ChildExited(u8),
 }
 
 impl RpcError {
@@ -177,6 +179,9 @@ impl RpcError {
             Self::StreamPoisoned => {
                 "Error: Control-plane RPC stream is poisoned.\nCause: An earlier timeout or framing error desynchronized the `owod.sock` stream.\nFix: Reconnect to `owod.sock` and retry.".to_owned()
             }
+            Self::ChildExited(code) => format!(
+                "Error: Child command exited with status {code}.\nCause: The command executed by `owo auth exec` returned a non-zero exit code.\nFix: Inspect the child command output and retry."
+            ),
         }
     }
 }
@@ -556,7 +561,7 @@ impl<S: Read + Write> RpcClient<S> {
             approval_token: None,
         };
         let raw = self.service_call(&call)?;
-        parse_resolved_auth_ref(&raw)
+        parse_resolved_auth_ref(&raw, host_id, provider, profile)
     }
 
     /// Queries structured records from `owo-log.db` via the frozen `owod` `log.query` primitive
@@ -822,7 +827,7 @@ pub struct ResolvedAuthRef {
     pub profile: String,
     pub provider_kind: String,
     pub env_var: String,
-    pub keychain_ref: Option<String>,
+    pub keychain_ref: Option<owo_ctl::keychain::KeychainRef>,
     pub non_secret_env: BTreeMap<String, String>,
 }
 
@@ -837,13 +842,39 @@ const FORBIDDEN_AUTH_EXEC_ENV_VARS: &[&str] = &[
     "CDPATH",
     "HOME",
     "USER",
+    "SHELL",
+    "TMPDIR",
+    "PROMPT_COMMAND",
+    "FPATH",
+    "GLOBIGNORE",
     "OWO_HOME",
     "OWO_CTL_SOCK",
     "OWO_SESSION_ID",
+    "NODE_OPTIONS",
+    "PYTHONSTARTUP",
+    "PYTHONPATH",
+    "PYTHONHOME",
+    "RUBYOPT",
+    "RUBYLIB",
+    "PERL5OPT",
+    "PERL5LIB",
+    "JAVA_TOOL_OPTIONS",
+    "_JAVA_OPTIONS",
+    "GIT_SSH_COMMAND",
+    "GIT_EXEC_PATH",
+    "SSH_AUTH_SOCK",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "NODE_EXTRA_CA_CERTS",
+    "CURL_CA_BUNDLE",
+    "REQUESTS_CA_BUNDLE",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "NO_PROXY",
 ];
 
-/// Validates an environment variable name returned by `auth.resolve_ref` before child injection.
-pub fn validate_injected_env_var_name(name: &str) -> Result<(), RpcError> {
+fn validate_injected_env_var_name(name: &str) -> Result<(), RpcError> {
     let bytes = name.as_bytes();
     if bytes.is_empty()
         || bytes.len() > 64
@@ -858,6 +889,7 @@ pub fn validate_injected_env_var_name(name: &str) -> Result<(), RpcError> {
     }
     if name.starts_with("LD_")
         || name.starts_with("DYLD_")
+        || name.starts_with("BASH_FUNC_")
         || FORBIDDEN_AUTH_EXEC_ENV_VARS.contains(&name)
     {
         return Err(RpcError::Protocol(format!(
@@ -872,7 +904,28 @@ pub fn validate_injected_env_var_name(name: &str) -> Result<(), RpcError> {
     Ok(())
 }
 
-fn parse_resolved_auth_ref(map: &Map<String, Value>) -> Result<ResolvedAuthRef, RpcError> {
+fn validate_resolved_profile_slug(profile: &str) -> Result<(), RpcError> {
+    let bytes = profile.as_bytes();
+    if bytes.is_empty()
+        || bytes.len() > 64
+        || !bytes[0].is_ascii_alphanumeric()
+        || !bytes
+            .iter()
+            .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'@' | b':'))
+    {
+        return Err(RpcError::Protocol(
+            "invalid profile slug in auth.resolve_ref response".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+fn parse_resolved_auth_ref(
+    map: &Map<String, Value>,
+    expected_host_id: &str,
+    expected_provider: &str,
+    expected_profile: Option<&str>,
+) -> Result<ResolvedAuthRef, RpcError> {
     let req_str = |field: &str| -> Result<String, RpcError> {
         let s = map
             .get(field)
@@ -897,6 +950,16 @@ fn parse_resolved_auth_ref(map: &Map<String, Value>) -> Result<ResolvedAuthRef, 
     validate_host_id(&host_id, true)?;
     let provider = req_str("provider")?;
     let profile = req_str("profile")?;
+    validate_resolved_profile_slug(&profile)?;
+    if host_id != expected_host_id
+        || provider != expected_provider
+        || expected_profile.is_some_and(|p| profile != p)
+    {
+        return Err(RpcError::Protocol(
+            "auth.resolve_ref target does not match requested (host_id, provider, profile)"
+                .to_owned(),
+        ));
+    }
     let provider_kind = req_str("provider_kind")?;
     let env_var = match map.get("env_var") {
         Some(Value::String(s)) => {
@@ -929,7 +992,7 @@ fn parse_resolved_auth_ref(map: &Map<String, Value>) -> Result<ResolvedAuthRef, 
                     "auth.resolve_ref keychain_ref does not match resolved profile".to_owned(),
                 ));
             }
-            Some(uri.clone())
+            Some(parsed)
         }
         Some(_) => {
             return Err(RpcError::Protocol(

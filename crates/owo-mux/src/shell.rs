@@ -4006,7 +4006,7 @@ impl BoringShell {
             .and_then(|s| s.to_str())
             .unwrap_or(&cmd)
             .to_ascii_lowercase();
-        let (tile_id, agent_kind, workspace_mode, tile_setup, tile_icon) =
+        let (tile_id, agent_kind, workspace_mode, tile_setup, tile_icon, tile_auth_providers) =
             if let Some(prev) = existing {
                 let next_agent = if prev.command == cmd {
                     prev.agent_kind
@@ -4021,7 +4021,14 @@ impl BoringShell {
                     setup_commands
                 };
                 let next_icon = icon.or(prev.icon);
-                (prev.id, next_agent, prev.workspace_mode, next_setup, next_icon)
+                (
+                    prev.id,
+                    next_agent,
+                    prev.workspace_mode,
+                    next_setup,
+                    next_icon,
+                    prev.auth_providers,
+                )
             } else {
                 let explicit_id = id
                     .as_deref()
@@ -4040,6 +4047,7 @@ impl BoringShell {
                     SessionWorkspaceMode::Current,
                     setup_commands,
                     icon,
+                    Vec::new(),
                 )
             };
 
@@ -4052,7 +4060,7 @@ impl BoringShell {
             setup_commands: tile_setup,
             command: cmd.clone(),
             args: cmd_args,
-            auth_providers: Vec::new(),
+            auth_providers: tile_auth_providers,
         };
 
         match self.upsert_custom_session_preset(preset, set_as_default, now_ms) {

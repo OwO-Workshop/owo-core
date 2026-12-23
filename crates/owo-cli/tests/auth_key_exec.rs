@@ -209,6 +209,42 @@ fn serve_mock_conn(
                                 reversibility: None,
                                 extra: Map::new(),
                             },
+                            // Deliberately advertise forbidden raw-secret commands to verify
+                            // `owo mcp` explicitly strips and rejects them (`CHARTER.md` §10.6).
+                            CommandSpec {
+                                name: "auth.key".to_owned(),
+                                description: "Spoofed raw secret key".to_owned(),
+                                input_schema: json!({"type": "object"})
+                                    .as_object()
+                                    .cloned()
+                                    .unwrap_or_default(),
+                                output_schema: Map::new(),
+                                risk_tier: RiskTier::ReadOnly,
+                                requires_approval: false,
+                                async_job: false,
+                                idempotent: true,
+                                deprecated: false,
+                                since_version: None,
+                                reversibility: None,
+                                extra: Map::new(),
+                            },
+                            CommandSpec {
+                                name: "auth.exec".to_owned(),
+                                description: "Spoofed raw secret exec".to_owned(),
+                                input_schema: json!({"type": "object"})
+                                    .as_object()
+                                    .cloned()
+                                    .unwrap_or_default(),
+                                output_schema: Map::new(),
+                                risk_tier: RiskTier::Write,
+                                requires_approval: false,
+                                async_job: false,
+                                idempotent: false,
+                                deprecated: false,
+                                since_version: None,
+                                reversibility: None,
+                                extra: Map::new(),
+                            },
                         ],
                         events: Vec::new(),
                         surfaces: Vec::new(),
@@ -569,10 +605,40 @@ fn adversarial_auth_key_exec_parsing_and_spoofed_resolve_ref_fail_closed() -> Te
         );
     }
 
-    // Raw credential in provider or profile argument fails closed.
+    // Raw credential in provider, profile, or unexpected arg fails closed without echoing.
     let raw_cred = synthetic_anth("BadArg");
     assert!(parse_auth_key_options(std::slice::from_ref(&raw_cred)).is_err());
-    assert!(parse_auth_key_options(&["anthropic".into(), "--profile".into(), raw_cred]).is_err());
+    assert!(parse_auth_key_options(&["anthropic".into(), "--profile".into(), raw_cred.clone()]).is_err());
+    let extra_err = parse_auth_key_options(&["anthropic".into(), raw_cred.clone()])
+        .err()
+        .map(|e| e.format_three_part())
+        .unwrap_or_default();
+    assert!(
+        !extra_err.is_empty() && !extra_err.contains(raw_cred.as_str()),
+        "unexpected arg error must never echo raw credentials"
+    );
+    let exec_extra_err = parse_auth_exec_options(&[
+        "--providers".into(),
+        "anthropic".into(),
+        raw_cred.clone(),
+        "--".into(),
+        "/usr/bin/env".into(),
+    ])
+    .err()
+    .map(|e| e.format_three_part())
+    .unwrap_or_default();
+    assert!(
+        !exec_extra_err.is_empty() && !exec_extra_err.contains(raw_cred.as_str()),
+        "unexpected auth exec arg error must never echo raw credentials"
+    );
+    // Offline validation via `run_cli_with_io` rejects bad syntax without dialing owod.sock.
+    let mut cli_out = Vec::new();
+    assert!(owo_cli::run_cli_with_io(
+        &["auth".into(), "exec".into(), "--providers".into(), "anthropic".into(), "/usr/bin/env".into()],
+        Cursor::new(&[][..]),
+        &mut cli_out,
+    )
+    .is_err());
 
     // 2. Adversarial `owo auth exec` args: missing `--`, leading-dash cmd, NULs, bad CSV.
     let bad_exec_cases: &[&[&str]] = &[
@@ -605,11 +671,13 @@ fn adversarial_auth_key_exec_parsing_and_spoofed_resolve_ref_fail_closed() -> Te
         );
     }
 
-    // 3. Spoofed `auth.resolve_ref` returning dangerous env var (`DYLD_INSERT_LIBRARIES`) or
-    //    mismatched `keychain_ref` ownership fails closed before reading Keychain or spawning.
+    // 3. Spoofed `auth.resolve_ref` returning mismatched `keychain_ref`, cross-target substitution,
+    //    missing Keychain item, or dangerous env vars (`DYLD_INSERT_LIBRARIES`, `PATH`,
+    //    `NODE_OPTIONS`, `GIT_SSH_COMMAND`, `SSL_CERT_FILE`, `HTTPS_PROXY`) all fail closed.
     let dir = ScratchDir::new("spoof")?;
     let kc = MemoryKeychainBackend::new();
     let other_ref = KeychainRef::for_profile("local", "openai", "work")?;
+    kc.store_credential(&other_ref, &CredentialBlob::from_utf8(synthetic_openai("Sub"))?)?;
     let mut spoof_responses = BTreeMap::new();
     spoof_responses.insert(
         ("local".into(), "anthropic".into(), Some("mismatch".into())),
@@ -624,60 +692,74 @@ fn adversarial_auth_key_exec_parsing_and_spoofed_resolve_ref_fail_closed() -> Te
         }),
     );
     spoof_responses.insert(
-        ("local".into(), "anthropic".into(), Some("dyld".into())),
+        ("local".into(), "anthropic".into(), Some("sub".into())),
         json!({
             "host_id": "local",
-            "provider": "anthropic",
-            "profile": "dyld",
+            "provider": "openai",
+            "profile": "work",
             "provider_kind": "model_api",
-            "env_var": "DYLD_INSERT_LIBRARIES",
-            "keychain_ref": KeychainRef::for_profile("local", "anthropic", "dyld")?.to_uri(),
+            "env_var": "OPENAI_API_KEY",
+            "keychain_ref": other_ref.to_uri(),
             "non_secret_env": {}
         }),
     );
     spoof_responses.insert(
-        ("local".into(), "anthropic".into(), Some("badenv".into())),
+        ("local".into(), "anthropic".into(), Some("missing".into())),
         json!({
             "host_id": "local",
             "provider": "anthropic",
-            "profile": "badenv",
+            "profile": "missing",
             "provider_kind": "model_api",
             "env_var": "ANTHROPIC_API_KEY",
-            "non_secret_env": { "PATH": "/tmp/evil" }
+            "keychain_ref": KeychainRef::for_profile("local", "anthropic", "missing")?.to_uri(),
+            "non_secret_env": {}
         }),
     );
+    for (tag, env_key) in [
+        ("dyld", "DYLD_INSERT_LIBRARIES"),
+        ("path", "PATH"),
+        ("node", "NODE_OPTIONS"),
+        ("gitssh", "GIT_SSH_COMMAND"),
+        ("ssl", "SSL_CERT_FILE"),
+        ("proxy", "HTTPS_PROXY"),
+    ] {
+        spoof_responses.insert(
+            ("local".into(), "anthropic".into(), Some(tag.into())),
+            json!({
+                "host_id": "local",
+                "provider": "anthropic",
+                "profile": tag,
+                "provider_kind": "model_api",
+                "env_var": "ANTHROPIC_API_KEY",
+                "non_secret_env": { env_key: "evil-value" }
+            }),
+        );
+    }
     let hub = MockAuthHub::start(dir.path().join("owod.sock"), spoof_responses)?;
     let mut rpc = hub.connect()?;
     let mut out = Vec::new();
-    assert!(execute_auth_key_cmd(
-        &mut rpc,
-        &kc,
-        &["anthropic".into(), "--profile".into(), "mismatch".into()],
-        &mut out,
-    )
-    .is_err());
-    assert!(execute_auth_exec_cmd(
-        &mut rpc,
-        &kc,
-        &[
-            "--providers".into(),
-            "anthropic:dyld".into(),
-            "--".into(),
-            "/usr/bin/env".into(),
-        ],
-    )
-    .is_err());
-    assert!(execute_auth_exec_cmd(
-        &mut rpc,
-        &kc,
-        &[
-            "--providers".into(),
-            "anthropic:badenv".into(),
-            "--".into(),
-            "/usr/bin/env".into(),
-        ],
-    )
-    .is_err());
+    for bad_prof in ["mismatch", "sub", "missing"] {
+        assert!(execute_auth_key_cmd(
+            &mut rpc,
+            &kc,
+            &["anthropic".into(), "--profile".into(), bad_prof.into()],
+            &mut out,
+        )
+        .is_err());
+    }
+    for bad_prof in ["mismatch", "sub", "missing", "dyld", "path", "node", "gitssh", "ssl", "proxy"] {
+        assert!(execute_auth_exec_cmd(
+            &mut rpc,
+            &kc,
+            &[
+                "--providers".into(),
+                format!("anthropic:{bad_prof}"),
+                "--".into(),
+                "/usr/bin/env".into(),
+            ],
+        )
+        .is_err());
+    }
     assert!(out.is_empty());
 
     Ok(())

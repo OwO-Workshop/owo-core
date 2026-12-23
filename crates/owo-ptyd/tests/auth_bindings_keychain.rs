@@ -439,6 +439,69 @@ fn isolated_hub_multi_provider_keychain_injection_handoff_and_zero_leaks() -> Te
             handoff_env.contains(&format!("OPENAI_API_KEY={openai_work}")),
             "sibling openai binding must stay injected after anthropic auth_handoff"
         );
+        // Verify persisted `auth_bindings` updated anthropic -> backup while leaving openai untouched.
+        let sessions_after = rpc.dispatch_dynamic("ptyd", "session_list", Map::new(), None)?;
+        let handoff_session = sessions_after
+            .get("sessions")
+            .and_then(Value::as_array)
+            .and_then(|arr| {
+                arr.iter().find(|s| {
+                    s.pointer("/session/session_id").and_then(Value::as_str) == Some("pi-handoff-1")
+                })
+            })
+            .ok_or("missing pi-handoff-1 in session_list")?;
+        let updated_bindings = handoff_session
+            .pointer("/session/auth_bindings")
+            .and_then(Value::as_array)
+            .ok_or("missing auth_bindings on pi-handoff-1")?;
+        assert!(
+            updated_bindings.iter().any(|b| {
+                b.get("provider").and_then(Value::as_str) == Some("anthropic")
+                    && b.get("profile").and_then(Value::as_str) == Some("backup")
+            }),
+            "auth_handoff must persist updated anthropic:backup binding"
+        );
+        assert!(
+            updated_bindings.iter().any(|b| {
+                b.get("provider").and_then(Value::as_str) == Some("openai")
+                    && b.get("profile").is_none()
+            }),
+            "auth_handoff must not alter sibling openai binding"
+        );
+
+        // 4b. Verify live `owo auth key` & `owo auth exec` against real `owod` + `owo-authd`.
+        let mut live_key_out = Vec::new();
+        owo_cli::execute_auth_key_cmd(
+            &mut rpc,
+            &shared_kc,
+            &["anthropic".into(), "--profile".into(), "backup".into()],
+            &mut live_key_out,
+        )?;
+        assert!(
+            live_key_out == anth_backup.as_bytes(),
+            "live owod+authd owo auth key output mismatch"
+        );
+        let cli_exec_out = dir.path().join("live-cli-exec.txt");
+        let live_exec_code = owo_cli::execute_auth_exec_cmd(
+            &mut rpc,
+            &shared_kc,
+            &[
+                "--providers".into(),
+                "anthropic:backup,openai,bedrock".into(),
+                "--".into(),
+                "/bin/sh".into(),
+                "-c".into(),
+                format!("/usr/bin/env > '{}'", cli_exec_out.display()),
+            ],
+        )?;
+        assert_eq!(live_exec_code, 0);
+        let live_exec_env = fs::read_to_string(&cli_exec_out)?;
+        assert!(
+            live_exec_env.contains(&format!("ANTHROPIC_API_KEY={anth_backup}"))
+                && live_exec_env.contains(&format!("OPENAI_API_KEY={openai_work}"))
+                && live_exec_env.contains("AWS_PROFILE=bedrock-prod"),
+            "live owod+authd owo auth exec must inject all Keychain + CloudAuth vars"
+        );
 
         // 5. Audit StateTable (`ptyd` + `auth`) and `owo-log.db` RPC queries for ZERO raw secrets.
         for svc_id in ["ptyd", "auth"] {
@@ -465,12 +528,11 @@ fn isolated_hub_multi_provider_keychain_injection_handoff_and_zero_leaks() -> Te
             );
         }
 
-        // 6. Close sessions cleanly, then audit on-disk DB files.
-        for sid in ["pi-handoff-1", "pi-preset-1"] {
-            let mut close_args = Map::new();
-            close_args.insert("session_id".into(), Value::String(sid.to_owned()));
-            let _ = rpc.dispatch_dynamic("ptyd", "session_close", close_args, None)?;
-        }
+        // 6. Close `pi-handoff-1` while keeping `pi-preset-1` (clean file-redirected auth_bindings row)
+        //    PERSISTED in `ptyd.db` during the on-disk raw-byte audit!
+        let mut close_args = Map::new();
+        close_args.insert("session_id".into(), Value::String("pi-handoff-1".to_owned()));
+        let _ = rpc.dispatch_dynamic("ptyd", "session_close", close_args, None)?;
 
         Ok(())
     })();
@@ -731,6 +793,163 @@ fn reconnect_box_and_spawn_configs_inject_ephemerally_and_fail_closed_on_bad_ref
         svc.store().get_session("bad-dyld")?.is_none(),
         "failed auth resolution must leave zero orphaned session rows"
     );
+
+    // 3. Cross-target substitution spoof (self-consistent openai/work returned for anthropic/work)
+    //    and runtime-injection env var (`NODE_OPTIONS`, `HTTPS_PROXY`) must fail closed.
+    let sub_ref = KeychainRef::for_profile("local", "openai", "work")?;
+    kc.store_credential(&sub_ref, &CredentialBlob::from_utf8(cred_val.clone())?)?;
+    svc.set_auth_ref_resolver(Arc::new(StaticRefResolver::new(vec![ResolvedAuthRef {
+        host_id: "local".to_owned(),
+        provider: "openai".to_owned(),
+        profile: "work".to_owned(),
+        provider_kind: "model_api".to_owned(),
+        env_var: "OPENAI_API_KEY".to_owned(),
+        keychain_ref: Some(sub_ref.to_uri()),
+        non_secret_env: BTreeMap::new(),
+    }])));
+    assert!(svc
+        .create_session(CreateSessionParams {
+            session_id: Some("bad-sub".into()),
+            title: "Bad Sub".into(),
+            folder_id: None,
+            host_id: None,
+            transport: None,
+            ssh_target: None,
+            program: "/bin/sh".into(),
+            args: Vec::new(),
+            cwd: None,
+            env: Vec::new(),
+            cols: 80,
+            rows: 24,
+            provider: None,
+            auth_profile: None,
+            agent_kind: None,
+            auth_bindings: vec![AuthBinding {
+                provider: "anthropic".into(),
+                profile: Some("work".into()),
+            }],
+            spawn_pty: true,
+        })
+        .is_err());
+
+    let mut bad_meta = BTreeMap::new();
+    bad_meta.insert("NODE_OPTIONS".to_owned(), "--require=/tmp/pwn.js".to_owned());
+    svc.set_auth_ref_resolver(Arc::new(StaticRefResolver::new(vec![ResolvedAuthRef {
+        host_id: "local".to_owned(),
+        provider: "bedrock".to_owned(),
+        profile: "org:prod".to_owned(),
+        provider_kind: "cloud_auth".to_owned(),
+        env_var: String::new(),
+        keychain_ref: None,
+        non_secret_env: bad_meta,
+    }])));
+    assert!(svc
+        .create_session(CreateSessionParams {
+            session_id: Some("bad-node-opts".into()),
+            title: "Bad Node".into(),
+            folder_id: None,
+            host_id: None,
+            transport: None,
+            ssh_target: None,
+            program: "/bin/sh".into(),
+            args: Vec::new(),
+            cwd: None,
+            env: Vec::new(),
+            cols: 80,
+            rows: 24,
+            provider: None,
+            auth_profile: None,
+            agent_kind: None,
+            auth_bindings: vec![AuthBinding {
+                provider: "bedrock".into(),
+                profile: Some("org:prod".into()),
+            }],
+            spawn_pty: true,
+        })
+        .is_err());
+
+    // 4. Valid `:` profile slug (`org:prod`) + missing Keychain item fail-closed + decoupled
+    //    preset non-interference on legacy `auth_handoff("claude", ...)`.
+    let colon_ref = KeychainRef::for_profile("local", "anthropic", "org:prod")?;
+    svc.set_auth_ref_resolver(Arc::new(StaticRefResolver::new(vec![
+        ResolvedAuthRef {
+            host_id: "local".to_owned(),
+            provider: "anthropic".to_owned(),
+            profile: "org:prod".to_owned(),
+            provider_kind: "model_api".to_owned(),
+            env_var: "ANTHROPIC_API_KEY".to_owned(),
+            keychain_ref: Some(colon_ref.to_uri()),
+            non_secret_env: BTreeMap::new(),
+        },
+        ResolvedAuthRef {
+            host_id: "local".to_owned(),
+            provider: "bedrock".to_owned(),
+            profile: "org:prod".to_owned(),
+            provider_kind: "cloud_auth".to_owned(),
+            env_var: String::new(),
+            keychain_ref: None,
+            non_secret_env: BTreeMap::from([("AWS_REGION".to_owned(), "us-east-1".to_owned())]),
+        },
+    ])));
+    // Missing Keychain entry for `anthropic/org:prod` fails closed with zero orphaned DB row.
+    assert!(svc
+        .create_session(CreateSessionParams {
+            session_id: Some("missing-kc".into()),
+            title: "Missing KC".into(),
+            folder_id: None,
+            host_id: None,
+            transport: None,
+            ssh_target: None,
+            program: "/bin/sh".into(),
+            args: Vec::new(),
+            cwd: None,
+            env: Vec::new(),
+            cols: 80,
+            rows: 24,
+            provider: None,
+            auth_profile: None,
+            agent_kind: None,
+            auth_bindings: vec![AuthBinding {
+                provider: "anthropic".into(),
+                profile: Some("org:prod".into()),
+            }],
+            spawn_pty: true,
+        })
+        .is_err());
+    assert!(svc.store().get_session("missing-kc")?.is_none());
+
+    // Populate `org:prod` in Keychain and confirm `:` slug spawns cleanly.
+    kc.store_credential(&colon_ref, &CredentialBlob::from_utf8(cred_val.clone())?)?;
+    let colon_view = svc.create_session(CreateSessionParams {
+        session_id: Some("colon-ok".into()),
+        title: "Colon Profile".into(),
+        folder_id: None,
+        host_id: None,
+        transport: None,
+        ssh_target: None,
+        program: "/bin/cat".into(),
+        args: Vec::new(),
+        cwd: None,
+        env: Vec::new(),
+        cols: 80,
+        rows: 24,
+        provider: None,
+        auth_profile: None,
+        agent_kind: Some("claude".into()),
+        auth_bindings: vec![AuthBinding {
+            provider: "bedrock".into(),
+            profile: Some("org:prod".into()),
+        }],
+        spawn_pty: true,
+    })?;
+    assert_eq!(colon_view.agent_profile, "claude");
+    // Legacy `auth_handoff("claude", ...)` MUST NOT touch a session decoupled to `bedrock`.
+    let no_hit = svc.execute_auth_handoff("claude", "personal", None)?;
+    assert!(
+        !no_hit.affected_sessions.contains(&"colon-ok".to_owned()),
+        "decoupled bedrock session must not be matched by legacy claude auth_handoff"
+    );
+    let _ = svc.close_session("colon-ok")?;
 
     // Audit ptyd.db raw bytes for zero credentials.
     let _ = svc.close_session("remote-env-1")?;

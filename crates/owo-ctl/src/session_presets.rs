@@ -328,6 +328,11 @@ impl CustomSessionPreset {
             ));
         }
 
+        if crate::logging::contains_raw_secret(&self.agent_kind) {
+            return Err(SessionPresetError::InvalidField(
+                "raw credential material is forbidden in agent_kind".into(),
+            ));
+        }
         let _ = validate_agent_kind(&self.agent_kind)?;
 
         if let Some(icon) = self.icon.as_deref()
@@ -365,15 +370,25 @@ impl CustomSessionPreset {
         }
         let mut seen_providers = HashSet::with_capacity(self.auth_providers.len());
         for provider in &self.auth_providers {
-            let normalized = validate_agent_kind(provider)?;
-            if normalized == "shell" || provider == "generic_shell" {
-                return Err(SessionPresetError::InvalidField(format!(
-                    "invalid auth_provider '{provider}'"
-                )));
+            if crate::logging::contains_raw_secret(provider) {
+                return Err(SessionPresetError::InvalidField(
+                    "raw credential material is forbidden in auth_providers".into(),
+                ));
             }
-            if !seen_providers.insert(provider.as_str()) {
+            let normalized = validate_agent_kind(provider).map_err(|_| {
+                SessionPresetError::InvalidField(
+                    "invalid auth_provider slug (expected lowercase ASCII [a-z0-9][a-z0-9_-]*)"
+                        .into(),
+                )
+            })?;
+            if normalized == "shell" {
+                return Err(SessionPresetError::InvalidField(
+                    "invalid auth_provider slug 'shell'".into(),
+                ));
+            }
+            if !seen_providers.insert(normalized.clone()) {
                 return Err(SessionPresetError::InvalidField(format!(
-                    "duplicate auth_provider '{provider}'"
+                    "duplicate auth_provider '{normalized}'"
                 )));
             }
         }
@@ -779,6 +794,29 @@ mod tests {
             .map(|i| format!("p{i}"))
             .collect();
         assert!(too_many_providers.validate().is_err());
+
+        // Lowercase and mixed-case synthetic credentials in auth_providers must fail closed
+        // and NEVER be echoed in the error message.
+        let lower_cred = format!(
+            "{}03-abcdef0123456789",
+            ["s", "k", "-", "a", "n", "t", "-", "a", "p", "i"].concat()
+        );
+        let mixed_cred = format!(
+            "{}03-Work0123456789ab",
+            ["s", "k", "-", "a", "n", "t", "-", "a", "p", "i"].concat()
+        );
+        for candidate in [&lower_cred, &mixed_cred] {
+            let mut raw_cred_preset = sample_agy_preset();
+            raw_cred_preset.auth_providers = vec![candidate.clone()];
+            let err_msg = match raw_cred_preset.validate() {
+                Ok(()) => String::new(),
+                Err(err) => err.to_string(),
+            };
+            assert!(
+                !err_msg.is_empty() && !err_msg.contains(candidate.as_str()),
+                "raw credential in auth_providers must be rejected without echoing"
+            );
+        }
     }
 
     #[test]

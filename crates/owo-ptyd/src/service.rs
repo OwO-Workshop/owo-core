@@ -25,7 +25,7 @@ use owo_ctl::{
     RESERVED_HOST_ALL, RESERVED_HOST_LOCAL,
 };
 use owo_ctl::agent_registry::AgentRegistry;
-use owo_ctl::keychain::{KeychainBackend, KeychainRef, MacOsKeychainBackend};
+use owo_ctl::keychain::{KeychainBackend, MacOsKeychainBackend};
 use owo_ctl::session_presets::validate_agent_kind;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -391,6 +391,13 @@ impl WorkspaceResolver for OwodWorkspaceResolver {
     }
 }
 
+#[derive(Clone, Copy)]
+struct AuthRefTarget<'a> {
+    host_id: &'a str,
+    provider: &'a str,
+    profile: Option<&'a str>,
+}
+
 /// Live `owod.sock`-backed [`AuthRefResolver`] querying read-only, metadata-only
 /// `auth.resolve_ref` from `owo-authd` (never transfers raw credential bytes over `owod.sock`).
 #[derive(Debug, Clone)]
@@ -452,7 +459,7 @@ impl AuthRefResolver for OwodAuthRefResolver {
             .map_err(|err| MultiBoxError::AuthHandoffFailed(format!("auth.resolve_ref: {err}")))?;
         let resolved: ResolvedAuthRef = serde_json::from_value(Value::Object(res))
             .map_err(|err| MultiBoxError::AuthHandoffFailed(format!("parse auth.resolve_ref: {err}")))?;
-        resolved.validate()?;
+        let _ = resolved.validate_for(host_id, provider, profile)?;
         Ok(resolved)
     }
 }
@@ -1457,11 +1464,6 @@ impl PtydService {
         self.config.auth_ref_resolver = resolver;
     }
 
-    /// Replaces the [`KeychainBackend`] used for in-process Keychain reads (e.g. `MemoryKeychainBackend` in tests).
-    pub fn set_keychain(&mut self, keychain: Arc<dyn KeychainBackend>) {
-        self.config.keychain = keychain;
-    }
-
     /// Returns the non-secret cached `PtySpawnConfig::env` slice for `session_id` (read-only audit seam).
     #[must_use]
     pub fn cached_spawn_env(&self, session_id: &str) -> Option<&[(String, String)]> {
@@ -1473,11 +1475,12 @@ impl PtydService {
     /// Resolves metadata-only `auth.resolve_ref` references and loads Keychain items directly
     /// in-process into a zeroizing [`EphemeralSecretEnv`] bundle.
     ///
-    /// - Explicit `bindings` (non-empty) are fail-closed: every bound provider must resolve
-    ///   and any declared `keychain_ref` must exist in the Keychain backend.
+    /// - Explicit `bindings` (non-empty) are fail-closed: every bound provider must resolve,
+    ///   match the requested `(host_id, provider, profile)`, and any declared `keychain_ref`
+    ///   must exist in the Keychain backend.
     /// - Legacy single-provider sessions (empty `bindings` with `legacy_provider`) resolve
-    ///   best-effort when an `auth.resolve_ref` resolver is configured so legacy hubs without
-    ///   `owo-authd` continue working unchanged.
+    ///   best-effort when `auth.resolve_ref` is unavailable/not-found, while still failing
+    ///   closed on any security/validation error in a returned reference.
     fn resolve_spawn_auth_bundle(
         &self,
         host_id: &str,
@@ -1490,31 +1493,46 @@ impl PtydService {
 
         if !bindings.is_empty() {
             for binding in bindings {
-                let resolved = self.config.auth_ref_resolver.resolve_ref(
+                let target = AuthRefTarget {
                     host_id,
-                    &binding.provider,
-                    binding.profile.as_deref(),
+                    provider: &binding.provider,
+                    profile: binding.profile.as_deref(),
+                };
+                let resolved = self.config.auth_ref_resolver.resolve_ref(
+                    target.host_id,
+                    target.provider,
+                    target.profile,
                 )?;
-                self.collect_resolved_auth_ref(&resolved, true, &mut non_secret_env, &mut secrets)?;
+                self.collect_resolved_auth_ref(
+                    target,
+                    &resolved,
+                    true,
+                    &mut non_secret_env,
+                    &mut secrets,
+                )?;
             }
             return Ok((non_secret_env, secrets));
         }
 
         if let Some(prov) = legacy_provider {
             if !self.config.auth_ref_resolver.is_unconfigured() {
-                if let Ok(resolved) =
-                    self.config
-                        .auth_ref_resolver
-                        .resolve_ref(host_id, prov, legacy_profile)
-                {
-                    if resolved.validate().is_ok() {
-                        let _ = self.collect_resolved_auth_ref(
-                            &resolved,
-                            false,
-                            &mut non_secret_env,
-                            &mut secrets,
-                        );
-                    }
+                let target = AuthRefTarget {
+                    host_id,
+                    provider: prov,
+                    profile: legacy_profile,
+                };
+                if let Ok(resolved) = self.config.auth_ref_resolver.resolve_ref(
+                    target.host_id,
+                    target.provider,
+                    target.profile,
+                ) {
+                    self.collect_resolved_auth_ref(
+                        target,
+                        &resolved,
+                        false,
+                        &mut non_secret_env,
+                        &mut secrets,
+                    )?;
                 }
             }
         }
@@ -1524,28 +1542,19 @@ impl PtydService {
 
     fn collect_resolved_auth_ref(
         &self,
+        target: AuthRefTarget<'_>,
         resolved: &ResolvedAuthRef,
         fail_closed: bool,
         non_secret_env: &mut Vec<(String, String)>,
         secrets: &mut EphemeralSecretEnv,
     ) -> Result<(), PtydError> {
-        resolved.validate()?;
+        let verified_ref =
+            resolved.validate_for(target.host_id, target.provider, target.profile)?;
         for (env_name, env_val) in &resolved.non_secret_env {
             non_secret_env.retain(|(existing, _)| existing != env_name);
             non_secret_env.push((env_name.clone(), env_val.clone()));
         }
-        if let Some(ref uri) = resolved.keychain_ref {
-            let kref = KeychainRef::parse_uri(uri)?;
-            let expected = KeychainRef::for_profile(
-                &resolved.host_id,
-                &resolved.provider,
-                &resolved.profile,
-            )?;
-            if kref != expected {
-                return Err(PtydError::MultiBox(MultiBoxError::AuthHandoffFailed(
-                    "keychain_ref ownership mismatch".into(),
-                )));
-            }
+        if let Some(kref) = verified_ref {
             match self.config.keychain.load_credential(&kref)? {
                 Some(cred_blob) => secrets.push(resolved.env_var.clone(), cred_blob),
                 None if fail_closed => {
@@ -2843,6 +2852,16 @@ impl PtydService {
                 rec.provider.as_deref(),
                 rec.auth_profile.as_deref(),
             ) else {
+                if let Some(mut prev) = self.live_ptys.remove(&sid) {
+                    if let Ok(snap) = prev.scrollback_snapshot() {
+                        let _ = self.store.save_session_scrollback(&sid, &snap);
+                    }
+                    prev.terminate();
+                    if self.telemetry.remove(&sid).is_some() {
+                        self.ever_published_usage = true;
+                        self.mark_telemetry_dirty(true, Instant::now());
+                    }
+                }
                 let _ = self.store.update_session_status(&sid, "exited");
                 continue;
             };
@@ -2942,8 +2961,11 @@ impl PtydService {
             .list_sessions()?
             .into_iter()
             .filter(|s| {
-                s.provider.as_deref() == Some(provider.as_str())
-                    || s.auth_bindings.iter().any(|b| b.provider == provider)
+                if !s.auth_bindings.is_empty() {
+                    s.auth_bindings.iter().any(|b| b.provider == provider)
+                } else {
+                    s.provider.as_deref() == Some(provider.as_str())
+                }
             })
             .collect();
         let affected_ids: Vec<String> = matching.iter().map(|s| s.session_id.clone()).collect();
@@ -3041,29 +3063,27 @@ impl PtydService {
             for sid in &stopped_live_ids {
                 if let Some(mut cfg) = self.spawn_configs.get(sid).cloned() {
                     cfg.initial_scrollback = preserved_scrollbacks.remove(sid).unwrap_or_default();
-                    let (ephemeral_non_secret, ephemeral_secrets) = matching_by_id
-                        .get(sid.as_str())
-                        .and_then(|rec| {
-                            self.resolve_spawn_auth_bundle(
-                                &rec.host_id,
-                                &rec.auth_bindings,
-                                rec.provider.as_deref(),
-                                rec.auth_profile.as_deref(),
-                            )
-                            .ok()
-                        })
-                        .unwrap_or_else(|| (Vec::new(), EphemeralSecretEnv::new()));
-                    if let Ok(recovered) = LivePtySession::spawn_with_sinks_and_ephemeral_env(
-                        sid.clone(),
-                        &cfg,
-                        &ephemeral_non_secret,
-                        ephemeral_secrets,
-                        Some(self.log_tx.clone()),
-                        Some(self.telemetry_tx.clone()),
-                    ) {
-                        self.live_ptys.insert(sid.clone(), recovered);
-                        self.exited_telemetry_cleared.remove(sid);
-                        continue;
+                    let resolved_recovery = matching_by_id.get(sid.as_str()).map(|rec| {
+                        self.resolve_spawn_auth_bundle(
+                            &rec.host_id,
+                            &rec.auth_bindings,
+                            rec.provider.as_deref(),
+                            rec.auth_profile.as_deref(),
+                        )
+                    });
+                    if let Some(Ok((ephemeral_non_secret, ephemeral_secrets))) = resolved_recovery {
+                        if let Ok(recovered) = LivePtySession::spawn_with_sinks_and_ephemeral_env(
+                            sid.clone(),
+                            &cfg,
+                            &ephemeral_non_secret,
+                            ephemeral_secrets,
+                            Some(self.log_tx.clone()),
+                            Some(self.telemetry_tx.clone()),
+                        ) {
+                            self.live_ptys.insert(sid.clone(), recovered);
+                            self.exited_telemetry_cleared.remove(sid);
+                            continue;
+                        }
                     }
                 }
                 let _ = self.store.update_session_status(sid, "exited");
@@ -3085,9 +3105,13 @@ impl PtydService {
         let mut first_spawn_err: Option<PtydError> = None;
         for (sid, handoff_path) in &handoff_paths {
             let rec_opt = matching_by_id.get(sid.as_str()).copied();
+            let has_matching_binding =
+                rec_opt.is_some_and(|rec| rec.auth_bindings.iter().any(|b| b.provider == provider));
+            let has_legacy_provider =
+                rec_opt.is_some_and(|rec| rec.provider.as_deref() == Some(provider.as_str()));
             let updated_bindings = rec_opt
                 .map(|rec| {
-                    if rec.auth_bindings.iter().any(|b| b.provider == provider) {
+                    if has_matching_binding {
                         rebind_provider_profile(&rec.auth_bindings, &provider, &target_profile)
                     } else {
                         rec.auth_bindings.clone()
@@ -3098,7 +3122,7 @@ impl PtydService {
             if let Some(mut next_cfg) = reconstructed {
                 let host_id = rec_opt.map_or(RESERVED_HOST_LOCAL, |r| r.host_id.as_str());
                 let legacy_provider = rec_opt.and_then(|r| r.provider.as_deref());
-                let legacy_profile = if legacy_provider == Some(provider.as_str()) {
+                let legacy_profile = if has_legacy_provider {
                     Some(target_profile.as_str())
                 } else {
                     rec_opt.and_then(|r| r.auth_profile.as_deref())
@@ -3156,15 +3180,6 @@ impl PtydService {
                         self.spawn_configs.insert(sid.clone(), next_cfg);
                         self.exited_telemetry_cleared.remove(sid);
                         let _ = self.store.update_session_status(sid, "running");
-                        if rec_opt.is_some_and(|r| r.provider.as_deref() == Some(provider.as_str()))
-                        {
-                            self.store
-                                .update_session_auth_profile(sid, Some(&target_profile))?;
-                        }
-                        if !updated_bindings.is_empty() {
-                            self.store
-                                .update_session_auth_bindings(sid, &updated_bindings)?;
-                        }
                         restarted_sessions.push(sid.clone());
                     }
                     Err(err) => {
@@ -3172,17 +3187,17 @@ impl PtydService {
                         if first_spawn_err.is_none() {
                             first_spawn_err = Some(err.into());
                         }
+                        continue;
                     }
                 }
-            } else {
-                if rec_opt.is_some_and(|r| r.provider.as_deref() == Some(provider.as_str())) {
-                    self.store
-                        .update_session_auth_profile(sid, Some(&target_profile))?;
-                }
-                if !updated_bindings.is_empty() {
-                    self.store
-                        .update_session_auth_bindings(sid, &updated_bindings)?;
-                }
+            }
+            if has_legacy_provider {
+                self.store
+                    .update_session_auth_profile(sid, Some(&target_profile))?;
+            }
+            if has_matching_binding {
+                self.store
+                    .update_session_auth_bindings(sid, &updated_bindings)?;
             }
         }
 

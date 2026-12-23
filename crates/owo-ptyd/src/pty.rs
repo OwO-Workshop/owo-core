@@ -191,12 +191,6 @@ impl EphemeralSecretEnv {
         self.entries.retain(|(existing, _)| existing != &env_name);
         self.entries.push((env_name, cred));
     }
-
-    /// Returns `true` when no secret env vars are staged.
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
-    }
 }
 
 impl fmt::Debug for EphemeralSecretEnv {

@@ -207,6 +207,16 @@ fn ptyd_db_enforces_0600_wal_fullfsync_migrations_bak_and_rollback() -> TestResu
     assert_eq!(fs::symlink_metadata(&bak_v3)?.permissions().mode() & 0o777, 0o600);
     assert_eq!(read_sqlite_header_user_version(&bak_v3)?, 2);
     assert_eq!(read_sqlite_header_user_version(&v2_path)?, 3);
+    let ledger_v3: BTreeMap<String, DbVersionRecord> =
+        serde_json::from_str(&fs::read_to_string(&versions_path)?)?;
+    let rec_v3 = ledger_v3
+        .get("legacy-v2.db")
+        .ok_or("missing legacy-v2.db entry in db-versions.json after v2->v3")?;
+    assert_eq!(rec_v3.user_version, 3);
+    assert_eq!(
+        rec_v3.pre_migration_backup.as_deref(),
+        Some("legacy-v2.db.pre-v3.bak")
+    );
     let v2_row = v3_store
         .get_session("legacy-v2")?
         .ok_or("legacy-v2 session missing after v2->v3 upgrade")?;
@@ -251,10 +261,17 @@ fn ptyd_db_enforces_0600_wal_fullfsync_migrations_bak_and_rollback() -> TestResu
     assert_eq!(fetched_pi.auth_bindings, pi_row.auth_bindings);
     drop(v3_store);
 
-    // Roll back v3 -> v2 using .pre-v3.bak and verify v2 schema + legacy row intact.
+    // Roll back v3 -> v2 using .pre-v3.bak and verify v2 schema, db-versions.json, & legacy row intact.
     let rb = restore_pre_migration_backup(&v2_path, 3)?;
     assert_eq!(rb.restored_version, 2);
     assert_eq!(read_sqlite_header_user_version(&v2_path)?, 2);
+    let ledger_rb: BTreeMap<String, DbVersionRecord> =
+        serde_json::from_str(&fs::read_to_string(&versions_path)?)?;
+    let rec_rb = ledger_rb
+        .get("legacy-v2.db")
+        .ok_or("missing legacy-v2.db entry in db-versions.json after rollback")?;
+    assert_eq!(rec_rb.user_version, 2);
+    assert_eq!(rec_rb.pre_migration_backup, None);
     let (reopened_v2, _) = PtydStore::open_with_migrations(&v2_path, &ptyd_db_migrations()[..2])?;
     let rb_provider: Option<String> = reopened_v2.connection().query_row(
         "SELECT provider FROM sessions WHERE session_id = 'legacy-v2'",
