@@ -623,6 +623,23 @@ pub enum HelperWorkspaceAction {
     ShowTickets,
     ShowArtifacts,
     NewSession,
+    LaunchComponent { service_id: String },
+    UpsertTile {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        command: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        args: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        setup_commands: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        icon: Option<String>,
+        #[serde(default)]
+        set_as_default: bool,
+    },
+    SetDefaultTile { tile_id: String },
 }
 
 /// Decoded `buddy.ask` response returned by `owo-buddyd`
@@ -3866,6 +3883,263 @@ impl BoringShell {
             HelperWorkspaceAction::NewSession => {
                 let _ = self.spawn_quick_session(now_ms);
             }
+            HelperWorkspaceAction::LaunchComponent { service_id } => {
+                let _ = self.launch_discovered_component(&service_id, true);
+            }
+            HelperWorkspaceAction::UpsertTile {
+                id,
+                name,
+                command,
+                args,
+                setup_commands,
+                icon,
+                set_as_default,
+            } => {
+                self.execute_helper_upsert_tile(
+                    id,
+                    name,
+                    command,
+                    args,
+                    setup_commands,
+                    icon,
+                    set_as_default,
+                    now_ms,
+                );
+            }
+            HelperWorkspaceAction::SetDefaultTile { tile_id } => {
+                self.execute_helper_set_default_tile(&tile_id, now_ms);
+            }
+        }
+    }
+
+    /// Surfaces a component launch failure reported asynchronously by `owod` into the Helper log.
+    pub fn push_helper_plugin_launch_error(&mut self, service_id: &str, message: &str) {
+        if self.active_overlay == ActiveOverlay::HelperModal {
+            self.push_helper_line(
+                HelperLogKind::Err,
+                format!("[ERR] failed to launch {service_id}: {message}"),
+            );
+            self.anim_dirty = true;
+        }
+    }
+
+    fn find_live_plugin_slot(&self, query: &str) -> Option<&LivePluginSlot> {
+        let norm = query.trim().to_ascii_lowercase();
+        if norm.is_empty() {
+            return None;
+        }
+        let stripped = norm
+            .strip_prefix("owo-")
+            .or_else(|| norm.strip_prefix("owo "))
+            .unwrap_or(&norm)
+            .trim();
+        self.live_plugin_slots.iter().find(|slot| {
+            let sid = slot.service_id.to_ascii_lowercase();
+            let dname = slot.display_name.to_ascii_lowercase();
+            let dname_slug = dname.replace(' ', "-");
+            norm == sid
+                || stripped == sid
+                || norm == format!("owo-{sid}")
+                || norm == format!("owo {sid}")
+                || norm == dname
+                || norm == dname_slug
+                || (!stripped.is_empty() && (stripped == dname || stripped == dname_slug))
+        })
+    }
+
+    fn launch_discovered_component(&mut self, query: &str, log_missing: bool) -> bool {
+        let Some(slot) = self.find_live_plugin_slot(query).cloned() else {
+            if log_missing {
+                let installed: Vec<&str> = self
+                    .live_plugin_slots
+                    .iter()
+                    .map(|p| p.service_id.as_str())
+                    .collect();
+                let detail = if installed.is_empty() {
+                    "no launchable apps discovered".to_owned()
+                } else {
+                    format!("installed: {}", installed.join(", "))
+                };
+                self.push_helper_line(
+                    HelperLogKind::Err,
+                    format!("[ERR] component '{query}' is not installed ({detail})"),
+                );
+            }
+            return false;
+        };
+        self.pending_pty_actions.push(PtyShellAction::LaunchPlugin {
+            service_id: slot.service_id.clone(),
+            action: slot.launch_action,
+        });
+        let label = if slot.display_name.eq_ignore_ascii_case(&slot.service_id) {
+            slot.service_id.clone()
+        } else {
+            format!("{} ({})", slot.display_name, slot.service_id)
+        };
+        self.push_helper_line(HelperLogKind::Ok, format!("[OK] launching {label}"));
+        true
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn execute_helper_upsert_tile(
+        &mut self,
+        id: Option<String>,
+        name: String,
+        command: Option<String>,
+        args: Vec<String>,
+        setup_commands: Vec<String>,
+        icon: Option<String>,
+        set_as_default: bool,
+        now_ms: u64,
+    ) {
+        let clean_name = name.trim().to_owned();
+        if clean_name.is_empty() {
+            self.push_helper_line(HelperLogKind::Err, "[ERR] tile name cannot be empty");
+            return;
+        }
+        let existing = id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|eid| {
+                self.custom_session_presets
+                    .iter()
+                    .find(|p| p.id.eq_ignore_ascii_case(eid))
+            })
+            .or_else(|| {
+                self.custom_session_presets
+                    .iter()
+                    .find(|p| p.name.eq_ignore_ascii_case(&clean_name))
+            })
+            .cloned();
+
+        let raw_cmd = command.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        let (cmd, cmd_args) = match (raw_cmd, existing.as_ref()) {
+            (Some(line), _) if args.is_empty() => match split_command_args(line) {
+                Ok(pair) => pair,
+                Err(err) => {
+                    self.push_helper_line(
+                        HelperLogKind::Err,
+                        format!("[ERR] invalid tile command '{line}': {err}"),
+                    );
+                    return;
+                }
+            },
+            (Some(program), _) => (program.to_owned(), args),
+            (None, Some(prev)) => (
+                prev.command.clone(),
+                if args.is_empty() {
+                    prev.args.clone()
+                } else {
+                    args
+                },
+            ),
+            (None, None) => ("zsh".to_owned(), args),
+        };
+
+        let cmd_stem = Path::new(&cmd)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(&cmd)
+            .to_ascii_lowercase();
+        let (tile_id, agent_kind, workspace_mode, tile_setup, tile_icon) =
+            if let Some(prev) = existing {
+                let next_agent = if prev.command == cmd {
+                    prev.agent_kind
+                } else if is_builtin_preset_id(&cmd_stem) {
+                    cmd_stem
+                } else {
+                    "shell".to_owned()
+                };
+                let next_setup = if setup_commands.is_empty() {
+                    prev.setup_commands
+                } else {
+                    setup_commands
+                };
+                let next_icon = icon.or(prev.icon);
+                (prev.id, next_agent, prev.workspace_mode, next_setup, next_icon)
+            } else {
+                let explicit_id = id
+                    .as_deref()
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .filter(|s| !s.is_empty() && !is_builtin_preset_id(s) && s != "default");
+                let tile_id = explicit_id
+                    .unwrap_or_else(|| slugify_preset_id(&clean_name, &self.custom_session_presets));
+                let agent_kind = if is_builtin_preset_id(&cmd_stem) {
+                    cmd_stem
+                } else {
+                    "shell".to_owned()
+                };
+                (
+                    tile_id,
+                    agent_kind,
+                    SessionWorkspaceMode::Current,
+                    setup_commands,
+                    icon,
+                )
+            };
+
+        let preset = CustomSessionPreset {
+            id: tile_id.clone(),
+            name: clean_name.clone(),
+            agent_kind,
+            icon: tile_icon.clone(),
+            workspace_mode,
+            setup_commands: tile_setup,
+            command: cmd.clone(),
+            args: cmd_args,
+        };
+
+        match self.upsert_custom_session_preset(preset, set_as_default, now_ms) {
+            Ok(()) => {
+                let icon_part = tile_icon
+                    .as_deref()
+                    .map(|ic| format!(" · icon {ic}"))
+                    .unwrap_or_default();
+                let default_part = if set_as_default { " · default" } else { "" };
+                self.push_helper_line(
+                    HelperLogKind::Ok,
+                    format!(
+                        "[OK] saved tile '{clean_name}' ({tile_id} · {cmd}{icon_part}{default_part})"
+                    ),
+                );
+            }
+            Err(err) => {
+                self.push_helper_line(
+                    HelperLogKind::Err,
+                    format!("[ERR] could not save tile '{clean_name}': {err}"),
+                );
+            }
+        }
+    }
+
+    fn execute_helper_set_default_tile(&mut self, tile_id: &str, now_ms: u64) {
+        let norm = tile_id.trim();
+        let resolved = if norm.eq_ignore_ascii_case("shell") {
+            Some("shell".to_owned())
+        } else {
+            self.custom_session_presets
+                .iter()
+                .find(|p| p.id.eq_ignore_ascii_case(norm) || p.name.eq_ignore_ascii_case(norm))
+                .map(|p| p.id.clone())
+        };
+        let Some(target_id) = resolved else {
+            self.push_helper_line(
+                HelperLogKind::Err,
+                format!("[ERR] unknown tile '{tile_id}'"),
+            );
+            return;
+        };
+        if self.set_default_session_preset(Some(&target_id), now_ms) {
+            self.push_helper_line(
+                HelperLogKind::Ok,
+                format!("[OK] default tile -> {target_id}"),
+            );
+        } else {
+            self.push_helper_line(
+                HelperLogKind::Err,
+                format!("[ERR] could not set default tile to '{target_id}'"),
+            );
         }
     }
 
@@ -6139,7 +6413,7 @@ impl BoringShell {
                 );
                 self.push_helper_line(
                     HelperLogKind::Ok,
-                    "[OK] /new [name] · /organize · /clear-sessions · /refresh · /clear · /help · or ask in plain English",
+                    "[OK] /new [name] · /launch <app> · /organize · /clear-sessions · /refresh · /clear · /help · or ask in plain English",
                 );
             }
             HelperIntent::Brain(arg) => self.execute_helper_brain(arg.as_deref()),
@@ -6176,6 +6450,15 @@ impl BoringShell {
                 self.push_helper_line(HelperLogKind::Ok, "[OK] live refresh triggered");
             }
             HelperIntent::NewSession(name) => self.execute_helper_new_session(name, now_ms),
+            HelperIntent::LaunchComponent(target) => {
+                if !self.launch_discovered_component(&target, is_slash) {
+                    if !is_slash && self.can_route_to_helper_brain() {
+                        self.queue_helper_agent_request(cmd);
+                    } else if !is_slash {
+                        let _ = self.launch_discovered_component(&target, true);
+                    }
+                }
+            }
             HelperIntent::OrganizeSessions => self.execute_helper_organize_sessions(),
             HelperIntent::ClearAllSessions => self.execute_helper_clear_all_sessions(),
             HelperIntent::Mode(arg) => {
@@ -6829,10 +7112,31 @@ impl BoringShell {
         let online_daemons = snap.daemons.iter().filter(|d| d.online).count();
         let total_daemons = snap.daemons.len();
         let tickets = self.right_panel.tickets.len();
+        let comp_list: Vec<String> = self
+            .live_plugin_slots
+            .iter()
+            .take(12)
+            .map(|p| {
+                let st = if p.running { "running" } else { "stopped" };
+                format!("{}({st})", p.service_id)
+            })
+            .collect();
+        let tile_list: Vec<String> = self
+            .custom_session_presets
+            .iter()
+            .take(12)
+            .map(|t| {
+                let icon = t.icon.as_deref().unwrap_or("terminal");
+                format!("{}:{}[{icon}]", t.id, t.name)
+            })
+            .collect();
+        let default_tile = self.effective_default_session_preset();
         let mut summary = format!(
-            "mode={mode} theme={active_theme} cwd={cwd} sessions={} ({}) daemons={online_daemons}/{total_daemons} tickets={tickets}",
+            "mode={mode} theme={active_theme} cwd={cwd} sessions={} ({}) daemons={online_daemons}/{total_daemons} tickets={tickets} components=[{}] tiles=[{}] default_tile={default_tile}",
             self.left_rail.sessions().len(),
-            sess_list.join(", ")
+            sess_list.join(", "),
+            comp_list.join(", "),
+            tile_list.join(", ")
         );
         if let Some(pv) = self.print_view.as_ref() {
             summary.push(' ');
@@ -6861,11 +7165,41 @@ impl BoringShell {
                 .take(12)
                 .map(|s| Value::String(s.name.clone()))
                 .collect();
+            let components: Vec<Value> = self
+                .live_plugin_slots
+                .iter()
+                .take(24)
+                .map(|p| {
+                    json!({
+                        "service_id": p.service_id,
+                        "display_name": p.display_name,
+                        "running": p.running,
+                    })
+                })
+                .collect();
+            let default_tile = self.effective_default_session_preset();
+            let tiles: Vec<Value> = self
+                .custom_session_presets
+                .iter()
+                .take(24)
+                .map(|t| {
+                    json!({
+                        "id": t.id,
+                        "name": t.name,
+                        "command": t.command,
+                        "icon": t.icon,
+                        "default": self.default_session_preset() == Some(t.id.as_str()),
+                    })
+                })
+                .collect();
             let mut workspace_context = json!({
                 "biome": self.fun_biome_id(),
                 "mode": self.effective_display_mode().as_str(),
                 "active_buddy": self.left_rail.habitat().helper_buddy_id(),
                 "sessions": sessions,
+                "components": components,
+                "tiles": tiles,
+                "default_tile": default_tile,
             });
             if let Some(pv) = self.print_view.as_ref() {
                 if let Some(obj) = workspace_context.as_object_mut() {
@@ -17195,6 +17529,7 @@ enum HelperIntent {
     Settings,
     Refresh,
     NewSession(Option<String>),
+    LaunchComponent(String),
     OrganizeSessions,
     ClearAllSessions,
     Mode(Option<String>),
@@ -17230,6 +17565,9 @@ fn parse_helper_intent(raw: &str) -> HelperIntent {
             "refresh" | "reload" => HelperIntent::Refresh,
             "new" | "session" => {
                 HelperIntent::NewSession((!rest.is_empty()).then(|| rest.to_owned()))
+            }
+            "launch" | "start" if !rest.is_empty() => {
+                HelperIntent::LaunchComponent(rest.to_owned())
             }
             "organize" | "organize-sessions" => HelperIntent::OrganizeSessions,
             "clear-sessions" | "close-all" => HelperIntent::ClearAllSessions,
@@ -17303,6 +17641,10 @@ fn parse_helper_intent(raw: &str) -> HelperIntent {
 
     if let Some(session_intent) = parse_new_session_nl(cleaned, &word_refs) {
         return session_intent;
+    }
+
+    if let Some(launch_intent) = parse_launch_component_nl(&word_refs) {
+        return launch_intent;
     }
 
     if is_clear_all_sessions_nl(&word_refs) {
@@ -17385,6 +17727,67 @@ fn parse_new_session_nl(original: &str, words: &[&str]) -> Option<HelperIntent> 
         .map(|slice| slice.join(" "))
         .filter(|s| !s.is_empty());
     Some(HelperIntent::NewSession(name))
+}
+
+fn parse_launch_component_nl(words: &[&str]) -> Option<HelperIntent> {
+    let first = *words.first()?;
+    if !matches!(first, "launch" | "start" | "open") {
+        return None;
+    }
+    let rest = &words[1..];
+    if rest.is_empty() {
+        return None;
+    }
+    // Never hijack tile/preset edits, session creation, or compound prompts as direct component launch.
+    if rest.iter().any(|w| {
+        matches!(
+            *w,
+            "tile"
+                | "tiles"
+                | "preset"
+                | "presets"
+                | "session"
+                | "sessions"
+                | "terminal"
+                | "tab"
+                | "settings"
+                | "preferences"
+                | "tickets"
+                | "artifacts"
+                | "files"
+                | "buddy"
+                | "biome"
+                | "palette"
+                | "theme"
+                | "mode"
+                | "and"
+                | "with"
+        )
+    }) {
+        return None;
+    }
+    // For "open ...", require an explicit "owo-*" or "owo <name>" target so "open speak" keeps
+    // opening the Speak Right Panel tab while "open owo-speak" launches OwO Speak.
+    if first == "open"
+        && !(rest[0].starts_with("owo-") || (rest[0] == "owo" && rest.len() >= 2))
+    {
+        return None;
+    }
+    let mut target_tokens: Vec<&str> = rest
+        .iter()
+        .copied()
+        .skip_while(|w| matches!(*w, "the" | "app" | "component" | "service" | "plugin"))
+        .collect();
+    while target_tokens
+        .last()
+        .is_some_and(|w| matches!(*w, "app" | "component" | "service" | "plugin" | "please"))
+    {
+        target_tokens.pop();
+    }
+    if target_tokens.is_empty() || target_tokens.len() > 3 {
+        return None;
+    }
+    Some(HelperIntent::LaunchComponent(target_tokens.join(" ")))
 }
 
 fn is_clear_all_sessions_nl(words: &[&str]) -> bool {
@@ -17912,6 +18315,79 @@ mod helper_intent_tests {
             parse_helper_intent("wipe all sessions"),
             HelperIntent::ClearAllSessions
         );
+        assert_eq!(parse_helper_intent("speak"), HelperIntent::Speak);
+        assert_eq!(parse_helper_intent("open speak"), HelperIntent::Speak);
+        assert_eq!(
+            parse_helper_intent("launch owo-speak"),
+            HelperIntent::LaunchComponent("owo-speak".into())
+        );
+        assert_eq!(
+            parse_helper_intent("start owo-speak"),
+            HelperIntent::LaunchComponent("owo-speak".into())
+        );
+        assert_eq!(
+            parse_helper_intent("open owo-speak"),
+            HelperIntent::LaunchComponent("owo-speak".into())
+        );
+        assert_eq!(
+            parse_helper_intent("/launch speak"),
+            HelperIntent::LaunchComponent("speak".into())
+        );
+        assert_eq!(
+            parse_helper_intent("start a new session"),
+            HelperIntent::NewSession(None)
+        );
+        assert!(matches!(
+            parse_helper_intent("create tile Deploy with script ./deploy.sh icon gear"),
+            HelperIntent::Unknown(_)
+        ));
+    }
+
+    #[test]
+    fn ticket_449_helper_context_and_summary_include_components_and_tiles() {
+        let mut shell = BoringShell::with_v16_demo_workspace();
+        shell.set_live_plugin_slots(vec![LivePluginSlot {
+            service_id: "speak".into(),
+            display_name: "OwO Speak".into(),
+            description: "Dictation".into(),
+            launch_action: None,
+            running: false,
+        }]);
+        let tile = CustomSessionPreset {
+            id: "deploy".into(),
+            name: "Deploy".into(),
+            agent_kind: "shell".into(),
+            icon: Some("gear".into()),
+            workspace_mode: SessionWorkspaceMode::Current,
+            setup_commands: Vec::new(),
+            command: "./deploy.sh".into(),
+            args: Vec::new(),
+        };
+        assert!(shell.upsert_custom_session_preset(tile, true, 100).is_ok());
+
+        let summary = shell.build_helper_workspace_summary();
+        assert!(summary.contains("components=[speak(stopped)]"), "{summary}");
+        assert!(summary.contains("tiles=[deploy:Deploy[gear]]"), "{summary}");
+        assert!(summary.contains("default_tile=deploy"), "{summary}");
+
+        shell.select_helper_brain_from_ui(HelperBrainSelection::Buddy);
+        shell.queue_helper_agent_request("create a tile");
+        let actions = shell.take_buddy_actions();
+        let ask = actions.into_iter().find_map(|a| match a {
+            BuddyShellAction::Ask {
+                workspace_context, ..
+            } => Some(workspace_context),
+            _ => None,
+        });
+        assert!(ask.is_some(), "expected BuddyShellAction::Ask");
+        if let Some(ask) = ask {
+            assert_eq!(ask["components"][0]["service_id"], json!("speak"));
+            assert_eq!(ask["components"][0]["display_name"], json!("OwO Speak"));
+            assert_eq!(ask["tiles"][0]["id"], json!("deploy"));
+            assert_eq!(ask["tiles"][0]["icon"], json!("gear"));
+            assert_eq!(ask["tiles"][0]["default"], json!(true));
+            assert_eq!(ask["default_tile"], json!("deploy"));
+        }
     }
 
     #[test]

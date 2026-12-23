@@ -6894,6 +6894,90 @@ fn ticket_213_helper_brain_buddy_ask_over_owod_and_executes_workspace_actions() 
             50_600,
         ));
         assert!(shell.settings().is_open);
+
+        // launch_component (installed -> LaunchPlugin; uninstalled -> fail-closed error)
+        shell.set_live_plugin_slots(vec![owo_mux::shell::LivePluginSlot {
+            service_id: "speak".into(),
+            display_name: "OwO Speak".into(),
+            description: "Dictation".into(),
+            launch_action: None,
+            running: false,
+        }]);
+        let _ = shell.take_pty_actions();
+        assert!(shell.apply_buddy_ask_response(
+            907,
+            Ok(BuddyAskPayload {
+                reply: "Launching OwO Speak!".into(),
+                pose: "excited".into(),
+                quip: "speak up!".into(),
+                action: Some(HelperWorkspaceAction::LaunchComponent {
+                    service_id: "speak".into(),
+                }),
+                brain_used: "code".into(),
+                latency_ms: 3,
+            }),
+            50_700,
+        ));
+        let launch_actions = shell.take_pty_actions();
+        assert!(
+            launch_actions.iter().any(|a| matches!(
+                a,
+                owo_mux::shell::PtyShellAction::LaunchPlugin { service_id, action: None }
+                    if service_id == "speak"
+            )),
+            "expected LaunchPlugin(speak), got {launch_actions:?}"
+        );
+
+        // upsert_tile (create with script + icon + default, then partial edit preserving command)
+        assert!(shell.apply_buddy_ask_response(
+            908,
+            Ok(BuddyAskPayload {
+                reply: "Saving tile Deploy.".into(),
+                pose: "excited".into(),
+                quip: "tile saved!".into(),
+                action: Some(HelperWorkspaceAction::UpsertTile {
+                    id: None,
+                    name: "Deploy".into(),
+                    command: Some("./deploy.sh --env staging".into()),
+                    args: Vec::new(),
+                    setup_commands: vec!["export ENV=staging".into()],
+                    icon: Some("gear".into()),
+                    set_as_default: true,
+                }),
+                brain_used: "code".into(),
+                latency_ms: 4,
+            }),
+            50_800,
+        ));
+        assert_eq!(shell.custom_session_presets().len(), 1);
+        assert_eq!(shell.custom_session_presets()[0].id, "deploy");
+        assert_eq!(shell.custom_session_presets()[0].command, "./deploy.sh");
+        assert_eq!(
+            shell.custom_session_presets()[0].args,
+            vec!["--env", "staging"]
+        );
+        assert_eq!(
+            shell.custom_session_presets()[0].icon.as_deref(),
+            Some("gear")
+        );
+        assert_eq!(shell.default_session_preset(), Some("deploy"));
+
+        // set_default_tile -> shell
+        assert!(shell.apply_buddy_ask_response(
+            909,
+            Ok(BuddyAskPayload {
+                reply: "Default set to shell.".into(),
+                pose: "reacting".into(),
+                quip: "default shell!".into(),
+                action: Some(HelperWorkspaceAction::SetDefaultTile {
+                    tile_id: "shell".into(),
+                }),
+                brain_used: "code".into(),
+                latency_ms: 2,
+            }),
+            50_900,
+        ));
+        assert_eq!(shell.effective_default_session_preset(), "shell");
     }
 
     stop_mux.store(true, Ordering::SeqCst);

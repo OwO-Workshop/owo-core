@@ -1971,6 +1971,167 @@ fn buddy_ask_rpc_structured_actions_fuzzy_fallback_prompt_sanitization_and_enric
 }
 
 #[test]
+fn buddy_ask_launch_component_and_tile_actions_code_and_local_llm_fail_closed()
+-> Result<(), Box<dyn std::error::Error>> {
+    use owo_buddyd::{
+        BuddyAskContext, CodeBrain, WorkspaceAction, build_ask_prompt,
+        parse_and_validate_ask_json_with_context,
+    };
+
+    let ctx = BuddyAskContext {
+        buddy_id: "pincer".to_owned(),
+        buddy_label: "Pincer".to_owned(),
+        voice_prompt: None,
+        quips: None,
+        available_biomes: vec!["halloween".to_owned()],
+        available_buddies: vec!["pincer".to_owned()],
+    };
+    let ws_ctx = json!({
+        "components": [
+            {"service_id": "speak", "display_name": "OwO Speak", "running": false},
+            {"service_id": "macros", "display_name": "OwO Macros", "running": true}
+        ],
+        "tiles": [
+            {"id": "deploy", "name": "Deploy", "command": "./deploy.sh", "icon": "gear", "default": false}
+        ],
+        "default_tile": "shell"
+    });
+
+    // 1. CodeBrain launches discovered installed components and fails closed on uninstalled ones.
+    let launch_speak = CodeBrain::ask("launch owo-speak", Some(&ws_ctx), &ctx, 1);
+    assert_eq!(
+        launch_speak.action,
+        Some(WorkspaceAction::LaunchComponent {
+            service_id: "speak".to_owned()
+        })
+    );
+    let launch_missing = CodeBrain::ask("launch nonexistent-app", Some(&ws_ctx), &ctx, 2);
+    assert_eq!(launch_missing.action, None);
+
+    // 2. CodeBrain creates a tile with script, icon, and default flag.
+    let create_tile = CodeBrain::ask(
+        "create tile Build with script cargo build --release icon hardware and set as default",
+        Some(&ws_ctx),
+        &ctx,
+        3,
+    );
+    assert_eq!(
+        create_tile.action,
+        Some(WorkspaceAction::UpsertTile {
+            id: None,
+            name: "Build".to_owned(),
+            command: Some("cargo build --release".to_owned()),
+            args: Vec::new(),
+            setup_commands: Vec::new(),
+            icon: Some("hardware".to_owned()),
+            set_as_default: true,
+        })
+    );
+
+    // 3. CodeBrain edits an existing tile preserving its ID from workspace_context.
+    let edit_tile = CodeBrain::ask(
+        "edit tile Deploy to use plug icon and make it default",
+        Some(&ws_ctx),
+        &ctx,
+        4,
+    );
+    assert_eq!(
+        edit_tile.action,
+        Some(WorkspaceAction::UpsertTile {
+            id: Some("deploy".to_owned()),
+            name: "Deploy".to_owned(),
+            command: None,
+            args: Vec::new(),
+            setup_commands: Vec::new(),
+            icon: Some("plug".to_owned()),
+            set_as_default: true,
+        })
+    );
+
+    // 4. CodeBrain sets default tile by name or to shell.
+    let set_def = CodeBrain::ask("make Deploy the default tile", Some(&ws_ctx), &ctx, 5);
+    assert_eq!(
+        set_def.action,
+        Some(WorkspaceAction::SetDefaultTile {
+            tile_id: "deploy".to_owned()
+        })
+    );
+    let set_shell = CodeBrain::ask("set default tile to shell", Some(&ws_ctx), &ctx, 6);
+    assert_eq!(
+        set_shell.action,
+        Some(WorkspaceAction::SetDefaultTile {
+            tile_id: "shell".to_owned()
+        })
+    );
+
+    // 5. LocalLlm prompt documents all 3 new actions and includes context components & tiles.
+    let ask_prompt = build_ask_prompt(&owo_buddyd::AskLlmRequest {
+        prompt: "launch owo-speak".into(),
+        workspace_context: Some(ws_ctx.clone()),
+        buddy_id: "pincer".into(),
+        buddy_label: "Pincer".into(),
+        voice_prompt: None,
+        available_biomes: vec!["halloween".into()],
+        available_buddies: vec!["pincer".into()],
+    });
+    assert!(ask_prompt.contains("launch_component"));
+    assert!(ask_prompt.contains("upsert_tile"));
+    assert!(ask_prompt.contains("set_default_tile"));
+    assert!(ask_prompt.contains("OwO Speak"));
+
+    // 6. LocalLlm JSON validation accepts valid actions and rejects invalid icons / uninstalled apps.
+    let (_, _, _, ok_launch) = parse_and_validate_ask_json_with_context(
+        r#"{"reply":"Starting Speak!","pose":"excited","quip":"speak up!","action":{"type":"launch_component","service_id":"owo-speak"}}"#,
+        &[],
+        Some(&ws_ctx),
+        "ok",
+    )?;
+    assert_eq!(
+        ok_launch,
+        Some(WorkspaceAction::LaunchComponent {
+            service_id: "speak".to_owned()
+        })
+    );
+
+    let (_, _, _, bad_launch) = parse_and_validate_ask_json_with_context(
+        r#"{"reply":"Starting evil!","pose":"excited","quip":"nope","action":{"type":"launch_component","service_id":"evil-uninstalled"}}"#,
+        &[],
+        Some(&ws_ctx),
+        "ok",
+    )?;
+    assert_eq!(bad_launch, None);
+
+    let (_, _, _, bad_icon) = parse_and_validate_ask_json_with_context(
+        r#"{"reply":"Saving tile","pose":"excited","quip":"tile!","action":{"type":"upsert_tile","name":"Bad","command":"zsh","icon":"../../etc"}}"#,
+        &[],
+        Some(&ws_ctx),
+        "ok",
+    )?;
+    assert_eq!(bad_icon, None);
+
+    let (_, _, _, ok_tile) = parse_and_validate_ask_json_with_context(
+        r#"{"reply":"Saving tile","pose":"excited","quip":"tile!","action":{"type":"upsert_tile","name":"Deploy","command":"./deploy.sh","icon":"gear","set_as_default":true}}"#,
+        &[],
+        Some(&ws_ctx),
+        "ok",
+    )?;
+    assert_eq!(
+        ok_tile,
+        Some(WorkspaceAction::UpsertTile {
+            id: None,
+            name: "Deploy".to_owned(),
+            command: Some("./deploy.sh".to_owned()),
+            args: Vec::new(),
+            setup_commands: Vec::new(),
+            icon: Some("gear".to_owned()),
+            set_as_default: true,
+        })
+    );
+
+    Ok(())
+}
+
+#[test]
 fn local_llm_startup_activation_config_preservation_prefill_prompt_and_fallback_diagnostics()
 -> Result<(), Box<dyn std::error::Error>> {
     // 1. Cold-start headroom and `{`-prefilled compact JSON ask prompt.

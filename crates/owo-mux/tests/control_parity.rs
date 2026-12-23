@@ -430,9 +430,17 @@ fn compiled_actions_have_an_inventory_entry() -> Result {
                 .ok_or_else(|| format!("invalid route {name}"))?;
             assert!(seen.insert(name.clone()));
             if entry.source == "broker" {
-                assert_eq!(service, "control");
-                assert!(matches!(verb.as_str(), "discover" | "state"));
-                println!("{}",json!({"action":name,"source":"broker","human":entry.human,"observable":entry.observable,"cli":format!("owo --{verb}"),"mcp":format!("owo_{verb}"),"status":"declared-only"}));
+                match service.as_str() {
+                    "control" => {
+                        assert!(matches!(verb.as_str(), "discover" | "state"));
+                        println!("{}",json!({"action":name,"source":"broker","human":entry.human,"observable":entry.observable,"cli":format!("owo --{verb}"),"mcp":format!("owo_{verb}"),"status":"declared-only"}));
+                    }
+                    "service" => {
+                        assert!(matches!(verb.as_str(), "list" | "start"));
+                        println!("{}",json!({"action":name,"source":"broker","human":entry.human,"observable":entry.observable,"cli":format!("owo service {verb}"),"mcp":tool,"status":"declared-only"}));
+                    }
+                    other => return Err(format!("unexpected broker service {other}").into()),
+                }
                 continue;
             }
             if entry.source == "core" {
@@ -632,8 +640,17 @@ fn caffeine_parity() -> Result {
     Ok(())
 }
 
+#[path = "control_parity/components_and_tiles.rs"]
+mod components_and_tiles;
 #[path = "control_parity/discovery.rs"]
 mod discovery;
+
+#[test]
+fn component_launch_and_double_k_tile_parity() -> Result {
+    components_and_tiles::service_list_and_start_parity()?;
+    components_and_tiles::double_k_buddy_tile_crud_and_default_parity()?;
+    Ok(())
+}
 
 #[test]
 fn git_workspace_auto_primes_once_and_wakes_host() -> Result {

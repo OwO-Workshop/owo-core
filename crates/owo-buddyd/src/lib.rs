@@ -34,8 +34,9 @@ pub use audio::{AudioController, AudioStatus};
 pub use brain::{
     BUDDY_SERVICE_ID, BrainEvent, BrainKind, BuddyAskContext, BuddyAskResult, BuddyBrain,
     BuddyBrainRuntime, BuddyReaction, CodeBrain, LocalLlmBrain, MAX_VOICE_PROMPT_CHARS, OffBrain,
-    WorkspaceAction, parse_and_validate_ask_json, pick_sanitized_quip, resolve_available_biomes,
-    validate_voice_prompt, validate_workspace_action,
+    WorkspaceAction, parse_and_validate_ask_json, parse_and_validate_ask_json_with_context,
+    pick_sanitized_quip, resolve_available_biomes, validate_voice_prompt,
+    validate_workspace_action, validate_workspace_action_with_context,
 };
 pub use care::{
     happiness_for_hearts, hearts_from_happiness, CareAction, CareDelta, DECAY_INTERVAL_MS,

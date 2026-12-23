@@ -69,6 +69,12 @@ pub const FIRST_PARTY_SERVICE_IDS: &[&str] = &[
     "mux", "print", "ptyd", "session", "speak", "state", "stats", "updater",
 ];
 
+/// Returns `true` when `service_id` belongs to a known first-party OwO Line v2 service.
+#[must_use]
+pub fn is_first_party_service_id(service_id: &str) -> bool {
+    is_reserved_owo_service_id(service_id) || FIRST_PARTY_SERVICE_IDS.contains(&service_id)
+}
+
 /// Returns `true` when `record` must be treated as an untrusted third-party plugin.
 ///
 /// Explicit untrusted flags (`third_party: true`, `first_party: false`, or
@@ -87,8 +93,7 @@ pub fn is_third_party_plugin(record: &ProductAbilitiesRecord) -> bool {
     ) {
         return true;
     }
-    !(is_reserved_owo_service_id(&record.service_id)
-        || FIRST_PARTY_SERVICE_IDS.contains(&record.service_id.as_str()))
+    !is_first_party_service_id(&record.service_id)
 }
 
 /// Returns `true` for any control, bidirectional (bidi) Unicode, invisible format/zero-width,
@@ -596,7 +601,68 @@ pub fn builtin_kernel_mcp_tools() -> Vec<McpToolEntry> {
         _ => Map::new(),
     };
 
+    let service_list_schema = match json!({
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+            "include_stopped": {
+                "type": "boolean",
+                "description": "Include installed-but-stopped components in addition to running ones (defaults to true)."
+            }
+        }
+    }) {
+        Value::Object(m) => m,
+        _ => Map::new(),
+    };
+
+    let service_start_schema = match json!({
+        "type": "object",
+        "required": ["service_id"],
+        "additionalProperties": false,
+        "properties": {
+            "service_id": {
+                "type": "string",
+                "description": "Installed OwO component service_id to start via owod service.start (e.g. speak, macros, print)."
+            }
+        }
+    }) {
+        Value::Object(m) => m,
+        _ => Map::new(),
+    };
+
     vec![
+        McpToolEntry {
+            name: "owo_service_list".to_owned(),
+            service_id: "service".to_owned(),
+            action: "list".to_owned(),
+            description: format_mcp_description(
+                "service",
+                "List installed OwO components and their running/stopped state via owod service.component.list.",
+                false,
+            ),
+            input_schema: sanitize_mcp_schema(&service_list_schema),
+            output_schema: None,
+            annotations: McpToolAnnotations::read_only(),
+            is_third_party: false,
+        },
+        McpToolEntry {
+            name: "owo_service_start".to_owned(),
+            service_id: "service".to_owned(),
+            action: "start".to_owned(),
+            description: format_mcp_description(
+                "service",
+                "Launch an installed OwO component (such as speak, macros, or print) via owod service.start.",
+                false,
+            ),
+            input_schema: sanitize_mcp_schema(&service_start_schema),
+            output_schema: None,
+            annotations: McpToolAnnotations {
+                read_only_hint: false,
+                destructive_hint: false,
+                idempotent_hint: true,
+            },
+            is_third_party: false,
+        },
         McpToolEntry {
             name: "owo_config_get".to_owned(),
             service_id: "config".to_owned(),
@@ -1129,6 +1195,43 @@ impl<S: Read + Write> McpServer<S> {
                 }),
             );
         }
+        if tool_name == "owo_service_list" {
+            return format_mcp_call_outcome(
+                req_id,
+                self.with_rpc(RetryPolicy::Idempotent, |rpc| {
+                    handle_mcp_service_list(rpc, arguments.clone())
+                }),
+            );
+        }
+        if tool_name == "owo_service_start" {
+            let service_id = match parse_mcp_service_start_id(&arguments) {
+                Ok(id) => id,
+                Err(err) => return format_mcp_call_outcome(req_id, Err(err)),
+            };
+            if !is_first_party_service_id(&service_id) {
+                let enabled = match self.with_rpc(RetryPolicy::Idempotent, |rpc| {
+                    Ok(visible_plugins(rpc))
+                }) {
+                    Ok(set) => set,
+                    Err(err) => return json_rpc_error(req_id, -32000, &err.format_three_part()),
+                };
+                if !enabled.contains(&service_id) {
+                    return json_rpc_error(
+                        req_id,
+                        -32001,
+                        &format!(
+                            "third-party plugin '{service_id}' is disabled; run 'owo plugin enable {service_id}' to opt in"
+                        ),
+                    );
+                }
+            }
+            return format_mcp_call_outcome(
+                req_id,
+                self.with_rpc(RetryPolicy::AtMostOnce, |rpc| {
+                    rpc.service_start(&service_id)
+                }),
+            );
+        }
 
         let catalog = match self.list_tools() {
             Ok(c) => c,
@@ -1526,6 +1629,65 @@ mod fd_mux {
             return Ok(usize::try_from(n).unwrap_or(0));
         }
     }
+}
+
+fn handle_mcp_service_list<S: Read + Write>(
+    rpc: &mut RpcClient<S>,
+    arguments: Map<String, Value>,
+) -> Result<Map<String, Value>, RpcError> {
+    let mut include_stopped = true;
+    for (k, v) in arguments {
+        if k != "include_stopped" {
+            return Err(RpcError::InvalidArgument(format!(
+                "unexpected argument '{k}' for owo_service_list"
+            )));
+        }
+        let Some(flag) = v.as_bool() else {
+            return Err(RpcError::InvalidArgument(
+                "owo_service_list 'include_stopped' must be a boolean".to_owned(),
+            ));
+        };
+        include_stopped = flag;
+    }
+    let mut list = rpc.service_component_list(include_stopped)?;
+    let enabled = visible_plugins(rpc);
+    list.components
+        .retain(|c| is_first_party_service_id(&c.service_id) || enabled.contains(&c.service_id));
+    match serde_json::to_value(&list) {
+        Ok(Value::Object(map)) => Ok(map),
+        Ok(_) => Err(RpcError::Protocol(
+            "service.component.list did not serialize to a JSON object".to_owned(),
+        )),
+        Err(err) => Err(RpcError::Protocol(format!(
+            "serialize owo_service_list response: {err}"
+        ))),
+    }
+}
+
+fn parse_mcp_service_start_id(arguments: &Map<String, Value>) -> Result<String, RpcError> {
+    let mut service_id: Option<String> = None;
+    for (k, v) in arguments {
+        if k != "service_id" {
+            return Err(RpcError::InvalidArgument(format!(
+                "unexpected argument '{k}' for owo_service_start"
+            )));
+        }
+        let Some(s) = v.as_str() else {
+            return Err(RpcError::InvalidArgument(
+                "owo_service_start 'service_id' must be a string".to_owned(),
+            ));
+        };
+        service_id = Some(s.to_owned());
+    }
+    let id = service_id.ok_or_else(|| {
+        RpcError::InvalidArgument("owo_service_start requires string 'service_id'".to_owned())
+    })?;
+    if !is_valid_service_id(&id) {
+        return Err(RpcError::InvalidArgument(format!(
+            "invalid service_id '{id}' (expected lowercase letters, digits, or '-')"
+        )));
+    }
+    Ok(id)
 }
 
 fn handle_mcp_config_get<S: Read + Write>(

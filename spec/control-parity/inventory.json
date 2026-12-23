@@ -15,6 +15,13 @@
       "actions": ["control.discover", "control.state"]
     },
     {
+      "service": "service",
+      "source": "broker",
+      "human": "OwO Mux ⌘K×2 Helper/Buddy component launch, terminal service list/start, and MCP component tools",
+      "observable": "Discovered component catalog from service.component.list, single launcher invocation per start, and fail-closed rejection on unknown or disabled plugins",
+      "actions": ["service.list", "service.start"]
+    },
+    {
       "service": "auth",
       "source": "core",
       "human": "Account picker, workspace tickets, ⌘R, profile commands, and OwO Mux Settings -> Auth & ⌘M System Health macOS TCC permissions checklist, DR audit, and guided setup",
@@ -43,8 +50,8 @@
     {
       "service": "buddy",
       "source": "core",
-      "human": "Buddy panel and minigame controls",
-      "observable": "Buddy status, care and animation events",
+      "human": "Buddy panel, ⌘K×2 Buddy Helper app launch & tile actions, and minigame controls",
+      "observable": "Buddy status, care, animation, and structured ask workspace actions",
       "actions": [
         "buddy.animate",
         "buddy.ask",

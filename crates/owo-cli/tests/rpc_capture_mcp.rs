@@ -1048,6 +1048,8 @@ fn mcp_gating_blocks_third_party_plugins_until_explicit_enable_and_handles_stdio
             "owo_log_emit",
             "owo_log_query",
             "owo_mux_list",
+            "owo_service_list",
+            "owo_service_start",
             "owo_state"
         ]
     );
@@ -1105,6 +1107,8 @@ fn mcp_gating_blocks_third_party_plugins_until_explicit_enable_and_handles_stdio
             "owo_log_emit",
             "owo_log_query",
             "owo_mux_list",
+            "owo_service_list",
+            "owo_service_start",
             "owo_state",
             "owo_synth_play_note",
             "owo_token-counter_count",
@@ -1163,6 +1167,8 @@ fn mcp_gating_blocks_third_party_plugins_until_explicit_enable_and_handles_stdio
             "owo_log_emit",
             "owo_log_query",
             "owo_mux_list",
+            "owo_service_list",
+            "owo_service_start",
             "owo_state"
         ]
     );
@@ -1192,6 +1198,8 @@ fn mcp_gating_blocks_third_party_plugins_until_explicit_enable_and_handles_stdio
             "owo_log_emit",
             "owo_log_query",
             "owo_mux_list",
+            "owo_service_list",
+            "owo_service_start",
             "owo_state",
             "owo_token-counter_count",
         ]
@@ -1262,7 +1270,7 @@ fn owo_log_cli_and_mcp_kernel_tools_route_directly_to_log_primitives() -> TestRe
 
     // 3. Built-in kernel MCP tools have sanitized schemas & descriptions.
     let builtins = builtin_kernel_mcp_tools();
-    assert_eq!(builtins.len(), 6);
+    assert_eq!(builtins.len(), 8);
     for tool in &builtins {
         assert!(!tool.is_third_party);
         assert!(!tool.description.chars().any(is_forbidden_mcp_char));
@@ -1444,6 +1452,8 @@ fn owo_log_cli_and_mcp_kernel_tools_route_directly_to_log_primitives() -> TestRe
             "owo_discover",
             "owo_log_emit",
             "owo_log_query",
+            "owo_service_list",
+            "owo_service_start",
             "owo_state"
         ]
     );
@@ -2110,5 +2120,170 @@ fn a6_8_rpc_client_retries_once_on_boot_reconciling() -> TestResult {
     drop(client2);
     let _ = h2.join();
     let _ = std::fs::remove_dir_all(&dir2);
+    Ok(())
+}
+
+#[test]
+fn owo_service_cli_and_mcp_route_component_list_and_start_with_plugin_gating() -> TestResult {
+    use owo_cli::execute_service_cmd;
+
+    assert_eq!(
+        parse_route(&["service", "list", "--running-only"]),
+        Route::Service {
+            action: "list".into(),
+            args: vec!["--running-only".into()],
+        }
+    );
+    assert_eq!(
+        parse_route(&["service", "start", "speak"]),
+        Route::Service {
+            action: "start".into(),
+            args: vec!["speak".into()],
+        }
+    );
+
+    let (temp_dir, sock) = unique_test_socket_path("svc-449")?;
+    let listener = CtlUnixListener::bind(&sock)?;
+    let started_ids: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let started_bg = Arc::clone(&started_ids);
+
+    let server_thread = thread::spawn(move || {
+        use owo_ctl::{Envelope, ErrorCode, ErrorObject};
+        for _ in 0..3 {
+            let Ok((stream, peer)) = listener.accept_verified() else {
+                break;
+            };
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+            let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
+            let mut session = CtlServerSession::new(stream, peer);
+            let snapshot = HelloSnapshot {
+                theme_preset: Some(ThemePreset::OwoBrass),
+                config_rev: 1,
+            };
+            if session
+                .accept_hello(
+                    &ServerConfig::default(),
+                    "ses_0000000000000449".to_owned(),
+                    snapshot,
+                )
+                .is_err()
+            {
+                continue;
+            }
+            while let Ok(Envelope::Req { id, method, params }) = session.recv_envelope() {
+                match method.as_str() {
+                    "service.component.list" => {
+                        let include_stopped = params
+                            .get("include_stopped")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(true);
+                        let mut components = vec![json!({
+                            "service_id": "speak",
+                            "display_name": "OwO Speak",
+                            "state": "stopped",
+                            "cold_start_supported": true
+                        })];
+                        if !include_stopped {
+                            components.clear();
+                        }
+                        let mut res = Map::new();
+                        res.insert("components".into(), Value::Array(components));
+                        let _ = session.send_response_ok(id, res);
+                    }
+                    "service.start" => {
+                        let sid = params
+                            .get("service_id")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_owned();
+                        if let Ok(mut g) = started_bg.lock() {
+                            g.push(sid.clone());
+                        }
+                        let mut res = Map::new();
+                        res.insert("started".into(), json!(true));
+                        res.insert("service_id".into(), json!(sid));
+                        let _ = session.send_response_ok(id, res);
+                    }
+                    "config.get" => {
+                        let mut res = Map::new();
+                        res.insert("value".into(), json!([]));
+                        let _ = session.send_response_ok(id, res);
+                    }
+                    "events.subscribe" => {
+                        let _ = session.send_response_ok(id, Map::new());
+                    }
+                    _ => {
+                        let _ = session.send_response_err(
+                            id,
+                            ErrorObject::new(ErrorCode::MethodNotFound, "unknown method"),
+                        );
+                    }
+                }
+            }
+        }
+    });
+
+    // 1. CLI `owo service list` and `owo service start speak`
+    let mut cli_rpc = RpcClient::connect(&sock, Duration::from_secs(3))?;
+    let mut out = Vec::new();
+    execute_service_cmd(&mut cli_rpc, "list", &[], &mut out)?;
+    let list_json: Value = serde_json::from_slice(&out)?;
+    assert_eq!(list_json["components"][0]["service_id"], json!("speak"));
+
+    let mut running_out = Vec::new();
+    execute_service_cmd(
+        &mut cli_rpc,
+        "list",
+        &["--running-only".to_owned()],
+        &mut running_out,
+    )?;
+    let running_json: Value = serde_json::from_slice(&running_out)?;
+    assert_eq!(running_json["components"], json!([]));
+
+    let mut start_out = Vec::new();
+    execute_service_cmd(&mut cli_rpc, "start", &["speak".to_owned()], &mut start_out)?;
+    let start_json: Value = serde_json::from_slice(&start_out)?;
+    assert_eq!(start_json["started"], json!(true));
+    assert_eq!(start_json["service_id"], json!("speak"));
+    drop(cli_rpc);
+
+    // 2. MCP `owo_service_list` and `owo_service_start` (+ third-party plugin opt-in gate)
+    let mut mcp = McpServer::new(RpcClient::connect(&sock, Duration::from_secs(3))?);
+    let session_in = concat!(
+        r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"owo_service_list","arguments":{}}}"#,
+        "\n",
+        r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"owo_service_start","arguments":{"service_id":"speak"}}}"#,
+        "\n",
+        r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"owo_service_start","arguments":{"service_id":"synth"}}}"#,
+        "\n",
+    );
+    let mut mcp_out = Vec::new();
+    mcp.serve_stdio(Cursor::new(session_in.as_bytes()), &mut mcp_out)?;
+    drop(mcp);
+    let replies: Vec<Value> = String::from_utf8(mcp_out)?
+        .lines()
+        .map(serde_json::from_str)
+        .collect::<Result<_, _>>()?;
+    assert_eq!(replies.len(), 3);
+    assert_eq!(replies[0]["result"]["isError"], json!(false));
+    assert_eq!(
+        replies[0]["result"]["structuredContent"]["components"][0]["service_id"],
+        json!("speak")
+    );
+    assert_eq!(replies[1]["result"]["isError"], json!(false));
+    assert_eq!(
+        replies[1]["result"]["structuredContent"]["service_id"],
+        json!("speak")
+    );
+    assert_eq!(replies[2]["error"]["code"], json!(-32001));
+
+    let started = started_ids
+        .lock()
+        .map_err(|_| std::io::Error::other("lock poisoned"))?
+        .clone();
+    assert_eq!(started, vec!["speak", "speak"]);
+
+    drop(server_thread);
+    let _ = std::fs::remove_dir_all(&temp_dir);
     Ok(())
 }

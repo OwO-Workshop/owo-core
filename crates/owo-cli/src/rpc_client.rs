@@ -554,6 +554,18 @@ impl<S: Read + Write> RpcClient<S> {
         Ok(result)
     }
 
+    /// Calls `owod` `service.start` to launch a discovered component by `service_id`.
+    pub fn service_start(&mut self, service_id: &str) -> Result<Map<String, Value>, RpcError> {
+        if !is_valid_service_id(service_id) {
+            return Err(RpcError::InvalidArgument(format!(
+                "invalid service_id '{service_id}' (expected lowercase letters, digits, or '-')"
+            )));
+        }
+        let mut params = Map::new();
+        params.insert("service_id".to_owned(), Value::String(service_id.to_owned()));
+        self.call_raw("service.start", params)
+    }
+
     /// Dynamically discovers `<service_id>` via `service.discover` (falling back to
     /// `service.component.list` for installed-but-never-registered components), verifies the
     /// action against advertised `AbilityManifest` commands when present, and dispatches via
