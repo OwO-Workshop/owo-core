@@ -1,8 +1,10 @@
 //! `owo-auth-probe` — Read-only fleet auth expiry/login probe helper.
 //!
-//! Probes configured CLI auth providers (`gh`, `tailscale`, `agy`, `aws`, `claude`, `codex`,
-//! `gemini`, `kimi`, `grok`), parses metadata-only status and expiry without touching raw
-//! credentials, and submits `auth.probe_report` RPCs to `owod` (`service_id = "auth"`).
+//! Probes configured CLI auth providers (`InfraCli`: `gh`, `tailscale`, `aws`; legacy
+//! `AgentSession`: `agy`, `claude`, `codex`, `gemini`, `grok`), parses metadata-only status
+//! and expiry without touching raw credentials, and submits `auth.probe_report` RPCs to `owod`
+//! (`service_id = "auth"`). `ModelApi` and `CloudAuth` providers are probed inside `owo-authd`
+//! by Keychain presence and expiry rather than CLI subprocesses.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -16,7 +18,8 @@ use owo_authd::probe::{
     SystemCliProbeExecutor,
 };
 use owo_authd::{
-    validate_concrete_host_id, validate_slug, AuthProvider, ProfileStatus, ALL_PROVIDERS,
+    validate_concrete_host_id, validate_slug, AuthProvider, ProfileStatus, ProviderKind,
+    ALL_PROVIDERS,
 };
 use owo_ctl::RESERVED_HOST_LOCAL;
 use serde_json::Value;
@@ -273,7 +276,7 @@ fn is_reportable(obs: &ProbeObservation, known: &BTreeMap<AuthProvider, Vec<Stri
     let registered = known
         .get(&obs.provider)
         .is_some_and(|profiles| profiles.contains(&obs.profile));
-    let discoverable = !obs.provider.switch_tier().requires_handoff()
+    let discoverable = obs.provider.kind() == ProviderKind::InfraCli
         && matches!(obs.status, ProfileStatus::Fresh | ProfileStatus::Expiring);
     registered || discoverable
 }

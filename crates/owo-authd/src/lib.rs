@@ -28,8 +28,8 @@ pub use keychain::{
 pub use model::{
     switch_tier_for_provider, validate_concrete_host_id, validate_query_host_id, validate_slug,
     AuthConfig, AuthProvider, HandoffRecord, HandoffStatus, ProfileRecord, ProfileStatus,
-    SessionRecord, SwitchResult, SwitchStatus, SwitchTier, TunnelRecord, TunnelState,
-    ALL_PROVIDERS, AUTH_SERVICE_ID,
+    ProviderId, ProviderKind, SessionRecord, SwitchResult, SwitchStatus, SwitchTier, TunnelRecord,
+    TunnelState, ALL_PROVIDERS, AUTH_SERVICE_ID,
 };
 pub use permissions::{
     evaluate_dr_stability, BundleAuditEntry, BundleAuditor, BundleSigningInspection,
@@ -43,8 +43,8 @@ pub use service::{
     auth_ability_manifest, build_tier1_switch_command, validate_component_manifest, AuthListResult,
     AuthService, HelperProbeRunner, LoginRequest, LoginResult, LogoutRequest, LogoutResult,
     ProbeEntry, ProbeOutcome, ProbeRequest, ProbeResult, ProbeRunner, ProbeTarget, ProfileView,
-    ReconnectCompleteRequest, ReconnectFailRequest, SwitchCommandOutput, SwitchConfirmRequest,
-    SwitchExecutor, SwitchRequest, SystemSwitchExecutor,
+    ReconnectCompleteRequest, ReconnectFailRequest, ResolveRefRequest, ResolveRefResult,
+    SwitchCommandOutput, SwitchConfirmRequest, SwitchExecutor, SwitchRequest, SystemSwitchExecutor,
 };
 pub use workspace::DEFAULT_PROBE_HELPER_TIMEOUT;
 pub use store::{

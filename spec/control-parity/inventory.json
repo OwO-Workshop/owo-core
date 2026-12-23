@@ -25,7 +25,7 @@
       "service": "auth",
       "source": "core",
       "human": "Account picker, workspace tickets, ⌘R, profile commands, and OwO Mux Settings -> Auth & ⌘M System Health macOS TCC permissions checklist, DR audit, and guided setup",
-      "observable": "Selected account, sessions, cached tickets, quotas, probe results, helper invocation count, host_permissions rows, DR audit verdict, guided System Settings URL, and auth:permissions.local StateTable projection",
+      "observable": "Selected account, sessions, cached tickets, quotas, probe results, helper invocation count, metadata-only auth.resolve_ref keychain_ref/non_secret_env with unchanged StateTable, host_permissions rows, DR audit verdict, guided System Settings URL, and auth:permissions.local StateTable projection",
       "actions": [
         "auth.list",
         "auth.login",
@@ -39,6 +39,7 @@
         "auth.profile_upsert",
         "auth.reconnect_complete",
         "auth.reconnect_fail",
+        "auth.resolve_ref",
         "auth.session_register",
         "auth.session_remove",
         "auth.switch",

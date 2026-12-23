@@ -781,17 +781,6 @@ pub fn probe_provider_with_executor(
                 now_ms,
             )]
         }
-        AuthProvider::Kimi => {
-            let out = executor.run_probe("kimi", &["--version"]);
-            let prof = primary.unwrap_or("default");
-            vec![parse_generic_cli_status(
-                AuthProvider::Kimi,
-                prof,
-                out.exit_ok,
-                &out.combined(),
-                now_ms,
-            )]
-        }
         AuthProvider::Grok => {
             let out = executor.run_probe("grok", &["--version"]);
             let prof = primary.unwrap_or("default");
@@ -803,6 +792,17 @@ pub fn probe_provider_with_executor(
                 now_ms,
             )]
         }
+        // `ModelApi` and `CloudAuth` providers are probed inside `owo-authd` by Keychain presence,
+        // `expires_at_unix_ms`, and non-secret metadata — never via fake `<bin> --version` calls.
+        AuthProvider::Anthropic
+        | AuthProvider::Openai
+        | AuthProvider::Google
+        | AuthProvider::Bedrock
+        | AuthProvider::Vertex
+        | AuthProvider::Openrouter
+        | AuthProvider::Xai
+        | AuthProvider::Kimi
+        | AuthProvider::Local => Vec::new(),
     }
 }
 
