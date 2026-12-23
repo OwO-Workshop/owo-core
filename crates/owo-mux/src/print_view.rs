@@ -656,10 +656,10 @@ mod tests {
     }
 
     #[test]
-    fn decode_owor_rgba8_frame_accepts_valid_and_rejects_corrupt() {
+    fn decode_owor_rgba8_frame_accepts_valid_and_rejects_corrupt() -> Result<(), &'static str> {
         let pixels = vec![255u8; 4 * 2 * 4];
         let raw = encode_owor(4, 2, 12345, &pixels);
-        let decoded = decode_owor_rgba8_frame(&raw).expect("valid OWOR frame");
+        let decoded = decode_owor_rgba8_frame(&raw).ok_or("valid OWOR frame")?;
         assert_eq!(decoded.width, 4);
         assert_eq!(decoded.height, 2);
         assert_eq!(decoded.timestamp_ms, 12345);
@@ -676,10 +676,11 @@ mod tests {
         // Zero dimensions
         let zero = encode_owor(0, 2, 0, &[]);
         assert!(decode_owor_rgba8_frame(&zero).is_none());
+        Ok(())
     }
 
     #[test]
-    fn print_view_state_parses_payload_and_formats_helper_summary() {
+    fn print_view_state_parses_payload_and_formats_helper_summary() -> Result<(), &'static str> {
         let payload = json!({
             "device_id": "x1c-lab",
             "device_name": "Bambu X1C",
@@ -696,13 +697,14 @@ mod tests {
                 {"slot": 2, "material": "PETG", "color": "#00AAFF"}
             ]
         });
-        let view = PrintViewState::from_state_payload(payload.as_object().unwrap())
-            .expect("valid print state");
+        let obj = payload.as_object().ok_or("payload must be a JSON object")?;
+        let view = PrintViewState::from_state_payload(obj).ok_or("valid print state")?;
         assert_eq!(view.session_id(), "print:x1c-lab");
         assert_eq!(
             view.helper_summary(),
             "print_device=Bambu X1C (printing) ams=[1:PLA(#FF5500),2:PETG(#00AAFF)] active_job=benchy.3mf"
         );
+        Ok(())
     }
 
     #[test]
@@ -730,25 +732,27 @@ mod tests {
         assert!(hits.iter().all(|h| h.kind.as_deref() != Some("button")));
 
         // 2. Live camera frame in both Boring and Fun modes
-        let mut view = PrintViewState::default();
-        view.device_name = "Bambu X1C".to_owned();
-        view.state = "printing".to_owned();
-        view.progress_pct = Some(65);
-        view.nozzle_c = Some(215.0);
-        view.bed_c = Some(60.0);
-        view.ams.push(PrintAmsSlot {
-            slot: 1,
-            material: "PLA".to_owned(),
-            color_hex: "#FF0000".to_owned(),
-            color: ColorRgba::rgb(255, 0, 0),
-            remaining_pct: Some(80),
-        });
-        view.camera_frame = Some(PrintCameraFrame {
-            width: 16,
-            height: 9,
-            timestamp_ms: 1,
-            rgba: Arc::new(vec![128u8; 16 * 9 * 4]),
-        });
+        let view = PrintViewState {
+            device_name: "Bambu X1C".to_owned(),
+            state: "printing".to_owned(),
+            progress_pct: Some(65),
+            nozzle_c: Some(215.0),
+            bed_c: Some(60.0),
+            ams: vec![PrintAmsSlot {
+                slot: 1,
+                material: "PLA".to_owned(),
+                color_hex: "#FF0000".to_owned(),
+                color: ColorRgba::rgb(255, 0, 0),
+                remaining_pct: Some(80),
+            }],
+            camera_frame: Some(PrintCameraFrame {
+                width: 16,
+                height: 9,
+                timestamp_ms: 1,
+                rgba: Arc::new(vec![128u8; 16 * 9 * 4]),
+            }),
+            ..PrintViewState::default()
+        };
 
         for mode in [DisplayMode::Boring, DisplayMode::Fun] {
             let theme = reg.resolve(mode, "owo-dark", "cozy-desk", true);

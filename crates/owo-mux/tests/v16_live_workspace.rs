@@ -170,7 +170,16 @@ fn live_workspace_has_zero_placeholder_strings_across_all_tabs_popovers_and_moda
         shell.build_scene(DEFAULT_CAPTURE_WIDTH, DEFAULT_CAPTURE_HEIGHT, 1.0, 1_100)?;
     let speak_text = all_scene_text(&speak_scene);
     assert_no_placeholders("live speak tab", &speak_text);
-    assert!(speak_text.contains("SPEAK OFFLINE"));
+    assert!(speak_scene
+        .texts
+        .iter()
+        .any(|t| t.id == "right_speak_controls_sec_title" && t.text == "OWO SPEAK"));
+    assert!(speak_scene
+        .texts
+        .iter()
+        .any(|t| t.id == "right_speak_controls_sec_count" && t.text == "OFFLINE"));
+    assert!(speak_text.contains("Dictate"));
+    assert!(speak_text.contains("Meeting"));
     assert!(speak_text.contains("No dictations yet"));
 
     shell.right_panel_mut().set_tab(RightPanelTab::Files);
@@ -248,8 +257,8 @@ fn live_workspace_has_zero_placeholder_strings_across_all_tabs_popovers_and_moda
         );
     }
     assert!(picker_text.contains("Local Shell (zsh)"));
-    assert!(picker_text.contains("Workspace Shell"));
-    assert!(picker_text.contains("Home Shell (~)"));
+    assert!(!picker_text.contains("Workspace Shell"));
+    assert!(!picker_text.contains("Home Shell (~)"));
     assert!(picker_text.contains("+ New Folder"));
 
     // Pressing Enter in live Session Picker spawns a real session in active cwd with cwd set.
