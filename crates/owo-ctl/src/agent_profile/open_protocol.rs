@@ -19,7 +19,7 @@ pub const MAX_OSC_PAYLOAD_BYTES: usize = 4_096;
 /// Maximum accepted raw OSC payload length (`1 KiB`) for `OSC 7577` session resume tokens.
 pub const MAX_OSC_7577_PAYLOAD_BYTES: usize = 1_024;
 
-/// Maximum UTF-8 byte length for short identifier telemetry fields (`agent`, `provider`, `model`, `resume_id`).
+/// Maximum UTF-8 byte length for short identifier telemetry fields (`agent`, `provider`, `model`, `session_id`).
 pub const MAX_TELEMETRY_SHORT_FIELD_BYTES: usize = 128;
 
 /// Maximum UTF-8 byte length for human-readable telemetry messages (`attention_message`, `msg`).
@@ -31,7 +31,7 @@ pub const MAX_OSC_TITLE_BYTES: usize = 256;
 /// Maximum UTF-8 byte length for `OSC 7501` / `OSC 7577` `app` identifiers.
 pub const MAX_OSC_APP_BYTES: usize = 64;
 
-/// Maximum UTF-8 byte length for `OSC 7577` `resume` tokens.
+/// Maximum UTF-8 byte length for `OSC 7577` `resume` tokens and `SessionTelemetry.resume_id`.
 pub const MAX_OSC_RESUME_TOKEN_BYTES: usize = 256;
 
 /// Maximum hierarchical `/`-separated segments allowed in an `OSC 7501` `id`.
@@ -216,7 +216,9 @@ pub enum SessionTelemetryError {
     InvalidCostUsd,
     ControlCharacter { field: &'static str },
     FieldTooLong { field: &'static str, len: usize, max: usize },
+    EmptyField { field: &'static str },
     InvalidQuotaPct { field: &'static str, value: u8 },
+    InvalidQuotaPaceDelta(i16),
     InvalidResumeId,
 }
 
@@ -232,8 +234,14 @@ impl fmt::Display for SessionTelemetryError {
             Self::FieldTooLong { field, len, max } => {
                 write!(f, "telemetry field `{field}` length {len} exceeds limit {max}")
             }
+            Self::EmptyField { field } => {
+                write!(f, "telemetry field `{field}` must not be empty")
+            }
             Self::InvalidQuotaPct { field, value } => {
                 write!(f, "quota field `{field}` out of range (0..=100): {value}")
+            }
+            Self::InvalidQuotaPaceDelta(v) => {
+                write!(f, "quota field `pace_delta_pct` out of range (-100..=100): {v}")
             }
             Self::InvalidResumeId => {
                 write!(f, "resume_id must be a safe non-empty token without shell metacharacters")
@@ -309,11 +317,16 @@ impl SessionTelemetry {
             MAX_TELEMETRY_MESSAGE_BYTES,
         )?;
         if let Some(ref resume_id) = self.resume_id
-            && !is_valid_resume_token(resume_id, MAX_TELEMETRY_SHORT_FIELD_BYTES)
+            && !is_safe_token(resume_id, MAX_OSC_RESUME_TOKEN_BYTES)
         {
             return Err(SessionTelemetryError::InvalidResumeId);
         }
         if let Some(ref quota) = self.quota {
+            if quota.provider.trim().is_empty() {
+                return Err(SessionTelemetryError::EmptyField {
+                    field: "quota.provider",
+                });
+            }
             validate_text(
                 "quota.provider",
                 &quota.provider,
@@ -344,6 +357,11 @@ impl SessionTelemetry {
                     field: "seven_d_pct",
                     value: v,
                 });
+            }
+            if let Some(delta) = quota.pace_delta_pct
+                && !(-100..=100).contains(&delta)
+            {
+                return Err(SessionTelemetryError::InvalidQuotaPaceDelta(delta));
             }
         }
         Ok(())
@@ -380,16 +398,17 @@ impl SessionTelemetry {
 /// Properly maps `state=error` -> [`OscProgramStatusState::Error`], distinguishes
 /// `state=clear` (`Some(OscProgramStatus { state: Clear, .. })`) from unparseable input (`None`),
 /// and extracts `kind`, `app`, `id`, `title`, `message`, and `progress`.
+/// Per Rex `OSC 7501`, `title` and `msg`/`message` are decoded strictly as standard Base64 UTF-8.
 #[must_use]
 pub fn parse_osc_program_status(payload: &str) -> Option<OscProgramStatus> {
     if payload.len() > MAX_OSC_PAYLOAD_BYTES || contains_control_or_bidi(payload) {
         return None;
     }
     if let Some(rest) = payload.strip_prefix("7501;") {
-        return parse_osc_7501_body(rest);
+        return parse_osc_status_body(rest, false);
     }
     if let Some(rest) = payload.strip_prefix("21337;") {
-        return parse_osc_21337_status_body(rest);
+        return parse_osc_status_body(rest, true);
     }
     None
 }
@@ -409,13 +428,7 @@ pub fn parse_osc_agent_payload(payload: &str) -> Option<AgentActivitySignal> {
 /// (including `state=clear`).
 #[must_use]
 pub fn parse_osc_program_status_from_bytes(raw_pty_bytes: &[u8]) -> Option<OscProgramStatus> {
-    let mut latest = None;
-    scan_osc_payloads(raw_pty_bytes, MAX_OSC_PAYLOAD_BYTES, |payload| {
-        if let Some(status) = parse_osc_program_status(payload) {
-            latest = Some(status);
-        }
-    });
-    latest
+    scan_latest_osc(raw_pty_bytes, MAX_OSC_PAYLOAD_BYTES, parse_osc_program_status)
 }
 
 /// Scans raw PTY bytes for the latest native `OSC 21337` or `OSC 7501` agent status notification.
@@ -436,9 +449,9 @@ pub fn parse_osc_agent_signal(raw_pty_bytes: &[u8]) -> Option<AgentActivitySigna
 /// Strict fail-closed parser for `OSC 7577` session resume metadata (`app`, `session_id`/`id`,
 /// `resume` token, `clear=1`).
 ///
-/// Rejects oversized payloads (`> 1024 B`), control/bidi characters, shell metacharacters
-/// (`;`, `|`, `&`, `$`, backticks, quotes, parens, redirects, wildcards, whitespace, `..`),
-/// malformed segments, conflicting duplicate keys, and empty non-clear reports.
+/// Rejects oversized payloads (`> 1024 B`), control/bidi characters, shell metacharacters,
+/// whitespace, `..` traversal, malformed segments, conflicting duplicate keys, and empty
+/// non-clear reports.
 #[must_use]
 pub fn parse_osc_session_resume(payload: &str) -> Option<OscSessionResume> {
     if payload.len() > MAX_OSC_7577_PAYLOAD_BYTES || contains_control_or_bidi(payload) {
@@ -448,10 +461,6 @@ pub fn parse_osc_session_resume(payload: &str) -> Option<OscSessionResume> {
     if body.is_empty() {
         return None;
     }
-    // Fail closed on any shell metacharacter or whitespace anywhere in the 7577 body.
-    if body.bytes().any(is_shell_metachar_or_space) {
-        return None;
-    }
 
     let mut app: Option<String> = None;
     let mut session_id: Option<String> = None;
@@ -459,49 +468,34 @@ pub fn parse_osc_session_resume(payload: &str) -> Option<OscSessionResume> {
     let mut clear: Option<bool> = None;
 
     for part in body.split(':') {
-        if part.is_empty() {
-            return None;
-        }
         let (raw_key, raw_val) = part.split_once('=')?;
-        if raw_key.is_empty() || raw_val.is_empty() {
-            return None;
-        }
-        if !raw_key
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+        if raw_key.is_empty()
+            || raw_val.is_empty()
+            || !raw_key
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+            || raw_val.contains("..")
         {
-            return None;
-        }
-        if raw_val.contains("..") {
             return None;
         }
         match raw_key.to_ascii_lowercase().as_str() {
             "app" => {
-                if !is_valid_osc_app_slug(raw_val) {
+                if !is_safe_token(raw_val, MAX_OSC_APP_BYTES) {
                     return None;
                 }
-                if app.as_deref().is_some_and(|prev| prev != raw_val) {
-                    return None;
-                }
-                app = Some(raw_val.to_owned());
+                set_unique(&mut app, raw_val.to_owned())?;
             }
             "session_id" | "id" => {
-                if !is_valid_resume_token(raw_val, MAX_TELEMETRY_SHORT_FIELD_BYTES) {
+                if !is_safe_token(raw_val, MAX_TELEMETRY_SHORT_FIELD_BYTES) {
                     return None;
                 }
-                if session_id.as_deref().is_some_and(|prev| prev != raw_val) {
-                    return None;
-                }
-                session_id = Some(raw_val.to_owned());
+                set_unique(&mut session_id, raw_val.to_owned())?;
             }
             "resume" => {
-                if !is_valid_resume_token(raw_val, MAX_OSC_RESUME_TOKEN_BYTES) {
+                if !is_safe_token(raw_val, MAX_OSC_RESUME_TOKEN_BYTES) {
                     return None;
                 }
-                if resume.as_deref().is_some_and(|prev| prev != raw_val) {
-                    return None;
-                }
-                resume = Some(raw_val.to_owned());
+                set_unique(&mut resume, raw_val.to_owned())?;
             }
             "clear" => {
                 let parsed_clear = match raw_val.to_ascii_lowercase().as_str() {
@@ -509,16 +503,14 @@ pub fn parse_osc_session_resume(payload: &str) -> Option<OscSessionResume> {
                     "0" | "false" => false,
                     _ => return None,
                 };
-                if clear.is_some_and(|prev| prev != parsed_clear) {
-                    return None;
-                }
-                clear = Some(parsed_clear);
+                set_unique(&mut clear, parsed_clear)?;
             }
             _ => {
                 // Allow forward-compatible safe metadata fields (e.g. `pid`, `time`, `mac`)
-                // only when their values contain safe token/base64 characters.
+                // only when their values contain strict ASCII token/base64 characters.
                 if !raw_val.bytes().all(|b| {
-                    b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b',' | b'+' | b'/' | b'=')
+                    b.is_ascii_alphanumeric()
+                        || matches!(b, b'-' | b'_' | b'.' | b',' | b'+' | b'/' | b'=')
                 }) {
                     return None;
                 }
@@ -542,20 +534,17 @@ pub fn parse_osc_session_resume(payload: &str) -> Option<OscSessionResume> {
 /// Scans raw PTY bytes for the latest valid `OSC 7577` session resume payload.
 #[must_use]
 pub fn parse_osc_session_resume_from_bytes(raw_pty_bytes: &[u8]) -> Option<OscSessionResume> {
-    let mut latest = None;
-    scan_osc_payloads(raw_pty_bytes, MAX_OSC_7577_PAYLOAD_BYTES, |payload| {
-        if let Some(resume) = parse_osc_session_resume(payload) {
-            latest = Some(resume);
-        }
-    });
-    latest
+    scan_latest_osc(raw_pty_bytes, MAX_OSC_7577_PAYLOAD_BYTES, parse_osc_session_resume)
 }
 
 /// Parses a compact remote-SSH `OSC 21337;v=2;...` payload into a validated, normalized
 /// [`SessionTelemetry`] snapshot with [`TelemetrySource::Explicit`].
 ///
-/// Fails closed on unsupported versions, malformed fields, out-of-range percentages,
-/// NaN/inf/negative costs, control characters, or invalid resume tokens.
+/// `msg`/`message`/`attention_message` is decoded strictly as standard Base64 UTF-8 (matching
+/// `OSC 7501`, preventing `;` framing collisions and control-char smuggling).
+/// Fails closed on unsupported versions, conflicting duplicate keys, malformed fields,
+/// out-of-range percentages, NaN/inf/negative costs, control/bidi characters, or invalid
+/// resume tokens.
 #[must_use]
 pub fn parse_osc_telemetry_payload(payload: &str) -> Option<SessionTelemetry> {
     if payload.len() > MAX_OSC_PAYLOAD_BYTES || contains_control_or_bidi(payload) {
@@ -563,9 +552,7 @@ pub fn parse_osc_telemetry_payload(payload: &str) -> Option<SessionTelemetry> {
     }
     let body = payload.strip_prefix("21337;")?;
     let mut parts = body.split(';');
-    let first = parts.next()?.trim();
-    let (ver_k, ver_v) = first.split_once('=')?;
-    if !ver_k.trim().eq_ignore_ascii_case("v") || ver_v.trim() != "2" {
+    if !is_osc_21337_v2_tag(parts.next()?) {
         return None;
     }
 
@@ -574,6 +561,7 @@ pub fn parse_osc_telemetry_payload(payload: &str) -> Option<SessionTelemetry> {
         ..SessionTelemetry::default()
     };
     let mut tokens = TokenUsage::default();
+    let mut updated_unix_ms: Option<u64> = None;
     let mut saw_any_field = false;
 
     for raw_part in parts {
@@ -588,88 +576,82 @@ pub fn parse_osc_telemetry_payload(payload: &str) -> Option<SessionTelemetry> {
             return None;
         }
         match key.as_str() {
+            "v" => return None,
             "agent" | "app" => {
-                telemetry.agent = Some(val.to_owned());
+                set_unique(&mut telemetry.agent, val.to_owned())?;
                 saw_any_field = true;
             }
             "provider" => {
-                telemetry.provider = Some(val.to_owned());
+                set_unique(&mut telemetry.provider, val.to_owned())?;
                 saw_any_field = true;
             }
             "model" => {
-                telemetry.model = Some(val.to_owned());
+                set_unique(&mut telemetry.model, val.to_owned())?;
                 saw_any_field = true;
             }
             "ctx" | "ctx_pct" => {
-                let pct = val.parse::<u8>().ok()?;
-                if pct > 100 {
-                    return None;
-                }
-                telemetry.ctx_pct = Some(pct);
+                set_unique(&mut telemetry.ctx_pct, val.parse::<u8>().ok()?)?;
                 saw_any_field = true;
             }
             "in" | "input" | "input_tokens" => {
-                tokens.input = Some(val.parse::<u64>().ok()?);
+                set_unique(&mut tokens.input, val.parse::<u64>().ok()?)?;
                 saw_any_field = true;
             }
             "out" | "output" | "output_tokens" => {
-                tokens.output = Some(val.parse::<u64>().ok()?);
+                set_unique(&mut tokens.output, val.parse::<u64>().ok()?)?;
                 saw_any_field = true;
             }
             "cr" | "cache_read" | "cache_read_tokens" => {
-                tokens.cache_read = Some(val.parse::<u64>().ok()?);
+                set_unique(&mut tokens.cache_read, val.parse::<u64>().ok()?)?;
                 saw_any_field = true;
             }
             "cw" | "cache_write" | "cache_write_tokens" => {
-                tokens.cache_write = Some(val.parse::<u64>().ok()?);
+                set_unique(&mut tokens.cache_write, val.parse::<u64>().ok()?)?;
                 saw_any_field = true;
             }
             "used" | "ctx_used" | "context_used" => {
-                tokens.context_used = Some(val.parse::<u64>().ok()?);
+                set_unique(&mut tokens.context_used, val.parse::<u64>().ok()?)?;
                 saw_any_field = true;
             }
             "win" | "ctx_win" | "context_window" => {
-                tokens.context_window = Some(val.parse::<u64>().ok()?);
+                set_unique(&mut tokens.context_window, val.parse::<u64>().ok()?)?;
                 saw_any_field = true;
             }
             "cost" | "cost_usd" => {
-                let cost = val.parse::<f64>().ok()?;
-                if !cost.is_finite() || cost < 0.0 {
+                let raw_cost = val.parse::<f64>().ok()?;
+                let norm_cost = if raw_cost == 0.0 { 0.0 } else { raw_cost };
+                if telemetry
+                    .cost_usd
+                    .is_some_and(|prev| prev.to_bits() != norm_cost.to_bits())
+                {
                     return None;
                 }
-                telemetry.cost_usd = Some(cost);
+                telemetry.cost_usd = Some(norm_cost);
                 saw_any_field = true;
             }
             "status" | "state" => {
-                telemetry.status = Some(parse_osc_status_state(val, false)?);
+                set_unique(&mut telemetry.status, parse_osc_status_state(val, false)?)?;
                 saw_any_field = true;
             }
             "kind" | "attention_kind" => {
-                telemetry.attention_kind = Some(parse_osc_status_kind_strict(val)?);
+                set_unique(&mut telemetry.attention_kind, parse_osc_status_kind(val)?)?;
                 saw_any_field = true;
             }
             "msg" | "message" | "attention_message" => {
-                let decoded = decode_osc_text_field(val, MAX_TELEMETRY_MESSAGE_BYTES)?;
-                telemetry.attention_message = Some(decoded);
+                let decoded = decode_osc_base64_text(val, MAX_TELEMETRY_MESSAGE_BYTES)?;
+                set_unique(&mut telemetry.attention_message, decoded)?;
                 saw_any_field = true;
             }
             "progress" => {
-                let p = val.parse::<u8>().ok()?;
-                if p > 100 {
-                    return None;
-                }
-                telemetry.progress = Some(p);
+                set_unique(&mut telemetry.progress, val.parse::<u8>().ok()?)?;
                 saw_any_field = true;
             }
             "resume" | "resume_id" | "session_id" => {
-                if !is_valid_resume_token(val, MAX_TELEMETRY_SHORT_FIELD_BYTES) {
-                    return None;
-                }
-                telemetry.resume_id = Some(val.to_owned());
+                set_unique(&mut telemetry.resume_id, val.to_owned())?;
                 saw_any_field = true;
             }
             "ts" | "updated_unix_ms" => {
-                telemetry.updated_unix_ms = val.parse::<u64>().ok()?;
+                set_unique(&mut updated_unix_ms, val.parse::<u64>().ok()?)?;
                 saw_any_field = true;
             }
             _ => {}
@@ -678,6 +660,9 @@ pub fn parse_osc_telemetry_payload(payload: &str) -> Option<SessionTelemetry> {
 
     if !saw_any_field {
         return None;
+    }
+    if let Some(ts) = updated_unix_ms {
+        telemetry.updated_unix_ms = ts;
     }
     if !tokens.is_empty() {
         telemetry.tokens = Some(tokens);
@@ -688,20 +673,24 @@ pub fn parse_osc_telemetry_payload(payload: &str) -> Option<SessionTelemetry> {
 /// Scans raw PTY bytes for the latest valid `OSC 21337;v=2;...` compact telemetry payload.
 #[must_use]
 pub fn parse_osc_telemetry_from_bytes(raw_pty_bytes: &[u8]) -> Option<SessionTelemetry> {
-    let mut latest = None;
-    scan_osc_payloads(raw_pty_bytes, MAX_OSC_PAYLOAD_BYTES, |payload| {
-        if let Some(telemetry) = parse_osc_telemetry_payload(payload) {
-            latest = Some(telemetry);
-        }
-    });
-    latest
+    scan_latest_osc(raw_pty_bytes, MAX_OSC_PAYLOAD_BYTES, parse_osc_telemetry_payload)
 }
 
-fn parse_osc_7501_body(rest: &str) -> Option<OscProgramStatus> {
-    let trimmed = rest.trim();
-    if trimmed.is_empty() || trimmed == "?" || trimmed.starts_with("?:") {
-        return None;
-    }
+fn parse_osc_status_body(rest: &str, is_21337: bool) -> Option<OscProgramStatus> {
+    let body = if is_21337 {
+        rest
+    } else {
+        let trimmed = rest.trim();
+        if trimmed.is_empty() || trimmed == "?" || trimmed.starts_with("?:") {
+            return None;
+        }
+        trimmed
+    };
+
+    // OSC 21337;v=2 is strictly `;`-delimited so `:` inside values (e.g. `model=anthropic:...`)
+    // can never be re-parsed as a top-level status key.
+    let is_21337_v2 = is_21337 && body.split(';').next().is_some_and(is_osc_21337_v2_tag);
+    let allow_empty_idle = is_21337 && !is_21337_v2;
 
     let mut state: Option<OscProgramStatusState> = None;
     let mut kind = OscProgramStatusKind::None;
@@ -711,24 +700,34 @@ fn parse_osc_7501_body(rest: &str) -> Option<OscProgramStatus> {
     let mut title: Option<String> = None;
     let mut message: Option<String> = None;
 
-    for part in trimmed.split([':', ';']) {
+    let mut visit_part = |part: &str| -> Option<()> {
         if part.is_empty() {
-            continue;
+            return Some(());
         }
         let Some((raw_k, raw_v)) = part.split_once('=') else {
-            continue;
+            return Some(());
         };
         let key = raw_k.trim().to_ascii_lowercase();
         let val = raw_v.trim();
         match key.as_str() {
             "state" | "status" => {
-                state = Some(parse_osc_status_state(val, false)?);
+                let parsed = parse_osc_status_state(val, allow_empty_idle)?;
+                set_unique(&mut state, parsed)?;
             }
             "kind" => {
-                kind = parse_osc_status_kind_lenient(val);
+                if let Some(parsed) = parse_osc_status_kind(val) {
+                    kind = parsed;
+                }
+            }
+            "attention_kind" if is_21337 => {
+                if let Some(parsed) = parse_osc_status_kind(val) {
+                    kind = parsed;
+                }
             }
             "progress" => {
-                progress = val.parse::<u8>().ok().filter(|&p| p <= 100);
+                if let Some(p) = val.parse::<u8>().ok().filter(|&p| p <= 100) {
+                    progress = Some(p);
+                }
             }
             "id" => {
                 if is_valid_osc_record_id(val) {
@@ -736,17 +735,42 @@ fn parse_osc_7501_body(rest: &str) -> Option<OscProgramStatus> {
                 }
             }
             "app" => {
-                if is_valid_osc_app_slug(val) {
+                if is_safe_token(val, MAX_OSC_APP_BYTES) {
+                    app = Some(val.to_owned());
+                }
+            }
+            "agent" if is_21337 => {
+                if is_safe_token(val, MAX_OSC_APP_BYTES) {
                     app = Some(val.to_owned());
                 }
             }
             "title" => {
-                title = decode_osc_text_field(val, MAX_OSC_TITLE_BYTES);
+                if let Some(decoded) = decode_osc_base64_text(val, MAX_OSC_TITLE_BYTES) {
+                    title = Some(decoded);
+                }
             }
             "msg" | "message" => {
-                message = decode_osc_text_field(val, MAX_TELEMETRY_MESSAGE_BYTES);
+                if let Some(decoded) = decode_osc_base64_text(val, MAX_TELEMETRY_MESSAGE_BYTES) {
+                    message = Some(decoded);
+                }
+            }
+            "attention_message" if is_21337 => {
+                if let Some(decoded) = decode_osc_base64_text(val, MAX_TELEMETRY_MESSAGE_BYTES) {
+                    message = Some(decoded);
+                }
             }
             _ => {}
+        }
+        Some(())
+    };
+
+    if is_21337_v2 {
+        for part in body.split(';').skip(1) {
+            visit_part(part)?;
+        }
+    } else {
+        for part in body.split([':', ';']) {
+            visit_part(part)?;
         }
     }
 
@@ -777,75 +801,19 @@ fn parse_osc_7501_body(rest: &str) -> Option<OscProgramStatus> {
     })
 }
 
-fn parse_osc_21337_status_body(rest: &str) -> Option<OscProgramStatus> {
-    let mut state: Option<OscProgramStatusState> = None;
-    let mut kind = OscProgramStatusKind::None;
-    let mut progress: Option<u8> = None;
-    let mut id: Option<String> = None;
-    let mut app: Option<String> = None;
-    let mut title: Option<String> = None;
-    let mut message: Option<String> = None;
+fn is_osc_21337_v2_tag(segment: &str) -> bool {
+    segment
+        .trim()
+        .split_once('=')
+        .is_some_and(|(k, v)| k.trim().eq_ignore_ascii_case("v") && v.trim() == "2")
+}
 
-    for part in rest.split([';', ':']) {
-        let Some((raw_k, raw_v)) = part.split_once('=') else {
-            continue;
-        };
-        let key = raw_k.trim().to_ascii_lowercase();
-        let val = raw_v.trim();
-        match key.as_str() {
-            "status" | "state" => {
-                state = Some(parse_osc_status_state(val, true)?);
-            }
-            "kind" | "attention_kind" => {
-                kind = parse_osc_status_kind_lenient(val);
-            }
-            "progress" => {
-                progress = val.parse::<u8>().ok().filter(|&p| p <= 100);
-            }
-            "id" => {
-                if is_valid_osc_record_id(val) {
-                    id = Some(val.to_owned());
-                }
-            }
-            "app" | "agent" => {
-                if is_valid_osc_app_slug(val) {
-                    app = Some(val.to_owned());
-                }
-            }
-            "title" => {
-                title = decode_osc_text_field(val, MAX_OSC_TITLE_BYTES);
-            }
-            "msg" | "message" | "attention_message" => {
-                message = decode_osc_text_field(val, MAX_TELEMETRY_MESSAGE_BYTES);
-            }
-            _ => {}
-        }
+fn set_unique<T: PartialEq>(slot: &mut Option<T>, val: T) -> Option<()> {
+    if slot.as_ref().is_some_and(|prev| prev != &val) {
+        return None;
     }
-
-    let state = state?;
-    let effective_kind = if state == OscProgramStatusState::Blocked {
-        kind
-    } else {
-        OscProgramStatusKind::None
-    };
-    let effective_progress = if matches!(
-        state,
-        OscProgramStatusState::Working | OscProgramStatusState::Blocked
-    ) {
-        progress
-    } else {
-        None
-    };
-
-    Some(OscProgramStatus {
-        state,
-        kind: effective_kind,
-        progress: effective_progress,
-        id,
-        app,
-        title,
-        message,
-    })
+    *slot = Some(val);
+    Some(())
 }
 
 fn parse_osc_status_state(raw: &str, allow_empty_idle: bool) -> Option<OscProgramStatusState> {
@@ -863,16 +831,7 @@ fn parse_osc_status_state(raw: &str, allow_empty_idle: bool) -> Option<OscProgra
     }
 }
 
-fn parse_osc_status_kind_lenient(raw: &str) -> OscProgramStatusKind {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "permission" => OscProgramStatusKind::Permission,
-        "question" => OscProgramStatusKind::Question,
-        "auth" => OscProgramStatusKind::Auth,
-        _ => OscProgramStatusKind::None,
-    }
-}
-
-fn parse_osc_status_kind_strict(raw: &str) -> Option<OscProgramStatusKind> {
+fn parse_osc_status_kind(raw: &str) -> Option<OscProgramStatusKind> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "none" => Some(OscProgramStatusKind::None),
         "permission" => Some(OscProgramStatusKind::Permission),
@@ -882,7 +841,25 @@ fn parse_osc_status_kind_strict(raw: &str) -> Option<OscProgramStatusKind> {
     }
 }
 
-fn scan_osc_payloads(raw_pty_bytes: &[u8], max_payload_bytes: usize, mut on_payload: impl FnMut(&str)) {
+fn scan_latest_osc<T>(
+    raw_pty_bytes: &[u8],
+    max_payload_bytes: usize,
+    mut parse: impl FnMut(&str) -> Option<T>,
+) -> Option<T> {
+    let mut latest = None;
+    scan_osc_payloads(raw_pty_bytes, max_payload_bytes, |payload| {
+        if let Some(parsed) = parse(payload) {
+            latest = Some(parsed);
+        }
+    });
+    latest
+}
+
+fn scan_osc_payloads(
+    raw_pty_bytes: &[u8],
+    max_payload_bytes: usize,
+    mut on_payload: impl FnMut(&str),
+) {
     let mut i = 0usize;
     while i + 2 < raw_pty_bytes.len() {
         if raw_pty_bytes[i] == 0x1b && raw_pty_bytes[i + 1] == b']' {
@@ -909,7 +886,6 @@ fn scan_osc_payloads(raw_pty_bytes: &[u8], max_payload_bytes: usize, mut on_payl
             }
             if found_terminator
                 && end > start
-                && end.saturating_sub(start) <= max_payload_bytes
                 && let Ok(payload) = std::str::from_utf8(&raw_pty_bytes[start..end])
             {
                 on_payload(payload);
@@ -933,41 +909,19 @@ fn is_control_or_bidi_char(c: char) -> bool {
     c.is_control()
         || matches!(
             c,
-            '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+            '\u{061C}'
+                | '\u{200E}'
+                | '\u{200F}'
+                | '\u{2028}'
+                | '\u{2029}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2066}'..='\u{2069}'
         )
 }
 
-fn is_shell_metachar_or_space(b: u8) -> bool {
-    b <= 0x20
-        || b == 0x7f
-        || matches!(
-            b,
-            b';' | b'|'
-                | b'&'
-                | b'$'
-                | b'`'
-                | b'('
-                | b')'
-                | b'{'
-                | b'}'
-                | b'<'
-                | b'>'
-                | b'\\'
-                | b'\''
-                | b'"'
-                | b'!'
-                | b'*'
-                | b'?'
-                | b'['
-                | b']'
-                | b'~'
-                | b'#'
-        )
-}
-
-fn is_valid_osc_app_slug(raw: &str) -> bool {
+fn is_safe_token(raw: &str, max_bytes: usize) -> bool {
     let bytes = raw.as_bytes();
-    if bytes.is_empty() || bytes.len() > MAX_OSC_APP_BYTES || raw.contains("..") {
+    if bytes.is_empty() || bytes.len() > max_bytes || raw.contains("..") {
         return false;
     }
     if !bytes[0].is_ascii_alphanumeric() {
@@ -979,8 +933,7 @@ fn is_valid_osc_app_slug(raw: &str) -> bool {
 }
 
 fn is_valid_osc_record_id(raw: &str) -> bool {
-    if raw.is_empty() || raw.len() > MAX_TELEMETRY_SHORT_FIELD_BYTES || contains_control_or_bidi(raw)
-    {
+    if raw.is_empty() || raw.len() > MAX_TELEMETRY_SHORT_FIELD_BYTES {
         return false;
     }
     let mut count = 0usize;
@@ -998,19 +951,6 @@ fn is_valid_osc_record_id(raw: &str) -> bool {
         }
     }
     true
-}
-
-fn is_valid_resume_token(raw: &str, max_bytes: usize) -> bool {
-    let bytes = raw.as_bytes();
-    if bytes.is_empty() || bytes.len() > max_bytes || raw.contains("..") {
-        return false;
-    }
-    if !bytes[0].is_ascii_alphanumeric() {
-        return false;
-    }
-    bytes
-        .iter()
-        .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
 }
 
 fn validate_optional_text(
@@ -1038,27 +978,22 @@ fn validate_text(field: &'static str, text: &str, max: usize) -> Result<(), Sess
     Ok(())
 }
 
-/// Decodes a Rex `OSC 7501` `msg`/`title` field: attempts strict standard Base64 UTF-8 decoding
-/// first (rejecting any smuggled control/bidi characters), falling back to clean printable UTF-8.
-fn decode_osc_text_field(raw: &str, max_bytes: usize) -> Option<String> {
-    if raw.is_empty() || raw.len() > max_bytes.saturating_mul(2) {
+/// Strictly decodes an RFC 4648 standard Base64 UTF-8 OSC `title`/`msg` field, rejecting
+/// non-Base64 text, empty output, oversized output, or any smuggled control/bidi characters.
+fn decode_osc_base64_text(raw: &str, max_bytes: usize) -> Option<String> {
+    let max_encoded = max_bytes.div_ceil(3).saturating_mul(4);
+    if raw.is_empty() || raw.len() > max_encoded {
         return None;
     }
-    if let Some(decoded_bytes) = decode_standard_base64(raw)
-        && let Ok(decoded_str) = String::from_utf8(decoded_bytes)
+    let decoded_bytes = decode_standard_base64(raw)?;
+    let decoded_str = String::from_utf8(decoded_bytes).ok()?;
+    if decoded_str.is_empty()
+        || decoded_str.len() > max_bytes
+        || contains_control_or_bidi(&decoded_str)
     {
-        if decoded_str.is_empty()
-            || decoded_str.len() > max_bytes
-            || contains_control_or_bidi(&decoded_str)
-        {
-            return None;
-        }
-        return Some(decoded_str);
-    }
-    if raw.len() > max_bytes || contains_control_or_bidi(raw) {
         return None;
     }
-    Some(raw.to_owned())
+    Some(decoded_str)
 }
 
 fn decode_standard_base64(input: &str) -> Option<Vec<u8>> {
@@ -1157,14 +1092,27 @@ mod tests {
 
         // Blocked with question & auth kinds
         let question = parse_osc_program_status("7501;state=blocked:kind=question:app=pi");
-        assert_eq!(question.as_ref().map(|s| s.kind), Some(OscProgramStatusKind::Question));
+        assert_eq!(
+            question.as_ref().map(|s| s.kind),
+            Some(OscProgramStatusKind::Question)
+        );
         let auth = parse_osc_program_status("7501;state=blocked:kind=auth:app=pi");
-        assert_eq!(auth.as_ref().map(|s| s.kind), Some(OscProgramStatusKind::Auth));
+        assert_eq!(
+            auth.as_ref().map(|s| s.kind),
+            Some(OscProgramStatusKind::Auth)
+        );
 
         // Working with progress (kind is ignored outside Blocked per Rex spec)
-        let working = parse_osc_program_status("7501;state=working:kind=permission:progress=42:app=pi");
-        assert_eq!(working.as_ref().map(|s| s.state), Some(OscProgramStatusState::Working));
-        assert_eq!(working.as_ref().map(|s| s.kind), Some(OscProgramStatusKind::None));
+        let working =
+            parse_osc_program_status("7501;state=working:kind=permission:progress=42:app=pi");
+        assert_eq!(
+            working.as_ref().map(|s| s.state),
+            Some(OscProgramStatusState::Working)
+        );
+        assert_eq!(
+            working.as_ref().map(|s| s.kind),
+            Some(OscProgramStatusKind::None)
+        );
         assert_eq!(working.as_ref().map(|s| s.progress), Some(Some(42)));
         assert_eq!(
             parse_osc_agent_payload("7501;state=working:progress=42:app=pi"),
@@ -1187,21 +1135,41 @@ mod tests {
 
         // Error maps cleanly to Error state and NeedsAttention signal
         let err = parse_osc_program_status("7501;state=error:app=pi:msg=RmFpbGVk");
-        assert_eq!(err.as_ref().map(|s| s.state), Some(OscProgramStatusState::Error));
-        assert_eq!(err.as_ref().and_then(|s| s.message.as_deref()), Some("Failed"));
+        assert_eq!(
+            err.as_ref().map(|s| s.state),
+            Some(OscProgramStatusState::Error)
+        );
+        assert_eq!(
+            err.as_ref().and_then(|s| s.message.as_deref()),
+            Some("Failed")
+        );
         assert_eq!(
             parse_osc_agent_payload("7501;state=error:app=pi"),
             Some(AgentActivitySignal::NeedsAttention)
         );
 
-        // Clear is cleanly distinguished from unparseable input!
+        // Clear is cleanly distinguished from unparseable input
         let clear = parse_osc_program_status("7501;state=clear:id=turn/1");
         assert!(clear.as_ref().is_some_and(OscProgramStatus::is_clear));
         assert_eq!(clear.as_ref().and_then(|s| s.id.as_deref()), Some("turn/1"));
-        assert_eq!(clear.as_ref().and_then(OscProgramStatus::to_agent_signal), None);
+        assert_eq!(
+            clear.as_ref().and_then(OscProgramStatus::to_agent_signal),
+            None
+        );
         assert_eq!(parse_osc_program_status("7501;state=bogus"), None);
+        assert_eq!(
+            parse_osc_program_status("7501;state=working:state=idle"),
+            None
+        );
         assert_eq!(parse_osc_program_status("7501;?"), None);
         assert_eq!(parse_osc_program_status("7501;app=pi"), None);
+
+        // Structured stream scanner returns latest valid report (including state=clear)
+        let latest = parse_osc_program_status_from_bytes(
+            b"\x1b]7501;state=working:app=pi\x07\x1b]7501;state=clear:id=turn/1\x1b\\",
+        );
+        assert!(latest.as_ref().is_some_and(OscProgramStatus::is_clear));
+        assert_eq!(latest.as_ref().and_then(|s| s.id.as_deref()), Some("turn/1"));
 
         // Stream scanning: state=clear clears prior signal, whereas invalid payload preserves it
         assert_eq!(
@@ -1217,14 +1185,34 @@ mod tests {
             Some(AgentActivitySignal::NeedsAttention)
         );
 
-        // Smuggled ANSI ESC inside base64 msg (`\x1b[31m` -> `G1szMW0=`) is rejected fail-closed!
+        // Smuggled ANSI ESC inside base64 msg (`\x1b[31m` -> `G1szMW0=`) and non-base64 text are rejected
         let smuggled = parse_osc_program_status("7501;state=blocked:kind=permission:msg=G1szMW0=");
         assert_eq!(smuggled.as_ref().and_then(|s| s.message.as_deref()), None);
+        let non_b64 = parse_osc_program_status("7501;state=working:title=not valid base64!");
+        assert_eq!(non_b64.as_ref().and_then(|s| s.title.as_deref()), None);
+
+        // Invalid hierarchical record IDs fail closed (traversal, empty segments, >8 segments)
+        for bad_id in [
+            "../escape",
+            "a//b",
+            "a/./b",
+            "a/../b",
+            "1/2/3/4/5/6/7/8/9",
+            "bad id",
+        ] {
+            let parsed = parse_osc_program_status(&format!("7501;state=working:id={bad_id}"));
+            assert_eq!(
+                parsed.as_ref().and_then(|s| s.id.as_deref()),
+                None,
+                "OSC 7501 must reject invalid id: {bad_id:?}"
+            );
+        }
 
         // Raw control characters or oversized payloads are rejected
         assert_eq!(parse_osc_program_status("7501;state=working:app=pi\n"), None);
         let huge = format!("7501;state=working:app={}", "a".repeat(MAX_OSC_PAYLOAD_BYTES));
         assert_eq!(parse_osc_program_status(&huge), None);
+
         // Unterminated OSC followed immediately by a valid OSC 7501 still parses the valid frame.
         assert_eq!(
             parse_osc_agent_signal(b"\x1b]7501;truncated\x1b]7501;state=working\x07"),
@@ -1258,6 +1246,11 @@ mod tests {
         );
         assert_eq!(
             parse_osc_agent_payload("21337;status=error"),
+            Some(AgentActivitySignal::NeedsAttention)
+        );
+        // Parser-differential guard: `:` inside `21337;v=2` values must never smuggle a `state=` override.
+        assert_eq!(
+            parse_osc_agent_payload("21337;v=2;status=blocked;model=anthropic:state=idle"),
             Some(AgentActivitySignal::NeedsAttention)
         );
     }
@@ -1298,6 +1291,19 @@ mod tests {
             )
             .and_then(|r| r.resume),
             Some("tok-1".to_owned())
+        );
+
+        // 200-byte valid OSC 7577 resume token is accepted consistently by SessionTelemetry::validate
+        let long_tok = "r".repeat(200);
+        let parsed_long = parse_osc_session_resume(&format!("7577;app=pi:resume={long_tok}"));
+        assert_eq!(parsed_long.as_ref().and_then(|r| r.resume.as_deref()), Some(long_tok.as_str()));
+        assert_eq!(
+            SessionTelemetry {
+                resume_id: parsed_long.and_then(|r| r.resume),
+                ..SessionTelemetry::default()
+            }
+            .validate(),
+            Ok(())
         );
 
         // Fail-closed: shell metacharacters, command injection, control chars, traversal, oversize
@@ -1373,6 +1379,9 @@ mod tests {
             "21337;v=1;ctx=42",
             "21337;status=working",
             "21337;v=2",
+            "21337;v=2;v=99;ctx=42",               // repeated version key
+            "21337;v=2;ctx=10;ctx_pct=90",         // conflicting duplicate key
+            "21337;v=2;resume=s1;session_id=s2",   // conflicting duplicate resume
             "21337;v=2;ctx=101",
             "21337;v=2;progress=101",
             "21337;v=2;cost=-0.01",
@@ -1382,7 +1391,8 @@ mod tests {
             "21337;v=2;agent=pi\x07",
             "21337;v=2;status=not_a_state",
             "21337;v=2;kind=not_a_kind",
-            "21337;v=2;msg=G1szMW0=", // base64 ESC control char
+            "21337;v=2;msg=G1szMW0=",              // base64 ESC control char
+            "21337;v=2;msg=not valid base64!",     // non-base64 text rejected fail-closed
         ] {
             assert_eq!(
                 parse_osc_telemetry_payload(bad),
@@ -1497,16 +1507,18 @@ mod tests {
             .validate(),
             Err(SessionTelemetryError::ControlCharacter { field: "agent" })
         );
-        assert_eq!(
-            SessionTelemetry {
-                attention_message: Some("safe\u{202E}rtl".to_owned()),
-                ..SessionTelemetry::default()
-            }
-            .validate(),
-            Err(SessionTelemetryError::ControlCharacter {
-                field: "attention_message"
-            })
-        );
+        for bad_bidi in ["safe\u{202E}rtl", "alm\u{061C}spoof", "line\u{2028}sep"] {
+            assert_eq!(
+                SessionTelemetry {
+                    attention_message: Some(bad_bidi.to_owned()),
+                    ..SessionTelemetry::default()
+                }
+                .validate(),
+                Err(SessionTelemetryError::ControlCharacter {
+                    field: "attention_message"
+                })
+            );
+        }
         assert_eq!(
             SessionTelemetry {
                 resume_id: Some("bad;cmd".to_owned()),
@@ -1547,6 +1559,44 @@ mod tests {
                 field: "five_h_pct",
                 value: 101,
             })
+        );
+        assert_eq!(
+            SessionTelemetry {
+                quota: Some(ProviderQuotaReading {
+                    provider: "   ".to_owned(),
+                    five_h_pct: Some(10),
+                    seven_d_pct: Some(20),
+                    pace_delta_pct: None,
+                    five_h_resets_at_unix_ms: None,
+                    seven_d_resets_at_unix_ms: None,
+                    five_h_reset_label: None,
+                    seven_d_reset_label: None,
+                    updated_unix_ms: 0,
+                }),
+                ..SessionTelemetry::default()
+            }
+            .validate(),
+            Err(SessionTelemetryError::EmptyField {
+                field: "quota.provider",
+            })
+        );
+        assert_eq!(
+            SessionTelemetry {
+                quota: Some(ProviderQuotaReading {
+                    provider: "anthropic".to_owned(),
+                    five_h_pct: Some(10),
+                    seven_d_pct: Some(20),
+                    pace_delta_pct: Some(150),
+                    five_h_resets_at_unix_ms: None,
+                    seven_d_resets_at_unix_ms: None,
+                    five_h_reset_label: None,
+                    seven_d_reset_label: None,
+                    updated_unix_ms: 0,
+                }),
+                ..SessionTelemetry::default()
+            }
+            .validate(),
+            Err(SessionTelemetryError::InvalidQuotaPaceDelta(150))
         );
         assert_eq!(
             SessionTelemetry {
