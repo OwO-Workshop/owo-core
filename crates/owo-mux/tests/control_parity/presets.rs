@@ -156,7 +156,7 @@ fn exercise(entry: Entry, root: &Path, scenario: Scenario) -> Result<Value> {
     if close {
         observer.dispatch_dynamic("ptyd","session_create",serde_json::from_value(json!({
             "title":"To close","session_id":"local-2","program":"/bin/sh","cwd":cwd,
-            "args":["-c","trap 'echo closed >> marker; exit 0' HUP TERM; echo ready > ready; while :; do read -r line; done"]
+            "args":["-c","trap 'trap \"\" HUP TERM; echo closed >> marker; exit 0' HUP TERM; echo ready > ready; while :; do read -r line; done"]
         }))?,None)?;
         until(|| Ok(state(&mut observer)? == json!([2, 2]) && root.join("ready").exists()))?;
     }
