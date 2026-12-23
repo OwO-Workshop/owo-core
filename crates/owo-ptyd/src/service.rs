@@ -1,7 +1,8 @@
 //! `owo-ptyd` service runtime (`service_id = "ptyd"`), Functional State Ownership dispatch,
 //! and independent LaunchAgent `owod.sock` reconnect loop (`CHARTER.md` §§3, 10.2, 10.5).
 
-use std::collections::HashMap;
+use std::cmp::Reverse;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
@@ -32,7 +33,9 @@ use crate::agents::AgentCatalog;
 use crate::presets::Catalog;
 use crate::agent_profile::{
     detect_agent_profile, parse_ctx_pct_for_profile, probe_local_ctx_for_profile,
-    split_command_line, AgentCapabilities, LocalSessionProbe,
+    split_command_line, AgentCapabilities, LocalSessionProbe, OscProgramStatus,
+    OscProgramStatusKind, OscProgramStatusState, OscSessionResume, ProviderQuotaReading,
+    SessionTelemetry, TelemetrySource, TokenUsage,
 };
 use crate::db::{
     default_ptyd_data_dir, default_ssh_control_dir, default_ssh_control_dir_path,
@@ -49,8 +52,8 @@ use crate::multibox::{
     TransportKind,
 };
 use crate::pty::{
-    LivePtySession, PtyError, PtyLogChunk, PtySpawnConfig, ReplayFraming,
-    DEFAULT_PTY_LOG_QUEUE_CAPACITY,
+    LivePtySession, PtyError, PtyLogChunk, PtySpawnConfig, PtyTelemetryEvent, PtyTelemetryUpdate,
+    ReplayFraming, DEFAULT_PTY_LOG_QUEUE_CAPACITY,
 };
 use crate::ring::{
     count_logical_lines, tail_lines_slice, DEFAULT_MAX_RING_BYTES, DEFAULT_MAX_RING_LINES,
@@ -58,6 +61,18 @@ use crate::ring::{
 
 /// Canonical `owod` `service_id` for `owo-ptyd` (no `_`, matches `owo-component.json`).
 pub const SERVICE_ID: &str = "ptyd";
+
+/// Authoritative `StateTable` key for bounded session/folder/box overview (`ptyd.overview`).
+pub const STATE_KEY_OVERVIEW: &str = "overview";
+
+/// Authoritative `StateTable` key for bounded per-session explicit telemetry (`ptyd.telemetry`).
+pub const STATE_KEY_TELEMETRY: &str = "telemetry";
+
+/// Authoritative `StateTable` key for the active/latest explicit usage summary (`ptyd.usage`).
+pub const STATE_KEY_USAGE: &str = "usage";
+
+/// Coalescing window for high-frequency streaming token/cost telemetry `state.publish` updates.
+pub const TELEMETRY_PUBLISH_COALESCE: Duration = Duration::from_millis(250);
 
 /// Default `stream.open` purpose prefix targeting a specific PTY session (`pty.<session_id>`).
 pub const PTY_STREAM_PURPOSE_PREFIX: &str = "pty.";
@@ -570,8 +585,8 @@ impl PtydConfig {
 }
 
 /// Enriched session view combining `ptyd.db` persistence, live PTY metrics, detected
-/// `AgentProfile` / `AgentCapabilities`, and per-box `link_state`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// `AgentProfile` / `AgentCapabilities`, explicit `SessionTelemetry`, and per-box `link_state`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SessionView {
     pub session: SessionRecord,
     pub live: bool,
@@ -585,6 +600,87 @@ pub struct SessionView {
     pub agent_capabilities: AgentCapabilities,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ctx_pct: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub telemetry_source: Option<TelemetrySource>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub telemetry: Option<SessionTelemetry>,
+}
+
+/// Three-state PATCH field distinguishing omitted (`Unchanged`), explicit `null` (`Clear`),
+/// and a new value (`Set`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum PatchField<T> {
+    #[default]
+    Unchanged,
+    Clear,
+    Set(T),
+}
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for PatchField<T> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Option::<T>::deserialize(deserializer).map(|opt| match opt {
+            Some(v) => Self::Set(v),
+            None => Self::Clear,
+        })
+    }
+}
+
+/// Partial PATCH payload for `ptyd.session_telemetry`.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionTelemetryPatch {
+    pub session_id: String,
+    #[serde(default)]
+    pub clear: bool,
+    #[serde(default)]
+    pub agent: PatchField<String>,
+    #[serde(default)]
+    pub provider: PatchField<String>,
+    #[serde(default)]
+    pub model: PatchField<String>,
+    #[serde(default)]
+    pub ctx_pct: PatchField<u8>,
+    #[serde(default)]
+    pub tokens: PatchField<TokenUsage>,
+    #[serde(default)]
+    pub cost_usd: PatchField<f64>,
+    #[serde(default)]
+    pub status: PatchField<OscProgramStatusState>,
+    #[serde(default)]
+    pub attention_kind: PatchField<OscProgramStatusKind>,
+    #[serde(default)]
+    pub attention_message: PatchField<String>,
+    #[serde(default)]
+    pub progress: PatchField<u8>,
+    #[serde(default)]
+    pub resume_id: PatchField<String>,
+    #[serde(default)]
+    pub quota: PatchField<ProviderQuotaReading>,
+}
+
+impl SessionTelemetryPatch {
+    const fn has_any_field(&self) -> bool {
+        !matches!(self.agent, PatchField::Unchanged)
+            || !matches!(self.provider, PatchField::Unchanged)
+            || !matches!(self.model, PatchField::Unchanged)
+            || !matches!(self.ctx_pct, PatchField::Unchanged)
+            || !matches!(self.tokens, PatchField::Unchanged)
+            || !matches!(self.cost_usd, PatchField::Unchanged)
+            || !matches!(self.status, PatchField::Unchanged)
+            || !matches!(self.attention_kind, PatchField::Unchanged)
+            || !matches!(self.attention_message, PatchField::Unchanged)
+            || !matches!(self.progress, PatchField::Unchanged)
+            || !matches!(self.resume_id, PatchField::Unchanged)
+            || !matches!(self.quota, PatchField::Unchanged)
+    }
+}
+
+/// Structured RPC outcome for `ptyd.session_telemetry`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SessionTelemetryOutcome {
+    pub session_id: String,
+    pub cleared: bool,
+    pub telemetry: Option<SessionTelemetry>,
 }
 
 /// Request payload for `session_create`.
@@ -769,13 +865,6 @@ struct ForwardedServiceCallParams {
     approval_token: Option<String>,
 }
 
-fn schema_obj(val: Value) -> Map<String, Value> {
-    match val {
-        Value::Object(m) => m,
-        _ => Map::new(),
-    }
-}
-
 /// Builds the canonical v2 [`AbilityManifest`] registered with `owod` under `service_id = "ptyd"`,
 /// with compact JSON Schema input/output definitions for full Pillar 5 CLI + MCP parity.
 // shortcut: keep register frame < 8 KiB Darwin AF_UNIX sendspace until `owo-ctl::accept_verified` clears inherited `O_NONBLOCK` on accepted sockets.
@@ -799,8 +888,6 @@ pub fn build_ability_manifest() -> AbilityManifest {
         }
         root
     };
-    let out_obj = schema_obj(json!({ "type": "object" }));
-
     let cmd = |name: &str,
                desc: &str,
                risk: RiskTier,
@@ -810,7 +897,7 @@ pub fn build_ability_manifest() -> AbilityManifest {
         name: format!("{SERVICE_ID}.{name}"),
         description: desc.to_owned(),
         input_schema: in_schema,
-        output_schema: out_obj.clone(),
+        output_schema: Map::new(),
         risk_tier: risk,
         requires_approval: false,
         async_job: false,
@@ -983,6 +1070,24 @@ pub fn build_ability_manifest() -> AbilityManifest {
                 Reversibility::Irreversible,
                 false,
                 schema(&["session_id"], &[("session_id", "string")]),
+            ),
+            cmd(
+                "session_telemetry",
+                "Telemetry",
+                RiskTier::Write,
+                Reversibility::Reversible,
+                true,
+                schema(
+                    &["session_id"],
+                    &[
+                        ("session_id", "string"),
+                        ("clear", "boolean"),
+                        ("agent", "string"),
+                        ("ctx_pct", "integer"),
+                        ("tokens", "object"),
+                        ("status", "string"),
+                    ],
+                ),
             ),
             cmd(
                 "folder_create",
@@ -1173,6 +1278,14 @@ pub struct PtydService {
     helpers: crate::helper::Helpers,
     live_ptys: HashMap<String, LivePtySession>,
     spawn_configs: HashMap<String, PtySpawnConfig>,
+    telemetry: HashMap<String, SessionTelemetry>,
+    exited_telemetry_cleared: HashSet<String>,
+    telemetry_tx: SyncSender<PtyTelemetryEvent>,
+    telemetry_rx: Receiver<PtyTelemetryEvent>,
+    telemetry_dirty_since: Option<Instant>,
+    telemetry_last_published_at: Option<Instant>,
+    telemetry_immediate_pending: bool,
+    ever_published_usage: bool,
     dirty_sizes: HashMap<String, (u16, u16)>,
     dirty_sizes_first_at: Option<Instant>,
     dirty_sizes_last_at: Option<Instant>,
@@ -1219,12 +1332,21 @@ impl PtydService {
         );
         let cap = config.log_queue_capacity.max(1);
         let (log_tx, log_rx) = mpsc::sync_channel(cap);
+        let (telemetry_tx, telemetry_rx) = mpsc::sync_channel(cap);
         Ok(Self {
             config,
             store,
             helpers: Default::default(),
             live_ptys: HashMap::new(),
             spawn_configs: HashMap::new(),
+            telemetry: HashMap::new(),
+            exited_telemetry_cleared: HashSet::new(),
+            telemetry_tx,
+            telemetry_rx,
+            telemetry_dirty_since: None,
+            telemetry_last_published_at: None,
+            telemetry_immediate_pending: false,
+            ever_published_usage: false,
             dirty_sizes: HashMap::new(),
             dirty_sizes_first_at: None,
             dirty_sizes_last_at: None,
@@ -1385,14 +1507,16 @@ impl PtydService {
                 max_ring_lines: self.config.max_ring_lines,
                 initial_scrollback: Vec::new(),
             };
-            match LivePtySession::spawn_with_log_sink(
+            match LivePtySession::spawn_with_sinks(
                 canonical_id.clone(),
                 &spawn_cfg,
                 Some(self.log_tx.clone()),
+                Some(self.telemetry_tx.clone()),
             ) {
                 Ok(live) => {
                     self.live_ptys.insert(canonical_id.clone(), live);
                     self.spawn_configs.insert(canonical_id.clone(), spawn_cfg);
+                    self.exited_telemetry_cleared.remove(&canonical_id);
                 }
                 Err(err) => {
                     let _ = self.store.delete_session(&canonical_id);
@@ -1427,11 +1551,12 @@ impl PtydService {
         } else {
             split_command_line(&record.command)
         };
+        let explicit_telemetry = self.telemetry.get(&record.session_id).cloned();
         if let Some(pty) = self.live_ptys.get(&record.session_id) {
             let metrics = pty.metrics()?;
             let fg_proc = pty.foreground_process_name();
             let profile = detect_agent_profile(&program, &args, fg_proc.as_deref());
-            let agent_profile = resolve_agent_profile(
+            let mut agent_profile = resolve_agent_profile(
                 profile.id(),
                 &program,
                 &args,
@@ -1439,12 +1564,25 @@ impl PtydService {
                 record.provider.as_deref(),
                 registry,
             );
-            let ctx_pct = if metrics.alive && profile.capabilities().supports_ctx {
-                let layer_a = pty
-                    .scrollback_tail(6)
-                    .ok()
-                    .and_then(|raw| parse_ctx_pct_for_profile(profile.id(), &String::from_utf8_lossy(&raw)));
-                layer_a.or_else(|| {
+            if agent_profile == "generic_shell" {
+                if let Some(explicit_agent) = explicit_telemetry
+                    .as_ref()
+                    .and_then(|t| t.agent.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    agent_profile = explicit_agent.to_owned();
+                }
+            }
+            let (ctx_pct, telemetry_source) = if let Some(ref explicit) = explicit_telemetry {
+                (explicit.effective_ctx_pct(), Some(explicit.source))
+            } else if metrics.alive && profile.capabilities().supports_ctx {
+                let layer_a = pty.scrollback_tail(6).ok().and_then(|raw| {
+                    parse_ctx_pct_for_profile(profile.id(), &String::from_utf8_lossy(&raw))
+                });
+                if let Some(pct) = layer_a {
+                    (Some(pct), Some(TelemetrySource::LegacyLayerA))
+                } else {
                     let home_dir = std::env::var_os("HOME").map(PathBuf::from);
                     let codex_home = std::env::var_os("CODEX_HOME").map(PathBuf::from);
                     let claude_dir = std::env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from);
@@ -1458,18 +1596,20 @@ impl PtydService {
                             .filter(|other_id| other_id.as_str() != record.session_id.as_str())
                             .filter_map(|other_id| self.store.get_session(other_id).ok().flatten())
                             .any(|other| {
-                                let (op, oa) = if let Some(cfg) = self.spawn_configs.get(&other.session_id) {
-                                    (cfg.program.clone(), cfg.args.clone())
-                                } else if let Some(ref prog) = other.program {
-                                    (prog.clone(), other.args.clone().unwrap_or_default())
-                                } else {
-                                    split_command_line(&other.command)
-                                };
+                                let (op, oa) =
+                                    if let Some(cfg) = self.spawn_configs.get(&other.session_id) {
+                                        (cfg.program.clone(), cfg.args.clone())
+                                    } else if let Some(ref prog) = other.program {
+                                        (prog.clone(), other.args.clone().unwrap_or_default())
+                                    } else {
+                                        split_command_line(&other.command)
+                                    };
                                 let other_fg = self
                                     .live_ptys
                                     .get(&other.session_id)
                                     .and_then(|p| p.foreground_process_name());
-                                let other_prof = detect_agent_profile(&op, &oa, other_fg.as_deref());
+                                let other_prof =
+                                    detect_agent_profile(&op, &oa, other_fg.as_deref());
                                 if other_prof.id() != profile.id() {
                                     return false;
                                 }
@@ -1494,10 +1634,13 @@ impl PtydService {
                         open_paths: &[],
                         shared_cwd_ambiguous,
                     };
-                    probe_local_ctx_for_profile(profile.id(), &probe).map(|r| r.ctx_pct)
-                })
+                    match probe_local_ctx_for_profile(profile.id(), &probe) {
+                        Some(r) => (Some(r.ctx_pct), Some(TelemetrySource::LegacyLayerB)),
+                        None => (None, None),
+                    }
+                }
             } else {
-                None
+                (None, None)
             };
             Ok(SessionView {
                 session: record,
@@ -1510,10 +1653,12 @@ impl PtydService {
                 agent_profile,
                 agent_capabilities: profile.capabilities(),
                 ctx_pct,
+                telemetry_source,
+                telemetry: explicit_telemetry,
             })
         } else {
             let profile = detect_agent_profile(&program, &args, None);
-            let agent_profile = resolve_agent_profile(
+            let mut agent_profile = resolve_agent_profile(
                 profile.id(),
                 &program,
                 &args,
@@ -1521,6 +1666,20 @@ impl PtydService {
                 record.provider.as_deref(),
                 registry,
             );
+            if agent_profile == "generic_shell" {
+                if let Some(explicit_agent) = explicit_telemetry
+                    .as_ref()
+                    .and_then(|t| t.agent.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    agent_profile = explicit_agent.to_owned();
+                }
+            }
+            let (ctx_pct, telemetry_source) = match explicit_telemetry.as_ref() {
+                Some(explicit) => (explicit.effective_ctx_pct(), Some(explicit.source)),
+                None => (None, None),
+            };
             Ok(SessionView {
                 session: record,
                 live: false,
@@ -1531,13 +1690,16 @@ impl PtydService {
                 attached_viewers: 0,
                 agent_profile,
                 agent_capabilities: profile.capabilities(),
-                ctx_pct: None,
+                ctx_pct,
+                telemetry_source,
+                telemetry: explicit_telemetry,
             })
         }
     }
 
     /// Returns a live [`SessionView`] for `session_id` without copying persisted scrollback BLOBs.
     pub fn session_view(&mut self, session_id: &str) -> Result<SessionView, PtydError> {
+        self.drain_pty_telemetry();
         let trimmed = session_id.trim();
         let record = self
             .store
@@ -1557,6 +1719,7 @@ impl PtydService {
     /// Lists all persisted sessions enriched with live PTY metrics and per-box `link_state`
     /// in a single SQL query (zero N+1 queries and zero 4 MiB BLOB reads).
     pub fn list_sessions(&mut self) -> Result<Vec<SessionView>, PtydError> {
+        self.drain_pty_telemetry();
         let rows = self.store.list_sessions_with_scrollback_len()?;
         let registry = AgentRegistry::load_from_owo_home(&self.config.artifact_home);
         let mut out = Vec::with_capacity(rows.len());
@@ -1564,6 +1727,501 @@ impl PtydService {
             out.push(self.build_session_view(rec, saved_len, &registry)?);
         }
         Ok(out)
+    }
+
+    /// Returns the current explicit [`SessionTelemetry`] for `session_id`, if any.
+    pub fn get_session_telemetry(&mut self, session_id: &str) -> Option<SessionTelemetry> {
+        self.drain_pty_telemetry();
+        self.telemetry.get(session_id.trim()).cloned()
+    }
+
+    /// Applies a validated partial PATCH (`ptyd.session_telemetry`) using the current monotonic clock.
+    pub fn update_session_telemetry(
+        &mut self,
+        patch: SessionTelemetryPatch,
+    ) -> Result<SessionTelemetryOutcome, PtydError> {
+        self.update_session_telemetry_at(patch, Instant::now())
+    }
+
+    /// Applies a validated partial PATCH (`ptyd.session_telemetry`) at `now`, failing closed
+    /// with zero state mutation on invalid parameters or unknown `session_id`.
+    pub fn update_session_telemetry_at(
+        &mut self,
+        patch: SessionTelemetryPatch,
+        now: Instant,
+    ) -> Result<SessionTelemetryOutcome, PtydError> {
+        let sid = patch.session_id.trim();
+        if sid.is_empty() {
+            return Err(PtydError::InvalidParams(
+                "session_id must not be empty".into(),
+            ));
+        }
+        let record = self
+            .store
+            .get_session(sid)?
+            .ok_or_else(|| PtydError::NotFound(format!("session '{sid}' not found")))?;
+        let canonical_id = record.session_id;
+
+        self.drain_pty_telemetry_at(now);
+
+        if patch.clear && !patch.has_any_field() {
+            let _ = self.telemetry.remove(&canonical_id);
+            self.ever_published_usage = true;
+            self.mark_telemetry_dirty(true, now);
+            return Ok(SessionTelemetryOutcome {
+                session_id: canonical_id,
+                cleared: true,
+                telemetry: None,
+            });
+        }
+
+        let prev = self.telemetry.get(&canonical_id);
+        let prev_status = prev.and_then(|t| t.status);
+        let prev_attention_kind = prev.and_then(|t| t.attention_kind);
+        let prev_attention_message = prev.and_then(|t| t.attention_message.clone());
+
+        let mut candidate = if patch.clear {
+            SessionTelemetry::default()
+        } else {
+            prev.cloned().unwrap_or_default()
+        };
+        candidate.source = TelemetrySource::Explicit;
+
+        apply_non_empty_patch_text("agent", &patch.agent, &mut candidate.agent)?;
+        apply_non_empty_patch_text("provider", &patch.provider, &mut candidate.provider)?;
+        apply_non_empty_patch_text("model", &patch.model, &mut candidate.model)?;
+
+        match &patch.tokens {
+            PatchField::Unchanged => {}
+            PatchField::Clear => candidate.tokens = None,
+            PatchField::Set(inc) => {
+                let mut merged = candidate.tokens.unwrap_or_default();
+                merge_token_usage(&mut merged, *inc);
+                candidate.tokens = (!merged.is_empty()).then_some(merged);
+            }
+        }
+
+        match patch.ctx_pct {
+            PatchField::Unchanged => {
+                if let PatchField::Set(inc) = &patch.tokens {
+                    if inc.context_used.is_some() || inc.context_window.is_some() {
+                        if let Some(derived) =
+                            candidate.tokens.as_ref().and_then(TokenUsage::derived_ctx_pct)
+                        {
+                            candidate.ctx_pct = Some(derived);
+                        }
+                    }
+                }
+            }
+            PatchField::Clear => {
+                candidate.ctx_pct = None;
+                // Keep `effective_ctx_pct()` truthful after an explicit `ctx_pct: null` clear.
+                if matches!(patch.tokens, PatchField::Unchanged) {
+                    if let Some(ref mut tok) = candidate.tokens {
+                        tok.context_used = None;
+                        if tok.is_empty() {
+                            candidate.tokens = None;
+                        }
+                    }
+                }
+            }
+            PatchField::Set(pct) => candidate.ctx_pct = Some(pct),
+        }
+
+        match patch.cost_usd {
+            PatchField::Unchanged => {}
+            PatchField::Clear => candidate.cost_usd = None,
+            PatchField::Set(cost) => candidate.cost_usd = Some(cost),
+        }
+
+        match patch.status {
+            PatchField::Unchanged => {}
+            PatchField::Clear | PatchField::Set(OscProgramStatusState::Clear) => {
+                candidate.status = None;
+                candidate.attention_kind = None;
+                candidate.attention_message = None;
+                candidate.progress = None;
+            }
+            PatchField::Set(status) => {
+                candidate.status = Some(status);
+                if status != OscProgramStatusState::Blocked
+                    && matches!(patch.attention_kind, PatchField::Unchanged)
+                {
+                    candidate.attention_kind = None;
+                }
+                if !matches!(
+                    status,
+                    OscProgramStatusState::Blocked | OscProgramStatusState::Error
+                ) && matches!(patch.attention_message, PatchField::Unchanged)
+                {
+                    candidate.attention_message = None;
+                }
+                if !matches!(
+                    status,
+                    OscProgramStatusState::Working | OscProgramStatusState::Blocked
+                ) && matches!(patch.progress, PatchField::Unchanged)
+                {
+                    candidate.progress = None;
+                }
+            }
+        }
+
+        match patch.attention_kind {
+            PatchField::Unchanged => {}
+            PatchField::Clear | PatchField::Set(OscProgramStatusKind::None) => {
+                candidate.attention_kind = None;
+            }
+            PatchField::Set(kind) => candidate.attention_kind = Some(kind),
+        }
+
+        match &patch.attention_message {
+            PatchField::Unchanged => {}
+            PatchField::Clear => candidate.attention_message = None,
+            PatchField::Set(msg) => candidate.attention_message = Some(msg.clone()),
+        }
+
+        match patch.progress {
+            PatchField::Unchanged => {}
+            PatchField::Clear => candidate.progress = None,
+            PatchField::Set(p) => candidate.progress = Some(p),
+        }
+
+        match &patch.resume_id {
+            PatchField::Unchanged => {}
+            PatchField::Clear => candidate.resume_id = None,
+            PatchField::Set(r) => candidate.resume_id = Some(r.clone()),
+        }
+
+        match &patch.quota {
+            PatchField::Unchanged => {}
+            PatchField::Clear => candidate.quota = None,
+            PatchField::Set(q) => candidate.quota = Some(q.clone()),
+        }
+
+        candidate
+            .validate()
+            .map_err(|err| PtydError::InvalidParams(err.to_string()))?;
+        if let Some(cost) = candidate.cost_usd {
+            if cost == 0.0 {
+                candidate.cost_usd = Some(0.0);
+            }
+        }
+        if candidate.ctx_pct.is_none() && !matches!(patch.ctx_pct, PatchField::Clear) {
+            candidate.ctx_pct = candidate.tokens.as_ref().and_then(TokenUsage::derived_ctx_pct);
+        }
+        candidate.updated_unix_ms = crate::db::now_unix_ms();
+
+        let immediate = patch.clear
+            || prev_status != candidate.status
+            || prev_attention_kind != candidate.attention_kind
+            || prev_attention_message != candidate.attention_message;
+
+        self.telemetry.insert(canonical_id.clone(), candidate.clone());
+        self.exited_telemetry_cleared.remove(&canonical_id);
+        self.ever_published_usage = true;
+        self.mark_telemetry_dirty(immediate, now);
+
+        Ok(SessionTelemetryOutcome {
+            session_id: canonical_id,
+            cleared: false,
+            telemetry: Some(candidate),
+        })
+    }
+
+    /// Drains non-blocking OSC 7501/7577/21337 telemetry updates and child-exit auto-clears.
+    pub fn drain_pty_telemetry(&mut self) -> bool {
+        self.drain_pty_telemetry_at(Instant::now())
+    }
+
+    /// Deterministic clock variant of [`Self::drain_pty_telemetry`].
+    pub fn drain_pty_telemetry_at(&mut self, now: Instant) -> bool {
+        let mut any_changed = false;
+        while let Ok(ev) = self.telemetry_rx.try_recv() {
+            if self.apply_pty_telemetry_event(ev, now) {
+                any_changed = true;
+            }
+        }
+
+        let newly_exited: Vec<String> = self
+            .live_ptys
+            .iter()
+            .filter(|(sid, pty)| {
+                !self.exited_telemetry_cleared.contains(sid.as_str()) && !pty.is_alive()
+            })
+            .map(|(sid, _)| sid.clone())
+            .collect();
+        for sid in newly_exited {
+            self.exited_telemetry_cleared.insert(sid.clone());
+            if self.telemetry.remove(&sid).is_some() {
+                self.ever_published_usage = true;
+                self.mark_telemetry_dirty(true, now);
+                any_changed = true;
+            }
+        }
+        any_changed
+    }
+
+    fn apply_pty_telemetry_event(&mut self, ev: PtyTelemetryEvent, now: Instant) -> bool {
+        let sid = ev.session_id;
+        match ev.update {
+            PtyTelemetryUpdate::ChildExited => {
+                self.exited_telemetry_cleared.insert(sid.clone());
+                if self.telemetry.remove(&sid).is_some() {
+                    self.ever_published_usage = true;
+                    self.mark_telemetry_dirty(true, now);
+                    return true;
+                }
+                false
+            }
+            PtyTelemetryUpdate::ProgramStatus(status) => {
+                if !self.live_ptys.contains_key(&sid) {
+                    return false;
+                }
+                self.apply_osc_program_status(&sid, status, now)
+            }
+            PtyTelemetryUpdate::SessionResume(resume) => {
+                if !self.live_ptys.contains_key(&sid) {
+                    return false;
+                }
+                self.apply_osc_session_resume(&sid, resume, now)
+            }
+            PtyTelemetryUpdate::CompactTelemetry(incoming) => {
+                if !self.live_ptys.contains_key(&sid) {
+                    return false;
+                }
+                self.apply_osc_compact_telemetry(&sid, *incoming, now)
+            }
+        }
+    }
+
+    fn apply_osc_program_status(
+        &mut self,
+        sid: &str,
+        status: OscProgramStatus,
+        now: Instant,
+    ) -> bool {
+        if status.is_clear() {
+            let Some(entry) = self.telemetry.get_mut(sid) else {
+                return false;
+            };
+            let had_status = entry.status.is_some()
+                || entry.attention_kind.is_some()
+                || entry.attention_message.is_some()
+                || entry.progress.is_some();
+            entry.status = None;
+            entry.attention_kind = None;
+            entry.attention_message = None;
+            entry.progress = None;
+            entry.updated_unix_ms = crate::db::now_unix_ms();
+            if is_telemetry_empty(entry) {
+                self.telemetry.remove(sid);
+            }
+            if had_status {
+                self.ever_published_usage = true;
+                self.mark_telemetry_dirty(true, now);
+            }
+            return had_status;
+        }
+
+        let entry = self
+            .telemetry
+            .entry(sid.to_owned())
+            .or_insert_with(|| SessionTelemetry {
+                source: TelemetrySource::Explicit,
+                ..SessionTelemetry::default()
+            });
+        entry.source = TelemetrySource::Explicit;
+        entry.status = Some(status.state);
+        entry.attention_kind = (status.state == OscProgramStatusState::Blocked
+            && status.kind != OscProgramStatusKind::None)
+            .then_some(status.kind);
+        if status.message.is_some() {
+            entry.attention_message = status.message;
+        } else if !matches!(
+            status.state,
+            OscProgramStatusState::Blocked | OscProgramStatusState::Error
+        ) {
+            entry.attention_message = None;
+        }
+        entry.progress = status.progress;
+        if let Some(app) = status.app {
+            entry.agent = Some(app);
+        }
+        entry.updated_unix_ms = crate::db::now_unix_ms();
+        self.ever_published_usage = true;
+        self.mark_telemetry_dirty(true, now);
+        true
+    }
+
+    fn apply_osc_session_resume(
+        &mut self,
+        sid: &str,
+        resume: OscSessionResume,
+        now: Instant,
+    ) -> bool {
+        if resume.clear {
+            let Some(entry) = self.telemetry.get_mut(sid) else {
+                return false;
+            };
+            let had_resume = entry.resume_id.take().is_some();
+            if is_telemetry_empty(entry) {
+                self.telemetry.remove(sid);
+            }
+            if had_resume {
+                self.ever_published_usage = true;
+                self.mark_telemetry_dirty(false, now);
+            }
+            return had_resume;
+        }
+
+        let entry = self
+            .telemetry
+            .entry(sid.to_owned())
+            .or_insert_with(|| SessionTelemetry {
+                source: TelemetrySource::Explicit,
+                ..SessionTelemetry::default()
+            });
+        entry.source = TelemetrySource::Explicit;
+        if let Some(tok) = resume.resume.or(resume.session_id) {
+            entry.resume_id = Some(tok);
+        }
+        if let Some(app) = resume.app {
+            if entry.agent.is_none() {
+                entry.agent = Some(app);
+            }
+        }
+        entry.updated_unix_ms = crate::db::now_unix_ms();
+        self.ever_published_usage = true;
+        self.mark_telemetry_dirty(false, now);
+        true
+    }
+
+    fn apply_osc_compact_telemetry(
+        &mut self,
+        sid: &str,
+        incoming: SessionTelemetry,
+        now: Instant,
+    ) -> bool {
+        let prev = self.telemetry.get(sid);
+        let prev_status = prev.and_then(|t| t.status);
+        let prev_kind = prev.and_then(|t| t.attention_kind);
+        let prev_msg = prev.and_then(|t| t.attention_message.clone());
+
+        let entry = self
+            .telemetry
+            .entry(sid.to_owned())
+            .or_insert_with(|| SessionTelemetry {
+                source: TelemetrySource::Explicit,
+                ..SessionTelemetry::default()
+            });
+        entry.source = TelemetrySource::Explicit;
+        if let Some(agent) = incoming.agent {
+            entry.agent = Some(agent);
+        }
+        if let Some(provider) = incoming.provider {
+            entry.provider = Some(provider);
+        }
+        if let Some(model) = incoming.model {
+            entry.model = Some(model);
+        }
+        if let Some(inc_tokens) = incoming.tokens {
+            let mut merged = entry.tokens.unwrap_or_default();
+            merge_token_usage(&mut merged, inc_tokens);
+            entry.tokens = (!merged.is_empty()).then_some(merged);
+        }
+        if let Some(pct) = incoming.ctx_pct {
+            entry.ctx_pct = Some(pct);
+        } else if let Some(derived) = entry.tokens.as_ref().and_then(TokenUsage::derived_ctx_pct) {
+            entry.ctx_pct = Some(derived);
+        }
+        if let Some(cost) = incoming.cost_usd {
+            entry.cost_usd = Some(cost);
+        }
+        if let Some(status) = incoming.status {
+            if status.is_clear() {
+                entry.status = None;
+                entry.attention_kind = None;
+                entry.attention_message = None;
+                entry.progress = None;
+            } else {
+                entry.status = Some(status);
+                if status != OscProgramStatusState::Blocked && incoming.attention_kind.is_none() {
+                    entry.attention_kind = None;
+                }
+                if !matches!(
+                    status,
+                    OscProgramStatusState::Blocked | OscProgramStatusState::Error
+                ) && incoming.attention_message.is_none()
+                {
+                    entry.attention_message = None;
+                }
+            }
+        }
+        if let Some(kind) = incoming.attention_kind {
+            entry.attention_kind = (kind != OscProgramStatusKind::None).then_some(kind);
+        }
+        if let Some(msg) = incoming.attention_message {
+            entry.attention_message = Some(msg);
+        }
+        if let Some(p) = incoming.progress {
+            entry.progress = Some(p);
+        }
+        if let Some(r) = incoming.resume_id {
+            entry.resume_id = Some(r);
+        }
+        if let Some(q) = incoming.quota {
+            entry.quota = Some(q);
+        }
+        entry.updated_unix_ms = if incoming.updated_unix_ms > 0 {
+            incoming.updated_unix_ms
+        } else {
+            crate::db::now_unix_ms()
+        };
+
+        let immediate = prev_status != entry.status
+            || prev_kind != entry.attention_kind
+            || prev_msg != entry.attention_message;
+        self.ever_published_usage = true;
+        self.mark_telemetry_dirty(immediate, now);
+        true
+    }
+
+    fn mark_telemetry_dirty(&mut self, immediate: bool, now: Instant) {
+        if immediate {
+            self.telemetry_immediate_pending = true;
+            self.telemetry_dirty_since = None;
+        } else if self.telemetry_dirty_since.is_none() {
+            self.telemetry_dirty_since = Some(now);
+        }
+    }
+
+    /// Returns `true` when telemetry `StateTable` projections should be published at `now`:
+    /// - immediately on status/attention/clear/exit changes,
+    /// - immediately on the leading edge of streaming updates (`>= 250ms` since last publish),
+    /// - coalesced (`<= 250ms`) during rapid streaming token/cost bursts.
+    pub fn take_due_telemetry_publish(&mut self, now: Instant) -> bool {
+        if self.telemetry_immediate_pending {
+            self.telemetry_immediate_pending = false;
+            self.telemetry_dirty_since = None;
+            self.telemetry_last_published_at = Some(now);
+            return true;
+        }
+        if self.telemetry_dirty_since.is_some()
+            && self.telemetry_last_published_at.is_none_or(|last| {
+                now.saturating_duration_since(last) >= TELEMETRY_PUBLISH_COALESCE
+            })
+        {
+            self.telemetry_dirty_since = None;
+            self.telemetry_last_published_at = Some(now);
+            return true;
+        }
+        false
+    }
+
+    /// Returns `true` if `ptyd.usage` should be included in `StateTable` publications.
+    #[must_use]
+    pub fn should_publish_usage(&self) -> bool {
+        self.ever_published_usage || !self.telemetry.is_empty()
     }
 
     /// Inline-renames a session in `ptyd.db`.
@@ -1839,6 +2497,11 @@ impl PtydService {
             pty.terminate();
         }
         self.spawn_configs.remove(sid);
+        self.exited_telemetry_cleared.remove(sid);
+        if self.telemetry.remove(sid).is_some() {
+            self.ever_published_usage = true;
+            self.mark_telemetry_dirty(true, Instant::now());
+        }
         self.dirty_sizes.remove(sid);
         if self.dirty_sizes.is_empty() {
             self.dirty_sizes_first_at = None;
@@ -2027,15 +2690,17 @@ impl PtydService {
             } else if let Ok(Some(saved)) = self.store.load_session_scrollback(&sid) {
                 cfg.initial_scrollback = saved;
             }
-            match LivePtySession::spawn_with_log_sink(
+            match LivePtySession::spawn_with_sinks(
                 sid.clone(),
                 &cfg,
                 Some(self.log_tx.clone()),
+                Some(self.telemetry_tx.clone()),
             ) {
                 Ok(live) => {
                     cfg.initial_scrollback.clear();
                     self.live_ptys.insert(sid.clone(), live);
                     self.spawn_configs.insert(sid.clone(), cfg);
+                    self.exited_telemetry_cleared.remove(&sid);
                     let _ = self.store.update_session_status(&sid, "running");
                     respawned = respawned.saturating_add(1);
                 }
@@ -2188,12 +2853,14 @@ impl PtydService {
             for sid in &stopped_live_ids {
                 if let Some(mut cfg) = self.spawn_configs.get(sid).cloned() {
                     cfg.initial_scrollback = preserved_scrollbacks.remove(sid).unwrap_or_default();
-                    if let Ok(recovered) = LivePtySession::spawn_with_log_sink(
+                    if let Ok(recovered) = LivePtySession::spawn_with_sinks(
                         sid.clone(),
                         &cfg,
                         Some(self.log_tx.clone()),
+                        Some(self.telemetry_tx.clone()),
                     ) {
                         self.live_ptys.insert(sid.clone(), recovered);
+                        self.exited_telemetry_cleared.remove(sid);
                         continue;
                     }
                 }
@@ -2244,10 +2911,11 @@ impl PtydService {
                 ));
                 apply_env_overrides(&mut next_cfg.env, &extra_env);
 
-                match LivePtySession::spawn_with_log_sink(
+                match LivePtySession::spawn_with_sinks(
                     sid.clone(),
                     &next_cfg,
                     Some(self.log_tx.clone()),
+                    Some(self.telemetry_tx.clone()),
                 ) {
                     Ok(live) => {
                         let resume = build_handoff_resume_prompt(handoff_path, &target_profile);
@@ -2255,6 +2923,7 @@ impl PtydService {
                         next_cfg.initial_scrollback.clear();
                         self.live_ptys.insert(sid.clone(), live);
                         self.spawn_configs.insert(sid.clone(), next_cfg);
+                        self.exited_telemetry_cleared.remove(sid);
                         let _ = self.store.update_session_status(sid, "running");
                         self.store
                             .update_session_auth_profile(sid, Some(&target_profile))?;
@@ -2427,6 +3096,11 @@ impl PtydService {
                 let deleted = self.close_session(&params.session_id)?;
                 to_map(&json!({ "session_id": params.session_id, "closed": deleted }))
             }
+            "session_telemetry" => {
+                let patch: SessionTelemetryPatch = parse_args(val, action)?;
+                let outcome = self.update_session_telemetry(patch)?;
+                to_map(&outcome)
+            }
             "folder_create" => {
                 let params: FolderCreateParams = parse_args(val, action)?;
                 let folder_id = match params.folder_id.as_deref().map(str::trim) {
@@ -2559,7 +3233,7 @@ impl PtydService {
     }
 
     /// Builds a strictly bounded (`<= 4_096` B) read-only `StateTable` projection plus
-    /// accurate [`SummaryState`] for `state.publish`.
+    /// accurate [`SummaryState`] for `state.publish` (`ptyd.overview`).
     pub fn build_state_projection(
         &mut self,
     ) -> Result<(SummaryState, Map<String, Value>), PtydError> {
@@ -2571,7 +3245,15 @@ impl PtydService {
         let has_disconnected_box = links
             .iter()
             .any(|b| matches!(b.link_state, LinkState::Disconnected | LinkState::Offline));
-        let summary_state = if has_disconnected_box {
+        let has_attention = sessions.iter().any(|s| {
+            s.telemetry.as_ref().is_some_and(|t| {
+                matches!(
+                    t.status,
+                    Some(OscProgramStatusState::Blocked | OscProgramStatusState::Error)
+                )
+            })
+        });
+        let summary_state = if has_disconnected_box || has_attention {
             SummaryState::Alert
         } else if active_live > 0 {
             SummaryState::Working
@@ -2606,8 +3288,20 @@ impl PtydService {
                     Value::String(s.agent_profile.clone()),
                 );
                 item.insert("agent_capabilities".to_owned(), json!(s.agent_capabilities));
+                if let Some(src) = s.telemetry_source {
+                    item.insert("telemetry_source".to_owned(), json!(src));
+                }
+                if let Some(agent) = s.telemetry.as_ref().and_then(|t| t.agent.as_deref()) {
+                    item.insert(
+                        "agent".to_owned(),
+                        Value::String(truncate_chars(agent, 32)),
+                    );
+                }
                 if let Some(ctx) = s.ctx_pct {
                     item.insert("ctx_pct".to_owned(), Value::from(ctx));
+                }
+                if let Some(kind) = s.telemetry.as_ref().and_then(|t| t.attention_kind) {
+                    item.insert("attention_kind".to_owned(), json!(kind));
                 }
                 Value::Object(item)
             })
@@ -2676,6 +3370,202 @@ impl PtydService {
             }
         }
     }
+
+    /// Builds a strictly bounded (`<= 4_096` B) per-session explicit telemetry projection
+    /// (`ptyd.telemetry`) prioritizing sessions needing attention and most recently updated.
+    pub fn build_telemetry_projection(
+        &mut self,
+    ) -> Result<(SummaryState, Map<String, Value>), PtydError> {
+        self.drain_pty_telemetry();
+        let total = self.telemetry.len();
+        let has_attention = self.telemetry.values().any(|t| {
+            matches!(
+                t.status,
+                Some(OscProgramStatusState::Blocked | OscProgramStatusState::Error)
+            )
+        });
+        let summary_state = if has_attention {
+            SummaryState::Alert
+        } else if total > 0 {
+            SummaryState::Working
+        } else {
+            SummaryState::Idle
+        };
+
+        let mut ordered: Vec<(String, SessionTelemetry)> = self
+            .telemetry
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        ordered.sort_by_key(|(sid, t)| {
+            let attention_rank = u8::from(!matches!(
+                t.status,
+                Some(OscProgramStatusState::Blocked | OscProgramStatusState::Error)
+            ));
+            (attention_rank, Reverse(t.updated_unix_ms), sid.clone())
+        });
+
+        let mut keep = ordered.len();
+        let mut truncated = false;
+        loop {
+            let mut sessions_map = Map::with_capacity(keep);
+            for (sid, t) in ordered.iter().take(keep) {
+                let key = truncate_chars(sid, 64);
+                if let Ok(val) = serde_json::to_value(t) {
+                    sessions_map.insert(key, val);
+                }
+            }
+            let candidate = to_map(&json!({
+                "service_id": SERVICE_ID,
+                "session_count": total,
+                "truncated": truncated,
+                "sessions": sessions_map,
+            }))?;
+            let encoded_len = serde_json::to_vec(&candidate).map_or(usize::MAX, |v| v.len());
+            if encoded_len <= MAX_STATE_PAYLOAD_BYTES {
+                return Ok((summary_state, candidate));
+            }
+            truncated = true;
+            if keep == 0 {
+                let minimal = to_map(&json!({
+                    "service_id": SERVICE_ID,
+                    "session_count": total,
+                    "truncated": true,
+                    "sessions": {}
+                }))?;
+                return Ok((summary_state, minimal));
+            }
+            keep = if keep > 4 { keep / 2 } else { keep - 1 };
+        }
+    }
+
+    /// Builds a strictly bounded (`<= 4_096` B) active/latest explicit usage summary (`ptyd.usage`)
+    /// automatically consumed by `owo-stats`.
+    pub fn build_usage_projection(
+        &mut self,
+    ) -> Result<(SummaryState, Map<String, Value>), PtydError> {
+        self.drain_pty_telemetry();
+        let selected = self
+            .telemetry
+            .iter()
+            .max_by(|(sid_a, a), (sid_b, b)| {
+                let key_a = (
+                    self.live_ptys
+                        .get(sid_a.as_str())
+                        .is_some_and(LivePtySession::is_alive),
+                    a.effective_ctx_pct().is_some() || a.quota.is_some(),
+                    a.updated_unix_ms,
+                    Reverse(sid_a.as_str()),
+                );
+                let key_b = (
+                    self.live_ptys
+                        .get(sid_b.as_str())
+                        .is_some_and(LivePtySession::is_alive),
+                    b.effective_ctx_pct().is_some() || b.quota.is_some(),
+                    b.updated_unix_ms,
+                    Reverse(sid_b.as_str()),
+                );
+                key_a.cmp(&key_b)
+            })
+            .map(|(sid, t)| (sid.clone(), t.clone()));
+
+        let mut payload = Map::new();
+        payload.insert("service_id".into(), Value::String(SERVICE_ID.to_owned()));
+        payload.insert(
+            "source".into(),
+            json!(TelemetrySource::Explicit),
+        );
+
+        let summary_state = match selected {
+            Some((sid, t)) => {
+                payload.insert("session_id".into(), Value::String(truncate_chars(&sid, 64)));
+                if let Some(ref agent) = t.agent {
+                    payload.insert("agent".into(), Value::String(truncate_chars(agent, 32)));
+                }
+                if let Some(ref provider) = t.provider {
+                    payload.insert(
+                        "provider".into(),
+                        Value::String(truncate_chars(provider, 32)),
+                    );
+                }
+                if let Some(ref model) = t.model {
+                    payload.insert("model".into(), Value::String(truncate_chars(model, 64)));
+                }
+                match t.effective_ctx_pct() {
+                    Some(ctx) => {
+                        payload.insert("ctx_pct".into(), Value::from(ctx));
+                    }
+                    None => {
+                        payload.insert("ctx_pct".into(), Value::Null);
+                    }
+                }
+                if let Some(ref quota) = t.quota {
+                    match quota.five_h_pct {
+                        Some(v) => {
+                            payload.insert("window_5h_pct".into(), Value::from(v));
+                        }
+                        None => {
+                            payload.insert("window_5h_pct".into(), Value::Null);
+                        }
+                    }
+                    match quota.seven_d_pct {
+                        Some(v) => {
+                            payload.insert("window_7d_pct".into(), Value::from(v));
+                        }
+                        None => {
+                            payload.insert("window_7d_pct".into(), Value::Null);
+                        }
+                    }
+                }
+                if let Some(cost) = t.cost_usd {
+                    payload.insert("cost_usd".into(), json!(cost));
+                }
+                if let Some(tokens) = t.tokens {
+                    if let Ok(tok_val) = serde_json::to_value(tokens) {
+                        payload.insert("tokens".into(), tok_val);
+                    }
+                }
+                if let Some(status) = t.status {
+                    payload.insert("status".into(), json!(status));
+                }
+                payload.insert("updated_unix_ms".into(), Value::from(t.updated_unix_ms));
+
+                if matches!(
+                    t.status,
+                    Some(OscProgramStatusState::Blocked | OscProgramStatusState::Error)
+                ) {
+                    SummaryState::Alert
+                } else {
+                    SummaryState::Working
+                }
+            }
+            None => {
+                payload.insert("clear".into(), Value::Bool(true));
+                payload.insert("session_id".into(), Value::Null);
+                payload.insert("ctx_pct".into(), Value::Null);
+                payload.insert("window_5h_pct".into(), Value::Null);
+                payload.insert("window_7d_pct".into(), Value::Null);
+                payload.insert(
+                    "updated_unix_ms".into(),
+                    Value::from(crate::db::now_unix_ms()),
+                );
+                SummaryState::Idle
+            }
+        };
+
+        let encoded_len = serde_json::to_vec(&payload).map_or(usize::MAX, |v| v.len());
+        if encoded_len > MAX_STATE_PAYLOAD_BYTES {
+            let mut minimal = Map::new();
+            minimal.insert("service_id".into(), Value::String(SERVICE_ID.to_owned()));
+            minimal.insert("source".into(), json!(TelemetrySource::Explicit));
+            if let Some(ctx) = payload.get("ctx_pct").cloned() {
+                minimal.insert("ctx_pct".into(), ctx);
+            }
+            return Ok((summary_state, minimal));
+        }
+
+        Ok((summary_state, payload))
+    }
 }
 
 impl Drop for PtydService {
@@ -2684,6 +3574,65 @@ impl Drop for PtydService {
             eprintln!("owo-ptyd: failed to flush dirty session sizes on drop: {err}");
         }
     }
+}
+
+fn apply_non_empty_patch_text(
+    field: &'static str,
+    patch: &PatchField<String>,
+    slot: &mut Option<String>,
+) -> Result<(), PtydError> {
+    match patch {
+        PatchField::Unchanged => Ok(()),
+        PatchField::Clear => {
+            *slot = None;
+            Ok(())
+        }
+        PatchField::Set(raw) => {
+            if raw.trim().is_empty() {
+                return Err(PtydError::InvalidParams(format!(
+                    "telemetry field `{field}` must not be empty"
+                )));
+            }
+            *slot = Some(raw.clone());
+            Ok(())
+        }
+    }
+}
+
+fn merge_token_usage(dst: &mut TokenUsage, inc: TokenUsage) {
+    if inc.input.is_some() {
+        dst.input = inc.input;
+    }
+    if inc.output.is_some() {
+        dst.output = inc.output;
+    }
+    if inc.cache_read.is_some() {
+        dst.cache_read = inc.cache_read;
+    }
+    if inc.cache_write.is_some() {
+        dst.cache_write = inc.cache_write;
+    }
+    if inc.context_used.is_some() {
+        dst.context_used = inc.context_used;
+    }
+    if inc.context_window.is_some() {
+        dst.context_window = inc.context_window;
+    }
+}
+
+fn is_telemetry_empty(t: &SessionTelemetry) -> bool {
+    t.agent.is_none()
+        && t.provider.is_none()
+        && t.model.is_none()
+        && t.ctx_pct.is_none()
+        && t.tokens.as_ref().is_none_or(TokenUsage::is_empty)
+        && t.cost_usd.is_none()
+        && t.status.is_none()
+        && t.attention_kind.is_none()
+        && t.attention_message.is_none()
+        && t.progress.is_none()
+        && t.resume_id.is_none()
+        && t.quota.is_none()
 }
 
 fn resolve_agent_profile(
@@ -3120,18 +4069,18 @@ fn connect_and_register(
     }
     let _ = client.call("service.register", reg_map)?;
 
-    // Publish initial immutable `StateTable` projection immediately upon registration / re-attach.
+    // Publish initial immutable `StateTable` projections immediately upon registration / re-attach.
     if let Ok(mut guard) = service.lock() {
         if let Ok((summary_state, payload)) = guard.build_state_projection() {
-            let mut state_params = Map::new();
-            state_params.insert("service_id".into(), Value::String(SERVICE_ID.to_owned()));
-            state_params.insert("key".into(), Value::String("overview".to_owned()));
-            state_params.insert(
-                "summary_state".into(),
-                serde_json::to_value(summary_state).unwrap_or(Value::String("idle".into())),
-            );
-            state_params.insert("payload".into(), Value::Object(payload));
-            let _ = client.call("state.publish", state_params);
+            publish_state_call(&mut client, STATE_KEY_OVERVIEW, summary_state, payload);
+        }
+        if let Ok((summary_state, payload)) = guard.build_telemetry_projection() {
+            publish_state_call(&mut client, STATE_KEY_TELEMETRY, summary_state, payload);
+        }
+        if guard.should_publish_usage() {
+            if let Ok((summary_state, payload)) = guard.build_usage_projection() {
+                publish_state_call(&mut client, STATE_KEY_USAGE, summary_state, payload);
+            }
         }
     }
 
@@ -3162,6 +4111,13 @@ fn serve_control_loop(
         if let Ok(mut guard) = service.lock() {
             if let Err(err) = guard.flush_dirty_sizes_if_due(Instant::now(), false) {
                 eprintln!("owo-ptyd: failed to flush aged dirty session sizes: {err}");
+            }
+            let now = Instant::now();
+            guard.drain_pty_telemetry_at(now);
+            let publish_due = guard.take_due_telemetry_publish(now);
+            drop(guard);
+            if publish_due {
+                publish_telemetry_bundle_notify(stream, service);
             }
         }
         match wait_ready(raw_fd, PollInterest::Readable, Duration::from_millis(20)) {
@@ -3278,9 +4234,19 @@ fn serve_control_loop(
                     }
                     Err(_) => return SessionExit::Disconnected,
                 }
+                let telemetry_due = service
+                    .lock()
+                    .ok()
+                    .is_some_and(|mut g| g.take_due_telemetry_publish(Instant::now()));
                 if let Some((topic, action_name)) = mutated_topic {
                     emit_domain_event_notify(stream, topic, &action_name);
-                    publish_state_notify(stream, service);
+                    if telemetry_due {
+                        publish_telemetry_bundle_notify(stream, service);
+                    } else {
+                        publish_state_notify(stream, service);
+                    }
+                } else if telemetry_due {
+                    publish_telemetry_bundle_notify(stream, service);
                 }
             }
             Envelope::Req { id, method, .. } => {
@@ -3474,17 +4440,32 @@ fn emit_domain_event_notify(stream: &mut UnixStream, topic: &str, action: &str) 
     );
 }
 
-fn publish_state_notify(stream: &mut UnixStream, service: &Arc<Mutex<PtydService>>) {
-    let (summary_state, payload) = match service.lock() {
-        Ok(mut guard) => match guard.build_state_projection() {
-            Ok(pair) => pair,
-            Err(_) => return,
-        },
-        Err(_) => return,
-    };
+fn publish_state_call(
+    client: &mut CtlClient<UnixStream>,
+    key: &str,
+    summary_state: SummaryState,
+    payload: Map<String, Value>,
+) {
+    let mut state_params = Map::new();
+    state_params.insert("service_id".into(), Value::String(SERVICE_ID.to_owned()));
+    state_params.insert("key".into(), Value::String(key.to_owned()));
+    state_params.insert(
+        "summary_state".into(),
+        serde_json::to_value(summary_state).unwrap_or(Value::String("idle".into())),
+    );
+    state_params.insert("payload".into(), Value::Object(payload));
+    let _ = client.call("state.publish", state_params);
+}
+
+fn write_state_publish_notify(
+    stream: &mut UnixStream,
+    key: &str,
+    summary_state: SummaryState,
+    payload: Map<String, Value>,
+) {
     let mut params = Map::new();
     params.insert("service_id".into(), Value::String(SERVICE_ID.to_owned()));
-    params.insert("key".into(), Value::String("overview".to_owned()));
+    params.insert("key".into(), Value::String(key.to_owned()));
     params.insert(
         "summary_state".into(),
         serde_json::to_value(summary_state).unwrap_or(Value::String("idle".into())),
@@ -3500,6 +4481,42 @@ fn publish_state_notify(stream: &mut UnixStream, service: &Arc<Mutex<PtydService
         },
         MAX_FRAME_BYTES,
     );
+}
+
+fn publish_state_notify(stream: &mut UnixStream, service: &Arc<Mutex<PtydService>>) {
+    let (summary_state, payload) = match service.lock() {
+        Ok(mut guard) => match guard.build_state_projection() {
+            Ok(pair) => pair,
+            Err(_) => return,
+        },
+        Err(_) => return,
+    };
+    write_state_publish_notify(stream, STATE_KEY_OVERVIEW, summary_state, payload);
+}
+
+fn publish_telemetry_bundle_notify(stream: &mut UnixStream, service: &Arc<Mutex<PtydService>>) {
+    let (overview, telemetry, usage) = match service.lock() {
+        Ok(mut guard) => {
+            let overview = guard.build_state_projection().ok();
+            let telemetry = guard.build_telemetry_projection().ok();
+            let usage = if guard.should_publish_usage() {
+                guard.build_usage_projection().ok()
+            } else {
+                None
+            };
+            (overview, telemetry, usage)
+        }
+        Err(_) => return,
+    };
+    if let Some((summary_state, payload)) = overview {
+        write_state_publish_notify(stream, STATE_KEY_OVERVIEW, summary_state, payload);
+    }
+    if let Some((summary_state, payload)) = telemetry {
+        write_state_publish_notify(stream, STATE_KEY_TELEMETRY, summary_state, payload);
+    }
+    if let Some((summary_state, payload)) = usage {
+        write_state_publish_notify(stream, STATE_KEY_USAGE, summary_state, payload);
+    }
 }
 
 fn parse_args<T: for<'de> Deserialize<'de>>(value: Value, action: &str) -> Result<T, PtydError> {

@@ -1006,6 +1006,129 @@ fn state_snapshot_clears_stale_ptyd_sessions_and_set_usage_updates_card_while_pa
 }
 
 #[test]
+fn ptyd_usage_updates_and_clears_stale_ctx_pct_across_null_clear_remove_and_snapshot() -> TestResult {
+    let mut engine = StatsEngine::new(StatsConfig::default());
+    let mk_delta = |service_id: &str,
+                    key: &str,
+                    removed: bool,
+                    summary_state: Option<SummaryState>,
+                    payload: Option<Value>,
+                    seq: u64|
+     -> Result<StateDeltaParams, serde_json::Error> {
+        let payload = match payload {
+            Some(v) => Some(serde_json::from_value(v)?),
+            None => None,
+        };
+        Ok(StateDeltaParams {
+            service_id: service_id.to_owned(),
+            key: key.to_owned(),
+            removed,
+            summary_state,
+            payload,
+            updated_at_unix_ms: 1_000 + seq,
+            host_id: None,
+            hub_epoch: Some(1),
+            seq: Some(seq),
+            origin_client_id: None,
+            origin_host: None,
+            hop_count: None,
+        })
+    };
+
+    // 1. `auth.quota` provides 5H quota; `ptyd.usage` provides explicit CTX%.
+    let auth_delta = mk_delta(
+        "auth",
+        "quota",
+        false,
+        Some(SummaryState::Working),
+        Some(json!({ "window_5h_pct": 31.0 })),
+        1,
+    )?;
+    assert!(engine.apply_state_delta(&auth_delta));
+
+    let ptyd_usage_set = mk_delta(
+        PTYD_SERVICE_ID,
+        owo_stats::STATE_KEY_PTYD_USAGE,
+        false,
+        Some(SummaryState::Working),
+        Some(json!({ "ctx_pct": 64, "window_7d_pct": 19 })),
+        2,
+    )?;
+    assert!(engine.apply_state_delta(&ptyd_usage_set));
+    let card1 = engine.build_state_publication()?;
+    assert_eq!(card1.payload.get("ctx_pct").and_then(Value::as_f64), Some(64.0));
+    assert_eq!(card1.payload.get("window_5h_pct").and_then(Value::as_f64), Some(31.0));
+    assert_eq!(card1.payload.get("window_7d_pct").and_then(Value::as_f64), Some(19.0));
+
+    // 2. Explicit `ctx_pct: null` clears stale `ctx_pct` without wiping `auth.quota` 5H.
+    let ptyd_usage_null = mk_delta(
+        PTYD_SERVICE_ID,
+        owo_stats::STATE_KEY_PTYD_USAGE,
+        false,
+        Some(SummaryState::Working),
+        Some(json!({ "ctx_pct": null })),
+        3,
+    )?;
+    assert!(engine.apply_state_delta(&ptyd_usage_null));
+    let card2 = engine.build_state_publication()?;
+    assert!(card2.payload.get("ctx_pct").is_none(), "ctx_pct must be cleared");
+    assert_eq!(
+        card2.payload.get("window_5h_pct").and_then(Value::as_f64),
+        Some(31.0),
+        "auth.quota 5H must remain intact"
+    );
+    assert!(
+        card2.payload.get("window_7d_pct").is_none(),
+        "ptyd-owned 7D must clear when omitted from ptyd.usage"
+    );
+
+    // 3. Re-populate via `ptyd.usage`, then clear via `clear: true`.
+    assert!(engine.apply_state_delta(&ptyd_usage_set));
+    let ptyd_usage_clear = mk_delta(
+        PTYD_SERVICE_ID,
+        owo_stats::STATE_KEY_PTYD_USAGE,
+        false,
+        Some(SummaryState::Idle),
+        Some(json!({ "clear": true })),
+        4,
+    )?;
+    assert!(engine.apply_state_delta(&ptyd_usage_clear));
+    let card3 = engine.build_state_publication()?;
+    assert!(card3.payload.get("ctx_pct").is_none());
+    assert_eq!(card3.payload.get("window_5h_pct").and_then(Value::as_f64), Some(31.0));
+
+    // 4. Re-populate via `ptyd.usage`, then clear via `delta.removed = true`.
+    assert!(engine.apply_state_delta(&ptyd_usage_set));
+    let ptyd_usage_removed = mk_delta(
+        PTYD_SERVICE_ID,
+        owo_stats::STATE_KEY_PTYD_USAGE,
+        true,
+        None,
+        None,
+        5,
+    )?;
+    assert!(engine.apply_state_delta(&ptyd_usage_removed));
+    let card4 = engine.build_state_publication()?;
+    assert!(card4.payload.get("ctx_pct").is_none());
+
+    // 5. Snapshot absence clears ptyd-owned `ctx_pct`, while manual `stats.set_usage` survives.
+    assert!(engine.apply_state_delta(&ptyd_usage_set));
+    assert!(engine.apply_state_snapshot(&[]));
+    assert!(engine.build_state_publication()?.payload.get("ctx_pct").is_none());
+
+    engine.set_usage(SetUsageParams {
+        ctx_pct: Some(52.0),
+        ..SetUsageParams::default()
+    });
+    assert!(!engine.apply_state_snapshot(&[]));
+    assert_eq!(
+        engine.build_state_publication()?.payload.get("ctx_pct").and_then(Value::as_f64),
+        Some(52.0)
+    );
+    Ok(())
+}
+
+#[test]
 fn daemon_handles_state_deltas_external_lease_recovery_hub_draining_and_clean_eof() -> TestResult {
     let tmp = temp_test_dir("wire")?;
     let sock_path = tmp.join("owod.sock");

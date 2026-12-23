@@ -53,7 +53,8 @@ pub use multibox::{
 };
 pub use pty::{
     LivePtySession, PtyError, PtyLogChunk, PtyLogDirection, PtyMetrics, PtySpawnConfig,
-    DEFAULT_PTY_LOG_QUEUE_CAPACITY, MAX_PTY_LOG_CHUNK_BYTES,
+    PtyTelemetryEvent, PtyTelemetryUpdate, DEFAULT_PTY_LOG_QUEUE_CAPACITY,
+    MAX_PTY_LOG_CHUNK_BYTES,
 };
 pub use ring::{
     count_logical_lines, redact_log_chunk, tail_lines_slice, ScrollbackRing,
@@ -61,7 +62,9 @@ pub use ring::{
 };
 pub use service::{
     build_ability_manifest, parse_workspace_uri, CreateSessionParams, MapWorkspaceResolver,
-    OwodAuthRotationHook, OwodWorkspaceResolver, PtydConfig, PtydDaemon, PtydError, PtydService,
-    SessionView, UnconfiguredWorkspaceResolver, WorkspaceResolver, WorkspaceUri,
-    MAX_RPC_SCROLLBACK_BYTES, PTY_STREAM_PURPOSE_PREFIX, SERVICE_ID,
+    OwodAuthRotationHook, OwodWorkspaceResolver, PatchField, PtydConfig, PtydDaemon, PtydError,
+    PtydService, SessionTelemetryOutcome, SessionTelemetryPatch, SessionView,
+    UnconfiguredWorkspaceResolver, WorkspaceResolver, WorkspaceUri, MAX_RPC_SCROLLBACK_BYTES,
+    PTY_STREAM_PURPOSE_PREFIX, SERVICE_ID, STATE_KEY_OVERVIEW, STATE_KEY_TELEMETRY,
+    STATE_KEY_USAGE, TELEMETRY_PUBLISH_COALESCE,
 };
