@@ -231,6 +231,7 @@ impl LiveApprovalService {
                         let _ = write_frame(&mut stream, &reply, MAX_FRAME_BYTES);
                     }
                     Ok(_) => {}
+                    Err(CtlError::Timeout(_)) => {}
                     Err(CtlError::Io { ref source, .. })
                         if matches!(
                             source.kind(),
@@ -317,7 +318,10 @@ fn invoke_gate(
             mcp.serve_stdio(Cursor::new(format!("{req}\n")), &mut out)?;
             let resp: Value = serde_json::from_slice(&out)?;
             let body = &resp["result"];
-            if body["isError"].as_bool().ok_or("missing isError")? {
+            if body["isError"]
+                .as_bool()
+                .ok_or_else(|| format!("missing isError in MCP response: {resp}"))?
+            {
                 let sc = &body["structuredContent"];
                 Ok(CallOutcome::RemoteErr {
                     code: sc["error_code"]

@@ -485,3 +485,121 @@ pub(super) fn launch() -> Result {
 pub(super) fn close() -> Result {
     replay(Scenario::Close)
 }
+
+fn exercise_agent(entry: Entry, root: &Path) -> Result<Value> {
+    let socket = root.join("owod.sock");
+    let data = root.join("ptyd");
+    fs::create_dir(&data)?;
+    let _server = HubServer::bind(&socket, MicrokernelHub::open(HubConfig::in_dir(root))?)?;
+    let mut daemon = PtydDaemon::start(
+        socket.clone(),
+        PtydService::open(PtydConfig::in_dir(&data))?,
+    )?;
+    until(|| Ok(daemon.is_connected()))?;
+
+    let result = (|| -> Result<Value> {
+        let mut observer = RpcClient::connect(&socket, LIMIT)?;
+        observer.call_raw(
+            "events.subscribe",
+            serde_json::from_value(json!({"topics":["ptyd.session.changed"]}))?,
+        )?;
+        let frontend = |verb: &str, args: Value| -> Result<Value> {
+            invoke_frontend(entry, &socket, "ptyd", verb, args)?
+                .ok_or_else(|| "missing frontend reply".into())
+        };
+
+        let pi = json!({
+            "schema_version": 1,
+            "id": "pi",
+            "name": "Pi Coding Agent",
+            "short_label": "Pi",
+            "monogram": "PI",
+            "command": "/bin/sh",
+            "args": ["-c", "echo PI_READY > marker; exec /bin/cat"],
+            "process_aliases": ["pi", "pi-coding-agent"],
+            "icon": "helper",
+            "show_in_picker": true
+        });
+        let upserted = frontend("agent", json!({"op": "upsert", "agent": pi}))?;
+        assert_eq!(upserted["agent"]["id"], json!("pi"), "{upserted}");
+        assert_eq!(upserted["agents"].as_array().map(Vec::len), Some(10));
+
+        let listed = frontend("agent", json!({"op": "list"}))?;
+        assert_eq!(listed["agents"].as_array().map(Vec::len), Some(10));
+        let got = frontend("agent", json!({"op": "get", "id": "pi"}))?;
+        assert_eq!(got["agent"]["monogram"], json!("PI"));
+
+        // Reserved ID override fails closed without mutating disk.
+        let rejected = frontend(
+            "agent",
+            json!({"op": "upsert", "agent": {"schema_version": 1, "id": "shell", "name": "Bad"}}),
+        )?;
+        assert!(
+            rejected
+                .as_str()
+                .is_some_and(|s| s.contains("reserved agent id")),
+            "{rejected}"
+        );
+
+        // Manifest-backed session_create sets agent_profile = "pi".
+        let created = frontend(
+            "session_create",
+            json!({"session_id": "pi-t5", "title": "Pi", "preset_id": "pi", "cwd": root}),
+        )?;
+        assert_eq!(created["agent_profile"], json!("pi"), "{created}");
+        until(|| {
+            Ok(fs::read_to_string(root.join("marker"))
+                .is_ok_and(|s| s.trim() == "PI_READY"))
+        })?;
+
+        let removed = frontend("agent", json!({"op": "remove", "id": "pi"}))?;
+        assert_eq!(removed["removed"], json!("pi"));
+        assert_eq!(removed["agents"].as_array().map(Vec::len), Some(9));
+        assert!(!data.join("agents/pi.json").exists());
+
+        thread::sleep(Duration::from_millis(100));
+        let counts = state(&mut observer)?;
+        let events = observer
+            .drain_notifications()
+            .iter()
+            .filter(|m| m.as_str() == "event.emit")
+            .count();
+        // 1 upsert + 1 session_create + 1 remove = 3 ptyd.session.changed events.
+        assert_eq!(events, 3);
+        Ok(json!({
+            "agent_profile": created["agent_profile"],
+            "state": counts,
+            "events": events,
+            "marker": fs::read_to_string(root.join("marker"))?,
+            "final_agent_count": removed["agents"].as_array().map(Vec::len),
+        }))
+    })();
+
+    daemon.stop();
+    result
+}
+
+pub(super) fn agent() -> Result {
+    let mut baseline = None;
+    for (entry, label) in [(Entry::Cli, "CLI"), (Entry::Mcp, "MCP")] {
+        let root = std::env::temp_dir().join(format!("t5-agent-{}-{label}", std::process::id()));
+        fs::DirBuilder::new().mode(0o700).create(&root)?;
+        let result = exercise_agent(entry, &root);
+        fs::remove_dir_all(&root)?;
+        let trace = result?;
+        println!("{}", json!({"action":"ptyd.agent","entry":label,"trace":trace}));
+        if let Some(expected) = &baseline {
+            assert_eq!(expected, &trace);
+        } else {
+            baseline = Some(trace.clone());
+        }
+        let mut duplicate = trace.clone();
+        duplicate["events"] = json!(99);
+        assert_ne!(Some(duplicate), baseline);
+    }
+    println!(
+        "{}",
+        json!({"action":"ptyd.agent","case":"upsert, list, get, reject reserved, manifest launch and remove","status":"verified"})
+    );
+    Ok(())
+}

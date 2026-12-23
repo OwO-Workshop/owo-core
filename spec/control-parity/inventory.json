@@ -111,8 +111,9 @@
       "service": "ptyd",
       "source": "core",
       "human": "OwO Mux single Cmd+N terminal, double Cmd+N picker, named tile creation, editing and launch, hold to close a session, folders and boxes",
-      "observable": "Preset catalog, session tree, scrollback, files and PTY writes",
+      "observable": "Agent manifest registry, preset catalog, session tree, scrollback, files and PTY writes",
       "actions": [
+        "ptyd.agent",
         "ptyd.artifact_list",
         "ptyd.artifact_open",
         "ptyd.artifact_pull",
