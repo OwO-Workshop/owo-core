@@ -250,6 +250,7 @@ impl HelperAgentPreference {
             Self::Force(HelperAgentKind::Agy) => HelperBrainSelection::Agy,
             Self::Force(HelperAgentKind::Claude) => HelperBrainSelection::Claude,
             Self::Force(HelperAgentKind::Codex) => HelperBrainSelection::Codex,
+            Self::Force(HelperAgentKind::Pi) => HelperBrainSelection::Auto,
             Self::Off => HelperBrainSelection::Off,
         }
     }
