@@ -5855,7 +5855,9 @@ enum PendingMuxReq {
     PtyPresetSync {
         is_edit: bool,
     },
-    PluginLaunch,
+    PluginLaunch {
+        service_id: String,
+    },
     ServiceStart {
         service_id: String,
     },
@@ -7446,7 +7448,9 @@ fn request_plugin_launch<W: io::Write>(
             max_frame_bytes,
             service_id,
             act,
-            PendingMuxReq::PluginLaunch,
+            PendingMuxReq::PluginLaunch {
+                service_id: service_id.to_owned(),
+            },
         )
     } else {
         let mut params = Map::new();
@@ -7458,7 +7462,9 @@ fn request_plugin_launch<W: io::Write>(
             max_frame_bytes,
             "service.start",
             params,
-            PendingMuxReq::PluginLaunch,
+            PendingMuxReq::PluginLaunch {
+                service_id: service_id.to_owned(),
+            },
         )
     }
 }
@@ -10600,7 +10606,7 @@ fn run_owod_mux_connected_session<T: MuxRenderTarget, C: Clock, B: AudioOutputBa
                             let _ = guard.apply_ptyd_boxes(&result);
                         }
                     }
-                    PendingMuxReq::PluginLaunch => {
+                    PendingMuxReq::PluginLaunch { .. } => {
                         if let Err(err) = send_req(
                             &mut stream,
                             &mut next_req_id,
@@ -11811,6 +11817,18 @@ fn run_owod_mux_connected_session<T: MuxRenderTarget, C: Clock, B: AudioOutputBa
                                 "owo-mux service.stop({service_id}) rejected ({}): {}",
                                 error.code, error.message
                             );
+                        }
+                    }
+                    PendingMuxReq::PluginLaunch { service_id } => {
+                        eprintln!(
+                            "owo-mux plugin launch({service_id}) rejected ({}): {}",
+                            error.code, error.message
+                        );
+                        if let Ok(mut guard) = runtime.lock() {
+                            guard
+                                .shell_mut()
+                                .push_helper_plugin_launch_error(&service_id, &error.message);
+                            guard.notify_host_wake();
                         }
                     }
                     PendingMuxReq::ServiceStart { service_id } => {

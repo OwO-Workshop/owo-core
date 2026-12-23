@@ -4,6 +4,70 @@ use std::ffi::OsStr;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+
+/// Safe workspace intent action returned by `owo-buddyd` `buddy.ask` and executed by `owo-mux`
+/// (single canonical wire type shared across crates so schemas cannot drift).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum WorkspaceAction {
+    SetBiome { biome: String },
+    SetMode { mode: String },
+    SelectBuddy { buddy_id: String },
+    Care { action: String },
+    OpenSettings,
+    ShowTickets,
+    ShowArtifacts,
+    NewSession,
+    LaunchComponent { service_id: String },
+    UpsertTile {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        command: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        args: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        setup_commands: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        icon: Option<String>,
+        #[serde(default)]
+        set_as_default: bool,
+    },
+    SetDefaultTile { tile_id: String },
+}
+
+/// Returns `true` when `raw_query` (e.g. `"owo-speak"`, `"owo speak"`, `"speak"`, `"OwO Speak"`)
+/// matches a discovered component's `service_id` or `display_name` case-insensitively.
+#[must_use]
+pub fn matches_component_query(raw_query: &str, service_id: &str, display_name: &str) -> bool {
+    let query = raw_query.trim().to_ascii_lowercase();
+    if query.is_empty() {
+        return false;
+    }
+    let stripped = query
+        .strip_prefix("owo-")
+        .or_else(|| query.strip_prefix("owo "))
+        .unwrap_or(&query)
+        .trim();
+    let sid = service_id.trim().to_ascii_lowercase();
+    if sid.is_empty() {
+        return false;
+    }
+    if query == sid || stripped == sid {
+        return true;
+    }
+    let dname = display_name.trim().to_ascii_lowercase();
+    if dname.is_empty() {
+        return false;
+    }
+    let dname_slug = dname.replace(' ', "-");
+    query == dname
+        || query == dname_slug
+        || (!stripped.is_empty() && (stripped == dname || stripped == dname_slug))
+}
 /// Queued non-blocking natural-language prompt from Master OwO Helper (`OwO-Workshop/owo-core-v2#189`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HelperAgentRequest {
@@ -101,7 +165,7 @@ impl HelperAgentKind {
 #[must_use]
 pub fn format_helper_agent_prompt(req: &HelperAgentRequest) -> String {
     format!(
-        "[OwO Helper Context]\n{}\nReply concisely in plain text for the Master OwO Helper transcript. You may run `owo` CLI commands (`owo status`, `owo config set <key> <value>`, `owo ptyd session_list`, `owo ptyd session_rename`, `owo ptyd session_close`, `owo ptyd session_scrollback --strip-ansi true`, `owo ptyd session_create`, `owo ptyd session_move`, `owo ptyd folder_create`, `owo ptyd folder_rename`, `owo ptyd folder_delete`, `owo ptyd folder_list`, `owo auth list`, `owo print ...`) or `owo_print_*` MCP tools to inspect or update OwO state when requested.\n\n[User Request]\n{}",
+        "[OwO Helper Context]\n{}\nReply concisely in plain text for the Master OwO Helper transcript. You may run `owo` CLI commands (`owo status`, `owo service list`, `owo service start <service_id>`, `owo config set <key>=<value>`, `owo config set mux.default_session_preset=<id>`, `owo ptyd preset --json '{{\"op\":\"list\"|\"upsert\"|\"remove\",...}}'` with `id`, `name`, `command`, `args`, `setup_commands`, `icon` in `terminal|helper|buddy|folder|files|ticket|gear|hardware|macros|plug`, `owo ptyd session_list`, `owo ptyd session_rename`, `owo ptyd session_close`, `owo ptyd session_scrollback --strip-ansi true`, `owo ptyd session_create`, `owo ptyd session_move`, `owo ptyd folder_create`, `owo ptyd folder_rename`, `owo ptyd folder_delete`, `owo ptyd folder_list`, `owo auth list`, `owo print ...`) or equivalent MCP tools (`owo_service_list`, `owo_service_start`, `owo_ptyd_preset`, `owo_config_set`, `owo_print_*`) to inspect or update OwO state when requested.\n\n[User Request]\n{}",
         req.workspace_summary, req.prompt
     )
 }
@@ -242,5 +306,25 @@ mod tests {
         );
         assert_eq!(prog, "pi");
         assert_eq!(argv, vec!["--mode", "rpc", "--no-session"]);
+    }
+
+    #[test]
+    fn format_helper_agent_prompt_documents_service_launch_and_tile_crud() {
+        let req = HelperAgentRequest {
+            request_id: 1,
+            prompt: "launch owo-speak and create a default Deploy tile".to_owned(),
+            cwd: PathBuf::from("/tmp"),
+            workspace_summary: "mode=fun components=speak(stopped) tiles=deploy".to_owned(),
+        };
+        let prompt = format_helper_agent_prompt(&req);
+        assert!(prompt.contains("owo service list"));
+        assert!(prompt.contains("owo service start <service_id>"));
+        assert!(prompt.contains("owo ptyd preset"));
+        assert!(prompt.contains("setup_commands"));
+        assert!(prompt.contains("icon"));
+        assert!(prompt.contains("mux.default_session_preset=<id>"));
+        assert!(prompt.contains("owo_service_start"));
+        assert!(prompt.contains("owo_ptyd_preset"));
+        assert!(prompt.contains("components=speak(stopped)"));
     }
 }

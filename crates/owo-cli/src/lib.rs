@@ -88,6 +88,10 @@ pub enum Route {
         args: Vec<String>,
     },
     ControlRead { action: String, args: Vec<String> },
+    Service {
+        action: String,
+        args: Vec<String>,
+    },
     Config {
         action: String,
         args: Vec<String>,
@@ -125,6 +129,14 @@ pub fn parse_route(args: &[&str]) -> Route {
         ["--version" | "-V" | "version"] => Route::Version,
         [flag @ ("--discover" | "--state"), rest @ ..] => Route::ControlRead {
             action: flag.trim_start_matches("--").to_owned(),
+            args: rest.iter().map(|s| (*s).to_owned()).collect(),
+        },
+        ["service"] => Route::Service {
+            action: String::new(),
+            args: Vec::new(),
+        },
+        ["service", action, rest @ ..] => Route::Service {
+            action: (*action).to_owned(),
             args: rest.iter().map(|s| (*s).to_owned()).collect(),
         },
         ["config"] => Route::Config {
@@ -258,6 +270,7 @@ pub fn run_cli_with_io<R: BufRead, W: Write>(
         Route::ControlRead { action, args } => {
             control::execute(&mut RpcClient::connect_default()?, &action, &args, &mut stdout)
         }
+        Route::Service { action, args } => run_service_cmd(&action, &args, &mut stdout),
         Route::Config { action, args } => run_config_cmd(&action, &args, &mut stdout),
         Route::Capture { target, args } => run_capture_cmd(&target, &args, &mut stdout),
         Route::Log { action, args } => run_log_cmd(&action, &args, &mut stdout),
@@ -289,6 +302,8 @@ Usage:
   owo --discover [service_id]    List live actions and owner-declared schemas
   owo --state <service_id> [key] Read published state with timestamps
   owo --version                         Show CLI and owo-ctl protocol version
+  owo service list [--running-only]     List installed components via owod service.component.list
+  owo service start <service_id>        Launch an installed component via owod service.start
   owo <service> <action> [--approval-token <apr_id>] [args...]
                                         Discover and invoke a service action via owod.sock
   owo config get [key]                  Read current config or a single key via owod.sock
@@ -947,6 +962,82 @@ fn run_config_cmd<W: Write>(action: &str, args: &[String], stdout: &mut W) -> Re
     let cmd = parse_config_cmd(action, args)?;
     let mut rpc = RpcClient::connect_default()?;
     execute_parsed_config_cmd(&mut rpc, cmd, stdout)
+}
+
+enum ParsedServiceCmd {
+    List { include_stopped: bool },
+    Start { service_id: String },
+}
+
+fn parse_service_cmd(action: &str, args: &[String]) -> Result<ParsedServiceCmd, RpcError> {
+    let borrowed: Vec<&str> = args.iter().map(String::as_str).collect();
+    match (action, borrowed.as_slice()) {
+        ("list", []) => Ok(ParsedServiceCmd::List {
+            include_stopped: true,
+        }),
+        ("list", ["--running-only"]) => Ok(ParsedServiceCmd::List {
+            include_stopped: false,
+        }),
+        ("list", _) => Err(RpcError::InvalidArgument(
+            "usage: owo service list [--running-only]".to_owned(),
+        )),
+        ("start", [service_id]) if !service_id.starts_with('-') => {
+            if !is_valid_service_id(service_id) {
+                return Err(RpcError::InvalidArgument(format!(
+                    "invalid service_id '{service_id}' (expected lowercase letters, digits, or '-')"
+                )));
+            }
+            Ok(ParsedServiceCmd::Start {
+                service_id: (*service_id).to_owned(),
+            })
+        }
+        ("start", _) => Err(RpcError::InvalidArgument(
+            "usage: owo service start <service_id>".to_owned(),
+        )),
+        ("", _) => Err(RpcError::InvalidArgument(
+            "usage: owo service <list [--running-only] | start <service_id>>".to_owned(),
+        )),
+        (other, _) => Err(RpcError::InvalidArgument(format!(
+            "unknown service subcommand '{other}' (expected list or start)"
+        ))),
+    }
+}
+
+fn execute_parsed_service_cmd<S: Read + Write, W: Write>(
+    rpc: &mut RpcClient<S>,
+    cmd: ParsedServiceCmd,
+    stdout: &mut W,
+) -> Result<(), RpcError> {
+    let val = match cmd {
+        ParsedServiceCmd::List { include_stopped } => {
+            let list = rpc.service_component_list(include_stopped)?;
+            serde_json::to_value(&list)
+                .map_err(|err| RpcError::Protocol(format!("serialize service list: {err}")))?
+        }
+        ParsedServiceCmd::Start { service_id } => Value::Object(rpc.service_start(&service_id)?),
+    };
+    write_pretty_json(stdout, &val)
+}
+
+/// Executes `owo service <list|start>` against an already-connected `owod.sock` [`RpcClient`].
+pub fn execute_service_cmd<S: Read + Write, W: Write>(
+    rpc: &mut RpcClient<S>,
+    action: &str,
+    args: &[String],
+    stdout: &mut W,
+) -> Result<(), RpcError> {
+    let cmd = parse_service_cmd(action, args)?;
+    execute_parsed_service_cmd(rpc, cmd, stdout)
+}
+
+fn run_service_cmd<W: Write>(
+    action: &str,
+    args: &[String],
+    stdout: &mut W,
+) -> Result<(), RpcError> {
+    let cmd = parse_service_cmd(action, args)?;
+    let mut rpc = RpcClient::connect_default()?;
+    execute_parsed_service_cmd(&mut rpc, cmd, stdout)
 }
 
 fn run_capture_cmd<W: Write>(

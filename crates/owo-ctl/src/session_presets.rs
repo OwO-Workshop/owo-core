@@ -169,7 +169,22 @@ pub fn is_valid_preset_icon(icon: &str) -> bool {
     PRESET_ICON_SLUGS.contains(&icon)
 }
 
-fn contains_disallowed_control_chars(raw: &str) -> bool {
+/// Returns `true` if `id` is a valid custom preset slug (lowercase ASCII `[a-z0-9_-]`,
+/// `1..=MAX_PRESET_ID_LEN`, and not colliding with `"default"` or built-in preset IDs).
+#[must_use]
+pub fn is_valid_custom_preset_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= MAX_PRESET_ID_LEN
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_'))
+        && !is_builtin_preset_id(id)
+        && id != "default"
+}
+
+/// Returns `true` if `raw` contains disallowed control characters (NUL, CR, LF, or non-tab controls).
+#[must_use]
+pub fn contains_disallowed_control_chars(raw: &str) -> bool {
     raw.chars()
         .any(|c| c == '\0' || c == '\n' || c == '\r' || (c.is_control() && c != '\t'))
 }

@@ -360,7 +360,7 @@ pub fn build_ability_manifest() -> AbilityManifest {
             ),
             cmd(
                 "ask",
-                "Ask the active buddy a question or workspace intent; returns reply, pose, quip, and optional action.",
+                "Ask the active buddy a question or workspace intent (biomes, apps, tiles); returns reply, pose, quip, and optional action.",
                 RiskTier::ReadOnly,
                 false,
             ),
