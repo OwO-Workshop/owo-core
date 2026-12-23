@@ -39,6 +39,28 @@ pub const CAMERA_OFFLINE_PLACEHOLDER: &str = "Camera offline — waiting for owo
 /// Canonical left-rail session ID prefix for `SessionKind::Print` tiles.
 pub const PRINT_SESSION_ID_PREFIX: &str = "print:";
 
+/// Resolves a printer `device_id` from a `print.*` `StateTable` key and optional JSON payload.
+///
+/// Priority:
+/// 1. Explicit non-empty `device_id` or `id` field in `payload`.
+/// 2. Key suffix after `print.status.` or `print.<device_id>` (excluding bare `print` / `print.status`).
+#[must_use]
+pub fn extract_print_device_id(key: &str, payload: Option<&Map<String, Value>>) -> Option<String> {
+    if let Some(id) = payload
+        .and_then(|p| p.get("device_id").or_else(|| p.get("id")))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(id.to_owned());
+    }
+    key.strip_prefix("print.status.")
+        .or_else(|| key.strip_prefix("print.").filter(|s| *s != "status"))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+}
+
 /// Single AMS filament slot projected from `print.*` state.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PrintAmsSlot {
@@ -704,6 +726,38 @@ mod tests {
             view.helper_summary(),
             "print_device=Bambu X1C (printing) ams=[1:PLA(#FF5500),2:PETG(#00AAFF)] active_job=benchy.3mf"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn extract_print_device_id_resolves_payload_and_key_variants() -> Result<(), &'static str> {
+        let with_id = json!({ "device_id": "h2c-desk" });
+        let with_id_obj = with_id.as_object().ok_or("object")?;
+        let blank_id = json!({ "device_id": "   " });
+        let blank_obj = blank_id.as_object().ok_or("object")?;
+
+        assert_eq!(
+            extract_print_device_id("print.x1c-lab", None).as_deref(),
+            Some("x1c-lab")
+        );
+        assert_eq!(
+            extract_print_device_id("print.x1c-lab", Some(with_id_obj)).as_deref(),
+            Some("h2c-desk")
+        );
+        assert_eq!(
+            extract_print_device_id("print.status", Some(with_id_obj)).as_deref(),
+            Some("h2c-desk")
+        );
+        assert_eq!(
+            extract_print_device_id("print.status.a1-mini", None).as_deref(),
+            Some("a1-mini")
+        );
+        assert_eq!(
+            extract_print_device_id("print.x1c-lab", Some(blank_obj)).as_deref(),
+            Some("x1c-lab")
+        );
+        assert_eq!(extract_print_device_id("print.status", None), None);
+        assert_eq!(extract_print_device_id("print", None), None);
         Ok(())
     }
 
