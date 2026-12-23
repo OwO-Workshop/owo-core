@@ -5257,12 +5257,15 @@ impl BoringShell {
         self.session_picker_idx
     }
 
-    /// Returns the active printer `device_id` when a `print:<device_id>` tile is focused.
+    /// Returns the active printer `device_id` when a `SessionKind::Print` tile is focused.
     #[must_use]
     pub fn active_print_device_id(&self) -> Option<&str> {
         self.left_rail
-            .active_session_id()
-            .strip_prefix(crate::print_view::PRINT_SESSION_ID_PREFIX)
+            .active_session()
+            .filter(|s| s.kind == SessionKind::Print)
+            .and_then(|s| {
+                s.id.strip_prefix(crate::print_view::PRINT_SESSION_ID_PREFIX)
+            })
             .filter(|id| !id.is_empty())
     }
 

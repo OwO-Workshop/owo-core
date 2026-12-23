@@ -401,6 +401,7 @@ impl PrintShmReceiver {
 
     pub fn detach(&mut self) {
         self.region = None;
+        self.scratch = Vec::new();
         self.last_seq = 0;
     }
 
@@ -410,7 +411,7 @@ impl PrintShmReceiver {
     }
 
     /// Polls the attached `ShmRegion` seqlock, distinguishing idle/unchanged frames from
-    /// newly committed malformed `OWOR` payloads so callers can fail closed with backoff.
+    /// newly committed malformed `OWOR` payloads (or corrupt SHM headers) so callers fail closed.
     pub fn poll_frame_status(&mut self) -> PrintShmPoll {
         let Some(region) = self.region.as_ref() else {
             return PrintShmPoll::Unchanged;
@@ -419,8 +420,10 @@ impl PrintShmReceiver {
         if current_seq == 0 || (current_seq & 1) != 0 || current_seq == self.last_seq {
             return PrintShmPoll::Unchanged;
         }
-        let Ok((seq, _flags)) = region.read_slot(&mut self.scratch, 64) else {
-            return PrintShmPoll::Unchanged;
+        let (seq, _flags) = match region.read_slot(&mut self.scratch, 64) {
+            Ok(res) => res,
+            Err(CtlError::Timeout(_)) => return PrintShmPoll::Unchanged,
+            Err(_) => return PrintShmPoll::Malformed,
         };
         if seq == 0 || seq == self.last_seq {
             return PrintShmPoll::Unchanged;
@@ -884,19 +887,28 @@ mod tests {
     #[test]
     fn print_shm_receiver_poll_frame_status_distinguishes_unchanged_valid_and_malformed(
     ) -> Result<(), Box<dyn std::error::Error>> {
+        use std::io::{Seek as _, SeekFrom, Write as _};
         use std::os::unix::fs::PermissionsExt as _;
-        let dir = std::env::temp_dir().join(format!(
-            "owo-mux-print-shm-unit-{}",
-            std::process::id()
-        ));
+
+        struct DirGuard(std::path::PathBuf);
+        impl Drop for DirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .subsec_nanos();
+        let dir = std::env::temp_dir().join(format!("o458u-{}-{nanos}", std::process::id()));
         std::fs::create_dir_all(&dir)?;
+        let _guard = DirGuard(dir.clone());
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
         let (writer, fd) = ShmRegion::create_unlinked(&dir, 4_096)?;
 
         let mut rx = PrintShmReceiver::new();
         assert_eq!(rx.poll_frame_status(), PrintShmPoll::Unchanged);
         rx.attach_shm_fd(&fd)?;
-        drop(fd);
         assert!(rx.is_attached());
         assert_eq!(rx.poll_frame_status(), PrintShmPoll::Unchanged);
 
@@ -920,10 +932,20 @@ mod tests {
         writer.write_slot(b"BAD!corrupt_payload", 0)?;
         assert_eq!(rx.poll_frame_status(), PrintShmPoll::Malformed);
 
+        // Corrupt SHM seqlock header (`payload_len > capacity`) must also fail closed as Malformed.
+        let mut raw_file = std::fs::File::from(fd);
+        raw_file.seek(SeekFrom::Start(0))?;
+        let mut bad_hdr = [0u8; 16];
+        bad_hdr[0..8].copy_from_slice(&100u64.to_le_bytes()); // even seq != last_seq
+        bad_hdr[8..12].copy_from_slice(&999_999u32.to_le_bytes()); // payload_len > 4096
+        raw_file.write_all(&bad_hdr)?;
+        drop(raw_file);
+        assert_eq!(rx.poll_frame_status(), PrintShmPoll::Malformed);
+
         rx.detach();
         assert!(!rx.is_attached());
+        assert_eq!(rx.scratch.capacity(), 0);
         assert_eq!(rx.poll_frame_status(), PrintShmPoll::Unchanged);
-        let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }
 }
