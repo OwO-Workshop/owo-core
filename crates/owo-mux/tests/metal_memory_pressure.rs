@@ -205,6 +205,71 @@ fn budgets_drawable_count_and_shared_single_renderer_meet_charter_ceiling() -> T
             stats.frame_buffer_allocations,
             FRAME_BUFFER_RING_LEN
         );
+        drop(guard);
+
+        // Background mux.capture while window is occluded must preserve Volatile state and drop offscreen_texture.
+        shared
+            .lock()
+            .map_err(|_| "shared renderer mutex poisoned")?
+            .mark_resources_volatile();
+        let occluded_frame = capture_target.render_frame(&scene)?;
+        assert_eq!(
+            occluded_frame.rgba_pixels, frame.rgba_pixels,
+            "occluded SharedMetalRenderTarget capture must match baseline pixels"
+        );
+        let guard = shared
+            .lock()
+            .map_err(|_| "shared renderer mutex poisoned")?;
+        assert!(
+            guard.is_resources_volatile(),
+            "SharedMetalRenderTarget must re-mark textures Volatile after occluded capture"
+        );
+        assert!(
+            !guard.has_offscreen_texture(),
+            "offscreen_texture must be dropped after occluded capture"
+        );
+        drop(guard);
+
+        // Large Kitty/biome sprite (1920x1200 RGBA8 = 8.79 MiB, <= 16 MiB pack max) must still fit
+        // within the 20 MiB dedicated budget under the 32 MiB total GPU cap.
+        let mut large_scene = RenderScene::new(
+            256,
+            160,
+            1.0,
+            ColorRgba::rgb(0, 0, 0),
+            "clean-studio",
+            DisplayMode::Boring,
+        );
+        large_scene.push_sprite(
+            SceneSprite::new(
+                "large_kitty_1920x1200",
+                Rect::new(0.0, 0.0, 256.0, 160.0),
+                1920,
+                1200,
+                Arc::new(make_checker_rgba(1920, 1200, 77)),
+            )
+            .with_z_layer(Z_PANEL + 2),
+        );
+        let large_frame = capture_target.render_frame(&large_scene)?;
+        let non_black = large_frame
+            .rgba_pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|px| px[0] > 0 || px[1] > 0 || px[2] > 0)
+            .count();
+        assert!(
+            non_black > 10_000,
+            "1920x1200 (8.79 MiB) dedicated sprite must render non-blank under 32 MiB GPU cap (non_black={non_black})"
+        );
+        let guard = shared
+            .lock()
+            .map_err(|_| "shared renderer mutex poisoned")?;
+        assert!(
+            guard.stats().total_gpu_atlas_bytes <= MAX_GPU_ATLAS_BUDGET_BYTES,
+            "GPU residency {} exceeded 32 MiB cap after 1920x1200 sprite",
+            guard.stats().total_gpu_atlas_bytes
+        );
     }
 
     Ok(())

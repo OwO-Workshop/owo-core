@@ -532,20 +532,13 @@ mod macos_window {
         if let Some(slot) = ACTIVE_MUX_UI.get() {
             if let Ok(mut guard) = slot.lock() {
                 if let Some(ref mut ui) = *guard {
-                    let is_occluded = if let Ok(rt) = ui.runtime.lock() {
+                    if let Ok(rt) = ui.runtime.lock() {
                         let _ = rt.shell().buddy_catalog().purge_decoded_frames();
                         let _ = rt.bridge().purge_atlas();
-                        rt.pacer().is_occluded()
-                    } else {
-                        false
-                    };
-                    ui.surface.purge_gpu_caches();
-                    if !is_occluded {
-                        ui.sched.dirty = true;
-                        if let Ok(rt) = ui.runtime.lock() {
-                            ui.sched.wake_for_dirty(&rt, false);
-                        }
                     }
+                    // Keep purged atlases `Empty` until the next organic frame; the last
+                    // presented drawable stays composited by WindowServer without re-faulting.
+                    ui.surface.purge_gpu_caches();
                 }
             }
         }
@@ -989,9 +982,7 @@ mod macos_window {
 
         fn mark_gpu_resources_volatile(&mut self) {
             if let Ok(mut renderer) = self.renderer.lock() {
-                if !renderer.is_resources_volatile() {
-                    renderer.mark_resources_volatile();
-                }
+                renderer.mark_resources_volatile();
             }
         }
 
@@ -4420,6 +4411,7 @@ mod macos_window {
                         rt.on_display_slept();
                         ui.sched.wake_for_dirty(&rt, false);
                     }
+                    ui.surface.mark_gpu_resources_volatile();
                 }
             }
         }
@@ -4456,6 +4448,7 @@ mod macos_window {
                         rt.on_screen_locked();
                         ui.sched.wake_for_dirty(&rt, false);
                     }
+                    ui.surface.mark_gpu_resources_volatile();
                 }
             }
         }

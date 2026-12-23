@@ -535,6 +535,16 @@ impl HabitatBridgeState {
         }
     }
 
+    fn reload_atlas(&mut self) -> Result<AtlasSpriteSheet, SlotCanvasError> {
+        self.atlas_purged = false;
+        load_habitat_atlas(
+            &mut self.canvas,
+            self.owo_home.as_deref(),
+            &self.active_buddy_id,
+            self.pack_rev,
+        )
+    }
+
     fn seed_ambient_descriptor(&mut self, minigame_active: bool) -> Result<(), SlotCanvasError> {
         self.ambient_frame_seq = self.ambient_frame_seq.saturating_add(1);
         let marker_color = match (minigame_active, self.active_pose.as_str()) {
@@ -717,13 +727,9 @@ impl WiredHabitatSlotBridge {
     pub fn set_owo_home(&self, root: PathBuf) {
         if let Ok(mut guard) = self.inner.lock() {
             guard.owo_home = Some(root);
-            let rev = guard.pack_rev;
-            let bid = guard.active_buddy_id.clone();
-            let home = guard.owo_home.clone();
-            if load_habitat_atlas(&mut guard.canvas, home.as_deref(), &bid, rev).is_err() {
+            if guard.reload_atlas().is_err() {
                 guard.canvas.atlas_mut().clear();
             }
-            guard.atlas_purged = false;
         }
     }
 
@@ -818,11 +824,7 @@ impl WiredHabitatSlotBridge {
             }
         }
         if buddy_changed {
-            let rev = guard.pack_rev;
-            let bid = guard.active_buddy_id.clone();
-            let home = guard.owo_home.clone();
-            let _ = load_habitat_atlas(&mut guard.canvas, home.as_deref(), &bid, rev);
-            guard.atlas_purged = false;
+            let _ = guard.reload_atlas();
         }
         if let Some(biome) = payload.get("display_biome").and_then(Value::as_str) {
             guard.active_biome = biome.to_owned();
@@ -897,13 +899,7 @@ impl MuxSlotBridge for WiredHabitatSlotBridge {
             return guard.canvas.sync_frame(now_ms, DisplayMode::Boring);
         }
         if guard.atlas_purged {
-            guard.atlas_purged = false;
-            if guard.owo_home.is_some() {
-                let rev = guard.pack_rev;
-                let bid = guard.active_buddy_id.clone();
-                let home = guard.owo_home.clone();
-                let _ = load_habitat_atlas(&mut guard.canvas, home.as_deref(), &bid, rev);
-            }
+            let _ = guard.reload_atlas();
         }
         guard
             .poll_attached_shm()
@@ -917,10 +913,7 @@ impl MuxSlotBridge for WiredHabitatSlotBridge {
                 guard.pack_rev = pack_rev;
             }
             guard.canvas.on_pack_rev(pack_rev);
-            let bid = guard.active_buddy_id.clone();
-            let home = guard.owo_home.clone();
-            let _ = load_habitat_atlas(&mut guard.canvas, home.as_deref(), &bid, pack_rev);
-            guard.atlas_purged = false;
+            let _ = guard.reload_atlas();
         }
     }
 }

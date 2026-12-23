@@ -1,4 +1,4 @@
-//! Bounded `64 MiB` LRU GPU/sprite atlas cache keyed by asset hash/slug and synchronized
+//! Bounded `16 MiB` LRU CPU sprite atlas cache keyed by asset hash/slug and synchronized
 //! monotonically on `pack_rev` updates from `owo-buddyd`
 //! (`OwO-Workshop/owo-core-v2#11`, `CHARTER.md` §§5, 10.6).
 //!
@@ -349,7 +349,7 @@ struct LruNode {
     next: Option<usize>,
 }
 
-/// Bounded `64 MiB` $O(1)$ LRU texture/sprite cache synchronized to `owo-buddyd` `pack_rev`.
+/// Bounded `16 MiB` $O(1)$ LRU texture/sprite cache synchronized to `owo-buddyd` `pack_rev`.
 #[derive(Debug)]
 pub struct AtlasCache {
     max_bytes: usize,
@@ -372,7 +372,7 @@ impl Default for AtlasCache {
 }
 
 impl AtlasCache {
-    /// Creates an [`AtlasCache`] with the canonical `64 MiB` memory ceiling.
+    /// Creates an [`AtlasCache`] with the canonical `16 MiB` memory ceiling.
     #[must_use]
     pub fn new() -> Self {
         Self::with_max_bytes(DEFAULT_ATLAS_BUDGET_BYTES)
@@ -1220,7 +1220,6 @@ struct CachedBuddyFrame {
     width: u32,
     height: u32,
     rgba: Arc<Vec<u8>>,
-    byte_len: usize,
     last_used: AtomicU64,
 }
 
@@ -1261,7 +1260,7 @@ impl BuddyFrameLru {
             return;
         }
         if let Some(prev) = self.entries.remove(&key) {
-            self.used_bytes = self.used_bytes.saturating_sub(prev.byte_len);
+            self.used_bytes = self.used_bytes.saturating_sub(prev.rgba.len());
         }
         while !self.entries.is_empty()
             && self.used_bytes.saturating_add(byte_len) > self.max_bytes
@@ -1275,30 +1274,27 @@ impl BuddyFrameLru {
                 break;
             };
             if let Some(removed) = self.entries.remove(&victim_key) {
-                self.used_bytes = self.used_bytes.saturating_sub(removed.byte_len);
+                self.used_bytes = self.used_bytes.saturating_sub(removed.rgba.len());
                 self.evictions = self.evictions.saturating_add(1);
             }
         }
-        if self.used_bytes.saturating_add(byte_len) <= self.max_bytes {
-            self.used_bytes = self.used_bytes.saturating_add(byte_len);
-            self.entries.insert(
-                key,
-                CachedBuddyFrame {
-                    width,
-                    height,
-                    rgba,
-                    byte_len,
-                    last_used: AtomicU64::new(tick),
-                },
-            );
-        }
+        self.used_bytes = self.used_bytes.saturating_add(byte_len);
+        self.entries.insert(
+            key,
+            CachedBuddyFrame {
+                width,
+                height,
+                rgba,
+                last_used: AtomicU64::new(tick),
+            },
+        );
     }
 
     fn invalidate_runtime_buddy(&mut self, buddy_id: &str) {
         self.entries.retain(|k, _| {
             !matches!(k, BuddyFrameKey::Runtime { id, .. } if id == buddy_id)
         });
-        self.used_bytes = self.entries.values().map(|e| e.byte_len).sum();
+        self.used_bytes = self.entries.values().map(|e| e.rgba.len()).sum();
     }
 
     fn clear(&mut self) -> usize {
@@ -1362,10 +1358,10 @@ impl BuddyCatalog {
 
     /// Overrides the decoded-frame LRU byte ceiling (useful for tests or tighter budgets).
     #[must_use]
-    pub fn with_decoded_frame_budget(self, max_bytes: usize) -> Self {
-        if let Ok(mut guard) = self.frames_lru.write() {
-            guard.max_bytes = max_bytes;
-            let _ = guard.clear();
+    pub fn with_decoded_frame_budget(mut self, max_bytes: usize) -> Self {
+        if let Ok(lru) = self.frames_lru.get_mut() {
+            lru.max_bytes = max_bytes;
+            let _ = lru.clear();
         }
         self
     }
