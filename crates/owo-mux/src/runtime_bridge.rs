@@ -10831,13 +10831,13 @@ fn run_owod_mux_connected_session<T: MuxRenderTarget, C: Clock, B: AudioOutputBa
                         flags.shm_pending = false;
                     }
                     if let Ok(mut guard) = runtime.lock() {
-                        if closed_id.is_none() || closed_id == guard.print_shm_stream_id() {
-                            if guard.detach_print_shm().is_some() {
-                                guard.record_print_shm_failure(format!(
-                                    "print camera SHM stream closed ({reason})"
-                                ));
-                                guard.notify_host_wake();
-                            }
+                        if (closed_id.is_none() || closed_id == guard.print_shm_stream_id())
+                            && guard.detach_print_shm().is_some()
+                        {
+                            guard.record_print_shm_failure(format!(
+                                "print camera SHM stream closed ({reason})"
+                            ));
+                            guard.notify_host_wake();
                         }
                     }
                     if let Some(cid) = closed_id {
@@ -16182,7 +16182,9 @@ mod tests {
                 assert_eq!(fb.height, 800);
                 assert!(
                     fb.rgba_pixels
-                        .chunks_exact(4)
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
                         .any(|px| px[0] > 0xC0 && px[1] > 0x90 && px[2] > 0xA0),
                     "expected live 640x360 OWOR camera pixels in Metal render output"
                 );
