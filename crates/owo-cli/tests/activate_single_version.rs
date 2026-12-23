@@ -18,7 +18,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use owo_cli::lifecycle::{
     acquire_activate_lock, execute_activate_with_swapper, execute_offline_rollback,
     next_chronological_release_id, parse_activate_args, read_release_metadata,
-    resolve_canonical_apps_dir, swap_app_bundle, ActivateMode, ActivateOptions, AppSwapSystem,
+    resolve_canonical_apps_dir, select_continuity_dr, swap_app_bundle,
+    verify_bundle_dr_matches_team_id, ActivateMode, ActivateOptions, AppSwapSystem,
     RollbackOptions, SwapAppOptions, ACTIVATE_LOCK_FILENAME, APPS_ARCHIVE_DIRNAME,
     GUI_APP_BINARIES, METADATA_NEVER_INDEX_FILENAME, RELEASE_METADATA_FILENAME,
 };
@@ -734,5 +735,81 @@ fn review_ratchet_homebrew_ignores_unrelated_libexec_from_dir_rejects_symlink_su
         rb.release_restored_to, None,
         "legacy current release must never roll forward to newer chronological release.json release"
     );
+    Ok(())
+}
+
+#[test]
+fn lifecycle_dr_verifier_fails_closed_on_ou_mismatch_and_safely_heals_legacy_install() -> TestResult
+{
+    let target = Path::new("/tmp/OwO Mux.app");
+    let valid_dvv = "Identifier=dev.owo.mux\nTeamIdentifier=TEAM123456\nCodeDirectory v=20500 size=100 flags=0x10000(runtime)\n";
+    let matching_dr = "designated => identifier \"dev.owo.mux\" and anchor apple generic and certificate leaf[subject.OU] = \"TEAM123456\"\n";
+    let mismatched_dr = "designated => identifier \"dev.owo.mux\" and anchor apple generic and certificate leaf[subject.OU] = \"USER654321\"\n";
+
+    // 1. Verifier passes when DR OU == TeamIdentifier, fails closed on mismatch or missing team.
+    assert!(verify_bundle_dr_matches_team_id(target, valid_dvv, matching_dr).is_ok());
+    let Err(mismatch_err) = verify_bundle_dr_matches_team_id(target, valid_dvv, mismatched_dr)
+    else {
+        return Err("DR OU != TeamIdentifier must fail closed".into());
+    };
+    assert!(
+        mismatch_err.to_string().contains("USER654321")
+            && mismatch_err.to_string().contains("TEAM123456"),
+        "unexpected error: {mismatch_err}"
+    );
+    assert!(
+        verify_bundle_dr_matches_team_id(
+            target,
+            "Identifier=dev.owo.mux\nTeamIdentifier=not set\n",
+            matching_dr
+        )
+        .is_err(),
+        "DR with subject.OU without TeamIdentifier must fail closed"
+    );
+    // Plain ad-hoc DR without subject.OU is allowed through the OU consistency helper.
+    assert!(verify_bundle_dr_matches_team_id(
+        target,
+        "Identifier=dev.owo.mux\nTeamIdentifier=not set\nSignature=adhoc\n",
+        "designated => identifier \"dev.owo.mux\"\n"
+    )
+    .is_ok());
+
+    // 2. Healthy existing bundle preserves its verbatim DR.
+    let healthy = select_continuity_dr(matching_dr, valid_dvv, true, true);
+    assert_eq!(
+        healthy.as_deref(),
+        Some(
+            "identifier \"dev.owo.mux\" and anchor apple generic and certificate leaf[subject.OU] = \"TEAM123456\""
+        )
+    );
+
+    // 3. Legacy broken existing bundle (valid on-disk seal, fails -v, DR OU != TeamID) heals
+    //    safely by synthesizing a strict same-Identifier + same-TeamID continuity requirement.
+    let healed = select_continuity_dr(mismatched_dr, valid_dvv, true, false);
+    assert_eq!(
+        healed.as_deref(),
+        Some(
+            "identifier \"dev.owo.mux\" and anchor apple generic and certificate leaf[subject.OU] = \"TEAM123456\""
+        )
+    );
+
+    // 4. Tampered existing bundle (on-disk seal broken) must NOT synthesize a healed DR.
+    let tampered = select_continuity_dr(mismatched_dr, valid_dvv, false, false);
+    assert_eq!(
+        tampered.as_deref(),
+        Some(
+            "identifier \"dev.owo.mux\" and anchor apple generic and certificate leaf[subject.OU] = \"USER654321\""
+        )
+    );
+
+    // 5. Non-Apple DR (lacking `anchor apple generic`) must NOT be rewritten to Apple-anchored DR.
+    let non_apple_dr =
+        "designated => identifier \"dev.owo.mux\" and certificate leaf[subject.OU] = \"USER654321\"\n";
+    let non_apple = select_continuity_dr(non_apple_dr, valid_dvv, true, false);
+    assert_eq!(
+        non_apple.as_deref(),
+        Some("identifier \"dev.owo.mux\" and certificate leaf[subject.OU] = \"USER654321\"")
+    );
+
     Ok(())
 }

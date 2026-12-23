@@ -10,12 +10,13 @@
 #   - Unified --requirements (-r) DR binding both Developer ID and Apple Development OIDs
 #     so Dev <-> Prod transitions never reset macOS TCC or Keychain grants.
 #   - Entitlement preservation (--preserve-metadata=entitlements) unless --entitlements is given.
-#   - Post-sign verification (--verify --deep --strict + Identifier + runtime + DR).
+#   - Post-sign verification (--verify --deep --strict -v + Identifier + runtime + DR OU == TeamID).
 set -euo pipefail
 
 usage() {
   cat <<'EOF'
 Usage: scripts/codesign-owo.sh [OPTIONS] <target-path>
+       scripts/codesign-owo.sh --heal-installed [OPTIONS]
 
 Options:
   -i, --identifier <id>      Explicit canonical signing identifier (inferred for known OwO targets)
@@ -24,6 +25,10 @@ Options:
       --entitlements <path>  Apply explicit entitlements plist instead of preserving existing ones
       --timestamp            Use Apple secure timestamp server (default: --timestamp=none for offline dev)
       --allow-adhoc          Allow ad-hoc "-" signing when no Apple cert is present (CI smoke checks only)
+      --heal-installed       Safely re-sign legacy DR-mismatched OwO core binaries and .app bundles
+                             (stop running OwO daemons/apps before healing and restart afterward)
+      --owo-home <path>      OwO home root for --heal-installed (default: ${OWO_HOME:-$HOME/.owo})
+      --apps-dir <path>      Applications directory for --heal-installed (default: /Applications)
       --dry-run              Resolve identity, identifier, and DR and print the codesign command without signing
   -h, --help                 Show this help message
 
@@ -70,6 +75,9 @@ EXPLICIT_TEAM_ID="${OWO_TEAM_ID:-}"
 ENTITLEMENTS_PATH=""
 USE_TIMESTAMP=0
 ALLOW_ADHOC=0
+HEAL_INSTALLED=0
+HEAL_OWO_HOME=""
+HEAL_APPS_DIR=""
 DRY_RUN=0
 TARGET_PATH=""
 
@@ -103,6 +111,20 @@ while [ "$#" -gt 0 ]; do
       ALLOW_ADHOC=1
       shift
       ;;
+    --heal-installed)
+      HEAL_INSTALLED=1
+      shift
+      ;;
+    --owo-home)
+      [ "$#" -ge 2 ] && [ -n "$2" ] || die "missing value for --owo-home" "OwO home path cannot be empty." "pass a valid directory path after --owo-home." 2
+      HEAL_OWO_HOME="$2"
+      shift 2
+      ;;
+    --apps-dir)
+      [ "$#" -ge 2 ] && [ -n "$2" ] || die "missing value for --apps-dir" "Applications directory path cannot be empty." "pass a valid directory path after --apps-dir." 2
+      HEAL_APPS_DIR="$2"
+      shift 2
+      ;;
     --dry-run)
       DRY_RUN=1
       shift
@@ -113,11 +135,15 @@ while [ "$#" -gt 0 ]; do
       ;;
     --)
       shift
-      if [ -n "$TARGET_PATH" ] || [ "$#" -ne 1 ]; then
-        die "expected exactly one target path" "got duplicate or missing target arguments around --." "invoke scripts/codesign-owo.sh [OPTIONS] <target-path>." 2
+      if [ "$HEAL_INSTALLED" -eq 1 ]; then
+        [ "$#" -eq 0 ] || die "unexpected target argument with --heal-installed" "--heal-installed discovers OwO core targets automatically." "omit target paths when passing --heal-installed." 2
+      else
+        if [ -n "$TARGET_PATH" ] || [ "$#" -ne 1 ]; then
+          die "expected exactly one target path" "got duplicate or missing target arguments around --." "invoke scripts/codesign-owo.sh [OPTIONS] <target-path>." 2
+        fi
+        TARGET_PATH="$1"
+        shift
       fi
-      TARGET_PATH="$1"
-      shift
       ;;
     -*)
       die "unknown option '$1'" "unrecognized flag passed to scripts/codesign-owo.sh." "run 'bash scripts/codesign-owo.sh --help' for supported options." 2
@@ -132,15 +158,30 @@ while [ "$#" -gt 0 ]; do
   esac
 done
 
-[ -n "$TARGET_PATH" ] || die "missing target path" "no binary or .app bundle path was provided." "run 'bash scripts/codesign-owo.sh [OPTIONS] <target-path>'." 2
+if [ "$HEAL_INSTALLED" -eq 1 ]; then
+  if [ -n "$TARGET_PATH" ]; then
+    die "unexpected target path with --heal-installed" "--heal-installed discovers OwO core targets automatically." "omit target paths when passing --heal-installed." 2
+  fi
+  if [ -n "$EXPLICIT_IDENTIFIER" ]; then
+    die "--identifier cannot be combined with --heal-installed" "each installed target uses its own canonical identifier." "omit --identifier when using --heal-installed." 2
+  fi
+  if [ -n "$ENTITLEMENTS_PATH" ]; then
+    die "--entitlements cannot be combined with --heal-installed" "--heal-installed preserves each installed target's existing entitlements." "omit --entitlements when using --heal-installed." 2
+  fi
+else
+  if [ -n "$HEAL_OWO_HOME" ] || [ -n "$HEAL_APPS_DIR" ]; then
+    die "--owo-home and --apps-dir require --heal-installed" "install discovery directories only apply to --heal-installed mode." "add --heal-installed or omit --owo-home / --apps-dir." 2
+  fi
+  [ -n "$TARGET_PATH" ] || die "missing target path" "no binary or .app bundle path was provided." "run 'bash scripts/codesign-owo.sh [OPTIONS] <target-path>'." 2
 
-# Strip trailing slashes (preserving "/") so "OwO Mux.app/" resolves its canonical basename.
-while [ "$TARGET_PATH" != "/" ] && [ "${TARGET_PATH%/}" != "$TARGET_PATH" ]; do
-  TARGET_PATH="${TARGET_PATH%/}"
-done
+  # Strip trailing slashes (preserving "/") so "OwO Mux.app/" resolves its canonical basename.
+  while [ "$TARGET_PATH" != "/" ] && [ "${TARGET_PATH%/}" != "$TARGET_PATH" ]; do
+    TARGET_PATH="${TARGET_PATH%/}"
+  done
 
-if [ ! -e "$TARGET_PATH" ]; then
-  die "signing target not found: $TARGET_PATH" "path does not exist on disk." "build or stage the binary/.app bundle before invoking scripts/codesign-owo.sh." 1
+  if [ ! -e "$TARGET_PATH" ]; then
+    die "signing target not found: $TARGET_PATH" "path does not exist on disk." "build or stage the binary/.app bundle before invoking scripts/codesign-owo.sh." 1
+  fi
 fi
 
 if [ -n "$ENTITLEMENTS_PATH" ] && [ ! -f "$ENTITLEMENTS_PATH" ]; then
@@ -150,17 +191,20 @@ fi
 command -v codesign >/dev/null 2>&1 || die "codesign not found" "macOS codesign tool is missing from PATH." "run on macOS with Xcode Command Line Tools installed." 1
 command -v python3 >/dev/null 2>&1 || die "python3 not found" "python3 is required for identity resolution." "ensure python3 is available on PATH." 1
 
-TARGET_BASENAME="$(basename -- "$TARGET_PATH")"
-if [ -n "$EXPLICIT_IDENTIFIER" ]; then
-  IDENTIFIER="$EXPLICIT_IDENTIFIER"
-else
-  if ! IDENTIFIER="$(canonical_identifier_for_basename "$TARGET_BASENAME")"; then
-    die "unknown signing target '$TARGET_BASENAME'" "refusing to infer a code-signing identifier from an unmapped or temporary filename." "stage under the canonical binary/.app name or pass --identifier <canonical-id> explicitly." 1
+IDENTIFIER=""
+if [ "$HEAL_INSTALLED" -eq 0 ]; then
+  TARGET_BASENAME="$(basename -- "$TARGET_PATH")"
+  if [ -n "$EXPLICIT_IDENTIFIER" ]; then
+    IDENTIFIER="$EXPLICIT_IDENTIFIER"
+  else
+    if ! IDENTIFIER="$(canonical_identifier_for_basename "$TARGET_BASENAME")"; then
+      die "unknown signing target '$TARGET_BASENAME'" "refusing to infer a code-signing identifier from an unmapped or temporary filename." "stage under the canonical binary/.app name or pass --identifier <canonical-id> explicitly." 1
+    fi
   fi
-fi
 
-if [[ ! "$IDENTIFIER" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
-  die "invalid signing identifier '$IDENTIFIER'" "identifier must match ^[A-Za-z0-9][A-Za-z0-9._-]*$." "pass a canonical reverse-DNS identifier such as dev.owo.mux." 2
+  if [[ ! "$IDENTIFIER" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
+    die "invalid signing identifier '$IDENTIFIER'" "identifier must match ^[A-Za-z0-9][A-Za-z0-9._-]*$." "pass a canonical reverse-DNS identifier such as dev.owo.mux." 2
+  fi
 fi
 
 if [ -n "$EXPLICIT_TEAM_ID" ] && [[ ! "$EXPLICIT_TEAM_ID" =~ ^[A-Za-z0-9]+$ ]]; then
@@ -203,16 +247,23 @@ def emit(identity: str, cn: str, team_id: str, is_adhoc: bool, is_apple: bool) -
     print(f"{identity}{US}{cn}{US}{team_id}{US}{1 if is_adhoc else 0}{US}{1 if is_apple else 0}")
 
 
+def is_dev_id_cn(cn: str) -> bool:
+    return cn == "Developer ID Application" or cn.startswith("Developer ID Application:")
+
+
 def is_apple_signing_cn(cn: str) -> bool:
     return (
-        cn == "Developer ID Application"
-        or cn.startswith("Developer ID Application:")
+        is_dev_id_cn(cn)
         or cn == "Apple Development"
         or cn.startswith("Apple Development:")
     )
 
 
 def extract_team_id_from_cn(cn: str) -> str:
+    # Only Developer ID Application CN parentheticals carry Team ID; Apple Development CN
+    # parentheticals carry a personal User ID and must come from X.509 subject.OU.
+    if not is_dev_id_cn(cn):
+        return ""
     m = re.search(r"\(([A-Z0-9]{10})\)\s*$", cn)
     return m.group(1) if m else ""
 
@@ -258,7 +309,8 @@ def extract_team_id_from_cert(sha1: str, cn: str) -> str:
     )
     if subj.returncode != 0:
         return ""
-    m = re.search(r"\bOU\s*=\s*([A-Z0-9]{10})\b", subj.stdout)
+    subj_line = re.sub(r"^subject\s*=\s*", "", subj.stdout.strip())
+    m = re.search(r"(?:^|[/,;\s])OU\s*=\s*([A-Z0-9]{10})(?:$|[/,;\s])", subj_line)
     return m.group(1) if m else ""
 
 
@@ -303,7 +355,7 @@ def filter_by_team(
     exact: list[tuple[str, str]] = []
     missing_ou: list[tuple[str, str]] = []
     for sha1, cn in identities:
-        found = extract_team_id_from_cn(cn) or extract_team_id_from_cert(sha1, cn)
+        found = extract_team_id_from_cert(sha1, cn) or extract_team_id_from_cn(cn)
         if found == team:
             exact.append((sha1, cn))
         elif allow_missing_ou and not found:
@@ -383,7 +435,7 @@ else:
             )
 
 is_apple = is_apple_signing_cn(cn)
-team_id = team_override or extract_team_id_from_cn(cn) or extract_team_id_from_cert(sha1, cn)
+team_id = team_override or extract_team_id_from_cert(sha1, cn) or extract_team_id_from_cn(cn)
 if is_apple and not team_id:
     fail(
         f"unable to extract Apple Team ID (subject.OU) for '{cn}'",
@@ -397,90 +449,302 @@ PY
 
 IFS=$'\x1f' read -r RESOLVED_IDENTITY RESOLVED_CN RESOLVED_TEAM_ID IS_ADHOC IS_APPLE <<< "$RESOLVED_FIELDS"
 
-if [ "$IS_ADHOC" -eq 0 ] && [ "$IS_APPLE" -eq 1 ] && [ -n "$RESOLVED_TEAM_ID" ]; then
-  # Unified Dev <-> Prod Designated Requirement: matches BOTH Developer ID Application
-  # (6.2.6 / 6.1.13) and Apple Development (6.2.1 / 6.1.2) under the same Team ID so macOS
-  # TCC and Keychain permissions survive Dev <-> Prod transitions.
-  DR_EXPR="identifier \"${IDENTIFIER}\" and anchor apple generic and certificate leaf[subject.OU] = \"${RESOLVED_TEAM_ID}\" and ((certificate 1[field.1.2.840.113635.100.6.2.6] /* exists */ and certificate leaf[field.1.2.840.113635.100.6.1.13] /* exists */) or (certificate 1[field.1.2.840.113635.100.6.2.1] /* exists */ and certificate leaf[field.1.2.840.113635.100.6.1.2] /* exists */))"
-  EXPECT_UNIFIED_DR=1
-else
-  DR_EXPR="identifier \"${IDENTIFIER}\""
-  EXPECT_UNIFIED_DR=0
-fi
-
-REQUIREMENTS_ARG="=designated => ${DR_EXPR}"
 TIMESTAMP_ARG="--timestamp=none"
 if [ "$USE_TIMESTAMP" -eq 1 ]; then
   TIMESTAMP_ARG="--timestamp"
 fi
 
-# CRITICAL (macOS 15.7 codesign(1)): --sign MUST appear BEFORE --options runtime.
-CODESIGN_CMD=(
-  codesign
-  --force
-  --sign "$RESOLVED_IDENTITY"
-  --options runtime
-  "$TIMESTAMP_ARG"
-  --identifier "$IDENTIFIER"
-  --requirements "$REQUIREMENTS_ARG"
-)
-if [ -n "$ENTITLEMENTS_PATH" ]; then
-  CODESIGN_CMD+=(--entitlements "$ENTITLEMENTS_PATH")
-else
-  CODESIGN_CMD+=(--preserve-metadata=entitlements)
-fi
-CODESIGN_CMD+=(-- "$TARGET_PATH")
+extract_dvv_team_id() {
+  printf '%s\n' "$1" | sed -n 's/^TeamIdentifier=//p' | head -n 1 | tr -d '\r'
+}
 
-if [ "$DRY_RUN" -eq 1 ]; then
-  printf 'dry-run: identity=%s cn=%s team_id=%s identifier=%s\n' \
-    "$RESOLVED_IDENTITY" "$RESOLVED_CN" "${RESOLVED_TEAM_ID:-none}" "$IDENTIFIER"
-  printf 'dry-run: dr=%s\n' "$REQUIREMENTS_ARG"
-  printf 'dry-run: cmd='
-  printf '%q ' "${CODESIGN_CMD[@]}"
-  printf '\n'
-  exit 0
-fi
+extract_dr_ou_unique() {
+  # Fail-closed Designated Requirement subject.OU parser matching Rust's extract_dr_subject_ou:
+  # skips quoted strings and /* ... */ comments, validates every bare subject.OU clause, and
+  # prints the single consistent OU (or prints nothing if missing, malformed, or conflicting).
+  python3 - "$1" <<'PY'
+import sys
 
-if ! "${CODESIGN_CMD[@]}"; then
-  die "codesign failed for '$TARGET_PATH'" "signing with identity '$RESOLVED_CN' ($RESOLVED_IDENTITY) failed." "unlock Keychain or check certificate validity via 'security find-identity -v -p codesigning'." 1
-fi
+dr = sys.argv[1]
+n = len(dr)
+i = 0
+found = None
 
-# Post-sign verification: strict deep verify, Identifier, Hardened Runtime flag, and DR.
-if ! codesign --verify --deep --strict -- "$TARGET_PATH"; then
-  die "codesign verification failed for '$TARGET_PATH'" "signed artifact failed 'codesign --verify --deep --strict'." "re-check bundle layout, nested executables, and certificate chain." 1
-fi
+while i < n:
+    ch = dr[i]
+    if ch == '"':
+        i += 1
+        while i < n:
+            if dr[i] == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if dr[i] == '"':
+                i += 1
+                break
+            i += 1
+        continue
+    if ch == "/" and i + 1 < n and dr[i + 1] == "*":
+        end = dr.find("*/", i + 2)
+        if end == -1:
+            sys.exit(0)
+        i = end + 2
+        continue
+    if dr.startswith("subject.OU", i):
+        prev_ok = i > 0 and dr[i - 1] == "["
+        after = i + len("subject.OU")
+        if not prev_ok or after >= n or dr[after] != "]":
+            sys.exit(0)
+        j = after + 1
+        while j < n and dr[j].isspace():
+            j += 1
+        if j >= n or dr[j] != "=":
+            sys.exit(0)
+        j += 1
+        while j < n and dr[j].isspace():
+            j += 1
+        if j >= n:
+            sys.exit(0)
+        if dr[j] == '"':
+            j += 1
+            start = j
+            end_q = dr.find('"', start)
+            if end_q == -1:
+                sys.exit(0)
+            tok = dr[start:end_q]
+            j = end_q + 1
+        else:
+            start = j
+            while j < n and dr[j].isascii() and dr[j].isalnum():
+                j += 1
+            tok = dr[start:j]
+            if j < n and not (dr[j].isspace() or dr[j] == ")" or dr.startswith("/*", j)):
+                sys.exit(0)
+        if not tok or not (tok.isascii() and tok.isalnum()):
+            sys.exit(0)
+        if found is None:
+            found = tok
+        elif found != tok:
+            sys.exit(0)
+        i = j
+        continue
+    i += 1
 
-DVV_OUT="$(codesign -dvv -- "$TARGET_PATH" 2>&1)" || die "failed to inspect signature metadata for '$TARGET_PATH'" "codesign -dvv exited non-zero." "inspect '$TARGET_PATH' manually with 'codesign -dvv'." 1
-DR_OUT="$(codesign -d -r- -- "$TARGET_PATH" 2>&1)" || die "failed to inspect Designated Requirement for '$TARGET_PATH'" "codesign -d -r- exited non-zero." "inspect '$TARGET_PATH' manually with 'codesign -d -r-'." 1
+if found:
+    print(found)
+PY
+}
 
-if ! printf '%s\n' "$DVV_OUT" | grep -Fqx "Identifier=$IDENTIFIER"; then
-  die "signed identifier mismatch for '$TARGET_PATH'" "codesign -dvv did not report Identifier=$IDENTIFIER." "ensure scripts/codesign-owo.sh stamps --identifier explicitly." 1
-fi
-
-if ! printf '%s\n' "$DVV_OUT" | grep -Eq '^CodeDirectory .*flags=0x[0-9a-fA-F]+\(([^)]*,)?runtime(,[^)]*)?\)'; then
-  die "Hardened Runtime flag missing on '$TARGET_PATH'" "codesign -dvv did not report 'runtime' in CodeDirectory flags." "ensure --sign precedes --options runtime on macOS 15.7+." 1
-fi
-
-# macOS csreq / codesign -d -r- quotes dotted identifiers ("dev.owo.mux") but omits quotes on
-# dotless alphanumeric identifiers (owod); accept both forms anchored on word/whitespace bounds.
-if ! printf '%s\n' "$DR_OUT" | grep -Fq "identifier \"$IDENTIFIER\"" \
-  && ! printf '%s\n' "$DR_OUT" | grep -Eq "(^|[[:space:]])identifier[[:space:]]+${IDENTIFIER}([[:space:]]|\$)"; then
-  die "Designated Requirement missing canonical identifier on '$TARGET_PATH'" "codesign -d -r- output did not contain identifier '$IDENTIFIER': $DR_OUT" "re-sign via scripts/codesign-owo.sh." 1
-fi
-
-if [ "$EXPECT_UNIFIED_DR" -eq 1 ]; then
+missing_unified_dr_token() {
+  local dr_out="$1"
+  local team_id="$2"
+  local req_tok
   for req_tok in \
     "anchor apple generic" \
     "subject.OU" \
-    "$RESOLVED_TEAM_ID" \
+    "$team_id" \
     "1.2.840.113635.100.6.2.6" \
     "1.2.840.113635.100.6.1.13" \
     "1.2.840.113635.100.6.2.1" \
     "1.2.840.113635.100.6.1.2"; do
-    if ! printf '%s\n' "$DR_OUT" | grep -Fq "$req_tok"; then
-      die "Designated Requirement missing unified Dev <-> Prod token '$req_tok' on '$TARGET_PATH'" "codesign -d -r- output: $DR_OUT" "re-sign via scripts/codesign-owo.sh with a valid Apple Team ID." 1
+    if ! printf '%s\n' "$dr_out" | grep -Fq "$req_tok"; then
+      printf '%s\n' "$req_tok"
+      return 1
     fi
   done
+  return 0
+}
+
+sign_and_verify_target() {
+  local target_path="$1"
+  local identifier="$2"
+  local dr_expr expect_unified_dr requirements_arg
+
+  if [ "$IS_ADHOC" -eq 0 ] && [ "$IS_APPLE" -eq 1 ] && [ -n "$RESOLVED_TEAM_ID" ]; then
+    # Unified Dev <-> Prod Designated Requirement: matches BOTH Developer ID Application
+    # (6.2.6 / 6.1.13) and Apple Development (6.2.1 / 6.1.2) under the same Team ID so macOS
+    # TCC and Keychain permissions survive Dev <-> Prod transitions.
+    dr_expr="identifier \"${identifier}\" and anchor apple generic and certificate leaf[subject.OU] = \"${RESOLVED_TEAM_ID}\" and ((certificate 1[field.1.2.840.113635.100.6.2.6] /* exists */ and certificate leaf[field.1.2.840.113635.100.6.1.13] /* exists */) or (certificate 1[field.1.2.840.113635.100.6.2.1] /* exists */ and certificate leaf[field.1.2.840.113635.100.6.1.2] /* exists */))"
+    expect_unified_dr=1
+  else
+    dr_expr="identifier \"${identifier}\""
+    expect_unified_dr=0
+  fi
+
+  requirements_arg="=designated => ${dr_expr}"
+
+  # CRITICAL (macOS 15.7 codesign(1)): --sign MUST appear BEFORE --options runtime.
+  local codesign_cmd=(
+    codesign
+    --force
+    --sign "$RESOLVED_IDENTITY"
+    --options runtime
+    "$TIMESTAMP_ARG"
+    --identifier "$identifier"
+    --requirements "$requirements_arg"
+  )
+  if [ -n "$ENTITLEMENTS_PATH" ]; then
+    codesign_cmd+=(--entitlements "$ENTITLEMENTS_PATH")
+  else
+    codesign_cmd+=(--preserve-metadata=entitlements)
+  fi
+  codesign_cmd+=(-- "$target_path")
+
+  if [ "$DRY_RUN" -eq 1 ]; then
+    printf 'dry-run: identity=%s cn=%s team_id=%s identifier=%s\n' \
+      "$RESOLVED_IDENTITY" "$RESOLVED_CN" "${RESOLVED_TEAM_ID:-none}" "$identifier"
+    printf 'dry-run: dr=%s\n' "$requirements_arg"
+    printf 'dry-run: cmd='
+    printf '%q ' "${codesign_cmd[@]}"
+    printf '\n'
+    return 0
+  fi
+
+  if ! "${codesign_cmd[@]}"; then
+    die "codesign failed for '$target_path'" "signing with identity '$RESOLVED_CN' ($RESOLVED_IDENTITY) failed." "unlock Keychain or check certificate validity via 'security find-identity -v -p codesigning'." 1
+  fi
+
+  # Post-sign verification: strict deep verify WITH -v (evaluates DR against signature),
+  # Identifier, Hardened Runtime flag, and DR subject.OU == TeamIdentifier.
+  if ! codesign --verify --deep --strict -v -- "$target_path"; then
+    die "codesign verification failed for '$target_path'" "signed artifact failed 'codesign --verify --deep --strict -v'." "re-check bundle layout, nested executables, Designated Requirement subject.OU, and certificate chain." 1
+  fi
+
+  local dvv_out dr_out dvv_team_id dr_ou_values dr_ou_count
+  dvv_out="$(codesign -dvv -- "$target_path" 2>&1)" || die "failed to inspect signature metadata for '$target_path'" "codesign -dvv exited non-zero." "inspect '$target_path' manually with 'codesign -dvv'." 1
+  dr_out="$(codesign -d -r- -- "$target_path" 2>&1)" || die "failed to inspect Designated Requirement for '$target_path'" "codesign -d -r- exited non-zero." "inspect '$target_path' manually with 'codesign -d -r-'." 1
+
+  if ! printf '%s\n' "$dvv_out" | grep -Fqx "Identifier=$identifier"; then
+    die "signed identifier mismatch for '$target_path'" "codesign -dvv did not report Identifier=$identifier." "ensure scripts/codesign-owo.sh stamps --identifier explicitly." 1
+  fi
+
+  if ! printf '%s\n' "$dvv_out" | grep -Eq '^CodeDirectory .*flags=0x[0-9a-fA-F]+\(([^)]*,)?runtime(,[^)]*)?\)'; then
+    die "Hardened Runtime flag missing on '$target_path'" "codesign -dvv did not report 'runtime' in CodeDirectory flags." "ensure --sign precedes --options runtime on macOS 15.7+." 1
+  fi
+
+  # macOS csreq / codesign -d -r- quotes dotted identifiers ("dev.owo.mux") but omits quotes on
+  # dotless alphanumeric identifiers (owod); accept both forms anchored on word/whitespace bounds.
+  if ! printf '%s\n' "$dr_out" | grep -Fq "identifier \"$identifier\"" \
+    && ! printf '%s\n' "$dr_out" | grep -Eq "(^|[[:space:]])identifier[[:space:]]+${identifier}([[:space:]]|\$)"; then
+    die "Designated Requirement missing canonical identifier on '$target_path'" "codesign -d -r- output did not contain identifier '$identifier': $dr_out" "re-sign via scripts/codesign-owo.sh." 1
+  fi
+
+  if [ "$expect_unified_dr" -eq 1 ]; then
+    local missing_tok
+    if ! missing_tok="$(missing_unified_dr_token "$dr_out" "$RESOLVED_TEAM_ID")"; then
+      die "Designated Requirement missing unified Dev <-> Prod token '$missing_tok' on '$target_path'" "codesign -d -r- output: $dr_out" "re-sign via scripts/codesign-owo.sh with a valid Apple Team ID." 1
+    fi
+
+    dvv_team_id="$(extract_dvv_team_id "$dvv_out")"
+    if [ -z "$dvv_team_id" ] || [ "$dvv_team_id" = "not set" ]; then
+      die "missing TeamIdentifier on '$target_path'" "codesign -dvv reported '${dvv_team_id:-empty}' instead of Apple Team ID '$RESOLVED_TEAM_ID'." "re-sign with a valid Developer ID Application or Apple Development certificate." 1
+    fi
+
+    dr_ou_values="$(extract_dr_ou_unique "$dr_out")"
+    if [ -z "$dr_ou_values" ] || [ "$dr_ou_values" != "$dvv_team_id" ] || [ "$dr_ou_values" != "$RESOLVED_TEAM_ID" ]; then
+      die "Designated Requirement subject.OU mismatch on '$target_path'" "DR subject.OU='${dr_ou_values:-none}' does not match TeamIdentifier='$dvv_team_id' (expected '$RESOLVED_TEAM_ID')." "ensure X.509 subject.OU is extracted and re-sign via scripts/codesign-owo.sh." 1
+    fi
+  fi
+
+  echo "ok: signed & verified $target_path (id=$identifier, identity=$RESOLVED_CN, team=${RESOLVED_TEAM_ID:-adhoc}, runtime=yes)"
+}
+
+if [ "$HEAL_INSTALLED" -eq 1 ]; then
+  if [ "$IS_ADHOC" -eq 1 ] || [ "$IS_APPLE" -ne 1 ] || [ -z "$RESOLVED_TEAM_ID" ]; then
+    die "--heal-installed requires a valid Apple signing certificate" "refusing to heal installed OwO targets with ad-hoc or non-Apple identity '$RESOLVED_CN'." "unlock a Developer ID Application or Apple Development certificate in Keychain and retry." 1
+  fi
+
+  heal_home="${HEAL_OWO_HOME:-${OWO_HOME:-$HOME/.owo}}"
+  heal_apps="${HEAL_APPS_DIR:-/Applications}"
+  releases_dir="$heal_home/global/releases"
+  current_rel="$releases_dir/current"
+  if [ -d "$current_rel" ]; then
+    releases_real="$(cd -- "$releases_dir" && pwd -P)"
+    current_rel="$(cd -- "$current_rel" && pwd -P)"
+    case "$current_rel" in
+      "$releases_real"/*) ;;
+      *)
+        die "refusing to heal release outside '$releases_real'" "current release resolved to '$current_rel'." "repair '$releases_dir/current' before healing." 1
+        ;;
+    esac
+    for sub in bin libexec; do
+      if [ -L "$current_rel/$sub" ]; then
+        die "refusing to heal symlinked directory '$current_rel/$sub'" "installed release subdirectories must be real directories." "re-activate the canonical release before healing." 1
+      fi
+    done
+  fi
+
+  candidates=(
+    "$heal_apps/OwO Mux.app"
+    "$heal_apps/OwO Buddy.app"
+    "$current_rel/bin/owo"
+    "$current_rel/bin/owod"
+    "$current_rel/libexec/owo-ptyd"
+    "$current_rel/libexec/owo-authd"
+    "$current_rel/libexec/owo-hw-broker"
+    "$current_rel/libexec/owo-stats"
+    "$current_rel/libexec/owo-buddyd"
+    "$current_rel/libexec/owo-updater"
+    "$current_rel/libexec/owo-ssh-bridge"
+    "$current_rel/libexec/owo-auth-probe"
+  )
+
+  healed=0
+  already_ok=0
+  skipped=0
+
+  for cand in "${candidates[@]}"; do
+    if [ -L "$cand" ]; then
+      die "refusing to heal symlink target '$cand'" "installed OwO artifacts must be real files or .app directories." "reinstall or re-activate the canonical OwO release before healing." 1
+    fi
+    if [ ! -e "$cand" ]; then
+      skipped=$((skipped + 1))
+      continue
+    fi
+    if [ -d "$cand/Contents/Library/SystemExtensions" ]; then
+      die "refusing to heal bundle containing SystemExtensions: '$cand'" "in-place re-signing of SystemExtension bundles is disallowed." "rebuild and install via the official signed bundle pipeline." 1
+    fi
+
+    cand_base="$(basename -- "$cand")"
+    cand_id="$(canonical_identifier_for_basename "$cand_base")"
+
+    dvv_existing="$(codesign -dvv -- "$cand" 2>&1 || true)"
+    dr_existing="$(codesign -d -r- -- "$cand" 2>&1 || true)"
+    existing_team="$(extract_dvv_team_id "$dvv_existing")"
+    existing_dr_ou="$(extract_dr_ou_unique "$dr_existing")"
+
+    if codesign --verify --deep --strict -v -- "$cand" >/dev/null 2>&1 \
+      && printf '%s\n' "$dvv_existing" | grep -Fqx "Identifier=$cand_id" \
+      && printf '%s\n' "$dvv_existing" | grep -Eq '^CodeDirectory .*flags=0x[0-9a-fA-F]+\(([^)]*,)?runtime(,[^)]*)?\)' \
+      && [ "$existing_team" = "$RESOLVED_TEAM_ID" ] \
+      && [ -n "$existing_dr_ou" ] \
+      && [ "$existing_dr_ou" = "$RESOLVED_TEAM_ID" ] \
+      && missing_unified_dr_token "$dr_existing" "$RESOLVED_TEAM_ID" >/dev/null; then
+      already_ok=$((already_ok + 1))
+      continue
+    fi
+
+    if [ -z "$existing_team" ] || [ "$existing_team" = "not set" ]; then
+      die "refusing to heal unsigned or ad-hoc target '$cand'" "installed artifact has no Apple TeamIdentifier to verify ownership." "reinstall or explicitly sign '$cand' via scripts/codesign-owo.sh." 1
+    fi
+    if [ "$existing_team" != "$RESOLVED_TEAM_ID" ]; then
+      die "refusing cross-team heal for '$cand'" "installed TeamIdentifier='$existing_team' does not match active signing Team ID '$RESOLVED_TEAM_ID'." "sign with the owning Team ID certificate or pass --team-id '$existing_team'." 1
+    fi
+    if ! codesign --verify --deep --strict -- "$cand" >/dev/null 2>&1; then
+      die "refusing to heal tampered artifact '$cand'" "on-disk cryptographic seal failed 'codesign --verify --deep --strict'." "rebuild and reinstall '$cand' cleanly rather than re-signing in place." 1
+    fi
+
+    if [ "$DRY_RUN" -eq 1 ]; then
+      printf 'dry-run: heal %s (id=%s existing_team=%s existing_dr_ou=%s -> team=%s)\n' \
+        "$cand" "$cand_id" "$existing_team" "${existing_dr_ou:-none}" "$RESOLVED_TEAM_ID"
+      healed=$((healed + 1))
+    else
+      sign_and_verify_target "$cand" "$cand_id"
+      healed=$((healed + 1))
+    fi
+  done
+
+  echo "ok: heal-installed complete (healed=$healed already_ok=$already_ok skipped=$skipped team=$RESOLVED_TEAM_ID)"
+  exit 0
 fi
 
-echo "ok: signed & verified $TARGET_PATH (id=$IDENTIFIER, identity=$RESOLVED_CN, team=${RESOLVED_TEAM_ID:-adhoc}, runtime=yes)"
+sign_and_verify_target "$TARGET_PATH" "$IDENTIFIER"
