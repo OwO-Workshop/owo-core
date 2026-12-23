@@ -135,6 +135,8 @@ fn session_telemetry_validation_partial_patch_clear_and_generic_shell_precedence
         rows: 24,
         provider: None,
         auth_profile: None,
+        agent_kind: None,
+        auth_bindings: Vec::new(),
         spawn_pty: false,
     })?;
 
@@ -311,6 +313,8 @@ fn session_telemetry_rate_limits_streaming_tokens_and_bypasses_on_status_change(
         rows: 24,
         provider: None,
         auth_profile: None,
+        agent_kind: None,
+        auth_bindings: Vec::new(),
         spawn_pty: false,
     })?;
 
@@ -396,6 +400,8 @@ fn state_projections_and_register_manifest_stay_within_hard_byte_budgets_under_5
             rows: 24,
             provider: None,
             auth_profile: None,
+            agent_kind: None,
+            auth_bindings: Vec::new(),
             spawn_pty: false,
         })?;
         let status = if idx == 49 {
@@ -526,6 +532,8 @@ fn live_pty_osc_7501_7577_21337_v2_extracts_and_auto_clears_on_child_exit_and_cl
         rows: 24,
         provider: None,
         auth_profile: None,
+        agent_kind: None,
+        auth_bindings: Vec::new(),
         spawn_pty: true,
     })?;
 
@@ -595,6 +603,8 @@ fn live_pty_osc_7501_7577_21337_v2_extracts_and_auto_clears_on_child_exit_and_cl
         rows: 24,
         provider: None,
         auth_profile: None,
+        agent_kind: None,
+        auth_bindings: Vec::new(),
         spawn_pty: true,
     })?;
     let _ = svc.update_session_telemetry(SessionTelemetryPatch {
@@ -641,6 +651,8 @@ fn osc_21337_v2_preserves_explicit_ctx_clears_progress_and_prunes_empty_clear() 
         rows: 24,
         provider: None,
         auth_profile: None,
+        agent_kind: None,
+        auth_bindings: Vec::new(),
         spawn_pty: true,
     })?;
 

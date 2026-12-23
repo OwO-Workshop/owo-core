@@ -1213,6 +1213,11 @@ impl PresetCreatorDraft {
             setup_commands,
             command,
             args,
+            auth_providers: self
+                .original
+                .as_ref()
+                .map(|o| o.auth_providers.clone())
+                .unwrap_or_default(),
         };
         preset.validate()?;
         Ok(preset)
@@ -4047,6 +4052,7 @@ impl BoringShell {
             setup_commands: tile_setup,
             command: cmd.clone(),
             args: cmd_args,
+            auth_providers: Vec::new(),
         };
 
         match self.upsert_custom_session_preset(preset, set_as_default, now_ms) {
@@ -18557,6 +18563,7 @@ mod helper_intent_tests {
             setup_commands: Vec::new(),
             command: "./deploy.sh".into(),
             args: Vec::new(),
+            auth_providers: Vec::new(),
         };
         assert!(shell.upsert_custom_session_preset(tile, true, 100).is_ok());
 

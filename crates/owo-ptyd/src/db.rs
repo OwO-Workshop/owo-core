@@ -33,7 +33,10 @@ pub const PTYD_DB_FILENAME: &str = "ptyd.db";
 pub const DB_VERSIONS_FILENAME: &str = "db-versions.json";
 
 /// Current `PRAGMA user_version` schema version for `ptyd.db`.
-pub const PTYD_DB_SCHEMA_VERSION: u32 = 2;
+pub const PTYD_DB_SCHEMA_VERSION: u32 = 3;
+
+/// Maximum number of decoupled auth provider bindings persisted per session.
+pub const MAX_AUTH_BINDINGS: usize = 16;
 
 /// SQLite 3 file header magic bytes (`[0..16]`).
 pub const SQLITE_MAGIC: &[u8; 16] = b"SQLite format 3\0";
@@ -242,6 +245,104 @@ pub struct FolderDeleteReport {
     pub ungrouped_session_ids: Vec<String>,
 }
 
+/// Decoupled per-session auth provider binding (`provider` + optional `profile` pin).
+/// Stores metadata slugs only — never raw credentials or Keychain payloads.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct AuthBinding {
+    pub provider: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
+}
+
+impl<'de> Deserialize<'de> for AuthBinding {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Obj {
+            provider: String,
+            #[serde(default)]
+            profile: Option<String>,
+        }
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Wire {
+            Slug(String),
+            Obj(Obj),
+        }
+        match Wire::deserialize(deserializer)? {
+            Wire::Slug(provider) => Ok(Self {
+                provider,
+                profile: None,
+            }),
+            Wire::Obj(obj) => Ok(Self {
+                provider: obj.provider,
+                profile: obj.profile,
+            }),
+        }
+    }
+}
+
+/// Validates and normalizes decoupled session auth bindings, rejecting raw credentials,
+/// malformed slugs, oversized lists, and duplicate providers fail-closed.
+pub fn validate_auth_bindings(bindings: &[AuthBinding]) -> Result<Vec<AuthBinding>, DbError> {
+    if bindings.len() > MAX_AUTH_BINDINGS {
+        return Err(DbError::InvalidInput(format!(
+            "auth_bindings exceed maximum of {MAX_AUTH_BINDINGS}"
+        )));
+    }
+    let mut seen = std::collections::HashSet::with_capacity(bindings.len());
+    let mut out = Vec::with_capacity(bindings.len());
+    for binding in bindings {
+        let provider = binding.provider.trim();
+        if owo_ctl::keychain::contains_raw_credential(provider) {
+            return Err(DbError::InvalidInput(
+                "raw credential material is forbidden in auth_bindings.provider".into(),
+            ));
+        }
+        let normalized_provider = owo_ctl::session_presets::validate_agent_kind(provider)
+            .map_err(|_| DbError::InvalidInput("invalid auth_bindings provider slug".into()))?;
+        if normalized_provider == "shell" || provider == "generic_shell" {
+            return Err(DbError::InvalidInput(
+                "invalid auth_bindings provider slug".into(),
+            ));
+        }
+        if !seen.insert(normalized_provider.clone()) {
+            return Err(DbError::InvalidInput(format!(
+                "duplicate provider '{normalized_provider}' in auth_bindings"
+            )));
+        }
+        let profile = match binding.profile.as_deref() {
+            Some(raw_profile) => {
+                let trimmed = raw_profile.trim();
+                if owo_ctl::keychain::contains_raw_credential(trimmed) {
+                    return Err(DbError::InvalidInput(
+                        "raw credential material is forbidden in auth_bindings.profile".into(),
+                    ));
+                }
+                let bytes = trimmed.as_bytes();
+                if bytes.is_empty()
+                    || bytes.len() > 64
+                    || !bytes[0].is_ascii_alphanumeric()
+                    || !bytes.iter().all(|&b| {
+                        b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'@' | b':')
+                    })
+                {
+                    return Err(DbError::InvalidInput(
+                        "invalid auth_bindings profile slug".into(),
+                    ));
+                }
+                Some(trimmed.to_owned())
+            }
+            None => None,
+        };
+        out.push(AuthBinding {
+            provider: normalized_provider,
+            profile,
+        });
+    }
+    Ok(out)
+}
+
 /// Persisted PTY session metadata in `ptyd.db`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionRecord {
@@ -260,6 +361,10 @@ pub struct SessionRecord {
     pub provider: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auth_profile: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub auth_bindings: Vec<AuthBinding>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ssh_target: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -285,6 +390,8 @@ pub struct NewSessionRecord {
     pub rows: u16,
     pub provider: Option<String>,
     pub auth_profile: Option<String>,
+    pub agent_kind: Option<String>,
+    pub auth_bindings: Vec<AuthBinding>,
     pub ssh_target: Option<String>,
     pub program: Option<String>,
     pub args: Option<Vec<String>>,
@@ -304,7 +411,7 @@ pub struct CachedArtifactRecord {
 }
 
 /// Forward-only schema migrations for `~/.owo/products/ptyd/ptyd.db`.
-const PTYD_DB_MIGRATIONS: [Migration; 2] = [
+const PTYD_DB_MIGRATIONS: [Migration; 3] = [
     Migration {
         version: 1,
         name: "genesis_ptyd_sessions_folders_cache",
@@ -352,12 +459,20 @@ CREATE TABLE IF NOT EXISTS artifact_cache (
 "#,
     },
     Migration {
-        version: PTYD_DB_SCHEMA_VERSION,
+        version: 2,
         name: "persist_session_spawn_metadata",
         sql: r#"
 ALTER TABLE sessions ADD COLUMN ssh_target TEXT;
 ALTER TABLE sessions ADD COLUMN program TEXT;
 ALTER TABLE sessions ADD COLUMN args_json TEXT;
+"#,
+    },
+    Migration {
+        version: PTYD_DB_SCHEMA_VERSION,
+        name: "persist_session_agent_kind_and_auth_bindings",
+        sql: r#"
+ALTER TABLE sessions ADD COLUMN agent_kind TEXT;
+ALTER TABLE sessions ADD COLUMN auth_bindings_json TEXT;
 "#,
     },
 ];
@@ -1534,6 +1649,33 @@ impl PtydStore {
         let cols = input.cols.max(1);
         let rows = input.rows.max(1);
 
+        let validated_agent_kind = match input.agent_kind.as_deref() {
+            Some(raw_kind) => {
+                let trimmed = raw_kind.trim();
+                if owo_ctl::keychain::contains_raw_credential(trimmed) {
+                    return Err(DbError::InvalidInput(
+                        "raw credential material is forbidden in agent_kind".into(),
+                    ));
+                }
+                Some(
+                    owo_ctl::session_presets::validate_agent_kind(trimmed)
+                        .map_err(|err| DbError::InvalidInput(err.to_string()))?,
+                )
+            }
+            None => None,
+        };
+        let validated_bindings = validate_auth_bindings(&input.auth_bindings)?;
+        let auth_bindings_json = if validated_bindings.is_empty() {
+            None
+        } else {
+            Some(
+                serde_json::to_string(&validated_bindings).map_err(|source| DbError::Json {
+                    context: "serialize session auth_bindings".into(),
+                    source,
+                })?,
+            )
+        };
+
         let args_json = input
             .args
             .as_ref()
@@ -1549,8 +1691,9 @@ impl PtydStore {
             "INSERT INTO sessions (
                 session_id, title, folder_id, host_id, transport, command, cwd,
                 cols, rows, provider, auth_profile, status, scrollback,
-                created_ts_ms, updated_ts_ms, ssh_target, program, args_json
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 'running', x'', ?12, ?13, ?14, ?15, ?16)",
+                created_ts_ms, updated_ts_ms, ssh_target, program, args_json,
+                agent_kind, auth_bindings_json
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 'running', x'', ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
             params![
                 session_id,
                 title,
@@ -1567,7 +1710,9 @@ impl PtydStore {
                 now_i64,
                 input.ssh_target,
                 input.program,
-                args_json
+                args_json,
+                validated_agent_kind,
+                auth_bindings_json
             ],
         );
 
@@ -1584,6 +1729,8 @@ impl PtydStore {
                 rows,
                 provider: input.provider.clone(),
                 auth_profile: input.auth_profile.clone(),
+                agent_kind: validated_agent_kind,
+                auth_bindings: validated_bindings,
                 ssh_target: input.ssh_target.clone(),
                 program: input.program.clone(),
                 args: input.args.clone(),
@@ -1613,7 +1760,7 @@ impl PtydStore {
             .query_row(
                 "SELECT session_id, title, folder_id, host_id, transport, command, cwd,
                         cols, rows, provider, auth_profile, status, created_ts_ms, updated_ts_ms,
-                        ssh_target, program, args_json
+                        ssh_target, program, args_json, agent_kind, auth_bindings_json
                  FROM sessions WHERE session_id = ?1",
                 params![session_id],
                 row_to_session,
@@ -1629,7 +1776,7 @@ impl PtydStore {
             .prepare(
                 "SELECT session_id, title, folder_id, host_id, transport, command, cwd,
                         cols, rows, provider, auth_profile, status, created_ts_ms, updated_ts_ms,
-                        ssh_target, program, args_json
+                        ssh_target, program, args_json, agent_kind, auth_bindings_json
                  FROM sessions
                  ORDER BY created_ts_ms ASC, session_id ASC",
             )
@@ -1652,7 +1799,7 @@ impl PtydStore {
             .prepare(
                 "SELECT session_id, title, folder_id, host_id, transport, command, cwd,
                         cols, rows, provider, auth_profile, status, created_ts_ms, updated_ts_ms,
-                        ssh_target, program, args_json, length(scrollback)
+                        ssh_target, program, args_json, agent_kind, auth_bindings_json, length(scrollback)
                  FROM sessions
                  ORDER BY created_ts_ms ASC, session_id ASC",
             )
@@ -1660,7 +1807,7 @@ impl PtydStore {
         let rows = stmt
             .query_map([], |row| {
                 let rec = row_to_session(row)?;
-                let len_raw: i64 = row.get(17)?;
+                let len_raw: i64 = row.get(19)?;
                 Ok((rec, usize::try_from(len_raw).unwrap_or(0)))
             })
             .map_err(|err| DbError::sqlite("query list_sessions_with_scrollback_len", err))?;
@@ -1876,6 +2023,39 @@ impl PtydStore {
         Ok(())
     }
 
+    /// Updates a session's decoupled `auth_bindings_json` metadata (zero raw secrets).
+    pub fn update_session_auth_bindings(
+        &self,
+        session_id: &str,
+        bindings: &[AuthBinding],
+    ) -> Result<(), DbError> {
+        let validated = validate_auth_bindings(bindings)?;
+        let encoded = if validated.is_empty() {
+            None
+        } else {
+            Some(
+                serde_json::to_string(&validated).map_err(|source| DbError::Json {
+                    context: "serialize session auth_bindings".into(),
+                    source,
+                })?,
+            )
+        };
+        let now_i64 = i64::try_from(now_unix_ms()).unwrap_or(i64::MAX);
+        let updated = self
+            .conn
+            .execute(
+                "UPDATE sessions SET auth_bindings_json = ?1, updated_ts_ms = ?2 WHERE session_id = ?3",
+                params![encoded, now_i64, session_id],
+            )
+            .map_err(|err| DbError::sqlite("update session auth_bindings", err))?;
+        if updated == 0 {
+            return Err(DbError::NotFound(format!(
+                "session '{session_id}' not found"
+            )));
+        }
+        Ok(())
+    }
+
     /// Persists a bounded scrollback snapshot (`<= 4 MiB`) for a session.
     pub fn save_session_scrollback(
         &self,
@@ -2012,7 +2192,12 @@ fn row_to_session(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionRecord> {
     let ssh_target: Option<String> = row.get(14)?;
     let program: Option<String> = row.get(15)?;
     let args_json: Option<String> = row.get(16)?;
+    let agent_kind: Option<String> = row.get(17)?;
+    let auth_bindings_json: Option<String> = row.get(18)?;
     let args = args_json.and_then(|raw| serde_json::from_str::<Vec<String>>(&raw).ok());
+    let auth_bindings = auth_bindings_json
+        .and_then(|raw| serde_json::from_str::<Vec<AuthBinding>>(&raw).ok())
+        .unwrap_or_default();
     Ok(SessionRecord {
         session_id: row.get(0)?,
         title: row.get(1)?,
@@ -2025,6 +2210,8 @@ fn row_to_session(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionRecord> {
         rows: u16::try_from(rows_raw).unwrap_or(24),
         provider: row.get(9)?,
         auth_profile: row.get(10)?,
+        agent_kind,
+        auth_bindings,
         ssh_target,
         program,
         args,
@@ -2113,6 +2300,8 @@ mod tests {
                 rows: 24,
                 provider: None,
                 auth_profile: None,
+                agent_kind: None,
+                auth_bindings: Vec::new(),
                 ssh_target: None,
                 program: Some("/bin/sh".to_owned()),
                 args: Some(Vec::new()),
@@ -2155,6 +2344,8 @@ mod tests {
             rows: 24,
             provider: None,
             auth_profile: None,
+            agent_kind: None,
+            auth_bindings: Vec::new(),
             ssh_target: None,
             program: Some("/bin/sh".to_owned()),
             args: Some(Vec::new()),

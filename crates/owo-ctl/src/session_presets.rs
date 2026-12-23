@@ -18,6 +18,8 @@ pub const MAX_CUSTOM_SESSION_PRESETS: usize = 32;
 pub const MAX_PRESET_SETUP_COMMANDS: usize = 8;
 /// Maximum number of CLI arguments permitted per preset command.
 pub const MAX_PRESET_ARGS: usize = 32;
+/// Maximum number of decoupled auth providers bound per preset.
+pub const MAX_PRESET_AUTH_PROVIDERS: usize = 16;
 /// Maximum length of a preset slug ID.
 pub const MAX_PRESET_ID_LEN: usize = 64;
 /// Maximum length of a preset display name.
@@ -89,6 +91,9 @@ pub struct CustomSessionPreset {
     /// Arguments passed to `command` (e.g. `["--dangerously-skip-permissions"]`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub args: Vec<String>,
+    /// Optional decoupled model/cloud auth provider slugs bound on launch (e.g. `["anthropic", "openai"]`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub auth_providers: Vec<String>,
 }
 
 fn default_agent_kind() -> String {
@@ -350,6 +355,26 @@ impl CustomSessionPreset {
                 return Err(SessionPresetError::InvalidCommand(
                     "command arguments cannot contain NUL or newline characters".into(),
                 ));
+            }
+        }
+
+        if self.auth_providers.len() > MAX_PRESET_AUTH_PROVIDERS {
+            return Err(SessionPresetError::InvalidField(format!(
+                "auth_providers exceed maximum of {MAX_PRESET_AUTH_PROVIDERS}"
+            )));
+        }
+        let mut seen_providers = HashSet::with_capacity(self.auth_providers.len());
+        for provider in &self.auth_providers {
+            let normalized = validate_agent_kind(provider)?;
+            if normalized == "shell" || provider == "generic_shell" {
+                return Err(SessionPresetError::InvalidField(format!(
+                    "invalid auth_provider '{provider}'"
+                )));
+            }
+            if !seen_providers.insert(provider.as_str()) {
+                return Err(SessionPresetError::InvalidField(format!(
+                    "duplicate auth_provider '{provider}'"
+                )));
             }
         }
 
@@ -636,6 +661,7 @@ mod tests {
             ],
             command: "agy".into(),
             args: vec!["--dangerously-skip-permissions".into()],
+            auth_providers: Vec::new(),
         }
     }
 
@@ -731,6 +757,28 @@ mod tests {
 
         let dup = sample_agy_preset();
         assert!(validate_preset_list(&[dup.clone(), dup]).is_err());
+
+        let mut valid_providers = sample_agy_preset();
+        valid_providers.auth_providers = vec!["anthropic".into(), "openai".into(), "bedrock".into()];
+        assert!(valid_providers.validate().is_ok());
+
+        let mut dup_providers = sample_agy_preset();
+        dup_providers.auth_providers = vec!["anthropic".into(), "anthropic".into()];
+        assert!(dup_providers.validate().is_err());
+
+        let mut bad_provider = sample_agy_preset();
+        bad_provider.auth_providers = vec!["-anthropic".into()];
+        assert!(bad_provider.validate().is_err());
+
+        let mut shell_provider = sample_agy_preset();
+        shell_provider.auth_providers = vec!["shell".into()];
+        assert!(shell_provider.validate().is_err());
+
+        let mut too_many_providers = sample_agy_preset();
+        too_many_providers.auth_providers = (0..=MAX_PRESET_AUTH_PROVIDERS)
+            .map(|i| format!("p{i}"))
+            .collect();
+        assert!(too_many_providers.validate().is_err());
     }
 
     #[test]

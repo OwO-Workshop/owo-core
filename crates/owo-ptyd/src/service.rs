@@ -25,6 +25,7 @@ use owo_ctl::{
     RESERVED_HOST_ALL, RESERVED_HOST_LOCAL,
 };
 use owo_ctl::agent_registry::AgentRegistry;
+use owo_ctl::keychain::{KeychainBackend, KeychainRef, MacOsKeychainBackend};
 use owo_ctl::session_presets::validate_agent_kind;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -39,21 +40,21 @@ use crate::agent_profile::{
 };
 use crate::db::{
     default_ptyd_data_dir, default_ssh_control_dir, default_ssh_control_dir_path,
-    ensure_hardened_dir, DbError, FolderDeleteReport, FolderRecord, NewSessionRecord, PtydStore,
-    SessionRecord,
+    ensure_hardened_dir, validate_auth_bindings, AuthBinding, DbError, FolderDeleteReport,
+    FolderRecord, NewSessionRecord, PtydStore, SessionRecord,
 };
 use crate::multibox::{
     build_handoff_resume_prompt, build_handoff_write_prompt, build_ssh_control_check_args,
     build_ssh_control_exit_args, build_ssh_session_args, build_ssm_session_args,
     prepare_handoff_markdown_path, provider_profile_env_vars, validate_auth_label,
     validate_control_path_str, ArtifactPullOutcome, ArtifactPuller, AuthHandoffReport,
-    AuthRotationHook, AuthSwitchTier, BoxLinkSnapshot, BoxLinkTracker, CommandRunner,
-    FilePushOutcome, LinkState, MultiBoxError, NoopAuthRotationHook, SystemCommandRunner,
-    TransportKind,
+    AuthRefResolver, AuthRotationHook, AuthSwitchTier, BoxLinkSnapshot, BoxLinkTracker,
+    CommandRunner, FilePushOutcome, LinkState, MultiBoxError, NoopAuthRotationHook,
+    ResolvedAuthRef, SystemCommandRunner, TransportKind, UnconfiguredAuthRefResolver,
 };
 use crate::pty::{
-    LivePtySession, PtyError, PtyLogChunk, PtySpawnConfig, PtyTelemetryEvent, PtyTelemetryUpdate,
-    ReplayFraming, DEFAULT_PTY_LOG_QUEUE_CAPACITY,
+    EphemeralSecretEnv, LivePtySession, PtyError, PtyLogChunk, PtySpawnConfig, PtyTelemetryEvent,
+    PtyTelemetryUpdate, ReplayFraming, DEFAULT_PTY_LOG_QUEUE_CAPACITY,
 };
 use crate::ring::{
     count_logical_lines, tail_lines_slice, DEFAULT_MAX_RING_BYTES, DEFAULT_MAX_RING_LINES,
@@ -390,6 +391,72 @@ impl WorkspaceResolver for OwodWorkspaceResolver {
     }
 }
 
+/// Live `owod.sock`-backed [`AuthRefResolver`] querying read-only, metadata-only
+/// `auth.resolve_ref` from `owo-authd` (never transfers raw credential bytes over `owod.sock`).
+#[derive(Debug, Clone)]
+pub struct OwodAuthRefResolver {
+    socket_path: PathBuf,
+}
+
+impl OwodAuthRefResolver {
+    /// Creates an [`OwodAuthRefResolver`] targeting `socket_path` (`owod.sock`).
+    #[must_use]
+    pub fn new(socket_path: PathBuf) -> Self {
+        Self { socket_path }
+    }
+}
+
+impl AuthRefResolver for OwodAuthRefResolver {
+    fn resolve_ref(
+        &self,
+        host_id: &str,
+        provider: &str,
+        profile: Option<&str>,
+    ) -> Result<ResolvedAuthRef, MultiBoxError> {
+        let hello = HelloParams {
+            protocol: PROTOCOL_NAME.to_owned(),
+            protocol_version: PROTOCOL_VERSION,
+            min_protocol_version: PROTOCOL_VERSION,
+            spec_version: None,
+            max_frame_bytes: MAX_FRAME_BYTES as u32,
+            role: PeerRole::Client,
+            client: ClientIdentity {
+                instance_id: format!("owo-ptyd-ref-{}", std::process::id()),
+                version: env!("CARGO_PKG_VERSION").to_owned(),
+                pid: std::process::id(),
+                service_id: None,
+            },
+            capabilities: Vec::new(),
+            features: Vec::new(),
+            required_features: Vec::new(),
+        };
+        let mut client = CtlClient::connect(&self.socket_path, Duration::from_secs(2))
+            .map_err(|err| MultiBoxError::AuthHandoffFailed(format!("connect owod: {err}")))?;
+        let _ = client
+            .handshake(&hello)
+            .map_err(|err| MultiBoxError::AuthHandoffFailed(format!("owod handshake: {err}")))?;
+
+        let mut args = Map::new();
+        args.insert("host_id".to_owned(), Value::String(host_id.to_owned()));
+        args.insert("provider".to_owned(), Value::String(provider.to_owned()));
+        if let Some(p) = profile {
+            args.insert("profile".to_owned(), Value::String(p.to_owned()));
+        }
+        let mut params = Map::new();
+        params.insert("service_id".to_owned(), Value::String("auth".to_owned()));
+        params.insert("action".to_owned(), Value::String("resolve_ref".to_owned()));
+        params.insert("arguments".to_owned(), Value::Object(args));
+
+        let res = client
+            .call("service.call", params)
+            .map_err(|err| MultiBoxError::AuthHandoffFailed(format!("auth.resolve_ref: {err}")))?;
+        let resolved: ResolvedAuthRef = serde_json::from_value(Value::Object(res))
+            .map_err(|err| MultiBoxError::AuthHandoffFailed(format!("parse auth.resolve_ref: {err}")))?;
+        resolved.validate()?;
+        Ok(resolved)
+    }
+}
+
 /// Live `owod.sock`-backed [`AuthRotationHook`] that queries `owo-authd` (`auth.list`) for
 /// target profile metadata (`config_dir`) and builds provider-specific child environment overrides
 /// (`AWS_PROFILE`, `CODEX_HOME`, `CLAUDE_CONFIG_DIR`) without ever persisting raw secrets.
@@ -536,6 +603,8 @@ pub struct PtydConfig {
     pub clock: Arc<dyn Clock + Send + Sync>,
     pub command_runner: Arc<dyn CommandRunner>,
     pub auth_hook: Arc<dyn AuthRotationHook>,
+    pub auth_ref_resolver: Arc<dyn AuthRefResolver>,
+    pub keychain: Arc<dyn KeychainBackend>,
     pub workspace_resolver: Arc<dyn WorkspaceResolver>,
 }
 
@@ -565,6 +634,8 @@ impl PtydConfig {
             clock: Arc::new(UptimeClock::new()),
             command_runner: Arc::new(SystemCommandRunner),
             auth_hook: Arc::new(NoopAuthRotationHook),
+            auth_ref_resolver: Arc::new(UnconfiguredAuthRefResolver),
+            keychain: Arc::new(MacOsKeychainBackend::new()),
             workspace_resolver: Arc::new(UnconfiguredWorkspaceResolver),
         }
     }
@@ -723,6 +794,10 @@ pub struct CreateSessionParams {
     pub provider: Option<String>,
     #[serde(default)]
     pub auth_profile: Option<String>,
+    #[serde(default)]
+    pub agent_kind: Option<String>,
+    #[serde(default)]
+    pub auth_bindings: Vec<AuthBinding>,
     /// When `false`, registers session metadata in `ptyd.db` without spawning a local PTY child.
     #[serde(default = "default_true")]
     pub spawn_pty: bool,
@@ -941,7 +1016,7 @@ pub fn build_ability_manifest() -> AbilityManifest {
         commands: vec![
             cmd(
                 "agent",
-                "Agent CRUD",
+                "Agents",
                 RiskTier::Write,
                 Reversibility::Reversible,
                 false,
@@ -949,7 +1024,7 @@ pub fn build_ability_manifest() -> AbilityManifest {
             ),
             cmd(
                 "preset",
-                "Preset CRUD",
+                "Presets",
                 RiskTier::Write,
                 Reversibility::Reversible,
                 false,
@@ -957,7 +1032,7 @@ pub fn build_ability_manifest() -> AbilityManifest {
             ),
             cmd(
                 "session_create",
-                "Create PTY",
+                "Create",
                 RiskTier::Write,
                 Reversibility::Reversible,
                 false,
@@ -977,6 +1052,8 @@ pub fn build_ability_manifest() -> AbilityManifest {
                         ("rows", "integer"),
                         ("provider", "string"),
                         ("auth_profile", "string"),
+                        ("agent_kind", "string"),
+                        ("auth_bindings", "array"),
                         ("spawn_pty", "boolean"),
                     ],
                 ),
@@ -1002,7 +1079,7 @@ pub fn build_ability_manifest() -> AbilityManifest {
             ),
             cmd(
                 "session_move",
-                "Group/ungroup",
+                "Move",
                 RiskTier::Write,
                 Reversibility::Reversible,
                 true,
@@ -1013,7 +1090,7 @@ pub fn build_ability_manifest() -> AbilityManifest {
             ),
             cmd(
                 "session_set_cwd",
-                "Set CWD",
+                "CWD",
                 RiskTier::Write,
                 Reversibility::Reversible,
                 true,
@@ -1024,7 +1101,7 @@ pub fn build_ability_manifest() -> AbilityManifest {
             ),
             cmd(
                 "helper",
-                "Helper turn",
+                "Helper",
                 RiskTier::Write,
                 Reversibility::Irreversible,
                 false,
@@ -1032,7 +1109,7 @@ pub fn build_ability_manifest() -> AbilityManifest {
             ),
             cmd(
                 "session_send",
-                "Send UTF-8",
+                "Send",
                 RiskTier::Write,
                 Reversibility::Irreversible,
                 false,
@@ -1043,7 +1120,7 @@ pub fn build_ability_manifest() -> AbilityManifest {
             ),
             cmd(
                 "session_resize",
-                "Resize PTY",
+                "Resize",
                 RiskTier::Write,
                 Reversibility::Reversible,
                 true,
@@ -1060,7 +1137,7 @@ pub fn build_ability_manifest() -> AbilityManifest {
             ),
             cmd(
                 "session_scrollback",
-                "Read ≤192 KiB",
+                "Scrollback",
                 RiskTier::ReadOnly,
                 Reversibility::Reversible,
                 true,
@@ -1143,7 +1220,7 @@ pub fn build_ability_manifest() -> AbilityManifest {
             ),
             cmd(
                 "box_register",
-                "Add host",
+                "Add",
                 RiskTier::Write,
                 Reversibility::Reversible,
                 true,
@@ -1197,7 +1274,7 @@ pub fn build_ability_manifest() -> AbilityManifest {
             ),
             cmd(
                 "artifact_list",
-                "List files",
+                "List",
                 RiskTier::ReadOnly,
                 Reversibility::Reversible,
                 true,
@@ -1205,7 +1282,7 @@ pub fn build_ability_manifest() -> AbilityManifest {
             ),
             cmd(
                 "artifact_open",
-                "Open file",
+                "Open",
                 RiskTier::Write,
                 Reversibility::Irreversible,
                 false,
@@ -1213,7 +1290,7 @@ pub fn build_ability_manifest() -> AbilityManifest {
             ),
             cmd(
                 "artifact_pull",
-                "Cache remote file",
+                "Pull",
                 RiskTier::ReadOnly,
                 Reversibility::Reversible,
                 true,
@@ -1224,7 +1301,7 @@ pub fn build_ability_manifest() -> AbilityManifest {
             ),
             cmd(
                 "file_push",
-                "Upload via SSH",
+                "Push",
                 RiskTier::Write,
                 Reversibility::Reversible,
                 false,
@@ -1240,7 +1317,7 @@ pub fn build_ability_manifest() -> AbilityManifest {
             ),
             cmd(
                 "auth_handoff",
-                "Switch or hand off",
+                "Handoff",
                 RiskTier::Write,
                 Reversibility::Compensatable,
                 false,
@@ -1257,19 +1334,19 @@ pub fn build_ability_manifest() -> AbilityManifest {
         events: vec![
             EventSpec {
                 topic: "ptyd.session.changed".to_owned(),
-                description: "Session changed.".to_owned(),
+                description: "Session".to_owned(),
                 payload_schema: None,
                 extra: Map::new(),
             },
             EventSpec {
                 topic: "ptyd.folder.changed".to_owned(),
-                description: "Folder changed.".to_owned(),
+                description: "Folder".to_owned(),
                 payload_schema: None,
                 extra: Map::new(),
             },
             EventSpec {
                 topic: "ptyd.link.changed".to_owned(),
-                description: "Host link changed.".to_owned(),
+                description: "Link".to_owned(),
                 payload_schema: None,
                 extra: Map::new(),
             },
@@ -1373,6 +1450,116 @@ impl PtydService {
     pub fn set_workspace_resolver(&mut self, resolver: Arc<dyn WorkspaceResolver>) {
         self.config.workspace_resolver = resolver;
         self.has_custom_workspace_resolver = true;
+    }
+
+    /// Replaces the [`AuthRefResolver`] used to query metadata-only `auth.resolve_ref`.
+    pub fn set_auth_ref_resolver(&mut self, resolver: Arc<dyn AuthRefResolver>) {
+        self.config.auth_ref_resolver = resolver;
+    }
+
+    /// Replaces the [`KeychainBackend`] used for in-process Keychain reads (e.g. `MemoryKeychainBackend` in tests).
+    pub fn set_keychain(&mut self, keychain: Arc<dyn KeychainBackend>) {
+        self.config.keychain = keychain;
+    }
+
+    /// Returns the non-secret cached `PtySpawnConfig::env` slice for `session_id` (read-only audit seam).
+    #[must_use]
+    pub fn cached_spawn_env(&self, session_id: &str) -> Option<&[(String, String)]> {
+        self.spawn_configs
+            .get(session_id.trim())
+            .map(|cfg| cfg.env.as_slice())
+    }
+
+    /// Resolves metadata-only `auth.resolve_ref` references and loads Keychain items directly
+    /// in-process into a zeroizing [`EphemeralSecretEnv`] bundle.
+    ///
+    /// - Explicit `bindings` (non-empty) are fail-closed: every bound provider must resolve
+    ///   and any declared `keychain_ref` must exist in the Keychain backend.
+    /// - Legacy single-provider sessions (empty `bindings` with `legacy_provider`) resolve
+    ///   best-effort when an `auth.resolve_ref` resolver is configured so legacy hubs without
+    ///   `owo-authd` continue working unchanged.
+    fn resolve_spawn_auth_bundle(
+        &self,
+        host_id: &str,
+        bindings: &[AuthBinding],
+        legacy_provider: Option<&str>,
+        legacy_profile: Option<&str>,
+    ) -> Result<(Vec<(String, String)>, EphemeralSecretEnv), PtydError> {
+        let mut non_secret_env: Vec<(String, String)> = Vec::new();
+        let mut secrets = EphemeralSecretEnv::new();
+
+        if !bindings.is_empty() {
+            for binding in bindings {
+                let resolved = self.config.auth_ref_resolver.resolve_ref(
+                    host_id,
+                    &binding.provider,
+                    binding.profile.as_deref(),
+                )?;
+                self.collect_resolved_auth_ref(&resolved, true, &mut non_secret_env, &mut secrets)?;
+            }
+            return Ok((non_secret_env, secrets));
+        }
+
+        if let Some(prov) = legacy_provider {
+            if !self.config.auth_ref_resolver.is_unconfigured() {
+                if let Ok(resolved) =
+                    self.config
+                        .auth_ref_resolver
+                        .resolve_ref(host_id, prov, legacy_profile)
+                {
+                    if resolved.validate().is_ok() {
+                        let _ = self.collect_resolved_auth_ref(
+                            &resolved,
+                            false,
+                            &mut non_secret_env,
+                            &mut secrets,
+                        );
+                    }
+                }
+            }
+        }
+
+        Ok((non_secret_env, secrets))
+    }
+
+    fn collect_resolved_auth_ref(
+        &self,
+        resolved: &ResolvedAuthRef,
+        fail_closed: bool,
+        non_secret_env: &mut Vec<(String, String)>,
+        secrets: &mut EphemeralSecretEnv,
+    ) -> Result<(), PtydError> {
+        resolved.validate()?;
+        for (env_name, env_val) in &resolved.non_secret_env {
+            non_secret_env.retain(|(existing, _)| existing != env_name);
+            non_secret_env.push((env_name.clone(), env_val.clone()));
+        }
+        if let Some(ref uri) = resolved.keychain_ref {
+            let kref = KeychainRef::parse_uri(uri)?;
+            let expected = KeychainRef::for_profile(
+                &resolved.host_id,
+                &resolved.provider,
+                &resolved.profile,
+            )?;
+            if kref != expected {
+                return Err(PtydError::MultiBox(MultiBoxError::AuthHandoffFailed(
+                    "keychain_ref ownership mismatch".into(),
+                )));
+            }
+            match self.config.keychain.load_credential(&kref)? {
+                Some(cred_blob) => secrets.push(resolved.env_var.clone(), cred_blob),
+                None if fail_closed => {
+                    return Err(PtydError::MultiBox(MultiBoxError::AuthHandoffFailed(
+                        format!(
+                            "Keychain item missing for provider '{}' profile '{}'",
+                            resolved.provider, resolved.profile
+                        ),
+                    )));
+                }
+                None => {}
+            }
+        }
+        Ok(())
     }
 
     /// Shared receiver for non-blocking semantic PTY lifecycle/activity events (`kind = "event"`).
@@ -1486,6 +1673,18 @@ impl PtydService {
                 self.boxes.get(&host_id).and_then(|b| b.ssh_target)
             }
         });
+        let validated_bindings = validate_auth_bindings(&params.auth_bindings)?;
+        let ephemeral_auth = if params.spawn_pty {
+            Some(self.resolve_spawn_auth_bundle(
+                &host_id,
+                &validated_bindings,
+                params.provider.as_deref(),
+                params.auth_profile.as_deref(),
+            )?)
+        } else {
+            None
+        };
+
         let record = self.store.create_session(&NewSessionRecord {
             session_id: raw_session_id,
             title: params.title,
@@ -1498,6 +1697,8 @@ impl PtydService {
             rows: params.rows,
             provider: params.provider,
             auth_profile: params.auth_profile,
+            agent_kind: params.agent_kind,
+            auth_bindings: validated_bindings,
             ssh_target: persisted_ssh_target,
             program: Some(program.clone()),
             args: Some(args.clone()),
@@ -1505,7 +1706,7 @@ impl PtydService {
         // Always key live maps and views by the canonical trimmed `record.session_id`.
         let canonical_id = record.session_id.clone();
 
-        if params.spawn_pty {
+        if let Some((ephemeral_non_secret, ephemeral_secrets)) = ephemeral_auth {
             let spawn_cfg = PtySpawnConfig {
                 program,
                 args,
@@ -1517,9 +1718,11 @@ impl PtydService {
                 max_ring_lines: self.config.max_ring_lines,
                 initial_scrollback: Vec::new(),
             };
-            match LivePtySession::spawn_with_sinks(
+            match LivePtySession::spawn_with_sinks_and_ephemeral_env(
                 canonical_id.clone(),
                 &spawn_cfg,
+                &ephemeral_non_secret,
+                ephemeral_secrets,
                 Some(self.log_tx.clone()),
                 Some(self.telemetry_tx.clone()),
             ) {
@@ -1571,7 +1774,7 @@ impl PtydService {
                 &program,
                 &args,
                 fg_proc.as_deref(),
-                record.provider.as_deref(),
+                record.agent_kind.as_deref().or(record.provider.as_deref()),
                 registry,
             );
             apply_explicit_agent_profile(&mut agent_profile, explicit_telemetry.as_ref());
@@ -1664,7 +1867,7 @@ impl PtydService {
                 &program,
                 &args,
                 None,
-                record.provider.as_deref(),
+                record.agent_kind.as_deref().or(record.provider.as_deref()),
                 registry,
             );
             apply_explicit_agent_profile(&mut agent_profile, explicit_telemetry.as_ref());
@@ -2634,6 +2837,15 @@ impl PtydService {
             let Ok(mut cfg) = self.spawn_config_for_record(&rec) else {
                 continue;
             };
+            let Ok((ephemeral_non_secret, ephemeral_secrets)) = self.resolve_spawn_auth_bundle(
+                &rec.host_id,
+                &rec.auth_bindings,
+                rec.provider.as_deref(),
+                rec.auth_profile.as_deref(),
+            ) else {
+                let _ = self.store.update_session_status(&sid, "exited");
+                continue;
+            };
             if let Some(mut prev) = self.live_ptys.remove(&sid) {
                 if let Ok(snap) = prev.scrollback_snapshot() {
                     let _ = self.store.save_session_scrollback(&sid, &snap);
@@ -2647,9 +2859,11 @@ impl PtydService {
             } else if let Ok(Some(saved)) = self.store.load_session_scrollback(&sid) {
                 cfg.initial_scrollback = saved;
             }
-            match LivePtySession::spawn_with_sinks(
+            match LivePtySession::spawn_with_sinks_and_ephemeral_env(
                 sid.clone(),
                 &cfg,
+                &ephemeral_non_secret,
+                ephemeral_secrets,
                 Some(self.log_tx.clone()),
                 Some(self.telemetry_tx.clone()),
             ) {
@@ -2727,7 +2941,10 @@ impl PtydService {
             .store
             .list_sessions()?
             .into_iter()
-            .filter(|s| s.provider.as_deref() == Some(provider.as_str()))
+            .filter(|s| {
+                s.provider.as_deref() == Some(provider.as_str())
+                    || s.auth_bindings.iter().any(|b| b.provider == provider)
+            })
             .collect();
         let affected_ids: Vec<String> = matching.iter().map(|s| s.session_id.clone()).collect();
 
@@ -2747,8 +2964,14 @@ impl PtydService {
                     apply_env_overrides(&mut cfg.env, &extra_env);
                     self.spawn_configs.insert(sid.clone(), cfg);
                 }
-                self.store
-                    .update_session_auth_profile(sid, Some(&target_profile))?;
+                if rec.provider.as_deref() == Some(provider.as_str()) {
+                    self.store
+                        .update_session_auth_profile(sid, Some(&target_profile))?;
+                }
+                if rec.auth_bindings.iter().any(|b| b.provider == provider) {
+                    let updated = rebind_provider_profile(&rec.auth_bindings, &provider, &target_profile);
+                    self.store.update_session_auth_bindings(sid, &updated)?;
+                }
             }
             return Ok(AuthHandoffReport {
                 provider,
@@ -2805,6 +3028,10 @@ impl PtydService {
         }
 
         // (c) Invoke the registered auth rotation hook once (recovering stopped PTYs on error!).
+        let matching_by_id: HashMap<&str, &SessionRecord> = matching
+            .iter()
+            .map(|r| (r.session_id.as_str(), r))
+            .collect();
         let path_list: Vec<PathBuf> = handoff_paths.iter().map(|(_, p)| p.clone()).collect();
         if let Err(err) =
             self.config
@@ -2814,9 +3041,23 @@ impl PtydService {
             for sid in &stopped_live_ids {
                 if let Some(mut cfg) = self.spawn_configs.get(sid).cloned() {
                     cfg.initial_scrollback = preserved_scrollbacks.remove(sid).unwrap_or_default();
-                    if let Ok(recovered) = LivePtySession::spawn_with_sinks(
+                    let (ephemeral_non_secret, ephemeral_secrets) = matching_by_id
+                        .get(sid.as_str())
+                        .and_then(|rec| {
+                            self.resolve_spawn_auth_bundle(
+                                &rec.host_id,
+                                &rec.auth_bindings,
+                                rec.provider.as_deref(),
+                                rec.auth_profile.as_deref(),
+                            )
+                            .ok()
+                        })
+                        .unwrap_or_else(|| (Vec::new(), EphemeralSecretEnv::new()));
+                    if let Ok(recovered) = LivePtySession::spawn_with_sinks_and_ephemeral_env(
                         sid.clone(),
                         &cfg,
+                        &ephemeral_non_secret,
+                        ephemeral_secrets,
                         Some(self.log_tx.clone()),
                         Some(self.telemetry_tx.clone()),
                     ) {
@@ -2838,18 +3079,45 @@ impl PtydService {
         );
 
         // (d) Respawn each session under the new profile (reconstructing spawn config from
-        // `ptyd.db` when `owo-ptyd` restarted) without duplicating env vars or aborting siblings.
-        let matching_by_id: HashMap<&str, &SessionRecord> = matching
-            .iter()
-            .map(|r| (r.session_id.as_str(), r))
-            .collect();
+        // `ptyd.db` when `owo-ptyd` restarted) without duplicating env vars, storing secrets
+        // in `spawn_configs`/`ptyd.db`, or aborting siblings.
         let mut restarted_sessions = Vec::new();
         let mut first_spawn_err: Option<PtydError> = None;
         for (sid, handoff_path) in &handoff_paths {
-            let reconstructed = matching_by_id
-                .get(sid.as_str())
-                .and_then(|rec| self.spawn_config_for_record(rec).ok());
+            let rec_opt = matching_by_id.get(sid.as_str()).copied();
+            let updated_bindings = rec_opt
+                .map(|rec| {
+                    if rec.auth_bindings.iter().any(|b| b.provider == provider) {
+                        rebind_provider_profile(&rec.auth_bindings, &provider, &target_profile)
+                    } else {
+                        rec.auth_bindings.clone()
+                    }
+                })
+                .unwrap_or_default();
+            let reconstructed = rec_opt.and_then(|rec| self.spawn_config_for_record(rec).ok());
             if let Some(mut next_cfg) = reconstructed {
+                let host_id = rec_opt.map_or(RESERVED_HOST_LOCAL, |r| r.host_id.as_str());
+                let legacy_provider = rec_opt.and_then(|r| r.provider.as_deref());
+                let legacy_profile = if legacy_provider == Some(provider.as_str()) {
+                    Some(target_profile.as_str())
+                } else {
+                    rec_opt.and_then(|r| r.auth_profile.as_deref())
+                };
+                let (ephemeral_non_secret, ephemeral_secrets) = match self.resolve_spawn_auth_bundle(
+                    host_id,
+                    &updated_bindings,
+                    legacy_provider,
+                    legacy_profile,
+                ) {
+                    Ok(bundle) => bundle,
+                    Err(err) => {
+                        let _ = self.store.update_session_status(sid, "exited");
+                        if first_spawn_err.is_none() {
+                            first_spawn_err = Some(err);
+                        }
+                        continue;
+                    }
+                };
                 next_cfg.initial_scrollback = match preserved_scrollbacks.remove(sid) {
                     Some(snap) => snap,
                     None => self
@@ -2872,9 +3140,11 @@ impl PtydService {
                 ));
                 apply_env_overrides(&mut next_cfg.env, &extra_env);
 
-                match LivePtySession::spawn_with_sinks(
+                match LivePtySession::spawn_with_sinks_and_ephemeral_env(
                     sid.clone(),
                     &next_cfg,
+                    &ephemeral_non_secret,
+                    ephemeral_secrets,
                     Some(self.log_tx.clone()),
                     Some(self.telemetry_tx.clone()),
                 ) {
@@ -2886,8 +3156,15 @@ impl PtydService {
                         self.spawn_configs.insert(sid.clone(), next_cfg);
                         self.exited_telemetry_cleared.remove(sid);
                         let _ = self.store.update_session_status(sid, "running");
-                        self.store
-                            .update_session_auth_profile(sid, Some(&target_profile))?;
+                        if rec_opt.is_some_and(|r| r.provider.as_deref() == Some(provider.as_str()))
+                        {
+                            self.store
+                                .update_session_auth_profile(sid, Some(&target_profile))?;
+                        }
+                        if !updated_bindings.is_empty() {
+                            self.store
+                                .update_session_auth_bindings(sid, &updated_bindings)?;
+                        }
                         restarted_sessions.push(sid.clone());
                     }
                     Err(err) => {
@@ -2898,8 +3175,14 @@ impl PtydService {
                     }
                 }
             } else {
-                self.store
-                    .update_session_auth_profile(sid, Some(&target_profile))?;
+                if rec_opt.is_some_and(|r| r.provider.as_deref() == Some(provider.as_str())) {
+                    self.store
+                        .update_session_auth_profile(sid, Some(&target_profile))?;
+                }
+                if !updated_bindings.is_empty() {
+                    self.store
+                        .update_session_auth_bindings(sid, &updated_bindings)?;
+                }
             }
         }
 
@@ -3753,6 +4036,26 @@ fn is_unix_socket_stale_nonblocking(path: &Path, timeout: Duration) -> bool {
     }
 }
 
+fn rebind_provider_profile(
+    bindings: &[AuthBinding],
+    provider: &str,
+    target_profile: &str,
+) -> Vec<AuthBinding> {
+    bindings
+        .iter()
+        .map(|b| {
+            if b.provider == provider {
+                AuthBinding {
+                    provider: b.provider.clone(),
+                    profile: Some(target_profile.to_owned()),
+                }
+            } else {
+                b.clone()
+            }
+        })
+        .collect()
+}
+
 fn merge_handoff_env(
     base: Vec<(String, String)>,
     overrides: Vec<(String, String)>,
@@ -3823,6 +4126,10 @@ impl PtydDaemon {
         }
         if service.config.auth_hook.is_noop() {
             service.config.auth_hook = Arc::new(OwodAuthRotationHook::new(socket_path.clone()));
+        }
+        if service.config.auth_ref_resolver.is_unconfigured() {
+            service.config.auth_ref_resolver =
+                Arc::new(OwodAuthRefResolver::new(socket_path.clone()));
         }
         let log_rx = service.log_receiver();
         let service = Arc::new(Mutex::new(service));
@@ -4583,6 +4890,8 @@ mod set_cwd_tests {
             rows: 24,
             provider: None,
             auth_profile: None,
+            agent_kind: None,
+            auth_bindings: Vec::new(),
             spawn_pty: false,
         })?;
         let _ = svc.create_session(CreateSessionParams {
@@ -4600,6 +4909,8 @@ mod set_cwd_tests {
             rows: 24,
             provider: None,
             auth_profile: None,
+            agent_kind: None,
+            auth_bindings: Vec::new(),
             spawn_pty: false,
         })?;
 

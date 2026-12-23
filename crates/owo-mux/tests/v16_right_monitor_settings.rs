@@ -3683,6 +3683,7 @@ fn ticket_245_settings_default_cmd_n_selector_and_preset_controls() -> TestResul
         setup_commands: Vec::new(),
         command: "agy".into(),
         args: vec!["--dangerously-skip-permissions".into()],
+        auth_providers: Vec::new(),
     };
     shell.upsert_custom_session_preset(custom, false, 20_000)?;
     assert_eq!(shell.default_session_preset(), None);

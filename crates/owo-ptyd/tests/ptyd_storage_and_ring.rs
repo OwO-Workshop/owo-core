@@ -54,7 +54,7 @@ fn ptyd_db_enforces_0600_wal_fullfsync_migrations_bak_and_rollback() -> TestResu
     let (store_cur, out_cur) = PtydStore::open(&db_path)?;
     assert_eq!(out_cur.previous_version, 0);
     assert_eq!(out_cur.current_version, PTYD_DB_SCHEMA_VERSION);
-    assert_eq!(out_cur.applied_versions, vec![1, 2]);
+    assert_eq!(out_cur.applied_versions, vec![1, 2, 3]);
     assert!(out_cur.pre_migration_backup.is_none());
     assert!(out_cur.lkg_path.as_ref().is_some_and(|p| p.exists()));
 
@@ -155,7 +155,7 @@ fn ptyd_db_enforces_0600_wal_fullfsync_migrations_bak_and_rollback() -> TestResu
     assert_eq!(after_lkg.list_folders()?.len(), 1);
     drop(after_lkg);
 
-    // 5b. Verify real v1 -> v2 upgrade creates .pre-v2.bak and preserves legacy rows.
+    // 5b. Verify real v1 -> v3 upgrade creates .pre-v3.bak and preserves legacy rows.
     let v1_path = dir.path().join("legacy-v1.db");
     let (v1_store, v1_out) = PtydStore::open_with_migrations(&v1_path, &ptyd_db_migrations()[..1])?;
     assert_eq!(v1_out.current_version, 1);
@@ -169,17 +169,100 @@ fn ptyd_db_enforces_0600_wal_fullfsync_migrations_bak_and_rollback() -> TestResu
     drop(v1_store);
     let (upgraded, up_out) = PtydStore::open(&v1_path)?;
     assert_eq!(up_out.previous_version, 1);
-    assert_eq!(up_out.current_version, 2);
-    assert_eq!(up_out.applied_versions, vec![2]);
-    assert!(pre_migration_backup_path(&v1_path, 2).exists());
+    assert_eq!(up_out.current_version, 3);
+    assert_eq!(up_out.applied_versions, vec![2, 3]);
+    assert!(pre_migration_backup_path(&v1_path, 3).exists());
     let legacy = upgraded
         .get_session("legacy-1")?
-        .ok_or("legacy session missing after v1->v2 migration")?;
+        .ok_or("legacy session missing after v1->v3 migration")?;
     assert_eq!(legacy.command, "/bin/sh -l");
     assert_eq!(legacy.ssh_target, None);
     assert_eq!(legacy.program, None);
     assert_eq!(legacy.args, None);
+    assert_eq!(legacy.agent_kind, None);
+    assert!(legacy.auth_bindings.is_empty());
     drop(upgraded);
+
+    // 5c. Verify real v2 -> v3 upgrade creates 0600 .pre-v3.bak, updates db-versions.json,
+    // preserves legacy provider/auth_profile, persists agent_kind + auth_bindings_json, and rolls back cleanly.
+    let v2_path = dir.path().join("legacy-v2.db");
+    let (v2_store, v2_out) = PtydStore::open_with_migrations(&v2_path, &ptyd_db_migrations()[..2])?;
+    assert_eq!(v2_out.current_version, 2);
+    v2_store.connection().execute(
+        "INSERT INTO sessions (
+            session_id, title, host_id, transport, command, cols, rows, provider, auth_profile,
+            status, scrollback, created_ts_ms, updated_ts_ms, ssh_target, program, args_json
+         ) VALUES ('legacy-v2', 'Claude Work', 'local', 'local', 'claude', 120, 40, 'claude', 'work',
+            'running', x'', 10, 10, NULL, 'claude', '[]')",
+        [],
+    )?;
+    drop(v2_store);
+    let (v3_store, v3_out) = PtydStore::open(&v2_path)?;
+    assert_eq!(v3_out.previous_version, 2);
+    assert_eq!(v3_out.current_version, 3);
+    assert_eq!(v3_out.applied_versions, vec![3]);
+    let bak_v3 = pre_migration_backup_path(&v2_path, 3);
+    assert_eq!(v3_out.pre_migration_backup.as_deref(), Some(bak_v3.as_path()));
+    assert!(bak_v3.exists());
+    assert_eq!(fs::symlink_metadata(&bak_v3)?.permissions().mode() & 0o777, 0o600);
+    assert_eq!(read_sqlite_header_user_version(&bak_v3)?, 2);
+    assert_eq!(read_sqlite_header_user_version(&v2_path)?, 3);
+    let v2_row = v3_store
+        .get_session("legacy-v2")?
+        .ok_or("legacy-v2 session missing after v2->v3 upgrade")?;
+    assert_eq!(v2_row.provider.as_deref(), Some("claude"));
+    assert_eq!(v2_row.auth_profile.as_deref(), Some("work"));
+    assert_eq!(v2_row.agent_kind, None);
+    assert!(v2_row.auth_bindings.is_empty());
+
+    let pi_row = v3_store.create_session(&NewSessionRecord {
+        session_id: "pi-multi".into(),
+        title: "Pi Multi".into(),
+        folder_id: None,
+        host_id: "local".into(),
+        transport: "local".into(),
+        command: "pi".into(),
+        cwd: None,
+        cols: 120,
+        rows: 40,
+        provider: None,
+        auth_profile: None,
+        agent_kind: Some("pi".into()),
+        auth_bindings: vec![
+            owo_ptyd::AuthBinding {
+                provider: "anthropic".into(),
+                profile: Some("work".into()),
+            },
+            owo_ptyd::AuthBinding {
+                provider: "openai".into(),
+                profile: None,
+            },
+        ],
+        ssh_target: None,
+        program: Some("pi".into()),
+        args: Some(Vec::new()),
+    })?;
+    assert_eq!(pi_row.agent_kind.as_deref(), Some("pi"));
+    assert_eq!(pi_row.auth_bindings.len(), 2);
+    let fetched_pi = v3_store
+        .get_session("pi-multi")?
+        .ok_or("pi-multi missing")?;
+    assert_eq!(fetched_pi.agent_kind.as_deref(), Some("pi"));
+    assert_eq!(fetched_pi.auth_bindings, pi_row.auth_bindings);
+    drop(v3_store);
+
+    // Roll back v3 -> v2 using .pre-v3.bak and verify v2 schema + legacy row intact.
+    let rb = restore_pre_migration_backup(&v2_path, 3)?;
+    assert_eq!(rb.restored_version, 2);
+    assert_eq!(read_sqlite_header_user_version(&v2_path)?, 2);
+    let (reopened_v2, _) = PtydStore::open_with_migrations(&v2_path, &ptyd_db_migrations()[..2])?;
+    let rb_provider: Option<String> = reopened_v2.connection().query_row(
+        "SELECT provider FROM sessions WHERE session_id = 'legacy-v2'",
+        [],
+        |r| r.get(0),
+    )?;
+    assert_eq!(rb_provider.as_deref(), Some("claude"));
+    drop(reopened_v2);
 
     // 6. Symlink refusal on DB path.
     let real_target = dir.path().join("target.db");
@@ -219,6 +302,8 @@ fn folders_inline_rename_and_safe_ungroup_deletion_preserve_sessions() -> TestRe
         rows: 40,
         provider: Some("claude".into()),
         auth_profile: Some("work".into()),
+        agent_kind: None,
+        auth_bindings: Vec::new(),
         ssh_target: None,
         program: Some("/bin/sh".into()),
         args: Some(Vec::new()),
@@ -235,6 +320,8 @@ fn folders_inline_rename_and_safe_ungroup_deletion_preserve_sessions() -> TestRe
         rows: 24,
         provider: None,
         auth_profile: None,
+        agent_kind: None,
+        auth_bindings: Vec::new(),
         ssh_target: Some("dev@mini".into()),
         program: Some("ssh".into()),
         args: Some(vec!["dev@mini".into()]),
@@ -251,6 +338,8 @@ fn folders_inline_rename_and_safe_ungroup_deletion_preserve_sessions() -> TestRe
         rows: 24,
         provider: None,
         auth_profile: None,
+        agent_kind: None,
+        auth_bindings: Vec::new(),
         ssh_target: None,
         program: Some("/bin/sh".into()),
         args: Some(Vec::new()),

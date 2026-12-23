@@ -31,8 +31,12 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use owo_ctl::keychain::{
+    contains_raw_credential, CredentialBlob, KeychainBackend, KeychainRef, MacOsKeychainBackend,
+};
 use owo_ctl::{
-    is_valid_config_key, is_valid_service_id, ConfigSetEntry, ConfigSetParams, CtlError,
+    is_valid_config_key, is_valid_service_id, validate_host_id, ConfigSetEntry, ConfigSetParams,
+    CtlError, RESERVED_HOST_ALL, RESERVED_HOST_LOCAL,
 };
 use serde_json::{json, Map, Value};
 
@@ -113,6 +117,12 @@ pub enum Route {
         action: String,
         target: Option<String>,
         strict: bool,
+    },
+    /// Local CLI-only Keychain delivery commands (`owo auth key`, `owo auth exec`).
+    /// Explicitly excluded from `owo mcp` per `CHARTER.md` §10.6.
+    AuthLocal {
+        action: String,
+        args: Vec<String>,
     },
     ServiceCall {
         service: String,
@@ -205,6 +215,10 @@ pub fn parse_route(args: &[&str]) -> Route {
             command: (*cmd).to_owned(),
             args: rest.iter().map(|s| (*s).to_owned()).collect(),
         },
+        ["auth", action @ ("key" | "exec"), rest @ ..] => Route::AuthLocal {
+            action: (*action).to_owned(),
+            args: rest.iter().map(|s| (*s).to_owned()).collect(),
+        },
         [service, action, rest @ ..] => Route::ServiceCall {
             service: (*service).to_owned(),
             action: (*action).to_owned(),
@@ -287,6 +301,7 @@ pub fn run_cli_with_io<R: BufRead, W: Write>(
         Route::LocalBootstrap { command, args } => {
             run_local_bootstrap(&command, &args, stdin, &mut stdout)
         }
+        Route::AuthLocal { action, args } => run_auth_local_cmd(&action, &args, &mut stdout),
         Route::ServiceCall {
             service,
             action,
@@ -306,6 +321,10 @@ Usage:
   owo service start <service_id>        Launch an installed component via owod service.start
   owo <service> <action> [--approval-token <apr_id>] [args...]
                                         Discover and invoke a service action via owod.sock
+  owo auth key <provider> [--profile <p>] [--host local]
+                                        Read Keychain secret in-process to stdout without newline (CLI-only, never MCP)
+  owo auth exec --providers p1,p2 [--host local] -- <cmd...>
+                                        Exec command with Keychain + non-secret env vars injected directly (CLI-only, never MCP)
   owo config get [key]                  Read current config or a single key via owod.sock
   owo config set [--approval-token <apr_id>] key=value [key=value ...]
                                         Write one or more config keys via owod.sock
@@ -1183,6 +1202,460 @@ fn run_local_bootstrap<R: BufRead, W: Write>(
         "bridge-stdio" => bridge_cmd::run_bridge_stdio_with_io(args, stdout),
         other => Err(RpcError::InvalidArgument(format!(
             "unsupported local bootstrap command '{other}'"
+        ))),
+    }
+}
+
+/// Maximum providers permitted in a single `owo auth exec --providers` invocation.
+pub const MAX_AUTH_EXEC_PROVIDERS: usize = 16;
+
+/// Parsed CLI options for local CLI-only `owo auth key <provider> [--profile <p>] [--host <h>]`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedAuthKeyOptions {
+    pub provider: String,
+    pub profile: Option<String>,
+    pub host_id: String,
+}
+
+/// Single provider/optional-profile binding parsed from `owo auth exec --providers`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuthExecProviderSpec {
+    pub provider: String,
+    pub profile: Option<String>,
+}
+
+/// Parsed CLI options for local CLI-only `owo auth exec --providers p1,p2 [--host <h>] -- <cmd...>`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedAuthExecOptions {
+    pub providers: Vec<AuthExecProviderSpec>,
+    pub host_id: String,
+    pub program: String,
+    pub cmd_args: Vec<String>,
+}
+
+fn validate_auth_cli_provider_slug(raw: &str) -> Result<String, RpcError> {
+    if raw.bytes().any(|b| b == 0 || b < 0x20 || b == 0x7f) {
+        return Err(RpcError::InvalidArgument(
+            "provider must not contain NUL or control characters".to_owned(),
+        ));
+    }
+    if contains_raw_credential(raw) {
+        return Err(RpcError::InvalidArgument(
+            "raw credential material is forbidden in provider argument".to_owned(),
+        ));
+    }
+    let bytes = raw.as_bytes();
+    if bytes.is_empty()
+        || bytes.len() > 64
+        || bytes[0] == b'-'
+        || !(bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit())
+        || !bytes
+            .iter()
+            .all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_'))
+    {
+        return Err(RpcError::InvalidArgument(format!(
+            "invalid provider '{raw}' (expected lowercase ASCII [a-z0-9][a-z0-9_-]*)"
+        )));
+    }
+    Ok(raw.to_owned())
+}
+
+fn validate_auth_cli_profile_slug(raw: &str) -> Result<String, RpcError> {
+    if raw.bytes().any(|b| b == 0 || b < 0x20 || b == 0x7f) {
+        return Err(RpcError::InvalidArgument(
+            "profile must not contain NUL or control characters".to_owned(),
+        ));
+    }
+    if contains_raw_credential(raw) {
+        return Err(RpcError::InvalidArgument(
+            "raw credential material is forbidden in profile argument".to_owned(),
+        ));
+    }
+    let bytes = raw.as_bytes();
+    if bytes.is_empty()
+        || bytes.len() > 64
+        || bytes[0] == b'-'
+        || !bytes[0].is_ascii_alphanumeric()
+        || !bytes
+            .iter()
+            .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'@' | b':'))
+    {
+        return Err(RpcError::InvalidArgument(format!(
+            "invalid profile '{raw}'"
+        )));
+    }
+    Ok(raw.to_owned())
+}
+
+fn validate_auth_cli_host_id(raw: &str) -> Result<String, RpcError> {
+    if raw.bytes().any(|b| b == 0 || b < 0x20 || b == 0x7f) || raw.starts_with('-') {
+        return Err(RpcError::InvalidArgument(
+            "invalid --host value (must be a concrete host_id without leading '-' or control bytes)"
+                .to_owned(),
+        ));
+    }
+    if raw == RESERVED_HOST_ALL {
+        return Err(RpcError::InvalidArgument(
+            "host_id 'all' is forbidden; specify a concrete host (e.g. 'local')".to_owned(),
+        ));
+    }
+    validate_host_id(raw, true)?;
+    Ok(raw.to_owned())
+}
+
+/// Parses and validates `owo auth key <provider> [--profile <p>] [--host local]` offline.
+pub fn parse_auth_key_options(args: &[String]) -> Result<ParsedAuthKeyOptions, RpcError> {
+    let mut provider: Option<String> = None;
+    let mut profile: Option<String> = None;
+    let mut host_id: Option<String> = None;
+    let mut idx = 0usize;
+
+    while let Some(arg) = args.get(idx) {
+        if arg.bytes().any(|b| b == 0) {
+            return Err(RpcError::InvalidArgument(
+                "arguments must not contain NUL bytes".to_owned(),
+            ));
+        }
+        if arg == "--profile" {
+            let val = args.get(idx + 1).ok_or_else(|| {
+                RpcError::InvalidArgument("--profile requires a profile slug".to_owned())
+            })?;
+            if profile.is_some() {
+                return Err(RpcError::InvalidArgument(
+                    "--profile may only be specified once".to_owned(),
+                ));
+            }
+            profile = Some(validate_auth_cli_profile_slug(val)?);
+            idx += 2;
+        } else if let Some(val) = arg.strip_prefix("--profile=") {
+            if profile.is_some() {
+                return Err(RpcError::InvalidArgument(
+                    "--profile may only be specified once".to_owned(),
+                ));
+            }
+            profile = Some(validate_auth_cli_profile_slug(val)?);
+            idx += 1;
+        } else if arg == "--host" || arg == "--host-id" {
+            let val = args.get(idx + 1).ok_or_else(|| {
+                RpcError::InvalidArgument(format!("{arg} requires a concrete host_id"))
+            })?;
+            if host_id.is_some() {
+                return Err(RpcError::InvalidArgument(
+                    "--host may only be specified once".to_owned(),
+                ));
+            }
+            host_id = Some(validate_auth_cli_host_id(val)?);
+            idx += 2;
+        } else if let Some(val) = arg
+            .strip_prefix("--host=")
+            .or_else(|| arg.strip_prefix("--host-id="))
+        {
+            if host_id.is_some() {
+                return Err(RpcError::InvalidArgument(
+                    "--host may only be specified once".to_owned(),
+                ));
+            }
+            host_id = Some(validate_auth_cli_host_id(val)?);
+            idx += 1;
+        } else if arg.starts_with('-') {
+            return Err(RpcError::InvalidArgument(format!(
+                "unexpected flag or leading-dash argument '{arg}' for 'owo auth key'"
+            )));
+        } else if provider.is_none() {
+            provider = Some(validate_auth_cli_provider_slug(arg)?);
+            idx += 1;
+        } else {
+            return Err(RpcError::InvalidArgument(format!(
+                "unexpected extra argument '{arg}' for 'owo auth key'"
+            )));
+        }
+    }
+
+    let Some(provider) = provider else {
+        return Err(RpcError::InvalidArgument(
+            "usage: owo auth key <provider> [--profile <p>] [--host local]".to_owned(),
+        ));
+    };
+
+    Ok(ParsedAuthKeyOptions {
+        provider,
+        profile,
+        host_id: host_id.unwrap_or_else(|| RESERVED_HOST_LOCAL.to_owned()),
+    })
+}
+
+/// Parses and validates `owo auth exec --providers p1,p2 [--host local] -- <cmd...>` offline.
+///
+/// Requires an explicit `--` separator before `<cmd...>`, rejects leading-dash executable names,
+/// rejects NUL bytes anywhere in options or child argv, and rejects duplicate or empty providers.
+pub fn parse_auth_exec_options(args: &[String]) -> Result<ParsedAuthExecOptions, RpcError> {
+    if args.iter().any(|a| a.bytes().any(|b| b == 0)) {
+        return Err(RpcError::InvalidArgument(
+            "arguments must not contain NUL bytes".to_owned(),
+        ));
+    }
+    let Some(sep_idx) = args.iter().position(|a| a == "--") else {
+        return Err(RpcError::InvalidArgument(
+            "missing '--' separator; usage: owo auth exec --providers p1,p2 [--host local] -- <cmd...>"
+                .to_owned(),
+        ));
+    };
+    let opt_args = &args[..sep_idx];
+    let cmd_slice = &args[(sep_idx + 1)..];
+    if cmd_slice.is_empty() {
+        return Err(RpcError::InvalidArgument(
+            "missing child command after '--'; usage: owo auth exec --providers p1,p2 -- <cmd...>"
+                .to_owned(),
+        ));
+    }
+
+    let program = &cmd_slice[0];
+    if program.is_empty()
+        || program.starts_with('-')
+        || program.bytes().any(|b| b == 0 || b < 0x20 || b == 0x7f)
+    {
+        return Err(RpcError::InvalidArgument(
+            "child command after '--' must be non-empty and must not start with '-' or contain control characters"
+                .to_owned(),
+        ));
+    }
+
+    let mut raw_providers: Option<String> = None;
+    let mut host_id: Option<String> = None;
+    let mut idx = 0usize;
+    while let Some(arg) = opt_args.get(idx) {
+        if arg == "--providers" {
+            let val = opt_args.get(idx + 1).ok_or_else(|| {
+                RpcError::InvalidArgument(
+                    "--providers requires a comma-separated provider list".to_owned(),
+                )
+            })?;
+            if raw_providers.is_some() {
+                return Err(RpcError::InvalidArgument(
+                    "--providers may only be specified once".to_owned(),
+                ));
+            }
+            raw_providers = Some(val.clone());
+            idx += 2;
+        } else if let Some(val) = arg.strip_prefix("--providers=") {
+            if raw_providers.is_some() {
+                return Err(RpcError::InvalidArgument(
+                    "--providers may only be specified once".to_owned(),
+                ));
+            }
+            raw_providers = Some(val.to_owned());
+            idx += 1;
+        } else if arg == "--host" || arg == "--host-id" {
+            let val = opt_args.get(idx + 1).ok_or_else(|| {
+                RpcError::InvalidArgument(format!("{arg} requires a concrete host_id"))
+            })?;
+            if host_id.is_some() {
+                return Err(RpcError::InvalidArgument(
+                    "--host may only be specified once".to_owned(),
+                ));
+            }
+            host_id = Some(validate_auth_cli_host_id(val)?);
+            idx += 2;
+        } else if let Some(val) = arg
+            .strip_prefix("--host=")
+            .or_else(|| arg.strip_prefix("--host-id="))
+        {
+            if host_id.is_some() {
+                return Err(RpcError::InvalidArgument(
+                    "--host may only be specified once".to_owned(),
+                ));
+            }
+            host_id = Some(validate_auth_cli_host_id(val)?);
+            idx += 1;
+        } else {
+            return Err(RpcError::InvalidArgument(format!(
+                "unexpected argument '{arg}' before '--' in 'owo auth exec'"
+            )));
+        }
+    }
+
+    let Some(csv) = raw_providers else {
+        return Err(RpcError::InvalidArgument(
+            "missing required --providers flag; usage: owo auth exec --providers p1,p2 -- <cmd...>"
+                .to_owned(),
+        ));
+    };
+    if csv.is_empty() || csv.starts_with('-') {
+        return Err(RpcError::InvalidArgument(
+            "--providers must be a non-empty comma-separated list of provider slugs".to_owned(),
+        ));
+    }
+
+    let mut providers = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for part in csv.split(',') {
+        if part.is_empty() {
+            return Err(RpcError::InvalidArgument(
+                "--providers contains an empty entry".to_owned(),
+            ));
+        }
+        let (raw_prov, raw_prof) = match part.split_once(':') {
+            Some((p, prof)) => (p, Some(prof)),
+            None => (part, None),
+        };
+        let prov = validate_auth_cli_provider_slug(raw_prov)?;
+        let prof = match raw_prof {
+            Some(p) => Some(validate_auth_cli_profile_slug(p)?),
+            None => None,
+        };
+        if !seen.insert(prov.clone()) {
+            return Err(RpcError::InvalidArgument(format!(
+                "duplicate provider '{prov}' in --providers"
+            )));
+        }
+        providers.push(AuthExecProviderSpec {
+            provider: prov,
+            profile: prof,
+        });
+        if providers.len() > MAX_AUTH_EXEC_PROVIDERS {
+            return Err(RpcError::InvalidArgument(format!(
+                "--providers exceeds maximum of {MAX_AUTH_EXEC_PROVIDERS}"
+            )));
+        }
+    }
+
+    Ok(ParsedAuthExecOptions {
+        providers,
+        host_id: host_id.unwrap_or_else(|| RESERVED_HOST_LOCAL.to_owned()),
+        program: program.clone(),
+        cmd_args: cmd_slice[1..].to_vec(),
+    })
+}
+
+/// Executes local CLI-only `owo auth key <provider> [--profile <p>] [--host local]`:
+/// queries metadata-only `auth.resolve_ref` over `owod.sock`, reads the Keychain item
+/// directly in-process via `keychain`, writes the raw bytes to `stdout` with NO trailing
+/// newline, and immediately drops/zeroizes the [`CredentialBlob`].
+pub fn execute_auth_key_cmd<S: Read + Write, W: Write, K: KeychainBackend>(
+    rpc: &mut RpcClient<S>,
+    keychain: &K,
+    args: &[String],
+    stdout: &mut W,
+) -> Result<(), RpcError> {
+    let opts = parse_auth_key_options(args)?;
+    let resolved = rpc.resolve_auth_ref(&opts.host_id, &opts.provider, opts.profile.as_deref())?;
+    let Some(ref uri) = resolved.keychain_ref else {
+        return Err(RpcError::InvalidArgument(format!(
+            "provider '{}' profile '{}' on host '{}' has no Keychain credential",
+            resolved.provider, resolved.profile, resolved.host_id
+        )));
+    };
+    let kref = KeychainRef::parse_uri(uri)?;
+    let expected = KeychainRef::for_profile(&resolved.host_id, &resolved.provider, &resolved.profile)?;
+    if kref != expected {
+        return Err(RpcError::Protocol(
+            "keychain_ref does not match resolved profile".to_owned(),
+        ));
+    }
+    let Some(cred_blob) = keychain.load_credential(&kref)? else {
+        return Err(RpcError::InvalidArgument(format!(
+            "Keychain item missing for provider '{}' profile '{}'",
+            resolved.provider, resolved.profile
+        )));
+    };
+    let write_res = stdout
+        .write_all(cred_blob.as_bytes())
+        .and_then(|()| stdout.flush());
+    drop(cred_blob);
+    write_res.map_err(|source| io_err("write auth key output", source))
+}
+
+/// Executes local CLI-only `owo auth exec --providers p1,p2 [--host local] -- <cmd...>`:
+/// resolves each bound provider via `auth.resolve_ref`, loads Keychain items in-process,
+/// injects resolved secrets + `non_secret_env` directly into `Command::env` with zero shell
+/// interpolation or stdout leak, drops/zeroizes all [`CredentialBlob`]s immediately after
+/// spawn, and returns the child process exit code.
+pub fn execute_auth_exec_cmd<S: Read + Write, K: KeychainBackend>(
+    rpc: &mut RpcClient<S>,
+    keychain: &K,
+    args: &[String],
+) -> Result<i32, RpcError> {
+    let opts = parse_auth_exec_options(args)?;
+    let mut non_secret_env: Vec<(String, String)> = Vec::new();
+    let mut staged_creds: Vec<(String, CredentialBlob)> = Vec::new();
+
+    for spec in &opts.providers {
+        let resolved =
+            rpc.resolve_auth_ref(&opts.host_id, &spec.provider, spec.profile.as_deref())?;
+        for (env_name, env_val) in &resolved.non_secret_env {
+            non_secret_env.retain(|(k, _)| k != env_name);
+            non_secret_env.push((env_name.clone(), env_val.clone()));
+        }
+        if let Some(ref uri) = resolved.keychain_ref {
+            let kref = KeychainRef::parse_uri(uri)?;
+            let expected =
+                KeychainRef::for_profile(&resolved.host_id, &resolved.provider, &resolved.profile)?;
+            if kref != expected {
+                return Err(RpcError::Protocol(
+                    "keychain_ref does not match resolved profile".to_owned(),
+                ));
+            }
+            let Some(cred_blob) = keychain.load_credential(&kref)? else {
+                return Err(RpcError::InvalidArgument(format!(
+                    "Keychain item missing for provider '{}' profile '{}'",
+                    resolved.provider, resolved.profile
+                )));
+            };
+            staged_creds.retain(|(k, _)| k != &resolved.env_var);
+            staged_creds.push((resolved.env_var, cred_blob));
+        }
+    }
+
+    let mut cmd = std::process::Command::new(&opts.program);
+    cmd.args(&opts.cmd_args);
+    for (env_name, env_val) in &non_secret_env {
+        cmd.env(env_name, env_val);
+    }
+    for (env_name, cred_blob) in &staged_creds {
+        let val = cred_blob.as_str()?;
+        cmd.env(env_name, val);
+    }
+
+    let spawn_res = cmd.spawn();
+    // Free `Command` env copies and volatile-zeroize all Keychain blobs immediately after fork/exec.
+    drop(cmd);
+    drop(staged_creds);
+
+    let mut child = spawn_res.map_err(|source| io_err("spawn auth exec child", source))?;
+    let status = child
+        .wait()
+        .map_err(|source| io_err("wait for auth exec child", source))?;
+    Ok(status.code().unwrap_or(1))
+}
+
+fn run_auth_local_cmd<W: Write>(
+    action: &str,
+    args: &[String],
+    stdout: &mut W,
+) -> Result<(), RpcError> {
+    match action {
+        "key" => {
+            // Validate syntax offline before dialing `owod.sock`.
+            let _ = parse_auth_key_options(args)?;
+            let mut rpc = RpcClient::connect_default()?;
+            let keychain = MacOsKeychainBackend::new();
+            execute_auth_key_cmd(&mut rpc, &keychain, args, stdout)
+        }
+        "exec" => {
+            let _ = parse_auth_exec_options(args)?;
+            let mut rpc = RpcClient::connect_default()?;
+            let keychain = MacOsKeychainBackend::new();
+            let code = execute_auth_exec_cmd(&mut rpc, &keychain, args)?;
+            if code == 0 {
+                Ok(())
+            } else {
+                Err(RpcError::Protocol(format!(
+                    "child command exited with status {code}"
+                )))
+            }
+        }
+        other => Err(RpcError::InvalidArgument(format!(
+            "unsupported local auth subcommand '{other}'"
         ))),
     }
 }

@@ -15,7 +15,7 @@ name = "owo"
 path = "src/main.rs"
 
 [dependencies]
-owo-ctl.workspace = true
+owo-ctl = { workspace = true, features = ["keychain"] }
 owo-packs = { path = "../owo-packs" }
 owo-ssh-bridge.workspace = true
 serde_json.workspace = true
