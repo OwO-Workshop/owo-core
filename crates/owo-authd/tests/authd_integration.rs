@@ -4116,10 +4116,10 @@ fn anthropic_rejects_sk_ant_oat_consumer_oauth_with_three_part_fix_478(
         };
         assert_eq!(err.error_code(), ErrorCode::SecretRejected);
         let msg = err.to_string();
-        assert!(!msg.contains(candidate), "raw token echoed in error: {msg}");
-        assert!(msg.contains("sk-ant-api*"), "missing API key fix: {msg}");
-        assert!(msg.contains("bedrock"), "missing bedrock fix: {msg}");
-        assert!(msg.contains("vertex"), "missing vertex fix: {msg}");
+        assert!(!msg.contains(candidate), "raw token echoed in error");
+        assert!(msg.contains("sk-ant-api*"), "missing API key fix");
+        assert!(msg.contains("bedrock"), "missing bedrock fix");
+        assert!(msg.contains("vertex"), "missing vertex fix");
     }
 
     // Fail-closed: neither Keychain nor SQLite was written.
@@ -4615,7 +4615,7 @@ fn adversarial_slug_metadata_and_resolve_ref_fuzzing_478() -> Result<(), Box<dyn
         "{}01-FuzzOAuthToken0123456789",
         ["s", "k", "-", "a", "n", "t", "-", "o", "a", "t"].concat()
     );
-    for bad_slug in [
+    for (idx, bad_slug) in [
         "",
         "-leading-dash",
         "../etc/passwd",
@@ -4623,7 +4623,10 @@ fn adversarial_slug_metadata_and_resolve_ref_fuzzing_478() -> Result<(), Box<dyn
         "spaces not allowed",
         &raw_gh,
         &raw_oat,
-    ] {
+    ]
+    .into_iter()
+    .enumerate()
+    {
         assert!(
             svc.resolve_ref(&ResolveRefRequest {
                 host_id: Some("local".to_owned()),
@@ -4631,7 +4634,7 @@ fn adversarial_slug_metadata_and_resolve_ref_fuzzing_478() -> Result<(), Box<dyn
                 profile: Some(bad_slug.to_owned()),
             })
             .is_err(),
-            "expected adversarial slug to fail: {bad_slug:?}"
+            "expected adversarial slug #{idx} to fail"
         );
     }
 

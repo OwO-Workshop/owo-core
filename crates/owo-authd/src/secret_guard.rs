@@ -333,7 +333,7 @@ mod tests {
         validate_metadata_map("metadata_json", &valid)?;
 
         // Rejects secret-looking key names (including hyphenated, dotted, and compact variants).
-        for bad_secret_key in [
+        for (idx, candidate_name) in [
             "ANTHROPIC_API_KEY",
             "api-key",
             "anthropic-api-key",
@@ -343,15 +343,17 @@ mod tests {
             "APIKEY",
             "ACCESSKEY",
             "PRIVATEKEY",
-        ] {
-            let secret_key =
-                BTreeMap::from([(bad_secret_key.to_owned(), "placeholder".to_owned())]);
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let entry_map = BTreeMap::from([(candidate_name.to_owned(), "placeholder".to_owned())]);
             assert!(
                 matches!(
-                    validate_metadata_map("metadata_json", &secret_key),
+                    validate_metadata_map("metadata_json", &entry_map),
                     Err(AuthError::SecretRejected { .. })
                 ),
-                "expected secret key '{bad_secret_key}' to be rejected"
+                "expected disallowed metadata key #{idx} to be rejected"
             );
         }
 
