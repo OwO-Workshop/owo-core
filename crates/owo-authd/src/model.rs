@@ -6,10 +6,14 @@ use std::collections::BTreeSet;
 use std::fmt;
 use std::str::FromStr;
 
+use owo_ctl::agent_profile::AuthSwitchTier;
 use owo_ctl::{validate_host_id, RESERVED_HOST_ALL, RESERVED_HOST_LOCAL};
 use serde::{Deserialize, Serialize};
 
 use crate::error::AuthError;
+
+/// Canonical 3-tier fleet authentication switch classification shared across workspace crates.
+pub type SwitchTier = AuthSwitchTier;
 
 /// Canonical `service_id` registered with `owod` (`owo auth ...`, `owo_auth_*` MCP tools,
 /// and `auth.*` config write ownership).
@@ -65,10 +69,8 @@ impl AuthProvider {
     pub const fn switch_tier(self) -> SwitchTier {
         match self {
             Self::Gh | Self::Aws | Self::Tailscale => SwitchTier::Tier1Instant,
-            Self::Agy | Self::Gemini | Self::Claude | Self::Kimi | Self::Grok => {
-                SwitchTier::Tier2Resume
-            }
-            Self::Codex => SwitchTier::Tier3Handoff,
+            Self::Agy | Self::Gemini | Self::Claude => SwitchTier::Tier2Handoff,
+            Self::Codex | Self::Kimi | Self::Grok => SwitchTier::Tier3Handoff,
         }
     }
 
@@ -96,6 +98,12 @@ impl AuthProvider {
     }
 }
 
+impl AsRef<str> for AuthProvider {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
 impl fmt::Display for AuthProvider {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.as_str())
@@ -118,53 +126,6 @@ impl FromStr for AuthProvider {
             "grok" => Ok(Self::Grok),
             other => Err(AuthError::InvalidParams(format!(
                 "unknown auth provider '{other}'; expected one of: gh, aws, tailscale, agy, gemini, claude, codex, kimi, grok"
-            ))),
-        }
-    }
-}
-
-/// 3-tier fleet authentication switch classification.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum SwitchTier {
-    /// Instant zero-restart switch (`gh`, `aws`, `tailscale`).
-    Tier1Instant,
-    /// Cross-account Agent Handoff Markdown flow; same-account refresh supports `--resume`
-    /// (`agy`, `gemini`, `claude`, `kimi`, `grok`).
-    Tier2Resume,
-    /// Stop -> swap `CODEX_HOME` -> fresh session + Agent Handoff Markdown flow (`codex`).
-    Tier3Handoff,
-}
-
-impl SwitchTier {
-    /// Canonical lowercase wire string.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Tier1Instant => "tier1_instant",
-            Self::Tier2Resume => "tier2_resume",
-            Self::Tier3Handoff => "tier3_handoff",
-        }
-    }
-
-    /// Returns `true` for Tier 2 and Tier 3 switches that emit Agent Handoff Markdown and
-    /// respect the `auth.switch_confirm` gate.
-    #[must_use]
-    pub const fn requires_handoff(self) -> bool {
-        matches!(self, Self::Tier2Resume | Self::Tier3Handoff)
-    }
-}
-
-impl FromStr for SwitchTier {
-    type Err = AuthError;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s {
-            "tier1_instant" => Ok(Self::Tier1Instant),
-            "tier2_resume" => Ok(Self::Tier2Resume),
-            "tier3_handoff" => Ok(Self::Tier3Handoff),
-            other => Err(AuthError::InvalidParams(format!(
-                "invalid switch tier '{other}'"
             ))),
         }
     }

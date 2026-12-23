@@ -145,7 +145,19 @@ impl AuthError {
 
 impl From<CtlError> for AuthError {
     fn from(value: CtlError) -> Self {
-        Self::Ctl(value)
+        match value {
+            CtlError::Keychain { context, details } => Self::Keychain { context, details },
+            CtlError::LockPoisoned => Self::LockPoisoned,
+            CtlError::InvalidParams(msg) => Self::InvalidParams(msg),
+            CtlError::Stream {
+                code: ErrorCode::SecretRejected,
+                message,
+            } => Self::SecretRejected {
+                field: "keychain_ref".to_owned(),
+                reason: message,
+            },
+            other => Self::Ctl(other),
+        }
     }
 }
 
@@ -223,5 +235,37 @@ impl std::error::Error for AuthError {
             Self::Ctl(source) => Some(source),
             _ => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn from_ctl_error_preserves_local_keychain_lock_secret_and_invalid_params_variants() {
+        assert!(matches!(
+            AuthError::from(CtlError::Keychain {
+                context: "load".into(),
+                details: "osstatus -1".into(),
+            }),
+            AuthError::Keychain { .. }
+        ));
+        assert!(matches!(
+            AuthError::from(CtlError::LockPoisoned),
+            AuthError::LockPoisoned
+        ));
+        assert!(matches!(
+            AuthError::from(CtlError::InvalidParams("bad tier".into())),
+            AuthError::InvalidParams(_)
+        ));
+        assert!(matches!(
+            AuthError::from(CtlError::stream(ErrorCode::SecretRejected, "raw secret")),
+            AuthError::SecretRejected { .. }
+        ));
+        assert!(matches!(
+            AuthError::from(CtlError::Timeout("hub".into())),
+            AuthError::Ctl(_)
+        ));
     }
 }

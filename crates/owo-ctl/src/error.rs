@@ -214,6 +214,11 @@ pub enum CtlError {
         context: String,
         source: io::Error,
     },
+    /// Keychain backend error (never embeds raw credential material).
+    Keychain {
+        context: String,
+        details: String,
+    },
     /// Internal synchronization lock was poisoned.
     LockPoisoned,
 }
@@ -240,7 +245,7 @@ impl CtlError {
             Self::Remote(obj) => obj.code,
             Self::Timeout(_) => ErrorCode::Timeout,
             Self::Io { .. } => ErrorCode::Unavailable,
-            Self::LockPoisoned => ErrorCode::InternalError,
+            Self::Keychain { .. } | Self::LockPoisoned => ErrorCode::InternalError,
         }
     }
 
@@ -352,6 +357,9 @@ impl fmt::Display for CtlError {
             Self::Remote(obj) => write!(f, "{}: {}", obj.code, obj.message),
             Self::Timeout(msg) => write!(f, "TIMEOUT: {msg}"),
             Self::Io { context, source } => write!(f, "I/O error ({context}): {source}"),
+            Self::Keychain { context, details } => {
+                write!(f, "keychain error ({context}): {details}")
+            }
             Self::LockPoisoned => write!(f, "INTERNAL_ERROR: internal lock poisoned"),
         }
     }

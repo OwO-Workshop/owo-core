@@ -27,13 +27,45 @@ pub const MIN_PACE_ELAPSED_SECS: u64 = 12_096;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AuthSwitchTier {
+    /// Instant zero-restart switch (`gh`, `aws`, `tailscale`).
     Tier1Instant,
+    /// Cross-account Agent Handoff Markdown flow; same-account refresh supports `--resume`
+    /// (`agy`, `gemini`, `claude`).
     #[serde(alias = "tier2_resume")]
     Tier2Handoff,
+    /// Stop -> swap config dir / fresh session + Agent Handoff Markdown flow
+    /// (`codex`, `kimi`, `grok`, and open/unknown providers).
     Tier3Handoff,
 }
 
 impl AuthSwitchTier {
+    /// Canonical lowercase wire string (`tier1_instant`, `tier2_handoff`, `tier3_handoff`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Tier1Instant => "tier1_instant",
+            Self::Tier2Handoff => "tier2_handoff",
+            Self::Tier3Handoff => "tier3_handoff",
+        }
+    }
+
+    /// Numeric tier (`1`, `2`, or `3`) for UI badges and summary projections.
+    #[must_use]
+    pub const fn tier_number(self) -> u8 {
+        match self {
+            Self::Tier1Instant => 1,
+            Self::Tier2Handoff => 2,
+            Self::Tier3Handoff => 3,
+        }
+    }
+
+    /// Returns `true` for Tier 2 and Tier 3 switches that emit Agent Handoff Markdown and
+    /// respect the `auth.switch_confirm` gate.
+    #[must_use]
+    pub const fn requires_handoff(self) -> bool {
+        matches!(self, Self::Tier2Handoff | Self::Tier3Handoff)
+    }
+
     /// Returns the default switch tier for a known OwO fleet auth provider.
     #[must_use]
     pub fn default_for_provider(provider: &str) -> Self {
@@ -42,7 +74,29 @@ impl AuthSwitchTier {
             "agy" | "antigravity" | "gemini" | "gemini-cli" | "claude" | "claude-code" => {
                 Self::Tier2Handoff
             }
+            // `codex`, `kimi`, `grok`, and open/unknown providers all default to Tier 3 handoff.
             _ => Self::Tier3Handoff,
+        }
+    }
+}
+
+impl std::fmt::Display for AuthSwitchTier {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for AuthSwitchTier {
+    type Err = crate::CtlError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "tier1_instant" => Ok(Self::Tier1Instant),
+            "tier2_handoff" | "tier2_resume" => Ok(Self::Tier2Handoff),
+            "tier3_handoff" => Ok(Self::Tier3Handoff),
+            other => Err(crate::CtlError::InvalidParams(format!(
+                "invalid switch tier '{other}'"
+            ))),
         }
     }
 }
@@ -1197,6 +1251,61 @@ mod tests {
         assert_eq!(normalize_agent_slug("bad agent"), "shell");
         assert_eq!(normalize_agent_slug("-bad"), "shell");
         assert_eq!(normalize_agent_slug(&"x".repeat(65)), "shell");
+    }
+
+    #[test]
+    fn auth_switch_tier_serde_roundtrip_alias_and_kimi_grok_tier3_alignment()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::str::FromStr;
+
+        assert_eq!(serde_json::to_string(&AuthSwitchTier::Tier1Instant)?, "\"tier1_instant\"");
+        assert_eq!(serde_json::to_string(&AuthSwitchTier::Tier2Handoff)?, "\"tier2_handoff\"");
+        assert_eq!(serde_json::to_string(&AuthSwitchTier::Tier3Handoff)?, "\"tier3_handoff\"");
+
+        assert_eq!(
+            serde_json::from_str::<AuthSwitchTier>("\"tier1_instant\"")?,
+            AuthSwitchTier::Tier1Instant
+        );
+        assert_eq!(
+            serde_json::from_str::<AuthSwitchTier>("\"tier2_handoff\"")?,
+            AuthSwitchTier::Tier2Handoff
+        );
+        assert_eq!(
+            serde_json::from_str::<AuthSwitchTier>("\"tier2_resume\"")?,
+            AuthSwitchTier::Tier2Handoff
+        );
+        assert_eq!(
+            serde_json::from_str::<AuthSwitchTier>("\"tier3_handoff\"")?,
+            AuthSwitchTier::Tier3Handoff
+        );
+
+        assert_eq!(AuthSwitchTier::from_str("tier1_instant")?, AuthSwitchTier::Tier1Instant);
+        assert_eq!(AuthSwitchTier::from_str("tier2_handoff")?, AuthSwitchTier::Tier2Handoff);
+        assert_eq!(AuthSwitchTier::from_str("tier2_resume")?, AuthSwitchTier::Tier2Handoff);
+        assert_eq!(AuthSwitchTier::from_str("tier3_handoff")?, AuthSwitchTier::Tier3Handoff);
+        assert!(AuthSwitchTier::from_str("tier4_unknown").is_err());
+
+        assert_eq!(AuthSwitchTier::Tier1Instant.tier_number(), 1);
+        assert_eq!(AuthSwitchTier::Tier2Handoff.tier_number(), 2);
+        assert_eq!(AuthSwitchTier::Tier3Handoff.tier_number(), 3);
+        assert!(!AuthSwitchTier::Tier1Instant.requires_handoff());
+        assert!(AuthSwitchTier::Tier2Handoff.requires_handoff());
+        assert!(AuthSwitchTier::Tier3Handoff.requires_handoff());
+
+        assert_eq!(KimiProfile.capabilities().auth_switch_tier, AuthSwitchTier::Tier3Handoff);
+        assert_eq!(GrokProfile.capabilities().auth_switch_tier, AuthSwitchTier::Tier3Handoff);
+        assert_eq!(AuthSwitchTier::default_for_provider("kimi"), AuthSwitchTier::Tier3Handoff);
+        assert_eq!(AuthSwitchTier::default_for_provider("kimi-cli"), AuthSwitchTier::Tier3Handoff);
+        assert_eq!(AuthSwitchTier::default_for_provider("grok"), AuthSwitchTier::Tier3Handoff);
+        assert_eq!(AuthSwitchTier::default_for_provider("grok-cli"), AuthSwitchTier::Tier3Handoff);
+        assert_eq!(AuthSwitchTier::default_for_provider("codex"), AuthSwitchTier::Tier3Handoff);
+        assert_eq!(AuthSwitchTier::default_for_provider("agy"), AuthSwitchTier::Tier2Handoff);
+        assert_eq!(AuthSwitchTier::default_for_provider("gemini"), AuthSwitchTier::Tier2Handoff);
+        assert_eq!(AuthSwitchTier::default_for_provider("claude"), AuthSwitchTier::Tier2Handoff);
+        assert_eq!(AuthSwitchTier::default_for_provider("gh"), AuthSwitchTier::Tier1Instant);
+        assert_eq!(AuthSwitchTier::default_for_provider("aws"), AuthSwitchTier::Tier1Instant);
+        assert_eq!(AuthSwitchTier::default_for_provider("tailscale"), AuthSwitchTier::Tier1Instant);
+        Ok(())
     }
 
 }

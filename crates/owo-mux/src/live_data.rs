@@ -12,13 +12,14 @@ use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::str::FromStr;
 use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use owo_ctl::agent_profile::{
     canonical_profile_id, detect_agent_profile, probe_local_ctx_for_profile, profile_by_id,
-    split_command_line, AgentProfile, LocalSessionProbe, ProviderQuotaReading,
+    split_command_line, AgentProfile, AuthSwitchTier, LocalSessionProbe, ProviderQuotaReading,
 };
 use owo_ctl::{ArtifactKind, ArtifactRef};
 use serde_json::{Map, Value};
@@ -1773,18 +1774,19 @@ pub fn map_service_health_to_daemons_with_sampler(
     (rows, speak_online)
 }
 
-fn auth_provider_meta(id: &str) -> (&'static str, &'static str, u8) {
-    match id {
-        "gh" | "github" => ("GH", "GitHub CLI & SSH signing", 1),
-        "aws" => ("AWS", "AWS SSO / STS session", 1),
-        "ts" | "tailscale" => ("TS", "Tailscale mesh identity", 1),
-        "agy" | "gemini" => ("AGY", "Antigravity agent OAuth", 2),
-        "claude" => ("Claude", "Claude Code CLI session", 2),
-        "codex" => ("Codex", "OpenAI Codex CLI token", 3),
-        "kimi" => ("Kimi", "Kimi agent CLI token", 2),
-        "grok" => ("Grok", "Grok agent CLI token", 2),
-        _ => ("Auth", "Fleet auth provider", 2),
-    }
+fn auth_provider_meta(id: &str) -> (&'static str, &'static str, AuthSwitchTier) {
+    let (label, desc) = match id {
+        "gh" | "github" => ("GH", "GitHub CLI & SSH signing"),
+        "aws" => ("AWS", "AWS SSO / STS session"),
+        "ts" | "tailscale" => ("TS", "Tailscale mesh identity"),
+        "agy" | "gemini" => ("AGY", "Antigravity agent OAuth"),
+        "claude" => ("Claude", "Claude Code CLI session"),
+        "codex" => ("Codex", "OpenAI Codex CLI token"),
+        "kimi" => ("Kimi", "Kimi agent CLI token"),
+        "grok" => ("Grok", "Grok agent CLI token"),
+        _ => ("Auth", "Fleet auth provider"),
+    };
+    (label, desc, AuthSwitchTier::default_for_provider(id))
 }
 
 /// Normalizes fleet auth provider aliases (`gh`/`github`, `agy`/`gemini`, `ts`/`tailscale`)
@@ -2492,15 +2494,9 @@ pub fn map_auth_list_to_providers(
         let tier = active
             .get("tier")
             .and_then(Value::as_str)
-            .map_or(default_tier, |t| {
-                if t.contains('1') {
-                    1
-                } else if t.contains('3') {
-                    3
-                } else {
-                    2
-                }
-            });
+            .and_then(|t| AuthSwitchTier::from_str(t).ok())
+            .unwrap_or(default_tier)
+            .tier_number();
         let enabled =
             enabled_set.is_empty() || enabled_set.contains(&canonical_auth_provider_key(&prov_id));
         out.push(AuthProviderSummary {
@@ -3798,5 +3794,32 @@ mod daemon_health_tests {
 
         // "frame" maps to its own independent commit key, never "core".
         assert_eq!(product_key_for_service("frame"), "frame");
+    }
+
+    #[test]
+    fn map_auth_list_uses_canonical_auth_switch_tier_and_aligns_kimi_grok_tier3() {
+        let payload: Map<String, Value> = match serde_json::json!({
+            "enabled_providers": ["gh", "claude", "gemini", "codex", "kimi", "grok"],
+            "profiles": [
+                { "provider": "gh", "profile": "work", "status": "fresh", "tier": "tier1_instant", "is_active": true },
+                { "provider": "claude", "profile": "team", "status": "fresh", "tier": "tier2_handoff", "is_active": true },
+                { "provider": "gemini", "profile": "legacy", "status": "fresh", "tier": "tier2_resume", "is_active": true },
+                { "provider": "codex", "profile": "main", "status": "fresh", "tier": "tier3_handoff", "is_active": true },
+                { "provider": "kimi", "profile": "default", "status": "fresh", "is_active": true },
+                { "provider": "grok", "profile": "default", "status": "fresh", "tier": "tier3_handoff", "is_active": true }
+            ]
+        }) {
+            Value::Object(m) => m,
+            _ => Map::new(),
+        };
+
+        let mapped = map_auth_list_to_providers(&payload, 1_700_000_000_000);
+        let tier_of = |id: &str| mapped.iter().find(|p| p.id == id).map(|p| p.tier);
+        assert_eq!(tier_of("gh"), Some(1));
+        assert_eq!(tier_of("claude"), Some(2));
+        assert_eq!(tier_of("gemini"), Some(2));
+        assert_eq!(tier_of("codex"), Some(3));
+        assert_eq!(tier_of("kimi"), Some(3));
+        assert_eq!(tier_of("grok"), Some(3));
     }
 }

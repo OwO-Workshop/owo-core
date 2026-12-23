@@ -128,31 +128,64 @@ fn provider_catalog_tiers_and_manifest_are_valid() -> Result<(), Box<dyn std::er
     );
     assert_eq!(
         switch_tier_for_provider("agy"),
-        Some(SwitchTier::Tier2Resume)
+        Some(SwitchTier::Tier2Handoff)
     );
     assert_eq!(
         switch_tier_for_provider("gemini"),
-        Some(SwitchTier::Tier2Resume)
+        Some(SwitchTier::Tier2Handoff)
     );
     assert_eq!("gemini".parse::<AuthProvider>()?, AuthProvider::Gemini);
     assert!(!AuthProvider::Gemini.affects_tunnel());
     assert_eq!(
         switch_tier_for_provider("claude"),
-        Some(SwitchTier::Tier2Resume)
+        Some(SwitchTier::Tier2Handoff)
     );
     assert_eq!(
         switch_tier_for_provider("kimi"),
-        Some(SwitchTier::Tier2Resume)
+        Some(SwitchTier::Tier3Handoff)
     );
     assert_eq!(
         switch_tier_for_provider("grok"),
-        Some(SwitchTier::Tier2Resume)
+        Some(SwitchTier::Tier3Handoff)
     );
     assert_eq!(
         switch_tier_for_provider("codex"),
         Some(SwitchTier::Tier3Handoff)
     );
     assert_eq!(switch_tier_for_provider("unknown"), None);
+
+    // Cross-crate tier parity: owo-authd AuthProvider::switch_tier must match canonical
+    // owo_ctl::agent_profile::AuthSwitchTier defaults and built-in AgentProfile capabilities.
+    for provider in ALL_PROVIDERS {
+        assert_eq!(
+            provider.switch_tier(),
+            owo_ctl::agent_profile::AuthSwitchTier::default_for_provider(provider.as_str()),
+            "default_for_provider mismatch for {}",
+            provider.as_str()
+        );
+        if let Some(profile) = owo_ctl::agent_profile::profile_by_id(provider.as_str()) {
+            assert_eq!(
+                profile.capabilities().auth_switch_tier,
+                provider.switch_tier(),
+                "AgentProfile capability tier mismatch for {}",
+                provider.as_str()
+            );
+        }
+    }
+
+    // Wire compatibility: canonical "tier2_handoff" and legacy "tier2_resume" both decode to Tier2Handoff.
+    assert_eq!(
+        serde_json::to_string(&SwitchTier::Tier2Handoff)?,
+        "\"tier2_handoff\""
+    );
+    assert_eq!(
+        serde_json::from_str::<SwitchTier>("\"tier2_resume\"")?,
+        SwitchTier::Tier2Handoff
+    );
+    assert_eq!(
+        "tier2_resume".parse::<SwitchTier>()?,
+        SwitchTier::Tier2Handoff
+    );
 
     // Canonical child process environment variable names (v2-master.md & v2-auth-feasibility.html).
     assert_eq!(AuthProvider::Gh.child_env_var(), "GH_TOKEN");
@@ -1586,20 +1619,23 @@ impl KeychainBackend for CountingKeychain {
         &self,
         key_ref: &KeychainRef,
         blob: &CredentialBlob,
-    ) -> Result<(), AuthError> {
+    ) -> Result<(), owo_ctl::CtlError> {
         self.inner.store_credential(key_ref, blob)
     }
 
-    fn load_credential(&self, key_ref: &KeychainRef) -> Result<Option<CredentialBlob>, AuthError> {
+    fn load_credential(
+        &self,
+        key_ref: &KeychainRef,
+    ) -> Result<Option<CredentialBlob>, owo_ctl::CtlError> {
         self.load_count.fetch_add(1, Ordering::AcqRel);
         self.inner.load_credential(key_ref)
     }
 
-    fn delete_credential(&self, key_ref: &KeychainRef) -> Result<bool, AuthError> {
+    fn delete_credential(&self, key_ref: &KeychainRef) -> Result<bool, owo_ctl::CtlError> {
         self.inner.delete_credential(key_ref)
     }
 
-    fn has_credential(&self, key_ref: &KeychainRef) -> Result<bool, AuthError> {
+    fn has_credential(&self, key_ref: &KeychainRef) -> Result<bool, owo_ctl::CtlError> {
         self.inner.has_credential(key_ref)
     }
 }
@@ -3650,5 +3686,96 @@ fn perm_audit_security_framework_detects_adhoc_tampered_and_team_dr(
         payload_bytes.len()
     );
     assert_eq!(perm_pub.payload["items_truncated"], true);
+    Ok(())
+}
+
+#[test]
+fn issue_474_canonical_wire_tiers_and_legacy_tier2_resume_compat(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let dir = TempDir::new()?;
+    let db_path = dir.path().join("authd.db");
+    let (store, _) = AuthStore::open(&db_path)?;
+    let mut svc = AuthService::new(store, MemoryKeychainBackend::new(), AuthConfig::default());
+
+    for (prov, prof) in [
+        (AuthProvider::Gh, "work"),
+        (AuthProvider::Claude, "team"),
+        (AuthProvider::Kimi, "main"),
+        (AuthProvider::Grok, "main"),
+    ] {
+        svc.upsert_profile(&UpsertProfileInput {
+            host_id: "local".into(),
+            provider: prov,
+            profile: prof.into(),
+            account_label: format!("{}-{prof}", prov.as_str()),
+            status: ProfileStatus::Fresh,
+            expires_at_unix_ms: None,
+            config_dir: None,
+            keychain_ref: None,
+            set_active: false,
+        })?;
+    }
+
+    let (list_map, _) = svc.dispatch_action("list", json!({ "host_id": "local" }))?;
+    let profiles = list_map["profiles"].as_array().ok_or("profiles array")?;
+    let tier_for = |prov: &str| {
+        profiles
+            .iter()
+            .find(|p| p["provider"].as_str() == Some(prov))
+            .and_then(|p| p["tier"].as_str())
+    };
+    assert_eq!(tier_for("gh"), Some("tier1_instant"));
+    assert_eq!(tier_for("claude"), Some("tier2_handoff"));
+    assert_eq!(tier_for("kimi"), Some("tier3_handoff"));
+    assert_eq!(tier_for("grok"), Some("tier3_handoff"));
+
+    // Tier 3 switch on kimi and grok emits "tier3_handoff" and provider-accurate markdown (not CODEX_HOME).
+    for prov in ["kimi", "grok"] {
+        let (sw, _) = svc.dispatch_action(
+            "switch",
+            json!({ "host_id": "local", "provider": prov, "profile": "main" }),
+        )?;
+        assert_eq!(sw["tier"].as_str(), Some("tier3_handoff"));
+        let md = sw["handoff"]["handoff_markdown"]
+            .as_str()
+            .ok_or("handoff_markdown")?;
+        assert!(md.contains("`tier3_handoff`"), "{md}");
+        assert!(!md.contains("CODEX_HOME"), "{md}");
+    }
+
+    // Legacy persisted SQLite row with tier = 'tier2_resume' loads as SwitchTier::Tier2Handoff.
+    let conn = rusqlite::Connection::open(&db_path)?;
+    conn.execute(
+        "INSERT INTO auth_handoffs (
+            handoff_id, host_id, provider, from_profile, to_profile,
+            tier, status, handoff_markdown, created_at_unix_ms, resolved_at_unix_ms
+        ) VALUES (
+            'hnd_legacy_tier2', 'local', 'claude', 'old', 'team',
+            'tier2_resume', 'pending_confirm', '# legacy', 1700000000000, NULL
+        )",
+        [],
+    )?;
+    drop(conn);
+
+    let pending = svc.store().list_pending_handoffs("local")?;
+    let legacy = pending
+        .iter()
+        .find(|h| h.handoff_id == "hnd_legacy_tier2")
+        .ok_or("legacy handoff missing")?;
+    assert_eq!(legacy.tier, SwitchTier::Tier2Handoff);
+    assert_eq!(serde_json::to_value(legacy.tier)?, json!("tier2_handoff"));
+
+    // Corrupt SQLite tier row must return AuthError::InvalidParams (not AuthError::Ctl) so
+    // AuthDaemon::run_reconnecting fails fast instead of looping as a retryable hub error.
+    let conn = rusqlite::Connection::open(&db_path)?;
+    conn.execute(
+        "UPDATE auth_handoffs SET tier = 'corrupt_tier_99' WHERE handoff_id = 'hnd_legacy_tier2'",
+        [],
+    )?;
+    drop(conn);
+    assert!(matches!(
+        svc.store().list_pending_handoffs("local"),
+        Err(AuthError::InvalidParams(_))
+    ));
     Ok(())
 }

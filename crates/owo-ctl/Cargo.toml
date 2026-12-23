@@ -10,6 +10,7 @@ publish = false
 default = []
 sim = []
 debug-metrics = []
+keychain = []
 
 [dependencies]
 libc = "0.2"

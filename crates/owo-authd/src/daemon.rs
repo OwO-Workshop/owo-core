@@ -30,7 +30,7 @@ use serde_json::{Map, Value};
 
 use crate::error::AuthError;
 use crate::keychain::KeychainBackend;
-use crate::model::{AuthConfig, AuthProvider, AUTH_SERVICE_ID};
+use crate::model::{AuthConfig, AuthProvider, SwitchTier, AUTH_SERVICE_ID};
 use crate::service::{auth_ability_manifest, to_json_map, AuthService};
 use crate::workspace::{
     default_probe_helper_path, run_helper_bounded, DEFAULT_PROBE_HELPER_TIMEOUT,
@@ -537,12 +537,11 @@ impl<K: KeychainBackend> AuthDaemon<K> {
         else {
             return;
         };
-        let ptyd_tier = match switch_result.get("tier").and_then(Value::as_str) {
-            Some("tier1_instant") => Some("tier1_instant"),
-            Some("tier2_resume" | "tier2_handoff") => Some("tier2_handoff"),
-            Some("tier3_handoff") => Some("tier3_handoff"),
-            _ => None,
-        };
+        let ptyd_tier = switch_result
+            .get("tier")
+            .and_then(Value::as_str)
+            .and_then(|s| SwitchTier::from_str(s).ok())
+            .map(SwitchTier::as_str);
         let config_dir = AuthProvider::from_str(provider_str)
             .ok()
             .and_then(|prov| {
