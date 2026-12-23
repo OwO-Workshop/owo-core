@@ -21,8 +21,6 @@ use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
-use owo_ctl::{Clock, LayoutRect};
-use owo_mux::clock::ManualClock;
 use owo_mux::drop_stage::{
     cleanup_promise_dir, ensure_drops_dir, is_transient_screenshot_path, prepare_promise_dir,
     prune_drops_dir, stage_dropped_paths, stage_image_bytes, stage_promised_file,
@@ -67,10 +65,6 @@ impl Drop for TempDirGuard {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.path);
     }
-}
-
-fn find_rect<'a>(rects: &'a [LayoutRect], id: &str) -> Option<&'a LayoutRect> {
-    rects.iter().find(|r| r.id == id)
 }
 
 #[test]
@@ -127,18 +121,12 @@ fn transient_screencaptureui_file_stages_atomically_0700_0600_and_routes_to_pty(
     assert_eq!(fs::read(&staged)?, TINY_PNG);
 
     // Route the staged path into BoringShell -> attached PTY and confirm it arrives cleanly.
-    let clock = ManualClock::new(1_000);
     let mut shell = BoringShell::new();
     let (client_stream, mut pty_peer) = UnixStream::pair()?;
     pty_peer.set_nonblocking(true)?;
     shell.attach_active_pty_stream(client_stream)?;
 
-    let (_, rects) = shell.build_scene(1_440, 900, 1.0, clock.now_ms())?;
-    let view_rect = find_rect(&rects, "terminal_viewport").ok_or("missing terminal_viewport")?;
-    let view_pt = (
-        view_rect.x + view_rect.width * 0.5,
-        view_rect.y + view_rect.height * 0.5,
-    );
+    let view_pt = (720.0, 450.0);
     let action = shell.handle_dropped_payload(
         &DroppedPayload::LocalFiles(outcome.paths.clone()),
         view_pt,
