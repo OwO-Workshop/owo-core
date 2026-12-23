@@ -38,7 +38,10 @@ pub const MAX_MCP_DESCRIPTION_CHARS: usize = 512;
 /// Maximum Unicode scalar values retained in any string or key inside an MCP `inputSchema`.
 pub const MAX_MCP_SCHEMA_STRING_CHARS: usize = 256;
 
-/// Maximum JSON recursion depth allowed when sanitizing `inputSchema`.
+/// Maximum Unicode scalar values retained in any string value inside MCP error `structuredContent.data`.
+const MAX_MCP_ERROR_DATA_STRING_CHARS: usize = 4_096;
+
+/// Maximum JSON recursion depth allowed when sanitizing `inputSchema` or error `data`.
 pub const MAX_MCP_SCHEMA_DEPTH: usize = 32;
 
 /// EventBus topics subscribed on `owod` so tool-catalog mutations push
@@ -200,6 +203,52 @@ fn sanitize_schema_map(map: &Map<String, Value>, depth_remaining: usize) -> Map<
     out
 }
 
+fn sanitize_error_data_string(raw: &str) -> String {
+    let without_ansi = strip_ansi(raw);
+    without_ansi
+        .chars()
+        .filter(|&c| c == '\n' || !is_forbidden_mcp_char(c))
+        .take(MAX_MCP_ERROR_DATA_STRING_CHARS)
+        .collect()
+}
+
+fn sanitize_error_data_value(val: &Value, depth_remaining: usize) -> Value {
+    match val {
+        Value::Null | Value::Bool(_) | Value::Number(_) => val.clone(),
+        Value::String(s) => Value::String(sanitize_error_data_string(s)),
+        Value::Array(items) => {
+            if depth_remaining == 0 {
+                return Value::Array(Vec::new());
+            }
+            Value::Array(
+                items
+                    .iter()
+                    .map(|item| sanitize_error_data_value(item, depth_remaining - 1))
+                    .collect(),
+            )
+        }
+        Value::Object(map) => {
+            if depth_remaining == 0 {
+                return Value::Object(Map::new());
+            }
+            Value::Object(sanitize_error_data_map(map, depth_remaining - 1))
+        }
+    }
+}
+
+fn sanitize_error_data_map(map: &Map<String, Value>, depth_remaining: usize) -> Map<String, Value> {
+    let mut out = Map::with_capacity(map.len());
+    for (k, v) in map {
+        let clean_key = sanitize_mcp_string(k, MAX_MCP_SCHEMA_STRING_CHARS);
+        if clean_key.is_empty() {
+            continue;
+        }
+        out.entry(clean_key)
+            .or_insert_with(|| sanitize_error_data_value(v, depth_remaining));
+    }
+    out
+}
+
 /// Derives `(owo_<svc>_<act>, <act>)` when `command_name` belongs to `service_id` and satisfies
 /// `owo-ctl` v2 naming rules. Rejects cross-service spoofing fail-closed.
 #[must_use]
@@ -229,13 +278,14 @@ impl McpToolAnnotations {
     /// Derives sanitized boolean MCP annotations strictly from typed `CommandSpec` fields.
     #[must_use]
     pub fn from_command_spec(cmd: &CommandSpec) -> Self {
-        let read_only_hint = matches!(cmd.risk_tier, RiskTier::ReadOnly)
-            && !matches!(cmd.reversibility, Some(Reversibility::Irreversible));
+        let safe_reversibility = matches!(
+            cmd.reversibility,
+            None | Some(Reversibility::Reversible | Reversibility::Compensatable)
+        );
+        let read_only_hint = matches!(cmd.risk_tier, RiskTier::ReadOnly) && safe_reversibility;
         let destructive_hint = !read_only_hint
-            && (matches!(
-                cmd.risk_tier,
-                RiskTier::Privileged | RiskTier::Physical | RiskTier::Unknown(_)
-            ) || matches!(cmd.reversibility, Some(Reversibility::Irreversible))
+            && (!matches!(cmd.risk_tier, RiskTier::ReadOnly | RiskTier::Write)
+                || !safe_reversibility
                 || cmd.requires_approval);
         Self {
             read_only_hint,
@@ -1604,7 +1654,7 @@ fn handle_mcp_config_set<S: Read + Write>(
         });
     }
 
-    rpc.config_set_with_approval_token(entries, expected_rev, dry_run, approval_token)
+    rpc.config_set(entries, expected_rev, dry_run, approval_token)
 }
 
 fn write_json_line<W: Write>(writer: &mut W, value: &Value) -> Result<(), RpcError> {
@@ -1652,7 +1702,12 @@ fn format_mcp_call_outcome(req_id: Value, outcome: Result<Map<String, Value>, Rp
                     .filter(|id| is_valid_approval_id(id))
                     .map_or(Value::Null, |id| Value::String(id.to_owned()));
                 let retryable = remote.retryable && remote.code != ErrorCode::ApprovalRequired;
-                let data = remote.data.clone().map_or(Value::Null, Value::Object);
+                let data = remote
+                    .data
+                    .as_ref()
+                    .map_or(Value::Null, |m| {
+                        Value::Object(sanitize_error_data_map(m, MAX_MCP_SCHEMA_DEPTH))
+                    });
                 result["structuredContent"] = json!({
                     "error_code": remote.code.as_str(),
                     "approval_id": approval_id,
@@ -1724,6 +1779,26 @@ mod tests {
             forged_resp["result"]["structuredContent"]["approval_id"],
             Value::Null
         );
+
+        // ANSI, bidi, and Unicode Tag smuggling in `remote.data` keys and nested string values
+        // MUST be stripped from `structuredContent.data`, while preserving multiline `\n`.
+        let mut smuggled_data = Map::new();
+        smuggled_data.insert(
+            "note\u{202E}".into(),
+            Value::String("\u{1b}[31mline1\nline2\u{2066}\u{E0041}\u{1b}[0m".into()),
+        );
+        smuggled_data.insert(
+            "nested".into(),
+            json!({ "inner\u{200B}": "ok\u{202E}" }),
+        );
+        let smuggled_err = ErrorObject::new(ErrorCode::ApprovalRequired, "check data")
+            .with_approval_id("apr_0123456789abcdef")
+            .with_data(smuggled_data);
+        let smuggled_resp =
+            format_mcp_call_outcome(json!(10), Err(RpcError::Ctl(CtlError::Remote(smuggled_err))));
+        let sc_data = &smuggled_resp["result"]["structuredContent"]["data"];
+        assert_eq!(sc_data["note"], json!("line1\nline2"));
+        assert_eq!(sc_data["nested"]["inner"], json!("ok"));
 
         // Non-remote RpcErrors keep structuredContent absent.
         let local_resp = format_mcp_call_outcome(

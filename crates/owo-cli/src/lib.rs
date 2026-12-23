@@ -39,8 +39,8 @@ use serde_json::{json, Map, Value};
 use crate::capture::{execute_capture, parse_capture_options};
 use crate::mcp::is_third_party_plugin;
 use crate::rpc_client::{
-    extract_cli_approval_token, parse_scalar_or_json, parse_service_call_options,
-    validate_plugin_id, RpcClient, RpcError,
+    parse_scalar_or_json, parse_service_call_options, validate_cli_approval_token,
+    validate_plugin_id, ParsedServiceCall, RpcClient, RpcError,
 };
 
 /// Local bootstrap commands allowed before dialing `owod.sock` (safe even when `owod` is offline).
@@ -831,34 +831,42 @@ pub struct ParsedConfigSet {
 /// Parses `owo config set [--approval-token <apr_id>] key=value [key=value ...]` options
 /// offline, failing closed on malformed keys or approval tokens before dialing `owod.sock`.
 pub fn parse_config_set_options(args: &[String]) -> Result<ParsedConfigSet, RpcError> {
-    let (approval_token, remaining) = extract_cli_approval_token(args)?;
-    if remaining.is_empty() {
-        return Err(RpcError::InvalidArgument(
-            "usage: owo config set [--approval-token <apr_id>] key=value [key=value ...]".to_owned(),
-        ));
-    }
-    let mut entries = Vec::with_capacity(remaining.len());
-    for arg in &remaining {
-        let Some((key, raw_val)) = arg.split_once('=') else {
-            return Err(RpcError::InvalidArgument(format!(
-                "invalid config assignment '{arg}' (expected key=value)"
-            )));
+    let mut approval_token: Option<String> = None;
+    let mut remaining = Vec::with_capacity(args.len());
+    let mut idx = 0usize;
+
+    while let Some(arg) = args.get(idx) {
+        let raw_token = if arg == "--approval-token" {
+            let Some(val) = args.get(idx + 1) else {
+                return Err(RpcError::InvalidArgument(
+                    "--approval-token requires an apr_<16..64 lowercase hex> value".to_owned(),
+                ));
+            };
+            idx += 2;
+            Some(val.as_str())
+        } else if let Some(val) = arg.strip_prefix("--approval-token=") {
+            idx += 1;
+            Some(val)
+        } else {
+            None
         };
-        entries.push(ConfigSetEntry {
-            key: key.to_owned(),
-            value: parse_scalar_or_json(raw_val),
-            extra: Map::new(),
-        });
+        if let Some(tok) = raw_token {
+            if approval_token.is_some() {
+                return Err(RpcError::InvalidArgument(
+                    "--approval-token may only be specified once".to_owned(),
+                ));
+            }
+            approval_token = Some(validate_cli_approval_token(tok)?);
+            continue;
+        }
+        remaining.push(arg.clone());
+        idx += 1;
     }
-    let params = ConfigSetParams {
+
+    let entries = parse_config_set_entries(&remaining)?;
+    Ok(ParsedConfigSet {
         entries,
         approval_token,
-        ..Default::default()
-    };
-    params.validate()?;
-    Ok(ParsedConfigSet {
-        entries: params.entries,
-        approval_token: params.approval_token,
     })
 }
 
@@ -866,7 +874,7 @@ pub fn parse_config_set_options(args: &[String]) -> Result<ParsedConfigSet, RpcE
 pub fn parse_config_set_entries(args: &[String]) -> Result<Vec<ConfigSetEntry>, RpcError> {
     if args.is_empty() {
         return Err(RpcError::InvalidArgument(
-            "usage: owo config set key=value [key=value ...]".to_owned(),
+            "usage: owo config set [--approval-token <apr_id>] key=value [key=value ...]".to_owned(),
         ));
     }
     let mut entries = Vec::with_capacity(args.len());
@@ -917,7 +925,7 @@ fn execute_parsed_config_cmd<S: Read + Write, W: Write>(
     let result = match cmd {
         ParsedConfigCmd::Get(key) => rpc.config_get(key.as_deref())?,
         ParsedConfigCmd::Set(parsed) => {
-            rpc.config_set_with_approval_token(parsed.entries, None, false, parsed.approval_token)?
+            rpc.config_set(parsed.entries, None, false, parsed.approval_token)?
         }
     };
     write_pretty_json(stdout, &Value::Object(result))
@@ -1088,6 +1096,36 @@ fn run_local_bootstrap<R: BufRead, W: Write>(
     }
 }
 
+fn parse_dynamic_service_call(
+    service: &str,
+    action: &str,
+    args: &[String],
+) -> Result<ParsedServiceCall, RpcError> {
+    if !is_valid_service_id(service) {
+        return Err(RpcError::InvalidArgument(format!(
+            "invalid service_id '{service}'"
+        )));
+    }
+    parse_service_call_options(service, action, args)
+}
+
+fn execute_parsed_service_call<S: Read + Write, W: Write>(
+    rpc: &mut RpcClient<S>,
+    service: &str,
+    action: &str,
+    parsed: ParsedServiceCall,
+    stdout: &mut W,
+) -> Result<(), RpcError> {
+    let result = rpc.dispatch_dynamic_with_approval_token(
+        service,
+        action,
+        parsed.arguments,
+        None,
+        parsed.approval_token,
+    )?;
+    write_pretty_json(stdout, &Value::Object(result))
+}
+
 /// Executes `owo <service> <action> [--approval-token <apr_id>] [args...]` against an
 /// already-connected `owod.sock` [`RpcClient`].
 pub fn execute_dynamic_service_call<S: Read + Write, W: Write>(
@@ -1097,21 +1135,8 @@ pub fn execute_dynamic_service_call<S: Read + Write, W: Write>(
     args: &[String],
     stdout: &mut W,
 ) -> Result<(), RpcError> {
-    if !is_valid_service_id(service) {
-        return Err(RpcError::InvalidArgument(format!(
-            "invalid service_id '{service}'"
-        )));
-    }
-    let parsed = parse_service_call_options(service, action, args)?;
-    let result = rpc.dispatch_dynamic_with_approval_token(
-        service,
-        action,
-        parsed.arguments,
-        None,
-        parsed.approval_token,
-    )?;
-    write_pretty_json(stdout, &Value::Object(result))?;
-    Ok(())
+    let parsed = parse_dynamic_service_call(service, action, args)?;
+    execute_parsed_service_call(rpc, service, action, parsed, stdout)
 }
 
 fn run_dynamic_service_call<W: Write>(
@@ -1120,23 +1145,10 @@ fn run_dynamic_service_call<W: Write>(
     args: &[String],
     stdout: &mut W,
 ) -> Result<(), RpcError> {
-    if !is_valid_service_id(service) {
-        return Err(RpcError::InvalidArgument(format!(
-            "invalid service_id '{service}'"
-        )));
-    }
     // Validate arguments and optional `--approval-token` offline before dialing `owod.sock`.
-    let parsed = parse_service_call_options(service, action, args)?;
+    let parsed = parse_dynamic_service_call(service, action, args)?;
     let mut rpc = RpcClient::connect_default()?;
-    let result = rpc.dispatch_dynamic_with_approval_token(
-        service,
-        action,
-        parsed.arguments,
-        None,
-        parsed.approval_token,
-    )?;
-    write_pretty_json(stdout, &Value::Object(result))?;
-    Ok(())
+    execute_parsed_service_call(&mut rpc, service, action, parsed, stdout)
 }
 
 pub(crate) fn write_pretty_json<W: Write>(writer: &mut W, value: &Value) -> Result<(), RpcError> {

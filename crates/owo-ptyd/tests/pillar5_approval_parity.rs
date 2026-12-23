@@ -8,7 +8,7 @@ use std::fs;
 use std::io::Cursor;
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -494,9 +494,7 @@ fn replay_surface_parity(surface: Surface, tag: &str) -> TestResult {
 
 #[test]
 fn tier5_pillar5_approval_cli_and_mcp_parity_on_isolated_owod() -> TestResult {
-    static COUNTER: AtomicUsize = AtomicUsize::new(1);
-    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-    replay_surface_parity(Surface::Cli, &format!("cli-{n}"))?;
-    replay_surface_parity(Surface::Mcp, &format!("mcp-{n}"))?;
+    replay_surface_parity(Surface::Cli, "cli")?;
+    replay_surface_parity(Surface::Mcp, "mcp")?;
     Ok(())
 }

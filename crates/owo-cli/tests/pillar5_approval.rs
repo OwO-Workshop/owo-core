@@ -2,7 +2,7 @@
 //! structured `APPROVAL_REQUIRED` MCP responses, standard MCP `annotations`, and CLI
 //! `--approval-token` support (#475).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -28,7 +28,11 @@ fn unique_socket_path(tag: &str) -> Result<(PathBuf, PathBuf), Box<dyn std::erro
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
-    let dir = PathBuf::from(format!("/tmp/owo475-{tag}-{}-{seq}", nanos % 100_000));
+    let dir = PathBuf::from(format!(
+        "/tmp/owo475-{tag}-{}-{}-{seq}",
+        std::process::id(),
+        nanos % 100_000
+    ));
     std::fs::create_dir_all(&dir)?;
     #[cfg(unix)]
     {
@@ -57,12 +61,6 @@ struct ApprovalMockState {
     config_effects: usize,
     /// Require approval on `config.set` when true.
     gate_config_set: bool,
-    /// Recorded `approval_token` values seen on `service.call`.
-    seen_service_tokens: Vec<Option<String>>,
-    /// Recorded `approval_token` values seen on `config.set`.
-    seen_config_tokens: Vec<Option<String>>,
-    /// Stored config KV pairs.
-    config_kv: BTreeMap<String, Value>,
     config_rev: u64,
 }
 
@@ -148,9 +146,6 @@ impl ApprovalMockState {
             service_effects: 0,
             config_effects: 0,
             gate_config_set,
-            seen_service_tokens: Vec::new(),
-            seen_config_tokens: Vec::new(),
-            config_kv: BTreeMap::new(),
             config_rev: 1,
         }
     }
@@ -304,7 +299,6 @@ fn handle_mock_rpc(
             req.validate()
                 .map_err(|e| ErrorObject::new(ErrorCode::InvalidParams, e.to_string()))?;
             guard.config_set_attempts += 1;
-            guard.seen_config_tokens.push(req.approval_token.clone());
 
             if guard.gate_config_set {
                 match req.approval_token.as_deref() {
@@ -340,7 +334,6 @@ fn handle_mock_rpc(
 
             let mut changed = Vec::new();
             for entry in req.entries {
-                guard.config_kv.insert(entry.key.clone(), entry.value);
                 changed.push(Value::String(entry.key));
             }
             guard.config_rev += 1;
@@ -357,7 +350,6 @@ fn handle_mock_rpc(
             call.validate()
                 .map_err(|e| ErrorObject::new(ErrorCode::InvalidParams, e.to_string()))?;
             guard.service_call_attempts += 1;
-            guard.seen_service_tokens.push(call.approval_token.clone());
 
             if call.action == "status" {
                 let mut out = Map::new();

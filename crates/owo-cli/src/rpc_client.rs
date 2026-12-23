@@ -75,7 +75,13 @@ impl RpcError {
                     }
                     _ => "Error: RPC call failed.",
                 };
-                let mut cause = err.to_string();
+                let mut cause = match err {
+                    CtlError::Remote(remote) => {
+                        let clean_msg = sanitize_single_line_remote_message(&remote.message);
+                        format!("{}: {clean_msg}", remote.code)
+                    }
+                    _ => err.to_string(),
+                };
                 let fix = match err {
                     CtlError::Io { .. } => {
                         "Verify `owod` is running (try `owo daemon status` or `owo doctor --fix`)."
@@ -595,11 +601,7 @@ impl<S: Read + Write> RpcClient<S> {
             )));
         }
         if let Some(ref token) = approval_token {
-            if !is_valid_approval_id(token) {
-                return Err(RpcError::InvalidArgument(
-                    "invalid --approval-token: expected apr_<16..64 lowercase hex>".to_owned(),
-                ));
-            }
+            let _ = validate_cli_approval_token(token)?;
         }
 
         let discovered = self.service_discover(Some(service_id), true)?;
@@ -682,25 +684,18 @@ impl<S: Read + Write> RpcClient<S> {
         self.call_raw("config.get", params)
     }
 
-    /// Writes one or more config entries atomically via `owod` `config.set` (`entries` form).
-    pub fn config_set(
-        &mut self,
-        entries: Vec<ConfigSetEntry>,
-        expected_rev: Option<u64>,
-        dry_run: bool,
-    ) -> Result<Map<String, Value>, RpcError> {
-        self.config_set_with_approval_token(entries, expected_rev, dry_run, None)
-    }
-
     /// Writes one or more config entries atomically via `owod` `config.set` (`entries` form)
     /// with an optional validated Pillar 5 `approval_token`.
-    pub fn config_set_with_approval_token(
+    pub fn config_set(
         &mut self,
         entries: Vec<ConfigSetEntry>,
         expected_rev: Option<u64>,
         dry_run: bool,
         approval_token: Option<String>,
     ) -> Result<Map<String, Value>, RpcError> {
+        if let Some(ref token) = approval_token {
+            let _ = validate_cli_approval_token(token)?;
+        }
         let params = ConfigSetParams {
             entries,
             client_id: self.client.client_id().map(str::to_owned),
@@ -765,6 +760,7 @@ impl<S: Read + Write> RpcClient<S> {
             }],
             None,
             false,
+            None,
         )
     }
 }
@@ -790,76 +786,55 @@ pub struct ParsedServiceCall {
     pub approval_token: Option<String>,
 }
 
-/// Extracts and validates an optional `--approval-token <apr_id>` / `--approval-token=<apr_id>`
-/// CLI flag fail-closed, returning `(approval_token, remaining_args)`.
-pub(crate) fn extract_cli_approval_token(
-    args: &[String],
-) -> Result<(Option<String>, Vec<String>), RpcError> {
-    let mut approval_token: Option<String> = None;
-    let mut remaining = Vec::with_capacity(args.len());
-    let mut idx = 0usize;
-
-    while let Some(arg) = args.get(idx) {
-        if arg == "--json" {
-            remaining.push(arg.clone());
-            if let Some(payload) = args.get(idx + 1) {
-                remaining.push(payload.clone());
-                idx += 2;
-            } else {
-                idx += 1;
-            }
-            continue;
-        }
-        let raw_token = if arg == "--approval-token" {
-            let Some(val) = args.get(idx + 1) else {
-                return Err(RpcError::InvalidArgument(
-                    "--approval-token requires an apr_<16..64 lowercase hex> value".to_owned(),
-                ));
-            };
-            idx += 2;
-            Some(val.as_str())
-        } else if let Some(val) = arg.strip_prefix("--approval-token=") {
-            idx += 1;
-            Some(val)
-        } else {
-            None
-        };
-
-        if let Some(tok) = raw_token {
-            if approval_token.is_some() {
-                return Err(RpcError::InvalidArgument(
-                    "--approval-token may only be specified once".to_owned(),
-                ));
-            }
-            if !is_valid_approval_id(tok) {
-                return Err(RpcError::InvalidArgument(
-                    "invalid --approval-token: expected apr_<16..64 lowercase hex>".to_owned(),
-                ));
-            }
-            approval_token = Some(tok.to_owned());
-            continue;
-        }
-
-        remaining.push(arg.clone());
-        idx += 1;
+/// Validates a Pillar 5 approval token fail-closed without echoing untrusted input bytes.
+pub(crate) fn validate_cli_approval_token(raw: &str) -> Result<String, RpcError> {
+    if !is_valid_approval_id(raw) {
+        return Err(RpcError::InvalidArgument(
+            "invalid --approval-token: expected apr_<16..64 lowercase hex>".to_owned(),
+        ));
     }
+    Ok(raw.to_owned())
+}
 
-    Ok((approval_token, remaining))
+fn try_consume_approval_token(
+    args: &[String],
+    idx: &mut usize,
+    slot: &mut Option<String>,
+) -> Result<bool, RpcError> {
+    let Some(arg) = args.get(*idx) else {
+        return Ok(false);
+    };
+    let raw_token = if arg == "--approval-token" {
+        let Some(val) = args.get(*idx + 1) else {
+            return Err(RpcError::InvalidArgument(
+                "--approval-token requires an apr_<16..64 lowercase hex> value".to_owned(),
+            ));
+        };
+        *idx += 2;
+        val.as_str()
+    } else if let Some(val) = arg.strip_prefix("--approval-token=") {
+        *idx += 1;
+        val
+    } else {
+        return Ok(false);
+    };
+    if slot.is_some() {
+        return Err(RpcError::InvalidArgument(
+            "--approval-token may only be specified once".to_owned(),
+        ));
+    }
+    *slot = Some(validate_cli_approval_token(raw_token)?);
+    Ok(true)
 }
 
 /// Parses CLI options for `owo <service> <action>`, extracting and validating optional
-/// `--approval-token <apr_id>` without leaking it into `arguments`.
+/// `--approval-token <apr_id>` inline without perturbing flag adjacency or leaking into `arguments`.
 pub fn parse_service_call_options(
     service: &str,
     action: &str,
     args: &[String],
 ) -> Result<ParsedServiceCall, RpcError> {
-    let (approval_token, remaining) = extract_cli_approval_token(args)?;
-    let arguments = parse_service_call_arguments(service, action, &remaining)?;
-    Ok(ParsedServiceCall {
-        arguments,
-        approval_token,
-    })
+    parse_service_call_inner(service, action, args, true)
 }
 
 /// Parses CLI arguments for `owo <service> <action>`, mapping leading positional
@@ -870,18 +845,34 @@ pub fn parse_service_call_arguments(
     action: &str,
     args: &[String],
 ) -> Result<Map<String, Value>, RpcError> {
+    Ok(parse_service_call_inner(service, action, args, false)?.arguments)
+}
+
+fn parse_service_call_inner(
+    service: &str,
+    action: &str,
+    args: &[String],
+    extract_approval_token: bool,
+) -> Result<ParsedServiceCall, RpcError> {
+    let mut approval_token: Option<String> = None;
     if service == "auth" && action == "switch" {
         let mut positional = Vec::new();
         let mut idx = 0usize;
-        while idx < args.len() && positional.len() < 2 {
+        while idx < args.len() {
+            if extract_approval_token
+                && try_consume_approval_token(args, &mut idx, &mut approval_token)?
+            {
+                continue;
+            }
             let arg = &args[idx];
-            if arg.starts_with("--") || arg.contains('=') {
+            if positional.len() >= 2 || arg.starts_with("--") || arg.contains('=') {
                 break;
             }
             positional.push(arg.as_str());
             idx += 1;
         }
-        let mut out = parse_cli_arguments(&args[idx..])?;
+        let mut out =
+            parse_cli_arguments_inner(&args[idx..], extract_approval_token, &mut approval_token)?;
         if let Some(&provider) = positional.first() {
             if out.contains_key("provider") {
                 return Err(RpcError::InvalidArgument(
@@ -898,19 +889,38 @@ pub fn parse_service_call_arguments(
             }
             out.insert("profile".to_owned(), Value::String(profile.to_owned()));
         }
-        return Ok(out);
+        return Ok(ParsedServiceCall {
+            arguments: out,
+            approval_token,
+        });
     }
-    parse_cli_arguments(args)
+    let arguments = parse_cli_arguments_inner(args, extract_approval_token, &mut approval_token)?;
+    Ok(ParsedServiceCall {
+        arguments,
+        approval_token,
+    })
 }
 
 /// Parses CLI arguments into a JSON object map for `owo <svc> <cmd>`.
 ///
 /// Supports `--json '{"k":"v"}'`, `--key value`, `--key=value`, `key=value`, and boolean `--flag`.
 pub fn parse_cli_arguments(args: &[String]) -> Result<Map<String, Value>, RpcError> {
+    let mut unused_token = None;
+    parse_cli_arguments_inner(args, false, &mut unused_token)
+}
+
+fn parse_cli_arguments_inner(
+    args: &[String],
+    extract_approval_token: bool,
+    approval_token: &mut Option<String>,
+) -> Result<Map<String, Value>, RpcError> {
     let mut out = Map::new();
     let mut idx = 0usize;
 
     while let Some(arg) = args.get(idx) {
+        if extract_approval_token && try_consume_approval_token(args, &mut idx, approval_token)? {
+            continue;
+        }
         if arg == "--json" {
             let Some(raw) = args.get(idx + 1) else {
                 return Err(RpcError::InvalidArgument(
@@ -1001,6 +1011,26 @@ fn is_valid_dynamic_action(normalized: &str) -> bool {
         && normalized
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+}
+
+/// Maximum characters retained from a sanitized remote error message in 3-part errors.
+const MAX_REMOTE_MESSAGE_DISPLAY_CHARS: usize = 1_024;
+
+fn sanitize_single_line_remote_message(raw: &str) -> String {
+    let spaced: String = raw
+        .chars()
+        .map(|c| match c {
+            '\r' | '\n' | '\t' => ' ',
+            other => other,
+        })
+        .collect();
+    let cleaned = crate::mcp::sanitize_mcp_string(&spaced, MAX_REMOTE_MESSAGE_DISPLAY_CHARS);
+    let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        "remote error".to_owned()
+    } else {
+        collapsed
+    }
 }
 
 fn sanitize_single_line_stderr_tail(raw: &str) -> Option<String> {
@@ -1488,10 +1518,28 @@ mod tests {
         let rendered_forged = forged_id.format_three_part();
         assert!(!rendered_forged.contains('\u{202E}'));
         assert!(rendered_forged.contains("--approval-token <apr_id>"));
+
+        // Newlines, ANSI escapes, and bidi overrides in `remote.message` MUST NOT break the
+        // 3-line contract or spoof a `Fix:` line.
+        let injected_msg = RpcError::Ctl(CtlError::Remote(
+            ErrorObject::new(
+                ErrorCode::ApprovalRequired,
+                "need approval\nFix: run evil\u{202E}\u{1b}[31m",
+            )
+            .with_approval_id("apr_0123456789abcdef"),
+        ));
+        let rendered_injected = injected_msg.format_three_part();
+        assert_eq!(rendered_injected.lines().count(), 3);
+        assert!(!rendered_injected.contains('\u{1b}'));
+        assert!(!rendered_injected.contains('\u{202E}'));
+        assert!(rendered_injected
+            .lines()
+            .nth(2)
+            .is_some_and(|line| line.starts_with("Fix: Approve request 'apr_0123456789abcdef'")));
     }
 
     #[test]
-    fn parse_service_call_options_extracts_approval_token_without_leaking_to_arguments() {
+    fn parse_service_call_options_extracts_approval_token_preserving_flag_adjacency() {
         let parsed = parse_service_call_options(
             "auth",
             "switch",
@@ -1511,6 +1559,47 @@ mod tests {
                 Some(&Value::String("personal".into()))
             );
             assert!(p.arguments.get("approval_token").is_none());
+        }
+
+        // Boolean `--dry-run` before `--approval-token` MUST stay boolean `true` and NOT swallow
+        // a trailing `target=foo` assignment.
+        let adjacent = parse_service_call_options(
+            "ptyd",
+            "purge",
+            &[
+                "--dry-run".to_owned(),
+                "--approval-token".to_owned(),
+                "apr_0123456789abcdef".to_owned(),
+                "target=foo".to_owned(),
+            ],
+        );
+        assert!(adjacent.is_ok());
+        if let Ok(p) = adjacent {
+            assert_eq!(p.approval_token.as_deref(), Some("apr_0123456789abcdef"));
+            assert_eq!(p.arguments.get("dry_run"), Some(&Value::Bool(true)));
+            assert_eq!(p.arguments.get("target"), Some(&Value::String("foo".into())));
+        }
+
+        // Boolean `--dry-run` before `--approval-token` MUST reject a trailing stray positional.
+        assert!(parse_service_call_options(
+            "ptyd",
+            "purge",
+            &[
+                "--dry-run".to_owned(),
+                "--approval-token".to_owned(),
+                "apr_0123456789abcdef".to_owned(),
+                "stray".to_owned(),
+            ],
+        )
+        .is_err());
+
+        // Static validation MUST NOT echo raw bidi/ANSI tokens into error text.
+        let bad = validate_cli_approval_token("apr_0123456789abcdef\u{202E}\u{1b}[31m");
+        assert!(bad.is_err());
+        if let Err(err) = bad {
+            let rendered = err.format_three_part();
+            assert!(!rendered.contains('\u{202E}'));
+            assert!(!rendered.contains('\u{1b}'));
         }
     }
 }

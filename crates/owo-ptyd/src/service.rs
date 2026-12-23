@@ -1170,8 +1170,6 @@ pub struct PtydService {
     log_tx: SyncSender<PtyLogChunk>,
     log_rx: Arc<Mutex<Receiver<PtyLogChunk>>>,
     has_custom_workspace_resolver: bool,
-    #[cfg(test)]
-    observed_approval_tokens: Vec<Option<String>>,
 }
 
 impl PtydService {
@@ -1224,8 +1222,6 @@ impl PtydService {
             log_tx,
             log_rx: Arc::new(Mutex::new(log_rx)),
             has_custom_workspace_resolver: false,
-            #[cfg(test)]
-            observed_approval_tokens: Vec::new(),
         })
     }
 
@@ -2288,9 +2284,6 @@ impl PtydService {
                 ));
             }
         }
-        #[cfg(test)]
-        self.observed_approval_tokens
-            .push(approval_token.map(str::to_owned));
         let _metric = owo_ctl::metrics::span("ptyd", "ptyd.action").with_field("action", action);
         let val = Value::Object(arguments);
         match action {
@@ -3563,15 +3556,9 @@ mod set_cwd_tests {
         );
         let (env, _) = handle_service_call(1, ok_params, &svc);
         assert!(matches!(env, Envelope::ResOk { id: 1, .. }));
-        {
-            let guard = svc.lock().map_err(|_| "lock poisoned")?;
-            assert_eq!(
-                guard.observed_approval_tokens,
-                vec![Some("apr_0123456789abcdef".to_owned())]
-            );
-        }
 
-        // 2. Malformed/bidi approval_token fails closed BEFORE mutating state.
+        // 2. Malformed/bidi approval_token fails closed inside dispatch_action_with_approval
+        //    BEFORE mutating state (proving handle_service_call forwards call.approval_token).
         let mut bad_params = Map::new();
         bad_params.insert("service_id".into(), Value::String(SERVICE_ID.to_owned()));
         bad_params.insert("action".into(), Value::String("folder_create".to_owned()));
