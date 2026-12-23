@@ -11,6 +11,8 @@ pub mod error;
 pub mod hash;
 pub mod helper;
 pub mod io_poll;
+#[cfg(feature = "keychain")]
+pub mod keychain;
 pub mod legacy_toml;
 pub mod logging;
 pub mod metrics;

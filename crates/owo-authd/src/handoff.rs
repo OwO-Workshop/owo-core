@@ -114,7 +114,7 @@ pub fn render_handoff_markdown(input: &HandoffPlanInput) -> Result<String, AuthE
 
     let _ = writeln!(md, "## Phase 2 — Stop Sessions & Rotate Profile");
     match input.tier {
-        SwitchTier::Tier2Resume => {
+        SwitchTier::Tier2Handoff => {
             let _ = writeln!(
                 md,
                 "- Cleanly stop active `{}` sessions on `{host_id}`.",
@@ -133,11 +133,20 @@ pub fn render_handoff_markdown(input: &HandoffPlanInput) -> Result<String, AuthE
             );
         }
         SwitchTier::Tier3Handoff => {
-            let _ = writeln!(
-                md,
-                "- Cleanly stop active `codex` sessions on `{host_id}` and swap `CODEX_HOME` for profile `{}`.",
-                input.to_profile
-            );
+            if input.provider == AuthProvider::Codex {
+                let _ = writeln!(
+                    md,
+                    "- Cleanly stop active `codex` sessions on `{host_id}` and swap `CODEX_HOME` for profile `{}`.",
+                    input.to_profile
+                );
+            } else {
+                let _ = writeln!(
+                    md,
+                    "- Cleanly stop active `{}` sessions on `{host_id}` for fresh-session profile `{}`.",
+                    input.provider.as_str(),
+                    input.to_profile
+                );
+            }
             let _ = writeln!(
                 md,
                 "- Confirm via `auth.switch_confirm` (`handoff_id = {}`) to activate profile `{}` and inject Keychain env `{}`.",
@@ -450,11 +459,6 @@ impl HandoffDispatchRequest {
 
     /// Builds metadata-only JSON arguments for `ptyd.auth_handoff` (zero raw credentials).
     pub fn to_ptyd_arguments(&self) -> Result<Map<String, Value>, AuthError> {
-        let ptyd_tier = match self.tier {
-            SwitchTier::Tier1Instant => "tier1_instant",
-            SwitchTier::Tier2Resume => "tier2_handoff",
-            SwitchTier::Tier3Handoff => "tier3_handoff",
-        };
         let grace_ms = u64::try_from(self.grace_timeout.as_millis()).unwrap_or(u64::MAX);
         let mut args = Map::new();
         args.insert(
@@ -465,7 +469,10 @@ impl HandoffDispatchRequest {
             "target_profile".to_owned(),
             Value::String(self.to_profile.clone()),
         );
-        args.insert("tier".to_owned(), Value::String(ptyd_tier.to_owned()));
+        args.insert(
+            "tier".to_owned(),
+            Value::String(self.tier.as_str().to_owned()),
+        );
         args.insert("handoff_grace_ms".to_owned(), Value::from(grace_ms));
         if let Some(ref dir) = self.config_dir {
             args.insert("config_dir".to_owned(), Value::String(dir.clone()));
@@ -706,7 +713,7 @@ mod tests {
                 handoff_id: "hnd_1".to_owned(),
                 host_id: "local".to_owned(),
                 provider: AuthProvider::Claude,
-                tier: SwitchTier::Tier2Resume,
+                tier: SwitchTier::Tier2Handoff,
                 from_profile: Some("personal".to_owned()),
                 to_profile: "team-pro".to_owned(),
                 active_sessions: vec!["ses_claude_01".to_owned()],

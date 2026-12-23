@@ -89,16 +89,7 @@ pub fn validate_keychain_uri(field: &str, uri: &str) -> Result<(), AuthError> {
 /// shell/stdin control chars, and path traversal).
 #[must_use]
 pub fn is_safe_keychain_segment(seg: &str) -> bool {
-    let bytes = seg.as_bytes();
-    if bytes.is_empty() || bytes.len() > 128 || bytes[0] == b'-' {
-        return false;
-    }
-    if seg == "." || seg == ".." || seg.contains("..") {
-        return false;
-    }
-    bytes
-        .iter()
-        .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b':' | b'@'))
+    owo_ctl::keychain::is_safe_keychain_segment(seg)
 }
 
 fn secret_rejected(field: &str) -> AuthError {

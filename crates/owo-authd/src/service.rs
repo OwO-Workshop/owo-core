@@ -870,7 +870,7 @@ impl<K: KeychainBackend> AuthService<K> {
     /// - Disabled providers fail closed with [`AuthError::ProviderDisabled`].
     /// - **Tier 1 (`gh`, `aws`, `tailscale`):** completes immediately; tunnel-affecting
     ///   providers (`aws`, `tailscale`) transition atomically into explicit `reconnecting` state.
-    /// - **Tier 2 (`agy`, `gemini`, `claude`, `kimi`, `grok`) & Tier 3 (`codex`):** emits structured
+    /// - **Tier 2 (`agy`, `gemini`, `claude`) & Tier 3 (`codex`, `kimi`, `grok`):** emits structured
     ///   Agent Handoff Markdown; when `auth.switch_confirm == true`, fails closed by leaving
     ///   the active profile unchanged until [`Self::switch_confirm`] is approved.
     pub fn switch(&mut self, req: &SwitchRequest) -> Result<SwitchResult, AuthError> {
