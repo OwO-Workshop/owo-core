@@ -19,6 +19,9 @@ use crate::terminal_pane::{main_frame_rect, telemetry_frame_rect};
 /// Maximum JSON payload size accepted for `print.*` `StateTable` deltas (`4 KiB`).
 pub const PRINT_STATE_MAX_BYTES: usize = 4_096;
 
+/// Maximum simultaneous printers tracked in `owo-mux` (`BTreeMap<String, PrintViewState>`).
+pub const MAX_PRINT_VIEWS: usize = 32;
+
 /// Canonical `OWOR` raw RGBA8 SHM frame magic header (`4` bytes).
 pub const OWOR_MAGIC: &[u8; 4] = b"OWOR";
 
@@ -38,6 +41,40 @@ pub const CAMERA_OFFLINE_PLACEHOLDER: &str = "Camera offline — waiting for owo
 
 /// Canonical left-rail session ID prefix for `SessionKind::Print` tiles.
 pub const PRINT_SESSION_ID_PREFIX: &str = "print:";
+
+fn payload_non_empty_str<'a>(payload: &'a Map<String, Value>, field: &str) -> Option<&'a str> {
+    payload
+        .get(field)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+/// Resolves a printer `device_id` from a `print.*` `StateTable` key and optional JSON payload.
+///
+/// Priority:
+/// 1. Explicit non-empty `device_id` or `id` field in `payload`.
+/// 2. Trimmed key suffix after `print.status.` or `print.<device_id>` (excluding bare `print` / `print.status`).
+#[must_use]
+pub fn extract_print_device_id(key: &str, payload: Option<&Map<String, Value>>) -> Option<String> {
+    if let Some(p) = payload {
+        if let Some(id) =
+            payload_non_empty_str(p, "device_id").or_else(|| payload_non_empty_str(p, "id"))
+        {
+            return Some(id.to_owned());
+        }
+    }
+    let trimmed_key = key.trim();
+    if let Some(rest) = trimmed_key.strip_prefix("print.status.") {
+        let trimmed = rest.trim();
+        return (!trimmed.is_empty()).then(|| trimmed.to_owned());
+    }
+    trimmed_key
+        .strip_prefix("print.")
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "status")
+        .map(ToOwned::to_owned)
+}
 
 /// Single AMS filament slot projected from `print.*` state.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -121,12 +158,8 @@ impl PrintViewState {
 
     /// Applies a `print.*` `StateTable` JSON payload onto `self`, preserving any attached camera frame.
     pub fn apply_payload(&mut self, payload: &Map<String, Value>) {
-        if let Some(id) = payload
-            .get("device_id")
-            .or_else(|| payload.get("id"))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
+        if let Some(id) = payload_non_empty_str(payload, "device_id")
+            .or_else(|| payload_non_empty_str(payload, "id"))
         {
             self.device_id = id.to_owned();
         }
@@ -704,6 +737,53 @@ mod tests {
             view.helper_summary(),
             "print_device=Bambu X1C (printing) ams=[1:PLA(#FF5500),2:PETG(#00AAFF)] active_job=benchy.3mf"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn extract_print_device_id_resolves_payload_and_key_variants() -> Result<(), &'static str> {
+        let with_id = json!({ "device_id": "h2c-desk" });
+        let with_id_obj = with_id.as_object().ok_or("object")?;
+        let blank_id = json!({ "device_id": "   " });
+        let blank_obj = blank_id.as_object().ok_or("object")?;
+
+        assert_eq!(
+            extract_print_device_id("print.x1c-lab", None).as_deref(),
+            Some("x1c-lab")
+        );
+        assert_eq!(
+            extract_print_device_id("print.x1c-lab", Some(with_id_obj)).as_deref(),
+            Some("h2c-desk")
+        );
+        assert_eq!(
+            extract_print_device_id("print.status", Some(with_id_obj)).as_deref(),
+            Some("h2c-desk")
+        );
+        assert_eq!(
+            extract_print_device_id("print.status.a1-mini", None).as_deref(),
+            Some("a1-mini")
+        );
+        let blank_with_id = json!({ "device_id": "   ", "id": "a1-mini" });
+        let blank_with_id_obj = blank_with_id.as_object().ok_or("object")?;
+        let null_with_id = json!({ "device_id": null, "id": "p1s-lab" });
+        let null_with_id_obj = null_with_id.as_object().ok_or("object")?;
+
+        assert_eq!(
+            extract_print_device_id("print.x1c-lab", Some(blank_obj)).as_deref(),
+            Some("x1c-lab")
+        );
+        assert_eq!(
+            extract_print_device_id("print.status", Some(blank_with_id_obj)).as_deref(),
+            Some("a1-mini")
+        );
+        assert_eq!(
+            extract_print_device_id("print.status", Some(null_with_id_obj)).as_deref(),
+            Some("p1s-lab")
+        );
+        assert_eq!(extract_print_device_id("print.status", None), None);
+        assert_eq!(extract_print_device_id("print.status ", None), None);
+        assert_eq!(extract_print_device_id("print. status", None), None);
+        assert_eq!(extract_print_device_id("print", None), None);
         Ok(())
     }
 

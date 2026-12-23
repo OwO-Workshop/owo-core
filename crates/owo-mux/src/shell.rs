@@ -10,7 +10,7 @@
 //! shared by headless (`mux.capture`) and live AppKit (`OwoMuxView`) surfaces with 100% pixel
 //! parity and strict §3.4 layout invariance.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -1398,7 +1398,7 @@ pub struct BoringShell {
     live_ptyd_folders: Option<Vec<LivePtyFolderMeta>>,
     terminal_status: TerminalBootstrapStatus,
     habitat_slot: Box<dyn MuxSlotBridge>,
-    pub print_view: Option<crate::print_view::PrintViewState>,
+    pub print_views: BTreeMap<String, crate::print_view::PrintViewState>,
 }
 
 impl Default for BoringShell {
@@ -1580,7 +1580,7 @@ impl BoringShell {
             live_ptyd_folders: None,
             terminal_status: TerminalBootstrapStatus::default(),
             habitat_slot: Box::new(BoringSlotBridge),
-            print_view: None,
+            print_views: BTreeMap::new(),
         }
     }
 
@@ -1730,7 +1730,7 @@ impl BoringShell {
             live_ptyd_folders: None,
             terminal_status: TerminalBootstrapStatus::default(),
             habitat_slot: Box::new(BoringSlotBridge),
-            print_view: None,
+            print_views: BTreeMap::new(),
         }
     }
 
@@ -3044,6 +3044,7 @@ impl BoringShell {
             let custom_rows = self.custom_session_presets.len().div_ceil(3);
             let local_agent_rows = LIVE_SESSION_TEMPLATES.len().div_ceil(3);
             let host_rows = self.live_remote_hosts.len().div_ceil(3);
+            let print_rows = self.live_print_picker_entries().len().div_ceil(3);
             let plugin_rows = self.live_plugin_slots.len().div_ceil(3);
             let mut h = 38.0 + 34.0 + 22.0 + (local_agent_rows as f64) * 82.0 + 18.0;
             if custom_rows > 0 {
@@ -3051,6 +3052,9 @@ impl BoringShell {
             }
             if host_rows > 0 {
                 h += 24.0 + (host_rows as f64) * 82.0;
+            }
+            if print_rows > 0 {
+                h += 24.0 + (print_rows as f64) * 82.0;
             }
             if plugin_rows > 0 {
                 h += 24.0 + (plugin_rows as f64) * 82.0;
@@ -5253,11 +5257,124 @@ impl BoringShell {
         self.session_picker_idx
     }
 
+    /// Returns the active [`crate::print_view::PrintViewState`] when a `print:<device_id>` tile is focused.
+    #[must_use]
+    pub fn active_print_view(&self) -> Option<&crate::print_view::PrintViewState> {
+        let sid = self.left_rail.active_session_id();
+        let device_id = sid.strip_prefix(crate::print_view::PRINT_SESSION_ID_PREFIX)?;
+        self.print_views.get(device_id)
+    }
+
+    fn ordered_print_views(&self, limit: usize) -> Vec<&crate::print_view::PrintViewState> {
+        let mut out = Vec::with_capacity(self.print_views.len().min(limit));
+        let active_id = self.active_print_view().map(|pv| {
+            out.push(pv);
+            pv.device_id.as_str()
+        });
+        for pv in self.print_views.values() {
+            if out.len() >= limit {
+                break;
+            }
+            if active_id != Some(pv.device_id.as_str()) {
+                out.push(pv);
+            }
+        }
+        out
+    }
+
+    pub(crate) fn remove_print_device(&mut self, device_id: &str) -> bool {
+        self.print_views.remove(device_id);
+        let sid = format!("{}{device_id}", crate::print_view::PRINT_SESSION_ID_PREFIX);
+        self.session_terminals.remove(&sid);
+        self.session_cwds.remove(&sid);
+        let was_active = self.left_rail.active_session_id() == sid;
+        if self.left_rail.delete_session(&sid) && was_active {
+            self.sync_terminal_session();
+            self.anim_dirty = true;
+            return true;
+        }
+        false
+    }
+
+    pub(crate) fn clear_print_devices(&mut self) -> bool {
+        self.print_views.clear();
+        let print_ids: Vec<String> = self
+            .left_rail
+            .sessions()
+            .iter()
+            .filter(|s| s.kind == SessionKind::Print)
+            .map(|s| s.id.clone())
+            .collect();
+        for sid in &print_ids {
+            self.session_terminals.remove(sid);
+            self.session_cwds.remove(sid);
+        }
+        let was_active_print = self.is_active_session_print();
+        self.left_rail.remove_print_sessions();
+        if was_active_print {
+            self.sync_terminal_session();
+            self.anim_dirty = true;
+            return true;
+        }
+        false
+    }
+
+    fn live_print_picker_entries(&self) -> Vec<(&str, &str, &str)> {
+        let mut by_device: BTreeMap<&str, (&str, &str)> = BTreeMap::new();
+        for (device_id, pv) in &self.print_views {
+            if !device_id.is_empty() {
+                by_device.insert(
+                    device_id.as_str(),
+                    (pv.device_name.as_str(), pv.state.as_str()),
+                );
+            }
+        }
+        for s in self.left_rail.sessions() {
+            if s.kind == SessionKind::Print {
+                if let Some(device_id) = s
+                    .id
+                    .strip_prefix(crate::print_view::PRINT_SESSION_ID_PREFIX)
+                    .filter(|d| !d.is_empty())
+                {
+                    by_device
+                        .entry(device_id)
+                        .or_insert((s.name.as_str(), s.workspace.as_str()));
+                }
+            }
+        }
+        by_device
+            .into_iter()
+            .map(|(dev, (name, state))| (dev, name, state))
+            .collect()
+    }
+
+    fn focus_print_picker_entry(&mut self, device_id: &str) -> String {
+        let sid = format!("{}{device_id}", crate::print_view::PRINT_SESSION_ID_PREFIX);
+        let mut exists = self.left_rail.sessions().iter().any(|s| s.id == sid);
+        if !exists {
+            if let Some(pv) = self.print_views.get(device_id) {
+                self.left_rail
+                    .upsert_print_session(&sid, &pv.device_name, &pv.state);
+                exists = true;
+            }
+        }
+        if !exists {
+            return format!("session_picker:unknown:live-print-{device_id}");
+        }
+        if self.request_selection(SessionIntent::Select(sid.clone())) {
+            format!("session_picker:focus:{sid}")
+        } else {
+            format!("session_picker:focus_blocked:{sid}")
+        }
+    }
+
     fn live_picker_slot_ids(&self) -> Vec<String> {
+        let print_entries = self.live_print_picker_entries();
         let mut ids = Vec::with_capacity(
             self.custom_session_presets.len()
                 + LIVE_SESSION_TEMPLATES.len()
                 + self.live_remote_hosts.len()
+                + print_entries.len()
                 + self.live_plugin_slots.len(),
         );
         for preset in &self.custom_session_presets {
@@ -5268,6 +5385,9 @@ impl BoringShell {
         }
         for host in &self.live_remote_hosts {
             ids.push(format!("live-host-{}", host.host_id));
+        }
+        for (device_id, _, _) in &print_entries {
+            ids.push(format!("live-print-{device_id}"));
         }
         for plugin in &self.live_plugin_slots {
             ids.push(format!("live-plugin-{}", plugin.service_id));
@@ -7090,7 +7210,7 @@ impl BoringShell {
             comp_list.join(", "),
             tile_list.join(", ")
         );
-        if let Some(pv) = self.print_view.as_ref() {
+        for pv in self.ordered_print_views(8) {
             summary.push(' ');
             summary.push_str(&pv.helper_summary());
         }
@@ -7153,9 +7273,15 @@ impl BoringShell {
                 "tiles": tiles,
                 "default_tile": default_tile,
             });
-            if let Some(pv) = self.print_view.as_ref() {
+            let ordered_prints = self.ordered_print_views(8);
+            if let Some(primary_pv) = ordered_prints.first() {
+                let prints: Vec<Value> = ordered_prints
+                    .iter()
+                    .map(|pv| pv.helper_context_json())
+                    .collect();
                 if let Some(obj) = workspace_context.as_object_mut() {
-                    obj.insert("print".to_owned(), pv.helper_context_json());
+                    obj.insert("print".to_owned(), primary_pv.helper_context_json());
+                    obj.insert("prints".to_owned(), Value::Array(prints));
                 }
             }
             self.pending_buddy_actions.push(BuddyShellAction::Ask {
@@ -7582,7 +7708,7 @@ impl BoringShell {
         if self.is_active_session_print() {
             crate::print_view::append_print_center_scene(
                 Rect::new(cx, cy, cw, ch),
-                self.print_view.as_ref(),
+                self.active_print_view(),
                 theme,
                 scene,
                 hit_rects,
@@ -9889,9 +10015,11 @@ impl BoringShell {
         let max_modal_y = my + modal_h - 8.0;
 
         if self.live_workspace {
+            let print_entries = self.live_print_picker_entries();
             let total_live_slots = self.custom_session_presets.len()
                 + LIVE_SESSION_TEMPLATES.len()
                 + self.live_remote_hosts.len()
+                + print_entries.len()
                 + self.live_plugin_slots.len();
             let selected = self.session_picker_idx % total_live_slots.max(1);
             let card_h = 74.0;
@@ -10251,6 +10379,60 @@ impl BoringShell {
                 global_idx += self.live_remote_hosts.len();
             }
 
+            if !print_entries.is_empty() && cur_y + 20.0 + card_h <= max_modal_y {
+                scene.push_text(SceneText {
+                    id: "session_picker_prints_lbl".into(),
+                    x: mx + 14.0,
+                    y: cur_y,
+                    width: 220.0,
+                    height: 16.0,
+                    text: "PRINTERS".into(),
+                    font_size: 9.5,
+                    bold: true,
+                    color: t.muted,
+                    align: TextAlign::Left,
+                    z_layer: Z_MODAL,
+                });
+                scene.push_text(SceneText {
+                    id: "session_picker_prints_cnt".into(),
+                    x: mx + modal_w - 114.0,
+                    y: cur_y,
+                    width: 100.0,
+                    height: 16.0,
+                    text: format!("{} PRINTERS", print_entries.len()),
+                    font_size: 9.5,
+                    bold: true,
+                    color: t.muted,
+                    align: TextAlign::Right,
+                    z_layer: Z_MODAL,
+                });
+                cur_y += 20.0;
+                for (pri, &(device_id, device_name, state)) in print_entries.iter().enumerate() {
+                    let cx = grid_x + ((pri % cols) as f64) * (card_w + gap);
+                    let cy = cur_y + ((pri / cols) as f64) * (card_h + gap);
+                    if cy + card_h <= max_modal_y {
+                        push_live_card(
+                            scene,
+                            hit_rects,
+                            format!("session_picker_core_live-print-{device_id}"),
+                            cx,
+                            cy,
+                            global_idx == selected,
+                            false,
+                            PxIcon::Print,
+                            t.accent,
+                            device_name.to_owned(),
+                            format!("{state} · {device_id}"),
+                        );
+                    }
+                    global_idx += 1;
+                }
+                let print_rows = print_entries.len().div_ceil(cols);
+                cur_y += (print_rows as f64) * (card_h + gap) + 4.0;
+            } else {
+                global_idx += print_entries.len();
+            }
+
             if !self.live_plugin_slots.is_empty() && cur_y + 20.0 <= max_modal_y {
                 scene.push_text(SceneText {
                     id: "session_picker_plugins_lbl".into(),
@@ -10284,6 +10466,11 @@ impl BoringShell {
                     let cy = cur_y + ((pi / cols) as f64) * (card_h + gap);
                     if cy + card_h <= max_modal_y {
                         let state_lbl = if plugin.running { "running" } else { "stopped" };
+                        let icon = if plugin.service_id == "print" {
+                            PxIcon::Print
+                        } else {
+                            PxIcon::Gear
+                        };
                         push_live_card(
                             scene,
                             hit_rects,
@@ -10292,7 +10479,7 @@ impl BoringShell {
                             cy,
                             global_idx == selected,
                             false,
-                            PxIcon::Gear,
+                            icon,
                             t.text,
                             plugin.display_name.clone(),
                             format!("{} · {state_lbl}", plugin.service_id),
@@ -11691,6 +11878,18 @@ impl BoringShell {
             h.bytes(p.id.as_bytes());
             h.bytes(p.name.as_bytes());
             h.bytes(p.effective_icon().as_bytes());
+        }
+        h.u64(self.live_remote_hosts.len() as u64);
+        for host in &self.live_remote_hosts {
+            h.bytes(host.host_id.as_bytes());
+        }
+        h.u64(self.print_views.len() as u64);
+        for dev_id in self.print_views.keys() {
+            h.bytes(dev_id.as_bytes());
+        }
+        h.u64(self.live_plugin_slots.len() as u64);
+        for p in &self.live_plugin_slots {
+            h.bytes(p.service_id.as_bytes());
         }
         if let Some(hov) = self
             .hovered_id
@@ -13606,6 +13805,9 @@ impl BoringShell {
             }
             return format!("session_picker:unknown:{template_id}");
         }
+        if let Some(device_id) = template_id.strip_prefix("live-print-") {
+            return self.focus_print_picker_entry(device_id);
+        }
         if self.live_workspace {
             if let Some(host_id) = template_id.strip_prefix("live-host-") {
                 if let Some(host) = self
@@ -13626,9 +13828,29 @@ impl BoringShell {
                     .find(|p| p.service_id == service_id)
                     .cloned()
                 {
+                    if plugin.service_id == "print" && plugin.running {
+                        let target_dev = self
+                            .active_print_view()
+                            .map(|v| v.device_id.clone())
+                            .or_else(|| {
+                                self.live_print_picker_entries()
+                                    .first()
+                                    .map(|(dev, _, _)| (*dev).to_owned())
+                            });
+                        if let Some(dev_id) = target_dev {
+                            return self.focus_print_picker_entry(&dev_id);
+                        }
+                    }
+                    // Offline `print` has no cold-start UI action; route through `service.start` (`action: None`).
+                    // Other plugins keep `launch_action` so `owod` cold-start delivers both start + open.
+                    let action = if plugin.service_id == "print" && !plugin.running {
+                        None
+                    } else {
+                        plugin.launch_action
+                    };
                     self.pending_pty_actions.push(PtyShellAction::LaunchPlugin {
                         service_id: plugin.service_id.clone(),
-                        action: plugin.launch_action,
+                        action,
                     });
                     return format!("session_picker:plugin:{}", plugin.service_id);
                 }
@@ -19535,6 +19757,244 @@ mod helper_intent_tests {
             .sessions()
             .iter()
             .any(|s| s.id == "print:x1c-lab" && s.kind == crate::left_rail::SessionKind::Print));
+        Ok(())
+    }
+
+    #[test]
+    fn ticket_457_multi_printer_views_helper_context_and_cmd_p_picker(
+    ) -> Result<(), &'static str> {
+        let mut shell = BoringShell::with_v16_live_workspace(None, Some("mbp".to_owned()));
+        let clock = crate::clock::ManualClock::new(5_000);
+
+        // Seed two independent printers with distinct telemetry and camera frames.
+        let x1c = crate::print_view::PrintViewState {
+            device_id: "x1c-lab".to_owned(),
+            device_name: "Bambu X1C".to_owned(),
+            state: "printing".to_owned(),
+            stage: Some("Printing".to_owned()),
+            progress_pct: Some(67),
+            nozzle_c: Some(220.0),
+            bed_c: Some(60.0),
+            active_job: Some("benchy.3mf".to_owned()),
+            camera_frame: Some(crate::print_view::PrintCameraFrame {
+                width: 8,
+                height: 4,
+                timestamp_ms: 10,
+                rgba: std::sync::Arc::new(vec![0xAA; 8 * 4 * 4]),
+            }),
+            ..crate::print_view::PrintViewState::default()
+        };
+        let a1 = crate::print_view::PrintViewState {
+            device_id: "a1-mini".to_owned(),
+            device_name: "A1 Mini".to_owned(),
+            state: "idle".to_owned(),
+            stage: Some("Ready".to_owned()),
+            progress_pct: Some(0),
+            nozzle_c: Some(26.0),
+            bed_c: Some(24.0),
+            camera_frame: None,
+            ..crate::print_view::PrintViewState::default()
+        };
+        shell.print_views.insert("x1c-lab".to_owned(), x1c);
+        shell.print_views.insert("a1-mini".to_owned(), a1);
+        shell
+            .left_rail_mut()
+            .upsert_print_session("print:x1c-lab", "Bambu X1C", "printing");
+        shell
+            .left_rail_mut()
+            .upsert_print_session("print:a1-mini", "A1 Mini", "idle");
+
+        // 1. Center-pane renders active printer independently and remains strictly read-only.
+        assert!(shell.select_session("print:x1c-lab"));
+        assert_eq!(
+            shell.active_print_view().map(|v| v.device_id.as_str()),
+            Some("x1c-lab")
+        );
+        let (x1c_scene, x1c_hits) = shell
+            .build_scene(1200, 800, 1.0, 5_100)
+            .map_err(|_| "build_scene x1c")?;
+        assert!(x1c_scene
+            .sprites
+            .iter()
+            .any(|s| s.id == "print_camera_frame"));
+        assert!(x1c_scene
+            .texts
+            .iter()
+            .any(|t| t.id == "print_telemetry_stage" && t.text == "PRINTING 67%"));
+        assert!(x1c_hits
+            .iter()
+            .filter(|h| h.id.starts_with("print_"))
+            .all(|h| h.kind.as_deref() != Some("button")));
+
+        assert!(shell.select_session("print:a1-mini"));
+        let (a1_scene, _) = shell
+            .build_scene(1200, 800, 1.0, 5_200)
+            .map_err(|_| "build_scene a1")?;
+        assert!(!a1_scene
+            .sprites
+            .iter()
+            .any(|s| s.id == "print_camera_frame"));
+        assert!(a1_scene
+            .texts
+            .iter()
+            .any(|t| t.id == "print_camera_offline"));
+        assert!(a1_scene
+            .texts
+            .iter()
+            .any(|t| t.id == "print_telemetry_stage" && t.text == "READY 0%"));
+
+        // 2. Helper summary + Buddy workspace_context put the active printer first even when it sorts later.
+        assert!(shell.select_session("print:x1c-lab"));
+        let summary = shell.build_helper_workspace_summary();
+        let x1c_pos = summary
+            .find("print_device=Bambu X1C (printing)")
+            .ok_or("active X1C missing from helper summary")?;
+        let a1_pos = summary
+            .find("print_device=A1 Mini (idle)")
+            .ok_or("sibling A1 Mini missing from helper summary")?;
+        assert!(
+            x1c_pos < a1_pos,
+            "active printer should appear before siblings in summary: {summary}"
+        );
+
+        shell.select_helper_brain_from_ui(HelperBrainSelection::Buddy);
+        shell.queue_helper_agent_request("printer status");
+        let ask = shell
+            .take_buddy_actions()
+            .into_iter()
+            .find_map(|a| match a {
+                BuddyShellAction::Ask {
+                    workspace_context, ..
+                } => Some(workspace_context),
+                _ => None,
+            })
+            .ok_or("expected BuddyShellAction::Ask")?;
+        assert_eq!(ask["print"]["device_id"], json!("x1c-lab"));
+        let prints_arr = ask["prints"]
+            .as_array()
+            .ok_or("workspace_context.prints array")?;
+        assert_eq!(prints_arr.len(), 2);
+        assert_eq!(prints_arr[0]["device_id"], json!("x1c-lab"));
+        assert_eq!(prints_arr[1]["device_id"], json!("a1-mini"));
+
+        // Switch back to a1-mini so Cmd+P Tab+Tab+Enter visibly moves focus to print:x1c-lab.
+        assert!(shell.select_session("print:a1-mini"));
+
+        // 3. Cmd+P Session Picker keyboard navigation + Enter focuses print:x1c-lab without PTY actions.
+        let _ = shell.take_pty_actions();
+        let open = shell
+            .inject_batch(
+                &InjectBatchParams {
+                    surface: Some("mux".into()),
+                    events: vec![InjectEvent::KeyTap {
+                        key: "p".into(),
+                        modifiers: vec!["cmd".into()],
+                        count: 1,
+                    }],
+                    extra: serde_json::Map::new(),
+                },
+                &clock,
+            )
+            .map_err(|_| "open picker")?;
+        assert!(open.session_picker_open);
+        // Slots in order: [0] live-local-cwd, [1] live-print-a1-mini, [2] live-print-x1c-lab.
+        let nav_and_enter = shell
+            .inject_batch(
+                &InjectBatchParams {
+                    surface: Some("mux".into()),
+                    events: vec![
+                        InjectEvent::KeyTap {
+                            key: "Tab".into(),
+                            modifiers: Vec::new(),
+                            count: 1,
+                        },
+                        InjectEvent::KeyTap {
+                            key: "Tab".into(),
+                            modifiers: Vec::new(),
+                            count: 1,
+                        },
+                        InjectEvent::KeyTap {
+                            key: "Enter".into(),
+                            modifiers: Vec::new(),
+                            count: 1,
+                        },
+                    ],
+                    extra: serde_json::Map::new(),
+                },
+                &clock,
+            )
+            .map_err(|_| "picker nav enter")?;
+        assert!(!nav_and_enter.session_picker_open);
+        assert_eq!(shell.left_rail().active_session_id(), "print:x1c-lab");
+        assert!(
+            shell.take_pty_actions().is_empty(),
+            "focusing a print tile from Cmd+P must queue zero PTY actions"
+        );
+
+        // 4. Registered running `print` plugin keeps focus on already-focused printer instead of switching away;
+        //    dismissed print tile recovers from `print_views`; offline `print` triggers `service.start`
+        //    while stopped non-print plugins preserve `launch_action` for owod cold-start.
+        shell.set_live_plugin_slots(vec![
+            LivePluginSlot {
+                service_id: "print".into(),
+                display_name: "OwO Print".into(),
+                description: "3D printer monitor".into(),
+                launch_action: None,
+                running: true,
+            },
+            LivePluginSlot {
+                service_id: "synth".into(),
+                display_name: "OwO Synth".into(),
+                description: "Audio studio".into(),
+                launch_action: Some("open".into()),
+                running: false,
+            },
+        ]);
+        let res = shell.open_core_v2_session("live-plugin-print", 5_300);
+        assert_eq!(res, "session_picker:focus:print:x1c-lab");
+        assert_eq!(shell.left_rail().active_session_id(), "print:x1c-lab");
+        assert!(shell.take_pty_actions().is_empty());
+
+        // Dismiss left-rail tile for a1-mini while print_views still holds it -> Cmd+P recovers & focuses it.
+        assert!(shell.left_rail_mut().delete_session("print:a1-mini"));
+        let recover_res = shell.open_core_v2_session("live-print-a1-mini", 5_320);
+        assert_eq!(recover_res, "session_picker:focus:print:a1-mini");
+        assert_eq!(shell.left_rail().active_session_id(), "print:a1-mini");
+
+        // Stopped non-print plugin preserves `launch_action` so owod cold-start starts + opens it.
+        let synth_res = shell.open_core_v2_session("live-plugin-synth", 5_350);
+        assert_eq!(synth_res, "session_picker:plugin:synth");
+        let synth_actions = shell.take_pty_actions();
+        assert_eq!(synth_actions.len(), 1);
+        assert!(matches!(
+            &synth_actions[0],
+            PtyShellAction::LaunchPlugin {
+                service_id,
+                action: Some(act),
+            } if service_id == "synth" && act == "open"
+        ));
+
+        shell.clear_print_devices();
+        assert!(!shell.is_active_session_print());
+        let _ = shell.take_pty_actions();
+        shell.set_live_plugin_slots(vec![LivePluginSlot {
+            service_id: "print".into(),
+            display_name: "OwO Print".into(),
+            description: "3D printer monitor".into(),
+            launch_action: Some("ignored-while-stopped".into()),
+            running: false,
+        }]);
+        let start_res = shell.open_core_v2_session("live-plugin-print", 5_400);
+        assert_eq!(start_res, "session_picker:plugin:print");
+        let launch_actions = shell.take_pty_actions();
+        assert_eq!(launch_actions.len(), 1);
+        assert!(matches!(
+            &launch_actions[0],
+            PtyShellAction::LaunchPlugin {
+                service_id,
+                action: None,
+            } if service_id == "print"
+        ));
         Ok(())
     }
 }
