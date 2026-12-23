@@ -5456,6 +5456,7 @@ impl BoringShell {
     pub fn hydrate_live_pty_sessions(&mut self, sessions: &[LivePtySessionMeta]) {
         let restored = self.pending_workspace_restore.take();
         let prev_active_id = self.left_rail.active_session_id().to_owned();
+        let prev_active_is_print = self.is_active_session_print();
         let existing_sessions: HashMap<String, SessionItem> = self
             .left_rail
             .sessions()
@@ -5664,16 +5665,21 @@ impl BoringShell {
         let restored_active = restored
             .as_ref()
             .and_then(|ws| ws.active_session_id.as_deref())
-            .filter(|id| items.iter().any(|s| s.id == *id))
+            .filter(|id| {
+                items.iter().any(|s| s.id == *id)
+                    || existing_sessions
+                        .get(*id)
+                        .is_some_and(|s| s.kind == SessionKind::Print)
+            })
             .map(ToOwned::to_owned);
         // A config.get echo can arrive long after the user has selected another
         // session. Only the initial list may restore focus from disk.
         let active_id = restored_active
+            .as_ref()
             .filter(|_| !self.session_selection_initialized)
+            .cloned()
             .or_else(|| {
-                items
-                    .iter()
-                    .any(|s| s.id == prev_active_id)
+                (items.iter().any(|s| s.id == prev_active_id) || prev_active_is_print)
                     .then_some(prev_active_id)
             })
             .or_else(|| items.first().map(|s| s.id.clone()));
@@ -5688,7 +5694,7 @@ impl BoringShell {
                 false
             }
         });
-        self.session_selection_initialized |= !items.is_empty();
+        self.session_selection_initialized |= !items.is_empty() || restored_active.is_some();
         self.session_cwds = cwds;
         self.left_rail
             .replace_sessions(folders, items, active_id.as_deref());
@@ -13011,7 +13017,11 @@ impl BoringShell {
                 self.terminal.attached_fd(),
             );
         }
+        let active_is_print = active_meta
+            .as_ref()
+            .is_some_and(|s| s.kind == SessionKind::Print);
         if allow_reconnect
+            && !active_is_print
             && self.live_pty_enabled
             && !self.terminal.is_attached()
             && self.terminal.link_state() != SessionLinkState::Disconnected
@@ -13769,6 +13779,7 @@ impl BoringShell {
                     let rows = self.terminal.screen().rows();
                     let _ = self.resize_active_terminal(cols, rows);
                     if !self.terminal.is_attached()
+                        && !self.is_active_session_print()
                         && (self.live_workspace || self.live_pty_enabled)
                     {
                         self.pending_pty_actions
@@ -15832,6 +15843,9 @@ impl BoringShell {
             }
             "keycap_slash" => self.apply_key_tap("/", &["cmd".into()], false, now_ms),
             "terminal_reconnect" => {
+                if self.is_active_session_print() {
+                    return "click:terminal_reconnect:ignored_print".to_owned();
+                }
                 let sid = self.terminal.session_id().to_owned();
                 let _ = self.apply_session_link_state(&sid, SessionLinkState::Reconnecting);
                 self.pending_pty_actions
@@ -16225,7 +16239,10 @@ impl BoringShell {
         if let Some(sid) = other.strip_prefix("session_reconnect_") {
             let folders = self.left_rail.folders().to_vec();
             let mut sessions = self.left_rail.sessions().to_vec();
-            if let Some(s) = sessions.iter_mut().find(|s| s.id == sid) {
+            if let Some(s) = sessions
+                .iter_mut()
+                .find(|s| s.id == sid && s.kind != SessionKind::Print)
+            {
                 s.disconnected = false;
                 s.link_state = SessionLinkState::Reconnecting;
                 s.status = SessionStatus::Running;
@@ -18845,6 +18862,151 @@ mod helper_intent_tests {
             &clock,
         )?;
         assert_eq!(shell.left_rail().active_session_id(), ids[1]);
+        Ok(())
+    }
+
+    #[test]
+    fn ticket_455_hydrate_live_pty_sessions_preserves_print_tiles_focus_and_skips_reconnect(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let mut shell = BoringShell::with_v16_live_workspace(None, Some("mbp".to_owned()));
+        shell.live_pty_enabled = true;
+        shell
+            .left_rail_mut()
+            .upsert_print_session("print:x1c-lab", "X1C Lab", "printing");
+        shell
+            .left_rail_mut()
+            .upsert_print_session("print:a1-mini", "A1 Mini", "idle");
+        assert!(shell.select_session("print:x1c-lab"));
+        assert_eq!(shell.left_rail().active_session_id(), "print:x1c-lab");
+
+        // Switching to a SessionKind::Print tile with live_pty_enabled=true must NOT queue ReconnectActive.
+        let actions = shell.take_pty_actions();
+        assert!(
+            !actions.iter().any(|a| matches!(
+                a,
+                PtyShellAction::ReconnectActive { session_id } if session_id == "print:x1c-lab"
+            )),
+            "focusing a print tile must never queue ReconnectActive: {actions:?}"
+        );
+
+        let live_meta = |id: &str| crate::live_data::LivePtySessionMeta {
+            session_id: id.to_owned(),
+            title: id.to_owned(),
+            folder_id: None,
+            host: "mbp".to_owned(),
+            workspace: "work".to_owned(),
+            cwd: None,
+            command: Some("/bin/zsh".to_owned()),
+            agent_profile: None,
+            child_pid: None,
+            live: true,
+            disconnected: false,
+            link_state: crate::left_rail::SessionLinkState::Connected,
+        };
+
+        // 1. Non-empty ptyd.session_list hydration preserves all print tiles and retains print focus.
+        shell.hydrate_live_pty_sessions(&[live_meta("local-1"), live_meta("local-2")]);
+        let ids: Vec<&str> = shell
+            .left_rail()
+            .sessions()
+            .iter()
+            .map(|s| s.id.as_str())
+            .collect();
+        assert_eq!(ids, vec!["local-1", "local-2", "print:x1c-lab", "print:a1-mini"]);
+        assert_eq!(shell.left_rail().active_session_id(), "print:x1c-lab");
+        assert!(shell.is_active_session_print());
+        let post_hydrate_actions = shell.take_pty_actions();
+        assert!(
+            !post_hydrate_actions
+                .iter()
+                .any(|a| matches!(a, PtyShellAction::ReconnectActive { .. })),
+            "hydrating while print tile is focused must not queue ReconnectActive: {post_hydrate_actions:?}"
+        );
+
+        // 2. Empty ptyd.session_list hydration still preserves all print tiles and retains print focus.
+        shell.hydrate_live_pty_sessions(&[]);
+        let ids_after_empty: Vec<&str> = shell
+            .left_rail()
+            .sessions()
+            .iter()
+            .map(|s| s.id.as_str())
+            .collect();
+        assert_eq!(ids_after_empty, vec!["print:x1c-lab", "print:a1-mini"]);
+        assert_eq!(shell.left_rail().active_session_id(), "print:x1c-lab");
+
+        // 3. Cmd+R while a print tile is focused must NOT queue ReconnectActive.
+        let _ = shell.apply_key_tap("r", &["cmd".to_owned()], false, 100);
+        let cmd_r_actions = shell.take_pty_actions();
+        assert!(
+            !cmd_r_actions
+                .iter()
+                .any(|a| matches!(a, PtyShellAction::ReconnectActive { .. })),
+            "Cmd+R on an active print tile must not queue ReconnectActive: {cmd_r_actions:?}"
+        );
+
+        // 4. Clicking session_reconnect_ on an offline print tile must leave it Disconnected and queue zero ReconnectActive.
+        shell
+            .left_rail_mut()
+            .upsert_print_session("print:offline-lab", "Offline Lab", "offline");
+        let _ = shell.apply_prefixed_click("session_reconnect_print:offline-lab", 1, 120);
+        let offline_tile = shell
+            .left_rail()
+            .sessions()
+            .iter()
+            .find(|s| s.id == "print:offline-lab")
+            .ok_or("offline print tile present")?;
+        assert!(offline_tile.is_disconnected());
+        assert_eq!(
+            offline_tile.link_state,
+            crate::left_rail::SessionLinkState::Disconnected
+        );
+        assert!(
+            !shell
+                .take_pty_actions()
+                .iter()
+                .any(|a| matches!(a, PtyShellAction::ReconnectActive { .. })),
+            "session_reconnect_ on offline print tile must not queue ReconnectActive"
+        );
+
+        // 5. Persisted workspace restore: if the user already focused a print tile (initialized),
+        //    a stale workspace snapshot pointing to local-1 must NOT steal print focus; on a fresh
+        //    uninitialized boot with passive print presence, persisted local-1 restores while keeping print tiles.
+        let mut ws = shell.persisted_workspace_state();
+        ws.active_session_id = Some("local-1".to_owned());
+        shell.apply_persisted_workspace(ws.clone());
+        shell.hydrate_live_pty_sessions(&[live_meta("local-1")]);
+        assert_eq!(shell.left_rail().active_session_id(), "print:x1c-lab");
+
+        let mut fresh_shell = BoringShell::with_v16_live_workspace(None, Some("mbp".to_owned()));
+        fresh_shell
+            .left_rail_mut()
+            .upsert_print_session("print:x1c-lab", "X1C Lab", "printing");
+        fresh_shell.hydrate_live_pty_sessions(&[]);
+        assert!(
+            !fresh_shell.session_selection_initialized,
+            "empty ptyd list with only print tiles must not prematurely initialize selection"
+        );
+        fresh_shell.apply_persisted_workspace(ws);
+        fresh_shell.hydrate_live_pty_sessions(&[live_meta("local-1")]);
+        assert_eq!(fresh_shell.left_rail().active_session_id(), "local-1");
+        assert!(fresh_shell
+            .left_rail()
+            .sessions()
+            .iter()
+            .any(|s| s.id == "print:x1c-lab" && s.kind == crate::left_rail::SessionKind::Print));
+
+        // 6. When a PTY session is focused, print tiles remain preserved while PTY stays focused.
+        assert!(shell.select_session("print:a1-mini"));
+        shell.hydrate_live_pty_sessions(&[live_meta("local-1")]);
+        assert_eq!(shell.left_rail().active_session_id(), "print:a1-mini");
+        assert!(shell.select_session("local-1"));
+        shell.hydrate_live_pty_sessions(&[live_meta("local-1")]);
+        assert_eq!(shell.left_rail().active_session_id(), "local-1");
+        assert!(shell
+            .left_rail()
+            .sessions()
+            .iter()
+            .any(|s| s.id == "print:x1c-lab" && s.kind == crate::left_rail::SessionKind::Print));
         Ok(())
     }
 }

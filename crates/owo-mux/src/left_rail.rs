@@ -2429,13 +2429,19 @@ impl LeftRailState {
         }
     }
 
-    /// Hydrates folders and sessions from live `owo-ptyd` `session_list` projections (Wave 6 `#12`).
+    /// Hydrates folders and sessions from live `owo-ptyd` `session_list` projections (Wave 6 `#12`),
+    /// preserving any live `SessionKind::Print` tiles (which are owned by `print.*` state deltas).
     pub fn replace_sessions(
         &mut self,
         folders: Vec<FolderGroup>,
         sessions: Vec<SessionItem>,
         active_id: Option<&str>,
     ) {
+        let prev_active_id = std::mem::take(&mut self.active_session_id);
+        let preserved_prints: Vec<SessionItem> = std::mem::take(&mut self.sessions)
+            .into_iter()
+            .filter(|s| s.kind == SessionKind::Print)
+            .collect();
         self.folders = folders;
         if let Some(max_fseq) = self
             .folders
@@ -2445,9 +2451,11 @@ impl LeftRailState {
         {
             self.next_folder_seq = self.next_folder_seq.max(max_fseq.saturating_add(1));
         }
-        let mut seen_ids = std::collections::HashSet::with_capacity(sessions.len());
+        let mut seen_ids =
+            std::collections::HashSet::with_capacity(sessions.len() + preserved_prints.len());
         self.sessions = sessions
             .into_iter()
+            .chain(preserved_prints)
             .filter(|s| seen_ids.insert(s.id.clone()))
             .collect();
         if let Some(max_seq) =
@@ -2456,7 +2464,14 @@ impl LeftRailState {
             self.next_session_seq = self.next_session_seq.max(max_seq.saturating_add(1));
         }
         for s in &mut self.sessions {
-            if !s.folder.trim().is_empty() || !self.optional_folders {
+            if s.kind == SessionKind::Print
+                && self.optional_folders
+                && !self.folders.iter().any(|f| f.id == s.folder)
+            {
+                s.folder.clear();
+            } else if !s.folder.trim().is_empty()
+                || (!self.optional_folders && s.kind != SessionKind::Print)
+            {
                 s.folder = ensure_folder_in(&mut self.folders, &s.folder);
             } else {
                 s.folder.clear();
@@ -2475,6 +2490,12 @@ impl LeftRailState {
         self.active_session_id = active_id
             .filter(|id| self.sessions.iter().any(|s| s.id == *id))
             .map(str::to_owned)
+            .or_else(|| {
+                self.sessions
+                    .iter()
+                    .find(|s| s.id == prev_active_id && s.kind == SessionKind::Print)
+                    .map(|s| s.id.clone())
+            })
             .or_else(|| self.sessions.first().map(|s| s.id.clone()))
             .unwrap_or_default();
     }
@@ -5766,5 +5787,67 @@ mod v16_session_card_layout_tests {
         let unique: std::collections::HashSet<&str> =
             rail.sessions().iter().map(|s| s.id.as_str()).collect();
         assert_eq!(unique.len(), rail.sessions().len());
+    }
+
+    #[test]
+    fn ticket_455_replace_sessions_preserves_print_tiles_and_focus(
+    ) -> Result<(), &'static str> {
+        let mut rail = LeftRailState::live_local("work", "mbp", "work");
+        rail.upsert_print_session("print:x1c-lab", "X1C Lab", "printing");
+        assert!(rail.select_session("print:x1c-lab"));
+        assert_eq!(rail.active_session_id(), "print:x1c-lab");
+
+        let pty_item = SessionItem {
+            id: "local-1".to_owned(),
+            name: "work".to_owned(),
+            folder: String::new(),
+            host: "mbp".to_owned(),
+            workspace: "work".to_owned(),
+            agent_type: "shell".into(),
+            kind: SessionKind::Shell,
+            status: SessionStatus::Running,
+            link_state: SessionLinkState::Connected,
+            disconnected: false,
+            ctx_pct: None,
+            buddy_id: "owo_bot".into(),
+            hat: BuddyHat::None,
+            accessory: BuddyAccessory::None,
+        };
+
+        // Live ptyd refresh passes only PTY sessions; Print tile and its focus must survive.
+        rail.replace_sessions(Vec::new(), vec![pty_item], None);
+
+        let ids: Vec<&str> = rail.sessions().iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(ids, vec!["local-1", "print:x1c-lab"]);
+        let print_tile = rail
+            .sessions()
+            .iter()
+            .find(|s| s.id == "print:x1c-lab")
+            .ok_or("print tile preserved")?;
+        assert_eq!(print_tile.kind, SessionKind::Print);
+        assert!(print_tile.folder.is_empty());
+        assert_eq!(rail.active_session_id(), "print:x1c-lab");
+
+        // Explicit remove_print_sessions still removes the print tile cleanly.
+        rail.remove_print_sessions();
+        assert!(!rail.sessions().iter().any(|s| s.id == "print:x1c-lab"));
+        assert_eq!(rail.active_session_id(), "local-1");
+
+        // Non-optional-folders mode must keep ungrouped print tiles ungrouped (not forced into General).
+        let mut demo_rail = LeftRailState::with_v16_demo_sessions();
+        demo_rail.upsert_print_session("print:demo-x1c", "Demo X1C", "idle");
+        assert!(demo_rail.select_session("print:demo-x1c"));
+        demo_rail.replace_sessions(Vec::new(), Vec::new(), None);
+        let demo_print = demo_rail
+            .sessions()
+            .iter()
+            .find(|s| s.id == "print:demo-x1c")
+            .ok_or("demo print tile preserved")?;
+        assert!(
+            demo_print.folder.is_empty(),
+            "ungrouped print tile must remain ungrouped even when optional_folders=false"
+        );
+        assert_eq!(demo_rail.active_session_id(), "print:demo-x1c");
+        Ok(())
     }
 }
