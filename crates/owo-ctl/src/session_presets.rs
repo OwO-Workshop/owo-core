@@ -128,13 +128,11 @@ pub fn is_builtin_preset_id(id: &str) -> bool {
 /// - Normalizes `"generic_shell"` to `"shell"`.
 /// - Rejects uppercase, path traversal, whitespace, and control characters.
 pub fn validate_agent_kind(raw: &str) -> Result<String, SessionPresetError> {
-    if raw.is_empty() || raw.len() > MAX_PRESET_ID_LEN {
-        return Err(SessionPresetError::InvalidField(
-            "agent_kind must be 1..=64 characters".into(),
-        ));
-    }
-    let bytes = raw.as_bytes();
-    let Some(&first) = bytes.first() else {
+    let Some((&first, rest)) = raw
+        .as_bytes()
+        .split_first()
+        .filter(|_| raw.len() <= MAX_PRESET_ID_LEN)
+    else {
         return Err(SessionPresetError::InvalidField(
             "agent_kind must be 1..=64 characters".into(),
         ));
@@ -144,7 +142,7 @@ pub fn validate_agent_kind(raw: &str) -> Result<String, SessionPresetError> {
             "invalid agent_kind '{raw}': must start with ASCII [a-z0-9]"
         )));
     }
-    if !bytes
+    if !rest
         .iter()
         .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-'))
     {
@@ -442,9 +440,12 @@ pub fn parse_presets_json(val: &Value) -> Vec<CustomSessionPreset> {
         if out.len() >= MAX_CUSTOM_SESSION_PRESETS {
             break;
         }
-        if let Ok(preset) = serde_json::from_value::<CustomSessionPreset>(item.clone())
-            && preset.validate().is_ok() && seen.insert(preset.id.clone())
+        if let Ok(mut preset) = serde_json::from_value::<CustomSessionPreset>(item.clone())
+            && let Ok(normalized_agent) = validate_agent_kind(&preset.agent_kind)
+            && preset.validate().is_ok()
+            && seen.insert(preset.id.clone())
         {
+            preset.agent_kind = normalized_agent;
             out.push(preset);
         }
     }

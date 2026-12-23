@@ -1167,7 +1167,7 @@ impl PresetCreatorDraft {
         let agent_kind =
             if let Some(original) = self.original.as_ref().filter(|p| p.command == command) {
                 original.agent_kind.clone()
-            } else if is_valid_agent_kind(&cmd_stem) {
+            } else if is_builtin_preset_id(&cmd_stem) {
                 cmd_stem
             } else {
                 "shell".to_owned()
