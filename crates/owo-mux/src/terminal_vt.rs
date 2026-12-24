@@ -14,7 +14,7 @@ use std::sync::Arc;
 use owo_ctl::agent_profile::AgentActivitySignal;
 pub use owo_ghostty_vt::{
     ProgramStatus, ProgramStatusKind, ProgramStatusState, ProgressReport, ProgressState,
-    SessionResume,
+    SemanticPromptEvent, SemanticPromptKind, SessionResume,
 };
 
 use crate::palette::ResolvedTheme;
@@ -289,6 +289,7 @@ pub enum VtEvent {
     ProgramStatus(ProgramStatus),
     ProgressReport(ProgressReport),
     SessionResume(SessionResume),
+    SemanticPrompt(SemanticPromptEvent),
 }
 
 /// Column damage bounds for a single 0-based visible row.
@@ -976,9 +977,8 @@ mod ghostty_adapter {
                 GhosttyVtEvent::ProgramStatus(status) => out.push(VtEvent::ProgramStatus(status)),
                 GhosttyVtEvent::ProgressReport(report) => out.push(VtEvent::ProgressReport(report)),
                 GhosttyVtEvent::SessionResume(resume) => out.push(VtEvent::SessionResume(resume)),
-                GhosttyVtEvent::SemanticPrompt(_)
-                | GhosttyVtEvent::DesktopNotification(_)
-                | GhosttyVtEvent::ResizeWindow { .. } => {}
+                GhosttyVtEvent::SemanticPrompt(prompt) => out.push(VtEvent::SemanticPrompt(prompt)),
+                GhosttyVtEvent::DesktopNotification(_) | GhosttyVtEvent::ResizeWindow { .. } => {}
             }
         }
     }

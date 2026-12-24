@@ -658,6 +658,8 @@ pub struct PersistedFolder {
 pub struct PersistedSessionMeta {
     pub session_id: String,
     pub name: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub title_pinned: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub folder: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1544,6 +1546,9 @@ pub struct BoringShell {
     seeded_demo_terminal: bool,
     live_workspace: bool,
     local_hostname: String,
+    home_dir: Option<PathBuf>,
+    env_username: Option<String>,
+    pending_ptyd_pinned_ids: HashSet<String>,
     workspace_root_cwd: PathBuf,
     session_cwds: HashMap<String, PathBuf>,
     session_telemetry: HashMap<String, SessionTelemetry>,
@@ -1615,11 +1620,15 @@ impl BoringShell {
             .map(|h| h.trim().to_owned())
             .filter(|h| !h.is_empty())
             .unwrap_or_else(local_hostname);
-        let ws_name = workspace_name_from_cwd(&root_cwd);
-        let left_rail = LeftRailState::live_local(&ws_name, &host, &ws_name);
+        let home_dir = user_home_dir();
+        let env_user = current_env_username();
+        let ws_name = session_workspace_label_for_cwd(&root_cwd, home_dir.as_deref());
+        let initial_title =
+            fallback_session_label_for_cwd(Some(&root_cwd), "shell", home_dir.as_deref(), env_user.as_deref());
+        let left_rail = LeftRailState::live_local(&initial_title, &host, &ws_name);
         let active_id = left_rail.active_session_id().to_owned();
         let mut terminal = PtyStreamTerminal::default_empty_80x24(active_id.clone());
-        terminal.set_session_name(ws_name);
+        terminal.set_session_name(initial_title);
         terminal.set_show_agent_gauges(false);
         terminal.set_telemetry(TelemetryStripData {
             ctx_pct: None,
@@ -1730,6 +1739,9 @@ impl BoringShell {
             seeded_demo_terminal: false,
             live_workspace: true,
             local_hostname: host,
+            home_dir,
+            env_username: env_user,
+            pending_ptyd_pinned_ids: HashSet::new(),
             workspace_root_cwd: root_cwd,
             session_cwds,
             session_telemetry: HashMap::new(),
@@ -1884,6 +1896,9 @@ impl BoringShell {
             seeded_demo_terminal: seed_demo_terminal,
             live_workspace: false,
             local_hostname: "mbp".to_owned(),
+            home_dir: user_home_dir(),
+            env_username: current_env_username(),
+            pending_ptyd_pinned_ids: HashSet::new(),
             workspace_root_cwd: PathBuf::from("."),
             session_cwds: HashMap::new(),
             session_telemetry: HashMap::new(),
@@ -6014,7 +6029,46 @@ impl BoringShell {
             return false;
         }
         let cwd_str = validated.to_string_lossy().into_owned();
+        let home_dir = self.home_dir.as_deref();
+        let env_user = self.env_username.as_deref();
+        let next_ws = session_workspace_label_for_cwd(&validated, home_dir);
+        let next_fallback = if !self.left_rail.is_session_title_pinned(session_id) {
+            let current_name = session.name.clone();
+            let current_agent = session.agent_type.clone();
+            let old_cwd = self.session_cwds.get(session_id).map(PathBuf::as_path);
+            let old_ws = old_cwd.map(|p| session_workspace_label_for_cwd(p, home_dir));
+            let old_fallback = old_cwd.map(|p| {
+                fallback_session_label_for_cwd(Some(p), &current_agent, home_dir, env_user)
+            });
+            let base_current_name = strip_numeric_disambiguator(&current_name);
+            let should_refresh_fallback = is_generic_session_title_with_env(
+                &current_name,
+                home_dir,
+                env_user,
+            ) || old_ws.as_deref() == Some(base_current_name)
+                || old_fallback.as_deref() == Some(base_current_name);
+            should_refresh_fallback.then(|| {
+                fallback_session_label_for_cwd(
+                    Some(&validated),
+                    &current_agent,
+                    home_dir,
+                    env_user,
+                )
+            })
+        } else {
+            None
+        };
         self.session_cwds.insert(session_id.to_owned(), validated);
+        let _ = self.left_rail.update_session_fallback_identity(
+            session_id,
+            Some(&next_ws),
+            next_fallback.as_deref(),
+        );
+        if session_id == self.left_rail.active_session_id() {
+            if let Some(eff) = self.left_rail.effective_title_for_id(session_id) {
+                self.terminal.set_session_name(eff.to_owned());
+            }
+        }
         self.push_set_session_cwd_action(session_id.to_owned(), cwd_str);
         true
     }
@@ -6035,6 +6089,150 @@ impl BoringShell {
         }
         for (sid, path, host) in bg_cwds {
             changed |= self.apply_osc7_cwd_change(&sid, &path, &host);
+        }
+        changed
+    }
+
+    fn filtered_vt_activity_title(&self, term: &PtyStreamTerminal) -> Option<String> {
+        let home_dir = self.home_dir.as_deref();
+        let env_user = self.env_username.as_deref();
+        for candidate in [
+            term.active_program_title(),
+            term.title(),
+            term.active_command(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if let Some(filtered) = filter_dynamic_activity_title(candidate, home_dir, env_user) {
+                return Some(filtered);
+            }
+        }
+        None
+    }
+
+    /// Syncs pending OSC 0/2 title, OSC 7501 status title, and OSC 133 active command signals
+    /// from active and background terminals onto `left_rail` without clobbering user-pinned names.
+    /// Zero allocations on steady-state idle ticks when no terminal signaled a title change.
+    pub(crate) fn sync_terminal_titles(&mut self) -> bool {
+        let mut changed = false;
+        if self.terminal.take_pending_title_signal_dirty() {
+            let sid = self.left_rail.active_session_id().to_owned();
+            if !sid.is_empty() {
+                let filtered = self.filtered_vt_activity_title(&self.terminal);
+                if self
+                    .left_rail
+                    .set_session_dynamic_title(&sid, filtered.as_deref())
+                {
+                    if let Some(eff) = self.left_rail.effective_title_for_id(&sid) {
+                        self.terminal.set_session_name(eff.to_owned());
+                    }
+                    changed = true;
+                }
+            }
+        }
+        let home_dir = self.home_dir.as_deref();
+        let env_user = self.env_username.as_deref();
+        let mut bg_titles: Vec<(String, Option<String>)> = Vec::new();
+        for (sid, term) in &mut self.session_terminals {
+            if term.take_pending_title_signal_dirty() {
+                let filtered = [
+                    term.active_program_title(),
+                    term.title(),
+                    term.active_command(),
+                ]
+                .into_iter()
+                .flatten()
+                .find_map(|raw| filter_dynamic_activity_title(raw, home_dir, env_user));
+                bg_titles.push((sid.clone(), filtered));
+            }
+        }
+        for (sid, filtered) in bg_titles {
+            if self
+                .left_rail
+                .set_session_dynamic_title(&sid, filtered.as_deref())
+            {
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    /// Seeds `ptyd`-reported pinned session IDs immediately before [`Self::hydrate_live_pty_sessions`]
+    /// so externally pinned sessions are never rewritten by `$HOME` fallback filtering.
+    pub fn set_pending_ptyd_pinned_ids(&mut self, pinned_ids: HashSet<String>) {
+        self.pending_ptyd_pinned_ids = pinned_ids;
+    }
+
+    /// Applies `owo-ptyd` dynamic title / active command / pinned metadata onto `left_rail`
+    /// without clobbering explicitly user-pinned session names or truncating live attached VT titles.
+    pub fn apply_ptyd_session_title_metadata(
+        &mut self,
+        session_id: &str,
+        pinned_title: Option<&str>,
+        dynamic_title: Option<&str>,
+        active_command: Option<&str>,
+        title_pinned: bool,
+    ) -> bool {
+        let mut changed = false;
+        if title_pinned {
+            if let Some(ext_title) = pinned_title
+                .and_then(|t| crate::terminal_pane::sanitize_terminal_title(t, 96))
+            {
+                let already_longer_prefix = self
+                    .left_rail
+                    .sessions()
+                    .iter()
+                    .find(|s| s.id == session_id)
+                    .is_some_and(|s| {
+                        s.name.len() > ext_title.len() && s.name.starts_with(ext_title.as_str())
+                    });
+                if already_longer_prefix {
+                    changed |= self.left_rail.set_session_title_pinned(session_id, true);
+                } else {
+                    changed |= self.left_rail.rename_session(session_id, &ext_title);
+                }
+            } else {
+                changed |= self.left_rail.set_session_title_pinned(session_id, true);
+            }
+        }
+
+        let live_vt_title = self
+            .terminal_for_session(session_id)
+            .filter(|t| t.is_attached())
+            .and_then(|t| self.filtered_vt_activity_title(t));
+        // If an attached live VT already holds a valid filtered title, keep it authoritative so
+        // truncated or lagging `ptyd.overview` snapshots never flap or downgrade the live title.
+        if live_vt_title.is_some() {
+            if changed && session_id == self.left_rail.active_session_id() {
+                if let Some(eff) = self.left_rail.effective_title_for_id(session_id) {
+                    self.terminal.set_session_name(eff.to_owned());
+                }
+            }
+            return changed;
+        }
+
+        let home_dir = self.home_dir.as_deref();
+        let env_user = self.env_username.as_deref();
+        let filtered = [dynamic_title, active_command]
+            .into_iter()
+            .flatten()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .find_map(|raw| {
+                if self.left_rail.session_dynamic_title(session_id) == Some(raw) {
+                    Some(raw.to_owned())
+                } else {
+                    filter_dynamic_activity_title(raw, home_dir, env_user)
+                }
+            });
+        changed |= self
+            .left_rail
+            .set_session_dynamic_title(session_id, filtered.as_deref());
+        if changed && session_id == self.left_rail.active_session_id() {
+            if let Some(eff) = self.left_rail.effective_title_for_id(session_id) {
+                self.terminal.set_session_name(eff.to_owned());
+            }
         }
         changed
     }
@@ -6083,6 +6281,7 @@ impl BoringShell {
             .map(|s| PersistedSessionMeta {
                 session_id: s.id.clone(),
                 name: s.name.clone(),
+                title_pinned: self.left_rail.is_session_title_pinned(&s.id),
                 folder: s.folder_id().map(ToOwned::to_owned),
                 cwd: self
                     .session_cwds
@@ -6288,8 +6487,12 @@ impl BoringShell {
             })
             .unwrap_or_default();
 
+        let home_dir = self.home_dir.clone();
+        let env_user = self.env_username.clone();
+        let ptyd_pinned = std::mem::take(&mut self.pending_ptyd_pinned_ids);
         let mut indexed_items: Vec<(usize, usize, SessionItem)> =
             Vec::with_capacity(sessions.len());
+        let mut restored_pinned_ids: Vec<String> = Vec::new();
         let mut cwds: HashMap<String, PathBuf> = HashMap::new();
         for (idx, meta) in sessions.iter().enumerate() {
             let prev = existing_sessions.get(&meta.session_id);
@@ -6316,10 +6519,42 @@ impl BoringShell {
                 });
             }
 
-            let name = if !meta.title.trim().is_empty() {
-                meta.title.trim().to_owned()
+            let is_pinned = persisted_meta.is_some_and(|p| p.title_pinned)
+                || ptyd_pinned.contains(&meta.session_id)
+                || self.left_rail.is_session_title_pinned(&meta.session_id);
+            if is_pinned {
+                restored_pinned_ids.push(meta.session_id.clone());
+            }
+
+            let pending_cwd = self.pending_pty_actions.iter().rev().find_map(|a| match a {
+                PtyShellAction::SetSessionCwd { session_id, cwd }
+                    if *session_id == meta.session_id =>
+                {
+                    Some(PathBuf::from(cwd))
+                }
+                _ => None,
+            });
+            let dir = pending_cwd
+                .or_else(|| meta.cwd.clone())
+                .or_else(|| {
+                    persisted_meta
+                        .and_then(|p| p.cwd.as_deref())
+                        .filter(|s| !s.trim().is_empty())
+                        .map(PathBuf::from)
+                })
+                .unwrap_or_else(|| self.workspace_root_cwd.clone());
+            let workspace_label = if is_home_dir_path(&dir, home_dir.as_deref())
+                && is_home_username_noise(&meta.workspace, home_dir.as_deref(), env_user.as_deref())
+            {
+                "~".to_owned()
             } else {
                 meta.workspace.clone()
+            };
+
+            let raw_name = if !meta.title.trim().is_empty() {
+                meta.title.trim().to_owned()
+            } else {
+                workspace_label.clone()
             };
 
             let buddy_id = persisted_meta
@@ -6422,6 +6657,18 @@ impl BoringShell {
                 .and_then(|t| t.status)
                 .and_then(explicit_status_to_session_status)
                 .unwrap_or(SessionStatus::Running);
+            let name = if !is_pinned
+                && is_home_username_title_noise(&raw_name, home_dir.as_deref(), env_user.as_deref())
+            {
+                fallback_session_label_for_cwd(
+                    Some(&dir),
+                    &normalized_agent,
+                    home_dir.as_deref(),
+                    env_user.as_deref(),
+                )
+            } else {
+                raw_name
+            };
             indexed_items.push((
                 sort_order,
                 idx,
@@ -6430,7 +6677,7 @@ impl BoringShell {
                     name,
                     folder: folder_id,
                     host: meta.host.clone(),
-                    workspace: meta.workspace.clone(),
+                    workspace: workspace_label,
                     agent_type,
                     kind,
                     status: initial_status,
@@ -6442,24 +6689,6 @@ impl BoringShell {
                     accessory,
                 },
             ));
-
-            let pending_cwd = self.pending_pty_actions.iter().rev().find_map(|a| match a {
-                PtyShellAction::SetSessionCwd { session_id, cwd }
-                    if *session_id == meta.session_id =>
-                {
-                    Some(PathBuf::from(cwd))
-                }
-                _ => None,
-            });
-            let dir = pending_cwd
-                .or_else(|| meta.cwd.clone())
-                .or_else(|| {
-                    persisted_meta
-                        .and_then(|p| p.cwd.as_deref())
-                        .filter(|s| !s.trim().is_empty())
-                        .map(PathBuf::from)
-                })
-                .unwrap_or_else(|| self.workspace_root_cwd.clone());
             cwds.insert(meta.session_id.clone(), dir);
         }
 
@@ -6504,6 +6733,9 @@ impl BoringShell {
         self.session_cwds = cwds;
         self.left_rail
             .replace_sessions(folders, items, active_id.as_deref());
+        for pinned_id in restored_pinned_ids {
+            let _ = self.left_rail.set_session_title_pinned(&pinned_id, true);
+        }
         self.sync_terminal_session();
     }
 
@@ -6572,7 +6804,7 @@ impl BoringShell {
             .sessions()
             .iter()
             .find(|s| s.id == session_id)
-            .map(|s| s.name.clone())
+            .map(|s| self.left_rail.effective_session_title(s).to_owned())
             .unwrap_or_else(|| session_id.to_owned());
         let is_live = self.live_workspace;
         let active_metrics = self.terminal.cell_metrics();
@@ -6634,6 +6866,7 @@ impl BoringShell {
             }
         }
         let _ = self.sync_terminal_cwds();
+        let _ = self.sync_terminal_titles();
         active_res.map(|n| n.saturating_add(bg_total))
     }
 
@@ -6751,7 +6984,12 @@ impl BoringShell {
             Some(BuddyPickerTarget::Session(sid)) => {
                 if let Some(sess) = self.left_rail.sessions().iter().find(|s| s.id == *sid) {
                     return (
-                        format!("CUSTOMIZE {}", sess.name.to_ascii_uppercase()),
+                        format!(
+                            "CUSTOMIZE {}",
+                            self.left_rail
+                                .effective_session_title(sess)
+                                .to_ascii_uppercase()
+                        ),
                         sess.buddy_id.clone(),
                         sess.hat,
                         sess.accessory,
@@ -7032,21 +7270,32 @@ impl BoringShell {
     }
 
     fn execute_helper_organize_sessions(&mut self) {
-        let snapshots: Vec<(String, String, String, String, String, Option<String>)> = self
+        struct OrganizeSessionSnapshot {
+            sid: String,
+            name: String,
+            current_folder: String,
+            workspace: String,
+            agent_type: String,
+            cwd: Option<String>,
+            has_dynamic_title: bool,
+            pinned: bool,
+        }
+        let snapshots: Vec<OrganizeSessionSnapshot> = self
             .left_rail
             .sessions()
             .iter()
-            .map(|s| {
-                (
-                    s.id.clone(),
-                    s.name.clone(),
-                    s.folder.clone(),
-                    s.workspace.clone(),
-                    s.agent_type.clone(),
-                    self.session_cwds
-                        .get(&s.id)
-                        .map(|p| p.to_string_lossy().into_owned()),
-                )
+            .map(|s| OrganizeSessionSnapshot {
+                sid: s.id.clone(),
+                name: s.name.clone(),
+                current_folder: s.folder.clone(),
+                workspace: s.workspace.clone(),
+                agent_type: s.agent_type.clone(),
+                cwd: self
+                    .session_cwds
+                    .get(&s.id)
+                    .map(|p| p.to_string_lossy().into_owned()),
+                has_dynamic_title: self.left_rail.session_dynamic_title(&s.id).is_some(),
+                pinned: self.left_rail.is_session_title_pinned(&s.id),
             })
             .collect();
 
@@ -7057,8 +7306,8 @@ impl BoringShell {
 
         let mut name_counts: std::collections::HashMap<String, usize> =
             std::collections::HashMap::new();
-        for (_, name, _, _, _, _) in &snapshots {
-            let key = name.trim().to_ascii_lowercase();
+        for snap in &snapshots {
+            let key = snap.name.trim().to_ascii_lowercase();
             *name_counts.entry(key).or_insert(0) += 1;
         }
 
@@ -7069,9 +7318,25 @@ impl BoringShell {
         let mut sessions_renamed = 0usize;
         let mut sessions_moved = 0usize;
 
-        for (sid, name, current_folder, workspace, agent_type, cwd) in &snapshots {
-            let group_label =
-                derive_session_group_label(cwd.as_deref(), workspace, agent_type, name);
+        for OrganizeSessionSnapshot {
+            sid,
+            name,
+            current_folder,
+            workspace,
+            agent_type,
+            cwd,
+            has_dynamic_title,
+            pinned,
+        } in &snapshots
+        {
+            let group_label = derive_session_group_label_with_env(
+                cwd.as_deref(),
+                workspace,
+                agent_type,
+                name,
+                self.home_dir.as_deref(),
+                self.env_username.as_deref(),
+            );
             let (folder_id, created) = self.left_rail.ensure_folder_named(&group_label);
             if created {
                 self.enqueue_created_folder(&folder_id);
@@ -7085,7 +7350,14 @@ impl BoringShell {
                 .copied()
                 .unwrap_or(0)
                 > 1;
-            let desired_title = if is_generic_session_title(trimmed_name) || is_duplicate {
+            let desired_title = if *pinned || *has_dynamic_title {
+                trimmed_name.to_owned()
+            } else if is_generic_session_title_with_env(
+                trimmed_name,
+                self.home_dir.as_deref(),
+                self.env_username.as_deref(),
+            ) || is_duplicate
+            {
                 let agent_clean = agent_type.trim();
                 let base = if !agent_clean.is_empty()
                     && !agent_clean.eq_ignore_ascii_case("shell")
@@ -7108,7 +7380,13 @@ impl BoringShell {
             };
             used_titles.insert(desired_title.to_ascii_lowercase());
 
-            if self.left_rail.rename_session(sid, &desired_title) {
+            if !*pinned
+                && !*has_dynamic_title
+                && desired_title != trimmed_name
+                && self
+                    .left_rail
+                    .update_session_fallback_identity(sid, None, Some(&desired_title))
+            {
                 self.pending_pty_actions.push(PtyShellAction::RenameSession {
                     session_id: sid.clone(),
                     title: desired_title,
@@ -7124,6 +7402,10 @@ impl BoringShell {
                 });
                 sessions_moved += 1;
             }
+        }
+
+        if sessions_renamed > 0 {
+            self.sync_terminal_session();
         }
 
         // Capture any folders auto-dissolved during moves in optional-folders mode.
@@ -7290,7 +7572,7 @@ impl BoringShell {
                     .left_rail
                     .sessions()
                     .iter()
-                    .map(|s| s.name.as_str())
+                    .map(|s| self.left_rail.effective_session_title(s))
                     .collect();
                 let line = format!(
                     "[OK] daemons {online_cnt}/{total_daemons} online ({online_summary}) | CPU {}% RAM {}% SSD {}% | {} sessions ({}) | mode {mode} ({active_theme}) | {enabled_auth} auth",
@@ -7627,13 +7909,22 @@ impl BoringShell {
             .left_rail
             .sessions()
             .iter()
-            .take(8)
+            .take(16)
             .map(|s| {
-                if s.id == active_sid {
-                    format!("{}*", s.name)
+                let star = if s.id == active_sid { "*" } else { "" };
+                let title = self.left_rail.effective_session_title(s);
+                let cwd_str = self
+                    .session_cwds
+                    .get(&s.id)
+                    .map(|p| p.display().to_string())
+                    .filter(|p| !p.trim().is_empty())
+                    .unwrap_or_else(|| s.workspace.clone());
+                let pinned_tag = if self.left_rail.is_session_title_pinned(&s.id) {
+                    " [pinned]"
                 } else {
-                    s.name.clone()
-                }
+                    ""
+                };
+                format!("{}{star}={title} cwd={cwd_str}{pinned_tag}", s.id)
             })
             .collect();
         let snap = self.monitor_wire.snapshot();
@@ -7686,12 +7977,33 @@ impl BoringShell {
         self.helper_thinking_request_id = Some(request_id);
         self.push_helper_line(HelperLogKind::Sys, HELPER_THINKING_LINE);
         if self.is_helper_brain_buddy_active() {
+            let active_sid = self.left_rail.active_session_id();
             let sessions: Vec<Value> = self
                 .left_rail
                 .sessions()
                 .iter()
-                .take(12)
-                .map(|s| Value::String(s.name.clone()))
+                .take(16)
+                .map(|s| Value::String(self.left_rail.effective_session_title(s).to_owned()))
+                .collect();
+            let session_details: Vec<Value> = self
+                .left_rail
+                .sessions()
+                .iter()
+                .take(16)
+                .map(|s| {
+                    let cwd_val = self
+                        .session_cwds
+                        .get(&s.id)
+                        .map(|p| p.display().to_string());
+                    json!({
+                        "session_id": s.id,
+                        "title": self.left_rail.effective_session_title(s),
+                        "cwd": cwd_val,
+                        "dynamic_title": self.left_rail.session_dynamic_title(&s.id),
+                        "title_pinned": self.left_rail.is_session_title_pinned(&s.id),
+                        "active": s.id == active_sid,
+                    })
+                })
                 .collect();
             let components: Vec<Value> = self
                 .live_plugin_slots
@@ -7725,6 +8037,7 @@ impl BoringShell {
                 "mode": self.effective_display_mode().as_str(),
                 "active_buddy": self.left_rail.habitat().helper_buddy_id(),
                 "sessions": sessions,
+                "session_details": session_details,
                 "components": components,
                 "tiles": tiles,
                 "default_tile": default_tile,
@@ -7869,7 +8182,7 @@ impl BoringShell {
         let active_name = self
             .left_rail
             .active_session()
-            .map(|s| s.name.clone())
+            .map(|s| self.left_rail.effective_session_title(s).to_owned())
             .unwrap_or_else(|| "owo-mux".to_owned());
         let active_folder = self
             .left_rail
@@ -8486,7 +8799,12 @@ impl BoringShell {
                 z_layer: z,
             });
         }
-        let label: String = sess.name.chars().take(10).collect();
+        let label: String = self
+            .left_rail
+            .effective_session_title(sess)
+            .chars()
+            .take(10)
+            .collect();
         scene.push_text(SceneText {
             id: "session_drag_ghost_label".into(),
             x: gx + 4.0,
@@ -12135,8 +12453,12 @@ impl BoringShell {
             snap.ssd_used_pct = tele.ssd_pct;
             if snap.has_agent_telemetry && snap.session_label.is_empty() {
                 if let Some(sess) = self.left_rail.active_session() {
-                    snap.session_label =
-                        format!("{} · {}", sess.name, sess.agent_type).to_ascii_uppercase();
+                    snap.session_label = format!(
+                        "{} · {}",
+                        self.left_rail.effective_session_title(sess),
+                        sess.agent_type
+                    )
+                    .to_ascii_uppercase();
                 }
             }
         }
@@ -14071,7 +14393,8 @@ impl BoringShell {
         let active_meta = self.left_rail.active_session().cloned();
         if self.terminal.session_id() == active {
             if let Some(ref s) = active_meta {
-                self.terminal.set_session_name(s.name.clone());
+                let eff = self.left_rail.effective_session_title(s).to_owned();
+                self.terminal.set_session_name(eff);
                 self.terminal.set_link_state(s.link_state);
             }
             self.sync_active_agent_telemetry();
@@ -14141,7 +14464,8 @@ impl BoringShell {
             prev_term.detach_stream();
         }
         if let Some(ref s) = active_meta {
-            self.terminal.set_session_name(s.name.clone());
+            let eff = self.left_rail.effective_session_title(s).to_owned();
+            self.terminal.set_session_name(eff);
             self.terminal.set_link_state(s.link_state);
         }
         self.sync_active_agent_telemetry();
@@ -14193,23 +14517,29 @@ impl BoringShell {
         custom_name: Option<&str>,
         folder: Option<&str>,
     ) -> String {
-        let ws = workspace_name_from_cwd(&dir);
+        let home_dir = self.home_dir.as_deref();
+        let env_user = self.env_username.as_deref();
+        let ws = session_workspace_label_for_cwd(&dir, home_dir);
         let host = self.local_hostname.clone();
         let agent_slug = if is_valid_agent_kind(agent) {
             agent
         } else {
             "shell"
         };
-        let title = if let Some(name) = custom_name {
+        let explicit_custom = custom_name
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let title = if let Some(name) = explicit_custom {
             name.to_owned()
-        } else if agent_slug == "shell" {
-            ws.clone()
         } else {
-            format!("{agent_slug} · {ws}")
+            fallback_session_label_for_cwd(Some(&dir), agent_slug, home_dir, env_user)
         };
         let id = self
             .left_rail
             .create_live_shell_session(folder, &title, &host, &ws);
+        if explicit_custom.is_some() {
+            let _ = self.left_rail.set_session_title_pinned(&id, true);
+        }
         if agent_slug != "shell" {
             let folders = self.left_rail.folders().to_vec();
             let mut sessions = self.left_rail.sessions().to_vec();
@@ -18717,30 +19047,348 @@ fn is_organize_sessions_nl(words: &[&str]) -> bool {
     if !mentions_sessions {
         return false;
     }
+    // Route any request asking to figure out/inspect what sessions are working on or to
+    // name/rename/label/title them to the scrollback-capable helper agent instead of the CWD heuristic.
+    let requires_scrollback_or_naming = words.iter().any(|word| {
+        word.split(['\'', '/', '-', '.', '?', '!']).any(|sub| {
+                matches!(
+                    sub,
+                    "rename"
+                        | "renaming"
+                        | "name"
+                        | "names"
+                        | "named"
+                        | "naming"
+                        | "label"
+                        | "labels"
+                        | "labeled"
+                        | "labelled"
+                        | "relabel"
+                        | "title"
+                        | "titles"
+                        | "titled"
+                        | "retitle"
+                        | "work"
+                        | "working"
+                        | "doing"
+                        | "running"
+                        | "activity"
+                        | "task"
+                        | "tasks"
+                        | "topic"
+                        | "topics"
+                        | "scrollback"
+                        | "output"
+                        | "content"
+                        | "contents"
+                        | "context"
+                        | "history"
+                        | "logs"
+                        | "describe"
+                        | "summary"
+                        | "figure"
+                        | "inspect"
+                        | "check"
+                        | "read"
+                        | "look"
+                        | "understand"
+                        | "infer"
+                        | "summarize"
+                        | "summarise"
+                        | "detect"
+                        | "what"
+                )
+            })
+    });
+    if requires_scrollback_or_naming {
+        return false;
+    }
     words.iter().any(|w| {
         matches!(
             *w,
             "organize" | "organise" | "group" | "categorize" | "categorise" | "sort" | "tidy"
         )
-    }) || (words.contains(&"rename") && words.contains(&"all"))
+    })
 }
 
-fn derive_session_group_label(
+fn current_env_username() -> Option<String> {
+    std::env::var("USER")
+        .ok()
+        .or_else(|| std::env::var("LOGNAME").ok())
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+}
+
+fn strip_darwin_private_prefix(path: &Path) -> &Path {
+    path.strip_prefix("/private")
+        .map_or(path, |_| {
+            path.to_str()
+                .and_then(|s| s.strip_prefix("/private"))
+                .filter(|s| s.starts_with('/'))
+                .map_or(path, Path::new)
+        })
+}
+
+fn paths_match_home(a: &Path, b: &Path) -> bool {
+    let a = strip_darwin_private_prefix(a);
+    let b = strip_darwin_private_prefix(b);
+    if a == b {
+        return true;
+    }
+    match (a.to_str(), b.to_str()) {
+        (Some(sa), Some(sb)) => sa
+            .trim_end_matches('/')
+            .eq_ignore_ascii_case(sb.trim_end_matches('/')),
+        _ => false,
+    }
+}
+
+fn is_home_dir_path(path: &Path, home_dir: Option<&Path>) -> bool {
+    if !path.is_absolute() {
+        return false;
+    }
+    if path
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return false;
+    }
+    if let Some(home) = home_dir {
+        if paths_match_home(path, home) {
+            return true;
+        }
+    }
+    let mut normals = path.components().filter_map(|c| match c {
+        std::path::Component::Normal(s) => s.to_str(),
+        _ => None,
+    });
+    let Some(first) = normals.next() else {
+        return false;
+    };
+    let Some(_second) = normals.next() else {
+        return false;
+    };
+    normals.next().is_none()
+        && (first.eq_ignore_ascii_case("users") || first.eq_ignore_ascii_case("home"))
+}
+
+fn is_home_dir_str(raw: &str, home_dir: Option<&Path>) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "~" {
+        return true;
+    }
+    if trimmed == "/" {
+        return false;
+    }
+    let stripped = trimmed.trim_end_matches(['/', '\\']);
+    if stripped.is_empty() {
+        return false;
+    }
+    if stripped.starts_with('/') {
+        return is_home_dir_path(Path::new(stripped), home_dir);
+    }
+    false
+}
+
+fn matches_home_username(candidate: &str, home_dir: Option<&Path>, user_env: Option<&str>) -> bool {
+    let cand = candidate.trim();
+    if cand.is_empty() {
+        return false;
+    }
+    if let Some(base) = home_dir
+        .and_then(|p| p.file_name())
+        .and_then(|n| n.to_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if cand.eq_ignore_ascii_case(base) {
+            return true;
+        }
+    }
+    if let Some(user) = user_env.map(str::trim).filter(|s| !s.is_empty()) {
+        if cand.eq_ignore_ascii_case(user) {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_home_username_noise(label: &str, home_dir: Option<&Path>, user_env: Option<&str>) -> bool {
+    let trimmed = label.trim().trim_end_matches(['/', '\\']);
+    if trimmed.is_empty() || trimmed == "~" || trimmed == "/" {
+        return true;
+    }
+    if is_home_dir_str(trimmed, home_dir) {
+        return true;
+    }
+    if matches_home_username(trimmed, home_dir, user_env) {
+        return true;
+    }
+    if let Some((lhs, rhs)) = trimmed.split_once('@') {
+        if matches_home_username(lhs, home_dir, user_env) {
+            let after_colon = rhs.split_once(':').map(|(_, rest)| rest.trim());
+            match after_colon {
+                None | Some("") | Some("~") | Some("/") => return true,
+                Some(path_part) if is_home_dir_str(path_part, home_dir) => return true,
+                _ => {}
+            }
+        }
+    }
+    false
+}
+
+/// Detects auto-generated home-directory session titles such as `<user>`, `<user> #2`,
+/// `<user> (agy)`, `<user> (agy) #3`, or `agy · <user>`.
+fn is_home_username_title_noise(
+    title: &str,
+    home_dir: Option<&Path>,
+    user_env: Option<&str>,
+) -> bool {
+    let trimmed = title.trim();
+    if is_home_username_noise(trimmed, home_dir, user_env) {
+        return true;
+    }
+    // Strip trailing ` #<digits>` disambiguator.
+    let without_num = trimmed
+        .rsplit_once(" #")
+        .filter(|(_, n)| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
+        .map_or(trimmed, |(head, _)| head.trim());
+    if is_home_username_noise(without_num, home_dir, user_env) {
+        return true;
+    }
+    // Strip trailing ` (<agent>)` suffix (e.g. `<user> (agy)`).
+    if let Some((head, tail)) = without_num.rsplit_once(" (") {
+        if tail.ends_with(')') && is_home_username_noise(head.trim(), home_dir, user_env) {
+            return true;
+        }
+    }
+    // Strip leading `<agent> · ` prefix (e.g. `agy · <user>`).
+    if let Some((_, rhs)) = without_num.split_once(" · ") {
+        if is_home_username_noise(rhs.trim(), home_dir, user_env) {
+            return true;
+        }
+    }
+    false
+}
+
+fn session_workspace_label_for_cwd(cwd: &Path, home_dir: Option<&Path>) -> String {
+    if is_home_dir_path(cwd, home_dir) {
+        "~".to_owned()
+    } else {
+        workspace_name_from_cwd(cwd)
+    }
+}
+
+fn fallback_session_label_for_cwd(
+    cwd: Option<&Path>,
+    agent_slug: &str,
+    home_dir: Option<&Path>,
+    user_env: Option<&str>,
+) -> String {
+    let agent_clean = agent_slug.trim();
+    let is_agent = !agent_clean.is_empty()
+        && !agent_clean.eq_ignore_ascii_case("shell")
+        && !agent_clean.eq_ignore_ascii_case("local");
+    let dir_label = cwd.and_then(|p| {
+        if is_home_dir_path(p, home_dir) {
+            return None;
+        }
+        let ws = workspace_name_from_cwd(p);
+        if ws == "shell"
+            || ws == "/"
+            || is_home_username_noise(&ws, home_dir, user_env)
+        {
+            None
+        } else {
+            Some(ws)
+        }
+    });
+    match (is_agent, dir_label) {
+        (true, Some(ws)) => format!("{agent_clean} · {ws}"),
+        (true, None) => agent_clean.to_owned(),
+        (false, Some(ws)) => ws,
+        (false, None) => "shell".to_owned(),
+    }
+}
+
+/// Filters noisy OSC 0/2 / OSC 7501 / OSC 133 dynamic titles (bare `$HOME`, `$USER`,
+/// `<user>@<host>: ~`), keeping meaningful task/command/repo labels.
+/// Strips `<user>@<host>: <path>` BEFORE final 64-char truncation so long absolute paths
+/// preserve their leaf directory name instead of being clipped mid-path.
+fn filter_dynamic_activity_title(
+    raw: &str,
+    home_dir: Option<&Path>,
+    user_env: Option<&str>,
+) -> Option<String> {
+    let cleaned = crate::terminal_pane::sanitize_terminal_title(raw, 512)?;
+    if is_home_username_noise(&cleaned, home_dir, user_env) {
+        return None;
+    }
+    // Strip standard `<user>@<host>: <target>` shell prompt prefixes to inspect the real target.
+    let extracted = if let Some((lhs, rhs)) = cleaned.split_once(':') {
+        let lhs_trim = lhs.trim();
+        let rhs_trim = rhs.trim();
+        if let Some((u, host)) = lhs_trim.split_once('@') {
+            if !host.is_empty()
+                && !host.contains(' ')
+                && matches_home_username(u, home_dir, user_env)
+            {
+                if rhs_trim.is_empty() || is_home_username_noise(rhs_trim, home_dir, user_env) {
+                    return None;
+                }
+                if rhs_trim.starts_with("~/") || rhs_trim.starts_with('/') {
+                    let base = rhs_trim
+                        .trim_end_matches('/')
+                        .rsplit('/')
+                        .next()
+                        .unwrap_or(rhs_trim)
+                        .trim();
+                    if !base.is_empty() && !is_home_username_noise(base, home_dir, user_env) {
+                        base
+                    } else {
+                        return None;
+                    }
+                } else {
+                    rhs_trim
+                }
+            } else {
+                cleaned.as_str()
+            }
+        } else {
+            cleaned.as_str()
+        }
+    } else {
+        cleaned.as_str()
+    };
+    let capped: String = extracted.chars().take(64).collect();
+    let final_trimmed = capped.trim();
+    (!final_trimmed.is_empty()).then(|| final_trimmed.to_owned())
+}
+
+fn derive_session_group_label_with_env(
     cwd: Option<&str>,
     workspace: &str,
     agent_type: &str,
     title: &str,
+    home_dir: Option<&Path>,
+    user_env: Option<&str>,
 ) -> String {
     for raw in [cwd.unwrap_or(""), workspace] {
         let trimmed = raw.trim().trim_end_matches(['/', '\\']);
-        if trimmed.is_empty() {
+        if trimmed.is_empty()
+            || is_home_dir_str(trimmed, home_dir)
+            || is_home_username_noise(trimmed, home_dir, user_env)
+        {
             continue;
         }
-        if let Some(seg) = trimmed
-            .split(['/', '\\'])
-            .rev()
-            .find(|s| !s.is_empty() && !matches!(*s, "~" | "." | ".." | "home" | "users" | "tmp"))
-        {
+        if let Some(seg) = trimmed.split(['/', '\\']).rev().find(|s| {
+            !s.is_empty()
+                && !s.eq_ignore_ascii_case("home")
+                && !s.eq_ignore_ascii_case("users")
+                && !s.eq_ignore_ascii_case("tmp")
+                && !matches!(*s, "~" | "." | "..")
+                && !matches_home_username(s, home_dir, user_env)
+        }) {
             return seg.to_owned();
         }
     }
@@ -18752,15 +19400,29 @@ fn derive_session_group_label(
         return agent.to_owned();
     }
     let clean_title = title.trim();
-    if !clean_title.is_empty() && !is_generic_session_title(clean_title) {
+    if !clean_title.is_empty()
+        && !is_generic_session_title_with_env(clean_title, home_dir, user_env)
+    {
         return clean_title.to_owned();
     }
     "General".to_owned()
 }
 
-fn is_generic_session_title(title: &str) -> bool {
+fn strip_numeric_disambiguator(title: &str) -> &str {
+    let trimmed = title.trim();
+    trimmed
+        .rsplit_once(" #")
+        .filter(|(_, n)| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
+        .map_or(trimmed, |(head, _)| head.trim())
+}
+
+fn is_generic_session_title_with_env(
+    title: &str,
+    home_dir: Option<&Path>,
+    user_env: Option<&str>,
+) -> bool {
     let lower = title.trim().to_ascii_lowercase();
-    if lower.is_empty() {
+    if lower.is_empty() || is_home_username_title_noise(title, home_dir, user_env) {
         return true;
     }
     const GENERIC_PREFIXES: &[&str] = &[
@@ -19202,7 +19864,13 @@ mod helper_intent_tests {
             parse_helper_intent(
                 "rename and organize all of my sessions by what they're working on"
             ),
-            HelperIntent::OrganizeSessions
+            HelperIntent::Unknown(
+                "rename and organize all of my sessions by what they're working on".into()
+            )
+        );
+        assert_eq!(
+            parse_helper_intent("figure out what each session is doing and name it"),
+            HelperIntent::Unknown("figure out what each session is doing and name it".into())
         );
         assert_eq!(
             parse_helper_intent("organize all sessions"),
@@ -19326,8 +19994,12 @@ mod helper_intent_tests {
         shell.left_rail.cancel_inline_rename();
         let s1 = shell.left_rail.sessions()[0].id.clone();
         let s2 = shell.left_rail.sessions()[1].id.clone();
-        let _ = shell.left_rail.rename_session(&s1, "shell 1");
-        let _ = shell.left_rail.rename_session(&s2, "shell 2");
+        let _ = shell
+            .left_rail
+            .update_session_fallback_identity(&s1, None, Some("shell 1"));
+        let _ = shell
+            .left_rail
+            .update_session_fallback_identity(&s2, None, Some("shell 2"));
         shell
             .session_cwds
             .insert(s1.clone(), std::path::PathBuf::from("/workspace/alpha-api"));
@@ -19335,10 +20007,7 @@ mod helper_intent_tests {
             .session_cwds
             .insert(s2.clone(), std::path::PathBuf::from("/workspace/alpha-api"));
 
-        shell.run_helper_command(
-            "rename and organize all of my sessions by what they're working on",
-            1_000,
-        );
+        shell.run_helper_command("/organize", 1_000);
 
         let actions = shell.take_pty_actions();
         assert!(
@@ -20748,5 +21417,342 @@ mod helper_intent_tests {
         assert_eq!(shell.active_print_device_id(), Some("x1c-lab"));
         assert!(shell.select_session(&initial_sid));
         assert_eq!(shell.active_print_device_id(), None);
+    }
+
+    #[test]
+    fn ticket_450_home_username_filtering_and_dynamic_title_noise_rejection() {
+        // Construct POSIX/Darwin home paths dynamically to stay strictly ADR-0002 compliant.
+        let fake_home = PathBuf::from("/").join("Users").join("testalice");
+        let fake_home_str = fake_home.display().to_string();
+        let fake_repo = fake_home.join("workspace").join("owo-core");
+        let fake_repo_str = fake_repo.display().to_string();
+        let user = Some("testalice");
+
+        // Relative paths, traversal, and bare root "/" must not match as home dirs.
+        assert!(!is_home_dir_path(Path::new("users/testalice"), Some(&fake_home)));
+        assert!(!is_home_dir_path(&fake_home.join(".."), Some(&fake_home)));
+        assert!(!is_home_dir_str("/", Some(&fake_home)));
+
+        // $HOME and 2-component home roots never leak into group labels or fallback session names.
+        assert_eq!(
+            derive_session_group_label_with_env(
+                Some(&fake_home_str),
+                "testalice",
+                "agy",
+                "testalice (agy) #2",
+                Some(&fake_home),
+                user,
+            ),
+            "agy"
+        );
+        assert_eq!(
+            derive_session_group_label_with_env(
+                Some(&fake_home_str),
+                "testalice",
+                "shell",
+                "testalice",
+                Some(&fake_home),
+                user,
+            ),
+            "General"
+        );
+        assert_eq!(
+            derive_session_group_label_with_env(
+                Some(&fake_repo_str),
+                "owo-core",
+                "agy",
+                "shell",
+                Some(&fake_home),
+                user,
+            ),
+            "owo-core"
+        );
+
+        assert_eq!(
+            fallback_session_label_for_cwd(Some(&fake_home), "shell", Some(&fake_home), user),
+            "shell"
+        );
+        assert_eq!(
+            fallback_session_label_for_cwd(Some(&fake_home), "agy", Some(&fake_home), user),
+            "agy"
+        );
+        assert_eq!(
+            fallback_session_label_for_cwd(Some(&fake_repo), "agy", Some(&fake_home), user),
+            "agy · owo-core"
+        );
+
+        // Generic title detector recognizes home-username patterns.
+        for noise in [
+            "testalice",
+            "testalice #2",
+            "testalice (agy)",
+            "testalice (agy) #3",
+            "agy · testalice",
+            "~",
+        ] {
+            assert!(
+                is_generic_session_title_with_env(noise, Some(&fake_home), user),
+                "expected '{noise}' to be treated as generic home-username noise"
+            );
+        }
+        assert!(!is_generic_session_title_with_env(
+            "Fix OSC titles",
+            Some(&fake_home),
+            user,
+        ));
+
+        // Dynamic OSC title filter drops bare $HOME / $USER / user@host:~ noise, extracts repo
+        // from long (>64-char) user@host:<path> prefixes, and preserves real task titles.
+        let host_home_prompt = format!("testalice@macbook: {fake_home_str}");
+        for noisy_osc in [
+            "testalice",
+            fake_home_str.as_str(),
+            "~",
+            "testalice@macbook: ~",
+            "testalice@macbook:~",
+            host_home_prompt.as_str(),
+        ] {
+            assert_eq!(
+                filter_dynamic_activity_title(noisy_osc, Some(&fake_home), user),
+                None,
+                "noisy OSC title '{noisy_osc}' must be filtered"
+            );
+        }
+        let long_prompt = format!(
+            "testalice@very-long-workstation-hostname: {fake_home_str}/Documents/workspace/owo-v2"
+        );
+        assert!(long_prompt.len() > 64);
+        assert_eq!(
+            filter_dynamic_activity_title(&long_prompt, Some(&fake_home), user),
+            Some("owo-v2".to_owned())
+        );
+        assert_eq!(
+            filter_dynamic_activity_title(
+                "testalice@macbook: ~/workspace/owo-core",
+                Some(&fake_home),
+                user
+            ),
+            Some("owo-core".to_owned())
+        );
+        assert_eq!(
+            filter_dynamic_activity_title("✳ Fix auth middleware", Some(&fake_home), user),
+            Some("✳ Fix auth middleware".to_owned())
+        );
+    }
+
+    #[test]
+    fn ticket_450_osc_title_sync_manual_rename_pinning_and_helper_scrollback_routing(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let root = std::env::temp_dir().join(format!("owo-mux-450-shell-{}", std::process::id()));
+        let repo_a = root.join("alpha-service");
+        let repo_b = root.join("beta-cli");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&repo_a)?;
+        std::fs::create_dir_all(&repo_b)?;
+
+        let mut shell =
+            BoringShell::with_v16_live_workspace(Some(repo_a.clone()), Some("dev-mac".into()));
+        let s1 = shell.left_rail().active_session_id().to_owned();
+        let s2 = shell.spawn_live_local_session(repo_b.clone(), "claude", None);
+        assert!(shell.select_session(&s1));
+        let _ = shell.take_pty_actions();
+
+        // 1. Live OSC 2 title & OSC 7501 status update active session display title via poll.
+        let (mut pty_tx, mux_rx) = std::os::unix::net::UnixStream::pair()?;
+        shell.attach_active_pty_stream(mux_rx)?;
+        std::io::Write::write_all(&mut pty_tx, b"\x1b]2;Debug payment webhook\x07")?;
+        let _ = shell.poll_active_terminal()?;
+        assert_eq!(
+            shell.left_rail().effective_title_for_id(&s1),
+            Some("Debug payment webhook")
+        );
+        assert_eq!(shell.terminal().session_name(), "Debug payment webhook");
+
+        // 2. Manual inline rename pins the session; subsequent passive OSC 2 cannot clobber it.
+        assert!(shell.left_rail_mut().start_rename_session(&s1));
+        shell.left_rail_mut().set_edit_draft("Payments On-Call");
+        let _ = shell.handle_menu_enter(false, false, 1_000);
+        assert!(shell.left_rail().is_session_title_pinned(&s1));
+        assert_eq!(
+            shell.left_rail().effective_title_for_id(&s1),
+            Some("Payments On-Call")
+        );
+        let rename_actions = shell.take_pty_actions();
+        assert!(rename_actions.iter().any(|a| matches!(
+            a,
+            PtyShellAction::RenameSession { session_id, title }
+                if session_id == &s1 && title == "Payments On-Call"
+        )));
+
+        std::io::Write::write_all(&mut pty_tx, b"\x1b]2;Should Not Clobber\x07")?;
+        let _ = shell.poll_active_terminal()?;
+        assert_eq!(
+            shell.left_rail().effective_title_for_id(&s1),
+            Some("Payments On-Call"),
+            "passive OSC 2 must never clobber a manually pinned session name"
+        );
+
+        // Persisted workspace state preserves `title_pinned: true`.
+        let persisted = shell.persisted_workspace_state();
+        let p_s1 = persisted
+            .sessions
+            .iter()
+            .find(|s| s.session_id == s1)
+            .ok_or("missing persisted s1")?;
+        assert!(p_s1.title_pinned);
+
+        // 3. Natural-language "figure out what each session is doing and name it" &
+        //    "rename and organize all of my sessions by what they're working on" route to the
+        //    scrollback-capable helper agent with session IDs and CWDs in workspace_summary.
+        for prompt in [
+            "figure out what each session is doing and name it",
+            "rename and organize all of my sessions by what they're working on",
+            "inspect my sessions and rename them",
+            "rename all sessions",
+            "organize my sessions and give them better names",
+            "organize my sessions with descriptive titles",
+            "group my sessions and add labels",
+            "organize my sessions by what's running",
+            "group my sessions by project/topic",
+        ] {
+            let _ = shell.take_pty_actions();
+            let _ = shell.take_helper_agent_requests();
+            shell.run_helper_command(prompt, 2_000);
+            assert!(
+                shell.take_pty_actions().is_empty(),
+                "prompt '{prompt}' must NOT trigger CWD-only local organize heuristic"
+            );
+            let reqs = shell.take_helper_agent_requests();
+            assert_eq!(
+                reqs.len(),
+                1,
+                "prompt '{prompt}' must route to scrollback-capable helper agent"
+            );
+            let summary = &reqs[0].workspace_summary;
+            assert!(
+                summary.contains(&format!("{s1}*=Payments On-Call"))
+                    && summary.contains(&repo_a.display().to_string())
+                    && summary.contains("[pinned]"),
+                "workspace_summary missing s1 id/title/cwd/pinned: {summary}"
+            );
+            assert!(
+                summary.contains(&format!("{s2}="))
+                    && summary.contains(&repo_b.display().to_string()),
+                "workspace_summary missing s2 id/cwd: {summary}"
+            );
+        }
+
+        // Buddy brain context also carries structured `session_details` with IDs and CWDs.
+        shell.select_helper_brain_from_ui(HelperBrainSelection::Buddy);
+        let _ = shell.take_buddy_actions();
+        shell.run_helper_command("figure out what each session is doing and name it", 3_000);
+        let buddy_ask = shell
+            .take_buddy_actions()
+            .into_iter()
+            .find_map(|a| match a {
+                BuddyShellAction::Ask {
+                    workspace_context, ..
+                } => Some(workspace_context),
+                _ => None,
+            })
+            .ok_or("expected BuddyShellAction::Ask")?;
+        let details = buddy_ask["session_details"]
+            .as_array()
+            .ok_or("missing session_details array")?;
+        assert!(details.iter().any(|d| {
+            d["session_id"] == json!(s1)
+                && d["title"] == json!("Payments On-Call")
+                && d["title_pinned"] == json!(true)
+                && d["cwd"] == json!(repo_a.display().to_string())
+        }));
+
+        // 4. PersistedMuxWorkspace restore preserves `title_pinned: true` on a fresh shell so
+        //    subsequent passive OSC 2 cannot clobber the restored pinned name.
+        let mut restored_shell =
+            BoringShell::with_v16_live_workspace(Some(repo_a.clone()), Some("dev-mac".into()));
+        restored_shell.apply_persisted_workspace(persisted);
+        restored_shell.hydrate_live_pty_sessions(&[crate::live_data::LivePtySessionMeta {
+            session_id: s1.clone(),
+            title: "Payments On-Call".into(),
+            folder_id: None,
+            host: "dev-mac".into(),
+            workspace: "alpha-service".into(),
+            cwd: Some(repo_a.clone()),
+            live: true,
+            disconnected: false,
+            link_state: SessionLinkState::Connected,
+            child_pid: None,
+            command: None,
+            agent_profile: Some("shell".into()),
+        }]);
+        assert!(restored_shell.left_rail().is_session_title_pinned(&s1));
+        assert!(!restored_shell
+            .left_rail_mut()
+            .set_session_dynamic_title(&s1, Some("Clobber Attempt")));
+        assert_eq!(
+            restored_shell.left_rail().effective_title_for_id(&s1),
+            Some("Payments On-Call")
+        );
+
+        // 5. Noisy OSC 2 ("<user>@host: ~") falls through per layer to OSC 133 active_command.
+        let (mut pty_tx2, mux_rx2) = std::os::unix::net::UnixStream::pair()?;
+        shell.attach_pty_stream_for_session_with_decoder(
+            &s2,
+            mux_rx2,
+            ReplayFrameDecoder::Live,
+        )?;
+        let noisy_osc2 = format!(
+            "\x1b]2;{}@dev-mac: ~\x07\x1b]133;C;cmdline_url=cargo%20build\x07",
+            shell.env_username.as_deref().unwrap_or("testuser")
+        );
+        std::io::Write::write_all(&mut pty_tx2, noisy_osc2.as_bytes())?;
+        let _ = shell.poll_active_terminal()?;
+        assert_eq!(
+            shell.left_rail().effective_title_for_id(&s2),
+            Some("cargo build"),
+            "noisy OSC 2 must fall back to OSC 133 active_command on background session"
+        );
+
+        // 6. `/organize` preserves pinned sessions, never freezes transient dynamic_title, and
+        //    never emits no-op RenameSession for unchanged sessions.
+        let _ = shell.take_pty_actions();
+        shell.run_helper_command("/organize", 4_000);
+        let org_actions = shell.take_pty_actions();
+        assert!(
+            !org_actions.iter().any(|a| matches!(
+                a,
+                PtyShellAction::RenameSession { session_id, .. }
+                    if session_id == &s1 || session_id == &s2
+            )),
+            "/organize must not rename pinned s1 or freeze transient OSC s2: {org_actions:?}"
+        );
+        assert!(
+            !shell.left_rail().is_session_title_pinned(&s2),
+            "/organize must not pin unpinned session s2"
+        );
+
+        // 7. OSC 7 CWD transition refreshes unpinned agent fallback (even with `#N` disambiguator:
+        //    "claude · beta-cli #3" -> "claude · alpha-service") while leaving pinned s1 untouched.
+        let s3 = shell.spawn_live_local_session(repo_b.clone(), "claude", None);
+        assert!(
+            shell
+                .left_rail()
+                .effective_title_for_id(&s3)
+                .is_some_and(|t| t.starts_with("claude · beta-cli")),
+            "expected claude · beta-cli fallback"
+        );
+        assert!(shell.apply_osc7_cwd_change(&s3, &repo_a.to_string_lossy(), "localhost"));
+        assert_eq!(
+            shell.left_rail().effective_title_for_id(&s3),
+            Some("claude · alpha-service")
+        );
+        assert!(shell.apply_osc7_cwd_change(&s1, &repo_b.to_string_lossy(), "localhost"));
+        assert_eq!(
+            shell.left_rail().effective_title_for_id(&s1),
+            Some("Payments On-Call")
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+        Ok(())
     }
 }
