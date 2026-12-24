@@ -576,6 +576,15 @@ pub trait TerminalVt {
     fn tick_kitty_animations(&mut self, _now_ms: u64) -> Option<u64> {
         None
     }
+
+    /// Executes `f` against a single coherent VT state (holding any shared mutex once across a
+    /// cached render snapshot so concurrent PTY shards cannot tear frames).
+    fn with_coherent_mut<R>(&mut self, f: &mut dyn FnMut(&mut dyn TerminalVt) -> R) -> R
+    where
+        Self: Sized,
+    {
+        f(self)
+    }
 }
 
 pub use ghostty_adapter::GhosttyVt;
@@ -1081,6 +1090,24 @@ mod ghostty_adapter {
             Ok(vt)
         }
 
+        /// Returns remaining milliseconds until an active `?2026h` synchronized update expires
+        /// (clamped to `>= 5ms`), or `None` when no synchronized update is buffered.
+        #[must_use]
+        pub fn sync_update_remaining_ms(&self) -> Option<u64> {
+            if self.sync_gate.is_active() {
+                let remaining = self
+                    .sync_gate
+                    .started_at
+                    .map_or(SYNC_TIMEOUT, |t| SYNC_TIMEOUT.saturating_sub(t.elapsed()));
+                let ms = u64::try_from(remaining.as_millis()).unwrap_or(DEFAULT_SYNC_UPDATE_TIMEOUT_MS);
+                Some(ms.max(5))
+            } else if self.inner.is_synchronized_update_active() {
+                Some(DEFAULT_SYNC_UPDATE_TIMEOUT_MS)
+            } else {
+                None
+            }
+        }
+
         /// Configures scrollback byte ceiling (clamped to the `4 MiB` charter cap).
         pub fn set_scrollback_max_bytes(&mut self, max_bytes: usize) -> Result<(), TerminalError> {
             self.inner
@@ -1544,6 +1571,18 @@ mod ghostty_adapter {
         }
 
         fn visit_visible_row(&self, vis_row: usize, f: &mut dyn FnMut(CellView<'_>)) {
+            let inner_sync_hold = self.inner.is_synchronized_update_active();
+            if inner_sync_hold
+                && self.render_state_synced_gen.is_some()
+                && self.render_state.cols() == self.inner.cols()
+                && self.render_state.rows() == self.inner.rows()
+                && self
+                    .render_state
+                    .visit_visible_row(vis_row, None, &mut |cell| f(map_cell_view(cell)))
+                    .is_ok()
+            {
+                return;
+            }
             self.inner
                 .visit_visible_row(vis_row, &mut |cell| f(map_cell_view(cell)));
         }

@@ -294,6 +294,7 @@ mod macos_window {
         MTL_PIXEL_FORMAT_BGRA8_UNORM,
     };
     use owo_mux::monitor_wire::MuxFrameStats;
+    use owo_mux::pty_pool::PtyWorkerPool;
     use owo_mux::MonitorOverlay;
     use owo_mux::render_target::{
         Rect, RenderError, RenderScene, DEFAULT_CAPTURE_HEIGHT, DEFAULT_CAPTURE_WIDTH,
@@ -1135,7 +1136,7 @@ mod macos_window {
         }
     }
 
-    fn schedule_pty_ready_on_main_queue() {
+    pub(super) fn schedule_pty_ready_on_main_queue() {
         if !PTY_WAKE_PENDING.swap(true, Ordering::AcqRel) {
             // SAFETY: Enqueues a single coalesced PTY wakeup onto AppKit's main dispatch queue.
             unsafe {
@@ -1249,6 +1250,7 @@ mod macos_window {
         timer: Option<OwnedObjc>,
         timer_fire_at: Option<Instant>,
         display_link: Option<CvDisplayLink>,
+        pty_pool: Option<Arc<PtyWorkerPool>>,
         pty_wakeup: Option<PtyFdWakeup>,
         started_at: Instant,
         last_activity_at: Option<Instant>,
@@ -1276,6 +1278,9 @@ mod macos_window {
         }
 
         fn pty_fd_wakeup_armed(&self) -> bool {
+            if let Some(ref pool) = self.pty_pool {
+                return pool.has_attached_sessions();
+            }
             self.pty_wakeup
                 .as_ref()
                 .is_some_and(PtyFdWakeup::is_watching_any)
@@ -1286,6 +1291,11 @@ mod macos_window {
             rt: &MuxRuntime<WindowCaptureTarget, UptimeClock, CoreAudioBackend>,
             rearm: bool,
         ) {
+            if self.pty_pool.is_some() {
+                // `PtyWorkerPool` shards monitor their own PTY FDs via persistent `FdPoller`
+                // and invoke `schedule_pty_ready_on_main_queue` strictly for the active tab (#463).
+                return;
+            }
             if let Some(ref wakeup) = self.pty_wakeup {
                 let fds = rt.attached_pty_fds();
                 wakeup.sync_fds(&fds, rt.pty_attachment_epoch());
@@ -1314,12 +1324,18 @@ mod macos_window {
         fn park_for_occlusion(&mut self) {
             self.stop_display_link();
             self.cancel_timer();
+            if let Some(ref pool) = self.pty_pool {
+                pool.set_paused(true);
+            }
             if let Some(ref wakeup) = self.pty_wakeup {
                 wakeup.set_paused(true);
             }
         }
 
         fn resume_from_occlusion(&mut self) {
+            if let Some(ref pool) = self.pty_pool {
+                pool.set_paused(false);
+            }
             if let Some(ref wakeup) = self.pty_wakeup {
                 wakeup.set_paused(false);
             }
@@ -1452,7 +1468,12 @@ mod macos_window {
                 .as_ref()
                 .is_some_and(CvDisplayLink::is_running);
             self.sync_pty_fds(rt, !dl_running);
-            let pending_outbound = rt.shell().terminal().pending_outbound_len();
+            let pending_outbound = if self.pty_pool.is_some() {
+                // Shards arm on-demand `EVFILT_WRITE` directly; main thread never needs a poll driver.
+                0
+            } else {
+                rt.shell().terminal().pending_outbound_len()
+            };
             if needs_pty_poll_driver(self.pty_fd_wakeup_armed(), pending_outbound) {
                 let driver = rt.pacer().select_present_driver(
                     self.now_ns(),
@@ -4604,14 +4625,18 @@ mod macos_window {
                                     ui.sched.dirty = true;
                                 }
                             }
-                            let was_attached = rt.shell().terminal().is_attached();
-                            match rt.poll_active_terminal() {
-                                Ok(bytes_read) => {
-                                    if bytes_read > 0 {
+                            let was_attached = rt.shell().terminal().is_attached()
+                                || rt.shell().terminal().is_pooled();
+                            match rt.poll_terminal_result() {
+                                Ok(res) => {
+                                    if res.active_bytes > 0 {
                                         rt.shell_mut().record_cursor_activity(now_ms);
                                         ui.sched.dirty = true;
                                         ui.sched.last_activity_at = Some(Instant::now());
-                                    } else if rt.shell().terminal().is_attached() != was_attached {
+                                    } else if res.status_changed
+                                        || rt.shell().terminal().is_attached() != was_attached
+                                    {
+                                        // Discrete status/title/attach repaint without waking 120 Hz CVDisplayLink burst.
                                         ui.sched.dirty = true;
                                     }
                                 }
@@ -5835,7 +5860,15 @@ mod macos_window {
                 .map_err(|_| RenderError::CommandExecution("ui mutex poisoned".into()))?;
             let display_id = surface.query_display_id();
             let display_link = CvDisplayLink::new(display_id);
-            let pty_wakeup = PtyFdWakeup::new(schedule_pty_ready_on_main_queue).ok();
+            let pty_pool = runtime
+                .lock()
+                .ok()
+                .and_then(|rt| rt.shell().pty_worker_pool().cloned());
+            let pty_wakeup = if pty_pool.is_some() {
+                None
+            } else {
+                PtyFdWakeup::new(schedule_pty_ready_on_main_queue).ok()
+            };
             let mut ui = ActiveWindowUi {
                 runtime,
                 surface,
@@ -5847,6 +5880,7 @@ mod macos_window {
                     timer: None,
                     timer_fire_at: None,
                     display_link,
+                    pty_pool,
                     pty_wakeup,
                     started_at: Instant::now(),
                     last_activity_at: None,
@@ -6330,6 +6364,12 @@ fn main() -> ExitCode {
             }
             rt.shell_mut().require_selection_control();
             rt.set_host_wake_callback(Arc::new(macos_window::schedule_host_wake_on_main_queue));
+            match owo_mux::pty_pool::PtyWorkerPool::with_default_shards(Arc::new(
+                macos_window::schedule_pty_ready_on_main_queue,
+            )) {
+                Ok(pool) => rt.set_pty_worker_pool(pool),
+                Err(err) => eprintln!("owo-mux: PtyWorkerPool init fallback: {err}"),
+            }
             let edits = rt.install_caffeine(Box::new(owo_mux::caffeine::macos::MacPower));
             let rt_arc = Arc::new(Mutex::new(rt));
             let shutdown = Arc::new(AtomicBool::new(false));

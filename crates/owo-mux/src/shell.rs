@@ -13,6 +13,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use owo_ctl::agent_profile::{
@@ -60,6 +61,7 @@ use crate::raster::{
     clamp_terminal_font_size, measure_terminal_font_metrics, normalize_terminal_font_family,
     TerminalCellMetrics, DEFAULT_TERMINAL_FONT_FAMILY, DEFAULT_TERMINAL_FONT_SIZE,
 };
+use crate::pty_pool::{PollTerminalResult, PtyWorkerPool};
 use crate::render_target::{
     BoringSlotBridge, ColorRgba, MuxRenderTarget, MuxSlotBridge, Rect, RenderError, RenderScene,
     SceneQuad, SceneText, TextAlign, DEFAULT_CAPTURE_HEIGHT, DEFAULT_CAPTURE_SCALE,
@@ -1470,6 +1472,7 @@ pub struct BoringShell {
     left_rail: LeftRailState,
     terminal: PtyStreamTerminal,
     session_terminals: HashMap<String, PtyStreamTerminal>,
+    pty_pool: Option<Arc<PtyWorkerPool>>,
     right_panel: RightPanelState,
     monitor_wire: MonitorWireState,
     settings: SettingsViewState,
@@ -1660,6 +1663,7 @@ impl BoringShell {
             left_rail,
             terminal,
             session_terminals: HashMap::new(),
+            pty_pool: None,
             right_panel: RightPanelState::empty_live(),
             monitor_wire,
             settings: SettingsViewState::with_core_defaults(),
@@ -1817,6 +1821,7 @@ impl BoringShell {
             left_rail,
             terminal,
             session_terminals: HashMap::new(),
+            pty_pool: None,
             right_panel: RightPanelState::default_seeded(),
             monitor_wire: MonitorWireState::new(),
             settings: SettingsViewState::with_core_defaults(),
@@ -6739,6 +6744,18 @@ impl BoringShell {
         self.sync_terminal_session();
     }
 
+    /// Installs a sharded P-core [`PtyWorkerPool`] so newly attached PTY streams drain and
+    /// VT-parse in parallel across `QOS_CLASS_USER_INTERACTIVE` shards instead of Thread 1 (`#463`).
+    pub fn set_pty_worker_pool(&mut self, pool: Arc<PtyWorkerPool>) {
+        self.pty_pool = Some(pool);
+    }
+
+    /// Returns the installed [`PtyWorkerPool`], if any.
+    #[must_use]
+    pub fn pty_worker_pool(&self) -> Option<&Arc<PtyWorkerPool>> {
+        self.pty_pool.as_ref()
+    }
+
     pub fn attach_active_pty_stream(&mut self, stream: UnixStream) -> Result<(), TerminalError> {
         self.attach_active_pty_stream_with_decoder(stream, ReplayFrameDecoder::Live)
     }
@@ -6748,9 +6765,71 @@ impl BoringShell {
         stream: UnixStream,
         decoder: ReplayFrameDecoder,
     ) -> Result<(), TerminalError> {
+        self.attach_active_pty_stream_with_decoder_and_initial(stream, decoder, &[])
+    }
+
+    fn attach_stream_to_terminal(
+        pool: Option<&Arc<PtyWorkerPool>>,
+        term: &mut PtyStreamTerminal,
+        stream: UnixStream,
+        decoder: ReplayFrameDecoder,
+        initial_bytes: &[u8],
+        initial_is_raw_replay: bool,
+        is_active: bool,
+    ) -> Result<(), TerminalError> {
+        if let Some(pool) = pool {
+            term.attach_stream_pooled_with_initial(
+                pool,
+                stream,
+                decoder,
+                initial_bytes,
+                initial_is_raw_replay,
+                is_active,
+            )
+        } else {
+            term.attach_stream_with_decoder(stream, decoder)?;
+            if !initial_bytes.is_empty() {
+                if initial_is_raw_replay {
+                    term.feed_replay_bytes(initial_bytes);
+                } else if let Err(err) = term.feed_framed_bytes(initial_bytes) {
+                    term.detach_stream();
+                    return Err(err);
+                }
+            }
+            Ok(())
+        }
+    }
+
+    /// Attaches a live `owo-ptyd` stream to the active session, atomically feeding any
+    /// pre-drained `initial_bytes` through `decoder` before handing the stream to a
+    /// [`PtyWorkerPool`] shard (when installed).
+    pub fn attach_active_pty_stream_with_decoder_and_initial(
+        &mut self,
+        stream: UnixStream,
+        decoder: ReplayFrameDecoder,
+        initial_bytes: &[u8],
+    ) -> Result<(), TerminalError> {
+        self.attach_active_pty_stream_inner(stream, decoder, initial_bytes, false)
+    }
+
+    fn attach_active_pty_stream_inner(
+        &mut self,
+        stream: UnixStream,
+        decoder: ReplayFrameDecoder,
+        initial_bytes: &[u8],
+        initial_is_raw_replay: bool,
+    ) -> Result<(), TerminalError> {
         self.live_pty_enabled = true;
         let was_offline = self.terminal.is_offline_banner_visible();
-        self.terminal.attach_stream_with_decoder(stream, decoder)?;
+        Self::attach_stream_to_terminal(
+            self.pty_pool.as_ref(),
+            &mut self.terminal,
+            stream,
+            decoder,
+            initial_bytes,
+            initial_is_raw_replay,
+            true,
+        )?;
         let theme = self.resolved_theme();
         self.terminal.set_theme_colors(&theme);
         let sid = self.terminal.session_id().to_owned();
@@ -6792,9 +6871,42 @@ impl BoringShell {
         stream: UnixStream,
         decoder: ReplayFrameDecoder,
     ) -> Result<(), TerminalError> {
+        self.attach_pty_stream_for_session_with_decoder_and_initial(
+            session_id,
+            stream,
+            decoder,
+            &[],
+        )
+    }
+
+    /// Attaches a live `owo-ptyd` `socketpair` stream with explicit [`ReplayFrameDecoder`] and
+    /// optional pre-drained `initial_bytes` (atomically decoded before shard registration).
+    pub fn attach_pty_stream_for_session_with_decoder_and_initial(
+        &mut self,
+        session_id: &str,
+        stream: UnixStream,
+        decoder: ReplayFrameDecoder,
+        initial_bytes: &[u8],
+    ) -> Result<(), TerminalError> {
+        self.attach_pty_stream_for_session_inner(session_id, stream, decoder, initial_bytes, false)
+    }
+
+    pub(crate) fn attach_pty_stream_for_session_inner(
+        &mut self,
+        session_id: &str,
+        stream: UnixStream,
+        decoder: ReplayFrameDecoder,
+        initial_bytes: &[u8],
+        initial_is_raw_replay: bool,
+    ) -> Result<(), TerminalError> {
         self.live_pty_enabled = true;
         if self.terminal.session_id() == session_id || session_id.is_empty() {
-            return self.attach_active_pty_stream_with_decoder(stream, decoder);
+            return self.attach_active_pty_stream_inner(
+                stream,
+                decoder,
+                initial_bytes,
+                initial_is_raw_replay,
+            );
         }
         let cols = self.terminal.screen().cols();
         let rows = self.terminal.screen().rows();
@@ -6809,6 +6921,7 @@ impl BoringShell {
         let is_live = self.live_workspace;
         let active_metrics = self.terminal.cell_metrics();
         let theme = self.resolved_theme();
+        let pool_opt = self.pty_pool.clone();
         let entry = self
             .session_terminals
             .entry(session_id.to_owned())
@@ -6834,7 +6947,15 @@ impl BoringShell {
                 });
                 t
             });
-        entry.attach_stream_with_decoder(stream, decoder)?;
+        Self::attach_stream_to_terminal(
+            pool_opt.as_ref(),
+            entry,
+            stream,
+            decoder,
+            initial_bytes,
+            initial_is_raw_replay,
+            false,
+        )?;
         entry.set_theme_colors(&theme);
         self.synced_pty_dims.remove(session_id);
         let mut tele = *entry.telemetry();
@@ -6851,23 +6972,74 @@ impl BoringShell {
         }
     }
 
-    pub fn poll_active_terminal(&mut self) -> Result<usize, TerminalError> {
-        let active_res = self.terminal.poll_output();
+    /// Drains active and hidden-tab terminal state, separating `active_bytes`, `bg_bytes`, and
+    /// `status_changed` so background output never wakes 120 Hz `CVDisplayLink` (`#463`).
+    pub fn poll_terminal_result(&mut self) -> Result<PollTerminalResult, TerminalError> {
+        let active_res = if self.terminal.is_pooled() {
+            self.terminal.sync_pooled_output()
+        } else {
+            self.terminal.poll_output().map(|n| (n, 0usize, false))
+        };
         if let Some(clip) = self.terminal.take_pending_clipboard_store() {
             self.pending_clipboard_copy = Some(clip);
         }
         let mut bg_total = 0usize;
+        let mut bg_status_changed = false;
         for term in self.session_terminals.values_mut() {
-            if term.is_attached() {
+            if term.is_pooled() {
+                match term.sync_pooled_output() {
+                    Ok((a, b, sc)) => {
+                        bg_total = bg_total.saturating_add(a).saturating_add(b);
+                        bg_status_changed |= sc;
+                    }
+                    Err(_) => {
+                        bg_status_changed = true;
+                    }
+                }
+                let _ = term.take_pending_clipboard_store();
+            } else if term.is_attached() {
                 if let Ok(n) = term.poll_output() {
                     bg_total = bg_total.saturating_add(n);
                 }
                 let _ = term.take_pending_clipboard_store();
             }
         }
-        let _ = self.sync_terminal_cwds();
-        let _ = self.sync_terminal_titles();
-        active_res.map(|n| n.saturating_add(bg_total))
+        let cwds_changed = self.sync_terminal_cwds();
+        let titles_changed = self.sync_terminal_titles();
+        active_res.map(|(active_bytes, extra_bg, active_sc)| PollTerminalResult {
+            active_bytes,
+            bg_bytes: bg_total.saturating_add(extra_bg),
+            status_changed: active_sc || bg_status_changed || cwds_changed || titles_changed,
+        })
+    }
+
+    /// Syncs ONLY hidden pooled sessions (without touching the active terminal's dirty state)
+    /// so `run_owod_mux_loop`'s 500ms parked check propagates hidden-tab OSC 0/2/7/133/7501/7577
+    /// metadata onto `left_rail` while the active tab is idle (`#463`).
+    pub(crate) fn sync_background_pooled_sessions(&mut self) -> (usize, bool) {
+        let mut bg_bytes = 0usize;
+        let mut status_changed = false;
+        for term in self.session_terminals.values_mut() {
+            if term.is_pooled() {
+                match term.sync_pooled_output() {
+                    Ok((a, b, sc)) => {
+                        bg_bytes = bg_bytes.saturating_add(a).saturating_add(b);
+                        status_changed |= sc;
+                    }
+                    Err(_) => {
+                        status_changed = true;
+                    }
+                }
+                let _ = term.take_pending_clipboard_store();
+            }
+        }
+        let cwds_changed = self.sync_terminal_cwds();
+        let titles_changed = self.sync_terminal_titles();
+        (bg_bytes, status_changed || cwds_changed || titles_changed)
+    }
+
+    pub fn poll_active_terminal(&mut self) -> Result<usize, TerminalError> {
+        self.poll_terminal_result().map(PollTerminalResult::total_bytes)
     }
 
     #[must_use]
@@ -8407,17 +8579,14 @@ impl BoringShell {
         hit_rects
     }
 
-    fn append_primary_panes(
+    fn append_primary_panes_chrome_prefix(
         &self,
-        logical_width: u32,
-        logical_height: u32,
+        layout: &V16ShellLayout,
         theme: &ResolvedTheme,
         now_ms: u64,
         scene: &mut RenderScene,
         hit_rects: &mut Vec<LayoutRect>,
     ) {
-        let layout = compute_v16_layout(logical_width, logical_height, self.right_panel.is_open);
-
         // 1. Top Bar (46px, 14px/12px outer padding)
         let [tx, ty, tw, th] = layout.top_bar;
         hit_rects.push(make_rect("top_bar", "chrome", tx, ty, tw, th));
@@ -8472,32 +8641,17 @@ impl BoringShell {
             scene,
             hit_rects,
         );
+    }
 
-        // 3. Center flush Terminal + 8px gap + flush 6-gauge #v16Telemetry Strip
+    fn append_primary_panes_chrome_suffix(
+        &self,
+        layout: &V16ShellLayout,
+        theme: &ResolvedTheme,
+        scene: &mut RenderScene,
+        hit_rects: &mut Vec<LayoutRect>,
+    ) {
+        let [lx, ly, lw, lh] = layout.left_rail;
         let [cx, cy, cw, ch] = layout.terminal;
-        if self.is_active_session_print() {
-            crate::print_view::append_print_center_scene(
-                Rect::new(cx, cy, cw, ch),
-                self.active_print_view(),
-                theme,
-                scene,
-                hit_rects,
-            );
-        } else {
-            let cursor_blink_visible = self.is_terminal_cursor_blink_visible(now_ms);
-            let empty_placeholder = self.empty_terminal_placeholder();
-            self.terminal.append_terminal_scene_with_options(
-                Rect::new(cx, cy, cw, ch),
-                theme,
-                TerminalRenderOptions {
-                    viewport_focused: self.terminal_viewport_focused(),
-                    cursor_blink_visible,
-                    empty_placeholder: empty_placeholder.as_deref(),
-                },
-                scene,
-                hit_rects,
-            );
-        }
 
         if self.file_drag_hover {
             let pane_rect = Rect::new(cx, cy, cw, ch);
@@ -8547,6 +8701,89 @@ impl BoringShell {
                 append_inset_focus_ring(scene, "panel_focus_ring", r, theme.tokens.accent, Z_PANEL);
             }
         }
+    }
+
+    fn append_primary_panes(
+        &self,
+        logical_width: u32,
+        logical_height: u32,
+        theme: &ResolvedTheme,
+        now_ms: u64,
+        scene: &mut RenderScene,
+        hit_rects: &mut Vec<LayoutRect>,
+    ) {
+        let layout = compute_v16_layout(logical_width, logical_height, self.right_panel.is_open);
+        self.append_primary_panes_chrome_prefix(&layout, theme, now_ms, scene, hit_rects);
+
+        // 3. Center flush Terminal + 8px gap + flush 6-gauge #v16Telemetry Strip
+        let [cx, cy, cw, ch] = layout.terminal;
+        if self.is_active_session_print() {
+            crate::print_view::append_print_center_scene(
+                Rect::new(cx, cy, cw, ch),
+                self.active_print_view(),
+                theme,
+                scene,
+                hit_rects,
+            );
+        } else {
+            let cursor_blink_visible = self.is_terminal_cursor_blink_visible(now_ms);
+            let empty_placeholder = self.empty_terminal_placeholder();
+            self.terminal.append_terminal_scene_with_options(
+                Rect::new(cx, cy, cw, ch),
+                theme,
+                TerminalRenderOptions {
+                    viewport_focused: self.terminal_viewport_focused(),
+                    cursor_blink_visible,
+                    empty_placeholder: empty_placeholder.as_deref(),
+                },
+                scene,
+                hit_rects,
+            );
+        }
+
+        self.append_primary_panes_chrome_suffix(&layout, theme, scene, hit_rects);
+    }
+
+    fn append_primary_panes_cached(
+        &mut self,
+        logical_width: u32,
+        logical_height: u32,
+        theme: &ResolvedTheme,
+        now_ms: u64,
+        scene: &mut RenderScene,
+        hit_rects: &mut Vec<LayoutRect>,
+    ) {
+        let layout = compute_v16_layout(logical_width, logical_height, self.right_panel.is_open);
+        self.append_primary_panes_chrome_prefix(&layout, theme, now_ms, scene, hit_rects);
+
+        // 3. Center flush Terminal using take_damage() + CachedRowDrawList (#463)
+        let [cx, cy, cw, ch] = layout.terminal;
+        if self.is_active_session_print() {
+            crate::print_view::append_print_center_scene(
+                Rect::new(cx, cy, cw, ch),
+                self.active_print_view(),
+                theme,
+                scene,
+                hit_rects,
+            );
+        } else {
+            let viewport_focused = self.terminal_viewport_focused();
+            let cursor_blink_visible = self.is_terminal_cursor_blink_visible(now_ms);
+            let empty_placeholder = self.empty_terminal_placeholder();
+            self.terminal.append_terminal_scene_with_options_cached(
+                Rect::new(cx, cy, cw, ch),
+                theme,
+                TerminalRenderOptions {
+                    viewport_focused,
+                    cursor_blink_visible,
+                    empty_placeholder: empty_placeholder.as_deref(),
+                },
+                scene,
+                hit_rects,
+            );
+        }
+
+        self.append_primary_panes_chrome_suffix(&layout, theme, scene, hit_rects);
     }
 
     fn append_overlays_and_modals(
@@ -12509,8 +12746,8 @@ impl BoringShell {
             );
         }
 
-        // Layer 1 (`Z_PANEL`): Primary Variant #16 panes.
-        self.append_primary_panes(
+        // Layer 1 (`Z_PANEL`): Primary Variant #16 panes (with VT damage row cache).
+        self.append_primary_panes_cached(
             logical_width,
             logical_height,
             &theme,
@@ -14458,6 +14695,14 @@ impl BoringShell {
         };
 
         let mut prev_term = std::mem::replace(&mut self.terminal, next_term);
+        prev_term.set_pool_active(false);
+        self.terminal.set_pool_active(true);
+        let pooled_disconnected = if self.terminal.is_pooled() {
+            let _ = self.terminal.sync_pooled_output();
+            !self.terminal.is_attached()
+        } else {
+            false
+        };
         if !prev_id.is_empty() && self.left_rail.sessions().iter().any(|s| s.id == prev_id) {
             self.session_terminals.insert(prev_id, prev_term);
         } else {
@@ -14466,7 +14711,9 @@ impl BoringShell {
         if let Some(ref s) = active_meta {
             let eff = self.left_rail.effective_session_title(s).to_owned();
             self.terminal.set_session_name(eff);
-            self.terminal.set_link_state(s.link_state);
+            if !pooled_disconnected {
+                self.terminal.set_link_state(s.link_state);
+            }
         }
         self.sync_active_agent_telemetry();
         let theme = self.resolved_theme();
