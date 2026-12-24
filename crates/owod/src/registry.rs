@@ -5,13 +5,18 @@
 
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::ffi::OsStr;
-use std::fs;
-use std::io::{self, Read};
+use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-use std::path::{Component, Path, PathBuf};
+use std::path::PathBuf;
 use std::time::Duration;
 
+pub use owo_ctl::manifest::{
+    derive_install_prefix_from_exe, infer_owning_root_for_component_dir, ComponentLaunchSpec,
+    ComponentScanRoot, KeepAlivePolicy, ProcessType, ENV_APP_BUNDLE_DIRS,
+};
+pub(crate) use owo_ctl::manifest::{
+    is_system_applications_bundle, is_trusted_bundle_owner_and_mode,
+};
 use owo_ctl::{
     enforce_call_deadline, is_circuit_breaker_fault, is_valid_approval_id, is_valid_host_id,
     is_valid_service_id, set_fd_cloexec, validate_call_stack,
@@ -46,18 +51,6 @@ pub const CRASH_LOOP_THRESHOLD: usize = 5;
 
 /// Sliding window for crash-loop detection (`60s`).
 pub const CRASH_LOOP_WINDOW_MS: u64 = 60_000;
-
-/// Maximum manifest size accepted during `component.rescan` (`64 KiB`).
-const MAX_COMPONENT_MANIFEST_BYTES: u64 = 64 * 1024;
-
-/// Maximum `launch.args` entries accepted from an `owo-component.json` manifest.
-const MAX_LAUNCH_ARGS: usize = 32;
-
-/// Maximum `launch.env` entries accepted from an `owo-component.json` manifest.
-const MAX_LAUNCH_ENV_ENTRIES: usize = 32;
-
-/// Maximum `launch.args[]` or `launch.env` value byte length.
-const MAX_LAUNCH_STRING_BYTES: usize = 256;
 
 /// Kernel-verified `(owner_pid, pidversion)` identity preventing PID-reuse aliasing
 /// across service registrations, `StateTable` entries, leases, and open streams.
@@ -244,70 +237,6 @@ pub struct ServiceHealthRecord {
     pub last_error: Option<String>,
 }
 
-/// Typed, validated `launch` specification preserved from `owo-component.json` alongside its
-/// resolved owning root (install prefix or `.app` bundle path) for on-demand cold-start and
-/// `service.start` / `service.stop`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ComponentLaunchSpec {
-    pub label: Option<String>,
-    pub bin_rel: Option<String>,
-    pub executable_rel: Option<String>,
-    pub bundle_name: Option<String>,
-    pub args: Vec<String>,
-    pub env: BTreeMap<String, String>,
-    pub keep_alive: bool,
-    pub run_at_load: bool,
-    pub on_demand: bool,
-    pub owning_root: PathBuf,
-    pub app_bundle_path: Option<PathBuf>,
-}
-
-impl ComponentLaunchSpec {
-    /// Returns `true` when this component declares at least one cold-startable target
-    /// (`launch.label`, prefix-relative binary, or `.app` bundle).
-    #[must_use]
-    pub fn is_launchable(&self) -> bool {
-        self.label.is_some()
-            || self.bin_rel.is_some()
-            || self.executable_rel.is_some()
-            || self.app_bundle_path.is_some()
-            || self.bundle_name.is_some()
-    }
-
-    /// Returns `true` when this component is launchable and requests supervision
-    /// (`keep_alive` or `run_at_load`), either eagerly at boot or once active on-demand.
-    #[must_use]
-    pub fn is_supervisable(&self) -> bool {
-        self.is_launchable() && (self.keep_alive || self.run_at_load)
-    }
-
-    /// Resolves the prefix-relative binary path (`launch.bin_rel`, `launch.executable_rel`, or
-    /// top-level `executable_rel`) against `owning_root`.
-    #[must_use]
-    pub fn resolved_executable(&self) -> Option<PathBuf> {
-        let rel = self.bin_rel.as_deref().or(self.executable_rel.as_deref())?;
-        Some(self.owning_root.join(rel))
-    }
-
-    /// Resolves the `.app` bundle path when discovered from an `.app` bundle or named via
-    /// `bundle_name`.
-    #[must_use]
-    pub fn resolved_bundle_path(&self) -> Option<PathBuf> {
-        if let Some(ref p) = self.app_bundle_path {
-            return Some(p.clone());
-        }
-        let name = self.bundle_name.as_deref()?;
-        for dir in default_app_bundle_dirs() {
-            let candidate = dir.join(name);
-            if matches!(fs::symlink_metadata(&candidate), Ok(m) if !m.file_type().is_symlink() && m.is_dir())
-            {
-                return Some(candidate);
-            }
-        }
-        None
-    }
-}
-
 /// Discovered component record pairing wire-level [`ComponentInfo`] with its optional typed
 /// [`ComponentLaunchSpec`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -316,51 +245,12 @@ pub struct DiscoveredComponent {
     pub launch: Option<ComponentLaunchSpec>,
 }
 
-/// Priority-ordered root scanned during multi-root `owo-component.json` discovery.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ComponentScanRoot {
-    /// Flat directory of `*.json` component manifests with an explicit owning prefix/root.
-    ComponentsDir { dir: PathBuf, owning_root: PathBuf },
-    /// Application directory scanned for `OwO *.app/Contents/Resources/owo-component.json`.
-    AppBundlesDir(PathBuf),
-}
-
-/// Derives an install prefix from `OWO_PREFIX` or by walking up `bin/` / `libexec/` from
-/// `std::env::current_exe()`.
+/// Derives an install prefix from `OWO_PREFIX` or by walking up `bin/` / `libexec/` /
+/// `releases/<rev>` from `std::env::current_exe()`.
 #[must_use]
 pub fn derive_install_prefix() -> Option<PathBuf> {
-    if let Some(env_prefix) = std::env::var_os("OWO_PREFIX").filter(|v| !v.is_empty()) {
-        let path = PathBuf::from(env_prefix);
-        if !path.components().any(|c| matches!(c, Component::ParentDir)) {
-            return Some(path);
-        }
-    }
-    let exe = std::env::current_exe().ok()?;
-    derive_install_prefix_from_exe(&exe)
+    owo_ctl::manifest::derive_install_prefix().ok().flatten()
 }
-
-/// Pure helper walking up `bin/` or `libexec/`, or recognizing `releases/<rev>/owod`,
-/// from an executable path to derive `<install_prefix>`.
-#[must_use]
-pub fn derive_install_prefix_from_exe(exe: &Path) -> Option<PathBuf> {
-    let parent = exe.parent()?;
-    let dir_name = parent.file_name().and_then(|n| n.to_str())?;
-    if matches!(dir_name, "bin" | "libexec") {
-        return parent.parent().map(Path::to_path_buf);
-    }
-    let grandparent_name = parent
-        .parent()
-        .and_then(Path::file_name)
-        .and_then(|n| n.to_str());
-    if grandparent_name == Some("releases") {
-        return Some(parent.to_path_buf());
-    }
-    None
-}
-
-/// Environment variable overriding `.app` bundle discovery directories (`""` = scan none,
-/// colon-separated = explicit dirs, unset = canonical `/Applications` + `$HOME/Applications`).
-pub const ENV_APP_BUNDLE_DIRS: &str = "OWO_APP_BUNDLE_DIRS";
 
 /// Pure resolver backing [`default_app_bundle_dirs`].
 ///
@@ -368,118 +258,30 @@ pub const ENV_APP_BUNDLE_DIRS: &str = "OWO_APP_BUNDLE_DIRS";
 /// - `env_override = Some(dirs)` -> colon-separated paths, skipping empty segments and rejecting `..`.
 /// - `env_override = None` -> `/Applications` plus `$HOME/Applications` (when `home` is non-empty and safe).
 #[must_use]
-pub fn app_bundle_dirs_from(
-    env_override: Option<&OsStr>,
-    home: Option<&OsStr>,
-) -> Vec<PathBuf> {
+pub fn app_bundle_dirs_from(env_override: Option<&OsStr>, home: Option<&OsStr>) -> Vec<PathBuf> {
+    if let Ok(dirs) = owo_ctl::manifest::parse_app_bundle_dirs(env_override, home) {
+        return dirs;
+    }
     if let Some(raw) = env_override {
-        if raw.is_empty() {
-            return Vec::new();
-        }
         return std::env::split_paths(raw)
-            .filter(|p| {
-                !p.as_os_str().is_empty()
-                    && !p.components().any(|c| matches!(c, Component::ParentDir))
+            .filter_map(|p| {
+                if p.as_os_str().is_empty() {
+                    return None;
+                }
+                owo_ctl::manifest::parse_app_bundle_dirs(Some(p.as_os_str()), None)
+                    .ok()
+                    .and_then(|mut v| v.pop())
             })
             .collect();
     }
-
-    let mut dirs = vec![PathBuf::from("/Applications")];
-    if let Some(home_os) = home.filter(|h| !h.is_empty()) {
-        let home_path = PathBuf::from(home_os);
-        if !home_path
-            .components()
-            .any(|c| matches!(c, Component::ParentDir))
-        {
-            dirs.push(home_path.join("Applications"));
-        }
-    }
-    dirs
+    owo_ctl::manifest::parse_app_bundle_dirs(None, None).unwrap_or_default()
 }
 
 /// Returns the `.app` scan directories in priority order, honoring `OWO_APP_BUNDLE_DIRS` when set
 /// or defaulting to `/Applications` and `~/Applications`.
 #[must_use]
 pub fn default_app_bundle_dirs() -> Vec<PathBuf> {
-    let env_override = std::env::var_os(ENV_APP_BUNDLE_DIRS);
-    let home = std::env::var_os("HOME");
-    app_bundle_dirs_from(env_override.as_deref(), home.as_deref())
-}
-
-/// Manifest `launch.keep_alive` representation accepting either a boolean or
-/// `launchd`-style `{"SuccessfulExit": false}` semantics.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(untagged)]
-enum DiskKeepAlive {
-    Bool(bool),
-    Dict {
-        #[serde(rename = "SuccessfulExit")]
-        successful_exit: bool,
-    },
-}
-
-impl Default for DiskKeepAlive {
-    fn default() -> Self {
-        Self::Bool(false)
-    }
-}
-
-impl DiskKeepAlive {
-    const fn is_enabled(&self) -> bool {
-        match *self {
-            Self::Bool(b) => b,
-            Self::Dict { successful_exit } => !successful_exit,
-        }
-    }
-}
-
-/// Subset of prefix-relative `owo-component.json` `launch` fields validated during `component.rescan`.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-struct DiskLaunchSpec {
-    #[serde(default)]
-    pub label: Option<String>,
-    #[serde(default)]
-    pub bin_rel: Option<String>,
-    #[serde(default)]
-    pub executable_rel: Option<String>,
-    #[serde(default)]
-    pub bundle_name: Option<String>,
-    #[serde(default)]
-    pub args: Vec<String>,
-    #[serde(default)]
-    pub env: BTreeMap<String, String>,
-    #[serde(default)]
-    pub keep_alive: DiskKeepAlive,
-    #[serde(default)]
-    pub run_at_load: bool,
-    #[serde(default)]
-    pub on_demand: bool,
-    #[serde(default, flatten)]
-    pub extra: Map<String, Value>,
-}
-
-/// Subset of prefix-relative `owo-component.json` fields validated during `component.rescan`.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-struct DiskComponentManifest {
-    pub service_id: String,
-    #[serde(default)]
-    pub display_name: Option<String>,
-    #[serde(default)]
-    pub name: Option<String>,
-    #[serde(default)]
-    pub version: Option<String>,
-    #[serde(default)]
-    pub executable_rel: Option<String>,
-    #[serde(default)]
-    pub bundle_name: Option<String>,
-    #[serde(default)]
-    pub icon_rel: Option<String>,
-    #[serde(default)]
-    pub config_schema_rel: Option<String>,
-    #[serde(default)]
-    pub launch: Option<DiskLaunchSpec>,
-    #[serde(default, flatten)]
-    pub extra: Map<String, Value>,
+    owo_ctl::manifest::default_app_bundle_dirs().unwrap_or_default()
 }
 
 /// Authoritative in-memory registry for `service.*` discovery, call routing, cycle checks,
@@ -1058,9 +860,11 @@ impl ServiceRegistry {
     ) -> Result<BTreeMap<String, ComponentInfo>, CtlError> {
         let roots: Vec<ComponentScanRoot> = dirs
             .iter()
-            .map(|dir| ComponentScanRoot::ComponentsDir {
-                owning_root: infer_owning_root_for_component_dir(dir, None),
-                dir: dir.clone(),
+            .map(|dir| {
+                ComponentScanRoot::components_dir(
+                    dir.clone(),
+                    infer_owning_root_for_component_dir(dir, None),
+                )
             })
             .collect();
         let discovered = Self::scan_component_roots(&roots)?;
@@ -1069,75 +873,26 @@ impl ServiceRegistry {
 
     /// Scans priority-ordered component roots (flat `*.json` directories and `.app` bundle
     /// directories for `OwO *.app/Contents/Resources/owo-component.json`), deduplicating by
-    /// `service_id` (first root wins) and validating every manifest fail-closed (`O_NOFOLLOW`,
-    /// same-UID, non-group/world-writable `0o022`, `64 KiB` bound, prefix-relative paths).
+    /// `service_id` (first root wins; same-root duplicates fail closed) and validating every
+    /// manifest fail-closed via `owo_ctl::manifest`.
     pub fn scan_component_roots(
         roots: &[ComponentScanRoot],
     ) -> Result<BTreeMap<String, DiscoveredComponent>, CtlError> {
-        let mut discovered: BTreeMap<String, DiscoveredComponent> = BTreeMap::new();
-        // SAFETY: `geteuid()` is thread-safe and infallible.
-        let expected_uid = unsafe { libc::geteuid() };
-
-        for root in roots {
-            match root {
-                ComponentScanRoot::ComponentsDir { dir, owning_root } => {
-                    let Some(entries) = read_verified_component_dir(dir, expected_uid)? else {
-                        continue;
-                    };
-                    for path in entries {
-                        if path.extension().and_then(|e| e.to_str()) != Some("json") {
-                            continue;
-                        }
-                        let record = load_verified_component_manifest(
-                            &path,
-                            expected_uid,
-                            owning_root,
-                            None,
-                        )?;
-                        let service_id = record.info.service_id.clone();
-                        discovered.entry(service_id).or_insert(record);
-                    }
-                }
-                ComponentScanRoot::AppBundlesDir(apps_dir) => {
-                    let Some(entries) = read_verified_app_bundles_dir(apps_dir, expected_uid)?
-                    else {
-                        continue;
-                    };
-                    for app_path in entries {
-                        let Some(name) = app_path.file_name().and_then(|n| n.to_str()) else {
-                            continue;
-                        };
-                        if !name.starts_with("OwO ") || !name.ends_with(".app") {
-                            continue;
-                        }
-                        verify_bundle_dir_chain(&app_path, expected_uid)?;
-                        let manifest_path = app_path
-                            .join("Contents")
-                            .join("Resources")
-                            .join("owo-component.json");
-                        match fs::symlink_metadata(&manifest_path) {
-                            Ok(_) => {}
-                            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
-                            Err(err) => {
-                                return Err(CtlError::io(
-                                    format!("stat bundle manifest {}", manifest_path.display()),
-                                    err,
-                                ));
-                            }
-                        }
-                        let record = load_verified_component_manifest(
-                            &manifest_path,
-                            expected_uid,
-                            &app_path,
-                            Some(app_path.clone()),
-                        )?;
-                        let service_id = record.info.service_id.clone();
-                        discovered.entry(service_id).or_insert(record);
-                    }
-                }
-            }
+        let manifests = owo_ctl::manifest::scan_component_roots(
+            roots,
+            owo_ctl::manifest::ManifestParseMode::OptionalFields,
+        )?;
+        let mut discovered = BTreeMap::new();
+        for (service_id, manifest) in manifests {
+            let info = manifest.to_component_info()?;
+            discovered.insert(
+                service_id,
+                DiscoveredComponent {
+                    info,
+                    launch: manifest.launch,
+                },
+            );
         }
-
         Ok(discovered)
     }
 
@@ -1172,9 +927,11 @@ impl ServiceRegistry {
     pub fn rescan_components(&mut self, dirs: &[PathBuf]) -> Result<ComponentListResult, CtlError> {
         let roots: Vec<ComponentScanRoot> = dirs
             .iter()
-            .map(|dir| ComponentScanRoot::ComponentsDir {
-                owning_root: infer_owning_root_for_component_dir(dir, None),
-                dir: dir.clone(),
+            .map(|dir| {
+                ComponentScanRoot::components_dir(
+                    dir.clone(),
+                    infer_owning_root_for_component_dir(dir, None),
+                )
             })
             .collect();
         self.rescan_component_roots(&roots)
@@ -1307,454 +1064,6 @@ pub(crate) fn unavailable_service_error(
     .with_retryable(retryable)
     .with_data(data);
     CtlError::Remote(obj)
-}
-
-/// Infers the owning root prefix for a flat `components` directory:
-/// - `<prefix>/share/owo/components` -> `<prefix>`
-/// - `<root>/components` -> `install_prefix` if provided, else `<root>`
-#[must_use]
-pub fn infer_owning_root_for_component_dir(dir: &Path, install_prefix: Option<&Path>) -> PathBuf {
-    let is_share_owo_components = dir.file_name().and_then(|n| n.to_str()) == Some("components")
-        && dir
-            .parent()
-            .and_then(|p| p.file_name())
-            .and_then(|n| n.to_str())
-            == Some("owo")
-        && dir
-            .parent()
-            .and_then(|p| p.parent())
-            .and_then(|p| p.file_name())
-            .and_then(|n| n.to_str())
-            == Some("share");
-    if is_share_owo_components {
-        if let Some(prefix) = dir
-            .parent()
-            .and_then(|p| p.parent())
-            .and_then(|p| p.parent())
-        {
-            return prefix.to_path_buf();
-        }
-    }
-    if let Some(prefix) = install_prefix {
-        return prefix.to_path_buf();
-    }
-    dir.parent().unwrap_or(dir).to_path_buf()
-}
-
-fn read_verified_component_dir(
-    dir: &Path,
-    expected_uid: u32,
-) -> Result<Option<Vec<PathBuf>>, CtlError> {
-    let dir_meta = match fs::symlink_metadata(dir) {
-        Ok(meta) => meta,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(err) => {
-            return Err(CtlError::io(
-                format!("stat component dir {}", dir.display()),
-                err,
-            ));
-        }
-    };
-    if dir_meta.file_type().is_symlink() {
-        return Err(CtlError::SymlinkRefused(dir.to_path_buf()));
-    }
-    if !dir_meta.is_dir() {
-        return Err(CtlError::InvalidParams(format!(
-            "component directory '{}' is not a directory",
-            dir.display()
-        )));
-    }
-    if dir_meta.uid() != expected_uid || (dir_meta.mode() & 0o022) != 0 {
-        return Err(CtlError::InsecurePermissions {
-            path: dir.to_path_buf(),
-            mode: dir_meta.mode() & 0o7777,
-            uid: dir_meta.uid(),
-            expected_uid,
-            reason: "component directory must be same-UID and not group/world writable".into(),
-        });
-    }
-
-    let entries = fs::read_dir(dir)
-        .map_err(|err| CtlError::io(format!("read_dir {}", dir.display()), err))?;
-    let mut paths = Vec::new();
-    for entry_res in entries {
-        let entry = entry_res
-            .map_err(|err| CtlError::io(format!("read_dir entry {}", dir.display()), err))?;
-        paths.push(entry.path());
-    }
-    paths.sort();
-    Ok(Some(paths))
-}
-
-fn read_verified_app_bundles_dir(
-    dir: &Path,
-    expected_uid: u32,
-) -> Result<Option<Vec<PathBuf>>, CtlError> {
-    let dir_meta = match fs::symlink_metadata(dir) {
-        Ok(meta) => meta,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(err) => {
-            return Err(CtlError::io(
-                format!("stat app bundles dir {}", dir.display()),
-                err,
-            ));
-        }
-    };
-    if dir_meta.file_type().is_symlink() {
-        return Err(CtlError::SymlinkRefused(dir.to_path_buf()));
-    }
-    if !dir_meta.is_dir() {
-        return Err(CtlError::InvalidParams(format!(
-            "app bundles path '{}' is not a directory",
-            dir.display()
-        )));
-    }
-    // System `/Applications` on macOS is `root:admin 0775`; enforce non-world-writable there,
-    // and strict same-UID + non-0o022 on all user/test app directories.
-    let is_system_apps = dir == Path::new("/Applications");
-    let insecure = if is_system_apps {
-        (dir_meta.mode() & 0o002) != 0
-    } else {
-        dir_meta.uid() != expected_uid || (dir_meta.mode() & 0o022) != 0
-    };
-    if insecure {
-        return Err(CtlError::InsecurePermissions {
-            path: dir.to_path_buf(),
-            mode: dir_meta.mode() & 0o7777,
-            uid: dir_meta.uid(),
-            expected_uid,
-            reason: "app bundles directory must not be insecurely writable or foreign-owned".into(),
-        });
-    }
-
-    let entries = fs::read_dir(dir)
-        .map_err(|err| CtlError::io(format!("read_dir {}", dir.display()), err))?;
-    let mut paths = Vec::new();
-    for entry_res in entries {
-        let entry = entry_res
-            .map_err(|err| CtlError::io(format!("read_dir entry {}", dir.display()), err))?;
-        paths.push(entry.path());
-    }
-    paths.sort();
-    Ok(Some(paths))
-}
-
-pub(crate) fn is_system_applications_bundle(app_path: &Path) -> bool {
-    app_path.parent() == Some(Path::new("/Applications")) && app_path.file_name().is_some()
-}
-
-pub(crate) const fn is_trusted_bundle_owner_and_mode(
-    uid: u32,
-    mode: u32,
-    expected_uid: u32,
-    allow_root_owner: bool,
-) -> bool {
-    let owner_ok = uid == expected_uid || (allow_root_owner && uid == 0);
-    owner_ok && (mode & 0o022) == 0
-}
-
-fn verify_bundle_dir_chain(app_path: &Path, expected_uid: u32) -> Result<(), CtlError> {
-    let allow_root_owner = is_system_applications_bundle(app_path);
-    let contents = app_path.join("Contents");
-    let resources = contents.join("Resources");
-    for dir in [app_path, contents.as_path(), resources.as_path()] {
-        let meta = match fs::symlink_metadata(dir) {
-            Ok(meta) => meta,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
-            Err(err) => {
-                return Err(CtlError::io(
-                    format!("stat bundle dir {}", dir.display()),
-                    err,
-                ));
-            }
-        };
-        if meta.file_type().is_symlink() {
-            return Err(CtlError::SymlinkRefused(dir.to_path_buf()));
-        }
-        if !meta.is_dir() {
-            return Err(CtlError::InvalidParams(format!(
-                "bundle path '{}' is not a directory",
-                dir.display()
-            )));
-        }
-        if !is_trusted_bundle_owner_and_mode(
-            meta.uid(),
-            meta.mode(),
-            expected_uid,
-            allow_root_owner,
-        ) {
-            return Err(CtlError::InsecurePermissions {
-                path: dir.to_path_buf(),
-                mode: meta.mode() & 0o7777,
-                uid: meta.uid(),
-                expected_uid,
-                reason: if allow_root_owner {
-                    "system /Applications bundle directory must be same-UID or root-owned and not group/world writable"
-                } else {
-                    "app bundle directory must be same-UID and not group/world writable"
-                }
-                .into(),
-            });
-        }
-    }
-    Ok(())
-}
-
-fn load_verified_component_manifest(
-    path: &Path,
-    expected_uid: u32,
-    owning_root: &Path,
-    app_bundle_path: Option<PathBuf>,
-) -> Result<DiscoveredComponent, CtlError> {
-    let file = fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(path)
-        .map_err(|err| {
-            if err.raw_os_error() == Some(libc::ELOOP) {
-                CtlError::SymlinkRefused(path.to_path_buf())
-            } else {
-                CtlError::io(format!("open component manifest {}", path.display()), err)
-            }
-        })?;
-
-    let meta = file
-        .metadata()
-        .map_err(|err| CtlError::io(format!("fstat component manifest {}", path.display()), err))?;
-    if !meta.file_type().is_file() {
-        return Err(CtlError::InvalidParams(format!(
-            "component manifest '{}' must be a regular file",
-            path.display()
-        )));
-    }
-    let allow_root_owner = app_bundle_path
-        .as_deref()
-        .is_some_and(is_system_applications_bundle);
-    if !is_trusted_bundle_owner_and_mode(meta.uid(), meta.mode(), expected_uid, allow_root_owner) {
-        return Err(CtlError::InsecurePermissions {
-            path: path.to_path_buf(),
-            mode: meta.mode() & 0o7777,
-            uid: meta.uid(),
-            expected_uid,
-            reason: if allow_root_owner {
-                "system /Applications bundle manifest must be same-UID or root-owned and not group/world writable"
-            } else {
-                "component manifest must be same-UID and not group/world writable"
-            }
-            .into(),
-        });
-    }
-    if meta.len() > MAX_COMPONENT_MANIFEST_BYTES {
-        return Err(CtlError::InvalidParams(format!(
-            "component manifest '{}' exceeds {MAX_COMPONENT_MANIFEST_BYTES} bytes",
-            path.display()
-        )));
-    }
-
-    // Read directly from the already-opened `O_NOFOLLOW` descriptor with a hard byte bound
-    // so swapping `path` after `fstat` cannot bypass symlink, permission, or size checks.
-    let mut raw = String::new();
-    file.take(MAX_COMPONENT_MANIFEST_BYTES.saturating_add(1))
-        .read_to_string(&mut raw)
-        .map_err(|err| CtlError::io(format!("read component manifest {}", path.display()), err))?;
-    if (raw.len() as u64) > MAX_COMPONENT_MANIFEST_BYTES {
-        return Err(CtlError::InvalidParams(format!(
-            "component manifest '{}' exceeds {MAX_COMPONENT_MANIFEST_BYTES} bytes",
-            path.display()
-        )));
-    }
-
-    let parsed: DiskComponentManifest = serde_json::from_str(&raw).map_err(|err| {
-        CtlError::InvalidParams(format!(
-            "invalid component manifest '{}': {err}",
-            path.display()
-        ))
-    })?;
-
-    if parsed.extra.contains_key("direct_socket_path") || parsed.extra.contains_key("unix_path") {
-        return Err(CtlError::InvalidParams(format!(
-            "component manifest '{}' forbids legacy direct_socket_path/unix_path fields",
-            path.display()
-        )));
-    }
-
-    if !is_valid_service_id(&parsed.service_id) {
-        return Err(CtlError::InvalidParams(format!(
-            "invalid component manifest service_id '{}'",
-            parsed.service_id
-        )));
-    }
-    for rel in [
-        parsed.executable_rel.as_deref(),
-        parsed.icon_rel.as_deref(),
-        parsed.config_schema_rel.as_deref(),
-    ]
-    .into_iter()
-    .flatten()
-    {
-        validate_relative_manifest_path(rel)?;
-    }
-    if let Some(ref bundle) = parsed.bundle_name {
-        validate_bundle_name(bundle)?;
-    }
-
-    let launch_spec = match parsed.launch {
-        Some(launch) => {
-            if let Some(ref rel) = launch.bin_rel {
-                validate_relative_manifest_path(rel)?;
-            }
-            if let Some(ref rel) = launch.executable_rel {
-                validate_relative_manifest_path(rel)?;
-            }
-            if let Some(ref label) = launch.label {
-                validate_launch_label(label)?;
-            }
-            let bundle_name = launch.bundle_name.or(parsed.bundle_name);
-            if let Some(ref bundle) = bundle_name {
-                validate_bundle_name(bundle)?;
-            }
-            if launch.args.len() > MAX_LAUNCH_ARGS {
-                return Err(CtlError::InvalidParams(format!(
-                    "component manifest '{}' exceeds {MAX_LAUNCH_ARGS} launch.args entries",
-                    path.display()
-                )));
-            }
-            for arg in &launch.args {
-                validate_launch_arg(arg)?;
-            }
-            if launch.env.len() > MAX_LAUNCH_ENV_ENTRIES {
-                return Err(CtlError::InvalidParams(format!(
-                    "component manifest '{}' exceeds {MAX_LAUNCH_ENV_ENTRIES} launch.env entries",
-                    path.display()
-                )));
-            }
-            for (k, v) in &launch.env {
-                validate_launch_env_entry(k, v)?;
-            }
-            Some(ComponentLaunchSpec {
-                label: launch.label,
-                bin_rel: launch.bin_rel,
-                executable_rel: launch.executable_rel.or(parsed.executable_rel),
-                bundle_name,
-                args: launch.args,
-                env: launch.env,
-                keep_alive: launch.keep_alive.is_enabled(),
-                run_at_load: launch.run_at_load,
-                on_demand: launch.on_demand,
-                owning_root: owning_root.to_path_buf(),
-                app_bundle_path,
-            })
-        }
-        None => None,
-    };
-
-    let display_name = parsed
-        .display_name
-        .or(parsed.name)
-        .unwrap_or_else(|| parsed.service_id.clone());
-    let manifest_rel = path.file_name().and_then(|n| n.to_str()).map(str::to_owned);
-    let cold_start_supported = launch_spec
-        .as_ref()
-        .is_some_and(ComponentLaunchSpec::is_launchable);
-
-    let info = ComponentInfo {
-        service_id: parsed.service_id,
-        display_name,
-        state: ComponentState::Stopped,
-        version: parsed.version,
-        pid: None,
-        cold_start_supported,
-        manifest_path: manifest_rel,
-    };
-    info.validate()?;
-    Ok(DiscoveredComponent {
-        info,
-        launch: launch_spec,
-    })
-}
-
-fn validate_launch_label(label: &str) -> Result<(), CtlError> {
-    let bytes = label.as_bytes();
-    if bytes.len() < 2
-        || bytes.len() > 64
-        || !(bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit())
-        || label.contains("..")
-        || !bytes
-            .iter()
-            .all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'-'))
-    {
-        return Err(CtlError::InvalidParams(format!(
-            "invalid component launch.label '{label}'"
-        )));
-    }
-    Ok(())
-}
-
-fn validate_bundle_name(bundle: &str) -> Result<(), CtlError> {
-    if bundle.len() < 5
-        || bundle.len() > 68
-        || !bundle.ends_with(".app")
-        || bundle.contains('/')
-        || bundle.contains('\\')
-        || bundle.contains("..")
-        || bundle.contains('\0')
-    {
-        return Err(CtlError::InvalidParams(format!(
-            "invalid component bundle_name '{bundle}'"
-        )));
-    }
-    Ok(())
-}
-
-fn validate_launch_arg(arg: &str) -> Result<(), CtlError> {
-    if arg.is_empty()
-        || arg.len() > MAX_LAUNCH_STRING_BYTES
-        || arg.contains('\0')
-        || arg == ".."
-        || arg.contains("../")
-        || arg.contains("/..")
-    {
-        return Err(CtlError::InvalidParams(format!(
-            "invalid component launch.args entry '{arg}'"
-        )));
-    }
-    Ok(())
-}
-
-fn validate_launch_env_entry(key: &str, value: &str) -> Result<(), CtlError> {
-    let kb = key.as_bytes();
-    if kb.is_empty()
-        || kb.len() > 64
-        || !(kb[0].is_ascii_alphabetic() || kb[0] == b'_')
-        || !kb.iter().all(|&b| b.is_ascii_alphanumeric() || b == b'_')
-    {
-        return Err(CtlError::InvalidParams(format!(
-            "invalid component launch.env key '{key}'"
-        )));
-    }
-    if value.len() > MAX_LAUNCH_STRING_BYTES || value.contains('\0') {
-        return Err(CtlError::InvalidParams(format!(
-            "invalid component launch.env value for '{key}'"
-        )));
-    }
-    Ok(())
-}
-
-fn validate_relative_manifest_path(rel: &str) -> Result<(), CtlError> {
-    if rel.is_empty() || rel.starts_with('/') || rel.contains('\0') {
-        return Err(CtlError::InvalidParams(format!(
-            "manifest path '{rel}' must be prefix-relative"
-        )));
-    }
-    let path = Path::new(rel);
-    for comp in path.components() {
-        if matches!(comp, Component::ParentDir | Component::RootDir) {
-            return Err(CtlError::InvalidParams(format!(
-                "manifest path '{rel}' must not contain parent or root segments"
-            )));
-        }
-    }
-    Ok(())
 }
 
 /// Real macOS `kqueue` `EVFILT_PROC` (`NOTE_EXIT`) process exit watcher (`CHARTER.md` §3, §10.5).
@@ -1941,130 +1250,5 @@ impl ProcExitWatcher {
             let _ = timeout;
             Ok(Vec::new())
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::os::unix::fs::{symlink, PermissionsExt};
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
-
-    struct ScopedTempDir(PathBuf);
-
-    impl ScopedTempDir {
-        fn new(tag: &str) -> Result<Self, io::Error> {
-            let n = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-            let dir = std::env::temp_dir().join(format!(
-                "owod-registry-test-{tag}-{}-{n}",
-                std::process::id()
-            ));
-            fs::create_dir_all(&dir)?;
-            Ok(Self(dir))
-        }
-    }
-
-    impl Drop for ScopedTempDir {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
-
-    #[test]
-    fn system_applications_bundle_predicate_matches_only_direct_system_children() {
-        assert!(is_system_applications_bundle(Path::new(
-            "/Applications/OwO Mux.app"
-        )));
-        assert!(!is_system_applications_bundle(Path::new(
-            "/home/dev/Applications/OwO Mux.app"
-        )));
-        assert!(!is_system_applications_bundle(Path::new(
-            "/tmp/Applications/OwO Mux.app"
-        )));
-        assert!(!is_system_applications_bundle(Path::new(
-            "/Applications/Nested/OwO Mux.app"
-        )));
-        assert!(!is_system_applications_bundle(Path::new(
-            "/Applications/.."
-        )));
-        assert!(!is_system_applications_bundle(Path::new("OwO Mux.app")));
-    }
-
-    #[test]
-    fn trusted_bundle_owner_and_mode_enforces_root_only_under_system_applications() {
-        let user_uid = 501;
-
-        // System /Applications allows root-owned 0755/0644 and same-UID 0755/0644.
-        assert!(is_trusted_bundle_owner_and_mode(0, 0o755, user_uid, true));
-        assert!(is_trusted_bundle_owner_and_mode(0, 0o644, user_uid, true));
-        assert!(is_trusted_bundle_owner_and_mode(
-            user_uid, 0o755, user_uid, true
-        ));
-
-        // Group/world writable modes are always rejected even for root under /Applications.
-        assert!(!is_trusted_bundle_owner_and_mode(0, 0o775, user_uid, true));
-        assert!(!is_trusted_bundle_owner_and_mode(0, 0o757, user_uid, true));
-        assert!(!is_trusted_bundle_owner_and_mode(0, 0o664, user_uid, true));
-        assert!(!is_trusted_bundle_owner_and_mode(
-            user_uid, 0o775, user_uid, true
-        ));
-
-        // Non-root foreign UID is rejected even under /Applications.
-        assert!(!is_trusted_bundle_owner_and_mode(
-            999, 0o755, user_uid, true
-        ));
-
-        // ~/Applications and $OWO_HOME disallow root ownership when running as non-root user.
-        assert!(!is_trusted_bundle_owner_and_mode(0, 0o755, user_uid, false));
-        assert!(!is_trusted_bundle_owner_and_mode(0, 0o644, user_uid, false));
-        assert!(is_trusted_bundle_owner_and_mode(
-            user_uid, 0o755, user_uid, false
-        ));
-    }
-
-    #[test]
-    fn verify_bundle_dir_chain_rejects_group_writable_symlinks_and_foreign_uid(
-    ) -> Result<(), Box<dyn std::error::Error>> {
-        let tmp = ScopedTempDir::new("bundle-chain")?;
-        let app = tmp.0.join("OwO Mux.app");
-        let contents = app.join("Contents");
-        let resources = contents.join("Resources");
-        fs::create_dir_all(&resources)?;
-        for dir in [&app, &contents, &resources] {
-            fs::set_permissions(dir, fs::Permissions::from_mode(0o755))?;
-        }
-        // SAFETY: `geteuid()` is thread-safe and infallible.
-        let uid = unsafe { libc::geteuid() };
-
-        assert!(verify_bundle_dir_chain(&app, uid).is_ok());
-
-        // Foreign UID must be rejected on non-/Applications bundles.
-        let foreign_uid = uid.wrapping_add(1);
-        assert!(matches!(
-            verify_bundle_dir_chain(&app, foreign_uid),
-            Err(CtlError::InsecurePermissions { .. })
-        ));
-
-        // Group-writable 0775 directory must be rejected.
-        fs::set_permissions(&resources, fs::Permissions::from_mode(0o775))?;
-        assert!(matches!(
-            verify_bundle_dir_chain(&app, uid),
-            Err(CtlError::InsecurePermissions { .. })
-        ));
-        fs::set_permissions(&resources, fs::Permissions::from_mode(0o755))?;
-
-        // Symlinked Contents/Resources must be rejected.
-        let real_res = tmp.0.join("real-res");
-        fs::create_dir_all(&real_res)?;
-        fs::remove_dir(&resources)?;
-        symlink(&real_res, &resources)?;
-        assert!(matches!(
-            verify_bundle_dir_chain(&app, uid),
-            Err(CtlError::SymlinkRefused(_))
-        ));
-
-        Ok(())
     }
 }

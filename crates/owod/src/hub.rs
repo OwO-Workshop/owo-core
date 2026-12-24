@@ -296,7 +296,20 @@ impl SystemComponentLauncher {
         if spec.app_bundle_path.is_some() || spec.bundle_name.is_some() {
             check_launchctl_env(launchctl_env)?;
         }
-        if let Some(bundle_path) = spec.resolved_bundle_path() {
+        let app_bundle_dirs =
+            owo_ctl::manifest::default_app_bundle_dirs().map_err(|err| LaunchFailure {
+                message: format!("invalid OWO_APP_BUNDLE_DIRS: {err}"),
+                stderr_tail: None,
+                recovery_cmd: "owo doctor".to_owned(),
+            })?;
+        if let Some(bundle_path) =
+            spec.resolved_bundle_path_with(&app_bundle_dirs)
+                .map_err(|err| LaunchFailure {
+                    message: format!("failed to resolve app bundle for '{service_id}': {err}"),
+                    stderr_tail: None,
+                    recovery_cmd: "owo doctor".to_owned(),
+                })?
+        {
             verify_launch_bundle(&bundle_path).map_err(|msg| LaunchFailure {
                 message: msg,
                 stderr_tail: None,
@@ -351,7 +364,7 @@ impl SystemComponentLauncher {
                     });
                 }
                 Ok(res) => {
-                    if let Some(bin_path) = spec.resolved_executable() {
+                    if let Ok(Some(bin_path)) = spec.resolved_executable_with(&app_bundle_dirs) {
                         if verify_launch_binary(&bin_path).is_ok() {
                             return self.spawn_direct(service_id, &bin_path, spec, socket_path);
                         }
@@ -368,7 +381,7 @@ impl SystemComponentLauncher {
                     });
                 }
                 Err(err) => {
-                    if let Some(bin_path) = spec.resolved_executable() {
+                    if let Ok(Some(bin_path)) = spec.resolved_executable_with(&app_bundle_dirs) {
                         if verify_launch_binary(&bin_path).is_ok() {
                             return self.spawn_direct(service_id, &bin_path, spec, socket_path);
                         }
@@ -386,7 +399,14 @@ impl SystemComponentLauncher {
             }
         }
 
-        if let Some(bin_path) = spec.resolved_executable() {
+        if let Some(bin_path) =
+            spec.resolved_executable_with(&app_bundle_dirs)
+                .map_err(|err| LaunchFailure {
+                    message: format!("failed to resolve executable for '{service_id}': {err}"),
+                    stderr_tail: None,
+                    recovery_cmd: "owo doctor".to_owned(),
+                })?
+        {
             return self.spawn_direct(service_id, &bin_path, spec, socket_path);
         }
 
@@ -503,24 +523,24 @@ fn tail_utf8(bytes: &[u8]) -> Option<String> {
 }
 
 fn verify_launch_binary(path: &Path) -> Result<(), String> {
-    let meta = fs::symlink_metadata(path)
-        .map_err(|err| format!("stat component binary '{}': {err}", path.display()))?;
-    if meta.file_type().is_symlink() {
-        return Err(format!(
-            "refusing symlinked component binary '{}'",
-            path.display()
-        ));
-    }
-    if !meta.file_type().is_file() {
-        return Err(format!(
-            "component binary '{}' is not a regular file",
-            path.display()
-        ));
-    }
+    let file = owo_ctl::manifest::open_regular_nofollow(path)
+        .map_err(|err| format!("component binary '{}': {err}", path.display()))?;
+    let meta = file
+        .metadata()
+        .map_err(|err| format!("fstat component binary '{}': {err}", path.display()))?;
     // SAFETY: `geteuid()` is thread-safe and infallible.
     let expected_uid = unsafe { libc::geteuid() };
     let mode = meta.mode() & 0o7777;
-    if meta.uid() != expected_uid || (mode & 0o022) != 0 {
+    let allow_root = path
+        .strip_prefix(Path::new("/Applications"))
+        .ok()
+        .and_then(|rel| rel.components().next())
+        .and_then(|comp| match comp {
+            std::path::Component::Normal(name) => Some(Path::new("/Applications").join(name)),
+            _ => None,
+        })
+        .is_some_and(|bundle| is_system_owo_app_bundle(&bundle));
+    if !is_trusted_bundle_owner_and_mode(meta.uid(), mode, expected_uid, allow_root) {
         return Err(format!(
             "component binary '{}' has insecure uid/mode (uid={}, mode={mode:04o})",
             path.display(),
@@ -710,13 +730,10 @@ impl HubConfig {
                 .saturating_add(self.app_bundle_dirs.len()),
         );
         for dir in &self.component_dirs {
-            roots.push(ComponentScanRoot::ComponentsDir {
-                owning_root: infer_owning_root_for_component_dir(
-                    dir,
-                    self.install_prefix.as_deref(),
-                ),
-                dir: dir.clone(),
-            });
+            roots.push(ComponentScanRoot::components_dir(
+                dir.clone(),
+                infer_owning_root_for_component_dir(dir, self.install_prefix.as_deref()),
+            ));
         }
         for app_dir in &self.app_bundle_dirs {
             roots.push(ComponentScanRoot::AppBundlesDir(app_dir.clone()));
@@ -7000,9 +7017,11 @@ mod tests {
             bundle_name: None,
             args: Vec::new(),
             env: BTreeMap::new(),
-            keep_alive: true,
+            keep_alive: crate::registry::KeepAlivePolicy::Bool(true),
             run_at_load: false,
             on_demand: true,
+            process_type: crate::registry::ProcessType::default(),
+            associated_bundle_identifiers: Vec::new(),
             owning_root: PathBuf::from("/tmp"),
             app_bundle_path: None,
         };
@@ -7057,9 +7076,11 @@ mod tests {
             bundle_name: Some("OwO Fake.app".to_owned()),
             args: Vec::new(),
             env: BTreeMap::new(),
-            keep_alive: false,
+            keep_alive: crate::registry::KeepAlivePolicy::Bool(false),
             run_at_load: false,
             on_demand: true,
+            process_type: crate::registry::ProcessType::default(),
+            associated_bundle_identifiers: Vec::new(),
             owning_root: fake_bundle.clone(),
             app_bundle_path: Some(fake_bundle.clone()),
         };
@@ -7094,9 +7115,11 @@ mod tests {
             bundle_name: Some("OwO Buddy.app".to_owned()),
             args: Vec::new(),
             env: BTreeMap::new(),
-            keep_alive: false,
+            keep_alive: crate::registry::KeepAlivePolicy::Bool(false),
             run_at_load: false,
             on_demand: true,
+            process_type: crate::registry::ProcessType::default(),
+            associated_bundle_identifiers: Vec::new(),
             owning_root: PathBuf::from("/tmp"),
             app_bundle_path: None,
         };

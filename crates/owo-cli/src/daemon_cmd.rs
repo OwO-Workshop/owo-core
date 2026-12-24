@@ -1243,7 +1243,7 @@ pub fn resolve_canonical_owo_bin(owo_home: &Path) -> PathBuf {
 }
 
 fn is_trusted_helper_entry(allow_root: bool, expected_uid: u32, uid: u32, mode: u32) -> bool {
-    (mode & 0o022) == 0 && (uid == expected_uid || (allow_root && uid == 0))
+    owo_ctl::manifest::is_trusted_bundle_owner_and_mode(uid, mode, expected_uid, allow_root)
 }
 
 fn apply_updater_env_overrides(
@@ -2371,26 +2371,8 @@ fn is_launchd_not_loaded(out: &CommandOutput) -> bool {
 /// Validates a LaunchAgent label matching `owo-component.schema.json` (`^[a-z0-9][a-z0-9.-]{1,63}$`,
 /// no `..`).
 fn validate_label(label: &str) -> Result<(), RpcError> {
-    let bytes = label.as_bytes();
-    if bytes.len() < 2 || bytes.len() > 64 {
-        return Err(RpcError::InvalidArgument(format!(
-            "invalid LaunchAgent label '{label}'"
-        )));
-    }
-    if !(bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit()) || label.contains("..") {
-        return Err(RpcError::InvalidArgument(format!(
-            "invalid LaunchAgent label '{label}'"
-        )));
-    }
-    if !bytes
-        .iter()
-        .all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'-'))
-    {
-        return Err(RpcError::InvalidArgument(format!(
-            "LaunchAgent label '{label}' contains disallowed characters"
-        )));
-    }
-    Ok(())
+    owo_ctl::manifest::validate_launch_label(label)
+        .map_err(|err| RpcError::InvalidArgument(err.to_string()))
 }
 
 fn xml_escape(input: &str) -> String {

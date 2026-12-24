@@ -2535,3 +2535,144 @@ fn updater_check_plist_repairs_legacy_current_owo_and_stamps_associated_bundle_i
 
     Ok(())
 }
+
+/// `#525`: When a flat manifest in `$OWO_HOME/global/components/owo-print.json` shadows an
+/// installed `OwO Print.app` bundle, `kind: "command"` doctor probes must resolve
+/// `Contents/MacOS/owo-printd` via `bundle_name` across `app_bundle_dirs` fail-closed
+/// (`O_NOFOLLOW`, non-symlink chain, UID/mode `0o022`) instead of failing with `ENOENT`.
+#[test]
+fn doctor_command_probe_resolves_shadowed_owo_print_app_bundle_fail_closed() -> TestResult {
+    let tmp = ScopedDir::new("shadowed-print-cmd")?;
+    let owo_home = tmp.path().join("owo-home");
+    setup_owo_home(&owo_home)?;
+    let prefix = tmp.path().join("prefix");
+    fs::create_dir_all(&prefix)?;
+    fs::set_permissions(&prefix, fs::Permissions::from_mode(0o700))?;
+
+    let apps_dir = tmp.path().join("Applications");
+    let print_app = apps_dir.join("OwO Print.app");
+    let macos_dir = print_app.join("Contents/MacOS");
+    let resources_dir = print_app.join("Contents/Resources");
+    fs::create_dir_all(&macos_dir)?;
+    fs::create_dir_all(&resources_dir)?;
+    for dir in [
+        &apps_dir,
+        &print_app,
+        &print_app.join("Contents"),
+        &macos_dir,
+        &resources_dir,
+    ] {
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o755))?;
+    }
+
+    let printd_bin = macos_dir.join("owo-printd");
+    write_exec_script(
+        &printd_bin,
+        "#!/bin/sh\nif [ \"$1\" = \"doctor\" ]; then\n  echo \"print-doctor-ok\"\n  exit 0\nfi\nexit 2\n",
+    )?;
+
+    let print_manifest_json = json!({
+        "schema_version": 2,
+        "service_id": "print",
+        "version": "2.0.0",
+        "bundle_name": "OwO Print.app",
+        "executable_rel": "Contents/MacOS/owo-printd",
+        "launch": {
+            "bin_rel": "Contents/MacOS/owo-printd",
+            "bundle_name": "OwO Print.app",
+            "on_demand": true
+        },
+        "doctor": {
+            "bin_rel": "Contents/MacOS/owo-printd",
+            "args": ["doctor"],
+            "supports_fix": false,
+            "checks": [
+                {
+                    "id": "print-bin",
+                    "kind": "path_exists",
+                    "target_rel": "Contents/MacOS/owo-printd"
+                },
+                {
+                    "id": "print-doctor-command",
+                    "kind": "command",
+                    "fix_hint": "Reinstall OwO Print.app"
+                }
+            ]
+        }
+    });
+
+    // Install both the bundle manifest and the shadowing flat `$OWO_HOME/global/components/owo-print.json`.
+    write_json_0600(
+        &resources_dir.join("owo-component.json"),
+        &print_manifest_json,
+    )?;
+    write_json_0600(
+        &owo_home.join("global/components/owo-print.json"),
+        &print_manifest_json,
+    )?;
+
+    let roots = ManifestDiscoveryRoots {
+        install_prefix: Some(prefix.clone()),
+        owo_home: owo_home.clone(),
+        app_bundle_dirs: vec![apps_dir.clone()],
+        legacy_toml_path: None,
+    };
+    let sock = owo_home.join("global/run/owod.sock");
+
+    // 1. Happy path: flat-shadowed `component.print.probe.print-doctor-command` resolves
+    //    `<apps>/OwO Print.app/Contents/MacOS/owo-printd` and runs cleanly.
+    let rep_ok = run_doctor_with_roots(&roots, &sock, false, false)?;
+    let cmd_check = find_check(&rep_ok.checks, "component.print.probe.print-doctor-command")
+        .ok_or("missing component.print.probe.print-doctor-command")?;
+    assert_eq!(
+        cmd_check.status, "ok",
+        "expected shadowed OwO Print.app command probe to pass, got: {cmd_check:?}"
+    );
+    assert_eq!(
+        cmd_check.target.as_deref(),
+        Some(printd_bin.to_string_lossy().as_ref())
+    );
+    assert!(
+        cmd_check.message.contains("print-doctor-ok"),
+        "expected stdout from owo-printd doctor, got: {:?}",
+        cmd_check.message
+    );
+
+    // 2. Fail-closed on group-writable binary (0o775).
+    fs::set_permissions(&printd_bin, fs::Permissions::from_mode(0o775))?;
+    let rep_mode = run_doctor_with_roots(&roots, &sock, false, false)?;
+    let mode_check = find_check(&rep_mode.checks, "component.print.probe.print-doctor-command")
+        .ok_or("missing print-doctor-command on 0775 binary")?;
+    assert_eq!(
+        mode_check.status, "failed",
+        "0o775 binary must fail closed: {mode_check:?}"
+    );
+    fs::set_permissions(&printd_bin, fs::Permissions::from_mode(0o755))?;
+
+    // 3. Fail-closed on group-writable bundle directory (0o775 on Contents/MacOS).
+    fs::set_permissions(&macos_dir, fs::Permissions::from_mode(0o775))?;
+    let rep_dir_mode = run_doctor_with_roots(&roots, &sock, false, false)?;
+    let dir_mode_check =
+        find_check(&rep_dir_mode.checks, "component.print.probe.print-doctor-command")
+            .ok_or("missing print-doctor-command on 0775 MacOS dir")?;
+    assert_eq!(
+        dir_mode_check.status, "failed",
+        "0o775 bundle MacOS dir must fail closed: {dir_mode_check:?}"
+    );
+    fs::set_permissions(&macos_dir, fs::Permissions::from_mode(0o755))?;
+
+    // 4. Fail-closed on symlinked binary (O_NOFOLLOW).
+    let decoy_bin = tmp.path().join("decoy-printd");
+    write_exec_script(&decoy_bin, "#!/bin/sh\necho decoy\nexit 0\n")?;
+    fs::remove_file(&printd_bin)?;
+    symlink(&decoy_bin, &printd_bin)?;
+    let rep_sym = run_doctor_with_roots(&roots, &sock, false, false)?;
+    let sym_check = find_check(&rep_sym.checks, "component.print.probe.print-doctor-command")
+        .ok_or("missing print-doctor-command on symlink binary")?;
+    assert_eq!(
+        sym_check.status, "failed",
+        "symlinked binary must fail closed (O_NOFOLLOW): {sym_check:?}"
+    );
+
+    Ok(())
+}
