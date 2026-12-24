@@ -19,8 +19,8 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::io::Cursor;
 use std::os::unix::fs::DirBuilderExt;
-use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -100,8 +100,33 @@ enum Entry {
     Mcp,
 }
 
-fn until(mut ready: impl FnMut() -> Result<bool>) -> Result {
-    let deadline = Instant::now() + LIMIT;
+static PARITY_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Isolated `0o700` temp directory with unique monotonic suffix and unconditional `Drop` cleanup.
+struct TempDirGuard(PathBuf);
+
+impl TempDirGuard {
+    fn new(prefix: &str) -> Result<Self> {
+        let seq = PARITY_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!("{prefix}-{}-{seq}", std::process::id()));
+        let _ = fs::remove_dir_all(&path);
+        fs::DirBuilder::new().mode(0o700).create(&path)?;
+        Ok(Self(path))
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn until_with(limit: Duration, mut ready: impl FnMut() -> Result<bool>) -> Result {
+    let deadline = Instant::now() + limit;
     while !ready()? {
         if Instant::now() >= deadline {
             return Err("timed out waiting for Control".into());
@@ -109,6 +134,10 @@ fn until(mut ready: impl FnMut() -> Result<bool>) -> Result {
         thread::sleep(Duration::from_millis(5));
     }
     Ok(())
+}
+
+fn until(ready: impl FnMut() -> Result<bool>) -> Result {
+    until_with(LIMIT, ready)
 }
 
 fn invoke(entry: Entry, socket: &Path, attempts: &AtomicUsize) -> Result<Option<Value>> {

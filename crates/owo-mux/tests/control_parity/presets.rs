@@ -660,6 +660,14 @@ fn exercise_agent(entry: Entry, root: &Path) -> Result<Value> {
             );
             rt.inject(&batch(vec![click("session_picker_agent_pi")]))?;
         } else {
+            let unknown = frontend(
+                "session_create",
+                json!({"title": "Missing", "preset_id": "nonexistent-preset", "cwd": root}),
+            )?;
+            assert!(
+                unknown.as_str().is_some_and(|s| s.to_lowercase().contains("preset")),
+                "unknown preset_id must fail closed: {unknown}"
+            );
             let created = frontend(
                 "session_create",
                 json!({"session_id": "pi-t5", "title": "Pi", "preset_id": "pi", "cwd": root}),

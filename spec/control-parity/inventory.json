@@ -284,9 +284,9 @@
     },
     {
       "product": "macros",
-      "human": "Pause, reset to the Wooting preset and physical input",
+      "human": "Pause, reset to the Wooting preset, relaunch and physical input",
       "status": "blocked",
-      "reason": "Pause, reset and trigger replays use inert input. Physical key assignments and delivery to the focused application remain unverified."
+      "reason": "Pause, reset and trigger replays use inert input. Physical key assignments, delivery to the focused application, and live macOS app relaunch (macros.relaunch) remain unverified."
     },
     {
       "product": "harness",
