@@ -66,7 +66,7 @@ const POLL_TIMEOUT_INFINITE_MS: i32 = -1;
 /// Known first-party OwO Line v2 core service IDs (in addition to `owo`, `owod`, `owo-*`).
 pub const FIRST_PARTY_SERVICE_IDS: &[&str] = &[
     "auth", "authd", "buddy", "config", "control", "frame", "harness", "hw", "log", "macros",
-    "mux", "print", "ptyd", "session", "speak", "state", "stats", "updater",
+    "mux", "osrs", "print", "ptyd", "session", "speak", "state", "stats", "updater",
 ];
 
 /// Returns `true` when `service_id` belongs to a known first-party OwO Line v2 service.
@@ -2074,5 +2074,12 @@ mod tests {
             ..spec
         };
         assert!(McpToolAnnotations::from_command_spec(&physical_spec).destructive_hint);
+    }
+
+    #[test]
+    fn osrs_is_trusted_first_party_service_id() {
+        assert!(FIRST_PARTY_SERVICE_IDS.contains(&"osrs"));
+        assert!(is_first_party_service_id("osrs"));
+        assert!(!is_first_party_service_id("third-party-bot"));
     }
 }

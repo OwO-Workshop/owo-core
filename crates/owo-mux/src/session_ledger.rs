@@ -1428,19 +1428,20 @@ impl SessionLedger {
     }
 
     /// Atomically prunes dead sessions across both [`CwdSlot`] and [`TelemetrySlot`] while
-    /// preserving all live PTY sessions (`live_ids`) and `SessionKind::Print` sessions
-    /// (`print_ids`) across `ptyd` refreshes (`#455`, `#526`).
+    /// preserving all live PTY sessions (`live_ids`) and non-PTY sessions (`non_pty_ids`, i.e.
+    /// `SessionKind::Print` and `SessionKind::ExternalApp`) across `ptyd` refreshes (`#455`,
+    /// `#526`, `#553`).
     ///
-    /// Invalid session IDs in `live_ids`/`print_ids` are ignored fail-closed. Valid IDs are
-    /// marked tracked so live/print sessions never consume the [`MAX_UNTRACKED_SESSIONS`] orphan
+    /// Invalid session IDs in `live_ids`/`non_pty_ids` are ignored fail-closed. Valid IDs are
+    /// marked tracked so live/non-PTY sessions never consume the [`MAX_UNTRACKED_SESSIONS`] orphan
     /// budget. Returns the number of dead entries pruned.
-    pub fn retain_live<'a, L, P>(&mut self, live_ids: L, print_ids: P) -> usize
+    pub fn retain_live<'a, L, P>(&mut self, live_ids: L, non_pty_ids: P) -> usize
     where
         L: IntoIterator<Item = &'a str>,
         P: IntoIterator<Item = &'a str>,
     {
         let mut keep: HashSet<&'a str> = HashSet::new();
-        for id in live_ids.into_iter().chain(print_ids) {
+        for id in live_ids.into_iter().chain(non_pty_ids) {
             if is_valid_session_id(id) {
                 keep.insert(id);
             }

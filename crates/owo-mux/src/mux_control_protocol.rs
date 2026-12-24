@@ -110,6 +110,7 @@ pub(crate) enum PendingMuxReq {
     PluginLaunch {
         service_id: String,
     },
+    ExternalAppClose,
     ServiceStart {
         service_id: String,
     },
@@ -756,6 +757,45 @@ pub(crate) fn request_plugin_launch<W: io::Write>(
             },
         )
     }
+}
+
+pub(crate) fn request_external_app_close<W: io::Write>(
+    stream: &mut W,
+    next_req_id: &mut u64,
+    pending: &mut HashMap<u64, InFlightMuxReq>,
+    max_frame_bytes: usize,
+    service_id: &str,
+) -> Result<(), CtlError> {
+    request_service_call_empty(
+        stream,
+        next_req_id,
+        pending,
+        max_frame_bytes,
+        service_id,
+        "close",
+        PendingMuxReq::ExternalAppClose,
+    )
+}
+
+/// Publishes a `mux`-owned `StateTable` entry (such as `mux.stage`) via one-way
+/// `Envelope::Notify { method: "state.publish", ... }`.
+pub(crate) fn publish_mux_state<W: io::Write>(
+    stream: &mut W,
+    max_frame_bytes: usize,
+    key: &str,
+    payload: Map<String, Value>,
+) -> Result<(), CtlError> {
+    let mut params = Map::new();
+    params.insert("service_id".into(), Value::String(MUX_SERVICE_ID.to_owned()));
+    params.insert("key".into(), Value::String(key.to_owned()));
+    params.insert("payload".into(), Value::Object(payload));
+    let env = Envelope::Notify {
+        method: "state.publish".to_owned(),
+        params,
+        seq: None,
+        ts_ms: None,
+    };
+    write_frame(stream, &env, max_frame_bytes)
 }
 
 pub(crate) fn request_service_call_empty<W: io::Write>(
