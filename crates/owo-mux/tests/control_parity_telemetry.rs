@@ -22,17 +22,20 @@ use std::time::{Duration, Instant};
 
 use owo_cli::mcp::McpServer;
 use owo_cli::rpc_client::{parse_service_call_arguments, RpcClient};
-use owo_ctl::agent_profile::{OscProgramStatusKind, TokenUsage};
+use owo_ctl::agent_profile::{OscProgramStatusKind, SessionTelemetry, TokenUsage};
 use owo_ctl::{CaptureRequest, InjectBatchParams, InjectEvent, UptimeClock};
 use owo_mux::audio_queue::MockAudioBackend;
 use owo_mux::clock::ManualClock;
-use owo_mux::left_rail::{SessionKind, SessionLinkState, SessionStatus};
+use owo_mux::left_rail::{SessionItem, SessionKind, SessionLinkState, SessionStatus};
 use owo_mux::live_data::LiveDataUpdate;
+use owo_mux::monitor_wire::{format_cost_usd, sanitize_telemetry_display};
+use owo_mux::px_icon::{BuddyAccessory, BuddyHat};
 use owo_mux::raster::SceneRasterTarget;
 use owo_mux::render_target::{
     MetalOffscreenTarget, DEFAULT_CAPTURE_HEIGHT, DEFAULT_CAPTURE_WIDTH, Z_POPOVER,
 };
 use owo_mux::runtime_bridge::{run_owod_mux_loop, MuxRuntime};
+use owo_mux::shell::{format_session_telemetry_tooltip_lines, BoringShell, SessionVtTelemetry};
 use owo_mux::terminal_pane::{
     ProgramStatusKind, ProgramStatusState, ProgressState, Vt100Screen,
 };
@@ -231,7 +234,8 @@ fn vt_osc_7501_7577_9_4_exposure_immediate_idle_done_and_error_vs_attention() ->
         Some("Build failed")
     );
 
-    // OSC 9;4 fallback progress works when OSC 7501 has no progress, and clears on `9;4;0`.
+    // OSC 9;4 fallback progress works when OSC 7501 has no progress, clears on `done` and `9;4;0`,
+    // and OSC 7501 `clear` refreshes activity_signal even on `polled_bytes == 0` (`poll_live_data`).
     peer.write_all(b"\x1b]9;4;1;72\x07")?;
     let _ = rt.poll_active_terminal()?;
     assert_eq!(
@@ -240,8 +244,28 @@ fn vt_osc_7501_7577_9_4_exposure_immediate_idle_done_and_error_vs_attention() ->
             .and_then(|v| v.progress),
         Some(72)
     );
-    peer.write_all(b"\x1b]9;4;0\x07\x1b]7501;state=clear\x07\x1b]7577;clear=1\x07")?;
+    peer.write_all(b"\x1b]7501;state=done\x07")?;
     let _ = rt.poll_active_terminal()?;
+    assert_eq!(
+        rt.shell()
+            .session_vt_telemetry(&sid)
+            .and_then(|v| v.progress),
+        None,
+        "stale OSC 9;4 progress must not linger after OSC 7501 done"
+    );
+    peer.write_all(b"\x1b]7501;state=blocked:kind=permission\x07")?;
+    let _ = rt.poll_active_terminal()?;
+    assert_eq!(status_of(&rt, &sid), Some(SessionStatus::NeedsAttention));
+    rt.shell_mut()
+        .terminal_mut()
+        .screen_mut()
+        .feed_bytes(b"\x1b]7501;state=clear\x07\x1b]9;4;0\x07\x1b]7577;clear=1\x07");
+    let _ = rt.poll_live_data();
+    assert_ne!(
+        status_of(&rt, &sid),
+        Some(SessionStatus::NeedsAttention),
+        "OSC 7501 clear must leave NeedsAttention even on polled_bytes == 0 sync"
+    );
     assert!(rt.shell().session_vt_telemetry(&sid).is_none());
 
     Ok(())
@@ -457,6 +481,29 @@ fn explicit_telemetry_retains_pi_across_poller_ticks_renders_monitor_tooltip_and
         .ok_or("expected session_telemetry_tooltip on hover")?;
     assert_eq!(tip_quad.z_layer, Z_POPOVER);
     assert!(
+        tip_quad.x >= pi_tile.x + pi_tile.width,
+        "tooltip must sit to the right of session_tile without overlapping it"
+    );
+    assert!(
+        tip_quad.x + tip_quad.width <= f64::from(DEFAULT_CAPTURE_WIDTH)
+            && tip_quad.y + tip_quad.height <= f64::from(DEFAULT_CAPTURE_HEIGHT),
+        "tooltip must stay within viewport bounds"
+    );
+    for t in hover_scene
+        .texts
+        .iter()
+        .filter(|t| t.id.starts_with("session_tooltip_line_"))
+    {
+        assert!(
+            t.x >= tip_quad.x
+                && t.x + t.width <= tip_quad.x + tip_quad.width
+                && t.y >= tip_quad.y
+                && t.y + t.height <= tip_quad.y + tip_quad.height,
+            "tooltip text {} must fit within tooltip quad",
+            t.id
+        );
+    }
+    assert!(
         !hover_rects
             .iter()
             .any(|r| r.id == "session_telemetry_tooltip"),
@@ -486,14 +533,29 @@ fn explicit_telemetry_retains_pi_across_poller_ticks_renders_monitor_tooltip_and
         extra: Map::new(),
     })?;
     assert_eq!(rt.shell().monitor_wire().mode(), MonitorOverlay::Monitor);
-    let _cap_live = capture_png(&mut rt, &root.join("monitor-live.png"))?;
+    let live_png_path = root.join("monitor-live.png");
+    let _cap_live = capture_png(&mut rt, &live_png_path)?;
     let (mon_live_scene, _) =
         rt.shell_mut()
             .build_scene(DEFAULT_CAPTURE_WIDTH, DEFAULT_CAPTURE_HEIGHT, 1.0, 25_200)?;
-    assert!(
-        mon_live_scene.quads.iter().any(|q| q.id == "monitor_pace_sec"),
-        "Monitor must render monitor_pace_sec when explicit telemetry is active"
-    );
+    let pace_quad = mon_live_scene
+        .quads
+        .iter()
+        .find(|q| q.id == "monitor_pace_sec")
+        .ok_or("Monitor must render monitor_pace_sec when explicit telemetry is active")?;
+    for dt in mon_live_scene
+        .texts
+        .iter()
+        .filter(|t| t.id.starts_with("monitor_tele_detail_"))
+    {
+        assert!(
+            dt.x >= pace_quad.x
+                && dt.y >= pace_quad.y
+                && dt.y + dt.height <= pace_quad.y + pace_quad.height,
+            "monitor detail text {} must fit inside monitor_pace_sec",
+            dt.id
+        );
+    }
     let mon_texts: String = mon_live_scene
         .texts
         .iter()
@@ -532,7 +594,13 @@ fn explicit_telemetry_retains_pi_across_poller_ticks_renders_monitor_tooltip_and
     );
     rt.apply_state_delta(Some("ptyd"), "usage", false, clear_usage.as_object());
 
-    let _cap_cleared = capture_png(&mut rt, &root.join("monitor-cleared.png"))?;
+    let cleared_png_path = root.join("monitor-cleared.png");
+    let _cap_cleared = capture_png(&mut rt, &cleared_png_path)?;
+    assert_ne!(
+        fs::read(&live_png_path)?,
+        fs::read(&cleared_png_path)?,
+        "headless mux.capture PNG must visually change when explicit telemetry clears"
+    );
     let (mon_cleared_scene, _) =
         rt.shell_mut()
             .build_scene(DEFAULT_CAPTURE_WIDTH, DEFAULT_CAPTURE_HEIGHT, 1.0, 25_300)?;
@@ -545,6 +613,232 @@ fn explicit_telemetry_retains_pi_across_poller_ticks_renders_monitor_tooltip_and
             .any(|q| q.id == "monitor_pace_sec"),
         "Monitor must omit monitor_pace_sec after explicit clear: true"
     );
+
+    // After clear: true, legacy Layer B fallback resumes cleanly for the session.
+    rt.apply_live_data_update(LiveDataUpdate::SessionAgentTelemetry {
+        session_id: "s-pi-local".into(),
+        agent_profile: "claude".into(),
+        ctx_pct: Some(42),
+        model: None,
+        quota: None,
+        live_cwd: None,
+    });
+    assert_eq!(
+        rt.shell()
+            .left_rail()
+            .sessions()
+            .iter()
+            .find(|s| s.id == "s-pi-local")
+            .and_then(|s| s.ctx_pct),
+        Some(42),
+        "legacy Layer B fallback must resume after explicit clear: true"
+    );
+
+    let _ = fs::remove_dir_all(&root);
+    Ok(())
+}
+
+#[test]
+fn ptyd_usage_truncation_validation_session_switch_lifecycle_and_sanitization_edge_cases(
+) -> TestResult {
+    // 1. Sanitization & cost formatting invariants.
+    assert_eq!(sanitize_telemetry_display("abcde f", 5).chars().count(), 5);
+    assert_eq!(sanitize_telemetry_display("abcde f", 5), "abcd…");
+    assert_eq!(sanitize_telemetry_display("abcd ", 5), "abcd");
+    assert_eq!(sanitize_telemetry_display("a b", 1).chars().count(), 1);
+    assert_eq!(sanitize_telemetry_display("Allow\nrm -rf /", 64), "Allow rm -rf /");
+    assert_eq!(sanitize_telemetry_display("hi\u{202E}\x07ok", 64), "hiok");
+    assert_eq!(format_cost_usd(-0.0), Some("$0.00".to_owned()));
+    assert_eq!(format_cost_usd(f64::NAN), None);
+    assert_eq!(format_cost_usd(-1.0), None);
+
+    // 2. Model-only tooltip must not be suppressed.
+    let sample_sess = SessionItem {
+        id: "s-model".into(),
+        name: "work".into(),
+        folder: String::new(),
+        host: "local".into(),
+        workspace: "repo".into(),
+        agent_type: "pi".into(),
+        kind: SessionKind::agent("pi"),
+        status: SessionStatus::Idle,
+        link_state: SessionLinkState::Connected,
+        disconnected: false,
+        ctx_pct: None,
+        buddy_id: "owo_bot".into(),
+        hat: BuddyHat::None,
+        accessory: BuddyAccessory::None,
+    };
+    let model_only = SessionTelemetry {
+        agent: Some("pi".into()),
+        model: Some("claude-sonnet-4-6".into()),
+        ..SessionTelemetry::default()
+    };
+    let lines = format_session_telemetry_tooltip_lines(&sample_sess, Some(&model_only), None);
+    assert_eq!(lines, vec!["PI · claude-sonnet-4-6".to_owned()]);
+
+    // 3. Runtime edge cases: standalone ptyd.usage, ctx_pct: null without token resurrection,
+    //    multi-session clear: true, truncated: true, invalid preservation, stats.* non-overwrite,
+    //    and session switching (explicit -> plain shell -> remote explicit).
+    let root = std::env::temp_dir().join(format!("owo-480-edge-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    fs::DirBuilder::new().mode(0o700).create(&root)?;
+
+    let clock = ManualClock::new(40_000);
+    let mut rt = MuxRuntime::new_live(
+        clock,
+        SceneRasterTarget::new()?,
+        MockAudioBackend::new(),
+        true,
+        Some(root.clone()),
+    )?;
+    let ptyd_sessions = json!({
+        "sessions": [
+            { "session_id": "s1", "title": "s1", "host": "local", "workspace": "w1", "cwd": "/tmp", "live": true, "disconnected": false, "agent_profile": "generic_shell" },
+            { "session_id": "s2", "title": "s2", "host": "devbox", "workspace": "w2", "cwd": "/srv", "live": true, "disconnected": false, "agent_profile": "generic_shell" },
+            { "session_id": "s-plain", "title": "plain", "host": "local", "workspace": "w3", "cwd": "/tmp", "live": true, "disconnected": false, "agent_profile": "generic_shell" }
+        ]
+    });
+    assert!(rt.apply_live_ptyd_sessions(ptyd_sessions.as_object().ok_or("sessions")?));
+
+    // Standalone ptyd.usage happy path sets ctx_pct, model, cost_usd, tokens, quota.
+    let usage1 = json!({
+        "service_id": "ptyd",
+        "source": "explicit",
+        "session_id": "s1",
+        "agent": "pi",
+        "provider": "anthropic",
+        "model": "claude-sonnet-4-6",
+        "ctx_pct": 42,
+        "tokens": { "input": 1000, "output": 200, "context_used": 4200, "context_window": 10000 },
+        "cost_usd": 0.12,
+        "window_5h_pct": 25,
+        "window_7d_pct": 10,
+        "status": "working",
+        "updated_unix_ms": 1000
+    });
+    rt.apply_state_delta(Some("ptyd"), "usage", false, usage1.as_object());
+    assert_eq!(rt.shell().session_telemetry("s1").and_then(|t| t.ctx_pct), Some(42));
+    assert_eq!(rt.shell().session_telemetry("s1").and_then(|t| t.cost_usd), Some(0.12));
+
+    // Negative trust-boundary payloads fail closed without mutating valid state.
+    for bad in [
+        json!({ "session_id": "s1", "window_5h_pct": 300, "updated_unix_ms": 2000 }),
+        json!({ "session_id": "s1", "status": "bogus", "updated_unix_ms": 2000 }),
+        json!({ "session_id": "s1", "updated_unix_ms": "bad", "ctx_pct": 10 }),
+    ] {
+        rt.apply_state_delta(Some("ptyd"), "usage", false, bad.as_object());
+    }
+    assert_eq!(rt.shell().session_telemetry("s1").and_then(|t| t.ctx_pct), Some(42));
+
+    // `ptyd.usage` `{ ctx_pct: null }` clears `ctx_pct` without stale tokens resurrecting it!
+    let usage_null_ctx = json!({
+        "service_id": "ptyd",
+        "source": "explicit",
+        "session_id": "s1",
+        "agent": "pi",
+        "model": "claude-sonnet-4-6",
+        "ctx_pct": null,
+        "updated_unix_ms": 2000
+    });
+    rt.apply_state_delta(Some("ptyd"), "usage", false, usage_null_ctx.as_object());
+    assert_eq!(
+        rt.shell().session_telemetry("s1").and_then(|t| t.ctx_pct),
+        None,
+        "ctx_pct: null must not be resurrected by stale tokens"
+    );
+
+    // `stats.*` delta must not overwrite or resurrect explicit session ctx_pct.
+    let stats_delta = json!({ "session_id": "s1", "ctx_pct": 88 });
+    rt.apply_state_delta(Some("stats"), "stats.card", false, stats_delta.as_object());
+    assert_eq!(rt.shell().telemetry().ctx_pct, None);
+
+    // Populate both s1 and s2 via ptyd.telemetry; truncated: true preserves omitted sessions,
+    // and malformed entry / missing sessions fails closed without wiping valid state.
+    let tele_both = json!({
+        "service_id": "ptyd",
+        "session_count": 2,
+        "truncated": false,
+        "sessions": {
+            "s1": { "source": "explicit", "agent": "pi", "ctx_pct": 55, "updated_unix_ms": 3000 },
+            "s2": { "source": "explicit", "agent": "pi", "model": "gpt-5.4", "ctx_pct": 33, "updated_unix_ms": 3000 }
+        }
+    });
+    rt.apply_state_delta(Some("ptyd"), "telemetry", false, tele_both.as_object());
+    assert_eq!(rt.shell().session_telemetry("s1").and_then(|t| t.ctx_pct), Some(55));
+    assert_eq!(rt.shell().session_telemetry("s2").and_then(|t| t.ctx_pct), Some(33));
+
+    let tele_truncated = json!({
+        "service_id": "ptyd",
+        "session_count": 2,
+        "truncated": true,
+        "sessions": {
+            "s1": { "source": "explicit", "agent": "pi", "ctx_pct": 56, "updated_unix_ms": 3500 }
+        }
+    });
+    rt.apply_state_delta(Some("ptyd"), "telemetry", false, tele_truncated.as_object());
+    assert_eq!(rt.shell().session_telemetry("s1").and_then(|t| t.ctx_pct), Some(56));
+    assert_eq!(rt.shell().session_telemetry("s2").and_then(|t| t.ctx_pct), Some(33));
+
+    let tele_bad_entry = json!({
+        "service_id": "ptyd",
+        "session_count": 2,
+        "truncated": false,
+        "sessions": {
+            "s1": { "source": "explicit", "ctx_pct": 150, "updated_unix_ms": 4000 },
+            "s2": { "source": "explicit", "agent": "pi", "model": "gpt-5.4", "ctx_pct": 33, "updated_unix_ms": 3000 }
+        }
+    });
+    rt.apply_state_delta(Some("ptyd"), "telemetry", false, tele_bad_entry.as_object());
+    assert_eq!(
+        rt.shell().session_telemetry("s1").and_then(|t| t.ctx_pct),
+        Some(56),
+        "invalid telemetry entry must preserve prior valid telemetry"
+    );
+    let tele_missing_sessions = json!({ "service_id": "ptyd", "truncated": false });
+    rt.apply_state_delta(Some("ptyd"), "telemetry", false, tele_missing_sessions.as_object());
+    assert_eq!(rt.shell().session_telemetry("s1").and_then(|t| t.ctx_pct), Some(56));
+
+    // Session switch: s1 (explicit) -> s-plain (clears Monitor + plain-shell hover emits 0 tooltip) -> s2 (remote explicit).
+    assert!(rt.shell_mut().left_rail_mut().select_session("s-plain"));
+    rt.shell_mut().sync_active_agent_telemetry();
+    assert!(!rt.shell().monitor_wire().snapshot().has_agent_telemetry);
+    assert!(rt.shell_mut().left_rail_mut().select_session("s2"));
+    rt.shell_mut().sync_active_agent_telemetry();
+    assert_eq!(rt.shell().monitor_wire().snapshot().ctx_pct, Some(33));
+    assert_eq!(
+        rt.shell().monitor_wire().snapshot().model.as_deref(),
+        Some("gpt-5.4")
+    );
+
+    // Multi-session `ptyd.usage { clear: true, session_id: null }` clears ALL explicit sessions.
+    let clear_all_usage = json!({ "service_id": "ptyd", "clear": true, "session_id": null, "ctx_pct": null });
+    rt.apply_state_delta(Some("ptyd"), "usage", false, clear_all_usage.as_object());
+    assert!(!rt.shell().has_explicit_session_telemetry("s1"));
+    assert!(!rt.shell().has_explicit_session_telemetry("s2"));
+
+    // Lifecycle: rekey_session_id migrates both maps; non-live shell clears Monitor detail fields.
+    let mut non_live = BoringShell::new();
+    let sid0 = non_live.left_rail().active_session_id().to_owned();
+    non_live.set_session_explicit_telemetry(&sid0, model_only);
+    non_live.set_session_vt_telemetry(
+        &sid0,
+        SessionVtTelemetry {
+            progress: Some(70),
+            ..SessionVtTelemetry::default()
+        },
+    );
+    assert!(non_live.rekey_session_id(&sid0, "s-rekeyed"));
+    assert!(!non_live.has_explicit_session_telemetry(&sid0));
+    assert!(non_live.has_explicit_session_telemetry("s-rekeyed"));
+    assert_eq!(
+        non_live.session_vt_telemetry("s-rekeyed").and_then(|v| v.progress),
+        Some(70)
+    );
+    assert!(non_live.clear_session_explicit_telemetry("s-rekeyed"));
+    assert!(non_live.set_session_vt_telemetry("s-rekeyed", SessionVtTelemetry::default()));
+    assert_eq!(non_live.monitor_wire().snapshot().model, None);
+    assert_eq!(non_live.monitor_wire().snapshot().progress, None);
 
     let _ = fs::remove_dir_all(&root);
     Ok(())

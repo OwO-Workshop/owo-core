@@ -1542,7 +1542,7 @@ fn osc_7501_7577_and_9_4_full_roundtrip_and_clear() -> Result<(), Box<dyn std::e
         .iter()
         .any(|e| matches!(e, VtEvent::SessionResume(r) if r.clear)));
 
-    // 7. OSC 9;4 progress set, pause, and remove (0) roundtrip cleanly.
+    // 7. OSC 9;4 progress set, pause (4), and remove (0) roundtrip cleanly.
     events.clear();
     term.feed_bytes(b"\x1b]9;4;1;64\x07", FeedMode::Live, &mut events);
     assert_eq!(
@@ -1557,23 +1557,83 @@ fn osc_7501_7577_and_9_4_full_roundtrip_and_clear() -> Result<(), Box<dyn std::e
         .any(|e| matches!(e, VtEvent::ProgressReport(p) if p.progress == Some(64))));
 
     events.clear();
+    term.feed_bytes(b"\x1b]9;4;4;55\x07", FeedMode::Live, &mut events);
+    assert_eq!(
+        term.last_progress(),
+        Some(owo_ghostty_vt::ProgressReport {
+            state: ProgressState::Pause,
+            progress: Some(55),
+        })
+    );
+
+    events.clear();
     term.feed_bytes(b"\x1b]9;4;0\x07", FeedMode::Live, &mut events);
     assert!(term.last_progress().is_none());
     assert!(events
         .iter()
         .any(|e| matches!(e, VtEvent::ProgressReport(p) if p.state == ProgressState::Remove)));
 
-    // 8. RIS reset clears last_session_resume, last_program_status, and last_progress.
+    // 8. OSC 21337 error and clear flow through cb_unknown_sequence -> ProgramStatus::from_osc.
+    events.clear();
     term.feed_bytes(
-        b"\x1b]7577;app=pi:resume=tok_reset\x07\x1b]9;4;1;50\x07",
+        b"\x1b]21337;state=error;app=pi;msg=RmF0YWw=\x07",
         FeedMode::Live,
         &mut events,
     );
+    let ps21 = term
+        .last_program_status()
+        .ok_or("expected OSC 21337 Error ProgramStatus")?;
+    assert_eq!(ps21.state, ProgramStatusState::Error);
+    assert_eq!(ps21.app, "pi");
+    assert_eq!(ps21.message, "Fatal");
+    assert!(events
+        .iter()
+        .any(|e| matches!(e, VtEvent::ProgramStatus(p) if p.state == ProgramStatusState::Error)));
+
+    events.clear();
+    term.feed_bytes(b"\x1b]21337;state=clear\x07", FeedMode::Live, &mut events);
+    assert!(term.last_program_status().is_none());
+    assert!(term.osc_agent_signal().is_none());
+    assert!(events
+        .iter()
+        .any(|e| matches!(e, VtEvent::ProgramStatus(p) if p.state == ProgramStatusState::Clear)));
+
+    // 9. OSC 7501 bidi override characters in msg= are stripped at the FFI boundary.
+    // Base64("Hi\u{202E}there") = "SGnigK50aGVyZQ=="
+    events.clear();
+    term.feed_bytes(
+        b"\x1b]7501;state=blocked:kind=permission:app=pi:msg=SGnigK50aGVyZQ==\x07",
+        FeedMode::Live,
+        &mut events,
+    );
+    let clean_msg = term
+        .last_program_status()
+        .map(|p| p.message.as_str())
+        .unwrap_or("");
+    assert_eq!(clean_msg, "Hithere", "bidi chars must be stripped");
+
+    // 10. Both explicit term.reset() and in-band RIS (\x1bc -> cb_reset) clear all OSC state.
+    term.feed_bytes(
+        b"\x1b]7501;state=working:app=pi\x07\x1b]7577;app=pi:resume=tok_reset\x07\x1b]9;4;1;50\x07",
+        FeedMode::Live,
+        &mut events,
+    );
+    assert!(term.last_program_status().is_some());
     assert!(term.last_session_resume().is_some());
     assert!(term.last_progress().is_some());
-    term.reset();
-    assert!(term.last_session_resume().is_none());
+    term.feed_bytes(b"\x1bc", FeedMode::Live, &mut events);
     assert!(term.last_program_status().is_none());
+    assert!(term.last_session_resume().is_none());
+    assert!(term.last_progress().is_none());
+
+    term.feed_bytes(
+        b"\x1b]7501;state=working:app=pi\x07\x1b]7577;app=pi:resume=tok_reset2\x07\x1b]9;4;1;50\x07",
+        FeedMode::Live,
+        &mut events,
+    );
+    term.reset();
+    assert!(term.last_program_status().is_none());
+    assert!(term.last_session_resume().is_none());
     assert!(term.last_progress().is_none());
     Ok(())
 }

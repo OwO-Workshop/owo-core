@@ -1306,6 +1306,20 @@ impl SessionVtTelemetry {
     }
 }
 
+/// Maps an explicit `OSC 7501` / `ptyd.telemetry` status into a left-rail [`SessionStatus`].
+/// Returns `None` for [`OscProgramStatusState::Clear`] so callers fall back to live PTY activity.
+pub(crate) const fn explicit_status_to_session_status(
+    state: OscProgramStatusState,
+) -> Option<SessionStatus> {
+    match state {
+        OscProgramStatusState::Working => Some(SessionStatus::Running),
+        OscProgramStatusState::Blocked => Some(SessionStatus::NeedsAttention),
+        OscProgramStatusState::Error => Some(SessionStatus::Error),
+        OscProgramStatusState::Idle | OscProgramStatusState::Done => Some(SessionStatus::Idle),
+        OscProgramStatusState::Clear => None,
+    }
+}
+
 /// Formats truthful, sanitized tooltip lines for a hovered left-rail session card using explicit
 /// `ptyd.telemetry` and/or in-band VT `OSC 7501`/`9;4` metadata. Returns an empty `Vec` when no
 /// telemetry fields are present so plain shells never render an empty tooltip.
@@ -1321,7 +1335,7 @@ pub fn format_session_telemetry_tooltip_lines(
         .filter(|m| !m.is_empty());
     let ctx_pct = explicit
         .and_then(SessionTelemetry::effective_ctx_pct)
-        .or(session.ctx_pct);
+        .or_else(|| explicit.is_none().then_some(session.ctx_pct).flatten());
     let cost = explicit
         .and_then(|t| t.cost_usd)
         .and_then(format_cost_usd);
@@ -1341,14 +1355,14 @@ pub fn format_session_telemetry_tooltip_lines(
         .map(|m| sanitize_telemetry_display(m, 56))
         .filter(|m| !m.is_empty());
 
-    if model.is_none()
-        && cost.is_none()
-        && tokens.is_none()
-        && progress.is_none()
-        && attention_kind.is_none()
-        && attention_msg.is_none()
-        && explicit.is_none()
-    {
+    let has_any_value = model.is_some()
+        || ctx_pct.is_some()
+        || cost.is_some()
+        || tokens.is_some()
+        || progress.is_some()
+        || attention_kind.is_some()
+        || attention_msg.is_some();
+    if !has_any_value || (explicit.is_none() && vt_meta.is_none()) {
         return Vec::new();
     }
 
@@ -1364,7 +1378,8 @@ pub fn format_session_telemetry_tooltip_lines(
         sanitize_telemetry_display(&session.name, 24)
     };
     let header = match model {
-        Some(m) => format!("{title_head} · {m}"),
+        Some(m) if !title_head.is_empty() => format!("{title_head} · {m}"),
+        Some(m) => m,
         None => title_head,
     };
     if !header.is_empty() {
@@ -1399,10 +1414,6 @@ pub fn format_session_telemetry_tooltip_lines(
         lines.push(status_parts.join(" · "));
     }
 
-    if lines.len() <= 1 && ctx_pct.is_none() {
-        // Avoid showing a header-only tooltip with no telemetry values.
-        return Vec::new();
-    }
     lines
 }
 
@@ -1917,6 +1928,12 @@ impl BoringShell {
         }
         if let Some(cwd) = self.session_cwds.remove(old_id) {
             self.session_cwds.insert(new_id.to_owned(), cwd);
+        }
+        if let Some(tele) = self.session_telemetry.remove(old_id) {
+            self.session_telemetry.insert(new_id.to_owned(), tele);
+        }
+        if let Some(vt_tele) = self.session_vt_telemetry.remove(old_id) {
+            self.session_vt_telemetry.insert(new_id.to_owned(), vt_tele);
         }
         if let Some(mut term) = self.session_terminals.remove(old_id) {
             term.set_session_id(new_id);
@@ -3677,6 +3694,8 @@ impl BoringShell {
             self.anim_dirty = true;
             self.session_terminals.remove(sid);
             self.session_cwds.remove(sid);
+            self.session_telemetry.remove(sid);
+            self.session_vt_telemetry.remove(sid);
             if was_active {
                 self.terminal.detach_stream();
             }
@@ -5309,6 +5328,9 @@ impl BoringShell {
         let removed = self.session_telemetry.remove(session_id).is_some();
         let ctx_cleared = self.clear_session_ctx_pct(session_id);
         if self.left_rail.active_session_id() == session_id {
+            if !self.live_workspace {
+                self.clear_monitor_explicit_detail_fields();
+            }
             self.sync_active_agent_telemetry();
         }
         removed || ctx_cleared
@@ -5330,9 +5352,22 @@ impl BoringShell {
             false
         };
         if changed && self.left_rail.active_session_id() == session_id {
+            if !self.live_workspace {
+                self.clear_monitor_explicit_detail_fields();
+            }
             self.sync_active_agent_telemetry();
         }
         changed
+    }
+
+    fn clear_monitor_explicit_detail_fields(&mut self) {
+        let snap = self.monitor_wire.snapshot_mut();
+        snap.model = None;
+        snap.cost_usd = None;
+        snap.tokens = None;
+        snap.progress = None;
+        snap.attention_kind = None;
+        snap.attention_message = None;
     }
 
     /// Projects ONLY the active session's canonical provider telemetry (`CTX`, `5H`, `7D`, `PACE`,
@@ -5347,13 +5382,27 @@ impl BoringShell {
         {
             return;
         }
-        let Some(active) = self.left_rail.active_session().cloned() else {
+        let Some(active) = self.left_rail.active_session() else {
+            let snap = self.monitor_wire.snapshot_mut();
+            snap.has_agent_telemetry = false;
+            snap.session_label.clear();
+            snap.ctx_pct = None;
+            snap.pace_5h_pct = None;
+            snap.pace_7d_pct = None;
+            snap.pace_delta_pct = None;
+            snap.pace_5h_reset = None;
+            snap.pace_7d_reset = None;
+            snap.model = None;
+            snap.cost_usd = None;
+            snap.tokens = None;
+            snap.progress = None;
+            snap.attention_kind = None;
+            snap.attention_message = None;
             return;
         };
-        let explicit = self.session_telemetry.get(&active.id).cloned();
-        let vt_meta = self.session_vt_telemetry.get(&active.id).cloned();
+        let explicit = self.session_telemetry.get(&active.id);
+        let vt_meta = self.session_vt_telemetry.get(&active.id);
         let slug = explicit
-            .as_ref()
             .and_then(|t| t.agent.as_deref())
             .map(normalize_agent_slug)
             .filter(|s| s != "shell")
@@ -5389,17 +5438,16 @@ impl BoringShell {
         }
 
         let quota = explicit
-            .as_ref()
-            .and_then(|t| t.quota.clone())
-            .or_else(|| self.provider_quotas.get(&slug).cloned());
-        let ctx_pct = explicit
-            .as_ref()
-            .and_then(SessionTelemetry::effective_ctx_pct)
-            .or(active.ctx_pct);
+            .and_then(|t| t.quota.as_ref())
+            .or_else(|| self.provider_quotas.get(&slug));
+        let ctx_pct = match explicit {
+            Some(t) => t.effective_ctx_pct(),
+            None => active.ctx_pct,
+        };
         tele.ctx_pct = ctx_pct;
-        tele.five_h_pct = quota.as_ref().and_then(|q| q.five_h_pct);
-        tele.seven_d_pct = quota.as_ref().and_then(|q| q.seven_d_pct);
-        tele.pace_delta_pct = quota.as_ref().and_then(|q| q.pace_delta_pct);
+        tele.five_h_pct = quota.and_then(|q| q.five_h_pct);
+        tele.seven_d_pct = quota.and_then(|q| q.seven_d_pct);
+        tele.pace_delta_pct = quota.and_then(|q| q.pace_delta_pct);
         self.terminal.set_telemetry(tele);
 
         let snap = self.monitor_wire.snapshot_mut();
@@ -5407,23 +5455,20 @@ impl BoringShell {
         snap.pace_5h_pct = tele.five_h_pct;
         snap.pace_7d_pct = tele.seven_d_pct;
         snap.pace_delta_pct = tele.pace_delta_pct;
-        snap.pace_5h_reset = quota.as_ref().and_then(|q| q.five_h_reset_label.clone());
-        snap.pace_7d_reset = quota.as_ref().and_then(|q| q.seven_d_reset_label.clone());
-        snap.model = explicit.as_ref().and_then(|t| t.model.clone());
-        snap.cost_usd = explicit.as_ref().and_then(|t| t.cost_usd);
-        snap.tokens = explicit.as_ref().and_then(|t| t.tokens);
+        snap.pace_5h_reset = quota.and_then(|q| q.five_h_reset_label.clone());
+        snap.pace_7d_reset = quota.and_then(|q| q.seven_d_reset_label.clone());
+        snap.model = explicit.and_then(|t| t.model.clone());
+        snap.cost_usd = explicit.and_then(|t| t.cost_usd);
+        snap.tokens = explicit.and_then(|t| t.tokens);
         snap.progress = vt_meta
-            .as_ref()
             .and_then(|v| v.progress)
-            .or_else(|| explicit.as_ref().and_then(|t| t.progress));
+            .or_else(|| explicit.and_then(|t| t.progress));
         snap.attention_kind = vt_meta
-            .as_ref()
             .and_then(|v| v.attention_kind)
-            .or_else(|| explicit.as_ref().and_then(|t| t.attention_kind));
+            .or_else(|| explicit.and_then(|t| t.attention_kind));
         snap.attention_message = vt_meta
-            .as_ref()
             .and_then(|v| v.attention_message.clone())
-            .or_else(|| explicit.as_ref().and_then(|t| t.attention_message.clone()));
+            .or_else(|| explicit.and_then(|t| t.attention_message.clone()));
         let has_any = snap.has_any_agent_telemetry();
         snap.has_agent_telemetry = has_any;
         if has_any {
@@ -5637,6 +5682,8 @@ impl BoringShell {
         for sid in &print_ids {
             self.session_terminals.remove(sid);
             self.session_cwds.remove(sid);
+            self.session_telemetry.remove(sid);
+            self.session_vt_telemetry.remove(sid);
         }
         let was_active_print = self.is_active_session_print();
         self.left_rail.remove_print_sessions();
@@ -6333,15 +6380,13 @@ impl BoringShell {
 
             let explicit_tele = self.session_telemetry.get(&meta.session_id);
             let mut normalized_agent = normalize_agent_slug(&agent_type);
-            if normalized_agent == "shell" {
-                if let Some(exp_agent) = explicit_tele
-                    .and_then(|t| t.agent.as_deref())
-                    .map(normalize_agent_slug)
-                    .filter(|s| s != "shell" && s != "print")
-                {
-                    agent_type = exp_agent.clone();
-                    normalized_agent = exp_agent;
-                }
+            if let Some(exp_agent) = explicit_tele
+                .and_then(|t| t.agent.as_deref())
+                .map(normalize_agent_slug)
+                .filter(|s| s != "shell" && s != "print")
+            {
+                agent_type = exp_agent.clone();
+                normalized_agent = exp_agent;
             }
             let kind = if normalized_agent != "shell" {
                 SessionKind::from_agent_type(&normalized_agent)
@@ -6364,25 +6409,19 @@ impl BoringShell {
             };
 
             let sort_order = persisted.map_or(usize::MAX, |(order, _)| order);
-            let carried_ctx_pct = explicit_tele
-                .and_then(SessionTelemetry::effective_ctx_pct)
-                .or_else(|| {
-                    prev.filter(|p| {
+            let carried_ctx_pct = match explicit_tele {
+                Some(t) => t.effective_ctx_pct(),
+                None => prev
+                    .filter(|p| {
                         normalized_agent != "shell"
                             && normalize_agent_slug(&p.agent_type) == normalized_agent
                     })
-                    .and_then(|p| p.ctx_pct)
-                });
+                    .and_then(|p| p.ctx_pct),
+            };
             let initial_status = explicit_tele
                 .and_then(|t| t.status)
-                .map_or(SessionStatus::Running, |st| match st {
-                    OscProgramStatusState::Working => SessionStatus::Running,
-                    OscProgramStatusState::Blocked => SessionStatus::NeedsAttention,
-                    OscProgramStatusState::Error => SessionStatus::Error,
-                    OscProgramStatusState::Idle
-                    | OscProgramStatusState::Done
-                    | OscProgramStatusState::Clear => SessionStatus::Idle,
-                });
+                .and_then(explicit_status_to_session_status)
+                .unwrap_or(SessionStatus::Running);
             indexed_items.push((
                 sort_order,
                 idx,
@@ -6459,6 +6498,8 @@ impl BoringShell {
                 false
             }
         });
+        self.session_vt_telemetry
+            .retain(|id, _| live_ids.contains(id.as_str()));
         self.session_selection_initialized |= !items.is_empty() || restored_active.is_some();
         self.session_cwds = cwds;
         self.left_rail
@@ -7150,6 +7191,8 @@ impl BoringShell {
             if self.left_rail.delete_session(&sid) {
                 self.session_terminals.remove(&sid);
                 self.session_cwds.remove(&sid);
+                self.session_telemetry.remove(&sid);
+                self.session_vt_telemetry.remove(&sid);
                 self.pending_pty_actions.push(PtyShellAction::CloseSession {
                     session_id: sid,
                 });
@@ -8311,8 +8354,11 @@ impl BoringShell {
         if lines.is_empty() {
             return;
         }
-        let tile_id = format!("session_tile_{sid}");
-        let Some(tile) = hit_rects.iter().rev().find(|r| r.id == tile_id) else {
+        let Some(tile) = hit_rects
+            .iter()
+            .rev()
+            .find(|r| r.id.strip_prefix("session_tile_") == Some(sid))
+        else {
             return;
         };
         let max_chars = lines.iter().map(|l| l.chars().count()).max().unwrap_or(16);
@@ -8334,14 +8380,14 @@ impl BoringShell {
             .with_border(t.border_hi, 1.0)
             .with_z_layer(Z_POPOVER),
         );
-        for (i, line) in lines.iter().enumerate() {
+        for (i, line) in lines.into_iter().enumerate() {
             scene.push_text(SceneText {
                 id: format!("session_tooltip_line_{i}"),
                 x: tip_x + 9.0,
                 y: tip_y + 6.0 + (i as f64) * 15.0,
                 width: (tip_w - 18.0).max(24.0),
                 height: 14.0,
-                text: line.clone(),
+                text: line,
                 font_size: if i == 0 { 9.5 } else { 8.5 },
                 bold: i == 0,
                 color: if i == 0 { t.text } else { t.muted },
@@ -12049,34 +12095,29 @@ impl BoringShell {
             .filter(|q| !q.trim().is_empty());
         self.right_panel.is_focused = self.focused_panel == Some(PanelFocus::RightPanel);
 
-        // Keep System Monitor agent context & pace synced with live session telemetry.
+        // Keep System Monitor agent context & pace gauges synced with live session telemetry
+        // (explicit detail fields are already projected by `sync_active_agent_telemetry`).
         {
             let tele = *self.terminal.telemetry();
-            let active_id = self.left_rail.active_session_id().to_owned();
-            let explicit = self.session_telemetry.get(&active_id).cloned();
-            let vt_meta = self.session_vt_telemetry.get(&active_id).cloned();
+            let is_print = self
+                .left_rail
+                .active_session()
+                .is_some_and(|s| s.kind == SessionKind::Print);
             let snap = self.monitor_wire.snapshot_mut();
             if self.live_workspace {
-                snap.ctx_pct = tele.ctx_pct;
-                snap.pace_5h_pct = tele.five_h_pct;
-                snap.pace_7d_pct = tele.seven_d_pct;
-                snap.pace_delta_pct = tele.pace_delta_pct;
-                snap.model = explicit.as_ref().and_then(|t| t.model.clone());
-                snap.cost_usd = explicit.as_ref().and_then(|t| t.cost_usd);
-                snap.tokens = explicit.as_ref().and_then(|t| t.tokens);
-                snap.progress = vt_meta
-                    .as_ref()
-                    .and_then(|v| v.progress)
-                    .or_else(|| explicit.as_ref().and_then(|t| t.progress));
-                snap.attention_kind = vt_meta
-                    .as_ref()
-                    .and_then(|v| v.attention_kind)
-                    .or_else(|| explicit.as_ref().and_then(|t| t.attention_kind));
-                snap.attention_message = vt_meta
-                    .as_ref()
-                    .and_then(|v| v.attention_message.clone())
-                    .or_else(|| explicit.as_ref().and_then(|t| t.attention_message.clone()));
-                snap.has_agent_telemetry = snap.has_any_agent_telemetry();
+                if is_print {
+                    snap.ctx_pct = None;
+                    snap.pace_5h_pct = None;
+                    snap.pace_7d_pct = None;
+                    snap.pace_delta_pct = None;
+                    snap.has_agent_telemetry = false;
+                } else {
+                    snap.ctx_pct = tele.ctx_pct;
+                    snap.pace_5h_pct = tele.five_h_pct;
+                    snap.pace_7d_pct = tele.seven_d_pct;
+                    snap.pace_delta_pct = tele.pace_delta_pct;
+                    snap.has_agent_telemetry = snap.has_any_agent_telemetry();
+                }
             } else {
                 if let Some(c) = tele.ctx_pct {
                     snap.ctx_pct = Some(c);
@@ -12090,31 +12131,13 @@ impl BoringShell {
                 if let Some(pd) = tele.pace_delta_pct {
                     snap.pace_delta_pct = Some(pd);
                 }
-                if explicit.is_some() || vt_meta.is_some() {
-                    snap.model = explicit.as_ref().and_then(|t| t.model.clone());
-                    snap.cost_usd = explicit.as_ref().and_then(|t| t.cost_usd);
-                    snap.tokens = explicit.as_ref().and_then(|t| t.tokens);
-                    snap.progress = vt_meta
-                        .as_ref()
-                        .and_then(|v| v.progress)
-                        .or_else(|| explicit.as_ref().and_then(|t| t.progress));
-                    snap.attention_kind = vt_meta
-                        .as_ref()
-                        .and_then(|v| v.attention_kind)
-                        .or_else(|| explicit.as_ref().and_then(|t| t.attention_kind));
-                    snap.attention_message = vt_meta
-                        .as_ref()
-                        .and_then(|v| v.attention_message.clone())
-                        .or_else(|| explicit.as_ref().and_then(|t| t.attention_message.clone()));
-                    if snap.has_any_agent_telemetry() {
-                        snap.has_agent_telemetry = true;
-                    }
-                }
             }
             snap.ssd_used_pct = tele.ssd_pct;
-            if let Some(sess) = self.left_rail.active_session() {
-                snap.session_label =
-                    format!("{} · {}", sess.name, sess.agent_type).to_ascii_uppercase();
+            if snap.has_agent_telemetry && snap.session_label.is_empty() {
+                if let Some(sess) = self.left_rail.active_session() {
+                    snap.session_label =
+                        format!("{} · {}", sess.name, sess.agent_type).to_ascii_uppercase();
+                }
             }
         }
 

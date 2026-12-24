@@ -4430,7 +4430,8 @@ mod daemon_health_tests {
             SessionPollTarget {
                 session_id: "s-explicit".into(),
                 child_pid: Some(200),
-                cwd: Some(repo.clone()),
+                // Placeholder CWD proves even cwd_only probe is skipped when explicit telemetry is active.
+                cwd: Some(PathBuf::from("/")),
                 command: Some("/bin/zsh".into()),
                 agent_profile: Some("pi".into()),
                 explicit_telemetry_active: true,
@@ -4497,6 +4498,10 @@ mod daemon_health_tests {
             }
             other => return Err(format!("unexpected update: {other:?}").into()),
         }
+
+        // Direct public entry point returns empty with zero `ps` spawns when all targets are explicit.
+        let explicit_only = probe_sessions_agent_telemetry(&targets[..1]);
+        assert!(explicit_only.is_empty());
 
         let _ = fs::remove_dir_all(&root);
         Ok(())

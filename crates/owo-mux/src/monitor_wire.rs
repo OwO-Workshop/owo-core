@@ -546,6 +546,47 @@ impl MonitorSnapshot {
         }
     }
 
+    fn telemetry_detail_flags(&self) -> (bool, bool) {
+        let has_usage = self
+            .model
+            .as_deref()
+            .is_some_and(has_visible_telemetry_chars)
+            || self
+                .cost_usd
+                .is_some_and(|c| c.is_finite() && c >= 0.0)
+            || self.tokens.as_ref().is_some_and(|t| {
+                t.total_tokens().is_some()
+                    || matches!((t.context_used, t.context_window), (Some(_), Some(w)) if w > 0)
+            });
+        let has_status = self.progress.is_some()
+            || self
+                .attention_kind
+                .and_then(format_attention_kind)
+                .is_some()
+            || self
+                .attention_message
+                .as_deref()
+                .is_some_and(has_visible_telemetry_chars);
+        (has_usage, has_status)
+    }
+
+    /// Zero-allocation count of explicit telemetry detail rows (`0..=2`).
+    #[must_use]
+    pub fn telemetry_detail_line_count(&self) -> usize {
+        if !self.has_agent_telemetry {
+            return 0;
+        }
+        let (has_usage, has_status) = self.telemetry_detail_flags();
+        usize::from(has_usage) + usize::from(has_status)
+    }
+
+    /// Zero-allocation check for whether any explicit telemetry detail field has displayable content.
+    #[must_use]
+    pub fn has_telemetry_details(&self) -> bool {
+        let (has_usage, has_status) = self.telemetry_detail_flags();
+        has_usage || has_status
+    }
+
     /// Returns `true` when at least one agent telemetry gauge or explicit metadata field is set.
     #[must_use]
     pub fn has_any_agent_telemetry(&self) -> bool {
@@ -553,7 +594,7 @@ impl MonitorSnapshot {
             || self.pace_5h_pct.is_some()
             || self.pace_7d_pct.is_some()
             || self.pace_delta_pct.is_some()
-            || !self.telemetry_detail_lines().is_empty()
+            || self.has_telemetry_details()
     }
 
     /// Formats optional explicit telemetry detail rows (`model`, `cost_usd`, token breakdown,
@@ -1542,7 +1583,7 @@ impl MonitorWireState {
         let my = (viewport_h * 0.08).floor().clamp(12.0, 72.0);
         let max_modal_h = (viewport_h - my - 16.0).max(120.0);
         let desired_h: f64 = if self.mode == MonitorOverlay::Monitor {
-            let needed = self.monitor_content_total_height() + 64.0;
+            let needed = self.monitor_content_total_height(self.snapshot.telemetry_detail_line_count()) + 64.0;
             needed.max(578.0)
         } else {
             (viewport_h * 0.83).max(680.0)
@@ -1744,7 +1785,7 @@ impl MonitorWireState {
         }
     }
 
-    fn monitor_pace_height(&self) -> f64 {
+    fn monitor_pace_height(&self, detail_count: usize) -> f64 {
         if !self.snapshot.has_agent_telemetry {
             return 0.0;
         }
@@ -1752,7 +1793,6 @@ impl MonitorWireState {
             || self.snapshot.pace_5h_pct.is_some()
             || self.snapshot.pace_7d_pct.is_some()
             || self.snapshot.pace_delta_pct.is_some();
-        let detail_count = self.snapshot.telemetry_detail_lines().len();
         if !has_gauges && detail_count == 0 {
             return 0.0;
         }
@@ -1785,9 +1825,9 @@ impl MonitorWireState {
         h + 6.0
     }
 
-    fn monitor_content_total_height(&self) -> f64 {
+    fn monitor_content_total_height(&self, detail_count: usize) -> f64 {
         (194.0 + 10.0)
-            + self.monitor_pace_height()
+            + self.monitor_pace_height(detail_count)
             + (self.monitor_fleet_section_height() + 10.0)
             + self.monitor_permissions_section_height()
     }
@@ -1801,7 +1841,13 @@ impl MonitorWireState {
         sink: &mut ModalSink<'_>,
     ) {
         let view_h = (max_y - body_top).max(1.0);
-        let total_h = self.monitor_content_total_height();
+        let detail_lines = if self.snapshot.has_agent_telemetry {
+            self.snapshot.telemetry_detail_lines()
+        } else {
+            Vec::new()
+        };
+        let pace_total = self.monitor_pace_height(detail_lines.len());
+        let total_h = self.monitor_content_total_height(detail_lines.len());
         let max_scroll = (total_h - view_h).max(0.0);
         self.monitor_max_scroll.set(max_scroll);
         let scroll = self.monitor_scroll_offset.clamp(0.0, max_scroll);
@@ -1819,10 +1865,10 @@ impl MonitorWireState {
         }
         cy += 194.0 + 10.0;
         // Section 2: Agent Context & Pace
-        let pace_total = self.monitor_pace_height();
         if pace_total > 0.0 {
-            if cy >= body_top && cy + 84.0 <= max_y {
-                let _ = self.append_pace_section(bx, cy, content_w, max_y, sink);
+            let pace_box_h = pace_total - 10.0;
+            if cy >= body_top && cy + pace_box_h <= max_y {
+                let _ = self.append_pace_section(bx, cy, content_w, max_y, detail_lines, sink);
             }
             cy += pace_total;
         }
@@ -2210,6 +2256,7 @@ impl MonitorWireState {
         cy: f64,
         bw: f64,
         max_y: f64,
+        detail_lines: Vec<String>,
         sink: &mut ModalSink<'_>,
     ) -> f64 {
         let t = &sink.theme.tokens;
@@ -2286,7 +2333,6 @@ impl MonitorWireState {
             let frac = f64::from((50 + clamped).clamp(0, 100)) / 100.0;
             columns.push(("PACE", val_text, frac, sub, col));
         }
-        let detail_lines = self.snapshot.telemetry_detail_lines();
         if columns.is_empty() && detail_lines.is_empty() {
             return cy;
         }
@@ -2404,14 +2450,14 @@ impl MonitorWireState {
         } else {
             content_y + 44.0
         };
-        for (di, line) in detail_lines.iter().enumerate() {
+        for (di, line) in detail_lines.into_iter().enumerate() {
             sink.scene.push_text(SceneText {
                 id: format!("monitor_tele_detail_{di}"),
                 x: pace_x,
                 y: detail_start_y + (di as f64) * 16.0,
                 width: (bw - 20.0).max(24.0),
                 height: 14.0,
-                text: line.clone(),
+                text: line,
                 font_size: 8.5,
                 bold: false,
                 color: if di == 0 { t.text } else { t.muted },
@@ -4264,6 +4310,7 @@ pub fn format_cost_usd(cost: f64) -> Option<String> {
     if !cost.is_finite() || cost < 0.0 {
         return None;
     }
+    let cost = if cost == 0.0 { 0.0 } else { cost };
     if cost > 0.0 && cost < 0.01 {
         Some(format!("${cost:.4}"))
     } else {
@@ -4274,20 +4321,20 @@ pub fn format_cost_usd(cost: f64) -> Option<String> {
 /// Formats structured [`TokenUsage`] counters into a compact single-line breakdown.
 #[must_use]
 pub fn format_token_breakdown(tokens: &TokenUsage) -> Option<String> {
-    let mut parts = Vec::with_capacity(4);
-    if let Some(v) = tokens.input {
-        parts.push(format!("in {}", format_compact_tokens(v)));
-    }
-    if let Some(v) = tokens.output {
-        parts.push(format!("out {}", format_compact_tokens(v)));
-    }
-    if let Some(v) = tokens.cache_read {
-        parts.push(format!("cr {}", format_compact_tokens(v)));
-    }
-    if let Some(v) = tokens.cache_write {
-        parts.push(format!("cw {}", format_compact_tokens(v)));
-    }
     if let Some(total) = tokens.total_tokens() {
+        let mut parts = Vec::with_capacity(4);
+        if let Some(v) = tokens.input {
+            parts.push(format!("in {}", format_compact_tokens(v)));
+        }
+        if let Some(v) = tokens.output {
+            parts.push(format!("out {}", format_compact_tokens(v)));
+        }
+        if let Some(v) = tokens.cache_read {
+            parts.push(format!("cr {}", format_compact_tokens(v)));
+        }
+        if let Some(v) = tokens.cache_write {
+            parts.push(format!("cw {}", format_compact_tokens(v)));
+        }
         return Some(format!(
             "{} tok ({})",
             format_compact_tokens(total),
@@ -4317,48 +4364,63 @@ pub const fn format_attention_kind(kind: OscProgramStatusKind) -> Option<&'stati
     }
 }
 
-/// Strips control/bidi characters, collapses whitespace, and bounds display length.
+fn is_forbidden_telemetry_char(ch: char) -> bool {
+    ch.is_control()
+        || matches!(
+            ch,
+            '\u{061C}'
+                | '\u{200E}'
+                | '\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2066}'..='\u{2069}'
+        )
+}
+
+fn has_visible_telemetry_chars(raw: &str) -> bool {
+    raw.chars()
+        .any(|ch| !ch.is_whitespace() && !is_forbidden_telemetry_char(ch))
+}
+
+/// Strips control/bidi characters, collapses whitespace (`\n`/`\r`/`\t`/spaces), and strictly
+/// bounds display length to `<= max_chars` Unicode scalars without spurious trailing ellipses.
 #[must_use]
 pub fn sanitize_telemetry_display(raw: &str, max_chars: usize) -> String {
     if max_chars == 0 {
         return String::new();
     }
     let mut out = String::new();
-    let mut prev_ws = true;
     let mut count = 0usize;
+    let mut pending_space = false;
     for ch in raw.chars() {
-        if ch.is_control()
-            || matches!(
-                ch,
-                '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
-            )
-        {
-            continue;
-        }
         if ch.is_whitespace() {
-            if !prev_ws {
-                if count + 1 >= max_chars {
-                    out.push('…');
-                    return out;
-                }
-                out.push(' ');
-                count += 1;
-                prev_ws = true;
+            if count > 0 {
+                pending_space = true;
             }
             continue;
         }
-        if count >= max_chars {
-            if out.pop().is_some() {
+        if is_forbidden_telemetry_char(ch) {
+            continue;
+        }
+        let need = usize::from(pending_space) + 1;
+        if count + need > max_chars {
+            if max_chars == 1 {
+                out.clear();
+                out.push('…');
+            } else if count == max_chars {
+                let _ = out.pop();
+                out.push('…');
+            } else {
                 out.push('…');
             }
             return out;
         }
+        if pending_space {
+            out.push(' ');
+            count += 1;
+            pending_space = false;
+        }
         out.push(ch);
         count += 1;
-        prev_ws = false;
-    }
-    if out.ends_with(' ') {
-        out.pop();
     }
     out
 }

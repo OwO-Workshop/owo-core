@@ -9,7 +9,10 @@ use std::marker::PhantomData;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::ptr::{self, NonNull};
 
-use owo_ctl::agent_profile::{parse_osc_program_status, AgentActivitySignal};
+use owo_ctl::agent_profile::{
+    parse_osc_program_status, AgentActivitySignal, MAX_OSC_APP_BYTES, MAX_OSC_TITLE_BYTES,
+    MAX_TELEMETRY_MESSAGE_BYTES, MAX_TELEMETRY_SHORT_FIELD_BYTES,
+};
 
 use crate::kitty_graphics::{KittyGraphics, KittySandboxStatus};
 use crate::osc::{
@@ -91,6 +94,46 @@ impl CallbackState {
             pending_events: Vec::new(),
         }
     }
+    fn record_program_status(&mut self, status: ProgramStatus) {
+        if status.state == ProgramStatusState::Clear {
+            self.osc_agent_signal = None;
+            self.last_program_status = None;
+        } else {
+            if let Some(sig) = status.to_agent_signal() {
+                self.osc_agent_signal = Some(sig);
+                self.pending_events.push(VtEvent::AgentActivity(sig));
+            }
+            self.last_program_status = Some(status.clone());
+        }
+        self.pending_events.push(VtEvent::ProgramStatus(status));
+    }
+}
+
+fn sanitize_osc_text_field(raw: &str, max_bytes: usize) -> String {
+    let mut out = String::new();
+    for ch in raw.chars() {
+        let mapped = if ch.is_whitespace() {
+            ' '
+        } else if ch.is_control()
+            || matches!(
+                ch,
+                '\u{061C}'
+                    | '\u{200E}'
+                    | '\u{200F}'
+                    | '\u{202A}'..='\u{202E}'
+                    | '\u{2066}'..='\u{2069}'
+            )
+        {
+            continue;
+        } else {
+            ch
+        };
+        if out.len().saturating_add(mapped.len_utf8()) > max_bytes {
+            break;
+        }
+        out.push(mapped);
+    }
+    out
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2121,18 +2164,7 @@ unsafe extern "C" fn cb_unknown_sequence(
                 return;
             }
             if let Some(parsed) = parse_osc_program_status(payload) {
-                let status = ProgramStatus::from_osc(parsed);
-                if status.state == ProgramStatusState::Clear {
-                    state.osc_agent_signal = None;
-                    state.last_program_status = None;
-                } else {
-                    if let Some(sig) = status.to_agent_signal() {
-                        state.osc_agent_signal = Some(sig);
-                        state.pending_events.push(VtEvent::AgentActivity(sig));
-                    }
-                    state.last_program_status = Some(status.clone());
-                }
-                state.pending_events.push(VtEvent::ProgramStatus(status));
+                state.record_program_status(ProgramStatus::from_osc(parsed));
             }
         });
     }
@@ -2299,22 +2331,21 @@ unsafe extern "C" fn cb_program_status(
                 state: pstate,
                 kind: ProgramStatusKind::from_raw(r.kind),
                 progress: u8::try_from(r.progress).ok().filter(|&p| p <= 100),
-                id: ghostty_string_to_str(r.id).to_owned(),
-                app: ghostty_string_to_str(r.app).to_owned(),
-                title: ghostty_string_to_str(r.title).to_owned(),
-                message: ghostty_string_to_str(r.message).to_owned(),
+                id: sanitize_osc_text_field(
+                    ghostty_string_to_str(r.id),
+                    MAX_TELEMETRY_SHORT_FIELD_BYTES,
+                ),
+                app: sanitize_osc_text_field(ghostty_string_to_str(r.app), MAX_OSC_APP_BYTES),
+                title: sanitize_osc_text_field(
+                    ghostty_string_to_str(r.title),
+                    MAX_OSC_TITLE_BYTES,
+                ),
+                message: sanitize_osc_text_field(
+                    ghostty_string_to_str(r.message),
+                    MAX_TELEMETRY_MESSAGE_BYTES,
+                ),
             };
-            if status.state == ProgramStatusState::Clear {
-                state.osc_agent_signal = None;
-                state.last_program_status = None;
-            } else {
-                if let Some(sig) = status.to_agent_signal() {
-                    state.osc_agent_signal = Some(sig);
-                    state.pending_events.push(VtEvent::AgentActivity(sig));
-                }
-                state.last_program_status = Some(status.clone());
-            }
-            state.pending_events.push(VtEvent::ProgramStatus(status));
+            state.record_program_status(status);
         });
     }
 }
