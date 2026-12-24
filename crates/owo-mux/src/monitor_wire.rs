@@ -9,6 +9,7 @@
 use std::cell::Cell;
 use std::collections::BTreeMap;
 
+use owo_ctl::agent_profile::{OscProgramStatusKind, TokenUsage};
 use owo_ctl::LayoutRect;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -422,6 +423,12 @@ pub struct MonitorSnapshot {
     pub pace_delta_pct: Option<i16>,
     pub pace_5h_reset: Option<String>,
     pub pace_7d_reset: Option<String>,
+    pub model: Option<String>,
+    pub cost_usd: Option<f64>,
+    pub tokens: Option<TokenUsage>,
+    pub progress: Option<u8>,
+    pub attention_kind: Option<OscProgramStatusKind>,
+    pub attention_message: Option<String>,
     pub daemons: Vec<DaemonHealthRow>,
     pub permissions: Vec<PermissionHealthRow>,
     pub active_permission_guide: Option<PermissionGuideState>,
@@ -465,6 +472,12 @@ impl MonitorSnapshot {
             pace_delta_pct: None,
             pace_5h_reset: Some("reset 2h 14m".into()),
             pace_7d_reset: Some("reset 4d 11h".into()),
+            model: None,
+            cost_usd: None,
+            tokens: None,
+            progress: None,
+            attention_kind: None,
+            attention_message: None,
             daemons: vec![
                 mk("owod", "owod", 0.0, 11),
                 mk("ptyd", "owo-ptyd", 0.6, 24),
@@ -506,6 +519,12 @@ impl MonitorSnapshot {
             pace_delta_pct: None,
             pace_5h_reset: None,
             pace_7d_reset: None,
+            model: None,
+            cost_usd: None,
+            tokens: None,
+            progress: None,
+            attention_kind: None,
+            attention_message: None,
             daemons: crate::live_data::CANONICAL_DAEMONS
                 .iter()
                 .map(|(sid, display)| DaemonHealthRow {
@@ -525,6 +544,62 @@ impl MonitorSnapshot {
             updater_cutting_edge: false,
             installed_commits: BTreeMap::new(),
         }
+    }
+
+    /// Returns `true` when at least one agent telemetry gauge or explicit metadata field is set.
+    #[must_use]
+    pub fn has_any_agent_telemetry(&self) -> bool {
+        self.ctx_pct.is_some()
+            || self.pace_5h_pct.is_some()
+            || self.pace_7d_pct.is_some()
+            || self.pace_delta_pct.is_some()
+            || !self.telemetry_detail_lines().is_empty()
+    }
+
+    /// Formats optional explicit telemetry detail rows (`model`, `cost_usd`, token breakdown,
+    /// `progress`, `attention_kind`/`attention_message`) with Pillar 6 truthful omission.
+    #[must_use]
+    pub fn telemetry_detail_lines(&self) -> Vec<String> {
+        let mut lines = Vec::new();
+        let mut usage_parts = Vec::new();
+        if let Some(ref model) = self.model {
+            let clean = sanitize_telemetry_display(model, 48);
+            if !clean.is_empty() {
+                usage_parts.push(clean);
+            }
+        }
+        if let Some(cost) = self.cost_usd.and_then(format_cost_usd) {
+            usage_parts.push(cost);
+        }
+        if let Some(ref tokens) = self.tokens {
+            if let Some(tok_str) = format_token_breakdown(tokens) {
+                usage_parts.push(tok_str);
+            }
+        }
+        if !usage_parts.is_empty() {
+            lines.push(usage_parts.join(" · "));
+        }
+
+        let mut status_parts = Vec::new();
+        if let Some(p) = self.progress {
+            status_parts.push(format!("progress {}%", p.min(100)));
+        }
+        let kind_lbl = self.attention_kind.and_then(format_attention_kind);
+        let msg_clean = self
+            .attention_message
+            .as_deref()
+            .map(|m| sanitize_telemetry_display(m, 64))
+            .filter(|m| !m.is_empty());
+        match (kind_lbl, msg_clean) {
+            (Some(k), Some(m)) => status_parts.push(format!("[{k}] {m}")),
+            (Some(k), None) => status_parts.push(format!("[{k}]")),
+            (None, Some(m)) => status_parts.push(m),
+            (None, None) => {}
+        }
+        if !status_parts.is_empty() {
+            lines.push(status_parts.join(" · "));
+        }
+        lines
     }
 
     /// Count of online daemons exhibiting a running-vs-installed commit mismatch.
@@ -1673,15 +1748,16 @@ impl MonitorWireState {
         if !self.snapshot.has_agent_telemetry {
             return 0.0;
         }
-        let has_any = self.snapshot.ctx_pct.is_some()
+        let has_gauges = self.snapshot.ctx_pct.is_some()
             || self.snapshot.pace_5h_pct.is_some()
             || self.snapshot.pace_7d_pct.is_some()
             || self.snapshot.pace_delta_pct.is_some();
-        if has_any {
-            84.0 + 10.0
-        } else {
-            0.0
+        let detail_count = self.snapshot.telemetry_detail_lines().len();
+        if !has_gauges && detail_count == 0 {
+            return 0.0;
         }
+        let base = if has_gauges { 84.0 } else { 34.0 };
+        base + (detail_count as f64) * 16.0 + 10.0
     }
 
     fn monitor_fleet_section_height(&self) -> f64 {
@@ -2210,10 +2286,12 @@ impl MonitorWireState {
             let frac = f64::from((50 + clamped).clamp(0, 100)) / 100.0;
             columns.push(("PACE", val_text, frac, sub, col));
         }
-        if columns.is_empty() {
+        let detail_lines = self.snapshot.telemetry_detail_lines();
+        if columns.is_empty() && detail_lines.is_empty() {
             return cy;
         }
-        let pace_h = 84.0;
+        let base_h = if columns.is_empty() { 34.0 } else { 84.0 };
+        let pace_h = base_h + (detail_lines.len() as f64) * 16.0;
         if cy + pace_h > max_y {
             return cy;
         }
@@ -2240,84 +2318,106 @@ impl MonitorWireState {
             &self.snapshot.session_label,
         );
         let pace_x = bx + 10.0;
-        let col_gap = 10.0;
-        let col_count = columns.len() as f64;
-        let pace_w = ((bw - 20.0 - col_gap * (col_count - 1.0)) / col_count).max(24.0);
-        let track_fill = subtle_track_bg(sink.theme);
-        for (pi, (lbl, val_str, frac, sub, col)) in columns.iter().enumerate() {
-            let px = pace_x + (pi as f64) * (pace_w + col_gap);
-            sink.scene.push_text(SceneText {
-                id: format!("monitor_pace_lbl_{pi}"),
-                x: px,
-                y: content_y,
-                width: pace_w * 0.62,
-                height: 14.0,
-                text: (*lbl).to_owned(),
-                font_size: 9.5,
-                bold: true,
-                color: t.text,
-                align: TextAlign::Left,
-                z_layer: Z_MODAL,
-            });
-            sink.scene.push_text(SceneText {
-                id: format!("monitor_pace_pct_{pi}"),
-                x: px + pace_w * 0.62,
-                y: content_y,
-                width: pace_w * 0.38,
-                height: 14.0,
-                text: val_str.clone(),
-                font_size: 9.5,
-                bold: false,
-                color: t.text,
-                align: TextAlign::Right,
-                z_layer: Z_MODAL,
-            });
-            sink.scene.push_quad(
-                SceneQuad::new(
-                    format!("monitor_pace_track_{pi}"),
-                    "decoration",
-                    px,
-                    content_y + 16.0,
-                    pace_w,
-                    7.0,
-                    track_fill,
-                )
-                .with_z_layer(Z_MODAL),
-            );
-            let fill_w = if *frac <= 0.0 {
-                0.0
-            } else {
-                (pace_w * frac.clamp(0.0, 1.0)).max(2.0).min(pace_w)
-            };
-            if fill_w > 0.0 {
-                sink.scene.push_quad(
-                    SceneQuad::new(
-                        format!("monitor_pace_fill_{pi}"),
-                        "decoration",
-                        px,
-                        content_y + 16.0,
-                        fill_w,
-                        7.0,
-                        *col,
-                    )
-                    .with_z_layer(Z_MODAL),
-                );
-            }
-            if !sub.is_empty() {
+        if !columns.is_empty() {
+            let col_gap = 10.0;
+            let col_count = columns.len() as f64;
+            let pace_w = ((bw - 20.0 - col_gap * (col_count - 1.0)) / col_count).max(24.0);
+            let track_fill = subtle_track_bg(sink.theme);
+            for (pi, (lbl, val_str, frac, sub, col)) in columns.iter().enumerate() {
+                let px = pace_x + (pi as f64) * (pace_w + col_gap);
                 sink.scene.push_text(SceneText {
-                    id: format!("monitor_pace_sub_{pi}"),
+                    id: format!("monitor_pace_lbl_{pi}"),
                     x: px,
-                    y: content_y + 26.0,
-                    width: pace_w,
+                    y: content_y,
+                    width: pace_w * 0.62,
                     height: 14.0,
-                    text: sub.clone(),
-                    font_size: 8.5,
-                    bold: false,
-                    color: t.muted,
+                    text: (*lbl).to_owned(),
+                    font_size: 9.5,
+                    bold: true,
+                    color: t.text,
                     align: TextAlign::Left,
                     z_layer: Z_MODAL,
                 });
+                sink.scene.push_text(SceneText {
+                    id: format!("monitor_pace_pct_{pi}"),
+                    x: px + pace_w * 0.62,
+                    y: content_y,
+                    width: pace_w * 0.38,
+                    height: 14.0,
+                    text: val_str.clone(),
+                    font_size: 9.5,
+                    bold: false,
+                    color: t.text,
+                    align: TextAlign::Right,
+                    z_layer: Z_MODAL,
+                });
+                sink.scene.push_quad(
+                    SceneQuad::new(
+                        format!("monitor_pace_track_{pi}"),
+                        "decoration",
+                        px,
+                        content_y + 16.0,
+                        pace_w,
+                        7.0,
+                        track_fill,
+                    )
+                    .with_z_layer(Z_MODAL),
+                );
+                let fill_w = if *frac <= 0.0 {
+                    0.0
+                } else {
+                    (pace_w * frac.clamp(0.0, 1.0)).max(2.0).min(pace_w)
+                };
+                if fill_w > 0.0 {
+                    sink.scene.push_quad(
+                        SceneQuad::new(
+                            format!("monitor_pace_fill_{pi}"),
+                            "decoration",
+                            px,
+                            content_y + 16.0,
+                            fill_w,
+                            7.0,
+                            *col,
+                        )
+                        .with_z_layer(Z_MODAL),
+                    );
+                }
+                if !sub.is_empty() {
+                    sink.scene.push_text(SceneText {
+                        id: format!("monitor_pace_sub_{pi}"),
+                        x: px,
+                        y: content_y + 26.0,
+                        width: pace_w,
+                        height: 14.0,
+                        text: sub.clone(),
+                        font_size: 8.5,
+                        bold: false,
+                        color: t.muted,
+                        align: TextAlign::Left,
+                        z_layer: Z_MODAL,
+                    });
+                }
             }
+        }
+        let detail_start_y = if columns.is_empty() {
+            content_y
+        } else {
+            content_y + 44.0
+        };
+        for (di, line) in detail_lines.iter().enumerate() {
+            sink.scene.push_text(SceneText {
+                id: format!("monitor_tele_detail_{di}"),
+                x: pace_x,
+                y: detail_start_y + (di as f64) * 16.0,
+                width: (bw - 20.0).max(24.0),
+                height: 14.0,
+                text: line.clone(),
+                font_size: 8.5,
+                bold: false,
+                color: if di == 0 { t.text } else { t.muted },
+                align: TextAlign::Left,
+                z_layer: Z_MODAL,
+            });
         }
         cy + pace_h + 10.0
     }
@@ -4140,4 +4240,125 @@ fn truncate_line(line: &str, max_c: usize) -> String {
     let mut s: String = line.chars().take(max_c.saturating_sub(3)).collect();
     s.push_str("...");
     s
+}
+
+/// Formats a token count compactly (`950`, `1.2k`, `2.5M`).
+#[must_use]
+pub fn format_compact_tokens(n: u64) -> String {
+    if n < 1_000 {
+        return n.to_string();
+    }
+    let (scaled, suffix) = if n < 1_000_000 {
+        ((n as f64) / 1_000.0, "k")
+    } else {
+        ((n as f64) / 1_000_000.0, "M")
+    };
+    let s = format!("{scaled:.1}");
+    let trimmed = s.strip_suffix(".0").unwrap_or(&s);
+    format!("{trimmed}{suffix}")
+}
+
+/// Formats a finite non-negative USD cost truthfully (`$0.12`, `$0.0042`).
+#[must_use]
+pub fn format_cost_usd(cost: f64) -> Option<String> {
+    if !cost.is_finite() || cost < 0.0 {
+        return None;
+    }
+    if cost > 0.0 && cost < 0.01 {
+        Some(format!("${cost:.4}"))
+    } else {
+        Some(format!("${cost:.2}"))
+    }
+}
+
+/// Formats structured [`TokenUsage`] counters into a compact single-line breakdown.
+#[must_use]
+pub fn format_token_breakdown(tokens: &TokenUsage) -> Option<String> {
+    let mut parts = Vec::with_capacity(4);
+    if let Some(v) = tokens.input {
+        parts.push(format!("in {}", format_compact_tokens(v)));
+    }
+    if let Some(v) = tokens.output {
+        parts.push(format!("out {}", format_compact_tokens(v)));
+    }
+    if let Some(v) = tokens.cache_read {
+        parts.push(format!("cr {}", format_compact_tokens(v)));
+    }
+    if let Some(v) = tokens.cache_write {
+        parts.push(format!("cw {}", format_compact_tokens(v)));
+    }
+    if let Some(total) = tokens.total_tokens() {
+        return Some(format!(
+            "{} tok ({})",
+            format_compact_tokens(total),
+            parts.join(" / ")
+        ));
+    }
+    if let (Some(used), Some(win)) = (tokens.context_used, tokens.context_window) {
+        if win > 0 {
+            return Some(format!(
+                "ctx {}/{}",
+                format_compact_tokens(used),
+                format_compact_tokens(win)
+            ));
+        }
+    }
+    None
+}
+
+/// Maps a non-empty [`OscProgramStatusKind`] to its lowercase display badge.
+#[must_use]
+pub const fn format_attention_kind(kind: OscProgramStatusKind) -> Option<&'static str> {
+    match kind {
+        OscProgramStatusKind::None => None,
+        OscProgramStatusKind::Permission => Some("permission"),
+        OscProgramStatusKind::Question => Some("question"),
+        OscProgramStatusKind::Auth => Some("auth"),
+    }
+}
+
+/// Strips control/bidi characters, collapses whitespace, and bounds display length.
+#[must_use]
+pub fn sanitize_telemetry_display(raw: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    let mut out = String::new();
+    let mut prev_ws = true;
+    let mut count = 0usize;
+    for ch in raw.chars() {
+        if ch.is_control()
+            || matches!(
+                ch,
+                '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+            )
+        {
+            continue;
+        }
+        if ch.is_whitespace() {
+            if !prev_ws {
+                if count + 1 >= max_chars {
+                    out.push('…');
+                    return out;
+                }
+                out.push(' ');
+                count += 1;
+                prev_ws = true;
+            }
+            continue;
+        }
+        if count >= max_chars {
+            if out.pop().is_some() {
+                out.push('…');
+            }
+            return out;
+        }
+        out.push(ch);
+        count += 1;
+        prev_ws = false;
+    }
+    if out.ends_with(' ') {
+        out.pop();
+    }
+    out
 }

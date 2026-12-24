@@ -22,7 +22,8 @@ use crate::render_target::{
 pub use crate::terminal_input::{TerminalModifiers, TerminalMouseAction, TerminalMouseButton};
 use crate::terminal_surface::{OwOMetalSurface, TerminalSurface, TERM_PAD_X, TERM_PAD_Y};
 pub use crate::terminal_vt::{
-    parse_osc7_cwd, validate_hyperlink_uri, TerminalColor, TerminalError,
+    parse_osc7_cwd, validate_hyperlink_uri, ProgramStatus, ProgramStatusKind, ProgramStatusState,
+    ProgressReport, ProgressState, SessionResume, TerminalColor, TerminalError,
     MAX_VIEWER_SCROLLBACK_BYTES,
 };
 use crate::terminal_vt::{
@@ -412,6 +413,24 @@ impl Vt100Screen {
     #[must_use]
     pub fn osc_agent_signal(&self) -> Option<AgentActivitySignal> {
         self.surface.vt_ref().osc_agent_signal()
+    }
+
+    /// Returns the latest structured Rex `OSC 7501` / `OSC 21337` program status report, if active.
+    #[must_use]
+    pub fn last_program_status(&self) -> Option<&ProgramStatus> {
+        self.surface.vt_ref().last_program_status()
+    }
+
+    /// Returns the latest `OSC 9;4` terminal progress report, if active.
+    #[must_use]
+    pub fn last_progress(&self) -> Option<ProgressReport> {
+        self.surface.vt_ref().last_progress()
+    }
+
+    /// Returns the latest validated `OSC 7577` session resume metadata, if active.
+    #[must_use]
+    pub fn last_session_resume(&self) -> Option<&SessionResume> {
+        self.surface.vt_ref().last_session_resume()
     }
 
     #[must_use]
@@ -811,7 +830,10 @@ impl Vt100Screen {
                 }
                 VtEvent::TitleChanged(_)
                 | VtEvent::Bell
-                | VtEvent::AgentActivity(_) => {}
+                | VtEvent::AgentActivity(_)
+                | VtEvent::ProgramStatus(_)
+                | VtEvent::ProgressReport(_)
+                | VtEvent::SessionResume(_) => {}
             }
         }
     }
@@ -1072,6 +1094,24 @@ impl PtyStreamTerminal {
 
     pub fn screen_mut(&mut self) -> &mut Vt100Screen {
         &mut self.screen
+    }
+
+    /// Returns the latest structured Rex `OSC 7501` / `OSC 21337` program status report, if active.
+    #[must_use]
+    pub fn last_program_status(&self) -> Option<&ProgramStatus> {
+        self.screen.last_program_status()
+    }
+
+    /// Returns the latest `OSC 9;4` terminal progress report, if active.
+    #[must_use]
+    pub fn last_progress(&self) -> Option<ProgressReport> {
+        self.screen.last_progress()
+    }
+
+    /// Returns the latest validated `OSC 7577` session resume metadata, if active.
+    #[must_use]
+    pub fn last_session_resume(&self) -> Option<&SessionResume> {
+        self.screen.last_session_resume()
     }
 
     #[must_use]

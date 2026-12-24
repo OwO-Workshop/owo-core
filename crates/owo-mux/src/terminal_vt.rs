@@ -12,6 +12,10 @@ use std::ops::{BitOr, BitOrAssign};
 use std::sync::Arc;
 
 use owo_ctl::agent_profile::AgentActivitySignal;
+pub use owo_ghostty_vt::{
+    ProgramStatus, ProgramStatusKind, ProgramStatusState, ProgressReport, ProgressState,
+    SessionResume,
+};
 
 use crate::palette::ResolvedTheme;
 use crate::render_target::ColorRgba;
@@ -282,6 +286,9 @@ pub enum VtEvent {
     ClipboardStore(String),
     PtyWrite(Vec<u8>),
     AgentActivity(AgentActivitySignal),
+    ProgramStatus(ProgramStatus),
+    ProgressReport(ProgressReport),
+    SessionResume(SessionResume),
 }
 
 /// Column damage bounds for a single 0-based visible row.
@@ -478,6 +485,15 @@ pub trait TerminalVt {
     fn cwd(&self) -> Option<&str>;
     fn cwd_host(&self) -> &str;
     fn osc_agent_signal(&self) -> Option<AgentActivitySignal>;
+    fn last_program_status(&self) -> Option<&ProgramStatus> {
+        None
+    }
+    fn last_progress(&self) -> Option<ProgressReport> {
+        None
+    }
+    fn last_session_resume(&self) -> Option<&SessionResume> {
+        None
+    }
     fn bell_count(&self) -> u64;
     /// Drains and resets accumulated viewport damage since the previous call.
     fn take_damage(&mut self) -> VtDamage;
@@ -587,7 +603,8 @@ mod ghostty_adapter {
 
     use super::{
         CellAttrs, CellView, CommandOutputSpan, CursorShape, CursorState, FeedMode,
-        HyperlinkTarget, RowSemanticPrompt, TermModes, TerminalColor, TerminalError,
+        HyperlinkTarget, ProgramStatus, ProgressReport, RowSemanticPrompt, SessionResume,
+        TermModes, TerminalColor, TerminalError,
         TerminalImageLayer, TerminalImagePlacement, TerminalVt, UnderlineStyle, VtDamage, VtEvent,
         VtLineDamage, VtPaletteRgb, MAX_VIEWER_SCROLLBACK_BYTES,
     };
@@ -956,9 +973,10 @@ mod ghostty_adapter {
                 GhosttyVtEvent::ClipboardStore(s) => out.push(VtEvent::ClipboardStore(s)),
                 GhosttyVtEvent::PtyWrite(b) => out.push(VtEvent::PtyWrite(b)),
                 GhosttyVtEvent::AgentActivity(sig) => out.push(VtEvent::AgentActivity(sig)),
-                GhosttyVtEvent::ProgramStatus(_)
-                | GhosttyVtEvent::SemanticPrompt(_)
-                | GhosttyVtEvent::ProgressReport(_)
+                GhosttyVtEvent::ProgramStatus(status) => out.push(VtEvent::ProgramStatus(status)),
+                GhosttyVtEvent::ProgressReport(report) => out.push(VtEvent::ProgressReport(report)),
+                GhosttyVtEvent::SessionResume(resume) => out.push(VtEvent::SessionResume(resume)),
+                GhosttyVtEvent::SemanticPrompt(_)
                 | GhosttyVtEvent::DesktopNotification(_)
                 | GhosttyVtEvent::ResizeWindow { .. } => {}
             }
@@ -1479,6 +1497,18 @@ mod ghostty_adapter {
 
         fn osc_agent_signal(&self) -> Option<AgentActivitySignal> {
             self.inner.osc_agent_signal()
+        }
+
+        fn last_program_status(&self) -> Option<&ProgramStatus> {
+            self.inner.last_program_status()
+        }
+
+        fn last_progress(&self) -> Option<ProgressReport> {
+            self.inner.last_progress()
+        }
+
+        fn last_session_resume(&self) -> Option<&SessionResume> {
+            self.inner.last_session_resume()
         }
 
         fn bell_count(&self) -> u64 {

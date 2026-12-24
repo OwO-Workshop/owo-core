@@ -1,7 +1,10 @@
 //! OSC parsing helpers and structured shell/agent signal types (`OSC 7`, `OSC 8`, `OSC 9`,
-//! `OSC 133`, `OSC 7501`, and OwO custom `OSC 21337`).
+//! `OSC 133`, `OSC 7501`, `OSC 7577`, and OwO custom `OSC 21337`).
 
-use owo_ctl::agent_profile::AgentActivitySignal;
+use owo_ctl::agent_profile::{
+    AgentActivitySignal, OscProgramStatus, OscProgramStatusKind, OscProgramStatusState,
+};
+pub use owo_ctl::agent_profile::{parse_osc_session_resume, OscSessionResume as SessionResume};
 
 use crate::sys;
 
@@ -166,6 +169,34 @@ pub struct ProgramStatus {
 }
 
 impl ProgramStatus {
+    /// Converts a parsed [`OscProgramStatus`] (e.g. from `OSC 21337`) into [`ProgramStatus`].
+    #[must_use]
+    pub fn from_osc(status: OscProgramStatus) -> Self {
+        let state = match status.state {
+            OscProgramStatusState::Idle => ProgramStatusState::Idle,
+            OscProgramStatusState::Working => ProgramStatusState::Working,
+            OscProgramStatusState::Done => ProgramStatusState::Done,
+            OscProgramStatusState::Blocked => ProgramStatusState::Blocked,
+            OscProgramStatusState::Error => ProgramStatusState::Error,
+            OscProgramStatusState::Clear => ProgramStatusState::Clear,
+        };
+        let kind = match status.kind {
+            OscProgramStatusKind::None => ProgramStatusKind::None,
+            OscProgramStatusKind::Permission => ProgramStatusKind::Permission,
+            OscProgramStatusKind::Question => ProgramStatusKind::Question,
+            OscProgramStatusKind::Auth => ProgramStatusKind::Auth,
+        };
+        Self {
+            state,
+            kind,
+            progress: status.progress,
+            id: status.id.unwrap_or_default(),
+            app: status.app.unwrap_or_default(),
+            title: status.title.unwrap_or_default(),
+            message: status.message.unwrap_or_default(),
+        }
+    }
+
     /// Maps a structured Rex `OSC 7501` status report into an OwO [`AgentActivitySignal`].
     ///
     /// Returns `None` for [`ProgramStatusState::Clear`] (signaling the caller to clear active state).
