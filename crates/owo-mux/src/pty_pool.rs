@@ -20,18 +20,13 @@ use std::sync::{mpsc, Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use owo_ctl::agent_profile::AgentActivitySignal;
 use owo_ctl::io_poll::{FdPoller, FdPollerWaker, PollEvent, PollInterest};
 use owo_ctl::qos::{set_current_thread_qos, ThreadQos};
 
 use crate::left_rail::SessionLinkState;
 use crate::pty_transport::{PtyTransport, PTY_MAX_POLL_READ_BYTES};
 use crate::terminal_pane::ReplayFrameDecoder;
-use crate::terminal_vt::{
-    CellAttrs, CellView, CommandOutputSpan, CursorState, FeedMode, GhosttyVt, HyperlinkTarget,
-    ProgramStatus, ProgressReport, RowSemanticPrompt, SessionResume, TermModes, TerminalError,
-    TerminalImagePlacement, TerminalVt, VtDamage, VtEvent, VtPaletteRgb,
-};
+use crate::terminal_vt::{CellAttrs, CellView, FeedMode, GhosttyVt, TerminalError, VtEvent};
 
 /// Upper bound on `QOS_CLASS_USER_INTERACTIVE` shard threads in [`PtyWorkerPool`].
 pub const PTY_POOL_MAX_SHARDS: usize = 8;
@@ -193,6 +188,48 @@ impl SessionSlot {
         })
     }
 
+    /// Executes `f` while holding the inner [`GhosttyVt`] mutex once for a coherent snapshot read.
+    pub fn with_vt<R>(&self, f: impl FnOnce(&GhosttyVt) -> R) -> R {
+        let vt = lock_unpoisoned(&self.vt);
+        f(&vt)
+    }
+
+    /// Executes `f` while holding the inner [`GhosttyVt`] mutex once for a coherent mutation.
+    pub fn with_vt_mut<R>(&self, f: impl FnOnce(&mut GhosttyVt) -> R) -> R {
+        let mut vt = lock_unpoisoned(&self.vt);
+        f(&mut vt)
+    }
+
+    /// Snapshots visible row `vis_row` under the VT mutex and invokes `f` after unlocking,
+    /// so re-entrant callbacks (e.g. `hovered_link_span_in_vt` -> `hyperlink_at_abs`) never deadlock.
+    pub fn visit_visible_row(&self, vis_row: usize, f: &mut dyn FnMut(CellView<'_>)) {
+        let arena = {
+            let vt = lock_unpoisoned(&self.vt);
+            let mut arena = CellSnapshotArena::with_capacity(usize::from(vt.cols()));
+            vt.visit_visible_row(vis_row, &mut |cell| arena.push(cell));
+            arena
+        };
+        for cell in &arena.cells {
+            f(arena.view(cell));
+        }
+    }
+
+    /// Snapshots absolute row `abs_row` under the VT mutex and invokes `f` after unlocking.
+    pub fn visit_abs_row(&self, abs_row: usize, f: &mut dyn FnMut(CellView<'_>)) -> bool {
+        let (found, arena) = {
+            let vt = lock_unpoisoned(&self.vt);
+            let mut arena = CellSnapshotArena::with_capacity(usize::from(vt.cols()));
+            let ok = vt.visit_abs_row(abs_row, &mut |cell| arena.push(cell));
+            (ok, arena)
+        };
+        if found {
+            for cell in &arena.cells {
+                f(arena.view(cell));
+            }
+        }
+        found
+    }
+
     /// Marks whether this session is currently the visible active tab.
     pub fn set_active(&self, active: bool) {
         self.is_active.store(active, Ordering::Release);
@@ -321,7 +358,6 @@ impl SessionSlot {
 }
 
 struct CompactCell {
-    row: usize,
     col: u16,
     ch: char,
     width: u8,
@@ -349,7 +385,7 @@ impl CellSnapshotArena {
         }
     }
 
-    fn push(&mut self, row: usize, cell: CellView<'_>) {
+    fn push(&mut self, cell: CellView<'_>) {
         let zw_start = self.zerowidth.len() as u32;
         let zw_len = u16::try_from(cell.zerowidth.len()).unwrap_or(u16::MAX);
         if zw_len > 0 {
@@ -377,7 +413,6 @@ impl CellSnapshotArena {
             }
         };
         self.cells.push(CompactCell {
-            row,
             col: cell.col,
             ch: cell.ch,
             width: cell.width,
@@ -408,372 +443,6 @@ impl CellSnapshotArena {
             hyperlink_uri,
             selected: false,
         }
-    }
-}
-
-/// Summary of metadata fields that changed during [`SharedGhosttyVt::sync_metadata`].
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) struct VtMetaChanges {
-    pub title_or_status_changed: bool,
-    pub cwd_changed: bool,
-}
-
-#[derive(Debug, Clone, Default)]
-struct VtMetaCache {
-    title: Option<String>,
-    cwd: Option<String>,
-    cwd_host: String,
-    last_program_status: Option<ProgramStatus>,
-    last_session_resume: Option<SessionResume>,
-    image_placements: Vec<TerminalImagePlacement>,
-}
-
-impl VtMetaCache {
-    fn sync_from_vt(&mut self, vt: &GhosttyVt) -> VtMetaChanges {
-        let mut changes = VtMetaChanges::default();
-        let next_title = vt.title();
-        if self.title.as_deref() != next_title {
-            self.title = next_title.map(str::to_owned);
-            changes.title_or_status_changed = true;
-        }
-        let next_cwd = vt.cwd();
-        let next_host = vt.cwd_host();
-        if self.cwd.as_deref() != next_cwd || self.cwd_host != next_host {
-            self.cwd = next_cwd.map(str::to_owned);
-            self.cwd_host.clear();
-            self.cwd_host.push_str(next_host);
-            changes.cwd_changed = self.cwd.is_some();
-        }
-        let next_ps = vt.last_program_status();
-        if self.last_program_status.as_ref() != next_ps {
-            self.last_program_status = next_ps.cloned();
-            changes.title_or_status_changed = true;
-        }
-        let next_resume = vt.last_session_resume();
-        if self.last_session_resume.as_ref() != next_resume {
-            self.last_session_resume = next_resume.cloned();
-        }
-        let next_imgs = vt.image_placements();
-        if self.image_placements.as_slice() != next_imgs {
-            self.image_placements.clear();
-            self.image_placements.extend_from_slice(next_imgs);
-        }
-        changes
-    }
-}
-
-/// [`TerminalVt`] facade over `Arc<SessionSlot>` allowing a [`PtyWorkerPool`] shard thread and
-/// Thread 1's [`crate::terminal_surface::OwOMetalSurface`] to share a single [`GhosttyVt`]
-/// directly with zero shadow grid.
-#[derive(Debug)]
-pub struct SharedGhosttyVt {
-    slot: Arc<SessionSlot>,
-    meta: VtMetaCache,
-}
-
-impl SharedGhosttyVt {
-    /// Creates an infallible default `80x24` shared VT slot.
-    #[must_use]
-    pub fn default_80x24() -> Self {
-        Self::from_slot(SessionSlot::new(GhosttyVt::default_80x24(), true))
-    }
-
-    /// Creates a new `cols x rows` shared VT slot.
-    pub fn new(cols: u16, rows: u16) -> Result<Self, TerminalError> {
-        Ok(Self::from_slot(SessionSlot::new(
-            GhosttyVt::new(cols, rows)?,
-            true,
-        )))
-    }
-
-    /// Wraps an existing `Arc<SessionSlot>`.
-    #[must_use]
-    pub fn from_slot(slot: Arc<SessionSlot>) -> Self {
-        let mut meta = VtMetaCache::default();
-        {
-            let vt = lock_unpoisoned(&slot.vt);
-            let _ = meta.sync_from_vt(&vt);
-        }
-        Self { slot, meta }
-    }
-
-    /// Returns the underlying `Arc<SessionSlot>` shared with the PTY worker shard.
-    #[must_use]
-    pub const fn slot(&self) -> &Arc<SessionSlot> {
-        &self.slot
-    }
-
-    /// Refreshes cached borrowed metadata (`title`, `cwd`, `ProgramStatus`, `SessionResume`,
-    /// Kitty placements) from the inner `GhosttyVt`, returning which fields changed so overflow
-    /// in `MAX_SLOT_EVENTS` can never silently drop title/CWD dirty flags.
-    pub(crate) fn sync_metadata(&mut self) -> VtMetaChanges {
-        let vt = lock_unpoisoned(&self.slot.vt);
-        self.meta.sync_from_vt(&vt)
-    }
-}
-
-impl TerminalVt for SharedGhosttyVt {
-    fn cols(&self) -> u16 {
-        lock_unpoisoned(&self.slot.vt).cols()
-    }
-
-    fn rows(&self) -> u16 {
-        lock_unpoisoned(&self.slot.vt).rows()
-    }
-
-    fn generation(&self) -> u64 {
-        lock_unpoisoned(&self.slot.vt).generation()
-    }
-
-    fn resize(&mut self, cols: u16, rows: u16) -> Result<(), TerminalError> {
-        let mut vt = lock_unpoisoned(&self.slot.vt);
-        vt.resize(cols, rows)?;
-        let _ = self.meta.sync_from_vt(&vt);
-        Ok(())
-    }
-
-    fn feed_bytes(&mut self, data: &[u8], mode: FeedMode, out_events: &mut Vec<VtEvent>) {
-        let mut vt = lock_unpoisoned(&self.slot.vt);
-        vt.feed_bytes(data, mode, out_events);
-        let _ = self.meta.sync_from_vt(&vt);
-    }
-
-    fn modes(&self) -> TermModes {
-        lock_unpoisoned(&self.slot.vt).modes()
-    }
-
-    fn cursor(&self) -> CursorState {
-        lock_unpoisoned(&self.slot.vt).cursor()
-    }
-
-    fn scroll_offset(&self) -> usize {
-        lock_unpoisoned(&self.slot.vt).scroll_offset()
-    }
-
-    fn scrollback_len(&self) -> usize {
-        lock_unpoisoned(&self.slot.vt).scrollback_len()
-    }
-
-    fn scrollback_bytes(&self) -> usize {
-        lock_unpoisoned(&self.slot.vt).scrollback_bytes()
-    }
-
-    fn scroll_region(&self) -> (u16, u16) {
-        lock_unpoisoned(&self.slot.vt).scroll_region()
-    }
-
-    fn scroll_lines(&mut self, delta: isize) {
-        let mut vt = lock_unpoisoned(&self.slot.vt);
-        vt.scroll_lines(delta);
-        let _ = self.meta.sync_from_vt(&vt);
-    }
-
-    fn scroll_to_bottom(&mut self) {
-        let mut vt = lock_unpoisoned(&self.slot.vt);
-        vt.scroll_to_bottom();
-        let _ = self.meta.sync_from_vt(&vt);
-    }
-
-    fn clear_scrollback(&mut self) {
-        let mut vt = lock_unpoisoned(&self.slot.vt);
-        vt.clear_scrollback();
-        let _ = self.meta.sync_from_vt(&vt);
-    }
-
-    fn is_synchronized_update_active(&self) -> bool {
-        lock_unpoisoned(&self.slot.vt).is_synchronized_update_active()
-    }
-
-    fn flush_expired_sync_update(&mut self, out_events: &mut Vec<VtEvent>) -> bool {
-        let mut vt = lock_unpoisoned(&self.slot.vt);
-        let flushed = vt.flush_expired_sync_update(out_events);
-        if flushed {
-            let _ = self.meta.sync_from_vt(&vt);
-        }
-        flushed
-    }
-
-    fn force_flush_sync_update(&mut self, out_events: &mut Vec<VtEvent>) {
-        let mut vt = lock_unpoisoned(&self.slot.vt);
-        vt.force_flush_sync_update(out_events);
-        let _ = self.meta.sync_from_vt(&vt);
-    }
-
-    fn set_palette(&mut self, palette: VtPaletteRgb) {
-        let mut vt = lock_unpoisoned(&self.slot.vt);
-        vt.set_palette(palette);
-    }
-
-    fn palette(&self) -> VtPaletteRgb {
-        lock_unpoisoned(&self.slot.vt).palette()
-    }
-
-    fn title(&self) -> Option<&str> {
-        self.meta.title.as_deref()
-    }
-
-    fn cwd(&self) -> Option<&str> {
-        self.meta.cwd.as_deref()
-    }
-
-    fn cwd_host(&self) -> &str {
-        &self.meta.cwd_host
-    }
-
-    fn osc_agent_signal(&self) -> Option<AgentActivitySignal> {
-        lock_unpoisoned(&self.slot.vt).osc_agent_signal()
-    }
-
-    fn last_program_status(&self) -> Option<&ProgramStatus> {
-        self.meta.last_program_status.as_ref()
-    }
-
-    fn last_progress(&self) -> Option<ProgressReport> {
-        lock_unpoisoned(&self.slot.vt).last_progress()
-    }
-
-    fn last_session_resume(&self) -> Option<&SessionResume> {
-        self.meta.last_session_resume.as_ref()
-    }
-
-    fn bell_count(&self) -> u64 {
-        lock_unpoisoned(&self.slot.vt).bell_count()
-    }
-
-    fn take_damage(&mut self) -> VtDamage {
-        lock_unpoisoned(&self.slot.vt).take_damage()
-    }
-
-    fn visit_visible_row(&self, vis_row: usize, f: &mut dyn FnMut(CellView<'_>)) {
-        // Snapshot under lock and invoke `f` after unlocking so re-entrant callbacks
-        // (e.g. `hovered_link_span_in_vt` calling `hyperlink_at_abs`) can never self-deadlock.
-        let arena = {
-            let vt = lock_unpoisoned(&self.slot.vt);
-            let mut arena = CellSnapshotArena::with_capacity(usize::from(vt.cols()));
-            vt.visit_visible_row(vis_row, &mut |cell| arena.push(vis_row, cell));
-            arena
-        };
-        for cell in &arena.cells {
-            f(arena.view(cell));
-        }
-    }
-
-    fn visit_visible_rows(&self, f: &mut dyn FnMut(usize, CellView<'_>)) {
-        let arena = {
-            let vt = lock_unpoisoned(&self.slot.vt);
-            let cap = usize::from(vt.rows()).saturating_mul(usize::from(vt.cols()));
-            let mut arena = CellSnapshotArena::with_capacity(cap);
-            vt.visit_visible_rows(&mut |row, cell| arena.push(row, cell));
-            arena
-        };
-        for cell in &arena.cells {
-            f(cell.row, arena.view(cell));
-        }
-    }
-
-    fn visit_abs_row(&self, abs_row: usize, f: &mut dyn FnMut(CellView<'_>)) -> bool {
-        let (found, arena) = {
-            let vt = lock_unpoisoned(&self.slot.vt);
-            let mut arena = CellSnapshotArena::with_capacity(usize::from(vt.cols()));
-            let ok = vt.visit_abs_row(abs_row, &mut |cell| arena.push(abs_row, cell));
-            (ok, arena)
-        };
-        if found {
-            for cell in &arena.cells {
-                f(arena.view(cell));
-            }
-        }
-        found
-    }
-
-    fn visible_row_to_abs(&self, vis_row: usize) -> Option<usize> {
-        lock_unpoisoned(&self.slot.vt).visible_row_to_abs(vis_row)
-    }
-
-    fn total_row_count(&self) -> usize {
-        lock_unpoisoned(&self.slot.vt).total_row_count()
-    }
-
-    fn hyperlink_at_abs(&self, abs_row: usize, col: usize) -> Option<HyperlinkTarget> {
-        lock_unpoisoned(&self.slot.vt).hyperlink_at_abs(abs_row, col)
-    }
-
-    fn recent_scrollback_tail(&self, max_lines: usize) -> Vec<String> {
-        lock_unpoisoned(&self.slot.vt).recent_scrollback_tail(max_lines)
-    }
-
-    fn line_text(&self, row: u16) -> Option<String> {
-        lock_unpoisoned(&self.slot.vt).line_text(row)
-    }
-
-    fn visible_lines(&self) -> Vec<String> {
-        lock_unpoisoned(&self.slot.vt).visible_lines()
-    }
-
-    fn word_span_at(&self, abs_row: usize, col: u16) -> Option<(u16, u16)> {
-        lock_unpoisoned(&self.slot.vt).word_span_at(abs_row, col)
-    }
-
-    fn logical_line_span_at(&self, abs_row: usize) -> Option<((usize, u16), (usize, u16))> {
-        lock_unpoisoned(&self.slot.vt).logical_line_span_at(abs_row)
-    }
-
-    fn extract_selection_text(
-        &self,
-        start: (usize, u16),
-        end: (usize, u16),
-        rectangle: bool,
-    ) -> Option<String> {
-        lock_unpoisoned(&self.slot.vt).extract_selection_text(start, end, rectangle)
-    }
-
-    fn search_matches(
-        &mut self,
-        query: &str,
-        max_matches: usize,
-    ) -> Option<Vec<(usize, u16, u16)>> {
-        lock_unpoisoned(&self.slot.vt).search_matches(query, max_matches)
-    }
-
-    fn row_semantic_prompt_at_abs(&self, abs_row: usize) -> RowSemanticPrompt {
-        lock_unpoisoned(&self.slot.vt).row_semantic_prompt_at_abs(abs_row)
-    }
-
-    fn scroll_prompts(&mut self, delta: isize) {
-        let mut vt = lock_unpoisoned(&self.slot.vt);
-        vt.scroll_prompts(delta);
-        let _ = self.meta.sync_from_vt(&vt);
-    }
-
-    fn command_output_span_at(&self, abs_row: usize) -> Option<CommandOutputSpan> {
-        lock_unpoisoned(&self.slot.vt).command_output_span_at(abs_row)
-    }
-
-    fn latest_command_output_span(&self, max_row: usize) -> Option<CommandOutputSpan> {
-        lock_unpoisoned(&self.slot.vt).latest_command_output_span(max_row)
-    }
-
-    fn image_placements(&self) -> &[TerminalImagePlacement] {
-        &self.meta.image_placements
-    }
-
-    fn set_cell_pixel_size(&mut self, cell_width_px: u32, cell_height_px: u32) {
-        let mut vt = lock_unpoisoned(&self.slot.vt);
-        vt.set_cell_pixel_size(cell_width_px, cell_height_px);
-        let _ = self.meta.sync_from_vt(&vt);
-    }
-
-    fn tick_kitty_animations(&mut self, now_ms: u64) -> Option<u64> {
-        let mut vt = lock_unpoisoned(&self.slot.vt);
-        let next = vt.tick_kitty_animations(now_ms);
-        let _ = self.meta.sync_from_vt(&vt);
-        next
-    }
-
-    fn with_coherent_mut<R>(&mut self, f: &mut dyn FnMut(&mut dyn TerminalVt) -> R) -> R {
-        let mut vt = lock_unpoisoned(&self.slot.vt);
-        let _ = self.meta.sync_from_vt(&vt);
-        f(&mut *vt)
     }
 }
 
@@ -1721,35 +1390,31 @@ mod tests {
     }
 
     #[test]
-    fn shared_vt_visitor_callbacks_are_reentrant_without_deadlock() -> Result<(), TerminalError> {
-        let mut vt = SharedGhosttyVt::new(40, 4)?;
+    fn session_slot_visitor_callbacks_are_reentrant_without_deadlock() -> Result<(), TerminalError>
+    {
+        let slot = SessionSlot::new(GhosttyVt::new(40, 4)?, true);
         let mut events = Vec::new();
-        vt.feed_bytes(
-            b"\x1b]8;;https://owo.dev\x07link\x1b]8;;\x07",
-            FeedMode::Live,
-            &mut events,
-        );
+        slot.with_vt_mut(|vt| {
+            vt.feed_bytes(
+                b"\x1b]8;;https://owo.dev\x07link\x1b]8;;\x07",
+                FeedMode::Live,
+                &mut events,
+            );
+        });
         let mut saw_uri = false;
-        vt.visit_visible_row(0, &mut |cell| {
+        slot.visit_visible_row(0, &mut |cell| {
             if cell.col == 0 {
-                if let Some(abs) = vt.visible_row_to_abs(0) {
-                    saw_uri |= vt.hyperlink_at_abs(abs, 0).is_some();
+                if let Some(abs) = slot.with_vt(|vt| vt.visible_row_to_abs(0)) {
+                    saw_uri |= slot.with_vt(|vt| vt.hyperlink_at_abs(abs, 0)).is_some();
                 }
             }
         });
         assert!(saw_uri);
-        let mut saw_rows = false;
-        vt.visit_visible_rows(&mut |row, cell| {
-            if row == 0 && cell.col == 0 {
-                saw_rows |= vt.cols() == 40;
-            }
-        });
-        assert!(saw_rows);
-        let abs0 = vt.visible_row_to_abs(0).unwrap_or(0);
+        let abs0 = slot.with_vt(|vt| vt.visible_row_to_abs(0)).unwrap_or(0);
         let mut saw_abs = false;
-        assert!(vt.visit_abs_row(abs0, &mut |cell| {
+        assert!(slot.visit_abs_row(abs0, &mut |cell| {
             if cell.col == 0 {
-                saw_abs |= vt.hyperlink_at_abs(abs0, 0).is_some();
+                saw_abs |= slot.with_vt(|vt| vt.hyperlink_at_abs(abs0, 0)).is_some();
             }
         }));
         assert!(saw_abs);

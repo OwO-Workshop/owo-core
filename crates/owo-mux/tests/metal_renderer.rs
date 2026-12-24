@@ -1065,7 +1065,6 @@ fn gamma_corrected_text_blending_boosts_dark_mode_and_preserves_metal_cpu_parity
 #[test]
 fn cursor_blink_dec_12_and_selection_foreground_contrast() -> TestResult {
     use owo_mux::render_target::wcag_contrast_ratio;
-    use owo_mux::terminal_surface::TerminalSurface;
 
     let mut shell = BoringShell::new();
     shell.set_buddy_installed(false);
@@ -1273,7 +1272,7 @@ fn kitty_graphics_png_rgba_alpha_crop_zorder_scroll_placeholders_animation_clear
     let hostile_seq = format!("\x1b_Ga=T,f=32,t=f,s=1,v=1,i=99;{hostile_path}\x1b\\");
     term.screen_mut().feed_bytes(hostile_seq.as_bytes());
     assert!(
-        term.screen().vt().image_placements().is_empty(),
+        term.screen().with_vt(|vt| vt.image_placements().is_empty()),
         "file-medium Kitty graphics transmission must remain blocked"
     );
 
@@ -1639,21 +1638,23 @@ fn kitty_graphics_png_rgba_alpha_crop_zorder_scroll_placeholders_animation_clear
     term.screen_mut().feed_bytes(anim_seq.as_bytes());
     let gen_before = term
         .screen()
-        .vt()
-        .image_placements()
-        .iter()
-        .find(|p| p.image_id == 20)
-        .map(|p| p.image_generation)
+        .with_vt(|vt| {
+            vt.image_placements()
+                .iter()
+                .find(|p| p.image_id == 20)
+                .map(|p| p.image_generation)
+        })
         .ok_or("missing animated image 20")?;
     assert!(term.tick_kitty_animations(0).is_some());
     assert!(term.tick_kitty_animations(100).is_some());
     let gen_after = term
         .screen()
-        .vt()
-        .image_placements()
-        .iter()
-        .find(|p| p.image_id == 20)
-        .map(|p| p.image_generation)
+        .with_vt(|vt| {
+            vt.image_placements()
+                .iter()
+                .find(|p| p.image_id == 20)
+                .map(|p| p.image_generation)
+        })
         .ok_or("missing animated image 20 after tick")?;
     assert_ne!(
         gen_before, gen_after,
@@ -1672,22 +1673,24 @@ fn kitty_graphics_png_rgba_alpha_crop_zorder_scroll_placeholders_animation_clear
     term.screen_mut().feed_bytes(fin_seq.as_bytes());
     let fin_gen0 = term
         .screen()
-        .vt()
-        .image_placements()
-        .iter()
-        .find(|p| p.image_id == 21)
-        .map(|p| p.image_generation)
+        .with_vt(|vt| {
+            vt.image_placements()
+                .iter()
+                .find(|p| p.image_id == 21)
+                .map(|p| p.image_generation)
+        })
         .ok_or("missing finite-loop animated image 21")?;
     let screen_gen0 = term.screen().generation();
     let _ = term.tick_kitty_animations(0);
     let _ = term.tick_kitty_animations(100);
     let fin_gen1 = term
         .screen()
-        .vt()
-        .image_placements()
-        .iter()
-        .find(|p| p.image_id == 21)
-        .map(|p| p.image_generation)
+        .with_vt(|vt| {
+            vt.image_placements()
+                .iter()
+                .find(|p| p.image_id == 21)
+                .map(|p| p.image_generation)
+        })
         .ok_or("missing finite-loop animated image 21 after final tick")?;
     assert_ne!(
         fin_gen0, fin_gen1,
@@ -1702,17 +1705,17 @@ fn kitty_graphics_png_rgba_alpha_crop_zorder_scroll_placeholders_animation_clear
     //    CSI 2 J + Kitty delete clears all placements cleanly.
     term.screen_mut().feed_bytes(b"\x1b[?1049h");
     assert!(
-        term.screen().vt().image_placements().is_empty(),
+        term.screen().with_vt(|vt| vt.image_placements().is_empty()),
         "entering alt screen must clear primary Kitty placements from active viewport"
     );
     term.screen_mut().feed_bytes(b"\x1b[?1049l");
     assert!(
-        !term.screen().vt().image_placements().is_empty(),
+        !term.screen().with_vt(|vt| vt.image_placements().is_empty()),
         "exiting alt screen must restore primary Kitty placements"
     );
     term.screen_mut().feed_bytes(b"\x1b[2J\x1b_Ga=d,d=A;\x1b\\");
     assert!(
-        term.screen().vt().image_placements().is_empty(),
+        term.screen().with_vt(|vt| vt.image_placements().is_empty()),
         "ED + Kitty delete-all must clear all image placements"
     );
 

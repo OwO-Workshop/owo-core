@@ -39,7 +39,7 @@ use owo_mux::shell::{format_session_telemetry_tooltip_lines, BoringShell, Sessio
 use owo_mux::terminal_pane::{
     ProgramStatusKind, ProgramStatusState, ProgressState, Vt100Screen,
 };
-use owo_mux::terminal_vt::{FeedMode, GhosttyVt, TerminalVt, VtEvent};
+use owo_mux::terminal_vt::{FeedMode, GhosttyVt, VtEvent};
 use owo_mux::{DisplayMode, MonitorOverlay};
 use owo_ptyd::{PtydConfig, PtydDaemon, PtydService};
 use owod::hub::{HubConfig, HubServer, MicrokernelHub};
@@ -110,7 +110,7 @@ fn capture_png<T: owo_mux::render_target::MuxRenderTarget, C: owo_ctl::Clock>(
 #[test]
 fn vt_osc_7501_7577_9_4_exposure_immediate_idle_done_and_error_vs_attention() -> TestResult {
     // 1. Direct GhosttyVt & Vt100Screen verification: ProgramStatus, ProgressReport, SessionResume
-    //    are NOT discarded by TerminalVt::feed_bytes and are exposed via last_*() accessors.
+    //    are NOT discarded by GhosttyVt::feed_bytes and are exposed via last_*() accessors.
     let mut vt = GhosttyVt::new(80, 24)?;
     let mut events = Vec::new();
     vt.feed_bytes(

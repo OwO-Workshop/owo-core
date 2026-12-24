@@ -7,16 +7,16 @@ use owo_mux::render_target::{Rect, RenderScene};
 use owo_mux::shell::BoringShell;
 use owo_mux::terminal_pane::TerminalSelection;
 use owo_mux::terminal_surface::{
-    OwOMetalSurface, SelectionMode, TerminalRenderOptions, TerminalSurface, TERM_CELL_WIDTH,
-    TERM_LINE_HEIGHT, TERM_PAD_X, TERM_PAD_Y,
+    OwOMetalSurface, SelectionMode, TerminalRenderOptions, TERM_CELL_WIDTH, TERM_LINE_HEIGHT,
+    TERM_PAD_X, TERM_PAD_Y,
 };
-use owo_mux::terminal_vt::{FeedMode, GhosttyVt, TerminalVt};
+use owo_mux::terminal_vt::{FeedMode, GhosttyVt};
 use owo_mux::DisplayMode;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
 fn assert_cached_matches_full_bit_for_bit(
-    surface: &mut OwOMetalSurface<GhosttyVt>,
+    surface: &mut OwOMetalSurface,
     rect: Rect,
     opts: TerminalRenderOptions<'_>,
     theme: &owo_mux::palette::ResolvedTheme,
@@ -295,7 +295,7 @@ fn partial_row_cached_renders_match_full_grid_bit_for_bit_across_all_states() ->
             &mut events,
         );
     }
-    surface.vt_mut().scroll_lines(12);
+    surface.with_vt_mut(|vt| vt.scroll_lines(12));
     assert_cached_matches_full_bit_for_bit(
         &mut surface,
         rect,
@@ -304,7 +304,7 @@ fn partial_row_cached_renders_match_full_grid_bit_for_bit_across_all_states() ->
         &mut raster,
         "scrollback-offset-12",
     )?;
-    surface.vt_mut().scroll_to_bottom();
+    surface.with_vt_mut(GhosttyVt::scroll_to_bottom);
     assert_cached_matches_full_bit_for_bit(
         &mut surface,
         rect,

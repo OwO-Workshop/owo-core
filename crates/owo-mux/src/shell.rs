@@ -88,7 +88,7 @@ use crate::terminal_pane::{
     TelemetryStripData, TerminalError, TerminalMouseAction, TerminalMouseButton,
     TerminalRenderOptions,
 };
-use crate::terminal_surface::{SurfaceScrollAction, TerminalSurface};
+use crate::terminal_surface::SurfaceScrollAction;
 use crate::terminal_vt::{PromptJumpDirection, PromptJumpResult, TermModes};
 use crate::text_editor::{
     append_text_editor_visuals, format_dropped_payload, text_editor_point_to_visual,

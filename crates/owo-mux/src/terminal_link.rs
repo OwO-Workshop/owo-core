@@ -1,8 +1,9 @@
 //! Terminal link recognition is passive. Only the Control owner resolves a file or launches an app.
+use crate::pty_pool::SessionSlot;
 use crate::shell::BoringShell;
 use crate::terminal_pane::{parse_osc7_cwd, validate_hyperlink_uri, Vt100Screen};
 use crate::terminal_surface::HoveredLinkSpan;
-use crate::terminal_vt::{HyperlinkTarget, TerminalVt};
+use crate::terminal_vt::HyperlinkTarget;
 use std::path::Path;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -113,9 +114,9 @@ impl LinkSpan {
     }
 }
 
-pub(crate) fn vt_row_soft_wraps(vt: &dyn TerminalVt, abs_row: usize) -> bool {
+pub(crate) fn vt_row_soft_wraps(slot: &SessionSlot, abs_row: usize) -> bool {
     let mut last_soft_wrap = false;
-    if !vt.visit_abs_row(abs_row, &mut |cell| {
+    if !slot.visit_abs_row(abs_row, &mut |cell| {
         last_soft_wrap = cell.attrs.soft_wrap;
     }) {
         return false;
@@ -123,14 +124,17 @@ pub(crate) fn vt_row_soft_wraps(vt: &dyn TerminalVt, abs_row: usize) -> bool {
     last_soft_wrap
 }
 
-fn link_span_in_vt(vt: &dyn TerminalVt, row: u16, col: u16) -> Option<LinkSpan> {
-    let row = vt.visible_row_to_abs(usize::from(row))?;
+fn link_span_in_vt(slot: &SessionSlot, row: u16, col: u16) -> Option<LinkSpan> {
     let col = usize::from(col);
-    if let Some(link) = vt.hyperlink_at_abs(row, col) {
+    let (row, osc8) = slot.with_vt(|vt| {
+        let abs = vt.visible_row_to_abs(usize::from(row))?;
+        Some((abs, vt.hyperlink_at_abs(abs, col)))
+    })?;
+    if let Some(link) = osc8 {
         return Some(LinkSpan::Osc8(link));
     }
     let mut first = row;
-    while first > 0 && vt_row_soft_wraps(vt, first - 1) {
+    while first > 0 && vt_row_soft_wraps(slot, first - 1) {
         first -= 1;
         if row - first > 256 {
             return None;
@@ -142,7 +146,7 @@ fn link_span_in_vt(vt: &dyn TerminalVt, row: u16, col: u16) -> Option<LinkSpan> 
     for r in first..=first + 256 {
         let mut soft_wrapped = false;
         let mut prev_was_wide = false;
-        let found = vt.visit_abs_row(r, &mut |cell| {
+        let found = slot.visit_abs_row(r, &mut |cell| {
             let i = usize::from(cell.col);
             let is_spacer = cell.width == 0;
             if r == row && i == col {
@@ -183,25 +187,25 @@ fn link_span_in_vt(vt: &dyn TerminalVt, row: u16, col: u16) -> Option<LinkSpan> 
 
 /// Resolves visible `(vis_row, start_col, end_col)` underline segments for the link under `(row, col)`.
 pub(crate) fn hovered_link_span_in_vt(
-    vt: &dyn TerminalVt,
+    slot: &SessionSlot,
     row: u16,
     col: u16,
 ) -> Option<HoveredLinkSpan> {
-    let span = link_span_in_vt(vt, row, col)?;
-    let vis_rows = usize::from(vt.rows());
+    let span = link_span_in_vt(slot, row, col)?;
+    let vis_rows = usize::from(slot.with_vt(|vt| vt.rows()));
     let mut segments = Vec::new();
     match span {
         LinkSpan::Osc8(target) => {
             for vr in 0..vis_rows {
-                let Some(abs_r) = vt.visible_row_to_abs(vr) else {
+                let Some(abs_r) = slot.with_vt(|vt| vt.visible_row_to_abs(vr)) else {
                     continue;
                 };
                 let mut seg_start: Option<u16> = None;
                 let mut seg_end: u16 = 0;
-                vt.visit_visible_row(vr, &mut |cell| {
+                slot.visit_visible_row(vr, &mut |cell| {
                     let matches = cell.hyperlink_uri == Some(target.uri.as_str())
-                        && vt
-                            .hyperlink_at_abs(abs_r, usize::from(cell.col))
+                        && slot
+                            .with_vt(|vt| vt.hyperlink_at_abs(abs_r, usize::from(cell.col)))
                             .is_some_and(|h| h == target);
                     if matches {
                         let cell_end = cell
@@ -230,14 +234,14 @@ pub(crate) fn hovered_link_span_in_vt(
             end,
             text,
         } => {
-            let vis_top = vt.visible_row_to_abs(0)?;
+            let vis_top = slot.with_vt(|vt| vt.visible_row_to_abs(0))?;
             let vis_bottom = vis_top.saturating_add(vis_rows.saturating_sub(1));
             let mut byte_pos = 0usize;
             for r in first_abs_row..=first_abs_row + 256 {
                 let mut soft_wrapped = false;
                 let mut row_c0: Option<u16> = None;
                 let mut row_c1: u16 = 0;
-                let found = vt.visit_abs_row(r, &mut |cell| {
+                let found = slot.visit_abs_row(r, &mut |cell| {
                     if cell.width > 0 {
                         let c_start = byte_pos;
                         byte_pos += cell.ch.len_utf8();
@@ -277,7 +281,7 @@ pub(crate) fn hovered_link_span_in_vt(
 
 impl Vt100Screen {
     fn link_span_at(&self, row: u16, col: u16) -> Option<LinkSpan> {
-        link_span_in_vt(self.vt(), row, col)
+        link_span_in_vt(self.slot(), row, col)
     }
 
     /// Reassemble only actual soft wraps, including adjacent off-screen scrollback rows.
@@ -464,6 +468,20 @@ mod tests {
         screen.feed_bytes(b"https://host\r\n/foo");
         assert_eq!(screen.link_at(0, 1).as_deref(), Some("https://host"));
         assert_eq!(screen.link_at(1, 1).as_deref(), Some("/foo"));
+        Ok(())
+    }
+
+    #[test]
+    fn hovered_link_span_osc8_reentrant_without_deadlock() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let mut screen = Vt100Screen::new(40, 4)?;
+        screen.feed_bytes(
+            b"go \x1b]8;;https://owo.dev/docs\x07click\x1b]8;;\x07 ok \x1b]8;;https://owo.dev/other\x07other\x1b]8;;\x07",
+        );
+        let hovered = hovered_link_span_in_vt(screen.slot(), 0, 4)
+            .ok_or("expected OSC-8 hover span over 'click'")?;
+        assert_eq!(hovered.target, "https://owo.dev/docs");
+        assert_eq!(hovered.segments, vec![(0, 3, 7)]);
         Ok(())
     }
 }

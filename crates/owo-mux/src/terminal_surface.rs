@@ -1,5 +1,5 @@
-//! Seam 2: Backend-agnostic terminal viewport surface (`TerminalSurface`) and Metal scene adapter
-//! (`OwOMetalSurface<E: TerminalVt>`), pinned to `grid_content_rect`.
+//! Seam 2: Concrete Metal terminal viewport surface (`OwOMetalSurface`) bound directly to
+//! `Arc<SessionSlot>`, pinned to `grid_content_rect`.
 //!
 //! Owns all interactive viewport state decoupled from `shell.rs`:
 //! - Single/word/line/block selection (`Shift+Click` extend, `Option+Drag` rectangular block,
@@ -16,6 +16,7 @@ use std::sync::Arc;
 use owo_ctl::LayoutRect;
 
 use crate::palette::ResolvedTheme;
+use crate::pty_pool::SessionSlot;
 use crate::raster::TerminalCellMetrics;
 use crate::render_target::{
     wcag_contrast_ratio, CellGridSpan, CellGridStyle, ColorRgba, Rect, RenderScene, SceneQuad,
@@ -28,9 +29,10 @@ use crate::terminal_input::{
 use crate::terminal_link::hovered_link_span_in_vt;
 use crate::terminal_pane::{contrast_on, TerminalSelection};
 use crate::terminal_vt::{
-    resolve_terminal_color, CellView, CursorShape, FeedMode, GhosttyVt, PromptJumpDirection,
-    PromptJumpResult, RowSemanticPrompt, TermModes, TerminalError, TerminalImageLayer,
-    TerminalImagePlacement, TerminalVt, UnderlineStyle as VtUnderlineStyle, VtDamage, VtEvent,
+    resolve_terminal_color, CellView, CursorShape, FeedMode, GhosttyVt, ProgramStatus,
+    PromptJumpDirection, PromptJumpResult, RowSemanticPrompt, SessionResume, TermModes,
+    TerminalError, TerminalImageLayer, TerminalImagePlacement, UnderlineStyle as VtUnderlineStyle,
+    VtDamage, VtEvent,
 };
 
 /// Default monospace terminal font size in logical points (`Variant #16`).
@@ -62,7 +64,7 @@ const MAX_SEARCH_MATCHES: usize = 10_000;
 /// Maximum lines emitted per single scroll event burst.
 const MAX_SCROLL_LINES_PER_EVENT: f64 = 24.0;
 
-/// Selection granularity/shape active in [`TerminalSurface`].
+/// Selection granularity/shape active in [`OwOMetalSurface`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SelectionMode {
     #[default]
@@ -98,7 +100,7 @@ impl HoveredLinkSpan {
     }
 }
 
-/// Outcome returned by [`TerminalSurface::handle_scroll_precise`].
+/// Outcome returned by [`OwOMetalSurface::handle_scroll_precise`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SurfaceScrollAction {
     /// No scroll input (zero delta).
@@ -138,118 +140,6 @@ impl TerminalSurfaceSearch {
         self.active_match_idx
             .and_then(|idx| self.matches.get(idx).copied())
     }
-}
-
-/// Seam 2: Backend-agnostic terminal viewport surface pinned to `grid_content_rect`.
-pub trait TerminalSurface {
-    /// Returns the logical `grid_content_rect` this surface is currently pinned to.
-    fn grid_content_rect(&self) -> Rect;
-
-    /// Updates the logical `grid_content_rect` for pointer hit-testing, cursor geometry, and rendering.
-    fn set_grid_content_rect(&mut self, rect: Rect);
-
-    /// Borrows the underlying Seam 1 [`TerminalVt`] engine.
-    fn vt(&self) -> &dyn TerminalVt;
-
-    /// Exact logical rectangle of the live cursor inside `grid_content_rect` for IME candidate placement.
-    /// Returns `None` when scrolled up into history or when the grid has zero drawable area.
-    fn cursor_viewport_rect(&self) -> Option<Rect>;
-
-    /// Sets or clears the inline IME composition preedit string rendered at the live cursor cell.
-    fn set_ime_preedit(&mut self, preedit: Option<String>);
-
-    /// Returns the active inline IME composition preedit string, if any.
-    fn ime_preedit(&self) -> Option<&str>;
-
-    /// Returns `true` while a pointer selection drag is active inside this surface.
-    fn is_selecting(&self) -> bool;
-
-    /// Returns the active cell selection, if any.
-    fn selection(&self) -> Option<TerminalSelection>;
-
-    /// Returns the active [`SelectionMode`].
-    fn selection_mode(&self) -> SelectionMode;
-
-    /// Clears any active selection and drag anchor.
-    fn clear_selection(&mut self);
-
-    /// Extracts selected text respecting soft wraps (normal/word/line) or rectangular columns (block).
-    fn selected_text(&self) -> Option<String>;
-
-    /// Handles a pointer click/press (`count = 1` single / `Shift+Click` extend / `Option+Drag` block,
-    /// `count = 2` word selection, `count >= 3` logical line selection).
-    fn handle_click_count(&mut self, pt: (f64, f64), count: u32, mods: TerminalModifiers) -> bool;
-
-    /// Handles pointer drag movement, updating Normal/Word/Line/Block selection and performing
-    /// viewport-edge drag auto-scroll when dragging above or below `grid_content_rect`.
-    fn handle_drag(&mut self, pt: (f64, f64), mods: TerminalModifiers) -> bool;
-
-    /// Completes an active pointer selection drag.
-    fn handle_pointer_up(&mut self);
-
-    /// Updates hovered URL/OSC-8 link highlight state for `pt` inside `grid_content_rect`.
-    fn handle_hover(&mut self, pt: (f64, f64)) -> Option<&str>;
-
-    /// Returns the currently hovered link span, if any.
-    fn hovered_link(&self) -> Option<&HoveredLinkSpan>;
-
-    /// Clears hovered link state (e.g. pointer left viewport or modal opened).
-    fn clear_hover(&mut self);
-
-    /// Handles precise fractional vertical/horizontal trackpad scroll (`dx`, `dy` in lines),
-    /// accumulating sub-line deltas, translating `?1007h` alt-screen wheel to arrows, or emitting
-    /// proportional mouse-mode wheel bursts.
-    fn handle_scroll_precise(
-        &mut self,
-        pt: (f64, f64),
-        dx: f64,
-        dy: f64,
-        mods: TerminalModifiers,
-        pty_attached: bool,
-    ) -> SurfaceScrollAction;
-
-    /// Opens and focuses the `⌘F` in-terminal search bar.
-    fn open_search(&mut self);
-
-    /// Closes the `⌘F` in-terminal search bar and clears match highlights.
-    fn close_search(&mut self);
-
-    /// Returns read-only search bar and match state.
-    fn search_state(&self) -> &TerminalSurfaceSearch;
-
-    /// Updates the `⌘F` search query, recomputes matches across scrollback + viewport, and jumps
-    /// to the closest match.
-    fn set_search_query(&mut self, query: String);
-
-    /// Advances to the next search match (`⌘G`), scrolling it into view.
-    fn search_next(&mut self) -> Option<SearchMatch>;
-
-    /// Moves to the previous search match (`⇧⌘G`), scrolling it into view.
-    fn search_prev(&mut self) -> Option<SearchMatch>;
-
-    /// Selects all retained content in the active screen buffer (`⌘A`).
-    fn select_all(&mut self) -> bool;
-
-    /// Jumps the viewport to the previous or next `OSC 133` semantic prompt mark.
-    fn prompt_jump(&mut self, direction: PromptJumpDirection) -> PromptJumpResult;
-
-    /// Selects the `OSC 133` command-output block at 0-based visible row `vis_row` (or the latest
-    /// command output when `None`), returning the extracted text without mutating existing selection
-    /// when no command output matches.
-    fn select_command_output(&mut self, vis_row: Option<usize>) -> Option<String>;
-
-    /// Clears scrollback history, visible primary screen, selection, and search highlights.
-    fn clear_scrollback(&mut self);
-
-    /// Emits VT-authoritative cell runs, styled/colored underlines, selection quads, hover link
-    /// underline, search highlights/bar, cursor, and inline IME preedit into `scene`.
-    fn append_surface_scene(
-        &self,
-        viewport_focused: bool,
-        theme: &ResolvedTheme,
-        scene: &mut RenderScene,
-        hit_rects: &mut Vec<LayoutRect>,
-    );
 }
 
 /// Rendering options for empty-buffer status, viewport focus, and cursor blink visibility.
@@ -343,11 +233,53 @@ struct RowDrawCache {
     last_rebuilt_rows: usize,
 }
 
-/// Concrete Seam 2 Metal scene surface parameterized over any Seam 1 [`TerminalVt`] backend
-/// (defaulting to [`GhosttyVt`]).
+/// Summary of borrowed metadata fields that changed during [`VtMetaCache::sync_from_vt`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct VtMetaChanges {
+    pub title_or_status_changed: bool,
+    pub cwd_changed: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+struct VtMetaCache {
+    title: Option<String>,
+    cwd: Option<String>,
+    cwd_host: String,
+    last_program_status: Option<ProgramStatus>,
+    last_session_resume: Option<SessionResume>,
+}
+
+impl VtMetaCache {
+    fn sync_from_vt(&mut self, vt: &GhosttyVt) -> VtMetaChanges {
+        let mut changes = VtMetaChanges::default();
+        let next_title = vt.title();
+        if self.title.as_deref() != next_title {
+            self.title = next_title.map(str::to_owned);
+            changes.title_or_status_changed = true;
+        }
+        let next_cwd = vt.cwd();
+        let next_host = vt.cwd_host();
+        if self.cwd.as_deref() != next_cwd || self.cwd_host != next_host {
+            self.cwd = next_cwd.map(str::to_owned);
+            self.cwd_host.clear();
+            self.cwd_host.push_str(next_host);
+            changes.cwd_changed = self.cwd.is_some();
+        }
+        let next_ps = vt.last_program_status();
+        if self.last_program_status.as_ref() != next_ps {
+            self.last_program_status = next_ps.cloned();
+            changes.title_or_status_changed = true;
+        }
+        let next_resume = vt.last_session_resume();
+        if self.last_session_resume.as_ref() != next_resume {
+            self.last_session_resume = next_resume.cloned();
+        }
+        changes
+    }
+}
+
 #[derive(Debug)]
-pub struct OwOMetalSurface<E: TerminalVt = GhosttyVt> {
-    vt: E,
+struct SurfaceState {
     grid_content_rect: Rect,
     metrics: TerminalCellMetrics,
     selection: Option<TerminalSelection>,
@@ -360,122 +292,34 @@ pub struct OwOMetalSurface<E: TerminalVt = GhosttyVt> {
     search: TerminalSurfaceSearch,
     ime_preedit: Option<String>,
     row_cache: RowDrawCache,
+    meta: VtMetaCache,
     last_known_alt: bool,
     last_known_history: usize,
 }
 
-impl<E: TerminalVt> OwOMetalSurface<E> {
-    /// Creates a new surface wrapping `vt` with an empty initial `grid_content_rect`.
-    #[must_use]
-    pub fn new(vt: E) -> Self {
-        let last_known_alt = vt.modes().contains(TermModes::ALT_SCREEN);
-        let last_known_history = vt.scrollback_len();
-        Self {
-            vt,
-            grid_content_rect: Rect::new(0.0, 0.0, 0.0, 0.0),
-            metrics: TerminalCellMetrics::default(),
-            selection: None,
-            selection_mode: SelectionMode::Normal,
-            select_anchor: None,
-            word_anchor_span: None,
-            scroll_accum_y: 0.0,
-            scroll_accum_x: 0.0,
-            hovered_link: None,
-            search: TerminalSurfaceSearch::default(),
-            ime_preedit: None,
-            row_cache: RowDrawCache::default(),
-            last_known_alt,
-            last_known_history,
-        }
-    }
-
-    /// Number of visible rows rebuilt during the most recent cached render call (`#463`).
-    #[must_use]
-    pub const fn last_row_cache_rebuilds(&self) -> usize {
-        self.row_cache.last_rebuilt_rows
-    }
-
-    /// Reconciles selection, hover, and open search state after an out-of-band VT mutation
-    /// performed on a [`crate::pty_pool::PtyWorkerPool`] shard thread.
-    pub fn reconcile_external_vt_mutation(&mut self) {
-        let now_alt = self.vt.modes().contains(TermModes::ALT_SCREEN);
-        let after_history = self.vt.scrollback_len();
-        if self.last_known_alt != now_alt
-            || (!now_alt && after_history == 0 && self.last_known_history > 0)
-        {
-            self.select_anchor = None;
+impl SurfaceState {
+    fn clear_selection(&mut self) {
+        self.selection = None;
+        if self.select_anchor.is_none() {
+            self.selection_mode = SelectionMode::Normal;
             self.word_anchor_span = None;
-            self.clear_selection();
-            self.hovered_link = None;
-        } else if let Some(sel) = self.selection {
-            // shortcut: clamps selection without eviction shift after shard VT mutation, add evicted-row counter to SessionSlot if selection drifts during 4 MiB cap streaming.
-            self.set_selection_with_mode(sel, self.selection_mode);
-        }
-        self.last_known_alt = now_alt;
-        self.last_known_history = after_history;
-        // shortcut: rescans open search matches on shard sync, upgrade to incremental scan if streaming heavy output with Cmd+F open.
-        if self.search.open && !self.search.query.is_empty() {
-            self.recompute_search_matches(false);
         }
     }
 
-    /// Returns the active font-measured physical-pixel-aligned cell metrics for this surface.
-    #[must_use]
-    pub const fn cell_metrics(&self) -> TerminalCellMetrics {
-        self.metrics
-    }
-
-    /// Updates the font-measured cell metrics used for hit-testing, cursor placement, and rendering.
-    pub fn set_cell_metrics(&mut self, metrics: TerminalCellMetrics) {
-        if metrics.font_size.is_finite()
-            && metrics.font_size > 0.0
-            && metrics.cell_width.is_finite()
-            && metrics.cell_width > 0.0
-            && metrics.line_height.is_finite()
-            && metrics.line_height > 0.0
-        {
-            self.metrics = metrics;
-            let cell_w_px = metrics.cell_width.round().max(1.0) as u32;
-            let cell_h_px = metrics.line_height.round().max(1.0) as u32;
-            self.vt.set_cell_pixel_size(cell_w_px, cell_h_px);
-        }
-    }
-
-    /// Advances playing Kitty Graphics animations to `now_ms`, returning next frame timestamp in ms.
-    pub fn tick_kitty_animations(&mut self, now_ms: u64) -> Option<u64> {
-        self.vt.tick_kitty_animations(now_ms)
-    }
-
-    /// Borrows the concrete VT engine.
-    #[must_use]
-    pub const fn vt_ref(&self) -> &E {
-        &self.vt
-    }
-
-    /// Mutably borrows the concrete VT engine.
-    pub fn vt_mut(&mut self) -> &mut E {
-        &mut self.vt
-    }
-
-    /// Resets transient pointer/scroll/IME gestures (e.g. on session switch or focus loss).
-    pub fn reset_transient_gestures(&mut self) {
+    fn clear_selection_and_anchors(&mut self) {
         self.select_anchor = None;
         self.word_anchor_span = None;
-        self.scroll_accum_y = 0.0;
-        self.scroll_accum_x = 0.0;
-        self.hovered_link = None;
-        self.ime_preedit = None;
+        self.clear_selection();
     }
 
-    /// Sets a selection explicitly (preserving backwards compatibility with `Vt100Screen::set_selection`).
-    pub fn set_selection(&mut self, selection: TerminalSelection) {
-        self.set_selection_with_mode(selection, SelectionMode::Normal);
-    }
-
-    /// Sets a selection with explicit [`SelectionMode`], clamping endpoints to valid grid bounds.
-    pub fn set_selection_with_mode(&mut self, selection: TerminalSelection, mode: SelectionMode) {
-        let max_row = self.vt.total_row_count().saturating_sub(1);
-        let max_col = self.vt.cols().saturating_sub(1);
+    fn set_selection_with_mode(
+        &mut self,
+        vt: &GhosttyVt,
+        selection: TerminalSelection,
+        mode: SelectionMode,
+    ) {
+        let max_row = vt.total_row_count().saturating_sub(1);
+        let max_col = vt.cols().saturating_sub(1);
         self.selection = Some(TerminalSelection {
             anchor: (
                 selection.anchor.0.min(max_row),
@@ -489,163 +333,495 @@ impl<E: TerminalVt> OwOMetalSurface<E> {
         self.selection_mode = mode;
     }
 
-    /// Resizes the inner VT grid and clamps any active selection to the new bounds.
-    pub fn resize(&mut self, cols: u16, rows: u16) -> Result<(), TerminalError> {
-        self.vt.resize(cols, rows)?;
-        self.last_known_history = self.vt.scrollback_len();
-        if let Some(sel) = self.selection {
-            self.set_selection_with_mode(sel, self.selection_mode);
-        }
-        self.hovered_link = None;
-        if self.search.open && !self.search.query.is_empty() {
-            self.recompute_search_matches(false);
-        }
-        Ok(())
+    fn point_to_abs_cell(&self, vt: &GhosttyVt, rect: Rect, pt: (f64, f64)) -> Option<(usize, u16)> {
+        let (vis_row, col) =
+            point_to_grid_cell_with_metrics(rect, vt.cols(), vt.rows(), pt, self.metrics)?;
+        let abs_row = vt.visible_row_to_abs(usize::from(vis_row))?;
+        Some((abs_row, col))
     }
 
-    /// Feeds VT bytes while preserving selection accuracy across scrollback ring eviction
-    /// and clearing selection cleanly on alternate-screen transitions or history clear.
-    pub fn feed_bytes(&mut self, data: &[u8], mode: FeedMode, out_events: &mut Vec<VtEvent>) {
-        let was_alt = self.vt.modes().contains(TermModes::ALT_SCREEN);
-        let prev_history = self.vt.scrollback_len();
-        let eviction_probe = if !was_alt && self.selection.is_some() {
-            self.capture_selection_eviction_probe()
+    fn capture_selection_eviction_probe(&self, vt: &GhosttyVt) -> Option<SelectionEvictionProbe> {
+        let sel = self.selection?;
+        let ((start_row, _), _) = sel.normalized();
+        let total = vt.total_row_count();
+        if start_row >= total {
+            return None;
+        }
+        let row0_hash = hash_abs_row(vt, 0)?;
+        let start_hash = hash_abs_row(vt, start_row)?;
+        let next_hash = if start_row + 1 < total {
+            hash_abs_row(vt, start_row + 1)
         } else {
             None
         };
-        let sync_was_active = self.vt.is_synchronized_update_active();
-
-        self.vt.feed_bytes(data, mode, out_events);
-        let may_have_scrolled = sync_was_active
-            || data
-                .iter()
-                .any(|&b| matches!(b, b'\n' | 0x0b | 0x0c | b'\x1b'));
-        self.finish_vt_mutation(was_alt, prev_history, eviction_probe, may_have_scrolled);
-    }
-
-    /// Flushes an expired `?2026h` synchronized update while keeping selection, hover, and search
-    /// state consistent with the committed mutation.
-    pub fn flush_expired_sync_update(&mut self, out_events: &mut Vec<VtEvent>) -> bool {
-        let was_alt = self.vt.modes().contains(TermModes::ALT_SCREEN);
-        let prev_history = self.vt.scrollback_len();
-        let eviction_probe = if !was_alt && self.selection.is_some() {
-            self.capture_selection_eviction_probe()
-        } else {
-            None
-        };
-        let flushed = self.vt.flush_expired_sync_update(out_events);
-        if flushed {
-            self.finish_vt_mutation(was_alt, prev_history, eviction_probe, true);
-        }
-        flushed
-    }
-
-    /// Immediately flushes any buffered `?2026h` synchronized update while keeping selection, hover,
-    /// and search state consistent with the committed mutation.
-    pub fn force_flush_sync_update(&mut self, out_events: &mut Vec<VtEvent>) {
-        let was_alt = self.vt.modes().contains(TermModes::ALT_SCREEN);
-        let prev_history = self.vt.scrollback_len();
-        let eviction_probe = if !was_alt && self.selection.is_some() {
-            self.capture_selection_eviction_probe()
-        } else {
-            None
-        };
-        self.vt.force_flush_sync_update(out_events);
-        self.finish_vt_mutation(was_alt, prev_history, eviction_probe, true);
+        Some(SelectionEvictionProbe {
+            start_row,
+            row0_hash,
+            start_hash,
+            next_hash,
+        })
     }
 
     fn finish_vt_mutation(
         &mut self,
+        vt: &mut GhosttyVt,
         was_alt: bool,
         prev_history: usize,
         eviction_probe: Option<SelectionEvictionProbe>,
         may_have_scrolled: bool,
     ) {
-        let now_alt = self.vt.modes().contains(TermModes::ALT_SCREEN);
-        let after_history = self.vt.scrollback_len();
+        let now_alt = vt.modes().contains(TermModes::ALT_SCREEN);
+        let after_history = vt.scrollback_len();
         // Clear unconditionally on alt-screen toggle or explicit full history wipe (CSI 3 J).
         // Multi-line page eviction (0 < after_history < prev_history) shifts surviving rows cleanly.
         if was_alt != now_alt || (!now_alt && after_history == 0 && prev_history > 0) {
-            self.select_anchor = None;
-            self.word_anchor_span = None;
-            self.clear_selection();
+            self.clear_selection_and_anchors();
             self.hovered_link = None;
         } else if let Some(probe) = eviction_probe {
-            self.adjust_selection_for_eviction(probe, may_have_scrolled);
+            self.adjust_selection_for_eviction(vt, probe, may_have_scrolled);
         }
         self.last_known_alt = now_alt;
         self.last_known_history = after_history;
+        let _ = self.meta.sync_from_vt(vt);
 
         // shortcut: rescans open search matches on PTY feed, upgrade to dirty-flag/incremental scan if streaming heavy output with Cmd+F open.
         if self.search.open && !self.search.query.is_empty() {
-            self.recompute_search_matches(false);
+            self.recompute_search_matches(vt, false);
         }
+    }
+
+    fn adjust_selection_for_eviction(
+        &mut self,
+        vt: &GhosttyVt,
+        probe: SelectionEvictionProbe,
+        may_have_scrolled: bool,
+    ) {
+        if !may_have_scrolled {
+            return;
+        }
+        // Fast O(1) path: if row 0 and the selection start row are unchanged, nothing evicted.
+        if hash_abs_row(vt, 0) == Some(probe.row0_hash)
+            && hash_abs_row(vt, probe.start_row) == Some(probe.start_hash)
+        {
+            return;
+        }
+        let total = vt.total_row_count();
+        let search_top = probe.start_row.min(total.saturating_sub(1));
+        let mut found_row = None;
+        for candidate in (0..=search_top).rev() {
+            if hash_abs_row(vt, candidate) != Some(probe.start_hash) {
+                continue;
+            }
+            if let Some(expected_next) = probe.next_hash {
+                if candidate + 1 >= total || hash_abs_row(vt, candidate + 1) != Some(expected_next)
+                {
+                    continue;
+                }
+            }
+            found_row = Some(candidate);
+            break;
+        }
+        match found_row {
+            Some(new_start) => {
+                let shift = probe.start_row.saturating_sub(new_start);
+                if shift > 0 {
+                    if let Some(ref mut sel) = self.selection {
+                        if sel.anchor.0 < shift || sel.focus.0 < shift {
+                            self.clear_selection_and_anchors();
+                            return;
+                        }
+                        sel.anchor.0 -= shift;
+                        sel.focus.0 -= shift;
+                    }
+                    if let Some(ref mut anchor) = self.select_anchor {
+                        anchor.0 = anchor.0.saturating_sub(shift);
+                    }
+                    if let Some((ref mut a, ref mut b)) = self.word_anchor_span {
+                        a.0 = a.0.saturating_sub(shift);
+                        b.0 = b.0.saturating_sub(shift);
+                    }
+                }
+            }
+            None => {
+                // Selected row was evicted past the top of the scrollback ring.
+                self.clear_selection_and_anchors();
+            }
+        }
+    }
+
+    fn recompute_search_matches(&mut self, vt: &mut GhosttyVt, jump_to_match: bool) {
+        let prev_active = self.search.active_match();
+        self.search.matches = vt
+            .search_matches(&self.search.query, MAX_SEARCH_MATCHES)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(abs_row, start_col, end_col)| SearchMatch {
+                abs_row,
+                start_col,
+                end_col,
+            })
+            .collect();
+        if self.search.matches.is_empty() {
+            self.search.active_match_idx = None;
+            return;
+        }
+        if let Some(prev) = prev_active {
+            if let Some(idx) = self.search.matches.iter().position(|&m| m == prev) {
+                self.search.active_match_idx = Some(idx);
+                return;
+            }
+        }
+        // Default to the match nearest the bottom of the current viewport.
+        let viewport_bottom_abs = vt
+            .visible_row_to_abs(usize::from(vt.rows().saturating_sub(1)))
+            .unwrap_or_else(|| vt.total_row_count().saturating_sub(1));
+        let idx = self
+            .search
+            .matches
+            .iter()
+            .rposition(|m| m.abs_row <= viewport_bottom_abs)
+            .unwrap_or(self.search.matches.len() - 1);
+        self.search.active_match_idx = Some(idx);
+        if jump_to_match {
+            if let Some(m) = self.search.active_match() {
+                self.scroll_abs_row_into_view(vt, m.abs_row);
+            }
+        }
+    }
+
+    fn scroll_abs_row_into_view(&mut self, vt: &mut GhosttyVt, abs_row: usize) {
+        if vt.modes().contains(TermModes::ALT_SCREEN) {
+            return;
+        }
+        let total_sb = vt.scrollback_len();
+        let rows = usize::from(vt.rows());
+        if rows == 0 {
+            return;
+        }
+        let cur_offset = vt.scroll_offset().min(total_sb);
+        let vis_top = total_sb.saturating_sub(cur_offset);
+        let vis_bottom = vis_top.saturating_add(rows.saturating_sub(1));
+        if abs_row >= vis_top && abs_row <= vis_bottom {
+            return;
+        }
+        let desired_top = abs_row.saturating_sub(rows / 2).min(total_sb);
+        let desired_offset = total_sb.saturating_sub(desired_top);
+        let delta = desired_offset as isize - cur_offset as isize;
+        if delta != 0 {
+            vt.scroll_lines(delta);
+            self.hovered_link = None;
+        }
+    }
+
+    fn step_search_match(&mut self, vt: &mut GhosttyVt, forward: bool) -> Option<SearchMatch> {
+        if self.search.query.is_empty() {
+            return None;
+        }
+        if !self.search.open || self.search.matches.is_empty() {
+            self.search.open = true;
+            self.recompute_search_matches(vt, false);
+        }
+        let len = self.search.matches.len();
+        if len == 0 {
+            return None;
+        }
+        let next_idx = if forward {
+            match self.search.active_match_idx {
+                Some(i) => (i + 1) % len,
+                None => 0,
+            }
+        } else {
+            match self.search.active_match_idx {
+                Some(0) | None => len - 1,
+                Some(i) => i - 1,
+            }
+        };
+        self.search.active_match_idx = Some(next_idx);
+        let matched = self.search.matches[next_idx];
+        self.scroll_abs_row_into_view(vt, matched.abs_row);
+        Some(matched)
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct SelectionEvictionProbe {
+    start_row: usize,
+    row0_hash: u64,
+    start_hash: u64,
+    next_hash: Option<u64>,
+}
+
+/// Concrete Seam 2 Metal scene surface bound directly to an `Arc<SessionSlot>`.
+#[derive(Debug)]
+pub struct OwOMetalSurface {
+    slot: Arc<SessionSlot>,
+    state: SurfaceState,
+}
+
+impl OwOMetalSurface {
+    /// Creates a new surface wrapping `vt` in a fresh [`SessionSlot`] with an empty initial `grid_content_rect`.
+    #[must_use]
+    pub fn new(vt: GhosttyVt) -> Self {
+        Self::from_slot(SessionSlot::new(vt, true))
+    }
+
+    /// Creates a new surface bound directly to an existing `Arc<SessionSlot>`.
+    #[must_use]
+    pub fn from_slot(slot: Arc<SessionSlot>) -> Self {
+        let mut meta = VtMetaCache::default();
+        let (last_known_alt, last_known_history) = slot.with_vt(|vt| {
+            let _ = meta.sync_from_vt(vt);
+            (
+                vt.modes().contains(TermModes::ALT_SCREEN),
+                vt.scrollback_len(),
+            )
+        });
+        Self {
+            slot,
+            state: SurfaceState {
+                grid_content_rect: Rect::new(0.0, 0.0, 0.0, 0.0),
+                metrics: TerminalCellMetrics::default(),
+                selection: None,
+                selection_mode: SelectionMode::Normal,
+                select_anchor: None,
+                word_anchor_span: None,
+                scroll_accum_y: 0.0,
+                scroll_accum_x: 0.0,
+                hovered_link: None,
+                search: TerminalSurfaceSearch::default(),
+                ime_preedit: None,
+                row_cache: RowDrawCache::default(),
+                meta,
+                last_known_alt,
+                last_known_history,
+            },
+        }
+    }
+
+    /// Returns the underlying `Arc<SessionSlot>` shared with the PTY worker shard.
+    #[must_use]
+    pub const fn slot(&self) -> &Arc<SessionSlot> {
+        &self.slot
+    }
+
+    /// Executes `f` while holding the underlying [`GhosttyVt`] mutex once.
+    pub fn with_vt<R>(&self, f: impl FnOnce(&GhosttyVt) -> R) -> R {
+        self.slot.with_vt(f)
+    }
+
+    /// Executes `f` while holding the underlying [`GhosttyVt`] mutex once for mutation,
+    /// keeping cached borrowed metadata coherent.
+    pub fn with_vt_mut<R>(&mut self, f: impl FnOnce(&mut GhosttyVt) -> R) -> R {
+        let meta = &mut self.state.meta;
+        self.slot.with_vt_mut(|vt| {
+            let res = f(vt);
+            let _ = meta.sync_from_vt(vt);
+            res
+        })
+    }
+
+    /// Cached terminal title (`OSC 0/2`) synchronized from the inner [`GhosttyVt`].
+    #[must_use]
+    pub(crate) fn title(&self) -> Option<&str> {
+        self.state.meta.title.as_deref()
+    }
+
+    /// Cached working directory (`OSC 7`) synchronized from the inner [`GhosttyVt`].
+    #[must_use]
+    pub(crate) fn cwd(&self) -> Option<&str> {
+        self.state.meta.cwd.as_deref()
+    }
+
+    /// Cached `OSC 7` hostname synchronized from the inner [`GhosttyVt`].
+    #[must_use]
+    pub(crate) fn cwd_host(&self) -> &str {
+        &self.state.meta.cwd_host
+    }
+
+    /// Cached `OSC 7501` / `OSC 21337` program status report synchronized from the inner [`GhosttyVt`].
+    #[must_use]
+    pub(crate) fn last_program_status(&self) -> Option<&ProgramStatus> {
+        self.state.meta.last_program_status.as_ref()
+    }
+
+    /// Cached `OSC 7577` session resume metadata synchronized from the inner [`GhosttyVt`].
+    #[must_use]
+    pub(crate) fn last_session_resume(&self) -> Option<&SessionResume> {
+        self.state.meta.last_session_resume.as_ref()
+    }
+
+    /// Number of visible rows rebuilt during the most recent cached render call (`#463`).
+    #[must_use]
+    pub const fn last_row_cache_rebuilds(&self) -> usize {
+        self.state.row_cache.last_rebuilt_rows
+    }
+
+    /// Reconciles cached metadata, selection, hover, and open search state under a single VT lock
+    /// after an out-of-band mutation performed on a [`crate::pty_pool::PtyWorkerPool`] shard thread.
+    pub(crate) fn reconcile_external_vt_mutation(&mut self) -> VtMetaChanges {
+        let state = &mut self.state;
+        self.slot.with_vt_mut(|vt| {
+            let changes = state.meta.sync_from_vt(vt);
+            let now_alt = vt.modes().contains(TermModes::ALT_SCREEN);
+            let after_history = vt.scrollback_len();
+            if state.last_known_alt != now_alt
+                || (!now_alt && after_history == 0 && state.last_known_history > 0)
+            {
+                state.clear_selection_and_anchors();
+                state.hovered_link = None;
+            } else if let Some(sel) = state.selection {
+                // shortcut: clamps selection without eviction shift after shard VT mutation, add evicted-row counter to SessionSlot if selection drifts during 4 MiB cap streaming.
+                state.set_selection_with_mode(vt, sel, state.selection_mode);
+            }
+            state.last_known_alt = now_alt;
+            state.last_known_history = after_history;
+            // shortcut: rescans open search matches on shard sync, upgrade to incremental scan if streaming heavy output with Cmd+F open.
+            if state.search.open && !state.search.query.is_empty() {
+                state.recompute_search_matches(vt, false);
+            }
+            changes
+        })
+    }
+
+    /// Returns the active font-measured physical-pixel-aligned cell metrics for this surface.
+    #[must_use]
+    pub const fn cell_metrics(&self) -> TerminalCellMetrics {
+        self.state.metrics
+    }
+
+    /// Updates the font-measured cell metrics used for hit-testing, cursor placement, and rendering.
+    pub fn set_cell_metrics(&mut self, metrics: TerminalCellMetrics) {
+        if metrics.font_size.is_finite()
+            && metrics.font_size > 0.0
+            && metrics.cell_width.is_finite()
+            && metrics.cell_width > 0.0
+            && metrics.line_height.is_finite()
+            && metrics.line_height > 0.0
+        {
+            self.state.metrics = metrics;
+            let cell_w_px = metrics.cell_width.round().max(1.0) as u32;
+            let cell_h_px = metrics.line_height.round().max(1.0) as u32;
+            self.slot
+                .with_vt_mut(|vt| vt.set_cell_pixel_size(cell_w_px, cell_h_px));
+        }
+    }
+
+    /// Advances playing Kitty Graphics animations to `now_ms`, returning next frame timestamp in ms.
+    pub fn tick_kitty_animations(&mut self, now_ms: u64) -> Option<u64> {
+        self.slot
+            .with_vt_mut(|vt| vt.tick_kitty_animations(now_ms))
+    }
+
+    /// Resets transient pointer/scroll/IME gestures (e.g. on session switch or focus loss).
+    pub fn reset_transient_gestures(&mut self) {
+        self.state.select_anchor = None;
+        self.state.word_anchor_span = None;
+        self.state.scroll_accum_y = 0.0;
+        self.state.scroll_accum_x = 0.0;
+        self.state.hovered_link = None;
+        self.state.ime_preedit = None;
+    }
+
+    /// Sets a selection explicitly (preserving backwards compatibility with `Vt100Screen::set_selection`).
+    pub fn set_selection(&mut self, selection: TerminalSelection) {
+        self.set_selection_with_mode(selection, SelectionMode::Normal);
+    }
+
+    /// Sets a selection with explicit [`SelectionMode`], clamping endpoints to valid grid bounds.
+    pub fn set_selection_with_mode(&mut self, selection: TerminalSelection, mode: SelectionMode) {
+        let state = &mut self.state;
+        self.slot
+            .with_vt(|vt| state.set_selection_with_mode(vt, selection, mode));
+    }
+
+    /// Resizes the inner VT grid and clamps any active selection to the new bounds.
+    pub fn resize(&mut self, cols: u16, rows: u16) -> Result<(), TerminalError> {
+        let state = &mut self.state;
+        self.slot.with_vt_mut(|vt| {
+            vt.resize(cols, rows)?;
+            state.last_known_history = vt.scrollback_len();
+            if let Some(sel) = state.selection {
+                state.set_selection_with_mode(vt, sel, state.selection_mode);
+            }
+            state.hovered_link = None;
+            if state.search.open && !state.search.query.is_empty() {
+                state.recompute_search_matches(vt, false);
+            }
+            Ok(())
+        })
+    }
+
+    fn mutate_vt_tracked<R>(&mut self, f: impl FnOnce(&mut GhosttyVt) -> (R, bool, bool)) -> R {
+        let state = &mut self.state;
+        self.slot.with_vt_mut(|vt| {
+            let was_alt = vt.modes().contains(TermModes::ALT_SCREEN);
+            let prev_history = vt.scrollback_len();
+            let eviction_probe = (!was_alt)
+                .then(|| state.capture_selection_eviction_probe(vt))
+                .flatten();
+            let (res, committed, may_have_scrolled) = f(vt);
+            if committed {
+                state.finish_vt_mutation(
+                    vt,
+                    was_alt,
+                    prev_history,
+                    eviction_probe,
+                    may_have_scrolled,
+                );
+            }
+            res
+        })
+    }
+
+    /// Feeds VT bytes while preserving selection accuracy across scrollback ring eviction
+    /// and clearing selection cleanly on alternate-screen transitions or history clear.
+    pub fn feed_bytes(&mut self, data: &[u8], mode: FeedMode, out_events: &mut Vec<VtEvent>) {
+        self.mutate_vt_tracked(|vt| {
+            let sync_was_active = vt.is_synchronized_update_active();
+            vt.feed_bytes(data, mode, out_events);
+            let may_have_scrolled = sync_was_active
+                || data
+                    .iter()
+                    .any(|&b| matches!(b, b'\n' | 0x0b | 0x0c | b'\x1b'));
+            ((), true, may_have_scrolled)
+        });
+    }
+
+    /// Flushes an expired `?2026h` synchronized update while keeping selection, hover, and search
+    /// state consistent with the committed mutation.
+    pub fn flush_expired_sync_update(&mut self, out_events: &mut Vec<VtEvent>) -> bool {
+        self.mutate_vt_tracked(|vt| {
+            let flushed = vt.flush_expired_sync_update(out_events);
+            (flushed, flushed, true)
+        })
+    }
+
+    /// Immediately flushes any buffered `?2026h` synchronized update while keeping selection, hover,
+    /// and search state consistent with the committed mutation.
+    pub fn force_flush_sync_update(&mut self, out_events: &mut Vec<VtEvent>) {
+        self.mutate_vt_tracked(|vt| {
+            vt.force_flush_sync_update(out_events);
+            ((), true, true)
+        });
     }
 
     /// Maps a logical viewport point inside `grid_content_rect` to 0-based visible `(row, col)`.
     #[must_use]
     pub fn point_to_grid_cell_in_rect(&self, rect: Rect, pt: (f64, f64)) -> Option<(u16, u16)> {
-        point_to_grid_cell_with_metrics(rect, self.vt.cols(), self.vt.rows(), pt, self.metrics)
-    }
-
-    /// Maps a logical viewport point inside `grid_content_rect` to `(abs_row, col)`.
-    #[must_use]
-    pub fn point_to_abs_cell_in_rect(&self, rect: Rect, pt: (f64, f64)) -> Option<(usize, u16)> {
-        let (vis_row, col) = self.point_to_grid_cell_in_rect(rect, pt)?;
-        let abs_row = self.vt.visible_row_to_abs(usize::from(vis_row))?;
-        Some((abs_row, col))
+        self.slot.with_vt(|vt| {
+            point_to_grid_cell_with_metrics(rect, vt.cols(), vt.rows(), pt, self.state.metrics)
+        })
     }
 
     /// Returns the exact logical cursor rectangle for an explicit `grid_content_rect`.
     #[must_use]
     pub fn cursor_viewport_rect_in_rect(&self, rect: Rect) -> Option<Rect> {
-        cursor_viewport_rect_for_metrics(&self.vt, rect, self.metrics)
-    }
-
-    /// Emits the full terminal surface scene pinned to an explicit `rect` (used by `PtyStreamTerminal`
-    /// without mutating `&self` during render).
-    pub fn append_surface_scene_in_rect(
-        &self,
-        rect: Rect,
-        viewport_focused: bool,
-        theme: &ResolvedTheme,
-        scene: &mut RenderScene,
-        hit_rects: &mut Vec<LayoutRect>,
-    ) {
-        self.append_surface_scene_in_rect_with_blink(
-            rect,
-            viewport_focused,
-            true,
-            theme,
-            scene,
-            hit_rects,
-        );
-    }
-
-    /// Emits the full terminal surface scene with deterministic cursor blink phase visibility.
-    pub fn append_surface_scene_in_rect_with_blink(
-        &self,
-        rect: Rect,
-        viewport_focused: bool,
-        cursor_blink_visible: bool,
-        theme: &ResolvedTheme,
-        scene: &mut RenderScene,
-        hit_rects: &mut Vec<LayoutRect>,
-    ) {
-        self.append_surface_scene_in_rect_with_options(
-            rect,
-            TerminalRenderOptions {
-                viewport_focused,
-                cursor_blink_visible,
-                empty_placeholder: None,
-            },
-            theme,
-            scene,
-            hit_rects,
-        );
+        self.slot
+            .with_vt(|vt| cursor_viewport_rect_for_metrics(vt, rect, self.state.metrics))
     }
 
     /// Emits the full terminal surface scene with explicit focus, blink, and empty-status options.
+    /// Holds the `SessionSlot` VT mutex once across the snapshot to prevent torn frames.
     pub fn append_surface_scene_in_rect_with_options(
         &self,
         rect: Rect,
@@ -654,30 +830,33 @@ impl<E: TerminalVt> OwOMetalSurface<E> {
         scene: &mut RenderScene,
         hit_rects: &mut Vec<LayoutRect>,
     ) {
-        append_vt_surface_grid(
-            &self.vt,
-            SurfaceRenderOverlay {
-                selection: self.selection,
-                selection_mode: self.selection_mode,
-                hovered_link: self.hovered_link.as_ref(),
-                search: &self.search,
-                ime_preedit: self.ime_preedit.as_deref(),
-                metrics: self.metrics,
-                cursor_blink_visible: opts.cursor_blink_visible,
-                empty_placeholder: opts.empty_placeholder,
-            },
-            rect,
-            opts.viewport_focused,
-            theme,
-            scene,
-            hit_rects,
-        );
+        let overlay = SurfaceRenderOverlay {
+            selection: self.state.selection,
+            selection_mode: self.state.selection_mode,
+            hovered_link: self.state.hovered_link.as_ref(),
+            search: &self.state.search,
+            ime_preedit: self.state.ime_preedit.as_deref(),
+            metrics: self.state.metrics,
+            cursor_blink_visible: opts.cursor_blink_visible,
+            empty_placeholder: opts.empty_placeholder,
+        };
+        self.slot.with_vt(|vt| {
+            append_vt_surface_grid(
+                vt,
+                overlay,
+                rect,
+                opts.viewport_focused,
+                theme,
+                scene,
+                hit_rects,
+            );
+        });
     }
 
-    /// Emits the terminal surface scene using `TerminalVt::take_damage()` and per-row
+    /// Emits the terminal surface scene using `GhosttyVt::take_damage()` and per-row
     /// [`CachedRowDrawList`] caching (`#463`), rebuilding only dirty + old/new cursor rows
     /// on `VtDamage::Partial` while matching [`Self::append_surface_scene_in_rect_with_options`]
-    /// bit-for-bit. Holds any shared VT mutex once across the snapshot to prevent torn frames.
+    /// bit-for-bit. Holds the `SessionSlot` VT mutex once across the snapshot to prevent torn frames.
     pub fn append_surface_scene_in_rect_with_options_cached(
         &mut self,
         rect: Rect,
@@ -686,18 +865,19 @@ impl<E: TerminalVt> OwOMetalSurface<E> {
         scene: &mut RenderScene,
         hit_rects: &mut Vec<LayoutRect>,
     ) {
+        let s = &mut self.state;
         let overlay = SurfaceRenderOverlay {
-            selection: self.selection,
-            selection_mode: self.selection_mode,
-            hovered_link: self.hovered_link.as_ref(),
-            search: &self.search,
-            ime_preedit: self.ime_preedit.as_deref(),
-            metrics: self.metrics,
+            selection: s.selection,
+            selection_mode: s.selection_mode,
+            hovered_link: s.hovered_link.as_ref(),
+            search: &s.search,
+            ime_preedit: s.ime_preedit.as_deref(),
+            metrics: s.metrics,
             cursor_blink_visible: opts.cursor_blink_visible,
             empty_placeholder: opts.empty_placeholder,
         };
-        let row_cache = &mut self.row_cache;
-        self.vt.with_coherent_mut(&mut |vt| {
+        let row_cache = &mut s.row_cache;
+        self.slot.with_vt_mut(|vt| {
             append_vt_surface_grid_cached(
                 vt,
                 row_cache,
@@ -720,17 +900,17 @@ impl<E: TerminalVt> OwOMetalSurface<E> {
             h ^= v;
             h = h.wrapping_mul(0x0100_0000_01b3);
         };
-        if let Some(sel) = self.selection {
+        if let Some(sel) = self.state.selection {
             mix(1);
             mix(sel.anchor.0 as u64);
             mix(u64::from(sel.anchor.1));
             mix(sel.focus.0 as u64);
             mix(u64::from(sel.focus.1));
-            mix(self.selection_mode as u64);
+            mix(self.state.selection_mode as u64);
         } else {
             mix(0);
         }
-        if let Some(ref hov) = self.hovered_link {
+        if let Some(ref hov) = self.state.hovered_link {
             mix(2);
             mix(hov.segments.len() as u64);
             for &(r, c0, c1) in &hov.segments {
@@ -739,13 +919,13 @@ impl<E: TerminalVt> OwOMetalSurface<E> {
         } else {
             mix(0);
         }
-        mix(u64::from(self.search.open));
-        mix(self.search.matches.len() as u64);
-        mix(self.search.active_match_idx.unwrap_or(usize::MAX) as u64);
-        for b in self.search.query.as_bytes() {
+        mix(u64::from(self.state.search.open));
+        mix(self.state.search.matches.len() as u64);
+        mix(self.state.search.active_match_idx.unwrap_or(usize::MAX) as u64);
+        for b in self.state.search.query.as_bytes() {
             mix(u64::from(*b));
         }
-        if let Some(ref preedit) = self.ime_preedit {
+        if let Some(ref preedit) = self.state.ime_preedit {
             mix(3);
             for b in preedit.as_bytes() {
                 mix(u64::from(*b));
@@ -756,417 +936,271 @@ impl<E: TerminalVt> OwOMetalSurface<E> {
         h
     }
 
-    fn capture_selection_eviction_probe(&self) -> Option<SelectionEvictionProbe> {
-        let sel = self.selection?;
-        let ((start_row, _), _) = sel.normalized();
-        let total = self.vt.total_row_count();
-        if start_row >= total {
-            return None;
-        }
-        let row0_hash = hash_abs_row(&self.vt, 0)?;
-        let start_hash = hash_abs_row(&self.vt, start_row)?;
-        let next_hash = if start_row + 1 < total {
-            hash_abs_row(&self.vt, start_row + 1)
-        } else {
-            None
-        };
-        Some(SelectionEvictionProbe {
-            start_row,
-            row0_hash,
-            start_hash,
-            next_hash,
-        })
+    /// Returns the logical `grid_content_rect` this surface is currently pinned to.
+    #[must_use]
+    pub const fn grid_content_rect(&self) -> Rect {
+        self.state.grid_content_rect
     }
 
-    fn adjust_selection_for_eviction(
+    /// Updates the logical `grid_content_rect` for pointer hit-testing, cursor geometry, and rendering.
+    pub fn set_grid_content_rect(&mut self, rect: Rect) {
+        self.state.grid_content_rect = rect;
+    }
+
+    /// Exact logical rectangle of the live cursor inside `grid_content_rect` for IME candidate placement.
+    /// Returns `None` when scrolled up into history or when the grid has zero drawable area.
+    #[must_use]
+    pub fn cursor_viewport_rect(&self) -> Option<Rect> {
+        self.cursor_viewport_rect_in_rect(self.state.grid_content_rect)
+    }
+
+    /// Sets or clears the inline IME composition preedit string rendered at the live cursor cell.
+    pub fn set_ime_preedit(&mut self, preedit: Option<String>) {
+        self.state.ime_preedit = preedit.filter(|s| !s.is_empty());
+    }
+
+    /// Returns the active inline IME composition preedit string, if any.
+    #[must_use]
+    pub fn ime_preedit(&self) -> Option<&str> {
+        self.state.ime_preedit.as_deref()
+    }
+
+    /// Returns `true` while a pointer selection drag is active inside this surface.
+    #[must_use]
+    pub const fn is_selecting(&self) -> bool {
+        self.state.select_anchor.is_some()
+    }
+
+    /// Returns the active cell selection, if any.
+    #[must_use]
+    pub const fn selection(&self) -> Option<TerminalSelection> {
+        self.state.selection
+    }
+
+    /// Returns the active [`SelectionMode`].
+    #[must_use]
+    pub const fn selection_mode(&self) -> SelectionMode {
+        self.state.selection_mode
+    }
+
+    /// Clears any active selection and drag anchor.
+    pub fn clear_selection(&mut self) {
+        self.state.clear_selection();
+    }
+
+    /// Extracts selected text respecting soft wraps (normal/word/line) or rectangular columns (block).
+    #[must_use]
+    pub fn selected_text(&self) -> Option<String> {
+        let sel = self.state.selection?;
+        self.slot
+            .with_vt(|vt| extract_selected_text(vt, sel, self.state.selection_mode))
+    }
+
+    /// Handles a pointer click/press (`count = 1` single / `Shift+Click` extend / `Option+Drag` block,
+    /// `count = 2` word selection, `count >= 3` logical line selection).
+    pub fn handle_click_count(
         &mut self,
-        probe: SelectionEvictionProbe,
-        may_have_scrolled: bool,
-    ) {
-        if !may_have_scrolled {
-            return;
-        }
-        // Fast O(1) path: if row 0 and the selection start row are unchanged, nothing evicted.
-        if hash_abs_row(&self.vt, 0) == Some(probe.row0_hash)
-            && hash_abs_row(&self.vt, probe.start_row) == Some(probe.start_hash)
-        {
-            return;
-        }
-        let total = self.vt.total_row_count();
-        let search_top = probe.start_row.min(total.saturating_sub(1));
-        let mut found_row = None;
-        for candidate in (0..=search_top).rev() {
-            if hash_abs_row(&self.vt, candidate) != Some(probe.start_hash) {
-                continue;
-            }
-            if let Some(expected_next) = probe.next_hash {
-                if candidate + 1 >= total
-                    || hash_abs_row(&self.vt, candidate + 1) != Some(expected_next)
-                {
-                    continue;
-                }
-            }
-            found_row = Some(candidate);
-            break;
-        }
-        match found_row {
-            Some(new_start) => {
-                let shift = probe.start_row.saturating_sub(new_start);
-                if shift > 0 {
-                    if let Some(ref mut sel) = self.selection {
-                        if sel.anchor.0 < shift || sel.focus.0 < shift {
-                            self.select_anchor = None;
-                            self.word_anchor_span = None;
-                            self.clear_selection();
-                            return;
-                        }
-                        sel.anchor.0 -= shift;
-                        sel.focus.0 -= shift;
-                    }
-                    if let Some(ref mut anchor) = self.select_anchor {
-                        anchor.0 = anchor.0.saturating_sub(shift);
-                    }
-                    if let Some((ref mut a, ref mut b)) = self.word_anchor_span {
-                        a.0 = a.0.saturating_sub(shift);
-                        b.0 = b.0.saturating_sub(shift);
-                    }
-                }
-            }
-            None => {
-                // Selected row was evicted past the top of the scrollback ring.
-                self.select_anchor = None;
-                self.word_anchor_span = None;
-                self.clear_selection();
-            }
-        }
-    }
-
-    fn recompute_search_matches(&mut self, jump_to_match: bool) {
-        let prev_active = self.search.active_match();
-        self.search.matches = self
-            .vt
-            .search_matches(&self.search.query, MAX_SEARCH_MATCHES)
-            .unwrap_or_default()
-            .into_iter()
-            .map(|(abs_row, start_col, end_col)| SearchMatch {
-                abs_row,
-                start_col,
-                end_col,
-            })
-            .collect();
-        if self.search.matches.is_empty() {
-            self.search.active_match_idx = None;
-            return;
-        }
-        if let Some(prev) = prev_active {
-            if let Some(idx) = self.search.matches.iter().position(|&m| m == prev) {
-                self.search.active_match_idx = Some(idx);
-                return;
-            }
-        }
-        // Default to the match nearest the bottom of the current viewport.
-        let viewport_bottom_abs = self
-            .vt
-            .visible_row_to_abs(usize::from(self.vt.rows().saturating_sub(1)))
-            .unwrap_or_else(|| self.vt.total_row_count().saturating_sub(1));
-        let idx = self
-            .search
-            .matches
-            .iter()
-            .rposition(|m| m.abs_row <= viewport_bottom_abs)
-            .unwrap_or(self.search.matches.len() - 1);
-        self.search.active_match_idx = Some(idx);
-        if jump_to_match {
-            if let Some(m) = self.search.active_match() {
-                self.scroll_abs_row_into_view(m.abs_row);
-            }
-        }
-    }
-
-    fn scroll_abs_row_into_view(&mut self, abs_row: usize) {
-        if self.vt.modes().contains(TermModes::ALT_SCREEN) {
-            return;
-        }
-        let total_sb = self.vt.scrollback_len();
-        let rows = usize::from(self.vt.rows());
-        if rows == 0 {
-            return;
-        }
-        let cur_offset = self.vt.scroll_offset().min(total_sb);
-        let vis_top = total_sb.saturating_sub(cur_offset);
-        let vis_bottom = vis_top.saturating_add(rows.saturating_sub(1));
-        if abs_row >= vis_top && abs_row <= vis_bottom {
-            return;
-        }
-        let desired_top = abs_row.saturating_sub(rows / 2).min(total_sb);
-        let desired_offset = total_sb.saturating_sub(desired_top);
-        let delta = desired_offset as isize - cur_offset as isize;
-        if delta != 0 {
-            self.vt.scroll_lines(delta);
-            self.hovered_link = None;
-        }
-    }
-
-    fn step_search_match(&mut self, forward: bool) -> Option<SearchMatch> {
-        if self.search.query.is_empty() {
-            return None;
-        }
-        if !self.search.open || self.search.matches.is_empty() {
-            self.search.open = true;
-            self.recompute_search_matches(false);
-        }
-        let len = self.search.matches.len();
-        if len == 0 {
-            return None;
-        }
-        let next_idx = if forward {
-            match self.search.active_match_idx {
-                Some(i) => (i + 1) % len,
-                None => 0,
-            }
-        } else {
-            match self.search.active_match_idx {
-                Some(0) | None => len - 1,
-                Some(i) => i - 1,
-            }
-        };
-        self.search.active_match_idx = Some(next_idx);
-        let matched = self.search.matches[next_idx];
-        self.scroll_abs_row_into_view(matched.abs_row);
-        Some(matched)
-    }
-}
-
-#[derive(Debug, Clone, Copy)]
-struct SelectionEvictionProbe {
-    start_row: usize,
-    row0_hash: u64,
-    start_hash: u64,
-    next_hash: Option<u64>,
-}
-
-impl<E: TerminalVt> TerminalSurface for OwOMetalSurface<E> {
-    fn grid_content_rect(&self) -> Rect {
-        self.grid_content_rect
-    }
-
-    fn set_grid_content_rect(&mut self, rect: Rect) {
-        self.grid_content_rect = rect;
-    }
-
-    fn vt(&self) -> &dyn TerminalVt {
-        &self.vt
-    }
-
-    fn cursor_viewport_rect(&self) -> Option<Rect> {
-        cursor_viewport_rect_for_metrics(&self.vt, self.grid_content_rect, self.metrics)
-    }
-
-    fn set_ime_preedit(&mut self, preedit: Option<String>) {
-        self.ime_preedit = preedit.filter(|s| !s.is_empty());
-    }
-
-    fn ime_preedit(&self) -> Option<&str> {
-        self.ime_preedit.as_deref()
-    }
-
-    fn is_selecting(&self) -> bool {
-        self.select_anchor.is_some()
-    }
-
-    fn selection(&self) -> Option<TerminalSelection> {
-        self.selection
-    }
-
-    fn selection_mode(&self) -> SelectionMode {
-        self.selection_mode
-    }
-
-    fn clear_selection(&mut self) {
-        self.selection = None;
-        if self.select_anchor.is_none() {
-            self.selection_mode = SelectionMode::Normal;
-            self.word_anchor_span = None;
-        }
-    }
-
-    fn selected_text(&self) -> Option<String> {
-        let sel = self.selection?;
-        extract_selected_text(&self.vt, sel, self.selection_mode)
-    }
-
-    fn handle_click_count(&mut self, pt: (f64, f64), count: u32, mods: TerminalModifiers) -> bool {
-        let Some((abs_row, col)) = self.point_to_abs_cell_in_rect(self.grid_content_rect, pt) else {
-            return false;
-        };
-        if count >= 3 {
-            let (start, end) = logical_line_span_at(&self.vt, abs_row);
-            self.selection_mode = SelectionMode::Line;
-            self.select_anchor = Some(start);
-            self.word_anchor_span = Some((start, end));
-            self.set_selection_with_mode(
-                TerminalSelection {
-                    anchor: start,
-                    focus: end,
-                },
-                SelectionMode::Line,
-            );
-            return true;
-        }
-        if count == 2 {
-            let (c0, c1) = word_span_at(&self.vt, abs_row, col);
-            let start = (abs_row, c0);
-            let end = (abs_row, c1);
-            self.selection_mode = SelectionMode::Word;
-            self.select_anchor = Some(start);
-            self.word_anchor_span = Some((start, end));
-            self.set_selection_with_mode(
-                TerminalSelection {
-                    anchor: start,
-                    focus: end,
-                },
-                SelectionMode::Word,
-            );
-            return true;
-        }
-
-        if mods.shift {
-            if let Some(existing) = self.selection {
-                let (s, e) = existing.normalized();
-                let clicked = (abs_row, col);
-                let anchor = if clicked < s { e } else { s };
-                let mode = if mods.alt {
-                    SelectionMode::Block
-                } else {
-                    SelectionMode::Normal
-                };
-                self.select_anchor = Some(anchor);
-                self.word_anchor_span = None;
-                self.set_selection_with_mode(
+        pt: (f64, f64),
+        count: u32,
+        mods: TerminalModifiers,
+    ) -> bool {
+        let state = &mut self.state;
+        self.slot.with_vt(|vt| {
+            let Some((abs_row, col)) = state.point_to_abs_cell(vt, state.grid_content_rect, pt)
+            else {
+                return false;
+            };
+            if count >= 3 {
+                let (start, end) = logical_line_span_at(vt, abs_row);
+                state.selection_mode = SelectionMode::Line;
+                state.select_anchor = Some(start);
+                state.word_anchor_span = Some((start, end));
+                state.set_selection_with_mode(
+                    vt,
                     TerminalSelection {
-                        anchor,
-                        focus: clicked,
-                    },
-                    mode,
-                );
-                return true;
-            }
-        }
-
-        self.selection_mode = if mods.alt {
-            SelectionMode::Block
-        } else {
-            SelectionMode::Normal
-        };
-        self.select_anchor = Some((abs_row, col));
-        self.word_anchor_span = None;
-        self.selection = None;
-        true
-    }
-
-    fn handle_drag(&mut self, pt: (f64, f64), mods: TerminalModifiers) -> bool {
-        let Some(anchor) = self.select_anchor else {
-            return false;
-        };
-        if !self.vt.modes().contains(TermModes::ALT_SCREEN) {
-            let overshoot =
-                edge_overshoot_lines_with_metrics(self.grid_content_rect, pt.1, self.metrics);
-            if overshoot != 0 {
-                self.vt.scroll_lines(overshoot);
-                self.hovered_link = None;
-            }
-        }
-        let Some(focus) = self.point_to_abs_cell_in_rect(self.grid_content_rect, pt) else {
-            return false;
-        };
-
-        match self.selection_mode {
-            SelectionMode::Word => {
-                let (fc0, fc1) = word_span_at(&self.vt, focus.0, focus.1);
-                let (a_start, a_end) = self.word_anchor_span.unwrap_or((anchor, anchor));
-                let (sel_anchor, sel_focus) = if focus < a_start {
-                    (a_end, (focus.0, fc0))
-                } else {
-                    (a_start, (focus.0, fc1))
-                };
-                self.set_selection_with_mode(
-                    TerminalSelection {
-                        anchor: sel_anchor,
-                        focus: sel_focus,
-                    },
-                    SelectionMode::Word,
-                );
-                true
-            }
-            SelectionMode::Line => {
-                let (fl_start, fl_end) = logical_line_span_at(&self.vt, focus.0);
-                let (a_start, a_end) = self.word_anchor_span.unwrap_or((anchor, anchor));
-                let (sel_anchor, sel_focus) = if fl_start < a_start {
-                    (a_end, fl_start)
-                } else {
-                    (a_start, fl_end)
-                };
-                self.set_selection_with_mode(
-                    TerminalSelection {
-                        anchor: sel_anchor,
-                        focus: sel_focus,
+                        anchor: start,
+                        focus: end,
                     },
                     SelectionMode::Line,
                 );
-                true
+                return true;
             }
-            SelectionMode::Block => {
-                if focus != anchor || self.selection.is_some() {
-                    self.set_selection_with_mode(
-                        TerminalSelection { anchor, focus },
-                        SelectionMode::Block,
+            if count == 2 {
+                let (c0, c1) = word_span_at(vt, abs_row, col);
+                let start = (abs_row, c0);
+                let end = (abs_row, c1);
+                state.selection_mode = SelectionMode::Word;
+                state.select_anchor = Some(start);
+                state.word_anchor_span = Some((start, end));
+                state.set_selection_with_mode(
+                    vt,
+                    TerminalSelection {
+                        anchor: start,
+                        focus: end,
+                    },
+                    SelectionMode::Word,
+                );
+                return true;
+            }
+
+            if mods.shift {
+                if let Some(existing) = state.selection {
+                    let (s, e) = existing.normalized();
+                    let clicked = (abs_row, col);
+                    let anchor = if clicked < s { e } else { s };
+                    let mode = if mods.alt {
+                        SelectionMode::Block
+                    } else {
+                        SelectionMode::Normal
+                    };
+                    state.select_anchor = Some(anchor);
+                    state.word_anchor_span = None;
+                    state.set_selection_with_mode(
+                        vt,
+                        TerminalSelection {
+                            anchor,
+                            focus: clicked,
+                        },
+                        mode,
                     );
+                    return true;
                 }
-                true
             }
-            SelectionMode::Normal => {
-                let mode = if mods.alt {
-                    self.selection_mode = SelectionMode::Block;
-                    SelectionMode::Block
-                } else {
-                    SelectionMode::Normal
-                };
-                if focus != anchor || self.selection.is_some() {
-                    self.set_selection_with_mode(TerminalSelection { anchor, focus }, mode);
+
+            state.selection_mode = if mods.alt {
+                SelectionMode::Block
+            } else {
+                SelectionMode::Normal
+            };
+            state.select_anchor = Some((abs_row, col));
+            state.word_anchor_span = None;
+            state.selection = None;
+            true
+        })
+    }
+
+    /// Handles pointer drag movement, updating Normal/Word/Line/Block selection and performing
+    /// viewport-edge drag auto-scroll when dragging above or below `grid_content_rect`.
+    pub fn handle_drag(&mut self, pt: (f64, f64), mods: TerminalModifiers) -> bool {
+        let state = &mut self.state;
+        let Some(anchor) = state.select_anchor else {
+            return false;
+        };
+        self.slot.with_vt_mut(|vt| {
+            if !vt.modes().contains(TermModes::ALT_SCREEN) {
+                let overshoot = edge_overshoot_lines_with_metrics(
+                    state.grid_content_rect,
+                    pt.1,
+                    state.metrics,
+                );
+                if overshoot != 0 {
+                    vt.scroll_lines(overshoot);
+                    state.hovered_link = None;
                 }
-                true
             }
+            let Some(focus) = state.point_to_abs_cell(vt, state.grid_content_rect, pt) else {
+                return false;
+            };
+
+            match state.selection_mode {
+                SelectionMode::Word => {
+                    let (fc0, fc1) = word_span_at(vt, focus.0, focus.1);
+                    let (a_start, a_end) = state.word_anchor_span.unwrap_or((anchor, anchor));
+                    let (sel_anchor, sel_focus) = if focus < a_start {
+                        (a_end, (focus.0, fc0))
+                    } else {
+                        (a_start, (focus.0, fc1))
+                    };
+                    state.set_selection_with_mode(
+                        vt,
+                        TerminalSelection {
+                            anchor: sel_anchor,
+                            focus: sel_focus,
+                        },
+                        SelectionMode::Word,
+                    );
+                    true
+                }
+                SelectionMode::Line => {
+                    let (fl_start, fl_end) = logical_line_span_at(vt, focus.0);
+                    let (a_start, a_end) = state.word_anchor_span.unwrap_or((anchor, anchor));
+                    let (sel_anchor, sel_focus) = if fl_start < a_start {
+                        (a_end, fl_start)
+                    } else {
+                        (a_start, fl_end)
+                    };
+                    state.set_selection_with_mode(
+                        vt,
+                        TerminalSelection {
+                            anchor: sel_anchor,
+                            focus: sel_focus,
+                        },
+                        SelectionMode::Line,
+                    );
+                    true
+                }
+                SelectionMode::Block => {
+                    if focus != anchor || state.selection.is_some() {
+                        state.set_selection_with_mode(
+                            vt,
+                            TerminalSelection { anchor, focus },
+                            SelectionMode::Block,
+                        );
+                    }
+                    true
+                }
+                SelectionMode::Normal => {
+                    let mode = if mods.alt {
+                        state.selection_mode = SelectionMode::Block;
+                        SelectionMode::Block
+                    } else {
+                        SelectionMode::Normal
+                    };
+                    if focus != anchor || state.selection.is_some() {
+                        state.set_selection_with_mode(vt, TerminalSelection { anchor, focus }, mode);
+                    }
+                    true
+                }
+            }
+        })
+    }
+
+    /// Completes an active pointer selection drag.
+    pub fn handle_pointer_up(&mut self) {
+        self.state.select_anchor = None;
+        self.state.word_anchor_span = None;
+    }
+
+    /// Updates hovered URL/OSC-8 link highlight state for `pt` inside `grid_content_rect`.
+    pub fn handle_hover(&mut self, pt: (f64, f64)) -> Option<&str> {
+        if !point_strictly_inside_grid(self.state.grid_content_rect, pt) {
+            self.state.hovered_link = None;
+            return None;
         }
-    }
-
-    fn handle_pointer_up(&mut self) {
-        self.select_anchor = None;
-        self.word_anchor_span = None;
-    }
-
-    fn handle_hover(&mut self, pt: (f64, f64)) -> Option<&str> {
-        let Some((vis_row, col)) = self.point_to_grid_cell_in_rect(self.grid_content_rect, pt)
+        let Some((vis_row, col)) = self.point_to_grid_cell_in_rect(self.state.grid_content_rect, pt)
         else {
-            self.hovered_link = None;
+            self.state.hovered_link = None;
             return None;
         };
-        if !point_strictly_inside_grid(self.grid_content_rect, pt) {
-            self.hovered_link = None;
-            return None;
-        }
-        self.hovered_link = hovered_link_span_in_vt(&self.vt, vis_row, col);
-        self.hovered_link.as_ref().map(|h| h.target.as_str())
+        self.state.hovered_link = hovered_link_span_in_vt(&self.slot, vis_row, col);
+        self.state.hovered_link.as_ref().map(|h| h.target.as_str())
     }
 
-    fn hovered_link(&self) -> Option<&HoveredLinkSpan> {
-        self.hovered_link.as_ref()
+    /// Returns the currently hovered link span, if any.
+    #[must_use]
+    pub fn hovered_link(&self) -> Option<&HoveredLinkSpan> {
+        self.state.hovered_link.as_ref()
     }
 
-    fn clear_hover(&mut self) {
-        self.hovered_link = None;
+    /// Clears hovered link state (e.g. pointer left viewport or modal opened).
+    pub fn clear_hover(&mut self) {
+        self.state.hovered_link = None;
     }
 
-    fn handle_scroll_precise(
+    /// Handles precise fractional vertical/horizontal trackpad scroll (`dx`, `dy` in lines),
+    /// accumulating sub-line deltas, translating `?1007h` alt-screen wheel to arrows, or emitting
+    /// proportional mouse-mode wheel bursts.
+    pub fn handle_scroll_precise(
         &mut self,
         pt: (f64, f64),
         dx: f64,
@@ -1180,293 +1214,340 @@ impl<E: TerminalVt> TerminalSurface for OwOMetalSurface<E> {
             return SurfaceScrollAction::None;
         }
 
-        let whole_y = accumulate_scroll_axis(&mut self.scroll_accum_y, dy);
-        let whole_x = accumulate_scroll_axis(&mut self.scroll_accum_x, dx);
+        let state = &mut self.state;
+        let whole_y = accumulate_scroll_axis(&mut state.scroll_accum_y, dy);
+        let whole_x = accumulate_scroll_axis(&mut state.scroll_accum_x, dx);
         if whole_y == 0 && whole_x == 0 {
             return SurfaceScrollAction::Accumulated;
         }
 
-        let modes = self.vt.modes();
-        let cols = self.vt.cols();
-        let rows = self.vt.rows();
+        self.slot.with_vt_mut(|vt| {
+            let modes = vt.modes();
+            let cols = vt.cols();
+            let rows = vt.rows();
 
-        if pty_attached && !mods.shift && modes.intersects(TermModes::MOUSE_MODE) {
-            let (vis_row, col) = self
-                .point_to_grid_cell_in_rect(self.grid_content_rect, pt)
+            if pty_attached && !mods.shift && modes.intersects(TermModes::MOUSE_MODE) {
+                let (vis_row, col) = point_to_grid_cell_with_metrics(
+                    state.grid_content_rect,
+                    cols,
+                    rows,
+                    pt,
+                    state.metrics,
+                )
                 .unwrap_or((0, 0));
-            let mut bytes = Vec::new();
+                let mut bytes = Vec::new();
+                if whole_y != 0 {
+                    let btn = if whole_y > 0 {
+                        TerminalMouseButton::WheelUp
+                    } else {
+                        TerminalMouseButton::WheelDown
+                    };
+                    if let Some(seq) = encode_mouse_event(
+                        btn,
+                        TerminalMouseAction::Press,
+                        mods,
+                        col,
+                        vis_row,
+                        cols,
+                        rows,
+                        modes,
+                    ) {
+                        for _ in 0..whole_y.unsigned_abs() {
+                            bytes.extend_from_slice(&seq);
+                        }
+                    }
+                }
+                if whole_x != 0 {
+                    let btn = if whole_x > 0 {
+                        TerminalMouseButton::WheelLeft
+                    } else {
+                        TerminalMouseButton::WheelRight
+                    };
+                    if let Some(seq) = encode_mouse_event(
+                        btn,
+                        TerminalMouseAction::Press,
+                        mods,
+                        col,
+                        vis_row,
+                        cols,
+                        rows,
+                        modes,
+                    ) {
+                        for _ in 0..whole_x.unsigned_abs() {
+                            bytes.extend_from_slice(&seq);
+                        }
+                    }
+                }
+                if !bytes.is_empty() {
+                    return SurfaceScrollAction::PtyBytes(bytes);
+                }
+            }
+
+            if pty_attached
+                && !mods.shift
+                && modes.contains(TermModes::ALT_SCREEN | TermModes::ALTERNATE_SCROLL)
+            {
+                let mut bytes = Vec::new();
+                if whole_y != 0 {
+                    let tkey = if whole_y > 0 {
+                        TerminalKey::ArrowUp
+                    } else {
+                        TerminalKey::ArrowDown
+                    };
+                    if let Some(seq) = encode_key_event(
+                        tkey,
+                        TerminalModifiers::default(),
+                        TerminalKeyEventKind::Press,
+                        modes,
+                    ) {
+                        for _ in 0..whole_y.unsigned_abs() {
+                            bytes.extend_from_slice(&seq);
+                        }
+                    }
+                }
+                if whole_x != 0 {
+                    let tkey = if whole_x > 0 {
+                        TerminalKey::ArrowLeft
+                    } else {
+                        TerminalKey::ArrowRight
+                    };
+                    if let Some(seq) = encode_key_event(
+                        tkey,
+                        TerminalModifiers::default(),
+                        TerminalKeyEventKind::Press,
+                        modes,
+                    ) {
+                        for _ in 0..whole_x.unsigned_abs() {
+                            bytes.extend_from_slice(&seq);
+                        }
+                    }
+                }
+                if !bytes.is_empty() {
+                    return SurfaceScrollAction::PtyBytes(bytes);
+                }
+            }
+
             if whole_y != 0 {
-                let btn = if whole_y > 0 {
-                    TerminalMouseButton::WheelUp
-                } else {
-                    TerminalMouseButton::WheelDown
+                vt.scroll_lines(whole_y);
+                state.hovered_link = None;
+                return SurfaceScrollAction::Scrollback {
+                    offset: vt.scroll_offset(),
                 };
-                if let Some(seq) = encode_mouse_event(
-                    btn,
-                    TerminalMouseAction::Press,
-                    mods,
-                    col,
-                    vis_row,
-                    cols,
-                    rows,
-                    modes,
-                ) {
-                    for _ in 0..whole_y.unsigned_abs() {
-                        bytes.extend_from_slice(&seq);
-                    }
-                }
             }
-            if whole_x != 0 {
-                let btn = if whole_x > 0 {
-                    TerminalMouseButton::WheelLeft
-                } else {
-                    TerminalMouseButton::WheelRight
-                };
-                if let Some(seq) = encode_mouse_event(
-                    btn,
-                    TerminalMouseAction::Press,
-                    mods,
-                    col,
-                    vis_row,
-                    cols,
-                    rows,
-                    modes,
-                ) {
-                    for _ in 0..whole_x.unsigned_abs() {
-                        bytes.extend_from_slice(&seq);
-                    }
-                }
-            }
-            if !bytes.is_empty() {
-                return SurfaceScrollAction::PtyBytes(bytes);
-            }
-        }
 
-        if pty_attached
-            && !mods.shift
-            && modes.contains(TermModes::ALT_SCREEN | TermModes::ALTERNATE_SCROLL)
-        {
-            let mut bytes = Vec::new();
-            if whole_y != 0 {
-                let tkey = if whole_y > 0 {
-                    TerminalKey::ArrowUp
-                } else {
-                    TerminalKey::ArrowDown
-                };
-                if let Some(seq) = encode_key_event(
-                    tkey,
-                    TerminalModifiers::default(),
-                    TerminalKeyEventKind::Press,
-                    modes,
-                ) {
-                    for _ in 0..whole_y.unsigned_abs() {
-                        bytes.extend_from_slice(&seq);
-                    }
-                }
-            }
-            if whole_x != 0 {
-                let tkey = if whole_x > 0 {
-                    TerminalKey::ArrowLeft
-                } else {
-                    TerminalKey::ArrowRight
-                };
-                if let Some(seq) = encode_key_event(
-                    tkey,
-                    TerminalModifiers::default(),
-                    TerminalKeyEventKind::Press,
-                    modes,
-                ) {
-                    for _ in 0..whole_x.unsigned_abs() {
-                        bytes.extend_from_slice(&seq);
-                    }
-                }
-            }
-            if !bytes.is_empty() {
-                return SurfaceScrollAction::PtyBytes(bytes);
-            }
-        }
-
-        if whole_y != 0 {
-            self.vt.scroll_lines(whole_y);
-            self.hovered_link = None;
-            return SurfaceScrollAction::Scrollback {
-                offset: self.vt.scroll_offset(),
-            };
-        }
-
-        SurfaceScrollAction::Accumulated
+            SurfaceScrollAction::Accumulated
+        })
     }
 
-    fn open_search(&mut self) {
-        self.search.open = true;
-        if !self.search.query.is_empty() {
-            self.recompute_search_matches(true);
+    /// Opens and focuses the `⌘F` in-terminal search bar.
+    pub fn open_search(&mut self) {
+        self.state.search.open = true;
+        if !self.state.search.query.is_empty() {
+            let state = &mut self.state;
+            self.slot
+                .with_vt_mut(|vt| state.recompute_search_matches(vt, true));
         }
     }
 
-    fn close_search(&mut self) {
-        self.search.open = false;
-        self.search.matches.clear();
-        self.search.active_match_idx = None;
+    /// Closes the `⌘F` in-terminal search bar and clears match highlights.
+    pub fn close_search(&mut self) {
+        self.state.search.open = false;
+        self.state.search.matches.clear();
+        self.state.search.active_match_idx = None;
     }
 
-    fn search_state(&self) -> &TerminalSurfaceSearch {
-        &self.search
+    /// Returns read-only search bar and match state.
+    #[must_use]
+    pub const fn search_state(&self) -> &TerminalSurfaceSearch {
+        &self.state.search
     }
 
-    fn set_search_query(&mut self, query: String) {
-        self.search.query = query;
-        if self.search.query.is_empty() {
-            self.search.matches.clear();
-            self.search.active_match_idx = None;
+    /// Updates the `⌘F` search query, recomputes matches across scrollback + viewport, and jumps
+    /// to the closest match.
+    pub fn set_search_query(&mut self, query: String) {
+        self.state.search.query = query;
+        if self.state.search.query.is_empty() {
+            self.state.search.matches.clear();
+            self.state.search.active_match_idx = None;
         } else {
-            self.recompute_search_matches(true);
+            let state = &mut self.state;
+            self.slot
+                .with_vt_mut(|vt| state.recompute_search_matches(vt, true));
         }
     }
 
-    fn search_next(&mut self) -> Option<SearchMatch> {
-        self.step_search_match(true)
+    /// Advances to the next search match (`⌘G`), scrolling it into view.
+    pub fn search_next(&mut self) -> Option<SearchMatch> {
+        let state = &mut self.state;
+        self.slot.with_vt_mut(|vt| state.step_search_match(vt, true))
     }
 
-    fn search_prev(&mut self) -> Option<SearchMatch> {
-        self.step_search_match(false)
+    /// Moves to the previous search match (`⇧⌘G`), scrolling it into view.
+    pub fn search_prev(&mut self) -> Option<SearchMatch> {
+        let state = &mut self.state;
+        self.slot
+            .with_vt_mut(|vt| state.step_search_match(vt, false))
     }
 
-    fn select_all(&mut self) -> bool {
-        let total_rows = self.vt.total_row_count();
-        let cols = self.vt.cols();
-        if total_rows == 0 || cols == 0 {
-            return false;
-        }
-        self.set_selection_with_mode(
-            TerminalSelection {
-                anchor: (0, 0),
-                focus: (total_rows - 1, cols - 1),
-            },
-            SelectionMode::Normal,
-        );
-        true
+    /// Selects all retained content in the active screen buffer (`⌘A`).
+    pub fn select_all(&mut self) -> bool {
+        let state = &mut self.state;
+        self.slot.with_vt(|vt| {
+            let total_rows = vt.total_row_count();
+            let cols = vt.cols();
+            if total_rows == 0 || cols == 0 {
+                return false;
+            }
+            state.set_selection_with_mode(
+                vt,
+                TerminalSelection {
+                    anchor: (0, 0),
+                    focus: (total_rows - 1, cols - 1),
+                },
+                SelectionMode::Normal,
+            );
+            true
+        })
     }
 
-    fn prompt_jump(&mut self, direction: PromptJumpDirection) -> PromptJumpResult {
-        if self.vt.modes().contains(TermModes::ALT_SCREEN) {
-            return PromptJumpResult {
-                jumped: false,
-                scroll_offset: self.vt.scroll_offset(),
-                prompt_row: None,
+    /// Jumps the viewport to the previous or next `OSC 133` semantic prompt mark.
+    pub fn prompt_jump(&mut self, direction: PromptJumpDirection) -> PromptJumpResult {
+        let state = &mut self.state;
+        self.slot.with_vt_mut(|vt| {
+            if vt.modes().contains(TermModes::ALT_SCREEN) {
+                return PromptJumpResult {
+                    jumped: false,
+                    scroll_offset: vt.scroll_offset(),
+                    prompt_row: None,
+                };
+            }
+            let prev_offset = vt.scroll_offset();
+            let prev_top = vt.visible_row_to_abs(0);
+            let delta = match direction {
+                PromptJumpDirection::Prev => -1,
+                PromptJumpDirection::Next => 1,
             };
-        }
-        let prev_offset = self.vt.scroll_offset();
-        let prev_top = self.vt.visible_row_to_abs(0);
-        let delta = match direction {
-            PromptJumpDirection::Prev => -1,
-            PromptJumpDirection::Next => 1,
-        };
-        self.vt.scroll_prompts(delta);
-        let new_offset = self.vt.scroll_offset();
-        if new_offset == prev_offset {
-            return PromptJumpResult {
-                jumped: false,
-                scroll_offset: new_offset,
-                prompt_row: None,
-            };
-        }
-        self.hovered_link = None;
-        let top_abs = self.vt.visible_row_to_abs(0);
-        let vis_rows = usize::from(self.vt.rows());
-        let prompt_row = if top_abs
-            .is_some_and(|r| self.vt.row_semantic_prompt_at_abs(r) == RowSemanticPrompt::Prompt)
-        {
-            top_abs
-        } else {
-            match direction {
-                PromptJumpDirection::Next => {
-                    let min_row = prev_top.map_or(0, |r| r.saturating_add(1));
-                    (0..vis_rows)
-                        .filter_map(|vr| self.vt.visible_row_to_abs(vr))
-                        .find(|&r| {
-                            r >= min_row
-                                && self.vt.row_semantic_prompt_at_abs(r)
-                                    == RowSemanticPrompt::Prompt
-                        })
-                        .or_else(|| {
-                            (0..vis_rows)
-                                .rev()
-                                .filter_map(|vr| self.vt.visible_row_to_abs(vr))
-                                .find(|&r| {
-                                    self.vt.row_semantic_prompt_at_abs(r)
+            vt.scroll_prompts(delta);
+            let new_offset = vt.scroll_offset();
+            if new_offset == prev_offset {
+                return PromptJumpResult {
+                    jumped: false,
+                    scroll_offset: new_offset,
+                    prompt_row: None,
+                };
+            }
+            state.hovered_link = None;
+            let top_abs = vt.visible_row_to_abs(0);
+            let vis_rows = usize::from(vt.rows());
+            let prompt_row = if top_abs
+                .is_some_and(|r| vt.row_semantic_prompt_at_abs(r) == RowSemanticPrompt::Prompt)
+            {
+                top_abs
+            } else {
+                match direction {
+                    PromptJumpDirection::Next => {
+                        let min_row = prev_top.map_or(0, |r| r.saturating_add(1));
+                        (0..vis_rows)
+                            .filter_map(|vr| vt.visible_row_to_abs(vr))
+                            .find(|&r| {
+                                r >= min_row
+                                    && vt.row_semantic_prompt_at_abs(r)
                                         == RowSemanticPrompt::Prompt
-                                })
-                        })
+                            })
+                            .or_else(|| {
+                                (0..vis_rows)
+                                    .rev()
+                                    .filter_map(|vr| vt.visible_row_to_abs(vr))
+                                    .find(|&r| {
+                                        vt.row_semantic_prompt_at_abs(r)
+                                            == RowSemanticPrompt::Prompt
+                                    })
+                            })
+                    }
+                    PromptJumpDirection::Prev => {
+                        let max_row = prev_top.unwrap_or(usize::MAX);
+                        (0..vis_rows)
+                            .filter_map(|vr| vt.visible_row_to_abs(vr))
+                            .find(|&r| {
+                                r < max_row
+                                    && vt.row_semantic_prompt_at_abs(r) != RowSemanticPrompt::None
+                            })
+                    }
                 }
-                PromptJumpDirection::Prev => {
-                    let max_row = prev_top.unwrap_or(usize::MAX);
-                    (0..vis_rows)
-                        .filter_map(|vr| self.vt.visible_row_to_abs(vr))
-                        .find(|&r| {
-                            r < max_row
-                                && self.vt.row_semantic_prompt_at_abs(r)
-                                    != RowSemanticPrompt::None
-                        })
-                }
+            };
+            PromptJumpResult {
+                jumped: true,
+                scroll_offset: new_offset,
+                prompt_row,
             }
-        };
-        PromptJumpResult {
-            jumped: true,
-            scroll_offset: new_offset,
-            prompt_row,
-        }
+        })
     }
 
-    fn select_command_output(&mut self, vis_row: Option<usize>) -> Option<String> {
-        if self.vt.modes().contains(TermModes::ALT_SCREEN) {
-            return None;
-        }
-        let span = if let Some(vrow) = vis_row {
-            let abs_row = self.vt.visible_row_to_abs(vrow)?;
-            self.vt.command_output_span_at(abs_row)?
-        } else {
-            let cursor_abs = self
-                .vt
-                .scrollback_len()
-                .saturating_add(usize::from(self.vt.cursor().row));
-            self.vt.latest_command_output_span(cursor_abs)?
-        };
-        self.select_anchor = None;
-        self.word_anchor_span = None;
-        self.set_selection_with_mode(
-            TerminalSelection {
-                anchor: span.start,
-                focus: span.end,
-            },
-            SelectionMode::Normal,
-        );
-        Some(span.text)
+    /// Selects the `OSC 133` command-output block at 0-based visible row `vis_row` (or the latest
+    /// command output when `None`), returning the extracted text without mutating existing selection
+    /// when no command output matches.
+    pub fn select_command_output(&mut self, vis_row: Option<usize>) -> Option<String> {
+        let state = &mut self.state;
+        self.slot.with_vt(|vt| {
+            if vt.modes().contains(TermModes::ALT_SCREEN) {
+                return None;
+            }
+            let span = if let Some(vrow) = vis_row {
+                let abs_row = vt.visible_row_to_abs(vrow)?;
+                vt.command_output_span_at(abs_row)?
+            } else {
+                let cursor_abs = vt
+                    .scrollback_len()
+                    .saturating_add(usize::from(vt.cursor().row));
+                vt.latest_command_output_span(cursor_abs)?
+            };
+            state.select_anchor = None;
+            state.word_anchor_span = None;
+            state.set_selection_with_mode(
+                vt,
+                TerminalSelection {
+                    anchor: span.start,
+                    focus: span.end,
+                },
+                SelectionMode::Normal,
+            );
+            Some(span.text)
+        })
     }
 
-    fn clear_scrollback(&mut self) {
-        if self.vt.modes().contains(TermModes::ALT_SCREEN) {
-            return;
-        }
-        self.vt.clear_scrollback();
-        self.select_anchor = None;
-        self.word_anchor_span = None;
-        self.clear_selection();
-        self.hovered_link = None;
-        self.search.matches.clear();
-        self.search.active_match_idx = None;
+    /// Clears scrollback history, visible primary screen, selection, and search highlights.
+    pub fn clear_scrollback(&mut self) {
+        let state = &mut self.state;
+        self.slot.with_vt_mut(|vt| {
+            if vt.modes().contains(TermModes::ALT_SCREEN) {
+                return;
+            }
+            vt.clear_scrollback();
+            let _ = state.meta.sync_from_vt(vt);
+            state.last_known_history = 0;
+            state.clear_selection_and_anchors();
+            state.hovered_link = None;
+            state.search.matches.clear();
+            state.search.active_match_idx = None;
+        });
     }
 
-    fn append_surface_scene(
+    /// Emits VT-authoritative cell runs, styled/colored underlines, selection quads, hover link
+    /// underline, search highlights/bar, cursor, and inline IME preedit into `scene`.
+    pub fn append_surface_scene(
         &self,
         viewport_focused: bool,
         theme: &ResolvedTheme,
         scene: &mut RenderScene,
         hit_rects: &mut Vec<LayoutRect>,
     ) {
-        self.append_surface_scene_in_rect(
-            self.grid_content_rect,
-            viewport_focused,
+        self.append_surface_scene_in_rect_with_options(
+            self.state.grid_content_rect,
+            TerminalRenderOptions {
+                viewport_focused,
+                cursor_blink_visible: true,
+                empty_placeholder: None,
+            },
             theme,
             scene,
             hit_rects,
@@ -1561,13 +1642,6 @@ pub fn point_to_grid_cell_with_metrics(
     Some((vis_row, col))
 }
 
-/// Maps a logical viewport point inside `grid_content_rect` to clamped 0-based visible `(row, col)`
-/// using default `13pt` `0xProto` metrics.
-#[must_use]
-pub fn point_to_grid_cell(rect: Rect, cols: u16, rows: u16, pt: (f64, f64)) -> Option<(u16, u16)> {
-    point_to_grid_cell_with_metrics(rect, cols, rows, pt, TerminalCellMetrics::default())
-}
-
 fn point_strictly_inside_grid(rect: Rect, pt: (f64, f64)) -> bool {
     rect_is_finite(rect)
         && pt.0.is_finite()
@@ -1613,7 +1687,7 @@ pub fn edge_overshoot_lines(rect: Rect, pt_y: f64) -> isize {
 /// Computes the exact logical rectangle of the live cursor inside `grid_content_rect`.
 #[must_use]
 pub fn cursor_viewport_rect_for_metrics(
-    vt: &dyn TerminalVt,
+    vt: &GhosttyVt,
     rect: Rect,
     metrics: TerminalCellMetrics,
 ) -> Option<Rect> {
@@ -1635,26 +1709,20 @@ pub fn cursor_viewport_rect_for_metrics(
     Some(Rect::new(x, y, w, metrics.line_height))
 }
 
-/// Computes the exact logical rectangle of the live cursor inside `grid_content_rect` using default metrics.
-#[must_use]
-pub fn cursor_viewport_rect_for(vt: &dyn TerminalVt, rect: Rect) -> Option<Rect> {
-    cursor_viewport_rect_for_metrics(vt, rect, TerminalCellMetrics::default())
-}
-
 /// Delegates word selection to the VT engine (`libghostty-vt` `selection.h`), falling back to `(col, col)`.
-fn word_span_at(vt: &dyn TerminalVt, abs_row: usize, col: u16) -> (u16, u16) {
+fn word_span_at(vt: &GhosttyVt, abs_row: usize, col: u16) -> (u16, u16) {
     vt.word_span_at(abs_row, col).unwrap_or((col, col))
 }
 
 /// Delegates logical line selection across soft wraps to the VT engine (`libghostty-vt` `selection.h`).
-fn logical_line_span_at(vt: &dyn TerminalVt, abs_row: usize) -> ((usize, u16), (usize, u16)) {
+fn logical_line_span_at(vt: &GhosttyVt, abs_row: usize) -> ((usize, u16), (usize, u16)) {
     let clamped = abs_row.min(vt.total_row_count().saturating_sub(1));
     let max_col = vt.cols().saturating_sub(1);
     vt.logical_line_span_at(clamped)
         .unwrap_or(((clamped, 0), (clamped, max_col)))
 }
 
-fn hash_abs_row(vt: &dyn TerminalVt, abs_row: usize) -> Option<u64> {
+fn hash_abs_row(vt: &GhosttyVt, abs_row: usize) -> Option<u64> {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     let mut saw_any = false;
     if !vt.visit_abs_row(abs_row, &mut |cell| {
@@ -1677,7 +1745,7 @@ fn hash_abs_row(vt: &dyn TerminalVt, abs_row: usize) -> Option<u64> {
 /// via `libghostty-vt` `selection.h` + `formatter.h`.
 #[must_use]
 pub fn extract_selected_text(
-    vt: &dyn TerminalVt,
+    vt: &GhosttyVt,
     sel: TerminalSelection,
     mode: SelectionMode,
 ) -> Option<String> {
@@ -2214,7 +2282,7 @@ fn step_row_cell(
 /// Computes the inclusive column span `(start, end)` around the live cursor on `row_idx`
 /// where OpenType programming ligatures must be split so editing remains unambiguous.
 fn cursor_ligature_split_span(
-    vt: &dyn TerminalVt,
+    vt: &GhosttyVt,
     row_idx: usize,
     cursor_col: usize,
     cursor_is_wide: bool,
@@ -2416,7 +2484,7 @@ struct GridFrameState {
 
 impl GridFrameState {
     fn compute(
-        vt: &dyn TerminalVt,
+        vt: &GhosttyVt,
         overlay: &SurfaceRenderOverlay<'_>,
         rect: Rect,
         viewport_focused: bool,
@@ -2758,7 +2826,7 @@ fn append_terminal_row_overlays(
 }
 
 fn append_vt_surface_grid(
-    vt: &dyn TerminalVt,
+    vt: &GhosttyVt,
     overlay: SurfaceRenderOverlay<'_>,
     rect: Rect,
     viewport_focused: bool,
@@ -2838,7 +2906,7 @@ fn append_vt_surface_grid(
 
 #[allow(clippy::too_many_arguments)]
 fn append_vt_surface_grid_cached(
-    vt: &mut dyn TerminalVt,
+    vt: &mut GhosttyVt,
     cache: &mut RowDrawCache,
     overlay: SurfaceRenderOverlay<'_>,
     rect: Rect,
@@ -3254,7 +3322,7 @@ mod tests {
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
-    fn surface_80x24() -> Result<OwOMetalSurface<GhosttyVt>, TerminalError> {
+    fn surface_80x24() -> Result<OwOMetalSurface, TerminalError> {
         let mut s = OwOMetalSurface::new(GhosttyVt::new(40, 10)?);
         s.set_grid_content_rect(Rect::new(0.0, 0.0, 400.0, 260.0));
         Ok(s)
@@ -3274,7 +3342,7 @@ mod tests {
         for i in 0..30 {
             surface.feed_bytes(format!("line-{i:02}\r\n").as_bytes(), FeedMode::Live, &mut events);
         }
-        assert_eq!(surface.vt().scroll_offset(), 0);
+        assert_eq!(surface.with_vt(GhosttyVt::scroll_offset), 0);
 
         // 50 tiny 0.016-line trackpad ticks total 0.80 lines -> must NOT step a line yet!
         for _ in 0..50 {
@@ -3286,7 +3354,7 @@ mod tests {
                 true,
             );
             assert_eq!(act, SurfaceScrollAction::Accumulated);
-            assert_eq!(surface.vt().scroll_offset(), 0);
+            assert_eq!(surface.with_vt(GhosttyVt::scroll_offset), 0);
         }
 
         // 13 more 0.016-line ticks push cumulative delta past 1.0 -> exactly 1 line scrolled.
@@ -3313,7 +3381,7 @@ mod tests {
             true,
         );
         assert_eq!(rev, SurfaceScrollAction::Accumulated);
-        assert_eq!(surface.vt().scroll_offset(), 1);
+        assert_eq!(surface.with_vt(GhosttyVt::scroll_offset), 1);
         Ok(())
     }
 
@@ -3406,12 +3474,12 @@ mod tests {
         for i in 0..25 {
             surface.feed_bytes(format!("row-{i:02}\r\n").as_bytes(), FeedMode::Live, &mut events);
         }
-        assert_eq!(surface.vt().scroll_offset(), 0);
+        assert_eq!(surface.with_vt(GhosttyVt::scroll_offset), 0);
         assert!(surface.handle_click_count(cell_center(5, 0), 1, TerminalModifiers::default()));
         // Drag above the top edge of grid_content_rect -> auto-scrolls up into history.
         assert!(surface.handle_drag((TERM_PAD_X + 10.0, -30.0), TerminalModifiers::default()));
         assert!(
-            surface.vt().scroll_offset() > 0,
+            surface.with_vt(GhosttyVt::scroll_offset) > 0,
             "dragging past top viewport edge must auto-scroll into scrollback"
         );
         assert!(surface.selected_text().is_some());
@@ -3432,7 +3500,7 @@ mod tests {
             let _ = writeln!(&mut batch, "evict-{i:05}\r");
         }
         surface.feed_bytes(batch.as_bytes(), FeedMode::Live, &mut events);
-        let cap_len = surface.vt().scrollback_len();
+        let cap_len = surface.with_vt(GhosttyVt::scrollback_len);
         assert!(cap_len > 20 && cap_len < 3_000, "expected bounded scrollback eviction, got {cap_len}");
 
         // Select a row deep enough to survive one eviction wave, then get evicted by a larger wave.
@@ -3555,7 +3623,7 @@ mod tests {
             let _ = writeln!(&mut fill, "wide-evict-{i:05}\r");
         }
         wide.feed_bytes(fill.as_bytes(), FeedMode::Live, &mut events);
-        let cap = wide.vt().scrollback_len();
+        let cap = wide.with_vt(GhosttyVt::scrollback_len);
         assert!(cap > 20 && cap < 2_400, "expected 80-col byte cap < 2400, got {cap}");
         let pick_row = cap / 2;
         wide.set_selection(TerminalSelection {
@@ -3593,7 +3661,7 @@ mod tests {
             FeedMode::Live,
             &mut events,
         );
-        link_s.vt_mut().scroll_lines(4);
+        link_s.with_vt_mut(|vt| vt.scroll_lines(4));
         assert_eq!(link_s.handle_hover(cell_center(0, 0)), None); // outer '(' delimiter
         assert_eq!(
             link_s.handle_hover(cell_center(0, 2)),
@@ -3645,7 +3713,7 @@ mod tests {
         search_s.open_search();
         search_s.set_search_query("ancient-needle".into());
         assert!(
-            search_s.vt().scroll_offset() > 0,
+            search_s.with_vt(GhosttyVt::scroll_offset) > 0,
             "search must scroll off-screen scrollback match into view"
         );
         search_s.close_search();

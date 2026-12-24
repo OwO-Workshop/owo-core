@@ -14,7 +14,7 @@ use owo_ctl::LayoutRect;
 
 use crate::left_rail::SessionLinkState;
 use crate::palette::ResolvedTheme;
-use crate::pty_pool::{PtyPoolHandle, PtyWorkerPool, SessionSlot, SharedGhosttyVt};
+use crate::pty_pool::{PtyPoolHandle, PtyWorkerPool, SessionSlot};
 use crate::pty_transport::{PtyTransport, PTY_MAX_POLL_READ_BYTES};
 use crate::raster::TerminalCellMetrics;
 use crate::render_target::{
@@ -22,14 +22,14 @@ use crate::render_target::{
     SceneText, TextAlign, Z_PANEL, PIXEL_SCROLLBAR_WIDTH,
 };
 pub use crate::terminal_input::{TerminalModifiers, TerminalMouseAction, TerminalMouseButton};
-use crate::terminal_surface::{OwOMetalSurface, TerminalSurface, TERM_PAD_X, TERM_PAD_Y};
+use crate::terminal_surface::{OwOMetalSurface, TERM_PAD_X, TERM_PAD_Y};
 pub use crate::terminal_vt::{
     parse_osc7_cwd, validate_hyperlink_uri, ProgramStatus, ProgramStatusKind, ProgramStatusState,
     ProgressReport, ProgressState, Rgb, SemanticPromptEvent, SemanticPromptKind, SessionResume,
     TerminalColor, TerminalError, MAX_VIEWER_SCROLLBACK_BYTES,
 };
 use crate::terminal_vt::{
-    vt_palette_from_theme, CellView, CursorShape, CursorState, FeedMode, TermModes, TerminalVt,
+    vt_palette_from_theme, CellView, CursorShape, CursorState, FeedMode, GhosttyVt, TermModes,
     UnderlineStyle, VtDamage, VtEvent,
 };
 use crate::DisplayMode;
@@ -215,7 +215,7 @@ pub struct TelemetryStripData {
 }
 
 /// Owned snapshot of a single character cell inside the VT100 terminal grid,
-/// materialized on demand from [`TerminalVt::visit_visible_row`] (zero persistent shadow grid).
+/// materialized on demand from [`GhosttyVt::visit_visible_row`] (zero persistent shadow grid).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TerminalCell {
     pub ch: char,
@@ -469,11 +469,11 @@ impl TerminalSelection {
     }
 }
 
-/// Terminal screen buffer facade backed by a Seam 2 [`OwOMetalSurface<SharedGhosttyVt>`],
+/// Terminal screen buffer facade backed by a Seam 2 [`OwOMetalSurface`],
 /// reading visible cells and scrollback on demand directly from the shared VT grid.
 #[derive(Debug)]
 pub struct Vt100Screen {
-    surface: OwOMetalSurface<SharedGhosttyVt>,
+    surface: OwOMetalSurface,
     pending_pty_writes: VecDeque<u8>,
     pending_clipboard_store: Option<String>,
     pending_cwd_change: Option<(String, String)>,
@@ -482,11 +482,9 @@ pub struct Vt100Screen {
 }
 
 impl Vt100Screen {
-    /// Creates an infallible default `80x24` VT100 screen grid.
-    #[must_use]
-    pub fn default_80x24() -> Self {
+    fn from_vt(vt: GhosttyVt) -> Self {
         Self {
-            surface: OwOMetalSurface::new(SharedGhosttyVt::default_80x24()),
+            surface: OwOMetalSurface::new(vt),
             pending_pty_writes: VecDeque::new(),
             pending_clipboard_store: None,
             pending_cwd_change: None,
@@ -495,143 +493,140 @@ impl Vt100Screen {
         }
     }
 
-    /// Creates a blank VT100 screen grid (`cols >= 1`, `rows >= 1`).
-    pub fn new(cols: u16, rows: u16) -> Result<Self, TerminalError> {
-        Ok(Self {
-            surface: OwOMetalSurface::new(SharedGhosttyVt::new(cols, rows)?),
-            pending_pty_writes: VecDeque::new(),
-            pending_clipboard_store: None,
-            pending_cwd_change: None,
-            active_command: None,
-            title_signal_dirty: false,
-        })
+    /// Creates an infallible default `80x24` VT100 screen grid.
+    #[must_use]
+    pub fn default_80x24() -> Self {
+        Self::from_vt(GhosttyVt::default_80x24())
     }
 
-    /// Borrows the Seam 2 [`OwOMetalSurface<SharedGhosttyVt>`] owning viewport interaction state.
+    /// Creates a blank VT100 screen grid (`cols >= 1`, `rows >= 1`).
+    pub fn new(cols: u16, rows: u16) -> Result<Self, TerminalError> {
+        Ok(Self::from_vt(GhosttyVt::new(cols, rows)?))
+    }
+
+    /// Borrows the Seam 2 [`OwOMetalSurface`] owning viewport interaction state.
     #[must_use]
-    pub const fn surface(&self) -> &OwOMetalSurface<SharedGhosttyVt> {
+    pub const fn surface(&self) -> &OwOMetalSurface {
         &self.surface
     }
 
-    /// Mutably borrows the Seam 2 [`OwOMetalSurface<SharedGhosttyVt>`].
-    pub fn surface_mut(&mut self) -> &mut OwOMetalSurface<SharedGhosttyVt> {
+    /// Mutably borrows the Seam 2 [`OwOMetalSurface`].
+    pub fn surface_mut(&mut self) -> &mut OwOMetalSurface {
         &mut self.surface
     }
 
     /// Returns the shared [`SessionSlot`] backing this terminal screen.
     #[must_use]
     pub fn slot(&self) -> &Arc<SessionSlot> {
-        self.surface.vt_ref().slot()
+        self.surface.slot()
+    }
+
+    /// Executes `f` while holding the underlying [`GhosttyVt`] mutex once.
+    pub fn with_vt<R>(&self, f: impl FnOnce(&GhosttyVt) -> R) -> R {
+        self.surface.with_vt(f)
     }
 
     /// Drains queued [`VtEvent`]s emitted by a [`PtyWorkerPool`] shard, refreshes cached metadata,
     /// and reconciles viewport selection/search state.
     pub fn sync_from_slot(&mut self) {
         let mut events = Vec::new();
-        self.surface.vt_ref().slot().drain_events(&mut events);
+        self.surface.slot().drain_events(&mut events);
         if !events.is_empty() {
             self.apply_vt_events(events);
         }
-        let changes = self.surface.vt_mut().sync_metadata();
+        let changes = self.surface.reconcile_external_vt_mutation();
         if changes.title_or_status_changed {
             self.title_signal_dirty = true;
         }
         if changes.cwd_changed && self.pending_cwd_change.is_none() {
-            if let Some(cwd) = self.surface.vt_ref().cwd().map(str::to_owned) {
-                let host = self.surface.vt_ref().cwd_host().to_owned();
+            if let Some(cwd) = self.surface.cwd().map(str::to_owned) {
+                let host = self.surface.cwd_host().to_owned();
                 self.pending_cwd_change = Some((cwd, host));
             }
         }
-        self.surface.reconcile_external_vt_mutation();
-    }
-
-    /// Borrow the underlying Seam 1 [`TerminalVt`] implementation.
-    #[must_use]
-    pub fn vt(&self) -> &dyn TerminalVt {
-        self.surface.vt()
     }
 
     #[must_use]
     pub fn cols(&self) -> u16 {
-        self.surface.vt_ref().cols()
+        self.surface.with_vt(GhosttyVt::cols)
     }
 
     /// Returns the latest native OSC `21337`/`7501` agent status notification observed on this PTY.
     #[must_use]
     pub fn osc_agent_signal(&self) -> Option<AgentActivitySignal> {
-        self.surface.vt_ref().osc_agent_signal()
+        self.surface.with_vt(GhosttyVt::osc_agent_signal)
     }
 
     /// Returns the latest structured Rex `OSC 7501` / `OSC 21337` program status report, if active.
     #[must_use]
     pub fn last_program_status(&self) -> Option<&ProgramStatus> {
-        self.surface.vt_ref().last_program_status()
+        self.surface.last_program_status()
     }
 
     /// Returns the latest `OSC 9;4` terminal progress report, if active.
     #[must_use]
     pub fn last_progress(&self) -> Option<ProgressReport> {
-        self.surface.vt_ref().last_progress()
+        self.surface.with_vt(GhosttyVt::last_progress)
     }
 
     /// Returns the latest validated `OSC 7577` session resume metadata, if active.
     #[must_use]
     pub fn last_session_resume(&self) -> Option<&SessionResume> {
-        self.surface.vt_ref().last_session_resume()
+        self.surface.last_session_resume()
     }
 
     #[must_use]
     pub fn rows(&self) -> u16 {
-        self.surface.vt_ref().rows()
+        self.surface.with_vt(GhosttyVt::rows)
     }
 
     /// Monotonic generation bumped once per committed grid/viewport mutation.
     #[must_use]
     pub fn generation(&self) -> u64 {
-        self.surface.vt_ref().generation()
+        self.surface.with_vt(GhosttyVt::generation)
     }
 
     /// Drains and resets accumulated viewport damage from the VT engine.
     pub fn take_damage(&mut self) -> VtDamage {
-        self.surface.vt_mut().take_damage()
+        self.surface.with_vt_mut(GhosttyVt::take_damage)
     }
 
     #[must_use]
     pub fn cursor(&self) -> (u16, u16) {
-        let cur = self.surface.vt_ref().cursor();
+        let cur = self.surface.with_vt(GhosttyVt::cursor);
         (cur.row, cur.col)
     }
 
     /// Full cursor snapshot (position, shape, visibility, wide-cell span).
     #[must_use]
     pub fn cursor_state(&self) -> CursorState {
-        self.surface.vt_ref().cursor()
+        self.surface.with_vt(GhosttyVt::cursor)
     }
 
     /// Active terminal mode bitflags (`APP_CURSOR`, `ALT_SCREEN`, `KITTY_KEYBOARD_PROTOCOL`,
     /// `FOCUS_IN_OUT`, `MOUSE_MODE`, `SGR_MOUSE`, `BRACKETED_PASTE`, etc.).
     #[must_use]
     pub fn term_mode(&self) -> TermModes {
-        self.surface.vt_ref().modes()
+        self.surface.with_vt(GhosttyVt::modes)
     }
 
     /// Active DECSCUSR cursor shape (`Block`, `Beam`, `Underline`, `HollowBlock`, `Hidden`).
     #[must_use]
     pub fn cursor_shape(&self) -> CursorShape {
-        self.surface.vt_ref().cursor().shape
+        self.surface.with_vt(GhosttyVt::cursor).shape
     }
 
     /// Updates the RGB color palette used to answer OSC 10/11/12/4 color queries.
     pub fn set_theme_colors(&mut self, theme: &ResolvedTheme) {
-        self.surface
-            .vt_mut()
-            .set_palette(vt_palette_from_theme(theme));
+        let palette = vt_palette_from_theme(theme);
+        self.surface.with_vt_mut(|vt| vt.set_palette(palette));
     }
 
     /// Returns `true` while a `?2026h` synchronized update frame is actively buffered.
     #[must_use]
     pub fn is_synchronized_update_active(&self) -> bool {
-        self.surface.vt_ref().is_synchronized_update_active()
+        self.surface
+            .with_vt(GhosttyVt::is_synchronized_update_active)
     }
 
     /// Flushes a `?2026h` synchronized update if its safety deadline (`150ms`) has elapsed.
@@ -719,54 +714,51 @@ impl Vt100Screen {
 
     #[must_use]
     pub fn title(&self) -> Option<&str> {
-        self.surface.vt_ref().title()
+        self.surface.title()
     }
 
     pub(crate) fn cwd_host(&self) -> &str {
-        self.surface.vt_ref().cwd_host()
+        self.surface.cwd_host()
     }
 
     /// Current working directory reported via `OSC 7;file://host/path`.
     #[must_use]
     pub fn cwd(&self) -> Option<&str> {
-        self.surface.vt_ref().cwd()
+        self.surface.cwd()
     }
 
     /// Returns the validated OSC-8 hyperlink URI attached to active grid cell `(row, col)`.
     #[must_use]
     pub fn cell_hyperlink(&self, row: u16, col: u16) -> Option<String> {
-        if row >= self.rows() || col >= self.cols() {
-            return None;
-        }
-        let abs_row = self
-            .surface
-            .vt_ref()
-            .total_row_count()
-            .saturating_sub(usize::from(self.rows()))
-            + usize::from(row);
-        self.surface
-            .vt_ref()
-            .hyperlink_at_abs(abs_row, usize::from(col))
-            .map(|h| h.uri)
+        self.surface.with_vt(|vt| {
+            if row >= vt.rows() || col >= vt.cols() {
+                return None;
+            }
+            let abs_row =
+                vt.total_row_count().saturating_sub(usize::from(vt.rows())) + usize::from(row);
+            vt.hyperlink_at_abs(abs_row, usize::from(col))
+                .map(|h| h.uri)
+        })
     }
 
     #[must_use]
     pub fn bell_count(&self) -> u64 {
-        self.surface.vt_ref().bell_count()
+        self.surface.with_vt(GhosttyVt::bell_count)
     }
 
     /// Returns `true` while the VT100 alternate screen buffer (`?1049h`/`?1047h`/`?47h`) is active.
     #[must_use]
     pub fn in_alternate_screen(&self) -> bool {
-        self.surface.vt_ref().modes().contains(TermModes::ALT_SCREEN)
+        self.surface
+            .with_vt(GhosttyVt::modes)
+            .contains(TermModes::ALT_SCREEN)
     }
 
     /// Returns `true` when DEC private cursor visibility (`?25h`) is enabled.
     #[must_use]
     pub fn cursor_visible(&self) -> bool {
         self.surface
-            .vt_ref()
-            .modes()
+            .with_vt(GhosttyVt::modes)
             .contains(TermModes::SHOW_CURSOR)
     }
 
@@ -774,8 +766,7 @@ impl Vt100Screen {
     #[must_use]
     pub fn bracketed_paste(&self) -> bool {
         self.surface
-            .vt_ref()
-            .modes()
+            .with_vt(GhosttyVt::modes)
             .contains(TermModes::BRACKETED_PASTE)
     }
 
@@ -783,23 +774,23 @@ impl Vt100Screen {
     #[must_use]
     pub fn mouse_x10(&self) -> bool {
         self.surface
-            .vt_ref()
-            .modes()
+            .with_vt(GhosttyVt::modes)
             .contains(TermModes::MOUSE_REPORT_CLICK)
     }
 
     /// Returns `true` when SGR extended mouse coordinate encoding (`?1006h`) is enabled.
     #[must_use]
     pub fn mouse_sgr(&self) -> bool {
-        self.surface.vt_ref().modes().contains(TermModes::SGR_MOUSE)
+        self.surface
+            .with_vt(GhosttyVt::modes)
+            .contains(TermModes::SGR_MOUSE)
     }
 
     /// Returns `true` when any TUI mouse reporting mode (`?1000`/`?1002`/`?1003`) is enabled.
     #[must_use]
     pub fn mouse_reporting_enabled(&self) -> bool {
         self.surface
-            .vt_ref()
-            .modes()
+            .with_vt(GhosttyVt::modes)
             .intersects(TermModes::MOUSE_MODE)
     }
 
@@ -807,7 +798,7 @@ impl Vt100Screen {
     /// cursor keys (`ArrowUp`/`ArrowDown`) instead of scrolling local scrollback.
     #[must_use]
     pub fn alternate_scroll_enabled(&self) -> bool {
-        let modes = self.surface.vt_ref().modes();
+        let modes = self.surface.with_vt(GhosttyVt::modes);
         modes.contains(TermModes::ALT_SCREEN)
             && !modes.intersects(TermModes::MOUSE_MODE)
             && modes.contains(TermModes::ALTERNATE_SCROLL)
@@ -816,7 +807,7 @@ impl Vt100Screen {
     /// Active 0-based inclusive DECSTBM scroll region `(top, bottom)`.
     #[must_use]
     pub fn scroll_region(&self) -> (u16, u16) {
-        self.surface.vt_ref().scroll_region()
+        self.surface.with_vt(GhosttyVt::scroll_region)
     }
 
     /// Encodes a mouse event at 0-based grid `(col_0, row_0)` for the PTY when mouse reporting is active.
@@ -847,15 +838,11 @@ impl Vt100Screen {
         col_0: u16,
         row_0: u16,
     ) -> Option<Vec<u8>> {
+        let (cols, rows, modes) = self
+            .surface
+            .with_vt(|vt| (vt.cols(), vt.rows(), vt.modes()));
         crate::terminal_input::encode_mouse_event(
-            button,
-            action,
-            mods,
-            col_0,
-            row_0,
-            self.cols(),
-            self.rows(),
-            self.term_mode(),
+            button, action, mods, col_0, row_0, cols, rows, modes,
         )
     }
 
@@ -878,12 +865,13 @@ impl Vt100Screen {
     /// Maps a visible viewport row (`0..self.rows()`) to its absolute buffer row index.
     #[must_use]
     pub fn visible_row_to_abs(&self, row_idx: usize) -> Option<usize> {
-        self.surface.vt_ref().visible_row_to_abs(row_idx)
+        self.surface.with_vt(|vt| vt.visible_row_to_abs(row_idx))
     }
 
-    /// Zero-copy visitation of every cell in 0-based visible row `vis_row`.
+    /// Zero-copy visitation of every cell in 0-based visible row `vis_row` (snapshots and unlocks
+    /// before invoking `f` so re-entrant callbacks cannot deadlock).
     pub fn visit_visible_row(&self, vis_row: usize, f: &mut dyn FnMut(CellView<'_>)) {
-        self.surface.vt_ref().visit_visible_row(vis_row, f);
+        self.surface.slot().visit_visible_row(vis_row, f);
     }
 
     /// Extracts trimmed lines for the active viewport selection, joined by `\n`.
@@ -896,45 +884,49 @@ impl Vt100Screen {
     /// computed on demand directly from the VT grid.
     #[must_use]
     pub fn recent_scrollback_tail(&self, max_lines: usize) -> Vec<String> {
-        self.surface.vt_ref().recent_scrollback_tail(max_lines)
+        self.surface
+            .with_vt(|vt| vt.recent_scrollback_tail(max_lines))
     }
 
     /// Materializes primary scrollback lines on demand from the VT grid.
     #[must_use]
     pub fn scrollback(&self) -> VecDeque<String> {
-        let len = self.surface.vt_ref().scrollback_len();
-        if len == 0 {
-            return VecDeque::new();
-        }
-        self.surface.vt_ref().recent_scrollback_tail(len).into()
+        self.surface.with_vt(|vt| {
+            let len = vt.scrollback_len();
+            if len == 0 {
+                VecDeque::new()
+            } else {
+                vt.recent_scrollback_tail(len).into()
+            }
+        })
     }
 
     /// Number of retained scrollback lines in the primary history buffer.
     #[must_use]
     pub fn scrollback_len(&self) -> usize {
-        self.surface.vt_ref().scrollback_len()
+        self.surface.with_vt(GhosttyVt::scrollback_len)
     }
 
     /// Approximate retained scrollback memory footprint in bytes (capped at `MAX_VIEWER_SCROLLBACK_BYTES`).
     #[must_use]
     pub fn scrollback_bytes(&self) -> usize {
-        self.surface.vt_ref().scrollback_bytes()
+        self.surface.with_vt(GhosttyVt::scrollback_bytes)
     }
 
     /// Current scrollback viewport offset (`0` = pinned to live bottom, `> 0` = scrolled up).
     #[must_use]
     pub fn scroll_offset(&self) -> usize {
-        self.surface.vt_ref().scroll_offset()
+        self.surface.with_vt(GhosttyVt::scroll_offset)
     }
 
     /// Scrolls the viewport up (`delta > 0`) into scrollback or down (`delta < 0`) toward live bottom.
     pub fn scroll_lines(&mut self, delta: isize) {
-        self.surface.vt_mut().scroll_lines(delta);
+        self.surface.with_vt_mut(|vt| vt.scroll_lines(delta));
     }
 
     /// Pins the terminal viewport back to the live bottom (`scroll_offset = 0`).
     pub fn scroll_to_bottom(&mut self) {
-        self.surface.vt_mut().scroll_to_bottom();
+        self.surface.with_vt_mut(GhosttyVt::scroll_to_bottom);
     }
 
     /// Clears visible grid contents, saved scrollback history, and selection on the primary
@@ -943,41 +935,48 @@ impl Vt100Screen {
         self.surface.clear_scrollback();
     }
 
-    /// Materializes visible row `row_idx` (`0..self.rows()`) on demand via [`Self::visit_visible_row`].
+    /// Materializes visible row `row_idx` (`0..self.rows()`) on demand via `GhosttyVt::visit_visible_row`.
     #[must_use]
     pub fn viewport_row_cells(&self, row_idx: usize) -> Option<Vec<TerminalCell>> {
-        if row_idx >= usize::from(self.rows()) {
-            return None;
-        }
-        let mut out = Vec::with_capacity(usize::from(self.cols()));
-        self.surface.vt_ref().visit_visible_row(row_idx, &mut |view| {
-            out.push(TerminalCell::from_view(view));
-        });
-        Some(out)
+        self.surface.with_vt(|vt| {
+            if row_idx >= usize::from(vt.rows()) {
+                return None;
+            }
+            let mut out = Vec::with_capacity(usize::from(vt.cols()));
+            vt.visit_visible_row(row_idx, &mut |view| {
+                out.push(TerminalCell::from_view(view));
+            });
+            Some(out)
+        })
     }
 
-    /// Materializes all `rows` visible grid rows on demand via [`Self::visit_visible_row`].
+    /// Materializes all `rows` visible grid rows on demand via `GhosttyVt::visit_visible_row`.
     #[must_use]
     pub fn visible_viewport_rows(&self) -> Vec<Vec<TerminalCell>> {
-        let rows = usize::from(self.rows());
-        let mut out = Vec::with_capacity(rows);
-        for r in 0..rows {
-            if let Some(row) = self.viewport_row_cells(r) {
+        self.surface.with_vt(|vt| {
+            let rows = usize::from(vt.rows());
+            let cols = usize::from(vt.cols());
+            let mut out = Vec::with_capacity(rows);
+            for r in 0..rows {
+                let mut row = Vec::with_capacity(cols);
+                vt.visit_visible_row(r, &mut |view| {
+                    row.push(TerminalCell::from_view(view));
+                });
                 out.push(row);
             }
-        }
-        out
+            out
+        })
     }
 
     #[must_use]
     pub fn line_text(&self, row: u16) -> Option<String> {
-        self.surface.vt_ref().line_text(row)
+        self.surface.with_vt(|vt| vt.line_text(row))
     }
 
     /// Returns visible screen lines with trailing spaces preserved up to the cursor on the active line.
     #[must_use]
     pub fn visible_lines(&self) -> Vec<String> {
-        self.surface.vt_ref().visible_lines()
+        self.surface.with_vt(GhosttyVt::visible_lines)
     }
 
     /// Resizes the VT100 grid with full reflow and scrollback preservation.
@@ -1213,11 +1212,11 @@ impl PtyStreamTerminal {
             handle.detach();
         }
         self.transport.attach(stream)?;
-        let palette = self.screen.surface().vt_ref().palette();
+        let palette = self.screen.surface().with_vt(GhosttyVt::palette);
         let grid_rect = self.screen.surface().grid_content_rect();
         let metrics = self.screen.surface().cell_metrics();
         let mut fresh = Vt100Screen::new(self.screen.cols(), self.screen.rows())?;
-        fresh.surface_mut().vt_mut().set_palette(palette);
+        fresh.surface_mut().with_vt_mut(|vt| vt.set_palette(palette));
         fresh.surface_mut().set_grid_content_rect(grid_rect);
         fresh.surface_mut().set_cell_metrics(metrics);
         self.screen = fresh;
@@ -1264,11 +1263,11 @@ impl PtyStreamTerminal {
             handle.detach();
         }
         self.transport.detach();
-        let palette = self.screen.surface().vt_ref().palette();
+        let palette = self.screen.surface().with_vt(GhosttyVt::palette);
         let grid_rect = self.screen.surface().grid_content_rect();
         let metrics = self.screen.surface().cell_metrics();
         let mut fresh = Vt100Screen::new(self.screen.cols(), self.screen.rows())?;
-        fresh.surface_mut().vt_mut().set_palette(palette);
+        fresh.surface_mut().with_vt_mut(|vt| vt.set_palette(palette));
         fresh.surface_mut().set_grid_content_rect(grid_rect);
         fresh.surface_mut().set_cell_metrics(metrics);
         let slot = Arc::clone(fresh.slot());
@@ -1310,14 +1309,14 @@ impl PtyStreamTerminal {
         self.screen.clear_selection();
     }
 
-    /// Borrows the Seam 2 [`OwOMetalSurface<SharedGhosttyVt>`] owning viewport interaction state.
+    /// Borrows the Seam 2 [`OwOMetalSurface`] owning viewport interaction state.
     #[must_use]
-    pub const fn surface(&self) -> &OwOMetalSurface<SharedGhosttyVt> {
+    pub const fn surface(&self) -> &OwOMetalSurface {
         self.screen.surface()
     }
 
-    /// Mutably borrows the Seam 2 [`OwOMetalSurface<SharedGhosttyVt>`].
-    pub fn surface_mut(&mut self) -> &mut OwOMetalSurface<SharedGhosttyVt> {
+    /// Mutably borrows the Seam 2 [`OwOMetalSurface`].
+    pub fn surface_mut(&mut self) -> &mut OwOMetalSurface {
         self.screen.surface_mut()
     }
 
@@ -1964,13 +1963,22 @@ struct TerminalPaneChromeState {
 
 impl TerminalPaneChromeState {
     fn from_terminal(term: &PtyStreamTerminal) -> Self {
+        let (in_alt_screen, scrollback_len, visible_rows, scroll_offset) =
+            term.screen.with_vt(|vt| {
+                (
+                    vt.modes().contains(TermModes::ALT_SCREEN),
+                    vt.scrollback_len(),
+                    usize::from(vt.rows()),
+                    vt.scroll_offset(),
+                )
+            });
         Self {
             show_offline: term.is_offline_banner_visible(),
             link_state: term.link_state(),
-            in_alt_screen: term.screen.in_alternate_screen(),
-            scrollback_len: term.screen.scrollback_len(),
-            visible_rows: usize::from(term.screen.rows()),
-            scroll_offset: term.screen.scroll_offset(),
+            in_alt_screen,
+            scrollback_len,
+            visible_rows,
+            scroll_offset,
             telemetry: term.telemetry,
             cpu_cluster_pcts: term
                 .cpu_cluster_pcts
@@ -3077,6 +3085,50 @@ mod tests {
             Some("Recovered Title")
         );
         assert!(!replay_screen.has_pending_pty_writes());
+        Ok(())
+    }
+
+    #[test]
+    fn surface_mut_mutations_keep_vt100_screen_cached_metadata_coherent() -> Result<(), TerminalError>
+    {
+        let mut screen = Vt100Screen::new(80, 24)?;
+        let mut events = Vec::new();
+        screen.surface_mut().feed_bytes(
+            b"\x1b]2;via-surface-mut\x07\x1b]7;file://localhost/tmp/s529\x07\
+              \x1b]7501;state=working:app=claude:title=U29tZSBXb3Jr\x07\
+              \x1b]7577;app=claude:session_id=s529\x07",
+            FeedMode::Live,
+            &mut events,
+        );
+        assert_eq!(screen.title(), Some("via-surface-mut"));
+        assert_eq!(screen.cwd(), Some("/tmp/s529"));
+        assert_eq!(screen.cwd_host(), "localhost");
+        assert_eq!(screen.active_program_title(), Some("Some Work"));
+        assert_eq!(
+            screen
+                .last_session_resume()
+                .and_then(|r| r.session_id.as_deref()),
+            Some("s529")
+        );
+
+        // Buffered DEC 2026 title update flushed through `surface_mut().force_flush_sync_update()`
+        // and `surface_mut().clear_scrollback()` also refresh cached metadata coherently.
+        screen.surface_mut().feed_bytes(
+            b"\x1b[?2026h\x1b]2;buffered-title\x07",
+            FeedMode::Live,
+            &mut events,
+        );
+        assert_eq!(screen.title(), Some("via-surface-mut"));
+        screen.surface_mut().force_flush_sync_update(&mut events);
+        assert_eq!(screen.title(), Some("buffered-title"));
+
+        screen.surface_mut().feed_bytes(
+            b"\x1b[?2026h\x1b]2;cleared-flush-title\x07",
+            FeedMode::Live,
+            &mut events,
+        );
+        screen.surface_mut().clear_scrollback();
+        assert_eq!(screen.title(), Some("cleared-flush-title"));
         Ok(())
     }
 }

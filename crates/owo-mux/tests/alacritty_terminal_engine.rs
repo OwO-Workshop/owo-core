@@ -1048,7 +1048,7 @@ fn seam1_burst_coalescing_single_generation_bump_damage_and_scrollback_tail() ->
         tail.last().is_some_and(|l| l.starts_with("BURST-LINE-")),
         "expected recent scrollback tail to carry burst lines, got {tail:?}"
     );
-    assert!(term.screen().vt().scrollback_len() >= 1_000);
+    assert!(term.screen().scrollback_len() >= 1_000);
     Ok(())
 }
 
@@ -1211,7 +1211,6 @@ fn seam2_pixel_dims_styled_underlines_and_shell_ux_shortcuts() -> TestResult {
     use owo_ctl::Clock;
     use owo_mux::render_target::{ColorRgba, UnderlineStyle as RenderUnderlineStyle};
     use owo_mux::terminal_pane::terminal_pixel_dims;
-    use owo_mux::terminal_surface::TerminalSurface;
 
     // 1. ResizeRequest carries exact pixel dimensions for TIOCSWINSZ.
     let mut term = PtyStreamTerminal::new_empty("px-1", 80, 24)?;
@@ -1552,7 +1551,7 @@ fn ghostty_vt_mode_2027_zwj_emoji_and_regional_flags_align_authoritatively() -> 
 
 #[test]
 fn ghostty_vt_dec2026_utf8_emoji_chunk_split_bsu_and_wrapped_word_selection() -> TestResult {
-    use owo_mux::terminal_surface::{TerminalSurface, TERM_CELL_WIDTH, TERM_LINE_HEIGHT, TERM_PAD_X, TERM_PAD_Y};
+    use owo_mux::terminal_surface::{TERM_CELL_WIDTH, TERM_LINE_HEIGHT, TERM_PAD_X, TERM_PAD_Y};
 
     // 1. UTF-8 continuation bytes 0x90/0x98/0x9F inside emoji/symbols (`🚀←★”✘`) must NEVER
     //    spoof 8-bit C1 strings or wedge DEC 2026 frames.
