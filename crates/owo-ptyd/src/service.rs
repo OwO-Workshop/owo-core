@@ -2394,30 +2394,31 @@ impl PtydService {
         }
     }
 
-    fn apply_osc_terminal_title(
+    fn set_dynamic_title_field(
         &mut self,
         sid: &str,
-        title: Option<String>,
-        now: Instant,
+        raw: Option<&str>,
+        select: fn(&mut DynamicTitleState) -> &mut Option<String>,
     ) -> bool {
-        let next = title
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(|s| truncate_chars(s, 96));
-        let changed = match next {
+        let next = raw.and_then(|s| crate::pty::sanitize_osc_title_text(s, 96));
+        match next {
             Some(val) => {
-                let entry = self.dynamic_titles.entry(sid.to_owned()).or_default();
-                if entry.terminal_title.as_deref() == Some(val.as_str()) {
-                    false
-                } else {
-                    entry.terminal_title = Some(val);
-                    true
+                if let Some(entry) = self.dynamic_titles.get_mut(sid) {
+                    let slot = select(entry);
+                    if slot.as_deref() == Some(val.as_str()) {
+                        return false;
+                    }
+                    *slot = Some(val);
+                    return true;
                 }
+                let mut entry = DynamicTitleState::default();
+                *select(&mut entry) = Some(val);
+                self.dynamic_titles.insert(sid.to_owned(), entry);
+                true
             }
             None => {
                 if let Some(entry) = self.dynamic_titles.get_mut(sid) {
-                    let had = entry.terminal_title.take().is_some();
+                    let had = select(entry).take().is_some();
                     if entry.is_empty() {
                         self.dynamic_titles.remove(sid);
                     }
@@ -2426,7 +2427,16 @@ impl PtydService {
                     false
                 }
             }
-        };
+        }
+    }
+
+    fn apply_osc_terminal_title(
+        &mut self,
+        sid: &str,
+        title: Option<String>,
+        now: Instant,
+    ) -> bool {
+        let changed = self.set_dynamic_title_field(sid, title.as_deref(), |e| &mut e.terminal_title);
         if changed {
             self.mark_telemetry_dirty(false, now);
         }
@@ -2439,33 +2449,8 @@ impl PtydService {
         command: Option<String>,
         now: Instant,
     ) -> bool {
-        let next = command
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(|s| truncate_chars(s, 96));
-        let changed = match next {
-            Some(val) => {
-                let entry = self.dynamic_titles.entry(sid.to_owned()).or_default();
-                if entry.active_command.as_deref() == Some(val.as_str()) {
-                    false
-                } else {
-                    entry.active_command = Some(val);
-                    true
-                }
-            }
-            None => {
-                if let Some(entry) = self.dynamic_titles.get_mut(sid) {
-                    let had = entry.active_command.take().is_some();
-                    if entry.is_empty() {
-                        self.dynamic_titles.remove(sid);
-                    }
-                    had
-                } else {
-                    false
-                }
-            }
-        };
+        let changed =
+            self.set_dynamic_title_field(sid, command.as_deref(), |e| &mut e.active_command);
         if changed {
             self.mark_telemetry_dirty(false, now);
         }
@@ -2541,28 +2526,8 @@ impl PtydService {
             return had_status || cleared_program_title;
         }
 
-        let next_prog_title = status
-            .title
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(|s| truncate_chars(s, 96));
-        match next_prog_title {
-            Some(title) => {
-                self.dynamic_titles
-                    .entry(sid.to_owned())
-                    .or_default()
-                    .program_title = Some(title);
-            }
-            None => {
-                if let Some(dt) = self.dynamic_titles.get_mut(sid) {
-                    dt.program_title = None;
-                    if dt.is_empty() {
-                        self.dynamic_titles.remove(sid);
-                    }
-                }
-            }
-        }
+        let _ =
+            self.set_dynamic_title_field(sid, status.title.as_deref(), |e| &mut e.program_title);
 
         let entry = self.telemetry.entry(sid.to_owned()).or_default();
         entry.source = TelemetrySource::Explicit;
@@ -3912,12 +3877,12 @@ impl PtydService {
                 );
                 item.insert(
                     "title".to_owned(),
-                    Value::String(truncate_chars(&s.session.title, 32)),
+                    Value::String(truncate_chars(&s.session.title, 64)),
                 );
                 if let Some(dt) = s.dynamic_title.as_deref() {
                     item.insert(
                         "dynamic_title".to_owned(),
-                        Value::String(truncate_chars(dt, 48)),
+                        Value::String(truncate_chars(dt, 64)),
                     );
                 }
                 if s.title_pinned {
@@ -5919,6 +5884,45 @@ mod set_cwd_tests {
             v2 = svc.session_view("sess-450")?;
         }
         assert_eq!(v2.dynamic_title.as_deref(), Some("Refactoring router"));
+
+        // 2b. Base64 OSC 7501 title carrying secrets ("API_KEY=secret123 Bearer tok999") is
+        //     redacted in both SessionView and ptyd.overview.
+        let cmd2b = "printf '\\033]7501;state=working:app=claude:title=QVBJX0tFWT1zZWNyZXQxMjMgQmVhcmVyIHRvazk5OQ==\\007'; echo STEP2B_DONE\n";
+        let _ = svc.send_input("sess-450", cmd2b.as_bytes())?;
+        let deadline2b = Instant::now() + Duration::from_secs(5);
+        while !String::from_utf8_lossy(&svc.read_scrollback("sess-450", None)?)
+            .contains("STEP2B_DONE")
+        {
+            assert!(Instant::now() < deadline2b, "shell did not finish STEP2B");
+            thread::sleep(Duration::from_millis(15));
+        }
+        let mut v2b = svc.session_view("sess-450")?;
+        while !v2b
+            .dynamic_title
+            .as_deref()
+            .is_some_and(|t| t.contains("[REDACTED]"))
+            && Instant::now() < deadline2b
+        {
+            thread::sleep(Duration::from_millis(15));
+            v2b = svc.session_view("sess-450")?;
+        }
+        let redacted_title = v2b.dynamic_title.as_deref().unwrap_or("");
+        assert!(
+            redacted_title.contains("[REDACTED]")
+                && !redacted_title.contains("secret123")
+                && !redacted_title.contains("tok999"),
+            "OSC 7501 title must redact secrets: {redacted_title:?}"
+        );
+        let (_, overview2b) = svc.build_state_projection()?;
+        let ov2b = overview2b["sessions"]
+            .as_array()
+            .and_then(|arr| arr.iter().find(|s| s["id"] == "sess-450"))
+            .and_then(|s| s["dynamic_title"].as_str())
+            .unwrap_or("");
+        assert!(
+            ov2b.contains("[REDACTED]") && !ov2b.contains("secret123") && !ov2b.contains("tok999"),
+            "ptyd.overview dynamic_title must redact secrets: {ov2b:?}"
+        );
 
         let cmd3 = "printf '\\033]7501;state=clear\\007'; printf '\\033]133;D;0\\007'; echo STEP3_DONE\n";
         let _ = svc.send_input("sess-450", cmd3.as_bytes())?;

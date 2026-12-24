@@ -708,48 +708,115 @@ struct SemanticEvent {
 fn is_bidi_control(c: char) -> bool {
     matches!(
         c,
-        '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+        '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
     )
 }
 
-/// Redacts secrets, strips control/bidi characters, normalizes whitespace, and bounds length
-/// for OSC 0/2 terminal titles and OSC 133 active commands.
-fn sanitize_osc_title_text(raw: &str, max_chars: usize) -> Option<String> {
-    if raw.trim().is_empty() {
+fn clamp_utf8_prefix(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+fn is_sensitive_env_or_flag_key(raw_key: &str) -> bool {
+    let key = raw_key
+        .trim_start_matches('-')
+        .to_ascii_lowercase();
+    if key.is_empty() {
+        return false;
+    }
+    const SENSITIVE_SUBSTRS: &[&str] = &[
+        "secret",
+        "token",
+        "password",
+        "passwd",
+        "api_key",
+        "apikey",
+        "api-key",
+        "private_key",
+        "private-key",
+        "credential",
+        "auth_key",
+        "access_key",
+    ];
+    SENSITIVE_SUBSTRS.iter().any(|needle| key.contains(needle))
+}
+
+fn redact_command_secrets(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut prev_was_basic = false;
+    for (idx, tok) in text.split(' ').enumerate() {
+        if idx > 0 {
+            out.push(' ');
+        }
+        if prev_was_basic && !tok.is_empty() {
+            out.push_str("[REDACTED]");
+            prev_was_basic = false;
+            continue;
+        }
+        if tok.eq_ignore_ascii_case("basic") {
+            out.push_str(tok);
+            prev_was_basic = true;
+            continue;
+        }
+        prev_was_basic = false;
+        if let Some((k, v)) = tok.split_once('=') {
+            if !v.is_empty() && is_sensitive_env_or_flag_key(k) {
+                out.push_str(k);
+                out.push_str("=[REDACTED]");
+                continue;
+            }
+        }
+        out.push_str(tok);
+    }
+    out
+}
+
+/// Strips control and Unicode bidi characters **before** redacting secrets (defeating bidi-split
+/// token reconstitution), scrubs sensitive `KEY=value` / `Basic` tokens and known credential
+/// formats, collapses whitespace, and caps output length for OSC 0/2/133/7501 titles and commands.
+pub(crate) fn sanitize_osc_title_text(raw: &str, max_chars: usize) -> Option<String> {
+    if raw.trim().is_empty() || max_chars == 0 {
         return None;
     }
-    let redacted = redact_log_chunk(raw.as_bytes());
-    let mut out = String::with_capacity(redacted.len().min(max_chars));
+    let bounded = clamp_utf8_prefix(raw, MAX_OSC_BUF_BYTES);
+    let mut normalized = String::with_capacity(bounded.len().min(MAX_OSC_BUF_BYTES));
     let mut prev_space = true;
-    let mut char_count = 0usize;
-    for ch in redacted.chars() {
+    for ch in bounded.chars() {
         if is_bidi_control(ch) {
             continue;
         }
         if ch.is_control() || ch.is_whitespace() {
-            if !prev_space && char_count < max_chars {
-                out.push(' ');
-                char_count += 1;
+            if !prev_space {
+                normalized.push(' ');
                 prev_space = true;
             }
             continue;
         }
-        if char_count >= max_chars {
-            break;
-        }
-        out.push(ch);
-        char_count += 1;
+        normalized.push(ch);
         prev_space = false;
     }
-    let trimmed = out.trim();
+    let normalized_trimmed = normalized.trim();
+    if normalized_trimmed.is_empty() {
+        return None;
+    }
+    let redacted = redact_log_chunk(normalized_trimmed.as_bytes());
+    let scrubbed = redact_command_secrets(&redacted);
+    let capped: String = scrubbed.chars().take(max_chars).collect();
+    let trimmed = capped.trim();
     (!trimmed.is_empty()).then(|| trimmed.to_owned())
 }
 
 fn percent_decode_osc_param(raw: &str) -> String {
     let bytes = raw.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
+    let mut out = Vec::with_capacity(bytes.len().min(MAX_OSC_BUF_BYTES));
     let mut i = 0usize;
-    while i < bytes.len() {
+    while i < bytes.len() && out.len() < MAX_OSC_BUF_BYTES {
         if bytes[i] == b'%' && i + 2 < bytes.len() {
             let hi = (bytes[i + 1] as char).to_digit(16);
             let lo = (bytes[i + 2] as char).to_digit(16);
@@ -832,6 +899,8 @@ impl SemanticEventExtractor {
         telemetry_out: &mut Vec<PtyTelemetryUpdate>,
     ) {
         let mut saw_non_osc_visible = false;
+        let mut chunk_title: Option<Option<String>> = None;
+        let mut chunk_cmd: Option<Option<String>> = None;
 
         for &b in chunk {
             match self.osc_state {
@@ -857,7 +926,13 @@ impl SemanticEventExtractor {
                 }
                 OscState::Osc => match b {
                     0x07 => {
-                        self.finish_osc(now, out, telemetry_out);
+                        self.finish_osc(
+                            now,
+                            out,
+                            telemetry_out,
+                            &mut chunk_title,
+                            &mut chunk_cmd,
+                        );
                         self.osc_state = OscState::Normal;
                     }
                     0x1b => {
@@ -873,7 +948,13 @@ impl SemanticEventExtractor {
                 },
                 OscState::OscEsc => {
                     if b == b'\\' {
-                        self.finish_osc(now, out, telemetry_out);
+                        self.finish_osc(
+                            now,
+                            out,
+                            telemetry_out,
+                            &mut chunk_title,
+                            &mut chunk_cmd,
+                        );
                         self.osc_state = OscState::Normal;
                     } else {
                         self.osc_buf.clear();
@@ -885,6 +966,21 @@ impl SemanticEventExtractor {
                         };
                     }
                 }
+            }
+        }
+
+        // Coalesce passive title/command bursts to at most 1 final update each per chunk
+        // so high-frequency spinner titles cannot saturate the shared `telemetry_tx` channel.
+        if let Some(final_title) = chunk_title {
+            if self.last_dynamic_title != final_title {
+                self.last_dynamic_title = final_title.clone();
+                telemetry_out.push(PtyTelemetryUpdate::TerminalTitle(final_title));
+            }
+        }
+        if let Some(final_cmd) = chunk_cmd {
+            if self.last_active_command != final_cmd {
+                self.last_active_command = final_cmd.clone();
+                telemetry_out.push(PtyTelemetryUpdate::ActiveCommand(final_cmd));
             }
         }
 
@@ -982,6 +1078,8 @@ impl SemanticEventExtractor {
         now: Instant,
         out: &mut Vec<SemanticEvent>,
         telemetry_out: &mut Vec<PtyTelemetryUpdate>,
+        chunk_title: &mut Option<Option<String>>,
+        chunk_cmd: &mut Option<Option<String>>,
     ) {
         if self.osc_overflow || self.osc_buf.is_empty() {
             self.osc_buf.clear();
@@ -998,41 +1096,28 @@ impl SemanticEventExtractor {
                 let mut parts = body.split(';');
                 match parts.next() {
                     Some("A") => {
-                        if self.last_active_command.take().is_some() {
-                            telemetry_out.push(PtyTelemetryUpdate::ActiveCommand(None));
-                        }
+                        *chunk_cmd = Some(None);
                         if self.agent_state == AgentState::Busy {
                             self.transition_agent_state(AgentState::Idle, now, out);
                         }
                     }
-                    Some("B") => {
+                    Some(kind @ ("B" | "C")) => {
                         if let Some(cmd) = parse_osc133_command(parts) {
-                            if self.last_active_command.as_deref() != Some(cmd.as_str()) {
-                                self.last_active_command = Some(cmd.clone());
-                                telemetry_out.push(PtyTelemetryUpdate::ActiveCommand(Some(cmd)));
-                            }
+                            *chunk_cmd = Some(Some(cmd));
                         }
-                    }
-                    Some("C") => {
-                        if let Some(cmd) = parse_osc133_command(parts) {
-                            if self.last_active_command.as_deref() != Some(cmd.as_str()) {
-                                self.last_active_command = Some(cmd.clone());
-                                telemetry_out.push(PtyTelemetryUpdate::ActiveCommand(Some(cmd)));
+                        if kind == "C" {
+                            self.last_output_at = Some(now);
+                            self.agent_state = AgentState::Busy;
+                            if self.take_cmd_token(now) {
+                                out.push(SemanticEvent {
+                                    name: "command_started",
+                                    payload: json!({ "event": "command_started" }),
+                                });
                             }
-                        }
-                        self.last_output_at = Some(now);
-                        self.agent_state = AgentState::Busy;
-                        if self.take_cmd_token(now) {
-                            out.push(SemanticEvent {
-                                name: "command_started",
-                                payload: json!({ "event": "command_started" }),
-                            });
                         }
                     }
                     Some("D") => {
-                        if self.last_active_command.take().is_some() {
-                            telemetry_out.push(PtyTelemetryUpdate::ActiveCommand(None));
-                        }
+                        *chunk_cmd = Some(None);
                         let exit_code = parts
                             .next()
                             .filter(|s| !s.is_empty())
@@ -1055,10 +1140,7 @@ impl SemanticEventExtractor {
             }
             "0" | "2" => {
                 let clean = sanitize_osc_title_text(body, MAX_SEMANTIC_TITLE_CHARS);
-                if self.last_dynamic_title != clean {
-                    self.last_dynamic_title = clean.clone();
-                    telemetry_out.push(PtyTelemetryUpdate::TerminalTitle(clean.clone()));
-                }
+                *chunk_title = Some(clean.clone());
                 let Some(trimmed) = clean.as_deref() else {
                     return;
                 };
@@ -3847,11 +3929,17 @@ mod teardown {
         let mut telemetry = Vec::new();
         let t0 = Instant::now();
 
-        // Rapid consecutive OSC 0/2 title updates both reach PtyTelemetryUpdate::TerminalTitle
-        // (even within the 500ms owo-log.db rate limit), with bidi/control chars stripped and
-        // secrets redacted.
+        // Rapid consecutive OSC 0/2 title updates across chunks both reach TerminalTitle
+        // (even within the 500ms owo-log.db rate limit), while intra-chunk bursts coalesce
+        // to the final title so spinners cannot flood `telemetry_tx`.
         ex.feed_chunk(
-            b"\x1b]0;Fixing \xe2\x80\xaeauth\x07\x1b]2;Running cargo test\x1b\\",
+            b"\x1b]0;Fixing \xe2\x80\xae\xd8\x9cauth\x07",
+            t0,
+            &mut events,
+            &mut telemetry,
+        );
+        ex.feed_chunk(
+            b"\x1b]2;Running cargo test\x1b\\",
             t0,
             &mut events,
             &mut telemetry,
@@ -3863,7 +3951,58 @@ mod teardown {
                 PtyTelemetryUpdate::TerminalTitle(Some("Running cargo test".to_owned())),
             ]
         );
+        // 500-sequence burst inside a single feed_chunk coalesces to 1 final TerminalTitle.
+        telemetry.clear();
+        let mut burst = Vec::new();
+        for i in 0..500usize {
+            let label = if i % 2 == 0 { "spin-a" } else { "spin-b" };
+            burst.extend_from_slice(format!("\x1b]2;{label}\x07").as_bytes());
+        }
+        ex.feed_chunk(&burst, t0, &mut events, &mut telemetry);
+        assert_eq!(
+            telemetry,
+            vec![PtyTelemetryUpdate::TerminalTitle(Some("spin-b".to_owned()))],
+            "500-title burst in one chunk must coalesce to 1 final TerminalTitle"
+        );
+
+        // Secret redaction: bidi-split token reconstitution, KEY=value, and Basic auth are scrubbed.
+        telemetry.clear();
+        ex.feed_chunk(
+            b"\x1b]2;sk-\xe2\x80\x8eant-api03-secretvalue1234567890\x07",
+            t0,
+            &mut events,
+            &mut telemetry,
+        );
+        assert!(
+            matches!(
+                telemetry.as_slice(),
+                [PtyTelemetryUpdate::TerminalTitle(Some(t))]
+                    if !t.contains("secretvalue") && t.contains("[REDACTED]")
+            ),
+            "bidi-split secret must be redacted after bidi stripping: {telemetry:?}"
+        );
+        telemetry.clear();
+        ex.feed_chunk(
+            b"\x1b]133;C;command=API_KEY=supersecret99 Basic dXNlcjpwYXNz ./deploy\x07",
+            t0,
+            &mut events,
+            &mut telemetry,
+        );
+        assert!(
+            matches!(
+                telemetry.as_slice(),
+                [PtyTelemetryUpdate::ActiveCommand(Some(cmd))]
+                    if !cmd.contains("supersecret99")
+                        && !cmd.contains("dXNlcjpwYXNz")
+                        && cmd.contains("API_KEY=[REDACTED]")
+                        && cmd.contains("Basic [REDACTED]")
+            ),
+            "KEY=value and Basic auth must be scrubbed from OSC 133 command: {telemetry:?}"
+        );
+
         // Duplicate title is deduplicated.
+        telemetry.clear();
+        ex.feed_chunk(b"\x1b]2;Running cargo test\x07", t0, &mut events, &mut telemetry);
         telemetry.clear();
         ex.feed_chunk(b"\x1b]2;Running cargo test\x07", t0, &mut events, &mut telemetry);
         assert!(telemetry.is_empty(), "duplicate title should deduplicate");

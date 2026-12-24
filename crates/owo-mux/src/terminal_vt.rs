@@ -14,7 +14,7 @@ use std::sync::Arc;
 use owo_ctl::agent_profile::AgentActivitySignal;
 pub use owo_ghostty_vt::{
     ProgramStatus, ProgramStatusKind, ProgramStatusState, ProgressReport, ProgressState,
-    SemanticPromptEvent, SemanticPromptKind, SemanticPromptStyle, SessionResume,
+    SemanticPromptEvent, SemanticPromptKind, SessionResume,
 };
 
 use crate::palette::ResolvedTheme;
