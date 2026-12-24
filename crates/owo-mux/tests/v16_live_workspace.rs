@@ -9318,7 +9318,7 @@ fn ticket_539_unified_biome_picker_helper_cold_start_in_minimal_and_audio_dispos
     );
     assert!(settings_biome_opts.iter().any(|s| s == "slate-dark"));
     assert!(settings_biome_opts.iter().any(|s| s == "ancient-temple"));
-    let _ = rt.apply_config_map(
+    let bad_cfg = rt.apply_config_map(
         json!({
             "display.mode": "fun",
             "display.palette": "graphite",
@@ -9328,11 +9328,15 @@ fn ticket_539_unified_biome_picker_helper_cold_start_in_minimal_and_audio_dispos
         })
         .as_object()
         .ok_or("obj")?,
-    )?;
+    );
+    assert!(
+        bad_cfg.is_err(),
+        "hostile display.biome must return Err fail-closed"
+    );
     assert_eq!(
         rt.shell().active_biome_id(),
         "slate-dark",
-        "invalid display.biome must fail open without aborting config apply"
+        "invalid display.biome must preserve LKG biome"
     );
     assert!(
         !rt.shell()

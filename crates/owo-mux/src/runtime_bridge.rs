@@ -5631,6 +5631,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                 .set_value("buddy.enabled", Value::Bool(enabled), now);
         }
 
+        let mut invalid_biome_err: Option<String> = None;
         if let Some(biome) = cfg.get("display.biome").and_then(Value::as_str) {
             match crate::headless::HeadlessCaptureState::validate_biome(biome) {
                 Ok(norm_biome) => {
@@ -5650,7 +5651,8 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                     }
                 }
                 Err(err) => {
-                    eprintln!("Mux ignored invalid display.biome '{biome}': {err}");
+                    eprintln!("Mux rejected invalid display.biome '{biome}': {err}");
+                    invalid_biome_err = Some(err);
                 }
             }
         }
@@ -5769,6 +5771,9 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             .set_display(self.skin.active_id(), effective_chrome_style);
         self.refresh_caffeine();
         self.notify_host_wake();
+        if let Some(err) = invalid_biome_err {
+            return Err(RenderError::CommandExecution(err));
+        }
         Ok(effective_chrome_style)
     }
 
@@ -8639,7 +8644,9 @@ impl ConnectedSessionState {
                 DisplayStartupOverrides::from_pre_startup(&guard.persisted_display_state());
             if let Some(ref cfg_map) = startup_cfg {
                 let effective_cfg = startup_overrides.filter_startup_cfg(cfg_map);
-                let _ = guard.apply_config_map_with_rev(&effective_cfg, startup_cfg_rev)?;
+                if let Err(err) = guard.apply_config_map_with_rev(&effective_cfg, startup_cfg_rev) {
+                    eprintln!("owo-mux startup config apply warning: {err}");
+                }
             }
             config_sync.arm_display_baseline_and_seed(
                 guard.persisted_display_state(),
