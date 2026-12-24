@@ -15,6 +15,7 @@ pub mod io_poll;
 pub mod keychain;
 pub mod legacy_toml;
 pub mod logging;
+pub mod manifest;
 pub mod metrics;
 pub mod model;
 pub mod peer;
