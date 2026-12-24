@@ -13,8 +13,8 @@ import tempfile
 import time
 from pathlib import Path
 
-PRODUCTS = {'core': 'owod', 'speak': 'owo-speak', 'macros': 'owo-macrosd', 'print': 'owo-printd'}
-APPS = {'core': 'OwO Mux.app', 'speak': 'OwO Speak.app', 'macros': 'OwO Macros.app', 'print': 'OwO Print.app'}
+PRODUCTS = {'core': 'owod', 'speak': 'owo-speak', 'macros': 'owo-macrosd', 'print': 'owo-printd', 'frame': 'owo-frame'}
+APPS = {'core': 'OwO Mux.app', 'speak': 'OwO Speak.app', 'macros': 'OwO Macros.app', 'print': 'OwO Print.app', 'frame': 'OwO Frame.app'}
 CORE_APPS = ('OwO Mux.app', 'OwO Buddy.app')
 BINARY_APPS = {
     'owo-mux': 'OwO Mux.app',
@@ -22,6 +22,7 @@ BINARY_APPS = {
     'owo-speak': 'OwO Speak.app',
     'owo-macrosd': 'OwO Macros.app',
     'owo-printd': 'OwO Print.app',
+    'owo-frame': 'OwO Frame.app',
 }
 # Nested helper `.app` bundles hosted inside a parent OwO `.app` (never launched via `/usr/bin/open`).
 HELPER_APPS = {
@@ -32,6 +33,7 @@ PRODUCT_REPOS = {
     'speak': 'OwO-Workshop/owo-speak.git',
     'macros': 'OwO-Workshop/owo-macros.git',
     'print': 'OwO-Workshop/owo-print-v2.git',
+    'frame': 'OwO-Workshop/owo-frame.git',
 }
 GUI_BINARIES = frozenset(BINARY_APPS.keys())
 BIN_DIR_BINARIES = frozenset({'owo', 'owod'})
@@ -369,6 +371,17 @@ def _build_log_path(source):
     return source.parent / 'build.log'
 
 
+def _bundle_script_supports_bundle_version(source):
+    bundle_script = source / 'scripts' / 'bundle-app.sh'
+    if not bundle_script.is_file() or bundle_script.is_symlink():
+        return False
+    try:
+        text = bundle_script.read_text(encoding='utf-8', errors='ignore')
+    except OSError:
+        return False
+    return bool(re.search(r'(?m)^\s*(?:[^#\n]*\|)?--bundle-version(?:\)|=|\|)', text))
+
+
 def stage(product, source, destination):
     """Build inside the disposable checkout and stage canonical layout + .staged-apps/."""
     identity = resolve_identity()
@@ -474,7 +487,12 @@ def stage(product, source, destination):
         targets = [binary] + (['owo-core-xpc'] if product == 'speak' else [])
         for name in targets:
             run('swift', 'build', '-c', 'release', '--product', name)
-        run('bash', 'scripts/bundle-app.sh', *(source / '.build/release' / name for name in targets), staged_apps_dir)
+        bundle_cmd = ['bash', 'scripts/bundle-app.sh']
+        if _bundle_script_supports_bundle_version(source):
+            bundle_cmd.extend(['--bundle-version', bundle_version])
+        bundle_cmd.extend(source / '.build/release' / name for name in targets)
+        bundle_cmd.append(staged_apps_dir)
+        run(*bundle_cmd)
     # Companion packaging scripts sign with Hardened Runtime, unified Dev<->Prod DR, and
     # entitlements; never re-sign and strip them. Verify with `-v` so DRs are checked too.
     run('codesign', '--verify', '--deep', '--strict', '-v', '--', app)
@@ -499,6 +517,7 @@ LAUNCHD_LABELS = {
     'owo-buddyd': 'dev.owo.buddyd',
     'owo-ptyd': 'dev.owo.ptyd',
     'owo-printd': 'dev.owo.printd',
+    'owo-frame': 'dev.owo.frame',
 }
 
 
@@ -933,7 +952,7 @@ def restart(product, old, new, swapped_apps=None):
     if 'owo-buddy-app' in active and 'buddy' in online:
         required.add('buddy')
     if 'owod' in active:
-        required.update(online & {'speak', 'macros', 'print', 'ptyd'})
+        required.update(online & {'speak', 'macros', 'print', 'frame', 'ptyd'})
 
     # Probe with `new`'s `owo` binary first so first-time upgrades from pre-#383 still verify
     # `(hub_pid, hub_epoch)` continuity.
@@ -1007,7 +1026,7 @@ def restart(product, old, new, swapped_apps=None):
             if 'owod' not in managed:
                 _, _, relative, flags = active['owod']
                 started.append(start(_resolve_target_exe(new, 'owod', relative, swapped_apps), flags))
-            ready(new, online & {'ptyd', 'speak', 'macros', 'print'} - ({'ptyd'} if 'owo-ptyd' in active else set()),
+            ready(new, online & {'ptyd', 'speak', 'macros', 'print', 'frame'} - ({'ptyd'} if 'owo-ptyd' in active else set()),
                   previous_hub_identity=pre_hub_identity)
 
         # Start non-GUI daemons before GUI apps so buddy is registered before OwO Buddy.app opens.
@@ -1084,7 +1103,7 @@ def prune(root):
         if meta is not None and meta.get('source') == 'cutting-edge':
             owned.append(directory)
             continue
-        match = re.fullmatch(r'edge-(core|speak|macros|print)-([0-9a-f]{12})-[a-z0-9_]{8}', directory.name)
+        match = re.fullmatch(r'edge-(core|speak|macros|print|frame)-([0-9a-f]{12})-[a-z0-9_]{8}', directory.name)
         if match:
             receipt = directory / ('.cutting-edge-' + match[1])
             if receipt.is_file() and re.fullmatch(match[2] + r'[a-f0-9]{28}', receipt.read_text().strip()):

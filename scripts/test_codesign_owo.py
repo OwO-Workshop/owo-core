@@ -54,6 +54,8 @@ ALL_CANONICAL_TARGETS = [
     ("owo-speak", "dev.owo-workshop.owo-speak"),
     ("OwO Frame.app", "dev.owo.frame"),
     ("owo-frame", "dev.owo.frame"),
+    ("OwO Print.app", "dev.owo.printd"),
+    ("owo-printd", "dev.owo.printd"),
 ]
 
 
@@ -71,6 +73,7 @@ def make_fake_toolchain(
     dvv_identifier_override: str | None = None,
     dvv_team_override: str | None = None,
     dr_override: str | None = None,
+    dr_stderr_override: str | None = None,
     cert_ous: dict[str, str] | None = None,
     openssl_format: str = "libressl",
     verify_fail_on_v: bool = False,
@@ -209,6 +212,11 @@ if "-d" in args and "-r-" in args:
     if dr is None:
         raw_req = entry.get("requirements", "")
         dr = raw_req[1:] if raw_req.startswith("=") else raw_req
+    dr_stderr = {dr_stderr_override!r}
+    if dr_stderr is None:
+        dr_stderr = entry.get("dr_stderr", f"Executable={{args[-1]}}\\n")
+    if dr_stderr:
+        sys.stderr.write(dr_stderr)
     sys.stdout.write(dr + "\\n")
     sys.exit(0)
 
@@ -470,7 +478,7 @@ class CodesignOwoTests(unittest.TestCase):
         make_fake_toolchain(self.bin_dir, self.log_path, [(DEV_ID_HASH, DEV_ID_NAME)])
         has_csreq = shutil.which("csreq") is not None
 
-        # Verify all 18 canonical basename -> identifier mappings & unified DR via --dry-run.
+        # Verify all canonical basename -> identifier mappings & unified DR via --dry-run.
         for basename, expected_id in ALL_CANONICAL_TARGETS:
             with self.subTest(dry_run_target=basename, expected_id=expected_id):
                 target = self.make_target(basename)
@@ -1337,6 +1345,201 @@ class CodesignOwoTests(unittest.TestCase):
         self.assertNotIn("OwO Dev", script_text)
         self.assertNotIn(".owo-mux.tmp.$$", script_text)
         self.assertIn("codesign-owo.sh", script_text)
+
+    def test_presign_xattr_cr_runs_before_codesign_and_fails_closed(self) -> None:
+        target = self.make_target("OwO Print.app")
+        make_fake_toolchain(self.bin_dir, self.log_path, [(DEV_ID_HASH, DEV_ID_NAME)])
+        write_executable(
+            self.bin_dir / "xattr",
+            f"""#!/usr/bin/env python3
+import json, pathlib, sys
+with pathlib.Path({str(self.log_path)!r}).open("a", encoding="utf-8") as fh:
+    fh.write(json.dumps(["xattr", *sys.argv[1:]]) + "\\n")
+sys.exit(0)
+""",
+        )
+
+        # --dry-run must NOT invoke xattr or mutate the target.
+        res_dry = subprocess.run(
+            ["bash", str(CODESIGN_SCRIPT), "--dry-run", str(target)],
+            env=clean_env(self.bin_dir),
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(res_dry.returncode, 0, msg=res_dry.stderr)
+        self.assertIn("identifier=dev.owo.printd", res_dry.stdout)
+        self.assertEqual(self.read_codesign_calls(), [], "--dry-run must not invoke xattr or codesign")
+
+        # Real sign runs `xattr -crs -- <target>` strictly before `codesign --force --sign`.
+        res_sign = subprocess.run(
+            ["bash", str(CODESIGN_SCRIPT), str(target)],
+            env=clean_env(self.bin_dir),
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(res_sign.returncode, 0, msg=f"stdout={res_sign.stdout}\nstderr={res_sign.stderr}")
+        calls = self.read_codesign_calls()
+        self.assertGreaterEqual(len(calls), 2, msg=f"expected xattr + codesign calls, got {calls}")
+        self.assertEqual(calls[0][:3], ["xattr", "-crs", "--"])
+        self.assertEqual(calls[0][3], str(target))
+        self.assertIn("--sign", calls[1])
+
+        # Failing xattr fails closed before invoking codesign.
+        self.log_path.unlink(missing_ok=True)
+        write_executable(
+            self.bin_dir / "xattr",
+            f"""#!/usr/bin/env python3
+import json, pathlib, sys
+with pathlib.Path({str(self.log_path)!r}).open("a", encoding="utf-8") as fh:
+    fh.write(json.dumps(["xattr", *sys.argv[1:]]) + "\\n")
+sys.stderr.write("xattr: permission denied\\n")
+sys.exit(1)
+""",
+        )
+        res_fail = subprocess.run(
+            ["bash", str(CODESIGN_SCRIPT), str(target)],
+            env=clean_env(self.bin_dir),
+            capture_output=True,
+            text=True,
+        )
+        self.assertNotEqual(res_fail.returncode, 0, "xattr -cr failure must fail closed")
+        self.assertEqual(
+            [c for c in self.read_codesign_calls() if "--sign" in c],
+            [],
+            "codesign must not run if xattr -cr failed",
+        )
+
+        # Real macOS quarantine xattr stripping smoke check.
+        if sys.platform == "darwin" and shutil.which("xattr") and shutil.which("codesign"):
+            real_target = self.tmp / "owo-printd"
+            shutil.copyfile("/usr/bin/true", real_target)
+            os.chmod(real_target, 0o755)
+            subprocess.run(
+                ["xattr", "-w", "com.apple.quarantine", "0081;00000000;test;", str(real_target)],
+                check=True,
+            )
+            res_real = subprocess.run(
+                ["bash", str(CODESIGN_SCRIPT), "--allow-adhoc", "--identity", "-", str(real_target)],
+                env=clean_env(None),
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(res_real.returncode, 0, msg=f"stdout={res_real.stdout}\nstderr={res_real.stderr}")
+            attrs = subprocess.run(["xattr", str(real_target)], capture_output=True, text=True, check=True)
+            self.assertNotIn("com.apple.quarantine", attrs.stdout)
+
+            # Real macOS symlink safety check (-s): strips symlink xattrs without touching external target.
+            (self.bin_dir / "xattr").unlink()
+            external_file = self.tmp / "external-sentinel.txt"
+            external_file.write_text("keep", encoding="utf-8")
+            subprocess.run(["xattr", "-w", "com.example.sentinel", "keep-me", str(external_file)], check=True)
+            sym_bundle = self.make_target("OwO Frame.app")
+            sym_link = sym_bundle / "Contents" / "Resources" / "ext-link"
+            sym_link.parent.mkdir(parents=True, exist_ok=True)
+            sym_link.symlink_to(external_file)
+            subprocess.run(
+                ["xattr", "-s", "-w", "com.apple.quarantine", "0081;00000000;test;", str(sym_link)],
+                check=True,
+            )
+            res_sym = subprocess.run(
+                ["bash", str(CODESIGN_SCRIPT), str(sym_bundle)],
+                env=clean_env(self.bin_dir),
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(res_sym.returncode, 0, msg=f"stdout={res_sym.stdout}\nstderr={res_sym.stderr}")
+            ext_attrs = subprocess.run(["xattr", str(external_file)], capture_output=True, text=True, check=True)
+            self.assertIn("com.example.sentinel", ext_attrs.stdout)
+            link_attrs = subprocess.run(["xattr", "-s", str(sym_link)], capture_output=True, text=True, check=True)
+            self.assertNotIn("com.apple.quarantine", link_attrs.stdout)
+
+    def test_dr_verification_reads_stdout_only_ignoring_stderr(self) -> None:
+        target = self.make_target("owod")
+        valid_unified_dr = (
+            f'designated => identifier "dev.owo.owod" and anchor apple generic and '
+            f'certificate leaf[subject.OU] = "{TEAM_ID}" and '
+            f'(certificate 1[field.1.2.840.113635.100.6.2.6] and '
+            f'certificate leaf[field.1.2.840.113635.100.6.1.13] or '
+            f'certificate 1[field.1.2.840.113635.100.6.2.1] and '
+            f'certificate leaf[field.1.2.840.113635.100.6.1.2])'
+        )
+
+        # 1. Spoofed valid DR on stderr MUST NOT make an invalid stdout DR pass.
+        make_fake_toolchain(
+            self.bin_dir,
+            self.log_path,
+            [(DEV_ID_HASH, DEV_ID_NAME)],
+            cert_ous={DEV_ID_HASH: TEAM_ID},
+            dr_override='designated => identifier "dev.owo.owod"',
+            dr_stderr_override=f"Executable={target}\n{valid_unified_dr}\n",
+        )
+        res_spoof = subprocess.run(
+            ["bash", str(CODESIGN_SCRIPT), str(target)],
+            env=clean_env(self.bin_dir),
+            capture_output=True,
+            text=True,
+        )
+        self.assertNotEqual(res_spoof.returncode, 0, "stderr DR output must never satisfy DR verification")
+
+        # 2. Polluting subject.OU on stderr (e.g., from Executable=<path>) MUST NOT corrupt a valid stdout DR.
+        self.log_path.unlink(missing_ok=True)
+        make_fake_toolchain(
+            self.bin_dir,
+            self.log_path,
+            [(DEV_ID_HASH, DEV_ID_NAME)],
+            cert_ous={DEV_ID_HASH: TEAM_ID},
+            dr_override=valid_unified_dr,
+            dr_stderr_override='Executable=/tmp/dir[subject.OU]="EVILTEAM99"/owod\n',
+        )
+        res_clean = subprocess.run(
+            ["bash", str(CODESIGN_SCRIPT), str(target)],
+            env=clean_env(self.bin_dir),
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(res_clean.returncode, 0, msg=f"stdout={res_clean.stdout}\nstderr={res_clean.stderr}")
+
+        # 3. --heal-installed must also ignore stderr pollution when checking existing DRs.
+        owo_home = self.tmp / "heal-stderr-home"
+        rel_dir = owo_home / "global" / "releases" / "20261224T000000Z"
+        (rel_dir / "bin").mkdir(parents=True)
+        (owo_home / "global" / "releases" / "current").symlink_to(rel_dir.name)
+        apps_dir = self.tmp / "heal-stderr-apps"
+        apps_dir.mkdir()
+        healthy_owod = rel_dir / "bin" / "owod"
+        write_executable(healthy_owod, "#!/bin/sh\nexit 0\n")
+        self.log_path.unlink(missing_ok=True)
+        make_fake_toolchain(
+            self.bin_dir,
+            self.log_path,
+            [(DEV_ID_HASH, DEV_ID_NAME)],
+            cert_ous={DEV_ID_HASH: TEAM_ID},
+            preexisting_state={
+                str(healthy_owod): {
+                    "identifier": "dev.owo.owod",
+                    "team_id": TEAM_ID,
+                    "requirements": "=" + valid_unified_dr,
+                    "dr_stderr": 'Executable=/tmp/dir[subject.OU]="EVILTEAM99"/owod\n',
+                    "verify_v_fail": False,
+                },
+            },
+        )
+        res_heal = subprocess.run(
+            [
+                "bash",
+                str(CODESIGN_SCRIPT),
+                "--heal-installed",
+                "--owo-home",
+                str(owo_home),
+                "--apps-dir",
+                str(apps_dir),
+            ],
+            env=clean_env(self.bin_dir),
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(res_heal.returncode, 0, msg=f"stdout={res_heal.stdout}\nstderr={res_heal.stderr}")
+        self.assertIn("healed=0 already_ok=1", res_heal.stdout)
 
 
 if __name__ == "__main__":

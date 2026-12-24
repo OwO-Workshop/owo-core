@@ -1361,6 +1361,188 @@ class Activation(unittest.TestCase):
         self.assertEqual(found['owo-ptyd'][3], ['serve'])
         self.assertIsNone(edge.app_bundle(ptyd_exe))
 
+    def test_frame_product_registration_and_remote(self):
+        self.assertEqual(edge.PRODUCTS['frame'], 'owo-frame')
+        self.assertEqual(edge.APPS['frame'], 'OwO Frame.app')
+        self.assertEqual(edge.BINARY_APPS['owo-frame'], 'OwO Frame.app')
+        self.assertIn('owo-frame', edge.GUI_BINARIES)
+        self.assertEqual(edge.PRODUCT_REPOS['frame'], 'OwO-Workshop/owo-frame.git')
+        self.assertEqual(edge.remote('frame'), 'https://github.com/OwO-Workshop/owo-frame.git')
+        self.assertEqual(edge.LAUNCHD_LABELS['owo-frame'], 'dev.owo.frame')
+
+    def test_stage_frame_builds_swift_passes_bundle_version_and_verifies_without_resigning(self):
+        with tempfile.TemporaryDirectory(dir=self.root) as tmp:
+            source = Path(tmp) / 'source'
+            (source / '.build/release').mkdir(parents=True)
+            (source / '.build/release/owo-frame').write_text('bin-frame')
+            (source / 'scripts').mkdir()
+            (source / 'scripts/bundle-app.sh').write_text('#!/usr/bin/env bash\ncase "$1" in\n  --bundle-version) ;;\nesac\n')
+
+            dest = self.root / 'staged-frame'
+            dest.mkdir()
+            (dest / 'owo-frame').write_text('stale-root')
+            (dest / 'libexec').mkdir()
+            (dest / 'libexec/owo-frame').write_text('stale-libexec')
+
+            commands = []
+
+            def fake_run(args, **kwargs):
+                commands.append(tuple(str(a) for a in args))
+                return MagicMock(returncode=0)
+
+            with patch.object(edge.subprocess, 'run', side_effect=fake_run):
+                edge.stage('frame', source, dest)
+
+            self.assertEqual(commands[0], ('swift', 'build', '-c', 'release', '--product', 'owo-frame'))
+            bundle_cmds = [c for c in commands if len(c) > 1 and c[1] == 'scripts/bundle-app.sh']
+            self.assertEqual(len(bundle_cmds), 1)
+            self.assertEqual(bundle_cmds[0][:3], ('bash', 'scripts/bundle-app.sh', '--bundle-version'))
+            self.assertTrue(bundle_cmds[0][3].startswith('2.0.0.'))
+            self.assertEqual(bundle_cmds[0][4], str(source / '.build/release/owo-frame'))
+            self.assertEqual(bundle_cmds[0][5], str(dest / edge.STAGED_APPS_DIRNAME))
+            self.assertFalse(any(c[:2] == ('codesign', '--force') for c in commands))
+            verify_cmds = [c for c in commands if c[:6] == ('codesign', '--verify', '--deep', '--strict', '-v', '--')]
+            self.assertEqual(len(verify_cmds), 1)
+            self.assertTrue(verify_cmds[0][-1].endswith(f'{edge.STAGED_APPS_DIRNAME}/OwO Frame.app'))
+            self.assertFalse((dest / 'owo-frame').exists())
+            self.assertFalse((dest / 'libexec/owo-frame').exists())
+
+    def test_stage_swift_bundle_version_gating_for_macros_and_speak(self):
+        # Macros receives --bundle-version when declared, and fails closed on symlinked bundle-app.sh.
+        with tempfile.TemporaryDirectory(dir=self.root) as tmp:
+            source = Path(tmp) / 'macros-src'
+            (source / '.build/release').mkdir(parents=True)
+            (source / '.build/release/owo-macrosd').write_text('bin')
+            (source / 'scripts').mkdir()
+            (source / 'scripts/bundle-app.sh').write_text('#!/usr/bin/env bash\ncase "$1" in\n  --bundle-version) ;;\nesac\n')
+            dest = self.root / 'staged-macros-bv'
+            dest.mkdir()
+            commands = []
+            with patch.object(edge.subprocess, 'run', side_effect=lambda args, **kw: commands.append(tuple(str(a) for a in args)) or MagicMock(returncode=0)):
+                edge.stage('macros', source, dest)
+            bundle_cmd = [c for c in commands if len(c) > 1 and c[1] == 'scripts/bundle-app.sh'][0]
+            self.assertEqual(bundle_cmd[:3], ('bash', 'scripts/bundle-app.sh', '--bundle-version'))
+
+            real_script = Path(tmp) / 'outside-bundle.sh'
+            real_script.write_text('#!/usr/bin/env bash\ncase "$1" in\n  --bundle-version) ;;\nesac\n')
+            (source / 'scripts/bundle-app.sh').unlink()
+            (source / 'scripts/bundle-app.sh').symlink_to(real_script)
+            commands.clear()
+            with patch.object(edge.subprocess, 'run', side_effect=lambda args, **kw: commands.append(tuple(str(a) for a in args)) or MagicMock(returncode=0)):
+                edge.stage('macros', source, dest)
+            bundle_cmd = [c for c in commands if len(c) > 1 and c[1] == 'scripts/bundle-app.sh'][0]
+            self.assertNotIn('--bundle-version', bundle_cmd)
+
+        # Speak omits --bundle-version when only mentioned in comments or absent, and passes it when a case branch declares it.
+        cases = [
+            ('absent', '#!/usr/bin/env bash\ncase "$1" in\n  --version) ;;\nesac\n', False),
+            ('comment_only', '#!/usr/bin/env bash\n# TODO: add --bundle-version\ncase "$1" in\n  --version) ;;\nesac\n', False),
+            ('case_branch', '#!/usr/bin/env bash\ncase "$1" in\n  --bundle-version) ;;\nesac\n', True),
+        ]
+        for label, script_body, supports_bv in cases:
+            with self.subTest(speak_case=label), tempfile.TemporaryDirectory(dir=self.root) as tmp:
+                source = Path(tmp) / 'speak-src'
+                (source / '.build/release').mkdir(parents=True)
+                (source / '.build/release/owo-speak').write_text('bin')
+                (source / '.build/release/owo-core-xpc').write_text('xpc')
+                (source / 'scripts').mkdir()
+                (source / 'scripts/bundle-app.sh').write_text(script_body)
+                dest = self.root / f'staged-speak-{label}'
+                dest.mkdir()
+                commands = []
+                with patch.object(edge.subprocess, 'run', side_effect=lambda args, **kw: commands.append(tuple(str(a) for a in args)) or MagicMock(returncode=0)):
+                    edge.stage('speak', source, dest)
+                bundle_cmd = [c for c in commands if len(c) > 1 and c[1] == 'scripts/bundle-app.sh'][0]
+                if supports_bv:
+                    self.assertEqual(bundle_cmd[:3], ('bash', 'scripts/bundle-app.sh', '--bundle-version'))
+                    self.assertEqual(bundle_cmd[4], str(source / '.build/release/owo-speak'))
+                    self.assertEqual(bundle_cmd[5], str(source / '.build/release/owo-core-xpc'))
+                else:
+                    self.assertNotIn('--bundle-version', bundle_cmd)
+                    self.assertEqual(bundle_cmd[2], str(source / '.build/release/owo-speak'))
+                    self.assertEqual(bundle_cmd[3], str(source / '.build/release/owo-core-xpc'))
+
+    def test_running_tracks_frame_app_bundle_and_restart_kickstarts_launchd(self):
+        apps_dir = self.home / 'Applications'
+        _, frame_exe = self._make_app_bundle(apps_dir, 'OwO Frame.app', 'owo-frame')
+        uid = os.getuid()
+
+        def fake_ps(*args, **kwargs):
+            if '-o' in args and 'pid=,comm=' in args:
+                return f'510 {frame_exe}\n'
+            if '-p' in args and '510' in args:
+                return f'{frame_exe} --socket {self.home}/global/run/owod.sock'
+            raise AssertionError(f'unexpected query: {args}')
+
+        with patch.dict(os.environ, {'OWO_HOME': str(self.home), 'OWO_CTL_SOCK': ''}), \
+                patch.object(edge, 'query', side_effect=fake_ps):
+            found = edge.running(self.root, {'owo-frame': 'frame'}, app_dirs=(apps_dir,))
+        self.assertEqual(found['owo-frame'][0], 510)
+        self.assertEqual(found['owo-frame'][2], str(frame_exe))
+
+        def fake_launchctl_print(cmd, **kwargs):
+            if cmd[2].endswith('/dev.owo.frame'):
+                return MagicMock(returncode=0, stdout=f'\tprogram = {frame_exe}\n\tpid = 510\n')
+            return MagicMock(returncode=113, stdout='')
+
+        with patch.dict(os.environ, {'OWO_LAUNCHCTL': '', 'OWO_APP_LAUNCH': ''}), \
+                patch.object(edge, 'running', return_value=found), \
+                patch.object(edge.subprocess, 'run', side_effect=fake_launchctl_print), \
+                patch.object(edge, 'query') as query_mock, \
+                patch.object(edge, 'stop') as stop_mock, \
+                patch.object(edge, 'start') as start_mock, \
+                patch.object(edge, 'ready') as ready_mock:
+            edge.restart('frame', self.old, self.new)
+
+        self.assertEqual(self.current.resolve(), self.new)
+        stop_mock.assert_not_called()
+        start_mock.assert_not_called()
+        query_mock.assert_called_once_with('launchctl', 'kickstart', '-k', f'gui/{uid}/dev.owo.frame')
+        ready_mock.assert_called_once_with(self.new, {'frame'})
+
+        # Mismatched launchd PID on bundle-hosted owo-frame must fail closed.
+        edge.switch(self.current, self.old)
+
+        def fake_launchctl_mismatch(cmd, **kwargs):
+            if cmd[2].endswith('/dev.owo.frame'):
+                return MagicMock(returncode=0, stdout=f'\tprogram = {frame_exe}\n\tpid = 999\n')
+            return MagicMock(returncode=113, stdout='')
+
+        with patch.dict(os.environ, {'OWO_LAUNCHCTL': '', 'OWO_APP_LAUNCH': ''}), \
+                patch.object(edge, 'running', return_value=found), \
+                patch.object(edge.subprocess, 'run', side_effect=fake_launchctl_mismatch), \
+                patch.object(edge, 'stop') as stop_mock:
+            with self.assertRaisesRegex(RuntimeError, 'different launchd owo-frame'):
+                edge.restart('frame', self.old, self.new)
+            stop_mock.assert_not_called()
+            self.assertEqual(self.current.resolve(), self.old)
+
+        # Core restart preserves online `frame` service readiness, and prune recognizes legacy edge-frame dirs.
+        owod_exe = self.old / 'bin/owod'
+        ready_sets = []
+        with patch.dict(os.environ, {'OWO_LAUNCHCTL': 'forbid'}), \
+                patch.object(edge, 'running', return_value={'owod': (100, owod_exe, 'bin/owod', ['serve'])}), \
+                patch.object(edge, 'control', return_value={'services': [{'service_id': 'frame'}]}), \
+                patch.object(edge, 'probe_hub_identity', return_value=None), \
+                patch.object(edge, 'stop'), \
+                patch.object(edge, 'start') as start_mock, \
+                patch.object(edge, 'ready', side_effect=lambda rel, req, **kw: ready_sets.append(set(req))):
+            start_mock.return_value.poll.return_value = None
+            edge.restart('core', self.old, self.new)
+        self.assertEqual(ready_sets, [{'frame'}, {'frame'}])
+
+        self.new.mkdir(exist_ok=True)
+        legacy_frames = []
+        for i in range(4):
+            d = self.root / f'edge-frame-bbbbbbbbbbbb-{i:08d}'
+            d.mkdir()
+            (d / '.cutting-edge-frame').write_text('b' * 40)
+            os.utime(d, (2000 + i, 2000 + i))
+            legacy_frames.append(d)
+        with patch.object(edge, 'query', return_value=''):
+            edge.prune(self.root)
+        self.assertEqual([d.exists() for d in legacy_frames], [False, True, True, True])
+
 
 if __name__ == '__main__':
     unittest.main()

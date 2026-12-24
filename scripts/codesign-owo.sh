@@ -66,6 +66,7 @@ canonical_identifier_for_basename() {
     "OwO Speak.app"|owo-speak|owo-speakd)
                                       printf '%s\n' "dev.owo-workshop.owo-speak" ;;
     "OwO Frame.app"|owo-frame)        printf '%s\n' "dev.owo.frame" ;;
+    "OwO Print.app"|owo-printd)       printf '%s\n' "dev.owo.printd" ;;
     *)                                return 1 ;;
   esac
 }
@@ -600,6 +601,13 @@ sign_and_verify_target() {
     return 0
   fi
 
+  # Strip quarantine/FinderInfo/provenance xattrs before sealing (-s avoids following symlinks).
+  if command -v xattr >/dev/null 2>&1; then
+    if ! xattr -crs -- "$target_path"; then
+      die "failed to strip extended attributes on '$target_path'" "xattr -crs exited non-zero." "verify write permissions on '$target_path' and retry." 1
+    fi
+  fi
+
   if ! "${codesign_cmd[@]}"; then
     die "codesign failed for '$target_path'" "signing with identity '$RESOLVED_CN' ($RESOLVED_IDENTITY) failed." "unlock Keychain or check certificate validity via 'security find-identity -v -p codesigning'." 1
   fi
@@ -612,7 +620,7 @@ sign_and_verify_target() {
 
   local dvv_out dr_out dvv_team_id dr_ou_values dr_ou_count
   dvv_out="$(codesign -dvv -- "$target_path" 2>&1)" || die "failed to inspect signature metadata for '$target_path'" "codesign -dvv exited non-zero." "inspect '$target_path' manually with 'codesign -dvv'." 1
-  dr_out="$(codesign -d -r- -- "$target_path" 2>&1)" || die "failed to inspect Designated Requirement for '$target_path'" "codesign -d -r- exited non-zero." "inspect '$target_path' manually with 'codesign -d -r-'." 1
+  dr_out="$(codesign -d -r- -- "$target_path" 2>/dev/null)" || die "failed to inspect Designated Requirement for '$target_path'" "codesign -d -r- exited non-zero." "inspect '$target_path' manually with 'codesign -d -r-'." 1
 
   if ! printf '%s\n' "$dvv_out" | grep -Fqx "Identifier=$identifier"; then
     die "signed identifier mismatch for '$target_path'" "codesign -dvv did not report Identifier=$identifier." "ensure scripts/codesign-owo.sh stamps --identifier explicitly." 1
@@ -717,7 +725,7 @@ if [ "$HEAL_INSTALLED" -eq 1 ]; then
     cand_id="$(canonical_identifier_for_basename "$cand_base")"
 
     dvv_existing="$(codesign -dvv -- "$cand" 2>&1 || true)"
-    dr_existing="$(codesign -d -r- -- "$cand" 2>&1 || true)"
+    dr_existing="$(codesign -d -r- -- "$cand" 2>/dev/null || true)"
     existing_team="$(extract_dvv_team_id "$dvv_existing")"
     existing_dr_ou="$(extract_dr_ou_unique "$dr_existing")"
 
