@@ -3661,6 +3661,7 @@ fn ticket_131_pty_grid_21px_parity_and_offline_banner_zero_clipping() -> TestRes
         child_pid: None,
         command: None,
         agent_profile: None,
+        title_pinned: false,
     }]);
     assert_eq!(live_shell.terminal().screen().rows(), 34);
     let disc_resizes: Vec<_> = live_shell
@@ -3688,6 +3689,7 @@ fn ticket_131_pty_grid_21px_parity_and_offline_banner_zero_clipping() -> TestRes
         child_pid: None,
         command: None,
         agent_profile: None,
+        title_pinned: false,
     }]);
     assert_eq!(live_shell.terminal().screen().rows(), 35);
     let reconn_resizes: Vec<_> = live_shell

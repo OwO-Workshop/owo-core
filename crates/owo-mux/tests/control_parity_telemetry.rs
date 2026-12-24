@@ -668,6 +668,8 @@ fn ptyd_usage_truncation_validation_session_switch_lifecycle_and_sanitization_ed
         buddy_id: "owo_bot".into(),
         hat: BuddyHat::None,
         accessory: BuddyAccessory::None,
+        dynamic_title: None,
+        title_pinned: false,
     };
     let model_only = SessionTelemetry {
         agent: Some("pi".into()),

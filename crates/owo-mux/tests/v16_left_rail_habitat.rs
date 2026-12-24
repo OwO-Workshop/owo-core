@@ -1462,6 +1462,8 @@ fn ticket_479_open_session_kind_serde_and_registry_monograms() -> TestResult {
         buddy_id: "neko".into(),
         hat: BuddyHat::None,
         accessory: BuddyAccessory::None,
+        dynamic_title: None,
+        title_pinned: false,
     };
 
     let opc = make_item("s-opc", "opencode", SessionKind::from_agent_type("opencode"));
