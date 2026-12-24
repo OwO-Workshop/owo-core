@@ -8033,5 +8033,132 @@ fn ticket_482_inline_micro_approval_card_keyboard_mouse_and_bidi_ansi_sanitizati
     // 5. Applying approval result clears card cleanly.
     shell.apply_helper_approval_result("apr_33333333333333334444444444444444", Ok("value"));
     assert!(shell.helper_pending_approval().is_none());
+
+    // 6. Mouse clicks (`helper_approval_allow`, `helper_approval_deny`, `helper_approval_opt_N`,
+    //    `helper_approval_input`, `helper_approval_submit`) + Select > 4 options sliding scroll window.
+    shell.set_helper_pending_approval(Some(HelperPendingApproval {
+        turn_id: 10,
+        approval_id: "apr_55555555555555556666666666666666".into(),
+        method: HelperApprovalMethod::Confirm,
+        title: "Click Allow".into(),
+        message: "Mouse test".into(),
+        options: Vec::new(),
+        placeholder: None,
+        prefill: None,
+        expires_unix_ms: None,
+    }));
+    let _ = shell.build_scene(1_440, 900, 1.0, clock.now_ms())?;
+    let _ = shell.inject_batch(&batch(vec![click_target("helper_approval_allow")]), &clock)?;
+    assert_eq!(
+        shell.take_helper_approval_actions(),
+        vec![HelperApprovalAction {
+            turn_id: 10,
+            approval_id: "apr_55555555555555556666666666666666".into(),
+            decision: HelperApprovalDecision::Allow,
+            value: None,
+        }]
+    );
+
+    shell.set_helper_pending_approval(Some(HelperPendingApproval {
+        turn_id: 10,
+        approval_id: "apr_77777777777777778888888888888888".into(),
+        method: HelperApprovalMethod::Confirm,
+        title: "Click Deny".into(),
+        message: "Mouse deny".into(),
+        options: Vec::new(),
+        placeholder: None,
+        prefill: None,
+        expires_unix_ms: None,
+    }));
+    let _ = shell.build_scene(1_440, 900, 1.0, clock.now_ms())?;
+    let _ = shell.inject_batch(&batch(vec![click_target("helper_approval_deny")]), &clock)?;
+    assert_eq!(
+        shell.take_helper_approval_actions(),
+        vec![HelperApprovalAction {
+            turn_id: 10,
+            approval_id: "apr_77777777777777778888888888888888".into(),
+            decision: HelperApprovalDecision::Deny,
+            value: None,
+        }]
+    );
+
+    // Select with 6 options (> 4 visible): navigating Down 5 times slides the window to include opt_5.
+    shell.set_helper_pending_approval(Some(HelperPendingApproval {
+        turn_id: 11,
+        approval_id: "apr_9999999999999999aaaaaaaaaaaaaaaa".into(),
+        method: HelperApprovalMethod::Select,
+        title: "Six Regions".into(),
+        message: "Scroll window".into(),
+        options: vec![
+            "r0".into(),
+            "r1".into(),
+            "r2".into(),
+            "r3".into(),
+            "r4".into(),
+            "r5".into(),
+        ],
+        placeholder: None,
+        prefill: None,
+        expires_unix_ms: None,
+    }));
+    let _ = shell.inject_batch(
+        &batch(vec![
+            key_tap("Down", &[], 1),
+            key_tap("Down", &[], 1),
+            key_tap("Down", &[], 1),
+            key_tap("Down", &[], 1),
+            key_tap("Down", &[], 1),
+        ]),
+        &clock,
+    )?;
+    let (_, hits_scroll) = shell.build_scene(1_440, 900, 1.0, clock.now_ms())?;
+    assert!(
+        find_rect(&hits_scroll, "helper_approval_opt_5").is_some(),
+        "Select sliding window must expose helper_approval_opt_5 after navigating down"
+    );
+    let _ = shell.inject_batch(&batch(vec![click_target("helper_approval_opt_5")]), &clock)?;
+    assert_eq!(
+        shell.take_helper_approval_actions(),
+        vec![HelperApprovalAction {
+            turn_id: 11,
+            approval_id: "apr_9999999999999999aaaaaaaaaaaaaaaa".into(),
+            decision: HelperApprovalDecision::Value,
+            value: Some("r5".into()),
+        }]
+    );
+
+    // 7. Editor card: multiline prefill + Shift+Enter newline + click helper_approval_submit.
+    shell.set_helper_pending_approval(Some(HelperPendingApproval {
+        turn_id: 12,
+        approval_id: "apr_bbbbbbbbbbbbbbbbcccccccccccccccc".into(),
+        method: HelperApprovalMethod::Editor,
+        title: "Release Notes".into(),
+        message: "Edit body".into(),
+        options: Vec::new(),
+        placeholder: Some("notes".into()),
+        prefill: Some("line1".into()),
+        expires_unix_ms: None,
+    }));
+    let _ = shell.build_scene(1_440, 900, 1.0, clock.now_ms())?;
+    let _ = shell.inject_batch(
+        &batch(vec![
+            click_target("helper_approval_input"),
+            key_tap("Enter", &["shift"], 1),
+            InjectEvent::Text {
+                text: "line2".into(),
+            },
+            click_target("helper_approval_submit"),
+        ]),
+        &clock,
+    )?;
+    assert_eq!(
+        shell.take_helper_approval_actions(),
+        vec![HelperApprovalAction {
+            turn_id: 12,
+            approval_id: "apr_bbbbbbbbbbbbbbbbcccccccccccccccc".into(),
+            decision: HelperApprovalDecision::Value,
+            value: Some("line1\nline2".into()),
+        }]
+    );
     Ok(())
 }

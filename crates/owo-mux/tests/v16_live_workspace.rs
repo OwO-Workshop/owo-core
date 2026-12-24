@@ -9118,8 +9118,23 @@ fn ticket_482_helper_brain_pi_persists_via_config_set_and_restores_on_restart() 
         features: vec![FEATURE_SCM_RIGHTS.into()],
         required_features: Vec::new(),
     })?;
-    // Wait for initial config baseline arming before mutating helper brain in UI.
-    thread::sleep(Duration::from_millis(120));
+    // Wait until initial startup baseline is armed and seeded into owod config_kv.
+    let baseline_deadline = Instant::now() + Duration::from_secs(4);
+    let mut baseline_armed = false;
+    while Instant::now() < baseline_deadline {
+        if let Ok(res) = ctl.call("config.get", Map::new()) {
+            if res
+                .get("config")
+                .and_then(Value::as_object)
+                .is_some_and(|c| c.contains_key("display.mode"))
+            {
+                baseline_armed = true;
+                break;
+            }
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(baseline_armed, "startup config baseline was never seeded");
     {
         let mut guard = rt.lock().map_err(|_| "rt lock")?;
         let open = guard.inject(&InjectBatchParams {

@@ -6,7 +6,8 @@ use owo_ctl::{
         build_helper_agent_argv, find_executable_in_path, format_helper_agent_prompt,
         HelperAgentKind as Kind, HelperAgentRequest, HelperTransport,
     },
-    is_pid_descendant_of, is_valid_approval_id, set_fd_cloexec, SummaryState,
+    is_pid_descendant_of, is_valid_approval_id, set_fd_cloexec, strip_ansi, SummaryState,
+    MAX_EVENT_PAYLOAD_BYTES, MAX_STATE_PAYLOAD_BYTES,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -233,6 +234,18 @@ impl TurnApprovalHandle {
         resolved_ids.push_back(approval_id);
     }
 
+    fn take_pending_slot(guard: &mut TurnApprovalState) -> Option<PendingSlot> {
+        let slot = guard.pending.take()?;
+        guard
+            .unemitted_events
+            .retain(|ev| ev.approval_id != slot.info.approval_id);
+        Some(slot)
+    }
+
+    fn child_pgid(&self) -> Option<i32> {
+        self.state.lock().ok().and_then(|g| g.child_pgid)
+    }
+
     fn register_request(&self, turn_id: u64, req: RawExtensionUiRequest, turn_deadline: Instant) {
         let now = Instant::now();
         let remaining_turn = turn_deadline.saturating_duration_since(now);
@@ -248,27 +261,16 @@ impl TurnApprovalHandle {
         let Ok(mut guard) = self.state.lock() else {
             return;
         };
-        if guard.pending.is_some() {
-            // Fail closed on concurrent duplicate extension_ui_request so pi cannot flood slots.
-            guard.queued_responses.push_back(json!({
-                "type": "extension_ui_response",
-                "id": req.id,
-                "cancelled": true,
-            }));
-            if let Some(ref w) = guard.wake {
-                w.wake();
-            }
-            return;
-        }
-        let Ok(approval_id) = mint_approval_id() else {
-            guard.queued_responses.push_back(json!({
-                "type": "extension_ui_response",
-                "id": req.id,
-                "cancelled": true,
-            }));
-            if let Some(ref w) = guard.wake {
-                w.wake();
-            }
+        let approval_id = if guard.pending.is_some() {
+            None
+        } else {
+            mint_approval_id().ok()
+        };
+        let Some(approval_id) = approval_id else {
+            // Fail closed on concurrent duplicate request or CSPRNG error.
+            guard
+                .queued_responses
+                .push_back(cancelled_response(&req.id));
             return;
         };
         let info = PendingApproval {
@@ -300,12 +302,15 @@ impl TurnApprovalHandle {
         caller_pid: Option<i32>,
     ) -> Result<(), PtydError> {
         let mut guard = self.state.lock().map_err(|_| PtydError::LockPoisoned)?;
-        if let (Some(pid), Some(pgid)) = (caller_pid, guard.child_pgid) {
-            if is_caller_in_helper_group(pid, pgid) {
-                return Err(PtydError::PtyAncestryDenied(
-                    "caller inside helper turn process group cannot self-approve".into(),
-                ));
-            }
+        let (Some(pid), Some(pgid)) = (caller_pid, guard.child_pgid) else {
+            return Err(PtydError::PtyAncestryDenied(
+                "missing kernel-verified caller_pid or helper process group".into(),
+            ));
+        };
+        if is_caller_in_helper_group(pid, pgid) {
+            return Err(PtydError::PtyAncestryDenied(
+                "caller inside helper turn process group cannot self-approve".into(),
+            ));
         }
         if guard.resolved_ids.iter().any(|id| id == approval_id) {
             return Err(PtydError::Conflict(format!(
@@ -323,13 +328,11 @@ impl TurnApprovalHandle {
             )));
         }
         if Instant::now() >= slot_ref.deadline {
-            if let Some(expired) = guard.pending.take() {
+            if let Some(expired) = Self::take_pending_slot(&mut guard) {
                 Self::record_resolved(&mut guard.resolved_ids, expired.info.approval_id);
-                guard.queued_responses.push_back(json!({
-                    "type": "extension_ui_response",
-                    "id": expired.pi_request_id,
-                    "cancelled": true,
-                }));
+                guard
+                    .queued_responses
+                    .push_back(cancelled_response(&expired.pi_request_id));
                 self.revision.fetch_add(1, Ordering::Release);
                 if let Some(ref w) = guard.wake {
                     w.wake();
@@ -341,7 +344,7 @@ impl TurnApprovalHandle {
         }
         let response_frame =
             build_extension_ui_response(&slot_ref.pi_request_id, &slot_ref.info, decision, value)?;
-        let Some(slot) = guard.pending.take() else {
+        let Some(slot) = Self::take_pending_slot(&mut guard) else {
             return Err(PtydError::Conflict(format!(
                 "approval '{approval_id}' already resolved"
             )));
@@ -355,47 +358,38 @@ impl TurnApprovalHandle {
         Ok(())
     }
 
-    fn expire_if_due(&self, now: Instant) -> bool {
+    fn expire_if_due(&self, now: Instant) {
         let Ok(mut guard) = self.state.lock() else {
-            return false;
+            return;
         };
         let due = guard
             .pending
             .as_ref()
             .is_some_and(|slot| now >= slot.deadline);
-        if !due {
-            return false;
+        if due {
+            if let Some(slot) = Self::take_pending_slot(&mut guard) {
+                Self::record_resolved(&mut guard.resolved_ids, slot.info.approval_id);
+                guard
+                    .queued_responses
+                    .push_back(cancelled_response(&slot.pi_request_id));
+                self.revision.fetch_add(1, Ordering::Release);
+            }
         }
-        if let Some(slot) = guard.pending.take() {
-            Self::record_resolved(&mut guard.resolved_ids, slot.info.approval_id);
-            guard.queued_responses.push_back(json!({
-                "type": "extension_ui_response",
-                "id": slot.pi_request_id,
-                "cancelled": true,
-            }));
-            self.revision.fetch_add(1, Ordering::Release);
-            return true;
-        }
-        false
     }
 
     fn cancel_pending_fail_closed(&self) -> Option<Value> {
         let Ok(mut guard) = self.state.lock() else {
             return None;
         };
-        let slot = guard.pending.take()?;
+        let slot = Self::take_pending_slot(&mut guard)?;
         Self::record_resolved(&mut guard.resolved_ids, slot.info.approval_id);
         self.revision.fetch_add(1, Ordering::Release);
-        Some(json!({
-            "type": "extension_ui_response",
-            "id": slot.pi_request_id,
-            "cancelled": true,
-        }))
+        Some(cancelled_response(&slot.pi_request_id))
     }
 
     fn clear_pending_on_exit(&self) {
         if let Ok(mut guard) = self.state.lock() {
-            if let Some(slot) = guard.pending.take() {
+            if let Some(slot) = Self::take_pending_slot(&mut guard) {
                 Self::record_resolved(&mut guard.resolved_ids, slot.info.approval_id);
                 self.revision.fetch_add(1, Ordering::Release);
             }
@@ -464,52 +458,94 @@ fn is_bidi_control(ch: char) -> bool {
     )
 }
 
-pub(crate) fn sanitize_approval_text(raw: &str, max_bytes: usize, allow_newlines: bool) -> String {
-    let mut out = String::with_capacity(raw.len().min(max_bytes));
-    let mut chars = raw.chars().peekable();
-    while let Some(ch) = chars.next() {
-        if ch == '\x1b' {
-            match chars.peek().copied() {
-                Some('[') => {
-                    let _ = chars.next();
-                    for c in chars.by_ref() {
-                        if ('@'..='~').contains(&c) {
-                            break;
-                        }
-                    }
-                }
-                Some(']') => {
-                    let _ = chars.next();
-                    while let Some(c) = chars.next() {
-                        if c == '\x07' {
-                            break;
-                        }
-                        if c == '\x1b' && chars.peek() == Some(&'\\') {
-                            let _ = chars.next();
-                            break;
-                        }
-                    }
-                }
-                Some('P' | 'X' | '^' | '_') => {
-                    let _ = chars.next();
-                    while let Some(c) = chars.next() {
-                        if c == '\x1b' && chars.peek() == Some(&'\\') {
-                            let _ = chars.next();
-                            break;
-                        }
-                    }
-                }
-                Some(_) => {
-                    let _ = chars.next();
-                }
-                None => {}
-            }
-            continue;
+fn cancelled_response(pi_request_id: &str) -> Value {
+    json!({
+        "type": "extension_ui_response",
+        "id": pi_request_id,
+        "cancelled": true,
+    })
+}
+
+fn truncate_utf8(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_owned();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s[..end].to_owned()
+}
+
+fn fit_approval_to_budget(approval: &PendingApproval, max_bytes: usize) -> PendingApproval {
+    let mut bounded = approval.clone();
+    let encoded_len = |a: &PendingApproval| {
+        serde_json::to_vec(a).map_or(usize::MAX, |b| b.len())
+    };
+    if encoded_len(&bounded) <= max_bytes {
+        return bounded;
+    }
+    // Trim progressively: prefill -> message -> options -> placeholder -> title.
+    for prefill_cap in [512usize, 128, 0] {
+        bounded.prefill = bounded
+            .prefill
+            .as_deref()
+            .filter(|_| prefill_cap > 0)
+            .map(|s| truncate_utf8(s, prefill_cap))
+            .filter(|s| !s.is_empty());
+        if encoded_len(&bounded) <= max_bytes {
+            return bounded;
         }
+    }
+    for msg_cap in [512usize, 160, 64] {
+        bounded.message = truncate_utf8(&bounded.message, msg_cap);
+        if encoded_len(&bounded) <= max_bytes {
+            return bounded;
+        }
+    }
+    if !bounded.options.is_empty() {
+        bounded.options = bounded
+            .options
+            .iter()
+            .take(8)
+            .map(|o| truncate_utf8(o, 64))
+            .collect();
+        if encoded_len(&bounded) <= max_bytes {
+            return bounded;
+        }
+        bounded.options = bounded
+            .options
+            .iter()
+            .take(4)
+            .map(|o| truncate_utf8(o, 32))
+            .collect();
+        if encoded_len(&bounded) <= max_bytes {
+            return bounded;
+        }
+        bounded.options.clear();
+    }
+    bounded.placeholder = bounded
+        .placeholder
+        .as_deref()
+        .map(|s| truncate_utf8(s, 48))
+        .filter(|s| !s.is_empty());
+    if encoded_len(&bounded) > max_bytes {
+        bounded.placeholder = None;
+        bounded.title = truncate_utf8(&bounded.title, 64);
+        bounded.message = truncate_utf8(&bounded.message, 48);
+    }
+    bounded
+}
+
+pub(crate) fn sanitize_approval_text(raw: &str, max_bytes: usize, allow_newlines: bool) -> String {
+    let stripped = strip_ansi(raw);
+    let mut out = String::with_capacity(stripped.len().min(max_bytes));
+    let mut chars = stripped.chars().peekable();
+    while let Some(ch) = chars.next() {
         if is_bidi_control(ch) {
             continue;
         }
-        if ch == '\r' || ch == '\n' {
+        if ch == '\r' || ch == '\n' || ch == '\u{2028}' || ch == '\u{2029}' {
             if ch == '\r' && chars.peek() == Some(&'\n') {
                 let _ = chars.next();
             }
@@ -543,18 +579,17 @@ pub(crate) fn sanitize_approval_text(raw: &str, max_bytes: usize, allow_newlines
 }
 
 fn is_caller_in_helper_group(caller_pid: i32, helper_pgid: i32) -> bool {
-    if caller_pid <= 0 || helper_pgid <= 0 {
+    if caller_pid <= 0 || helper_pgid <= 0 || caller_pid == helper_pgid {
         return true;
     }
-    if caller_pid == helper_pgid {
-        return true;
-    }
-    // SAFETY: `getpgid` is a read-only process group query; returns -1 on error.
+    // SAFETY: `getpgid` is a read-only process group query; returns -1 on error (e.g. ESRCH).
     let caller_pgid = unsafe { libc::getpgid(caller_pid) };
-    if caller_pgid == helper_pgid {
+    // Fail closed if the caller process already exited (`ESRCH`) or belongs to the helper pgid.
+    if caller_pgid <= 0 || caller_pgid == helper_pgid {
         return true;
     }
-    matches!(is_pid_descendant_of(caller_pid, helper_pgid), Ok(true))
+    // Fail closed on both `Ok(true)` (descendant) and `Err(_)` (lookup failure).
+    !matches!(is_pid_descendant_of(caller_pid, helper_pgid), Ok(false))
 }
 
 fn build_extension_ui_response(
@@ -563,91 +598,58 @@ fn build_extension_ui_response(
     decision: ApprovalDecision,
     value: Option<String>,
 ) -> Result<Value, PtydError> {
-    match info.method {
-        ApprovalMethod::Confirm => match decision {
-            ApprovalDecision::Allow => {
-                if value.is_some() {
-                    return Err(PtydError::InvalidParams(
-                        "confirm 'allow' does not accept a value".into(),
-                    ));
-                }
-                Ok(json!({
-                    "type": "extension_ui_response",
-                    "id": pi_request_id,
-                    "confirmed": true,
-                }))
+    match (info.method, decision) {
+        (ApprovalMethod::Confirm, ApprovalDecision::Allow | ApprovalDecision::Deny) => {
+            if value.is_some() {
+                return Err(PtydError::InvalidParams(
+                    "confirm decision does not accept a value".into(),
+                ));
             }
-            ApprovalDecision::Deny => {
-                if value.is_some() {
-                    return Err(PtydError::InvalidParams(
-                        "confirm 'deny' does not accept a value".into(),
-                    ));
-                }
-                Ok(json!({
-                    "type": "extension_ui_response",
-                    "id": pi_request_id,
-                    "confirmed": false,
-                }))
-            }
-            ApprovalDecision::Value => Err(PtydError::InvalidParams(
-                "confirm approval requires decision 'allow' or 'deny'".into(),
-            )),
-        },
-        ApprovalMethod::Select => match decision {
-            ApprovalDecision::Deny => Ok(json!({
+            Ok(json!({
                 "type": "extension_ui_response",
                 "id": pi_request_id,
-                "cancelled": true,
-            })),
-            ApprovalDecision::Value => {
-                let selected = value.ok_or_else(|| {
-                    PtydError::InvalidParams("select 'value' decision requires value".into())
-                })?;
-                if selected.len() > APPROVAL_MAX_VALUE_BYTES {
-                    return Err(PtydError::InvalidParams(
-                        "approval value exceeds size limit".into(),
-                    ));
-                }
-                if !info.options.is_empty() && !info.options.iter().any(|opt| opt == &selected) {
-                    return Err(PtydError::InvalidParams(
-                        "selected value is not in pending approval options".into(),
-                    ));
-                }
-                Ok(json!({
-                    "type": "extension_ui_response",
-                    "id": pi_request_id,
-                    "value": selected,
-                }))
+                "confirmed": decision == ApprovalDecision::Allow,
+            }))
+        }
+        (ApprovalMethod::Confirm, ApprovalDecision::Value) => Err(PtydError::InvalidParams(
+            "confirm approval requires decision 'allow' or 'deny'".into(),
+        )),
+        (
+            ApprovalMethod::Select | ApprovalMethod::Input | ApprovalMethod::Editor,
+            ApprovalDecision::Deny,
+        ) => Ok(cancelled_response(pi_request_id)),
+        (
+            ApprovalMethod::Select | ApprovalMethod::Input | ApprovalMethod::Editor,
+            ApprovalDecision::Value,
+        ) => {
+            let selected = value.ok_or_else(|| {
+                PtydError::InvalidParams("decision 'value' requires a value string".into())
+            })?;
+            if selected.len() > APPROVAL_MAX_VALUE_BYTES {
+                return Err(PtydError::InvalidParams(
+                    "approval value exceeds size limit".into(),
+                ));
             }
-            ApprovalDecision::Allow => Err(PtydError::InvalidParams(
-                "select approval requires decision 'value' or 'deny'".into(),
-            )),
-        },
-        ApprovalMethod::Input | ApprovalMethod::Editor => match decision {
-            ApprovalDecision::Deny => Ok(json!({
+            if info.method == ApprovalMethod::Select
+                && !info.options.is_empty()
+                && !info.options.iter().any(|opt| opt == &selected)
+            {
+                return Err(PtydError::InvalidParams(
+                    "selected value is not in pending approval options".into(),
+                ));
+            }
+            Ok(json!({
                 "type": "extension_ui_response",
                 "id": pi_request_id,
-                "cancelled": true,
-            })),
-            ApprovalDecision::Value => {
-                let val = value.ok_or_else(|| {
-                    PtydError::InvalidParams("input/editor 'value' decision requires value".into())
-                })?;
-                if val.len() > APPROVAL_MAX_VALUE_BYTES {
-                    return Err(PtydError::InvalidParams(
-                        "approval value exceeds size limit".into(),
-                    ));
-                }
-                Ok(json!({
-                    "type": "extension_ui_response",
-                    "id": pi_request_id,
-                    "value": val,
-                }))
-            }
-            ApprovalDecision::Allow => Err(PtydError::InvalidParams(
-                "input/editor approval requires decision 'value' or 'deny'".into(),
-            )),
-        },
+                "value": selected,
+            }))
+        }
+        (
+            ApprovalMethod::Select | ApprovalMethod::Input | ApprovalMethod::Editor,
+            ApprovalDecision::Allow,
+        ) => Err(PtydError::InvalidParams(
+            "select/input/editor approval requires decision 'value' or 'deny'".into(),
+        )),
     }
 }
 
@@ -745,7 +747,7 @@ pub(crate) struct Helpers {
 impl Helpers {
     #[cfg(test)]
     pub(crate) fn dispatch(&mut self, input: Value) -> Result<Map<String, Value>, PtydError> {
-        self.dispatch_with_caller(input, None)
+        self.dispatch_with_caller(input, i32::try_from(std::process::id()).ok())
     }
 
     pub(crate) fn dispatch_with_caller(
@@ -770,6 +772,26 @@ impl Helpers {
                         "invalid approval_id: expected apr_<16..64 lowercase hex>".into(),
                     ));
                 }
+                let Some(pid) = caller_pid else {
+                    return Err(PtydError::PtyAncestryDenied(
+                        "missing kernel-verified caller_pid for op: approve".into(),
+                    ));
+                };
+                // Reject callers belonging to ANY active helper turn's process group (prevents
+                // cross-turn collusion between concurrent helper processes).
+                for active in &mut self.jobs {
+                    active.collect();
+                    if active.outcome.is_none() {
+                        if let Some(pgid) = active.approval.child_pgid() {
+                            if is_caller_in_helper_group(pid, pgid) {
+                                return Err(PtydError::PtyAncestryDenied(
+                                    "caller inside an active helper process group cannot approve"
+                                        .into(),
+                                ));
+                            }
+                        }
+                    }
+                }
                 let job = self
                     .jobs
                     .iter_mut()
@@ -777,7 +799,7 @@ impl Helpers {
                     .ok_or_else(|| PtydError::NotFound("Unknown helper turn".into()))?;
                 job.collect();
                 job.approval
-                    .resolve_from_caller(&approval_id, decision, value, caller_pid)?;
+                    .resolve_from_caller(&approval_id, decision, value, Some(pid))?;
                 return Ok(Map::from_iter([
                     ("id".into(), json!(job.id)),
                     ("agent".into(), json!(job.agent.program())),
@@ -828,26 +850,47 @@ impl Helpers {
     }
 
     pub(crate) fn build_approvals_projection(&self) -> (SummaryState, Map<String, Value>) {
-        let mut approvals = Vec::new();
-        for job in &self.jobs {
-            if job.outcome.is_none() {
-                if let Some(pending) = job.approval.pending_snapshot() {
-                    approvals.push(pending);
-                }
-            }
-        }
-        let summary_state = if approvals.is_empty() {
+        let raw_approvals: Vec<PendingApproval> = self
+            .jobs
+            .iter()
+            .filter(|job| job.outcome.is_none())
+            .filter_map(|job| job.approval.pending_snapshot())
+            .collect();
+        let summary_state = if raw_approvals.is_empty() {
             SummaryState::Idle
         } else {
             SummaryState::Alert
         };
-        let count = approvals.len();
+        let count = raw_approvals.len();
+        // Reserve room for `{"approvals":[],"count":N}` wrapper so encoded payload strictly
+        // fits inside `owo_ctl::MAX_STATE_PAYLOAD_BYTES` (4 KiB) even with 4 concurrent turns.
+        let per_item_budget = if count == 0 {
+            MAX_STATE_PAYLOAD_BYTES
+        } else {
+            MAX_STATE_PAYLOAD_BYTES
+                .saturating_sub(64)
+                .saturating_div(count)
+                .saturating_sub(4)
+        };
+        let mut approvals: Vec<PendingApproval> = raw_approvals
+            .iter()
+            .map(|a| fit_approval_to_budget(a, per_item_budget))
+            .collect();
         let mut payload = Map::new();
-        payload.insert(
-            "approvals".into(),
-            serde_json::to_value(approvals).unwrap_or_else(|_| Value::Array(Vec::new())),
-        );
-        payload.insert("count".into(), json!(count));
+        loop {
+            payload.clear();
+            payload.insert(
+                "approvals".into(),
+                serde_json::to_value(&approvals).unwrap_or_else(|_| Value::Array(Vec::new())),
+            );
+            payload.insert("count".into(), json!(count));
+            let fits = serde_json::to_vec(&payload)
+                .is_ok_and(|bytes| bytes.len() <= MAX_STATE_PAYLOAD_BYTES);
+            if fits || approvals.is_empty() {
+                break;
+            }
+            approvals.pop();
+        }
         (summary_state, payload)
     }
 
@@ -856,7 +899,8 @@ impl Helpers {
         for job in &mut self.jobs {
             job.collect();
             for pending in job.approval.drain_unemitted_events() {
-                if let Ok(Value::Object(map)) = serde_json::to_value(&pending) {
+                let bounded = fit_approval_to_budget(&pending, MAX_EVENT_PAYLOAD_BYTES);
+                if let Ok(Value::Object(map)) = serde_json::to_value(&bounded) {
                     events.push(map);
                 }
             }
@@ -1859,7 +1903,14 @@ fn run_pi_rpc(
     let mut natural_exit = None;
     loop {
         approval.drain_wake();
-        if stop.load(Ordering::Acquire) {
+        let abort_reason = if stop.load(Ordering::Acquire) {
+            Some("cancelled".to_owned())
+        } else if Instant::now() >= deadline {
+            Some(format!("timed out after {timeout:?}"))
+        } else {
+            None
+        };
+        if let Some(reason) = abort_reason {
             if let Some(cancel_frame) = approval.cancel_pending_fail_closed() {
                 let _ = session.write_command(
                     &cancel_frame,
@@ -1868,18 +1919,7 @@ fn run_pi_rpc(
                 );
             }
             session.abort_and_reap();
-            return Err(io::Error::other("cancelled"));
-        }
-        if Instant::now() >= deadline {
-            if let Some(cancel_frame) = approval.cancel_pending_fail_closed() {
-                let _ = session.write_command(
-                    &cancel_frame,
-                    Instant::now() + PI_RPC_GRACE_TIMEOUT,
-                    None,
-                );
-            }
-            session.abort_and_reap();
-            return Err(io::Error::other(format!("timed out after {timeout:?}")));
+            return Err(io::Error::other(reason));
         }
 
         if let Err(err) = session.drain_stdout() {
@@ -1894,9 +1934,10 @@ fn run_pi_rpc(
         while let Some(req) = session.parser.pending_ui_requests.pop_front() {
             approval.register_request(turn_id, req, deadline);
         }
-        let _ = approval.expire_if_due(Instant::now());
+        approval.expire_if_due(Instant::now());
         for resp in approval.take_queued_responses() {
-            let write_deadline = deadline.min(Instant::now() + PI_RPC_GRACE_TIMEOUT);
+            // Always grant a bounded grace window so fail-closed writes never drop right at deadline.
+            let write_deadline = Instant::now() + PI_RPC_GRACE_TIMEOUT;
             if let Err(err) = session.write_command(&resp, write_deadline, None) {
                 drop(session.stdin.take());
                 let _ = session.guard.kill_group_and_reap();
@@ -3082,7 +3123,7 @@ printf '{{"type":"response","command":"get_session_stats","success":true,"data":
             &format!(
                 r#"#!/bin/sh
 IFS= read -r _prompt
-printf '{{"type":"extension_ui_request","id":"req-to","method":"confirm","title":"Slow","message":"Will expire","timeout":250}}\n'
+printf '{{"type":"extension_ui_request","id":"req-to","method":"confirm","title":"Slow","message":"Will expire","timeout":400}}\n'
 IFS= read -r r1
 printf '%s\n' "$r1" >> "{log}"
 printf '{{"type":"message_end","message":{{"role":"assistant","content":[{{"type":"text","text":"timed out cleanly"}}]}}}}\n'
@@ -3280,6 +3321,9 @@ printf '{{"type":"agent_settled"}}\n'
         // 2. Concurrent duplicate extension_ui_request fails closed without replacing pending.
         let rev = Arc::new(AtomicU64::new(0));
         let handle = TurnApprovalHandle::new(Arc::clone(&rev), None);
+        let external_pid = i32::try_from(std::process::id())?;
+        // Use a distinct synthetic pgid that does not match this test process.
+        handle.set_child_pgid(external_pid.saturating_add(100_000));
         let deadline = Instant::now() + Duration::from_secs(10);
         handle.register_request(
             1,
@@ -3331,7 +3375,7 @@ printf '{{"type":"agent_settled"}}\n'
             let aid = first_aid.clone();
             threads.push(thread::spawn(move || {
                 b.wait();
-                h.resolve_from_caller(&aid, ApprovalDecision::Allow, None, None)
+                h.resolve_from_caller(&aid, ApprovalDecision::Allow, None, Some(external_pid))
             }));
         }
         let mut oks = 0usize;
@@ -3349,6 +3393,323 @@ printf '{{"type":"agent_settled"}}\n'
             handle.take_queued_responses(),
             vec![json!({"type":"extension_ui_response","id":"req-1","confirmed":true})]
         );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ticket_482_fail_closed_ancestry_none_exited_setsid_and_cross_turn_collusion(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let dir = temp_test_dir("482_ancestry_hard")?;
+        let pid_a_file = dir.join("pi_a.pid");
+        let setsid_pid_file = dir.join("setsid.pid");
+        write_exec(
+            &dir.join("pi"),
+            &format!(
+                r#"#!/bin/sh
+IFS= read -r prompt_line
+case "$prompt_line" in
+  *turn-a*)
+    printf '%s\n' "$$" > "{pid_a}"
+    /usr/bin/python3 -c 'import os, time; os.setsid(); open("{setsid_pid}", "w").write(str(os.getpid())); time.sleep(10)' &
+    printf '{{"type":"extension_ui_request","id":"req-a","method":"confirm","title":"Turn A","message":"Wait"}}\n'
+    IFS= read -r _r
+    printf '{{"type":"message_end","message":{{"role":"assistant","content":[{{"type":"text","text":"a done"}}]}}}}\n'
+    printf '{{"type":"agent_settled"}}\n'
+    ;;
+  *)
+    printf '{{"type":"extension_ui_request","id":"req-b","method":"confirm","title":"Turn B","message":"Wait"}}\n'
+    IFS= read -r _r
+    printf '{{"type":"message_end","message":{{"role":"assistant","content":[{{"type":"text","text":"b done"}}]}}}}\n'
+    printf '{{"type":"agent_settled"}}\n'
+    ;;
+esac
+"#,
+                pid_a = pid_a_file.display(),
+                setsid_pid = setsid_pid_file.display()
+            ),
+        )?;
+        let mut helpers = Helpers {
+            search: Some(dir.as_os_str().to_owned()),
+            ..Helpers::default()
+        };
+        let sa = helpers.dispatch(json!({
+            "op": "start",
+            "turn": { "agent": "pi", "prompt": "turn-a", "cwd": dir, "timeout_ms": 10000 }
+        }))?;
+        let sb = helpers.dispatch(json!({
+            "op": "start",
+            "turn": { "agent": "pi", "prompt": "turn-b", "cwd": dir, "timeout_ms": 10000 }
+        }))?;
+        let id_a = sa.get("id").and_then(Value::as_u64).ok_or("id_a")?;
+        let id_b = sb.get("id").and_then(Value::as_u64).ok_or("id_b")?;
+        let aid_a = wait_for_pending_approval(&mut helpers, id_a, Duration::from_secs(3))?
+            .get("approval_id")
+            .and_then(Value::as_str)
+            .ok_or("aid_a")?
+            .to_owned();
+        let aid_b = wait_for_pending_approval(&mut helpers, id_b, Duration::from_secs(3))?
+            .get("approval_id")
+            .and_then(Value::as_str)
+            .ok_or("aid_b")?
+            .to_owned();
+
+        let wait_deadline = Instant::now() + Duration::from_secs(3);
+        while !setsid_pid_file.exists() || std::fs::metadata(&setsid_pid_file)?.len() == 0 {
+            if Instant::now() >= wait_deadline {
+                return Err("timed out waiting for setsid child pid".into());
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        let pid_a: i32 = std::fs::read_to_string(&pid_a_file)?.trim().parse()?;
+        let setsid_pid: i32 = std::fs::read_to_string(&setsid_pid_file)?.trim().parse()?;
+
+        // Spawn and reap a short-lived process to get a guaranteed-exited PID (ESRCH).
+        let mut short_child = Command::new("/usr/bin/true").spawn()?;
+        let exited_pid = i32::try_from(short_child.id())?;
+        let _ = short_child.wait()?;
+
+        // 1. Missing caller_pid (`None`) fails closed with PtyAncestryDenied.
+        let none_err = helpers
+            .dispatch_with_caller(
+                json!({"op":"approve","id":id_a,"approval_id":aid_a,"decision":"allow"}),
+                None,
+            )
+            .err()
+            .ok_or("expected PtyAncestryDenied for caller_pid=None")?;
+        assert_eq!(none_err.error_code(), owo_ctl::ErrorCode::PtyAncestryDenied);
+
+        // 2. Exited caller PID fails closed with PtyAncestryDenied.
+        let exited_err = helpers
+            .dispatch_with_caller(
+                json!({"op":"approve","id":id_a,"approval_id":aid_a,"decision":"allow"}),
+                Some(exited_pid),
+            )
+            .err()
+            .ok_or("expected PtyAncestryDenied for exited caller pid")?;
+        assert_eq!(
+            exited_err.error_code(),
+            owo_ctl::ErrorCode::PtyAncestryDenied
+        );
+
+        // 3. setsid() child of pi fails closed via parent-PID walk.
+        let setsid_err = helpers
+            .dispatch_with_caller(
+                json!({"op":"approve","id":id_a,"approval_id":aid_a,"decision":"allow"}),
+                Some(setsid_pid),
+            )
+            .err()
+            .ok_or("expected PtyAncestryDenied for setsid child")?;
+        assert_eq!(
+            setsid_err.error_code(),
+            owo_ctl::ErrorCode::PtyAncestryDenied
+        );
+
+        // 4. Cross-turn collusion: turn A's PID cannot approve turn B's approval_id.
+        let collusion_err = helpers
+            .dispatch_with_caller(
+                json!({"op":"approve","id":id_b,"approval_id":aid_b,"decision":"allow"}),
+                Some(pid_a),
+            )
+            .err()
+            .ok_or("expected PtyAncestryDenied for cross-turn collusion")?;
+        assert_eq!(
+            collusion_err.error_code(),
+            owo_ctl::ErrorCode::PtyAncestryDenied
+        );
+
+        // Clean up both turns via legitimate external caller.
+        helpers.dispatch(json!({"op":"approve","id":id_a,"approval_id":aid_a,"decision":"allow"}))?;
+        helpers.dispatch(json!({"op":"approve","id":id_b,"approval_id":aid_b,"decision":"allow"}))?;
+        let _ = wait_for_turn(&mut helpers, id_a, Duration::from_secs(5))?;
+        let _ = wait_for_turn(&mut helpers, id_b, Duration::from_secs(5))?;
+        // SAFETY: kill the background setsid sleep child so no test child lingers.
+        let _ = unsafe { libc::kill(setsid_pid, libc::SIGKILL) };
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ticket_482_deny_select_input_editor_invalid_combos_and_turn_deadline_cancel(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let dir = temp_test_dir("482_deny_matrix")?;
+        let resp_log = dir.join("deny.jsonl");
+        write_exec(
+            &dir.join("pi"),
+            &format!(
+                r#"#!/bin/sh
+IFS= read -r prompt_line
+case "$prompt_line" in
+  *turn-timeout*)
+    printf '{{"type":"extension_ui_request","id":"req-td","method":"confirm","title":"Hang","message":"Turn deadline"}}\n'
+    IFS= read -r r1
+    printf '%s\n' "$r1" >> "{log}"
+    /bin/sleep 5
+    ;;
+  *)
+    printf '{{"type":"extension_ui_request","id":"req-s","method":"select","title":"S","message":"M","options":["a","b"]}}\n'
+    IFS= read -r r1
+    printf '%s\n' "$r1" >> "{log}"
+    printf '{{"type":"extension_ui_request","id":"req-i","method":"input","title":"I","message":"M"}}\n'
+    IFS= read -r r2
+    printf '%s\n' "$r2" >> "{log}"
+    printf '{{"type":"extension_ui_request","id":"req-e","method":"editor","title":"E","message":"M"}}\n'
+    IFS= read -r r3
+    printf '%s\n' "$r3" >> "{log}"
+    printf '{{"type":"message_end","message":{{"role":"assistant","content":[{{"type":"text","text":"denied all three"}}]}}}}\n'
+    printf '{{"type":"agent_settled"}}\n'
+    ;;
+esac
+"#,
+                log = resp_log.display()
+            ),
+        )?;
+        let mut helpers = Helpers {
+            search: Some(dir.as_os_str().to_owned()),
+            ..Helpers::default()
+        };
+        let started = helpers.dispatch(json!({
+            "op": "start",
+            "turn": { "agent": "pi", "prompt": "deny matrix", "cwd": dir, "timeout_ms": 8000 }
+        }))?;
+        let id = started.get("id").and_then(Value::as_u64).ok_or("id")?;
+
+        // Select: invalid decision "allow" rejected without burning; "deny" writes cancelled:true.
+        let aid_s = wait_for_pending_approval(&mut helpers, id, Duration::from_secs(3))?
+            .get("approval_id")
+            .and_then(Value::as_str)
+            .ok_or("aid_s")?
+            .to_owned();
+        assert!(helpers
+            .dispatch(json!({"op":"approve","id":id,"approval_id":aid_s,"decision":"allow"}))
+            .is_err());
+        helpers.dispatch(json!({"op":"approve","id":id,"approval_id":aid_s,"decision":"deny"}))?;
+
+        // Input: invalid decision "allow" rejected; "deny" writes cancelled:true.
+        let aid_i = wait_for_pending_approval(&mut helpers, id, Duration::from_secs(3))?
+            .get("approval_id")
+            .and_then(Value::as_str)
+            .ok_or("aid_i")?
+            .to_owned();
+        assert!(helpers
+            .dispatch(json!({"op":"approve","id":id,"approval_id":aid_i,"decision":"allow"}))
+            .is_err());
+        helpers.dispatch(json!({"op":"approve","id":id,"approval_id":aid_i,"decision":"deny"}))?;
+
+        // Editor: "deny" writes cancelled:true.
+        let aid_e = wait_for_pending_approval(&mut helpers, id, Duration::from_secs(3))?
+            .get("approval_id")
+            .and_then(Value::as_str)
+            .ok_or("aid_e")?
+            .to_owned();
+        helpers.dispatch(json!({"op":"approve","id":id,"approval_id":aid_e,"decision":"deny"}))?;
+
+        let out = wait_for_turn(&mut helpers, id, Duration::from_secs(5))?;
+        assert_eq!(out.get("reply").and_then(Value::as_str), Some("denied all three"));
+
+        // Turn-level deadline expiry while approval is pending writes {"cancelled":true} fail-closed.
+        let started2 = helpers.dispatch(json!({
+            "op": "start",
+            "turn": { "agent": "pi", "prompt": "turn-timeout", "cwd": dir, "timeout_ms": 1000 }
+        }))?;
+        let id2 = started2.get("id").and_then(Value::as_u64).ok_or("id2")?;
+        let _ = wait_for_pending_approval(&mut helpers, id2, Duration::from_secs(3))?;
+        let out2 = wait_for_turn(&mut helpers, id2, Duration::from_secs(5))?;
+        assert!(out2
+            .get("error")
+            .and_then(Value::as_str)
+            .is_some_and(|e| e.contains("timed out")));
+
+        let lines: Vec<Value> = std::fs::read_to_string(&resp_log)?
+            .lines()
+            .map(serde_json::from_str)
+            .collect::<Result<_, _>>()?;
+        assert_eq!(
+            lines,
+            vec![
+                json!({"type":"extension_ui_response","id":"req-s","cancelled":true}),
+                json!({"type":"extension_ui_response","id":"req-i","cancelled":true}),
+                json!({"type":"extension_ui_response","id":"req-e","cancelled":true}),
+                json!({"type":"extension_ui_response","id":"req-td","cancelled":true}),
+            ]
+        );
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn ticket_482_four_max_size_approvals_fit_state_and_event_4kib_ceilings(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let mut helpers = Helpers::default();
+        let rev = Arc::clone(&helpers.approvals_revision);
+        let heavy_quote = "\"\\".repeat(1200);
+        for turn_id in 1..=4u64 {
+            let approval = TurnApprovalHandle::new(Arc::clone(&rev), None);
+            approval.register_request(
+                turn_id,
+                RawExtensionUiRequest {
+                    id: format!("req-max-{turn_id}"),
+                    method: ApprovalMethod::Editor,
+                    title: sanitize_approval_text(&heavy_quote, APPROVAL_MAX_TITLE_BYTES, false),
+                    message: sanitize_approval_text(&heavy_quote, APPROVAL_MAX_MESSAGE_BYTES, true),
+                    options: (0..APPROVAL_MAX_OPTIONS)
+                        .map(|i| {
+                            sanitize_approval_text(
+                                &format!("opt-{i}-{}", "\"\\".repeat(120)),
+                                APPROVAL_MAX_OPTION_BYTES,
+                                false,
+                            )
+                        })
+                        .collect(),
+                    placeholder: Some(sanitize_approval_text(
+                        &heavy_quote,
+                        APPROVAL_MAX_PLACEHOLDER_BYTES,
+                        false,
+                    )),
+                    prefill: Some(sanitize_approval_text(
+                        &"\"\\".repeat(2048),
+                        APPROVAL_MAX_PREFILL_BYTES,
+                        true,
+                    )),
+                    timeout_ms: Some(30_000),
+                },
+                Instant::now() + Duration::from_secs(30),
+            );
+            helpers.jobs.push_back(Job {
+                id: turn_id,
+                agent: Kind::Pi,
+                cancel: Arc::new(AtomicBool::new(false)),
+                approval,
+                worker: None,
+                outcome: None,
+            });
+        }
+
+        let updates = helpers
+            .take_approval_updates()
+            .ok_or("expected approval updates")?;
+        assert_eq!(updates.events.len(), 4);
+        for ev_payload in updates.events {
+            let ev_params = owo_ctl::EventEmitParams {
+                topic: "ptyd.helper.approval_required".to_owned(),
+                source_service: "ptyd".to_owned(),
+                payload: ev_payload,
+                hub_epoch: None,
+                seq: None,
+                origin_host: None,
+                hop_count: None,
+            };
+            ev_params.validate()?;
+        }
+        let state_params = owo_ctl::StatePublishParams {
+            service_id: "ptyd".to_owned(),
+            key: "helper.approvals".to_owned(),
+            summary_state: Some(updates.summary_state),
+            payload: updates.state_payload,
+            host_id: None,
+        };
+        state_params.validate()?;
         Ok(())
     }
 }

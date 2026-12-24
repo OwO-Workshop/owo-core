@@ -1018,25 +1018,6 @@ pub fn build_ability_manifest() -> AbilityManifest {
         extra: Map::new(),
     };
 
-    let preset_schema = {
-        let mut s = schema(&["op"], &[("op", "string"), ("id", "string")]);
-        if let Some(props) = s.get_mut("properties").and_then(Value::as_object_mut) {
-            props.insert(
-                "preset".into(),
-                json!({
-                    "type": "object",
-                    "properties": {
-                        "icon": {
-                            "type": "string",
-                            "enum": owo_ctl::session_presets::PRESET_ICON_SLUGS
-                        }
-                    }
-                }),
-            );
-        }
-        s
-    };
-
     AbilityManifest {
         commands: vec![
             cmd(
@@ -1053,7 +1034,7 @@ pub fn build_ability_manifest() -> AbilityManifest {
                 RiskTier::Write,
                 Reversibility::Reversible,
                 false,
-                preset_schema,
+                schema(&["op"], &[("op", "string"), ("id", "string"), ("preset", "object")]),
             ),
             cmd(
                 "session_create",
@@ -1069,9 +1050,14 @@ pub fn build_ability_manifest() -> AbilityManifest {
                         ("preset_id", "string"),
                         ("folder_id", "string"),
                         ("host_id", "string"),
+                        ("transport", "string"),
                         ("program", "string"),
                         ("args", "array"),
                         ("cwd", "string"),
+                        ("cols", "integer"),
+                        ("rows", "integer"),
+                        ("provider", "string"),
+                        ("auth_profile", "string"),
                         ("agent_kind", "string"),
                         ("auth_bindings", "array"),
                         ("spawn_pty", "boolean"),
@@ -1160,6 +1146,8 @@ pub fn build_ability_manifest() -> AbilityManifest {
                         ("session_id", "string"),
                         ("cols", "integer"),
                         ("rows", "integer"),
+                        ("xpixel", "integer"),
+                        ("ypixel", "integer"),
                     ],
                 ),
             ),
@@ -6235,6 +6223,75 @@ mod set_cwd_tests {
         let _ = svc.close_session("sess-450")?;
         drop(svc);
         let _ = fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[test]
+    fn ticket_482_manifest_retains_session_and_helper_schema_under_8192_bytes(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let abilities = build_ability_manifest();
+        abilities.validate()?;
+        let find_props = |name: &str| -> Result<Map<String, Value>, Box<dyn std::error::Error>> {
+            let cmd = abilities
+                .commands
+                .iter()
+                .find(|c| c.name == name)
+                .ok_or_else(|| format!("missing manifest command {name}"))?;
+            Ok(cmd
+                .input_schema
+                .get("properties")
+                .and_then(Value::as_object)
+                .cloned()
+                .ok_or_else(|| format!("missing properties on {name}"))?)
+        };
+        let create_props = find_props("ptyd.session_create")?;
+        for k in [
+            "transport",
+            "cols",
+            "rows",
+            "provider",
+            "auth_profile",
+            "cwd",
+            "args",
+            "spawn_pty",
+        ] {
+            assert!(create_props.contains_key(k), "session_create missing {k}");
+        }
+        let resize_props = find_props("ptyd.session_resize")?;
+        for k in ["session_id", "cols", "rows", "xpixel", "ypixel"] {
+            assert!(resize_props.contains_key(k), "session_resize missing {k}");
+        }
+        let helper_props = find_props("ptyd.helper")?;
+        for k in ["op", "id", "turn", "approval_id", "decision", "value"] {
+            assert!(helper_props.contains_key(k), "helper missing {k}");
+        }
+        assert!(abilities
+            .events
+            .iter()
+            .any(|e| e.topic == "ptyd.helper.approval_required"));
+
+        let reg = RegisterParams {
+            service_id: SERVICE_ID.to_owned(),
+            version: env!("CARGO_PKG_VERSION").to_owned(),
+            pid: std::process::id(),
+            host_id: None,
+            capabilities: vec!["state".to_owned(), "streams".to_owned()],
+            abilities,
+            extra: Map::new(),
+        };
+        let Value::Object(reg_map) = serde_json::to_value(&reg)? else {
+            return Err("register params not object".into());
+        };
+        let env = Envelope::Req {
+            id: 2,
+            method: "service.register".to_owned(),
+            params: reg_map,
+        };
+        let wire_len = serde_json::to_vec(&env)?.len() + 4;
+        assert!(
+            wire_len < 8_192,
+            "service.register frame ({wire_len} B) must stay strictly < 8,192 B"
+        );
         Ok(())
     }
 }

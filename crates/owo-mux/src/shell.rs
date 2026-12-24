@@ -585,13 +585,17 @@ pub enum HelperBrainSelection {
 impl HelperBrainSelection {
     #[must_use]
     pub fn parse(raw: &str) -> Option<Self> {
+        if let Some(kind) = owo_ctl::helper::HelperAgentKind::parse_preference(raw) {
+            return Some(match kind {
+                owo_ctl::helper::HelperAgentKind::Buddy => Self::Buddy,
+                owo_ctl::helper::HelperAgentKind::Agy => Self::Agy,
+                owo_ctl::helper::HelperAgentKind::Claude => Self::Claude,
+                owo_ctl::helper::HelperAgentKind::Codex => Self::Codex,
+                owo_ctl::helper::HelperAgentKind::Pi => Self::Pi,
+            });
+        }
         match raw.trim().to_ascii_lowercase().as_str() {
             "auto" => Some(Self::Auto),
-            "buddy" | "local" | "local_llm" => Some(Self::Buddy),
-            "agy" | "gemini" => Some(Self::Agy),
-            "claude" => Some(Self::Claude),
-            "codex" => Some(Self::Codex),
-            "pi" => Some(Self::Pi),
             "off" | "none" | "disabled" => Some(Self::Off),
             _ => None,
         }
@@ -624,7 +628,8 @@ impl HelperBrainSelection {
 }
 
 /// Interactive Pillar 5 Micro-Approval Card method surfaced by `owo-ptyd` (`pi --mode rpc`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum HelperApprovalMethod {
     Confirm,
     Select,
@@ -665,16 +670,22 @@ impl HelperApprovalDecision {
 }
 
 /// Sanitized inline Pillar 5 Micro-Approval Card rendered inside the Master OwO Helper modal.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
 pub struct HelperPendingApproval {
     pub turn_id: u64,
     pub approval_id: String,
     pub method: HelperApprovalMethod,
+    #[serde(default)]
     pub title: String,
+    #[serde(default)]
     pub message: String,
+    #[serde(default)]
     pub options: Vec<String>,
+    #[serde(default)]
     pub placeholder: Option<String>,
+    #[serde(default)]
     pub prefill: Option<String>,
+    #[serde(default)]
     pub expires_unix_ms: Option<u64>,
 }
 
@@ -687,58 +698,21 @@ pub struct HelperApprovalAction {
     pub value: Option<String>,
 }
 
-/// Strips ANSI escapes, C0/C1 controls, and Unicode bidi overrides/isolates from untrusted
-/// approval text before rendering inside OwO Mux (defense-in-depth alongside `owo-ptyd`).
+/// Strips ANSI escapes (7-bit + 8-bit C1 via `owo_ctl::strip_ansi`), C0/C1 controls, and Unicode
+/// bidi overrides/isolates from untrusted approval text before rendering inside OwO Mux.
 #[must_use]
 pub fn sanitize_helper_approval_text(raw: &str, max_bytes: usize, allow_newlines: bool) -> String {
-    let mut out = String::with_capacity(raw.len().min(max_bytes));
-    let mut chars = raw.chars().peekable();
+    let stripped = owo_ctl::strip_ansi(raw);
+    let mut out = String::with_capacity(stripped.len().min(max_bytes));
+    let mut chars = stripped.chars().peekable();
     while let Some(ch) = chars.next() {
-        if ch == '\x1b' {
-            match chars.peek().copied() {
-                Some('[') => {
-                    let _ = chars.next();
-                    for c in chars.by_ref() {
-                        if ('@'..='~').contains(&c) {
-                            break;
-                        }
-                    }
-                }
-                Some(']') => {
-                    let _ = chars.next();
-                    while let Some(c) = chars.next() {
-                        if c == '\x07' {
-                            break;
-                        }
-                        if c == '\x1b' && chars.peek() == Some(&'\\') {
-                            let _ = chars.next();
-                            break;
-                        }
-                    }
-                }
-                Some('P' | 'X' | '^' | '_') => {
-                    let _ = chars.next();
-                    while let Some(c) = chars.next() {
-                        if c == '\x1b' && chars.peek() == Some(&'\\') {
-                            let _ = chars.next();
-                            break;
-                        }
-                    }
-                }
-                Some(_) => {
-                    let _ = chars.next();
-                }
-                None => {}
-            }
-            continue;
-        }
         if matches!(
             ch,
             '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
         ) {
             continue;
         }
-        if ch == '\r' || ch == '\n' {
+        if ch == '\r' || ch == '\n' || ch == '\u{2028}' || ch == '\u{2029}' {
             if ch == '\r' && chars.peek() == Some(&'\n') {
                 let _ = chars.next();
             }
@@ -3128,7 +3102,7 @@ impl BoringShell {
                 .map(str::to_owned);
         }
         if self.is_helper_modal_open() {
-            return self.helper_editor.selected_text().map(str::to_owned);
+            return self.active_helper_editor().selected_text().map(str::to_owned);
         }
         self.terminal_copy_selection()
     }
@@ -4185,6 +4159,12 @@ impl BoringShell {
         std::mem::take(&mut self.pending_helper_approval_actions)
     }
 
+    /// Unlocks in-flight approval submission state on hub reconnect/resync so open cards remain
+    /// interactive if an in-flight `ptyd.helper { op: "approve" }` was dropped mid-reconnect.
+    pub fn clear_helper_approval_submitting(&mut self) {
+        self.helper_approval_submitting_id = None;
+    }
+
     /// Applies the `ptyd.helper { op: "approve" }` RPC outcome to the inline Micro-Approval Card.
     pub fn apply_helper_approval_result(
         &mut self,
@@ -4217,7 +4197,10 @@ impl BoringShell {
                     .is_some_and(|a| a.approval_id == approval_id)
                     && (clean.contains("CONFLICT")
                         || clean.contains("expired")
-                        || clean.contains("already resolved"))
+                        || clean.contains("already resolved")
+                        || clean.contains("not found")
+                        || clean.contains("Unknown helper turn")
+                        || clean.contains("no pending approval"))
                 {
                     self.helper_pending_approval = None;
                     self.helper_approval_input.clear();
@@ -4240,16 +4223,32 @@ impl BoringShell {
         })
     }
 
+    fn active_helper_editor(&self) -> &TextEditor {
+        if self.helper_approval_uses_text_input() {
+            &self.helper_approval_input
+        } else {
+            &self.helper_editor
+        }
+    }
+
+    fn active_helper_editor_mut(&mut self) -> &mut TextEditor {
+        if self.helper_approval_uses_text_input() {
+            &mut self.helper_approval_input
+        } else {
+            &mut self.helper_editor
+        }
+    }
+
     fn queue_helper_approval_decision(
         &mut self,
         decision: HelperApprovalDecision,
         value: Option<String>,
-    ) -> bool {
+    ) {
         let Some(ref pending) = self.helper_pending_approval else {
-            return false;
+            return;
         };
         if self.helper_approval_submitting_id.as_deref() == Some(pending.approval_id.as_str()) {
-            return false;
+            return;
         }
         self.helper_approval_submitting_id = Some(pending.approval_id.clone());
         self.pending_helper_approval_actions.push(HelperApprovalAction {
@@ -4259,39 +4258,38 @@ impl BoringShell {
             value,
         });
         self.anim_dirty = true;
-        true
     }
 
-    fn submit_helper_approval_primary(&mut self) -> bool {
+    fn submit_helper_approval_primary(&mut self) {
         let Some(pending) = self.helper_pending_approval.clone() else {
-            return false;
+            return;
         };
         match pending.method {
             HelperApprovalMethod::Confirm => {
-                self.queue_helper_approval_decision(HelperApprovalDecision::Allow, None)
+                self.queue_helper_approval_decision(HelperApprovalDecision::Allow, None);
             }
             HelperApprovalMethod::Select => {
-                if let Some(opt) = pending
-                    .options
-                    .get(self.helper_approval_selected_idx.min(pending.options.len().saturating_sub(1)))
-                {
+                if let Some(opt) = pending.options.get(
+                    self.helper_approval_selected_idx
+                        .min(pending.options.len().saturating_sub(1)),
+                ) {
                     self.queue_helper_approval_decision(
                         HelperApprovalDecision::Value,
                         Some(opt.clone()),
-                    )
+                    );
                 } else {
-                    self.queue_helper_approval_decision(HelperApprovalDecision::Deny, None)
+                    self.queue_helper_approval_decision(HelperApprovalDecision::Deny, None);
                 }
             }
             HelperApprovalMethod::Input | HelperApprovalMethod::Editor => {
                 let text = self.helper_approval_input.text().to_owned();
-                self.queue_helper_approval_decision(HelperApprovalDecision::Value, Some(text))
+                self.queue_helper_approval_decision(HelperApprovalDecision::Value, Some(text));
             }
         }
     }
 
-    fn submit_helper_approval_deny(&mut self) -> bool {
-        self.queue_helper_approval_decision(HelperApprovalDecision::Deny, None)
+    fn submit_helper_approval_deny(&mut self) {
+        self.queue_helper_approval_decision(HelperApprovalDecision::Deny, None);
     }
 
     /// Applies an async `owo-buddyd` `buddy.ask` response, updating reply transcript, buddy pose,
@@ -10833,7 +10831,7 @@ impl BoringShell {
             let card_x = mx + 10.0;
             let card_w = modal_w - 20.0;
             let card_y = (input_wrap_y - approval_card_h + 4.0).max(cursor_y + 4.0);
-            let card_h = (approval_card_h - 8.0).max(72.0);
+            let card_h = (input_wrap_y - 4.0 - card_y).clamp(72.0, approval_card_h - 8.0);
             let card_quad = SceneQuad::new(
                 "helper_approval_card",
                 "overlay",
@@ -10885,12 +10883,17 @@ impl BoringShell {
             } else {
                 card.message.clone()
             };
+            let msg_h = if card.method == HelperApprovalMethod::Select {
+                20.0
+            } else {
+                26.0
+            };
             scene.push_text(SceneText {
                 id: "helper_approval_message".into(),
                 x: card_x + 10.0,
                 y: card_y + 25.0,
                 width: (card_w - 20.0).max(60.0),
-                height: 30.0,
+                height: msg_h,
                 text: msg_display,
                 font_size: 9.5,
                 bold: false,
@@ -10899,69 +10902,36 @@ impl BoringShell {
                 z_layer: Z_MODAL + 2,
             });
 
-            let btn_y = card_y + card_h - 30.0;
+            let btn_y = card_y + card_h - 28.0;
             match card.method {
-                HelperApprovalMethod::Confirm => {
-                    let allow_q = SceneQuad::new(
-                        "helper_approval_allow",
-                        "modal_action",
-                        card_x + 10.0,
-                        btn_y,
-                        116.0,
-                        22.0,
-                        t.accent,
-                    )
-                    .with_border(t.accent, 1.0)
-                    .with_z_layer(Z_MODAL + 2);
-                    hit_rects.push(allow_q.to_layout_rect());
-                    scene.push_quad(allow_q);
-                    scene.push_text(SceneText {
-                        id: "helper_approval_allow_txt".into(),
-                        x: card_x + 10.0,
-                        y: btn_y + 3.0,
-                        width: 116.0,
-                        height: 16.0,
-                        text: "Allow [Enter]".into(),
-                        font_size: 9.0,
-                        bold: true,
-                        color: contrast_on_accent(theme),
-                        align: TextAlign::Center,
-                        z_layer: Z_MODAL + 2,
-                    });
-
-                    let deny_q = SceneQuad::new(
-                        "helper_approval_deny",
-                        "modal_action",
-                        card_x + 134.0,
-                        btn_y,
-                        98.0,
-                        22.0,
-                        ColorRgba::rgba(0, 0, 0, 88),
-                    )
-                    .with_border(t.err, 1.0)
-                    .with_z_layer(Z_MODAL + 2);
-                    hit_rects.push(deny_q.to_layout_rect());
-                    scene.push_quad(deny_q);
-                    scene.push_text(SceneText {
-                        id: "helper_approval_deny_txt".into(),
-                        x: card_x + 134.0,
-                        y: btn_y + 3.0,
-                        width: 98.0,
-                        height: 16.0,
-                        text: "Deny [Esc]".into(),
-                        font_size: 9.0,
-                        bold: true,
-                        color: t.err,
-                        align: TextAlign::Center,
-                        z_layer: Z_MODAL + 2,
-                    });
-                }
+                HelperApprovalMethod::Confirm => {}
                 HelperApprovalMethod::Select => {
-                    let mut opt_y = card_y + 52.0;
-                    for (idx, opt) in card.options.iter().take(4).enumerate() {
-                        let is_sel = idx == self.helper_approval_selected_idx;
+                    const VISIBLE_OPTS: usize = 4;
+                    let total = card.options.len();
+                    let sel = self
+                        .helper_approval_selected_idx
+                        .min(total.saturating_sub(1));
+                    let win_start = if total <= VISIBLE_OPTS {
+                        0
+                    } else {
+                        sel.saturating_sub(VISIBLE_OPTS - 1)
+                            .min(total.saturating_sub(VISIBLE_OPTS))
+                    };
+                    let mut opt_y = card_y + 48.0;
+                    for (offset, opt) in card
+                        .options
+                        .iter()
+                        .skip(win_start)
+                        .take(VISIBLE_OPTS)
+                        .enumerate()
+                    {
+                        if opt_y + 20.0 > btn_y - 4.0 {
+                            break;
+                        }
+                        let abs_idx = win_start + offset;
+                        let is_sel = abs_idx == sel;
                         let opt_q = SceneQuad::new(
-                            format!("helper_approval_opt_{idx}"),
+                            format!("helper_approval_opt_{abs_idx}"),
                             "modal_action",
                             card_x + 10.0,
                             opt_y,
@@ -10978,7 +10948,7 @@ impl BoringShell {
                         hit_rects.push(opt_q.to_layout_rect());
                         scene.push_quad(opt_q);
                         scene.push_text(SceneText {
-                            id: format!("helper_approval_opt_{idx}_txt"),
+                            id: format!("helper_approval_opt_{abs_idx}_txt"),
                             x: card_x + 16.0,
                             y: opt_y + 2.0,
                             width: (card_w - 32.0).max(60.0),
@@ -10996,66 +10966,11 @@ impl BoringShell {
                         });
                         opt_y += 24.0;
                     }
-                    let allow_q = SceneQuad::new(
-                        "helper_approval_allow",
-                        "modal_action",
-                        card_x + 10.0,
-                        btn_y,
-                        116.0,
-                        22.0,
-                        t.accent,
-                    )
-                    .with_border(t.accent, 1.0)
-                    .with_z_layer(Z_MODAL + 2);
-                    hit_rects.push(allow_q.to_layout_rect());
-                    scene.push_quad(allow_q);
-                    scene.push_text(SceneText {
-                        id: "helper_approval_allow_txt".into(),
-                        x: card_x + 10.0,
-                        y: btn_y + 3.0,
-                        width: 116.0,
-                        height: 16.0,
-                        text: "Select [Enter]".into(),
-                        font_size: 9.0,
-                        bold: true,
-                        color: contrast_on_accent(theme),
-                        align: TextAlign::Center,
-                        z_layer: Z_MODAL + 2,
-                    });
-                    let deny_q = SceneQuad::new(
-                        "helper_approval_deny",
-                        "modal_action",
-                        card_x + 134.0,
-                        btn_y,
-                        98.0,
-                        22.0,
-                        ColorRgba::rgba(0, 0, 0, 88),
-                    )
-                    .with_border(t.err, 1.0)
-                    .with_z_layer(Z_MODAL + 2);
-                    hit_rects.push(deny_q.to_layout_rect());
-                    scene.push_quad(deny_q);
-                    scene.push_text(SceneText {
-                        id: "helper_approval_deny_txt".into(),
-                        x: card_x + 134.0,
-                        y: btn_y + 3.0,
-                        width: 98.0,
-                        height: 16.0,
-                        text: "Deny [Esc]".into(),
-                        font_size: 9.0,
-                        bold: true,
-                        color: t.err,
-                        align: TextAlign::Center,
-                        z_layer: Z_MODAL + 2,
-                    });
                 }
                 HelperApprovalMethod::Input | HelperApprovalMethod::Editor => {
-                    let in_rect = Rect::new(
-                        card_x + 10.0,
-                        card_y + 56.0,
-                        (card_w - 20.0).max(80.0),
-                        34.0,
-                    );
+                    let in_y = card_y + 54.0;
+                    let in_h = (btn_y - 6.0 - in_y).clamp(24.0, 36.0);
+                    let in_rect = Rect::new(card_x + 10.0, in_y, (card_w - 20.0).max(80.0), in_h);
                     let in_q = SceneQuad::new(
                         "helper_approval_input",
                         "input",
@@ -11080,9 +10995,9 @@ impl BoringShell {
                             placeholder: ph,
                             rect: Rect::new(
                                 in_rect.x + 6.0,
-                                in_rect.y + 6.0,
+                                in_rect.y + 4.0,
                                 (in_rect.width - 12.0).max(40.0),
-                                (in_rect.height - 12.0).max(16.0),
+                                (in_rect.height - 8.0).max(16.0),
                             ),
                             font_size: 10.0,
                             line_height: 14.0,
@@ -11094,60 +11009,78 @@ impl BoringShell {
                         theme,
                         scene,
                     );
-                    let submit_q = SceneQuad::new(
-                        "helper_approval_submit",
-                        "modal_action",
-                        card_x + 10.0,
-                        btn_y,
-                        116.0,
-                        22.0,
-                        t.accent,
-                    )
-                    .with_border(t.accent, 1.0)
-                    .with_z_layer(Z_MODAL + 2);
-                    hit_rects.push(submit_q.to_layout_rect());
-                    scene.push_quad(submit_q);
-                    scene.push_text(SceneText {
-                        id: "helper_approval_submit_txt".into(),
-                        x: card_x + 10.0,
-                        y: btn_y + 3.0,
-                        width: 116.0,
-                        height: 16.0,
-                        text: "Submit [Enter]".into(),
-                        font_size: 9.0,
-                        bold: true,
-                        color: contrast_on_accent(theme),
-                        align: TextAlign::Center,
-                        z_layer: Z_MODAL + 2,
-                    });
-                    let deny_q = SceneQuad::new(
-                        "helper_approval_deny",
-                        "modal_action",
-                        card_x + 134.0,
-                        btn_y,
-                        98.0,
-                        22.0,
-                        ColorRgba::rgba(0, 0, 0, 88),
-                    )
-                    .with_border(t.err, 1.0)
-                    .with_z_layer(Z_MODAL + 2);
-                    hit_rects.push(deny_q.to_layout_rect());
-                    scene.push_quad(deny_q);
-                    scene.push_text(SceneText {
-                        id: "helper_approval_deny_txt".into(),
-                        x: card_x + 134.0,
-                        y: btn_y + 3.0,
-                        width: 98.0,
-                        height: 16.0,
-                        text: "Deny [Esc]".into(),
-                        font_size: 9.0,
-                        bold: true,
-                        color: t.err,
-                        align: TextAlign::Center,
-                        z_layer: Z_MODAL + 2,
-                    });
                 }
             }
+
+            let (primary_id, primary_txt_id, primary_label) = match card.method {
+                HelperApprovalMethod::Confirm => (
+                    "helper_approval_allow",
+                    "helper_approval_allow_txt",
+                    "Allow [Enter]",
+                ),
+                HelperApprovalMethod::Select => (
+                    "helper_approval_allow",
+                    "helper_approval_allow_txt",
+                    "Select [Enter]",
+                ),
+                HelperApprovalMethod::Input | HelperApprovalMethod::Editor => (
+                    "helper_approval_submit",
+                    "helper_approval_submit_txt",
+                    "Submit [Enter]",
+                ),
+            };
+            let primary_q = SceneQuad::new(
+                primary_id,
+                "modal_action",
+                card_x + 10.0,
+                btn_y,
+                116.0,
+                22.0,
+                t.accent,
+            )
+            .with_border(t.accent, 1.0)
+            .with_z_layer(Z_MODAL + 2);
+            hit_rects.push(primary_q.to_layout_rect());
+            scene.push_quad(primary_q);
+            scene.push_text(SceneText {
+                id: primary_txt_id.into(),
+                x: card_x + 10.0,
+                y: btn_y + 3.0,
+                width: 116.0,
+                height: 16.0,
+                text: primary_label.into(),
+                font_size: 9.0,
+                bold: true,
+                color: contrast_on_accent(theme),
+                align: TextAlign::Center,
+                z_layer: Z_MODAL + 2,
+            });
+            let deny_q = SceneQuad::new(
+                "helper_approval_deny",
+                "modal_action",
+                card_x + 134.0,
+                btn_y,
+                98.0,
+                22.0,
+                ColorRgba::rgba(0, 0, 0, 88),
+            )
+            .with_border(t.err, 1.0)
+            .with_z_layer(Z_MODAL + 2);
+            hit_rects.push(deny_q.to_layout_rect());
+            scene.push_quad(deny_q);
+            scene.push_text(SceneText {
+                id: "helper_approval_deny_txt".into(),
+                x: card_x + 134.0,
+                y: btn_y + 3.0,
+                width: 98.0,
+                height: 16.0,
+                text: "Deny [Esc]".into(),
+                font_size: 9.0,
+                bold: true,
+                color: t.err,
+                align: TextAlign::Center,
+                z_layer: Z_MODAL + 2,
+            });
         }
 
         // Interactive helper command composer (unified TextEditor)
@@ -16347,7 +16280,7 @@ impl BoringShell {
                     return "chord:cmd+backspace->session_picker_delete_line_start".to_owned();
                 }
                 "a" if self.is_helper_modal_open() => {
-                    self.helper_editor.select_all();
+                    self.active_helper_editor_mut().select_all();
                     return "chord:cmd+a->helper_select_all".to_owned();
                 }
                 "a" if has_shift && self.terminal_viewport_focused() => {
@@ -16370,12 +16303,12 @@ impl BoringShell {
                     return "chord:cmd+c->helper_copy".to_owned();
                 }
                 "x" if self.is_helper_modal_open() => {
-                    let _ = self.helper_editor.cut_selection();
+                    let _ = self.active_helper_editor_mut().cut_selection();
                     return "chord:cmd+x->helper_cut".to_owned();
                 }
                 "backspace" if self.is_helper_modal_open() => {
                     let max_cols = self.helper_input_geometry(self.last_viewport).3;
-                    self.helper_editor.delete_to_line_start(max_cols);
+                    self.active_helper_editor_mut().delete_to_line_start(max_cols);
                     return "chord:cmd+backspace->helper_delete_line_start".to_owned();
                 }
                 "backspace" if self.terminal_pty_input_active() => {
@@ -16415,14 +16348,19 @@ impl BoringShell {
                         self.session_picker_name_editor.move_doc_end(has_shift);
                         return "chord:cmd+right->session_picker_line_end".to_owned();
                     }
-                    if self.is_helper_modal_open() && !self.helper_editor.is_empty() {
+                    if self.is_helper_modal_open() && !self.active_helper_editor().is_empty() {
                         let max_cols = self.helper_input_geometry(self.last_viewport).3;
+                        let tag = if self.helper_approval_uses_text_input() {
+                            "helper_approval"
+                        } else {
+                            "helper"
+                        };
                         if let Some(action) = apply_shared_editor_cmd_arrow(
-                            &mut self.helper_editor,
+                            self.active_helper_editor_mut(),
                             dir,
                             has_shift,
                             max_cols,
-                            "helper",
+                            tag,
                         ) {
                             self.helper_focused_chip = None;
                             return action;
@@ -16547,7 +16485,7 @@ impl BoringShell {
                         return "key_tap:escape->cancel_rename".to_owned();
                     }
                     if self.is_helper_modal_open() && self.helper_pending_approval.is_some() {
-                        let _ = self.submit_helper_approval_deny();
+                        self.submit_helper_approval_deny();
                         return "key_tap:escape->helper_approval_deny".to_owned();
                     }
                     if self.is_helper_modal_open() && self.helper_editor.clear_selection() {
@@ -16802,8 +16740,14 @@ impl BoringShell {
                     }
                     if self.is_helper_modal_open() {
                         let max_cols = self.helper_input_geometry(self.last_viewport).3;
-                        self.helper_editor.move_line_start(max_cols, has_shift);
-                        return "key_tap:home->helper_input".to_owned();
+                        let tag = if self.helper_approval_uses_text_input() {
+                            "key_tap:home->helper_approval_input"
+                        } else {
+                            "key_tap:home->helper_input"
+                        };
+                        self.active_helper_editor_mut()
+                            .move_line_start(max_cols, has_shift);
+                        return tag.to_owned();
                     }
                     if self.terminal_pty_input_active() {
                         self.terminal.scroll_to_bottom();
@@ -16833,8 +16777,14 @@ impl BoringShell {
                     }
                     if self.is_helper_modal_open() {
                         let max_cols = self.helper_input_geometry(self.last_viewport).3;
-                        self.helper_editor.move_line_end(max_cols, has_shift);
-                        return "key_tap:end->helper_input".to_owned();
+                        let tag = if self.helper_approval_uses_text_input() {
+                            "key_tap:end->helper_approval_input"
+                        } else {
+                            "key_tap:end->helper_input"
+                        };
+                        self.active_helper_editor_mut()
+                            .move_line_end(max_cols, has_shift);
+                        return tag.to_owned();
                     }
                     if self.terminal_pty_input_active() {
                         self.terminal.scroll_to_bottom();
@@ -16938,17 +16888,34 @@ impl BoringShell {
                             "session_picker_name",
                         );
                     }
-                    if self.is_helper_modal_open() && !self.helper_editor.is_empty() {
-                        let max_cols = self.helper_input_geometry(self.last_viewport).3;
-                        self.helper_focused_chip = None;
-                        return apply_shared_editor_plain_arrow(
-                            &mut self.helper_editor,
-                            dir,
-                            has_shift,
-                            has_alt,
-                            max_cols,
-                            "helper_input",
-                        );
+                    if self.is_helper_modal_open() {
+                        let is_select_nav = self
+                            .helper_pending_approval
+                            .as_ref()
+                            .is_some_and(|c| {
+                                c.method == HelperApprovalMethod::Select && !c.options.is_empty()
+                            })
+                            && matches!(dir, "up" | "down");
+                        if !is_select_nav
+                            && (self.helper_approval_uses_text_input()
+                                || !self.helper_editor.is_empty())
+                        {
+                            let max_cols = self.helper_input_geometry(self.last_viewport).3;
+                            self.helper_focused_chip = None;
+                            let tag = if self.helper_approval_uses_text_input() {
+                                "helper_approval_input"
+                            } else {
+                                "helper_input"
+                            };
+                            return apply_shared_editor_plain_arrow(
+                                self.active_helper_editor_mut(),
+                                dir,
+                                has_shift,
+                                has_alt,
+                                max_cols,
+                                tag,
+                            );
+                        }
                     }
                     let is_dbl = self.record_arrow_double_tap(dir, false, now_ms);
                     if let Some(action) = self.handle_menu_arrow(dir, false, is_dbl, now_ms) {
@@ -17650,7 +17617,7 @@ impl BoringShell {
                     self.helper_approval_input.insert_char('\n');
                     return Some("key_tap:shift+enter->helper_approval_newline".to_owned());
                 }
-                let _ = self.submit_helper_approval_primary();
+                self.submit_helper_approval_primary();
                 return Some("key_tap:enter->helper_approval_submit".to_owned());
             }
             if has_cmd || has_shift {
@@ -18228,11 +18195,11 @@ impl BoringShell {
                 format!("click:helper_brain->{next}")
             }
             "helper_approval_allow" | "helper_approval_submit" => {
-                let _ = self.submit_helper_approval_primary();
+                self.submit_helper_approval_primary();
                 "click:helper_approval->submit".to_owned()
             }
             "helper_approval_deny" => {
-                let _ = self.submit_helper_approval_deny();
+                self.submit_helper_approval_deny();
                 "click:helper_approval->deny".to_owned()
             }
             "helper_approval_input" => {
@@ -18688,7 +18655,7 @@ impl BoringShell {
                         .cloned()
                     {
                         self.helper_approval_selected_idx = idx;
-                        let _ = self.queue_helper_approval_decision(
+                        self.queue_helper_approval_decision(
                             HelperApprovalDecision::Value,
                             Some(opt),
                         );

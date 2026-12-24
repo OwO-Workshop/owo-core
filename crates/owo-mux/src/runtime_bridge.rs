@@ -82,8 +82,8 @@ use crate::session_presets::{parse_presets_json, CustomSessionPreset};
 use crate::shell::{
     explicit_status_to_session_status, load_buddy_sprite_sheet, sanitize_mux_event_summary,
     AuthShellAction, BoringShell, BuddyAskPayload, BuddyShellAction, ConfigUndoAction,
-    HelperAgentRequest, HelperAgentResponse, HelperApprovalMethod, HelperBrainSelection,
-    HelperPendingApproval, LivePluginSlot,
+    HelperAgentRequest, HelperAgentResponse, HelperBrainSelection, HelperPendingApproval,
+    LivePluginSlot,
     LiveRemoteHostSlot, MuxBuddyEvent, MuxSlotId, PersistedMuxWorkspace, PtyShellAction,
     RefreshRequest, SessionVtTelemetry, ShellInjectOutcome, SpeakShellAction, WindowSurfaceSeam,
     BUDDY_SHEET_COLS, BUDDY_SHEET_ROWS, MUX_OUTPUT_REACTION_COOLDOWN_MS,
@@ -573,57 +573,9 @@ const INITIAL_REPLAY_MAX_BYTES: usize = 4 * 1024 * 1024;
 const RECONNECTING_TO_OWO_MSG: &str = "Reconnecting to OwO…";
 
 fn parse_helper_pending_approval(val: &Value) -> Option<HelperPendingApproval> {
-    let obj = val.as_object()?;
-    let turn_id = obj.get("turn_id").and_then(Value::as_u64)?;
-    let approval_id = obj
-        .get("approval_id")
-        .and_then(Value::as_str)
-        .filter(|s| owo_ctl::is_valid_approval_id(s))?
-        .to_owned();
-    let method = obj
-        .get("method")
-        .and_then(Value::as_str)
-        .and_then(HelperApprovalMethod::parse)?;
-    let title = obj
-        .get("title")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_owned();
-    let message = obj
-        .get("message")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_owned();
-    let options = obj
-        .get("options")
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(Value::as_str)
-                .map(str::to_owned)
-                .collect()
-        })
-        .unwrap_or_default();
-    let placeholder = obj
-        .get("placeholder")
-        .and_then(Value::as_str)
-        .map(str::to_owned);
-    let prefill = obj
-        .get("prefill")
-        .and_then(Value::as_str)
-        .map(str::to_owned);
-    let expires_unix_ms = obj.get("expires_unix_ms").and_then(Value::as_u64);
-    Some(HelperPendingApproval {
-        turn_id,
-        approval_id,
-        method,
-        title,
-        message,
-        options,
-        placeholder,
-        prefill,
-        expires_unix_ms,
-    })
+    serde_json::from_value::<HelperPendingApproval>(val.clone())
+        .ok()
+        .filter(|a| owo_ctl::is_valid_approval_id(&a.approval_id))
 }
 
 /// Snapshot of display settings persisted in `owod` global `config_kv`.
@@ -6442,9 +6394,11 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                 .set_speak_listening(status == crate::right_panel::SpeakStatus::Listening);
             self.shell.right_panel_mut().speak_status = status;
         } else if topic == "ptyd.helper.approval_required" {
-            if let Some(card) = parse_helper_pending_approval(&Value::Object(payload.clone())) {
-                self.shell.set_helper_pending_approval(Some(card));
-                self.notify_host_wake();
+            if self.shell.helper_pending_approval().is_none() {
+                if let Some(card) = parse_helper_pending_approval(&Value::Object(payload.clone())) {
+                    self.shell.set_helper_pending_approval(Some(card));
+                    self.notify_host_wake();
+                }
             }
         } else if topic == "ptyd.link.changed"
             || topic == "ptyd.session.changed"
@@ -7383,6 +7337,7 @@ struct BridgePendingFlags {
 
 struct ExpiredPendingSweep {
     buddy_asks: Vec<u64>,
+    helper_approvals: Vec<String>,
     shm_timeout_err: Option<String>,
     print_shm_timeout: Option<(String, String)>,
     preset_sync: Option<bool>,
@@ -7402,6 +7357,7 @@ fn sweep_expired_pending_reqs(
         })
         .collect();
     let mut expired_buddy_asks = Vec::new();
+    let mut expired_helper_approvals = Vec::new();
     let mut shm_timeout_err = None;
     let mut print_shm_timeout = None;
     let mut expired_preset_sync = None;
@@ -7467,6 +7423,9 @@ fn sweep_expired_pending_reqs(
             PendingMuxReq::BuddyAsk { request_id } => {
                 expired_buddy_asks.push(request_id);
             }
+            PendingMuxReq::HelperApprove { approval_id, .. } => {
+                expired_helper_approvals.push(approval_id);
+            }
             PendingMuxReq::PtyPresetSync { is_edit } => {
                 flags.preset_sync_pending = false;
                 flags.preset_edit_in_flight = false;
@@ -7484,6 +7443,7 @@ fn sweep_expired_pending_reqs(
     }
     ExpiredPendingSweep {
         buddy_asks: expired_buddy_asks,
+        helper_approvals: expired_helper_approvals,
         shm_timeout_err,
         print_shm_timeout,
         preset_sync: expired_preset_sync,
@@ -10062,6 +10022,8 @@ fn run_owod_mux_connected_session<T: MuxRenderTarget, C: Clock, B: AudioOutputBa
         guard.permissions_by_service.clear();
         guard.auth_permissions_local.clear();
         let mut seen_print_keys = HashSet::new();
+        let mut seen_helper_approvals = false;
+        guard.shell_mut().clear_helper_approval_submitting();
         for entry in entries {
             if let Some(obj) = entry.as_object() {
                 let svc_id = obj.get("service_id").and_then(Value::as_str);
@@ -10073,6 +10035,9 @@ fn run_owod_mux_connected_session<T: MuxRenderTarget, C: Clock, B: AudioOutputBa
                 if svc_id == Some("ptyd") {
                     ptyd_seen = true;
                     guard.set_ptyd_available(true);
+                    if key == "helper.approvals" {
+                        seen_helper_approvals = true;
+                    }
                 }
                 if svc_id == Some("print") {
                     print_online = true;
@@ -10082,6 +10047,9 @@ fn run_owod_mux_connected_session<T: MuxRenderTarget, C: Clock, B: AudioOutputBa
                 }
                 guard.apply_state_delta(svc_id, key, false, payload);
             }
+        }
+        if !seen_helper_approvals {
+            guard.shell_mut().set_helper_pending_approval(None);
         }
         guard.reconcile_print_snapshot_keys(&seen_print_keys);
     }
@@ -10446,6 +10414,7 @@ fn run_owod_mux_connected_session<T: MuxRenderTarget, C: Clock, B: AudioOutputBa
             );
         }
         if !sweep.buddy_asks.is_empty()
+            || !sweep.helper_approvals.is_empty()
             || sweep.shm_timeout_err.is_some()
             || sweep.print_shm_timeout.is_some()
         {
@@ -10456,6 +10425,12 @@ fn run_owod_mux_connected_session<T: MuxRenderTarget, C: Clock, B: AudioOutputBa
                         request_id,
                         Err("Buddy request timed out.".to_owned()),
                         now_ms,
+                    );
+                }
+                for approval_id in sweep.helper_approvals {
+                    guard.shell_mut().apply_helper_approval_result(
+                        &approval_id,
+                        Err("approval request timed out"),
                     );
                 }
                 if let Some(err_msg) = sweep.shm_timeout_err {
@@ -12700,6 +12675,8 @@ fn run_owod_mux_connected_session<T: MuxRenderTarget, C: Clock, B: AudioOutputBa
                                 guard.permissions_by_service.clear();
                                 guard.auth_permissions_local.clear();
                                 let mut seen_print_keys = HashSet::new();
+                                let mut seen_helper_approvals = false;
+                                guard.shell_mut().clear_helper_approval_submitting();
                                 for entry in entries {
                                     if let Some(obj) = entry.as_object() {
                                         let svc_id =
@@ -12718,6 +12695,9 @@ fn run_owod_mux_connected_session<T: MuxRenderTarget, C: Clock, B: AudioOutputBa
                                             ptyd_seen = true;
                                             ptyd_online = true;
                                             guard.set_ptyd_available(true);
+                                            if key == "helper.approvals" {
+                                                seen_helper_approvals = true;
+                                            }
                                         }
                                         if svc_id == Some("print") {
                                             if !print_online {
@@ -12730,6 +12710,9 @@ fn run_owod_mux_connected_session<T: MuxRenderTarget, C: Clock, B: AudioOutputBa
                                         }
                                         guard.apply_state_delta(svc_id, key, false, payload);
                                     }
+                                }
+                                if !seen_helper_approvals {
+                                    guard.shell_mut().set_helper_pending_approval(None);
                                 }
                                 guard.reconcile_print_snapshot_keys(&seen_print_keys);
                                 guard.refresh_monitor_health_and_surfaces();
@@ -19515,6 +19498,76 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[test]
+    fn ticket_482_helper_approve_timeout_sweep_and_state_delta_removal(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let mut rt = MuxRuntime::new(
+            crate::clock::UptimeClock::new(),
+            MetalOffscreenTarget::new()?,
+            MockAudioBackend::new(),
+            false,
+        )?;
+        let payload = json!({
+            "approvals": [{
+                "turn_id": 5,
+                "approval_id": "apr_abcdef0123456789abcdef0123456789",
+                "method": "confirm",
+                "title": "Check",
+                "message": "Proceed?"
+            }],
+            "count": 1
+        });
+        rt.apply_state_delta(
+            Some("ptyd"),
+            "helper.approvals",
+            false,
+            payload.as_object(),
+        );
+        assert!(rt.shell().helper_pending_approval().is_some());
+
+        // Simulate expired in-flight PendingMuxReq::HelperApprove -> sweep must return its id.
+        let mut pending = HashMap::new();
+        let t0 = Instant::now();
+        pending.insert(
+            99,
+            InFlightMuxReq {
+                method: "service.call".into(),
+                dst: "ptyd.helper".into(),
+                req_bytes: 0,
+                kind: PendingMuxReq::HelperApprove {
+                    approval_id: "apr_abcdef0123456789abcdef0123456789".into(),
+                    decision: "allow".into(),
+                },
+                sent_at: t0,
+            },
+        );
+        let mut flags = BridgePendingFlags::default();
+        let mut shm_backoff = ReconnectMachine::new(BackoffConfig::default(), 1);
+        let sweep = sweep_expired_pending_reqs(
+            &mut pending,
+            &mut flags,
+            &mut shm_backoff,
+            t0 + Duration::from_secs(20),
+            Duration::from_secs(15),
+        );
+        assert_eq!(
+            sweep.helper_approvals,
+            vec!["apr_abcdef0123456789abcdef0123456789".to_owned()]
+        );
+
+        // Applying timeout error unlocks retry without deleting the still-pending card.
+        rt.shell_mut().apply_helper_approval_result(
+            "apr_abcdef0123456789abcdef0123456789",
+            Err("approval request timed out"),
+        );
+        assert!(rt.shell().helper_pending_approval().is_some());
+
+        // State-delta removal clears the card cleanly.
+        rt.apply_state_delta(Some("ptyd"), "helper.approvals", true, None);
+        assert!(rt.shell().helper_pending_approval().is_none());
         Ok(())
     }
 }

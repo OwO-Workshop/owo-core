@@ -1686,9 +1686,7 @@ impl MicrokernelHub {
                 idempotency_key: header.idempotency_key.as_deref(),
                 target_host: header.target_host.as_deref(),
                 approval_token: header.approval_token.as_deref(),
-                caller_pid: (routing.service_id == "ptyd"
-                    && routing.action == "helper"
-                    && ctx.owner.pid > 0)
+                caller_pid: (routing.service_id == "ptyd" && routing.action == "helper")
                     .then_some(ctx.owner.pid),
             },
         };
