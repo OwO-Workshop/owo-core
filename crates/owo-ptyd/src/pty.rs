@@ -106,7 +106,7 @@ const SEMANTIC_EVENT_MIN_INTERVAL: Duration = Duration::from_secs(1);
 /// Quiescence duration after last output before transitioning `agent_state` from `busy` to `idle`.
 const IDLE_QUIESCENCE: Duration = Duration::from_secs(2);
 
-/// Maximum OSC payload bytes buffered across PTY read chunks while scanning for OSC 0/2/133/7501/7577/21337.
+/// Maximum OSC payload bytes buffered across PTY read chunks while scanning for OSC 0/2/7/133/7501/7577/21337.
 const MAX_OSC_BUF_BYTES: usize = MAX_OSC_PAYLOAD_BYTES;
 
 /// Maximum characters preserved in a redacted `title_changed` semantic event.
@@ -716,6 +716,7 @@ struct SemanticEventExtractor {
     last_bell_emit_at: Option<Instant>,
     last_title_emit_at: Option<Instant>,
     last_title: Option<String>,
+    last_osc7: Option<(String, String)>,
     cmd_tokens: u32,
     cmd_last_refill: Option<Instant>,
 }
@@ -732,6 +733,7 @@ impl SemanticEventExtractor {
             last_bell_emit_at: None,
             last_title_emit_at: None,
             last_title: None,
+            last_osc7: None,
             cmd_tokens: COMMAND_EVENT_BURST_CAP,
             cmd_last_refill: None,
         }
@@ -972,7 +974,14 @@ impl SemanticEventExtractor {
                 if let Ok(strict) = std::str::from_utf8(&buf) {
                     if let Some(raw_uri) = strict.strip_prefix("7;") {
                         if let Some((path, host)) = parse_osc7_cwd(raw_uri) {
-                            telemetry_out.push(PtyTelemetryUpdate::Osc7Cwd { path, host });
+                            let next = (path, host);
+                            if self.last_osc7.as_ref() != Some(&next) {
+                                self.last_osc7 = Some(next.clone());
+                                telemetry_out.push(PtyTelemetryUpdate::Osc7Cwd {
+                                    path: next.0,
+                                    host: next.1,
+                                });
+                            }
                         }
                     }
                 }
@@ -1585,72 +1594,65 @@ impl Drop for LivePtySession {
     }
 }
 
-fn hex_nibble(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
-}
-
 fn percent_decode_osc7_path(raw: &str) -> Option<String> {
     let bytes = raw.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0usize;
     while i < bytes.len() {
-        let b = bytes[i];
-        if b == b'%' {
-            let hi = hex_nibble(*bytes.get(i + 1)?)?;
-            let lo = hex_nibble(*bytes.get(i + 2)?)?;
-            let decoded = (hi << 4) | lo;
-            if decoded < 0x20 || decoded == 0x7f {
-                return None;
-            }
-            out.push(decoded);
+        let decoded = if bytes[i] == b'%' {
+            let hi = char::from(*bytes.get(i + 1)?).to_digit(16)? as u8;
+            let lo = char::from(*bytes.get(i + 2)?).to_digit(16)? as u8;
             i += 3;
+            (hi << 4) | lo
         } else {
-            if b < 0x20 || b == 0x7f {
-                return None;
-            }
-            out.push(b);
+            let b = bytes[i];
             i += 1;
+            b
+        };
+        if decoded < 0x20 || decoded == 0x7f {
+            return None;
         }
+        out.push(decoded);
     }
     String::from_utf8(out).ok()
 }
 
 /// Parses an OSC 7 `file://host/path` URI (or bare absolute path) into `(decoded_path, host)`.
-pub(crate) fn parse_osc7_cwd(raw: &str) -> Option<(String, String)> {
+fn parse_osc7_cwd(raw: &str) -> Option<(String, String)> {
     if raw.is_empty() || raw.len() > MAX_OSC_BUF_BYTES {
         return None;
     }
-    let prefix = raw.get(..7);
-    if prefix.is_some_and(|p| p.eq_ignore_ascii_case("file://")) {
+    let (path, host) = if raw
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case("file://"))
+    {
         let after_scheme = raw.get(7..)?;
         let slash_idx = after_scheme.find('/')?;
         let host = after_scheme.get(..slash_idx)?;
         if host.bytes().any(|b| b < 0x20 || b == 0x7f) {
             return None;
         }
-        let raw_path = after_scheme.get(slash_idx..)?;
-        let path = percent_decode_osc7_path(raw_path)?;
-        if !path.starts_with('/') {
-            return None;
-        }
-        return Some((path, host.to_owned()));
+        let path = percent_decode_osc7_path(after_scheme.get(slash_idx..)?)?;
+        (path, host.to_owned())
+    } else if raw.starts_with('/') && !raw.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        (raw.to_owned(), String::new())
+    } else {
+        return None;
+    };
+    if Path::new(&path)
+        .components()
+        .any(|c| matches!(c, Component::ParentDir))
+    {
+        return None;
     }
-    if raw.starts_with('/') && !raw.bytes().any(|b| b < 0x20 || b == 0x7f) {
-        return Some((raw.to_owned(), String::new()));
-    }
-    None
+    Some((path, host))
 }
 
 /// Queries a local process's live current working directory via OS process inspection
 /// (`PROC_PIDVNODEPATHINFO` on macOS, `/proc/<pid>/cwd` on Linux).
 #[cfg(target_os = "macos")]
 #[must_use]
-pub fn probe_process_cwd(pid: u32) -> Option<PathBuf> {
+fn probe_process_cwd(pid: u32) -> Option<PathBuf> {
     let pid_i32 = libc::c_int::try_from(pid).ok()?;
     if pid_i32 <= 0 {
         return None;
@@ -1671,29 +1673,26 @@ pub fn probe_process_cwd(pid: u32) -> Option<PathBuf> {
     if vnode_ret != vnode_size {
         return None;
     }
-    let mut bytes = Vec::new();
-    for chunk in &vnode_info.pvi_cdir.vip_path {
-        for &c in chunk {
-            if c == 0 {
-                break;
-            }
-            bytes.push(c as u8);
-        }
-        if chunk.contains(&0) {
-            break;
-        }
-    }
+    let bytes: Vec<u8> = vnode_info
+        .pvi_cdir
+        .vip_path
+        .iter()
+        .flatten()
+        .take_while(|&&c| c != 0)
+        .map(|&c| c as u8)
+        .collect();
     if bytes.is_empty() {
         return None;
     }
-    let s = std::str::from_utf8(&bytes).ok()?;
-    let path = PathBuf::from(s);
-    path.is_absolute().then_some(path)
+    String::from_utf8(bytes)
+        .ok()
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
 }
 
 #[cfg(target_os = "linux")]
 #[must_use]
-pub fn probe_process_cwd(pid: u32) -> Option<PathBuf> {
+fn probe_process_cwd(pid: u32) -> Option<PathBuf> {
     if pid == 0 {
         return None;
     }
@@ -1704,7 +1703,7 @@ pub fn probe_process_cwd(pid: u32) -> Option<PathBuf> {
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
 #[must_use]
-pub fn probe_process_cwd(_pid: u32) -> Option<PathBuf> {
+fn probe_process_cwd(_pid: u32) -> Option<PathBuf> {
     None
 }
 
@@ -3674,7 +3673,20 @@ mod teardown {
             }]
         );
 
-        // 2. ST-terminated file:///path (empty host) and bare absolute path.
+        // 2. Repeated identical OSC 7 on prompt redraws is deduplicated (no channel flood).
+        telemetry.clear();
+        ex.feed_chunk(
+            b"\x1b]7;file://MacBook.local/tmp/my%20repo/sub\x07",
+            t0,
+            &mut events,
+            &mut telemetry,
+        );
+        assert!(
+            telemetry.is_empty(),
+            "identical OSC 7 redraw must be deduplicated, got {telemetry:?}"
+        );
+
+        // 3. ST-terminated file:///path (empty host) and bare absolute path.
         telemetry.clear();
         ex.feed_chunk(
             b"\x1b]7;FILE:///tmp/plain\x1b\\\x1b]7;/tmp/bare\x07",
@@ -3696,13 +3708,18 @@ mod teardown {
             ]
         );
 
-        // 3. Missing slash, bad percent-escape, embedded NUL/control bytes, and http:// fail closed.
+        // 4. Missing slash, traversal (`..`/`%2e%2e`), bad percent-escape, embedded NUL/control,
+        //    http://, and >MAX_OSC_BUF_BYTES payloads fail closed.
+        let oversized = format!("\x1b]7;file://localhost/{}\x07", "a".repeat(MAX_OSC_BUF_BYTES + 32));
         for bad in [
             b"\x1b]7;file://localhost\x07".as_slice(),
+            b"\x1b]7;file://localhost/tmp/../etc\x07".as_slice(),
+            b"\x1b]7;file://localhost/tmp/%2e%2e/etc\x07".as_slice(),
             b"\x1b]7;file://localhost/tmp/bad%ZZ\x07".as_slice(),
             b"\x1b]7;file://localhost/tmp/nul%00dir\x07".as_slice(),
             b"\x1b]7;http://example.com/tmp\x07".as_slice(),
             b"\x1b]7;relative/path\x07".as_slice(),
+            oversized.as_bytes(),
         ] {
             telemetry.clear();
             ex.feed_chunk(bad, t0, &mut events, &mut telemetry);
@@ -3711,6 +3728,8 @@ mod teardown {
                 "expected malformed OSC 7 to fail closed, got {telemetry:?}"
             );
         }
+        assert_eq!(probe_process_cwd(0), None);
+        assert_eq!(probe_process_cwd(u32::MAX), None);
         Ok(())
     }
 
@@ -3720,8 +3739,10 @@ mod teardown {
         let _ = std::fs::remove_dir_all(&root);
         let dir_a = root.join("dir-a");
         let dir_b = root.join("dir-b");
+        let dir_fg = root.join("dir-fg");
         std::fs::create_dir_all(&dir_a)?;
         std::fs::create_dir_all(&dir_b)?;
+        std::fs::create_dir_all(&dir_fg)?;
 
         let cfg = PtySpawnConfig {
             program: "/bin/sh".into(),
@@ -3749,6 +3770,41 @@ mod teardown {
         let _ = canon_b;
 
         session.terminate();
+        assert_eq!(
+            session.live_cwd(),
+            None,
+            "terminated PTY session must return None for live_cwd"
+        );
+
+        // Foreground child in a separate job-control pgrp (`tcgetpgrp != child_pid`) wins over parent shell.
+        let fg_cfg = PtySpawnConfig {
+            program: "/bin/sh".into(),
+            args: vec!["-m".into()],
+            cwd: Some(dir_a.clone()),
+            ..Default::default()
+        };
+        let mut fg_session = LivePtySession::spawn("live-cwd-fg-test", &fg_cfg)?;
+        let fg_cmd = format!(
+            "sh -c \"cd '{}' && echo FG_READY && exec /bin/cat\"\n",
+            dir_fg.display()
+        );
+        fg_session.write_input(fg_cmd.as_bytes())?;
+        let fg_deadline = Instant::now() + Duration::from_secs(5);
+        while !String::from_utf8_lossy(&fg_session.scrollback_snapshot()?).contains("FG_READY") {
+            assert!(Instant::now() < fg_deadline, "foreground child did not start");
+            thread::sleep(Duration::from_millis(15));
+        }
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        {
+            let canon_fg = std::fs::canonicalize(&dir_fg)?;
+            let probed_fg = fg_session.live_cwd().ok_or("expected fg live_cwd")?;
+            let canon_probed_fg = std::fs::canonicalize(&probed_fg).unwrap_or(probed_fg);
+            assert_eq!(
+                canon_probed_fg, canon_fg,
+                "live_cwd must resolve foreground tcgetpgrp process CWD over parent shell"
+            );
+        }
+        fg_session.terminate();
         let _ = std::fs::remove_dir_all(&root);
         Ok(())
     }
