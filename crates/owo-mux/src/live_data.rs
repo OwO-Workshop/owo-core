@@ -944,8 +944,8 @@ fn scan_workspace_artifacts_impl(
     let rel_or_abs = Path::new(effective_dir);
     let mut candidate_dirs: Vec<PathBuf> = Vec::with_capacity(2);
     if rel_or_abs.is_absolute() {
-        let abs_dir = canonicalize_and_gate(rel_or_abs, gate.as_deref_mut())?;
-        candidate_dirs.push(abs_dir);
+        let _ = canonicalize_and_gate(rel_or_abs, gate.as_deref_mut())?;
+        candidate_dirs.push(rel_or_abs.to_path_buf());
     } else {
         let workspace_root = resolve_workspace_root(&canon_cwd);
         if let Some(ref mut g) = gate {
@@ -953,7 +953,7 @@ fn scan_workspace_artifacts_impl(
                 return Err((folder, reason));
             }
         }
-        candidate_dirs.push(canon_cwd.join(rel_or_abs));
+        candidate_dirs.push(cwd.join(rel_or_abs));
         candidate_dirs.push(workspace_root.join(rel_or_abs));
     }
 
@@ -989,7 +989,7 @@ fn scan_workspace_artifacts_impl(
         if !visited_dirs.insert(canon_dir.clone()) {
             continue;
         }
-        let rd = match fs::read_dir(&canon_dir) {
+        let rd = match fs::read_dir(&dir) {
             Ok(rd) => rd,
             Err(err) => {
                 if let Some(ref mut g) = gate {

@@ -227,7 +227,9 @@ fn scan_artifacts_dir_impl(
     };
     let mut seen_paths = HashSet::new();
     let mut items = Vec::new();
-    if let Err(err) = collect_artifacts_from_dir_checked(&scan_dir, &mut seen_paths, &mut items) {
+    if let Err(err) =
+        collect_artifacts_from_dir_checked(artifacts_dir, &mut seen_paths, &mut items)
+    {
         if let Some(ref mut g) = gate {
             if let Some(folder) =
                 observe_io_err_with_symlink(g, &scan_dir, Some(artifacts_dir), &err)
@@ -282,8 +284,7 @@ fn scan_session_artifacts_impl(
             if !visited_dirs.insert(canon_dir.clone()) {
                 continue;
             }
-            if let Err(err) =
-                collect_artifacts_from_dir_checked(&canon_dir, &mut seen_paths, &mut items)
+            if let Err(err) = collect_artifacts_from_dir_checked(&dir, &mut seen_paths, &mut items)
             {
                 if let Some(ref mut g) = gate {
                     let _ = observe_io_err_with_symlink(g, &canon_dir, Some(&dir), &err);
@@ -364,9 +365,9 @@ fn scan_session_artifacts_impl(
     }
 
     let ws_candidates = [
-        cwd.join(".owo").join("artifacts").join(safe_sid),
+        session_cwd.join(".owo").join("artifacts").join(safe_sid),
         workspace_root.join(".owo").join("artifacts").join(safe_sid),
-        cwd.join(".owo").join("artifacts"),
+        session_cwd.join(".owo").join("artifacts"),
         workspace_root.join(".owo").join("artifacts"),
         workspace_root.join("artifacts"),
     ];
@@ -404,9 +405,7 @@ fn scan_session_artifacts_impl(
         if !visited_dirs.insert(canon_dir.clone()) {
             continue;
         }
-        if let Err(err) =
-            collect_artifacts_from_dir_checked(&canon_dir, &mut seen_paths, &mut items)
-        {
+        if let Err(err) = collect_artifacts_from_dir_checked(&dir, &mut seen_paths, &mut items) {
             if let Some(ref mut g) = gate {
                 if let Some(folder) =
                     observe_io_err_with_symlink(g, &canon_dir, Some(&dir), &err)
