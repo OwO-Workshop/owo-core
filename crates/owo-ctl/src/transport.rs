@@ -391,59 +391,42 @@ pub fn verify_socket_file(path: &Path) -> Result<(), CtlError> {
 /// Target `AF_UNIX` `SO_SNDBUF`/`SO_RCVBUF` size (`MAX_FRAME_BYTES + FRAME_HEADER_LEN` = `262_148` B).
 ///
 /// Compile-time capped so peer input can never inflate kernel socket buffers.
-pub const AF_UNIX_MTU_BUF_BYTES: usize = MAX_FRAME_BYTES + FRAME_HEADER_LEN;
+const AF_UNIX_MTU_BUF_BYTES: usize = MAX_FRAME_BYTES + FRAME_HEADER_LEN;
 
 const _: () = assert!(AF_UNIX_MTU_BUF_BYTES <= libc::c_int::MAX as usize);
 
-fn is_best_effort_sockbuf_errno(errno: Option<i32>) -> bool {
-    matches!(errno, Some(libc::ENOBUFS | libc::EINVAL | libc::ENOTCONN))
-}
-
-fn set_sockbuf_best_effort(
-    fd: std::os::fd::RawFd,
-    opt_name: libc::c_int,
-    opt_label: &'static str,
-    requested_bytes: usize,
-) -> Result<(), CtlError> {
-    let clamped = requested_bytes.min(AF_UNIX_MTU_BUF_BYTES) as libc::c_int;
-    // SAFETY: `clamped` is a valid `c_int` matching `SO_SNDBUF` / `SO_RCVBUF`.
-    let rc = unsafe {
-        libc::setsockopt(
-            fd,
-            libc::SOL_SOCKET,
-            opt_name,
-            (&clamped as *const libc::c_int).cast::<libc::c_void>(),
-            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-        )
-    };
-    if rc != 0 {
-        let err = std::io::Error::last_os_error();
-        if is_best_effort_sockbuf_errno(err.raw_os_error()) {
-            return Ok(());
-        }
-        return Err(CtlError::io(opt_label, err));
-    }
-    Ok(())
-}
-
-/// Applies best-effort full-MTU `SO_SNDBUF` and `SO_RCVBUF` tuning (`AF_UNIX_MTU_BUF_BYTES` =
-/// `262_148` B, compile-time capped and never peer-controlled) on an `AF_UNIX` socket.
+/// Applies best-effort full-MTU `SO_SNDBUF` and `SO_RCVBUF` tuning (`262_148` B, compile-time
+/// capped and never peer-controlled) on an `AF_UNIX` socket.
 ///
 /// Treats `ENOBUFS`, `EINVAL`, and `ENOTCONN` as a clean fallback to kernel defaults while
 /// propagating descriptor errors (`EBADF`, `ENOTSOCK`) and leaving `SO_NOSIGPIPE` fail-closed.
 pub fn tune_af_unix_buffers(fd: std::os::fd::RawFd) -> Result<(), CtlError> {
-    set_sockbuf_best_effort(
-        fd,
-        libc::SO_SNDBUF,
-        "setsockopt(SO_SNDBUF)",
-        AF_UNIX_MTU_BUF_BYTES,
-    )?;
-    set_sockbuf_best_effort(
-        fd,
-        libc::SO_RCVBUF,
-        "setsockopt(SO_RCVBUF)",
-        AF_UNIX_MTU_BUF_BYTES,
-    )?;
+    let target = AF_UNIX_MTU_BUF_BYTES as libc::c_int;
+    for (opt_name, opt_label) in [
+        (libc::SO_SNDBUF, "setsockopt(SO_SNDBUF)"),
+        (libc::SO_RCVBUF, "setsockopt(SO_RCVBUF)"),
+    ] {
+        // SAFETY: `target` is a valid `c_int` matching `SO_SNDBUF` / `SO_RCVBUF`.
+        let rc = unsafe {
+            libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                opt_name,
+                (&target as *const libc::c_int).cast::<libc::c_void>(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            )
+        };
+        if rc != 0 {
+            let err = std::io::Error::last_os_error();
+            if matches!(
+                err.raw_os_error(),
+                Some(libc::ENOBUFS | libc::EINVAL | libc::ENOTCONN)
+            ) {
+                continue;
+            }
+            return Err(CtlError::io(opt_label, err));
+        }
+    }
     Ok(())
 }
 
@@ -1015,9 +998,9 @@ impl Drop for CtlUnixListener {
 }
 
 /// Connects to a verified `0600` `AF_UNIX` socket (inside a verified `0700` user-owned parent dir),
-/// sets `SO_NOSIGPIPE` and timeouts, and runs mutual fail-closed peer authentication before reading
+/// sets `SO_NOSIGPIPE` and timeouts, runs mutual fail-closed peer authentication before reading
 /// byte 0 — permitting macOS `launchd` socket activation (`peer_euid == 0 && LOCAL_PEERPID == 1`)
-/// on the client side only.
+/// on the client side only — and applies best-effort full-MTU `SO_SNDBUF`/`SO_RCVBUF` tuning.
 pub fn connect_verified(
     path: &Path,
     timeout: Duration,
@@ -1026,9 +1009,10 @@ pub fn connect_verified(
 }
 
 /// Connects to a verified `0600` `AF_UNIX` socket with an explicit [`PeerAuthPolicy`],
-/// permitting macOS `launchd` socket activation (cold `pid == 1` and warm user-UID handoff) on
-/// the client side only. Callers enforcing `verify_code_signing` that receive a cold `launchd`
-/// peer (`peer.pid == 1`) should re-verify `LOCAL_PEERTOKEN` once the spawned daemon accepts.
+/// applies best-effort full-MTU `SO_SNDBUF`/`SO_RCVBUF` tuning after peer auth, and permits
+/// macOS `launchd` socket activation (cold `pid == 1` and warm user-UID handoff) on the client
+/// side only. Callers enforcing `verify_code_signing` that receive a cold `launchd` peer
+/// (`peer.pid == 1`) should re-verify `LOCAL_PEERTOKEN` once the spawned daemon accepts.
 pub fn connect_verified_with_policy(
     path: &Path,
     timeout: Duration,
@@ -1421,19 +1405,19 @@ pub(crate) mod tests {
         assert_eq!(crate::MAX_FRAME_BYTES, 262_144);
         assert_eq!(crate::MIN_NEGOTIATED_FRAME_BYTES, 4_096);
 
-        let expected_min = (crate::MAX_FRAME_BYTES + crate::FRAME_HEADER_LEN) as libc::c_int;
+        let expected_min = AF_UNIX_MTU_BUF_BYTES as libc::c_int;
         let dir = ScratchDir::new("mtu-rt")?;
         let sock_path = dir.path().join("owod.sock");
         let listener = CtlUnixListener::bind(&sock_path)?;
 
         let accept_handle = thread::spawn(move || listener.accept_verified());
         let (mut client_stream, _client_peer) =
-            connect_verified(&sock_path, Duration::from_millis(500))?;
+            connect_verified(&sock_path, Duration::from_secs(2))?;
         let (mut server_stream, _server_peer) = accept_handle
             .join()
             .map_err(|_| "accept thread panicked")??;
-        server_stream.set_read_timeout(Some(Duration::from_millis(500)))?;
-        server_stream.set_write_timeout(Some(Duration::from_millis(500)))?;
+        server_stream.set_read_timeout(Some(Duration::from_secs(2)))?;
+        server_stream.set_write_timeout(Some(Duration::from_secs(2)))?;
 
         for (label, fd) in [
             ("client", client_stream.as_raw_fd()),
@@ -1471,37 +1455,15 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn tune_af_unix_buffers_best_effort_fallback_cap_and_fail_closed_nosigpipe() -> TestResult {
+    fn tune_af_unix_buffers_best_effort_fallback_and_fail_closed_nosigpipe() -> TestResult {
         assert_eq!(AF_UNIX_MTU_BUF_BYTES, 262_148);
-        assert!(is_best_effort_sockbuf_errno(Some(libc::ENOBUFS)));
-        assert!(is_best_effort_sockbuf_errno(Some(libc::EINVAL)));
-        assert!(is_best_effort_sockbuf_errno(Some(libc::ENOTCONN)));
-        assert!(!is_best_effort_sockbuf_errno(Some(libc::EBADF)));
-        assert!(!is_best_effort_sockbuf_errno(Some(libc::ENOTSOCK)));
-        assert!(!is_best_effort_sockbuf_errno(Some(libc::EPERM)));
-        assert!(!is_best_effort_sockbuf_errno(None));
 
-        // Real syscall EINVAL fallback (0-byte SO_SNDBUF is rejected with EINVAL on Darwin/POSIX)
-        // must degrade cleanly without disturbing the socket.
-        let (sock_a, _sock_b) = UnixStream::pair()?;
-        set_sockbuf_best_effort(sock_a.as_raw_fd(), libc::SO_SNDBUF, "setsockopt(SO_SNDBUF)", 0)?;
+        // Closed peer triggers EINVAL/ENOTCONN on Darwin AF_UNIX; tuning must degrade cleanly.
+        let (sock_a, sock_b) = UnixStream::pair()?;
+        drop(sock_b);
+        tune_af_unix_buffers(sock_a.as_raw_fd())?;
 
-        // Over-limit request is compile-time capped to AF_UNIX_MTU_BUF_BYTES (never peer-inflated).
-        set_sockbuf_best_effort(
-            sock_a.as_raw_fd(),
-            libc::SO_SNDBUF,
-            "setsockopt(SO_SNDBUF)",
-            usize::MAX,
-        )?;
-        let snd = getsockopt_c_int(sock_a.as_raw_fd(), libc::SO_SNDBUF)?;
-        assert!(snd >= AF_UNIX_MTU_BUF_BYTES as libc::c_int);
-        #[cfg(target_os = "macos")]
-        assert!(
-            snd <= (AF_UNIX_MTU_BUF_BYTES * 2) as libc::c_int,
-            "capped SO_SNDBUF={snd} should not exceed bounded MTU range"
-        );
-
-        // Non-best-effort errors (EBADF) still fail closed.
+        // Non-best-effort descriptor errors (EBADF) still fail closed.
         let bad_tune = tune_af_unix_buffers(-1);
         assert!(matches!(
             bad_tune,

@@ -2881,13 +2881,11 @@ const SLOW_CONSUMER_WRITE_DEADLINE_MS: u64 = 2_000;
 /// Per-peer outbound byte cap (`8 MiB`) to prevent a stalled subscriber from exhausting memory.
 const MAX_OUTBOUND_QUEUE_BYTES: usize = 8 * 1024 * 1024;
 
-/// Maximum bytes drained from one peer socket per reactor turn (full `MAX_FRAME_BYTES` MTU + 4 KiB headroom).
-const MAX_READ_BYTES_PER_TURN: usize = 266_240;
+/// Maximum bytes drained from one peer socket per reactor turn (`266_240` B = full `MAX_FRAME_BYTES` MTU + 4 KiB headroom).
+const MAX_READ_BYTES_PER_TURN: usize = MAX_FRAME_BYTES + 4_096;
 
 /// Per-syscall read buffer chunk size (`64 KiB`) used when draining peer sockets.
 const READ_CHUNK_BYTES: usize = 64 * 1024;
-
-const _: () = assert!(MAX_READ_BYTES_PER_TURN >= MAX_FRAME_BYTES + FRAME_HEADER_LEN);
 
 /// Bounded best-effort flush window for `hub.draining` during graceful shutdown.
 const DRAIN_FLUSH_BUDGET: Duration = Duration::from_millis(50);
@@ -3308,6 +3306,20 @@ impl PeerState {
             PeerPhase::Active(active) => active.max_frame_bytes,
         }
     }
+
+    /// Remaining byte headroom before `FrameDecoder::push` hits its `2 * (4 + max_frame_bytes)`
+    /// hard cap, keeping pipelined small-MTU peers from triggering spurious `FrameTooLarge` errors.
+    fn decoder_read_room(&self) -> usize {
+        match &self.phase {
+            PeerPhase::Handshaking { .. } => READ_CHUNK_BYTES,
+            PeerPhase::Active(active) => {
+                let hard_cap = FRAME_HEADER_LEN
+                    .saturating_add(active.max_frame_bytes)
+                    .saturating_mul(2);
+                hard_cap.saturating_sub(self.decoder.buffered_len()).max(1)
+            }
+        }
+    }
 }
 
 /// In-memory `Read + Write` adapter allowing the non-blocking reactor to reuse
@@ -3610,6 +3622,7 @@ impl ReactorRuntime {
     fn run(&mut self) {
         let mut events = Vec::with_capacity(64);
         let mut completions = Vec::with_capacity(32);
+        let mut read_buf = vec![0u8; READ_CHUNK_BYTES];
 
         while !self.control.shutdown.load(Ordering::Acquire) {
             if self.process_commands() {
@@ -3655,7 +3668,7 @@ impl ReactorRuntime {
                             self.handle_peer_writable(token);
                         }
                         if readable || eof {
-                            self.handle_peer_readable(token, eof);
+                            self.handle_peer_readable(token, eof, &mut read_buf);
                         }
                     }
                 }
@@ -4202,8 +4215,7 @@ impl ReactorRuntime {
         self.flush_peer_outbound(token);
     }
 
-    fn handle_peer_readable(&mut self, token: usize, eof_hint: bool) {
-        let mut read_buf = [0u8; READ_CHUNK_BYTES];
+    fn handle_peer_readable(&mut self, token: usize, eof_hint: bool, read_buf: &mut [u8]) {
         let mut total_read = 0usize;
         let mut saw_eof = false;
 
@@ -4234,7 +4246,9 @@ impl ReactorRuntime {
             if peer.close_after_flush {
                 return;
             }
-            let limit = (MAX_READ_BYTES_PER_TURN - total_read).min(read_buf.len());
+            let limit = (MAX_READ_BYTES_PER_TURN - total_read)
+                .min(read_buf.len())
+                .min(peer.decoder_read_room());
             let n = match peer.stream.read(&mut read_buf[..limit]) {
                 Ok(0) => {
                     saw_eof = true;
@@ -4445,13 +4459,27 @@ impl ReactorRuntime {
         }
 
         if !trailing.is_empty() {
-            let push_ok = self
-                .peers
-                .get_mut(&token)
-                .is_some_and(|p| p.decoder.push(&trailing).is_ok());
-            if !push_ok {
-                self.disconnect_peer(token);
-                return false;
+            let mut offset = 0usize;
+            while offset < trailing.len() {
+                let end = {
+                    let Some(peer) = self.peers.get_mut(&token) else {
+                        return false;
+                    };
+                    if peer.close_after_flush {
+                        return false;
+                    }
+                    let room = peer.decoder_read_room();
+                    let end = (offset + room).min(trailing.len());
+                    if peer.decoder.push(&trailing[offset..end]).is_err() {
+                        self.disconnect_peer(token);
+                        return false;
+                    }
+                    end
+                };
+                offset = end;
+                if !self.drain_peer_frames(token) {
+                    return false;
+                }
             }
         }
 
@@ -6188,42 +6216,56 @@ impl ReactorRuntime {
     // A failed write (e.g. state.delta to an exiting service) can precede
     // the read of its final reply. Drain only complete, already available
     // responses for outstanding calls. Never dispatch more work on teardown.
+    #[inline(never)]
     fn drain_final_replies(&mut self, peer: &mut PeerState) {
-        let PeerPhase::Active(active) = &mut peer.phase else {
-            return;
-        };
-        if active.pending_blob.is_some() {
-            return;
-        }
-        let mut remaining = MAX_READ_BYTES_PER_TURN;
-        let mut buf = [0u8; READ_CHUNK_BYTES];
-        while !active.pending.is_empty() {
-            let (id, body) = match peer.decoder.next_raw_wire_frame() {
-                Ok(Some(RawWireFrame::Control(RawEnvelope::ResOk { id, result }))) => {
-                    (id, Ok(result))
-                }
-                Ok(Some(RawWireFrame::Control(RawEnvelope::ResErr { id, error }))) => {
-                    (id, Err(error))
-                }
-                Ok(Some(_)) => continue,
-                Ok(None) if remaining > 0 => {
-                    let limit = remaining.min(buf.len());
-                    // A closed, stalled or malformed stream takes the usual
-                    // unavailable path below for every unresolved request.
-                    let Ok(n) = peer.stream.read(&mut buf[..limit]) else {
-                        break;
-                    };
-                    if n == 0 || peer.decoder.push(&buf[..n]).is_err() {
-                        break;
-                    }
-                    remaining -= n;
-                    continue;
-                }
-                Ok(None) | Err(_) => break,
+        let drained = {
+            let PeerPhase::Active(active) = &mut peer.phase else {
+                return;
             };
-            if let Some(waiter) = active.pending.remove(&id) {
-                self.deliver_forwarded_response(waiter, body);
+            if active.pending_blob.is_some() || active.pending.is_empty() {
+                return;
             }
+            let hard_cap = FRAME_HEADER_LEN
+                .saturating_add(active.max_frame_bytes)
+                .saturating_mul(2);
+            let mut remaining = MAX_READ_BYTES_PER_TURN;
+            let mut buf: Option<Vec<u8>> = None;
+            let mut replies = Vec::new();
+            while !active.pending.is_empty() {
+                let (id, body) = match peer.decoder.next_raw_wire_frame() {
+                    Ok(Some(RawWireFrame::Control(RawEnvelope::ResOk { id, result }))) => {
+                        (id, Ok(result))
+                    }
+                    Ok(Some(RawWireFrame::Control(RawEnvelope::ResErr { id, error }))) => {
+                        (id, Err(error))
+                    }
+                    Ok(Some(_)) => continue,
+                    Ok(None) if remaining > 0 => {
+                        let decoder_room =
+                            hard_cap.saturating_sub(peer.decoder.buffered_len()).max(1);
+                        let scratch = buf.get_or_insert_with(|| vec![0u8; READ_CHUNK_BYTES]);
+                        let limit = remaining.min(scratch.len()).min(decoder_room);
+                        // A closed, stalled or malformed stream takes the usual
+                        // unavailable path below for every unresolved request.
+                        let Ok(n) = peer.stream.read(&mut scratch[..limit]) else {
+                            break;
+                        };
+                        if n == 0 || peer.decoder.push(&scratch[..n]).is_err() {
+                            break;
+                        }
+                        remaining -= n;
+                        continue;
+                    }
+                    Ok(None) | Err(_) => break,
+                };
+                if let Some(waiter) = active.pending.remove(&id) {
+                    replies.push((waiter, body));
+                }
+            }
+            replies
+        };
+        for (waiter, body) in drained {
+            self.deliver_forwarded_response(waiter, body);
         }
     }
 
