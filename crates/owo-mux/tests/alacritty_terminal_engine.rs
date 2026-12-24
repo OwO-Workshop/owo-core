@@ -13,7 +13,7 @@ use owo_mux::shell::{BoringShell, PtyShellAction};
 use owo_mux::terminal_input::{
     encode_key_event, TerminalKey, TerminalKeyEventKind, TerminalModifiers,
 };
-use owo_mux::terminal_pane::{PtyStreamTerminal, TerminalColor, Vt100Screen};
+use owo_mux::terminal_pane::{PtyStreamTerminal, Rgb, TerminalColor, Vt100Screen};
 use owo_mux::terminal_vt::{UnderlineStyle, VtDamage};
 use owo_mux::DisplayMode;
 
@@ -172,7 +172,7 @@ fn vt_features_charset_bce_colon_sgr_dim_strikethrough_cursor_shapes_and_reflow(
     term.screen_mut()
         .feed_bytes(b"\r\n\x1b[2;3;9;38:2::12:34:56mstyled\x1b[0m\x1b[6 q");
     let row2 = term.screen().viewport_row_cells(2).ok_or("missing row 2")?;
-    assert_eq!(row2[0].fg, Some(TerminalColor::Rgb(12, 34, 56)));
+    assert_eq!(row2[0].fg, Some(TerminalColor::Rgb(Rgb::new(12, 34, 56))));
     assert!(row2[0].dim);
     assert!(row2[0].italic);
     assert!(row2[0].strikethrough);
@@ -946,7 +946,10 @@ fn seam1_underline_styles_and_colors_preserved_in_cell_view_and_terminal_cell() 
     assert_eq!(styles[4], (4, 'H', UnderlineStyle::Dashed));
     assert_eq!(styles[5], (5, 'N', UnderlineStyle::None));
     assert_eq!(styles[6], (6, 'R', UnderlineStyle::Curly));
-    assert_eq!(colors[6], (6, Some(TerminalColor::Rgb(255, 128, 64))));
+    assert_eq!(
+        colors[6],
+        (6, Some(TerminalColor::Rgb(Rgb::new(255, 128, 64))))
+    );
     assert_eq!(styles[7], (7, 'I', UnderlineStyle::Double));
     assert_eq!(colors[7], (7, Some(TerminalColor::Indexed(196))));
     assert_eq!(styles[8], (8, 'Z', UnderlineStyle::Double));
@@ -961,7 +964,10 @@ fn seam1_underline_styles_and_colors_preserved_in_cell_view_and_terminal_cell() 
     assert!(row0[2].underline);
     assert_eq!(row0[5].underline_style, UnderlineStyle::None);
     assert!(!row0[5].underline);
-    assert_eq!(row0[6].underline_color, Some(TerminalColor::Rgb(255, 128, 64)));
+    assert_eq!(
+        row0[6].underline_color,
+        Some(TerminalColor::Rgb(Rgb::new(255, 128, 64)))
+    );
     assert_eq!(row0[7].underline_color, Some(TerminalColor::Indexed(196)));
     assert_eq!(row0[8].underline_color, None);
     Ok(())

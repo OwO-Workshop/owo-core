@@ -361,7 +361,9 @@ struct RowVisitScratch {
 pub struct GhosttyTerminal {
     raw: sys::GhosttyTerminal,
     callbacks: NonNull<CallbackState>,
-    internal_render_state: GhosttyRenderState,
+    render_state: GhosttyRenderState,
+    render_state_dirty: bool,
+    render_state_synced_gen: Option<u64>,
     palette: VtPalette,
     scrollback_max_bytes: usize,
     generation: u64,
@@ -376,7 +378,7 @@ pub struct GhosttyTerminal {
 }
 
 // SAFETY: `GhosttyTerminal` exclusively owns its heap-allocated C handle, `CallbackState` box,
-// and `internal_render_state`, with zero thread-local state. Every C back-pointer wrapper
+// and `render_state`, with zero thread-local state. Every C back-pointer wrapper
 // (`Selection<'a>`, `KittyGraphics<'a>`, `TerminalSearch<'a>`) borrows `self` by lifetime so
 // `GhosttyTerminal` cannot move across threads or drop while any handle exists. `!Sync` is
 // preserved via `PhantomData<*mut ()>` so concurrent unserialized access remains forbidden.
@@ -398,7 +400,7 @@ impl GhosttyTerminal {
         // SAFETY: NULL selects Ghostty's default allocator; out-pointer is valid.
         check_result(unsafe { sys::ghostty_terminal_new(ptr::null(), &mut raw, cols, rows) })?;
 
-        let internal_render_state = match GhosttyRenderState::new() {
+        let render_state = match GhosttyRenderState::new() {
             Ok(rs) => rs,
             Err(err) => {
                 // SAFETY: Free newly created terminal on error.
@@ -418,7 +420,9 @@ impl GhosttyTerminal {
         let mut term = Self {
             raw,
             callbacks,
-            internal_render_state,
+            render_state,
+            render_state_dirty: false,
+            render_state_synced_gen: None,
             palette: VtPalette::default(),
             scrollback_max_bytes: DEFAULT_SCROLLBACK_MAX_BYTES,
             generation: 0,
@@ -1180,7 +1184,55 @@ impl GhosttyTerminal {
         self.cb().bell_count
     }
 
-    /// Drains and resets accumulated viewport damage via the internal [`GhosttyRenderState`].
+    /// Borrows this terminal's single owned [`GhosttyRenderState`] snapshot handle.
+    #[must_use]
+    pub fn render_state(&self) -> &GhosttyRenderState {
+        &self.render_state
+    }
+
+    /// Returns the [`Self::generation`] at which [`Self::render_state`] was last synchronized.
+    #[must_use]
+    pub fn render_state_synced_generation(&self) -> Option<u64> {
+        self.render_state_synced_gen
+    }
+
+    /// Forces the next [`Self::sync_render_state`] call to refresh the owned [`GhosttyRenderState`]
+    /// even when [`Self::generation`] did not change, unless a DEC 2026 sync hold is active.
+    pub fn invalidate_render_state(&mut self) {
+        if !self.is_synchronized_update_active() {
+            self.render_state_synced_gen = None;
+        }
+    }
+
+    /// Marks the entire viewport dirty so the next [`Self::take_damage`] reports [`VtDamage::Full`].
+    pub fn mark_full_damage(&mut self) {
+        self.force_full_damage = true;
+    }
+
+    /// Refreshes the owned [`GhosttyRenderState`] from `self` while respecting DEC 2026 sync
+    /// holds and preserving accumulated per-row dirty flags until [`Self::take_damage`].
+    ///
+    /// Returns `true` when [`Self::render_state`] is synced to [`Self::generation`].
+    pub fn sync_render_state(&mut self) -> bool {
+        if self.is_synchronized_update_active() {
+            return false;
+        }
+        if self.render_state_synced_gen == Some(self.generation) {
+            return true;
+        }
+        if self.render_state.update_raw(self.raw).is_ok() {
+            self.render_state_dirty = true;
+            self.render_state_synced_gen = Some(self.generation);
+            if let Ok(cur) = self.render_state.cursor() {
+                self.cb_mut().cursor_shape = cur.shape;
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Drains and resets accumulated viewport damage via the single owned [`GhosttyRenderState`].
     ///
     /// While DEC 2026 synchronized output hold is active, returns empty partial damage without
     /// draining Ghostty's dirty bits so dirty rows remain intact once `\x1b[?2026l` arrives.
@@ -1188,24 +1240,23 @@ impl GhosttyTerminal {
         if self.is_synchronized_update_active() {
             return VtDamage::Partial(Vec::new());
         }
-        if !self.force_full_damage && self.last_damage_generation == Some(self.generation) {
+        if !self.render_state_dirty
+            && !self.force_full_damage
+            && self.last_damage_generation == Some(self.generation)
+        {
             return VtDamage::Partial(Vec::new());
         }
-        let update_ok = self.internal_render_state.update_raw(self.raw).is_ok();
-        if update_ok {
-            if let Ok(cur) = self.internal_render_state.cursor() {
-                self.cb_mut().cursor_shape = cur.shape;
-            }
-        }
+        let update_ok = self.sync_render_state();
         let damage = if self.force_full_damage || !update_ok {
             self.force_full_damage = false;
             VtDamage::Full
         } else {
-            self.internal_render_state
+            self.render_state
                 .collect_damage()
                 .unwrap_or(VtDamage::Full)
         };
-        let _ = self.internal_render_state.clean();
+        let _ = self.render_state.clean();
+        self.render_state_dirty = false;
         self.last_damage_generation = Some(self.generation);
         damage
     }
@@ -2622,6 +2673,63 @@ mod tests {
             "expected consecutive updates before clean() to preserve dirty rows 1 and 4, got {dirty_rows:?} (dirty={:?})",
             rs.dirty()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn owned_render_state_sync_preserves_dirty_rows_and_freezes_during_dec_2026_523(
+    ) -> Result<(), VtError> {
+        let mut term = GhosttyTerminal::new(24, 8)?;
+        let mut events = Vec::new();
+
+        assert_eq!(term.render_state_synced_generation(), None);
+        assert!(term.sync_render_state());
+        assert_eq!(term.render_state_synced_generation(), Some(term.generation()));
+        assert_eq!(term.take_damage(), VtDamage::Full);
+        assert_eq!(term.take_damage(), VtDamage::Partial(Vec::new()));
+
+        // Two consecutive feeds + sync_render_state() calls must accumulate both dirty rows
+        // until take_damage() drains them on the single owned render_state handle.
+        term.feed_bytes(b"\x1b[2;1Hrow1", FeedMode::Live, &mut events);
+        assert!(term.sync_render_state());
+        term.feed_bytes(b"\x1b[6;1Hrow5", FeedMode::Live, &mut events);
+        assert!(term.sync_render_state());
+        let damage = term.take_damage();
+        assert!(
+            matches!(
+                &damage,
+                VtDamage::Partial(lines)
+                    if lines.iter().any(|l| l.row == 1) && lines.iter().any(|l| l.row == 5)
+            ),
+            "expected rows 1 and 5 in partial damage, got {damage:?}"
+        );
+        assert_eq!(term.take_damage(), VtDamage::Partial(Vec::new()));
+
+        // DEC 2026 hold freezes render_state at pre-BSU generation and preserves dirty rows until ESU.
+        let pre_gen = term.render_state_synced_generation();
+        term.feed_bytes(b"\x1b[?2026h\x1b[8;1Hrow7", FeedMode::Live, &mut events);
+        assert!(term.is_synchronized_update_active());
+        assert!(!term.sync_render_state());
+        term.invalidate_render_state();
+        assert_eq!(term.render_state_synced_generation(), pre_gen);
+        assert_eq!(term.take_damage(), VtDamage::Partial(Vec::new()));
+
+        term.feed_bytes(b"\x1b[?2026l", FeedMode::Live, &mut events);
+        assert!(!term.is_synchronized_update_active());
+        assert!(term.sync_render_state());
+        let esu_damage = term.take_damage();
+        assert!(
+            matches!(
+                &esu_damage,
+                VtDamage::Partial(lines) if lines.iter().any(|l| l.row == 7)
+            ),
+            "expected row 7 in partial damage after ESU, got {esu_damage:?}"
+        );
+
+        // mark_full_damage forces VtDamage::Full even without a generation bump.
+        term.mark_full_damage();
+        assert_eq!(term.take_damage(), VtDamage::Full);
+        assert_eq!(term.take_damage(), VtDamage::Partial(Vec::new()));
         Ok(())
     }
 }
