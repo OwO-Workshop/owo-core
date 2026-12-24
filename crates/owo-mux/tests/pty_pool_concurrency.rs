@@ -13,9 +13,7 @@ use owo_ctl::{InjectBatchParams, InjectEvent};
 use owo_mux::audio_queue::MockAudioBackend;
 use owo_mux::clock::ManualClock;
 use owo_mux::left_rail::{SessionLinkState, SessionStatus};
-use owo_mux::pty_pool::{
-    shard_index_for_session, PtyWorkerPool, SessionSlot, SharedGhosttyVt,
-};
+use owo_mux::pty_pool::{shard_index_for_session, PtyWorkerPool, SessionSlot};
 use owo_mux::raster::SceneRasterTarget;
 use owo_mux::runtime_bridge::{MuxRuntime, PTY_IDLE_TIMEOUT_MS};
 use owo_mux::shell::BoringShell;
@@ -23,7 +21,7 @@ use owo_mux::terminal_pane::{
     ProgramStatusKind, ProgramStatusState, ProgressState, ReplayFrameDecoder,
     MAX_FRAMED_REPLAY_BYTES, PTY_REPLAY_HEADER_MAGIC, PTY_REPLAY_HEADER_VERSION,
 };
-use owo_mux::terminal_vt::{GhosttyVt, TerminalVt};
+use owo_mux::terminal_vt::GhosttyVt;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -311,9 +309,8 @@ fn synchronized_update_2026_gates_active_wakeups_until_esu_or_watchdog() -> Test
     assert!(slot.active_dirty.load(Ordering::Acquire));
     let _ = slot.take_active_dirty();
 
-    let vt = SharedGhosttyVt::from_slot(Arc::clone(&slot));
-    assert!(vt
-        .visible_lines()
+    assert!(slot
+        .with_vt(GhosttyVt::visible_lines)
         .iter()
         .any(|l| l.contains("FRAME_PART_1_PART_2")));
 
@@ -327,8 +324,8 @@ fn synchronized_update_2026_gates_active_wakeups_until_esu_or_watchdog() -> Test
         }),
         "shard EVFILT_TIMER watchdog must flush expired ?2026h sync update and wake main queue"
     );
-    assert!(vt
-        .visible_lines()
+    assert!(slot
+        .with_vt(GhosttyVt::visible_lines)
         .iter()
         .any(|l| l.contains("WATCHDOG_FRAME")));
 

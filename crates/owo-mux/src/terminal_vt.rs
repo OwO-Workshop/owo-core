@@ -1,5 +1,4 @@
-//! Seam 1: Backend-agnostic VT100/xterm/Kitty terminal engine trait (`TerminalVt`),
-//! re-exported `owo-ghostty-vt` terminal types, and the isolated `GhosttyVt` adapter
+//! Seam 1: Re-exported `owo-ghostty-vt` terminal types and the isolated `GhosttyVt` adapter
 //! backed by static `libghostty-vt` v1.1.0 (`crates/owo-ghostty-vt`).
 //!
 //! All `owo_ghostty_vt` terminal engine plumbing in `owo-mux` is confined to `ghostty_adapter`
@@ -10,7 +9,6 @@ use std::fmt;
 use std::io;
 use std::sync::Arc;
 
-use owo_ctl::agent_profile::AgentActivitySignal;
 pub use owo_ghostty_vt::{
     CellAttrs, CellView, CursorShape, CursorState, FeedMode, HyperlinkTarget,
     ImageLayer as TerminalImageLayer, ProgramStatus, ProgramStatusKind, ProgramStatusState,
@@ -194,145 +192,24 @@ pub fn validate_hyperlink_uri(uri: &str) -> Option<String> {
     owo_ghostty_vt::validate_hyperlink_uri(uri).map(str::to_owned)
 }
 
-/// Seam 1: Backend-agnostic VT100/xterm/Kitty terminal engine trait.
-///
-/// Implementations own the terminal grid, scrollback, parser, damage tracker, and OSC metadata
-/// directly with zero persistent shadow cell matrix.
-pub trait TerminalVt {
-    fn cols(&self) -> u16;
-    fn rows(&self) -> u16;
-    /// Monotonic counter incremented once per committed grid/viewport mutation.
-    fn generation(&self) -> u64;
-    fn resize(&mut self, cols: u16, rows: u16) -> Result<(), TerminalError>;
-    fn feed_bytes(&mut self, data: &[u8], mode: FeedMode, out_events: &mut Vec<VtEvent>);
-    fn modes(&self) -> TermModes;
-    fn cursor(&self) -> CursorState;
-    fn scroll_offset(&self) -> usize;
-    fn scrollback_len(&self) -> usize;
-    fn scrollback_bytes(&self) -> usize;
-    fn scroll_region(&self) -> (u16, u16);
-    fn scroll_lines(&mut self, delta: isize);
-    fn scroll_to_bottom(&mut self);
-    fn clear_scrollback(&mut self);
-    fn is_synchronized_update_active(&self) -> bool;
-    fn flush_expired_sync_update(&mut self, out_events: &mut Vec<VtEvent>) -> bool;
-    fn force_flush_sync_update(&mut self, out_events: &mut Vec<VtEvent>);
-    fn set_palette(&mut self, palette: VtPaletteRgb);
-    fn palette(&self) -> VtPaletteRgb;
-    fn title(&self) -> Option<&str>;
-    fn cwd(&self) -> Option<&str>;
-    fn cwd_host(&self) -> &str;
-    fn osc_agent_signal(&self) -> Option<AgentActivitySignal>;
-    fn last_program_status(&self) -> Option<&ProgramStatus> {
-        None
-    }
-    fn last_progress(&self) -> Option<ProgressReport> {
-        None
-    }
-    fn last_session_resume(&self) -> Option<&SessionResume> {
-        None
-    }
-    fn bell_count(&self) -> u64;
-    /// Drains and resets accumulated viewport damage since the previous call.
-    fn take_damage(&mut self) -> VtDamage;
-    /// Zero-copy visitation of every cell in 0-based visible row `vis_row`.
-    fn visit_visible_row(&self, vis_row: usize, f: &mut dyn FnMut(CellView<'_>));
-    /// Single-pass zero-copy visitation of every cell across all 0-based visible rows
-    /// (`0..self.rows()`), invoking `f(vis_row, cell)` in row-major order.
-    fn visit_visible_rows(&self, f: &mut dyn FnMut(usize, CellView<'_>)) {
-        let row_count = usize::from(self.rows());
-        for vis_row in 0..row_count {
-            self.visit_visible_row(vis_row, &mut |cell| f(vis_row, cell));
-        }
-    }
-    /// Zero-copy visitation of every cell in absolute row `abs_row` (`0..total_row_count()`).
-    fn visit_abs_row(&self, abs_row: usize, f: &mut dyn FnMut(CellView<'_>)) -> bool;
-    fn visible_row_to_abs(&self, vis_row: usize) -> Option<usize>;
-    fn total_row_count(&self) -> usize;
-    fn hyperlink_at_abs(&self, abs_row: usize, col: usize) -> Option<HyperlinkTarget>;
-    /// Returns up to `max_lines` most recent primary scrollback lines (oldest to newest), computed on demand.
-    fn recent_scrollback_tail(&self, max_lines: usize) -> Vec<String>;
-    fn line_text(&self, row: u16) -> Option<String>;
-    fn visible_lines(&self) -> Vec<String>;
-
-    /// Native engine word-selection span (`(start_col, end_col)` inclusive) at `(abs_row, col)`.
-    fn word_span_at(&self, _abs_row: usize, _col: u16) -> Option<(u16, u16)> {
-        None
-    }
-
-    /// Native engine logical line span (`((first_row, start_col), (last_row, end_col))` inclusive).
-    fn logical_line_span_at(&self, _abs_row: usize) -> Option<((usize, u16), (usize, u16))> {
-        None
-    }
-
-    /// Native engine plain-text extraction for linear or rectangular selections.
-    fn extract_selection_text(
-        &self,
-        _start: (usize, u16),
-        _end: (usize, u16),
-        _rectangle: bool,
-    ) -> Option<String> {
-        None
-    }
-
-    /// Native engine scrollback + viewport search returning `(abs_row, start_col, end_col)` matches
-    /// ordered oldest-to-newest (capped at `max_matches`).
-    fn search_matches(&mut self, _query: &str, _max_matches: usize) -> Option<Vec<(usize, u16, u16)>> {
-        None
-    }
-
-    /// Reflow-safe `OSC 133` semantic prompt state for absolute row `abs_row`.
-    fn row_semantic_prompt_at_abs(&self, _abs_row: usize) -> RowSemanticPrompt {
-        RowSemanticPrompt::None
-    }
-
-    /// Scrolls the viewport across `OSC 133` semantic prompts (`< 0` previous, `> 0` next).
-    fn scroll_prompts(&mut self, _delta: isize) {}
-
-    /// Derives the reflow-safe `OSC 133` command output span containing `abs_row`.
-    /// Returns `None` on prompt rows, alt-screen, or terminals without `OSC 133` marks.
-    fn command_output_span_at(&self, _abs_row: usize) -> Option<CommandOutputSpan> {
-        None
-    }
-
-    /// Derives the latest reflow-safe `OSC 133` command output span at or above `max_row` in a
-    /// single linear pass (avoiding O(N^2) prompt re-scans on deep non-OSC-133 scrollback).
-    fn latest_command_output_span(&self, _max_row: usize) -> Option<CommandOutputSpan> {
-        None
-    }
-
-    /// Current viewport Kitty Graphics placements sorted in draw order `(layer, z_index)`.
-    fn image_placements(&self) -> &[TerminalImagePlacement] {
-        &[]
-    }
-
-    /// Updates VT cell pixel dimensions for Kitty Graphics sizing and `CSI 14/16 t` reports.
-    fn set_cell_pixel_size(&mut self, _cell_width_px: u32, _cell_height_px: u32) {}
-
-    /// Advances active Kitty Graphics animations to `now_ms`, returning next frame timestamp in ms.
-    fn tick_kitty_animations(&mut self, _now_ms: u64) -> Option<u64> {
-        None
-    }
-
-    /// Executes `f` against a single coherent VT state (holding any shared mutex once across a
-    /// cached render snapshot so concurrent PTY shards cannot tear frames).
-    fn with_coherent_mut<R>(&mut self, f: &mut dyn FnMut(&mut dyn TerminalVt) -> R) -> R
-    where
-        Self: Sized,
-    {
-        f(self)
-    }
+/// Lightweight visitation counters for [`GhosttyVt`] render-pass hot paths.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct VtVisitCounters {
+    pub visit_visible_rows: usize,
+    pub visit_visible_row: usize,
+    pub visible_row_to_abs: usize,
 }
 
 pub use ghostty_adapter::GhosttyVt;
 
-/// Isolated `libghostty-vt` adapter module implementing Seam 1 [`TerminalVt`] over
+/// Isolated `libghostty-vt` adapter module wrapping
 /// [`owo_ghostty_vt::GhosttyTerminal`], `selection.h`, and `search.h`.
 mod ghostty_adapter {
     use std::alloc::{handle_alloc_error, Layout};
     use std::collections::HashMap;
     use std::fmt;
     use std::io;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
     use std::time::{Duration, Instant};
 
@@ -346,7 +223,7 @@ mod ghostty_adapter {
     use super::{
         CellView, CommandOutputSpan, CursorState, FeedMode, HyperlinkTarget, ProgramStatus,
         ProgressReport, RowSemanticPrompt, SessionResume, TermModes, TerminalError,
-        TerminalImagePlacement, TerminalVt, VtDamage, VtEvent, VtPaletteRgb,
+        TerminalImagePlacement, VtDamage, VtEvent, VtPaletteRgb, VtVisitCounters,
         MAX_VIEWER_SCROLLBACK_BYTES,
     };
 
@@ -548,7 +425,7 @@ mod ghostty_adapter {
         rgba: Arc<Vec<u8>>,
     }
 
-    /// Seam 1 [`TerminalVt`] implementation backed by static `libghostty-vt` v1.1.0.
+    /// VT100/xterm/Kitty terminal engine backed by static `libghostty-vt` v1.1.0.
     pub struct GhosttyVt {
         inner: GhosttyTerminal,
         cell_width_px: u32,
@@ -561,6 +438,9 @@ mod ghostty_adapter {
         kitty_placements: Vec<TerminalImagePlacement>,
         sync_gate: SyncFrameGate,
         started_at: Instant,
+        visit_rows_calls: AtomicUsize,
+        visit_row_calls: AtomicUsize,
+        visible_row_to_abs_calls: AtomicUsize,
     }
 
     impl fmt::Debug for GhosttyVt {
@@ -623,7 +503,27 @@ mod ghostty_adapter {
                 kitty_placements: Vec::new(),
                 sync_gate: SyncFrameGate::new(),
                 started_at: Instant::now(),
+                visit_rows_calls: AtomicUsize::new(0),
+                visit_row_calls: AtomicUsize::new(0),
+                visible_row_to_abs_calls: AtomicUsize::new(0),
             })
+        }
+
+        /// Returns current render-pass visitation call counters.
+        #[must_use]
+        pub fn visit_counters(&self) -> VtVisitCounters {
+            VtVisitCounters {
+                visit_visible_rows: self.visit_rows_calls.load(Ordering::Relaxed),
+                visit_visible_row: self.visit_row_calls.load(Ordering::Relaxed),
+                visible_row_to_abs: self.visible_row_to_abs_calls.load(Ordering::Relaxed),
+            }
+        }
+
+        /// Resets render-pass visitation call counters to zero.
+        pub fn reset_visit_counters(&self) {
+            self.visit_rows_calls.store(0, Ordering::Relaxed);
+            self.visit_row_calls.store(0, Ordering::Relaxed);
+            self.visible_row_to_abs_calls.store(0, Ordering::Relaxed);
         }
 
         /// Returns remaining milliseconds until an active `?2026h` synchronized update expires
@@ -798,22 +698,23 @@ mod ghostty_adapter {
         }
     }
 
-    impl TerminalVt for GhosttyVt {
-        fn cols(&self) -> u16 {
+    impl GhosttyVt {
+        pub fn cols(&self) -> u16 {
             self.inner.cols()
         }
 
-        fn rows(&self) -> u16 {
+        pub fn rows(&self) -> u16 {
             self.inner.rows()
         }
 
-        fn generation(&self) -> u64 {
+        /// Monotonic counter incremented once per committed grid/viewport mutation.
+        pub fn generation(&self) -> u64 {
             self.inner
                 .generation()
                 .saturating_add(self.kitty_generation_bump)
         }
 
-        fn resize(&mut self, cols: u16, rows: u16) -> Result<(), TerminalError> {
+        pub fn resize(&mut self, cols: u16, rows: u16) -> Result<(), TerminalError> {
             self.inner
                 .resize_with_cell_px(cols, rows, self.cell_width_px, self.cell_height_px)
                 .map_err(map_vt_error)?;
@@ -821,7 +722,7 @@ mod ghostty_adapter {
             Ok(())
         }
 
-        fn feed_bytes(&mut self, data: &[u8], mode: FeedMode, out_events: &mut Vec<VtEvent>) {
+        pub fn feed_bytes(&mut self, data: &[u8], mode: FeedMode, out_events: &mut Vec<VtEvent>) {
             if matches!(mode, FeedMode::Replay) {
                 if !self.sync_gate.pending_csi.is_empty() {
                     let pending = std::mem::take(&mut self.sync_gate.pending_csi);
@@ -905,7 +806,7 @@ mod ghostty_adapter {
             }
         }
 
-        fn modes(&self) -> TermModes {
+        pub fn modes(&self) -> TermModes {
             let mut m = self.inner.modes();
             if self.sync_gate.is_active() {
                 m |= TermModes::SYNCHRONIZED_OUTPUT;
@@ -913,37 +814,37 @@ mod ghostty_adapter {
             m
         }
 
-        fn cursor(&self) -> CursorState {
+        pub fn cursor(&self) -> CursorState {
             self.inner.cursor()
         }
 
-        fn scroll_offset(&self) -> usize {
+        pub fn scroll_offset(&self) -> usize {
             self.inner.scroll_offset()
         }
 
-        fn scrollback_len(&self) -> usize {
+        pub fn scrollback_len(&self) -> usize {
             self.inner.scrollback_len()
         }
 
-        fn scrollback_bytes(&self) -> usize {
+        pub fn scrollback_bytes(&self) -> usize {
             self.inner.scrollback_bytes()
         }
 
-        fn scroll_region(&self) -> (u16, u16) {
+        pub fn scroll_region(&self) -> (u16, u16) {
             self.inner.scroll_region()
         }
 
-        fn scroll_lines(&mut self, delta: isize) {
+        pub fn scroll_lines(&mut self, delta: isize) {
             self.inner.scroll_lines(delta);
             self.sync_kitty_placements();
         }
 
-        fn scroll_to_bottom(&mut self) {
+        pub fn scroll_to_bottom(&mut self) {
             self.inner.scroll_to_bottom();
             self.sync_kitty_placements();
         }
 
-        fn clear_scrollback(&mut self) {
+        pub fn clear_scrollback(&mut self) {
             let mut discarded = Vec::new();
             self.force_flush_sync_update(&mut discarded);
             if self.modes().contains(TermModes::ALT_SCREEN) {
@@ -956,11 +857,11 @@ mod ghostty_adapter {
             self.sync_kitty_placements();
         }
 
-        fn is_synchronized_update_active(&self) -> bool {
+        pub fn is_synchronized_update_active(&self) -> bool {
             self.sync_gate.is_active() || self.inner.is_synchronized_update_active()
         }
 
-        fn flush_expired_sync_update(&mut self, out_events: &mut Vec<VtEvent>) -> bool {
+        pub fn flush_expired_sync_update(&mut self, out_events: &mut Vec<VtEvent>) -> bool {
             if self.sync_gate.is_expired() {
                 self.force_flush_sync_update(out_events);
                 return true;
@@ -979,7 +880,7 @@ mod ghostty_adapter {
             false
         }
 
-        fn force_flush_sync_update(&mut self, out_events: &mut Vec<VtEvent>) {
+        pub fn force_flush_sync_update(&mut self, out_events: &mut Vec<VtEvent>) {
             if self.sync_gate.is_active() {
                 let buffered = self.sync_gate.take_buffered();
                 if !buffered.is_empty() {
@@ -995,7 +896,7 @@ mod ghostty_adapter {
             }
         }
 
-        fn set_palette(&mut self, palette: VtPaletteRgb) {
+        pub fn set_palette(&mut self, palette: VtPaletteRgb) {
             if let Err(err) = self.inner.set_palette(palette) {
                 eprintln!("owo-mux: set_palette failed: {err}");
             } else {
@@ -1003,50 +904,51 @@ mod ghostty_adapter {
             }
         }
 
-        fn palette(&self) -> VtPaletteRgb {
+        pub fn palette(&self) -> VtPaletteRgb {
             self.inner.palette()
         }
 
-        fn title(&self) -> Option<&str> {
+        pub fn title(&self) -> Option<&str> {
             self.inner.title()
         }
 
-        fn cwd(&self) -> Option<&str> {
+        pub fn cwd(&self) -> Option<&str> {
             self.inner.cwd()
         }
 
-        fn cwd_host(&self) -> &str {
+        pub fn cwd_host(&self) -> &str {
             self.inner.cwd_host()
         }
 
-        fn osc_agent_signal(&self) -> Option<AgentActivitySignal> {
+        pub fn osc_agent_signal(&self) -> Option<AgentActivitySignal> {
             self.inner.osc_agent_signal()
         }
 
-        fn last_program_status(&self) -> Option<&ProgramStatus> {
+        pub fn last_program_status(&self) -> Option<&ProgramStatus> {
             self.inner.last_program_status()
         }
 
-        fn last_progress(&self) -> Option<ProgressReport> {
+        pub fn last_progress(&self) -> Option<ProgressReport> {
             self.inner.last_progress()
         }
 
-        fn last_session_resume(&self) -> Option<&SessionResume> {
+        pub fn last_session_resume(&self) -> Option<&SessionResume> {
             self.inner.last_session_resume()
         }
 
-        fn bell_count(&self) -> u64 {
+        pub fn bell_count(&self) -> u64 {
             self.inner.bell_count()
         }
 
-        fn take_damage(&mut self) -> VtDamage {
+        pub fn take_damage(&mut self) -> VtDamage {
             if self.is_synchronized_update_active() {
                 return VtDamage::Partial(Vec::new());
             }
             self.inner.take_damage()
         }
 
-        fn visit_visible_row(&self, vis_row: usize, f: &mut dyn FnMut(CellView<'_>)) {
+        pub fn visit_visible_row(&self, vis_row: usize, f: &mut dyn FnMut(CellView<'_>)) {
+            self.visit_row_calls.fetch_add(1, Ordering::Relaxed);
             let inner_sync_hold = self.inner.is_synchronized_update_active();
             let rs = self.inner.render_state();
             if inner_sync_hold
@@ -1060,7 +962,8 @@ mod ghostty_adapter {
             self.inner.visit_visible_row(vis_row, f);
         }
 
-        fn visit_visible_rows(&self, f: &mut dyn FnMut(usize, CellView<'_>)) {
+        pub fn visit_visible_rows(&self, f: &mut dyn FnMut(usize, CellView<'_>)) {
+            self.visit_rows_calls.fetch_add(1, Ordering::Relaxed);
             let inner_sync_hold = self.inner.is_synchronized_update_active();
             let rs = self.inner.render_state();
             let use_render_state = if inner_sync_hold {
@@ -1093,35 +996,37 @@ mod ghostty_adapter {
             });
         }
 
-        fn visit_abs_row(&self, abs_row: usize, f: &mut dyn FnMut(CellView<'_>)) -> bool {
+        pub fn visit_abs_row(&self, abs_row: usize, f: &mut dyn FnMut(CellView<'_>)) -> bool {
             self.inner.visit_abs_row(abs_row, f)
         }
 
-        fn visible_row_to_abs(&self, vis_row: usize) -> Option<usize> {
+        pub fn visible_row_to_abs(&self, vis_row: usize) -> Option<usize> {
+            self.visible_row_to_abs_calls
+                .fetch_add(1, Ordering::Relaxed);
             self.inner.visible_row_to_abs(vis_row)
         }
 
-        fn total_row_count(&self) -> usize {
+        pub fn total_row_count(&self) -> usize {
             self.inner.total_row_count()
         }
 
-        fn hyperlink_at_abs(&self, abs_row: usize, col: usize) -> Option<HyperlinkTarget> {
+        pub fn hyperlink_at_abs(&self, abs_row: usize, col: usize) -> Option<HyperlinkTarget> {
             self.inner.hyperlink_at_abs(abs_row, col)
         }
 
-        fn recent_scrollback_tail(&self, max_lines: usize) -> Vec<String> {
+        pub fn recent_scrollback_tail(&self, max_lines: usize) -> Vec<String> {
             self.inner.recent_scrollback_tail(max_lines)
         }
 
-        fn line_text(&self, row: u16) -> Option<String> {
+        pub fn line_text(&self, row: u16) -> Option<String> {
             self.inner.line_text(row)
         }
 
-        fn visible_lines(&self) -> Vec<String> {
+        pub fn visible_lines(&self) -> Vec<String> {
             self.inner.visible_lines()
         }
 
-        fn word_span_at(&self, abs_row: usize, col: u16) -> Option<(u16, u16)> {
+        pub fn word_span_at(&self, abs_row: usize, col: u16) -> Option<(u16, u16)> {
             let pt = self.grid_point_for_abs(abs_row, col)?;
             let sel = self.inner.select_word(pt).ok()??;
             let bounds = sel.bounds(pt.space)?;
@@ -1142,7 +1047,7 @@ mod ghostty_adapter {
             }
         }
 
-        fn logical_line_span_at(&self, abs_row: usize) -> Option<((usize, u16), (usize, u16))> {
+        pub fn logical_line_span_at(&self, abs_row: usize) -> Option<((usize, u16), (usize, u16))> {
             let pt = self.grid_point_for_abs(abs_row, 0)?;
             let sel = self.inner.select_line(pt, false).ok()??;
             let bounds = sel.bounds(pt.space)?;
@@ -1152,7 +1057,7 @@ mod ghostty_adapter {
             ))
         }
 
-        fn extract_selection_text(
+        pub fn extract_selection_text(
             &self,
             start: (usize, u16),
             end: (usize, u16),
@@ -1165,7 +1070,7 @@ mod ghostty_adapter {
             (!text.is_empty()).then_some(text)
         }
 
-        fn search_matches(
+        pub fn search_matches(
             &mut self,
             query: &str,
             max_matches: usize,
@@ -1198,16 +1103,16 @@ mod ghostty_adapter {
             Some(out)
         }
 
-        fn row_semantic_prompt_at_abs(&self, abs_row: usize) -> RowSemanticPrompt {
+        pub fn row_semantic_prompt_at_abs(&self, abs_row: usize) -> RowSemanticPrompt {
             self.inner.row_semantic_prompt_at_abs(abs_row)
         }
 
-        fn scroll_prompts(&mut self, delta: isize) {
+        pub fn scroll_prompts(&mut self, delta: isize) {
             self.inner.scroll_prompts(delta);
             self.sync_kitty_placements();
         }
 
-        fn command_output_span_at(&self, abs_row: usize) -> Option<CommandOutputSpan> {
+        pub fn command_output_span_at(&self, abs_row: usize) -> Option<CommandOutputSpan> {
             if self.modes().contains(TermModes::ALT_SCREEN)
                 || abs_row >= self.inner.total_row_count()
                 || self.row_semantic_prompt_at_abs(abs_row) != RowSemanticPrompt::None
@@ -1225,7 +1130,7 @@ mod ghostty_adapter {
             self.select_output_span_unchecked(abs_row)
         }
 
-        fn latest_command_output_span(&self, max_row: usize) -> Option<CommandOutputSpan> {
+        pub fn latest_command_output_span(&self, max_row: usize) -> Option<CommandOutputSpan> {
             if self.modes().contains(TermModes::ALT_SCREEN) {
                 return None;
             }
@@ -1251,11 +1156,11 @@ mod ghostty_adapter {
             }
         }
 
-        fn image_placements(&self) -> &[TerminalImagePlacement] {
+        pub fn image_placements(&self) -> &[TerminalImagePlacement] {
             &self.kitty_placements
         }
 
-        fn set_cell_pixel_size(&mut self, cell_width_px: u32, cell_height_px: u32) {
+        pub fn set_cell_pixel_size(&mut self, cell_width_px: u32, cell_height_px: u32) {
             let w = cell_width_px.max(1);
             let h = cell_height_px.max(1);
             if (w, h) == (self.cell_width_px, self.cell_height_px) {
@@ -1273,7 +1178,7 @@ mod ghostty_adapter {
             self.sync_kitty_placements();
         }
 
-        fn tick_kitty_animations(&mut self, now_ms: u64) -> Option<u64> {
+        pub fn tick_kitty_animations(&mut self, now_ms: u64) -> Option<u64> {
             let prev_gen = self.inner.kitty_graphics().map_or(0, |kg| kg.generation());
             let next_ms = self.inner.kitty_graphics_animation_tick(now_ms);
             let post_gen = self.inner.kitty_graphics().map_or(0, |kg| kg.generation());

@@ -6,10 +6,8 @@ use owo_mux::clock::ManualClock;
 use owo_mux::render_target::Rect;
 use owo_mux::runtime_bridge::build_mux_ability_manifest;
 use owo_mux::shell::BoringShell;
-use owo_mux::terminal_surface::{OwOMetalSurface, TerminalSurface};
-use owo_mux::terminal_vt::{
-    FeedMode, GhosttyVt, PromptJumpDirection, RowSemanticPrompt, TerminalVt,
-};
+use owo_mux::terminal_surface::OwOMetalSurface;
+use owo_mux::terminal_vt::{FeedMode, GhosttyVt, PromptJumpDirection, RowSemanticPrompt};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
@@ -39,11 +37,13 @@ fn osc133_prompt_jump_and_output_selection_survive_resize_reflow() -> TestResult
     surface.feed_bytes(&osc133_transcript(), FeedMode::Live, &mut events);
 
     // Every prompt row is tagged natively in libghostty-vt's reflow-safe grid.
-    let prompt_rows_wide: Vec<usize> = (0..surface.vt().total_row_count())
-        .filter(|&r| surface.vt().row_semantic_prompt_at_abs(r) == RowSemanticPrompt::Prompt)
-        .collect();
+    let prompt_rows_wide: Vec<usize> = surface.with_vt(|vt| {
+        (0..vt.total_row_count())
+            .filter(|&r| vt.row_semantic_prompt_at_abs(r) == RowSemanticPrompt::Prompt)
+            .collect()
+    });
     assert_eq!(prompt_rows_wide.len(), 5, "expected 4 completed + 1 live prompt");
-    assert_eq!(surface.vt().scroll_offset(), 0);
+    assert_eq!(surface.with_vt(GhosttyVt::scroll_offset), 0);
 
     // Jump backward twice, then forward once.
     let j1 = surface.prompt_jump(PromptJumpDirection::Prev);
@@ -51,7 +51,7 @@ fn osc133_prompt_jump_and_output_selection_survive_resize_reflow() -> TestResult
     assert!(j1.scroll_offset > 0);
     let p1 = j1.prompt_row.ok_or("expected prompt_row on first jump")?;
     assert_eq!(
-        surface.vt().row_semantic_prompt_at_abs(p1),
+        surface.with_vt(|vt| vt.row_semantic_prompt_at_abs(p1)),
         RowSemanticPrompt::Prompt
     );
 
@@ -67,11 +67,13 @@ fn osc133_prompt_jump_and_output_selection_survive_resize_reflow() -> TestResult
 
     // Resize narrow (32 cols) to force heavy soft-wrap reflow of every long output line,
     // then verify both prompt jumping and command-output selection still work accurately.
-    surface.vt_mut().scroll_to_bottom();
-    surface.vt_mut().resize(32, 6)?;
-    let prompt_rows_narrow: Vec<usize> = (0..surface.vt().total_row_count())
-        .filter(|&r| surface.vt().row_semantic_prompt_at_abs(r) == RowSemanticPrompt::Prompt)
-        .collect();
+    surface.with_vt_mut(GhosttyVt::scroll_to_bottom);
+    surface.with_vt_mut(|vt| vt.resize(32, 6))?;
+    let prompt_rows_narrow: Vec<usize> = surface.with_vt(|vt| {
+        (0..vt.total_row_count())
+            .filter(|&r| vt.row_semantic_prompt_at_abs(r) == RowSemanticPrompt::Prompt)
+            .collect()
+    });
     assert_eq!(
         prompt_rows_narrow.len(),
         5,
@@ -105,12 +107,11 @@ fn osc133_prompt_jump_and_output_selection_survive_resize_reflow() -> TestResult
         .prompt_row
         .ok_or("expected prompt_row after narrow jump")?;
     assert_eq!(
-        surface.vt().row_semantic_prompt_at_abs(jumped_row),
+        surface.with_vt(|vt| vt.row_semantic_prompt_at_abs(jumped_row)),
         RowSemanticPrompt::Prompt
     );
     let top_abs = surface
-        .vt()
-        .visible_row_to_abs(0)
+        .with_vt(|vt| vt.visible_row_to_abs(0))
         .ok_or("expected visible row 0")?;
     assert_eq!(top_abs, jumped_row);
 
@@ -126,8 +127,8 @@ fn osc133_prompt_jump_and_output_selection_survive_resize_reflow() -> TestResult
     assert_eq!(surface.selected_text().as_deref(), Some(row_output.as_str()));
 
     // Widen back to 80 cols and confirm marks + selection remain intact.
-    surface.vt_mut().scroll_to_bottom();
-    surface.vt_mut().resize(80, 6)?;
+    surface.with_vt_mut(GhosttyVt::scroll_to_bottom);
+    surface.with_vt_mut(|vt| vt.resize(80, 6))?;
     let latest_rewidened = surface
         .select_command_output(None)
         .ok_or("expected latest output after widening back")?;
@@ -421,7 +422,7 @@ fn large_plain_scrollback_and_search_bar_focus_guards_stay_fast_and_safe() -> Te
         let _ = writeln!(&mut plain, "plain-scrollback-row-{i:05}\r");
     }
     surface.feed_bytes(plain.as_bytes(), FeedMode::Live, &mut events);
-    assert!(surface.vt().scrollback_len() >= 2_000);
+    assert!(surface.with_vt(GhosttyVt::scrollback_len) >= 2_000);
     let started = std::time::Instant::now();
     assert_eq!(surface.select_command_output(None), None);
     assert!(

@@ -1117,8 +1117,8 @@ fn combined_emoji_pua_and_styled_underlines_showcase_maintains_parity() -> TestR
 fn ctline_shaping_enables_0xproto_ligatures_and_splits_under_cursor() -> TestResult {
     use owo_mux::palette::{PaletteRegistry, DEFAULT_BORING_PALETTE, DEFAULT_FUN_BIOME};
     use owo_mux::raster::measure_terminal_font_metrics;
-    use owo_mux::terminal_surface::{OwOMetalSurface, TerminalSurface};
-    use owo_mux::terminal_vt::{GhosttyVt, TerminalVt};
+    use owo_mux::terminal_surface::OwOMetalSurface;
+    use owo_mux::terminal_vt::GhosttyVt;
 
     let bg = ColorRgba::rgb(14, 16, 24);
     let fg = ColorRgba::rgb(236, 240, 248);
