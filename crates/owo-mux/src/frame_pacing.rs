@@ -913,7 +913,7 @@ impl Drop for PtyFdWakeup {
 /// - Boring mode and `Reduce Motion` remain strictly event-driven (`DiscreteDirty` or `0 Hz` `Idle`).
 #[must_use]
 pub const fn compute_frame_demand(
-    display_mode: crate::DisplayMode,
+    ambient_enabled: bool,
     display_hz: u32,
     reduce_motion: bool,
     high_rate_motion: bool,
@@ -934,7 +934,7 @@ pub const fn compute_frame_demand(
         }
     } else if dirty {
         ActivityDemand::DiscreteDirty
-    } else if matches!(display_mode, crate::DisplayMode::Fun) && !reduce_motion {
+    } else if ambient_enabled && !reduce_motion {
         let cap_hz = if display_hz == 0 { 1 } else { display_hz };
         match fun_ambient {
             FunAmbientState::ScreensaverBurst => ActivityDemand::AmbientAnimation {
@@ -979,7 +979,6 @@ pub const fn compute_frame_demand(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::DisplayMode;
 
     #[test]
     fn frame_interval_handles_zero_and_standard_rates() {
@@ -1000,7 +999,7 @@ mod tests {
     fn compute_frame_demand_caps_fun_idle_and_reserves_promotion_for_motion_and_minigames() {
         // Fun ambient at rest caps to 8 Hz (active), 2 Hz (snoozing), and 0 Hz (inactive).
         let fun_active = compute_frame_demand(
-            DisplayMode::Fun,
+            true,
             120,
             false,
             false,
@@ -1015,7 +1014,7 @@ mod tests {
             }
         );
         let fun_snoozing = compute_frame_demand(
-            DisplayMode::Fun,
+            true,
             120,
             false,
             false,
@@ -1031,7 +1030,7 @@ mod tests {
         );
         assert_eq!(
             compute_frame_demand(
-                DisplayMode::Fun,
+                true,
                 120,
                 false,
                 false,
@@ -1043,7 +1042,7 @@ mod tests {
         );
         assert_eq!(
             compute_frame_demand(
-                DisplayMode::Fun,
+                true,
                 120,
                 false,
                 false,
@@ -1059,7 +1058,7 @@ mod tests {
         // Dirty discrete updates take precedence over slow ambient/pip cadence for instant wake.
         assert_eq!(
             compute_frame_demand(
-                DisplayMode::Fun,
+                true,
                 120,
                 false,
                 false,
@@ -1071,7 +1070,7 @@ mod tests {
         );
         assert_eq!(
             compute_frame_demand(
-                DisplayMode::Boring,
+                false,
                 120,
                 false,
                 false,
@@ -1085,7 +1084,7 @@ mod tests {
         // Fast motion and minigames still scale up to full display refresh (60-120 Hz ProMotion).
         assert_eq!(
             compute_frame_demand(
-                DisplayMode::Fun,
+                true,
                 120,
                 false,
                 true,
@@ -1097,7 +1096,7 @@ mod tests {
         );
         assert_eq!(
             compute_frame_demand(
-                DisplayMode::Fun,
+                true,
                 120,
                 false,
                 true,
@@ -1109,7 +1108,7 @@ mod tests {
         );
         assert_eq!(
             compute_frame_demand(
-                DisplayMode::Fun,
+                true,
                 60,
                 false,
                 true,
@@ -1123,7 +1122,7 @@ mod tests {
         // Boring mode and Reduce Motion stay strictly event-driven.
         assert_eq!(
             compute_frame_demand(
-                DisplayMode::Boring,
+                false,
                 120,
                 false,
                 false,
@@ -1135,7 +1134,7 @@ mod tests {
         );
         assert_eq!(
             compute_frame_demand(
-                DisplayMode::Boring,
+                false,
                 120,
                 false,
                 false,
@@ -1147,7 +1146,7 @@ mod tests {
         );
         assert_eq!(
             compute_frame_demand(
-                DisplayMode::Boring,
+                false,
                 120,
                 false,
                 false,
@@ -1159,7 +1158,7 @@ mod tests {
         );
         assert_eq!(
             compute_frame_demand(
-                DisplayMode::Fun,
+                true,
                 120,
                 true,
                 false,
@@ -1171,7 +1170,7 @@ mod tests {
         );
         assert_eq!(
             compute_frame_demand(
-                DisplayMode::Fun,
+                true,
                 120,
                 true,
                 false,
@@ -1189,7 +1188,7 @@ mod tests {
         // 1. Fun active idle over 1 simulated second must render <= 8 frames (125 ms cadence).
         let mut pacer = FramePacer::new(120, false);
         let fun_active = compute_frame_demand(
-            DisplayMode::Fun,
+            true,
             120,
             false,
             false,
@@ -1222,7 +1221,7 @@ mod tests {
         // 2. Fun snoozing idle over 1 simulated second must render <= 2 frames (500 ms cadence).
         let mut snooze_pacer = FramePacer::new(120, false);
         let fun_snooze = compute_frame_demand(
-            DisplayMode::Fun,
+            true,
             120,
             false,
             false,
@@ -1371,7 +1370,7 @@ mod tests {
     #[test]
     fn screensaver_roaming_paces_to_20hz_bursts_to_60hz_and_pauses_occluded_or_reduce_motion() {
         let roam = compute_frame_demand(
-            DisplayMode::Fun,
+            true,
             120,
             false,
             false,
@@ -1387,7 +1386,7 @@ mod tests {
         );
 
         let burst = compute_frame_demand(
-            DisplayMode::Fun,
+            true,
             120,
             false,
             false,
@@ -1405,7 +1404,7 @@ mod tests {
         // Reduce Motion and Boring mode drop Screensaver motion to 0 fps (`Idle`).
         assert_eq!(
             compute_frame_demand(
-                DisplayMode::Fun,
+                true,
                 120,
                 true,
                 false,
@@ -1417,7 +1416,7 @@ mod tests {
         );
         assert_eq!(
             compute_frame_demand(
-                DisplayMode::Fun,
+                true,
                 120,
                 true,
                 false,
@@ -1429,7 +1428,7 @@ mod tests {
         );
         assert_eq!(
             compute_frame_demand(
-                DisplayMode::Boring,
+                false,
                 120,
                 false,
                 false,

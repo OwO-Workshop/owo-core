@@ -4277,7 +4277,7 @@ mod shape_cache_tests {
     use crate::render_target::{
         CellGridSpan, CellGridStyle, ColorRgba, MuxRenderTarget, Rect, RenderScene, SceneText,
     };
-    use crate::DisplayMode;
+    use crate::ChromeStyle;
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -4457,7 +4457,7 @@ mod shape_cache_tests {
         // Verify bit-for-bit identical CPU SceneRasterTarget pixels between cold and warm frames.
         let bg = ColorRgba::rgb(14, 16, 22);
         let fg = ColorRgba::rgb(236, 240, 248);
-        let mut scene = RenderScene::new(420, 280, 2.0, bg, "clean-studio", DisplayMode::Boring);
+        let mut scene = RenderScene::new(420, 280, 2.0, bg, "clean-studio", ChromeStyle::Minimal);
         for (idx, text) in samples.iter().enumerate() {
             scene.push_text(SceneText::cell_grid(
                 format!("row_{idx}"),

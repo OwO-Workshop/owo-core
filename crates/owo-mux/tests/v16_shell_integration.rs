@@ -44,7 +44,7 @@ use owo_mux::shell::{
     BuddyPickerTab, PanelFocus,
 };
 use owo_mux::terminal_pane::TelemetryStripData;
-use owo_mux::DisplayMode;
+use owo_mux::ChromeStyle;
 use owo_mux::MonitorOverlay;
 use owo_ptyd::{PtydConfig, PtydDaemon, PtydService};
 use owod::hub::{HubConfig, HubServer, MicrokernelHub};
@@ -223,9 +223,7 @@ fn v16_layout_geometry_and_strict_boring_fun_invariance() -> TestResult {
         "Boring mode must emit ZERO Z_BACKDROP / Z_CHROME_ORNAMENT / Z_MODAL_ORNAMENT art"
     );
     assert_eq!(shell.fun_assets_loaded(), 0);
-
-    shell.set_buddy_installed(true);
-    assert_eq!(shell.set_display_mode(DisplayMode::Fun), DisplayMode::Fun);
+    assert!(shell.select_biome("ancient-temple"));
     let (fun_scene, fun_rects) = shell.build_scene(1_440, 900, 1.0, 1_000)?;
     assert_eq!(
         boring_rects, fun_rects,
@@ -326,8 +324,7 @@ fn headless_capture_png_renders_non_flat_rich_pixels_in_boring_fun_and_modals() 
 
     // 2. Fun mode capture_png pixel richness including real 64x64 buddy sprites in habitat + session tiles.
     common::load_shipped_packs_into_shell(&mut shell);
-    shell.set_buddy_installed(true);
-    shell.set_display_mode(DisplayMode::Fun);
+    let _ = shell.select_biome("ancient-temple");
     let (fun_scene, _) = shell.build_scene(1_440, 900, 1.0, 2_180)?;
     let fun_png = host.capture_png(&fun_scene)?;
     let (fw, fh, fun_rgba) = decode_png_rgba(&fun_png)?;
@@ -380,7 +377,6 @@ fn interactive_clicks_chords_cmd_held_and_scrollback_routing() -> TestResult {
     let clock = ManualClock::new(10_000);
     let mut shell = BoringShell::new();
     common::load_shipped_packs_into_shell(&mut shell);
-    shell.set_buddy_installed(true);
 
     // Seed enough terminal lines to populate scrollback history.
     for i in 0..48 {
@@ -410,9 +406,8 @@ fn interactive_clicks_chords_cmd_held_and_scrollback_routing() -> TestResult {
     )?;
     assert!(!shell.cmd_held());
 
-    // 2. Top bar brand click toggles Boring <-> Fun, palette next/prev cycles biomes.
-    let _ = shell.inject_batch(&batch(vec![click_target("top_bar_brand")]), &clock)?;
-    assert_eq!(shell.effective_display_mode(), DisplayMode::Fun);
+    // 2. Select pixel biome `ancient-temple`, then palette next/prev cycles unified biomes.
+    assert!(shell.select_biome("ancient-temple"));
     let biome0 = shell.palette_id().to_owned();
     let _ = shell.inject_batch(&batch(vec![click_target("top_bar_palette_next")]), &clock)?;
     let biome1 = shell.palette_id().to_owned();
@@ -597,10 +592,9 @@ fn interactive_clicks_chords_cmd_held_and_scrollback_routing() -> TestResult {
         ManualClock::new(1_000),
         target,
         MockAudioBackend::new(),
-        true,
     )?
     .with_owo_home(tmp.path().to_path_buf());
-    let _ = rt.apply_config_map(json!({ "display.mode": "fun" }).as_object().ok_or("obj")?)?;
+    let _ = rt.apply_config_map(json!({ "display.biome": "ancient-temple" }).as_object().ok_or("obj")?)?;
     let (rt_fun_scene, _) = rt.build_scene(1_440, 900, 1.0)?;
     assert!(
         !rt_fun_scene
@@ -692,7 +686,7 @@ fn live_ptyd_zsh_shell_and_owod_log_subscribe_metric_stream() -> TestResult {
     // 3. Start `MuxRuntime` connected to `owod.sock` via `run_owod_mux_loop`.
     let target = SceneRasterTarget::new()?;
     let rt = Arc::new(Mutex::new(
-        MuxRuntime::new(UptimeClock::new(), target, MockAudioBackend::new(), false)?
+        MuxRuntime::new(UptimeClock::new(), target, MockAudioBackend::new())?
             .with_owo_home(tmp.path().to_path_buf()),
     ));
     let mux_stop = Arc::new(AtomicBool::new(false));
@@ -832,8 +826,7 @@ fn wave3_overgrown_modals_helper_hallway_session_picker_buddy_customizer_and_tic
     let clock = ManualClock::new(50_000);
     let mut shell = BoringShell::with_v16_demo_workspace();
     common::load_shipped_packs_into_shell(&mut shell);
-    shell.set_buddy_installed(true);
-    shell.set_display_mode_recorded(DisplayMode::Fun, clock.now_ms());
+    let _ = shell.select_biome_recorded("ancient-temple", clock.now_ms());
 
     // 1. Overgrown Command Palette: search, arrow navigation, Enter execute, Z_MODAL_ORNAMENT.
     let res = shell.inject_batch(&batch(vec![key_tap("k", &["cmd"], 1)]), &clock)?;
@@ -1097,8 +1090,7 @@ fn wave3_habitat_settings_bidirectional_sync_pty_speak_and_drag_to_folder() -> T
     let clock = ManualClock::new(90_000);
     let mut shell = BoringShell::with_v16_demo_workspace();
     common::load_shipped_packs_into_shell(&mut shell);
-    shell.set_buddy_installed(true);
-    shell.set_display_mode_recorded(DisplayMode::Fun, clock.now_ms());
+    let _ = shell.select_biome_recorded("ancient-temple", clock.now_ms());
 
     // 1. Habitat buddy single-click opens Buddy Picker WITHOUT cycling species (#148); close it, then ground click walks!
     let b0 = shell.left_rail().habitat().helper_buddy_id().to_owned();
@@ -1150,18 +1142,14 @@ fn wave3_habitat_settings_bidirectional_sync_pty_speak_and_drag_to_folder() -> T
     )?;
     assert!(shell.reduce_motion());
     let _ = shell.inject_batch(
-        &batch(vec![
-            click_target("settings_val_display.palette_nord-clean"),
-            click_target("settings_val_display.mode_boring"),
-        ]),
+        &batch(vec![click_target("settings_val_display.biome_cycle")]),
         &clock,
     )?;
-    assert_eq!(shell.effective_display_mode(), DisplayMode::Boring);
-    assert_eq!(shell.palette_id(), "nord-clean");
+    let biome_after_cycle = shell.palette_id().to_owned();
+    assert_ne!(biome_after_cycle, biome_after_next);
 
-    // Undo restores Fun mode!
+    // Undo restores previous biome!
     let _ = shell.inject_batch(&batch(vec![click_target("settings_undo")]), &clock)?;
-    assert_eq!(shell.effective_display_mode(), DisplayMode::Fun);
     assert_eq!(shell.palette_id(), biome_after_next);
     let _ = shell.inject_batch(&batch(vec![click_target("settings_close")]), &clock)?;
 
@@ -1289,7 +1277,7 @@ fn wave3_headless_capture_state_presets_and_multi_session_live_pty_map() -> Test
         collapse_right: true,
     };
     shell.apply_capture_state(&state, 2_000);
-    assert_eq!(shell.effective_display_mode(), DisplayMode::Fun);
+    assert_eq!(shell.chrome_style(), ChromeStyle::Pixel);
     assert_eq!(shell.palette_id(), "christmas");
     assert!(shell.settings().is_open);
     assert_eq!(shell.right_panel().active_tab, RightPanelTab::Speak);
@@ -1350,12 +1338,11 @@ fn round2_polish_hats_wire_scrub_buddy_focus_cmd_b_resize_and_biome_chrome() -> 
         ManualClock::new(1_000),
         target,
         MockAudioBackend::new(),
-        true,
     )?;
     common::load_shipped_packs_into_shell(rt.shell_mut());
     for biome in ["christmas", "deep-ocean"] {
         let _ = rt.apply_config_map(
-            json!({ "display.mode": "fun", "display.biome": biome })
+            json!({ "display.biome": biome })
                 .as_object()
                 .ok_or("obj")?,
         )?;
@@ -1374,7 +1361,7 @@ fn round2_polish_hats_wire_scrub_buddy_focus_cmd_b_resize_and_biome_chrome() -> 
     //    Sakura Shrine renders shoji texture across top bar/left/right/telemetry + gutter petals;
     //    Christmas garland and 4th of July bunting space out to <= 10 swags.
     let _ = rt.apply_config_map(
-        json!({ "display.mode": "fun", "display.biome": "space" })
+        json!({ "display.biome": "space" })
             .as_object()
             .ok_or("obj")?,
     )?;
@@ -1415,7 +1402,7 @@ fn round2_polish_hats_wire_scrub_buddy_focus_cmd_b_resize_and_biome_chrome() -> 
     );
 
     let _ = rt.apply_config_map(
-        json!({ "display.mode": "fun", "display.biome": "sakura-shrine" })
+        json!({ "display.biome": "sakura-shrine" })
             .as_object()
             .ok_or("obj")?,
     )?;
@@ -1435,7 +1422,7 @@ fn round2_polish_hats_wire_scrub_buddy_focus_cmd_b_resize_and_biome_chrome() -> 
     );
 
     let _ = rt.apply_config_map(
-        json!({ "display.mode": "fun", "display.biome": "fourth-of-july" })
+        json!({ "display.biome": "fourth-of-july" })
             .as_object()
             .ok_or("obj")?,
     )?;
@@ -1508,8 +1495,7 @@ fn round2_polish_hats_wire_scrub_buddy_focus_cmd_b_resize_and_biome_chrome() -> 
 
     // 6. Buddy Customizer keyboard focus ring moves cleanly on ArrowRight across Buddy/Hat/Accessory tabs.
     common::load_shipped_packs_into_shell(&mut shell);
-    shell.set_buddy_installed(true);
-    let _ = shell.set_display_mode(DisplayMode::Fun);
+    let _ = shell.select_biome("ancient-temple");
     let _ = shell.inject_batch(&batch(vec![click_target("session_avatar_mux-dev")]), &clock)?;
     let (s0, _) = shell.build_scene(1_440, 900, 1.0, 21_000)?;
     let ring0_x = s0
@@ -1538,9 +1524,9 @@ fn ticket_86_wired_habitat_roams_cycles_customizes_and_helper_hallway_walks() ->
     let tmp = TempDir::new("ticket-86-wired-habitat")?;
     common::stage_shipped_packs_in_owo_home(tmp.path())?;
     let target = SceneRasterTarget::new()?;
-    let mut rt = MuxRuntime::new_demo(ManualClock::new(0), target, MockAudioBackend::new(), true)?
+    let mut rt = MuxRuntime::new_demo(ManualClock::new(0), target, MockAudioBackend::new())?
         .with_owo_home(tmp.path().to_path_buf());
-    let _ = rt.apply_config_map(json!({ "display.mode": "fun" }).as_object().ok_or("obj")?)?;
+    let _ = rt.apply_config_map(json!({ "display.biome": "ancient-temple" }).as_object().ok_or("obj")?)?;
 
     // 1. Even with WiredHabitatSlotBridge mounted, autonomous roaming moves `buddy_ambient_sprite.x`!
     let (s0, _) = rt.build_scene(1_440, 900, 1.0)?;
@@ -1720,8 +1706,7 @@ fn ticket_86_universal_cmd_arrow_enter_and_double_tap_intra_menu_navigation() ->
     let clock = ManualClock::new(10_000);
     let mut shell = BoringShell::with_v16_demo_workspace();
     common::load_shipped_packs_into_shell(&mut shell);
-    shell.set_buddy_installed(true);
-    let _ = shell.set_display_mode(DisplayMode::Fun);
+    let _ = shell.select_biome("ancient-temple");
 
     // 1. Primary panels: Cmd+Right x2 opens closed RightPanel, Cmd+Down steps ticket focus ring,
     //    Enter opens Ticket Detail Modal, Cmd+Arrow cycles tickets, Enter closes.
@@ -1952,8 +1937,7 @@ fn ticket_86_universal_cmd_arrow_enter_and_double_tap_intra_menu_navigation() ->
 fn ticket_87_stuck_keycap_regression_clears_after_modal_close_and_flash_expiry() -> TestResult {
     let clock = ManualClock::new(20_000);
     let mut shell = BoringShell::with_v16_demo_workspace();
-    shell.set_buddy_installed(true);
-    let _ = shell.set_display_mode(DisplayMode::Fun);
+    let _ = shell.select_biome("ancient-temple");
     let accent = shell.resolved_theme().tokens.accent;
 
     // 1. Open Settings via Cmd+/ -> keycap_slash is lit accent.
@@ -2026,8 +2010,7 @@ fn ticket_87_stuck_keycap_regression_clears_after_modal_close_and_flash_expiry()
 fn ticket_87_all_10_biomes_hold_to_delete_cancel_complete_and_reduce_motion() -> TestResult {
     let clock = ManualClock::new(30_000);
     let mut shell = BoringShell::with_v16_demo_workspace();
-    shell.set_buddy_installed(true);
-    let _ = shell.set_display_mode(DisplayMode::Fun);
+    let _ = shell.select_biome("ancient-temple");
     let initial_count = shell.left_rail().sessions().len();
     assert!(initial_count >= 3);
 
@@ -2097,7 +2080,7 @@ fn ticket_87_all_10_biomes_hold_to_delete_cancel_complete_and_reduce_motion() ->
         let fx = owo_mux::biome_art::build_delete_fx_overlay(
             "mini-shell",
             biome_id,
-            DisplayMode::Fun,
+            ChromeStyle::Pixel,
             false,
             1_300,
             card_rect,
@@ -2124,7 +2107,7 @@ fn ticket_87_all_10_biomes_hold_to_delete_cancel_complete_and_reduce_motion() ->
     let boring_fx = owo_mux::biome_art::build_delete_fx_overlay(
         "mini-shell",
         "ancient-temple",
-        DisplayMode::Boring,
+        ChromeStyle::Minimal,
         false,
         1_300,
         card_rect,
@@ -2133,7 +2116,7 @@ fn ticket_87_all_10_biomes_hold_to_delete_cancel_complete_and_reduce_motion() ->
     let rm_fx = owo_mux::biome_art::build_delete_fx_overlay(
         "mini-shell",
         "ancient-temple",
-        DisplayMode::Fun,
+        ChromeStyle::Pixel,
         true,
         1_300,
         card_rect,
@@ -2197,8 +2180,7 @@ fn ticket_87_all_10_biomes_hold_to_delete_cancel_complete_and_reduce_motion() ->
 fn ticket_87_click_bounce_depresses_clicked_element_only_and_honors_reduce_motion() -> TestResult {
     let clock = ManualClock::new(40_000);
     let mut shell = BoringShell::with_v16_demo_workspace();
-    shell.set_buddy_installed(true);
-    let _ = shell.set_display_mode(DisplayMode::Fun);
+    let _ = shell.select_biome("ancient-temple");
 
     let (base_scene, base_rects) = shell.build_scene(1_440, 900, 1.0, clock.now_ms())?;
     let quad_y = |scene: &owo_mux::render_target::RenderScene, id: &str| -> Result<f64, String> {
@@ -2305,8 +2287,7 @@ fn ticket_87_click_bounce_depresses_clicked_element_only_and_honors_reduce_motio
 fn ticket_87_universal_hover_sets_clears_and_highlights_tiles() -> TestResult {
     let clock = ManualClock::new(50_000);
     let mut shell = BoringShell::with_v16_demo_workspace();
-    shell.set_buddy_installed(true);
-    let _ = shell.set_display_mode(DisplayMode::Fun);
+    let _ = shell.select_biome("ancient-temple");
     let accent = shell.resolved_theme().tokens.accent;
 
     let (base_scene, rects) = shell.build_scene(1_440, 900, 1.0, clock.now_ms())?;
@@ -2519,8 +2500,7 @@ fn ticket_87_seeded_animation_desynchronizes_elements_and_freezes_on_reduce_moti
     // Verify live Fun scene torches desynchronize across time samples and freeze on reduce_motion.
     let mut shell = BoringShell::with_v16_demo_workspace();
     common::load_shipped_packs_into_shell(&mut shell);
-    shell.set_buddy_installed(true);
-    let _ = shell.set_display_mode(DisplayMode::Fun);
+    let _ = shell.select_biome("ancient-temple");
     shell.set_anim_boot_seed(0xCAFE_BABE);
 
     let mut saw_desynced_torches = false;
@@ -2571,37 +2551,36 @@ fn ticket_107_single_click_habitat_buddy_opens_buddy_picker_in_fun_mode_only() -
     let clock = ManualClock::new(107_000);
     let mut shell = BoringShell::with_v16_demo_workspace();
     common::load_shipped_packs_into_shell(&mut shell);
-    shell.set_buddy_installed(true);
 
-    // 1. In Boring mode (Pillar 6), habitat_buddy and session_avatar_* hit targets do not exist,
+    // 1. In Minimal biome (show_habitat = false), habitat_buddy and session_avatar_* hit targets do not exist,
     //    and clicking them or the habitat area keeps Buddy Picker closed.
-    shell.set_display_mode_recorded(DisplayMode::Boring, clock.now_ms());
+    assert!(shell.select_biome_recorded("slate-dark", clock.now_ms()));
     let boring_buddy_before = shell.left_rail().habitat().helper_buddy_id().to_owned();
     assert!(
         shell
             .inject_batch(&batch(vec![click_target("habitat_buddy")]), &clock)
             .is_err(),
-        "Boring mode must not expose habitat_buddy hit target"
+        "Minimal biome must not expose habitat_buddy hit target"
     );
     assert!(
         shell
             .inject_batch(&batch(vec![click_target("session_avatar_mux-dev")]), &clock)
             .is_err(),
-        "Boring mode must not expose session_avatar_* hit target"
+        "Minimal biome must not expose session_avatar_* hit target"
     );
     assert!(
         !shell.buddy_picker_open(),
-        "Boring mode must keep Buddy Picker closed"
+        "Minimal biome must keep Buddy Picker closed"
     );
     assert_eq!(
         shell.left_rail().habitat().helper_buddy_id(),
         boring_buddy_before,
-        "Boring mode must not mutate habitat helper buddy"
+        "Minimal biome must not mutate habitat helper buddy"
     );
 
-    // 2. In Fun mode, a single click on habitat_buddy opens Buddy Picker targeting the current
+    // 2. In Pixel biome (show_habitat = true), a single click on habitat_buddy opens Buddy Picker targeting the current
     //    habitat helper buddy on the Buddy tab WITHOUT cycling species (#148).
-    shell.set_display_mode_recorded(DisplayMode::Fun, clock.now_ms());
+    assert!(shell.select_biome_recorded("ancient-temple", clock.now_ms()));
     let before_id = shell.left_rail().habitat().helper_buddy_id().to_owned();
     let _ = shell.inject_batch(&batch(vec![click_target("habitat_buddy")]), &clock)?;
     assert!(
@@ -2941,15 +2920,19 @@ fn ticket_114_apple_style_drag_to_group_edge_reorder_and_dissolve() -> TestResul
 #[test]
 fn top_bar_and_layout_rects_invariant_across_all_ten_fun_biomes() -> TestResult {
     let registry = common::registry_with_shipped_biomes();
-    let fun_biomes = registry.fun_biomes();
+    let pixel_biomes: Vec<_> = registry
+        .all_biomes()
+        .into_iter()
+        .filter(|b| b.chrome_style == ChromeStyle::Pixel)
+        .collect();
     assert_eq!(
-        fun_biomes.len(),
+        pixel_biomes.len(),
         10,
-        "expected all 10 Fun biomes in PaletteRegistry"
+        "expected all 10 Pixel biomes in PaletteRegistry"
     );
     assert!(
-        fun_biomes.iter().any(|b| b.id == "space"),
-        "expected space biome in PaletteRegistry::fun_biomes()"
+        pixel_biomes.iter().any(|b| b.id == "space"),
+        "expected space biome in PaletteRegistry::all_biomes()"
     );
 
     let top_bar_ids = [
@@ -2964,16 +2947,13 @@ fn top_bar_and_layout_rects_invariant_across_all_ten_fun_biomes() -> TestResult 
     for (viewport_w, viewport_h) in [(1_440_u32, 900_u32), (460_u32, 900_u32)] {
         let mut shell = BoringShell::new();
         common::load_shipped_packs_into_shell(&mut shell);
-        shell.set_buddy_installed(true);
-        assert_eq!(
-            shell.set_display_mode(DisplayMode::Boring),
-            DisplayMode::Boring
-        );
+        assert!(shell.select_biome("slate-dark"));
+        assert_eq!(shell.chrome_style(), ChromeStyle::Minimal);
         let (_, boring_rects) = shell.build_scene(viewport_w, viewport_h, 1.0, 1_000)?;
         let boring_auth =
-            find_rect(&boring_rects, "top_bar_auth").ok_or("missing Boring top_bar_auth")?;
+            find_rect(&boring_rects, "top_bar_auth").ok_or("missing Minimal top_bar_auth")?;
 
-        // Capture Boring auth_popover geometry as well.
+        // Capture Minimal auth_popover geometry as well.
         shell.top_bar_mut().toggle_auth_popover();
         let (boring_pop_scene, boring_pop_rects) =
             shell.build_scene(viewport_w, viewport_h, 1.0, 1_000)?;
@@ -2981,7 +2961,7 @@ fn top_bar_and_layout_rects_invariant_across_all_ten_fun_biomes() -> TestResult 
             .quads
             .iter()
             .find(|q| q.id == "auth_popover")
-            .ok_or("missing Boring auth_popover quad")?;
+            .ok_or("missing Minimal auth_popover quad")?;
         let boring_pop_geo = (
             boring_pop_quad.x,
             boring_pop_quad.y,
@@ -2990,11 +2970,10 @@ fn top_bar_and_layout_rects_invariant_across_all_ten_fun_biomes() -> TestResult 
         );
         shell.top_bar_mut().toggle_auth_popover();
 
-        assert_eq!(shell.set_display_mode(DisplayMode::Fun), DisplayMode::Fun);
-        for biome in &fun_biomes {
+        for biome in &pixel_biomes {
             assert!(
-                shell.select_fun_biome(&biome.id),
-                "failed to select Fun biome {}",
+                shell.select_biome(&biome.id),
+                "failed to select Pixel biome {}",
                 biome.id
             );
             let (fun_scene, fun_rects) = shell.build_scene(viewport_w, viewport_h, 1.0, 1_000)?;
@@ -3079,8 +3058,7 @@ fn ticket_117_cmd_down_highlights_all_8_keycap_borders_without_depressing_and_cl
 ) -> TestResult {
     let clock = ManualClock::new(40_000);
     let mut shell = BoringShell::with_v16_demo_workspace();
-    shell.set_buddy_installed(true);
-    let _ = shell.set_display_mode(DisplayMode::Fun);
+    let _ = shell.select_biome("ancient-temple");
     let theme = shell.resolved_theme();
     let accent = theme.tokens.accent;
     let border = theme.tokens.border;
@@ -3199,8 +3177,7 @@ fn ticket_117_cmd_down_highlights_all_8_keycap_borders_without_depressing_and_cl
 fn ticket_117_cmd_chord_and_click_depress_only_triggered_keycap_and_return_cleanly() -> TestResult {
     let clock = ManualClock::new(50_000);
     let mut shell = BoringShell::with_v16_demo_workspace();
-    shell.set_buddy_installed(true);
-    let _ = shell.set_display_mode(DisplayMode::Fun);
+    let _ = shell.select_biome("ancient-temple");
     let accent = shell.resolved_theme().tokens.accent;
 
     let all_ids = [
@@ -3326,8 +3303,7 @@ fn ticket_117_double_tap_indicator_ticks_light_1st_on_single_2nd_on_double_and_c
 ) -> TestResult {
     let mut now = 60_000u64;
     let mut shell = BoringShell::with_v16_demo_workspace();
-    shell.set_buddy_installed(true);
-    let _ = shell.set_display_mode(DisplayMode::Fun);
+    let _ = shell.select_biome("ancient-temple");
     let accent = shell.resolved_theme().tokens.accent;
 
     let pip_pair = |scene: &owo_mux::render_target::RenderScene,
@@ -3713,8 +3689,7 @@ fn ticket_124_esc_hold_delete_left_rail_gate_pty_forward_and_close_pointer_leave
 
     let clock = ManualClock::new(120_000);
     let mut shell = BoringShell::with_v16_demo_workspace();
-    shell.set_buddy_installed(true);
-    let _ = shell.set_display_mode(DisplayMode::Fun);
+    let _ = shell.select_biome("ancient-temple");
 
     let (client_stream, mut pty_peer) = UnixStream::pair()?;
     pty_peer.set_nonblocking(true)?;
@@ -4260,11 +4235,9 @@ fn ticket_134_active_window_and_active_pane_scroll_routing() -> TestResult {
         }]),
         &clock,
     )?;
-
-    shell.set_buddy_installed(true);
-    let _ = shell.set_display_mode(DisplayMode::Boring);
+    let _ = shell.select_biome("slate-dark");
     let (boring_scene, boring_rects) = shell.build_scene(1_440, 900, 1.0, clock.now_ms())?;
-    let _ = shell.set_display_mode(DisplayMode::Fun);
+    let _ = shell.select_biome("ancient-temple");
     let (fun_scene, fun_rects) = shell.build_scene(1_440, 900, 1.0, clock.now_ms())?;
 
     let rail_bounds = Rect::new(
@@ -4315,8 +4288,7 @@ fn ticket_134_active_window_and_active_pane_scroll_routing() -> TestResult {
 fn ticket_133_cmd_arrow_first_entry_and_single_vs_double_tap_polarity() -> TestResult {
     let clock = ManualClock::new(200_000);
     let mut shell = BoringShell::with_v16_demo_workspace();
-    shell.set_buddy_installed(true);
-    let _ = shell.set_display_mode(DisplayMode::Fun);
+    let _ = shell.select_biome("ancient-temple");
 
     // 1. First Cmd+Arrow from focused_panel == None always enters LeftRail (never RightPanel).
     shell.right_panel_mut().is_open = false;
@@ -4932,7 +4904,7 @@ fn ticket_141_unified_text_editor_in_helper_and_ctx_agent() -> TestResult {
 
 #[test]
 fn ticket_188_helper_executes_slash_commands_nl_intents_and_truthful_fallback() -> TestResult {
-    use owo_mux::palette::{PaletteDescriptor, PaletteKind};
+    use owo_mux::palette::{PaletteDescriptor};
 
     let mut shell = BoringShell::with_v16_demo_workspace();
     let clock = ManualClock::new(10_000);
@@ -4954,7 +4926,8 @@ fn ticket_188_helper_executes_slash_commands_nl_intents_and_truthful_fallback() 
                 short_label: short_label.into(),
                 label: label.into(),
                 tag: "RUNTIME PACK".into(),
-                kind: PaletteKind::Fun,
+                chrome_style: ChromeStyle::Pixel,
+                show_habitat: true,
                 tokens: base_tokens,
             });
     }
@@ -4980,21 +4953,11 @@ fn ticket_188_helper_executes_slash_commands_nl_intents_and_truthful_fallback() 
             Ok(outcome)
         };
 
-    // 1. Fail-closed Option A: with buddy uninstalled, Fun biome/mode intents stay in Boring mode
-    //    and report truthfully (never `Helper queued`).
-    shell.set_buddy_installed(false);
+    // 1. Starting in minimal slate-dark: NL `change biome to space` immediately switches to pixel biome `space`.
+    assert_eq!(shell.chrome_style(), ChromeStyle::Minimal);
     let _ = submit_helper(&mut shell, "change biome to space", &clock)?;
-    assert_eq!(shell.effective_display_mode(), DisplayMode::Boring);
-    let _ = submit_helper(&mut shell, "/mode fun", &clock)?;
-    assert_eq!(shell.effective_display_mode(), DisplayMode::Boring);
-
-    // 2. Enable buddy_installed (still starting in Boring mode): NL `change biome to space`
-    //    switches into Fun mode AND selects `space`.
-    shell.set_buddy_installed(true);
-    shell.set_display_mode(DisplayMode::Boring);
-    let _ = submit_helper(&mut shell, "change biome to space", &clock)?;
-    assert_eq!(shell.effective_display_mode(), DisplayMode::Fun);
-    assert_eq!(shell.fun_biome_id(), "space");
+    assert_eq!(shell.chrome_style(), ChromeStyle::Pixel);
+    assert_eq!(shell.active_biome_id(), "space");
     assert_eq!(shell.palette_id(), "space");
     assert_eq!(
         shell
@@ -5006,34 +4969,29 @@ fn ticket_188_helper_executes_slash_commands_nl_intents_and_truthful_fallback() 
         Some("space")
     );
 
-    // 3. `/biome ocean`, direct shorthand `/space`, `/temple`, `/desert`, and NL `switch to forest biome`.
+    // 2. `/biome ocean`, direct shorthand `/space`, `/temple`, `/desert`, and NL `switch to forest biome`.
     let _ = submit_helper(&mut shell, "/biome ocean", &clock)?;
-    assert_eq!(shell.fun_biome_id(), "deep-ocean");
+    assert_eq!(shell.active_biome_id(), "deep-ocean");
     let _ = submit_helper(&mut shell, "/space", &clock)?;
-    assert_eq!(shell.fun_biome_id(), "space");
+    assert_eq!(shell.active_biome_id(), "space");
     let _ = submit_helper(&mut shell, "/temple", &clock)?;
-    assert_eq!(shell.fun_biome_id(), "ancient-temple");
+    assert_eq!(shell.active_biome_id(), "ancient-temple");
     let _ = submit_helper(&mut shell, "/desert", &clock)?;
-    assert_eq!(shell.fun_biome_id(), "desert-dunes");
+    assert_eq!(shell.active_biome_id(), "desert-dunes");
     let _ = submit_helper(&mut shell, "switch to forest biome", &clock)?;
-    assert_eq!(shell.fun_biome_id(), "enchanted-forest");
+    assert_eq!(shell.active_biome_id(), "enchanted-forest");
 
-    // 4. `/mode boring`, `/palette nord`, NL `set mode to fun`, NL `set mode to boring`.
-    let _ = submit_helper(&mut shell, "/mode boring", &clock)?;
-    assert_eq!(shell.effective_display_mode(), DisplayMode::Boring);
-    let _ = submit_helper(&mut shell, "/palette nord", &clock)?;
-    assert_eq!(shell.boring_palette_id(), "nord-clean");
-    let _ = submit_helper(&mut shell, "set mode to fun", &clock)?;
-    assert_eq!(shell.effective_display_mode(), DisplayMode::Fun);
-    let _ = submit_helper(&mut shell, "set mode to boring", &clock)?;
-    assert_eq!(shell.effective_display_mode(), DisplayMode::Boring);
+    // 3. Switching back to minimal biome via `/biome nord` updates chrome_style to Minimal.
+    let _ = submit_helper(&mut shell, "/biome nord", &clock)?;
+    assert_eq!(shell.chrome_style(), ChromeStyle::Minimal);
+    assert_eq!(shell.active_biome_id(), "nord-clean");
 
-    // 5. `/status`, `/tickets`, `/artifacts`, `/speak`, `/help`, `/new <name>`, `/refresh`, `/settings`.
+    // 4. `/status`, `/tickets`, `/artifacts`, `/speak`, `/help`, `/new <name>`, `/refresh`, `/settings`.
     let _ = submit_helper(&mut shell, "/status", &clock)?;
     assert!(shell
         .helper_lines()
         .iter()
-        .any(|l| l.text.contains("mode boring") && l.text.contains("nord-clean")));
+        .any(|l| l.text.contains("biome nord-clean")));
 
     shell.right_panel_mut().is_open = false;
     let _ = submit_helper(&mut shell, "/tickets", &clock)?;
@@ -5121,8 +5079,7 @@ fn ticket_188_helper_embedded_biomes_buddy_and_quick_chips() -> TestResult {
     let mut shell = BoringShell::with_v16_demo_workspace();
     common::load_shipped_packs_into_shell(&mut shell);
     let clock = ManualClock::new(20_000);
-    shell.set_buddy_installed(true);
-    shell.set_display_mode(DisplayMode::Fun);
+    let _ = shell.select_biome("ancient-temple");
 
     // Open Helper modal via Cmd+Shift+K.
     let opened = shell.inject_batch(&batch(vec![key_tap("k", &["cmd", "shift"], 1)]), &clock)?;
@@ -5144,7 +5101,7 @@ fn ticket_188_helper_embedded_biomes_buddy_and_quick_chips() -> TestResult {
             &clock,
         )?;
         assert_eq!(
-            shell.fun_biome_id(),
+            shell.active_biome_id(),
             expected,
             "Helper command '{cmd}' should select biome '{expected}'"
         );
@@ -5197,8 +5154,7 @@ fn ticket_142_keyup_preserves_220ms_keycap_flash_and_releases_held_depress() -> 
 
     let clock = ManualClock::new(310_000);
     let mut shell = BoringShell::with_v16_demo_workspace();
-    shell.set_buddy_installed(true);
-    let _ = shell.set_display_mode(DisplayMode::Fun);
+    let _ = shell.select_biome("ancient-temple");
 
     // 1. Cmd+B tap sets 220ms pressed_key flash; immediate KeyUp must NOT cancel it prematurely.
     let _ = shell.inject_batch(
@@ -5294,8 +5250,8 @@ fn ticket_142_left_rail_right_click_session_folder_and_empty_rail_context_menus(
 
     let clock = ManualClock::new(320_000);
     let mut shell = BoringShell::with_v16_demo_workspace();
-    shell.set_buddy_installed(true);
-    let _ = shell.set_display_mode(DisplayMode::Fun);
+    common::load_shipped_packs_into_shell(&mut shell);
+    let _ = shell.select_biome("ancient-temple");
 
     let right_click_target = |tid: &str| InjectEvent::PointerClick {
         x: 0.0,
@@ -5377,7 +5333,7 @@ fn ticket_142_left_rail_right_click_session_folder_and_empty_rail_context_menus(
     let _ = shell.inject_batch(&batch(vec![key_tap("Escape", &[], 1)]), &clock)?;
 
     // In Boring mode, Customize Buddy MUST be omitted.
-    let _ = shell.set_display_mode(DisplayMode::Boring);
+    let _ = shell.select_biome("slate-dark");
     let _ = shell.inject_batch(&batch(vec![right_click_target(&tile_id)]), &clock)?;
     let (_scene_b, rects_b) = shell.build_scene(1_440, 900, 1.0, clock.now_ms())?;
     assert!(rects_b.iter().any(|r| r.id == "ctx_menu_rename_session"));
@@ -5397,7 +5353,7 @@ fn ticket_142_left_rail_right_click_session_folder_and_empty_rail_context_menus(
         .any(|s| s.id == first_sid));
 
     // 2. Right-click on Folder header -> Collapse/Expand, New Session Here (uncollapses), Rename, Delete (safe ungroup).
-    let _ = shell.set_display_mode(DisplayMode::Fun);
+    let _ = shell.select_biome("ancient-temple");
     let _ = shell.inject_batch(
         &batch(vec![right_click_target("folder_hdr_Remote")]),
         &clock,
@@ -5737,7 +5693,7 @@ fn ticket_149_pixel_scrollbar_6px_proportional_and_omitted_when_content_fits() -
     let track_rect = Rect::new(270.0, 40.0, 6.0, 200.0);
 
     // Fits: omitted cleanly.
-    let mut fit_scene = RenderScene::new(300, 300, 1.0, bg, "pixel-biome", DisplayMode::Fun);
+    let mut fit_scene = RenderScene::new(300, 300, 1.0, bg, "pixel-biome", ChromeStyle::Pixel);
     assert!(!push_pixel_scrollbar(
         &mut fit_scene,
         "demo_sb",
@@ -5748,14 +5704,14 @@ fn ticket_149_pixel_scrollbar_6px_proportional_and_omitted_when_content_fits() -
             offset: 0.0,
             border,
             thumb,
-            is_fun: true,
+            is_pixel: true,
             z_layer: Z_PANEL,
         },
     ));
     assert!(fit_scene.quads.is_empty());
 
     // Overflows: emits 6px track + proportional thumb (100px for 50% visible) at top, then bottom.
-    let mut top_scene = RenderScene::new(300, 300, 1.0, bg, "pixel-biome", DisplayMode::Fun);
+    let mut top_scene = RenderScene::new(300, 300, 1.0, bg, "pixel-biome", ChromeStyle::Pixel);
     assert!(push_pixel_scrollbar(
         &mut top_scene,
         "demo_sb",
@@ -5766,7 +5722,7 @@ fn ticket_149_pixel_scrollbar_6px_proportional_and_omitted_when_content_fits() -
             offset: 0.0,
             border,
             thumb,
-            is_fun: true,
+            is_pixel: true,
             z_layer: Z_PANEL,
         },
     ));
@@ -5788,7 +5744,7 @@ fn ticket_149_pixel_scrollbar_6px_proportional_and_omitted_when_content_fits() -
     assert!(thumb_q.bevel_top_left.is_some());
 
     // Extreme overflow clamps thumb to minimum 24px height and places thumb at bottom when at max offset.
-    let mut bot_scene = RenderScene::new(300, 300, 1.0, bg, "clean-studio", DisplayMode::Boring);
+    let mut bot_scene = RenderScene::new(300, 300, 1.0, bg, "clean-studio", ChromeStyle::Minimal);
     assert!(push_pixel_scrollbar(
         &mut bot_scene,
         "demo_sb",
@@ -5799,7 +5755,7 @@ fn ticket_149_pixel_scrollbar_6px_proportional_and_omitted_when_content_fits() -
             offset: 9_800.0,
             border,
             thumb,
-            is_fun: false,
+            is_pixel: false,
             z_layer: Z_PANEL,
         },
     ));
@@ -5862,7 +5818,7 @@ fn ticket_149_six_state_semantic_lamps_distinct_buffers_and_reduce_motion() -> T
 
     // Left Rail maps all 6 semantic states and reduce_motion freezes Thinking/Warn deterministically.
     let reg = common::registry_with_shipped_biomes();
-    let theme = reg.resolve(DisplayMode::Boring, "slate-dark", "ancient-temple", false);
+    let theme = reg.resolve("slate-dark");
     let mut rail = LeftRailState::with_v16_demo_sessions();
     let mut sessions = rail.sessions().to_vec();
     let statuses = [
@@ -5887,12 +5843,12 @@ fn ticket_149_six_state_semantic_lamps_distinct_buffers_and_reduce_motion() -> T
     assert!(rail.has_blinking_pip());
 
     let render_rail = |now_ms: u64, reduce: bool| {
-        let mut sc = RenderScene::new(320, 900, 1.0, theme.tokens.bg, &theme.skin, theme.mode);
+        let mut sc = RenderScene::new(320, 900, 1.0, theme.tokens.bg, &theme.skin, theme.chrome_style);
         let mut hits = Vec::new();
         rail.append_v16_left_rail_scene(
             Rect::new(10.0, 10.0, 288.0, 880.0),
             &theme,
-            LeftRailRenderOptions::new(DisplayMode::Boring, false).with_clock(now_ms, reduce),
+            LeftRailRenderOptions::new(true).with_clock(now_ms, reduce),
             &mut sc,
             &mut hits,
         );
@@ -5967,7 +5923,7 @@ fn ticket_149_six_state_semantic_lamps_distinct_buffers_and_reduce_motion() -> T
         },
     ];
     assert!(panel.has_blinking_pip());
-    let mut rp_scene = RenderScene::new(340, 800, 1.0, theme.tokens.bg, &theme.skin, theme.mode);
+    let mut rp_scene = RenderScene::new(340, 800, 1.0, theme.tokens.bg, &theme.skin, theme.chrome_style);
     panel.append_right_panel_scene(0.0, 0.0, 316.0, 760.0, &theme, &mut rp_scene, &mut Vec::new());
     for n in 1..=6 {
         assert!(
@@ -6015,8 +5971,7 @@ fn ticket_149_all_seven_modals_render_8px_shadows_in_fun_and_clean_boring_shadow
 
     let mut fun_shell = BoringShell::with_v16_demo_workspace();
     common::load_shipped_packs_into_shell(&mut fun_shell);
-    fun_shell.set_buddy_installed(true);
-    let _ = fun_shell.set_display_mode(DisplayMode::Fun);
+    let _ = fun_shell.select_biome("ancient-temple");
 
     // 1. command_palette
     let _ = fun_shell.inject_batch(&batch(vec![key_tap("k", &["cmd"], 1)]), &clock)?;
@@ -6067,13 +6022,13 @@ fn ticket_149_settings_and_terminal_6px_scrollbars_on_overflow_and_omitted_when_
     use owo_mux::terminal_pane::PtyStreamTerminal;
 
     let reg = common::registry_with_shipped_biomes();
-    let theme = reg.resolve(DisplayMode::Boring, "slate-dark", "ancient-temple", false);
+    let theme = reg.resolve("slate-dark");
 
     // 1. Settings View: filtered to 1 item fits (no scrollbar); full category overflows (6px scrollbar).
     let mut settings = SettingsViewState::with_core_defaults();
     settings.is_open = true;
     settings.set_search_query("display.biome");
-    let mut fit_scene = RenderScene::new(1_200, 900, 1.0, theme.tokens.bg, &theme.skin, theme.mode);
+    let mut fit_scene = RenderScene::new(1_200, 900, 1.0, theme.tokens.bg, &theme.skin, theme.chrome_style);
     settings.append_settings_modal_scene(1_200.0, 900.0, &theme, &mut fit_scene, &mut Vec::new());
     assert!(
         !fit_scene.quads.iter().any(|q| q.id == "settings_scrollbar_track"),
@@ -6082,7 +6037,7 @@ fn ticket_149_settings_and_terminal_6px_scrollbars_on_overflow_and_omitted_when_
 
     settings.set_search_query("");
     let mut overflow_scene =
-        RenderScene::new(1_200, 900, 1.0, theme.tokens.bg, &theme.skin, theme.mode);
+        RenderScene::new(1_200, 900, 1.0, theme.tokens.bg, &theme.skin, theme.chrome_style);
     settings.append_settings_modal_scene(
         1_200.0,
         900.0,
@@ -6107,7 +6062,7 @@ fn ticket_149_settings_and_terminal_6px_scrollbars_on_overflow_and_omitted_when_
     let mut term = PtyStreamTerminal::new_empty("term-sb", 80, 12)?;
     let pane_rect = Rect::new(300.0, 52.0, 760.0, 500.0);
     let mut empty_term_scene =
-        RenderScene::new(1_440, 900, 1.0, theme.tokens.bg, &theme.skin, theme.mode);
+        RenderScene::new(1_440, 900, 1.0, theme.tokens.bg, &theme.skin, theme.chrome_style);
     term.append_terminal_scene_with_focus(
         pane_rect,
         &theme,
@@ -6129,7 +6084,7 @@ fn ticket_149_settings_and_terminal_6px_scrollbars_on_overflow_and_omitted_when_
     }
     term.screen_mut().feed_bytes(output.as_bytes());
     let mut full_term_scene =
-        RenderScene::new(1_440, 900, 1.0, theme.tokens.bg, &theme.skin, theme.mode);
+        RenderScene::new(1_440, 900, 1.0, theme.tokens.bg, &theme.skin, theme.chrome_style);
     term.append_terminal_scene_with_focus(
         pane_rect,
         &theme,
@@ -6153,7 +6108,7 @@ fn ticket_149_settings_and_terminal_6px_scrollbars_on_overflow_and_omitted_when_
     // Scrolling up moves the thumb higher toward track top.
     term.scroll_lines(40);
     let mut scrolled_term_scene =
-        RenderScene::new(1_440, 900, 1.0, theme.tokens.bg, &theme.skin, theme.mode);
+        RenderScene::new(1_440, 900, 1.0, theme.tokens.bg, &theme.skin, theme.chrome_style);
     term.append_terminal_scene_with_focus(
         pane_rect,
         &theme,
@@ -6191,7 +6146,7 @@ fn ticket_149_pose_synced_hat_bob_and_sprite_shading_in_habitat_and_buddy_picker
             1.0,
             ColorRgba::rgb(11, 6, 20),
             "pixel-biome",
-            DisplayMode::Fun,
+            ChromeStyle::Pixel,
         );
         catalog.push_buddy_composite(
             &mut sc,
@@ -6234,7 +6189,7 @@ fn ticket_149_pose_synced_hat_bob_and_sprite_shading_in_habitat_and_buddy_picker
     );
 
     // Alarmed shifts hat horizontally and mirrors sign when flip_x = true.
-    let mut alarm_l = RenderScene::new(120, 120, 1.0, ColorRgba::rgb(0, 0, 0), "pixel-biome", DisplayMode::Fun);
+    let mut alarm_l = RenderScene::new(120, 120, 1.0, ColorRgba::rgb(0, 0, 0), "pixel-biome", ChromeStyle::Pixel);
     catalog.push_buddy_composite(
         &mut alarm_l,
         "a",
@@ -6250,7 +6205,7 @@ fn ticket_149_pose_synced_hat_bob_and_sprite_shading_in_habitat_and_buddy_picker
             z_layer: Z_PANEL,
         },
     );
-    let mut alarm_r = RenderScene::new(120, 120, 1.0, ColorRgba::rgb(0, 0, 0), "pixel-biome", DisplayMode::Fun);
+    let mut alarm_r = RenderScene::new(120, 120, 1.0, ColorRgba::rgb(0, 0, 0), "pixel-biome", ChromeStyle::Pixel);
     catalog.push_buddy_composite(
         &mut alarm_r,
         "a",
@@ -6274,9 +6229,8 @@ fn ticket_149_pose_synced_hat_bob_and_sprite_shading_in_habitat_and_buddy_picker
     let clock = ManualClock::new(1_000);
     let mut shell = BoringShell::with_v16_demo_workspace();
     common::load_shipped_packs_into_shell(&mut shell);
-    shell.set_buddy_installed(true);
-    let _ = shell.set_display_mode(DisplayMode::Fun);
-    let _ = shell.select_fun_biome("cyber-arcade");
+    let _ = shell.select_biome("ancient-temple");
+    let _ = shell.select_biome("cyber-arcade");
     shell.left_rail_mut().habitat_mut().hat = BuddyHat::Crown;
     shell.left_rail_mut().habitat_mut().accessory = BuddyAccessory::Scarf;
 
@@ -6318,10 +6272,10 @@ fn ticket_149_pose_synced_hat_bob_and_sprite_shading_in_habitat_and_buddy_picker
         fn sync_frame(
             &mut self,
             _now_ms: u64,
-            mode: DisplayMode,
+            habitat_active: bool,
         ) -> Result<Option<owo_mux::render_target::SlotDescriptor>, owo_mux::render_target::RenderError>
         {
-            if mode != DisplayMode::Fun {
+            if !habitat_active {
                 return Ok(None);
             }
             Ok(Some(owo_mux::render_target::SlotDescriptor {
@@ -6336,7 +6290,7 @@ fn ticket_149_pose_synced_hat_bob_and_sprite_shading_in_habitat_and_buddy_picker
                     extra: serde_json::Map::new(),
                 },
                 pack_rev: 1,
-                display_mode: mode,
+                chrome_style: ChromeStyle::Pixel,
                 frame_seq: 1,
                 quads: Vec::new(),
                 sprites: vec![owo_mux::render_target::SceneSprite::new(
@@ -6429,7 +6383,7 @@ fn ticket_149_pose_synced_hat_bob_and_sprite_shading_in_habitat_and_buddy_picker
     assert!((rm_hat0.y - rm_hat1.y).abs() < f64::EPSILON);
 
     // Boring mode keeps 0 Fun buddy sprites and 0 Fun glows.
-    let _ = shell.set_display_mode(DisplayMode::Boring);
+    let _ = shell.select_biome("slate-dark");
     let (boring_scene, _) = shell.build_scene(1_440, 900, 1.0, 0)?;
     assert!(
         boring_scene.glows.is_empty(),
@@ -6450,7 +6404,7 @@ fn ticket_149_pose_synced_hat_bob_and_sprite_shading_in_habitat_and_buddy_picker
 fn ticket_148_buddy_hat_none_gear_roaming_and_prop_fsm_end_to_end() -> TestResult {
     let clock = ManualClock::new(148_000);
     let target = SceneRasterTarget::new()?;
-    let mut rt = MuxRuntime::new_demo(clock.clone(), target, MockAudioBackend::new(), true)?;
+    let mut rt = MuxRuntime::new_demo(clock.clone(), target, MockAudioBackend::new())?;
     common::load_shipped_packs_into_shell(rt.shell_mut());
 
     // 1. BuddyHat::Auto respects mux.buddy_gear in both habitat and Buddy Picker spotlight;
@@ -6458,7 +6412,6 @@ fn ticket_148_buddy_hat_none_gear_roaming_and_prop_fsm_end_to_end() -> TestResul
     for biome in ["christmas", "deep-ocean"] {
         let _ = rt.apply_config_map(
             json!({
-                "display.mode": "fun",
                 "display.biome": biome,
                 "mux.buddy_gear": true
             })
@@ -6534,7 +6487,6 @@ fn ticket_148_buddy_hat_none_gear_roaming_and_prop_fsm_end_to_end() -> TestResul
     //    active glow into biome_art; incoming buddy.ambient.prop_states projects FSM state too.
     let _ = rt.apply_config_map(
         json!({
-            "display.mode": "fun",
             "display.biome": "ancient-temple",
             "buddy.roaming": false
         })
@@ -6902,13 +6854,12 @@ fn ticket_209_left_rail_inline_session_and_folder_rename_uses_unified_text_edito
 
 #[test]
 fn ticket_213_helper_fuzzy_biome_matching_and_nl_fallthrough() -> TestResult {
-    use owo_mux::palette::{PaletteDescriptor, PaletteKind};
+    use owo_mux::palette::{PaletteDescriptor};
     use owo_mux::shell::{BuddyShellAction, HelperBrainSelection};
 
     let mut shell = BoringShell::with_v16_demo_workspace();
     let clock = ManualClock::new(410_000);
-    shell.set_buddy_installed(true);
-    shell.set_display_mode(DisplayMode::Fun);
+    let _ = shell.select_biome("ancient-temple");
 
     // Register all 10 Fun biomes so this test works under BOTH --no-default-features and --all-features.
     let base_tokens = shell.resolved_theme().tokens;
@@ -6931,7 +6882,8 @@ fn ticket_213_helper_fuzzy_biome_matching_and_nl_fallthrough() -> TestResult {
                 short_label: short_label.into(),
                 label: label.into(),
                 tag: "TEST PACK".into(),
-                kind: PaletteKind::Fun,
+                chrome_style: ChromeStyle::Pixel,
+                show_habitat: true,
                 tokens: base_tokens,
             });
     }
@@ -6984,7 +6936,7 @@ fn ticket_213_helper_fuzzy_biome_matching_and_nl_fallthrough() -> TestResult {
     ] {
         let _ = submit_helper(&mut shell, prompt, &clock)?;
         assert_eq!(
-            shell.fun_biome_id(),
+            shell.active_biome_id(),
             expected_biome,
             "prompt '{prompt}' must fuzzy-match biome '{expected_biome}'"
         );
@@ -7071,8 +7023,7 @@ fn ticket_213_helper_fuzzy_biome_matching_and_nl_fallthrough() -> TestResult {
 fn ticket_213_helper_log_word_wraps_long_lines_without_right_edge_clipping() -> TestResult {
     let mut shell = BoringShell::with_v16_demo_workspace();
     let clock = ManualClock::new(420_000);
-    shell.set_buddy_installed(true);
-    shell.set_display_mode(DisplayMode::Fun);
+    let _ = shell.select_biome("ancient-temple");
 
     let opened = shell.inject_batch(&batch(vec![key_tap("k", &["cmd", "shift"], 1)]), &clock)?;
     assert!(opened.helper_modal_open);
@@ -7282,8 +7233,7 @@ fn ticket_230_tab_and_shift_tab_cycle_sessions_and_preserve_modal_slash_pty() ->
 
     // 2. Buddy Picker open: Tab cycles buddy picker tab and does NOT switch session.
     common::load_shipped_packs_into_shell(&mut shell);
-    shell.set_buddy_installed(true);
-    shell.set_display_mode(DisplayMode::Fun);
+    let _ = shell.select_biome("ancient-temple");
     let _ = shell.build_scene(1_440, 900, 1.0, clock.now_ms())?;
     let _ = shell.inject_batch(&batch(vec![click_target("habitat_buddy")]), &clock)?;
     assert!(shell.buddy_picker_open());
@@ -7430,8 +7380,7 @@ fn ticket_258_terminal_activation_only_on_release() -> TestResult {
 #[test]
 fn ticket_321_single_buddy_bubble_author_100_reactions_no_local_bubble_change() -> TestResult {
     let mut shell = BoringShell::with_v16_live_workspace(None, None);
-    shell.set_buddy_installed(true);
-    shell.set_display_mode(DisplayMode::Fun);
+    let _ = shell.select_biome("ancient-temple");
     let _ = shell.take_mux_buddy_events();
 
     // While buddyd has published nothing, no habitat bubble is synthesized locally.
@@ -7485,8 +7434,7 @@ fn ticket_321_single_buddy_bubble_author_100_reactions_no_local_bubble_change() 
 fn ticket_321_active_overlay_mutex_pty_isolation_and_cmd_backspace() -> TestResult {
     let clock = ManualClock::new(300_000);
     let mut shell = BoringShell::with_v16_demo_workspace();
-    shell.set_buddy_installed(true);
-    shell.set_display_mode(DisplayMode::Fun);
+    let _ = shell.select_biome("ancient-temple");
     let (mux_stream, mut peer) = std::os::unix::net::UnixStream::pair()?;
     peer.set_nonblocking(true)?;
     shell.attach_active_pty_stream(mux_stream)?;
@@ -7826,7 +7774,7 @@ fn ticket_321_hit_rect_cache_and_dynamic_settings_wire_counts() -> TestResult {
 fn right_panel_speak_tab_dictate_and_meeting_buttons_queue_speak_actions() -> TestResult {
     let clock = ManualClock::new(10_000);
     let mut shell = BoringShell::new();
-    shell.set_display_mode(DisplayMode::Fun);
+    let _ = shell.select_biome("ancient-temple");
 
     let _ = shell.inject_batch(&batch(vec![click_target("right_tab_speak")]), &clock)?;
     assert_eq!(shell.right_panel().active_tab, RightPanelTab::Speak);

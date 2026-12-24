@@ -21,7 +21,7 @@ use owo_ctl::{
 use crate::metal_renderer::MetalSceneRenderer;
 use crate::raster::SceneRasterTarget;
 use crate::render_target::{MuxRenderTarget, RenderError, RenderScene};
-use crate::{resolve_display_mode, DisplayMode};
+use crate::{chrome_style_wire_display_mode, ChromeStyle};
 
 /// Canonical double-tap timing window in milliseconds (`CHARTER.md` §9, Variant `#16`).
 pub const DOUBLE_TAP_WINDOW_MS: u64 = 300;
@@ -936,8 +936,7 @@ pub struct HeadlessMuxHost<T: MuxRenderTarget, C: Clock> {
     target: T,
     clock: C,
     skin: String,
-    requested_mode: DisplayMode,
-    buddy_installed: bool,
+    chrome_style: ChromeStyle,
     owo_home: Option<PathBuf>,
     capture_seq: u64,
 }
@@ -959,15 +958,14 @@ impl<C: Clock> HeadlessMuxHost<SceneRasterTarget, C> {
 }
 
 impl<T: MuxRenderTarget, C: Clock> HeadlessMuxHost<T, C> {
-    /// Creates a new 100% Boring [`HeadlessMuxHost`] (`clean-studio`).
+    /// Creates a new minimal [`HeadlessMuxHost`] (`clean-studio`).
     #[must_use]
     pub fn new(target: T, clock: C) -> Self {
         Self {
             target,
             clock,
             skin: DEFAULT_BORING_SKIN.to_owned(),
-            requested_mode: DisplayMode::Boring,
-            buddy_installed: false,
+            chrome_style: ChromeStyle::Minimal,
             owo_home: None,
             capture_seq: 0,
         }
@@ -979,27 +977,20 @@ impl<T: MuxRenderTarget, C: Clock> HeadlessMuxHost<T, C> {
         self
     }
 
-    /// Configures display skin, requested mode, and whether optional `owo-buddy` is installed.
-    pub fn set_display(
-        &mut self,
-        skin: impl Into<String>,
-        requested_mode: DisplayMode,
-        buddy_installed: bool,
-    ) {
-        self.requested_mode = requested_mode;
-        self.buddy_installed = buddy_installed;
+    /// Configures display skin and effective [`ChromeStyle`].
+    pub fn set_display(&mut self, skin: impl Into<String>, chrome_style: ChromeStyle) {
+        self.chrome_style = chrome_style;
         let requested_skin = skin.into();
-        let effective = self.effective_display_mode();
-        self.skin = match (requested_mode, effective) {
-            (DisplayMode::Fun, DisplayMode::Boring) => DEFAULT_BORING_SKIN.to_owned(),
-            _ if requested_skin.is_empty() => DEFAULT_BORING_SKIN.to_owned(),
-            _ => requested_skin,
+        self.skin = if requested_skin.is_empty() {
+            DEFAULT_BORING_SKIN.to_owned()
+        } else {
+            requested_skin
         };
     }
 
     #[must_use]
-    pub const fn effective_display_mode(&self) -> DisplayMode {
-        resolve_display_mode(self.requested_mode, self.buddy_installed)
+    pub const fn chrome_style(&self) -> ChromeStyle {
+        self.chrome_style
     }
 
     #[must_use]
@@ -1097,7 +1088,7 @@ impl<T: MuxRenderTarget, C: Clock> HeadlessMuxHost<T, C> {
             scale: frame.scale,
             sha256: digest,
             skin: scene.skin.clone(),
-            display_mode: scene.display_mode.as_str().to_owned(),
+            display_mode: chrome_style_wire_display_mode(scene.chrome_style).to_owned(),
             render_ms: frame.render_ms,
             layout_rects: if req.include_layout_rects {
                 Some(canonical_rects.to_vec())

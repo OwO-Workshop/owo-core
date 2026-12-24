@@ -32,7 +32,6 @@ fn exercise(entry: Entry, root: &Path, paste: bool) -> Result<Value> {
         UptimeClock::new(),
         SceneRasterTarget::new()?,
         MockAudioBackend::new(),
-        false,
         Some(root.to_owned()),
     )?
     .with_owo_home(root.to_owned());

@@ -12,7 +12,7 @@ use std::os::unix::net::UnixStream;
 use owo_ctl::LayoutRect;
 use owo_mux::headless::encode_rgba_png;
 use owo_mux::left_rail::SessionLinkState;
-use owo_mux::palette::{DEFAULT_BORING_PALETTE, DEFAULT_FUN_BIOME};
+use owo_mux::palette::{DEFAULT_BIOME};
 use owo_mux::raster::SceneRasterTarget;
 use owo_mux::render_target::{
     ColorRgba, MuxRenderTarget, Rect, RenderScene, RenderedFrame, TextAlign, Z_PANEL,
@@ -22,7 +22,6 @@ use owo_mux::terminal_pane::{
     TelemetryStripData, TerminalColor, Vt100Screen, MAX_VIEWER_SCROLLBACK_BYTES,
     TELEMETRY_STRIP_GAP, TELEMETRY_STRIP_HEIGHT,
 };
-use owo_mux::DisplayMode;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -119,16 +118,11 @@ fn vt100_sgr_16_256_truecolor_and_inverse_preserved_in_cells() -> TestResult {
     // Pending-wrap at end of 4-col row ("abcd" leaves cursor_col == 4) must clamp to col 3
     // inside flush frame (2px border inset + 16px left padding = 18px).
     let registry = common::registry_with_shipped_biomes();
-    let theme = registry.resolve(
-        DisplayMode::Boring,
-        DEFAULT_BORING_PALETTE,
-        DEFAULT_FUN_BIOME,
-        false,
-    );
+    let theme = registry.resolve(DEFAULT_BIOME);
     let mut term = PtyStreamTerminal::new("cur-char", 4, 4)?;
     *term.screen_mut() = Vt100Screen::new(4, 4)?;
     term.screen_mut().feed_bytes(b"abcd");
-    let mut wrap_scene = RenderScene::new(400, 300, 1.0, theme.tokens.bg, &theme.skin, theme.mode);
+    let mut wrap_scene = RenderScene::new(400, 300, 1.0, theme.tokens.bg, &theme.skin, theme.chrome_style);
     let mut wrap_hits = Vec::new();
     term.append_terminal_scene(
         0.0,
@@ -153,7 +147,7 @@ fn vt100_sgr_16_256_truecolor_and_inverse_preserved_in_cells() -> TestResult {
 
     *term.screen_mut() = Vt100Screen::new(40, 4)?;
     term.screen_mut().feed_bytes(b"abc\x1b[D");
-    let mut scene = RenderScene::new(400, 300, 1.0, theme.tokens.bg, &theme.skin, theme.mode);
+    let mut scene = RenderScene::new(400, 300, 1.0, theme.tokens.bg, &theme.skin, theme.chrome_style);
     let mut hits = Vec::new();
     term.append_terminal_scene(0.0, 0.0, 400.0, 300.0, &theme, &mut scene, &mut hits);
     assert!(scene.quads.iter().any(|q| q.id == "terminal_cursor"));
@@ -201,18 +195,8 @@ fn vt100_scrollback_offset_navigation_and_clamping() -> TestResult {
 #[test]
 fn flush_main_frame_eight_px_telemetry_gap_and_v16_frame_chrome() -> TestResult {
     let registry = common::registry_with_shipped_biomes();
-    let fun_theme = registry.resolve(
-        DisplayMode::Fun,
-        DEFAULT_BORING_PALETTE,
-        DEFAULT_FUN_BIOME,
-        true,
-    );
-    let boring_theme = registry.resolve(
-        DisplayMode::Boring,
-        DEFAULT_BORING_PALETTE,
-        DEFAULT_FUN_BIOME,
-        false,
-    );
+    let fun_theme = registry.resolve("ancient-temple");
+    let boring_theme = registry.resolve(DEFAULT_BIOME);
 
     let pane = Rect::new(306.0, 56.0, 800.0, 834.0);
     let expected_main = main_frame_rect(pane);
@@ -255,7 +239,7 @@ fn flush_main_frame_eight_px_telemetry_gap_and_v16_frame_chrome() -> TestResult 
         1.0,
         fun_theme.tokens.bg,
         &fun_theme.skin,
-        fun_theme.mode,
+        fun_theme.chrome_style,
     );
     let mut hits_fun = Vec::new();
     term.append_terminal_scene(
@@ -322,7 +306,7 @@ fn flush_main_frame_eight_px_telemetry_gap_and_v16_frame_chrome() -> TestResult 
         1.0,
         boring_theme.tokens.bg,
         &boring_theme.skin,
-        boring_theme.mode,
+        boring_theme.chrome_style,
     );
     let mut hits_boring = Vec::new();
     term.append_terminal_scene(
@@ -357,7 +341,7 @@ fn flush_main_frame_eight_px_telemetry_gap_and_v16_frame_chrome() -> TestResult 
         1.0,
         sentinel_backdrop,
         &boring_theme.skin,
-        boring_theme.mode,
+        boring_theme.chrome_style,
     );
     let mut gap_hits = Vec::new();
     term.append_terminal_scene(
@@ -385,18 +369,8 @@ fn flush_main_frame_eight_px_telemetry_gap_and_v16_frame_chrome() -> TestResult 
 #[test]
 fn telemetry_strip_six_agent_gauges_vs_three_shell_gauges_and_thresholds() -> TestResult {
     let registry = common::registry_with_shipped_biomes();
-    let fun_theme = registry.resolve(
-        DisplayMode::Fun,
-        DEFAULT_BORING_PALETTE,
-        DEFAULT_FUN_BIOME,
-        true,
-    );
-    let boring_theme = registry.resolve(
-        DisplayMode::Boring,
-        DEFAULT_BORING_PALETTE,
-        DEFAULT_FUN_BIOME,
-        false,
-    );
+    let fun_theme = registry.resolve("ancient-temple");
+    let boring_theme = registry.resolve(DEFAULT_BIOME);
 
     let mut term = PtyStreamTerminal::new("scratch-7", 80, 20)?;
 
@@ -417,7 +391,7 @@ fn telemetry_strip_six_agent_gauges_vs_three_shell_gauges_and_thresholds() -> Te
         1.0,
         boring_theme.tokens.bg,
         &boring_theme.skin,
-        boring_theme.mode,
+        boring_theme.chrome_style,
     );
     let mut hits_shell = Vec::new();
     term.append_terminal_scene(
@@ -507,7 +481,7 @@ fn telemetry_strip_six_agent_gauges_vs_three_shell_gauges_and_thresholds() -> Te
         1.0,
         fun_theme.tokens.bg,
         &fun_theme.skin,
-        fun_theme.mode,
+        fun_theme.chrome_style,
     );
     let mut hits_agent = Vec::new();
     term.append_terminal_scene(
@@ -591,7 +565,7 @@ fn telemetry_strip_six_agent_gauges_vs_three_shell_gauges_and_thresholds() -> Te
         1.0,
         boring_theme.tokens.bg,
         &boring_theme.skin,
-        boring_theme.mode,
+        boring_theme.chrome_style,
     );
     let mut hits_p6 = Vec::new();
     term.append_terminal_scene(
@@ -646,7 +620,7 @@ fn telemetry_strip_six_agent_gauges_vs_three_shell_gauges_and_thresholds() -> Te
         1.0,
         boring_theme.tokens.bg,
         &boring_theme.skin,
-        boring_theme.mode,
+        boring_theme.chrome_style,
     );
     let mut hits_thresh = Vec::new();
     term.append_terminal_scene(
@@ -700,12 +674,7 @@ fn telemetry_strip_six_agent_gauges_vs_three_shell_gauges_and_thresholds() -> Te
 #[test]
 fn degenerate_and_non_finite_pane_dimensions_never_overflow_bounds() -> TestResult {
     let registry = common::registry_with_shipped_biomes();
-    let theme = registry.resolve(
-        DisplayMode::Fun,
-        DEFAULT_BORING_PALETTE,
-        DEFAULT_FUN_BIOME,
-        true,
-    );
+    let theme = registry.resolve("ancient-temple");
     let mut term = PtyStreamTerminal::new("tiny", 80, 24)?;
     term.set_show_agent_gauges(true);
 
@@ -726,7 +695,7 @@ fn degenerate_and_non_finite_pane_dimensions_never_overflow_bounds() -> TestResu
             assert!(r.width >= 0.0 && r.height >= 0.0);
         }
 
-        let mut scene = RenderScene::new(200, 200, 1.0, theme.tokens.bg, &theme.skin, theme.mode);
+        let mut scene = RenderScene::new(200, 200, 1.0, theme.tokens.bg, &theme.skin, theme.chrome_style);
         let mut hits = Vec::new();
         term.append_terminal_scene(
             pane.x,
@@ -791,18 +760,8 @@ fn degenerate_and_non_finite_pane_dimensions_never_overflow_bounds() -> TestResu
 fn full_height_terminal_viewport_reclaims_main_frame_and_preserves_layout_invariance() -> TestResult
 {
     let registry = common::registry_with_shipped_biomes();
-    let boring_theme = registry.resolve(
-        DisplayMode::Boring,
-        DEFAULT_BORING_PALETTE,
-        DEFAULT_FUN_BIOME,
-        false,
-    );
-    let fun_theme = registry.resolve(
-        DisplayMode::Fun,
-        DEFAULT_BORING_PALETTE,
-        DEFAULT_FUN_BIOME,
-        true,
-    );
+    let boring_theme = registry.resolve(DEFAULT_BIOME);
+    let fun_theme = registry.resolve("ancient-temple");
 
     let mut term = PtyStreamTerminal::new("sess-1", 80, 24)?;
     term.set_session_name("owo-mux");
@@ -816,7 +775,7 @@ fn full_height_terminal_viewport_reclaims_main_frame_and_preserves_layout_invari
         1.0,
         fun_theme.tokens.bg,
         &fun_theme.skin,
-        fun_theme.mode,
+        fun_theme.chrome_style,
     );
     let mut hits_fun = Vec::new();
     term.append_terminal_scene(
@@ -858,7 +817,7 @@ fn full_height_terminal_viewport_reclaims_main_frame_and_preserves_layout_invari
         1.0,
         boring_theme.tokens.bg,
         &boring_theme.skin,
-        boring_theme.mode,
+        boring_theme.chrome_style,
     );
     let mut hits_boring = Vec::new();
     term.append_terminal_scene(
@@ -878,18 +837,8 @@ fn full_height_terminal_viewport_reclaims_main_frame_and_preserves_layout_invari
 #[test]
 fn append_terminal_scene_renders_ansi_grid_offline_banner_and_real_png() -> TestResult {
     let registry = common::registry_with_shipped_biomes();
-    let fun_theme = registry.resolve(
-        DisplayMode::Fun,
-        DEFAULT_BORING_PALETTE,
-        DEFAULT_FUN_BIOME,
-        true,
-    );
-    let boring_theme = registry.resolve(
-        DisplayMode::Boring,
-        DEFAULT_BORING_PALETTE,
-        DEFAULT_FUN_BIOME,
-        false,
-    );
+    let fun_theme = registry.resolve("ancient-temple");
+    let boring_theme = registry.resolve(DEFAULT_BIOME);
 
     let mut term = PtyStreamTerminal::new("owo-mux", 80, 20)?;
     term.screen_mut().feed_bytes(
@@ -912,7 +861,7 @@ fn append_terminal_scene_renders_ansi_grid_offline_banner_and_real_png() -> Test
         2.0,
         fun_theme.tokens.bg,
         &fun_theme.skin,
-        fun_theme.mode,
+        fun_theme.chrome_style,
     );
     let mut hit_fun: Vec<LayoutRect> = Vec::new();
     term.append_terminal_scene(
@@ -990,7 +939,7 @@ fn append_terminal_scene_renders_ansi_grid_offline_banner_and_real_png() -> Test
         1.0,
         boring_theme.tokens.bg,
         &boring_theme.skin,
-        boring_theme.mode,
+        boring_theme.chrome_style,
     );
     let mut hit_boring_offline = Vec::new();
     term.append_terminal_scene(
@@ -1025,18 +974,13 @@ fn append_terminal_scene_renders_ansi_grid_offline_banner_and_real_png() -> Test
 #[test]
 fn empty_terminal_welcome_scrollback_cursor_hide_and_tab_expansion() -> TestResult {
     let registry = common::registry_with_shipped_biomes();
-    let theme = registry.resolve(
-        DisplayMode::Boring,
-        DEFAULT_BORING_PALETTE,
-        DEFAULT_FUN_BIOME,
-        false,
-    );
+    let theme = registry.resolve(DEFAULT_BIOME);
 
     let mut term = PtyStreamTerminal::new("empty-sess", 80, 20)?;
     *term.screen_mut() = Vt100Screen::new(80, 20)?;
     term.set_link_state(SessionLinkState::Connected);
 
-    let mut scene = RenderScene::new(800, 620, 1.0, theme.tokens.bg, &theme.skin, theme.mode);
+    let mut scene = RenderScene::new(800, 620, 1.0, theme.tokens.bg, &theme.skin, theme.chrome_style);
     let mut hit_rects = Vec::new();
     term.append_terminal_scene(10.0, 10.0, 780.0, 600.0, &theme, &mut scene, &mut hit_rects);
 
@@ -1061,7 +1005,7 @@ fn empty_terminal_welcome_scrollback_cursor_hide_and_tab_expansion() -> TestResu
     assert_eq!(term.visible_viewport_rows().len(), 3);
 
     let mut scrolled_scene =
-        RenderScene::new(800, 620, 1.0, theme.tokens.bg, &theme.skin, theme.mode);
+        RenderScene::new(800, 620, 1.0, theme.tokens.bg, &theme.skin, theme.chrome_style);
     let mut scrolled_hits = Vec::new();
     term.append_terminal_scene(
         10.0,
@@ -1085,7 +1029,7 @@ fn empty_terminal_welcome_scrollback_cursor_hide_and_tab_expansion() -> TestResu
     assert_eq!(term.scroll_offset(), 0);
     term.screen_mut().feed_bytes(b"\x1b[2J\x1b[H");
     let mut cleared_scene =
-        RenderScene::new(800, 620, 1.0, theme.tokens.bg, &theme.skin, theme.mode);
+        RenderScene::new(800, 620, 1.0, theme.tokens.bg, &theme.skin, theme.chrome_style);
     let mut cleared_hits = Vec::new();
     term.append_terminal_scene(
         10.0,
@@ -1112,12 +1056,7 @@ fn empty_terminal_welcome_scrollback_cursor_hide_and_tab_expansion() -> TestResu
 #[test]
 fn vt100_alternate_screen_save_restore_scrollback_isolation_and_resize() -> TestResult {
     let registry = common::registry_with_shipped_biomes();
-    let theme = registry.resolve(
-        DisplayMode::Boring,
-        DEFAULT_BORING_PALETTE,
-        DEFAULT_FUN_BIOME,
-        false,
-    );
+    let theme = registry.resolve(DEFAULT_BIOME);
 
     let mut term = PtyStreamTerminal::new_empty("alt-screen", 40, 3)?;
     term.screen_mut()
@@ -1136,7 +1075,7 @@ fn vt100_alternate_screen_save_restore_scrollback_isolation_and_resize() -> Test
     assert_eq!(term.screen().line_text(0).as_deref(), Some(""));
 
     let mut empty_alt_scene =
-        RenderScene::new(800, 620, 1.0, theme.tokens.bg, &theme.skin, theme.mode);
+        RenderScene::new(800, 620, 1.0, theme.tokens.bg, &theme.skin, theme.chrome_style);
     let mut empty_alt_hits = Vec::new();
     term.append_terminal_scene(
         10.0,
@@ -1215,18 +1154,13 @@ fn vt100_alternate_screen_save_restore_scrollback_isolation_and_resize() -> Test
 #[test]
 fn vt100_cursor_visibility_dec_25_suppresses_and_restores_cursor_quad() -> TestResult {
     let registry = common::registry_with_shipped_biomes();
-    let theme = registry.resolve(
-        DisplayMode::Boring,
-        DEFAULT_BORING_PALETTE,
-        DEFAULT_FUN_BIOME,
-        false,
-    );
+    let theme = registry.resolve(DEFAULT_BIOME);
 
     let mut term = PtyStreamTerminal::new("cursor-vis", 80, 20)?;
     assert!(term.screen().cursor_visible());
 
     let has_cursor = |t: &PtyStreamTerminal| {
-        let mut scene = RenderScene::new(800, 620, 1.0, theme.tokens.bg, &theme.skin, theme.mode);
+        let mut scene = RenderScene::new(800, 620, 1.0, theme.tokens.bg, &theme.skin, theme.chrome_style);
         let mut hits = Vec::new();
         t.append_terminal_scene(10.0, 10.0, 780.0, 600.0, &theme, &mut scene, &mut hits);
         scene.quads.iter().any(|q| q.id == "terminal_cursor")
@@ -1293,12 +1227,7 @@ fn vt100_bracketed_paste_mode_and_injection_stripping() -> TestResult {
 #[test]
 fn telemetry_strip_renders_cluster_aware_pe_cpu_percentages() -> TestResult {
     let registry = common::registry_with_shipped_biomes();
-    let theme = registry.resolve(
-        DisplayMode::Boring,
-        DEFAULT_BORING_PALETTE,
-        DEFAULT_FUN_BIOME,
-        false,
-    );
+    let theme = registry.resolve(DEFAULT_BIOME);
     let mut term = PtyStreamTerminal::new_empty("pe-cpu-strip", 80, 24)?;
     term.set_telemetry(TelemetryStripData {
         ctx_pct: None,
@@ -1312,7 +1241,7 @@ fn telemetry_strip_renders_cluster_aware_pe_cpu_percentages() -> TestResult {
     });
     term.set_cpu_cluster_pcts(Some((0, 100)));
 
-    let mut scene = RenderScene::new(800, 620, 1.0, theme.tokens.bg, &theme.skin, theme.mode);
+    let mut scene = RenderScene::new(800, 620, 1.0, theme.tokens.bg, &theme.skin, theme.chrome_style);
     let mut hit_rects = Vec::new();
     term.append_terminal_scene(10.0, 10.0, 780.0, 600.0, &theme, &mut scene, &mut hit_rects);
 

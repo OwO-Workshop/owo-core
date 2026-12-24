@@ -16,9 +16,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use owo_ctl::{AudioCmd, CtlError};
-use owo_packs::{PackManifest, ToneStep, load_pack};
-
-use crate::DisplayMode;
+use owo_packs::{load_pack, PackManifest, ToneStep};
 
 /// Canonical opt-in WAV sample rate (`22.05 kHz`, `CHARTER.md` §5).
 pub const AUDIO_SAMPLE_RATE_U32: u32 = 22_050;
@@ -1240,9 +1238,9 @@ pub use core_audio::CoreAudioBackend;
 
 /// Fail-closed opt-in audio controller wrapping any [`AudioOutputBackend`].
 ///
-/// Defaults strictly to `DisplayMode::Boring` and `display_audio_enabled = false` (`0%` idle CPU).
+/// Per `CHARTER.md` §5, defaults strictly to `display_audio_enabled = false` (`0%` idle CPU)
+/// and disposes the CoreAudio `AudioQueue` immediately whenever disabled, regardless of biome.
 pub struct MuxAudioEngine<B: AudioOutputBackend> {
-    display_mode: DisplayMode,
     display_audio_enabled: bool,
     speak_listening: bool,
     explicit_mute: bool,
@@ -1252,12 +1250,11 @@ pub struct MuxAudioEngine<B: AudioOutputBackend> {
 }
 
 impl<B: AudioOutputBackend> MuxAudioEngine<B> {
-    /// Creates an engine in strict Boring + audio-disabled state with zero allocated audio queues.
+    /// Creates an engine in strict audio-disabled state with zero allocated audio queues.
     #[must_use]
     pub fn new(mut backend: B) -> Self {
         backend.dispose();
         Self {
-            display_mode: DisplayMode::Boring,
             display_audio_enabled: false,
             speak_listening: false,
             explicit_mute: false,
@@ -1416,16 +1413,8 @@ impl<B: AudioOutputBackend> MuxAudioEngine<B> {
         loaded
     }
 
-    /// Transitions `display.mode`. Entering [`DisplayMode::Boring`] immediately disposes the
-    /// CoreAudio `AudioQueue` for `0%` idle CPU.
-    pub fn set_display_mode(&mut self, mode: DisplayMode) {
-        self.display_mode = mode;
-        if mode == DisplayMode::Boring {
-            self.backend.dispose();
-        }
-    }
-
-    /// Transitions opt-in `display.audio`. Disabling immediately disposes the `AudioQueue`.
+    /// Transitions opt-in `display.audio`. Disabling immediately disposes the `AudioQueue`
+    /// for `0%` idle CPU regardless of active biome (`CHARTER.md` §5).
     pub fn set_display_audio_enabled(&mut self, enabled: bool) {
         self.display_audio_enabled = enabled;
         if !enabled {
@@ -1456,15 +1445,7 @@ impl<B: AudioOutputBackend> MuxAudioEngine<B> {
     /// Returns `true` whenever audio output must fail closed.
     #[must_use]
     pub const fn is_effectively_muted(&self) -> bool {
-        matches!(self.display_mode, DisplayMode::Boring)
-            || !self.display_audio_enabled
-            || self.speak_listening
-            || self.explicit_mute
-    }
-
-    #[must_use]
-    pub const fn display_mode(&self) -> DisplayMode {
-        self.display_mode
+        !self.display_audio_enabled || self.speak_listening || self.explicit_mute
     }
 
     #[must_use]
@@ -1632,17 +1613,16 @@ mod tests {
             Err(AudioError::InvalidOpus(_))
         ));
 
-        // Fail closed in Boring mode or when display.audio is false.
+        // Fail closed when display.audio is false.
         let cmd = AudioCmd::PlayCue {
             cue_id: "starter.hum".into(),
             gain: Some(0.5),
             pack_id: None,
         };
         assert_eq!(engine.apply_cmd(&cmd).ok(), Some(false));
-        engine.set_display_mode(DisplayMode::Fun);
-        assert_eq!(engine.apply_cmd(&cmd).ok(), Some(false));
+        assert!(!engine.is_queue_alive());
 
-        // Opt-in Fun + display.audio plays Opus, tones.json, and all baseline buddy.* cues.
+        // Opt-in display.audio plays Opus, tones.json, and all baseline buddy.* cues regardless of biome.
         engine.set_display_audio_enabled(true);
         assert_eq!(engine.apply_cmd(&cmd).ok(), Some(true));
         assert_eq!(
@@ -1674,11 +1654,11 @@ mod tests {
             assert_eq!(res.ok(), Some(true), "expected baseline cue '{cue}' to play");
         }
 
-        // Speak Listening hard-mute blocks playback; Boring disposes queue completely.
+        // Speak Listening hard-mute blocks playback; disabling display.audio disposes queue completely.
         engine.set_speak_listening(true);
         assert_eq!(engine.apply_cmd(&cmd).ok(), Some(false));
         engine.set_speak_listening(false);
-        engine.set_display_mode(DisplayMode::Boring);
+        engine.set_display_audio_enabled(false);
         assert!(!engine.is_queue_alive());
         assert_eq!(engine.apply_cmd(&cmd).ok(), Some(false));
     }

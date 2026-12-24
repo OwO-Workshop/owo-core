@@ -131,12 +131,9 @@ fn cmd_m_system_health_versions_permissions_scroll_brand_tint_and_settings_card(
         ManualClock::new(10_000),
         MetalOffscreenTarget::new()?,
         MockAudioBackend::new(),
-        false,
         None,
     )?;
 
-    // 1. Fun-mode Catch-22: `service.component.list` containing `buddy` enables `buddy_installed`
-    //    even while `buddy` stays excluded from third-party session picker slots.
     let comp_val = json!({
         "components": [
             { "service_id": "buddy", "display_name": "OwO Buddy", "version": "2.0.0", "state": "stopped" },
@@ -148,8 +145,8 @@ fn cmd_m_system_health_versions_permissions_scroll_brand_tint_and_settings_card(
     let comp_map = comp_val.as_object().ok_or("comp_val object")?;
     let _ = rt.apply_component_list(comp_map);
     assert!(
-        rt.buddy_installed(),
-        "buddy in service.component.list must set buddy_installed = true"
+        !rt.shell().live_plugin_slots().iter().any(|s| s.service_id == "buddy"),
+        "buddy stays excluded from third-party session picker slots"
     );
 
     // 2. Service health + updater:status (version skew on speak) + <svc>:permissions.
@@ -348,14 +345,13 @@ fn speak_hard_mute_ignores_non_status_events_and_projects_transcribing() -> Test
         ManualClock::new(1_000),
         MetalOffscreenTarget::new()?,
         MockAudioBackend::new(),
-        true,
         None,
     )?;
-    let fun_cfg = json!({ "display.mode": "fun", "display.audio": true });
-    let _ = rt.apply_config_map(fun_cfg.as_object().ok_or("fun cfg")?)?;
+    let audio_cfg = json!({ "display.audio": true });
+    let _ = rt.apply_config_map(audio_cfg.as_object().ok_or("audio cfg")?)?;
     assert!(
         !rt.audio_engine().is_effectively_muted(),
-        "Fun mode with display.audio=true should start unmuted"
+        "display.audio=true should start unmuted in any biome"
     );
 
     // 1. `speak.status` Listening mutes audio and sets SpeakStatus::Listening.
@@ -443,14 +439,19 @@ fn live_owod_generic_settings_persist_undo_and_fun_mode_starts_buddy() -> TestRe
     }));
     let mut server = HubServer::bind(&sock, hub)?;
 
-    // Start Mux in Boring mode with `buddy_installed = false` initially — Catch-22 repro!
-    let rt = Arc::new(Mutex::new(MuxRuntime::new_live(
+    // Start Mux in default minimal `slate-dark` biome and load ancient-temple pack.
+    let mut rt_val = MuxRuntime::new_live(
         ManualClock::new(100),
         MetalOffscreenTarget::new()?,
         MockAudioBackend::new(),
-        false,
         None,
-    )?));
+    )?;
+    let _ = owo_mux::pack_loader::load_biome_pack_dir(
+        &std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../spec/packs/biomes/ancient-temple"),
+        rt_val.shell_mut().palette_registry_mut(),
+    )?;
+    let rt = Arc::new(Mutex::new(rt_val));
     let shutdown = Arc::new(AtomicBool::new(false));
     let loop_sock = sock.clone();
     let loop_rt = Arc::clone(&rt);
@@ -459,21 +460,25 @@ fn live_owod_generic_settings_persist_undo_and_fun_mode_starts_buddy() -> TestRe
         let _ = run_owod_mux_loop(&loop_sock, loop_rt, loop_stop);
     });
 
-    // Wait for Mux to connect and learn `buddy_installed == true` from `service.component.list`.
+    // Wait for Mux to connect to owod.
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
-        if rt.lock().map(|g| g.buddy_installed()).unwrap_or(false) {
+        if rt
+            .lock()
+            .map(|g| g.is_session_control_connected())
+            .unwrap_or(false)
+        {
             break;
         }
         assert!(
             Instant::now() < deadline,
-            "Mux should detect buddy_installed=true from service.component.list"
+            "Mux should connect to owod"
         );
         thread::sleep(Duration::from_millis(20));
     }
 
     // Edit generic plugin setting (`speak.encrypt = true`), `display.audio = true`, AND switch
-    // `boring -> fun` via Settings.
+    // `slate-dark -> ancient-temple` via Settings (cold-starting `owo-buddyd`).
     {
         let mut guard = rt.lock().map_err(|_| "rt lock poisoned")?;
         let _ = guard
@@ -485,8 +490,8 @@ fn live_owod_generic_settings_persist_undo_and_fun_mode_starts_buddy() -> TestRe
             .settings_mut()
             .set_value("display.audio", Value::Bool(true), 201);
         let _ = guard.shell_mut().settings_mut().set_value(
-            "display.mode",
-            Value::String("fun".into()),
+            "display.biome",
+            Value::String("ancient-temple".into()),
             202,
         );
         guard.shell_mut().sync_shell_from_settings();
@@ -507,20 +512,20 @@ fn live_owod_generic_settings_persist_undo_and_fun_mode_starts_buddy() -> TestRe
             .and_then(|c| c.get("display.audio"))
             .and_then(Value::as_bool)
             == Some(true);
-        let mode_ok = cfg_obj
-            .and_then(|c| c.get("display.mode"))
+        let biome_ok = cfg_obj
+            .and_then(|c| c.get("display.biome"))
             .and_then(Value::as_str)
-            == Some("fun");
+            == Some("ancient-temple");
         let buddy_started = started_services
             .lock()
             .map(|v| v.iter().any(|s| s == "buddy"))
             .unwrap_or(false);
-        if speak_ok && audio_ok && mode_ok && buddy_started {
+        if speak_ok && audio_ok && biome_ok && buddy_started {
             break;
         }
         assert!(
             Instant::now() < persist_deadline,
-            "expected generic settings + display.audio + fun mode + service.start(buddy); got speak={speak_ok} audio={audio_ok} mode={mode_ok} buddy_started={buddy_started} cfg={cfg_obj:?}"
+            "expected generic settings + display.audio + ancient-temple biome + service.start(buddy); got speak={speak_ok} audio={audio_ok} biome={biome_ok} buddy_started={buddy_started} cfg={cfg_obj:?}"
         );
         thread::sleep(Duration::from_millis(30));
     }
@@ -802,7 +807,6 @@ fn live_ptyd_attach_failed_backs_off_without_40hz_storm_and_refreshes_sessions()
         ManualClock::new(100),
         MetalOffscreenTarget::new()?,
         MockAudioBackend::new(),
-        false,
         None,
     )?));
     let shutdown = Arc::new(AtomicBool::new(false));
@@ -852,7 +856,6 @@ fn cmd_m_live_owod_dispatches_update_restart_permission_and_handles_utf8_and_res
         ManualClock::new(2_000),
         MetalOffscreenTarget::new()?,
         MockAudioBackend::new(),
-        false,
         None,
     )?;
     let health = json!({
@@ -1051,7 +1054,6 @@ fn cmd_m_live_owod_dispatches_update_restart_permission_and_handles_utf8_and_res
         ManualClock::new(3_000),
         MetalOffscreenTarget::new()?,
         MockAudioBackend::new(),
-        false,
         None,
     )?));
     let mux_stop = Arc::new(AtomicBool::new(false));

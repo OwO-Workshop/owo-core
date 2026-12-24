@@ -30,6 +30,7 @@ pub mod screensaver;
 pub mod screensaver_roam;
 pub mod session_ledger;
 pub use owo_ctl::session_presets;
+pub use owo_packs::ChromeStyle;
 pub mod settings_view;
 pub mod shell;
 pub mod slot_canvas;
@@ -42,27 +43,24 @@ pub mod text_editor;
 pub mod top_bar;
 pub mod wire_constellation;
 
-use serde::{Deserialize, Serialize};
-
 /// Canonical ProMotion display target refresh rate in Hz.
 pub const TARGET_REFRESH_HZ: u32 = 120;
 
-/// Pure display-layer presentation mode (`CHARTER.md` §5).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum DisplayMode {
-    Boring,
-    Fun,
+/// Returns the canonical wire string for [`ChromeStyle`] (`"minimal"` or `"pixel"`).
+#[must_use]
+pub const fn chrome_style_as_str(style: ChromeStyle) -> &'static str {
+    match style {
+        ChromeStyle::Minimal => "minimal",
+        ChromeStyle::Pixel => "pixel",
+    }
 }
 
-impl DisplayMode {
-    /// Returns the canonical wire string (`"boring"` or `"fun"`).
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Boring => "boring",
-            Self::Fun => "fun",
-        }
+/// Derives the `CHARTER.md` §9 `CaptureResult.display_mode` wire string from [`ChromeStyle`].
+#[must_use]
+pub const fn chrome_style_wire_display_mode(style: ChromeStyle) -> &'static str {
+    match style {
+        ChromeStyle::Minimal => "boring",
+        ChromeStyle::Pixel => "fun",
     }
 }
 
@@ -87,15 +85,6 @@ impl MonitorOverlay {
     }
 }
 
-/// Pure display-only Fun gate: `Fun` is available only when `owo-buddy` is installed.
-#[must_use]
-pub const fn resolve_display_mode(requested: DisplayMode, buddy_installed: bool) -> DisplayMode {
-    match (requested, buddy_installed) {
-        (DisplayMode::Fun, true) => DisplayMode::Fun,
-        _ => DisplayMode::Boring,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -111,18 +100,10 @@ mod tests {
     }
 
     #[test]
-    fn fun_mode_requires_owo_buddy_component() {
-        assert_eq!(
-            resolve_display_mode(DisplayMode::Fun, false),
-            DisplayMode::Boring
-        );
-        assert_eq!(
-            resolve_display_mode(DisplayMode::Fun, true),
-            DisplayMode::Fun
-        );
-        assert_eq!(
-            resolve_display_mode(DisplayMode::Boring, true),
-            DisplayMode::Boring
-        );
+    fn chrome_style_wire_mapping_matches_charter_section_9() {
+        assert_eq!(chrome_style_as_str(ChromeStyle::Minimal), "minimal");
+        assert_eq!(chrome_style_as_str(ChromeStyle::Pixel), "pixel");
+        assert_eq!(chrome_style_wire_display_mode(ChromeStyle::Minimal), "boring");
+        assert_eq!(chrome_style_wire_display_mode(ChromeStyle::Pixel), "fun");
     }
 }

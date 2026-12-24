@@ -117,7 +117,6 @@ where
         ManualClock::new(10_000),
         MetalOffscreenTarget::new()?,
         MockAudioBackend::new(),
-        false,
         Some(root.clone()),
     )?;
     let changes = app.install_caffeine(Box::new(Probe(Arc::clone(&probe))));

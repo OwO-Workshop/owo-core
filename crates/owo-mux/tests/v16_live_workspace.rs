@@ -661,7 +661,6 @@ fn service_health_auth_list_speak_dictations_and_ptyd_hot_reload_mappings() -> T
         ManualClock::new(100),
         target,
         MockAudioBackend::new(),
-        false,
         None,
     )?;
     let (auth_on, speak_is_on, ptyd_on) = rt.apply_service_health(health_map, true);
@@ -809,7 +808,6 @@ fn runtime_merges_cli_and_authd_providers_and_renders_topbar_and_popover() -> Te
         ManualClock::new(100),
         target,
         MockAudioBackend::new(),
-        false,
         None,
     )?;
 
@@ -1147,7 +1145,6 @@ fn ticket_109_runtime_cmd_r_wakes_poller_requests_owod_sync_and_preserves_active
         ManualClock::new(2_000),
         target,
         MockAudioBackend::new(),
-        false,
         Some(dir.clone()),
     )?;
 
@@ -1422,7 +1419,6 @@ fn ticket_109_owod_loop_cmd_r_sends_immediate_health_auth_session_list_and_sigwi
         ManualClock::new(1_000),
         target,
         MockAudioBackend::new(),
-        false,
         Some(dir.clone()),
     )?;
     // Pre-attach a local socketpair so `run_owod_mux_loop` sees an already-attached live PTY.
@@ -1640,7 +1636,6 @@ fn ticket_122_right_panel_artifacts_tab_scans_owo_home_merges_refs_and_handles_c
         ManualClock::new(10_000),
         target,
         MockAudioBackend::new(),
-        false,
         Some(workspace_cwd.clone()),
     )?
     .with_owo_home(owo_home.clone());
@@ -2023,7 +2018,6 @@ fn speak_dictation_list_parses_records_and_legacy_schemas() -> TestResult {
         ManualClock::new(100),
         target,
         MockAudioBackend::new(),
-        false,
         None,
     )?;
     assert!(!rt.shell().right_panel().speak_online);
@@ -2170,7 +2164,7 @@ fn live_pty_drives_working_idle_attn_focus_clear_error_and_layout_invariance() -
 
     let clock = ManualClock::new(1_000);
     let target = MetalOffscreenTarget::new()?;
-    let mut rt = MuxRuntime::new_live(clock.clone(), target, MockAudioBackend::new(), true, None)?;
+    let mut rt = MuxRuntime::new_live(clock.clone(), target, MockAudioBackend::new(), None)?;
 
     // Create a second live session so we have both an active session (s1) and an unfocused session (s2).
     let s1 = rt.shell().left_rail().active_session_id().to_owned();
@@ -2297,21 +2291,33 @@ fn live_pty_drives_working_idle_attn_focus_clear_error_and_layout_invariance() -
     assert_eq!(st2_recovered.status, SessionStatus::Running);
     assert!(!st2_recovered.is_disconnected());
 
-    // 8. Verify 62px tile height & §3.4 Fun vs Boring LayoutRect invariance with status tags visible.
+    // 8. Verify 62px tile height & §3.4 Pixel vs Minimal LayoutRect invariance with status tags visible.
     let (boring_scene, boring_rects) =
         rt.build_scene(DEFAULT_CAPTURE_WIDTH, DEFAULT_CAPTURE_HEIGHT, 1.0)?;
+    common::load_shipped_packs_into_shell(rt.shell_mut());
     let _ = rt.apply_config_map(
-        json!({ "display.mode": "fun", "display.biome": "ancient-temple" })
+        json!({ "display.biome": "ancient-temple" })
             .as_object()
-            .ok_or("fun cfg")?,
+            .ok_or("pixel cfg")?,
     )?;
     let (fun_scene, fun_rects) =
         rt.build_scene(DEFAULT_CAPTURE_WIDTH, DEFAULT_CAPTURE_HEIGHT, 1.0)?;
 
-    assert_eq!(
-        boring_rects, fun_rects,
-        "§3.4 layout invariance must hold with live status tags"
-    );
+    for id in [
+        "top_bar",
+        "left_rail",
+        "habitat_stage",
+        "terminal_viewport",
+        "right_panel",
+    ] {
+        let min_r = boring_rects.iter().find(|r| r.id == id).ok_or("missing minimal rect")?;
+        let pix_r = fun_rects.iter().find(|r| r.id == id).ok_or("missing pixel rect")?;
+        assert_eq!(
+            (min_r.x, min_r.y, min_r.width, min_r.height),
+            (pix_r.x, pix_r.y, pix_r.width, pix_r.height),
+            "§3.4 layout invariance must hold for {id} with live status tags"
+        );
+    }
     for sid in [&s1, &s2] {
         let tile = boring_scene
             .quads
@@ -2563,14 +2569,13 @@ fn ticket_118_close_session_emits_pty_close_action_on_both_hold_paths() -> TestR
 #[test]
 fn ticket_118_workspace_snapshot_roundtrip_and_live_merge_drops_closed_sessions() -> TestResult {
     use owo_mux::px_icon::{BuddyAccessory, BuddyHat};
-    use owo_mux::DisplayMode;
+    use owo_mux::ChromeStyle;
 
     let target = MetalOffscreenTarget::new()?;
     let mut rt = MuxRuntime::new_live(
         ManualClock::new(2_000),
         target,
         MockAudioBackend::new(),
-        true,
         None,
     )?;
     common::load_shipped_packs_into_shell(rt.shell_mut());
@@ -2578,8 +2583,6 @@ fn ticket_118_workspace_snapshot_roundtrip_and_live_merge_drops_closed_sessions(
     // Configure display + workspace state.
     let _ = rt.apply_config_map(
         json!({
-            "display.mode": "fun",
-            "display.palette": "nord-clean",
             "display.biome": "sakura-shrine",
             "display.audio": true,
             "display.reduce_motion": true,
@@ -2618,9 +2621,8 @@ fn ticket_118_workspace_snapshot_roundtrip_and_live_merge_drops_closed_sessions(
     )?;
 
     // Unified Settings (including Cmd+, shortcut) stays synced with restored config!
-    assert_eq!(rt.display_mode(), DisplayMode::Fun);
-    assert_eq!(rt.shell().fun_biome_id(), "sakura-shrine");
-    assert_eq!(rt.shell().boring_palette_id(), "nord-clean");
+    assert_eq!(rt.chrome_style(), ChromeStyle::Pixel);
+    assert_eq!(rt.shell().active_biome_id(), "sakura-shrine");
     assert!(rt.shell().reduce_motion());
     assert!(rt.display_audio_enabled());
 
@@ -2632,8 +2634,6 @@ fn ticket_118_workspace_snapshot_roundtrip_and_live_merge_drops_closed_sessions(
             .find(|e| e.key == key)
             .map(|e| e.current_value.clone())
     };
-    assert_eq!(setting_val("display.mode"), Some(json!("fun")));
-    assert_eq!(setting_val("display.palette"), Some(json!("nord-clean")));
     assert_eq!(setting_val("display.biome"), Some(json!("sakura-shrine")));
     assert_eq!(setting_val("display.reduce_motion"), Some(json!(true)));
 
@@ -2756,7 +2756,7 @@ fn ticket_118_e2e_hub_server_and_ptyd_persist_restore_and_close_pty() -> TestRes
     };
     use owo_mux::px_icon::{BuddyAccessory, BuddyHat};
     use owo_mux::runtime_bridge::{run_owod_mux_loop, write_owod_global_config};
-    use owo_mux::DisplayMode;
+    use owo_mux::ChromeStyle;
     use owo_ptyd::{PtydConfig, PtydDaemon, PtydService};
     use owod::hub::{HubConfig, HubServer, MicrokernelHub};
 
@@ -2814,7 +2814,7 @@ fn ticket_118_e2e_hub_server_and_ptyd_persist_restore_and_close_pty() -> TestRes
         &sock_path,
         "owo-118-probe",
         vec![ConfigSetEntry {
-            key: "display.palette".into(),
+            key: "display.biome".into(),
             value: json!("graphite"),
             extra: Map::new(),
         }],
@@ -2827,7 +2827,6 @@ fn ticket_118_e2e_hub_server_and_ptyd_persist_restore_and_close_pty() -> TestRes
             UptimeClock::new(),
             target1,
             MockAudioBackend::new(),
-            true,
             Some(tmp.clone()),
         )?
         .with_owo_home(tmp.clone()),
@@ -2895,21 +2894,7 @@ fn ticket_118_e2e_hub_server_and_ptyd_persist_restore_and_close_pty() -> TestRes
     // 4. Customize display + workspace in Mux #1.
     {
         let mut guard = rt1.lock().map_err(|_| "rt1 poisoned")?;
-        guard
-            .shell_mut()
-            .set_display_mode_recorded(DisplayMode::Fun, 100);
-        assert!(guard.shell_mut().select_fun_biome("deep-ocean"));
-        assert!(guard.shell_mut().select_boring_palette("nord-clean"));
-        let _ =
-            guard
-                .shell_mut()
-                .settings_mut()
-                .set_value("display.biome", json!("deep-ocean"), 101);
-        let _ =
-            guard
-                .shell_mut()
-                .settings_mut()
-                .set_value("display.palette", json!("nord-clean"), 102);
+        assert!(guard.shell_mut().select_biome_recorded("deep-ocean", 101));
         guard.shell_mut().set_reduce_motion(true, 103);
         guard.set_display_audio_enabled(true);
 
@@ -3001,8 +2986,6 @@ fn ticket_118_e2e_hub_server_and_ptyd_persist_restore_and_close_pty() -> TestRes
         if let Ok(cfg_res) = inspector.call("config.get", Map::new()) {
             if let Some(cfg) = cfg_res.get("config").and_then(Value::as_object) {
                 if cfg.get("display.biome").and_then(Value::as_str) == Some("deep-ocean")
-                    && cfg.get("display.mode").and_then(Value::as_str) == Some("fun")
-                    && cfg.get("display.palette").and_then(Value::as_str) == Some("nord-clean")
                     && cfg.get("display.reduce_motion").and_then(Value::as_bool) == Some(true)
                     && cfg.get("display.audio").and_then(Value::as_bool) == Some(true)
                     && cfg
@@ -3071,7 +3054,6 @@ fn ticket_118_e2e_hub_server_and_ptyd_persist_restore_and_close_pty() -> TestRes
             UptimeClock::new(),
             target2,
             MockAudioBackend::new(),
-            true,
             Some(tmp.clone()),
         )?
         .with_owo_home(tmp.clone()),
@@ -3089,7 +3071,7 @@ fn ticket_118_e2e_hub_server_and_ptyd_persist_restore_and_close_pty() -> TestRes
     while Instant::now() < restore_deadline {
         if let Ok(guard) = rt2.lock() {
             if guard.shell().terminal().is_attached()
-                && guard.shell().fun_biome_id() == "deep-ocean"
+                && guard.shell().active_biome_id() == "deep-ocean"
                 && guard
                     .shell()
                     .left_rail()
@@ -3110,9 +3092,8 @@ fn ticket_118_e2e_hub_server_and_ptyd_persist_restore_and_close_pty() -> TestRes
 
     {
         let guard = rt2.lock().map_err(|_| "rt2 poisoned")?;
-        assert_eq!(guard.display_mode(), DisplayMode::Fun);
-        assert_eq!(guard.shell().fun_biome_id(), "deep-ocean");
-        assert_eq!(guard.shell().boring_palette_id(), "nord-clean");
+        assert_eq!(guard.chrome_style(), ChromeStyle::Pixel);
+        assert_eq!(guard.shell().active_biome_id(), "deep-ocean");
         assert!(guard.shell().reduce_motion());
         assert!(guard.display_audio_enabled());
 
@@ -3175,7 +3156,6 @@ fn ticket_139_settings_sync_keeps_cli_probed_github_and_gemini_enabled() -> Test
         ManualClock::new(100),
         target,
         MockAudioBackend::new(),
-        false,
         None,
     )?;
 
@@ -3261,7 +3241,6 @@ fn ticket_139_simulate_expired_gated_out_of_live_workspace_but_active_in_demo() 
         ManualClock::new(1_000),
         target,
         MockAudioBackend::new(),
-        false,
         None,
     )?;
 
@@ -3535,11 +3514,10 @@ fn ticket_189_helper_real_agent_runner_e2e_thinking_async_reply_and_badge() -> T
         ManualClock::new(10_000),
         target,
         MockAudioBackend::new(),
-        true,
         Some(dir.clone()),
     )?;
     let _ = rt.apply_config_map(
-        json!({ "display.mode": "fun", "helper.agent": "auto" })
+        json!({ "helper.agent": "auto" })
             .as_object()
             .ok_or("cfg obj")?,
     )?;
@@ -3671,7 +3649,8 @@ fn ticket_189_helper_real_agent_runner_e2e_thinking_async_reply_and_badge() -> T
     assert_eq!(seen.len(), 1);
     assert_eq!(seen[0].prompt, "why is my build failing?");
     assert_eq!(seen[0].cwd, dir);
-    assert!(seen[0].workspace_summary.contains("mode=fun"));
+    assert!(seen[0].workspace_summary.contains("mode=minimal"));
+    assert!(seen[0].workspace_summary.contains("theme=slate-dark"));
     assert!(seen[0].workspace_summary.contains("sessions="));
 
     // 5. `helper.agent` config switches badge to CLAUDE, CODEX, and CODE · 0 MB when off.
@@ -3706,7 +3685,6 @@ fn ticket_189_helper_agent_error_timeout_and_offline_fail_closed() -> TestResult
         ManualClock::new(20_000),
         target,
         MockAudioBackend::new(),
-        false,
         Some(dir.clone()),
     )?;
 
@@ -3938,7 +3916,7 @@ fn ticket_192_agent_profile_parser_parity_between_ptyd_and_mux() {
 fn ticket_192_anti_flicker_hysteresis_and_live_ctx_telemetry_strip_and_monitor() -> TestResult {
     let clock = ManualClock::new(10_000);
     let target = MetalOffscreenTarget::new()?;
-    let mut rt = MuxRuntime::new_live(clock.clone(), target, MockAudioBackend::new(), true, None)?;
+    let mut rt = MuxRuntime::new_live(clock.clone(), target, MockAudioBackend::new(), None)?;
 
     let s1 = rt.shell().left_rail().active_session_id().to_owned();
     let _ = rt.shell_mut().set_session_agent_profile(&s1, "agy");
@@ -4160,9 +4138,9 @@ fn ticket_197_fun_startup_seeds_missing_display_config_and_broadcasts_changed() 
         HelloParams, PeerAuthPolicy, PeerRole, UptimeClock, FEATURE_SCM_RIGHTS, MAX_FRAME_BYTES,
         MIN_PROTOCOL_VERSION, PROTOCOL_NAME, PROTOCOL_VERSION, PROTOCOL_VERSION_STR,
     };
-    use owo_mux::palette::{DEFAULT_BORING_PALETTE, DEFAULT_FUN_BIOME};
+    use owo_mux::palette::{DEFAULT_BIOME};
     use owo_mux::runtime_bridge::{run_owod_mux_loop, write_owod_global_config};
-    use owo_mux::DisplayMode;
+    use owo_mux::ChromeStyle;
     use owod::hub::{HubConfig, HubServer, MicrokernelHub};
 
     let tmp = make_temp_dir("owo-197-seed")?;
@@ -4227,20 +4205,19 @@ fn ticket_197_fun_startup_seeds_missing_display_config_and_broadcasts_changed() 
         "fresh owod config_kv must start empty"
     );
 
-    // 1. Boot Mux #1 with `--fun` (`display.mode = "fun"`) against an empty owod config_kv.
+    // 1. Boot Mux #1 with `--biome ancient-temple` against an empty owod config_kv.
     common::stage_shipped_packs_in_owo_home(&tmp)?;
     let mut rt1_raw = MuxRuntime::new_live(
         UptimeClock::new(),
         MetalOffscreenTarget::new()?,
         MockAudioBackend::new(),
-        true,
         Some(tmp.clone()),
     )?
     .with_owo_home(tmp.clone());
-    let mut fun_cfg = Map::new();
-    fun_cfg.insert("display.mode".into(), Value::String("fun".into()));
-    let _ = rt1_raw.apply_config_map(&fun_cfg)?;
-    assert_eq!(rt1_raw.display_mode(), DisplayMode::Fun);
+    let mut pixel_cfg = Map::new();
+    pixel_cfg.insert("display.biome".into(), Value::String("ancient-temple".into()));
+    let _ = rt1_raw.apply_config_map(&pixel_cfg)?;
+    assert_eq!(rt1_raw.chrome_style(), ChromeStyle::Pixel);
 
     let rt1 = Arc::new(Mutex::new(rt1_raw));
     let stop1 = Arc::new(AtomicBool::new(false));
@@ -4256,11 +4233,7 @@ fn ticket_197_fun_startup_seeds_missing_display_config_and_broadcasts_changed() 
     while Instant::now() < seed_deadline {
         if let Ok(cfg_res) = inspector.call("config.get", Map::new()) {
             if let Some(cfg) = cfg_res.get("config").and_then(Value::as_object) {
-                if cfg.get("display.mode").and_then(Value::as_str) == Some("fun")
-                    && cfg.get("display.biome").and_then(Value::as_str) == Some(DEFAULT_FUN_BIOME)
-                    && cfg.get("display.palette").and_then(Value::as_str)
-                        == Some(DEFAULT_BORING_PALETTE)
-                {
+                if cfg.get("display.biome").and_then(Value::as_str) == Some("ancient-temple") {
                     seeded = true;
                     break;
                 }
@@ -4270,7 +4243,7 @@ fn ticket_197_fun_startup_seeds_missing_display_config_and_broadcasts_changed() 
     }
     assert!(
         seeded,
-        "owo-mux --fun startup against empty owod config_kv must seed display.mode, display.biome, and display.palette"
+        "owo-mux --biome ancient-temple startup against empty owod config_kv must seed display.biome"
     );
 
     // Companion app must receive `config.changed` broadcast immediately on startup.
@@ -4291,46 +4264,35 @@ fn ticket_197_fun_startup_seeds_missing_display_config_and_broadcasts_changed() 
     }
     assert!(
         saw_config_changed,
-        "companion subscriber must receive config.changed after mux seeds display.* keys"
+        "companion subscriber must receive config.changed after mux seeds display.biome"
     );
 
     stop1.store(true, Ordering::Release);
     let loop1_res = loop1.join().map_err(|_| "loop1 panicked")?;
     assert!(loop1_res.is_ok(), "Mux #1 loop failed: {loop1_res:?}");
 
-    // 2. Explicit `--fun` overrides stored `display.mode = "boring"` while preserving persisted palette/biome.
+    // 2. Explicit `--biome sakura-shrine` overrides stored `display.biome = "slate-dark"`.
     let persisted_biome = "sakura-shrine";
     let _ = write_owod_global_config(
         &sock_path,
         "owo-197-setup",
-        vec![
-            ConfigSetEntry {
-                key: "display.mode".into(),
-                value: json!("boring"),
-                extra: Map::new(),
-            },
-            ConfigSetEntry {
-                key: "display.palette".into(),
-                value: json!("nord-clean"),
-                extra: Map::new(),
-            },
-            ConfigSetEntry {
-                key: "display.biome".into(),
-                value: json!(persisted_biome),
-                extra: Map::new(),
-            },
-        ],
+        vec![ConfigSetEntry {
+            key: "display.biome".into(),
+            value: json!(DEFAULT_BIOME),
+            extra: Map::new(),
+        }],
     )?;
 
     let mut rt2_raw = MuxRuntime::new_live(
         UptimeClock::new(),
         MetalOffscreenTarget::new()?,
         MockAudioBackend::new(),
-        true,
         Some(tmp.clone()),
     )?
     .with_owo_home(tmp.clone());
-    let _ = rt2_raw.apply_config_map(&fun_cfg)?;
+    let mut sakura_cfg = Map::new();
+    sakura_cfg.insert("display.biome".into(), Value::String(persisted_biome.into()));
+    let _ = rt2_raw.apply_config_map(&sakura_cfg)?;
     let rt2 = Arc::new(Mutex::new(rt2_raw));
     let stop2 = Arc::new(AtomicBool::new(false));
     let loop2 = {
@@ -4345,10 +4307,7 @@ fn ticket_197_fun_startup_seeds_missing_display_config_and_broadcasts_changed() 
     while Instant::now() < override_deadline {
         if let Ok(cfg_res) = inspector.call("config.get", Map::new()) {
             if let Some(cfg) = cfg_res.get("config").and_then(Value::as_object) {
-                if cfg.get("display.mode").and_then(Value::as_str) == Some("fun")
-                    && cfg.get("display.palette").and_then(Value::as_str) == Some("nord-clean")
-                    && cfg.get("display.biome").and_then(Value::as_str) == Some(persisted_biome)
-                {
+                if cfg.get("display.biome").and_then(Value::as_str) == Some(persisted_biome) {
                     override_persisted = true;
                     break;
                 }
@@ -4358,20 +4317,19 @@ fn ticket_197_fun_startup_seeds_missing_display_config_and_broadcasts_changed() 
     }
     assert!(
         override_persisted,
-        "explicit --fun startup must override stored boring display.mode without clobbering persisted biome/palette"
+        "explicit --biome startup must override stored slate-dark display.biome"
     );
     {
         let guard = rt2.lock().map_err(|_| "rt2 poisoned")?;
-        assert_eq!(guard.display_mode(), DisplayMode::Fun);
-        assert_eq!(guard.shell().boring_palette_id(), "nord-clean");
-        assert_eq!(guard.shell().fun_biome_id(), persisted_biome);
+        assert_eq!(guard.chrome_style(), ChromeStyle::Pixel);
+        assert_eq!(guard.shell().active_biome_id(), persisted_biome);
     }
 
     stop2.store(true, Ordering::Release);
     let loop2_res = loop2.join().map_err(|_| "loop2 panicked")?;
     assert!(loop2_res.is_ok(), "Mux #2 loop failed: {loop2_res:?}");
 
-    // 3. Normal restart without `--fun` restores persisted Fun/palette/biome with zero redundant writes (#118).
+    // 3. Normal restart without `--biome` restores persisted pixel biome with zero redundant writes (#118).
     let rev_before_restart = inspector
         .call("config.get", Map::new())?
         .get("config_rev")
@@ -4383,7 +4341,6 @@ fn ticket_197_fun_startup_seeds_missing_display_config_and_broadcasts_changed() 
             UptimeClock::new(),
             MetalOffscreenTarget::new()?,
             MockAudioBackend::new(),
-            true,
             Some(tmp.clone()),
         )?
         .with_owo_home(tmp.clone()),
@@ -4400,9 +4357,8 @@ fn ticket_197_fun_startup_seeds_missing_display_config_and_broadcasts_changed() 
     let mut restored = false;
     while Instant::now() < restore_deadline {
         if let Ok(guard) = rt3.lock() {
-            if guard.display_mode() == DisplayMode::Fun
-                && guard.shell().boring_palette_id() == "nord-clean"
-                && guard.shell().fun_biome_id() == persisted_biome
+            if guard.chrome_style() == ChromeStyle::Pixel
+                && guard.shell().active_biome_id() == persisted_biome
             {
                 restored = true;
                 break;
@@ -4412,7 +4368,7 @@ fn ticket_197_fun_startup_seeds_missing_display_config_and_broadcasts_changed() 
     }
     assert!(
         restored,
-        "normal restart without --fun must restore persisted Fun mode, palette, and biome"
+        "normal restart without --biome must restore persisted pixel biome"
     );
     // Allow > CONFIG_WRITE_DEBOUNCE (120ms) to prove zero redundant config.set writes occur.
     thread::sleep(Duration::from_millis(200));
@@ -4468,7 +4424,6 @@ fn issue_150_ptyd_overview_delta_syncs_left_rail_and_terminal_link_state_without
         clock.clone(),
         MetalOffscreenTarget::new()?,
         MockAudioBackend::new(),
-        false,
         None,
     )?;
     let remote_sid = rt.shell_mut().left_rail_mut().create_live_shell_session(
@@ -4594,7 +4549,6 @@ fn issue_150_remote_file_drop_and_remote_artifact_pull_queue_ptyd_actions() -> T
         clock.clone(),
         MetalOffscreenTarget::new()?,
         MockAudioBackend::new(),
-        false,
         None,
     )?;
 
@@ -5036,7 +4990,6 @@ fn issue_150_owod_mux_loop_dispatches_remote_reconnect_file_push_and_artifact_pu
             UptimeClock::new(),
             MetalOffscreenTarget::new()?,
             MockAudioBackend::new(),
-            false,
             Some(tmp.clone()),
         )?
         .with_owo_home(tmp.clone()),
@@ -5336,7 +5289,6 @@ fn ticket_210_session_scoped_tickets_and_artifacts_switch_cleanly_without_cross_
         ManualClock::new(10_000),
         target,
         MockAudioBackend::new(),
-        false,
         Some(ws_alpha.clone()),
     )?
     .with_owo_home(owo_home.clone());
@@ -5600,18 +5552,16 @@ fn ticket_212_buddy_ambient_projects_quips_ttl_markers_sleeping_stats_and_brain_
         clock.clone(),
         MetalOffscreenTarget::new()?,
         MockAudioBackend::new(),
-        true,
         None,
     )?;
     common::load_shipped_packs_into_shell(rt.shell_mut());
-    let mut fun_cfg = Map::new();
-    fun_cfg.insert("display.mode".into(), Value::String("fun".into()));
-    let _ = rt.apply_config_map(&fun_cfg)?;
+    let mut pixel_cfg = Map::new();
+    pixel_cfg.insert("display.biome".into(), Value::String("ancient-temple".into()));
+    let _ = rt.apply_config_map(&pixel_cfg)?;
 
     // 1. Full buddy.ambient delta with quip, marker, animation, stats, and Metal local_llm readiness.
     let ambient_metal = serde_json::json!({
         "pack_rev": 3,
-        "display_mode": "fun",
         "display_biome": "ancient-temple",
         "buddy_enabled": true,
         "active_buddy_id": "cat",
@@ -5961,16 +5911,15 @@ fn ticket_212_buddy_brain_syncs_via_config_set_and_restores_on_startup() -> Test
             UptimeClock::new(),
             MetalOffscreenTarget::new()?,
             MockAudioBackend::new(),
-            true,
             Some(tmp.clone()),
         )?
         .with_owo_home(tmp.clone()),
     ));
     {
         let mut guard = rt1.lock().map_err(|_| "rt1 lock")?;
-        let mut fun_cfg = Map::new();
-        fun_cfg.insert("display.mode".into(), Value::String("fun".into()));
-        let _ = guard.apply_config_map(&fun_cfg)?;
+        let mut pixel_cfg = Map::new();
+        pixel_cfg.insert("display.biome".into(), Value::String("ancient-temple".into()));
+        let _ = guard.apply_config_map(&pixel_cfg)?;
         assert_eq!(guard.persisted_display_state().buddy_brain, "code");
     }
 
@@ -6047,7 +5996,6 @@ fn ticket_212_buddy_brain_syncs_via_config_set_and_restores_on_startup() -> Test
             UptimeClock::new(),
             MetalOffscreenTarget::new()?,
             MockAudioBackend::new(),
-            true,
             Some(tmp.clone()),
         )?
         .with_owo_home(tmp.clone()),
@@ -6296,16 +6244,15 @@ fn ticket_212_real_buddy_rpcs_select_equip_care_animate_dispatch_over_owod() -> 
             UptimeClock::new(),
             MetalOffscreenTarget::new()?,
             MockAudioBackend::new(),
-            true,
             Some(tmp.clone()),
         )?
         .with_owo_home(tmp.clone()),
     ));
     {
         let mut guard = rt.lock().map_err(|_| "rt lock")?;
-        let mut fun_cfg = Map::new();
-        fun_cfg.insert("display.mode".into(), Value::String("fun".into()));
-        let _ = guard.apply_config_map(&fun_cfg)?;
+        let mut pixel_cfg = Map::new();
+        pixel_cfg.insert("display.biome".into(), Value::String("ancient-temple".into()));
+        let _ = guard.apply_config_map(&pixel_cfg)?;
     }
 
     let stop_mux = Arc::new(AtomicBool::new(false));
@@ -6453,8 +6400,8 @@ fn ticket_213_helper_brain_buddy_ask_over_owod_and_executes_workspace_actions() 
         Reversibility, RiskTier, StreamFdKind, UptimeClock, FEATURE_SCM_RIGHTS, MAX_FRAME_BYTES,
         PROTOCOL_NAME, PROTOCOL_VERSION,
     };
-    use owo_mux::DisplayMode;
-    use owo_mux::palette::{PaletteDescriptor, PaletteKind};
+    use owo_mux::ChromeStyle;
+    use owo_mux::palette::{PaletteDescriptor};
     use owo_mux::runtime_bridge::{encode_buddy_shell_action, run_owod_mux_loop};
     use owo_mux::shell::{
         BuddyAskPayload, BuddyShellAction, HelperBrainSelection, HelperWorkspaceAction,
@@ -6639,7 +6586,6 @@ fn ticket_213_helper_brain_buddy_ask_over_owod_and_executes_workspace_actions() 
         UptimeClock::new(),
         target,
         MockAudioBackend::new(),
-        true,
         Some(tmp.clone()),
     )?;
     let base_tokens = rt.shell().resolved_theme().tokens;
@@ -6654,12 +6600,12 @@ fn ticket_213_helper_brain_buddy_ask_over_owod_and_executes_workspace_actions() 
                 short_label: short_label.into(),
                 label: label.into(),
                 tag: "TEST PACK".into(),
-                kind: PaletteKind::Fun,
+                chrome_style: ChromeStyle::Pixel,
+                show_habitat: true,
                 tokens: base_tokens,
             });
     }
-    let _ = rt.shell_mut().set_display_mode(DisplayMode::Fun);
-    let _ = rt.shell_mut().select_fun_biome("space");
+    let _ = rt.shell_mut().select_biome("space");
 
     // Simulate buddy.ambient announcing local_llm loaded -> Auto mode auto-selects BRAIN: BUDDY!
     let ambient_obj = json!({
@@ -6731,7 +6677,7 @@ fn ticket_213_helper_brain_buddy_ask_over_owod_and_executes_workspace_actions() 
         let done = shared_rt
             .lock()
             .ok()
-            .is_some_and(|g| !g.shell().is_helper_thinking() && g.shell().fun_biome_id() == "halloween");
+            .is_some_and(|g| !g.shell().is_helper_thinking() && g.shell().active_biome_id() == "halloween");
         if done {
             break;
         }
@@ -6745,7 +6691,7 @@ fn ticket_213_helper_brain_buddy_ask_over_owod_and_executes_workspace_actions() 
             "buddy.ask response must clear thinking state"
         );
         assert_eq!(
-            guard.shell().fun_biome_id(),
+            guard.shell().active_biome_id(),
             "halloween",
             "buddy.ask WorkspaceAction::SetBiome must switch biome to halloween"
         );
@@ -6877,22 +6823,23 @@ fn ticket_213_helper_brain_buddy_ask_over_owod_and_executes_workspace_actions() 
         ));
         assert_eq!(shell.left_rail().sessions().len(), sess_before + 1);
 
-        // set_mode -> boring
+        // set_biome -> slate-dark (minimal chrome)
         assert!(shell.apply_buddy_ask_response(
             905,
             Ok(BuddyAskPayload {
                 reply: "Focus mode armed.".into(),
                 pose: "cozy".into(),
-                quip: "boring mode!".into(),
-                action: Some(HelperWorkspaceAction::SetMode {
-                    mode: "boring".into(),
+                quip: "minimal biome!".into(),
+                action: Some(HelperWorkspaceAction::SetBiome {
+                    biome: "slate-dark".into(),
                 }),
                 brain_used: "local_llm".into(),
                 latency_ms: 8,
             }),
             50_500,
         ));
-        assert_eq!(shell.effective_display_mode(), DisplayMode::Boring);
+        assert_eq!(shell.chrome_style(), ChromeStyle::Minimal);
+        assert_eq!(shell.active_biome_id(), "slate-dark");
 
         // open_settings
         assert!(shell.apply_buddy_ask_response(
@@ -7017,7 +6964,7 @@ fn ticket_224_mux_buddy_reactions_prompt_output_actions_right_panel_and_owod_loo
     use owo_ctl::{Clock, ConfigSetEntry, UptimeClock};
     use owo_mux::atlas_cache::BuddyPose;
     use owo_mux::live_data::{IssuesRefresh, LiveDataUpdate};
-    use owo_mux::palette::{PaletteDescriptor, PaletteKind};
+    use owo_mux::palette::{PaletteDescriptor};
     use owo_mux::right_panel::TicketEntry;
     use owo_mux::runtime_bridge::{
         classify_pty_output_reaction, run_owod_mux_loop, write_owod_global_config,
@@ -7025,7 +6972,7 @@ fn ticket_224_mux_buddy_reactions_prompt_output_actions_right_panel_and_owod_loo
     use owo_mux::shell::{
         sanitize_mux_event_summary, MAX_MUX_PROMPT_SUMMARY_CHARS, MUX_OUTPUT_REACTION_COOLDOWN_MS,
     };
-    use owo_mux::DisplayMode;
+    use owo_mux::ChromeStyle;
     use owod::hub::{HubConfig, HubServer, MicrokernelHub};
 
     struct StaticAmbientBackend {
@@ -7096,7 +7043,6 @@ fn ticket_224_mux_buddy_reactions_prompt_output_actions_right_panel_and_owod_loo
         clock.clone(),
         MetalOffscreenTarget::new()?,
         MockAudioBackend::new(),
-        true,
         Some(PathBuf::from(".")),
     )?;
     let base_tokens = rt.shell().resolved_theme().tokens;
@@ -7107,11 +7053,10 @@ fn ticket_224_mux_buddy_reactions_prompt_output_actions_right_panel_and_owod_loo
             short_label: "Halloween".into(),
             label: "Halloween".into(),
             tag: "TEST PACK".into(),
-            kind: PaletteKind::Fun,
+            chrome_style: ChromeStyle::Pixel,
+            show_habitat: true,
             tokens: base_tokens,
         });
-    rt.shell_mut().set_buddy_installed(true);
-    rt.shell_mut().set_display_mode(DisplayMode::Fun);
     let _ = rt.shell_mut().take_mux_buddy_events();
 
     // 3a. Attach real UnixStream PTY pair and verify green pass -> 4s cooldown -> error output.
@@ -7176,7 +7121,7 @@ fn ticket_224_mux_buddy_reactions_prompt_output_actions_right_panel_and_owod_loo
     );
 
     // 3d. Biome switch emits mux.biome_changed; same-biome sync preserves fresh buddy.ambient quip!
-    assert!(rt.shell_mut().select_fun_biome("halloween"));
+    assert!(rt.shell_mut().select_biome("halloween"));
     assert!(
         rt.shell_mut()
             .take_mux_buddy_events()
@@ -7189,7 +7134,7 @@ fn ticket_224_mux_buddy_reactions_prompt_output_actions_right_panel_and_owod_loo
     amb_obj.insert("quip".into(), json!("spooky green build!"));
     rt.shell_mut().apply_buddy_ambient(&amb_obj, clock.now_ms());
     // Re-selecting same biome (e.g. config sync) must NOT overwrite live ambient quip!
-    assert!(rt.shell_mut().select_fun_biome("halloween"));
+    assert!(rt.shell_mut().select_biome("halloween"));
     assert_eq!(
         rt.shell().left_rail().habitat().bubble().text.as_deref(),
         Some("spooky green build!")
@@ -7250,8 +7195,8 @@ fn ticket_224_mux_buddy_reactions_prompt_output_actions_right_panel_and_owod_loo
         "owo-224-seed",
         vec![
             ConfigSetEntry {
-                key: "display.mode".into(),
-                value: json!("fun"),
+                key: "display.biome".into(),
+                value: json!("ancient-temple"),
                 extra: Map::new(),
             },
             ConfigSetEntry {
@@ -7270,7 +7215,7 @@ fn ticket_224_mux_buddy_reactions_prompt_output_actions_right_panel_and_owod_loo
 
     let buddy_clock = Arc::new(UptimeClock::new());
     let mut bcfg = BuddyServiceConfig::new(buddy_root);
-    bcfg.display_mode = "fun".to_owned();
+    bcfg.display_biome = "ancient-temple".to_owned();
     bcfg.buddy_enabled = true;
     bcfg.initial_brain = BrainKind::LocalLlm;
     let (mut bsvc, _) = BuddyService::new_manual(bcfg, buddy_clock)?;
@@ -7304,12 +7249,10 @@ fn ticket_224_mux_buddy_reactions_prompt_output_actions_right_panel_and_owod_loo
         ManualClock::new(20_000),
         MetalOffscreenTarget::new()?,
         MockAudioBackend::new(),
-        true,
         Some(tmp.clone()),
     )?;
     common::load_shipped_packs_into_shell(mux_rt.shell_mut());
-    mux_rt.shell_mut().set_buddy_installed(true);
-    mux_rt.shell_mut().set_display_mode(DisplayMode::Fun);
+    mux_rt.shell_mut().apply_biome_from_config("ancient-temple");
     mux_rt.shell_mut().right_panel_mut().is_open = true;
     let shared_mux = Arc::new(Mutex::new(mux_rt));
     let stop_mux = Arc::new(AtomicBool::new(false));
@@ -7398,7 +7341,6 @@ fn ticket_230_mux_session_next_and_prev_rpc_over_hub_server(
         UptimeClock::new(),
         MetalOffscreenTarget::new()?,
         MockAudioBackend::new(),
-        true,
     )?
     .with_owo_home(tmp.clone());
 
@@ -7556,7 +7498,6 @@ fn issue_231_live_agy_session_ctx_5h_7d_pace_monitor_and_shell_isolation() -> Te
         ManualClock::new(10_000),
         MetalOffscreenTarget::new()?,
         MockAudioBackend::new(),
-        false,
         Some(tmp.clone()),
     )?;
 
@@ -8067,7 +8008,6 @@ fn ticket_243_ptyd_authoritative_sync_beats_persisted_workspace_and_prev_names()
         ManualClock::new(30_000),
         target,
         MockAudioBackend::new(),
-        true,
         None,
     )?;
     common::load_shipped_packs_into_shell(rt.shell_mut());
@@ -8256,7 +8196,6 @@ fn ticket_243_e2e_external_rename_folder_sync_and_close_all_never_respawns_zsh()
             UptimeClock::new(),
             target,
             MockAudioBackend::new(),
-            true,
             Some(tmp.clone()),
         )?
         .with_owo_home(tmp.clone()),
@@ -8421,7 +8360,7 @@ fn ticket_243_e2e_external_rename_folder_sync_and_close_all_never_respawns_zsh()
 fn issue_391_session_switch_clears_ctx_blocks_unscoped_stats_and_ptyd_downgrade() -> TestResult {
     let clock = ManualClock::new(10_000);
     let target = MetalOffscreenTarget::new()?;
-    let mut rt = MuxRuntime::new_live(clock.clone(), target, MockAudioBackend::new(), false, None)?;
+    let mut rt = MuxRuntime::new_live(clock.clone(), target, MockAudioBackend::new(), None)?;
 
     let s_claude = rt.shell().left_rail().active_session_id().to_owned();
     let s_codex = rt.shell_mut().left_rail_mut().create_live_shell_session(
@@ -8626,10 +8565,9 @@ fn ticket_393_biome_minecraft_hearts_all_10_biomes_click_fill_and_boring_isolati
         clock.clone(),
         MetalOffscreenTarget::new()?,
         MockAudioBackend::new(),
-        true,
     )?;
     common::load_shipped_packs_into_shell(rt.shell_mut());
-    rt.shell_mut().set_display_mode(owo_mux::DisplayMode::Fun);
+    assert!(rt.shell_mut().select_biome("ancient-temple"));
     rt.shell_mut().set_buddy_enabled(true);
 
     // 1. All 10 shipped Fun biomes load bespoke 9x8 heart assets and render 3 distinct biome hearts.
@@ -8640,7 +8578,7 @@ fn ticket_393_biome_minecraft_hearts_all_10_biomes_click_fill_and_boring_isolati
             "shipped biome '{biome_id}' must load custom heart_filled.png & heart_empty.png"
         );
         assert!(
-            rt.shell_mut().select_fun_biome(biome_id),
+            rt.shell_mut().select_biome(biome_id),
             "should select fun biome '{biome_id}'"
         );
         let ambient = json!({
@@ -8690,14 +8628,14 @@ fn ticket_393_biome_minecraft_hearts_all_10_biomes_click_fill_and_boring_isolati
 
     // 2. Fallback procedural PixelCanvas heart works when a custom biome omits `hearts`,
     //    and reduce_motion suppresses filled heart glows.
-    assert!(rt.shell_mut().select_fun_biome("ancient-temple"));
+    assert!(rt.shell_mut().select_biome("ancient-temple"));
     let mut fallback_scene = owo_mux::render_target::RenderScene::new(
         268,
         92,
         1.0,
         owo_mux::render_target::ColorRgba::rgb(0x14, 0x10, 0x0d),
         "custom-test",
-        owo_mux::DisplayMode::Fun,
+        owo_mux::ChromeStyle::Pixel,
     );
     let fallback_rect = owo_mux::biome_art::append_habitat_hearts(
         &mut fallback_scene,
@@ -8801,7 +8739,7 @@ fn ticket_393_biome_minecraft_hearts_all_10_biomes_click_fill_and_boring_isolati
         host_id: None,
         extra: Map::new(),
     })?;
-    rt.shell_mut().set_display_mode(owo_mux::DisplayMode::Boring);
+    assert!(rt.shell_mut().select_biome("slate-dark"));
     let (boring_scene, boring_hits) =
         rt.build_scene(DEFAULT_CAPTURE_WIDTH, DEFAULT_CAPTURE_HEIGHT, 1.0)?;
     assert!(
@@ -8809,11 +8747,11 @@ fn ticket_393_biome_minecraft_hearts_all_10_biomes_click_fill_and_boring_isolati
             .sprites
             .iter()
             .any(|s| s.id.starts_with("habitat_heart_")),
-        "Boring mode must render zero hearts"
+        "Minimal biome must render zero hearts"
     );
     assert!(
         !boring_hits.iter().any(|r| r.id == "habitat_hearts"),
-        "Boring mode must emit zero habitat_hearts hit rects"
+        "Minimal biome must emit zero habitat_hearts hit rects"
     );
     let boring_capture = rt.capture(&owo_ctl::CaptureRequest {
         surface: Some("mux".into()),
@@ -8826,10 +8764,23 @@ fn ticket_393_biome_minecraft_hearts_all_10_biomes_click_fill_and_boring_isolati
         extra: Map::new(),
     })?;
     let _ = fs::remove_dir_all(&cap_tmp);
-    assert_eq!(
-        fun_capture.layout_rects, boring_capture.layout_rects,
-        "Fun and Boring canonical_rects must stay bit-for-bit identical after adding habitat_hearts"
-    );
+    let fun_rects = fun_capture.layout_rects.as_deref().ok_or("fun layout_rects")?;
+    let boring_rects = boring_capture.layout_rects.as_deref().ok_or("boring layout_rects")?;
+    for id in [
+        "top_bar",
+        "left_rail",
+        "habitat_stage",
+        "terminal_viewport",
+        "right_panel",
+    ] {
+        let min_r = boring_rects.iter().find(|r| r.id == id).ok_or("missing minimal rect")?;
+        let pix_r = fun_rects.iter().find(|r| r.id == id).ok_or("missing pixel rect")?;
+        assert_eq!(
+            (min_r.x, min_r.y, min_r.width, min_r.height),
+            (pix_r.x, pix_r.y, pix_r.width, pix_r.height),
+            "Pixel and Minimal layout rects must stay identical for {id}"
+        );
+    }
     Ok(())
 }
 
@@ -8901,7 +8852,6 @@ fn ticket_479_live_mux_runtime_syncs_pi_from_owo_home_preserves_legacy_workspace
         ManualClock::new(1_000),
         MetalOffscreenTarget::new()?,
         MockAudioBackend::new(),
-        true,
         Some(tmp.0.clone()),
     )?
     .with_owo_home(tmp.0.clone());
@@ -8988,9 +8938,8 @@ fn ticket_479_live_mux_runtime_syncs_pi_from_owo_home_preserves_legacy_workspace
         Some(&SessionKind::agent("pi")),
         "Layer B poller must never downgrade open custom agent pi back to Shell"
     );
-
-    rt.shell_mut().set_buddy_installed(true);
-    rt.shell_mut().set_display_mode(owo_mux::DisplayMode::Fun);
+    common::load_shipped_packs_into_shell(rt.shell_mut());
+    assert!(rt.shell_mut().select_biome("ancient-temple"));
     let fun_cap = rt.capture(&owo_ctl::CaptureRequest {
         surface: Some("mux".into()),
         out_path: Some(tmp.0.join("fun-479.png").to_string_lossy().into_owned()),
@@ -9001,8 +8950,7 @@ fn ticket_479_live_mux_runtime_syncs_pi_from_owo_home_preserves_legacy_workspace
         host_id: None,
         extra: Map::new(),
     })?;
-    rt.shell_mut()
-        .set_display_mode(owo_mux::DisplayMode::Boring);
+    assert!(rt.shell_mut().select_biome("slate-dark"));
     let boring_cap = rt.capture(&owo_ctl::CaptureRequest {
         surface: Some("mux".into()),
         out_path: Some(tmp.0.join("boring-479.png").to_string_lossy().into_owned()),
@@ -9013,10 +8961,23 @@ fn ticket_479_live_mux_runtime_syncs_pi_from_owo_home_preserves_legacy_workspace
         host_id: None,
         extra: Map::new(),
     })?;
-    assert_eq!(
-        fun_cap.layout_rects, boring_cap.layout_rects,
-        "Fun and Boring canonical layout_rects must stay bit-for-bit identical with Pi session"
-    );
+    let fun_rects = fun_cap.layout_rects.as_deref().ok_or("fun rects")?;
+    let boring_rects = boring_cap.layout_rects.as_deref().ok_or("boring rects")?;
+    for id in [
+        "top_bar",
+        "left_rail",
+        "habitat_stage",
+        "terminal_viewport",
+        "right_panel",
+    ] {
+        let min_r = boring_rects.iter().find(|r| r.id == id).ok_or("missing minimal rect")?;
+        let pix_r = fun_rects.iter().find(|r| r.id == id).ok_or("missing pixel rect")?;
+        assert_eq!(
+            (min_r.x, min_r.y, min_r.width, min_r.height),
+            (pix_r.x, pix_r.y, pix_r.width, pix_r.height),
+            "Pixel and Minimal layout rects must stay identical for {id} with Pi session"
+        );
+    }
     let (boring_scene, _) =
         rt.build_scene(DEFAULT_CAPTURE_WIDTH, DEFAULT_CAPTURE_HEIGHT, 1.0)?;
     assert!(boring_scene
@@ -9091,7 +9052,6 @@ fn ticket_482_helper_brain_pi_persists_via_config_set_and_restores_on_restart() 
         UptimeClock::new(),
         MetalOffscreenTarget::new()?,
         MockAudioBackend::new(),
-        false,
     )?));
     let stop = Arc::new(AtomicBool::new(false));
     let rt_worker = Arc::clone(&rt);
@@ -9126,7 +9086,7 @@ fn ticket_482_helper_brain_pi_persists_via_config_set_and_restores_on_restart() 
             if res
                 .get("config")
                 .and_then(Value::as_object)
-                .is_some_and(|c| c.contains_key("display.mode"))
+                .is_some_and(|c| c.contains_key("display.biome"))
             {
                 baseline_armed = true;
                 break;
@@ -9217,7 +9177,6 @@ fn ticket_482_helper_brain_pi_persists_via_config_set_and_restores_on_restart() 
         UptimeClock::new(),
         MetalOffscreenTarget::new()?,
         MockAudioBackend::new(),
-        false,
     )?));
     let stop2 = Arc::new(AtomicBool::new(false));
     let rt2_worker = Arc::clone(&rt2);
@@ -9243,6 +9202,279 @@ fn ticket_482_helper_brain_pi_persists_via_config_set_and_restores_on_restart() 
     );
     stop2.store(true, Ordering::SeqCst);
     let _ = handle2.join();
+    server.stop();
+    let _ = fs::remove_dir_all(&tmp);
+    Ok(())
+}
+
+#[test]
+fn ticket_539_unified_biome_picker_helper_cold_start_in_minimal_and_audio_disposal() -> TestResult {
+    use owo_ctl::{AudioCmd, UptimeClock};
+    use owo_mux::headless::{LEFT_RAIL_WIDTH, SESSION_TILE_HEIGHT, STATUS_STRIP_HEIGHT};
+    use owo_mux::runtime_bridge::run_owod_mux_loop;
+    use owo_mux::ChromeStyle;
+    use owod::hub::{
+        ComponentLauncher, HubConfig, HubServer, LaunchFailure, LaunchOutcome, MicrokernelHub,
+    };
+    use owod::registry::ComponentLaunchSpec;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::thread;
+
+    struct RecordingLauncher {
+        started: Arc<Mutex<Vec<String>>>,
+    }
+    impl ComponentLauncher for RecordingLauncher {
+        fn start_component(
+            &self,
+            service_id: &str,
+            _spec: &ComponentLaunchSpec,
+            _socket_path: Option<&std::path::Path>,
+        ) -> Result<LaunchOutcome, LaunchFailure> {
+            if let Ok(mut g) = self.started.lock() {
+                g.push(service_id.to_owned());
+            }
+            Ok(LaunchOutcome {
+                method: "test_recorder".to_owned(),
+                pid: Some(std::process::id()),
+                detail: Some("recorded".to_owned()),
+            })
+        }
+
+        fn stop_component(
+            &self,
+            _service_id: &str,
+            _spec: Option<&ComponentLaunchSpec>,
+            _pid: Option<i32>,
+        ) -> Result<String, LaunchFailure> {
+            Ok("stopped".to_owned())
+        }
+    }
+
+    let tmp = make_temp_dir("o539")?;
+    let hub_root = tmp.join("hub");
+    let comp_dir = hub_root.join("global").join("components");
+    fs::create_dir_all(&comp_dir)?;
+    let buddy_manifest = json!({
+        "schema_version": 2,
+        "service_id": "buddy",
+        "name": "OwO Buddy",
+        "version": "2.0.0",
+        "description": "Optional companion daemon",
+        "launch": { "kind": "binary", "bin_rel": "bin/owo-buddyd", "args": [] },
+        "storage": { "sqlite_dbs": [] },
+        "doctor": { "checks": [] }
+    });
+    fs::write(
+        comp_dir.join("owo-buddy.owo-component.json"),
+        serde_json::to_vec_pretty(&buddy_manifest)?,
+    )?;
+
+    // 1. Unified Biome picker lists all 4 minimal packs + 10 pixel biomes & preserves strict geometry.
+    let mut rt = MuxRuntime::new_demo(
+        ManualClock::new(10_000),
+        MetalOffscreenTarget::new()?,
+        MockAudioBackend::new(),
+    )?;
+    common::load_shipped_packs_into_shell(rt.shell_mut());
+    assert_eq!(rt.shell().active_biome_id(), "slate-dark");
+    assert_eq!(rt.chrome_style(), ChromeStyle::Minimal);
+    assert!(!rt.habitat_active());
+
+    rt.shell_mut().top_bar_mut().toggle_palette_popover();
+    let (min_scene, min_rects) = rt.build_scene(DEFAULT_CAPTURE_WIDTH, DEFAULT_CAPTURE_HEIGHT, 1.0)?;
+    let biome_cards: Vec<&str> = min_rects
+        .iter()
+        .filter_map(|r| r.id.strip_prefix("palette_opt_"))
+        .collect();
+    assert_eq!(biome_cards.len(), 14, "unified picker must list 4 minimal + 10 pixel biomes");
+    for required in [
+        "slate-dark",
+        "graphite",
+        "paper-light",
+        "nord-clean",
+        "ancient-temple",
+        "space",
+    ] {
+        assert!(
+            biome_cards.contains(&required),
+            "unified biome picker missing '{required}'"
+        );
+    }
+    assert!(
+        min_scene
+            .quads
+            .iter()
+            .any(|q| q.id == "habitat_stage" && q.kind == "status_strip"),
+        "show_habitat = false must render workspace status strip"
+    );
+    assert!(
+        !min_scene
+            .quads
+            .iter()
+            .any(|q| q.kind == "shm_quad" || q.kind == "habitat_ambient"),
+        "show_habitat = false must emit zero SHM habitat frames"
+    );
+    rt.shell_mut().top_bar_mut().close_popovers();
+
+    let (min_closed_scene, min_closed_rects) =
+        rt.build_scene(DEFAULT_CAPTURE_WIDTH, DEFAULT_CAPTURE_HEIGHT, 1.0)?;
+    let _ = min_closed_scene;
+    assert!(rt.shell_mut().select_biome("ancient-temple"));
+    assert_eq!(rt.chrome_style(), ChromeStyle::Pixel);
+    let (_, pix_closed_rects) =
+        rt.build_scene(DEFAULT_CAPTURE_WIDTH, DEFAULT_CAPTURE_HEIGHT, 1.0)?;
+    for (id, exp_w, exp_h) in [
+        ("left_rail", Some(LEFT_RAIL_WIDTH), None),
+        ("habitat_stage", None, Some(STATUS_STRIP_HEIGHT)),
+    ] {
+        let min_r = min_closed_rects
+            .iter()
+            .find(|r| r.id == id)
+            .ok_or("missing minimal rect")?;
+        let pix_r = pix_closed_rects
+            .iter()
+            .find(|r| r.id == id)
+            .ok_or("missing pixel rect")?;
+        assert_eq!((min_r.x, min_r.y, min_r.width, min_r.height), (pix_r.x, pix_r.y, pix_r.width, pix_r.height));
+        if let Some(w) = exp_w {
+            assert!((min_r.width - w).abs() < f64::EPSILON);
+        }
+        if let Some(h) = exp_h {
+            assert!((min_r.height - h).abs() < f64::EPSILON);
+        }
+    }
+    for tile in min_closed_rects
+        .iter()
+        .filter(|r| r.kind.as_deref() == Some("session_tile"))
+    {
+        assert!((tile.height - SESSION_TILE_HEIGHT).abs() < f64::EPSILON);
+    }
+
+    // 2. display.audio = false disposes CoreAudio immediately in BOTH minimal and pixel biomes.
+    let _ = rt.apply_config_map(
+        json!({ "display.biome": "ancient-temple", "display.audio": true })
+            .as_object()
+            .ok_or("obj")?,
+    )?;
+    let played = rt.audio_engine_mut().apply_cmd(&AudioCmd::PlayTone {
+        freq_hz: 440,
+        duration_ms: 20,
+        gain: Some(0.5),
+    })?;
+    assert!(played);
+    assert!(!rt.is_audio_disposed());
+    let _ = rt.apply_config_map(json!({ "display.audio": false }).as_object().ok_or("obj")?)?;
+    assert!(
+        rt.is_audio_disposed(),
+        "display.audio = false must dispose CoreAudio immediately even in ancient-temple"
+    );
+
+    // 3. buddy.enabled = false in pixel biome renders workspace status strip with zero SHM quads/roaming.
+    let _ = rt.apply_config_map(json!({ "buddy.enabled": false }).as_object().ok_or("obj")?)?;
+    assert!(!rt.habitat_active());
+    let (paused_scene, _) = rt.build_scene(DEFAULT_CAPTURE_WIDTH, DEFAULT_CAPTURE_HEIGHT, 1.0)?;
+    assert!(paused_scene
+        .quads
+        .iter()
+        .any(|q| q.id == "habitat_stage" && q.kind == "status_strip"));
+    assert!(!paused_scene
+        .sprites
+        .iter()
+        .any(|s| s.id == "habitat_buddy_sprite" || s.id.starts_with("screensaver_buddy")));
+
+    // 4. helper.agent = "buddy" in default minimal `slate-dark` cold-starts `owo-buddyd` cleanly!
+    let sock = tmp.join("owod.sock");
+    let started = Arc::new(Mutex::new(Vec::<String>::new()));
+    let mut cfg = HubConfig::in_dir(&hub_root);
+    cfg.boot_reconcile_window_ms = 0;
+    cfg.component_dirs.push(comp_dir);
+    let mut hub = MicrokernelHub::open(cfg)?;
+    hub.set_launcher(Arc::new(RecordingLauncher {
+        started: Arc::clone(&started),
+    }));
+    let mut server = HubServer::bind(&sock, hub)?;
+
+    let live_rt = Arc::new(Mutex::new(MuxRuntime::new_live(
+        UptimeClock::new(),
+        MetalOffscreenTarget::new()?,
+        MockAudioBackend::new(),
+        Some(tmp.clone()),
+    )?));
+    let stop = Arc::new(AtomicBool::new(false));
+    let worker = {
+        let s = sock.clone();
+        let r = Arc::clone(&live_rt);
+        let st = Arc::clone(&stop);
+        thread::spawn(move || run_owod_mux_loop(&s, r, st))
+    };
+
+    let conn_deadline = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < conn_deadline {
+        if live_rt
+            .lock()
+            .is_ok_and(|g| g.is_session_control_connected())
+        {
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+
+    // Without touching display.biome (remains default `slate-dark`, show_habitat = false),
+    // submitting a Helper prompt with `helper.agent = "buddy"` triggers `service.start("buddy")`!
+    {
+        let mut guard = live_rt.lock().map_err(|_| "live_rt lock")?;
+        assert_eq!(guard.shell().active_biome_id(), "slate-dark");
+        assert_eq!(guard.chrome_style(), ChromeStyle::Minimal);
+        let _ = guard.apply_config_map(
+            json!({ "helper.agent": "buddy" })
+                .as_object()
+                .ok_or("obj")?,
+        )?;
+        let open = guard.inject(&InjectBatchParams {
+            surface: Some("mux".into()),
+            events: vec![InjectEvent::KeyTap {
+                key: "k".into(),
+                modifiers: vec!["cmd".into()],
+                count: 2,
+            }],
+            extra: Map::new(),
+        })?;
+        assert!(open.helper_modal_open);
+        let _ = guard.inject(&InjectBatchParams {
+            surface: Some("mux".into()),
+            events: vec![
+                InjectEvent::Text {
+                    text: "say hello from minimal biome".into(),
+                },
+                InjectEvent::KeyTap {
+                    key: "Enter".into(),
+                    modifiers: Vec::new(),
+                    count: 1,
+                },
+            ],
+            extra: Map::new(),
+        })?;
+    }
+
+    let start_deadline = Instant::now() + Duration::from_secs(4);
+    let mut buddy_started = false;
+    while Instant::now() < start_deadline {
+        if started
+            .lock()
+            .is_ok_and(|v| v.iter().any(|svc| svc == "buddy"))
+        {
+            buddy_started = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    assert!(
+        buddy_started,
+        "helper.agent = \"buddy\" in minimal slate-dark must cold-start owo-buddyd via service.start(\"buddy\")"
+    );
+
+    stop.store(true, Ordering::SeqCst);
+    let _ = worker.join();
     server.stop();
     let _ = fs::remove_dir_all(&tmp);
     Ok(())

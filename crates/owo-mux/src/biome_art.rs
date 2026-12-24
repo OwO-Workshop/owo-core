@@ -19,13 +19,13 @@ use owo_packs::{
 
 use crate::anim::{derive_anim_seed, splitmix64, OrganicAnim, SeededAnimation};
 use crate::pack_loader::{parse_pack_color, read_rel_regular_file_nofollow};
-use crate::palette::{PaletteDescriptor, PaletteKind};
+use crate::palette::{PaletteDescriptor, PaletteRegistry};
 use crate::px_icon::{px_icon_sprite, PixelCanvas, PxIcon};
 use crate::render_target::{
     ColorRgba, Rect, RenderScene, SceneGlow, SceneQuad, SceneSprite, SceneText, TextAlign,
     Z_BACKDROP, Z_CHROME_ORNAMENT, Z_MODAL, Z_MODAL_ORNAMENT, Z_PANEL,
 };
-use crate::DisplayMode;
+use crate::ChromeStyle;
 
 /// `owo-mux` compiles ZERO hardcoded Fun biome IDs (`CHARTER.md` §5, `#297`).
 /// Runtime Fun biomes are discovered from `$OWO_HOME/packs/` into [`crate::palette::PaletteRegistry`]
@@ -137,20 +137,18 @@ pub fn loaded_biome_ids() -> Vec<String> {
     ids
 }
 
-/// Returns sorted runtime-loaded Fun biome palette descriptors currently registered.
+/// Returns unified biome descriptors combining the 4 built-in minimal packs
+/// (`slate-dark`, `graphite`, `paper-light`, `nord-clean`) with all runtime-loaded biome packs
+/// (10 shipped pixel biomes + any custom minimal/pixel packs).
 #[must_use]
-pub fn loaded_fun_biomes() -> Vec<PaletteDescriptor> {
-    let mut entries: Vec<PaletteDescriptor> = biome_store()
-        .read()
-        .map(|map| {
-            map.values()
-                .filter(|art| art.descriptor.kind == PaletteKind::Fun)
-                .map(|art| art.descriptor.clone())
-                .collect()
-        })
-        .unwrap_or_default();
-    entries.sort_by(|a, b| a.id.cmp(&b.id));
-    entries
+pub fn all_unified_biomes() -> Vec<PaletteDescriptor> {
+    let mut reg = PaletteRegistry::new();
+    if let Ok(map) = biome_store().read() {
+        for art in map.values() {
+            reg.register_descriptor(art.descriptor.clone());
+        }
+    }
+    reg.all_biomes().into_iter().cloned().collect()
 }
 
 /// Returns the optional auto-hat slug declared by a loaded biome pack (e.g. `"santa"`).
@@ -2841,7 +2839,7 @@ fn shuffled_delete_cells(seed: u64) -> Vec<(i32, i32)> {
 pub fn build_delete_fx_overlay(
     session_id: &str,
     biome_id: &str,
-    display_mode: DisplayMode,
+    chrome_style: ChromeStyle,
     reduce_motion: bool,
     elapsed_ms: u64,
     card_rect: Rect,
@@ -2857,7 +2855,7 @@ pub fn build_delete_fx_overlay(
     let mut shake_dx = 0.0;
     let mut shake_dy = 0.0;
 
-    let preset = if display_mode == DisplayMode::Boring || reduce_motion {
+    let preset = if chrome_style == ChromeStyle::Minimal || reduce_motion {
         None
     } else {
         get_biome(biome_id).and_then(|b| b.delete_fx_preset.clone())
@@ -3728,7 +3726,7 @@ mod poof_tests {
             1.0,
             ColorRgba::rgb(0, 0, 0),
             "pixel-biome",
-            DisplayMode::Fun,
+            ChromeStyle::Pixel,
         );
         append_screensaver_poof_fx(
             &mut scene,
@@ -3761,7 +3759,7 @@ mod poof_tests {
             1.0,
             ColorRgba::rgb(12, 16, 24),
             "pixel-biome",
-            DisplayMode::Fun,
+            ChromeStyle::Pixel,
         );
         append_screensaver_poof_fx(
             &mut scene,
@@ -3802,7 +3800,7 @@ mod poof_tests {
             1.0,
             ColorRgba::rgb(12, 16, 24),
             "pixel-biome",
-            DisplayMode::Fun,
+            ChromeStyle::Pixel,
         );
         append_screensaver_poof_fx(
             &mut end_scene,

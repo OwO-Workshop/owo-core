@@ -5,25 +5,21 @@
 //! 2. Quiet `26px` `Auth` tile (`top_bar_auth`, `Cmd+U`, status lamp + accessible shape + counts)
 //! 3. Palette / biome stepper & picker (`< | picker | >`, `26px` height + `Z_POPOVER` popovers)
 
-use std::sync::LazyLock;
-
 use owo_ctl::LayoutRect;
 use serde::{Deserialize, Serialize};
 
 use crate::biome_art::{
-    append_biome_frame_texture, append_top_bar_underlay, has_top_bar_underlay, loaded_fun_biomes,
+    append_biome_frame_texture, append_top_bar_underlay, has_top_bar_underlay,
 };
 use crate::headless::AUTH_PILL_HEIGHT;
 use crate::monitor_wire::FleetAttention;
-use crate::palette::{PaletteRegistry, ResolvedTheme};
+use crate::palette::{PaletteDescriptor, PaletteRegistry, ResolvedTheme};
 use crate::px_icon::{push_px_icon, PxIcon};
 use crate::render_target::{
     ColorRgba, Rect, RenderScene, SceneQuad, SceneText, TextAlign, Z_PANEL, Z_POPOVER,
 };
 use crate::right_panel::is_light_theme;
-use crate::DisplayMode;
-
-static BUILTIN_REGISTRY: LazyLock<PaletteRegistry> = LazyLock::new(PaletteRegistry::new);
+use crate::ChromeStyle;
 
 /// Variant `#16` enforces strictly 3 items in the top bar.
 pub const TOP_BAR_ITEM_COUNT: usize = 3;
@@ -139,6 +135,8 @@ pub struct TopBarState {
     pub system_attention: FleetAttention,
     /// True while macOS `PreventUserIdleDisplaySleep` is actively holding the display awake.
     pub display_awake_active: bool,
+    /// Instance-scoped unified biome descriptors (4 built-in minimal + loaded pixel/custom packs).
+    available_biomes: Vec<PaletteDescriptor>,
 }
 
 impl Default for TopBarState {
@@ -232,6 +230,11 @@ impl TopBarState {
             palette_focused_idx: None,
             system_attention: FleetAttention::Ok,
             display_awake_active: false,
+            available_biomes: PaletteRegistry::new()
+                .all_biomes()
+                .into_iter()
+                .cloned()
+                .collect(),
         }
     }
 
@@ -252,7 +255,32 @@ impl TopBarState {
             palette_focused_idx: None,
             system_attention: FleetAttention::Ok,
             display_awake_active: false,
+            available_biomes: PaletteRegistry::new()
+                .all_biomes()
+                .into_iter()
+                .cloned()
+                .collect(),
         }
+    }
+
+    /// Syncs the instance-scoped unified biome list from a [`PaletteRegistry`].
+    pub fn sync_biomes(&mut self, registry: &PaletteRegistry) {
+        let list = registry.all_biomes();
+        let same = self.available_biomes.len() == list.len()
+            && self
+                .available_biomes
+                .iter()
+                .zip(list.iter())
+                .all(|(a, b)| a.id == b.id && a.chrome_style == b.chrome_style);
+        if !same {
+            self.available_biomes = list.into_iter().cloned().collect();
+        }
+    }
+
+    /// Returns the unified biomes currently visible in the Top Bar picker.
+    #[must_use]
+    pub fn available_biomes(&self) -> &[PaletteDescriptor] {
+        &self.available_biomes
     }
 
     /// Replaces the live fleet auth provider list from `owo-authd` `auth.list`.
@@ -462,21 +490,9 @@ impl TopBarState {
         items.get(idx).cloned()
     }
 
-    /// Moves keyboard focus inside the Biome / Palette Popover grid by `delta` (wrapping).
-    pub fn step_palette_focus(
-        &mut self,
-        mode: DisplayMode,
-        current_id: &str,
-        delta: isize,
-    ) -> usize {
-        let options = match mode {
-            DisplayMode::Boring => BUILTIN_REGISTRY
-                .boring_palettes()
-                .into_iter()
-                .cloned()
-                .collect(),
-            DisplayMode::Fun => loaded_fun_biomes(),
-        };
+    /// Moves keyboard focus inside the unified Biome Popover grid by `delta` (wrapping).
+    pub fn step_palette_focus(&mut self, current_id: &str, delta: isize) -> usize {
+        let options = &self.available_biomes;
         if options.is_empty() {
             self.palette_focused_idx = None;
             return 0;
@@ -489,19 +505,11 @@ impl TopBarState {
         next
     }
 
-    /// Returns the biome/palette ID currently keyboard-focused in the Biome / Palette Popover.
+    /// Returns the biome ID currently keyboard-focused in the unified Biome Popover.
     #[must_use]
-    pub fn focused_palette_id(&self, mode: DisplayMode) -> Option<String> {
-        let options = match mode {
-            DisplayMode::Boring => BUILTIN_REGISTRY
-                .boring_palettes()
-                .into_iter()
-                .cloned()
-                .collect(),
-            DisplayMode::Fun => loaded_fun_biomes(),
-        };
+    pub fn focused_palette_id(&self) -> Option<String> {
         let idx = self.palette_focused_idx?;
-        options.get(idx).map(|o| o.id.clone())
+        self.available_biomes.get(idx).map(|o| o.id.clone())
     }
 
     /// Marks `provider_id` fresh with refreshed TTL and clears any matching pending handoff.
@@ -657,8 +665,8 @@ impl TopBarState {
             return;
         }
         let t = &theme.tokens;
-        let is_fun = theme.mode == DisplayMode::Fun;
-        let pill_radius = if is_fun { 0.0 } else { 5.0 };
+        let is_pixel = theme.is_pixel();
+        let pill_radius = if is_pixel { 0.0 } else { 5.0 };
 
         // Outer `.v16-topbar.v16-frame` using `t.border` (#634d39 in Ancient Temple), `#120d0a`
         // outer outline, TL/BR inset bevels & shadows in Fun; clean 1px border in Boring.
@@ -669,13 +677,13 @@ impl TopBarState {
             t.panel,
             t.border,
             &theme.palette_id,
-            is_fun,
+            is_pixel,
         )
         .with_z_layer(Z_PANEL);
         bar_quad.kind = "chrome".to_owned();
         scene.push_quad(bar_quad);
-        let has_underlay = is_fun && has_top_bar_underlay(&theme.palette_id);
-        if is_fun {
+        let has_underlay = is_pixel && has_top_bar_underlay(&theme.palette_id);
+        if is_pixel {
             append_biome_frame_texture(scene, &theme.palette_id, bar_rect, Z_PANEL);
             if has_underlay {
                 append_top_bar_underlay(scene, &theme.palette_id, bar_rect, Z_PANEL);
@@ -702,7 +710,7 @@ impl TopBarState {
                 item_h,
                 t.panel_2,
             )
-            .with_border(t.border_hi, if is_fun { 2.0 } else { 1.0 })
+            .with_border(t.border_hi, if is_pixel { 2.0 } else { 1.0 })
             .with_radius(pill_radius)
             .with_z_layer(ctrl_z),
         );
@@ -711,7 +719,7 @@ impl TopBarState {
             FleetAttention::Warning => t.warn,
             FleetAttention::Critical => t.err,
         };
-        if is_fun {
+        if is_pixel {
             let dot_glow = match self.system_attention {
                 FleetAttention::Ok => t.glow,
                 FleetAttention::Warning => ColorRgba::rgba(t.warn.r, t.warn.g, t.warn.b, 96),
@@ -785,7 +793,7 @@ impl TopBarState {
         let auth_status = self.auth_summary_status();
         let lamp_color = auth_status.lamp_color(theme);
         let (fresh, total) = self.fresh_auth_counts();
-        let auth_bg = if self.auth_popover_open || !is_fun {
+        let auth_bg = if self.auth_popover_open || !is_pixel {
             t.panel_2
         } else {
             ColorRgba::rgba(0, 0, 0, 77)
@@ -811,7 +819,7 @@ impl TopBarState {
         );
         if auth_w >= 20.0 {
             let lamp_y = item_y + (item_h - 7.0) * 0.5;
-            if is_fun && auth_status != AuthProviderStatus::Unconfigured {
+            if is_pixel && auth_status != AuthProviderStatus::Unconfigured {
                 scene.push_quad(
                     SceneQuad::new(
                         "top_bar_auth_lamp_glow",
@@ -835,7 +843,7 @@ impl TopBarState {
                     7.0,
                     lamp_color,
                 )
-                .with_radius(if is_fun { 0.0 } else { 3.5 })
+                .with_radius(if is_pixel { 0.0 } else { 3.5 })
                 .with_z_layer(ctrl_z),
             );
         }
@@ -922,7 +930,7 @@ impl TopBarState {
             let awake_x = (prev_x - AWAKE_W - 8.0).floor();
             if awake_x >= min_left {
                 let awake_y = y + ((height - AWAKE_H) * 0.5).floor().max(0.0);
-                let awake_bg = if is_fun {
+                let awake_bg = if is_pixel {
                     ColorRgba::rgba(0, 0, 0, 77)
                 } else {
                     t.panel_2
@@ -938,7 +946,7 @@ impl TopBarState {
                         awake_bg,
                     )
                     .with_border(with_alpha(t.accent, 178), 1.0)
-                    .with_radius(if is_fun { 0.0 } else { 2.0 })
+                    .with_radius(if is_pixel { 0.0 } else { 2.0 })
                     .with_z_layer(ctrl_z),
                 );
                 // Strictly 0px square lamp per Figma 5:61 (ZERO border-radius: 50%).
@@ -969,17 +977,13 @@ impl TopBarState {
             }
         }
 
-        let picker_label = if is_fun {
-            let biomes = loaded_fun_biomes();
-            let idx = biomes
-                .iter()
-                .position(|b| b.id == theme.palette_id)
-                .map_or(1, |i| i + 1);
-            format!("{} ({idx}/{})", theme.short_label, biomes.len().max(1))
-        } else {
-            theme.label.clone()
-        };
-        let step_bg = if is_fun {
+        let biomes = &self.available_biomes;
+        let idx = biomes
+            .iter()
+            .position(|b| b.id == theme.palette_id)
+            .map_or(1, |i| i + 1);
+        let picker_label = format!("{} ({idx}/{})", theme.short_label, biomes.len().max(1));
+        let step_bg = if is_pixel {
             ColorRgba::rgba(0, 0, 0, 89)
         } else {
             t.panel_2
@@ -999,7 +1003,7 @@ impl TopBarState {
             .with_border(t.border, 2.0)
             .with_z_layer(ctrl_z),
         );
-        if is_fun {
+        if is_pixel {
             push_px_icon(
                 scene,
                 "top_bar_palette_prev_icon",
@@ -1050,7 +1054,7 @@ impl TopBarState {
             .with_border(t.accent, 2.0)
             .with_z_layer(ctrl_z),
         );
-        let label_offset_x = if is_fun {
+        let label_offset_x = if is_pixel {
             push_px_icon(
                 scene,
                 "top_bar_palette_icon",
@@ -1092,7 +1096,7 @@ impl TopBarState {
             TextAlign::Left,
             ctrl_z,
         );
-        if is_fun {
+        if is_pixel {
             push_px_icon(
                 scene,
                 "top_bar_palette_caret_icon",
@@ -1148,7 +1152,7 @@ impl TopBarState {
             .with_border(t.border, 2.0)
             .with_z_layer(ctrl_z),
         );
-        if is_fun {
+        if is_pixel {
             push_px_icon(
                 scene,
                 "top_bar_palette_next_icon",
@@ -1234,7 +1238,7 @@ impl TopBarState {
     ) {
         let (x, y, viewport_w, viewport_h) = (viewport.x, viewport.y, viewport.w, viewport.h);
         let t = &theme.tokens;
-        let is_fun = theme.mode == DisplayMode::Fun;
+        let is_pixel = theme.is_pixel();
         let light = is_light_theme(theme);
         let primary_fg = if light {
             ColorRgba::rgb(255, 255, 255)
@@ -1326,7 +1330,7 @@ impl TopBarState {
             "auth_popover",
             Rect::new(pop_x, pop_y, pop_w, pop_h),
             theme,
-            is_fun,
+            is_pixel,
         ));
 
         let mut cy = pop_y + 10.0;
@@ -1365,7 +1369,7 @@ impl TopBarState {
             .with_border(t.border, 1.0)
             .with_z_layer(Z_POPOVER),
         );
-        if is_fun {
+        if is_pixel {
             push_px_icon(
                 scene,
                 "auth_popover_shortcut_cmd",
@@ -2049,16 +2053,14 @@ impl TopBarState {
     ) {
         let (x, y, viewport_w, viewport_h) = (viewport.x, viewport.y, viewport.w, viewport.h);
         let t = &theme.tokens;
-        let is_fun = theme.mode == DisplayMode::Fun;
+        let is_pixel = theme.is_pixel();
         let light = is_light_theme(theme);
-        let options = match theme.mode {
-            DisplayMode::Boring => BUILTIN_REGISTRY
-                .boring_palettes()
-                .into_iter()
-                .cloned()
-                .collect(),
-            DisplayMode::Fun => loaded_fun_biomes(),
-        };
+        let options = &self.available_biomes;
+        let minimal_count = options
+            .iter()
+            .filter(|o| o.chrome_style == ChromeStyle::Minimal)
+            .count();
+        let pixel_count = options.len().saturating_sub(minimal_count);
 
         // Exact 374px `.v16-popover` width (`10px pad + 174px col + 6px gap + 174px col + 10px pad`)
         let pop_w = 374.0_f64.min((viewport_w - 16.0).max(80.0)).min(viewport_w);
@@ -2078,24 +2080,16 @@ impl TopBarState {
             "palette_popover",
             Rect::new(pop_x, pop_y, pop_w, pop_h),
             theme,
-            is_fun,
+            is_pixel,
         ));
 
         let lx = pop_x + pad;
-        let header_title = if is_fun {
-            "LIVING PIXEL BIOMES"
-        } else {
-            "CORPORATE PALETTES"
-        };
-        let header_sub = if is_fun {
-            format!("{} SKINS", options.len())
-        } else {
-            "CLEAN-STUDIO".to_owned()
-        };
+        let header_title = "BIOMES";
+        let header_sub = format!("{minimal_count} MINIMAL · {pixel_count} PIXEL");
         push_text(
             scene,
             "palette_popover_hdr",
-            Rect::new(lx, pop_y + 9.0, inner_w * 0.65, 14.0),
+            Rect::new(lx, pop_y + 9.0, inner_w * 0.45, 14.0),
             header_title,
             10.0,
             true,
@@ -2106,7 +2100,7 @@ impl TopBarState {
         push_text(
             scene,
             "palette_popover_sub",
-            Rect::new(lx + inner_w * 0.5, pop_y + 9.0, inner_w * 0.5, 14.0),
+            Rect::new(lx + inner_w * 0.35, pop_y + 9.0, inner_w * 0.65, 14.0),
             header_sub,
             10.0,
             true,
@@ -2144,6 +2138,7 @@ impl TopBarState {
             let is_active = opt.id == theme.palette_id;
             let is_kb = self.palette_focused_idx == Some(idx);
             let opt_id = format!("palette_opt_{}", opt.id);
+            let opt_is_pixel = opt.chrome_style == ChromeStyle::Pixel;
             if is_kb {
                 scene.push_quad(
                     SceneQuad::new(
@@ -2182,7 +2177,7 @@ impl TopBarState {
                 )
                 .with_z_layer(Z_POPOVER),
             );
-            let title_x = if is_fun {
+            let title_x = if opt_is_pixel {
                 push_px_icon(
                     scene,
                     &format!("{opt_id}_icon"),
@@ -2224,11 +2219,12 @@ impl TopBarState {
                 TextAlign::Left,
                 Z_POPOVER,
             );
+            let style_badge = if opt_is_pixel { "PIXEL" } else { "MINIMAL" };
             push_text(
                 scene,
                 format!("{opt_id}_tag"),
                 Rect::new(ox + 8.0, oy + 24.0, (col_w - 16.0).max(16.0), 13.0),
-                &opt.tag,
+                format!("{style_badge} · {}", opt.tag),
                 9.0,
                 false,
                 t.muted,
@@ -2248,7 +2244,7 @@ struct ViewportRect {
     h: f64,
 }
 
-fn popover_frame_quad(id: &str, rect: Rect, theme: &ResolvedTheme, is_fun: bool) -> SceneQuad {
+fn popover_frame_quad(id: &str, rect: Rect, theme: &ResolvedTheme, is_pixel: bool) -> SceneQuad {
     let t = &theme.tokens;
     let mut frame = SceneQuad::v16_frame_for_biome(
         id,
@@ -2256,11 +2252,11 @@ fn popover_frame_quad(id: &str, rect: Rect, theme: &ResolvedTheme, is_fun: bool)
         t.panel,
         t.border_hi,
         &theme.palette_id,
-        is_fun,
+        is_pixel,
     )
     .with_z_layer(Z_POPOVER);
     frame.kind = "popover".to_owned();
-    if is_fun {
+    if is_pixel {
         frame.with_shadow(6.0, 6.0, 184)
     } else {
         frame

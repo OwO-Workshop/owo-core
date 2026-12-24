@@ -66,7 +66,6 @@ fn run_font_size_parity_trace(entry: ParityEntry, root: &Path) -> TestResult<Val
         clock,
         SceneRasterTarget::new()?,
         MockAudioBackend::default(),
-        false,
     )?;
     let host_wakes = Arc::new(AtomicUsize::new(0));
     let wakes_cb = Arc::clone(&host_wakes);
@@ -223,7 +222,6 @@ fn run_font_family_parity_trace(entry: ParityEntry, root: &Path) -> TestResult<V
         clock,
         SceneRasterTarget::new()?,
         MockAudioBackend::default(),
-        false,
     )?;
     let host_wakes = Arc::new(AtomicUsize::new(0));
     let wakes_cb = Arc::clone(&host_wakes);

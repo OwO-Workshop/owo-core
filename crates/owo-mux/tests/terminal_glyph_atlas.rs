@@ -10,7 +10,7 @@ use owo_mux::render_target::{
     CellGridStyle, ColorRgba, GlyphFallback, MuxRenderTarget, Rect, RenderScene, RenderedFrame,
     SceneText, TextAlign, UnderlineStyle, Z_PANEL,
 };
-use owo_mux::DisplayMode;
+use owo_mux::ChromeStyle;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -136,7 +136,7 @@ fn two_hundred_column_line_at_2x_renders_past_2048px_without_truncation() -> Tes
         scale,
         bg,
         "clean-studio",
-        DisplayMode::Boring,
+        ChromeStyle::Minimal,
     );
     scene.push_text(
         SceneText::cell_grid(
@@ -210,7 +210,7 @@ fn fallback_unicode_glyphs_never_drift_trailing_ascii_off_cell_grid() -> TestRes
     // Row 1: mixed fallback Unicode symbols (Braille spinner, arrow, status dots, box char)
     // occupying cols 0..10 followed by "ABCDE" starting at col 10.
     // Row 2: 2 wide CJK glyphs + 6 spaces occupying cols 0..10 followed by "ABCDE" at col 10.
-    let mut scene = RenderScene::new(360, 110, scale, bg, "clean-studio", DisplayMode::Boring);
+    let mut scene = RenderScene::new(360, 110, scale, bg, "clean-studio", ChromeStyle::Minimal);
     let style = CellGridStyle::new(CELL_ADVANCE);
     let rows = [
         ("ref_row", 10.0, "          ABCDE"),
@@ -297,7 +297,7 @@ fn streaming_500_mutated_lines_reuses_per_glyph_atlas_with_zero_resets() -> Test
             .collect();
         let line = format!("{spinner} ❯ token #{frame_idx:03}: {payload} [ok]");
 
-        let mut scene = RenderScene::new(900, 36, 2.0, bg, "clean-studio", DisplayMode::Boring);
+        let mut scene = RenderScene::new(900, 36, 2.0, bg, "clean-studio", ChromeStyle::Minimal);
         scene.push_text(SceneText::cell_grid(
             "stream_row",
             Rect::new(8.0, 8.0, 880.0, ROW_H),
@@ -340,7 +340,7 @@ fn dim_underline_strikethrough_and_italic_render_visibly_with_metal_cpu_parity()
     let fg = ColorRgba::rgb(240, 240, 240);
     let scale = 2.0;
 
-    let mut scene = RenderScene::new(320, 200, scale, bg, "clean-studio", DisplayMode::Boring);
+    let mut scene = RenderScene::new(320, 200, scale, bg, "clean-studio", ChromeStyle::Minimal);
     let base = CellGridStyle::new(CELL_ADVANCE);
 
     // Row 0 (y=10..30): normal upright "HELLO"
@@ -522,7 +522,7 @@ fn cell_grid_handles_invalid_advance_combining_clusters_and_clipping() -> TestRe
     let bg = ColorRgba::rgb(10, 12, 18);
     let fg = ColorRgba::rgb(230, 236, 244);
     let scale = 2.0;
-    let mut scene = RenderScene::new(220, 90, scale, bg, "clean-studio", DisplayMode::Boring);
+    let mut scene = RenderScene::new(220, 90, scale, bg, "clean-studio", ChromeStyle::Minimal);
 
     // Invalid cell_advance values must be ignored cleanly without error or stray pixels.
     for (idx, bad_adv) in [0.0_f32, -8.0, f32::NAN, f32::INFINITY]
@@ -638,7 +638,7 @@ fn color_emoji_renders_chromatic_rgb_not_monochrome_with_metal_cpu_parity() -> T
     let bg = ColorRgba::rgb(16, 18, 24);
     let fg = ColorRgba::rgb(255, 255, 255);
     let scale = 2.0;
-    let mut scene = RenderScene::new(360, 120, scale, bg, "clean-studio", DisplayMode::Boring);
+    let mut scene = RenderScene::new(360, 120, scale, bg, "clean-studio", ChromeStyle::Minimal);
     let base = CellGridStyle::new(CELL_ADVANCE);
 
     // Row 0 (y=12..32): normal color emoji with pure-white fg (must remain colorful, not white).
@@ -737,7 +737,7 @@ fn nerdfont_pua_and_powerline_bypass_hollow_box_and_ascii_substitution() -> Test
     let bg = ColorRgba::rgb(14, 16, 22);
     let fg = ColorRgba::rgb(235, 240, 248);
     let scale = 2.0;
-    let mut scene = RenderScene::new(360, 100, scale, bg, "clean-studio", DisplayMode::Boring);
+    let mut scene = RenderScene::new(360, 100, scale, bg, "clean-studio", ChromeStyle::Minimal);
     let base = CellGridStyle::new(CELL_ADVANCE);
 
     // Row 0: PUA / Powerline / macOS system PUA (\u{F8FF}) / unmapped PUA (\u{E999}).
@@ -835,7 +835,7 @@ fn styled_underlines_and_custom_underline_color_render_distinctly_with_parity() 
     let cyan = ColorRgba::rgb(64, 210, 255);
     let scale = 2.0;
 
-    let mut scene = RenderScene::new(260, 210, scale, bg, "clean-studio", DisplayMode::Boring);
+    let mut scene = RenderScene::new(260, 210, scale, bg, "clean-studio", ChromeStyle::Minimal);
     let base = CellGridStyle::new(CELL_ADVANCE);
     let styles = [
         ("single", 10.0, base.with_underline_style(UnderlineStyle::Single)),
@@ -936,7 +936,7 @@ fn vt_authoritative_cell_grid_spans_override_eaw_width_heuristics() -> TestResul
     let origin_x = 16.0;
     let base = CellGridStyle::new(CELL_ADVANCE);
 
-    let mut scene = RenderScene::new(260, 80, scale, bg, "clean-studio", DisplayMode::Boring);
+    let mut scene = RenderScene::new(260, 80, scale, bg, "clean-studio", ChromeStyle::Minimal);
     // Row 0: reference space-padded grid placing 'B' at col 3 and 'C' at col 6.
     scene.push_text(SceneText::cell_grid(
         "ref_cols",
@@ -1012,7 +1012,7 @@ fn combined_emoji_pua_and_styled_underlines_showcase_maintains_parity() -> TestR
     let bg = ColorRgba::rgb(16, 18, 26);
     let fg = ColorRgba::rgb(236, 240, 248);
     let accent = ColorRgba::rgb(125, 211, 252);
-    let mut scene = RenderScene::new(560, 180, 2.0, bg, "clean-studio", DisplayMode::Boring);
+    let mut scene = RenderScene::new(560, 180, 2.0, bg, "clean-studio", ChromeStyle::Minimal);
     let base = CellGridStyle::new(CELL_ADVANCE);
 
     scene.push_text(SceneText::new(
@@ -1115,7 +1115,7 @@ fn combined_emoji_pua_and_styled_underlines_showcase_maintains_parity() -> TestR
 
 #[test]
 fn ctline_shaping_enables_0xproto_ligatures_and_splits_under_cursor() -> TestResult {
-    use owo_mux::palette::{PaletteRegistry, DEFAULT_BORING_PALETTE, DEFAULT_FUN_BIOME};
+    use owo_mux::palette::{PaletteRegistry, DEFAULT_BIOME};
     use owo_mux::raster::measure_terminal_font_metrics;
     use owo_mux::terminal_surface::OwOMetalSurface;
     use owo_mux::terminal_vt::GhosttyVt;
@@ -1127,7 +1127,7 @@ fn ctline_shaping_enables_0xproto_ligatures_and_splits_under_cursor() -> TestRes
     let cell_adv = metrics.cell_width as f32;
     let base = CellGridStyle::new(cell_adv);
 
-    let mut scene = RenderScene::new(360, 90, scale, bg, "clean-studio", DisplayMode::Boring);
+    let mut scene = RenderScene::new(360, 90, scale, bg, "clean-studio", ChromeStyle::Minimal);
     let ops = "-> => != !== === |> <=";
     // Row 0: ligatures enabled (default).
     scene.push_text(SceneText::cell_grid(
@@ -1171,12 +1171,7 @@ fn ctline_shaping_enables_0xproto_ligatures_and_splits_under_cursor() -> TestRes
 
     // Cursor-split ligatures: place a Beam cursor inside the first `->` while leaving a second `->` intact.
     let reg = PaletteRegistry::new();
-    let theme = reg.resolve(
-        DisplayMode::Boring,
-        DEFAULT_BORING_PALETTE,
-        DEFAULT_FUN_BIOME,
-        false,
-    );
+    let theme = reg.resolve(DEFAULT_BIOME);
     let mut vt = GhosttyVt::new(32, 4)?;
     let mut events = Vec::new();
     // Beam cursor (`CSI 6 SP q`), print `a->b  c->d`, move cursor onto `>` of first `->` (col 2, 1-based col 3).
@@ -1187,7 +1182,7 @@ fn ctline_shaping_enables_0xproto_ligatures_and_splits_under_cursor() -> TestRes
     );
     let mut surf = OwOMetalSurface::new(vt);
     surf.set_grid_content_rect(Rect::new(0.0, 0.0, 360.0, 120.0));
-    let mut vt_scene = RenderScene::new(360, 120, scale, theme.tokens.term_bg, &theme.skin, theme.mode);
+    let mut vt_scene = RenderScene::new(360, 120, scale, theme.tokens.term_bg, &theme.skin, theme.chrome_style);
     let mut hits = Vec::new();
     surf.append_surface_scene(true, &theme, &mut vt_scene, &mut hits);
 
@@ -1242,7 +1237,7 @@ fn italic_run_overhang_not_clipped_and_pixel_aligned_metrics() -> TestResult {
     let fg = ColorRgba::rgb(240, 244, 250);
     let scale = 2.0;
     let style = CellGridStyle::new(def.cell_width as f32).with_italic(true);
-    let mut scene = RenderScene::new(160, 80, scale, bg, "clean-studio", DisplayMode::Boring);
+    let mut scene = RenderScene::new(160, 80, scale, bg, "clean-studio", ChromeStyle::Minimal);
     // Tight 4-cell box (`width = 4 * cell_width`) for italic "ffff": top-right leans past `rx + rw`.
     scene.push_text(SceneText::cell_grid(
         "italic_tight",
@@ -1291,7 +1286,7 @@ fn configurable_font_family_and_graceful_fallback_to_0xproto() -> TestResult {
     let scale = 2.0;
 
     let build = |family: Option<&str>| {
-        let mut s = RenderScene::new(220, 48, scale, bg, "clean-studio", DisplayMode::Boring);
+        let mut s = RenderScene::new(220, 48, scale, bg, "clean-studio", ChromeStyle::Minimal);
         if let Some(fam) = family {
             s = s.with_terminal_font_family(fam);
         }
@@ -1435,7 +1430,7 @@ fn procedural_sprites_box_powerline_braille_sextants_gap_free_1x_2x_lower_quads_
 
     // 2. End-to-end terminal showcase: box-drawing, rounded corners, dashes, diagonals, shades,
     //    Powerline, Braille, and Legacy Computing sextants at BOTH 1x and 2x scales.
-    let theme = PaletteRegistry::new().resolve(DisplayMode::Boring, "slate-dark", "", false);
+    let theme = PaletteRegistry::new().resolve("slate-dark");
     let mut term = PtyStreamTerminal::new("sprites-354", 60, 12)?;
     let showcase = concat!(
         "\x1b[2J\x1b[H\x1b[?25l",
@@ -1464,7 +1459,7 @@ fn procedural_sprites_box_powerline_braille_sextants_gap_free_1x_2x_lower_quads_
             scale,
             theme.tokens.bg,
             "clean-studio",
-            DisplayMode::Boring,
+            ChromeStyle::Minimal,
         );
         let mut hits = Vec::new();
         term.append_terminal_scene_with_focus(pane_rect, &theme, false, &mut scene, &mut hits);

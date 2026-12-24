@@ -27,7 +27,7 @@ use owo_hw_broker::{
     DEFAULT_PSRAM_BUDGET_BYTES, HwBroker, HwBrokerConfig,
     run_owod_service_loop as run_hw_loop,
 };
-use owo_mux::DisplayMode;
+use owo_mux::ChromeStyle;
 use owo_mux::audio_queue::MockAudioBackend;
 use owo_mux::headless::DEFAULT_BORING_SKIN;
 use owo_mux::render_target::{DEFAULT_CAPTURE_HEIGHT, DEFAULT_CAPTURE_WIDTH, MetalOffscreenTarget};
@@ -528,16 +528,14 @@ fn chord_three_keys_triggers_dual_capture_jump_parity_and_invariant_layout() -> 
     let mut server = HubServer::bind(&sock_path, hub)?;
     let shutdown = Arc::new(AtomicBool::new(false));
 
-    // Pin the baseline before Mux can queue its own delayed Boring config seed.
+    // Pin the baseline before Mux can queue its own delayed config seed.
     let mut admin = connect_client(&sock_path, "e2e-admin")?;
     admin.call(
         "config.set",
         Map::from_iter([(
             "entries".into(),
             json!([
-                { "key": "display.mode", "value": "boring" },
-                { "key": "display.palette", "value": "default" },
-                { "key": "display.biome", "value": "default" }
+                { "key": "display.biome", "value": "slate-dark" }
             ]),
         )]),
     )?;
@@ -572,7 +570,6 @@ fn chord_three_keys_triggers_dual_capture_jump_parity_and_invariant_layout() -> 
         ArcClockAdapter(Arc::clone(&shared_clock)),
         metal,
         MockAudioBackend::new(),
-        true,
     )?
     .with_owo_home(captures_dir.clone());
     let mux_arc = Arc::new(Mutex::new(mux_rt));
@@ -690,13 +687,12 @@ fn chord_three_keys_triggers_dual_capture_jump_parity_and_invariant_layout() -> 
         .unwrap_or_default(),
     )?;
 
-    // Commit the Fun transition before starting Buddy.
+    // Commit the Pixel biome transition before starting Buddy.
     let _ = admin.call(
         "config.set",
         json!({
             "entries": [
-                { "key": "display.mode", "value": "fun" },
-                { "key": "display.biome", "value": "coral-reef" },
+                { "key": "display.biome", "value": "deep-ocean" },
                 { "key": "buddy.enabled", "value": true }
             ]
         })
@@ -705,9 +701,9 @@ fn chord_three_keys_triggers_dual_capture_jump_parity_and_invariant_layout() -> 
         .unwrap_or_default(),
     )?;
 
-    // Buddy exits on Boring. Start it only after Control commits Fun, just
-    // as a cold start would, then require both ends of the stream to attach.
-    let buddy_cfg = BuddyServiceConfig::new(buddy_root);
+    let mut buddy_cfg = BuddyServiceConfig::new(buddy_root);
+    buddy_cfg.display_biome = "deep-ocean".to_owned();
+    buddy_cfg.buddy_enabled = true;
     let (buddy_svc, _) = BuddyService::new_manual(buddy_cfg, Arc::clone(&clock_dyn))?;
     let buddy_arc = Arc::new(Mutex::new(buddy_svc));
     let buddy_thread = {
@@ -724,14 +720,14 @@ fn chord_three_keys_triggers_dual_capture_jump_parity_and_invariant_layout() -> 
     loop {
         let st = call_service(&mut admin, "mux", "status", Map::new())?;
         let buddy_attached = buddy_arc.lock().map_err(|_| "buddy lock poisoned")?.shm_stream_count() > 0;
-        if st.get("display_mode").and_then(Value::as_str) == Some("fun")
+        if st.get("chrome_style").and_then(Value::as_str) == Some("pixel")
             && st.get("shm_attached").and_then(Value::as_bool) == Some(true)
             && buddy_attached
         {
             break;
         }
         if Instant::now() >= fun_deadline {
-            return Err(format!("timed out waiting for Fun stream, buddy_attached={buddy_attached}, mux={st:?}").into());
+            return Err(format!("timed out waiting for Pixel habitat stream, buddy_attached={buddy_attached}, mux={st:?}").into());
         }
         thread::sleep(Duration::from_millis(20));
     }
@@ -1095,7 +1091,7 @@ fn standalone_virtual_pad_operates_with_zero_terminals_over_owod() -> TestResult
 }
 
 struct MockWindowSurface {
-    presents: Vec<(DisplayMode, String, usize)>,
+    presents: Vec<(ChromeStyle, String, usize)>,
 }
 
 impl WindowSurfaceSeam for MockWindowSurface {
@@ -1112,7 +1108,7 @@ impl WindowSurfaceSeam for MockWindowSurface {
         scene: &owo_mux::render_target::RenderScene,
     ) -> Result<(), owo_mux::render_target::RenderError> {
         self.presents
-            .push((scene.display_mode, scene.skin.clone(), scene.quads.len()));
+            .push((scene.chrome_style, scene.skin.clone(), scene.quads.len()));
         Ok(())
     }
 }
@@ -1128,7 +1124,6 @@ fn mux_slot_bridge_serves_both_windowed_and_headless_modes() -> TestResult {
         owo_mux::clock::ManualClock::new(1_000),
         target,
         MockAudioBackend::new(),
-        true,
     )?
     .with_owo_home(tmp.path().to_path_buf());
 
@@ -1137,15 +1132,25 @@ fn mux_slot_bridge_serves_both_windowed_and_headless_modes() -> TestResult {
     };
     let boring_rects = rt.render_window_frame(&mut win)?;
     let _ = rt.apply_config_map(
-        json!({ "display.mode": "fun", "display.biome": "deep-ocean" })
+        json!({ "display.biome": "deep-ocean" })
             .as_object()
             .ok_or("obj")?,
     )?;
     let fun_rects = rt.render_window_frame(&mut win)?;
-    assert_eq!(boring_rects, fun_rects);
+    for id in [
+        "top_bar",
+        "left_rail",
+        "habitat_stage",
+        "terminal_viewport",
+        "right_panel",
+    ] {
+        let b = boring_rects.iter().find(|r| r.id == id).ok_or("missing minimal rect")?;
+        let f = fun_rects.iter().find(|r| r.id == id).ok_or("missing pixel rect")?;
+        assert_eq!((b.x, b.y, b.width, b.height), (f.x, f.y, f.width, f.height));
+    }
     assert_eq!(win.presents.len(), 2);
-    assert_eq!(win.presents[0].0, DisplayMode::Boring);
-    assert_eq!(win.presents[1].0, DisplayMode::Fun);
+    assert_eq!(win.presents[0].0, ChromeStyle::Minimal);
+    assert_eq!(win.presents[1].0, ChromeStyle::Pixel);
 
     // Binary `--headless-capture` smoke + negative path traversal check (sandboxed HOME/--owo-home).
     let mux_bin = env!("CARGO_BIN_EXE_owo-mux");
@@ -1202,14 +1207,13 @@ fn tier4_adversarial_fuzzing_boundaries_fail_closed_and_preserve_lkg() -> TestRe
         owo_mux::clock::ManualClock::new(5_000),
         target,
         MockAudioBackend::new(),
-        true,
     )?
     .with_owo_home(tmp.path().to_path_buf());
     rt.attach_shm_fd(&shm_fd)?;
 
-    // Switch to Fun mode with audio enabled.
+    // Switch to Pixel biome with audio enabled.
     let _ = rt.apply_config_map(
-        json!({ "display.mode": "fun", "display.audio": true })
+        json!({ "display.biome": "ancient-temple", "display.audio": true })
             .as_object()
             .ok_or("obj")?,
     )?;
@@ -1250,13 +1254,13 @@ fn tier4_adversarial_fuzzing_boundaries_fail_closed_and_preserve_lkg() -> TestRe
         "all 5 corrupt shm frames must be counted without spin-looping"
     );
 
-    // 3. Hostile config display.mode must fail closed.
-    let bad_mode = rt.apply_config_map(
-        json!({ "display.mode": "../../etc/passwd" })
+    // 3. Hostile config display.biome must fail closed.
+    let bad_biome = rt.apply_config_map(
+        json!({ "display.biome": "../../etc/passwd" })
             .as_object()
             .ok_or("obj")?,
     );
-    assert!(bad_mode.is_err(), "invalid display.mode must fail closed");
+    assert!(bad_biome.is_err(), "invalid display.biome must fail closed");
 
     // 4. Oversized > 4 KiB ambient JSON must fail closed.
     let huge_ambient = format!("{{\"pack_rev\":1,\"frame_seq\":2,\"pad\":\"{}\"}}", "A".repeat(5_000));

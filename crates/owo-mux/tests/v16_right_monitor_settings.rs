@@ -24,7 +24,7 @@ use owo_mux::right_panel::{RightPanelState, RightPanelTab, SpeakStatus};
 use owo_mux::runtime_bridge::MuxRuntime;
 use owo_mux::settings_view::{SettingWidget, SettingsError, SettingsViewState};
 use owo_mux::shell::{BoringShell, LivePluginSlot, LiveRemoteHostSlot, PtyShellAction};
-use owo_mux::DisplayMode;
+use owo_mux::ChromeStyle;
 use serde_json::{json, Map, Value};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -72,8 +72,8 @@ fn has_modal_ornaments(scene: &RenderScene) -> bool {
 fn right_panel_tickets_tab_and_overgrown_ticket_detail_modal() -> TestResult {
     let mut target = SceneRasterTarget::new()?;
     let reg = common::registry_with_shipped_biomes();
-    let fun = reg.resolve(DisplayMode::Fun, "slate-dark", "ancient-temple", true);
-    let boring = reg.resolve(DisplayMode::Boring, "slate-dark", "ancient-temple", false);
+    let fun = reg.resolve("ancient-temple");
+    let boring = reg.resolve("slate-dark");
 
     let mut panel = RightPanelState::default_seeded();
     panel.set_tab(RightPanelTab::Tickets);
@@ -85,7 +85,7 @@ fn right_panel_tickets_tab_and_overgrown_ticket_detail_modal() -> TestResult {
         2.0,
         fun.tokens.bg,
         "pixel-biome",
-        DisplayMode::Fun,
+        ChromeStyle::Pixel,
     );
     let mut hits = Vec::new();
     panel.append_right_panel_scene(8.0, 8.0, 316.0, 820.0, &fun, &mut scene, &mut hits);
@@ -145,7 +145,7 @@ fn right_panel_tickets_tab_and_overgrown_ticket_detail_modal() -> TestResult {
         2.0,
         fun.tokens.bg,
         "pixel-biome",
-        DisplayMode::Fun,
+        ChromeStyle::Pixel,
     );
     let mut modal_hits = Vec::new();
     panel.append_ticket_detail_modal(
@@ -191,7 +191,7 @@ fn right_panel_tickets_tab_and_overgrown_ticket_detail_modal() -> TestResult {
         1.0,
         boring.tokens.bg,
         "clean-studio",
-        DisplayMode::Boring,
+        ChromeStyle::Minimal,
     );
     let mut boring_hits = Vec::new();
     panel.append_ticket_detail_modal(
@@ -216,8 +216,8 @@ fn right_panel_speak_pill_waveforms_and_4_transcripts_with_insert_targets() -> T
     let mut target = SceneRasterTarget::new()?;
     let reg = common::registry_with_shipped_biomes();
     let catalog = common::catalog_with_shipped_buddies();
-    let fun = reg.resolve(DisplayMode::Fun, "slate-dark", "ancient-temple", true);
-    let boring = reg.resolve(DisplayMode::Boring, "slate-dark", "slate-dark", false);
+    let fun = reg.resolve("ancient-temple");
+    let boring = reg.resolve("slate-dark");
 
     let mut panel = RightPanelState::default_seeded();
     panel.set_tab(RightPanelTab::Speak);
@@ -229,7 +229,7 @@ fn right_panel_speak_pill_waveforms_and_4_transcripts_with_insert_targets() -> T
         2.0,
         fun.tokens.bg,
         "pixel-biome",
-        DisplayMode::Fun,
+        ChromeStyle::Pixel,
     );
     let mut fun_hits = Vec::new();
     panel.append_right_panel_scene_with_catalog(
@@ -295,7 +295,7 @@ fn right_panel_speak_pill_waveforms_and_4_transcripts_with_insert_targets() -> T
         2.0,
         boring.tokens.bg,
         "clean-studio",
-        DisplayMode::Boring,
+        ChromeStyle::Minimal,
     );
     let mut boring_hits = Vec::new();
     panel.append_right_panel_scene(
@@ -323,7 +323,7 @@ fn right_panel_speak_pill_waveforms_and_4_transcripts_with_insert_targets() -> T
 fn right_panel_files_tab_preview_and_contextual_agent_mode() -> TestResult {
     let mut target = SceneRasterTarget::new()?;
     let reg = common::registry_with_shipped_biomes();
-    let fun = reg.resolve(DisplayMode::Fun, "slate-dark", "ancient-temple", true);
+    let fun = reg.resolve("ancient-temple");
 
     let mut panel = RightPanelState::default_seeded();
     panel.set_tab(RightPanelTab::Files);
@@ -335,7 +335,7 @@ fn right_panel_files_tab_preview_and_contextual_agent_mode() -> TestResult {
         2.0,
         fun.tokens.bg,
         "pixel-biome",
-        DisplayMode::Fun,
+        ChromeStyle::Pixel,
     );
     let mut hits = Vec::new();
     panel.append_right_panel_scene(8.0, 8.0, 316.0, 820.0, &fun, &mut scene, &mut hits);
@@ -374,8 +374,8 @@ fn right_panel_files_tab_preview_and_contextual_agent_mode() -> TestResult {
 fn overgrown_monitor_modal_renders_cores_ram_ssd_pace_7_daemons_and_ornaments() -> TestResult {
     let mut target = SceneRasterTarget::new()?;
     let reg = common::registry_with_shipped_biomes();
-    let fun = reg.resolve(DisplayMode::Fun, "slate-dark", "ancient-temple", true);
-    let boring = reg.resolve(DisplayMode::Boring, "slate-dark", "ancient-temple", false);
+    let fun = reg.resolve("ancient-temple");
+    let boring = reg.resolve("slate-dark");
 
     let mut mw = MonitorWireState::new();
     assert!(!mw.has_tab_bar(), "Monitor must remain strictly tab-less");
@@ -406,7 +406,7 @@ fn overgrown_monitor_modal_renders_cores_ram_ssd_pace_7_daemons_and_ornaments() 
         2.0,
         fun.tokens.bg,
         &fun.skin,
-        fun.mode,
+        fun.chrome_style,
     );
     let mut hits = Vec::new();
     mw.append_modal_scene(
@@ -473,7 +473,7 @@ fn overgrown_monitor_modal_renders_cores_ram_ssd_pace_7_daemons_and_ornaments() 
         1.0,
         boring.tokens.bg,
         &boring.skin,
-        boring.mode,
+        boring.chrome_style,
     );
     let mut boring_hits = Vec::new();
     mw.append_modal_scene(
@@ -492,7 +492,7 @@ fn overgrown_monitor_modal_renders_cores_ram_ssd_pace_7_daemons_and_ornaments() 
 fn overgrown_wire_inspector_ingests_scrubs_and_renders_replay_thumb() -> TestResult {
     let mut target = SceneRasterTarget::new()?;
     let reg = common::registry_with_shipped_biomes();
-    let theme = reg.resolve(DisplayMode::Fun, "slate-dark", "ancient-temple", true);
+    let theme = reg.resolve("ancient-temple");
 
     let mut mw = MonitorWireState::new();
     mw.on_cmd_m(true);
@@ -543,7 +543,7 @@ fn overgrown_wire_inspector_ingests_scrubs_and_renders_replay_thumb() -> TestRes
         2.0,
         theme.tokens.bg,
         &theme.skin,
-        theme.mode,
+        theme.chrome_style,
     );
     let mut hits = Vec::new();
     mw.append_modal_scene(
@@ -611,11 +611,10 @@ fn overgrown_wire_inspector_ingests_scrubs_and_renders_replay_thumb() -> TestRes
 fn overgrown_unified_settings_segmented_controls_reduce_motion_undo_and_rollback() -> TestResult {
     let mut target = SceneRasterTarget::new()?;
     let reg = common::registry_with_shipped_biomes();
-    let fun = reg.resolve(DisplayMode::Fun, "slate-dark", "ancient-temple", true);
-    let paper = reg.resolve(DisplayMode::Boring, "paper-light", "ancient-temple", false);
+    let fun = reg.resolve("ancient-temple");
+    let paper = reg.resolve("paper-light");
 
     let mut settings = SettingsViewState::with_core_defaults();
-    settings.set_buddy_installed(true);
     assert_eq!(settings.categories().len(), 8);
     assert_eq!(
         settings
@@ -634,13 +633,13 @@ fn overgrown_unified_settings_segmented_controls_reduce_motion_undo_and_rollback
             "Control Plane / owod",
         ]
     );
-    assert_eq!(settings.visible_entries().len(), 33);
+    assert_eq!(settings.visible_entries().len(), 30);
     assert!(!settings.reduce_motion());
 
-    // Segmented button clicks: mode, palette, biome cycle, reduce_motion -> 4 revisions.
-    assert!(settings.apply_click("settings_val_display.mode_fun", 100));
-    assert!(settings.apply_click("settings_val_display.palette_nord-clean", 200));
-    assert!(settings.apply_click("settings_val_display.biome_cycle", 300));
+    // Segmented/toggle button clicks: biome cycle x2, audio, reduce_motion -> 4 revisions.
+    assert!(settings.apply_click("settings_val_display.biome_cycle", 100));
+    assert!(settings.apply_click("settings_val_display.biome_cycle", 200));
+    assert!(settings.apply_click("settings_toggle_display.audio", 300));
     assert!(settings.apply_click("settings_toggle_display.reduce_motion", 400));
     assert!(settings.reduce_motion());
     assert_eq!(settings.config_rev(), 4);
@@ -652,7 +651,7 @@ fn overgrown_unified_settings_segmented_controls_reduce_motion_undo_and_rollback
         1.0,
         fun.tokens.bg,
         &fun.skin,
-        fun.mode,
+        fun.chrome_style,
     );
     let mut closed_hits = Vec::new();
     settings.append_settings_modal_scene(
@@ -664,7 +663,7 @@ fn overgrown_unified_settings_segmented_controls_reduce_motion_undo_and_rollback
     );
     assert!(closed_scene.quads.is_empty());
 
-    // Open Fun Settings modal with biome ornaments & all controls.
+    // Open Pixel Settings modal with biome ornaments & all controls.
     settings.toggle_open();
     let mut scene = RenderScene::new(
         DEFAULT_CAPTURE_WIDTH,
@@ -672,7 +671,7 @@ fn overgrown_unified_settings_segmented_controls_reduce_motion_undo_and_rollback
         2.0,
         fun.tokens.bg,
         &fun.skin,
-        fun.mode,
+        fun.chrome_style,
     );
     let mut hits = Vec::new();
     settings.append_settings_modal_scene(
@@ -695,7 +694,7 @@ fn overgrown_unified_settings_segmented_controls_reduce_motion_undo_and_rollback
         .any(|q| q.id == "settings_view" && q.z_layer == Z_MODAL));
     assert!(
         has_modal_ornaments(&scene),
-        "Fun Settings modal must emit Z_MODAL_ORNAMENT biome ornaments"
+        "Pixel Settings modal must emit Z_MODAL_ORNAMENT biome ornaments"
     );
     assert!(scene.sprites.iter().any(|s| s.id == "settings_title_icon"));
     assert!(scene.sprites.iter().any(|s| s.id == "settings_search_icon"));
@@ -705,29 +704,9 @@ fn overgrown_unified_settings_segmented_controls_reduce_motion_undo_and_rollback
     assert!(find_rect(&hits, "settings_rev_3").is_some());
     assert!(find_rect(&hits, "settings_rev_2").is_some());
     assert!(find_rect(&hits, "settings_rev_1").is_some());
-    assert!(find_rect(&hits, "settings_val_display.mode_fun").is_some());
-    assert!(find_rect(&hits, "settings_val_display.mode_boring").is_some());
-    let pal_paper = find_rect(&hits, "settings_val_display.palette_paper-light")
-        .ok_or("missing Paper Light palette button")?;
-    let pal_slate = find_rect(&hits, "settings_val_display.palette_slate-dark")
-        .ok_or("missing Slate Dark palette button")?;
-    let pal_graphite = find_rect(&hits, "settings_val_display.palette_graphite")
-        .ok_or("missing Graphite palette button")?;
-    let pal_nord = find_rect(&hits, "settings_val_display.palette_nord-clean")
-        .ok_or("missing Nord Clean palette button")?;
-    assert!(
-        pal_paper.width >= 80.0
-            && pal_slate.width >= 72.0
-            && pal_graphite.width >= 60.0
-            && pal_nord.width >= 72.0,
-        "all 4 Boring palette buttons must fit their labels unclipped with padding (got slate={}, graphite={}, paper={}, nord={})",
-        pal_slate.width,
-        pal_graphite.width,
-        pal_paper.width,
-        pal_nord.width
-    );
+    assert!(find_rect(&hits, "settings_val_display.mode_fun").is_none());
+    assert!(find_rect(&hits, "settings_val_display.mode_boring").is_none());
     assert!(find_rect(&hits, "settings_val_display.biome_cycle").is_some());
-    assert!(find_rect(&hits, "settings_toggle_display.buddy_installed").is_some());
     assert!(find_rect(&hits, "settings_toggle_display.reduce_motion").is_some());
     assert!(scene.texts.iter().any(|t| t.text == "UNIFIED OWO SETTINGS"));
     assert!(scene
@@ -796,12 +775,12 @@ fn overgrown_unified_settings_segmented_controls_reduce_motion_undo_and_rollback
 
     assert!(settings.apply_click("settings_rev_1", 600));
     assert_eq!(settings.config_rev(), 7);
-    let pal = settings
+    let biome_entry = settings
         .entries()
         .iter()
-        .find(|e| e.key == "display.palette")
-        .ok_or("missing display.palette")?;
-    assert_eq!(pal.current_value, json!("slate-dark"));
+        .find(|e| e.key == "display.biome")
+        .ok_or("missing display.biome")?;
+    assert_eq!(biome_entry.current_value, json!("graphite"));
 
     // Secret redaction + Boring mode zero ornaments check.
     settings.ingest_component_manifest(&json!({
@@ -826,7 +805,7 @@ fn overgrown_unified_settings_segmented_controls_reduce_motion_undo_and_rollback
         1.0,
         paper.tokens.bg,
         &paper.skin,
-        paper.mode,
+        paper.chrome_style,
     );
     let mut paper_hits = Vec::new();
     settings.append_settings_modal_scene(
@@ -848,7 +827,7 @@ fn overgrown_unified_settings_segmented_controls_reduce_motion_undo_and_rollback
 #[test]
 fn non_finite_and_tiny_viewports_fail_closed_without_overflow() {
     let reg = PaletteRegistry::new();
-    let theme = reg.resolve(DisplayMode::Boring, "slate-dark", "ancient-temple", false);
+    let theme = reg.resolve("slate-dark");
 
     let mut panel = RightPanelState::default_seeded();
     panel.open_ticket(0);
@@ -858,7 +837,7 @@ fn non_finite_and_tiny_viewports_fail_closed_without_overflow() {
     settings.toggle_open();
 
     for &(w, h) in &[(f64::NAN, 800.0), (1200.0, f64::INFINITY), (40.0, 40.0)] {
-        let mut scene = RenderScene::new(200, 200, 1.0, theme.tokens.bg, &theme.skin, theme.mode);
+        let mut scene = RenderScene::new(200, 200, 1.0, theme.tokens.bg, &theme.skin, theme.chrome_style);
         let mut hits = Vec::new();
         panel.append_right_panel_scene(0.0, 0.0, w, h, &theme, &mut scene, &mut hits);
         panel.append_ticket_detail_modal(w, h, &theme, &mut scene, &mut hits);
@@ -870,7 +849,7 @@ fn non_finite_and_tiny_viewports_fail_closed_without_overflow() {
     }
 
     let mut narrow_scene =
-        RenderScene::new(260, 260, 1.0, theme.tokens.bg, &theme.skin, theme.mode);
+        RenderScene::new(260, 260, 1.0, theme.tokens.bg, &theme.skin, theme.chrome_style);
     let mut narrow_hits = Vec::new();
     panel.append_right_panel_scene(
         0.0,
@@ -899,8 +878,8 @@ fn non_finite_and_tiny_viewports_fail_closed_without_overflow() {
 #[test]
 fn ticket_86_in_progress_ticket_pip_blinks_and_freezes_on_reduce_motion() {
     let reg = common::registry_with_shipped_biomes();
-    let fun_theme = reg.resolve(DisplayMode::Fun, "slate-dark", "ancient-temple", true);
-    let boring_theme = reg.resolve(DisplayMode::Boring, "slate-dark", "ancient-temple", false);
+    let fun_theme = reg.resolve("ancient-temple");
+    let boring_theme = reg.resolve("slate-dark");
 
     let mut panel = RightPanelState::default_seeded();
     assert!(panel.has_blinking_pip());
@@ -923,7 +902,7 @@ fn ticket_86_in_progress_ticket_pip_blinks_and_freezes_on_reduce_motion() {
         1.0,
         fun_theme.tokens.bg,
         &fun_theme.skin,
-        fun_theme.mode,
+        fun_theme.chrome_style,
     );
     fun_on.frame_time_ms = on_ms;
     panel.append_right_panel_scene(
@@ -964,7 +943,7 @@ fn ticket_86_in_progress_ticket_pip_blinks_and_freezes_on_reduce_motion() {
         1.0,
         fun_theme.tokens.bg,
         &fun_theme.skin,
-        fun_theme.mode,
+        fun_theme.chrome_style,
     );
     fun_off.frame_time_ms = off_ms;
     panel.append_right_panel_scene(
@@ -1009,7 +988,7 @@ fn ticket_86_in_progress_ticket_pip_blinks_and_freezes_on_reduce_motion() {
         1.0,
         boring_theme.tokens.bg,
         &boring_theme.skin,
-        boring_theme.mode,
+        boring_theme.chrome_style,
     );
     boring_on.frame_time_ms = on_ms;
     panel.append_right_panel_scene(
@@ -1035,7 +1014,7 @@ fn ticket_86_in_progress_ticket_pip_blinks_and_freezes_on_reduce_motion() {
         1.0,
         boring_theme.tokens.bg,
         &boring_theme.skin,
-        boring_theme.mode,
+        boring_theme.chrome_style,
     );
     boring_off.frame_time_ms = off_ms;
     panel.append_right_panel_scene(
@@ -1066,7 +1045,7 @@ fn ticket_86_in_progress_ticket_pip_blinks_and_freezes_on_reduce_motion() {
         1.0,
         fun_theme.tokens.bg,
         &fun_theme.skin,
-        fun_theme.mode,
+        fun_theme.chrome_style,
     );
     fun_rm.frame_time_ms = off_ms;
     panel.append_right_panel_scene(
@@ -1100,7 +1079,7 @@ fn ticket_134_right_panel_per_tab_scrolling_and_bounded_artifact_preview() -> Te
     use owo_mux::right_panel::{ArtifactEntry, DictationEntry, TicketEntry};
 
     let reg = PaletteRegistry::new();
-    let theme = reg.resolve(DisplayMode::Boring, "slate-dark", "ancient-temple", false);
+    let theme = reg.resolve("slate-dark");
     let panel_bounds = Rect::new(10.0, 10.0, 316.0, 620.0);
     let panel_bottom = panel_bounds.bottom();
 
@@ -1142,7 +1121,7 @@ fn ticket_134_right_panel_per_tab_scrolling_and_bounded_artifact_preview() -> Te
     let t_scrolled = panel.scroll_by_px(10_000.0, panel_bounds);
     assert!((t_scrolled - tickets_max).abs() < 1e-6);
 
-    let mut t_scene = RenderScene::new(340, 660, 1.0, theme.tokens.bg, &theme.skin, theme.mode);
+    let mut t_scene = RenderScene::new(340, 660, 1.0, theme.tokens.bg, &theme.skin, theme.chrome_style);
     let mut t_hits = Vec::new();
     panel.append_right_panel_scene(
         panel_bounds.x,
@@ -1171,7 +1150,7 @@ fn ticket_134_right_panel_per_tab_scrolling_and_bounded_artifact_preview() -> Te
     let speak_max = panel.max_scroll_px(panel_bounds);
     assert!(speak_max > 200.0);
     let _ = panel.scroll_by_px(10_000.0, panel_bounds);
-    let mut s_scene = RenderScene::new(340, 660, 1.0, theme.tokens.bg, &theme.skin, theme.mode);
+    let mut s_scene = RenderScene::new(340, 660, 1.0, theme.tokens.bg, &theme.skin, theme.chrome_style);
     panel.append_right_panel_scene(
         panel_bounds.x,
         panel_bounds.y,
@@ -1203,7 +1182,7 @@ fn ticket_134_right_panel_per_tab_scrolling_and_bounded_artifact_preview() -> Te
     panel.set_tab(RightPanelTab::Files);
     assert_eq!(panel.scroll_offset_px(), 0.0);
     panel.select_artifact(0);
-    let mut a0_scene = RenderScene::new(340, 660, 1.0, theme.tokens.bg, &theme.skin, theme.mode);
+    let mut a0_scene = RenderScene::new(340, 660, 1.0, theme.tokens.bg, &theme.skin, theme.chrome_style);
     let mut a0_hits = Vec::new();
     panel.append_right_panel_scene(
         panel_bounds.x,
@@ -1245,7 +1224,7 @@ fn ticket_134_right_panel_per_tab_scrolling_and_bounded_artifact_preview() -> Te
     let art_max = panel.max_scroll_px(panel_bounds);
     assert!(art_max > 200.0);
     let _ = panel.scroll_by_px(10_000.0, panel_bounds);
-    let mut a1_scene = RenderScene::new(340, 660, 1.0, theme.tokens.bg, &theme.skin, theme.mode);
+    let mut a1_scene = RenderScene::new(340, 660, 1.0, theme.tokens.bg, &theme.skin, theme.chrome_style);
     panel.append_right_panel_scene(
         panel_bounds.x,
         panel_bounds.y,
@@ -1288,10 +1267,9 @@ fn ticket_134_right_panel_per_tab_scrolling_and_bounded_artifact_preview() -> Te
 #[test]
 fn ticket_123_settings_renders_more_than_8_categories_and_shortcuts_do_not_panic() -> TestResult {
     let reg = PaletteRegistry::new();
-    let theme = reg.resolve(DisplayMode::Boring, "slate-dark", "ancient-temple", true);
+    let theme = reg.resolve("slate-dark");
 
     let mut settings = SettingsViewState::with_core_defaults();
-    settings.set_buddy_installed(true);
     settings.toggle_open();
     assert_eq!(settings.categories().len(), 8);
 
@@ -1342,7 +1320,7 @@ fn ticket_123_settings_renders_more_than_8_categories_and_shortcuts_do_not_panic
         1.0,
         theme.tokens.bg,
         &theme.skin,
-        theme.mode,
+        theme.chrome_style,
     );
     let mut hits = Vec::new();
     settings.append_settings_modal_scene(
@@ -1431,7 +1409,7 @@ fn ticket_123_settings_renders_more_than_8_categories_and_shortcuts_do_not_panic
 
     // Selecting the final overflow category in a tight viewport keeps it scrolled into rail bounds.
     settings.select_category("experimental labs");
-    let mut tight_scene = RenderScene::new(900, 420, 1.0, theme.tokens.bg, &theme.skin, theme.mode);
+    let mut tight_scene = RenderScene::new(900, 420, 1.0, theme.tokens.bg, &theme.skin, theme.chrome_style);
     let mut tight_hits = Vec::new();
     settings.append_settings_modal_scene(900.0, 420.0, &theme, &mut tight_scene, &mut tight_hits);
     let rail = tight_scene
@@ -1500,18 +1478,17 @@ fn ticket_123_runtime_bridge_ingests_live_schema_manifests_and_config_values() -
         ManualClock::new(1_000),
         target,
         MockAudioBackend::new(),
-        true,
         Some(tmp_dir.clone()),
     )?;
 
-    // 1. Apply owod config.schema (generic string for display.palette must NOT erase built-in enum options).
+    // 1. Apply owod config.schema (generic string for display.biome must NOT erase built-in enum options).
     let schema_val = json!({
         "fields": [
             {
-                "key": "display.palette",
+                "key": "display.biome",
                 "value_type": "string",
-                "default_value": "default",
-                "description": "Active Boring color palette slug"
+                "default_value": "slate-dark",
+                "description": "Active Biome slug"
             },
             {
                 "key": "logging.level",
@@ -1594,7 +1571,7 @@ fn ticket_123_runtime_bridge_ingests_live_schema_manifests_and_config_values() -
 
     // 4. Apply config.get response values including ingested keys AND an unknown key.
     let cfg = json!({
-        "display.palette": "nord-clean",
+        "display.biome": "nord-clean",
         "logging.level": "debug",
         "telemetry.flush_ms": 1250,
         "synth.polyphony": 24,
@@ -1606,13 +1583,13 @@ fn ticket_123_runtime_bridge_ingests_live_schema_manifests_and_config_values() -
 
     let settings = rt.shell().settings();
     // Built-in Mux enum options must survive owod generic string schema.
-    let pal = settings
+    let biome_e = settings
         .entries()
         .iter()
-        .find(|e| e.key == "display.palette")
-        .ok_or("missing display.palette")?;
-    assert!(pal.options.contains(&"nord-clean".to_owned()));
-    assert_eq!(pal.current_value, json!("nord-clean"));
+        .find(|e| e.key == "display.biome")
+        .ok_or("missing display.biome")?;
+    assert!(biome_e.options.contains(&"nord-clean".to_owned()));
+    assert_eq!(biome_e.current_value, json!("nord-clean"));
 
     let log_lvl = settings
         .entries()
@@ -1650,20 +1627,22 @@ fn ticket_123_runtime_bridge_ingests_live_schema_manifests_and_config_values() -
         .ok_or("unknown config.get key must be preserved in SettingsViewState")?;
     assert_eq!(unknown.current_value, json!(true));
 
-    // Buddy-uninstalled gate must coerce display.mode="fun" from config.get to "boring".
-    let mut gated = SettingsViewState::with_core_defaults();
-    gated.set_buddy_installed(false);
-    let _ = gated.sync_from_config_map(
-        json!({ "display.mode": "fun" }).as_object().ok_or("obj")?,
+    // Deprecated display.mode/display.palette in remote config.get are ignored cleanly while advancing config_rev.
+    let mut synced = SettingsViewState::with_core_defaults();
+    let _ = synced.sync_from_config_map(
+        json!({ "display.mode": "fun", "display.biome": "nord-clean" })
+            .as_object()
+            .ok_or("obj")?,
         Some(9),
     );
-    let mode_entry = gated
+    assert!(!synced.entries().iter().any(|e| e.key == "display.mode"));
+    let synced_biome = synced
         .entries()
         .iter()
-        .find(|e| e.key == "display.mode")
-        .ok_or("missing display.mode")?;
-    assert_eq!(mode_entry.current_value, json!("boring"));
-    assert_eq!(gated.config_rev(), 9);
+        .find(|e| e.key == "display.biome")
+        .ok_or("missing display.biome")?;
+    assert_eq!(synced_biome.current_value, json!("nord-clean"));
+    assert_eq!(synced.config_rev(), 9);
 
     // Plugin & SSH/SSM host slots populated cleanly.
     assert!(rt
@@ -2194,7 +2173,6 @@ fn ticket_123_owod_loop_fetches_schema_components_discover_boxes_and_routes_pick
         ManualClock::new(1_000),
         target,
         MockAudioBackend::new(),
-        true,
         Some(tmp_dir.clone()),
     )?));
     let rt_loop = Arc::clone(&runtime);
@@ -2334,7 +2312,7 @@ fn ticket_123_owod_loop_fetches_schema_components_discover_boxes_and_routes_pick
 #[test]
 fn ticket_144_wire_scroll_omitted_pace_box_and_clean_live_replay() -> TestResult {
     let reg = PaletteRegistry::new();
-    let theme = reg.resolve(DisplayMode::Boring, "slate-dark", "ancient-temple", false);
+    let theme = reg.resolve("slate-dark");
 
     // 1. Live MonitorSnapshot::empty_live() renders ZERO monitor_pace_sec quads or texts.
     let mut live_mw = MonitorWireState::new_live();
@@ -2351,7 +2329,7 @@ fn ticket_144_wire_scroll_omitted_pace_box_and_clean_live_replay() -> TestResult
         1.0,
         theme.tokens.bg,
         &theme.skin,
-        theme.mode,
+        theme.chrome_style,
     );
     let mut mon_hits = Vec::new();
     live_mw.append_modal_scene(
@@ -2576,7 +2554,7 @@ fn ticket_144_lazy_log_subscribe_real_rpc_frames_and_live_daemon_rusage() -> Tes
                     },
                     "config.get" => match json!({
                         "config_rev": 19,
-                        "config": { "display.mode": "boring" }
+                        "config": { "display.biome": "slate-dark" }
                     }) {
                         Value::Object(m) => m,
                         _ => Map::new(),
@@ -2630,7 +2608,6 @@ fn ticket_144_lazy_log_subscribe_real_rpc_frames_and_live_daemon_rusage() -> Tes
         ManualClock::new(2_000),
         target,
         MockAudioBackend::new(),
-        true,
         Some(tmp_dir.clone()),
     )?));
     let rt_loop = Arc::clone(&runtime);
@@ -2877,7 +2854,7 @@ fn ticket_145_schema() -> Value {
 #[test]
 fn ticket_145_generic_schema_widgets_hit_rects_click_and_validation() -> TestResult {
     let reg = PaletteRegistry::new();
-    let theme = reg.resolve(DisplayMode::Boring, "slate-dark", "ancient-temple", false);
+    let theme = reg.resolve("slate-dark");
 
     let mut settings = SettingsViewState::with_core_defaults();
     let added = settings.ingest_config_schema(&ticket_145_schema())?;
@@ -2917,7 +2894,7 @@ fn ticket_145_generic_schema_widgets_hit_rects_click_and_validation() -> TestRes
             1.0,
             theme.tokens.bg,
             &theme.skin,
-            theme.mode,
+            theme.chrome_style,
         );
         let mut hits = Vec::new();
         settings.append_settings_modal_scene(
@@ -3126,7 +3103,7 @@ fn ticket_145_generic_schema_widgets_hit_rects_click_and_validation() -> TestRes
         1.0,
         theme.tokens.bg,
         &theme.skin,
-        theme.mode,
+        theme.chrome_style,
     );
     let mut err_hits = Vec::new();
     settings.append_settings_modal_scene(
@@ -3181,7 +3158,7 @@ fn ticket_145_generic_schema_widgets_hit_rects_click_and_validation() -> TestRes
 #[test]
 fn ticket_145_history_bar_and_card_preview_redact_secret_uris() -> TestResult {
     let reg = PaletteRegistry::new();
-    let theme = reg.resolve(DisplayMode::Boring, "slate-dark", "ancient-temple", false);
+    let theme = reg.resolve("slate-dark");
 
     let mut settings = SettingsViewState::with_core_defaults();
     let _ = settings.ingest_config_schema(&ticket_145_schema())?;
@@ -3200,7 +3177,7 @@ fn ticket_145_history_bar_and_card_preview_redact_secret_uris() -> TestResult {
             1.0,
             theme.tokens.bg,
             &theme.skin,
-            theme.mode,
+            theme.chrome_style,
         );
         let mut hits = Vec::new();
         settings.append_settings_modal_scene(
@@ -3248,7 +3225,7 @@ fn ticket_145_history_bar_and_card_preview_redact_secret_uris() -> TestResult {
         1.0,
         theme.tokens.bg,
         &theme.skin,
-        theme.mode,
+        theme.chrome_style,
     );
     let mut hits = Vec::new();
     settings.append_settings_modal_scene(
@@ -4013,7 +3990,7 @@ fn ticket_479_dynamic_auth_provider_chips_height_toggles_and_no_agy_gemini_colli
 #[test]
 fn monitor_renders_pe_cluster_cpu_header_core_labels_and_activity_monitor_ram_legend() -> TestResult {
     let registry = common::registry_with_shipped_biomes();
-    let boring = registry.resolve(DisplayMode::Boring, "slate-dark", "ancient-temple", false);
+    let boring = registry.resolve("slate-dark");
     let mut mw = MonitorWireState::new();
     {
         let snap = mw.snapshot_mut();
@@ -4033,7 +4010,7 @@ fn monitor_renders_pe_cluster_cpu_header_core_labels_and_activity_monitor_ram_le
         2.0,
         boring.tokens.bg,
         &boring.skin,
-        boring.mode,
+        boring.chrome_style,
     );
     let mut hits = Vec::new();
     mw.append_modal_scene(

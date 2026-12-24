@@ -3,7 +3,7 @@
 //! - Dirty-row damage preservation across consecutive feeds, scrollback, resize, palette, and DEC 2026
 //! - `append_vt_surface_grid` single-pass call count reduction & full `RenderScene` fidelity
 
-use owo_mux::palette::{PaletteRegistry, DEFAULT_BORING_PALETTE};
+use owo_mux::palette::{PaletteRegistry, DEFAULT_BIOME};
 use owo_mux::render_target::{Rect, RenderScene, UnderlineStyle};
 use owo_mux::terminal_pane::TerminalSelection;
 use owo_mux::terminal_surface::{
@@ -13,7 +13,6 @@ use owo_mux::terminal_surface::{
 use owo_mux::terminal_vt::{
     CellAttrs, CursorShape, FeedMode, GhosttyVt, Rgb, TermModes, VtDamage, VtEvent,
 };
-use owo_mux::DisplayMode;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -214,17 +213,12 @@ fn append_vt_surface_grid_uses_single_pass_visit_visible_rows_and_preserves_scen
     let rect = Rect::new(0.0, 0.0, 1400.0, 1200.0);
     surface.set_grid_content_rect(rect);
 
-    let theme = PaletteRegistry::new().resolve(
-        DisplayMode::Boring,
-        DEFAULT_BORING_PALETTE,
-        "pixel-biome",
-        false,
-    );
+    let theme = PaletteRegistry::new().resolve(DEFAULT_BIOME);
 
     // 1. Empty buffer emits welcome placeholder, cursor, and zero term_run/term_bg in a single pass.
     surface.with_vt(GhosttyVt::reset_visit_counters);
     let mut empty_scene =
-        RenderScene::new(1400, 1200, 1.0, theme.tokens.bg, &theme.skin, theme.mode);
+        RenderScene::new(1400, 1200, 1.0, theme.tokens.bg, &theme.skin, theme.chrome_style);
     let mut empty_hits = Vec::new();
     surface.append_surface_scene_in_rect_with_options(
         rect,
@@ -278,7 +272,7 @@ fn append_vt_surface_grid_uses_single_pass_visit_visible_rows_and_preserves_scen
     assert_eq!(surface.handle_hover(hover_pt), Some("https://owo.dev"));
 
     surface.with_vt(GhosttyVt::reset_visit_counters);
-    let mut scene = RenderScene::new(1400, 1200, 1.0, theme.tokens.bg, &theme.skin, theme.mode);
+    let mut scene = RenderScene::new(1400, 1200, 1.0, theme.tokens.bg, &theme.skin, theme.chrome_style);
     let mut hits = Vec::new();
     surface.append_surface_scene(true, &theme, &mut scene, &mut hits);
 
@@ -325,7 +319,7 @@ fn append_vt_surface_grid_uses_single_pass_visit_visible_rows_and_preserves_scen
     surface.feed_bytes(b"\x1b[?25l", FeedMode::Live, &mut events);
     surface.with_vt(GhosttyVt::reset_visit_counters);
     let mut hidden_scene =
-        RenderScene::new(1400, 1200, 1.0, theme.tokens.bg, &theme.skin, theme.mode);
+        RenderScene::new(1400, 1200, 1.0, theme.tokens.bg, &theme.skin, theme.chrome_style);
     let mut hidden_hits = Vec::new();
     surface.append_surface_scene(true, &theme, &mut hidden_scene, &mut hidden_hits);
     let hidden_counts = surface.with_vt(GhosttyVt::visit_counters);
@@ -391,13 +385,8 @@ fn review_regressions_decscusr_overflow_inner_sync_hold_and_hidden_empty_buffer(
         },
         SelectionMode::Normal,
     );
-    let theme = PaletteRegistry::new().resolve(
-        DisplayMode::Boring,
-        DEFAULT_BORING_PALETTE,
-        "pixel-biome",
-        false,
-    );
-    let mut scene = RenderScene::new(320, 180, 1.0, theme.tokens.bg, &theme.skin, theme.mode);
+    let theme = PaletteRegistry::new().resolve(DEFAULT_BIOME);
+    let mut scene = RenderScene::new(320, 180, 1.0, theme.tokens.bg, &theme.skin, theme.chrome_style);
     let mut hits = Vec::new();
     empty_surface.append_surface_scene(true, &theme, &mut scene, &mut hits);
     assert!(scene.texts.iter().any(|t| t.id == "term_welcome_line"));

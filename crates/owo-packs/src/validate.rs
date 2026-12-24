@@ -11,7 +11,7 @@ use crate::model::{
     AudioPack, AudioRef, BackdropCreatureSpec, BackdropLayersSpec, BackdropParticlesSpec,
     BiomeMode, BiomeOrnaments, BiomePack, BuddyPersonality, ChromeStyle, DeleteFx, DeleteFxSpec,
     FrameTextureSpec, GearPack, HabitatDioramaSpec, HabitatExtraSpec, HallwaySconcesSpec,
-    OrnamentPlacement, OrnamentSpec, PackManifest, PropPack, PropRef, SkinMode, SkinPack,
+    OrnamentPlacement, OrnamentSpec, PackManifest, PropPack, PropRef, SkinPack,
     SpriteDescriptor, ToneStep, VisualSlot, SCHEMA_AUDIO, SCHEMA_BIOME, SCHEMA_BIOME_V2,
     SCHEMA_BUDDY, SCHEMA_GEAR, SCHEMA_PROP, SCHEMA_SKIN, SCHEMA_SPRITE,
 };
@@ -2133,7 +2133,27 @@ fn validate_skin_manifest(skin: &SkinPack, strict: bool) -> Result<(), PackError
         }
     }
 
-    let effective_mode = skin.mode.unwrap_or(SkinMode::Boring);
+    if let Some(ref legacy_mode) = skin.legacy_mode {
+        let mapped = match legacy_mode.as_str() {
+            "boring" => ChromeStyle::Minimal,
+            "fun" => ChromeStyle::Pixel,
+            other => {
+                return Err(PackError::SchemaViolation {
+                    field: "skin.mode".to_owned(),
+                    reason: format!("invalid legacy skin mode '{other}' (expected boring | fun)"),
+                });
+            }
+        };
+        if let Some(explicit) = skin.chrome_style {
+            if explicit != mapped {
+                return Err(PackError::SchemaViolation {
+                    field: "skin.chrome_style".to_owned(),
+                    reason: "skin.chrome_style contradicts legacy skin.mode".to_owned(),
+                });
+            }
+        }
+    }
+    let effective_chrome_style = skin.effective_chrome_style();
     if let Some(chrome) = &skin.chrome {
         check_no_extra("skin.chrome", &chrome.extra, strict)?;
         if let Some(bw) = chrome.border_px {
@@ -2153,7 +2173,7 @@ fn validate_skin_manifest(skin: &SkinPack, strict: bool) -> Result<(), PackError
             }
             let pixel_snapped = chrome
                 .pixel_snapped
-                .unwrap_or(effective_mode == SkinMode::Fun);
+                .unwrap_or(effective_chrome_style == ChromeStyle::Pixel);
             if pixel_snapped && radius != 0 {
                 return Err(PackError::SchemaViolation {
                     field: "skin.chrome.corner_radius_px".to_owned(),
@@ -2173,10 +2193,10 @@ fn validate_skin_manifest(skin: &SkinPack, strict: bool) -> Result<(), PackError
                 ),
             });
         }
-        if effective_mode == SkinMode::Boring && !ornaments.is_empty() {
+        if effective_chrome_style == ChromeStyle::Minimal && !ornaments.is_empty() {
             return Err(PackError::SchemaViolation {
                 field: "skin.ornaments".to_owned(),
-                reason: "boring skins must carry zero ornaments".to_owned(),
+                reason: "minimal skins must carry zero ornaments".to_owned(),
             });
         }
         for (idx, orn) in ornaments.iter().enumerate() {

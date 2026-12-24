@@ -27,7 +27,6 @@ use owo_mux::clock::ManualClock;
 use owo_mux::raster::SceneRasterTarget;
 use owo_mux::runtime_bridge::{run_owod_mux_loop, MuxRuntime};
 use owo_mux::shell::{BoringShell, PtyShellAction};
-use owo_mux::DisplayMode;
 use owod::hub::{HubConfig, HubServer, MicrokernelHub};
 use serde_json::{json, Map, Value};
 
@@ -99,8 +98,12 @@ fn shell_reconnect_selects_and_avatar_selects_inactive_before_buddy_picker() -> 
     let clock = ManualClock::new(10_000);
     let mut shell = BoringShell::with_v16_demo_workspace();
     common::load_shipped_packs_into_shell(&mut shell);
-    shell.set_buddy_installed(true);
-    let _ = shell.set_display_mode(DisplayMode::Fun);
+    let _ = owo_mux::pack_loader::load_biome_pack_dir(
+        &std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../spec/packs/biomes/ancient-temple"),
+        shell.palette_registry_mut(),
+    );
+    let _ = shell.select_biome("ancient-temple");
 
     assert_eq!(shell.left_rail().active_session_id(), "mux-dev");
 
@@ -170,7 +173,6 @@ fn session_select_survives_600ms_stall_coalesces_rapid_clicks_and_drains_frame_b
         UptimeClock::new(),
         SceneRasterTarget::new()?,
         MockAudioBackend::new(),
-        false,
         Some(root.clone()),
     )?
     .with_owo_home(root.clone());
@@ -307,8 +309,12 @@ fn session_select_survives_600ms_stall_coalesces_rapid_clicks_and_drains_frame_b
         {
             let mut guard = shared.lock().map_err(|_| "rt lock")?;
             common::load_shipped_packs_into_shell(guard.shell_mut());
-            guard.set_buddy_installed(true);
-            let _ = guard.shell_mut().set_display_mode(DisplayMode::Fun);
+            let _ = owo_mux::pack_loader::load_biome_pack_dir(
+                &std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("../../spec/packs/biomes/ancient-temple"),
+                guard.shell_mut().palette_registry_mut(),
+            );
+            let _ = guard.shell_mut().select_biome("ancient-temple");
             let _ = guard.build_scene(1440, 900, 1.0)?;
             guard.inject_window_input(
                 &batch(vec![click_target("session_avatar_s3")]),
@@ -384,7 +390,6 @@ fn host_wake_skips_visible_bridge_poll_and_resumes_when_occluded() -> TestResult
         UptimeClock::new(),
         SceneRasterTarget::new()?,
         MockAudioBackend::new(),
-        false,
         Some(root.clone()),
     )?
     .with_owo_home(root.clone());
@@ -478,7 +483,6 @@ fn sync_live_session_statuses_throttles_bursts_and_bypasses_on_bell_osc_and_swit
         clock.clone(),
         SceneRasterTarget::new()?,
         MockAudioBackend::new(),
-        false,
         None,
     )?;
 

@@ -128,16 +128,18 @@ fn ticket_308_mux_starts_offline_and_recovers_after_owod_restart_within_10s() ->
     fs::create_dir_all(&ptyd_dir)?;
     let sock_path = tmp.join("owod.sock");
 
-    let rt = Arc::new(Mutex::new(
-        MuxRuntime::new_live(
-            UptimeClock::new(),
-            SceneRasterTarget::new()?,
-            MockAudioBackend::new(),
-            false,
-            Some(tmp.clone()),
-        )?
-        .with_owo_home(tmp.clone()),
-    ));
+    let mut rt_val = MuxRuntime::new_live(
+        UptimeClock::new(),
+        SceneRasterTarget::new()?,
+        MockAudioBackend::new(),
+        Some(tmp.clone()),
+    )?
+    .with_owo_home(tmp.clone());
+    let _ = owo_mux::pack_loader::load_biome_pack_dir(
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../spec/packs/biomes/ancient-temple"),
+        rt_val.shell_mut().palette_registry_mut(),
+    )?;
+    let rt = Arc::new(Mutex::new(rt_val));
     let mux_stop = Arc::new(AtomicBool::new(false));
     let mux_thread = {
         let sock = sock_path.clone();
@@ -367,7 +369,7 @@ fn ticket_318_buddy_shm_attaches_in_fun_respects_buddy_enabled_and_surfaces_forc
         Map::from_iter([(
             "entries".into(),
             json!([
-                { "key": "display.mode", "value": "fun" },
+                { "key": "display.biome", "value": "ancient-temple" },
                 { "key": "buddy.enabled", "value": true }
             ]),
         )]),
@@ -387,16 +389,18 @@ fn ticket_318_buddy_shm_attaches_in_fun_respects_buddy_enabled_and_surfaces_forc
     };
     wait_for_service(&mut admin, "buddy", Duration::from_secs(4))?;
 
-    let rt = Arc::new(Mutex::new(
-        MuxRuntime::new_live(
-            UptimeClock::new(),
-            SceneRasterTarget::new()?,
-            MockAudioBackend::new(),
-            true,
-            Some(tmp.clone()),
-        )?
-        .with_owo_home(tmp.clone()),
-    ));
+    let mut rt_val = MuxRuntime::new_live(
+        UptimeClock::new(),
+        SceneRasterTarget::new()?,
+        MockAudioBackend::new(),
+        Some(tmp.clone()),
+    )?
+    .with_owo_home(tmp.clone());
+    let _ = owo_mux::pack_loader::load_biome_pack_dir(
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../spec/packs/biomes/ancient-temple"),
+        rt_val.shell_mut().palette_registry_mut(),
+    )?;
+    let rt = Arc::new(Mutex::new(rt_val));
     let mux_thread = {
         let sock = sock_path.clone();
         let rt_c = Arc::clone(&rt);
@@ -466,21 +470,23 @@ fn ticket_318_buddy_shm_attaches_in_fun_respects_buddy_enabled_and_surfaces_forc
         Map::from_iter([(
             "entries".into(),
             json!([
-                { "key": "display.mode", "value": "fun" },
+                { "key": "display.biome", "value": "ancient-temple" },
                 { "key": "buddy.enabled", "value": true }
             ]),
         )]),
     )?;
-    let fail_rt = Arc::new(Mutex::new(
-        MuxRuntime::new_live(
-            UptimeClock::new(),
-            SceneRasterTarget::new()?,
-            MockAudioBackend::new(),
-            true,
-            Some(tmp.clone()),
-        )?
-        .with_owo_home(tmp.clone()),
-    ));
+    let mut fail_rt_val = MuxRuntime::new_live(
+        UptimeClock::new(),
+        SceneRasterTarget::new()?,
+        MockAudioBackend::new(),
+        Some(tmp.clone()),
+    )?
+    .with_owo_home(tmp.clone());
+    let _ = owo_mux::pack_loader::load_biome_pack_dir(
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../spec/packs/biomes/ancient-temple"),
+        fail_rt_val.shell_mut().palette_registry_mut(),
+    )?;
+    let fail_rt = Arc::new(Mutex::new(fail_rt_val));
     let fail_stop = Arc::new(AtomicBool::new(false));
     let fail_mux = {
         let sock = fail_sock.clone();
@@ -752,16 +758,18 @@ fn ticket_318_stream_close_frees_owod_quota_beyond_32_streams_and_session_list_e
     }
     assert!(ptyd_ready.load(Ordering::Acquire));
 
-    let rt = Arc::new(Mutex::new(
-        MuxRuntime::new_live(
-            UptimeClock::new(),
-            SceneRasterTarget::new()?,
-            MockAudioBackend::new(),
-            false,
-            Some(tmp.clone()),
-        )?
-        .with_owo_home(tmp.clone()),
-    ));
+    let mut rt_val = MuxRuntime::new_live(
+        UptimeClock::new(),
+        SceneRasterTarget::new()?,
+        MockAudioBackend::new(),
+        Some(tmp.clone()),
+    )?
+    .with_owo_home(tmp.clone());
+    let _ = owo_mux::pack_loader::load_biome_pack_dir(
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../spec/packs/biomes/ancient-temple"),
+        rt_val.shell_mut().palette_registry_mut(),
+    )?;
+    let rt = Arc::new(Mutex::new(rt_val));
     let mux_stop = Arc::new(AtomicBool::new(false));
     let mux_thread = {
         let sock = sock_path.clone();
@@ -882,16 +890,18 @@ fn ticket_370_cold_boot_detached_local_1_recovers_and_close_all_stays_zero() -> 
         "seeded detached local-1 must report 0 live sessions before Mux boots"
     );
 
-    let rt = Arc::new(Mutex::new(
-        MuxRuntime::new_live(
-            UptimeClock::new(),
-            SceneRasterTarget::new()?,
-            MockAudioBackend::new(),
-            false,
-            Some(tmp.clone()),
-        )?
-        .with_owo_home(tmp.clone()),
-    ));
+    let mut rt_val = MuxRuntime::new_live(
+        UptimeClock::new(),
+        SceneRasterTarget::new()?,
+        MockAudioBackend::new(),
+        Some(tmp.clone()),
+    )?
+    .with_owo_home(tmp.clone());
+    let _ = owo_mux::pack_loader::load_biome_pack_dir(
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../spec/packs/biomes/ancient-temple"),
+        rt_val.shell_mut().palette_registry_mut(),
+    )?;
+    let rt = Arc::new(Mutex::new(rt_val));
     let stop = Arc::new(AtomicBool::new(false));
     let mux_loop = {
         let sock = sock_path.clone();
@@ -1205,7 +1215,6 @@ fn ticket_370_cleared_active_session_bootstraps_and_conflict_retries_without_id(
         UptimeClock::new(),
         SceneRasterTarget::new()?,
         MockAudioBackend::new(),
-        false,
         Some(tmp.clone()),
     )?
     .with_owo_home(tmp.clone());
@@ -1326,7 +1335,6 @@ fn ticket_370_empty_terminal_placeholder_reflects_hub_ptyd_and_error_status() ->
         UptimeClock::new(),
         SceneRasterTarget::new()?,
         MockAudioBackend::new(),
-        false,
         Some(tmp.clone()),
     )?
     .with_owo_home(tmp.clone());

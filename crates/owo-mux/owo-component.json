@@ -31,20 +31,20 @@
     "x-owo-scope": "global",
     "x-owo-widget": "select",
     "properties": {
-      "display.mode": {
-        "type": "string",
-        "x-owo-scope": "global",
-        "x-owo-widget": "select"
-      },
       "display.biome": {
         "type": "string",
         "x-owo-scope": "global",
         "x-owo-widget": "select"
       },
-      "display.theme": {
-        "type": "string",
+      "buddy.enabled": {
+        "type": "boolean",
         "x-owo-scope": "global",
-        "x-owo-widget": "select"
+        "x-owo-widget": "toggle"
+      },
+      "display.audio": {
+        "type": "boolean",
+        "x-owo-scope": "global",
+        "x-owo-widget": "toggle"
       },
       "display.reduce_motion": {
         "type": "boolean",

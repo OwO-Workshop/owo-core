@@ -176,7 +176,6 @@ fn exercise(entry: Entry, root: &Path, scenario: Scenario) -> Result<Value> {
             UptimeClock::new(),
             MetalOffscreenTarget::new()?,
             MockAudioBackend::new(),
-            false,
             Some(cwd.to_owned()),
         )?
         .with_owo_home(root.to_owned()),
@@ -516,7 +515,6 @@ fn exercise_agent(entry: Entry, root: &Path) -> Result<Value> {
             UptimeClock::new(),
             MetalOffscreenTarget::new()?,
             MockAudioBackend::new(),
-            false,
             Some(root.to_owned()),
         )?
         .with_owo_home(root.to_owned()),

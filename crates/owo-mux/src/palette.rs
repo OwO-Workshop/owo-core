@@ -1,35 +1,23 @@
-//! Variant `#16` Boring (`clean-studio`) and Fun (`pixel-biome`) color palette registry
-//! (`OwO-Workshop/owo-core-v2#10`, `CHARTER.md` §5).
+//! Variant `#16` unified biome palette registry (`CHARTER.md` §5).
 //!
-//! Base `owo-mux` ships 100% Boring with `0` Fun sprites, biomes, or audio files loaded.
-//! Fun biome entries here carry pure color tokens only; animated sprites and chrome live
-//! strictly behind [`crate::render_target::MuxSlotBridge`] (Wave 5 `#11`).
+//! Ships the 4 built-in minimal clean-studio packs (`slate-dark` default, `graphite`,
+//! `paper-light`, `nord-clean`) with `chrome_style = ChromeStyle::Minimal` and
+//! `show_habitat = false`. Pixel biome packs (and custom minimal packs) are loaded at
+//! runtime from `$OWO_HOME/packs/` via [`crate::pack_loader`].
 
-use std::error::Error;
 use std::collections::HashSet;
+use std::error::Error;
 use std::fmt;
 use std::sync::{Mutex, OnceLock};
 
-use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::headless::{DEFAULT_BORING_SKIN, DEFAULT_FUN_SKIN};
 use crate::render_target::ColorRgba;
-use crate::{resolve_display_mode, DisplayMode};
+use crate::ChromeStyle;
 
-/// Default Boring corporate color palette matching Variant `#16` (`clean-studio`).
-pub const DEFAULT_BORING_PALETTE: &str = "slate-dark";
-
-/// Default Fun biome color palette slug (pure color tokens; zero Fun assets loaded in base).
-pub const DEFAULT_FUN_BIOME: &str = "ancient-temple";
-
-/// Whether a palette entry targets Boring (`clean-studio`) or Fun (`pixel-biome`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PaletteKind {
-    Boring,
-    Fun,
-}
+/// Default unified biome ID matching Variant `#16` (`clean-studio` / `slate-dark`).
+pub const DEFAULT_BIOME: &str = "slate-dark";
 
 /// Exact Variant `#16` CSS token set (`prototype-16.html`).
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -58,31 +46,41 @@ pub struct PaletteTokens {
     pub shadow_alpha: u8,
 }
 
-/// Metadata + color tokens for a single registered palette or biome.
+/// Metadata + color tokens for a single registered biome (minimal or pixel).
 #[derive(Debug, Clone, PartialEq)]
 pub struct PaletteDescriptor {
     pub id: String,
     pub short_label: String,
     pub label: String,
     pub tag: String,
-    pub kind: PaletteKind,
+    pub chrome_style: ChromeStyle,
+    pub show_habitat: bool,
     pub tokens: PaletteTokens,
 }
 
 /// Resolved active theme passed into pure shell scene builders.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ResolvedTheme {
-    pub mode: DisplayMode,
+    pub chrome_style: ChromeStyle,
+    pub show_habitat: bool,
     pub skin: String,
     pub palette_id: String,
     pub short_label: String,
     pub label: String,
     pub tokens: PaletteTokens,
-    /// Number of Fun sprite/biome/audio assets loaded by base `owo-mux` (always `0` in Boring).
+    /// Number of embedded Fun sprite/biome/audio assets compiled into base `owo-mux` (always `0`).
     pub fun_assets_loaded: usize,
 }
 
-/// Errors returned when parsing custom Boring palette JSON files.
+impl ResolvedTheme {
+    /// Returns `true` when this biome uses pixel chrome (`ChromeStyle::Pixel`).
+    #[must_use]
+    pub const fn is_pixel(&self) -> bool {
+        matches!(self.chrome_style, ChromeStyle::Pixel)
+    }
+}
+
+/// Errors returned when parsing custom minimal palette JSON files.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PaletteError {
     InvalidHex(String),
@@ -138,7 +136,7 @@ const fn rgba(r: u8, g: u8, b: u8, a: u8) -> ColorRgba {
     ColorRgba::rgba(r, g, b, a)
 }
 
-/// Built-in 4 Variant `#16` corporate Boring palettes + 10 Fun biome color token palettes.
+/// Unified biome registry holding the 4 built-in minimal packs plus any runtime-loaded packs.
 #[derive(Debug, Clone)]
 pub struct PaletteRegistry {
     entries: Vec<PaletteDescriptor>,
@@ -151,19 +149,19 @@ impl Default for PaletteRegistry {
 }
 
 impl PaletteRegistry {
-    /// Constructs the Variant `#16` palette registry:
-    /// - Always includes the 4 corporate Boring palettes (`clean-studio`).
-    /// - Ships ZERO hardcoded Fun biomes; Fun biome packs are loaded at runtime from `$OWO_HOME/packs/`.
+    /// Constructs the Variant `#16` biome registry:
+    /// - Always includes the 4 minimal packs (`slate-dark`, `graphite`, `paper-light`, `nord-clean`).
+    /// - Ships ZERO hardcoded pixel biomes; runtime biome packs are loaded from `$OWO_HOME/packs/`.
     #[must_use]
     pub fn new() -> Self {
         let entries = vec![
-            // ---- 4 Corporate Boring Palettes (clean-studio) ----
             PaletteDescriptor {
                 id: "slate-dark".into(),
                 short_label: "Slate Dark".into(),
                 label: "Slate Dark".into(),
                 tag: "DEFAULT DARK".into(),
-                kind: PaletteKind::Boring,
+                chrome_style: ChromeStyle::Minimal,
+                show_habitat: false,
                 tokens: default_slate_tokens(),
             },
             PaletteDescriptor {
@@ -171,7 +169,8 @@ impl PaletteRegistry {
                 short_label: "Graphite".into(),
                 label: "Graphite".into(),
                 tag: "NEUTRAL MONO".into(),
-                kind: PaletteKind::Boring,
+                chrome_style: ChromeStyle::Minimal,
+                show_habitat: false,
                 tokens: PaletteTokens {
                     bg: rgb(0x14, 0x14, 0x16),
                     panel: rgb(0x1c, 0x1c, 0x20),
@@ -202,7 +201,8 @@ impl PaletteRegistry {
                 short_label: "Paper Light".into(),
                 label: "Paper Light".into(),
                 tag: "HIGH-CONTRAST".into(),
-                kind: PaletteKind::Boring,
+                chrome_style: ChromeStyle::Minimal,
+                show_habitat: false,
                 tokens: PaletteTokens {
                     bg: rgb(0xf3, 0xf4, 0xf6),
                     panel: rgb(0xff, 0xff, 0xff),
@@ -233,7 +233,8 @@ impl PaletteRegistry {
                 short_label: "Nord Clean".into(),
                 label: "Nord Clean".into(),
                 tag: "ARCTIC SLATE".into(),
-                kind: PaletteKind::Boring,
+                chrome_style: ChromeStyle::Minimal,
+                show_habitat: false,
                 tokens: PaletteTokens {
                     bg: rgb(0x24, 0x29, 0x33),
                     panel: rgb(0x2e, 0x34, 0x40),
@@ -263,115 +264,87 @@ impl PaletteRegistry {
         Self { entries }
     }
 
+    /// Returns all registered biomes in unified picker order: built-in minimal packs first,
+    /// followed by custom minimal packs and sorted pixel biomes.
     #[must_use]
-    pub fn boring_palettes(&self) -> Vec<&PaletteDescriptor> {
-        self.entries
-            .iter()
-            .filter(|e| e.kind == PaletteKind::Boring)
-            .collect()
-    }
-
-    #[must_use]
-    pub fn fun_biomes(&self) -> Vec<&PaletteDescriptor> {
-        let mut biomes: Vec<&PaletteDescriptor> = self
+    pub fn all_biomes(&self) -> Vec<&PaletteDescriptor> {
+        let mut minimal: Vec<&PaletteDescriptor> = self
             .entries
             .iter()
-            .filter(|e| e.kind == PaletteKind::Fun)
+            .filter(|e| e.chrome_style == ChromeStyle::Minimal)
             .collect();
-        biomes.sort_by(|a, b| a.id.cmp(&b.id));
-        biomes
+        let mut pixel: Vec<&PaletteDescriptor> = self
+            .entries
+            .iter()
+            .filter(|e| e.chrome_style == ChromeStyle::Pixel)
+            .collect();
+        pixel.sort_by(|a, b| a.id.cmp(&b.id));
+        minimal.extend(pixel);
+        minimal
     }
 
     #[must_use]
-    pub fn get(&self, kind: PaletteKind, id: &str) -> Option<&PaletteDescriptor> {
-        self.entries.iter().find(|e| e.kind == kind && e.id == id)
+    pub fn get(&self, id: &str) -> Option<&PaletteDescriptor> {
+        self.entries.iter().find(|e| e.id == id)
     }
 
-    /// Base `owo-mux` never loads Fun sprites, biome sheets, or audio files on disk.
-    #[must_use]
-    pub const fn loaded_fun_asset_count(&self, _mode: DisplayMode) -> usize {
-        0
-    }
-
-    /// Resolves the active theme respecting the `owo-buddy` gate (`resolve_display_mode`).
+    /// Resolves `biome_id` from the unified registry.
     ///
-    /// When `requested_mode` is [`DisplayMode::Fun`] and `fun_biome_id` is missing or not loaded
-    /// from a valid runtime pack, logs an error once per missing ID and fails closed to
-    /// [`DisplayMode::Boring`] (`clean-studio`).
+    /// When `biome_id` is missing or not loaded from a valid runtime pack, logs an error once
+    /// per missing ID and fails closed to [`DEFAULT_BIOME`] (`slate-dark`, `ChromeStyle::Minimal`,
+    /// `show_habitat = false`).
     #[must_use]
-    pub fn resolve(
-        &self,
-        requested_mode: DisplayMode,
-        boring_palette_id: &str,
-        fun_biome_id: &str,
-        buddy_installed: bool,
-    ) -> ResolvedTheme {
-        let initial_mode = resolve_display_mode(requested_mode, buddy_installed);
-        let (effective, skin, desc) = match initial_mode {
-            DisplayMode::Boring => {
-                let d = self
-                    .get(PaletteKind::Boring, boring_palette_id)
-                    .or_else(|| self.get(PaletteKind::Boring, DEFAULT_BORING_PALETTE))
-                    .or_else(|| self.entries.first());
-                (DisplayMode::Boring, DEFAULT_BORING_SKIN, d)
+    pub fn resolve(&self, biome_id: &str) -> ResolvedTheme {
+        let desc = if let Some(found) = self.get(biome_id) {
+            Some(found)
+        } else {
+            if !biome_id.is_empty() && biome_id != DEFAULT_BIOME {
+                log_missing_biome_once(biome_id);
             }
-            DisplayMode::Fun => {
-                if let Some(d) = self.get(PaletteKind::Fun, fun_biome_id) {
-                    (DisplayMode::Fun, DEFAULT_FUN_SKIN, Some(d))
-                } else {
-                    log_missing_biome_once(fun_biome_id);
-                    let d = self
-                        .get(PaletteKind::Boring, boring_palette_id)
-                        .or_else(|| self.get(PaletteKind::Boring, DEFAULT_BORING_PALETTE))
-                        .or_else(|| self.entries.first());
-                    (DisplayMode::Boring, DEFAULT_BORING_SKIN, d)
-                }
-            }
+            self.get(DEFAULT_BIOME).or_else(|| self.entries.first())
         };
-        let (palette_id, short_label, label, tokens) = match desc {
+        let (chrome_style, show_habitat, palette_id, short_label, label, tokens) = match desc {
             Some(d) => (
+                d.chrome_style,
+                d.show_habitat,
                 d.id.clone(),
                 d.short_label.clone(),
                 d.label.clone(),
                 d.tokens,
             ),
             None => (
-                DEFAULT_BORING_PALETTE.to_owned(),
+                ChromeStyle::Minimal,
+                false,
+                DEFAULT_BIOME.to_owned(),
                 "Slate Dark".to_owned(),
                 "Slate Dark".to_owned(),
                 default_slate_tokens(),
             ),
         };
+        let skin = match chrome_style {
+            ChromeStyle::Minimal => DEFAULT_BORING_SKIN,
+            ChromeStyle::Pixel => DEFAULT_FUN_SKIN,
+        };
         ResolvedTheme {
-            mode: effective,
+            chrome_style,
+            show_habitat,
             skin: skin.to_owned(),
             palette_id,
             short_label,
             label,
             tokens,
-            fun_assets_loaded: self.loaded_fun_asset_count(effective),
+            fun_assets_loaded: 0,
         }
     }
 
-    /// Steps cyclically through Boring palettes (`delta = -1` prev, `+1` next).
+    /// Steps cyclically through all registered biomes (`delta = -1` prev, `+1` next).
     #[must_use]
-    pub fn step_boring_palette(&self, current: &str, delta: isize) -> String {
-        step_in_slice(
-            &self.boring_palettes(),
-            current,
-            delta,
-            DEFAULT_BORING_PALETTE,
-        )
+    pub fn step_biome(&self, current: &str, delta: isize) -> String {
+        step_in_slice(&self.all_biomes(), current, delta, DEFAULT_BIOME)
     }
 
-    /// Steps cyclically through Fun biome token maps (`delta = -1` prev, `+1` next).
-    #[must_use]
-    pub fn step_fun_biome(&self, current: &str, delta: isize) -> String {
-        step_in_slice(&self.fun_biomes(), current, delta, DEFAULT_FUN_BIOME)
-    }
-
-    /// Registers a static custom Boring palette from `~/.owo/global/palettes/*.json`
-    /// without touching `owod` or loading any Fun assets.
+    /// Registers a static custom minimal palette from `~/.owo/global/palettes/*.json`
+    /// without touching `owod` or loading any pixel assets.
     pub fn register_custom_boring_json(&mut self, raw_json: &str) -> Result<String, PaletteError> {
         let val: Value =
             serde_json::from_str(raw_json).map_err(|e| PaletteError::InvalidJson(e.to_string()))?;
@@ -395,7 +368,7 @@ impl PaletteRegistry {
         let tag = obj
             .get("tag")
             .and_then(Value::as_str)
-            .unwrap_or("CUSTOM BORING")
+            .unwrap_or("CUSTOM MINIMAL")
             .to_owned();
         let tokens_obj = obj.get("tokens").and_then(Value::as_object).unwrap_or(obj);
 
@@ -455,21 +428,17 @@ impl PaletteRegistry {
             short_label: label.clone(),
             label,
             tag,
-            kind: PaletteKind::Boring,
+            chrome_style: ChromeStyle::Minimal,
+            show_habitat: false,
             tokens,
         };
         self.register_descriptor(descriptor);
         Ok(id)
     }
 
-    /// Registers or replaces an open-slug Boring palette or Fun biome color token descriptor
-    /// (enables Wave 5 `#11` custom biome packs without editing `palette.rs`).
+    /// Registers or replaces an open-slug biome descriptor in the unified registry.
     pub fn register_descriptor(&mut self, descriptor: PaletteDescriptor) {
-        if let Some(existing) = self
-            .entries
-            .iter_mut()
-            .find(|e| e.kind == descriptor.kind && e.id == descriptor.id)
-        {
+        if let Some(existing) = self.entries.iter_mut().find(|e| e.id == descriptor.id) {
             *existing = descriptor;
         } else {
             self.entries.push(descriptor);
@@ -498,13 +467,13 @@ fn log_missing_biome_once(biome_id: &str) {
     if let Ok(mut guard) = set.lock() {
         if guard.insert(biome_id.to_owned()) {
             eprintln!(
-                "owo-mux: biome pack '{biome_id}' is missing or invalid; falling back to Boring mode"
+                "owo-mux: biome pack '{biome_id}' is missing or invalid; falling back to '{DEFAULT_BIOME}'"
             );
         }
     }
 }
 
-/// Default `slate-dark` corporate Boring token set.
+/// Default `slate-dark` minimal clean-studio token set.
 #[must_use]
 pub const fn default_slate_tokens() -> PaletteTokens {
     PaletteTokens {

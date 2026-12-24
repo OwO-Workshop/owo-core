@@ -99,7 +99,6 @@ fn setup_runtime(
         UptimeClock::new(),
         SceneRasterTarget::new()?,
         MockAudioBackend::new(),
-        false,
         Some(root.to_owned()),
     )?
     .with_owo_home(root.to_owned());

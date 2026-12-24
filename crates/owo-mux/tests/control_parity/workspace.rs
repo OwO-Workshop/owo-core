@@ -52,7 +52,6 @@ echo '{"issues":[{"number":7,"title":"Offline demo","state":"OPEN"}],"profiles":
             UptimeClock::new(),
             MetalOffscreenTarget::new()?,
             MockAudioBackend::new(),
-            false,
             Some(root.to_owned()),
         )?
         .with_owo_home(root.to_owned()),
@@ -272,7 +271,6 @@ echo '{"issues":[{"number":483,"title":"Open quota parity","state":"OPEN"}],"pro
             UptimeClock::new(),
             MetalOffscreenTarget::new()?,
             MockAudioBackend::new(),
-            false,
             Some(root.to_owned()),
         )?
         .with_owo_home(root.to_owned()),
@@ -499,7 +497,6 @@ pub(super) fn git_workspace_auto_primes_once_and_wakes_host() -> Result {
         UptimeClock::new(),
         MetalOffscreenTarget::new()?,
         MockAudioBackend::new(),
-        false,
         Some(repo),
     )?
     .with_owo_home(root.clone());

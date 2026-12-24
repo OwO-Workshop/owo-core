@@ -572,7 +572,6 @@ fn caffeine_trace(entry: Entry, root: &Path) -> Result<Value> {
         ManualClock::new(1_000),
         MetalOffscreenTarget::new()?,
         MockAudioBackend::new(),
-        false,
         Some(root.to_owned()),
     )?;
     assert_eq!(app.status()["caffeine"]["active"], false);

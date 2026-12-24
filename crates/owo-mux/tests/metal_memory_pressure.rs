@@ -22,7 +22,7 @@ use owo_mux::render_target::{
 };
 use owo_mux::runtime_bridge::WiredHabitatSlotBridge;
 use owo_mux::slot_canvas::SlotCanvas;
-use owo_mux::{DisplayMode, render_target::MuxSlotBridge};
+use owo_mux::{render_target::MuxSlotBridge, ChromeStyle};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -43,7 +43,7 @@ fn make_checker_rgba(w: u32, h: u32, seed: u8) -> Vec<u8> {
 
 fn build_rich_recovery_scene() -> RenderScene {
     let bg = ColorRgba::rgb(16, 18, 26);
-    let mut scene = RenderScene::new(512, 320, 2.0, bg, "clean-studio", DisplayMode::Fun);
+    let mut scene = RenderScene::new(512, 320, 2.0, bg, "clean-studio", ChromeStyle::Pixel);
 
     scene.push_glow(SceneGlow::new(
         "ambient_glow",
@@ -238,7 +238,7 @@ fn budgets_drawable_count_and_shared_single_renderer_meet_charter_ceiling() -> T
             1.0,
             ColorRgba::rgb(0, 0, 0),
             "clean-studio",
-            DisplayMode::Boring,
+            ChromeStyle::Minimal,
         );
         large_scene.push_sprite(
             SceneSprite::new(
@@ -539,7 +539,7 @@ fn slot_canvas_and_habitat_bridge_purge_atlas_under_memory_pressure() -> TestRes
     assert!(freed > 0, "purge_atlas must free loaded habitat atlas bytes");
     assert_eq!(bridge.atlas_used_bytes(), 0);
 
-    let recovered = bridge.sync_frame(1_000, DisplayMode::Fun)?;
+    let recovered = bridge.sync_frame(1_000, true)?;
     assert!(
         bridge.atlas_used_bytes() > 0,
         "Fun-mode sync_frame must lazily reload purged habitat atlas"

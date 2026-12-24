@@ -18,7 +18,7 @@ use crate::px_icon::{
 use crate::render_target::{
     ColorRgba, Rect, RenderScene, SceneGlow, SceneSprite, MAX_FRAMEBUFFER_BYTES, MAX_TEXTURE_DIM,
 };
-use crate::DisplayMode;
+use crate::ChromeStyle;
 
 /// Hard 30-day memory ceiling for `OwO Mux` CPU sprite/atlas cache (`16 MiB`; combined with
 /// `32 MiB` GPU atlases and `12 MiB` decoded Buddy frames stays `<= 60 MiB < 64 MiB`,
@@ -1693,7 +1693,7 @@ impl BuddyCatalog {
             None => (buddy_id, None),
         };
         if let Some((fw, fh, rgba)) = frame {
-            if scene.display_mode == DisplayMode::Fun {
+            if scene.chrome_style == ChromeStyle::Pixel {
                 let rim = biome_rim_glow_color(style.biome_id);
                 let rim_radius = (rect.width * 0.62).clamp(14.0, 28.0);
                 scene.push_glow(SceneGlow::new(

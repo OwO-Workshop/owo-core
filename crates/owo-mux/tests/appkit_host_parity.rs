@@ -344,7 +344,6 @@ fn kitty_repeat_event_kind_forwards_colon_two_on_auto_repeat() -> TestResult {
         clock,
         SceneRasterTarget::new()?,
         MockAudioBackend::default(),
-        false,
     )?;
     let (mut pty_peer, mux_side) = UnixStream::pair()?;
     pty_peer.set_nonblocking(true)?;
@@ -453,7 +452,6 @@ fn double_and_triple_click_select_word_and_line_and_unfocused_hover_scroll_works
         clock,
         SceneRasterTarget::new()?,
         MockAudioBackend::default(),
-        false,
     )?;
     rt.shell_mut()
         .terminal_mut()
@@ -680,7 +678,6 @@ fn run_option_as_alt_parity_trace(
         clock,
         SceneRasterTarget::new()?,
         MockAudioBackend::default(),
-        false,
     )?;
     let host_wakes = Arc::new(AtomicUsize::new(0));
     let wakes_cb = Arc::clone(&host_wakes);

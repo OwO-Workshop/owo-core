@@ -25,7 +25,7 @@ use owo_mux::audio_queue::MockAudioBackend;
 use owo_mux::render_target::{MetalOffscreenTarget, DEFAULT_CAPTURE_HEIGHT, DEFAULT_CAPTURE_WIDTH};
 use owo_mux::runtime_bridge::MuxRuntime;
 use owo_mux::slot_canvas::{CanvasQuadSpec, ShmSlotFrame};
-use owo_mux::DisplayMode;
+use owo_mux::ChromeStyle;
 use owo_packs::png_crc32;
 use owod::config_store::{ConfigStore, ConfigWriteRequest};
 use owod::db_migrations::wal_checkpoint_truncate;
@@ -239,9 +239,12 @@ fn soak_1000_cycles_mode_flip_pack_rev_shm_wal_and_rss_fd_bounds() -> TestResult
         ArcClock(Arc::clone(&clock)),
         target,
         MockAudioBackend::new(),
-        true,
     )?
     .with_owo_home(captures_dir);
+    let _ = owo_mux::pack_loader::load_biome_pack_dir(
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../spec/packs/biomes/deep-ocean"),
+        mux_rt.shell_mut().palette_registry_mut(),
+    )?;
 
     let (shm_writer, shm_fd) = ShmRegion::create_unlinked(&shm_dir, 32 * 1024)?;
     mux_rt.attach_shm_fd(&shm_fd)?;
@@ -270,32 +273,31 @@ fn soak_1000_cycles_mode_flip_pack_rev_shm_wal_and_rss_fd_bounds() -> TestResult
 
     for cycle in 1..=SOAK_CYCLES {
         clock.advance(33);
-        let fun_cycle = cycle % 2 == 1;
-        let mode_str = if fun_cycle { "fun" } else { "boring" };
+        let pixel_cycle = cycle % 2 == 1;
+        let biome_str = if pixel_cycle { "deep-ocean" } else { "slate-dark" };
 
         let _ = mux_rt.apply_config_map(
             json!({
-                "display.mode": mode_str,
-                "display.biome": if fun_cycle { "coral-reef" } else { "slate-dark" },
-                "display.audio": fun_cycle
+                "display.biome": biome_str,
+                "display.audio": pixel_cycle
             })
             .as_object()
             .ok_or("config object")?,
         )?;
         let _ = buddy_svc.apply_config_map(
             json!({
-                "display.biome": if fun_cycle { "coral-reef" } else { "slate-dark" },
-                "display.audio": fun_cycle
+                "display.biome": biome_str,
+                "display.audio": pixel_cycle
             })
             .as_object()
             .ok_or("buddy config object")?,
         )?;
 
-        if !fun_cycle {
-            assert_eq!(mux_rt.display_mode(), DisplayMode::Boring);
+        if !pixel_cycle {
+            assert_eq!(mux_rt.chrome_style(), ChromeStyle::Minimal);
             assert!(mux_rt.is_audio_disposed());
         } else {
-            assert_eq!(mux_rt.display_mode(), DisplayMode::Fun);
+            assert_eq!(mux_rt.chrome_style(), ChromeStyle::Pixel);
         }
 
         // Write alternating binary `OWOS` ShmSlotFrame & MiniGameFrame JSON into ShmRegion.
@@ -344,8 +346,8 @@ fn soak_1000_cycles_mode_flip_pack_rev_shm_wal_and_rss_fd_bounds() -> TestResult
 
             let _ = cfg_store.set_batch(ConfigWriteRequest {
                 entries: vec![ConfigSetEntry {
-                    key: "display.mode".into(),
-                    value: json!(mode_str),
+                    key: "display.biome".into(),
+                    value: json!(biome_str),
                     extra: Map::new(),
                 }],
                 actor_id: "soak".into(),
@@ -706,7 +708,7 @@ fn soak_multiprocess_owod_sigkill_cold_restart_wal_and_socket_recovery() -> Test
     let baseline_rss = current_rss_bytes();
     let baseline_fds = count_open_fds();
 
-    let mut expected_mode: Option<&str> = None;
+    let mut expected_biome: Option<&str> = None;
     let mut last_config_rev = 0u64;
     let mut prev_hub_epoch = 0u64;
 
@@ -757,7 +759,7 @@ fn soak_multiprocess_owod_sigkill_cold_restart_wal_and_socket_recovery() -> Test
             Some(false)
         );
 
-        if let Some(prev_mode) = expected_mode {
+        if let Some(prev_biome) = expected_biome {
             assert!(
                 hello.snapshot.config_rev >= last_config_rev,
                 "config_rev regressed across SIGKILL restart: {} < {last_config_rev}",
@@ -766,22 +768,26 @@ fn soak_multiprocess_owod_sigkill_cold_restart_wal_and_socket_recovery() -> Test
             let cfg_get = rpc_call(
                 &mut cli,
                 "config.get",
-                json_map(json!({ "key": "display.mode" }))?,
+                json_map(json!({ "key": "display.biome" }))?,
             )?;
             assert_eq!(
                 cfg_get.get("value").and_then(serde_json::Value::as_str),
-                Some(prev_mode),
-                "display.mode did not survive SIGKILL + WAL recovery on cycle {cycle}"
+                Some(prev_biome),
+                "display.biome did not survive SIGKILL + WAL recovery on cycle {cycle}"
             );
         }
 
         // Write a new durable config revision & verify live state.publish -> state.get across two peers.
-        let next_mode = if cycle % 2 == 1 { "fun" } else { "boring" };
+        let next_biome = if cycle % 2 == 1 {
+            "ancient-temple"
+        } else {
+            "slate-dark"
+        };
         let set_res = rpc_call(
             &mut cli,
             "config.set",
             json_map(json!({
-                "entries": [{ "key": "display.mode", "value": next_mode }]
+                "entries": [{ "key": "display.biome", "value": next_biome }]
             }))?,
         )?;
         let new_rev = set_res
@@ -793,7 +799,7 @@ fn soak_multiprocess_owod_sigkill_cold_restart_wal_and_socket_recovery() -> Test
             "config_rev must advance monotonically across crash cycles ({new_rev} <= {last_config_rev})"
         );
         last_config_rev = new_rev;
-        expected_mode = Some(next_mode);
+        expected_biome = Some(next_biome);
 
         let (mut prod, _) = connect_with_retry(
             &sock_path,
@@ -877,10 +883,10 @@ fn soak_multiprocess_owod_sigkill_cold_restart_wal_and_socket_recovery() -> Test
         wal_checkpoint_truncate(cfg_store.connection())?,
         "owo.db WAL checkpoint failed after multi-process SIGKILL cycles"
     );
-    let persisted = cfg_store.get("display.mode")?;
+    let persisted = cfg_store.get("display.biome")?;
     assert_eq!(
         persisted.as_ref().and_then(|entry| entry.value.as_str()),
-        expected_mode
+        expected_biome
     );
     drop(cfg_store);
 

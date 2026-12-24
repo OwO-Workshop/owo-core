@@ -28,7 +28,7 @@ use owo_mux::right_panel::{
 };
 use owo_mux::runtime_bridge::MuxRuntime;
 use owo_mux::shell::{BoringShell, ARROW_DOUBLE_TAP_WINDOW_MS};
-use owo_mux::DisplayMode;
+use owo_mux::ChromeStyle;
 use serde_json::Map;
 
 type TestResult = Result<(), Box<dyn Error>>;
@@ -50,7 +50,7 @@ fn sakura_shoji_lattice_steps_by_20px_both_axes() -> TestResult {
         1.0,
         ColorRgba::rgb(0x17, 0x0d, 0x12),
         "pixel-biome",
-        DisplayMode::Fun,
+        ChromeStyle::Pixel,
     );
     append_biome_frame_texture(
         &mut scene,
@@ -127,7 +127,7 @@ fn all_10_biomes_animate_both_habitat_props_and_secondary_frame_ornaments_respec
             1.0,
             ColorRgba::rgb(0, 0, 0),
             "pixel-biome",
-            DisplayMode::Fun,
+            ChromeStyle::Pixel,
         );
         let mut s_rm1 = RenderScene::new(
             300,
@@ -135,7 +135,7 @@ fn all_10_biomes_animate_both_habitat_props_and_secondary_frame_ornaments_respec
             1.0,
             ColorRgba::rgb(0, 0, 0),
             "pixel-biome",
-            DisplayMode::Fun,
+            ChromeStyle::Pixel,
         );
         append_habitat_room_scene(&mut s_rm0, biome_id, rect, 0, true);
         append_habitat_room_scene(&mut s_rm1, biome_id, rect, 1_500, true);
@@ -159,7 +159,7 @@ fn all_10_biomes_animate_both_habitat_props_and_secondary_frame_ornaments_respec
             1.0,
             ColorRgba::rgb(0, 0, 0),
             "pixel-biome",
-            DisplayMode::Fun,
+            ChromeStyle::Pixel,
         );
         let mut anim_b = RenderScene::new(
             1440,
@@ -167,7 +167,7 @@ fn all_10_biomes_animate_both_habitat_props_and_secondary_frame_ornaments_respec
             1.0,
             ColorRgba::rgb(0, 0, 0),
             "pixel-biome",
-            DisplayMode::Fun,
+            ChromeStyle::Pixel,
         );
         append_primary_frame_ornaments(&mut anim_a, biome_id, rects, 0, false);
         append_primary_frame_ornaments(&mut anim_b, biome_id, rects, 1_200, false);
@@ -182,7 +182,7 @@ fn all_10_biomes_animate_both_habitat_props_and_secondary_frame_ornaments_respec
             1.0,
             ColorRgba::rgb(0, 0, 0),
             "pixel-biome",
-            DisplayMode::Fun,
+            ChromeStyle::Pixel,
         );
         let mut rm_b = RenderScene::new(
             1440,
@@ -190,7 +190,7 @@ fn all_10_biomes_animate_both_habitat_props_and_secondary_frame_ornaments_respec
             1.0,
             ColorRgba::rgb(0, 0, 0),
             "pixel-biome",
-            DisplayMode::Fun,
+            ChromeStyle::Pixel,
         );
         append_primary_frame_ornaments(&mut rm_a, biome_id, rects, 0, true);
         append_primary_frame_ornaments(&mut rm_b, biome_id, rects, 1_200, true);
@@ -470,7 +470,7 @@ fn right_panel_tickets_tab_shows_live_updated_timestamp_footer_and_fallback() ->
     );
 
     let reg = PaletteRegistry::new();
-    let theme = reg.resolve(DisplayMode::Boring, "slate-dark", "ancient-temple", false);
+    let theme = reg.resolve("slate-dark");
     let bounds = Rect::new(1120.0, 50.0, 316.0, 820.0);
 
     // 1. Never polled -> clean fallback label visible at bottom of Tickets tab.
@@ -478,7 +478,7 @@ fn right_panel_tickets_tab_shows_live_updated_timestamp_footer_and_fallback() ->
     panel.is_open = true;
     panel.active_tab = RightPanelTab::Tickets;
     let mut scene_empty =
-        RenderScene::new(1440, 900, 1.0, theme.tokens.bg, &theme.skin, theme.mode);
+        RenderScene::new(1440, 900, 1.0, theme.tokens.bg, &theme.skin, theme.chrome_style);
     let mut hits = Vec::new();
     panel.append_right_panel_scene(
         bounds.x,
@@ -502,7 +502,6 @@ fn right_panel_tickets_tab_shows_live_updated_timestamp_footer_and_fallback() ->
         ManualClock::new(1_000),
         MetalOffscreenTarget::new()?,
         MockAudioBackend::default(),
-        false,
     )?;
     rt.shell_mut().right_panel_mut().is_open = true;
     rt.shell_mut().right_panel_mut().active_tab = RightPanelTab::Tickets;
@@ -548,7 +547,7 @@ fn fps_overlay_corner_radius_respects_display_mode() -> TestResult {
         1.0,
         ColorRgba::rgb(0, 0, 0),
         "pixel-biome",
-        DisplayMode::Fun,
+        ChromeStyle::Pixel,
     );
     append_fps_overlay_with_usage(
         &mut fun_scene,
@@ -557,7 +556,7 @@ fn fps_overlay_corner_radius_respects_display_mode() -> TestResult {
         &history,
         None,
         None,
-        DisplayMode::Fun,
+        ChromeStyle::Pixel,
     );
     let fun_card = fun_scene
         .quads
@@ -576,7 +575,7 @@ fn fps_overlay_corner_radius_respects_display_mode() -> TestResult {
         1.0,
         ColorRgba::rgb(0, 0, 0),
         "clean-studio",
-        DisplayMode::Boring,
+        ChromeStyle::Minimal,
     );
     append_fps_overlay_with_usage(
         &mut boring_scene,
@@ -585,7 +584,7 @@ fn fps_overlay_corner_radius_respects_display_mode() -> TestResult {
         &history,
         None,
         None,
-        DisplayMode::Boring,
+        ChromeStyle::Minimal,
     );
     let boring_card = boring_scene
         .quads
@@ -680,7 +679,7 @@ fn modal_background_frames_never_record_click_bounce_and_chord_window_is_unified
     );
 
     // 3. buddy_picker background click (in Fun mode) -> zero click bounce
-    shell.set_display_mode(DisplayMode::Fun);
+    let _ = shell.select_biome("ancient-temple");
     let _ = shell.inject_batch(
         &batch(vec![InjectEvent::KeyTap {
             key: "Escape".into(),

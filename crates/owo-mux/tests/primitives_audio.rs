@@ -25,14 +25,14 @@ use owo_mux::headless::{DEFAULT_BORING_SKIN, LEFT_RAIL_WIDTH, STATUS_STRIP_HEIGH
 use owo_mux::mux_skin::{
     MuxSkin, MuxSkinSpec, SkinError, SkinOrnamentSpec, ORNAMENT_PASSTHROUGH_KIND, ORNAMENT_Z_INDEX,
 };
-use owo_mux::palette::DEFAULT_BORING_PALETTE;
+use owo_mux::palette::DEFAULT_BIOME;
 use owo_mux::render_target::{ColorRgba, MuxSlotBridge, RenderScene, SceneQuad};
 use owo_mux::slot_canvas::{
     AmbientSlotDescriptor, CanvasQuadSpec, ShmSlotFrame, SlotCanvas, SlotCanvasError,
     SlotTransportMode, SpriteDrawCall, MAX_AMBIENT_DESCRIPTOR_BYTES, MAX_SHM_STREAM_HZ,
     MIN_SHM_STREAM_HZ,
 };
-use owo_mux::DisplayMode;
+use owo_mux::ChromeStyle;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -88,42 +88,38 @@ fn make_sheet(
 }
 
 #[test]
-fn mux_skin_applies_tokens_without_mutating_layout_geometry_and_falls_back_to_boring() -> TestResult
+fn mux_skin_applies_tokens_without_mutating_layout_geometry_and_falls_back_to_minimal() -> TestResult
 {
     let reg = common::registry_with_shipped_biomes();
 
-    // When owo-buddy is absent, Fun requests fail closed to clean-studio / Boring.
-    let boring_skin = MuxSkin::from_registry(
-        &reg,
-        DisplayMode::Fun,
-        DEFAULT_BORING_PALETTE,
-        "ancient-temple",
-        false,
-    );
-    assert_eq!(boring_skin.mode(), DisplayMode::Boring);
-    assert_eq!(boring_skin.active_id(), DEFAULT_BORING_SKIN);
-    assert!(boring_skin.ornaments().is_empty());
+    // Unknown biome falls back cleanly to clean-studio / Minimal.
+    let minimal_skin = MuxSkin::from_registry(&reg, "nonexistent-biome");
+    assert_eq!(minimal_skin.chrome_style(), ChromeStyle::Minimal);
+    assert_eq!(minimal_skin.active_id(), DEFAULT_BORING_SKIN);
+    assert!(minimal_skin.ornaments().is_empty());
+    let default_skin = MuxSkin::from_registry(&reg, DEFAULT_BIOME);
+    assert_eq!(default_skin.chrome_style(), ChromeStyle::Minimal);
 
-    // Valid Fun skin with z-index 25 pointer_events=false ornament.
-    let fun_json = r##"{
+    // Valid Pixel skin with z-index 25 pointer_events=false ornament.
+    let pixel_json = r##"{
         "id": "pixel-temple-custom",
         "label": "Pixel Temple",
-        "mode": "fun",
+        "chrome_style": "pixel",
         "palette_id": "ancient-temple",
         "chrome": { "border_px": 2, "corner_radius_px": 0, "shadow_alpha": 160, "pixel_snapped": true },
         "ornaments": [
             { "id": "vine_tl", "x": 4.0, "y": 40.0, "width": 16.0, "height": 12.0, "color": "#84cc16", "z_index": 25, "pointer_events": false }
         ]
     }"##;
-    let parsed = MuxSkinSpec::from_json(fun_json, &reg)?;
+    let parsed = MuxSkinSpec::from_json(pixel_json, &reg)?;
     assert_eq!(parsed.ornaments.len(), 1);
     assert_eq!(parsed.ornaments[0].z_index, ORNAMENT_Z_INDEX);
     assert!(!parsed.ornaments[0].pointer_events);
 
     let mut skin = MuxSkin::boring_default();
-    let outcome = skin.apply_spec(Ok(parsed.clone()), true);
-    assert!(!outcome.fell_back_to_boring);
-    assert_eq!(outcome.effective_mode, DisplayMode::Fun);
+    let outcome = skin.apply_spec(Ok(parsed));
+    assert!(!outcome.fell_back_to_minimal);
+    assert_eq!(outcome.effective_chrome_style, ChromeStyle::Pixel);
     assert_eq!(outcome.active_skin_id, "pixel-temple-custom");
 
     let initial_quads = vec![
@@ -161,7 +157,7 @@ fn mux_skin_applies_tokens_without_mutating_layout_geometry_and_falls_back_to_bo
         scale: 2.0,
         clear_color: ColorRgba::rgb(0, 0, 0),
         skin: DEFAULT_BORING_SKIN.into(),
-        display_mode: DisplayMode::Boring,
+        chrome_style: ChromeStyle::Minimal,
         frame_time_ms: 0,
         anim_seed: 0,
         terminal_font_family: None,
@@ -172,7 +168,7 @@ fn mux_skin_applies_tokens_without_mutating_layout_geometry_and_falls_back_to_bo
     };
     skin.apply_to_scene(&mut scene);
 
-    assert_eq!(scene.display_mode, DisplayMode::Fun);
+    assert_eq!(scene.chrome_style, ChromeStyle::Pixel);
     assert_eq!(scene.skin, "pixel-temple-custom");
     assert_eq!(scene.clear_color, skin.tokens().bg);
     // Original interactive quad geometry is strictly unchanged (Layout Invariant).
@@ -188,12 +184,12 @@ fn mux_skin_applies_tokens_without_mutating_layout_geometry_and_falls_back_to_bo
     assert_eq!(scene.quads.len(), initial_quads.len() + 1);
     assert_eq!(scene.quads[3].kind, ORNAMENT_PASSTHROUGH_KIND);
 
-    // Applying a Fun skin when owo-buddy is NOT installed falls back cleanly to Boring.
-    let gated = skin.apply_spec(Ok(parsed), false);
-    assert!(gated.fell_back_to_boring);
-    assert_eq!(gated.effective_mode, DisplayMode::Boring);
-    assert_eq!(gated.active_skin_id, DEFAULT_BORING_SKIN);
-    assert!(gated.fallback_notice.is_some());
+    // Applying a parse error falls back cleanly to Minimal default.
+    let failed = skin.apply_spec(Err(SkinError::InvalidOrnament("corrupt".into())));
+    assert!(failed.fell_back_to_minimal);
+    assert_eq!(failed.effective_chrome_style, ChromeStyle::Minimal);
+    assert_eq!(failed.active_skin_id, DEFAULT_BORING_SKIN);
+    assert!(failed.fallback_notice.is_some());
 
     // Rejects pointer-intercepting ornaments, wrong JSON types, pixel radius != 0, unknown
     // palette_id, remote/data URIs, and executable fields fail-closed.
@@ -385,12 +381,12 @@ fn slot_canvas_handles_bounded_ambient_state_table_and_60hz_shm_stream() -> Test
         SlotTransportMode::AmbientStateTable
     );
 
-    // Boring mode renders strictly None (zero Fun quads).
-    assert!(canvas.render(100, DisplayMode::Boring)?.is_none());
+    // Inactive habitat renders strictly None (zero habitat quads).
+    assert!(canvas.render(100, false)?.is_none());
 
-    // Fun mode renders clamped quads inside bounds and emits real SceneSprite from AtlasCache.
-    let Some(desc) = canvas.render(100, DisplayMode::Fun)? else {
-        return Err("expected Fun slot descriptor".into());
+    // Active habitat renders clamped quads inside bounds and emits real SceneSprite from AtlasCache.
+    let Some(desc) = canvas.render(100, true)? else {
+        return Err("expected habitat slot descriptor".into());
     };
     assert_eq!(desc.pack_rev, 5);
     assert_eq!(desc.sprites.len(), 1);
@@ -414,7 +410,7 @@ fn slot_canvas_handles_bounded_ambient_state_table_and_60hz_shm_stream() -> Test
         },
     );
     bad_bounds_canvas.apply_ambient(ambient)?;
-    let Some(deg_desc) = bad_bounds_canvas.render(100, DisplayMode::Fun)? else {
+    let Some(deg_desc) = bad_bounds_canvas.render(100, true)? else {
         return Err("expected degenerate slot descriptor".into());
     };
     assert!(deg_desc.quads.is_empty());
@@ -455,8 +451,8 @@ fn slot_canvas_handles_bounded_ambient_state_table_and_60hz_shm_stream() -> Test
     let seq = writer_region.write_slot(&encoded, 1)?;
     assert_eq!(seq, 2);
 
-    // MuxSlotBridge seam picks up the shm frame seamlessly in Fun mode.
-    let Some(shm_desc) = canvas.sync_frame(116, DisplayMode::Fun)? else {
+    // MuxSlotBridge seam picks up the shm frame seamlessly when habitat is active.
+    let Some(shm_desc) = canvas.sync_frame(116, true)? else {
         return Err("expected shm slot descriptor".into());
     };
     assert_eq!(
@@ -505,7 +501,7 @@ fn slot_canvas_handles_bounded_ambient_state_table_and_60hz_shm_stream() -> Test
         width: 100.0,
         ..slot_bounds()
     });
-    let Some(resized_desc) = canvas.render(120, DisplayMode::Fun)? else {
+    let Some(resized_desc) = canvas.render(120, true)? else {
         return Err("expected resized shm descriptor".into());
     };
     assert_eq!(resized_desc.quads.len(), 1); // obstacle at x=180 clipped out of 100px width
@@ -519,7 +515,7 @@ fn slot_canvas_handles_bounded_ambient_state_table_and_60hz_shm_stream() -> Test
 
     // Reduce Motion freezes animated sprite frame selection cleanly.
     canvas.set_reduce_motion(true);
-    let Some(reduced_desc) = canvas.render(200, DisplayMode::Fun)? else {
+    let Some(reduced_desc) = canvas.render(200, true)? else {
         return Err("expected reduced-motion slot descriptor".into());
     };
     assert_eq!(reduced_desc.sprites.len(), 1);
@@ -529,7 +525,7 @@ fn slot_canvas_handles_bounded_ambient_state_table_and_60hz_shm_stream() -> Test
     );
     // Missing atlas key falls back cleanly to a tinted quad (`slot_sprite_frame_0`).
     canvas.atlas_mut().remove("sprite_hash_a");
-    let Some(fallback_desc) = canvas.render(201, DisplayMode::Fun)? else {
+    let Some(fallback_desc) = canvas.render(201, true)? else {
         return Err("expected fallback slot descriptor".into());
     };
     assert!(fallback_desc.sprites.is_empty());
@@ -543,17 +539,16 @@ fn slot_canvas_handles_bounded_ambient_state_table_and_60hz_shm_stream() -> Test
     let sync_6 = canvas.sync_pack_rev(6, None);
     assert_eq!(sync_6.active_rev, 6);
     assert_eq!(canvas.transport_mode(), SlotTransportMode::Idle);
-    assert!(canvas.render(210, DisplayMode::Fun)?.is_none());
+    assert!(canvas.render(210, true)?.is_none());
 
     Ok(())
 }
 
 #[test]
-fn audio_queue_disposes_in_boring_mode_and_hard_mutes_on_speak_listening() -> TestResult {
+fn audio_queue_disposes_when_audio_disabled_and_hard_mutes_on_speak_listening() -> TestResult {
     let mut engine = MuxAudioEngine::new(MockAudioBackend::new());
 
-    // Default state: Boring mode, display.audio = false, queue NOT alive (0% idle CPU).
-    assert_eq!(engine.display_mode(), DisplayMode::Boring);
+    // Default state: display.audio = false, queue NOT alive (0% idle CPU).
     assert!(!engine.display_audio_enabled());
     assert!(engine.is_effectively_muted());
     assert!(!engine.is_queue_alive());
@@ -577,25 +572,24 @@ fn audio_queue_disposes_in_boring_mode_and_hard_mutes_on_speak_listening() -> Te
 
     engine.register_wav_cue("jump", &wav)?;
 
-    // In Boring mode or with display.audio=false, cues are suppressed and queue never starts.
-    let played_boring = engine.apply_cmd(&AudioCmd::PlayCue {
+    // With display.audio=false, cues are suppressed and queue never starts.
+    let played_muted = engine.apply_cmd(&AudioCmd::PlayCue {
         cue_id: "jump".into(),
         gain: Some(0.8),
         pack_id: None,
     })?;
-    assert!(!played_boring);
+    assert!(!played_muted);
     assert!(!engine.is_queue_alive());
     assert_eq!(engine.backend().start_calls, 0);
 
-    // Enable Fun mode + opt-in display.audio -> cue plays and starts queue.
-    engine.set_display_mode(DisplayMode::Fun);
+    // Enable opt-in display.audio -> cue plays and starts queue regardless of biome.
     engine.set_display_audio_enabled(true);
-    let played_fun = engine.apply_cmd(&AudioCmd::PlayCue {
+    let played_enabled = engine.apply_cmd(&AudioCmd::PlayCue {
         cue_id: "jump".into(),
         gain: Some(0.8),
         pack_id: None,
     })?;
-    assert!(played_fun);
+    assert!(played_enabled);
     assert!(engine.is_queue_alive());
     assert!(engine.backend().running);
     assert_eq!(engine.backend().enqueued_clips.len(), 1);
@@ -665,14 +659,14 @@ fn audio_queue_disposes_in_boring_mode_and_hard_mutes_on_speak_listening() -> Te
     assert!(!engine.is_queue_alive());
     engine.set_speak_listening(false);
 
-    // Returning to Boring mode MUST completely dispose the AudioQueue for 0% idle CPU.
+    // Disabling display.audio MUST completely dispose the AudioQueue for 0% idle CPU.
     assert!(engine.apply_cmd(&AudioCmd::PlayCue {
         cue_id: "jump".into(),
         gain: Some(0.5),
         pack_id: None,
     })?);
     assert!(engine.is_queue_alive());
-    engine.set_display_mode(DisplayMode::Boring);
+    engine.set_display_audio_enabled(false);
     assert!(!engine.is_queue_alive());
     assert!(engine.backend().dispose_calls >= 2);
     assert!(engine.is_effectively_muted());

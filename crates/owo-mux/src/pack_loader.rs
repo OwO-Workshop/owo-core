@@ -17,12 +17,12 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::io::FromRawFd;
 use std::path::{Component, Path, PathBuf};
 
-use owo_packs::{BiomeMode, BiomePack, PackManifest};
+use owo_packs::{BiomePack, ChromeStyle, PackManifest};
 
 use crate::atlas_cache::{decode_png_rgba, AtlasSpriteSheet, BuddyCatalog};
 use crate::palette::{
-    default_slate_tokens, parse_hex_rgba, PaletteDescriptor, PaletteError, PaletteKind,
-    PaletteRegistry, PaletteTokens,
+    default_slate_tokens, parse_hex_rgba, PaletteDescriptor, PaletteError, PaletteRegistry,
+    PaletteTokens,
 };
 use crate::render_target::ColorRgba;
 
@@ -320,13 +320,13 @@ fn load_validated_pack_dir(
                     report.notices.push(notice);
                     return;
                 }
-                let kind = desc.kind;
+                let chrome_style = desc.chrome_style;
                 palette_registry.register_descriptor(desc);
-                match kind {
-                    PaletteKind::Fun => {
+                match chrome_style {
+                    ChromeStyle::Pixel => {
                         report.fun_biomes_loaded = report.fun_biomes_loaded.saturating_add(1);
                     }
-                    PaletteKind::Boring => {
+                    ChromeStyle::Minimal => {
                         report.boring_palettes_loaded =
                             report.boring_palettes_loaded.saturating_add(1);
                     }
@@ -505,18 +505,17 @@ pub(crate) fn biome_pack_to_descriptor(biome: &BiomePack) -> Result<PaletteDescr
             }
         };
 
-    let kind = match biome.mode {
-        BiomeMode::Boring => PaletteKind::Boring,
-        BiomeMode::Pixel => PaletteKind::Fun,
-    };
+    let chrome_style = biome.effective_chrome_style();
+    let show_habitat = biome.effective_show_habitat();
+    let is_pixel = chrome_style == ChromeStyle::Pixel;
     let border_px = biome
         .frame_style
         .as_ref()
         .and_then(|f| f.border_width)
         .map(f64::from)
-        .unwrap_or(if kind == PaletteKind::Fun { 2.0 } else { 1.0 })
+        .unwrap_or(if is_pixel { 2.0 } else { 1.0 })
         .clamp(1.0, 4.0);
-    let (shadow_dx, shadow_dy, shadow_alpha) = if kind == PaletteKind::Fun {
+    let (shadow_dx, shadow_dy, shadow_alpha) = if is_pixel {
         (4.0, 4.0, 140)
     } else {
         (base.shadow_dx, base.shadow_dy, base.shadow_alpha)
@@ -537,7 +536,7 @@ pub(crate) fn biome_pack_to_descriptor(biome: &BiomePack) -> Result<PaletteDescr
         warn: opt_color(&p.warn, base.warn)?,
         err: opt_color(&p.err, base.err)?,
         idle: opt_color(&p.idle, muted)?,
-        surface: if kind == PaletteKind::Fun { bg } else { surface },
+        surface: if is_pixel { bg } else { surface },
         chrome,
         swatch: accent,
         glow,
@@ -553,10 +552,10 @@ pub(crate) fn biome_pack_to_descriptor(biome: &BiomePack) -> Result<PaletteDescr
             .as_ref()
             .map(|fx| format!("{:?}", fx.preset).to_ascii_uppercase())
             .unwrap_or_else(|| {
-                if kind == PaletteKind::Fun {
+                if is_pixel {
                     "CUSTOM BIOME".to_owned()
                 } else {
-                    "CUSTOM BORING".to_owned()
+                    "CUSTOM MINIMAL".to_owned()
                 }
             })
     });
@@ -571,7 +570,8 @@ pub(crate) fn biome_pack_to_descriptor(biome: &BiomePack) -> Result<PaletteDescr
         short_label,
         label: biome.name.clone(),
         tag,
-        kind,
+        chrome_style,
+        show_habitat,
         tokens,
     })
 }

@@ -32,7 +32,6 @@ use crate::terminal_vt::{
     vt_palette_from_theme, CellView, CursorShape, CursorState, FeedMode, GhosttyVt, TermModes,
     UnderlineStyle, VtDamage, VtEvent,
 };
-use crate::DisplayMode;
 
 /// Exact height of the standalone `.v16-telemetry.v16-frame` strip in logical points.
 pub const TELEMETRY_STRIP_HEIGHT: f64 = 30.0;
@@ -1785,7 +1784,7 @@ impl PtyStreamTerminal {
             1.0,
             theme.tokens.bg,
             &theme.skin,
-            theme.mode,
+            theme.chrome_style,
         );
         let mut hits = Vec::new();
         self.append_terminal_scene(x, y, w, h, theme, &mut scene, &mut hits);
@@ -1998,7 +1997,7 @@ fn append_terminal_pane_chrome(
     emit_grid: impl FnOnce(Rect, &mut RenderScene, &mut Vec<LayoutRect>),
 ) {
     let t = &theme.tokens;
-    let is_fun = theme.mode == DisplayMode::Fun;
+    let is_pixel = theme.is_pixel();
     let pane = sanitize_pane(pane_rect);
     if pane.width <= 0.0 || pane.height <= 0.0 {
         return;
@@ -2024,7 +2023,7 @@ fn append_terminal_pane_chrome(
             t.term_bg,
             t.border,
             &theme.palette_id,
-            is_fun,
+            is_pixel,
         )
         .with_z_layer(Z_PANEL);
         scene.push_quad(main_frame);
@@ -2094,7 +2093,7 @@ fn append_terminal_pane_chrome(
                     offset: top_offset as f64,
                     border: t.border,
                     thumb: t.border_hi,
-                    is_fun,
+                    is_pixel,
                     z_layer: Z_PANEL + 4,
                 },
             );
@@ -2106,7 +2105,7 @@ fn append_terminal_pane_chrome(
         chrome.cpu_cluster_pcts,
         chrome.show_agent_gauges,
         tele_rect,
-        is_fun,
+        is_pixel,
         theme,
         scene,
         hit_rects,
@@ -2344,7 +2343,7 @@ fn append_telemetry_strip(
     cpu_cluster_pcts: Option<(u8, u8)>,
     _show_agent_gauges: bool,
     rect: Rect,
-    is_fun: bool,
+    is_pixel: bool,
     theme: &ResolvedTheme,
     scene: &mut RenderScene,
     hit_rects: &mut Vec<LayoutRect>,
@@ -2365,13 +2364,13 @@ fn append_telemetry_strip(
         t.panel,
         t.border,
         &theme.palette_id,
-        is_fun,
+        is_pixel,
     )
     .with_z_layer(Z_PANEL);
     bar_quad.kind = "telemetry_bar".into();
     hit_rects.push(bar_quad.to_layout_rect());
     scene.push_quad(bar_quad);
-    if is_fun {
+    if is_pixel {
         crate::biome_art::append_biome_frame_texture(scene, &theme.palette_id, rect, Z_PANEL);
     }
 
@@ -2613,18 +2612,13 @@ pub(crate) fn contrast_on(bg: ColorRgba) -> ColorRgba {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::palette::{PaletteRegistry, DEFAULT_BORING_PALETTE, DEFAULT_FUN_BIOME};
+    use crate::palette::{PaletteRegistry, DEFAULT_BIOME};
 
     #[test]
     fn terminal_grid_for_pane_matches_rendered_rows_without_clipping() -> Result<(), TerminalError>
     {
         let registry = PaletteRegistry::new();
-        let theme = registry.resolve(
-            DisplayMode::Boring,
-            DEFAULT_BORING_PALETTE,
-            DEFAULT_FUN_BIOME,
-            false,
-        );
+        let theme = registry.resolve(DEFAULT_BIOME);
         let panes = [
             Rect::new(304.0, 68.0, 784.0, 820.0), // 1440x900 right panel open
             Rect::new(304.0, 68.0, 1112.0, 820.0), // 1440x900 right panel closed
@@ -2654,7 +2648,7 @@ mod tests {
                     1.0,
                     theme.tokens.bg,
                     theme.skin.clone(),
-                    theme.mode,
+                    theme.chrome_style,
                 );
                 let mut hit_rects = Vec::new();
                 term.append_terminal_scene_with_focus(
@@ -2719,7 +2713,7 @@ mod tests {
                     1.0,
                     theme.tokens.bg,
                     theme.skin.clone(),
-                    theme.mode,
+                    theme.chrome_style,
                 );
                 let mut extra_hits = Vec::new();
                 term.append_terminal_scene_with_focus(
@@ -2917,12 +2911,7 @@ mod tests {
     #[test]
     fn vt100_italic_underline_wide_glyphs_and_fallback_rendering() -> Result<(), TerminalError> {
         let registry = PaletteRegistry::new();
-        let theme = registry.resolve(
-            DisplayMode::Boring,
-            DEFAULT_BORING_PALETTE,
-            DEFAULT_FUN_BIOME,
-            false,
-        );
+        let theme = registry.resolve(DEFAULT_BIOME);
         let mut term = PtyStreamTerminal::new_empty("attr-check", 40, 8)?;
         term.screen_mut().feed_bytes(
             "\x1b[3mital\x1b[23m \x1b[4mulin\x1b[24m 你a \u{250C}\u{2500}\u{E0B0} \x1b]8;;https://owo.sh\x07web\x1b]8;;\x07"
@@ -2953,7 +2942,7 @@ mod tests {
             1.0,
             theme.tokens.bg,
             theme.skin.clone(),
-            theme.mode,
+            theme.chrome_style,
         );
         let mut hits = Vec::new();
         term.append_terminal_scene_with_focus(

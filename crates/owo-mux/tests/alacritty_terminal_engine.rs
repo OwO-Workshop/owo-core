@@ -6,7 +6,7 @@ use owo_ctl::agent_profile::AgentActivitySignal;
 use owo_ctl::{InjectBatchParams, InjectEvent};
 use owo_mux::clock::ManualClock;
 use owo_mux::left_rail::SessionLinkState;
-use owo_mux::palette::{PaletteRegistry, DEFAULT_BORING_PALETTE, DEFAULT_FUN_BIOME};
+use owo_mux::palette::{PaletteRegistry, DEFAULT_BIOME};
 use owo_mux::pty_transport::{PtyTransport, PTY_MAX_POLL_READ_BYTES};
 use owo_mux::render_target::{Rect, RenderScene};
 use owo_mux::shell::{BoringShell, PtyShellAction};
@@ -15,7 +15,6 @@ use owo_mux::terminal_input::{
 };
 use owo_mux::terminal_pane::{PtyStreamTerminal, Rgb, TerminalColor, Vt100Screen};
 use owo_mux::terminal_vt::{UnderlineStyle, VtDamage};
-use owo_mux::DisplayMode;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -44,12 +43,7 @@ fn read_available(peer: &mut UnixStream) -> Result<Vec<u8>, Box<dyn std::error::
 #[test]
 fn terminal_query_replies_dsr_da1_da2_kitty_and_osc10_11_auto_flush() -> TestResult {
     let registry = PaletteRegistry::new();
-    let theme = registry.resolve(
-        DisplayMode::Boring,
-        DEFAULT_BORING_PALETTE,
-        DEFAULT_FUN_BIOME,
-        false,
-    );
+    let theme = registry.resolve(DEFAULT_BIOME);
 
     let (mux_stream, mut peer) = UnixStream::pair()?;
     peer.set_nonblocking(true)?;
@@ -140,12 +134,7 @@ fn synchronized_output_2026_buffers_atomically_and_has_timeout_safety() -> TestR
 #[test]
 fn vt_features_charset_bce_colon_sgr_dim_strikethrough_cursor_shapes_and_reflow() -> TestResult {
     let registry = PaletteRegistry::new();
-    let theme = registry.resolve(
-        DisplayMode::Boring,
-        DEFAULT_BORING_PALETTE,
-        DEFAULT_FUN_BIOME,
-        false,
-    );
+    let theme = registry.resolve(DEFAULT_BIOME);
     let mut term = PtyStreamTerminal::new_empty("vt-features", 40, 8)?;
 
     // ESC ( B charset designation, DCS, and APC must NEVER leak literal text onto the grid.
@@ -183,7 +172,7 @@ fn vt_features_charset_bce_colon_sgr_dim_strikethrough_cursor_shapes_and_reflow(
         1.0,
         theme.tokens.bg,
         theme.skin.clone(),
-        theme.mode,
+        theme.chrome_style,
     );
     let mut hits = Vec::new();
     term.append_terminal_scene_with_focus(
@@ -579,12 +568,7 @@ fn passive_osc_hooks_title_cwd_agent_signal_and_osc8_past_1024_links() -> TestRe
 #[test]
 fn wide_char_block_cursor_hidden_wide_and_visible_lines_alignment() -> TestResult {
     let registry = PaletteRegistry::new();
-    let theme = registry.resolve(
-        DisplayMode::Boring,
-        DEFAULT_BORING_PALETTE,
-        DEFAULT_FUN_BIOME,
-        false,
-    );
+    let theme = registry.resolve(DEFAULT_BIOME);
     let mut term = PtyStreamTerminal::new_empty("wide-cursor", 40, 6)?;
     // Row 0: wide '你' + 'a'; Row 1: hidden wide '你' + visible 'a'; Row 2: "界界x".
     // Put solid block cursor back on (0, 0) over '你'.
@@ -604,7 +588,7 @@ fn wide_char_block_cursor_hidden_wide_and_visible_lines_alignment() -> TestResul
         1.0,
         theme.tokens.bg,
         theme.skin.clone(),
-        theme.mode,
+        theme.chrome_style,
     );
     let mut hits = Vec::new();
     term.append_terminal_scene_with_focus(
@@ -682,12 +666,7 @@ fn wide_char_block_cursor_hidden_wide_and_visible_lines_alignment() -> TestResul
 #[test]
 fn feed_replay_bytes_suppresses_queries_and_osc52_while_rendering_text() -> TestResult {
     let registry = PaletteRegistry::new();
-    let theme = registry.resolve(
-        DisplayMode::Boring,
-        DEFAULT_BORING_PALETTE,
-        DEFAULT_FUN_BIOME,
-        false,
-    );
+    let theme = registry.resolve(DEFAULT_BIOME);
     let (mux_stream, mut peer) = UnixStream::pair()?;
     peer.set_nonblocking(true)?;
 
@@ -1456,12 +1435,7 @@ fn seam2_pixel_dims_styled_underlines_and_shell_ux_shortcuts() -> TestResult {
 #[test]
 fn ghostty_vt_mode_2027_zwj_emoji_and_regional_flags_align_authoritatively() -> TestResult {
     let registry = PaletteRegistry::new();
-    let theme = registry.resolve(
-        DisplayMode::Boring,
-        DEFAULT_BORING_PALETTE,
-        DEFAULT_FUN_BIOME,
-        false,
-    );
+    let theme = registry.resolve(DEFAULT_BIOME);
     let mut term = PtyStreamTerminal::new_empty("mode-2027-graphemes", 40, 6)?;
     assert!(
         term.screen()
@@ -1515,7 +1489,7 @@ fn ghostty_vt_mode_2027_zwj_emoji_and_regional_flags_align_authoritatively() -> 
         1.0,
         theme.tokens.bg,
         theme.skin.clone(),
-        theme.mode,
+        theme.chrome_style,
     );
     let mut hits = Vec::new();
     term.append_terminal_scene_with_focus(

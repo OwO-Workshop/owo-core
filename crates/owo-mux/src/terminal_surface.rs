@@ -3316,9 +3316,8 @@ fn append_search_bar(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::palette::{PaletteRegistry, DEFAULT_BORING_PALETTE};
+    use crate::palette::{PaletteRegistry, DEFAULT_BIOME};
     use crate::terminal_vt::GhosttyVt;
-    use crate::DisplayMode;
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -3567,13 +3566,8 @@ mod tests {
         assert_eq!(next.abs_row, 0);
         assert_eq!(surface.search_state().match_summary(), (1, 2));
 
-        let theme = PaletteRegistry::new().resolve(
-            DisplayMode::Boring,
-            DEFAULT_BORING_PALETTE,
-            "pixel-biome",
-            false,
-        );
-        let mut scene = RenderScene::new(400, 260, 1.0, theme.tokens.bg, &theme.skin, theme.mode);
+        let theme = PaletteRegistry::new().resolve(DEFAULT_BIOME);
+        let mut scene = RenderScene::new(400, 260, 1.0, theme.tokens.bg, &theme.skin, theme.chrome_style);
         let mut hits = Vec::new();
         surface.append_surface_scene(true, &theme, &mut scene, &mut hits);
 
@@ -3689,13 +3683,8 @@ mod tests {
         let mut ime_s = surface_80x24()?;
         ime_s.feed_bytes(b"\x1b[?25lprompt> ", FeedMode::Live, &mut events);
         ime_s.set_ime_preedit(Some("漢".into()));
-        let theme = PaletteRegistry::new().resolve(
-            DisplayMode::Boring,
-            DEFAULT_BORING_PALETTE,
-            "pixel-biome",
-            false,
-        );
-        let mut scene = RenderScene::new(400, 260, 1.0, theme.tokens.bg, &theme.skin, theme.mode);
+        let theme = PaletteRegistry::new().resolve(DEFAULT_BIOME);
+        let mut scene = RenderScene::new(400, 260, 1.0, theme.tokens.bg, &theme.skin, theme.chrome_style);
         let mut hits = Vec::new();
         ime_s.append_surface_scene(true, &theme, &mut scene, &mut hits);
         assert!(scene.texts.iter().any(|t| t.id == "term_ime_preedit_text"));

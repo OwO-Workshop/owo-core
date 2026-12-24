@@ -1399,7 +1399,10 @@ pub struct SkinPack {
     #[serde(default)]
     pub label: Option<String>,
     #[serde(default)]
-    pub mode: Option<SkinMode>,
+    pub chrome_style: Option<ChromeStyle>,
+    /// Deprecated v1 alias (`"boring"` / `"fun"`) accepted for existing skin fixtures.
+    #[serde(default, rename = "mode", skip_serializing_if = "Option::is_none")]
+    pub legacy_mode: Option<String>,
     #[serde(default)]
     pub palette_id: Option<String>,
     #[serde(default)]
@@ -1412,11 +1415,19 @@ pub struct SkinPack {
     pub extra: BTreeMap<String, Value>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum SkinMode {
-    Boring,
-    Fun,
+impl SkinPack {
+    /// Returns the effective chrome style (`chrome_style` if specified, otherwise mapped from
+    /// legacy `mode`, defaulting to [`ChromeStyle::Minimal`]).
+    #[must_use]
+    pub fn effective_chrome_style(&self) -> ChromeStyle {
+        if let Some(style) = self.chrome_style {
+            return style;
+        }
+        match self.legacy_mode.as_deref() {
+            Some("fun") => ChromeStyle::Pixel,
+            _ => ChromeStyle::Minimal,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

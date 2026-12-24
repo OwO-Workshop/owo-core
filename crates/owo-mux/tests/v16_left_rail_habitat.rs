@@ -17,7 +17,7 @@ use owo_mux::palette::PaletteRegistry;
 use owo_mux::px_icon::{BuddyAccessory, BuddyHat};
 use owo_mux::raster::SceneRasterTarget;
 use owo_mux::render_target::{ColorRgba, MuxRenderTarget, Rect, RenderScene, Z_PANEL};
-use owo_mux::DisplayMode;
+use owo_mux::ChromeStyle;
 
 type TestResult = Result<(), Box<dyn Error>>;
 
@@ -173,17 +173,17 @@ fn all_10_biome_habitat_dioramas_render_distinct_scenes_and_christmas_auto_santa
         rail.habitat_mut().accessory = BuddyAccessory::Scarf;
         rail.tick_habitat(360, false, true);
 
-        let theme = reg.resolve(DisplayMode::Fun, "slate-dark", biome_id, true);
+        let theme = reg.resolve(biome_id);
         let mut scene = RenderScene::new(
             308,
             760,
             1.0,
             theme.tokens.bg,
             "pixel-biome",
-            DisplayMode::Fun,
+            ChromeStyle::Pixel,
         );
         let mut hits = Vec::new();
-        let opts = LeftRailRenderOptions::new(DisplayMode::Fun, true)
+        let opts = LeftRailRenderOptions::new(true)
             .with_clock(360, false)
             .with_pack_rev(12)
             .with_buddy_catalog(&catalog);
@@ -246,7 +246,7 @@ fn all_10_biome_habitat_dioramas_render_distinct_scenes_and_christmas_auto_santa
             1.0,
             theme.tokens.bg,
             "pixel-biome",
-            DisplayMode::Fun,
+            ChromeStyle::Pixel,
         );
         let mut none_hits = Vec::new();
         rail.append_v16_left_rail_scene(
@@ -314,20 +314,20 @@ fn v16_demo_sessions_render_distinct_buddies_badges_disconnected_pill_and_unique
     assert!(rail.sessions()[5].disconnected);
     assert_eq!(rail.sessions()[5].kind, SessionKind::agent("agy"));
 
-    let theme = reg.resolve(DisplayMode::Fun, "slate-dark", "ancient-temple", true);
+    let theme = reg.resolve("ancient-temple");
     let mut scene = RenderScene::new(
         308,
         900,
         1.0,
         theme.tokens.bg,
         "pixel-biome",
-        DisplayMode::Fun,
+        ChromeStyle::Pixel,
     );
     let mut hits = Vec::new();
     rail.append_v16_left_rail_scene(
         Rect::new(10.0, 10.0, 288.0, 860.0),
         &theme,
-        LeftRailRenderOptions::new(DisplayMode::Fun, true)
+        LeftRailRenderOptions::new(true)
             .with_clock(500, false)
             .with_buddy_catalog(&catalog),
         &mut scene,
@@ -412,22 +412,22 @@ fn v16_demo_sessions_render_distinct_buddies_badges_disconnected_pill_and_unique
 fn boring_mode_workspace_status_monograms_and_zero_fun_buddy_sprites() -> TestResult {
     let reg = PaletteRegistry::new();
     let rail = LeftRailState::with_v16_demo_sessions();
-    let theme = reg.resolve(DisplayMode::Boring, "slate-dark", "ancient-temple", false);
+    let theme = reg.resolve("slate-dark");
 
-    // Case A: buddy_installed = true -> "owo-buddy: parked"
+    // Case A: buddy_enabled = true on minimal biome -> "owo-buddy: parked"
     let mut parked_scene = RenderScene::new(
         308,
         900,
         1.0,
         theme.tokens.bg,
         "clean-studio",
-        DisplayMode::Boring,
+        ChromeStyle::Minimal,
     );
     let mut parked_hits = Vec::new();
     rail.append_v16_left_rail_scene(
         Rect::new(10.0, 10.0, 288.0, 860.0),
         &theme,
-        LeftRailRenderOptions::new(DisplayMode::Boring, true).with_pack_rev(43),
+        LeftRailRenderOptions::new(true).with_pack_rev(43),
         &mut parked_scene,
         &mut parked_hits,
     );
@@ -450,11 +450,11 @@ fn boring_mode_workspace_status_monograms_and_zero_fun_buddy_sprites() -> TestRe
     ] {
         assert!(
             parked_scene.texts.iter().any(|t| t.text == expected),
-            "missing Boring text '{expected}'"
+            "missing Minimal text '{expected}'"
         );
     }
 
-    // Zero Fun buddy sprites or habitat room sprites in Boring mode!
+    // Zero buddy sprites or habitat room sprites in Minimal biome!
     assert!(
         !parked_scene
             .sprites
@@ -462,37 +462,37 @@ fn boring_mode_workspace_status_monograms_and_zero_fun_buddy_sprites() -> TestRe
             .any(|s| s.id.starts_with("habitat_buddy")
                 || s.id.starts_with("hab_")
                 || s.id.starts_with("session_sprite_")),
-        "Boring mode must never emit Fun buddy or habitat diorama sprites"
+        "Minimal biome must never emit buddy or habitat diorama sprites"
     );
     assert!(
         !parked_hits
             .iter()
             .any(|r| r.id.starts_with("session_avatar_") || r.id == "habitat_buddy"),
-        "Boring mode must not emit Fun buddy picker hit targets"
+        "Minimal biome must not emit buddy picker hit targets"
     );
 
-    // Case B: buddy_installed = false -> "owo-buddy: uninstalled" even when Fun is requested.
-    let mut uninst_scene = RenderScene::new(
+    // Case B: buddy_enabled = false -> "owo-buddy: paused".
+    let mut paused_scene = RenderScene::new(
         308,
         900,
         1.0,
         theme.tokens.bg,
         "clean-studio",
-        DisplayMode::Boring,
+        ChromeStyle::Minimal,
     );
-    let mut uninst_hits = Vec::new();
+    let mut paused_hits = Vec::new();
     rail.append_v16_left_rail_scene(
         Rect::new(10.0, 10.0, 288.0, 860.0),
         &theme,
-        LeftRailRenderOptions::new(DisplayMode::Fun, false).with_pack_rev(7),
-        &mut uninst_scene,
-        &mut uninst_hits,
+        LeftRailRenderOptions::new(false).with_pack_rev(7),
+        &mut paused_scene,
+        &mut paused_hits,
     );
-    assert!(uninst_scene
+    assert!(paused_scene
         .texts
         .iter()
-        .any(|t| t.text == "owo-buddy: uninstalled"));
-    assert!(uninst_scene.texts.iter().any(|t| t.text == "rev #7"));
+        .any(|t| t.text == "owo-buddy: paused"));
+    assert!(paused_scene.texts.iter().any(|t| t.text == "rev #7"));
 
     Ok(())
 }
@@ -501,7 +501,7 @@ fn boring_mode_workspace_status_monograms_and_zero_fun_buddy_sprites() -> TestRe
 fn folders_inline_rename_and_drag_drop_session_move() -> TestResult {
     let reg = PaletteRegistry::new();
     let mut rail = LeftRailState::with_v16_demo_sessions();
-    let theme = reg.resolve(DisplayMode::Fun, "slate-dark", "ancient-temple", true);
+    let theme = reg.resolve("ancient-temple");
 
     // At rest, non-empty folders hide the noisy folder_delete button.
     let mut rest_scene = RenderScene::new(
@@ -510,13 +510,13 @@ fn folders_inline_rename_and_drag_drop_session_move() -> TestResult {
         1.0,
         theme.tokens.bg,
         "pixel-biome",
-        DisplayMode::Fun,
+        ChromeStyle::Pixel,
     );
     let mut rest_hits = Vec::new();
     rail.append_v16_left_rail_scene(
         Rect::new(10.0, 10.0, 288.0, 860.0),
         &theme,
-        LeftRailRenderOptions::new(DisplayMode::Fun, true),
+        LeftRailRenderOptions::new(true),
         &mut rest_scene,
         &mut rest_hits,
     );
@@ -539,13 +539,13 @@ fn folders_inline_rename_and_drag_drop_session_move() -> TestResult {
         1.0,
         theme.tokens.bg,
         "pixel-biome",
-        DisplayMode::Fun,
+        ChromeStyle::Pixel,
     );
     let mut hover_hits = Vec::new();
     rail.append_v16_left_rail_scene(
         Rect::new(10.0, 10.0, 288.0, 860.0),
         &theme,
-        LeftRailRenderOptions::new(DisplayMode::Fun, true).with_hovered_id(Some("folder_hdr_OwO")),
+        LeftRailRenderOptions::new(true).with_hovered_id(Some("folder_hdr_OwO")),
         &mut hover_scene,
         &mut hover_hits,
     );
@@ -615,13 +615,13 @@ fn folders_inline_rename_and_drag_drop_session_move() -> TestResult {
         1.0,
         theme.tokens.bg,
         "pixel-biome",
-        DisplayMode::Fun,
+        ChromeStyle::Pixel,
     );
     let mut empty_hits = Vec::new();
     rail.append_v16_left_rail_scene(
         Rect::new(10.0, 10.0, 288.0, 860.0),
         &theme,
-        LeftRailRenderOptions::new(DisplayMode::Fun, true),
+        LeftRailRenderOptions::new(true),
         &mut empty_scene,
         &mut empty_hits,
     );
@@ -645,9 +645,9 @@ fn folders_inline_rename_and_drag_drop_session_move() -> TestResult {
 
 #[test]
 fn keybar_4x2_px_icons_twin_pips_active_modal_amber_and_v16_frame_border() -> TestResult {
-    let reg = PaletteRegistry::new();
+    let reg = common::registry_with_shipped_biomes();
     let mut rail = LeftRailState::with_v16_demo_sessions();
-    let theme = reg.resolve(DisplayMode::Fun, "slate-dark", "ancient-temple", true);
+    let theme = reg.resolve("ancient-temple");
 
     // 1. Auth popover open -> ⌘U lit amber; outer frame uses v16_frame with theme.tokens.border.
     let mut scene = RenderScene::new(
@@ -656,13 +656,13 @@ fn keybar_4x2_px_icons_twin_pips_active_modal_amber_and_v16_frame_border() -> Te
         1.0,
         theme.tokens.bg,
         "pixel-biome",
-        DisplayMode::Fun,
+        ChromeStyle::Pixel,
     );
     let mut hits = Vec::new();
     rail.append_v16_left_rail_scene(
         Rect::new(10.0, 10.0, 288.0, 860.0),
         &theme,
-        LeftRailRenderOptions::new(DisplayMode::Fun, true).with_modals(true, false),
+        LeftRailRenderOptions::new(true).with_modals(true, false),
         &mut scene,
         &mut hits,
     );
@@ -741,13 +741,13 @@ fn keybar_4x2_px_icons_twin_pips_active_modal_amber_and_v16_frame_border() -> Te
         1.0,
         theme.tokens.bg,
         "pixel-biome",
-        DisplayMode::Fun,
+        ChromeStyle::Pixel,
     );
     let mut held_hits = Vec::new();
     rail.append_v16_left_rail_scene(
         Rect::new(10.0, 10.0, 288.0, 860.0),
         &theme,
-        LeftRailRenderOptions::new(DisplayMode::Fun, true).with_cmd_held(true),
+        LeftRailRenderOptions::new(true).with_cmd_held(true),
         &mut held_scene,
         &mut held_hits,
     );
@@ -768,12 +768,12 @@ fn keybar_4x2_px_icons_twin_pips_active_modal_amber_and_v16_frame_border() -> Te
         1.0,
         theme.tokens.bg,
         "pixel-biome",
-        DisplayMode::Fun,
+        ChromeStyle::Pixel,
     );
     rail.append_v16_left_rail_scene(
         Rect::new(10.0, 10.0, 288.0, 860.0),
         &theme,
-        LeftRailRenderOptions::new(DisplayMode::Fun, true),
+        LeftRailRenderOptions::new(true),
         &mut tap1_scene,
         &mut Vec::new(),
     );
@@ -798,12 +798,12 @@ fn keybar_4x2_px_icons_twin_pips_active_modal_amber_and_v16_frame_border() -> Te
         1.0,
         theme.tokens.bg,
         "pixel-biome",
-        DisplayMode::Fun,
+        ChromeStyle::Pixel,
     );
     rail.append_v16_left_rail_scene(
         Rect::new(10.0, 10.0, 288.0, 860.0),
         &theme,
-        LeftRailRenderOptions::new(DisplayMode::Fun, true),
+        LeftRailRenderOptions::new(true),
         &mut tap2_scene,
         &mut Vec::new(),
     );
@@ -828,13 +828,13 @@ fn keybar_4x2_px_icons_twin_pips_active_modal_amber_and_v16_frame_border() -> Te
         1.0,
         theme.tokens.bg,
         "pixel-biome",
-        DisplayMode::Fun,
+        ChromeStyle::Pixel,
     );
     let mut invalid_hits = Vec::new();
     rail.append_v16_left_rail_scene(
         Rect::new(f64::NAN, 10.0, 288.0, 860.0),
         &theme,
-        LeftRailRenderOptions::new(DisplayMode::Fun, true),
+        LeftRailRenderOptions::new(true),
         &mut invalid_scene,
         &mut invalid_hits,
     );
@@ -860,13 +860,13 @@ fn keybar_4x2_px_icons_twin_pips_active_modal_amber_and_v16_frame_border() -> Te
         1.0,
         theme.tokens.bg,
         "pixel-biome",
-        DisplayMode::Fun,
+        ChromeStyle::Pixel,
     );
     let mut narrow_hits = Vec::new();
     drag_rail.append_v16_left_rail_scene(
         Rect::new(0.0, 0.0, 90.0, 180.0),
         &theme,
-        LeftRailRenderOptions::new(DisplayMode::Fun, true),
+        LeftRailRenderOptions::new(true),
         &mut narrow_scene,
         &mut narrow_hits,
     );
@@ -880,8 +880,8 @@ fn keybar_4x2_px_icons_twin_pips_active_modal_amber_and_v16_frame_border() -> Te
 #[test]
 fn ticket_86_habitat_autonomous_roam_hop_is_moving_and_warn_pip_blink() -> TestResult {
     let mut rail = LeftRailState::with_v16_demo_sessions();
-    let reg = PaletteRegistry::new();
-    let fun_theme = reg.resolve(DisplayMode::Fun, "slate-dark", "ancient-temple", true);
+    let reg = common::registry_with_shipped_biomes();
+    let fun_theme = reg.resolve("ancient-temple");
 
     // 1. Autonomous roaming begins within 1.8s of startup and sets is_moving() + lively hop_y.
     let start_x = rail.habitat().x;
@@ -927,13 +927,13 @@ fn ticket_86_habitat_autonomous_roam_hop_is_moving_and_warn_pip_blink() -> TestR
         1.0,
         fun_theme.tokens.bg,
         "pixel-biome",
-        DisplayMode::Fun,
+        ChromeStyle::Pixel,
     );
     let mut hits = Vec::new();
     rail.append_v16_left_rail_scene(
         Rect::new(10.0, 10.0, 288.0, 740.0),
         &fun_theme,
-        LeftRailRenderOptions::new(DisplayMode::Fun, true).with_clock(on_ms, false),
+        LeftRailRenderOptions::new(true).with_clock(on_ms, false),
         &mut scene_on,
         &mut hits,
     );
@@ -965,12 +965,12 @@ fn ticket_86_habitat_autonomous_roam_hop_is_moving_and_warn_pip_blink() -> TestR
         1.0,
         fun_theme.tokens.bg,
         "pixel-biome",
-        DisplayMode::Fun,
+        ChromeStyle::Pixel,
     );
     rail.append_v16_left_rail_scene(
         Rect::new(10.0, 10.0, 288.0, 740.0),
         &fun_theme,
-        LeftRailRenderOptions::new(DisplayMode::Fun, true).with_clock(off_ms, false),
+        LeftRailRenderOptions::new(true).with_clock(off_ms, false),
         &mut scene_off,
         &mut Vec::new(),
     );
@@ -1005,12 +1005,12 @@ fn ticket_86_habitat_autonomous_roam_hop_is_moving_and_warn_pip_blink() -> TestR
         1.0,
         fun_theme.tokens.bg,
         "pixel-biome",
-        DisplayMode::Fun,
+        ChromeStyle::Pixel,
     );
     rail.append_v16_left_rail_scene(
         Rect::new(10.0, 10.0, 288.0, 740.0),
         &fun_theme,
-        LeftRailRenderOptions::new(DisplayMode::Fun, true).with_clock(off_ms, true),
+        LeftRailRenderOptions::new(true).with_clock(off_ms, true),
         &mut scene_rm,
         &mut Vec::new(),
     );
@@ -1078,8 +1078,8 @@ fn session_cards_render_compact_status_tags_error_red_pip_and_v16_62px_invarianc
     );
 
     let reg = PaletteRegistry::new();
-    let fun_theme = reg.resolve(DisplayMode::Fun, "slate-dark", "ancient-temple", true);
-    let boring_theme = reg.resolve(DisplayMode::Boring, "slate-dark", "ancient-temple", false);
+    let fun_theme = reg.resolve("ancient-temple");
+    let boring_theme = reg.resolve("slate-dark");
 
     let mut fun_scene = RenderScene::new(
         308,
@@ -1087,13 +1087,13 @@ fn session_cards_render_compact_status_tags_error_red_pip_and_v16_62px_invarianc
         1.0,
         fun_theme.tokens.bg,
         "pixel-biome",
-        DisplayMode::Fun,
+        ChromeStyle::Pixel,
     );
     let mut fun_hits = Vec::new();
     rail.append_v16_left_rail_scene(
         Rect::new(10.0, 10.0, 288.0, 740.0),
         &fun_theme,
-        LeftRailRenderOptions::new(DisplayMode::Fun, true).with_clock(100, false),
+        LeftRailRenderOptions::new(true).with_clock(100, false),
         &mut fun_scene,
         &mut fun_hits,
     );
@@ -1104,13 +1104,13 @@ fn session_cards_render_compact_status_tags_error_red_pip_and_v16_62px_invarianc
         1.0,
         boring_theme.tokens.bg,
         "slate-dark",
-        DisplayMode::Boring,
+        ChromeStyle::Minimal,
     );
     let mut boring_hits = Vec::new();
     rail.append_v16_left_rail_scene(
         Rect::new(10.0, 10.0, 288.0, 740.0),
         &boring_theme,
-        LeftRailRenderOptions::new(DisplayMode::Boring, false).with_clock(100, false),
+        LeftRailRenderOptions::new(true).with_clock(100, false),
         &mut boring_scene,
         &mut boring_hits,
     );
@@ -1212,7 +1212,7 @@ fn session_cards_render_compact_status_tags_error_red_pip_and_v16_62px_invarianc
 #[test]
 fn ticket_134_left_rail_vertical_scroll_clipping_and_scrollbar() -> TestResult {
     let reg = PaletteRegistry::new();
-    let boring_theme = reg.resolve(DisplayMode::Boring, "slate-dark", "ancient-temple", false);
+    let boring_theme = reg.resolve("slate-dark");
     let bounds = Rect::new(14.0, 68.0, 288.0, 620.0);
     let list_rect = LeftRailState::v16_list_rect(bounds);
 
@@ -1226,12 +1226,12 @@ fn ticket_134_left_rail_vertical_scroll_clipping_and_scrollbar() -> TestResult {
         1.0,
         boring_theme.tokens.bg,
         "slate-dark",
-        DisplayMode::Boring,
+        ChromeStyle::Minimal,
     );
     small_rail.append_v16_left_rail_scene(
         bounds,
         &boring_theme,
-        LeftRailRenderOptions::new(DisplayMode::Boring, false),
+        LeftRailRenderOptions::new(true),
         &mut small_scene,
         &mut Vec::new(),
     );
@@ -1278,13 +1278,13 @@ fn ticket_134_left_rail_vertical_scroll_clipping_and_scrollbar() -> TestResult {
         1.0,
         boring_theme.tokens.bg,
         "slate-dark",
-        DisplayMode::Boring,
+        ChromeStyle::Minimal,
     );
     let mut top_hits = Vec::new();
     rail.append_v16_left_rail_scene(
         bounds,
         &boring_theme,
-        LeftRailRenderOptions::new(DisplayMode::Boring, false),
+        LeftRailRenderOptions::new(true),
         &mut top_scene,
         &mut top_hits,
     );
@@ -1326,13 +1326,13 @@ fn ticket_134_left_rail_vertical_scroll_clipping_and_scrollbar() -> TestResult {
         1.0,
         boring_theme.tokens.bg,
         "slate-dark",
-        DisplayMode::Boring,
+        ChromeStyle::Minimal,
     );
     let mut bot_hits = Vec::new();
     rail.append_v16_left_rail_scene(
         bounds,
         &boring_theme,
-        LeftRailRenderOptions::new(DisplayMode::Boring, false),
+        LeftRailRenderOptions::new(true),
         &mut bot_scene,
         &mut bot_hits,
     );
@@ -1495,20 +1495,20 @@ fn ticket_479_open_session_kind_serde_and_registry_monograms() -> TestResult {
     );
 
     let palettes = PaletteRegistry::new();
-    let boring_theme = palettes.resolve(DisplayMode::Boring, "slate-dark", "ancient-temple", false);
+    let boring_theme = palettes.resolve("slate-dark");
     let mut boring_scene = RenderScene::new(
         308,
         900,
         1.0,
         boring_theme.tokens.bg,
         "clean-studio",
-        DisplayMode::Boring,
+        ChromeStyle::Minimal,
     );
     let mut boring_hits = Vec::new();
     rail.append_v16_left_rail_scene(
         Rect::new(10.0, 10.0, 288.0, 860.0),
         &boring_theme,
-        LeftRailRenderOptions::new(DisplayMode::Boring, true).with_agent_registry(&registry),
+        LeftRailRenderOptions::new(true).with_agent_registry(&registry),
         &mut boring_scene,
         &mut boring_hits,
     );
