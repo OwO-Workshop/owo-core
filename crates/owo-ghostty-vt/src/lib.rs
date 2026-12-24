@@ -359,7 +359,7 @@ impl BitOrAssign for TermModes {
     }
 }
 
-/// DECSCUSR cursor shape aligned with Seam 1.
+/// DECSCUSR cursor shape.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum CursorShape {
     #[default]
@@ -370,7 +370,7 @@ pub enum CursorShape {
     Hidden,
 }
 
-/// Cursor snapshot aligned with Seam 1.
+/// Cursor snapshot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct CursorState {
     pub row: u16,
@@ -381,7 +381,7 @@ pub struct CursorState {
     pub blinking: bool,
 }
 
-/// SGR underline style (`CSI 4:0..=5 m`) aligned with Seam 1.
+/// SGR underline style (`CSI 4:0..=5 m`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum UnderlineStyle {
     #[default]
@@ -400,7 +400,7 @@ impl UnderlineStyle {
     }
 }
 
-/// Visual SGR attributes for a terminal cell, aligned with Seam 1.
+/// Visual SGR attributes for a terminal cell.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct CellAttrs {
     pub fg: Option<VtColor>,

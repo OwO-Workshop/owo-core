@@ -624,3 +624,29 @@ fn vt_mirror_types_reexported_from_owo_ghostty_vt_523() {
         TypeId::of::<owo_ghostty_vt::ImageLayer>()
     );
 }
+
+#[test]
+fn ghostty_vt_strips_unhandled_notification_and_resize_bursts_preserving_order_523() -> TestResult {
+    let mut vt = GhosttyVt::new(80, 24)?;
+    let mut events = vec![VtEvent::Bell];
+
+    // Interleave handled events with a burst of unhandled desktop notifications and window resizes.
+    let mut payload = Vec::new();
+    payload.extend_from_slice(b"\x1b]2;before\x07");
+    for _ in 0..256 {
+        payload.extend_from_slice(b"\x1b]9;spam\x07\x1b[8;24;80t");
+    }
+    payload.extend_from_slice(b"\x07\x1b]2;after\x07");
+
+    vt.feed_bytes(&payload, FeedMode::Live, &mut events);
+    assert_eq!(
+        events,
+        vec![
+            VtEvent::Bell,
+            VtEvent::TitleChanged(Some("before".to_owned())),
+            VtEvent::Bell,
+            VtEvent::TitleChanged(Some("after".to_owned())),
+        ]
+    );
+    Ok(())
+}

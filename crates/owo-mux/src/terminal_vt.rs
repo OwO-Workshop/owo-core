@@ -370,17 +370,16 @@ mod ghostty_adapter {
     }
 
     fn strip_unhandled_events(out: &mut Vec<VtEvent>, start: usize) {
-        let mut idx = start;
-        while idx < out.len() {
-            if matches!(
-                out[idx],
-                VtEvent::DesktopNotification(_) | VtEvent::ResizeWindow { .. }
-            ) {
-                out.remove(idx);
-            } else {
-                idx += 1;
-            }
-        }
+        let mut idx = 0usize;
+        out.retain(|ev| {
+            let keep = idx < start
+                || !matches!(
+                    ev,
+                    VtEvent::DesktopNotification(_) | VtEvent::ResizeWindow { .. }
+                );
+            idx += 1;
+            keep
+        });
     }
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -660,8 +659,8 @@ mod ghostty_adapter {
         }
 
         fn sync_kitty_placements(&mut self) {
-            self.inner.sync_render_state();
-            if self.sync_gate.is_active() || self.inner.is_synchronized_update_active() {
+            let synced = self.inner.sync_render_state();
+            if !synced || self.sync_gate.is_active() {
                 return;
             }
             let storage_gen = self.inner.kitty_graphics().map_or(0, |kg| kg.generation());
@@ -670,9 +669,6 @@ mod ghostty_adapter {
                 && self.last_kitty_storage_gen == 0
                 && self.kitty_placements.is_empty()
             {
-                return;
-            }
-            if self.inner.render_state_synced_generation() != Some(self.inner.generation()) {
                 return;
             }
             let placements_gen = self.inner.render_state().image_placements_generation();

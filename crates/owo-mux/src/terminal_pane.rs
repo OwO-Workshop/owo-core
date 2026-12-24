@@ -602,13 +602,13 @@ impl Vt100Screen {
         (cur.row, cur.col)
     }
 
-    /// Full OwO-owned cursor snapshot (position, shape, visibility, wide-cell span).
+    /// Full cursor snapshot (position, shape, visibility, wide-cell span).
     #[must_use]
     pub fn cursor_state(&self) -> CursorState {
         self.surface.vt_ref().cursor()
     }
 
-    /// Active OwO-owned terminal mode bitflags (`APP_CURSOR`, `ALT_SCREEN`, `KITTY_KEYBOARD_PROTOCOL`,
+    /// Active terminal mode bitflags (`APP_CURSOR`, `ALT_SCREEN`, `KITTY_KEYBOARD_PROTOCOL`,
     /// `FOCUS_IN_OUT`, `MOUSE_MODE`, `SGR_MOUSE`, `BRACKETED_PASTE`, etc.).
     #[must_use]
     pub fn term_mode(&self) -> TermModes {

@@ -1196,11 +1196,13 @@ impl GhosttyTerminal {
         self.render_state_synced_gen
     }
 
-    /// Forces the next [`Self::sync_render_state`] call to refresh the owned [`GhosttyRenderState`]
-    /// even when [`Self::generation`] did not change, unless a DEC 2026 sync hold is active.
+    /// Forces the next [`Self::sync_render_state`] or [`Self::take_damage`] call to refresh the
+    /// owned [`GhosttyRenderState`] even when [`Self::generation`] did not change, unless a DEC
+    /// 2026 sync hold is active.
     pub fn invalidate_render_state(&mut self) {
         if !self.is_synchronized_update_active() {
             self.render_state_synced_gen = None;
+            self.last_damage_generation = None;
         }
     }
 
@@ -1243,6 +1245,7 @@ impl GhosttyTerminal {
         if !self.render_state_dirty
             && !self.force_full_damage
             && self.last_damage_generation == Some(self.generation)
+            && self.render_state_synced_gen == Some(self.generation)
         {
             return VtDamage::Partial(Vec::new());
         }
@@ -2725,6 +2728,12 @@ mod tests {
             ),
             "expected row 7 in partial damage after ESU, got {esu_damage:?}"
         );
+
+        // invalidate_render_state() followed directly by take_damage() must re-sync render_state.
+        term.invalidate_render_state();
+        assert_eq!(term.render_state_synced_generation(), None);
+        let _ = term.take_damage();
+        assert_eq!(term.render_state_synced_generation(), Some(term.generation()));
 
         // mark_full_damage forces VtDamage::Full even without a generation bump.
         term.mark_full_damage();
