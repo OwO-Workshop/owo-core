@@ -18,6 +18,7 @@ pub mod logging;
 pub mod manifest;
 pub mod metrics;
 pub mod model;
+pub mod owor;
 pub mod peer;
 pub mod qos;
 pub mod reconnect;
@@ -149,6 +150,11 @@ pub use model::{
     validate_service_namespace_registration, validate_service_quotas,
     validate_third_party_service_id,
 };
+pub use owor::{
+    MAX_OWOR_DIM, MAX_OWOR_FRAMEBUFFER_BYTES, OWOR_FORMAT_RGBA8, OWOR_HEADER_BYTES, OWOR_MAGIC,
+    OWOR_VERSION, OworRgba8Frame, decode_owor_rgba8_frame, encode_owor_header,
+    encode_owor_rgba8_frame,
+};
 pub use peer::{
     AuditToken, COMPILED_TEAM_ID, CallerOrigin, ENV_ALLOW_ADHOC_PEER_AUTH,
     ENV_ENFORCE_CODE_SIGNING, INVALID_AUDIT_TOKEN, LaunchdActivationOutcome, MAX_PID_ANCESTRY_HOPS,
@@ -172,9 +178,9 @@ pub use sim::SimClock;
 pub use stream::{
     CBOR_RESERVED_BIT, FRAME_LEN_MASK, FrameHeaderKind, INBAND_FRAME_BIT, INBAND_STREAM_ID_LEN,
     InbandFrame, MAX_OPEN_STREAMS_PER_PEER, MAX_SHM_BYTES, SHM_HEADER_BYTES, ShmRegion,
-    ShmSeqlockHeader, StreamFdKind, StreamTransport, decode_inband_frame, encode_inband_frame,
-    parse_wire_header, read_inband_frame, recv_stream_fd, send_stream_fd, set_fd_cloexec,
-    verify_fd_kind, write_inband_frame,
+    ShmSeqlockHeader, StreamFdKind, StreamTransport, decode_inband_frame, drain_stream_fd,
+    encode_inband_frame, parse_wire_header, read_inband_frame, recv_stream_fd, send_stream_fd,
+    set_fd_cloexec, verify_fd_kind, write_inband_frame,
 };
 pub use tcc_gate::{
     TccGateBlockReason, TccGateDecision, TccProtectedFolder, TccScopeGate, TccScopePermission,

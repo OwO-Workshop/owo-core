@@ -679,6 +679,26 @@ pub fn recv_stream_fd(
     Ok((received_bytes, fd))
 }
 
+/// Drains and immediately closes the trailing 4-byte `u32 BE` `stream_id` tag and `SCM_RIGHTS`
+/// file descriptor paired with an ignored or unsupported `stream.open` handoff so subsequent
+/// length-prefixed control frames remain synchronized.
+///
+/// Delegates to [`recv_stream_fd`] (preserving `FD_CLOEXEC`, `MSG_CTRUNC`, `!= 1` FD, and
+/// `fstat(2)` verification with zero FD leaks) and fails closed if the received tag is not an
+/// exact 4-byte `u32 BE` `stream_id`. Callers must treat `Err(CtlError::InvalidFrame(_))` as
+/// connection-fatal and never resume frame reads after a desynced drain.
+pub fn drain_stream_fd(sock_fd: RawFd, expected_kind: StreamFdKind) -> Result<u32, CtlError> {
+    let mut tag = [0u8; INBAND_STREAM_ID_LEN];
+    let (n, fd) = recv_stream_fd(sock_fd, &mut tag, expected_kind)?;
+    drop(fd);
+    if n != INBAND_STREAM_ID_LEN {
+        return Err(CtlError::InvalidFrame(format!(
+            "expected {INBAND_STREAM_ID_LEN}-byte stream_id tag while draining SCM_RIGHTS FD, got {n} B"
+        )));
+    }
+    Ok(u32::from_be_bytes(tag))
+}
+
 /// 16-byte aligned (page-aligned at offset `0`) `shm` seqlock header placed at the start of every
 /// shared-memory stream mapping (`v2-master.md` §7.1 #7, §8).
 ///
@@ -825,32 +845,54 @@ impl ShmRegion {
     ///
     /// Returns the new quiescent even sequence number.
     pub fn write_slot(&self, payload: &[u8], flags: u32) -> Result<u64, CtlError> {
+        self.write_slot_vectored(&[payload], flags)
+    }
+
+    /// Publishes concatenated `chunks` and `flags` directly into the shared slot using the
+    /// seqlock protocol without intermediate heap allocation (e.g. `&[&owor_header, rgba]`).
+    ///
+    /// Validates writability and total length before touching the seqlock sequence counter,
+    /// returning the new quiescent even sequence number.
+    pub fn write_slot_vectored(&self, chunks: &[&[u8]], flags: u32) -> Result<u64, CtlError> {
         if !self.writable {
             return Err(CtlError::stream(
                 ErrorCode::Forbidden,
                 "cannot write to a read-only shm mapping",
             ));
         }
-        if payload.len() > self.capacity() {
+        let capacity = self.capacity();
+        let mut total_len: usize = 0;
+        for chunk in chunks {
+            total_len = total_len
+                .checked_add(chunk.len())
+                .ok_or(CtlError::FrameTooLarge {
+                    len: usize::MAX,
+                    max: capacity,
+                })?;
+        }
+        if total_len > capacity {
             return Err(CtlError::FrameTooLarge {
-                len: payload.len(),
-                max: self.capacity(),
+                len: total_len,
+                max: capacity,
             });
         }
 
         let _guard = self.write_lock.lock().map_err(|_| CtlError::LockPoisoned)?;
         let header = self.header();
-        let odd = header.seq.load(Ordering::Relaxed) | 1;
+        let odd = header.seq.load(Ordering::Relaxed).wrapping_add(1) | 1;
         header.seq.store(odd, Ordering::Relaxed);
         fence(Ordering::Release);
 
-        header
-            .payload_len
-            .store(payload.len() as u32, Ordering::Relaxed);
+        // Compile-time assert guarantees `capacity < MAX_SHM_BYTES <= u32::MAX`.
+        header.payload_len.store(total_len as u32, Ordering::Relaxed);
         header.flags.store(flags, Ordering::Relaxed);
         let dst = self.payload_atoms();
-        for (slot, &byte) in dst.iter().zip(payload.iter()) {
-            slot.store(byte, Ordering::Relaxed);
+        let mut offset = 0usize;
+        for chunk in chunks {
+            for (slot, &byte) in dst[offset..].iter().zip(chunk.iter()) {
+                slot.store(byte, Ordering::Relaxed);
+            }
+            offset += chunk.len();
         }
 
         let even = odd.wrapping_add(1);
@@ -1060,4 +1102,234 @@ fn mmap_fd(fd: &OwnedFd, total_len: usize, writable: bool) -> Result<ShmRegion, 
         writable,
         write_lock: Mutex::new(()),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::os::fd::AsFd;
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::net::UnixStream;
+    use std::path::PathBuf;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+    use std::thread;
+
+    use crate::owor::{decode_owor_rgba8_frame, encode_owor_header};
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    struct TempShmDir(PathBuf);
+
+    impl TempShmDir {
+        fn create(tag: &str) -> Result<Self, Box<dyn std::error::Error>> {
+            let seq = SHM_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let base = crate::transport::darwin_user_temp_dir().unwrap_or_else(std::env::temp_dir);
+            let path = base.join(format!("owo-ctl-stream-{tag}-{}-{seq}", std::process::id()));
+            fs::create_dir_all(&path)?;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o700))?;
+            Ok(Self(path))
+        }
+    }
+
+    impl Drop for TempShmDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn write_slot_vectored_round_trips_owor_chunks_empty_chunks_and_bounds() -> TestResult {
+        let dir = TempShmDir::create("vec")?;
+        let rgba: Vec<u8> = (0u8..48).collect();
+        let hdr = encode_owor_header(4, 3, 1_700_000_042, rgba.len())?;
+        let exact_cap = hdr.len() + rgba.len();
+
+        let (writer, fd) = ShmRegion::create_unlinked(&dir.0, exact_cap)?;
+        let reader = ShmRegion::map_from_fd(&fd, false)?;
+
+        // Zero-copy vectored [header, rgba] write at exact capacity
+        let seq = writer.write_slot_vectored(&[&hdr, &rgba], 0x1234)?;
+        assert_eq!(seq, 2);
+
+        let mut buf = Vec::new();
+        let (read_seq, flags) = reader.read_slot(&mut buf, 16)?;
+        assert_eq!(read_seq, 2);
+        assert_eq!(flags, 0x1234);
+        let decoded = decode_owor_rgba8_frame(&buf)?;
+        assert_eq!(decoded.width, 4);
+        assert_eq!(decoded.height, 3);
+        assert_eq!(decoded.timestamp_ms, 1_700_000_042);
+        assert_eq!(decoded.rgba, rgba.as_slice());
+
+        // Mixed empty and non-empty chunks
+        let seq2 = writer.write_slot_vectored(&[b"", b"ab", b"", b"cde", b""], 7)?;
+        assert_eq!(seq2, 4);
+        let (read_seq2, flags2) = reader.read_slot(&mut buf, 16)?;
+        assert_eq!(read_seq2, 4);
+        assert_eq!(flags2, 7);
+        assert_eq!(buf, b"abcde");
+
+        // Zero-chunk write yields empty payload
+        let seq3 = writer.write_slot_vectored(&[], 9)?;
+        assert_eq!(seq3, 6);
+        let (read_seq3, flags3) = reader.read_slot(&mut buf, 16)?;
+        assert_eq!(read_seq3, 6);
+        assert_eq!(flags3, 9);
+        assert!(buf.is_empty());
+
+        // Over-capacity vectored write fails before touching seqlock seq
+        let oversize = writer.write_slot_vectored(&[&hdr, &rgba, &[0xFF]], 0);
+        assert!(matches!(oversize, Err(CtlError::FrameTooLarge { .. })));
+        assert_eq!(writer.seq(), 6);
+
+        // Read-only mapping rejects vectored writes
+        let ro_err = reader.write_slot_vectored(&[b"hi"], 0);
+        assert!(matches!(
+            ro_err,
+            Err(CtlError::Stream {
+                code: ErrorCode::Forbidden,
+                ..
+            })
+        ));
+        assert_eq!(writer.seq(), 6);
+        Ok(())
+    }
+
+    #[test]
+    fn write_slot_vectored_concurrent_writers_never_tear_readers() -> TestResult {
+        struct StopGuard(Arc<AtomicBool>);
+        impl Drop for StopGuard {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+
+        let dir = TempShmDir::create("vec-conc")?;
+        let (writer, fd) = ShmRegion::create_unlinked(&dir.0, 28 + 1024)?;
+        let writer = Arc::new(writer);
+        let reader = ShmRegion::map_from_fd(&fd, false)?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_guard = StopGuard(Arc::clone(&stop));
+
+        let stop_r = Arc::clone(&stop);
+        let reader_thread = thread::spawn(move || -> Result<ShmRegion, String> {
+            let mut scratch = Vec::new();
+            while !stop_r.load(Ordering::Acquire) {
+                match reader.read_slot(&mut scratch, 64) {
+                    Ok((0, _)) | Err(CtlError::Timeout(_)) => {}
+                    Ok((seq, _)) => {
+                        let frame = decode_owor_rgba8_frame(&scratch)
+                            .map_err(|e| format!("corrupt OWOR frame at seq {seq}: {e}"))?;
+                        let Some(&first) = frame.rgba.first() else {
+                            return Err("empty rgba".into());
+                        };
+                        if frame.rgba.iter().any(|&b| b != first) {
+                            return Err("torn vectored SHM payload observed".into());
+                        }
+                    }
+                    Err(err) => return Err(format!("unexpected read_slot error: {err}")),
+                }
+            }
+            Ok(reader)
+        });
+
+        let mut handles = Vec::new();
+        for tid in 0u8..4 {
+            let w = Arc::clone(&writer);
+            handles.push(thread::spawn(move || -> Result<(), CtlError> {
+                let fill = 0x20u8.wrapping_add(tid.wrapping_mul(0x31));
+                let rgba = vec![fill; 16 * 16 * 4];
+                let hdr = encode_owor_header(16, 16, u64::from(tid), rgba.len())?;
+                for _ in 0..80 {
+                    let seq = w.write_slot_vectored(&[&hdr, &rgba], 0)?;
+                    assert_eq!(seq & 1, 0);
+                }
+                Ok(())
+            }));
+        }
+
+        for h in handles {
+            let res = h.join().map_err(|_| "writer thread panicked")?;
+            res?;
+        }
+        drop(stop_guard);
+        let reader = reader_thread
+            .join()
+            .map_err(|_| "reader thread panicked")?
+            .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+        assert_eq!(writer.seq(), 4 * 80 * 2);
+
+        // Final quiescent read ensures at least one complete vectored frame is always verified.
+        let mut final_buf = Vec::new();
+        let (final_seq, _) = reader.read_slot(&mut final_buf, 16)?;
+        assert_eq!(final_seq, 4 * 80 * 2);
+        let final_frame = decode_owor_rgba8_frame(&final_buf)?;
+        assert_eq!((final_frame.width, final_frame.height), (16, 16));
+        let first = *final_frame.rgba.first().ok_or("empty final rgba")?;
+        assert!(final_frame.rgba.iter().all(|&b| b == first));
+        Ok(())
+    }
+
+    #[test]
+    fn drain_stream_fd_keeps_framing_synced_and_closes_fd() -> TestResult {
+        let dir = TempShmDir::create("drain")?;
+        let (mut tx, mut rx) = UnixStream::pair()?;
+
+        // 1. Drain a Shm FD with a 4-byte stream_id tag, then verify subsequent frame stays synced
+        let (_region, shm_fd) = ShmRegion::create_unlinked(&dir.0, 256)?;
+        let sid: u32 = 42;
+        send_stream_fd(tx.as_raw_fd(), &sid.to_be_bytes(), shm_fd.as_fd())?;
+        drop(shm_fd);
+        tx.write_all(b"NEXT")?;
+        tx.flush()?;
+
+        let drained_sid = drain_stream_fd(rx.as_raw_fd(), StreamFdKind::Shm)?;
+        assert_eq!(drained_sid, 42);
+        let mut next = [0u8; 4];
+        rx.read_exact(&mut next)?;
+        assert_eq!(&next, b"NEXT");
+
+        // 2. Drain a Socket FD and confirm the peer end sees immediate EOF (zero FD leak)
+        let (sock_a, mut sock_b) = UnixStream::pair()?;
+        send_stream_fd(tx.as_raw_fd(), &7u32.to_be_bytes(), sock_a.as_fd())?;
+        drop(sock_a);
+        assert_eq!(drain_stream_fd(rx.as_raw_fd(), StreamFdKind::Socket)?, 7);
+        let mut probe = [0u8; 1];
+        assert_eq!(sock_b.read(&mut probe)?, 0);
+
+        // 2b. Drain a read-only Blob FD and confirm framing stays synced
+        let blob_path = dir.0.join("blob.bin");
+        fs::write(&blob_path, b"blob-payload")?;
+        let blob_file = fs::File::open(&blob_path)?;
+        send_stream_fd(tx.as_raw_fd(), &11u32.to_be_bytes(), blob_file.as_fd())?;
+        drop(blob_file);
+        tx.write_all(b"OKAY")?;
+        tx.flush()?;
+        assert_eq!(drain_stream_fd(rx.as_raw_fd(), StreamFdKind::Blob)?, 11);
+        rx.read_exact(&mut next)?;
+        assert_eq!(&next, b"OKAY");
+
+        // 3. Kind mismatch fails closed and closes received FD
+        let (sock_c, mut sock_d) = UnixStream::pair()?;
+        send_stream_fd(tx.as_raw_fd(), &9u32.to_be_bytes(), sock_c.as_fd())?;
+        drop(sock_c);
+        assert!(matches!(
+            drain_stream_fd(rx.as_raw_fd(), StreamFdKind::Shm),
+            Err(CtlError::InvalidFrame(_))
+        ));
+        assert_eq!(sock_d.read(&mut probe)?, 0);
+
+        // 4. Short tag (< 4 bytes) fails closed and closes received FD
+        let (sock_e, mut sock_f) = UnixStream::pair()?;
+        send_stream_fd(tx.as_raw_fd(), &[0x00, 0x01], sock_e.as_fd())?;
+        drop(sock_e);
+        assert!(matches!(
+            drain_stream_fd(rx.as_raw_fd(), StreamFdKind::Socket),
+            Err(CtlError::InvalidFrame(_))
+        ));
+        assert_eq!(sock_f.read(&mut probe)?, 0);
+        Ok(())
+    }
 }

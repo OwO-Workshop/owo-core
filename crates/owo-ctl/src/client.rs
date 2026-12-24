@@ -10,15 +10,17 @@ use std::time::Duration;
 
 use serde_json::{Map, Value};
 
-use crate::MAX_FRAME_BYTES;
+use crate::{
+    MAX_FRAME_BYTES, MIN_PROTOCOL_VERSION, PROTOCOL_NAME, PROTOCOL_VERSION, PROTOCOL_VERSION_STR,
+};
 use crate::codec::{
     RawEnvelope, RawWireFrame, WireFrame, read_frame, read_raw_wire_frame, read_wire_frame,
     write_frame, write_raw_frame,
 };
 use crate::error::CtlError;
 use crate::model::{
-    Envelope, HelloParams, HelloResult, RegisterParams, RegisterResult, RpcCancelParams,
-    RpcCancelResult,
+    ClientIdentity, Envelope, HelloParams, HelloResult, PeerRole, RegisterParams, RegisterResult,
+    RpcCancelParams, RpcCancelResult,
 };
 use crate::peer::{
     PeerAuthPolicy, VerifiedPeer, is_launchd_socket_activation_peer,
@@ -752,5 +754,77 @@ impl<S: Read + Write> DaemonSession<S> {
     #[must_use]
     pub fn into_cursor(self) -> SyncCursor {
         self.cursor
+    }
+}
+
+impl HelloParams {
+    /// Builds canonical `PeerRole::Product` `hello` handshake parameters for an OwO product
+    /// daemon, populating protocol constants, `max_frame_bytes`, current `pid`, and a default
+    /// `instance_id` (`"<service_id>-<pid>"`).
+    #[must_use]
+    pub fn product(
+        service_id: impl Into<String>,
+        version: impl Into<String>,
+        capabilities: &[&str],
+        features: &[&str],
+    ) -> Self {
+        let service_id = service_id.into();
+        let pid = std::process::id().max(1);
+        let instance_id = format!("{service_id}-{pid}");
+        Self {
+            protocol: PROTOCOL_NAME.to_owned(),
+            protocol_version: PROTOCOL_VERSION,
+            min_protocol_version: MIN_PROTOCOL_VERSION,
+            spec_version: Some(PROTOCOL_VERSION_STR.to_owned()),
+            max_frame_bytes: MAX_FRAME_BYTES as u32,
+            role: PeerRole::Product,
+            client: ClientIdentity {
+                service_id: Some(service_id),
+                version: version.into(),
+                pid,
+                instance_id,
+            },
+            capabilities: capabilities.iter().map(|&s| s.to_owned()).collect(),
+            features: features.iter().map(|&s| s.to_owned()).collect(),
+            required_features: Vec::new(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{FEATURE_RPC_CANCEL, FEATURE_SCM_RIGHTS};
+
+    #[test]
+    fn hello_params_product_populates_valid_defaults() -> Result<(), CtlError> {
+        let hello = HelloParams::product(
+            "stats",
+            "2.0.0",
+            &["commands", "state.publish"],
+            &[FEATURE_RPC_CANCEL, FEATURE_SCM_RIGHTS],
+        );
+        hello.validate()?;
+        assert_eq!(hello.protocol, PROTOCOL_NAME);
+        assert_eq!(hello.protocol_version, PROTOCOL_VERSION);
+        assert_eq!(hello.min_protocol_version, MIN_PROTOCOL_VERSION);
+        assert_eq!(hello.spec_version.as_deref(), Some(PROTOCOL_VERSION_STR));
+        assert_eq!(hello.max_frame_bytes, MAX_FRAME_BYTES as u32);
+        assert_eq!(hello.role, PeerRole::Product);
+        assert_eq!(hello.client.service_id.as_deref(), Some("stats"));
+        assert_eq!(hello.client.version, "2.0.0");
+        let expected_pid = std::process::id().max(1);
+        assert_eq!(hello.client.pid, expected_pid);
+        assert_eq!(hello.client.instance_id, format!("stats-{expected_pid}"));
+        assert_eq!(hello.capabilities, vec!["commands", "state.publish"]);
+        assert_eq!(hello.features, vec![FEATURE_RPC_CANCEL, FEATURE_SCM_RIGHTS]);
+        assert!(hello.required_features.is_empty());
+
+        // Empty slices require zero type annotations; invalid service_id still fails validate()
+        let empty = HelloParams::product("pty", "2.0.0", &["state"], &[]);
+        empty.validate()?;
+        assert!(empty.features.is_empty());
+        assert!(HelloParams::product("", "2.0.0", &[], &[]).validate().is_err());
+        Ok(())
     }
 }

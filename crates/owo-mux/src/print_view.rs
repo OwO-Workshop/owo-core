@@ -22,19 +22,12 @@ pub const PRINT_STATE_MAX_BYTES: usize = 4_096;
 /// Maximum simultaneous printers tracked in `owo-mux` (`BTreeMap<String, PrintViewState>`).
 pub const MAX_PRINT_VIEWS: usize = 32;
 
-/// Canonical `OWOR` raw RGBA8 SHM frame magic header (`4` bytes).
-pub const OWOR_MAGIC: &[u8; 4] = b"OWOR";
+/// Canonical `OWOR` raw RGBA8 SHM frame magic header and fixed 28-byte LE header size,
+/// re-exported from [`owo_ctl::owor`].
+pub use owo_ctl::owor::{OWOR_HEADER_BYTES, OWOR_MAGIC};
 
-/// Fixed `OWOR` raw RGBA8 SHM frame header size in bytes.
-///
-/// Layout (little-endian):
-/// - `0..4`:   magic (`b"OWOR"`)
-/// - `4..8`:   version (`u32`, must be `1`)
-/// - `8..12`:  width (`u32`, `1..=MAX_TEXTURE_DIM`)
-/// - `12..16`: height (`u32`, `1..=MAX_TEXTURE_DIM`)
-/// - `16..20`: format (`u32`, `0` or `1` = RGBA8)
-/// - `20..28`: timestamp_ms / seq (`u64`)
-pub const OWOR_HEADER_BYTES: usize = 28;
+const _: () = assert!(owo_ctl::owor::MAX_OWOR_DIM <= MAX_TEXTURE_DIM);
+const _: () = assert!(owo_ctl::owor::MAX_OWOR_FRAMEBUFFER_BYTES <= MAX_FRAMEBUFFER_BYTES);
 
 /// Placeholder text shown when no camera stream is attached.
 pub const CAMERA_OFFLINE_PLACEHOLDER: &str = "Camera offline — waiting for owo-printd";
@@ -317,44 +310,16 @@ impl PrintViewState {
     }
 }
 
-/// Decodes a raw `OWOR` RGBA8 frame (`28`-byte header + `width * height * 4` bytes).
+/// Decodes a raw `OWOR` RGBA8 frame (`28`-byte LE header + `width * height * 4` bytes)
+/// via [`owo_ctl::owor::decode_owor_rgba8_frame`].
 #[must_use]
 pub fn decode_owor_rgba8_frame(bytes: &[u8]) -> Option<PrintCameraFrame> {
-    if bytes.len() < OWOR_HEADER_BYTES {
-        return None;
-    }
-    if &bytes[0..4] != OWOR_MAGIC {
-        return None;
-    }
-    let version = u32::from_le_bytes(bytes[4..8].try_into().ok()?);
-    if version != 1 {
-        return None;
-    }
-    let width = u32::from_le_bytes(bytes[8..12].try_into().ok()?);
-    let height = u32::from_le_bytes(bytes[12..16].try_into().ok()?);
-    let format = u32::from_le_bytes(bytes[16..20].try_into().ok()?);
-    if format > 1 {
-        return None;
-    }
-    if width == 0 || height == 0 || width > MAX_TEXTURE_DIM || height > MAX_TEXTURE_DIM {
-        return None;
-    }
-    let pixel_bytes = (width as usize)
-        .checked_mul(height as usize)?
-        .checked_mul(4)?;
-    if pixel_bytes > MAX_FRAMEBUFFER_BYTES {
-        return None;
-    }
-    let expected_len = OWOR_HEADER_BYTES.checked_add(pixel_bytes)?;
-    if bytes.len() != expected_len {
-        return None;
-    }
-    let timestamp_ms = u64::from_le_bytes(bytes[20..28].try_into().ok()?);
+    let frame = owo_ctl::owor::decode_owor_rgba8_frame(bytes).ok()?;
     Some(PrintCameraFrame {
-        width,
-        height,
-        timestamp_ms,
-        rgba: Arc::new(bytes[OWOR_HEADER_BYTES..].to_vec()),
+        width: frame.width,
+        height: frame.height,
+        timestamp_ms: frame.timestamp_ms,
+        rgba: Arc::new(frame.rgba.to_vec()),
     })
 }
 
@@ -704,22 +669,11 @@ mod tests {
     use crate::palette::PaletteRegistry;
     use crate::DisplayMode;
 
-    fn encode_owor(width: u32, height: u32, timestamp_ms: u64, rgba: &[u8]) -> Vec<u8> {
-        let mut buf = Vec::with_capacity(OWOR_HEADER_BYTES + rgba.len());
-        buf.extend_from_slice(OWOR_MAGIC);
-        buf.extend_from_slice(&1u32.to_le_bytes());
-        buf.extend_from_slice(&width.to_le_bytes());
-        buf.extend_from_slice(&height.to_le_bytes());
-        buf.extend_from_slice(&1u32.to_le_bytes());
-        buf.extend_from_slice(&timestamp_ms.to_le_bytes());
-        buf.extend_from_slice(rgba);
-        buf
-    }
-
     #[test]
     fn decode_owor_rgba8_frame_accepts_valid_and_rejects_corrupt() -> Result<(), &'static str> {
         let pixels = vec![255u8; 4 * 2 * 4];
-        let raw = encode_owor(4, 2, 12345, &pixels);
+        let raw = owo_ctl::owor::encode_owor_rgba8_frame(4, 2, 12345, &pixels)
+            .map_err(|_| "encode valid OWOR frame")?;
         let decoded = decode_owor_rgba8_frame(&raw).ok_or("valid OWOR frame")?;
         assert_eq!(decoded.width, 4);
         assert_eq!(decoded.height, 2);
@@ -734,9 +688,10 @@ mod tests {
         // Truncated payload
         assert!(decode_owor_rgba8_frame(&raw[..raw.len() - 1]).is_none());
 
-        // Zero dimensions
-        let zero = encode_owor(0, 2, 0, &[]);
-        assert!(decode_owor_rgba8_frame(&zero).is_none());
+        // Zero width
+        let mut zero_width = raw;
+        zero_width[8..12].copy_from_slice(&0u32.to_le_bytes());
+        assert!(decode_owor_rgba8_frame(&zero_width).is_none());
         Ok(())
     }
 
@@ -913,8 +868,8 @@ mod tests {
         assert_eq!(rx.poll_frame_status(), PrintShmPoll::Unchanged);
 
         let rgba = vec![0xABu8; 4 * 2 * 4];
-        let valid = encode_owor(4, 2, 77_001, &rgba);
-        writer.write_slot(&valid, 0)?;
+        let hdr = owo_ctl::owor::encode_owor_header(4, 2, 77_001, rgba.len())?;
+        writer.write_slot_vectored(&[&hdr, &rgba], 0)?;
 
         match rx.poll_frame_status() {
             PrintShmPoll::Frame(frame) => {
