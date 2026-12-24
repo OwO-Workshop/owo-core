@@ -61,7 +61,7 @@ MUX_BIN_PATH="${CARGO_TARGET_DIR:-$ROOT_DIR/target}/debug/owo-mux"
 bash scripts/package-mux-app.sh --check --no-sign --binary "$MUX_BIN_PATH"
 bash scripts/package-buddy-app.sh --check --no-sign
 python3 -B scripts/test_codesign_owo.py
-# #297: embedded-fun-assets must stay deleted and all 10 built-in biome packs must validate strictly.
+# #297 / #537: embedded-fun-assets must stay deleted and all 14 built-in biome packs must validate strictly.
 for check_file in crates/owo-mux/Cargo.toml scripts/dev-swap.sh scripts/dev-watch.sh scripts/cutting_edge.py; do
   if grep -Fq 'embedded-fun-assets' "$check_file"; then
     echo "ERROR: $check_file must not reference deleted embedded-fun-assets feature (#297)" >&2
@@ -69,6 +69,10 @@ for check_file in crates/owo-mux/Cargo.toml scripts/dev-swap.sh scripts/dev-watc
   fi
 done
 SHIPPED_BIOMES=(
+  slate-dark
+  graphite
+  paper-light
+  nord-clean
   ancient-temple
   space
   christmas

@@ -1,0 +1,36 @@
+{
+  "schema": "owo.biome-pack.v2",
+  "id": "graphite",
+  "name": "Graphite",
+  "short_label": "Graphite",
+  "tag": "NEUTRAL MONO",
+  "mode": "boring",
+  "chrome_style": "minimal",
+  "show_habitat": false,
+  "palette": {
+    "bg": "#141416",
+    "surface": "#17171b",
+    "chrome": "#212126",
+    "panel2": "#25252b",
+    "term_bg": "#111113",
+    "border": "#32323a",
+    "border_hi": "#52525e",
+    "text": "#ececef",
+    "muted": "#93939f",
+    "accent": "#a1a1aa",
+    "accent2": "#71717a",
+    "ok": "#4ade80",
+    "warn": "#fbbf24",
+    "err": "#f87171",
+    "idle": "#71717a",
+    "glow": "#a1a1aa24"
+  },
+  "frame_style": {
+    "border_width": 1,
+    "border_radius": 4
+  },
+  "backdrop_fx": {
+    "preset": "none"
+  },
+  "speak_pill_skin": "minimal"
+}

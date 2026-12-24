@@ -5,6 +5,8 @@
   "short_label": "Arcade",
   "tag": "CRT + NEON",
   "mode": "pixel",
+  "chrome_style": "pixel",
+  "show_habitat": true,
   "palette": {
     "bg": "#0b0614",
     "surface": "#150c26",

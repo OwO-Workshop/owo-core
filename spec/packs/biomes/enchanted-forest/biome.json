@@ -5,6 +5,8 @@
   "short_label": "Forest",
   "tag": "SHROOMS + SPORE",
   "mode": "pixel",
+  "chrome_style": "pixel",
+  "show_habitat": true,
   "palette": {
     "bg": "#0b130e",
     "surface": "#152118",

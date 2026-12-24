@@ -5,6 +5,8 @@
   "short_label": "July 4th",
   "tag": "FIREWORKS + BUNTING",
   "mode": "pixel",
+  "chrome_style": "pixel",
+  "show_habitat": true,
   "palette": {
     "bg": "#0b1124",
     "surface": "#131c38",

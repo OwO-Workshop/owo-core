@@ -1,0 +1,36 @@
+{
+  "schema": "owo.biome-pack.v2",
+  "id": "nord-clean",
+  "name": "Nord Clean",
+  "short_label": "Nord Clean",
+  "tag": "ARCTIC SLATE",
+  "mode": "boring",
+  "chrome_style": "minimal",
+  "show_habitat": false,
+  "palette": {
+    "bg": "#242933",
+    "surface": "#272c36",
+    "chrome": "#343b49",
+    "panel2": "#3b4252",
+    "term_bg": "#20252e",
+    "border": "#434c5e",
+    "border_hi": "#616e88",
+    "text": "#eceff4",
+    "muted": "#9aa7bd",
+    "accent": "#88c0d0",
+    "accent2": "#81a1c1",
+    "ok": "#a3be8c",
+    "warn": "#ebcb8b",
+    "err": "#bf616a",
+    "idle": "#7b88a1",
+    "glow": "#88c0d02e"
+  },
+  "frame_style": {
+    "border_width": 1,
+    "border_radius": 4
+  },
+  "backdrop_fx": {
+    "preset": "none"
+  },
+  "speak_pill_skin": "minimal"
+}

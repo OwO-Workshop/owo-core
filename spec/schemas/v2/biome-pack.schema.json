@@ -12,31 +12,102 @@
     "mode",
     "palette"
   ],
-  "if": {
-    "properties": {
-      "mode": {
-        "const": "pixel"
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "mode": {
+            "const": "pixel"
+          },
+          "frame_style": {
+            "type": "object"
+          }
+        },
+        "required": [
+          "mode",
+          "frame_style"
+        ]
       },
-      "frame_style": {
-        "type": "object"
+      "then": {
+        "properties": {
+          "frame_style": {
+            "properties": {
+              "border_radius": {
+                "const": 0
+              }
+            }
+          }
+        }
       }
     },
-    "required": [
-      "mode",
-      "frame_style"
-    ]
-  },
-  "then": {
-    "properties": {
-      "frame_style": {
+    {
+      "if": {
         "properties": {
-          "border_radius": {
-            "const": 0
+          "chrome_style": {
+            "const": "pixel"
+          },
+          "frame_style": {
+            "type": "object"
+          }
+        },
+        "required": [
+          "chrome_style",
+          "frame_style"
+        ]
+      },
+      "then": {
+        "properties": {
+          "frame_style": {
+            "properties": {
+              "border_radius": {
+                "const": 0
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "mode": {
+            "const": "boring"
+          }
+        },
+        "required": [
+          "mode",
+          "chrome_style"
+        ]
+      },
+      "then": {
+        "properties": {
+          "chrome_style": {
+            "const": "minimal"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "mode": {
+            "const": "pixel"
+          }
+        },
+        "required": [
+          "mode",
+          "chrome_style"
+        ]
+      },
+      "then": {
+        "properties": {
+          "chrome_style": {
+            "const": "pixel"
           }
         }
       }
     }
-  },
+  ],
   "properties": {
     "schema": {
       "type": "string",
@@ -70,6 +141,16 @@
         "boring",
         "pixel"
       ]
+    },
+    "chrome_style": {
+      "type": "string",
+      "enum": [
+        "minimal",
+        "pixel"
+      ]
+    },
+    "show_habitat": {
+      "type": "boolean"
     },
     "palette": {
       "type": "object",

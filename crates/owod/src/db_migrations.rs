@@ -26,7 +26,7 @@ pub const OWO_LOG_DB_FILENAME: &str = "owo-log.db";
 pub const DB_VERSIONS_FILENAME: &str = "db-versions.json";
 
 /// Current `PRAGMA user_version` schema version for `owo.db`.
-pub const OWO_DB_SCHEMA_VERSION: u32 = 1;
+pub const OWO_DB_SCHEMA_VERSION: u32 = 2;
 
 /// SQLite 3 file header magic bytes (`[0..16]`).
 pub const SQLITE_MAGIC: &[u8; 16] = b"SQLite format 3\0";
@@ -254,12 +254,16 @@ pub struct DbVersionRecord {
     pub extra: Map<String, Value>,
 }
 
-/// Genesis (`v1`) schema for `owo.db`: strictly display-blind generic tables
-/// (`config_kv`, `config_meta`, `config_history`, `components`, `hosts`, `workspaces`).
-const OWO_DB_MIGRATIONS: [Migration; 1] = [Migration {
-    version: OWO_DB_SCHEMA_VERSION,
-    name: "genesis_config_and_registry",
-    sql: r#"
+/// Forward-only schema migrations for `owo.db`:
+/// - `v1`: Genesis display-blind tables (`config_kv`, `config_meta`, `config_history`,
+///   `components`, `hosts`, `workspaces`).
+/// - `v2`: Unify legacy `display.mode` / `display.palette` into canonical `display.biome`
+///   with a single compensating `config_history` revision when any row changes.
+const OWO_DB_MIGRATIONS: [Migration; 2] = [
+    Migration {
+        version: 1,
+        name: "genesis_config_and_registry",
+        sql: r#"
 CREATE TABLE IF NOT EXISTS config_meta (
     id INTEGER PRIMARY KEY CHECK (id = 1),
     current_rev INTEGER NOT NULL DEFAULT 0
@@ -317,7 +321,148 @@ CREATE TABLE IF NOT EXISTS workspaces (
     PRIMARY KEY (host_id, workspace_id)
 );
 "#,
-}];
+    },
+    Migration {
+        version: 2,
+        name: "unify_display_biome_v2",
+        sql: r#"
+CREATE TEMP TABLE _owo_v2_mig AS
+WITH raw AS (
+    SELECT
+        (SELECT value_json FROM config_kv WHERE key = 'display.mode') AS mode_raw,
+        (SELECT value_json FROM config_kv WHERE key = 'display.palette') AS pal_raw,
+        (SELECT value_json FROM config_kv WHERE key = 'display.biome') AS biome_raw,
+        (SELECT current_rev FROM config_meta WHERE id = 1) AS cur_rev,
+        MAX(0, CAST((julianday('now') - 2440587.5) * 86400000 AS INTEGER)) AS ts_ms
+),
+parsed AS (
+    SELECT
+        mode_raw,
+        pal_raw,
+        biome_raw,
+        cur_rev,
+        ts_ms,
+        CASE
+            WHEN mode_raw IS NOT NULL AND json_valid(mode_raw) AND json_type(mode_raw) = 'text'
+            THEN trim(json_extract(mode_raw, '$'))
+            ELSE NULL
+        END AS mode_str,
+        CASE
+            WHEN pal_raw IS NOT NULL AND json_valid(pal_raw) AND json_type(pal_raw) = 'text'
+            THEN trim(json_extract(pal_raw, '$'))
+            ELSE NULL
+        END AS pal_str,
+        CASE
+            WHEN biome_raw IS NOT NULL AND json_valid(biome_raw) AND json_type(biome_raw) = 'text'
+            THEN trim(json_extract(biome_raw, '$'))
+            ELSE NULL
+        END AS biome_str
+    FROM raw
+),
+plan AS (
+    SELECT
+        mode_raw,
+        pal_raw,
+        biome_raw,
+        cur_rev + 1 AS next_rev,
+        ts_ms,
+        'migration-v2-unify-display-biome-' || (cur_rev + 1) AS batch_id,
+        CASE
+            WHEN mode_str = 'boring'
+                 OR (mode_raw IS NULL AND pal_raw IS NOT NULL AND biome_raw IS NULL) THEN
+                CASE
+                    WHEN pal_str IS NULL OR pal_str IN ('', 'default', 'slate') THEN 'slate-dark'
+                    ELSE pal_str
+                END
+            WHEN mode_str = 'fun' THEN
+                CASE
+                    WHEN biome_str IS NOT NULL
+                         AND biome_str != ''
+                         AND biome_str NOT IN (
+                             'slate-dark', 'graphite', 'paper-light', 'nord-clean',
+                             'default', 'slate', 'slate-enterprise'
+                         )
+                    THEN biome_str
+                    ELSE 'ancient-temple'
+                END
+            ELSE NULL
+        END AS target_biome,
+        CASE
+            WHEN mode_str IN ('boring', 'fun') THEN 1
+            ELSE 0
+        END AS remove_mode,
+        CASE
+            WHEN (mode_str IN ('boring', 'fun') OR (mode_raw IS NULL AND biome_raw IS NULL))
+                 AND pal_raw IS NOT NULL
+            THEN 1
+            ELSE 0
+        END AS remove_palette
+    FROM parsed
+)
+SELECT
+    mode_raw,
+    pal_raw,
+    biome_raw,
+    next_rev,
+    ts_ms,
+    batch_id,
+    CASE WHEN target_biome IS NOT NULL THEN json_quote(target_biome) ELSE NULL END AS target_biome_json,
+    CASE
+        WHEN target_biome IS NOT NULL
+             AND (biome_raw IS NULL OR biome_raw != json_quote(target_biome))
+        THEN 1
+        ELSE 0
+    END AS write_biome,
+    remove_mode,
+    remove_palette
+FROM plan;
+
+UPDATE config_meta
+SET current_rev = (SELECT next_rev FROM _owo_v2_mig)
+WHERE id = 1
+  AND EXISTS (
+      SELECT 1 FROM _owo_v2_mig
+      WHERE write_biome = 1 OR remove_mode = 1 OR remove_palette = 1
+  );
+
+INSERT INTO config_kv (key, value_json, rev, updated_ts_ms, actor_id, origin_client_id)
+SELECT 'display.biome', target_biome_json, next_rev, ts_ms, 'owod-migration', NULL
+FROM _owo_v2_mig
+WHERE write_biome = 1
+ON CONFLICT(key) DO UPDATE SET
+    value_json = excluded.value_json,
+    rev = excluded.rev,
+    updated_ts_ms = excluded.updated_ts_ms,
+    actor_id = excluded.actor_id,
+    origin_client_id = excluded.origin_client_id;
+
+INSERT INTO config_history (rev, key, old_val, new_val, deleted, actor_id, origin_client_id, batch_id, tag, ts_ms)
+SELECT next_rev, 'display.biome', biome_raw, target_biome_json, 0, 'owod-migration', NULL, batch_id, 'migration-v2', ts_ms
+FROM _owo_v2_mig
+WHERE write_biome = 1;
+
+DELETE FROM config_kv
+WHERE key = 'display.mode'
+  AND EXISTS (SELECT 1 FROM _owo_v2_mig WHERE remove_mode = 1);
+
+INSERT INTO config_history (rev, key, old_val, new_val, deleted, actor_id, origin_client_id, batch_id, tag, ts_ms)
+SELECT next_rev, 'display.mode', mode_raw, 'null', 1, 'owod-migration', NULL, batch_id, 'migration-v2', ts_ms
+FROM _owo_v2_mig
+WHERE remove_mode = 1;
+
+DELETE FROM config_kv
+WHERE key = 'display.palette'
+  AND EXISTS (SELECT 1 FROM _owo_v2_mig WHERE remove_palette = 1);
+
+INSERT INTO config_history (rev, key, old_val, new_val, deleted, actor_id, origin_client_id, batch_id, tag, ts_ms)
+SELECT next_rev, 'display.palette', pal_raw, 'null', 1, 'owod-migration', NULL, batch_id, 'migration-v2', ts_ms
+FROM _owo_v2_mig
+WHERE remove_palette = 1;
+
+DROP TABLE _owo_v2_mig;
+"#,
+    },
+];
 
 /// Returns the canonical forward-only migration table for `owo.db`.
 #[must_use]

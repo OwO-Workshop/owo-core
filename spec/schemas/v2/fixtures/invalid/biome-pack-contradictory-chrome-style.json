@@ -1,0 +1,18 @@
+{
+  "schema": "owo.biome-pack.v2",
+  "id": "contradictory-chrome",
+  "name": "Contradictory Chrome",
+  "mode": "boring",
+  "chrome_style": "pixel",
+  "show_habitat": false,
+  "palette": {
+    "bg": "#0f1117",
+    "surface": "#12151d",
+    "chrome": "#1a1e29",
+    "border": "#2b3242",
+    "accent": "#5b8def",
+    "glow": "#5b8def2e",
+    "text": "#e6eaf2",
+    "muted": "#8b95a8"
+  }
+}

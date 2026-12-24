@@ -9,7 +9,7 @@ use crate::fs_safe::{
 };
 use crate::model::{
     AudioPack, AudioRef, BackdropCreatureSpec, BackdropLayersSpec, BackdropParticlesSpec,
-    BiomeMode, BiomeOrnaments, BiomePack, BuddyPersonality, DeleteFx, DeleteFxSpec,
+    BiomeMode, BiomeOrnaments, BiomePack, BuddyPersonality, ChromeStyle, DeleteFx, DeleteFxSpec,
     FrameTextureSpec, GearPack, HabitatDioramaSpec, HabitatExtraSpec, HallwaySconcesSpec,
     OrnamentPlacement, OrnamentSpec, PackManifest, PropPack, PropRef, SkinMode, SkinPack,
     SpriteDescriptor, ToneStep, VisualSlot, SCHEMA_AUDIO, SCHEMA_BIOME, SCHEMA_BIOME_V2,
@@ -712,6 +712,21 @@ fn validate_biome_manifest(biome: &BiomePack, strict: bool) -> Result<(), PackEr
             });
         }
     }
+    match (biome.mode, biome.chrome_style) {
+        (BiomeMode::Boring, Some(ChromeStyle::Pixel)) => {
+            return Err(PackError::SchemaViolation {
+                field: "biome.chrome_style".to_owned(),
+                reason: "mode 'boring' requires chrome_style 'minimal'".to_owned(),
+            });
+        }
+        (BiomeMode::Pixel, Some(ChromeStyle::Minimal)) => {
+            return Err(PackError::SchemaViolation {
+                field: "biome.chrome_style".to_owned(),
+                reason: "mode 'pixel' requires chrome_style 'pixel'".to_owned(),
+            });
+        }
+        _ => {}
+    }
 
     let p = &biome.palette;
     check_no_extra("biome.palette", &p.extra, strict)?;
@@ -770,10 +785,10 @@ fn validate_biome_manifest(biome: &BiomePack, strict: bool) -> Result<(), PackEr
                     reason: "must be 0..=4".to_owned(),
                 });
             }
-            if biome.mode == BiomeMode::Pixel && br != 0 {
+            if biome.effective_chrome_style() == ChromeStyle::Pixel && br != 0 {
                 return Err(PackError::SchemaViolation {
                     field: "frame_style.border_radius".to_owned(),
-                    reason: "pixel mode requires border_radius == 0".to_owned(),
+                    reason: "pixel chrome_style requires border_radius == 0".to_owned(),
                 });
             }
         }

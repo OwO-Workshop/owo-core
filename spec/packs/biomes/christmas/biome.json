@@ -5,6 +5,8 @@
   "short_label": "Xmas",
   "tag": "SNOW + PINE",
   "mode": "pixel",
+  "chrome_style": "pixel",
+  "show_habitat": true,
   "biome_auto_hat": "santa",
   "palette": {
     "bg": "#121714",

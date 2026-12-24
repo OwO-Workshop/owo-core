@@ -128,6 +128,10 @@ pub struct BiomePack {
     #[serde(default)]
     pub tag: Option<String>,
     pub mode: BiomeMode,
+    #[serde(default)]
+    pub chrome_style: Option<ChromeStyle>,
+    #[serde(default)]
+    pub show_habitat: Option<bool>,
     pub palette: Palette,
     #[serde(default)]
     pub frame_style: Option<FrameStyle>,
@@ -156,6 +160,28 @@ pub struct BiomePack {
 }
 
 impl BiomePack {
+    /// Returns the effective chrome style (`chrome_style` if specified, otherwise derived from `mode`).
+    #[must_use]
+    pub const fn effective_chrome_style(&self) -> ChromeStyle {
+        match self.chrome_style {
+            Some(style) => style,
+            None => match self.mode {
+                BiomeMode::Boring => ChromeStyle::Minimal,
+                BiomeMode::Pixel => ChromeStyle::Pixel,
+            },
+        }
+    }
+
+    /// Returns whether the habitat diorama should be shown (`show_habitat` if specified,
+    /// otherwise `true` for `ChromeStyle::Pixel` and `false` for `ChromeStyle::Minimal`).
+    #[must_use]
+    pub const fn effective_show_habitat(&self) -> bool {
+        match self.show_habitat {
+            Some(show) => show,
+            None => matches!(self.effective_chrome_style(), ChromeStyle::Pixel),
+        }
+    }
+
     /// Collects all relative PNG asset paths referenced by `owo.biome-pack.v2` visual trees
     /// (`backdrop_fx.layers`, `rooms.habitat_diorama`, `ornaments`).
     #[must_use]
@@ -273,6 +299,13 @@ impl BiomePack {
 #[serde(rename_all = "snake_case")]
 pub enum BiomeMode {
     Boring,
+    Pixel,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChromeStyle {
+    Minimal,
     Pixel,
 }
 
