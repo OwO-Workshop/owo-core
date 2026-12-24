@@ -52,33 +52,30 @@
     },
     {
       "if": {
-        "properties": {
-          "chrome_style": {
-            "const": "minimal"
-          }
-        },
-        "required": [
-          "chrome_style"
-        ]
-      },
-      "then": {
-        "properties": {
-          "ornaments": {
-            "maxItems": 0
-          }
+        "not": {
+          "anyOf": [
+            {
+              "properties": {
+                "chrome_style": {
+                  "const": "pixel"
+                }
+              },
+              "required": [
+                "chrome_style"
+              ]
+            },
+            {
+              "properties": {
+                "mode": {
+                  "const": "fun"
+                }
+              },
+              "required": [
+                "mode"
+              ]
+            }
+          ]
         }
-      }
-    },
-    {
-      "if": {
-        "properties": {
-          "mode": {
-            "const": "boring"
-          }
-        },
-        "required": [
-          "mode"
-        ]
       },
       "then": {
         "properties": {
@@ -92,25 +89,59 @@
       "if": {
         "allOf": [
           {
-            "not": {
-              "required": [
-                "chrome_style"
-              ]
-            }
+            "anyOf": [
+              {
+                "properties": {
+                  "chrome_style": {
+                    "const": "pixel"
+                  }
+                },
+                "required": [
+                  "chrome_style"
+                ]
+              },
+              {
+                "properties": {
+                  "mode": {
+                    "const": "fun"
+                  }
+                },
+                "required": [
+                  "mode"
+                ]
+              }
+            ]
           },
           {
-            "not": {
-              "required": [
-                "mode"
-              ]
-            }
+            "properties": {
+              "chrome": {
+                "type": "object",
+                "not": {
+                  "properties": {
+                    "pixel_snapped": {
+                      "const": false
+                    }
+                  },
+                  "required": [
+                    "pixel_snapped"
+                  ]
+                }
+              }
+            },
+            "required": [
+              "chrome"
+            ]
           }
         ]
       },
       "then": {
         "properties": {
-          "ornaments": {
-            "maxItems": 0
+          "chrome": {
+            "properties": {
+              "corner_radius_px": {
+                "const": 0
+              }
+            }
           }
         }
       }

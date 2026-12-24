@@ -13,9 +13,8 @@ use owo_ctl::{Clock, ConfigSetEntry, ErrorCode, LogLevel, REDACTED};
 use serde_json::{Value, json};
 
 use owod::config_store::{
-    BUILTIN_MINIMAL_BIOME_IDS, ConfigHistoryFilter, ConfigSchemaField, ConfigSchemaRegistry,
-    ConfigStore, ConfigStoreError, ConfigValueType, ConfigWriteRequest, DEFAULT_BIOME_ID,
-    DEFAULT_PIXEL_BIOME_ID, is_minimal_biome_id,
+    ConfigHistoryFilter, ConfigSchemaField, ConfigSchemaRegistry, ConfigStore, ConfigStoreError,
+    ConfigValueType, ConfigWriteRequest, DEFAULT_BIOME_ID,
 };
 use owod::db_migrations::{
     DB_VERSIONS_FILENAME, DbError, DbOpenOptions, Migration, OWO_DB_SCHEMA_VERSION,
@@ -2294,29 +2293,9 @@ fn ticket_537_v1_to_v2_migration_branches_and_pre_v2_rollback()
 }
 
 #[test]
-fn ticket_540_display_biome_has_no_legacy_alias_projection_and_helpers_hold()
+fn ticket_540_display_biome_has_no_legacy_alias_projection()
 -> Result<(), Box<dyn std::error::Error>> {
     assert_eq!(DEFAULT_BIOME_ID, "slate-dark");
-    assert_eq!(DEFAULT_PIXEL_BIOME_ID, "ancient-temple");
-    assert_eq!(
-        BUILTIN_MINIMAL_BIOME_IDS,
-        &["slate-dark", "graphite", "paper-light", "nord-clean"]
-    );
-    for id in [
-        "slate-dark",
-        "graphite",
-        "paper-light",
-        "nord-clean",
-        "default",
-        "slate",
-        "slate-enterprise",
-        " slate-dark ",
-    ] {
-        assert!(is_minimal_biome_id(id), "{id} must be minimal");
-    }
-    for id in ["ancient-temple", "space", "cyber-arcade", "custom-pixel"] {
-        assert!(!is_minimal_biome_id(id), "{id} must be pixel");
-    }
 
     let dir = TempTestDir::new("b3b-no-compat-alias")?;
     let db_path = dir.path().join("owo.db");

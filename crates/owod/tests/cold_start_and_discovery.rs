@@ -1080,13 +1080,24 @@ fn a6_3_stream_open_and_buddy_enabled_flip_cold_start_buddy() -> TestResult {
     )?;
     assert_eq!(launcher2.start_calls.load(Ordering::SeqCst), 0);
 
-    // Retired legacy `display.mode = "fun"` key must never trigger a `buddy` cold-start.
+    // Retired legacy `display.mode = "fun"` and `dry_run: true` must never trigger a `buddy` cold-start.
     let _ = cli2.call(
         "config.set",
         to_map(json!({
             "entries": [{ "key": "display.mode", "value": "fun" }]
         }))?,
     )?;
+    let _ = cli2.call(
+        "config.set",
+        to_map(json!({
+            "entries": [{ "key": "buddy.enabled", "value": true }],
+            "dry_run": true
+        }))?,
+    )?;
+    assert!(
+        started_rx.recv_timeout(Duration::from_millis(100)).is_err(),
+        "non-triggering config.set calls must not asynchronously launch buddy"
+    );
     assert_eq!(launcher2.start_calls.load(Ordering::SeqCst), 0);
 
     let _ = cli2.call(

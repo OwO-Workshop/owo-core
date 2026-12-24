@@ -24,23 +24,6 @@ pub const MAX_BATCH_ENTRIES: usize = 4_096;
 /// Canonical default unified biome slug (Boring-by-default minimal clean theme).
 pub const DEFAULT_BIOME_ID: &str = "slate-dark";
 
-/// Default pixel biome slug used as fallback when no pixel biome is persisted.
-pub const DEFAULT_PIXEL_BIOME_ID: &str = "ancient-temple";
-
-/// Built-in minimal clean biome slugs shipped in `spec/packs/biomes/`.
-pub const BUILTIN_MINIMAL_BIOME_IDS: &[&str] =
-    &["slate-dark", "graphite", "paper-light", "nord-clean"];
-
-const KEY_DISPLAY_BIOME: &str = "display.biome";
-
-/// Returns `true` when `biome_id` identifies a built-in minimal clean biome or legacy Boring alias.
-#[must_use]
-pub fn is_minimal_biome_id(biome_id: &str) -> bool {
-    let trimmed = biome_id.trim();
-    BUILTIN_MINIMAL_BIOME_IDS.contains(&trimmed)
-        || matches!(trimmed, "default" | "slate" | "slate-enterprise")
-}
-
 /// Normalized sensitive key segments that classify an unregistered config key as secret-typed
 /// (`CHARTER.md` §10.6, `ADR-0002`). Hyphens are normalized to underscores before matching.
 const SECRET_KEY_SEGMENTS: &[&str] = &[
@@ -220,7 +203,7 @@ impl ConfigSchemaRegistry {
         let mut reg = Self::new();
         let defaults = [
             ConfigSchemaField {
-                key: KEY_DISPLAY_BIOME.to_owned(),
+                key: "display.biome".to_owned(),
                 value_type: ConfigValueType::String,
                 default_value: Some(Value::String(DEFAULT_BIOME_ID.to_owned())),
                 description: "Active unified biome slug (minimal clean theme or pixel biome)"
@@ -1024,7 +1007,16 @@ impl ConfigStore {
         match row {
             None => Ok(None),
             Some((k, val_json, rev, ts, actor_id, origin_client_id)) => {
-                decode_entry_snapshot(k, &val_json, rev, ts, actor_id, origin_client_id).map(Some)
+                let value: Value = serde_json::from_str(&val_json)
+                    .map_err(|err| ConfigStoreError::json("decode config_kv value", err))?;
+                Ok(Some(ConfigEntrySnapshot {
+                    key: k,
+                    value,
+                    rev: parse_nonneg_u64(rev, "config_kv.rev")?,
+                    updated_ts_ms: parse_nonneg_u64(ts, "config_kv.updated_ts_ms")?,
+                    actor_id,
+                    origin_client_id,
+                }))
             }
         }
     }
@@ -1783,26 +1775,6 @@ impl ConfigStore {
     pub fn write_lkg(&self) -> Result<PathBuf, ConfigStoreError> {
         Ok(write_lkg_checkpoint(&self.conn, &self.db_path)?)
     }
-}
-
-fn decode_entry_snapshot(
-    key: String,
-    val_json: &str,
-    rev: i64,
-    ts: i64,
-    actor_id: String,
-    origin_client_id: Option<String>,
-) -> Result<ConfigEntrySnapshot, ConfigStoreError> {
-    let value: Value = serde_json::from_str(val_json)
-        .map_err(|err| ConfigStoreError::json("decode config_kv value", err))?;
-    Ok(ConfigEntrySnapshot {
-        key,
-        value,
-        rev: parse_nonneg_u64(rev, "config_kv.rev")?,
-        updated_ts_ms: parse_nonneg_u64(ts, "config_kv.updated_ts_ms")?,
-        actor_id,
-        origin_client_id,
-    })
 }
 
 fn parse_nonneg_u64(raw: i64, column: &str) -> Result<u64, ConfigStoreError> {

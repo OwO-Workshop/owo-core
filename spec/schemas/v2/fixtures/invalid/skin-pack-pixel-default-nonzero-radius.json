@@ -1,0 +1,8 @@
+{
+  "schema": "owo.skin-pack.v1",
+  "id": "pixel-default-nonzero-radius",
+  "chrome_style": "pixel",
+  "chrome": {
+    "corner_radius_px": 4
+  }
+}

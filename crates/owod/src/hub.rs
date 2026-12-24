@@ -2980,6 +2980,7 @@ enum WorkerCompletion {
         req_id: u64,
         result: Result<Map<String, Value>, CtlError>,
         config_changed: Option<Box<ConfigWriteOutcome>>,
+        start_buddy_for_enabled: bool,
         journal: Option<Box<RpcJournalEntry>>,
     },
 }
@@ -3192,6 +3193,7 @@ fn execute_worker_job(job: WorkerJob) -> WorkerCompletion {
                 req_id,
                 result,
                 config_changed: None,
+                start_buddy_for_enabled: false,
                 journal: None,
             }
         }
@@ -3218,6 +3220,33 @@ fn execute_worker_job(job: WorkerJob) -> WorkerCompletion {
                 params,
             ) {
                 Ok((out, changed)) => {
+                    let flipped_buddy_enabled = changed.as_ref().is_some_and(|o| {
+                        !o.dry_run
+                            && !o.no_op
+                            && o.changed_keys.iter().any(|k| k == "buddy.enabled")
+                    });
+                    let start_buddy_for_enabled = if flipped_buddy_enabled {
+                        match store.lock() {
+                            Ok(guard) => match guard.get("buddy.enabled") {
+                                Ok(Some(entry)) => entry.value.as_bool() == Some(true),
+                                Ok(None) => false,
+                                Err(err) => {
+                                    eprintln!(
+                                        "owod: failed to read buddy.enabled after config write: {err}"
+                                    );
+                                    false
+                                }
+                            },
+                            Err(_) => {
+                                eprintln!(
+                                    "owod: config_store lock poisoned while checking buddy.enabled"
+                                );
+                                false
+                            }
+                        }
+                    } else {
+                        false
+                    };
                     let journal = if changed.as_ref().is_some_and(|o| !o.dry_run) {
                         journal_params.map(|raw_params| {
                             Box::new(RpcJournalEntry {
@@ -3235,6 +3264,7 @@ fn execute_worker_job(job: WorkerJob) -> WorkerCompletion {
                         req_id,
                         result: Ok(out),
                         config_changed: changed.map(Box::new),
+                        start_buddy_for_enabled,
                         journal,
                     }
                 }
@@ -3243,6 +3273,7 @@ fn execute_worker_job(job: WorkerJob) -> WorkerCompletion {
                     req_id,
                     result: Err(err),
                     config_changed: None,
+                    start_buddy_for_enabled: false,
                     journal: None,
                 },
             }
@@ -4184,28 +4215,14 @@ impl ReactorRuntime {
                     req_id,
                     result,
                     config_changed,
+                    start_buddy_for_enabled,
                     journal,
                 } => {
-                    let mut start_buddy_for_enabled = false;
                     if config_changed.is_some() || journal.is_some() {
                         if let Ok(mut guard) = self.hub.lock() {
                             if let Some(outcome) = config_changed {
-                                let flipped_buddy_enabled = !outcome.dry_run
-                                    && !outcome.no_op
-                                    && outcome.changed_keys.iter().any(|k| k == "buddy.enabled");
                                 guard.emit_config_changed(&outcome);
                                 need_flush_subs = true;
-                                if flipped_buddy_enabled
-                                    && guard
-                                        .config_store
-                                        .lock()
-                                        .ok()
-                                        .and_then(|s| s.get("buddy.enabled").ok().flatten())
-                                        .and_then(|entry| entry.value.as_bool())
-                                        == Some(true)
-                                {
-                                    start_buddy_for_enabled = true;
-                                }
                             }
                             if let Some(entry) = journal {
                                 guard.record_rpc_journal(

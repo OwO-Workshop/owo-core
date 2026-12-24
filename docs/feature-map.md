@@ -126,4 +126,4 @@ When any daemon has commit skew, a core daemon is offline, or a required permiss
 | Request macOS permission | `⌘M` → **Request** / **Open Settings** | `owo <svc> request_permission --json '{"permission":"...","mode":"auto"}'` | `owo_<svc>_request_permission` |
 | Undo / rollback settings | `⌘,` → **Undo** / revision chip | `owo config undo` / `owo config rollback` | `owo_config_undo` / `owo_config_rollback` |
 | Switch Biome | `⌘,` → **Biome** picker (`display.biome`) | `owo config set display.biome=slate-dark` | `owo_config_set` |
-| Toggle OwO Buddy | `⌘,` → **Buddy Enabled** (`buddy.enabled`) | `owo config set buddy.enabled=false` | `owo_config_set` |
+| Toggle OwO Buddy | `⌘,` → **Buddy Actor Enabled** (`buddy.enabled`) | `owo config set buddy.enabled=false` | `owo_config_set` |
