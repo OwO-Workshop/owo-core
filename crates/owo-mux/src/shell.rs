@@ -569,7 +569,7 @@ fn mux_token_looks_secret(tok: &str) -> bool {
     false
 }
 
-/// Active Master OwO Helper brain selector (`auto | buddy | agy | claude | codex | off`).
+/// Active Master OwO Helper brain selector (`auto | buddy | agy | claude | codex | pi | off`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum HelperBrainSelection {
     #[default]
@@ -578,6 +578,7 @@ pub enum HelperBrainSelection {
     Agy,
     Claude,
     Codex,
+    Pi,
     Off,
 }
 
@@ -590,6 +591,7 @@ impl HelperBrainSelection {
             "agy" | "gemini" => Some(Self::Agy),
             "claude" => Some(Self::Claude),
             "codex" => Some(Self::Codex),
+            "pi" => Some(Self::Pi),
             "off" | "none" | "disabled" => Some(Self::Off),
             _ => None,
         }
@@ -603,6 +605,7 @@ impl HelperBrainSelection {
             Self::Agy => "agy",
             Self::Claude => "claude",
             Self::Codex => "codex",
+            Self::Pi => "pi",
             Self::Off => "off",
         }
     }
@@ -614,9 +617,158 @@ impl HelperBrainSelection {
             Self::Agy => Some("AGY"),
             Self::Claude => Some("CLAUDE"),
             Self::Codex => Some("CODEX"),
+            Self::Pi => Some("PI"),
             Self::Auto | Self::Off => None,
         }
     }
+}
+
+/// Interactive Pillar 5 Micro-Approval Card method surfaced by `owo-ptyd` (`pi --mode rpc`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HelperApprovalMethod {
+    Confirm,
+    Select,
+    Input,
+    Editor,
+}
+
+impl HelperApprovalMethod {
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "confirm" => Some(Self::Confirm),
+            "select" => Some(Self::Select),
+            "input" => Some(Self::Input),
+            "editor" => Some(Self::Editor),
+            _ => None,
+        }
+    }
+}
+
+/// Decision dispatched strictly via `ptyd.helper { op: "approve" }`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HelperApprovalDecision {
+    Allow,
+    Deny,
+    Value,
+}
+
+impl HelperApprovalDecision {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Allow => "allow",
+            Self::Deny => "deny",
+            Self::Value => "value",
+        }
+    }
+}
+
+/// Sanitized inline Pillar 5 Micro-Approval Card rendered inside the Master OwO Helper modal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HelperPendingApproval {
+    pub turn_id: u64,
+    pub approval_id: String,
+    pub method: HelperApprovalMethod,
+    pub title: String,
+    pub message: String,
+    pub options: Vec<String>,
+    pub placeholder: Option<String>,
+    pub prefill: Option<String>,
+    pub expires_unix_ms: Option<u64>,
+}
+
+/// Queued user decision from the inline Master OwO Helper Micro-Approval Card.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HelperApprovalAction {
+    pub turn_id: u64,
+    pub approval_id: String,
+    pub decision: HelperApprovalDecision,
+    pub value: Option<String>,
+}
+
+/// Strips ANSI escapes, C0/C1 controls, and Unicode bidi overrides/isolates from untrusted
+/// approval text before rendering inside OwO Mux (defense-in-depth alongside `owo-ptyd`).
+#[must_use]
+pub fn sanitize_helper_approval_text(raw: &str, max_bytes: usize, allow_newlines: bool) -> String {
+    let mut out = String::with_capacity(raw.len().min(max_bytes));
+    let mut chars = raw.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' {
+            match chars.peek().copied() {
+                Some('[') => {
+                    let _ = chars.next();
+                    for c in chars.by_ref() {
+                        if ('@'..='~').contains(&c) {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    let _ = chars.next();
+                    while let Some(c) = chars.next() {
+                        if c == '\x07' {
+                            break;
+                        }
+                        if c == '\x1b' && chars.peek() == Some(&'\\') {
+                            let _ = chars.next();
+                            break;
+                        }
+                    }
+                }
+                Some('P' | 'X' | '^' | '_') => {
+                    let _ = chars.next();
+                    while let Some(c) = chars.next() {
+                        if c == '\x1b' && chars.peek() == Some(&'\\') {
+                            let _ = chars.next();
+                            break;
+                        }
+                    }
+                }
+                Some(_) => {
+                    let _ = chars.next();
+                }
+                None => {}
+            }
+            continue;
+        }
+        if matches!(
+            ch,
+            '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+        ) {
+            continue;
+        }
+        if ch == '\r' || ch == '\n' {
+            if ch == '\r' && chars.peek() == Some(&'\n') {
+                let _ = chars.next();
+            }
+            if allow_newlines {
+                if out.len() >= max_bytes {
+                    break;
+                }
+                out.push('\n');
+            } else if !out.ends_with(' ') && !out.is_empty() && out.len() < max_bytes {
+                out.push(' ');
+            }
+            continue;
+        }
+        if ch == '\t' {
+            if out.len() >= max_bytes {
+                break;
+            }
+            out.push(' ');
+            continue;
+        }
+        if ch.is_control() {
+            continue;
+        }
+        let len = ch.len_utf8();
+        if out.len().saturating_add(len) > max_bytes {
+            break;
+        }
+        out.push(ch);
+    }
+    out.trim().to_owned()
 }
 
 /// Structured workspace action returned by `owo-buddyd` `buddy.ask`
@@ -1501,6 +1653,11 @@ pub struct BoringShell {
     next_helper_request_id: u64,
     helper_cleared_through_request_id: u64,
     pending_helper_agent_requests: Vec<HelperAgentRequest>,
+    helper_pending_approval: Option<HelperPendingApproval>,
+    helper_approval_selected_idx: usize,
+    helper_approval_input: TextEditor,
+    helper_approval_submitting_id: Option<String>,
+    pending_helper_approval_actions: Vec<HelperApprovalAction>,
     terminal_mouse_button_down: Option<TerminalMouseButton>,
     last_terminal_mouse_cell: Option<(u16, u16)>,
     synced_pty_dims: HashMap<String, (u16, u16)>,
@@ -1695,6 +1852,11 @@ impl BoringShell {
             next_helper_request_id: 1,
             helper_cleared_through_request_id: 0,
             pending_helper_agent_requests: Vec::new(),
+            helper_pending_approval: None,
+            helper_approval_selected_idx: 0,
+            helper_approval_input: TextEditor::new(),
+            helper_approval_submitting_id: None,
+            pending_helper_approval_actions: Vec::new(),
             terminal_mouse_button_down: None,
             last_terminal_mouse_cell: None,
             synced_pty_dims: HashMap::new(),
@@ -1853,6 +2015,11 @@ impl BoringShell {
             next_helper_request_id: 1,
             helper_cleared_through_request_id: 0,
             pending_helper_agent_requests: Vec::new(),
+            helper_pending_approval: None,
+            helper_approval_selected_idx: 0,
+            helper_approval_input: TextEditor::new(),
+            helper_approval_submitting_id: None,
+            pending_helper_approval_actions: Vec::new(),
             terminal_mouse_button_down: None,
             last_terminal_mouse_cell: None,
             synced_pty_dims: HashMap::new(),
@@ -3020,9 +3187,14 @@ impl BoringShell {
             self.command_palette_scroll = 0;
             Ok(format!("{prefix}:command_palette"))
         } else if self.is_helper_modal_open() {
-            self.helper_focused_chip = None;
-            self.helper_editor.insert_str(text);
-            Ok(format!("{prefix}:helper_input"))
+            if self.helper_approval_uses_text_input() {
+                self.helper_approval_input.insert_str(text);
+                Ok(format!("{prefix}:helper_approval_input"))
+            } else {
+                self.helper_focused_chip = None;
+                self.helper_editor.insert_str(text);
+                Ok(format!("{prefix}:helper_input"))
+            }
         } else if self.settings.is_open {
             if self.settings.has_active_edit() {
                 self.settings.append_edit_text(text);
@@ -3889,6 +4061,7 @@ impl BoringShell {
             HelperBrainSelection::Agy
             | HelperBrainSelection::Claude
             | HelperBrainSelection::Codex
+            | HelperBrainSelection::Pi
             | HelperBrainSelection::Off => false,
         }
     }
@@ -3899,6 +4072,7 @@ impl BoringShell {
             HelperBrainSelection::Agy => "BRAIN: AGY".to_owned(),
             HelperBrainSelection::Claude => "BRAIN: CLAUDE".to_owned(),
             HelperBrainSelection::Codex => "BRAIN: CODEX".to_owned(),
+            HelperBrainSelection::Pi => "BRAIN: PI".to_owned(),
             HelperBrainSelection::Off => {
                 let (brain_upper, _) = self.current_helper_brain_label();
                 format!("BRAIN: {brain_upper}")
@@ -3925,6 +4099,7 @@ impl BoringShell {
                 HelperBrainSelection::Agy
                     | HelperBrainSelection::Claude
                     | HelperBrainSelection::Codex
+                    | HelperBrainSelection::Pi
             )
     }
 
@@ -3940,10 +4115,183 @@ impl BoringShell {
             "BRAIN: BUDDY" => HelperBrainSelection::Agy,
             "BRAIN: AGY" => HelperBrainSelection::Claude,
             "BRAIN: CLAUDE" => HelperBrainSelection::Codex,
+            "BRAIN: CODEX" => HelperBrainSelection::Pi,
             _ => HelperBrainSelection::Buddy,
         };
         self.select_helper_brain_from_ui(next);
         next.as_str()
+    }
+
+    /// Returns the currently displayed Pillar 5 inline Micro-Approval Card, if any.
+    #[must_use]
+    pub fn helper_pending_approval(&self) -> Option<&HelperPendingApproval> {
+        self.helper_pending_approval.as_ref()
+    }
+
+    /// Updates the inline Master OwO Helper Micro-Approval Card from `ptyd.helper.approvals`
+    /// or `ptyd.helper.approval_required`, sanitizing all untrusted display fields.
+    pub fn set_helper_pending_approval(&mut self, approval: Option<HelperPendingApproval>) {
+        let sanitized = approval.map(|a| HelperPendingApproval {
+            turn_id: a.turn_id,
+            approval_id: a.approval_id,
+            method: a.method,
+            title: sanitize_helper_approval_text(&a.title, 256, false),
+            message: sanitize_helper_approval_text(&a.message, 2048, true),
+            options: a
+                .options
+                .into_iter()
+                .map(|o| sanitize_helper_approval_text(&o, 256, false))
+                .filter(|o| !o.is_empty())
+                .take(32)
+                .collect(),
+            placeholder: a
+                .placeholder
+                .map(|p| sanitize_helper_approval_text(&p, 256, false))
+                .filter(|p| !p.is_empty()),
+            prefill: a
+                .prefill
+                .map(|p| {
+                    sanitize_helper_approval_text(
+                        &p,
+                        4096,
+                        a.method == HelperApprovalMethod::Editor,
+                    )
+                })
+                .filter(|p| !p.is_empty()),
+            expires_unix_ms: a.expires_unix_ms,
+        });
+        match (&self.helper_pending_approval, &sanitized) {
+            (Some(cur), Some(next)) if cur.approval_id == next.approval_id => {
+                self.helper_pending_approval = sanitized;
+                return;
+            }
+            (None, None) => return,
+            _ => {}
+        }
+        self.helper_approval_selected_idx = 0;
+        self.helper_approval_submitting_id = None;
+        self.helper_approval_input.clear();
+        if let Some(ref next) = sanitized {
+            if let Some(ref prefill) = next.prefill {
+                self.helper_approval_input.insert_str(prefill);
+            }
+        }
+        self.helper_pending_approval = sanitized;
+        self.anim_dirty = true;
+    }
+
+    /// Drains queued inline Micro-Approval Card decisions for `ptyd.helper { op: "approve" }`.
+    pub fn take_helper_approval_actions(&mut self) -> Vec<HelperApprovalAction> {
+        std::mem::take(&mut self.pending_helper_approval_actions)
+    }
+
+    /// Applies the `ptyd.helper { op: "approve" }` RPC outcome to the inline Micro-Approval Card.
+    pub fn apply_helper_approval_result(
+        &mut self,
+        approval_id: &str,
+        result: Result<&str, &str>,
+    ) {
+        if self.helper_approval_submitting_id.as_deref() == Some(approval_id) {
+            self.helper_approval_submitting_id = None;
+        }
+        match result {
+            Ok(decision) => {
+                if self
+                    .helper_pending_approval
+                    .as_ref()
+                    .is_some_and(|a| a.approval_id == approval_id)
+                {
+                    self.helper_pending_approval = None;
+                    self.helper_approval_input.clear();
+                }
+                self.push_helper_line(
+                    HelperLogKind::Ok,
+                    format!("[OK] approval {decision}"),
+                );
+            }
+            Err(err) => {
+                let clean = sanitize_helper_approval_text(err, 256, false);
+                if self
+                    .helper_pending_approval
+                    .as_ref()
+                    .is_some_and(|a| a.approval_id == approval_id)
+                    && (clean.contains("CONFLICT")
+                        || clean.contains("expired")
+                        || clean.contains("already resolved"))
+                {
+                    self.helper_pending_approval = None;
+                    self.helper_approval_input.clear();
+                }
+                self.push_helper_line(
+                    HelperLogKind::Err,
+                    format!("[ERR] approval failed: {clean}"),
+                );
+            }
+        }
+        self.anim_dirty = true;
+    }
+
+    fn helper_approval_uses_text_input(&self) -> bool {
+        self.helper_pending_approval.as_ref().is_some_and(|a| {
+            matches!(
+                a.method,
+                HelperApprovalMethod::Input | HelperApprovalMethod::Editor
+            )
+        })
+    }
+
+    fn queue_helper_approval_decision(
+        &mut self,
+        decision: HelperApprovalDecision,
+        value: Option<String>,
+    ) -> bool {
+        let Some(ref pending) = self.helper_pending_approval else {
+            return false;
+        };
+        if self.helper_approval_submitting_id.as_deref() == Some(pending.approval_id.as_str()) {
+            return false;
+        }
+        self.helper_approval_submitting_id = Some(pending.approval_id.clone());
+        self.pending_helper_approval_actions.push(HelperApprovalAction {
+            turn_id: pending.turn_id,
+            approval_id: pending.approval_id.clone(),
+            decision,
+            value,
+        });
+        self.anim_dirty = true;
+        true
+    }
+
+    fn submit_helper_approval_primary(&mut self) -> bool {
+        let Some(pending) = self.helper_pending_approval.clone() else {
+            return false;
+        };
+        match pending.method {
+            HelperApprovalMethod::Confirm => {
+                self.queue_helper_approval_decision(HelperApprovalDecision::Allow, None)
+            }
+            HelperApprovalMethod::Select => {
+                if let Some(opt) = pending
+                    .options
+                    .get(self.helper_approval_selected_idx.min(pending.options.len().saturating_sub(1)))
+                {
+                    self.queue_helper_approval_decision(
+                        HelperApprovalDecision::Value,
+                        Some(opt.clone()),
+                    )
+                } else {
+                    self.queue_helper_approval_decision(HelperApprovalDecision::Deny, None)
+                }
+            }
+            HelperApprovalMethod::Input | HelperApprovalMethod::Editor => {
+                let text = self.helper_approval_input.text().to_owned();
+                self.queue_helper_approval_decision(HelperApprovalDecision::Value, Some(text))
+            }
+        }
+    }
+
+    fn submit_helper_approval_deny(&mut self) -> bool {
+        self.queue_helper_approval_decision(HelperApprovalDecision::Deny, None)
     }
 
     /// Applies an async `owo-buddyd` `buddy.ask` response, updating reply transcript, buddy pose,
@@ -7337,6 +7685,10 @@ impl BoringShell {
                     .max(self.next_helper_request_id.saturating_sub(1));
                 self.helper_thinking_request_id = None;
                 self.pending_helper_agent_requests.clear();
+                self.helper_pending_approval = None;
+                self.helper_approval_submitting_id = None;
+                self.helper_approval_input.clear();
+                self.pending_helper_approval_actions.clear();
                 self.pending_buddy_actions
                     .retain(|a| !matches!(a, BuddyShellAction::Ask { .. }));
                 self.push_helper_line(HelperLogKind::Sys, "OwO Helper v2 | cleared | type /help");
@@ -7348,7 +7700,7 @@ impl BoringShell {
                 );
                 self.push_helper_line(
                     HelperLogKind::Ok,
-                    "[OK] /brain <auto|buddy|agy|claude|codex|off> · /status · /tickets · /artifacts · /speak · /settings",
+                    "[OK] /brain <auto|buddy|agy|claude|codex|pi|off> · /status · /tickets · /artifacts · /speak · /settings",
                 );
                 self.push_helper_line(
                     HelperLogKind::Ok,
@@ -7679,7 +8031,7 @@ impl BoringShell {
                 self.push_helper_line(
                     HelperLogKind::Ok,
                     format!(
-                        "[OK] {badge} (mode: {} — use /brain auto|buddy|agy|claude|codex|off)",
+                        "[OK] {badge} (mode: {} — use /brain auto|buddy|agy|claude|codex|pi|off)",
                         self.helper_brain_selection.as_str()
                     ),
                 );
@@ -7697,7 +8049,7 @@ impl BoringShell {
                     self.push_helper_line(
                         HelperLogKind::Sys,
                         format!(
-                            "[?] Unknown brain '{raw}' — use /brain auto|buddy|agy|claude|codex|off"
+                            "[?] Unknown brain '{raw}' — use /brain auto|buddy|agy|claude|codex|pi|off"
                         ),
                     );
                 }
@@ -10404,10 +10756,21 @@ impl BoringShell {
         }
         cursor_y += chips_h;
 
-        // Helper terminal log body + dynamic multi-line TextEditor composer
+        // Helper terminal log body + optional inline Pillar 5 Micro-Approval Card + composer
         let (input_wrap_h, input_box_rect, text_rect, _helper_max_cols) =
             self.helper_input_geometry((viewport_w as u32, viewport_h as u32));
-        let log_h = (my + modal_h - 2.0 - input_wrap_h - cursor_y).max(60.0);
+        let approval_card_h = self.helper_pending_approval.as_ref().map_or(0.0, |card| {
+            match card.method {
+                HelperApprovalMethod::Confirm => 104.0,
+                HelperApprovalMethod::Select => {
+                    let visible_opts = card.options.len().clamp(1, 4) as f64;
+                    (86.0 + visible_opts * 24.0).min(196.0)
+                }
+                HelperApprovalMethod::Input | HelperApprovalMethod::Editor => 136.0,
+            }
+        });
+        let input_wrap_y = my + modal_h - 2.0 - input_wrap_h;
+        let log_h = (input_wrap_y - approval_card_h - cursor_y).max(40.0);
         scene.push_quad(
             SceneQuad::new(
                 "helper_log_body",
@@ -10465,8 +10828,329 @@ impl BoringShell {
             ly += line_h;
         }
 
+        // Inline Pillar 5 Micro-Approval Card (backed strictly by `ptyd.helper { op: "approve" }`)
+        if let Some(ref card) = self.helper_pending_approval {
+            let card_x = mx + 10.0;
+            let card_w = modal_w - 20.0;
+            let card_y = (input_wrap_y - approval_card_h + 4.0).max(cursor_y + 4.0);
+            let card_h = (approval_card_h - 8.0).max(72.0);
+            let card_quad = SceneQuad::new(
+                "helper_approval_card",
+                "overlay",
+                card_x,
+                card_y,
+                card_w,
+                card_h,
+                t.panel_2,
+            )
+            .with_border(t.warn, 2.0)
+            .with_z_layer(Z_MODAL + 1);
+            hit_rects.push(card_quad.to_layout_rect());
+            scene.push_quad(card_quad);
+
+            let title_text = if card.title.is_empty() {
+                "APPROVAL REQUIRED".to_owned()
+            } else {
+                card.title.clone()
+            };
+            scene.push_text(SceneText {
+                id: "helper_approval_title".into(),
+                x: card_x + 10.0,
+                y: card_y + 7.0,
+                width: (card_w - 110.0).max(80.0),
+                height: 16.0,
+                text: title_text,
+                font_size: 10.0,
+                bold: true,
+                color: t.warn,
+                align: TextAlign::Left,
+                z_layer: Z_MODAL + 2,
+            });
+            scene.push_text(SceneText {
+                id: "helper_approval_badge".into(),
+                x: card_x + card_w - 98.0,
+                y: card_y + 7.0,
+                width: 88.0,
+                height: 14.0,
+                text: "PILLAR 5".into(),
+                font_size: 8.5,
+                bold: true,
+                color: t.muted,
+                align: TextAlign::Right,
+                z_layer: Z_MODAL + 2,
+            });
+
+            let msg_display = if card.message.is_empty() {
+                card.approval_id.clone()
+            } else {
+                card.message.clone()
+            };
+            scene.push_text(SceneText {
+                id: "helper_approval_message".into(),
+                x: card_x + 10.0,
+                y: card_y + 25.0,
+                width: (card_w - 20.0).max(60.0),
+                height: 30.0,
+                text: msg_display,
+                font_size: 9.5,
+                bold: false,
+                color: t.text,
+                align: TextAlign::Left,
+                z_layer: Z_MODAL + 2,
+            });
+
+            let btn_y = card_y + card_h - 30.0;
+            match card.method {
+                HelperApprovalMethod::Confirm => {
+                    let allow_q = SceneQuad::new(
+                        "helper_approval_allow",
+                        "modal_action",
+                        card_x + 10.0,
+                        btn_y,
+                        116.0,
+                        22.0,
+                        t.accent,
+                    )
+                    .with_border(t.accent, 1.0)
+                    .with_z_layer(Z_MODAL + 2);
+                    hit_rects.push(allow_q.to_layout_rect());
+                    scene.push_quad(allow_q);
+                    scene.push_text(SceneText {
+                        id: "helper_approval_allow_txt".into(),
+                        x: card_x + 10.0,
+                        y: btn_y + 3.0,
+                        width: 116.0,
+                        height: 16.0,
+                        text: "Allow [Enter]".into(),
+                        font_size: 9.0,
+                        bold: true,
+                        color: contrast_on_accent(theme),
+                        align: TextAlign::Center,
+                        z_layer: Z_MODAL + 2,
+                    });
+
+                    let deny_q = SceneQuad::new(
+                        "helper_approval_deny",
+                        "modal_action",
+                        card_x + 134.0,
+                        btn_y,
+                        98.0,
+                        22.0,
+                        ColorRgba::rgba(0, 0, 0, 88),
+                    )
+                    .with_border(t.err, 1.0)
+                    .with_z_layer(Z_MODAL + 2);
+                    hit_rects.push(deny_q.to_layout_rect());
+                    scene.push_quad(deny_q);
+                    scene.push_text(SceneText {
+                        id: "helper_approval_deny_txt".into(),
+                        x: card_x + 134.0,
+                        y: btn_y + 3.0,
+                        width: 98.0,
+                        height: 16.0,
+                        text: "Deny [Esc]".into(),
+                        font_size: 9.0,
+                        bold: true,
+                        color: t.err,
+                        align: TextAlign::Center,
+                        z_layer: Z_MODAL + 2,
+                    });
+                }
+                HelperApprovalMethod::Select => {
+                    let mut opt_y = card_y + 52.0;
+                    for (idx, opt) in card.options.iter().take(4).enumerate() {
+                        let is_sel = idx == self.helper_approval_selected_idx;
+                        let opt_q = SceneQuad::new(
+                            format!("helper_approval_opt_{idx}"),
+                            "modal_action",
+                            card_x + 10.0,
+                            opt_y,
+                            (card_w - 20.0).max(80.0),
+                            20.0,
+                            if is_sel {
+                                t.accent
+                            } else {
+                                ColorRgba::rgba(0, 0, 0, 88)
+                            },
+                        )
+                        .with_border(if is_sel { t.accent } else { t.border }, 1.0)
+                        .with_z_layer(Z_MODAL + 2);
+                        hit_rects.push(opt_q.to_layout_rect());
+                        scene.push_quad(opt_q);
+                        scene.push_text(SceneText {
+                            id: format!("helper_approval_opt_{idx}_txt"),
+                            x: card_x + 16.0,
+                            y: opt_y + 2.0,
+                            width: (card_w - 32.0).max(60.0),
+                            height: 16.0,
+                            text: opt.clone(),
+                            font_size: 9.0,
+                            bold: is_sel,
+                            color: if is_sel {
+                                contrast_on_accent(theme)
+                            } else {
+                                t.text
+                            },
+                            align: TextAlign::Left,
+                            z_layer: Z_MODAL + 2,
+                        });
+                        opt_y += 24.0;
+                    }
+                    let allow_q = SceneQuad::new(
+                        "helper_approval_allow",
+                        "modal_action",
+                        card_x + 10.0,
+                        btn_y,
+                        116.0,
+                        22.0,
+                        t.accent,
+                    )
+                    .with_border(t.accent, 1.0)
+                    .with_z_layer(Z_MODAL + 2);
+                    hit_rects.push(allow_q.to_layout_rect());
+                    scene.push_quad(allow_q);
+                    scene.push_text(SceneText {
+                        id: "helper_approval_allow_txt".into(),
+                        x: card_x + 10.0,
+                        y: btn_y + 3.0,
+                        width: 116.0,
+                        height: 16.0,
+                        text: "Select [Enter]".into(),
+                        font_size: 9.0,
+                        bold: true,
+                        color: contrast_on_accent(theme),
+                        align: TextAlign::Center,
+                        z_layer: Z_MODAL + 2,
+                    });
+                    let deny_q = SceneQuad::new(
+                        "helper_approval_deny",
+                        "modal_action",
+                        card_x + 134.0,
+                        btn_y,
+                        98.0,
+                        22.0,
+                        ColorRgba::rgba(0, 0, 0, 88),
+                    )
+                    .with_border(t.err, 1.0)
+                    .with_z_layer(Z_MODAL + 2);
+                    hit_rects.push(deny_q.to_layout_rect());
+                    scene.push_quad(deny_q);
+                    scene.push_text(SceneText {
+                        id: "helper_approval_deny_txt".into(),
+                        x: card_x + 134.0,
+                        y: btn_y + 3.0,
+                        width: 98.0,
+                        height: 16.0,
+                        text: "Deny [Esc]".into(),
+                        font_size: 9.0,
+                        bold: true,
+                        color: t.err,
+                        align: TextAlign::Center,
+                        z_layer: Z_MODAL + 2,
+                    });
+                }
+                HelperApprovalMethod::Input | HelperApprovalMethod::Editor => {
+                    let in_rect = Rect::new(
+                        card_x + 10.0,
+                        card_y + 56.0,
+                        (card_w - 20.0).max(80.0),
+                        34.0,
+                    );
+                    let in_q = SceneQuad::new(
+                        "helper_approval_input",
+                        "input",
+                        in_rect.x,
+                        in_rect.y,
+                        in_rect.width,
+                        in_rect.height,
+                        t.bg,
+                    )
+                    .with_border(t.accent, 1.5)
+                    .with_z_layer(Z_MODAL + 2);
+                    hit_rects.push(in_q.to_layout_rect());
+                    scene.push_quad(in_q);
+                    let ph = card
+                        .placeholder
+                        .as_deref()
+                        .unwrap_or("Enter value and press Enter...");
+                    append_text_editor_visuals(
+                        &self.helper_approval_input,
+                        &TextEditorRenderSpec {
+                            id_prefix: "helper_approval_input_txt",
+                            placeholder: ph,
+                            rect: Rect::new(
+                                in_rect.x + 6.0,
+                                in_rect.y + 6.0,
+                                (in_rect.width - 12.0).max(40.0),
+                                (in_rect.height - 12.0).max(16.0),
+                            ),
+                            font_size: 10.0,
+                            line_height: 14.0,
+                            cell_width: 10.0 * 0.62,
+                            max_visible_lines: 2,
+                            focused: true,
+                            z_layer: Z_MODAL + 2,
+                        },
+                        theme,
+                        scene,
+                    );
+                    let submit_q = SceneQuad::new(
+                        "helper_approval_submit",
+                        "modal_action",
+                        card_x + 10.0,
+                        btn_y,
+                        116.0,
+                        22.0,
+                        t.accent,
+                    )
+                    .with_border(t.accent, 1.0)
+                    .with_z_layer(Z_MODAL + 2);
+                    hit_rects.push(submit_q.to_layout_rect());
+                    scene.push_quad(submit_q);
+                    scene.push_text(SceneText {
+                        id: "helper_approval_submit_txt".into(),
+                        x: card_x + 10.0,
+                        y: btn_y + 3.0,
+                        width: 116.0,
+                        height: 16.0,
+                        text: "Submit [Enter]".into(),
+                        font_size: 9.0,
+                        bold: true,
+                        color: contrast_on_accent(theme),
+                        align: TextAlign::Center,
+                        z_layer: Z_MODAL + 2,
+                    });
+                    let deny_q = SceneQuad::new(
+                        "helper_approval_deny",
+                        "modal_action",
+                        card_x + 134.0,
+                        btn_y,
+                        98.0,
+                        22.0,
+                        ColorRgba::rgba(0, 0, 0, 88),
+                    )
+                    .with_border(t.err, 1.0)
+                    .with_z_layer(Z_MODAL + 2);
+                    hit_rects.push(deny_q.to_layout_rect());
+                    scene.push_quad(deny_q);
+                    scene.push_text(SceneText {
+                        id: "helper_approval_deny_txt".into(),
+                        x: card_x + 134.0,
+                        y: btn_y + 3.0,
+                        width: 98.0,
+                        height: 16.0,
+                        text: "Deny [Esc]".into(),
+                        font_size: 9.0,
+                        bold: true,
+                        color: t.err,
+                        align: TextAlign::Center,
+                        z_layer: Z_MODAL + 2,
+                    });
+                }
+            }
+        }
+
         // Interactive helper command composer (unified TextEditor)
-        let input_wrap_y = my + modal_h - 2.0 - input_wrap_h;
         scene.push_quad(
             SceneQuad::new(
                 "helper_input_wrap",
@@ -15862,6 +16546,10 @@ impl BoringShell {
                     if self.left_rail.cancel_inline_edit() {
                         return "key_tap:escape->cancel_rename".to_owned();
                     }
+                    if self.is_helper_modal_open() && self.helper_pending_approval.is_some() {
+                        let _ = self.submit_helper_approval_deny();
+                        return "key_tap:escape->helper_approval_deny".to_owned();
+                    }
                     if self.is_helper_modal_open() && self.helper_editor.clear_selection() {
                         return "key_tap:escape->helper_clear_selection".to_owned();
                     }
@@ -15992,6 +16680,14 @@ impl BoringShell {
                         return "key_tap:backspace->command_palette".to_owned();
                     }
                     if self.is_helper_modal_open() {
+                        if self.helper_approval_uses_text_input() {
+                            if has_alt {
+                                self.helper_approval_input.delete_word_backward();
+                                return "key_tap:alt+backspace->helper_approval_input".to_owned();
+                            }
+                            self.helper_approval_input.backspace();
+                            return "key_tap:backspace->helper_approval_input".to_owned();
+                        }
                         self.helper_focused_chip = None;
                         if has_alt {
                             self.helper_editor.delete_word_backward();
@@ -16056,6 +16752,10 @@ impl BoringShell {
                         return "key_tap:delete->session_picker_name".to_owned();
                     }
                     if self.is_helper_modal_open() {
+                        if self.helper_approval_uses_text_input() {
+                            self.helper_approval_input.delete_forward();
+                            return "key_tap:delete->helper_approval_input".to_owned();
+                        }
                         self.helper_focused_chip = None;
                         self.helper_editor.delete_forward();
                         return "key_tap:delete->helper_input".to_owned();
@@ -16636,6 +17336,16 @@ impl BoringShell {
 
         // 9. Master OwO Helper (`Cmd+K x2` / `Cmd+Shift+K`)
         if self.is_helper_modal_open() {
+            if let Some(ref card) = self.helper_pending_approval {
+                if card.method == HelperApprovalMethod::Select && !card.options.is_empty() {
+                    let len = card.options.len();
+                    let next = ((self.helper_approval_selected_idx as isize + delta)
+                        .rem_euclid(len as isize)) as usize;
+                    self.helper_approval_selected_idx = next;
+                    self.anim_dirty = true;
+                    return Some(format!("nav:{dir}->helper_approval_opt:{next}"));
+                }
+            }
             if has_cmd || self.helper_editor.is_empty() {
                 let count = if self.effective_display_mode() == DisplayMode::Fun {
                     6usize
@@ -16935,6 +17645,14 @@ impl BoringShell {
             return Some("key_tap:enter->palette_close".to_owned());
         }
         if self.is_helper_modal_open() {
+            if let Some(ref card) = self.helper_pending_approval {
+                if card.method == HelperApprovalMethod::Editor && (has_cmd || has_shift) {
+                    self.helper_approval_input.insert_char('\n');
+                    return Some("key_tap:shift+enter->helper_approval_newline".to_owned());
+                }
+                let _ = self.submit_helper_approval_primary();
+                return Some("key_tap:enter->helper_approval_submit".to_owned());
+            }
             if has_cmd || has_shift {
                 self.helper_focused_chip = None;
                 self.helper_editor.insert_char('\n');
@@ -17509,6 +18227,18 @@ impl BoringShell {
                 let next = self.cycle_helper_brain_selection();
                 format!("click:helper_brain->{next}")
             }
+            "helper_approval_allow" | "helper_approval_submit" => {
+                let _ = self.submit_helper_approval_primary();
+                "click:helper_approval->submit".to_owned()
+            }
+            "helper_approval_deny" => {
+                let _ = self.submit_helper_approval_deny();
+                "click:helper_approval->deny".to_owned()
+            }
+            "helper_approval_input" => {
+                self.focused_id = Some("helper_approval_input".to_owned());
+                "click:helper_approval_input".to_owned()
+            }
             "helper_chip_status" => {
                 self.run_helper_command("/status", now_ms);
                 "click:helper_chip:/status".to_owned()
@@ -17945,6 +18675,27 @@ impl BoringShell {
                     pt,
                     (logical_width, logical_height),
                 )
+            }
+            other if other.starts_with("helper_approval_opt_") => {
+                if let Some(idx) = other
+                    .strip_prefix("helper_approval_opt_")
+                    .and_then(|s| s.parse::<usize>().ok())
+                {
+                    if let Some(opt) = self
+                        .helper_pending_approval
+                        .as_ref()
+                        .and_then(|c| c.options.get(idx))
+                        .cloned()
+                    {
+                        self.helper_approval_selected_idx = idx;
+                        let _ = self.queue_helper_approval_decision(
+                            HelperApprovalDecision::Value,
+                            Some(opt),
+                        );
+                        return format!("click:helper_approval_opt->{idx}");
+                    }
+                }
+                format!("click:{other}")
             }
             other => self.apply_prefixed_click(other, count, now_ms),
         }

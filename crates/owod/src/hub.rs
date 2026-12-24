@@ -825,6 +825,8 @@ struct ForwardedCallParams<'a> {
     target_host: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     approval_token: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    caller_pid: Option<i32>,
 }
 
 /// Outbound `req` envelope embedding pre-serialized `ForwardedCallParams` directly.
@@ -1684,6 +1686,10 @@ impl MicrokernelHub {
                 idempotency_key: header.idempotency_key.as_deref(),
                 target_host: header.target_host.as_deref(),
                 approval_token: header.approval_token.as_deref(),
+                caller_pid: (routing.service_id == "ptyd"
+                    && routing.action == "helper"
+                    && ctx.owner.pid > 0)
+                    .then_some(ctx.owner.pid),
             },
         };
         let mut wire_frame = Vec::with_capacity(estimated_len.saturating_add(96));
