@@ -2444,6 +2444,11 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         self.host_polls_pty = true;
         let _ = self.sync_active_session_scope();
         let prev_cwd = self.shell.active_session_cwd().to_path_buf();
+        let prev_title = self
+            .shell
+            .left_rail()
+            .active_session()
+            .map(|s| self.shell.left_rail().effective_session_title(s).to_owned());
         let bg = std::mem::take(&mut self.pending_background_terminal_bytes);
         let was_attached = self.shell.terminal().is_attached();
         let prev_active_gen = self.shell.terminal().screen().generation();
@@ -2458,6 +2463,14 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                     let active_sid = self.shell.left_rail().active_session_id().to_owned();
                     self.mark_osc7_session(&active_sid);
                     let _ = self.sync_active_session_scope();
+                    self.pending_session_status_dirty = true;
+                }
+                let next_title = self
+                    .shell
+                    .left_rail()
+                    .active_session()
+                    .map(|s| self.shell.left_rail().effective_session_title(s));
+                if next_title != prev_title.as_deref() {
                     self.pending_session_status_dirty = true;
                 }
                 let _ = self.sync_live_session_statuses(bytes);
@@ -2494,6 +2507,11 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
     pub(crate) fn poll_active_terminal_from_bridge(&mut self) -> Result<usize, RenderError> {
         let _ = self.sync_active_session_scope();
         let prev_cwd = self.shell.active_session_cwd().to_path_buf();
+        let prev_title = self
+            .shell
+            .left_rail()
+            .active_session()
+            .map(|s| self.shell.left_rail().effective_session_title(s).to_owned());
         let was_attached = self.shell.terminal().is_attached();
         let prev_generation = self.shell.terminal().screen().generation();
         match self.shell.poll_active_terminal() {
@@ -2508,9 +2526,16 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                     self.mark_osc7_session(&active_sid);
                     let _ = self.sync_active_session_scope();
                 }
+                let title_changed = self
+                    .shell
+                    .left_rail()
+                    .active_session()
+                    .map(|s| self.shell.left_rail().effective_session_title(s))
+                    != prev_title.as_deref();
                 let state_changed = bytes > 0
                     || attach_changed
                     || cwd_changed
+                    || title_changed
                     || self.shell.terminal().screen().generation() != prev_generation;
                 if bytes > 0 {
                     self.pending_background_terminal_bytes =
@@ -4553,6 +4578,38 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             }
         }
         self.shell.hydrate_live_pty_sessions(&sessions);
+        if let Some(items) = ptyd_map.get("sessions").and_then(Value::as_array) {
+            for item in items {
+                let Some(obj) = item.as_object() else {
+                    continue;
+                };
+                if !obj.get("live").and_then(Value::as_bool).unwrap_or(false) {
+                    continue;
+                }
+                let rec = obj.get("session").and_then(Value::as_object).unwrap_or(obj);
+                let Some(sid) = rec
+                    .get("session_id")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                else {
+                    continue;
+                };
+                let dynamic_title = obj.get("dynamic_title").and_then(Value::as_str);
+                let active_command = obj.get("active_command").and_then(Value::as_str);
+                let title_pinned = obj
+                    .get("title_pinned")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                if self.shell.apply_ptyd_session_title_metadata(
+                    sid,
+                    dynamic_title,
+                    active_command,
+                    title_pinned,
+                ) {
+                    self.pending_session_status_dirty = true;
+                }
+            }
+        }
         self.apply_ptyd_link_states();
         let _ = self.sync_active_session_scope();
         let _ = self.sync_live_session_statuses(0);
@@ -4941,6 +4998,17 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                             }
                         }
                     }
+                }
+                let dynamic_title = sobj.get("dynamic_title").and_then(Value::as_str);
+                let title_pinned = sobj
+                    .get("title_pinned")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                if self
+                    .shell
+                    .apply_ptyd_session_title_metadata(sid, dynamic_title, None, title_pinned)
+                {
+                    self.pending_session_status_dirty = true;
                 }
                 // Explicit telemetry (`telemetry_source == "explicit"`) applies for both local and
                 // remote sessions regardless of `GenericShellProfile`. Legacy non-explicit overview
@@ -18734,6 +18802,100 @@ mod tests {
         if let Some(mh) = harness.mock_hub.take() {
             mh.join().map_err(|_| "mock_hub panicked")??;
         }
+        Ok(())
+    }
+
+    #[test]
+    fn ticket_450_runtime_bridge_applies_ptyd_dynamic_titles_and_preserves_pinned(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let root =
+            std::env::temp_dir().join(format!("owo-mux-450-bridge-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root)?;
+
+        let mut rt = MuxRuntime::new_live(
+            ManualClock::new(1_000),
+            MetalOffscreenTarget::new()?,
+            MockAudioBackend::new(),
+            false,
+            Some(root.clone()),
+        )?;
+        let ptyd_list = json!({
+            "sessions": [
+                {
+                    "session": {
+                        "session_id": "sess-dyn",
+                        "title": "shell",
+                        "host_id": "local",
+                        "cwd": root.display().to_string()
+                    },
+                    "live": true,
+                    "link_state": "connected",
+                    "dynamic_title": "Building release pipeline",
+                    "active_command": "cargo build --release",
+                    "title_pinned": false
+                },
+                {
+                    "session": {
+                        "session_id": "sess-pin",
+                        "title": "Manual DB Migration",
+                        "host_id": "local",
+                        "cwd": root.display().to_string()
+                    },
+                    "live": true,
+                    "link_state": "connected",
+                    "dynamic_title": "zsh",
+                    "title_pinned": true
+                }
+            ]
+        });
+        assert!(rt.apply_live_ptyd_sessions(ptyd_list.as_object().ok_or("obj")?));
+        assert_eq!(
+            rt.shell().left_rail().effective_title_for_id("sess-dyn"),
+            Some("Building release pipeline")
+        );
+        assert!(!rt.shell().left_rail().is_session_title_pinned("sess-dyn"));
+        assert_eq!(
+            rt.shell().left_rail().effective_title_for_id("sess-pin"),
+            Some("Manual DB Migration")
+        );
+        assert!(rt.shell().left_rail().is_session_title_pinned("sess-pin"));
+
+        // Subsequent ptyd.overview update changes unpinned dynamic_title and leaves pinned intact.
+        rt.pending_session_status_dirty = false;
+        let overview = json!({
+            "sessions": [
+                {
+                    "id": "sess-dyn",
+                    "title": "shell",
+                    "host_id": "local",
+                    "live": true,
+                    "link_state": "connected",
+                    "dynamic_title": "Running integration tests"
+                },
+                {
+                    "id": "sess-pin",
+                    "title": "Manual DB Migration",
+                    "host_id": "local",
+                    "live": true,
+                    "link_state": "connected",
+                    "dynamic_title": "Passive Override Attempt",
+                    "title_pinned": true
+                }
+            ]
+        });
+        rt.apply_ptyd_overview(overview.as_object().ok_or("obj")?);
+        assert!(rt.pending_session_status_dirty);
+        assert_eq!(
+            rt.shell().left_rail().effective_title_for_id("sess-dyn"),
+            Some("Running integration tests")
+        );
+        assert_eq!(
+            rt.shell().left_rail().effective_title_for_id("sess-pin"),
+            Some("Manual DB Migration")
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
         Ok(())
     }
 }

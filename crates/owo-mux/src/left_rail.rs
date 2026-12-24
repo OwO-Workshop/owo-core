@@ -2,6 +2,7 @@
 //! inline session/folder rename, `Cmd+Shift+N` new folder, safe-ungroup folder delete,
 //! and consolidated `4x2` keybar with twin `3x2` pixel pips (`OwO-Workshop/owo-core-v2#10`).
 
+use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
 use owo_ctl::agent_registry::AgentRegistry;
@@ -1255,6 +1256,8 @@ pub struct LeftRailState {
     next_folder_seq: u64,
     dissolved_folder_ids: Vec<String>,
     selected_session_ids: Vec<String>,
+    dynamic_titles: HashMap<String, String>,
+    pinned_session_ids: HashSet<String>,
 }
 
 impl Default for LeftRailState {
@@ -1276,6 +1279,8 @@ impl Default for LeftRailState {
             next_folder_seq: 1,
             dissolved_folder_ids: Vec::new(),
             selected_session_ids: Vec::new(),
+            dynamic_titles: HashMap::new(),
+            pinned_session_ids: HashSet::new(),
         }
     }
 }
@@ -1366,6 +1371,8 @@ impl LeftRailState {
             next_folder_seq: 1,
             dissolved_folder_ids: Vec::new(),
             selected_session_ids: Vec::new(),
+            dynamic_titles: HashMap::new(),
+            pinned_session_ids: HashSet::new(),
         }
     }
 
@@ -1502,6 +1509,8 @@ impl LeftRailState {
             next_folder_seq: 1,
             dissolved_folder_ids: Vec::new(),
             selected_session_ids: Vec::new(),
+            dynamic_titles: HashMap::new(),
+            pinned_session_ids: HashSet::new(),
         }
     }
 
@@ -1558,6 +1567,8 @@ impl LeftRailState {
             next_folder_seq: 1,
             dissolved_folder_ids: Vec::new(),
             selected_session_ids: Vec::new(),
+            dynamic_titles: HashMap::new(),
+            pinned_session_ids: HashSet::new(),
         }
     }
 
@@ -2539,6 +2550,10 @@ impl LeftRailState {
         self.inline_edit = None;
         self.dragged_session_id = None;
         self.drop_target = None;
+        let live_ids: HashSet<&str> = self.sessions.iter().map(|s| s.id.as_str()).collect();
+        self.dynamic_titles.retain(|id, _| live_ids.contains(id.as_str()));
+        self.pinned_session_ids
+            .retain(|id| live_ids.contains(id.as_str()));
         self.active_session_id = active_id
             .filter(|id| self.sessions.iter().any(|s| s.id == *id))
             .map(str::to_owned)
@@ -2788,6 +2803,8 @@ impl LeftRailState {
         if self.selected_session_ids.len() <= 1 {
             self.selected_session_ids.clear();
         }
+        self.dynamic_titles.remove(id);
+        self.pinned_session_ids.remove(id);
         self.dissolve_folder_if_empty(&prev_folder);
         true
     }
@@ -2913,8 +2930,134 @@ impl LeftRailState {
         (folder_id, true)
     }
 
-    /// Programmatically renames a session (e.g. from a `⌘K ×2` helper intent).
-    /// Returns `true` when the session existed and its name changed.
+    /// Returns the effective displayed title for `sess`: explicit user-pinned `sess.name`
+    /// always wins; otherwise displays the latest passive dynamic OSC/activity title if present,
+    /// falling back to `sess.name`.
+    #[must_use]
+    pub fn effective_session_title<'a>(&'a self, sess: &'a SessionItem) -> &'a str {
+        if self.pinned_session_ids.contains(&sess.id) {
+            return sess.name.as_str();
+        }
+        self.dynamic_titles
+            .get(&sess.id)
+            .map(String::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(sess.name.as_str())
+    }
+
+    /// Returns the effective displayed title for `session_id`, if present.
+    #[must_use]
+    pub fn effective_title_for_id(&self, session_id: &str) -> Option<&str> {
+        self.sessions
+            .iter()
+            .find(|s| s.id == session_id)
+            .map(|s| self.effective_session_title(s))
+    }
+
+    /// Returns the latest passive dynamic title recorded for `session_id`, if any.
+    #[must_use]
+    pub fn session_dynamic_title(&self, session_id: &str) -> Option<&str> {
+        self.dynamic_titles.get(session_id).map(String::as_str)
+    }
+
+    /// Returns `true` when `session_id` has an explicitly user-pinned name.
+    #[must_use]
+    pub fn is_session_title_pinned(&self, session_id: &str) -> bool {
+        self.pinned_session_ids.contains(session_id)
+    }
+
+    /// Marks or clears explicit title pinning for `session_id`.
+    /// Returns `true` when the pinned flag changed.
+    pub fn set_session_title_pinned(&mut self, session_id: &str, pinned: bool) -> bool {
+        if !self.sessions.iter().any(|s| s.id == session_id) {
+            return false;
+        }
+        if pinned {
+            self.pinned_session_ids.insert(session_id.to_owned())
+        } else {
+            self.pinned_session_ids.remove(session_id)
+        }
+    }
+
+    /// Updates a session's passive dynamic OSC/activity title without mutating `sess.name` or
+    /// overriding explicitly pinned sessions. Returns `true` iff the effective displayed title changed.
+    pub fn set_session_dynamic_title(
+        &mut self,
+        session_id: &str,
+        title: Option<&str>,
+    ) -> bool {
+        let Some(base_name) = self
+            .sessions
+            .iter()
+            .find(|s| s.id == session_id)
+            .map(|s| s.name.clone())
+        else {
+            return false;
+        };
+        let pinned = self.pinned_session_ids.contains(session_id);
+        let prev_effective = if pinned {
+            base_name.clone()
+        } else {
+            self.dynamic_titles
+                .get(session_id)
+                .cloned()
+                .unwrap_or_else(|| base_name.clone())
+        };
+        let normalized = title.map(str::trim).filter(|s| !s.is_empty());
+        match normalized {
+            Some(next) => {
+                if self.dynamic_titles.get(session_id).map(String::as_str) != Some(next) {
+                    self.dynamic_titles
+                        .insert(session_id.to_owned(), next.to_owned());
+                }
+            }
+            None => {
+                self.dynamic_titles.remove(session_id);
+            }
+        }
+        if pinned {
+            return false;
+        }
+        let next_effective = self
+            .dynamic_titles
+            .get(session_id)
+            .map(String::as_str)
+            .unwrap_or(base_name.as_str());
+        prev_effective != next_effective
+    }
+
+    /// Updates a session's fallback base `name` and/or `workspace` without pinning it
+    /// (no-op for `name` when the session is explicitly pinned).
+    pub fn update_session_fallback_identity(
+        &mut self,
+        session_id: &str,
+        workspace: Option<&str>,
+        fallback_name: Option<&str>,
+    ) -> bool {
+        let pinned = self.pinned_session_ids.contains(session_id);
+        let Some(sess) = self.sessions.iter_mut().find(|s| s.id == session_id) else {
+            return false;
+        };
+        let mut changed = false;
+        if let Some(ws) = workspace.map(str::trim).filter(|s| !s.is_empty()) {
+            if sess.workspace != ws {
+                sess.workspace = ws.to_owned();
+                changed = true;
+            }
+        }
+        if !pinned {
+            if let Some(name) = fallback_name.map(str::trim).filter(|s| !s.is_empty()) {
+                if sess.name != name {
+                    sess.name = name.to_owned();
+                    changed = true;
+                }
+            }
+        }
+        changed
+    }
+
+    /// Programmatically renames a session and pins its title so passive OSC updates cannot clobber it.
+    /// Returns `true` when the session existed and its base name or pinned state changed.
     pub fn rename_session(&mut self, session_id: &str, new_name: &str) -> bool {
         let trimmed = new_name.trim();
         if trimmed.is_empty() {
@@ -2923,11 +3066,14 @@ impl LeftRailState {
         let Some(sess) = self.sessions.iter_mut().find(|s| s.id == session_id) else {
             return false;
         };
-        if sess.name == trimmed {
-            return false;
-        }
-        sess.name = trimmed.to_owned();
-        true
+        let name_changed = if sess.name == trimmed {
+            false
+        } else {
+            sess.name = trimmed.to_owned();
+            true
+        };
+        let newly_pinned = self.pinned_session_ids.insert(sess.id.clone());
+        name_changed || newly_pinned
     }
 
     pub fn toggle_folder_collapsed(&mut self, name_or_id: &str) -> bool {
@@ -3358,9 +3504,10 @@ impl LeftRailState {
         let Some(sess) = self.sessions.iter().find(|s| s.id == id) else {
             return false;
         };
+        let initial = self.effective_session_title(sess).to_owned();
         self.inline_edit = Some(InlineEditState {
             target: InlineEditTarget::Session { id: id.to_owned() },
-            editor: TextEditor::with_text(sess.name.clone()),
+            editor: TextEditor::with_text(initial),
         });
         true
     }
@@ -3409,7 +3556,8 @@ impl LeftRailState {
         match edit.target {
             InlineEditTarget::Session { id } => {
                 let sess = self.sessions.iter_mut().find(|s| s.id == id)?;
-                if sess.name == next {
+                let newly_pinned = self.pinned_session_ids.insert(id.clone());
+                if sess.name == next && !newly_pinned {
                     return None;
                 }
                 let from = std::mem::replace(&mut sess.name, next.clone());
@@ -3674,7 +3822,7 @@ impl LeftRailState {
         );
 
         let bubble_text = if let Some(sess) = alert_sess {
-            Some(format!("{} needs you!", sess.name))
+            Some(format!("{} needs you!", self.effective_session_title(sess)))
         } else {
             self.habitat
                 .bubble
@@ -4692,7 +4840,10 @@ impl LeftRailState {
             _ => None,
         };
         let editing_sess = sess_editor.is_some();
-        let sess_title = sess_editor.map_or(sess.name.as_str(), TextEditor::text);
+        let sess_title = sess_editor.map_or_else(
+            || self.effective_session_title(sess),
+            TextEditor::text,
+        );
         let link_label = if sess.is_disconnected() {
             Some("DISCONNECTED")
         } else if sess.link_state == SessionLinkState::Reconnecting {
@@ -5903,6 +6054,74 @@ mod v16_session_card_layout_tests {
             "ungrouped print tile must remain ungrouped even when optional_folders=false"
         );
         assert_eq!(demo_rail.active_session_id(), "print:demo-x1c");
+        Ok(())
+    }
+
+    #[test]
+    fn ticket_450_dynamic_title_displays_when_unpinned_and_never_clobbers_pinned_rename(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let mut rail = LeftRailState::live_local("shell", "mbp", "~");
+        let sid = rail.active_session_id().to_owned();
+        assert_eq!(rail.effective_title_for_id(&sid), Some("shell"));
+        assert!(!rail.is_session_title_pinned(&sid));
+
+        // Passive OSC dynamic title updates effective displayed title without mutating base name.
+        assert!(rail.set_session_dynamic_title(&sid, Some("Refactor auth")));
+        assert_eq!(rail.effective_title_for_id(&sid), Some("Refactor auth"));
+        assert_eq!(rail.sessions()[0].name, "shell");
+
+        // Rendered tile text displays the dynamic title.
+        let theme = crate::palette::PaletteRegistry::new().resolve(
+            DisplayMode::Boring,
+            "slate-dark",
+            "ancient-temple",
+            false,
+        );
+        let opts = LeftRailRenderOptions::new(DisplayMode::Boring, false);
+        let mut scene = RenderScene::new(
+            1_440,
+            900,
+            1.0,
+            theme.tokens.bg,
+            theme.skin.clone(),
+            theme.mode,
+        );
+        let mut hits = Vec::new();
+        rail.append_v16_left_rail_scene(
+            Rect::new(0.0, 0.0, 288.0, 900.0),
+            &theme,
+            opts,
+            &mut scene,
+            &mut hits,
+        );
+        assert!(
+            scene
+                .texts
+                .iter()
+                .any(|t| t.id == format!("session_title_{sid}") && t.text == "Refactor auth"),
+            "rendered left rail must display dynamic title when unpinned"
+        );
+
+        // Inline rename prefills the currently displayed dynamic title, and committing pins it.
+        assert!(rail.start_rename_session(&sid));
+        assert_eq!(
+            rail.inline_edit().map(|e| e.editor.text()),
+            Some("Refactor auth")
+        );
+        rail.set_edit_draft("Pinned Production");
+        let outcome = rail.commit_inline_edit();
+        assert!(matches!(
+            outcome,
+            Some(RenameOutcome::Session { ref id, ref to, .. })
+                if id == &sid && to == "Pinned Production"
+        ));
+        assert!(rail.is_session_title_pinned(&sid));
+        assert_eq!(rail.effective_title_for_id(&sid), Some("Pinned Production"));
+
+        // Subsequent passive OSC dynamic title updates NEVER clobber the pinned name.
+        assert!(!rail.set_session_dynamic_title(&sid, Some("Noisy OSC Title")));
+        assert_eq!(rail.effective_title_for_id(&sid), Some("Pinned Production"));
+        assert_eq!(rail.session_dynamic_title(&sid), Some("Noisy OSC Title"));
         Ok(())
     }
 }

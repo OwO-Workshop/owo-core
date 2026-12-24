@@ -682,6 +682,12 @@ pub struct SessionView {
     pub telemetry_source: Option<TelemetrySource>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub telemetry: Option<SessionTelemetry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dynamic_title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_command: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub title_pinned: bool,
 }
 
 /// Three-state PATCH field distinguishing omitted (`Unchanged`), explicit `null` (`Clear`),
@@ -1384,6 +1390,30 @@ enum CwdOwnership {
     ExplicitBaseline(PathBuf),
 }
 
+/// Live dynamic terminal title / active command metadata captured from OSC 0/2, OSC 7501,
+/// and OSC 133 without ever overwriting persisted `SessionRecord.title`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct DynamicTitleState {
+    terminal_title: Option<String>,
+    program_title: Option<String>,
+    active_command: Option<String>,
+}
+
+impl DynamicTitleState {
+    fn effective_title(&self) -> Option<&str> {
+        self.program_title
+            .as_deref()
+            .or(self.terminal_title.as_deref())
+            .or(self.active_command.as_deref())
+    }
+
+    const fn is_empty(&self) -> bool {
+        self.terminal_title.is_none()
+            && self.program_title.is_none()
+            && self.active_command.is_none()
+    }
+}
+
 /// Core stateful `owo-ptyd` service owning `ptyd.db`, live PTY child processes, multi-box
 /// `link_state` tracker, `ArtifactPuller`, bounded PTY log channel, and Tier 2/3 auth handoff.
 pub struct PtydService {
@@ -1395,6 +1425,8 @@ pub struct PtydService {
     spawn_configs: HashMap<String, PtySpawnConfig>,
     local_hostname: String,
     cwd_ownership: HashMap<String, CwdOwnership>,
+    dynamic_titles: HashMap<String, DynamicTitleState>,
+    pinned_titles: HashSet<String>,
     telemetry: HashMap<String, SessionTelemetry>,
     exited_telemetry_cleared: HashSet<String>,
     telemetry_tx: SyncSender<PtyTelemetryEvent>,
@@ -1460,6 +1492,8 @@ impl PtydService {
             spawn_configs: HashMap::new(),
             local_hostname: local_hostname(),
             cwd_ownership: HashMap::new(),
+            dynamic_titles: HashMap::new(),
+            pinned_titles: HashSet::new(),
             telemetry: HashMap::new(),
             exited_telemetry_cleared: HashSet::new(),
             telemetry_tx,
@@ -1768,6 +1802,7 @@ impl PtydService {
                     self.spawn_configs.insert(canonical_id.clone(), spawn_cfg);
                     self.exited_telemetry_cleared.remove(&canonical_id);
                     self.cwd_ownership.remove(&canonical_id);
+                    self.dynamic_titles.remove(&canonical_id);
                 }
                 Err(err) => {
                     let _ = self.store.delete_session(&canonical_id);
@@ -1916,6 +1951,12 @@ impl PtydService {
             } else {
                 (None, None)
             };
+            let title_state = self.dynamic_titles.get(&record.session_id);
+            let dynamic_title = title_state
+                .and_then(DynamicTitleState::effective_title)
+                .map(str::to_owned);
+            let active_command = title_state.and_then(|s| s.active_command.clone());
+            let title_pinned = self.pinned_titles.contains(&record.session_id);
             Ok(SessionView {
                 session: record,
                 live: metrics.alive,
@@ -1929,6 +1970,9 @@ impl PtydService {
                 ctx_pct,
                 telemetry_source,
                 telemetry: explicit_telemetry,
+                dynamic_title,
+                active_command,
+                title_pinned,
             })
         } else {
             let profile = detect_agent_profile(&program, &args, None);
@@ -1945,6 +1989,7 @@ impl PtydService {
                 Some(explicit) => (explicit.effective_ctx_pct(), Some(explicit.source)),
                 None => (None, None),
             };
+            let title_pinned = self.pinned_titles.contains(&record.session_id);
             Ok(SessionView {
                 session: record,
                 live: false,
@@ -1958,6 +2003,9 @@ impl PtydService {
                 ctx_pct,
                 telemetry_source,
                 telemetry: explicit_telemetry,
+                dynamic_title: None,
+                active_command: None,
+                title_pinned,
             })
         }
     }
@@ -2285,9 +2333,13 @@ impl PtydService {
         for sid in newly_exited {
             self.exited_telemetry_cleared.insert(sid.clone());
             self.cwd_ownership.remove(&sid);
+            let removed_title = self.dynamic_titles.remove(&sid).is_some();
             if self.telemetry.remove(&sid).is_some() {
                 self.ever_published_usage = true;
                 self.mark_telemetry_dirty(true, now);
+                any_changed = true;
+            } else if removed_title {
+                self.mark_telemetry_dirty(false, now);
                 any_changed = true;
             }
         }
@@ -2309,12 +2361,23 @@ impl PtydService {
                 self.apply_osc7_cwd(&sid, &path, &host);
                 false
             }
+            PtyTelemetryUpdate::TerminalTitle(title) => {
+                self.apply_osc_terminal_title(&sid, title, now)
+            }
+            PtyTelemetryUpdate::ActiveCommand(cmd) => {
+                self.apply_osc_active_command(&sid, cmd, now)
+            }
             PtyTelemetryUpdate::ChildExited => {
                 self.exited_telemetry_cleared.insert(sid.clone());
                 self.cwd_ownership.remove(&sid);
+                let removed_title = self.dynamic_titles.remove(&sid).is_some();
                 if self.telemetry.remove(&sid).is_some() {
                     self.ever_published_usage = true;
                     self.mark_telemetry_dirty(true, now);
+                    return true;
+                }
+                if removed_title {
+                    self.mark_telemetry_dirty(false, now);
                     return true;
                 }
                 false
@@ -2329,6 +2392,84 @@ impl PtydService {
                 self.apply_osc_compact_telemetry(&sid, *incoming, now)
             }
         }
+    }
+
+    fn apply_osc_terminal_title(
+        &mut self,
+        sid: &str,
+        title: Option<String>,
+        now: Instant,
+    ) -> bool {
+        let next = title
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| truncate_chars(s, 96));
+        let changed = match next {
+            Some(val) => {
+                let entry = self.dynamic_titles.entry(sid.to_owned()).or_default();
+                if entry.terminal_title.as_deref() == Some(val.as_str()) {
+                    false
+                } else {
+                    entry.terminal_title = Some(val);
+                    true
+                }
+            }
+            None => {
+                if let Some(entry) = self.dynamic_titles.get_mut(sid) {
+                    let had = entry.terminal_title.take().is_some();
+                    if entry.is_empty() {
+                        self.dynamic_titles.remove(sid);
+                    }
+                    had
+                } else {
+                    false
+                }
+            }
+        };
+        if changed {
+            self.mark_telemetry_dirty(false, now);
+        }
+        changed
+    }
+
+    fn apply_osc_active_command(
+        &mut self,
+        sid: &str,
+        command: Option<String>,
+        now: Instant,
+    ) -> bool {
+        let next = command
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| truncate_chars(s, 96));
+        let changed = match next {
+            Some(val) => {
+                let entry = self.dynamic_titles.entry(sid.to_owned()).or_default();
+                if entry.active_command.as_deref() == Some(val.as_str()) {
+                    false
+                } else {
+                    entry.active_command = Some(val);
+                    true
+                }
+            }
+            None => {
+                if let Some(entry) = self.dynamic_titles.get_mut(sid) {
+                    let had = entry.active_command.take().is_some();
+                    if entry.is_empty() {
+                        self.dynamic_titles.remove(sid);
+                    }
+                    had
+                } else {
+                    false
+                }
+            }
+        };
+        if changed {
+            self.mark_telemetry_dirty(false, now);
+        }
+        changed
     }
 
     fn apply_osc7_cwd(&mut self, sid: &str, path: &str, host: &str) {
@@ -2369,8 +2510,18 @@ impl PtydService {
         now: Instant,
     ) -> bool {
         if status.is_clear() {
+            let mut cleared_program_title = false;
+            if let Some(dt) = self.dynamic_titles.get_mut(sid) {
+                cleared_program_title = dt.program_title.take().is_some();
+                if dt.is_empty() {
+                    self.dynamic_titles.remove(sid);
+                }
+            }
             let Some(entry) = self.telemetry.get_mut(sid) else {
-                return false;
+                if cleared_program_title {
+                    self.mark_telemetry_dirty(false, now);
+                }
+                return cleared_program_title;
             };
             let had_status = entry.status.is_some()
                 || entry.attention_kind.is_some()
@@ -2384,8 +2535,33 @@ impl PtydService {
             if had_status {
                 self.ever_published_usage = true;
                 self.mark_telemetry_dirty(true, now);
+            } else if cleared_program_title {
+                self.mark_telemetry_dirty(false, now);
             }
-            return had_status;
+            return had_status || cleared_program_title;
+        }
+
+        let next_prog_title = status
+            .title
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| truncate_chars(s, 96));
+        match next_prog_title {
+            Some(title) => {
+                self.dynamic_titles
+                    .entry(sid.to_owned())
+                    .or_default()
+                    .program_title = Some(title);
+            }
+            None => {
+                if let Some(dt) = self.dynamic_titles.get_mut(sid) {
+                    dt.program_title = None;
+                    if dt.is_empty() {
+                        self.dynamic_titles.remove(sid);
+                    }
+                }
+            }
         }
 
         let entry = self.telemetry.entry(sid.to_owned()).or_default();
@@ -2560,13 +2736,15 @@ impl PtydService {
         self.ever_published_usage || !self.telemetry.is_empty()
     }
 
-    /// Inline-renames a session in `ptyd.db`.
+    /// Inline-renames a session in `ptyd.db` and marks its title as explicitly user-pinned
+    /// so passive OSC 0/2 / OSC 133 / OSC 7501 updates never overwrite it.
     pub fn rename_session(
         &mut self,
         session_id: &str,
         new_title: &str,
     ) -> Result<SessionView, PtydError> {
         let updated = self.store.rename_session(session_id, new_title)?;
+        self.pinned_titles.insert(updated.session_id.clone());
         self.session_view(&updated.session_id)
     }
 
@@ -2853,6 +3031,8 @@ impl PtydService {
         self.spawn_configs.remove(sid);
         self.exited_telemetry_cleared.remove(sid);
         self.cwd_ownership.remove(sid);
+        self.dynamic_titles.remove(sid);
+        self.pinned_titles.remove(sid);
         if self.telemetry.remove(sid).is_some() {
             self.ever_published_usage = true;
             self.mark_telemetry_dirty(true, Instant::now());
@@ -3083,6 +3263,7 @@ impl PtydService {
                     self.spawn_configs.insert(sid.clone(), cfg);
                     self.exited_telemetry_cleared.remove(&sid);
                     self.cwd_ownership.remove(&sid);
+                    self.dynamic_titles.remove(&sid);
                     let _ = self.store.update_session_status(&sid, "running");
                     respawned = respawned.saturating_add(1);
                 }
@@ -3276,6 +3457,7 @@ impl PtydService {
                             self.live_ptys.insert(sid.clone(), recovered);
                             self.exited_telemetry_cleared.remove(sid);
                             self.cwd_ownership.remove(sid);
+                            self.dynamic_titles.remove(sid);
                             continue;
                         }
                     }
@@ -3375,6 +3557,7 @@ impl PtydService {
                         self.spawn_configs.insert(sid.clone(), next_cfg);
                         self.exited_telemetry_cleared.remove(sid);
                         self.cwd_ownership.remove(sid);
+                        self.dynamic_titles.remove(sid);
                         let _ = self.store.update_session_status(sid, "running");
                         restarted_sessions.push(sid.clone());
                     }
@@ -3731,6 +3914,15 @@ impl PtydService {
                     "title".to_owned(),
                     Value::String(truncate_chars(&s.session.title, 32)),
                 );
+                if let Some(dt) = s.dynamic_title.as_deref() {
+                    item.insert(
+                        "dynamic_title".to_owned(),
+                        Value::String(truncate_chars(dt, 48)),
+                    );
+                }
+                if s.title_pinned {
+                    item.insert("title_pinned".to_owned(), Value::Bool(true));
+                }
                 item.insert(
                     "folder_id".to_owned(),
                     json!(s.session.folder_id.as_deref().map(|f| truncate_chars(f, 24))),
@@ -5631,6 +5823,153 @@ mod set_cwd_tests {
         for sid in ["shell-453", "osc7-453", "remote-live-453", "ws-uri-453"] {
             let _ = svc.close_session(sid)?;
         }
+        drop(svc);
+        let _ = fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[test]
+    fn ticket_450_dynamic_titles_active_commands_overview_and_manual_rename_pinning(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let root = std::env::temp_dir().join(format!("owo-ptyd-450-titles-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root)?;
+
+        let mut cfg = PtydConfig::in_dir(&root.join("ptyd"));
+        cfg.artifact_home = root.clone();
+        let mut svc = PtydService::open(cfg)?;
+
+        let view = svc.create_session(CreateSessionParams {
+            session_id: Some("sess-450".into()),
+            title: "shell".into(),
+            folder_id: None,
+            host_id: None,
+            transport: None,
+            ssh_target: None,
+            program: "/bin/sh".into(),
+            args: Vec::new(),
+            cwd: Some(root.to_string_lossy().into_owned()),
+            env: Vec::new(),
+            cols: 80,
+            rows: 24,
+            provider: None,
+            auth_profile: None,
+            agent_kind: None,
+            auth_bindings: Vec::new(),
+            spawn_pty: true,
+        })?;
+        assert_eq!(view.session.title, "shell");
+        assert_eq!(view.dynamic_title, None);
+        assert_eq!(view.active_command, None);
+        assert!(!view.title_pinned);
+
+        // 1. Live PTY emits OSC 0/2 title + OSC 133 active command -> SessionView surfaces both
+        //    without mutating persisted `session.title` and without forcing `ptyd.usage`.
+        let cmd1 = concat!(
+            "printf '\\033]133;C;cmdline_url=cargo%%20check\\007';",
+            "printf '\\033]2;Fix OSC titles\\007';",
+            "echo STEP1_DONE\n"
+        );
+        let _ = svc.send_input("sess-450", cmd1.as_bytes())?;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !String::from_utf8_lossy(&svc.read_scrollback("sess-450", None)?)
+            .contains("STEP1_DONE")
+        {
+            assert!(Instant::now() < deadline, "shell did not finish STEP1");
+            thread::sleep(Duration::from_millis(15));
+        }
+        let mut v1 = svc.session_view("sess-450")?;
+        while v1.dynamic_title.as_deref() != Some("Fix OSC titles") && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(15));
+            v1 = svc.session_view("sess-450")?;
+        }
+        assert_eq!(v1.session.title, "shell", "persisted title must not be clobbered");
+        assert_eq!(v1.dynamic_title.as_deref(), Some("Fix OSC titles"));
+        assert_eq!(v1.active_command.as_deref(), Some("cargo check"));
+        assert!(!v1.title_pinned);
+        assert!(
+            !svc.should_publish_usage(),
+            "plain OSC 0/2/133 titles must not trigger empty ptyd.usage publication"
+        );
+
+        let (_, overview1) = svc.build_state_projection()?;
+        let ov_sess = overview1["sessions"]
+            .as_array()
+            .and_then(|arr| arr.iter().find(|s| s["id"] == "sess-450"))
+            .ok_or("missing sess-450 in overview")?;
+        assert_eq!(ov_sess["dynamic_title"], json!("Fix OSC titles"));
+        assert!(ov_sess.get("title_pinned").is_none());
+
+        // 2. OSC 7501 ProgramStatus title (base64 per Rex spec: "Refactoring router") takes
+        //    precedence over OSC 0/2; clear reverts to OSC 0/2.
+        let cmd2 = "printf '\\033]7501;state=working:app=claude:title=UmVmYWN0b3Jpbmcgcm91dGVy\\007'; echo STEP2_DONE\n";
+        let _ = svc.send_input("sess-450", cmd2.as_bytes())?;
+        let deadline2 = Instant::now() + Duration::from_secs(5);
+        while !String::from_utf8_lossy(&svc.read_scrollback("sess-450", None)?)
+            .contains("STEP2_DONE")
+        {
+            assert!(Instant::now() < deadline2, "shell did not finish STEP2");
+            thread::sleep(Duration::from_millis(15));
+        }
+        let mut v2 = svc.session_view("sess-450")?;
+        while v2.dynamic_title.as_deref() != Some("Refactoring router")
+            && Instant::now() < deadline2
+        {
+            thread::sleep(Duration::from_millis(15));
+            v2 = svc.session_view("sess-450")?;
+        }
+        assert_eq!(v2.dynamic_title.as_deref(), Some("Refactoring router"));
+
+        let cmd3 = "printf '\\033]7501;state=clear\\007'; printf '\\033]133;D;0\\007'; echo STEP3_DONE\n";
+        let _ = svc.send_input("sess-450", cmd3.as_bytes())?;
+        let deadline3 = Instant::now() + Duration::from_secs(5);
+        while !String::from_utf8_lossy(&svc.read_scrollback("sess-450", None)?)
+            .contains("STEP3_DONE")
+        {
+            assert!(Instant::now() < deadline3, "shell did not finish STEP3");
+            thread::sleep(Duration::from_millis(15));
+        }
+        let mut v3 = svc.session_view("sess-450")?;
+        while v3.dynamic_title.as_deref() != Some("Fix OSC titles") && Instant::now() < deadline3 {
+            thread::sleep(Duration::from_millis(15));
+            v3 = svc.session_view("sess-450")?;
+        }
+        assert_eq!(v3.dynamic_title.as_deref(), Some("Fix OSC titles"));
+        assert_eq!(v3.active_command, None);
+
+        // 3. Explicit rename pins the session; subsequent passive OSC 2 updates never overwrite it.
+        let renamed = svc.rename_session("sess-450", "Release Train")?;
+        assert_eq!(renamed.session.title, "Release Train");
+        assert!(renamed.title_pinned);
+
+        let cmd4 = "printf '\\033]2;Passive Noise Title\\007'; echo STEP4_DONE\n";
+        let _ = svc.send_input("sess-450", cmd4.as_bytes())?;
+        let deadline4 = Instant::now() + Duration::from_secs(5);
+        while !String::from_utf8_lossy(&svc.read_scrollback("sess-450", None)?)
+            .contains("STEP4_DONE")
+        {
+            assert!(Instant::now() < deadline4, "shell did not finish STEP4");
+            thread::sleep(Duration::from_millis(15));
+        }
+        let mut v4 = svc.session_view("sess-450")?;
+        while v4.dynamic_title.as_deref() != Some("Passive Noise Title")
+            && Instant::now() < deadline4
+        {
+            thread::sleep(Duration::from_millis(15));
+            v4 = svc.session_view("sess-450")?;
+        }
+        assert_eq!(v4.session.title, "Release Train");
+        assert!(v4.title_pinned);
+
+        let (_, overview4) = svc.build_state_projection()?;
+        let ov4 = overview4["sessions"]
+            .as_array()
+            .and_then(|arr| arr.iter().find(|s| s["id"] == "sess-450"))
+            .ok_or("missing sess-450 in overview4")?;
+        assert_eq!(ov4["title"], json!("Release Train"));
+        assert_eq!(ov4["title_pinned"], json!(true));
+
+        let _ = svc.close_session("sess-450")?;
         drop(svc);
         let _ = fs::remove_dir_all(&root);
         Ok(())

@@ -23,8 +23,8 @@ pub use crate::terminal_input::{TerminalModifiers, TerminalMouseAction, Terminal
 use crate::terminal_surface::{OwOMetalSurface, TerminalSurface, TERM_PAD_X, TERM_PAD_Y};
 pub use crate::terminal_vt::{
     parse_osc7_cwd, validate_hyperlink_uri, ProgramStatus, ProgramStatusKind, ProgramStatusState,
-    ProgressReport, ProgressState, SessionResume, TerminalColor, TerminalError,
-    MAX_VIEWER_SCROLLBACK_BYTES,
+    ProgressReport, ProgressState, SemanticPromptEvent, SemanticPromptKind, SemanticPromptStyle,
+    SessionResume, TerminalColor, TerminalError, MAX_VIEWER_SCROLLBACK_BYTES,
 };
 use crate::terminal_vt::{
     CellView, CursorShape, CursorState, FeedMode, GhosttyVt, TermModes, TerminalVt,
@@ -41,6 +41,49 @@ pub const TELEMETRY_STRIP_GAP: f64 = 8.0;
 /// Cap on queued automated terminal query replies (`PtyWrite` / color / size) to prevent
 /// unbounded memory growth if a noisy/detached PTY spams DSR/OSC queries.
 const MAX_PENDING_PTY_WRITES: usize = 64 * 1024;
+
+/// Maximum Unicode scalar characters retained for OSC 0/2/133/7501 dynamic activity titles.
+const MAX_TERMINAL_TITLE_CHARS: usize = 96;
+
+fn is_bidi_control(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+    )
+}
+
+/// Strips control and Unicode bidi characters, collapses whitespace, and caps length for
+/// dynamic OSC 0/2 titles, OSC 7501 status titles, and OSC 133 active commands.
+#[must_use]
+pub(crate) fn sanitize_terminal_title(raw: &str, max_chars: usize) -> Option<String> {
+    if raw.trim().is_empty() || max_chars == 0 {
+        return None;
+    }
+    let mut out = String::with_capacity(raw.len().min(max_chars));
+    let mut prev_space = true;
+    let mut count = 0usize;
+    for ch in raw.chars() {
+        if is_bidi_control(ch) {
+            continue;
+        }
+        if ch.is_control() || ch.is_whitespace() {
+            if !prev_space && count < max_chars {
+                out.push(' ');
+                count += 1;
+                prev_space = true;
+            }
+            continue;
+        }
+        if count >= max_chars {
+            break;
+        }
+        out.push(ch);
+        count += 1;
+        prev_space = false;
+    }
+    let trimmed = out.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
 
 fn finite_or_zero(v: f64) -> f64 {
     if v.is_finite() {
@@ -363,6 +406,12 @@ pub struct Vt100Screen {
     pending_pty_writes: VecDeque<u8>,
     pending_clipboard_store: Option<String>,
     pending_cwd_change: Option<(String, String)>,
+    pending_title_change: Option<Option<String>>,
+    pending_program_status: Option<ProgramStatus>,
+    pending_semantic_prompt: Option<SemanticPromptEvent>,
+    last_semantic_prompt: Option<SemanticPromptEvent>,
+    active_command: Option<String>,
+    title_signal_dirty: bool,
 }
 
 impl Vt100Screen {
@@ -374,6 +423,12 @@ impl Vt100Screen {
             pending_pty_writes: VecDeque::new(),
             pending_clipboard_store: None,
             pending_cwd_change: None,
+            pending_title_change: None,
+            pending_program_status: None,
+            pending_semantic_prompt: None,
+            last_semantic_prompt: None,
+            active_command: None,
+            title_signal_dirty: false,
         }
     }
 
@@ -384,6 +439,12 @@ impl Vt100Screen {
             pending_pty_writes: VecDeque::new(),
             pending_clipboard_store: None,
             pending_cwd_change: None,
+            pending_title_change: None,
+            pending_program_status: None,
+            pending_semantic_prompt: None,
+            last_semantic_prompt: None,
+            active_command: None,
+            title_signal_dirty: false,
         })
     }
 
@@ -524,6 +585,61 @@ impl Vt100Screen {
     /// Drains the latest OSC 7 `(path, host)` working-directory change emitted by the terminal, if any.
     pub fn take_pending_cwd_change(&mut self) -> Option<(String, String)> {
         self.pending_cwd_change.take()
+    }
+
+    /// Drains the latest OSC 0/2 terminal title change (`Some(None)` on title reset/clear).
+    pub fn take_pending_title_change(&mut self) -> Option<Option<String>> {
+        self.pending_title_change.take()
+    }
+
+    /// Drains the latest OSC 7501 / 21337 [`ProgramStatus`] event emitted by the terminal.
+    pub fn take_pending_program_status(&mut self) -> Option<ProgramStatus> {
+        self.pending_program_status.take()
+    }
+
+    /// Drains the latest OSC 133 [`SemanticPromptEvent`] emitted by the terminal.
+    pub fn take_pending_semantic_prompt(&mut self) -> Option<SemanticPromptEvent> {
+        self.pending_semantic_prompt.take()
+    }
+
+    /// Returns `true` (and clears the flag) when an OSC 0/2 title, OSC 7501 status, or OSC 133
+    /// command event updated this screen since the previous sync (zero-alloc steady state).
+    pub fn take_pending_title_signal_dirty(&mut self) -> bool {
+        std::mem::replace(&mut self.title_signal_dirty, false)
+    }
+
+    /// Latest active command string reported via `OSC 133;B/C`, cleared on `OSC 133;A/D`.
+    #[must_use]
+    pub fn active_command(&self) -> Option<&str> {
+        self.active_command.as_deref()
+    }
+
+    /// Latest `OSC 133` [`SemanticPromptEvent`] observed on this terminal screen.
+    #[must_use]
+    pub fn last_semantic_prompt(&self) -> Option<&SemanticPromptEvent> {
+        self.last_semantic_prompt.as_ref()
+    }
+
+    /// Derives a sanitized dynamic activity title from retained OSC signals in precedence order:
+    /// active `OSC 7501` `ProgramStatus.title` -> `OSC 0/2` terminal title -> `OSC 133` active command.
+    #[must_use]
+    pub fn inferred_activity_title(&self) -> Option<String> {
+        if let Some(ps) = self.last_program_status() {
+            if ps.state != ProgramStatusState::Clear {
+                if let Some(clean) = sanitize_terminal_title(&ps.title, MAX_TERMINAL_TITLE_CHARS) {
+                    return Some(clean);
+                }
+            }
+        }
+        if let Some(title) = self
+            .title()
+            .and_then(|t| sanitize_terminal_title(t, MAX_TERMINAL_TITLE_CHARS))
+        {
+            return Some(title);
+        }
+        self.active_command
+            .as_deref()
+            .and_then(|c| sanitize_terminal_title(c, MAX_TERMINAL_TITLE_CHARS))
     }
 
     #[must_use]
@@ -828,10 +944,42 @@ impl Vt100Screen {
                 VtEvent::CwdChanged { path, host } => {
                     self.pending_cwd_change = Some((path, host));
                 }
-                VtEvent::TitleChanged(_)
-                | VtEvent::Bell
+                VtEvent::TitleChanged(title) => {
+                    let sanitized = title
+                        .as_deref()
+                        .and_then(|t| sanitize_terminal_title(t, MAX_TERMINAL_TITLE_CHARS));
+                    self.pending_title_change = Some(sanitized);
+                    self.title_signal_dirty = true;
+                }
+                VtEvent::ProgramStatus(status) => {
+                    self.pending_program_status = Some(status);
+                    self.title_signal_dirty = true;
+                }
+                VtEvent::SemanticPrompt(prompt) => {
+                    match prompt.kind {
+                        SemanticPromptKind::PromptStart | SemanticPromptKind::CommandEnd => {
+                            if self.active_command.take().is_some() {
+                                self.title_signal_dirty = true;
+                            }
+                        }
+                        SemanticPromptKind::InputStart | SemanticPromptKind::OutputStart => {
+                            if let Some(cmd) = prompt
+                                .command
+                                .as_deref()
+                                .and_then(|c| sanitize_terminal_title(c, MAX_TERMINAL_TITLE_CHARS))
+                            {
+                                if self.active_command.as_deref() != Some(cmd.as_str()) {
+                                    self.active_command = Some(cmd);
+                                    self.title_signal_dirty = true;
+                                }
+                            }
+                        }
+                    }
+                    self.last_semantic_prompt = Some(prompt.clone());
+                    self.pending_semantic_prompt = Some(prompt);
+                }
+                VtEvent::Bell
                 | VtEvent::AgentActivity(_)
-                | VtEvent::ProgramStatus(_)
                 | VtEvent::ProgressReport(_)
                 | VtEvent::SessionResume(_) => {}
             }
@@ -1041,6 +1189,51 @@ impl PtyStreamTerminal {
     /// Drains the latest OSC 7 `(path, host)` working-directory change emitted by the terminal, if any.
     pub fn take_pending_cwd_change(&mut self) -> Option<(String, String)> {
         self.screen.take_pending_cwd_change()
+    }
+
+    /// Drains the latest OSC 0/2 terminal title change (`Some(None)` on title clear/reset).
+    pub fn take_pending_title_change(&mut self) -> Option<Option<String>> {
+        self.screen.take_pending_title_change()
+    }
+
+    /// Drains the latest OSC 7501 / 21337 [`ProgramStatus`] event emitted by the terminal.
+    pub fn take_pending_program_status(&mut self) -> Option<ProgramStatus> {
+        self.screen.take_pending_program_status()
+    }
+
+    /// Drains the latest OSC 133 [`SemanticPromptEvent`] emitted by the terminal.
+    pub fn take_pending_semantic_prompt(&mut self) -> Option<SemanticPromptEvent> {
+        self.screen.take_pending_semantic_prompt()
+    }
+
+    /// Returns `true` (and clears the flag) when an OSC 0/2, 7501, or 133 signal updated
+    /// dynamic title/command metadata on this terminal pane.
+    pub fn take_pending_title_signal_dirty(&mut self) -> bool {
+        self.screen.take_pending_title_signal_dirty()
+    }
+
+    /// Current terminal window title set via `OSC 0` / `OSC 2`, if any.
+    #[must_use]
+    pub fn title(&self) -> Option<&str> {
+        self.screen.title()
+    }
+
+    /// Latest active command string reported via `OSC 133;B/C`, if any.
+    #[must_use]
+    pub fn active_command(&self) -> Option<&str> {
+        self.screen.active_command()
+    }
+
+    /// Latest `OSC 133` [`SemanticPromptEvent`] observed on this terminal pane.
+    #[must_use]
+    pub fn last_semantic_prompt(&self) -> Option<&SemanticPromptEvent> {
+        self.screen.last_semantic_prompt()
+    }
+
+    /// Derives a sanitized dynamic activity title from OSC 7501 / OSC 0-2 / OSC 133 signals.
+    #[must_use]
+    pub fn inferred_activity_title(&self) -> Option<String> {
+        self.screen.inferred_activity_title()
     }
 
     /// Feeds historical scrollback bytes during attach/reattach without emitting terminal query
@@ -2461,6 +2654,86 @@ mod tests {
                 .and_then(serde_json::Value::as_str),
             Some("https://owo.sh")
         );
+        Ok(())
+    }
+
+    #[test]
+    fn ticket_450_vt100_retains_osc02_title_osc7501_status_and_osc133_semantic_prompt(
+    ) -> Result<(), TerminalError> {
+        let mut screen = Vt100Screen::new(80, 24)?;
+        // Steady-state plain output does not flip title_signal_dirty.
+        screen.feed_bytes(b"plain output\r\n");
+        assert!(!screen.take_pending_title_signal_dirty());
+        assert_eq!(screen.inferred_activity_title(), None);
+
+        // 1. OSC 133;C active command populates active_command & inferred_activity_title.
+        screen.feed_bytes(b"\x1b]133;C;cmdline_url=cargo%20test%20-p%20owo-mux\x07");
+        assert!(screen.take_pending_title_signal_dirty());
+        assert_eq!(
+            screen
+                .take_pending_semantic_prompt()
+                .map(|p| (p.kind, p.command)),
+            Some((
+                SemanticPromptKind::OutputStart,
+                Some("cargo test -p owo-mux".to_owned())
+            ))
+        );
+        assert_eq!(screen.active_command(), Some("cargo test -p owo-mux"));
+        assert_eq!(
+            screen.inferred_activity_title().as_deref(),
+            Some("cargo test -p owo-mux")
+        );
+
+        // 2. OSC 2 title overrides OSC 133 command and strips bidi/control chars.
+        screen.feed_bytes(b"\x1b]2;Fix \xe2\x80\xaeOSC titles\x07");
+        assert!(screen.take_pending_title_signal_dirty());
+        assert_eq!(
+            screen.take_pending_title_change(),
+            Some(Some("Fix OSC titles".to_owned()))
+        );
+        assert_eq!(
+            screen.inferred_activity_title().as_deref(),
+            Some("Fix OSC titles")
+        );
+
+        // 3. OSC 7501 ProgramStatus title (base64 per Rex spec: "Auditing auth") takes highest
+        //    precedence; state=clear reverts to OSC 2.
+        screen.feed_bytes(b"\x1b]7501;state=working:app=claude:title=QXVkaXRpbmcgYXV0aA==\x07");
+        assert!(screen.take_pending_title_signal_dirty());
+        let ps = screen.take_pending_program_status();
+        assert!(matches!(
+            ps,
+            Some(ProgramStatus {
+                state: ProgramStatusState::Working,
+                ref title,
+                ..
+            }) if title == "Auditing auth"
+        ));
+        assert_eq!(
+            screen.inferred_activity_title().as_deref(),
+            Some("Auditing auth")
+        );
+
+        screen.feed_bytes(b"\x1b]7501;state=clear\x07");
+        assert!(screen.take_pending_title_signal_dirty());
+        assert_eq!(
+            screen.inferred_activity_title().as_deref(),
+            Some("Fix OSC titles")
+        );
+
+        // 4. OSC 133;D clears active_command; Replay mode still retains OSC 0 title.
+        screen.feed_bytes(b"\x1b]133;D;0\x07");
+        assert!(screen.take_pending_title_signal_dirty());
+        assert_eq!(screen.active_command(), None);
+
+        let mut replay_screen = Vt100Screen::new(80, 24)?;
+        replay_screen.feed_replay_bytes(b"\x1b]0;Recovered Title\x07");
+        assert!(replay_screen.take_pending_title_signal_dirty());
+        assert_eq!(
+            replay_screen.inferred_activity_title().as_deref(),
+            Some("Recovered Title")
+        );
+        assert!(!replay_screen.has_pending_pty_writes());
         Ok(())
     }
 }
