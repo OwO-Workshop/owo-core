@@ -1037,6 +1037,10 @@ class Activation(unittest.TestCase):
             osrsd = release_bins / 'owo-osrsd'
             osrsd.write_text('bin-osrsd')
             osrsd.chmod(0o755)
+            plugin_dir = source / 'runelite-plugin'
+            plugin_jar = plugin_dir / 'build/libs/owo-osrs-bridge.jar'
+            plugin_jar.parent.mkdir(parents=True)
+            plugin_jar.write_bytes(b'PK\x03\x04fake-jar')
 
             dest = self.root / 'staged-osrs'
             dest.mkdir()
@@ -1045,21 +1049,27 @@ class Activation(unittest.TestCase):
             (dest / 'libexec/owo-osrsd').write_text('stale-libexec')
 
             commands = []
+            cwds = []
 
             def fake_run(args, **kwargs):
                 commands.append(tuple(str(a) for a in args))
+                cwds.append(kwargs.get('cwd'))
                 return MagicMock(returncode=0)
 
             with patch.object(edge.subprocess, 'run', side_effect=fake_run):
                 edge.stage('osrs', source, dest)
 
             self.assertEqual(commands[0], ('cargo', 'build', '--locked', '--release', '--bin', 'owo-osrsd'))
+            self.assertEqual(commands[1], ('./gradlew', '--no-daemon', 'jar'))
+            self.assertEqual(cwds[1], plugin_dir)
             self.assertFalse(any(c[0] == 'swift' for c in commands))
             pkg_cmds = [c for c in commands if len(c) > 1 and c[1] == 'scripts/package-app.sh']
             self.assertEqual(len(pkg_cmds), 1)
             self.assertIn('--sign', pkg_cmds[0])
             self.assertIn('--bundle-version', pkg_cmds[0])
             self.assertIn(str(osrsd), pkg_cmds[0])
+            self.assertIn('--plugin-jar', pkg_cmds[0])
+            self.assertIn(str(plugin_jar), pkg_cmds[0])
             self.assertEqual(pkg_cmds[0][-1], str(dest / edge.STAGED_APPS_DIRNAME))
             self.assertFalse(any(c[:2] == ('codesign', '--force') for c in commands))
             verify_cmds = [c for c in commands if c[:6] == ('codesign', '--verify', '--deep', '--strict', '-v', '--')]
@@ -1068,6 +1078,12 @@ class Activation(unittest.TestCase):
             self.assertFalse((dest / 'owo-osrsd').exists())
             self.assertFalse((dest / 'libexec/owo-osrsd').exists())
 
+            plugin_jar.unlink()
+            with patch.object(edge.subprocess, 'run', side_effect=fake_run):
+                with self.assertRaisesRegex(RuntimeError, 'missing osrs plugin jar'):
+                    edge.stage('osrs', source, dest)
+
+            plugin_jar.write_bytes(b'PK\x03\x04fake-jar')
             osrsd.unlink()
             with patch.object(edge.subprocess, 'run', side_effect=fake_run):
                 with self.assertRaisesRegex(RuntimeError, 'missing osrs executable'):

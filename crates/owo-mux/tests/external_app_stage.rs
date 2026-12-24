@@ -191,6 +191,7 @@ fn multi_monitor_cocoa_to_awt_top_left_logical_covers_all_five_topologies() {
             native_fullscreen: false,
             backing_scale: 1.0,
             primary_screen_height: 982,
+            ..WindowStageTelemetry::default()
         },
         "osrs:main".to_owned(),
         Some("osrs".to_owned()),
@@ -392,6 +393,19 @@ fn external_app_tile_survives_ptyd_refresh_and_ledger_retain_live_and_routes_clo
     // Terminal input is ignored on non-PTY ExternalApp tabs.
     assert_eq!(shell.send_terminal_input(b"ls\n")?, 0);
 
+    // Empty rail auto-selects newly inserted ExternalApp tile, and existing PTY tiles cannot be overwritten.
+    let mut empty_rail = LeftRailState::default_seeded();
+    empty_rail.replace_sessions(Vec::new(), Vec::new(), None);
+    empty_rail.upsert_external_session("osrs:main", "osrs", "OSRS", "World 330", "running");
+    assert_eq!(empty_rail.active_session_id(), "osrs:main");
+    let mut protected_rail = LeftRailState::default_seeded();
+    let existing_pty_id = protected_rail.sessions()[0].id.clone();
+    protected_rail.upsert_external_session(&existing_pty_id, "osrs", "Hijack", "bad", "running");
+    assert!(
+        !protected_rail.sessions()[0].kind.is_non_pty(),
+        "upsert_external_session must never overwrite a live PTY tile"
+    );
+
     // Hold-to-delete on ExternalApp tile routes to CloseExternalApp (service.call("osrs", "close")).
     let _ = shell.inject_batch(
         &inject_batch(vec![InjectEvent::PointerHold {
@@ -407,8 +421,7 @@ fn external_app_tile_survives_ptyd_refresh_and_ledger_retain_live_and_routes_clo
     assert!(
         actions.iter().any(|a| matches!(
             a,
-            PtyShellAction::CloseExternalApp { service_id, session_id }
-            if service_id == "osrs" && session_id == "osrs:main"
+            PtyShellAction::CloseExternalApp { service_id } if service_id == "osrs"
         )),
         "expected CloseExternalApp action, got {actions:?}"
     );
@@ -418,6 +431,81 @@ fn external_app_tile_survives_ptyd_refresh_and_ledger_retain_live_and_routes_clo
             PtyShellAction::CloseSession { session_id } if session_id == "osrs:main"
         )),
         "must never route ExternalApp tab close to ptyd.session_close"
+    );
+
+    // Error state tile does NOT block Cmd+N×2 launch retry (M4).
+    let err_payload = json!({
+        "session_id": "osrs:main",
+        "title": "Old School RuneScape",
+        "service_id": "osrs",
+        "pid": 0,
+        "running": false,
+        "bridge_connected": false,
+        "state": "error",
+        "subtitle": "JRE missing",
+        "needs_attention": true,
+        "attention_reason": "JRE missing",
+    });
+    let err_view = ExternalAppViewState::from_state_payload(
+        "osrs",
+        err_payload.as_object().ok_or("obj")?,
+    )
+    .ok_or("valid error view")?;
+    let err_sub = err_view.rail_subtitle();
+    let err_tag = err_view.rail_state_tag().to_owned();
+    shell.external_views.insert("osrs:main".to_owned(), err_view);
+    shell.left_rail_mut().upsert_external_session(
+        "osrs:main",
+        "osrs",
+        "Old School RuneScape",
+        &err_sub,
+        &err_tag,
+    );
+    let _ = shell.inject_batch(
+        &inject_batch(vec![InjectEvent::KeyTap {
+            key: "n".to_owned(),
+            modifiers: vec!["cmd".to_owned()],
+            count: 2,
+        }]),
+        &clock,
+    )?;
+    let _ = shell.inject_batch(
+        &inject_batch(vec![click_target("session_picker_core_live-plugin-osrs")]),
+        &clock,
+    )?;
+    assert_eq!(
+        shell.take_pty_actions(),
+        vec![PtyShellAction::LaunchPlugin {
+            service_id: "osrs".to_owned(),
+            action: Some("launch".to_owned()),
+        }],
+        "Cmd+N×2 on errored ExternalApp tile must retry launch instead of focusing dead error tile"
+    );
+
+    // Solo ExternalApp tab can still be closed interactively (m1).
+    let mut solo_shell = BoringShell::with_v16_live_workspace(Some(PathBuf::from("/tmp")), None);
+    solo_shell.left_rail_mut().upsert_external_session(
+        "osrs:main",
+        "osrs",
+        "Old School RuneScape",
+        "World 330",
+        "running",
+    );
+    let _ = solo_shell.inject_batch(
+        &inject_batch(vec![InjectEvent::PointerHold {
+            x: 0.0,
+            y: 0.0,
+            duration_ms: 1_700,
+            button: Some("left".to_owned()),
+            target_id: Some("session_tile_osrs:main".to_owned()),
+        }]),
+        &clock,
+    )?;
+    assert_eq!(
+        solo_shell.take_pty_actions(),
+        vec![PtyShellAction::CloseExternalApp {
+            service_id: "osrs".to_owned(),
+        }]
     );
 
     // Control-parity manifest freeze: zero new mux.* verbs.
@@ -623,12 +711,10 @@ fn live_owod_osrs_session_hydration_mux_stage_publish_and_close_call(
     {
         let mut rt = runtime.lock().map_err(|_| "runtime lock")?;
         rt.update_window_stage_telemetry(WindowStageTelemetry {
-            stage_rect: StageRect {
-                x: 320,
-                y: 80,
-                width: 860,
-                height: 620,
-            },
+            stage_rect: StageRect::default(),
+            content_screen_origin: Some((100.0, 60.0)),
+            view_size: Some((1440, 900)),
+            view_height: 900.0,
             mux_visible: true,
             window_is_key: false,
             frontmost_pid: Some(42424),
@@ -694,10 +780,12 @@ fn live_owod_osrs_session_hydration_mux_stage_publish_and_close_call(
         thread::sleep(Duration::from_millis(25));
     }
     let stage = matched_stage.ok_or("expected mux.stage publish after selecting osrs:main")?;
-    assert_eq!(stage.get("x"), Some(&json!(320)));
-    assert_eq!(stage.get("y"), Some(&json!(80)));
-    assert_eq!(stage.get("width"), Some(&json!(860)));
-    assert_eq!(stage.get("height"), Some(&json!(620)));
+    let initial_width = stage
+        .get("width")
+        .and_then(Value::as_i64)
+        .ok_or("stage width")?;
+    assert!(initial_width > 0);
+    assert!(stage.get("height").and_then(Value::as_i64).unwrap_or(0) > 0);
     assert_eq!(stage.get("active_session_id"), Some(&json!("osrs:main")));
     assert_eq!(stage.get("active_service_id"), Some(&json!("osrs")));
     assert_eq!(stage.get("selected_service"), Some(&json!("osrs")));
@@ -712,6 +800,35 @@ fn live_owod_osrs_session_hydration_mux_stage_publish_and_close_call(
     assert_eq!(
         stage.get("coordinate_system"),
         Some(&json!("top_left_logical"))
+    );
+
+    // 2b. Toggle right panel via mux.inject (Cmd+B) -> stage width updates dynamically by 316pt (M3)!
+    {
+        let mut rt = runtime.lock().map_err(|_| "runtime lock")?;
+        let _ = rt.inject(&inject_batch(vec![InjectEvent::KeyTap {
+            key: "b".to_owned(),
+            modifiers: vec!["cmd".to_owned()],
+            count: 1,
+        }]))?;
+    }
+    let panel_deadline = Instant::now() + Duration::from_secs(5);
+    let mut saw_width_change = false;
+    while Instant::now() < panel_deadline {
+        if let Ok(guard) = observed_stages.lock() {
+            if guard.iter().rev().any(|s| {
+                s.get("width")
+                    .and_then(Value::as_i64)
+                    .is_some_and(|w| (w - initial_width).abs() >= 280)
+            }) {
+                saw_width_change = true;
+                break;
+            }
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    assert!(
+        saw_width_change,
+        "toggling right panel must dynamically republish updated mux.stage width"
     );
 
     // 3. Open modal overlay -> verify mux.stage publishes modal_overlay_open: true.

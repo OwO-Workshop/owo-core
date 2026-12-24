@@ -2865,10 +2865,13 @@ impl LeftRailState {
         };
         let kind = SessionKind::ExternalApp(svc.clone());
         if let Some(existing) = self.sessions.iter_mut().find(|s| s.id == id) {
+            if existing.kind != kind {
+                // Fail closed: never let an external-app delta hijack an existing PTY/Print tile.
+                return;
+            }
             existing.name = name.to_owned();
             existing.host = svc.clone();
             existing.workspace = workspace;
-            existing.kind = kind;
             existing.agent_type = svc;
             existing.status = status;
             existing.disconnected = disconnected;
@@ -2901,6 +2904,14 @@ impl LeftRailState {
             dynamic_title: None,
             title_pinned: false,
         });
+        if self.active_session_id.is_empty()
+            || !self
+                .sessions
+                .iter()
+                .any(|s| s.id == self.active_session_id)
+        {
+            self.active_session_id = id.to_owned();
+        }
     }
 
     /// Removes `SessionKind::ExternalApp` tiles matching `service_id` (or all `ExternalApp` tiles

@@ -4804,17 +4804,6 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                     })
                     .unwrap_or("")
                     .to_owned();
-                let on_demand = obj
-                    .get("on_demand")
-                    .and_then(Value::as_bool)
-                    .or_else(|| {
-                        manifest_from_disk
-                            .as_ref()
-                            .and_then(|m| m.get("launch"))
-                            .and_then(|l| l.get("on_demand"))
-                            .and_then(Value::as_bool)
-                    })
-                    .unwrap_or(false);
                 let launch_action = obj
                     .get("launch_action")
                     .and_then(Value::as_str)
@@ -4833,10 +4822,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                             })
                             .filter(|s| !s.trim().is_empty())
                     })
-                    .map(str::to_owned)
-                    .or_else(|| {
-                        (on_demand && service_id == "osrs").then(|| "launch".to_owned())
-                    });
+                    .map(str::to_owned);
                 let running = obj
                     .get("state")
                     .and_then(Value::as_str)
@@ -5998,7 +5984,16 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                             );
                         }
                     } else {
-                        self.external_state_key_sessions.remove(&state_key);
+                        if let Some(prev_sid) = self.external_state_key_sessions.remove(&state_key) {
+                            if prev_sid != sid
+                                && !self
+                                    .external_state_key_sessions
+                                    .values()
+                                    .any(|v| v == &prev_sid)
+                            {
+                                active_changed |= self.shell.remove_external_session(&prev_sid);
+                            }
+                        }
                         active_changed |= self.shell.remove_external_session(&sid);
                     }
                 }
@@ -6166,14 +6161,18 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         &self,
         mux_pid: u32,
     ) -> Option<crate::external_view::MuxStageSnapshot> {
-        let window = self.window_stage?;
+        let mut window = self.window_stage?;
+        let stage_view_rect = window
+            .view_size
+            .map(|sz| self.shell.stage_pane_rect(sz));
+        window.stage_rect = window.resolved_stage_rect(stage_view_rect);
         let active_session_id = self.shell.left_rail().active_session_id().to_owned();
         let active_service_id = self
             .shell
             .active_external_service_id()
             .map(ToOwned::to_owned);
         let active_external_pid = self.shell.active_external_pid();
-        let modal_overlay_open = self.shell.modal_overlay_open();
+        let modal_overlay_open = self.shell.any_overlay_open();
         Some(crate::external_view::MuxStageSnapshot::build(
             window,
             active_session_id,
@@ -10900,10 +10899,7 @@ impl ConnectedSessionState {
                         guard.remove_closed_pty_mapping(&session_id, target_pty);
                     }
                 }
-                PtyShellAction::CloseExternalApp {
-                    service_id,
-                    session_id: _,
-                } => {
+                PtyShellAction::CloseExternalApp { service_id } => {
                     if let Err(err) = request_external_app_close(
                         stream,
                         &mut self.next_req_id,
@@ -13217,10 +13213,7 @@ impl ConnectedSessionState {
                         }
                         guard.remove_closed_pty_mapping(&session_id, target_pty);
                     }
-                    PtyShellAction::CloseExternalApp {
-                        service_id,
-                        session_id: _,
-                    } => {
+                    PtyShellAction::CloseExternalApp { service_id } => {
                         if let Err(err) = request_external_app_close(
                             stream,
                             &mut self.next_req_id,

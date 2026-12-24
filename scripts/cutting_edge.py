@@ -389,12 +389,12 @@ def stage(product, source, destination):
     identity = resolve_identity()
     log_path = _build_log_path(source)
 
-    def run(*args):
+    def run(*args, cwd=None):
         env = dict(os.environ, CARGO_TARGET_DIR=str(source / 'target'))
         if identity:
             env['OWO_CODESIGN_IDENTITY'] = identity
         with log_path.open('ab') as log:
-            subprocess.run(args, cwd=source, env=env, timeout=1200, check=True,
+            subprocess.run(args, cwd=source if cwd is None else cwd, env=env, timeout=1200, check=True,
                            stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
 
     def sign_binary(path):
@@ -483,8 +483,19 @@ def stage(product, source, destination):
         rust_bin = source / 'target/release' / binary
         if not (rust_bin.is_file() and os.access(rust_bin, os.X_OK)):
             raise RuntimeError(f'missing {product} executable')
-        run('bash', 'scripts/package-app.sh', '--sign', '--bundle-version', bundle_version,
-            '--binary', rust_bin, '--out', staged_apps_dir)
+        pkg_cmd = [
+            'bash', 'scripts/package-app.sh', '--sign', '--bundle-version', bundle_version,
+            '--binary', rust_bin,
+        ]
+        if product == 'osrs':
+            plugin_dir = source / 'runelite-plugin'
+            run('./gradlew', '--no-daemon', 'jar', cwd=plugin_dir)
+            plugin_jar = plugin_dir / 'build/libs/owo-osrs-bridge.jar'
+            if not plugin_jar.is_file() or plugin_jar.is_symlink():
+                raise RuntimeError('missing osrs plugin jar')
+            pkg_cmd.extend(['--plugin-jar', plugin_jar])
+        pkg_cmd.extend(['--out', staged_apps_dir])
+        run(*pkg_cmd)
     else:
         targets = [binary] + (['owo-core-xpc'] if product == 'speak' else [])
         for name in targets:

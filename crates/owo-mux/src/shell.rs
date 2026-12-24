@@ -342,7 +342,6 @@ pub enum PtyShellAction {
     },
     CloseExternalApp {
         service_id: String,
-        session_id: String,
     },
     SendInput {
         session_id: String,
@@ -3787,7 +3786,7 @@ impl BoringShell {
         matches!(self.active_overlay, ActiveOverlay::LeftRailContextMenu(_))
     }
 
-    fn any_overlay_open(&self) -> bool {
+    pub(crate) fn any_overlay_open(&self) -> bool {
         self.active_overlay != ActiveOverlay::None
             || self.top_bar.auth_popover_open
             || self.top_bar.palette_popover_open
@@ -3796,18 +3795,20 @@ impl BoringShell {
             || self.monitor_wire.mode() != MonitorOverlay::Closed
     }
 
+    fn can_close_session(&self, sid: &str) -> bool {
+        self.left_rail.sessions().len() > 1
+            || self
+                .left_rail
+                .sessions()
+                .iter()
+                .any(|s| s.id == sid && matches!(s.kind, SessionKind::ExternalApp(_)))
+    }
+
     fn can_escape_hold_delete(&self) -> bool {
         self.focused_panel == Some(PanelFocus::LeftRail)
             && !self.any_overlay_open()
             && self.left_rail.inline_edit().is_none()
-            && self.left_rail.sessions().len() > 1
-    }
-
-    /// Returns `true` when any modal, popover, settings panel, or Monitor/Wire overlay is open
-    /// (used to set `modal_overlay_open` in `mux.stage` so docked external windows yield focus).
-    #[must_use]
-    pub fn modal_overlay_open(&self) -> bool {
-        self.any_overlay_open()
+            && self.can_close_session(self.left_rail.active_session_id())
     }
 
     /// Returns the center stage backdrop [`Rect`] in top-left logical view coordinates (excluding
@@ -3825,16 +3826,28 @@ impl BoringShell {
         self.pending_external_activate_pid.take()
     }
 
+    fn queue_close_session_action(&mut self, sid: &str, external_svc: Option<String>) {
+        if let Some(service_id) = external_svc {
+            self.external_views.remove(sid);
+            self.pending_pty_actions
+                .push(PtyShellAction::CloseExternalApp { service_id });
+        } else {
+            self.pending_pty_actions.push(PtyShellAction::CloseSession {
+                session_id: sid.to_owned(),
+            });
+        }
+    }
+
     fn delete_session_and_sync(&mut self, sid: &str) -> bool {
+        if !self.can_close_session(sid) {
+            return false;
+        }
         let external_svc = self
             .left_rail
             .sessions()
             .iter()
             .find(|s| s.id == sid)
             .and_then(|s| s.kind.external_app_service_id().map(ToOwned::to_owned));
-        if external_svc.is_none() && self.left_rail.sessions().len() <= 1 {
-            return false;
-        }
         let was_active = self.left_rail.active_session_id() == sid;
         if self.left_rail.delete_session(sid) {
             self.hold_delete_triggered = true;
@@ -3843,18 +3856,7 @@ impl BoringShell {
             if was_active {
                 self.terminal.detach_stream();
             }
-            if let Some(service_id) = external_svc {
-                self.external_views.remove(sid);
-                self.pending_pty_actions
-                    .push(PtyShellAction::CloseExternalApp {
-                        service_id,
-                        session_id: sid.to_owned(),
-                    });
-            } else {
-                self.pending_pty_actions.push(PtyShellAction::CloseSession {
-                    session_id: sid.to_owned(),
-                });
-            }
+            self.queue_close_session_action(sid, external_svc);
             self.enqueue_dissolved_folder_deletes();
             self.sync_terminal_session();
             let now_ms = self.last_shell_now_ms;
@@ -8132,18 +8134,7 @@ impl BoringShell {
                 .and_then(|s| s.kind.external_app_service_id().map(ToOwned::to_owned));
             if self.left_rail.delete_session(&sid) {
                 self.cleanup_removed_session_state(&sid);
-                if let Some(service_id) = external_svc {
-                    self.external_views.remove(&sid);
-                    self.pending_pty_actions
-                        .push(PtyShellAction::CloseExternalApp {
-                            service_id,
-                            session_id: sid,
-                        });
-                } else {
-                    self.pending_pty_actions.push(PtyShellAction::CloseSession {
-                        session_id: sid,
-                    });
-                }
+                self.queue_close_session_action(&sid, external_svc);
                 closed += 1;
             }
         }
@@ -9491,7 +9482,7 @@ impl BoringShell {
                     separator_before: !added_move_group,
                     action: ContextMenuAction::NewFolder,
                 });
-                if self.left_rail.sessions().len() > 1 {
+                if self.can_close_session(sid) {
                     items.push(ContextMenuItem {
                         id: "ctx_menu_close_session".into(),
                         label: "Close Session".into(),
@@ -14318,7 +14309,7 @@ impl BoringShell {
                     }
                     if let Some(ref tid) = hit {
                         if let Some(sid) = tid.strip_prefix("session_close_") {
-                            if !self.any_overlay_open() && self.left_rail.sessions().len() > 1 {
+                            if !self.any_overlay_open() && self.can_close_session(sid) {
                                 self.active_hold_delete = Some(ActiveHoldDelete {
                                     session_id: sid.to_owned(),
                                     started_ms: now,
@@ -15761,8 +15752,8 @@ impl BoringShell {
                             return self.focus_print_picker_entry(&dev_id);
                         }
                     }
-                    // If a live docked ExternalApp tile (e.g. `osrs:*`) already exists, focus it
-                    // instead of spawning a duplicate instance.
+                    // If a live/in-flight docked ExternalApp tile (e.g. `osrs:*`) already exists,
+                    // focus it; errored tiles fall through to retry `launch`.
                     let existing_ext_sid = self
                         .left_rail
                         .sessions()
@@ -15771,6 +15762,11 @@ impl BoringShell {
                             s.kind
                                 .external_app_service_id()
                                 .is_some_and(|svc| svc.eq_ignore_ascii_case(&plugin.service_id))
+                                && s.status != SessionStatus::Error
+                                && self
+                                    .external_views
+                                    .get(&s.id)
+                                    .is_none_or(|v| v.is_focusable_running())
                         })
                         .map(|s| s.id.clone())
                         .or_else(|| {
@@ -15778,7 +15774,7 @@ impl BoringShell {
                                 .values()
                                 .find(|v| {
                                     v.service_id.eq_ignore_ascii_case(&plugin.service_id)
-                                        && v.is_live_tile()
+                                        && v.is_focusable_running()
                                 })
                                 .map(|v| v.session_id.clone())
                         });
@@ -17809,23 +17805,9 @@ impl BoringShell {
         self.left_rail.clear_multi_select();
         self.broadcast_input.clear();
         for session_id in targets {
-            let external_svc = self
-                .left_rail
-                .sessions()
-                .iter()
-                .find(|s| s.id == session_id)
-                .and_then(|s| s.kind.external_app_service_id().map(ToOwned::to_owned));
             if !self.delete_session_and_sync(&session_id) {
-                if let Some(service_id) = external_svc {
-                    self.pending_pty_actions
-                        .push(PtyShellAction::CloseExternalApp {
-                            service_id,
-                            session_id,
-                        });
-                } else {
-                    self.pending_pty_actions
-                        .push(PtyShellAction::CloseSession { session_id });
-                }
+                self.pending_pty_actions
+                    .push(PtyShellAction::CloseSession { session_id });
             }
         }
         count
@@ -19066,7 +19048,10 @@ impl BoringShell {
                 }
                 self.session_picker_name_editor.clear();
                 self.session_picker_name_selecting = false;
-                if other.starts_with("session_tile_") && count >= 2 {
+                if other.starts_with("session_tile_")
+                    && count >= 2
+                    && !self.is_active_session_non_pty()
+                {
                     let _ = self.left_rail.start_rename_session(sid);
                     return format!("dblclick:session_tile:{sid}->rename");
                 }

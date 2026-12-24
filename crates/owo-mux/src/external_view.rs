@@ -2,8 +2,8 @@
 //! `osrs.session` / external-app `StateTable` projection, and `mux.stage` multi-monitor
 //! Cocoa-to-AWT logical coordinate conversion (`OwO-Workshop/owo-core#553`).
 
-use owo_ctl::{LayoutRect, MAX_STATE_PAYLOAD_BYTES};
-use serde_json::{json, Map, Value};
+use owo_ctl::{is_valid_service_id, LayoutRect, MAX_STATE_PAYLOAD_BYTES};
+use serde_json::{Map, Value};
 
 use crate::palette::ResolvedTheme;
 use crate::render_target::{
@@ -107,6 +107,29 @@ pub fn cocoa_rect_to_top_left_logical(cocoa: CocoaRect, primary_screen_height: f
     }
 }
 
+/// Converts a top-left logical `OwoMuxView` stage rectangle into a bottom-left `NSView`
+/// coordinate rectangle without IME caret clamping (returns `None` on non-finite or zero-area
+/// rects so `StageDockController` cleanly releases docking instead of docking to a `1x1` box).
+#[must_use]
+pub fn stage_rect_to_cocoa_view_rect(rect: Rect, view_height: f64) -> Option<CocoaRect> {
+    if !rect.x.is_finite()
+        || !rect.y.is_finite()
+        || !rect.width.is_finite()
+        || !rect.height.is_finite()
+        || !view_height.is_finite()
+        || rect.width <= 0.0
+        || rect.height <= 0.0
+    {
+        return None;
+    }
+    Some(CocoaRect {
+        x: rect.x,
+        y: view_height - (rect.y + rect.height),
+        width: rect.width,
+        height: rect.height,
+    })
+}
+
 /// Converts a top-left logical `OwoMuxView` rectangle into a Cocoa bottom-left screen rectangle
 /// given the view height and the content view's bottom-left Cocoa screen origin.
 #[must_use]
@@ -115,31 +138,32 @@ pub fn view_rect_to_cocoa_screen_rect(
     view_height: f64,
     content_screen_origin: (f64, f64),
 ) -> CocoaRect {
-    if !view_top_left.x.is_finite()
-        || !view_top_left.y.is_finite()
-        || !view_top_left.width.is_finite()
-        || !view_top_left.height.is_finite()
-        || !view_height.is_finite()
-        || !content_screen_origin.0.is_finite()
-        || !content_screen_origin.1.is_finite()
-    {
+    if !content_screen_origin.0.is_finite() || !content_screen_origin.1.is_finite() {
         return CocoaRect::default();
     }
-    let width = view_top_left.width.max(0.0);
-    let height = view_top_left.height.max(0.0);
-    let view_bottom_y = view_height - (view_top_left.y + height);
+    let Some(view_rect) = stage_rect_to_cocoa_view_rect(view_top_left, view_height) else {
+        return CocoaRect::default();
+    };
     CocoaRect {
-        x: content_screen_origin.0 + view_top_left.x,
-        y: content_screen_origin.1 + view_bottom_y,
-        width,
-        height,
+        x: content_screen_origin.0 + view_rect.x,
+        y: content_screen_origin.1 + view_rect.y,
+        width: view_rect.width,
+        height: view_rect.height,
     }
 }
 
 /// Host window telemetry supplied by macOS AppKit (`main.rs`) for coalesced `mux.stage` publishing.
+///
+/// When `content_screen_origin` and `view_size` are populated (live AppKit window), `MuxRuntime`
+/// computes `stage_rect` dynamically from `shell.stage_pane_rect(view_size)` so right-panel
+/// toggles (keyboard, mouse, workspace restore, or `mux.inject`) always emit fresh bounds with
+/// zero per-keystroke AppKit queries.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct WindowStageTelemetry {
     pub stage_rect: StageRect,
+    pub content_screen_origin: Option<(f64, f64)>,
+    pub view_size: Option<(u32, u32)>,
+    pub view_height: f64,
     pub mux_visible: bool,
     pub window_is_key: bool,
     pub frontmost_pid: Option<u32>,
@@ -152,6 +176,9 @@ impl Default for WindowStageTelemetry {
     fn default() -> Self {
         Self {
             stage_rect: StageRect::default(),
+            content_screen_origin: None,
+            view_size: None,
+            view_height: 0.0,
             mux_visible: true,
             window_is_key: false,
             frontmost_pid: None,
@@ -159,6 +186,25 @@ impl Default for WindowStageTelemetry {
             backing_scale: 1.0,
             primary_screen_height: 0,
         }
+    }
+}
+
+impl WindowStageTelemetry {
+    /// Resolves the active stage [`StageRect`] in Java AWT top-left logical coordinates, deriving
+    /// it dynamically from `stage_view_rect` whenever live content-view screen geometry is present.
+    #[must_use]
+    pub fn resolved_stage_rect(&self, stage_view_rect: Option<Rect>) -> StageRect {
+        if let (Some(origin), Some(view_rect)) = (self.content_screen_origin, stage_view_rect) {
+            if self.primary_screen_height > 0 && self.view_height.is_finite() && self.view_height > 0.0
+            {
+                let cocoa = view_rect_to_cocoa_screen_rect(view_rect, self.view_height, origin);
+                return cocoa_rect_to_top_left_logical(
+                    cocoa,
+                    f64::from(self.primary_screen_height),
+                );
+            }
+        }
+        self.stage_rect
     }
 }
 
@@ -334,7 +380,6 @@ pub struct ExternalAppViewState {
     pub game_state: Option<String>,
     pub world: Option<u32>,
     pub docked: bool,
-    pub updated_at_unix_ms: u64,
 }
 
 impl Default for ExternalAppViewState {
@@ -353,7 +398,6 @@ impl Default for ExternalAppViewState {
             game_state: None,
             world: None,
             docked: false,
-            updated_at_unix_ms: 0,
         }
     }
 }
@@ -361,105 +405,116 @@ impl Default for ExternalAppViewState {
 impl ExternalAppViewState {
     /// Parses a bounded (`<= 4 KiB`) external-app `StateTable` JSON payload (matching
     /// `owo-osrs` `OsrsSessionState`).
+    ///
+    /// Keeps the authenticated `owod` envelope `auth_service_id` authoritative (rejecting
+    /// spoofed payload `service_id` mismatches fail-closed) and enforces a `"{service_id}:"`
+    /// prefix on `session_id` so external deltas can never collide with PTY session IDs.
     #[must_use]
-    pub fn from_state_payload(default_service_id: &str, payload: &Map<String, Value>) -> Option<Self> {
+    pub fn from_state_payload(
+        auth_service_id: &str,
+        payload: &Map<String, Value>,
+    ) -> Option<Self> {
         let serialized_len = serde_json::to_vec(payload).ok()?.len();
         if serialized_len > EXTERNAL_STATE_MAX_BYTES {
             return None;
         }
-        let service_id = payload_non_empty_str(payload, "service_id")
-            .unwrap_or(default_service_id)
-            .trim()
-            .to_ascii_lowercase();
-        if service_id.is_empty() {
+        let service_id = sanitize_single_line(&auth_service_id.trim().to_ascii_lowercase(), 64);
+        if !is_valid_service_id(&service_id) {
             return None;
         }
-        let mut view = Self {
-            session_id: format!("{service_id}:main"),
-            service_id,
-            ..Self::default()
-        };
-        view.apply_payload(payload);
-        Some(view)
-    }
-
-    /// Applies an incremental or full `osrs.session` (or generic external-app) `StateTable` payload.
-    pub fn apply_payload(&mut self, payload: &Map<String, Value>) {
-        if let Some(sid) = payload_non_empty_str(payload, "session_id") {
-            self.session_id = sanitize_single_line(sid, 128);
+        if let Some(claimed_svc) = payload_non_empty_str(payload, "service_id") {
+            let clean_claimed = sanitize_single_line(&claimed_svc.to_ascii_lowercase(), 64);
+            if clean_claimed != service_id {
+                return None;
+            }
         }
-        if let Some(svc) = payload_non_empty_str(payload, "service_id") {
-            self.service_id = sanitize_single_line(&svc.to_ascii_lowercase(), 64);
-        }
-        if let Some(title) = payload_non_empty_str(payload, "title")
-            .or_else(|| payload_non_empty_str(payload, "name"))
+        let prefix = format!("{service_id}:");
+        let session_id = match payload_non_empty_str(payload, "session_id")
+            .map(|s| sanitize_single_line(s, 128))
+            .filter(|s| !s.is_empty())
         {
-            self.title = sanitize_single_line(title, 128);
-        }
-        if let Some(pid) = payload
+            Some(clean) if clean.starts_with(&prefix) && clean.len() > prefix.len() => clean,
+            Some(clean) => {
+                let suffix = clean.trim_start_matches(':');
+                if suffix.is_empty() {
+                    format!("{prefix}main")
+                } else {
+                    sanitize_single_line(&format!("{prefix}{suffix}"), 128)
+                }
+            }
+            None => format!("{prefix}main"),
+        };
+
+        let title = payload_non_empty_str(payload, "title")
+            .or_else(|| payload_non_empty_str(payload, "name"))
+            .map(|s| sanitize_single_line(s, 128))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "External App".to_owned());
+        let pid = payload
             .get("pid")
             .and_then(Value::as_u64)
             .and_then(|v| u32::try_from(v).ok())
-        {
-            self.pid = pid;
-        }
-        if let Some(running) = payload.get("running").and_then(Value::as_bool) {
-            self.running = running;
-        }
-        if let Some(connected) = payload.get("bridge_connected").and_then(Value::as_bool) {
-            self.bridge_connected = connected;
-        }
-        if let Some(state) = payload_non_empty_str(payload, "state")
+            .unwrap_or(0);
+        let running = payload
+            .get("running")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let bridge_connected = payload
+            .get("bridge_connected")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let state = payload_non_empty_str(payload, "state")
             .or_else(|| payload_non_empty_str(payload, "status"))
-        {
-            self.state = sanitize_single_line(&state.to_ascii_lowercase(), 64);
-        }
-        if let Some(sub_val) = payload.get("subtitle") {
-            self.subtitle = match sub_val {
-                Value::String(s) => sanitize_single_line(s.trim(), 256),
-                Value::Null => String::new(),
-                _ => self.subtitle.clone(),
-            };
-        }
-        if let Some(attn) = payload.get("needs_attention").and_then(Value::as_bool) {
-            self.needs_attention = attn;
-        }
-        if let Some(reason_val) = payload.get("attention_reason") {
-            self.attention_reason = match reason_val {
-                Value::String(s) => {
-                    let clean = sanitize_single_line(s.trim(), 256);
-                    (!clean.is_empty()).then_some(clean)
-                }
-                Value::Null => None,
-                _ => self.attention_reason.clone(),
-            };
-        }
-        if !self.needs_attention {
-            self.attention_reason = None;
-        }
-        if let Some(gs_val) = payload.get("game_state") {
-            self.game_state = match gs_val {
-                Value::String(s) => {
-                    let clean = sanitize_single_line(s.trim(), 64);
-                    (!clean.is_empty()).then_some(clean)
-                }
-                Value::Null => None,
-                _ => self.game_state.clone(),
-            };
-        }
-        if let Some(world_val) = payload.get("world") {
-            self.world = match world_val {
-                Value::Number(n) => n.as_u64().and_then(|v| u32::try_from(v).ok()),
-                Value::Null => None,
-                _ => self.world,
-            };
-        }
-        if let Some(docked) = payload.get("docked").and_then(Value::as_bool) {
-            self.docked = docked;
-        }
-        if let Some(ts) = payload.get("updated_at_unix_ms").and_then(Value::as_u64) {
-            self.updated_at_unix_ms = ts;
-        }
+            .map(|s| sanitize_single_line(&s.to_ascii_lowercase(), 64))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "stopped".to_owned());
+        let subtitle = payload
+            .get("subtitle")
+            .and_then(Value::as_str)
+            .map(|s| sanitize_single_line(s.trim(), 256))
+            .unwrap_or_default();
+        let needs_attention = payload
+            .get("needs_attention")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let attention_reason = if needs_attention {
+            payload
+                .get("attention_reason")
+                .and_then(Value::as_str)
+                .map(|s| sanitize_single_line(s.trim(), 256))
+                .filter(|s| !s.is_empty())
+        } else {
+            None
+        };
+        let game_state = payload
+            .get("game_state")
+            .and_then(Value::as_str)
+            .map(|s| sanitize_single_line(s.trim(), 64))
+            .filter(|s| !s.is_empty());
+        let world = payload
+            .get("world")
+            .and_then(Value::as_u64)
+            .and_then(|v| u32::try_from(v).ok());
+        let docked = payload
+            .get("docked")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+
+        Some(Self {
+            session_id,
+            service_id,
+            title,
+            pid,
+            running,
+            bridge_connected,
+            state,
+            subtitle,
+            needs_attention,
+            attention_reason,
+            game_state,
+            world,
+            docked,
+        })
     }
 
     /// Returns `true` when this external app has an active or attention-worthy session tile.
@@ -470,6 +525,18 @@ impl ExternalAppViewState {
             || matches!(
                 self.state.trim().to_ascii_lowercase().as_str(),
                 "launching" | "running" | "stopping" | "error" | "attn" | "needs_attention"
+            )
+    }
+
+    /// Returns `true` when the external app process/bridge is live or transitioning (so `⌘N×2`
+    /// should focus the existing tile rather than retrying launch on an `error` tile).
+    #[must_use]
+    pub fn is_focusable_running(&self) -> bool {
+        self.running
+            || self.bridge_connected
+            || matches!(
+                self.state.trim().to_ascii_lowercase().as_str(),
+                "launching" | "running" | "stopping"
             )
     }
 
@@ -502,51 +569,6 @@ impl ExternalAppViewState {
             return format!("World {world}");
         }
         self.rail_state_tag().to_owned()
-    }
-
-    /// Compact single-line summary for the right-hand helper workspace summary.
-    #[must_use]
-    pub fn helper_summary(&self) -> String {
-        let mut parts = vec![format!(
-            "external_app={} ({}) state={}",
-            self.service_id, self.title, self.state
-        )];
-        if self.pid > 0 {
-            parts.push(format!("pid={}", self.pid));
-        }
-        if let Some(world) = self.world {
-            parts.push(format!("world={world}"));
-        }
-        if let Some(ref gs) = self.game_state {
-            parts.push(format!("game_state={gs}"));
-        }
-        if self.docked {
-            parts.push("docked=true".to_owned());
-        }
-        if self.needs_attention {
-            parts.push("needs_attention=true".to_owned());
-        }
-        parts.join(" ")
-    }
-
-    /// Compact JSON representation for `buddy` `workspace_context`.
-    #[must_use]
-    pub fn helper_context_json(&self) -> Value {
-        json!({
-            "session_id": self.session_id,
-            "service_id": self.service_id,
-            "title": self.title,
-            "pid": self.pid,
-            "running": self.running,
-            "bridge_connected": self.bridge_connected,
-            "state": self.state,
-            "subtitle": self.subtitle,
-            "needs_attention": self.needs_attention,
-            "attention_reason": self.attention_reason,
-            "game_state": self.game_state,
-            "world": self.world,
-            "docked": self.docked,
-        })
     }
 }
 
@@ -790,123 +812,54 @@ mod tests {
     use super::*;
     use crate::palette::PaletteRegistry;
     use owo_packs::ChromeStyle;
+    use serde_json::json;
 
     #[test]
-    fn cocoa_to_top_left_logical_handles_all_five_display_topologies() {
-        // 1. Primary monitor (1440 x 900): stage 80pt below top, height 600 -> Cocoa y = 900 - 80 - 600 = 220.
-        let primary = cocoa_rect_to_top_left_logical(
-            CocoaRect {
-                x: 280.0,
-                y: 220.0,
-                width: 900.0,
-                height: 600.0,
-            },
-            900.0,
-        );
+    fn stage_rect_to_cocoa_view_rect_preserves_zero_area_and_rejects_non_finite() {
+        assert_eq!(stage_rect_to_cocoa_view_rect(Rect::new(10.0, 20.0, 0.0, 400.0), 800.0), None);
+        assert_eq!(stage_rect_to_cocoa_view_rect(Rect::new(10.0, 20.0, 400.0, 0.0), 800.0), None);
         assert_eq!(
-            primary,
-            StageRect {
-                x: 280,
-                y: 80,
-                width: 900,
-                height: 600
-            }
+            stage_rect_to_cocoa_view_rect(Rect::new(f64::NAN, 20.0, 400.0, 300.0), 800.0),
+            None
+        );
+        // Zero-area stage rect converts cleanly to 0x0 StageRect (allowing StageDockController release).
+        let zero_cocoa =
+            view_rect_to_cocoa_screen_rect(Rect::new(280.0, 48.0, 0.0, 0.0), 760.0, (100.0, 60.0));
+        assert_eq!(zero_cocoa.width, 0.0);
+        assert_eq!(zero_cocoa.height, 0.0);
+    }
+
+    #[test]
+    fn external_payload_enforces_authenticated_service_id_and_session_prefix(
+    ) -> Result<(), &'static str> {
+        let spoofed = json!({
+            "session_id": "pty-1",
+            "service_id": "other",
+            "running": true,
+            "state": "running",
+        });
+        assert!(
+            ExternalAppViewState::from_state_payload(
+                "osrs",
+                spoofed.as_object().ok_or("obj")?,
+            )
+            .is_none(),
+            "mismatched payload service_id must be rejected fail-closed"
         );
 
-        // 2. Secondary monitor to the right (primary 1440x900, right 2560x1440 aligned at top -> Cocoa origin y=-540).
-        let right = cocoa_rect_to_top_left_logical(
-            CocoaRect {
-                x: 1700.0,
-                y: 120.0,
-                width: 1000.0,
-                height: 700.0,
-            },
-            900.0,
-        );
-        assert_eq!(
-            right,
-            StageRect {
-                x: 1700,
-                y: 80,
-                width: 1000,
-                height: 700
-            }
-        );
-
-        // 3. Secondary monitor ABOVE primary (primary 1440x900, upper 1920x1080 at Cocoa y in [900..1980]) -> negative y!
-        let above = cocoa_rect_to_top_left_logical(
-            CocoaRect {
-                x: 200.0,
-                y: 1100.0,
-                width: 800.0,
-                height: 600.0,
-            },
-            900.0,
-        );
-        assert_eq!(
-            above,
-            StageRect {
-                x: 200,
-                y: -800,
-                width: 800,
-                height: 600
-            }
-        );
-
-        // 4. Secondary monitor BELOW primary (primary 1440x900, lower 1920x1080 at Cocoa y in [-1080..0]).
-        let below = cocoa_rect_to_top_left_logical(
-            CocoaRect {
-                x: 100.0,
-                y: -700.0,
-                width: 800.0,
-                height: 500.0,
-            },
-            900.0,
-        );
-        assert_eq!(
-            below,
-            StageRect {
-                x: 100,
-                y: 1100,
-                width: 800,
-                height: 500
-            }
-        );
-
-        // 5. Mixed DPI (primary Retina 2.0x logical 1512x982, secondary 1.0x logical 2560x1440 on right).
-        // Cocoa and Java AWT both use logical points; primary_screen_height (982) converts cleanly regardless of scale.
-        let mixed_dpi_rect = cocoa_rect_to_top_left_logical(
-            CocoaRect {
-                x: 1800.0,
-                y: 182.0,
-                width: 960.0,
-                height: 700.0,
-            },
-            982.0,
-        );
-        let snap = MuxStageSnapshot::build(
-            WindowStageTelemetry {
-                stage_rect: mixed_dpi_rect,
-                mux_visible: true,
-                window_is_key: true,
-                frontmost_pid: Some(4242),
-                native_fullscreen: false,
-                backing_scale: 1.0,
-                primary_screen_height: 982,
-            },
-            "osrs:main".to_owned(),
-            Some("osrs".to_owned()),
-            Some(9999),
-            4242,
-            false,
-        );
-        assert_eq!(snap.x, 1800);
-        assert_eq!(snap.y, 100);
-        assert_eq!(snap.width, 960);
-        assert_eq!(snap.height, 700);
-        assert_eq!(snap.backing_scale, 1.0);
-        assert_eq!(snap.primary_screen_height, 982);
-        assert_eq!(snap.coord_space, "top_left_logical");
+        let unprefixed = json!({
+            "session_id": "pty-1",
+            "service_id": "osrs",
+            "running": true,
+            "state": "running",
+        });
+        let view = ExternalAppViewState::from_state_payload(
+            "osrs",
+            unprefixed.as_object().ok_or("obj")?,
+        )
+        .ok_or("valid view")?;
+        assert_eq!(view.session_id, "osrs:pty-1");
+        Ok(())
     }
 
     #[test]
@@ -925,6 +878,7 @@ mod tests {
                 native_fullscreen: false,
                 backing_scale: 2.0,
                 primary_screen_height: 982,
+                ..WindowStageTelemetry::default()
             },
             "osrs:main".to_owned(),
             Some("osrs".to_owned()),
