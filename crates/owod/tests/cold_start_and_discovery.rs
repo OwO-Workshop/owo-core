@@ -309,10 +309,10 @@ fn multi_root_discovery_priority_order_and_fail_closed_security() -> TestResult 
     assert_eq!(ptyd_spec.bin_rel.as_deref(), Some("libexec/owo-ptyd"));
     assert_eq!(ptyd_spec.owning_root, prefix);
     assert_eq!(
-        ptyd_spec.resolved_executable(),
+        ptyd_spec.resolved_executable_with(&[])?,
         Some(prefix.join("libexec/owo-ptyd"))
     );
-    assert!(ptyd_spec.keep_alive);
+    assert!(ptyd_spec.keep_alive.is_enabled());
     assert!(ptyd_spec.run_at_load);
     assert_eq!(
         ptyd_spec.env.get("OWO_MODE").map(String::as_str),
@@ -340,10 +340,10 @@ fn multi_root_discovery_priority_order_and_fail_closed_security() -> TestResult 
             "launch": { "bin_rel": "../bin/evil" }
         }),
     )?;
-    let err = ServiceRegistry::scan_component_roots(&[ComponentScanRoot::ComponentsDir {
-        dir: bad_trav.path().join("components"),
-        owning_root: bad_trav.path().to_path_buf(),
-    }])
+    let err = ServiceRegistry::scan_component_roots(&[ComponentScanRoot::components_dir(
+        bad_trav.path().join("components"),
+        bad_trav.path().to_path_buf(),
+    )])
     .err()
     .ok_or("expected traversal error")?;
     assert_eq!(err.error_code(), ErrorCode::InvalidParams);
@@ -1115,4 +1115,121 @@ fn a9_3_derive_install_prefix_resolves_releases_rev_layout() {
         derive_install_prefix_from_exe(Path::new("/tmp/random/owod")),
         None
     );
+}
+
+/// `#525`: `ComponentLaunchSpec::resolved_executable_with` resolves shadowed `.app` bundle
+/// executables (`Contents/MacOS/*`) via `bundle_name` across `app_bundle_dirs` and dereferences
+/// `releases/current` fail-closed.
+#[test]
+fn resolved_executable_with_handles_shadowed_bundle_and_releases_current_fail_closed() -> TestResult
+{
+    let tmp = TempDir::new("shadowed-exec")?;
+    let apps_dir = tmp.path().join("Applications");
+    let print_app = apps_dir.join("OwO Print.app");
+    let macos_dir = print_app.join("Contents/MacOS");
+    let resources_dir = print_app.join("Contents/Resources");
+    fs::create_dir_all(&macos_dir)?;
+    fs::create_dir_all(&resources_dir)?;
+    for dir in [
+        &apps_dir,
+        &print_app,
+        &print_app.join("Contents"),
+        &macos_dir,
+        &resources_dir,
+    ] {
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o755))?;
+    }
+    let printd_bin = macos_dir.join("owo-printd");
+    fs::write(&printd_bin, b"#!/bin/sh\nexit 0\n")?;
+    fs::set_permissions(&printd_bin, fs::Permissions::from_mode(0o755))?;
+
+    let flat_comp_dir = tmp.path().join("global/components");
+    write_json_0600(
+        &flat_comp_dir.join("owo-print.json"),
+        &json!({
+            "schema_version": 2,
+            "service_id": "print",
+            "version": "2.0.0",
+            "bundle_name": "OwO Print.app",
+            "launch": {
+                "bin_rel": "Contents/MacOS/owo-printd",
+                "bundle_name": "OwO Print.app",
+                "on_demand": true
+            }
+        }),
+    )?;
+
+    let releases_dir = tmp.path().join("global/releases");
+    let rev_dir = releases_dir.join("rev-1");
+    fs::create_dir_all(rev_dir.join("libexec"))?;
+    let ptyd_bin = rev_dir.join("libexec/owo-ptyd");
+    fs::write(&ptyd_bin, b"#!/bin/sh\nexit 0\n")?;
+    fs::set_permissions(&ptyd_bin, fs::Permissions::from_mode(0o755))?;
+    write_json_0600(
+        &flat_comp_dir.join("ptyd.json"),
+        &json!({
+            "schema_version": 2,
+            "service_id": "ptyd",
+            "version": "2.0.0",
+            "launch": {
+                "label": "dev.owo.ptyd",
+                "bin_rel": "libexec/owo-ptyd"
+            }
+        }),
+    )?;
+    let current_link = releases_dir.join("current");
+    symlink("rev-1", &current_link)?;
+
+    let discovered = ServiceRegistry::scan_component_roots(&[ComponentScanRoot::components_dir(
+        flat_comp_dir,
+        current_link.clone(),
+    )])?;
+    let print_spec = discovered
+        .get("print")
+        .and_then(|d| d.launch.as_ref())
+        .ok_or("missing print launch spec")?;
+    let ptyd_spec = discovered
+        .get("ptyd")
+        .and_then(|d| d.launch.as_ref())
+        .ok_or("missing ptyd launch spec")?;
+
+    // Prefix-relative `releases/current` binary resolves cleanly into `rev-1/libexec/owo-ptyd`.
+    assert_eq!(ptyd_spec.resolved_executable_with(&[])?, Some(ptyd_bin));
+
+    // Shadowed flat manifest resolves `Contents/MacOS/owo-printd` into `OwO Print.app`.
+    assert_eq!(
+        print_spec.resolved_executable_with(std::slice::from_ref(&apps_dir))?,
+        Some(printd_bin.clone())
+    );
+
+    // Group-writable `0o775` binary fails closed.
+    fs::set_permissions(&printd_bin, fs::Permissions::from_mode(0o775))?;
+    assert!(matches!(
+        print_spec.resolved_executable_with(std::slice::from_ref(&apps_dir)),
+        Err(CtlError::InsecurePermissions { .. })
+    ));
+    fs::set_permissions(&printd_bin, fs::Permissions::from_mode(0o755))?;
+
+    // Symlinked binary fails closed (`SymlinkRefused`).
+    let decoy = tmp.path().join("decoy-printd");
+    fs::write(&decoy, b"#!/bin/sh\nexit 0\n")?;
+    fs::set_permissions(&decoy, fs::Permissions::from_mode(0o755))?;
+    fs::remove_file(&printd_bin)?;
+    symlink(&decoy, &printd_bin)?;
+    assert!(matches!(
+        print_spec.resolved_executable_with(&[apps_dir]),
+        Err(CtlError::SymlinkRefused(_))
+    ));
+
+    // Escaping `releases/current` symlink outside `releases/` fails closed (`InvalidParams`).
+    let escape_dir = tmp.path().join("outside-release");
+    fs::create_dir_all(&escape_dir)?;
+    fs::remove_file(&current_link)?;
+    symlink(&escape_dir, &current_link)?;
+    assert!(matches!(
+        ptyd_spec.resolved_executable_with(&[]),
+        Err(CtlError::InvalidParams(_))
+    ));
+
+    Ok(())
 }
