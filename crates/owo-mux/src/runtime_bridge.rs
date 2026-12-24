@@ -82,7 +82,8 @@ use crate::session_presets::{parse_presets_json, CustomSessionPreset};
 use crate::shell::{
     explicit_status_to_session_status, load_buddy_sprite_sheet, sanitize_mux_event_summary,
     AuthShellAction, BoringShell, BuddyAskPayload, BuddyShellAction, ConfigUndoAction,
-    HelperAgentRequest, HelperAgentResponse, HelperBrainSelection, LivePluginSlot,
+    HelperAgentRequest, HelperAgentResponse, HelperBrainSelection, HelperPendingApproval,
+    LivePluginSlot,
     LiveRemoteHostSlot, MuxBuddyEvent, MuxSlotId, PersistedMuxWorkspace, PtyShellAction,
     RefreshRequest, SessionVtTelemetry, ShellInjectOutcome, SpeakShellAction, WindowSurfaceSeam,
     BUDDY_SHEET_COLS, BUDDY_SHEET_ROWS, MUX_OUTPUT_REACTION_COOLDOWN_MS,
@@ -235,7 +236,7 @@ pub use owo_ctl::helper::{
     build_helper_agent_argv, find_executable_in_path, format_helper_agent_prompt, HelperAgentKind,
 };
 
-/// Configured `helper.agent` setting from `owod` global config (`auto | buddy | agy | claude | codex | off`).
+/// Configured `helper.agent` setting from `owod` global config (`auto | buddy | agy | claude | codex | pi | off`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum HelperAgentPreference {
     #[default]
@@ -248,11 +249,10 @@ impl HelperAgentPreference {
     /// Parses a `helper.agent` string case-insensitively, defaulting unknown values to `Auto`.
     #[must_use]
     pub fn parse(raw: &str) -> Self {
+        if let Some(kind) = HelperAgentKind::parse_preference(raw) {
+            return Self::Force(kind);
+        }
         match raw.trim().to_ascii_lowercase().as_str() {
-            "buddy" | "local" | "local_llm" => Self::Force(HelperAgentKind::Buddy),
-            "agy" | "gemini" => Self::Force(HelperAgentKind::Agy),
-            "claude" => Self::Force(HelperAgentKind::Claude),
-            "codex" => Self::Force(HelperAgentKind::Codex),
             "off" | "none" | "disabled" => Self::Off,
             _ => Self::Auto,
         }
@@ -266,7 +266,7 @@ impl HelperAgentPreference {
             Self::Force(HelperAgentKind::Agy) => HelperBrainSelection::Agy,
             Self::Force(HelperAgentKind::Claude) => HelperBrainSelection::Claude,
             Self::Force(HelperAgentKind::Codex) => HelperBrainSelection::Codex,
-            Self::Force(HelperAgentKind::Pi) => HelperBrainSelection::Auto,
+            Self::Force(HelperAgentKind::Pi) => HelperBrainSelection::Pi,
             Self::Off => HelperBrainSelection::Off,
         }
     }
@@ -279,12 +279,13 @@ impl HelperAgentPreference {
             HelperBrainSelection::Agy => Self::Force(HelperAgentKind::Agy),
             HelperBrainSelection::Claude => Self::Force(HelperAgentKind::Claude),
             HelperBrainSelection::Codex => Self::Force(HelperAgentKind::Codex),
+            HelperBrainSelection::Pi => Self::Force(HelperAgentKind::Pi),
             HelperBrainSelection::Off => Self::Off,
         }
     }
 }
 
-/// Resolves the highest-priority installed local agent CLI (`agy` -> `claude` -> `codex`)
+/// Resolves the highest-priority installed local agent CLI (`HelperAgentKind::CLI_AUTO_ORDER`)
 /// for `preference` using `path_var`.
 #[must_use]
 pub fn detect_helper_agent_in_path(
@@ -296,13 +297,9 @@ pub fn detect_helper_agent_in_path(
         HelperAgentPreference::Force(kind) => {
             find_executable_in_path(kind.program(), path_var).map(|p| (kind, p))
         }
-        HelperAgentPreference::Auto => [
-            HelperAgentKind::Agy,
-            HelperAgentKind::Claude,
-            HelperAgentKind::Codex,
-        ]
-        .into_iter()
-        .find_map(|kind| find_executable_in_path(kind.program(), path_var).map(|p| (kind, p))),
+        HelperAgentPreference::Auto => HelperAgentKind::CLI_AUTO_ORDER
+            .into_iter()
+            .find_map(|kind| find_executable_in_path(kind.program(), path_var).map(|p| (kind, p))),
     }
 }
 
@@ -575,6 +572,12 @@ const PENDING_RPC_TIMEOUT: Duration = Duration::from_secs(15);
 const INITIAL_REPLAY_MAX_BYTES: usize = 4 * 1024 * 1024;
 const RECONNECTING_TO_OWO_MSG: &str = "Reconnecting to OwO…";
 
+fn parse_helper_pending_approval(val: &Value) -> Option<HelperPendingApproval> {
+    serde_json::from_value::<HelperPendingApproval>(val.clone())
+        .ok()
+        .filter(|a| owo_ctl::is_valid_approval_id(&a.approval_id))
+}
+
 /// Snapshot of display settings persisted in `owod` global `config_kv`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PersistedDisplayState {
@@ -591,6 +594,7 @@ pub struct PersistedDisplayState {
     pub buddy_roaming: bool,
     pub buddy_enabled: bool,
     pub buddy_brain: String,
+    pub helper_agent: String,
 }
 
 /// Snapshot of ptyd presets and the Mux default selection.
@@ -1742,6 +1746,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             buddy_roaming: self.shell.buddy_roaming(),
             buddy_enabled: self.shell.buddy_enabled(),
             buddy_brain: self.shell.buddy_brain().to_owned(),
+            helper_agent: self.shell.helper_brain_selection().as_str().to_owned(),
         }
     }
 
@@ -6117,6 +6122,17 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                 let _ = self.sync_active_session_scope();
             }
         }
+        if service_id == Some("ptyd") && key == "helper.approvals" {
+            if removed {
+                self.shell.set_helper_pending_approval(None);
+            } else {
+                let first = payload
+                    .and_then(|obj| obj.get("approvals"))
+                    .and_then(Value::as_array)
+                    .and_then(|arr| arr.iter().find_map(parse_helper_pending_approval));
+                self.shell.set_helper_pending_approval(first);
+            }
+        }
         if service_id == Some("updater") && key == "status" {
             if removed {
                 self.shell.monitor_wire_mut().snapshot_mut().updater_running = false;
@@ -6377,6 +6393,13 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             self.audio
                 .set_speak_listening(status == crate::right_panel::SpeakStatus::Listening);
             self.shell.right_panel_mut().speak_status = status;
+        } else if topic == "ptyd.helper.approval_required" {
+            if self.shell.helper_pending_approval().is_none() {
+                if let Some(card) = parse_helper_pending_approval(&Value::Object(payload.clone())) {
+                    self.shell.set_helper_pending_approval(Some(card));
+                    self.notify_host_wake();
+                }
+            }
         } else if topic == "ptyd.link.changed"
             || topic == "ptyd.session.changed"
             || topic == "ptyd.folder.changed"
@@ -7183,6 +7206,10 @@ enum PendingMuxReq {
     BuddyAsk {
         request_id: u64,
     },
+    HelperApprove {
+        approval_id: String,
+        decision: String,
+    },
     SpeakDictationList,
     PtySessionList {
         requested_active: String,
@@ -7310,6 +7337,7 @@ struct BridgePendingFlags {
 
 struct ExpiredPendingSweep {
     buddy_asks: Vec<u64>,
+    helper_approvals: Vec<String>,
     shm_timeout_err: Option<String>,
     print_shm_timeout: Option<(String, String)>,
     preset_sync: Option<bool>,
@@ -7329,6 +7357,7 @@ fn sweep_expired_pending_reqs(
         })
         .collect();
     let mut expired_buddy_asks = Vec::new();
+    let mut expired_helper_approvals = Vec::new();
     let mut shm_timeout_err = None;
     let mut print_shm_timeout = None;
     let mut expired_preset_sync = None;
@@ -7394,6 +7423,9 @@ fn sweep_expired_pending_reqs(
             PendingMuxReq::BuddyAsk { request_id } => {
                 expired_buddy_asks.push(request_id);
             }
+            PendingMuxReq::HelperApprove { approval_id, .. } => {
+                expired_helper_approvals.push(approval_id);
+            }
             PendingMuxReq::PtyPresetSync { is_edit } => {
                 flags.preset_sync_pending = false;
                 flags.preset_edit_in_flight = false;
@@ -7411,6 +7443,7 @@ fn sweep_expired_pending_reqs(
     }
     ExpiredPendingSweep {
         buddy_asks: expired_buddy_asks,
+        helper_approvals: expired_helper_approvals,
         shm_timeout_err,
         print_shm_timeout,
         preset_sync: expired_preset_sync,
@@ -7875,6 +7908,12 @@ fn diff_persisted_entries(
             out.push((
                 "buddy.brain".to_owned(),
                 Value::String(cur_display.buddy_brain.clone()),
+            ));
+        }
+        if cur_display.helper_agent != prev.helper_agent {
+            out.push((
+                "helper.agent".to_owned(),
+                Value::String(cur_display.helper_agent.clone()),
             ));
         }
     }
@@ -9983,6 +10022,8 @@ fn run_owod_mux_connected_session<T: MuxRenderTarget, C: Clock, B: AudioOutputBa
         guard.permissions_by_service.clear();
         guard.auth_permissions_local.clear();
         let mut seen_print_keys = HashSet::new();
+        let mut seen_helper_approvals = false;
+        guard.shell_mut().clear_helper_approval_submitting();
         for entry in entries {
             if let Some(obj) = entry.as_object() {
                 let svc_id = obj.get("service_id").and_then(Value::as_str);
@@ -9994,6 +10035,9 @@ fn run_owod_mux_connected_session<T: MuxRenderTarget, C: Clock, B: AudioOutputBa
                 if svc_id == Some("ptyd") {
                     ptyd_seen = true;
                     guard.set_ptyd_available(true);
+                    if key == "helper.approvals" {
+                        seen_helper_approvals = true;
+                    }
                 }
                 if svc_id == Some("print") {
                     print_online = true;
@@ -10003,6 +10047,9 @@ fn run_owod_mux_connected_session<T: MuxRenderTarget, C: Clock, B: AudioOutputBa
                 }
                 guard.apply_state_delta(svc_id, key, false, payload);
             }
+        }
+        if !seen_helper_approvals {
+            guard.shell_mut().set_helper_pending_approval(None);
         }
         guard.reconcile_print_snapshot_keys(&seen_print_keys);
     }
@@ -10183,6 +10230,7 @@ fn run_owod_mux_connected_session<T: MuxRenderTarget, C: Clock, B: AudioOutputBa
                 buddy_actions,
                 monitor_actions,
                 speak_actions,
+                helper_approval_actions,
                 config_undo_actions,
                 mux_buddy_events,
             ),
@@ -10266,6 +10314,7 @@ fn run_owod_mux_connected_session<T: MuxRenderTarget, C: Clock, B: AudioOutputBa
             let buddy_actions = guard.shell_mut().take_buddy_actions();
             let monitor_actions = guard.shell_mut().take_monitor_actions();
             let speak_actions = guard.shell_mut().take_speak_actions();
+            let helper_approval_actions = guard.shell_mut().take_helper_approval_actions();
             let config_undo_actions = guard.shell_mut().take_config_undo_actions();
             let mux_buddy_events = guard.shell_mut().take_mux_buddy_events();
             let force_owod_refresh = guard.take_owod_refresh_requested();
@@ -10313,6 +10362,7 @@ fn run_owod_mux_connected_session<T: MuxRenderTarget, C: Clock, B: AudioOutputBa
                     buddy_actions,
                     monitor_actions,
                     speak_actions,
+                    helper_approval_actions,
                     config_undo_actions,
                     mux_buddy_events,
                 ),
@@ -10364,6 +10414,7 @@ fn run_owod_mux_connected_session<T: MuxRenderTarget, C: Clock, B: AudioOutputBa
             );
         }
         if !sweep.buddy_asks.is_empty()
+            || !sweep.helper_approvals.is_empty()
             || sweep.shm_timeout_err.is_some()
             || sweep.print_shm_timeout.is_some()
         {
@@ -10374,6 +10425,12 @@ fn run_owod_mux_connected_session<T: MuxRenderTarget, C: Clock, B: AudioOutputBa
                         request_id,
                         Err("Buddy request timed out.".to_owned()),
                         now_ms,
+                    );
+                }
+                for approval_id in sweep.helper_approvals {
+                    guard.shell_mut().apply_helper_approval_result(
+                        &approval_id,
+                        Err("approval request timed out"),
                     );
                 }
                 if let Some(err_msg) = sweep.shm_timeout_err {
@@ -10467,6 +10524,33 @@ fn run_owod_mux_connected_session<T: MuxRenderTarget, C: Clock, B: AudioOutputBa
                 "service.call",
                 params,
                 PendingMuxReq::ArtifactOpen { session, path },
+            )?;
+        }
+        for approval_act in helper_approval_actions {
+            let mut arguments = Map::new();
+            arguments.insert("op".into(), json!("approve"));
+            arguments.insert("id".into(), json!(approval_act.turn_id));
+            arguments.insert("approval_id".into(), json!(approval_act.approval_id));
+            arguments.insert("decision".into(), json!(approval_act.decision.as_str()));
+            if let Some(val) = approval_act.value {
+                arguments.insert("value".into(), json!(val));
+            }
+            let params = Map::from_iter([
+                ("service_id".into(), json!("ptyd")),
+                ("action".into(), json!("helper")),
+                ("arguments".into(), Value::Object(arguments)),
+            ]);
+            send_req(
+                &mut stream,
+                &mut next_req_id,
+                &mut pending,
+                max_frame_bytes,
+                "service.call",
+                params,
+                PendingMuxReq::HelperApprove {
+                    approval_id: approval_act.approval_id,
+                    decision: approval_act.decision.as_str().to_owned(),
+                },
             )?;
         }
         let now_cfg = Instant::now();
@@ -12591,6 +12675,8 @@ fn run_owod_mux_connected_session<T: MuxRenderTarget, C: Clock, B: AudioOutputBa
                                 guard.permissions_by_service.clear();
                                 guard.auth_permissions_local.clear();
                                 let mut seen_print_keys = HashSet::new();
+                                let mut seen_helper_approvals = false;
+                                guard.shell_mut().clear_helper_approval_submitting();
                                 for entry in entries {
                                     if let Some(obj) = entry.as_object() {
                                         let svc_id =
@@ -12609,6 +12695,9 @@ fn run_owod_mux_connected_session<T: MuxRenderTarget, C: Clock, B: AudioOutputBa
                                             ptyd_seen = true;
                                             ptyd_online = true;
                                             guard.set_ptyd_available(true);
+                                            if key == "helper.approvals" {
+                                                seen_helper_approvals = true;
+                                            }
                                         }
                                         if svc_id == Some("print") {
                                             if !print_online {
@@ -12621,6 +12710,9 @@ fn run_owod_mux_connected_session<T: MuxRenderTarget, C: Clock, B: AudioOutputBa
                                         }
                                         guard.apply_state_delta(svc_id, key, false, payload);
                                     }
+                                }
+                                if !seen_helper_approvals {
+                                    guard.shell_mut().set_helper_pending_approval(None);
                                 }
                                 guard.reconcile_print_snapshot_keys(&seen_print_keys);
                                 guard.refresh_monitor_health_and_surfaces();
@@ -12756,6 +12848,17 @@ fn run_owod_mux_connected_session<T: MuxRenderTarget, C: Clock, B: AudioOutputBa
                             if let Some(text) = result.get("preview").and_then(Value::as_str) {
                                 guard.apply_artifact_preview(&session, &path, text.to_owned());
                             }
+                            guard.notify_host_wake();
+                        }
+                    }
+                    PendingMuxReq::HelperApprove {
+                        approval_id,
+                        decision,
+                    } => {
+                        if let Ok(mut guard) = runtime.lock() {
+                            guard
+                                .shell_mut()
+                                .apply_helper_approval_result(&approval_id, Ok(&decision));
                             guard.notify_host_wake();
                         }
                     }
@@ -14075,6 +14178,15 @@ fn run_owod_mux_connected_session<T: MuxRenderTarget, C: Clock, B: AudioOutputBa
                             guard.notify_host_wake();
                         }
                     }
+                    PendingMuxReq::HelperApprove { approval_id, .. } => {
+                        if let Ok(mut guard) = runtime.lock() {
+                            let msg = format!("{}: {}", error.code, error.message);
+                            guard
+                                .shell_mut()
+                                .apply_helper_approval_result(&approval_id, Err(&msg));
+                            guard.notify_host_wake();
+                        }
+                    }
                     PendingMuxReq::PtyArtifactPull { artifact_id } => {
                         if let Ok(mut guard) = runtime.lock() {
                             guard.apply_ptyd_artifact_pull_error(&artifact_id, &error.message);
@@ -15029,6 +15141,7 @@ mod tests {
             buddy_roaming: true,
             buddy_enabled: true,
             buddy_brain: "code".into(),
+            helper_agent: "auto".into(),
         };
         let t0 = Instant::now();
         sync.arm_display_baseline(base_display.clone());
@@ -15105,6 +15218,7 @@ mod tests {
             buddy_roaming: true,
             buddy_enabled: true,
             buddy_brain: "code".into(),
+            helper_agent: "auto".into(),
         };
 
         // 1. Empty startup config seeds mode, palette, and biome.
@@ -15170,6 +15284,7 @@ mod tests {
             buddy_roaming: true,
             buddy_enabled: true,
             buddy_brain: "code".into(),
+            helper_agent: "auto".into(),
         };
         sync_override.arm_display_baseline_and_seed(
             restored_with_fun,
@@ -15199,6 +15314,7 @@ mod tests {
             buddy_roaming: true,
             buddy_enabled: true,
             buddy_brain: "code".into(),
+            helper_agent: "auto".into(),
         };
         sync_no_buddy.arm_display_baseline_and_seed(
             boring_fallback,
@@ -15225,6 +15341,7 @@ mod tests {
             buddy_roaming: true,
             buddy_enabled: true,
             buddy_brain: "code".into(),
+            helper_agent: "auto".into(),
         };
         sync_partial.arm_display_baseline_and_seed(
             partial_display,
@@ -16604,6 +16721,7 @@ mod tests {
             buddy_roaming: true,
             buddy_enabled: true,
             buddy_brain: "auto".into(),
+            helper_agent: "auto".into(),
         };
         let ws = PersistedMuxWorkspace {
             version: 1,
@@ -19380,6 +19498,76 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[test]
+    fn ticket_482_helper_approve_timeout_sweep_and_state_delta_removal(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let mut rt = MuxRuntime::new(
+            crate::clock::UptimeClock::new(),
+            MetalOffscreenTarget::new()?,
+            MockAudioBackend::new(),
+            false,
+        )?;
+        let payload = json!({
+            "approvals": [{
+                "turn_id": 5,
+                "approval_id": "apr_abcdef0123456789abcdef0123456789",
+                "method": "confirm",
+                "title": "Check",
+                "message": "Proceed?"
+            }],
+            "count": 1
+        });
+        rt.apply_state_delta(
+            Some("ptyd"),
+            "helper.approvals",
+            false,
+            payload.as_object(),
+        );
+        assert!(rt.shell().helper_pending_approval().is_some());
+
+        // Simulate expired in-flight PendingMuxReq::HelperApprove -> sweep must return its id.
+        let mut pending = HashMap::new();
+        let t0 = Instant::now();
+        pending.insert(
+            99,
+            InFlightMuxReq {
+                method: "service.call".into(),
+                dst: "ptyd.helper".into(),
+                req_bytes: 0,
+                kind: PendingMuxReq::HelperApprove {
+                    approval_id: "apr_abcdef0123456789abcdef0123456789".into(),
+                    decision: "allow".into(),
+                },
+                sent_at: t0,
+            },
+        );
+        let mut flags = BridgePendingFlags::default();
+        let mut shm_backoff = ReconnectMachine::new(BackoffConfig::default(), 1);
+        let sweep = sweep_expired_pending_reqs(
+            &mut pending,
+            &mut flags,
+            &mut shm_backoff,
+            t0 + Duration::from_secs(20),
+            Duration::from_secs(15),
+        );
+        assert_eq!(
+            sweep.helper_approvals,
+            vec!["apr_abcdef0123456789abcdef0123456789".to_owned()]
+        );
+
+        // Applying timeout error unlocks retry without deleting the still-pending card.
+        rt.shell_mut().apply_helper_approval_result(
+            "apr_abcdef0123456789abcdef0123456789",
+            Err("approval request timed out"),
+        );
+        assert!(rt.shell().helper_pending_approval().is_some());
+
+        // State-delta removal clears the card cleanly.
+        rt.apply_state_delta(Some("ptyd"), "helper.approvals", true, None);
+        assert!(rt.shell().helper_pending_approval().is_none());
         Ok(())
     }
 }

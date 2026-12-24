@@ -73,6 +73,9 @@ pub const STATE_KEY_TELEMETRY: &str = "telemetry";
 /// Authoritative `StateTable` key for the active/latest explicit usage summary (`ptyd.usage`).
 pub const STATE_KEY_USAGE: &str = "usage";
 
+/// Authoritative `StateTable` key for read-only pending helper approval cards (`ptyd.helper.approvals`).
+pub const STATE_KEY_HELPER_APPROVALS: &str = "helper.approvals";
+
 /// Coalescing window for high-frequency streaming token/cost telemetry `state.publish` updates.
 pub const TELEMETRY_PUBLISH_COALESCE: Duration = Duration::from_millis(250);
 
@@ -112,6 +115,8 @@ static FOLDER_ID_SEQ: AtomicU64 = AtomicU64::new(1);
 pub enum PtydError {
     InvalidParams(String),
     NotFound(String),
+    Conflict(String),
+    PtyAncestryDenied(String),
     Db(DbError),
     Pty(PtyError),
     MultiBox(MultiBoxError),
@@ -126,6 +131,8 @@ impl PtydError {
     pub fn error_code(&self) -> ErrorCode {
         match self {
             Self::InvalidParams(_) | Self::NotFound(_) => ErrorCode::InvalidParams,
+            Self::Conflict(_) => ErrorCode::Conflict,
+            Self::PtyAncestryDenied(_) => ErrorCode::PtyAncestryDenied,
             Self::Db(err) => err.error_code(),
             Self::Pty(err) => err.error_code(),
             Self::MultiBox(err) => err.error_code(),
@@ -170,6 +177,8 @@ impl fmt::Display for PtydError {
         match self {
             Self::InvalidParams(msg) => write!(f, "invalid params: {msg}"),
             Self::NotFound(msg) => write!(f, "not found: {msg}"),
+            Self::Conflict(msg) => write!(f, "conflict: {msg}"),
+            Self::PtyAncestryDenied(msg) => write!(f, "pty ancestry denied: {msg}"),
             Self::Db(err) => write!(f, "{err}"),
             Self::Pty(err) => write!(f, "{err}"),
             Self::MultiBox(err) => write!(f, "{err}"),
@@ -962,6 +971,8 @@ struct ForwardedServiceCallParams {
     arguments: Map<String, Value>,
     #[serde(default)]
     approval_token: Option<String>,
+    #[serde(default)]
+    caller_pid: Option<i32>,
 }
 
 /// Builds the canonical v2 [`AbilityManifest`] registered with `owod` under `service_id = "ptyd"`,
@@ -1007,25 +1018,6 @@ pub fn build_ability_manifest() -> AbilityManifest {
         extra: Map::new(),
     };
 
-    let preset_schema = {
-        let mut s = schema(&["op"], &[("op", "string"), ("id", "string")]);
-        if let Some(props) = s.get_mut("properties").and_then(Value::as_object_mut) {
-            props.insert(
-                "preset".into(),
-                json!({
-                    "type": "object",
-                    "properties": {
-                        "icon": {
-                            "type": "string",
-                            "enum": owo_ctl::session_presets::PRESET_ICON_SLUGS
-                        }
-                    }
-                }),
-            );
-        }
-        s
-    };
-
     AbilityManifest {
         commands: vec![
             cmd(
@@ -1042,7 +1034,7 @@ pub fn build_ability_manifest() -> AbilityManifest {
                 RiskTier::Write,
                 Reversibility::Reversible,
                 false,
-                preset_schema,
+                schema(&["op"], &[("op", "string"), ("id", "string"), ("preset", "object")]),
             ),
             cmd(
                 "session_create",
@@ -1119,7 +1111,17 @@ pub fn build_ability_manifest() -> AbilityManifest {
                 RiskTier::Write,
                 Reversibility::Irreversible,
                 false,
-                schema(&["op"], &[("op", "string"), ("id", "integer"), ("turn", "object")]),
+                schema(
+                    &["op"],
+                    &[
+                        ("op", "string"),
+                        ("id", "integer"),
+                        ("turn", "object"),
+                        ("approval_id", "string"),
+                        ("decision", "string"),
+                        ("value", "string"),
+                    ],
+                ),
             ),
             cmd(
                 "session_send",
@@ -1361,6 +1363,12 @@ pub fn build_ability_manifest() -> AbilityManifest {
             EventSpec {
                 topic: "ptyd.link.changed".to_owned(),
                 description: "Link".to_owned(),
+                payload_schema: None,
+                extra: Map::new(),
+            },
+            EventSpec {
+                topic: "ptyd.helper.approval_required".to_owned(),
+                description: "Approval".to_owned(),
                 payload_schema: None,
                 extra: Map::new(),
             },
@@ -3689,7 +3697,7 @@ impl PtydService {
         action: &str,
         arguments: Map<String, Value>,
     ) -> Result<Map<String, Value>, PtydError> {
-        self.dispatch_action_with_approval(action, arguments, None)
+        self.dispatch_action_with_context(action, arguments, None, None)
     }
 
     /// Dispatches a `service.call` action against this [`PtydService`] with an optional Pillar 5
@@ -3699,6 +3707,18 @@ impl PtydService {
         action: &str,
         arguments: Map<String, Value>,
         approval_token: Option<&str>,
+    ) -> Result<Map<String, Value>, PtydError> {
+        self.dispatch_action_with_context(action, arguments, approval_token, None)
+    }
+
+    /// Dispatches a `service.call` action against this [`PtydService`] with an optional Pillar 5
+    /// single-use `approval_token` and kernel-verified `caller_pid` forwarded from `owod`.
+    pub fn dispatch_action_with_context(
+        &mut self,
+        action: &str,
+        arguments: Map<String, Value>,
+        approval_token: Option<&str>,
+        caller_pid: Option<i32>,
     ) -> Result<Map<String, Value>, PtydError> {
         if let Some(token) = approval_token {
             if !owo_ctl::is_valid_approval_id(token) {
@@ -3711,7 +3731,7 @@ impl PtydService {
         let val = Value::Object(arguments);
         match action {
             "agent" => AgentCatalog::in_home(&self.config.artifact_home).dispatch(val),
-            "helper" => self.helpers.dispatch(val),
+            "helper" => self.helpers.dispatch_with_caller(val, caller_pid),
             "preset" => Catalog::beside(&self.config.db_path).dispatch(val),
             "session_create" => {
                 let preset_id = val.get("preset_id").filter(|v| !v.is_null()).cloned();
@@ -4931,6 +4951,13 @@ fn connect_and_register(
                 write_state_publish_notify(&mut stream, STATE_KEY_USAGE, summary_state, payload);
             }
         }
+        let (approval_summary, approval_payload) = guard.helpers.build_approvals_projection();
+        write_state_publish_notify(
+            &mut stream,
+            STATE_KEY_HELPER_APPROVALS,
+            approval_summary,
+            approval_payload,
+        );
     }
 
     Ok((stream, VecDeque::from(buffered)))
@@ -4962,9 +4989,13 @@ fn serve_control_loop(
             let now = Instant::now();
             guard.drain_pty_telemetry_at(now);
             let publish_due = guard.take_due_telemetry_publish(now);
+            let approval_updates = guard.helpers.take_approval_updates();
             drop(guard);
             if publish_due {
                 publish_telemetry_bundle_notify(stream, service);
+            }
+            if let Some(updates) = approval_updates {
+                publish_helper_approval_updates_notify(stream, updates);
             }
         }
         let env = if let Some(frame) = buffered.pop_front() {
@@ -5102,10 +5133,15 @@ fn serve_control_loop(
                     }
                     Err(_) => return SessionExit::Disconnected,
                 }
-                let telemetry_due = service
+                let (telemetry_due, approval_updates) = service
                     .lock()
                     .ok()
-                    .is_some_and(|mut g| g.take_due_telemetry_publish(Instant::now()));
+                    .map_or((false, None), |mut g| {
+                        (
+                            g.take_due_telemetry_publish(Instant::now()),
+                            g.helpers.take_approval_updates(),
+                        )
+                    });
                 if let Some((topic, action_name)) = mutated_topic {
                     emit_domain_event_notify(stream, topic, &action_name);
                     if telemetry_due {
@@ -5115,6 +5151,9 @@ fn serve_control_loop(
                     }
                 } else if telemetry_due {
                     publish_telemetry_bundle_notify(stream, service);
+                }
+                if let Some(updates) = approval_updates {
+                    publish_helper_approval_updates_notify(stream, updates);
                 }
             }
             Envelope::Req { id, method, .. } => {
@@ -5215,10 +5254,11 @@ fn handle_service_call(
         );
     let action_name = call.action.clone();
     let outcome = match service.lock() {
-        Ok(mut guard) => guard.dispatch_action_with_approval(
+        Ok(mut guard) => guard.dispatch_action_with_context(
             &call.action,
             call.arguments,
             call.approval_token.as_deref(),
+            call.caller_pid,
         ),
         Err(_) => Err(PtydError::LockPoisoned),
     };
@@ -5289,6 +5329,10 @@ fn drain_and_emit_pty_logs(
 fn emit_domain_event_notify(stream: &mut UnixStream, topic: &str, action: &str) {
     let mut payload = Map::new();
     payload.insert("action".into(), Value::String(action.to_owned()));
+    emit_event_payload_notify(stream, topic, payload);
+}
+
+fn emit_event_payload_notify(stream: &mut UnixStream, topic: &str, payload: Map<String, Value>) {
     let mut params = Map::new();
     params.insert("topic".into(), Value::String(topic.to_owned()));
     params.insert(
@@ -5305,6 +5349,21 @@ fn emit_domain_event_notify(stream: &mut UnixStream, topic: &str, action: &str) 
             params,
         },
         MAX_FRAME_BYTES,
+    );
+}
+
+fn publish_helper_approval_updates_notify(
+    stream: &mut UnixStream,
+    updates: crate::helper::HelperApprovalUpdates,
+) {
+    for event_payload in updates.events {
+        emit_event_payload_notify(stream, "ptyd.helper.approval_required", event_payload);
+    }
+    write_state_publish_notify(
+        stream,
+        STATE_KEY_HELPER_APPROVALS,
+        updates.summary_state,
+        updates.state_payload,
     );
 }
 
@@ -6164,6 +6223,75 @@ mod set_cwd_tests {
         let _ = svc.close_session("sess-450")?;
         drop(svc);
         let _ = fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[test]
+    fn ticket_482_manifest_retains_session_and_helper_schema_under_8192_bytes(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let abilities = build_ability_manifest();
+        abilities.validate()?;
+        let find_props = |name: &str| -> Result<Map<String, Value>, Box<dyn std::error::Error>> {
+            let cmd = abilities
+                .commands
+                .iter()
+                .find(|c| c.name == name)
+                .ok_or_else(|| format!("missing manifest command {name}"))?;
+            Ok(cmd
+                .input_schema
+                .get("properties")
+                .and_then(Value::as_object)
+                .cloned()
+                .ok_or_else(|| format!("missing properties on {name}"))?)
+        };
+        let create_props = find_props("ptyd.session_create")?;
+        for k in [
+            "transport",
+            "cols",
+            "rows",
+            "provider",
+            "auth_profile",
+            "cwd",
+            "args",
+            "spawn_pty",
+        ] {
+            assert!(create_props.contains_key(k), "session_create missing {k}");
+        }
+        let resize_props = find_props("ptyd.session_resize")?;
+        for k in ["session_id", "cols", "rows", "xpixel", "ypixel"] {
+            assert!(resize_props.contains_key(k), "session_resize missing {k}");
+        }
+        let helper_props = find_props("ptyd.helper")?;
+        for k in ["op", "id", "turn", "approval_id", "decision", "value"] {
+            assert!(helper_props.contains_key(k), "helper missing {k}");
+        }
+        assert!(abilities
+            .events
+            .iter()
+            .any(|e| e.topic == "ptyd.helper.approval_required"));
+
+        let reg = RegisterParams {
+            service_id: SERVICE_ID.to_owned(),
+            version: env!("CARGO_PKG_VERSION").to_owned(),
+            pid: std::process::id(),
+            host_id: None,
+            capabilities: vec!["state".to_owned(), "streams".to_owned()],
+            abilities,
+            extra: Map::new(),
+        };
+        let Value::Object(reg_map) = serde_json::to_value(&reg)? else {
+            return Err("register params not object".into());
+        };
+        let env = Envelope::Req {
+            id: 2,
+            method: "service.register".to_owned(),
+            params: reg_map,
+        };
+        let wire_len = serde_json::to_vec(&env)?.len() + 4;
+        assert!(
+            wire_len < 8_192,
+            "service.register frame ({wire_len} B) must stay strictly < 8,192 B"
+        );
         Ok(())
     }
 }

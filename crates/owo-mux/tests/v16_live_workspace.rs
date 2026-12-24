@@ -9046,3 +9046,204 @@ fn ticket_479_live_mux_runtime_syncs_pi_from_owo_home_preserves_legacy_workspace
 
     Ok(())
 }
+
+#[test]
+fn ticket_482_helper_brain_pi_persists_via_config_set_and_restores_on_restart() -> TestResult {
+    use owo_ctl::{
+        CaptureRequest, ClientIdentity, CtlClient, HelloParams, PeerAuthPolicy, PeerRole,
+        UptimeClock, FEATURE_SCM_RIGHTS, MAX_FRAME_BYTES, MIN_PROTOCOL_VERSION, PROTOCOL_NAME,
+        PROTOCOL_VERSION, PROTOCOL_VERSION_STR,
+    };
+    use owo_mux::runtime_bridge::{
+        detect_helper_agent_in_path, run_owod_mux_loop, HelperAgentPreference,
+    };
+    use owo_mux::shell::HelperBrainSelection;
+    use owod::hub::{HubConfig, HubServer, MicrokernelHub};
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::thread;
+
+    let tmp = make_temp_dir("owo-482-pi")?;
+
+    // 1. detect_helper_agent_in_path delegates to HelperAgentKind::CLI_AUTO_ORDER (includes `pi`).
+    let pi_dir = tmp.join("pi-only");
+    fs::create_dir_all(&pi_dir)?;
+    let fake_pi = pi_dir.join("pi");
+    fs::write(&fake_pi, "#!/bin/sh\nexit 0\n")?;
+    fs::set_permissions(&fake_pi, fs::Permissions::from_mode(0o755))?;
+    let detected = detect_helper_agent_in_path(HelperAgentPreference::Auto, Some(pi_dir.as_os_str()));
+    assert_eq!(detected.map(|(k, _)| k), Some(HelperAgentKind::Pi));
+    assert_eq!(
+        HelperAgentPreference::parse("pi"),
+        HelperAgentPreference::Force(HelperAgentKind::Pi)
+    );
+    assert_eq!(
+        HelperAgentPreference::Force(HelperAgentKind::Pi).to_brain_selection(),
+        HelperBrainSelection::Pi
+    );
+
+    // 2. Live isolated HubServer: selecting `/brain pi` persists `helper.agent = "pi"` via config.set.
+    let sock = tmp.join("owod.sock");
+    let hub = MicrokernelHub::open(HubConfig::in_dir(&tmp))?;
+    let mut server = HubServer::bind(&sock, hub)?;
+
+    let rt = Arc::new(Mutex::new(MuxRuntime::new(
+        UptimeClock::new(),
+        MetalOffscreenTarget::new()?,
+        MockAudioBackend::new(),
+        false,
+    )?));
+    let stop = Arc::new(AtomicBool::new(false));
+    let rt_worker = Arc::clone(&rt);
+    let stop_worker = Arc::clone(&stop);
+    let sock_worker = sock.clone();
+    let handle = thread::spawn(move || run_owod_mux_loop(&sock_worker, rt_worker, stop_worker));
+
+    let mut ctl =
+        CtlClient::connect_with_policy(&sock, Duration::from_secs(3), &PeerAuthPolicy::default())?;
+    let _ = ctl.handshake(&HelloParams {
+        protocol: PROTOCOL_NAME.to_owned(),
+        protocol_version: PROTOCOL_VERSION,
+        min_protocol_version: MIN_PROTOCOL_VERSION,
+        spec_version: Some(PROTOCOL_VERSION_STR.to_owned()),
+        max_frame_bytes: MAX_FRAME_BYTES as u32,
+        role: PeerRole::Client,
+        client: ClientIdentity {
+            service_id: None,
+            version: "2.0.0".into(),
+            pid: std::process::id().max(1),
+            instance_id: "helper-pi-observer".into(),
+        },
+        capabilities: vec!["config.get".into(), "config.set".into()],
+        features: vec![FEATURE_SCM_RIGHTS.into()],
+        required_features: Vec::new(),
+    })?;
+    // Wait until initial startup baseline is armed and seeded into owod config_kv.
+    let baseline_deadline = Instant::now() + Duration::from_secs(4);
+    let mut baseline_armed = false;
+    while Instant::now() < baseline_deadline {
+        if let Ok(res) = ctl.call("config.get", Map::new()) {
+            if res
+                .get("config")
+                .and_then(Value::as_object)
+                .is_some_and(|c| c.contains_key("display.mode"))
+            {
+                baseline_armed = true;
+                break;
+            }
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(baseline_armed, "startup config baseline was never seeded");
+    {
+        let mut guard = rt.lock().map_err(|_| "rt lock")?;
+        let open = guard.inject(&InjectBatchParams {
+            surface: Some("mux".into()),
+            events: vec![InjectEvent::KeyTap {
+                key: "k".into(),
+                modifiers: vec!["cmd".into()],
+                count: 2,
+            }],
+            extra: Map::new(),
+        })?;
+        assert!(open.helper_modal_open);
+        let _ = guard.inject(&InjectBatchParams {
+            surface: Some("mux".into()),
+            events: vec![
+                InjectEvent::Text {
+                    text: "/brain pi".into(),
+                },
+                InjectEvent::KeyTap {
+                    key: "Enter".into(),
+                    modifiers: Vec::new(),
+                    count: 1,
+                },
+            ],
+            extra: Map::new(),
+        })?;
+        assert_eq!(
+            guard.shell().helper_brain_selection(),
+            HelperBrainSelection::Pi
+        );
+        assert_eq!(guard.persisted_display_state().helper_agent, "pi");
+        let cap_png = tmp.join("helper-pi.png");
+        let cap = guard.capture(&CaptureRequest {
+            surface: Some("mux".into()),
+            out_path: Some(cap_png.to_string_lossy().into_owned()),
+            width: Some(1_280),
+            height: Some(800),
+            scale: Some(1.0),
+            include_layout_rects: true,
+            host_id: None,
+            extra: Map::new(),
+        })?;
+        assert!(cap_png.exists() && cap.width == 1_280);
+        let (scene, _) = guard.shell_mut().build_scene(1_280, 800, 1.0, 1_000)?;
+        assert!(
+            scene
+                .texts
+                .iter()
+                .any(|t| t.id == "helper_brain_txt" && t.text == "BRAIN: PI"),
+            "capture scene must render BRAIN: PI"
+        );
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(4);
+    let mut persisted = None;
+    while Instant::now() < deadline {
+        if let Ok(res) = ctl.call("config.get", Map::new()) {
+            persisted = res
+                .get("config")
+                .and_then(Value::as_object)
+                .and_then(|c| c.get("helper.agent"))
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            if persisted.as_deref() == Some("pi") {
+                break;
+            }
+        }
+        thread::sleep(Duration::from_millis(30));
+    }
+    assert_eq!(
+        persisted.as_deref(),
+        Some("pi"),
+        "UI `/brain pi` must persist helper.agent = \"pi\" via config.set"
+    );
+    stop.store(true, Ordering::SeqCst);
+    let _ = handle.join();
+
+    // 3. Restart a fresh MuxRuntime and prove it restores HelperBrainSelection::Pi (`BRAIN: PI`).
+    let rt2 = Arc::new(Mutex::new(MuxRuntime::new(
+        UptimeClock::new(),
+        MetalOffscreenTarget::new()?,
+        MockAudioBackend::new(),
+        false,
+    )?));
+    let stop2 = Arc::new(AtomicBool::new(false));
+    let rt2_worker = Arc::clone(&rt2);
+    let stop2_worker = Arc::clone(&stop2);
+    let sock2 = sock.clone();
+    let handle2 = thread::spawn(move || run_owod_mux_loop(&sock2, rt2_worker, stop2_worker));
+
+    let restore_deadline = Instant::now() + Duration::from_secs(4);
+    let mut restored = HelperBrainSelection::Auto;
+    while Instant::now() < restore_deadline {
+        if let Ok(guard) = rt2.lock() {
+            restored = guard.shell().helper_brain_selection();
+            if restored == HelperBrainSelection::Pi {
+                break;
+            }
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    assert_eq!(
+        restored,
+        HelperBrainSelection::Pi,
+        "restarted owo-mux must restore persisted helper.agent = \"pi\""
+    );
+    stop2.store(true, Ordering::SeqCst);
+    let _ = handle2.join();
+    server.stop();
+    let _ = fs::remove_dir_all(&tmp);
+    Ok(())
+}
