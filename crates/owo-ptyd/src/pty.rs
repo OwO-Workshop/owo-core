@@ -7,6 +7,7 @@ use std::ffi::{CStr, OsStr, OsString};
 use std::fmt;
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
@@ -460,16 +461,38 @@ fn resolve_active_release_bin_dir(
     if let Some(root) = owo_root {
         let release_dir = root.join("global").join("releases").join("current");
         let symlink_safe = match std::fs::read_link(&release_dir) {
-            Ok(target) => !has_parent_traversal(&target),
+            Ok(target) => !target.is_absolute() && !has_parent_traversal(&target),
             Err(_) => true,
         };
         if release_dir.is_absolute()
             && !has_parent_traversal(&release_dir)
             && symlink_safe
             && release_dir.is_dir()
-            && release_dir.join("owo").is_file()
         {
-            return Some(release_dir);
+            let expected_uid = owo_ctl::transport::current_euid();
+            // Canonical releases place `owo` in a real non-symlink `releases/current/bin/owo`;
+            // verify ownership and non-group/world-writability before prepending to PTY PATH.
+            let canonical_bin = release_dir.join("bin");
+            let canonical_bin_trusted = std::fs::symlink_metadata(&canonical_bin)
+                .ok()
+                .is_some_and(|meta| {
+                    !meta.file_type().is_symlink()
+                        && meta.is_dir()
+                        && meta.uid() == expected_uid
+                        && (meta.permissions().mode() & 0o022) == 0
+                });
+            let canonical_owo_regular = std::fs::symlink_metadata(canonical_bin.join("owo"))
+                .ok()
+                .is_some_and(|meta| !meta.file_type().is_symlink() && meta.is_file());
+            if canonical_bin_trusted && canonical_owo_regular {
+                return Some(canonical_bin);
+            }
+            let legacy_owo_regular = std::fs::symlink_metadata(release_dir.join("owo"))
+                .ok()
+                .is_some_and(|meta| !meta.file_type().is_symlink() && meta.is_file());
+            if legacy_owo_regular {
+                return Some(release_dir);
+            }
         }
     }
 

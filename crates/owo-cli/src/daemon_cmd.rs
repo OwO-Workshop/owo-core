@@ -47,6 +47,15 @@ pub const MUX_BUNDLE_ID: &str = "dev.owo.mux";
 /// Canonical macOS app bundle identifier for OwO Buddy (Login Items attribution).
 pub const BUDDY_BUNDLE_ID: &str = "dev.owo.buddy";
 
+/// Canonical macOS app bundle identifier for the nested `OwO Pty.app` helper bundle.
+pub const PTY_HELPER_BUNDLE_ID: &str = "dev.owo.ptyd";
+
+/// Canonical macOS app bundle name hosting the nested `OwO Pty.app` helper bundle.
+pub const MUX_APP_BUNDLE_NAME: &str = "OwO Mux.app";
+
+/// Canonical nested helper `.app` bundle name for `owo-ptyd` inside `OwO Mux.app/Contents/Helpers/`.
+pub const PTY_HELPER_APP_NAME: &str = "OwO Pty.app";
+
 /// Filename under `$OWO_HOME/global/` preserving `dev.owo.updater` signing & toolchain env.
 pub const UPDATER_ENV_FILENAME: &str = "updater-env.json";
 
@@ -544,34 +553,12 @@ pub fn render_component_plist(
             "OWO_UPDATER_EXEC".to_owned(),
             resolved_bin.display().to_string(),
         );
-        let overrides = load_updater_env_overrides(&env.owo_home, &env.plist_dir)?;
-        for (k, v) in overrides {
-            if k == "PATH" {
-                let merged = dedup_absolute_path_entries(
-                    std::env::split_paths(&v)
-                        .chain(std::env::split_paths(
-                            env_vars.get("PATH").map_or("", String::as_str),
-                        )),
-                );
-                if !merged.is_empty() {
-                    env_vars.insert("PATH".to_owned(), merged);
-                }
-            } else if !matches!(k.as_str(), "OWO_HOME" | "OWO_CTL_SOCK" | "OWO_UPDATER_EXEC") {
-                env_vars.insert(k, v);
-            }
-        }
+        apply_updater_env_overrides(env, &mut env_vars)?;
     }
     for (k, v) in &manifest.launch_env {
         env_vars.insert(k.clone(), v.replace("${OWO_HOME}", &owo_home_raw));
     }
-    let mut env_xml = String::new();
-    for (k, v) in &env_vars {
-        env_xml.push_str(&format!(
-            "    <key>{}</key>\n    <string>{}</string>\n",
-            xml_escape(k),
-            xml_escape(v)
-        ));
-    }
+    let env_xml = render_env_vars_xml(&env_vars);
     let keep_alive = match manifest.launch_keep_alive {
         crate::doctor_backup::KeepAlivePolicy::Bool(true) => "<true/>".to_owned(),
         crate::doctor_backup::KeepAlivePolicy::Bool(false) => "<false/>".to_owned(),
@@ -866,7 +853,22 @@ pub fn execute_daemon_with_roots(
     match *action {
         DaemonAction::Install { dry_run } => {
             let xml = render_owod_plist(env)?;
-            let planned_components = plan_component_plists_with_bins(env, roots)?;
+            let mut planned_components = plan_component_plists_with_bins(env, roots)?;
+            // If `dev.owo.updater.check.plist` is installed, re-render it alongside component
+            // plists so legacy `current/owo` paths migrate to `current/bin/owo` and carry
+            // `AssociatedBundleIdentifiers` (`#452`).
+            let updater_check_path = env
+                .plist_dir
+                .join(format!("{UPDATER_CHECK_LAUNCHD_LABEL}.plist"));
+            if check_not_symlink(&updater_check_path)?.is_some() {
+                let (owo_bin, check_xml) = render_updater_check_plist(env)?;
+                planned_components.push((
+                    UPDATER_CHECK_LAUNCHD_LABEL.to_owned(),
+                    updater_check_path,
+                    check_xml,
+                    owo_bin,
+                ));
+            }
             let active_labels: BTreeSet<String> = std::iter::once(env.label.clone())
                 .chain(
                     planned_components
@@ -1223,6 +1225,212 @@ fn bootout_and_remove_plist(
     Ok(false)
 }
 
+/// Resolves the canonical `owo` CLI path (`<owo_home>/global/releases/current/bin/owo`)
+/// used by `dev.owo.updater.check.plist`, falling back to legacy `releases/current/owo`
+/// only when `bin/owo` is absent and the legacy binary exists.
+#[must_use]
+pub fn resolve_canonical_owo_bin(owo_home: &Path) -> PathBuf {
+    let current = owo_home.join("global").join("releases").join("current");
+    let canonical = current.join("bin").join("owo");
+    if canonical.exists() {
+        return canonical;
+    }
+    let legacy = current.join("owo");
+    if legacy.exists() {
+        return legacy;
+    }
+    canonical
+}
+
+fn is_trusted_helper_entry(allow_root: bool, expected_uid: u32, uid: u32, mode: u32) -> bool {
+    (mode & 0o022) == 0 && (uid == expected_uid || (allow_root && uid == 0))
+}
+
+fn apply_updater_env_overrides(
+    env: &DaemonEnv,
+    env_vars: &mut BTreeMap<String, String>,
+) -> Result<(), RpcError> {
+    let overrides = load_updater_env_overrides(&env.owo_home, &env.plist_dir)?;
+    for (k, v) in overrides {
+        if k == "PATH" {
+            let merged = dedup_absolute_path_entries(
+                std::env::split_paths(&v).chain(std::env::split_paths(
+                    env_vars.get("PATH").map_or("", String::as_str),
+                )),
+            );
+            if !merged.is_empty() {
+                env_vars.insert("PATH".to_owned(), merged);
+            }
+        } else if !matches!(k.as_str(), "OWO_HOME" | "OWO_CTL_SOCK" | "OWO_UPDATER_EXEC") {
+            env_vars.insert(k, v);
+        }
+    }
+    Ok(())
+}
+
+fn render_env_vars_xml(env_vars: &BTreeMap<String, String>) -> String {
+    let mut env_xml = String::new();
+    for (k, v) in env_vars {
+        env_xml.push_str(&format!(
+            "    <key>{}</key>\n    <string>{}</string>\n",
+            xml_escape(k),
+            xml_escape(v)
+        ));
+    }
+    env_xml
+}
+
+/// Resolves an installed, symlink-free `OwO Mux.app/Contents/Helpers/OwO Pty.app/Contents/MacOS/owo-ptyd`
+/// executable from `roots.app_bundle_dirs` (fail-closed on traversal, symlinks, group/world-writable
+/// bundle directories or files, setuid/setgid, untrusted UIDs, non-executable binaries, or
+/// missing/mismatched `CFBundleIdentifier`).
+#[must_use]
+pub fn resolve_ptyd_helper_bundle_bin(roots: &ManifestDiscoveryRoots) -> Option<PathBuf> {
+    let expected_uid = owo_ctl::transport::current_euid();
+    for app_dir in &roots.app_bundle_dirs {
+        if !app_dir.is_absolute() || reject_traversal(app_dir, "app_bundle_dir").is_err() {
+            continue;
+        }
+        let allow_root = app_dir == Path::new("/Applications");
+        let mux_app = app_dir.join(MUX_APP_BUNDLE_NAME);
+        let mux_contents = mux_app.join("Contents");
+        let helpers_dir = mux_contents.join("Helpers");
+        let pty_app = helpers_dir.join(PTY_HELPER_APP_NAME);
+        let pty_contents = pty_app.join("Contents");
+        let pty_macos = pty_contents.join("MacOS");
+        let info_plist = pty_contents.join("Info.plist");
+        let exec_path = pty_macos.join("owo-ptyd");
+
+        if check_no_symlink_components_under(app_dir, &info_plist).is_err()
+            || check_no_symlink_components_under(app_dir, &exec_path).is_err()
+        {
+            continue;
+        }
+        let dir_chain_ok = [
+            &mux_app,
+            &mux_contents,
+            &helpers_dir,
+            &pty_app,
+            &pty_contents,
+            &pty_macos,
+        ]
+        .into_iter()
+        .all(|dir| {
+            fs::symlink_metadata(dir).ok().is_some_and(|meta| {
+                !meta.file_type().is_symlink()
+                    && meta.is_dir()
+                    && is_trusted_helper_entry(
+                        allow_root,
+                        expected_uid,
+                        meta.uid(),
+                        meta.permissions().mode() & 0o7777,
+                    )
+            })
+        });
+        if !dir_chain_ok {
+            continue;
+        }
+        let Ok(exec_file) = open_regular_nofollow(&exec_path) else {
+            continue;
+        };
+        let Ok(exec_meta) = exec_file.metadata() else {
+            continue;
+        };
+        let exec_uid = exec_meta.uid();
+        let exec_mode = exec_meta.permissions().mode() & 0o7777;
+        let required_exec_bit = if exec_uid == expected_uid { 0o100 } else { 0o001 };
+        if !exec_meta.is_file()
+            || (exec_mode & 0o6000) != 0
+            || (exec_mode & required_exec_bit) == 0
+            || !is_trusted_helper_entry(allow_root, expected_uid, exec_uid, exec_mode)
+        {
+            continue;
+        }
+        let Ok(plist_file) = open_regular_nofollow(&info_plist) else {
+            continue;
+        };
+        let Ok(plist_meta) = plist_file.metadata() else {
+            continue;
+        };
+        if !is_trusted_helper_entry(
+            allow_root,
+            expected_uid,
+            plist_meta.uid(),
+            plist_meta.permissions().mode() & 0o7777,
+        ) {
+            continue;
+        }
+        let mut raw_plist = String::new();
+        if plist_file
+            .take(MAX_PLIST_INSPECT_BYTES)
+            .read_to_string(&mut raw_plist)
+            .is_err()
+        {
+            continue;
+        }
+        if crate::doctor_backup::extract_plist_string_key(&raw_plist, "CFBundleIdentifier")
+            .as_deref()
+            != Some(PTY_HELPER_BUNDLE_ID)
+        {
+            continue;
+        }
+        return Some(exec_path);
+    }
+    None
+}
+
+/// Renders the canonical macOS scheduled `dev.owo.updater.check.plist` pointing at
+/// `<owo_home>/global/releases/current/bin/owo updater check` with `AssociatedBundleIdentifiers`.
+pub fn render_updater_check_plist(env: &DaemonEnv) -> Result<(PathBuf, String), RpcError> {
+    reject_traversal(&env.owo_home, "OWO_HOME")?;
+    reject_traversal(&env.socket_path, "owod socket path")?;
+
+    let owo_bin = resolve_canonical_owo_bin(&env.owo_home);
+    reject_traversal(&owo_bin, "owo binary path")?;
+    let label = xml_escape(UPDATER_CHECK_LAUNCHD_LABEL);
+    let bin = xml_escape(&owo_bin.display().to_string());
+    let assoc_xml = render_associated_bundle_ids_xml(UPDATER_CHECK_LAUNCHD_LABEL, &[]);
+
+    let mut env_vars: BTreeMap<String, String> = BTreeMap::new();
+    env_vars.insert("OWO_HOME".to_owned(), env.owo_home.display().to_string());
+    env_vars.insert(
+        "OWO_CTL_SOCK".to_owned(),
+        env.socket_path.display().to_string(),
+    );
+    env_vars.insert("PATH".to_owned(), env.path.clone());
+    apply_updater_env_overrides(env, &mut env_vars)?;
+    let env_xml = render_env_vars_xml(&env_vars);
+
+    let xml = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>{label}</string>
+{assoc_xml}  <key>ProgramArguments</key>
+  <array>
+    <string>{bin}</string>
+    <string>updater</string>
+    <string>check</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+{env_xml}  </dict>
+  <key>StartCalendarInterval</key>
+  <dict>
+    <key>Minute</key>
+    <integer>0</integer>
+  </dict>
+  <key>ProcessType</key>
+  <string>Background</string>
+</dict>
+</plist>
+"#
+    );
+    Ok((owo_bin, xml))
+}
+
 fn plan_component_plists_with_bins(
     env: &DaemonEnv,
     roots: &ManifestDiscoveryRoots,
@@ -1239,6 +1447,14 @@ fn plan_component_plists_with_bins(
         ) else {
             continue;
         };
+        // Prefer the stable non-versioned `OwO Mux.app/Contents/Helpers/OwO Pty.app` helper bundle
+        // when installed so macOS TCC keys `dev.owo.ptyd` by BundleID + unified DR instead of
+        // versioned release paths (`#452`).
+        if label == PTYD_LAUNCHD_LABEL {
+            if let Some(helper_bin) = resolve_ptyd_helper_bundle_bin(roots) {
+                bin_path = helper_bin;
+            }
+        }
         // Forward-compatible with #383 canonical `libexec/owo-updater` when manifest still says `owo-updater`.
         if label == UPDATER_LAUNCHD_LABEL && !bin_path.exists() {
             let libexec_alt = manifest.owning_root.join("libexec").join("owo-updater");
@@ -1350,6 +1566,14 @@ fn plist_drift_reasons(
             expected_bin.display()
         ));
         bin_changed = true;
+    } else if label == UPDATER_CHECK_LAUNCHD_LABEL {
+        let expected_prog = extract_plist_string_array(canonical_xml, "ProgramArguments");
+        if cur_prog != expected_prog {
+            reasons.push("dev.owo.updater.check ProgramArguments drifted".to_owned());
+        }
+    }
+    if label == UPDATER_CHECK_LAUNCHD_LABEL && !raw.contains("<key>StartCalendarInterval</key>") {
+        reasons.push("dev.owo.updater.check missing StartCalendarInterval".to_owned());
     }
 
     let expected_assoc = extract_plist_string_array(canonical_xml, "AssociatedBundleIdentifiers");
@@ -1447,6 +1671,24 @@ pub fn check_launch_agents_full(
     let planned = render_owod_plist(env).and_then(|hub| {
         let mut all = vec![(env.label.clone(), env.plist_path(), hub, env.owod_bin.clone())];
         all.extend(plan_component_plists_with_bins(env, roots)?);
+        let updater_check_path = env
+            .plist_dir
+            .join(format!("{UPDATER_CHECK_LAUNCHD_LABEL}.plist"));
+        // Include installed (or symlinked) `dev.owo.updater.check.plist` so `owo doctor`
+        // catches legacy `current/owo` paths, missing `AssociatedBundleIdentifiers`, or symlinks.
+        let updater_check_present_or_symlink = match check_not_symlink(&updater_check_path) {
+            Ok(Some(_)) | Err(_) => true,
+            Ok(None) => false,
+        };
+        if updater_check_present_or_symlink {
+            let (owo_bin, check_xml) = render_updater_check_plist(env)?;
+            all.push((
+                UPDATER_CHECK_LAUNCHD_LABEL.to_owned(),
+                updater_check_path,
+                check_xml,
+                owo_bin,
+            ));
+        }
         Ok(all)
     });
     let planned = match planned {
@@ -1633,9 +1875,12 @@ pub fn check_launch_agents_full(
                     }
                     let repair_res = runner.check_host_write(&env.plist_dir).and_then(|()| {
                         if !content_current {
-                            if label == PTYD_LAUNCHD_LABEL && !bin_changed {
-                                // Never boot out a live `owo-ptyd` (killing active terminal sessions)
-                                // for non-binary metadata refreshes; update disk at 0600 cleanly.
+                            if label == PTYD_LAUNCHD_LABEL {
+                                // Never boot out a live `owo-ptyd` inside `owo doctor --fix`
+                                // (which would kill active terminal sessions and could terminate
+                                // `owo doctor --fix` itself if invoked from inside OwO Mux);
+                                // update disk atomically at 0600 so the next idle reload or
+                                // explicit `owo daemon install` activates the updated plist.
                                 write_atomic_0600_external(path, xml.as_bytes(), "plist")
                             } else {
                                 let mut cmds = Vec::new();
@@ -1651,9 +1896,16 @@ pub fn check_launch_agents_full(
                             status: "fixed".to_owned(),
                             target: target_str,
                             message: if !content_current {
-                                if label == PTYD_LAUNCHD_LABEL && !bin_changed {
-                                    "updated dev.owo.ptyd plist at 0600 (kept live PTY sessions running)"
-                                        .to_owned()
+                                if label == PTYD_LAUNCHD_LABEL {
+                                    if bin_changed {
+                                        format!(
+                                            "updated dev.owo.ptyd plist at 0600 to '{}' (kept live PTY sessions running; run `owo daemon install` from outside Mux or restart when idle to activate)",
+                                            bin_path.display()
+                                        )
+                                    } else {
+                                        "updated dev.owo.ptyd plist at 0600 (kept live PTY sessions running)"
+                                            .to_owned()
+                                    }
                                 } else {
                                     "re-rendered stale LaunchAgent plist at 0600 and reloaded"
                                         .to_owned()

@@ -1339,6 +1339,28 @@ class Activation(unittest.TestCase):
             self.assertTrue(all(c.poll() is not None for c in [hub, stats, auth]))
             self.assertEqual(self.current.resolve(), self.new)
 
+    def test_running_tracks_nested_ptyd_helper_bundle_without_open_app_launch(self):
+        apps_dir = self.home / 'Applications'
+        ptyd_exe = apps_dir / 'OwO Mux.app/Contents/Helpers/OwO Pty.app/Contents/MacOS/owo-ptyd'
+        ptyd_exe.parent.mkdir(parents=True)
+        (ptyd_exe.parent.parent / 'Info.plist').write_text('<plist/>', encoding='utf-8')
+        ptyd_exe.write_text('#!/bin/sh\n', encoding='utf-8')
+
+        def fake_query(*args):
+            if args[:4] == ('ps', '-ww', '-U', str(os.getuid())):
+                return f'777 {ptyd_exe}\n'
+            if args == ('ps', '-ww', '-p', '777', '-o', 'args='):
+                return f'{ptyd_exe} serve\n'
+            raise AssertionError(f'unexpected query {args}')
+
+        with patch.object(edge, 'query', side_effect=fake_query):
+            found = edge.running(self.root, {'owo-ptyd': 'ptyd'}, app_dirs=[apps_dir])
+        self.assertIn('owo-ptyd', found)
+        self.assertEqual(found['owo-ptyd'][0], 777)
+        self.assertEqual(found['owo-ptyd'][1], ptyd_exe)
+        self.assertEqual(found['owo-ptyd'][3], ['serve'])
+        self.assertIsNone(edge.app_bundle(ptyd_exe))
+
 
 if __name__ == '__main__':
     unittest.main()

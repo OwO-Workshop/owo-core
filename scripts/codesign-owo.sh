@@ -54,7 +54,7 @@ canonical_identifier_for_basename() {
     "OwO Buddy.app"|owo-buddy-app)    printf '%s\n' "dev.owo.buddy" ;;
     owod)                             printf '%s\n' "dev.owo.owod" ;;
     owo)                              printf '%s\n' "dev.owo.cli" ;;
-    owo-ptyd)                         printf '%s\n' "dev.owo.ptyd" ;;
+    "OwO Pty.app"|owo-ptyd)           printf '%s\n' "dev.owo.ptyd" ;;
     owo-authd)                        printf '%s\n' "dev.owo.authd" ;;
     owo-hw-broker)                    printf '%s\n' "dev.owo.hw-broker" ;;
     owo-stats)                        printf '%s\n' "dev.owo.stats" ;;
@@ -674,7 +674,15 @@ if [ "$HEAL_INSTALLED" -eq 1 ]; then
     done
   fi
 
+  # Heal nested OwO Pty.app strictly inside-out before outer OwO Mux.app.
+  for sub in "$heal_apps/OwO Mux.app/Contents" "$heal_apps/OwO Mux.app/Contents/Helpers"; do
+    if [ -L "$sub" ]; then
+      die "refusing to heal symlink directory '$sub'" "OwO Mux.app bundle structure must not contain symlinks." "reinstall OwO Mux.app via scripts/package-mux-app.sh." 1
+    fi
+  done
+
   candidates=(
+    "$heal_apps/OwO Mux.app/Contents/Helpers/OwO Pty.app"
     "$heal_apps/OwO Mux.app"
     "$heal_apps/OwO Buddy.app"
     "$current_rel/bin/owo"

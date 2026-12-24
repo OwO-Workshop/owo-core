@@ -29,14 +29,18 @@ current = root / 'current'
 
 
 def _build_env():
-    env = {k: os.environ[k] for k in ('OWO_HOME', 'OWO_CTL_SOCK', 'OWO_DEV_CERT', 'OWO_CODESIGN_IDENTITY', 'CARGO_HOME', 'RUSTUP_HOME') if os.environ.get(k)}
+    env = {k: os.environ[k] for k in ('OWO_DEV_CERT', 'OWO_CODESIGN_IDENTITY', 'CARGO_HOME', 'RUSTUP_HOME') if os.environ.get(k)}
+    env['OWO_HOME'] = str(owo_home)
+    env['OWO_CTL_SOCK'] = os.environ.get('OWO_CTL_SOCK') or str(global_dir / 'run' / 'owod.sock')
     if os.environ.get('OWO_CODESIGN_IDENTITY') or os.environ.get('OWO_DEV_CERT'):
         env['OWO_CODESIGN_IDENTITY'] = (
             os.environ.get('OWO_CODESIGN_IDENTITY')
             or os.environ.get('OWO_DEV_CERT')
         )
-    # Preserve absolute developer tool directories but never persist a relative PATH.
+    # Preserve absolute developer tool directories and canonical releases/current/bin,
+    # never persisting a relative PATH.
     env['PATH'] = os.pathsep.join(dict.fromkeys([
+        str(current / 'bin'),
         str(home / '.cargo/bin'),
         *(p for p in os.get_exec_path() if os.path.isabs(p)),
         '/usr/bin', '/bin', '/usr/sbin', '/sbin',
@@ -65,10 +69,12 @@ def _build_jobs(env, prefer_canonical=True):
     prefix = _resolve_current_bin('owo-updater', 'libexec', prefer_canonical=prefer_canonical)
     owo_cli = _resolve_current_bin('owo', 'bin', prefer_canonical=prefer_canonical)
     return [
-        dict(Label='dev.owo.updater', ProgramArguments=[str(prefix)],
+        dict(Label='dev.owo.updater', AssociatedBundleIdentifiers=['dev.owo.mux'],
+             ProgramArguments=[str(prefix)],
              EnvironmentVariables=dict(env, OWO_UPDATER_EXEC=str(prefix)),
              KeepAlive=True, AbandonProcessGroup=True, ProcessType='Background'),
-        dict(Label='dev.owo.updater.check', ProgramArguments=[str(owo_cli), 'updater', 'check'],
+        dict(Label='dev.owo.updater.check', AssociatedBundleIdentifiers=['dev.owo.mux'],
+             ProgramArguments=[str(owo_cli), 'updater', 'check'],
              EnvironmentVariables=env, StartCalendarInterval={'Minute': 0}, ProcessType='Background'),
     ]
 
