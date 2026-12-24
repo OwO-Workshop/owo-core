@@ -29,8 +29,8 @@ use owo_ctl::{
     InflightTracker, LogLevel, PeerAuthPolicy, PeerCodeSigningIdentity, PeerRole, ProtocolCompat,
     RawEnvelope, RawWireFrame, RegisterParams, ResolvedPeerAuth, RpcCancelParams, RpcCancelResult,
     ServerConfig, ServiceHealthStatus, StateDeltaParams, StateGetParams, StatePublishParams,
-    StateWatchParams, StreamCloseParams, StreamCreditParams, StreamFdKind, StreamOpenParams,
-    StreamTransport, UptimeClock, VerifiedPeer, APP_NAP_PING_INTERVAL_MS, FEATURE_SCM_RIGHTS,
+    StateWatchParams, StreamCloseParams, StreamCreditParams, StreamFdKind, StreamOpenNotify,
+    StreamOpenParams, StreamTransport, UptimeClock, VerifiedPeer, APP_NAP_PING_INTERVAL_MS, FEATURE_SCM_RIGHTS,
     FRAME_HEADER_LEN, HANDSHAKE_TIMEOUT_MS, MAX_FRAME_BYTES, METHOD_STREAM_CLOSE,
     METHOD_STREAM_CREDIT, REDACTED,
 };
@@ -3271,6 +3271,7 @@ struct PendingBlobHandoff {
     stream_id: u32,
     target_token: usize,
     purpose: String,
+    extra: Map<String, Value>,
     res_map: Map<String, Value>,
     deadline_mono_ms: u64,
 }
@@ -5750,6 +5751,10 @@ impl ReactorRuntime {
                 return;
             }
         };
+        if let Err(err) = params.validate() {
+            self.finish_peer_request_err(caller_token, req_id, err.to_error_object());
+            return;
+        }
 
         let caller_ctx = match self.peers.get(&caller_token) {
             Some(PeerState {
@@ -5828,59 +5833,58 @@ impl ReactorRuntime {
         let stream_tag = stream_id.to_be_bytes();
         let handoff_result: Result<(), CtlError> = match &brokered.result.transport {
             StreamTransport::Inband => {
-                let mut notify_params = Map::new();
-                notify_params.insert("stream_id".into(), Value::from(stream_id));
-                notify_params.insert("purpose".into(), Value::String(params.purpose.clone()));
-                notify_params.insert(
-                    "transport".into(),
-                    Value::String(StreamTransport::Inband.as_str().to_owned()),
-                );
-                self.enqueue_envelope(
-                    target_token,
-                    &Envelope::Notify {
-                        method: "stream.open".into(),
-                        seq: None,
-                        ts_ms: Some(now_unix_ms()),
-                        params: notify_params,
-                    },
-                );
-                if !self.peers.contains_key(&target_token) {
-                    Err(CtlError::stream(
-                        ErrorCode::Unavailable,
-                        "target service disconnected during inband stream.open",
-                    ))
-                } else {
-                    self.finish_peer_request_ok(caller_token, req_id, res_map);
-                    Ok(())
-                }
+                let notify = StreamOpenNotify {
+                    stream_id,
+                    purpose: params.purpose,
+                    transport: Some(StreamTransport::Inband),
+                    fd_kind: None,
+                    extra: params.extra,
+                };
+                self.encode_stream_open_notify_frame(target_token, &notify)
+                    .and_then(|bytes| {
+                        self.enqueue_bytes(target_token, bytes);
+                        if !self.peers.contains_key(&target_token) {
+                            Err(CtlError::stream(
+                                ErrorCode::Unavailable,
+                                "target service disconnected during inband stream.open",
+                            ))
+                        } else {
+                            self.finish_peer_request_ok(caller_token, req_id, res_map);
+                            Ok(())
+                        }
+                    })
             }
             StreamTransport::Fd | StreamTransport::Shm => {
                 if let Some((caller_fd, service_fd)) = brokered.socketpair {
-                    self.enqueue_service_stream_open_fd(
-                        target_token,
+                    let notify = StreamOpenNotify {
                         stream_id,
-                        &params.purpose,
-                        "socket",
-                        stream_tag,
-                        service_fd,
-                    )
-                    .map(|()| {
-                        self.finish_peer_request_ok_with_fd(
-                            caller_token,
-                            req_id,
-                            res_map,
-                            stream_tag,
-                            caller_fd,
-                        );
-                    })
+                        purpose: params.purpose,
+                        transport: None,
+                        fd_kind: Some(StreamFdKind::Socket),
+                        extra: params.extra,
+                    };
+                    self.enqueue_service_stream_open_fd(target_token, &notify, service_fd)
+                        .map(|()| {
+                            self.finish_peer_request_ok_with_fd(
+                                caller_token,
+                                req_id,
+                                res_map,
+                                stream_tag,
+                                caller_fd,
+                            );
+                        })
                 } else if let Some((_region, shm_fd)) = brokered.shm_handoff {
+                    let notify = StreamOpenNotify {
+                        stream_id,
+                        purpose: params.purpose,
+                        transport: None,
+                        fd_kind: Some(StreamFdKind::Shm),
+                        extra: params.extra,
+                    };
                     dup_fd_cloexec(shm_fd.as_raw_fd()).and_then(|service_shm_fd| {
                         self.enqueue_service_stream_open_fd(
                             target_token,
-                            stream_id,
-                            &params.purpose,
-                            "shm",
-                            stream_tag,
+                            &notify,
                             service_shm_fd,
                         )?;
                         self.finish_peer_request_ok_with_fd(
@@ -5929,7 +5933,8 @@ impl ReactorRuntime {
                                 req_id,
                                 stream_id,
                                 target_token,
-                                purpose: params.purpose.clone(),
+                                purpose: params.purpose,
+                                extra: params.extra,
                                 res_map,
                                 deadline_mono_ms,
                             });
@@ -5998,15 +6003,14 @@ impl ReactorRuntime {
                     );
                     return PendingBlobStatus::Completed;
                 }
-                let stream_tag = pending.stream_id.to_be_bytes();
-                match self.enqueue_service_stream_open_fd(
-                    pending.target_token,
-                    pending.stream_id,
-                    &pending.purpose,
-                    "blob",
-                    stream_tag,
-                    blob_fd,
-                ) {
+                let notify = StreamOpenNotify {
+                    stream_id: pending.stream_id,
+                    purpose: pending.purpose,
+                    transport: None,
+                    fd_kind: Some(StreamFdKind::Blob),
+                    extra: pending.extra,
+                };
+                match self.enqueue_service_stream_open_fd(pending.target_token, &notify, blob_fd) {
                     Ok(()) => {
                         self.finish_peer_request_ok(caller_token, pending.req_id, pending.res_map);
                     }
@@ -6047,24 +6051,17 @@ impl ReactorRuntime {
         }
     }
 
-    fn enqueue_service_stream_open_fd(
-        &mut self,
+    fn encode_stream_open_notify_frame(
+        &self,
         target_token: usize,
-        stream_id: u32,
-        purpose: &str,
-        fd_kind_str: &str,
-        stream_tag: [u8; 4],
-        fd: OwnedFd,
-    ) -> Result<(), CtlError> {
-        let mut notify_params = Map::new();
-        notify_params.insert("stream_id".into(), Value::from(stream_id));
-        notify_params.insert("purpose".into(), Value::String(purpose.to_owned()));
-        notify_params.insert("fd_kind".into(), Value::String(fd_kind_str.to_owned()));
+        notify: &StreamOpenNotify,
+    ) -> Result<Vec<u8>, CtlError> {
+        let notify_params = notify.to_json_map()?;
         let target_max = self
             .peers
             .get(&target_token)
             .map_or(MAX_FRAME_BYTES, PeerState::max_frame_bytes);
-        let bytes = encode_frame(
+        encode_frame(
             &Envelope::Notify {
                 method: "stream.open".into(),
                 seq: None,
@@ -6072,8 +6069,17 @@ impl ReactorRuntime {
                 params: notify_params,
             },
             target_max,
-        )?;
-        self.enqueue_bytes_and_fd(target_token, bytes, stream_tag, fd);
+        )
+    }
+
+    fn enqueue_service_stream_open_fd(
+        &mut self,
+        target_token: usize,
+        notify: &StreamOpenNotify,
+        fd: OwnedFd,
+    ) -> Result<(), CtlError> {
+        let bytes = self.encode_stream_open_notify_frame(target_token, notify)?;
+        self.enqueue_bytes_and_fd(target_token, bytes, notify.stream_id.to_be_bytes(), fd);
         if !self.peers.contains_key(&target_token) {
             return Err(CtlError::stream(
                 ErrorCode::Unavailable,
@@ -7193,5 +7199,198 @@ mod tests {
                 OsString::from("/Applications/OwO Buddy.app"),
             ]
         );
+    }
+
+    #[test]
+    fn inband_stream_open_encode_error_closes_stream_and_returns_err()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use owo_ctl::read_frame;
+
+        let dir = std::env::temp_dir().join(format!(
+            "owod-530-inband-err-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir)?;
+        let sock_path = dir.join("owod.sock");
+
+        let mut hub_inner = MicrokernelHub::open(HubConfig::in_dir(&dir))?;
+        let pid_i32 = i32::try_from(std::process::id())?;
+        let mut target_ctx = SessionContext {
+            session_id: "sess-target".into(),
+            client_id: "print-target".into(),
+            subscriber_id: 1,
+            role: PeerRole::Product,
+            service_id: Some("print".into()),
+            owner: OwnerIdentity::new(pid_i32, 1),
+            direct_local_socket: true,
+            negotiated_features: Vec::new(),
+            peer_code_signing: None,
+            protocol_version: None,
+            negotiated_protocol_version: None,
+            protocol_compat: None,
+        };
+        let reg = RegisterParams {
+            service_id: "print".into(),
+            version: "2.0.0".into(),
+            pid: std::process::id(),
+            host_id: None,
+            capabilities: vec!["streams".into()],
+            abilities: owo_ctl::AbilityManifest::default(),
+            extra: Map::new(),
+        };
+        let Value::Object(reg_map) = serde_json::to_value(&reg)? else {
+            return Err("register params did not serialize to object".into());
+        };
+        let _ = hub_inner.dispatch_request(&mut target_ctx, "service.register", reg_map)?;
+
+        let caller_ctx = SessionContext {
+            session_id: "sess-caller".into(),
+            client_id: "mux-caller".into(),
+            subscriber_id: 2,
+            role: PeerRole::Client,
+            service_id: None,
+            owner: OwnerIdentity::new(pid_i32, 2),
+            direct_local_socket: true,
+            negotiated_features: Vec::new(),
+            peer_code_signing: None,
+            protocol_version: None,
+            negotiated_protocol_version: None,
+            protocol_compat: None,
+        };
+
+        let listener = CtlUnixListener::bind(&sock_path)?;
+        let (reactor, waker) = Reactor::new(listener.as_raw_fd(), None)?;
+        let hub = Arc::new(Mutex::new(hub_inner));
+        let worker_completed = Arc::new(AtomicU64::new(0));
+        let worker_pool = WorkerPool::start(waker.clone())?;
+        let control = Arc::new(ReactorControl {
+            shutdown: AtomicBool::new(false),
+            commands: Mutex::new(VecDeque::new()),
+            waker,
+            wakeup_count: AtomicU64::new(0),
+            worker_completed,
+        });
+
+        let (caller_hub_sock, mut caller_client_sock) = UnixStream::pair()?;
+        let (target_hub_sock, mut target_client_sock) = UnixStream::pair()?;
+        caller_hub_sock.set_nonblocking(true)?;
+        target_hub_sock.set_nonblocking(true)?;
+        caller_client_sock.set_read_timeout(Some(Duration::from_secs(2)))?;
+        target_client_sock.set_read_timeout(Some(Duration::from_millis(50)))?;
+
+        let mut caller_inflight = InflightTracker::new();
+        caller_inflight.track_incoming(41)?;
+        let caller_token = TOKEN_PEER_BASE;
+        let target_token = TOKEN_PEER_BASE + 1;
+        let mut peers = HashMap::new();
+        peers.insert(
+            caller_token,
+            PeerState {
+                seq_num: 1,
+                session_id: "sess-caller".into(),
+                stream: caller_hub_sock,
+                decoder: FrameDecoder::new(MAX_FRAME_BYTES),
+                outbound: VecDeque::new(),
+                outbound_bytes: 0,
+                write_armed: false,
+                write_blocked_since_ms: None,
+                close_after_flush: false,
+                phase: PeerPhase::Active(Box::new(ActivePeer {
+                    ctx: caller_ctx,
+                    max_frame_bytes: MAX_FRAME_BYTES,
+                    next_even_id: 2,
+                    inflight: caller_inflight,
+                    pending: HashMap::new(),
+                    forwarded_calls: HashMap::new(),
+                    pending_blob: None,
+                    registered_service: None,
+                })),
+            },
+        );
+        peers.insert(
+            target_token,
+            PeerState {
+                seq_num: 2,
+                session_id: "sess-target".into(),
+                stream: target_hub_sock,
+                decoder: FrameDecoder::new(64),
+                outbound: VecDeque::new(),
+                outbound_bytes: 0,
+                write_armed: false,
+                write_blocked_since_ms: None,
+                close_after_flush: false,
+                phase: PeerPhase::Active(Box::new(ActivePeer {
+                    ctx: target_ctx,
+                    max_frame_bytes: 64,
+                    next_even_id: 2,
+                    inflight: InflightTracker::new(),
+                    pending: HashMap::new(),
+                    forwarded_calls: HashMap::new(),
+                    pending_blob: None,
+                    registered_service: Some("print".into()),
+                })),
+            },
+        );
+
+        let mut session_to_token = HashMap::new();
+        session_to_token.insert("sess-caller".into(), caller_token);
+        session_to_token.insert("sess-target".into(), target_token);
+
+        let mut runtime = ReactorRuntime {
+            listener,
+            reactor,
+            hub: Arc::clone(&hub),
+            control,
+            worker_pool,
+            peers,
+            session_to_token,
+            inflight_cold_starts: HashMap::new(),
+            next_seq: 3,
+            next_token: TOKEN_PEER_BASE + 2,
+        };
+
+        let raw_params = serde_json::json!({
+            "service_id": "print",
+            "purpose": "print_camera",
+            "transports": ["inband"],
+            "device_id": "x1c-too-large-for-64b-target"
+        })
+        .to_string();
+        runtime.dispatch_live_stream_open(caller_token, 41, &raw_params, false);
+
+        // Caller MUST receive explicit ResErr(FrameTooLarge) rather than silent drop + ResOk.
+        let reply = read_frame(&mut caller_client_sock, MAX_FRAME_BYTES)?;
+        match reply {
+            Envelope::ResErr { id: 41, error } => {
+                assert_eq!(error.code, ErrorCode::FrameTooLarge);
+            }
+            other => {
+                return Err(format!("expected ResErr(FrameTooLarge), got {other:?}").into());
+            }
+        }
+
+        // Stream broker slot MUST have been closed on error (0 active streams remain).
+        let active_count = hub
+            .lock()
+            .map_err(|_| "hub lock poisoned")?
+            .stream_broker
+            .active_count_for_session("sess-caller");
+        assert_eq!(
+            active_count, 0,
+            "failed inband stream.open encode must close allocated stream_id"
+        );
+
+        // Target MUST NOT receive any notification frame.
+        let mut target_probe = [0u8; 16];
+        let read_res = target_client_sock.read(&mut target_probe);
+        assert!(
+            matches!(read_res, Err(ref e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut)),
+            "target must receive no frame on encode failure, got {read_res:?}"
+        );
+
+        runtime.shutdown();
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
     }
 }
