@@ -3162,3 +3162,147 @@ fn a5_8_deleted_dead_rpc_aliases_return_method_not_found() -> Result<(), Box<dyn
     }
     Ok(())
 }
+
+fn getsockopt_buf_bytes(
+    fd: RawFd,
+    opt_name: libc::c_int,
+) -> Result<libc::c_int, Box<dyn std::error::Error>> {
+    let mut val: libc::c_int = 0;
+    let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+    // SAFETY: `val` and `len` match `SO_SNDBUF` / `SO_RCVBUF` (`c_int`).
+    let rc = unsafe {
+        libc::getsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            opt_name,
+            (&mut val as *mut libc::c_int).cast::<libc::c_void>(),
+            &mut len,
+        )
+    };
+    if rc != 0 {
+        return Err(Box::new(std::io::Error::last_os_error()));
+    }
+    Ok(val)
+}
+
+/// #527: `create_socketpair` tunes `SO_SNDBUF`/`SO_RCVBUF` to full `MAX_FRAME_BYTES + 4` MTU
+/// so both ends can simultaneously enqueue a full 256 KiB wire frame without deadlock.
+#[test]
+fn create_socketpair_tunes_af_unix_mtu_buffers_and_passes_256kib_roundtrip(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let expected_min = (MAX_FRAME_BYTES + owo_ctl::FRAME_HEADER_LEN) as libc::c_int;
+    let (fd_a, fd_b) = create_socketpair()?;
+
+    for (label, fd) in [("a", fd_a.as_raw_fd()), ("b", fd_b.as_raw_fd())] {
+        let snd = getsockopt_buf_bytes(fd, libc::SO_SNDBUF)?;
+        let rcv = getsockopt_buf_bytes(fd, libc::SO_RCVBUF)?;
+        assert!(
+            snd >= expected_min,
+            "socketpair end {label} SO_SNDBUF={snd} must be >= {expected_min}"
+        );
+        assert!(
+            rcv >= expected_min,
+            "socketpair end {label} SO_RCVBUF={rcv} must be >= {expected_min}"
+        );
+    }
+
+    let mut sock_a = UnixStream::from(fd_a);
+    let mut sock_b = UnixStream::from(fd_b);
+    sock_a.set_read_timeout(Some(Duration::from_secs(2)))?;
+    sock_a.set_write_timeout(Some(Duration::from_secs(2)))?;
+    sock_b.set_read_timeout(Some(Duration::from_secs(2)))?;
+    sock_b.set_write_timeout(Some(Duration::from_secs(2)))?;
+
+    let payload_a: Vec<u8> = (0..(MAX_FRAME_BYTES + owo_ctl::FRAME_HEADER_LEN))
+        .map(|i| (i % 251) as u8)
+        .collect();
+    let payload_b: Vec<u8> = (0..(MAX_FRAME_BYTES + owo_ctl::FRAME_HEADER_LEN))
+        .map(|i| ((i * 7 + 13) % 251) as u8)
+        .collect();
+
+    // Both ends write a full 262_148 B wire frame before either reads.
+    sock_a.write_all(&payload_a)?;
+    sock_b.write_all(&payload_b)?;
+
+    let mut recv_on_b = vec![0u8; payload_a.len()];
+    let mut recv_on_a = vec![0u8; payload_b.len()];
+    sock_b.read_exact(&mut recv_on_b)?;
+    sock_a.read_exact(&mut recv_on_a)?;
+    assert_eq!(recv_on_b, payload_a);
+    assert_eq!(recv_on_a, payload_b);
+    Ok(())
+}
+
+/// #527: live `HubServer` + `CtlClient` round-trip a full-MTU (~256 KiB) `service.call`
+/// request and response over a real `AF_UNIX` socket without deadlock or truncation.
+#[test]
+fn hub_server_roundtrips_full_mtu_256kib_service_call() -> Result<(), Box<dyn std::error::Error>> {
+    let tmp = TempDir::new()?;
+    let sock_path = tmp.path().join("owod.sock");
+    let hub = MicrokernelHub::open(HubConfig::in_dir(tmp.path()))?;
+    let mut server = HubServer::bind(&sock_path, hub)?;
+
+    let mut svc_client = connect_client(
+        &sock_path,
+        PeerRole::Product,
+        "owo-mtu-svc",
+        Some("buddy"),
+        true,
+    )?;
+    let _reg = svc_client.call(
+        "service.register",
+        to_map(serde_json::to_value(sample_register_params(
+            "buddy",
+            std::process::id(),
+        ))?)?,
+    )?;
+
+    let mut svc_io = svc_client.into_inner();
+    svc_io.set_read_timeout(Some(Duration::from_secs(5)))?;
+    svc_io.set_write_timeout(Some(Duration::from_secs(5)))?;
+
+    let svc_thread = std::thread::spawn(move || -> Result<(), String> {
+        let req = read_frame(&mut svc_io, MAX_FRAME_BYTES).map_err(|e| e.to_string())?;
+        let Envelope::Req { id, params, .. } = req else {
+            return Err(format!("expected Req on service peer, got {req:?}"));
+        };
+        let echoed = params
+            .get("arguments")
+            .and_then(|a| a.get("blob"))
+            .and_then(Value::as_str)
+            .ok_or_else(|| "missing arguments.blob".to_owned())?
+            .to_owned();
+        let mut res_map = Map::new();
+        res_map.insert("echo".into(), Value::String(echoed));
+        let res = Envelope::ResOk {
+            id,
+            result: res_map,
+        };
+        write_frame(&mut svc_io, &res, MAX_FRAME_BYTES).map_err(|e| e.to_string())?;
+        Ok(())
+    });
+
+    let mut caller = connect_client(&sock_path, PeerRole::Client, "owo-mtu-caller", None, true)?;
+    // Choose a payload near MAX_FRAME_BYTES (240 KiB, well above both 8 KiB Darwin buffer and old 64 KiB hub read cap).
+    let big_blob = "m".repeat(240 * 1024);
+    let reply = caller.call(
+        "service.call",
+        to_map(json!({
+            "service_id": "buddy",
+            "action": "ping",
+            "arguments": { "blob": big_blob }
+        }))?,
+    )?;
+
+    let svc_res = svc_thread
+        .join()
+        .map_err(|_| "service echo thread panicked")?;
+    svc_res.map_err(|msg| format!("service thread failed: {msg}"))?;
+    assert_eq!(
+        reply.get("echo").and_then(Value::as_str),
+        Some(big_blob.as_str())
+    );
+
+    server.stop();
+    Ok(())
+}

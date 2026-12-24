@@ -2881,8 +2881,13 @@ const SLOW_CONSUMER_WRITE_DEADLINE_MS: u64 = 2_000;
 /// Per-peer outbound byte cap (`8 MiB`) to prevent a stalled subscriber from exhausting memory.
 const MAX_OUTBOUND_QUEUE_BYTES: usize = 8 * 1024 * 1024;
 
-/// Maximum bytes drained from one peer socket per reactor turn to prevent starvation.
-const MAX_READ_BYTES_PER_TURN: usize = 64 * 1024;
+/// Maximum bytes drained from one peer socket per reactor turn (full `MAX_FRAME_BYTES` MTU + 4 KiB headroom).
+const MAX_READ_BYTES_PER_TURN: usize = 266_240;
+
+/// Per-syscall read buffer chunk size (`64 KiB`) used when draining peer sockets.
+const READ_CHUNK_BYTES: usize = 64 * 1024;
+
+const _: () = assert!(MAX_READ_BYTES_PER_TURN >= MAX_FRAME_BYTES + FRAME_HEADER_LEN);
 
 /// Bounded best-effort flush window for `hub.draining` during graceful shutdown.
 const DRAIN_FLUSH_BUDGET: Duration = Duration::from_millis(50);
@@ -4198,7 +4203,7 @@ impl ReactorRuntime {
     }
 
     fn handle_peer_readable(&mut self, token: usize, eof_hint: bool) {
-        let mut read_buf = [0u8; 8_192];
+        let mut read_buf = [0u8; READ_CHUNK_BYTES];
         let mut total_read = 0usize;
         let mut saw_eof = false;
 
@@ -4229,7 +4234,8 @@ impl ReactorRuntime {
             if peer.close_after_flush {
                 return;
             }
-            let n = match peer.stream.read(&mut read_buf) {
+            let limit = (MAX_READ_BYTES_PER_TURN - total_read).min(read_buf.len());
+            let n = match peer.stream.read(&mut read_buf[..limit]) {
                 Ok(0) => {
                     saw_eof = true;
                     break;
@@ -6190,7 +6196,7 @@ impl ReactorRuntime {
             return;
         }
         let mut remaining = MAX_READ_BYTES_PER_TURN;
-        let mut buf = [0; 8192];
+        let mut buf = [0u8; READ_CHUNK_BYTES];
         while !active.pending.is_empty() {
             let (id, body) = match peer.decoder.next_raw_wire_frame() {
                 Ok(Some(RawWireFrame::Control(RawEnvelope::ResOk { id, result }))) => {
