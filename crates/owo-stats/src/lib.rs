@@ -10,7 +10,7 @@ pub mod metrics;
 
 pub use card::{
     CARD_HEIGHT, CARD_WIDTH, FALLBACK_TIER, FALLBACK_TIER_NAME, StatsCardFrame,
-    build_boring_card_draw_cmds, format_pct_opt, rgb8_to_rgb565,
+    build_boring_card_draw_cmds, format_cpu_cluster_text, format_pct_opt, rgb8_to_rgb565,
 };
 pub use daemon::{Reactor, ReactorReady, StatsDaemon, WakeHandle, WakePair, create_wake_pair};
 pub use error::StatsError;
@@ -23,6 +23,7 @@ pub use gate::{
 };
 pub use metrics::{
     HostMetrics, MacosMetricsSampler, MetricsSampler, ProcessMemoryFootprint, SessionsSummary,
-    StatsSnapshot, UsageMetrics, clamp_pct, compute_cpu_pct_from_ticks, compute_ram_pct,
+    StatsSnapshot, UsageMetrics, clamp_pct, compute_activity_monitor_ram_bytes,
+    compute_cluster_cpu_pcts, compute_cpu_pct_from_ticks, compute_ram_pct,
     current_memory_footprint,
 };

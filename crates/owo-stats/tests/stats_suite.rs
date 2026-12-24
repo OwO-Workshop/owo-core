@@ -219,6 +219,8 @@ fn parked_when_display_inactive_guarantees_zero_wakeups_samples_and_cards() -> T
     let mut engine = StatsEngine::new(StatsConfig::new(500)?);
     let (mut sampler, sample_calls) = CountingSampler::new(HostMetrics {
         cpu_pct: 25.0,
+        p_cpu_pct: None,
+        e_cpu_pct: None,
         ram_pct: 50.0,
         ram_used_bytes: 8 * 1024 * 1024 * 1024,
         ram_total_bytes: 16 * 1024 * 1024 * 1024,
@@ -271,6 +273,8 @@ fn higher_tier_preemption_hides_tier0_and_parks_with_zero_wakeups() -> TestResul
     let mut engine = StatsEngine::new(StatsConfig::new(500)?);
     let (mut sampler, sample_calls) = CountingSampler::new(HostMetrics {
         cpu_pct: 33.0,
+        p_cpu_pct: None,
+        e_cpu_pct: None,
         ram_pct: 61.0,
         ram_used_bytes: 10,
         ram_total_bytes: 16,
@@ -353,6 +357,8 @@ fn cadence_enforces_strict_1_to_2_hz_bounds_and_paces_ticks() -> TestResult {
     let mut engine = StatsEngine::new(StatsConfig::new(500)?);
     let (mut sampler, _) = CountingSampler::new(HostMetrics {
         cpu_pct: 40.0,
+        p_cpu_pct: None,
+        e_cpu_pct: None,
         ram_pct: 55.0,
         ram_used_bytes: 8,
         ram_total_bytes: 16,
@@ -398,6 +404,8 @@ fn cadence_enforces_strict_1_to_2_hz_bounds_and_paces_ticks() -> TestResult {
 fn boring_card_renders_all_six_metrics_and_fits_single_cobs_packet() -> TestResult {
     let mut sampler_host = HostMetrics {
         cpu_pct: 24.4,
+        p_cpu_pct: None,
+        e_cpu_pct: None,
         ram_pct: 61.2,
         ram_used_bytes: 10 * 1024 * 1024 * 1024,
         ram_total_bytes: 16 * 1024 * 1024 * 1024,
@@ -797,6 +805,8 @@ fn live_owod_hw_broker_and_owo_stats_strict_gate_and_capture_e2e() -> TestResult
     // 4. Start real `owo-stats` (`service_id = "stats"`) at 2 Hz (`500 ms`) with CountingSampler.
     let (sampler, sample_calls) = CountingSampler::new(HostMetrics {
         cpu_pct: 28.0,
+        p_cpu_pct: None,
+        e_cpu_pct: None,
         ram_pct: 58.0,
         ram_used_bytes: 9 * 1024 * 1024 * 1024,
         ram_total_bytes: 16 * 1024 * 1024 * 1024,
@@ -1409,6 +1419,8 @@ fn daemon_handles_state_deltas_external_lease_recovery_hub_draining_and_clean_eo
 
     let (sampler1, _) = CountingSampler::new(HostMetrics {
         cpu_pct: 12.0,
+        p_cpu_pct: None,
+        e_cpu_pct: None,
         ram_pct: 40.0,
         ram_used_bytes: 4,
         ram_total_bytes: 10,
@@ -1426,6 +1438,8 @@ fn daemon_handles_state_deltas_external_lease_recovery_hub_draining_and_clean_eo
 
     let (sampler2, _) = CountingSampler::new(HostMetrics {
         cpu_pct: 10.0,
+        p_cpu_pct: None,
+        e_cpu_pct: None,
         ram_pct: 30.0,
         ram_used_bytes: 3,
         ram_total_bytes: 10,
@@ -1462,5 +1476,68 @@ fn cli_once_snapshot_and_invalid_cadence_fail_closed() -> TestResult {
 
     let bad_out = Command::new(bin).args(["--cadence-ms", "499"]).output()?;
     assert!(!bad_out.status.success(), "--cadence-ms 499 must fail closed");
+    Ok(())
+}
+
+#[test]
+fn cluster_aware_pe_cpu_activity_monitor_ram_and_cobs_card_budget() -> TestResult {
+    // 1. 4 pegged E-cores (indices 0..4) + 8 idle P-cores (indices 4..12) on Apple Silicon:
+    //    must report P:0% E:100% instead of masking into flat 33%.
+    let prev = [[100u32, 0, 100, 0]; 12];
+    let mut curr = prev;
+    for core in &mut curr[0..4] {
+        core[0] += 100; // E-cores 100% busy
+    }
+    for core in &mut curr[4..12] {
+        core[2] += 100; // P-cores 100% idle
+    }
+    let (overall, p_pct, e_pct) = owo_stats::compute_cluster_cpu_pcts(Some(&prev), &curr, 8, 4);
+    assert!((overall - 33.33).abs() < 0.5, "overall expected ~33.3%, got {overall}");
+    assert_eq!(p_pct, Some(0.0));
+    assert_eq!(e_pct, Some(100.0));
+    assert_eq!(
+        owo_stats::format_cpu_cluster_text(overall, p_pct, e_pct),
+        "P:0% E:100%"
+    );
+
+    // 2. Activity Monitor RAM math: app = (internal - purgeable) * page, used = app + wired + compressed.
+    let (app, wired, compressed, used) =
+        owo_stats::compute_activity_monitor_ram_bytes(1_000, 200, 300, 100, 16_384);
+    assert_eq!(app, 800 * 16_384);
+    assert_eq!(wired, 300 * 16_384);
+    assert_eq!(compressed, 100 * 16_384);
+    assert_eq!(used, 1_200 * 16_384);
+
+    // 3. Boring card renders P:0% E:100% cleanly within the strict < 2 KB COBS budget.
+    let snap = StatsSnapshot::compose(
+        1_000,
+        HostMetrics {
+            cpu_pct: overall,
+            p_cpu_pct: p_pct,
+            e_cpu_pct: e_pct,
+            ram_pct: 52.0,
+            ram_used_bytes: used,
+            ram_total_bytes: 2_400 * 16_384,
+        },
+        UsageMetrics::default(),
+        &SessionsSummary::default(),
+    );
+    let cmds = build_boring_card_draw_cmds(&snap);
+    assert!(cmds
+        .iter()
+        .any(|c| matches!(c, DrawCmd::DrawText { text, .. } if text == "P:0% E:100%")));
+    let packets = encode_draw_batch_cobs(&cmds)?;
+    assert!(!packets.is_empty());
+    assert!(packets.iter().all(|p| p.len() < owo_hw_broker::MAX_COBS_PACKET_BYTES));
+
+    // 4. On Apple Silicon macOS, real MacosMetricsSampler populates P/E cluster percentages.
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        let mut sampler = MacosMetricsSampler::new();
+        let _ = sampler.sample()?;
+        let s2 = sampler.sample()?;
+        assert!(s2.p_cpu_pct.is_some(), "Apple Silicon must report P-core CPU%");
+        assert!(s2.e_cpu_pct.is_some(), "Apple Silicon must report E-core CPU%");
+    }
     Ok(())
 }

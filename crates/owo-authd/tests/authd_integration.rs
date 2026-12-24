@@ -4875,3 +4875,49 @@ fn review_ratchet_state_bounds_logout_probe_aliases_and_resolve_ref_ownership_47
 
     Ok(())
 }
+
+#[test]
+fn zero_wakeup_event_reactor_idles_without_timer_wakeups_and_wakes_on_pipe(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let tmp = TempDir::new()?;
+    let sock_path = tmp.path().join("owod.sock");
+    let db_path = tmp.path().join("authd.db");
+
+    let hub = MicrokernelHub::open(HubConfig::in_dir(tmp.path()))?;
+    let mut server = HubServer::bind(&sock_path, hub)?;
+
+    let (store, _) = AuthStore::open(&db_path)?;
+    let auth_svc = AuthService::new(store, MemoryKeychainBackend::new(), AuthConfig::default());
+    let mut daemon = AuthDaemon::connect(&sock_path, Duration::from_secs(2), auth_svc)?;
+
+    let wake_pipe = owo_ctl::WakePipe::new()?;
+    let waker = wake_pipe.waker();
+    let wake_read_fd = wake_pipe.read_fd();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_bg = Arc::clone(&stop);
+
+    let handle = thread::spawn(move || {
+        let res = daemon.run_session_with_wake(&stop_bg, Some(wake_read_fd));
+        (res, daemon.last_session_wakeups())
+    });
+
+    // Idle for 300ms (previously 3 wakeups at 10 Hz); indefinite kqueue must perform 0 timer wakeups.
+    thread::sleep(Duration::from_millis(300));
+    let wake_started = std::time::Instant::now();
+    stop.store(true, Ordering::Release);
+    waker.wake()?;
+
+    let (res, wakeups) = handle.join().map_err(|_| "authd thread panicked")?;
+    assert!(matches!(res?, owo_ctl::SessionExit::Shutdown));
+    assert!(
+        wake_started.elapsed() < Duration::from_millis(250),
+        "WakePipe must wake indefinite kqueue wait immediately"
+    );
+    assert_eq!(
+        wakeups, 1,
+        "idle owo-authd must perform 0 timer wakeups (only 1 explicit wake on shutdown, got {wakeups})"
+    );
+    drop(wake_pipe);
+    server.stop();
+    Ok(())
+}

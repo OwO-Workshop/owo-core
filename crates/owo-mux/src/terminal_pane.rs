@@ -1070,6 +1070,7 @@ pub struct PtyStreamTerminal {
     last_seen_bg_gen: u64,
     last_resize: Option<ResizeRequest>,
     telemetry: TelemetryStripData,
+    cpu_cluster_pcts: Option<(u8, u8)>,
     show_agent_gauges: bool,
 }
 
@@ -1095,6 +1096,7 @@ impl PtyStreamTerminal {
             last_seen_bg_gen: 0,
             last_resize: None,
             telemetry: TelemetryStripData::default(),
+            cpu_cluster_pcts: None,
             show_agent_gauges: false,
         }
     }
@@ -1118,6 +1120,7 @@ impl PtyStreamTerminal {
             last_seen_bg_gen: 0,
             last_resize: None,
             telemetry: TelemetryStripData::default(),
+            cpu_cluster_pcts: None,
             show_agent_gauges: false,
         })
     }
@@ -1137,6 +1140,7 @@ impl PtyStreamTerminal {
             last_seen_bg_gen: 0,
             last_resize: None,
             telemetry: TelemetryStripData::default(),
+            cpu_cluster_pcts: None,
             show_agent_gauges: false,
         }
     }
@@ -1158,6 +1162,7 @@ impl PtyStreamTerminal {
             last_seen_bg_gen: 0,
             last_resize: None,
             telemetry: TelemetryStripData::default(),
+            cpu_cluster_pcts: None,
             show_agent_gauges: false,
         })
     }
@@ -1480,6 +1485,12 @@ impl PtyStreamTerminal {
     #[must_use]
     pub const fn telemetry(&self) -> &TelemetryStripData {
         &self.telemetry
+    }
+
+    /// Sets explicit Apple Silicon `(p_core_pct, e_core_pct)` cluster percentages for the
+    /// telemetry strip `CPU` gauge (overrides live sampler cache for deterministic tests).
+    pub fn set_cpu_cluster_pcts(&mut self, pcts: Option<(u8, u8)>) {
+        self.cpu_cluster_pcts = pcts;
     }
 
     /// Updates bottom `#v16Telemetry` values (`None` for `CTX`/`5H`/`7D` silently omits the bar
@@ -1945,6 +1956,7 @@ struct TerminalPaneChromeState {
     visible_rows: usize,
     scroll_offset: usize,
     telemetry: TelemetryStripData,
+    cpu_cluster_pcts: Option<(u8, u8)>,
     show_agent_gauges: bool,
 }
 
@@ -1958,6 +1970,9 @@ impl TerminalPaneChromeState {
             visible_rows: usize::from(term.screen.rows()),
             scroll_offset: term.screen.scroll_offset(),
             telemetry: term.telemetry,
+            cpu_cluster_pcts: term
+                .cpu_cluster_pcts
+                .or_else(|| crate::live_data::latest_cpu_cluster_pcts(term.telemetry.cpu_pct)),
             show_agent_gauges: term.show_agent_gauges,
         }
     }
@@ -2078,6 +2093,7 @@ fn append_terminal_pane_chrome(
 
     append_telemetry_strip(
         &chrome.telemetry,
+        chrome.cpu_cluster_pcts,
         chrome.show_agent_gauges,
         tele_rect,
         is_fun,
@@ -2302,8 +2318,20 @@ enum TelemetryGaugeItem {
     },
 }
 
+/// Formats the `#v16Telemetry` CPU gauge value text (`P:X% E:Y%` on Apple Silicon clusters,
+/// falling back to `{overall}%` when cluster breakdown is unavailable).
+#[must_use]
+pub fn format_cpu_cluster_value(overall_pct: u8, cluster_pcts: Option<(u8, u8)>) -> String {
+    match cluster_pcts {
+        Some((p, e)) => format!("P:{}% E:{}%", p.min(100), e.min(100)),
+        None => format!("{}%", overall_pct.min(100)),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn append_telemetry_strip(
     telemetry: &TelemetryStripData,
+    cpu_cluster_pcts: Option<(u8, u8)>,
     _show_agent_gauges: bool,
     rect: Rect,
     is_fun: bool,
@@ -2421,21 +2449,33 @@ fn append_telemetry_strip(
                 is_agent,
             } => {
                 let pct = raw_pct.min(100);
+                let (display_pct, value_text) = if label == "CPU" {
+                    if let Some((p, e)) = cpu_cluster_pcts {
+                        (
+                            p.min(100).max(e.min(100)),
+                            format_cpu_cluster_value(pct, Some((p, e))),
+                        )
+                    } else {
+                        (pct, format!("{pct}%"))
+                    }
+                } else {
+                    (pct, format!("{pct}%"))
+                };
                 let slug = label.to_ascii_lowercase();
                 let col = if is_agent {
-                    agent_gauge_color(pct, base_tone, theme)
+                    agent_gauge_color(display_pct, base_tone, theme)
                 } else {
-                    telemetry_gauge_color(pct, base_tone, theme)
+                    telemetry_gauge_color(display_pct, base_tone, theme)
                 };
                 (
                     label,
                     slug,
-                    format!("{pct}%"),
+                    value_text,
                     t.text,
-                    if pct == 0 {
+                    if display_pct == 0 {
                         0.0
                     } else {
-                        f64::from(pct) / 100.0
+                        f64::from(display_pct) / 100.0
                     },
                     col,
                 )

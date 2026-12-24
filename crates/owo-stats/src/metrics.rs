@@ -10,10 +10,15 @@ use serde_json::{Map, Value};
 
 use crate::error::StatsError;
 
-/// Host CPU and RAM percentages (`0.0..=100.0`) captured in one sample.
+/// Host CPU (overall + Apple Silicon P/E clusters) and Activity Monitor RAM percentages
+/// (`0.0..=100.0`) captured in one sample.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct HostMetrics {
     pub cpu_pct: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub p_cpu_pct: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub e_cpu_pct: Option<f32>,
     pub ram_pct: f32,
     pub ram_used_bytes: u64,
     pub ram_total_bytes: u64,
@@ -24,6 +29,8 @@ impl HostMetrics {
     #[must_use]
     pub fn sanitized(mut self) -> Self {
         self.cpu_pct = clamp_pct(self.cpu_pct);
+        self.p_cpu_pct = self.p_cpu_pct.map(clamp_pct);
+        self.e_cpu_pct = self.e_cpu_pct.map(clamp_pct);
         self.ram_pct = clamp_pct(self.ram_pct);
         self
     }
@@ -145,6 +152,10 @@ impl SessionsSummary {
 pub struct StatsSnapshot {
     pub sampled_at_mono_ms: u64,
     pub cpu_pct: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub p_cpu_pct: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub e_cpu_pct: Option<f32>,
     pub ram_pct: f32,
     pub ram_used_bytes: u64,
     pub ram_total_bytes: u64,
@@ -172,6 +183,8 @@ impl StatsSnapshot {
         Self {
             sampled_at_mono_ms,
             cpu_pct: host.cpu_pct,
+            p_cpu_pct: host.p_cpu_pct,
+            e_cpu_pct: host.e_cpu_pct,
             ram_pct: host.ram_pct,
             ram_used_bytes: host.ram_used_bytes,
             ram_total_bytes: host.ram_total_bytes,
@@ -217,6 +230,89 @@ pub fn compute_cpu_pct_from_ticks(prev: Option<[u32; 4]>, curr: [u32; 4]) -> f32
     clamp_pct(((busy as f64 / total as f64) * 100.0) as f32)
 }
 
+/// Pure cluster-aware CPU tick delta calculator for per-core `[user, system, idle, nice]` arrays.
+///
+/// On Apple Silicon Darwin XNU, logical CPU indices `0..e_cores` belong to the Efficiency cluster
+/// (`hw.perflevel1.logicalcpu`) and `e_cores..e_cores+p_cores` belong to the Performance cluster
+/// (`hw.perflevel0.logicalcpu`). Returns `(overall_pct, p_cluster_pct, e_cluster_pct)`.
+#[must_use]
+pub fn compute_cluster_cpu_pcts(
+    prev: Option<&[[u32; 4]]>,
+    curr: &[[u32; 4]],
+    p_cores: usize,
+    e_cores: usize,
+) -> (f32, Option<f32>, Option<f32>) {
+    if curr.is_empty() {
+        return (0.0, None, None);
+    }
+    let use_delta = prev.is_some_and(|p| p.len() == curr.len());
+    let slice_pct = |range: std::ops::Range<usize>| -> f32 {
+        let mut busy = 0u64;
+        let mut total = 0u64;
+        for idx in range {
+            let Some(&c) = curr.get(idx) else {
+                continue;
+            };
+            let [u, s, i, n] = if use_delta {
+                let p = prev.and_then(|sl| sl.get(idx)).copied().unwrap_or(c);
+                [
+                    u64::from(c[0].wrapping_sub(p[0])),
+                    u64::from(c[1].wrapping_sub(p[1])),
+                    u64::from(c[2].wrapping_sub(p[2])),
+                    u64::from(c[3].wrapping_sub(p[3])),
+                ]
+            } else {
+                [
+                    u64::from(c[0]),
+                    u64::from(c[1]),
+                    u64::from(c[2]),
+                    u64::from(c[3]),
+                ]
+            };
+            let b = u.saturating_add(s).saturating_add(n);
+            busy = busy.saturating_add(b);
+            total = total.saturating_add(b).saturating_add(i);
+        }
+        if total == 0 {
+            0.0
+        } else {
+            clamp_pct(((busy as f64 / total as f64) * 100.0) as f32)
+        }
+    };
+
+    let overall = slice_pct(0..curr.len());
+    if p_cores > 0 && e_cores > 0 && p_cores.saturating_add(e_cores) == curr.len() {
+        let e_pct = slice_pct(0..e_cores);
+        let p_pct = slice_pct(e_cores..curr.len());
+        (overall, Some(p_pct), Some(e_pct))
+    } else {
+        (overall, None, None)
+    }
+}
+
+/// Pure macOS Activity Monitor RAM formula:
+/// `app = (internal - purgeable) * page_size`, `wired = wire * page_size`,
+/// `compressed = compressor * page_size`, `used = app + wired + compressed`.
+#[must_use]
+pub fn compute_activity_monitor_ram_bytes(
+    internal_pages: u32,
+    purgeable_pages: u32,
+    wire_pages: u32,
+    compressor_pages: u32,
+    page_size: u64,
+) -> (u64, u64, u64, u64) {
+    let app_pages = u64::from(internal_pages.saturating_sub(purgeable_pages));
+    let wired_pages = u64::from(wire_pages);
+    let compressed_pages = u64::from(compressor_pages);
+    let app_bytes = app_pages.saturating_mul(page_size);
+    let wired_bytes = wired_pages.saturating_mul(page_size);
+    let compressed_bytes = compressed_pages.saturating_mul(page_size);
+    let used_bytes = app_bytes
+        .saturating_add(wired_bytes)
+        .saturating_add(compressed_bytes);
+    (app_bytes, wired_bytes, compressed_bytes, used_bytes)
+}
+
 /// Pure RAM percentage calculator from `(used_bytes, total_bytes)`.
 #[must_use]
 pub fn compute_ram_pct(used_bytes: u64, total_bytes: u64) -> f32 {
@@ -248,7 +344,8 @@ pub struct ProcessMemoryFootprint {
 /// `sample()` is called).
 #[derive(Debug, Default)]
 pub struct MacosMetricsSampler {
-    prev_cpu_ticks: Option<[u32; 4]>,
+    prev_core_ticks: Option<Vec<[u32; 4]>>,
+    cached_cluster_topology: Option<(usize, usize)>,
     cached_total_ram_bytes: Option<u64>,
     cached_page_size: Option<u64>,
 }
@@ -258,7 +355,8 @@ impl MacosMetricsSampler {
     #[must_use]
     pub const fn new() -> Self {
         Self {
-            prev_cpu_ticks: None,
+            prev_core_ticks: None,
+            cached_cluster_topology: None,
             cached_total_ram_bytes: None,
             cached_page_size: None,
         }
@@ -269,9 +367,22 @@ impl MetricsSampler for MacosMetricsSampler {
     fn sample(&mut self) -> Result<HostMetrics, StatsError> {
         #[cfg(target_os = "macos")]
         {
-            let ticks = macos::read_cpu_ticks()?;
-            let cpu_pct = compute_cpu_pct_from_ticks(self.prev_cpu_ticks, ticks);
-            self.prev_cpu_ticks = Some(ticks);
+            let (p_cores, e_cores) = match self.cached_cluster_topology {
+                Some(topo) => topo,
+                None => {
+                    let topo = macos::read_cluster_topology();
+                    self.cached_cluster_topology = Some(topo);
+                    topo
+                }
+            };
+            let core_ticks = macos::read_per_core_cpu_ticks()?;
+            let (cpu_pct, p_cpu_pct, e_cpu_pct) = compute_cluster_cpu_pcts(
+                self.prev_core_ticks.as_deref(),
+                &core_ticks,
+                p_cores,
+                e_cores,
+            );
+            self.prev_core_ticks = Some(core_ticks);
 
             let total_bytes = match self.cached_total_ram_bytes {
                 Some(v) => v,
@@ -293,6 +404,8 @@ impl MetricsSampler for MacosMetricsSampler {
             let ram_pct = compute_ram_pct(used_bytes, total_bytes);
             Ok(HostMetrics {
                 cpu_pct,
+                p_cpu_pct,
+                e_cpu_pct,
                 ram_pct,
                 ram_used_bytes: used_bytes,
                 ram_total_bytes: total_bytes,
@@ -300,9 +413,16 @@ impl MetricsSampler for MacosMetricsSampler {
         }
         #[cfg(not(target_os = "macos"))]
         {
-            let _ = (&self.prev_cpu_ticks, &self.cached_total_ram_bytes, &self.cached_page_size);
+            let _ = (
+                &self.prev_core_ticks,
+                &self.cached_cluster_topology,
+                &self.cached_total_ram_bytes,
+                &self.cached_page_size,
+            );
             Ok(HostMetrics {
                 cpu_pct: 0.0,
+                p_cpu_pct: None,
+                e_cpu_pct: None,
                 ram_pct: 0.0,
                 ram_used_bytes: 0,
                 ram_total_bytes: 0,
@@ -327,21 +447,17 @@ pub fn current_memory_footprint() -> ProcessMemoryFootprint {
 
 #[cfg(target_os = "macos")]
 mod macos {
+    use std::ffi::CStr;
     use std::io;
     use std::mem::{size_of, zeroed};
 
-    use super::ProcessMemoryFootprint;
+    use super::{ProcessMemoryFootprint, compute_activity_monitor_ram_bytes};
     use crate::error::StatsError;
 
-    const HOST_CPU_LOAD_INFO: libc::c_int = 3;
+    const PROCESSOR_CPU_LOAD_INFO: libc::c_int = 2;
+    const CPU_STATE_MAX: usize = 4;
     const HOST_VM_INFO64: libc::c_int = 4;
     const KERN_SUCCESS: libc::c_int = 0;
-
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct HostCpuLoadInfo {
-        cpu_ticks: [u32; 4],
-    }
 
     #[repr(C)]
     #[derive(Clone, Copy)]
@@ -376,11 +492,12 @@ mod macos {
         static mach_task_self_: u32;
         fn mach_host_self() -> u32;
         fn mach_port_deallocate(task: u32, name: u32) -> libc::c_int;
-        fn host_statistics(
-            host_priv: u32,
+        fn host_processor_info(
+            host: u32,
             flavor: libc::c_int,
-            host_info_out: *mut i32,
-            host_info_out_cnt: *mut u32,
+            out_processor_count: *mut u32,
+            out_processor_info: *mut *mut i32,
+            out_processor_info_cnt: *mut u32,
         ) -> libc::c_int;
         fn host_statistics64(
             host_priv: u32,
@@ -388,6 +505,7 @@ mod macos {
             host_info_out: *mut i32,
             host_info_out_cnt: *mut u32,
         ) -> libc::c_int;
+        fn vm_deallocate(target_task: u32, address: usize, size: usize) -> libc::c_int;
     }
 
     /// RAII send-right guard ensuring every `mach_host_self()` call releases its `urefs` count.
@@ -412,25 +530,89 @@ mod macos {
         }
     }
 
-    pub(super) fn read_cpu_ticks() -> Result<[u32; 4], StatsError> {
-        let mut info = HostCpuLoadInfo { cpu_ticks: [0; 4] };
-        let mut count = (size_of::<HostCpuLoadInfo>() / size_of::<i32>()) as u32;
-        let host = MachHostPort::acquire();
-        // SAFETY: `info` is stack-allocated with matching `count` in `integer_t` units.
-        let kr = unsafe {
-            host_statistics(
-                host.0,
-                HOST_CPU_LOAD_INFO,
-                (&raw mut info).cast::<i32>(),
-                &raw mut count,
+    struct MachVmBuf {
+        ptr: *mut i32,
+        byte_len: usize,
+    }
+
+    impl Drop for MachVmBuf {
+        fn drop(&mut self) {
+            if !self.ptr.is_null() && self.byte_len > 0 {
+                // SAFETY: Deallocates the out-of-line Mach VM buffer returned by `host_processor_info`.
+                unsafe {
+                    let _ = vm_deallocate(mach_task_self_, self.ptr as usize, self.byte_len);
+                }
+            }
+        }
+    }
+
+    fn read_sysctl_u32(name: &CStr) -> Option<usize> {
+        let mut val: u32 = 0;
+        let mut len = size_of::<u32>();
+        // SAFETY: Valid NUL-terminated sysctl key and stack-allocated `u32`.
+        let rc = unsafe {
+            libc::sysctlbyname(
+                name.as_ptr(),
+                (&raw mut val).cast::<libc::c_void>(),
+                &raw mut len,
+                std::ptr::null_mut(),
+                0,
             )
         };
-        if kr != KERN_SUCCESS {
+        (rc == 0).then_some(val as usize)
+    }
+
+    pub(super) fn read_cluster_topology() -> (usize, usize) {
+        let p_cores = read_sysctl_u32(c"hw.perflevel0.logicalcpu").unwrap_or(0);
+        let e_cores = read_sysctl_u32(c"hw.perflevel1.logicalcpu").unwrap_or(0);
+        (p_cores, e_cores)
+    }
+
+    pub(super) fn read_per_core_cpu_ticks() -> Result<Vec<[u32; 4]>, StatsError> {
+        let host = MachHostPort::acquire();
+        let mut num_cpu: u32 = 0;
+        let mut info_ptr: *mut i32 = std::ptr::null_mut();
+        let mut info_cnt: u32 = 0;
+        // SAFETY: Valid Mach host port and writable out-pointers for `PROCESSOR_CPU_LOAD_INFO`.
+        let kr = unsafe {
+            host_processor_info(
+                host.0,
+                PROCESSOR_CPU_LOAD_INFO,
+                &raw mut num_cpu,
+                &raw mut info_ptr,
+                &raw mut info_cnt,
+            )
+        };
+        if kr != KERN_SUCCESS || info_ptr.is_null() || num_cpu == 0 {
             return Err(StatsError::Metrics(format!(
-                "host_statistics(HOST_CPU_LOAD_INFO) failed with kern_return_t={kr}"
+                "host_processor_info(PROCESSOR_CPU_LOAD_INFO) failed with kern_return_t={kr}"
             )));
         }
-        Ok(info.cpu_ticks)
+        let byte_len = (info_cnt as usize).saturating_mul(size_of::<i32>());
+        let _guard = MachVmBuf {
+            ptr: info_ptr,
+            byte_len,
+        };
+        let expected = (num_cpu as usize)
+            .checked_mul(CPU_STATE_MAX)
+            .ok_or_else(|| StatsError::Metrics("CPU count overflow".to_owned()))?;
+        if (info_cnt as usize) < expected {
+            return Err(StatsError::Metrics(format!(
+                "host_processor_info returned {info_cnt} ints, expected {expected}"
+            )));
+        }
+        // SAFETY: Mach allocated at least `expected` contiguous `i32` entries; freed by `_guard`.
+        let raw_slice = unsafe { std::slice::from_raw_parts(info_ptr, expected) };
+        let mut ticks = Vec::with_capacity(num_cpu as usize);
+        for chunk in raw_slice.as_chunks::<CPU_STATE_MAX>().0 {
+            ticks.push([
+                chunk[0] as u32,
+                chunk[1] as u32,
+                chunk[2] as u32,
+                chunk[3] as u32,
+            ]);
+        }
+        Ok(ticks)
     }
 
     pub(super) fn read_total_ram_bytes() -> Result<u64, StatsError> {
@@ -488,10 +670,14 @@ mod macos {
                 "host_statistics64(HOST_VM_INFO64) failed with kern_return_t={kr}"
             )));
         }
-        let used_pages = u64::from(vm.active_count)
-            .saturating_add(u64::from(vm.wire_count))
-            .saturating_add(u64::from(vm.compressor_page_count));
-        Ok(used_pages.saturating_mul(page_size))
+        let (_app, _wired, _compressed, used_bytes) = compute_activity_monitor_ram_bytes(
+            vm.internal_page_count,
+            vm.purgeable_count,
+            vm.wire_count,
+            vm.compressor_page_count,
+            page_size,
+        );
+        Ok(used_bytes)
     }
 
     pub(super) fn read_process_memory_footprint() -> ProcessMemoryFootprint {

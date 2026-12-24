@@ -2,12 +2,14 @@
 //! `poll(2)` + wake-pipe elsewhere), zero-churn one-shot `poll(2)` [`wait_ready`], and
 //! `EVFILT_VNODE` socket-directory watcher for zero-CPU reconnects.
 
-use std::os::fd::{AsRawFd, RawFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
 use crate::error::CtlError;
+use crate::stream::set_fd_cloexec;
 use crate::transport::set_nosigpipe;
 
 /// Full-duplex split pair of handles referencing the same `AF_UNIX` stream.
@@ -256,6 +258,253 @@ impl FdPoller {
         timeout: Option<Duration>,
     ) -> Result<usize, CtlError> {
         self.inner.wait(events, timeout)
+    }
+}
+
+fn set_fd_nonblocking(fd: RawFd) -> Result<(), CtlError> {
+    // SAFETY: `F_GETFL` takes no extra arguments on an open file descriptor.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0 {
+        return Err(CtlError::io(
+            "fcntl(F_GETFL)",
+            std::io::Error::last_os_error(),
+        ));
+    }
+    // SAFETY: Sets `O_NONBLOCK` on the open file descriptor.
+    if unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+        return Err(CtlError::io(
+            "fcntl(F_SETFL, O_NONBLOCK)",
+            std::io::Error::last_os_error(),
+        ));
+    }
+    Ok(())
+}
+
+/// Async-signal-safe 1-byte wake on a non-blocking [`WakePipe`] write descriptor.
+///
+/// Safe to invoke from POSIX `SIGINT`/`SIGTERM` handlers because `libc::write` is async-signal-safe
+/// and no heap allocation or lock is touched. No-op when `fd < 0`.
+pub fn wake_raw_fd(fd: RawFd) {
+    if fd < 0 {
+        return;
+    }
+    let byte: u8 = 1;
+    // SAFETY: `byte` is valid stack memory; a non-blocking 1-byte `write(2)` is async-signal-safe.
+    let _ = unsafe { libc::write(fd, (&raw const byte).cast::<libc::c_void>(), 1) };
+}
+
+/// Drains all pending bytes from a non-blocking [`WakePipe`] read descriptor.
+///
+/// Returns `true` if at least one wake byte was drained.
+pub fn drain_wake_fd(fd: RawFd) -> bool {
+    if fd < 0 {
+        return false;
+    }
+    let mut buf = [0u8; 64];
+    let mut drained = false;
+    loop {
+        // SAFETY: `buf` is valid stack memory; non-blocking read stops on `EAGAIN` or `0`.
+        let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast::<libc::c_void>(), buf.len()) };
+        if n > 0 {
+            drained = true;
+            continue;
+        }
+        break;
+    }
+    drained
+}
+
+/// Cloneable, thread-safe write handle for a [`WakePipe`].
+#[derive(Clone, Debug)]
+pub struct WakePipeWaker {
+    write_fd: Arc<OwnedFd>,
+}
+
+impl WakePipeWaker {
+    /// Writes a coalesced wake byte to the pipe (`WouldBlock` treated as already pending).
+    pub fn wake(&self) -> Result<(), CtlError> {
+        let byte: u8 = 1;
+        loop {
+            // SAFETY: `self.write_fd` is an open non-blocking pipe write end and `byte` is valid.
+            let rc = unsafe {
+                libc::write(
+                    self.write_fd.as_raw_fd(),
+                    (&raw const byte).cast::<libc::c_void>(),
+                    1,
+                )
+            };
+            if rc < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                if err.kind() == std::io::ErrorKind::WouldBlock {
+                    return Ok(());
+                }
+                return Err(CtlError::io("WakePipe::wake", err));
+            }
+            return Ok(());
+        }
+    }
+
+    /// Returns the raw write descriptor for async-signal-safe signal handlers.
+    #[must_use]
+    pub fn raw_fd(&self) -> RawFd {
+        self.write_fd.as_raw_fd()
+    }
+}
+
+/// Non-blocking `FD_CLOEXEC` self-pipe for async-signal-safe and cross-thread wakeups of an
+/// [`EventReactor`] blocked in an indefinite `kqueue` / `poll(2)` wait.
+#[derive(Debug)]
+pub struct WakePipe {
+    read_fd: OwnedFd,
+    write_fd: Arc<OwnedFd>,
+}
+
+impl WakePipe {
+    /// Creates a new `FD_CLOEXEC | O_NONBLOCK` self-pipe.
+    pub fn new() -> Result<Self, CtlError> {
+        let mut fds: [libc::c_int; 2] = [-1, -1];
+        // SAFETY: `fds` points to 2 writable `c_int` slots for `pipe(2)`.
+        if unsafe { libc::pipe(fds.as_mut_ptr()) } < 0 {
+            return Err(CtlError::io("pipe", std::io::Error::last_os_error()));
+        }
+        // SAFETY: Both descriptors returned by `pipe(2)` are freshly opened and exclusively owned.
+        let read_fd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+        let write_fd = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+        set_fd_cloexec(read_fd.as_raw_fd())?;
+        set_fd_cloexec(write_fd.as_raw_fd())?;
+        set_fd_nonblocking(read_fd.as_raw_fd())?;
+        set_fd_nonblocking(write_fd.as_raw_fd())?;
+        Ok(Self {
+            read_fd,
+            write_fd: Arc::new(write_fd),
+        })
+    }
+
+    /// Returns the raw read descriptor to register in [`EventReactor::register_read`].
+    #[must_use]
+    pub fn read_fd(&self) -> RawFd {
+        self.read_fd.as_raw_fd()
+    }
+
+    /// Returns the raw write descriptor for async-signal-safe `SIGINT`/`SIGTERM` handlers.
+    #[must_use]
+    pub fn raw_write_fd(&self) -> RawFd {
+        self.write_fd.as_raw_fd()
+    }
+
+    /// Returns a cloneable, thread-safe waker for this pipe.
+    #[must_use]
+    pub fn waker(&self) -> WakePipeWaker {
+        WakePipeWaker {
+            write_fd: Arc::clone(&self.write_fd),
+        }
+    }
+
+    /// Triggers a coalesced wake on this pipe.
+    pub fn wake(&self) -> Result<(), CtlError> {
+        self.waker().wake()
+    }
+
+    /// Drains all pending wake bytes without blocking.
+    pub fn drain(&self) -> bool {
+        drain_wake_fd(self.read_fd.as_raw_fd())
+    }
+}
+
+impl AsRawFd for WakePipe {
+    fn as_raw_fd(&self) -> RawFd {
+        self.read_fd.as_raw_fd()
+    }
+}
+
+/// Zero-wakeup multi-FD daemon event reactor built over [`FdPoller`] (`kqueue` + `EVFILT_USER` on
+/// macOS, `poll(2)` + wake pipe elsewhere).
+///
+/// Passing `None` to [`Self::wait`] (or calling [`Self::wait_indefinite`]) passes `NULL` to
+/// `kevent(2)` / `-1` to `poll(2)`, guaranteeing **0 kernel timer wakeups** when idle.
+pub struct EventReactor {
+    poller: FdPoller,
+    wakeups: u64,
+}
+
+impl EventReactor {
+    /// Creates a new persistent [`EventReactor`].
+    pub fn new() -> Result<Self, CtlError> {
+        Ok(Self {
+            poller: FdPoller::new()?,
+            wakeups: 0,
+        })
+    }
+
+    /// Returns a cloneable, thread-safe [`FdPollerWaker`] that wakes this reactor immediately.
+    #[must_use]
+    pub fn waker(&self) -> FdPollerWaker {
+        self.poller.waker()
+    }
+
+    /// Registers `fd` for readability with `token`.
+    pub fn register_read(&mut self, fd: RawFd, token: usize) -> Result<(), CtlError> {
+        self.poller.register(fd, token, PollInterest::Readable)
+    }
+
+    /// Registers `fd` with `interest` and `token`.
+    pub fn register(
+        &mut self,
+        fd: RawFd,
+        token: usize,
+        interest: PollInterest,
+    ) -> Result<(), CtlError> {
+        self.poller.register(fd, token, interest)
+    }
+
+    /// Updates readiness `interest` (and `token`) for a previously registered `fd`.
+    pub fn modify(
+        &mut self,
+        fd: RawFd,
+        token: usize,
+        interest: PollInterest,
+    ) -> Result<(), CtlError> {
+        self.poller.modify(fd, token, interest)
+    }
+
+    /// Deregisters `fd` before it is closed.
+    pub fn deregister(&mut self, fd: RawFd) -> Result<(), CtlError> {
+        self.poller.deregister(fd)
+    }
+
+    /// Arms (or resets) a oneshot kernel timer identified by `token`.
+    pub fn arm_timer(&mut self, token: usize, after: Duration) -> Result<(), CtlError> {
+        self.poller.arm_timer(token, after)
+    }
+
+    /// Disarms a previously armed kernel timer.
+    pub fn disarm_timer(&mut self, token: usize) -> Result<(), CtlError> {
+        self.poller.disarm_timer(token)
+    }
+
+    /// Blocks until an event arrives or `timeout` elapses (`None` = indefinite, `0 Hz` idle).
+    pub fn wait(
+        &mut self,
+        events: &mut Vec<PollEvent>,
+        timeout: Option<Duration>,
+    ) -> Result<usize, CtlError> {
+        let count = self.poller.wait(events, timeout)?;
+        self.wakeups = self.wakeups.saturating_add(1);
+        Ok(count)
+    }
+
+    /// Blocks indefinitely until a registered FD, timer, or waker fires (`0 Hz` idle).
+    pub fn wait_indefinite(&mut self, events: &mut Vec<PollEvent>) -> Result<usize, CtlError> {
+        self.wait(events, None)
+    }
+
+    /// Total number of [`Self::wait`] returns observed by this reactor.
+    #[must_use]
+    pub const fn wakeups(&self) -> u64 {
+        self.wakeups
     }
 }
 
@@ -1071,7 +1320,10 @@ mod tests {
     use std::os::unix::net::UnixStream;
     use std::time::{Duration, Instant};
 
-    use super::{FdPoller, PollEvent, PollInterest, SplitStream, wait_ready};
+    use super::{
+        EventReactor, FdPoller, PollEvent, PollInterest, SplitStream, WakePipe, drain_wake_fd,
+        wait_ready, wake_raw_fd,
+    };
     use crate::error::CtlError;
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -1246,6 +1498,78 @@ mod tests {
         // Disarming an already-absent timer and deregistering an already-absent fd are no-ops.
         poller.disarm_timer(TIMER_TOK)?;
         poller.deregister(-1)?;
+        Ok(())
+    }
+
+    #[test]
+    fn event_reactor_and_wake_pipe_support_indefinite_wait_and_nested_kqueue() -> TestResult {
+        let mut reactor = EventReactor::new()?;
+        let wake_pipe = WakePipe::new()?;
+        const TOK_WAKE_PIPE: usize = 101;
+        reactor.register_read(wake_pipe.read_fd(), TOK_WAKE_PIPE)?;
+
+        // Async-signal-safe `wake_raw_fd` wakes an indefinite reactor wait immediately.
+        let raw_w = wake_pipe.raw_write_fd();
+        let waker_thread = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(25));
+            wake_raw_fd(raw_w);
+        });
+        let mut events = Vec::new();
+        let started = Instant::now();
+        let n = reactor.wait_indefinite(&mut events)?;
+        assert!(n >= 1);
+        assert!(events.iter().any(|e| e.token == TOK_WAKE_PIPE && e.readable));
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert_eq!(reactor.wakeups(), 1);
+        assert!(wake_pipe.drain());
+        assert!(!drain_wake_fd(wake_pipe.read_fd()));
+        waker_thread.join().map_err(|_| "wake thread panicked")?;
+
+        // Negative fds are safe no-ops for raw wake/drain helpers.
+        wake_raw_fd(-1);
+        assert!(!drain_wake_fd(-1));
+
+        // On macOS, registering an inner `kqueue` fd (e.g. `EVFILT_PROC`) in `EventReactor`
+        // wakes an indefinite wait immediately when the watched process exits.
+        #[cfg(target_os = "macos")]
+        {
+            use std::os::fd::{FromRawFd, OwnedFd};
+            let raw_inner = unsafe { libc::kqueue() };
+            assert!(raw_inner >= 0);
+            let inner_kq = unsafe { OwnedFd::from_raw_fd(raw_inner) };
+            const TOK_INNER_KQ: usize = 202;
+            reactor.register_read(inner_kq.as_raw_fd(), TOK_INNER_KQ)?;
+
+            let mut child = std::process::Command::new("/bin/sleep")
+                .arg("0.05")
+                .spawn()?;
+            let child_pid = child.id() as usize;
+            let mut change: libc::kevent = unsafe { std::mem::zeroed() };
+            change.ident = child_pid;
+            change.filter = libc::EVFILT_PROC;
+            change.flags = libc::EV_ADD | libc::EV_ENABLE | libc::EV_ONESHOT;
+            change.fflags = libc::NOTE_EXIT;
+            let rc = unsafe {
+                libc::kevent(
+                    inner_kq.as_raw_fd(),
+                    &change,
+                    1,
+                    std::ptr::null_mut(),
+                    0,
+                    std::ptr::null(),
+                )
+            };
+            // If child didn't already exit (`ESRCH`), reactor must wake on `TOK_INNER_KQ`.
+            if rc >= 0 {
+                let n = reactor.wait(&mut events, Some(Duration::from_secs(2)))?;
+                assert!(n >= 1);
+                assert!(events.iter().any(|e| e.token == TOK_INNER_KQ && e.readable));
+            }
+            let _ = child.wait();
+            reactor.deregister(inner_kq.as_raw_fd())?;
+        }
+
+        reactor.deregister(wake_pipe.read_fd())?;
         Ok(())
     }
 }

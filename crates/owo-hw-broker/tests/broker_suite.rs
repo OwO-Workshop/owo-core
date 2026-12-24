@@ -2733,3 +2733,124 @@ fn hw_permissions_state_table_request_permission_watch_ttl_and_restart() -> Test
     assert_eq!(payload["items"][0]["affects"], json!(["hw.pad_input"]));
     Ok(())
 }
+
+#[test]
+fn zero_wakeup_hw_broker_idles_at_zero_hz_and_wakes_on_evfilt_proc_and_hotplug() -> TestResult {
+    let tmp_path = std::env::temp_dir().join(format!(
+        "owo-hw-zero-wake-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&tmp_path);
+    fs::create_dir_all(&tmp_path)?;
+    let sock_path = tmp_path.join("owod.sock");
+    let hub = MicrokernelHub::open(HubConfig::in_dir(&tmp_path))?;
+    let mut server = HubServer::bind(&sock_path, hub)?;
+
+    let clock = Arc::new(owo_ctl::UptimeClock::new());
+    let broker = HwBroker::with_transports(
+        AdapterMode::HeadlessVirtual,
+        clock,
+        Box::new(VirtualPadTransport::new("zero-wake-pad")),
+        Box::new(VirtualTerminalTransport::new("zero-wake-term")),
+        Some(tmp_path.clone()),
+        64 * 1024,
+        true,
+        0,
+    )?;
+    assert_eq!(
+        broker.next_wake_timeout(),
+        None,
+        "completely idle HwBroker must schedule None (indefinite wait)"
+    );
+    #[cfg(target_os = "macos")]
+    assert!(
+        broker.proc_watcher_kq_fd().is_some(),
+        "live_os_proc_watch must expose LeaseProcWatcher::kq_fd for outer EventReactor"
+    );
+
+    let broker_arc = Arc::new(Mutex::new(broker));
+    let wake_pipe = owo_ctl::WakePipe::new()?;
+    let waker = wake_pipe.waker();
+    let wake_fd = wake_pipe.read_fd();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_bg = Arc::clone(&stop);
+    let broker_bg = Arc::clone(&broker_arc);
+    let sock_bg = sock_path.clone();
+
+    let srv = thread::spawn(move || {
+        owo_hw_broker::run_owod_service_loop_with_wake(&sock_bg, broker_bg, &stop_bg, Some(wake_fd))
+    });
+
+    // Wait until `hw` registers with `owod`.
+    let mut client = CtlClient::connect(&sock_path, Duration::from_secs(2))?;
+    let pid = std::process::id().max(1);
+    let _ = client.handshake(&HelloParams {
+        protocol: PROTOCOL_NAME.to_owned(),
+        protocol_version: PROTOCOL_VERSION,
+        min_protocol_version: MIN_PROTOCOL_VERSION,
+        spec_version: Some(PROTOCOL_VERSION_STR.to_owned()),
+        max_frame_bytes: MAX_FRAME_BYTES as u32,
+        role: PeerRole::Client,
+        client: ClientIdentity {
+            service_id: None,
+            version: env!("CARGO_PKG_VERSION").to_owned(),
+            pid,
+            instance_id: format!("hw-zero-wake-test-{pid}"),
+        },
+        capabilities: vec!["commands".into()],
+        features: Vec::new(),
+        required_features: Vec::new(),
+    })?;
+    for _ in 0..80 {
+        let res = client.call("service.health", Map::new())?;
+        if res
+            .get("services")
+            .and_then(Value::as_array)
+            .is_some_and(|arr| {
+                arr.iter().any(|s| {
+                    s.get("service_id").and_then(Value::as_str) == Some("hw")
+                        && s.get("online").and_then(Value::as_bool) == Some(true)
+                })
+            })
+        {
+            break;
+        }
+        thread::sleep(Duration::from_millis(15));
+    }
+
+    // Idle 300ms (previously 18 wakeups at 62 Hz); indefinite kqueue must perform 0 timer wakeups.
+    thread::sleep(Duration::from_millis(300));
+    stop.store(true, Ordering::Release);
+    waker.wake()?;
+    srv.join().map_err(|_| "hw service thread panicked")??;
+
+    let wakeups = broker_arc
+        .lock()
+        .map_err(|_| "broker lock poisoned")?
+        .last_session_wakeups();
+    assert_eq!(
+        wakeups, 1,
+        "idle owo-hw-broker must perform 0 timer wakeups (only 1 explicit wake on shutdown, got {wakeups})"
+    );
+
+    // Verify macOS IOKit IONotificationPort arms and tears down cleanly on RealUsbTerminalTransport.
+    #[cfg(target_os = "macos")]
+    {
+        let reactor = owo_ctl::EventReactor::new()?;
+        let mut usb = owo_hw_broker::RealUsbTerminalTransport::new();
+        assert!(!usb.uses_hotplug_notifications());
+        usb.set_hotplug_waker(Some(reactor.waker()));
+        assert!(
+            usb.uses_hotplug_notifications(),
+            "IONotificationPort for IOSerialBSDClient must arm cleanly on macOS"
+        );
+        usb.set_hotplug_waker(None);
+        assert!(!usb.uses_hotplug_notifications());
+    }
+
+    drop(wake_pipe);
+    drop(client);
+    server.stop();
+    let _ = fs::remove_dir_all(&tmp_path);
+    Ok(())
+}

@@ -5,7 +5,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fs::OpenOptions;
 use std::io::{self, Read};
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -13,13 +13,13 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use owo_ctl::{
-    recv_stream_fd, wait_ready, write_frame, AbilityManifest, AudioCmd, ClientIdentity, Clock,
-    CommandSpec, CtlClient, Envelope, ErrorCode, EventEmitParams, EventSpec,
-    EventSubscribeParams, HelloParams, MacroLayerSpec, MacroLayerTrigger, PeerAuthPolicy, PeerRole,
-    PollInterest, RegisterParams, RiskTier, ServiceCallParams, ShmRegion, StatePublishParams,
-    StateWatchParams, StreamFdKind, SummaryState, UptimeClock, FEATURE_RPC_CANCEL,
-    FEATURE_SCM_RIGHTS, MAX_FRAME_BYTES, MAX_STATE_PAYLOAD_BYTES, MIN_PROTOCOL_VERSION,
-    PROTOCOL_NAME, PROTOCOL_VERSION, PROTOCOL_VERSION_STR,
+    drain_wake_fd, recv_stream_fd, wait_ready, write_frame, AbilityManifest, AudioCmd,
+    ClientIdentity, Clock, CommandSpec, CtlClient, Envelope, ErrorCode, EventEmitParams,
+    EventReactor, EventSpec, EventSubscribeParams, FdPollerWaker, HelloParams, MacroLayerSpec,
+    MacroLayerTrigger, PeerAuthPolicy, PeerRole, PollEvent, PollInterest, RegisterParams, RiskTier,
+    ServiceCallParams, ShmRegion, StatePublishParams, StateWatchParams, StreamFdKind, SummaryState,
+    UptimeClock, FEATURE_RPC_CANCEL, FEATURE_SCM_RIGHTS, MAX_FRAME_BYTES, MAX_STATE_PAYLOAD_BYTES,
+    MIN_PROTOCOL_VERSION, PROTOCOL_NAME, PROTOCOL_VERSION, PROTOCOL_VERSION_STR,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -85,9 +85,6 @@ const QUIP_MIN_DWELL_RANGE_MS: std::ops::RangeInclusive<u64> = 1_000..=60_000;
 
 /// Hold window for the `CrabbyJump` `GAME OVER` banner before releasing Tier 2 -> Tier 1.
 const MINIGAME_GAME_OVER_HOLD_MS: u64 = 3_000;
-
-/// Interval between passive macOS battery checks when `buddy.brain == "local_llm"` (`30 s`).
-const BATTERY_CHECK_INTERVAL_MS: u64 = 30_000;
 
 /// Maximum accepted `buddy.ask` prompt length in Unicode scalar characters.
 const MAX_ASK_PROMPT_CHARS: usize = 1_000;
@@ -455,6 +452,7 @@ pub struct BuddyService {
     last_shm_seq: u64,
     owner_pid: i32,
     owner_pidversion: i32,
+    last_session_wakeups: u64,
 }
 
 impl BuddyService {
@@ -549,6 +547,7 @@ impl BuddyService {
             last_shm_seq: 0,
             owner_pid: config.owner_pid,
             owner_pidversion: config.owner_pidversion,
+            last_session_wakeups: 0,
         };
 
         svc.sync_from_pack_snapshot(now_ms)?;
@@ -833,12 +832,6 @@ impl BuddyService {
                 ambient_visual_dirty = true;
             }
         }
-        if self.brain.kind() == BrainKind::LocalLlm
-            && now_ms.saturating_sub(self.last_battery_check_ms) >= BATTERY_CHECK_INTERVAL_MS
-        {
-            self.last_battery_check_ms = now_ms;
-            self.brain.refresh_battery_status();
-        }
         let llm_snap = self.brain.llm_status();
         let observed_llm_state = (
             llm_snap.model_loaded,
@@ -978,25 +971,65 @@ impl BuddyService {
         Ok(effects)
     }
 
-    /// Computes the IPC `wait_ready` poll timeout based on active timers.
-    ///
-    /// Backs off to `1_000 ms` (1 Hz) when completely idle (`wait_ready` still wakes immediately
-    /// on incoming IPC frames) while keeping `16 ms` for mini-games, `20 ms` for watcher debounce,
-    /// and `100 ms` for active HW display / transient pose / game-over timers.
+    /// Attaches (or detaches) an [`FdPollerWaker`] to `FSEvents` and `LlmWorker` so background
+    /// pack changes, ambient quip completions, and memory-pressure evictions wake the daemon
+    /// reactor immediately (`0 Hz` idle CPU).
+    pub fn set_event_waker(&mut self, waker: Option<FdPollerWaker>) {
+        self.watcher.set_event_waker(waker.clone());
+        self.brain.set_event_waker(waker);
+    }
+
+    /// Queries macOS IOKit power-source status (`IOPSCopyPowerSourcesInfo`, zero `pmset` forks).
+    pub fn refresh_battery_status(&mut self) {
+        self.last_battery_check_ms = self.clock.now_ms();
+        self.brain.refresh_battery_status();
+    }
+
+    /// Forwards a macOS memory-pressure notification to `LlmWorker` (evicts resident GGUF on
+    /// `WARN | CRITICAL`).
+    pub fn handle_memory_pressure(
+        &mut self,
+        level: crate::llm_worker::MemoryPressureLevel,
+    ) -> bool {
+        self.brain.handle_memory_pressure(level)
+    }
+
+    /// Returns the number of reactor wait returns observed in the most recent live session.
     #[must_use]
-    pub(crate) fn idle_poll_timeout(&self) -> Duration {
+    pub const fn last_session_wakeups(&self) -> u64 {
+        self.last_session_wakeups
+    }
+
+    /// Computes the exact next timer deadline for [`EventReactor::wait`], returning `None`
+    /// (indefinite `kqueue` wait, **0 timer wakeups**) when completely idle.
+    #[must_use]
+    pub(crate) fn idle_poll_timeout(&self) -> Option<Duration> {
+        let now_ms = self.clock.now_ms();
+        let mut next_ms: Option<u64> = None;
+        let mut clamp_min = |ms: u64| {
+            let clamped = ms.max(1);
+            next_ms = Some(match next_ms {
+                Some(cur) => cur.min(clamped),
+                None => clamped,
+            });
+        };
+
         if self.active_minigame.is_some() {
-            Duration::from_millis(16)
+            clamp_min(16);
         } else if self.watcher.debounce_pending() {
-            Duration::from_millis(20)
+            clamp_min(20);
         } else if self.hw.hw_display_active()
             || self.transient_pose_until_ms.is_some()
             || self.minigame_game_over_until_ms.is_some()
+            || self.brain.has_pending_ambient()
         {
-            Duration::from_millis(100)
-        } else {
-            Duration::from_millis(1_000)
+            clamp_min(100);
         }
+        if let Some(idle_ms) = self.brain.next_idle_unload_ms(now_ms) {
+            clamp_min(idle_ms);
+        }
+
+        next_ms.map(Duration::from_millis)
     }
 
     /// Evaluates an observed log event through [`BuddyBrainRuntime`] (enforcing self-log
@@ -2954,6 +2987,19 @@ pub fn run_owod_service_loop_with_stop(
     service: Arc<Mutex<BuddyService>>,
     shutdown: &AtomicBool,
 ) -> Result<DaemonExitReason, BuddyError> {
+    run_owod_service_loop_with_wake(socket_path, service, shutdown, None)
+}
+
+/// Runs `owo-buddyd` against `owod.sock` on a zero-wakeup [`EventReactor`] with an optional
+/// async-signal-safe [`owo_ctl::WakePipe`] read descriptor (`0 Hz` indefinite `kqueue` wait
+/// when idle, woken by `owod.sock`, `FSEvents`, `LlmWorker`, `IOPS` power callback, and
+/// `DISPATCH_SOURCE_TYPE_MEMORYPRESSURE`).
+pub fn run_owod_service_loop_with_wake(
+    socket_path: &Path,
+    service: Arc<Mutex<BuddyService>>,
+    shutdown: &AtomicBool,
+    wake_fd: Option<RawFd>,
+) -> Result<DaemonExitReason, BuddyError> {
     enum BuddySession {
         BoringExit,
         Live(BuddyLiveSession),
@@ -3005,6 +3051,7 @@ pub fn run_owod_service_loop_with_stop(
                     &mut live,
                     &service,
                     shutdown,
+                    wake_fd,
                     &mut reason_out,
                     &mut fatal_out,
                 );
@@ -3186,6 +3233,7 @@ fn serve_buddy_session(
     session: &mut BuddyLiveSession,
     service: &Arc<Mutex<BuddyService>>,
     shutdown: &AtomicBool,
+    wake_fd: Option<RawFd>,
     exit_reason: &mut DaemonExitReason,
     fatal_error: &mut Option<BuddyError>,
 ) -> owo_ctl::SessionExit {
@@ -3196,6 +3244,7 @@ fn serve_buddy_session(
         &mut session.pending_reqs,
         service,
         shutdown,
+        wake_fd,
         exit_reason,
     ) {
         Ok(exit) => exit,
@@ -3306,6 +3355,7 @@ fn perform_boring_mode_clean_exit(
     Ok(owo_ctl::SessionExit::Shutdown)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn serve_buddy_session_inner(
     stream: &mut std::os::unix::net::UnixStream,
     max_frame_bytes: usize,
@@ -3313,11 +3363,62 @@ fn serve_buddy_session_inner(
     pending_reqs: &mut HashMap<u64, PendingOutboundReq>,
     service: &Arc<Mutex<BuddyService>>,
     shutdown: &AtomicBool,
+    wake_fd: Option<RawFd>,
     exit_reason: &mut DaemonExitReason,
 ) -> Result<owo_ctl::SessionExit, BuddyError> {
+    const TOK_STREAM: usize = 1;
+    const TOK_WAKE: usize = 2;
+
+    let mut reactor = EventReactor::new()?;
+    let stream_fd = stream.as_raw_fd();
+    reactor.register_read(stream_fd, TOK_STREAM)?;
+    if let Some(wfd) = wake_fd {
+        reactor.register_read(wfd, TOK_WAKE)?;
+    }
+
+    let power_dirty = Arc::new(AtomicBool::new(true));
+    #[cfg(target_os = "macos")]
+    let _power_watcher = crate::llm_worker::macos_power_and_pressure::PowerSourceWatcher::start(
+        reactor.waker(),
+        Arc::clone(&power_dirty),
+    );
+    {
+        let mut guard = service.lock().map_err(|_| BuddyError::LockPoisoned)?;
+        guard.set_event_waker(Some(reactor.waker()));
+    }
+
+    struct SessionReactorGuard<'a> {
+        reactor: EventReactor,
+        stream_fd: RawFd,
+        wake_fd: Option<RawFd>,
+        service: &'a Arc<Mutex<BuddyService>>,
+    }
+    impl Drop for SessionReactorGuard<'_> {
+        fn drop(&mut self) {
+            if let Ok(mut guard) = self.service.lock() {
+                guard.set_event_waker(None);
+                guard.last_session_wakeups = self.reactor.wakeups();
+            }
+            let _ = self.reactor.deregister(self.stream_fd);
+            if let Some(wfd) = self.wake_fd {
+                let _ = self.reactor.deregister(wfd);
+            }
+        }
+    }
+    let mut reactor_guard = SessionReactorGuard {
+        reactor,
+        stream_fd,
+        wake_fd,
+        service,
+    };
+
+    let mut events: Vec<PollEvent> = Vec::with_capacity(8);
     while !shutdown.load(Ordering::Acquire) {
         let tick_effects = {
             let mut guard = service.lock().map_err(|_| BuddyError::LockPoisoned)?;
+            if power_dirty.swap(false, Ordering::AcqRel) {
+                guard.refresh_battery_status();
+            }
             guard.tick()?
         };
         if tick_effects.boring_exit {
@@ -3343,12 +3444,42 @@ fn serve_buddy_session_inner(
             let guard = service.lock().map_err(|_| BuddyError::LockPoisoned)?;
             guard.idle_poll_timeout()
         };
+        let effective_timeout = if wake_fd.is_some() {
+            poll_timeout
+        } else {
+            let cap = Duration::from_millis(50);
+            Some(poll_timeout.map_or(cap, |t| t.min(cap)))
+        };
 
-        match wait_ready(stream.as_raw_fd(), PollInterest::Readable, poll_timeout) {
-            Ok(ready) if ready.readable => {}
-            Ok(ready) if ready.hangup => return Ok(owo_ctl::SessionExit::Disconnected),
-            Ok(_) => continue,
-            Err(err) => return Err(BuddyError::Ctl(err)),
+        reactor_guard
+            .reactor
+            .wait(&mut events, effective_timeout)
+            .map_err(BuddyError::Ctl)?;
+
+        let mut stream_readable = false;
+        let mut stream_hangup = false;
+        for ev in &events {
+            if ev.token == TOK_WAKE {
+                if let Some(wfd) = wake_fd {
+                    let _ = drain_wake_fd(wfd);
+                }
+            } else if ev.token == TOK_STREAM {
+                if ev.readable {
+                    stream_readable = true;
+                }
+                if ev.hangup {
+                    stream_hangup = true;
+                }
+            }
+        }
+        if shutdown.load(Ordering::Acquire) {
+            break;
+        }
+        if !stream_readable {
+            if stream_hangup {
+                return Ok(owo_ctl::SessionExit::Disconnected);
+            }
+            continue;
         }
 
         let env = match owo_ctl::read_frame(stream, max_frame_bytes) {
@@ -4041,7 +4172,8 @@ mod tests {
     }
 
     #[test]
-    fn idle_poll_timeout_backs_off_to_1hz_when_idle() -> Result<(), Box<dyn std::error::Error>> {
+    fn idle_poll_timeout_is_indefinite_when_idle_and_bounded_when_timer_active()
+    -> Result<(), Box<dyn std::error::Error>> {
         let tmp_dir = std::env::temp_dir().join(format!(
             "owo-buddyd-idle-poll-test-{}",
             std::process::id()
@@ -4054,14 +4186,14 @@ mod tests {
 
         assert_eq!(
             svc.idle_poll_timeout(),
-            Duration::from_millis(1_000),
-            "completely idle service must back off to 1 Hz poll"
+            None,
+            "completely idle service must wait indefinitely (0 Hz)"
         );
 
         svc.transient_pose_until_ms = Some(3_500);
         assert_eq!(
             svc.idle_poll_timeout(),
-            Duration::from_millis(100),
+            Some(Duration::from_millis(100)),
             "transient pose timer must use 100 ms poll"
         );
         let _ = std::fs::remove_dir_all(&tmp_dir);

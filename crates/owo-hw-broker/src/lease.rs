@@ -4,7 +4,7 @@
 
 use std::collections::HashMap;
 use std::io;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::time::Duration;
 
 use owo_ctl::{set_fd_cloexec, DrawCmd};
@@ -197,6 +197,21 @@ impl LeaseProcWatcher {
                 watched_by_pid: HashMap::new(),
                 live_os_watch,
             })
+        }
+    }
+
+    /// Returns the underlying `kqueue` file descriptor for registration in an outer
+    /// [`owo_ctl::EventReactor`] so `EVFILT_PROC` exits wake indefinite `kqueue` waits
+    /// immediately with `0 Hz` idle CPU.
+    #[must_use]
+    pub fn kq_fd(&self) -> Option<RawFd> {
+        #[cfg(target_os = "macos")]
+        {
+            self.live_os_watch.then(|| self.kq_fd.as_raw_fd())
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            None
         }
     }
 
@@ -773,6 +788,22 @@ impl SurfaceLeaseStack {
     pub fn poll_exited_owners(&mut self, timeout: Duration) -> Result<LeaseTransition, HwError> {
         let exited = self.proc_watcher.poll_exited(timeout)?;
         Ok(self.release_owners(&exited, false))
+    }
+
+    /// Returns the underlying `EVFILT_PROC` `kqueue` fd for outer reactor registration.
+    #[must_use]
+    pub fn proc_watcher_kq_fd(&self) -> Option<RawFd> {
+        self.proc_watcher.kq_fd()
+    }
+
+    /// Returns the earliest `CLOCK_UPTIME_RAW` expiration timestamp across all active leases.
+    #[must_use]
+    pub fn next_expiry_mono_ms(&self) -> Option<u64> {
+        self.slots
+            .iter()
+            .flatten()
+            .map(|slot| slot.lease.expires_at_ms)
+            .min()
     }
 
     /// Releases every lease matching exact `(owner.pid, owner.pidversion)` (PID-reuse safe).

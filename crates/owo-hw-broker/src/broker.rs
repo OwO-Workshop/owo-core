@@ -6,7 +6,7 @@
 
 use std::fs;
 use std::io;
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, RawFd};
 use std::path::{Path, PathBuf};
 use std::process::Child;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -14,13 +14,14 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use owo_ctl::{
-    parse_hub_draining_reconnect_ms, wait_ready, write_frame, AbilityManifest, BackoffConfig,
-    CaptureRequest, CaptureResult, ClientIdentity, Clock, CommandSpec, CtlClient, CtlError,
-    DrawCmd, Envelope, ErrorCode, EventEmitParams, EventSpec, HelloParams, InjectBatchParams,
-    InjectEvent, PeerAuthPolicy, PeerRole, PollInterest, ProductDaemonRunner, RegisterParams,
-    RiskTier, RunnerExit, ServiceCallParams, SessionExit, StatePublishParams, SummaryState,
-    SurfaceSpec, UptimeClock, FEATURE_RPC_CANCEL, MAX_FRAME_BYTES, MIN_PROTOCOL_VERSION,
-    PROTOCOL_NAME, PROTOCOL_VERSION, PROTOCOL_VERSION_STR,
+    drain_wake_fd, parse_hub_draining_reconnect_ms, wait_ready, write_frame, AbilityManifest,
+    BackoffConfig, CaptureRequest, CaptureResult, ClientIdentity, Clock, CommandSpec, CtlClient,
+    CtlError, DrawCmd, Envelope, ErrorCode, EventEmitParams, EventReactor, EventSpec,
+    FdPollerWaker, HelloParams, InjectBatchParams, InjectEvent, PeerAuthPolicy, PeerRole,
+    PollEvent, PollInterest, ProductDaemonRunner, RegisterParams, RiskTier, RunnerExit,
+    ServiceCallParams, SessionExit, StatePublishParams, SummaryState, SurfaceSpec, UptimeClock,
+    FEATURE_RPC_CANCEL, MAX_FRAME_BYTES, MIN_PROTOCOL_VERSION, PROTOCOL_NAME, PROTOCOL_VERSION,
+    PROTOCOL_VERSION_STR,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -625,6 +626,7 @@ pub struct HwBroker {
     input_monitoring_requires_restart: bool,
     input_monitoring_checked_at_unix_ms: u64,
     permission_watch: Option<(u64, u64)>,
+    last_session_wakeups: u64,
 }
 
 impl Drop for HwBroker {
@@ -771,6 +773,7 @@ impl HwBroker {
             input_monitoring_requires_restart,
             input_monitoring_checked_at_unix_ms: unix_now_ms(),
             permission_watch: None,
+            last_session_wakeups: 0,
         })
     }
 
@@ -1008,6 +1011,72 @@ impl HwBroker {
         self.input_monitoring_status != prev_status
             || self.input_monitoring_requires_restart != prev_restart
             || self.permission_watch.is_none()
+    }
+
+    /// Returns the underlying `EVFILT_PROC` `kqueue` fd for outer [`EventReactor`] registration.
+    #[must_use]
+    pub fn proc_watcher_kq_fd(&self) -> Option<RawFd> {
+        self.leases.proc_watcher_kq_fd()
+    }
+
+    /// Attaches (or detaches) an [`FdPollerWaker`] to the USB CDC IOKit `IONotificationPort`.
+    pub fn set_hotplug_waker(&mut self, waker: Option<FdPollerWaker>) {
+        self.terminal.set_hotplug_waker(waker);
+    }
+
+    /// Returns the number of reactor wait returns observed in the most recent live session.
+    #[must_use]
+    pub const fn last_session_wakeups(&self) -> u64 {
+        self.last_session_wakeups
+    }
+
+    /// Computes the exact next timer deadline for [`EventReactor::wait`], returning `None`
+    /// (indefinite `kqueue` wait, **0 timer wakeups**) whenever the broker is completely idle.
+    #[must_use]
+    pub fn next_wake_timeout(&self) -> Option<Duration> {
+        let now = self.now_mono_ms();
+        let mut next_ms: Option<u64> = None;
+        let mut clamp_min = |ms: u64| {
+            let clamped = ms.max(1);
+            next_ms = Some(match next_ms {
+                Some(cur) => cur.min(clamped),
+                None => clamped,
+            });
+        };
+
+        if self.sim_bridge.is_some() {
+            clamp_min(16);
+        }
+        // Only physical connected Pad hardware needs periodic HID polling / heartbeat ticks.
+        if self.adapter_mode == AdapterMode::RealUsb && self.pad.is_connected() {
+            clamp_min(16);
+        }
+        if let Some(exp_ms) = self.leases.next_expiry_mono_ms() {
+            clamp_min(exp_ms.saturating_sub(now));
+        }
+        if self.terminal.is_connected()
+            && (!self.terminal.is_settled(now) || self.terminal.has_pending_settle_packets())
+        {
+            clamp_min(self.terminal.settle_remaining_ms(now));
+        }
+        if self.adapter_mode == AdapterMode::RealUsb
+            && !self.terminal.is_connected()
+            && !self.terminal.uses_hotplug_notifications()
+        {
+            clamp_min(crate::usb::USB_CDC_PROBE_INTERVAL_MS);
+        }
+        if let Some((deadline, last_probe)) = self.permission_watch {
+            let until_probe = last_probe
+                .saturating_add(PERMISSION_WATCH_POLL_INTERVAL_MS)
+                .saturating_sub(now);
+            let until_deadline = deadline.saturating_sub(now);
+            clamp_min(until_probe.min(until_deadline));
+        }
+        if self.leases.display_awake() && self.terminal.is_connected() {
+            clamp_min(crate::framebuffer::BURN_IN_SHIFT_PERIOD_MS);
+        }
+
+        next_ms.map(Duration::from_millis)
     }
 
     /// Returns adaptive poll interval (`16 ms` active / `250 ms` completely idle).
@@ -1740,6 +1809,18 @@ pub fn run_owod_service_loop_with_stop(
     broker: Arc<Mutex<HwBroker>>,
     shutdown: &AtomicBool,
 ) -> Result<(), HwError> {
+    run_owod_service_loop_with_wake(socket_path, broker, shutdown, None)
+}
+
+/// Runs `owo-hw-broker` against `owod.sock` with automatic reconnection and an optional
+/// async-signal-safe [`owo_ctl::WakePipe`] read descriptor for true `0 Hz` indefinite `kqueue`
+/// waits (`EVFILT_READ` on `owod.sock` + `LeaseProcWatcher::kq_fd` + IOKit `IONotificationPort`).
+pub fn run_owod_service_loop_with_wake(
+    socket_path: &Path,
+    broker: Arc<Mutex<HwBroker>>,
+    shutdown: &AtomicBool,
+    wake_fd: Option<RawFd>,
+) -> Result<(), HwError> {
     let fatal_error: std::cell::RefCell<Option<HwError>> = std::cell::RefCell::new(None);
     let mut last_logged_err: Option<String> = None;
     let mut runner = ProductDaemonRunner::new_uptime(
@@ -1778,6 +1859,7 @@ pub fn run_owod_service_loop_with_stop(
                 &mut published_state,
                 &broker,
                 shutdown,
+                wake_fd,
             ) {
                 Ok(session_exit) => session_exit,
                 Err(HwError::Ctl(err)) if err.is_peer_closed() => SessionExit::Disconnected,
@@ -1941,18 +2023,55 @@ fn serve_hw_session(
     published: &mut PublishedHwState,
     broker: &Arc<Mutex<HwBroker>>,
     shutdown: &AtomicBool,
+    wake_fd: Option<RawFd>,
 ) -> Result<SessionExit, HwError> {
-    while !shutdown.load(Ordering::Acquire) {
-        let (pad_events, current_display, current_perms, poll_timeout) = {
+    const TOK_STREAM: usize = 1;
+    const TOK_WAKE: usize = 2;
+    const TOK_PROC_KQ: usize = 3;
+
+    let mut reactor = EventReactor::new()?;
+    let stream_fd = stream.as_raw_fd();
+    reactor.register_read(stream_fd, TOK_STREAM)?;
+    if let Some(wfd) = wake_fd {
+        reactor.register_read(wfd, TOK_WAKE)?;
+    }
+
+    let proc_kq_fd = {
+        let mut guard = broker
+            .lock()
+            .map_err(|_| HwError::Ctl(CtlError::LockPoisoned))?;
+        guard.set_hotplug_waker(Some(reactor.waker()));
+        guard.proc_watcher_kq_fd()
+    };
+    if let Some(kq_fd) = proc_kq_fd {
+        reactor.register_read(kq_fd, TOK_PROC_KQ)?;
+    }
+
+    struct HotplugCleanup<'a>(&'a Arc<Mutex<HwBroker>>);
+    impl Drop for HotplugCleanup<'_> {
+        fn drop(&mut self) {
+            if let Ok(mut guard) = self.0.lock() {
+                guard.set_hotplug_waker(None);
+            }
+        }
+    }
+    let _hotplug_guard = HotplugCleanup(broker);
+
+    let mut events: Vec<PollEvent> = Vec::with_capacity(8);
+    let outcome = loop {
+        if shutdown.load(Ordering::Acquire) {
+            break Ok(SessionExit::Shutdown);
+        }
+        let (pad_events, current_display, current_perms, wake_timeout) = {
             let mut guard = broker
                 .lock()
                 .map_err(|_| HwError::Ctl(CtlError::LockPoisoned))?;
-            let (_, events) = guard.tick(Duration::ZERO)?;
+            let (_, evs) = guard.tick(Duration::ZERO)?;
             (
-                events,
+                evs,
                 guard.display_active_state(),
                 guard.permissions_state(),
-                guard.recommended_poll_timeout(),
+                guard.next_wake_timeout(),
             )
         };
 
@@ -1961,17 +2080,49 @@ fn serve_hw_session(
             emit_pad_key_notify(stream, &ev, max_frame_bytes)?;
         }
 
-        match wait_ready(stream.as_raw_fd(), PollInterest::Readable, poll_timeout) {
-            Ok(ready) if ready.readable => {}
-            Ok(ready) if ready.hangup => return Ok(SessionExit::Disconnected),
-            Ok(_) => continue,
-            Err(err) => return Err(HwError::Ctl(err)),
+        // Indefinite wait when a wake FD is wired and no timer is active (`0 Hz` idle);
+        // bounded fallback only for legacy `&AtomicBool`-only test harnesses.
+        let effective_timeout = if wake_fd.is_some() {
+            wake_timeout
+        } else {
+            let cap = Duration::from_millis(50);
+            Some(wake_timeout.map_or(cap, |t| t.min(cap)))
+        };
+
+        if let Err(err) = reactor.wait(&mut events, effective_timeout) {
+            break Err(HwError::Ctl(err));
+        }
+
+        let mut stream_readable = false;
+        let mut stream_hangup = false;
+        for ev in &events {
+            if ev.token == TOK_WAKE {
+                if let Some(wfd) = wake_fd {
+                    let _ = drain_wake_fd(wfd);
+                }
+            } else if ev.token == TOK_STREAM {
+                if ev.readable {
+                    stream_readable = true;
+                }
+                if ev.hangup {
+                    stream_hangup = true;
+                }
+            }
+        }
+        if shutdown.load(Ordering::Acquire) {
+            break Ok(SessionExit::Shutdown);
+        }
+        if !stream_readable {
+            if stream_hangup {
+                break Ok(SessionExit::Disconnected);
+            }
+            continue;
         }
 
         let env = match owo_ctl::read_frame(stream, max_frame_bytes) {
             Ok(e) => e,
-            Err(err) if err.is_peer_closed() => return Ok(SessionExit::Disconnected),
-            Err(err) => return Err(HwError::Ctl(err)),
+            Err(err) if err.is_peer_closed() => break Ok(SessionExit::Disconnected),
+            Err(err) => break Err(HwError::Ctl(err)),
         };
 
         match env {
@@ -1979,12 +2130,12 @@ fn serve_hw_session(
                 write_frame(stream, &Envelope::Pong { ts_ms }, max_frame_bytes)?;
             }
             Envelope::Notify { ref method, ref params, .. } if method == "hub.draining" => {
-                return Ok(SessionExit::Draining {
+                break Ok(SessionExit::Draining {
                     reconnect_after_ms: parse_hub_draining_reconnect_ms(params),
                 });
             }
             Envelope::Notify { ref method, .. } if method == "lifecycle.quit" => {
-                return Ok(SessionExit::Shutdown);
+                break Ok(SessionExit::Shutdown);
             }
             Envelope::Pong { .. } | Envelope::Notify { .. } => {}
             Envelope::Req { id, method, params } => {
@@ -2071,9 +2222,19 @@ fn serve_hw_session(
             Envelope::ResOk { .. } | Envelope::ResErr { .. } => {}
             _ => {}
         }
-    }
+    };
 
-    Ok(SessionExit::Shutdown)
+    if let Ok(mut guard) = broker.lock() {
+        guard.last_session_wakeups = reactor.wakeups();
+    }
+    let _ = reactor.deregister(stream_fd);
+    if let Some(wfd) = wake_fd {
+        let _ = reactor.deregister(wfd);
+    }
+    if let Some(kq_fd) = proc_kq_fd {
+        let _ = reactor.deregister(kq_fd);
+    }
+    outcome
 }
 
 /// Runs a client-attached simulator worker (`--sim-attach`) against an already-running `hw`

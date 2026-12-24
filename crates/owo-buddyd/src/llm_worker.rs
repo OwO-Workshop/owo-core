@@ -8,7 +8,6 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{BufReader, Read};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::mpsc::{self, RecvTimeoutError, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -18,6 +17,7 @@ use candle_core::quantized::gguf_file;
 use candle_core::{Device, Tensor};
 use candle_transformers::generation::{LogitsProcessor, Sampling};
 use candle_transformers::models::quantized_qwen2::ModelWeights;
+use owo_ctl::FdPollerWaker;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokenizers::Tokenizer;
@@ -54,6 +54,20 @@ pub const DEFAULT_IDLE_UNLOAD_MS: u64 = 300_000;
 
 /// `fallback_reason` recorded when `LocalLlm` weights are unloaded due to inactivity.
 pub const IDLE_UNLOAD_REASON: &str = "idle timeout";
+
+/// `fallback_reason` recorded while `LocalLlm` weights stay unloaded until first demand (`ask`/ambient).
+pub const LAZY_UNLOADED_REASON: &str = "lazy standby (loads on demand)";
+
+/// `fallback_reason` recorded when macOS `DISPATCH_SOURCE_TYPE_MEMORYPRESSURE` evicts GGUF weights.
+pub const MEMORY_PRESSURE_UNLOAD_REASON: &str = "memory pressure";
+
+/// macOS `DISPATCH_SOURCE_TYPE_MEMORYPRESSURE` severity level.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MemoryPressureLevel {
+    Normal,
+    Warn,
+    Critical,
+}
 
 /// Bounded command channel capacity between `BuddyService` and the inference worker thread.
 pub const WORKER_QUEUE_CAPACITY: usize = 8;
@@ -637,24 +651,461 @@ pub fn parse_pmset_low_battery(output: &str, threshold_pct: u8) -> bool {
     false
 }
 
-/// Queries local macOS battery status via `/usr/bin/pmset -g batt` (zero network, fails open).
+/// Pure battery-threshold evaluator shared by macOS IOKit `IOPSCopyPowerSourcesInfo` and tests.
+///
+/// Returns `true` iff running on battery power, not charging, `max_capacity > 0`, and
+/// `current_capacity * 100 / max_capacity < threshold_pct`.
+#[must_use]
+pub fn evaluate_power_source_low_battery(
+    on_battery: bool,
+    is_charging: bool,
+    current_capacity: i64,
+    max_capacity: i64,
+    threshold_pct: u8,
+) -> bool {
+    if !on_battery || is_charging || max_capacity <= 0 || current_capacity < 0 {
+        return false;
+    }
+    let pct = current_capacity
+        .saturating_mul(100)
+        .checked_div(max_capacity)
+        .unwrap_or(100)
+        .clamp(0, 100);
+    pct < i64::from(threshold_pct)
+}
+
+/// Queries local macOS battery status directly via IOKit `IOPSCopyPowerSourcesInfo`
+/// (zero `/usr/bin/pmset` subprocess forks, zero network, fails open on desktops/errors).
 #[must_use]
 pub fn detect_low_battery(threshold_pct: u8) -> bool {
     #[cfg(target_os = "macos")]
     {
-        let Ok(out) = Command::new("/usr/bin/pmset").args(["-g", "batt"]).output() else {
-            return false;
-        };
-        if !out.status.success() {
-            return false;
-        }
-        let text = String::from_utf8_lossy(&out.stdout);
-        parse_pmset_low_battery(&text, threshold_pct)
+        macos_power_and_pressure::detect_low_battery_iokit(threshold_pct)
     }
     #[cfg(not(target_os = "macos"))]
     {
         let _ = threshold_pct;
         false
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) mod macos_power_and_pressure {
+    use std::ffi::{CStr, c_char, c_void};
+    use std::ptr::{self, NonNull};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc::{self, SyncSender};
+    use std::sync::{Arc, Mutex};
+    use std::thread::{self, JoinHandle};
+
+    use owo_ctl::FdPollerWaker;
+
+    use super::{
+        MEMORY_PRESSURE_UNLOAD_REASON, WorkerCommand, evaluate_power_source_low_battery,
+    };
+
+    const CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
+    const CF_NUMBER_SINT64_TYPE: isize = 4;
+    const DISPATCH_MEMORYPRESSURE_WARN: usize = 0x2;
+    const DISPATCH_MEMORYPRESSURE_CRITICAL: usize = 0x4;
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        static kCFRunLoopDefaultMode: *const c_void;
+
+        fn CFRetain(cf: *const c_void) -> *const c_void;
+        fn CFRelease(cf: *const c_void);
+        fn CFGetTypeID(cf: *const c_void) -> usize;
+        fn CFStringGetTypeID() -> usize;
+        fn CFNumberGetTypeID() -> usize;
+        fn CFBooleanGetTypeID() -> usize;
+        fn CFBooleanGetValue(boolean: *const c_void) -> u8;
+        fn CFStringCreateWithCString(
+            alloc: *const c_void,
+            c_str: *const c_char,
+            encoding: u32,
+        ) -> *const c_void;
+        fn CFStringGetCString(
+            the_string: *const c_void,
+            buffer: *mut c_char,
+            buffer_size: isize,
+            encoding: u32,
+        ) -> u8;
+        fn CFNumberGetValue(
+            number: *const c_void,
+            the_type: isize,
+            value_ptr: *mut c_void,
+        ) -> u8;
+        fn CFArrayGetCount(the_array: *const c_void) -> isize;
+        fn CFArrayGetValueAtIndex(the_array: *const c_void, idx: isize) -> *const c_void;
+        fn CFDictionaryGetValue(the_dict: *const c_void, key: *const c_void) -> *const c_void;
+        fn CFRunLoopGetCurrent() -> *mut c_void;
+        fn CFRunLoopAddSource(rl: *mut c_void, source: *mut c_void, mode: *const c_void);
+        fn CFRunLoopRemoveSource(rl: *mut c_void, source: *mut c_void, mode: *const c_void);
+        fn CFRunLoopRun();
+        fn CFRunLoopStop(rl: *mut c_void);
+    }
+
+    #[link(name = "IOKit", kind = "framework")]
+    unsafe extern "C" {
+        fn IOPSCopyPowerSourcesInfo() -> *const c_void;
+        fn IOPSCopyPowerSourcesList(blob: *const c_void) -> *const c_void;
+        fn IOPSGetPowerSourceDescription(
+            blob: *const c_void,
+            ps: *const c_void,
+        ) -> *const c_void;
+        fn IOPSNotificationCreateRunLoopSource(
+            callback: unsafe extern "C" fn(*mut c_void),
+            context: *mut c_void,
+        ) -> *mut c_void;
+    }
+
+    unsafe extern "C" {
+        static _dispatch_source_type_memorypressure: c_void;
+
+        fn dispatch_queue_create(label: *const c_char, attr: *const c_void) -> *mut c_void;
+        fn dispatch_source_create(
+            source_type: *const c_void,
+            handle: usize,
+            mask: usize,
+            queue: *mut c_void,
+        ) -> *mut c_void;
+        fn dispatch_set_context(object: *mut c_void, context: *mut c_void);
+        fn dispatch_source_set_event_handler_f(
+            source: *mut c_void,
+            handler: unsafe extern "C" fn(*mut c_void),
+        );
+        fn dispatch_resume(object: *mut c_void);
+        fn dispatch_source_cancel(source: *mut c_void);
+        fn dispatch_sync_f(
+            queue: *mut c_void,
+            context: *mut c_void,
+            work: unsafe extern "C" fn(*mut c_void),
+        );
+        fn dispatch_release(object: *mut c_void);
+    }
+
+    struct CfRef(NonNull<c_void>);
+
+    impl CfRef {
+        fn new(ptr: *const c_void) -> Option<Self> {
+            NonNull::new(ptr.cast_mut()).map(Self)
+        }
+
+        fn as_ptr(&self) -> *const c_void {
+            self.0.as_ptr().cast_const()
+        }
+    }
+
+    impl Drop for CfRef {
+        fn drop(&mut self) {
+            // SAFETY: `self.0` is an owned CoreFoundation reference.
+            unsafe { CFRelease(self.as_ptr()) };
+        }
+    }
+
+    fn cf_string(cstr: &CStr) -> Option<CfRef> {
+        // SAFETY: `cstr` is NUL-terminated UTF-8.
+        let ptr = unsafe {
+            CFStringCreateWithCString(ptr::null(), cstr.as_ptr(), CF_STRING_ENCODING_UTF8)
+        };
+        CfRef::new(ptr)
+    }
+
+    fn cf_dict_string(dict: *const c_void, key: &CStr) -> Option<String> {
+        let cf_key = cf_string(key)?;
+        // SAFETY: `dict` and `cf_key` are valid CF objects; returned value is borrowed.
+        let val = unsafe { CFDictionaryGetValue(dict, cf_key.as_ptr()) };
+        if val.is_null() {
+            return None;
+        }
+        // SAFETY: Type-checked before reading as `CFString`.
+        if unsafe { CFGetTypeID(val) != CFStringGetTypeID() } {
+            return None;
+        }
+        let mut buf = [0 as c_char; 128];
+        let ok = unsafe {
+            CFStringGetCString(
+                val,
+                buf.as_mut_ptr(),
+                buf.len() as isize,
+                CF_STRING_ENCODING_UTF8,
+            )
+        };
+        if ok == 0 {
+            return None;
+        }
+        // SAFETY: `CFStringGetCString` writes a NUL-terminated UTF-8 C string on success.
+        unsafe { CStr::from_ptr(buf.as_ptr()) }
+            .to_str()
+            .ok()
+            .map(str::to_owned)
+    }
+
+    fn cf_dict_i64(dict: *const c_void, key: &CStr) -> Option<i64> {
+        let cf_key = cf_string(key)?;
+        let val = unsafe { CFDictionaryGetValue(dict, cf_key.as_ptr()) };
+        if val.is_null() {
+            return None;
+        }
+        if unsafe { CFGetTypeID(val) != CFNumberGetTypeID() } {
+            return None;
+        }
+        let mut out: i64 = 0;
+        let ok = unsafe {
+            CFNumberGetValue(val, CF_NUMBER_SINT64_TYPE, (&raw mut out).cast::<c_void>())
+        };
+        (ok != 0).then_some(out)
+    }
+
+    fn cf_dict_bool(dict: *const c_void, key: &CStr) -> Option<bool> {
+        let cf_key = cf_string(key)?;
+        let val = unsafe { CFDictionaryGetValue(dict, cf_key.as_ptr()) };
+        if val.is_null() {
+            return None;
+        }
+        if unsafe { CFGetTypeID(val) != CFBooleanGetTypeID() } {
+            return None;
+        }
+        Some(unsafe { CFBooleanGetValue(val) } != 0)
+    }
+
+    /// Queries macOS IOKit `IOPSCopyPowerSourcesInfo` directly in-process (zero subprocess forks).
+    pub(super) fn detect_low_battery_iokit(threshold_pct: u8) -> bool {
+        // SAFETY: `IOPSCopyPowerSourcesInfo` returns an owned CFTypeRef or NULL.
+        let Some(blob) = CfRef::new(unsafe { IOPSCopyPowerSourcesInfo() }) else {
+            return false;
+        };
+        // SAFETY: `blob` is a valid IOPS power-sources blob; returns owned CFArrayRef or NULL.
+        let Some(list) = CfRef::new(unsafe { IOPSCopyPowerSourcesList(blob.as_ptr()) }) else {
+            return false;
+        };
+        let count = unsafe { CFArrayGetCount(list.as_ptr()) };
+        if count <= 0 {
+            return false;
+        }
+        for idx in 0..count {
+            let elem = unsafe { CFArrayGetValueAtIndex(list.as_ptr(), idx) };
+            if elem.is_null() {
+                continue;
+            }
+            let desc = unsafe { IOPSGetPowerSourceDescription(blob.as_ptr(), elem) };
+            if desc.is_null() {
+                continue;
+            }
+            let on_battery = cf_dict_string(desc, c"Power Source State")
+                .is_some_and(|s| s.eq_ignore_ascii_case("Battery Power"));
+            let is_charging = cf_dict_bool(desc, c"Is Charging").unwrap_or(false);
+            let current = cf_dict_i64(desc, c"Current Capacity").unwrap_or(0);
+            let max = cf_dict_i64(desc, c"Max Capacity").unwrap_or(0);
+            if evaluate_power_source_low_battery(
+                on_battery,
+                is_charging,
+                current,
+                max,
+                threshold_pct,
+            ) {
+                return true;
+            }
+        }
+        false
+    }
+
+    struct PowerCallbackCtx {
+        dirty: Arc<AtomicBool>,
+        waker: FdPollerWaker,
+    }
+
+    unsafe extern "C" fn power_source_callback(context: *mut c_void) {
+        if context.is_null() {
+            return;
+        }
+        // SAFETY: `context` points to `PowerCallbackCtx` kept alive until after `CFRunLoopRun`
+        // exits and the watcher thread joins.
+        let ctx = unsafe { &*context.cast::<PowerCallbackCtx>() };
+        ctx.dirty.store(true, Ordering::Release);
+        let _ = ctx.waker.wake();
+    }
+
+    struct SendRunLoop(NonNull<c_void>);
+    // SAFETY: `CFRunLoopStop` is documented thread-safe on a retained `CFRunLoopRef`.
+    unsafe impl Send for SendRunLoop {}
+
+    /// Event-driven IOKit `IOPSNotificationCreateRunLoopSource` watcher (`0 Hz` idle CPU).
+    pub(crate) struct PowerSourceWatcher {
+        run_loop: Option<SendRunLoop>,
+        thread: Option<JoinHandle<()>>,
+    }
+
+    impl PowerSourceWatcher {
+        pub(crate) fn start(waker: FdPollerWaker, dirty: Arc<AtomicBool>) -> Option<Self> {
+            let (ready_tx, ready_rx) = mpsc::sync_channel::<Option<SendRunLoop>>(1);
+            let thread = thread::Builder::new()
+                .name("owo-buddyd-power".to_owned())
+                .spawn(move || {
+                    let ctx = Box::new(PowerCallbackCtx { dirty, waker });
+                    let ctx_ptr = Box::into_raw(ctx);
+                    // SAFETY: Registers IOPS power source callback with `ctx_ptr`.
+                    let src_raw = unsafe {
+                        IOPSNotificationCreateRunLoopSource(
+                            power_source_callback,
+                            ctx_ptr.cast::<c_void>(),
+                        )
+                    };
+                    let Some(src_nn) = NonNull::new(src_raw) else {
+                        let _ = ready_tx.send(None);
+                        // SAFETY: Reclaims `ctx_ptr` on early failure.
+                        unsafe { drop(Box::from_raw(ctx_ptr)) };
+                        return;
+                    };
+                    // SAFETY: Gets and retains the thread's `CFRunLoopRef` for `Drop::CFRunLoopStop`.
+                    let rl_raw = unsafe { CFRunLoopGetCurrent() };
+                    let Some(rl_nn) = NonNull::new(rl_raw) else {
+                        let _ = ready_tx.send(None);
+                        unsafe {
+                            CFRelease(src_nn.as_ptr().cast_const());
+                            drop(Box::from_raw(ctx_ptr));
+                        }
+                        return;
+                    };
+                    unsafe {
+                        let _ = CFRetain(rl_nn.as_ptr().cast_const());
+                        CFRunLoopAddSource(
+                            rl_nn.as_ptr(),
+                            src_nn.as_ptr(),
+                            kCFRunLoopDefaultMode,
+                        );
+                    }
+                    let _ = ready_tx.send(Some(SendRunLoop(rl_nn)));
+                    // Blocks indefinitely in kernel `mach_msg` (`0` timer wakeups) until `CFRunLoopStop`.
+                    unsafe {
+                        CFRunLoopRun();
+                        CFRunLoopRemoveSource(
+                            rl_nn.as_ptr(),
+                            src_nn.as_ptr(),
+                            kCFRunLoopDefaultMode,
+                        );
+                        CFRelease(src_nn.as_ptr().cast_const());
+                        drop(Box::from_raw(ctx_ptr));
+                    }
+                })
+                .ok()?;
+
+            let run_loop = ready_rx.recv().ok().flatten();
+            if run_loop.is_none() {
+                let _ = thread.join();
+                return None;
+            }
+            Some(Self {
+                run_loop,
+                thread: Some(thread),
+            })
+        }
+    }
+
+    impl Drop for PowerSourceWatcher {
+        fn drop(&mut self) {
+            if let Some(rl) = self.run_loop.take() {
+                // SAFETY: `CFRunLoopStop` is thread-safe on a retained `CFRunLoopRef`.
+                unsafe { CFRunLoopStop(rl.0.as_ptr()) };
+                if let Some(handle) = self.thread.take() {
+                    let _ = handle.join();
+                }
+                // SAFETY: Releases the retain acquired before `CFRunLoopRun`.
+                unsafe { CFRelease(rl.0.as_ptr().cast_const()) };
+            } else if let Some(handle) = self.thread.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    struct MemoryPressureCtx {
+        cmd_tx: SyncSender<WorkerCommand>,
+        waker: Arc<Mutex<Option<FdPollerWaker>>>,
+    }
+
+    unsafe extern "C" fn memory_pressure_handler(context: *mut c_void) {
+        if context.is_null() {
+            return;
+        }
+        // SAFETY: `context` stays valid until `MemoryPressureWatcher::drop` cancels the source
+        // and runs a `dispatch_sync_f` barrier on its serial queue.
+        let ctx = unsafe { &*context.cast::<MemoryPressureCtx>() };
+        let _ = ctx.cmd_tx.try_send(WorkerCommand::Unload {
+            reason: MEMORY_PRESSURE_UNLOAD_REASON.to_owned(),
+            ack: None,
+        });
+        if let Ok(guard) = ctx.waker.lock() {
+            if let Some(ref w) = *guard {
+                let _ = w.wake();
+            }
+        }
+    }
+
+    unsafe extern "C" fn gcd_noop_barrier(_ctx: *mut c_void) {}
+
+    /// GCD `DISPATCH_SOURCE_TYPE_MEMORYPRESSURE` (`WARN | CRITICAL`) watcher that evicts resident
+    /// Buddy GGUF weights immediately on macOS memory pressure (`0 Hz` idle CPU).
+    pub(super) struct MemoryPressureWatcher {
+        source: NonNull<c_void>,
+        queue: NonNull<c_void>,
+        ctx_raw: *const MemoryPressureCtx,
+    }
+
+    // SAFETY: GCD dispatch source & serial queue are exclusively owned; `Drop` cancels the source
+    // and synchronizes on `queue` via `dispatch_sync_f` before freeing `ctx_raw`.
+    unsafe impl Send for MemoryPressureWatcher {}
+
+    impl MemoryPressureWatcher {
+        pub(super) fn start(
+            cmd_tx: SyncSender<WorkerCommand>,
+            waker: Arc<Mutex<Option<FdPollerWaker>>>,
+        ) -> Option<Self> {
+            // SAFETY: Creates a private serial GCD queue (`attr = NULL`).
+            let queue_raw = unsafe {
+                dispatch_queue_create(c"dev.owo.buddyd.memory-pressure".as_ptr(), ptr::null())
+            };
+            let queue = NonNull::new(queue_raw)?;
+            // SAFETY: Subscribes strictly to `WARN | CRITICAL` kernel memory-pressure events.
+            let source_raw = unsafe {
+                dispatch_source_create(
+                    &raw const _dispatch_source_type_memorypressure,
+                    0,
+                    DISPATCH_MEMORYPRESSURE_WARN | DISPATCH_MEMORYPRESSURE_CRITICAL,
+                    queue.as_ptr(),
+                )
+            };
+            let Some(source) = NonNull::new(source_raw) else {
+                unsafe { dispatch_release(queue.as_ptr()) };
+                return None;
+            };
+            let ctx_raw = Arc::into_raw(Arc::new(MemoryPressureCtx { cmd_tx, waker }));
+            // SAFETY: Installs context and C handler before resuming the dispatch source.
+            unsafe {
+                dispatch_set_context(source.as_ptr(), ctx_raw.cast_mut().cast::<c_void>());
+                dispatch_source_set_event_handler_f(source.as_ptr(), memory_pressure_handler);
+                dispatch_resume(source.as_ptr());
+            }
+            Some(Self {
+                source,
+                queue,
+                ctx_raw,
+            })
+        }
+    }
+
+    impl Drop for MemoryPressureWatcher {
+        fn drop(&mut self) {
+            // SAFETY: Cancel prevents future events; `dispatch_sync_f` drains any in-flight
+            // handler before releasing handles and reclaiming `Arc<MemoryPressureCtx>`.
+            unsafe {
+                dispatch_source_cancel(self.source.as_ptr());
+                dispatch_sync_f(self.queue.as_ptr(), ptr::null_mut(), gcd_noop_barrier);
+                dispatch_release(self.source.as_ptr());
+                dispatch_release(self.queue.as_ptr());
+                let _ = Arc::from_raw(self.ctx_raw);
+            }
+        }
     }
 }
 
@@ -987,6 +1438,9 @@ pub struct LlmWorker {
     thread: Option<JoinHandle<()>>,
     status: Arc<Mutex<LlmStatusSnapshot>>,
     ambient_out: Arc<Mutex<Option<AmbientLlmResult>>>,
+    event_waker: Arc<Mutex<Option<FdPollerWaker>>>,
+    #[cfg(target_os = "macos")]
+    _memory_pressure: Option<macos_power_and_pressure::MemoryPressureWatcher>,
     models_dir: PathBuf,
     max_model_bytes: u64,
     ambient_cooldown_ms: u64,
@@ -997,6 +1451,7 @@ pub struct LlmWorker {
     idle_unload_ms: u64,
     last_activity_ms: Option<u64>,
     enabled: bool,
+    lazy_load: bool,
     low_battery_override: Option<bool>,
 }
 
@@ -1005,6 +1460,7 @@ impl std::fmt::Debug for LlmWorker {
         f.debug_struct("LlmWorker")
             .field("models_dir", &self.models_dir)
             .field("enabled", &self.enabled)
+            .field("lazy_load", &self.lazy_load)
             .field("status", &self.status())
             .finish()
     }
@@ -1012,16 +1468,44 @@ impl std::fmt::Debug for LlmWorker {
 
 impl LlmWorker {
     /// Spawns a production background inference worker using [`CandleQwenBackend`].
+    ///
+    /// Production workers default to **lazy loading**: the 1.88 GB GGUF stays unloaded (`0 MB`)
+    /// until the first `ask` or ambient trigger, and unloads on idle timeout or macOS
+    /// `DISPATCH_SOURCE_TYPE_MEMORYPRESSURE` (`WARN | CRITICAL`).
     #[must_use]
     pub fn new(models_dir: PathBuf) -> Self {
-        Self::with_backend(
+        let mut worker = Self::with_backend(
             models_dir,
             DEFAULT_MAX_MODEL_BYTES,
             AMBIENT_COOLDOWN_MS,
             Duration::from_millis(DEFAULT_AMBIENT_TIMEOUT_MS),
             Duration::from_millis(DEFAULT_ASK_TIMEOUT_MS),
             Box::new(CandleQwenBackend::new()),
-        )
+        );
+        worker.lazy_load = true;
+        worker
+    }
+
+    /// Spawns a lazy-loading worker with an explicit backend (for deterministic lazy/pressure tests).
+    #[must_use]
+    pub fn with_backend_lazy(
+        models_dir: PathBuf,
+        max_model_bytes: u64,
+        ambient_cooldown_ms: u64,
+        ambient_timeout: Duration,
+        ask_timeout: Duration,
+        backend: Box<dyn LlmBackend>,
+    ) -> Self {
+        let mut worker = Self::with_backend(
+            models_dir,
+            max_model_bytes,
+            ambient_cooldown_ms,
+            ambient_timeout,
+            ask_timeout,
+            backend,
+        );
+        worker.lazy_load = true;
+        worker
     }
 
     /// Spawns a background inference worker with an explicit backend and budgets (for tests).
@@ -1044,12 +1528,20 @@ impl LlmWorker {
             low_battery: false,
         }));
         let ambient_out = Arc::new(Mutex::new(None));
+        let event_waker: Arc<Mutex<Option<FdPollerWaker>>> = Arc::new(Mutex::new(None));
+
+        #[cfg(target_os = "macos")]
+        let memory_pressure = macos_power_and_pressure::MemoryPressureWatcher::start(
+            cmd_tx.clone(),
+            Arc::clone(&event_waker),
+        );
 
         let status_bg = Arc::clone(&status);
         let ambient_bg = Arc::clone(&ambient_out);
+        let waker_bg = Arc::clone(&event_waker);
         let thread = thread::Builder::new()
             .name("owo-buddyd-llm".to_owned())
-            .spawn(move || worker_loop(cmd_rx, backend, status_bg, ambient_bg))
+            .spawn(move || worker_loop(cmd_rx, backend, status_bg, ambient_bg, waker_bg))
             .ok();
 
         Self {
@@ -1057,6 +1549,9 @@ impl LlmWorker {
             thread,
             status,
             ambient_out,
+            event_waker,
+            #[cfg(target_os = "macos")]
+            _memory_pressure: memory_pressure,
             models_dir,
             max_model_bytes,
             ambient_cooldown_ms,
@@ -1067,8 +1562,55 @@ impl LlmWorker {
             idle_unload_ms: DEFAULT_IDLE_UNLOAD_MS,
             last_activity_ms: None,
             enabled: false,
+            lazy_load: false,
             low_battery_override: None,
         }
+    }
+
+    /// Configures whether `set_enabled(true)` defers loading GGUF weights until first demand.
+    pub fn set_lazy_load(&mut self, lazy_load: bool) {
+        self.lazy_load = lazy_load;
+    }
+
+    /// Attaches (or detaches) an [`FdPollerWaker`] notified on async ambient results or unloads.
+    pub fn set_event_waker(&mut self, waker: Option<FdPollerWaker>) {
+        if let Ok(mut guard) = self.event_waker.lock() {
+            *guard = waker;
+        }
+    }
+
+    /// Handles a macOS memory-pressure notification (`WARN | CRITICAL` evicts resident weights).
+    /// Returns `true` if resident weights were evicted.
+    pub fn handle_memory_pressure(&mut self, level: MemoryPressureLevel) -> bool {
+        match level {
+            MemoryPressureLevel::Normal => false,
+            MemoryPressureLevel::Warn | MemoryPressureLevel::Critical => {
+                if self.status().model_loaded {
+                    self.unload_sync(MEMORY_PRESSURE_UNLOAD_REASON);
+                    true
+                } else {
+                    false
+                }
+            }
+        }
+    }
+
+    /// Returns `true` when a coalesced ambient request is queued for dispatch.
+    #[must_use]
+    pub fn has_pending_ambient(&self) -> bool {
+        self.pending_ambient.is_some()
+    }
+
+    /// Returns remaining milliseconds until idle weight unload, if weights are currently loaded
+    /// and idle unloading is armed (`None` when unloaded or disabled).
+    #[must_use]
+    pub fn next_idle_unload_ms(&self, now_ms: u64) -> Option<u64> {
+        if !self.model_loaded() || self.idle_unload_ms == 0 {
+            return None;
+        }
+        let last = self.last_activity_ms.unwrap_or(now_ms);
+        let due = last.saturating_add(self.idle_unload_ms);
+        Some(due.saturating_sub(now_ms).max(1))
     }
 
     /// Returns a lock-fast snapshot of current model load state, device, fallback reason, and latency.
@@ -1086,14 +1628,22 @@ impl LlmWorker {
         self.enabled && !snap.low_battery && snap.model_loaded
     }
 
-    /// Returns `true` when `LocalLlm` is loaded or was only unloaded for idle timeout and can
-    /// transparently reload on demand.
+    /// Returns `true` when `LocalLlm` is loaded or waiting in lazy/idle/memory-pressure standby
+    /// and can transparently reload on demand (`ask` or ambient trigger).
     #[must_use]
     pub fn is_available_or_idle(&self) -> bool {
         let snap = self.status();
         self.enabled
             && !snap.low_battery
-            && (snap.model_loaded || snap.fallback_reason.as_deref() == Some(IDLE_UNLOAD_REASON))
+            && (snap.model_loaded
+                || matches!(
+                    snap.fallback_reason.as_deref(),
+                    Some(
+                        IDLE_UNLOAD_REASON
+                            | LAZY_UNLOADED_REASON
+                            | MEMORY_PRESSURE_UNLOAD_REASON
+                    )
+                ))
     }
 
     /// Configures the inactivity timeout before unloading resident weights (`0` disables idle unload).
@@ -1102,12 +1652,20 @@ impl LlmWorker {
     }
 
     /// Enables or disables `LocalLlm` inference. Disabling unloads weights synchronously (`0 MB`).
+    /// When `lazy_load` is enabled (production default), enabling keeps GGUF weights unloaded
+    /// until the first `ask` or ambient trigger.
     pub fn set_enabled(&mut self, enabled: bool) {
         let was_enabled = self.enabled;
         self.enabled = enabled;
         if enabled {
             if self.is_low_battery() {
                 self.unload_sync("low battery (< 20% discharging)");
+            } else if self.lazy_load {
+                if !self.status().model_loaded {
+                    if let Ok(mut snap) = self.status.lock() {
+                        snap.fallback_reason = Some(LAZY_UNLOADED_REASON.to_owned());
+                    }
+                }
             } else if !was_enabled || !self.status().model_loaded {
                 self.reload_models();
             }
@@ -1228,7 +1786,15 @@ impl LlmWorker {
         if low_battery {
             self.unload_sync("low battery (< 20% discharging)");
         } else if prev && self.enabled {
-            self.reload_models();
+            if self.lazy_load {
+                if let Ok(mut snap) = self.status.lock() {
+                    if !snap.model_loaded {
+                        snap.fallback_reason = Some(LAZY_UNLOADED_REASON.to_owned());
+                    }
+                }
+            } else {
+                self.reload_models();
+            }
         }
     }
 
@@ -1345,11 +1911,20 @@ impl Drop for LlmWorker {
     }
 }
 
+fn wake_if_attached(waker: &Arc<Mutex<Option<FdPollerWaker>>>) {
+    if let Ok(guard) = waker.lock() {
+        if let Some(ref w) = *guard {
+            let _ = w.wake();
+        }
+    }
+}
+
 fn worker_loop(
     rx: mpsc::Receiver<WorkerCommand>,
     mut backend: Box<dyn LlmBackend>,
     status: Arc<Mutex<LlmStatusSnapshot>>,
     ambient_out: Arc<Mutex<Option<AmbientLlmResult>>>,
+    event_waker: Arc<Mutex<Option<FdPollerWaker>>>,
 ) {
     while let Ok(cmd) = rx.recv() {
         match cmd {
@@ -1391,6 +1966,7 @@ fn worker_loop(
                 if let Some(a) = ack {
                     let _ = a.try_send(());
                 }
+                wake_if_attached(&event_waker);
             }
             WorkerCommand::Unload { reason, ack } => {
                 backend.unload();
@@ -1402,6 +1978,7 @@ fn worker_loop(
                 if let Some(a) = ack {
                     let _ = a.try_send(());
                 }
+                wake_if_attached(&event_waker);
             }
             WorkerCommand::Ambient { req, timeout } => {
                 if !backend.is_loaded() {
@@ -1422,6 +1999,7 @@ fn worker_loop(
                             if let Ok(mut slot) = ambient_out.lock() {
                                 *slot = Some(AmbientLlmResult { quip, latency_ms });
                             }
+                            wake_if_attached(&event_waker);
                         }
                     }
                     Err(err) => {
@@ -1766,6 +2344,161 @@ mod tests {
         })?;
         assert!(resp.raw_text.contains("ready!"));
         assert!(worker.model_loaded());
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        Ok(())
+    }
+
+    #[test]
+    fn lazy_load_defers_gguf_until_demand_and_memory_pressure_evicts_weights()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingBackend {
+            loaded: bool,
+            loads: Arc<AtomicUsize>,
+            unloads: Arc<AtomicUsize>,
+        }
+
+        impl LlmBackend for CountingBackend {
+            fn load(&mut self, _model: &DiscoveredModel) -> Result<InferenceDevice, String> {
+                self.loaded = true;
+                self.loads.fetch_add(1, Ordering::SeqCst);
+                Ok(InferenceDevice::Cpu)
+            }
+
+            fn unload(&mut self) {
+                if self.loaded {
+                    self.unloads.fetch_add(1, Ordering::SeqCst);
+                }
+                self.loaded = false;
+            }
+
+            fn is_loaded(&self) -> bool {
+                self.loaded
+            }
+
+            fn device(&self) -> InferenceDevice {
+                if self.loaded {
+                    InferenceDevice::Cpu
+                } else {
+                    InferenceDevice::None
+                }
+            }
+
+            fn generate(
+                &mut self,
+                _prompt: &str,
+                _max_tokens: usize,
+                _deadline: Instant,
+                prefill_json_brace: bool,
+            ) -> Result<String, String> {
+                if !self.loaded {
+                    return Err("not loaded".to_owned());
+                }
+                if prefill_json_brace {
+                    Ok(r#"{"reply":"lazy ok","pose":"happy","quip":"lazy!"}"#.to_owned())
+                } else {
+                    Ok("ambient lazy quip".to_owned())
+                }
+            }
+        }
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "owo-buddyd-lazy-pressure-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir)?;
+        std::fs::write(tmp_dir.join("tiny.gguf"), b"GGUF")?;
+        std::fs::write(tmp_dir.join("tokenizer.json"), b"{}")?;
+
+        let loads = Arc::new(AtomicUsize::new(0));
+        let unloads = Arc::new(AtomicUsize::new(0));
+        let mut worker = LlmWorker::with_backend_lazy(
+            tmp_dir.clone(),
+            DEFAULT_MAX_MODEL_BYTES,
+            0,
+            Duration::from_millis(DEFAULT_AMBIENT_TIMEOUT_MS),
+            Duration::from_millis(DEFAULT_ASK_TIMEOUT_MS),
+            Box::new(CountingBackend {
+                loaded: false,
+                loads: Arc::clone(&loads),
+                unloads: Arc::clone(&unloads),
+            }),
+        );
+
+        // 1. Enabling lazy worker must NOT eagerly load weights.
+        worker.set_enabled(true);
+        std::thread::sleep(Duration::from_millis(30));
+        assert_eq!(loads.load(Ordering::SeqCst), 0, "lazy worker must not eagerly load GGUF");
+        assert!(!worker.model_loaded());
+        assert_eq!(
+            worker.status().fallback_reason.as_deref(),
+            Some(LAZY_UNLOADED_REASON)
+        );
+        assert!(worker.is_available_or_idle());
+
+        // 2. First `ask()` loads on demand and succeeds.
+        let resp = worker.ask(AskLlmRequest {
+            prompt: "hello".to_owned(),
+            workspace_context: None,
+            buddy_id: "owo_bot".to_owned(),
+            buddy_label: "OwO Bot".to_owned(),
+            voice_prompt: None,
+            available_biomes: Vec::new(),
+            available_buddies: vec!["owo_bot".to_owned()],
+        })?;
+        assert!(resp.raw_text.contains("lazy ok"));
+        assert_eq!(loads.load(Ordering::SeqCst), 1);
+        assert!(worker.model_loaded());
+
+        // 3. Normal memory pressure is a no-op; Warn evicts immediately.
+        assert!(!worker.handle_memory_pressure(MemoryPressureLevel::Normal));
+        assert!(worker.model_loaded());
+        assert!(worker.handle_memory_pressure(MemoryPressureLevel::Warn));
+        assert!(!worker.model_loaded());
+        assert_eq!(unloads.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            worker.status().fallback_reason.as_deref(),
+            Some(MEMORY_PRESSURE_UNLOAD_REASON)
+        );
+        assert!(worker.is_available_or_idle());
+
+        // 4. Subsequent ambient trigger transparently triggers lazy reload, then Critical evicts.
+        let _ = worker.submit_ambient(
+            AmbientLlmRequest {
+                service: "owo-mux".to_owned(),
+                event_kind: "mux.output_ok".to_owned(),
+                message: "tests green".to_owned(),
+                buddy_label: "OwO Bot".to_owned(),
+                voice_prompt: None,
+                base_pose: "happy".to_owned(),
+            },
+            1_000,
+        );
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !worker.model_loaded() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(worker.model_loaded(), "ambient trigger must lazily reload GGUF");
+        assert_eq!(loads.load(Ordering::SeqCst), 2);
+
+        assert!(worker.handle_memory_pressure(MemoryPressureLevel::Critical));
+        assert!(!worker.model_loaded());
+        assert_eq!(unloads.load(Ordering::SeqCst), 2);
+
+        // 5. Verify IOKit power-source evaluator & zero `/usr/bin/pmset` forks in source.
+        assert!(evaluate_power_source_low_battery(true, false, 15, 100, 20));
+        assert!(!evaluate_power_source_low_battery(true, false, 20, 100, 20));
+        assert!(!evaluate_power_source_low_battery(true, true, 10, 100, 20));
+        assert!(!evaluate_power_source_low_battery(false, false, 10, 100, 20));
+        assert!(!evaluate_power_source_low_battery(true, false, 10, 0, 20));
+        let src = include_str!("llm_worker.rs");
+        assert!(
+            !src.contains("Command::new(\"/usr/bin/pmset\")"),
+            "llm_worker.rs must never fork /usr/bin/pmset"
+        );
+
         let _ = std::fs::remove_dir_all(&tmp_dir);
         Ok(())
     }

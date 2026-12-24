@@ -3465,3 +3465,93 @@ fn ticket_393_three_hearts_fill_decay_prop_interaction_and_legacy_compat(
     assert_eq!(read_sqlite_header_user_version(&db_path)?, 1);
     Ok(())
 }
+
+#[test]
+fn zero_wakeup_buddy_event_reactor_idles_with_zero_timer_wakeups(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let tmp = TempDir::new("buddy-zero-wake");
+    let sock_path = tmp.path().join("owod.sock");
+    let buddy_root = tmp.path().join("buddy");
+    fs::create_dir_all(&buddy_root)?;
+
+    let hub = MicrokernelHub::open(HubConfig::in_dir(tmp.path()))?;
+    let mut hub_server = HubServer::bind(&sock_path, hub)?;
+
+    let clock = Arc::new(owo_ctl::UptimeClock::new());
+    let mut cfg = BuddyServiceConfig::new(buddy_root);
+    cfg.display_mode = "fun".to_owned();
+    cfg.buddy_enabled = true;
+    cfg.initial_brain = BrainKind::Code;
+    let (svc, _) = BuddyService::new_manual(cfg, clock)?;
+    let shared_svc = Arc::new(Mutex::new(svc));
+
+    let wake_pipe = owo_ctl::WakePipe::new()?;
+    let waker = wake_pipe.waker();
+    let wake_fd = wake_pipe.read_fd();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_bg = Arc::clone(&stop);
+    let svc_bg = Arc::clone(&shared_svc);
+    let sock_bg = sock_path.clone();
+
+    let handle = thread::spawn(move || {
+        owo_buddyd::run_owod_service_loop_with_wake(&sock_bg, svc_bg, &stop_bg, Some(wake_fd))
+    });
+
+    // Wait for `buddy` registration on `owod`.
+    let mut client = CtlClient::connect(&sock_path, Duration::from_secs(2))?;
+    let _ = client.handshake(&HelloParams {
+        protocol: PROTOCOL_NAME.to_owned(),
+        protocol_version: PROTOCOL_VERSION,
+        min_protocol_version: MIN_PROTOCOL_VERSION,
+        spec_version: Some(PROTOCOL_VERSION_STR.to_owned()),
+        max_frame_bytes: MAX_FRAME_BYTES as u32,
+        role: PeerRole::Client,
+        client: ClientIdentity {
+            service_id: None,
+            version: env!("CARGO_PKG_VERSION").to_owned(),
+            pid: std::process::id().max(1),
+            instance_id: format!("buddy-zero-wake-{}", std::process::id()),
+        },
+        capabilities: vec!["commands".into()],
+        features: Vec::new(),
+        required_features: Vec::new(),
+    })?;
+    for _ in 0..80 {
+        let res = client.call("service.health", Map::new())?;
+        if res
+            .get("services")
+            .and_then(Value::as_array)
+            .is_some_and(|arr| {
+                arr.iter().any(|s| {
+                    s.get("service_id").and_then(Value::as_str) == Some("buddy")
+                        && s.get("online").and_then(Value::as_bool) == Some(true)
+                })
+            })
+        {
+            break;
+        }
+        thread::sleep(Duration::from_millis(15));
+    }
+
+    // Idle 300ms and then wake explicitly; indefinite kqueue wait must record 0 idle timer wakeups.
+    thread::sleep(Duration::from_millis(300));
+    stop.store(true, Ordering::Release);
+    waker.wake()?;
+    let exit_reason = handle.join().map_err(|_| "buddyd thread panicked")??;
+    assert_eq!(exit_reason, owo_buddyd::DaemonExitReason::ShutdownSignal);
+
+    let wakeups = shared_svc
+        .lock()
+        .map_err(|_| "buddy service lock poisoned")?
+        .last_session_wakeups();
+    // Initial hub config.get reply / subscription may account for <= 2 frames on startup, then 0
+    // idle timer wakeups during the 300ms idle window plus 1 explicit wake on shutdown.
+    assert!(
+        wakeups <= 4,
+        "idle owo-buddyd must perform 0 timer wakeups (expected <=4 total startup+shutdown wakes, got {wakeups})"
+    );
+    drop(wake_pipe);
+    drop(client);
+    hub_server.stop();
+    Ok(())
+}

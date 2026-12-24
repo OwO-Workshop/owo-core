@@ -111,25 +111,37 @@ pub fn classify_ticket_status(raw_state: &str, labels: &[String]) -> TicketStatu
     TicketStatus::Open
 }
 
-/// Canonical OwO v2 daemon `(service_id, display_name)` table for the System Monitor fleet.
-pub const CANONICAL_DAEMONS: [(&str, &str); 7] = [
+/// Canonical OwO v2 daemon `(service_id, display_name)` table for the System Monitor fleet
+/// (including `owo-mux` self and `owo-printd`).
+pub const CANONICAL_DAEMONS: [(&str, &str); 9] = [
     ("owod", "owod"),
     ("ptyd", "owo-ptyd"),
+    ("mux", "owo-mux"),
     ("auth", "owo-authd"),
     ("buddy", "owo-buddyd"),
     ("hw", "owo-hw-broker"),
     ("speak", "owo-speak"),
     ("macros", "owo-macros"),
+    ("print", "owo-printd"),
 ];
 
-/// Per-core and overall CPU utilization sample (`0..=100` percent).
+/// Per-core, Apple Silicon P/E cluster, and overall CPU utilization sample (`0..=100` percent).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CpuSample {
     pub overall_pct: u8,
     pub per_core: Vec<u8>,
+    pub p_core_count: u8,
+    pub e_core_count: u8,
+    pub p_core_pct: Option<u8>,
+    pub e_core_pct: Option<u8>,
 }
 
-/// Real host RAM breakdown in GiB and overall used percentage.
+/// Real host RAM breakdown in GiB matching macOS Activity Monitor (`app + wired + compressed`).
+///
+/// Field mapping kept compatible with `MonitorSnapshot`:
+/// - `active_gb` = App Memory (`(internal - purgeable) * page_size`)
+/// - `wired_gb` = Wired Memory (`wire * page_size`)
+/// - `cached_gb` = Compressed Memory (`compressor * page_size`)
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct MemorySample {
     pub used_pct: u8,
@@ -392,10 +404,97 @@ pub fn format_ttl_remaining(expires_at_unix_ms: Option<u64>, now_unix_ms: u64) -
     }
 }
 
-/// Pure helper computing per-core and overall CPU percentages from raw `[user, sys, idle, nice]`
-/// tick arrays and optional previous tick baseline.
+/// Lock-free cache of the most recent Apple Silicon `(overall, p_pct, e_pct)` sample so
+/// `terminal_pane.rs` renders `P:X% E:Y%` without altering `TelemetryStripData` layout.
+static LATEST_CPU_CLUSTER_PACKED: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(0);
+
+fn store_latest_cpu_cluster(overall: u8, p_pct: Option<u8>, e_pct: Option<u8>) {
+    use std::sync::atomic::Ordering;
+    match (p_pct, e_pct) {
+        (Some(p), Some(e)) => {
+            let packed = 0x8000_0000_u32
+                | (u32::from(overall.min(100)) << 16)
+                | (u32::from(p.min(100)) << 8)
+                | u32::from(e.min(100));
+            LATEST_CPU_CLUSTER_PACKED.store(packed, Ordering::Release);
+        }
+        _ => {
+            LATEST_CPU_CLUSTER_PACKED.store(0, Ordering::Release);
+        }
+    }
+}
+
+/// Returns the most recently sampled Apple Silicon `(p_core_pct, e_core_pct)` when its overall
+/// CPU% matches `expected_overall_pct`, or `None` on homogeneous / synthetic snapshots.
+#[must_use]
+pub fn latest_cpu_cluster_pcts(expected_overall_pct: u8) -> Option<(u8, u8)> {
+    let packed = LATEST_CPU_CLUSTER_PACKED.load(std::sync::atomic::Ordering::Acquire);
+    if (packed & 0x8000_0000_u32) == 0 {
+        return None;
+    }
+    let overall = ((packed >> 16) & 0xFF) as u8;
+    if overall != expected_overall_pct.min(100) {
+        return None;
+    }
+    let p_pct = ((packed >> 8) & 0xFF) as u8;
+    let e_pct = (packed & 0xFF) as u8;
+    Some((p_pct, e_pct))
+}
+
+/// Returns the cached host Apple Silicon `(p_core_count, e_core_count)` topology from
+/// `hw.perflevel0.logicalcpu` / `hw.perflevel1.logicalcpu` (`(0, 0)` on homogeneous/non-macOS).
+#[must_use]
+pub fn host_cpu_cluster_topology() -> (u8, u8) {
+    #[cfg(target_os = "macos")]
+    {
+        macos_hw::host_cpu_cluster_topology()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        (0, 0)
+    }
+}
+
+/// Computes `(p_core_pct, e_core_pct)` from a per-core percentage slice given Apple Silicon
+/// `(p_cores, e_cores)` counts (XNU orders E-cores at `0..e_cores` and P-cores at `e_cores..`).
+#[must_use]
+pub fn compute_cluster_pcts_from_per_core(
+    per_core: &[u8],
+    p_cores: u8,
+    e_cores: u8,
+) -> Option<(u8, u8)> {
+    let p = usize::from(p_cores);
+    let e = usize::from(e_cores);
+    if p == 0 || e == 0 || p.saturating_add(e) != per_core.len() {
+        return None;
+    }
+    let e_sum: usize = per_core[..e].iter().map(|&v| usize::from(v.min(100))).sum();
+    let p_sum: usize = per_core[e..].iter().map(|&v| usize::from(v.min(100))).sum();
+    let e_avg = (e_sum / e).min(100) as u8;
+    let p_avg = (p_sum / p).min(100) as u8;
+    Some((p_avg, e_avg))
+}
+
+/// Pure helper computing per-core, optional P/E-cluster, and overall CPU percentages from raw
+/// `[user, sys, idle, nice]` tick arrays and optional previous tick baseline.
 #[must_use]
 pub fn compute_cpu_sample(current: &[[u32; 4]], prev: Option<&[[u32; 4]]>) -> Option<CpuSample> {
+    compute_cpu_sample_with_topology(current, prev, 0, 0)
+}
+
+/// Pure helper computing per-core, Apple Silicon P/E cluster (`hw.perflevel{0,1}`), and overall
+/// CPU percentages from raw `[user, sys, idle, nice]` tick arrays.
+///
+/// On Apple Silicon Darwin XNU, logical CPU indices `0..e_cores` are Efficiency cores and
+/// `e_cores..e_cores+p_cores` are Performance cores.
+#[must_use]
+pub fn compute_cpu_sample_with_topology(
+    current: &[[u32; 4]],
+    prev: Option<&[[u32; 4]]>,
+    p_cores: u8,
+    e_cores: u8,
+) -> Option<CpuSample> {
     if current.is_empty() {
         return None;
     }
@@ -403,6 +502,14 @@ pub fn compute_cpu_sample(current: &[[u32; 4]], prev: Option<&[[u32; 4]]>) -> Op
     let mut per_core = Vec::with_capacity(current.len());
     let mut sum_busy = 0u64;
     let mut sum_total = 0u64;
+    let e_count = usize::from(e_cores);
+    let p_count = usize::from(p_cores);
+    let has_clusters =
+        p_count > 0 && e_count > 0 && p_count.saturating_add(e_count) == current.len();
+    let mut e_busy = 0u64;
+    let mut e_total = 0u64;
+    let mut p_busy = 0u64;
+    let mut p_total = 0u64;
 
     for (idx, cur) in current.iter().enumerate() {
         let (du, ds, di, dn) = if use_delta {
@@ -433,15 +540,78 @@ pub fn compute_cpu_sample(current: &[[u32; 4]], prev: Option<&[[u32; 4]]>) -> Op
         per_core.push(pct);
         sum_busy = sum_busy.saturating_add(busy);
         sum_total = sum_total.saturating_add(total);
+        if has_clusters {
+            if idx < e_count {
+                e_busy = e_busy.saturating_add(busy);
+                e_total = e_total.saturating_add(total);
+            } else {
+                p_busy = p_busy.saturating_add(busy);
+                p_total = p_total.saturating_add(total);
+            }
+        }
     }
 
     let overall_pct = sum_busy
         .saturating_mul(100)
         .checked_div(sum_total)
         .map_or(0, |v| v.min(100) as u8);
+    let (p_core_pct, e_core_pct) = if has_clusters {
+        let p_pct = p_busy
+            .saturating_mul(100)
+            .checked_div(p_total)
+            .map_or(0, |v| v.min(100) as u8);
+        let e_pct = e_busy
+            .saturating_mul(100)
+            .checked_div(e_total)
+            .map_or(0, |v| v.min(100) as u8);
+        (Some(p_pct), Some(e_pct))
+    } else {
+        (None, None)
+    };
     Some(CpuSample {
         overall_pct,
         per_core,
+        p_core_count: if has_clusters { p_cores } else { 0 },
+        e_core_count: if has_clusters { e_cores } else { 0 },
+        p_core_pct,
+        e_core_pct,
+    })
+}
+
+/// Pure Activity Monitor RAM calculator:
+/// `app = (internal - purgeable) * page_size`, `wired = wire * page_size`,
+/// `compressed = compressor * page_size`, `used = app + wired + compressed`.
+#[must_use]
+pub fn compute_activity_monitor_memory(
+    total_bytes: u64,
+    internal_pages: u32,
+    purgeable_pages: u32,
+    wire_pages: u32,
+    compressor_pages: u32,
+    page_size: u64,
+) -> Option<MemorySample> {
+    if total_bytes == 0 || page_size == 0 {
+        return None;
+    }
+    let app_bytes =
+        u64::from(internal_pages.saturating_sub(purgeable_pages)).saturating_mul(page_size);
+    let wired_bytes = u64::from(wire_pages).saturating_mul(page_size);
+    let compressed_bytes = u64::from(compressor_pages).saturating_mul(page_size);
+    let used_bytes = app_bytes
+        .saturating_add(wired_bytes)
+        .saturating_add(compressed_bytes)
+        .min(total_bytes);
+    let used_pct = used_bytes
+        .saturating_mul(100)
+        .checked_div(total_bytes)
+        .map_or(0, |v| v.min(100) as u8);
+    let gib = (1024.0_f64 * 1024.0 * 1024.0) as f32;
+    Some(MemorySample {
+        used_pct,
+        active_gb: (app_bytes as f32) / gib,
+        wired_gb: (wired_bytes as f32) / gib,
+        cached_gb: (compressed_bytes as f32) / gib,
+        total_gb: ((total_bytes as f32) / gib).max(1.0),
     })
 }
 
@@ -564,8 +734,12 @@ fn statvfs_usage(path: &Path) -> Option<(f32, f32, u8)> {
 mod macos_hw {
     use std::ffi::CStr;
     use std::mem::{size_of, zeroed};
+    use std::sync::OnceLock;
 
-    use super::{compute_cpu_sample, CpuSample, MemorySample};
+    use super::{
+        compute_activity_monitor_memory, compute_cpu_sample_with_topology,
+        store_latest_cpu_cluster, CpuSample, MemorySample,
+    };
 
     const KERN_SUCCESS: libc::c_int = 0;
     const PROCESSOR_CPU_LOAD_INFO: libc::c_int = 2;
@@ -653,6 +827,35 @@ mod macos_hw {
         }
     }
 
+    fn read_sysctl_u8(key: &CStr) -> u8 {
+        let mut val: u32 = 0;
+        let mut len = size_of::<u32>();
+        // SAFETY: Valid NUL-terminated sysctl key and writable stack `u32`.
+        let rc = unsafe {
+            libc::sysctlbyname(
+                key.as_ptr(),
+                (&raw mut val).cast::<libc::c_void>(),
+                &raw mut len,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if rc == 0 {
+            u8::try_from(val).unwrap_or(u8::MAX)
+        } else {
+            0
+        }
+    }
+
+    pub(super) fn host_cpu_cluster_topology() -> (u8, u8) {
+        static TOPOLOGY: OnceLock<(u8, u8)> = OnceLock::new();
+        *TOPOLOGY.get_or_init(|| {
+            let p_cores = read_sysctl_u8(c"hw.perflevel0.logicalcpu");
+            let e_cores = read_sysctl_u8(c"hw.perflevel1.logicalcpu");
+            (p_cores, e_cores)
+        })
+    }
+
     pub(super) fn sample_cpu_cores(prev: &mut Option<Vec<[u32; 4]>>) -> Option<CpuSample> {
         let host = HostPort::acquire();
         let mut num_cpu: u32 = 0;
@@ -691,7 +894,11 @@ mod macos_hw {
                 chunk[3] as u32,
             ]);
         }
-        let sample = compute_cpu_sample(&cur, prev.as_deref());
+        let (p_cores, e_cores) = host_cpu_cluster_topology();
+        let sample = compute_cpu_sample_with_topology(&cur, prev.as_deref(), p_cores, e_cores);
+        if let Some(ref s) = sample {
+            store_latest_cpu_cluster(s.overall_pct, s.p_core_pct, s.e_core_pct);
+        }
         *prev = Some(cur);
         sample
     }
@@ -735,28 +942,14 @@ mod macos_hw {
         if kr != KERN_SUCCESS {
             return None;
         }
-        let active_bytes = u64::from(vm.active_count).saturating_mul(page_size);
-        let wired_bytes = u64::from(vm.wire_count).saturating_mul(page_size);
-        let compressor_bytes = u64::from(vm.compressor_page_count).saturating_mul(page_size);
-        let cached_bytes = u64::from(vm.external_page_count)
-            .saturating_add(u64::from(vm.purgeable_count))
-            .saturating_mul(page_size);
-        let used_bytes = active_bytes
-            .saturating_add(wired_bytes)
-            .saturating_add(compressor_bytes)
-            .min(total_bytes);
-        let used_pct = used_bytes
-            .saturating_mul(100)
-            .checked_div(total_bytes)
-            .map_or(0, |v| v.min(100) as u8);
-        let gib = (1024.0_f64 * 1024.0 * 1024.0) as f32;
-        Some(MemorySample {
-            used_pct,
-            active_gb: (active_bytes as f32) / gib,
-            wired_gb: (wired_bytes as f32) / gib,
-            cached_gb: (cached_bytes as f32) / gib,
-            total_gb: ((total_bytes as f32) / gib).max(1.0),
-        })
+        compute_activity_monitor_memory(
+            total_bytes,
+            vm.internal_page_count,
+            vm.purgeable_count,
+            vm.wire_count,
+            vm.compressor_page_count,
+            page_size,
+        )
     }
 }
 
@@ -1685,6 +1878,7 @@ pub fn product_key_for_service(service_id: &str) -> &'static str {
         "macros" => "macros",
         "harness" => "harness",
         "frame" => "frame",
+        "print" | "printd" => "print",
         _ => "core",
     }
 }
@@ -2490,9 +2684,6 @@ pub fn reconcile_daemon_versions(
 ) {
     // Append any discovered component not already present in the daemon list.
     for meta in components.values() {
-        if meta.service_id == "mux" {
-            continue;
-        }
         if !daemons.iter().any(|d| d.service_id == meta.service_id) {
             let online = meta
                 .state
@@ -2551,11 +2742,11 @@ pub fn map_service_health_to_daemons_with_sampler(
             else {
                 continue;
             };
-            // `owo-hw-broker` registers as `service_id = "hw"`; keep `"hw-broker"` as a fallback alias.
-            let sid = if raw_sid == "hw-broker" {
-                "hw"
-            } else {
-                raw_sid
+            // Normalize legacy/daemon aliases: `hw-broker` -> `hw`, `printd` -> `print`.
+            let sid = match raw_sid {
+                "hw-broker" => "hw",
+                "printd" => "print",
+                other => other,
             };
             let online = obj.get("online").and_then(Value::as_bool).unwrap_or(false);
             let cpu_pct = obj
@@ -2661,6 +2852,10 @@ pub fn map_service_health_to_daemons_with_sampler(
             });
         };
 
+    let self_pid = Some(std::process::id()).filter(|&p| p > 0);
+    let self_version = Some(env!("CARGO_PKG_VERSION").to_owned());
+    let self_commit = owo_ctl::compiled_build_commit().map(str::to_owned);
+
     for (sid, display) in CANONICAL_DAEMONS {
         seen_sids.insert(sid.to_owned());
         let (online, cpu_pct, mem_mb, pid, version, build_commit) = if sid == "owod" {
@@ -2686,6 +2881,29 @@ pub fn map_service_health_to_daemons_with_sampler(
                     )
                 },
             )
+        } else if sid == "mux" {
+            by_id.get("mux").cloned().map_or_else(
+                || {
+                    (
+                        true,
+                        0.0,
+                        0,
+                        self_pid,
+                        self_version.clone(),
+                        self_commit.clone(),
+                    )
+                },
+                |(_, c, m, p, v, bc)| {
+                    (
+                        true,
+                        c,
+                        m,
+                        p.or(self_pid),
+                        v.or_else(|| self_version.clone()),
+                        bc.or_else(|| self_commit.clone()),
+                    )
+                },
+            )
         } else {
             by_id
                 .get(sid)
@@ -2705,9 +2923,9 @@ pub fn map_service_health_to_daemons_with_sampler(
     }
 
     // Include any dynamically registered non-canonical services (e.g. `updater`, `stats`, `harness`)
-    // excluding `mux` itself so `SYSTEM HEALTH & VERSIONS` reflects live fleet state.
+    // so `SYSTEM HEALTH & VERSIONS` reflects full live fleet state.
     for (sid, (online, cpu_pct, mem_mb, pid, version, build_commit)) in &by_id {
-        if seen_sids.contains(sid.as_str()) || sid == "mux" {
+        if seen_sids.contains(sid.as_str()) {
             continue;
         }
         sample_and_push(
@@ -3381,25 +3599,243 @@ fn probe_sessions_agent_telemetry_with_probes(
     updates
 }
 
-/// Captures a single read-only `ps -Ao pid=,ppid=,args=` snapshot and probes Layer B local
-/// transcript telemetry for every tracked live PTY session (intended for background thread only).
+/// Parses a macOS `sysctl(CTL_KERN, KERN_PROCARGS2, pid)` buffer into `(program, args)`.
+///
+/// Layout: `argc: i32` (native endian), NUL-terminated `exec_path`, zero or more NUL padding
+/// bytes, then `argc` NUL-terminated `argv[]` strings.
+#[must_use]
+pub fn parse_kern_procargs2(buf: &[u8]) -> Option<(String, Vec<String>)> {
+    if buf.len() < 4 {
+        return None;
+    }
+    let argc = i32::from_ne_bytes([buf[0], buf[1], buf[2], buf[3]]);
+    if argc <= 0 {
+        return None;
+    }
+    let max_args = usize::try_from(argc).ok()?.min(256);
+
+    // Skip `exec_path` up to its terminating NUL.
+    let mut pos = 4usize;
+    while pos < buf.len() && buf[pos] != 0 {
+        pos += 1;
+    }
+    // Skip padding NULs between `exec_path` and `argv[0]`.
+    while pos < buf.len() && buf[pos] == 0 {
+        pos += 1;
+    }
+    if pos >= buf.len() {
+        return None;
+    }
+
+    let mut argv = Vec::with_capacity(max_args.min(16));
+    for _ in 0..max_args {
+        if pos >= buf.len() {
+            break;
+        }
+        let start = pos;
+        while pos < buf.len() && buf[pos] != 0 {
+            pos += 1;
+        }
+        let arg = String::from_utf8_lossy(&buf[start..pos]).into_owned();
+        argv.push(arg);
+        // Advance past the terminating NUL.
+        if pos < buf.len() {
+            pos += 1;
+        }
+    }
+    let mut iter = argv.into_iter();
+    let program = iter.next().filter(|s| !s.is_empty())?;
+    let args: Vec<String> = iter.collect();
+    Some((program, args))
+}
+
+#[cfg(target_os = "macos")]
+fn read_process_argv_sysctl(pid: u32) -> Option<(String, Vec<String>)> {
+    let pid_i32 = libc::c_int::try_from(pid).ok()?;
+    if pid_i32 <= 0 {
+        return None;
+    }
+    let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid_i32];
+    let mut size: usize = 0;
+    // SAFETY: Querying required buffer length for `KERN_PROCARGS2` on `pid_i32`.
+    if unsafe {
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            3,
+            std::ptr::null_mut(),
+            &raw mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    } != 0
+        || size < 4
+    {
+        return None;
+    }
+    // Bound allocation to 64 KiB per process.
+    let alloc_len = size.min(64 * 1024);
+    let mut buf = vec![0u8; alloc_len];
+    let mut out_len = alloc_len;
+    // SAFETY: `buf` has `out_len` writable bytes matching `KERN_PROCARGS2`.
+    if unsafe {
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            3,
+            buf.as_mut_ptr().cast::<libc::c_void>(),
+            &raw mut out_len,
+            std::ptr::null_mut(),
+            0,
+        )
+    } != 0
+    {
+        return None;
+    }
+    buf.truncate(out_len.min(buf.len()));
+    parse_kern_procargs2(&buf)
+}
+
+#[cfg(target_os = "macos")]
+fn bsd_comm_string(bsd: &libc::proc_bsdinfo) -> String {
+    let name_bytes: Vec<u8> = bsd
+        .pbi_name
+        .iter()
+        .take_while(|&&c| c != 0)
+        .map(|&c| c as u8)
+        .collect();
+    if !name_bytes.is_empty() {
+        return String::from_utf8_lossy(&name_bytes).into_owned();
+    }
+    let comm_bytes: Vec<u8> = bsd
+        .pbi_comm
+        .iter()
+        .take_while(|&&c| c != 0)
+        .map(|&c| c as u8)
+        .collect();
+    String::from_utf8_lossy(&comm_bytes).into_owned()
+}
+
+/// Captures descendant process metadata directly via Darwin `proc_listallpids` +
+/// `proc_pidinfo(PROC_PIDTBSDINFO)` + targeted `sysctl(KERN_PROCARGS2)` (zero `ps` forks!).
+#[cfg(target_os = "macos")]
+#[must_use]
+pub fn sample_descendant_proc_table(root_pids: &[u32]) -> Vec<PsProcEntry> {
+    use std::ffi::c_void;
+
+    if root_pids.is_empty() {
+        return Vec::new();
+    }
+    // SAFETY: Query required PID count with NULL buffer.
+    let needed_bytes = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
+    if needed_bytes <= 0 {
+        return Vec::new();
+    }
+    let pid_size = std::mem::size_of::<libc::c_int>();
+    let cap = ((needed_bytes as usize) / pid_size)
+        .saturating_add(64)
+        .min(32_768);
+    let mut pids = vec![0 as libc::c_int; cap];
+    let Ok(buf_bytes) = libc::c_int::try_from(pids.len().saturating_mul(pid_size)) else {
+        return Vec::new();
+    };
+    // SAFETY: `pids` holds `buf_bytes` writable bytes for `proc_listallpids`.
+    let count_raw = unsafe { libc::proc_listallpids(pids.as_mut_ptr().cast::<c_void>(), buf_bytes) };
+    if count_raw <= 0 {
+        return Vec::new();
+    }
+    let count = (count_raw as usize).min(pids.len());
+    let Ok(bsd_size) = libc::c_int::try_from(std::mem::size_of::<libc::proc_bsdinfo>()) else {
+        return Vec::new();
+    };
+
+    let mut bsd_by_pid: HashMap<u32, (u32, String)> = HashMap::with_capacity(count);
+    let mut children_by_ppid: HashMap<u32, Vec<u32>> = HashMap::new();
+
+    for &raw_pid in &pids[..count] {
+        if raw_pid <= 0 {
+            continue;
+        }
+        // SAFETY: `libc::proc_bsdinfo` is a C POD struct.
+        let mut bsd: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+        // SAFETY: `bsd` has `bsd_size` writable bytes for `PROC_PIDTBSDINFO`.
+        let ret = unsafe {
+            libc::proc_pidinfo(
+                raw_pid,
+                libc::PROC_PIDTBSDINFO,
+                0,
+                (&raw mut bsd).cast::<c_void>(),
+                bsd_size,
+            )
+        };
+        if ret != bsd_size {
+            continue;
+        }
+        let pid = bsd.pbi_pid;
+        let ppid = bsd.pbi_ppid;
+        bsd_by_pid.insert(pid, (ppid, bsd_comm_string(&bsd)));
+        children_by_ppid.entry(ppid).or_default().push(pid);
+    }
+
+    // BFS strictly within the subtrees of `root_pids` so `KERN_PROCARGS2` only inspects
+    // relevant terminal/agent descendants.
+    let mut queue = std::collections::VecDeque::new();
+    let mut visited = HashSet::new();
+    for &rpid in root_pids {
+        if rpid > 0 && visited.insert(rpid) {
+            queue.push_back(rpid);
+        }
+    }
+    let mut entries = Vec::new();
+    while let Some(pid) = queue.pop_front() {
+        if entries.len() >= 256 {
+            break;
+        }
+        if let Some((ppid, comm)) = bsd_by_pid.get(&pid) {
+            let (program, args) = read_process_argv_sysctl(pid).unwrap_or_else(|| {
+                (comm.clone(), Vec::new())
+            });
+            if !program.is_empty() {
+                entries.push(PsProcEntry {
+                    pid,
+                    ppid: *ppid,
+                    program,
+                    args,
+                });
+            }
+        }
+        if let Some(kids) = children_by_ppid.get(&pid) {
+            for &kid in kids {
+                if visited.insert(kid) {
+                    queue.push_back(kid);
+                }
+            }
+        }
+    }
+    entries
+}
+
+/// Captures a descendant process snapshot via Darwin `proc_listallpids` + `PROC_PIDTBSDINFO`
+/// (zero `ps` forks on macOS) and probes Layer B local transcript telemetry for tracked PTYs.
 #[must_use]
 pub fn probe_sessions_agent_telemetry(targets: &[SessionPollTarget]) -> Vec<LiveDataUpdate> {
     if targets.is_empty() {
         return Vec::new();
     }
-    let has_pids = targets
+    let root_pids: Vec<u32> = targets
         .iter()
-        .any(|t| !t.explicit_telemetry_active && t.child_pid.is_some());
-    let ps_procs = if has_pids {
-        let (ok, stdout, _err) = run_readonly_cli("ps", &["-Ao", "pid=,ppid=,args="]);
-        if ok {
-            parse_ps_table(&stdout)
-        } else {
+        .filter(|t| !t.explicit_telemetry_active)
+        .filter_map(|t| t.child_pid)
+        .collect();
+    let ps_procs = if root_pids.is_empty() {
+        Vec::new()
+    } else {
+        #[cfg(target_os = "macos")]
+        {
+            sample_descendant_proc_table(&root_pids)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
             Vec::new()
         }
-    } else {
-        Vec::new()
     };
     let home = user_home_dir();
     let codex_home = std::env::var_os("CODEX_HOME")
@@ -5473,5 +5909,111 @@ mod daemon_health_tests {
         assert_eq!(tier_of("codex"), Some(3));
         assert_eq!(tier_of("kimi"), Some(3));
         assert_eq!(tier_of("grok"), Some(3));
+    }
+
+    #[test]
+    fn pe_cluster_cpu_activity_monitor_ram_zero_ps_and_full_fleet_sampling(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        // 1. 4 pegged E-cores + 8 idle P-cores -> overall 33%, P:0% E:100%.
+        let prev = [[50u32, 0, 50, 0]; 12];
+        let mut curr = prev;
+        for c in &mut curr[0..4] {
+            c[0] += 100;
+        }
+        for c in &mut curr[4..12] {
+            c[2] += 100;
+        }
+        let sample = compute_cpu_sample_with_topology(&curr, Some(&prev), 8, 4)
+            .ok_or("expected cluster CpuSample")?;
+        assert_eq!(sample.overall_pct, 33);
+        assert_eq!(sample.p_core_count, 8);
+        assert_eq!(sample.e_core_count, 4);
+        assert_eq!(sample.p_core_pct, Some(0));
+        assert_eq!(sample.e_core_pct, Some(100));
+        assert_eq!(
+            compute_cluster_pcts_from_per_core(&sample.per_core, 8, 4),
+            Some((0, 100))
+        );
+
+        // 2. Activity Monitor RAM formula: app = (internal - purgeable) * page,
+        //    used = app + wired + compressed.
+        let page = 16_384u64;
+        let total = 16 * 1024 * 1024 * 1024u64; // 16 GiB
+        let gi_pages = (1024 * 1024 * 1024 / page) as u32;
+        let mem = compute_activity_monitor_memory(
+            total,
+            5 * gi_pages, // internal = 5 GiB
+            gi_pages,     // purgeable = 1 GiB => app = 4 GiB
+            2 * gi_pages, // wired = 2 GiB
+            2 * gi_pages, // compressed = 2 GiB => used = 8 GiB = 50%
+            page,
+        )
+        .ok_or("expected MemorySample")?;
+        assert_eq!(mem.used_pct, 50);
+        assert!((mem.active_gb - 4.0).abs() < 0.05);
+        assert!((mem.wired_gb - 2.0).abs() < 0.05);
+        assert!((mem.cached_gb - 2.0).abs() < 0.05);
+        assert!((mem.total_gb - 16.0).abs() < 0.05);
+
+        // 3. `KERN_PROCARGS2` parser + live `proc_listallpids`/`PROC_PIDTBSDINFO` + zero `ps` forks.
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&3i32.to_ne_bytes());
+        raw.extend_from_slice(b"/usr/local/bin/claude\0\0\0claude\0--resume\0abc-123\0ENV=1\0");
+        let (prog, args) = parse_kern_procargs2(&raw).ok_or("expected parsed procargs2")?;
+        assert_eq!(prog, "claude");
+        assert_eq!(args, vec!["--resume".to_owned(), "abc-123".to_owned()]);
+        assert!(parse_kern_procargs2(&[]).is_none());
+        assert!(parse_kern_procargs2(&0i32.to_ne_bytes()).is_none());
+
+        #[cfg(target_os = "macos")]
+        {
+            let self_pid = std::process::id();
+            let procs = sample_descendant_proc_table(&[self_pid]);
+            assert!(
+                procs.iter().any(|p| p.pid == self_pid),
+                "proc_listallpids + PROC_PIDTBSDINFO must discover self pid without forking ps"
+            );
+        }
+
+        let live_src = include_str!("live_data.rs");
+        let forbidden_ps = concat!("run_readonly_cli(\"p", "s\"");
+        let forbidden_cmd_ps = concat!("Command::new(\"p", "s\"");
+        assert!(!live_src.contains(forbidden_ps), "live_data.rs must not fork ps");
+        assert!(!live_src.contains(forbidden_cmd_ps), "live_data.rs must not fork ps");
+
+        // 4. Fleet health includes `owo-mux` self (live PID sampled) and `owo-printd` (`print` & `printd`).
+        let my_pid = std::process::id();
+        let health = serde_json::json!({
+            "hub_pid": my_pid,
+            "services": [
+                { "service_id": "printd", "online": true, "owner": { "pid": my_pid, "pidversion": 1 } }
+            ]
+        });
+        let health_map = health.as_object().ok_or("health object")?;
+        let mut sampler = DaemonProcessSampler::default();
+        let (rows, _) = map_service_health_to_daemons_with_sampler(
+            health_map,
+            true,
+            Some(&mut sampler),
+            Instant::now(),
+        );
+        let mux_row = rows
+            .iter()
+            .find(|r| r.service_id == "mux" && r.name == "owo-mux")
+            .ok_or("missing owo-mux self row")?;
+        assert!(mux_row.online, "owo-mux self must be online");
+        let print_row = rows
+            .iter()
+            .find(|r| r.service_id == "print" && r.name == "owo-printd")
+            .ok_or("missing owo-printd row")?;
+        assert!(print_row.online, "printd alias must normalize to owo-printd");
+        #[cfg(target_os = "macos")]
+        {
+            assert!(mux_row.mem_mb > 0, "owo-mux self must sample live memory footprint");
+            assert!(print_row.mem_mb > 0, "owo-printd must sample live memory footprint");
+        }
+        assert_eq!(product_key_for_service("print"), "print");
+        assert_eq!(product_key_for_service("printd"), "print");
+        Ok(())
     }
 }

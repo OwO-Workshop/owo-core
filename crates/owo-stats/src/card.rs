@@ -65,6 +65,26 @@ pub fn format_pct_opt(pct: Option<f32>) -> String {
     }
 }
 
+/// Formats cluster-aware Apple Silicon CPU text (`P:X% E:Y%`) when both cluster percentages are
+/// available, or falls back to single percentage (`format_pct_opt`).
+#[must_use]
+pub fn format_cpu_cluster_text(
+    cpu_pct: f32,
+    p_cpu_pct: Option<f32>,
+    e_cpu_pct: Option<f32>,
+) -> String {
+    match (p_cpu_pct, e_cpu_pct) {
+        (Some(p), Some(e)) if p.is_finite() && e.is_finite() => {
+            format!(
+                "P:{:.0}% E:{:.0}%",
+                p.clamp(0.0, 100.0),
+                e.clamp(0.0, 100.0)
+            )
+        }
+        _ => format_pct_opt(Some(cpu_pct)),
+    }
+}
+
 fn bar_color(pct: Option<f32>) -> u16 {
     match pct {
         Some(v) if v >= 85.0 => COLOR_ALERT,
@@ -118,12 +138,14 @@ fn push_metric_tile(
         color_rgb565: COLOR_TEXT_DIM,
         scale: Some(1),
     });
+    let value_scale = if value_text.len() > 6 { 1 } else { 2 };
+    let value_y = if value_scale == 1 { y + 48 } else { y + 40 };
     cmds.push(DrawCmd::DrawText {
         x: x + 14,
-        y: y + 40,
+        y: value_y,
         text: value_text,
         color_rgb565: COLOR_TEXT_HI,
-        scale: Some(2),
+        scale: Some(value_scale),
     });
 
     let bar_w = width.saturating_sub(28);
@@ -187,13 +209,19 @@ pub fn build_boring_card_draw_cmds(snapshot: &StatsSnapshot) -> Vec<DrawCmd> {
     let col_x = [16i16, 211i16, 406i16];
     let row_y = [84i16, 228i16];
 
+    let cpu_value_text =
+        format_cpu_cluster_text(snapshot.cpu_pct, snapshot.p_cpu_pct, snapshot.e_cpu_pct);
+    let cpu_bar_pct = match (snapshot.p_cpu_pct, snapshot.e_cpu_pct) {
+        (Some(p), Some(e)) if p.is_finite() && e.is_finite() => p.max(e),
+        _ => snapshot.cpu_pct,
+    };
     push_metric_tile(
         &mut cmds,
         (col_x[0], row_y[0]),
         (tile_w, tile_h),
         "CPU%",
-        format_pct_opt(Some(snapshot.cpu_pct)),
-        Some(snapshot.cpu_pct),
+        cpu_value_text,
+        Some(cpu_bar_pct),
     );
     push_metric_tile(
         &mut cmds,

@@ -1,22 +1,33 @@
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
 use owo_ctl::{
-    resolve_socket_path, BackoffConfig, ProductDaemonRunner, SessionExit, UptimeClock,
+    resolve_socket_path, wake_raw_fd, BackoffConfig, ProductDaemonRunner, SessionExit, UptimeClock,
+    WakePipe,
 };
 use owo_hw_broker::{
-    run_headless_self_capture, run_owod_service_loop_with_stop, run_sim_attach_client_loop,
+    run_headless_self_capture, run_owod_service_loop_with_wake, run_sim_attach_client_loop,
     run_sim_window, HwBroker, HwBrokerConfig, HwError, SimWindowBridge, DEFAULT_PSRAM_BUDGET_BYTES,
     USB_SETTLE_DELAY_MS, USB_VID_OWO_PAD, USB_VID_OWO_TERMINAL,
 };
 
 static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
+static STOP_WAKE_FD: AtomicI32 = AtomicI32::new(-1);
 
 extern "C" fn handle_termination_signal(_sig: libc::c_int) {
     STOP_REQUESTED.store(true, Ordering::SeqCst);
+    wake_raw_fd(STOP_WAKE_FD.load(Ordering::Acquire));
+}
+
+struct SignalWakeGuard;
+
+impl Drop for SignalWakeGuard {
+    fn drop(&mut self) {
+        STOP_WAKE_FD.store(-1, Ordering::Release);
+    }
 }
 
 fn install_signal_handlers() {
@@ -253,8 +264,23 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    let wake_pipe = match WakePipe::new() {
+        Ok(p) => p,
+        Err(err) => {
+            eprintln!("owo-hw-broker wake pipe initialization error: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    STOP_WAKE_FD.store(wake_pipe.raw_write_fd(), Ordering::Release);
+    let _wake_guard = SignalWakeGuard;
+
     let broker_arc = Arc::new(Mutex::new(broker));
-    match run_owod_service_loop_with_stop(&socket_path, broker_arc, &STOP_REQUESTED) {
+    match run_owod_service_loop_with_wake(
+        &socket_path,
+        broker_arc,
+        &STOP_REQUESTED,
+        Some(wake_pipe.read_fd()),
+    ) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             eprintln!("owo-hw-broker error: {err}");
