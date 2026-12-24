@@ -1417,6 +1417,19 @@ fn ticket_479_open_session_kind_serde_and_registry_monograms() -> TestResult {
         serde_json::from_str::<SessionKind>("\"pi\"")?,
         SessionKind::agent("pi")
     );
+    assert_eq!(
+        serde_json::from_str::<SessionKind>("\"print:x1c\"")?,
+        SessionKind::Print
+    );
+    // Malformed / secret strings fall back cleanly to Shell so persisted workspaces never fail to load.
+    assert_eq!(
+        serde_json::from_str::<SessionKind>("\"../evil\\n\"")?,
+        SessionKind::Shell
+    );
+    assert_eq!(
+        serde_json::from_str::<SessionKind>("\"sk-ant-api03-abcdefghijklmnopqrstuvwxyz123456\"")?,
+        SessionKind::Shell
+    );
 
     // 2. Monograms via AgentRegistry fix `"opencode"` -> `"OPC"` (never `"OPE"`), plus kimi/grok/pi.
     let pi_manifest = AgentManifest {
@@ -1466,8 +1479,7 @@ fn ticket_479_open_session_kind_serde_and_registry_monograms() -> TestResult {
     assert_eq!(sh.monogram_with_registry(&registry), "SHE");
     assert_eq!(prt.monogram_with_registry(&registry), "PRT");
 
-    // 3. Boring scene renders exact `"OPC"` / `"KIM"` / `"GRO"` / `"PI"` monograms with identical
-    //    `62px` tile geometry across Boring and Fun modes.
+    // 3. Boring scene renders exact `"OPC"` / `"KIM"` / `"GRO"` / `"PI"` monograms.
     let mut rail = LeftRailState::live_local("shell", "mbp", "demo");
     rail.replace_sessions(
         Vec::new(),

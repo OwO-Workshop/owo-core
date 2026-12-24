@@ -1486,6 +1486,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
         if let Some(ref home) = self.owo_home {
             self.shell
                 .set_agent_registry(AgentRegistry::load_from_owo_home(home));
+            self.notify_host_wake();
         }
     }
 
@@ -3441,13 +3442,35 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                         }
                     }
                 }
-                let prev_canonical = self.session_canonical_profile(&session_id);
-                let next_canonical = canonical_profile_id(&agent_profile);
-                let _ = self
+                let prev_slug = self
                     .shell
-                    .set_session_agent_profile(&session_id, &agent_profile);
-                let profile_changed = prev_canonical.is_some_and(|prev| prev != next_canonical);
-                if next_canonical == "generic_shell" || profile_changed {
+                    .left_rail()
+                    .sessions()
+                    .iter()
+                    .find(|s| s.id == session_id)
+                    .map(|s| normalize_agent_slug(&s.agent_type));
+                let next_slug = normalize_agent_slug(&agent_profile);
+                // Do not let Layer B's built-in process poller downgrade a custom registered agent
+                // (e.g. `pi`) back to `"shell"`.
+                let would_downgrade_custom = next_slug == "shell"
+                    && prev_slug.as_deref().is_some_and(|prev| {
+                        prev != "shell"
+                            && prev != "print"
+                            && canonical_profile_id(prev) == "generic_shell"
+                    });
+                let effective_slug = if would_downgrade_custom {
+                    prev_slug.as_deref().unwrap_or("shell").to_owned()
+                } else {
+                    let _ = self
+                        .shell
+                        .set_session_agent_profile(&session_id, &agent_profile);
+                    next_slug.clone()
+                };
+                let next_canonical = canonical_profile_id(&effective_slug);
+                let profile_changed = prev_slug
+                    .as_deref()
+                    .is_some_and(|prev| prev != effective_slug);
+                if effective_slug == "shell" || profile_changed {
                     if let Some(act) = self.session_activity.get_mut(&session_id) {
                         act.layer_a_ctx_ms = None;
                     }
@@ -3831,21 +3854,10 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
     pub fn apply_auth_list(&mut self, auth_map: &Map<String, Value>) {
         self.authd_online = true;
         self.authd_providers = map_auth_list_to_providers(auth_map, current_unix_ms());
-        let mut discovered_providers: Vec<String> = Vec::new();
         if let Some(arr) = auth_map.get("enabled_providers").and_then(Value::as_array) {
-            discovered_providers.extend(arr.iter().filter_map(Value::as_str).map(str::to_owned));
-        }
-        if let Some(arr) = auth_map.get("profiles").and_then(Value::as_array) {
-            discovered_providers.extend(
-                arr.iter()
-                    .filter_map(|v| v.get("provider").and_then(Value::as_str))
-                    .map(str::to_owned),
-            );
-        }
-        if !discovered_providers.is_empty() {
             self.shell
                 .settings_mut()
-                .sync_available_auth_providers(discovered_providers);
+                .sync_available_auth_providers(arr.iter().filter_map(Value::as_str));
         }
         self.sync_live_auth_providers();
 
@@ -3944,11 +3956,10 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
 
     fn sync_live_auth_providers(&mut self) {
         let merged = merge_auth_providers(&self.cli_auth_providers, &self.authd_providers);
-        let ids: Vec<String> = merged.iter().map(|p| p.id.clone()).collect();
-        if !ids.is_empty() {
+        if !merged.is_empty() {
             self.shell
                 .settings_mut()
-                .sync_available_auth_providers(ids);
+                .sync_available_auth_providers(merged.iter().map(|p| p.id.as_str()));
         }
         self.shell
             .top_bar_mut()
@@ -5219,14 +5230,14 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
             let explicit_provider = obj
                 .get("provider")
                 .and_then(Value::as_str)
-                .map(canonical_profile_id)
-                .filter(|p| *p != "generic_shell");
+                .map(normalize_agent_slug)
+                .filter(|p| p != "shell" && p != "print");
             let active_provider = self
                 .shell
                 .left_rail()
                 .active_session()
-                .map(|s| canonical_profile_id(&s.agent_type))
-                .filter(|p| *p != "generic_shell");
+                .map(|s| normalize_agent_slug(&s.agent_type))
+                .filter(|p| p != "shell" && p != "print");
             if let Some(prov) = explicit_provider.or(active_provider) {
                 let pace_delta_pct = obj
                     .get("pace_delta_pct")
@@ -5234,7 +5245,7 @@ impl<T: MuxRenderTarget, C: Clock, B: AudioOutputBackend> MuxRuntime<T, C, B> {
                     .and_then(|v| i16::try_from(v.clamp(-100, 100)).ok());
                 let _ = self.shell.set_provider_quota(
                     ProviderQuotaReading {
-                        provider: prov.to_owned(),
+                        provider: prov,
                         five_h_pct: five_h,
                         seven_d_pct: seven_d,
                         pace_delta_pct,
@@ -12226,25 +12237,53 @@ fn run_owod_mux_connected_session<T: MuxRenderTarget, C: Clock, B: AudioOutputBa
                         flags.agent_sync_pending = false;
                         let parsed_agents: Result<Vec<AgentManifest>, String> = result
                             .get("agents")
+                            .and_then(Value::as_array)
                             .ok_or_else(|| "missing ptyd agent catalog".to_owned())
-                            .and_then(|v| {
-                                serde_json::from_value(v.clone()).map_err(|e| e.to_string())
+                            .map(|items| {
+                                items
+                                    .iter()
+                                    .filter_map(|item| {
+                                        serde_json::from_value::<AgentManifest>(item.clone()).ok()
+                                    })
+                                    .collect()
                             });
                         match parsed_agents {
                             Ok(manifests) => {
                                 let registry = AgentRegistry::from_manifests(manifests);
                                 if let Ok(mut guard) = runtime.lock() {
+                                    let current = guard.persisted_session_presets_state();
                                     let now = guard.now_ms();
                                     guard.shell_mut().set_agent_registry(registry);
-                                    if !agents_loaded {
+                                    if !agents_loaded
+                                        && config_sync.last_presets.as_ref() == Some(&current)
+                                        && guard.shell().default_session_preset().is_none()
+                                    {
                                         if let Some(default) = startup_cfg
                                             .as_ref()
                                             .and_then(|cfg| cfg.get("mux.default_session_preset"))
                                             .and_then(Value::as_str)
                                         {
-                                            guard
+                                            if guard
                                                 .shell_mut()
-                                                .set_default_session_preset(Some(default), now);
+                                                .set_default_session_preset(Some(default), now)
+                                            {
+                                                config_sync.on_remote_presets_applied(
+                                                    guard.persisted_session_presets_state(),
+                                                );
+                                                if let Some(last_settings) =
+                                                    config_sync.last_settings.as_mut()
+                                                {
+                                                    last_settings.insert(
+                                                        "mux.default_session_preset".to_owned(),
+                                                        Value::String(
+                                                            guard
+                                                                .shell()
+                                                                .effective_default_session_preset()
+                                                                .to_owned(),
+                                                        ),
+                                                    );
+                                                }
+                                            }
                                         }
                                     }
                                     guard.notify_host_wake();
@@ -12781,11 +12820,20 @@ fn run_owod_mux_connected_session<T: MuxRenderTarget, C: Clock, B: AudioOutputBa
                     }
                     PendingMuxReq::PtyAgentSync => {
                         flags.agent_sync_pending = false;
-                        agents_loaded = true;
+                        let permanent = matches!(
+                            error.code,
+                            ErrorCode::MethodNotFound | ErrorCode::InvalidParams
+                        );
+                        if permanent {
+                            agents_loaded = true;
+                        } else {
+                            flags.agent_sync_retry_after =
+                                Some(Instant::now() + Duration::from_secs(5));
+                        }
                         if let Ok(mut guard) = runtime.lock() {
                             guard.reload_agent_registry_from_owo_home();
                         }
-                        eprintln!("owo-mux agent sync: {}: {}", error.code, error.message);
+                        eprintln!("owo-mux agent sync error ({})", error.code);
                     }
                     _ => {}
                 }

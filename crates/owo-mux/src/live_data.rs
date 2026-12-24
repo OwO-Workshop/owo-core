@@ -2497,6 +2497,35 @@ pub fn map_service_health_to_daemons_with_sampler(
     (rows, speak_online)
 }
 
+/// Formats an unknown auth provider slug into a readable title-cased chip label,
+/// falling back to `"Auth"` when no alphanumeric segments exist.
+#[must_use]
+pub(crate) fn title_case_provider_id(id: &str) -> String {
+    let label = id
+        .trim()
+        .to_ascii_lowercase()
+        .split(['_', '-'])
+        .filter(|part| !part.is_empty())
+        .map(|part| {
+            let mut chars = part.chars();
+            match chars.next() {
+                Some(first) => {
+                    let mut word = first.to_uppercase().to_string();
+                    word.push_str(chars.as_str());
+                    word
+                }
+                None => String::new(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    if label.is_empty() {
+        "Auth".to_owned()
+    } else {
+        label
+    }
+}
+
 fn auth_provider_meta(id: &str) -> (String, &'static str, AuthSwitchTier) {
     let lower = id.trim().to_ascii_lowercase();
     let (label, desc): (String, &'static str) = match lower.as_str() {
@@ -2517,26 +2546,7 @@ fn auth_provider_meta(id: &str) -> (String, &'static str, AuthSwitchTier) {
         "codex" => ("Codex".to_owned(), "OpenAI Codex CLI token"),
         "kimi" => ("Kimi".to_owned(), "Kimi agent CLI token"),
         "grok" => ("Grok".to_owned(), "Grok agent CLI token"),
-        other if !other.is_empty() => (
-            other
-                .split(['_', '-'])
-                .filter(|part| !part.is_empty())
-                .map(|part| {
-                    let mut chars = part.chars();
-                    match chars.next() {
-                        Some(first) => {
-                            let mut word = first.to_uppercase().to_string();
-                            word.push_str(chars.as_str());
-                            word
-                        }
-                        None => String::new(),
-                    }
-                })
-                .collect::<Vec<_>>()
-                .join(" "),
-            "Fleet auth provider",
-        ),
-        _ => ("Auth".to_owned(), "Fleet auth provider"),
+        other => (title_case_provider_id(other), "Fleet auth provider"),
     };
     (label, desc, AuthSwitchTier::default_for_provider(id))
 }
@@ -3024,7 +3034,25 @@ fn probe_sessions_agent_telemetry_with_probes(
                 args,
                 profile.capabilities().supports_ctx,
             ),
-            None => (None, "generic_shell".to_owned(), Vec::new(), false),
+            None => {
+                // Preserve open custom agent slugs (e.g. `pi`) reported by `ptyd` when no built-in
+                // adapter matches, instead of downgrading them to `"generic_shell"`.
+                let preserved = target
+                    .agent_profile
+                    .as_deref()
+                    .map(owo_ctl::agent_profile::normalize_agent_slug)
+                    .filter(|s| {
+                        s != "shell"
+                            && s != "print"
+                            && canonical_profile_id(s) == "generic_shell"
+                    });
+                (
+                    None,
+                    preserved.unwrap_or_else(|| "generic_shell".to_owned()),
+                    Vec::new(),
+                    false,
+                )
+            }
         };
 
         let has_layer_b_probe =
@@ -3206,10 +3234,14 @@ pub fn map_auth_list_to_providers(
         let Some(prov) = obj.get("provider").and_then(Value::as_str) else {
             continue;
         };
-        grouped
-            .entry(prov.to_ascii_lowercase())
-            .or_default()
-            .push(obj);
+        let prov_lower = prov.trim().to_ascii_lowercase();
+        if prov_lower == "shell"
+            || !owo_ctl::session_presets::is_valid_agent_kind(&prov_lower)
+            || owo_ctl::contains_raw_secret(&prov_lower)
+        {
+            continue;
+        }
+        grouped.entry(prov_lower).or_default().push(obj);
     }
 
     let mut out = Vec::with_capacity(grouped.len());

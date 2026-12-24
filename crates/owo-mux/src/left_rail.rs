@@ -2,8 +2,10 @@
 //! inline session/folder rename, `Cmd+Shift+N` new folder, safe-ungroup folder delete,
 //! and consolidated `4x2` keybar with twin `3x2` pixel pips (`OwO-Workshop/owo-core-v2#10`).
 
+use std::sync::OnceLock;
+
 use owo_ctl::agent_registry::AgentRegistry;
-use owo_ctl::LayoutRect;
+use owo_ctl::{contains_raw_secret, LayoutRect};
 use serde::{Deserialize, Serialize};
 
 use crate::anim::{derive_anim_seed, OrganicAnim, SeededAnimation};
@@ -173,8 +175,13 @@ pub struct BuddyAmbientProjection {
     pub fallback_reason: Option<String>,
 }
 
+fn builtin_agent_registry() -> &'static AgentRegistry {
+    static BUILTIN: OnceLock<AgentRegistry> = OnceLock::new();
+    BUILTIN.get_or_init(AgentRegistry::with_builtins)
+}
+
 /// Open session workload kind mapped to Boring monograms via [`AgentRegistry`]
-/// (`SHE`/`CLA`/`COD`/`AGY`/`GEM`/`OPC`/`AID`/`KIM`/`GRO`/`PI`/`PRT`, plus any future agent slug).
+/// (`SHE`/`CLA`/`COD`/`AGY`/`GEM`/`OPC`/`AID`/`KIM`/`GRO`/`PRT`, plus custom manifests like `pi`).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum SessionKind {
     #[default]
@@ -203,10 +210,10 @@ impl<'de> Deserialize<'de> for SessionKind {
 }
 
 impl SessionKind {
-    /// Convenience constructor for [`Self::Agent`].
+    /// Convenience constructor normalizing `slug` through [`Self::from_agent_type`].
     #[must_use]
-    pub fn agent(slug: impl Into<String>) -> Self {
-        Self::Agent(slug.into())
+    pub fn agent(slug: impl AsRef<str>) -> Self {
+        Self::from_agent_type(slug.as_ref())
     }
 
     /// Canonical flat wire slug (`"shell"`, `"print"`, or the open agent slug).
@@ -226,30 +233,14 @@ impl SessionKind {
     }
 
     /// Parses a persisted flat-string wire slug (`"open_code"` -> `Agent("opencode")`,
-    /// unknown future slugs -> `Agent(slug)` so `PersistedMuxWorkspace` never fails to load).
+    /// valid unknown future slugs -> `Agent(slug)`, invalid/secret strings -> `Shell` so
+    /// `PersistedMuxWorkspace` never fails to load).
     #[must_use]
     pub fn from_wire_slug(raw: &str) -> Self {
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            return Self::Shell;
-        }
-        let lower = trimmed.to_ascii_lowercase();
-        match lower.as_str() {
-            "shell" | "generic_shell" => Self::Shell,
-            "print" | "prt" => Self::Print,
-            "open_code" | "opencode" => Self::Agent("opencode".to_owned()),
-            _ => {
-                let canon = owo_ctl::agent_profile::canonical_profile_id(&lower);
-                if canon != "generic_shell" {
-                    Self::Agent(canon.to_owned())
-                } else {
-                    Self::Agent(lower)
-                }
-            }
-        }
+        Self::from_agent_type(raw)
     }
 
-    /// Resolves the Boring monogram through `registry` (`SHE`, `PRT`, `OPC`, `KIM`, `GRO`, `PI`, …).
+    /// Resolves the Boring monogram through `registry` (`SHE`, `PRT`, `OPC`, `KIM`, `GRO`, …).
     #[must_use]
     pub fn monogram_with_registry(&self, registry: &AgentRegistry) -> String {
         match self {
@@ -259,10 +250,10 @@ impl SessionKind {
         }
     }
 
-    /// Resolves the Boring monogram using the built-in [`AgentRegistry`] seed.
+    /// Resolves the Boring monogram using the cached built-in [`AgentRegistry`] seed.
     #[must_use]
     pub fn monogram(&self) -> String {
-        self.monogram_with_registry(&AgentRegistry::with_builtins())
+        self.monogram_with_registry(builtin_agent_registry())
     }
 
     /// Infers [`SessionKind`] from an open or canonical agent type slug.
@@ -275,14 +266,15 @@ impl SessionKind {
         if lower == "print" || lower == "prt" || lower.starts_with("print:") {
             return Self::Print;
         }
-        let canon = owo_ctl::agent_profile::canonical_profile_id(&lower);
-        if canon != "generic_shell" {
-            return Self::Agent(canon.to_owned());
+        if contains_raw_secret(&lower) {
+            return Self::Shell;
         }
-        if owo_ctl::session_presets::is_valid_agent_kind(&lower) {
-            return Self::Agent(lower);
+        let normalized = owo_ctl::agent_profile::normalize_agent_slug(&lower);
+        if normalized == "shell" {
+            Self::Shell
+        } else {
+            Self::Agent(normalized)
         }
-        Self::Shell
     }
 }
 
@@ -820,10 +812,10 @@ impl SessionItem {
         }
     }
 
-    /// Crisp Boring monogram replacing Fun sprites inside the `38x38` tile slot using built-in seeds.
+    /// Crisp Boring monogram replacing Fun sprites inside the `38x38` tile slot using cached built-ins.
     #[must_use]
     pub fn monogram(&self) -> String {
-        self.monogram_with_registry(&AgentRegistry::with_builtins())
+        self.monogram_with_registry(builtin_agent_registry())
     }
 }
 

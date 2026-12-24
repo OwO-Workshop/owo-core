@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use owo_ctl::agent_profile::{normalize_agent_slug, ProviderQuotaReading};
-use owo_ctl::agent_registry::{builtin_agent_manifests, AgentManifest, AgentRegistry};
+use owo_ctl::agent_registry::{AgentManifest, AgentRegistry};
 use owo_ctl::{
     CaptureRequest, CaptureResult, Clock, CtlError, InjectBatchParams, InjectEvent, LayoutRect,
 };
@@ -984,6 +984,46 @@ enum PresetDraftField {
     Setup,
 }
 
+fn infer_agent_kind(registry: &AgentRegistry, command: &str, args: &[String]) -> String {
+    if let Some(matched) = registry.match_process(command, args, None) {
+        return matched.id.clone();
+    }
+    let cmd_stem = Path::new(command)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(command)
+        .to_ascii_lowercase();
+    if let Some(found) = registry.get(&cmd_stem) {
+        return found.id.clone();
+    }
+    "shell".to_owned()
+}
+
+fn slugify_preset_id_avoiding_agents(
+    name: &str,
+    existing: &[CustomSessionPreset],
+    registry: &AgentRegistry,
+) -> String {
+    let base = slugify_preset_id(name, existing);
+    let collides_with_agent = |candidate: &str| {
+        !is_builtin_preset_id(candidate) && registry.list().iter().any(|m| m.id == candidate)
+    };
+    if !collides_with_agent(&base) {
+        return base;
+    }
+    let mut n = 2usize;
+    loop {
+        let candidate = format!("{base}-{n}");
+        if !existing.iter().any(|p| p.id == candidate)
+            && !is_builtin_preset_id(&candidate)
+            && !collides_with_agent(&candidate)
+        {
+            return candidate;
+        }
+        n += 1;
+    }
+}
+
 #[derive(Debug, Clone)]
 struct PresetCreatorDraft {
     original: Option<CustomSessionPreset>,
@@ -1143,21 +1183,15 @@ impl PresetCreatorDraft {
             ));
         }
         let (command, args) = split_command_args(self.command_line.text())?;
-        let cmd_stem = Path::new(&command)
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or(&command)
-            .to_ascii_lowercase();
-        let agent_kind =
-            if let Some(original) = self.original.as_ref().filter(|p| p.command == command) {
-                original.agent_kind.clone()
-            } else if let Some(matched) = agent_registry.match_process(&command, &args, None) {
-                matched.id.clone()
-            } else if let Some(found) = agent_registry.get(&cmd_stem) {
-                found.id.clone()
-            } else {
-                "shell".to_owned()
-            };
+        let agent_kind = if let Some(original) = self
+            .original
+            .as_ref()
+            .filter(|p| p.command == command && p.args == args)
+        {
+            original.agent_kind.clone()
+        } else {
+            infer_agent_kind(agent_registry, &command, &args)
+        };
         let workspace_mode = match self.ws_mode_idx {
             1 => {
                 let raw_prefix = self.ws_prefix.text().trim();
@@ -1199,7 +1233,7 @@ impl PresetCreatorDraft {
             }
             original.id.clone()
         } else {
-            slugify_preset_id(&name, existing)
+            slugify_preset_id_avoiding_agents(&name, existing, agent_registry)
         };
         let preset = CustomSessionPreset {
             id,
@@ -3050,7 +3084,7 @@ impl BoringShell {
             base + extra + if creator.error.is_some() { 20.0 } else { 0.0 }
         } else if self.live_workspace {
             let custom_rows = self.custom_session_presets.len().div_ceil(3);
-            let custom_agent_rows = self.custom_picker_agents().len().div_ceil(3);
+            let custom_agent_rows = self.custom_picker_agents().count().div_ceil(3);
             let local_agent_rows = LIVE_SESSION_TEMPLATES.len().div_ceil(3);
             let host_rows = self.live_remote_hosts.len().div_ceil(3);
             let print_rows = self.live_print_picker_entries().len().div_ceil(3);
@@ -4008,19 +4042,12 @@ impl BoringShell {
             (None, None) => ("zsh".to_owned(), args),
         };
 
-        let cmd_stem = Path::new(&cmd)
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or(&cmd)
-            .to_ascii_lowercase();
         let (tile_id, agent_kind, workspace_mode, tile_setup, tile_icon, tile_auth_providers) =
             if let Some(prev) = existing {
-                let next_agent = if prev.command == cmd {
+                let next_agent = if prev.command == cmd && prev.args == cmd_args {
                     prev.agent_kind
-                } else if is_builtin_preset_id(&cmd_stem) {
-                    cmd_stem
                 } else {
-                    "shell".to_owned()
+                    infer_agent_kind(&self.agent_registry, &cmd, &cmd_args)
                 };
                 let next_setup = if setup_commands.is_empty() {
                     prev.setup_commands
@@ -4041,13 +4068,14 @@ impl BoringShell {
                     .as_deref()
                     .map(|s| s.trim().to_ascii_lowercase())
                     .filter(|s| owo_ctl::session_presets::is_valid_custom_preset_id(s));
-                let tile_id = explicit_id
-                    .unwrap_or_else(|| slugify_preset_id(&clean_name, &self.custom_session_presets));
-                let agent_kind = if is_builtin_preset_id(&cmd_stem) {
-                    cmd_stem
-                } else {
-                    "shell".to_owned()
-                };
+                let tile_id = explicit_id.unwrap_or_else(|| {
+                    slugify_preset_id_avoiding_agents(
+                        &clean_name,
+                        &self.custom_session_presets,
+                        &self.agent_registry,
+                    )
+                });
+                let agent_kind = infer_agent_kind(&self.agent_registry, &cmd, &cmd_args);
                 (
                     tile_id,
                     agent_kind,
@@ -5017,7 +5045,7 @@ impl BoringShell {
     }
 
     /// Updates a session's detected open/canonical agent profile (`agy`/`claude`/`codex`/`gemini`/
-    /// `opencode`/`aider`/`kimi`/`grok`/`pi`/`shell`) and projects matching per-provider quota if active.
+    /// `opencode`/`aider`/`kimi`/`grok`/`shell`, plus custom manifests) and projects matching quota.
     pub fn set_session_agent_profile(&mut self, session_id: &str, profile_id: &str) -> bool {
         let prev_slug = self
             .left_rail
@@ -5030,6 +5058,7 @@ impl BoringShell {
             .set_session_agent_profile(session_id, profile_id);
         let next_slug = normalize_agent_slug(profile_id);
         if next_slug == "shell"
+            || next_slug == "print"
             || prev_slug.as_deref().is_some_and(|prev| prev != next_slug)
         {
             let _ = self.clear_session_ctx_pct(session_id);
@@ -5040,7 +5069,7 @@ impl BoringShell {
         changed
     }
 
-    /// Updates the per-provider quota cache (e.g. `agy`, `claude`, `codex`, `pi`).
+    /// Updates the per-provider quota cache (e.g. `agy`, `claude`, `codex`, or custom agents).
     ///
     /// When `authoritative` is `true` (sourced from `auth:quota` `StateTable`), it overrides CLI
     /// fallback readings for that provider until updated again; non-authoritative CLI fallbacks
@@ -5051,7 +5080,7 @@ impl BoringShell {
         authoritative: bool,
     ) -> bool {
         let slug = normalize_agent_slug(&quota.provider);
-        if slug == "shell" {
+        if slug == "shell" || slug == "print" {
             return false;
         }
         quota.provider = slug.clone();
@@ -5076,8 +5105,8 @@ impl BoringShell {
     }
 
     /// Projects ONLY the active session's canonical provider telemetry (`CTX`, `5H`, `7D`, `PACE`,
-    /// reset labels) onto the bottom bar and `⌘M` System Monitor. Plain shells strictly clear all
-    /// four agent cells to `None` so one provider's quota NEVER leaks onto another session.
+    /// reset labels) onto the bottom bar and `⌘M` System Monitor. Plain shells and print tiles
+    /// strictly clear all four agent cells to `None`.
     pub fn sync_active_agent_telemetry(&mut self) {
         if !self.live_workspace && self.provider_quotas.is_empty() {
             return;
@@ -5086,7 +5115,8 @@ impl BoringShell {
             return;
         };
         let slug = normalize_agent_slug(&active.agent_type);
-        let is_plain_shell = slug == "shell";
+        let is_plain_shell =
+            slug == "shell" || slug == "print" || active.kind == SessionKind::Print;
 
         let mut tele = *self.terminal.telemetry();
         if is_plain_shell {
@@ -5415,17 +5445,13 @@ impl BoringShell {
             && self.session_picker_agent_id != "shell"
             && !self
                 .custom_picker_agents()
-                .iter()
                 .any(|m| m.id == self.session_picker_agent_id)
         {
             self.session_picker_agent_id = "shell".to_owned();
         }
         if let Some(ref def_id) = self.default_session_preset {
             let valid_custom = self.custom_session_presets.iter().any(|p| &p.id == def_id);
-            let valid_agent = self
-                .custom_picker_agents()
-                .iter()
-                .any(|m| &m.id == def_id);
+            let valid_agent = self.custom_picker_agents().any(|m| &m.id == def_id);
             if !valid_custom && !valid_agent {
                 self.default_session_preset = None;
                 let now_ms = self.last_shell_now_ms;
@@ -5440,21 +5466,20 @@ impl BoringShell {
         &self.session_picker_agent_id
     }
 
-    fn custom_picker_agents(&self) -> Vec<&AgentManifest> {
-        let builtins = builtin_agent_manifests();
-        self.agent_registry
-            .picker_agents()
-            .into_iter()
-            .filter(|m| !builtins.iter().any(|b| b.id == m.id))
-            .collect()
+    fn custom_picker_agents(&self) -> impl Iterator<Item = &AgentManifest> + '_ {
+        self.agent_registry.list().iter().filter(|m| {
+            m.show_in_picker
+                && !is_builtin_preset_id(&m.id)
+                && m.command.as_deref().is_some_and(|c| !c.trim().is_empty())
+        })
     }
 
     fn live_picker_slot_ids(&self) -> Vec<String> {
-        let custom_agents = self.custom_picker_agents();
+        let custom_agent_count = self.custom_picker_agents().count();
         let print_entries = self.live_print_picker_entries();
         let mut ids = Vec::with_capacity(
             self.custom_session_presets.len()
-                + custom_agents.len()
+                + custom_agent_count
                 + LIVE_SESSION_TEMPLATES.len()
                 + self.live_remote_hosts.len()
                 + print_entries.len()
@@ -5463,7 +5488,7 @@ impl BoringShell {
         for preset in &self.custom_session_presets {
             ids.push(format!("custom-{}", preset.id));
         }
-        for agent in &custom_agents {
+        for agent in self.custom_picker_agents() {
             ids.push(format!("agent-{}", agent.id));
         }
         for tpl in &LIVE_SESSION_TEMPLATES {
@@ -5545,7 +5570,7 @@ impl BoringShell {
             Some(id) if self.custom_session_presets.iter().any(|p| p.id == id) => {
                 Some(id.to_owned())
             }
-            Some(id) if self.custom_picker_agents().iter().any(|m| m.id == id) => {
+            Some(id) if self.custom_picker_agents().any(|m| m.id == id) => {
                 Some(id.to_owned())
             }
             Some(id) if is_builtin_preset_id(id) => None,
@@ -5572,10 +5597,7 @@ impl BoringShell {
         self.custom_session_presets = valid;
         if let Some(ref def_id) = self.default_session_preset {
             let valid_custom = self.custom_session_presets.iter().any(|p| &p.id == def_id);
-            let valid_agent = self
-                .custom_picker_agents()
-                .iter()
-                .any(|m| &m.id == def_id);
+            let valid_agent = self.custom_picker_agents().any(|m| &m.id == def_id);
             if !valid_custom && !valid_agent {
                 self.default_session_preset = None;
                 let _ = self.settings.set_default_session_preset("shell", now_ms);
@@ -10127,7 +10149,7 @@ impl BoringShell {
         let max_modal_y = my + modal_h - 8.0;
 
         if self.live_workspace {
-            let custom_agents = self.custom_picker_agents();
+            let custom_agents: Vec<&AgentManifest> = self.custom_picker_agents().collect();
             let print_entries = self.live_print_picker_entries();
             let total_live_slots = self.custom_session_presets.len()
                 + custom_agents.len()
@@ -10407,7 +10429,7 @@ impl BoringShell {
                         );
                         let show_shortcut = is_def && card_w >= 144.0;
                         let star_width = if show_shortcut { 34.0 } else { 18.0 };
-                        let star_id = format!("session_picker_agent_default_{}", agent.id);
+                        let star_id = format!("session_picker_default_agent_{}", agent.id);
                         let star_q = SceneQuad::new(
                             &star_id,
                             "modal_action",
@@ -12083,13 +12105,14 @@ impl BoringShell {
             h.bytes(p.name.as_bytes());
             h.bytes(p.effective_icon().as_bytes());
         }
-        let custom_agents = self.custom_picker_agents();
-        h.u64(custom_agents.len() as u64);
-        for a in &custom_agents {
+        let mut custom_agent_count = 0u64;
+        for a in self.custom_picker_agents() {
+            custom_agent_count += 1;
             h.bytes(a.id.as_bytes());
             h.bytes(a.effective_short_label().as_bytes());
-            h.bytes(a.effective_monogram().as_bytes());
+            h.bytes(a.monogram.as_deref().unwrap_or("").as_bytes());
         }
+        h.u64(custom_agent_count);
         h.u64(self.settings.available_auth_providers().len() as u64);
         h.u64(self.live_remote_hosts.len() as u64);
         for host in &self.live_remote_hosts {
@@ -13863,9 +13886,11 @@ impl BoringShell {
         id
     }
 
-    fn spawn_custom_session_preset(
+    fn spawn_preset_or_agent_session(
         &mut self,
-        preset: &CustomSessionPreset,
+        preset_id: &str,
+        default_title: &str,
+        raw_agent_slug: &str,
         custom_name: Option<&str>,
         folder: Option<&str>,
         now_ms: u64,
@@ -13876,15 +13901,15 @@ impl BoringShell {
         let dir = self.active_session_cwd().to_path_buf();
         let ws = workspace_name_from_cwd(&dir);
         let host = self.local_hostname.clone();
-        let agent_slug = if is_valid_agent_kind(&preset.agent_kind) {
-            preset.agent_kind.as_str()
+        let agent_slug = if is_valid_agent_kind(raw_agent_slug) {
+            raw_agent_slug
         } else {
             "shell"
         };
         let title = custom_name
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .unwrap_or(preset.name.as_str())
+            .unwrap_or(default_title)
             .to_owned();
         let id = self
             .left_rail
@@ -13910,7 +13935,7 @@ impl BoringShell {
         self.sync_terminal_session_inner(false);
         self.pending_pty_actions
             .push(PtyShellAction::CreateSession {
-                preset_id: Some(preset.id.clone()),
+                preset_id: Some(preset_id.to_owned()),
                 session_id: id.clone(),
                 title: title.clone(),
                 folder_id: assigned_folder_id,
@@ -13928,6 +13953,23 @@ impl BoringShell {
         id
     }
 
+    fn spawn_custom_session_preset(
+        &mut self,
+        preset: &CustomSessionPreset,
+        custom_name: Option<&str>,
+        folder: Option<&str>,
+        now_ms: u64,
+    ) -> String {
+        self.spawn_preset_or_agent_session(
+            &preset.id,
+            &preset.name,
+            &preset.agent_kind,
+            custom_name,
+            folder,
+            now_ms,
+        )
+    }
+
     fn spawn_registered_agent_session(
         &mut self,
         manifest: &AgentManifest,
@@ -13935,56 +13977,14 @@ impl BoringShell {
         folder: Option<&str>,
         now_ms: u64,
     ) -> String {
-        self.last_shell_now_ms = self.last_shell_now_ms.max(now_ms);
-        let dir = self.active_session_cwd().to_path_buf();
-        let ws = workspace_name_from_cwd(&dir);
-        let host = self.local_hostname.clone();
-        let agent_slug = manifest.id.as_str();
-        let title = custom_name
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| manifest.effective_short_label())
-            .to_owned();
-        let id = self
-            .left_rail
-            .create_live_shell_session(folder, &title, &host, &ws);
-        if agent_slug != "shell" {
-            let folders = self.left_rail.folders().to_vec();
-            let mut sessions = self.left_rail.sessions().to_vec();
-            if let Some(item) = sessions.iter_mut().find(|s| s.id == id) {
-                item.agent_type = agent_slug.to_owned();
-                item.kind = SessionKind::from_agent_type(agent_slug);
-            }
-            self.left_rail
-                .replace_sessions(folders, sessions, Some(&id));
-        }
-        let assigned_folder_id = self
-            .left_rail
-            .sessions()
-            .iter()
-            .find(|s| s.id == id)
-            .and_then(|s| s.folder_id().map(ToOwned::to_owned));
-        let cwd_str = dir.to_string_lossy().into_owned();
-        self.session_cwds.insert(id.clone(), dir);
-        self.sync_terminal_session_inner(false);
-        self.pending_pty_actions
-            .push(PtyShellAction::CreateSession {
-                preset_id: Some(manifest.id.clone()),
-                session_id: id.clone(),
-                title: title.clone(),
-                folder_id: assigned_folder_id,
-                cols: self.terminal.screen().cols(),
-                rows: self.terminal.screen().rows(),
-                cwd: Some(cwd_str),
-                host_id: None,
-                transport: None,
-                ssh_target: None,
-                agent: Some(agent_slug.to_owned()),
-                program: None,
-                args: Vec::new(),
-            });
-        self.queue_mux_buddy_event("mux.session_created", &title, Some(&id), None, now_ms);
-        id
+        self.spawn_preset_or_agent_session(
+            &manifest.id,
+            manifest.effective_short_label(),
+            &manifest.id,
+            custom_name,
+            folder,
+            now_ms,
+        )
     }
 
     fn spawn_quick_session(&mut self, now_ms: u64) -> String {
@@ -14003,12 +14003,11 @@ impl BoringShell {
                 {
                     return self.spawn_custom_session_preset(&preset, None, folder, now_ms);
                 }
-                if let Some(manifest) = self
+                let maybe_manifest = self
                     .custom_picker_agents()
-                    .into_iter()
                     .find(|m| m.id == default_id)
-                    .cloned()
-                {
+                    .cloned();
+                if let Some(manifest) = maybe_manifest {
                     return self.spawn_registered_agent_session(&manifest, None, folder, now_ms);
                 }
             }
@@ -14074,6 +14073,7 @@ impl BoringShell {
                 .find(|p| p.id == custom_id)
                 .cloned()
             {
+                self.session_picker_agent_id = preset.agent_kind.clone();
                 let id = self.spawn_custom_session_preset(
                     &preset,
                     custom_name.as_deref(),
@@ -14085,12 +14085,11 @@ impl BoringShell {
             return format!("session_picker:unknown:{template_id}");
         }
         if let Some(agent_id) = template_id.strip_prefix("agent-") {
-            if let Some(manifest) = self
+            let maybe_manifest = self
                 .custom_picker_agents()
-                .into_iter()
                 .find(|m| m.id == agent_id)
-                .cloned()
-            {
+                .cloned();
+            if let Some(manifest) = maybe_manifest {
                 self.session_picker_agent_id = manifest.id.clone();
                 let id = self.spawn_registered_agent_session(
                     &manifest,
@@ -14159,6 +14158,7 @@ impl BoringShell {
                 "live-home" => user_home_dir().unwrap_or_else(|| self.workspace_root_cwd.clone()),
                 _ => return format!("session_picker:unknown:{template_id}"),
             };
+            self.session_picker_agent_id = "shell".to_owned();
             let id = self.spawn_live_local_session(dir, "shell", custom_name.as_deref());
             return format!("session_picker:spawn:{id}");
         }
@@ -17191,10 +17191,12 @@ impl BoringShell {
         if let Some(preset_id) = other.strip_prefix("session_picker_custom_") {
             return self.open_core_v2_session(&format!("custom-{preset_id}"), now_ms);
         }
-        if let Some(agent_id) = other.strip_prefix("session_picker_agent_default_") {
-            if self.set_default_session_preset(Some(agent_id), now_ms) {
-                return format!("click:session_picker_agent_default:{agent_id}");
-            }
+        if let Some(agent_id) = other.strip_prefix("session_picker_default_agent_") {
+            return if self.set_default_session_preset(Some(agent_id), now_ms) {
+                format!("click:session_picker_default_agent:{agent_id}")
+            } else {
+                "click:session_picker_default_agent:noop".to_owned()
+            };
         }
         if let Some(agent_id) = other.strip_prefix("session_picker_agent_") {
             return self.open_core_v2_session(&format!("agent-{agent_id}"), now_ms);

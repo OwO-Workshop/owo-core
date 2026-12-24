@@ -8872,8 +8872,14 @@ fn ticket_479_live_mux_runtime_syncs_pi_from_owo_home_preserves_legacy_workspace
 
     // 2. Dropping `$OWO_HOME/agents/pi.json` loads immediately on `MuxRuntime::with_owo_home`,
     //    and headless `mux.capture` preserves 26px Top-Bar pills + Boring/Fun layout invariance.
-    let tmp = make_temp_dir("ticket-479-owo-home-capture")?;
-    let agents_dir = tmp.join("agents");
+    struct TempDirGuard(PathBuf);
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    let tmp = TempDirGuard(make_temp_dir("ticket-479-owo-home-capture")?);
+    let agents_dir = tmp.0.join("agents");
     fs::create_dir_all(&agents_dir)?;
     fs::write(
         agents_dir.join("pi.json"),
@@ -8895,9 +8901,9 @@ fn ticket_479_live_mux_runtime_syncs_pi_from_owo_home_preserves_legacy_workspace
         MetalOffscreenTarget::new()?,
         MockAudioBackend::new(),
         true,
-        Some(tmp.clone()),
+        Some(tmp.0.clone()),
     )?
-    .with_owo_home(tmp.clone());
+    .with_owo_home(tmp.0.clone());
 
     assert!(rt.shell().agent_registry().get("pi").is_some());
     assert!(rt.shell_mut().set_default_session_preset(Some("pi"), 1_010));
@@ -8913,7 +8919,7 @@ fn ticket_479_live_mux_runtime_syncs_pi_from_owo_home_preserves_legacy_workspace
                     "session": {
                         "session_id": "s-pi",
                         "title": "Pi Live",
-                        "cwd": tmp.to_string_lossy(),
+                        "cwd": tmp.0.to_string_lossy(),
                         "host_id": "local"
                     }
                 },
@@ -8923,7 +8929,16 @@ fn ticket_479_live_mux_runtime_syncs_pi_from_owo_home_preserves_legacy_workspace
                     "session": {
                         "session_id": "s-opc",
                         "title": "OpenCode Live",
-                        "cwd": tmp.to_string_lossy(),
+                        "cwd": tmp.0.to_string_lossy(),
+                        "host_id": "local"
+                    }
+                },
+                {
+                    "live": true,
+                    "session": {
+                        "session_id": "s-future",
+                        "title": "Future Live",
+                        "cwd": tmp.0.to_string_lossy(),
                         "host_id": "local"
                     }
                 }
@@ -8944,12 +8959,40 @@ fn ticket_479_live_mux_runtime_syncs_pi_from_owo_home_preserves_legacy_workspace
         pi_row.monogram_with_registry(rt.shell().agent_registry()),
         "PI"
     );
+    let future_row = rt
+        .shell()
+        .left_rail()
+        .sessions()
+        .iter()
+        .find(|s| s.id == "s-future")
+        .ok_or("missing s-future")?;
+    assert_eq!(future_row.kind, SessionKind::agent("future_coder"));
+
+    // Layer B poller emitting `"generic_shell"` must NOT downgrade custom registered agent `pi`.
+    rt.apply_live_data_update(owo_mux::live_data::LiveDataUpdate::SessionAgentTelemetry {
+        session_id: "s-pi".to_owned(),
+        agent_profile: "generic_shell".to_owned(),
+        ctx_pct: None,
+        model: None,
+        quota: None,
+        live_cwd: None,
+    });
+    assert_eq!(
+        rt.shell()
+            .left_rail()
+            .sessions()
+            .iter()
+            .find(|s| s.id == "s-pi")
+            .map(|s| &s.kind),
+        Some(&SessionKind::agent("pi")),
+        "Layer B poller must never downgrade open custom agent pi back to Shell"
+    );
 
     rt.shell_mut().set_buddy_installed(true);
     rt.shell_mut().set_display_mode(owo_mux::DisplayMode::Fun);
     let fun_cap = rt.capture(&owo_ctl::CaptureRequest {
         surface: Some("mux".into()),
-        out_path: Some(tmp.join("fun-479.png").to_string_lossy().into_owned()),
+        out_path: Some(tmp.0.join("fun-479.png").to_string_lossy().into_owned()),
         width: Some(DEFAULT_CAPTURE_WIDTH),
         height: Some(DEFAULT_CAPTURE_HEIGHT),
         scale: Some(1.0),
@@ -8961,7 +9004,7 @@ fn ticket_479_live_mux_runtime_syncs_pi_from_owo_home_preserves_legacy_workspace
         .set_display_mode(owo_mux::DisplayMode::Boring);
     let boring_cap = rt.capture(&owo_ctl::CaptureRequest {
         surface: Some("mux".into()),
-        out_path: Some(tmp.join("boring-479.png").to_string_lossy().into_owned()),
+        out_path: Some(tmp.0.join("boring-479.png").to_string_lossy().into_owned()),
         width: Some(DEFAULT_CAPTURE_WIDTH),
         height: Some(DEFAULT_CAPTURE_HEIGHT),
         scale: Some(1.0),
@@ -8983,19 +9026,22 @@ fn ticket_479_live_mux_runtime_syncs_pi_from_owo_home_preserves_legacy_workspace
         .texts
         .iter()
         .any(|t| t.id == "session_mono_s-opc" && t.text == "OPC"));
-    for pill in boring_scene
+    let top_bar_pills: Vec<_> = boring_scene
         .quads
         .iter()
-        .filter(|q| q.kind == "pill" && q.y < 44.0)
-    {
+        .filter(|q| q.kind == "top_bar_item" && q.y < 44.0)
+        .collect();
+    assert!(
+        !top_bar_pills.is_empty(),
+        "expected >= 1 top_bar_item pill in Top Bar"
+    );
+    for pill in top_bar_pills {
         assert!(
             (pill.height - 26.0).abs() <= 0.5,
-            "Top-Bar pill '{}' violated 26px height invariant: {}",
-            pill.id,
+            "Top-Bar pill violated 26px height invariant: {}",
             pill.height
         );
     }
 
-    let _ = fs::remove_dir_all(&tmp);
     Ok(())
 }

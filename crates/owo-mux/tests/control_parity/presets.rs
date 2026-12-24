@@ -566,10 +566,10 @@ fn exercise_agent(entry: Entry, root: &Path) -> Result<Value> {
                 serde_json::from_value(json!({"op": "upsert", "agent": pi}))?,
                 None,
             )?;
-            assert_eq!(upserted["agent"]["id"], json!("pi"), "{upserted:?}");
+            assert_eq!(upserted["agent"]["id"], json!("pi"));
         } else {
             let upserted = frontend("agent", json!({"op": "upsert", "agent": pi}))?;
-            assert_eq!(upserted["agent"]["id"], json!("pi"), "{upserted:?}");
+            assert_eq!(upserted["agent"]["id"], json!("pi"));
             assert_eq!(upserted["agents"].as_array().map(Vec::len), Some(10));
 
             let listed = frontend("agent", json!({"op": "list"}))?;
@@ -582,12 +582,9 @@ fn exercise_agent(entry: Entry, root: &Path) -> Result<Value> {
                 "agent",
                 json!({"op": "upsert", "agent": {"schema_version": 1, "id": "shell", "name": "Bad"}}),
             )?;
-            assert!(
-                rejected
-                    .as_str()
-                    .is_some_and(|s| s.contains("reserved agent id")),
-                "{rejected}"
-            );
+            assert!(rejected
+                .as_str()
+                .is_some_and(|s| s.contains("reserved agent id")));
         }
 
         // Live Mux bridge observes the upserted `pi` manifest via `ptyd.agent --op list` sync.
@@ -639,7 +636,7 @@ fn exercise_agent(entry: Entry, root: &Path) -> Result<Value> {
             ]))?;
         } else {
             let saved = frontend("preset", json!({"op": "upsert", "preset": pi_preset}))?;
-            assert_eq!(saved["presets"], json!([pi_preset]), "{saved}");
+            assert_eq!(saved["presets"], json!([pi_preset]));
         }
         until(|| {
             let listed = observer.dispatch_dynamic(
@@ -667,7 +664,7 @@ fn exercise_agent(entry: Entry, root: &Path) -> Result<Value> {
                 "session_create",
                 json!({"session_id": "pi-t5", "title": "Pi", "preset_id": "pi", "cwd": root}),
             )?;
-            assert_eq!(created["agent_profile"], json!("pi"), "{created}");
+            assert_eq!(created["agent_profile"], json!("pi"));
         }
         until(|| {
             Ok(state(&mut observer)? == json!([2, 2])
@@ -754,17 +751,23 @@ fn exercise_agent(entry: Entry, root: &Path) -> Result<Value> {
 }
 
 pub(super) fn agent() -> Result {
+    struct TempDirGuard(std::path::PathBuf);
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
     let mut baseline = None;
     for (entry, label) in [
         (Entry::Simulator, "Mux"),
         (Entry::Cli, "CLI"),
         (Entry::Mcp, "MCP"),
     ] {
-        let root = std::env::temp_dir().join(format!("t5-agent-{}-{label}", std::process::id()));
-        fs::DirBuilder::new().mode(0o700).create(&root)?;
-        let result = exercise_agent(entry, &root);
-        fs::remove_dir_all(&root)?;
-        let trace = result?;
+        let root = TempDirGuard(
+            std::env::temp_dir().join(format!("t5-agent-{}-{label}", std::process::id())),
+        );
+        fs::DirBuilder::new().mode(0o700).create(&root.0)?;
+        let trace = exercise_agent(entry, &root.0)?;
         println!("{}", json!({"action":"ptyd.agent","entry":label,"trace":trace}));
         if let Some(expected) = &baseline {
             assert_eq!(expected, &trace);

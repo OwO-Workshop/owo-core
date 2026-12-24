@@ -3897,7 +3897,7 @@ fn ticket_479_dynamic_auth_provider_chips_height_toggles_and_no_agy_gemini_colli
     ] {
         assert!(
             provider_ids.contains(&expected),
-            "available_auth_providers missing '{expected}': {provider_ids:?}"
+            "available_auth_providers missing expected provider"
         );
     }
 
@@ -3991,5 +3991,21 @@ fn ticket_479_dynamic_auth_provider_chips_height_toggles_and_no_agy_gemini_colli
     assert!(!enabled.iter().any(|p| p == "gemini"));
     assert!(enabled.iter().any(|p| p == "agy"));
     assert!(enabled.iter().any(|p| p == "anthropic"));
+
+    // Untrusted/unknown/secret provider click targets must fail closed without mutating config.
+    assert!(!shell
+        .settings_mut()
+        .apply_click("settings_auth_prov_unknown_rogue", 30_200));
+    assert!(!shell
+        .settings_mut()
+        .apply_click("settings_auth_prov_", 30_201));
+
+    // Removing the custom agent cleans up its custom auth chip from Settings.
+    shell.set_agent_registry(AgentRegistry::with_builtins());
+    assert!(!shell
+        .settings()
+        .available_auth_providers()
+        .iter()
+        .any(|(id, _)| id == "pi_cloud"));
     Ok(())
 }

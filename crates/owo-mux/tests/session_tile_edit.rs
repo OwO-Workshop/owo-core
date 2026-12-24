@@ -404,14 +404,21 @@ fn ticket_479_dropping_pi_manifest_surfaces_in_picker_context_menu_default_and_p
     use owo_mux::left_rail::SessionKind;
     use std::os::unix::fs::DirBuilderExt;
 
-    let tmp = std::env::temp_dir().join(format!(
+    struct TempDirGuard(std::path::PathBuf);
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let tmp = TempDirGuard(std::env::temp_dir().join(format!(
         "owo-mux-479-pi-drop-{}-{}",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)?
             .as_nanos()
-    ));
-    let agents_dir = tmp.join("agents");
+    )));
+    let agents_dir = tmp.0.join("agents");
     std::fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
@@ -430,13 +437,37 @@ fn ticket_479_dropping_pi_manifest_surfaces_in_picker_context_menu_default_and_p
             "show_in_picker": true
         }))?,
     )?;
+    // Detection-only manifest with `command: None` must NOT appear as a launchable picker tile.
+    std::fs::write(
+        agents_dir.join("detect_only.json"),
+        serde_json::to_vec_pretty(&serde_json::json!({
+            "schema_version": 1,
+            "id": "detect_only",
+            "name": "Detect Only",
+            "monogram": "DET",
+            "show_in_picker": true
+        }))?,
+    )?;
 
-    let registry = AgentRegistry::load_from_owo_home(&tmp);
+    let registry = AgentRegistry::load_from_owo_home(&tmp.0);
     let mut shell = BoringShell::with_v16_live_workspace(None, None);
     shell.set_agent_registry(registry);
     let clock = ManualClock::new(1000);
 
-    // 1. Settings `mux.default_session_preset` includes `"pi"` without Rust edits.
+    // Legacy `session-presets.json` v1 payload (no `icon`/`auth_providers`) remains backward compatible.
+    let legacy_presets = owo_mux::session_presets::parse_presets_json(&serde_json::json!([
+        {
+            "id": "legacy-zsh",
+            "name": "Legacy Shell",
+            "agent_kind": "shell",
+            "workspace_mode": "current",
+            "command": "zsh"
+        }
+    ]));
+    assert_eq!(legacy_presets.len(), 1);
+    assert_eq!(legacy_presets[0].id, "legacy-zsh");
+
+    // 1. Settings `mux.default_session_preset` includes `"pi"` (and excludes `detect_only`).
     let default_entry = shell
         .settings()
         .entries()
@@ -465,8 +496,14 @@ fn ticket_479_dropping_pi_manifest_surfaces_in_picker_context_menu_default_and_p
         .ok_or("missing session_picker_agent_pi")?;
     let pi_star = picker_rects
         .iter()
-        .find(|r| r.id == "session_picker_agent_default_pi")
-        .ok_or("missing session_picker_agent_default_pi")?;
+        .find(|r| r.id == "session_picker_default_agent_pi")
+        .ok_or("missing session_picker_default_agent_pi")?;
+    assert!(
+        !picker_rects
+            .iter()
+            .any(|r| r.id == "session_picker_agent_detect_only"),
+        "manifest with command: None must not appear as a launchable picker card"
+    );
     assert!(
         pi_card.y + pi_card.height <= modal.y + modal.height + 0.5
             && pi_star.y + pi_star.height <= modal.y + modal.height + 0.5,
@@ -477,13 +514,12 @@ fn ticket_479_dropping_pi_manifest_surfaces_in_picker_context_menu_default_and_p
         .iter()
         .any(|t| t.id == "session_picker_agent_pi_name" && t.text == "Pi"));
 
-    // 3. PresetCreatorDraft infers `agent_kind = "pi"` from `AgentRegistry` when command is `pi`.
+    // 3. PresetCreatorDraft infers `agent_kind = "pi"` from `AgentRegistry` and avoids colliding
+    //    with registered agent slug `"pi"` when naming a custom preset `"Pi"`.
     shell.inject_batch(
         &batch(vec![
             click("session_picker_new_preset"),
-            InjectEvent::Text {
-                text: "Pi Sprint".into(),
-            },
+            InjectEvent::Text { text: "Pi".into() },
             click("session_picker_preset_cmd"),
             key("a"),
             InjectEvent::Text {
@@ -494,12 +530,13 @@ fn ticket_479_dropping_pi_manifest_surfaces_in_picker_context_menu_default_and_p
         &clock,
     )?;
     assert_eq!(shell.custom_session_presets().len(), 1);
+    assert_eq!(shell.custom_session_presets()[0].id, "pi-2");
     assert_eq!(shell.custom_session_presets()[0].agent_kind, "pi");
 
     // 4. Starring `Pi` sets `mux.default_session_preset = "pi"` and single Cmd+N spawns Pi with `"PI"` monogram.
     shell.inject_batch(
         &batch(vec![
-            click("session_picker_agent_default_pi"),
+            click("session_picker_default_agent_pi"),
             InjectEvent::KeyTap {
                 key: "Escape".into(),
                 modifiers: Vec::new(),
@@ -524,7 +561,7 @@ fn ticket_479_dropping_pi_manifest_surfaces_in_picker_context_menu_default_and_p
                 ..
             } if pid == "pi" && ag == "pi"
         )),
-        "expected Cmd+N to spawn Pi manifest preset, got {actions:?}"
+        "expected Cmd+N to spawn Pi manifest preset"
     );
     let (pi_session_id, pi_session_kind) = {
         let pi_session = shell
@@ -544,7 +581,7 @@ fn ticket_479_dropping_pi_manifest_surfaces_in_picker_context_menu_default_and_p
         "Pi tile must render \"PI\" monogram in Boring mode"
     );
 
-    // 5. Empty-rail context menu exposes `Pi` (`ctx_menu_studio_agent-pi`) without legacy 8-model list.
+    // 5. Empty-rail context menu exposes `Pi` (`ctx_menu_studio_agent-pi`) and clicking it spawns Pi.
     let (_scene, base_rects) = shell.build_scene(1024, 768, 1.0, 1510)?;
     let rail = base_rects
         .iter()
@@ -566,7 +603,20 @@ fn ticket_479_dropping_pi_manifest_surfaces_in_picker_context_menu_default_and_p
     assert!(!ctx_rects
         .iter()
         .any(|r| r.id.starts_with("ctx_menu_studio_live-agent-")));
+    let _ = shell.take_pty_actions();
+    shell.inject_batch(&batch(vec![click("ctx_menu_studio_agent-pi")]), &clock)?;
+    assert_eq!(shell.session_picker_agent_id(), "pi");
+    assert!(
+        shell.take_pty_actions().iter().any(|a| matches!(
+            a,
+            PtyShellAction::CreateSession {
+                preset_id: Some(pid),
+                agent: Some(ag),
+                ..
+            } if pid == "pi" && ag == "pi"
+        )),
+        "clicking ctx_menu_studio_agent-pi must spawn a Pi session"
+    );
 
-    let _ = std::fs::remove_dir_all(&tmp);
     Ok(())
 }
