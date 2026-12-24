@@ -18,14 +18,15 @@ use std::time::{Duration, Instant};
 
 use owo_ctl::{
     connect_verified, decode_borrowed_raw_payload, read_frame, read_wire_frame, recv_stream_fd,
-    write_frame, write_inband_frame, AbilityManifest, ClientIdentity, Clock, CtlClient, Envelope,
-    ErrorCode, HelloParams, HubDrainingParams, HubDrainingReason, HubHandoffMode,
-    PeerCodeSigningIdentity, PeerRole, RegisterParams, RpcCancelResult, ServiceHealthStatus,
-    ShmRegion, StreamCloseParams, StreamCreditParams, StreamFdKind, StreamOpenParams,
-    StreamOpenResult, StreamTransport, UptimeClock, WireFrame, CBOR_RESERVED_BIT,
-    FEATURE_INBAND_STREAMS, FEATURE_RPC_CANCEL, FEATURE_SCM_RIGHTS, FEATURE_STREAM_CREDIT,
-    MAX_CREDIT_WINDOW_BYTES, MAX_FRAME_BYTES, MAX_INFLIGHT_REQUESTS, MAX_OPEN_STREAMS_PER_PEER,
-    METHOD_STREAM_CLOSE, METHOD_STREAM_CREDIT, PROTOCOL_NAME, PROTOCOL_VERSION,
+    send_stream_fd, write_frame, write_inband_frame, AbilityManifest, ClientIdentity, Clock,
+    CtlClient, Envelope, ErrorCode, HelloParams, HubDrainingParams, HubDrainingReason,
+    HubHandoffMode, PeerCodeSigningIdentity, PeerRole, RegisterParams, RpcCancelResult,
+    ServiceHealthStatus, ShmRegion, StreamCloseParams, StreamCreditParams, StreamFdKind,
+    StreamOpenNotify, StreamOpenParams, StreamOpenResult, StreamTransport, UptimeClock, WireFrame,
+    CBOR_RESERVED_BIT, FEATURE_INBAND_STREAMS, FEATURE_RPC_CANCEL, FEATURE_SCM_RIGHTS,
+    FEATURE_STREAM_CREDIT, MAX_CREDIT_WINDOW_BYTES, MAX_FRAME_BYTES, MAX_INFLIGHT_REQUESTS,
+    MAX_OPEN_STREAMS_PER_PEER, METHOD_STREAM_CLOSE, METHOD_STREAM_CREDIT, PROTOCOL_NAME,
+    PROTOCOL_VERSION,
 };
 use owod::config_store::parse_workspace_uri;
 use owod::hub::{HubConfig, HubServer, MicrokernelHub, SessionContext};
@@ -3430,6 +3431,361 @@ fn hub_server_drains_over_64kib_final_reply_on_service_teardown(
         }
         other => return Err(format!("expected 200 KiB ResOk for id 77, got {other:?}").into()),
     }
+
+    server.stop();
+    Ok(())
+}
+
+#[test]
+fn stream_open_notify_forwards_extra_across_all_four_modes_and_fails_closed(
+) -> Result<(), Box<dyn std::error::Error>> {
+    use std::os::fd::AsFd as _;
+
+    let tmp = TempDir::new()?;
+    let sock_path = tmp.path().join("owod.sock");
+    let shm_dir = tmp.path().join("shm");
+    fs::create_dir_all(&shm_dir)?;
+    fs::set_permissions(&shm_dir, fs::Permissions::from_mode(0o700))?;
+
+    let mut cfg = HubConfig::in_dir(tmp.path());
+    cfg.shm_dir = Some(shm_dir);
+    let hub = MicrokernelHub::open(cfg)?;
+    let mut server = HubServer::bind(&sock_path, hub)?;
+
+    let mut svc = connect_client(&sock_path, PeerRole::Product, "print", Some("print"), true)?;
+    let _ = svc.call(
+        "service.register",
+        to_map(serde_json::to_value(sample_register_params(
+            "print",
+            std::process::id(),
+        ))?)?,
+    )?;
+    let mut svc_io = svc.into_inner();
+
+    let caller = connect_client(&sock_path, PeerRole::Client, "mux-530", None, true)?;
+    let mut caller_io = caller.into_inner();
+
+    // 1. Inband mode forwards validated `extra.device_id`.
+    write_frame(
+        &mut caller_io,
+        &Envelope::Req {
+            id: 11,
+            method: "stream.open".into(),
+            params: to_map(json!({
+                "service_id": "print",
+                "purpose": "print_camera",
+                "transports": ["inband"],
+                "device_id": "x1c-inband",
+                "quality": "hd"
+            }))?,
+        },
+        MAX_FRAME_BYTES,
+    )?;
+    let Envelope::ResOk { id: 11, result } = read_frame(&mut caller_io, MAX_FRAME_BYTES)? else {
+        return Err("expected ResOk for inband stream.open".into());
+    };
+    let inband_opened: StreamOpenResult = serde_json::from_value(Value::Object(result))?;
+    assert_eq!(inband_opened.transport, StreamTransport::Inband);
+    let Envelope::Notify { method, params, .. } = read_frame(&mut svc_io, MAX_FRAME_BYTES)? else {
+        return Err("expected inband stream.open Notify".into());
+    };
+    assert_eq!(method, "stream.open");
+    let inband_notify: StreamOpenNotify = serde_json::from_value(Value::Object(params))?;
+    inband_notify.validate()?;
+    assert_eq!(inband_notify.stream_id, inband_opened.stream_id);
+    assert_eq!(inband_notify.purpose, "print_camera");
+    assert_eq!(inband_notify.transport, Some(StreamTransport::Inband));
+    assert_eq!(inband_notify.fd_kind, None);
+    assert_eq!(
+        inband_notify.extra.get("device_id"),
+        Some(&json!("x1c-inband"))
+    );
+    assert_eq!(inband_notify.extra.get("quality"), Some(&json!("hd")));
+
+    // 2. Socket mode (`transport: "fd", fd_kind: "socket"`) forwards validated `extra.device_id`.
+    write_frame(
+        &mut caller_io,
+        &Envelope::Req {
+            id: 13,
+            method: "stream.open".into(),
+            params: to_map(json!({
+                "service_id": "print",
+                "purpose": "print_camera",
+                "transports": ["fd"],
+                "fd_kind": "socket",
+                "device_id": "x1c-socket"
+            }))?,
+        },
+        MAX_FRAME_BYTES,
+    )?;
+    let Envelope::ResOk { id: 13, result } = read_frame(&mut caller_io, MAX_FRAME_BYTES)? else {
+        return Err("expected ResOk for socket stream.open".into());
+    };
+    let sock_opened: StreamOpenResult = serde_json::from_value(Value::Object(result))?;
+    assert_eq!(sock_opened.transport, StreamTransport::Fd);
+    assert_eq!(sock_opened.fd_kind, Some(StreamFdKind::Socket));
+    let mut caller_sock_tag = [0u8; 4];
+    let (_n, _caller_sock_fd) = recv_stream_fd(
+        caller_io.as_raw_fd(),
+        &mut caller_sock_tag,
+        StreamFdKind::Socket,
+    )?;
+    assert_eq!(u32::from_be_bytes(caller_sock_tag), sock_opened.stream_id);
+
+    let Envelope::Notify { method, params, .. } = read_frame(&mut svc_io, MAX_FRAME_BYTES)? else {
+        return Err("expected socket stream.open Notify".into());
+    };
+    assert_eq!(method, "stream.open");
+    let sock_notify: StreamOpenNotify = serde_json::from_value(Value::Object(params))?;
+    sock_notify.validate()?;
+    assert_eq!(sock_notify.stream_id, sock_opened.stream_id);
+    assert_eq!(sock_notify.fd_kind, Some(StreamFdKind::Socket));
+    assert_eq!(
+        sock_notify.extra.get("device_id"),
+        Some(&json!("x1c-socket"))
+    );
+    let mut svc_sock_tag = [0u8; 4];
+    let (_n, _svc_sock_fd) =
+        recv_stream_fd(svc_io.as_raw_fd(), &mut svc_sock_tag, StreamFdKind::Socket)?;
+    assert_eq!(u32::from_be_bytes(svc_sock_tag), sock_opened.stream_id);
+
+    // 3. SHM mode (`transport: "shm", fd_kind: "shm"`) forwards validated `extra.device_id`.
+    write_frame(
+        &mut caller_io,
+        &Envelope::Req {
+            id: 15,
+            method: "stream.open".into(),
+            params: to_map(json!({
+                "service_id": "print",
+                "purpose": "print_camera",
+                "transports": ["shm"],
+                "fd_kind": "shm",
+                "max_bytes": 4096,
+                "device_id": "x1c-shm"
+            }))?,
+        },
+        MAX_FRAME_BYTES,
+    )?;
+    let Envelope::ResOk { id: 15, result } = read_frame(&mut caller_io, MAX_FRAME_BYTES)? else {
+        return Err("expected ResOk for shm stream.open".into());
+    };
+    let shm_opened: StreamOpenResult = serde_json::from_value(Value::Object(result))?;
+    assert_eq!(shm_opened.transport, StreamTransport::Shm);
+    assert_eq!(shm_opened.fd_kind, Some(StreamFdKind::Shm));
+    let mut caller_shm_tag = [0u8; 4];
+    let (_n, _caller_shm_fd) =
+        recv_stream_fd(caller_io.as_raw_fd(), &mut caller_shm_tag, StreamFdKind::Shm)?;
+    assert_eq!(u32::from_be_bytes(caller_shm_tag), shm_opened.stream_id);
+
+    let Envelope::Notify { method, params, .. } = read_frame(&mut svc_io, MAX_FRAME_BYTES)? else {
+        return Err("expected shm stream.open Notify".into());
+    };
+    assert_eq!(method, "stream.open");
+    let shm_notify: StreamOpenNotify = serde_json::from_value(Value::Object(params))?;
+    shm_notify.validate()?;
+    assert_eq!(shm_notify.stream_id, shm_opened.stream_id);
+    assert_eq!(shm_notify.fd_kind, Some(StreamFdKind::Shm));
+    assert_eq!(shm_notify.extra.get("device_id"), Some(&json!("x1c-shm")));
+    let mut svc_shm_tag = [0u8; 4];
+    let (_n, _svc_shm_fd) =
+        recv_stream_fd(svc_io.as_raw_fd(), &mut svc_shm_tag, StreamFdKind::Shm)?;
+    assert_eq!(u32::from_be_bytes(svc_shm_tag), shm_opened.stream_id);
+
+    // 4. PendingBlobHandoff mode (`transport: "fd", fd_kind: "blob"`) forwards validated `extra.device_id`.
+    let blob_path = tmp.path().join("blob-530.bin");
+    fs::write(&blob_path, b"blob-530-payload")?;
+    let ro_blob = fs::File::open(&blob_path)?;
+    write_frame(
+        &mut caller_io,
+        &Envelope::Req {
+            id: 17,
+            method: "stream.open".into(),
+            params: to_map(json!({
+                "service_id": "print",
+                "purpose": "print_camera",
+                "transports": ["fd"],
+                "fd_kind": "blob",
+                "device_id": "x1c-blob"
+            }))?,
+        },
+        MAX_FRAME_BYTES,
+    )?;
+    send_stream_fd(caller_io.as_raw_fd(), b"BLOB", ro_blob.as_fd())?;
+    drop(ro_blob);
+
+    let Envelope::ResOk { id: 17, result } = read_frame(&mut caller_io, MAX_FRAME_BYTES)? else {
+        return Err("expected ResOk for blob stream.open".into());
+    };
+    let blob_opened: StreamOpenResult = serde_json::from_value(Value::Object(result))?;
+    assert_eq!(blob_opened.transport, StreamTransport::Fd);
+    assert_eq!(blob_opened.fd_kind, Some(StreamFdKind::Blob));
+
+    let Envelope::Notify { method, params, .. } = read_frame(&mut svc_io, MAX_FRAME_BYTES)? else {
+        return Err("expected blob stream.open Notify".into());
+    };
+    assert_eq!(method, "stream.open");
+    let blob_notify: StreamOpenNotify = serde_json::from_value(Value::Object(params))?;
+    blob_notify.validate()?;
+    assert_eq!(blob_notify.stream_id, blob_opened.stream_id);
+    assert_eq!(blob_notify.fd_kind, Some(StreamFdKind::Blob));
+    assert_eq!(
+        blob_notify.extra.get("device_id"),
+        Some(&json!("x1c-blob"))
+    );
+    let mut svc_blob_tag = [0u8; 4];
+    let (_n, svc_blob_fd) =
+        recv_stream_fd(svc_io.as_raw_fd(), &mut svc_blob_tag, StreamFdKind::Blob)?;
+    assert_eq!(u32::from_be_bytes(svc_blob_tag), blob_opened.stream_id);
+    let mut blob_bytes = Vec::new();
+    fs::File::from(svc_blob_fd).read_to_end(&mut blob_bytes)?;
+    assert_eq!(blob_bytes, b"blob-530-payload");
+
+    // 5. Fail-closed over live owod: legacy side-socket, reserved/smuggled, and oversize extra keys.
+    let mut too_many = Map::new();
+    too_many.insert("service_id".into(), json!("print"));
+    too_many.insert("purpose".into(), json!("print_camera"));
+    too_many.insert("transports".into(), json!(["inband"]));
+    for i in 0..17 {
+        too_many.insert(format!("k{i}"), json!(i));
+    }
+    let bad_cases = [
+        (
+            19u64,
+            to_map(json!({
+                "service_id": "print",
+                "purpose": "print_camera",
+                "transports": ["inband"],
+                "direct_socket_path": "/tmp/evil.sock"
+            }))?,
+            ErrorCode::UnsupportedTransport,
+        ),
+        (
+            21u64,
+            to_map(json!({
+                "service_id": "print",
+                "purpose": "print_camera",
+                "transports": ["inband"],
+                "unix_path": "/tmp/evil.sock"
+            }))?,
+            ErrorCode::UnsupportedTransport,
+        ),
+        (
+            23u64,
+            to_map(json!({
+                "service_id": "print",
+                "purpose": "print_camera",
+                "transports": ["inband"],
+                "stream_id": 999
+            }))?,
+            ErrorCode::InvalidParams,
+        ),
+        (
+            25u64,
+            to_map(json!({
+                "service_id": "print",
+                "purpose": "print_camera",
+                "transports": ["inband"],
+                "caller_uid": 0
+            }))?,
+            ErrorCode::InvalidParams,
+        ),
+        (
+            27u64,
+            to_map(json!({
+                "service_id": "print",
+                "purpose": "print_camera",
+                "transports": ["inband"],
+                "hub_epoch": 42
+            }))?,
+            ErrorCode::InvalidParams,
+        ),
+        (
+            29u64,
+            to_map(json!({
+                "service_id": "print",
+                "purpose": "print_camera",
+                "transports": ["inband"],
+                "audit_token": "spoof"
+            }))?,
+            ErrorCode::InvalidParams,
+        ),
+        (31u64, too_many, ErrorCode::InvalidParams),
+        (
+            33u64,
+            to_map(json!({
+                "service_id": "print",
+                "purpose": "print_camera",
+                "transports": ["inband"],
+                "big": "x".repeat(2_050)
+            }))?,
+            ErrorCode::InvalidParams,
+        ),
+    ];
+
+    for (req_id, params, expected_code) in bad_cases {
+        write_frame(
+            &mut caller_io,
+            &Envelope::Req {
+                id: req_id,
+                method: "stream.open".into(),
+                params,
+            },
+            MAX_FRAME_BYTES,
+        )?;
+        match read_frame(&mut caller_io, MAX_FRAME_BYTES)? {
+            Envelope::ResErr { id, error } => {
+                assert_eq!(id, req_id);
+                assert_eq!(
+                    error.code, expected_code,
+                    "req {req_id} expected {expected_code:?}, got {:?}",
+                    error.code
+                );
+            }
+            other => {
+                return Err(
+                    format!("expected ResErr({expected_code:?}) for req {req_id}, got {other:?}")
+                        .into(),
+                );
+            }
+        }
+    }
+
+    // 6. Verify rejected requests leaked zero notifications to target and zero broker slots:
+    // the very next valid stream.open must be the next frame arriving on `svc_io`.
+    write_frame(
+        &mut caller_io,
+        &Envelope::Req {
+            id: 35,
+            method: "stream.open".into(),
+            params: to_map(json!({
+                "service_id": "print",
+                "purpose": "print_camera",
+                "transports": ["inband"],
+                "device_id": "x1c-sentinel"
+            }))?,
+        },
+        MAX_FRAME_BYTES,
+    )?;
+    let Envelope::ResOk { id: 35, result } = read_frame(&mut caller_io, MAX_FRAME_BYTES)? else {
+        return Err("expected ResOk for sentinel inband stream.open".into());
+    };
+    let sentinel_opened: StreamOpenResult = serde_json::from_value(Value::Object(result))?;
+    assert_eq!(
+        sentinel_opened.stream_id,
+        blob_opened.stream_id + 1,
+        "rejected stream.open calls must not allocate broker stream_id slots"
+    );
+    let Envelope::Notify { method, params, .. } = read_frame(&mut svc_io, MAX_FRAME_BYTES)? else {
+        return Err("expected sentinel stream.open Notify".into());
+    };
+    assert_eq!(method, "stream.open");
+    let sentinel_notify: StreamOpenNotify = serde_json::from_value(Value::Object(params))?;
+    sentinel_notify.validate()?;
+    assert_eq!(sentinel_notify.stream_id, sentinel_opened.stream_id);
+    assert_eq!(
+        sentinel_notify.extra.get("device_id"),
+        Some(&json!("x1c-sentinel"))
+    );
 
     server.stop();
     Ok(())

@@ -21,10 +21,10 @@ use owo_ctl::{
     write_frame, AbilityManifest, ArtifactRef, BackoffConfig, ClientIdentity, Clock, CommandSpec,
     CtlClient, CtlError, Envelope, ErrorCode, ErrorObject, EventReactor, EventSpec, FdPollerWaker,
     HelloParams, PeerRole, PollEvent, PollInterest, ProductDaemonRunner, RegisterParams,
-    Reversibility, RiskTier, RunnerExit, SessionExit, StreamFdKind, SummaryState,
-    TccProtectedFolder, TccScopeGate, TccScopePermission, UptimeClock, WakePipeWaker,
-    FEATURE_SCM_RIGHTS, MAX_FRAME_BYTES, MAX_STATE_PAYLOAD_BYTES, METHOD_STREAM_CLOSE,
-    PROTOCOL_NAME, PROTOCOL_VERSION, RESERVED_HOST_ALL, RESERVED_HOST_LOCAL,
+    Reversibility, RiskTier, RunnerExit, SessionExit, StreamFdKind, StreamOpenNotify,
+    StreamTransport, SummaryState, TccProtectedFolder, TccScopeGate, TccScopePermission,
+    UptimeClock, WakePipeWaker, FEATURE_SCM_RIGHTS, MAX_FRAME_BYTES, MAX_STATE_PAYLOAD_BYTES,
+    METHOD_STREAM_CLOSE, PROTOCOL_NAME, PROTOCOL_VERSION, RESERVED_HOST_ALL, RESERVED_HOST_LOCAL,
 };
 use owo_ctl::agent_registry::AgentRegistry;
 use owo_ctl::keychain::{KeychainBackend, MacOsKeychainBackend};
@@ -5338,25 +5338,33 @@ fn serve_control_loop(
                 }
             }
             Envelope::Notify { method, params, .. } if method == "stream.open" => {
-                let Some(expected_stream_id) = params
-                    .get("stream_id")
-                    .and_then(Value::as_u64)
-                    .and_then(|v| u32::try_from(v).ok())
+                let Ok(notify) = serde_json::from_value::<StreamOpenNotify>(Value::Object(params))
                 else {
                     break SessionExit::Disconnected;
                 };
-                let purpose = params
-                    .get("purpose")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_owned();
-                let fd_kind_str = params
-                    .get("fd_kind")
-                    .and_then(Value::as_str)
-                    .unwrap_or("socket");
+                if notify.validate().is_err() {
+                    break SessionExit::Disconnected;
+                }
+                let expected_stream_id = notify.stream_id;
+                let purpose = notify.purpose;
+                let fd_kind = match notify.fd_kind {
+                    Some(kind) => kind,
+                    None if notify.transport == Some(StreamTransport::Inband) => {
+                        if !emit_stream_close_notify(
+                            stream,
+                            expected_stream_id,
+                            "unsupported_transport",
+                        ) {
+                            break SessionExit::Disconnected;
+                        }
+                        continue;
+                    }
+                    None if notify.transport == Some(StreamTransport::Shm) => StreamFdKind::Shm,
+                    None => StreamFdKind::Socket,
+                };
 
-                match fd_kind_str {
-                    "socket" => {
+                match fd_kind {
+                    StreamFdKind::Socket => {
                         let mut tag = [0u8; 4];
                         let Ok((n, fd)) = recv_stream_fd(raw_fd, &mut tag, StreamFdKind::Socket)
                         else {
@@ -5389,10 +5397,11 @@ fn serve_control_loop(
                             }
                         }
                     }
-                    "shm" => {
-                        // Drain and drop the paired 4-byte tag + SCM_RIGHTS SHM FD so the control
-                        // stream never desynchronizes if an unexpected `shm` stream is routed here.
-                        match drain_stream_fd(raw_fd, StreamFdKind::Shm) {
+                    kind @ (StreamFdKind::Shm | StreamFdKind::Blob) => {
+                        // Drain and drop the paired 4-byte tag + SCM_RIGHTS FD so the control
+                        // stream never desynchronizes if an unexpected `shm`/`blob` stream is
+                        // routed here.
+                        match drain_stream_fd(raw_fd, kind) {
                             Ok(tag_id) if tag_id == expected_stream_id => {}
                             _ => break SessionExit::Disconnected,
                         }
@@ -5404,7 +5413,6 @@ fn serve_control_loop(
                             break SessionExit::Disconnected;
                         }
                     }
-                    _ => break SessionExit::Disconnected,
                 }
             }
             Envelope::Req { id, method, params } if method == "service.call" => {

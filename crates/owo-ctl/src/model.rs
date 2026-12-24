@@ -263,6 +263,15 @@ fn is_valid_audio_pack_id(s: &str) -> bool {
     (2..=32).contains(&bytes.len()) && is_valid_slug_with_underscore(s)
 }
 
+/// Maximum number of extension keys permitted in `stream.open` `extra`.
+pub const MAX_STREAM_OPEN_EXTRA_KEYS: usize = 16;
+
+/// Maximum length in bytes of any `stream.open` `extra` key (`1..=64` printable ASCII).
+pub const MAX_STREAM_OPEN_EXTRA_KEY_LEN: usize = 64;
+
+/// Maximum serialized JSON byte size of `stream.open` `extra` metadata (`2 KiB`).
+pub const MAX_STREAM_OPEN_EXTRA_BYTES: usize = 2_048;
+
 /// Rejects legacy side-socket keys (`direct_socket_path`, `unix_path`) smuggled into `extra`.
 fn reject_legacy_side_socket_keys(
     extra: &Map<String, Value>,
@@ -273,6 +282,67 @@ fn reject_legacy_side_socket_keys(
             ErrorCode::UnsupportedTransport,
             format!("{context} forbids legacy direct_socket_path/unix_path side sockets"),
         ));
+    }
+    Ok(())
+}
+
+fn is_reserved_stream_open_extra_key(key: &str) -> bool {
+    matches!(
+        key,
+        "stream_id"
+            | "purpose"
+            | "transport"
+            | "transports"
+            | "fd_kind"
+            | "shm_bytes"
+            | "max_bytes"
+            | "service_id"
+            | "host_id"
+            | "origin_host"
+            | "hop_count"
+            | "owner_pid"
+            | "pidversion"
+            | "audit_token"
+    ) || key.starts_with("caller_")
+        || key.starts_with("hub_")
+}
+
+/// Validates `stream.open` `extra` metadata fail-closed before flattening:
+/// - Rejects legacy side-socket keys (`direct_socket_path`, `unix_path`) -> `UnsupportedTransport`.
+/// - Rejects reserved hub/protocol/identity keys and `caller_*`/`hub_*` prefixes -> `InvalidParams`.
+/// - Caps key count (`<= 16`), key length (`1..=64` printable ASCII), and serialized size (`<= 2_048` B).
+fn validate_stream_open_extra(extra: &Map<String, Value>, context: &str) -> Result<(), CtlError> {
+    reject_legacy_side_socket_keys(extra, context)?;
+    if extra.len() > MAX_STREAM_OPEN_EXTRA_KEYS {
+        return Err(CtlError::InvalidParams(format!(
+            "{context} extra exceeds max {MAX_STREAM_OPEN_EXTRA_KEYS} keys"
+        )));
+    }
+    for key in extra.keys() {
+        if is_reserved_stream_open_extra_key(key) {
+            return Err(CtlError::InvalidParams(format!(
+                "{context} extra forbids reserved key '{key}'"
+            )));
+        }
+        if key.is_empty()
+            || key.len() > MAX_STREAM_OPEN_EXTRA_KEY_LEN
+            || !key.bytes().all(|b| (0x20..=0x7E).contains(&b))
+        {
+            return Err(CtlError::InvalidParams(format!(
+                "{context} extra key must be 1..={MAX_STREAM_OPEN_EXTRA_KEY_LEN} printable ASCII bytes"
+            )));
+        }
+    }
+    if !extra.is_empty() {
+        let encoded = serde_json::to_vec(extra).map_err(|err| {
+            CtlError::InvalidFrame(format!("failed to serialize {context} extra: {err}"))
+        })?;
+        if encoded.len() > MAX_STREAM_OPEN_EXTRA_BYTES {
+            return Err(CtlError::InvalidParams(format!(
+                "{context} extra serialized size {} exceeds {MAX_STREAM_OPEN_EXTRA_BYTES} bytes",
+                encoded.len()
+            )));
+        }
     }
     Ok(())
 }
@@ -3347,9 +3417,10 @@ pub struct StreamOpenParams {
 pub type StreamOpen = StreamOpenParams;
 
 impl StreamOpenParams {
-    /// Validates `stream.open` params, failing closed on smuggled legacy side-socket keys.
+    /// Validates `stream.open` params, failing closed on legacy side-socket keys, reserved
+    /// protocol/hub/identity keys, and oversized `extra` metadata.
     pub fn validate(&self) -> Result<(), CtlError> {
-        reject_legacy_side_socket_keys(&self.extra, "stream.open")?;
+        validate_stream_open_extra(&self.extra, "stream.open")?;
         if !is_valid_service_id(&self.service_id) {
             return Err(CtlError::InvalidParams(format!(
                 "invalid service_id '{}'",
@@ -3474,6 +3545,86 @@ impl StreamOpenResult {
             }
         }
         Ok(())
+    }
+}
+
+/// Wire parameters for hub-to-service `Notify { method: "stream.open", params }`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StreamOpenNotify {
+    pub stream_id: u32,
+    pub purpose: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transport: Option<StreamTransport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fd_kind: Option<StreamFdKind>,
+    #[serde(default, flatten)]
+    pub extra: Map<String, Value>,
+}
+
+impl StreamOpenNotify {
+    /// Validates `stream.open` notification parameters fail-closed (`stream_id >= 1`, valid
+    /// `purpose`, consistent `transport`/`fd_kind`, and bounded non-reserved `extra`).
+    pub fn validate(&self) -> Result<(), CtlError> {
+        validate_stream_open_extra(&self.extra, "stream.open notify")?;
+        if self.stream_id == 0 {
+            return Err(CtlError::InvalidParams(
+                "stream.open notify stream_id must be >= 1".into(),
+            ));
+        }
+        if !is_valid_state_key(&self.purpose) {
+            return Err(CtlError::InvalidParams(format!(
+                "invalid stream purpose '{}'",
+                self.purpose
+            )));
+        }
+        if self.transport.is_none() && self.fd_kind.is_none() {
+            return Err(CtlError::InvalidParams(
+                "stream.open notify requires transport or fd_kind".into(),
+            ));
+        }
+        if let Some(ref transport) = self.transport {
+            transport.validate()?;
+            match transport {
+                StreamTransport::Inband => {
+                    if self.fd_kind.is_some() {
+                        return Err(CtlError::InvalidParams(
+                            "inband stream.open notify must not declare fd_kind".into(),
+                        ));
+                    }
+                }
+                StreamTransport::Shm => {
+                    if let Some(kind) = self.fd_kind
+                        && kind != StreamFdKind::Shm
+                    {
+                        return Err(CtlError::InvalidParams(
+                            "shm stream.open notify fd_kind must be 'shm'".into(),
+                        ));
+                    }
+                }
+                StreamTransport::Fd => {}
+                other => {
+                    return Err(CtlError::stream(
+                        ErrorCode::UnsupportedTransport,
+                        format!("unsupported stream transport '{}'", other.as_str()),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Serializes into a JSON object map for an `owo-ctl` `Envelope::Notify`.
+    pub fn to_json_map(&self) -> Result<Map<String, Value>, CtlError> {
+        self.validate()?;
+        let val = serde_json::to_value(self).map_err(|err| {
+            CtlError::InvalidFrame(format!("serialize stream.open notify: {err}"))
+        })?;
+        match val {
+            Value::Object(map) => Ok(map),
+            _ => Err(CtlError::InvalidFrame(
+                "stream.open notify did not serialize to object".into(),
+            )),
+        }
     }
 }
 

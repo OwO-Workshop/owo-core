@@ -10,11 +10,12 @@ use owo_ctl::{
     ConfigSetEntry, ConfigSetParams, ConfigSetResult, CtlError, DrawCmd, ErrorCode, ErrorObject,
     EventEmitParams, EventSpec, EventSubscribeParams, EventSubscribeResult, HelloResult,
     HelloSnapshot, HubDrainingParams, HubDrainingReason, HubHandoffMode, InjectBatchParams,
-    InjectEvent, LayoutRect, MacroLayerSpec, MacroLayerTrigger, PROTOCOL_NAME, PROTOCOL_VERSION,
+    InjectEvent, LayoutRect, MAX_STREAM_OPEN_EXTRA_BYTES, MAX_STREAM_OPEN_EXTRA_KEY_LEN,
+    MAX_STREAM_OPEN_EXTRA_KEYS, MacroLayerSpec, MacroLayerTrigger, PROTOCOL_NAME, PROTOCOL_VERSION,
     RegisterParams, Reversibility, RiskTier, RpcCancelParams, RpcCancelResult,
-    StateDeltaParams, StateWatchParams, StateWatchResult, StreamFdKind, StreamOpenParams,
-    StreamOpenResult, StreamTransport, SummaryState, SurfaceSpec, ThemePreset, UptimeClock,
-    WAKE_JITTER_MAX_MS, WAKE_JITTER_MIN_MS, is_reserved_host_id, is_reserved_owo_service_id,
+    StateDeltaParams, StateWatchParams, StateWatchResult, StreamFdKind, StreamOpenNotify,
+    StreamOpenParams, StreamOpenResult, StreamTransport, SummaryState, SurfaceSpec, ThemePreset,
+    UptimeClock, WAKE_JITTER_MAX_MS, WAKE_JITTER_MIN_MS, is_reserved_host_id, is_reserved_owo_service_id,
     is_security_error, is_valid_command_name, is_valid_config_key, is_valid_host_id,
     is_valid_owo_prefixed_name, is_valid_remote_host_id, is_valid_service_id,
     is_valid_third_party_service_id, resolve_socket_path_with_home, strip_ansi, validate_host_id,
@@ -1225,6 +1226,284 @@ fn ticket_147_capture_alias_hello_snapshot_and_open_stream_transport() -> TestRe
     for token in ["shm_ring", "mach_port", "future_rdma"] {
         let parsed: StreamTransport = serde_json::from_str(&format!(r#""{token}""#))?;
         assert_eq!(parsed.as_str(), token);
+    }
+
+    Ok(())
+}
+
+#[test]
+fn stream_open_notify_and_extra_validation_fail_closed() -> TestResult {
+    // 1. Valid StreamOpenNotify round-trips across all 4 modes with flattened extra.device_id.
+    let mut valid_extra = Map::new();
+    valid_extra.insert("device_id".into(), json!("x1c-lab"));
+    valid_extra.insert("quality".into(), json!("hd"));
+
+    let modes = [
+        StreamOpenNotify {
+            stream_id: 1,
+            purpose: "print_camera".into(),
+            transport: Some(StreamTransport::Inband),
+            fd_kind: None,
+            extra: valid_extra.clone(),
+        },
+        StreamOpenNotify {
+            stream_id: 2,
+            purpose: "pty.s1".into(),
+            transport: None,
+            fd_kind: Some(StreamFdKind::Socket),
+            extra: valid_extra.clone(),
+        },
+        StreamOpenNotify {
+            stream_id: 3,
+            purpose: "print_camera".into(),
+            transport: None,
+            fd_kind: Some(StreamFdKind::Shm),
+            extra: valid_extra.clone(),
+        },
+        StreamOpenNotify {
+            stream_id: 4,
+            purpose: "artifact.upload".into(),
+            transport: None,
+            fd_kind: Some(StreamFdKind::Blob),
+            extra: valid_extra,
+        },
+    ];
+    for notify in &modes {
+        notify.validate()?;
+        let wire = notify.to_json_map()?;
+        assert_eq!(wire.get("stream_id"), Some(&json!(notify.stream_id)));
+        assert_eq!(wire.get("purpose"), Some(&json!(notify.purpose)));
+        assert_eq!(wire.get("device_id"), Some(&json!("x1c-lab")));
+        assert_eq!(wire.get("quality"), Some(&json!("hd")));
+        let decoded: StreamOpenNotify = serde_json::from_value(serde_json::Value::Object(wire))?;
+        decoded.validate()?;
+        assert_eq!(&decoded, notify);
+    }
+
+    let assert_bad_extra = |extra: Map<String, serde_json::Value>, expected: ErrorCode, label: &str| {
+        let params = StreamOpenParams {
+            service_id: "print".into(),
+            purpose: "print_camera".into(),
+            transports: vec![StreamTransport::Inband],
+            fd_kind: None,
+            max_bytes: None,
+            host_id: None,
+            extra: extra.clone(),
+        };
+        assert_eq!(
+            params.validate().err().map(|e| e.error_code()),
+            Some(expected),
+            "StreamOpenParams must reject {label} with {expected:?}"
+        );
+        let notify = StreamOpenNotify {
+            stream_id: 9,
+            purpose: "print_camera".into(),
+            transport: Some(StreamTransport::Inband),
+            fd_kind: None,
+            extra,
+        };
+        assert_eq!(
+            notify.validate().err().map(|e| e.error_code()),
+            Some(expected),
+            "StreamOpenNotify must reject {label} with {expected:?}"
+        );
+        assert_eq!(
+            notify.to_json_map().err().map(|e| e.error_code()),
+            Some(expected),
+            "StreamOpenNotify::to_json_map must reject {label} with {expected:?}"
+        );
+    };
+
+    // 2. Legacy side-socket keys fail closed with UnsupportedTransport on both Params & Notify.
+    for legacy in ["direct_socket_path", "unix_path"] {
+        let mut extra = Map::new();
+        extra.insert(legacy.into(), json!("/tmp/forbidden.sock"));
+        assert_bad_extra(extra, ErrorCode::UnsupportedTransport, legacy);
+    }
+
+    // 3. All 14 reserved exact keys plus caller_* / hub_* prefixes fail closed with InvalidParams.
+    let reserved_keys = [
+        "stream_id",
+        "purpose",
+        "transport",
+        "transports",
+        "fd_kind",
+        "shm_bytes",
+        "max_bytes",
+        "service_id",
+        "host_id",
+        "origin_host",
+        "hop_count",
+        "owner_pid",
+        "pidversion",
+        "audit_token",
+        "caller_",
+        "caller_pid",
+        "caller_uid",
+        "hub_",
+        "hub_epoch",
+        "hub_host",
+    ];
+    for key in reserved_keys {
+        let mut extra = Map::new();
+        extra.insert(key.into(), json!("spoofed"));
+        assert_bad_extra(extra, ErrorCode::InvalidParams, key);
+    }
+
+    // 4. Deserialized wire smuggling (e.g. stream_id inside StreamOpenParams JSON).
+    let wire_smuggled: StreamOpenParams = serde_json::from_value(json!({
+        "service_id": "print",
+        "purpose": "print_camera",
+        "transports": ["inband"],
+        "stream_id": 999
+    }))?;
+    assert_eq!(
+        wire_smuggled.validate().err().map(|e| e.error_code()),
+        Some(ErrorCode::InvalidParams)
+    );
+
+    // 5. Key count cap: MAX_STREAM_OPEN_EXTRA_KEYS passes, +1 fails with InvalidParams.
+    let mut at_cap = Map::new();
+    for i in 0..MAX_STREAM_OPEN_EXTRA_KEYS {
+        at_cap.insert(format!("k{i}"), json!(i));
+    }
+    StreamOpenNotify {
+        stream_id: 11,
+        purpose: "print_camera".into(),
+        transport: Some(StreamTransport::Inband),
+        fd_kind: None,
+        extra: at_cap.clone(),
+    }
+    .validate()?;
+    let mut over_cap = at_cap;
+    over_cap.insert(format!("k{MAX_STREAM_OPEN_EXTRA_KEYS}"), json!(1));
+    assert_bad_extra(over_cap, ErrorCode::InvalidParams, "key count overflow");
+
+    // 6. Key length (1..=MAX_STREAM_OPEN_EXTRA_KEY_LEN) & printable ASCII (0x20..=0x7E).
+    let mut ok_max_key = Map::new();
+    ok_max_key.insert("a".repeat(MAX_STREAM_OPEN_EXTRA_KEY_LEN), json!(true));
+    StreamOpenNotify {
+        stream_id: 12,
+        purpose: "print_camera".into(),
+        transport: Some(StreamTransport::Inband),
+        fd_kind: None,
+        extra: ok_max_key,
+    }
+    .validate()?;
+
+    for bad_key in [
+        String::new(),
+        "a".repeat(MAX_STREAM_OPEN_EXTRA_KEY_LEN + 1),
+        "bad\nkey".into(),
+        "bad\0key".into(),
+        "bad\x7fkey".into(),
+        "café".into(),
+    ] {
+        let mut extra = Map::new();
+        extra.insert(bad_key.clone(), json!(1));
+        assert_bad_extra(extra, ErrorCode::InvalidParams, &format!("key {bad_key:?}"));
+    }
+
+    // 7. Serialized extra cap: MAX_STREAM_OPEN_EXTRA_BYTES passes, +1 fails with InvalidParams.
+    // `{"d":"<N bytes>"}` has 8 bytes of JSON overhead (`{"d":""}` = 8 bytes).
+    let mut exact_cap = Map::new();
+    exact_cap.insert("d".into(), json!("x".repeat(MAX_STREAM_OPEN_EXTRA_BYTES - 8)));
+    assert_eq!(serde_json::to_vec(&exact_cap)?.len(), MAX_STREAM_OPEN_EXTRA_BYTES);
+    StreamOpenNotify {
+        stream_id: 14,
+        purpose: "print_camera".into(),
+        transport: Some(StreamTransport::Inband),
+        fd_kind: None,
+        extra: exact_cap,
+    }
+    .validate()?;
+
+    let mut over_bytes = Map::new();
+    over_bytes.insert(
+        "d".into(),
+        json!("x".repeat(MAX_STREAM_OPEN_EXTRA_BYTES + 1 - 8)),
+    );
+    assert_eq!(
+        serde_json::to_vec(&over_bytes)?.len(),
+        MAX_STREAM_OPEN_EXTRA_BYTES + 1
+    );
+    assert_bad_extra(over_bytes, ErrorCode::InvalidParams, "serialized byte cap");
+
+    // 8. StreamOpenNotify structural invariants (stream_id, purpose, transport/fd_kind).
+    let invalid_notifies = [
+        (
+            "zero stream_id",
+            StreamOpenNotify {
+                stream_id: 0,
+                purpose: "print_camera".into(),
+                transport: Some(StreamTransport::Inband),
+                fd_kind: None,
+                extra: Map::new(),
+            },
+            ErrorCode::InvalidParams,
+        ),
+        (
+            "empty purpose",
+            StreamOpenNotify {
+                stream_id: 1,
+                purpose: String::new(),
+                transport: Some(StreamTransport::Inband),
+                fd_kind: None,
+                extra: Map::new(),
+            },
+            ErrorCode::InvalidParams,
+        ),
+        (
+            "missing transport and fd_kind",
+            StreamOpenNotify {
+                stream_id: 1,
+                purpose: "print_camera".into(),
+                transport: None,
+                fd_kind: None,
+                extra: Map::new(),
+            },
+            ErrorCode::InvalidParams,
+        ),
+        (
+            "inband with fd_kind",
+            StreamOpenNotify {
+                stream_id: 1,
+                purpose: "print_camera".into(),
+                transport: Some(StreamTransport::Inband),
+                fd_kind: Some(StreamFdKind::Socket),
+                extra: Map::new(),
+            },
+            ErrorCode::InvalidParams,
+        ),
+        (
+            "shm with socket fd_kind",
+            StreamOpenNotify {
+                stream_id: 1,
+                purpose: "print_camera".into(),
+                transport: Some(StreamTransport::Shm),
+                fd_kind: Some(StreamFdKind::Socket),
+                extra: Map::new(),
+            },
+            ErrorCode::InvalidParams,
+        ),
+        (
+            "unsupported transport",
+            StreamOpenNotify {
+                stream_id: 1,
+                purpose: "print_camera".into(),
+                transport: Some(StreamTransport::ShmRing),
+                fd_kind: None,
+                extra: Map::new(),
+            },
+            ErrorCode::UnsupportedTransport,
+        ),
+    ];
+    for (label, notify, expected) in invalid_notifies {
+        assert_eq!(
+            notify.validate().err().map(|e| e.error_code()),
+            Some(expected),
+            "StreamOpenNotify must reject {label} with {expected:?}"
+        );
     }
 
     Ok(())

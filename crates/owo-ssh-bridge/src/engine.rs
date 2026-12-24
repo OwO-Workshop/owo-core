@@ -207,8 +207,18 @@ impl BridgeEngine {
                 }
 
                 let pending_kind = if method == "stream.open" {
+                    // `StreamOpenParams::validate` forbids `origin_host`/`hop_count` in `extra`;
+                    // temporarily pop the freshly stamped bridge provenance around rewrite.
+                    let origin = params.remove(FIELD_ORIGIN_HOST);
+                    let hop = params.remove(FIELD_HOP_COUNT);
                     if let Err(err) = self.rewrite_stream_open_to_inband(&mut params) {
                         return Ok(BridgeActions::reply_local_err(id, &err));
+                    }
+                    if let Some(origin) = origin {
+                        params.insert(FIELD_ORIGIN_HOST.to_owned(), origin);
+                    }
+                    if let Some(hop) = hop {
+                        params.insert(FIELD_HOP_COUNT.to_owned(), hop);
                     }
                     PendingMethod::StreamOpen
                 } else {
